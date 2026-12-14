@@ -72,6 +72,7 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/argmax_plugin.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
@@ -92,6 +93,7 @@
 #include "litert/vendors/nvidia/dispatch/aot_artifact.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/draft_chain.h"
+#include "litert/vendors/nvidia/dispatch/dump_outputs_spec.h"
 #include "litert/vendors/nvidia/dispatch/fused_topk_registry.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
@@ -102,6 +104,8 @@
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sampler_c_api.h"
+#include "litert/vendors/nvidia/dispatch/tensor_buffer_copy.h"
+#include "litert/vendors/nvidia/dispatch/tensor_buffer_copy_c_api.h"
 #include "litert/vendors/nvidia/dispatch/tensor_buffer_layout.h"
 #include "litert/vendors/nvidia/dispatch/tensor_buffer_view.h"
 #include "litert/vendors/nvidia/dispatch/token_table_c_api.h"
@@ -336,6 +340,16 @@ class StepHandoffRegistry {
     if (it == handoffs_.end()) return false;
     *handoff = it->second;
     return true;
+  }
+  void ForgetRange(const void* begin, size_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uintptr_t first = reinterpret_cast<uintptr_t>(begin);
+    for (auto it = handoffs_.begin(); it != handoffs_.end();) {
+      const uintptr_t address = reinterpret_cast<uintptr_t>(it->first);
+      it = address >= first && address - first < std::max<size_t>(bytes, 1)
+               ? handoffs_.erase(it)
+               : std::next(it);
+    }
   }
 
  private:
@@ -1351,6 +1365,34 @@ class CudaTensorBufferRegistry {
     }
   }
 
+  // Reports the smallest non-zero device allocation size registered at
+  // `handle` (0 when no non-zero registration exists) and whether any buffer
+  // at `handle` currently points at a device logits snapshot.
+  void QueryBufferInfo(void* handle, size_t* min_device_bytes,
+                       bool* has_snapshot) {
+    size_t min_bytes = 0;
+    bool snapshot = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto range = buffers_.equal_range(handle);
+      for (auto it = range.first; it != range.second; ++it) {
+        const CudaTensorBufferInfo* info = it->second;
+        if (info->bytes != 0 && (min_bytes == 0 || info->bytes < min_bytes)) {
+          min_bytes = info->bytes;
+        }
+        if (info->copy_state.has_snapshot()) {
+          snapshot = true;
+        }
+      }
+    }
+    if (min_device_bytes != nullptr) {
+      *min_device_bytes = min_bytes;
+    }
+    if (has_snapshot != nullptr) {
+      *has_snapshot = snapshot;
+    }
+  }
+
   // Copies the first `bytes` bytes of the host copy of the buffer at
   // `handle` (what the host last wrote, or the device copy as last downloaded)
   // to `out`. False without a host copy that long.
@@ -1799,6 +1841,52 @@ class InvocationStreams {
   std::unordered_map<const void*, std::pair<std::thread::id, cudaStream_t>>
       entries_;
   std::atomic<bool> several_threads_{false};
+};
+
+// Invocation contexts that currently have a step-ahead (step feed or draft
+// chain) in flight, keyed by context pointer and the thread that launched it.
+class StepAheadRegistry {
+ public:
+  static StepAheadRegistry& Get() {
+    static auto* registry = new StepAheadRegistry();
+    return *registry;
+  }
+
+  void Set(const void* owner, std::thread::id thread_id) {
+    if (owner == nullptr) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    owners_[owner] = thread_id;
+  }
+
+  void Clear(const void* owner) {
+    if (owner == nullptr) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    owners_.erase(owner);
+  }
+
+  bool AnyActive(std::thread::id thread_id, bool several_threads) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (owners_.empty()) {
+      return false;
+    }
+    if (!several_threads) {
+      return true;
+    }
+    for (const auto& [owner, owner_thread] : owners_) {
+      if (owner_thread == thread_id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::unordered_map<const void*, std::thread::id> owners_;
 };
 
 // Only once contexts run on several threads: one engine's calls stay as they
@@ -3346,6 +3434,7 @@ class LiteRtDispatchDeviceContextT {
   uint64_t serial() const { return serial_; }
 
   ~LiteRtDispatchDeviceContextT() {
+    StepAheadRegistry::Get().Clear(step_ahead_owner_);
     for (auto& [handle, record] : records_) {
       if (record.owns_device_ptr && record.device_ptr != nullptr) {
         cudaFree(record.device_ptr);
@@ -3578,6 +3667,7 @@ class LiteRtDispatchDeviceContextT {
     step_ahead_owner_ = owner;
     step_ahead_done_ = done;
     step_ahead_yield_ = std::move(yield);
+    StepAheadRegistry::Get().Set(owner, std::this_thread::get_id());
   }
   // Whether `caller` also made this device's previous invocation: a decode
   // loop invokes its context back to back, while a speculative decoding round
@@ -3589,6 +3679,7 @@ class LiteRtDispatchDeviceContextT {
     return again;
   }
   void ClearStepAhead(const void* owner) {
+    StepAheadRegistry::Get().Clear(owner);
     if (step_ahead_owner_ == owner) {
       step_ahead_owner_ = nullptr;
       step_ahead_done_ = nullptr;
@@ -4876,6 +4967,7 @@ class LiteRtDispatchInvocationContextT {
   ~LiteRtDispatchInvocationContextT() {
     ForgetTokenTableWaiter(this);
     InvocationStreams::Get().Forget(this);
+    StepAheadRegistry::Get().Clear(this);
     if (slot_group_) {
       slot_group_->Leave(this);
       slot_group_.reset();
@@ -5848,6 +5940,7 @@ class LiteRtDispatchInvocationContextT {
 
   Expected<void> DeserializeEngine() {
     litert::nvidia::EnsureSubbyteGemvPluginRegistered();
+    litert::nvidia::EnsureArgMaxPluginRegistered();
     litert::nvidia::EnsureRotatedLinearGemmGroupPluginRegistered();
     // Experimental: only an engine compiled with LITERT_NVIDIA_MEGAKERNEL set
     // holds this plugin.
@@ -9299,11 +9392,11 @@ class LiteRtDispatchInvocationContextT {
       static_cast<void>(cudaGetLastError());
       return;
     }
-    // One file per function: <path>.<function>, since every context that
-    // captures a step writes its own autopsy.
+    // One file per context: <path>.<tag>, where <tag> is the sanitized
+    // function name for the first context of that name and appends
+    // ".c<dump_context_id_>" when another model in the process shares the name.
     const std::string function_path =
-        std::string(path) + "." +
-        SanitizeCacheComponent(bytecode_.function_name);
+        std::string(path) + "." + GraphDebugTag();
     FILE* out = std::fopen(function_path.c_str(), "w");
     if (out == nullptr) {
       cudaFree(flush);
@@ -9388,6 +9481,7 @@ class LiteRtDispatchInvocationContextT {
       return us < 0.0 ? us : us / repeat;
     };
     const double flush_us = time_sequence(nullptr, true, kRepeatCold);
+    WriteGraphDebugHeader(out);
     std::fprintf(out, "# flush_us %.1f\n", flush_us);
     std::fprintf(out, "# node grid_x grid_y grid_z block_x cold_us warm_us\n");
     size_t timed = 0;
@@ -9440,20 +9534,24 @@ class LiteRtDispatchInvocationContextT {
     cudaFree(flush);
     static_cast<void>(cudaGetLastError());
     LITERT_LOG(LITERT_INFO,
-               "NVIDIA dispatch %s: autopsy of %zu kernel nodes written to %s "
-               "(flush %.1f us)",
-               bytecode_.function_name.c_str(), timed, path, flush_us);
+               "NVIDIA dispatch %s (c%d): autopsy of %zu kernel nodes written "
+               "to %s (flush %.1f us)",
+               bytecode_.function_name.c_str(), dump_context_id_, timed,
+               function_path.c_str(), flush_us);
   }
 
   // LITERT_NVIDIA_DISPATCH_CUDA_GRAPH_TIMELINE=path: the first captured step
-  // graph of each function replayed with an event-record node after every
+  // graph of each context replayed with an event-record node after every
   // node, so that each node's time in the real step, with its launch gap and
   // its real data (the autopsy above replays a node alone, which a routed
   // expert kernel or a chunked attention may not survive), is the time
-  // between its event and the one before. Written to path.<function>: one
-  // line per node, index (the DOT's ID), type (K kernel, M memcpy, S memset,
-  // O other), end us from the step's start and its duration; the third
-  // launch of the instrumented graph is the one read.
+  // between its event and the one before. Written to path.<tag>: one line per
+  // node, index (the DOT's ID), type (K kernel, M memcpy, S memset, O other),
+  // end us from the step's start and its duration; the third launch of the
+  // instrumented graph is the one read. Pure device-to-device memcpy nodes are
+  // timed directly; host-touching memcpy nodes are replaced with empty nodes
+  // in the timing clone so they do not replay transient host buffers or drop
+  // the function.
   void TimelineOwnGraph(cudaGraph_t graph) {
     const char* path =
         std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH_TIMELINE");
@@ -9470,11 +9568,9 @@ class LiteRtDispatchInvocationContextT {
     if (cudaGraphGetNodes(graph, nodes.data(), &count) != cudaSuccess) {
       return;
     }
-    // Only graphs of kernel and memset nodes: a replay of a step graph that
-    // copies (an aliased cache input seeded from its output, a deferred
-    // upload from host memory) is not the step's own work, and the 26B's
-    // prefill graph did not survive three replays with events.
     std::vector<char> types(count, 'O');
+    std::vector<bool> skip_memcpy(count, false);
+    size_t skipped_copies = 0;
     for (size_t i = 0; i < count; ++i) {
       cudaGraphNodeType type;
       if (cudaGraphNodeGetType(nodes[i], &type) == cudaSuccess) {
@@ -9483,11 +9579,40 @@ class LiteRtDispatchInvocationContextT {
                    : type == cudaGraphNodeTypeMemset ? 'S'
                                                      : 'O';
       }
-      if (types[i] != 'K' && types[i] != 'S') {
+      if (types[i] == 'M') {
+        cudaMemcpy3DParms copy_params{};
+        bool device_to_device = false;
+        if (cudaGraphMemcpyNodeGetParams(nodes[i], &copy_params) ==
+            cudaSuccess) {
+          if (copy_params.kind == cudaMemcpyDeviceToDevice) {
+            device_to_device = true;
+          } else if (copy_params.kind == cudaMemcpyDefault) {
+            cudaPointerAttributes src_attr{};
+            cudaPointerAttributes dst_attr{};
+            if (cudaPointerGetAttributes(&src_attr, copy_params.srcPtr.ptr) ==
+                    cudaSuccess &&
+                cudaPointerGetAttributes(&dst_attr, copy_params.dstPtr.ptr) ==
+                    cudaSuccess &&
+                src_attr.type == cudaMemoryTypeDevice &&
+                dst_attr.type == cudaMemoryTypeDevice) {
+              device_to_device = true;
+            } else {
+              static_cast<void>(cudaGetLastError());
+            }
+          }
+        } else {
+          static_cast<void>(cudaGetLastError());
+        }
+        if (!device_to_device) {
+          skip_memcpy[i] = true;
+          ++skipped_copies;
+        }
+      }
+      if (types[i] != 'K' && types[i] != 'S' && types[i] != 'M') {
         LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch %s: no timeline (node %zu is not a kernel "
-                   "or a memset)",
-                   bytecode_.function_name.c_str(), i);
+                   "NVIDIA dispatch %s (c%d): no timeline (node %zu is not a "
+                   "kernel, memcpy, or memset)",
+                   bytecode_.function_name.c_str(), dump_context_id_, i);
         return;
       }
     }
@@ -9511,11 +9636,6 @@ class LiteRtDispatchInvocationContextT {
       ok = cudaGraphNodeFindInClone(&in_clone[i], nodes[i], clone) ==
            cudaSuccess;
     }
-    cudaGraphNode_t event_node = nullptr;
-    if (ok) {
-      ok = cudaGraphAddEventRecordNode(&event_node, clone, nullptr, 0,
-                                       events[count]) == cudaSuccess;
-    }
     // Preserve edge data. CUDA 13 promoted the CUDA 12 _v2 entry points to
     // the unsuffixed names; the signatures are otherwise identical.
 #if CUDART_VERSION >= 13000
@@ -9527,6 +9647,52 @@ class LiteRtDispatchInvocationContextT {
     constexpr auto get_dependents = cudaGraphNodeGetDependentNodes_v2;
     constexpr auto add_dependencies = cudaGraphAddDependencies_v2;
 #endif
+    // Replace any host-touching memcpy node in the timing clone with an empty
+    // node preserving its dependency edges, so the remaining nodes still time.
+    for (size_t i = 0; ok && i < count; ++i) {
+      if (!skip_memcpy[i]) continue;
+      size_t num_deps = 0;
+      size_t num_next = 0;
+      ok = get_dependencies(in_clone[i], nullptr, nullptr, &num_deps) ==
+               cudaSuccess &&
+           get_dependents(in_clone[i], nullptr, nullptr, &num_next) ==
+               cudaSuccess;
+      std::vector<cudaGraphNode_t> deps(num_deps);
+      std::vector<cudaGraphEdgeData> dep_edges(num_deps);
+      std::vector<cudaGraphNode_t> next(num_next);
+      std::vector<cudaGraphEdgeData> next_edges(num_next);
+      if (ok && num_deps > 0) {
+        ok = get_dependencies(in_clone[i], deps.data(), dep_edges.data(),
+                              &num_deps) == cudaSuccess;
+      }
+      if (ok && num_next > 0) {
+        ok = get_dependents(in_clone[i], next.data(), next_edges.data(),
+                            &num_next) == cudaSuccess;
+      }
+      cudaGraphNode_t empty = nullptr;
+      if (ok) {
+        ok = cudaGraphAddEmptyNode(&empty, clone, nullptr, 0) == cudaSuccess;
+      }
+      for (size_t k = 0; ok && k < num_deps; ++k) {
+        ok = add_dependencies(clone, &deps[k], &empty, nullptr, 1) ==
+             cudaSuccess;
+      }
+      for (size_t d = 0; ok && d < num_next; ++d) {
+        ok = add_dependencies(clone, &empty, &next[d], nullptr, 1) ==
+             cudaSuccess;
+      }
+      if (ok) {
+        ok = cudaGraphDestroyNode(in_clone[i]) == cudaSuccess;
+      }
+      if (ok) {
+        in_clone[i] = empty;
+      }
+    }
+    cudaGraphNode_t event_node = nullptr;
+    if (ok) {
+      ok = cudaGraphAddEventRecordNode(&event_node, clone, nullptr, 0,
+                                       events[count]) == cudaSuccess;
+    }
     for (size_t i = 0; ok && i < count; ++i) {
       size_t dependencies = 0;
       ok = get_dependencies(in_clone[i], nullptr, nullptr, &dependencies) ==
@@ -9562,12 +9728,9 @@ class LiteRtDispatchInvocationContextT {
       ok = cudaGraphLaunch(exec, stream_) == cudaSuccess &&
            cudaStreamSynchronize(stream_) == cudaSuccess;
     }
-    FILE* out =
-        ok ? std::fopen((std::string(path) + "." +
-                         SanitizeCacheComponent(bytecode_.function_name))
-                            .c_str(),
-                        "w")
-           : nullptr;
+    const std::string function_path =
+        std::string(path) + "." + GraphDebugTag();
+    FILE* out = ok ? std::fopen(function_path.c_str(), "w") : nullptr;
     if (out != nullptr) {
       std::vector<std::pair<float, size_t>> ends;
       ends.reserve(count);
@@ -9582,6 +9745,10 @@ class LiteRtDispatchInvocationContextT {
       }
       std::sort(ends.begin(), ends.end());
       const float total = ends.empty() ? 0.0f : ends.back().first;
+      WriteGraphDebugHeader(out);
+      if (skipped_copies > 0) {
+        std::fprintf(out, "# skipped_host_memcpy %zu\n", skipped_copies);
+      }
       std::fprintf(out, "# total_us %.1f nodes %zu\n", total, count);
       std::fprintf(out, "# node type end_us dur_us\n");
       float previous = 0.0f;
@@ -9592,12 +9759,13 @@ class LiteRtDispatchInvocationContextT {
       }
       std::fclose(out);
       LITERT_LOG(LITERT_INFO,
-                 "NVIDIA dispatch %s: timeline of %zu nodes written to %s "
-                 "(%.1f us)",
-                 bytecode_.function_name.c_str(), count, path, total);
+                 "NVIDIA dispatch %s (c%d): timeline of %zu nodes written to "
+                 "%s (%.1f us, skipped_host_memcpy=%zu)",
+                 bytecode_.function_name.c_str(), dump_context_id_, count,
+                 function_path.c_str(), total, skipped_copies);
     } else {
-      LITERT_LOG(LITERT_WARNING, "NVIDIA dispatch %s: no timeline (%s)",
-                 bytecode_.function_name.c_str(),
+      LITERT_LOG(LITERT_WARNING, "NVIDIA dispatch %s (c%d): no timeline (%s)",
+                 bytecode_.function_name.c_str(), dump_context_id_,
                  cudaGetErrorString(cudaGetLastError()));
     }
     if (exec != nullptr) cudaGraphExecDestroy(exec);
@@ -9652,13 +9820,14 @@ class LiteRtDispatchInvocationContextT {
                name, count, kernels, copies, memsets, events, others);
     const char* dot_dir = std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH_DOT");
     if (dot_dir != nullptr && dot_dir[0] != '\0') {
-      const std::string path = JoinPath(
-          dot_dir, SanitizeCacheComponent(bytecode_.function_name) + "_" +
-                       std::to_string(own_graph_captures_) + ".dot");
+      const std::string path =
+          JoinPath(dot_dir, GraphDebugTag() + "_" +
+                                std::to_string(own_graph_captures_) + ".dot");
       const cudaError_t status = cudaGraphDebugDotPrint(
           graph, path.c_str(), cudaGraphDebugDotFlagsVerbose);
-      LITERT_LOG(LITERT_INFO, "NVIDIA dispatch %s step graph to %s: %s", name,
-                 path.c_str(), cudaGetErrorString(status));
+      LITERT_LOG(LITERT_INFO, "NVIDIA dispatch %s (c%d) step graph to %s: %s",
+                 name, dump_context_id_, path.c_str(),
+                 cudaGetErrorString(status));
     }
   }
 
@@ -9780,11 +9949,12 @@ class LiteRtDispatchInvocationContextT {
                  bytecode_.function_name.c_str());
       return;
     }
-    const std::string path = JoinPath(
-        dir, SanitizeCacheComponent(bytecode_.function_name) + ".json");
+    const std::string path = JoinPath(dir, GraphDebugTag() + ".json");
     if (WriteBinaryFile(path, info, std::strlen(info))) {
-      LITERT_LOG(LITERT_INFO, "NVIDIA dispatch wrote engine info for %s to %s",
-                 bytecode_.function_name.c_str(), path.c_str());
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch wrote engine info for %s (c%d) to %s",
+                 bytecode_.function_name.c_str(), dump_context_id_,
+                 path.c_str());
     }
   }
 
@@ -9849,28 +10019,15 @@ class LiteRtDispatchInvocationContextT {
   }
 
   static std::string DumpOutputsDir() {
-    const char* spec = DumpOutputsSpec();
-    if (spec == nullptr) return "";
-    const char* colon = std::strchr(spec, ':');
-    return colon == nullptr ? std::string(spec) : std::string(spec, colon);
+    return litert::nvidia::ParseDumpOutputsSpec(DumpOutputsSpec()).dir;
   }
 
   static int DumpOutputsMaxSteps() {
-    const char* spec = DumpOutputsSpec();
-    const char* colon = spec == nullptr ? nullptr : std::strchr(spec, ':');
-    if (colon == nullptr) return 8;
-    const int steps = std::atoi(colon + 1);
-    return steps > 0 ? steps : 8;
+    return litert::nvidia::ParseDumpOutputsSpec(DumpOutputsSpec()).max_steps;
   }
 
   static size_t DumpOutputsMaxBytes() {
-    const char* spec = DumpOutputsSpec();
-    const char* colon = spec == nullptr ? nullptr : std::strchr(spec, ':');
-    const char* second =
-        colon == nullptr ? nullptr : std::strchr(colon + 1, ':');
-    if (second == nullptr) return size_t{16} << 20;
-    const long mb = std::atol(second + 1);
-    return (mb > 0 ? static_cast<size_t>(mb) : size_t{16}) << 20;
+    return litert::nvidia::ParseDumpOutputsSpec(DumpOutputsSpec()).max_bytes;
   }
 
   static uint64_t NextDumpOutputsSeq() {
@@ -10021,6 +10178,33 @@ class LiteRtDispatchInvocationContextT {
   static int NextDumpContextId() {
     static std::atomic<int> next{0};
     return next.fetch_add(1);
+  }
+  static int NextFunctionOrdinal(const std::string& function_name) {
+    static auto* mutex = new std::mutex();
+    static auto* counts = new std::unordered_map<std::string, int>();
+    std::lock_guard<std::mutex> lock(*mutex);
+    return (*counts)[function_name]++;
+  }
+  std::string GraphDebugTag() const {
+    return litert::nvidia::FormatGraphDebugTag(
+        SanitizeCacheComponent(bytecode_.function_name), function_ordinal_,
+        dump_context_id_);
+  }
+  void WriteGraphDebugHeader(FILE* out) {
+    if (!model_basename_.empty()) {
+      std::fprintf(
+          out,
+          "# context c%d function %s inputs %zu outputs %zu dims %s model %s\n",
+          dump_context_id_, bytecode_.function_name.c_str(),
+          bytecode_.input_names.size(), bytecode_.output_names.size(),
+          DumpInputDims().c_str(), model_basename_.c_str());
+    } else {
+      std::fprintf(out,
+                   "# context c%d function %s inputs %zu outputs %zu dims %s\n",
+                   dump_context_id_, bytecode_.function_name.c_str(),
+                   bytecode_.input_names.size(), bytecode_.output_names.size(),
+                   DumpInputDims().c_str());
+    }
   }
 
   void DumpDeviceBufferTop(const std::string& name,
@@ -10319,6 +10503,13 @@ class LiteRtDispatchInvocationContextT {
   std::unordered_map<std::string, size_t> tensor_bytes_;
   bool resident_has_run_ = false;
   litert::nvidia::TensorRtBytecode bytecode_;
+  // Declared after `bytecode_` so both initialize from the moved bytecode
+  // before DetachSerializedBacking() resets `bytecode_.weight_store`.
+  const int function_ordinal_ = NextFunctionOrdinal(bytecode_.function_name);
+  const std::string model_basename_ =
+      bytecode_.weight_store.has_value()
+          ? litert::nvidia::PathBasename(bytecode_.weight_store->source_path)
+          : std::string();
   litert::nvidia::MemoryProfiler memory_profiler_;
   litert::nvidia::TensorRtLogger logger_;
   // The device memory of the engine's weight store outlives the engine, and
@@ -10769,6 +10960,243 @@ static const LiteRtCustomTensorBufferHandlersDef_V1 NvidiaTensorBufferHandlers =
         .supported_buffer_types = {kNvidiaCudaTensorBufferType},
     };
 
+LiteRtStatus CopyNvidiaTensorBuffers(
+    const LiteRtRuntimeContext* runtime_context,
+    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
+  if (num_copies == 0) {
+    return kLiteRtStatusOk;
+  }
+  if (copies == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (size_t i = 0; i < num_copies; ++i) {
+    if (copies[i].src == nullptr || copies[i].dst == nullptr ||
+        copies[i].size == 0) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+  }
+  if (runtime_context == nullptr ||
+      runtime_context->get_tensor_buffer_type == nullptr ||
+      runtime_context->get_tensor_buffer_tensor_type == nullptr ||
+      runtime_context->get_tensor_buffer_packed_size == nullptr ||
+      runtime_context->get_tensor_buffer_size == nullptr ||
+      runtime_context->get_tensor_buffer_offset == nullptr ||
+      runtime_context->get_tensor_buffer_custom_tensor_buffer_handle ==
+          nullptr ||
+      runtime_context->has_tensor_buffer_event == nullptr ||
+      runtime_context->get_tensor_buffer_event == nullptr ||
+      runtime_context->wait_event == nullptr) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  RelaxedCaptureScope relaxed_capture(/*always=*/true);
+
+  std::unordered_map<LiteRtTensorBuffer,
+                     litert::nvidia::TensorBufferCopyBufferMeta>
+      inspected;
+  auto inspect_buffer =
+      [&](LiteRtTensorBuffer buffer,
+          litert::nvidia::TensorBufferCopyBufferMeta* out) -> LiteRtStatus {
+    auto cached = inspected.find(buffer);
+    if (cached != inspected.end()) {
+      *out = cached->second;
+      return kLiteRtStatusOk;
+    }
+    litert::nvidia::TensorBufferCopyBufferMeta meta;
+    meta.buffer = buffer;
+    LITERT_RETURN_IF_ERROR(
+        runtime_context->get_tensor_buffer_type(buffer, &meta.buffer_type));
+    LITERT_RETURN_IF_ERROR(runtime_context->get_tensor_buffer_tensor_type(
+        buffer, &meta.tensor_type));
+    LITERT_RETURN_IF_ERROR(runtime_context->get_tensor_buffer_packed_size(
+        buffer, &meta.packed_size));
+    if (meta.buffer_type == kNvidiaCudaTensorBufferType) {
+      LITERT_RETURN_IF_ERROR(runtime_context->get_tensor_buffer_size(
+          buffer, &meta.allocation_size));
+      LITERT_RETURN_IF_ERROR(runtime_context->get_tensor_buffer_offset(
+          buffer, &meta.buffer_offset));
+      HwMemoryHandle handle = nullptr;
+      LITERT_RETURN_IF_ERROR(
+          runtime_context->get_tensor_buffer_custom_tensor_buffer_handle(
+              buffer, &handle));
+      meta.handle = handle;
+      if (handle != nullptr) {
+        CudaTensorBufferRegistry::Get().QueryBufferInfo(
+            handle, &meta.registered_device_bytes, &meta.has_snapshot);
+        if (meta.buffer_offset <= meta.allocation_size &&
+            meta.packed_size <= meta.allocation_size - meta.buffer_offset) {
+          auto view = litert::nvidia::ResolveCudaTensorBufferView(
+              handle, meta.allocation_size, meta.buffer_offset,
+              meta.packed_size);
+          if (view.HasValue()) {
+            cudaPointerAttributes attributes{};
+            const cudaError_t attr_status =
+                cudaPointerGetAttributes(&attributes, *view);
+            if (attr_status == cudaSuccess &&
+                attributes.devicePointer != nullptr &&
+                (attributes.type == cudaMemoryTypeDevice ||
+                 attributes.type == cudaMemoryTypeManaged)) {
+              meta.is_cuda_device_memory = true;
+              meta.device = attributes.device;
+            } else {
+              static_cast<void>(cudaGetLastError());
+            }
+          }
+        }
+      }
+    }
+    inspected.emplace(buffer, meta);
+    *out = meta;
+    return kLiteRtStatusOk;
+  };
+
+  std::vector<litert::nvidia::TensorBufferCopyEntryMeta> entries;
+  entries.reserve(num_copies);
+  for (size_t i = 0; i < num_copies; ++i) {
+    litert::nvidia::TensorBufferCopyEntryMeta entry;
+    LITERT_RETURN_IF_ERROR(inspect_buffer(copies[i].src, &entry.src));
+    LITERT_RETURN_IF_ERROR(inspect_buffer(copies[i].dst, &entry.dst));
+    entry.src_offset = copies[i].src_offset;
+    entry.dst_offset = copies[i].dst_offset;
+    entry.size = copies[i].size;
+    entries.push_back(entry);
+  }
+
+  const bool step_ahead_active = StepAheadRegistry::Get().AnyActive(
+      std::this_thread::get_id(), InvocationStreams::Get().SeveralThreads());
+  std::vector<litert::nvidia::ResolvedTensorBufferCopy> resolved;
+  LITERT_RETURN_IF_ERROR(litert::nvidia::ValidateAndResolveTensorBufferCopies(
+      entries, step_ahead_active, &resolved));
+
+  // Wait for producer events on every unique buffer after validation passes.
+  std::unordered_set<LiteRtTensorBuffer> waited_buffers;
+  std::unordered_set<LiteRtEvent> waited_events;
+  auto wait_buffer_event = [&](LiteRtTensorBuffer buffer) -> LiteRtStatus {
+    if (!waited_buffers.insert(buffer).second) {
+      return kLiteRtStatusOk;
+    }
+    bool has_event = false;
+    LITERT_RETURN_IF_ERROR(
+        runtime_context->has_tensor_buffer_event(buffer, &has_event));
+    if (!has_event) {
+      return kLiteRtStatusOk;
+    }
+    LiteRtEvent event = nullptr;
+    LITERT_RETURN_IF_ERROR(
+        runtime_context->get_tensor_buffer_event(buffer, &event));
+    if (event != nullptr && waited_events.insert(event).second) {
+      LITERT_RETURN_IF_ERROR(
+          runtime_context->wait_event(event, /*timeout_in_ms=*/-1));
+    }
+    return kLiteRtStatusOk;
+  };
+  for (size_t i = 0; i < num_copies; ++i) {
+    LITERT_RETURN_IF_ERROR(wait_buffer_event(copies[i].src));
+    LITERT_RETURN_IF_ERROR(wait_buffer_event(copies[i].dst));
+  }
+
+  const int target_device = resolved[0].device;
+  int previous_device = -1;
+  LITERT_RETURN_IF_ERROR(CudaStatus(cudaGetDevice(&previous_device),
+                                    "cudaGetDevice tensor buffer copy"));
+  struct ScopedDeviceRestore {
+    int device = -1;
+    bool restore = false;
+    ~ScopedDeviceRestore() {
+      if (restore) {
+        static_cast<void>(cudaSetDevice(device));
+      }
+    }
+  } device_restore{previous_device, previous_device != target_device};
+  if (device_restore.restore) {
+    LITERT_RETURN_IF_ERROR(CudaStatus(cudaSetDevice(target_device),
+                                      "cudaSetDevice tensor buffer copy"));
+  }
+
+  LITERT_RETURN_IF_ERROR(
+      CudaStatus(InvocationStreams::Get().SynchronizeInvocations(),
+                 "synchronizing invocations before tensor buffer copy"));
+
+  struct HandleRange {
+    void* handle = nullptr;
+    size_t alloc_bytes = 0;
+  };
+  std::vector<HandleRange> all_handles;
+  std::unordered_map<void*, size_t> all_handle_index;
+  std::vector<HandleRange> dst_handles;
+  std::unordered_map<void*, size_t> dst_handle_index;
+  auto note_handle = [](std::vector<HandleRange>& list,
+                        std::unordered_map<void*, size_t>& index, void* handle,
+                        size_t alloc_bytes) {
+    auto it = index.find(handle);
+    if (it == index.end()) {
+      index.emplace(handle, list.size());
+      list.push_back(HandleRange{handle, alloc_bytes});
+    } else if (alloc_bytes > list[it->second].alloc_bytes) {
+      list[it->second].alloc_bytes = alloc_bytes;
+    }
+  };
+  for (const auto& entry : entries) {
+    note_handle(all_handles, all_handle_index, entry.src.handle,
+                entry.src.allocation_size);
+    note_handle(all_handles, all_handle_index, entry.dst.handle,
+                entry.dst.allocation_size);
+    note_handle(dst_handles, dst_handle_index, entry.dst.handle,
+                entry.dst.allocation_size);
+  }
+
+  LiteRtStatus status = kLiteRtStatusOk;
+  auto& buffer_registry = CudaTensorBufferRegistry::Get();
+  // Upload pending host writes for all sources AND destinations first, so a
+  // partial write into a destination preserves host-written bytes outside the
+  // copied slice and same-buffer copies observe the host writes.
+  for (const HandleRange& range : all_handles) {
+    const bool had_host_write = buffer_registry.AnyHostNewer(range.handle);
+    status = buffer_registry.Upload(range.handle, /*stream=*/nullptr, nullptr);
+    if (status != kLiteRtStatusOk) {
+      break;
+    }
+    if (had_host_write) {
+      FusedGreedyRegistry::Get().ForgetRange(range.handle, range.alloc_bytes);
+      GlobalFusedTopKRegistry().ForgetRange(range.handle, range.alloc_bytes);
+      StepHandoffRegistry::Get().ForgetRange(range.handle, range.alloc_bytes);
+    }
+  }
+
+  if (status == kLiteRtStatusOk) {
+    for (const HandleRange& range : dst_handles) {
+      buffer_registry.Discard(range.handle);
+      FusedGreedyRegistry::Get().ForgetRange(range.handle, range.alloc_bytes);
+      GlobalFusedTopKRegistry().ForgetRange(range.handle, range.alloc_bytes);
+      DraftFeedRegistry::Get().ForgetRange(range.handle, range.alloc_bytes);
+      StepHandoffRegistry::Get().ForgetRange(range.handle, range.alloc_bytes);
+    }
+
+    const std::vector<litert::nvidia::TensorBufferCopyBatch> batches =
+        litert::nvidia::PlanTensorBufferCopyBatches(resolved,
+                                                    kLiteRtNvidiaMaxCopies);
+    for (const litert::nvidia::TensorBufferCopyBatch& batch : batches) {
+      LiteRtNvidiaCopy batch_copies[kLiteRtNvidiaMaxCopies];
+      for (size_t i = 0; i < batch.count; ++i) {
+        const auto& copy = resolved[batch.begin + i];
+        batch_copies[i] = LiteRtNvidiaCopy{copy.dst, copy.src, copy.bytes};
+      }
+      const cudaError_t launch_status = LiteRtNvidiaLaunchCopies(
+          batch_copies, static_cast<int32_t>(batch.count), /*stream=*/nullptr);
+      if (launch_status != cudaSuccess) {
+        status = CudaStatus(launch_status,
+                            "LiteRtNvidiaLaunchCopies tensor buffer copy");
+        break;
+      }
+    }
+  }
+
+  const LiteRtStatus sync_status =
+      CudaStatus(cudaStreamSynchronize(nullptr),
+                 "cudaStreamSynchronize tensor buffer copy");
+  return status != kLiteRtStatusOk ? status : sync_status;
+}
+
 }  // namespace
 
 extern "C" LiteRtStatus LiteRtDispatchNvidiaGreedySamplerCreate(
@@ -10852,6 +11280,11 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesSelect(
   return SelectNvidiaTopKCandidates(
       static_cast<NvidiaTopKCandidatesContext*>(selector), logits, rows,
       vocab_size, k, ids, values, row_flags);
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaCopyTensorBuffers(
+    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
+  return CopyNvidiaTensorBuffers(static_runtime_context, copies, num_copies);
 }
 
 extern "C" LiteRtStatus LiteRtDispatchNvidiaStepSamplerSet(int32_t k, float p,
