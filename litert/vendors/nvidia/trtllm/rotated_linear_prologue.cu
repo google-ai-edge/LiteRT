@@ -22,6 +22,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_limits.h"
 #include "litert/vendors/nvidia/trtllm/rotated_linear_rotation.cuh"
 
 namespace litert::nvidia::rotated_linear_prologue {
@@ -30,7 +31,7 @@ namespace {
 constexpr int kReduceThreads = 256;
 constexpr int kReduceWarps = kReduceThreads / kWarpSize;
 constexpr int32_t kMaxInputSize = 8192;
-constexpr int32_t kMaxFactor = 256;
+constexpr int32_t kMaxFactor = kLiteRtNvidiaRotatedLinearPrologueMaxFactor;
 // Default per-block dynamic shared memory threshold before opting in to the
 // extended per-block shared memory limit (static smem is <= 1.1 KiB, so 44 KiB
 // dynamic stays safely below the 48 KiB default across SM 8.x/12.0).
