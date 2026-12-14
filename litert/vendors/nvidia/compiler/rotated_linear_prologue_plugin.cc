@@ -27,6 +27,7 @@
 #include "driver_types.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_limits.h"
 
 namespace litert::nvidia {
 namespace {
@@ -41,7 +42,7 @@ constexpr char kEmitField[] = "emit";
 constexpr char kEmitRowScaleField[] = "emit_row_scale";
 constexpr char kEmitRowSumField[] = "emit_row_sum";
 constexpr int32_t kFields = 6;
-constexpr int32_t kMaxFactor = 256;
+constexpr int32_t kMaxFactor = kLiteRtNvidiaRotatedLinearPrologueMaxFactor;
 
 bool ValidPluginParams(int32_t d, int32_t two_stage, int32_t quant,
                        int32_t emit, int32_t emit_row_scale,

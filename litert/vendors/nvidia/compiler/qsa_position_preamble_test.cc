@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -256,6 +257,221 @@ TEST(QsaPositionPreambleTest, Int32SignByClampIsTheSign) {
   static_assert(Int32SignByClamp(-7) == -1);
   static_assert(Int32SignByClamp(0) == 0);
   static_assert(Int32SignByClamp(7) == 1);
+}
+
+// A drafter-shaped step graph without QSA composites: an INT32 positions input
+// and a float embeddings input, a radix division chain on positions with
+// SIGN/SELECT/GATHER, plus an optional unrelated INT32 `cache_slot` input with
+// its own SIGN/SELECT/GATHER that must stay out.
+struct StepPreamble {
+  Graph graph;
+  LiteRtTensorT* positions = nullptr;
+  LiteRtTensorT* embeddings = nullptr;
+  LiteRtTensorT* cache_slot = nullptr;
+  LiteRtOpT* pos_sign = nullptr;
+  LiteRtOpT* pos_select = nullptr;
+  LiteRtOpT* pos_lookup = nullptr;
+  LiteRtOpT* slot_sign = nullptr;
+  LiteRtOpT* slot_select = nullptr;
+  LiteRtOpT* slot_lookup = nullptr;
+
+  StepPreamble(const char* pos_name = "mtp_step_input_pos",
+               const char* emb_name = "mtp_step_embeddings",
+               LiteRtElementType pos_type = kI32,
+               LiteRtElementType emb_type = kF32, bool with_slot_ops = true) {
+    if (emb_name != nullptr) {
+      embeddings = &graph.Input(emb_name, emb_type, {1, kSteps, kWidth});
+    }
+    if (pos_name != nullptr) {
+      positions = &graph.Input(pos_name, pos_type, {kSteps});
+    }
+    LiteRtTensorT* pos_src = positions != nullptr
+                                 ? positions
+                                 : &graph.Input("other", kI32, {kSteps});
+    auto& pos_2d = graph.Tensor("pos_2d", kI32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflReshape,
+             {pos_src, &graph.Constant("shape_2d", {1, kSteps})}, {&pos_2d});
+    auto& clamped = graph.Tensor("clamped", kI32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflMaximum, {&pos_2d, &graph.Constant("zero", {0})},
+             {&clamped});
+    auto& div = graph.Tensor("div", kI32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflDiv, {&clamped, &graph.Constant("radix", {64})},
+             {&div});
+    auto& rem = graph.Tensor("rem", kI32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflFloorMod,
+             {&clamped, &graph.Constant("radix_m", {64})}, {&rem});
+    auto& signs = graph.Tensor("signs", kI32, {1, kSteps});
+    pos_sign = &graph.Op(kLiteRtOpCodeTflSign, {&rem}, {&signs});
+    auto& ne_zero = graph.Tensor("ne_zero", kBool, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflNotEqual, {&rem, &graph.Constant("z1", {0})},
+             {&ne_zero});
+    auto& ne_one = graph.Tensor("ne_one", kBool, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflNotEqual, {&signs, &graph.Constant("one", {1})},
+             {&ne_one});
+    auto& adjust = graph.Tensor("adjust", kBool, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflLogicalAnd, {&ne_zero, &ne_one}, {&adjust});
+    auto& adjusted = graph.Tensor("adjusted", kI32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSub, {&div, &graph.Constant("sub_one", {1})},
+             {&adjusted});
+    auto& picked = graph.Tensor("picked", kI32, {1, kSteps});
+    pos_select = &graph.Op(kLiteRtOpCodeTflSelect, {&adjust, &adjusted, &div},
+                           {&picked});
+    auto& indices = graph.Tensor("indices", kI32, {kSteps});
+    graph.Op(kLiteRtOpCodeTflReshape,
+             {&picked, &graph.Constant("shape_1d", {kSteps})}, {&indices});
+    auto& table = graph.Zeros("table", kF32, {kRows, kWidth}, kTableBytes);
+    pos_lookup = &Gather(graph, table, indices);
+    auto& factors = graph.Tensor("factors", kF32, {kSteps, kWidth});
+    graph.Op(kLiteRtOpCodeTflMul,
+             {pos_lookup->Outputs().front(), pos_lookup->Outputs().front()},
+             {&factors});
+    graph.Output(factors);
+
+    if (with_slot_ops) {
+      cache_slot = &graph.Input("mtp_step_cache_slot", kI32, {kSteps});
+      auto& slot_signs = graph.Tensor("slot_signs", kI32, {kSteps});
+      slot_sign = &graph.Op(kLiteRtOpCodeTflSign, {cache_slot}, {&slot_signs});
+      auto& slot_cond = graph.Tensor("slot_cond", kBool, {kSteps});
+      graph.Op(kLiteRtOpCodeTflNotEqual,
+               {&slot_signs, &graph.Constant("slot_one", {1})}, {&slot_cond});
+      auto& slot_picked = graph.Tensor("slot_picked", kI32, {kSteps});
+      slot_select =
+          &graph.Op(kLiteRtOpCodeTflSelect,
+                    {&slot_cond, cache_slot, &slot_signs}, {&slot_picked});
+      auto& slot_table =
+          graph.Zeros("slot_table", kF32, {kRows, kWidth}, kTableBytes);
+      slot_lookup = &Gather(graph, slot_table, slot_picked);
+      auto& slot_out = graph.Tensor("slot_out", kF32, {kSteps, kWidth});
+      graph.Op(kLiteRtOpCodeTflMul,
+               {slot_lookup->Outputs().front(), slot_lookup->Outputs().front()},
+               {&slot_out});
+      graph.Output(slot_out);
+    }
+  }
+};
+
+TEST(QsaPositionPreambleTest,
+     AStepGraphWithoutAQsaCompositeTakesOnlyItsPositionCone) {
+  for (const auto& [pos_name, emb_name, emb_type] :
+       std::vector<std::tuple<const char*, const char*, LiteRtElementType>>{
+           {"mtp_step_input_pos", "mtp_step_embeddings", kF32},
+           {"mtp_prime_input_pos:0", "mtp_prime_embeddings:0", kF32},
+           {"positions", "embeddings", kLiteRtElementTypeFloat16},
+           {"decode_positions", "decode_embeddings",
+            kLiteRtElementTypeBFloat16}}) {
+    StepPreamble step(pos_name, emb_name, kI32, emb_type);
+    EXPECT_FALSE(HasQsaComposite(View(step.graph)));
+    EXPECT_TRUE(QsaPositionPreambleOps(View(step.graph)).empty());
+    // Takes the position-cone SIGN, SELECT, GATHER; excludes everything
+    // reached from cache_slot.
+    const std::unordered_set<LiteRtOp> want = {step.pos_sign, step.pos_select,
+                                               step.pos_lookup};
+    EXPECT_EQ(PositionPreambleOps(View(step.graph)), want)
+        << pos_name << " " << emb_name;
+  }
+}
+
+TEST(QsaPositionPreambleTest,
+     PositionPreambleOpsMatchesBaseByteForByteWithQsaComposite) {
+  for (const char* name :
+       {"odml.qsa_indexer_update", "odml.sparse_sdpa_transposed"}) {
+    // Preamble has no `embeddings` input and its SELECT reads an unrelated
+    // input `lower`; with a QSA composite it still returns the exact base set.
+    Preamble preamble;
+    AddComposite(preamble.graph, name, *preamble.x);
+    EXPECT_EQ(PositionPreambleOps(View(preamble.graph)),
+              QsaPositionPreambleOps(View(preamble.graph)))
+        << name;
+  }
+}
+
+TEST(QsaPositionPreambleTest, StepGraphPreambleGateRejectsOtherGraphs) {
+  // Missing embeddings (vision encoder / embedder), only per_layer_embeddings
+  // (per-layer embedder), missing positions, float positions, or mismatched
+  // signature key suffixes.
+  for (const auto& [pos_name, emb_name, pos_type] :
+       std::vector<std::tuple<const char*, const char*, LiteRtElementType>>{
+           {"mtp_step_input_pos", nullptr, kI32},
+           {"mtp_step_input_pos", "decode_per_layer_embeddings", kI32},
+           {"mtp_step_input_pos", "mtp_embeddings_extra", kI32},
+           {nullptr, "mtp_step_embeddings", kI32},
+           {"mtp_step_input_pos_2", "mtp_step_embeddings", kI32},
+           {"mtp_step_input_pos", "mtp_step_embeddings", kF32},
+       }) {
+    StepPreamble step(pos_name, emb_name, pos_type, kF32,
+                      /*with_slot_ops=*/false);
+    EXPECT_TRUE(PositionPreambleOps(View(step.graph)).empty())
+        << (pos_name ? pos_name : "null") << " "
+        << (emb_name ? emb_name : "null");
+  }
+}
+
+TEST(QsaPositionPreambleTest, StepGraphPreambleRejectsOpsOutsidePositionCone) {
+  StepPreamble step("mtp_step_input_pos", "mtp_step_embeddings", kI32, kF32,
+                    /*with_slot_ops=*/false);
+  const std::unordered_set<LiteRtOp> base_want = {
+      step.pos_sign, step.pos_select, step.pos_lookup};
+
+  // A SELECT mixing a cone tensor with another runtime input (like `lower`)
+  // and a GATHER reading its output must stay out.
+  auto& other = step.graph.Input("other_i32", kI32, {kSteps});
+  auto& cond = step.graph.Tensor("mix_cond", kBool, {kSteps});
+  step.graph.Op(kLiteRtOpCodeTflNotEqual,
+                {step.positions, &step.graph.Constant("z2", {0})}, {&cond});
+  auto& mixed = step.graph.Tensor("mixed", kI32, {kSteps});
+  step.graph.Op(kLiteRtOpCodeTflSelect, {&cond, &other, step.positions},
+                {&mixed});
+  auto& small_table =
+      step.graph.Zeros("small_table", kF32, {kRows, kWidth}, kTableBytes);
+  auto& mixed_gather = Gather(step.graph, small_table, mixed);
+  auto& mixed_use = step.graph.Tensor("mixed_use", kF32, {kSteps, kWidth});
+  step.graph.Op(
+      kLiteRtOpCodeTflMul,
+      {mixed_gather.Outputs().front(), mixed_gather.Outputs().front()},
+      {&mixed_use});
+  step.graph.Output(mixed_use);
+
+  // A SIGN and SELECT reading only constants must stay out.
+  auto& c_in = step.graph.Constant("c_in", std::vector<int32_t>(kSteps, 1));
+  auto& c_sign = step.graph.Tensor("c_sign", kI32, {kSteps});
+  step.graph.Op(kLiteRtOpCodeTflSign, {&c_in}, {&c_sign});
+  auto& c_cond = step.graph.Zeros("c_cond", kBool, {kSteps}, kSteps);
+  auto& c_sel = step.graph.Tensor("c_sel", kI32, {kSteps});
+  step.graph.Op(kLiteRtOpCodeTflSelect, {&c_cond, &c_in, &c_in}, {&c_sel});
+  step.graph.Output(c_sign);
+  step.graph.Output(c_sel);
+
+  // A GATHER over a table larger than kMaxPositionTableBytes (16 MiB) must
+  // stay out even with cone indices.
+  constexpr int kOverRows =
+      kMaxPositionTableBytes / (kWidth * sizeof(float)) + 1;
+  auto& huge =
+      step.graph.Zeros("huge", kF32, {kOverRows, kWidth},
+                       static_cast<size_t>(kOverRows) * kWidth * sizeof(float));
+  auto& huge_gather = Gather(step.graph, huge, *step.positions);
+  auto& huge_use = step.graph.Tensor("huge_use", kF32, {kSteps, kWidth});
+  step.graph.Op(kLiteRtOpCodeTflMul,
+                {huge_gather.Outputs().front(), huge_gather.Outputs().front()},
+                {&huge_use});
+  step.graph.Output(huge_use);
+
+  // A GATHER whose output is a graph output must stay out even with cone
+  // indices.
+  auto& out_gather = Gather(step.graph, small_table, *step.positions);
+  step.graph.Output(*out_gather.Outputs().front());
+
+  // A SELECT reading a cone condition and constants IS in the cone.
+  auto& const_branch_sel =
+      step.graph.Tensor("const_branch_sel", kI32, {kSteps});
+  auto& c_zero = step.graph.Constant("c_zero", std::vector<int32_t>(kSteps, 0));
+  auto& sel_const =
+      step.graph.Op(kLiteRtOpCodeTflSelect, {&cond, &c_zero, step.positions},
+                    {&const_branch_sel});
+  step.graph.Output(const_branch_sel);
+
+  auto want = base_want;
+  want.insert(&sel_const);
+  EXPECT_EQ(PositionPreambleOps(View(step.graph)), want);
 }
 
 }  // namespace
