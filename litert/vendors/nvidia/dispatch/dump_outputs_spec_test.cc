@@ -122,5 +122,28 @@ TEST(DumpOutputsSpecTest, ShortStringsAreSafe) {
   EXPECT_EQ(ParseDumpOutputsSpec("C:").dir, "C");
 }
 
+TEST(DumpOutputsSpecTest, GraphDebugTagDisambiguatesMultiModelFunctions) {
+  // First context for a function keeps the bare name (single-model compat).
+  EXPECT_EQ(FormatGraphDebugTag("tensorrt_partition_1", 0, 1),
+            "tensorrt_partition_1");
+  // Second model reusing the same function name gets a non-colliding suffix
+  // that does not match "<bare>_" DOT prefixes.
+  const std::string second = FormatGraphDebugTag("tensorrt_partition_1", 1, 6);
+  EXPECT_EQ(second, "tensorrt_partition_1.c6");
+  EXPECT_EQ(second.rfind("tensorrt_partition_1_", 0), std::string::npos);
+  EXPECT_EQ(FormatGraphDebugTag("tensorrt_partition_0", 2, 9),
+            "tensorrt_partition_0.c9");
+}
+
+TEST(DumpOutputsSpecTest, PathBasenameHandlesPosixAndWindowsPaths) {
+  EXPECT_EQ(PathBasename(""), "");
+  EXPECT_EQ(PathBasename("/"), "");
+  EXPECT_EQ(PathBasename("model.litertlm"), "model.litertlm");
+  EXPECT_EQ(PathBasename("/a/b/model.litertlm"), "model.litertlm");
+  EXPECT_EQ(PathBasename("/a/b/dir/"), "dir");
+  EXPECT_EQ(PathBasename(R"(C:\models\drafter.tflite)"), "drafter.tflite");
+  EXPECT_EQ(PathBasename(R"(C:\models\dir\)"), "dir");
+}
+
 }  // namespace
 }  // namespace litert::nvidia

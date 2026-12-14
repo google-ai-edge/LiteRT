@@ -92,6 +92,42 @@ inline DumpOutputsConfig ParseDumpOutputsSpec(const char* spec) {
   return config;
 }
 
+// Formats the per-context file tag shared by CUDA graph autopsy, timeline,
+// DOT, and engine-info dumps. The first context for a given sanitized function
+// name (`function_ordinal == 0`) keeps the bare name so single-model captures
+// match existing tooling; later contexts sharing the same function name (such
+// as a drafter beside a base model in one process) append ".c<context_id>"
+// using '.' rather than '_' so "<tag>_" DOT prefix matching never collides.
+inline std::string FormatGraphDebugTag(const std::string& sanitized_function,
+                                       int function_ordinal, int context_id) {
+  if (function_ordinal <= 0) {
+    return sanitized_function;
+  }
+  return sanitized_function + ".c" + std::to_string(context_id);
+}
+
+// Extracts the trailing filename component from a POSIX or Windows path, or
+// returns an empty string when empty.
+inline std::string PathBasename(const std::string& path) {
+  if (path.empty()) {
+    return {};
+  }
+  size_t end = path.size();
+  while (end > 0 &&
+         dump_outputs_spec_internal::IsPathSeparator(path[end - 1])) {
+    --end;
+  }
+  if (end == 0) {
+    return {};
+  }
+  size_t start = end;
+  while (start > 0 &&
+         !dump_outputs_spec_internal::IsPathSeparator(path[start - 1])) {
+    --start;
+  }
+  return path.substr(start, end - start);
+}
+
 }  // namespace litert::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_DISPATCH_DUMP_OUTPUTS_SPEC_H_
