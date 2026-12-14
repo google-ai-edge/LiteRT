@@ -2305,15 +2305,22 @@ TEST_P(BiasInputTest, QuantizationSucceeds) {
   }
 }
 
-// SUM does not keep the range of its input, so an int16 SUM needs its own
-// output scale.
-TEST(QuantizeSumTest, Int16OutputHasItsOwnScale) {
+// Builds a float SUM model over {1, 2, 3, 4}, which is either a graph input or
+// a constant, with calibration ranges for the input and for the sum.
+ModelT MakeFloatSumModel(bool constant_input) {
   ModelT model;
   model.version = TFLITE_SCHEMA_VERSION;
   auto axis_buffer = std::make_unique<BufferT>();
   axis_buffer->data = {0, 0, 0, 0};
   model.buffers.push_back(std::make_unique<BufferT>());
   model.buffers.push_back(std::move(axis_buffer));
+  if (constant_input) {
+    const float values[] = {1.f, 2.f, 3.f, 4.f};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(values);
+    auto input_buffer = std::make_unique<BufferT>();
+    input_buffer->data.assign(bytes, bytes + sizeof(values));
+    model.buffers.push_back(std::move(input_buffer));
+  }
 
   auto op_code = std::make_unique<OperatorCodeT>();
   op_code->builtin_code = BuiltinOperator_SUM;
@@ -2330,11 +2337,10 @@ TEST(QuantizeSumTest, Int16OutputHasItsOwnScale) {
     tensor->buffer = buffer;
     subgraph->tensors.push_back(std::move(tensor));
   };
-  add_tensor("input", TensorType_FLOAT32, {4}, 0);
+  add_tensor("input", TensorType_FLOAT32, {4}, constant_input ? 2 : 0);
   add_tensor("axis", TensorType_INT32, {1}, 1);
   add_tensor("output", TensorType_FLOAT32, {}, 0);
-  // Calibration results: input in [0, 1], sum in [0, 4].
-  for (const auto& [index, max] : {std::pair{0, 1.f}, std::pair{2, 4.f}}) {
+  for (const auto& [index, max] : {std::pair{0, 4.f}, std::pair{2, 10.f}}) {
     auto quantization = std::make_unique<QuantizationParametersT>();
     quantization->min = {0.f};
     quantization->max = {max};
@@ -2347,10 +2353,18 @@ TEST(QuantizeSumTest, Int16OutputHasItsOwnScale) {
   op->outputs = {2};
   op->builtin_options.Set(ReducerOptionsT());
   subgraph->operators.push_back(std::move(op));
-  subgraph->inputs = {0};
+  if (!constant_input) subgraph->inputs = {0};
   subgraph->outputs = {2};
   model.subgraphs.push_back(std::move(subgraph));
+  return model;
+}
 
+// SUM does not keep the range of its input, so an int16 SUM needs its own
+// output scale. A constant input still has the activation type.
+class QuantizeSumTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(QuantizeSumTest, Int16OutputHasItsOwnScale) {
+  ModelT model = MakeFloatSumModel(/*constant_input=*/GetParam());
   flatbuffers::FlatBufferBuilder builder;
   ::mlir::lite::internal::FailOnErrorReporter error_reporter;
   ASSERT_EQ(QuantizeModelAllOperators(&builder, &model, TensorType_FLOAT32,
@@ -2369,12 +2383,15 @@ TEST(QuantizeSumTest, Int16OutputHasItsOwnScale) {
     ++num_sums;
     const TensorT* input = graph->tensors[node->inputs[0]].get();
     const TensorT* output = graph->tensors[node->outputs[0]].get();
+    EXPECT_EQ(input->type, TensorType_INT16);
     EXPECT_EQ(output->type, TensorType_INT16);
-    EXPECT_FLOAT_EQ(input->quantization->scale[0], 1.f / 32767);
-    EXPECT_FLOAT_EQ(output->quantization->scale[0], 4.f / 32767);
+    EXPECT_FLOAT_EQ(input->quantization->scale[0], 4.f / 32767);
+    EXPECT_FLOAT_EQ(output->quantization->scale[0], 10.f / 32767);
   }
   EXPECT_EQ(num_sums, 1);
 }
+
+INSTANTIATE_TEST_SUITE_P(QuantizeSumTest, QuantizeSumTest, ::testing::Bool());
 
 }  // namespace
 }  // namespace optimize

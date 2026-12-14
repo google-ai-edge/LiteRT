@@ -1053,6 +1053,7 @@ OperatorProperty GetOperatorProperty(OpVariant op_variant, int number_of_bits) {
       property.inputs = {{0, tensor_property_default}};
       property.outputs = {{0, tensor_property_default}};
       property.version = 2;
+      property.quantize_input_as_activations = true;
       break;
     case BuiltinOperator_TANH: {
       property.inputs = {{0, tensor_property_default}};
