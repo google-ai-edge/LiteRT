@@ -655,6 +655,91 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfStepGraphs) {
   }
 }
 
+// ARG_MAX is admitted under the default policy only in its vocabulary-head
+// role (last axis over 1..8 rows of a FULLY_CONNECTED head's logits reaching
+// only graph outputs); non-head ARG_MAX and named policies leave it on CPU.
+TEST_F(CompilerAotTest, DefaultPolicyAdmitsArgMaxOnlyOnVocabularyHeads) {
+  using litert::nvidia::quant_test::Graph;
+  constexpr int kRows = 4;
+  constexpr int kDim = 64;
+  constexpr int kVocab = 512;
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto i32 = kLiteRtElementTypeInt32;
+  const auto i4 = kLiteRtElementTypeInt4;
+  auto attach_argmax_opts = [](LiteRtOpT& op) {
+    tflite::ArgMaxOptionsT opts;
+    opts.output_type = tflite::TensorType_INT32;
+    tflite::BuiltinOptionsUnion u;
+    u.Set(std::move(opts));
+    litert::internal::SetTflOptions(op, std::move(u));
+  };
+  {
+    // 8 EXPs + INT4 per-channel FULLY_CONNECTED head + ARG_MAX = 10 ops.
+    Graph graph;
+    auto* value = &graph.Input("hidden", f32, {1, kRows, kDim});
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {1, kRows, kDim});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_u;
+      exp_u.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_u));
+      value = &next;
+    }
+    auto& weights = graph.Zeros("lm_head_w", i4, {kVocab, kDim},
+                                static_cast<size_t>(kVocab) * kDim / 2);
+    std::vector<float> scales(kVocab, 0.25f);
+    std::vector<int64_t> zps(kVocab, 0);
+    weights.SetQarams(
+        MakePerChannelQuantization(scales, zps, /*quantized_dim=*/0, weights));
+    auto& logits = graph.Tensor("logits", f32, {1, kRows, kVocab});
+    auto& fc =
+        graph.Op(kLiteRtOpCodeTflFullyConnected, {value, &weights}, {&logits});
+    tflite::FullyConnectedOptionsT fc_opts;
+    fc_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    fc_opts.weights_format =
+        tflite::FullyConnectedOptionsWeightsFormat_DEFAULT;
+    fc_opts.keep_num_dims = true;
+    fc_opts.asymmetric_quantize_inputs = false;
+    tflite::BuiltinOptionsUnion fc_u;
+    fc_u.Set(std::move(fc_opts));
+    litert::internal::SetTflOptions(fc, std::move(fc_u));
+    auto& draft_ids = graph.Tensor("draft_ids", i32, {1, kRows});
+    auto& argmax = graph.Op(kLiteRtOpCodeTflArgMax,
+                            {&logits, &graph.Constant("axis", {-1})},
+                            {&draft_ids});
+    attach_argmax_opts(argmax);
+    graph.Output(draft_ids);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 10);
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 9);
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 1);
+    ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_DISABLE_OPS", "arg_max", 1), 0);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 9);
+    ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_DISABLE_OPS"), 0);
+  }
+  {
+    // 8 EXPs (large enough to form an island) + ARG_MAX without FC head:
+    // default policy leaves ARG_MAX on CPU; policy=all takes it.
+    Graph graph;
+    constexpr int kWidth = 4096;
+    auto* value = &graph.Input("scores", f32, {1, kRows, kWidth});
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {1, kRows, kWidth});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_u;
+      exp_u.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_u));
+      value = &next;
+    }
+    auto& indices = graph.Tensor("indices", i32, {1, kRows});
+    auto& argmax = graph.Op(kLiteRtOpCodeTflArgMax,
+                            {value, &graph.Constant("axis", {-1})}, {&indices});
+    attach_argmax_opts(argmax);
+    graph.Output(indices);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "all"), 9);
+  }
+}
+
 // The readers of a linear-attention state with several readers go to one
 // engine, or its composite stays on the CPU: an engine with a part of them
 // would update the state in place under the others.

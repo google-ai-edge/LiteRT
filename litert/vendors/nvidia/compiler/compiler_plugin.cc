@@ -57,6 +57,7 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/argmax_head.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
@@ -93,7 +94,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 64;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 65;
 
 enum class PartitionPolicy {
   kDefault,
@@ -2290,15 +2291,25 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                          /*default_value=*/true)
           ? litert::nvidia::PositionPreambleOps(graph)
           : std::unordered_set<LiteRtOp>();
+  // Vocabulary-head ARG_MAX (argmax_head.h): last-axis argmax over 1..8 rows
+  // of a FULLY_CONNECTED head's logits reaching only graph outputs. Other
+  // ARG_MAX ops stay on the CPU.
+  const std::unordered_set<LiteRtOp> argmax_heads =
+      policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet()
+          ? litert::nvidia::ArgMaxHeadOps(graph)
+          : std::unordered_set<LiteRtOp>();
   int position_preamble_op_count = 0;
+  int argmax_head_op_count = 0;
   std::vector<TrackedOpFate> tracked_ops;
   for (const auto& op : graph.Ops()) {
     ++total_ops;
     const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
     const bool listed = IsPolicyAllowedOp(op, policy) || engine_hash_op(op) ||
                         l2_clip_graph_op(op);
+    const bool in_position_preamble = position_preamble.count(op.Get()) != 0;
+    const bool in_argmax_head = argmax_heads.count(op.Get()) != 0;
     const bool policy_allowed =
-        listed || position_preamble.count(op.Get()) != 0;
+        listed || in_position_preamble || in_argmax_head;
     const bool env_disabled = IsEnvDisabledOp(op);
     if (const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
         tracked.kind != nullptr) {
@@ -2322,7 +2333,12 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
       if (max_selected_ops == 0 || candidate_ops.size() < max_selected_ops) {
         candidate_ops.push_back({op.Get(), 0});
         ++selected_op_count;
-        position_preamble_op_count += listed ? 0 : 1;
+        if (!listed && in_position_preamble) {
+          ++position_preamble_op_count;
+        }
+        if (!listed && in_argmax_head) {
+          ++argmax_head_op_count;
+        }
       } else {
         ++cap_rejected_op_count;
         ++cap_rejected_counts[op.Code()];
@@ -2355,6 +2371,12 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                "NVIDIA TensorRT-RTX position preamble: %d of the %zu table "
                "lookup, integer SELECT and SIGN ops run in the engine",
                position_preamble_op_count, position_preamble.size());
+  }
+  if (!argmax_heads.empty()) {
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX vocabulary-head ARG_MAX: %d of %zu ops "
+               "run in the engine",
+               argmax_head_op_count, argmax_heads.size());
   }
   for (const auto& [code, count] : unsupported_counts) {
     LITERT_LOG(LITERT_INFO, "NVIDIA TensorRT-RTX unsupported op: %s count=%d",

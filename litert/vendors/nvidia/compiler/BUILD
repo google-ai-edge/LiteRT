@@ -858,6 +858,19 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "argmax_plugin",
+    srcs = ["argmax_plugin.cc"],
+    hdrs = ["argmax_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/dispatch:greedy_sampler_kernel",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
 # Pure host predicates recognizing ARG_MAX over a vocabulary head, without
 # TensorRT.
 cc_library(
@@ -1636,6 +1649,8 @@ cc_library(
         "rotated_linear_lowering.inc",
     ],
     deps = [
+        ":argmax_head",
+        ":argmax_plugin",
         ":aux_stream_policy",
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
@@ -1928,6 +1943,7 @@ litert_dynamic_lib(
         "//litert:litert_friends",
     ],
     deps = [
+        ":argmax_head",
         ":aux_stream_policy",
         ":decomposition_source",
         ":qsa_position_preamble",

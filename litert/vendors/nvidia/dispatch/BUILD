@@ -422,6 +422,7 @@ litert_dispatch_api(
         "//litert/vendors/nvidia:memory_profile",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/compiler:argmax_plugin",
         "//litert/vendors/nvidia/compiler:cache_update_plugin",
         "//litert/vendors/nvidia/compiler:decode_attention_plugin",
         "//litert/vendors/nvidia/compiler:gated_delta_plugin",

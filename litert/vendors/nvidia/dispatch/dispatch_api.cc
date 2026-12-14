@@ -72,6 +72,7 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/argmax_plugin.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
@@ -5848,6 +5849,7 @@ class LiteRtDispatchInvocationContextT {
 
   Expected<void> DeserializeEngine() {
     litert::nvidia::EnsureSubbyteGemvPluginRegistered();
+    litert::nvidia::EnsureArgMaxPluginRegistered();
     litert::nvidia::EnsureRotatedLinearGemmGroupPluginRegistered();
     // Experimental: only an engine compiled with LITERT_NVIDIA_MEGAKERNEL set
     // holds this plugin.

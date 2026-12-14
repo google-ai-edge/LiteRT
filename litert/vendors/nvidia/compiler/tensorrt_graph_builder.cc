@@ -53,6 +53,8 @@
 #include "litert/compiler/cc/litert_op_options.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/argmax_head.h"
+#include "litert/vendors/nvidia/compiler/argmax_plugin.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
@@ -4512,6 +4514,52 @@ Expected<bool> IsTopkV2Supported(const Op& op) {
          dims.size() >= 2 && dims.back() >= (*k)[0];
 }
 
+// ARG_MAX over the last axis of a static float tensor into INT32 or INT64
+// indices, lowered through the CUDA argmax plugin with lowest-index tie
+// breaking.
+Expected<bool> IsArgMaxSupported(const Op& op) {
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor logits = op.Inputs()[0];
+  const Tensor axis_tensor = op.Inputs()[1];
+  const Tensor indices = op.Outputs()[0];
+  if (logits.HasWeights() || !IsFloatLike(logits.ElementType()) ||
+      logits.QTypeId() != kLiteRtQuantizationNone ||
+      !IsPositionElementType(indices.ElementType()) ||
+      indices.QTypeId() != kLiteRtQuantizationNone) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool logits_static, IsStaticRankedTensor(logits));
+  LITERT_ASSIGN_OR_RETURN(bool indices_static, IsStaticRankedTensor(indices));
+  if (!logits_static || !indices_static) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto logits_type, logits.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto out_type, indices.RankedTensorType());
+  const auto logits_dims = logits_type.Layout().Dimensions();
+  const auto out_dims = out_type.Layout().Dimensions();
+  if (logits_dims.empty() || out_dims.size() != logits_dims.size() - 1) {
+    return false;
+  }
+  const auto axis = argmax_head_internal::ReadIntScalarConstant(axis_tensor);
+  const int64_t rank = static_cast<int64_t>(logits_dims.size());
+  if (!axis.has_value() || (*axis != rank - 1 && *axis != -1)) {
+    return false;
+  }
+  constexpr int64_t kMaxArgMaxRows = 65535;
+  int64_t rows = 1;
+  for (size_t d = 0; d + 1 < logits_dims.size(); ++d) {
+    if (logits_dims[d] < 1 || out_dims[d] != logits_dims[d] ||
+        rows > kMaxArgMaxRows / logits_dims[d]) {
+      return false;
+    }
+    rows *= logits_dims[d];
+  }
+  const int64_t vocab = logits_dims.back();
+  return vocab >= 1 && vocab <= std::numeric_limits<int32_t>::max();
+}
+
 Expected<bool> IsReduceMaxSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
@@ -5997,14 +6045,22 @@ class TensorRtGraphBuilder {
         *reject_reason = "router logits has multiple consumers";
         return false;
       }
+    } else if (expected_sole_user != nullptr) {
+      const auto uses = target.Uses();
+      if (uses.size() != 1 || uses[0].user.Get() != expected_sole_user) {
+        *reject_reason = "logits tensor has unexpected consumers";
+        return false;
+      }
     } else if (!target.Uses().empty()) {
       *reject_reason = "output tensor has internal consumers";
       return false;
     }
+    const bool has_sole_user = expected_sole_user != nullptr;
     const auto sole_user_order_it =
-        is_router ? op_order_.find(expected_sole_user) : op_order_.end();
-    if (is_router && sole_user_order_it == op_order_.end()) {
-      *reject_reason = "absorbed softmax not in op order";
+        has_sole_user ? op_order_.find(expected_sole_user) : op_order_.end();
+    if (has_sole_user && sole_user_order_it == op_order_.end()) {
+      *reject_reason = is_router ? "absorbed softmax not in op order"
+                                 : "expected sole user not in op order";
       return false;
     }
 
@@ -6025,7 +6081,7 @@ class TensorRtGraphBuilder {
       }
       const auto def_order_it = op_order_.find(def->Get());
       if (def_order_it == op_order_.end() ||
-          (is_router && def_order_it->second >= sole_user_order_it->second) ||
+          (has_sole_user && def_order_it->second >= sole_user_order_it->second) ||
           unlowered_ops_.count(def->Get()) != 0 ||
           quant_regions_.count(def->Get()) != 0 ||
           hc_mix_projections_.count(def->Get()) != 0) {
@@ -6241,12 +6297,33 @@ class TensorRtGraphBuilder {
       }
     }
 
-    if (candidate_ports.empty()) return;
+    std::unordered_map<LiteRtTensor, LiteRtOp> argmax_by_logits;
+    std::vector<std::pair<Tensor, LiteRtOp>> argmax_targets;
+    LiteRtTensor trtllm_logits_tensor = nullptr;
+    if (trtllm_head.has_value() &&
+        trtllm_head->logits_output_port < outputs.size()) {
+      trtllm_logits_tensor = outputs[trtllm_head->logits_output_port].Get();
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflArgMax) {
+        continue;
+      }
+      const auto match = MatchArgMaxHead(op, &subgraph_outputs);
+      if (!match.has_value() || match->logits == trtllm_logits_tensor) {
+        continue;
+      }
+      argmax_by_logits[match->logits] = op.Get();
+      argmax_targets.emplace_back(op.Inputs()[0], op.Get());
+    }
+
+    if (candidate_ports.empty() && argmax_targets.empty()) return;
 
     const char* global_block_reason = Fp32LogitsGlobalBlockReason();
+    std::unordered_set<LiteRtTensor> handled_targets;
 
     for (size_t port : candidate_ports) {
       const Tensor& output = outputs[port];
+      handled_targets.insert(output.Get());
       const std::string out_name(output.Name());
       if (global_block_reason != nullptr) {
         LITERT_LOG(LITERT_INFO,
@@ -6254,17 +6331,52 @@ class TensorRtGraphBuilder {
                    out_name.c_str(), global_block_reason);
         continue;
       }
+      const auto argmax_it = argmax_by_logits.find(output.Get());
+      LiteRtOp sole_user =
+          argmax_it != argmax_by_logits.end() ? argmax_it->second : nullptr;
       Fp32LogitsPlan plan;
       std::string reject_reason;
-      if (!FindLogitsProducerBehind(
-              output, /*is_router=*/false, subgraph_outputs,
-              /*expected_sole_user=*/nullptr, &plan, &reject_reason)) {
+      if (!FindLogitsProducerBehind(output, /*is_router=*/false,
+                                    subgraph_outputs, sole_user, &plan,
+                                    &reject_reason)) {
         LITERT_LOG(LITERT_INFO,
                    "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
                    out_name.c_str(), reject_reason.c_str());
         continue;
       }
       fp32_logits_plans_[plan.producer] = std::move(plan);
+    }
+
+    for (const auto& [logits, argmax_op] : argmax_targets) {
+      if (!handled_targets.insert(logits.Get()).second) {
+        continue;
+      }
+      const std::string logits_name =
+          logits.Name().empty()
+              ? ("tensor_" + std::to_string(logits.TensorIndex()))
+              : std::string(logits.Name());
+      if (global_block_reason != nullptr) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
+                   logits_name.c_str(), global_block_reason);
+        continue;
+      }
+      Fp32LogitsPlan plan;
+      std::string reject_reason;
+      if (!FindLogitsProducerBehind(logits, /*is_router=*/false,
+                                    subgraph_outputs, argmax_op, &plan,
+                                    &reject_reason)) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
+                   logits_name.c_str(), reject_reason.c_str());
+        continue;
+      }
+      if (plan.output_name.empty()) {
+        plan.output_name = logits_name;
+      }
+      if (fp32_logits_plans_.count(plan.producer) == 0) {
+        fp32_logits_plans_[plan.producer] = std::move(plan);
+      }
     }
   }
 
@@ -6430,7 +6542,7 @@ class TensorRtGraphBuilder {
                    std::to_string(out_tensor.TensorIndex()))));
     if (plan.is_router) {
       fp32_router_logits_.insert(plan.target_tensor);
-    } else {
+    } else if (graph_outputs_.count(plan.target_tensor) != 0) {
       raw_output_map_[plan.target_tensor] = final_fp32;
     }
     tensor_map_[plan.target_tensor] = final_fp32;
@@ -14613,6 +14725,77 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(SetOutputTensor(op.Outputs()[0], values));
     return SetOutputTensor(op.Outputs()[1], layer->getOutput(1));
+  }
+
+  // Last-axis argmax over FP32 logits through the CUDA argmax plugin,
+  // preserving lowest-index tie breaking.
+  Expected<void> LowerArgMax(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    if (input->getType() != nvinfer1::DataType::kFLOAT) {
+      LITERT_ASSIGN_OR_RETURN(input,
+                              AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+    }
+    const auto in_dims = input->getDimensions();
+    if (in_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "ARG_MAX requires a non-scalar input tensor");
+    }
+    constexpr int64_t kMaxArgMaxRows = 65535;
+    const int64_t vocab = in_dims.d[in_dims.nbDims - 1];
+    int64_t rows = 1;
+    for (int i = 0; i + 1 < in_dims.nbDims; ++i) {
+      if (in_dims.d[i] < 1 || rows > kMaxArgMaxRows / in_dims.d[i]) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "ARG_MAX input dimensions exceed supported range");
+      }
+      rows *= in_dims.d[i];
+    }
+    if (vocab < 1 || vocab > std::numeric_limits<int32_t>::max()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "ARG_MAX last axis exceeds supported range");
+    }
+    nvinfer1::ITensor* flat_input = input;
+    if (in_dims.nbDims != 2 || in_dims.d[0] != rows || in_dims.d[1] != vocab) {
+      nvinfer1::Dims dims_2d{};
+      dims_2d.nbDims = 2;
+      dims_2d.d[0] = static_cast<int32_t>(rows);
+      dims_2d.d[1] = static_cast<int32_t>(vocab);
+      LITERT_ASSIGN_OR_RETURN(flat_input, ReshapeTensor(input, dims_2d));
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateArgMaxPlugin());
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create CUDA argmax plugin");
+    }
+    nvinfer1::ITensor* plugin_inputs[] = {flat_input};
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, plugin_inputs,
+                                                     1, *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add CUDA argmax plugin layer");
+    }
+    const std::string suffix =
+        "_" + std::to_string(op.Outputs()[0].TensorIndex());
+    layer->setName(KeepName(UniqueName("cuda_argmax" + suffix)));
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    out->setName(KeepName(UniqueName("cuda_argmax_out" + suffix)));
+    owned_plugins_.push_back(std::move(plugin));
+
+    LITERT_ASSIGN_OR_RETURN(auto out_type, op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+    const auto cur_dims = out->getDimensions();
+    bool same_dims = cur_dims.nbDims == out_dims.nbDims;
+    for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+      same_dims = cur_dims.d[d] == out_dims.d[d];
+    }
+    if (!same_dims) {
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+    }
+    if (op.Outputs()[0].ElementType() == litert::ElementType::Int64) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kINT64));
+    }
+    return SetOutputTensor(op.Outputs()[0], out);
   }
 
   Expected<void> LowerReduceMax(const Op& op) {
@@ -23532,6 +23715,8 @@ class TensorRtGraphBuilder {
         return LowerMean(op);
       case kLiteRtOpCodeTflTopkV2:
         return LowerTopkV2(op);
+      case kLiteRtOpCodeTflArgMax:
+        return LowerArgMax(op);
       case kLiteRtOpCodeTflReduceMax:
         return LowerReduceMax(op);
       case kLiteRtOpCodeTflFloorMod:
@@ -23887,6 +24072,9 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflTopkV2:
       result = IsTopkV2Supported(op);
+      break;
+    case kLiteRtOpCodeTflArgMax:
+      result = IsArgMaxSupported(op);
       break;
     case kLiteRtOpCodeTflReduceMax:
       result = IsReduceMaxSupported(op);
