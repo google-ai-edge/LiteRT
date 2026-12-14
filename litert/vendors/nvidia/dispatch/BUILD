@@ -354,6 +354,7 @@ litert_dispatch_api(
     srcs = ["dispatch_api.cc"],
     hdrs = [
         "draft_chain.h",
+        "dump_outputs_spec.h",
         "fused_topk_registry.h",
         "in_place_state.h",
         "logits_snapshot.h",
@@ -501,6 +502,18 @@ cc_test(
     srcs = [
         "draft_chain.h",
         "draft_chain_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# LITERT_NVIDIA_DISPATCH_DUMP_OUTPUTS spec parser: needs no GPU.
+cc_test(
+    name = "dump_outputs_spec_test",
+    srcs = [
+        "dump_outputs_spec.h",
+        "dump_outputs_spec_test.cc",
     ],
     deps = [
         "@com_google_googletest//:gtest_main",

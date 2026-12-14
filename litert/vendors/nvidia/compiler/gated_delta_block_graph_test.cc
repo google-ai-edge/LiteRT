@@ -788,6 +788,8 @@ struct PublishedMixerOptions {
   bool zba_before_conv = false;
   bool expose_conv_out = false;
   bool separate_zba_input = false;
+  bool emit_row_states = false;
+  bool direct_conv_slice_when_folded = false;
   std::optional<std::vector<float>> conv_weight_override;
   std::optional<std::vector<float>> norm_weight_override;
 };
@@ -801,6 +803,7 @@ struct PublishedMixerGraph {
   PublishedMixerOptions options;
   std::deque<std::vector<uint8_t>> packed_weights;
   std::deque<std::vector<uint16_t>> block_scales;
+  std::deque<std::vector<float>> row_prefixes;
   std::vector<float> conv_weight, a_log, dt_bias, norm_weight, constant_mask;
   int conv_state_input_idx = -1;
   int state_input_idx = -1;
@@ -809,6 +812,7 @@ struct PublishedMixerGraph {
   int zba_x_input_idx = -1;
   int conv_state_output_idx = 1;
   int state_output_idx = 2;
+  int first_row_state_output_idx = -1;
 
   explicit PublishedMixerGraph(PublishedMixerOptions opts)
       : options(std::move(opts)) {
@@ -938,28 +942,107 @@ struct PublishedMixerGraph {
     auto& a_log_t = FloatConstant("a_log", {kValueHeads}, a_log);
     auto& dt_bias_t = FloatConstant("dt_bias", {kValueHeads}, dt_bias);
     auto& norm_t = FloatConstant("norm_weight", {kValueDim}, norm_weight);
+    const bool sigmoid = options.sigmoid_gate;
+    const auto add_block = [&](LiteRtTensorT* row_mask, LiteRtTensorT& out_t,
+                               LiteRtTensorT& state_out_t) {
+      std::vector<LiteRtTensorT*> block_inputs = {&conv_out,  zba_in,  &a_log_t,
+                                                  &dt_bias_t, &norm_t, &state};
+      if (row_mask != nullptr) block_inputs.push_back(row_mask);
+      graph.Composite("odml.gated_delta_block",
+                      [sigmoid](flexbuffers::Builder* attributes) {
+                        attributes->Float("eps", kEps);
+                        attributes->Int("mode", 0);
+                        attributes->Float("norm_eps", kNormEps);
+                        if (sigmoid)
+                          attributes->String("output_gate_type", "sigmoid");
+                      },
+                      block_inputs, {&out_t, &state_out_t});
+    };
+
+    std::vector<LiteRtTensorT*> extra_row_state_outputs;
+    if (options.emit_row_states && options.tokens >= 2) {
+      // Emit prefix-masked sibling blocks BEFORE the primary block (matching
+      // verify exports) and short-conv window slices (plus XLA-folded direct
+      // slice on conv_in when tokens >= kTaps).
+      for (int row = 0; row + 1 < options.tokens; ++row) {
+        const std::string suffix = std::to_string(row);
+        row_prefixes.emplace_back(options.tokens, 0.0f);
+        std::fill(row_prefixes.back().begin(),
+                  row_prefixes.back().begin() + row + 1, 1.0f);
+        auto& prefix = FloatConstant(("row_prefix_" + suffix).c_str(),
+                                     {1, options.tokens}, row_prefixes.back());
+        LiteRtTensorT* sibling_mask = &prefix;
+        if (mask_tensor != nullptr) {
+          auto& masked = graph.Tensor(("row_mask_" + suffix).c_str(), f32,
+                                      {1, options.tokens});
+          auto& mul = graph.Op(kLiteRtOpCodeTflMul, {mask_tensor, &prefix},
+                               {&masked});
+          tflite::BuiltinOptionsUnion mul_options;
+          mul_options.Set(tflite::MulOptionsT());
+          litert::internal::SetTflOptions(mul, std::move(mul_options));
+          sibling_mask = &masked;
+        }
+        auto& unread = graph.Tensor(("row_unread_" + suffix).c_str(), f32,
+                                    {1, options.tokens, kValues});
+        auto& row_rec =
+            graph.Tensor(("kv_cache_vstep" + suffix + "_r_0").c_str(), f32,
+                         {1, kValueHeads, kKeyDim, kValueDim});
+        add_block(sibling_mask, unread, row_rec);
+        extra_row_state_outputs.push_back(&row_rec);
+      }
+
+      const std::vector<int32_t> conv_state_dims = {1, kTaps - 1, kChannels};
+      auto& window = graph.Tensor("conv_window", f32,
+                                  {1, kTaps - 1 + options.tokens, kChannels});
+      auto& concat = graph.Op(kLiteRtOpCodeTflConcatenation,
+                              {&conv_state, conv_in}, {&window});
+      tflite::ConcatenationOptionsT concat_opt;
+      concat_opt.axis = 1;
+      tflite::BuiltinOptionsUnion concat_union;
+      concat_union.Set(std::move(concat_opt));
+      litert::internal::SetTflOptions(concat, std::move(concat_union));
+      for (int row = 0; row + 1 < options.tokens; ++row) {
+        const std::string suffix = std::to_string(row);
+        const bool direct =
+            options.direct_conv_slice_when_folded && row + 1 >= kTaps - 1;
+        LiteRtTensorT* slice_src = direct ? conv_in : &window;
+        const int32_t row_begin = direct ? (row + 1 - (kTaps - 1)) : (row + 1);
+        auto& begin = graph.Constant(("conv_begin_" + suffix).c_str(),
+                                     {0, row_begin, 0});
+        auto& size =
+            graph.Constant(("conv_size_" + suffix).c_str(), conv_state_dims);
+        auto& row_conv =
+            graph.Tensor(("kv_cache_vstep" + suffix + "_c_0").c_str(), f32,
+                         conv_state_dims);
+        graph.Op(kLiteRtOpCodeTflSlice, {slice_src, &begin, &size},
+                 {&row_conv});
+        extra_row_state_outputs.push_back(&row_conv);
+      }
+    }
+
     auto& out = graph.Tensor("out", f32, {1, options.tokens, kValues});
     auto& state_out = graph.Tensor("kv_cache_r_0_out", f32,
                                    {1, kValueHeads, kKeyDim, kValueDim});
-    std::vector<LiteRtTensorT*> block_inputs = {&conv_out,  zba_in,  &a_log_t,
-                                                &dt_bias_t, &norm_t, &state};
-    if (mask_tensor != nullptr) block_inputs.push_back(mask_tensor);
-    const bool sigmoid = options.sigmoid_gate;
-    graph.Composite("odml.gated_delta_block",
-                    [sigmoid](flexbuffers::Builder* attributes) {
-                      attributes->Float("eps", kEps);
-                      attributes->Int("mode", 0);
-                      attributes->Float("norm_eps", kNormEps);
-                      if (sigmoid)
-                        attributes->String("output_gate_type", "sigmoid");
-                    },
-                    block_inputs, {&out, &state_out});
+    add_block(mask_tensor, out, state_out);
 
     graph.Output(out);
     graph.Output(conv_state_out);
     graph.Output(state_out);
-    if (extra_out != nullptr) graph.Output(*extra_out);
-    if (options.expose_conv_out) graph.Output(conv_out);
+    int next_output = 3;
+    if (extra_out != nullptr) {
+      graph.Output(*extra_out);
+      ++next_output;
+    }
+    if (options.expose_conv_out) {
+      graph.Output(conv_out);
+      ++next_output;
+    }
+    if (!extra_row_state_outputs.empty()) {
+      first_row_state_output_idx = next_output;
+      for (LiteRtTensorT* row_state_out : extra_row_state_outputs) {
+        graph.Output(*row_state_out);
+      }
+    }
   }
 
   LiteRtTensorT& FloatConstant(const char* name, std::vector<int32_t> dims,
@@ -1004,9 +1087,16 @@ class PublishedSession {
       ASSERT_TRUE(
           context_->setTensorAddress(input_names_[i].c_str(), inputs_[i]));
     }
-    outputs_[mixer->conv_state_output_idx] =
-        inputs_[mixer->conv_state_input_idx];
-    outputs_[mixer->state_output_idx] = inputs_[mixer->state_input_idx];
+    if (litert::nvidia::InPlaceStateInput(
+            output_names_[mixer->conv_state_output_idx]) ==
+        mixer->conv_state_input_idx) {
+      outputs_[mixer->conv_state_output_idx] =
+          inputs_[mixer->conv_state_input_idx];
+    }
+    if (litert::nvidia::InPlaceStateInput(
+            output_names_[mixer->state_output_idx]) == mixer->state_input_idx) {
+      outputs_[mixer->state_output_idx] = inputs_[mixer->state_input_idx];
+    }
     for (size_t i = 0; i < outputs_.size(); ++i) {
       output_bytes_.push_back(Bytes(output_names_[i]));
       ASSERT_GT(output_bytes_[i], 0u) << output_names_[i];
@@ -1037,6 +1127,23 @@ class PublishedSession {
   void Run() {
     ASSERT_TRUE(context_->enqueueV3(stream_));
     ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+  }
+  void CommitOutOfPlaceStates(const PublishedMixerGraph& mixer) {
+    if (outputs_[mixer.conv_state_output_idx] !=
+        inputs_[mixer.conv_state_input_idx]) {
+      ASSERT_EQ(cudaMemcpy(inputs_[mixer.conv_state_input_idx],
+                           outputs_[mixer.conv_state_output_idx],
+                           output_bytes_[mixer.conv_state_output_idx],
+                           cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+    }
+    if (outputs_[mixer.state_output_idx] != inputs_[mixer.state_input_idx]) {
+      ASSERT_EQ(cudaMemcpy(inputs_[mixer.state_input_idx],
+                           outputs_[mixer.state_output_idx],
+                           output_bytes_[mixer.state_output_idx],
+                           cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+    }
   }
   std::vector<uint8_t> OutputBytes(int index) const {
     std::vector<uint8_t> host(output_bytes_[index]);
@@ -1097,11 +1204,20 @@ void CompareFusedVsSeparate(const PublishedMixerOptions& options,
   EXPECT_EQ(litert::nvidia::InPlaceStateInput(
                 fused.output_names()[fused_graph.state_output_idx]),
             fused_graph.state_input_idx);
+  if (fused_graph.first_row_state_output_idx >= 0) {
+    for (size_t o =
+             static_cast<size_t>(fused_graph.first_row_state_output_idx);
+         o < fused.output_names().size(); ++o) {
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(fused.output_names()[o]), -1)
+          << fused.output_names()[o];
+    }
+  }
 
   PublishedMixerGraph separate_graph(options);
   PublishedSession separate;
   {
     ScopedEnv env("LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK", "0");
+    ScopedEnv sc_env("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES", "0");
     ASSERT_NO_FATAL_FAILURE(separate.Build(&separate_graph));
   }
   EXPECT_FALSE(separate.LayersMention("cuda_fused_gated_delta_block_"));
@@ -1139,6 +1255,8 @@ void CompareFusedVsSeparate(const PublishedMixerOptions& options,
                 separate.OutputBytes(static_cast<int>(o)))
           << "output " << o << " (" << fused.output_names()[o] << ")";
     }
+    ASSERT_NO_FATAL_FAILURE(fused.CommitOutOfPlaceStates(fused_graph));
+    ASSERT_NO_FATAL_FAILURE(separate.CommitOutOfPlaceStates(separate_graph));
   }
 }
 
@@ -1309,14 +1427,18 @@ void CheckRowStates(int rows, const std::string& activations) {
   RowStatesGraph row_states(whole, rows);
   const int row_outputs = 2 * (rows - 1);
   Session session;
-  ASSERT_NO_FATAL_FAILURE(
-      session.Build(&row_states.graph, 6u, 4u + row_outputs, {}));
+  ASSERT_NO_FATAL_FAILURE(session.Build(&row_states.graph, 6u, 4u + row_outputs,
+                                        {{kConvState, 2}}));
   EXPECT_TRUE(session.LayersMention("cuda_short_conv"));
   EXPECT_TRUE(session.LayersMention("cuda_gated_delta_block"));
-  // No state names an input: each is updated out of place, and the runtime
-  // copies the one that its caller binds to the input's buffer.
-  for (const auto& name : session.output_names()) {
-    EXPECT_EQ(litert::nvidia::InPlaceStateInput(name), -1) << name;
+  // Standalone ShortConv folds its window slices into the same in-place plugin
+  // launch; the shared recurrent blocks and all per-row snapshot outputs stay
+  // out of place.
+  for (size_t i = 0; i < session.output_names().size(); ++i) {
+    const int expected = static_cast<int>(i) == kConvState ? 2 : -1;
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(session.output_names()[i]),
+              expected)
+        << session.output_names()[i];
   }
 
   // States that 16 bits of float do not hold: 24 bits of mantissa, and
@@ -1405,6 +1527,157 @@ void CheckRowStates(int rows, const std::string& activations) {
     ASSERT_NO_FATAL_FAILURE(ExpectClose(
         session.Output(row + 1 < rows ? 4 + row : static_cast<int>(kState)),
         recurrent, 1e-5f, "state after row " + std::to_string(row)));
+  }
+}
+
+TEST(GatedDeltaBlockGraphTest,
+     FusedRowStatesMatchSeparatePluginsBitForBitAndUpdateInPlace) {
+  State init = RandomState(55);
+  // Values BF16 cannot represent so exact-FP32 conv state history is tested.
+  for (size_t i = 0; i < init.conv.size(); i += 7) {
+    init.conv[i] = i % 2 == 0 ? 2047.0f : 1e-3f;
+  }
+  for (const int rows : {2, 3, 4}) {
+    for (const bool direct_fold :
+         rows >= kTaps ? std::vector<bool>{false, true}
+                       : std::vector<bool>{false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " direct_fold=" << direct_fold);
+      PublishedMixerOptions opts;
+      opts.tokens = rows;
+      opts.mask = Mask::kInput;
+      opts.extra_sibling_fc = true;
+      opts.emit_row_states = true;
+      opts.direct_conv_slice_when_folded = direct_fold;
+      ASSERT_NO_FATAL_FAILURE(CompareFusedVsSeparate(
+          opts, {rows, rows - 1, 0, 1}, init.conv, init.recurrent,
+          static_cast<uint32_t>(2100 + rows * 10 + (direct_fold ? 1 : 0))));
+    }
+  }
+}
+
+TEST(GatedDeltaBlockGraphTest, StandaloneShortConvRowStatesUpdateInPlace) {
+  constexpr float kResidualScale = 0.70710678f;
+  const std::vector<int32_t> state_dims = {1, kTaps - 1, kDelayChannels};
+  Random weight_rng(3141);
+  const std::vector<float> conv_weight =
+      weight_rng.Values(static_cast<size_t>(kTaps) * kDelayChannels);
+
+  auto build_graph = [&](Graph* graph, int rows, bool direct_fold) {
+    const auto f32 = kLiteRtElementTypeFloat32;
+    auto& x = graph->Input("x", f32, {1, rows, kDelayChannels});
+    auto& state = graph->Input("kv_cache_ple_c_0_0", f32, state_dims);
+    auto& valid = graph->Input("num_valid", kLiteRtElementTypeInt32, {1});
+    auto& w = FloatConstant(*graph, "conv_weight", {1, kTaps, kDelayChannels},
+                            conv_weight);
+    auto& y = graph->Tensor("y", f32, {1, rows, kDelayChannels});
+    auto& state_out = graph->Tensor("kv_cache_ple_c_0_0_out", f32, state_dims);
+    graph->Composite(
+        "odml.short_conv_step",
+        [](flexbuffers::Builder* attributes) {
+          attributes->Int("conv_L_cache", kTaps);
+          attributes->Bool("is_gated", false);
+          attributes->Float("residual_scale", kResidualScale);
+        },
+        {&x, &state, &w, &valid}, {&y, &state_out});
+
+    auto& window = graph->Tensor("conv_window", f32,
+                                 {1, kTaps - 1 + rows, kDelayChannels});
+    auto& concat = graph->Op(kLiteRtOpCodeTflConcatenation, {&state, &x},
+                             {&window});
+    tflite::ConcatenationOptionsT concat_opt;
+    concat_opt.axis = 1;
+    tflite::BuiltinOptionsUnion concat_union;
+    concat_union.Set(std::move(concat_opt));
+    litert::internal::SetTflOptions(concat, std::move(concat_union));
+
+    graph->Output(y);
+    graph->Output(state_out);
+    for (int row = 0; row + 1 < rows; ++row) {
+      const std::string suffix = std::to_string(row);
+      const bool direct = direct_fold && row + 1 >= kTaps - 1;
+      LiteRtTensorT* src = direct ? &x : &window;
+      const int32_t row_begin = direct ? (row + 1 - (kTaps - 1)) : (row + 1);
+      auto& row_state = graph->Tensor(
+          ("kv_cache_vstep" + suffix + "_ple_c_0_0").c_str(), f32, state_dims);
+      graph->Op(kLiteRtOpCodeTflSlice,
+                {src, &graph->Constant(("b" + suffix).c_str(), {0, row_begin, 0}),
+                 &graph->Constant(("s" + suffix).c_str(), state_dims)},
+                {&row_state});
+      graph->Output(row_state);
+    }
+  };
+
+  for (const char* activations : {"0", "bf16"}) {
+    ScopedEnv mode("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", activations);
+    for (const int rows : {2, 3, 4}) {
+      for (const bool direct_fold :
+           rows >= kTaps ? std::vector<bool>{false, true}
+                         : std::vector<bool>{false}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "activations=" << activations << " rows=" << rows
+                     << " direct_fold=" << direct_fold);
+        const size_t num_outputs = static_cast<size_t>(2 + (rows - 1));
+        Graph fused_graph;
+        build_graph(&fused_graph, rows, direct_fold);
+        Session fused;
+        {
+          ScopedEnv env("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES",
+                        std::nullopt);
+          ASSERT_NO_FATAL_FAILURE(
+              fused.Build(&fused_graph, 3u, num_outputs, {{1, 1}}));
+        }
+        EXPECT_TRUE(fused.LayersMention("cuda_short_conv_"));
+        EXPECT_EQ(litert::nvidia::InPlaceStateInput(fused.output_names()[1]), 1);
+        for (size_t o = 2; o < num_outputs; ++o) {
+          EXPECT_EQ(litert::nvidia::InPlaceStateInput(fused.output_names()[o]),
+                    -1);
+        }
+
+        Graph ref_graph;
+        build_graph(&ref_graph, rows, direct_fold);
+        Session ref;
+        {
+          ScopedEnv env("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES",
+                        "0");
+          ASSERT_NO_FATAL_FAILURE(ref.Build(&ref_graph, 3u, num_outputs, {}));
+        }
+        for (size_t o = 0; o < num_outputs; ++o) {
+          EXPECT_EQ(litert::nvidia::InPlaceStateInput(ref.output_names()[o]),
+                    -1);
+        }
+
+        Random init_rng(4200 + rows);
+        std::vector<float> state =
+            init_rng.Values(static_cast<size_t>(kTaps - 1) * kDelayChannels);
+        for (size_t i = 0; i < state.size(); i += 5) {
+          state[i] = i % 2 == 0 ? 2047.0f : 1e-3f;
+        }
+        fused.SetInput(1, state);
+        std::vector<float> ref_state = state;
+        const std::vector<int> valid_steps = {rows, rows - 1, 0, 1};
+        for (size_t step = 0; step < valid_steps.size(); ++step) {
+          Random x_rng(static_cast<uint32_t>(5000 + rows * 10 + step));
+          const std::vector<float> x =
+              x_rng.Values(static_cast<size_t>(rows) * kDelayChannels);
+          fused.SetInput(0, x);
+          fused.SetInput(2, std::vector<int32_t>{valid_steps[step]});
+          ref.SetInput(0, x);
+          ref.SetInput(1, ref_state);
+          ref.SetInput(2, std::vector<int32_t>{valid_steps[step]});
+          ASSERT_NO_FATAL_FAILURE(fused.Run());
+          ASSERT_NO_FATAL_FAILURE(ref.Run());
+          for (size_t o = 0; o < num_outputs; ++o) {
+            ASSERT_NO_FATAL_FAILURE(ExpectSameBits(
+                fused.Output(static_cast<int>(o)),
+                ref.Output(static_cast<int>(o)),
+                "step=" + std::to_string(step) + " output=" +
+                    std::to_string(o)));
+          }
+          ref_state = ref.Output(1);
+        }
+      }
+    }
   }
 }
 

@@ -47,6 +47,7 @@
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/options/litert_cpu_options.h"
+#include "litert/cc/options/litert_magic_number_options.h"
 #include "litert/cc/options/litert_runtime_options.h"
 #include "litert/experimental/custom_ops/gated_delta_net/gated_delta_update_litert_custom_op.h"
 #include "litert/vendors/nvidia/tools/signature_check.h"
@@ -289,6 +290,38 @@ class Session {
   // compile would hide the others.
   Expected<void> Compile(const std::vector<std::string>& signatures) {
     std::vector<EnvironmentOptions::Option> env_options;
+    if (options_.max_num_tokens > 0) {
+      LITERT_ASSIGN_OR_RETURN(
+          magic_number_replacements_,
+          file_->PlanMagicNumbers(options_.max_num_tokens));
+      if (!magic_number_replacements_.empty()) {
+        LITERT_ASSIGN_OR_RETURN(magic_number_configs_,
+                                options::CreateMagicNumberConfigs(
+                                    magic_number_replacements_.size()));
+        for (size_t i = 0; i < magic_number_replacements_.size(); ++i) {
+          const auto& entry = magic_number_replacements_[i];
+          auto& config = magic_number_configs_->configs[i];
+          config.magic_number = entry.magic_number;
+          config.target_number = entry.target_number;
+          config.signature_prefix = entry.signature_prefix.empty()
+                                        ? nullptr
+                                        : entry.signature_prefix.c_str();
+          ABSL_LOG(INFO) << "magic_number[" << i << "]: " << config.magic_number
+                         << " -> " << config.target_number << " (prefix="
+                         << (config.signature_prefix != nullptr
+                                 ? config.signature_prefix
+                                 : "*")
+                         << ")";
+        }
+        env_options.push_back(
+            {EnvironmentOptions::Tag::kMagicNumberConfigs,
+             static_cast<void*>(magic_number_configs_.get())});
+      }
+    } else if (file_->HasMagicNumbers()) {
+      ABSL_LOG(WARNING)
+          << "Model has magic-number dimensions; pass --max_num_tokens=N to "
+             "specialize cache and mask shapes";
+    }
     if (options_.npu) {
       // The plugin maps the weights of some ops from the model's file, into
       // a store that it keeps with its engines: it needs the file and a
@@ -516,7 +549,18 @@ class Session {
       LITERT_ASSIGN_OR_RETURN(io.inputs[i],
                               model_->CreateInputBuffer(key, name));
     }
-    io.rows = std::max(file_->Rows(key), 1);
+    io.rows = 0;
+    for (const char* pos_name : {"input_pos", "positions"}) {
+      if (auto pos_type = model_->GetInputTensorType(key, pos_name); pos_type) {
+        int rows = 1;
+        for (const auto dim : pos_type->Layout().Dimensions()) {
+          rows *= static_cast<int>(dim);
+        }
+        io.rows = rows;
+        break;
+      }
+    }
+    if (io.rows <= 0) io.rows = std::max(file_->Rows(key), 1);
     for (size_t i = 0; i < io.output_names.size(); ++i) {
       if (Has(io.input_names, io.output_names[i])) continue;
       LITERT_ASSIGN_OR_RETURN(
@@ -874,8 +918,10 @@ class Session {
   }
 
   const RunOptions options_;
-  std::optional<Environment> env_;
   std::unique_ptr<ModelFile> file_;
+  std::vector<MagicNumberReplacement> magic_number_replacements_;
+  options::MagicNumberConfigsPtr magic_number_configs_;
+  std::optional<Environment> env_;
   std::optional<CompiledModel> model_;
   std::map<std::string, State> states_;
   std::map<std::string, Io> ios_;
@@ -905,6 +951,9 @@ Expected<void> Run(const RunOptions& options) {
     return Invalid(
         "The start is 0 or more, the steps and the megabytes of a "
         "written tensor 1 or more");
+  }
+  if (options.max_num_tokens < 0) {
+    return Invalid("max_num_tokens must be 0 or more");
   }
   std::error_code error;
   std::filesystem::create_directories(options.out_dir, error);
@@ -1026,6 +1075,15 @@ Expected<void> Run(const RunOptions& options) {
 Expected<std::string> Describe(const std::string& model,
                                const std::string& section) {
   return ModelFile::Describe(model, section);
+}
+
+Expected<std::vector<MagicNumberReplacement>> PlanMagicNumbers(
+    const std::string& model, const std::string& section, int max_num_tokens) {
+  if (max_num_tokens < 0) {
+    return Invalid("max_num_tokens must be 0 or more");
+  }
+  LITERT_ASSIGN_OR_RETURN(const auto file, ModelFile::Open(model, section, ""));
+  return file->PlanMagicNumbers(max_num_tokens);
 }
 
 }  // namespace litert::nvidia::signature_check

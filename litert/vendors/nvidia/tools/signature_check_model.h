@@ -31,6 +31,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_options.h"
 #include "litert/vendors/nvidia/tools/carve_container.h"
+#include "litert/vendors/nvidia/tools/signature_check.h"
 
 namespace litert::nvidia::signature_check {
 
@@ -59,6 +60,13 @@ class ModelFile {
   // group `tflite_weights` is the weight section of the model's own type,
   // `tflite_weights:TYPE` that of the model type TYPE.
   Expected<void> SetExternalWeights(Options& options) const;
+
+  // Detects LiteRT magic-number placeholder dimensions (prime >= 11 on mask,
+  // idx_block, prefill positions, or decode logits) and plans replacements for
+  // `max_num_tokens` (> 0). Empty when `max_num_tokens <= 0` or none exist.
+  Expected<std::vector<MagicNumberReplacement>> PlanMagicNumbers(
+      int max_num_tokens) const;
+  bool HasMagicNumbers() const;
 
   // JSON: the file's sections and, for each model (for the model of type
   // `section` only, if not empty), its external buffer groups and its

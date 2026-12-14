@@ -132,7 +132,22 @@ struct RunOptions {
   bool ping_pong = false;
   int max_dump_mb = 64;  // larger tensors are not written
   int cpu_threads = 4;
+  // Target context length for models whose cache/mask shapes use LiteRT magic
+  // numbers (prime dimensions >= 11). 0 leaves the model's shapes unchanged.
+  int max_num_tokens = 0;
 };
+
+struct MagicNumberReplacement {
+  int64_t magic_number = 0;
+  int64_t target_number = 0;
+  std::string signature_prefix;  // empty applies to every signature
+};
+
+// Magic-number replacements planned for `model` (section `section`, if a
+// container) at `max_num_tokens` (> 0). Empty when the model has none or
+// `max_num_tokens <= 0`.
+Expected<std::vector<MagicNumberReplacement>> PlanMagicNumbers(
+    const std::string& model, const std::string& section, int max_num_tokens);
 
 Expected<void> Run(const RunOptions& options);
 
@@ -169,10 +184,11 @@ struct Verdict {
 
 // Every tensor of the run in `ref_dir` against the same call's in `test_dir`.
 // Floats: the largest error over the largest magnitude of the reference, to
-// `tolerance`. Integers and bools: equal. A tensor whose name has
-// `idx_ring_k` ([batch, ring, width], the open block of an indexer): only the
-// slots below (the position after the call) % ring, the others are never
-// read. For `logits` the report also has the rows whose largest value is at
+// `tolerance`. INT8: max_delta <= 1 + floor(tolerance * max|reference|) when
+// `tolerance > 0`, exact at `tolerance == 0`. Other integers and bools: equal.
+// A tensor whose name has `idx_ring_k` ([batch, ring, width], the open block
+// of an indexer): only the slots below (the position after the call) % ring,
+// the others are never read. For `logits` the report also has the rows whose
 // another index in the test and the reference's smallest gap between its two
 // largest; and `draft_ids`, indices of the largest of the same call's
 // `logits`, may differ in a row if the logits compare, each index is its own
