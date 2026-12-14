@@ -309,6 +309,7 @@ cc_library(
         "//tflite/converter/schema:schema_fbs",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
     ],
 )
