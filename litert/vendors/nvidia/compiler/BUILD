@@ -858,6 +858,40 @@ cc_test(
     ],
 )
 
+# Pure host predicates over the readers of a linear-attention state, without
+# TensorRT.
+cc_library(
+    name = "state_readers",
+    hdrs = ["state_readers.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "state_readers_test",
+    srcs = ["state_readers_test.cc"],
+    deps = [
+        ":quant_attention_test_graph",
+        ":state_readers",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
 cc_library(
     name = "moe_plugin",
     srcs = ["moe_plugin.cc"],
