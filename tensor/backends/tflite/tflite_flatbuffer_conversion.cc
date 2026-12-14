@@ -435,7 +435,8 @@ absl::Status ModelFactory::Build() {
         tensor_info.name = absl::StrCat("unnamed_input_", unnamed_input_idx++);
       }
     }
-    if (!build_info.is_output && tensor_info.consumers.empty()) {
+    if (implicit_output_policy_ == ImplicitOutputPolicy::kInclude &&
+        !build_info.is_output && tensor_info.consumers.empty()) {
       implicit_outputs.push_back(tensor);
     }
     tflite::TensorT& t = *subgraph.tensors.back();
@@ -722,8 +723,12 @@ absl::Status ModelFactory::Build() {
       }
       LRT_TENSOR_ASSIGN_OR_RETURN(
           composite.decomposition_subgraph_index,
-          AddSubgraph(std::move(decomposition_inputs),
-                      std::move(decomposition_outputs)));
+          AddSubgraphInternal(std::move(decomposition_inputs),
+                              std::move(decomposition_outputs),
+                              ImplicitOutputPolicy::kOmit));
+      model_.subgraphs[composite.decomposition_subgraph_index]->name =
+          absl::StrCat(composite.name, ".impl_",
+                       composite.decomposition_subgraph_index);
     }
 
     LRT_TENSOR_ASSIGN_OR_RETURN(graph::TfLiteOpBuildInfo build_info,
@@ -904,21 +909,32 @@ absl::Status ModelFactory::WriteBufferData(std::ofstream& output_file) {
 
 absl::StatusOr<int> ModelFactory::AddSubgraph(
     std::vector<TensorHandle> outputs) {
+  return AddSubgraphInternal(std::move(outputs),
+                             ImplicitOutputPolicy::kInclude);
+}
+
+absl::StatusOr<int> ModelFactory::AddSubgraphInternal(
+    std::vector<TensorHandle> outputs,
+    ImplicitOutputPolicy implicit_output_policy) {
   LinkedFlatHashMap<graph::Tensor, TensorSerializationInfo> parent_tensors;
   LinkedFlatHashMap<std::shared_ptr<graph::Operation>, OpSerializationInfo>
       parent_operations;
   std::vector<const graph::Operation*> parent_execution_plan;
   std::vector<graph::Tensor> parent_requested_outputs;
+  const ImplicitOutputPolicy parent_implicit_output_policy =
+      implicit_output_policy_;
   tensors_.swap(parent_tensors);
   operations_.swap(parent_operations);
   execution_plan_.swap(parent_execution_plan);
   requested_outputs_.swap(parent_requested_outputs);
+  implicit_output_policy_ = implicit_output_policy;
 
   const auto restore_parent_state = [&]() {
     tensors_.swap(parent_tensors);
     operations_.swap(parent_operations);
     execution_plan_.swap(parent_execution_plan);
     requested_outputs_.swap(parent_requested_outputs);
+    implicit_output_policy_ = parent_implicit_output_policy;
   };
 
   absl::Status status = Explore(std::move(outputs));
@@ -937,6 +953,13 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
 
 absl::StatusOr<int> ModelFactory::AddSubgraph(
     std::vector<TensorHandle> inputs, std::vector<TensorHandle> outputs) {
+  return AddSubgraphInternal(std::move(inputs), std::move(outputs),
+                             ImplicitOutputPolicy::kInclude);
+}
+
+absl::StatusOr<int> ModelFactory::AddSubgraphInternal(
+    std::vector<TensorHandle> inputs, std::vector<TensorHandle> outputs,
+    ImplicitOutputPolicy implicit_output_policy) {
   std::vector<std::string> input_names;
   input_names.reserve(inputs.size());
   for (const TensorHandle& input : inputs) {
@@ -949,8 +972,9 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
 
   const size_t num_explicit_outputs = outputs.size();
   outputs.insert(outputs.end(), inputs.begin(), inputs.end());
-  LRT_TENSOR_ASSIGN_OR_RETURN(const int subgraph_index,
-                              AddSubgraph(std::move(outputs)));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const int subgraph_index,
+      AddSubgraphInternal(std::move(outputs), implicit_output_policy));
 
   tflite::SubGraphT& subgraph = *model_.subgraphs[subgraph_index];
   std::vector<int32_t> ordered_inputs;

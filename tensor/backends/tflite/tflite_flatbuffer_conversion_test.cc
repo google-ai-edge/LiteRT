@@ -944,6 +944,46 @@ TEST(SerializationTest, StableHLOCompositeRetainsDisconnectedInput) {
             "test.disconnected_input/decomposition_input_1");
 }
 
+TEST(SerializationTest,
+     StableHLOCompositeDecompositionDoesNotEmitImplicitSinkOutputs) {
+  std::vector<char> model_data;
+  {
+    TensorTf a({.name = "a", .type = Type::kFP32, .shape = {2, 4}});
+    TensorTf out = StableHLOComposite(
+        "test.split_first_half",
+        [](TensorTf x) {
+          // Split produces two outputs; only the first is returned. The unused
+          // second output must not be appended as an implicit decomposition
+          // subgraph output (which would violate STABLEHLO_COMPOSITE arity).
+          std::vector<TensorTf> halves = Split(x, /*axis=*/1, /*num_splits=*/2);
+          return Add(halves[0], halves[0]).SetName("decomp_only_output");
+        },
+        a);
+    out.SetName("out");
+
+    ModelFactory model_builder;
+    ASSERT_THAT(model_builder.AddSubgraph({out}), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data,
+                                    model_builder.CreateFlatbuffer());
+  }
+
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_THAT(model_fb->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* decomposition = model_fb->subgraphs()->Get(1);
+  ASSERT_NE(decomposition->name(), nullptr);
+  EXPECT_EQ(decomposition->name()->str(), "test.split_first_half.impl_1");
+  ASSERT_THAT(decomposition->outputs(), Pointee(SizeIs(1)));
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->outputs()->Get(0))
+                ->name()
+                ->str(),
+            "decomp_only_output");
+}
+
 TEST(SerializationTest, UnnamedInputsAndOutputsAreGivenAName) {
   std::vector<char> model_data;
   {

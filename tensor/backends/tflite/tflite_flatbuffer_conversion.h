@@ -171,17 +171,27 @@ class ModelFactory {
     std::vector<uint32_t> auto_named_tensor_indices;
   };
 
+  enum class ImplicitOutputPolicy { kInclude, kOmit };
+
   uint32_t GetOrRegisterScopeId(const std::shared_ptr<graph::Scope>& scope);
   std::vector<uint8_t> EncodeScopesMetadata() const;
 
   std::optional<uint32_t> GetExternalBufferId(
       const graph::Tensor& tensor) const;
 
+  absl::StatusOr<int> AddSubgraphInternal(
+      std::vector<TensorHandle> outputs,
+      ImplicitOutputPolicy implicit_output_policy);
+  absl::StatusOr<int> AddSubgraphInternal(
+      std::vector<TensorHandle> inputs, std::vector<TensorHandle> outputs,
+      ImplicitOutputPolicy implicit_output_policy);
+
   LinkedFlatHashMap<graph::Tensor, TensorSerializationInfo> tensors_;
   LinkedFlatHashMap<std::shared_ptr<graph::Operation>, OpSerializationInfo>
       operations_;
   std::vector<const graph::Operation*> execution_plan_;
   std::vector<graph::Tensor> requested_outputs_;
+  ImplicitOutputPolicy implicit_output_policy_ = ImplicitOutputPolicy::kInclude;
   LinkedFlatHashMap<std::shared_ptr<Buffer>, BufferSerializationInfo> buffers_;
   std::deque<std::shared_ptr<Buffer>> buffer_list_;
   absl::flat_hash_map<uint64_t, std::shared_ptr<Buffer>>
