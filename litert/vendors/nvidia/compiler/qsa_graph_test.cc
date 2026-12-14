@@ -51,6 +51,7 @@
 #include "litert/vendors/nvidia/trtllm/qsa_reference.h"
 #include "litert/vendors/nvidia/trtllm/qsa_sparse_attention.h"
 #include "litert/vendors/nvidia/windows_compat.h"
+#include "tflite/schema/schema_generated.h"
 
 namespace {
 
@@ -1465,6 +1466,338 @@ TEST(QsaGraphTest, FoldsBf16QueryCastIntoQsaAttentionBitForBit) {
         << folded_layers << "\nunfolded:\n"
         << unfolded_layers;
     EXPECT_EQ(folded_out, unfolded_out);
+  }
+}
+
+// Multi-row odml.qsa_indexer_update sharing kv_cache_idx_ring_k_* with chained
+// SELECT_V2 per-row step states: ring_out stays out of place while pool_out
+// stays in place, and every per-row ring step matches single-row updates on all
+// live slots (and preserves full FP32 mantissa bits for untouched FP32 ring
+// slots under BF16 activation mode).
+TEST(QsaGraphTest, SharedRingPerRowStepStatesMatchSingleRowSteps) {
+  constexpr int kRows = 4;
+  for (const bool fp16_ring : {true, false}) {
+    SCOPED_TRACE(fp16_ring ? "fp16_ring" : "fp32_ring");
+    const LiteRtElementType ring_type =
+        fp16_ring ? kLiteRtElementTypeFloat16 : kLiteRtElementTypeFloat32;
+    const size_t elem_bytes = fp16_ring ? sizeof(uint16_t) : sizeof(float);
+
+    Random random(fp16_ring ? 20261 : 20262);
+    std::vector<float> norm = random.Values(kIndexDim, 0.4f);
+    for (float& w : norm) w += 1.0f;
+    std::vector<float> cos(kBlocks * kRotary);
+    std::vector<float> sin(kBlocks * kRotary);
+    for (int b = 0; b < kBlocks; ++b) {
+      for (int i = 0; i < kRotary; ++i) {
+        const double angle =
+            4.0 * b * std::pow(10000.0, -(2.0 * (i % (kRotary / 2))) / kRotary);
+        cos[b * kRotary + i] = static_cast<float>(std::cos(angle));
+        sin[b * kRotary + i] = static_cast<float>(std::sin(angle));
+      }
+    }
+
+    Graph graph;
+    auto float_const = [&](const char* name, std::vector<int32_t> dims,
+                           const std::vector<float>& vals) -> LiteRtTensorT& {
+      auto& t = graph.Tensor(name, kLiteRtElementTypeFloat32, std::move(dims));
+      SetWeightsFromUnownedBuffer(
+          t.Weights(), litert::BufferRef<uint8_t>(vals.data(), vals.size() * 4));
+      return t;
+    };
+    std::vector<int32_t> scalar_storage = {4, 1, 2};
+    auto scalar_i32 = [&](const char* name, size_t idx) -> LiteRtTensorT& {
+      auto& t = graph.Tensor(name, kLiteRtElementTypeInt32, {});
+      SetWeightsFromUnownedBuffer(
+          t.Weights(),
+          litert::BufferRef<uint8_t>(&scalar_storage[idx], sizeof(int32_t)));
+      return t;
+    };
+
+    auto& q_idx =
+        graph.Input("q_idx", ring_type, {1, kRows, kIndexHeads, kIndexDim});
+    auto& k_idx = graph.Input("k_idx_new", ring_type, {1, kRows, kIndexDim});
+    auto& ring =
+        graph.Input("kv_cache_idx_ring_k_0", ring_type, {1, 4, kIndexDim});
+    auto& pool =
+        graph.Input("kv_cache_idx_block_k_0", ring_type, {1, kBlocks, kIndexDim});
+    auto& start = graph.Input("start_pos", kLiteRtElementTypeInt32, {1});
+    auto& mask =
+        graph.Input("mask", kLiteRtElementTypeBool, {1, 1, kRows, kCacheLen});
+
+    auto& norm_t = float_const("k_norm_weight", {kIndexDim}, norm);
+    auto& cos_t = float_const("block_cos", {1, kBlocks, kRotary}, cos);
+    auto& sin_t = float_const("block_sin", {1, kBlocks, kRotary}, sin);
+
+    auto& pos0 =
+        graph.Reshape(start, "pos0", kLiteRtElementTypeInt32, {}, 0.0f);
+    auto& four = scalar_i32("four", 0);
+    auto& slots = graph.Constant("slots", {0, 1, 2, 3});
+
+    LiteRtTensorT* cur = &ring;
+    std::vector<LiteRtTensorT*> vsteps;
+    for (int t = 0; t + 1 < kRows; ++t) {
+      const std::string s = std::to_string(t);
+      LiteRtTensorT* pos_t = &pos0;
+      if (t > 0) {
+        auto& inc = scalar_i32(("inc_" + s).c_str(), static_cast<size_t>(t));
+        auto& added =
+            graph.Tensor(("pos_" + s).c_str(), kLiteRtElementTypeInt32, {});
+        auto& add_op = graph.Op(kLiteRtOpCodeTflAdd, {&pos0, &inc}, {&added});
+        tflite::AddOptionsT add_opts;
+        add_opts.fused_activation_function =
+            tflite::ActivationFunctionType_NONE;
+        tflite::BuiltinOptionsUnion u;
+        u.Set(std::move(add_opts));
+        litert::internal::SetTflOptions(add_op, std::move(u));
+        pos_t = &added;
+      }
+      auto& mod_t =
+          graph.Tensor(("mod_" + s).c_str(), kLiteRtElementTypeInt32, {});
+      graph.Op(kLiteRtOpCodeTflFloorMod, {pos_t, &four}, {&mod_t});
+      auto& eq_t =
+          graph.Tensor(("eq_" + s).c_str(), kLiteRtElementTypeBool, {4});
+      graph.Op(kLiteRtOpCodeTflEqual, {&mod_t, &slots}, {&eq_t});
+      auto& mask_t = graph.Reshape(eq_t, ("slot_mask_" + s).c_str(),
+                                   kLiteRtElementTypeBool, {1, 4, 1}, 0.0f);
+      auto& k_row =
+          graph.Tensor(("k_row_" + s).c_str(), ring_type, {1, 1, kIndexDim});
+      graph.Op(kLiteRtOpCodeTflSlice,
+               {&k_idx, &graph.Constant(("beg_" + s).c_str(), {0, t, 0}),
+                &graph.Constant(("sz_" + s).c_str(), {1, 1, kIndexDim})},
+               {&k_row});
+      auto& vstep = graph.Tensor(
+          ("kv_cache_vstep" + s + "_idx_ring_k_0").c_str(), ring_type,
+          {1, 4, kIndexDim});
+      graph.Op(kLiteRtOpCodeTflSelectV2, {&mask_t, &k_row, cur}, {&vstep});
+      graph.Output(vstep);
+      vsteps.push_back(&vstep);
+      cur = &vstep;
+    }
+
+    auto& topk =
+        graph.Tensor("topk", kLiteRtElementTypeInt32, {1, kRows, kTopk});
+    auto& ring_out =
+        graph.Tensor("kv_cache_idx_ring_k_0_out", ring_type, {1, 4, kIndexDim});
+    auto& pool_out = graph.Tensor("kv_cache_idx_block_k_0_out", ring_type,
+                                  {1, kBlocks, kIndexDim});
+    graph.Composite(
+        "odml.qsa_indexer_update",
+        [](flexbuffers::Builder* attributes) {
+          attributes->Int("block_topk", kTopk);
+          attributes->Int("compress_ratio", 4);
+          attributes->Float("rms_norm_eps", 1e-6f);
+          attributes->Float("scale", kIndexScale);
+        },
+        {&q_idx, &k_idx, &ring, &pool, &norm_t, &cos_t, &sin_t, &start, &mask},
+        {&topk, &ring_out, &pool_out});
+    graph.Output(topk);
+    graph.Output(ring_out);
+    graph.Output(pool_out);
+
+    const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
+                                              &graph.Get());
+    for (const auto& op : subgraph.Ops()) {
+      EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(op))
+          << "op code " << op.Code();
+    }
+    auto built = litert::nvidia::BuildTensorRtEngine(subgraph);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_EQ(built->output_names.size(), 6u);
+    // Shared ring_out must stay out of place; single-reader pool_out stays in
+    // place (input 3).
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[4]), -1)
+        << built->output_names[4];
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[5]), 3)
+        << built->output_names[5];
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
+        built->engine.data(), built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    const std::string layers =
+        inspector->getEngineInformation(nvinfer1::LayerInformationFormat::kJSON);
+    EXPECT_NE(layers.find("cuda_qsa_indexer_"), std::string::npos);
+
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        engine->createExecutionContext());
+    ASSERT_NE(ctx, nullptr);
+
+    // Run both mid-block (100) and boundary-crossing (102) start positions.
+    for (const int start_pos : {100, 102}) {
+      SCOPED_TRACE(start_pos);
+      std::vector<float> q_vals =
+          random.Values(static_cast<size_t>(kRows) * kIndexHeads * kIndexDim);
+      std::vector<float> k_vals =
+          random.Values(static_cast<size_t>(kRows) * kIndexDim);
+      std::vector<float> ring_init(4 * kIndexDim);
+      for (size_t i = 0; i < ring_init.size(); ++i) {
+        // Non-zero low FP32 mantissa bits that BF16 narrowing would destroy.
+        ring_init[i] = 1.0f + 1.0f / 4096.0f +
+                       static_cast<float>(i % 31) * 1.1920929e-5f;
+      }
+      std::vector<float> pool_init = random.Values(kBlocks * kIndexDim);
+      if (fp16_ring) {
+        q_vals = AsHalf(q_vals);
+        k_vals = AsHalf(k_vals);
+        ring_init = AsHalf(ring_init);
+        pool_init = AsHalf(pool_init);
+      }
+
+      std::vector<uint8_t> mask_vals(static_cast<size_t>(kRows) * kCacheLen, 0);
+      for (int t = 0; t < kRows; ++t) {
+        for (int c = 0; c <= start_pos + t && c < kCacheLen; ++c) {
+          mask_vals[static_cast<size_t>(t) * kCacheLen + c] = 1;
+        }
+      }
+
+      auto pack_floats = [&](const std::vector<float>& vals) {
+        std::vector<uint8_t> bytes(vals.size() * elem_bytes);
+        if (fp16_ring) {
+          const auto halfs = HalfBits(vals);
+          std::memcpy(bytes.data(), halfs.data(), bytes.size());
+        } else {
+          std::memcpy(bytes.data(), vals.data(), bytes.size());
+        }
+        return bytes;
+      };
+
+      const std::vector<uint8_t> q_bytes = pack_floats(q_vals);
+      const std::vector<uint8_t> k_bytes = pack_floats(k_vals);
+      const std::vector<uint8_t> ring_bytes = pack_floats(ring_init);
+      const std::vector<uint8_t> pool_bytes = pack_floats(pool_init);
+      const int32_t pos_val = start_pos;
+
+      const std::array<const void*, 6> in_data = {
+          q_bytes.data(),    k_bytes.data(), ring_bytes.data(),
+          pool_bytes.data(), &pos_val,       mask_vals.data()};
+      const std::array<size_t, 6> in_sizes = {
+          q_bytes.size(),    k_bytes.size(), ring_bytes.size(),
+          pool_bytes.size(), sizeof(pos_val), mask_vals.size()};
+      const std::array<size_t, 6> out_sizes = {
+          ring_bytes.size(), ring_bytes.size(), ring_bytes.size(),
+          static_cast<size_t>(kRows) * kTopk * sizeof(int32_t),
+          ring_bytes.size(), pool_bytes.size()};
+
+      std::array<void*, 6> d_in = {};
+      std::array<void*, 6> d_out = {};
+      for (size_t i = 0; i < 6; ++i) {
+        ASSERT_EQ(cudaMalloc(&d_in[i], in_sizes[i]), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_in[i], in_data[i], in_sizes[i],
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_TRUE(ctx->setTensorAddress(built->input_names[i].c_str(),
+                                          d_in[i]));
+      }
+      for (size_t i = 0; i < 6; ++i) {
+        if (i == 5) {
+          // Bind pool_out in place with pool input (as LiteRT-LM does).
+          d_out[i] = d_in[3];
+        } else {
+          ASSERT_EQ(cudaMalloc(&d_out[i], out_sizes[i]), cudaSuccess);
+        }
+        ASSERT_TRUE(ctx->setTensorAddress(built->output_names[i].c_str(),
+                                          d_out[i]));
+      }
+
+      cudaStream_t stream = nullptr;
+      ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+      ASSERT_TRUE(ctx->enqueueV3(stream));
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+      std::array<std::vector<uint8_t>, 6> out_host;
+      for (size_t i = 0; i < 6; ++i) {
+        out_host[i].resize(out_sizes[i]);
+        ASSERT_EQ(cudaMemcpy(out_host[i].data(), d_out[i], out_sizes[i],
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+      }
+
+      cudaStreamDestroy(stream);
+      for (size_t i = 0; i < 6; ++i) {
+        if (i != 5) cudaFree(d_out[i]);
+        cudaFree(d_in[i]);
+      }
+
+      // Compute expected multi-row and single-row reference outputs.
+      const std::vector<float> k_in_engine =
+          fp16_ring ? k_vals : AsBf16(k_vals);
+      const std::vector<float> q_in_engine =
+          fp16_ring ? q_vals : AsBf16(q_vals);
+      ref::IndexerShape shape;
+      shape.rows = kRows;
+      shape.index_heads = kIndexHeads;
+      shape.index_dim = kIndexDim;
+      shape.rotary_dim = kRotary;
+      shape.max_blocks = kBlocks;
+      shape.block_topk = kTopk;
+      shape.mask_len = kCacheLen;
+      shape.scale = kIndexScale;
+      shape.fp16_state = fp16_ring;
+
+      std::vector<float> ref_ring = ring_init;
+      std::vector<float> ref_pool = pool_init;
+      const ref::Mask ref_mask{mask_vals.data(), nullptr, kCacheLen};
+      const auto ref_res =
+          ref::IndexerUpdate(shape, q_in_engine, k_in_engine, ref_ring,
+                             ref_pool, norm, cos, sin, start_pos, ref_mask);
+
+      EXPECT_EQ(FromBytes<int32_t>(out_host[3]), ref_res.topk);
+
+      auto unpack = [&](const std::vector<uint8_t>& bytes) {
+        return fp16_ring ? FromHalfBytes(bytes) : FromBytes<float>(bytes);
+      };
+      const std::vector<float> got_ring = unpack(out_host[4]);
+      ASSERT_EQ(got_ring.size(), ref_ring.size());
+      for (size_t i = 0; i < ref_ring.size(); ++i) {
+        EXPECT_EQ(got_ring[i], ref_ring[i]) << "ring_out[" << i << "]";
+      }
+
+      // Check each per-row ring step output against both the exact step-update
+      // formula (all 4 slots, bit-exact) and sequential single-row
+      // IndexerUpdate (all live slots < (start_pos + t + 1) % 4).
+      std::vector<float> expected_step = ring_init;
+      std::vector<float> seq_ring = ring_init;
+      std::vector<float> seq_pool = pool_init;
+      ref::IndexerShape one_shape = shape;
+      one_shape.rows = 1;
+      for (int t = 0; t + 1 < kRows; ++t) {
+        const int slot = (start_pos + t) % 4;
+        for (int d = 0; d < kIndexDim; ++d) {
+          expected_step[static_cast<size_t>(slot) * kIndexDim + d] =
+              k_in_engine[static_cast<size_t>(t) * kIndexDim + d];
+        }
+        const std::vector<uint8_t> want_bytes = pack_floats(expected_step);
+        EXPECT_EQ(out_host[t], want_bytes) << "vstep" << t << " exact bytes";
+
+        const std::vector<float> q_row(
+            q_in_engine.begin() +
+                static_cast<size_t>(t) * kIndexHeads * kIndexDim,
+            q_in_engine.begin() +
+                static_cast<size_t>(t + 1) * kIndexHeads * kIndexDim);
+        const std::vector<float> k_row(
+            k_in_engine.begin() + static_cast<size_t>(t) * kIndexDim,
+            k_in_engine.begin() + static_cast<size_t>(t + 1) * kIndexDim);
+        const ref::Mask one_mask{
+            mask_vals.data() + static_cast<size_t>(t) * kCacheLen, nullptr,
+            kCacheLen};
+        ref::IndexerUpdate(one_shape, q_row, k_row, seq_ring, seq_pool, norm,
+                           cos, sin, start_pos + t, one_mask);
+        const int live = (start_pos + t + 1) % 4;
+        const std::vector<float> got_step = unpack(out_host[t]);
+        for (int r = 0; r < live; ++r) {
+          for (int d = 0; d < kIndexDim; ++d) {
+            const size_t idx = static_cast<size_t>(r) * kIndexDim + d;
+            EXPECT_EQ(got_step[idx], seq_ring[idx])
+                << "vstep" << t << " live slot " << r << " dim " << d;
+          }
+        }
+      }
+    }
   }
 }
 

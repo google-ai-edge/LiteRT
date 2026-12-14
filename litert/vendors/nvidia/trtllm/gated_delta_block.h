@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta.h"
 
 // odml.gated_delta_block: a gated DeltaNet layer from the output of its short
 // convolution to the input of its output projection, over the rows of a
@@ -105,6 +106,19 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlock(
     float* new_conv_state, float* new_state, void* workspace,
     cudaStream_t stream);
 
+// Same as LiteRtNvidiaLaunchFusedGatedDeltaBlock, additionally emitting
+// per-row short-conv and/or recurrent state snapshots while updating
+// `new_conv_state` and `new_state` in place.
+extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockWithRowStates(
+    const LiteRtNvidiaFusedGatedDeltaBlockParams* params, const void* proj,
+    const float* conv_state, const float* conv_weight, const float* a_log,
+    const float* dt_bias, const float* norm_weight, const float* state,
+    const int32_t* valid_len, const float* mask, void* out,
+    float* new_conv_state, float* new_state,
+    const LiteRtNvidiaRowStateOutputs* conv_row_states,
+    const LiteRtNvidiaRowStateOutputs* rec_row_states, void* workspace,
+    cudaStream_t stream);
+
 // Split-projection variant reading separate BF16 `conv_proj`
 // [.., tokens, conv_stride] at `conv_offset` (C = 2 * Hk * Dk + Hv * Dv
 // channels) and `zba_proj` [.., tokens, zba_stride] at `zba_offset`
@@ -139,6 +153,21 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
     const float* norm_weight, const float* state, const int32_t* valid_len,
     const float* mask, void* out, float* new_conv_state, float* new_state,
     void* workspace, cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit, additionally emitting
+// per-row short-conv and/or recurrent state snapshots while updating
+// `new_conv_state` and `new_state` in place. When both snapshot descriptors
+// are null or have count == 0, dispatches identically to the single-state
+// launch.
+extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplitWithRowStates(
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams* params,
+    const void* conv_proj, const void* zba_proj, const float* conv_state,
+    const float* conv_weight, const float* a_log, const float* dt_bias,
+    const float* norm_weight, const float* state, const int32_t* valid_len,
+    const float* mask, void* out, float* new_conv_state, float* new_state,
+    const LiteRtNvidiaRowStateOutputs* conv_row_states,
+    const LiteRtNvidiaRowStateOutputs* rec_row_states, void* workspace,
+    cudaStream_t stream);
 
 // A fused launch of a chunk of several rows computes its prologue either a
 // block per row of a head or, with the rows kernel, a warp per segment of a

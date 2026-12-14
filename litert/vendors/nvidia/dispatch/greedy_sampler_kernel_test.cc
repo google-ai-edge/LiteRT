@@ -14,6 +14,7 @@
 
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -164,6 +165,87 @@ TEST(GreedySamplerKernelTest, F16PreservesTiesNanAndInfinityRules) {
            std::vector<float>{0.0f, 0x1p-24f, -0x1p-24f, 0.0f},
        }) {
     EXPECT_EQ(RunGpuArgMax(values, true), CpuArgMax(values));
+  }
+}
+
+std::vector<int32_t> RunGpuArgMaxRows(const std::vector<float>& values,
+                                      size_t rows, size_t count) {
+  void* device_values = nullptr;
+  void* workspace = nullptr;
+  int32_t* device_result = nullptr;
+  const size_t workspace_bytes =
+      LiteRtNvidiaArgMaxRowsWorkspaceBytes(rows, count);
+  const size_t input_bytes = values.size() * sizeof(float);
+  const size_t result_bytes = rows * sizeof(int32_t);
+  std::vector<int32_t> result(rows, -1);
+  if (cudaMalloc(&device_values, input_bytes) != cudaSuccess ||
+      cudaMalloc(&workspace, workspace_bytes) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&device_result), result_bytes) !=
+          cudaSuccess ||
+      cudaMemcpy(device_values, values.data(), input_bytes,
+                 cudaMemcpyHostToDevice) != cudaSuccess) {
+    ADD_FAILURE() << "Failed to allocate or copy CUDA argmax rows inputs";
+    cudaFree(device_values);
+    cudaFree(workspace);
+    cudaFree(device_result);
+    return result;
+  }
+  const cudaError_t launch_status = LiteRtNvidiaLaunchF32ArgMaxRows(
+      static_cast<const float*>(device_values), rows, count, workspace,
+      workspace_bytes, device_result, /*stream=*/nullptr);
+  const cudaError_t copy_status =
+      launch_status == cudaSuccess
+          ? cudaMemcpy(result.data(), device_result, result_bytes,
+                       cudaMemcpyDeviceToHost)
+          : launch_status;
+  if (launch_status != cudaSuccess || copy_status != cudaSuccess) {
+    ADD_FAILURE() << "CUDA argmax rows failed: "
+                  << cudaGetErrorString(launch_status != cudaSuccess
+                                            ? launch_status
+                                            : copy_status);
+  }
+  cudaFree(device_values);
+  cudaFree(workspace);
+  cudaFree(device_result);
+  return result;
+}
+
+TEST(GreedySamplerKernelTest, F32ArgMaxRowsMatchesCpuWithTies) {
+  std::mt19937 generator(98765);
+  std::uniform_real_distribution<float> distribution(-20.0f, 20.0f);
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  for (const size_t rows : {size_t{1}, size_t{2}, size_t{3}, size_t{4},
+                            size_t{5}, size_t{6}, size_t{7}, size_t{8}}) {
+    for (const size_t count : {size_t{1}, size_t{255}, size_t{256}, size_t{257},
+                               size_t{1025}, size_t{65537}}) {
+      std::vector<float> flat(rows * count);
+      std::vector<int32_t> expected(rows);
+      for (size_t r = 0; r < rows; ++r) {
+        std::vector<float> row(count);
+        for (float& v : row) v = distribution(generator);
+        // Inject explicit ties across different indices and reduction blocks.
+        if (r == 0 && count > 1) {
+          row[0] = 50.0f;
+          row[count - 1] = 50.0f;
+        } else if (r == 1 && count > 256) {
+          row[255] = 42.5f;
+          row[256] = 42.5f;
+          row[count - 1] = 42.5f;
+        } else if (r == 2 && count > 512) {
+          row[512] = 33.0f;
+          row[257] = 33.0f;
+        } else if (r == 3) {
+          std::fill(row.begin(), row.end(), neg_inf);
+        } else if (r == 4 && count > 3) {
+          row[count - 2] = 60.0f;
+          row[count - 1] = 60.0f;
+        }
+        expected[r] = CpuArgMax(row);
+        std::copy(row.begin(), row.end(), flat.begin() + r * count);
+      }
+      EXPECT_EQ(RunGpuArgMaxRows(flat, rows, count), expected)
+          << "rows=" << rows << " count=" << count;
+    }
   }
 }
 
