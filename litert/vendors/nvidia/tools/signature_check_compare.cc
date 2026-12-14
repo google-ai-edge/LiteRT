@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -101,6 +102,27 @@ Difference Differ(const std::string& dtype, absl::string_view ref,
   }
   const size_t width = ElementSize(dtype);
   const size_t count = ref.size() / width;
+  if (dtype == "int8") {
+    size_t differing = 0;
+    int max_delta = 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (!region.Has(i)) continue;
+      const int a = static_cast<int>(static_cast<int8_t>(ref[i]));
+      const int b = static_cast<int>(static_cast<int8_t>(test[i]));
+      const int delta = std::abs(a - b);
+      if (delta != 0) {
+        ++differing;
+        max_delta = std::max(max_delta, delta);
+      }
+    }
+    difference.ok = tolerance > 0.0 ? max_delta <= 1 : max_delta == 0;
+    difference.text =
+        absl::StrCat(differing, " of ", count, " differ, max delta ", max_delta,
+                     difference.ok ? "" : " (!)");
+    difference.json =
+        absl::StrCat("\"differing\":", differing, ",\"max_delta\":", max_delta);
+    return difference;
+  }
   if (dtype != "float32" && dtype != "float16") {
     size_t differing = 0;
     for (size_t i = 0; i < count; ++i) {

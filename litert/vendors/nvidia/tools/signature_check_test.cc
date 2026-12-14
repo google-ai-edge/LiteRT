@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -213,6 +214,97 @@ TEST(SignatureCheckCompareTest, IntegersCompareExactly) {
   ASSERT_TRUE(differ);
   EXPECT_FALSE(differ->ok);
   EXPECT_THAT(differ->report, HasSubstr("draft_ids: 1 of 2 differ (!)"));
+
+  // int64 and bool stay exact even when tolerance > 0 and values differ by 1.
+  std::string i64_a(8, '\0'), i64_b(8, '\0');
+  i64_b[0] = '\1';
+  auto i64_diff = Compare(
+      OneTensor("i64_ref", "ids", "int64", "[1,1]", 1, i64_a),
+      OneTensor("i64_test", "ids", "int64", "[1,1]", 1, i64_b), 1.0, "");
+  ASSERT_TRUE(i64_diff);
+  EXPECT_FALSE(i64_diff->ok);
+  EXPECT_THAT(i64_diff->report, HasSubstr("ids: 1 of 1 differ (!)"));
+
+  auto bool_diff = Compare(
+      OneTensor("b_ref_exact", "mask", "bool", "[1,2]", 1, std::string("\0\1", 2)),
+      OneTensor("b_test_exact", "mask", "bool", "[1,2]", 1, std::string("\1\1", 2)),
+      1.0, "");
+  ASSERT_TRUE(bool_diff);
+  EXPECT_FALSE(bool_diff->ok);
+  EXPECT_THAT(bool_diff->report, HasSubstr("mask: 1 of 2 differ (!)"));
+}
+
+TEST(SignatureCheckCompareTest, Int8AllowsOneLsbWithPositiveToleranceOnly) {
+  auto bytes_of = [](std::initializer_list<int8_t> values) {
+    std::string out;
+    out.reserve(values.size());
+    for (int8_t v : values) out.push_back(static_cast<char>(v));
+    return out;
+  };
+  const std::string ref = OneTensor("i8_ref", "kv_cache_k_3", "int8", "[1,4]",
+                                    1, bytes_of({-128, -1, 0, 126}));
+  const std::string plus_minus_one =
+      OneTensor("i8_pm1", "kv_cache_k_3", "int8", "[1,4]", 1,
+                bytes_of({-127, -1, 0, 125}));
+  const std::string delta_two =
+      OneTensor("i8_d2", "kv_cache_k_3", "int8", "[1,4]", 1,
+                bytes_of({-128, 1, 0, 126}));
+  const std::string extreme =
+      OneTensor("i8_ext", "kv_cache_k_3", "int8", "[1,4]", 1,
+                bytes_of({127, -1, 0, 126}));
+
+  // Exact match passes at tolerance 0 and reports max delta 0.
+  const std::string exact_json = ::testing::TempDir() + "/i8_exact.json";
+  auto exact = Compare(ref, ref, 0.0, exact_json);
+  ASSERT_TRUE(exact);
+  EXPECT_TRUE(exact->ok) << exact->report;
+  EXPECT_THAT(exact->report,
+              HasSubstr("kv_cache_k_3: 0 of 4 differ, max delta 0\n"));
+  EXPECT_THAT(ReadAll(exact_json),
+              HasSubstr("\"ok\":true,\"differing\":0,\"max_delta\":0"));
+
+  // +/-1 LSB passes when tolerance > 0, fails when tolerance == 0.
+  const std::string pm1_json = ::testing::TempDir() + "/i8_pm1.json";
+  auto pm1_loose = Compare(ref, plus_minus_one, 1e-3, pm1_json);
+  ASSERT_TRUE(pm1_loose);
+  EXPECT_TRUE(pm1_loose->ok) << pm1_loose->report;
+  EXPECT_THAT(pm1_loose->report,
+              HasSubstr("kv_cache_k_3: 2 of 4 differ, max delta 1\n"));
+  EXPECT_THAT(ReadAll(pm1_json),
+              HasSubstr("\"ok\":true,\"differing\":2,\"max_delta\":1"));
+
+  auto pm1_strict = Compare(ref, plus_minus_one, 0.0, "");
+  ASSERT_TRUE(pm1_strict);
+  EXPECT_FALSE(pm1_strict->ok);
+  EXPECT_THAT(pm1_strict->report,
+              HasSubstr("kv_cache_k_3: 2 of 4 differ, max delta 1 (!)"));
+
+  auto cons_strict = Consistency(ref, plus_minus_one, 0.0);
+  ASSERT_TRUE(cons_strict);
+  EXPECT_FALSE(cons_strict->ok);
+  auto cons_loose = Consistency(ref, plus_minus_one, 1e-3);
+  ASSERT_TRUE(cons_loose);
+  EXPECT_TRUE(cons_loose->ok) << cons_loose->report;
+
+  // Delta >= 2 and signed extremes (-128 vs 127 -> delta 255) fail even at
+  // positive tolerance.
+  const std::string d2_json = ::testing::TempDir() + "/i8_d2.json";
+  auto d2 = Compare(ref, delta_two, 1.0, d2_json);
+  ASSERT_TRUE(d2);
+  EXPECT_FALSE(d2->ok);
+  EXPECT_THAT(d2->report,
+              HasSubstr("kv_cache_k_3: 1 of 4 differ, max delta 2 (!)"));
+  EXPECT_THAT(ReadAll(d2_json),
+              HasSubstr("\"ok\":false,\"differing\":1,\"max_delta\":2"));
+
+  const std::string ext_json = ::testing::TempDir() + "/i8_ext.json";
+  auto ext = Compare(ref, extreme, 1.0, ext_json);
+  ASSERT_TRUE(ext);
+  EXPECT_FALSE(ext->ok);
+  EXPECT_THAT(ext->report,
+              HasSubstr("kv_cache_k_3: 1 of 4 differ, max delta 255 (!)"));
+  EXPECT_THAT(ReadAll(ext_json),
+              HasSubstr("\"ok\":false,\"differing\":1,\"max_delta\":255"));
 }
 
 TEST(SignatureCheckCompareTest, AnOpenBlockComparesItsLiveSlotsOnly) {
