@@ -1176,6 +1176,26 @@ class FusedDevice {
         NewState(), workspace_.get(), stream);
   }
 
+  cudaError_t LaunchWithRowStates(
+      const LiteRtNvidiaRowStateOutputs* conv_rs,
+      const LiteRtNvidiaRowStateOutputs* rec_rs, cudaStream_t stream) const {
+    return LiteRtNvidiaLaunchFusedGatedDeltaBlockSplitWithRowStates(
+        &sp_, conv_proj_.get(), zba_proj_.get(),
+        static_cast<const float*>(conv_state_.get()),
+        static_cast<const float*>(conv_weight_.get()),
+        static_cast<const float*>(a_log_.get()),
+        static_cast<const float*>(dt_bias_.get()),
+        static_cast<const float*>(norm_weight_.get()),
+        static_cast<const float*>(state_.get()),
+        static_cast<const int32_t*>(valid_len_.get()),
+        static_cast<const float*>(mask_.get()), out_.get(), NewConvState(),
+        NewState(), conv_rs, rec_rs, workspace_.get(), stream);
+  }
+
+  float* ConvStatePtr() const { return static_cast<float*>(conv_state_.get()); }
+  float* StatePtr() const { return static_cast<float*>(state_.get()); }
+  void* OutPtr() const { return out_.get(); }
+
   // What the launches on the device have written, once they have finished.
   FusedResults Download() const {
     FusedResults results;
@@ -1535,6 +1555,256 @@ TEST(FusedGatedDeltaBlockTest, TimesPrefillLaunches) {
   EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
   EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(FusedGatedDeltaBlockTest, RowStatesMatchPrefixMaskedAndInPlace) {
+  const RestoreRowsKernels restore;
+  auto expect_same_bits = [](const std::vector<float>& got,
+                             const std::vector<float>& want, const char* what) {
+    ASSERT_EQ(got.size(), want.size()) << what;
+    EXPECT_EQ(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)),
+              0)
+        << what;
+  };
+  struct CaseSpec {
+    int tokens;
+    int key_dim;
+    int channels_last;
+    int sigmoid_gate;
+    int rows_mode;
+    std::optional<int32_t> valid_len;
+    std::optional<std::vector<float>> mask;
+    uint32_t seed;
+  };
+  const CaseSpec specs[] = {
+      {2, 128, 1, 0, kRowsOff, 2, std::vector<float>{1, 1}, 2001},
+      {3, 128, 1, 0, kRowsOff, 3, std::vector<float>{1, 1, 1}, 2011},
+      {4, 128, 1, 0, kRowsOff, 4, std::vector<float>{1, 1, 1, 1}, 2021},
+      {4, 128, 1, 0, kRowsOff, 2, std::vector<float>{1, 1, 0, 0}, 2031},
+      {4, 128, 1, 0, kRowsOff, 2, std::vector<float>{1, 0, 1, 0}, 2041},
+      {4, 128, 1, 0, kRowsOff, 0, std::vector<float>{0, 0, 0, 0}, 2051},
+      {4, 64, 0, 1, kRowsAll, std::nullopt, std::nullopt, 2061},
+      {3, 256, 1, 0, kRowsOff, 3, std::vector<float>{1, 1, 1}, 2071},
+  };
+  for (const CaseSpec& s : specs) {
+    SCOPED_TRACE(::testing::Message()
+                 << "tokens=" << s.tokens << " key_dim=" << s.key_dim
+                 << " seed=" << s.seed);
+    const auto sp = MakeSplitParams(s.tokens, /*kh=*/2, /*vh=*/4, s.key_dim,
+                                    /*dv=*/64, /*taps=*/4, /*silu=*/1,
+                                    s.channels_last, s.sigmoid_gate,
+                                    /*conv_offset=*/8, /*conv_tail=*/4,
+                                    /*zba_offset=*/4, /*zba_tail=*/8);
+    FusedCase c = RandomFusedCase(sp, s.seed);
+    c.valid_len = s.valid_len;
+    c.mask = s.mask;
+    const FusedResults ref = RunFused(sp, c, /*in_place=*/true, s.rows_mode);
+
+    const int n_snap = s.tokens - 1;
+    std::vector<CudaAllocation> conv_bufs, rec_bufs;
+    LiteRtNvidiaRowStateOutputs conv_rs{};
+    LiteRtNvidiaRowStateOutputs rec_rs{};
+    conv_rs.count = n_snap;
+    rec_rs.count = n_snap;
+    for (int t = 0; t < n_snap; ++t) {
+      conv_bufs.push_back(Upload(std::vector<float>(c.in.conv_state.size(), 9)));
+      rec_bufs.push_back(Upload(std::vector<float>(c.in.state.size(), 9)));
+      conv_rs.ptrs[t] = static_cast<float*>(conv_bufs.back().get());
+      conv_rs.steps[t] = t + 1;
+      rec_rs.ptrs[t] = static_cast<float*>(rec_bufs.back().get());
+      rec_rs.steps[t] = t;
+    }
+    LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(s.rows_mode);
+    FusedDevice device(sp, c, /*in_place=*/true);
+    device.Upload(c);
+    ASSERT_EQ(device.LaunchWithRowStates(&conv_rs, &rec_rs, /*stream=*/nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const FusedResults got = device.Download();
+    EXPECT_EQ(got.out, ref.out);
+    expect_same_bits(got.conv_state, ref.conv_state, "conv_state");
+    expect_same_bits(got.state, ref.state, "rec_state");
+
+    for (int t = 0; t < n_snap; ++t) {
+      FusedCase pref = c;
+      pref.valid_len = t + 1;
+      std::vector<float> pm(s.tokens, 0.0f);
+      for (int i = 0; i <= t; ++i) {
+        pm[i] = c.mask.has_value() ? (*c.mask)[i] : 1.0f;
+      }
+      pref.mask = std::move(pm);
+      const FusedResults pref_ref =
+          RunFused(sp, pref, /*in_place=*/false, s.rows_mode);
+      expect_same_bits(Download(conv_bufs[t].get(), c.in.conv_state.size()),
+                       pref_ref.conv_state, "vstep_conv");
+      expect_same_bits(Download(rec_bufs[t].get(), c.in.state.size()),
+                       pref_ref.state, "vstep_rec");
+    }
+  }
+}
+
+TEST(FusedGatedDeltaBlockTest, RowStatesCaptureAsThreeNodesAndValidate) {
+  const RestoreRowsKernels restore;
+  const auto sp = MakeSplitParams(
+      /*tokens=*/4, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/64, /*taps=*/4,
+      /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0, /*conv_offset=*/0,
+      /*conv_tail=*/0, /*zba_offset=*/0, /*zba_tail=*/0);
+  auto make_case = [&](uint32_t seed, int kept) {
+    FusedCase c = RandomFusedCase(sp, seed);
+    c.valid_len = kept;
+    c.mask = RightPadded(4, kept);
+    return c;
+  };
+  const FusedCase c0 = make_case(2101, 4);
+  FusedDevice device(sp, c0, /*in_place=*/true);
+  std::vector<CudaAllocation> conv_bufs, rec_bufs;
+  LiteRtNvidiaRowStateOutputs conv_rs{};
+  LiteRtNvidiaRowStateOutputs rec_rs{};
+  conv_rs.count = 3;
+  rec_rs.count = 3;
+  for (int t = 0; t < 3; ++t) {
+    conv_bufs.push_back(Upload(std::vector<float>(c0.in.conv_state.size(), 0)));
+    rec_bufs.push_back(Upload(std::vector<float>(c0.in.state.size(), 0)));
+    conv_rs.ptrs[t] = static_cast<float*>(conv_bufs.back().get());
+    conv_rs.steps[t] = t + 1;
+    rec_rs.ptrs[t] = static_cast<float*>(rec_bufs.back().get());
+    rec_rs.steps[t] = t;
+  }
+
+  // Validation checks: bad count, bad step, null/aliased pointers.
+  LiteRtNvidiaRowStateOutputs bad = rec_rs;
+  bad.count = -1;
+  EXPECT_EQ(device.LaunchWithRowStates(nullptr, &bad, nullptr),
+            cudaErrorInvalidValue);
+  bad.count = kLiteRtNvidiaMaxRowStateOutputs + 1;
+  EXPECT_EQ(device.LaunchWithRowStates(nullptr, &bad, nullptr),
+            cudaErrorInvalidValue);
+  bad = rec_rs;
+  bad.steps[0] = 4;  // must be < tokens (4)
+  EXPECT_EQ(device.LaunchWithRowStates(nullptr, &bad, nullptr),
+            cudaErrorInvalidValue);
+  bad = conv_rs;
+  bad.steps[0] = 5;  // must be <= tokens (4)
+  EXPECT_EQ(device.LaunchWithRowStates(&bad, nullptr, nullptr),
+            cudaErrorInvalidValue);
+  bad = rec_rs;
+  bad.ptrs[0] = device.StatePtr();
+  EXPECT_EQ(device.LaunchWithRowStates(nullptr, &bad, nullptr),
+            cudaErrorInvalidValue);
+  bad = rec_rs;
+  bad.ptrs[1] = bad.ptrs[0];
+  EXPECT_EQ(device.LaunchWithRowStates(nullptr, &bad, nullptr),
+            cudaErrorInvalidValue);
+  bad = rec_rs;
+  bad.ptrs[0] = conv_rs.ptrs[0];
+  EXPECT_EQ(device.LaunchWithRowStates(&conv_rs, &bad, nullptr),
+            cudaErrorInvalidValue);
+
+  // CUDA graph capture: exactly 3 nodes (Prologue, UpdateRowStates, Epilogue).
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  for (const cudaStreamCaptureMode mode :
+       {cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeGlobal}) {
+    device.Upload(c0);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, mode), cudaSuccess);
+    const cudaError_t status =
+        device.LaunchWithRowStates(&conv_rs, &rec_rs, stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(status, cudaSuccess);
+    size_t nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+    EXPECT_EQ(nodes, 3u);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    for (int kept : {4, 2, 0}) {
+      const FusedCase ci = make_case(2110 + kept, kept);
+      device.Upload(ci);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const FusedResults got = device.Download();
+      const FusedResults ref = RunFused(sp, ci, /*in_place=*/true, kRowsAuto);
+      EXPECT_EQ(got.out, ref.out);
+      EXPECT_EQ(got.conv_state, ref.conv_state);
+      EXPECT_EQ(got.state, ref.state);
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(FusedGatedDeltaBlockTest, ShortConvWithRowStatesMatchesAndInPlace) {
+  for (int tokens : {2, 3, 4}) {
+    for (float res_scale : {0.0f, 0.5f}) {
+      const LiteRtNvidiaShortConvParams p = {
+          /*channels=*/512, tokens, /*taps=*/4, /*silu=*/1,
+          /*channels_last=*/1, res_scale, /*num_heads=*/0};
+      const std::vector<float> x = Fill(tokens * 512, 3001 + tokens, -1, 1);
+      const std::vector<float> state = Fill(3 * 512, 3011 + tokens, -1, 1);
+      const std::vector<float> w = Fill(4 * 512, 3021 + tokens, -1, 1);
+      const int32_t valid = tokens > 2 ? 2 : tokens;
+
+      auto d_x = Upload(x), d_state = Upload(state), d_w = Upload(w);
+      auto d_y = Upload(std::vector<float>(x.size(), 9.0f));
+      void* d_vl = nullptr;
+      ASSERT_EQ(cudaMalloc(&d_vl, sizeof(int32_t)), cudaSuccess);
+      CudaAllocation vl_guard(d_vl);
+      ASSERT_EQ(cudaMemcpy(d_vl, &valid, sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      std::vector<CudaAllocation> snaps;
+      LiteRtNvidiaRowStateOutputs rs{};
+      rs.count = tokens - 1;
+      for (int t = 0; t < rs.count; ++t) {
+        snaps.push_back(Upload(std::vector<float>(state.size(), 9.0f)));
+        rs.ptrs[t] = static_cast<float*>(snaps.back().get());
+        rs.steps[t] = t + 1;
+      }
+      ASSERT_EQ(LiteRtNvidiaLaunchShortConvWithRowStates(
+                    &p, static_cast<const float*>(d_x.get()),
+                    static_cast<const float*>(d_state.get()),
+                    static_cast<const float*>(d_w.get()), nullptr,
+                    static_cast<const int32_t*>(d_vl),
+                    static_cast<float*>(d_y.get()),
+                    static_cast<float*>(d_state.get()), &rs, nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      // Reference primary output + final state.
+      auto r_state = Upload(state);
+      auto r_y = Upload(std::vector<float>(x.size(), 0.0f));
+      ASSERT_EQ(LiteRtNvidiaLaunchShortConv(
+                    &p, static_cast<const float*>(d_x.get()),
+                    static_cast<const float*>(r_state.get()),
+                    static_cast<const float*>(d_w.get()),
+                    static_cast<const int32_t*>(d_vl),
+                    static_cast<float*>(r_y.get()),
+                    static_cast<float*>(r_state.get()), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      EXPECT_EQ(Download(d_y.get(), x.size()), Download(r_y.get(), x.size()));
+      EXPECT_EQ(Download(d_state.get(), state.size()),
+                Download(r_state.get(), state.size()));
+
+      // Each snapshot matches the exact window slice at begin = t + 1.
+      for (int t = 0; t < rs.count; ++t) {
+        const std::vector<float> got = Download(snaps[t].get(), state.size());
+        std::vector<float> want(state.size());
+        for (int j = 0; j < 3; ++j) {
+          const int pos = (t + 1) + j;
+          for (int c = 0; c < 512; ++c) {
+            want[j * 512 + c] =
+                pos < 3 ? state[pos * 512 + c] : x[(pos - 3) * 512 + c];
+          }
+        }
+        EXPECT_EQ(std::memcmp(got.data(), want.data(),
+                              want.size() * sizeof(float)),
+                  0);
+      }
+    }
+  }
 }
 
 }  // namespace
