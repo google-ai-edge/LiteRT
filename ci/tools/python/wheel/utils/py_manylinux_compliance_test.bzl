@@ -24,5 +24,4 @@ def verify_manylinux_compliance_test(
         ],
         main = "manylinux_compliance_test.py",
         tags = ["manual"] + test_tags,
-        type_checking = False,
     )
