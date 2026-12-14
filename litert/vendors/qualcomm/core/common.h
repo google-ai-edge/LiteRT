@@ -42,6 +42,9 @@ enum class BackendType {
   kLpaiBackend,
 };
 
+// Returns the QNN IR backend name string for use in targetBackendOption.
+const char* BackendTypeToIrName(BackendType type);
+
 enum class HtpPerformanceMode {
   kDefault = 0,
   kSustainedHighPerformance = 1,

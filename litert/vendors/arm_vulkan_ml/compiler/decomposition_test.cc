@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/decomposition.h"
 
@@ -43,6 +48,8 @@
 #include "litert/vendors/arm_vulkan_ml/compiler/conv2d.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/partition.h"
+#include "litert/vendors/arm_vulkan_ml/compiler/quantization.h"
+#include "litert/vendors/arm_vulkan_ml/compiler/softmax.h"
 #include "spirv/unified1/spirv.hpp"  // from @arm_vulkan_ml_dep_spirv_headers
 #include "tflite/schema/schema_generated.h"
 
@@ -128,6 +135,243 @@ struct Fixture {
         BufferRef<uint8_t>(bytes.data(), bytes.size()));
   }
 };
+
+void ExpectQuantizedLowering(
+    Fixture& fixture,
+    const std::vector<std::pair<int32_t, int>>& expected_scales,
+    size_t rescale_count, int rescale_multiplier_bits = 32) {
+  auto model = fixture.Load();
+  ASSERT_TRUE(model);
+  auto subgraph = FirstSubgraph(model);
+  std::string reason;
+  auto plan = AnalyzeOperation(subgraph.Ops()[0], reason);
+  ASSERT_TRUE(plan) << reason;
+  std::vector<std::pair<int32_t, int>> scales;
+  for (const auto& scale : plan->scales) {
+    scales.emplace_back(scale.multiplier, scale.shift);
+  }
+  EXPECT_EQ(scales, expected_scales);
+  auto compiled =
+      CompilePartition(subgraph, reason, nullptr, nullptr,
+                       SoftmaxLutType::kAuto, rescale_multiplier_bits);
+  ASSERT_TRUE(compiled) << reason;
+  EXPECT_THAT(
+      compiled->metrics.operators,
+      ::testing::Contains(::testing::Pair(
+          static_cast<uint32_t>(OperatorEnum::Rescale), rescale_count)));
+}
+
+TEST(DecompositionTest, Int8SquaredDifferenceBroadcastsUnequalRanks) {
+  Fixture f(tflite::BuiltinOperator_SQUARED_DIFFERENCE);
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  const int lhs = f.Tensor(kInt8, {2, 2, 3}, 0.25f, -3);
+  const int rhs = f.Tensor(kInt8, {2, 1}, 3.0f / 256, 5);
+  f.op->inputs = f.graph->inputs = {lhs, rhs};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2, 2, 3}, 0.125f, -128)};
+  ExpectQuantizedLowering(
+      f,
+      {{1073741824, 23}, {1073741824, 31}, {1610612736, 36}, {1073741824, 43}},
+      5);
+}
+
+TEST(DecompositionTest, Int8SquaredDifferenceDoubleRoundsOutputNearTie) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  constexpr float kEpsilon = 1.0f / (1 << 20);
+  for (const bool double_round : {false, true}) {
+    SCOPED_TRACE(double_round);
+    Fixture f(tflite::BuiltinOperator_SQUARED_DIFFERENCE);
+    const int lhs = f.Tensor(kInt8, {1}, 0.5f);
+    const int rhs = f.Tensor(kInt8, {1}, 0.5f);
+    f.op->inputs = f.graph->inputs = {lhs, rhs};
+    // At 1.5 + epsilon the first rounding makes (3, 0) an exact tie.
+    const float output_scale = 1.5f + (double_round ? kEpsilon : -kEpsilon);
+    f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {1}, output_scale)};
+    const std::vector<std::pair<int32_t, int>> scales = {
+        {1073741824, 23},
+        {1073741824, 31},
+        {1073741824, 31},
+        {double_round ? 1431654855 : 1431656676, 45}};
+    ExpectQuantizedLowering(f, scales, double_round ? 6 : 5);
+    ExpectQuantizedLowering(f, scales, double_round ? 6 : 5, 16);
+  }
+}
+
+TEST(DecompositionTest, Int8SquaredDifferenceDoubleRoundsSignedInputTies) {
+  Fixture f(tflite::BuiltinOperator_SQUARED_DIFFERENCE);
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  const int lhs = f.Tensor(kInt8, {2}, 0.5f);
+  // Input codes -1 and 1 become exact ties after the rounded high multiply.
+  constexpr float kRhsScale = (0.5f - 1.0f / (1 << 18)) / (1 << 7);
+  const int rhs = f.Tensor(kInt8, {2}, kRhsScale);
+  f.op->inputs = f.graph->inputs = {lhs, rhs};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2}, 1.0f)};
+  const std::vector<std::pair<int32_t, int>> scales = {
+      {1073741824, 23}, {1073741824, 31}, {2147467264, 39}, {1073741824, 44}};
+  ExpectQuantizedLowering(f, scales, 6);
+  ExpectQuantizedLowering(f, scales, 6, 16);
+}
+
+TEST(DecompositionTest, Int8SquaredDifferenceFitsOneRescaleForSignedTie) {
+  Fixture f(tflite::BuiltinOperator_SQUARED_DIFFERENCE);
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  const int lhs = f.Tensor(kInt8, {2}, 0.5f);
+  // Input code -3 reaches a tie after the builtin's rounded high multiply.
+  constexpr float kRhsScale = (0.5f - 1.0f / (1 << 16)) / (3 * (1 << 7));
+  const int rhs = f.Tensor(kInt8, {2}, kRhsScale);
+  f.op->inputs = f.graph->inputs = {lhs, rhs};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2}, 1.0f)};
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  std::string reason;
+  auto compiled = CompilePartition(FirstSubgraph(model), reason);
+  ASSERT_TRUE(compiled) << reason;
+  constexpr int32_t kFittedMultiplier = 1431655766;
+  EXPECT_EQ(ApplyScale32(-3 * (1 << 7), {kFittedMultiplier, 40}), -1);
+  std::vector<uint8_t> expected(sizeof(kFittedMultiplier));
+  std::memcpy(expected.data(), &kFittedMultiplier, expected.size());
+  EXPECT_THAT(compiled->constants, ::testing::Contains(::testing::Field(
+                                       &ConstantTensor::bytes, expected)));
+  EXPECT_EQ(compiled->metrics.operators.at(
+                static_cast<uint32_t>(OperatorEnum::Rescale)),
+            5);
+}
+
+TEST(DecompositionTest, Int8SubSharesRequantizationForScalarBroadcast) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  // Subtracting zero from the left operand should round just below 0.5.
+  constexpr float kLhsScale = 0.5f - 1.0f / (1 << 18);
+  for (bool scalar : {false, true}) {
+    SCOPED_TRACE(scalar);
+    Fixture f(tflite::BuiltinOperator_SUB);
+    const auto lhs_shape =
+        scalar ? std::vector<int32_t>{} : std::vector<int32_t>{1};
+    const int lhs = f.Constant<int8_t>(kInt8, lhs_shape, {1}, kLhsScale);
+    const int rhs = f.Tensor(kInt8, {2, 3}, 0.5f);
+    f.op->inputs = {lhs, rhs};
+    f.graph->inputs = {rhs};
+    f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2, 3}, 1.0f)};
+    f.op->builtin_options.Set(tflite::SubOptionsT());
+    ExpectQuantizedLowering(
+        f, {{2147467264, 12}, {1073741824, 11}, {1073741824, 50}}, 3);
+  }
+}
+
+TEST(DecompositionTest, Int8SubPreservesRuntimeScalarLhs) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  Fixture f(tflite::BuiltinOperator_SUB);
+  const int lhs = f.Tensor(kInt8, {}, .25f, -3);
+  const int rhs = f.Tensor(kInt8, {2, 3}, .5f, 5);
+  f.op->inputs = f.graph->inputs = {lhs, rhs};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2, 3}, 1.0f)};
+  f.op->builtin_options.Set(tflite::SubOptionsT());
+
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  std::string reason;
+  auto compiled = CompilePartition(FirstSubgraph(model), reason);
+  ASSERT_TRUE(compiled) << reason;
+  ASSERT_EQ(compiled->inputs.size(), 2);
+  EXPECT_TRUE(compiled->inputs[0].logical_scalar);
+  EXPECT_THAT(compiled->inputs[0].shape, ElementsAre(1));
+  EXPECT_FALSE(compiled->inputs[1].logical_scalar);
+  EXPECT_THAT(compiled->inputs[1].shape, ElementsAre(2, 3));
+}
+
+TEST(DecompositionTest, Int8SumRequantizationIsIndependentOfKeepDims) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  // A centered sum of 1 must round to 0 for a scale just below 0.5.
+  constexpr float kInputScale = 0.5f - 1.0f / (1 << 18);
+  for (bool keep_dims : {false, true}) {
+    SCOPED_TRACE(keep_dims);
+    Fixture f(tflite::BuiltinOperator_SUM);
+    const int input = f.Tensor(kInt8, {2, 3, 4}, kInputScale);
+    f.op->inputs = {input, f.Control({2}, {1, -1})};
+    f.graph->inputs = {input};
+    const std::vector<int32_t> shape =
+        keep_dims ? std::vector<int32_t>{2, 1, 1} : std::vector<int32_t>{2};
+    f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, shape, 1.0f)};
+    tflite::ReducerOptionsT options;
+    options.keep_dims = keep_dims;
+    f.op->builtin_options.Set(options);
+    ExpectQuantizedLowering(f, {{2147467264, 32}}, 2);
+  }
+}
+
+TEST(DecompositionTest, Int8TransposeSumEmitsOnlyTheRemappedReduction) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  Fixture f(tflite::BuiltinOperator_TRANSPOSE);
+  const int input = f.Tensor(kInt8, {2, 3, 4});
+  const int transposed = f.Tensor(kInt8, {2, 4, 3});
+  f.graph->inputs = {input};
+  f.op->inputs = {input, f.Control({3}, {0, 2, 1})};
+  f.op->outputs = {transposed};
+
+  auto sum_code = std::make_unique<tflite::OperatorCodeT>();
+  sum_code->builtin_code = tflite::BuiltinOperator_SUM;
+  f.model.operator_codes.push_back(std::move(sum_code));
+  auto sum = std::make_unique<tflite::OperatorT>();
+  sum->opcode_index = 1;
+  sum->inputs = {transposed, f.Control({1}, {2})};
+  sum->outputs = f.graph->outputs = {f.Tensor(kInt8, {2, 4}, .25f)};
+  sum->builtin_options.Set(tflite::ReducerOptionsT());
+  f.graph->operators.push_back(std::move(sum));
+
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  std::string reason;
+  auto compiled = CompilePartition(FirstSubgraph(model), reason);
+  ASSERT_TRUE(compiled) << reason;
+  EXPECT_EQ(compiled->metrics.operators.count(
+                static_cast<uint32_t>(OperatorEnum::Transpose)),
+            0);
+  EXPECT_THAT(compiled->metrics.operators,
+              ::testing::Contains(::testing::Pair(
+                  static_cast<uint32_t>(OperatorEnum::ReduceSum), 1)));
+}
+
+TEST(DecompositionTest, Int8SumAmplifiesWithinBoundsWith16BitRescale) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  Fixture f(tflite::BuiltinOperator_SUM);
+  const int input = f.Tensor(kInt8, {2, 2}, 10000.0f);
+  f.op->inputs = {input, f.Control({1}, {1})};
+  f.graph->inputs = {input};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2}, 1.0f)};
+  f.op->builtin_options.Set(tflite::ReducerOptionsT());
+
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  auto graph = FirstSubgraph(model);
+  std::string reason;
+  ASSERT_TRUE(AnalyzeOperation(graph.Ops()[0], reason)) << reason;
+  EXPECT_TRUE(CompilePartition(graph, reason, nullptr, nullptr,
+                               SoftmaxLutType::kAuto, 16))
+      << reason;
+}
+
+TEST(DecompositionTest, Int8SumRescaleMatchesOptimizedBuiltinNearTie) {
+  Fixture f(tflite::BuiltinOperator_SUM);
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  const int input = f.Tensor(kInt8, {2, 2}, 0.5f);
+  f.op->inputs = {input, f.Control({1}, {1})};
+  f.graph->inputs = {input};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2}, 1.0f)};
+  f.op->builtin_options.Set(tflite::ReducerOptionsT());
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  std::string reason;
+  auto compiled = CompilePartition(FirstSubgraph(model), reason);
+  ASSERT_TRUE(compiled) << reason;
+  // At sum -1, the optimized builtin rounds -0.5 away from zero.
+  constexpr int32_t kMultiplier = (1 << 30) + 1;
+  EXPECT_EQ(ApplyScale32(-1, {kMultiplier, 31}), -1);
+  std::vector<uint8_t> expected(sizeof(kMultiplier));
+  std::memcpy(expected.data(), &kMultiplier, expected.size());
+  EXPECT_THAT(compiled->constants, ::testing::Contains(::testing::Field(
+                                       &ConstantTensor::bytes, expected)));
+  EXPECT_EQ(compiled->metrics.operators.at(
+                static_cast<uint32_t>(OperatorEnum::Rescale)),
+            2);
+}
 
 TEST(DecompositionTest, GatherNdProvesEveryIndexAndPreservesQuantization) {
   for (int variant = 0; variant < 5; ++variant) {
@@ -1464,7 +1708,7 @@ TEST(DecompositionTest, ReluClipsAndInt16MathDecompositionsUseNativeOps) {
   {
     Fixture f(tflite::BuiltinOperator_PRELU);
     const int in = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f, 0);
-    const int alpha = f.Tensor(tflite::TensorType_INT16, {4}, 0.01f, 0);
+    const int alpha = f.Tensor(tflite::TensorType_INT8, {4}, 0.01f, 0);
     const int out = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f, 0);
     f.op->inputs = {in, alpha};
     f.op->outputs = {out};
@@ -1739,6 +1983,254 @@ TEST(DecompositionTest, CastFromBoolEmitsSelectWithTargetElementType) {
       }
     }
     EXPECT_EQ(select_count, 1);
+  }
+}
+
+TEST(DecompositionTest, PreluInt16x8SymmetricAlphaUsesTightBoundsAndElidesSub) {
+  using O = tfsc::tosa::OperatorEnum;
+  Fixture f(tflite::BuiltinOperator_PRELU);
+  const int in = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f, 0);
+  const int alpha = f.Tensor(tflite::TensorType_INT8, {4}, 0.01f, 0);
+  const int out = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f, 0);
+  f.op->inputs = {in, alpha};
+  f.op->outputs = {out};
+  f.graph->inputs = {in, alpha};
+  f.graph->outputs = {out};
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+
+  std::string reason;
+  auto plan = AnalyzeDecomposition(FirstSubgraph(model).Ops()[0], reason);
+  ASSERT_TRUE(plan) << reason;
+  EXPECT_THAT(plan->extensions, ElementsAre("EXT-INT16"));
+  EXPECT_THAT(plan->min64, ElementsAre(-32768, -4194176));
+  EXPECT_THAT(plan->max64, ElementsAre(32767, 4194304));
+
+  for (int rescale_bits : {32, 16}) {
+    SCOPED_TRACE(absl::StrCat("rescale_bits=", rescale_bits));
+    auto compiled =
+        CompilePartition(FirstSubgraph(model), reason, /*diagnostics=*/nullptr,
+                         /*optimization=*/nullptr, SoftmaxLutType::kAuto,
+                         rescale_bits);
+    ASSERT_TRUE(compiled) << reason;
+    EXPECT_THAT(compiled->extensions, ElementsAre("EXT-INT16"));
+    EXPECT_THAT(compiled->profiles, ElementsAre("PRO-INT"));
+    EXPECT_TRUE(compiled->requires_shader_int16);
+    EXPECT_FALSE(compiled->requires_shader_int64);
+    EXPECT_FALSE(compiled->requires_float_fallback);
+    ASSERT_EQ(compiled->inputs.size(), 2u);
+    EXPECT_EQ(compiled->inputs[0].element, TensorElement::kInt16);
+    EXPECT_EQ(compiled->inputs[1].element, TensorElement::kInt8);
+    ASSERT_EQ(compiled->outputs.size(), 1u);
+    EXPECT_EQ(compiled->outputs[0].element, TensorElement::kInt16);
+    EXPECT_EQ(compiled->metrics.operators.count(static_cast<uint32_t>(O::Sub)),
+              0u);
+    EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Mul)),
+              1u);
+    EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Select)),
+              1u);
+    EXPECT_EQ(
+        compiled->metrics.operators.at(static_cast<uint32_t>(O::GreaterEqual)),
+        1u);
+    EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Cast)),
+              2u);
+  }
+}
+
+TEST(DecompositionTest,
+     PreluInt16x8AsymmetricAlphaEmitsSubAndExactCornerBounds) {
+  using O = tfsc::tosa::OperatorEnum;
+  struct Case {
+    int64_t alpha_zp;
+    int64_t expected_min;
+    int64_t expected_max;
+  };
+  for (const Case& tc : {Case{-10, -4489216, 4489079},
+                         Case{-128, -8355840, 8355585},
+                         Case{127, -8355585, 8355840}}) {
+    SCOPED_TRACE(absl::StrCat("alpha_zp=", tc.alpha_zp));
+    Fixture f(tflite::BuiltinOperator_PRELU);
+    const int in = f.Tensor(tflite::TensorType_INT16, {1, 2, 2, 3}, 0.02f, 0);
+    const int alpha =
+        f.Tensor(tflite::TensorType_INT8, {1, 1, 3}, 0.01f, tc.alpha_zp);
+    const int out = f.Tensor(tflite::TensorType_INT16, {1, 2, 2, 3}, 0.02f, 0);
+    f.op->inputs = {in, alpha};
+    f.op->outputs = {out};
+    f.graph->inputs = {in, alpha};
+    f.graph->outputs = {out};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+
+    std::string reason;
+    auto plan = AnalyzeDecomposition(FirstSubgraph(model).Ops()[0], reason);
+    ASSERT_TRUE(plan) << reason;
+    EXPECT_THAT(plan->min64, ElementsAre(-32768, tc.expected_min));
+    EXPECT_THAT(plan->max64, ElementsAre(32767, tc.expected_max));
+
+    for (int rescale_bits : {32, 16}) {
+      SCOPED_TRACE(absl::StrCat("rescale_bits=", rescale_bits));
+      auto compiled =
+          CompilePartition(FirstSubgraph(model), reason,
+                           /*diagnostics=*/nullptr, /*optimization=*/nullptr,
+                           SoftmaxLutType::kAuto, rescale_bits);
+      ASSERT_TRUE(compiled) << reason;
+      EXPECT_THAT(compiled->extensions, ElementsAre("EXT-INT16"));
+      EXPECT_THAT(compiled->profiles, ElementsAre("PRO-INT"));
+      EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Sub)),
+                1u);
+      EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Mul)),
+                1u);
+      EXPECT_EQ(
+          compiled->metrics.operators.at(static_cast<uint32_t>(O::Select)), 1u);
+    }
+  }
+}
+
+TEST(DecompositionTest, PreluInt16x8SupportsBroadcastScalarAndConstantAlpha) {
+  using O = tfsc::tosa::OperatorEnum;
+  struct ShapeCase {
+    std::vector<int32_t> data_shape;
+    std::vector<int32_t> alpha_shape;
+  };
+  for (const ShapeCase& tc : {ShapeCase{{1, 2, 2, 3}, {1, 1, 3}},
+                              ShapeCase{{1, 2, 2, 3}, {3}},
+                              ShapeCase{{1, 2, 2, 3}, {1, 2, 2, 3}},
+                              ShapeCase{{1, 2, 2, 3}, {}},
+                              ShapeCase{{}, {}}}) {
+    SCOPED_TRACE(absl::StrCat("data_rank=", tc.data_shape.size(),
+                              " alpha_rank=", tc.alpha_shape.size()));
+    Fixture f(tflite::BuiltinOperator_PRELU);
+    const int in = f.Tensor(tflite::TensorType_INT16, tc.data_shape, 0.02f, 0);
+    const int alpha =
+        f.Tensor(tflite::TensorType_INT8, tc.alpha_shape, 0.01f, -5);
+    const int out = f.Tensor(tflite::TensorType_INT16, tc.data_shape, 0.02f, 0);
+    f.op->inputs = {in, alpha};
+    f.op->outputs = {out};
+    f.graph->inputs = {in, alpha};
+    f.graph->outputs = {out};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+
+    std::string reason;
+    auto compiled = CompilePartition(FirstSubgraph(model), reason);
+    ASSERT_TRUE(compiled) << reason;
+    EXPECT_THAT(compiled->extensions, ElementsAre("EXT-INT16"));
+    EXPECT_THAT(compiled->profiles, ElementsAre("PRO-INT"));
+    EXPECT_EQ(compiled->inputs[0].logical_scalar, tc.data_shape.empty());
+    EXPECT_EQ(compiled->inputs[1].logical_scalar, tc.alpha_shape.empty());
+    EXPECT_EQ(compiled->outputs[0].logical_scalar, tc.data_shape.empty());
+  }
+
+  // Constant affine INT8 alpha tensor.
+  {
+    Fixture f(tflite::BuiltinOperator_PRELU);
+    const int in = f.Tensor(tflite::TensorType_INT16, {1, 2, 2, 3}, 0.02f, 0);
+    const int alpha = f.Constant<int8_t>(tflite::TensorType_INT8, {1, 1, 3},
+                                         {-30, 0, 40}, 0.01f, -5);
+    const int out = f.Tensor(tflite::TensorType_INT16, {1, 2, 2, 3}, 0.02f, 0);
+    f.op->inputs = {in, alpha};
+    f.op->outputs = {out};
+    f.graph->inputs = {in};
+    f.graph->outputs = {out};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+
+    std::string reason;
+    auto compiled = CompilePartition(FirstSubgraph(model), reason);
+    ASSERT_TRUE(compiled) << reason;
+    ASSERT_EQ(compiled->inputs.size(), 1u);
+    EXPECT_EQ(compiled->inputs[0].element, TensorElement::kInt16);
+    ASSERT_EQ(compiled->outputs.size(), 1u);
+    EXPECT_EQ(compiled->outputs[0].element, TensorElement::kInt16);
+    EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Sub)),
+              1u);
+    EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Select)),
+              1u);
+  }
+}
+
+TEST(DecompositionTest, PreluInt16x8TightBoundsAcceptAmplifyingScaleRatio) {
+  // input_scale=1.0, alpha_scale=1.0, output_scale=0.5 gives negative-branch
+  // scale 2.0 (shift=29, IsScale32RangeValid bound 2^28), which fails under the
+  // legacy 2^30 int16*int16 bound but succeeds under exact 16x8 bounds.
+  for (int64_t alpha_zp : {int64_t{0}, int64_t{-128}}) {
+    SCOPED_TRACE(absl::StrCat("alpha_zp=", alpha_zp));
+    Fixture f(tflite::BuiltinOperator_PRELU);
+    const int in = f.Tensor(tflite::TensorType_INT16, {2, 4}, 1.0f, 0);
+    const int alpha = f.Tensor(tflite::TensorType_INT8, {4}, 1.0f, alpha_zp);
+    const int out = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.5f, 0);
+    f.op->inputs = {in, alpha};
+    f.op->outputs = {out};
+    f.graph->inputs = {in, alpha};
+    f.graph->outputs = {out};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+
+    std::string reason;
+    for (int rescale_bits : {32, 16}) {
+      SCOPED_TRACE(absl::StrCat("rescale_bits=", rescale_bits));
+      auto compiled =
+          CompilePartition(FirstSubgraph(model), reason,
+                           /*diagnostics=*/nullptr, /*optimization=*/nullptr,
+                           SoftmaxLutType::kAuto, rescale_bits);
+      ASSERT_TRUE(compiled) << reason;
+    }
+  }
+}
+
+TEST(DecompositionTest, PreluInt16x8RejectsInvalidTypesZeroPointsAndScales) {
+  // Reject non-INT8 alpha types (including INT16 16x16, FLOAT32, INT32).
+  for (tflite::TensorType bad_alpha_type :
+       {tflite::TensorType_INT16, tflite::TensorType_FLOAT32,
+        tflite::TensorType_INT32}) {
+    SCOPED_TRACE(tflite::EnumNameTensorType(bad_alpha_type));
+    Fixture f(tflite::BuiltinOperator_PRELU);
+    const int in = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f, 0);
+    const int alpha = f.Tensor(bad_alpha_type, {4}, 0.01f, 0);
+    const int out = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f, 0);
+    f.op->inputs = {in, alpha};
+    f.op->outputs = {out};
+    f.graph->inputs = {in, alpha};
+    f.graph->outputs = {out};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+    std::string reason;
+    EXPECT_FALSE(AnalyzeDecomposition(FirstSubgraph(model).Ops()[0], reason));
+  }
+
+  // Reject non-zero zero_point on INT16 input or output.
+  for (bool bad_input_zp : {true, false}) {
+    SCOPED_TRACE(bad_input_zp ? "input_zp" : "output_zp");
+    Fixture f(tflite::BuiltinOperator_PRELU);
+    const int in =
+        f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f, bad_input_zp ? 1 : 0);
+    const int alpha = f.Tensor(tflite::TensorType_INT8, {4}, 0.01f, 0);
+    const int out = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.02f,
+                             bad_input_zp ? 0 : -1);
+    f.op->inputs = {in, alpha};
+    f.op->outputs = {out};
+    f.graph->inputs = {in, alpha};
+    f.graph->outputs = {out};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+    std::string reason;
+    EXPECT_FALSE(AnalyzeDecomposition(FirstSubgraph(model).Ops()[0], reason));
+  }
+
+  // Reject unprovable rescale range.
+  {
+    Fixture f(tflite::BuiltinOperator_PRELU);
+    const int in = f.Tensor(tflite::TensorType_INT16, {2, 4}, 0.125f, 0);
+    const int alpha = f.Tensor(tflite::TensorType_INT8, {4}, 0.125f, 0);
+    const int out = f.Tensor(tflite::TensorType_INT16, {2, 4}, 1e-9f, 0);
+    f.op->inputs = {in, alpha};
+    f.op->outputs = {out};
+    f.graph->inputs = {in, alpha};
+    f.graph->outputs = {out};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+    std::string reason;
+    EXPECT_FALSE(AnalyzeDecomposition(FirstSubgraph(model).Ops()[0], reason));
   }
 }
 }  // namespace

@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -122,9 +123,21 @@ std::optional<TestNames> NamesForNextTest(size_t& test_id,
 /// REGISTER GENERATED TESTS ///////////////////////////////////////////////////
 
 // Utility to register a test logic a given number of times with a common
-// random device.
+// random device. Generators may optionally define `Create(Rng&, size_t iter)`
+// to place targeted edge cases in specific iterations within the existing
+// `iters` budget without multiplying `RegisterCombinations`.
 template <typename Fixture>
 class RegisterFunctor {
+ private:
+  template <typename Logic, typename Rng, typename = void>
+  struct HasIndexedCreate : std::false_type {};
+
+  template <typename Logic, typename Rng>
+  struct HasIndexedCreate<
+      Logic, Rng,
+      std::void_t<decltype(Logic::Create(std::declval<Rng&>(), size_t{}))>>
+      : std::true_type {};
+
  public:
   template <typename Logic>
   void operator()() {
@@ -133,7 +146,13 @@ class RegisterFunctor {
       if (options_.AtLimit(test_id_)) {
         return;
       }
-      auto test_graph = Logic::Create(device);
+      auto test_graph = [&]() {
+        if constexpr (HasIndexedCreate<Logic, DefaultDevice>::value) {
+          return Logic::Create(device, i);
+        } else {
+          return Logic::Create(device);
+        }
+      }();
       if (!test_graph) {
         LITERT_LOG(LITERT_WARNING, "Failed to create ATS test %lu, %s: %s",
                    test_id_, Logic::Name().data(),

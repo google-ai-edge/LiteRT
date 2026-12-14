@@ -281,6 +281,7 @@ py_library(
     name = "metrics_reference",
     testonly = True,
     srcs = ["metrics_reference.py"],
+    # copybara:uncomment type_checking = False,
     deps = ["//third_party/py/numpy"],
 )
 
@@ -290,6 +291,7 @@ py_test(
     srcs = ["metrics_parity_test.py"],
     data = [":vision_eval_for_test"],
     env = {"LITERT_VISION_EVAL_BIN": "$(rootpath :vision_eval_for_test)"},
+    # copybara:uncomment type_checking = False,
     deps = [
         ":evaluation_py_proto",
         ":metrics_reference",
@@ -303,6 +305,7 @@ py_test(
 # py_library(
 #     name = "export_imagenet_val_jpegs",
 #     srcs = ["export_imagenet_val_jpegs.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         "@absl_py//absl:app",
 #         "@absl_py//absl/flags",
@@ -314,6 +317,7 @@ py_test(
 #     name = "export_imagenet_val_jpegs_test",
 #     size = "small",
 #     srcs = ["export_imagenet_val_jpegs_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":export_imagenet_val_jpegs",
 #         "@absl_py//absl/testing:absltest",
@@ -324,6 +328,7 @@ py_test(
 # py_library(
 #     name = "prepare_coco2017",
 #     srcs = ["prepare_coco2017.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":evaluation_py_proto",
 #         "//third_party/py/PIL:pil",
@@ -339,6 +344,7 @@ py_test(
 #     name = "prepare_coco2017_test",
 #     size = "small",
 #     srcs = ["prepare_coco2017_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":evaluation_py_proto",
 #         ":prepare_coco2017",
@@ -352,6 +358,7 @@ py_test(
 # py_library(
 #     name = "prepare_voc2012",
 #     srcs = ["prepare_voc2012.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":evaluation_py_proto",
 #         "//third_party/py/PIL:pil",
@@ -367,6 +374,7 @@ py_test(
 #     name = "prepare_voc2012_test",
 #     size = "small",
 #     srcs = ["prepare_voc2012_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":evaluation_py_proto",
 #         ":prepare_voc2012",
@@ -381,6 +389,7 @@ py_test(
 # py_library(
 #     name = "prepare_tipsv2",
 #     srcs = ["prepare_tipsv2.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":evaluation_py_proto",
 #         "//third_party/py/PIL:pil",
@@ -396,6 +405,7 @@ py_test(
 #     name = "prepare_tipsv2_test",
 #     size = "small",
 #     srcs = ["prepare_tipsv2_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":evaluation_py_proto",
 #         ":prepare_tipsv2",

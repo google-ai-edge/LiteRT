@@ -19,12 +19,14 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -43,22 +45,6 @@ limitations under the License.
 namespace litert::tensor {
 namespace {
 
-absl::StatusOr<const ZeroPoints&> GetZeroPointsObject(
-    const Quantization& quantization) {
-  if (absl::StatusOr<const BlockwiseQuantization&> bwq =
-          quantization.As<const BlockwiseQuantization>();
-      bwq.ok()) {
-    bwq->EnsureMaterialized();
-    return bwq->zero_points;
-  }
-  if (absl::StatusOr<const PerChannelAffineQuantization&> pcq =
-                 quantization.As<const PerChannelAffineQuantization>();
-             pcq.ok()) {
-    return pcq->zero_points;
-  }
-  return absl::NotFoundError("No zero points in quantization.");
-}
-
 // Appends `values` to the graph's constant buffers and returns a stable pointer
 // to the copy. YNNPACK keeps a view over constant data, so the backing storage
 // has to outlive the subgraph.
@@ -68,6 +54,22 @@ const void* KeepAlive(NnpackGraph& graph, absl::Span<const T> values) {
   graph.constant_buffers().emplace_back(begin,
                                         begin + values.size() * sizeof(T));
   return graph.constant_buffers().back().data();
+}
+
+graph::Tensor UnwrapViewInput(graph::Tensor t) {
+  while (true) {
+    absl::StatusOr<std::shared_ptr<graph::Operation>> prod =
+        graph::GetProducer(t);
+    if (!prod.ok() || *prod == nullptr || (*prod)->inputs.empty()) {
+      break;
+    }
+    const absl::string_view name = (*prod)->GetName();
+    if (name != "Reshape" && name != "Squeeze" && name != "ExpandDims") {
+      break;
+    }
+    t = (*prod)->inputs[0];
+  }
+  return t;
 }
 
 }  // namespace
@@ -150,37 +152,74 @@ int YnnpackBuildContext::GetQuantizedDimension(
   return -1;
 }
 
-absl::Span<const float> YnnpackBuildContext::GetScales(
+absl::StatusOr<std::vector<float>> YnnpackBuildContext::GetScales(
     const Quantization& quantization) {
   if (absl::StatusOr<const BlockwiseQuantization&> bwq =
           quantization.As<const BlockwiseQuantization>();
       bwq.ok()) {
     bwq->EnsureMaterialized();
-    return bwq->scales;
+    std::vector<float> scales_copy;
+    if (!bwq->WithMaterializedParams(
+            [&](absl::Span<const float> scales, const ZeroPoints&) {
+              scales_copy.assign(scales.begin(), scales.end());
+            })) {
+      return absl::FailedPreconditionError(
+          "Blockwise quantization parameters could not be materialized.");
+    }
+    return scales_copy;
   }
   if (absl::StatusOr<const PerChannelAffineQuantization&> pcq =
           quantization.As<const PerChannelAffineQuantization>();
       pcq.ok()) {
     return pcq->scales;
   }
-  return {};
+  return std::vector<float>{};
 }
 
 absl::StatusOr<std::vector<int32_t>> YnnpackBuildContext::GetZeroPoints(
     const Quantization& quantization) {
-  const size_t num_scales = GetScales(quantization).size();
-  if (absl::StatusOr<const ZeroPoints&> zp_obj =
-          GetZeroPointsObject(quantization);
-      zp_obj.ok()) {
-    return zp_obj->CopyAs<int32_t>(num_scales);
+  if (absl::StatusOr<const BlockwiseQuantization&> bwq =
+          quantization.As<const BlockwiseQuantization>();
+      bwq.ok()) {
+    bwq->EnsureMaterialized();
+    absl::StatusOr<std::vector<int32_t>> zero_points;
+    if (!bwq->WithMaterializedParams(
+            [&](absl::Span<const float> scales, const ZeroPoints& zps) {
+              zero_points = zps.CopyAs<int32_t>(scales.size());
+            })) {
+      return absl::FailedPreconditionError(
+          "Blockwise quantization parameters could not be materialized.");
+    }
+    return zero_points;
   }
-  return std::vector<int32_t>(num_scales, 0);
+  if (absl::StatusOr<const PerChannelAffineQuantization&> pcq =
+          quantization.As<const PerChannelAffineQuantization>();
+      pcq.ok()) {
+    return pcq->zero_points.CopyAs<int32_t>(pcq->scales.size());
+  }
+  return std::vector<int32_t>{};
 }
 
 bool YnnpackBuildContext::IsSymmetric(const Quantization& quantization) {
-  absl::StatusOr<const ZeroPoints&> zp_obj =
-      GetZeroPointsObject(quantization);
-  return !zp_obj.ok() || zp_obj->IsSymmetric();
+  if (absl::StatusOr<const BlockwiseQuantization&> bwq =
+          quantization.As<const BlockwiseQuantization>();
+      bwq.ok()) {
+    bwq->EnsureMaterialized();
+    bool is_symmetric = false;
+    if (!bwq->WithMaterializedParams(
+            [&](absl::Span<const float>, const ZeroPoints& zps) {
+              is_symmetric = zps.IsSymmetric();
+            })) {
+      return false;
+    }
+    return is_symmetric;
+  }
+  if (absl::StatusOr<const PerChannelAffineQuantization&> pcq =
+          quantization.As<const PerChannelAffineQuantization>();
+      pcq.ok()) {
+    return pcq->zero_points.IsSymmetric();
+  }
+  return true;
 }
 
 size_t YnnpackBuildContext::ElementsPerByte(ynn_type type) {
@@ -222,28 +261,48 @@ absl::Status YnnpackBuildContext::ValidateQuantization(
       return absl::UnimplementedError(absl::StrCat(
           info.name, ": blockwise quantization requires a rank 2 tensor."));
     }
+    if (dims[0] <= 0 || dims[1] <= 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          info.name, ": blockwise quantized tensor dimensions must be > 0."));
+    }
     const int quantized_dimension = bwq->quantized_dimension;
     if (quantized_dimension != 0 && quantized_dimension != 1) {
       return absl::InvalidArgumentError(
           absl::StrCat(info.name, ": quantized_dimension is out of range."));
     }
     const size_t block_size = static_cast<size_t>(bwq->block_size);
-    const size_t channels = dims[quantized_dimension];
-    const size_t reduction = dims[1 - quantized_dimension];
+    const size_t channels = static_cast<size_t>(dims[quantized_dimension]);
+    const size_t reduction = static_cast<size_t>(dims[1 - quantized_dimension]);
     if (reduction % block_size != 0) {
       return absl::InvalidArgumentError(absl::StrCat(
           info.name, ": the blocked dimension (", reduction,
           ") must be a multiple of block_size (", block_size, ")."));
     }
     const size_t num_blocks = reduction / block_size;
-    bwq->EnsureMaterialized();
-    if (bwq->scales.size() != channels * num_blocks) {
+    if (num_blocks > 0 &&
+        channels > std::numeric_limits<size_t>::max() / num_blocks) {
       return absl::InvalidArgumentError(absl::StrCat(
-          info.name, ": blockwise scale count (", bwq->scales.size(),
-          ") doesn't match the expected block count (", channels * num_blocks,
-          ")."));
+          info.name, ": blockwise expected block count overflows size_t."));
     }
-    return bwq->zero_points.Validate<int32_t>(bwq->scales.size());
+    const size_t expected_blocks = channels * num_blocks;
+    bwq->EnsureMaterialized();
+    absl::Status status;
+    if (!bwq->WithMaterializedParams(
+            [&](absl::Span<const float> scales, const ZeroPoints& zps) {
+              if (scales.size() != expected_blocks) {
+                status = absl::InvalidArgumentError(absl::StrCat(
+                    info.name, ": blockwise scale count (", scales.size(),
+                    ") doesn't match the expected block count (",
+                    expected_blocks, ")."));
+                return;
+              }
+              status = zps.Validate<float>(scales.size());
+            })) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          info.name,
+          ": blockwise quantization parameters could not be materialized."));
+    }
+    return status;
   }
 
   if (absl::StatusOr<const PerChannelAffineQuantization&> pcq =
@@ -326,14 +385,30 @@ absl::Status YnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
     ynn_flags &= ~FlagExternalOutput();
   }
 
-  // An extent declared here is static for the lifetime of the subgraph, so
-  // every dimension of an external input is declared dynamic (0) to let the
-  // runner reshape it. Operations that broadcast one of those dimensions mark
-  // it as a broadcast dimension explicitly (see `DefineBroadcastOperand` in
-  // arithmetic.cc). The extents of every other value are inferred from the
-  // nodes producing them.
-  const std::vector<size_t> external_input_dims(dims.size(), 0);
+  // An extent declared here is static for the lifetime of the subgraph. By
+  // default every dimension of an external input is declared dynamic (0) to let
+  // the runner reshape it; when `options_.static_external_inputs` is enabled,
+  // external input dimensions use `info.shape` except for axes explicitly
+  // listed in `options_.dynamic_external_input_axes`.
+  std::vector<size_t> external_input_dims;
   if (is_external_input) {
+    if (options_.static_external_inputs) {
+      external_input_dims = dims;
+      if (auto it = options_.dynamic_external_input_axes.find(tensor);
+          it != options_.dynamic_external_input_axes.end()) {
+        for (int32_t axis : it->second) {
+          if (axis < 0 ||
+              static_cast<size_t>(axis) >= external_input_dims.size()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                info.name, ": dynamic_external_input_axes entry ", axis,
+                " is out of range for rank ", external_input_dims.size()));
+          }
+          external_input_dims[axis] = 0;
+        }
+      }
+    } else {
+      external_input_dims.assign(dims.size(), 0);
+    }
     dims_ptr =
         external_input_dims.empty() ? nullptr : external_input_dims.data();
   }
@@ -426,7 +501,8 @@ absl::StatusOr<uint32_t> YnnpackBuildContext::DefineQuantizationZeroPoints(
 absl::StatusOr<uint32_t> YnnpackBuildContext::DefinePerChannelDequantize(
     const graph::TensorInformation& info, uint32_t data_id, uint32_t fp32_id) {
   const Quantization& quantization = *info.quantization;
-  const absl::Span<const float> scales = GetScales(quantization);
+  LRT_TENSOR_ASSIGN_OR_RETURN(const std::vector<float> scales,
+                              GetScales(quantization));
   LRT_TENSOR_ASSIGN_OR_RETURN(const std::vector<int32_t> zero_points,
                               GetZeroPoints(quantization));
 
@@ -441,8 +517,9 @@ absl::StatusOr<uint32_t> YnnpackBuildContext::DefinePerChannelDequantize(
     param_dims[quantized_dimension] = scales.size();
   }
 
-  LRT_TENSOR_ASSIGN_OR_RETURN(const uint32_t scale_id,
-                              DefineQuantizationScales(scales, param_dims));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const uint32_t scale_id,
+      DefineQuantizationScales(absl::MakeConstSpan(scales), param_dims));
   LRT_TENSOR_ASSIGN_OR_RETURN(
       const uint32_t zero_point_id,
       DefineQuantizationZeroPoints(absl::MakeConstSpan(zero_points),
@@ -459,15 +536,47 @@ absl::StatusOr<uint32_t> YnnpackBuildContext::DefinePerChannelDequantize(
 absl::StatusOr<uint32_t> YnnpackBuildContext::DefineBlockwiseDequantize(
     const graph::TensorInformation& info, uint32_t data_id, uint32_t fp32_id) {
   const Quantization& quantization = *info.quantization;
+  LRT_TENSOR_ASSIGN_OR_RETURN(const BlockwiseQuantization& bwq,
+                              quantization.As<const BlockwiseQuantization>());
   const int quantized_dimension = GetQuantizedDimension(quantization);
   const size_t block_size = GetBlockSize(quantization);
   const size_t channels = info.shape[quantized_dimension];
   const size_t num_blocks = info.shape[1 - quantized_dimension] / block_size;
-  const absl::Span<const float> scales = GetScales(quantization);
-  LRT_TENSOR_ASSIGN_OR_RETURN(const std::vector<int32_t> zero_points,
-                              GetZeroPoints(quantization));
   const absl::string_view name = info.name;
   ynn_subgraph_t sg = subgraph();
+
+  bwq.EnsureMaterialized();
+  std::vector<float> scales;
+  std::vector<float> float_mins;
+  std::vector<int32_t> int_zero_points;
+  bool has_float_mins = false;
+  absl::Status param_status;
+  if (!bwq.WithMaterializedParams([&](absl::Span<const float> bwq_scales,
+                                      const ZeroPoints& zps) {
+        scales.assign(bwq_scales.begin(), bwq_scales.end());
+        if (!zps.IsSymmetric() && zps.Data<float>().ok()) {
+          has_float_mins = true;
+          float_mins.resize(bwq_scales.size());
+          param_status = zps.Visit(bwq_scales.size(), [&](auto zp_view) {
+            for (size_t i = 0; i < bwq_scales.size(); ++i) {
+              float_mins[i] = -bwq_scales[i] * static_cast<float>(zp_view[i]);
+            }
+          });
+        } else {
+          absl::StatusOr<std::vector<int32_t>> copied =
+              zps.CopyAs<int32_t>(bwq_scales.size());
+          if (!copied.ok()) {
+            param_status = copied.status();
+          } else {
+            int_zero_points = std::move(*copied);
+          }
+        }
+      })) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        name,
+        ": blockwise quantization parameters could not be materialized."));
+  }
+  LRT_TENSOR_RETURN_IF_ERROR(param_status);
 
   // To dequantize using blocks, we split the quantization axis using the block
   // size, this allows `ynn_define_dequantize` to broadcast the scales/zero
@@ -524,22 +633,43 @@ absl::StatusOr<uint32_t> YnnpackBuildContext::DefineBlockwiseDequantize(
                                                   /*flags=*/0))
       << name << ": could not split the blocks of blockwise quantized data.";
 
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t scale_id,
-                              DefineQuantizationScales(scales, param_dims));
-  LRT_TENSOR_ASSIGN_OR_RETURN(scale_id, to_param_layout(scale_id));
   LRT_TENSOR_ASSIGN_OR_RETURN(
-      uint32_t zero_point_id,
-      DefineQuantizationZeroPoints(absl::MakeConstSpan(zero_points),
-                                   param_dims));
-  LRT_TENSOR_ASSIGN_OR_RETURN(zero_point_id, to_param_layout(zero_point_id));
+      uint32_t scale_id,
+      DefineQuantizationScales(absl::MakeConstSpan(scales), param_dims));
+  LRT_TENSOR_ASSIGN_OR_RETURN(scale_id, to_param_layout(scale_id));
 
   uint32_t dequantized_id = kInferredValueId;
-  LRT_TENSOR_RETURN_IF_ERROR(
-      ynn_define_dequantize(sg, split_id, zero_point_id, scale_id,
-                            ynn_type_fp32, &dequantized_id, /*flags=*/0))
-      << name
-      << ": could not define the dequantize node of a blockwise quantized "
-         "tensor.";
+  if (has_float_mins) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        uint32_t min_id,
+        DefineQuantizationScales(absl::MakeConstSpan(float_mins), param_dims));
+    LRT_TENSOR_ASSIGN_OR_RETURN(min_id, to_param_layout(min_id));
+    uint32_t scaled_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_dequantize(
+        sg, split_id, /*zero_point_id=*/YNN_INVALID_VALUE_ID, scale_id,
+        ynn_type_fp32, &scaled_id, /*flags=*/0))
+        << name
+        << ": could not define the dequantize node of a blockwise quantized "
+           "tensor.";
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(
+        sg, ynn_binary_add, scaled_id, min_id, &dequantized_id, /*flags=*/0))
+        << name
+        << ": could not add floating-point zero-point offsets for blockwise "
+           "dequantize.";
+  } else {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        uint32_t zero_point_id,
+        DefineQuantizationZeroPoints(absl::MakeConstSpan(int_zero_points),
+                                     param_dims));
+    LRT_TENSOR_ASSIGN_OR_RETURN(zero_point_id, to_param_layout(zero_point_id));
+
+    LRT_TENSOR_RETURN_IF_ERROR(
+        ynn_define_dequantize(sg, split_id, zero_point_id, scale_id,
+                              ynn_type_fp32, &dequantized_id, /*flags=*/0))
+        << name
+        << ": could not define the dequantize node of a blockwise quantized "
+           "tensor.";
+  }
 
   LRT_TENSOR_RETURN_IF_ERROR(ynn_define_fuse_dim(sg, blocked_axis,
                                                  /*axes_count=*/2,
@@ -573,8 +703,28 @@ absl::Status YnnpackBuildContext::LowerOp(const graph::Operation& op) {
   return op_ext->ToYnnpack(op, *this);
 }
 
+bool YnnpackBuildContext::ShouldCanonicalizeToBlock16(
+    const graph::Tensor& input) const {
+  const auto it = input_block_sizes_.find(UnwrapViewInput(input));
+  return it != input_block_sizes_.end() && it->second == 0;
+}
+
+bool YnnpackBuildContext::HasStaticShape(const graph::Tensor& tensor) const {
+  if (static_shape_tensors_.contains(tensor)) {
+    return true;
+  }
+  absl::StatusOr<graph::TensorInformation> info = graph::GetInfo(tensor);
+  return info.ok() && info->buffer != nullptr;
+}
+
 absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
-    std::vector<TensorHandle> outputs) {
+    std::vector<TensorHandle> outputs, const YnnpackGraphOptions& options) {
+  if (!options.static_external_inputs &&
+      !options.dynamic_external_input_axes.empty()) {
+    return absl::InvalidArgumentError(
+        "YnnpackGraphOptions::dynamic_external_input_axes requires "
+        "static_external_inputs to be true.");
+  }
   uint32_t next_id = 0;
   absl::flat_hash_map<graph::Tensor, uint32_t> external_ids;
   for (const TensorHandle& out : outputs) {
@@ -584,26 +734,100 @@ absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<const graph::Operation*> plan,
                               GetExecutionPlan(outputs));
+  absl::flat_hash_map<graph::Tensor, size_t> input_block_sizes;
+  absl::flat_hash_set<graph::Tensor> static_shape_tensors;
+  absl::flat_hash_set<graph::Tensor> non_fc_filter_uses;
+  for (const TensorHandle& out : outputs) {
+    non_fc_filter_uses.insert(out.GetRaw());
+  }
   for (const graph::Operation* op : plan) {
-    for (const graph::Tensor& t : op->inputs) {
-      if (absl::StatusOr<graph::TensorInformation> info_or = graph::GetInfo(t);
-          !info_or.ok() || info_or->buffer != nullptr) {
+    const absl::string_view op_name = op->GetName();
+    if ((op_name == "FullyConnected" || op_name == "BatchMatMul") &&
+        op->inputs.size() >= 2) {
+      if (absl::StatusOr<graph::TensorInformation> w_info =
+              graph::GetInfo(op->inputs[1]);
+          w_info.ok() && w_info->quantization != nullptr) {
+        const size_t bs =
+            YnnpackBuildContext::GetBlockSize(*w_info->quantization);
+        if (bs > 0 && bs % 16 == 0) {
+          const graph::Tensor root = UnwrapViewInput(op->inputs[0]);
+          auto [it, inserted] = input_block_sizes.insert({root, bs});
+          if (!inserted && it->second != bs) {
+            it->second = 0;
+          }
+        }
+      }
+    }
+    bool all_inputs_static = options.static_external_inputs;
+    const bool is_fc = op_name == "FullyConnected" && op->inputs.size() >= 2;
+    for (size_t i = 0; i < op->inputs.size(); ++i) {
+      const graph::Tensor& t = op->inputs[i];
+      if (!is_fc || i != 1) {
+        non_fc_filter_uses.insert(t);
+      }
+      if (!graph::GetStatus(t).ok()) {
+        continue;
+      }
+      absl::StatusOr<graph::TensorInformation> info = graph::GetInfo(t);
+      if (!info.ok()) {
+        all_inputs_static = false;
+        continue;
+      }
+      if (info->buffer != nullptr) {
         continue;
       }
       if (absl::StatusOr<std::shared_ptr<graph::Operation>> producer_or =
               graph::GetProducer(t);
           producer_or.ok() && *producer_or != nullptr) {
+        if (!static_shape_tensors.contains(t)) {
+          all_inputs_static = false;
+        }
         continue;
       }
       auto [it, inserted] = external_ids.insert({t, next_id});
       next_id += inserted;
+      if (options.static_external_inputs) {
+        const auto dyn_it = options.dynamic_external_input_axes.find(t);
+        if (dyn_it == options.dynamic_external_input_axes.end() ||
+            dyn_it->second.empty()) {
+          static_shape_tensors.insert(t);
+        } else {
+          all_inputs_static = false;
+        }
+      }
+    }
+    if (all_inputs_static) {
+      if (absl::StatusOr<std::vector<graph::Tensor>> op_outputs =
+              graph::GetOutputs(*op);
+          op_outputs.ok()) {
+        for (const graph::Tensor& out_t : *op_outputs) {
+          static_shape_tensors.insert(out_t);
+        }
+      }
     }
   }
 
   YnnpackBuildContext ctx(std::move(outputs), std::move(external_ids));
+  ctx.SetInputBlockSizes(std::move(input_block_sizes));
+  ctx.SetGraphOptions(options);
+  ctx.SetStaticShapeTensors(std::move(static_shape_tensors));
   LRT_TENSOR_RETURN_IF_ERROR(BuildNnpackGraph(ctx));
   LRT_TENSOR_ASSIGN_OR_RETURN(std::unique_ptr<NnpackGraph> graph,
                               ctx.Finalize());
+  for (const graph::Tensor& filter : ctx.packed_weight_candidates()) {
+    if (non_fc_filter_uses.contains(filter) ||
+        ctx.non_packed_weight_uses().contains(filter)) {
+      continue;
+    }
+    auto it = graph->tensor_index().find(filter);
+    if (it != graph->tensor_index().end() &&
+        it->second < graph->mutable_values().size()) {
+      NnpackValue& val = graph->mutable_values()[it->second];
+      if (val.flags == 0) {
+        val.packed_only = true;
+      }
+    }
+  }
   return std::unique_ptr<YnnpackGraph>(
       static_cast<YnnpackGraph*>(graph.release()));
 }

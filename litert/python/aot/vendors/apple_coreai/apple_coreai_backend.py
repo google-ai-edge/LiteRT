@@ -156,6 +156,13 @@ def extract_plugin_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
   }
 
 
+_MISSING_COREAI_SDK_MESSAGE = (
+    "Compiling for Apple CoreAI needs Apple's coreai-core Python SDK (Python"
+    " 3.11+ on macOS arm64 or Linux x86_64). Install it with: pip install"
+    " 'ai-edge-litert[npu-apple-coreai]'"
+)
+
+
 def apple_coreai_python_plugin(
     input_model: aot_types.Model,
     output_model: aot_types.Model,
@@ -193,12 +200,17 @@ def apple_coreai_python_plugin(
   # Import the compiler lazily so importing `apple_coreai_backend` does not load
   # the native CoreAI SDK until compilation actually runs.
   # pylint: disable=g-import-not-at-top
-  from litert.python.aot.vendors.apple_coreai.core import compiler
-  from litert.python.aot.vendors.apple_coreai.core import fused_activation
-  from litert.python.aot.vendors.apple_coreai.core import lowering
-  from litert.python.aot.vendors.apple_coreai.core import quantization
-  from litert.python.litert_model import litert_model as ir
-  from litert.vendors.apple_coreai.tools import aimodel_device_compiler
+  try:
+    from litert.python.aot.vendors.apple_coreai.core import compiler
+    from litert.python.aot.vendors.apple_coreai.core import fused_activation
+    from litert.python.aot.vendors.apple_coreai.core import lowering
+    from litert.python.aot.vendors.apple_coreai.core import quantization
+    from litert.python.litert_model import litert_model as ir
+    from litert.vendors.apple_coreai.tools import aimodel_device_compiler
+  except ModuleNotFoundError as e:
+    if e.name != "coreai" and not (e.name or "").startswith("coreai."):
+      raise
+    raise ModuleNotFoundError(_MISSING_COREAI_SDK_MESSAGE, name=e.name) from e
   # pylint: enable=g-import-not-at-top
 
   source: bytes | pathlib.Path = (

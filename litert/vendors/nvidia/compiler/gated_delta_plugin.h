@@ -40,14 +40,18 @@ nvinfer1::IPluginV3* CreateGatedDeltaUpdatePlugin(int32_t heads,
 
 // The odml.short_conv_step composite as one plugin:
 //   inputs  x FP32 [1, n, channels], state FP32 [1, channels, taps - 1],
-//           weight FP32 [channels, 1, taps], then INT32 valid length (a
-//           scalar) when has_valid_len
+//           weight FP32 [channels, 1, taps], optional dynamic lag-indexed
+//           weights FP32 [1, n, num_heads * taps] when num_heads > 0, then
+//           INT32 valid length (a scalar) when has_valid_len
 //   outputs y FP32 [1, n, channels], state' FP32 like state
 // With channels_last the state is [1, taps - 1, channels] and the weight
-// [1, taps, channels].
+// [1, taps, channels]. When residual_scale > 0, y = (conv + x) *
+// residual_scale.
 nvinfer1::IPluginV3* CreateShortConvPlugin(int32_t channels, int32_t taps,
                                            bool silu, bool has_valid_len,
-                                           bool channels_last) noexcept;
+                                           bool channels_last,
+                                           float residual_scale = 0.0f,
+                                           int32_t num_heads = 0) noexcept;
 
 // A whole gated DeltaNet layer between its in-projections and its output
 // projection (trtllm/gated_delta_net.h; params.tokens is the runtime's):
@@ -70,6 +74,24 @@ nvinfer1::IPluginV3* CreateGatedDeltaNetPlugin(
 // The runtime binds the state's input and output to one buffer.
 nvinfer1::IPluginV3* CreateGatedDeltaBlockPlugin(
     const LiteRtNvidiaGatedDeltaBlockParams& params, bool has_mask) noexcept;
+
+// Fused odml.short_conv_step + odml.gated_delta_block reading BF16 projection
+// rows directly and writing BF16 (trtllm/gated_delta_block.h;
+// params.block.tokens is the runtime's):
+//   split_proj == false:
+//     inputs  proj BF16 [.., n, proj_stride], conv_state FP32,
+//             conv_weight FP32, block constants FP32 (a_log, dt_bias,
+//             norm_weight), state FP32, then optional INT32 valid_len
+//             (when has_valid_len), then optional FP32 mask (when has_mask)
+//   split_proj == true:
+//     inputs  conv_proj BF16 [.., n, C], zba_proj BF16 [.., n, Z], conv_state,
+//             conv_weight, constants, state, optional valid_len, optional mask
+//   outputs out BF16 [.., n, value_heads * value_dim], conv_state' FP32 like
+//           conv_state, state' FP32 like state
+// The runtime binds each state's input and output to one buffer.
+nvinfer1::IPluginV3* CreateFusedGatedDeltaBlockPlugin(
+    const LiteRtNvidiaFusedGatedDeltaBlockParams& params, bool has_valid_len,
+    bool has_mask, bool split_proj = false) noexcept;
 
 // Referenced by the dispatch library so the creators' registration objects
 // are retained when linking the shared library used for engine

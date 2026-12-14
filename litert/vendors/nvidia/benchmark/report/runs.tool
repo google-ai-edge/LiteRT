@@ -96,10 +96,32 @@ def nvidia_execution(text):
   return errors
 
 
-def load(run, litert_report, llama_report, models=None):
+def definition_errors(meta, workloads):
+  """Why a run is not a run of its workload as workloads.json defines it now: another context
+  capacity or decode length, other synthetic prefill tokens, or another real prompt. A value
+  the meta does not record is not judged; cold and verify runs have no workload to match."""
+  preset = (workloads or {}).get(meta.get('workload'))
+  if not preset or meta.get('metric') in ('cold', 'verify'):
+    return []
+  wrong = [f"{name} {meta[key]} (now {preset[field]})" for name, key, field in
+           (('context', 'context', 'context'), ('decode tokens', 'output_tokens', 'output'))
+           if meta.get(key) is not None and meta[key] != preset[field]]
+  prompt = meta.get('prompt_file')
+  if prompt:
+    expected = (workloads.get('text') or {}).get('prompts', {}).get(meta['workload'])
+    stem = re.split(r'[\\/]', str(prompt))[-1].rsplit('.', 1)[0]
+    if expected and stem != expected:
+      wrong.append(f'prompt {stem} (now {expected})')
+  elif meta.get('input_tokens') is not None and meta['input_tokens'] != preset['input']:
+    wrong.append(f"prefill tokens {meta['input_tokens']} (now {preset['input']})")
+  return [f"another definition of {meta['workload']}: " + ', '.join(wrong)] if wrong else []
+
+
+def load(run, litert_report, llama_report, models=None, workloads=None):
   """One record: {'run', 'runtime', 'meta', 'parts', 'errors'} in the shape of the parsers'
   records, with the Windows time.json folded into parts[*]['time']. With models (models.json),
-  a llama.cpp run of a file other than its profile's comparison model is invalid."""
+  a llama.cpp run of a file other than its profile's comparison model is invalid; with
+  workloads (workloads.json), so is a run of another definition of its workload."""
   run = pathlib.Path(run)
   metas = sorted(run.glob('*meta.json'))
   main_meta = json.loads(next((m for m in metas if m.name == 'meta.json'), metas[0]).read_text())
@@ -137,7 +159,7 @@ def load(run, litert_report, llama_report, models=None):
       if (meta['metric'] in ('latency', 'memory') and name in ('main', 'npu')
           and not part.get('summary', {}).get('decode_tokens_per_second')):
         errors.append(f'{name}: no decode turn measured')
-  record['errors'] = errors
+  record['errors'] = errors + definition_errors(main_meta, workloads)
   return record
 
 

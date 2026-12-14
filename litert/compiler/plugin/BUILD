@@ -116,6 +116,7 @@ cc_test(
         # copybara:uncomment_end_and_comment_begin
         "@com_google_googletest//:gtest_main",
         # copybara:comment_end
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings:string_view",
         "//litert/c:litert_builder",
         "//litert/c:litert_common",

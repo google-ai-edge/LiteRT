@@ -751,5 +751,46 @@ TEST(PersistentWeightCacheTest, IdentifierKeysCannotRunTogether) {
             WeightCacheIdentifier("a", "b|c", "d"));
 }
 
+TEST(PersistentWeightCacheTest, LargeEntryParallelCrcVerifiesAllBytes) {
+  const std::string path =
+      absl::StrCat(::testing::TempDir(), "/parallel_crc.cache");
+  constexpr size_t kLargeBytes = (10ULL << 20) + 137;
+  const ::ml_drift::TensorDescriptor large =
+      MakeDescriptor(static_cast<int>(kLargeBytes), /*seed=*/23);
+  {
+    ASSERT_OK_AND_ASSIGN(auto cache, PersistentWeightCache::Open(path, 31));
+    ASSERT_TRUE(cache->building());
+    ASSERT_OK(cache->Insert("large.weight", large));
+    ASSERT_OK(cache->Finish());
+  }
+  const PersistentWeightCache::Options verify_opts{.map_data = true,
+                                                   .verify_all_bytes = true};
+  {
+    ASSERT_OK_AND_ASSIGN(auto cache,
+                         PersistentWeightCache::Open(path, 31, verify_opts));
+    ASSERT_TRUE(cache->loaded());
+    auto mapped = cache->ReleaseMappedWeights();
+    ASSERT_TRUE(mapped.contains("large.weight"));
+    const size_t expected_size = large.GetData().size();
+    EXPECT_EQ(mapped["large.weight"].data.size(), expected_size);
+    EXPECT_EQ(mapped["large.weight"].data[0], large.GetData()[0]);
+    EXPECT_EQ(mapped["large.weight"].data[expected_size / 2],
+              large.GetData()[expected_size / 2]);
+    EXPECT_EQ(mapped["large.weight"].data[expected_size - 1],
+              large.GetData()[expected_size - 1]);
+  }
+  // Flipping a byte in the middle (outside head/tail sample CRC windows) must
+  // still be caught by `verify_all_bytes = true`.
+  std::vector<char> bytes = ReadFile(path);
+  const size_t pos = FindData(bytes, large);
+  ASSERT_NE(pos, std::string::npos);
+  bytes[pos + kLargeBytes / 2] ^= 0x3C;
+  WriteFile(path, bytes);
+  ASSERT_OK_AND_ASSIGN(auto rebuilt,
+                       PersistentWeightCache::Open(path, 31, verify_opts));
+  EXPECT_FALSE(rebuilt->loaded());
+  EXPECT_TRUE(rebuilt->building());
+}
+
 }  // namespace
 }  // namespace litert::tensor

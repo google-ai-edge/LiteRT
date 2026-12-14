@@ -434,7 +434,10 @@ precedence:
     current process working directory. This fallback does not fetch URLs or open
     Android assets by group name.
 -   **Scoped packed files (`SetExternalWeightScopedFile`)**: Multiple groups can
-    be packed into a single container file:
+    be packed into a single container file. This setter and
+    `SetWeightInMemoryMap` are internal APIs; see
+    [API Availability Across Languages](#api-availability-across-languages)
+    for when they are supported:
 
     ```cpp
     LITERT_ASSIGN_OR_RETURN(auto weight_file,
@@ -458,10 +461,15 @@ precedence:
 
 ### API Availability Across Languages
 
--   **Native C++** exposes `SetExternalWeightScopedFile`,
-    `SetWeightInMemoryMap`, and `SetWeightLoader`. `SetWeightInMemoryMap` is
-    unavailable when `LITERT_NO_ABSL` is defined. A client-supplied
-    `WeightLoader` is borrowed and must outlive the compiled model. See
+-   **Native C++** has `SetExternalWeightScopedFile`, `SetWeightInMemoryMap`,
+    and `SetWeightLoader`, but they are marked `@internal`. They are not
+    ABI-stable and are supported only when the application and the LiteRT
+    runtime are built from the same source. Do not use them with a prebuilt
+    runtime, such as the C++ SDK with a prebuilt `libLiteRt` library or LiteRT
+    in Google Play services. `SetWeightInMemoryMap` is unavailable when
+    `LITERT_NO_ABSL` is defined. A client-supplied `WeightLoader` is borrowed
+    and must outlive the compiled model. `SetWebWeightUploader`, the web-only
+    setter for WebGPU weight upload, is `@internal` for the same reason. See
     [C++ options](../../litert/cc/litert_options.h).
 -   **Native C** supports automatic filesystem weight resolution during
     compilation, but its public options API has no equivalent setters for a

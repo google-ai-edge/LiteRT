@@ -15,13 +15,17 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_CUSTOM_TRANSFORMATIONS_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_CUSTOM_TRANSFORMATIONS_H_
 
+#include <cstdint>
 #include <functional>
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/delegate_options.h"
+#include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
+#include "tflite/c/common.h"
 
 namespace litert::ml_drift {
 
@@ -35,6 +39,13 @@ struct CustomTransformationsContext {
   // with `TensorStorageType::kBuffer`. When null, buffer-storage guards are
   // skipped.
   std::function<bool(int tflite_tensor_idx)> is_buffer_storage_tensor = nullptr;
+  // Optional TFLite context, shared-constant map, and external-weight host
+  // byte reader for graph passes that need to read (and release when orphaned)
+  // shared or externalized constant weight tensors.
+  TfLiteContext* tflite_context = nullptr;
+  SharedConstTensorsMap* shared_tensors = nullptr;
+  std::function<absl::Span<const uint8_t>(int tflite_tensor_idx)>
+      read_external_weight_bytes = nullptr;
 };
 
 // Applies custom graph transformations and fusions for the LiteRT delegate,

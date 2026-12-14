@@ -88,15 +88,67 @@ bool Overlaps(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
                             : a_start - b_start < b_bytes;
 }
 
+bool RangeValid(const void* ptr, size_t bytes) {
+  return reinterpret_cast<uintptr_t>(ptr) <=
+         std::numeric_limits<uintptr_t>::max() - bytes;
+}
+
+bool IsAligned(const void* ptr, size_t alignment) {
+  return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
+}
+
+template <bool kVectorized>
+__global__ void CacheUpdateInPlaceKernel(
+    const uint16_t* __restrict__ update_k,
+    const uint16_t* __restrict__ update_v, const int32_t* __restrict__ params,
+    int32_t heads, int32_t cache_rows, int32_t update_rows, int32_t depth,
+    int64_t work_elements, bool transposed_value_cache,
+    uint16_t* __restrict__ out_k, uint16_t* __restrict__ out_v) {
+  const int32_t write = params[0];
+  const int32_t valid_rows = params[3];
+  if (write < 0 || valid_rows <= 0 || valid_rows > update_rows) return;
+  const int32_t ring_write = write % cache_rows;
+  const int32_t stride_depth = kVectorized ? depth / 8 : depth;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < work_elements; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int32_t column = static_cast<int32_t>(i % stride_depth);
+    const int64_t head_and_row = i / stride_depth;
+    const int32_t row = static_cast<int32_t>(head_and_row % update_rows);
+    if (row >= valid_rows) continue;
+    const int64_t head = head_and_row / update_rows;
+    int64_t destination = static_cast<int64_t>(ring_write) + row;
+    if (destination >= cache_rows) destination -= cache_rows;
+    if constexpr (kVectorized) {
+      const int64_t dst_vec =
+          (head * cache_rows + destination) * stride_depth + column;
+      reinterpret_cast<uint4*>(out_k)[dst_vec] =
+          reinterpret_cast<const uint4*>(update_k)[i];
+      reinterpret_cast<uint4*>(out_v)[dst_vec] =
+          reinterpret_cast<const uint4*>(update_v)[i];
+    } else {
+      const int64_t k_index =
+          (head * cache_rows + destination) * depth + column;
+      const int64_t v_index =
+          transposed_value_cache
+              ? k_index
+              : (head * depth + column) * cache_rows + destination;
+      out_k[k_index] = update_k[i];
+      out_v[v_index] = update_v[i];
+    }
+  }
+}
+
 }  // namespace
 
-cudaError_t LaunchCacheUpdatePatch(
-    const void* cache_k, const void* cache_v, const void* update_k,
-    const void* update_v, const int32_t* params, int32_t heads,
-    int32_t cache_rows, int32_t update_rows, int32_t depth, bool ring_buffer,
-    bool transposed_value_cache, void* patch_k, void* patch_v,
-    cudaStream_t stream, const void* forward_input, void* forward_output,
-    size_t forward_bytes) {
+cudaError_t LaunchCacheUpdatePatch(const void* cache_k, const void* cache_v,
+                                   const void* update_k, const void* update_v,
+                                   const int32_t* params, int32_t heads,
+                                   int32_t cache_rows, int32_t update_rows,
+                                   int32_t depth, bool ring_buffer,
+                                   bool transposed_value_cache, void* patch_k,
+                                   void* patch_v, cudaStream_t stream,
+                                   const void* forward_input,
+                                   void* forward_output, size_t forward_bytes) {
   if (update_k == nullptr || update_v == nullptr || params == nullptr ||
       cache_k == nullptr || cache_v == nullptr || patch_k == nullptr ||
       patch_v == nullptr || patch_k == patch_v || heads <= 0 ||
@@ -171,6 +223,86 @@ cudaError_t LaunchCacheUpdatePatch(
       static_cast<uint16_t*>(patch_k), static_cast<uint16_t*>(patch_v),
       static_cast<const uint16_t*>(forward_input),
       static_cast<uint16_t*>(forward_output), forward_elements);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchCacheUpdateInPlace(const void* cache_k, const void* cache_v,
+                                     const void* update_k, const void* update_v,
+                                     const int32_t* params, int32_t heads,
+                                     int32_t cache_rows, int32_t update_rows,
+                                     int32_t depth, bool transposed_value_cache,
+                                     void* out_k, void* out_v,
+                                     cudaStream_t stream) {
+  if (cache_k == nullptr || cache_v == nullptr || update_k == nullptr ||
+      update_v == nullptr || params == nullptr || out_k == nullptr ||
+      out_v == nullptr || heads <= 0 || cache_rows <= 0 || update_rows <= 0 ||
+      update_rows > cache_rows || depth <= 0 ||
+      static_cast<int64_t>(heads) * cache_rows >
+          std::numeric_limits<int64_t>::max() / sizeof(uint16_t) / depth) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t cache_bytes =
+      static_cast<size_t>(heads) * cache_rows * depth * sizeof(uint16_t);
+  const size_t update_bytes =
+      static_cast<size_t>(heads) * update_rows * depth * sizeof(uint16_t);
+  const size_t params_bytes = 7 * sizeof(int32_t);
+  if (!RangeValid(cache_k, cache_bytes) || !RangeValid(cache_v, cache_bytes) ||
+      !RangeValid(update_k, update_bytes) ||
+      !RangeValid(update_v, update_bytes) ||
+      !RangeValid(params, params_bytes) || !RangeValid(out_k, cache_bytes) ||
+      !RangeValid(out_v, cache_bytes)) {
+    return cudaErrorInvalidValue;
+  }
+  if (Overlaps(out_k, cache_bytes, out_v, cache_bytes) ||
+      Overlaps(out_k, cache_bytes, cache_v, cache_bytes) ||
+      Overlaps(out_v, cache_bytes, cache_k, cache_bytes) ||
+      (out_k != cache_k &&
+       Overlaps(out_k, cache_bytes, cache_k, cache_bytes)) ||
+      (out_v != cache_v &&
+       Overlaps(out_v, cache_bytes, cache_v, cache_bytes))) {
+    return cudaErrorInvalidValue;
+  }
+  const void* step_inputs[] = {update_k, update_v, params};
+  const size_t step_bytes[] = {update_bytes, update_bytes, params_bytes};
+  for (int i = 0; i < 3; ++i) {
+    if (Overlaps(out_k, cache_bytes, step_inputs[i], step_bytes[i]) ||
+        Overlaps(out_v, cache_bytes, step_inputs[i], step_bytes[i])) {
+      return cudaErrorInvalidValue;
+    }
+  }
+  if (out_k != cache_k) {
+    const cudaError_t status = cudaMemcpyAsync(
+        out_k, cache_k, cache_bytes, cudaMemcpyDeviceToDevice, stream);
+    if (status != cudaSuccess) return status;
+  }
+  if (out_v != cache_v) {
+    const cudaError_t status = cudaMemcpyAsync(
+        out_v, cache_v, cache_bytes, cudaMemcpyDeviceToDevice, stream);
+    if (status != cudaSuccess) return status;
+  }
+  const bool vectorized = transposed_value_cache && depth % 8 == 0 &&
+                          IsAligned(update_k, 16) && IsAligned(update_v, 16) &&
+                          IsAligned(out_k, 16) && IsAligned(out_v, 16);
+  const int64_t total_elements =
+      static_cast<int64_t>(heads) * update_rows * depth;
+  const int64_t work_elements =
+      vectorized ? total_elements / 8 : total_elements;
+  constexpr int kThreads = 256;
+  const int blocks = static_cast<int>(
+      std::min<int64_t>((work_elements + kThreads - 1) / kThreads, 65535));
+  if (vectorized) {
+    CacheUpdateInPlaceKernel<true><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const uint16_t*>(update_k),
+        static_cast<const uint16_t*>(update_v), params, heads, cache_rows,
+        update_rows, depth, work_elements, transposed_value_cache,
+        static_cast<uint16_t*>(out_k), static_cast<uint16_t*>(out_v));
+  } else {
+    CacheUpdateInPlaceKernel<false><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const uint16_t*>(update_k),
+        static_cast<const uint16_t*>(update_v), params, heads, cache_rows,
+        update_rows, depth, work_elements, transposed_value_cache,
+        static_cast<uint16_t*>(out_k), static_cast<uint16_t*>(out_v));
+  }
   return cudaGetLastError();
 }
 

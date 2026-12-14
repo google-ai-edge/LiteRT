@@ -14,14 +14,21 @@
 
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
+#include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
 namespace litert::nvidia {
 namespace {
@@ -175,6 +182,632 @@ TEST_F(DecodeAttentionPluginTest, RowTokensTakeAFewTokensOfSeveralHeads) {
   for (int i = 0; i < 3; ++i) inputs_[i].dims.d[3] = 256;
   output_ = inputs_[0];
   EXPECT_NE(ShapeStatus(), 0);
+  // Any number of tokens is one launch for the KV heads: the five of the
+  // verify step (40 rows a KV head) and the one of a decode step (8 rows),
+  // with a mask row per token or one for all, in that launch's workspace.
+  for (int i = 0; i < 3; ++i) inputs_[i].dims.d[3] = 512;
+  for (int row_tokens : {1, 5}) {
+    plugin_.reset(
+        CreateDecodeAttentionPlugin(-1.0e4f, false, nullptr, 0, row_tokens));
+    ASSERT_NE(plugin_, nullptr);
+    runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        plugin_->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kRUNTIME));
+    ASSERT_NE(runtime_, nullptr);
+    build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+        plugin_->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kBUILD));
+    ASSERT_NE(build, nullptr);
+    inputs_[0].dims = nvinfer1::Dims4{1, 2, 8 * row_tokens, 512};
+    output_ = inputs_[0];
+    dynamic_output.desc = output_;
+    for (int mask_rows : {1, row_tokens}) {
+      SCOPED_TRACE(::testing::Message() << "row_tokens=" << row_tokens
+                                        << " mask_rows=" << mask_rows);
+      inputs_[3].dims.d[2] = mask_rows;
+      EXPECT_EQ(ShapeStatus(), 0);
+      for (int i = 0; i < 4; ++i) {
+        dynamic[i].desc = inputs_[i];
+        dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs_[i].dims;
+      }
+      const size_t workspace =
+          build->getWorkspaceSize(dynamic.data(), 4, &dynamic_output, 1);
+      EXPECT_GT(workspace, 0u);
+      EXPECT_EQ(workspace,
+                LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+                    2, 8 * row_tokens, row_tokens, mask_rows, 32768, 512));
+    }
+  }
+}
+
+// The value of FP16 bits.
+double HalfValue(uint16_t bits) {
+  const int exponent = (bits >> 10) & 0x1f;
+  const int mantissa = bits & 0x3ff;
+  const double magnitude = exponent == 0
+                               ? std::ldexp(mantissa, -24)
+                               : std::ldexp(mantissa + 1024, exponent - 25);
+  return (bits & 0x8000) != 0 ? -magnitude : magnitude;
+}
+
+// The value of BF16 bits: the upper half of a float's.
+double Bf16Value(uint16_t bits) {
+  const uint32_t word = static_cast<uint32_t>(bits) << 16;
+  float value = 0.0f;
+  std::memcpy(&value, &word, sizeof(value));
+  return value;
+}
+
+TEST_F(DecodeAttentionPluginTest, RowTokensEnqueueMatchesReference) {
+  // The verify step's attention through the plugin: five tokens of eight
+  // query heads on each of two KV heads of depth 512 (q [1, 2, 40, 512] BF16)
+  // over 4096 keys, a mask row per token. Every output row is compared with
+  // softmax(select(mask, q . k, fill)) . v over the whole cache in FP64: it
+  // may be off by half a unit of BF16 (the rounding of the result) plus 1e-4
+  // of the larger of 1 and the row's largest value. The CUDA runtime's
+  // declarations are those the plugin's header brings for its own interface.
+  int device = 0;
+  int major = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                             device) != cudaSuccess ||
+      major < 8) {
+    GTEST_SKIP() << "Requires a GPU of compute capability 8.0 or newer.";
+  }
+  constexpr int kKvHeads = 2;
+  constexpr int kQueryHeads = 8;
+  constexpr int kTokens = 5;
+  constexpr int kRows = kQueryHeads * kTokens;
+  constexpr int kSeq = 4096;
+  constexpr int kDepth = 512;
+  constexpr float kFill = -1.0e4f;
+  uint32_t state = 2463534242u;
+  const auto next = [&]() -> uint32_t {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+  };
+  // BF16 queries of magnitude in [1/16, 1) that FP16, in which the kernel
+  // multiplies them, holds exactly; FP16 keys in [1/32, 1/2) and values in
+  // [1/4, 4), of either sign.
+  std::vector<uint16_t> q(static_cast<size_t>(kKvHeads) * kRows * kDepth);
+  for (uint16_t& bits : q) {
+    const uint32_t r = next();
+    bits = static_cast<uint16_t>(((r & 1u) << 15) |
+                                 ((123u + ((r >> 1) & 3u)) << 7) |
+                                 ((r >> 8) & 0x7fu));
+  }
+  std::vector<uint16_t> k(static_cast<size_t>(kKvHeads) * kSeq * kDepth);
+  std::vector<uint16_t> v(k.size());
+  for (size_t i = 0; i < k.size(); ++i) {
+    const uint32_t r = next();
+    k[i] = static_cast<uint16_t>(((r & 1u) << 15) |
+                                 ((10u + ((r >> 1) & 3u)) << 10) |
+                                 ((r >> 8) & 0x3ffu));
+    const uint32_t s = next();
+    v[i] = static_cast<uint16_t>(((s & 1u) << 15) |
+                                 ((13u + ((s >> 1) & 3u)) << 10) |
+                                 ((s >> 8) & 0x3ffu));
+  }
+  // Token t sees the keys up to 3000 + t, but for every seventh.
+  std::vector<uint8_t> mask(static_cast<size_t>(kTokens) * kSeq, 0);
+  for (int t = 0; t < kTokens; ++t) {
+    for (int j = 0; j <= 3000 + t; ++j) {
+      mask[static_cast<size_t>(t) * kSeq + j] = j % 7 != 6;
+    }
+  }
+
+  plugin_.reset(CreateDecodeAttentionPlugin(kFill, false, nullptr, 0, kTokens));
+  ASSERT_NE(plugin_, nullptr);
+  runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin_->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  ASSERT_NE(runtime_, nullptr);
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin_->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  ASSERT_NE(build, nullptr);
+  inputs_[0].dims = nvinfer1::Dims4{1, kKvHeads, kRows, kDepth};
+  inputs_[0].type = nvinfer1::DataType::kBF16;
+  inputs_[1].dims = nvinfer1::Dims4{1, kKvHeads, kSeq, kDepth};
+  inputs_[2] = inputs_[1];
+  inputs_[3].dims = nvinfer1::Dims4{1, 1, kTokens, kSeq};
+  output_ = inputs_[0];
+  ASSERT_EQ(ShapeStatus(), 0);
+  std::array<nvinfer1::DynamicPluginTensorDesc, 4> dynamic{};
+  for (int i = 0; i < 4; ++i) {
+    dynamic[i].desc = inputs_[i];
+    dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs_[i].dims;
+  }
+  nvinfer1::DynamicPluginTensorDesc dynamic_output{};
+  dynamic_output.desc = output_;
+  const size_t workspace_bytes =
+      build->getWorkspaceSize(dynamic.data(), 4, &dynamic_output, 1);
+  ASSERT_GT(workspace_bytes, 0u);
+
+  struct Buffer {
+    const void* host;
+    size_t bytes;
+  };
+  const size_t out_bytes = q.size() * sizeof(uint16_t);
+  const std::array<Buffer, 6> buffers = {{
+      {q.data(), out_bytes},
+      {k.data(), k.size() * sizeof(uint16_t)},
+      {v.data(), v.size() * sizeof(uint16_t)},
+      {mask.data(), mask.size()},
+      {nullptr, out_bytes},
+      {nullptr, workspace_bytes},
+  }};
+  std::array<void*, 6> on_device{};
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    ASSERT_EQ(cudaMalloc(&on_device[i], buffers[i].bytes), cudaSuccess);
+    if (buffers[i].host != nullptr) {
+      ASSERT_EQ(cudaMemcpy(on_device[i], buffers[i].host, buffers[i].bytes,
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+  }
+  ASSERT_EQ(cudaMemset(on_device[4], 0xff, out_bytes), cudaSuccess);
+  const std::array<const void*, 4> input_buffers = {on_device[0], on_device[1],
+                                                    on_device[2], on_device[3]};
+  void* output_buffer = on_device[4];
+  ASSERT_EQ(runtime_->enqueue(inputs_.data(), &output_, input_buffers.data(),
+                              &output_buffer, on_device[5], /*stream=*/nullptr),
+            0);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<uint16_t> out(q.size());
+  ASSERT_EQ(
+      cudaMemcpy(out.data(), on_device[4], out_bytes, cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  for (void* pointer : on_device) {
+    EXPECT_EQ(cudaFree(pointer), cudaSuccess);
+  }
+
+  std::vector<double> q_value(q.size());
+  for (size_t i = 0; i < q.size(); ++i) {
+    q_value[i] = Bf16Value(q[i]);
+  }
+  std::vector<double> k_value(k.size());
+  std::vector<double> v_value(v.size());
+  for (size_t i = 0; i < k.size(); ++i) {
+    k_value[i] = HalfValue(k[i]);
+    v_value[i] = HalfValue(v[i]);
+  }
+  std::vector<double> scores(kSeq);
+  std::vector<double> expected(kDepth);
+  for (int head = 0; head < kKvHeads; ++head) {
+    const double* keys = &k_value[static_cast<size_t>(head) * kSeq * kDepth];
+    const double* values = &v_value[static_cast<size_t>(head) * kSeq * kDepth];
+    for (int row = 0; row < kRows; ++row) {
+      // row = query head * tokens + token; the token's mask row.
+      const uint8_t* visible = &mask[static_cast<size_t>(row % kTokens) * kSeq];
+      const size_t at = (static_cast<size_t>(head) * kRows + row) * kDepth;
+      double max_score = -INFINITY;
+      for (int j = 0; j < kSeq; ++j) {
+        double score = kFill;
+        if (visible[j]) {
+          score = 0.0;
+          for (int d = 0; d < kDepth; ++d) {
+            score +=
+                q_value[at + d] * keys[static_cast<size_t>(j) * kDepth + d];
+          }
+        }
+        scores[j] = score;
+        max_score = std::max(max_score, score);
+      }
+      std::fill(expected.begin(), expected.end(), 0.0);
+      double sum = 0.0;
+      for (int j = 0; j < kSeq; ++j) {
+        const double p = std::exp(scores[j] - max_score);
+        if (p == 0.0) continue;  // adds nothing to either sum
+        sum += p;
+        for (int d = 0; d < kDepth; ++d) {
+          expected[d] += p * values[static_cast<size_t>(j) * kDepth + d];
+        }
+      }
+      double norm = 1.0;
+      for (double& value : expected) {
+        value /= sum;
+        norm = std::max(norm, std::fabs(value));
+      }
+      int failures = 0;
+      double worst = 0.0;
+      for (int d = 0; d < kDepth; ++d) {
+        const double value = Bf16Value(out[at + d]);
+        if (!std::isfinite(value)) {
+          ++failures;
+          continue;
+        }
+        // Half the spacing of BF16 values at the reference: eight bits.
+        const double rounding =
+            0.5 *
+            std::ldexp(
+                1.0, std::ilogb(std::max(std::fabs(expected[d]), 1.0e-30)) - 7);
+        const double error = std::fabs(value - expected[d]);
+        if (error > rounding + 1.0e-4 * norm) {
+          ++failures;
+        }
+        worst = std::max(worst, error - rounding);
+      }
+      EXPECT_EQ(failures, 0) << "head=" << head << " row=" << row
+                             << " worst error past the rounding=" << worst
+                             << " allowed=" << 1.0e-4 * norm;
+    }
+  }
+}
+
+// The value of every FP16 bit pattern.
+const std::vector<double>& HalfValueTable() {
+  static const std::vector<double>* const table = [] {
+    auto* values = new std::vector<double>(65536);
+    for (int bits = 0; bits < 65536; ++bits) {
+      (*values)[bits] = HalfValue(static_cast<uint16_t>(bits));
+    }
+    return values;
+  }();
+  return *table;
+}
+
+struct CudaFreeDeleter {
+  void operator()(void* pointer) const { cudaFree(pointer); }
+};
+using DeviceBuffer = std::unique_ptr<void, CudaFreeDeleter>;
+
+// Device memory of `bytes` bytes, holding `host`'s when it is not null; null
+// when the device has none.
+DeviceBuffer DeviceCopy(const void* host, size_t bytes) {
+  void* pointer = nullptr;
+  if (cudaMalloc(&pointer, bytes) != cudaSuccess) {
+    return nullptr;
+  }
+  DeviceBuffer buffer(pointer);
+  if (host != nullptr &&
+      cudaMemcpy(pointer, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    return nullptr;
+  }
+  return buffer;
+}
+
+// The kernel launches that a stream capture of `launch` records; -1 when the
+// capture or the launch (which returns 0 for success) fails.
+int CapturedKernelLaunches(const std::function<int(cudaStream_t)>& launch) {
+  cudaStream_t stream = nullptr;
+  if (cudaStreamCreate(&stream) != cudaSuccess) {
+    return -1;
+  }
+  int kernels = -1;
+  if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) ==
+      cudaSuccess) {
+    const int status = launch(stream);
+    cudaGraph_t graph = nullptr;
+    size_t count = 0;
+    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess &&
+        graph != nullptr && status == 0 &&
+        cudaGraphGetNodes(graph, nullptr, &count) == cudaSuccess) {
+      std::vector<cudaGraphNode_t> nodes(count);
+      if (count == 0 ||
+          cudaGraphGetNodes(graph, nodes.data(), &count) == cudaSuccess) {
+        kernels = 0;
+        for (const cudaGraphNode_t node : nodes) {
+          cudaGraphNodeType type;
+          if (cudaGraphNodeGetType(node, &type) == cudaSuccess &&
+              type == cudaGraphNodeTypeKernel) {
+            ++kernels;
+          }
+        }
+      }
+    }
+    if (graph != nullptr) {
+      cudaGraphDestroy(graph);
+    }
+  }
+  cudaStreamDestroy(stream);
+  return kernels;
+}
+
+// Many query rows of each of two KV heads of depth 512 over `seq` keys: row r
+// of a head is under mask row r % mask_rows.
+struct PrefillHeadsShape {
+  int rows;
+  int mask_rows;
+  int seq;
+  // Whether the heads share one launch of the tiled kernel when told to.
+  bool batched;
+};
+
+// One enqueue of the attention over the device buffers; 0 for success.
+using PrefillHeadsEnqueue = std::function<int(
+    const void* q, const void* k, const void* v, const void* mask, void* out,
+    void* workspace, cudaStream_t stream)>;
+
+// Runs the attention of `shape` with the heads told to share a launch and
+// told not to (`set_head_batch` with 1 and 0; -1 at the end), in a workspace
+// of `workspace_bytes` followed by guard bytes. A sample of the rows of both
+// results is compared with softmax(select(mask, q . k, fill)) . v over the
+// whole cache in FP64, within the bound the prefill tests of the kernels hold
+// them to (1.5e-3 for FP16 and 1e-2 for BF16 of the larger of 1 and the
+// row's largest value). A capture of each tells whether the heads shared a
+// launch: fewer kernel launches when they do, and the same launches and the
+// same bits when the shape keeps a launch per head.
+void CheckPrefillHeads(const PrefillHeadsShape& shape, bool bf16, float fill,
+                       size_t workspace_bytes,
+                       const std::function<void(int)>& set_head_batch,
+                       const PrefillHeadsEnqueue& enqueue) {
+  constexpr int kHeads = 2;
+  constexpr int kDepth = 512;
+  constexpr size_t kGuardBytes = 4096;
+  const int rows = shape.rows;
+  const int seq = shape.seq;
+  uint32_t state =
+      2463534242u + static_cast<uint32_t>(rows) * 7919u + (bf16 ? 104729u : 0u);
+  const auto next = [&]() -> uint32_t {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+  };
+  // Queries of magnitude in [1/16, 1) (BF16 ones that FP16, in which the
+  // kernel multiplies them, holds exactly), FP16 keys in [1/32, 1/2) and
+  // values in [1/4, 4), of either sign.
+  std::vector<uint16_t> q(static_cast<size_t>(kHeads) * rows * kDepth);
+  for (uint16_t& bits : q) {
+    const uint32_t r = next();
+    bits = bf16 ? static_cast<uint16_t>(((r & 1u) << 15) |
+                                        ((123u + ((r >> 1) & 3u)) << 7) |
+                                        ((r >> 8) & 0x7fu))
+                : static_cast<uint16_t>(((r & 1u) << 15) |
+                                        ((11u + ((r >> 1) & 3u)) << 10) |
+                                        ((r >> 8) & 0x3ffu));
+  }
+  std::vector<uint16_t> k(static_cast<size_t>(kHeads) * seq * kDepth);
+  std::vector<uint16_t> v(k.size());
+  for (size_t i = 0; i < k.size(); ++i) {
+    const uint32_t r = next();
+    k[i] = static_cast<uint16_t>(((r & 1u) << 15) |
+                                 ((10u + ((r >> 1) & 3u)) << 10) |
+                                 ((r >> 8) & 0x3ffu));
+    const uint32_t s = next();
+    v[i] = static_cast<uint16_t>(((s & 1u) << 15) |
+                                 ((13u + ((s >> 1) & 3u)) << 10) |
+                                 ((s >> 8) & 0x3ffu));
+  }
+  // The chunk's tokens are the cache's last keys: token t sees the keys up
+  // to its own.
+  const auto visible_keys = [&](int mask_row) {
+    return seq - shape.mask_rows + mask_row + 1;
+  };
+  std::vector<uint8_t> mask(static_cast<size_t>(shape.mask_rows) * seq, 0);
+  for (int t = 0; t < shape.mask_rows; ++t) {
+    std::fill_n(mask.begin() + static_cast<size_t>(t) * seq, visible_keys(t),
+                static_cast<uint8_t>(1));
+  }
+
+  const size_t out_bytes = q.size() * sizeof(uint16_t);
+  const DeviceBuffer q_device = DeviceCopy(q.data(), out_bytes);
+  const DeviceBuffer k_device =
+      DeviceCopy(k.data(), k.size() * sizeof(uint16_t));
+  const DeviceBuffer v_device =
+      DeviceCopy(v.data(), v.size() * sizeof(uint16_t));
+  const DeviceBuffer mask_device = DeviceCopy(mask.data(), mask.size());
+  const DeviceBuffer out_device = DeviceCopy(nullptr, out_bytes);
+  const DeviceBuffer workspace =
+      DeviceCopy(nullptr, workspace_bytes + kGuardBytes);
+  ASSERT_NE(q_device, nullptr);
+  ASSERT_NE(k_device, nullptr);
+  ASSERT_NE(v_device, nullptr);
+  ASSERT_NE(mask_device, nullptr);
+  ASSERT_NE(out_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+  char* const guard = static_cast<char*>(workspace.get()) + workspace_bytes;
+  ASSERT_EQ(cudaMemset(guard, 0xa5, kGuardBytes), cudaSuccess);
+  const auto launch = [&](cudaStream_t stream) {
+    return enqueue(q_device.get(), k_device.get(), v_device.get(),
+                   mask_device.get(), out_device.get(), workspace.get(),
+                   stream);
+  };
+  struct RestoreHeadBatch {
+    const std::function<void(int)>& set;
+    ~RestoreHeadBatch() { set(-1); }
+  };
+  const RestoreHeadBatch restore{set_head_batch};
+
+  // The results with the heads told to share a launch ([1]) and not ([0]).
+  std::vector<uint16_t> out[2];
+  for (const int head_batch : {1, 0}) {
+    SCOPED_TRACE(::testing::Message() << "head_batch=" << head_batch);
+    set_head_batch(head_batch);
+    ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+    ASSERT_EQ(launch(/*stream=*/nullptr), 0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    out[head_batch].resize(q.size());
+    ASSERT_EQ(cudaMemcpy(out[head_batch].data(), out_device.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    std::vector<uint8_t> guard_host(kGuardBytes);
+    ASSERT_EQ(cudaMemcpy(guard_host.data(), guard, kGuardBytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::count(guard_host.begin(), guard_host.end(),
+                         static_cast<uint8_t>(0xa5)),
+              static_cast<ptrdiff_t>(kGuardBytes))
+        << "the launch wrote past the plugin's workspace";
+  }
+
+  // The first and the last rows of the head, rows on both sides of a change
+  // of mask row and of a block of 64 rows, and rows in between.
+  std::vector<int> sampled = {0,
+                              1,
+                              63,
+                              64,
+                              shape.mask_rows - 1,
+                              shape.mask_rows % rows,
+                              rows / 2 - 1,
+                              rows / 2 + 37,
+                              rows - shape.mask_rows / 2 - 1,
+                              rows - 2,
+                              rows - 1};
+  std::sort(sampled.begin(), sampled.end());
+  sampled.erase(std::unique(sampled.begin(), sampled.end()), sampled.end());
+  const double bound = bf16 ? 1.0e-2 : 1.5e-3;
+  const std::vector<double>& half = HalfValueTable();
+  std::vector<double> scores(seq);
+  std::vector<double> expected(kDepth);
+  std::vector<double> q_row(kDepth);
+  for (int head = 0; head < kHeads; ++head) {
+    const uint16_t* keys = &k[static_cast<size_t>(head) * seq * kDepth];
+    const uint16_t* values = &v[static_cast<size_t>(head) * seq * kDepth];
+    for (const int row : sampled) {
+      const size_t at = (static_cast<size_t>(head) * rows + row) * kDepth;
+      for (int d = 0; d < kDepth; ++d) {
+        q_row[d] = bf16 ? Bf16Value(q[at + d]) : half[q[at + d]];
+      }
+      const int visible = visible_keys(row % shape.mask_rows);
+      double max_score = -INFINITY;
+      for (int j = 0; j < seq; ++j) {
+        double score = fill;
+        if (j < visible) {
+          const uint16_t* key = keys + static_cast<size_t>(j) * kDepth;
+          score = 0.0;
+          for (int d = 0; d < kDepth; ++d) {
+            score += q_row[d] * half[key[d]];
+          }
+        }
+        scores[j] = score;
+        max_score = std::max(max_score, score);
+      }
+      std::fill(expected.begin(), expected.end(), 0.0);
+      double sum = 0.0;
+      for (int j = 0; j < seq; ++j) {
+        const double p = std::exp(scores[j] - max_score);
+        if (p == 0.0) continue;  // adds nothing to either sum
+        sum += p;
+        const uint16_t* value = values + static_cast<size_t>(j) * kDepth;
+        for (int d = 0; d < kDepth; ++d) {
+          expected[d] += p * half[value[d]];
+        }
+      }
+      double scale = 1.0;
+      for (double& value : expected) {
+        value /= sum;
+        scale = std::max(scale, std::fabs(value));
+      }
+      for (const int head_batch : {1, 0}) {
+        double worst = 0.0;
+        bool finite = true;
+        for (int d = 0; d < kDepth; ++d) {
+          const uint16_t bits = out[head_batch][at + d];
+          const double value = bf16 ? Bf16Value(bits) : half[bits];
+          finite = finite && std::isfinite(value);
+          worst = std::max(worst, std::fabs(value - expected[d]));
+        }
+        EXPECT_TRUE(finite) << "head_batch=" << head_batch << " head=" << head
+                            << " row=" << row;
+        EXPECT_LE(worst, bound * scale) << "head_batch=" << head_batch
+                                        << " head=" << head << " row=" << row;
+      }
+    }
+  }
+
+  // The launches of each, as a capture records them.
+  int launches[2] = {0, 0};
+  for (const int head_batch : {1, 0}) {
+    set_head_batch(head_batch);
+    launches[head_batch] = CapturedKernelLaunches(launch);
+    EXPECT_GT(launches[head_batch], 0) << "head_batch=" << head_batch;
+  }
+  if (shape.batched) {
+    EXPECT_LT(launches[1], launches[0]) << "the heads did not share a launch";
+  } else {
+    EXPECT_EQ(launches[1], launches[0]);
+    EXPECT_TRUE(out[1] == out[0])
+        << "a launch per head either way must give the same bits";
+  }
+}
+
+TEST_F(DecodeAttentionPluginTest, PrefillHeadsEnqueueMatchesReference) {
+  // Prefill through global layers of two KV heads of depth 512: 128, 1024,
+  // 4096 and 8192 query rows a head (8192: a chunk of 1024 tokens of eight
+  // query heads) over 2048 keys, FP16 and BF16 queries, in the workspace the
+  // plugin asks an engine for, which is that of a launch per head. The heads
+  // share one launch of the tiled kernel where theirs fits that workspace
+  // (128 and 8192 rows) and keep a launch each where it does not (1024 and
+  // 4096 rows), where LITERT_NVIDIA_TILED_ATTENTION_HEAD_BATCH changes
+  // nothing.
+  int device = 0;
+  int major = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                             device) != cudaSuccess ||
+      major < 8) {
+    GTEST_SKIP() << "Requires a GPU of compute capability 8.0 or newer.";
+  }
+  constexpr int kKvHeads = 2;
+  constexpr int kDepth = 512;
+  constexpr float kFill = -45824.0f;
+  const PrefillHeadsShape shapes[] = {{128, 64, 2048, true},
+                                      {1024, 128, 2048, false},
+                                      {4096, 512, 2048, false},
+                                      {8192, 1024, 2048, true}};
+  plugin_.reset(CreateDecodeAttentionPlugin(kFill));
+  ASSERT_NE(plugin_, nullptr);
+  runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin_->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  ASSERT_NE(runtime_, nullptr);
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin_->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  ASSERT_NE(build, nullptr);
+  for (PrefillHeadsShape shape : shapes) {
+    for (const bool bf16 : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << shape.rows << " mask_rows=" << shape.mask_rows
+                   << " seq=" << shape.seq << " bf16=" << bf16);
+      inputs_[0].dims = nvinfer1::Dims4{1, kKvHeads, shape.rows, kDepth};
+      inputs_[0].type =
+          bf16 ? nvinfer1::DataType::kBF16 : nvinfer1::DataType::kHALF;
+      inputs_[1].dims = nvinfer1::Dims4{1, kKvHeads, shape.seq, kDepth};
+      inputs_[2] = inputs_[1];
+      inputs_[3].dims = nvinfer1::Dims4{1, 1, shape.mask_rows, shape.seq};
+      output_ = inputs_[0];
+      ASSERT_EQ(ShapeStatus(), 0);
+      std::array<nvinfer1::DynamicPluginTensorDesc, 4> dynamic{};
+      for (int i = 0; i < 4; ++i) {
+        dynamic[i].desc = inputs_[i];
+        dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs_[i].dims;
+      }
+      nvinfer1::DynamicPluginTensorDesc dynamic_output{};
+      dynamic_output.desc = output_;
+      // The workspace of a launch per head, whether the heads share one or
+      // not: what an engine built before they did holds.
+      const size_t workspace_bytes =
+          build->getWorkspaceSize(dynamic.data(), 4, &dynamic_output, 1);
+      ASSERT_EQ(workspace_bytes,
+                LiteRtNvidiaGlobalAttentionWorkspaceBytes(
+                    shape.rows, shape.mask_rows, shape.seq, kDepth));
+      const LiteRtNvidiaAttentionShape heads_shape = {
+          kKvHeads, shape.rows, shape.mask_rows, kDepth, shape.seq, 0};
+      const size_t batched_bytes =
+          LiteRtNvidiaTiledAttentionWorkspaceBytes(&heads_shape);
+      ASSERT_GT(batched_bytes, 0u);
+      EXPECT_EQ(batched_bytes <= workspace_bytes, shape.batched);
+      // A device without the tiled kernel keeps a launch per head.
+      shape.batched = batched_bytes <= workspace_bytes &&
+                      LiteRtNvidiaGlobalAttentionRunsTiled(
+                          shape.rows, shape.mask_rows, shape.seq);
+      CheckPrefillHeads(
+          shape, bf16, kFill, workspace_bytes,
+          [](int enabled) { SetDecodeAttentionTiledHeadBatch(enabled); },
+          [&](const void* q, const void* k, const void* v, const void* mask,
+              void* out, void* workspace, cudaStream_t stream) {
+            const std::array<const void*, 4> input_buffers = {q, k, v, mask};
+            void* output_buffer = out;
+            return static_cast<int>(runtime_->enqueue(
+                inputs_.data(), &output_, input_buffers.data(), &output_buffer,
+                workspace, stream));
+          });
+      if (::testing::Test::HasFatalFailure()) return;
+    }
+  }
 }
 
 TEST_F(DecodeAttentionPluginTest, AcceptsInt8CachesWithColumnValues) {
@@ -540,6 +1173,193 @@ TEST_F(DecodeAttentionPluginTest, RejectsNewKeyInputs) {
   for (int i = 0; i < 4; ++i) inputs[i] = inputs_[i];
   inputs[4] = inputs[5] = inputs_[1];
   EXPECT_NE(runtime_->onShapeChange(inputs.data(), 6, &output_, 1), 0);
+}
+
+TEST_F(DecodeAttentionPluginTest, BiasSinkAndPosModeDescriptorsAndWorkspace) {
+  const LiteRtNvidiaInt8CacheParams int8 = {0.01f, 0, 0.02f, 0,
+                                            /*value_columns=*/true};
+  // Invalid combinations must be rejected at creation time.
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, /*new_keys=*/false, nullptr,
+                                        /*window=*/0, /*row_tokens=*/0,
+                                        /*has_rel_bias=*/true,
+                                        /*has_sink=*/false, /*has_pos=*/false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, nullptr, /*window=*/64,
+                                        0, false, /*has_sink=*/true,
+                                        /*has_pos=*/false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, /*new_keys=*/true, nullptr, 0,
+                                        0, false, /*has_sink=*/true, false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, &int8, 0, 0, false,
+                                        /*has_sink=*/true, false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, nullptr, 0,
+                                        /*row_tokens=*/4, false,
+                                        /*has_sink=*/true, false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, nullptr, /*window=*/-1,
+                                        0, false, false, /*has_pos=*/true),
+            nullptr);
+
+  // Full Inkling sliding mode: rel_bias + sink + pos + window=1024.
+  plugin_.reset(CreateDecodeAttentionPlugin(
+      -1.0e4f, /*new_keys=*/false, nullptr, /*window=*/1024, /*row_tokens=*/0,
+      /*has_rel_bias=*/true, /*has_sink=*/true, /*has_pos=*/true));
+  ASSERT_NE(plugin_, nullptr);
+  runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin_->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin_->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  ASSERT_NE(runtime_, nullptr);
+  ASSERT_NE(build, nullptr);
+
+  std::array<nvinfer1::PluginTensorDesc, 7> inputs{};
+  inputs[0].dims = nvinfer1::Dims4{1, 8, 3, 128};
+  inputs[0].type = nvinfer1::DataType::kBF16;
+  inputs[1].dims = nvinfer1::Dims4{1, 8, 4096, 128};
+  inputs[1].type = nvinfer1::DataType::kHALF;
+  inputs[2] = inputs[1];
+  inputs[3].dims = nvinfer1::Dims4{1, 1, 1, 4096};
+  inputs[3].type = nvinfer1::DataType::kBOOL;
+  inputs[4].dims = nvinfer1::Dims4{1, 8, 3, 1024};
+  inputs[4].type = nvinfer1::DataType::kBF16;
+  inputs[5].dims = nvinfer1::Dims4{1, 8, 3, 1};
+  inputs[5].type = nvinfer1::DataType::kBF16;
+  inputs[6].dims.nbDims = 1;
+  inputs[6].dims.d[0] = 1;
+  inputs[6].type = nvinfer1::DataType::kINT32;
+  for (auto& input : inputs) input.format = nvinfer1::TensorFormat::kLINEAR;
+  output_ = inputs[0];
+
+  EXPECT_EQ(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  // Workspace must be sized for full seq (4096), NOT window (1024).
+  std::array<nvinfer1::DynamicPluginTensorDesc, 7> dynamic{};
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    dynamic[i].desc = inputs[i];
+    dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs[i].dims;
+  }
+  nvinfer1::DynamicPluginTensorDesc dynamic_output{};
+  dynamic_output.desc = output_;
+  EXPECT_EQ(build->getWorkspaceSize(dynamic.data(), inputs.size(),
+                                    &dynamic_output, 1),
+            LiteRtNvidiaDecodeAttentionWorkspaceBytes(8, 3, 4096, 128));
+
+  // Type and shape mismatches on optional inputs must be rejected.
+  inputs[4].type = nvinfer1::DataType::kHALF;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[4].type = nvinfer1::DataType::kBF16;
+  inputs[5].dims.d[3] = 2;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[5].dims.d[3] = 1;
+  inputs[6].type = nvinfer1::DataType::kHALF;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[6].type = nvinfer1::DataType::kINT32;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), 6, &output_, 1), 0);
+
+  // Missing buffers rejected before launch.
+  uint16_t sentinel = 0;
+  std::array<const void*, 7> input_buffers;
+  input_buffers.fill(&sentinel);
+  void* output_buffer = &sentinel;
+  for (size_t i = 4; i < input_buffers.size(); ++i) {
+    input_buffers[i] = nullptr;
+    EXPECT_NE(runtime_->enqueue(inputs.data(), &output_, input_buffers.data(),
+                                &output_buffer, &sentinel, nullptr),
+              0)
+        << "input=" << i;
+    input_buffers[i] = &sentinel;
+  }
+}
+
+TEST_F(DecodeAttentionPluginTest,
+       PrefillBiasModeDescriptorsZeroWorkspaceAndNullWorkspaceValidation) {
+  plugin_.reset(CreateDecodeAttentionPlugin(
+      -1.0e4f, /*new_keys=*/false, nullptr, /*window=*/1024, /*row_tokens=*/0,
+      /*has_rel_bias=*/true, /*has_sink=*/true, /*has_pos=*/true));
+  ASSERT_NE(plugin_, nullptr);
+  runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin_->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin_->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  ASSERT_NE(runtime_, nullptr);
+  ASSERT_NE(build, nullptr);
+
+  std::array<nvinfer1::PluginTensorDesc, 7> inputs{};
+  inputs[0].dims = nvinfer1::Dims4{1, 8, 1536, 128};
+  inputs[0].type = nvinfer1::DataType::kBF16;
+  inputs[1].dims = nvinfer1::Dims4{1, 8, 4096, 128};
+  inputs[1].type = nvinfer1::DataType::kHALF;
+  inputs[2] = inputs[1];
+  inputs[3].dims = nvinfer1::Dims4{1, 1, 512, 4096};
+  inputs[3].type = nvinfer1::DataType::kBOOL;
+  inputs[4].dims = nvinfer1::Dims4{1, 512, 24, 1024};
+  inputs[4].type = nvinfer1::DataType::kBF16;
+  inputs[5].dims = nvinfer1::Dims4{1, 8, 1536, 1};
+  inputs[5].type = nvinfer1::DataType::kBF16;
+  inputs[6].dims.nbDims = 1;
+  inputs[6].dims.d[0] = 512;
+  inputs[6].type = nvinfer1::DataType::kINT32;
+  for (auto& input : inputs) input.format = nvinfer1::TensorFormat::kLINEAR;
+  output_ = inputs[0];
+
+  EXPECT_EQ(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  std::array<nvinfer1::DynamicPluginTensorDesc, 7> dynamic{};
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    dynamic[i].desc = inputs[i];
+    dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs[i].dims;
+  }
+  nvinfer1::DynamicPluginTensorDesc dynamic_output{};
+  dynamic_output.desc = output_;
+  dynamic_output.min = dynamic_output.opt = dynamic_output.max = output_.dims;
+  EXPECT_EQ(build->getWorkspaceSize(dynamic.data(), inputs.size(),
+                                    &dynamic_output, 1),
+            0u);
+
+  // Reject mismatched rel_bias token dim, pos length, and unsupported depth.
+  inputs[4].dims.d[1] = 128;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[4].dims.d[1] = 512;
+  inputs[6].dims.d[0] = 128;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[6].dims.d[0] = 512;
+  inputs[0].dims.d[3] = 256;
+  inputs[1].dims.d[3] = 256;
+  inputs[2].dims.d[3] = 256;
+  output_.dims.d[3] = 256;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[0].dims.d[3] = 128;
+  inputs[1].dims.d[3] = 128;
+  inputs[2].dims.d[3] = 128;
+  output_.dims.d[3] = 128;
+
+  // Prefill bias allows workspace==nullptr, but still rejects null I/O buffers.
+  uint16_t sentinel = 0;
+  std::array<const void*, 7> input_buffers;
+  input_buffers.fill(&sentinel);
+  void* output_buffer = &sentinel;
+  for (size_t i = 0; i < input_buffers.size(); ++i) {
+    input_buffers[i] = nullptr;
+    EXPECT_NE(runtime_->enqueue(inputs.data(), &output_, input_buffers.data(),
+                                &output_buffer, /*workspace=*/nullptr, nullptr),
+              0)
+        << "input=" << i;
+    input_buffers[i] = &sentinel;
+  }
+  void* null_out = nullptr;
+  EXPECT_NE(runtime_->enqueue(inputs.data(), &output_, input_buffers.data(),
+                              &null_out, /*workspace=*/nullptr, nullptr),
+            0);
 }
 
 }  // namespace

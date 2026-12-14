@@ -22,6 +22,7 @@ CoreAI host runtime.
 
 from collections.abc import Mapping, Sequence
 import pathlib
+import types
 from typing import Any
 
 from absl.testing import parameterized
@@ -42,12 +43,12 @@ from litert.python.aot.vendors.apple_coreai.core.testing import op_test_harness
 from litert.python.aot.vendors.apple_coreai.core.testing import tflite_model_builder
 from litert.python.aot.vendors.apple_coreai.core.transforms import defaults
 from litert.python.litert_model import litert_model as ir
+from litert.python.litert_wrapper.compiled_model_wrapper import compiled_model as compiled_model_lib
 from litert.vendors.apple_coreai.schema import lcai_manifest_schema_py_generated as lcai_fb
 from litert.vendors.apple_coreai.tools import aimodel_device_compiler
 from litert.vendors.apple_coreai.tools import aimodel_manifest
 from litert.vendors.apple_coreai.tools import fake_coreai_build
 from litert.vendors.apple_coreai.tools import lcai_writer
-from tflite.python import interpreter as interpreter_lib  # pylint: disable=g-direct-tensorflow-import
 from tflite.python import schema_py_generated as schema_fb  # pylint: disable=g-direct-tensorflow-import
 
 ca = coreai_adapter.ca
@@ -113,16 +114,22 @@ _COMPOSITE_REGISTRY = registry.build_registry({
 _Q = tflite_model_builder.quantization
 
 
+# Parameters of `_quantized_conv_model`.
+_QUANTIZED_CONV: Mapping[str, Any] = types.MappingProxyType({
+    "x_scale": 0.5,
+    "weights": (
+        (np.arange(3 * 1 * 1 * 2, dtype=np.int8) - 2).reshape(3, 1, 1, 2)
+    ),
+    "weight_scales": np.array([0.1, 0.2, 0.3], np.float32),
+    "bias": np.array([7, -20, 3], np.int32),
+    "bias_scales": np.array([0.05, 0.1, 0.15], np.float32),
+    "y_params": (0.25, 3),
+})
+
+
 def _quantized_conv_model() -> bytes:
   """int8 x -> CONV_2D(int8 per-channel filter, int32 bias) -> int8 y."""
-  return _build_quantized_conv(
-      x_scale=0.5,
-      weights=(np.arange(3 * 1 * 1 * 2, dtype=np.int8) - 2).reshape(3, 1, 1, 2),
-      weight_scales=np.array([0.1, 0.2, 0.3], np.float32),
-      bias=np.array([7, -20, 3], np.int32),
-      bias_scales=np.array([0.05, 0.1, 0.15], np.float32),
-      y_params=(0.25, 3),
-  )
+  return _build_quantized_conv(**_QUANTIZED_CONV)
 
 
 def _build_quantized_conv(
@@ -157,6 +164,46 @@ def _build_quantized_conv(
   options.dilationHFactor = options.dilationWFactor = 1
   builder.add_operator("CONV_2D", [x, w, b], [y], options)
   return builder.to_bytes(signature_key="serving_default")
+
+
+def _quantized_conv_reference(
+    x: np.ndarray,
+    *,
+    x_scale: float,
+    weights: np.ndarray,
+    weight_scales: np.ndarray,
+    bias: np.ndarray,
+    bias_scales: np.ndarray,
+    y_params: tuple[float, int],
+) -> np.ndarray:
+  """`_build_quantized_conv`'s 1x1 convolution in float64, quantized once."""
+  real_weights = (
+      weights.reshape(weights.shape[0], -1)
+      * weight_scales.astype(np.float64)[:, None]
+  )
+  real = (x.astype(np.float64) * x_scale) @ real_weights.T + bias * bias_scales
+  y_scale, y_zero_point = y_params
+  return quantization.quantize_array(
+      real,
+      quantization.QuantParams([y_scale], [y_zero_point]),
+      ElementType.INT8,
+  )
+
+
+def _run_on_litert_cpu(model_bytes: bytes, x: np.ndarray) -> np.ndarray:
+  """Output `y` of `_build_quantized_conv`'s model, from LiteRT's CPU kernels."""
+  with compiled_model_lib.CompiledModel.from_buffer(model_bytes) as model:
+    inputs, outputs = [], []
+    try:
+      inputs = model.create_input_buffers(0)
+      outputs = model.create_output_buffers(0)
+      inputs[0].write(x)
+      model.run_by_index(0, inputs, outputs)
+      y_shape = (*x.shape[:-1], 3)
+      return outputs[0].read(np.prod(y_shape), np.int8).reshape(y_shape)
+    finally:
+      for buffer in inputs + outputs:
+        buffer.destroy()
 
 
 def _serialized_signature_keys(model_bytes: bytes) -> list[str]:
@@ -944,7 +991,7 @@ class NamingTest(CompilerTestBase):
 
 class DefaultTransformsTest(CompilerTestBase):
 
-  def test_quantized_convolution_matches_tflite(self):
+  def test_quantized_convolution_matches_litert_cpu(self):
     model_bytes = _quantized_conv_model()
     dispatch = op_test_harness.compile_dispatch_model(
         model_bytes,
@@ -970,10 +1017,7 @@ class DefaultTransformsTest(CompilerTestBase):
         dispatch, {"serving_default": {"x": x}}
     )["serving_default"]
 
-    interpreter = interpreter_lib.Interpreter(model_content=model_bytes)
-    interpreter.allocate_tensors()
-    runner = interpreter.get_signature_runner("serving_default")
-    expected = runner(x=x)["y"]
+    expected = _run_on_litert_cpu(model_bytes, x)
     self.assertEqual(outputs["y"].dtype, np.int8)
     self.assertGreater(len(np.unique(expected)), 4)
     op_test_harness.assert_arrays_close(
@@ -981,13 +1025,8 @@ class DefaultTransformsTest(CompilerTestBase):
     )
 
     # The same model in the float domain, quantized once at the end, agrees
-    # with both (TFLite's reference semantics up to rounding).
-    real = (x.astype(np.float64) * 0.5) @ (
-        (np.arange(6).reshape(3, 2) - 2) * np.array([[0.1], [0.2], [0.3]])
-    ).T + np.array([7 * 0.05, -20 * 0.1, 3 * 0.15])
-    reference = quantization.quantize_array(
-        real, quantization.QuantParams([0.25], [3]), ElementType.INT8
-    )
+    # with both (LiteRT's reference semantics up to rounding).
+    reference = _quantized_conv_reference(x, **_QUANTIZED_CONV)
     op_test_harness.assert_arrays_close(
         outputs["y"], reference, op_test_harness.QUANTIZED_TOLERANCE, name="y"
     )
@@ -1230,9 +1269,7 @@ class DefaultRegistryTest(CompilerTestBase):
     )
     x = np.random.default_rng(7).integers(-100, 101, (1, 4, 4, 2), np.int8)
     outputs = self.run_functions(result, {"serving_default": {"x": x}})
-    interpreter = interpreter_lib.Interpreter(model_content=model_bytes)
-    interpreter.allocate_tensors()
-    expected = interpreter.get_signature_runner("serving_default")(x=x)["y"]
+    expected = _run_on_litert_cpu(model_bytes, x)
     self.assertGreater(len(np.unique(expected)), 4)
     op_test_harness.assert_arrays_close(
         outputs["serving_default"]["y"],

@@ -14,10 +14,12 @@
 
 #include "litert/vendors/nvidia/trtllm/cache_write_slots.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -262,6 +264,79 @@ TEST(CacheWriteSlotsTest, EveryCacheMatchesItsOwnWrite) {
   }
 }
 
+// TFLite's affine INT8, real = (q - zero_point) * scale: the nearest step
+// (ties to even) plus the zero point, saturated at the ends of the type.
+int8_t QuantizeReference(float x, float scale, int32_t zero_point) {
+  const double q = std::nearbyint(static_cast<double>(x / scale)) + zero_point;
+  return static_cast<int8_t>(std::fmin(std::fmax(q, -128.0), 127.0));
+}
+
+// The INT8 writes against the quantization itself (the test above compares
+// two kernels that share it): a cache with a zero point holds the reals from
+// (-128 - zero_point) * scale to (127 - zero_point) * scale, and a value
+// past either end saturates at that end of the type.
+TEST(CacheWriteSlotsTest, Int8WritesSaturateAtTheEndsOfTheAffineRange) {
+  // Every half step from below the lowest real of any zero point to above the
+  // highest, then values far outside.
+  std::vector<float> values;
+  for (int i = -600; i <= 600; ++i) {
+    values.push_back(0.5f * kScale * static_cast<float>(i));
+  }
+  for (const float far :
+       {1.0e4f, 3.0e38f, std::numeric_limits<float>::infinity()}) {
+    values.push_back(far);
+    values.push_back(-far);
+  }
+  constexpr int32_t kCacheLen = 4;
+  const int32_t zero_points[] = {-128, -60, -3, 0, 60, 127};
+  const int32_t rows[] = {0, 1, 2, 3, 0, 1};
+  constexpr int kWrites = 6;
+  const int32_t depth = static_cast<int32_t>(values.size());
+  const std::vector<uint8_t> before(kCacheLen * values.size(), 0x55);
+  const Device update = Upload(values);
+  ASSERT_NE(update, nullptr);
+  std::vector<Device> caches, positions;
+  std::vector<LiteRtNvidiaCacheWrite> writes;
+  for (int w = 0; w < kWrites; ++w) {
+    caches.push_back(Upload(before));
+    positions.push_back(Upload(&rows[w], sizeof(int32_t)));
+    ASSERT_NE(caches[w], nullptr);
+    ASSERT_NE(positions[w], nullptr);
+    writes.push_back({caches[w].get(), update.get(),
+                      static_cast<const int32_t*>(positions[w].get()),
+                      /*columns=*/0, /*int8=*/1, kScale, zero_points[w]});
+  }
+  ASSERT_EQ(LiteRtNvidiaLaunchCacheWrites(
+                writes.data(), kWrites, kLiteRtNvidiaCacheWriteFloat,
+                /*heads=*/1, kCacheLen, depth, /*tokens=*/1,
+                /*stream=*/nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int w = 0; w < kWrites; ++w) {
+    SCOPED_TRACE(::testing::Message() << "zero_point=" << zero_points[w]);
+    const std::vector<uint8_t> got = Download(caches[w].get(), before.size());
+    ASSERT_EQ(got.size(), before.size());
+    const size_t row = static_cast<size_t>(rows[w]) * values.size();
+    size_t mismatches = 0;
+    for (size_t i = 0; i < before.size(); ++i) {
+      const bool written = i >= row && i < row + values.size();
+      const int8_t expected =
+          written ? QuantizeReference(values[i - row], kScale, zero_points[w])
+                  : static_cast<int8_t>(before[i]);
+      if (static_cast<int8_t>(got[i]) != expected && ++mismatches <= 5) {
+        ADD_FAILURE() << "byte " << i << ": "
+                      << static_cast<int>(static_cast<int8_t>(got[i]))
+                      << " != " << static_cast<int>(expected);
+      }
+    }
+    EXPECT_EQ(mismatches, 0u);
+    const auto begin = got.begin() + row;
+    const auto end = begin + values.size();
+    EXPECT_NE(std::find(begin, end, 0x80), end) << "-128 is never written";
+    EXPECT_NE(std::find(begin, end, 0x7f), end) << "127 is never written";
+  }
+}
+
 TEST(CacheWriteSlotsTest, RejectsInvalidArguments) {
   const Shape shape = {"", kLiteRtNvidiaCacheWriteBf16, true, false, 2, 64, 32,
                        1};
@@ -284,7 +359,21 @@ TEST(CacheWriteSlotsTest, RejectsInvalidArguments) {
       cudaErrorInvalidValue);
   step.writes[1].scale = 0.0f;
   EXPECT_EQ(launch(2, shape.source, 1), cudaErrorInvalidValue);
+  for (const float scale : {std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN()}) {
+    step.writes[1].scale = scale;
+    EXPECT_EQ(launch(2, shape.source, 1), cudaErrorInvalidValue)
+        << "scale=" << scale;
+  }
   step.writes[1].scale = kScale;
+  const int32_t zero_point = step.writes[1].zero_point;
+  for (const int32_t outside : {-129, 128}) {
+    step.writes[1].zero_point = outside;
+    EXPECT_EQ(launch(2, shape.source, 1), cudaErrorInvalidValue)
+        << "zero_point=" << outside;
+  }
+  step.writes[1].zero_point = zero_point;
+  EXPECT_EQ(launch(2, shape.source, 1), cudaSuccess);
   step.writes[1].position = nullptr;
   EXPECT_EQ(launch(2, shape.source, 1), cudaErrorInvalidValue);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);

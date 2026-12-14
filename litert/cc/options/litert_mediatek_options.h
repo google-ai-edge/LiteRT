@@ -14,6 +14,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_CC_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_CC_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -236,6 +237,21 @@ class MediatekOptions : public ConcreteOptionsBase {
     internal::AssertOk(LrtGetMediatekOptionsAotCompilationOptions, Get(),
                        &aot_compilation_options);
     return StringView(aot_compilation_options);
+  }
+
+  // Sets the per-invocation NPU execution boost hint in [0, 100].
+  Expected<void> SetBoostHint(int32_t boost_hint) {
+    LITERT_RETURN_IF_ERROR(LrtSetMediatekOptionsBoostHint(Get(), boost_hint));
+    return {};
+  }
+
+  int32_t GetBoostHint() const {
+    int32_t boost_hint = 100;
+    if (LrtGetMediatekOptionsBoostHint(Get(), &boost_hint) ==
+        kLiteRtStatusErrorNotFound) {
+      return 100;
+    }
+    return boost_hint;
   }
 
  private:

@@ -21,10 +21,13 @@
 #include <cstring>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
@@ -287,6 +290,27 @@ absl::Status GetBlockwiseV2WeightsInfo(const TfLiteTensor& tensor,
 std::vector<float> ReadBlockwiseV2WeightsParam(
     const TfLiteTensor& tensor, const TfLiteTensor& param,
     const BlockwiseV2WeightsInfo& info);
+
+// Validates 2D `kTfLiteBlockwiseQuantizationV2` weights for `EMBEDDING_LOOKUP`,
+// including the 4-aligned channel block constraint required by ML Drift's
+// grouped embedding lookup kernels (`scale_shape.i > 1`).
+absl::Status ValidateBlockwiseV2EmbeddingWeights(
+    const TfLiteTensor* tensors, size_t tensors_size,
+    const TfLiteTensor& weights, BlockwiseV2WeightsInfo* info = nullptr);
+
+// Returns the indices of internal (non-constant, non-variable, non-graph-I/O,
+// non-partition-I/O) 8-bit per-tensor affine-quantized tensors in
+// `delegate_params` whose dequantized float representation can safely use
+// FLOAT16 instead of FLOAT32. A connected component of such tensors is selected
+// iff every tensor's scale, zero point, and dequantized range fit normal FP16,
+// at least one QUANTIZE/DEQUANTIZE boundary connects the component to a FLOAT16
+// tensor, and no boundary connects it to a non-FP16 float tensor, an ineligible
+// quantized tensor, or a constant data input lowered as FLOAT32.
+absl::flat_hash_set<int> FindFp16QuantizedTensorIds(
+    const TfLiteContext& context, const TfLiteDelegateParams& delegate_params,
+    absl::Span<const int> graph_input_ids,
+    absl::Span<const int> graph_output_ids,
+    absl::FunctionRef<bool(int)> is_shared_tensor);
 
 }  // namespace litert::ml_drift
 

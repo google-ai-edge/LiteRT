@@ -157,6 +157,19 @@ charset-normalizer==3.4.7 \
     --hash=sha256:fbccdc05410c9ee21bbf16a35f4c1d16123dcdeb8a1d38f33654fa21d0234f79 \
     --hash=sha256:fea24543955a6a729c45a73fe90e08c743f0b3334bbf3201e6c4bc1b0c7fa464
     # via requests
+coreai-core==1.0.0 \
+    --hash=sha256:0dc769efdfcbb00fce805e55cd9245c9af055612c3ebeaf944757358ae918a07 \
+    --hash=sha256:256011de8826e3f984b6b6ad0cf39ee509d462910dad59f545a173f944a3e120 \
+    --hash=sha256:297eaecffe96f0a0173709d6a3dbece44cca3cafd10be9045fdf29baafa482cf \
+    --hash=sha256:302cdda68bd65de9f3a38e55665aa8be896509fc44c9408085291c99a20abbaf \
+    --hash=sha256:397c3e49b55468fbd9183c77319f6a7d1e1815acff5c6be1ea8105d5ae409876 \
+    --hash=sha256:803b63191339e29ec9135bdc05090048e5a0a68a0e426ed4c9f96fad41fbd921 \
+    --hash=sha256:b3f3c3e8f2cb9259478fca288b28612d44e85859856d00b4b15e2ccb06b02527 \
+    --hash=sha256:b761339f59dd43238b30c8deb8a9726b6aced615fdfde8e9b8c3da45fead18ad \
+    --hash=sha256:c195cad2a9017352023aef1904957a1aa3c47c02f91a95e0133af98b8b1ccc8e \
+    --hash=sha256:e27e94316b8dcdf846e6fdf98707b6c455b274043e0e681dff896ae0662437eb
+    # via //third_party/py/coreai (Apple CoreAI backend). Added by LiteRT, not
+    # from TensorFlow's requirements: keep it (and yuvio) when regenerating.
 dill==0.3.7 \
     --hash=sha256:76b122c08ef4ce2eedcd4d1abd8e641114bfc6c2867f49f3c41facf65bf19f5e \
     --hash=sha256:cc1c8b182eb3013e24bd475ff2e9295af86c1a38eb1aff128dac8962a9ce3c03
@@ -1214,6 +1227,10 @@ wrapt==1.16.0 \
     --hash=sha256:f8212564d49c50eb4565e502814f694e240c55551a5f1bc841d4fcaabb0a9b8a \
     --hash=sha256:ffa565331890b90056c01db69c0fe634a776f8019c143a5ae265f9c6bc4bd6d4
     # via -r ci/official/requirements_updater/requirements.in
+yuvio==1.6 \
+    --hash=sha256:2ca1c7e79b551a76ded33c836bb8dabd34088080405d9560fb455b4a00523e68 \
+    --hash=sha256:ed31718a24ef3f4510fd0721262ccd7154d9e075302a001bc671ab64edb7bf55
+    # via coreai-core
 zstandard==0.25.0 \
     --hash=sha256:011d388c76b11a0c165374ce660ce2c8efa8e5d87f34996aa80f9c0816698b64 \
     --hash=sha256:01582723b3ccd6939ab7b3a78622c573799d5d8737b534b86d0e06ac18dbde4a \

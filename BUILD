@@ -26,7 +26,6 @@ exports_files([
     "PATCH.perfetto",
     "PATCH.sentencepiece",
     "litert_workspace.bzl",
-    "requirements_lock_3_10.txt",
     "requirements_lock_3_11.txt",
     "requirements_lock_3_12.txt",
     "requirements_lock_3_13.txt",

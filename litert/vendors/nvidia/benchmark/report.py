@@ -235,9 +235,11 @@ def markdown(records):
 def check_ci(records):
   """Check execution and cache semantics; timings have no pass/fail threshold."""
   by_label = {r.get('meta', {}).get('label'): r for r in records}
-  expected = {'12b_128k_cold': (128001, False, True, 1),
-              '12b_30k_hot': (30720, False, False, 3),
-              '26b_30k_mtp_cold': (29000, True, True, 1)}
+  expected = {
+      '12b_128k_cold': (130048, False, True, 1),
+      '12b_30k_hot': (30720, False, False, 3),
+      '26b_30k_mtp_cold': (29000, True, True, 1),
+  }
   errors = []
   for label, (tokens, mtp, cold, iterations) in expected.items():
     r = by_label.get(label, {})

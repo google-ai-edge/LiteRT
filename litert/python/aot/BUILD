@@ -45,8 +45,8 @@ py_library(
 )
 
 py_library(
-    name = "aot_compile_main_lib",
-    srcs = ["aot_compile_main.py"],
+    name = "aot_compile_cli",
+    srcs = ["aot_compile_cli.py"],
     target_compatible_with = _NON_WINDOWS,
     # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
@@ -63,6 +63,17 @@ py_library(
         "//litert/python/aot/vendors/mediatek:target",
         "//litert/python/aot/vendors/qualcomm:target",
         "//litert/python/aot/vendors/samsung:target",
+    ],
+)
+
+py_library(
+    name = "aot_compile_main_lib",
+    srcs = ["aot_compile_main.py"],
+    target_compatible_with = _NON_WINDOWS,
+    # copybara:uncomment type_checking = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":aot_compile_cli",
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
     ],

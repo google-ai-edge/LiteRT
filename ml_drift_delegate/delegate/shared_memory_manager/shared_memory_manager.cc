@@ -97,7 +97,10 @@ void UnpackInt2ToInt8(const int8_t* src, const size_t src_size,
   constexpr int uint2_bits = 2;
   constexpr int kUint2ValuesPerUint8Value =
       std::numeric_limits<uint8_t>::digits / uint2_bits;
-  const size_t elements_unpacked = src_size * kUint2ValuesPerUint8Value;
+  const size_t elements_unpacked =
+      src_size <= dst->data.size() / kUint2ValuesPerUint8Value
+          ? src_size * kUint2ValuesPerUint8Value
+          : dst->data.size();
   tflite::tensor_utils::UnpackPackedIntToInt8(
       src, elements_unpacked, /*bit_width=*/2, dst->data.data());
 }
@@ -557,6 +560,7 @@ absl::Status SharedMemoryManager::TryStoringSerializedTensor(
     ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
         global_tensor_id,
         /*is_quantization_param_tensor=*/false, tensor_desc));
+    stored_serialized_source_tensor_ids_.push_back(global_tensor_id);
   }
   return absl::OkStatus();
 }
@@ -1443,6 +1447,7 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddInputWithData(
       ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
           global_tensor_id,
           /*is_quantization_param_tensor=*/true, tensor_desc));
+      stored_serialized_param_tensor_ids_.push_back(global_tensor_id);
     }
   }
 
@@ -1514,7 +1519,11 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
       OHWI shape(shared_const_shape.b, shared_const_shape.h,
                  shared_const_shape.w, shared_const_shape.c);
       WeightsDescription weights_desc =
-          tflite_tensor.type == kTfLiteInt4
+          tflite_tensor.type == kTfLiteInt2
+              ? GetFullyConnectedInt2WeightsDesc(
+                    gpu_info_, shape,
+                    create_info_.hints.Check(ModelHints::kPreferTextureWeights))
+          : tflite_tensor.type == kTfLiteInt4
               ? GetFullyConnectedInt4WeightsDesc(
                     gpu_info_, shape,
                     create_info_.hints.Check(ModelHints::kPreferTextureWeights))

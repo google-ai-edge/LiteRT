@@ -7,7 +7,7 @@
 # turns run directories into tables.
 #
 # usage: bench.sh --model e2b|e4b|12b|26b --out DIR [options]
-#   --workload short|8k|16k|30k|128k  prompt tokens / decode tokens / context (default short)
+#   --workload short|4k|8k|16k|30k|32k|64k|128k  prompt tokens / decode tokens / context (default short)
 #   --metric latency|memory|cold          latency (default): llama-bench prefill of the whole
 #                                         prompt and decode at that depth; with --prompt-file,
 #                                         llama-server completions of the file's text
@@ -48,7 +48,7 @@ while (($#)); do
   esac
 done
 [[ -n $model_arg && -n $out ]] || lb_die "--model and --out are required"
-[[ $workload =~ ^(short|8k|16k|30k|128k)$ ]] || lb_die "Invalid workload"
+[[ $workload =~ ^(short|4k|8k|16k|30k|32k|64k|128k)$ ]] || lb_die "Invalid workload"
 [[ $metric =~ ^(latency|memory|cold)$ ]] || lb_die "Invalid metric"
 [[ $mtp == false || -n $prompt_file || $metric == cold ]] || lb_die "--mtp needs --prompt-file (llama-bench has no speculative mode)"
 model=$(lb_model_file "$model_arg")
@@ -64,10 +64,13 @@ lb_runtime_env
 # context. llama-bench instead sizes each phase from prompt + generation + depth.
 case "$workload" in
   short) input=1024 output=256 context=2048 default_iterations=5 warmups=1 ;;
-  8k) input=8192 output=256 context=9216 default_iterations=3 warmups=1 ;;
-  16k) input=16384 output=256 context=17408 default_iterations=3 warmups=1 ;;
+  4k) input=3072 output=256 context=4096 default_iterations=3 warmups=1 ;;
+  8k) input=7168 output=256 context=8192 default_iterations=3 warmups=1 ;;
+  16k) input=15360 output=256 context=16384 default_iterations=3 warmups=1 ;;
   30k) input=30720 output=256 context=31744 default_iterations=3 warmups=1 ;;
-  128k) input=128001 output=128 context=130048 default_iterations=2 warmups=1 ;;
+  32k) input=31744 output=256 context=32768 default_iterations=3 warmups=1 ;;
+  64k) input=64512 output=256 context=65536 default_iterations=2 warmups=1 ;;
+  128k) input=130048 output=256 context=131072 default_iterations=2 warmups=1 ;;
 esac
 iterations=${iterations:-$default_iterations}
 [[ $metric == latency ]] || { iterations=1; warmups=0; }

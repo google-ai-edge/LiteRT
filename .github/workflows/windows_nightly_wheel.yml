@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     env:
       # Clear ANDROID_NDK_HOME as windows-latest has NDK where jobs don't have permission for
       # androidndk rulesto create symlinks.
@@ -171,8 +171,7 @@ jobs:
           path: ~/.cache/bazel-windows
           key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
 
-  # Cross-compiles win_arm64 wheels on the x86_64 runner with MSVC. No Python
-  # 3.10: CPython has no Windows ARM64 build before 3.11.
+  # Cross-compiles win_arm64 wheels on the x86_64 runner with MSVC.
   build-nightly-arm64:
     name: "Build nightly Windows ARM64 wheel - Python ${{ matrix.python-version }}"
     runs-on: windows-x86-n2-16

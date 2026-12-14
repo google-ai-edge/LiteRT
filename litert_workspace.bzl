@@ -84,9 +84,9 @@ def litert_workspace():
     # XNNPACK
     tf_http_archive(
         name = "XNNPACK",
-        sha256 = "ff6846e02e5074bd777f08ab8423e75d0e0377ced1f7bf676cb3747d666188b2",
-        strip_prefix = "XNNPACK-01764f044c3926d58dd61b51cbb6597539b689e6",
-        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/01764f044c3926d58dd61b51cbb6597539b689e6.zip"),
+        sha256 = "0624bd9f4546f9cceb6aea8bb90079dcac0a00cad2610725a68847aa5d907cec",
+        strip_prefix = "XNNPACK-3d9b1d60035b59d6808abe82ca1ae5bfc05df5a0",
+        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/3d9b1d60035b59d6808abe82ca1ae5bfc05df5a0.zip"),
     )
 
     # KleidiAI (XNNPACK dependency)
@@ -108,9 +108,9 @@ def litert_workspace():
     # pthreadpool
     tf_http_archive(
         name = "pthreadpool",
-        sha256 = "9b9fb1179b71021c0c048504eab636424c58e9c8374404754ece6d7cd90f26d4",
-        strip_prefix = "pthreadpool-15a6644ba1c45f1acc16ac1e883efc3e56c6bed2",
-        urls = tf_mirror_urls("https://github.com/google/pthreadpool/archive/15a6644ba1c45f1acc16ac1e883efc3e56c6bed2.zip"),
+        sha256 = "6b6b7b72541624fc11b063dd549ed4cd55af63ca0af4945315a9097891280172",
+        strip_prefix = "pthreadpool-29d52fac2d329118e0223a9348c5ca761bceda5e",
+        urls = tf_mirror_urls("https://github.com/google/pthreadpool/archive/29d52fac2d329118e0223a9348c5ca761bceda5e.zip"),
     )
 
     # Slinky (XNNPACK dependency)

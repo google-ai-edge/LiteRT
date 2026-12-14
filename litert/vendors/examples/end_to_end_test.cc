@@ -370,10 +370,52 @@ void ExpectNpuCallRegionModelRuns(CompiledModel& cm,
   EXPECT_THAT(output, Pointwise(FloatEq(), MaxPool2x2Times(x, 0.5f)));
 }
 
-// main: npu_call(body: REDUCE_WINDOW -> MUL). The example plugin is given the
-// whole npu_call body, including its REDUCE_WINDOW, but it cannot compile
-// REDUCE_WINDOW: compilation fails after the model was partitioned. The
-// compiled model must fall back to the original model and run it on CPU.
+// main: standard composite ("unsupported.composite") whose decomposition has
+// 3 MULs. Example plugin's partition_v2 only selects "odml.rms_norm"
+// composites, so it declines "unsupported.composite", LiteRT inlines it,
+// partition_v2 runs a second time and selects the 3 MULs, and compile_v2
+// compiles the resulting entry.
+TEST(ExampleEndToEndTest, JitCompositeModelWithV2Plugin) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, CreateExampleEnvironment());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model,
+      Model::CreateFromFile(env,
+                            GetTestFilePath("unsupported_composite.tflite")));
+  LiteRtModelT& model_impl = *model.Get();
+  ASSERT_EQ(model_impl.NumSubgraphs(), 2);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+  options.SetHardwareAccelerators(HwAccelerators::kNpu | HwAccelerators::kCpu);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto cm, CompiledModelPeer::Create(env, model.Get(), options));
+
+  EXPECT_EQ(model_impl.NumSubgraphs(), 1);
+  ASSERT_THAT(model_impl.Subgraph(0).Ops(), SizeIs(1));
+  EXPECT_EQ(model_impl.Subgraph(0).Ops().front()->OpCode(),
+            kLiteRtOpCodeTflCustom);
+
+  constexpr size_t kNumElements = 128 * 128;
+  std::vector<float> arg0(kNumElements, 2.0f);
+  std::vector<float> arg1(kNumElements, 3.0f);
+  // Decomp computes: t0 = a0 * a1; t1 = a0 * t0; out = t0 * t1 = a0^3 * a1^2.
+  const std::vector<float> expected(kNumElements, 72.0f);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto input_buffers, cm.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto output_buffers, cm.CreateOutputBuffers());
+  ASSERT_THAT(input_buffers, SizeIs(2));
+  LITERT_ASSERT_OK(input_buffers[0].Write<float>(absl::MakeConstSpan(arg0)));
+  LITERT_ASSERT_OK(input_buffers[1].Write<float>(absl::MakeConstSpan(arg1)));
+  LITERT_ASSERT_OK(cm.Run(input_buffers, output_buffers));
+  std::vector<float> output(kNumElements);
+  LITERT_ASSERT_OK(output_buffers[0].Read(absl::MakeSpan(output)));
+  EXPECT_THAT(output, Pointwise(FloatEq(), expected));
+}
+
+// main: npu_call(body: REDUCE_WINDOW -> MUL). The example plugin implements
+// compiler_plugin_compile_v2, so it is given the npu_call body with its
+// REDUCE_WINDOW, but it cannot compile REDUCE_WINDOW: compilation fails after
+// the model was partitioned. The compiled model must fall back to the original
+// model and run it on CPU.
 TEST(ExampleEndToEndTest, JitFallsBackToOriginalModelWhenCompilationFails) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto env, CreateExampleEnvironment());
   LITERT_ASSERT_OK_AND_ASSIGN(
@@ -385,10 +427,10 @@ TEST(ExampleEndToEndTest, JitFallsBackToOriginalModelWhenCompilationFails) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto cm, CompiledModelPeer::Create(env, model.Get(), options));
 
-  // The example plugin does not yet implement compiler_plugin_compile_v2, so
-  // the region-aware partitioner rejects the npu_call containing REDUCE_WINDOW
-  // up front before mutating the model, and CompiledModel falls back to CPU.
-  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 0);
+  // The caller-visible model was partitioned before compilation failed (the
+  // npu_call became a dispatch op without byte code), so it only runs because
+  // the compiled model fell back to the original model.
+  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 1);
   ExpectNpuCallRegionModelRuns(cm, cm.DefaultSignatureKey());
 }
 
@@ -408,9 +450,7 @@ TEST(ExampleEndToEndTest,
 
   ASSERT_EQ(model_impl.Signatures().size(), 1);
   EXPECT_EQ(model_impl.Signatures().front()->Key(), signature_key);
-  // The example plugin does not yet implement compiler_plugin_compile_v2, so
-  // the npu_call containing REDUCE_WINDOW is rejected before mutation.
-  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 0);
+  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 1);
   ExpectNpuCallRegionModelRuns(cm, signature_key);
 }
 

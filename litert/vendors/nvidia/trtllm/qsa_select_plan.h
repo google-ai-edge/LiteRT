@@ -97,6 +97,22 @@ constexpr int32_t SelectListKeys(int32_t candidates) {
                                                    : kKeysPerThread;
 }
 
+// Streaming single-CTA selection (QsaSelectStreamKernel) for long rows up to
+// 65,536 blocks: 512 threads share 2,048 strided groups (4 per thread) and a
+// 2,048-entry survivor buffer, covering block_topk up to 1,024.
+inline constexpr int32_t kStreamThreads = 512;
+inline constexpr int32_t kStreamGroups = 2048;
+inline constexpr int32_t kStreamBuf = 2048;
+inline constexpr int32_t kStreamMaxBlocks = 65536;
+inline constexpr int32_t kStreamMaxTopk = 1024;
+
+// Whether rows of max_blocks blocks selecting block_topk places take the
+// single-CTA streaming selection kernel.
+constexpr bool SelectsByStream(int32_t max_blocks, int32_t block_topk) {
+  return max_blocks > 2 * kSelectChunk && max_blocks <= kStreamMaxBlocks &&
+         block_topk >= 1 && block_topk <= kStreamMaxTopk;
+}
+
 // The rows of a context of 2^20 tokens (2^18 blocks) with 512 places: 64
 // chunks of 4,096 blocks fill the second stage. Chunks of 2,048 blocks would
 // leave twice the candidates it holds.
@@ -104,6 +120,15 @@ static_assert(SelectChunkBlocks(1 << 18, 512) == 4096);
 static_assert(SelectCandidates(1 << 18, 512) ==
               kKeysPerThread * kSelectThreads);
 static_assert(SelectChunkBlocks(1 << 17, 512) == kSelectChunk);
+static_assert(kStreamGroups % kStreamThreads == 0);
+static_assert(kStreamMaxBlocks % (32 * kStreamThreads) == 0);
+static_assert(kStreamMaxTopk <= kStreamBuf && kStreamMaxTopk <= kStreamGroups);
+static_assert(!SelectsByStream(4096, 512));
+static_assert(SelectsByStream(4097, 512));
+static_assert(SelectsByStream(65536, 512));
+static_assert(SelectsByStream(65536, 1024));
+static_assert(!SelectsByStream(65536, 1025));
+static_assert(!SelectsByStream(65537, 512));
 
 }  // namespace litert::nvidia::qsa
 

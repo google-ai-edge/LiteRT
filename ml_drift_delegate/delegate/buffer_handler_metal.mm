@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -60,6 +61,9 @@ struct MetalMemoryInfo : public HwMemoryInfo {
   size_t packed_bytes;
   void* host_memory;
   LockState lock_state;
+  // True while locked directly against `[MTLBuffer contents]` on a coherent
+  // shared packed buffer without allocating a host shadow copy.
+  bool is_direct_shared_lock;
   // Managed through ARC. ARC retains the underlying Objective-C objects during assignment
   // to these strong members, ensuring they remain alive as long as this struct is alive.
   id<MTLDevice> metal_device;
@@ -79,22 +83,44 @@ void UpdateRawHandle(MetalMemoryInfo* memory_info) {
 }
 
 // Function to read data from a Metal buffer.
-void ReadDataFromBuffer(id<MTLBuffer> buffer, int buffer_offset, id<MTLCommandQueue> command_queue,
-                        void* data, int data_size) {
+absl::Status ReadDataFromBuffer(id<MTLBuffer> buffer, size_t buffer_offset,
+                                id<MTLCommandQueue> command_queue, void* data, size_t data_size) {
+  if (data_size == 0) {
+    return absl::OkStatus();
+  }
+  if (buffer == nil || data == nullptr) {
+    return absl::InvalidArgumentError("Metal buffer or destination pointer is null.");
+  }
+  const size_t buffer_len = static_cast<size_t>(buffer.length);
+  if (buffer_offset > buffer_len || data_size > buffer_len - buffer_offset) {
+    return absl::InvalidArgumentError("Read range exceeds Metal buffer length.");
+  }
   @autoreleasepool {
     // If the buffer is already in shared storage mode, copy the data directly to
     // the host memory without creating an empty command buffer.
     if (buffer.storageMode == MTLStorageModeShared) {
-      std::memcpy(data, reinterpret_cast<uint8_t*>([buffer contents]) + buffer_offset, data_size);
-      return;
+      const uint8_t* contents = static_cast<const uint8_t*>([buffer contents]);
+      if (contents == nullptr) {
+        return absl::InternalError("Shared Metal buffer has null contents pointer.");
+      }
+      std::memcpy(data, contents + buffer_offset, data_size);
+      return absl::OkStatus();
     }
-    id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+    if (command_queue == nil) {
+      return absl::InvalidArgumentError("Metal command queue is nil.");
+    }
     // Create a temporary buffer with shared storage mode to be accessible by the
     // CPU.
     id<MTLBuffer> temp_buffer =
         [command_queue.device newBufferWithLength:data_size options:MTLResourceStorageModeShared];
-
+    if (temp_buffer == nil || [temp_buffer contents] == nullptr) {
+      return absl::ResourceExhaustedError("Failed to allocate shared staging Metal buffer.");
+    }
+    id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
     id<MTLBlitCommandEncoder> blitCommandEncoder = [command_buffer blitCommandEncoder];
+    if (command_buffer == nil || blitCommandEncoder == nil) {
+      return absl::InternalError("Failed to create Metal command buffer or blit encoder.");
+    }
 
     // Enqueue a command to copy data from the source buffer to the temporary
     // buffer.
@@ -108,63 +134,104 @@ void ReadDataFromBuffer(id<MTLBuffer> buffer, int buffer_offset, id<MTLCommandQu
     // Commit the command buffer and wait for it to complete.
     [command_buffer commit];
     [command_buffer waitUntilCompleted];
+    if (command_buffer.status == MTLCommandBufferStatusError) {
+      const char* err_msg =
+          command_buffer.error && command_buffer.error.localizedDescription.UTF8String
+              ? command_buffer.error.localizedDescription.UTF8String
+              : "unknown error";
+      ABSL_LOG(ERROR) << "Metal blit read command buffer failed: " << err_msg;
+      return absl::InternalError("Metal blit read command buffer failed.");
+    }
 
     // Copy the data from the temporary buffer to the host memory (data pointer).
     // The .contents property is accessible here because temp_buffer uses
     // MTLResourceStorageModeShared.
     std::memcpy(data, [temp_buffer contents], data_size);
   }
+  return absl::OkStatus();
 }
 
-void WriteDataToBuffer(id<MTLBuffer> buffer, int buffer_offset, id<MTLCommandQueue> command_queue,
-                       const void* data, int data_size, bool wait_for_completion) {
+absl::Status WriteDataToBuffer(id<MTLBuffer> buffer, size_t buffer_offset,
+                               id<MTLCommandQueue> command_queue, const void* data,
+                               size_t data_size, bool wait_for_completion) {
+  if (data_size == 0) {
+    return absl::OkStatus();
+  }
+  if (buffer == nil || data == nullptr) {
+    return absl::InvalidArgumentError("Metal buffer or source pointer is null.");
+  }
+  const size_t buffer_len = static_cast<size_t>(buffer.length);
+  if (buffer_offset > buffer_len || data_size > buffer_len - buffer_offset) {
+    return absl::InvalidArgumentError("Write range exceeds Metal buffer length.");
+  }
   @autoreleasepool {
     // Check if CPU can access the memory directly.
     // Shared is always accessible. Managed (macOS) is also accessible.
     bool isAccessible = (buffer.storageMode == MTLStorageModeShared);
 
 #if TARGET_OS_OSX
-  if (buffer.storageMode == MTLStorageModeManaged) {
-    isAccessible = true;
-  }
-#endif
-
-  // Direct CPU Write
-  if (isAccessible) {
-    uint8_t* contents = (uint8_t*)[buffer contents];
-    std::memcpy(contents + buffer_offset, data, data_size);
-
-    // specific to macOS Managed buffers to inform GPU of changes
-#if TARGET_OS_OSX
     if (buffer.storageMode == MTLStorageModeManaged) {
-      [buffer didModifyRange:NSMakeRange(buffer_offset, data_size)];
+      isAccessible = true;
     }
 #endif
-    return;
+
+    // Direct CPU Write
+    if (isAccessible) {
+      uint8_t* contents = static_cast<uint8_t*>([buffer contents]);
+      if (contents == nullptr) {
+        return absl::InternalError("CPU-accessible Metal buffer has null contents pointer.");
+      }
+      std::memcpy(contents + buffer_offset, data, data_size);
+
+      // specific to macOS Managed buffers to inform GPU of changes
+#if TARGET_OS_OSX
+      if (buffer.storageMode == MTLStorageModeManaged) {
+        [buffer didModifyRange:NSMakeRange(buffer_offset, data_size)];
+      }
+#endif
+      return absl::OkStatus();
+    }
+
+    if (command_queue == nil) {
+      return absl::InvalidArgumentError("Metal command queue is nil.");
+    }
+    // Fallback to using a temporary buffer if the buffer is not accessible.
+    id<MTLBuffer> temp_buffer =
+        [[command_queue device] newBufferWithBytes:data
+                                            length:data_size
+                                           options:MTLResourceStorageModeShared];
+    if (temp_buffer == nil) {
+      return absl::ResourceExhaustedError("Failed to allocate shared staging Metal buffer.");
+    }
+
+    id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+    id<MTLBlitCommandEncoder> blitCommandEncoder = [command_buffer blitCommandEncoder];
+    if (command_buffer == nil || blitCommandEncoder == nil) {
+      return absl::InternalError("Failed to create Metal command buffer or blit encoder.");
+    }
+
+    [blitCommandEncoder copyFromBuffer:temp_buffer
+                          sourceOffset:0
+                              toBuffer:buffer
+                     destinationOffset:buffer_offset
+                                  size:data_size];
+
+    [blitCommandEncoder endEncoding];
+    [command_buffer commit];
+
+    if (wait_for_completion) {
+      [command_buffer waitUntilCompleted];
+      if (command_buffer.status == MTLCommandBufferStatusError) {
+        const char* err_msg =
+            command_buffer.error && command_buffer.error.localizedDescription.UTF8String
+                ? command_buffer.error.localizedDescription.UTF8String
+                : "unknown error";
+        ABSL_LOG(ERROR) << "Metal blit write command buffer failed: " << err_msg;
+        return absl::InternalError("Metal blit write command buffer failed.");
+      }
+    }
   }
-
-  // Fallback to using a temporary buffer if the buffer is not accessible.
-  id<MTLBuffer> temp_buffer =
-      [[command_queue device] newBufferWithBytes:data
-                                          length:data_size
-                                         options:MTLResourceStorageModeShared];
-
-  id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
-  id<MTLBlitCommandEncoder> blitCommandEncoder = [command_buffer blitCommandEncoder];
-
-  [blitCommandEncoder copyFromBuffer:temp_buffer
-                        sourceOffset:0
-                            toBuffer:buffer
-                   destinationOffset:buffer_offset
-                                size:data_size];
-
-  [blitCommandEncoder endEncoding];
-  [command_buffer commit];
-
-  if (wait_for_completion) {
-    [command_buffer waitUntilCompleted];
-  }
-  }
+  return absl::OkStatus();
 }
 
 // Downloads the GPU tensor contents into `memory_info->host_memory`.
@@ -172,22 +239,44 @@ absl::Status DownloadToHostMemory(MetalMemoryInfo& memory_info) {
   ::ml_drift::metal::MetalSpatialTensor& gpu_tensor = memory_info.metal_tensor;
   id<MTLBuffer> buffer = gpu_tensor.GetBufferHandle();
   if (memory_info.buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
-    ReadDataFromBuffer(buffer, 0, memory_info.command_queue, memory_info.host_memory,
-                       memory_info.packed_bytes);
-    return absl::OkStatus();
+    if (buffer == nil || static_cast<size_t>(buffer.length) < memory_info.packed_bytes) {
+      return absl::InvalidArgumentError(
+          "Metal buffer is missing or smaller than packed tensor size.");
+    }
+    return ReadDataFromBuffer(buffer, 0, memory_info.command_queue, memory_info.host_memory,
+                              memory_info.packed_bytes);
   }
 
   // TODO: b/413431454 - Use Tensor Converter for better performance.
-  ::ml_drift::TensorDescriptor descriptor_with_data = gpu_tensor.GetDescriptor();
   const ::ml_drift::TensorStorageType storage_type = gpu_tensor.GetStorageType();
   const bool is_buffer_storage = storage_type == ::ml_drift::TensorStorageType::kBuffer ||
                                  storage_type == ::ml_drift::TensorStorageType::kImageBuffer;
+  if (is_buffer_storage && buffer != nil && buffer.storageMode == MTLStorageModeShared) {
+    if (!::litert::ml_drift::ConvertDataFromBuffer(
+            gpu_tensor.GetBufferPointer(), static_cast<size_t>(buffer.length),
+            gpu_tensor.GetDescriptor(), memory_info.host_memory, memory_info.packed_bytes,
+            memory_info.tensor_type.element_type)) {
+      return absl::InvalidArgumentError(
+          "Failed to convert directly from shared Metal buffer (buffer may be undersized or "
+          "descriptor incompatible).");
+    }
+    return absl::OkStatus();
+  }
+  ::ml_drift::TensorDescriptor descriptor_with_data = gpu_tensor.GetDescriptor();
   if (is_buffer_storage && buffer != nil) {
+    if (static_cast<size_t>(buffer.length) < gpu_tensor.GetMemorySizeInBytes()) {
+      return absl::InvalidArgumentError(
+          "Metal buffer is smaller than tensor descriptor memory size.");
+    }
     // ReadDataFromBuffer() copies shared buffers directly and blits private
     // buffers through a shared staging buffer. ToDescriptor() reads
     // `[buffer contents]`, which is nil for private buffers.
     std::vector<uint8_t> data(gpu_tensor.GetMemorySizeInBytes());
-    ReadDataFromBuffer(buffer, 0, memory_info.command_queue, data.data(), data.size());
+    if (absl::Status status =
+            ReadDataFromBuffer(buffer, 0, memory_info.command_queue, data.data(), data.size());
+        !status.ok()) {
+      return status;
+    }
     descriptor_with_data.SetData(std::move(data));
   } else {
     if (absl::Status status = gpu_tensor.ToDescriptor(&descriptor_with_data,
@@ -236,6 +325,7 @@ LiteRtStatus LiteRtCreateMetalMemory(LiteRtGpuDeviceId device_id, LiteRtGpuQueue
                                                           .packed_bytes = packed_bytes,
                                                           .host_memory = nullptr,
                                                           .lock_state = LockState::kUnlocked,
+                                                          .is_direct_shared_lock = false,
                                                           .metal_device = metal_device,
                                                           .command_queue = command_queue});
     absl_status =
@@ -281,6 +371,7 @@ LiteRtStatus LiteRtImportMetalMemory(LiteRtGpuDeviceId device_id, LiteRtGpuQueue
                                                           .packed_bytes = packed_bytes,
                                                           .host_memory = nullptr,
                                                           .lock_state = LockState::kUnlocked,
+                                                          .is_direct_shared_lock = false,
                                                           .metal_device = metal_device,
                                                           .command_queue = command_queue});
 
@@ -354,8 +445,15 @@ LiteRtStatus LiteRtUnlockMetalMemory(HwMemoryInfoPtr hw_memory_info) {
         litert_aligned_free(memory_info->host_memory);
         memory_info->host_memory = nullptr;
       }
+      memory_info->is_direct_shared_lock = false;
       memory_info->lock_state = LockState::kUnlocked;
     };
+
+    // Direct zero-copy locks on shared packed buffers access the coherent
+    // MTLStorageModeShared buffer directly; no staging copy is needed on unlock.
+    if (memory_info->is_direct_shared_lock) {
+      return kLiteRtStatusOk;
+    }
 
     // Don't upload data if read only.
     if (memory_info->lock_state == LockState::kReadLocked) {
@@ -369,27 +467,39 @@ LiteRtStatus LiteRtUnlockMetalMemory(HwMemoryInfoPtr hw_memory_info) {
 
     absl::Status absl_status = absl::OkStatus();
     if (memory_info->buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
-      WriteDataToBuffer(gpu_tensor.GetBufferHandle(), 0, command_queue, memory_info->host_memory,
-                        memory_info->packed_bytes, false);
+      id<MTLBuffer> buffer = gpu_tensor.GetBufferHandle();
+      if (buffer == nil || static_cast<size_t>(buffer.length) < memory_info->packed_bytes) {
+        absl_status = absl::InvalidArgumentError(
+            "Metal buffer is missing or smaller than packed tensor size.");
+      } else {
+        absl_status = WriteDataToBuffer(buffer, 0, command_queue, memory_info->host_memory,
+                                        memory_info->packed_bytes, false);
+      }
     } else {
-      // TODO: b/413431454 - Use Tensor Converter for better performance.
-      ::ml_drift::TensorDescriptor desc_with_data = gpu_tensor.GetDescriptor();
-      ::litert::ml_drift::ConvertDataToDescriptor(memory_info->host_memory, desc_with_data,
-                                                  memory_info->tensor_type.element_type);
       id<MTLBuffer> buffer = gpu_tensor.GetBufferHandle();
       const ::ml_drift::TensorStorageType storage_type = gpu_tensor.GetStorageType();
       const bool is_buffer_storage = storage_type == ::ml_drift::TensorStorageType::kBuffer ||
                                      storage_type == ::ml_drift::TensorStorageType::kImageBuffer;
       if (is_buffer_storage && buffer != nil && buffer.storageMode == MTLStorageModeShared) {
-        // The buffer is CPU-visible (e.g. unified memory on Apple silicon), so
-        // write the converted data in place. UploadDescriptorData() creates a new
-        // command queue and a temporary buffer, then blits and waits for the GPU
-        // on every unlock, which adds a GPU round trip to each input write (e.g.
-        // per LLM decode step).
-        const auto data = desc_with_data.GetData();
-        std::memcpy(gpu_tensor.GetBufferPointer(), data.data(),
-                    std::min<size_t>(data.size(), gpu_tensor.GetMemorySizeInBytes()));
+        // Convert directly into the coherent shared buffer without allocating an
+        // intermediate descriptor copy.
+        if (!::litert::ml_drift::ConvertDataToBuffer(
+                memory_info->host_memory, memory_info->packed_bytes, gpu_tensor.GetDescriptor(),
+                memory_info->tensor_type.element_type, gpu_tensor.GetBufferPointer(),
+                static_cast<size_t>(buffer.length))) {
+          absl_status = absl::InvalidArgumentError(
+              "Failed to convert directly to shared Metal buffer (buffer may be undersized or "
+              "descriptor incompatible).");
+        }
+      } else if (is_buffer_storage && (buffer == nil || static_cast<size_t>(buffer.length) <
+                                                            gpu_tensor.GetMemorySizeInBytes())) {
+        absl_status = absl::InvalidArgumentError(
+            "Metal buffer is missing or smaller than tensor descriptor memory size.");
       } else {
+        // TODO: b/413431454 - Use Tensor Converter for better performance.
+        ::ml_drift::TensorDescriptor desc_with_data = gpu_tensor.GetDescriptor();
+        ::litert::ml_drift::ConvertDataToDescriptor(memory_info->host_memory, desc_with_data,
+                                                    memory_info->tensor_type.element_type);
         // Reuse the buffer's command queue instead of creating a new one per upload.
         absl_status = gpu_tensor.UploadDescriptorData(desc_with_data, command_queue,
                                                       /*wait_for_completion=*/true);
@@ -414,6 +524,50 @@ LiteRtStatus LiteRtLockMetalMemory(HwMemoryInfoPtr hw_memory_info, LiteRtTensorB
 
     LockState new_lock_state = litert::internal::ToLockState(mode);
 
+    // Zero-copy fast path for CPU-visible packed MTLStorageModeShared buffers
+    // (coherent on both Apple Silicon and discrete-GPU Macs): host layout
+    // matches GPU layout 1:1, so expose the MTLBuffer contents pointer directly
+    // instead of allocating a shadow copy and memcpy'ing.
+    // Note: Under this path, a read lock aliases live GPU memory rather than
+    // capturing an isolated snapshot; host writes made under a read lock reach
+    // the GPU directly, and callers must synchronize in-flight GPU work before
+    // reading.
+    if (memory_info->buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked &&
+        memory_info->host_memory == nullptr) {
+      id<MTLBuffer> buffer = memory_info->metal_tensor.GetBufferHandle();
+      void* direct_ptr = (buffer != nil && buffer.storageMode == MTLStorageModeShared)
+                             ? memory_info->metal_tensor.GetBufferPointer()
+                             : nullptr;
+      if (direct_ptr != nullptr && memory_info->packed_bytes > 0 &&
+          static_cast<size_t>(buffer.length) >= memory_info->packed_bytes &&
+          (reinterpret_cast<uintptr_t>(direct_ptr) % LITERT_HOST_MEMORY_BUFFER_ALIGNMENT) == 0) {
+        memory_info->is_direct_shared_lock = true;
+        memory_info->lock_state = new_lock_state;
+        *host_memory_ptr = direct_ptr;
+        return kLiteRtStatusOk;
+      }
+    }
+
+    // Fail fast before allocating a potentially large shadow buffer when the
+    // backing MTLBuffer is missing or smaller than the required size.
+    {
+      const ::ml_drift::metal::MetalSpatialTensor& gpu_tensor = memory_info->metal_tensor;
+      id<MTLBuffer> buffer = gpu_tensor.GetBufferHandle();
+      if (memory_info->buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
+        if (buffer == nil || static_cast<size_t>(buffer.length) < memory_info->packed_bytes) {
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+      } else {
+        const ::ml_drift::TensorStorageType storage_type = gpu_tensor.GetStorageType();
+        const bool is_buffer_storage = storage_type == ::ml_drift::TensorStorageType::kBuffer ||
+                                       storage_type == ::ml_drift::TensorStorageType::kImageBuffer;
+        if (is_buffer_storage && (buffer == nil || static_cast<size_t>(buffer.length) <
+                                                       gpu_tensor.GetMemorySizeInBytes())) {
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+      }
+    }
+
     const bool allocated_new_shadow = memory_info->host_memory == nullptr;
     if (allocated_new_shadow) {
       if (memory_info->packed_bytes == 0) {
@@ -428,7 +582,12 @@ LiteRtStatus LiteRtLockMetalMemory(HwMemoryInfoPtr hw_memory_info, LiteRtTensorB
         return kLiteRtStatusErrorRuntimeFailure;
       }
     }
-    *host_memory_ptr = memory_info->host_memory;
+    auto cleanup_new_shadow = absl::MakeCleanup([&]() {
+      if (allocated_new_shadow && memory_info->host_memory != nullptr) {
+        litert_aligned_free(memory_info->host_memory);
+        memory_info->host_memory = nullptr;
+      }
+    });
 
     // Skip the download for a write-only lock only if the host shadow already
     // holds the buffer contents. LiteRtUnlockMetalMemory() frees the shadow, so a
@@ -437,13 +596,17 @@ LiteRtStatus LiteRtLockMetalMemory(HwMemoryInfoPtr hw_memory_info, LiteRtTensorB
     // FillAttentionMask() after InitializeAttentionMask()) would otherwise
     // overwrite the rest of the GPU buffer with garbage.
     if (new_lock_state == LockState::kWriteLocked && !allocated_new_shadow) {
+      std::move(cleanup_new_shadow).Cancel();
       memory_info->lock_state = new_lock_state;
+      *host_memory_ptr = memory_info->host_memory;
       return kLiteRtStatusOk;
     }
 
     LITERT_RETURN_IF_ERROR(DownloadToHostMemory(*memory_info));
 
+    std::move(cleanup_new_shadow).Cancel();
     memory_info->lock_state = new_lock_state;
+    *host_memory_ptr = memory_info->host_memory;
   }
   return kLiteRtStatusOk;
 }

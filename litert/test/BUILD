@@ -337,6 +337,7 @@ cc_library(
         "//litert/cc/internal:litert_detail",
         "//litert/cc/internal:litert_numerics",
         "//litert/cc/internal:litert_rng",
+        "//litert/core/model:ops_reference_numeric_utils",
         "//tensor:datatypes",
         "//tensor/internal:fp16",
         "//tflite/types:half",

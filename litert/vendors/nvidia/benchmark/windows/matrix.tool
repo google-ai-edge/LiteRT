@@ -5,6 +5,7 @@ bench.tool run (and, with --llama, each llama.cpp counterpart one llama/bench.to
 
 usage: matrix.tool OUT_DIR [MODEL...]          (default models: e2b e4b 12b 26b)
   BENCH_GROUPS="context mtp init verify" selects the groups (environment)
+  BENCH_WORKLOADS="4k 64k" keeps only these of a model's workloads (environment)
   --llama        also run the llama.cpp counterparts (llama/matrix.tool) into OUT_DIR_llama
   --cooldown C   each run starts with the GPU at most C degrees
 OUT_DIR under the state root's measured/ directory is what report/tables.tool reads.
@@ -58,6 +59,7 @@ def main():
   workloads = common.registry('workloads.json')
   models = args.models or ['e2b', 'e4b', '12b', '26b']
   groups = os.environ.get('BENCH_GROUPS', 'context mtp init verify').split()
+  only = os.environ.get('BENCH_WORKLOADS', '').split()
   out = pathlib.Path(args.out)
   out.mkdir(parents=True, exist_ok=True)
   snapshot = common.check(config)
@@ -76,14 +78,20 @@ def main():
       failed.append(' '.join(extra))
 
   def long_context(spec, workload):
-    """A long-context run's real text, context expansion and host-placed experts."""
+    """A long-context run's real text, context expansion and host-placed experts. The device
+    reserve that decides how many layers of experts stay on the GPU is models.json's, unless the
+    machine's config.json names its own ("long_context_args": {"128k": [...]}): what the device
+    holds beside the context depends on its memory."""
     prompt = prompts / (workloads['text']['prompts'].get(workload, 'prompt_' + workload) + '.txt')
+    extra = config.get('long_context_args', {}).get(workload) or spec.get('long_context_args', {}).get(workload, [])
     # --cli-arg=VALUE: argparse reads a separate value that starts with -- as another option.
-    return ['--prompt-file', str(prompt), '--cli-arg=--allow_context_length_expansion=true',
-            *spec.get('long_context_args', {}).get(workload, [])]
+    return ['--prompt-file', str(prompt), '--cli-arg=--allow_context_length_expansion=true', *extra]
 
   for model in models:
     spec = registry[model]
+    if only:  # BENCH_WORKLOADS: these of the model's workloads only
+      spec = dict(spec, workloads=[w for w in spec['workloads'] if w in only],
+                  long_context=[w for w in spec['long_context'] if w in only])
     path = common.model_file(config, model)
     prefetch(path)
     for group in groups:

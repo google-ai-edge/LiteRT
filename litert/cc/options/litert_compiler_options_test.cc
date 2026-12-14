@@ -31,6 +31,19 @@
 namespace litert {
 namespace {
 
+std::string ToToml(const CompilerOptions& options) {
+  const char* identifier = nullptr;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  EXPECT_EQ(LrtGetOpaqueCompilerOptionsData(options.Get(), &identifier,
+                                            &payload, &payload_deleter),
+            kLiteRtStatusOk);
+  if (!payload) return "";
+  std::string toml_str(static_cast<const char*>(payload));
+  if (payload_deleter) payload_deleter(payload);
+  return toml_str;
+}
+
 TEST(CompilerOptionsTest, CreateSetAndGetDummyOptionWorks) {
   LITERT_ASSERT_OK_AND_ASSIGN(::litert::CompilerOptions options,
                               ::litert::CompilerOptions::Create());
@@ -81,6 +94,26 @@ TEST(CompilerOptionsTest, SetAndGetPartitionStrategyReturnsSetValue) {
                    .HasValue());
 }
 
+TEST(CompilerOptionsTest, SetAndGetRejectPartialCompilation) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, CompilerOptions::Create());
+  auto unset = options.GetRejectPartialCompilation();
+  ASSERT_FALSE(unset.HasValue());
+  EXPECT_EQ(unset.Error().Status(), kLiteRtStatusErrorNotFound);
+  EXPECT_EQ(ToToml(options), "");
+
+  LITERT_EXPECT_OK(options.SetRejectPartialCompilation(true));
+  LITERT_ASSERT_OK_AND_ASSIGN(bool enabled,
+                              options.GetRejectPartialCompilation());
+  EXPECT_TRUE(enabled);
+  EXPECT_EQ(ToToml(options), "reject_partial_compilation = true\n");
+
+  LITERT_EXPECT_OK(options.SetRejectPartialCompilation(false));
+  LITERT_ASSERT_OK_AND_ASSIGN(bool disabled,
+                              options.GetRejectPartialCompilation());
+  EXPECT_FALSE(disabled);
+  EXPECT_EQ(ToToml(options), "reject_partial_compilation = false\n");
+}
+
 TEST(CompilerOptionsTest, AddShapeSpecializationSerializesToToml) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto options, CompilerOptions::Create());
 
@@ -95,16 +128,7 @@ TEST(CompilerOptionsTest, AddShapeSpecializationSerializesToToml) {
   EXPECT_FALSE(
       options.AddShapeSpecialization("decode", "d", {{"tokens", {1, -1}}}));
 
-  const char* identifier;
-  void* payload = nullptr;
-  void (*payload_deleter)(void*) = nullptr;
-  ASSERT_EQ(LrtGetOpaqueCompilerOptionsData(options.Get(), &identifier,
-                                            &payload, &payload_deleter),
-            kLiteRtStatusOk);
-  const std::string toml_str = static_cast<const char*>(payload);
-  payload_deleter(payload);
-
-  EXPECT_EQ(toml_str,
+  EXPECT_EQ(ToToml(options),
             "shape_specializations = [\"decode@decode_128@tokens@1:128\", "
             "\"decode@decode_128@positions@1:128\", "
             "\"decode@decode_512@tokens@1:512\"]\n");
@@ -127,16 +151,7 @@ TEST(CompilerOptionsTest, AddInputShapesSerializeToToml) {
   LITERT_EXPECT_OK(options.AddSignatureInputShape("decode", "tokens",
                                                   absl::MakeConstSpan(tokens)));
 
-  const char* identifier;
-  void* payload = nullptr;
-  void (*payload_deleter)(void*) = nullptr;
-  ASSERT_EQ(LrtGetOpaqueCompilerOptionsData(options.Get(), &identifier,
-                                            &payload, &payload_deleter),
-            kLiteRtStatusOk);
-  const std::string toml_str = static_cast<const char*>(payload);
-  payload_deleter(payload);
-
-  EXPECT_EQ(toml_str,
+  EXPECT_EQ(ToToml(options),
             "positional_input_shapes = [\"@1:224:224:3\", "
             "\"serving_default@1:-1\"]\n"
             "tensor_input_shapes = [\"@arg0@1:224:224:3\", "

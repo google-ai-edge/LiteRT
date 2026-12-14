@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
-
 # copybara:uncomment load("@rules_python//python:py_binary.bzl", "py_binary")
 # copybara:uncomment load("@rules_python//python:py_library.bzl", "py_library")
 # copybara:uncomment load("@rules_python//python:py_test.bzl", "py_test")
-load("//litert/build_common:litert_build_defs.bzl", "commandline_flag_copts", "gtest_main_no_heapcheck_deps", "litert_bin")
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//litert/build_common:litert_build_defs.bzl", "commandline_flag_copts", "gtest_main_no_heapcheck_deps", "litert_bin", "symbol_opts")
 load("//litert/build_common:special_rule.bzl", "litert_gpu_accelerator_deps", "litert_gpu_accelerator_prebuilts")
 load("//litert/integration_test:litert_device.bzl", "litert_device_exec", "litert_device_test")
 load("//litert/integration_test:litert_device_common.bzl", "dispatch_device_rlocation", "plugin_device_rlocation")
@@ -41,6 +41,14 @@ exports_files([
     "gpu_numerics_check.cc",
     "vision_eval_main.cc",
 ])
+
+selects.config_setting_group(
+    name = "windows_or_build_for_3p",
+    match_any = [
+        "//litert:windows",
+        "//litert:build_for_3p",
+    ],
+)
 
 # copybara:uncomment_begin(google-only)
 # py_binary(
@@ -76,6 +84,7 @@ exports_files([
 # py_test(
 #     name = "externalize_tflite_flatbuffer_test",
 #     srcs = ["externalize_tflite_flatbuffer_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":externalize_tflite_flatbuffer_lib",
 #         "@absl_py//absl/testing:absltest",
@@ -88,11 +97,13 @@ exports_files([
 # py_library(
 #     name = "externalize_litertlm_sections_lib",
 #     srcs = ["externalize_litertlm_sections.py"],
+#     # copybara:uncomment type_checking = False,
 # )
 #
 # py_test(
 #     name = "externalize_litertlm_sections_test",
 #     srcs = ["externalize_litertlm_sections_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":externalize_litertlm_sections_lib",
 #     ],
@@ -120,6 +131,7 @@ cc_library(
         "//litert/cc:litert_model",
         "//litert/cc:litert_options",
         "//litert/compiler/plugin:compiler_plugin",
+        "//litert/core/model",
         "//litert/core/model:model_serialize",
         "//litert/core/util:flatbuffer_tools",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -175,30 +187,43 @@ litert_bin(
     name = "apply_plugin_main",
     srcs = ["apply_plugin_main.cc"],
     data = select({
-        "//litert:windows": [],
+        ":windows_or_build_for_3p": [],
         "//conditions:default": [
             # copybara:uncomment_begin(google-only)
             # "//platforms/darwinn/compiler/external:litert_plugin_compiler",
             # copybara:uncomment_end
+        ],
+    }) + select({
+        "//litert:windows": [],
+        "//conditions:default": [
+            "@neuro_pilot//:v7_libneuron_adapter_so",
+            "@neuro_pilot//:v8_libneuron_adapter_so",
+            "@neuro_pilot//:v9_libneuron_adapter_so",
+            "//litert/vendors/examples:example_plugin_so_data",
             "//litert/vendors/google_tensor/compiler:google_tensor_compiler_plugin_so",
             "//litert/vendors/mediatek/compiler:compiler_plugin_so",
-            "//litert/vendors/examples:example_plugin_so_data",
             "//litert/vendors/qualcomm/compiler:qnn_compiler_plugin_so",
-            "//litert/vendors/samsung/compiler:compiler_plugin_so",
             "@qairt//:libQnnHtp.so",
             "@qairt//:libQnnIr.so",
             "@qairt//:libQnnSaver.so",
             "@qairt//:libQnnSystem.so",
-            "@neuro_pilot//:v9_libneuron_adapter_so",
-            "@neuro_pilot//:v8_libneuron_adapter_so",
-            "@neuro_pilot//:v7_libneuron_adapter_so",
-            "@exynos_ai_litecore//:lib/x86_64-linux/libgraph_wrapper.so",
-            "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen.so",
-            "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen_api.so",
+            # copybara:uncomment_begin(google-only)
+            # # Temporarily excluded from OSS while the external Exynos AI
+            # # LiteCore download URL returns HTTP 403 Forbidden (b/595988330).
+            # "@exynos_ai_litecore//:lib/x86_64-linux/libgraph_wrapper.so",
+            # "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen.so",
+            # "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen_api.so",
+            # "//litert/vendors/samsung/compiler:compiler_plugin_so",
+            # copybara:uncomment_end
         ],
     }) + select({
         "//litert:linux_x86_64": [
             "//litert/vendors/intel_openvino/compiler:intel_openvino_compiler_plugin_so",
+            # copybara:uncomment_begin(google-only)
+            # # Host libraries that libQnnLpai.so dlopen()s by name to prepare an LPAI graph
+            # # (libQnnLpaiPrepare_v<N>.so, libQnnLpaiSim_v<N>.so).
+            # "@qairt//:qnn_lpai_x86_64_host_libs",
+            # copybara:uncomment_end
         ],
         "//conditions:default": [],
     }),
@@ -311,10 +336,14 @@ litert_bin(
 litert_bin(
     name = "apply_plugin_main_for_google_tensor",
     srcs = ["apply_plugin_main.cc"],
-    data = [
-        # copybara:uncomment_begin(google-only)
-        # "//platforms/darwinn/compiler/external:litert_plugin_compiler",
-        # copybara:uncomment_end
+    data = select({
+        "//litert:build_for_3p": [],
+        "//conditions:default": [
+            # copybara:uncomment_begin(google-only)
+            # "//platforms/darwinn/compiler/external:litert_plugin_compiler",
+            # copybara:uncomment_end
+        ],
+    }) + [
         "//litert/vendors/google_tensor/compiler:google_tensor_compiler_plugin_so",
     ],
     # copybara:uncomment malloc = "//base:system_malloc",
@@ -734,6 +763,7 @@ litert_bin(
         "-DGOOGLE_COMMANDLINEFLAGS_FULL_API=1",
     ],
     data = litert_gpu_accelerator_prebuilts(),
+    linkopts = symbol_opts(),
     ungrte = True,
     deps = RUN_MODEL_DEPS + litert_gpu_accelerator_deps(),
 )
@@ -824,6 +854,7 @@ cc_binary(
     name = "npu_numerics_check",
     srcs = ["npu_numerics_check.cc"],
     copts = commandline_flag_copts(),
+    linkopts = symbol_opts(),
     deps = NUMERICS_CHECK_DEPS + [
         ":tensor_utils",
         "//litert/cc:litert_common",
@@ -838,6 +869,7 @@ cc_binary(
         "@com_google_absl//absl/flags:config",
         "@com_google_absl//absl/strings",
     ] + select({
+        "//litert:android_build_for_3p": [],
         "//litert:android": [
             # copybara:uncomment_begin(google-only)
             # "//litert/runtime/accelerators/gpu:ml_drift_cl_accelerator",  # buildcleaner: keep
@@ -854,6 +886,7 @@ litert_bin(
         "-DGOOGLE_COMMANDLINEFLAGS_FULL_API=1",
     ],
     data = litert_gpu_accelerator_prebuilts(),
+    linkopts = symbol_opts(),
     ungrte = True,
     deps = NUMERICS_CHECK_DEPS + [
         ":gpu_numerics_threshold",
@@ -950,6 +983,7 @@ cc_binary(
 cc_binary(
     name = "analyze_model_main",
     srcs = ["analyze_model_main.cc"],
+    linkopts = symbol_opts(),
     visibility = [
         "//litert:litert_internal_users",
         "//platforms/darwinn/tests/sdk_3p/litert_tools:__pkg__",
@@ -1090,6 +1124,7 @@ litert_device_test(
 cc_binary(
     name = "extract_bytecode",
     srcs = ["extract_bytecode.cc"],
+    visibility = ["//litert:litert_public"],
     deps = [
         ":tool_display",
         "//litert/c:litert_common",

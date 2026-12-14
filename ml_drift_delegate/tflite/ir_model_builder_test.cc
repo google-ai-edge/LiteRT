@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
 #include <utility>
 #include <variant>
@@ -876,6 +877,85 @@ TEST_F(IrModelBuilderTest, ConfiguresSharedBlockwiseV2CenteredInt2FC) {
   }
 }
 
+TEST_F(IrModelBuilderTest, ConfiguresSharedBlockwiseV2EmbeddingLookup) {
+  constexpr int kWeightsIndex = 1;
+  constexpr int kGlobalId = 42;
+  constexpr int kVocabSize = 5;
+  constexpr int kEmbeddingDim = 8;
+  constexpr int kBlockCols = 4;
+  constexpr int kNumBlocks = kEmbeddingDim / kBlockCols;
+
+  std::vector<uint8_t> scale_bytes =
+      FloatsToBytes(std::vector<float>(kVocabSize * kNumBlocks, 0.5f));
+  std::vector<uint8_t> zp_bytes =
+      FloatsToBytes(std::vector<float>(kVocabSize * kNumBlocks, -0.5f));
+  // int2 packs four elements per byte: 5 * 8 = 40 elements -> 10 bytes.
+  weights_data_.assign(kVocabSize * kEmbeddingDim / 4, 0x4E);
+
+  model_ = std::make_unique<SingleOpInterpreterBuilder>(
+      kTfLiteBuiltinEmbeddingLookup, /*version=*/6);
+  model_->AddInput(kTfLiteInt32, {3});                                // id 0
+  model_->AddConstInput(kTfLiteInt2, {kVocabSize, kEmbeddingDim},
+                        weights_data_);                               // id 1
+  model_->AddConstInput(kTfLiteFloat32, {kVocabSize, kNumBlocks},
+                        scale_bytes);                                 // id 2
+  model_->AddConstInput(kTfLiteFloat32, {kVocabSize, kNumBlocks},
+                        zp_bytes);                                    // id 3
+  model_->AddOutput(kTfLiteFloat32, {3, kEmbeddingDim});              // id 4
+
+  interpreter_ = model_->Build({0, 1});
+  ASSERT_NE(interpreter_, nullptr);
+
+  TfLiteTensor* weights = interpreter_->tensor(kWeightsIndex);
+  TfLiteQuantizationFree(&weights->quantization);
+  auto* bw_params = static_cast<TfLiteBlockwiseQuantizationV2*>(
+      std::calloc(1, sizeof(TfLiteBlockwiseQuantizationV2)));
+  bw_params->scale = 2;
+  bw_params->zero_point = 3;
+  bw_params->block_shape = TfLiteIntArrayCreate(2);
+  bw_params->block_shape->data[0] = 1;
+  bw_params->block_shape->data[1] = kBlockCols;
+  weights->quantization.type = kTfLiteBlockwiseQuantizationV2;
+  weights->quantization.params = bw_params;
+
+  test_data_.internal_buffer_map[kWeightsIndex] = kGlobalId;
+
+  ASSERT_EQ(interpreter_->ModifyGraphWithDelegate(&delegate_), kTfLiteOk);
+  EXPECT_TRUE(test_data_.status.ok());
+  ASSERT_EQ(test_data_.shared_tensors.size(), 1);
+
+  const ::ml_drift::ir::IrOp* el_op = nullptr;
+  for (const auto& op : test_data_.ir_model.ops()) {
+    if (op->name == ToString(::ml_drift::OperationType::kEmbeddingLookup)) {
+      el_op = op.get();
+    }
+  }
+  ASSERT_NE(el_op, nullptr);
+
+  const auto& attr =
+      std::any_cast<const ::ml_drift::EmbeddingLookupAttributes&>(el_op->attr);
+  EXPECT_EQ(attr.weights_type,
+            ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt2);
+  EXPECT_EQ(attr.original_weights_shape,
+            ::ml_drift::OHWI(kVocabSize, 1, 1, kEmbeddingDim));
+  EXPECT_EQ(attr.scale_zp_shape,
+            ::ml_drift::OHWI(kVocabSize, 1, 1, kNumBlocks));
+  EXPECT_TRUE(
+      (std::holds_alternative<
+          ::ml_drift::Tensor<::ml_drift::OHWI, ::ml_drift::DataType::kUint8>>(
+          attr.weights)));
+
+  bool found_shared_weights = false;
+  for (const auto& tensor : test_data_.ir_model.tensors()) {
+    if (tensor->buffer_source.is_shared) {
+      found_shared_weights = true;
+      EXPECT_FALSE(test_data_.shared_tensors.at(tensor->id).dequant_forced);
+      EXPECT_TRUE(tensor->consumers.contains(el_op->id));
+    }
+  }
+  EXPECT_TRUE(found_shared_weights);
+}
+
 TEST_F(IrModelBuilderTest,
        FallsBackToHostDequantForSharedBlockwiseV2UnevenBlocks) {
   constexpr int kWeightsIndex = 1;
@@ -1078,6 +1158,310 @@ TEST_F(IrModelBuilderTest, ForcesDequantForSharedQuantizedConstReduceInput) {
   EXPECT_EQ(
       test_data_.ir_model.tensor(reduce_op->outputs[0])->desc.GetDataType(),
       ::ml_drift::DataType::kFloat32);
+}
+
+TEST(IrModelBuilderFp16QuantizedTest,
+     KeepsFp16ForInternalAffineQuantizedActivationBetweenFp16Boundaries) {
+  // Build a 3-op subgraph: QUANTIZE(fp16 -> int8) -> RESHAPE(int8 -> int8)
+  // -> DEQUANTIZE(int8 -> fp16), with only the outer fp16 tensors as partition
+  // inputs/outputs.
+  struct RaiiSubgraph {
+    struct NodePair {
+      TfLiteNode node = {};
+      TfLiteRegistration reg = {};
+    };
+    std::vector<TfLiteIntArray*> int_arrays;
+    std::vector<TfLiteFloatArray*> float_arrays;
+    std::vector<TfLiteAffineQuantization*> quants;
+    TfLiteTensor tensors[4] = {};
+    NodePair nodes[3];
+
+    ~RaiiSubgraph() {
+      for (TfLiteIntArray* arr : int_arrays) TfLiteIntArrayFree(arr);
+      for (TfLiteFloatArray* arr : float_arrays) TfLiteFloatArrayFree(arr);
+      for (TfLiteAffineQuantization* q : quants) std::free(q);
+    }
+
+    TfLiteIntArray* MakeIntArray(std::initializer_list<int> values) {
+      TfLiteIntArray* arr = TfLiteIntArrayCreate(values.size());
+      int i = 0;
+      for (int v : values) arr->data[i++] = v;
+      int_arrays.push_back(arr);
+      return arr;
+    }
+
+    TfLiteAffineQuantization* MakeQuant(float scale) {
+      auto* q = static_cast<TfLiteAffineQuantization*>(
+          std::calloc(1, sizeof(TfLiteAffineQuantization)));
+      q->scale = TfLiteFloatArrayCreate(1);
+      q->scale->data[0] = scale;
+      float_arrays.push_back(q->scale);
+      q->zero_point = MakeIntArray({0});
+      quants.push_back(q);
+      return q;
+    }
+  };
+
+  RaiiSubgraph g;
+  TfLiteIntArray* dims_in = g.MakeIntArray({1, 1, 2, 4});
+  TfLiteIntArray* dims_mid = g.MakeIntArray({1, 2, 1, 4});
+
+  g.tensors[0].type = kTfLiteFloat16;
+  g.tensors[0].dims = dims_in;
+  g.tensors[0].allocation_type = kTfLiteArenaRw;
+
+  g.tensors[1].type = kTfLiteInt8;
+  g.tensors[1].dims = dims_in;
+  g.tensors[1].allocation_type = kTfLiteArenaRw;
+  g.tensors[1].quantization = {kTfLiteAffineQuantization, g.MakeQuant(0.05f)};
+
+  g.tensors[2].type = kTfLiteInt8;
+  g.tensors[2].dims = dims_mid;
+  g.tensors[2].allocation_type = kTfLiteArenaRw;
+  g.tensors[2].quantization = {kTfLiteAffineQuantization, g.MakeQuant(0.05f)};
+
+  g.tensors[3].type = kTfLiteFloat16;
+  g.tensors[3].dims = dims_mid;
+  g.tensors[3].allocation_type = kTfLiteArenaRw;
+
+  g.nodes[0].node.inputs = g.MakeIntArray({0});
+  g.nodes[0].node.outputs = g.MakeIntArray({1});
+  g.nodes[0].reg.builtin_code = kTfLiteBuiltinQuantize;
+
+  TfLiteReshapeParams reshape_params = {};
+  reshape_params.num_dimensions = 4;
+  reshape_params.shape[0] = 1;
+  reshape_params.shape[1] = 2;
+  reshape_params.shape[2] = 1;
+  reshape_params.shape[3] = 4;
+  g.nodes[1].node.inputs = g.MakeIntArray({1});
+  g.nodes[1].node.outputs = g.MakeIntArray({2});
+  g.nodes[1].node.builtin_data = &reshape_params;
+  g.nodes[1].reg.builtin_code = kTfLiteBuiltinReshape;
+
+  g.nodes[2].node.inputs = g.MakeIntArray({2});
+  g.nodes[2].node.outputs = g.MakeIntArray({3});
+  g.nodes[2].reg.builtin_code = kTfLiteBuiltinDequantize;
+
+  TfLiteContext context = {};
+  context.tensors = g.tensors;
+  context.tensors_size = 4;
+  context.impl_ = g.nodes;
+  context.GetNodeAndRegistration = [](TfLiteContext* ctx, int node_index,
+                                      TfLiteNode** node,
+                                      TfLiteRegistration** reg) {
+    auto* arr = static_cast<RaiiSubgraph::NodePair*>(ctx->impl_);
+    *node = &arr[node_index].node;
+    *reg = &arr[node_index].reg;
+    return kTfLiteOk;
+  };
+
+  TfLiteDelegateParams delegate_params = {};
+  delegate_params.nodes_to_replace = g.MakeIntArray({0, 1, 2});
+  delegate_params.input_tensors = g.MakeIntArray({0});
+  delegate_params.output_tensors = g.MakeIntArray({3});
+
+  IrModelBuilderOptions options;
+  options.apply_model_transformations = false;
+  std::unique_ptr<::ml_drift::ir::IrModel> model(
+      BuildIrModel(context, delegate_params, options));
+  ASSERT_NE(model, nullptr);
+
+  // No redundant CAST ops should be emitted between FP16 and the internal
+  // affine-quantized tensors, and every tensor in the chain should be FP16.
+  int op_count = 0;
+  for (const auto& op : model->ops()) {
+    if (!op) continue;
+    ++op_count;
+    EXPECT_NE(op->name, ToString(::ml_drift::OperationType::kCast));
+  }
+  EXPECT_EQ(op_count, 3);
+  int tensor_count = 0;
+  for (const auto& tensor : model->tensors()) {
+    if (!tensor) continue;
+    ++tensor_count;
+    EXPECT_EQ(tensor->desc.GetDataType(), ::ml_drift::DataType::kFloat16);
+  }
+  EXPECT_EQ(tensor_count, 4);
+}
+
+TEST(IrModelBuilderFp16QuantizedTest,
+     FallsBackToFloat32AndHandlesSharedAndExternalBufferMaps) {
+  struct FcSubgraph {
+    struct NodePair {
+      TfLiteNode node = {};
+      TfLiteRegistration reg = {};
+    };
+    std::vector<TfLiteIntArray*> int_arrays;
+    std::vector<TfLiteFloatArray*> float_arrays;
+    std::vector<TfLiteAffineQuantization*> quants;
+    TfLiteTensor tensors[5] = {};
+    NodePair nodes[3];
+    TfLiteFullyConnectedParams fc_params = {};
+
+    ~FcSubgraph() {
+      for (TfLiteIntArray* arr : int_arrays) TfLiteIntArrayFree(arr);
+      for (TfLiteFloatArray* arr : float_arrays) TfLiteFloatArrayFree(arr);
+      for (TfLiteAffineQuantization* q : quants) std::free(q);
+    }
+
+    TfLiteIntArray* MakeIntArray(std::initializer_list<int> values) {
+      TfLiteIntArray* arr = TfLiteIntArrayCreate(values.size());
+      int i = 0;
+      for (int v : values) arr->data[i++] = v;
+      int_arrays.push_back(arr);
+      return arr;
+    }
+
+    TfLiteAffineQuantization* MakeQuant(float scale) {
+      auto* q = static_cast<TfLiteAffineQuantization*>(
+          std::calloc(1, sizeof(TfLiteAffineQuantization)));
+      q->scale = TfLiteFloatArrayCreate(1);
+      q->scale->data[0] = scale;
+      float_arrays.push_back(q->scale);
+      q->zero_point = MakeIntArray({0});
+      quants.push_back(q);
+      return q;
+    }
+
+    std::unique_ptr<::ml_drift::ir::IrModel> Run(
+        TfLiteType boundary_type, float act_scale,
+        const TensorIndexToBufferIdMap* shared_map,
+        const TensorIndexToExternalBufferIdMap* external_map) {
+      TfLiteIntArray* act_dims = MakeIntArray({1, 4});
+      TfLiteIntArray* weight_dims = MakeIntArray({4, 4});
+
+      tensors[0].type = boundary_type;
+      tensors[0].dims = act_dims;
+      tensors[0].allocation_type = kTfLiteArenaRw;
+
+      tensors[1].type = kTfLiteInt8;
+      tensors[1].dims = act_dims;
+      tensors[1].allocation_type = kTfLiteArenaRw;
+      tensors[1].quantization = {kTfLiteAffineQuantization,
+                                 MakeQuant(act_scale)};
+
+      // Non-const INT8 weight with sub-FP16 scale: if not recognized as shared
+      // via either buffer map, it taints the FC activations to FP32.
+      tensors[2].type = kTfLiteInt8;
+      tensors[2].dims = weight_dims;
+      tensors[2].allocation_type = kTfLiteArenaRw;
+      tensors[2].quantization = {kTfLiteAffineQuantization,
+                                 MakeQuant(0.00001f)};
+
+      tensors[3].type = kTfLiteInt8;
+      tensors[3].dims = act_dims;
+      tensors[3].allocation_type = kTfLiteArenaRw;
+      tensors[3].quantization = {kTfLiteAffineQuantization,
+                                 MakeQuant(act_scale)};
+
+      tensors[4].type = boundary_type;
+      tensors[4].dims = act_dims;
+      tensors[4].allocation_type = kTfLiteArenaRw;
+
+      nodes[0].node.inputs = MakeIntArray({0});
+      nodes[0].node.outputs = MakeIntArray({1});
+      nodes[0].reg.builtin_code = kTfLiteBuiltinQuantize;
+
+      nodes[1].node.inputs = MakeIntArray({1, 2});
+      nodes[1].node.outputs = MakeIntArray({3});
+      nodes[1].node.builtin_data = &fc_params;
+      nodes[1].reg.builtin_code = kTfLiteBuiltinFullyConnected;
+
+      nodes[2].node.inputs = MakeIntArray({3});
+      nodes[2].node.outputs = MakeIntArray({4});
+      nodes[2].reg.builtin_code = kTfLiteBuiltinDequantize;
+
+      TfLiteContext context = {};
+      context.tensors = tensors;
+      context.tensors_size = 5;
+      context.impl_ = nodes;
+      context.GetNodeAndRegistration = [](TfLiteContext* ctx, int node_index,
+                                          TfLiteNode** node,
+                                          TfLiteRegistration** reg) {
+        auto* arr = static_cast<FcSubgraph::NodePair*>(ctx->impl_);
+        *node = &arr[node_index].node;
+        *reg = &arr[node_index].reg;
+        return kTfLiteOk;
+      };
+
+      TfLiteDelegateParams delegate_params = {};
+      delegate_params.nodes_to_replace = MakeIntArray({0, 1, 2});
+      delegate_params.input_tensors = MakeIntArray({0});
+      delegate_params.output_tensors = MakeIntArray({4});
+
+      IrModelBuilderOptions options;
+      options.apply_model_transformations = false;
+      SharedConstTensorsMap shared_tensors;
+      return std::unique_ptr<::ml_drift::ir::IrModel>(
+          BuildIrModel(context, delegate_params, options,
+                       /*custom_parsers=*/nullptr, &shared_tensors, shared_map,
+                       external_map));
+    }
+  };
+
+  // Fallback to FP32 when weight is neither shared nor constant (tiny scale
+  // taints the component).
+  {
+    FcSubgraph g;
+    auto model = g.Run(kTfLiteFloat16, /*act_scale=*/0.05f,
+                       /*shared_map=*/nullptr, /*external_map=*/nullptr);
+    ASSERT_NE(model, nullptr);
+    int fp32_quant_tensors = 0;
+    for (const auto& tensor : model->tensors()) {
+      if (tensor && tensor->quant_params.has_value() &&
+          tensor->desc.GetDataType() == ::ml_drift::DataType::kFloat32) {
+        ++fp32_quant_tensors;
+      }
+    }
+    EXPECT_EQ(fp32_quant_tensors, 3);
+  }
+
+  // Shared buffer map only: non-const INT8 weight is recognized as shared, so
+  // both internal quantized activations stay FP16 without casts.
+  {
+    FcSubgraph g;
+    TensorIndexToBufferIdMap shared_map = {{2, 100}};
+    auto model = g.Run(kTfLiteFloat16, /*act_scale=*/0.05f, &shared_map,
+                       /*external_map=*/nullptr);
+    ASSERT_NE(model, nullptr);
+    int fp16_quant_tensors = 0;
+    for (const auto& op : model->ops()) {
+      if (op) {
+        EXPECT_NE(op->name, ToString(::ml_drift::OperationType::kCast));
+      }
+    }
+    for (const auto& tensor : model->tensors()) {
+      if (tensor && tensor->quant_params.has_value()) {
+        EXPECT_EQ(tensor->desc.GetDataType(), ::ml_drift::DataType::kFloat16);
+        ++fp16_quant_tensors;
+      }
+    }
+    EXPECT_EQ(fp16_quant_tensors, 2);
+  }
+
+  // External buffer map only: non-const INT8 weight is recognized as shared, so
+  // both internal quantized activations stay FP16 without casts.
+  {
+    FcSubgraph g;
+    TensorIndexToExternalBufferIdMap external_map = {{2, 200}};
+    auto model = g.Run(kTfLiteFloat16, /*act_scale=*/0.05f,
+                       /*shared_map=*/nullptr, &external_map);
+    ASSERT_NE(model, nullptr);
+    int fp16_quant_tensors = 0;
+    for (const auto& op : model->ops()) {
+      if (op) {
+        EXPECT_NE(op->name, ToString(::ml_drift::OperationType::kCast));
+      }
+    }
+    for (const auto& tensor : model->tensors()) {
+      if (tensor && tensor->quant_params.has_value()) {
+        EXPECT_EQ(tensor->desc.GetDataType(), ::ml_drift::DataType::kFloat16);
+        ++fp16_quant_tensors;
+      }
+    }
+    EXPECT_EQ(fp16_quant_tensors, 2);
+  }
 }
 
 }  // namespace

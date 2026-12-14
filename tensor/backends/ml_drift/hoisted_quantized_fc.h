@@ -30,8 +30,12 @@ namespace litert::tensor {
 //   - `force_for_f32_scale` is true (FP16 graph whose `weights_scale` was
 //     promoted to FP32 because it contains FP16-subnormal values `< 2^-13`,
 //     which GPUs like Adreno 750 flush to zero under FP16 FTZ), OR
-//   - OpenCL single-token decode (`b == h == w == 1`) in an FP16 graph is
-//     explicitly opted in via `LRT_OPENCL_HOISTED_FC=1` (off by default so
+//   - desktop OpenCL (NVIDIA / AMD / Intel) with linear `I4O4` quantized
+//     weights on small-batch verify (`2 <= b*h*w <= 8`) or narrow `W=1`
+//     projections (`ceil(out_channels / 4) <= 128`), unless opted out via
+//     `LRT_OPENCL_HOISTED_FC=0`, OR
+//   - OpenCL decode / small-batch (`1 <= b*h*w <= 8`) explicitly opted in via
+//     `LRT_OPENCL_HOISTED_FC=1` (off by default on mobile Adreno/Mali so
 //     normal-scale FP16 FCs retain ML Drift's FP16 inner loop).
 //
 // Hoisting scale and zero-point out of the inner K-loop removes per-step

@@ -165,6 +165,16 @@ selects.config_setting_group(
     visibility = ["//visibility:public"],
 )
 
+# Enables 3P external release mode, excluding Google-internal features and
+# unreleased hardware references. Equivalent to `--define=BUILD_FOR_3P=1`, but
+# can also be set from a Starlark transition (transitions on `--define` are not
+# supported).
+bool_flag(
+    name = "build_for_3p",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
 config_setting(
     name = "build_include_gpu",
     flag_values = {":build_include": "gpu"},

@@ -22,7 +22,8 @@ import pathlib
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 RUNS = None  # runs.tool, loaded in main()
-CONTEXT_NAME = {'short': '1k', '8k': '8k', '16k': '16k', '30k': '30k', '32k': '32k', '128k': '128k', '256k': '256k'}
+# A row is named by its context capacity; its prefill is that less 1,024 tokens (30k: the earlier 31,744 capacity).
+CONTEXT_NAME = {'short': '2k', '4k': '4k', '8k': '8k', '16k': '16k', '30k': '31k', '32k': '32k', '64k': '64k', '128k': '128k', '256k': '256k'}
 
 
 def fmt(value, digits=1, unit=''):
@@ -64,10 +65,10 @@ class Tables:
       self.sources[f'{runtime} / {profile} / {workload} / {kind}'] = record['run']
     return value
 
-  # The speed getters: synthetic latency first, the real-text plain run where a workload is
-  # measured on text only (the 26B's long contexts).
+  # The speed getters: the real-text plain run first (both runtimes prefill the same tokens),
+  # synthetic latency where a workload has no real-text run.
   def speed(self, runtime, profile, workload, kind):
-    for source in ('latency', 'text_plain'):
+    for source in ('text_plain', 'latency'):
       v = self.value(runtime, profile, workload, source,
                      lambda r: RUNS.summary(r).get(kind + '_tokens_per_second', {}).get('mean'))
       if v is not None:
@@ -139,11 +140,11 @@ class Tables:
     name = lambda p: [self.models[p]['name']] if with_model else []
     model_head = ['Model'] if with_model else []
     cpu = self.platform['cpu_memory']
-    decode = head(model_head + ['Input workload', 'TensorRT-RTX (tokens/s)', 'llama.cpp (tokens/s)', 'Speedup'])
+    decode = head(model_head + ['Context length', 'TensorRT-RTX (tokens/s)', 'llama.cpp (tokens/s)', 'Speedup'])
     prefill = list(decode)
-    memory = head(model_head + ['Input workload', 'TensorRT-RTX GPU (GiB)', 'llama.cpp GPU (GiB)', 'GPU reduction',
+    memory = head(model_head + ['Context length', 'TensorRT-RTX GPU (GiB)', 'llama.cpp GPU (GiB)', 'GPU reduction',
                                 f'TensorRT-RTX CPU {cpu} (GiB)', f'llama.cpp CPU {cpu} (GiB)'])
-    mtp = head(model_head + ['Input workload', 'Runtime', 'Actual input tokens', 'Plain (tokens/s)', 'MTP (tokens/s)',
+    mtp = head(model_head + ['Context length', 'Runtime', 'Prefill tokens', 'Plain (tokens/s)', 'MTP (tokens/s)',
                              'MTP speedup', 'Draft acceptance'])
     init = head(['Model / cache state', 'Compiler phase (s)', 'Engine builds (s)', 'Init executor (s)', 'Whole process (s)'])
     checks = []
@@ -181,9 +182,9 @@ class Tables:
         checks.append(f"{self.models[profile]['name']}: {parts}")
     sections = [f"# {table['title']}", '', self.provenance(profiles), '',
                 '## 1. Decode, prefill and memory', '',
-                '### 1.1 Decode speed by input workload', '', *decode, '',
-                '### 1.2 Prefill speed by input workload', '', *prefill, '',
-                '### 1.3 Memory by input workload', '', *memory, '']
+                '### 1.1 Decode speed by context length', '', *decode, '',
+                '### 1.2 Prefill speed by context length', '', *prefill, '',
+                '### 1.3 Memory by context length', '', *memory, '']
     if len(mtp) > 2:
       sections += ['## 2. MTP: decode speed and draft acceptance', '', *mtp, '']
     if len(init) > 2:
@@ -224,10 +225,11 @@ def main():
   loader.exec_module(RUNS)
   platforms = json.loads((ROOT / 'platforms.json').read_text())
   models = json.loads((ROOT / 'models.json').read_text())
+  workloads = json.loads((ROOT / 'workloads.json').read_text())
   if args.platform not in platforms:
     raise SystemExit(f'Unknown platform {args.platform}; platforms.json names ' + ', '.join(k for k in platforms if k != '_'))
   litert_report, llama_report = RUNS.parsers(args.bench_dir)
-  records = [RUNS.load(run, litert_report, llama_report, models) for run in RUNS.find_runs(args.runs)]
+  records = [RUNS.load(run, litert_report, llama_report, models, workloads) for run in RUNS.find_runs(args.runs)]
   chosen = RUNS.select(records)
   invalid = [(r['run'], r['errors']) for r in records if r['errors']]
   out = pathlib.Path(args.out) / args.platform

@@ -21,6 +21,8 @@ cc_library(
         "dot.h",
         "elementwise.cc",
         "elementwise.h",
+        "gated_delta.cc",
+        "gated_delta.h",
         "moe.cc",
         "moe.h",
         "pooling.cc",
@@ -46,6 +48,7 @@ cc_library(
         "//tflite/types:half",
         "@XNNPACK//ynnpack",
         "@XNNPACK//ynnpack/composites",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/types:span",
         "@flatbuffers//:runtime_cc",
@@ -92,6 +95,54 @@ cc_test(
         ":ynnpack_delegate",
         "//tflite/c:common",
         "//tflite/kernels:test_util",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_library(
+    name = "gated_delta_model",
+    testonly = True,
+    srcs = ["gated_delta_model.cc"],
+    hdrs = ["gated_delta_model.h"],
+    copts = tflite_copts(),
+    deps = [
+        ":ynnpack_delegate",
+        "//tflite:framework",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/kernels:test_util",
+        "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_binary(
+    name = "gated_delta_bench",
+    testonly = True,
+    srcs = ["gated_delta_bench.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":gated_delta_model",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/schema:schema_fbs",
+        "@com_google_benchmark//:benchmark_main",
+        "@eigen_archive//:eigen3",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_test",
+    srcs = ["gated_delta_test.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":gated_delta_model",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers//:runtime_cc",

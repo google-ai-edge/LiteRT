@@ -41,9 +41,26 @@ struct Config {
   // many tokens, whose row tiles share the cache reads.
   int launches = 1;
   int tokens = 0;
+  // A token launch whose blocks own two row tiles where three would share a
+  // block (LiteRtNvidiaSetGlobalAttentionThreeTiles).
+  bool two_tile_blocks = false;
+};
+
+// The token launches' blocks while a configuration is timed: of two row
+// tiles when it says so, of three where they can be otherwise, whatever the
+// environment says; the environment's word again after it.
+class ScopedThreeTiles {
+ public:
+  explicit ScopedThreeTiles(bool enabled) {
+    LiteRtNvidiaSetGlobalAttentionThreeTiles(enabled ? 1 : 0);
+  }
+  ~ScopedThreeTiles() { LiteRtNvidiaSetGlobalAttentionThreeTiles(-1); }
+  ScopedThreeTiles(const ScopedThreeTiles&) = delete;
+  ScopedThreeTiles& operator=(const ScopedThreeTiles&) = delete;
 };
 
 void Time(const Config& c) {
+  const ScopedThreeTiles three_tiles(!c.two_tile_blocks);
   const size_t q_bytes = static_cast<size_t>(c.heads) * c.rows * c.depth * 2;
   const size_t cache_elems = static_cast<size_t>(c.heads) * c.seq * c.depth;
   const size_t cache_bytes = cache_elems * (c.int8 ? 1 : 2);
@@ -122,10 +139,14 @@ void Time(const Config& c) {
           static_cast<const bool*>(mask.get()), c.rows, c.heads, c.rows, c.seq,
           c.depth, -1.0e9f, out.get(), ws.get(), s);
     }
-    return LiteRtNvidiaLaunchDecodeAttention(
-        q.get(), true, k.get(), v.get(), static_cast<const bool*>(mask.get()),
-        c.rows, c.heads, c.rows, c.seq, c.depth, -1.0e9f, out.get(), ws.get(),
-        s);
+    cudaError_t status = cudaSuccess;
+    for (int i = 0; i < c.launches && status == cudaSuccess; ++i) {
+      status = LiteRtNvidiaLaunchDecodeAttention(
+          q.get(), true, k.get(), v.get(), static_cast<const bool*>(mask.get()),
+          c.rows, c.heads, c.rows, c.seq, c.depth, -1.0e9f, out.get(), ws.get(),
+          s);
+    }
+    return status;
   };
   auto launch = [&]() { return launch_on(nullptr); };
   for (int i = 0; i < 500; ++i) ASSERT_EQ(launch(), cudaSuccess);
@@ -255,6 +276,7 @@ TEST(DecodeAttentionBenchmark, Geometries) {
       {"26B global 1k d512 (2 kv, 8 rows)", false, true, 2, 8, 512, 1024},
       {"26B global 8k d512", false, true, 2, 8, 512, 8192},
       {"26B global 32k d512", false, true, 2, 8, 512, 32768},
+      {"d256 8-kv verify 1k (10 rows)", false, false, 8, 10, 256, 1024},
       {"26B verify local 1k (16 rows)", false, true, 8, 16, 256, 1024},
       // The tensor-core streaming kernel at the global layers' geometry with
       // the 8 rows padded to 16 (the plugin could pad), per head.
@@ -289,6 +311,82 @@ TEST(DecodeAttentionBenchmark, Geometries) {
       {"fp16-rows (12B-like 32k)", false, false, 8, 2, 256, 32768},
   };
   for (const auto& c : configs) Time(c);
+}
+
+TEST(DecodeAttentionBenchmark, VerifyTokenTiles) {
+  // Multi-token verify over long caches (depth 512, 2 KV heads, 8 query
+  // heads each). Five tokens: the token launch of four and the fifth as 8
+  // rows of the decode kernel, each a read of the caches. Six tokens, three
+  // row tiles: one read in blocks of three, two in blocks of two.
+  const Config configs[] = {
+      {"d256 8-kv verify 1k (10 rows)", false, false, 8, 10, 256, 1024},
+      {"d512 2-kv verify 32k, 4 tokens", false, false, 2, 32, 512, 32768, 0, 0,
+       true, 1, 4},
+      {"d512 2-kv verify 32k, fifth token", false, true, 2, 8, 512, 32768},
+      {"d512 2-kv verify 32k, 6 tokens", false, false, 2, 48, 512, 32768, 0, 0,
+       true, 1, 6},
+      {"d512 2-kv verify 32k, 6 tokens by 2", false, false, 2, 48, 512, 32768,
+       0, 0, true, 1, 6, true},
+      {"d512 2-kv verify 64k, 4 tokens", false, false, 2, 32, 512, 65536, 0, 0,
+       true, 1, 4},
+      {"d512 2-kv verify 64k, fifth token", false, true, 2, 8, 512, 65536},
+      {"d512 2-kv verify 64k, 6 tokens", false, false, 2, 48, 512, 65536, 0, 0,
+       true, 1, 6},
+      {"d512 2-kv verify 64k, 6 tokens by 2", false, false, 2, 48, 512, 65536,
+       0, 0, true, 1, 6, true},
+      {"d512 2-kv verify 128k, 4 tokens", false, false, 2, 32, 512, 131072, 0,
+       0, true, 1, 4},
+      {"d512 2-kv verify 128k, fifth token", false, true, 2, 8, 512, 131072},
+      {"d512 2-kv verify 128k, 6 tokens", false, false, 2, 48, 512, 131072, 0,
+       0, true, 1, 6},
+      {"d512 2-kv verify 128k, 6 tokens by 2", false, false, 2, 48, 512, 131072,
+       0, 0, true, 1, 6, true},
+  };
+  for (const auto& c : configs) Time(c);
+}
+
+TEST(DecodeAttentionBenchmark, FastRowVsLegacy) {
+  const Config configs[] = {
+      {"d256 8-kv verify 1k (10 rows)", false, false, 8, 10, 256, 1024},
+      {"d512 2-kv global 32k (decode kernel)", false, false, 2, 8, 512, 32768},
+      {"d512 2-kv global 64k (decode kernel)", false, false, 2, 8, 512, 65536},
+      {"d512 2-kv global 128k (decode kernel)", false, false, 2, 8, 512,
+       131072},
+      {"d512 2-kv global 256k (decode kernel)", false, false, 2, 8, 512,
+       262144},
+  };
+  struct ScopedFastRow {
+    explicit ScopedFastRow(int32_t enabled) {
+      LiteRtNvidiaSetDecodeAttentionFastRow(enabled);
+    }
+    ~ScopedFastRow() { LiteRtNvidiaSetDecodeAttentionFastRow(-1); }
+  };
+  for (const int32_t fast_row : {0, 1}) {
+    std::printf("=== %s ===\n",
+                fast_row != 0 ? "FAST_ROW=1" : "LEGACY (FAST_ROW=0)");
+    const ScopedFastRow scoped(fast_row);
+    for (const auto& c : configs) Time(c);
+  }
+}
+
+TEST(DecodeAttentionBenchmark, VerifyDepth256RowsUpTo12) {
+  const Config configs[] = {
+      {"verify d256 9r 1k", false, false, 8, 9, 256, 1024},
+      {"verify d256 10r 1k", false, false, 8, 10, 256, 1024},
+      {"verify d256 12r 1k", false, false, 8, 12, 256, 1024},
+      {"verify d256 10r 2k", false, false, 8, 10, 256, 2048},
+  };
+  struct ScopedFastRow {
+    explicit ScopedFastRow(int32_t enabled) {
+      LiteRtNvidiaSetDecodeAttentionFastRow(enabled);
+    }
+    ~ScopedFastRow() { LiteRtNvidiaSetDecodeAttentionFastRow(-1); }
+  };
+  for (const int32_t fast_row : {0, 1}) {
+    std::printf("=== FAST_ROW=%d ===\n", fast_row);
+    const ScopedFastRow scoped(fast_row);
+    for (const auto& c : configs) Time(c);
+  }
 }
 
 }  // namespace

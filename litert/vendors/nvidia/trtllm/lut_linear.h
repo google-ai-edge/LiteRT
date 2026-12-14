@@ -117,4 +117,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRowGather(
     const float* table, int32_t table_rows, int32_t columns,
     const int32_t* ids, int32_t count, float* output, cudaStream_t stream);
 
+// Rows of a symmetric per-row INT8 table [table_rows, columns] with FP32 row
+// scales [table_rows] (EMBEDDING_LOOKUP): output[i, c] = table[ids[i], c] *
+// scales[ids[i]], zeros for an index outside the table. columns a multiple of
+// 4.
+extern "C" cudaError_t LiteRtNvidiaLaunchRowGatherInt8(
+    const int8_t* table, const float* scales, int32_t table_rows,
+    int32_t columns, const int32_t* ids, int32_t count, float* output,
+    cudaStream_t stream);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_LUT_LINEAR_H_

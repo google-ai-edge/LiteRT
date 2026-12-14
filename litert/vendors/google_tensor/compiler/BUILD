@@ -51,6 +51,10 @@ litert_dynamic_lib(
         "//conditions:default": [],
     })),
     linkstatic = 1,
+    local_defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     shared_lib_name = "google_tensor_compiler_plugin_so",
     so_name = "libLiteRtCompilerPlugin_google_tensor.so",
     tags = [
@@ -69,7 +73,6 @@ litert_dynamic_lib(
         "//litert:__subpackages__",
     ] + friends_of_google_tensor_compiler_plugin(),
     deps = [
-        ":google_tensor_options_cc_proto",
         "//litert/c:litert_builder_header",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
@@ -105,7 +108,12 @@ litert_dynamic_lib(
         "@com_google_absl//absl/types:span",
         "@com_google_protobuf//:protobuf",
         "@com_googlesource_code_re2//:re2",
-    ],
+    ] + select({
+        # copybara:uncomment_begin(google-only)
+        # "//litert:build_for_3p": [":google_tensor_options_3p_cc_proto"],
+        # copybara:uncomment_end
+        "//conditions:default": [":google_tensor_options_cc_proto"],
+    }),
 )
 
 cc_test(
@@ -119,6 +127,10 @@ cc_test(
         "//litert/test:tflite_test_data",
     ],
     linkstatic = True,
+    local_defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     tags = [
         # Tests with ungrte deps do not currently work on forge.
         "no-remote-exec",
@@ -139,7 +151,6 @@ cc_test(
     }),
     deps = [
         ":compiler_plugin",  # buildcleaner: keep
-        ":google_tensor_options_cc_proto",
         "//litert/c:litert_common",
         "//litert/c:litert_model",
         "//litert/c:litert_model_types",
@@ -164,7 +175,12 @@ cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main_no_heapcheck",
-    ],
+    ] + select({
+        # copybara:uncomment_begin(google-only)
+        # "//litert:build_for_3p": [":google_tensor_options_3p_cc_proto"],
+        # copybara:uncomment_end
+        "//conditions:default": [":google_tensor_options_cc_proto"],
+    }),
 )
 
 proto_library(
@@ -181,6 +197,29 @@ cc_proto_library(
     ],
     deps = [":google_tensor_options_proto"],
 )
+
+# copybara:uncomment_begin(google-only)
+# # Scrub google-only blocks (e.g., unreleased hardware enum values and internal
+# # experimental fields) from the proto before protoc compiles it for 3P builds so
+# # they are excluded from the embedded FileDescriptorProto.
+# genrule(
+#     name = "google_tensor_options_3p_proto_file",
+#     srcs = ["google_tensor_options.proto"],
+#     outs = ["google_tensor_options_3p.proto"],
+#     cmd = "perl -0777 -pe 's{^[ \\t]*//[ \\t]*copybara:comment_begin\\(google-only\\).*?^[ \\t]*//[ \\t]*copybara:comment_end[^\\n]*\\n?}{}gms;' $< > $@ && if grep -qi 'copybara:' $@; then echo 'ERROR: unhandled copybara directive in $@' >&2; exit 1; fi",
+# )
+#
+# proto_library(
+#     name = "google_tensor_options_3p_proto",
+#     srcs = [":google_tensor_options_3p_proto_file"],
+# )
+#
+# cc_proto_library(
+#     name = "google_tensor_options_3p_cc_proto",
+#     visibility = ["//litert/vendors/google_tensor:__subpackages__"],
+#     deps = [":google_tensor_options_3p_proto"],
+# )
+# copybara:uncomment_end
 
 sh_test(
     name = "google_tensor_compiler_plugin_so_symbol_test",

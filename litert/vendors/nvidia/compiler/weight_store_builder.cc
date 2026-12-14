@@ -113,10 +113,24 @@ TensorRtWeightStoreBuilder::Create(const std::string& model_path,
   // LiteRT maps whole model files at offset zero. Require a full-size view;
   // then verify every weight range against the source in SourceOffset. This
   // preserves COW correctness without Linux /proc/self/pagemap.
+  //
+  // Windows names a view after its file and all views of a file alike, but
+  // not always by the path the file is opened with here. A file with several
+  // names (hard links) goes by one of them, whichever it is opened with: a
+  // model that `litert-lm import` linked from its download cache is named
+  // after the cache. In a Windows container the name is a path on the host's
+  // volume. So the views of the source are those named as a view of it that
+  // is made here.
   char source_name[PATH_MAX];
-  if (!GetFinalPathNameByHandleA(
-          reinterpret_cast<HANDLE>(_get_osfhandle(builder->source_fd_)),
-          source_name, PATH_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_NT)) {
+  void* probe =
+      mmap(nullptr, 1, PROT_READ, MAP_PRIVATE, builder->source_fd_, 0);
+  const bool named =
+      probe != MAP_FAILED && GetMappedFileNameA(GetCurrentProcess(), probe,
+                                                source_name, PATH_MAX) != 0;
+  if (probe != MAP_FAILED) {
+    munmap(probe, 1);
+  }
+  if (!named) {
     return Error(kLiteRtStatusErrorFileIO, "Cannot resolve mapped source name");
   }
   uintptr_t cursor = 0;

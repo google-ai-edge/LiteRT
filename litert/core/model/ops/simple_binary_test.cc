@@ -348,6 +348,35 @@ TEST(SimpleBinaryOpTest,
   EXPECT_THAT(out, ElementsAre(-1, 5));
 }
 
+TEST(SimpleBinaryOpTest,
+     ReferencePreluQuantizedInt16x8ScalesNegativesAndRequantizes) {
+  // 16x8: input {100, -400} (scale=0.002, zp=0 -> 0.2, -0.8),
+  // alpha {50, 25} as int8_t (scale=0.01, zp=0 -> 0.5, 0.25),
+  // output (scale=0.004, zp=0) -> y={0.2, -0.2} -> q={50, -50}.
+  static constexpr std::array<int32_t, 1> kInDims = {2};
+  static constexpr std::array<int16_t, 2> kIn = {100, -400};
+  static constexpr std::array<int8_t, 2> kAlpha = {50, 25};
+  std::array<int16_t, 2> out = {-99, -99};
+
+  EXPECT_THAT((ReferencePrelu<int16_t, int8_t>(
+                  ConstTensorView<int16_t>{kIn, kInDims},
+                  ConstTensorView<int8_t>{kAlpha, kInDims},
+                  TensorView<int16_t>{absl::MakeSpan(out), kInDims},
+                  AffineQuantSpec{0.002f, 0}, AffineQuantSpec{0.01f, 0},
+                  AffineQuantSpec{0.004f, 0})),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(50, -50));
+
+  // Invalid int8_t alpha zero point (outside [-128, 127]) is rejected.
+  EXPECT_EQ((ReferencePrelu<int16_t, int8_t>(
+                ConstTensorView<int16_t>{kIn, kInDims},
+                ConstTensorView<int8_t>{kAlpha, kInDims},
+                TensorView<int16_t>{absl::MakeSpan(out), kInDims},
+                AffineQuantSpec{0.002f, 0}, AffineQuantSpec{0.01f, 200},
+                AffineQuantSpec{0.004f, 0})),
+            kLiteRtStatusErrorInvalidArgument);
+}
+
 TEST(SimpleBinaryOpTest, ReferenceAddNFloatSumsThreeInputsElementwise) {
   static constexpr std::array<float, 2> kA = {1.0f, -2.0f};
   static constexpr std::array<float, 2> kB = {0.5f, 3.0f};

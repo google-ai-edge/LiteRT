@@ -16,7 +16,11 @@ load("@flatbuffers//:build_defs.bzl", "flatbuffer_cc_library", "flatbuffer_py_li
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
-    default_visibility = ["//litert:__subpackages__"],
+    default_visibility = [
+        "//litert:__subpackages__",
+        # The ai-edge-litert wheel packages the Python bindings.
+        "//ci/tools/python/wheel:__pkg__",
+    ],
 )
 
 # Manifest of the LCAI container that carries a compiled CoreAI `.aimodel`

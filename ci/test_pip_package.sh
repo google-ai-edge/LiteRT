@@ -115,6 +115,15 @@ function install_sdk {
       "${PYTHON_BIN}" -m pip install "${nvidia_dist_pkgs[0]}" --ignore-installed
   fi
 
+  # The Apple Core AI SDK needs Python 3.11+. --no-deps skips downloading its
+  # `coreai-core` requirement: these tests do not compile for Core AI.
+  local apple_coreai_dist_pkgs=(./dist/ai_edge_litert_sdk_apple_coreai*.tar.gz)
+  if [[ -e "${apple_coreai_dist_pkgs[0]}" ]] && \
+      "${PYTHON_BIN}" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    LITERT_PREBUILTS_URL="${prebuilts_url}" \
+      "${PYTHON_BIN}" -m pip install --no-deps "${apple_coreai_dist_pkgs[0]}" --ignore-installed
+  fi
+
   echo
 }
 
@@ -154,6 +163,11 @@ function uninstall_pip {
     yes | "${PYTHON_BIN}" -m pip uninstall "${nvidia_pip_pkg}"
   fi
 
+  local apple_coreai_pip_pkg="ai_edge_litert_sdk_apple_coreai"
+  if "${PYTHON_BIN}" -m pip show "${apple_coreai_pip_pkg}" &>/dev/null; then
+    yes | "${PYTHON_BIN}" -m pip uninstall "${apple_coreai_pip_pkg}"
+  fi
+
   echo
 }
 
@@ -166,6 +180,25 @@ function test_import {
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_mediatek"
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_google_tensor"
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_intel"
+  # The Apple CoreAI AOT backend (opt-in) imports without Apple's coreai-core,
+  # which it loads only to compile; compiling without it says how to install it.
+  ${PYTHON_BIN} -c "
+from ai_edge_litert.aot.core import aot_types
+from ai_edge_litert.aot.vendors.apple_coreai import apple_coreai_backend
+from ai_edge_litert.vendors.apple_coreai.tools import aimodel_device_compiler
+from ai_edge_litert.vendors.apple_coreai.tools import lcai_writer
+print('Apple CoreAI backend ID:', apple_coreai_backend.AppleCoreAiBackend.id())
+try:
+  import coreai
+except ImportError:
+  model = aot_types.Model.create_from_bytes(b'')
+  try:
+    apple_coreai_backend.apple_coreai_python_plugin(model, model, 'APPLE_SILICON')
+  except ModuleNotFoundError as e:
+    assert 'npu-apple-coreai' in str(e), e
+  else:
+    raise AssertionError('Expected the coreai-core install hint')
+"
 
   # Intel OpenVINO backend imports (no Intel OpenVINO support on macOS or
   # Linux aarch64).
@@ -212,6 +245,30 @@ assert hasattr(compiler_cdll, 'LiteRtCompilerPluginQueryInterface'), 'Missing Li
 print('NVIDIA SDK OK:', dispatch_lib, compiler_lib, runtime_dirs)
 "
     fi
+  fi
+
+  if "${PYTHON_BIN}" -m pip show ai_edge_litert_sdk_apple_coreai &>/dev/null; then
+    # On macOS arm64 the SDK holds the dispatch library (which needs macOS 27+
+    # to load); elsewhere it holds none.
+    "${PYTHON_BIN}" -c "
+from importlib import metadata
+import os
+import platform
+import sys
+from ai_edge_litert import environment
+import ai_edge_litert_sdk_apple_coreai as sdk
+requires = metadata.requires('ai-edge-litert-sdk-apple-coreai') or []
+assert any(r.startswith('coreai-core==') for r in requires), requires
+d = sdk.get_dispatch_lib_dir()
+if sys.platform == 'darwin' and platform.machine() == 'arm64':
+  lib = d / 'libLiteRtDispatch_AppleCoreAI.dylib' if d else None
+  assert lib and lib.is_file(), f'Missing dispatch library in {d}'
+  found = environment._autodiscover_dispatch_library_path()  # pylint: disable=protected-access
+  assert found and os.path.samefile(found, d), f'LiteRT finds {found!r}, not {d}'
+else:
+  assert d is None, f'Unexpected dispatch dir {d}'
+print('Apple Core AI SDK OK:', d)
+"
   fi
 
   # Vendor compiler plugins / dispatch libraries installed by the SDK sdists

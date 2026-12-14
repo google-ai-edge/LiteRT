@@ -5,9 +5,9 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//litert/build_common:litert_build_defs.bzl", "if_oss")
 load("//litert/build_common:special_rule.bzl", "gles_deps", "litert_gpu_accelerator_deps", "litert_metal_opts")
-load("//litert/python:pytype.bzl", "pytype_strict_binary")
 load("//ml_drift_delegate/delegate:webgpu_dawn_loader.bzl", "generate_webgpu_dawn_loader_inc")
 
 package(
@@ -580,6 +580,118 @@ cc_test(
 )
 
 cc_library(
+    name = "ml_drift_custom_op_registry_bridge",
+    srcs = ["ml_drift_custom_op_registry_bridge.cc"],
+    hdrs = ["ml_drift_custom_op_registry_bridge.h"],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        "//ml_drift_delegate/tflite:custom_ir_operation_parser",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
+        "//tflite/c:common",
+        "//tflite/kernels:kernel_util",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:op_attrs",
+        "@ml_drift//ml_drift/common:op_base",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ],
+)
+
+cc_test(
+    name = "ml_drift_custom_op_registry_bridge_test",
+    srcs = ["ml_drift_custom_op_registry_bridge_test.cc"],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        ":ml_drift_custom_op_registry_bridge",
+        "//ml_drift_delegate/tflite:custom_ir_operation_parser",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
+        "//tflite/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:op_api",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ],
+)
+
+cc_test(
+    name = "ml_drift_custom_op_registry_gpu_test",
+    srcs = ["ml_drift_custom_op_registry_gpu_test.cc"],
+    env = {
+        "LITERT_DISABLE_OPENCL": "1",
+    },
+    tags = [
+        "requires-gpu-sm90-full",  # Vulkan/WebGPU: no driver on MIG
+    ],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_gpu_options",
+        "//tflite:version",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@ml_drift//ml_drift/common:op_api",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ] + litert_gpu_accelerator_deps(),
+)
+
+# The same test on the Vulkan delegate.
+cc_test(
+    name = "ml_drift_custom_op_registry_vulkan_test",
+    srcs = ["ml_drift_custom_op_registry_gpu_test.cc"],
+    tags = [
+        "no_oss",
+        "requires-gpu-sm90-full",  # Vulkan/WebGPU: no driver on MIG
+    ],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_gpu_options",
+        "//litert/runtime/accelerators/gpu:ml_drift_vulkan_accelerator",  # buildcleaner: keep
+        "//tflite:version",
+        "//tflite/schema:schema_fbs",
+        "//third_party/vulkan_loader",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@ml_drift//ml_drift/common:op_api",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ],
+)
+
+cc_library(
     name = "delegate_options",
     hdrs = ["delegate_options.h"],
     deps = [
@@ -646,6 +758,7 @@ cc_library(
         ":delegate_utils",
         ":gpu_backend",
         ":incrementable_blocking_counter",
+        ":ml_drift_custom_op_registry_bridge",
         ":precision",
         ":quantization_util",
         ":tflite_profile",
@@ -676,6 +789,8 @@ cc_library(
         "@ml_drift//ml_drift/common/task:gpu_tensor",
         "@ml_drift//ml_drift/common/task:profiling_info",
         "@ml_drift//ml_drift/common/task:tensor_desc",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_runtime_context_header",
         "//ml_drift_delegate/delegate/composite:custom_parsers",
         "//ml_drift_delegate/delegate/composite:custom_transformations",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_parser",
@@ -804,6 +919,7 @@ cc_library(
     deps = [
         ":delegate_data",
         ":delegate_options",
+        ":ml_drift_custom_op_registry_bridge",
         ":precision",
         ":shared_tensor_maps",
         "//litert/c/internal:litert_runtime_context_header",
@@ -938,10 +1054,11 @@ objc_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "webgpu_dawn_loader_gen",
     srcs = ["webgpu_dawn_loader_gen.py"],
     tags = ["notap"],
+    # copybara:uncomment type_checking = True,
 )
 
 generate_webgpu_dawn_loader_inc(
@@ -1115,32 +1232,24 @@ cc_library(
         ":task_executor",
         "//litert/c:litert_any",
         "//litert/c:litert_common",
-        "//litert/c:litert_environment_header",
         "//litert/c:litert_environment_options_header",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/cc:litert_any",
-        "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//ml_drift_delegate/delegate/cache:simple_cache",
         "//ml_drift_delegate/delegate/cache:webgpu_pipeline_cache",
         "//ml_drift_delegate/delegate/composite:custom_parsers",
-        "//ml_drift_delegate/delegate/composite/ir:custom_parsers",
         "//ml_drift_delegate/delegate/serialization_weight_cache:file_util",
-        "//ml_drift_delegate/tflite:ir_model_builder_helper",
         "//ml_drift_delegate/tflite:model_builder",
-        "//ml_drift_delegate/tflite/support",
         "//tflite:builtin_ops",
         "//tflite/c:c_api_types",
         "//tflite/core/c:private_common",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
@@ -1165,6 +1274,44 @@ cc_library(
             "@dawn//:webgpu_dawn",
         ],
     }),
+)
+
+cc_test(
+    name = "delegate_webgpu_test",
+    srcs = ["delegate_webgpu_test.cc"],
+    tags = ["requires-gpu-sm90-full"],  # Vulkan/WebGPU: no driver on MIG
+    deps = [
+        ":delegate_data",
+        ":delegate_options",
+        ":delegate_types",
+        ":delegate_webgpu",
+        ":gpu_backend_webgpu",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@ml_drift//ml_drift/common:executor",
+        "@ml_drift//ml_drift/webgpu:compute_pipeline_cache",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/cc:litert_expected",
+        "//litert/runtime:external_litert_buffer_context",
+        "//litert/runtime:tensor_identifier",
+        "//litert/runtime:tfl_utils",
+        "//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator",  # buildcleaner: keep
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
+        "//tensor/backends/tflite:arithmetic_tflite",
+        "//tensor/backends/tflite:tflite_flatbuffer_conversion",
+        "//tflite:framework",
+        "//tflite/c:common",
+        "//tflite/kernels:builtin_ops",
+        # copybara:uncomment "//third_party/vulkan_loader",
+    ],
 )
 
 # MLD Delegate for LiteRt CompiledModel APIs.
@@ -1356,6 +1503,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@ml_drift//ml_drift/common:data_type",
         "@ml_drift//ml_drift/common:shape",
         "@ml_drift//ml_drift/common:types",
@@ -1471,26 +1619,27 @@ cc_library(
     hdrs = ["buffer_handler_opencl.h"],
     deps = [
         ":buffer_handler_utils",
-        "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
-        "//litert/c:litert_environment_header",
-        "//litert/c:litert_environment_options_header",
         "//litert/c:litert_model_types",
         "//litert/c:litert_tensor_buffer_types",
-        "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc/internal:litert_tensor_buffer_utils",
         "//litert/runtime:tensor_buffer_lockstate",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@ml_drift//ml_drift/cl:cl_command_queue",
         "@ml_drift//ml_drift/cl:cl_context",
         "@ml_drift//ml_drift/cl:cl_memory",
         "@ml_drift//ml_drift/cl:opencl_wrapper",
         "@ml_drift//ml_drift/cl:tensor",
         "@ml_drift//ml_drift/common:access_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
         "@opencl_headers",
     ] + select({
         "@org_tensorflow//tensorflow:android": [
@@ -1520,13 +1669,18 @@ cc_test(
         "//litert/c:litert_tensor_buffer_types",
         "//litert/cc:litert_any",
         "//litert/test:matchers",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
         "@com_google_googletest//:gtest_main",
         "@ml_drift//ml_drift/cl:buffer",
         "@ml_drift//ml_drift/cl:cl_command_queue",
         "@ml_drift//ml_drift/cl:cl_context",
+        "@ml_drift//ml_drift/cl:cl_device",
         "@ml_drift//ml_drift/cl:environment",
         "@ml_drift//ml_drift/cl:opencl_wrapper",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@opencl_headers",
     ],
 )
 
@@ -1586,6 +1740,34 @@ objc_library(
 # )
 # copybara:uncomment_end(google-only)
 
+# Has no GPU requirement on purpose: a partition-only delegate needs no GPU.
+cc_test(
+    name = "delegate_partition_only_test",
+    srcs = ["delegate_partition_only_test.cc"],
+    data = [
+        "//litert/test:testdata/simple_add_op.tflite",
+        "//litert/test:testdata/simple_cast_and_add_op.tflite",
+    ],
+    deps = [
+        ":delegate_options",
+        ":delegate_types",
+        ":delegate_webgpu",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_gpu_options",
+        "//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator",  # buildcleaner: keep
+        "//litert/test:common",
+        "//tflite:builtin_ops",
+        "//tflite:framework",
+        "//tflite/c:common",
+        "//tflite/kernels:builtin_ops",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "task_executor_test",
     srcs = ["task_executor_test.cc"],
@@ -1609,6 +1791,7 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
         "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:shape",
         "@ml_drift//ml_drift/common/task:tensor_desc",
     ],
 )
@@ -1645,6 +1828,34 @@ macos_unit_test(
     env = {"MTL_DEBUG_LAYER": "1"},
     minimum_os_version = "12.0",
     deps = [":buffer_handler_metal_test_lib"],
+)
+
+objc_library(
+    name = "gpu_backend_metal_residency_test_lib",
+    testonly = 1,
+    srcs = ["gpu_backend_metal_residency_test.mm"],
+    deps = [
+        ":delegate_options",
+        ":gpu_backend_metal",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+        # Dependency placeholder: apple_frameworks Foundation,
+        # Dependency placeholder: apple_frameworks Metal,
+        # Dependency placeholder: apple_frameworks XCTest,
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/metal:inference_context",
+        "@ml_drift//ml_drift/metal:metal_device",
+        "@ml_drift//ml_drift/metal:metal_spatial_tensor",
+    ],
+)
+
+macos_unit_test(
+    name = "gpu_backend_metal_residency_test_macos",
+    minimum_os_version = "12.0",
+    deps = [":gpu_backend_metal_residency_test_lib"],
 )
 
 # For MLD Android package.

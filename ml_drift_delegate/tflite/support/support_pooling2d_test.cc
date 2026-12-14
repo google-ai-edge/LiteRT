@@ -30,7 +30,6 @@ using ::testing::Combine;
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 using ::testing::NotNull;
-using ::testing::TestParamInfo;
 using ::testing::TestWithParam;
 using ::testing::Values;
 

@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/delegate/composite/sdpa_transposed_kernel.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -178,10 +179,13 @@ std::vector<float> ComputeSdpaReferenceOutput(
     const std::vector<float>& v_data, const std::vector<float>& mask_data,
     int BK, int T, int S, int H, MaskMode mask_mode = MaskMode::kBool,
     int KV = 0, int q_start = 0, bool implicit_causal = true,
-    int active_tokens = 0) {
+    int active_tokens = 0, std::optional<float> softcap = std::nullopt,
+    bool broadcast_mask = false) {
   if (KV <= 0) KV = BK;
   if (active_tokens <= 0) active_tokens = S;
   const int gqa_ratio = BK / KV;
+  const bool enforce_causal =
+      broadcast_mask ? (implicit_causal && T > 1) : (T > 1);
   std::vector<float> out_data(BK * T * H, 0.0f);
   for (int bk = 0; bk < BK; ++bk) {
     const int kvh = bk / gqa_ratio;
@@ -200,19 +204,23 @@ std::vector<float> ComputeSdpaReferenceOutput(
           int k_idx = (kvh * S + s) * H + h;
           score += q_data[q_idx] * k_data[k_idx];
         }
+        if (softcap.has_value() && *softcap > 0.0f) {
+          score = *softcap * std::tanh(score / *softcap);
+        }
 
+        const int mask_idx = (broadcast_mask ? 0 : t) * S + s;
         if (mask_mode == MaskMode::kNone) {
           scores[s] =
               (implicit_causal && T > 1 && s > pos) ? -10000.0f : score;
         } else if (mask_mode == MaskMode::kBool) {
-          if (mask_data[t * S + s] != 0.0f && (T == 1 || s <= pos)) {
+          if (mask_data[mask_idx] != 0.0f && (!enforce_causal || s <= pos)) {
             scores[s] = score;
           }
         } else if (mask_mode == MaskMode::kFloatAdditive) {
-          if (T > 1 && s > pos) {
+          if (enforce_causal && s > pos) {
             scores[s] = -10000.0f;
           } else {
-            scores[s] = score + mask_data[t * S + s];
+            scores[s] = score + mask_data[mask_idx];
           }
         }
       }
@@ -362,7 +370,8 @@ absl::Status RunSdpaTransposedTest(
         kMaxDecomposedSdpaScoreChunkBytes,
     int expected_score_chunks = 0,
     std::optional<bool> is_prefill_override = std::nullopt,
-    float q_multiplier = 1.0f, bool select_as_apple_m4_pro = false) {
+    float q_multiplier = 1.0f, bool select_as_apple_m4_pro = false,
+    std::optional<float> softcap = std::nullopt, bool broadcast_mask = false) {
   if (KV <= 0) KV = BK;
   if (active_tokens <= 0) active_tokens = S;
   if (decode_mask_keys <= 0) decode_mask_keys = active_tokens;
@@ -405,7 +414,7 @@ absl::Status RunSdpaTransposedTest(
 
   std::optional<::ml_drift::GpuModelBuilder::TensorHandle> mask_handle;
   std::optional<::ml_drift::GpuModelBuilder::TensorHandle> mask_feed_handle;
-  ::ml_drift::BHWC mask_shape(1, 1, T, S);
+  ::ml_drift::BHWC mask_shape(1, 1, broadcast_mask ? 1 : T, S);
 
   if (mask_mode == MaskMode::kBool) {
     auto mask_float = builder.AddTensor(mask_shape, datatype);
@@ -441,6 +450,7 @@ absl::Status RunSdpaTransposedTest(
   attr.from_cache_update = from_cache_update;
   attr.is_prefill = is_prefill_override.value_or(T > 1);
   attr.is_causal = is_causal;
+  attr.softcap = softcap;
 
   auto k_weights_shape = ::ml_drift::OHWI(
       k_activation_shape.w, k_activation_shape.h, 1, k_activation_shape.c);
@@ -533,22 +543,25 @@ absl::Status RunSdpaTransposedTest(
     }
   }
 
-  std::vector<float> mask_data(T * S, 0.0f);
+  const int mask_rows = broadcast_mask ? 1 : T;
+  std::vector<float> mask_data(mask_rows * S, 0.0f);
   if (mask_mode == MaskMode::kBool) {
-    for (int t = 0; t < T; ++t) {
+    for (int t = 0; t < mask_rows; ++t) {
       for (int s = 0; s < S; ++s) {
         const bool unmasked =
-            (T == 1) ? (s < decode_mask_keys && (s == 0 || s % 4 != 3))
-                     : (s <= t + q_start);
+            (broadcast_mask || T == 1)
+                ? (s < decode_mask_keys && (s == 0 || s % 4 != 3))
+                : (s <= t + q_start);
         mask_data[t * S + s] = unmasked ? 1.0f : 0.0f;
       }
     }
   } else if (mask_mode == MaskMode::kFloatAdditive) {
-    for (int t = 0; t < T; ++t) {
+    for (int t = 0; t < mask_rows; ++t) {
       for (int s = 0; s < S; ++s) {
         const bool unmasked =
-            (T == 1) ? (s < decode_mask_keys && (s == 0 || s % 4 != 3))
-                     : (s <= t + q_start);
+            (broadcast_mask || T == 1)
+                ? (s < decode_mask_keys && (s == 0 || s % 4 != 3))
+                : (s <= t + q_start);
         mask_data[t * S + s] =
             unmasked ? -0.25f * static_cast<float>((t + s) % 4) : -10000.0f;
       }
@@ -560,7 +573,7 @@ absl::Status RunSdpaTransposedTest(
   // mask for Flash SDPA).
   std::vector<float> expected_out_data = ComputeSdpaReferenceOutput(
       q_data, k_data, v_data, mask_data, BK, T, S, H, mask_mode, KV, q_start,
-      /*implicit_causal=*/is_causal, active_tokens);
+      /*implicit_causal=*/is_causal, active_tokens, softcap, broadcast_mask);
 
   std::vector<float> rearranged_k_data;
   std::vector<float> rearranged_v_data;
@@ -739,6 +752,263 @@ TEST_P(SdpaTransposedKernelExecuteTest, PrefillHeadDim64MultipleTiles) {
                                       /*BK=*/8, /*T=*/20, /*S=*/48, /*H=*/64,
                                       mask_mode(), /*KV=*/4);
   EXPECT_TRUE(status.ok()) << status.message();
+}
+
+// LFM2.5-1.2B head geometry (32 query heads, 8 KV heads, head_dim=64) across
+// multiple 64-row query tiles, multiple 32-key blocks, and a chunked offset.
+TEST_P(SdpaTransposedKernelExecuteTest, PrefillLfm25HeadGeometry) {
+  const bool is_causal = (mask_mode() == MaskMode::kNone);
+  if (is_causal && !SupportsFusedSdpaKernels(exec_env->GetGpuInfo())) {
+    GTEST_SKIP() << "BOOL causal mask pruning only applies to the fused "
+                    "SDPA kernels.";
+  }
+  auto status = RunSdpaTransposedTest(
+      *exec_env, precision(), storage(), /*BK=*/32, /*T=*/64, /*S=*/512,
+      /*H=*/64, mask_mode(), /*KV=*/8, /*q_start=*/256,
+      /*from_cache_update=*/true, /*is_causal=*/is_causal);
+  EXPECT_TRUE(status.ok()) << status.message();
+}
+
+// Ragged head_dim=64 prefill where neither T nor active_tokens aligns to the
+// 32-key or 8-key V-load boundaries, plus padded query tail columns. With
+// `q_start=12` and `active_tokens=41` (`valid_w=29`), MPP query tiles span a
+// full tile (`X0=0`), partial-tile epilogue zero-fill (`X0=16`), and prologue
+// padded-tile early exit (`X0=32`).
+TEST_P(SdpaTransposedKernelExecuteTest, PrefillHeadDim64RaggedAndPadded) {
+  const bool is_causal = (mask_mode() == MaskMode::kNone);
+  if (is_causal && !SupportsFusedSdpaKernels(exec_env->GetGpuInfo())) {
+    GTEST_SKIP() << "BOOL causal mask pruning only applies to the fused "
+                    "SDPA kernels.";
+  }
+  auto status = RunSdpaTransposedTest(
+      *exec_env, precision(), storage(), /*BK=*/32, /*T=*/37, /*S=*/52,
+      /*H=*/64, mask_mode(), /*KV=*/8, /*q_start=*/12,
+      /*from_cache_update=*/true, /*is_causal=*/is_causal,
+      /*flatten_output=*/false, /*active_tokens=*/is_causal ? 41 : 52);
+  EXPECT_TRUE(status.ok()) << status.message();
+}
+
+// Exercises logit softcapping (`softcap * tanh(score / softcap)`) across
+// multiple 32-key blocks on head_dim=64 prefill.
+TEST_P(SdpaTransposedKernelExecuteTest, PrefillHeadDim64Softcap) {
+  const bool is_causal = (mask_mode() == MaskMode::kNone);
+  if (is_causal && !SupportsFusedSdpaKernels(exec_env->GetGpuInfo())) {
+    GTEST_SKIP() << "BOOL causal mask pruning only applies to the fused "
+                    "SDPA kernels.";
+  }
+  auto status = RunSdpaTransposedTest(
+      *exec_env, precision(), storage(), /*BK=*/32, /*T=*/32, /*S=*/64,
+      /*H=*/64, mask_mode(), /*KV=*/8, /*q_start=*/16,
+      /*from_cache_update=*/true, /*is_causal=*/is_causal,
+      /*flatten_output=*/false, /*active_tokens=*/0, /*decode_mask_keys=*/0,
+      /*param_active_tokens=*/std::nullopt,
+      /*force_work_group_flash_prefill=*/false,
+      /*max_decomposed_score_chunk_bytes=*/kMaxDecomposedSdpaScoreChunkBytes,
+      /*expected_score_chunks=*/0, /*is_prefill_override=*/std::nullopt,
+      /*q_multiplier=*/1.0f, /*select_as_apple_m4_pro=*/false,
+      /*softcap=*/2.0f);
+  EXPECT_TRUE(status.ok()) << status.message();
+}
+
+// Plain MHA (`BK == KV`, so `heads_per_tg == 1` and `q_per_head == 64` in the
+// MPP prefill kernel) with `T > 64` and `S >= 32`.
+TEST_P(SdpaTransposedKernelExecuteTest, PrefillHeadDim64MultiHeadAttention) {
+  const bool is_causal = (mask_mode() == MaskMode::kNone);
+  if (is_causal && !SupportsFusedSdpaKernels(exec_env->GetGpuInfo())) {
+    GTEST_SKIP() << "BOOL causal mask pruning only applies to the fused "
+                    "SDPA kernels.";
+  }
+  auto status = RunSdpaTransposedTest(
+      *exec_env, precision(), storage(), /*BK=*/8, /*T=*/70, /*S=*/96,
+      /*H=*/64, mask_mode(), /*KV=*/8, /*q_start=*/16,
+      /*from_cache_update=*/true, /*is_causal=*/is_causal);
+  EXPECT_TRUE(status.ok()) << status.message();
+}
+
+// Numerical execution of a row-broadcast `[1, 1, 1, S]` mask with `T > 1`.
+TEST_P(SdpaTransposedKernelExecuteTest, PrefillHeadDim64BroadcastMask) {
+  if (mask_mode() == MaskMode::kNone) {
+    GTEST_SKIP() << "Broadcast mask execution requires a mask tensor.";
+  }
+  auto status = RunSdpaTransposedTest(
+      *exec_env, precision(), storage(), /*BK=*/16, /*T=*/32, /*S=*/64,
+      /*H=*/64, mask_mode(), /*KV=*/4, /*q_start=*/0,
+      /*from_cache_update=*/true, /*is_causal=*/false,
+      /*flatten_output=*/false, /*active_tokens=*/0, /*decode_mask_keys=*/0,
+      /*param_active_tokens=*/std::nullopt,
+      /*force_work_group_flash_prefill=*/false,
+      /*max_decomposed_score_chunk_bytes=*/kMaxDecomposedSdpaScoreChunkBytes,
+      /*expected_score_chunks=*/0, /*is_prefill_override=*/std::nullopt,
+      /*q_multiplier=*/1.0f, /*select_as_apple_m4_pro=*/false,
+      /*softcap=*/std::nullopt, /*broadcast_mask=*/true);
+  EXPECT_TRUE(status.ok()) << status.message();
+}
+
+// Verifies that Metal 4 MPP prefill outputs zero on fully-masked query rows and
+// ignores fully-masked 32-key blocks (e.g. sliding-window BOOL masks).
+TEST_P(SdpaTransposedKernelExecuteTest,
+       PrefillMetal4MppFullyMaskedBlockAndRow) {
+  constexpr int kQHeads = 8;
+  constexpr int kKvHeads = 2;
+  constexpr int kTokens = 32;
+  constexpr int kCacheSize = 64;
+  constexpr int kHeadDim = 64;
+  if (mask_mode() != MaskMode::kBool ||
+      !SupportsMetal4MppFlashPrefill(
+          exec_env->GetGpuInfo(),
+          ::ml_drift::BHWC(1, kQHeads, kTokens, kHeadDim))) {
+    GTEST_SKIP() << "Requires BOOL mask and Apple10+ Metal 4 MPP prefill.";
+  }
+
+  const ::ml_drift::DataType dtype =
+      ::ml_drift::DeduceDataTypeFromPrecision(precision());
+  ::ml_drift::GpuModelBuilder builder(exec_env->GetGpuInfo(), {}, precision(),
+                                      storage());
+  auto q = builder.AddTensor(::ml_drift::BHWC(1, kQHeads, kTokens, kHeadDim),
+                             dtype);
+  auto k = builder.AddTensor(1, kKvHeads, kCacheSize, kHeadDim,
+                             ::ml_drift::TensorStorageType::kBuffer, dtype);
+  auto v = builder.AddTensor(1, kKvHeads, kHeadDim, kCacheSize,
+                             ::ml_drift::TensorStorageType::kBuffer, dtype);
+  auto mask_float =
+      builder.AddTensor(::ml_drift::BHWC(1, 1, kTokens, kCacheSize), dtype);
+  auto mask = builder.Cast(mask_float, ::ml_drift::DataType::kBool);
+  auto out = builder.AddTensor(::ml_drift::BHWC(1, kQHeads, kTokens, kHeadDim),
+                               dtype);
+
+  SdpaTransposedAttributes attr;
+  attr.from_cache_update = true;
+  attr.is_prefill = true;
+  attr.is_causal = false;
+  attr.bmm1_weights.weights_shape =
+      ::ml_drift::OHWI(kCacheSize, kKvHeads, 1, kHeadDim);
+  attr.bmm1_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      ::ml_drift::DataType::kFloat32, attr.bmm1_weights.weights_shape);
+  attr.bmm1_weights.desc.layout =
+      ::ml_drift::WeightsLayout::kOSpatialIOGroupO4I4;
+  attr.bmm2_weights.weights_shape =
+      ::ml_drift::OHWI(kHeadDim, kKvHeads, 1, kCacheSize);
+  attr.bmm2_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      ::ml_drift::DataType::kFloat32, attr.bmm2_weights.weights_shape);
+
+  ASSERT_TRUE(
+      BuildSdpaTransposedGpuGraph({q.id, k.id, v.id, mask.id}, out.id, attr,
+                                  &builder)
+          .ok());
+  ::ml_drift::GpuModel gpu_model;
+  ASSERT_TRUE(builder
+                  .GetGpuModel({{q.id, 0},
+                                {k.id, 1},
+                                {v.id, 2},
+                                {mask_float.id, 3}},
+                               {{out.id, 0}}, &gpu_model)
+                  .ok());
+  bool has_mpp_node = false;
+  for (const ::ml_drift::GpuNode& node : gpu_model.nodes) {
+    if (node.name == "flash_prefill_sdpa_mpp") {
+      has_mpp_node = true;
+    }
+  }
+  ASSERT_TRUE(has_mpp_node);
+
+  std::vector<float> q_data(kQHeads * kTokens * kHeadDim, 0.0f);
+  for (int bk = 0; bk < kQHeads; ++bk) {
+    for (int t = 0; t < kTokens; ++t) {
+      for (int h = 0; h < kHeadDim; ++h) {
+        q_data[(bk * kTokens + t) * kHeadDim + h] =
+            0.05f * (bk + 1) + 0.01f * (t + 1) + 0.005f * ((h % 8) + 1);
+      }
+    }
+  }
+  std::vector<float> k_data(kKvHeads * kCacheSize * kHeadDim, 0.0f);
+  for (int kvh = 0; kvh < kKvHeads; ++kvh) {
+    for (int s = 0; s < kCacheSize; ++s) {
+      for (int h = 0; h < kHeadDim; ++h) {
+        k_data[(kvh * kCacheSize + s) * kHeadDim + h] =
+            0.05f * (kvh + 1) + 0.01f * (s + 1) - 0.005f * ((h % 8) + 1);
+      }
+    }
+  }
+  std::vector<float> v_data(kKvHeads * kHeadDim * kCacheSize, 0.0f);
+  for (int kvh = 0; kvh < kKvHeads; ++kvh) {
+    for (int h = 0; h < kHeadDim; ++h) {
+      for (int s = 0; s < kCacheSize; ++s) {
+        v_data[(kvh * kHeadDim + h) * kCacheSize + s] =
+            0.1f + 0.01f * ((h % 8) + 1) + 0.02f * (s + 1);
+      }
+    }
+  }
+  // Rows 0..15: completely masked (must output 0).
+  // Rows 16..31: entire first 32-key block masked, second 32-key block active.
+  std::vector<float> mask_data(kTokens * kCacheSize, 0.0f);
+  for (int t = 16; t < kTokens; ++t) {
+    for (int s = 32; s < kCacheSize; ++s) {
+      mask_data[t * kCacheSize + s] = 1.0f;
+    }
+  }
+
+  std::vector<float> expected_out(kQHeads * kTokens * kHeadDim, 0.0f);
+  const int gqa_ratio = kQHeads / kKvHeads;
+  for (int bk = 0; bk < kQHeads; ++bk) {
+    const int kvh = bk / gqa_ratio;
+    for (int t = 16; t < kTokens; ++t) {
+      std::vector<float> scores(32, 0.0f);
+      float max_score = -1e9f;
+      for (int s = 32; s < kCacheSize; ++s) {
+        float score = 0.0f;
+        for (int h = 0; h < kHeadDim; ++h) {
+          score += q_data[(bk * kTokens + t) * kHeadDim + h] *
+                   k_data[(kvh * kCacheSize + s) * kHeadDim + h];
+        }
+        scores[s - 32] = score;
+        max_score = std::max(max_score, score);
+      }
+      float sum_exp = 0.0f;
+      for (float& sc : scores) {
+        sc = std::exp(sc - max_score);
+        sum_exp += sc;
+      }
+      for (int h = 0; h < kHeadDim; ++h) {
+        float val = 0.0f;
+        for (int s = 32; s < kCacheSize; ++s) {
+          val += (scores[s - 32] / sum_exp) *
+                 v_data[(kvh * kHeadDim + h) * kCacheSize + s];
+        }
+        expected_out[(bk * kTokens + t) * kHeadDim + h] = val;
+      }
+    }
+  }
+
+  std::vector<float> rearranged_k;
+  std::vector<float> rearranged_v;
+  ASSERT_TRUE(
+      RearrangeK(k_data, rearranged_k, attr.bmm1_weights.weights_shape).ok());
+  ASSERT_TRUE(
+      RearrangeV(v_data, rearranged_v, attr.bmm2_weights.weights_shape).ok());
+
+  ::ml_drift::TensorFloat32 q_tensor;
+  q_tensor.shape = q.tensor_desc.GetBHWCShape();
+  q_tensor.data = std::move(q_data);
+  ::ml_drift::TensorFloat32 k_tensor;
+  k_tensor.shape = k.tensor_desc.GetBHWCShape();
+  k_tensor.data = std::move(rearranged_k);
+  ::ml_drift::TensorFloat32 v_tensor;
+  v_tensor.shape = v.tensor_desc.GetBHWCShape();
+  v_tensor.data = std::move(rearranged_v);
+  ::ml_drift::TensorFloat32 mask_tensor;
+  mask_tensor.shape = mask_float.tensor_desc.GetBHWCShape();
+  mask_tensor.data = std::move(mask_data);
+  ::ml_drift::TensorFloat32 out_tensor;
+  out_tensor.shape = out.tensor_desc.GetBHWCShape();
+  out_tensor.data.resize(kQHeads * kTokens * kHeadDim);
+
+  std::vector<::ml_drift::TensorFloat32> src_cpu = {q_tensor, k_tensor,
+                                                    v_tensor, mask_tensor};
+  std::vector<::ml_drift::TensorFloat32*> dst_cpu = {&out_tensor};
+  ASSERT_TRUE(exec_env->ExecuteGpuModel(src_cpu, dst_cpu, &gpu_model).ok());
+  EXPECT_THAT(out_tensor.data,
+              testing::Pointwise(FloatNearWithRelativeTolerance(1.5e-2f, 4e-3f),
+                                 expected_out));
 }
 
 // Second chunk of a chunked prefill: the four query tokens sit at absolute
@@ -2499,6 +2769,239 @@ TEST(UsesFusedSdpaKernelTest, RequiresCacheUpdateAndSupportedShapes) {
                                    Lfm2Decode(), Lfm2Cache(),
                                    /*is_prefill=*/false,
                                    /*from_cache_update=*/true));
+}
+
+TEST(SdpaTransposedKernelTest,
+     Metal4Apple10SelectsMppFlashPrefillForHeadDim64And128) {
+  auto build_prefill_model = [](const ::ml_drift::GpuInfo& gpu_info,
+                                int head_dim) -> ::ml_drift::GpuModel {
+    constexpr int kQHeads = 32;
+    constexpr int kKvHeads = 8;
+    constexpr int kTokens = 64;
+    constexpr int kCacheSize = 256;
+    const ::ml_drift::DataType dtype = ::ml_drift::DataType::kFloat16;
+    ::ml_drift::GpuModelBuilder builder(gpu_info, {},
+                                        ::ml_drift::CalculationsPrecision::kF16,
+                                        ::ml_drift::TensorStorageType::kBuffer);
+    auto q = builder.AddTensor(::ml_drift::BHWC(1, kQHeads, kTokens, head_dim),
+                               dtype);
+    auto k = builder.AddTensor(1, kKvHeads, kCacheSize, head_dim,
+                               ::ml_drift::TensorStorageType::kBuffer, dtype);
+    auto v = builder.AddTensor(1, kKvHeads, head_dim, kCacheSize,
+                               ::ml_drift::TensorStorageType::kBuffer, dtype);
+    ::ml_drift::Tensor<::ml_drift::StrongShape<::ml_drift::Layout::kBHWC>,
+                       ::ml_drift::DataType::kInt32>
+        param_cpu;
+    param_cpu.shape = ::ml_drift::BHWC(1, 1, 1, 7);
+    param_cpu.data = {0, kTokens, kTokens, 0, 0, 0, 0};
+    ::ml_drift::TensorDescriptor param_desc(
+        ::ml_drift::DataType::kInt32, ::ml_drift::TensorStorageType::kBuffer,
+        ::ml_drift::Layout::kBHWC);
+    param_desc.UploadData(param_cpu);
+    auto param = builder.AddConstantTensor(std::move(param_desc));
+    auto out = builder.AddTensor(
+        ::ml_drift::BHWC(1, kQHeads, kTokens, head_dim), dtype);
+
+    SdpaTransposedAttributes attr;
+    attr.runtime_check.src_end_ch_index = 2;
+    attr.from_cache_update = true;
+    attr.is_prefill = true;
+    attr.is_causal = true;
+    attr.bmm1_weights.weights_shape =
+        ::ml_drift::OHWI(kCacheSize, kKvHeads, 1, head_dim);
+    attr.bmm1_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+        ::ml_drift::DataType::kFloat32, attr.bmm1_weights.weights_shape);
+    attr.bmm1_weights.desc.layout =
+        ::ml_drift::WeightsLayout::kOSpatialIOGroupO4I4;
+    attr.bmm2_weights.weights_shape =
+        ::ml_drift::OHWI(head_dim, kKvHeads, 1, kCacheSize);
+    attr.bmm2_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+        ::ml_drift::DataType::kFloat32, attr.bmm2_weights.weights_shape);
+
+    EXPECT_TRUE(BuildSdpaTransposedGpuGraph({q.id, k.id, v.id, param.id},
+                                            out.id, attr, &builder)
+                    .ok());
+    ::ml_drift::GpuModel gpu_model;
+    EXPECT_TRUE(builder
+                    .GetGpuModel({{q.id, 0}, {k.id, 1}, {v.id, 2}},
+                                 {{out.id, 0}}, &gpu_model)
+                    .ok());
+    return gpu_model;
+  };
+
+  ::ml_drift::GpuInfo m5_metal4 =
+      MakeGpuInfo(::ml_drift::GpuVendor::kApple, ::ml_drift::GpuApi::kMetal);
+  m5_metal4.apple_info = ::ml_drift::AppleInfo("apple m5 max");
+  m5_metal4.supported_wave_sizes = {32};
+  m5_metal4.metal_info.language_version =
+      ::ml_drift::MetalLanguageVersion::kMetal4_0;
+  m5_metal4.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  m5_metal4.metal_info.has_bugs_with_mpp = false;
+
+  for (int head_dim : {64, 128}) {
+    ::ml_drift::GpuModel model = build_prefill_model(m5_metal4, head_dim);
+    ASSERT_EQ(model.nodes.size(), 1u) << "head_dim=" << head_dim;
+    EXPECT_EQ(model.nodes[0].name, "flash_prefill_sdpa_mpp")
+        << "head_dim=" << head_dim;
+    EXPECT_TRUE(absl::StrContains(model.nodes[0].gpu_operation->code_,
+                                  "mpp::tensor_ops::matmul2d"))
+        << "head_dim=" << head_dim;
+  }
+
+  // Unsupported head_dim (32) and Apple9 (M4) keep the 8x8 simdgroup_matrix
+  // flash_prefill_sdpa kernel.
+  {
+    ::ml_drift::GpuModel hd32_model = build_prefill_model(m5_metal4, 32);
+    ASSERT_EQ(hd32_model.nodes.size(), 1u);
+    EXPECT_EQ(hd32_model.nodes[0].name, "flash_prefill_sdpa");
+    EXPECT_TRUE(absl::StrContains(hd32_model.nodes[0].gpu_operation->code_,
+                                  "simdgroup_multiply_accumulate"));
+  }
+  {
+    ::ml_drift::GpuInfo m4_metal4 = m5_metal4;
+    m4_metal4.apple_info = ::ml_drift::AppleInfo("apple m4 pro");
+    ::ml_drift::GpuModel m4_model = build_prefill_model(m4_metal4, 64);
+    ASSERT_EQ(m4_model.nodes.size(), 1u);
+    EXPECT_EQ(m4_model.nodes[0].name, "flash_prefill_sdpa");
+    EXPECT_TRUE(absl::StrContains(m4_model.nodes[0].gpu_operation->code_,
+                                  "simdgroup_multiply_accumulate"));
+  }
+}
+
+TEST(SdpaTransposedKernelTest,
+     MetalFlashPrefillValidatesMaskShapeAndHandlesRowBroadcast) {
+  constexpr int kQHeads = 32;
+  constexpr int kKvHeads = 8;
+  constexpr int kTokens = 64;
+  constexpr int kCacheSize = 256;
+  constexpr int kHeadDim = 64;
+
+  auto build_masked_prefill_model =
+      [](const ::ml_drift::GpuInfo& gpu_info,
+         const ::ml_drift::BHWC& mask_shape) -> ::ml_drift::GpuModel {
+    const ::ml_drift::DataType dtype = ::ml_drift::DataType::kFloat16;
+    ::ml_drift::GpuModelBuilder builder(gpu_info, {},
+                                        ::ml_drift::CalculationsPrecision::kF16,
+                                        ::ml_drift::TensorStorageType::kBuffer);
+    auto q = builder.AddTensor(::ml_drift::BHWC(1, kQHeads, kTokens, kHeadDim),
+                               dtype);
+    auto k = builder.AddTensor(1, kKvHeads, kCacheSize, kHeadDim,
+                               ::ml_drift::TensorStorageType::kBuffer, dtype);
+    auto v = builder.AddTensor(1, kKvHeads, kHeadDim, kCacheSize,
+                               ::ml_drift::TensorStorageType::kBuffer, dtype);
+    auto mask = builder.AddTensor(mask_shape, dtype);
+    auto out = builder.AddTensor(
+        ::ml_drift::BHWC(1, kQHeads, kTokens, kHeadDim), dtype);
+
+    SdpaTransposedAttributes attr;
+    attr.from_cache_update = true;
+    attr.is_prefill = true;
+    attr.is_causal = false;
+    attr.bmm1_weights.weights_shape =
+        ::ml_drift::OHWI(kCacheSize, kKvHeads, 1, kHeadDim);
+    attr.bmm1_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+        ::ml_drift::DataType::kFloat32, attr.bmm1_weights.weights_shape);
+    attr.bmm1_weights.desc.layout =
+        ::ml_drift::WeightsLayout::kOSpatialIOGroupO4I4;
+    attr.bmm2_weights.weights_shape =
+        ::ml_drift::OHWI(kHeadDim, kKvHeads, 1, kCacheSize);
+    attr.bmm2_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+        ::ml_drift::DataType::kFloat32, attr.bmm2_weights.weights_shape);
+
+    EXPECT_TRUE(BuildSdpaTransposedGpuGraph({q.id, k.id, v.id, mask.id}, out.id,
+                                            attr, &builder)
+                    .ok());
+    ::ml_drift::GpuModel gpu_model;
+    EXPECT_TRUE(
+        builder
+            .GetGpuModel({{q.id, 0}, {k.id, 1}, {v.id, 2}, {mask.id, 3}},
+                         {{out.id, 0}}, &gpu_model)
+            .ok());
+    return gpu_model;
+  };
+
+  ::ml_drift::GpuInfo m5_metal4;
+  ::ml_drift::GetGpuInfoFromDeviceDescription(
+      "Apple M5 Max", ::ml_drift::GpuApi::kMetal, &m5_metal4);
+  m5_metal4.supported_wave_sizes = {32};
+  m5_metal4.metal_info.language_version =
+      ::ml_drift::MetalLanguageVersion::kMetal4_0;
+  m5_metal4.metal_info.max_work_group_size_x = 1024;
+  m5_metal4.metal_info.max_work_group_size_y = 1024;
+  m5_metal4.metal_info.max_work_group_size_z = 64;
+  m5_metal4.metal_info.buffer_max_size = 1ull << 30;
+  m5_metal4.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  m5_metal4.metal_info.has_bugs_with_mpp = false;
+
+  ::ml_drift::GpuInfo m4_metal4 = m5_metal4;
+  m4_metal4.apple_info = ::ml_drift::AppleInfo("apple m4 pro");
+
+  // Broadcast mask [1, 1, 1, cache_size] reads row 0 in both fused kernels.
+  {
+    ::ml_drift::GpuModel m5_model = build_masked_prefill_model(
+        m5_metal4, ::ml_drift::BHWC(1, 1, 1, kCacheSize));
+    ASSERT_EQ(m5_model.nodes.size(), 1u);
+    EXPECT_EQ(m5_model.nodes[0].name, "flash_prefill_sdpa_mpp");
+    EXPECT_THAT(m5_model.nodes[0].gpu_operation->code_,
+                testing::ContainsRegex(R"(col_base >> 2[^\n]*\+ \(0\)\))"));
+    EXPECT_THAT(
+        m5_model.nodes[0].gpu_operation->code_,
+        testing::Not(testing::ContainsRegex(
+            R"(col_base >> 2[^\n]*\+ \(X_row[01]\)\))")));
+
+    ::ml_drift::GpuModel m4_model = build_masked_prefill_model(
+        m4_metal4, ::ml_drift::BHWC(1, 1, 1, kCacheSize));
+    ASSERT_EQ(m4_model.nodes.size(), 1u);
+    EXPECT_EQ(m4_model.nodes[0].name, "flash_prefill_sdpa");
+    EXPECT_THAT(m4_model.nodes[0].gpu_operation->code_,
+                testing::ContainsRegex(R"(msl0_0[^\n]*\+ \(0\)\))"));
+    EXPECT_THAT(m4_model.nodes[0].gpu_operation->code_,
+                testing::Not(testing::ContainsRegex(
+                    R"(msl0_0[^\n]*\+ \(X_row\)\))")));
+  }
+
+  // Per-token mask [1, 1, T, cache_size] reads each query's row.
+  {
+    ::ml_drift::GpuModel m5_model = build_masked_prefill_model(
+        m5_metal4, ::ml_drift::BHWC(1, 1, kTokens, kCacheSize));
+    ASSERT_EQ(m5_model.nodes.size(), 1u);
+    EXPECT_EQ(m5_model.nodes[0].name, "flash_prefill_sdpa_mpp");
+    EXPECT_THAT(m5_model.nodes[0].gpu_operation->code_,
+                testing::ContainsRegex(R"(col_base >> 2[^\n]*\+ \(X_row0\)\))"));
+    EXPECT_THAT(m5_model.nodes[0].gpu_operation->code_,
+                testing::ContainsRegex(R"(col_base >> 2[^\n]*\+ \(X_row1\)\))"));
+    EXPECT_THAT(m5_model.nodes[0].gpu_operation->code_,
+                testing::HasSubstr("m_prev0 = -1.0e10f"));
+    EXPECT_THAT(m5_model.nodes[0].gpu_operation->code_,
+                testing::HasSubstr("m_prev1 = -1.0e10f"));
+    EXPECT_THAT(m5_model.nodes[0].gpu_operation->code_,
+                testing::HasSubstr("= -1.0e20f;"));
+
+    ::ml_drift::GpuModel m4_model = build_masked_prefill_model(
+        m4_metal4, ::ml_drift::BHWC(1, 1, kTokens, kCacheSize));
+    ASSERT_EQ(m4_model.nodes.size(), 1u);
+    EXPECT_EQ(m4_model.nodes[0].name, "flash_prefill_sdpa");
+    EXPECT_THAT(m4_model.nodes[0].gpu_operation->code_,
+                testing::ContainsRegex(R"(msl0_0[^\n]*\+ \(X_row\)\))"));
+  }
+
+  // Unsupported masks (batched, per-head, mismatched width, or shorter than
+  // cache) fall back to the decomposed SDPA graph instead of reading out of
+  // bounds or mis-indexing a kBHWC tensor with 3-arg reads.
+  for (const ::ml_drift::BHWC& bad_mask : {
+           ::ml_drift::BHWC(2, 1, kTokens, kCacheSize),
+           ::ml_drift::BHWC(1, kQHeads, kTokens, kCacheSize),
+           ::ml_drift::BHWC(1, 1, kTokens / 2, kCacheSize),
+           ::ml_drift::BHWC(1, 1, kTokens, kCacheSize / 2),
+       }) {
+    ::ml_drift::GpuModel m5_model =
+        build_masked_prefill_model(m5_metal4, bad_mask);
+    EXPECT_GT(m5_model.nodes.size(), 1u);
+    for (const auto& node : m5_model.nodes) {
+      EXPECT_NE(node.name, "flash_prefill_sdpa_mpp");
+      EXPECT_NE(node.name, "flash_prefill_sdpa");
+    }
+  }
 }
 
 }  // namespace

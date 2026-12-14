@@ -15,6 +15,7 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//litert/build_common:litert_build_defs.bzl", "symbol_opts")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//third_party/odml:license"],
@@ -152,6 +153,15 @@ cc_library(
         ":interpreter_handler",
         ":model_metadata_lib",
         ":tflite_input_manager",
+        "//litert/c/internal:litert_logging",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_tflite_error_status_builder",
+        "//tflite:framework",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/core:cc_api_stable",
+        "//tflite/profiling/proto:model_runtime_info_cc",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:check",
@@ -159,19 +169,14 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
-        # copybara:uncomment_begin(google-only)
-        # "//third_party/odml/infra/ml_drift_delegate:ml_drift_delegate_provider",
-        # copybara:uncomment_end
-        "//litert/c/internal:litert_logging",
-        "//litert/cc:litert_expected",
-        "//litert/cc:litert_macros",
-        "//litert/cc/internal:litert_tflite_error_status_builder",
-        "//tflite/profiling/proto:model_runtime_info_cc",
-        "//tflite:framework",
-        "//tflite/c:c_api_types",
-        "//tflite/c:common",
-        "//tflite/core:cc_api_stable",
     ] + select({
+        "//litert:build_for_3p": [],
+        "//conditions:default": [
+            # copybara:uncomment_begin(google-only)
+            # "//third_party/odml/infra/ml_drift_delegate:ml_drift_delegate_provider",
+            # copybara:uncomment_end
+        ],
+    }) + select({
         "//litert:without_builtin_ops": [],
         "//conditions:default": ["//tflite/kernels:builtin_ops"],
     }) + [
@@ -197,6 +202,7 @@ cc_library(
 cc_binary(
     name = "culprit_finder_main",
     srcs = ["culprit_finder_main.cc"],
+    linkopts = symbol_opts(),
     deps = [
         ":culprit_finder_lib",
         "//litert/c/internal:litert_logging",

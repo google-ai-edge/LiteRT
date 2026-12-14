@@ -621,6 +621,107 @@ TEST(QuantDecodeAttentionTest, OneLaunchHasTheTwoLaunchesBits) {
   }
 }
 
+TEST(QuantDecodeAttentionTest,
+     OneLaunchMultiRowSplitKStressMatchesTwoLaunches) {
+  // Multi-row split-K launches that fit in the device SM count exercise
+  // QuantDecodeAttentionChunks directly, where ws_m and ws_l interleave rows
+  // across shared 32B L1 cache sectors. Repeated back-to-back launches over a
+  // dirtied, reused workspace must match the two-launch path bit for bit.
+  struct Case {
+    int bits;
+    int cache_len;
+    int rows;
+    int mask_rows;
+    bool bf16;
+  };
+  uint32_t seed = 950;
+  for (const Case c :
+       {Case{8, 256, 8, 8, false}, Case{8, kRing, 8, 8, true},
+        Case{4, 1024, 4, 4, false}, Case{4, kRing, 8, 4, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "bits=" << c.bits << " cache_len=" << c.cache_len
+                 << " rows=" << c.rows << " mask_rows=" << c.mask_rows
+                 << " bf16=" << c.bf16);
+    Random random(seed++);
+    const LiteRtNvidiaQuantAttentionParams params = {
+        0.006f, c.bits == 8 ? 0.039f : 0.3825f, c.bits == 8 ? 0.0518f : 0.7136f,
+        c.bits};
+    const Caches caches = RandomCaches(c.cache_len, c.bits, &random);
+    const auto k = Upload(StoredCache(caches.k, c.bits));
+    const auto v = Upload(StoredCache(caches.v, c.bits));
+    const size_t result_elems = static_cast<size_t>(kHeads) * c.rows * kDepth;
+    const size_t result_bytes = result_elems * 2;
+    const size_t workspace_bytes = LiteRtNvidiaDecodeAttentionWorkspaceBytes(
+        kHeads, c.rows, c.cache_len, kDepth);
+    auto workspace = AllocateCuda(workspace_bytes);
+    auto state_workspace = AllocateCuda(workspace_bytes);
+    // Pre-fill the reused workspace with 0xFF (NaN floats) to expose any stale
+    // partial read.
+    ASSERT_EQ(cudaMemset(state_workspace.get(), 0xff, workspace_bytes),
+              cudaSuccess);
+    const auto state = AttentionState(c.rows);
+    constexpr int kLaunches = 16;
+    std::vector<CudaAllocation> qs;
+    std::vector<CudaAllocation> masks;
+    std::vector<CudaAllocation> outs;
+    std::vector<CudaAllocation> expecteds;
+    qs.reserve(kLaunches);
+    masks.reserve(kLaunches);
+    outs.reserve(kLaunches);
+    expecteds.reserve(kLaunches);
+    for (int launch = 0; launch < kLaunches; ++launch) {
+      const Query query = RandomQuery(c.rows, params.q_scale, c.bf16, &random);
+      std::vector<uint8_t> mask(static_cast<size_t>(c.mask_rows) * c.cache_len,
+                                0);
+      for (int r = 0; r < c.mask_rows; ++r) {
+        uint8_t* row = mask.data() + static_cast<size_t>(r) * c.cache_len;
+        const int visible = random.Int(1, c.cache_len);
+        if ((launch + r) % 3 == 0) {
+          std::fill(row, row + visible, 1);
+        } else {
+          for (int j = 0; j < c.cache_len; ++j) {
+            row[j] = ((j + launch + r) % 5) != 0 ? 1 : 0;
+          }
+        }
+      }
+      qs.push_back(Upload(query.bits));
+      masks.push_back(Upload(mask));
+      outs.push_back(AllocateCuda(result_bytes));
+      expecteds.push_back(AllocateCuda(result_bytes));
+    }
+    // Queue all one-launch invocations back-to-back without host syncs in
+    // between, reusing state_workspace and state.
+    for (int launch = 0; launch < kLaunches; ++launch) {
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchQuantDecodeAttentionUpdate(
+              qs[launch].get(), c.bf16, k.get(), v.get(), /*token=*/nullptr,
+              &params, static_cast<const bool*>(masks[launch].get()),
+              c.mask_rows, kHeads, c.rows, c.cache_len, kDepth,
+              -std::numeric_limits<float>::infinity(), outs[launch].get(),
+              state_workspace.get(), state.get(), nullptr),
+          cudaSuccess);
+    }
+    for (int launch = 0; launch < kLaunches; ++launch) {
+      ASSERT_EQ(LiteRtNvidiaLaunchQuantDecodeAttention(
+                    qs[launch].get(), c.bf16, k.get(), v.get(), &params,
+                    static_cast<const bool*>(masks[launch].get()), c.mask_rows,
+                    kHeads, c.rows, c.cache_len, kDepth,
+                    -std::numeric_limits<float>::infinity(),
+                    expecteds[launch].get(), workspace.get(), nullptr),
+                cudaSuccess);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (int launch = 0; launch < kLaunches; ++launch) {
+      SCOPED_TRACE(::testing::Message() << "launch " << launch);
+      ASSERT_EQ(Download<uint16_t>(outs[launch], result_elems),
+                Download<uint16_t>(expecteds[launch], result_elems));
+    }
+    const std::vector<uint32_t> counters =
+        Download<uint32_t>(state, static_cast<size_t>(kHeads) * c.rows);
+    EXPECT_EQ(counters, std::vector<uint32_t>(counters.size(), 0));
+  }
+}
+
 TEST(QuantDecodeAttentionTest, WritesTheTokenBeforeItAttends) {
   // A decode step's cache update inside the attention's launches: the caches
   // and the result are those of the cache write followed by the attention,
@@ -888,7 +989,7 @@ void RunTiled(const TiledCase& c, uint32_t seed) {
   ASSERT_EQ(LiteRtNvidiaLaunchTiledQuantAttention(
                 &shape, &params, q_half.get(), k.get(), v.get(), k_new.get(),
                 v_new.get(), static_cast<const bool*>(mask_device.get()), fill,
-                out.get(), workspace.get(), nullptr),
+                out.get(), c.bf16, workspace.get(), nullptr),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
@@ -918,13 +1019,114 @@ void RunTiled(const TiledCase& c, uint32_t seed) {
       }
     }
   }
-  const auto actual = BitsToFloats(Download<uint16_t>(out, q_count), false);
-  // The kernel multiplies FP16 weights and values and sums chains of them in
-  // FP16.
+  const auto actual = BitsToFloats(Download<uint16_t>(out, q_count), c.bf16);
   const auto errors = CompareRows(actual, expected, kDepth, 0.02f);
   EXPECT_TRUE(RowsMatch(errors))
       << errors.rows_off << " of " << errors.rows
       << " rows are off, the largest error is " << errors.max_error;
+}
+
+// Verifies native BF16 output in LiteRtNvidiaLaunchTiledQuantAttention across
+// single-split (direct write), multi-split (CombineKernel), and blind rows
+// (BlindRowsKernel), proving single-rounding from FP32 -> BF16 (0x3F81) where
+// FP32 -> FP16 -> BF16 double rounding produces 0x3F82.
+TEST(QuantTiledAttentionTest, NativeBf16OutputAvoidsHalfDoubleRounding) {
+  if (!LiteRtNvidiaTiledAttentionAvailable()) {
+    GTEST_SKIP() << "the device does not run the tensor-core kernels";
+  }
+  // Exact FP32 average = 4143 / 4096 = 1 + 11.75/1024:
+  //   - direct FP32 -> BF16 rounds down to 0x3F81 (1.0078125),
+  //   - FP32 -> FP16 rounds up to 1 + 12/1024 (midpoint), then FP16 -> BF16
+  //     ties-to-even rounds up to 0x3F82 (1.015625).
+  constexpr float kVScale = 1.0f / 64.0f;
+  const uint16_t kDirectBf16 = FloatToBf16Bits(4143.0f / 4096.0f);
+  const uint16_t kDoubleRoundedBf16 =
+      FloatToBf16Bits(HalfBitsToFloat(FloatToHalfBits(4143.0f / 4096.0f)));
+  ASSERT_EQ(kDirectBf16, 0x3F81u);
+  ASSERT_EQ(kDoubleRoundedBf16, 0x3F82u);
+
+  struct ShapeCase {
+    int rows;
+    int cache_len;
+  };
+  // rows=2048, cache_len=64 -> splits=1 (direct kernel write);
+  // rows=128, cache_len=1024 -> splits>1 (CombineKernel write).
+  for (const ShapeCase sc : {ShapeCase{2048, 64}, ShapeCase{128, 1024}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << sc.rows << " cache_len=" << sc.cache_len);
+    const LiteRtNvidiaAttentionShape shape = {kHeads, sc.rows,      128,
+                                              kDepth, sc.cache_len, 0};
+    const LiteRtNvidiaQuantAttentionParams params = {1.0f, 1.0f, kVScale, 8};
+    ASSERT_TRUE(LiteRtNvidiaTiledQuantAttentionSupports(&shape, 8));
+
+    const size_t q_count = static_cast<size_t>(kHeads) * sc.rows * kDepth;
+    const std::vector<uint16_t> q_half_host(q_count, 0);
+    Caches caches(kHeads, sc.cache_len, kDepth);
+    std::fill(caches.k.begin(), caches.k.end(), 0);
+    std::fill(caches.v.begin(), caches.v.end(), 0);
+    for (int h = 0; h < kHeads; ++h) {
+      for (int d = 0; d < kDepth; ++d) {
+        for (int j = 0; j < 64; ++j) {
+          caches.v[(static_cast<size_t>(h) * kDepth + d) * sc.cache_len + j] =
+              static_cast<int8_t>(j < 47 ? 65 : 64);
+        }
+      }
+    }
+    // Mask rows 0..126 see keys 0..63; mask row 127 is blind (gets zero).
+    std::vector<uint8_t> mask(static_cast<size_t>(128) * sc.cache_len, 0);
+    for (int r = 0; r < 127; ++r) {
+      std::fill_n(mask.begin() + static_cast<size_t>(r) * sc.cache_len, 64, 1);
+    }
+
+    const auto d_q = Upload(q_half_host);
+    const auto d_k = Upload(StoredCache(caches.k, 8));
+    const auto d_v = Upload(StoredCache(caches.v, 8));
+    const auto d_mask = Upload(mask);
+    auto d_out_bf16 = AllocateCuda(q_count * 2);
+    auto d_out_fp16 = AllocateCuda(q_count * 2);
+    auto d_out_double = AllocateCuda(q_count * 2);
+    auto d_ws =
+        AllocateCuda(LiteRtNvidiaTiledQuantAttentionWorkspaceBytes(&shape));
+    ASSERT_EQ(cudaMemset(d_out_bf16.get(), 0xff, q_count * 2), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_fp16.get(), 0xff, q_count * 2), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_double.get(), 0xff, q_count * 2), cudaSuccess);
+
+    ASSERT_EQ(LiteRtNvidiaLaunchTiledQuantAttention(
+                  &shape, &params, d_q.get(), d_k.get(), d_v.get(), nullptr,
+                  nullptr, static_cast<const bool*>(d_mask.get()), kSdpaFill,
+                  d_out_bf16.get(), /*out_bf16=*/true, d_ws.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchTiledQuantAttention(
+                  &shape, &params, d_q.get(), d_k.get(), d_v.get(), nullptr,
+                  nullptr, static_cast<const bool*>(d_mask.get()), kSdpaFill,
+                  d_out_fp16.get(), /*out_bf16=*/false, d_ws.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchHalfToBf16(d_out_fp16.get(), q_count,
+                                           d_out_double.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto got_bf16 = Download<uint16_t>(d_out_bf16, q_count);
+    const auto got_double = Download<uint16_t>(d_out_double, q_count);
+    for (int h = 0; h < kHeads; ++h) {
+      for (const int r : {0, 126, 127, sc.rows - 2, sc.rows - 1}) {
+        const bool blind = (r % 128) == 127;
+        for (int d = 0; d < kDepth; ++d) {
+          const size_t idx =
+              (static_cast<size_t>(h) * sc.rows + r) * kDepth + d;
+          if (blind) {
+            EXPECT_EQ(got_bf16[idx], 0u)
+                << "h=" << h << " r=" << r << " d=" << d;
+          } else {
+            EXPECT_EQ(got_bf16[idx], kDirectBf16)
+                << "h=" << h << " r=" << r << " d=" << d;
+            EXPECT_EQ(got_double[idx], kDoubleRoundedBf16)
+                << "h=" << h << " r=" << r << " d=" << d;
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(QuantTiledAttentionTest, GlobalLayerOfAPrefillChunk) {

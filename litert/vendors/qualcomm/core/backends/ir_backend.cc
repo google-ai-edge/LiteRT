@@ -11,6 +11,7 @@
 
 #include "IR/QnnIrGraph.h"  // from @qairt
 #include "QnnBackend.h"  // from @qairt
+#include "QnnCommon.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -68,6 +69,16 @@ GraphConfigBuilder IrBackend::BuildGraphConfigs(
       QNN_IR_GRAPH_SERIALIZATION_TYPE_FLAT_BUFFER;
   custom_config.serializationOption.outputPath = dlc_path.c_str();
   config_builder.AddCustomConfig(custom_config);
+
+// QNN_IR_GRAPH_CONFIG_OPTION_TARGET_BACKEND is available since QAIRT 2.53
+#if (QNN_API_VERSION_MAJOR > 2) || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 42)
+  QnnIrGraph_CustomConfig_t backend_config = QNN_IR_GRAPH_CUSTOM_CONFIG_INIT;
+  backend_config.option = QNN_IR_GRAPH_CONFIG_OPTION_TARGET_BACKEND;
+  backend_config.targetBackendOption.backendName =
+      BackendTypeToIrName(options.GetBackendType());
+  config_builder.AddCustomConfig(backend_config);
+#endif
 
   return config_builder;
 }

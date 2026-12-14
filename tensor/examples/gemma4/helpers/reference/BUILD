@@ -24,6 +24,7 @@ package(
 py_library(
     name = "utils",
     srcs = ["utils.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         "//third_party/py/numpy",
     ],
@@ -32,6 +33,7 @@ py_library(
 py_library(
     name = "rmsnorm_lib",
     srcs = ["rmsnorm.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         "//third_party/py/numpy",
     ],
@@ -40,6 +42,7 @@ py_library(
 py_binary(
     name = "rmsnorm",
     srcs = ["rmsnorm.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":rmsnorm_lib",
     ],
@@ -48,6 +51,7 @@ py_binary(
 py_library(
     name = "rope_lib",
     srcs = ["rope.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":utils",
         "//third_party/py/numpy",
@@ -57,6 +61,7 @@ py_library(
 py_binary(
     name = "rope",
     srcs = ["rope.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":rope_lib",
     ],
@@ -65,6 +70,7 @@ py_binary(
 py_library(
     name = "feed_forward_network_lib",
     srcs = ["feed_forward_network.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":utils",
         "//third_party/py/numpy",
@@ -74,6 +80,7 @@ py_library(
 py_binary(
     name = "feed_forward_network",
     srcs = ["feed_forward_network.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":feed_forward_network_lib",
     ],
@@ -82,6 +89,7 @@ py_binary(
 py_library(
     name = "attention_lib",
     srcs = ["attention.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":rmsnorm_lib",
         ":rope_lib",
@@ -93,6 +101,7 @@ py_library(
 py_binary(
     name = "attention",
     srcs = ["attention.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":attention_lib",
     ],
@@ -101,6 +110,7 @@ py_binary(
 py_library(
     name = "transformer_lib",
     srcs = ["transformer.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":attention_lib",
         ":feed_forward_network_lib",
@@ -113,6 +123,7 @@ py_library(
 py_binary(
     name = "transformer",
     srcs = ["transformer.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":transformer_lib",
     ],
@@ -121,6 +132,7 @@ py_binary(
 py_library(
     name = "gemma4_graph_lib",
     srcs = ["gemma4_graph.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":rmsnorm_lib",
         ":transformer_lib",
@@ -132,6 +144,7 @@ py_library(
 py_binary(
     name = "gemma4_graph",
     srcs = ["gemma4_graph.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":gemma4_graph_lib",
     ],

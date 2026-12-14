@@ -310,41 +310,46 @@ bool AnalyzePrelu(DecompositionContext& ctx) {
   auto& p = ctx.p;
   const auto type = p.data.type;
   const auto& shape = p.data.shape;
+  const DataType expected_alpha_type =
+      type == DataType::int16_t ? DataType::int8_t : type;
   Shape expected;
   if (ctx.in.size() != 2 || !ctx.Add(0) || !ctx.Add(1) || !ctx.SameShape() ||
-      p.inputs[1].type != type || p.inputs[1].complex != p.data.complex ||
-      p.output.type != type || (p.data.scalar && !p.inputs[1].scalar) ||
+      p.inputs[1].type != expected_alpha_type ||
+      p.inputs[1].complex != p.data.complex || p.output.type != type ||
+      (p.data.scalar && !p.inputs[1].scalar) ||
       !Broadcast({shape, p.inputs[1].shape}, expected) || expected != shape)
     return ctx.Reject(
-        "PRELU requires compatible alpha broadcasting and matching types");
+        "PRELU requires compatible alpha broadcasting and valid operand types");
   if (type == DataType::int8_t || type == DataType::int16_t) {
     const double scales[] = {p.data.scale / p.output.scale,
                              p.data.scale * p.inputs[1].scale / p.output.scale};
-    const int64_t prod_bound = int64_t{32768} * 32768;
+    const int64_t alpha_min = int64_t{-128} - p.inputs[1].zero_point;
+    const int64_t alpha_max = int64_t{127} - p.inputs[1].zero_point;
+    const int64_t prod_min =
+        std::min(int64_t{-32768} * alpha_max, int64_t{32767} * alpha_min);
+    const int64_t prod_max =
+        std::max(int64_t{-32768} * alpha_min, int64_t{32767} * alpha_max);
     const AccumulatorRange ranges[] = {
         type == DataType::int16_t ? AccumulatorRange{-32768, 32767}
                                   : AccumulatorRange{-128 - p.data.zero_point,
                                                      127 - p.data.zero_point},
         type == DataType::int16_t
-            ? AccumulatorRange{static_cast<int32_t>(-prod_bound),
-                               static_cast<int32_t>(prod_bound)}
+            ? AccumulatorRange{static_cast<int32_t>(prod_min),
+                               static_cast<int32_t>(prod_max)}
             : AccumulatorRange{-65025, 65025}};
     for (int i = 0; i < 2; ++i) {
       auto scale = MakeScale32(scales[i]);
       const bool ok =
           type == DataType::int16_t
-              ? (scale && CanEmitNativeRescale(
-                              *scale, i == 0 ? int64_t{-32768} : -prod_bound,
-                              i == 0 ? int64_t{32767} : prod_bound))
+              ? (scale && CanEmitNativeRescale(*scale, ranges[i].minimum,
+                                               ranges[i].maximum))
               : (scale && IsScale32RangeValid(*scale, ranges[i].minimum,
                                               ranges[i].maximum));
       if (!ok) return ctx.Reject("PRELU rescale range is not proven");
       p.scales.push_back(*scale);
       p.ranges.push_back(ranges[i]);
-      p.min64.push_back(i == 0 || type == DataType::int8_t ? ranges[i].minimum
-                                                           : -prod_bound);
-      p.max64.push_back(i == 0 || type == DataType::int8_t ? ranges[i].maximum
-                                                           : prod_bound);
+      p.min64.push_back(ranges[i].minimum);
+      p.max64.push_back(ranges[i].maximum);
     }
   }
   return true;
@@ -1622,6 +1627,10 @@ ResId EmitComparisonOrActivationDecomposition(tfsc::tosa::Graph& g,
       auto a = p.inputs[1].shape;
       a.insert(a.begin(), rank - a.size(), 1);
       auto alpha = g.AddCastOperator(v[1], TT(DataType::int32_t, a));
+      if (p.inputs[1].zero_point != 0) {
+        alpha = g.AddSubOperator(alpha, scalar(p.inputs[1].zero_point),
+                                 TT(DataType::int32_t, a));
+      }
       auto product = multiply(centered, alpha, wide);
       auto positive = EmitNativeRescale(
           g, centered, DataType::int32_t, DataType::int16_t, shape, 0, 0,

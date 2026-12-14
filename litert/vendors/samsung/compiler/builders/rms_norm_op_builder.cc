@@ -44,8 +44,9 @@ Expected<OpWrapper> BuildRmsNormOp(const LiteRtCompilerContext* ctx,
 
   auto input_dimensions = GetDimensions(op.Inputs()[kInputIndex]);
 
-  int8_t axis = static_cast<int8_t>(input_dimensions.size() - 1);
-  op_wrapper.AddParam("axis", std::vector<int8_t>{axis});
+  // Normalize over the last axis. The backend only accepts int32 params.
+  int32_t axis = static_cast<int32_t>(input_dimensions.size()) - 1;
+  op_wrapper.AddParam("axis", std::vector<int32_t>{axis});
 
   const uint8_t* impl_attributes = nullptr;
   int32_t impl_attributes_size = 0;

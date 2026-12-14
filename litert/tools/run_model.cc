@@ -80,6 +80,10 @@ ABSL_FLAG(std::string, accelerator, "cpu",
           "included as a fallback.");
 ABSL_FLAG(std::string, gpu_precision, "auto",
           "GPU precision option [auto|fp16|fp32].");
+ABSL_FLAG(bool, gpu_delegation_check_only, false,
+          "Report whether the model is fully delegated to the GPU instead of "
+          "running it. With the WebGPU backend the check needs no GPU, so it "
+          "also works on hosts without one. Requires --accelerator=gpu.");
 ABSL_FLAG(size_t, signature_index, 0, "Index of the signature to run.");
 ABSL_FLAG(bool, load_selected_signature_only, false,
           "Only load the signature selected by --signature_index. When false, "
@@ -439,6 +443,12 @@ Expected<Options> GetOptions(
       return Error(kLiteRtStatusErrorInvalidArgument,
                    "Invalid gpu_precision flag value.");
     }
+    if (absl::GetFlag(FLAGS_gpu_delegation_check_only)) {
+      LITERT_RETURN_IF_ERROR(gpu_opts.SetPartitionOnly(true));
+    }
+  } else if (absl::GetFlag(FLAGS_gpu_delegation_check_only)) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "--gpu_delegation_check_only requires --accelerator=gpu.");
   }
 
   const std::string kernel_mode_str = absl::GetFlag(FLAGS_cpu_kernel_mode);
@@ -727,6 +737,35 @@ Expected<void> RunModel() {
   LITERT_ASSIGN_OR_RETURN(auto options, GetOptions(selected_signature_key));
   LITERT_ASSIGN_OR_RETURN(auto compiled_model,
                           CompiledModel::Create(env, model_path, options));
+
+  if (absl::GetFlag(FLAGS_gpu_delegation_check_only)) {
+    // The model can't be run: only report how it was partitioned.
+    //
+    // The CPU is always a fallback, so without a GPU accelerator the model is
+    // compiled for the CPU alone, which is not what was asked to be checked.
+    LITERT_ASSIGN_OR_RETURN(const auto metrics,
+                            compiled_model.GetDelegationMetrics());
+    const auto gpu = std::find_if(
+        metrics.accelerators.begin(), metrics.accelerators.end(),
+        [](const CompiledModel::AcceleratorDelegationMetrics& accelerator) {
+          return accelerator.hardware_type & kLiteRtHwAcceleratorGpu;
+        });
+    if (gpu == metrics.accelerators.end()) {
+      return Error(kLiteRtStatusErrorNotFound,
+                   "No GPU accelerator was applied to the model, so the GPU "
+                   "delegation can't be checked.");
+    }
+    ABSL_LOG(INFO) << gpu->accelerator_name << ": " << gpu->delegated_node_count
+                   << " of " << metrics.total_node_count << " ops delegated in "
+                   << gpu->partition_count << " partition(s).";
+    LITERT_ASSIGN_OR_RETURN(const bool fully_delegated,
+                            compiled_model.IsNonCpuFullyAccelerated());
+    ABSL_LOG(INFO) << (fully_delegated
+                           ? "The model is fully delegated."
+                           : "The model is not fully delegated: some ops are "
+                             "left to the CPU.");
+    return {};
+  }
 
   size_t signature_index = requested_signature_index;
   if (selected_signature_key.has_value()) {

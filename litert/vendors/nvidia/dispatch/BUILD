@@ -265,6 +265,32 @@ cc_library(
 )
 
 cuda_library(
+    name = "mask_fill_kernel_cuda",
+    srcs = ["mask_fill_kernel.cu"],
+    hdrs = ["mask_fill_kernel.h"],
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = ["@local_cuda//:cuda_runtime"],
+)
+
+cc_import(
+    name = "mask_fill_kernel_archive",
+    static_library = ":mask_fill_kernel_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "mask_fill_kernel",
+    hdrs = ["mask_fill_kernel.h"],
+    tags = ["manual"],
+    deps = [
+        ":mask_fill_kernel_archive",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+cuda_library(
     name = "step_sample_kernel_cuda",
     srcs = ["step_sample_kernel.cu"],
     hdrs = ["step_sample_kernel.h"],
@@ -320,7 +346,10 @@ litert_dispatch_api(
     name = "dispatch_api",
     srcs = ["dispatch_api.cc"],
     hdrs = [
+        "draft_chain.h",
+        "fused_topk_registry.h",
         "in_place_state.h",
+        "logits_snapshot.h",
         "tensor_buffer_layout.h",
         "tensor_buffer_view.h",
         "//litert/vendors/c:litert_dispatch.h",
@@ -357,6 +386,7 @@ litert_dispatch_api(
         ":dispatch_profiler",
         ":greedy_sampler_c_api",
         ":greedy_sampler_kernel",
+        ":mask_fill_kernel",
         ":runtime_cache",
         ":step_feed_kernel",
         ":step_sample_kernel",
@@ -405,6 +435,7 @@ litert_dispatch_api(
         "//litert/vendors/nvidia/compiler:qsa_attention_plugin",
         "//litert/vendors/nvidia/compiler:quant_attention_plugin",
         "//litert/vendors/nvidia/compiler:quant_linear_plugin",
+        "//litert/vendors/nvidia/compiler:rotated_linear_gemm_group_plugin",
         "//litert/vendors/nvidia/compiler:slot_plugins",
         "//litert/vendors/nvidia/compiler:subbyte_gemv_plugin",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_plugin",
@@ -426,6 +457,42 @@ cc_test(
     ],
     deps = [
         "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Multi-row top-k fusion registry state machine: needs no GPU.
+cc_test(
+    name = "fused_topk_registry_test",
+    srcs = [
+        "fused_topk_registry.h",
+        "fused_topk_registry_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Device logits snapshot buffer-coherence state machine: needs no GPU.
+cc_test(
+    name = "logits_snapshot_test",
+    srcs = [
+        "logits_snapshot.h",
+        "logits_snapshot_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Round-deep MTP draft chain bookkeeping state machine: needs no GPU.
+cc_test(
+    name = "draft_chain_test",
+    srcs = [
+        "draft_chain.h",
+        "draft_chain_test.cc",
+    ],
+    deps = [
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -485,6 +552,7 @@ cc_test(
         "//litert/core/util:tensor_type_util",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:quant_attention_test_graph",
         "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
         "//litert/vendors/nvidia/trtllm:quant_attention_reference",
@@ -534,6 +602,7 @@ cc_test(
         "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
         "//litert/vendors/nvidia/trtllm:gated_delta_reference",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:qsa_reference",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",
@@ -559,7 +628,9 @@ cc_test(
     }),
     deps = [
         ":dispatch_api",
+        ":greedy_sampler_c_api",
         ":token_table_c_api",
+        ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
@@ -617,6 +688,28 @@ cc_test(
     }),
     deps = [
         ":step_feed_kernel",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "mask_fill_kernel_test",
+    srcs = ["mask_fill_kernel_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":mask_fill_kernel",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

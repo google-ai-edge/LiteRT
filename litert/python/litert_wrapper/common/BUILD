@@ -54,6 +54,7 @@ cc_library(
 # py_test(
 #     name = "litert_wrapper_utils_test",
 #     srcs = ["litert_wrapper_utils_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":_litert_wrapper_utils_test_helper",
 #         "@com_google_protobuf//:protobuf_python:use_fast_cpp_protos",  # Automatically added go/proto_python_upb_flip

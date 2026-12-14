@@ -98,11 +98,7 @@ class SelectV2 : public TestGraph {
 
   bool HasReference() const override { return true; }
 
-  ConformanceSpec GetConformanceSpec() const override {
-    ConformanceSpec spec;
-    spec.comparator_kind = ConformanceComparatorKind::kExact;
-    return spec;
-  }
+  ConformanceSpec GetConformanceSpec() const override { return ExactSpec(); }
 
   Expected<VarBuffers> MakeInputs(
       DefaultDevice& device,
@@ -137,16 +133,9 @@ class SelectV2 : public TestGraph {
     auto [cond, x, y] = ref_inputs;
     auto [output] = ref_outputs;
 
-    litert::internal::ReferenceSelect<T>(
-        cond.data.data(),
-        reinterpret_cast<const int32_t*>(params_.cond_shape.data()),
-        static_cast<int>(kRank), x.data.data(),
-        reinterpret_cast<const int32_t*>(params_.x_shape.data()),
-        static_cast<int>(kRank), y.data.data(),
-        reinterpret_cast<const int32_t*>(params_.y_shape.data()),
-        static_cast<int>(kRank), output.data.data(),
-        reinterpret_cast<const int32_t*>(params_.output_shape.data()),
-        static_cast<int>(kRank));
+    LITERT_RETURN_IF_ERROR(litert::internal::ReferenceSelect<T>(
+        ToConstTensorView(cond), ToConstTensorView(x), ToConstTensorView(y),
+        ToTensorView(output)));
 
     return {};
   }
@@ -159,10 +148,8 @@ class SelectV2 : public TestGraph {
     using TensorTf = litert::tensor::Tensor<litert::tensor::TfLiteMixinTag>;
     std::vector<int32_t> cond_dims(params.cond_shape.begin(),
                                    params.cond_shape.end());
-    std::vector<int32_t> x_dims(params.x_shape.begin(),
-                                params.x_shape.end());
-    std::vector<int32_t> y_dims(params.y_shape.begin(),
-                                params.y_shape.end());
+    std::vector<int32_t> x_dims(params.x_shape.begin(), params.x_shape.end());
+    std::vector<int32_t> y_dims(params.y_shape.begin(), params.y_shape.end());
 
     TensorTf cond = litert::tensor::Create(
         std::string(kInputNames[0]), litert::tensor::Type::kBOOL, cond_dims);

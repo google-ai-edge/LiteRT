@@ -69,21 +69,46 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "transformer_ops_common",
+    srcs = ["transformer_ops_common.cc"],
+    hdrs = ["transformer_ops_common.h"],
+    deps = [
+        ":transformer_ops_graph",
+        "//tensor:buffer",
+        "//tensor:datatypes",
+        "//tensor/internal:graph",
+        "//tensor/utils:macros",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
+    name = "transformer_ops_nnpack",
+    srcs = ["transformer_ops_nnpack.cc"],
+    hdrs = ["transformer_ops_nnpack.h"],
+    deps = [
+        ":transformer_ops_common",
+        ":transformer_ops_graph",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:buffer",
+        "//tensor:datatypes",
+        "//tensor/backends/common_nnpack:conversion",
+        "//tensor/internal:graph",
+        "//tensor/utils:macros",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
 # copybara:uncomment_begin(google-only)
-#
-# cc_library(
-#     name = "transformer_ops_common",
-#     hdrs = ["transformer_ops_common.h"],
-#     deps = [
-#         "@com_google_absl//absl/status",
-#         "@com_google_absl//absl/strings",
-#         "@com_google_absl//absl/strings:str_format",
-#         "@com_google_absl//absl/strings:string_view",
-#         "@com_google_absl//absl/types:span",
-#         "//tensor/internal:graph",
-#         "//tensor/utils:macros",
-#     ],
-# )
 #
 # cc_library(
 #     name = "transformer_ops_execution_plan",
@@ -149,22 +174,12 @@ cc_library(
     hdrs = ["transformer_ops_xnnpack.h"],
     deps = [
         ":transformer_ops_graph",
-        "//tensor",
-        "//tensor:arithmetic",
-        "//tensor:buffer",
-        "//tensor:datatypes",
-        "//tensor/backends/common_nnpack:conversion",
+        ":transformer_ops_nnpack",
         "//tensor/backends/xnnpack:arithmetic",
         "//tensor/backends/xnnpack:conversion",
-        "//tensor/backends/xnnpack:utils",
         "//tensor/internal:graph",
         "//tensor/internal:mixin",
-        "//tensor/utils:macros",
         "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -174,21 +189,12 @@ cc_library(
     hdrs = ["transformer_ops_ynnpack.h"],
     deps = [
         ":transformer_ops_graph",
-        "//tensor",
-        "//tensor:arithmetic",
-        "//tensor:buffer",
-        "//tensor:datatypes",
-        "//tensor/backends/common_nnpack:conversion",
+        ":transformer_ops_nnpack",
         "//tensor/backends/ynnpack:arithmetic",
         "//tensor/backends/ynnpack:conversion",
         "//tensor/internal:graph",
         "//tensor/internal:mixin",
-        "//tensor/utils:macros",
         "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -250,6 +256,7 @@ cc_library(
 #         ":transformer_ops",
 #         ":transformer_ops_graph",
 #         ":transformer_ops_xnnpack",
+#         ":transformer_ops_ynnpack",
 #         "@com_google_googletest//:gtest_main",
 #         "@XNNPACK",
 #         "@com_google_absl//absl/status",
@@ -264,9 +271,11 @@ cc_library(
 #         "//tensor/backends/xnnpack:arithmetic",
 #         "//tensor/backends/xnnpack:conversion",
 #         "//tensor/backends/xnnpack:graph",
+#         "//tensor/backends/ynnpack:arithmetic",
 #         "//tensor/internal:graph",
 #         "//tensor/internal:mixin",
 #         "//tensor/runners/xnnpack:runner",
+#         "//tensor/runners/ynnpack:runner",
 #         "//tensor/utils:macros",
 #         "//tensor/utils:matchers",
 #     ],

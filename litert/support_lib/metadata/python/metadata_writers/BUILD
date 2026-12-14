@@ -1,4 +1,4 @@
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -8,11 +8,12 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "metadata_writer",
     srcs = [
         "metadata_writer.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":metadata_info",
@@ -24,11 +25,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "metadata_info",
     srcs = [
         "metadata_info.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":writer_utils",
@@ -37,11 +39,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "writer_utils",
     srcs = [
         "writer_utils.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//litert/support_lib/metadata:metadata_schema_py",
@@ -49,11 +52,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "image_classifier",
     srcs = [
         "image_classifier.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":metadata_info",
@@ -63,11 +67,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "object_detector",
     srcs = [
         "object_detector.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":metadata_info",
@@ -80,11 +85,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "image_segmenter",
     srcs = [
         "image_segmenter.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":metadata_info",
@@ -94,11 +100,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "nl_classifier",
     srcs = [
         "nl_classifier.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":metadata_info",
@@ -107,11 +114,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "audio_classifier",
     srcs = [
         "audio_classifier.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":metadata_info",
@@ -120,11 +128,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "bert_nl_classifier",
     srcs = [
         "bert_nl_classifier.py",
     ],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":metadata_info",

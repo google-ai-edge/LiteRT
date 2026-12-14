@@ -72,5 +72,28 @@ TEST(ExpandProductTest, WithValues) {
   EXPECT_THAT(f.captured, ElementsAre(4, 5, 5, 6));
 }
 
+TEST(TypeListTest, PrependTypeListPrependsElement) {
+  using EmptyPrepended = PrependTypeList<int, TypeList<>>::Type;
+  using NonEmptyPrepended = PrependTypeList<float, TypeList<int, double>>::Type;
+  static_assert(std::is_same_v<EmptyPrepended, TypeList<int>>);
+  static_assert(
+      std::is_same_v<NonEmptyPrepended, TypeList<float, int, double>>);
+  EXPECT_EQ(EmptyPrepended::kSize, 1);
+  EXPECT_EQ(NonEmptyPrepended::kSize, 3);
+}
+
+TEST(TypeListTest, RepeatTypeListRepeatsZeroOneAndMultipleTimes) {
+  using Zero = RepeatTypeList<int, 0>::Type;
+  using One = RepeatTypeList<int, 1>::Type;
+  using Three = RepeatTypeList<float, 3>::Type;
+  static_assert(std::is_same_v<Zero, TypeList<>>);
+  static_assert(std::is_same_v<One, TypeList<int>>);
+  static_assert(std::is_same_v<Three, TypeList<float, float, float>>);
+  static_assert(std::is_same_v<RepeatTypeListT<float, 3>, Three>);
+  EXPECT_EQ(Zero::kSize, 0);
+  EXPECT_EQ(One::kSize, 1);
+  EXPECT_EQ(Three::kSize, 3);
+}
+
 }  // namespace
 }  // namespace litert

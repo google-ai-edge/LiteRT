@@ -248,6 +248,14 @@ class Buffer {
   virtual void AppendConstituentBuffers(
       std::vector<const Buffer*>* /*out*/) const {}
 
+  // Returns true when `ReleaseMaterializedData()` evicts physical backing
+  // pages (e.g., `MADV_DONTNEED` on a file-backed mmap) while keeping the
+  // buffer's virtual address range stably reserved and backed by the same
+  // immutable bytes for the buffer's lifetime. Heap- or anonymous-mmap-backed
+  // buffers must return false so backends with pointer-keyed constant caches
+  // (such as YNNPACK) do not free virtual addresses that the allocator could
+  // later recycle.
+  virtual bool HasStableAddressAfterRelease() const { return false; }
   // Returns true when the buffer owns its immutable storage or
   // deterministically materializes from an immutable backing store, making it
   // safe for derived weight-concatenation caches to key entries by buffer

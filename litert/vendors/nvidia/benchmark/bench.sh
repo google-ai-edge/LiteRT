@@ -7,7 +7,7 @@
 # GPU memory with nvidia-smi for the memory metric. report.py turns run directories into tables.
 #
 # usage: bench.sh --model e2b|e4b|12b|26b|FILE --out DIR [options]
-#   --workload short|8k|16k|30k|32k|128k|256k  prefill tokens / decode tokens / context (default short;
+#   --workload short|4k|8k|16k|30k|32k|64k|128k|256k  prefill tokens / decode tokens / context (default short;
 #                                         1,024-token prefill batches throughout)
 #   --metric latency|memory|verify|cold   latency: the benchmark (default); memory: one benchmark
 #                                         iteration with GPU sampling and the CLI's peak RSS;
@@ -62,7 +62,7 @@ done
 if [[ -n $prompt_file ]]; then
   [[ -f $prompt_file && -r $prompt_file ]] || nb_die "Cannot read prompt file: $prompt_file"
 fi
-[[ $workload =~ ^(short|8k|16k|30k|32k|128k|256k)$ ]] || nb_die "Invalid workload"
+[[ $workload =~ ^(short|4k|8k|16k|30k|32k|64k|128k|256k)$ ]] || nb_die "Invalid workload"
 [[ $metric =~ ^(latency|memory|verify|cold)$ ]] || nb_die "Invalid metric"
 [[ $backend =~ ^(npu|gpu)$ ]] || nb_die "Invalid backend"
 model=$(nb_model_file "$model_arg")
@@ -83,12 +83,14 @@ fi
 # Workload presets: prefill tokens, decode tokens, context, iterations, warm-ups, prefill batch.
 case "$workload" in
   short) input=1024 output=256 context=2048 default_iterations=8 warmups=2 prefill=1024 ;;
-  8k) input=8192 output=256 context=9216 default_iterations=4 warmups=1 prefill=1024 ;;
-  16k) input=16384 output=256 context=17408 default_iterations=4 warmups=1 prefill=1024 ;;
+  4k) input=3072 output=256 context=4096 default_iterations=4 warmups=1 prefill=1024 ;;
+  8k) input=7168 output=256 context=8192 default_iterations=4 warmups=1 prefill=1024 ;;
+  16k) input=15360 output=256 context=16384 default_iterations=4 warmups=1 prefill=1024 ;;
   30k) input=30720 output=256 context=31744 default_iterations=4 warmups=1 prefill=1024 ;;
-  32k) input=32768 output=256 context=33792 default_iterations=4 warmups=1 prefill=1024 ;;
-  128k) input=128001 output=128 context=130048 default_iterations=4 warmups=1 prefill=1024 ;;
-  256k) input=256001 output=128 context=262144 default_iterations=4 warmups=1 prefill=1024 ;;
+  32k) input=31744 output=256 context=32768 default_iterations=4 warmups=1 prefill=1024 ;;
+  64k) input=64512 output=256 context=65536 default_iterations=4 warmups=1 prefill=1024 ;;
+  128k) input=130048 output=256 context=131072 default_iterations=4 warmups=1 prefill=1024 ;;
+  256k) input=261120 output=256 context=262144 default_iterations=4 warmups=1 prefill=1024 ;;
 esac
 if [[ -n $context_override ]]; then
   [[ $context_override =~ ^[1-9][0-9]*$ ]] || nb_die "--context must be a positive integer"

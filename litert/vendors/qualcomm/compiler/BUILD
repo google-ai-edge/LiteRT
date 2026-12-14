@@ -109,7 +109,6 @@ litert_dynamic_lib(
             "@qairt//:libQnnHtp.so",
             "@qairt//:libQnnIr.so",
             "@qairt//:libQnnLpai.so",
-            "@qairt//:libQnnSaver.so",
             "@qairt//:libQnnSystem.so",
             # copybara:uncomment_begin(google-only)
             # "@qairt//:linux_deps",

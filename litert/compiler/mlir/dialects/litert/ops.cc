@@ -735,11 +735,4 @@ void SubOp::getCanonicalizationPatterns(mlir::RewritePatternSet& patterns,
                SubSubLHSRHSLHS>(context);
 }
 
-void LITERTDialect::registerOps() {
-  addOperations<
-#define GET_OP_LIST
-#include "litert/compiler/mlir/dialects/litert/ops.cc.inc"  // IWYU pragma: keep
-      >();
-}
-
 }  // namespace litert

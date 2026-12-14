@@ -133,6 +133,7 @@ py_binary(
     srcs = ["generate_build_identifier.py"],
     main = "generate_build_identifier.py",
     tags = ["notap"],  # This should only be built as part of the related genrule.
+    # copybara:uncomment type_checking = False,
 )
 
 cc_library(
@@ -236,11 +237,9 @@ cc_test(
         ":cache_builder",
         ":serialization_schema",
         ":serialization_weight_cache",
-        ":testing_util",
         "//ml_drift_delegate/delegate:precision",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
-        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers//:runtime_cc",

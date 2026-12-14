@@ -163,6 +163,7 @@ py_test(
         "//litert/c:litert_model_types.h",
         "//litert/c:litert_op_code.h",
     ],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":_pywrap_litert_model",
         ":litert_model",
@@ -179,6 +180,7 @@ py_test(
     name = "litert_model_dispatch_test",
     srcs = ["litert_model_dispatch_test.py"],
     data = TESTDATA_MODELS,
+    # copybara:uncomment type_checking = False,
     deps = [
         ":litert_model",
         "@absl_py//absl/testing:absltest",
@@ -194,6 +196,7 @@ py_test(
     name = "litert_model_numerics_test",
     srcs = ["litert_model_numerics_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":litert_model",
         "//litert/python/litert_wrapper/compiled_model_wrapper:compiled_model",

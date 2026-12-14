@@ -19,7 +19,7 @@ config.json's "build" section (the machine's facts; the sequence is this script'
   litert_lm    {"startup_args": [...], "args": [...]}: the CLI build in litert_lm_dir; the script adds
                --override_repository=litert=<litert_dir> unless args name one
 Startup args hold the output bases (--output_user_root, --output_base, --[no]windows_enable_symlinks);
-args hold the build options (-c opt, --config=windows_arm64, --jobs, repository overrides, ...).
+args hold the build options (-c opt, --config=windows_x86_64 for litert_lm, --config=windows_arm64, --jobs, repository overrides, ...).
 #>
 param(
   [string]$Config,

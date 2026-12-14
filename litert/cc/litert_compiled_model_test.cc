@@ -206,7 +206,12 @@ TEST(CompiledModelTest, NpuSignatureSelectionPrunesMetadataOnCacheHit) {
   EXPECT_FALSE(compiled->GetInputBufferRequirements("unused", 0));
   LITERT_ASSERT_OK_AND_ASSIGN(auto cache_files,
                               internal::RecursiveListDir(cache_dir));
-  EXPECT_FALSE(cache_files.empty());
+  // The seeded model was found, so nothing was compiled or cached again.
+  EXPECT_THAT(cache_files,
+              ElementsAre(internal::Join(
+                  {cache_dir, internal::Stem(kModelFileName),
+                   std::to_string(cache_key.content_hash),
+                   std::to_string(cache_key.config_hash) + ".tflite"})));
 }
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,

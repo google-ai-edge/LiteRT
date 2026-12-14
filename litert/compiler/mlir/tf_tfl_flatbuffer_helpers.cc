@@ -38,7 +38,6 @@
 namespace litert {
 namespace {
 
-using ::tensorflow::quantization::PyFunctionLibrary;
 using ::tflite::optimize::ReducedPrecisionSupport;
 
 // Converts the tflite::IODataType to tensorflow::DataType. Only contains the

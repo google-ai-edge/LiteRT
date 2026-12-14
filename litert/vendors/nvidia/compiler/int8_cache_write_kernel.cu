@@ -14,6 +14,7 @@
 
 #include "litert/vendors/nvidia/compiler/int8_cache_write_kernel.h"
 
+#include <cmath>
 #include <cstdint>
 
 #include <cuda_bf16.h>
@@ -38,14 +39,19 @@ __device__ __forceinline__ float LoadFloat(const float* p, int64_t i) {
   return p[i];
 }
 
+// TFLite's affine INT8, real = (q - zero_point) * scale: the nearest step to
+// x / scale (ties to even) plus the zero point, saturated at the ends of the
+// type. The steps are clamped to the ones the type holds for this zero point,
+// -128 - zero_point to 127 - zero_point, before they are rounded: the sum is
+// then an INT8 as it is, and neither an infinite quotient nor a NaN (which the
+// clamp turns into the low end) reaches the conversion. zero_point is an
+// INT8's (the launch checks it).
 __device__ __forceinline__ int8_t Quantize(float x, float scale,
                                            int32_t zero_point) {
-  const float lo = -128.0f * scale;
-  const float hi = 127.0f * scale;
-  x = fminf(fmaxf(x, lo), hi);
-  int32_t q = __float2int_rn(x / scale) + zero_point;
-  q = q < -128 ? -128 : q > 127 ? 127 : q;
-  return static_cast<int8_t>(q);
+  const float lo = static_cast<float>(-128 - zero_point);
+  const float hi = static_cast<float>(127 - zero_point);
+  const float steps = fminf(fmaxf(x / scale, lo), hi);
+  return static_cast<int8_t>(__float2int_rn(steps) + zero_point);
 }
 
 // One thread per written element. Key rows: the depth index runs fastest,
@@ -122,7 +128,8 @@ cudaError_t LaunchInt8CacheWrite(void* cache_out, const void* cache_in,
                                  cudaStream_t stream) {
   if (cache_out == nullptr || cache_in == nullptr || update == nullptr ||
       position == nullptr || heads <= 0 || cache_len <= 0 || depth <= 0 ||
-      tokens <= 0 || tokens > cache_len || !(scale > 0.0f)) {
+      tokens <= 0 || tokens > cache_len || !std::isfinite(scale) ||
+      scale <= 0.0f || zero_point < -128 || zero_point > 127) {
     return cudaErrorInvalidValue;
   }
   if (cache_out != cache_in) {

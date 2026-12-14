@@ -29,6 +29,7 @@
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/options/litert_mediatek_options.h"
 #include "litert/core/filesystem.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
@@ -307,8 +308,23 @@ TEST(MediaTek, DispatchApiWithAhwb) {
   }
 
   // ///////////////////////////////////////////////////////////////////////////
-  // Execute model once more.
+  // Execute model once more, with per-run performance_mode and boost_hint.
   // ///////////////////////////////////////////////////////////////////////////
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto run_options, ::litert::Options::Create());
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto& mediatek_options,
+                                run_options.GetMediatekOptions());
+    mediatek_options.SetPerformanceMode(
+        litert::mediatek::MediatekOptions::PerformanceMode::kSustainedSpeed);
+    LITERT_ASSERT_OK(mediatek_options.SetBoostHint(0));
+  }
+  LITERT_ASSERT_OK_AND_ASSIGN(auto litert_run_options,
+                              litert::internal::LiteRtOptionsPtrBuilder::Build(
+                                  run_options, env.GetHolder()));
+  EXPECT_EQ(LiteRtDispatchInvocationContextSetOptions(invocation_context,
+                                                      litert_run_options.get()),
+            kLiteRtStatusOk);
 
   ABSL_LOG(INFO) << "Invoking second execution...";
   EXPECT_EQ(LiteRtDispatchInvoke(invocation_context), kLiteRtStatusOk);
@@ -328,6 +344,26 @@ TEST(MediaTek, DispatchApiWithAhwb) {
     for (auto i = 0; i < kTestOutputSize; ++i) {
       ABSL_LOG(INFO) << output[i] << "\t" << kTestOutputTensor_2[i];
     }
+    EXPECT_THAT(output,
+                Pointwise(testing::FloatNear(1e-3), kTestOutputTensor_2));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(output_tensor_buffer), kLiteRtStatusOk);
+  }
+
+  // ///////////////////////////////////////////////////////////////////////////
+  // Go back to the default boost hint and execute twice more.
+  // ///////////////////////////////////////////////////////////////////////////
+
+  EXPECT_EQ(LiteRtDispatchInvocationContextSetOptions(invocation_context,
+                                                      /*options=*/nullptr),
+            kLiteRtStatusOk);
+  for (int run = 0; run < 2; ++run) {
+    EXPECT_EQ(LiteRtDispatchInvoke(invocation_context), kLiteRtStatusOk);
+    void* host_mem_addr;
+    ASSERT_EQ(LiteRtLockTensorBuffer(output_tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeRead),
+              kLiteRtStatusOk);
+    auto output = absl::MakeSpan(static_cast<const float*>(host_mem_addr),
+                                 kTestOutputSize);
     EXPECT_THAT(output,
                 Pointwise(testing::FloatNear(1e-3), kTestOutputTensor_2));
     ASSERT_EQ(LiteRtUnlockTensorBuffer(output_tensor_buffer), kLiteRtStatusOk);

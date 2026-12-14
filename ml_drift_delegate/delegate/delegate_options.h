@@ -30,6 +30,10 @@ namespace weight_loader {
 class WeightLoader;
 }  // namespace weight_loader
 
+namespace litert::ml_drift {
+class MlDriftCustomOpRegistry;
+}  // namespace litert::ml_drift
+
 extern "C" {
 #endif  // __cplusplus
 
@@ -206,6 +210,12 @@ struct MlDriftDelegateOptions {
   // Non-owning pointer set by LiteRT to expose the shared WeightLoader.
   weight_loader::WeightLoader* weight_loader = nullptr;
 
+  // Non-owning pointer to the custom operators that the application passed in
+  // the kLiteRtEnvOptionTagMlDriftCustomOpRegistry environment option, or
+  // nullptr.
+  // It must outlive the delegate.
+  const litert::ml_drift::MlDriftCustomOpRegistry* custom_op_registry = nullptr;
+
   // Wait type options on synchronous execution mode, i.e when
   // IsAsyncExecutionMode() returns false. It's meaningful only when delegate
   // calls DelegateKernelLitert::HandleOutputs(), e.g. OpenCL and WebGPU.
@@ -362,6 +372,14 @@ struct MlDriftDelegateOptions {
   // If true, forces host pointer I/O buffer allocation regardless of GPU
   // architecture (used for testing and CI validation on heterogeneous devices).
   bool force_host_ptr_io_buffers = false;
+
+  // WebGPU only.
+  //
+  // If true, the delegate only partitions the graph: the nodes it supports are
+  // replaced with delegate nodes as usual, but no GPU environment, backend or
+  // kernel is created. Use it on a host without a GPU (driver) to tell whether
+  // a model can be fully delegated. The delegated graph can't be invoked.
+  bool partition_only = false;
 };
 
 namespace litert::ml_drift {

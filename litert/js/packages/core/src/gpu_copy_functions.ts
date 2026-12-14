@@ -17,6 +17,7 @@
 import {getDataType} from './datatypes';
 import {Environment} from './environment';
 import {getGlobalLiteRt} from './global_litert';
+import {alignTo4} from './image_utils';
 import {Tensor} from './tensor';
 import {ElementTypeName, unwrapWasmResult} from './wasm_binding_types';
 
@@ -37,8 +38,6 @@ export async function cpuTensorToGpuTensor(
       environment?: Environment,
     } = {},
     ): Promise<Tensor> {
-  // TODO: b/431839967 - Avoid the two staging buffers and make this more
-  // efficient.
   const environment = options.environment ?? cpuTensor.environment;
   const device = environment.webGpuDevice;
   if (!device) {
@@ -49,60 +48,51 @@ export async function cpuTensorToGpuTensor(
   const liteRtWasm = getGlobalLiteRt().liteRtWasm;
 
   const byteLength = unwrapWasmResult(cpuTensor.liteRtTensorHandle.size());
-  // The WebGPU buffer size must be a multiple of 4.
-  //   1. Add 3 to ensure that size is larger than the smallest multiple of 4
-  //      that can hold the data.
-  //   2. Bitwise AND with 0b1...100 to 'floor' the value to the nearest
-  //      multiple of 4.
-  const paddedByteLength = (byteLength + 3) & ~0b11;
+  // The WebGPU buffer size must be a non-zero multiple of 4.
+  const paddedByteLength = alignTo4(byteLength);
 
-  // Create a staging buffer we can write to.
-  const stagingBuffer = device.createBuffer({
-    size: paddedByteLength,
-    usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
-    mappedAtCreation: true,
-  });
-  const mappedBuffer = await stagingBuffer.getMappedRange();
-
-  const mappedArray = new Uint8Array(mappedBuffer);
-  const cpuMemoryPtr = unwrapWasmResult(cpuTensor.liteRtTensorHandle.lock(
-      liteRtWasm.LiteRtTensorBufferLockMode.READ,
-      ));
-  try {
-    const cpuMemoryView = new Uint8Array(
-        liteRtWasm.HEAPU8.buffer,
-        cpuMemoryPtr,
-        unwrapWasmResult(cpuTensor.liteRtTensorHandle.size()),
-    );
-    mappedArray.set(cpuMemoryView);
-  } finally {
-    unwrapWasmResult(cpuTensor.liteRtTensorHandle.unlock());
-  }
-
-  stagingBuffer.unmap();
-
-  // Copy the staging buffer to a buffer that MLDrift can read from.
-  // Is this necessary?
   const buffer = device.createBuffer({
     size: paddedByteLength,
     usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST |
         GPUBufferUsage.STORAGE,
   });
-  const commandEncoder = device.createCommandEncoder();
-  commandEncoder.copyBufferToBuffer(
-      stagingBuffer, 0, buffer, 0, paddedByteLength);
-  device.queue.submit([commandEncoder.finish()]);
-  stagingBuffer.destroy();
 
-  return new Tensor(
-      buffer,
-      cpuTensor.type.layout.dimensions,
-      cpuTensor.type.dtype,
-      environment,
-      () => {
-        buffer.destroy();
-      },
-  );
+  try {
+    const cpuMemoryPtr = unwrapWasmResult(cpuTensor.liteRtTensorHandle.lock(
+        liteRtWasm.LiteRtTensorBufferLockMode.READ,
+        ));
+    try {
+      const cpuMemoryView = new Uint8Array(
+          liteRtWasm.HEAPU8.buffer,
+          cpuMemoryPtr,
+          byteLength,
+      );
+      if (byteLength === paddedByteLength) {
+        device.queue.writeBuffer(
+            buffer, 0, cpuMemoryView as unknown as BufferSource);
+      } else {
+        const padded = new Uint8Array(paddedByteLength);
+        padded.set(cpuMemoryView);
+        device.queue.writeBuffer(
+            buffer, 0, padded as unknown as BufferSource);
+      }
+    } finally {
+      unwrapWasmResult(cpuTensor.liteRtTensorHandle.unlock());
+    }
+
+    return new Tensor(
+        buffer,
+        cpuTensor.type.layout.dimensions,
+        cpuTensor.type.dtype,
+        environment,
+        () => {
+          buffer.destroy();
+        },
+    );
+  } catch (err) {
+    buffer.destroy();
+    throw err;
+  }
 }
 
 /**

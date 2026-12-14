@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
@@ -50,6 +51,30 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdate(
     const int32_t* valid_len, float* out, float* new_state,
     cudaStream_t stream);
 
+// The update with a workspace of LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes
+// bytes (0 for parameters whose update takes none, and for unsupported
+// ones). A prefill chunk's update of key_dim 128 goes over its rows 16 at a
+// time; with a workspace, a first launch computes the part of every 16 rows'
+// work that depends on their keys, queries and gates alone (into the
+// workspace) and the update then reads it, instead of computing it between
+// two updates of the state in every block of a head's value columns. The
+// outputs' bits are the same. One more launch where that applies, none
+// otherwise; with a null workspace (or one not aligned to 8 bytes) the
+// launch is LiteRtNvidiaLaunchGatedDeltaUpdate's. The workspace holds
+// nothing between launches.
+extern "C" size_t LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(
+    const LiteRtNvidiaGatedDeltaParams* params);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+    const LiteRtNvidiaGatedDeltaParams* params, const float* q, const float* k,
+    const float* v, const float* beta, const float* g, const float* state,
+    const int32_t* valid_len, float* out, float* new_state, void* workspace,
+    cudaStream_t stream);
+
+// For tests: 1, a launch with a workspace does not use it; anything else
+// (the default), it does.
+extern "C" void LiteRtNvidiaSetGatedDeltaWyPrepForTest(int32_t mode);
+
 // odml.short_conv_step: the causal depthwise convolution in front of a
 // Gated DeltaNet layer. x [1, tokens, channels], state [1, channels,
 // taps - 1], weight [channels, 1, taps] and an optional int32 valid length
@@ -66,7 +91,9 @@ struct LiteRtNvidiaShortConvParams {
   int32_t tokens;
   int32_t taps;  // 2 to 16
   int32_t silu;
-  int32_t channels_last;  // the layout of state and weight
+  int32_t channels_last;        // the layout of state and weight
+  float residual_scale = 0.0f;  // > 0: y = (conv + x) * residual_scale
+  int32_t num_heads = 0;  // > 0: dynamic lag-indexed taps [1, tokens, H * taps]
 };
 
 extern "C" bool LiteRtNvidiaShortConvSupports(
@@ -76,5 +103,48 @@ extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
     const LiteRtNvidiaShortConvParams* params, const float* x,
     const float* state, const float* weight, const int32_t* valid_len, float* y,
     float* new_state, cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchShortConv, with optional per-token dynamic tap
+// deltas `dyn_weight` [1, tokens, num_heads * taps] indexed by lag (0 = current
+// token, taps - 1 = oldest). `dyn_weight` must be non-null iff num_heads > 0.
+extern "C" cudaError_t LiteRtNvidiaLaunchShortConvWithDynamic(
+    const LiteRtNvidiaShortConvParams* params, const float* x,
+    const float* state, const float* weight, const float* dyn_weight,
+    const int32_t* valid_len, float* y, float* new_state, cudaStream_t stream);
+
+#if defined(__CUDACC__)
+namespace litert_nvidia_gated_delta_detail {
+
+// Where entry `j` of channel `c` sits in a short-conv state (`per_channel` =
+// taps - 1) or weight (`per_channel` = taps).
+__device__ __forceinline__ size_t ShortConvIndex(int32_t channels_last,
+                                                 int32_t channels,
+                                                 int32_t per_channel, int32_t c,
+                                                 int32_t j) {
+  return channels_last != 0 ? static_cast<size_t>(j) * channels + c
+                            : static_cast<size_t>(c) * per_channel + j;
+}
+
+// Evaluates the short convolution at channel `c` for one time step by summing
+// `weight[c, j] * sample_at(j)` in tap order and optionally applying SiLU.
+// Shared between ShortConvOutputKernel and the fused DeltaNet block prologue
+// so both compile the same contraction.
+template <typename SampleFn>
+__device__ __forceinline__ float EvalShortConv(const float* __restrict__ weight,
+                                               int32_t channels_last,
+                                               int32_t channels, int32_t taps,
+                                               int32_t silu, int32_t c,
+                                               SampleFn sample_at) {
+  float acc = 0.0f;
+  for (int32_t j = 0; j < taps; ++j) {
+    acc += weight[ShortConvIndex(channels_last, channels, taps, c, j)] *
+           sample_at(j);
+  }
+  if (silu != 0) acc = acc / (1.0f + expf(-acc));
+  return acc;
+}
+
+}  // namespace litert_nvidia_gated_delta_detail
+#endif  // defined(__CUDACC__)
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_H_

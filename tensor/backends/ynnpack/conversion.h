@@ -19,10 +19,12 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -54,6 +56,26 @@ class YnnpackOperation : public graph::BackendExtension {
 //
 // Returns `ynn_type_invalid` for types YNNPACK doesn't handle.
 ynn_type ToYnnType(Type type);
+
+struct YnnpackGraphOptions {
+  // When false (default), every dimension of every external input is declared
+  // dynamic (`0`) in YNNPACK so the runner may reshape any input freely, and
+  // `dynamic_external_input_axes` must be empty.
+  //
+  // When true, external inputs declare their `TensorInformation::shape` extents
+  // as static YNNPACK tensor dimensions except for axes explicitly listed in
+  // `dynamic_external_input_axes`. This enables compile-time `should_pack_b`
+  // elision, `static_slice` / `broadcast` folding, and faster Slinky pipeline
+  // simplification for fixed-shape prefill/decode graphs.
+  bool static_external_inputs = false;
+  // When `static_external_inputs` is true, per-external-input list of axis
+  // indices (`0 <= axis < rank`) that may still be reshaped at runtime (e.g.
+  // KV-cache sequence length axis `2` and attention-mask key length axis `3`).
+  // Out-of-range axes, or any non-empty entries when `static_external_inputs`
+  // is false, return `InvalidArgumentError`.
+  absl::flat_hash_map<graph::Tensor, std::vector<int32_t>>
+      dynamic_external_input_axes;
+};
 
 class YnnpackBuildContext : public NnpackBuildContext {
  public:
@@ -127,11 +149,13 @@ class YnnpackBuildContext : public NnpackBuildContext {
   // Returns the quantized dimension, or -1 for per-tensor quantization.
   static int GetQuantizedDimension(const Quantization& quantization);
 
-  // Returns the scales of `quantization`.
+  // Returns a copy of the scales of `quantization`, or an error if lazy
+  // blockwise quantization parameters cannot be materialized.
   //
   // For blockwise quantization they are [channels, num_blocks] row-major,
   // whatever the dimension of the channels.
-  static absl::Span<const float> GetScales(const Quantization& quantization);
+  static absl::StatusOr<std::vector<float>> GetScales(
+      const Quantization& quantization);
 
   // Returns one zero point per scale, or an error if the zero points are
   // invalid or cannot be represented as `int32_t`.
@@ -144,6 +168,62 @@ class YnnpackBuildContext : public NnpackBuildContext {
   // Returns how many elements of `type` are packed into a byte, or 0 if
   // `type` isn't an integer type the quantized lowerings support.
   static size_t ElementsPerByte(ynn_type type);
+
+  // Records per-activation multiple-of-16 block sizes across quantized dots
+  // (0 marks an activation consumed by dots with distinct multiple-of-16 block
+  // sizes, e.g. block-32 alongside block-16).
+  void SetInputBlockSizes(
+      absl::flat_hash_map<graph::Tensor, size_t> input_block_sizes) {
+    input_block_sizes_ = std::move(input_block_sizes);
+  }
+
+  // Returns true when `input` feeds blockwise quantized dots with distinct
+  // multiple-of-16 block sizes and therefore must canonicalize to block-16.
+  bool ShouldCanonicalizeToBlock16(const graph::Tensor& input) const;
+
+  void SetGraphOptions(YnnpackGraphOptions options) {
+    options_ = std::move(options);
+  }
+
+  void SetStaticShapeTensors(
+      absl::flat_hash_set<graph::Tensor> static_shape_tensors) {
+    static_shape_tensors_ = std::move(static_shape_tensors);
+  }
+
+  // Returns true if every dimension of `tensor` is static for the lifetime of
+  // the subgraph (either a constant buffer or derived exclusively from static
+  // external inputs).
+  bool HasStaticShape(const graph::Tensor& tensor) const;
+
+  bool IsExternalOutput(const graph::Tensor& tensor) const {
+    return graph_->external_outputs().contains(tensor);
+  }
+
+  // Returns true if `tensor` has already been lowered/registered to a YNNPACK
+  // value ID in the graph being built.
+  bool IsDefined(const graph::Tensor& tensor) const {
+    return graph_->tensor_index().contains(tensor);
+  }
+
+  // Records a constant filter tensor lowered through a dot op that folds and
+  // packs it into YNNPACK-owned storage, so `BuildYnnpackGraph` can mark it
+  // `packed_only` when no other op in the subgraph reads the raw tensor.
+  void MarkPackedWeightCandidate(const graph::Tensor& tensor) {
+    packed_weight_candidates_.insert(tensor);
+  }
+  const absl::flat_hash_set<graph::Tensor>& packed_weight_candidates() const {
+    return packed_weight_candidates_;
+  }
+
+  // Records a `FullyConnected` filter use that still reads the unfolded weight
+  // at runtime (for example an FP16/BF16 fallback dot or small block size),
+  // disqualifying `tensor` from `packed_only`.
+  void MarkNonPackedWeightUse(const graph::Tensor& tensor) {
+    non_packed_weight_uses_.insert(tensor);
+  }
+  const absl::flat_hash_set<graph::Tensor>& non_packed_weight_uses() const {
+    return non_packed_weight_uses_;
+  }
 
  protected:
   absl::Status EnsureInitialized() override;
@@ -181,11 +261,17 @@ class YnnpackBuildContext : public NnpackBuildContext {
 
   // The integer data of quantized tensors, see `FindQuantizedDataId`.
   absl::flat_hash_map<graph::Tensor, uint32_t> quantized_data_ids_;
+  // Root input tensor -> multiple-of-16 block size (or 0 if mixed).
+  absl::flat_hash_map<graph::Tensor, size_t> input_block_sizes_;
+  YnnpackGraphOptions options_;
+  absl::flat_hash_set<graph::Tensor> static_shape_tensors_;
+  absl::flat_hash_set<graph::Tensor> packed_weight_candidates_;
+  absl::flat_hash_set<graph::Tensor> non_packed_weight_uses_;
 };
 
 // Builds a YNNPACK graph from the given outputs.
 absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
-    std::vector<TensorHandle> outputs);
+    std::vector<TensorHandle> outputs, const YnnpackGraphOptions& options = {});
 
 }  // namespace litert::tensor
 

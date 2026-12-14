@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 #include "litert/vendors/nvidia/trtllm/block_sync.cuh"
@@ -50,6 +51,13 @@ __device__ __forceinline__ void FromFloat(float v, __half* out) {
 }
 __device__ __forceinline__ void FromFloat(float v, __nv_bfloat16* out) {
   *out = __float2bfloat16(v);
+}
+__device__ __forceinline__ void FromFloat2(float a, float b, __half* out) {
+  *reinterpret_cast<__half2*>(out) = __floats2half2_rn(a, b);
+}
+__device__ __forceinline__ void FromFloat2(float a, float b,
+                                           __nv_bfloat16* out) {
+  *reinterpret_cast<__nv_bfloat162*>(out) = __floats2bfloat162_rn(a, b);
 }
 
 __device__ __forceinline__ float WarpMax(float v) {
@@ -108,11 +116,18 @@ __host__ __device__ constexpr int ThreadsFor() {
   return kDepth >= 256 ? 256 : 128;
 }
 
+template <int kDepth, int kRowsCap, bool kFastRow>
+__host__ __device__ constexpr int MinBlocksPerSm() {
+  return (kFastRow && (kRowsCap == 8 || (kDepth <= 256 && kRowsCap == 12)))
+             ? 3
+             : 2;
+}
+
 // Probabilities are kept key-major ([kChunk][kRowsPad]) so the value phase
 // reads a key's rows with 16-byte loads; the pad keeps rows 16-byte aligned.
 template <int kRowsCap>
 __host__ __device__ constexpr int RowsPadFor() {
-  return kRowsCap == 16 ? 20 : kRowsCap == 8 ? 8 : 4;
+  return kRowsCap == 16 ? 20 : kRowsCap == 12 ? 12 : kRowsCap == 8 ? 8 : 4;
 }
 
 template <int kDepth, int kRowsCap, bool kValueColumns, int kChunk>
@@ -167,6 +182,32 @@ __device__ __forceinline__ void LoadColumnValues(
   }
 }
 
+// Accumulates one key's per-row softmax probabilities from p_s into `acc`.
+template <int kRowsCap, int kRowsPad, int kElems>
+__device__ __forceinline__ void AccumulateKeyValues(
+    const float* __restrict__ p_s, int jj, int rows,
+    const float (&vf)[kElems], float (&acc)[kRowsCap][kElems]) {
+  float p_reg[kRowsCap];
+#pragma unroll
+  for (int r4 = 0; r4 < kRowsCap / 4; ++r4) {
+    const float4 packed =
+        reinterpret_cast<const float4*>(p_s + jj * kRowsPad)[r4];
+    p_reg[r4 * 4] = packed.x;
+    p_reg[r4 * 4 + 1] = packed.y;
+    p_reg[r4 * 4 + 2] = packed.z;
+    p_reg[r4 * 4 + 3] = packed.w;
+  }
+#pragma unroll
+  for (int r = 0; r < kRowsCap; ++r) {
+    if (r < rows) {
+#pragma unroll
+      for (int e = 0; e < kElems; ++e) {
+        acc[r][e] = fmaf(p_reg[r], vf[e], acc[r][e]);
+      }
+    }
+  }
+}
+
 // Clang may retain loops despite the kernel's best-effort unroll hints, and
 // reports the failed transformation at the kernel's declaration.
 #pragma clang diagnostic push
@@ -186,7 +227,7 @@ __device__ __forceinline__ void LoadColumnValues(
 // reads a chunk in two round trips: the mask, then (if any row sees the
 // chunk) all of its values and keys at once.
 template <typename T, int kDepth, int kRowsCap, typename Cache, int kChunk,
-          typename Sync = CtaSync>
+          typename Sync = CtaSync, bool kFastRow = false>
 __device__ __forceinline__ void DecodeAttentionPartialBlock(
     const T* __restrict__ q, const typename Cache::Element* __restrict__ k,
     const typename Cache::Element* __restrict__ v, Cache cache,
@@ -203,19 +244,15 @@ __device__ __forceinline__ void DecodeAttentionPartialBlock(
   constexpr int kLaneElems = kDepth / 32;     // key elements per lane (QK)
   constexpr int kThreadElems = kDepth / kThreads;  // value elements per thread
   constexpr int kRowsPad = RowsPadFor<kRowsCap>();
+  static_assert(!kFastRow || (!Cache::kValueColumns && kRowsCap >= 8 &&
+                              std::is_same<Element, __half>::value),
+                "fast-row path requires many-row FP16 row caches");
   // Keys a warp loads together: a column cache's whole chunk share for a few
-  // rows (its values are already in flight, so the keys are the one remaining
-  // round trip); row caches keep the smaller batch, which measured faster.
-  // Many rows (8, 16) of an INT8 cache take two keys per warp per round trip:
-  // their keys are converted once per key, not once per row (kManyRows
-  // below), and the converted keys and the per-row partial sums of a wider
-  // batch would not fit the register budget next to the accumulators. The
-  // E4B verify step's 16-row global attention measured 44 to 34 us at 2k keys
-  // and 597 to 320 us at 30k, E2B's 8-row global layer at 30k 108 to 90 us.
-  // FP16 keys convert in one instruction and keep the wider batch: the 26B's
-  // 8-row global layers measured 6% slower at 8k keys with the narrow one.
-  constexpr bool kManyRows = kRowsCap >= 8 && sizeof(Element) == 1;
+  // rows; many rows (8, 16) take a smaller batch and hoist key conversion
+  // out of the row loop, keeping live registers low.
+  constexpr bool kManyRows = kRowsCap >= 8;
   constexpr int kBatch = Cache::kValueColumns && kRowsCap <= 4 ? kChunk / kWarps
+                         : kFastRow                             ? 1
                          : kManyRows                            ? 2
                                                                 : kKeyBatch;
   // Column values: keys per 16-byte vector and vectors per chunk row.
@@ -353,44 +390,64 @@ __device__ __forceinline__ void DecodeAttentionPartialBlock(
         k_narrow[b] = reinterpret_cast<const Narrow*>(k_row)[0];
       }
     }
-    // Many rows convert each key once here (an INT8 element costs three
-    // instructions to convert, its FMA one; the row loop used to redo it per
-    // row). Few rows keep the keys packed and convert in the row loop, which
-    // keeps their register count under the launch bound.
-    float k_f[kManyRows ? kBatch : 1][kManyRows ? kLaneElems : 1];
     if constexpr (kManyRows) {
+      // Convert each key once before the row loop and reduce WarpSum per key
+      // so neither partial[kBatch][kRowsCap] nor k_f[kBatch][kLaneElems]
+      // stays live across keys. Same FMA and WarpSum order as the unpacked
+      // loop (bit-exact).
 #pragma unroll
       for (int b = 0; b < kBatch; ++b) {
+        float k_f[kLaneElems];
         const Element* h =
             kVecs > 0 ? reinterpret_cast<const Element*>(k_vec[b])
                       : reinterpret_cast<const Element*>(&k_narrow[b]);
+        if constexpr (std::is_same<Element, __half>::value) {
+          const __half2* h2 = reinterpret_cast<const __half2*>(h);
 #pragma unroll
-        for (int e = 0; e < kLaneElems; ++e) {
-          k_f[b][e] = cache.Key(h[e]);
+          for (int e2 = 0; e2 < kLaneElems / 2; ++e2) {
+            const float2 f2 = __half22float2(h2[e2]);
+            k_f[2 * e2] = f2.x;
+            k_f[2 * e2 + 1] = f2.y;
+          }
+        } else {
+#pragma unroll
+          for (int e = 0; e < kLaneElems; ++e) {
+            k_f[e] = cache.Key(h[e]);
+          }
         }
-      }
-    }
-    float partial[kBatch][kRowsCap];
+        const int jj = jb + b * kWarps;
 #pragma unroll
-    for (int r = 0; r < kRowsCap; ++r) {
-      float q_reg[kLaneElems];
-      if (r < rows) {
-        const float* q_row = q_s + r * kDepth + lane;
-#pragma unroll
-        for (int e = 0; e < kLaneElems; ++e) {
-          q_reg[e] = q_row[32 * e];
-        }
-      }
-#pragma unroll
-      for (int b = 0; b < kBatch; ++b) {
-        float dot = 0.0f;
-        if (r < rows) {
-          if constexpr (kManyRows) {
+        for (int r = 0; r < kRowsCap; ++r) {
+          if (r < rows) {
+            const float* q_row = q_s + r * kDepth + lane;
+            float dot = 0.0f;
 #pragma unroll
             for (int e = 0; e < kLaneElems; ++e) {
-              dot = fmaf(q_reg[e], k_f[b][e], dot);
+              dot = fmaf(q_row[32 * e], k_f[e], dot);
             }
-          } else {
+            const float score = WarpSum(dot);
+            if (lane == 0 && jj < chunk) {
+              p_s[jj * kRowsPad + r] = mask_s[r * kChunk + jj] ? score : fill;
+            }
+          }
+        }
+      }
+    } else {
+      float partial[kBatch][kRowsCap];
+#pragma unroll
+      for (int r = 0; r < kRowsCap; ++r) {
+        float q_reg[kLaneElems];
+        if (r < rows) {
+          const float* q_row = q_s + r * kDepth + lane;
+#pragma unroll
+          for (int e = 0; e < kLaneElems; ++e) {
+            q_reg[e] = q_row[32 * e];
+          }
+        }
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          float dot = 0.0f;
+          if (r < rows) {
             const Element* h =
                 kVecs > 0 ? reinterpret_cast<const Element*>(k_vec[b])
                           : reinterpret_cast<const Element*>(&k_narrow[b]);
@@ -399,20 +456,20 @@ __device__ __forceinline__ void DecodeAttentionPartialBlock(
               dot = fmaf(q_reg[e], cache.Key(h[e]), dot);
             }
           }
+          partial[b][r] = dot;
         }
-        partial[b][r] = dot;
       }
-    }
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
+      for (int b = 0; b < kBatch; ++b) {
 #pragma unroll
-      for (int r = 0; r < kRowsCap; ++r) {
-        if (r < rows) {
-          const float score = WarpSum(partial[b][r]);
-          if (lane == 0) {
-            const int jj = jb + b * kWarps;
-            if (jj < chunk) {
-              p_s[jj * kRowsPad + r] = mask_s[r * kChunk + jj] ? score : fill;
+        for (int r = 0; r < kRowsCap; ++r) {
+          if (r < rows) {
+            const float score = WarpSum(partial[b][r]);
+            if (lane == 0) {
+              const int jj = jb + b * kWarps;
+              if (jj < chunk) {
+                p_s[jj * kRowsPad + r] = mask_s[r * kChunk + jj] ? score : fill;
+              }
             }
           }
         }
@@ -552,20 +609,129 @@ __device__ __forceinline__ void DecodeAttentionPartialBlock(
         }
       }
     }
+  } else if constexpr (kFastRow) {
+    // Coalesced int2 (4-half) value loads shared within adjacent pairs
+    // (kThreadElems == 2: depth 512) or quads (kThreadElems == 1: depth 128,
+    // 256) via __shfl_xor_sync, preserving each thread's depth ownership and
+    // exact sequential jj = 0..chunk-1 FMA order (bit-identical to legacy).
+    static_assert(kThreadElems == 1 || kThreadElems == 2,
+                  "fast-row expects 1 or 2 halves per thread");
+    if constexpr (kThreadElems == 2) {
+      constexpr int kPairBatch = 2;
+      const int pair = tid >> 1;
+      const int sub = tid & 1;
+      for (int jb = 0; jb < chunk; jb += 2 * kPairBatch) {
+        int2 v_pair[kPairBatch];
+#pragma unroll
+        for (int b = 0; b < kPairBatch; ++b) {
+          const int load_j = min(jb + 2 * b + sub, chunk - 1);
+          const Element* v_row =
+              v_head + static_cast<size_t>(j0 + load_j) * kDepth + pair * 4;
+          v_pair[b] = reinterpret_cast<const int2*>(v_row)[0];
+        }
+#pragma unroll
+        for (int b = 0; b < kPairBatch; ++b) {
+          const int jj0 = jb + 2 * b;
+          if (jj0 >= chunk) {
+            break;
+          }
+          const uint32_t w0 = static_cast<uint32_t>(v_pair[b].x);
+          const uint32_t w1 = static_cast<uint32_t>(v_pair[b].y);
+          const uint32_t recv =
+              __shfl_xor_sync(0xffffffffu, sub != 0 ? w0 : w1, 1);
+          const uint32_t k_words[2] = {sub != 0 ? recv : w0,
+                                       sub != 0 ? w1 : recv};
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const int jj = jj0 + k;
+            if (jj >= chunk) {
+              break;
+            }
+            __half2 h2;
+            std::memcpy(&h2, &k_words[k], sizeof(h2));
+            const float2 pair_vf = __half22float2(h2);
+            float vf[kLaneVals];
+            vf[0] = pair_vf.x;
+            if constexpr (kLaneVals > 1) {
+              vf[1] = pair_vf.y;
+            }
+            AccumulateKeyValues<kRowsCap, kRowsPad, kLaneVals>(p_s, jj, rows,
+                                                               vf, acc);
+          }
+        }
+      }
+    } else {
+      constexpr int kQuadBatch = kRowsCap >= 12 ? 1 : 2;
+      const int quad = tid >> 2;
+      const int sub = tid & 3;
+      for (int jb = 0; jb < chunk; jb += 4 * kQuadBatch) {
+        int2 v_quad[kQuadBatch];
+#pragma unroll
+        for (int b = 0; b < kQuadBatch; ++b) {
+          const int load_j = min(jb + 4 * b + sub, chunk - 1);
+          const Element* v_row =
+              v_head + static_cast<size_t>(j0 + load_j) * kDepth + quad * 4;
+          v_quad[b] = reinterpret_cast<const int2*>(v_row)[0];
+        }
+#pragma unroll
+        for (int b = 0; b < kQuadBatch; ++b) {
+          const int jj0 = jb + 4 * b;
+          if (jj0 >= chunk) {
+            break;
+          }
+          const uint32_t w0 = static_cast<uint32_t>(v_quad[b].x);
+          const uint32_t w1 = static_cast<uint32_t>(v_quad[b].y);
+          const uint32_t recv2 =
+              __shfl_xor_sync(0xffffffffu, (sub & 2) != 0 ? w0 : w1, 2);
+          const uint32_t k01_src = (sub & 2) != 0 ? recv2 : w0;
+          const uint32_t k23_src = (sub & 2) != 0 ? w1 : recv2;
+          const uint32_t other01 = __shfl_xor_sync(0xffffffffu, k01_src, 1);
+          const uint32_t other23 = __shfl_xor_sync(0xffffffffu, k23_src, 1);
+          const uint32_t k_words[4] = {
+              (sub & 1) != 0 ? other01 : k01_src,
+              (sub & 1) != 0 ? k01_src : other01,
+              (sub & 1) != 0 ? other23 : k23_src,
+              (sub & 1) != 0 ? k23_src : other23,
+          };
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const int jj = jj0 + k;
+            if (jj >= chunk) {
+              break;
+            }
+            const unsigned short bits = static_cast<unsigned short>(
+                (sub & 1) != 0 ? (k_words[k] >> 16) : (k_words[k] & 0xffffu));
+            const float vf[kLaneVals] = {cache.Value(__ushort_as_half(bits))};
+            AccumulateKeyValues<kRowsCap, kRowsPad, kLaneVals>(p_s, jj, rows,
+                                                               vf, acc);
+          }
+        }
+      }
+    }
   } else {
     // Row caches with many rows: a thread owns kThreadElems depth elements
     // and reads them for kValueBatch keys at a time, a round trip per
     // batch. The next batch loads while the current one accumulates, so
-    // two round trips overlap (the 26B's global layers at 32k keys loop
-    // over chunks and spent most of their time in this chain).
-    Element v_cur[kValueBatch][kThreadElems];
-    Element v_next[kValueBatch][kThreadElems];
+    // two round trips overlap.
+    const bool packed_pair =
+        std::is_same<Element, __half>::value && kThreadElems == 2 &&
+        (reinterpret_cast<uintptr_t>(v_head) & 3) == 0;
+    alignas(4) Element v_cur[kValueBatch][kThreadElems];
+    alignas(4) Element v_next[kValueBatch][kThreadElems];
     auto load_batch = [&](int jb, Element (&dst)[kValueBatch][kThreadElems]) {
 #pragma unroll
       for (int b = 0; b < kValueBatch; ++b) {
         const int jj = min(jb + b, chunk - 1);
         const Element* v_row =
             v_head + static_cast<size_t>(j0 + jj) * kDepth + tid * kThreadElems;
+        if constexpr (std::is_same<Element, __half>::value &&
+                      kThreadElems == 2) {
+          if (packed_pair) {
+            *reinterpret_cast<__half2*>(dst[b]) =
+                *reinterpret_cast<const __half2*>(v_row);
+            continue;
+          }
+        }
 #pragma unroll
         for (int e = 0; e < kThreadElems; ++e) {
           dst[b][e] = v_row[e];
@@ -585,9 +751,17 @@ __device__ __forceinline__ void DecodeAttentionPartialBlock(
           break;
         }
         float v_f[kThreadElems];
+        if constexpr (std::is_same<Element, __half>::value &&
+                      kThreadElems == 2) {
+          const float2 pair =
+              __half22float2(*reinterpret_cast<const __half2*>(v_cur[b]));
+          v_f[0] = pair.x;
+          v_f[1] = pair.y;
+        } else {
 #pragma unroll
-        for (int e = 0; e < kThreadElems; ++e) {
-          v_f[e] = cache.Value(v_cur[b][e]);
+          for (int e = 0; e < kThreadElems; ++e) {
+            v_f[e] = cache.Value(v_cur[b][e]);
+          }
         }
         float p_reg[kRowsCap];
 #pragma unroll
@@ -736,15 +910,28 @@ __device__ __forceinline__ void DecodeAttentionCombineBlock(
   for (int e = 0; e < kLaneElems; ++e) {
     acc[e] = 0.0f;
   }
+  const bool aligned_ws = (reinterpret_cast<uintptr_t>(ws_acc) & 15) == 0;
   for (int s = warp; s < splits; s += kCombineWarps) {
     const size_t idx = base + static_cast<size_t>(s) * rows;
     const float ms = ws_m[idx];
     const float w = ms == -INFINITY ? 0.0f : __expf(ms - m);
     l = fmaf(w, ws_l[idx], l);
     const float* part = ws_acc + idx * kDepth + lane * kLaneElems;
+    if (kLaneElems % 4 == 0 && aligned_ws) {
+      const float4* part4 = reinterpret_cast<const float4*>(part);
 #pragma unroll
-    for (int e = 0; e < kLaneElems; ++e) {
-      acc[e] = fmaf(w, part[e], acc[e]);
+      for (int v4 = 0; v4 < kLaneElems / 4; ++v4) {
+        const float4 vals = part4[v4];
+        acc[v4 * 4] = fmaf(w, vals.x, acc[v4 * 4]);
+        acc[v4 * 4 + 1] = fmaf(w, vals.y, acc[v4 * 4 + 1]);
+        acc[v4 * 4 + 2] = fmaf(w, vals.z, acc[v4 * 4 + 2]);
+        acc[v4 * 4 + 3] = fmaf(w, vals.w, acc[v4 * 4 + 3]);
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < kLaneElems; ++e) {
+        acc[e] = fmaf(w, part[e], acc[e]);
+      }
     }
   }
   if (lane == 0) {
@@ -762,13 +949,26 @@ __device__ __forceinline__ void DecodeAttentionCombineBlock(
   }
   const float inv = l > 0.0f ? 1.0f / l : 0.0f;
   T* out_row = out + (static_cast<size_t>(head) * rows + r) * kDepth;
-  for (int d = tid; d < kDepth; d += kCombineThreads) {
-    float total = 0.0f;
+  if ((reinterpret_cast<uintptr_t>(out_row) & 3) == 0) {
+    for (int d2 = tid; d2 < kDepth / 2; d2 += kCombineThreads) {
+      float total0 = 0.0f;
+      float total1 = 0.0f;
 #pragma unroll
-    for (int w = 0; w < kCombineWarps; ++w) {
-      total += acc_s[w][d];
+      for (int w = 0; w < kCombineWarps; ++w) {
+        total0 += acc_s[w][2 * d2];
+        total1 += acc_s[w][2 * d2 + 1];
+      }
+      FromFloat2(total0 * inv, total1 * inv, out_row + 2 * d2);
     }
-    FromFloat(total * inv, out_row + d);
+  } else {
+    for (int d = tid; d < kDepth; d += kCombineThreads) {
+      float total = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kCombineWarps; ++w) {
+        total += acc_s[w][d];
+      }
+      FromFloat(total * inv, out_row + d);
+    }
   }
 }
 

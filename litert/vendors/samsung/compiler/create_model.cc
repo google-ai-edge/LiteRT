@@ -95,6 +95,9 @@ const char* MapToQuantTypeStr(ElementType element_type) {
     case ElementType::UInt16:
       return "AINT16";
     case ElementType::Int32:
+    // The backend has no 64-bit quantized type; quantized int64 tensors
+    // (e.g. the bias of 16x8 quantized ops) are handled as AINT32.
+    case ElementType::Int64:
       return "AINT32";
     default:
       return "";

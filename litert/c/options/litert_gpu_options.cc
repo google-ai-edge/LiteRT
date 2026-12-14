@@ -187,6 +187,9 @@ struct LrtGpuOptions {
   std::optional<bool> debug_delegate_partition;
   std::optional<int> debug_first_delegate_node_index;
   std::optional<int> debug_last_delegate_node_index;
+
+  // If true, the accelerator only partitions the graph.
+  std::optional<bool> partition_only;
 };
 
 LiteRtStatus LrtCreateGpuOptions(LrtGpuOptions** options) {
@@ -393,6 +396,10 @@ LiteRtStatus LrtGetOpaqueGpuOptionsData(const LrtGpuOptions* options,
         encoder.EncodeInt("debug_last_delegate_node_index",
                           options->debug_last_delegate_node_index.value()));
   }
+  if (options->partition_only.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("partition_only", options->partition_only.value()));
+  }
   *identifier = LrtGetGpuOptionsIdentifier();
   litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
   return kLiteRtStatusOk;
@@ -567,6 +574,10 @@ LiteRtStatus LrtCreateGpuOptionsFromToml(const char* toml_string,
           auto res = ParseTomlInt(value);
           if (!res) return kLiteRtStatusErrorInvalidArgument;
           (*options)->debug_last_delegate_node_index = *res;
+        } else if (key == "partition_only") {
+          auto res = ParseTomlBool(value);
+          if (!res) return kLiteRtStatusErrorInvalidArgument;
+          (*options)->partition_only = *res;
         }
         return kLiteRtStatusOk;
       });
@@ -1512,3 +1523,23 @@ LiteRtStatus LrtGetGpuOptionsDebugLastDelegateNodeIndex(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LrtSetGpuOptionsPartitionOnly(LrtGpuOptions* gpu_options,
+                                           bool partition_only) {
+  if (!gpu_options) return kLiteRtStatusErrorInvalidArgument;
+
+  gpu_options->partition_only = partition_only;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetGpuOptionsPartitionOnly(bool* enabled,
+                                           const LrtGpuOptions* options) {
+  LITERT_RETURN_IF_ERROR(enabled, ErrorStatusBuilder::InvalidArgument())
+      << "`enabled` cannot be null.";
+  LITERT_RETURN_IF_ERROR(options, ErrorStatusBuilder::InvalidArgument())
+      << "`options` cannot be null.";
+  if (!options->partition_only.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *enabled = *options->partition_only;
+  return kLiteRtStatusOk;
+}

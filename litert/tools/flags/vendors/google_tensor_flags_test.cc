@@ -177,6 +177,7 @@ TEST(UpdateGoogleTensorOptionsFromFlagsTest, SetExtraOptionsPath) {
 }
 
 // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
 // TEST(UpdateGoogleTensorOptionsFromFlagsTest,
 //      SetExperimentalEnableInputValidator) {
 //   Expected<GoogleTensorOptions> options = GoogleTensorOptions::Create();
@@ -193,6 +194,7 @@ TEST(UpdateGoogleTensorOptionsFromFlagsTest, SetExtraOptionsPath) {
 //   absl::SetFlag(&FLAGS_google_tensor_experimental_enable_input_validator,
 //                 false);
 // }
+// #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
 
 }  // namespace

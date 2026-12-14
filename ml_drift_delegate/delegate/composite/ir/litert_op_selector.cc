@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/delegate/composite/ir/litert_op_selector.h"
 
+#include <any>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -37,9 +38,12 @@
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
+#include "ml_drift_delegate/delegate/composite/fp32_sin_cos_kernel.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
+#include "ml_drift_delegate/delegate/composite/l2_clip_kernel.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_kernel.h"
@@ -51,6 +55,7 @@
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_kernel.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/symmetric_quantized_fully_connected.h"
+#include "ml_drift_delegate/delegate/ml_drift_custom_op_registry_bridge.h"
 
 namespace litert::ml_drift::ir {
 
@@ -126,6 +131,11 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
     const ::ml_drift::ir::IrOp& op,
     ::ml_drift::GpuModelBuilder* model_builder) {
+  if (const auto* custom_op =
+          std::any_cast<RegisteredMlDriftCustomOp>(&op.attr)) {
+    return BuildRegisteredMlDriftCustomOp(*custom_op, inputs, outputs,
+                                      model_builder);
+  }
   if (op.name == "add_values_to_cache") {
     ::ml_drift::OperationDef cache_op_def = op_def;
     std::vector<const ::ml_drift::ir::IrTensor*> cache_inputs =
@@ -180,6 +190,8 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
                                            model_builder);
   } else if (op.name == kBlockFfwSiluType) {
     return CreateBlockFfwSiluFromIrOp(op_def, inputs, outputs, model_builder);
+  } else if (op.name == kKroneckerRotationType) {
+    return CreateKroneckerRotationFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "gated_delta_update") {
     return CreateGatedDeltaUpdateFromIrOp(op_def, inputs, outputs, op,
                                           &gpu_info_, model_builder);
@@ -211,6 +223,10 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     return CreateQkvNormRopeFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "short_conv_step") {
     return CreateShortConvStepFromIrOp(inputs, outputs, op, model_builder);
+  } else if (op.name == "l2_clip") {
+    return CreateL2ClipFromIrOp(inputs, outputs, op, model_builder);
+  } else if (op.name == kFp32SinCosType) {
+    return CreateFp32SinCosFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "qsa_indexer_update") {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput
                           ? kQsaIndexerStartPosGpuInput

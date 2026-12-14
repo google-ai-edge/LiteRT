@@ -12,8 +12,9 @@ predicted_ms and, with speculative decoding, draft_n / draft_n_accepted; the
 stop reason; the request's sampling). Prints one summary line.
 
 The prompt is wrapped in Gemma 4's user turn the way LiteRT-LM's conversation
-renders a single user message (no system turn, no thinking; the server adds the
-BOS token); --raw sends the file's text as it is.
+renders a single user message (no system turn; thinking off, which the model's
+template writes as an empty thought channel; the server adds the BOS token), so
+both runtimes prefill the same tokens; --raw sends the file's text as it is.
 
 --sampling greedy: temperature 0 (the top token every step), what LiteRT-LM
 does for the E2B and E4B files on this route; model: top-k 64, top-p 0.95,
@@ -45,9 +46,9 @@ def main():
   parser.add_argument('--timeout', type=float, default=7200)
   args = parser.parse_args()
 
-  prompt = open(args.prompt_file, errors='replace').read()
+  prompt = open(args.prompt_file, encoding='utf-8', errors='replace').read()
   if not args.raw:
-    prompt = '<|turn>user\n' + prompt.strip() + '<turn|>\n<|turn>model\n'
+    prompt = '<|turn>user\n' + prompt.strip() + '<turn|>\n<|turn>model\n<|channel>thought\n<channel|>'
   body = {
       'prompt': prompt,
       'n_predict': args.n_predict,

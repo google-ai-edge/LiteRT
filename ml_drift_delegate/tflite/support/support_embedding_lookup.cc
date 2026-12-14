@@ -18,9 +18,12 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "ml_drift_delegate/tflite/model_builder_helper.h"
 #include "ml_drift_delegate/tflite/support/support_aux.h"
 #include "tflite/c/common.h"
+#include "tflite/core/subgraph.h"
 #include "tflite/kernels/kernel_util.h"
 
 namespace litert::ml_drift::ir {
@@ -33,7 +36,7 @@ bool IsEmbeddingLookupSupported(
     const TfLiteRegistration* absl_nonnull registration,
     std::string* absl_nonnull error) {
   // Check version.
-  if (registration->version < 1 || registration->version > 5) {
+  if (registration->version < 1 || registration->version > 6) {
     *error = absl::StrCat("Unsupported version: ", registration->version);
     return false;
   }
@@ -89,15 +92,40 @@ bool IsEmbeddingLookupSupported(
     case kTfLiteInt2:
     case kTfLiteInt4:
     case kTfLiteInt8:
+      if (weights.dims == nullptr) {
+        *error = "Missing dims for quantized embedding lookup weights";
+        return false;
+      }
       if (weights.quantization.params == nullptr) {
         *error = "Quantization params are null for weights";
         return false;
       }
       if (weights.quantization.type != kTfLiteAffineQuantization &&
-          weights.quantization.type != kTfLiteBlockwiseQuantization) {
+          weights.quantization.type != kTfLiteBlockwiseQuantization &&
+          weights.quantization.type != kTfLiteBlockwiseQuantizationV2) {
         *error = "Unsupported quantization type for weights: " +
                  std::to_string(weights.quantization.type);
         return false;
+      }
+      if (weights.quantization.type == kTfLiteBlockwiseQuantizationV2) {
+        const auto* subgraph =
+            static_cast<const ::tflite::Subgraph*>(context->impl_);
+        const bool is_external_weight =
+            subgraph != nullptr &&
+            subgraph->GetExternalTensorBufferIdentifiers().count(weights_id) >
+                0;
+        if (!::tflite::IsConstantTensor(&weights) && !is_external_weight) {
+          *error =
+              "Expected constant weights for N-D blockwise quantization.";
+          return false;
+        }
+        const absl::Status status =
+            ::litert::ml_drift::ValidateBlockwiseV2EmbeddingWeights(
+                context->tensors, context->tensors_size, weights);
+        if (!status.ok()) {
+          *error = status.message();
+          return false;
+        }
       }
       if (weights.dims->size == 4) {
         if (weights.dims->data[1] != 1 || weights.dims->data[2] != 1) {

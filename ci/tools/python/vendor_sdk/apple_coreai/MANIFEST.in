@@ -1,0 +1,2 @@
+graft ai_edge_litert_sdk_apple_coreai/vendors
+include ai_edge_litert_sdk_apple_coreai/__init__.py

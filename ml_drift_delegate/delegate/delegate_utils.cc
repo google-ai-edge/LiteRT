@@ -20,6 +20,7 @@
 #include "ml_drift_delegate/delegate/composite/ir/custom_parsers.h"
 #include "ml_drift_delegate/delegate/delegate_data.h"
 #include "ml_drift_delegate/delegate/delegate_options.h"
+#include "ml_drift_delegate/delegate/ml_drift_custom_op_registry_bridge.h"
 #include "ml_drift_delegate/delegate/precision.h"
 #include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "ml_drift_delegate/tflite/support/support.h"
@@ -91,6 +92,8 @@ TfLiteIntArray* GetIrModelOpsToReplace(TfLiteContext* context,
   ir_options.end_node_index = end_node_index;
   ir_options.max_delegated_partitions = 1;
   auto custom_parsers = ir::GetCustomParsers();
+  AddMlDriftCustomOpParsers(delegate_data.options->custom_op_registry,
+                        &custom_parsers);
   return ir::GetOpsToReplace(context, ir_options, &custom_parsers);
 }
 

@@ -47,7 +47,7 @@ class IonLibrary {
   }
 
   static Expected<Ptr> Create() {
-    DlHandle dl_handle(dlopen("libion.so", RTLD_NOW | RTLD_LOCAL), ::dlclose);
+    DlHandle dl_handle(dlopen("libion.so", RTLD_NOW | RTLD_LOCAL));
     if (!dl_handle) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                         "libion.so not found");
@@ -123,7 +123,11 @@ class IonLibrary {
     size_t size;
   };
 
-  using DlHandle = std::unique_ptr<void, int (*)(void*)>;
+  struct DlcloseDeleter {
+    void operator()(void* handle) const { ::dlclose(handle); }
+  };
+
+  using DlHandle = std::unique_ptr<void, DlcloseDeleter>;
   using IonOpen = int (*)();
   using IonClose = int (*)(int);
   using IonAllocFd = int (*)(int, size_t, size_t, unsigned int, unsigned int,

@@ -42,6 +42,9 @@ litert_dynamic_lib(
     linkstatic = 1,
     shared_lib_name = "compiler_plugin_so",
     so_name = "libLiteRtCompilerPlugin_Samsung.so",
+    # Temporarily excluded from OSS bulk builds while the external Exynos AI
+    # LiteCore download URL returns HTTP 403 Forbidden (b/595988330).
+    tags = ["no_oss"],
     ungrte = True,
     visibility = [
         "//ci/tools/python/wheel:__subpackages__",
@@ -74,6 +77,7 @@ cc_library(
     name = "create_model",
     srcs = ["create_model.cc"],
     hdrs = ["create_model.h"],
+    tags = ["no_oss"],
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
@@ -144,6 +148,7 @@ cc_library(
     name = "compile_model",
     srcs = ["compile_model.cc"],
     hdrs = ["compile_model.h"],
+    tags = ["no_oss"],
     deps = [
         "//litert/c:litert_common",
         "//litert/cc:litert_common",
@@ -162,4 +167,5 @@ sh_test(
     data = [
         ":compiler_plugin_so",
     ],
+    tags = ["no_oss"],
 )

@@ -289,11 +289,10 @@ bool ValidDescriptors(const QuantAttentionOptions& options,
 }
 
 // The parts of the workspace of a layer on the tensor-core kernel: the
-// dequantized query and the result in FP16, the chunk's quantized keys and
-// values, then the kernel's own.
+// dequantized query in FP16, the chunk's quantized keys and values, then the
+// kernel's own.
 struct TiledWorkspace {
   size_t query = 0;
-  size_t result = 0;
   size_t keys = 0;
   size_t values = 0;
   size_t kernel = 0;
@@ -307,8 +306,7 @@ TiledWorkspace PlanTiledWorkspace(const Layout& layout) {
                                    layout.new_len * layout.depth);
   const LiteRtNvidiaAttentionShape shape = layout.Shape();
   TiledWorkspace plan;
-  plan.result = float_bytes;
-  plan.keys = plan.result + float_bytes;
+  plan.keys = float_bytes;
   plan.values = plan.keys + row_bytes;
   plan.kernel = plan.values + row_bytes;
   plan.bytes =
@@ -657,17 +655,11 @@ class QuantAttentionPlugin final : public nvinfer1::IPluginV3,
           options_.quant.v_scale, keys, values, stream);
       if (status != cudaSuccess) return status;
     }
-    // The kernel's result is FP16.
-    void* result = bf16 ? base + plan.result : outputs[0];
     const LiteRtNvidiaAttentionShape shape = layout.Shape();
     status = LiteRtNvidiaLaunchTiledQuantAttention(
         &shape, &options_.quant, query, inputs[1], inputs[2], keys, values,
-        mask, kFill, result, base + plan.kernel, stream);
+        mask, kFill, outputs[0], bf16, base + plan.kernel, stream);
     if (status != cudaSuccess) return status;
-    if (bf16) {
-      status = LiteRtNvidiaLaunchHalfToBf16(result, count, outputs[0], stream);
-      if (status != cudaSuccess) return status;
-    }
     if (options_.mode != Mode::kFusedAttentionUpdate) {
       return cudaSuccess;
     }

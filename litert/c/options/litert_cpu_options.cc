@@ -118,7 +118,10 @@ LiteRtStatus LrtGetOpaqueCpuOptionsData(const LrtCpuOptions* options,
   return kLiteRtStatusOk;
 }
 
-const char* LrtGetCpuOptionsIdentifier() { return "cpu_options"; }
+// The identifier is shared with LiteRT runtimes built from other versions and
+// must stay "xnnpack" (historical name), even though the options also cover
+// other CPU backends.
+const char* LrtGetCpuOptionsIdentifier() { return "xnnpack"; }
 
 LiteRtStatus LrtSetCpuOptionsKernelMode(LrtCpuOptions* options,
                                         LiteRtCpuKernelMode mode) {

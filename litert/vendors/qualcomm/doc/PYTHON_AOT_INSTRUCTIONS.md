@@ -41,7 +41,7 @@ Two ways to compile are covered, followed by how to run the result:
     ```
 
     This matches what QAIRT's own `bin/check-linux-dependency.sh` installs.
-*   **Python 3.10+** in a fresh virtual environment. The packages are published
+*   **Python 3.11+** in a fresh virtual environment. The packages are published
     per-Python-version, so match your interpreter.
 *   **~6 GB free disk.** The Qualcomm SDK package unpacks to ~5.5 GB (it bundles
     the full QAIRT/QNN runtime for every target).

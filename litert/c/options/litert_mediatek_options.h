@@ -14,6 +14,8 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 
+#include <stdint.h>
+
 #include "litert/c/litert_common.h"
 
 #ifdef __cplusplus
@@ -144,6 +146,11 @@ LiteRtStatus LrtGetMediatekOptionsPerformanceMode(
     const LrtMediatekOptions* options,
     LiteRtMediatekNeuronAdapterPerformanceMode* performance_mode);
 
+// Sets `*has_performance_mode` to true if `performance_mode` was explicitly
+// configured on `options`, or false if it is unset (using the default).
+LiteRtStatus LrtHasMediatekOptionsPerformanceMode(
+    const LrtMediatekOptions* options, bool* has_performance_mode);
+
 // l1_cache_optimizations ----------------------------------------------------
 LiteRtStatus LrtSetMediatekOptionsL1CacheOptimizations(
     LrtMediatekOptions* options, bool l1_cache_optimizations);
@@ -207,6 +214,24 @@ LiteRtStatus LrtSetMediatekOptionsAotCompilationOptions(
 
 LiteRtStatus LrtGetMediatekOptionsAotCompilationOptions(
     const LrtMediatekOptions* options, const char** aot_compilation_options);
+
+// DISPATCH OPTIONS ////////////////////////////////////////////////////////////
+
+// boost_hint ------------------------------------------------------------------
+// Per-invocation NPU execution boost hint in [0, 100] passed to
+// `NeuronExecution_setBoostHint`. 0 requests the lowest frequency (power
+// saving) and 100 requests the highest frequency. When unset, the dispatch
+// leaves the boost hint at its default (100).
+// Note: models compiled with `turbo_boost` or `fast_single_answer` clamp
+// `boost_hint` to 100 in NeuronAdapter unless `performance_mode` is also
+// overridden (e.g. to `sustained_speed` or `low_power`) at runtime on an
+// adapter that exports `NeuronExecution_setPreference`.
+LiteRtStatus LrtSetMediatekOptionsBoostHint(LrtMediatekOptions* options,
+                                            int32_t boost_hint);
+
+// Returns `kLiteRtStatusErrorNotFound` if `boost_hint` was not explicitly set.
+LiteRtStatus LrtGetMediatekOptionsBoostHint(const LrtMediatekOptions* options,
+                                            int32_t* boost_hint);
 
 #ifdef __cplusplus
 

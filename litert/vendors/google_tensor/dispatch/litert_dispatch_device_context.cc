@@ -181,26 +181,31 @@ LiteRtStatus LiteRtDispatchDeviceContextT::Create(
 
   // The returned instance must be allocated with `new`, as it will be
   // deallocated via `delete` in `Destroy`.
-  device_context =
+  LiteRtDispatchDeviceContext new_device_context =
       new LiteRtDispatchDeviceContextT(runtime_context, thr_context);
+  absl::Cleanup device_context_cleanup = [new_device_context] {
+    delete new_device_context;
+  };
 
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   std::optional<LrtGoogleTensorPrivilegedOptionsT> options_data =
       gt::GetGoogleTensorPrivilegedOptionsData(runtime_context, options);
   LITERT_RETURN_IF_ERROR(gt::ApplyGoogleTensorPrivilegedOptionsToDeviceContext(
-      device_context, options_data));
-  device_context->SetGoogleTensorPrivilegedOptions(std::move(options_data));
+      new_device_context, options_data));
+  new_device_context->SetGoogleTensorPrivilegedOptions(std::move(options_data));
 #endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 
-  device_context->SetGoogleTensorOptions(
+  new_device_context->SetGoogleTensorOptions(
       ParseGoogleTensorOptions(runtime_context, options));
 
   if (options != nullptr) {
-    device_context->SetDispatchDelegateVendorOptions(
+    new_device_context->SetDispatchDelegateVendorOptions(
         gt::FindDispatchDelegateVendorOptions(runtime_context, options));
   }
 
+  std::move(device_context_cleanup).Cancel();
   std::move(thr_context_cleanup).Cancel();
+  device_context = new_device_context;
   return kLiteRtStatusOk;
 }
 

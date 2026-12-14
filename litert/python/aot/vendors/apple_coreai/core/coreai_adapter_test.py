@@ -15,10 +15,18 @@
 import json
 import pathlib
 
+from absl import flags
 import numpy as np
 
 from absl.testing import absltest as googletest
 from litert.python.aot.vendors.apple_coreai.core import coreai_adapter
+
+_COREAI_CORE_VERSION = flags.DEFINE_string(
+    "coreai_core_version",
+    None,
+    "The coreai-core version that the Apple CoreAI SDK pip package requires"
+    " (COREAI_CORE_VERSION in litert/version.bzl).",
+)
 
 ca = coreai_adapter.ca
 
@@ -27,6 +35,11 @@ class SdkVersionTest(googletest.TestCase):
 
   def test_supported_version_passes(self):
     coreai_adapter.check_sdk_version(coreai_adapter.SUPPORTED_SDK_VERSION)
+
+  def test_pip_package_requires_the_supported_version(self):
+    self.assertEqual(
+        _COREAI_CORE_VERSION.value, coreai_adapter.SUPPORTED_SDK_VERSION
+    )
 
   def test_other_version_raises(self):
     with self.assertRaisesRegex(

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -43,9 +44,61 @@
 #include "litert/vendors/nvidia/trtllm/quant_gemm.h"
 #include "litert/vendors/nvidia/trtllm/quant_linear.h"
 #include "litert/vendors/nvidia/trtllm/quant_linear_reference.h"
+#include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace {
+
+class ScopedTestEnv {
+ public:
+  ScopedTestEnv(const char* name, const char* value) : name_(name) {
+    if (const char* prev = std::getenv(name_)) {
+      had_previous_ = true;
+      previous_ = prev;
+    }
+    if (value != nullptr) {
+      setenv(name_, value, 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ~ScopedTestEnv() {
+    if (had_previous_) {
+      setenv(name_, previous_.c_str(), 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ScopedTestEnv(const ScopedTestEnv&) = delete;
+  ScopedTestEnv& operator=(const ScopedTestEnv&) = delete;
+
+ private:
+  const char* name_;
+  bool had_previous_ = false;
+  std::string previous_;
+};
+
+class DefaultTestEnvironment : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "bf16"));
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0"));
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "0"));
+  }
+
+  void TearDown() override {
+    while (!envs_.empty()) envs_.pop_back();
+  }
+
+ private:
+  std::vector<std::unique_ptr<ScopedTestEnv>> envs_;
+};
+
+[[maybe_unused]] const ::testing::Environment* const kDefaultTestEnvironment =
+    ::testing::AddGlobalTestEnvironment(new DefaultTestEnvironment());
 
 namespace ref = litert::nvidia::quant_reference;
 

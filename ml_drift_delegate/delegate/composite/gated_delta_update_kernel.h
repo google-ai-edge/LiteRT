@@ -76,6 +76,25 @@ absl::StatusOr<std::unique_ptr<::ml_drift::GPUOperation>>
 CreateGatedDeltaNetPrep(const ::ml_drift::OperationDef& definition,
                         const GatedDeltaNetAttributes& attr);
 
+// Which subgroup shader CreateGatedDeltaNetRecurrence uses for the recurrence.
+// With `use_wave_ops`, every value first needs a GPU with 32-lane wave
+// shuffles; without them CreateGatedDeltaNetRecurrence returns
+// UnimplementedError.
+enum class GdnPrefillWaveKernel {
+  // kPacked when all of its requirements below hold; otherwise the generic
+  // wave shader if `use_wave_ops`, else the 64-thread workgroup-memory shader.
+  kAuto,
+  // The generic wave shader: one 32-lane SIMD-group per four value slices.
+  // Requires `use_wave_ops`; returns UnimplementedError otherwise.
+  kGeneric,
+  // The packed shader: two 32-lane SIMD-groups per four value slices, with
+  // four lanes per value row. Currently Metal only, with a wave size of 32,
+  // and only for `use_wave_ops`, seq_len > 1, head_k_dim == 128,
+  // head_v_dim == 128 and a kFloat32 or kFloat16 conv_out; returns
+  // UnimplementedError otherwise.
+  kPacked,
+};
+
 // Recurrence for any number of tokens T, with the subgroup shader if
 // `use_wave_ops`, otherwise with 64-thread workgroup-memory reductions.
 //   Sources: conv_out [1, T, ...], qk_norm [1, T, 2 * H_k * D_k] (float32),
@@ -83,10 +102,11 @@ CreateGatedDeltaNetPrep(const ::ml_drift::OperationDef& definition,
 //   Destinations: un-normalized output [1, T, H_v * D_v] (float32),
 //                 recurrent_state (float32, read and updated in place).
 absl::StatusOr<std::unique_ptr<::ml_drift::GPUOperation>>
-CreateGatedDeltaNetRecurrence(const ::ml_drift::OperationDef& definition,
-                              const GatedDeltaNetAttributes& attr,
-                              const ::ml_drift::GpuInfo& gpu_info,
-                              bool use_wave_ops);
+CreateGatedDeltaNetRecurrence(
+    const ::ml_drift::OperationDef& definition,
+    const GatedDeltaNetAttributes& attr, const ::ml_drift::GpuInfo& gpu_info,
+    bool use_wave_ops,
+    GdnPrefillWaveKernel wave_kernel = GdnPrefillWaveKernel::kAuto);
 
 // Gated RMSNorm x SiLU(z) of the recurrence output.
 //   Sources: un-normalized output [1, T, H_v * D_v] (float32), zba,

@@ -136,6 +136,13 @@ bool SupportsWaveMatrixPrefill(const ::ml_drift::GpuInfo& gpu_info) {
   return gpu_info.IsApple() && gpu_info.IsApiMetal();
 }
 
+bool SupportsMetal4MppFlashPrefill(const ::ml_drift::GpuInfo& gpu_info,
+                                   const ::ml_drift::BHWC& q_shape) {
+  return gpu_info.SupportsAppleWaveMatrix16x16x16() &&
+         !gpu_info.metal_info.has_bugs_with_mpp &&
+         (q_shape.c == 64 || q_shape.c == 128);
+}
+
 bool SupportsFusedSdpaKernels(const ::ml_drift::GpuInfo& gpu_info) {
   return (gpu_info.IsApple() && gpu_info.IsApiMetal()) ||
          gpu_info.IsApiOpenCl() || gpu_info.IsApiWebGpu();

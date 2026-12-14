@@ -24,6 +24,7 @@
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_metrics.h"
 #include "litert/c/options/litert_gpu_options.h"
 #include "litert/cc/litert_macros.h"
@@ -210,8 +211,7 @@ LiteRtStatus CreateDelegate(
         gpu_options_payload);
 
     LrtGetGpuOptionsDebugDelegatePartition(
-        &gpu_delegate_options->debug_delegate_partition,
-        gpu_options_payload);
+        &gpu_delegate_options->debug_delegate_partition, gpu_options_payload);
 
     LrtGetGpuOptionsDebugFirstDelegateNodeIndex(
         &gpu_delegate_options->debug_first_delegate_node_index,
@@ -221,6 +221,8 @@ LiteRtStatus CreateDelegate(
         &gpu_delegate_options->debug_last_delegate_node_index,
         gpu_options_payload);
 
+    LrtGetGpuOptionsPartitionOnly(&gpu_delegate_options->partition_only,
+                                  gpu_options_payload);
 
 #ifdef __APPLE__
     LrtGetGpuOptionsUseMetalArgumentBuffers(
@@ -318,6 +320,41 @@ LiteRtStatus CreateDelegate(
 
   if (gpu_delegate_options != nullptr) {
     gpu_delegate_options->runtime_context = runtime_context;
+  }
+
+  // Custom operators that the application registered through the environment.
+  // This runs after the GPU options are applied, so it overrides them.
+  if (env_options_status == kLiteRtStatusOk) {
+    LiteRtAny registry_value;
+    const bool has_registry_option =
+        runtime_context->get_environment_options_value(
+            env_options, kLiteRtEnvOptionTagMlDriftCustomOpRegistry,
+            &registry_value) == kLiteRtStatusOk;
+    if (has_registry_option && registry_value.type != kLiteRtAnyTypeVoidPtr) {
+      LITERT_LOG(LITERT_WARNING,
+                 "Ignoring the GPU custom op registry because its option has "
+                 "type %d instead of a pointer.",
+                 registry_value.type);
+    } else if (has_registry_option && registry_value.ptr_value != nullptr) {
+      if (gpu_delegate_options == nullptr) {
+        LITERT_LOG(LITERT_WARNING,
+                   "Ignoring the GPU custom op registry because the delegate "
+                   "has no options to carry it.");
+      } else {
+        gpu_delegate_options->custom_op_registry =
+            static_cast<const MlDriftCustomOpRegistry*>(
+                registry_value.ptr_value);
+        // The runtime does not know the registered operators. Without this
+        // hint it fails on them before the delegate gets to claim them.
+        gpu_delegate_options->hint_fully_delegated_to_single_delegate = true;
+        // The registry is only wired into the IrModel pipeline.
+        gpu_delegate_options->use_ir_model = true;
+        LITERT_LOG(LITERT_INFO,
+                   "GPU custom op registry found. Enabling the IrModel "
+                   "pipeline and the fully-delegated-to-single-delegate "
+                   "hint.");
+      }
+    }
   }
 
   delegate = delegate_creator(std::move(gpu_delegate_options), env);

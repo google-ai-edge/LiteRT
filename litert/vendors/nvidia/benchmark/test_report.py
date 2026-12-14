@@ -24,9 +24,11 @@ class ReportTest(unittest.TestCase):
 
   def records(self):
     records = []
-    for label, tokens, cold, count in [('12b_128k_cold', 128001, True, 1),
-                                      ('12b_30k_hot', 30720, False, 3),
-                                      ('26b_30k_mtp_cold', 30024, True, 1)]:
+    for label, tokens, cold, count in [
+        ('12b_128k_cold', 130048, True, 1),
+        ('12b_30k_hot', 30720, False, 3),
+        ('26b_30k_mtp_cold', 30024, True, 1),
+    ]:
       meta = {'label': label, 'exit_code': 0}
       part = {'meta': meta, 'cli': {'iterations': [{}] * count},
               'summary': {'prefill_tokens': tokens, 'decode_tokens': 128,

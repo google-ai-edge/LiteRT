@@ -62,6 +62,16 @@ function remote_path_helper() {
   fi
 }
 
+# Path to an optional Python AOT compiler binary packaged with this library.
+function python_aot_compiler() {
+  local compiler=@@python_aot_compiler@@
+  if [[ "$compiler" == "@@"*"@@" ]]; then
+    echo ""
+  else
+    echo "$compiler"
+  fi
+}
+
 # Path to the binary built for device that is packed with this library.
 function device_bin() {
   local device_bin=@@device_bin@@

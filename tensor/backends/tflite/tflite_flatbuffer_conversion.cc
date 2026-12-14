@@ -32,6 +32,7 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -326,6 +327,7 @@ absl::Status ModelFactory::Explore(std::vector<TensorHandle> outputs) {
   tensors_.clear();
   operations_.clear();
   execution_plan_.clear();
+  requested_outputs_.clear();
 
   if (outputs.empty()) {
     return absl::FailedPreconditionError(
@@ -360,8 +362,10 @@ absl::Status ModelFactory::Explore(std::vector<TensorHandle> outputs) {
     tensors_.insert({tensor, TensorSerializationInfo{}});
   }
 
+  requested_outputs_.reserve(outputs.size());
   for (TensorHandle& o : outputs) {
     tensors_[o.GetRaw()].is_output = true;
+    requested_outputs_.push_back(o.GetRaw());
   }
 
   return absl::OkStatus();
@@ -410,6 +414,10 @@ absl::Status ModelFactory::Build() {
 
   size_t unnamed_input_idx = 0;
   size_t unnamed_output_idx = 0;
+  // (tensor index, scales tensor name) of blockwise tensors whose scales are
+  // an existing tensor of this subgraph.
+  std::vector<std::pair<int, std::string>> named_scale_refs;
+  std::vector<graph::Tensor> implicit_outputs;
 
   for (auto& [tensor, build_info] : tensors_) {
     // The const cast is safe: we hash on the tensor group shared_ptr and index
@@ -427,12 +435,8 @@ absl::Status ModelFactory::Build() {
         tensor_info.name = absl::StrCat("unnamed_input_", unnamed_input_idx++);
       }
     }
-    if (build_info.is_output || tensor_info.consumers.empty()) {
-      subgraph.outputs.push_back(build_info.index);
-      if (tensor_info.name.empty()) {
-        tensor_info.name =
-            absl::StrCat("unnamed_output_", unnamed_output_idx++);
-      }
+    if (!build_info.is_output && tensor_info.consumers.empty()) {
+      implicit_outputs.push_back(tensor);
     }
     tflite::TensorT& t = *subgraph.tensors.back();
     t.shape = tensor_info.shape;
@@ -480,72 +484,155 @@ absl::Status ModelFactory::Build() {
       } else if (auto bwq = tensor_info.quantization
                                 ->As<const BlockwiseQuantization>();
                  bwq.ok()) {
+        // Lazily created parameters (e.g. large groupwise safetensors
+        // weights) must be materialized before reading `scales` /
+        // `zero_points`.
+        bwq->EnsureMaterialized();
         t.quantization = std::make_unique<tflite::QuantizationParametersT>();
         t.quantization->quantized_dimension = bwq->quantized_dimension;
-
-        // Block quantization scales and zero points are passed as tensors.
-        std::vector<fp16_t> scales_f16(bwq->scales.begin(), bwq->scales.end());
-        auto scale_buffer = OwningCpuBuffer::Copy<Type::kFP16>(scales_f16);
-        auto [it, inserted] =
-            buffers_.insert({scale_buffer, BufferSerializationInfo{}});
-        if (inserted) {
-          it->second.index = buffer_list_.size() + 1;
-          buffer_list_.push_back(scale_buffer);
-        }
-        auto scale_tensor = std::make_unique<tflite::TensorT>();
-        scale_tensor->shape = {static_cast<int>(bwq->scales.size())};
-        scale_tensor->type = tflite::TensorType_FLOAT16;
-        scale_tensor->name = absl::StrCat(tensor_info.name, "_scales");
-        scale_tensor->buffer = it->second.index;
-        subgraph.tensors.push_back(std::move(scale_tensor));
-        int scale_tensor_idx = subgraph.tensors.size() - 1;
-
-        int zero_point_tensor_idx = -1;  // Default to 0 zero point.
-        if (!bwq->zero_points.IsSymmetric()) {
-          const int num_zero_points =
-              static_cast<int>(bwq->zero_points.size());
-          // Adds the tensor holding the zero points `buffer` of type `type`.
-          const auto add_zero_point_tensor = [&](std::shared_ptr<Buffer>
-                                                     zp_buffer,
-                                                 tflite::TensorType type) {
-            auto [it, inserted] =
-                buffers_.insert({zp_buffer, BufferSerializationInfo{}});
-            if (inserted) {
-              it->second.index = buffer_list_.size() + 1;
-              buffer_list_.push_back(zp_buffer);
-            }
-            auto zp_tensor = std::make_unique<tflite::TensorT>();
-            zp_tensor->shape = {num_zero_points};
-            zp_tensor->type = type;
-            zp_tensor->name = absl::StrCat(tensor_info.name, "_zero_points");
-            zp_tensor->buffer = it->second.index;
-            subgraph.tensors.push_back(std::move(zp_tensor));
-            zero_point_tensor_idx = subgraph.tensors.size() - 1;
-          };
-          if (const auto float_zps = bwq->zero_points.Data<float>();
-              float_zps.ok()) {
-            add_zero_point_tensor(
-                OwningCpuBuffer::Copy<Type::kFP32>(*float_zps),
-                tflite::TensorType_FLOAT32);
-          } else {
-            LRT_TENSOR_ASSIGN_OR_RETURN(
-                const std::vector<int64_t>& int_zps,
-                bwq->zero_points.Data<int64_t>());
-            add_zero_point_tensor(OwningCpuBuffer::Copy<Type::kI64>(int_zps),
-                                  tflite::TensorType_INT64);
-          }
-        }
-
         tflite::BlockwiseQuantizationT q_details;
-        q_details.scales = scale_tensor_idx;
-        q_details.zero_points = zero_point_tensor_idx;
         q_details.block_size = bwq->block_size;
+        if (!bwq->scales_tensor_name.empty()) {
+          if (!bwq->zero_points.IsSymmetric()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Blockwise non-zero zero points need inline scales: no zero "
+                "point tensor is written with a scales_tensor_name. ",
+                DebugInfo(tensor)));
+          }
+          // Scales live in an existing tensor of this subgraph; its index is
+          // resolved once every tensor has one (see named_scale_refs below).
+          q_details.scales = -1;
+          q_details.zero_points = -1;
+          q_details.block_shape = bwq->block_shape;
+          named_scale_refs.emplace_back(build_info.index,
+                                        bwq->scales_tensor_name);
+        } else {
+          if (!bwq->block_shape.empty()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Blockwise block_shape needs a scales_tensor_name: inline "
+                "scales are written for block_size only. ",
+                DebugInfo(tensor)));
+          }
+          // Block quantization scales and zero points are passed as tensors.
+          // Deduplicate scale buffers across subgraphs sharing the same
+          // quantized weight tensor. Key by Quantization::id() (monotonic,
+          // never reused) so released graphs cannot collide without retaining
+          // Quantization instances in ModelFactory.
+          std::shared_ptr<Buffer>& scale_buffer =
+              blockwise_scale_buffers_[tensor_info.quantization->id()];
+          if (!scale_buffer) {
+            auto allocated =
+                OwningCpuBuffer::Allocate<Type::kFP16>(bwq->scales.size());
+            absl::c_copy(bwq->scales, allocated->Span<fp16_t>().begin());
+            scale_buffer = std::move(allocated);
+          }
+          auto [it, inserted] =
+              buffers_.insert({scale_buffer, BufferSerializationInfo{}});
+          if (inserted) {
+            it->second.index = buffer_list_.size() + 1;
+            buffer_list_.push_back(scale_buffer);
+          }
+          auto scale_tensor = std::make_unique<tflite::TensorT>();
+          scale_tensor->shape = {static_cast<int>(bwq->scales.size())};
+          scale_tensor->type = tflite::TensorType_FLOAT16;
+          scale_tensor->name = absl::StrCat(tensor_info.name, "_scales");
+          scale_tensor->buffer = it->second.index;
+          subgraph.tensors.push_back(std::move(scale_tensor));
+          int scale_tensor_idx = subgraph.tensors.size() - 1;
+
+          int zero_point_tensor_idx = -1;  // Default to 0 zero point.
+          if (!bwq->zero_points.IsSymmetric()) {
+            const int num_zero_points =
+                static_cast<int>(bwq->zero_points.size());
+            // Adds the tensor holding the zero points `buffer` of type `type`.
+            const auto add_zero_point_tensor = [&](std::shared_ptr<Buffer>
+                                                       zp_buffer,
+                                                   tflite::TensorType type) {
+              auto [it, inserted] =
+                  buffers_.insert({zp_buffer, BufferSerializationInfo{}});
+              if (inserted) {
+                it->second.index = buffer_list_.size() + 1;
+                buffer_list_.push_back(zp_buffer);
+              }
+              auto zp_tensor = std::make_unique<tflite::TensorT>();
+              zp_tensor->shape = {num_zero_points};
+              zp_tensor->type = type;
+              zp_tensor->name = absl::StrCat(tensor_info.name, "_zero_points");
+              zp_tensor->buffer = it->second.index;
+              subgraph.tensors.push_back(std::move(zp_tensor));
+              zero_point_tensor_idx = subgraph.tensors.size() - 1;
+            };
+            if (const auto float_zps = bwq->zero_points.Data<float>();
+                float_zps.ok()) {
+              add_zero_point_tensor(
+                  OwningCpuBuffer::Copy<Type::kFP32>(*float_zps),
+                  tflite::TensorType_FLOAT32);
+            } else {
+              LRT_TENSOR_ASSIGN_OR_RETURN(
+                  const std::vector<int64_t>& int_zps,
+                  bwq->zero_points.Data<int64_t>());
+              add_zero_point_tensor(OwningCpuBuffer::Copy<Type::kI64>(int_zps),
+                                    tflite::TensorType_INT64);
+            }
+          }
+
+          q_details.scales = scale_tensor_idx;
+          q_details.zero_points = zero_point_tensor_idx;
+        }
         t.quantization->details.Set(std::move(q_details));
       } else {
         return absl::InvalidArgumentError(
             "Unsupported quantization type for TFLite serialization.");
       }
     }
+  }
+
+  if (!named_scale_refs.empty()) {
+    // Tensor names are not unique: a name resolves to the first tensor that
+    // has it.
+    absl::flat_hash_map<absl::string_view, int> tensor_index_by_name;
+    for (size_t j = 0; j < subgraph.tensors.size(); ++j) {
+      tensor_index_by_name.try_emplace(subgraph.tensors[j]->name,
+                                       static_cast<int>(j));
+    }
+    for (const auto& [tensor_index, scales_name] : named_scale_refs) {
+      const auto it = tensor_index_by_name.find(scales_name);
+      if (it == tensor_index_by_name.end()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Blockwise scales tensor '", scales_name,
+                         "' is not a tensor of this subgraph."));
+      }
+      subgraph.tensors[tensor_index]
+          ->quantization->details.AsBlockwiseQuantization()
+          ->scales = it->second;
+    }
+  }
+
+  // Emit explicit outputs in exact caller order (required for positional
+  // binding of multi-output StableHLO composite decompositions), followed by
+  // any implicit sink outputs.
+  auto append_output = [&](graph::Tensor& out_tensor) -> absl::Status {
+    auto it = tensors_.find(out_tensor);
+    if (it == tensors_.end()) {
+      return absl::InternalError(absl::StrCat(
+          "Output tensor was not explored: ", DebugInfo(out_tensor)));
+    }
+    const int32_t out_idx = it->second.index;
+    subgraph.outputs.push_back(out_idx);
+    LRT_TENSOR_ASSIGN_OR_RETURN(graph::TensorInformation & tensor_info,
+                                GetInfo(out_tensor));
+    if (tensor_info.name.empty()) {
+      tensor_info.name = absl::StrCat("unnamed_output_", unnamed_output_idx++);
+      subgraph.tensors[out_idx]->name = tensor_info.name;
+    }
+    return absl::OkStatus();
+  };
+  subgraph.outputs.reserve(requested_outputs_.size() + implicit_outputs.size());
+  for (graph::Tensor& out_tensor : requested_outputs_) {
+    LRT_TENSOR_RETURN_IF_ERROR(append_output(out_tensor));
+  }
+  for (graph::Tensor& out_tensor : implicit_outputs) {
+    LRT_TENSOR_RETURN_IF_ERROR(append_output(out_tensor));
   }
 
   // Record scope boundary tensor references for this subgraph and assign
@@ -821,14 +908,17 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
   LinkedFlatHashMap<std::shared_ptr<graph::Operation>, OpSerializationInfo>
       parent_operations;
   std::vector<const graph::Operation*> parent_execution_plan;
+  std::vector<graph::Tensor> parent_requested_outputs;
   tensors_.swap(parent_tensors);
   operations_.swap(parent_operations);
   execution_plan_.swap(parent_execution_plan);
+  requested_outputs_.swap(parent_requested_outputs);
 
   const auto restore_parent_state = [&]() {
     tensors_.swap(parent_tensors);
     operations_.swap(parent_operations);
     execution_plan_.swap(parent_execution_plan);
+    requested_outputs_.swap(parent_requested_outputs);
   };
 
   absl::Status status = Explore(std::move(outputs));
@@ -857,6 +947,7 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
     input_names.emplace_back(input.GetName());
   }
 
+  const size_t num_explicit_outputs = outputs.size();
   outputs.insert(outputs.end(), inputs.begin(), inputs.end());
   LRT_TENSOR_ASSIGN_OR_RETURN(const int subgraph_index,
                               AddSubgraph(std::move(outputs)));
@@ -874,10 +965,12 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
           "Explicit subgraph input is not a graph input: ", input_name));
     }
     ordered_inputs.push_back(*input_it);
-    subgraph.outputs.erase(std::remove(subgraph.outputs.begin(),
-                                       subgraph.outputs.end(), *input_it),
-                           subgraph.outputs.end());
   }
+  // Remove only the inputs temporarily appended above for exploration, leaving
+  // any pass-through inputs that were requested in `outputs` intact.
+  subgraph.outputs.erase(
+      subgraph.outputs.begin() + num_explicit_outputs,
+      subgraph.outputs.begin() + num_explicit_outputs + input_names.size());
   subgraph.inputs = std::move(ordered_inputs);
   return subgraph_index;
 }
@@ -1101,7 +1194,8 @@ using TfLiteOps = std::tuple<
     graph::ReshapeOperation, graph::SqueezeOperation,
     graph::ExpandDimsOperation, graph::QuantizeOperation,
     graph::ReduceMaxOperation, graph::MeanOperation, graph::ProbeOperation,
-    graph::ResizeBilinearOperation, graph::ResizeNearestNeighborOperation,
+    graph::IdentityOperation, graph::ResizeBilinearOperation,
+    graph::ResizeNearestNeighborOperation,
     graph::NonMaxSuppressionV5Operation>;
 
 void TfLiteMixinRegistrar::Register(std::shared_ptr<graph::Operation> op) {

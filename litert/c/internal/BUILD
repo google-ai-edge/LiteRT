@@ -510,6 +510,7 @@ cc_library(
     }),
     visibility = [
         # copybara:uncomment_begin(oss litert_lm)
+        # "//third_party/clpeak:__pkg__",
         # "@mediapipe//mediapipe/tasks/web/genai:__subpackages__",
         # "//litert:__subpackages__",
         # "//ml_drift_delegate:__subpackages__",

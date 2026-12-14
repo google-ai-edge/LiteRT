@@ -26,6 +26,7 @@
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
 #include "NvInferRuntime.h"
+#include "litert/vendors/nvidia/trtllm/hc_inject_norm.h"
 #include "litert/vendors/nvidia/trtllm/hyper_connection.h"
 
 namespace litert::nvidia {
@@ -517,6 +518,366 @@ bool ValidPlace(const HcMixWeightsPlace& place, bool int4) {
           (place.scale_offset >= 0 && place.scale_offset % 16 == 0));
 }
 
+constexpr char kHcInjectNormPluginName[] = "LiteRtNvidiaHcInjectNorm";
+constexpr int kHcInjectNormIntFields = 8;
+constexpr int kHcInjectNormFloatFields = 1;
+constexpr int kHcInjectNormFields =
+    kHcInjectNormIntFields + kHcInjectNormFloatFields;
+constexpr std::array<const char*, kHcInjectNormFields> kHcInjectNormFieldNames =
+    {"streams",
+     "width",
+     "inject",
+     "norm",
+     "logits_stride",
+     "logits_offset",
+     "gate_logit_fp32",
+     "emit_streams_out",
+     "eps"};
+
+struct HcInjectNormFieldValues {
+  std::array<int32_t, kHcInjectNormIntFields> ints{};
+  std::array<float, kHcInjectNormFloatFields> floats{};
+
+  static HcInjectNormFieldValues Of(
+      const HcInjectNormPluginParams& p) noexcept {
+    HcInjectNormFieldValues v;
+    v.ints = {p.streams,         p.width,
+              p.inject,          p.norm,
+              p.logits_stride,   p.logits_offset,
+              p.gate_logit_fp32, p.emit_streams_out};
+    v.floats = {p.eps};
+    return v;
+  }
+
+  HcInjectNormPluginParams Params() const noexcept {
+    HcInjectNormPluginParams p;
+    p.streams = ints[0];
+    p.width = ints[1];
+    p.inject = ints[2];
+    p.norm = ints[3];
+    p.logits_stride = ints[4];
+    p.logits_offset = ints[5];
+    p.gate_logit_fp32 = ints[6];
+    p.emit_streams_out = ints[7];
+    p.eps = floats[0];
+    return p;
+  }
+
+  void Describe(
+      std::array<nvinfer1::PluginField, kHcInjectNormFields>& fields) noexcept {
+    int at = 0;
+    for (int i = 0; i < kHcInjectNormIntFields; ++i, ++at) {
+      fields[at] = {kHcInjectNormFieldNames[at], &ints[i],
+                    nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    for (int i = 0; i < kHcInjectNormFloatFields; ++i, ++at) {
+      fields[at] = {kHcInjectNormFieldNames[at], &floats[i],
+                    nvinfer1::PluginFieldType::kFLOAT32, 1};
+    }
+  }
+
+  bool Read(const nvinfer1::PluginFieldCollection* fields) noexcept {
+    if (fields == nullptr || fields->fields == nullptr) return false;
+    for (int32_t i = 0; i < fields->nbFields; ++i) {
+      const auto& field = fields->fields[i];
+      if (field.name == nullptr || field.data == nullptr || field.length != 1) {
+        continue;
+      }
+      for (int j = 0; j < kHcInjectNormFields; ++j) {
+        if (std::strcmp(field.name, kHcInjectNormFieldNames[j]) != 0) continue;
+        if (j < kHcInjectNormIntFields) {
+          if (field.type == nvinfer1::PluginFieldType::kINT32) {
+            ints[j] = *static_cast<const int32_t*>(field.data);
+          }
+        } else if (field.type == nvinfer1::PluginFieldType::kFLOAT32) {
+          floats[j - kHcInjectNormIntFields] =
+              *static_cast<const float*>(field.data);
+        }
+      }
+    }
+    return true;
+  }
+};
+
+// Product of dims[0 .. nbDims - 3] when trailing dims are [streams, width],
+// or 0 on mismatch/overflow.
+int64_t HcInjectNormRows(const nvinfer1::Dims& dims, int32_t streams,
+                         int32_t width) noexcept {
+  if (dims.nbDims < 2 || dims.d[dims.nbDims - 2] != streams ||
+      dims.d[dims.nbDims - 1] != width) {
+    return 0;
+  }
+  int64_t rows = 1;
+  const int64_t max_rows = std::numeric_limits<int32_t>::max() / streams;
+  for (int i = 0; i + 2 < dims.nbDims; ++i) {
+    if (dims.d[i] <= 0 || rows > max_rows / dims.d[i]) return 0;
+    rows *= dims.d[i];
+  }
+  return rows;
+}
+
+class HcInjectNormPlugin final : public nvinfer1::IPluginV3,
+                                 public nvinfer1::IPluginV3OneCore,
+                                 public nvinfer1::IPluginV3OneBuild,
+                                 public nvinfer1::IPluginV3OneRuntime {
+ public:
+  explicit HcInjectNormPlugin(const HcInjectNormPluginParams& params) noexcept
+      : params_(params), values_(HcInjectNormFieldValues::Of(params)) {
+    values_.Describe(fields_);
+    collection_ = {kHcInjectNormFields, fields_.data()};
+  }
+
+  ~HcInjectNormPlugin() override = default;
+
+  nvinfer1::IPluginCapability* getCapabilityInterface(
+      nvinfer1::PluginCapabilityType type) noexcept override {
+    switch (type) {
+      case nvinfer1::PluginCapabilityType::kCORE:
+        return static_cast<nvinfer1::IPluginV3OneCore*>(this);
+      case nvinfer1::PluginCapabilityType::kBUILD:
+        return static_cast<nvinfer1::IPluginV3OneBuild*>(this);
+      case nvinfer1::PluginCapabilityType::kRUNTIME:
+        return static_cast<nvinfer1::IPluginV3OneRuntime*>(this);
+    }
+    return nullptr;
+  }
+
+  nvinfer1::IPluginV3* clone() noexcept override {
+    return new (std::nothrow) HcInjectNormPlugin(params_);
+  }
+
+  const char* getPluginName() const noexcept override {
+    return kHcInjectNormPluginName;
+  }
+  const char* getPluginVersion() const noexcept override {
+    return kPluginVersion;
+  }
+  const char* getPluginNamespace() const noexcept override {
+    return kPluginNamespace;
+  }
+
+  int32_t getNbOutputs() const noexcept override { return OutputCount(); }
+
+  int32_t getOutputDataTypes(nvinfer1::DataType* output_types,
+                             int32_t num_outputs,
+                             const nvinfer1::DataType* input_types,
+                             int32_t num_inputs) const noexcept override {
+    if (output_types == nullptr || input_types == nullptr ||
+        num_inputs != InputCount() || num_outputs != OutputCount()) {
+      return 1;
+    }
+    for (int32_t i = 0; i < num_inputs; ++i) {
+      if (input_types[i] != InputType(i)) return 1;
+    }
+    for (int32_t i = 0; i < num_outputs; ++i) {
+      output_types[i] = nvinfer1::DataType::kBF16;
+    }
+    return 0;
+  }
+
+  bool supportsFormatCombination(
+      int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
+      int32_t num_inputs, int32_t num_outputs) noexcept override {
+    if (in_out == nullptr || num_inputs != InputCount() ||
+        num_outputs != OutputCount() || position < 0 ||
+        position >= num_inputs + num_outputs) {
+      return false;
+    }
+    const nvinfer1::DataType type =
+        position < num_inputs ? InputType(position) : nvinfer1::DataType::kBF16;
+    return in_out[position].desc.type == type &&
+           in_out[position].desc.format == nvinfer1::TensorFormat::kLINEAR;
+  }
+
+  int32_t getOutputShapes(
+      const nvinfer1::DimsExprs* inputs, int32_t num_inputs,
+      const nvinfer1::DimsExprs* shape_inputs, int32_t num_shape_inputs,
+      nvinfer1::DimsExprs* outputs, int32_t num_outputs,
+      nvinfer1::IExprBuilder& expr_builder) noexcept override {
+    static_cast<void>(shape_inputs);
+    static_cast<void>(expr_builder);
+    if (inputs == nullptr || outputs == nullptr || num_inputs != InputCount() ||
+        num_shape_inputs != 0 || num_outputs != OutputCount() ||
+        inputs[0].nbDims < 2) {
+      return 1;
+    }
+    for (int32_t o = 0; o < num_outputs; ++o) {
+      outputs[o] = inputs[0];
+    }
+    return 0;
+  }
+
+  int32_t configurePlugin(const nvinfer1::DynamicPluginTensorDesc* inputs,
+                          int32_t num_inputs,
+                          const nvinfer1::DynamicPluginTensorDesc* outputs,
+                          int32_t num_outputs) noexcept override {
+    return inputs != nullptr && outputs != nullptr &&
+                   num_inputs == InputCount() && num_outputs == OutputCount()
+               ? 0
+               : 1;
+  }
+
+  int32_t onShapeChange(const nvinfer1::PluginTensorDesc* inputs,
+                        int32_t num_inputs,
+                        const nvinfer1::PluginTensorDesc* outputs,
+                        int32_t num_outputs) noexcept override {
+    return inputs != nullptr && outputs != nullptr &&
+                   num_inputs == InputCount() && num_outputs == OutputCount()
+               ? 0
+               : 1;
+  }
+
+  size_t getWorkspaceSize(const nvinfer1::DynamicPluginTensorDesc* inputs,
+                          int32_t num_inputs,
+                          const nvinfer1::DynamicPluginTensorDesc* outputs,
+                          int32_t num_outputs) const noexcept override {
+    static_cast<void>(inputs);
+    static_cast<void>(num_inputs);
+    static_cast<void>(outputs);
+    static_cast<void>(num_outputs);
+    return 0;
+  }
+
+  int32_t enqueue(const nvinfer1::PluginTensorDesc* input_desc,
+                  const nvinfer1::PluginTensorDesc* output_desc,
+                  const void* const* inputs, void* const* outputs,
+                  void* workspace, cudaStream_t stream) noexcept override {
+    static_cast<void>(output_desc);
+    static_cast<void>(workspace);
+    if (input_desc == nullptr || inputs == nullptr || outputs == nullptr) {
+      return 1;
+    }
+    if (SkipPluginFamily("hc_inject_norm")) return 0;
+    const int64_t rows =
+        HcInjectNormRows(input_desc[0].dims, params_.streams, params_.width);
+    if (rows < 1) {
+      std::fprintf(stderr, "[%s] Invalid input shape (streams=%d width=%d)\n",
+                   kHcInjectNormPluginName, params_.streams, params_.width);
+      return 1;
+    }
+    LiteRtNvidiaHcInjectNormParams p{};
+    p.rows = static_cast<int32_t>(rows);
+    p.streams = params_.streams;
+    p.width = params_.width;
+    p.inject = params_.inject;
+    p.norm = params_.norm;
+    p.logits_stride = params_.logits_stride;
+    p.logits_offset = params_.logits_offset;
+    p.gate_logit_fp32 = params_.gate_logit_fp32;
+    p.eps = params_.eps;
+
+    LiteRtNvidiaHcInjectNormBuffers bufs{};
+    int32_t in_idx = 0;
+    bufs.streams = inputs[in_idx++];
+    if (params_.inject != kLiteRtNvidiaHcInjectNone) {
+      bufs.sub = inputs[in_idx++];
+      bufs.inject_logits = inputs[in_idx++];
+      if (params_.inject == kLiteRtNvidiaHcInjectMoe) {
+        bufs.shared = inputs[in_idx++];
+        bufs.gate_logit = inputs[in_idx++];
+      }
+    }
+    if (params_.norm != 0) {
+      bufs.scale = inputs[in_idx++];
+    }
+    int32_t out_idx = 0;
+    if (params_.emit_streams_out != 0) {
+      bufs.streams_out = outputs[out_idx++];
+    }
+    if (params_.norm != 0) {
+      bufs.normed_out = outputs[out_idx++];
+    }
+    const cudaError_t status =
+        LiteRtNvidiaLaunchHcInjectNorm(&p, &bufs, stream);
+    if (status != cudaSuccess) {
+      std::fprintf(stderr, "[%s] CUDA launch failed: %s (%d): %s\n",
+                   kHcInjectNormPluginName, cudaGetErrorName(status),
+                   static_cast<int>(status), cudaGetErrorString(status));
+      return 1;
+    }
+    return 0;
+  }
+
+  nvinfer1::IPluginV3* attachToContext(
+      nvinfer1::IPluginResourceContext* context) noexcept override {
+    static_cast<void>(context);
+    return new (std::nothrow) HcInjectNormPlugin(params_);
+  }
+
+  const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept
+      override {
+    return &collection_;
+  }
+
+ private:
+  int32_t InputCount() const noexcept {
+    int32_t n = 1;  // streams
+    if (params_.inject != kLiteRtNvidiaHcInjectNone) {
+      n += 2;  // sub, inject_logits
+      if (params_.inject == kLiteRtNvidiaHcInjectMoe) {
+        n += 2;  // shared, gate_logit
+      }
+    }
+    if (params_.norm != 0) n += 1;  // scale
+    return n;
+  }
+
+  int32_t OutputCount() const noexcept {
+    return (params_.emit_streams_out != 0 ? 1 : 0) +
+           (params_.norm != 0 ? 1 : 0);
+  }
+
+  nvinfer1::DataType InputType(int32_t index) const noexcept {
+    if (params_.inject == kLiteRtNvidiaHcInjectMoe && index == 4 &&
+        params_.gate_logit_fp32 != 0) {
+      return nvinfer1::DataType::kFLOAT;
+    }
+    return nvinfer1::DataType::kBF16;
+  }
+
+  HcInjectNormPluginParams params_;
+  HcInjectNormFieldValues values_;
+  std::array<nvinfer1::PluginField, kHcInjectNormFields> fields_;
+  nvinfer1::PluginFieldCollection collection_;
+};
+
+class HcInjectNormPluginCreator final : public nvinfer1::IPluginCreatorV3One {
+ public:
+  HcInjectNormPluginCreator() noexcept {
+    values_.Describe(fields_);
+    for (auto& field : fields_) field.data = nullptr;
+    collection_ = {kHcInjectNormFields, fields_.data()};
+  }
+
+  nvinfer1::IPluginV3* createPlugin(
+      const char* name, const nvinfer1::PluginFieldCollection* fields,
+      nvinfer1::TensorRTPhase phase) noexcept override {
+    static_cast<void>(name);
+    static_cast<void>(phase);
+    HcInjectNormFieldValues values;
+    if (!values.Read(fields)) return nullptr;
+    return CreateHcInjectNormPlugin(values.Params());
+  }
+
+  const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
+    return &collection_;
+  }
+  const char* getPluginName() const noexcept override {
+    return kHcInjectNormPluginName;
+  }
+  const char* getPluginVersion() const noexcept override {
+    return kPluginVersion;
+  }
+  const char* getPluginNamespace() const noexcept override {
+    return kPluginNamespace;
+  }
+
+ private:
+  HcInjectNormFieldValues values_;
+  std::array<nvinfer1::PluginField, kHcInjectNormFields> fields_;
+  nvinfer1::PluginFieldCollection collection_;
+};
+
 }  // namespace
 
 nvinfer1::IPluginV3* CreateHcMixPlugin(
@@ -543,8 +904,33 @@ nvinfer1::IPluginV3* CreateHcMixPlugin(
   return new (std::nothrow) HcMixPlugin(params);
 }
 
+nvinfer1::IPluginV3* CreateHcInjectNormPlugin(
+    const HcInjectNormPluginParams& params) noexcept {
+  if ((params.norm != 0 && params.norm != 1) ||
+      (params.gate_logit_fp32 != 0 && params.gate_logit_fp32 != 1) ||
+      (params.emit_streams_out != 0 && params.emit_streams_out != 1) ||
+      (params.inject == kLiteRtNvidiaHcInjectNone &&
+       params.emit_streams_out != 0) ||
+      (params.emit_streams_out == 0 && params.norm == 0)) {
+    return nullptr;
+  }
+  LiteRtNvidiaHcInjectNormParams one{};
+  one.rows = 1;
+  one.streams = params.streams;
+  one.width = params.width;
+  one.inject = params.inject;
+  one.norm = params.norm;
+  one.logits_stride = params.logits_stride;
+  one.logits_offset = params.logits_offset;
+  one.gate_logit_fp32 = params.gate_logit_fp32;
+  one.eps = params.eps;
+  if (!LiteRtNvidiaHcInjectNormSupports(&one)) return nullptr;
+  return new (std::nothrow) HcInjectNormPlugin(params);
+}
+
 void EnsureHyperConnectionPluginRegistered() noexcept {}
 
 REGISTER_TENSORRT_PLUGIN(HcMixPluginCreator);
+REGISTER_TENSORRT_PLUGIN(HcInjectNormPluginCreator);
 
 }  // namespace litert::nvidia

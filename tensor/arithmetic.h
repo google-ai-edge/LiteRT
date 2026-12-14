@@ -2594,6 +2594,21 @@ Tensor<Mixins...> Probe(
   return output;
 }
 
+// Inserts an IdentityOperation node and returns a distinct Tensor with the same
+// shape, dtype, quantization, and values as `a` (rather than aliasing `a`
+// directly).
+template <class... Mixins>
+Tensor<Mixins...> Identity(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  Tensor<Mixins...> output =
+      ElementwiseOp<graph::IdentityOperation, Mixins...>(loc, a);
+  if (output.GetStatus().ok()) {
+    output.SetQuantization(a.GetQuantization());
+  }
+  return output;
+}
+
 template <class... Mixins>
 Tensor<Mixins...> ResizeBilinear(
     Tensor<Mixins...> input, Tensor<Mixins...> size, bool align_corners = false,

@@ -63,6 +63,15 @@ TEST(QnnOptionTest, BackendType) {
   EXPECT_EQ(options.GetBackendType(), kLpai);
 }
 
+TEST(BackendTypeToIrNameTest, MapsAllEnumerators) {
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kGpuBackend), "GPU");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kDspBackend), "DSP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kLpaiBackend), "LPAI");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kHtpBackend), "HTP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kIrBackend), "HTP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kUndefinedBackend), "HTP");
+}
+
 TEST(QnnOptionTest, HtpPerformanceMode) {
   Options options;
 

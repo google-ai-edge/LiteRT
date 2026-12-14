@@ -198,6 +198,7 @@ LiteRtStatus LrtGoogleTensorOptionsGetExtraOptions(
     LrtGoogleTensorOptions options, const char** extra_options);
 
 // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
 // // experimental_enable_input_validator ---------------------------------
 // 
 // LiteRtStatus LrtGoogleTensorOptionsSetExperimentalEnableInputValidator(
@@ -205,6 +206,7 @@ LiteRtStatus LrtGoogleTensorOptionsGetExtraOptions(
 // 
 // LiteRtStatus LrtGoogleTensorOptionsGetExperimentalEnableInputValidator(
 //     LrtGoogleTensorOptions options, bool* experimental_enable_input_validator);
+// #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
 #ifdef __cplusplus
 }  // extern "C"

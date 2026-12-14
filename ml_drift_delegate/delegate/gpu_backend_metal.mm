@@ -15,11 +15,13 @@
 #include "ml_drift_delegate/delegate/gpu_backend_metal.h"
 
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -54,6 +56,29 @@ namespace {
 constexpr absl::string_view kBackendName = "Metal";
 constexpr absl::string_view kSerializedDataPrefix = "gpuv3_metal_data_";
 constexpr int kFlushPeriodDuringDispatch = 256;
+
+// Whether a committed residency set is attached to the command queue even when
+// `enable_metal_residency_set` is off. This default attachment has only been
+// validated on macOS, so on other Apple platforms a backend that does not
+// enable residency keeps its set populated but unused, as before.
+#if TARGET_OS_OSX
+constexpr bool kAttachResidencySetByDefault = true;
+#else
+constexpr bool kAttachResidencySetByDefault = false;
+#endif
+
+API_AVAILABLE(macos(15.0), ios(18.0))
+uint64_t SumResidencyAllocationsSize(id<MTLResidencySet> residency_set) {
+  uint64_t total = 0;
+  for (id<MTLAllocation> alloc in [residency_set allAllocations]) {
+    const uint64_t alloc_size = static_cast<uint64_t>([alloc allocatedSize]);
+    if (total > std::numeric_limits<uint64_t>::max() - alloc_size) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    total += alloc_size;
+  }
+  return total;
+}
 }  // namespace
 
 GpuBackendMetal::GpuBackendMetal(GpuDelegateWaitType wait_type)
@@ -75,27 +100,18 @@ GpuBackendMetal::GpuBackendMetal(::ml_drift::metal::MetalDevice* device,
     : device_(device), wait_type_(wait_type), command_queue_(command_queue) {
   if (@available(macOS 15.0, iOS 18.0, *)) {
     InitResidencySet();
-    bool start_thread = false;
-    {
-      absl::MutexLock lock(&residency_mutex_);
-      residency_runtime_enabled_ = enable_residency_set;
-      if (residency_runtime_enabled_ && residency_set_ != nil) {
-        [command_queue_ addResidencySet:residency_set_];
-        [residency_set_ requestResidency];
-        residency_active_ = true;
-        start_thread = true;
-      } else {
-        residency_active_ = false;
-      }
-    }
-    if (start_thread) {
-      StartHeartbeat();
-    }
+    // Defer command-queue attachment, `requestResidency`, and starting the
+    // heartbeat thread until `PopulateResidencySet` (or `UpdateResidencyForBinding`)
+    // commits allocations and verifies the working-set budget, so over-budget
+    // models are never pinned before rejection.
+    absl::MutexLock lock(&residency_mutex_);
+    residency_runtime_enabled_ = enable_residency_set;
+    residency_active_ = false;
   }
 }
 
 GpuBackendMetal::~GpuBackendMetal() {
-  StopHeartbeat();
+  StopHeartbeat(/*force=*/true);
   @autoreleasepool {
     absl::MutexLock lock(&residency_mutex_);
     ReleaseResidencyLocked();
@@ -134,23 +150,43 @@ void GpuBackendMetal::SetResidencyRuntimeEnabled(bool enabled) {
 
   {
     absl::MutexLock lock(&residency_mutex_);
+    if (enabled && residency_budget_exceeded_) {
+      ABSL_LOG(WARNING) << "Ignoring request to enable Metal residency set because model "
+                           "allocations exceed safe working-set budget.";
+      return;
+    }
     if (residency_runtime_enabled_ == enabled) return;
-    residency_runtime_enabled_ = enabled;
     if (enabled) {
-      if (!residency_active_) {
-        if (@available(macOS 15.0, iOS 18.0, *)) {
-          if (command_queue_ != nil) {
-            [command_queue_ addResidencySet:residency_set_];
+      if (@available(macOS 15.0, iOS 18.0, *)) {
+        // Verify the current committed set and device-wide allocations before
+        // enabling persistent residency.
+        if (!CheckResidencyBudgetLocked([residency_set_ allocatedSize],
+                                        /*log_when_within_budget=*/false)) {
+          stop_thread = true;
+        } else {
+          residency_runtime_enabled_ = true;
+          if ([residency_set_ allocationCount] > 0) {
+            ActivateResidencyLocked(&start_thread);
           }
-          [residency_set_ requestResidency];
-          residency_active_ = true;
-          start_thread = true;
           ABSL_LOG(INFO) << "Metal residency set dynamically enabled.";
         }
       }
     } else {
+      residency_runtime_enabled_ = false;
       if (residency_active_) {
-        ReleaseResidencyLocked();
+        if (kAttachResidencySetByDefault) {
+          // Only stop pinning: end residency and stop the heartbeat, but keep
+          // the set attached to the command queue so that a backend disabled
+          // at runtime behaves like one that never enabled residency.
+          if (@available(macOS 15.0, iOS 18.0, *)) {
+            [residency_set_ endResidency];
+          }
+          residency_active_ = false;
+        } else {
+          // A backend that never enabled residency is not attached to the
+          // command queue here, so detach as well.
+          ReleaseResidencyLocked();
+        }
         stop_thread = true;
         ABSL_LOG(INFO) << "Metal residency set dynamically disabled.";
       }
@@ -161,7 +197,88 @@ void GpuBackendMetal::SetResidencyRuntimeEnabled(bool enabled) {
     StartHeartbeat();
   }
   if (stop_thread) {
-    StopHeartbeat();
+    StopHeartbeat(/*force=*/false);
+  }
+}
+
+void GpuBackendMetal::UpdateResidencyForBinding(id<MTLBuffer> old_buffer,
+                                                id<MTLBuffer> new_buffer,
+                                                id<MTLTexture> old_texture,
+                                                id<MTLTexture> new_texture) {
+  if (residency_set_ == nil) return;
+
+  bool start_thread = false;
+  bool stop_thread = false;
+
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    @autoreleasepool {
+      absl::MutexLock lock(&residency_mutex_);
+      if (residency_budget_exceeded_) {
+        return;
+      }
+      const bool in_use = residency_active_ || residency_queue_attached_;
+      const uint64_t committed_bytes = [residency_set_ allocatedSize];
+      uint64_t added_bytes = 0;
+      uint64_t removed_bytes = 0;
+      bool changed = false;
+      if (UpdateResidencyAllocationLocked(old_buffer, new_buffer, &added_bytes, &removed_bytes)) {
+        changed = true;
+      }
+      if (UpdateResidencyAllocationLocked(old_texture, new_texture, &added_bytes, &removed_bytes)) {
+        changed = true;
+      }
+      if (!changed) {
+        return;
+      }
+
+      if (in_use) {
+        // Compute projected footprint before committing so over-budget binds
+        // are never pinned into an active or queue-attached residency set.
+        uint64_t projected_bytes = committed_bytes;
+        if (added_bytes >= removed_bytes) {
+          const uint64_t net_added = added_bytes - removed_bytes;
+          projected_bytes =
+              projected_bytes > std::numeric_limits<uint64_t>::max() - net_added
+                  ? std::numeric_limits<uint64_t>::max()
+                  : projected_bytes + net_added;
+        } else {
+          const uint64_t net_removed = removed_bytes - added_bytes;
+          projected_bytes = projected_bytes > net_removed ? projected_bytes - net_removed : 0;
+        }
+        if (!CheckResidencyBudgetLocked(projected_bytes,
+                                        /*log_when_within_budget=*/false)) {
+          stop_thread = true;
+        } else {
+          [residency_set_ commit];
+          if (!CheckResidencyBudgetLocked([residency_set_ allocatedSize],
+                                          /*log_when_within_budget=*/false)) {
+            stop_thread = true;
+          } else {
+            ActivateResidencyLocked(&start_thread);
+          }
+        }
+      } else {
+        // The set is neither resident nor attached to the command queue, so
+        // commit does not pin any resources and lets Metal report the exact
+        // footprint.
+        [residency_set_ commit];
+        if (kAttachResidencySetByDefault || residency_runtime_enabled_) {
+          if (!CheckResidencyBudgetLocked([residency_set_ allocatedSize],
+                                          /*log_when_within_budget=*/false)) {
+            stop_thread = true;
+          } else {
+            ActivateResidencyLocked(&start_thread);
+          }
+        }
+      }
+    }
+  }
+
+  if (start_thread) {
+    StartHeartbeat();
+  }
+  if (stop_thread) {
+    StopHeartbeat(/*force=*/false);
   }
 }
 
@@ -326,8 +443,54 @@ absl::StatusOr<std::unique_ptr<GpuTensorWrapper>> GpuBackendMetal::CreateTensorW
 
 absl::Status GpuBackendMetal::ReadSpatialTensorToDescriptor(::ml_drift::GpuSpatialTensor& tensor,
                                                             ::ml_drift::TensorDescriptor& desc) {
-  auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
-  return metal_tensor->ToDescriptor(&desc, device_->device());
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
+    return metal_tensor->ToDescriptor(&desc, device_->device());
+  }
+}
+
+absl::StatusOr<absl::Span<const uint8_t>> GpuBackendMetal::GetSpatialTensorHostSpan(
+    ::ml_drift::GpuSpatialTensor& tensor) {
+  // Drain ARC-autoreleased MTLBuffer handles (e.g. from GetBufferHandle())
+  // locally so ReleaseSpatialTensorMemory() frees pre-remap GPU weight buffers
+  // immediately instead of keeping them pinned in DelegateKernel Init()'s outer
+  // autorelease pool.
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
+    const ::ml_drift::TensorStorageType storage_type = metal_tensor->GetStorageType();
+    id<MTLBuffer> buffer = metal_tensor->GetBufferHandle();
+    if ((storage_type != ::ml_drift::TensorStorageType::kBuffer &&
+         storage_type != ::ml_drift::TensorStorageType::kImageBuffer) ||
+        buffer == nil || buffer.storageMode != MTLStorageModeShared) {
+      return absl::UnimplementedError(
+          "GetSpatialTensorHostSpan only supports shared Metal buffer tensors.");
+    }
+    const uint64_t size = metal_tensor->GetMemorySizeInBytes();
+    if (size == 0) {
+      return absl::Span<const uint8_t>();
+    }
+    const void* base = [buffer contents];
+    if (base == nullptr) {
+      return absl::InternalError(
+          "Shared Metal buffer returned null from [buffer contents].");
+    }
+    const void* ptr = metal_tensor->GetBufferPointer();
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t ptr_addr = reinterpret_cast<uintptr_t>(ptr);
+    const uint64_t buffer_len = static_cast<uint64_t>(buffer.length);
+    if (ptr_addr < base_addr) {
+      return absl::OutOfRangeError(
+          "Metal tensor buffer pointer precedes buffer start.");
+    }
+    const uint64_t offset = static_cast<uint64_t>(ptr_addr - base_addr);
+    if (offset > buffer_len || size > buffer_len - offset) {
+      return absl::OutOfRangeError(
+          absl::StrCat("Metal tensor span [offset=", offset, ", size=", size,
+                       "] exceeds MTLBuffer length ", buffer_len, "."));
+    }
+    return absl::MakeConstSpan(static_cast<const uint8_t*>(ptr),
+                               static_cast<size_t>(size));
+  }
 }
 
 absl::Status GpuBackendMetal::ReadSpatialTensorData(::ml_drift::GpuSpatialTensor& tensor,
@@ -337,16 +500,10 @@ absl::Status GpuBackendMetal::ReadSpatialTensorData(::ml_drift::GpuSpatialTensor
     return absl::InvalidArgumentError(
         "ReadSpatialTensorData: the destination size doesn't match the tensor size.");
   }
-  const ::ml_drift::TensorStorageType storage_type = metal_tensor->GetStorageType();
-  if ((storage_type != ::ml_drift::TensorStorageType::kBuffer &&
-       storage_type != ::ml_drift::TensorStorageType::kImageBuffer) ||
-      metal_tensor->GetBufferHandle() == nil) {
-    return absl::UnimplementedError("ReadSpatialTensorData only supports buffer tensors.");
-  }
-  // Buffers use shared storage, so the GPU data is directly CPU-accessible once the GPU work
-  // completed (like MetalSpatialTensor::ReadData): copy it straight into `dst`.
+  ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> host_span,
+                        GetSpatialTensorHostSpan(tensor));
   if (!dst.empty()) {
-    std::memcpy(dst.data(), metal_tensor->GetBufferPointer(), dst.size());
+    std::memcpy(dst.data(), host_span.data(), dst.size());
   }
   return absl::OkStatus();
 }
@@ -360,9 +517,7 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
   auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
 
   if (release_data_callback && desc.GetStorageType() == ::ml_drift::TensorStorageType::kBuffer &&
-      (desc.GetDataType() == ::ml_drift::DataType::kUint8 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint4 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint2)) {
+      !desc.GetData().empty()) {
     const uint8_t* data = desc.GetData().data();
     size_t size = desc.GetData().size();
     const uint8_t* raw_data = data - page_adjusted_offset;
@@ -400,8 +555,10 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
 }
 
 absl::Status GpuBackendMetal::ReleaseSpatialTensorMemory(::ml_drift::GpuSpatialTensor* tensor) {
-  auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
-  metal_tensor->Release();
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
+    metal_tensor->Release();
+  }
   return absl::OkStatus();
 }
 
@@ -472,24 +629,9 @@ absl::Status GpuInferenceContextMetal::BindSpatialTensor(::ml_drift::ValueId ten
 
     auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
     ABSL_RETURN_IF_ERROR(ctx_->SetTensor(tensor_id, metal_tensor));
-    if (@available(macOS 15.0, iOS 18.0, *)) {
-      id<MTLResidencySet> res_set = backend_->residency_set();
-      if (res_set != nil) {
-        id<MTLBuffer> new_buffer = metal_tensor != nullptr ? metal_tensor->GetBufferHandle() : nil;
-        id<MTLTexture> new_texture =
-            metal_tensor != nullptr ? metal_tensor->GetTextureHandle() : nil;
-        bool changed = false;
-        if (backend_->UpdateResidencyAllocation(old_buffer, new_buffer)) {
-          changed = true;
-        }
-        if (backend_->UpdateResidencyAllocation(old_texture, new_texture)) {
-          changed = true;
-        }
-        if (changed) {
-          [res_set commit];
-        }
-      }
-    }
+    id<MTLBuffer> new_buffer = metal_tensor != nullptr ? metal_tensor->GetBufferHandle() : nil;
+    id<MTLTexture> new_texture = metal_tensor != nullptr ? metal_tensor->GetTextureHandle() : nil;
+    backend_->UpdateResidencyForBinding(old_buffer, new_buffer, old_texture, new_texture);
   }
   return absl::OkStatus();
 }
@@ -650,8 +792,10 @@ absl::Status Buffer2TensorConverterMetal::Convert(GpuIOBuffer& src_buffer,
       static_cast<::ml_drift::metal::MetalSpatialTensor*>(&dst_tensor));
 }
 
-bool GpuBackendMetal::UpdateResidencyAllocation(id<MTLAllocation> old_alloc,
-                                                id<MTLAllocation> new_alloc) {
+bool GpuBackendMetal::UpdateResidencyAllocationLocked(id<MTLAllocation> old_alloc,
+                                                      id<MTLAllocation> new_alloc,
+                                                      uint64_t* added_bytes,
+                                                      uint64_t* removed_bytes) {
   if (residency_set_ == nil || old_alloc == new_alloc) {
     return false;
   }
@@ -659,20 +803,37 @@ bool GpuBackendMetal::UpdateResidencyAllocation(id<MTLAllocation> old_alloc,
   if (new_alloc != nil) {
     int& count = residency_allocation_ref_counts_[(__bridge const void*)new_alloc];
     if (count == 0) {
-      [residency_set_ addAllocation:new_alloc];
-      changed = true;
+      if (![residency_set_ containsAllocation:new_alloc]) {
+        if (added_bytes != nullptr) {
+          const uint64_t alloc_size = static_cast<uint64_t>([new_alloc allocatedSize]);
+          *added_bytes = *added_bytes > std::numeric_limits<uint64_t>::max() - alloc_size
+                             ? std::numeric_limits<uint64_t>::max()
+                             : *added_bytes + alloc_size;
+        }
+        [residency_set_ addAllocation:new_alloc];
+        changed = true;
+      }
     }
     ++count;
   }
   if (old_alloc != nil) {
     auto it = residency_allocation_ref_counts_.find((__bridge const void*)old_alloc);
+    bool should_remove = false;
     if (it != residency_allocation_ref_counts_.end()) {
       if (--it->second <= 0) {
         residency_allocation_ref_counts_.erase(it);
-        [residency_set_ removeAllocation:old_alloc];
-        changed = true;
+        should_remove = true;
       }
     } else {
+      should_remove = true;
+    }
+    if (should_remove && [residency_set_ containsAllocation:old_alloc]) {
+      if (removed_bytes != nullptr) {
+        const uint64_t alloc_size = static_cast<uint64_t>([old_alloc allocatedSize]);
+        *removed_bytes = *removed_bytes > std::numeric_limits<uint64_t>::max() - alloc_size
+                             ? std::numeric_limits<uint64_t>::max()
+                             : *removed_bytes + alloc_size;
+      }
       [residency_set_ removeAllocation:old_alloc];
       changed = true;
     }
@@ -680,35 +841,161 @@ bool GpuBackendMetal::UpdateResidencyAllocation(id<MTLAllocation> old_alloc,
   return changed;
 }
 
-void GpuBackendMetal::PopulateResidencySet(const ::ml_drift::CreateGpuModelInfo& create_info,
-                                           ::ml_drift::metal::InferenceContext& metal_ctx) {
-  if (residency_set_ == nil) return;
-  if (@available(macOS 15.0, iOS 18.0, *)) {
-    @autoreleasepool {
-      metal_ctx.AddConstantsToResidencySet(residency_set_);
-      for (const auto& [id, tensor] : create_info.external_immutable_tensors) {
-        auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
-        if (metal_tensor != nullptr) {
-          UpdateResidencyAllocation(nil, metal_tensor->GetBufferHandle());
-          UpdateResidencyAllocation(nil, metal_tensor->GetTextureHandle());
-        }
-      }
-      [residency_set_ commit];
-      bool req_residency = false;
-      {
-        absl::MutexLock lock(&residency_mutex_);
-        req_residency = residency_runtime_enabled_ && residency_active_;
-      }
-      if (req_residency) {
-        [residency_set_ requestResidency];
+uint64_t GpuBackendMetal::GetRecommendedMaxWorkingSetSizeLocked() const {
+  if (residency_recommended_max_override_for_test_.has_value()) {
+    return *residency_recommended_max_override_for_test_;
+  }
+  if (@available(iOS 16.0, *)) {
+    return [device_->device() recommendedMaxWorkingSetSize];
+  }
+  // Unknown: CheckResidencyBudgetLocked() then skips the budget check. Residency sets need iOS 18
+  // anyway.
+  return 0;
+}
+
+uint64_t GpuBackendMetal::GetCurrentAllocatedSizeLocked() const {
+  if (residency_current_allocated_override_for_test_.has_value()) {
+    return *residency_current_allocated_override_for_test_;
+  }
+  return [device_->device() currentAllocatedSize];
+}
+
+void GpuBackendMetal::DisableResidencyForBudgetLocked() {
+  residency_budget_exceeded_ = true;
+  residency_runtime_enabled_ = false;
+  ReleaseResidencyLocked();
+  if (residency_set_ != nil) {
+    [residency_set_ removeAllAllocations];
+    [residency_set_ commit];
+  }
+  residency_allocation_ref_counts_.clear();
+}
+
+void GpuBackendMetal::ActivateResidencyLocked(bool* start_heartbeat) {
+  if (residency_set_ == nil || [residency_set_ allocationCount] == 0) return;
+  if (kAttachResidencySetByDefault || residency_runtime_enabled_) {
+    if (command_queue_ != nil && !residency_queue_attached_) {
+      // Attach the committed residency set to the command queue so weights
+      // stay resident across command buffers during active execution without
+      // pinning memory via requestResidency() while idle unless enabled.
+      [command_queue_ addResidencySet:residency_set_];
+      residency_queue_attached_ = true;
+    }
+  }
+  if (residency_runtime_enabled_) {
+    [residency_set_ requestResidency];
+    if (!residency_active_) {
+      residency_active_ = true;
+      if (start_heartbeat != nullptr) {
+        *start_heartbeat = true;
       }
     }
   }
 }
 
+bool GpuBackendMetal::CheckResidencyBudgetLocked(uint64_t candidate_set_bytes,
+                                                 bool log_when_within_budget) {
+  if (residency_set_ == nil) return false;
+  const uint64_t recommended_max = GetRecommendedMaxWorkingSetSizeLocked();
+  const uint64_t device_allocated = GetCurrentAllocatedSizeLocked();
+  // Reserve 15% headroom below Metal's recommendedMaxWorkingSetSize so
+  // residency pinning does not oversubscribe UMA or trigger macOS 15+
+  // IOGPU teardown stalls on 16-24 GB Macs. Also guard total device-wide
+  // allocations so multi-delegate/multimodal pipelines and large intermediate
+  // buffers do not oversubscribe the working set.
+  constexpr uint64_t kBudgetNumerator = 85;
+  constexpr uint64_t kBudgetDenominator = 100;
+  const uint64_t safe_budget = (recommended_max / kBudgetDenominator) * kBudgetNumerator;
+  if (recommended_max > 0 &&
+      (candidate_set_bytes > safe_budget || device_allocated > recommended_max)) {
+    ABSL_LOG(WARNING) << "Metal Residency Set exceeds safe working-set budget: set="
+                      << candidate_set_bytes / (1024 * 1024) << " MiB (limit "
+                      << safe_budget / (1024 * 1024) << " MiB, 85% of "
+                      << recommended_max / (1024 * 1024) << " MiB), device currentAllocatedSize="
+                      << device_allocated / (1024 * 1024)
+                      << " MiB. Disabling residency pinning to prevent UMA thrashing.";
+    DisableResidencyForBudgetLocked();
+    return false;
+  }
+  if (log_when_within_budget && candidate_set_bytes > 0) {
+    ABSL_LOG(INFO) << "Metal Residency Set committed: " << candidate_set_bytes / (1024 * 1024)
+                   << " MiB (budget " << safe_budget / (1024 * 1024)
+                   << " MiB, recommendedMaxWorkingSetSize=" << recommended_max / (1024 * 1024)
+                   << " MiB, currentAllocatedSize=" << device_allocated / (1024 * 1024) << " MiB).";
+  }
+  return true;
+}
+
+void GpuBackendMetal::PopulateResidencySet(const ::ml_drift::CreateGpuModelInfo& create_info,
+                                           ::ml_drift::metal::InferenceContext& metal_ctx) {
+  if (residency_set_ == nil) return;
+  bool start_thread = false;
+  bool stop_thread = false;
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    @autoreleasepool {
+      absl::MutexLock lock(&residency_mutex_);
+      if (residency_budget_exceeded_) {
+        return;
+      }
+      const bool in_use = residency_active_ || residency_queue_attached_;
+      const uint64_t before_committed = in_use ? [residency_set_ allocatedSize] : 0;
+      const uint64_t before_sum = in_use ? SumResidencyAllocationsSize(residency_set_) : 0;
+
+      metal_ctx.AddConstantsToResidencySet(residency_set_);
+      for (const auto& [id, tensor] : create_info.external_immutable_tensors) {
+        auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
+        if (metal_tensor != nullptr) {
+          UpdateResidencyAllocationLocked(nil, metal_tensor->GetBufferHandle());
+          UpdateResidencyAllocationLocked(nil, metal_tensor->GetTextureHandle());
+        }
+      }
+
+      if (in_use) {
+        const uint64_t after_sum = SumResidencyAllocationsSize(residency_set_);
+        const uint64_t added_bytes = after_sum > before_sum ? after_sum - before_sum : 0;
+        const uint64_t projected_bytes =
+            before_committed > std::numeric_limits<uint64_t>::max() - added_bytes
+                ? std::numeric_limits<uint64_t>::max()
+                : before_committed + added_bytes;
+        if (!CheckResidencyBudgetLocked(projected_bytes,
+                                        /*log_when_within_budget=*/false)) {
+          stop_thread = true;
+        } else {
+          [residency_set_ commit];
+          if (!CheckResidencyBudgetLocked([residency_set_ allocatedSize],
+                                          /*log_when_within_budget=*/true)) {
+            stop_thread = true;
+          } else {
+            ActivateResidencyLocked(&start_thread);
+          }
+        }
+      } else {
+        // The set is neither resident nor attached to the command queue, so
+        // commit does not pin any resources and lets Metal report the exact
+        // footprint before activation.
+        [residency_set_ commit];
+        if (kAttachResidencySetByDefault || residency_runtime_enabled_) {
+          if (!CheckResidencyBudgetLocked([residency_set_ allocatedSize],
+                                          /*log_when_within_budget=*/true)) {
+            stop_thread = true;
+          } else {
+            ActivateResidencyLocked(&start_thread);
+          }
+        }
+      }
+    }
+  }
+  if (start_thread) {
+    StartHeartbeat();
+  }
+  if (stop_thread) {
+    StopHeartbeat(/*force=*/false);
+  }
+}
+
 void GpuBackendMetal::StartHeartbeat() {
   absl::MutexLock lock(&residency_mutex_);
-  if (!residency_runtime_enabled_) return;
+  if (!residency_runtime_enabled_ || !residency_active_ || residency_budget_exceeded_) return;
   if (heartbeat_thread_.joinable()) return;
   stop_heartbeat_ = std::make_unique<absl::Notification>();
   absl::Notification* stop_notif = stop_heartbeat_.get();
@@ -729,32 +1016,40 @@ void GpuBackendMetal::StartHeartbeat() {
   });
 }
 
-void GpuBackendMetal::StopHeartbeat() {
+void GpuBackendMetal::StopHeartbeat(bool force) {
   std::thread t_to_join;
+  std::unique_ptr<absl::Notification> stop_notif;
   {
     absl::MutexLock lock(&residency_mutex_);
+    // Residency may have been re-enabled since the caller released `residency_mutex_`, e.g. by a
+    // concurrent `SetResidencyRuntimeEnabled(true)`. The heartbeat then has to keep running.
+    if (!force && residency_runtime_enabled_ && residency_active_ && !residency_budget_exceeded_) {
+      return;
+    }
     if (stop_heartbeat_) {
       stop_heartbeat_->Notify();
     }
     if (heartbeat_thread_.joinable()) {
       t_to_join = std::move(heartbeat_thread_);
+      stop_notif = std::move(stop_heartbeat_);
+    } else {
+      stop_heartbeat_.reset();
     }
   }
   if (t_to_join.joinable()) {
     t_to_join.join();
   }
-  {
-    absl::MutexLock lock(&residency_mutex_);
-    stop_heartbeat_.reset();
-  }
 }
 
 void GpuBackendMetal::ReleaseResidencyLocked() {
-  if (residency_active_) {
-    if (@available(macOS 15.0, iOS 18.0, *)) {
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    if (residency_queue_attached_) {
       if (command_queue_ != nil && residency_set_ != nil) {
         [command_queue_ removeResidencySet:residency_set_];
       }
+      residency_queue_attached_ = false;
+    }
+    if (residency_active_) {
       [residency_set_ endResidency];
       residency_active_ = false;
     }

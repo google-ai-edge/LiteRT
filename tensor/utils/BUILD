@@ -73,6 +73,22 @@ cc_library(
     deps = ["@pthreadpool"],
 )
 
+cc_library(
+    name = "memory_utils",
+    srcs = ["memory_utils.cc"],
+    hdrs = ["memory_utils.h"],
+    deps = [":parallel"],
+)
+
+cc_test(
+    name = "memory_utils_test",
+    srcs = ["memory_utils_test.cc"],
+    deps = [
+        ":memory_utils",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "parallel_test",
     srcs = ["parallel_test.cc"],

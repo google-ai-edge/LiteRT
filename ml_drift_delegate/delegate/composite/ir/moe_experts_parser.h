@@ -31,6 +31,7 @@ struct MoeExpertsAttributes {
     kFp32,
     kInt8,
     kInt4,
+    kInt2,
   };
   enum class Activation {
     kGeluTanh,
@@ -45,9 +46,14 @@ struct MoeExpertsAttributes {
   Activation activation = Activation::kGeluTanh;
   float gate_softcap = 0.0f;
   float up_softcap = 0.0f;
+  float weight_zero_point = 0.0f;
   std::optional<MoeScaleTensor> ff_gate_scale;
   std::optional<MoeScaleTensor> ff1_scale;
   std::optional<MoeScaleTensor> linear_scale;
+  std::optional<MoeScaleTensor> hidden_rot_q2;
+  std::optional<MoeScaleTensor> hidden_rot_q1;
+  int hidden_rot_q2_input_index = -1;
+  int hidden_rot_q1_input_index = -1;
 };
 
 CustomIrOpParser GetMoeExpertsParser();

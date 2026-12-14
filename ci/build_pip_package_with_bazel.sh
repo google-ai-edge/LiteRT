@@ -343,6 +343,23 @@ else
   echo "Skipping the NVIDIA SDK sdist: the pinned archive lacks LiteRT's NVIDIA libraries."
 fi
 
+## Apple Core AI SDK. Like the NVIDIA SDK sdist, it is skipped while the pinned
+## archive lacks its library.
+BUILD_APPLE_COREAI_SDK_SDIST=true
+if [[ -s "${PREBUILTS_PIN_FILE}" ]] && \
+    ! grep -q '"macos_arm64/libLiteRtDispatch_AppleCoreAI.dylib"' "${PREBUILTS_PIN_FILE}"; then
+  BUILD_APPLE_COREAI_SDK_SDIST=false
+fi
+if [[ "${BUILD_APPLE_COREAI_SDK_SDIST}" == "true" ]]; then
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
+    ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} "${SDK_PIN_FLAGS[@]}" \
+      //ci/tools/python/vendor_sdk/apple_coreai:ai_edge_litert_sdk_apple_coreai_sdist
+
+  mv bazel-bin/ci/tools/python/vendor_sdk/apple_coreai/ai_edge_litert_sdk_apple_coreai*.tar.gz dist/
+else
+  echo "Skipping the Apple Core AI SDK sdist: the pinned archive lacks LiteRT's Apple Core AI dispatch library."
+fi
+
 fi  # BUILD_SDK_SDISTS
 
 echo "Output can be found here:"

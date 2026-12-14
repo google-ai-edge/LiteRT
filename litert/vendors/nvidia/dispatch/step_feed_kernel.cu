@@ -141,6 +141,26 @@ __host__ __device__ bool Vectorized(const LiteRtNvidiaRowCopy& copy) {
          reinterpret_cast<uintptr_t>(copy.dst) % 16 == 0;
 }
 
+// The `total` 16-byte vectors of a copy of whole vectors, counted in Index.
+// A row's offset is 64 bits wide whatever Index is: the pitch and the row
+// each fit 32 bits, their product need not (a cache of a long context).
+template <typename Index>
+__device__ __forceinline__ void CopyVectors(const LiteRtNvidiaRowCopy& copy,
+                                            Index total) {
+  const Index vectors_per_row = copy.width / 16;
+  for (Index i = threadIdx.x; i < total; i += blockDim.x) {
+    const Index row = i / vectors_per_row;
+    const Index column = i - row * vectors_per_row;
+    const size_t in_row = static_cast<size_t>(column) * 16;
+    const int4 value = *reinterpret_cast<const int4*>(
+        static_cast<const char*>(copy.src) +
+        static_cast<size_t>(row) * copy.src_pitch + in_row);
+    *reinterpret_cast<int4*>(static_cast<char*>(copy.dst) +
+                             static_cast<size_t>(row) * copy.dst_pitch +
+                             in_row) = value;
+  }
+}
+
 // Block b copies batch.copies[b], 16 bytes per thread per step, or one byte
 // when the copy is not of whole vectors (a cache whose ring is its last
 // axis: every row one value).
@@ -156,15 +176,14 @@ __global__ void RowCopiesKernel(RowCopyBatch batch) {
     }
     return;
   }
-  const uint32_t vectors_per_row = copy.width / 16;
-  const uint32_t total = vectors_per_row * copy.height;
-  for (uint32_t i = threadIdx.x; i < total; i += blockDim.x) {
-    const uint32_t row = i / vectors_per_row;
-    const uint32_t column = i - row * vectors_per_row;
-    const int4 value = *reinterpret_cast<const int4*>(
-        static_cast<const char*>(copy.src) + row * copy.src_pitch + column * 16);
-    *reinterpret_cast<int4*>(static_cast<char*>(copy.dst) + row * copy.dst_pitch +
-                             column * 16) = value;
+  // The vectors are counted in 32 bits (the division of every step is then a
+  // 32-bit one) unless there are too many: a thread's last step may pass
+  // `total` by a block's threads.
+  const uint64_t total = static_cast<uint64_t>(copy.width / 16) * copy.height;
+  if (total <= 0x7fffffffu) {
+    CopyVectors<uint32_t>(copy, static_cast<uint32_t>(total));
+  } else {
+    CopyVectors<uint64_t>(copy, total);
   }
 }
 

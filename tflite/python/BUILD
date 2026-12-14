@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@flatbuffers//:build_defs.bzl", "flatbuffer_py_library")
-load("@org_tensorflow//tensorflow:pytype.default.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
 load("@org_tensorflow//tensorflow:tensorflow.bzl", "py_test")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable", "pywrap_binaries", "pywrap_library")
 load("@org_tensorflow//tensorflow/core/platform:build_config_root.bzl", "if_pywrap")
@@ -422,9 +421,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "convert",
     srcs = ["convert.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":convert_phase",
@@ -467,12 +467,13 @@ py_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "convert_test",
     srcs = ["convert_test.py"],
     data = [
         "//tflite/converter:flatbuffer_translate",
     ],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":convert",
         ":interpreter",

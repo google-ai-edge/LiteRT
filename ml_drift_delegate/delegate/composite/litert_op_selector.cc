@@ -37,12 +37,16 @@
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
+#include "ml_drift_delegate/delegate/composite/fp32_sin_cos_kernel.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_parser.h"
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
+#include "ml_drift_delegate/delegate/composite/l2_clip_kernel.h"
+#include "ml_drift_delegate/delegate/composite/l2_clip_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_kernel.h"
@@ -269,6 +273,12 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   if (node.operation.type == kShortConvStepType) {
     return CreateShortConvStepFromNode(inputs, outputs, node, model_builder);
   }
+  if (node.operation.type == kL2ClipType) {
+    return CreateL2ClipFromNode(inputs, outputs, node, model_builder);
+  }
+  if (node.operation.type == kFp32SinCosType) {
+    return CreateFp32SinCosFromNode(inputs, outputs, node, model_builder);
+  }
   if (node.operation.type == kQsaIndexerUpdateType) {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput
                           ? kQsaIndexerStartPosGpuInput
@@ -297,6 +307,10 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   }
   if (node.operation.type == kBlockFfwSiluType) {
     return CreateBlockFfwSiluFromNode(op_def, inputs, outputs, model_builder);
+  }
+  if (node.operation.type == kKroneckerRotationType) {
+    return CreateKroneckerRotationFromNode(inputs, outputs, node,
+                                           model_builder);
   }
   if (node.operation.type ==
       ToString(::ml_drift::OperationType::kScaledDotProductAttention)) {

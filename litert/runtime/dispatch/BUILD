@@ -385,18 +385,28 @@ cc_library(
         "dispatch_kernel_facade.h",
     ],
     copts = litert_metal_opts(),
+    local_defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":dispatch_delegate_kernel",
         ":dispatch_kernel_interface",
-        "@com_google_absl//absl/types:span",
         "//litert/c:litert_common",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
-        # copybara:uncomment "//litert/runtime/dispatch/fabric:fabric_kernel",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
-    ],
+        "@com_google_absl//absl/types:span",
+    ] + select({
+        "//litert:build_for_3p": [],
+        "//conditions:default": [
+            # copybara:uncomment_begin(google-only)
+            # "//litert/runtime/dispatch/fabric:fabric_kernel",
+            # copybara:uncomment_end
+        ],
+    }),
 )
 
 cc_library(

@@ -14,6 +14,7 @@ py_binary(
         "assets/htp_ext_config.json",
     ],
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "@absl_py//absl:app",

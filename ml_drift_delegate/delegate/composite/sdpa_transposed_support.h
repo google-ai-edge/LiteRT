@@ -143,6 +143,13 @@ bool SupportsWave32Vec4SimdReduce(const ::ml_drift::GpuInfo& gpu_info);
 // matrices and OpenCL subgroup matrix extensions).
 bool SupportsWaveMatrixPrefill(const ::ml_drift::GpuInfo& gpu_info);
 
+// Whether the GPU and query shape support the Apple10+ Metal 4.0 MPP
+// (`mpp::tensor_ops::matmul2d`) Flash-Attention prefill kernel, which processes
+// 64 query rows x 32 keys per threadgroup with register-resident queries and
+// separate K/V threadgroup tiles (head_dim 64 or 128).
+bool SupportsMetal4MppFlashPrefill(const ::ml_drift::GpuInfo& gpu_info,
+                                   const ::ml_drift::BHWC& q_shape);
+
 // Whether fused Flash-Attention kernels can be used on this GPU:
 // - Metal on Apple GPUs: the wave-matrix MMA prefill kernel and the wave-SIMD
 //   or work-group Flash-Decode kernel.

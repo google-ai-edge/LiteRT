@@ -398,5 +398,59 @@ TEST(SdpaTransposedSupportTest,
   EXPECT_EQ(qwen35_m4.tuning.num_simd_groups, 16);
 }
 
+::ml_drift::GpuInfo Apple10Metal4GpuInfo() {
+  ::ml_drift::GpuInfo gpu_info = AppleMetalGpuInfo();
+  gpu_info.apple_info = ::ml_drift::AppleInfo("apple m5 max");
+  gpu_info.metal_info.language_version =
+      ::ml_drift::MetalLanguageVersion::kMetal4_0;
+  gpu_info.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  gpu_info.metal_info.has_bugs_with_mpp = false;
+  return gpu_info;
+}
+
+TEST(SdpaTransposedSupportTest,
+     Metal4MppFlashPrefillRequiresApple10Metal4AndHeadDim64Or128) {
+  const ::ml_drift::GpuInfo m5_metal4 = Apple10Metal4GpuInfo();
+  EXPECT_TRUE(SupportsMetal4MppFlashPrefill(
+      m5_metal4, ::ml_drift::BHWC(1, 32, 1024, 64)));
+  EXPECT_TRUE(SupportsMetal4MppFlashPrefill(
+      m5_metal4, ::ml_drift::BHWC(1, 16, 1024, 128)));
+
+  for (int unsupported_head_dim : {8, 32, 80, 96, 256, 512}) {
+    EXPECT_FALSE(SupportsMetal4MppFlashPrefill(
+        m5_metal4, ::ml_drift::BHWC(1, 16, 1024, unsupported_head_dim)))
+        << "head_dim=" << unsupported_head_dim;
+  }
+
+  // Apple9 (M4) stays on the 8x8 simdgroup_matrix prefill kernel.
+  ::ml_drift::GpuInfo m4_metal4 = m5_metal4;
+  m4_metal4.apple_info = ::ml_drift::AppleInfo("apple m4 pro");
+  EXPECT_FALSE(SupportsMetal4MppFlashPrefill(
+      m4_metal4, ::ml_drift::BHWC(1, 32, 1024, 64)));
+
+  // Older MSL versions stay on the 8x8 kernel.
+  ::ml_drift::GpuInfo m5_metal32 = m5_metal4;
+  m5_metal32.metal_info.language_version =
+      ::ml_drift::MetalLanguageVersion::kMetal3_2;
+  EXPECT_FALSE(SupportsMetal4MppFlashPrefill(
+      m5_metal32, ::ml_drift::BHWC(1, 32, 1024, 64)));
+
+  // Cooperative tensor input support and bug-free MPP driver are required.
+  ::ml_drift::GpuInfo no_coop = m5_metal4;
+  no_coop.metal_info.supports_mpp_cooperative_tensor_inputs = false;
+  EXPECT_FALSE(SupportsMetal4MppFlashPrefill(
+      no_coop, ::ml_drift::BHWC(1, 32, 1024, 64)));
+
+  ::ml_drift::GpuInfo buggy_mpp = m5_metal4;
+  buggy_mpp.metal_info.has_bugs_with_mpp = true;
+  EXPECT_FALSE(SupportsMetal4MppFlashPrefill(
+      buggy_mpp, ::ml_drift::BHWC(1, 32, 1024, 64)));
+
+  // Non-Metal backends never select Metal 4 MPP.
+  EXPECT_FALSE(SupportsMetal4MppFlashPrefill(
+      OpenClGpuInfo(::ml_drift::GpuVendor::kQualcomm),
+      ::ml_drift::BHWC(1, 32, 1024, 64)));
+}
+
 }  // namespace
 }  // namespace litert::ml_drift

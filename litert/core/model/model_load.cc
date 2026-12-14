@@ -26,6 +26,7 @@
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_op_code.h"
@@ -74,7 +75,7 @@ class FlatbufferContext {
     const int32_t dep_code = code->deprecated_builtin_code();
     const int32_t resolved_code = std::max(dep_code, builtin_code);
     if (builtin_code < 0 || resolved_code < 0 ||
-        resolved_code > static_cast<int32_t>(kLiteRtOpCodeMaxValue) ||
+        resolved_code > static_cast<int32_t>(kMaxLiteRtOpCode) ||
         (dep_code < 0 && static_cast<int8_t>(builtin_code) !=
                              code->deprecated_builtin_code())) {
       LITERT_LOG(LITERT_ERROR,
@@ -383,6 +384,28 @@ LiteRtStatus UnpackTensor(FlatbufferContext& context, LiteRtSubgraphT& parent,
       int zero_points_tensor_ind = details->zero_points();
       int block_size = details->block_size();
 
+      // A non-empty `block_shape` supersedes `block_size`. It has one positive
+      // entry per dimension of the tensor.
+      absl::Span<const int32_t> block_shape;
+      if (const auto* tfl_block_shape = details->block_shape();
+          tfl_block_shape != nullptr && !tfl_block_shape->empty()) {
+        block_shape = absl::MakeConstSpan(tfl_block_shape->data(),
+                                          tfl_block_shape->size());
+        const auto ranked = litert_tensor.Ranked();
+        const bool matches_rank = !ranked || ranked->layout.rank == 0 ||
+                                  ranked->layout.rank == block_shape.size();
+        if (!matches_rank || std::any_of(block_shape.begin(), block_shape.end(),
+                                         [](int32_t d) { return d <= 0; })) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Invalid block_shape in blockwise quantization");
+          return kLiteRtStatusErrorInvalidFlatbuffer;
+        }
+        // The block size along the last dimension if that is all the block
+        // shape blocks, otherwise 0: a shape that blocks other dimensions must
+        // not be mistaken for one that does not.
+        block_size = BlockSizeFromBlockShape(block_shape);
+      }
+
       if (scales_tensor_ind < 0 ||
           static_cast<size_t>(scales_tensor_ind) >= parent.Tensors().size()) {
         LITERT_LOG(LITERT_ERROR,
@@ -405,6 +428,7 @@ LiteRtStatus UnpackTensor(FlatbufferContext& context, LiteRtSubgraphT& parent,
 
       litert_tensor.SetQarams(MakeBlockWiseQuantization(
           scales_tensor, zero_points_tensor, block_size));
+      litert_tensor.SetBlockShape(block_shape);
     } else {
       auto quantization = MapQuantization(tfl_tensor.quantization());
       if (!quantization) {

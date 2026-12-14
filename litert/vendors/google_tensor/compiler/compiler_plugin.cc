@@ -62,7 +62,15 @@
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/google_tensor/adapter.h"
+// copybara:uncomment_begin(google-only)
+// #ifdef BUILD_FOR_3P
+// #include "litert/vendors/google_tensor/compiler/google_tensor_options_3p.pb.h"
+// #else
+// copybara:uncomment_end
 #include "litert/vendors/google_tensor/compiler/google_tensor_options.pb.h"
+// copybara:uncomment_begin(google-only)
+// #endif  // BUILD_FOR_3P
+// copybara:uncomment_end
 #include "google/protobuf/text_format.h"  // from @com_google_protobuf
 #include "re2/re2.h"  // from @com_googlesource_code_re2
 #include "tflite/converter/schema/schema_generated.h"
@@ -96,7 +104,9 @@ constexpr const char* kPluginSocModels[] = {
     "Tensor_G5",
     "Tensor_G6",
     // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
     // "Tensor_G7",
+// #endif  // !BUILD_FOR_3P
     // copybara:uncomment_end
 };  // get the name for plugin soc model
 
@@ -115,9 +125,11 @@ LiteRtStatus GetDeviceType(absl::string_view soc_model,
     *device_type = ::third_party::odml::litert::litert::vendors::google_tensor::
         compiler::DEVICE_TYPE_TENSOR_G6;
     // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
   // } else if (soc_model == "Tensor_G7") {
     // *device_type = ::third_party::odml::litert::litert::vendors::google_tensor::
         // compiler::DEVICE_TYPE_TENSOR_G7;
+// #endif  // !BUILD_FOR_3P
     // copybara:uncomment_end
   } else {
     return kLiteRtStatusErrorInvalidArgument;
@@ -290,6 +302,7 @@ LiteRtStatus LrtOptionsToGoogleTensorOptions(
   google_tensor_options.set_extra_options(extra_options);
 
   // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
   // // EXPERIMENTAL ENABLE INPUT VALIDATOR
   // bool experimental_enable_input_validator;
   // LITERT_RETURN_IF_ERROR(
@@ -297,6 +310,7 @@ LiteRtStatus LrtOptionsToGoogleTensorOptions(
           // lrt_options, &experimental_enable_input_validator));
   // google_tensor_options.set_experimental_enable_input_validator(
       // experimental_enable_input_validator);
+// #endif  // !BUILD_FOR_3P
   // copybara:uncomment_end
 
   return kLiteRtStatusOk;
@@ -1214,6 +1228,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
 
   bool enable_input_validation = false;
   // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
   // // TODO(b/551885395): Remove this experimental flag once the feature is
   // // matured.
   // const DeviceType device_type =
@@ -1225,6 +1240,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   // enable_input_validation =
       // google_tensor_options.experimental_enable_input_validator() &&
       // is_input_validator_supported_device;
+// #endif  // !BUILD_FOR_3P
   // copybara:uncomment_end
 
   bool use_static_fallback = true;

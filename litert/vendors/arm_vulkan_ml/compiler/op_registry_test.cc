@@ -147,7 +147,8 @@ TEST(OpRegistry, Int16CoreAndCompanionVariantsUseExpectedRoutes) {
   }
   for (LiteRtOpCode code :
        {kLiteRtOpCodeTflBatchMatmul, kLiteRtOpCodeTflGelu, kLiteRtOpCodeTflMean,
-        kLiteRtOpCodeTflSelect, kLiteRtOpCodeTflSelectV2}) {
+        kLiteRtOpCodeTflPrelu, kLiteRtOpCodeTflSelect,
+        kLiteRtOpCodeTflSelectV2}) {
     expect_route(code, LoweringRoute::kDecomposed);
   }
   for (LiteRtOpCode code :

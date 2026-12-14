@@ -254,6 +254,12 @@ class SharedMemoryManager {
   GetWeightIdToExternalBufferIdMap() const {
     return weight_id_to_external_buffer_id_;
   }
+  const std::vector<uint32_t>& GetStoredSerializedSourceTensorIds() const {
+    return stored_serialized_source_tensor_ids_;
+  }
+  const std::vector<uint32_t>& GetStoredSerializedParamTensorIds() const {
+    return stored_serialized_param_tensor_ids_;
+  }
 
  private:
   // Resolves a collision-free global tensor ID for `(base_global_id,
@@ -492,6 +498,11 @@ class SharedMemoryManager {
 
   std::shared_ptr<WeightsManager> weights_manager_ = nullptr;
   absl::flat_hash_map<ValueId, uint32_t> weight_id_to_external_buffer_id_;
+  // Global IDs of CPU-prepared tensors inserted into `serialization_cache_`
+  // during this SharedMemoryManager's registration pass, so Apple cold loads
+  // can release their dirty buffers and remap them via mmap after cache flush.
+  std::vector<uint32_t> stored_serialized_source_tensor_ids_;
+  std::vector<uint32_t> stored_serialized_param_tensor_ids_;
 };
 
 // Get the total shared memory size from the tensors in the map.

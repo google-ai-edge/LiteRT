@@ -57,9 +57,28 @@ MATCHER_P2(FloatNearWithRelativeTolerance, abs_tolerance, rel_tolerance,
   return diff <= abs_tolerance + rel_tolerance * std::abs(expected);
 }
 
-float Silu(float x) { return x / (1.0f + std::exp(-x)); }
+float ApplyMoeGatedActivation(float gate, float up,
+                              ir::MoeExpertsAttributes::Activation activation,
+                              float gate_softcap, float up_softcap) {
+  float act = 0.0f;
+  if (activation == ir::MoeExpertsAttributes::Activation::kSilu) {
+    const float sig = 1.0f / (1.0f + std::exp(-gate));
+    if (gate_softcap > 0.0f) {
+      act = (std::tanh(gate / gate_softcap) * gate_softcap) * sig;
+    } else {
+      act = gate * sig;
+    }
+  } else {
+    const float inner = 0.7978845608f * (gate + 0.044715f * gate * gate * gate);
+    act = 0.5f * gate * (1.0f + std::tanh(inner));
+  }
+  if (up_softcap > 0.0f) {
+    up = std::tanh(up / up_softcap) * up_softcap;
+  }
+  return act * up;
+}
 
-// Computes exact CPU reference for packed-groups MoE with SiLU activation.
+// Computes exact CPU reference for packed-groups MoE.
 // Matches `CreateExpertsRemapOp` + `CreateScaleWithBatchIdsFromPacked`
 // semantics: out-of-range expert IDs (`< 0` or `>= num_experts`) and duplicate
 // expert IDs within the same token (beyond the first occurrence) are skipped.
@@ -68,7 +87,10 @@ std::vector<float> ComputeMoeReference(
     const std::vector<int>& top_indices, const std::vector<float>& gate_w,
     const std::vector<float>& ff1_w, const std::vector<float>& linear_w,
     const std::vector<float>& per_expert_scale, int sequence_size,
-    int num_experts, int num_active_experts, int model_dim, int hidden_dim) {
+    int num_experts, int num_active_experts, int model_dim, int hidden_dim,
+    ir::MoeExpertsAttributes::Activation activation =
+        ir::MoeExpertsAttributes::Activation::kSilu,
+    float gate_softcap = 0.0f, float up_softcap = 0.0f) {
   std::vector<float> out(sequence_size * model_dim, 0.0f);
   for (int t = 0; t < sequence_size; ++t) {
     std::vector<bool> seen_expert(num_experts, false);
@@ -93,7 +115,8 @@ std::vector<float> ComputeMoeReference(
           gate_acc += x * gate_w[w_idx];
           ff1_acc += x * ff1_w[w_idx];
         }
-        hidden[h] = Silu(gate_acc) * ff1_acc;
+        hidden[h] = ApplyMoeGatedActivation(gate_acc, ff1_acc, activation,
+                                            gate_softcap, up_softcap);
       }
 
       const float combined_scale = per_expert_scale[expert_id] *
@@ -144,7 +167,11 @@ absl::Status RunMoeKernelGpuTest(
     ::ml_drift::CalculationsPrecision precision,
     ::ml_drift::TensorStorageType storage, int sequence_size, int num_experts,
     int num_active_experts, int model_dim, int hidden_dim,
-    const std::vector<int>& top_indices_data, bool expect_packed_reduction) {
+    const std::vector<int>& top_indices_data, bool expect_packed_reduction,
+    ir::MoeExpertsAttributes::Activation activation =
+        ir::MoeExpertsAttributes::Activation::kSilu,
+    float gate_softcap = 0.0f, float up_softcap = 0.0f,
+    float src_amplitude = 0.5f, float gate_bias_offset = 0.0f) {
   const ::ml_drift::GpuInfo& gpu_info = env.GetGpuInfo();
   ::ml_drift::GpuModelBuilder builder(gpu_info, {}, precision, storage);
   const ::ml_drift::DataType data_type =
@@ -173,7 +200,9 @@ absl::Status RunMoeKernelGpuTest(
   attr.model_dim = model_dim;
   attr.hidden_dim = hidden_dim;
   attr.weight_type = ir::MoeExpertsAttributes::WeightType::kFp32;
-  attr.activation = ir::MoeExpertsAttributes::Activation::kSilu;
+  attr.activation = activation;
+  attr.gate_softcap = gate_softcap;
+  attr.up_softcap = up_softcap;
 
   auto make_ir_tensor =
       [](const ::ml_drift::GpuModelBuilder::TensorHandle& handle) {
@@ -229,7 +258,14 @@ absl::Status RunMoeKernelGpuTest(
   };
 
   std::vector<float> src_data =
-      fill_sin(src_shape.DimensionsProduct(), 0.5f, 0.13f);
+      fill_sin(src_shape.DimensionsProduct(), src_amplitude, 0.13f);
+  if (gate_bias_offset != 0.0f) {
+    // Force positive `src` so a negative `gate_bias_offset` drives large
+    // negative pre-activation gate values (e.g. < -20.0f) cleanly.
+    for (float& v : src_data) {
+      v = std::abs(v) + 0.5f * src_amplitude;
+    }
+  }
   std::vector<float> top_weights_data(route_shape.DimensionsProduct());
   for (int i = 0; i < static_cast<int>(top_weights_data.size()); ++i) {
     top_weights_data[i] = 0.25f + 0.1f * static_cast<float>(i % 5);
@@ -240,6 +276,14 @@ absl::Status RunMoeKernelGpuTest(
   }
   std::vector<float> gate_data =
       fill_sin(gate_shape.DimensionsProduct(), 0.25f, 0.07f);
+  if (gate_bias_offset != 0.0f) {
+    for (int i = 0; i < static_cast<int>(gate_data.size()); ++i) {
+      // Alternate half the hidden channels strongly negative (< -20) and half
+      // moderate positive so both clamped and active GELU regions are checked.
+      const int h = i / (num_experts * model_dim);
+      gate_data[i] += (h % 2 == 0) ? gate_bias_offset : 0.2f;
+    }
+  }
   std::vector<float> ff1_data =
       fill_sin(gate_shape.DimensionsProduct(), 0.25f, 0.11f);
   std::vector<float> linear_data =
@@ -252,7 +296,7 @@ absl::Status RunMoeKernelGpuTest(
   const std::vector<float> expected_out = ComputeMoeReference(
       src_data, top_weights_data, top_indices_data, gate_data, ff1_data,
       linear_data, scale_data, sequence_size, num_experts, num_active_experts,
-      model_dim, hidden_dim);
+      model_dim, hidden_dim, activation, gate_softcap, up_softcap);
 
   auto make_tensor = [](const ::ml_drift::BHWC& shape,
                         std::vector<float> data) {
@@ -284,6 +328,9 @@ absl::Status RunMoeKernelGpuTest(
   EXPECT_THAT(out_cpu.data,
               ::testing::Pointwise(FloatNearWithRelativeTolerance(tol, tol),
                                    expected_out));
+  for (float v : out_cpu.data) {
+    EXPECT_TRUE(std::isfinite(v)) << "Non-finite MoE output value: " << v;
+  }
   return absl::OkStatus();
 }
 
@@ -323,6 +370,31 @@ TEST_P(MoeExpertsKernelGpuTest, DecodeSingleTokenMatchesCpuReference) {
                                 /*num_active_experts=*/2, /*model_dim=*/16,
                                 /*hidden_dim=*/32, top_indices,
                                 /*expect_packed_reduction=*/false));
+}
+
+TEST_P(MoeExpertsKernelGpuTest, GeluTanhLargeNegativeGateProducesFiniteMatch) {
+  // Exercises kGeluTanh with pre-activation gate values < -20.0f so an
+  // unclamped `exp(-inner)` would overflow FP32 and trigger NaN/WGSL UB.
+  const std::vector<int> top_indices = {0, 2};
+  ASSERT_OK(RunMoeKernelGpuTest(
+      *exec_env, precision(), storage(), /*sequence_size=*/1,
+      /*num_experts=*/4, /*num_active_experts=*/2, /*model_dim=*/16,
+      /*hidden_dim=*/32, top_indices, /*expect_packed_reduction=*/false,
+      ir::MoeExpertsAttributes::Activation::kGeluTanh,
+      /*gate_softcap=*/0.0f, /*up_softcap=*/0.0f, /*src_amplitude=*/2.0f,
+      /*gate_bias_offset=*/-1.5f));
+}
+
+TEST_P(MoeExpertsKernelGpuTest, SoftcappedSiluMatchesCpuReference) {
+  // Larger `src_amplitude` ensures both gate and up projections reach the
+  // softcap saturation regime.
+  const std::vector<int> top_indices = {1, 3};
+  ASSERT_OK(RunMoeKernelGpuTest(
+      *exec_env, precision(), storage(), /*sequence_size=*/1,
+      /*num_experts=*/4, /*num_active_experts=*/2, /*model_dim=*/16,
+      /*hidden_dim=*/32, top_indices, /*expect_packed_reduction=*/false,
+      ir::MoeExpertsAttributes::Activation::kSilu,
+      /*gate_softcap=*/2.5f, /*up_softcap=*/1.5f, /*src_amplitude=*/3.0f));
 }
 
 INSTANTIATE_TEST_SUITE_P(

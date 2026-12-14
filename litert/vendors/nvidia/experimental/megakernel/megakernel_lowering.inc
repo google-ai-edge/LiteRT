@@ -537,7 +537,7 @@ Expected<Tensor> MegakernelBlock(MegakernelBuild& build, const Tensor& h,
   const Op op(h.Context(), found->second);
   const auto moe = ParseMoeCustomOp(op);
   const auto& plan = moe_plans_.at(found->second);
-  if (!moe.has_value() || !plan.routing.has_value() ||
+  if (!moe.has_value() || moe->HasExtensions() || !plan.routing.has_value() ||
       !plan.block.has_value()) {
     return MegakernelUnsupported("a moe op without its layer block");
   }

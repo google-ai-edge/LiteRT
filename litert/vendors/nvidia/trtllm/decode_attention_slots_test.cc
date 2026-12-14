@@ -22,6 +22,7 @@
 #include "litert/vendors/nvidia/trtllm/decode_attention_slots.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -78,6 +79,73 @@ std::vector<uint16_t> RandomBf16(size_t count, uint64_t seed) {
   }
   return values;
 }
+
+// Smaller finite BF16 values (~2^-8 to 2^-2) so Q.K stays O(1) over long
+// contexts and softmax spreads weight across many keys and splits.
+std::vector<uint16_t> RandomScaledBf16(size_t count, uint64_t seed) {
+  Random random(seed);
+  std::vector<uint16_t> values(count);
+  for (uint16_t& v : values) {
+    const uint32_t bits = random.Next();
+    v = static_cast<uint16_t>(((bits & 1) << 15) |
+                              ((119 + (bits >> 1) % 6) << 7) |
+                              ((bits >> 8) & 0x7f));
+  }
+  return values;
+}
+
+// Smaller finite FP16 values (~2^-8 to 2^-2) for q_bf16=false reference tests.
+std::vector<uint16_t> RandomScaledHalves(size_t count, uint64_t seed) {
+  Random random(seed);
+  std::vector<uint16_t> values(count);
+  for (uint16_t& v : values) {
+    const uint32_t bits = random.Next();
+    v = static_cast<uint16_t>(((bits & 1) << 15) |
+                              ((7 + (bits >> 1) % 6) << 10) |
+                              ((bits >> 8) & 0x3ff));
+  }
+  return values;
+}
+
+float Bf16BitsToFloat(uint16_t bits) {
+  const uint32_t word = static_cast<uint32_t>(bits) << 16;
+  float value = 0.0f;
+  std::memcpy(&value, &word, sizeof(value));
+  return value;
+}
+
+float HalfBitsToFloat(uint16_t bits) {
+  const uint32_t sign = static_cast<uint32_t>(bits >> 15) << 31;
+  const uint32_t exp = (bits >> 10) & 0x1fu;
+  const uint32_t frac = bits & 0x3ffu;
+  uint32_t word = 0;
+  if (exp == 0) {
+    if (frac == 0) {
+      word = sign;
+    } else {
+      float f = static_cast<float>(frac) * (1.0f / 16777216.0f);
+      return sign ? -f : f;
+    }
+  } else if (exp == 31) {
+    word = sign | 0x7f800000u | (frac << 13);
+  } else {
+    word = sign | ((exp + 112u) << 23) | (frac << 13);
+  }
+  float value = 0.0f;
+  std::memcpy(&value, &word, sizeof(value));
+  return value;
+}
+
+class ScopedDecodeAttentionFastRow {
+ public:
+  explicit ScopedDecodeAttentionFastRow(int32_t fast_row) {
+    LiteRtNvidiaSetDecodeAttentionFastRow(fast_row);
+  }
+  ~ScopedDecodeAttentionFastRow() { LiteRtNvidiaSetDecodeAttentionFastRow(-1); }
+  ScopedDecodeAttentionFastRow(const ScopedDecodeAttentionFastRow&) = delete;
+  ScopedDecodeAttentionFastRow& operator=(const ScopedDecodeAttentionFastRow&) =
+      delete;
+};
 
 std::vector<int8_t> RandomBytes(size_t count, uint64_t seed) {
   Random random(seed);
@@ -208,6 +276,8 @@ const Config kConfigs[] = {
     {"26b local", true, false, false, 8, 2, 256, 1024, 1024, 1, true},
     {"26b global 2k", true, false, false, 2, 8, 512, 2048, 2048, 1, false},
     {"26b global 9k", true, false, false, 2, 8, 512, 9216, 9216, 1, false},
+    {"d512 2-kv global 16k+", true, false, false, 2, 8, 512, 16384, 16384, 1,
+     false},
     // Either side of the length where many rows' blocks go from 32 to 64 keys.
     {"global 2,688", true, false, false, 2, 8, 512, 2688, 2688, 1, false},
     {"global 2,720", true, false, false, 2, 8, 512, 2720, 2720, 1, false},
@@ -221,6 +291,222 @@ const Config kConfigs[] = {
     {"int8 value rows", true, true, false, 2, 4, 256, 1024, 1024, 1, true},
     {"int8 rows window", false, true, false, 4, 16, 128, 1024, 256, 16, false},
 };
+
+// Runs first so a fresh process captures under cudaStreamCaptureModeGlobal
+// before any uncaptured launch caches function attributes.
+TEST(DecodeAttentionSlotsTest, FastRowWorksUnderCudaGraphCapture) {
+  const ScopedDecodeAttentionFastRow mode(1);
+  EXPECT_TRUE(LiteRtNvidiaDecodeAttentionFastRowEnabled());
+  const Config c = {"d512 2-kv global 16k+ capture",
+                    true,
+                    false,
+                    false,
+                    2,
+                    8,
+                    512,
+                    16384,
+                    16384,
+                    1,
+                    false};
+  const std::vector<Slot> step = MakeSlots(c, 2, 41);
+  const size_t single_ws_bytes = LiteRtNvidiaDecodeAttentionWorkspaceBytes(
+      c.heads, c.rows, c.window, c.depth);
+  const size_t slots_ws_bytes = LiteRtNvidiaDecodeAttentionSlotsWorkspaceBytes(
+      2, c.heads, c.rows, c.window, c.depth);
+  Device single_ws = Upload(nullptr, single_ws_bytes);
+  Device slots_ws = Upload(nullptr, slots_ws_bytes);
+  ASSERT_TRUE(single_ws && slots_ws);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+            cudaSuccess);
+  ASSERT_EQ(LaunchSingle(c, step[0], single_ws.get(), stream), cudaSuccess);
+  ASSERT_EQ(LaunchSlots(c, step, slots_ws.get(), stream), cudaSuccess);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+
+  const size_t out_bytes =
+      static_cast<size_t>(c.heads) * c.rows * c.depth * sizeof(uint16_t);
+  std::vector<uint8_t> single(out_bytes), batched(out_bytes);
+  ASSERT_EQ(cudaMemcpy(single.data(), step[0].single.get(), out_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(batched.data(), step[0].batched.get(), out_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_TRUE(std::any_of(single.begin(), single.end(),
+                          [](uint8_t b) { return b != 0; }));
+  EXPECT_EQ(std::memcmp(single.data(), batched.data(), out_bytes), 0);
+
+  {
+    const ScopedDecodeAttentionFastRow legacy(0);
+    EXPECT_FALSE(LiteRtNvidiaDecodeAttentionFastRowEnabled());
+  }
+}
+
+TEST(DecodeAttentionSlotsTest, FastRowMatchesFp32ReferenceAndLegacyFallback) {
+  struct RefCase {
+    const char* name;
+    int heads, rows, depth, seq, mask_rows;
+    bool q_bf16;
+  };
+  const RefCase cases[] = {
+      {"d512 8 rows 2k mask1", 2, 8, 512, 2048, 1, true},
+      {"d512 8 rows 1k+1 mask1", 2, 8, 512, 1025, 1, true},
+      {"d512 8 rows 2k+1 mask1", 2, 8, 512, 2049, 1, true},
+      {"d512 8 rows 1k+1 mask1 fp16", 2, 8, 512, 1025, 1, false},
+      {"d512 8 rows 32k", 2, 8, 512, 32768, 1, true},
+      {"d256 10 rows 1k (verify local)", 8, 10, 256, 1024, 10, true},
+      {"d256 9 rows 1k", 4, 9, 256, 1024, 9, true},
+      {"d256 12 rows 1k", 4, 12, 256, 1024, 12, true},
+      {"d128 12 rows 512", 2, 12, 128, 512, 1, false},
+      {"d512 12 rows 2k", 2, 12, 512, 2048, 12, true},
+      {"d512 8 rows tail 135", 2, 8, 512, 135, 8, true},
+      {"d256 10 rows tail 37", 2, 10, 256, 37, 10, true},
+      {"d128 8 rows tail 100", 2, 8, 128, 100, 1, true},
+  };
+  for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+    const RefCase& c = cases[ci];
+    SCOPED_TRACE(c.name);
+    const size_t q_elems = static_cast<size_t>(c.heads) * c.rows * c.depth;
+    const size_t kv_elems = static_cast<size_t>(c.heads) * c.seq * c.depth;
+    const uint64_t seed = 100 + ci * 17;
+    const std::vector<uint16_t> q = c.q_bf16
+                                        ? RandomScaledBf16(q_elems, seed)
+                                        : RandomScaledHalves(q_elems, seed);
+    const std::vector<uint16_t> k = RandomHalves(kv_elems, seed + 1);
+    const std::vector<uint16_t> v = RandomHalves(kv_elems, seed + 2);
+    std::vector<uint8_t> mask(static_cast<size_t>(c.mask_rows) * c.seq, 0);
+    for (int r = 0; r < c.mask_rows; ++r) {
+      const int visible = std::max(1, c.seq - r * 3 - (c.seq > 16 ? 5 : 0));
+      std::fill_n(mask.begin() + static_cast<size_t>(r) * c.seq, visible, 1);
+    }
+
+    // Exact FP32 host reference.
+    std::vector<float> ref(q_elems, 0.0f);
+    std::vector<float> scores(c.seq);
+    for (int h = 0; h < c.heads; ++h) {
+      const uint16_t* k_h = k.data() + static_cast<size_t>(h) * c.seq * c.depth;
+      const uint16_t* v_h = v.data() + static_cast<size_t>(h) * c.seq * c.depth;
+      for (int r = 0; r < c.rows; ++r) {
+        const uint16_t* q_r =
+            q.data() + (static_cast<size_t>(h) * c.rows + r) * c.depth;
+        const uint8_t* m_r =
+            mask.data() + static_cast<size_t>(c.mask_rows == 1 ? 0 : r) * c.seq;
+        float max_score = -INFINITY;
+        for (int j = 0; j < c.seq; ++j) {
+          float s = kFill;
+          if (m_r[j]) {
+            float dot = 0.0f;
+            const uint16_t* k_j = k_h + static_cast<size_t>(j) * c.depth;
+            for (int d = 0; d < c.depth; ++d) {
+              const float q_val =
+                  c.q_bf16 ? Bf16BitsToFloat(q_r[d]) : HalfBitsToFloat(q_r[d]);
+              dot += q_val * HalfBitsToFloat(k_j[d]);
+            }
+            s = dot;
+          }
+          scores[j] = s;
+          if (s > max_score) max_score = s;
+        }
+        double sum = 0.0;
+        for (int j = 0; j < c.seq; ++j) {
+          const float p = std::exp(scores[j] - max_score);
+          scores[j] = p;
+          sum += p;
+        }
+        float* out_r =
+            ref.data() + (static_cast<size_t>(h) * c.rows + r) * c.depth;
+        for (int j = 0; j < c.seq; ++j) {
+          const float w = scores[j];
+          if (w == 0.0f) continue;
+          const uint16_t* v_j = v_h + static_cast<size_t>(j) * c.depth;
+          for (int d = 0; d < c.depth; ++d) {
+            out_r[d] += w * HalfBitsToFloat(v_j[d]);
+          }
+        }
+        const float inv = sum > 0.0 ? static_cast<float>(1.0 / sum) : 0.0f;
+        for (int d = 0; d < c.depth; ++d) {
+          out_r[d] *= inv;
+        }
+      }
+    }
+
+    Device d_q = Upload(q.data(), q_elems * sizeof(uint16_t));
+    Device d_k = Upload(k.data(), kv_elems * sizeof(uint16_t));
+    Device d_v = Upload(v.data(), kv_elems * sizeof(uint16_t));
+    Device d_mask = Upload(mask.data(), mask.size());
+    Device d_single = Upload(nullptr, q_elems * sizeof(uint16_t));
+    Device d_slots = Upload(nullptr, q_elems * sizeof(uint16_t));
+    ASSERT_TRUE(d_q && d_k && d_v && d_mask && d_single && d_slots);
+
+    const auto run_mode = [&](int32_t fast_row, std::vector<uint16_t>* out,
+                              std::vector<uint16_t>* slot_out) {
+      const ScopedDecodeAttentionFastRow mode(fast_row);
+      Device ws = Upload(nullptr, LiteRtNvidiaDecodeAttentionWorkspaceBytes(
+                                      c.heads, c.rows, c.seq, c.depth));
+      ASSERT_TRUE(ws);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchDecodeAttention(
+              d_q.get(), c.q_bf16, d_k.get(), d_v.get(),
+              static_cast<const bool*>(d_mask.get()), c.mask_rows, c.heads,
+              c.rows, c.seq, c.depth, kFill, d_single.get(), ws.get(), nullptr),
+          cudaSuccess);
+      LiteRtNvidiaDecodeAttentionSlot slot = {
+          d_q.get(), d_k.get(),
+          d_v.get(), static_cast<const bool*>(d_mask.get()),
+          nullptr,   d_slots.get()};
+      ASSERT_EQ(LiteRtNvidiaLaunchDecodeAttentionSlots(
+                    &slot, 1, c.q_bf16, nullptr, c.mask_rows, c.heads, c.rows,
+                    c.seq, c.seq, c.depth, kFill, ws.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      out->resize(q_elems);
+      slot_out->resize(q_elems);
+      ASSERT_EQ(cudaMemcpy(out->data(), d_single.get(),
+                           q_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(slot_out->data(), d_slots.get(),
+                           q_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(std::memcmp(out->data(), slot_out->data(),
+                            q_elems * sizeof(uint16_t)),
+                0);
+    };
+
+    std::vector<uint16_t> fast_out, fast_slot_out;
+    std::vector<uint16_t> legacy_out, legacy_slot_out;
+    run_mode(/*fast_row=*/1, &fast_out, &fast_slot_out);
+    run_mode(/*fast_row=*/0, &legacy_out, &legacy_slot_out);
+    EXPECT_EQ(std::memcmp(fast_out.data(), legacy_out.data(),
+                          q_elems * sizeof(uint16_t)),
+              0);
+
+    float max_fast_err = 0.0f;
+    float max_legacy_err = 0.0f;
+    for (size_t i = 0; i < q_elems; ++i) {
+      const float fast_v = c.q_bf16 ? Bf16BitsToFloat(fast_out[i])
+                                    : HalfBitsToFloat(fast_out[i]);
+      const float legacy_v = c.q_bf16 ? Bf16BitsToFloat(legacy_out[i])
+                                      : HalfBitsToFloat(legacy_out[i]);
+      ASSERT_TRUE(std::isfinite(fast_v)) << "i=" << i;
+      ASSERT_TRUE(std::isfinite(legacy_v)) << "i=" << i;
+      max_fast_err = std::max(max_fast_err, std::fabs(fast_v - ref[i]));
+      max_legacy_err = std::max(max_legacy_err, std::fabs(legacy_v - ref[i]));
+    }
+    EXPECT_LE(max_fast_err, 5e-3f) << "max_fast_err=" << max_fast_err;
+    EXPECT_LE(max_legacy_err, 5e-3f) << "max_legacy_err=" << max_legacy_err;
+  }
+}
 
 TEST(DecodeAttentionSlotsTest, EverySlotMatchesItsOwnLaunch) {
   for (const Config& c : kConfigs) {

@@ -52,7 +52,7 @@
     }
   },
   "build": {
-    "_": "windows/build.ps1: the machine's Bazel, its MSVC environment script (vcvars64.bat for x64; VsDevCmd.bat with -arch=arm64 -host_arch=arm64 for ARM64), the SDKs, extra variables, an optional short build drive, and each tree's Bazel startup and build arguments (litert null: the LiteRT-LM build builds the plugins through the override).",
+    "_": "windows/build.ps1: the machine's Bazel, its MSVC environment script (vcvars64.bat for x64; VsDevCmd.bat with -arch=arm64 -host_arch=arm64 for ARM64), the SDKs, extra variables, an optional short build drive, and each tree's Bazel startup and build arguments (litert_lm.args takes --config=windows_x86_64 on x64 or --config=windows_arm64 on ARM64; litert null: the LiteRT-LM build builds the plugins through the override).",
     "bazel": "bazelisk.exe",
     "msvc": {
       "script": "C:/BuildTools/VC/Auxiliary/Build/vcvars64.bat",
@@ -88,6 +88,7 @@
       "args": [
         "-c",
         "opt",
+        "--config=windows_x86_64",
         "--noenable_runfiles",
         "--jobs=8",
         "--define=litert_nvidia_extensions=true",

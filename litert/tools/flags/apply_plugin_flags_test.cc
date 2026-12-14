@@ -102,6 +102,26 @@ std::string ToToml(const CompilerOptions& options) {
   return toml_str;
 }
 
+TEST(ApplyPluginFlagsTest, RejectPartialCompilationFlagUpdatesCompilerOptions) {
+  absl::SetFlag(&FLAGS_compiler_options_reject_partial_compilation, false);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto default_options, CompilerOptions::Create());
+  LITERT_ASSERT_OK(UpdateCompilerOptionsFromFlags(default_options));
+  LITERT_ASSERT_OK_AND_ASSIGN(bool default_value,
+                              default_options.GetRejectPartialCompilation());
+  EXPECT_FALSE(default_value);
+  EXPECT_THAT(ToToml(default_options),
+              ::testing::HasSubstr("reject_partial_compilation = false"));
+
+  absl::SetFlag(&FLAGS_compiler_options_reject_partial_compilation, true);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto enabled_options, CompilerOptions::Create());
+  LITERT_ASSERT_OK(UpdateCompilerOptionsFromFlags(enabled_options));
+  LITERT_ASSERT_OK_AND_ASSIGN(bool enabled_value,
+                              enabled_options.GetRejectPartialCompilation());
+  EXPECT_TRUE(enabled_value);
+  EXPECT_THAT(ToToml(enabled_options),
+              ::testing::HasSubstr("reject_partial_compilation = true"));
+}
+
 class ApplyPluginInputShapeFlagsTest : public ::testing::Test {
  protected:
   void SetUp() override {

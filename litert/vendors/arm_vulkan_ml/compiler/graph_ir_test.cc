@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/graph_ir.h"
 
@@ -433,6 +438,57 @@ TEST(GraphOptimizer, TransposeCompositionAndUnitAxesUseMetadataReshapes) {
   EXPECT_EQ(graph.nodes[1].inputs[0], 0);
   EXPECT_EQ(graph.nodes[1].body.code, kLiteRtOpCodeTflReshape);
 }
+
+TEST(GraphOptimizer, FoldsTransposeIntoInt8SumWhenOutputOrderIsPreserved) {
+  enum class Case { kFold, kReorder, kVisible, kQuantization, kSumAxis, kPerm };
+  for (auto test : {Case::kFold, Case::kReorder, Case::kVisible,
+                    Case::kQuantization, Case::kSumAxis, Case::kPerm}) {
+    SCOPED_TRACE(static_cast<int>(test));
+    CompilerGraph graph;
+    graph.values = {Value({2, 3, 2}), Value({2, 2, 3}), Value({2, 2})};
+    graph.values[0].graph_input = true;
+    graph.values[2].graph_output = true;
+    graph.inputs = {0};
+    graph.outputs = {2};
+    graph.original_operator_count = 2;
+    if (test == Case::kVisible) {
+      graph.values[1].graph_output = true;
+      graph.outputs.push_back(1);
+    }
+    if (test == Case::kQuantization) graph.values[0].scales = {0.5};
+    graph.nodes = {
+        Shape(0, 1, 0, graph.values[0], graph.values[1],
+              test == Case::kReorder ? std::vector<int32_t>{2, 0, 1}
+                                     : std::vector<int32_t>{0, 2, 1}),
+        Shape(1, 2, 1, graph.values[1], graph.values[2], {})};
+    if (test == Case::kPerm) graph.nodes[0].body.parameters[1] = 3;
+    auto& plan = graph.nodes[1].body;
+    plan.code = kLiteRtOpCodeTflSum;
+    plan.parameters = {2};
+    if (test == Case::kSumAxis) plan.parameters.push_back(3);
+
+    std::string reason;
+    if (test == Case::kSumAxis) {
+      EXPECT_FALSE(OptimizeGraph(graph, nullptr, reason));
+      EXPECT_EQ(reason, "Invalid IR SUM axis");
+      continue;
+    }
+    if (test == Case::kPerm) {
+      EXPECT_FALSE(OptimizeGraph(graph, nullptr, reason));
+      EXPECT_EQ(reason, "Invalid IR transpose permutation");
+      continue;
+    }
+    ASSERT_TRUE(OptimizeGraph(graph, nullptr, reason)) << reason;
+    const bool folded = test == Case::kFold;
+    EXPECT_EQ(graph.nodes[0].removed, folded);
+    EXPECT_EQ(graph.nodes[1].inputs[0], folded ? 0 : 1);
+    EXPECT_EQ(graph.nodes[1].source_operators,
+              folded ? (std::vector<size_t>{0, 1}) : std::vector<size_t>{1});
+    EXPECT_EQ(plan.parameters, std::vector<int32_t>{folded ? 1 : 2});
+    EXPECT_EQ(plan.inputs[0].shape, graph.values[folded ? 0 : 1].shape);
+  }
+}
+
 TEST(GraphOptimizer, IdentityShapeDoesNotAttributeUnrelatedInputConsumers) {
   CompilerGraph graph;
   graph.values = {Value(), Value(), Value(), Value()};

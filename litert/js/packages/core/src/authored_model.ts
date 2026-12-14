@@ -16,6 +16,7 @@
 
 import {CompiledModel} from './compiled_model';
 import {DType} from './datatypes';
+import {Environment} from './environment';
 import {getGlobalLiteRt} from './global_litert';
 import {Model} from './model';
 import {CompileOptions, fillCompileOptions} from './model_types';
@@ -23,6 +24,7 @@ import {Dimensions, Tensor} from './tensor';
 import {
   Deletable,
   LiteRtCompiledModel,
+  LiteRtHostBufferOverride,
   LiteRtSignatureGraphSpec,
   unwrapWasmResult,
 } from './wasm_binding_types';
@@ -61,6 +63,8 @@ interface SignatureMetadata {
   cacheKey: string;
   outputFormat: 'single' | 'array' | 'dict';
   outputDictKeys?: string[];
+  outputIndexMap: number[];
+  unusedOutputIndices: number[];
 }
 
 interface NormalizedInput {
@@ -87,6 +91,33 @@ function isPlaceholderSpec(value: any): value is PlaceholderSpec {
     Array.isArray(value.shape) &&
     (value.shape.length === 0 || typeof value.shape[0] === 'number')
   );
+}
+
+/** Returns the environment of the first concrete `Tensor` in `specs`. */
+function inferEnvironmentFromSpecs(
+  specs: Array<{name?: string; rawInputs: unknown[]}>,
+): Environment | undefined {
+  for (const spec of specs) {
+    for (const raw of spec.rawInputs) {
+      if (raw instanceof Tensor) {
+        return raw.environment;
+      }
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (item instanceof Tensor) {
+            return item.environment;
+          }
+        }
+      } else if (typeof raw === 'object' && raw !== null) {
+        for (const val of Object.values(raw)) {
+          if (val instanceof Tensor) {
+            return val.environment;
+          }
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 function normalizeCompileArgs(
@@ -299,7 +330,9 @@ export class AuthoredModel implements Deletable {
     const globalLiteRt = getGlobalLiteRt();
     const liteRtWasm = globalLiteRt.liteRtWasm;
     const environment =
-      this.options.environment ?? globalLiteRt.getDefaultEnvironment();
+      this.options.environment ??
+      inferEnvironmentFromSpecs(specs) ??
+      globalLiteRt.getDefaultEnvironment();
 
     const parsedSignatures: Array<{
       name: string;
@@ -324,7 +357,22 @@ export class AuthoredModel implements Deletable {
 
     const wasmSignatureSpecs: LiteRtSignatureGraphSpec[] = [];
     const allPlaceholders: Tensor[] = [];
-    const allOutputs: Tensor[] = [];
+    const symbolicOutputsToDelete: Tensor[] = [];
+    const tempConstantTensorsToDelete: Tensor[] = [];
+    // Output names are only applied to tensors after every `await` below, so a
+    // caller-owned captured constant never carries a temporary name across a
+    // suspension point.
+    const outputNameAssignments: Array<{
+      tensor: Tensor;
+      name: string;
+      callerOwned: boolean;
+    }> = [];
+    const originalNamesToRestore: Array<{tensor: Tensor; name: string}> = [];
+    // Caller-owned concrete outputs seen in any signature of this batch. All
+    // names are applied before serializing, so a constant returned by more
+    // than one signature must be materialized per occurrence to keep each
+    // signature's output name.
+    const batchConcreteOutputIds = new Set<string>();
 
     let modelDataPtr = 0;
     let modelSize = 0;
@@ -332,6 +380,7 @@ export class AuthoredModel implements Deletable {
     const signatureOutputsMeta: Array<{
       outputFormat: 'single' | 'array' | 'dict';
       outputDictKeys?: string[];
+      expectedOutputNames: string[];
     }> = [];
 
     try {
@@ -399,18 +448,124 @@ export class AuthoredModel implements Deletable {
             );
           }
         }
-        allOutputs.push(...outputTensors);
+
+        const placeholderSet = new Set<Tensor>(placeholders);
+        const placeholderIds = new Set<string>(
+          placeholders.map((p) => p.liteRtTensorHandle.rawId()),
+        );
+        const usedNames = new Set<string>(placeholders.map((p) => p.name));
+        const seenOutputIds = new Set<string>();
+        const finalOutputTensors: Tensor[] = [];
+        const expectedOutputNames: string[] = [];
+
+        for (let i = 0; i < outputTensors.length; i++) {
+          const originalOut = outputTensors[i];
+          const isSymbolic = !originalOut.liteRtTensorHandle.hasBuffer();
+          const outId = originalOut.liteRtTensorHandle.rawId();
+          let out = originalOut;
+          let callerOwned = !isSymbolic;
+          if (
+            placeholderIds.has(outId) ||
+            seenOutputIds.has(outId) ||
+            (!isSymbolic && batchConcreteOutputIds.has(outId))
+          ) {
+            // Materialize direct input pass-throughs (including aliases such as
+            // same-dtype cast) and duplicate output references (symbolic or
+            // concrete captured constants) as distinct runtime tensors via
+            // identity() so each output slot has its own Tensor & name.
+            out = originalOut.identity();
+            callerOwned = false;
+            symbolicOutputsToDelete.push(out);
+            if (isSymbolic && !placeholderSet.has(originalOut)) {
+              symbolicOutputsToDelete.push(originalOut);
+            }
+          } else {
+            seenOutputIds.add(outId);
+            if (isSymbolic) {
+              symbolicOutputsToDelete.push(out);
+            } else {
+              batchConcreteOutputIds.add(outId);
+            }
+          }
+
+          // Uniquify colliding output names TF-style (`name_1`, `name_2`, ...).
+          const dictKey = outputDictKeys ? outputDictKeys[i] : '';
+          const baseName = dictKey.length > 0 ? dictKey : `output_${i}`;
+          let outName = baseName;
+          // `unnamed_output_N` is reserved: ModelFactory uses it for unconsumed
+          // outputs of multi-output ops, which would shadow a user name.
+          for (
+            let n = 1;
+            usedNames.has(outName) || /^unnamed_output_\d+$/.test(outName);
+            n++
+          ) {
+            outName = `${baseName}_${n}`;
+          }
+          usedNames.add(outName);
+          // Concrete captured constants returned as outputs are caller-owned:
+          // they are renamed only while serializing and restored afterwards.
+          outputNameAssignments.push({
+            tensor: out,
+            name: outName,
+            callerOwned,
+          });
+          expectedOutputNames.push(outName);
+          finalOutputTensors.push(out);
+        }
 
         wasmSignatureSpecs.push({
           name,
           inputHandles: placeholders.map((p) => p.liteRtTensorHandle),
-          outputHandles: outputTensors.map((o) => o.liteRtTensorHandle),
+          outputHandles: finalOutputTensors.map((o) => o.liteRtTensorHandle),
         });
 
         signatureOutputsMeta.push({
           outputFormat,
           outputDictKeys,
+          expectedOutputNames,
         });
+      }
+
+      // If any captured constants reside in WebGPU memory, stage host copies so
+      // ModelFactory can serialize their weights into the FlatBuffer cleanly.
+      const gpuConstHandles =
+        liteRtWasm.collectWebGpuConstantHandles(wasmSignatureSpecs);
+      if (gpuConstHandles.length > 0) {
+        // Take ownership of every handle before the first `await` so all of
+        // them are released in `finally` even if a copy fails. Wrap them one at
+        // a time so a failure releases the handles not yet wrapped.
+        const tempGpuTensors: Tensor[] = [];
+        for (let i = 0; i < gpuConstHandles.length; i++) {
+          let wrapped: Tensor;
+          try {
+            wrapped = new Tensor(gpuConstHandles[i], environment);
+          } catch (e) {
+            for (let j = i; j < gpuConstHandles.length; j++) {
+              gpuConstHandles[j].delete();
+            }
+            throw e;
+          }
+          tempGpuTensors.push(wrapped);
+          tempConstantTensorsToDelete.push(wrapped);
+        }
+        const hostBufferOverrides: LiteRtHostBufferOverride[] = [];
+        for (const tempGpuTensor of tempGpuTensors) {
+          const hostCopy = await tempGpuTensor.copyTo('wasm');
+          tempConstantTensorsToDelete.push(hostCopy);
+          hostBufferOverrides.push({
+            gpuHandle: tempGpuTensor.liteRtTensorHandle,
+            hostHandle: hostCopy.liteRtTensorHandle,
+          });
+        }
+        wasmSignatureSpecs[0].hostBufferOverrides = hostBufferOverrides;
+      }
+
+      // No `await` from here until the original names are restored below.
+      for (const {tensor, name, callerOwned} of outputNameAssignments) {
+        if (callerOwned) {
+          originalNamesToRestore.push({tensor, name: tensor.name});
+        }
+        tensor.setName(name);
       }
 
       // Generate a FlatBuffer via ModelFactory (multi-signature if multiple specs provided)
@@ -420,12 +575,27 @@ export class AuthoredModel implements Deletable {
       modelDataPtr = modelData.modelDataPtr;
       modelSize = modelData.modelSize;
     } finally {
-      // Clean up all symbolic tensors from all tracing passes
-      for (const p of allPlaceholders) {
-        p.delete();
+      // Restore in reverse so a tensor returned more than once ends up with its
+      // original name.
+      for (let i = originalNamesToRestore.length - 1; i >= 0; i--) {
+        const {tensor, name} = originalNamesToRestore[i];
+        tensor.setName(name);
       }
-      for (const o of allOutputs) {
-        o.delete();
+      // Clean up all symbolic tensors from all tracing passes (never concrete caller tensors)
+      for (const p of allPlaceholders) {
+        if (!p.deleted) {
+          p.delete();
+        }
+      }
+      for (const o of symbolicOutputsToDelete) {
+        if (!o.deleted) {
+          o.delete();
+        }
+      }
+      for (const t of tempConstantTensorsToDelete) {
+        if (!t.deleted) {
+          t.delete();
+        }
       }
     }
 
@@ -475,16 +645,52 @@ export class AuthoredModel implements Deletable {
 
     this.compiledModels.push(compiledModel);
 
-    // Register each signature with its corresponding compiled model
+    // Register each signature with its corresponding compiled model, resolving
+    // topological FlatBuffer output positions back to the user's return order.
     for (let i = 0; i < parsedSignatures.length; i++) {
       const {name, parsed} = parsedSignatures[i];
       const meta = signatureOutputsMeta[i];
+      const sigRunner = compiledModel.signatures[name];
+      const outputDetails = sigRunner.getOutputDetails();
+      const nameToRawIndex = new Map<string, number>();
+      for (let rawIdx = 0; rawIdx < outputDetails.length; rawIdx++) {
+        nameToRawIndex.set(outputDetails[rawIdx].name, rawIdx);
+      }
+
+      const usedRawIndices = new Set<number>();
+      const outputIndexMap: number[] = meta.expectedOutputNames.map(
+        (expectedName, slotIdx) => {
+          const rawIdx = nameToRawIndex.get(expectedName);
+          if (rawIdx === undefined) {
+            // Fall back to the positional index if a name was stripped, but
+            // never reuse an index another output slot already claimed.
+            if (usedRawIndices.has(slotIdx) || slotIdx >= outputDetails.length) {
+              throw new Error(
+                `Cannot find output '${expectedName}' in signature '${name}'.`,
+              );
+            }
+            usedRawIndices.add(slotIdx);
+            return slotIdx;
+          }
+          usedRawIndices.add(rawIdx);
+          return rawIdx;
+        },
+      );
+      const unusedOutputIndices: number[] = [];
+      for (let rawIdx = 0; rawIdx < outputDetails.length; rawIdx++) {
+        if (!usedRawIndices.has(rawIdx)) {
+          unusedOutputIndices.push(rawIdx);
+        }
+      }
+
       this.cacheKeyToSignature.set(parsed.cacheKey, {
         compiledModel,
         signatureName: name,
         cacheKey: parsed.cacheKey,
         outputFormat: meta.outputFormat,
         outputDictKeys: meta.outputDictKeys,
+        outputIndexMap,
+        unusedOutputIndices,
       });
     }
 
@@ -562,16 +768,23 @@ export class AuthoredModel implements Deletable {
       parsed.inputTensors!,
     );
 
+    for (const unusedIdx of signature.unusedOutputIndices) {
+      rawOutputs[unusedIdx]?.delete();
+    }
+    const orderedOutputs = signature.outputIndexMap.map(
+      (rawIdx) => rawOutputs[rawIdx],
+    );
+
     // Format return value matching the function's return structure
     switch (signature.outputFormat) {
       case 'single':
-        return rawOutputs[0];
+        return orderedOutputs[0];
       case 'array':
-        return rawOutputs;
+        return orderedOutputs;
       case 'dict': {
         const result: Record<string, Tensor> = {};
         signature.outputDictKeys!.forEach((k, idx) => {
-          result[k] = rawOutputs[idx];
+          result[k] = orderedOutputs[idx];
         });
         return result;
       }

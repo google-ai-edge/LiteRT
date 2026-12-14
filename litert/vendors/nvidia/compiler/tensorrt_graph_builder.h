@@ -114,6 +114,18 @@ bool TensorRtSharedWeightsEnabled();
 
 bool IsTensorRtOpSupported(const litert::compiler::Op& op);
 
+// An op of a kind the compile log counts per signature (tracked_ops_log.h):
+// the odml.rotated_linear composite and the "moe" custom op.
+struct TensorRtTrackedOp {
+  // "odml.rotated_linear" or "moe"; null for every other op.
+  const char* kind = nullptr;
+  // Null when IsTensorRtOpSupported takes the op, else a stable token that
+  // says why not.
+  const char* reject_reason = nullptr;
+};
+
+TensorRtTrackedOp DescribeTrackedTensorRtOp(const litert::compiler::Op& op);
+
 // With a `weight_store`, the packed weights of the CUDA subbyte plugins that
 // are views of the model file are not copied into the plan: the plugins read
 // them in placeholder constants that stand for segments of the store.

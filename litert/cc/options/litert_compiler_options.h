@@ -88,6 +88,27 @@ class CompilerOptions : public ConcreteOptionsBase {
     return max_partitions;
   }
 
+  /// @brief Sets whether partial compilation should be rejected.
+  /// When true, compiler-plugin partitioning fails (failing AOT compilation and
+  /// rejecting plugin application in JIT mode) if any op in a partitioned
+  /// subgraph is not selected by the compiler plugin (excluding explicit
+  /// `odml.npu_call` composites, which are lowered to dispatch ops). Combine
+  /// with `SetMaxPartitions(1)` to also restrict the compiled subgraph to a
+  /// single NPU partition.
+  Expected<void> SetRejectPartialCompilation(bool reject_partial_compilation) {
+    LITERT_RETURN_IF_ERROR(LrtSetCompilerOptionsRejectPartialCompilation(
+        options_.get(), reject_partial_compilation));
+    return {};
+  }
+
+  /// @brief Gets whether partial compilation should be rejected.
+  Expected<bool> GetRejectPartialCompilation() const {
+    bool reject_partial_compilation;
+    LITERT_RETURN_IF_ERROR(LrtGetCompilerOptionsRejectPartialCompilation(
+        options_.get(), &reject_partial_compilation));
+    return reject_partial_compilation;
+  }
+
   /// @name Input shape refinement
   /// Each override targets the subgraph of `signature_key`. An empty
   /// `signature_key` targets the default (first) signature, or the main

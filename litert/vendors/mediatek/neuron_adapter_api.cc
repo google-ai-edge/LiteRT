@@ -233,6 +233,8 @@ litert::Expected<void> NeuronAdapterApi::LoadSymbols(
             api_->compilation_store_compiled_network);
   LOAD_SYMB(NeuronExecution_setConfig, api_->execution_set_config);
   LOAD_SYMB(NeuronExecution_setBoostHint, api_->execution_set_boost_hint);
+  LOAD_SYMB(NeuronExecution_setPreference, api_->execution_set_preference);
+  LOAD_SYMB(NeuronExecution_getPreference, api_->execution_get_preference);
   LOAD_SYMB(NeuronExecution_setInputFromMemory,
             api_->execution_set_input_from_memory);
   LOAD_SYMB(NeuronExecution_setOutputFromMemory,

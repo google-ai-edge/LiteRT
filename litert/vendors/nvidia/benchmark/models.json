@@ -10,7 +10,7 @@
       "short",
       "8k",
       "16k",
-      "30k"
+      "32k"
     ],
     "long_context": [],
     "llama": {
@@ -33,7 +33,7 @@
       "short",
       "8k",
       "16k",
-      "30k"
+      "32k"
     ],
     "long_context": [],
     "llama": {
@@ -56,7 +56,7 @@
       "short",
       "8k",
       "16k",
-      "30k",
+      "32k",
       "128k"
     ],
     "long_context": [],
@@ -78,9 +78,11 @@
     "sampler": "model",
     "workloads": [
       "short",
+      "4k",
       "8k",
       "16k",
-      "30k"
+      "32k",
+      "64k"
     ],
     "long_context": [
       "128k",
@@ -120,7 +122,7 @@
       "short",
       "8k",
       "16k",
-      "30k",
+      "32k",
       "128k"
     ],
     "workload_args": {

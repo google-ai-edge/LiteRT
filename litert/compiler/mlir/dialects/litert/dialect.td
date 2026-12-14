@@ -28,11 +28,12 @@ def LITERT_Dialect : Dialect {
   let useDefaultTypePrinterParser = 1;
   let useStrictPropertiesInAssemblyFormat = 0;
   let hasConstantMaterializer = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 1;
   let extraClassDeclaration = [{
   private:
     void registerAttributes();
     void registerTypes();
-    void registerOps();
   }];
 }
 

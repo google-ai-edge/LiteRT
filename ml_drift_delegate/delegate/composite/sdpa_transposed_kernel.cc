@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -116,6 +117,23 @@ void ResolveWaveSimd(const ::ml_drift::GpuInfo& gpu_info, std::string* code) {
                       code);
 }
 
+// Whether a mask, if present, is unbatched and shared by all heads with one row
+// (broadcast) or one row per query token, covering every cache entry.
+bool IsSupportedFlashMask(const ::ml_drift::BHWC& q_shape,
+                          const ::ml_drift::BHWC& k_shape,
+                          const ::ml_drift::TensorDescriptor* mask_desc) {
+  if (mask_desc == nullptr) {
+    // Mask is optional (e.g. unmasked or causal-only attention with a pruned
+    // mask), so a null mask is supported by the fused flash kernels.
+    return true;
+  }
+  const ::ml_drift::BHWC mask_shape = mask_desc->GetBHWCShape();
+  return mask_shape.b == 1 && !mask_desc->HasAxis(::ml_drift::Axis::kBatch) &&
+         mask_shape.h == 1 &&
+         (mask_shape.w == 1 || mask_shape.w == q_shape.w) &&
+         mask_shape.c >= k_shape.w;
+}
+
 // Whether the fused Flash-Decode kernel supports these shapes. K and V must be
 // float BUFFER tensors in the packed layout written by `odml.cache_update`, the
 // shapes must pass `IsSupportedFlashSdpaShape`, and a mask must be shared by
@@ -135,12 +153,8 @@ bool IsSupportedFlashDecode(const ::ml_drift::GpuInfo& gpu_info,
     return false;
   }
   const ::ml_drift::BHWC k_shape = k_desc.GetBHWCShape();
-  if (mask_desc != nullptr) {
-    const ::ml_drift::BHWC mask_shape = mask_desc->GetBHWCShape();
-    if (mask_shape.h != 1 || (mask_shape.w != 1 && mask_shape.w != q_shape.w) ||
-        mask_shape.c < k_shape.w) {
-      return false;
-    }
+  if (!IsSupportedFlashMask(q_shape, k_shape, mask_desc)) {
+    return false;
   }
   return IsSupportedFlashSdpaShape(gpu_info, q_shape, k_shape);
 }
@@ -1786,6 +1800,154 @@ class FusedFlashAttentionPrefillOp : public ::ml_drift::GPUOperation {
   int heads_per_tg_ = 1;
 };
 
+struct FlashPrefillSetup {
+  std::unique_ptr<FusedFlashAttentionPrefillOp> op;
+  int slices;
+  int k_stride_head;
+  int k_stride_slice;
+  int v_stride_head;
+  int gqa_ratio;
+  int heads_per_tg;
+  int q_per_head;
+  bool has_mask;
+  int mask_width = 1;
+  bool has_param;
+  bool has_softcap;
+};
+
+FlashPrefillSetup InitFlashPrefillOp(
+    const ::ml_drift::TensorDescriptor& q_desc,
+    const ::ml_drift::TensorDescriptor& k_desc,
+    const ::ml_drift::TensorDescriptor& v_desc,
+    const ::ml_drift::TensorDescriptor* mask_desc,
+    const ::ml_drift::TensorDescriptor* param_desc,
+    const ::ml_drift::TensorDescriptor& dst_desc,
+    const SdpaTransposedAttributes& attr, int total_rows_per_tg) {
+  FlashPrefillSetup s;
+  const ::ml_drift::BHWC q_shape = q_desc.GetBHWCShape();
+  const int cache_size = k_desc.GetBHWCShape().w;
+  s.slices = dst_desc.GetBHWCShape().c / 4;
+  const int k_o_slices = (cache_size + 3) / 4;
+  s.k_stride_slice = k_o_slices * 4;
+  s.k_stride_head = s.slices * s.k_stride_slice;
+  s.v_stride_head = k_o_slices * s.slices * 4;
+  const int q_heads = q_shape.h;
+  const int kv_heads = k_desc.GetBHWCShape().h;
+  s.gqa_ratio =
+      (kv_heads > 0 && q_heads >= kv_heads && (q_heads % kv_heads == 0))
+          ? (q_heads / kv_heads)
+          : 1;
+  s.heads_per_tg =
+      (s.gqa_ratio % 4 == 0) ? 4 : ((s.gqa_ratio % 2 == 0) ? 2 : 1);
+  s.q_per_head = total_rows_per_tg / s.heads_per_tg;
+
+  s.op = std::make_unique<FusedFlashAttentionPrefillOp>(s.q_per_head,
+                                                        s.heads_per_tg);
+  s.op->work_group_size_ = ::ml_drift::int3(1, kPrefillThreadsPerTg, 1);
+  s.op->args_.AddInt("cache_size", cache_size);
+  s.op->args_.AddInt("slices", s.slices);
+  s.op->AddSrcTensor("q", q_desc);
+  s.op->AddSrcTensor("k", k_desc);
+  s.op->AddSrcTensor("v", v_desc);
+
+  s.has_mask = (mask_desc != nullptr);
+  if (s.has_mask) {
+    s.mask_width = mask_desc->GetBHWCShape().w;
+    const bool is_bool_mask =
+        (mask_desc->GetDataType() == ::ml_drift::DataType::kBool);
+    s.op->args_.AddInt("is_bool_mask", is_bool_mask ? 1 : 0);
+    s.op->AddSrcTensor("mask", *mask_desc);
+  }
+  s.has_param = (param_desc != nullptr &&
+                 attr.runtime_check.src_end_ch_index.has_value());
+  if (s.has_param) {
+    s.op->args_.AddInt("src_end_ch_index",
+                       *attr.runtime_check.src_end_ch_index);
+    s.op->AddSrcTensor("params", *param_desc);
+  }
+  s.has_softcap = (attr.softcap.has_value() && *attr.softcap > 0.0f);
+  if (s.has_softcap) {
+    s.op->args_.AddFloat("softcap", *attr.softcap);
+  }
+  s.op->AddDstTensor("dst", dst_desc);
+  // 2 * B * N_q * T * S * H FLOPs each for QK^T and PV, plus ~4 FLOPs per
+  // score for online softmax (upper-bounded by cache_size).
+  s.op->flops_ = static_cast<uint64_t>(q_shape.b) * q_shape.h * q_shape.w *
+                 cache_size * (4ULL * q_shape.c + 4);
+  return s;
+}
+
+// Emits the shared MAIN_FUNCTION prologue for Metal Flash-Attention prefill:
+// tile coordinates, active_tokens/q_start param decode, padded-tile zero-fill
+// early exit, and causal/non-causal max_tokens bound.
+void AppendFlashPrefillPrologue(const FlashPrefillSetup& s, bool is_causal,
+                                int rows_per_warp, std::string* op_code) {
+  absl::StrAppend(op_code, R"(
+MAIN_FUNCTION($0) {
+  int tile_x = ucl::GetGlobalId<0>();
+  int tg_y = ucl::GetGroupId<1>();
+  int tid = ucl::GetLocalId<1>();
+  int sg_id = tid >> 5;
+  int lane_id = tid & 31;
+
+  int Y0 = tg_y * )",
+                  s.heads_per_tg, R"(;
+  int X0 = tile_x * )",
+                  s.q_per_head, R"(;
+  int Y_warp = Y0 + (sg_id % )",
+                  s.heads_per_tg, R"();
+  int X_warp = X0 + (sg_id / )",
+                  s.heads_per_tg, ") * ", rows_per_warp, R"(;
+
+  int dst_w = args.dst.Width();
+  int dst_h = args.dst.Height();
+  if (X0 >= dst_w || Y0 >= dst_h) {
+    return;
+  }
+
+  int active_tokens = args.cache_size;
+  int q_start = 0;
+)");
+  if (s.has_param) {
+    absl::StrAppend(op_code, R"(
+  int param_slice = args.src_end_ch_index / 4;
+  int param_comp = args.src_end_ch_index % 4;
+  float4 p_vec = ucl::Convert<float4>(args.params.Read(0, 0, param_slice, 0));
+  float p_raw = (param_comp == 0) ? p_vec.x : ((param_comp == 1) ? p_vec.y : ((param_comp == 2) ? p_vec.z : p_vec.w));
+  int param_val = (int)p_raw;
+  if (param_val > 0 && param_val <= args.cache_size) {
+    active_tokens = param_val;
+  }
+  float4 p_start_vec = ucl::Convert<float4>(args.params.Read(0, 0, 0, 0));
+  int start_val = (int)p_start_vec.x;
+  if (start_val > 0 && start_val < active_tokens) {
+    q_start = start_val;
+  }
+)");
+  }
+  absl::StrAppend(op_code, R"(
+  int valid_w = min(dst_w, active_tokens - q_start);
+  if (X0 >= valid_w) {
+    if (lane_id < args.slices && Y_warp < dst_h) {
+      args.dst::type zero_value = ucl::Convert<args.dst::type>(float4(0.0f));
+      for (int r = 0; r < )",
+                  rows_per_warp, R"(; ++r) {
+        if (X_warp + r < dst_w) {
+          args.dst.Write(zero_value, X_warp + r, Y_warp, lane_id);
+        }
+      }
+    }
+    return;
+  }
+)");
+  if (is_causal) {
+    absl::StrAppend(op_code, "\n  int max_tokens = min(X0 + ", s.q_per_head,
+                    " + q_start, active_tokens);\n");
+  } else {
+    absl::StrAppend(op_code, "\n  int max_tokens = active_tokens;\n");
+  }
+}
+
 std::unique_ptr<::ml_drift::GPUOperation> CreateFusedFlashAttentionPrefill(
     const ::ml_drift::GpuInfo& gpu_info,
     const ::ml_drift::TensorDescriptor& q_desc,
@@ -1795,60 +1957,17 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateFusedFlashAttentionPrefill(
     const ::ml_drift::TensorDescriptor* param_desc,
     const ::ml_drift::TensorDescriptor& dst_desc,
     const SdpaTransposedAttributes& attr) {
-  int slices = dst_desc.GetBHWCShape().c / 4;
-  int v_stride_s = slices * 4;
-  int k_o_slices = (k_desc.GetBHWCShape().w + 3) / 4;
-  int k_stride_head = slices * k_o_slices * 4;
-  int k_stride_slice = k_o_slices * 4;
-  int v_stride_head = k_o_slices * v_stride_s;
-  const int q_heads = q_desc.GetBHWCShape().h;
-  const int kv_heads = k_desc.GetBHWCShape().h;
-  const int gqa_ratio =
-      (kv_heads > 0 && q_heads >= kv_heads && (q_heads % kv_heads == 0))
-          ? (q_heads / kv_heads)
-          : 1;
-
-  // Step A: Group GQA sibling heads and query tokens into the 4 warps (32 query
-  // rows) of the threadgroup so all warps share a single cooperative K/V load.
-  int heads_per_tg = 1;
-  if (gqa_ratio % 4 == 0) {
-    heads_per_tg = 4;
-  } else if (gqa_ratio % 2 == 0) {
-    heads_per_tg = 2;
-  }
-  const int q_per_head = kPrefillTotalRows / heads_per_tg;
-
-  FusedFlashAttentionPrefillOp custom_op(q_per_head, heads_per_tg);
-  custom_op.work_group_size_ = ::ml_drift::int3(1, kPrefillThreadsPerTg, 1);
-  custom_op.args_.AddInt("cache_size", k_desc.GetBHWCShape().w);
-  custom_op.args_.AddInt("slices", slices);
-
-  custom_op.AddSrcTensor("q", q_desc);
-  custom_op.AddSrcTensor("k", k_desc);
-  custom_op.AddSrcTensor("v", v_desc);
-
-  bool has_mask = (mask_desc != nullptr);
-  if (has_mask) {
-    bool is_bool_mask =
-        (mask_desc->GetDataType() == ::ml_drift::DataType::kBool);
-    custom_op.args_.AddInt("is_bool_mask", is_bool_mask ? 1 : 0);
-    custom_op.AddSrcTensor("mask", *mask_desc);
-  }
-
-  bool has_param = (param_desc != nullptr &&
-                    attr.runtime_check.src_end_ch_index.has_value());
-  if (has_param) {
-    custom_op.args_.AddInt("src_end_ch_index",
-                          *attr.runtime_check.src_end_ch_index);
-    custom_op.AddSrcTensor("params", *param_desc);
-  }
-
-  bool has_softcap = (attr.softcap.has_value() && *attr.softcap > 0.0f);
-  if (has_softcap) {
-    custom_op.args_.AddFloat("softcap", *attr.softcap);
-  }
-
-  custom_op.AddDstTensor("dst", dst_desc);
+  FlashPrefillSetup s =
+      InitFlashPrefillOp(q_desc, k_desc, v_desc, mask_desc, param_desc,
+                         dst_desc, attr, kPrefillTotalRows);
+  const int slices = s.slices;
+  const int v_stride_s = slices * 4;
+  const int k_stride_head = s.k_stride_head;
+  const int k_stride_slice = s.k_stride_slice;
+  const int v_stride_head = s.v_stride_head;
+  const int gqa_ratio = s.gqa_ratio;
+  const bool has_mask = s.has_mask;
+  const bool has_softcap = s.has_softcap;
 
   const int td = (slices + 1) / 2;  // 8-channel MMA tiles along head_dim
   const int bd_padded = td * 8;
@@ -1875,78 +1994,9 @@ inline float2 mma_f16_f32_8x8(half2 A, half2 B, float2 C) {
   metal::simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
   return reinterpret_cast<thread float2&>(D_mat.thread_elements());
 }
-
-MAIN_FUNCTION($0) {
-  int tile_x = ucl::GetGlobalId<0>();
-  int tg_y = ucl::GetGroupId<1>();
-  int tid = ucl::GetLocalId<1>();
-  int sg_id = tid >> 5;
-  int lane_id = tid & 31;
-
-  int Y0 = tg_y * )",
-                  heads_per_tg, R"(;
-  int X0 = tile_x * )",
-                  q_per_head, R"(;
-  int Y_warp = Y0 + (sg_id % )",
-                  heads_per_tg, R"();
-  int X_warp = X0 + (sg_id / )",
-                  heads_per_tg, R"() * 8;
-
-  int dst_w = args.dst.Width();
-  int dst_h = args.dst.Height();
-  if (X0 >= dst_w || Y0 >= dst_h) {
-    return;
-  }
-
-  int active_tokens = args.cache_size;
-  int q_start = 0;
 )");
-
-  if (has_param) {
-    absl::StrAppend(&op_code, R"(
-  int param_slice = args.src_end_ch_index / 4;
-  int param_comp = args.src_end_ch_index % 4;
-  float4 p_vec = ucl::Convert<float4>(args.params.Read(0, 0, param_slice, 0));
-  float p_raw = (param_comp == 0) ? p_vec.x : ((param_comp == 1) ? p_vec.y : ((param_comp == 2) ? p_vec.z : p_vec.w));
-  int param_val = (int)p_raw;
-  if (param_val > 0 && param_val <= args.cache_size) {
-    active_tokens = param_val;
-  }
-  float4 p_start_vec = ucl::Convert<float4>(args.params.Read(0, 0, 0, 0));
-  int start_val = (int)p_start_vec.x;
-  if (start_val > 0 && start_val < active_tokens) {
-    q_start = start_val;
-  }
-)");
-  }
-
-  // When a fixed-width prefill signature (dst_w, e.g. 1024) processes a
-  // partial chunk (active_tokens - q_start < dst_w, e.g. 128 tokens) and the
-  // BOOL mask is pruned, query columns X >= valid_w are inactive padding.
-  // Zero-fill those padded output columns and exit early for padded tiles.
-  absl::StrAppend(&op_code, R"(
-  int valid_w = min(dst_w, active_tokens - q_start);
-  if (X0 >= valid_w) {
-    if (lane_id < args.slices && Y_warp < dst_h) {
-      for (int r = 0; r < 8; ++r) {
-        if (X_warp + r < dst_w) {
-          args.dst::type zero_value =
-              ucl::Convert<args.dst::type>(float4(0.0f));
-          args.dst.Write(zero_value, X_warp + r, Y_warp, lane_id);
-        }
-      }
-    }
-    return;
-  }
-)");
-
   const bool is_causal = attr.is_causal;
-  if (is_causal) {
-    absl::StrAppend(&op_code, "\n  int max_tokens = min(X0 + ", q_per_head,
-                    " + q_start, active_tokens);\n");
-  } else {
-    absl::StrAppend(&op_code, "\n  int max_tokens = active_tokens;\n");
-  }
+  AppendFlashPrefillPrologue(s, is_causal, /*rows_per_warp=*/8, &op_code);
   absl::StrAppend(&op_code, R"(  float inv_ln2 = 1.4426950408889634f;
 
   // Local memory: 8,448 B (Q_smem) + 5,120 B (KV_smem) = 13,568 B.
@@ -2093,23 +2143,24 @@ MAIN_FUNCTION($0) {
                         " + sn;\n", "    int col", ik, "_1 = col", ik,
                         "_0 + 1;\n");
         if (has_mask) {
+          const char* mask_row = (s.mask_width == 1) ? "0" : "X_row";
           for (int c = 0; c < 2; ++c) {
             absl::StrAppend(
                 &op_code, "    bool m_ok", ik, "_", c, " = (row_valid && col",
                 ik, "_", c, " < active_tokens);\n", "    int msl", ik, "_", c,
                 " = col", ik, "_", c, " >> 2;\n", "    int mcm", ik, "_", c,
                 " = col", ik, "_", c, " & 3;\n", "    half4 mk", ik, "_", c,
-                " = m_ok", ik, "_", c,
-                " ? ucl::Convert<half4>(args.mask.Read(X_row, 0, msl", ik, "_",
-                c, ")) : half4(0.0h);\n", "    float mv", ik, "_", c,
-                " = (float)((mcm", ik, "_", c, " == 0) ? mk", ik, "_", c,
-                ".x : ((mcm", ik, "_", c, " == 1) ? mk", ik, "_", c,
-                ".y : ((mcm", ik, "_", c, " == 2) ? mk", ik, "_", c, ".z : mk",
-                ik, "_", c, ".w)));\n", "    if (args.is_bool_mask) {\n",
-                "      if (mv", ik, "_", c, " < 0.5f) s_frag", ik,
-                (c == 0 ? ".x" : ".y"), " = -10000.0f;\n", "    } else {\n",
-                "      s_frag", ik, (c == 0 ? ".x" : ".y"), " += mv", ik, "_",
-                c, " * inv_ln2;\n", "    }\n");
+                " = m_ok", ik, "_", c, " ? ucl::Convert<half4>(args.mask.Read(",
+                mask_row, ", 0, msl", ik, "_", c, ")) : half4(0.0h);\n",
+                "    float mv", ik, "_", c, " = (float)((mcm", ik, "_", c,
+                " == 0) ? mk", ik, "_", c, ".x : ((mcm", ik, "_", c,
+                " == 1) ? mk", ik, "_", c, ".y : ((mcm", ik, "_", c,
+                " == 2) ? mk", ik, "_", c, ".z : mk", ik, "_", c, ".w)));\n",
+                "    if (args.is_bool_mask) {\n", "      if (mv", ik, "_", c,
+                " < 0.5f) s_frag", ik, (c == 0 ? ".x" : ".y"),
+                " = -10000.0f;\n", "    } else {\n", "      s_frag", ik,
+                (c == 0 ? ".x" : ".y"), " += mv", ik, "_", c, " * inv_ln2;\n",
+                "    }\n");
           }
         }
         if (is_causal) {
@@ -2277,14 +2328,385 @@ MAIN_FUNCTION($0) {
 )");
 
   ResolveWaveSimd(gpu_info, &op_code);
-  custom_op.code_ = std::move(op_code);
-  // 2 * B * N_q * T * S * H FLOPs each for QK^T and PV, plus ~4 FLOPs per
-  // score for online softmax (upper-bounded by cache_size).
-  const ::ml_drift::BHWC q_shape = q_desc.GetBHWCShape();
-  const int cache_size = k_desc.GetBHWCShape().w;
-  custom_op.flops_ = static_cast<uint64_t>(q_shape.b) * q_shape.h * q_shape.w *
-                     cache_size * (4ULL * q_shape.c + 4);
-  return std::make_unique<FusedFlashAttentionPrefillOp>(std::move(custom_op));
+  s.op->code_ = std::move(op_code);
+  return std::move(s.op);
+}
+
+// Apple10+ Metal 4.0 MPP (`mpp::tensor_ops::matmul2d`, `execution_simdgroup`)
+// Flash-Attention prefill kernel for head_dim 64 and 128.
+//
+// Each 128-thread work group (4 SIMD groups) owns BQ=64 query rows (16 rows per
+// SIMD group, shared across GQA sibling heads) and steps through BK=32 keys:
+// - Q stays in register cooperative tensors (zero Q smem).
+// - K and V use separate coalesced half4 threadgroup tiles (8/16 KB) with 2
+//   barriers per 32 keys (4x fewer barriers than the 8x8 simdgroup_matrix op).
+// - Online softmax packs directly into the 16x32 FP16 P cooperative tensor.
+constexpr int kMppPrefillTotalRows = 64;
+constexpr int kMppPrefillKeyBlock = 32;
+
+// Emits one BK=32 key-block iteration of the Metal 4 MPP Flash-Attention
+// prefill kernel: coalesced K/V threadgroup loads, MPP Q*K^T, optional
+// softcap/mask/bounds handling (when `!is_interior`), online softmax, and
+// MPP P*V accumulation.
+void AppendFlashPrefillMppKeyBlock(const FlashPrefillSetup& s, bool is_causal,
+                                   bool is_interior, std::string* op_code) {
+  const int head_dim = s.slices * 4;
+  ABSL_CHECK(head_dim == 64 || head_dim == 128);
+  const int num_d_blocks = head_dim / 32;  // 2 for head_dim=64, 4 for 128.
+  const int k_load_iters = s.slices / 4;   // 4 for head_dim=64, 8 for 128.
+  const int v_groups = (s.slices == 16) ? 4 : 8;
+  const int v_key_step = kMppPrefillKeyBlock / v_groups;
+  const char* v_k_off = (s.slices == 16) ? "v_blk2 * 4 + v_k_sub" : "v_k_sub";
+
+  // 1. Coalesced K load into K_smem[32][head_dim] (half4 per thread).
+  if (!is_interior) {
+    absl::StrAppend(
+        op_code, "    bool k_in_bounds = (key_base + k_s < active_tokens);\n");
+  }
+  absl::StrAppend(op_code, "    #pragma unroll\n    for (int r = 0; r < ",
+                  k_load_iters, "; ++r) {\n      int c_sl = r * 4 + k_cg;\n");
+  if (is_interior) {
+    absl::StrAppend(op_code, "      K_smem_x4[k_s * ", s.slices,
+                    " + c_sl] = ucl::Convert<half4>(args.k.Read("
+                    "k_head_base + c_sl * ",
+                    s.k_stride_slice, " + key_base + k_s));\n    }\n");
+  } else {
+    absl::StrAppend(op_code,
+                    "      half4 kv = k_in_bounds ? ucl::Convert<half4>("
+                    "args.k.Read(k_head_base + c_sl * ",
+                    s.k_stride_slice, " + key_base + k_s)) : half4(0.0h);\n"
+                    "      K_smem_x4[k_s * ",
+                    s.slices, " + c_sl] = kv;\n    }\n");
+  }
+
+  // 2. Coalesced V load into V_smem[32][head_dim] (100% active threads).
+  absl::StrAppend(op_code,
+                  "    {\n      int v_idx = v_head_base + (key_base / 4) * ",
+                  head_dim, " + tid;\n      #pragma unroll\n"
+                  "      for (int g = 0; g < ",
+                  v_groups, "; ++g) {\n        int lk = g * ", v_key_step,
+                  " + ", v_k_off, ";\n");
+  if (is_interior) {
+    absl::StrAppend(op_code,
+                    "        half4 vv = ucl::Convert<half4>("
+                    "args.v.Read(v_idx + g * 128));\n");
+  } else {
+    absl::StrAppend(op_code,
+                    "        half4 vv = (key_base + lk < active_tokens) ? "
+                    "ucl::Convert<half4>(args.v.Read(v_idx + g * 128))"
+                    " : half4(0.0h);\n");
+  }
+  absl::StrAppend(op_code, "        V_smem_x4[lk * ", s.slices,
+                  " + v_c_slice] = vv;\n      }\n    }\n");
+
+  // Barrier 1 + 3. Hardware NAX MPP Q * K^T (16x32 per SIMD group).
+  absl::StrAppend(op_code,
+                  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                  "    #pragma clang loop unroll(full)\n"
+                  "    for (uint16_t i = 0; i < 16; ++i) s_acc[i] = 0.0f;\n");
+  for (int d = 0; d < num_d_blocks; ++d) {
+    absl::StrAppend(op_code,
+                    "    {\n      auto k_tile = tensor(K_smem, dextents<int, "
+                    "2>(",
+                    head_dim, ", 32)).slice(", d * 32, ", 0);\n      op_qk.run("
+                    "q_reg",
+                    d, ", k_tile, s_acc);\n    }\n");
+  }
+
+  // 4. Optional softcap, mask, and active/causal bounds.
+  if (s.has_softcap) {
+    absl::StrAppend(
+        op_code,
+        "    #pragma clang loop unroll(full)\n"
+        "    for (uint16_t i = 0; i < 16; ++i) {\n"
+        "      s_acc[i] = (float)args.softcap * tanh((s_acc[i] / inv_ln2) / "
+        "(float)args.softcap) * inv_ln2;\n    }\n");
+  }
+  if (!is_interior) {
+    constexpr absl::string_view kComps[4] = {"x", "y", "z", "w"};
+    for (int nt = 0; nt < 2; ++nt) {
+      absl::StrAppend(op_code, "    {\n      int col_base = key_base + ",
+                      nt * 16, " + slice_sub_id * 4;\n");
+      for (int sub = 0; sub < 2; ++sub) {
+        const int base = nt * 8 + sub * 4;
+        const char* row_valid = sub == 0 ? "row0_valid" : "row1_valid";
+        const char* x_row = sub == 0 ? "X_row0" : "X_row1";
+        const char* p_row = sub == 0 ? "P_row0" : "P_row1";
+        if (s.has_mask) {
+          const char* mask_row = (s.mask_width == 1) ? "0" : x_row;
+          absl::StrAppend(
+              op_code, "      {\n        float4 mv = (", row_valid,
+              " && col_base < active_tokens) ? ucl::Convert<float4>("
+              "args.mask.Read(",
+              mask_row,
+              ", 0, col_base >> 2)) : float4(0.0f);\n"
+              "        if (args.is_bool_mask) {\n");
+          for (int c = 0; c < 4; ++c) {
+            absl::StrAppend(op_code, "          if (mv.", kComps[c],
+                            " < 0.5f) s_acc[", base + c, "] = -1.0e20f;\n");
+          }
+          absl::StrAppend(op_code, "        } else {\n");
+          for (int c = 0; c < 4; ++c) {
+            absl::StrAppend(op_code, "          s_acc[", base + c,
+                            "] += mv.", kComps[c], " * inv_ln2;\n");
+          }
+          absl::StrAppend(op_code, "        }\n      }\n");
+        }
+        for (int c = 0; c < 4; ++c) {
+          if (is_causal) {
+            absl::StrAppend(op_code, "      if (col_base + ", c,
+                            " >= active_tokens || col_base + ", c, " > ", p_row,
+                            ") s_acc[", base + c, "] = -1.0e20f;\n");
+          } else {
+            absl::StrAppend(op_code, "      if (col_base + ", c,
+                            " >= active_tokens) s_acc[", base + c,
+                            "] = -1.0e20f;\n");
+          }
+        }
+      }
+      absl::StrAppend(op_code, "    }\n");
+    }
+  }
+
+  // 5. Online softmax -> p_reg, rescale o_acc, and accumulate P * V via MPP.
+  absl::StrAppend(op_code, R"(
+    half4 p0_0, p0_1, p1_0, p1_1;
+    float alp0 = SoftmaxRow(
+        m_prev0, l_prev0, float4(s_acc[0], s_acc[1], s_acc[2], s_acc[3]),
+        float4(s_acc[8], s_acc[9], s_acc[10], s_acc[11]), p0_0, p0_1);
+    float alp1 = SoftmaxRow(
+        m_prev1, l_prev1, float4(s_acc[4], s_acc[5], s_acc[6], s_acc[7]),
+        float4(s_acc[12], s_acc[13], s_acc[14], s_acc[15]), p1_0, p1_1);
+    RegsToMatrix(p_reg, 0, p0_0, p1_0);
+    RegsToMatrix(p_reg, 8, p0_1, p1_1);
+)");
+  for (int d = 0; d < num_d_blocks; ++d) {
+    absl::StrAppend(
+        op_code, "    ScaleAcc(o_acc", d,
+        ", alp0, alp1);\n"
+        "    {\n      auto v_tile = tensor(V_smem, dextents<int, 2>(",
+        head_dim, ", 32)).slice(", d * 32,
+        ", 0);\n      op_pv.run(p_reg, v_tile, o_acc", d, ");\n    }\n");
+  }
+
+  // Barrier 2: protect K_smem/V_smem before next key block overwrites them.
+  absl::StrAppend(op_code,
+                  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+}
+
+std::unique_ptr<::ml_drift::GPUOperation> CreateFusedFlashAttentionPrefillMpp(
+    const ::ml_drift::GpuInfo& gpu_info,
+    const ::ml_drift::TensorDescriptor& q_desc,
+    const ::ml_drift::TensorDescriptor& k_desc,
+    const ::ml_drift::TensorDescriptor& v_desc,
+    const ::ml_drift::TensorDescriptor* mask_desc,
+    const ::ml_drift::TensorDescriptor* param_desc,
+    const ::ml_drift::TensorDescriptor& dst_desc,
+    const SdpaTransposedAttributes& attr) {
+  FlashPrefillSetup s =
+      InitFlashPrefillOp(q_desc, k_desc, v_desc, mask_desc, param_desc,
+                         dst_desc, attr, kMppPrefillTotalRows);
+  const int head_dim = dst_desc.GetBHWCShape().c;
+  const int num_d_blocks = head_dim / 32;  // 2 for head_dim=64, 4 for 128.
+  const bool is_causal = attr.is_causal;
+
+  std::string op_code;
+  absl::StrAppend(&op_code, R"(
+#pragma OPENCL EXTENSION ucl_wave_simd: enable
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+template <typename T, typename Vec4>
+inline void RegsToMatrix(thread T& mat, int off, Vec4 p0, Vec4 p1) {
+  mat[off + 0] = p0.x; mat[off + 1] = p0.y;
+  mat[off + 2] = p0.z; mat[off + 3] = p0.w;
+  mat[off + 4] = p1.x; mat[off + 5] = p1.y;
+  mat[off + 6] = p1.z; mat[off + 7] = p1.w;
+}
+
+inline float SoftmaxRow(thread float& m_prev, thread float& l_prev,
+                        float4 v0, float4 v1,
+                        thread half4& p0, thread half4& p1) {
+  float4 mx = max(v0, v1);
+  float rmax = max(max(mx.x, mx.y), max(mx.z, mx.w));
+  rmax = max(rmax, ucl::WaveShuffleXor(rmax, 1u));
+  rmax = max(rmax, ucl::WaveShuffleXor(rmax, 8u));
+  float m_new = max(m_prev, rmax);
+  float alp = exp2(m_prev - m_new);
+  float4 e0 = exp2(v0 - m_new);
+  float4 e1 = exp2(v1 - m_new);
+  float4 es = e0 + e1;
+  float rsum = (es.x + es.y) + (es.z + es.w);
+  rsum += ucl::WaveShuffleXor(rsum, 1u);
+  rsum += ucl::WaveShuffleXor(rsum, 8u);
+  l_prev = fma(l_prev, alp, rsum);
+  m_prev = m_new;
+  p0 = half4(e0);
+  p1 = half4(e1);
+  return alp;
+}
+
+template <typename T>
+inline void ScaleAcc(thread T& acc, float alp0, float alp1) {
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < 4; ++i) {
+    acc[i] *= alp0;
+    acc[i + 8] *= alp0;
+    acc[i + 4] *= alp1;
+    acc[i + 12] *= alp1;
+  }
+}
+)");
+  AppendFlashPrefillPrologue(s, is_causal, /*rows_per_warp=*/16, &op_code);
+
+  // Apple Metal 4 MPP execution_simdgroup cooperative tensor lane mapping:
+  // fm in [0..7] is row mod 8; slice_sub_id in [0..3] selects 4 contiguous
+  // columns per 16-col tile. Lanes sharing the same row are XOR 1 and XOR 8.
+  absl::StrAppend(&op_code, R"(  const float inv_ln2 = 1.4426950408889634f;
+  const short quad_id = lane_id >> 2;
+  const short fm = ((quad_id & 4) | ((lane_id >> 1) & 3));
+  const short slice_sub_id = ((quad_id & 2) | (lane_id & 1));
+
+  const int X_row0 = X_warp + fm;
+  const int X_row1 = X_warp + 8 + fm;
+  const int P_row0 = X_row0 + q_start;
+  const int P_row1 = X_row1 + q_start;
+  const bool row0_valid = (X_row0 < valid_w && Y_warp < dst_h);
+  const bool row1_valid = (X_row1 < valid_w && Y_warp < dst_h);
+
+  threadgroup half K_smem[)",
+                  kMppPrefillKeyBlock * head_dim, R"(];
+  threadgroup half4* K_smem_x4 = reinterpret_cast<threadgroup half4*>(K_smem);
+  threadgroup half V_smem[)",
+                  kMppPrefillKeyBlock * head_dim, R"(];
+  threadgroup half4* V_smem_x4 = reinterpret_cast<threadgroup half4*>(V_smem);
+
+  constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroup> op_qk;
+  constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, false, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroup> op_pv;
+)");
+  absl::StrAppend(
+      &op_code, "  auto k_tile_probe = tensor(K_smem, dextents<int, 2>(",
+      head_dim, ", 32)).slice(0, 0);\n",
+      "  auto v_tile_probe = tensor(V_smem, dextents<int, 2>(", head_dim,
+      ", 32)).slice(0, 0);\n");
+
+  // Load scaled Q directly into register cooperative tensors (zero Q smem).
+  for (int d = 0; d < num_d_blocks; ++d) {
+    absl::StrAppend(&op_code, "  auto q_reg", d,
+                    " = op_qk.get_left_input_cooperative_tensor"
+                    "<half, half, float>();\n");
+    for (int h = 0; h < 2; ++h) {
+      absl::StrAppend(
+          &op_code, "  {\n    int s = ", d * 8 + h * 4, " + slice_sub_id;\n",
+          "    half4 q0 = row0_valid ? ucl::Convert<half4>("
+          "ucl::Convert<float4>(args.q.Read(X_row0, Y_warp, s)) * inv_ln2)"
+          " : half4(0.0h);\n"
+          "    half4 q1 = row1_valid ? ucl::Convert<half4>("
+          "ucl::Convert<float4>(args.q.Read(X_row1, Y_warp, s)) * inv_ln2)"
+          " : half4(0.0h);\n"
+          "    RegsToMatrix(q_reg", d, ", ", h * 8, ", q0, q1);\n  }\n");
+    }
+  }
+
+  absl::StrAppend(&op_code, R"(
+  auto p_reg = op_pv.get_left_input_cooperative_tensor<half, half, float>();
+  auto s_acc = op_qk.get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(q_reg0)>, decltype(k_tile_probe),
+      float>();
+)");
+  for (int d = 0; d < num_d_blocks; ++d) {
+    absl::StrAppend(&op_code, "  auto o_acc", d,
+                    " = op_pv.get_destination_cooperative_tensor<\n"
+                    "      metal::remove_addrspace_t<decltype(p_reg)>, "
+                    "decltype(v_tile_probe), float>();\n"
+                    "  #pragma clang loop unroll(full)\n"
+                    "  for (uint16_t i = 0; i < 16; ++i) o_acc",
+                    d, "[i] = 0.0f;\n");
+  }
+
+  absl::StrAppend(&op_code, "\n  float m_prev0 = -1.0e10f, l_prev0 = 0.0f;\n"
+                            "  float m_prev1 = -1.0e10f, l_prev1 = 0.0f;\n"
+                            "  int kv_head = ",
+                  (s.gqa_ratio > 1 ? absl::StrCat("Y0 / ", s.gqa_ratio) : "Y0"),
+                  ";\n  int k_head_base = kv_head * ", s.k_stride_head,
+                  ";\n  int v_head_base = kv_head * ", s.v_stride_head,
+                  ";\n  int k_s = tid & 31;\n  int k_cg = tid >> 5;\n");
+  if (s.slices == 16) {
+    absl::StrAppend(&op_code,
+                    "  int v_blk2 = tid >> 6;\n  int v_rem = tid & 63;\n"
+                    "  int v_c_slice = v_rem >> 2;\n"
+                    "  int v_k_sub = v_rem & 3;\n\n");
+  } else {
+    absl::StrAppend(
+        &op_code, "  int v_k_sub = tid & 3;\n  int v_c_slice = tid >> 2;\n\n");
+  }
+
+  // Main key loop: fast interior loop (when no external mask) + boundary tail.
+  absl::StrAppend(&op_code, "  int key_base = 0;\n");
+  if (!s.has_mask) {
+    if (is_causal) {
+      absl::StrAppend(&op_code,
+                      "  int interior_end = min(X0 + q_start + 1, max_tokens)"
+                      " - ",
+                      kMppPrefillKeyBlock, ";\n");
+    } else {
+      absl::StrAppend(&op_code, "  int interior_end = max_tokens - ",
+                      kMppPrefillKeyBlock, ";\n");
+    }
+    absl::StrAppend(&op_code,
+                    "  for (; key_base <= interior_end; key_base += ",
+                    kMppPrefillKeyBlock, ") {\n");
+    AppendFlashPrefillMppKeyBlock(s, is_causal, /*is_interior=*/true, &op_code);
+    absl::StrAppend(&op_code, "  }\n");
+  }
+  absl::StrAppend(&op_code, "  for (; key_base < max_tokens; key_base += ",
+                  kMppPrefillKeyBlock, ") {\n");
+  AppendFlashPrefillMppKeyBlock(s, is_causal, /*is_interior=*/false, &op_code);
+  absl::StrAppend(&op_code, "  }\n\n");
+
+  // Epilogue: normalize and write float4 slices directly from registers.
+  absl::StrAppend(&op_code, R"(  const float inv_l0 = 1.0f / (l_prev0 + 1e-10f);
+  const float inv_l1 = 1.0f / (l_prev1 + 1e-10f);
+  if (Y_warp < dst_h) {
+)");
+  for (int sub = 0; sub < 2; ++sub) {
+    const char* x_row = sub == 0 ? "X_row0" : "X_row1";
+    const char* inv_l = sub == 0 ? "inv_l0" : "inv_l1";
+    absl::StrAppend(&op_code, "    if (", x_row, " < valid_w) {\n");
+    for (int d = 0; d < num_d_blocks; ++d) {
+      for (int nt = 0; nt < 2; ++nt) {
+        const int b = nt * 8 + sub * 4;
+        absl::StrAppend(
+            &op_code, "      {\n        float4 ov = float4(o_acc", d, "[",
+            b + 0, "], o_acc", d, "[", b + 1, "], o_acc", d, "[", b + 2,
+            "], o_acc", d, "[", b + 3, "]) * ", inv_l, ";\n"
+            "        args.dst::type res = ucl::Convert<args.dst::type>(ov);\n"
+            "        args.dst.Write(res, ",
+            x_row, ", Y_warp, ", d * 8 + nt * 4,
+            " + slice_sub_id);\n      }\n");
+      }
+    }
+    absl::StrAppend(&op_code, "    } else if (", x_row,
+                    " < dst_w) {\n      args.dst::type zero_value = "
+                    "ucl::Convert<args.dst::type>(float4(0.0f));\n");
+    for (int d = 0; d < num_d_blocks; ++d) {
+      for (int nt = 0; nt < 2; ++nt) {
+        absl::StrAppend(&op_code, "      args.dst.Write(zero_value, ", x_row,
+                        ", Y_warp, ", d * 8 + nt * 4, " + slice_sub_id);\n");
+      }
+    }
+    absl::StrAppend(&op_code, "    }\n");
+  }
+  absl::StrAppend(&op_code, "  }\n}\n");
+
+  ResolveWaveSimd(gpu_info, &op_code);
+  s.op->code_ = std::move(op_code);
+  return std::move(s.op);
 }
 
 // Applies a BOOL attention mask to `logits`: `dst = mask ? logits : -10000`.
@@ -2787,6 +3209,7 @@ absl::Status BuildSdpaTransposedGpuGraph(
   const bool is_supported_flash_prefill =
       attr.is_prefill && attr.from_cache_update && !quant_kv &&
       IsSupportedFlashPrefillShape(q_shape, k_cache_shape) &&
+      IsSupportedFlashMask(q_shape, k_cache_shape, mask_desc) &&
       k.tensor_desc.GetStorageType() ==
           ::ml_drift::TensorStorageType::kBuffer &&
       v.tensor_desc.GetStorageType() ==
@@ -2797,15 +3220,23 @@ absl::Status BuildSdpaTransposedGpuGraph(
   if (is_supported_flash_prefill) {
     auto dst =
         model_builder->AddTensor(q_shape, q.tensor_desc.GetDataType());
-    auto op = CreateFusedFlashAttentionPrefill(
-        model_builder->gpu_info(), q.tensor_desc, k.tensor_desc, v.tensor_desc,
-        mask_desc, param_desc, dst.tensor_desc, attr);
+    const bool use_mpp =
+        SupportsMetal4MppFlashPrefill(model_builder->gpu_info(), q_shape);
+    auto op = use_mpp ? CreateFusedFlashAttentionPrefillMpp(
+                            model_builder->gpu_info(), q.tensor_desc,
+                            k.tensor_desc, v.tensor_desc, mask_desc, param_desc,
+                            dst.tensor_desc, attr)
+                      : CreateFusedFlashAttentionPrefill(
+                            model_builder->gpu_info(), q.tensor_desc,
+                            k.tensor_desc, v.tensor_desc, mask_desc, param_desc,
+                            dst.tensor_desc, attr);
     std::vector<::ml_drift::GpuModelBuilder::TensorHandle> src_tensors = {q, k,
                                                                           v};
     if (mask_desc) src_tensors.push_back(mask);
     if (param_desc) src_tensors.push_back(param_tensor);
-    model_builder->AddGpuOperation(src_tensors, {dst}, std::move(op),
-                                   "flash_prefill_sdpa");
+    model_builder->AddGpuOperation(
+        src_tensors, {dst}, std::move(op),
+        use_mpp ? "flash_prefill_sdpa_mpp" : "flash_prefill_sdpa");
     return UpdateOutputTensorWithCast(dst, output_id, output_dtype,
                                       model_builder);
   }

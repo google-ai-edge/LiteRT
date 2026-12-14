@@ -132,4 +132,86 @@ TEST(QsaAttentionParamsTest, TakesACacheOfUpToTwoToTheTwentyKeys) {
   EXPECT_FALSE(LiteRtNvidiaQsaAttentionSupports(&p));
 }
 
+// With int8_tiled enabled, multi-row steps over INT8 caches holding values as
+// rows take the tiled plan's workspace (matching FP16 tiled for prefill chunks
+// where the multi-row plan dominates one-row); single-row decode, column-major
+// caches, and int8_tiled == 0 keep the CUDA-core FP32 plan's workspace.
+TEST(QsaAttentionParamsTest, Int8TiledUsesTiledWorkspaceForMultiRowRowsOnly) {
+  LiteRtNvidiaQsaAttentionParams p = Int8Params();
+  p.q_heads = 16;
+  p.kv_heads = 2;
+  p.head_dim = 256;
+  p.cache_len = 262144;
+  p.block_topk = 512;
+
+  // Single-row decode keeps the CUDA-core workspace even with int8_tiled set.
+  p.rows = 1;
+  p.value_columns = 0;
+  p.int8_tiled = 0;
+  const size_t decode_legacy = LiteRtNvidiaQsaAttentionWorkspaceBytes(&p);
+  for (int32_t mode : {1, 2}) {
+    p.int8_tiled = mode;
+    EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), decode_legacy)
+        << "decode mode=" << mode;
+  }
+
+  // Column-major INT8 caches never tile.
+  p.rows = 1024;
+  p.value_columns = 1;
+  p.int8_tiled = 0;
+  const size_t generic_1024 = LiteRtNvidiaQsaAttentionWorkspaceBytes(&p);
+  for (int32_t mode : {1, 2}) {
+    p.int8_tiled = mode;
+    EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), generic_1024)
+        << "columns mode=" << mode;
+  }
+
+  // Row-major multi-row INT8 caches with int8_tiled = 1 or 2 share the exact
+  // same tiled plan workspace.
+  p.value_columns = 0;
+  p.int8_tiled = 1;
+  const size_t int8_tiled_1024 = LiteRtNvidiaQsaAttentionWorkspaceBytes(&p);
+  EXPECT_GT(int8_tiled_1024, generic_1024);
+  p.int8_tiled = 2;
+  EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), int8_tiled_1024);
+  LiteRtNvidiaQsaAttentionParams fp16 = p;
+  fp16.cache_type = kLiteRtNvidiaQsaFloat16;
+  fp16.k_scale = 0.0f;
+  fp16.v_scale = 0.0f;
+  fp16.int8_tiled = 0;
+  EXPECT_EQ(int8_tiled_1024, LiteRtNvidiaQsaAttentionWorkspaceBytes(&fp16));
+}
+
+TEST(QsaAttentionParamsTest,
+     OutTypeAndQueryRoundTypeValidationAndWorkspaceInvariance) {
+  const LiteRtNvidiaQsaAttentionParams base = Int8Params();
+  const size_t base_ws = LiteRtNvidiaQsaAttentionWorkspaceBytes(&base);
+  ASSERT_GT(base_ws, 0u);
+  for (int32_t out_type :
+       {kLiteRtNvidiaQsaTypeDefault, kLiteRtNvidiaQsaTypeFloat32,
+        kLiteRtNvidiaQsaTypeFloat16, kLiteRtNvidiaQsaTypeBFloat16}) {
+    for (int32_t q_round_type :
+         {kLiteRtNvidiaQsaTypeDefault, kLiteRtNvidiaQsaTypeFloat32,
+          kLiteRtNvidiaQsaTypeFloat16, kLiteRtNvidiaQsaTypeBFloat16}) {
+      LiteRtNvidiaQsaAttentionParams p = base;
+      p.out_type = out_type;
+      p.q_round_type = q_round_type;
+      EXPECT_TRUE(LiteRtNvidiaQsaAttentionSupports(&p))
+          << "out_type=" << out_type << " q_round_type=" << q_round_type;
+      EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), base_ws);
+    }
+  }
+  for (int32_t bad : {-1, 4, 99}) {
+    LiteRtNvidiaQsaAttentionParams p = base;
+    p.out_type = bad;
+    EXPECT_FALSE(LiteRtNvidiaQsaAttentionSupports(&p)) << "out_type=" << bad;
+    EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), 0u);
+    p = base;
+    p.q_round_type = bad;
+    EXPECT_FALSE(LiteRtNvidiaQsaAttentionSupports(&p))
+        << "q_round_type=" << bad;
+    EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), 0u);
+  }
+}
+
 }  // namespace

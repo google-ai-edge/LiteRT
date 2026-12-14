@@ -339,4 +339,48 @@ TEST(GatedDeltaReferenceTest, ShortConvOfItsOldestTapDelays) {
   }
 }
 
+TEST(GatedDeltaReferenceTest, ShortConvResidualScaleAndLagIndexedDynamicTaps) {
+  constexpr int kChannels = 8;
+  constexpr int kNumHeads = 2;
+  constexpr int kTokens = 4;
+  constexpr int kTaps = 4;
+  constexpr int kHistory = kTaps - 1;
+  constexpr float kScale = 0.3333333f;
+
+  const auto x =
+      Fill(static_cast<size_t>(kTokens) * kChannels, 71, -2.0f, 2.0f);
+  const auto state =
+      Fill(static_cast<size_t>(kHistory) * kChannels, 72, -2.0f, 2.0f);
+  const std::vector<float> zero_weight(static_cast<size_t>(kTaps) * kChannels,
+                                       0.0f);
+  std::vector<float> window = state;
+  window.insert(window.end(), x.begin(), x.end());
+
+  // Non-symmetric dyn_weight [1, T, H, taps]:
+  //   head 0: lag 0 (current token) = 1.0, others = 0 -> acc = x[t]
+  //   head 1: lag taps - 1 (oldest) = 1.0, others = 0 -> acc = window[t]
+  std::vector<float> dyn_weight(
+      static_cast<size_t>(kTokens) * kNumHeads * kTaps, 0.0f);
+  for (int t = 0; t < kTokens; ++t) {
+    dyn_weight[(t * kNumHeads + 0) * kTaps + 0] = 1.0f;
+    dyn_weight[(t * kNumHeads + 1) * kTaps + (kTaps - 1)] = 1.0f;
+  }
+  const LiteRtNvidiaShortConvParams p = {
+      kChannels,           kTokens, kTaps,    /*silu=*/0,
+      /*channels_last=*/1, kScale,  kNumHeads};
+  std::vector<float> y, new_state;
+  ref::ShortConv(p, x, state, zero_weight, /*valid_len=*/2, y, new_state,
+                 &dyn_weight);
+  for (int t = 0; t < kTokens; ++t) {
+    for (int c = 0; c < kChannels; ++c) {
+      const float cur = x[t * kChannels + c];
+      const float conv = (c < kChannels / 2) ? cur : window[t * kChannels + c];
+      const float expected = (conv + cur) * kScale;
+      EXPECT_NEAR(y[t * kChannels + c], expected, 1e-6f)
+          << "t=" << t << " c=" << c;
+    }
+  }
+  EXPECT_EQ(new_state, Rows(window, kChannels, 2, kHistory));
+}
+
 }  // namespace

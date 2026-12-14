@@ -21,6 +21,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/cc/litert_layout.h"
@@ -32,6 +33,7 @@ namespace litert::internal {
 namespace {
 
 using ::testing::ElementsAreArray;
+using ::testing::IsEmpty;
 
 TEST(LiteRtToFlatbufferTest, MapNoQuantization) {
   Quantization q;
@@ -96,6 +98,73 @@ TEST(LiteRtToFlatbufferTest, MapBlockWiseQuantization) {
   EXPECT_EQ(details->scales, 10);
   EXPECT_EQ(details->zero_points, 11);
   EXPECT_EQ(details->block_size, kBlockSize);
+  EXPECT_THAT(details->block_shape, IsEmpty());
+}
+
+TEST(LiteRtToFlatbufferTest, MapBlockWiseQuantizationWithLastDimBlockShape) {
+  static constexpr int32_t kBlockShape[] = {1, 32};
+  LiteRtTensorT scales_tensor;
+
+  Quantization q =
+      MakeBlockWiseQuantization(&scales_tensor, nullptr, /*block_size=*/32);
+
+  absl::flat_hash_map<LiteRtTensor, int32_t> tensor_map;
+  tensor_map[&scales_tensor] = 10;
+
+  auto tfl_q = MapQuantization(q, tensor_map, kBlockShape);
+  ASSERT_TRUE(tfl_q);
+
+  auto* details = tfl_q->get()->details.AsBlockwiseQuantization();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->scales, 10);
+  EXPECT_EQ(details->zero_points, -1);
+  EXPECT_EQ(details->block_size, 32);
+  EXPECT_THAT(details->block_shape, ElementsAreArray(kBlockShape));
+}
+
+TEST(LiteRtToFlatbufferTest, MapBlockWiseQuantizationWithMultiAxisBlockShape) {
+  // Blocks span two rows, which a block size cannot express.
+  static constexpr int32_t kBlockShape[] = {2, 16};
+  LiteRtTensorT scales_tensor;
+
+  Quantization q =
+      MakeBlockWiseQuantization(&scales_tensor, nullptr, /*block_size=*/0);
+
+  absl::flat_hash_map<LiteRtTensor, int32_t> tensor_map;
+  tensor_map[&scales_tensor] = 10;
+
+  auto tfl_q = MapQuantization(q, tensor_map, kBlockShape);
+  ASSERT_TRUE(tfl_q);
+
+  auto* details = tfl_q->get()->details.AsBlockwiseQuantization();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->block_size, 0);
+  EXPECT_THAT(details->block_shape, ElementsAreArray(kBlockShape));
+}
+
+TEST(LiteRtToFlatbufferTest, MapBlockWiseQuantizationDropsStaleBlockShape) {
+  static constexpr int32_t kLastDimBlockShape[] = {1, 32};
+  static constexpr int32_t kMultiAxisBlockShape[] = {2, 16};
+  LiteRtTensorT scales_tensor;
+
+  absl::flat_hash_map<LiteRtTensor, int32_t> tensor_map;
+  tensor_map[&scales_tensor] = 10;
+
+  // The block size is no longer the one either block shape stands for.
+  Quantization q =
+      MakeBlockWiseQuantization(&scales_tensor, nullptr, /*block_size=*/64);
+
+  for (absl::Span<const int32_t> block_shape :
+       {absl::MakeConstSpan(kLastDimBlockShape),
+        absl::MakeConstSpan(kMultiAxisBlockShape)}) {
+    auto tfl_q = MapQuantization(q, tensor_map, block_shape);
+    ASSERT_TRUE(tfl_q);
+
+    auto* details = tfl_q->get()->details.AsBlockwiseQuantization();
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->block_size, 64);
+    EXPECT_THAT(details->block_shape, IsEmpty());
+  }
 }
 
 TEST(LiteRtToFlatbufferTest, MapDynamicTensorType) {

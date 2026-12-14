@@ -39,6 +39,7 @@ _SDK_MODULES = (
     "ai_edge_litert_sdk_intel",
     "ai_edge_litert_sdk_mediatek",
     "ai_edge_litert_sdk_google_tensor",
+    "ai_edge_litert_sdk_apple_coreai",
 )
 
 

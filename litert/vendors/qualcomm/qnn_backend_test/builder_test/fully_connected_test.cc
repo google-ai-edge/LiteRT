@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "QnnTypes.h"  // from @qairt
@@ -238,6 +239,80 @@ TEST_P(QnnModelTest, FullyConnectedQuantizedNormalPath) {
                         quant.GetZeroPoint(), dequant_output);
   EXPECT_THAT(dequant_output,
               ElementsAre(FloatNear(0.02f, 1e-3f), FloatNear(-0.02f, 1e-3f)));
+#endif
+}
+
+TEST_P(QnnModelTest,
+       FullyConnectedFp32CastsAroundFp16FullyConnectedInt4PerChannel) {
+  // Packed 4-bit nibbles (low nibble first): {0x01, 0x10} -> {1, 0, 0, 1}.
+  static constexpr std::array<std::int8_t, 2> kWeightData{0x01, 0x10};
+  static constexpr std::array<float, 2> kBiasData{0.5f, -0.5f};
+  static constexpr bool kKeepNumDims = true;
+  static constexpr bool kUseInt64BiasAsInt32 = false;
+  static constexpr ::qnn::SdkVersion kSdkVersion{2, 47, 0};
+  const std::vector<std::uint32_t> kInOutDims{1, 1, 2};
+  const std::vector<std::uint32_t> kFilterDims{2, 2};
+  const std::vector<std::uint32_t> kBiasDims{2};
+  const std::vector<std::uint32_t> kFullyConnectedOutputDims{1, 2};
+
+  const std::vector<float> kScales{1.0f, 1.0f};
+  const std::vector<std::int32_t> kZeroPoints{0, 0};
+  ::qnn::QuantizeParamsWrapperVariant weight_quant_param{
+      std::in_place_type<::qnn::BwAxisScaleOffsetQuantizeParamsWrapper>,
+      /*bitwidth=*/4, /*axis=*/0, kScales, kZeroPoints};
+
+  auto& input = tensor_pool_.CreateInputTensorWithName(
+      "in_0", QNN_DATATYPE_FLOAT_32, {}, kInOutDims);
+  auto& weight = tensor_pool_.CreateStaticTensor(
+      QNN_DATATYPE_SFIXED_POINT_8, weight_quant_param, kFilterDims,
+      kWeightData.size() * sizeof(decltype(kWeightData)::value_type),
+      kWeightData.data());
+  auto& bias = tensor_pool_.CreateStaticTensor(
+      QNN_DATATYPE_FLOAT_32, {}, kBiasDims,
+      kBiasData.size() * sizeof(decltype(kBiasData)::value_type),
+      kBiasData.data());
+  auto& output = tensor_pool_.CreateOutputTensorWithName(
+      "out_0", QNN_DATATYPE_FLOAT_32, {}, kInOutDims);
+
+  auto ops = ::qnn::BuildFullyConnectedOp(tensor_pool_, {input, weight, bias},
+                                          {output}, kKeepNumDims,
+                                          kUseInt64BiasAsInt32, kSdkVersion);
+
+  ASSERT_EQ(ops.size(), 5u);
+  ASSERT_TRUE(ops[2].IsOpCode(::qnn::QnnOpCode::kFullyConnected));
+  EXPECT_TRUE(ops[2].GetInputTensor(0).IsF16());
+  EXPECT_TRUE(ops[2].GetInputTensor(1).IsQuantI8());
+  EXPECT_TRUE(
+      std::holds_alternative<::qnn::BwAxisScaleOffsetQuantizeParamsWrapper>(
+          ops[2].GetInputTensor(1).GetQuantParams()));
+  EXPECT_TRUE(ops[2].GetOutputTensor(0).IsF16());
+  EXPECT_EQ(ops[2].GetOutputTensor(0).GetDimensions(),
+            kFullyConnectedOutputDims);
+
+  qnn_model_.MoveOpsToGraph(std::move(ops));
+  if (!is_fp16_supported_) {
+    GTEST_SKIP() << "The rest of this test applies only to HTP targets with "
+                    "FP16 support.";
+  }
+  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  ASSERT_TRUE(qnn_model_.Finalize());
+
+#if !defined(__ANDROID__)
+  GTEST_SKIP() << "The rest of this test is specific to Android devices with a "
+                  "Qualcomm HTP";
+#else
+  auto input_idx = qnn_model_.AddInputTensor(input);
+  auto output_idx = qnn_model_.AddOutputTensor(output);
+
+  qnn_model_.SetInputData<float>(input_idx, {1, 2});
+
+  ASSERT_TRUE(qnn_model_.Execute());
+
+  auto output_data = qnn_model_.GetOutputData<float>(output_idx);
+  ASSERT_TRUE(output_data);
+  ASSERT_EQ(output_data->size(), 2);
+  EXPECT_THAT(output_data.value(),
+              ElementsAre(FloatNear(1.5f, 1e-3f), FloatNear(1.5f, 1e-3f)));
 #endif
 }
 

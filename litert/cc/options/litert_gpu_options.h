@@ -418,6 +418,17 @@ class GpuOptions : public ConcreteOptionsBase {
     return LrtSetGpuOptionsDebugLastDelegateNodeIndex(options_, node_index);
   }
 
+  /// @brief Only partitions the graph: the nodes the accelerator supports are
+  /// replaced with delegate nodes as usual, but nothing is initialized on the
+  /// GPU. Use it on a host without a GPU (driver) to tell whether a model can
+  /// be fully delegated, e.g. with
+  /// `CompiledModel::IsNonCpuFullyAccelerated()`. The compiled model can't be
+  /// run.
+  /// @note Only supported by the WebGPU backend.
+  LiteRtStatus SetPartitionOnly(bool enabled) {
+    return LrtSetGpuOptionsPartitionOnly(options_, enabled);
+  }
+
   /// @brief Selects the IrModel initialization pipeline instead of the legacy
   /// GraphFloat32 pipeline. Both pipelines are always compiled and linked, the
   /// selection happens at runtime.

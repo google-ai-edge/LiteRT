@@ -15,7 +15,10 @@
 #include "ml_drift_delegate/delegate/composite/ir/moe_experts_parser.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
@@ -76,9 +79,41 @@ absl::Status ValidateShape(const ::ml_drift::BHWC& shape,
 absl::Status ValidateExpertWeight(const TfLiteTensor* tensor, int experts,
                                   int out_channels, int in_channels,
                                   absl::string_view name) {
+  if (tensor->dims == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("moe ", name, " is missing dimensions."));
+  }
   const ::ml_drift::BHWC shape = ::litert::ml_drift::ExtractTensorShape(tensor);
-  return ValidateShape(
+  absl::Status status = ValidateShape(
       shape, ::ml_drift::BHWC(out_channels, experts, 1, in_channels), name);
+  if (!status.ok()) return status;
+  if (tensor->type == kTfLiteInt2) {
+    if (tensor->dims->size != 4 || experts <= 0 || out_channels <= 0 ||
+        in_channels <= 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("moe int2 ", name, " must have 4 positive dimensions."));
+    }
+    const uint64_t o = static_cast<uint64_t>(out_channels);
+    const uint64_t e = static_cast<uint64_t>(experts);
+    const uint64_t i = static_cast<uint64_t>(in_channels);
+    if (o > std::numeric_limits<uint64_t>::max() / e ||
+        o * e > std::numeric_limits<uint64_t>::max() / i) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("moe int2 ", name, " element count overflows."));
+    }
+    const uint64_t num_elements = o * e * i;
+    if (num_elements % 4 != 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "moe int2 ", name, " element count must be a multiple of 4."));
+    }
+    const uint64_t expected_bytes = num_elements / 4;
+    if (tensor->data.raw_const == nullptr ||
+        static_cast<uint64_t>(tensor->bytes) != expected_bytes) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "moe int2 ", name, " has missing data or unexpected byte size."));
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::Status ValidateScale(const TfLiteTensor* tensor, int channels,
@@ -139,28 +174,65 @@ absl::Status ValidateAffineInt8ZeroPoint(const TfLiteAffineQuantization* quant,
 // Blockwise quantization stores the zero points in a separate tensor rather
 // than inline, so the index has to be resolved against the subgraph. An index
 // below zero follows the tflite optional-tensor convention and means the zero
-// point is 0, i.e. the weights are symmetric.
-absl::Status ValidateBlockwiseInt8ZeroPoint(const TfLiteContext* context,
-                                            int32_t zero_point_index,
-                                            absl::string_view name) {
+// point is 0, i.e. the weights are symmetric. When `allow_fractional` is true
+// (used for `kTfLiteBlockwiseQuantizationV2` on `int2` weights, aligned with
+// linear `cint2`), a constant float32 zero-point tensor with a uniform finite
+// value (e.g. broadcast `[1, 1, 1, 1]` containing `-0.5f`) is accepted and its
+// scalar value is returned.
+absl::StatusOr<float> ReadAndValidateBlockwiseZeroPoint(
+    const TfLiteTensor* tensors, size_t tensors_size, int32_t zero_point_index,
+    absl::string_view name, bool allow_fractional) {
   if (zero_point_index < 0) {
-    return absl::OkStatus();
+    return 0.0f;
   }
-  if (context == nullptr || zero_point_index >= context->tensors_size) {
+  if (tensors == nullptr ||
+      static_cast<size_t>(zero_point_index) >= tensors_size) {
     return absl::InvalidArgumentError(absl::StrCat(
         "moe zero point tensor index is out of range for ", name, "."));
   }
-  const TfLiteTensor& zero_point = context->tensors[zero_point_index];
-  if (!tflite::IsConstantTensor(&zero_point)) {
+  const TfLiteTensor& zero_point = tensors[zero_point_index];
+  if (!tflite::IsConstantTensor(&zero_point) || zero_point.dims == nullptr ||
+      zero_point.data.raw_const == nullptr) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "moe expects a constant zero point tensor for ", name, "."));
+        "moe expects a constant zero point tensor with valid data for ", name,
+        "."));
   }
-  // Only the types the converter actually emits for zero points are handled.
-  // Anything else is rejected rather than assumed to be symmetric.
-  const int num_elements = tflite::NumElements(&zero_point);
+  size_t elem_size = 0;
   switch (zero_point.type) {
     case kTfLiteInt8:
-      for (int i = 0; i < num_elements; ++i) {
+      elem_size = sizeof(int8_t);
+      break;
+    case kTfLiteInt32:
+      elem_size = sizeof(int32_t);
+      break;
+    case kTfLiteFloat32:
+      elem_size = sizeof(float);
+      break;
+    default:
+      return absl::InvalidArgumentError(absl::StrCat(
+          "moe has an unsupported zero point tensor type for ", name, "."));
+  }
+  const size_t max_elements = zero_point.bytes / elem_size;
+  size_t num_elements = 1;
+  for (int d = 0; d < zero_point.dims->size; ++d) {
+    const int extent = zero_point.dims->data[d];
+    if (extent <= 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "moe zero point tensor has non-positive dimension for ", name, "."));
+    }
+    if (static_cast<size_t>(extent) > max_elements / num_elements) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "moe zero point tensor buffer is too small for ", name, "."));
+    }
+    num_elements *= static_cast<size_t>(extent);
+  }
+  if (num_elements > max_elements) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "moe zero point tensor buffer is too small for ", name, "."));
+  }
+  switch (zero_point.type) {
+    case kTfLiteInt8:
+      for (size_t i = 0; i < num_elements; ++i) {
         if (zero_point.data.int8[i] != 0) {
           return absl::InvalidArgumentError(
               absl::StrCat("moe only supports symmetric weights; non-zero "
@@ -168,9 +240,9 @@ absl::Status ValidateBlockwiseInt8ZeroPoint(const TfLiteContext* context,
                            name, "."));
         }
       }
-      return absl::OkStatus();
+      return 0.0f;
     case kTfLiteInt32:
-      for (int i = 0; i < num_elements; ++i) {
+      for (size_t i = 0; i < num_elements; ++i) {
         if (zero_point.data.i32[i] != 0) {
           return absl::InvalidArgumentError(
               absl::StrCat("moe only supports symmetric weights; non-zero "
@@ -178,49 +250,70 @@ absl::Status ValidateBlockwiseInt8ZeroPoint(const TfLiteContext* context,
                            name, "."));
         }
       }
-      return absl::OkStatus();
+      return 0.0f;
+    case kTfLiteFloat32: {
+      if (!allow_fractional || num_elements == 0) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "moe has an unsupported zero point tensor type for ", name, "."));
+      }
+      const float zp0 = zero_point.data.f[0];
+      if (!std::isfinite(zp0)) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("moe zero point must be finite for ", name, "."));
+      }
+      for (size_t i = 1; i < num_elements; ++i) {
+        if (zero_point.data.f[i] != zp0) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "moe requires a uniform scalar zero point for ", name, "."));
+        }
+      }
+      return zp0;
+    }
     default:
       return absl::InvalidArgumentError(absl::StrCat(
           "moe has an unsupported zero point tensor type for ", name, "."));
   }
 }
 
-absl::Status ValidateInt8ZeroPoint(const TfLiteContext* context,
-                                   const TfLiteTensor* tensor,
-                                   absl::string_view name) {
+absl::StatusOr<float> ReadAndValidateWeightZeroPoint(
+    const TfLiteTensor* tensors, size_t tensors_size,
+    const TfLiteTensor* tensor, absl::string_view name, bool allow_fractional) {
   if (tensor->quantization.params == nullptr) {
     return absl::InvalidArgumentError(absl::StrCat(
         "moe expects affine or blockwise quantization for ", name, "."));
   }
   switch (tensor->quantization.type) {
-    case kTfLiteAffineQuantization:
-      return ValidateAffineInt8ZeroPoint(
+    case kTfLiteAffineQuantization: {
+      absl::Status status = ValidateAffineInt8ZeroPoint(
           static_cast<const TfLiteAffineQuantization*>(
               tensor->quantization.params),
           name);
+      if (!status.ok()) return status;
+      return 0.0f;
+    }
     case kTfLiteBlockwiseQuantization:
-      return ValidateBlockwiseInt8ZeroPoint(
-          context,
+      return ReadAndValidateBlockwiseZeroPoint(
+          tensors, tensors_size,
           static_cast<const TfLiteBlockwiseQuantization*>(
               tensor->quantization.params)
               ->zero_point,
-          name);
+          name, /*allow_fractional=*/false);
     case kTfLiteMultiAxisQuantization:
       // Emitted by the converter for per-expert blockwise weights. The block
       // scales are also passed to the op as the separate *_scale inputs.
-      return ValidateBlockwiseInt8ZeroPoint(
-          context,
+      return ReadAndValidateBlockwiseZeroPoint(
+          tensors, tensors_size,
           static_cast<const TfLiteMultiAxisQuantization*>(
               tensor->quantization.params)
               ->zero_points,
-          name);
+          name, /*allow_fractional=*/false);
     case kTfLiteBlockwiseQuantizationV2:
-      return ValidateBlockwiseInt8ZeroPoint(
-          context,
+      return ReadAndValidateBlockwiseZeroPoint(
+          tensors, tensors_size,
           static_cast<const TfLiteBlockwiseQuantizationV2*>(
               tensor->quantization.params)
               ->zero_point,
-          name);
+          name, allow_fractional);
     default:
       return absl::InvalidArgumentError(absl::StrCat(
           "moe expects affine or blockwise quantization for ", name, "."));
@@ -301,6 +394,19 @@ absl::StatusOr<MoeExpertsAttributes> ReadAttributes(
   if (!IsMissing(map, "up_softcap")) {
     attr.up_softcap = map["up_softcap"].AsFloat();
   }
+  if (!IsMissing(map, "hidden_rot_q2_input_index")) {
+    attr.hidden_rot_q2_input_index =
+        map["hidden_rot_q2_input_index"].AsInt32();
+  }
+  if (!IsMissing(map, "hidden_rot_q1_input_index")) {
+    attr.hidden_rot_q1_input_index =
+        map["hidden_rot_q1_input_index"].AsInt32();
+  }
+  if (attr.hidden_rot_q1_input_index >= 0 &&
+      attr.hidden_rot_q2_input_index < 0) {
+    return absl::InvalidArgumentError(
+        "moe hidden_rot_q1_input_index requires hidden_rot_q2_input_index.");
+  }
   if (!std::isfinite(attr.gate_softcap) || attr.gate_softcap < 0.0f ||
       !std::isfinite(attr.up_softcap) || attr.up_softcap < 0.0f) {
     return absl::InvalidArgumentError(
@@ -318,6 +424,8 @@ absl::StatusOr<MoeExpertsAttributes> ReadAttributes(
     attr.weight_type = MoeExpertsAttributes::WeightType::kInt8;
   } else if (weight_type == "int4") {
     attr.weight_type = MoeExpertsAttributes::WeightType::kInt4;
+  } else if (weight_type == "int2") {
+    attr.weight_type = MoeExpertsAttributes::WeightType::kInt2;
   } else {
     return absl::InvalidArgumentError(
         absl::StrCat("moe unsupported weight_type: ", weight_type));
@@ -342,7 +450,9 @@ absl::StatusOr<MoeExpertsAttributes> InferAttributesFromTensors(
   if (tflite_node->inputs->size == kFp32InputCount) {
     attr.weight_type = MoeExpertsAttributes::WeightType::kFp32;
   } else if (tflite_node->inputs->size == kInt8InputCount) {
-    attr.weight_type = (gate_weight->type == kTfLiteInt4)
+    attr.weight_type = (gate_weight->type == kTfLiteInt2)
+                           ? MoeExpertsAttributes::WeightType::kInt2
+                       : (gate_weight->type == kTfLiteInt4)
                            ? MoeExpertsAttributes::WeightType::kInt4
                            : MoeExpertsAttributes::WeightType::kInt8;
   } else {
@@ -439,13 +549,25 @@ absl::Status MoeExpertsIsSupported(const TfLiteContext* context,
   if (!attr_or.ok()) return attr_or.status();
   const MoeExpertsAttributes attr = attr_or.value();
 
-  const int expected_inputs =
+  const int base_inputs =
       attr.weight_type == MoeExpertsAttributes::WeightType::kFp32
           ? kFp32InputCount
           : kInt8InputCount;
+  const int q2_idx = attr.hidden_rot_q2_input_index;
+  const int q1_idx = attr.hidden_rot_q1_input_index;
+  const int expected_inputs =
+      base_inputs + (q2_idx >= 0 ? 1 : 0) + (q1_idx >= 0 ? 1 : 0);
   if (tflite_node->inputs->size != expected_inputs) {
     return absl::UnavailableError(
         absl::StrCat("moe expects ", expected_inputs, " inputs."));
+  }
+  if ((q2_idx >= 0 &&
+       (q2_idx < base_inputs || q2_idx >= tflite_node->inputs->size)) ||
+      (q1_idx >= 0 && (q1_idx < base_inputs ||
+                       q1_idx >= tflite_node->inputs->size ||
+                       q1_idx == q2_idx))) {
+    return absl::InvalidArgumentError(
+        "moe has out-of-range hidden_rot input indices.");
   }
   if (tflite_node->outputs->size != 1) {
     return absl::InvalidArgumentError("moe expects 1 output.");
@@ -528,6 +650,9 @@ absl::Status MoeExpertsIsSupported(const TfLiteContext* context,
                                   kInputInt8LinearWeight};
     absl::string_view weight_names[] = {"ff_gate_weight", "ff1_weight",
                                         "linear_weight"};
+    const bool allow_fractional_zp =
+        attr.weight_type == MoeExpertsAttributes::WeightType::kInt2;
+    std::optional<float> expected_zp;
     for (int i = 0; i < 3; ++i) {
       const TfLiteTensor* weight = nullptr;
       status = GetInputTensor(context, tflite_node, weight_indices[i], &weight);
@@ -537,18 +662,31 @@ absl::Status MoeExpertsIsSupported(const TfLiteContext* context,
             "moe v1 expects constant quantized weights.");
       }
       const TfLiteType expected_type =
-          attr.weight_type == MoeExpertsAttributes::WeightType::kInt4
+          attr.weight_type == MoeExpertsAttributes::WeightType::kInt2
+              ? kTfLiteInt2
+          : attr.weight_type == MoeExpertsAttributes::WeightType::kInt4
               ? kTfLiteInt4
               : kTfLiteInt8;
       const char* type_name =
-          attr.weight_type == MoeExpertsAttributes::WeightType::kInt4 ? "int4"
-                                                                      : "int8";
+          attr.weight_type == MoeExpertsAttributes::WeightType::kInt2 ? "int2"
+          : attr.weight_type == MoeExpertsAttributes::WeightType::kInt4
+              ? "int4"
+              : "int8";
       if (weight->type != expected_type) {
         return absl::InvalidArgumentError(
             absl::StrCat("moe expects ", type_name, " ", weight_names[i], "."));
       }
-      status = ValidateInt8ZeroPoint(context, weight, weight_names[i]);
-      if (!status.ok()) return status;
+      absl::StatusOr<float> zp = ReadAndValidateWeightZeroPoint(
+          context->tensors, context->tensors_size, weight, weight_names[i],
+          allow_fractional_zp);
+      if (!zp.ok()) return zp.status();
+      if (!expected_zp.has_value()) {
+        expected_zp = *zp;
+      } else if (*expected_zp != *zp) {
+        return absl::InvalidArgumentError(
+            "moe expects matching weight zero points across gate, ff1, and "
+            "linear weights.");
+      }
     }
     const TfLiteTensor* gate_weight = nullptr;
     const TfLiteTensor* ff1_weight = nullptr;
@@ -610,6 +748,54 @@ absl::Status MoeExpertsIsSupported(const TfLiteContext* context,
     status =
         ValidateScale(per_expert_scale, attr.num_experts, "per_expert_scale");
     if (!status.ok()) return status;
+  }
+
+  if (q2_idx >= 0) {
+    const TfLiteTensor* q2 = nullptr;
+    status = GetInputTensor(context, tflite_node, q2_idx, &q2);
+    if (!status.ok()) return status;
+    if (!tflite::IsConstantTensor(q2) || q2->data.raw_const == nullptr ||
+        (q2->type != kTfLiteFloat32 && q2->type != kTfLiteFloat16) ||
+        q2->dims == nullptr || q2->dims->size != 2 ||
+        q2->dims->data[0] != q2->dims->data[1] || q2->dims->data[0] <= 0 ||
+        attr.hidden_dim % q2->dims->data[0] != 0) {
+      return absl::InvalidArgumentError(
+          "moe expects constant fp32/fp16 [d, d] hidden_rot_q2 dividing "
+          "hidden_dim.");
+    }
+    const int d = q2->dims->data[0];
+    const uint64_t q2_elem_size =
+        q2->type == kTfLiteFloat32 ? sizeof(float) : sizeof(uint16_t);
+    const uint64_t d_u64 = static_cast<uint64_t>(d);
+    if (d_u64 > std::numeric_limits<uint64_t>::max() / d_u64 ||
+        d_u64 * d_u64 > std::numeric_limits<uint64_t>::max() / q2_elem_size ||
+        static_cast<uint64_t>(q2->bytes) != d_u64 * d_u64 * q2_elem_size) {
+      return absl::InvalidArgumentError(
+          "moe hidden_rot_q2 byte size does not match [d, d] shape.");
+    }
+    if (q1_idx >= 0) {
+      const TfLiteTensor* q1 = nullptr;
+      status = GetInputTensor(context, tflite_node, q1_idx, &q1);
+      if (!status.ok()) return status;
+      const int expected_m = attr.hidden_dim / d;
+      if (!tflite::IsConstantTensor(q1) || q1->data.raw_const == nullptr ||
+          (q1->type != kTfLiteFloat32 && q1->type != kTfLiteFloat16) ||
+          q1->dims == nullptr || q1->dims->size != 2 ||
+          q1->dims->data[0] != expected_m || q1->dims->data[1] != expected_m) {
+        return absl::InvalidArgumentError(
+            "moe expects constant fp32/fp16 [m, m] hidden_rot_q1 with "
+            "m * d == hidden_dim.");
+      }
+      const uint64_t q1_elem_size =
+          q1->type == kTfLiteFloat32 ? sizeof(float) : sizeof(uint16_t);
+      const uint64_t m_u64 = static_cast<uint64_t>(expected_m);
+      if (m_u64 > std::numeric_limits<uint64_t>::max() / m_u64 ||
+          m_u64 * m_u64 > std::numeric_limits<uint64_t>::max() / q1_elem_size ||
+          static_cast<uint64_t>(q1->bytes) != m_u64 * m_u64 * q1_elem_size) {
+        return absl::InvalidArgumentError(
+            "moe hidden_rot_q1 byte size does not match [m, m] shape.");
+      }
+    }
   }
 
   return absl::OkStatus();
@@ -677,7 +863,21 @@ void MoeExpertsConvert(
   bool share_block_scales = false;
   if (attr.ok()) {
     if (attr->weight_type == MoeExpertsAttributes::WeightType::kInt8 ||
-        attr->weight_type == MoeExpertsAttributes::WeightType::kInt4) {
+        attr->weight_type == MoeExpertsAttributes::WeightType::kInt4 ||
+        attr->weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+      if (attr->weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+        const TfLiteTensor* gate_weight = nullptr;
+        if (GetInputTensor(&context, &tflite_node, kInputInt8GateWeight,
+                           &gate_weight)
+                .ok()) {
+          absl::StatusOr<float> zp = ReadAndValidateWeightZeroPoint(
+              context.tensors, context.tensors_size, gate_weight,
+              "ff_gate_weight", /*allow_fractional=*/true);
+          if (zp.ok()) {
+            attr->weight_zero_point = *zp;
+          }
+        }
+      }
       share_block_scales = IsSharedIrTensor(ir_model, tensor_map, tflite_node,
                                             kInputInt8GateScale) &&
                            IsSharedIrTensor(ir_model, tensor_map, tflite_node,
@@ -700,13 +900,33 @@ void MoeExpertsConvert(
             ReadScaleTensor(context, tflite_node, kInputInt8LinearScale);
       }
     }
+    auto read_rot_tensor = [&](int index) -> MoeScaleTensor {
+      const TfLiteTensor* t = &context.tensors[tflite_node.inputs->data[index]];
+      const int d = t->dims->data[0];
+      MoeScaleTensor res;
+      res.shape = ::ml_drift::OHWI(d, 1, 1, d);
+      res.data.resize(res.shape.DimensionsProduct());
+      ::litert::ml_drift::ir::CopyFloat32Data(t, res.data.data());
+      return res;
+    };
+    if (attr->hidden_rot_q2_input_index >= 0) {
+      attr->hidden_rot_q2 = read_rot_tensor(attr->hidden_rot_q2_input_index);
+    }
+    if (attr->hidden_rot_q1_input_index >= 0) {
+      attr->hidden_rot_q1 = read_rot_tensor(attr->hidden_rot_q1_input_index);
+    }
     op->attr = *attr;
   }
 
   for (int i = 0; i < tflite_node.inputs->size; ++i) {
+    if (attr.ok() && (i == attr->hidden_rot_q2_input_index ||
+                      i == attr->hidden_rot_q1_input_index)) {
+      continue;
+    }
     if (attr.ok() && !share_block_scales &&
         (attr->weight_type == MoeExpertsAttributes::WeightType::kInt8 ||
-         attr->weight_type == MoeExpertsAttributes::WeightType::kInt4)) {
+         attr->weight_type == MoeExpertsAttributes::WeightType::kInt4 ||
+         attr->weight_type == MoeExpertsAttributes::WeightType::kInt2)) {
       if (i == kInputInt8GateScale || i == kInputInt8Ff1Scale ||
           i == kInputInt8LinearScale) {
         continue;

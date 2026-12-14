@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -27,6 +28,7 @@
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/head_kernels.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
+#include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
 namespace {
 
@@ -657,6 +659,582 @@ TEST(Gemma4HeadKernelsTest, RejectsInvalidArguments) {
                 /*input=*/nullptr, /*output=*/nullptr, /*count=*/1,
                 /*soft_cap=*/30.0f, /*stream=*/nullptr),
             cudaErrorInvalidValue);
+}
+
+uint16_t FloatToFp16Bits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint32_t sign = (bits >> 16) & 0x8000u;
+  int32_t exp = static_cast<int32_t>((bits >> 23) & 0xffu) - 127 + 15;
+  uint32_t mant = bits & 0x7fffffu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<uint16_t>(sign);
+    mant = (mant | 0x800000u) >> (1 - exp);
+    return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+  }
+  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+  uint32_t rounded = mant + 0x1000u;
+  if (rounded & 0x800000u) {
+    rounded = 0;
+    ++exp;
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) |
+                               (rounded >> 13));
+}
+
+float Fp16BitsToFloat(uint16_t bits) {
+  const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
+  const uint32_t exp = (bits >> 10) & 0x1fu;
+  const uint32_t mant = bits & 0x3ffu;
+  uint32_t out = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      out = sign;
+    } else {
+      float f = std::ldexp(static_cast<float>(mant), -24);
+      return (bits & 0x8000u) ? -f : f;
+    }
+  } else if (exp == 31) {
+    out = sign | 0x7f800000u | (mant << 13);
+  } else {
+    out = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float result = 0.0f;
+  std::memcpy(&result, &out, sizeof(result));
+  return result;
+}
+
+TEST(Gemma4HeadKernelsTest,
+     DecodeAttentionWithRelBiasSinkAndWindowMatchesFp64) {
+  if (!litert::nvidia::IsInt2GemvComputeCapabilitySupported(
+          CurrentComputeCapability())) {
+    GTEST_SKIP() << "A CUDA GPU with compute capability 8.0 is unavailable";
+  }
+
+  constexpr int kHeads = 8;
+  constexpr int kRows = 3;
+  constexpr int kDepth = 128;
+  constexpr int kSeq = 4096;
+  constexpr int kRelLen = 1024;
+  constexpr float kFill = -10000.0f;
+
+  uint32_t state = 987654321u;
+  const auto next = [&]() -> float {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>((state >> 8) & 0xffffu) / 65535.0f * 2.0f - 1.0f;
+  };
+
+  const size_t q_count = static_cast<size_t>(kHeads) * kRows * kDepth;
+  const size_t kv_count = static_cast<size_t>(kHeads) * kSeq * kDepth;
+  const size_t rel_count = static_cast<size_t>(kHeads) * kRows * kRelLen;
+  const size_t sink_count = static_cast<size_t>(kHeads) * kRows;
+
+  std::vector<uint16_t> k_fp16(kv_count), v_fp16(kv_count);
+  std::vector<double> k_ref(kv_count), v_ref(kv_count);
+  for (size_t i = 0; i < kv_count; ++i) {
+    k_fp16[i] = FloatToFp16Bits(next() * 0.35f);
+    v_fp16[i] = FloatToFp16Bits(next() * 0.75f);
+    k_ref[i] = Fp16BitsToFloat(k_fp16[i]);
+    v_ref[i] = Fp16BitsToFloat(v_fp16[i]);
+  }
+
+  auto d_k = AllocateCuda(kv_count * sizeof(uint16_t));
+  auto d_v = AllocateCuda(kv_count * sizeof(uint16_t));
+  auto d_q = AllocateCuda(q_count * sizeof(uint16_t));
+  auto d_rel = AllocateCuda(rel_count * sizeof(uint16_t));
+  auto d_sink = AllocateCuda(sink_count * sizeof(uint16_t));
+  auto d_mask = AllocateCuda(kSeq * sizeof(uint8_t));
+  auto d_pos = AllocateCuda(sizeof(int32_t));
+  auto d_out = AllocateCuda(q_count * sizeof(uint16_t));
+  const size_t workspace_bytes =
+      LiteRtNvidiaDecodeAttentionWorkspaceBytes(kHeads, kRows, kSeq, kDepth);
+  auto d_ws = AllocateCuda(workspace_bytes);
+  ASSERT_TRUE(d_k && d_v && d_q && d_rel && d_sink && d_mask && d_pos &&
+              d_out && d_ws);
+  ASSERT_EQ(cudaMemcpy(d_k.get(), k_fp16.data(), kv_count * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_v.get(), v_fp16.data(), kv_count * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  // Invalid argument checks must fail before launch.
+  {
+    LiteRtNvidiaDecodeAttentionBiasParams bad = {};
+    bad.rel_bias = d_rel.get();
+    bad.rel_len = kRelLen;
+    bad.pos = nullptr;
+    EXPECT_EQ(LiteRtNvidiaLaunchDecodeAttentionWithBias(
+                  d_q.get(), /*q_bf16=*/true, d_k.get(), d_v.get(),
+                  static_cast<const bool*>(d_mask.get()), 1, kHeads, kRows,
+                  kSeq, kDepth, kFill, &bad, d_out.get(), d_ws.get(), nullptr),
+              cudaErrorInvalidValue);
+    bad.rel_bias = nullptr;
+    bad.rel_len = 0;
+    bad.window = 1024;
+    EXPECT_EQ(LiteRtNvidiaLaunchDecodeAttentionWithBias(
+                  d_q.get(), true, d_k.get(), d_v.get(),
+                  static_cast<const bool*>(d_mask.get()), 1, kHeads, kRows,
+                  kSeq, kDepth, kFill, &bad, d_out.get(), d_ws.get(), nullptr),
+              cudaErrorInvalidValue);
+    bad.window = -1;
+    bad.pos = static_cast<const int32_t*>(d_pos.get());
+    EXPECT_EQ(LiteRtNvidiaLaunchDecodeAttentionWithBias(
+                  d_q.get(), true, d_k.get(), d_v.get(),
+                  static_cast<const bool*>(d_mask.get()), 1, kHeads, kRows,
+                  kSeq, kDepth, kFill, &bad, d_out.get(), d_ws.get(), nullptr),
+              cudaErrorInvalidValue);
+  }
+
+  for (const bool q_bf16 : {true, false}) {
+    const auto encode = [&](float x) {
+      return q_bf16 ? FloatToBf16Bits(x) : FloatToFp16Bits(x);
+    };
+    const auto decode = [&](uint16_t b) {
+      return q_bf16 ? Bf16BitsToFloat(b) : Fp16BitsToFloat(b);
+    };
+    std::vector<uint16_t> q_host(q_count), rel_host(rel_count),
+        sink_host(sink_count);
+    std::vector<double> q_ref(q_count), rel_ref(rel_count),
+        sink_ref(sink_count);
+    for (size_t i = 0; i < q_count; ++i) {
+      q_host[i] = encode(next() * 0.35f);
+      q_ref[i] = decode(q_host[i]);
+    }
+    for (size_t i = 0; i < rel_count; ++i) {
+      rel_host[i] = encode(next() * 1.25f);
+      rel_ref[i] = decode(rel_host[i]);
+    }
+    for (size_t i = 0; i < sink_count; ++i) {
+      sink_host[i] = encode(next() * 2.0f + 0.5f);
+      sink_ref[i] = decode(sink_host[i]);
+    }
+    ASSERT_EQ(cudaMemcpy(d_q.get(), q_host.data(), q_count * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_rel.get(), rel_host.data(),
+                         rel_count * sizeof(uint16_t), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_sink.get(), sink_host.data(),
+                         sink_count * sizeof(uint16_t), cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    const std::vector<int32_t> positions = {0,   1,    15,   63,   64,
+                                            128, 1023, 1024, 3943, 4095};
+    for (const int32_t window : {kRelLen, 0}) {
+      for (const int32_t pos : positions) {
+        SCOPED_TRACE(::testing::Message() << "q_bf16=" << q_bf16 << " window="
+                                          << window << " pos=" << pos);
+        std::vector<uint8_t> mask_host(kSeq, 0);
+        for (int j = 0; j <= pos && j < kSeq; ++j) {
+          // Punch one deterministic hole inside the visible span when pos > 10
+          // to confirm per-key mask checks still run inside the window.
+          if (pos > 10 && j == pos - 5) continue;
+          mask_host[j] = 1;
+        }
+        ASSERT_EQ(cudaMemcpy(d_mask.get(), mask_host.data(), kSeq,
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_pos.get(), &pos, sizeof(int32_t),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+
+        LiteRtNvidiaDecodeAttentionBiasParams bias = {};
+        bias.rel_bias = d_rel.get();
+        bias.rel_len = kRelLen;
+        bias.sink = d_sink.get();
+        bias.pos = static_cast<const int32_t*>(d_pos.get());
+        bias.window = window;
+
+        ASSERT_EQ(cudaMemset(d_out.get(), 0, q_count * sizeof(uint16_t)),
+                  cudaSuccess);
+        ASSERT_EQ(LiteRtNvidiaLaunchDecodeAttentionWithBias(
+                      d_q.get(), q_bf16, d_k.get(), d_v.get(),
+                      static_cast<const bool*>(d_mask.get()), /*mask_rows=*/1,
+                      kHeads, kRows, kSeq, kDepth, kFill, &bias, d_out.get(),
+                      d_ws.get(), /*stream=*/nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<uint16_t> actual(q_count);
+        ASSERT_EQ(
+            cudaMemcpy(actual.data(), d_out.get(), q_count * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+        const int k_start = window > 0 ? std::max(0, pos - window + 1) : 0;
+        const int k_end =
+            window > 0 ? std::min(kSeq, std::max(0, pos + 1)) : kSeq;
+        const double tol_rel = q_bf16 ? 1.5e-2 : 5e-3;
+        const double tol_abs = q_bf16 ? 1.5e-2 : 5e-3;
+
+        for (int h = 0; h < kHeads; ++h) {
+          for (int r = 0; r < kRows; ++r) {
+            std::vector<double> scores;
+            std::vector<int> keys;
+            double max_s = sink_ref[static_cast<size_t>(h) * kRows + r];
+            for (int j = k_start; j < k_end; ++j) {
+              if (!mask_host[j]) continue;
+              double dot = 0.0;
+              for (int d = 0; d < kDepth; ++d) {
+                dot +=
+                    q_ref[(static_cast<size_t>(h) * kRows + r) * kDepth + d] *
+                    k_ref[(static_cast<size_t>(h) * kSeq + j) * kDepth + d];
+              }
+              const int dist = pos - j;
+              if (dist >= 0 && dist < kRelLen) {
+                dot += rel_ref[(static_cast<size_t>(h) * kRows + r) * kRelLen +
+                               dist];
+              }
+              scores.push_back(dot);
+              keys.push_back(j);
+              max_s = std::max(max_s, dot);
+            }
+            double denom =
+                std::exp(sink_ref[static_cast<size_t>(h) * kRows + r] - max_s);
+            for (double& s : scores) {
+              s = std::exp(s - max_s);
+              denom += s;
+            }
+            for (int d = 0; d < kDepth; ++d) {
+              double acc = 0.0;
+              for (size_t idx = 0; idx < keys.size(); ++idx) {
+                acc +=
+                    (scores[idx] / denom) *
+                    v_ref[(static_cast<size_t>(h) * kSeq + keys[idx]) * kDepth +
+                          d];
+              }
+              const double got = decode(
+                  actual[(static_cast<size_t>(h) * kRows + r) * kDepth + d]);
+              ASSERT_NEAR(got, acc, tol_rel * std::fabs(acc) + tol_abs)
+                  << "h=" << h << " r=" << r << " d=" << d;
+            }
+          }
+        }
+      }
+    }
+
+    // All-keys-masked edge case with finite sink must produce exact 0 (no NaN).
+    std::vector<uint8_t> all_false(kSeq, 0);
+    const int32_t zero_pos = 0;
+    ASSERT_EQ(cudaMemcpy(d_mask.get(), all_false.data(), kSeq,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_pos.get(), &zero_pos, sizeof(int32_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    LiteRtNvidiaDecodeAttentionBiasParams sink_only = {};
+    sink_only.sink = d_sink.get();
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchDecodeAttentionWithBias(
+            d_q.get(), q_bf16, d_k.get(), d_v.get(),
+            static_cast<const bool*>(d_mask.get()), 1, kHeads, kRows, kSeq,
+            kDepth, kFill, &sink_only, d_out.get(), d_ws.get(), nullptr),
+        cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> zeros(q_count);
+    ASSERT_EQ(cudaMemcpy(zeros.data(), d_out.get(), q_count * sizeof(uint16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    for (size_t i = 0; i < q_count; ++i) {
+      const float v = decode(zeros[i]);
+      EXPECT_FALSE(std::isnan(v));
+      EXPECT_EQ(v, 0.0f) << "i=" << i;
+    }
+  }
+}
+
+TEST(Gemma4HeadKernelsTest, PrefillBiasAttentionMatchesFp64) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+
+  // Shape support checks.
+  EXPECT_TRUE(
+      LiteRtNvidiaPrefillBiasAttentionSupports(8, 1536, 512, 128, 4096));
+  EXPECT_TRUE(LiteRtNvidiaPrefillBiasAttentionSupports(8, 384, 128, 128, 4096));
+  EXPECT_TRUE(LiteRtNvidiaPrefillBiasAttentionSupports(2, 30, 10, 128, 200));
+  EXPECT_FALSE(
+      LiteRtNvidiaPrefillBiasAttentionSupports(8, 1536, 512, 256, 4096));
+  EXPECT_FALSE(LiteRtNvidiaPrefillBiasAttentionSupports(8, 100, 30, 128, 4096));
+  EXPECT_FALSE(
+      LiteRtNvidiaPrefillBiasAttentionSupports(0, 384, 128, 128, 4096));
+  EXPECT_FALSE(LiteRtNvidiaPrefillBiasAttentionSupports(8, 384, 128, 128, 0));
+
+  uint32_t state = 0x51a7beefu;
+  const auto next = [&]() -> float {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>((state >> 8) & 0xffffu) / 65535.0f * 2.0f - 1.0f;
+  };
+
+  auto run_case = [&](int heads, int group, int tokens, int seq, int rel_len,
+                      bool q_bf16, int window, int pos_base, int valid_tokens,
+                      bool use_rel_bias, bool use_sink, int check_stride) {
+    SCOPED_TRACE(::testing::Message()
+                 << "H=" << heads << " G=" << group << " T=" << tokens
+                 << " S=" << seq << " W=" << window << " bf16=" << q_bf16
+                 << " pos_base=" << pos_base << " valid=" << valid_tokens
+                 << " rel=" << use_rel_bias << " sink=" << use_sink);
+    constexpr int kDepth = 128;
+    const int rows = group * tokens;
+    const int num_q_heads = heads * group;
+    const size_t q_count = static_cast<size_t>(heads) * rows * kDepth;
+    const size_t kv_count = static_cast<size_t>(heads) * seq * kDepth;
+    const size_t rel_count =
+        static_cast<size_t>(tokens) * num_q_heads * rel_len;
+    const size_t sink_count = static_cast<size_t>(heads) * rows;
+    const size_t mask_count = static_cast<size_t>(tokens) * seq;
+
+    const auto encode = [&](float x) {
+      return q_bf16 ? FloatToBf16Bits(x) : FloatToFp16Bits(x);
+    };
+    const auto decode = [&](uint16_t b) {
+      return q_bf16 ? Bf16BitsToFloat(b) : Fp16BitsToFloat(b);
+    };
+
+    std::vector<uint16_t> q_host(q_count), k_host(kv_count), v_host(kv_count),
+        rel_host(rel_count), sink_host(sink_count);
+    std::vector<double> q_ref(q_count), k_ref(kv_count), v_ref(kv_count),
+        rel_ref(rel_count), sink_ref(sink_count);
+    for (size_t i = 0; i < q_count; ++i) {
+      q_host[i] = encode(next() * 0.35f);
+      q_ref[i] = decode(q_host[i]);
+    }
+    for (size_t i = 0; i < kv_count; ++i) {
+      k_host[i] = FloatToFp16Bits(next() * 0.35f);
+      v_host[i] = FloatToFp16Bits(next() * 0.75f);
+      k_ref[i] = Fp16BitsToFloat(k_host[i]);
+      v_ref[i] = Fp16BitsToFloat(v_host[i]);
+    }
+    for (size_t i = 0; i < rel_count; ++i) {
+      rel_host[i] = encode(next() * 1.1f);
+      rel_ref[i] = decode(rel_host[i]);
+    }
+    for (size_t i = 0; i < sink_count; ++i) {
+      sink_host[i] = encode(next() * 1.5f + 0.4f);
+      sink_ref[i] = decode(sink_host[i]);
+    }
+
+    std::vector<int32_t> pos_host(tokens, 0);
+    std::vector<uint8_t> mask_host(mask_count, 0);
+    for (int t = 0; t < valid_tokens; ++t) {
+      const int p = pos_base + t;
+      pos_host[t] = p;
+      for (int j = 0; j <= p && j < seq; ++j) {
+        if (p > 10 && j == p - 5) continue;  // deterministic hole in mask
+        mask_host[static_cast<size_t>(t) * seq + j] = 1;
+      }
+    }
+
+    auto d_q = AllocateCuda(q_count * sizeof(uint16_t));
+    auto d_k = AllocateCuda(kv_count * sizeof(uint16_t));
+    auto d_v = AllocateCuda(kv_count * sizeof(uint16_t));
+    auto d_rel = AllocateCuda(rel_count * sizeof(uint16_t));
+    auto d_sink = AllocateCuda(sink_count * sizeof(uint16_t));
+    auto d_mask = AllocateCuda(mask_count * sizeof(uint8_t));
+    auto d_pos = AllocateCuda(tokens * sizeof(int32_t));
+    auto d_out = AllocateCuda(q_count * sizeof(uint16_t));
+    ASSERT_TRUE(d_q && d_k && d_v && d_rel && d_sink && d_mask && d_pos &&
+                d_out);
+    ASSERT_EQ(cudaMemcpy(d_q.get(), q_host.data(), q_count * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_k.get(), k_host.data(), kv_count * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_v.get(), v_host.data(), kv_count * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_rel.get(), rel_host.data(),
+                         rel_count * sizeof(uint16_t), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_sink.get(), sink_host.data(),
+                         sink_count * sizeof(uint16_t), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_mask.get(), mask_host.data(), mask_count,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_pos.get(), pos_host.data(), tokens * sizeof(int32_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out.get(), 0x55, q_count * sizeof(uint16_t)),
+              cudaSuccess);
+
+    LiteRtNvidiaPrefillBiasParams bias = {};
+    if (use_rel_bias) {
+      bias.rel_bias = d_rel.get();
+      bias.rel_len = rel_len;
+    }
+    if (use_sink) {
+      bias.sink = d_sink.get();
+    }
+    if (use_rel_bias || window > 0) {
+      bias.pos = static_cast<const int32_t*>(d_pos.get());
+    }
+    bias.window = window;
+
+    ASSERT_EQ(LiteRtNvidiaLaunchPrefillBiasAttention(
+                  d_q.get(), q_bf16, d_k.get(), d_v.get(),
+                  static_cast<const bool*>(d_mask.get()), tokens, heads, rows,
+                  seq, kDepth, -1.0e4f, &bias, d_out.get(), /*stream=*/nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint16_t> actual(q_count);
+    ASSERT_EQ(cudaMemcpy(actual.data(), d_out.get(), q_count * sizeof(uint16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    const double tol_rel = q_bf16 ? 2e-2 : 5e-3;
+    const double tol_abs = q_bf16 ? 2e-2 : 5e-3;
+    for (int h = 0; h < heads; ++h) {
+      for (int g = 0; g < group; ++g) {
+        const int qh = h * group + g;
+        for (int t = 0; t < tokens; ++t) {
+          const bool check_tok = (t % check_stride == 0) || t == 0 || t == 1 ||
+                                 t == 63 || t == 64 || t == valid_tokens - 1 ||
+                                 t == valid_tokens || t == tokens - 1;
+          if (!check_tok) continue;
+          const int row = g * tokens + t;
+          const int p = pos_host[t];
+          const int k_start = window > 0 ? std::max(0, p - window + 1) : 0;
+          const int k_end =
+              window > 0 ? std::min(seq, std::max(0, p + 1)) : seq;
+
+          std::vector<double> scores;
+          std::vector<int> keys;
+          double max_s = use_sink
+                             ? sink_ref[static_cast<size_t>(h) * rows + row]
+                             : -std::numeric_limits<double>::infinity();
+          for (int j = k_start; j < k_end; ++j) {
+            if (!mask_host[static_cast<size_t>(t) * seq + j]) continue;
+            double dot = 0.0;
+            for (int d = 0; d < kDepth; ++d) {
+              dot += q_ref[(static_cast<size_t>(h) * rows + row) * kDepth + d] *
+                     k_ref[(static_cast<size_t>(h) * seq + j) * kDepth + d];
+            }
+            if (use_rel_bias) {
+              const int dist = p - j;
+              if (dist >= 0 && dist < rel_len) {
+                dot += rel_ref[(static_cast<size_t>(t) * num_q_heads + qh) *
+                                   rel_len +
+                               dist];
+              }
+            }
+            scores.push_back(dot);
+            keys.push_back(j);
+            max_s = std::max(max_s, dot);
+          }
+
+          if (keys.empty()) {
+            for (int d = 0; d < kDepth; ++d) {
+              const float got = decode(
+                  actual[(static_cast<size_t>(h) * rows + row) * kDepth + d]);
+              EXPECT_FALSE(std::isnan(got));
+              EXPECT_EQ(got, 0.0f)
+                  << "padded h=" << h << " g=" << g << " t=" << t << " d=" << d;
+            }
+            continue;
+          }
+
+          double denom =
+              use_sink
+                  ? std::exp(sink_ref[static_cast<size_t>(h) * rows + row] -
+                             max_s)
+                  : 0.0;
+          for (double& s : scores) {
+            s = std::exp(s - max_s);
+            denom += s;
+          }
+          for (int d = 0; d < kDepth; ++d) {
+            double acc = 0.0;
+            for (size_t idx = 0; idx < keys.size(); ++idx) {
+              acc += (scores[idx] / denom) *
+                     v_ref[(static_cast<size_t>(h) * seq + keys[idx]) * kDepth +
+                           d];
+            }
+            const double got = decode(
+                actual[(static_cast<size_t>(h) * rows + row) * kDepth + d]);
+            ASSERT_NEAR(got, acc, tol_rel * std::fabs(acc) + tol_abs)
+                << "h=" << h << " g=" << g << " t=" << t << " d=" << d;
+          }
+        }
+      }
+    }
+  };
+
+  // Invalid launch argument checks must fail before kernel launch.
+  {
+    auto d_dummy = AllocateCuda(128 * sizeof(uint16_t));
+    ASSERT_TRUE(d_dummy);
+    LiteRtNvidiaPrefillBiasParams bad = {};
+    bad.rel_bias = d_dummy.get();
+    bad.rel_len = 64;
+    bad.pos = nullptr;
+    EXPECT_EQ(LiteRtNvidiaLaunchPrefillBiasAttention(
+                  d_dummy.get(), true, d_dummy.get(), d_dummy.get(), nullptr, 4,
+                  2, 8, 64, 128, -1.0e4f, &bad, d_dummy.get(), nullptr),
+              cudaErrorInvalidValue);
+    bad.rel_bias = nullptr;
+    bad.rel_len = 0;
+    bad.window = 64;
+    EXPECT_EQ(LiteRtNvidiaLaunchPrefillBiasAttention(
+                  d_dummy.get(), true, d_dummy.get(), d_dummy.get(), nullptr, 4,
+                  2, 8, 64, 128, -1.0e4f, &bad, d_dummy.get(), nullptr),
+              cudaErrorInvalidValue);
+    bad.window = 0;
+    EXPECT_EQ(LiteRtNvidiaLaunchPrefillBiasAttention(
+                  d_dummy.get(), true, d_dummy.get(), d_dummy.get(), nullptr, 4,
+                  2, 8, 64, 256, -1.0e4f, &bad, d_dummy.get(), nullptr),
+              cudaErrorInvalidValue);
+  }
+
+  for (const bool q_bf16 : {true, false}) {
+    // Non-multiple-of-64 rows (30) and non-multiple-of-16 seq (200), mixed
+    // valid + padded rows, sliding & global, plus rel-only and sink-only modes.
+    run_case(/*heads=*/2, /*group=*/3, /*tokens=*/10, /*seq=*/200,
+             /*rel_len=*/64, q_bf16, /*window=*/64, /*pos_base=*/100,
+             /*valid_tokens=*/7, /*use_rel_bias=*/true, /*use_sink=*/true,
+             /*check_stride=*/1);
+    run_case(/*heads=*/2, /*group=*/3, /*tokens=*/10, /*seq=*/200,
+             /*rel_len=*/64, q_bf16, /*window=*/0, /*pos_base=*/100,
+             /*valid_tokens=*/7, /*use_rel_bias=*/true, /*use_sink=*/true,
+             /*check_stride=*/1);
+    run_case(/*heads=*/2, /*group=*/3, /*tokens=*/10, /*seq=*/200,
+             /*rel_len=*/64, q_bf16, /*window=*/64, /*pos_base=*/100,
+             /*valid_tokens=*/7, /*use_rel_bias=*/true, /*use_sink=*/false,
+             /*check_stride=*/1);
+    run_case(/*heads=*/2, /*group=*/3, /*tokens=*/10, /*seq=*/200,
+             /*rel_len=*/64, q_bf16, /*window=*/0, /*pos_base=*/100,
+             /*valid_tokens=*/7, /*use_rel_bias=*/false, /*use_sink=*/true,
+             /*check_stride=*/1);
+
+    // Exact Inkling-2-Mini prefill_128 shape (H=8, G=3, T=128, S=4096, W=1024).
+    run_case(/*heads=*/8, /*group=*/3, /*tokens=*/128, /*seq=*/4096,
+             /*rel_len=*/1024, q_bf16, /*window=*/1024, /*pos_base=*/0,
+             /*valid_tokens=*/128, /*use_rel_bias=*/true, /*use_sink=*/true,
+             /*check_stride=*/8);
+    run_case(/*heads=*/8, /*group=*/3, /*tokens=*/128, /*seq=*/4096,
+             /*rel_len=*/1024, q_bf16, /*window=*/1024, /*pos_base=*/3584,
+             /*valid_tokens=*/108, /*use_rel_bias=*/true, /*use_sink=*/true,
+             /*check_stride=*/8);
+    run_case(/*heads=*/8, /*group=*/3, /*tokens=*/128, /*seq=*/4096,
+             /*rel_len=*/1024, q_bf16, /*window=*/0, /*pos_base=*/3584,
+             /*valid_tokens=*/108, /*use_rel_bias=*/true, /*use_sink=*/true,
+             /*check_stride=*/8);
+  }
+
+  // Exact Inkling-2-Mini prefill_512 shape (H=8, G=3, T=512, S=4096, W=1024).
+  run_case(/*heads=*/8, /*group=*/3, /*tokens=*/512, /*seq=*/4096,
+           /*rel_len=*/1024, /*q_bf16=*/true, /*window=*/1024, /*pos_base=*/512,
+           /*valid_tokens=*/480, /*use_rel_bias=*/true, /*use_sink=*/true,
+           /*check_stride=*/32);
+  run_case(/*heads=*/8, /*group=*/3, /*tokens=*/512, /*seq=*/4096,
+           /*rel_len=*/1024, /*q_bf16=*/true, /*window=*/0, /*pos_base=*/512,
+           /*valid_tokens=*/480, /*use_rel_bias=*/true, /*use_sink=*/true,
+           /*check_stride=*/32);
 }
 
 }  // namespace

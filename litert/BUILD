@@ -333,6 +333,7 @@ package_group(
 package_group(
     name = "litert_python_internal_users",
     packages = [
+        # copybara:uncomment "//litert/ats/google/...",
         "//litert/python/...",
         "//ci/tools/...",
         # copybara:uncomment "//third_party/py/litert_torch/...",
@@ -456,5 +457,70 @@ config_setting(
     values = {
         "define": "microdroid=1",
     },
+    visibility = ["//visibility:public"],
+)
+
+# Configuration for 3P external releases, excluding Google-internal features
+# and unreleased hardware references (aligned with
+# //third_party/mediapipe/tasks:build_for_3p).
+config_setting(
+    name = "build_for_3p_define",
+    define_values = {"BUILD_FOR_3P": "1"},
+)
+
+config_setting(
+    name = "build_for_3p_flag",
+    flag_values = {
+        "//litert/build_common:build_for_3p": "true",
+    },
+)
+
+# Matches when 3P release mode is enabled via either `--define=BUILD_FOR_3P=1`
+# or `--//litert/build_common:build_for_3p=true`.
+selects.config_setting_group(
+    name = "build_for_3p",
+    match_any = [
+        ":build_for_3p_define",
+        ":build_for_3p_flag",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Strictly specializes :android so select() blocks can combine :android and
+# :build_for_3p without ambiguity.
+config_setting(
+    name = "android_build_for_3p_define",
+    constraint_values = if_google(
+        ["@platforms//os:android"],
+        [],
+    ),
+    define_values = {"BUILD_FOR_3P": "1"},
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
+)
+
+config_setting(
+    name = "android_build_for_3p_flag",
+    constraint_values = if_google(
+        ["@platforms//os:android"],
+        [],
+    ),
+    flag_values = {
+        "//litert/build_common:build_for_3p": "true",
+    },
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
+)
+
+selects.config_setting_group(
+    name = "android_build_for_3p",
+    match_any = [
+        ":android_build_for_3p_define",
+        ":android_build_for_3p_flag",
+    ],
     visibility = ["//visibility:public"],
 )

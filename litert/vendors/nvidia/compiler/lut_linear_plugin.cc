@@ -395,7 +395,9 @@ class LutLinearPluginCreator final : public nvinfer1::IPluginCreatorV3One {
 };
 
 constexpr char kGatherPluginName[] = "LiteRtNvidiaRowGather";
-constexpr int kGatherFields = 4;
+constexpr char kInt8TableField[] = "int8_table";
+constexpr int kBaseGatherFields = 4;
+constexpr int kMaxGatherFields = 5;
 
 class RowGatherPlugin final : public nvinfer1::IPluginV3,
                               public nvinfer1::IPluginV3OneCore,
@@ -403,11 +405,12 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
                               public nvinfer1::IPluginV3OneRuntime {
  public:
   RowGatherPlugin(int32_t rows, int32_t columns, int64_t weight_offset,
-                  int64_t holder_granule) noexcept
+                  int64_t holder_granule, bool int8_table) noexcept
       : rows_(rows),
         columns_(columns),
         weight_offset_(weight_offset),
         holder_granule_(holder_granule),
+        int8_table_(int8_table ? 1 : 0),
         fields_{{
             {kRowsField, &rows_, nvinfer1::PluginFieldType::kINT32, 1},
             {kColumnsField, &columns_, nvinfer1::PluginFieldType::kINT32, 1},
@@ -415,8 +418,12 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
              nvinfer1::PluginFieldType::kINT64, 1},
             {kHolderGranuleField, &holder_granule_,
              nvinfer1::PluginFieldType::kINT64, 1},
+            {kInt8TableField, &int8_table_, nvinfer1::PluginFieldType::kINT32,
+             1},
         }},
-        field_collection_{kGatherFields, fields_.data()} {}
+        field_collection_{
+            int8_table_ != 0 ? kMaxGatherFields : kBaseGatherFields,
+            fields_.data()} {}
 
   nvinfer1::IPluginCapability* getCapabilityInterface(
       nvinfer1::PluginCapabilityType type) noexcept override {
@@ -432,8 +439,8 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
-    return new (std::nothrow)
-        RowGatherPlugin(rows_, columns_, weight_offset_, holder_granule_);
+    return new (std::nothrow) RowGatherPlugin(
+        rows_, columns_, weight_offset_, holder_granule_, int8_table_ != 0);
   }
 
   const char* getPluginName() const noexcept override {
@@ -447,18 +454,23 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
   }
   int32_t getNbOutputs() const noexcept override { return 1; }
 
+  int32_t NumInputs() const noexcept { return int8_table_ != 0 ? 3 : 2; }
+
   nvinfer1::DataType TableType() const noexcept {
-    return holder_granule_ != 0 ? nvinfer1::DataType::kINT64
-                                : nvinfer1::DataType::kFLOAT;
+    if (holder_granule_ != 0) return nvinfer1::DataType::kINT64;
+    return int8_table_ != 0 ? nvinfer1::DataType::kINT8
+                            : nvinfer1::DataType::kFLOAT;
   }
 
   int32_t getOutputDataTypes(nvinfer1::DataType* output_types,
                              int32_t num_outputs,
                              const nvinfer1::DataType* input_types,
                              int32_t num_inputs) const noexcept override {
-    if (output_types == nullptr || input_types == nullptr || num_inputs != 2 ||
-        num_outputs != 1 || input_types[0] != nvinfer1::DataType::kINT32 ||
-        input_types[1] != TableType()) {
+    if (output_types == nullptr || input_types == nullptr ||
+        num_inputs != NumInputs() || num_outputs != 1 ||
+        input_types[0] != nvinfer1::DataType::kINT32 ||
+        input_types[1] != TableType() ||
+        (int8_table_ != 0 && input_types[2] != nvinfer1::DataType::kFLOAT)) {
       return 1;
     }
     output_types[0] = nvinfer1::DataType::kFLOAT;
@@ -468,13 +480,16 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
   bool supportsFormatCombination(
       int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
       int32_t num_inputs, int32_t num_outputs) noexcept override {
-    if (in_out == nullptr || num_inputs != 2 || num_outputs != 1 ||
-        position < 0 || position > 2) {
+    if (in_out == nullptr || num_inputs != NumInputs() || num_outputs != 1 ||
+        position < 0 || position > num_inputs) {
       return false;
     }
-    const nvinfer1::DataType type = position == 0   ? nvinfer1::DataType::kINT32
-                                    : position == 1 ? TableType()
-                                                    : nvinfer1::DataType::kFLOAT;
+    nvinfer1::DataType type = nvinfer1::DataType::kFLOAT;
+    if (position == 0) {
+      type = nvinfer1::DataType::kINT32;
+    } else if (position == 1) {
+      type = TableType();
+    }
     return in_out[position].desc.type == type &&
            in_out[position].desc.format == nvinfer1::TensorFormat::kLINEAR;
   }
@@ -485,7 +500,7 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
                           nvinfer1::DimsExprs* outputs, int32_t num_outputs,
                           nvinfer1::IExprBuilder& expr_builder) noexcept override {
     static_cast<void>(shape_inputs);
-    if (inputs == nullptr || outputs == nullptr || num_inputs != 2 ||
+    if (inputs == nullptr || outputs == nullptr || num_inputs != NumInputs() ||
         num_shape_inputs != 0 || num_outputs != 1 ||
         inputs[0].nbDims >= nvinfer1::Dims::MAX_DIMS) {
       return 1;
@@ -500,8 +515,8 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
                           int32_t num_inputs,
                           const nvinfer1::DynamicPluginTensorDesc* outputs,
                           int32_t num_outputs) noexcept override {
-    return inputs != nullptr && outputs != nullptr && num_inputs == 2 &&
-                   num_outputs == 1
+    return inputs != nullptr && outputs != nullptr &&
+                   num_inputs == NumInputs() && num_outputs == 1
                ? 0
                : 1;
   }
@@ -510,8 +525,8 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
                         int32_t num_inputs,
                         const nvinfer1::PluginTensorDesc* outputs,
                         int32_t num_outputs) noexcept override {
-    return inputs != nullptr && outputs != nullptr && num_inputs == 2 &&
-                   num_outputs == 1
+    return inputs != nullptr && outputs != nullptr &&
+                   num_inputs == NumInputs() && num_outputs == 1
                ? 0
                : 1;
   }
@@ -536,14 +551,29 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
     for (int i = 0; i < input_desc[0].dims.nbDims; ++i) {
       count *= input_desc[0].dims.d[i];
     }
-    const float* table = Table(input_desc[1].dims, inputs[1]);
+    const void* table = Table(input_desc[1].dims, inputs[1]);
     if (table == nullptr) {
       std::fprintf(stderr, "[%s] bad table input\n", kGatherPluginName);
       return 1;
     }
-    const cudaError_t status = LiteRtNvidiaLaunchRowGather(
-        table, rows_, columns_, static_cast<const int32_t*>(inputs[0]),
-        static_cast<int32_t>(count), static_cast<float*>(outputs[0]), stream);
+    if (int8_table_ != 0 &&
+        (inputs[2] == nullptr || input_desc[2].dims.nbDims != 1 ||
+         input_desc[2].dims.d[0] != rows_)) {
+      std::fprintf(stderr, "[%s] bad scales input\n", kGatherPluginName);
+      return 1;
+    }
+    const cudaError_t status =
+        int8_table_ != 0 ? LiteRtNvidiaLaunchRowGatherInt8(
+                               static_cast<const int8_t*>(table),
+                               static_cast<const float*>(inputs[2]), rows_,
+                               columns_, static_cast<const int32_t*>(inputs[0]),
+                               static_cast<int32_t>(count),
+                               static_cast<float*>(outputs[0]), stream)
+                         : LiteRtNvidiaLaunchRowGather(
+                               static_cast<const float*>(table), rows_,
+                               columns_, static_cast<const int32_t*>(inputs[0]),
+                               static_cast<int32_t>(count),
+                               static_cast<float*>(outputs[0]), stream);
     if (status != cudaSuccess) {
       std::fprintf(stderr, "[%s] CUDA launch failed: %s\n", kGatherPluginName,
                    cudaGetErrorString(status));
@@ -565,13 +595,14 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
 
  private:
   uint64_t TableBytes() const noexcept {
-    return static_cast<uint64_t>(rows_) * columns_ * sizeof(float);
+    const uint64_t element_bytes = int8_table_ != 0 ? 1 : sizeof(float);
+    return static_cast<uint64_t>(rows_) * columns_ * element_bytes;
   }
 
-  const float* Table(const nvinfer1::Dims& dims,
-                     const void* input) const noexcept {
+  const void* Table(const nvinfer1::Dims& dims,
+                    const void* input) const noexcept {
     if (input == nullptr) return nullptr;
-    if (holder_granule_ == 0) return static_cast<const float*>(input);
+    if (holder_granule_ == 0) return input;
     if (dims.nbDims != 1 || dims.d[0] <= 0) return nullptr;
     const uint64_t granule = static_cast<uint64_t>(holder_granule_);
     const uint64_t holder_bytes =
@@ -583,15 +614,15 @@ class RowGatherPlugin final : public nvinfer1::IPluginV3,
     }
     const uintptr_t address = reinterpret_cast<uintptr_t>(input);
     const uintptr_t segment = (address + granule - 1) & ~(granule - 1);
-    return reinterpret_cast<const float*>(
-        reinterpret_cast<const uint8_t*>(segment) + weight_offset_);
+    return reinterpret_cast<const uint8_t*>(segment) + weight_offset_;
   }
 
   int32_t rows_;
   int32_t columns_;
   int64_t weight_offset_;
   int64_t holder_granule_;
-  std::array<nvinfer1::PluginField, kGatherFields> fields_;
+  int32_t int8_table_;
+  std::array<nvinfer1::PluginField, kMaxGatherFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
 
@@ -604,8 +635,9 @@ class RowGatherPluginCreator final : public nvinfer1::IPluginCreatorV3One {
             {kWeightOffsetField, nullptr, nvinfer1::PluginFieldType::kINT64, 1},
             {kHolderGranuleField, nullptr, nvinfer1::PluginFieldType::kINT64,
              1},
+            {kInt8TableField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
         }},
-        field_collection_{kGatherFields, fields_.data()} {}
+        field_collection_{kMaxGatherFields, fields_.data()} {}
 
   nvinfer1::IPluginV3* createPlugin(
       const char* name, const nvinfer1::PluginFieldCollection* fields,
@@ -613,7 +645,7 @@ class RowGatherPluginCreator final : public nvinfer1::IPluginCreatorV3One {
     static_cast<void>(name);
     static_cast<void>(phase);
     if (fields == nullptr || fields->fields == nullptr) return nullptr;
-    int32_t rows = 0, columns = 0;
+    int32_t rows = 0, columns = 0, int8_table = 0;
     int64_t weight_offset = 0, holder_granule = 0;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& f = fields->fields[i];
@@ -626,9 +658,11 @@ class RowGatherPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         const int32_t v = *static_cast<const int32_t*>(f.data);
         if (std::strcmp(f.name, kRowsField) == 0) rows = v;
         if (std::strcmp(f.name, kColumnsField) == 0) columns = v;
+        if (std::strcmp(f.name, kInt8TableField) == 0) int8_table = v;
       }
     }
-    return CreateRowGatherPlugin(rows, columns, weight_offset, holder_granule);
+    return CreateRowGatherPlugin(rows, columns, weight_offset, holder_granule,
+                                 int8_table != 0);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -645,7 +679,7 @@ class RowGatherPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
-  std::array<nvinfer1::PluginField, kGatherFields> fields_;
+  std::array<nvinfer1::PluginField, kMaxGatherFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
 
@@ -653,7 +687,8 @@ class RowGatherPluginCreator final : public nvinfer1::IPluginCreatorV3One {
 
 nvinfer1::IPluginV3* CreateRowGatherPlugin(int32_t rows, int32_t columns,
                                            int64_t weight_offset,
-                                           int64_t holder_granule) noexcept {
+                                           int64_t holder_granule,
+                                           bool int8_table) noexcept {
   if (rows <= 0 || columns <= 0 || columns % 4 != 0) return nullptr;
   if (holder_granule == 0 ? weight_offset != 0
                           : (holder_granule < 16 ||
@@ -662,7 +697,7 @@ nvinfer1::IPluginV3* CreateRowGatherPlugin(int32_t rows, int32_t columns,
     return nullptr;
   }
   return new (std::nothrow)
-      RowGatherPlugin(rows, columns, weight_offset, holder_granule);
+      RowGatherPlugin(rows, columns, weight_offset, holder_granule, int8_table);
 }
 
 REGISTER_TENSORRT_PLUGIN(RowGatherPluginCreator);

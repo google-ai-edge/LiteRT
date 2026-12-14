@@ -13,10 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 
-load("@org_tensorflow//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("@org_tensorflow//tensorflow:tensorflow.bzl", "py_test")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable", "if_portable", "pybind_extension")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -67,9 +67,10 @@ pybind_extension(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "metrics_wrapper",
     srcs = ["wrapper/metrics_wrapper.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":_pywrap_tensorflow_lite_metrics_wrapper",
         "//tflite/converter/metrics:converter_error_data_proto_py",
@@ -92,10 +93,11 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "metrics_interface",
     srcs = ["metrics_interface.py"],
     compatible_with = get_compatible_with_portable(),
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
 )
 
@@ -112,10 +114,11 @@ genrule(
     compatible_with = get_compatible_with_portable(),
 )
 
-pytype_strict_library(
+py_library(
     name = "metrics",
     srcs = ["metrics.py"],
     compatible_with = get_compatible_with_portable(),
+    # copybara:uncomment type_checking = True,
     visibility = ["//tflite:__subpackages__"],
     deps = if_portable(
         if_false = [

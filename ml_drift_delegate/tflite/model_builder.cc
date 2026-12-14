@@ -2737,6 +2737,12 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       AddOpWithBroadcastReshape(operation_type_, tflite_node, reader, graph);
       return;
     }
+    ::ml_drift::Value* reshaped_runtime_value = nullptr;
+    if (IsTwoArgumentOperation() &&
+        reader->IsConstantTensor(0) != reader->IsConstantTensor(1)) {
+      reshaped_runtime_value =
+          MaybeReshapeRuntimeInputForConstBroadcast(reader, graph);
+    }
     ::ml_drift::Node* node = graph->NewNode();
     node->operation.type = ToString(operation_type_);
     if (operation_type_ == ::ml_drift::OperationType::kAdd) {
@@ -2813,7 +2819,8 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       graph->AddConsumer(node->id, input1->id);
     } else if (IsTwoArgumentOperation()) {
       ::ml_drift::ElementwiseAttributes attr;
-      ParseInputsWithConstTensor(node, reader, graph, &attr.param);
+      ParseInputsWithConstTensor(node, reader, graph, &attr.param,
+                                 reshaped_runtime_value);
       attr.runtime_tensor_is_second =
           tflite::IsConstantTensor(reader->GetInputTensor(0));
       node->operation.attributes = std::move(attr);
@@ -3055,7 +3062,14 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       return false;
     }
     if (!convertible_to_f32) return true;
-    if (IsLinearConvertible(constant_dims)) {
+    TfLiteTensor* output_tensor = nullptr;
+    if (tflite::GetOutputSafe(context, tflite_node, 0, &output_tensor) !=
+            kTfLiteOk ||
+        output_tensor->dims == nullptr) {
+      ABSL_LOG(ERROR) << "Couldn't get the output tensor.";
+      return false;
+    }
+    if (output_tensor->dims->size >= 2 && IsLinearConvertible(constant_dims)) {
       if (IsLinearFloat32Convertible(constant_tensor)) return true;
       ABSL_LOG(ERROR) << GetTensorDebugString(constant_tensor)
                       << " isn't linear-convertible.";
@@ -3111,19 +3125,54 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
   // Specialization of TfLIteTensorToTensor<Tensor<::ml_drift::BHWC,
   // DataType::FLOAT32>>.
   static ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
-  ConvertToBhwcFloat32Tensor(const TfLiteTensor* tfl_tensor) {
+  ConvertToBhwcFloat32Tensor(const TfLiteTensor* tfl_tensor, int target_rank) {
     ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
         mld_tensor;
     mld_tensor.data.resize(tflite::NumElements(tfl_tensor));
     CopyFloat32Data(tfl_tensor, &mld_tensor.data[0]);
-    mld_tensor.shape = ExtractTensorShape(tfl_tensor);
+    mld_tensor.shape =
+        ExtractTensorShapeWithTfLiteBroadcast(tfl_tensor, target_rank);
     return mld_tensor;
+  }
+
+  // When a lower-rank runtime input broadcasts against a higher-rank constant,
+  // inserts a kReshape node to align the runtime input's axes with the output
+  // rank under TFLite right-aligned broadcasting rules.
+  static ::ml_drift::Value* MaybeReshapeRuntimeInputForConstBroadcast(
+      ObjectReader* reader, ::ml_drift::GraphFloat32* graph) {
+    const int runtime_idx = reader->IsConstantTensor(0) ? 1 : 0;
+    const int runtime_rank = reader->GetInputTensor(runtime_idx)->dims->size;
+    const int output_rank = reader->GetOutputTensor(0)->dims->size;
+    if (runtime_rank >= output_rank) return nullptr;
+
+    // Call ReadValue before reading tensor shapes because ReadValue may
+    // reallocate context->tensors for quantized runtime tensors.
+    ::ml_drift::Value* runtime_value = reader->ReadValue(runtime_idx);
+    const ::ml_drift::BHWC aligned_shape =
+        ExtractTensorShapeWithTfLiteBroadcast(
+            reader->GetInputTensor(runtime_idx), output_rank);
+    if (runtime_value->tensor.shape == aligned_shape) return nullptr;
+
+    ::ml_drift::Node* reshape_node = graph->NewNode();
+    reshape_node->operation.type =
+        ToString(::ml_drift::OperationType::kReshape);
+    ::ml_drift::ReshapeAttributes reshape_attr;
+    reshape_attr.new_shape = aligned_shape;
+    reshape_node->operation.attributes = std::move(reshape_attr);
+    graph->AddConsumer(reshape_node->id, runtime_value->id);
+    ::ml_drift::Value* reshaped_value = graph->NewValue();
+    reshaped_value->tensor.type = runtime_value->tensor.type;
+    reshaped_value->tensor.shape = aligned_shape;
+    reshaped_value->quant_params = runtime_value->quant_params;
+    graph->SetProducer(reshape_node->id, reshaped_value->id);
+    return reshaped_value;
   }
 
   static void ParseInputsWithConstTensor(
       ::ml_drift::Node* node, ObjectReader* reader,
       ::ml_drift::GraphFloat32* graph,
-      ::ml_drift::TensorOrScalar* tensor_or_scalar) {
+      ::ml_drift::TensorOrScalar* tensor_or_scalar,
+      ::ml_drift::Value* runtime_value_override = nullptr) {
     // Determine runtime/constant tensors.
     const TfLiteTensor* input0 = reader->GetInputTensor(0);
     const TfLiteTensor* input1 = reader->GetInputTensor(1);
@@ -3151,7 +3200,12 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       constant_tensor = input1;
     }
 
-    reader->AddInput(node, runtime_tensor_index);
+    if (runtime_value_override != nullptr) {
+      graph->AddConsumer(node->id, runtime_value_override->id);
+    } else {
+      reader->AddInput(node, runtime_tensor_index);
+      constant_tensor = reader->GetInputTensor(constant_tensor_index);
+    }
     const TfLiteIntArray* constant_dims = constant_tensor->dims;
     const bool convertible_to_f32 =
         constant_tensor->type == kTfLiteFloat32 ||
@@ -3187,7 +3241,10 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       }
       return;
     }
-    if (IsLinearConvertible(constant_dims)) {
+    const int output_rank = reader->GetOutputTensor(0)->dims->size;
+    // Tensor<Linear> indexes C, which matches the last TFLite dim only when
+    // output rank >= 2 (1D tensors map their sole dimension to B, with C = 1).
+    if (output_rank >= 2 && IsLinearConvertible(constant_dims)) {
       ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>
           tensor = ConvertToLinearFloat32Tensor(constant_tensor);
       *tensor_or_scalar = std::move(tensor);
@@ -3195,13 +3252,7 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
     }
     if (constant_dims->size < 5) {
       ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
-          tensor = ConvertToBhwcFloat32Tensor(constant_tensor);
-      if (constant_dims->size == 2) {
-        tensor.shape = ::ml_drift::BHWC(1, 1, tensor.shape.b, tensor.shape.c);
-      } else if (constant_dims->size == 3) {
-        tensor.shape =
-            ::ml_drift::BHWC(1, tensor.shape.b, tensor.shape.w, tensor.shape.c);
-      }
+          tensor = ConvertToBhwcFloat32Tensor(constant_tensor, output_rank);
       *tensor_or_scalar = std::move(tensor);
     }
   }
@@ -3303,11 +3354,12 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
     return tflite_tensor->dims->size < 5;
   }
 
-  // Extracts shape from TfLiteTensor. And expand the shape to 4D based on the
-  // broadcasting needs.
+  // Extracts shape from TfLiteTensor and pads with leading 1s to match
+  // target_rank (up to 4D) under TFLite right-aligned broadcasting rules.
   static ::ml_drift::BHWC ExtractTensorShapeWithTfLiteBroadcast(
-      const TfLiteTensor* tflite_tensor) {
+      const TfLiteTensor* tflite_tensor, int target_rank = 4) {
     const TfLiteIntArray* dims = tflite_tensor->dims;
+    if (dims->size >= target_rank) return ExtractTensorShape(tflite_tensor);
     if (dims->size == 0) return ::ml_drift::BHWC(1, 1, 1, 1);
     if (dims->size == 1) return ::ml_drift::BHWC(1, 1, 1, dims->data[0]);
     if (dims->size == 2)
@@ -3417,7 +3469,15 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       if (constant_dims->size <= 0 || tflite::NumElements(constant_dims) == 1) {
         return absl::OkStatus();
       }
-      if (IsLinearConvertible(constant_dims)) {
+      TfLiteTensor* output_tensor = nullptr;
+      if (tflite::GetOutputSafe(context, tflite_node, 0, &output_tensor) !=
+              kTfLiteOk ||
+          output_tensor->dims == nullptr) {
+        return absl::InvalidArgumentError(
+            "Couldn't get the output tensor for " + opname);
+      }
+      if (output_tensor->dims->size >= 2 &&
+          IsLinearConvertible(constant_dims)) {
         ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>
             tensor;
         ABSL_RETURN_IF_ERROR(PreCheckTensorToTensor(constant_tensor, &tensor));
@@ -3436,6 +3496,22 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
 
   ::ml_drift::OperationType operation_type_;
 };
+
+absl::Status ValidateWeightsShared(const TfLiteContext* context,
+                                   int weights_tensor_idx) {
+  const auto* subgraph =
+      static_cast<const ::tflite::Subgraph*>(context->impl_);
+  const bool is_shared =
+      subgraph != nullptr &&
+      (subgraph->GetTensorBufferIdentifiers().count(weights_tensor_idx) > 0 ||
+       subgraph->GetExternalTensorBufferIdentifiers().count(
+           weights_tensor_idx) > 0);
+  if (!is_shared) {
+    return absl::InvalidArgumentError(
+        "EMBEDDING_LOOKUP: Use external weights for blockwise quantization.");
+  }
+  return absl::OkStatus();
+}
 
 class EmbeddingLookupOperationParser : public TFLiteOperationParser {
   enum { kInputSrcId, kInputWeightsId, kInputScaleId, kInputZeroPointId };
@@ -3469,20 +3545,24 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
           GetTensorId(context, node, kInputWeightsId, &weights_tensor_idx));
       ABSL_RETURN_IF_ERROR(
           PreCheckReadQuantizedValueByTensorIdx(context, weights_tensor_idx));
-      if (weights_tensor->quantization.type == kTfLiteBlockwiseQuantization) {
+      if (weights_tensor->quantization.type == kTfLiteBlockwiseQuantizationV2) {
         const auto* subgraph =
             static_cast<const ::tflite::Subgraph*>(context->impl_);
-        const bool is_shared =
+        const bool is_external_weight =
             subgraph != nullptr &&
-            (subgraph->GetTensorBufferIdentifiers().count(weights_tensor_idx) >
-                 0 ||
-             subgraph->GetExternalTensorBufferIdentifiers().count(
-                 weights_tensor_idx) > 0);
-        if (!is_shared) {
+            subgraph->GetExternalTensorBufferIdentifiers().count(
+                weights_tensor_idx) > 0;
+        if (!tflite::IsConstantTensor(weights_tensor) && !is_external_weight) {
           return absl::InvalidArgumentError(
-              "EMBEDDING_LOOKUP: Use external weights for blockwise "
+              "EMBEDDING_LOOKUP: Expected constant weights for N-D blockwise "
               "quantization.");
         }
+        ABSL_RETURN_IF_ERROR(ValidateBlockwiseV2EmbeddingWeights(
+            context->tensors, context->tensors_size, *weights_tensor));
+      } else if (weights_tensor->quantization.type ==
+                 kTfLiteBlockwiseQuantization) {
+        ABSL_RETURN_IF_ERROR(
+            ValidateWeightsShared(context, weights_tensor_idx));
       }
     } else if (weights_tensor->type != kTfLiteFloat32) {
       return absl::InvalidArgumentError(
@@ -3547,6 +3627,16 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
                 weights_tensor.quantization.params);
         attr.scale_zp_shape.i =
             attr.original_weights_shape.i / qparams->blocksize;
+      } else if (weights_tensor.quantization.type ==
+                 kTfLiteBlockwiseQuantizationV2) {
+        const absl::StatusOr<BlockwiseV2Params> params = GetBlockwiseV2Params(
+            reader->GetTensors().data(), reader->GetTensors().size(),
+            weights_tensor);
+        ABSL_QCHECK_OK(params.status());
+        BlockwiseV2WeightsInfo info;
+        ABSL_QCHECK_OK(
+            GetBlockwiseV2WeightsInfo(weights_tensor, *params, &info));
+        attr.scale_zp_shape = info.scale_shape;
       }
 
       graph->AddConsumer(node->id, weights_val->id);
@@ -3556,23 +3646,27 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
                               /*layout=*/std::nullopt);
       node->operation.attributes = std::move(attr);
     } else {
-      TfLiteAffineQuantization* quantization_data = nullptr;
-      if (weights_tensor.quantization.type == kTfLiteAffineQuantization) {
-        quantization_data = reinterpret_cast<TfLiteAffineQuantization*>(
-            weights_tensor.quantization.params);
-      } else if (weights_tensor.quantization.type ==
-                 kTfLiteBlockwiseQuantization) {
-        ABSL_LOG(FATAL) << "EMBEDDING_LOOKUP: Use external weights for "
-                           "blockwise quantization.";
-      }
-      if (weights_tensor.type == kTfLiteInt8) {
-        SetInt8Attributes(reader, node, quantization_data);
-      } else if (weights_tensor.type == kTfLiteInt4) {
-        SetInt4Attributes(reader, node, quantization_data);
-      } else if (weights_tensor.type == kTfLiteInt2) {
-        SetInt2Attributes(reader, node, quantization_data);
-      } else if (weights_tensor.type == kTfLiteFloat32) {
-        SetFloat32Attributes(reader, node, quantization_data);
+      if (weights_tensor.quantization.type == kTfLiteBlockwiseQuantizationV2) {
+        SetBlockwiseV2Attributes(reader, node, weights_tensor);
+      } else {
+        TfLiteAffineQuantization* quantization_data = nullptr;
+        if (weights_tensor.quantization.type == kTfLiteAffineQuantization) {
+          quantization_data = reinterpret_cast<TfLiteAffineQuantization*>(
+              weights_tensor.quantization.params);
+        } else if (weights_tensor.quantization.type ==
+                   kTfLiteBlockwiseQuantization) {
+          ABSL_LOG(FATAL) << "EMBEDDING_LOOKUP: Use external weights for "
+                             "blockwise quantization.";
+        }
+        if (weights_tensor.type == kTfLiteInt8) {
+          SetInt8Attributes(reader, node, quantization_data);
+        } else if (weights_tensor.type == kTfLiteInt4) {
+          SetInt4Attributes(reader, node, quantization_data);
+        } else if (weights_tensor.type == kTfLiteInt2) {
+          SetInt2Attributes(reader, node, quantization_data);
+        } else if (weights_tensor.type == kTfLiteFloat32) {
+          SetFloat32Attributes(reader, node, quantization_data);
+        }
       }
     }
 
@@ -3580,6 +3674,53 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
   }
 
  private:
+  void SetBlockwiseV2Attributes(ObjectReader* reader, ::ml_drift::Node* node,
+                                const TfLiteTensor& weights_tensor) {
+    const absl::StatusOr<BlockwiseV2Params> params = GetBlockwiseV2Params(
+        reader->GetTensors().data(), reader->GetTensors().size(),
+        weights_tensor);
+    ABSL_QCHECK_OK(params.status());
+    BlockwiseV2WeightsInfo info;
+    ABSL_QCHECK_OK(GetBlockwiseV2WeightsInfo(weights_tensor, *params, &info));
+
+    ::ml_drift::EmbeddingLookupAttributes attr;
+    attr.original_weights_shape = info.weights_shape;
+    attr.weights_scale.shape = info.scale_shape;
+    attr.weights_scale.data =
+        ReadBlockwiseV2WeightsParam(weights_tensor, *params->scale, info);
+    attr.weights_zero_point.shape = info.scale_shape;
+    attr.weights_zero_point.data =
+        params->zero_point != nullptr
+            ? ReadBlockwiseV2WeightsParam(weights_tensor, *params->zero_point,
+                                          info)
+            : std::vector<float>(info.scale_shape.DimensionsProduct(), 0.0f);
+
+    if (weights_tensor.type == kTfLiteInt8) {
+      ::ml_drift::Tensor<::ml_drift::HW, ::ml_drift::DataType::kInt8>
+          lookup_tensor;
+      reader->ReadTensor(1, &lookup_tensor, ReadTensorFlags::kExtraBytes);
+      attr.weights_type =
+          ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt8;
+      auto& weights = attr.weights.emplace<
+          ::ml_drift::Tensor<::ml_drift::OHWI, ::ml_drift::DataType::kInt8>>();
+      weights.shape = info.weights_shape;
+      weights.data = std::move(lookup_tensor.data);
+    } else {
+      ::ml_drift::Tensor<::ml_drift::HW, ::ml_drift::DataType::kUint8>
+          lookup_tensor;
+      reader->ReadTensor(1, &lookup_tensor, ReadTensorFlags::kExtraBytes);
+      attr.weights_type =
+          weights_tensor.type == kTfLiteInt4
+              ? ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt4
+              : ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt2;
+      auto& weights = attr.weights.emplace<
+          ::ml_drift::Tensor<::ml_drift::OHWI, ::ml_drift::DataType::kUint8>>();
+      weights.shape = info.weights_shape;
+      weights.data = std::move(lookup_tensor.data);
+    }
+    node->operation.attributes = std::move(attr);
+  }
+
   // TODO: b/352629255 - Refactor the code to remove duplication.
   void SetInt2Attributes(ObjectReader* reader, ::ml_drift::Node* node,
                          TfLiteAffineQuantization* quantization_data) {
@@ -8303,6 +8444,19 @@ absl::Status BuildModelEnforceIO(
   ABSL_RETURN_IF_ERROR(PrecreateIOTensors(
       context, graph, output_ids, quant_conversion_map, &tensor_to_value,
       /*is_output=*/true));
+  const absl::flat_hash_set<int> fp16_quantized_tensor_ids =
+      quant_conversion_map != nullptr
+          ? FindFp16QuantizedTensorIds(
+                *context, *delegate_params, filtered_input_ids, output_ids,
+                [&](int id) {
+                  if (shared_tensors == nullptr) return false;
+                  const size_t uid = static_cast<size_t>(id);
+                  return (tensor_to_buffer_id_map != nullptr &&
+                          tensor_to_buffer_id_map->count(uid) > 0) ||
+                         (tensor_to_external_buffer_id_map != nullptr &&
+                          tensor_to_external_buffer_id_map->count(uid) > 0);
+                })
+          : absl::flat_hash_set<int>{};
   for (int i = 0; i < operations.size(); ++i) {
     TfLiteNode* tflite_node;
     TfLiteRegistration* registration;
@@ -8311,7 +8465,8 @@ absl::Status BuildModelEnforceIO(
         &tflite_node, &registration));
     ObjectReader reader(graph, context, tflite_node, &tensor_to_value,
                         quant_conversion_map, tensor_to_buffer_id_map,
-                        tensor_to_external_buffer_id_map, shared_tensors);
+                        tensor_to_external_buffer_id_map, shared_tensors,
+                        &fp16_quantized_tensor_ids);
     operations[i]->Parse(tflite_node, registration, graph, &reader);
     absl::flat_hash_map<int, ::ml_drift::ValueId>
         new_value_for_variable_input_tensors =

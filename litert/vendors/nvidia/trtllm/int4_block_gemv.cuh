@@ -106,6 +106,28 @@ __device__ __forceinline__ float Nibble(uint32_t word, int index) {
   return static_cast<float>(static_cast<int>((bits ^ 8u) - 8u));
 }
 
+// INT2 code `index` of `crumbs` (bits [2 index, 2 index + 2)) as its
+// two's-complement value q.
+__device__ __forceinline__ float Crumb(uint32_t crumbs, int index) {
+  const uint32_t bits = (crumbs >> (2 * index)) & 0x3u;
+  return static_cast<float>(static_cast<int>((bits ^ 2u) - 2u));
+}
+
+// An INT2 weight times its block's scale s is fmaf(q, mul, add) with these
+// two per-block values: the FP32 value Nibble(n) * s of the nibble n a
+// loader widens the code to, bit for bit. n is q, or with `centered` 2q + 1,
+// and (2q + 1) s = q (s + s) + s as reals with s + s exact, so both round the
+// same real once; the -0.0f addend leaves a zero product its sign where
+// there is no s to add (q s itself, and every product with a zero scale).
+// s + s is finite for every scale the compact format holds (a finite FP16
+// maximum times 255ths).
+__device__ __forceinline__ float CrumbMul(float s, int centered) {
+  return centered != 0 ? s + s : s;
+}
+__device__ __forceinline__ float CrumbAdd(float s, int centered) {
+  return centered != 0 && s != 0.0f ? s : -0.0f;
+}
+
 // With programmatic dependent launch, the point before which a kernel may
 // not read what the kernel before it wrote: a no-op for a kernel launched
 // without the dependency.
@@ -124,14 +146,21 @@ __device__ __forceinline__ void WaitForKernelBefore() {
 // row's RMS after the reduction. With kDependentLaunch, the thread's first
 // weights are asked for before the wait on the kernel before: the weights
 // are not its output, the activations are.
+// Explicit-tid variant of AccumulateTile: `tid` replaces `threadIdx.x` so a
+// multi-warp CTA (e.g. one warp per routed slot in MoeDownFusedKernel) can assign
+// distinct warps independent tiles using local lane indices `0..Threads-1`.
+// With kBits 2 the tile's weights are INT2 crumbs, 8 bytes per block and row,
+// with compact scales and no fused norm: a weight is the FP32 value its
+// widened nibble gives (CrumbMul, `centered`), and the blocks, the products
+// and their order are the INT4 ones, so the sums have the INT4 tile's bits.
 template <typename T, int Rows, int Threads, int TileRows = kTileRows,
-          bool kCompact = false, bool kDependentLaunch = false>
-__device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
-                                               const ActivationRows<T>& act,
-                                               int input_size,
-                                               float acc[Rows][TileRows],
-                                               const float* norm_scale = nullptr,
-                                               float* squares = nullptr) {
+          bool kCompact = false, bool kDependentLaunch = false, int kBits = 4>
+__device__ __forceinline__ void AccumulateTileWithTid(
+    const WeightTile& tile, const ActivationRows<T>& act, int input_size,
+    int tid, float acc[Rows][TileRows], const float* norm_scale = nullptr,
+    float* squares = nullptr, int centered = 0) {
+  static_assert(kBits == 4 || (kBits == 2 && kCompact && !kDependentLaunch),
+                "INT2 tiles carry compact scales");
   const int blocks = input_size / kBlock;
   const T* rows[Rows];
 #pragma unroll
@@ -149,7 +178,56 @@ __device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
                        : __float2half(0.0f);
     }
   }
-  for (int b = threadIdx.x; b < blocks; b += Threads) {
+  if constexpr (kBits == 2) {
+    for (int b = tid; b < blocks; b += Threads) {
+      // The block's 32 crumbs of each row: .x columns 0 to 15, .y 16 to 31.
+      uint2 words[TileRows];
+      float mul[TileRows];
+      float add[TileRows];
+#pragma unroll
+      for (int i = 0; i < TileRows; ++i) {
+        // A zero crumb is not a zero weight when centered: the zero scale
+        // is what keeps a row past the tile out of the sums.
+        float scale = 0.0f;
+        words[i] = make_uint2(0, 0);
+        if (i < tile.valid_rows) {
+          words[i] = __ldg(reinterpret_cast<const uint2*>(
+              tile.weights + i * tile.weight_stride + b * (kBlock / 4)));
+          scale = __half2float(row_max[i]) * (1.0f / 255.0f) *
+                  static_cast<float>(
+                      __ldg(tile.fractions + i * tile.scale_stride + b));
+        }
+        mul[i] = CrumbMul(scale, centered);
+        add[i] = CrumbAdd(scale, centered);
+      }
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        float2 pairs[Rows][4];
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+          LoadPairs<T>(rows[r] + b * kBlock + w * 8, pairs[r]);
+        }
+#pragma unroll
+        for (int i = 0; i < TileRows; ++i) {
+          // Columns 8w to 8w + 7, as an INT4 word holds them.
+          const uint32_t crumbs =
+              (w < 2 ? words[i].x : words[i].y) >> (16 * (w & 1));
+#pragma unroll
+          for (int n = 0; n < 4; ++n) {
+            const float w0 = fmaf(Crumb(crumbs, 2 * n), mul[i], add[i]);
+            const float w1 = fmaf(Crumb(crumbs, 2 * n + 1), mul[i], add[i]);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+              acc[r][i] = fmaf(pairs[r][n].x, w0, acc[r][i]);
+              acc[r][i] = fmaf(pairs[r][n].y, w1, acc[r][i]);
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+  for (int b = tid; b < blocks; b += Threads) {
     uint4 words[TileRows];
     float scales[TileRows];
 #pragma unroll
@@ -170,7 +248,7 @@ __device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
       }
     }
     if constexpr (kDependentLaunch) {
-      if (b == threadIdx.x) WaitForKernelBefore();
+      if (b == tid) WaitForKernelBefore();
     }
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
@@ -215,15 +293,28 @@ __device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
   }
 }
 
-// Reduces acc over the CTA: afterwards thread 0 holds the tile sums in
-// acc[r][i] (other threads: unspecified). `warp_sums` is shared memory of
-// Rows * kTileRows * (Threads / 32) floats, unused by a single warp.
+template <typename T, int Rows, int Threads, int TileRows = kTileRows,
+          bool kCompact = false, bool kDependentLaunch = false, int kBits = 4>
+__device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
+                                               const ActivationRows<T>& act,
+                                               int input_size,
+                                               float acc[Rows][TileRows],
+                                               const float* norm_scale = nullptr,
+                                               float* squares = nullptr,
+                                               int centered = 0) {
+  AccumulateTileWithTid<T, Rows, Threads, TileRows, kCompact, kDependentLaunch,
+                        kBits>(tile, act, input_size, threadIdx.x, acc,
+                               norm_scale, squares, centered);
+}
+
+// Explicit-tid variant of ReduceTile: afterwards local `tid == 0` holds the
+// tile sums in acc[r][i]. `warp_sums` is unused when `Threads <= kWarpSize`.
 template <int Rows, int Threads, int TileRows = kTileRows>
-__device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
-                                           float* warp_sums) {
+__device__ __forceinline__ void ReduceTileWithTid(float acc[Rows][TileRows],
+                                                  float* warp_sums, int tid) {
   constexpr int kWarps = Threads / kWarpSize;
-  const int lane = threadIdx.x % kWarpSize;
-  const int warp = threadIdx.x / kWarpSize;
+  const int lane = tid % kWarpSize;
+  const int warp = tid / kWarpSize;
 #pragma unroll
   for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
 #pragma unroll
@@ -245,7 +336,7 @@ __device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
       }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {
 #pragma unroll
@@ -256,6 +347,71 @@ __device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
             sum += warp_sums[(r * TileRows + i) * kWarps + source];
           }
           acc[r][i] = sum;
+        }
+      }
+    }
+  }
+}
+
+// Reduces acc over the CTA: afterwards thread 0 holds the tile sums in
+// acc[r][i] (other threads: unspecified). `warp_sums` is shared memory of
+// Rows * kTileRows * (Threads / 32) floats, unused by a single warp.
+template <int Rows, int Threads, int TileRows = kTileRows>
+__device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
+                                           float* warp_sums) {
+  ReduceTileWithTid<Rows, Threads, TileRows>(acc, warp_sums, threadIdx.x);
+}
+
+// Dual-tile reduction sharing one warp-reduce barrier across `acc0` and
+// `acc1`; preserves exact per-tile reduction order. `warp_sums` holds
+// 2 * Rows * TileRows * (Threads / 32) floats (unused when `Threads <= 32`).
+template <int Rows, int Threads, int TileRows = kTileRows>
+__device__ __forceinline__ void ReduceTile2(float acc0[Rows][TileRows],
+                                            float acc1[Rows][TileRows],
+                                            float* warp_sums) {
+  constexpr int kWarps = Threads / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  const int warp = threadIdx.x / kWarpSize;
+#pragma unroll
+  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int i = 0; i < TileRows; ++i) {
+        acc0[r][i] += __shfl_down_sync(kFullWarpMask, acc0[r][i], offset);
+        acc1[r][i] += __shfl_down_sync(kFullWarpMask, acc1[r][i], offset);
+      }
+    }
+  }
+  if constexpr (kWarps > 1) {
+    if (lane == 0) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int i = 0; i < TileRows; ++i) {
+          warp_sums[(r * TileRows + i) * kWarps + warp] = acc0[r][i];
+          warp_sums[(Rows * TileRows + r * TileRows + i) * kWarps + warp] =
+              acc1[r][i];
+        }
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int i = 0; i < TileRows; ++i) {
+          float sum0 = 0.0f;
+          float sum1 = 0.0f;
+#pragma unroll
+          for (int source = 0; source < kWarps; ++source) {
+            sum0 += warp_sums[(r * TileRows + i) * kWarps + source];
+            sum1 +=
+                warp_sums[(Rows * TileRows + r * TileRows + i) * kWarps +
+                          source];
+          }
+          acc0[r][i] = sum0;
+          acc1[r][i] = sum1;
         }
       }
     }
@@ -309,6 +465,27 @@ __device__ __forceinline__ float Gelu(float x, int gate) {
   return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
 }
 
+// Softcap helper: c * tanh(x / c) when c > 0, identity when c == 0.
+__device__ __forceinline__ float Softcap(float x, float cap) {
+  return cap > 0.0f ? cap * tanhf(x / cap) : x;
+}
+
+// Gated activation with optional softcaps (SiLU, gate == 3, when active):
+//   cap(gate, gate_softcap) * sigmoid(gate) * cap(up, up_softcap)
+// Notice sigmoid is evaluated on the uncapped gate value.
+__device__ __forceinline__ float ActivateGateUp(float gate_val, float up_val,
+                                                int gate, float gate_softcap,
+                                                float up_softcap) {
+  if (gate_softcap == 0.0f && up_softcap == 0.0f) {
+    return Gelu(gate_val, gate) * up_val;
+  }
+  const float g_cap = Softcap(gate_val, gate_softcap);
+  const float u_cap = Softcap(up_val, up_softcap);
+  const float g_act = gate_softcap > 0.0f ? g_cap / (1.0f + __expf(-gate_val))
+                                          : Gelu(gate_val, gate);
+  return g_act * u_cap;
+}
+
 // --- A verify step's rows on the tensor cores --------------------------------
 //
 // Two or more activation rows (a verify step's) times tiles of kMmaTile
@@ -348,6 +525,27 @@ __device__ __forceinline__ void NibblePairs(uint32_t word, uint32_t pairs[4]) {
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const uint32_t bits = ((word >> (4 * j)) & 0x000f000fu) ^ 0x43084308u;
+    const __nv_bfloat162 value =
+        __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&bits), bias);
+    pairs[j] = *reinterpret_cast<const uint32_t*>(&value);
+  }
+}
+
+// Eight INT2 crumbs in half `half` (0: bytes 0..1, 1: bytes 2..3) of `word` as
+// BF16 pairs of exact integers, pair j holding crumbs j (low half) and j + 4:
+// two's-complement q, or with `centered` 2q + 1. The per-launch constants are
+// mask = 0x00030003u << centered, flip = centered ? 0x43054305u : 0x43024302u,
+// and bias = BF16 pair of (centered ? 132.0f : 130.0f).
+__device__ __forceinline__ void CrumbPairs(uint32_t word, int half,
+                                           int centered, uint32_t mask,
+                                           uint32_t flip, __nv_bfloat162 bias,
+                                           uint32_t pairs[4]) {
+  // Bytes {b0, 0, b1, 0} of the half: crumb j at bits 2j, j + 4 at 16 + 2j.
+  const uint32_t wide =
+      __byte_perm(word, 0u, half != 0 ? 0x4342u : 0x4140u) << centered;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t bits = ((wide >> (2 * j)) & mask) ^ flip;
     const __nv_bfloat162 value =
         __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&bits), bias);
     pairs[j] = *reinterpret_cast<const uint32_t*>(&value);
@@ -432,6 +630,40 @@ __device__ __forceinline__ int SwizzledBlock(int row, int block) {
   return block ^ ((row >> 1) & 3);
 }
 
+// Lane (g, c)'s block of a group starting at b0: its weights and scale. With
+// kBits == 2, the block's 8 bytes (uint2 v) stage as (v.x, v.x, v.y, v.y) so
+// lane (g, c) receives its 8 columns in half (c & 1) of the word ldmatrix
+// delivers.
+template <int kTiles, bool kCompact, int kBits>
+__device__ __forceinline__ void LoadMmaChunk(
+    const WeightTile (&tiles)[kTiles], const float (&row_max)[kTiles][2],
+    int blocks, int b0, int g, int c, uint4 (&chunk)[kTiles][2],
+    float (&scale)[kTiles][2]) {
+  const int b = b0 + c;
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = g + 8 * h;
+      chunk[t][h] = make_uint4(0, 0, 0, 0);
+      scale[t][h] = 0.0f;
+      if (b < blocks && r < tiles[t].valid_rows) {
+        if constexpr (kBits == 2) {
+          const uint2 v = __ldg(reinterpret_cast<const uint2*>(
+              tiles[t].weights + r * tiles[t].weight_stride +
+              b * (kBlock / 4)));
+          chunk[t][h] = make_uint4(v.x, v.x, v.y, v.y);
+        } else {
+          chunk[t][h] = __ldg(reinterpret_cast<const uint4*>(
+              tiles[t].weights + r * tiles[t].weight_stride +
+              b * (kBlock / 2)));
+        }
+        scale[t][h] = RowScale<kCompact>(tiles[t], r, b, row_max[t][h]);
+      }
+    }
+  }
+}
+
 // Accumulates, for activation rows 0 to count - 1 of `act` and kTiles weight
 // tiles of kMmaTile rows, the sums over the input blocks of the groups of
 // kMmaUnroll consecutive blocks first, first + step, ...: lane (g, c) adds to
@@ -444,9 +676,11 @@ __device__ __forceinline__ int SwizzledBlock(int row, int block) {
 // multiplied by norm_scale on the way in and the lane's sum of squares of its
 // raw values of row g goes to *squares (each of a row's values is one lane's
 // of one block). With kPreSplit the rows are split already (act.lo): the
-// same fragments as SplitFragment's, read instead of computed.
+// same fragments as SplitFragment's, read instead of computed. With kBits 2
+// the tiles hold INT2 crumbs (8 bytes per block and row, compact scales, no
+// fused norm), decoded to the exact BF16 integers of the widened nibbles.
 template <typename T, int kTiles, bool kCompact, bool kNorm,
-          bool kPreSplit = false>
+          bool kPreSplit = false, int kBits = 4>
 __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
                                               const ActivationRows<T>& act,
                                               int count, int input_size,
@@ -454,9 +688,12 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
                                               MmaStage<kTiles>& stage,
                                               float acc[kTiles][4],
                                               const float* norm_scale,
-                                              float* squares) {
+                                              float* squares,
+                                              int centered = 0) {
   static_assert(!kPreSplit || (std::is_same_v<T, __nv_bfloat16> && !kNorm),
                 "split rows are BF16 high and low parts, normed already");
+  static_assert(kBits == 4 || (kBits == 2 && kCompact && !kNorm),
+                "INT2 MMA tiles carry compact scales without a fused norm");
   constexpr bool kSplit = kSplitActivations<T, kNorm> || kPreSplit;
   const int lane = threadIdx.x % kWarpSize;
   const int g = lane / 4;
@@ -480,29 +717,18 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
       }
     }
   }
-  // Lane (g, c)'s block of a group starting at b0: its weights and scale.
-  const auto load = [&](int b0, uint4 (&chunk)[kTiles][2],
-                        float (&scale)[kTiles][2]) {
-    const int b = b0 + c;
-#pragma unroll
-    for (int t = 0; t < kTiles; ++t) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = g + 8 * h;
-        chunk[t][h] = make_uint4(0, 0, 0, 0);
-        scale[t][h] = 0.0f;
-        if (b < blocks && r < tiles[t].valid_rows) {
-          chunk[t][h] = __ldg(reinterpret_cast<const uint4*>(
-              tiles[t].weights + r * tiles[t].weight_stride + b * (kBlock / 2)));
-          scale[t][h] = RowScale<kCompact>(tiles[t], r, b, row_max[t][h]);
-        }
-      }
-    }
-  };
+  const uint32_t crumb_mask = 0x00030003u << centered;
+  const uint32_t crumb_flip = centered != 0 ? 0x43054305u : 0x43024302u;
+  const __nv_bfloat162 crumb_bias =
+      centered != 0 ? __floats2bfloat162_rn(132.0f, 132.0f)
+                    : __floats2bfloat162_rn(130.0f, 130.0f);
   int b0 = first * kMmaUnroll;
   uint4 chunk[kTiles][2];
   float scale[kTiles][2];
-  if (b0 < blocks) load(b0, chunk, scale);
+  if (b0 < blocks) {
+    LoadMmaChunk<kTiles, kCompact, kBits>(tiles, row_max, blocks, b0, g, c,
+                                          chunk, scale);
+  }
   for (; b0 < blocks; b0 += step * kMmaUnroll) {
 #pragma unroll
     for (int t = 0; t < kTiles; ++t) {
@@ -526,7 +752,10 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
       }
     }
     const int next = b0 + step * kMmaUnroll;
-    if (next < blocks) load(next, chunk, scale);
+    if (next < blocks) {
+      LoadMmaChunk<kTiles, kCompact, kBits>(tiles, row_max, blocks, next, g, c,
+                                            chunk, scale);
+    }
     __syncwarp();
     uint32_t words[kTiles][2][kMmaUnroll];
 #pragma unroll
@@ -581,8 +810,15 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
       for (int t = 0; t < kTiles; ++t) {
         uint32_t lo[4];
         uint32_t hi[4];
-        NibblePairs(words[t][0][u], lo);
-        NibblePairs(words[t][1][u], hi);
+        if constexpr (kBits == 2) {
+          CrumbPairs(words[t][0][u], c & 1, centered, crumb_mask, crumb_flip,
+                     crumb_bias, lo);
+          CrumbPairs(words[t][1][u], c & 1, centered, crumb_mask, crumb_flip,
+                     crumb_bias, hi);
+        } else {
+          NibblePairs(words[t][0][u], lo);
+          NibblePairs(words[t][1][u], hi);
+        }
         const uint32_t a0[4] = {lo[0], hi[0], lo[1], hi[1]};
         const uint32_t a1[4] = {lo[2], hi[2], lo[3], hi[3]};
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};

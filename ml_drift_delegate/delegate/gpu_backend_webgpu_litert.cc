@@ -46,7 +46,7 @@
 
 namespace {
 
-static bool sHasWebGpuError = false;
+bool sHasWebGpuError = false;
 
 void WebGpuError(const char* message) {
   sHasWebGpuError = true;

@@ -71,6 +71,7 @@ py_library(
     name = "environment",
     srcs = ["environment.py"],
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_litert_environment_wrapper",
@@ -84,6 +85,7 @@ py_library(
 #     tags = [
 #         "no_oss",
 #     ],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":_pywrap_litert_environment_wrapper",
 #         ":environment",

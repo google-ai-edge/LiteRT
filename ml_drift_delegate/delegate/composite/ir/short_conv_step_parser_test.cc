@@ -18,6 +18,7 @@
 #include <any>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -256,6 +257,126 @@ TEST(ShortConvStepOperationParserTest, IsSupportedChecksChannelsLast) {
                   .ok(),
               c.supported);
   }
+}
+
+TEST_F(ConvertShortConvStepTest, ConvertsDynamicHeadsAndResidualScale) {
+  constexpr int kTaps = 4;
+  constexpr int kHeads = 4;
+  constexpr int kSeq = 6;
+  SingleOpInterpreterBuilder builder(kTfLiteBuiltinCustom);
+  builder.SetCustomName("odml.short_conv_step");
+  builder.AddInput(kTfLiteFloat32, {1, kSeq, kHiddenSize});
+  builder.AddInput(kTfLiteFloat32, {1, kTaps - 1, kHiddenSize});
+  builder.AddInput(kTfLiteFloat32, {1, kTaps, kHiddenSize});
+  builder.AddInput(kTfLiteFloat32, {1, kSeq, kHeads * kTaps});
+  builder.AddOutput(kTfLiteFloat32, {1, kSeq, kHiddenSize});
+  builder.AddOutput(kTfLiteFloat32, {1, kTaps - 1, kHiddenSize});
+
+  flexbuffers::Builder fbb;
+  fbb.Map([&]() {
+    fbb.Int("conv_L_cache", kTaps);
+    fbb.Bool("is_gated", false);
+    fbb.Bool("use_silu", false);
+    fbb.Int("num_heads", kHeads);
+    fbb.Float("residual_scale", 0.33333334f);
+  });
+  fbb.Finish();
+  const auto& fbb_buf = fbb.GetBuffer();
+  void* custom_data = malloc(fbb_buf.size());
+  memcpy(custom_data, fbb_buf.data(), fbb_buf.size());
+  builder.SetCustomData(custom_data, fbb_buf.size());
+
+  auto interpreter = builder.Build();
+  ASSERT_NE(interpreter, nullptr);
+  ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate_), kTfLiteOk);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate_);
+  ASSERT_TRUE(ir_model);
+  ASSERT_THAT(ir_model->ops(), SizeIs(1));
+  const auto& op = ir_model->ops()[0];
+  EXPECT_THAT(op->name, Eq("short_conv_step"));
+  // in_proj, conv_weight, dyn_weight (conv_state dropped for in-place update).
+  EXPECT_THAT(op->inputs, SizeIs(3));
+  const auto* attr =
+      std::any_cast<::litert::ml_drift::ShortConvStepAttributes>(&op->attr);
+  ASSERT_NE(attr, nullptr);
+  EXPECT_EQ(attr->num_heads, kHeads);
+  EXPECT_NEAR(attr->residual_scale, 0.33333334f, 1e-6f);
+}
+
+TEST_F(ConvertShortConvStepTest, RejectsMalformedDynamicAndEdgeCases) {
+  constexpr int kTaps = 4;
+  constexpr int kHeads = 4;
+  constexpr int kSeq = 6;
+
+  auto run_case = [&](const std::vector<int>& in_proj_shape,
+                      const std::vector<int>& out_shape,
+                      const std::vector<int>& next_state_shape,
+                      float residual_scale, int num_heads,
+                      std::optional<TfLiteType> fifth_input_type,
+                      const std::vector<int>& fifth_input_shape,
+                      bool expect_supported) {
+    SingleOpInterpreterBuilder builder(kTfLiteBuiltinCustom);
+    builder.SetCustomName("odml.short_conv_step");
+    builder.AddInput(kTfLiteFloat32, in_proj_shape);
+    builder.AddInput(kTfLiteFloat32, {1, kTaps - 1, kHiddenSize});
+    builder.AddInput(kTfLiteFloat32, {1, kTaps, kHiddenSize});
+    if (num_heads > 0) {
+      builder.AddInput(kTfLiteFloat32, {1, kSeq, num_heads * kTaps});
+    }
+    if (fifth_input_type.has_value()) {
+      builder.AddInput(*fifth_input_type, fifth_input_shape);
+    }
+    builder.AddOutput(kTfLiteFloat32, out_shape);
+    builder.AddOutput(kTfLiteFloat32, next_state_shape);
+
+    flexbuffers::Builder fbb;
+    fbb.Map([&]() {
+      fbb.Int("conv_L_cache", kTaps);
+      fbb.Bool("is_gated", false);
+      fbb.Bool("use_silu", false);
+      fbb.Int("num_heads", num_heads);
+      fbb.Float("residual_scale", residual_scale);
+    });
+    fbb.Finish();
+    const auto& fbb_buf = fbb.GetBuffer();
+    void* custom_data = malloc(fbb_buf.size());
+    memcpy(custom_data, fbb_buf.data(), fbb_buf.size());
+    builder.SetCustomData(custom_data, fbb_buf.size());
+
+    CustomIrOpMap custom_parsers;
+    custom_parsers["odml.short_conv_step"] = GetShortConvStepParser();
+    TfLiteDelegate* local_delegate =
+        CreateStubDelegate(/*options=*/{}, std::move(custom_parsers));
+    ASSERT_NE(local_delegate, nullptr);
+    auto interpreter = builder.Build();
+    ASSERT_NE(interpreter, nullptr);
+    ASSERT_EQ(interpreter->ModifyGraphWithDelegate(local_delegate), kTfLiteOk);
+    EXPECT_EQ(GetIrModel(local_delegate) != nullptr, expect_supported);
+    DeleteStubDelegate(local_delegate);
+  };
+
+  // Valid 5-input dynamic conv with scalar-like int32 num_valid_tokens.
+  run_case({1, kSeq, kHiddenSize}, {1, kSeq, kHiddenSize},
+           {1, kTaps - 1, kHiddenSize}, 0.5f, kHeads, kTfLiteInt32, {1}, true);
+  // Non-int32 5th input on dynamic conv must fall back cleanly.
+  run_case({1, kSeq, kHiddenSize}, {1, kSeq, kHiddenSize},
+           {1, kTaps - 1, kHiddenSize}, 0.5f, kHeads, kTfLiteFloat32,
+           {kHiddenSize}, false);
+  // Non-finite residual_scale must fall back cleanly.
+  run_case({1, kSeq, kHiddenSize}, {1, kSeq, kHiddenSize},
+           {1, kTaps - 1, kHiddenSize},
+           std::numeric_limits<float>::quiet_NaN(), kHeads, std::nullopt, {},
+           false);
+  // Wrong in_proj channel count must fall back cleanly.
+  run_case({1, kSeq, kHiddenSize * 2}, {1, kSeq, kHiddenSize},
+           {1, kTaps - 1, kHiddenSize}, 0.0f, 0, std::nullopt, {}, false);
+  // Mismatched output seq_len must fall back cleanly.
+  run_case({1, kSeq, kHiddenSize}, {1, kSeq + 1, kHiddenSize},
+           {1, kTaps - 1, kHiddenSize}, 0.0f, 0, std::nullopt, {}, false);
+  // Mismatched next_state shape must fall back cleanly.
+  run_case({1, kSeq, kHiddenSize}, {1, kSeq, kHiddenSize},
+           {1, kTaps, kHiddenSize}, 0.0f, 0, std::nullopt, {}, false);
 }
 
 }  // namespace

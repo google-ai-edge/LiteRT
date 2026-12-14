@@ -90,6 +90,7 @@ py_library(
         "tensor_buffer.py",
     ],
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_litert_tensor_buffer_wrapper",
@@ -105,6 +106,7 @@ py_library(
 #     # Static linking is required because this loads a cc_binary as a shared
 #     # library, which would otherwise create ODR violations.
 #     # copybara:uncomment linking_mode = "static",
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":tensor_buffer",
 #         "@ml_dtypes_py//ml_dtypes",

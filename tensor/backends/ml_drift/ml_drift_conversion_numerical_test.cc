@@ -49,9 +49,13 @@ limitations under the License.
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/compiler_options.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
+#include "ml_drift/common/util.h"  // from @ml_drift
 #include "tensor/arithmetic.h"
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
+#include "tensor/backends/ml_drift/metal_decode_quantized_fc.h"
 #include "tensor/backends/ml_drift/ml_drift_buffer.h"
 #include "tensor/backends/ml_drift/ml_drift_conversion.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
@@ -102,10 +106,17 @@ class MlDriftTestBackendBridge : public TestBackendBridge {
   const std::vector<std::string>& last_node_names() const {
     return last_node_names_;
   }
+  const std::vector<std::string>& node_names() const {
+    return last_node_names_;
+  }
 
   absl::Status Initialize() override {
     LRT_TENSOR_RETURN_IF_ERROR(ml_drift::cl::LoadOpenCL());
     LRT_TENSOR_RETURN_IF_ERROR(ml_drift::cl::CreateEnvironment(&env_));
+    if (precision_ == ml_drift::CalculationsPrecision::kF16 &&
+        !env_.device().GetInfo().SupportsFP16()) {
+      precision_ = ml_drift::CalculationsPrecision::kF32;
+    }
     ml_drift::CreateGpuModelInfo ci = {
         .precision = precision_,
         .storage_type =
@@ -1038,6 +1049,7 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
     bool subnormal_scale;
     bool with_bias;
     bool with_softcap;
+    bool with_mul_add = false;
   };
   const Case kCases[] = {
       {"int8_subnormal_decode", Type::kI8, 1, 256, 1536, false, true, true,
@@ -1060,6 +1072,16 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
        false, true},
       {"int2_block32_decode", Type::kI2, 1, 128, 128, true, false, false, false,
        false},
+      {"int4_block32_verify_stream", Type::kI4, 4, 128, 128, true, true, false,
+       false, false},
+      {"int8_block32_verify_xor", Type::kI8, 5, 128, 128, true, true, false,
+       false, false},
+      {"int2_block32_verify_affine_bias", Type::kI2, 4, 128, 128, true, false,
+       false, true, false},
+      {"int4_verify_batched_tree_wgy16", Type::kI4, 4, 64, 1024, true, true,
+       false, false, false},
+      {"int4_verify_linked_mul_add", Type::kI4, 4, 128, 128, true, true, false,
+       false, false, /*with_mul_add=*/true},
   };
 
   for (const Case& tc : kCases) {
@@ -1166,19 +1188,25 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
     if (tc.with_softcap) {
       out = Mul(Tanh(Mul(out, 1.0f / 30.0f)), 30.0f);
     }
+    if (tc.with_mul_add) {
+      out = Add(Mul(out, 0.75f), 0.25f);
+    }
 
     ASSERT_THAT(bridge.BuildGraph({TensorHandle(x)}, {TensorHandle(out)}),
                 IsOk());
     ASSERT_FALSE(bridge.last_node_names().empty());
     if (precision == ml_drift::CalculationsPrecision::kF16) {
-      // Single-token decode routes to the hoisted kernel; multi-token
+      // Single-token decode and normal-scale small-batch verify (`seq_len <= 8`
+      // under `LRT_OPENCL_HOISTED_FC=1`) route to the hoisted kernel; larger
       // subnormal-scale prefills run ML Drift's FC / convolution kernels on
       // power-of-two rescaled FP16 scales instead.
       const bool any_hoisted =
           absl::c_any_of(bridge.last_node_names(), [](const std::string& name) {
             return absl::StrContains(name, "_hoisted");
           });
-      EXPECT_EQ(any_hoisted, tc.seq_len == 1)
+      const bool expect_hoisted =
+          tc.seq_len == 1 || (!tc.subnormal_scale && tc.seq_len <= 8);
+      EXPECT_EQ(any_hoisted, expect_hoisted)
           << "Got node: " << bridge.last_node_names().front();
     }
 
@@ -1213,6 +1241,9 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
         }
         if (tc.with_softcap) {
           acc = std::tanh(acc / 30.0f) * 30.0f;
+        }
+        if (tc.with_mul_add) {
+          acc = acc * 0.75f + 0.25f;
         }
         expected[static_cast<size_t>(t) * tc.out_ch + o] = acc;
       }
@@ -1459,6 +1490,943 @@ TEST(MlDriftHoistedQuantizedFcTest, SubnormalScalePromotesToFp32AndRoutes) {
     ASSERT_TRUE(adreno840_optin.const_tensors.contains(scale840_id));
     EXPECT_EQ(adreno840_optin.const_tensors.at(scale840_id).GetDataType(),
               ml_drift::DataType::kFloat16);
+  }
+}
+
+TEST(MetalDecodeQuantizedFcNumericalTest,
+     MatchesReferenceAcrossInt2Int4Int8AndReductionModes) {
+  ScopedEnvOverride force_on("LRT_METAL_DECODE_FC", "1");
+
+  struct Case {
+    Type wtype;
+    int o;
+    int i;
+    int block_size;  // 0 = per-channel
+    bool affine_zp;
+    bool has_bias;
+    int outs;
+    int wg_x;
+    int wg_y;
+    ml_drift::CalculationsPrecision precision;
+    int int2_mode = 0;
+    bool fuse_residual_add = false;
+    float x_scale = 0.0625f;
+    float w_scale_base = 0.015625f;
+    int num_tokens = 1;
+    int k_unroll = 1;
+  };
+  const std::vector<Case> cases = {
+      // INT2 per-channel: floor (mode=0) & bitmask (mode=1), outs=1/2/4,
+      // wg_y=1/2/4, FP32 & FP16, sym & affine, plus residual epilogue fusion.
+      {Type::kI2, 64, 128, 0, false, false, 4, 4, 1,
+       ml_drift::CalculationsPrecision::kF16, 0, false},
+      {Type::kI2, 64, 128, 0, true, true, 4, 4, 2,
+       ml_drift::CalculationsPrecision::kF16, 0, true},
+      {Type::kI2, 64, 128, 0, false, false, 4, 4, 1,
+       ml_drift::CalculationsPrecision::kF16, 1, false},
+      {Type::kI2, 48, 96, 0, false, true, 2, 4, 4,
+       ml_drift::CalculationsPrecision::kF32, 0, false},
+      {Type::kI2, 20, 64, 0, true, false, 1, 4, 1,
+       ml_drift::CalculationsPrecision::kF16, 1, false},
+      // Large-K / large-activation per-channel INT2/INT4/INT8 + large-block
+      // INT4 (`block_size = 128 > 32`) exercising chunked scale flushing.
+      {Type::kI2, 32, 4096, 0, false, false, 2, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.5f},
+      {Type::kI4, 32, 4096, 0, false, false, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.5f},
+      {Type::kI4, 32, 512, 128, true, false, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.5f},
+      {Type::kI8, 32, 4096, 0, false, false, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.5f},
+      // Subnormal FP32 scales across INT8 (including `< 2^-18`), INT4, and
+      // INT2 (`acc_r_in_fp32 = true`).
+      {Type::kI8, 64, 256, 0, false, false, 1, 4, 2,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.25f, 1.2e-5f},
+      {Type::kI8, 64, 256, 0, false, false, 1, 4, 2,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.25f, 1.0e-6f},
+      {Type::kI4, 64, 256, 32, true, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.25f, 1.2e-5f},
+      {Type::kI2, 64, 256, 0, false, false, 1, 4, 2,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.25f, 1.2e-5f},
+      // Batched speculative verify (`w` in 2..5) across INT2/INT4/INT8,
+      // `wg_y` reduction modes, bias, FP32-promoted scales, and residual Add.
+      {Type::kI2, 48, 128, 0, true, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, true, 0.0625f, 0.015625f, 2},
+      {Type::kI4, 64, 256, 32, true, true, 1, 4, 8,
+       ml_drift::CalculationsPrecision::kF16, 0, true, 0.0625f, 0.015625f, 3},
+      {Type::kI4, 48, 128, 0, false, true, 1, 4, 1,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.0625f, 0.015625f, 4},
+      {Type::kI8, 32, 128, 32, false, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, true, 0.0625f, 0.015625f, 4},
+      {Type::kI4, 64, 256, 32, true, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, true, 0.0625f, 0.015625f, 5},
+      {Type::kI8, 64, 256, 0, false, true, 1, 4, 2,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.25f, 1.2e-5f, 5},
+      // `k_unroll = 2` and `k_unroll = 4` software-prefetch paths.
+      {Type::kI4, 64, 512, 32, true, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.0625f, 0.015625f, 1,
+       2},
+      {Type::kI4, 64, 512, 32, false, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, true, 0.0625f, 0.015625f, 1,
+       4},
+      {Type::kI4, 48, 256, 0, true, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.0625f, 0.015625f, 1,
+       2},
+      {Type::kI4, 48, 256, 0, false, false, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false, 0.0625f, 0.015625f, 1,
+       4},
+      // INT4 blockwise (Q4_0 / Q4_1) and per-channel: wg_y=1/4/8/16,
+      // plus residual epilogue fusion (`dst_tensor.Write(res_value, ...)`).
+      {Type::kI4, 64, 512, 32, false, false, 1, 4, 8,
+       ml_drift::CalculationsPrecision::kF16, 0, true},
+      {Type::kI4, 64, 512, 32, true, true, 1, 4, 16,
+       ml_drift::CalculationsPrecision::kF16, 0, false},
+      {Type::kI4, 128, 1024, 32, false, false, 2, 8, 32,
+       ml_drift::CalculationsPrecision::kF16, 0, false},
+      {Type::kI4, 64, 512, 32, true, true, 2, 8, 16,
+       ml_drift::CalculationsPrecision::kF16, 0, true},
+      {Type::kI4, 32, 128, 32, false, false, 1, 8, 1,
+       ml_drift::CalculationsPrecision::kF32, 0, false},
+      {Type::kI4, 48, 128, 0, true, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false},
+      // INT8 blockwise Q8_0 & per-channel, including `outs = 2`
+      // (`split_group_outs`) and non-multiple-of-4 shapes.
+      {Type::kI8, 64, 128, 0, false, true, 2, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, false},
+      {Type::kI8, 64, 128, 32, true, true, 2, 4, 2,
+       ml_drift::CalculationsPrecision::kF16, 0, true, 0.0625f, 0.015625f, 2},
+      {Type::kI8, 32, 128, 32, false, true, 1, 4, 4,
+       ml_drift::CalculationsPrecision::kF16, 0, true},
+      {Type::kI8, 37, 69, 0, true, true, 1, 4, 2,
+       ml_drift::CalculationsPrecision::kF32, 0, false},
+      {Type::kI8, 37, 69, 0, false, false, 1, 8, 1,
+       ml_drift::CalculationsPrecision::kF16, 0, false},
+  };
+
+  for (const Case& c : cases) {
+    const std::string outs_s = absl::StrCat(c.outs);
+    const std::string wgx_s = absl::StrCat(c.wg_x);
+    const std::string wgy_s = absl::StrCat(c.wg_y);
+    const std::string int2_s = absl::StrCat(c.int2_mode);
+    const std::string kunroll_s = absl::StrCat(c.k_unroll);
+    ScopedEnvOverride env_outs("LRT_METAL_DECODE_FC_OUTS", outs_s.c_str());
+    ScopedEnvOverride env_wgx("LRT_METAL_DECODE_FC_WG_X", wgx_s.c_str());
+    ScopedEnvOverride env_wgy("LRT_METAL_DECODE_FC_WG_Y", wgy_s.c_str());
+    ScopedEnvOverride env_int2("LRT_METAL_DECODE_FC_INT2", int2_s.c_str());
+    ScopedEnvOverride env_kunroll("LRT_METAL_DECODE_FC_K_UNROLL",
+                                  kunroll_s.c_str());
+
+    MlDriftTestBackendBridge bridge(c.precision);
+    ASSERT_THAT(bridge.Initialize(), IsOk());
+
+    std::vector<float> x_vals(static_cast<size_t>(c.num_tokens) * c.i);
+    for (int t = 0; t < c.num_tokens; ++t) {
+      for (int k = 0; k < c.i; ++k) {
+        x_vals[static_cast<size_t>(t) * c.i + k] =
+            c.x_scale * static_cast<float>(((k + t * 7) * 13 + 5) % 19 - 9);
+      }
+    }
+    const int num_blocks = c.block_size > 0 ? c.i / c.block_size : 1;
+    std::vector<float> scales(static_cast<size_t>(c.o) * num_blocks);
+    std::vector<float> zps(static_cast<size_t>(c.o) * num_blocks, 0.0f);
+    for (size_t k = 0; k < scales.size(); ++k) {
+      scales[k] = c.w_scale_base * static_cast<float>((k % 7) + 1);
+      if (c.affine_zp) {
+        zps[k] = (k % 3 == 0) ? -1.25f : ((k % 3 == 1) ? 1.5f : 0.0f);
+      }
+    }
+
+    std::vector<float> w_ref(static_cast<size_t>(c.o) * c.i);
+    std::shared_ptr<Buffer> w_buf;
+    if (c.wtype == Type::kI2) {
+      auto buf = OwningCpuBuffer::Allocate<Type::kI2>(c.o * c.i);
+      uint8_t* bytes = reinterpret_cast<uint8_t*>(buf->Span<int2_t>().data());
+      std::memset(bytes, 0, (static_cast<size_t>(c.o) * c.i + 3) / 4);
+      for (int r = 0; r < c.o; ++r) {
+        for (int col = 0; col < c.i; ++col) {
+          const int idx = r * c.i + col;
+          const int q = ((idx * 5 + 1) % 4) - 2;  // [-2, 1]
+          const uint8_t bits = static_cast<uint8_t>(q & 0x3);
+          bytes[idx / 4] |= static_cast<uint8_t>(bits << ((idx % 4) * 2));
+          const int blk =
+              c.block_size > 0 ? r * num_blocks + (col / c.block_size) : r;
+          w_ref[idx] = scales[blk] * (static_cast<float>(q) - zps[blk]);
+        }
+      }
+      w_buf = std::move(buf);
+    } else if (c.wtype == Type::kI4) {
+      auto buf = OwningCpuBuffer::Allocate<Type::kI4>(c.o * c.i);
+      int4_t* packed = buf->Span<int4_t>().data();
+      for (int r = 0; r < c.o; ++r) {
+        for (int col = 0; col < c.i; col += 2) {
+          const int idx = r * c.i + col;
+          const int qa = ((idx * 3 + 2) % 16) - 8;
+          const int qb = (((idx + 1) * 7 + 5) % 16) - 8;
+          packed[idx / 2].a = static_cast<int8_t>(qa);
+          packed[idx / 2].b = static_cast<int8_t>(qb);
+          const int blk0 =
+              c.block_size > 0 ? r * num_blocks + (col / c.block_size) : r;
+          const int blk1 = c.block_size > 0
+                               ? r * num_blocks + ((col + 1) / c.block_size)
+                               : r;
+          w_ref[idx] = scales[blk0] * (static_cast<float>(qa) - zps[blk0]);
+          w_ref[idx + 1] = scales[blk1] * (static_cast<float>(qb) - zps[blk1]);
+        }
+      }
+      w_buf = std::move(buf);
+    } else {
+      auto buf = OwningCpuBuffer::Allocate<Type::kI8>(c.o * c.i);
+      int8_t* raw = buf->Span<int8_t>().data();
+      for (int r = 0; r < c.o; ++r) {
+        for (int col = 0; col < c.i; ++col) {
+          const int idx = r * c.i + col;
+          const int q = ((idx * 11 + 3) % 81) - 40;
+          raw[idx] = static_cast<int8_t>(q);
+          const int blk =
+              c.block_size > 0 ? r * num_blocks + (col / c.block_size) : r;
+          w_ref[idx] = scales[blk] * (static_cast<float>(q) - zps[blk]);
+        }
+      }
+      w_buf = std::move(buf);
+    }
+
+    std::shared_ptr<Quantization> quant;
+    if (c.block_size > 0) {
+      quant = std::make_shared<BlockwiseQuantization>(
+          scales, c.affine_zp ? ZeroPoints::Float(zps) : ZeroPoints(),
+          c.block_size, /*quantized_dimension=*/0);
+    } else {
+      quant = std::make_shared<PerChannelAffineQuantization>(
+          scales, c.affine_zp ? ZeroPoints::Float(zps) : ZeroPoints(),
+          /*quantized_dimension=*/0);
+    }
+
+    Tensor<MlDriftMixinTag> x(
+        {.name = "x", .type = Type::kFP32, .shape = {1, c.num_tokens, c.i}});
+    Tensor<MlDriftMixinTag> w({.name = "w",
+                               .type = c.wtype,
+                               .shape = {c.o, c.i},
+                               .buffer = w_buf,
+                               .quantization = quant});
+    std::vector<float> bias_vals(c.o, 0.0f);
+    std::vector<float> residual_vals(static_cast<size_t>(c.num_tokens) * c.o,
+                                     0.0f);
+    Tensor<MlDriftMixinTag> res(
+        {.name = "res", .type = Type::kFP32, .shape = {1, c.num_tokens, c.o}});
+    Tensor<MlDriftMixinTag> y = [&]() {
+      Tensor<MlDriftMixinTag> fc = [&]() {
+        if (!c.has_bias) return FullyConnected(x, w);
+        for (int r = 0; r < c.o; ++r) {
+          bias_vals[r] = 0.125f * static_cast<float>((r % 9) - 4);
+        }
+        Tensor<MlDriftMixinTag> b({.name = "b",
+                                   .type = Type::kFP32,
+                                   .shape = {c.o},
+                                   .buffer = bias_vals});
+        return FullyConnected(x, w, b);
+      }();
+      if (!c.fuse_residual_add) return fc;
+      for (size_t idx = 0; idx < residual_vals.size(); ++idx) {
+        residual_vals[idx] = 0.25f * static_cast<float>((idx % 7) - 3);
+      }
+      return Add(fc, res);
+    }();
+
+    std::vector<TensorHandle> inputs = {TensorHandle(x)};
+    if (c.fuse_residual_add) {
+      inputs.push_back(TensorHandle(res));
+    }
+    ASSERT_THAT(bridge.BuildGraph(inputs, {TensorHandle(y)}), IsOk());
+    EXPECT_THAT(bridge.node_names(),
+                testing::Contains(testing::HasSubstr("_metal_decode")));
+    ASSERT_THAT(
+        bridge.SetInput(TensorHandle(x),
+                        absl::MakeConstSpan(
+                            reinterpret_cast<const std::byte*>(x_vals.data()),
+                            x_vals.size() * sizeof(float))),
+        IsOk());
+    if (c.fuse_residual_add) {
+      ASSERT_THAT(
+          bridge.SetInput(
+              TensorHandle(res),
+              absl::MakeConstSpan(
+                  reinterpret_cast<const std::byte*>(residual_vals.data()),
+                  residual_vals.size() * sizeof(float))),
+          IsOk());
+    }
+    ASSERT_THAT(bridge.Execute(), IsOk());
+
+    std::vector<float> actual(static_cast<size_t>(c.num_tokens) * c.o, 0.0f);
+    ASSERT_THAT(bridge.GetOutput(
+                    TensorHandle(y),
+                    absl::MakeSpan(reinterpret_cast<std::byte*>(actual.data()),
+                                   actual.size() * sizeof(float))),
+                IsOk());
+
+    std::vector<float> expected(static_cast<size_t>(c.num_tokens) * c.o, 0.0f);
+    float max_abs_expected = 0.0f;
+    for (int t = 0; t < c.num_tokens; ++t) {
+      for (int r = 0; r < c.o; ++r) {
+        const size_t out_idx = static_cast<size_t>(t) * c.o + r;
+        float sum = bias_vals[r] + residual_vals[out_idx];
+        for (int col = 0; col < c.i; ++col) {
+          sum += x_vals[static_cast<size_t>(t) * c.i + col] *
+                 w_ref[static_cast<size_t>(r) * c.i + col];
+        }
+        expected[out_idx] = sum;
+        max_abs_expected = std::max(max_abs_expected, std::fabs(sum));
+      }
+    }
+    // FP16-subnormal weight scales give outputs far below the absolute
+    // tolerances, so those cases use 2% of the largest output instead: a kernel
+    // that flushes the scales (or only the smallest per-channel scales) to zero
+    // then fails. With `x_scale = 0.25` the FP16 products and chunk sums stay
+    // exact, so this is well above the expected rounding error.
+    const bool subnormal_scales = c.w_scale_base < 1e-4f;
+    const bool fp16 = c.precision == ml_drift::CalculationsPrecision::kF16;
+    const float tol = subnormal_scales ? 2e-2f * max_abs_expected + 1e-6f
+                      : c.i >= 1024    ? 0.25f
+                      : fp16           ? 2e-2f
+                                       : 1e-3f;
+    if (subnormal_scales) {
+      ASSERT_GT(max_abs_expected, 4.0f * tol) << "case cannot detect flushing";
+    }
+    EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(tol), expected))
+        << "o=" << c.o << " i=" << c.i << " w=" << c.num_tokens
+        << " blk=" << c.block_size << " outs=" << c.outs << " wg=" << c.wg_x
+        << "x" << c.wg_y;
+  }
+}
+
+TEST(MetalDecodeQuantizedFcNumericalTest,
+     RejectsInvalidPreconditionsAndF32F16) {
+  ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ml_drift::GpuApi::kMetal;
+  gpu_info.vendor = ml_drift::GpuVendor::kApple;
+  gpu_info.apple_info = ml_drift::AppleInfo("Apple A17 Pro");
+
+  auto make_valid = [](ml_drift::GpuModelBuilder* builder,
+                       ml_drift::TensorStorageType w_storage,
+                       ml_drift::WeightsLayout w_layout, int src_c, int w_i,
+                       ml_drift::DataType w_type = ml_drift::DataType::kUint4,
+                       ml_drift::DataType scale_type =
+                           ml_drift::DataType::kFloat16,
+                       int src_b = 1, int src_w = 1) {
+    auto src = builder->AddTensor(ml_drift::BHWC(src_b, 1, src_w, src_c),
+                                  ml_drift::DataType::kFloat16);
+    const int w_elems =
+        w_type == ml_drift::DataType::kUint8
+            ? 32 * w_i
+            : (w_type == ml_drift::DataType::kUint4 ? 32 * w_i / 2
+                                                    : 32 * w_i / 4);
+    ml_drift::TensorDescriptor w_td(w_type, w_storage,
+                                    ml_drift::Layout::kLinear);
+    w_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, w_elems));
+    auto w_handle = builder->AddConstantTensor(std::move(w_td));
+    ml_drift::TensorDescriptor s_td(scale_type,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    s_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, 32));
+    auto s_handle = builder->AddConstantTensor(std::move(s_td));
+    ml_drift::WeightsDescription desc;
+    desc.type = w_type;
+    desc.layout = w_layout;
+    desc.output_group_size = 8;  // 32 / 4
+    ml_drift::GpuModelBuilder::Weights weights;
+    weights.weights = w_handle;
+    weights.desc = desc;
+    weights.shape = ml_drift::OHWI(32, 1, 1, w_i);
+    weights.scale_zp_shape = ml_drift::OHWI(32, 1, 1, 1);
+    weights.scale = s_handle;
+    return TryAddMetalDecodeQuantizedFullyConnected(builder, src, weights,
+                                                    nullptr, "test_fc");
+  };
+
+  // Valid Metal FP16 config lowers cleanly.
+  {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_TRUE(make_valid(&builder, ml_drift::TensorStorageType::kBuffer,
+                           ml_drift::WeightsLayout::kOSpatialIOGroupI4O4, 64,
+                           64)
+                    .has_value());
+  }
+  // Rejects kF32F16 so FP32 accumulation is honored.
+  {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF32F16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_FALSE(make_valid(&builder, ml_drift::TensorStorageType::kBuffer,
+                            ml_drift::WeightsLayout::kOSpatialIOGroupI4O4, 64,
+                            64)
+                     .has_value());
+  }
+  // Rejects non-I4O4 linear layout (kOSpatialIOGroupO4I4).
+  {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_FALSE(make_valid(&builder, ml_drift::TensorStorageType::kBuffer,
+                            ml_drift::WeightsLayout::kOSpatialIOGroupO4I4, 64,
+                            64)
+                     .has_value());
+  }
+  // Rejects non-buffer storage.
+  {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_FALSE(make_valid(&builder, ml_drift::TensorStorageType::kTexture2D,
+                            ml_drift::WeightsLayout::kOSpatialIOGroupI4O4, 64,
+                            64)
+                     .has_value());
+  }
+  // Rejects mismatched input channel count.
+  {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_FALSE(make_valid(&builder, ml_drift::TensorStorageType::kBuffer,
+                            ml_drift::WeightsLayout::kOSpatialIOGroupI4O4, 128,
+                            64)
+                     .has_value());
+  }
+  // Accepts kFloat32 scales with kFloat16 src across kUint8, kUint4, and
+  // kUint2 (all keep the outer accumulator in FP32 so subnormal scales never
+  // underflow).
+  for (const auto w_type :
+       {ml_drift::DataType::kUint4, ml_drift::DataType::kUint2,
+        ml_drift::DataType::kUint8}) {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_TRUE(make_valid(&builder, ml_drift::TensorStorageType::kBuffer,
+                           ml_drift::WeightsLayout::kOSpatialIOGroupI4O4, 64,
+                           64, w_type, ml_drift::DataType::kFloat32)
+                    .has_value());
+  }
+  // Accepts batched speculative verify inputs (`b == 1, w in [2..5]`), while
+  // rejecting `b != 1` or `w > 5`.
+  for (const int src_w : {2, 3, 4, 5}) {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_TRUE(make_valid(&builder, ml_drift::TensorStorageType::kBuffer,
+                           ml_drift::WeightsLayout::kOSpatialIOGroupI4O4, 64,
+                           64, ml_drift::DataType::kUint4,
+                           ml_drift::DataType::kFloat16, /*src_b=*/1, src_w)
+                    .has_value());
+  }
+  for (const auto [src_b, src_w] : {std::pair{2, 1}, std::pair{1, 6}}) {
+    ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    EXPECT_FALSE(make_valid(&builder, ml_drift::TensorStorageType::kBuffer,
+                            ml_drift::WeightsLayout::kOSpatialIOGroupI4O4, 64,
+                            64, ml_drift::DataType::kUint4,
+                            ml_drift::DataType::kFloat16, src_b, src_w)
+                     .has_value());
+  }
+
+  // Verify Metal wave32 `simd_shuffle_xor` reduction codegen and its
+  // Apple6+ / MSL 2.2+ / non-simulator guard.
+  auto lower_code = [&](const ml_drift::GpuInfo& info,
+                        const char* wg_y = "8",
+                        ml_drift::DataType w_type = ml_drift::DataType::kUint4,
+                        ml_drift::DataType scale_type =
+                            ml_drift::DataType::kFloat16) -> std::string {
+    ScopedEnvOverride env_wgx("LRT_METAL_DECODE_FC_WG_X", "4");
+    ScopedEnvOverride env_wgy("LRT_METAL_DECODE_FC_WG_Y", wg_y);
+    ml_drift::GpuModelBuilder builder(info, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    auto src = builder.AddTensor(ml_drift::BHWC(1, 1, 2, 64),
+                                 ml_drift::DataType::kFloat16);
+    const int w_bits = w_type == ml_drift::DataType::kUint8   ? 8
+                       : w_type == ml_drift::DataType::kUint2 ? 2
+                                                              : 4;
+    ml_drift::TensorDescriptor w_td(w_type,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    w_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, 32 * 64 * w_bits / 8));
+    auto w_handle = builder.AddConstantTensor(std::move(w_td));
+    ml_drift::TensorDescriptor s_td(scale_type,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    s_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, 32));
+    auto s_handle = builder.AddConstantTensor(std::move(s_td));
+    ml_drift::GpuModelBuilder::Weights weights;
+    weights.weights = w_handle;
+    weights.desc.type = w_type;
+    weights.desc.layout = ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+    weights.desc.output_group_size = 8;
+    weights.shape = ml_drift::OHWI(32, 1, 1, 64);
+    weights.scale_zp_shape = ml_drift::OHWI(32, 1, 1, 1);
+    weights.scale = s_handle;
+    auto out = TryAddMetalDecodeQuantizedFullyConnected(&builder, src, weights,
+                                                        nullptr, "test_fc");
+    EXPECT_TRUE(out.has_value());
+    if (!out.has_value()) return "";
+    ml_drift::GpuModel model;
+    const absl::Status status =
+        builder.GetGpuModel({src.id}, {out->id}, &model);
+    EXPECT_THAT(status, IsOk());
+    if (!status.ok()) return "";
+    std::string code;
+    for (const ml_drift::GpuNode& node : model.nodes) {
+      if (node.gpu_operation != nullptr) {
+        absl::StrAppend(&code, node.gpu_operation->code_);
+      }
+    }
+    return code;
+  };
+  {
+    ml_drift::GpuInfo apple_msl22 = gpu_info;
+    // `AppleInfo` matches lowercase device descriptions.
+    apple_msl22.apple_info = ml_drift::AppleInfo("apple a17 pro");
+    apple_msl22.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal2_2;
+    const std::string code = lower_code(apple_msl22);
+    EXPECT_THAT(code, testing::HasSubstr("simd_shuffle_xor"));
+    // `wg = (4, 16, 1)` spans two SIMD groups along y, so the per-group
+    // `simd_shuffle_xor` results are combined through `shared_red`.
+    const std::string multi_sg_code = lower_code(apple_msl22, "16");
+    EXPECT_THAT(multi_sg_code, testing::HasSubstr("simd_shuffle_xor"));
+    EXPECT_THAT(multi_sg_code, testing::HasSubstr("shared_red"));
+    // FP32 scales with FP16 inputs keep the outer accumulator in FP32
+    // (`acc_r_in_fp32`) for every weight type.
+    for (const auto w_type :
+         {ml_drift::DataType::kUint8, ml_drift::DataType::kUint4,
+          ml_drift::DataType::kUint2}) {
+      SCOPED_TRACE(static_cast<int>(w_type));
+      EXPECT_THAT(
+          lower_code(apple_msl22, "8", w_type, ml_drift::DataType::kFloat16),
+          testing::HasSubstr("half4 r0 = "));
+      const std::string fp32_code =
+          lower_code(apple_msl22, "8", w_type, ml_drift::DataType::kFloat32);
+      EXPECT_THAT(fp32_code, testing::HasSubstr("float4 r0 = "));
+      EXPECT_THAT(fp32_code, testing::HasSubstr("r0 += float4("));
+    }
+    // `LRT_METAL_DECODE_FC_NO_WAVE_RED=1` disables Wave32 shuffle reduction.
+    {
+      ScopedEnvOverride no_wave("LRT_METAL_DECODE_FC_NO_WAVE_RED", "1");
+      const std::string no_wave_code = lower_code(apple_msl22);
+      EXPECT_THAT(no_wave_code,
+                  testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+      EXPECT_THAT(no_wave_code, testing::HasSubstr("shared_red"));
+    }
+  }
+  {
+    ml_drift::GpuInfo apple5 = gpu_info;
+    apple5.apple_info = ml_drift::AppleInfo("apple a12");
+    apple5.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal2_2;
+    const std::string code = lower_code(apple5);
+    EXPECT_THAT(code, testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+    EXPECT_THAT(code, testing::HasSubstr("shared_red"));
+  }
+  {
+    ml_drift::GpuInfo apple6 = gpu_info;
+    apple6.apple_info = ml_drift::AppleInfo("apple a13");
+    apple6.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal2_2;
+    const std::string code = lower_code(apple6);
+    EXPECT_THAT(code, testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+    EXPECT_THAT(code, testing::HasSubstr("shared_red"));
+  }
+  {
+    ml_drift::GpuInfo wave64 = gpu_info;
+    wave64.apple_info = ml_drift::AppleInfo("apple a17 pro");
+    wave64.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal2_2;
+    wave64.supported_wave_sizes = {64};
+    const std::string code = lower_code(wave64);
+    EXPECT_THAT(code, testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+    EXPECT_THAT(code, testing::HasSubstr("shared_red"));
+  }
+  {
+    ml_drift::GpuInfo msl21 = gpu_info;
+    msl21.apple_info = ml_drift::AppleInfo("apple a17 pro");
+    msl21.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal2_1;
+    const std::string code = lower_code(msl21);
+    EXPECT_THAT(code, testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+    EXPECT_THAT(code, testing::HasSubstr("shared_red"));
+  }
+  {
+    ml_drift::GpuInfo sim = gpu_info;
+    sim.apple_info = ml_drift::AppleInfo("apple a17 pro");
+    sim.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal2_2;
+    sim.metal_info.is_simulator = true;
+    const std::string code = lower_code(sim);
+    EXPECT_THAT(code, testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+    EXPECT_THAT(code, testing::HasSubstr("shared_red"));
+  }
+  // Verify `sync_needs_uniform_tail` (`dst_slices >= 16384`, non-multiple of
+  // 64) guards partial-workgroup tail loads while keeping workgroup lockstep
+  // sync uniform.
+  {
+    ml_drift::GpuInfo desktop = gpu_info;
+    desktop.apple_info = ml_drift::AppleInfo("apple m3 max");
+    desktop.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal3_1;
+    constexpr int kWideDstSlices = 16385;
+    constexpr int kWideO = kWideDstSlices * 4;
+    constexpr int kWideI = 64;
+    ml_drift::GpuModelBuilder builder(desktop, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    auto src = builder.AddTensor(ml_drift::BHWC(1, 1, 1, kWideI),
+                                 ml_drift::DataType::kFloat16);
+    ml_drift::TensorDescriptor w_td(ml_drift::DataType::kUint4,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    w_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, kWideO * kWideI / 2));
+    auto w_handle = builder.AddConstantTensor(std::move(w_td));
+    ml_drift::TensorDescriptor s_td(ml_drift::DataType::kFloat16,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    s_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, kWideO));
+    auto s_handle = builder.AddConstantTensor(std::move(s_td));
+    ml_drift::GpuModelBuilder::Weights weights;
+    weights.weights = w_handle;
+    weights.desc.type = ml_drift::DataType::kUint4;
+    weights.desc.layout = ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+    weights.desc.output_group_size = kWideDstSlices;
+    weights.shape = ml_drift::OHWI(kWideO, 1, 1, kWideI);
+    weights.scale_zp_shape = ml_drift::OHWI(kWideO, 1, 1, 1);
+    weights.scale = s_handle;
+    auto out = TryAddMetalDecodeQuantizedFullyConnected(&builder, src, weights,
+                                                        nullptr, "wide_tail");
+    ASSERT_TRUE(out.has_value());
+    ml_drift::GpuModel model;
+    ASSERT_THAT(builder.GetGpuModel({src.id}, {out->id}, &model), IsOk());
+    std::string wide_code;
+    for (const ml_drift::GpuNode& node : model.nodes) {
+      if (node.gpu_operation != nullptr) {
+        absl::StrAppend(&wide_code, node.gpu_operation->code_);
+      }
+    }
+    EXPECT_THAT(wide_code, testing::HasSubstr("if (base_task < args.x_tasks)"));
+    EXPECT_THAT(wide_code,
+                testing::HasSubstr("threadgroup_barrier(mem_flags::mem_none)"));
+  }
+  // Desktop Apple GPU (`cu >= 16`) with non-power-of-two `x_tasks == 3` keeps
+  // `wg_x` and `wg_y` powers of two so split-K tree/Wave32 reduction never
+  // drops partial sums.
+  {
+    ml_drift::GpuInfo desktop = gpu_info;
+    desktop.apple_info = ml_drift::AppleInfo("apple m3 max");
+    desktop.metal_info.language_version =
+        ml_drift::MetalLanguageVersion::kMetal3_1;
+    ml_drift::GpuModelBuilder builder(desktop, ml_drift::ModelHints(),
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    constexpr int kO = 12;  // x_tasks = 3
+    constexpr int kI = 2048;
+    auto src = builder.AddTensor(ml_drift::BHWC(1, 1, 1, kI),
+                                 ml_drift::DataType::kFloat16);
+    ml_drift::TensorDescriptor w_td(ml_drift::DataType::kUint4,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    w_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, kO * kI / 2));
+    auto w_handle = builder.AddConstantTensor(std::move(w_td));
+    ml_drift::TensorDescriptor s_td(ml_drift::DataType::kFloat16,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    s_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, kO));
+    auto s_handle = builder.AddConstantTensor(std::move(s_td));
+    ml_drift::GpuModelBuilder::Weights weights;
+    weights.weights = w_handle;
+    weights.desc.type = ml_drift::DataType::kUint4;
+    weights.desc.layout = ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+    weights.desc.output_group_size = 3;
+    weights.shape = ml_drift::OHWI(kO, 1, 1, kI);
+    weights.scale_zp_shape = ml_drift::OHWI(kO, 1, 1, 1);
+    weights.scale = s_handle;
+    auto out = TryAddMetalDecodeQuantizedFullyConnected(&builder, src, weights,
+                                                        nullptr, "xtasks3");
+    ASSERT_TRUE(out.has_value());
+    ml_drift::GpuModel model;
+    ASSERT_THAT(builder.GetGpuModel({src.id}, {out->id}, &model), IsOk());
+    ASSERT_FALSE(model.nodes.empty());
+    const ml_drift::int3 wg = model.nodes[0].gpu_operation->work_group_size_;
+    EXPECT_EQ(wg.x & (wg.x - 1), 0) << "wg.x=" << wg.x;
+    EXPECT_EQ(wg.y & (wg.y - 1), 0) << "wg.y=" << wg.y;
+    EXPECT_THAT(model.nodes[0].gpu_operation->code_,
+                testing::HasSubstr("simd_shuffle_xor"));
+  }
+}
+
+TEST(MetalDecodeQuantizedFcNumericalTest,
+     AppleM5MaxNarrowShapesOccupancyAndSubSplitsLowering) {
+  ml_drift::GpuInfo m5_max;
+  m5_max.gpu_api = ml_drift::GpuApi::kMetal;
+  m5_max.vendor = ml_drift::GpuVendor::kApple;
+  m5_max.apple_info = ml_drift::AppleInfo("apple m5 max");
+  m5_max.metal_info.language_version =
+      ml_drift::MetalLanguageVersion::kMetal4_0;
+  m5_max.metal_info.is_simulator = false;
+  ASSERT_GE(m5_max.GetComputeUnitsCount(), 32);
+
+  auto inspect_shape =
+      [&](int out_ch, int in_ch, int block_size, int num_tokens,
+          const ml_drift::GpuInfo* custom_gpu =
+              nullptr) -> std::pair<ml_drift::int3, std::string> {
+    ml_drift::GpuModelBuilder builder(
+        custom_gpu != nullptr ? *custom_gpu : m5_max, ml_drift::ModelHints(),
+        ml_drift::CalculationsPrecision::kF16,
+        ml_drift::TensorStorageType::kBuffer);
+    auto src = builder.AddTensor(ml_drift::BHWC(1, 1, num_tokens, in_ch),
+                                 ml_drift::DataType::kFloat16);
+    const int dst_slices = ml_drift::DivideRoundUp(out_ch, 4);
+    const int src_groups = in_ch / block_size;
+    ml_drift::TensorDescriptor w_td(ml_drift::DataType::kUint4,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    w_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, dst_slices * 4 * in_ch / 2));
+    auto w_handle = builder.AddConstantTensor(std::move(w_td));
+    ml_drift::TensorDescriptor s_td(ml_drift::DataType::kFloat16,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kHWC);
+    s_td.SetBHWCShape(ml_drift::BHWC(1, 1, src_groups, out_ch));
+    auto s_handle = builder.AddConstantTensor(std::move(s_td));
+    ml_drift::GpuModelBuilder::Weights weights;
+    weights.weights = w_handle;
+    weights.desc.type = ml_drift::DataType::kUint4;
+    weights.desc.layout = ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+    weights.desc.output_group_size = dst_slices;
+    weights.shape = ml_drift::OHWI(out_ch, 1, 1, in_ch);
+    weights.scale_zp_shape = ml_drift::OHWI(out_ch, 1, 1, src_groups);
+    weights.scale = s_handle;
+    auto out = TryAddMetalDecodeQuantizedFullyConnected(&builder, src, weights,
+                                                        nullptr, "narrow_fc");
+    EXPECT_TRUE(out.has_value());
+    if (!out.has_value()) return {ml_drift::int3(0, 0, 0), ""};
+    ml_drift::GpuModel model;
+    EXPECT_THAT(builder.GetGpuModel({src.id}, {out->id}, &model), IsOk());
+    EXPECT_EQ(model.nodes.size(), 1);
+    if (model.nodes.empty() || model.nodes[0].gpu_operation == nullptr) {
+      return {ml_drift::int3(0, 0, 0), ""};
+    }
+    return {model.nodes[0].gpu_operation->work_group_size_,
+            model.nodes[0].gpu_operation->code_};
+  };
+
+  // Shared_down [2048, 512] b32 (`x_tasks=512, src_groups=16`): intra-group
+  // sub-splitting fills all 256 threads/WG (`wg_y = 32`).
+  {
+    auto [wg, code] = inspect_shape(2048, 512, 32, /*num_tokens=*/1);
+    EXPECT_EQ(wg.x * wg.y, 256);
+    EXPECT_GE(wg.y, 32);
+    EXPECT_THAT(code, testing::HasSubstr("total_y_tasks"));
+  }
+  // HC_mix_up [8192, 256] b32 (`x_tasks=2048, src_groups=8`): intra-group
+  // sub-splitting doubles occupancy to 256 threads/WG (`wg = 16x16`).
+  {
+    auto [wg, code] = inspect_shape(8192, 256, 32, /*num_tokens=*/1);
+    EXPECT_EQ(wg.x, 16);
+    EXPECT_EQ(wg.y, 16);
+    EXPECT_THAT(code, testing::HasSubstr("total_y_tasks"));
+  }
+  // HC_down [260, 8192] b32 (`x_tasks=65, src_groups=256`): narrows `wg_x` to
+  // 1 so all 40 CUs are saturated (65 WGs instead of 17-33) with Wave32.
+  {
+    auto [wg, code] = inspect_shape(260, 8192, 32, /*num_tokens=*/1);
+    EXPECT_EQ(wg.x, 1);
+    EXPECT_EQ(wg.y, 256);
+    EXPECT_THAT(code, testing::HasSubstr("simd_shuffle_xor"));
+  }
+  // Unstacked Shared_gate_up [512, 2048] b32 (`x_tasks=128, src_groups=64`):
+  // sub-splits to saturate >= 40 CUs (`wg_x <= 2`, `>= 64` WGs).
+  {
+    auto [wg, code] = inspect_shape(512, 2048, 32, /*num_tokens=*/1);
+    EXPECT_LE(wg.x, 2);
+    EXPECT_EQ(wg.x * wg.y, 256);
+    EXPECT_GE(ml_drift::DivideRoundUp(128, wg.x), 64);
+  }
+  // DFlash 2 W=5 batched verify lowers directly into MetalDecodeQuantizedFc
+  // with `wg.y <= 128`.
+  {
+    auto [wg, code] = inspect_shape(2048, 512, 32, /*num_tokens=*/5);
+    EXPECT_GT(wg.x * wg.y, 0);
+    EXPECT_LE(wg.y, 128);
+    EXPECT_THAT(code, testing::HasSubstr("_t4"));
+  }
+  // Mobile Apple GPU (`cu < 16`) narrow-N case exercises `wg_x` halving.
+  {
+    ml_drift::GpuInfo mobile_apple = m5_max;
+    mobile_apple.apple_info.SetComputeUnits(6);
+    auto [wg, code] =
+        inspect_shape(32, 2048, 32, /*num_tokens=*/1, &mobile_apple);
+    EXPECT_LE(wg.x, 4);
+    EXPECT_GT(wg.y, 0);
+  }
+  // iOS Simulator disables Wave32 shuffle reduction.
+  {
+    ml_drift::GpuInfo apple_sim = m5_max;
+    apple_sim.metal_info.is_simulator = true;
+    auto [wg, code] =
+        inspect_shape(260, 8192, 32, /*num_tokens=*/1, &apple_sim);
+    EXPECT_GT(wg.x * wg.y, 0);
+    EXPECT_THAT(code, testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+  }
+}
+
+TEST(MetalDecodeQuantizedFcNumericalTest,
+     SubSplitsNarrowW5AndBroadcastMulAddEpilogueMatchReference) {
+  ScopedEnvOverride force_on("LRT_METAL_DECODE_FC", "1");
+
+  struct ShapeCase {
+    int num_tokens;
+    int out_ch;
+    int in_ch;
+    int block_size;
+    const char* sub_splits;
+    const char* wg_x;
+    const char* wg_y;
+    bool fuse_gate_and_residual;
+    bool with_zp;
+  };
+  const ShapeCase kCases[] = {
+      // Shared_down-style blockwise INT4 with sub_splits=2 + fused broadcast
+      // Mul(gate) + residual Add(routed).
+      {1, 128, 128, 32, "2", "4", "8", /*fuse_gate_and_residual=*/true,
+       /*with_zp=*/false},
+      // HC_mix_up-style short-K blockwise INT4 with sub_splits=4.
+      {1, 128, 64, 32, "4", "4", "8", /*fuse_gate_and_residual=*/false,
+       /*with_zp=*/false},
+      // HC_down-style narrow N (`x_tasks=17`, `wg_x=1`).
+      {1, 68, 256, 32, "1", "1", "8", /*fuse_gate_and_residual=*/false,
+       /*with_zp=*/false},
+      // DFlash 2 W=5 batched verify (`seq_len=5`) with fused epilogue.
+      {5, 64, 128, 32, "1", "4", "4", /*fuse_gate_and_residual=*/true,
+       /*with_zp=*/false},
+      // Coarse block (`block_size=128`, `sub_slices > chunk_slices`) with
+      // `sub_splits=2` and non-zero affine zero-points.
+      {1, 64, 256, 128, "2", "4", "4", /*fuse_gate_and_residual=*/false,
+       /*with_zp=*/true},
+  };
+
+  for (const ShapeCase& c : kCases) {
+    SCOPED_TRACE(absl::StrCat("T=", c.num_tokens, " N=", c.out_ch,
+                              " K=", c.in_ch, " sub=", c.sub_splits,
+                              " fused=", c.fuse_gate_and_residual));
+    ScopedEnvOverride env_sub("LRT_METAL_DECODE_FC_SUBSPLITS", c.sub_splits);
+    ScopedEnvOverride env_wgx("LRT_METAL_DECODE_FC_WG_X", c.wg_x);
+    ScopedEnvOverride env_wgy("LRT_METAL_DECODE_FC_WG_Y", c.wg_y);
+
+    MlDriftTestBackendBridge bridge(ml_drift::CalculationsPrecision::kF16);
+    ASSERT_THAT(bridge.Initialize(), IsOk());
+
+    std::vector<float> x_vals(c.num_tokens * c.in_ch);
+    for (int i = 0; i < static_cast<int>(x_vals.size()); ++i) {
+      x_vals[i] = 0.25f * std::sin(0.17f * static_cast<float>(i + 1));
+    }
+    const int num_blocks = c.in_ch / c.block_size;
+    std::vector<float> scales(c.out_ch * num_blocks);
+    for (int i = 0; i < static_cast<int>(scales.size()); ++i) {
+      scales[i] = 0.02f + 0.01f * static_cast<float>(i % 7);
+    }
+    std::vector<int8_t> q_signed(c.out_ch * c.in_ch);
+    for (int i = 0; i < static_cast<int>(q_signed.size()); ++i) {
+      q_signed[i] = static_cast<int8_t>((i * 11 + 3) % 15 - 7);
+    }
+    std::vector<int4_t> packed(c.out_ch * c.in_ch / 2);
+    for (size_t i = 0; i < packed.size(); ++i) {
+      packed[i] = int4_t{q_signed[2 * i], q_signed[2 * i + 1]};
+    }
+    std::vector<int64_t> zps;
+    if (c.with_zp) {
+      zps.resize(c.out_ch * num_blocks);
+      for (int i = 0; i < static_cast<int>(zps.size()); ++i) {
+        zps[i] = (i % 5) - 2;
+      }
+    }
+    auto quant = std::make_shared<BlockwiseQuantization>(
+        scales, c.with_zp ? ZeroPoints(zps) : ZeroPoints{}, c.block_size,
+        /*quantized_dimension=*/0);
+    TensorMLD x({.name = "x",
+                 .type = Type::kFP32,
+                 .shape = {1, c.num_tokens, c.in_ch}});
+    TensorMLD w({.name = "w_i4",
+                 .type = Type::kI4,
+                 .shape = {c.out_ch, c.in_ch},
+                 .buffer = packed,
+                 .quantization = quant});
+    TensorMLD routed({.name = "routed",
+                      .type = Type::kFP32,
+                      .shape = {1, c.num_tokens, c.out_ch}});
+    TensorMLD gate(
+        {.name = "gate", .type = Type::kFP32, .shape = {1, c.num_tokens, 1}});
+    TensorMLD y = FullyConnected(x, w);
+    std::vector<TensorHandle> inputs = {TensorHandle(x)};
+    std::vector<float> routed_vals(c.num_tokens * c.out_ch);
+    std::vector<float> gate_vals(c.num_tokens);
+    if (c.fuse_gate_and_residual) {
+      for (int i = 0; i < static_cast<int>(routed_vals.size()); ++i) {
+        routed_vals[i] = 0.5f * std::cos(0.13f * static_cast<float>(i + 1));
+      }
+      for (int t = 0; t < c.num_tokens; ++t) {
+        gate_vals[t] = 0.35f + 0.1f * static_cast<float>(t);
+      }
+      y = Add(routed, Mul(y, gate));
+      inputs = {TensorHandle(routed), TensorHandle(gate), TensorHandle(x)};
+    }
+    ASSERT_THAT(bridge.BuildGraph(inputs, {TensorHandle(y)}), IsOk());
+    EXPECT_THAT(bridge.node_names(),
+                testing::Contains(testing::HasSubstr("_metal_decode")));
+    if (c.fuse_gate_and_residual) {
+      EXPECT_EQ(bridge.node_names().size(), 1);
+    }
+    ASSERT_THAT(
+        bridge.SetInput(TensorHandle(x),
+                        absl::MakeConstSpan(
+                            reinterpret_cast<const std::byte*>(x_vals.data()),
+                            x_vals.size() * sizeof(float))),
+        IsOk());
+    if (c.fuse_gate_and_residual) {
+      ASSERT_THAT(bridge.SetInput(
+                      TensorHandle(routed),
+                      absl::MakeConstSpan(reinterpret_cast<const std::byte*>(
+                                              routed_vals.data()),
+                                          routed_vals.size() * sizeof(float))),
+                  IsOk());
+      ASSERT_THAT(bridge.SetInput(
+                      TensorHandle(gate),
+                      absl::MakeConstSpan(
+                          reinterpret_cast<const std::byte*>(gate_vals.data()),
+                          gate_vals.size() * sizeof(float))),
+                  IsOk());
+    }
+    ASSERT_THAT(bridge.Execute(), IsOk());
+    std::vector<float> got(c.num_tokens * c.out_ch);
+    ASSERT_THAT(bridge.GetOutput(
+                    TensorHandle(y),
+                    absl::MakeSpan(reinterpret_cast<std::byte*>(got.data()),
+                                   got.size() * sizeof(float))),
+                IsOk());
+    for (int t = 0; t < c.num_tokens; ++t) {
+      for (int o = 0; o < c.out_ch; ++o) {
+        double ref = 0.0;
+        for (int k = 0; k < c.in_ch; ++k) {
+          const int b = k / c.block_size;
+          const int zp =
+              c.with_zp ? static_cast<int>(zps[o * num_blocks + b]) : 0;
+          ref += static_cast<double>(x_vals[t * c.in_ch + k]) *
+                 static_cast<double>(q_signed[o * c.in_ch + k] - zp) *
+                 static_cast<double>(scales[o * num_blocks + b]);
+        }
+        if (c.fuse_gate_and_residual) {
+          ref = ref * static_cast<double>(gate_vals[t]) +
+                static_cast<double>(routed_vals[t * c.out_ch + o]);
+        }
+        EXPECT_NEAR(got[t * c.out_ch + o], static_cast<float>(ref), 2e-2f)
+            << "t=" << t << " o=" << o;
+      }
+    }
   }
 }
 

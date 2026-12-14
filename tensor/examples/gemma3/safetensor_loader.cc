@@ -269,6 +269,8 @@ absl::Status DequantizeInt8ToFp32(absl::string_view name,
     const size_t block_size = static_cast<size_t>(bq->block_size);
     const size_t blocks_per_row = cols / block_size;
     const size_t total_blocks = rows * blocks_per_row;
+    // `SafetensorLoader` returns large groupwise parameters lazily.
+    bq->EnsureMaterialized();
     if (bq->scales.size() != total_blocks) {
       return absl::InvalidArgumentError(
           absl::StrCat("Blockwise scale count mismatch for: ", name));

@@ -9,6 +9,7 @@
 #include <iterator>
 #include <numeric>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "QnnOpDef.h"  // from @qairt
@@ -81,9 +82,11 @@ std::vector<OpWrapper> BuildFp16FullyConnectedOp(
         kWeightChannelAxis, weight_tensor.GetDimension(kWeightChannelAxis),
         weight_quant.GetScale(), weight_quant.GetZeroPoint()};
     weight_tensor.SetQuantParams(per_channel_quant);
-  } else if (!weight_tensor.IsPerChannelQuant()) {
+  } else if (!weight_tensor.IsPerChannelQuant() &&
+             !std::holds_alternative<BwAxisScaleOffsetQuantizeParamsWrapper>(
+                 weight_tensor.GetQuantParams())) {
     QNN_LOG_ERROR(
-        "FP16 FullyConnected with int8 weight only supports per-channel "
+        "FP16 FullyConnected with int8/int4 weight only supports per-channel "
         "quantized weight.");
     return {};
   }

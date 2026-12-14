@@ -18,7 +18,7 @@ choose the flags of a workload, keep a run's files together and turn run directo
 | `matrix.sh` | the data points of the record: `matrix.sh OUT_DIR [MODEL...]`, `BENCH_GROUPS="context mtp init verify"` selects the groups |
 | `report.py` | tables from run directories: `python3 report.py [--json] RUN_DIR...` |
 | `teacher_forced.sh` | the decode logits against LiteRT-LM's CPU, fed the same tokens, and their pass bar (`tools/teacher_forced.py gate`): `reference --model M --set DIR` once for a set of prompts, then `run --model M --set DIR --out DIR [--env NAME=VALUE]` per build or setting |
-| `prompts/` | the real prompts of the MTP measurements: about 1k, 8k, 16k, 30k and 128k tokens of documentation ending in a question |
+| `prompts/` | the real prompts: `prompt_1k`, `_3k`, `_7k`, `_15k`, `_31k`, `_63k` and `_127k` are a prefix of `prompt_128k`'s documentation (repeated where one copy is too short) and its question, cut to exactly 1,024, 3,072, 7,168, 15,360, 31,744, 64,512 and 130,048 tokens in the model's chat template (the 2k, 4k, 8k, 16k, 32k, 64k and 128k workloads' prefill); `prompt_1024`, `_8k`, `_16k`, `_30k` and `_128k` are the earlier, approximate ones |
 
 ## Setup
 
@@ -48,12 +48,11 @@ and `rg` excerpts of initialization and cache events. It needs Bash, Python 3,
 Bazel, GNU time, flock, rg and nvidia-smi, plus the configured models and SDK.
 It does not require the measurements repository or modify its reports.
 
-The three checks are 12B cold at 128,001 prompt tokens; 12B hot at 30,720
+The three checks are 12B cold at 130,048 prompt tokens; 12B hot at 30,720
 prompt tokens with three iterations; and 26B cold with MTP on the fixed
-`prompts/prompt_30k.txt` (about 30k actual tokens). The historical “32k” row
-uses workload `30k`, with 31,744 context capacity. The separate `32k` preset
-means 32,768 synthetic prompt tokens. The 128k check decodes 128 tokens;
-the others request 256. Real-text runs honor stop tokens.
+`prompts/prompt_30k.txt` (about 30k actual tokens). Workload `30k` has 31,744
+context capacity; the `32k` preset is 31,744 synthetic prompt tokens at 32,768
+capacity. Every check requests 256 decode tokens. Real-text runs honor stop tokens.
 
 Cold uses a new artifact/runtime/CUDA pool. Model bytes are deliberately
 pre-read into the OS page cache. Hot has an explicit preparation invocation
@@ -138,39 +137,40 @@ activation workspaces and masks still need GPU memory. The default 512 MiB
 reserve was chosen for shorter contexts; use an explicit reserve for these
 experiments and check the actual allocation and completion logs.
 
-For a 128k capacity and the existing roughly 127.5k-token real-text prompt:
+For the 128k workload (131,072 capacity) and its 130,048-token real-text prompt:
 
 ```sh
 OUT="${LITERT_BENCH_ROOT:-$HOME/.local/state/litert-nvidia-benchmark-wl}/runs/long_context_$(date -u +%Y%m%dT%H%M%SZ)"
-./bench.sh --model 26b --workload 128k --context 131072 --metric cold --mtp \
-  --prompt-file prompts/prompt_128k.txt --out "$OUT" \
+./bench.sh --model 26b --workload 128k --metric cold --mtp \
+  --prompt-file prompts/prompt_127k.txt --out "$OUT" \
   --cli-arg --allow_context_length_expansion=true \
   --env LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=5120
 ```
 
-Generate the 256k prompt from the checked-in documents without storing another
-large prompt in Git. With the current 26B tokenizer this is about 256.3k tokens;
-the benchmark report gives the actual prefill count after prompt formatting.
+Generate the 255k prompt from the checked-in documents without storing another
+large prompt in Git. With the 26B's tokenizer and chat template this is exactly
+261,120 tokens, the 256k workload's prefill; the benchmark report gives the
+actual prefill count.
 
 ```sh
 mkdir -p "$OUT"
-python3 - prompts/prompt_128k.txt "$OUT/prompt_256k.txt" <<'PY'
+python3 - prompts/prompt_128k.txt "$OUT/prompt_255k.txt" <<'PY'
 import sys
 from pathlib import Path
-body, separator, question = Path(sys.argv[1]).read_text().rpartition("\n\nQuestion:")
+body, separator, question = Path(sys.argv[1]).read_bytes().decode().rpartition("\n\nQuestion:")
 assert separator
-Path(sys.argv[2]).write_text(
-    body + "\n\n" + body + "\n\n" + body[:5000] + separator + question)
+Path(sys.argv[2]).write_bytes(("\n\n".join([body] * 3)[:836037].rstrip()
+                               + separator + question).encode())
 PY
 ./bench.sh --model 26b --workload 256k --metric cold --mtp \
-  --prompt-file "$OUT/prompt_256k.txt" --out "$OUT" \
+  --prompt-file "$OUT/prompt_255k.txt" --out "$OUT" \
   --cli-arg --allow_context_length_expansion=true \
   --env LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=10240
 python3 report.py "$OUT"
 rg 'Expanding exported context|arenas now|Prefill|Decode|Total init' "$OUT"/*/cli.log
 ```
 
-The 256k preset has 262,144 total context capacity and requests 128 output
+The 256k preset has 262,144 total context capacity and requests 256 output
 tokens. `--context` overrides capacity and records it in `meta.json`; it does
 not override the output budget. Real-text runs honor stop tokens. A successful
 check requires a populated long prefix followed by decode and a positive host

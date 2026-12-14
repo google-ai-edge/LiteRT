@@ -115,6 +115,17 @@ class AtsInferenceTest : public RngTest {
     auto device = this->TracedDevice(conf_.DataSeed());
     LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, MakeInputs(device));
 
+    // Evaluate custom references before target compilation because NPU JIT
+    // mutates Graph() in-place into custom dispatch ops (opcode 32), while
+    // TearDown still expects that compiled graph for build stamps and
+    // SaveModel. CpuReference reads the untouched embedded FlatBuffer and stays
+    // after the target block so ExtraModel tests preserve memory ordering and
+    // fail fast on target compilation errors.
+    std::optional<VarBuffers> ref;
+    if (graph_->HasReference()) {
+      LITERT_ASSERT_OK_AND_ASSIGN(ref, CustomReference(inputs));
+    }
+
     VarBuffers actual;
     {
       LITERT_ASSERT_OK_AND_ASSIGN(auto exec, MakeExecutor());
@@ -132,8 +143,10 @@ class AtsInferenceTest : public RngTest {
       }
     }
 
-    LITERT_ASSERT_OK_AND_ASSIGN(auto ref, Reference(inputs));
-    CheckOutputs(actual, ref);
+    if (!ref.has_value()) {
+      LITERT_ASSERT_OK_AND_ASSIGN(ref, CpuReference(inputs));
+    }
+    CheckOutputs(actual, *ref);
   }
 
   void TearDown() override {
@@ -218,11 +231,6 @@ class AtsInferenceTest : public RngTest {
   Expected<VarBuffers> Actual(const VarBuffers& inputs,
                               CompiledModelExecutor* exec) {
     return exec->Run(inputs, cap_.latency);
-  }
-
-  Expected<VarBuffers> Reference(const VarBuffers& inputs) const {
-    return graph_->HasReference() ? CustomReference(inputs)
-                                  : CpuReference(inputs);
   }
 
   Expected<VarBuffers> CustomReference(const VarBuffers& inputs) const {

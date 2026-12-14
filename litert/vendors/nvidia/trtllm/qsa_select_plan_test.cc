@@ -195,5 +195,21 @@ TEST(QsaSelectPlanTest, ChunksGrowWithTheRow) {
   EXPECT_EQ(SelectChunkBlocks(1 << 18, 0), 0);
 }
 
+TEST(QsaSelectPlanTest, StreamSelectionBoundsAndInvariants) {
+  EXPECT_EQ(kStreamGroups % kStreamThreads, 0);
+  EXPECT_EQ(kStreamMaxBlocks % (32 * kStreamThreads), 0);
+  EXPECT_LE(kStreamMaxTopk, kStreamBuf);
+  EXPECT_LE(kStreamMaxTopk, kStreamGroups);
+  for (const int32_t blocks :
+       {1, 2048, 4096, 4097, 4100, 8192, 16384, 32768, 40000, 65536, 65537}) {
+    for (const int32_t topk : {0, 1, 256, 257, 512, 1024, 1025, 4096}) {
+      const bool want =
+          blocks > 4096 && blocks <= 65536 && topk >= 1 && topk <= 1024;
+      EXPECT_EQ(SelectsByStream(blocks, topk), want)
+          << blocks << " blocks, top " << topk;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia::qsa

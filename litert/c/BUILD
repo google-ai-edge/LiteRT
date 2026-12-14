@@ -836,6 +836,21 @@ filegroup(
     visibility = ["//litert/core/model:__pkg__"],
 )
 
+# copybara:uncomment_begin(google-only)
+# # Wrap the select() in a cc_library so LITERT_C_API_COMMON_DEPS stays a plain
+# # list (OSS rules_apple macos_dylib calls list(deps) at package load time).
+# cc_library(
+#     name = "litert_google_tensor_privileged_options_for_c_api",
+#     visibility = ["//visibility:private"],
+#     deps = select({
+#         "//litert:build_for_3p": [],
+#         "//conditions:default": [
+#             "//litert/c/options/google:litert_google_tensor_privileged_options",
+#         ],
+#     }),
+# )
+# copybara:uncomment_end
+
 # Collection of all C API targets.
 LITERT_C_API_COMMON_DEPS = [
     ":litert_any",
@@ -863,7 +878,6 @@ LITERT_C_API_COMMON_DEPS = [
     "//litert/c/internal:litert_runtime_api_export",
     "//litert/c/internal:litert_tensor_buffer_registry",
     "//litert/c/options:litert_cpu_options",
-    # copybara:uncomment "//litert/c/options/google:litert_google_tensor_privileged_options",
     "//litert/c/options:litert_apple_coreai_options",
     "//litert/c/options:litert_arm_vulkan_ml_options",
     "//litert/c/options:litert_google_tensor_options_type",
@@ -873,6 +887,9 @@ LITERT_C_API_COMMON_DEPS = [
     "//litert/c/options:litert_qualcomm_options",
     "//litert/c/options:litert_intel_openvino_options",
     "//litert/c/options:litert_samsung_options",
+    # copybara:uncomment_begin(google-only)
+    # ":litert_google_tensor_privileged_options_for_c_api",
+    # copybara:uncomment_end
 ]
 
 LITERT_RUNTIME_C_API_DARWIN_FORCE_LINKOPTS = [

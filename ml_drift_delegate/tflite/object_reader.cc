@@ -145,7 +145,8 @@ bool ObjectReader::CanReadNonConstantTensor(
     TfLiteContext* context,
     absl::flat_hash_map<int, ::ml_drift::Value*>* tensor_to_value,
     absl::flat_hash_map<int, int>* quant_conversion_map,
-    ::ml_drift::GraphFloat32* graph, int tensor_idx, bool shared_tensor) {
+    ::ml_drift::GraphFloat32* graph, int tensor_idx, bool shared_tensor,
+    TfLiteType dequantized_type) {
   if (tensor_to_value->find(tensor_idx) == tensor_to_value->end()) {
     TfLiteTensor* tflite_tensor = &context->tensors[tensor_idx];
     if (!shared_tensor &&
@@ -165,7 +166,7 @@ bool ObjectReader::CanReadNonConstantTensor(
         int fp_tensor_index = 0;
         TfLiteTensor* fp_tflite_tensor;
         ABSL_CHECK_EQ(tflite::delegates::CreateNewTensorWithDifferentType(
-                          context, tensor_idx, kTfLiteFloat32,
+                          context, tensor_idx, dequantized_type,
                           &fp_tflite_tensor, &fp_tensor_index),
                       kTfLiteOk);
         // `tflite_tensor` value could be invalid when the `context->tensors`
@@ -319,9 +320,14 @@ bool ObjectReader::CanReadValueByTensorIdx(int tensor_idx) const {
 
 ::ml_drift::Value* ObjectReader::ReadValueByTensorIdx(int tensor_idx) {
   const bool shared_tensor = GetSharingInfoByTensorIndex(tensor_idx).IsShared();
+  const TfLiteType dequantized_type =
+      (fp16_quantized_tensor_ids_ != nullptr &&
+       fp16_quantized_tensor_ids_->contains(tensor_idx))
+          ? kTfLiteFloat16
+          : kTfLiteFloat32;
   return ReadNonConstantTensor(context_, tensor_to_value_,
                                quant_conversion_map_, graph_, tensor_idx,
-                               shared_tensor);
+                               shared_tensor, dequantized_type);
 }
 
 int ObjectReader::GetNumberOfRuntimeInputs() const {

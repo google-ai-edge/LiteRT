@@ -15,7 +15,7 @@ limitations under the License.
 
 #include "tensor/internal/graph_traversal.h"
 
-#include <functional>
+#include <cstddef>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
@@ -27,51 +27,56 @@ limitations under the License.
 
 namespace litert {
 namespace tensor {
+namespace {
+
+bool VisitOperation(
+    const graph::Operation* op, ExecutionPlanInputOrder input_order,
+    absl::flat_hash_set<const graph::Operation*>& visited,
+    absl::flat_hash_set<const graph::Operation*>& recursion_stack,
+    std::vector<const graph::Operation*>& execution_plan) {
+  if (recursion_stack.count(op)) {
+    return true;
+  }
+  if (visited.count(op)) {
+    return false;
+  }
+
+  recursion_stack.insert(op);
+  visited.insert(op);
+
+  const size_t num_inputs = op->inputs.size();
+  for (size_t i = 0; i < num_inputs; ++i) {
+    const size_t idx = input_order == ExecutionPlanInputOrder::kReverse
+                           ? (num_inputs - 1 - i)
+                           : i;
+    auto producer = graph::GetProducer(op->inputs[idx]);
+    if (producer.ok() && *producer != nullptr &&
+        VisitOperation(producer->get(), input_order, visited, recursion_stack,
+                       execution_plan)) {
+      return true;
+    }
+  }
+
+  execution_plan.push_back(op);
+  recursion_stack.erase(op);
+  return false;
+}
+
+}  // namespace
 
 absl::StatusOr<std::vector<const graph::Operation*>> GetExecutionPlan(
-    absl::Span<const TensorHandle> outputs) {
+    absl::Span<const TensorHandle> outputs,
+    ExecutionPlanInputOrder input_order) {
   absl::flat_hash_set<const graph::Operation*> visited;
   absl::flat_hash_set<const graph::Operation*> recursion_stack;
   std::vector<const graph::Operation*> execution_plan;
 
-  std::function<bool(const graph::Operation*)> dfs =
-      [&](const graph::Operation* op) -> bool {
-    if (recursion_stack.count(op)) {
-      return true;
-    }
-    if (visited.count(op)) {
-      return false;
-    }
-
-    recursion_stack.insert(op);
-    visited.insert(op);
-
-    for (const auto& input : op->inputs) {
-      auto producer_or = graph::GetProducer(input);
-      if (producer_or.ok()) {
-        auto producer = producer_or.value();
-        if (producer) {
-          if (dfs(producer.get())) {
-            return true;
-          }
-        }
-      }
-    }
-
-    execution_plan.push_back(op);
-    recursion_stack.erase(op);
-    return false;
-  };
-
   for (const auto& output : outputs) {
-    auto producer_or = graph::GetProducer(output.GetRaw());
-    if (producer_or.ok()) {
-      auto producer = producer_or.value();
-      if (producer) {
-        if (dfs(producer.get())) {
-          return absl::InternalError("Cycle detected in the graph.");
-        }
-      }
+    auto producer = graph::GetProducer(output.GetRaw());
+    if (producer.ok() && *producer != nullptr &&
+        VisitOperation(producer->get(), input_order, visited, recursion_stack,
+                       execution_plan)) {
+      return absl::InternalError("Cycle detected in the graph.");
     }
   }
 

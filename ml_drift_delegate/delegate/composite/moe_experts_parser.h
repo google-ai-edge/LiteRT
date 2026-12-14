@@ -37,6 +37,7 @@ struct MoeExpertsAttributes {
     kFp32,
     kInt8,
     kInt4,
+    kInt2,
   };
   enum class Activation {
     kGeluTanh,
@@ -55,6 +56,7 @@ struct MoeExpertsAttributes {
   // `tanh(gate / gate_softcap) * gate_softcap * sigmoid(gate)`.
   float gate_softcap = 0.0f;
   float up_softcap = 0.0f;
+  float weight_zero_point = 0.0f;
   // Per-expert (blockwise) weight scales, shaped
   // [out_channels, experts, 1, blocks_per_row]. When a scale tensor is shared
   // across subgraphs it is converted to the GPU scale layout once by
@@ -64,6 +66,14 @@ struct MoeExpertsAttributes {
   std::optional<MoeScaleTensor> ff_gate_scale;
   std::optional<MoeScaleTensor> ff1_scale;
   std::optional<MoeScaleTensor> linear_scale;
+  // Optional Kronecker rotation factors applied to the intermediate hidden
+  // activation (`act(gate) * ff1`) before `linear_weight`: `q2` (`[d, 1, 1, d]`,
+  // storing `Q2^T`) and optional `q1` (`[m, 1, 1, m]`, storing `Q1`, where
+  // `m * d == hidden_dim`).
+  std::optional<MoeScaleTensor> hidden_rot_q2;
+  std::optional<MoeScaleTensor> hidden_rot_q1;
+  int hidden_rot_q2_input_index = -1;
+  int hidden_rot_q1_input_index = -1;
 };
 
 class MoeExpertsOperationParser : public TFLiteOperationParser {

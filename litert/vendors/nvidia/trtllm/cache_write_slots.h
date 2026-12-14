@@ -55,7 +55,8 @@ struct LiteRtNvidiaCacheWrite {
 
 // `writes` points to `num_writes` (1 to kLiteRtNvidiaCacheWriteMaxWrites)
 // writes of the same shape and source type; the table is read during the
-// call. Two writes of a launch must not overlap.
+// call. Two writes of a launch must not overlap. An INT8 write's scale is
+// finite and positive and its zero point an INT8's.
 extern "C" cudaError_t LiteRtNvidiaLaunchCacheWrites(
     const LiteRtNvidiaCacheWrite* writes, int32_t num_writes, int32_t source,
     int32_t heads, int32_t cache_len, int32_t depth, int32_t tokens,

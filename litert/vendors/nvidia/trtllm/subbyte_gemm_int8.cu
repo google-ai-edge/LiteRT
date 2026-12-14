@@ -33,8 +33,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
@@ -201,6 +205,83 @@ __global__ void __launch_bounds__(256) ColumnMaxKernel(const __nv_bfloat16* __re
   atomicMax(reinterpret_cast<unsigned int*>(column_max + k), __float_as_uint(largest));
 }
 
+// Partial column maxima over strided 32-row tiles into workspace-aliased
+// [partial_rows, input_size] floats, avoiding a zero memset and global
+// atomicMax contention across tiles.
+constexpr int kColumnMaxMaxPartialRows = 16;
+static_assert(kBlockRows >= kColumnMaxMaxPartialRows * static_cast<int>(sizeof(float)),
+              "quantized workspace must hold ColumnMaxPartialKernel partials");
+
+__global__ void __launch_bounds__(256) ColumnMaxPartialKernel(
+    const __nv_bfloat16* __restrict__ activation, int rows, int input_size,
+    const int32_t* __restrict__ positions, const float* __restrict__ row_factor,
+    const float* __restrict__ norm_scale, float* __restrict__ partial_max) {
+  const int k = blockIdx.x * 256 + threadIdx.x;
+  if (k >= input_size) return;
+  const int32_t start = positions != nullptr ? positions[0] : 0;
+  const int num_tiles = (rows + kColumnMaxRows - 1) / kColumnMaxRows;
+  float largest = 0.0f;
+  for (int tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
+    const int first = tile * kColumnMaxRows;
+    const int last = min(first + kColumnMaxRows, rows);
+    int row = first;
+    if (positions == nullptr) {
+      for (; row + 8 <= last; row += 8) {
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v[i] = fabsf(__bfloat162float(
+              activation[static_cast<size_t>(row + i) * input_size + k]));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (row_factor != nullptr) v[i] *= row_factor[row + i];
+          largest = fmaxf(largest, v[i]);
+        }
+      }
+      for (; row < last; ++row) {
+        float v = fabsf(__bfloat162float(
+            activation[static_cast<size_t>(row) * input_size + k]));
+        if (row_factor != nullptr) v *= row_factor[row];
+        largest = fmaxf(largest, v);
+      }
+    } else {
+      for (; row + 8 <= last; row += 8) {
+        bool keep[8];
+        bool any = false;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          keep[i] = (positions[row + i] == start + row + i);
+          any = any || keep[i];
+        }
+        if (!any) continue;
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v[i] = keep[i]
+                     ? fabsf(__bfloat162float(
+                           activation[static_cast<size_t>(row + i) * input_size + k]))
+                     : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (keep[i] && row_factor != nullptr) v[i] *= row_factor[row + i];
+          largest = fmaxf(largest, v[i]);
+        }
+      }
+      for (; row < last; ++row) {
+        if (positions[row] != start + row) continue;
+        float v = fabsf(__bfloat162float(
+            activation[static_cast<size_t>(row) * input_size + k]));
+        if (row_factor != nullptr) v *= row_factor[row];
+        largest = fmaxf(largest, v);
+      }
+    }
+  }
+  if (norm_scale != nullptr) largest *= fabsf(norm_scale[k]);
+  partial_max[static_cast<size_t>(blockIdx.y) * input_size + k] = largest;
+}
+
 // The per-row norm factors (rsqrt(mean(x^2) + eps) * multiplier), one block per row.
 __global__ void __launch_bounds__(kThreads) RowFactorKernel(const __nv_bfloat16* __restrict__ activation,
                                                             int input_size, float norm_eps,
@@ -310,6 +391,173 @@ __global__ void __launch_bounds__(kSelectThreads) OutlierDimsKernel(const float*
       dims[rank] = mine;
       flags[mine] = 1;
     }
+  }
+}
+
+// Reduces partial column maxima in shared memory and finds the exact top
+// kOutliers dims (ties to the lower dim, sorted ascending) via 4x8-bit MSB
+// radix select and a single-warp bitonic sort.
+__global__ void __launch_bounds__(kSelectThreads) OutlierDimsFusedKernel(
+    const float* __restrict__ partial_max, int partial_rows, int input_size,
+    int32_t* __restrict__ dims) {
+  extern __shared__ uint32_t maxima_bits_s[];
+  __shared__ uint32_t hist_s[256];
+  __shared__ uint32_t warp_sum_s[kSelectWarps];
+  __shared__ int warp_eq_s[kSelectWarps];
+  __shared__ int chosen_s[kOutliers];
+  __shared__ uint32_t sel_bucket_s;
+  __shared__ uint32_t sel_greater_s;
+  __shared__ int gt_count_s;
+  __shared__ int eq_taken_s;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  for (int k = tid; k < input_size; k += kSelectThreads) {
+    float best = 0.0f;
+    for (int ty = 0; ty < partial_rows; ++ty) {
+      best = fmaxf(best, partial_max[static_cast<size_t>(ty) * input_size + k]);
+    }
+    uint32_t bits = __float_as_uint(best);
+    // Non-negative floats (including +inf = 0x7f800000) order monotonically as
+    // uint32; map -0.0f, negatives, and NaN (> 0x7f800000) to 0u.
+    if (bits > 0x7f800000u) bits = 0u;
+    maxima_bits_s[k] = bits;
+  }
+  hist_s[tid] = 0u;
+  __syncthreads();
+
+  uint32_t prefix = 0u;
+  uint32_t prefix_mask = 0u;
+  uint32_t remaining = kOutliers;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int base = 0; base < input_size; base += kSelectThreads) {
+      const int k = base + tid;
+      const bool in_bounds = k < input_size;
+      const uint32_t x = in_bounds ? maxima_bits_s[k] : 0u;
+      const bool match = in_bounds && ((x & prefix_mask) == prefix);
+      const uint32_t active = __ballot_sync(0xffffffffu, match);
+      if (match) {
+        const uint32_t bucket = (x >> shift) & 0xffu;
+        const uint32_t eq = __match_any_sync(active, bucket);
+        if (__ffs(static_cast<int>(eq)) - 1 == lane) {
+          atomicAdd(&hist_s[bucket], static_cast<uint32_t>(__popc(eq)));
+        }
+      }
+    }
+    __syncthreads();
+
+    // 256-thread suffix sum over hist_s[255..0] to locate the unique bucket
+    // containing the remaining-th largest matching value.
+    const uint32_t c = hist_s[tid];
+    hist_s[tid] = 0u;
+    uint32_t w_inc = c;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const uint32_t up = __shfl_down_sync(0xffffffffu, w_inc, offset);
+      if (lane + offset < 32) w_inc += up;
+    }
+    if (lane == 0) warp_sum_s[warp] = w_inc;
+    __syncthreads();
+
+    uint32_t higher_warps = 0u;
+#pragma unroll
+    for (int w = 0; w < kSelectWarps; ++w) {
+      if (w > warp) higher_warps += warp_sum_s[w];
+    }
+    const uint32_t strictly_greater = (w_inc - c) + higher_warps;
+    if (c > 0u && strictly_greater < remaining && strictly_greater + c >= remaining) {
+      sel_bucket_s = static_cast<uint32_t>(tid);
+      sel_greater_s = strictly_greater;
+    }
+    __syncthreads();
+
+    prefix |= (sel_bucket_s << shift);
+    prefix_mask |= (0xffu << shift);
+    remaining -= sel_greater_s;
+  }
+
+  // Deterministic tie-exact collection: take all dims with x > cutoff and the
+  // lowest-index `need_equal` dims with x == cutoff.
+  const uint32_t cutoff = prefix;
+  const int need_equal = static_cast<int>(remaining);
+  if (tid == 0) {
+    gt_count_s = 0;
+    eq_taken_s = 0;
+  }
+  __syncthreads();
+
+  const uint32_t lane_mask = (1u << lane) - 1u;
+  for (int base = 0; base < input_size; base += kSelectThreads) {
+    const int gt_base = gt_count_s;
+    const int eq_base = eq_taken_s;
+    if (gt_base + eq_base == kOutliers) break;
+
+    const int k = base + tid;
+    const bool in_bounds = k < input_size;
+    const uint32_t x = in_bounds ? maxima_bits_s[k] : 0u;
+    const bool is_gt = in_bounds && (x > cutoff);
+    const bool is_eq = in_bounds && (x == cutoff) && (eq_base < need_equal);
+
+    const uint32_t gt_ballot = __ballot_sync(0xffffffffu, is_gt);
+    const uint32_t eq_ballot = __ballot_sync(0xffffffffu, is_eq);
+    if (!__syncthreads_or((gt_ballot | eq_ballot) != 0u ? 1 : 0)) {
+      continue;
+    }
+
+    if (lane == 0) {
+      warp_sum_s[warp] = static_cast<uint32_t>(__popc(gt_ballot));
+      warp_eq_s[warp] = __popc(eq_ballot);
+    }
+    __syncthreads();
+
+    int gt_before_warp = 0;
+    int eq_before_warp = 0;
+    int chunk_gt = 0;
+    int chunk_eq = 0;
+#pragma unroll
+    for (int w = 0; w < kSelectWarps; ++w) {
+      const int wg = static_cast<int>(warp_sum_s[w]);
+      const int we = warp_eq_s[w];
+      if (w < warp) {
+        gt_before_warp += wg;
+        eq_before_warp += we;
+      }
+      chunk_gt += wg;
+      chunk_eq += we;
+    }
+    const int gt_rank = gt_before_warp + __popc(gt_ballot & lane_mask);
+    const int eq_rank = eq_before_warp + __popc(eq_ballot & lane_mask);
+    const int eq_room = need_equal - eq_base;
+    const int eq_take = min(chunk_eq, eq_room);
+
+    if (is_gt) {
+      chosen_s[gt_base + eq_base + gt_rank] = k;
+    } else if (is_eq && eq_rank < eq_room) {
+      chosen_s[gt_base + eq_base + chunk_gt + eq_rank] = k;
+    }
+    if (tid == 0) {
+      gt_count_s = gt_base + chunk_gt;
+      eq_taken_s = eq_base + eq_take;
+    }
+    __syncthreads();
+  }
+
+  static_assert(kOutliers == 32, "bitonic sort assumes 32 outliers");
+  if (warp == 0) {
+    int val = chosen_s[lane];
+#pragma unroll
+    for (int size = 2; size <= kOutliers; size <<= 1) {
+      const bool ascending = (lane & size) == 0;
+#pragma unroll
+      for (int stride = size >> 1; stride > 0; stride >>= 1) {
+        const int other = __shfl_xor_sync(0xffffffffu, val, stride);
+        const bool take_max = ((lane & stride) != 0) == ascending;
+        val = take_max ? max(val, other) : min(val, other);
+      }
+    }
+    dims[lane] = val;
   }
 }
 
@@ -435,6 +683,118 @@ __global__ void __launch_bounds__(kThreads) QuantizeRowsKernel(
     if (lane == 0) {
       // The MMA's int8 weights carry 16 times the nibble: the scale takes it out.
       scales[(tile * (input_size / kChunk) + chunk) * (kBlockRows * kBlocksPerChunk) + tile_row * kBlocksPerChunk + in_chunk / kActivationBlock] = scale * (1.0f / 16.0f);
+    }
+  }
+}
+
+// Single-pass row quantization reusing RowFactorKernel's norm_factor, an
+// in-SMEM outlier bitmask (no global outlier_flags traffic), register-buffered
+// activation pairs, and packed 2-byte stores.
+__global__ void __launch_bounds__(kThreads) QuantizeRowsFusedKernel(
+    const __nv_bfloat16* __restrict__ activation, int input_size,
+    const float* __restrict__ norm_scale, const float* __restrict__ row_factor,
+    const int32_t* __restrict__ outlier_dims, int8_t* __restrict__ quantized,
+    float* __restrict__ scales, __half* __restrict__ outliers,
+    int32_t* __restrict__ outlier_shift, bool round_scales) {
+  static_assert(kMaxInputSize % 32 == 0, "outlier bitmask requires multiple of 32 dims");
+  static_assert(kActivationBlock == 128, "single-pass buffering assumes 128-dim blocks");
+  static_assert(kOutliers == 32, "the outliers' reduction is one warp's");
+
+  __shared__ uint32_t outlier_mask_s[kMaxInputSize / 32];
+  const int row = blockIdx.x;
+  const int mask_words = input_size >> 5;
+  for (int i = threadIdx.x; i < mask_words; i += kThreads) {
+    outlier_mask_s[i] = 0u;
+  }
+  __syncthreads();
+
+  int outlier_k = 0;
+  if (threadIdx.x < kOutliers) {
+    outlier_k = outlier_dims[threadIdx.x];
+    atomicOr(&outlier_mask_s[outlier_k >> 5], 1u << (outlier_k & 31));
+  }
+  __syncthreads();
+
+  const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(
+      activation + static_cast<size_t>(row) * input_size);
+  const float norm_factor = norm_scale != nullptr ? row_factor[row] : 1.0f;
+  auto value_at = [&](int i) -> float2 {
+    float2 v = __bfloat1622float2(src[i]);
+    if (norm_scale != nullptr) {
+      const float2 s = reinterpret_cast<const float2*>(norm_scale)[i];
+      v.x *= norm_factor * s.x;
+      v.y *= norm_factor * s.y;
+    }
+    return v;
+  };
+
+  if (threadIdx.x < kOutliers) {
+    const float2 v = value_at(outlier_k >> 1);
+    const float value = (outlier_k & 1) ? v.y : v.x;
+    float largest = fabsf(value);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+    }
+    const int shift =
+        largest >= 32768.0f && largest < INFINITY ? ilogbf(largest) - 14 : 0;
+    outliers[static_cast<size_t>(row) * kOutliers + threadIdx.x] =
+        __float2half(ldexpf(value, -shift));
+    if (threadIdx.x == 0) outlier_shift[row] = shift;
+  }
+
+  const int blocks = input_size / kActivationBlock;
+  const size_t tile = row / kBlockRows;
+  const size_t tile_row = row % kBlockRows;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  constexpr int kPairs = kActivationBlock / 2;
+  const uint32_t bit_shift = static_cast<uint32_t>((lane & 15) * 2);
+  const uint32_t bit0 = 1u << bit_shift;
+  const uint32_t bit1 = 2u << bit_shift;
+  const int word_half = lane >> 4;
+  for (int b = warp; b < blocks; b += kWarps) {
+    const int first_pair = b * kPairs;
+    float2 v0 = value_at(first_pair + lane);
+    const uint32_t mask0 = outlier_mask_s[b * 4 + word_half];
+    if ((mask0 & bit0) != 0u) v0.x = 0.0f;
+    if ((mask0 & bit1) != 0u) v0.y = 0.0f;
+
+    float2 v1 = value_at(first_pair + lane + 32);
+    const uint32_t mask1 = outlier_mask_s[b * 4 + 2 + word_half];
+    if ((mask1 & bit0) != 0u) v1.x = 0.0f;
+    if ((mask1 & bit1) != 0u) v1.y = 0.0f;
+
+    float largest = fmaxf(0.0f, fmaxf(fabsf(v0.x), fabsf(v0.y)));
+    largest = fmaxf(largest, fmaxf(fabsf(v1.x), fabsf(v1.y)));
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+    }
+    float scale = largest > 0.0f && largest < INFINITY ? largest / 127.0f : 0.0f;
+    if (round_scales) scale = __uint_as_float((__float_as_uint(scale) + 0xFFu) & ~0xFFu);
+    const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+    const int chunk = b * kActivationBlock / kChunk;
+    const int in_chunk = b * kActivationBlock % kChunk;
+    int8_t* out = quantized +
+                  (tile * (input_size / kChunk) + chunk) * (kBlockRows * kChunk) +
+                  tile_row * kChunk + in_chunk;
+    uint16_t* out_pairs = reinterpret_cast<uint16_t*>(out);
+    const uint8_t q0x =
+        static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v0.x * inverse)));
+    const uint8_t q0y =
+        static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v0.y * inverse)));
+    const uint8_t q1x =
+        static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v1.x * inverse)));
+    const uint8_t q1y =
+        static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v1.y * inverse)));
+    out_pairs[lane] = static_cast<uint16_t>(q0x) | (static_cast<uint16_t>(q0y) << 8);
+    out_pairs[lane + 32] =
+        static_cast<uint16_t>(q1x) | (static_cast<uint16_t>(q1y) << 8);
+    if (lane == 0) {
+      scales[(tile * (input_size / kChunk) + chunk) * (kBlockRows * kBlocksPerChunk) +
+             tile_row * kBlocksPerChunk + in_chunk / kActivationBlock] =
+          scale * (1.0f / 16.0f);
     }
   }
 }
@@ -866,6 +1226,66 @@ __global__ void __launch_bounds__(kThreads, 1) Int8GemmKernel(
   }
 }
 
+// Fused activation prep toggle: -1 asks the environment (default ON; "0"
+// disables and falls back to the legacy prep path).
+std::atomic<int> int8_gemm_fused_prep{-1};
+
+bool Int8GemmFusedPrepEnabled() {
+  const int forced = int8_gemm_fused_prep.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_INT8_GEMM_FUSED_PREP");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+cudaError_t EnsureKernelAttributes() {
+  static constexpr int kMaxDevices = 64;
+  static std::atomic<int> configured[kMaxDevices]{};
+  int dev = -1;
+  const bool has_dev =
+      cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < kMaxDevices;
+  if (!has_dev) {
+    static_cast<void>(cudaGetLastError());
+  } else if (configured[dev].load(std::memory_order_acquire) != 0) {
+    return cudaSuccess;
+  }
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool swapped =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  if (!swapped) {
+    static_cast<void>(cudaGetLastError());
+  }
+  cudaError_t status = cudaFuncSetAttribute(
+      Int8GemmKernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+      static_cast<int>(kSharedBytes));
+  if (status == cudaSuccess) {
+    status = cudaFuncSetAttribute(
+        Int8GemmKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kBlockwiseSharedBytes));
+  }
+  if (status == cudaSuccess) {
+    status = cudaFuncSetAttribute(
+        OutlierDimsKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        kMaxInputSize * static_cast<int>(sizeof(float)));
+  }
+  if (status == cudaSuccess) {
+    status = cudaFuncSetAttribute(
+        OutlierDimsFusedKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        kMaxInputSize * static_cast<int>(sizeof(uint32_t)));
+  }
+  if (swapped) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (status == cudaSuccess && has_dev) {
+    configured[dev].store(1, std::memory_order_release);
+  }
+  return status;
+}
+
 }  // namespace litert::nvidia::int8_gemm
 
 namespace litert::nvidia::int8_gemm {
@@ -895,7 +1315,9 @@ Workspace Layout(const LiteRtNvidiaGemmShape* shape) {
 
 extern "C" bool LiteRtNvidiaInt8GemmSupports(const LiteRtNvidiaGemmShape* shape) {
   using namespace litert::nvidia::int8_gemm;
-  return LiteRtNvidiaSubbyteGemmSupports(shape) && (shape->scale_block == 0 || shape->scale_block == 32) &&
+  return LiteRtNvidiaSubbyteGemmSupports(shape) &&
+         (shape->weight_bits == 0 || shape->weight_bits == 4) &&
+         (shape->scale_block == 0 || shape->scale_block == 32) &&
          shape->input_size % kChunk == 0 && shape->input_size <= kMaxInputSize;
 }
 
@@ -914,19 +1336,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
       (norm_scale != nullptr && norm_eps < 0.0f)) {
     return cudaErrorInvalidValue;
   }
-  static bool attribute_set = false;
-  if (!attribute_set) {
-    cudaError_t status = cudaFuncSetAttribute(Int8GemmKernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              static_cast<int>(kSharedBytes));
-    if (status != cudaSuccess) return status;
-    status = cudaFuncSetAttribute(Int8GemmKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  static_cast<int>(kBlockwiseSharedBytes));
-    if (status != cudaSuccess) return status;
-    status = cudaFuncSetAttribute(OutlierDimsKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  kMaxInputSize * static_cast<int>(sizeof(float)));
-    if (status != cudaSuccess) return status;
-    attribute_set = true;
-  }
+  cudaError_t status = EnsureKernelAttributes();
+  if (status != cudaSuccess) return status;
   const bool blockwise = shape->scale_block != 0;
   const Workspace w = Layout(shape);
   char* base = static_cast<char*>(workspace);
@@ -946,19 +1357,45 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
     RowFactorKernel<<<shape->rows, kThreads, 0, stream>>>(typed_activation, shape->input_size, norm_eps,
                                                            norm_multiplier, row_factor);
   }
-  cudaError_t status = cudaMemsetAsync(column_max, 0, shape->input_size * sizeof(float), stream);
-  if (status != cudaSuccess) return status;
-  ColumnMaxKernel<<<dim3((shape->input_size + 255) / 256, (shape->rows + kColumnMaxRows - 1) / kColumnMaxRows),
-                    256, 0, stream>>>(typed_activation, shape->rows, shape->input_size, positions,
-                                      norm_scale != nullptr ? row_factor : nullptr, norm_scale, column_max);
-  OutlierDimsKernel<<<1, kSelectThreads, shape->input_size * sizeof(float), stream>>>(
-      column_max, shape->input_size, dims, flags);
-  GatherOutlierWeightsKernel<<<(channels * kOutliers + 255) / 256, 256, 0, stream>>>(
-      weights, channels, shape->input_size, dims, blockwise ? static_cast<const __half*>(scales) : nullptr,
-      outlier_weights, outlier_weights_lo);
-  QuantizeRowsKernel<<<shape->rows, kThreads, 0, stream>>>(
-      typed_activation, shape->input_size, norm_scale, norm_eps, norm_multiplier, flags, dims,
-      quantized, quant_scales, outliers, outlier_shift, /*round_scales=*/blockwise);
+  if (Int8GemmFusedPrepEnabled()) {
+    const int num_tiles = (shape->rows + kColumnMaxRows - 1) / kColumnMaxRows;
+    const int max_partial_rows =
+        shape->input_size > 8192 ? 8 : kColumnMaxMaxPartialRows;
+    const int partial_rows = std::min(max_partial_rows, num_tiles);
+    float* partial_max = reinterpret_cast<float*>(quantized);
+    ColumnMaxPartialKernel<<<dim3((shape->input_size + 255) / 256, partial_rows),
+                             256, 0, stream>>>(
+        typed_activation, shape->rows, shape->input_size, positions,
+        norm_scale != nullptr ? row_factor : nullptr, norm_scale, partial_max);
+    OutlierDimsFusedKernel<<<1, kSelectThreads,
+                             static_cast<size_t>(shape->input_size) *
+                                 sizeof(uint32_t),
+                             stream>>>(partial_max, partial_rows,
+                                       shape->input_size, dims);
+    GatherOutlierWeightsKernel<<<(channels * kOutliers + 255) / 256, 256, 0,
+                                 stream>>>(
+        weights, channels, shape->input_size, dims,
+        blockwise ? static_cast<const __half*>(scales) : nullptr,
+        outlier_weights, outlier_weights_lo);
+    QuantizeRowsFusedKernel<<<shape->rows, kThreads, 0, stream>>>(
+        typed_activation, shape->input_size, norm_scale,
+        norm_scale != nullptr ? row_factor : nullptr, dims, quantized,
+        quant_scales, outliers, outlier_shift, /*round_scales=*/blockwise);
+  } else {
+    status = cudaMemsetAsync(column_max, 0, shape->input_size * sizeof(float), stream);
+    if (status != cudaSuccess) return status;
+    ColumnMaxKernel<<<dim3((shape->input_size + 255) / 256, (shape->rows + kColumnMaxRows - 1) / kColumnMaxRows),
+                      256, 0, stream>>>(typed_activation, shape->rows, shape->input_size, positions,
+                                        norm_scale != nullptr ? row_factor : nullptr, norm_scale, column_max);
+    OutlierDimsKernel<<<1, kSelectThreads, shape->input_size * sizeof(float), stream>>>(
+        column_max, shape->input_size, dims, flags);
+    GatherOutlierWeightsKernel<<<(channels * kOutliers + 255) / 256, 256, 0, stream>>>(
+        weights, channels, shape->input_size, dims, blockwise ? static_cast<const __half*>(scales) : nullptr,
+        outlier_weights, outlier_weights_lo);
+    QuantizeRowsKernel<<<shape->rows, kThreads, 0, stream>>>(
+        typed_activation, shape->input_size, norm_scale, norm_eps, norm_multiplier, flags, dims,
+        quantized, quant_scales, outliers, outlier_shift, /*round_scales=*/blockwise);
+  }
   status = cudaGetLastError();
   if (status != cudaSuccess) return status;
   const int block_channels = shape->gate != 0 ? kBlockCols / 2 : kBlockCols;
@@ -975,4 +1412,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
         static_cast<__nv_bfloat16*>(output));
   }
   return cudaGetLastError();
+}
+
+extern "C" void LiteRtNvidiaSetInt8GemmFusedPrep(int32_t enabled) {
+  litert::nvidia::int8_gemm::int8_gemm_fused_prep.store(
+      enabled, std::memory_order_relaxed);
 }

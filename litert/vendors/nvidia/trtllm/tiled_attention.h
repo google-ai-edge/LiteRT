@@ -39,11 +39,9 @@
 // the tiles none of its rows can see. Keys no row can see must therefore not
 // matter to the result, which holds when exp(fill - max score) underflows (any
 // customary mask fill does); a row that sees no key at all still gets the
-// softmax over all keys. The value products accumulate in FP16 over at most
-// eight tiles, with weights relative to the largest score of their row so
-// far, and in FP32 beyond. The scores of FP16 queries accumulate in FP32;
-// those of BF16 queries, which are only precise to 8 bits, accumulate in FP16
-// over at most 128 dims and in FP32 beyond.
+// softmax over all keys. Both score and value products accumulate in FP32;
+// probabilities are stored in FP16 scaled by 2^14 so small weights retain
+// dynamic range.
 struct LiteRtNvidiaAttentionShape {
   int32_t heads;
   int32_t rows;  // per head
@@ -109,10 +107,11 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledAttentionInt8(
 // as stored (INT8, or INT4 two per byte when params->cache_bits is 4), and
 // k_new and v_new are the INT8 rows [heads, new_len, depth] of the chunk's
 // keys and values (LiteRtNvidiaLaunchQuantizeRows), with the scales of the
-// cache, or null when new_len is 0. out is FP16 and the mask is required. A
-// block dequantizes each tile to FP16 as it stages it and reads only the
-// tiles some row of the block can see. A row that sees no key gets zero,
-// whatever the fill: the graphs replace it, or never read it.
+// cache, or null when new_len is 0. out is FP16 (`out_bf16` false) or BF16
+// (`out_bf16` true), and the mask is required. A block dequantizes each tile
+// to FP16 as it stages it and reads only the tiles some row of the block can
+// see. A row that sees no key gets zero, whatever the fill: the graphs replace
+// it, or never read it.
 //
 // Depth 256 and cache_len a multiple of 16 besides the conditions of
 // LiteRtNvidiaTiledAttentionSupports.
@@ -127,7 +126,54 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
     const LiteRtNvidiaAttentionShape* shape,
     const LiteRtNvidiaQuantAttentionParams* params, const void* q,
     const void* k, const void* v, const void* k_new, const void* v_new,
-    const bool* mask, float fill, void* out, void* workspace,
+    const bool* mask, float fill, void* out, bool out_bf16, void* workspace,
     cudaStream_t stream);
 
+// Overrides LITERT_NVIDIA_TILED_ATTN_FAST_MASK for tests: 0 disables the
+// vectorized row-bitmap path, > 0 enables it, < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetTiledAttnFastMask(int32_t enabled);
+
+// Overrides LITERT_NVIDIA_TILED_ATTN_FAST_BLOCK_MASK for tests: 0 disables the
+// batched block-bitmap reduction kernel, > 0 enables it, < 0 restores the
+// environment variable (default on, bit-identical to the legacy path).
+extern "C" void LiteRtNvidiaSetTiledAttnFastBlockMask(int32_t enabled);
+extern "C" bool LiteRtNvidiaTiledAttnFastBlockMaskEnabled();
+
+// Overrides LITERT_NVIDIA_TILED_ATTN_REG_STAGE for tests: 0 disables the
+// register-staged FP16 tile loader, > 0 enables it, < 0 restores the
+// environment variable (default on, bit-identical to the legacy path).
+extern "C" void LiteRtNvidiaSetTiledAttnRegStage(int32_t enabled);
+extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled();
+
+// Optional per-token relative-position bias table, softmax sink logit, and
+// dynamic sliding-window position vector for tiled depth-128 prefill attention:
+//   q        [1, heads, group * tokens, 128] FP16 or BF16 (head-major:
+//            row = g * tokens + t)
+//   k, v     [1, heads, seq, 128] FP16
+//   mask     [1, 1, tokens, seq] bool (or null; token t = row % tokens)
+//   rel_bias [1, tokens, heads * group, rel_len] in q's type (optional; adds
+//            rel_bias[t, h * group + g, pos[t] - j] when 0 <= pos[t] - j <
+//            rel_len)
+//   sink     [1, heads, group * tokens, 1] in q's type (optional)
+//   pos      [tokens] int32 device pointer (required when rel_bias != null or
+//            window > 0)
+//   out      [1, heads, group * tokens, 128] in q's type
+// Requires 0 bytes of workspace.
+struct LiteRtNvidiaPrefillBiasParams {
+  const void* rel_bias;
+  int32_t rel_len;
+  const void* sink;
+  const int32_t* pos;
+  int32_t window;
+};
+
+extern "C" bool LiteRtNvidiaPrefillBiasAttentionSupports(
+    int32_t heads, int32_t rows, int32_t mask_rows, int32_t depth, int32_t seq);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(
+    const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,
+    int32_t mask_rows, int32_t heads, int32_t rows, int32_t seq, int32_t depth,
+    float fill, const LiteRtNvidiaPrefillBiasParams* bias, void* out,
+    cudaStream_t stream);
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_TILED_ATTENTION_H_

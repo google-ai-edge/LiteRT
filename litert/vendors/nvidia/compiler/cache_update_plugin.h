@@ -34,9 +34,12 @@ namespace litert::nvidia {
 // With forward_read, exactly one additional input (index 5) is copied bitwise
 // to output 2 in the same kernel launch. Subsequent attention consumers can
 // use that output to depend on patch preparation; its shape and type match.
-nvinfer1::IPluginV3* CreateCacheUpdatePlugin(
-    bool ring_buffer, bool transposed_value_cache,
-    bool forward_read = false) noexcept;
+// With in_place (requires ring_buffer && !forward_read), outputs alias or
+// mirror the full ring caches while writing only params[3] valid update rows.
+nvinfer1::IPluginV3* CreateCacheUpdatePlugin(bool ring_buffer,
+                                             bool transposed_value_cache,
+                                             bool forward_read = false,
+                                             bool in_place = false) noexcept;
 
 void EnsureCacheUpdatePluginRegistered() noexcept;
 

@@ -1,6 +1,5 @@
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
-load("//litert/python:pytype.bzl", "pytype_strict_library")
 load("//litert/support_lib/metadata:build_defs.bzl", "stamp_metadata_parser_version")
 
 package(
@@ -21,6 +20,7 @@ py_library(
         ":metadata_parser_py",
     ],
     data = ["//litert/support_lib/metadata:metadata_schema.fbs"],
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//litert/support_lib/metadata:metadata_schema_py",
@@ -35,6 +35,7 @@ py_library(
 py_binary(
     name = "metadata_displayer",
     srcs = ["metadata_displayer.py"],
+    # copybara:uncomment type_checking = False,
     visibility = [
         "//visibility:public",
     ],
@@ -45,9 +46,10 @@ py_binary(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "metadata_writer_for_task",
     srcs = ["metadata_writer_for_task.py"],
+    # copybara:uncomment type_checking = True,
     visibility = [
         "@org_tensorflow//tensorflow_lite_support:users",
     ],

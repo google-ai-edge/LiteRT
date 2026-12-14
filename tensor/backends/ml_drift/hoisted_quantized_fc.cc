@@ -35,6 +35,7 @@ limitations under the License.
 #include "ml_drift/common/kernels/fully_connected_util.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/compiler_options.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
@@ -46,17 +47,44 @@ namespace litert::tensor {
 namespace ml_drift = ::ml_drift;
 namespace {
 
-bool OpenClHoistedFcEnabled(const ml_drift::GpuInfo& gpu_info,
-                            ml_drift::DataType src_dtype, int total_spatial) {
+int NextPowerOfTwo(int v) {
+  int p = 1;
+  while (p < v && p < 1024) p *= 2;
+  return p;
+}
+
+bool IsDesktopOpenClGpu(const ml_drift::GpuInfo& gpu_info) {
   if (!gpu_info.IsApiOpenCl()) return false;
-  if (total_spatial != 1) return false;
-  if (src_dtype != ml_drift::DataType::kFloat16) return false;
+  if (gpu_info.IsAMD() && gpu_info.amd_info.IsXclipse()) return false;
+  return gpu_info.IsNvidia() || gpu_info.IsAMD() || gpu_info.IsIntel();
+}
+
+bool OpenClHoistedFcEnabled(const ml_drift::GpuInfo& gpu_info,
+                            const ml_drift::WeightsDescription& weights_desc,
+                            ml_drift::DataType src_dtype, int total_spatial,
+                            int dst_slices) {
+  if (!gpu_info.IsApiOpenCl()) return false;
+  if (total_spatial < 1 || total_spatial > 8) return false;
+  if (src_dtype != ml_drift::DataType::kFloat16 &&
+      src_dtype != ml_drift::DataType::kFloat32) {
+    return false;
+  }
   if (const char* env = std::getenv("LRT_OPENCL_HOISTED_FC");
       env != nullptr && env[0] != '\0') {
     const absl::string_view sv(env);
-    return sv == "1" || sv == "true";
+    if (sv == "0" || sv == "false") return false;
+    if (sv == "1" || sv == "true") return true;
   }
-  return false;
+  // On desktop OpenCL GPUs (NVIDIA / AMD / Intel), linear `I4O4` quantized
+  // small-batch speculative verify (`W=2..8`) and narrow `W=1` projections
+  // (`dst_slices <= 128`) benefit substantially from single-tile multi-token
+  // weight reuse, streaming column unpack, and batched tree reduction. Wide
+  // `W=1` decode stays on ML Drift's native `FullyConnected` unless
+  // `LRT_OPENCL_HOISTED_FC=1`, and mobile Adreno/Mali keep ML Drift's FP16
+  // inner loop by default unless `force_for_f32_scale` or
+  // `LRT_OPENCL_HOISTED_FC=1`.
+  return IsDesktopOpenClGpu(gpu_info) && weights_desc.IsLinearLayout() &&
+         (total_spatial >= 2 || dst_slices <= 128);
 }
 
 int RangeShiftForStorageType(ml_drift::DataType storage_type) {
@@ -67,11 +95,24 @@ int RangeShiftForStorageType(ml_drift::DataType storage_type) {
 }
 
 bool IsLargeDesktopGpu(const ml_drift::GpuInfo& gpu_info) {
+  if ((gpu_info.IsAMD() && !gpu_info.amd_info.IsXclipse()) ||
+      gpu_info.IsNvidia() || gpu_info.IsIntel()) {
+    return gpu_info.GetComputeUnitsCount() >= 8;
+  }
   if (gpu_info.GetComputeUnitsCount() < 32) return false;
-  return gpu_info.IsAMD() || gpu_info.IsNvidia() || gpu_info.IsIntel() ||
-         gpu_info.IsApple() ||
+  return gpu_info.IsApple() ||
          (!gpu_info.IsAdreno() && !gpu_info.IsMali() && !gpu_info.IsPowerVR() &&
           gpu_info.IsApiOpenCl());
+}
+
+int SelectWorkGroupSizeXTarget(int dst_slices, int cu_count) {
+  if (dst_slices >= 8192) return 64;
+  // Prefer `x = 16` for wide projections (`dst_slices >= 1024`) so workgroup
+  // counts stay large enough to avoid tail-wave stalls on 16-SM+ GPUs (e.g.,
+  // `3104 / 16 = 194` WGs vs `3104 / 32 = 97 = 6*16 + 1`), while still
+  // coalescing 128B (`kUint4`) / 256B (`kUint8`) weight loads per half-warp.
+  if (dst_slices >= 1024) return 16;
+  return dst_slices < cu_count * 8 ? 2 : 8;
 }
 
 ml_drift::int3 SelectWorkGroupSize(const ml_drift::GpuInfo& gpu_info,
@@ -89,6 +130,38 @@ ml_drift::int3 SelectWorkGroupSize(const ml_drift::GpuInfo& gpu_info,
     }
   } else if (IsLargeDesktopGpu(gpu_info)) {
     wg_total_size = 256;
+  }
+
+  // Desktop OpenCL single-tile decode (`W=1`) and small-batch verify
+  // (`W=2..5`): keep `x = 16` on wide layers to avoid tail-wave stalls and
+  // preserve coalescing, use `(64, 2, 1)` on huge vocab heads
+  // (`dst_slices >= 8192`), and scale `y` on narrow projections
+  // (`dst_slices = 65..512`) so all SMs stay saturated.
+  if (IsDesktopOpenClGpu(gpu_info) && spatial_tiles == 1) {
+    const int cu_count = std::max(1, gpu_info.GetComputeUnitsCount());
+    const int max_y_pow2 = NextPowerOfTwo(std::max(1, max_y_size));
+    if (dst_slices >= 8192) {
+      return ml_drift::int3(64, 2, 1);
+    }
+    const int wg_cap = 128;
+    const int preferred_x = SelectWorkGroupSizeXTarget(dst_slices, cu_count);
+    const int min_x = dst_slices < cu_count * 8 ? 2 : 4;
+    const int target_wgs = std::max(32, cu_count * 4);
+    int x_size = preferred_x;
+    while (x_size > min_x &&
+           ml_drift::DivideRoundUp(dst_slices, x_size) < target_wgs) {
+      x_size /= 2;
+    }
+    while (x_size > 1 && x_size > dst_slices) {
+      x_size /= 2;
+    }
+    int y_size = std::min({max_y_pow2, wg_cap / x_size, 64});
+    y_size = std::max(1, y_size);
+    while (x_size * y_size < 32 && x_size * 2 <= dst_slices &&
+           x_size * 2 * y_size <= wg_cap) {
+      x_size *= 2;
+    }
+    return ml_drift::int3(x_size, y_size, 1);
   }
 
   if (total_spatial == 1) {
@@ -146,32 +219,32 @@ ml_drift::int3 SelectWorkGroupSize(const ml_drift::GpuInfo& gpu_info,
 }
 
 void AppendUnpackWeights(const ml_drift::WeightsDescription& weights_desc,
-                         bool signed_int8_xor, std::string* code) {
+                         bool signed_int8_xor, absl::string_view dst_s_expr,
+                         std::string* code) {
   if (weights_desc.type == ml_drift::DataType::kUint8) {
     if (weights_desc.IsLinearLayout()) {
       absl::StrAppend(code,
-                      "    int linear_i4o4 = src_s * args.dst_tensor.Slices() "
-                      "+ dst_s;\n",
-                      "    uint4 w = args.weights.Read(linear_i4o4);\n");
+                      "      int linear_i4o4 = src_s * "
+                      "args.dst_tensor.Slices() + ",
+                      dst_s_expr, ";\n",
+                      "      uint4 w = args.weights.Read(linear_i4o4);\n");
     } else {
-      absl::StrAppend(code, "    uint4 w = args.weights.Read(dst_s, src_s);\n");
+      absl::StrAppend(code, "      uint4 w = args.weights.Read(", dst_s_expr,
+                      ", src_s);\n");
     }
     if (signed_int8_xor) {
-      // XOR with 0x80808080 converts stored unsigned `q + 128` back to signed
-      // `char4` in [-128, 127], making symmetric INT8 zero-mean with no bias
-      // correction term.
       absl::StrAppend(code,
-                      "    w0 = ucl::Convert<float4>("
+                      "      w0 = ucl::Convert<float4>("
                       "ucl::Reinterpret<uint, char4>(w.x ^ 0x80808080u));\n",
-                      "    w1 = ucl::Convert<float4>("
+                      "      w1 = ucl::Convert<float4>("
                       "ucl::Reinterpret<uint, char4>(w.y ^ 0x80808080u));\n",
-                      "    w2 = ucl::Convert<float4>("
+                      "      w2 = ucl::Convert<float4>("
                       "ucl::Reinterpret<uint, char4>(w.z ^ 0x80808080u));\n",
-                      "    w3 = ucl::Convert<float4>("
+                      "      w3 = ucl::Convert<float4>("
                       "ucl::Reinterpret<uint, char4>(w.w ^ 0x80808080u));\n");
     } else {
       absl::StrAppend(code,
-                      "    ucl::U32x4ToU8x16AsVec4x4<float>(w, w0, w1, w2, "
+                      "      ucl::U32x4ToU8x16AsVec4x4<float>(w, w0, w1, w2, "
                       "w3);\n");
     }
     return;
@@ -179,15 +252,16 @@ void AppendUnpackWeights(const ml_drift::WeightsDescription& weights_desc,
   if (weights_desc.type == ml_drift::DataType::kUint4) {
     if (weights_desc.IsLinearLayout()) {
       absl::StrAppend(code,
-                      "    int linear_i4o4 = src_s * args.dst_tensor.Slices() "
-                      "+ dst_s;\n",
-                      "    uint2 w = args.weights.Read(linear_i4o4);\n",
-                      "    ucl::U32x2ToU4x16AsVec4x4<float>(w, w0, w1, w2, "
+                      "      int linear_i4o4 = src_s * "
+                      "args.dst_tensor.Slices() + ",
+                      dst_s_expr, ";\n",
+                      "      uint2 w = args.weights.Read(linear_i4o4);\n",
+                      "      ucl::U32x2ToU4x16AsVec4x4<float>(w, w0, w1, w2, "
                       "w3);\n");
     } else {
-      absl::StrAppend(code,
-                      "    ushort4 w = args.weights.Read(dst_s, src_s);\n",
-                      "    ucl::U16x4ToU4x16AsVec4x4<float>(w, w0, w1, w2, "
+      absl::StrAppend(code, "      ushort4 w = args.weights.Read(", dst_s_expr,
+                      ", src_s);\n",
+                      "      ucl::U16x4ToU4x16AsVec4x4<float>(w, w0, w1, w2, "
                       "w3);\n");
     }
     return;
@@ -195,14 +269,16 @@ void AppendUnpackWeights(const ml_drift::WeightsDescription& weights_desc,
   // `kUint2`
   if (weights_desc.IsLinearLayout()) {
     absl::StrAppend(code,
-                    "    int linear_i4o4 = src_s * args.dst_tensor.Slices() "
-                    "+ dst_s;\n",
-                    "    uint w = args.weights.Read(linear_i4o4);\n",
-                    "    ucl::U32x1ToU2x16AsVec4x4<float>(w, w0, w1, w2, "
+                    "      int linear_i4o4 = src_s * args.dst_tensor.Slices() "
+                    "+ ",
+                    dst_s_expr, ";\n",
+                    "      uint w = args.weights.Read(linear_i4o4);\n",
+                    "      ucl::U32x1ToU2x16AsVec4x4<float>(w, w0, w1, w2, "
                     "w3);\n");
   } else {
-    absl::StrAppend(code, "    uchar4 w = args.weights.Read(dst_s, src_s);\n",
-                    "    ucl::U8x4ToU2x16AsVec4x4<float>(w, w0, w1, w2, "
+    absl::StrAppend(code, "      uchar4 w = args.weights.Read(", dst_s_expr,
+                    ", src_s);\n",
+                    "      ucl::U8x4ToU2x16AsVec4x4<float>(w, w0, w1, w2, "
                     "w3);\n");
   }
 }
@@ -214,67 +290,61 @@ void AppendApplyHoistedScaleBias(
     absl::string_view dst_prefix, absl::string_view assign_op, bool use_fma,
     std::string* code) {
   const bool needs_bias = effective_range_shift != 0 || has_zero_point;
-  absl::StrAppend(code, "    {\n");
   if (is_block_quantized) {
     absl::StrAppend(code,
-                    "      float4 w_scale = args.weights_scale.Read<float>("
+                    "    float4 w_scale = args.weights_scale.Read<float>("
                     "dst_s, 0, src_group_id);\n");
   } else if (ml_drift::fc::IsLinearQuantized(weights_type, scale_zp_shape)) {
-    absl::StrAppend(code,
-                    "      float4 w_scale = args.weights_scale.Read<float>("
-                    "dst_s);\n");
+    absl::StrAppend(
+        code, "    float4 w_scale = args.weights_scale.Read<float>(dst_s);\n");
   } else {
     absl::StrAppend(code,
-                    "      float4 w_scale = ucl::Init<float4>(args.scale);\n");
+                    "    float4 w_scale = ucl::Init<float4>(args.scale);\n");
   }
   if (needs_bias) {
     if (has_zero_point) {
       if (is_block_quantized) {
-        absl::StrAppend(
-            code,
-            "      float4 w_zp = args.weights_zero_point.Read<float>("
-            "dst_s, 0, src_group_id);\n");
+        absl::StrAppend(code,
+                        "    float4 w_zp = args.weights_zero_point.Read<float>("
+                        "dst_s, 0, src_group_id);\n");
       } else if (ml_drift::fc::IsLinearQuantized(weights_type,
                                                  scale_zp_shape)) {
         absl::StrAppend(
             code,
-            "      float4 w_zp = args.weights_zero_point.Read<float>("
-            "dst_s);\n");
+            "    float4 w_zp = args.weights_zero_point.Read<float>(dst_s);\n");
       } else {
         absl::StrAppend(
-            code, "      float4 w_zp = ucl::Init<float4>(args.zero_point);\n");
+            code, "    float4 w_zp = ucl::Init<float4>(args.zero_point);\n");
       }
       if (effective_range_shift != 0) {
         absl::StrAppend(code,
-                        "      float4 w_bias = -w_scale * ("
+                        "    float4 w_bias = -w_scale * ("
                         "ucl::Init<float4>(",
                         effective_range_shift, ".0f) + w_zp);\n");
       } else {
-        absl::StrAppend(code, "      float4 w_bias = -w_scale * w_zp;\n");
+        absl::StrAppend(code, "    float4 w_bias = -w_scale * w_zp;\n");
       }
     } else {
-      absl::StrAppend(code,
-                      "      float4 w_bias = -w_scale * ucl::Init<float4>(",
+      absl::StrAppend(code, "    float4 w_bias = -w_scale * ucl::Init<float4>(",
                       effective_range_shift, ".0f);\n");
     }
     for (int i = 0; i < tile_w; ++i) {
       if (use_fma) {
-        absl::StrAppend(code, "      ", dst_prefix, i, " ", assign_op, " fma(",
+        absl::StrAppend(code, "    ", dst_prefix, i, " ", assign_op, " fma(",
                         acc_prefix, i, ", w_scale, ucl::Init<float4>(",
                         xsum_prefix, i, ") * w_bias);\n");
       } else {
-        absl::StrAppend(code, "      ", dst_prefix, i, " ", assign_op, " ",
+        absl::StrAppend(code, "    ", dst_prefix, i, " ", assign_op, " ",
                         acc_prefix, i, " * w_scale + ", xsum_prefix, i,
                         " * w_bias;\n");
       }
     }
   } else {
     for (int i = 0; i < tile_w; ++i) {
-      absl::StrAppend(code, "      ", dst_prefix, i, " ", assign_op, " ",
+      absl::StrAppend(code, "    ", dst_prefix, i, " ", assign_op, " ",
                       acc_prefix, i, " * w_scale;\n");
     }
   }
-  absl::StrAppend(code, "    }\n");
 }
 
 class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
@@ -306,7 +376,8 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
       const ml_drift::GpuInfo& gpu_info, const ml_drift::TensorDescriptor& src,
       const ml_drift::TensorDescriptor& dst,
       const ml_drift::ExternalWeights& weights,
-      const ml_drift::TensorDescriptor* bias, const ml_drift::BHWC& dst_shape) {
+      const ml_drift::TensorDescriptor* bias, const ml_drift::BHWC& dst_shape,
+      bool force_for_f32_scale) {
     auto op = std::make_unique<HoistedQuantizedFullyConnected>();
     const ml_drift::WeightsDescription& weights_desc = weights.desc;
     const ml_drift::OHWI& weights_shape = weights.shape;
@@ -326,10 +397,12 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
     op->AddDstTensor("dst_tensor", dst);
     const int dst_slices = ml_drift::DivideRoundUp(weights_shape.o, 4);
     const int src_slices = ml_drift::DivideRoundUp(weights_shape.i, 4);
+    int src_group_size = 0;
     if (scale_zp_shape.i != 1) {
       const int src_groups = scale_zp_shape.i;
+      src_group_size = src_slices / src_groups;
       op->args_.AddInt("src_groups", src_groups);
-      op->args_.AddInt("src_group_size", src_slices / src_groups);
+      op->args_.AddInt("src_group_size", src_group_size);
     }
 
     const int spatial_tiles = ml_drift::DivideRoundUp(total_spatial, tile_w);
@@ -343,14 +416,16 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
     op->work_group_launch_order_ =
         spatial_major ? ml_drift::int3(1, 0, 2) : ml_drift::int3(0, 1, 2);
 
-    op->code_ =
-        GenerateKernelCode(src, dst_shape, gpu_info, weights_desc, weights_type,
-                           scale_zp_shape, has_bias, has_zero_point, tile_w,
-                           wg_reduction, spatial_major, op->work_group_size_);
-    // All arithmetic is in FP32 (`float4`), where FP16-subnormal scales
-    // (`~1e-5`) are normal IEEE-754 floats; avoid `-cl-fast-relaxed-math`
-    // while using explicit `fma(...)` so Adreno/Mali emit single-cycle FMAs
-    // without risking half-precision FTZ or unsafe compiler reassociation.
+    op->code_ = GenerateKernelCode(
+        src, dst_shape, gpu_info, weights_desc, weights_type, scale_zp_shape,
+        src_group_size, has_bias, has_zero_point, tile_w, spatial_tiles == 1,
+        wg_reduction, spatial_major, op->work_group_size_);
+    // Keep `-cl-fast-relaxed-math` off for FP16-subnormal FP32-promoted scales
+    // (`force_for_f32_scale`) so subnormal scales are never flushed to zero.
+    if (!force_for_f32_scale && IsDesktopOpenClGpu(gpu_info)) {
+      op->compiler_options_.push_back(
+          ml_drift::CompilerOptions::kClFastRelaxedMath);
+    }
     ml_drift::fc::AddWeightsArguments(weights, /*vec_size=*/16, op.get());
     if (bias != nullptr) {
       op->AddSrcTensor("biases", *bias);
@@ -366,8 +441,9 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
       const ml_drift::GpuInfo& gpu_info,
       const ml_drift::WeightsDescription& weights_desc,
       ml_drift::DataType weights_type, const ml_drift::OHWI& scale_zp_shape,
-      bool has_bias, bool has_zero_point, int tile_w, bool wg_reduction,
-      bool spatial_major, const ml_drift::int3& work_group_size) {
+      int src_group_size, bool has_bias, bool has_zero_point, int tile_w,
+      bool single_spatial_tile, bool wg_reduction, bool spatial_major,
+      const ml_drift::int3& work_group_size) {
     const int total_spatial = dst_shape.b * dst_shape.h * dst_shape.w;
     const bool w_only = (dst_shape.b == 1 && dst_shape.h == 1);
     const bool single_token = (total_spatial == 1);
@@ -376,9 +452,19 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
     const bool signed_int8_xor =
         weights_desc.type == ml_drift::DataType::kUint8 &&
         (gpu_info.IsApiOpenCl() || gpu_info.IsApiMetal());
+    // On desktop OpenCL linear `kUint4` multi-token tiles (`tile_w >= 2`),
+    // stream one 4-element column at a time instead of materializing all 16
+    // floats (`w0..w3`) simultaneously, cutting live weight registers from 16
+    // to 4 while retaining native nibble extract.
+    const bool stream_int4 = IsDesktopOpenClGpu(gpu_info) && tile_w >= 2 &&
+                             weights_desc.IsLinearLayout() &&
+                             weights_desc.type == ml_drift::DataType::kUint4;
     const int effective_range_shift =
         signed_int8_xor ? 0 : RangeShiftForStorageType(weights_desc.type);
-    const bool track_x_sum = effective_range_shift != 0 || has_zero_point;
+    const bool direct_block_dequant =
+        is_block_quantized && (tile_w >= 2 || IsDesktopOpenClGpu(gpu_info));
+    const bool track_x_sum =
+        !direct_block_dequant && (effective_range_shift != 0 || has_zero_point);
     const bool use_fma = ml_drift::fc::UseFMA(gpu_info);
 
     std::string c;
@@ -390,16 +476,15 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
       c += "  int dst_group = ucl::GetGroupId<0>();\n";
       c += "  int sp_tile = ucl::GetGroupId<1>();\n";
     }
-    c += "  int dst_s = dst_group * ucl::GetGroupSize<0>() + "
-         "ucl::GetLocalId<0>();\n";
+    c += "  int dst_s = dst_group * WG_SIZE_X + ucl::GetLocalId<0>();\n";
     c += "  int dst_end_slice = args.dst_tensor.Slices();\n";
     if (wg_reduction) {
-      c += "  int dst_s_wg_offset = dst_group * ucl::GetGroupSize<0>();\n";
+      c += "  int dst_s_wg_offset = dst_group * WG_SIZE_X;\n";
       c += "  if (dst_s_wg_offset >= dst_end_slice) return;\n";
     } else {
       c += "  if (dst_s >= dst_end_slice) return;\n";
     }
-    if (!single_token) {
+    if (!single_token && !single_spatial_tile) {
       absl::StrAppend(&c, "  int sp_base = sp_tile * ", tile_w, ";\n");
       if (w_only) {
         c += "  int total_sp = args.dst_tensor.Width();\n";
@@ -417,16 +502,21 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
       c += "  int2 tid;\n";
       c += "  tid.x = ucl::GetLocalId<0>();\n";
       c += "  tid.y = ucl::GetLocalId<1>();\n";
-      c += "  if (dst_s < args.dst_tensor.Slices()) {\n";
+      c += "  if (dst_s < dst_end_slice) {\n";
     }
 
     auto emit_step_body = [&](absl::string_view acc_prefix,
-                              absl::string_view xsum_prefix) {
+                              absl::string_view xsum_prefix,
+                              bool apply_block_sb) {
       for (int i = 0; i < tile_w; ++i) {
         const std::string val_name = absl::StrCat("v", i);
         if (single_token) {
           absl::StrAppend(&c, "    float4 ", val_name,
                           " = args.src_tensor.Read<float>(0, 0, src_s, 0);\n");
+        } else if (w_only && single_spatial_tile) {
+          absl::StrAppend(&c, "    float4 ", val_name,
+                          " = args.src_tensor.Read<float>(", i,
+                          ", 0, src_s, 0);\n");
         } else if (w_only) {
           std::string x_coord = absl::StrCat("sp_base + ", i);
           if (!src.CanReadOutOfBorder(ml_drift::Axis::kWidth, gpu_info)) {
@@ -436,8 +526,11 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
                           " = args.src_tensor.Read<float>(", x_coord,
                           ", 0, src_s, 0);\n");
         } else {
-          absl::StrAppend(&c, "    int sp_idx", i, " = min(sp_base + ", i,
-                          ", total_sp - 1);\n");
+          const std::string sp_expr =
+              single_spatial_tile
+                  ? std::to_string(i)
+                  : absl::StrCat("min(sp_base + ", i, ", total_sp - 1)");
+          absl::StrAppend(&c, "    int sp_idx", i, " = ", sp_expr, ";\n");
           absl::StrAppend(&c, "    int b_c", i, " = sp_idx", i, " % ",
                           dst_shape.b, ";\n");
           absl::StrAppend(&c, "    int x_c", i, " = (sp_idx", i, " / ",
@@ -455,62 +548,165 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
         }
       }
 
-      c += "    float4 w0, w1, w2, w3;\n";
-      AppendUnpackWeights(weights_desc, signed_int8_xor, &c);
-      for (int i = 0; i < tile_w; ++i) {
-        const std::string acc = absl::StrCat(acc_prefix, i);
-        const std::string v = absl::StrCat("v", i);
-        if (use_fma) {
-          absl::StrAppend(&c, "    ", acc, " = fma(ucl::Init<float4>(", v,
-                          ".x), w0, ", acc, ");\n");
-          absl::StrAppend(&c, "    ", acc, " = fma(ucl::Init<float4>(", v,
-                          ".y), w1, ", acc, ");\n");
-          absl::StrAppend(&c, "    ", acc, " = fma(ucl::Init<float4>(", v,
-                          ".z), w2, ", acc, ");\n");
-          absl::StrAppend(&c, "    ", acc, " = fma(ucl::Init<float4>(", v,
-                          ".w), w3, ", acc, ");\n");
-        } else {
-          absl::StrAppend(&c, "    ", acc, " += ", v, ".x * w0 + ", v,
-                          ".y * w1 + ", v, ".z * w2 + ", v, ".w * w3;\n");
+      const bool needs_block_bias =
+          apply_block_sb && (effective_range_shift != 0 || has_zero_point);
+      auto emit_scale_and_fma = [&](absl::string_view w_var,
+                                    absl::string_view v_comp) {
+        if (apply_block_sb) {
+          if (needs_block_bias) {
+            if (use_fma) {
+              absl::StrAppend(&c, "    ", w_var, " = fma(", w_var,
+                              ", blk_scale, blk_bias);\n");
+            } else {
+              absl::StrAppend(&c, "    ", w_var, " = ", w_var,
+                              " * blk_scale + blk_bias;\n");
+            }
+          } else {
+            absl::StrAppend(&c, "    ", w_var, " *= blk_scale;\n");
+          }
         }
+        for (int i = 0; i < tile_w; ++i) {
+          if (use_fma) {
+            absl::StrAppend(&c, "    ", acc_prefix, i,
+                            " = fma(ucl::Init<float4>(v", i, ".", v_comp, "), ",
+                            w_var, ", ", acc_prefix, i, ");\n");
+          } else {
+            absl::StrAppend(&c, "    ", acc_prefix, i, " += v", i, ".", v_comp,
+                            " * ", w_var, ";\n");
+          }
+        }
+      };
+
+      if (weights_desc.IsLinearLayout() &&
+          weights_desc.type == ml_drift::DataType::kUint8 && signed_int8_xor) {
+        c +=
+            "    int linear_i4o4 = src_s * args.dst_tensor.Slices() + dst_s;\n";
+        c += "    uint4 w = args.weights.Read(linear_i4o4);\n";
+        static constexpr const char* kComps[4] = {"x", "y", "z", "w"};
+        for (int k = 0; k < 4; ++k) {
+          absl::StrAppend(&c, "    float4 wk", k,
+                          " = ucl::Convert<float4>(ucl::Reinterpret<uint, "
+                          "char4>(w.",
+                          kComps[k], " ^ 0x80808080u));\n");
+          emit_scale_and_fma(absl::StrCat("wk", k), kComps[k]);
+        }
+      } else if (stream_int4) {
+        c +=
+            "    int linear_i4o4 = src_s * args.dst_tensor.Slices() + dst_s;\n";
+        c += "    uint2 w = args.weights.Read(linear_i4o4);\n";
+        struct NibbleSlice {
+          const char* lane;
+          int base_shift;
+          const char* v_comp;
+        };
+        static constexpr NibbleSlice kSlices[4] = {
+            {"x", 0, "x"},
+            {"x", 16, "y"},
+            {"y", 0, "z"},
+            {"y", 16, "w"},
+        };
+        for (int k = 0; k < 4; ++k) {
+          const auto& s = kSlices[k];
+          absl::StrAppend(&c, "    float4 wk", k, ";\n");
+          absl::StrAppend(&c, "    wk", k, ".x = ucl::Convert<float>((w.",
+                          s.lane, s.base_shift ? " >> 16u" : "", ") & 15u);\n");
+          absl::StrAppend(&c, "    wk", k, ".y = ucl::Convert<float>((w.",
+                          s.lane, " >> ", s.base_shift + 4, "u) & 15u);\n");
+          absl::StrAppend(&c, "    wk", k, ".z = ucl::Convert<float>((w.",
+                          s.lane, " >> ", s.base_shift + 8, "u) & 15u);\n");
+          absl::StrAppend(&c, "    wk", k, ".w = ucl::Convert<float>((w.",
+                          s.lane, " >> ", s.base_shift + 12, "u) & 15u);\n");
+          emit_scale_and_fma(absl::StrCat("wk", k), s.v_comp);
+        }
+      } else {
+        c += "    float4 w0, w1, w2, w3;\n";
+        AppendUnpackWeights(weights_desc, signed_int8_xor, "dst_s", &c);
+        emit_scale_and_fma("w0", "x");
+        emit_scale_and_fma("w1", "y");
+        emit_scale_and_fma("w2", "z");
+        emit_scale_and_fma("w3", "w");
       }
     };
 
     const std::string start_slice = wg_reduction ? "tid.y" : "0";
     const std::string slice_stride = wg_reduction ? "WG_SIZE_Y" : "1";
+    const bool use_unroll_hint = IsDesktopOpenClGpu(gpu_info) && tile_w >= 2;
     if (is_block_quantized) {
       absl::StrAppend(&c, "  for (int src_group_id = ", start_slice,
                       "; src_group_id < args.src_groups; src_group_id += ",
                       slice_stride, ") {\n");
-      for (int i = 0; i < tile_w; ++i) {
-        absl::StrAppend(&c, "    float4 b_acc", i,
-                        " = ucl::Init<float4>(0.0f);\n");
-        if (track_x_sum) {
-          absl::StrAppend(&c, "    float b_xsum", i, " = 0.0f;\n");
+      if (direct_block_dequant) {
+        c += "    float4 blk_scale = args.weights_scale.Read<float>("
+             "dst_s, 0, src_group_id);\n";
+        if (effective_range_shift != 0 || has_zero_point) {
+          if (has_zero_point) {
+            c += "    float4 blk_zp = args.weights_zero_point.Read<float>("
+                 "dst_s, 0, src_group_id);\n";
+            if (effective_range_shift != 0) {
+              absl::StrAppend(&c,
+                              "    float4 blk_bias = -blk_scale * ("
+                              "ucl::Init<float4>(",
+                              effective_range_shift, ".0f) + blk_zp);\n");
+            } else {
+              c += "    float4 blk_bias = -blk_scale * blk_zp;\n";
+            }
+          } else {
+            absl::StrAppend(&c,
+                            "    float4 blk_bias = -blk_scale * "
+                            "ucl::Init<float4>(",
+                            effective_range_shift, ".0f);\n");
+          }
         }
+        const std::string group_bound = src_group_size > 0
+                                            ? std::to_string(src_group_size)
+                                            : "args.src_group_size";
+        if (use_unroll_hint) {
+          c += "    #pragma unroll 2\n";
+        }
+        absl::StrAppend(&c, "    for (int src_sub_id = 0; src_sub_id < ",
+                        group_bound, "; src_sub_id += 1) {\n");
+        absl::StrAppend(&c, "      int src_s = src_group_id * ", group_bound,
+                        " + src_sub_id;\n");
+        emit_step_body("r_sp", "", /*apply_block_sb=*/true);
+        c += "    }\n";
+      } else {
+        for (int i = 0; i < tile_w; ++i) {
+          absl::StrAppend(&c, "    float4 b_acc", i,
+                          " = ucl::Init<float4>(0.0f);\n");
+        }
+        if (track_x_sum) {
+          for (int i = 0; i < tile_w; ++i) {
+            absl::StrAppend(&c, "    float b_xsum", i, " = 0.0f;\n");
+          }
+        }
+        c += "    for (int src_sub_id = 0; src_sub_id < args.src_group_size; "
+             "src_sub_id += 1) {\n";
+        c += "      int src_s = src_group_id * args.src_group_size + "
+             "src_sub_id;\n";
+        emit_step_body("b_acc", "b_xsum", /*apply_block_sb=*/false);
+        c += "    }\n";
+        AppendApplyHoistedScaleBias(
+            scale_zp_shape, weights_type, effective_range_shift,
+            /*is_block_quantized=*/true, has_zero_point, tile_w, "b_acc",
+            "b_xsum", "r_sp", "+=", use_fma, &c);
       }
-      c += "    for (int src_sub_id = 0; src_sub_id < args.src_group_size; "
-           "src_sub_id += 1) {\n";
-      c += "      int src_s = src_group_id * args.src_group_size + "
-           "src_sub_id;\n";
-      emit_step_body("b_acc", "b_xsum");
-      c += "    }\n";
-      AppendApplyHoistedScaleBias(
-          scale_zp_shape, weights_type, effective_range_shift,
-          /*is_block_quantized=*/true, has_zero_point, tile_w, "b_acc",
-          "b_xsum", "r_sp", "+=", use_fma, &c);
       c += "  }\n";
     } else {
       for (int i = 0; i < tile_w; ++i) {
         absl::StrAppend(&c, "  float4 acc", i, " = ucl::Init<float4>(0.0f);\n");
-        if (track_x_sum) {
+      }
+      if (track_x_sum) {
+        for (int i = 0; i < tile_w; ++i) {
           absl::StrAppend(&c, "  float xsum", i, " = 0.0f;\n");
         }
+      }
+      if (use_unroll_hint) {
+        c += "  #pragma unroll 2\n";
       }
       absl::StrAppend(&c, "  for (int src_s = ", start_slice,
                       "; src_s < args.src_tensor.Slices(); src_s += ",
                       slice_stride, ") {\n");
-      emit_step_body("acc", "xsum");
+      emit_step_body("acc", "xsum", /*apply_block_sb=*/false);
       c += "  }\n";
       AppendApplyHoistedScaleBias(
           scale_zp_shape, weights_type, effective_range_shift,
@@ -520,29 +716,84 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
 
     if (wg_reduction) {
       c += "  }\n";
-      const int local_batch_size = ml_drift::fc::GetLocalBatchSize(
-          gpu_info, ml_drift::CalculationsPrecision::kF32, tile_w,
-          work_group_size);
-      c += "  __local float4 temp";
-      if (local_batch_size != 1) {
-        absl::StrAppend(&c, "[", local_batch_size, "]");
-      }
-      absl::StrAppend(&c, "[", work_group_size.x * work_group_size.y, "];\n");
-
-      const int upload_groups =
-          ml_drift::DivideRoundUp(tile_w, local_batch_size);
-      for (int group = 0; group < upload_groups; ++group) {
-        const int first = group * local_batch_size;
-        const int last = std::min(tile_w - 1, first + local_batch_size - 1);
-        c += ml_drift::fc::GetReductionCode(first, last, local_batch_size,
-                                            "tid.x", "tid.y", "WG_SIZE_Y",
-                                            "temp");
-        if (group != upload_groups - 1) {
-          c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+      const int wg_threads = work_group_size.x * work_group_size.y;
+      const size_t max_local_bytes =
+          IsDesktopOpenClGpu(gpu_info) ? 24576u : 16384u;
+      const bool single_barrier_all =
+          work_group_size.y <= 8 &&
+          static_cast<size_t>(tile_w) * wg_threads * 16 <= max_local_bytes;
+      const bool batched_tree_all =
+          !single_barrier_all &&
+          static_cast<size_t>(tile_w) * wg_threads * 16 <= max_local_bytes;
+      if (single_barrier_all) {
+        absl::StrAppend(&c, "  __local float4 temp[", tile_w, "][", wg_threads,
+                        "];\n");
+        c += "  int red_idx = tid.y * WG_SIZE_X + tid.x;\n";
+        for (int sp_id = 0; sp_id < tile_w; ++sp_id) {
+          absl::StrAppend(&c, "  temp[", sp_id, "][red_idx] = r_sp", sp_id,
+                          ";\n");
         }
+        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+        c += "  if (dst_s >= dst_end_slice || tid.y != 0) return;\n";
+        for (int sp_id = 0; sp_id < tile_w; ++sp_id) {
+          c += "  for (int ry = 1; ry < WG_SIZE_Y; ++ry) {\n";
+          absl::StrAppend(&c, "    r_sp", sp_id, " += temp[", sp_id,
+                          "][ry * WG_SIZE_X + tid.x];\n");
+          c += "  }\n";
+        }
+      } else if (batched_tree_all) {
+        // Batched power-of-2 tree reduction across all `tile_w` slots in one
+        // pass (`log2(WG_SIZE_Y)` barriers total instead of `tile_w`x).
+        absl::StrAppend(&c, "  __local float4 temp[", tile_w, "][", wg_threads,
+                        "];\n");
+        c += "  int red_idx = tid.y * WG_SIZE_X + tid.x;\n";
+        for (int sp_id = 0; sp_id < tile_w; ++sp_id) {
+          absl::StrAppend(&c, "  temp[", sp_id, "][red_idx] = r_sp", sp_id,
+                          ";\n");
+        }
+        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+        for (int stride = work_group_size.y / 2; stride >= 1; stride /= 2) {
+          absl::StrAppend(&c, "  if (tid.y < ", stride, ") {\n");
+          for (int sp_id = 0; sp_id < tile_w; ++sp_id) {
+            absl::StrAppend(&c, "    temp[", sp_id, "][red_idx] += temp[",
+                            sp_id, "][(tid.y + ", stride,
+                            ") * WG_SIZE_X + tid.x];\n");
+          }
+          c += "  }\n";
+          if (stride > 1) {
+            c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+          }
+        }
+        c += "  if (dst_s >= dst_end_slice || tid.y != 0) return;\n";
+        for (int sp_id = 0; sp_id < tile_w; ++sp_id) {
+          absl::StrAppend(&c, "  r_sp", sp_id, " = temp[", sp_id,
+                          "][tid.x];\n");
+        }
+      } else {
+        const int local_batch_size = ml_drift::fc::GetLocalBatchSize(
+            gpu_info, ml_drift::CalculationsPrecision::kF32, tile_w,
+            work_group_size);
+        c += "  __local float4 temp";
+        if (local_batch_size != 1) {
+          absl::StrAppend(&c, "[", local_batch_size, "]");
+        }
+        absl::StrAppend(&c, "[", wg_threads, "];\n");
+
+        const int upload_groups =
+            ml_drift::DivideRoundUp(tile_w, local_batch_size);
+        for (int group = 0; group < upload_groups; ++group) {
+          const int first = group * local_batch_size;
+          const int last = std::min(tile_w - 1, first + local_batch_size - 1);
+          c += ml_drift::fc::GetReductionCode(first, last, local_batch_size,
+                                              "tid.x", "tid.y", "WG_SIZE_Y",
+                                              "temp");
+          if (group != upload_groups - 1) {
+            c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+          }
+        }
+        c += "  if (dst_s >= dst_end_slice) return;\n";
+        c += "  if (tid.y != 0) return;\n";
       }
-      c += "  if (dst_s >= dst_end_slice) return;\n";
-      c += "  if (tid.y != 0) return;\n";
     }
 
     if (has_bias) {
@@ -557,16 +808,21 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
       c += "  args.dst_tensor.Write(res_value, 0, 0, dst_s, 0);\n";
     } else {
       for (int sp_id = 0; sp_id < tile_w; ++sp_id) {
-        const std::string sp_expr = absl::StrCat("sp_base + ", sp_id);
-        const std::string r_name = absl::StrCat("r_sp", sp_id);
-        absl::StrAppend(&c, "  if (", sp_expr, " < total_sp) {\n");
+        const std::string sp_expr = single_spatial_tile
+                                        ? std::to_string(sp_id)
+                                        : absl::StrCat("sp_base + ", sp_id);
+        if (!single_spatial_tile) {
+          absl::StrAppend(&c, "  if (", sp_expr, " < total_sp) {\n");
+        } else {
+          c += "  {\n";
+        }
         if (has_bias) {
-          absl::StrAppend(&c, "    ", r_name, " += bias_value;\n");
+          absl::StrAppend(&c, "    r_sp", sp_id, " += bias_value;\n");
         }
         absl::StrAppend(&c,
                         "    args.dst_tensor::type res_value = "
-                        "ucl::Convert<args.dst_tensor::type>(",
-                        r_name, ");\n");
+                        "ucl::Convert<args.dst_tensor::type>(r_sp",
+                        sp_id, ");\n");
         if (w_only) {
           absl::StrAppend(&c, "    args.dst_tensor.Write(res_value, ", sp_expr,
                           ", 0, dst_s, 0);\n");
@@ -577,9 +833,9 @@ class HoistedQuantizedFullyConnected : public ml_drift::GPUOperation {
                           dst_shape.w, ";\n");
           absl::StrAppend(&c, "    int y_c = sp_idx / ",
                           dst_shape.b * dst_shape.w, ";\n");
-          absl::StrAppend(
-              &c,
-              "    args.dst_tensor.Write(res_value, x_c, y_c, dst_s, b_c);\n");
+          absl::StrAppend(&c,
+                          "    args.dst_tensor.Write(res_value, x_c, y_c, "
+                          "dst_s, b_c);\n");
         }
         c += "  }\n";
       }
@@ -636,8 +892,10 @@ TryAddHoistedQuantizedFullyConnected(
       src_slices % weights.scale_zp_shape.i != 0) {
     return std::nullopt;
   }
+  const int dst_slices = ml_drift::DivideRoundUp(weights.shape.o, 4);
   if (!force_for_f32_scale &&
-      !OpenClHoistedFcEnabled(builder->gpu_info(), src_dtype, total_spatial)) {
+      !OpenClHoistedFcEnabled(builder->gpu_info(), weights.desc, src_dtype,
+                              total_spatial, dst_slices)) {
     return std::nullopt;
   }
 
@@ -659,7 +917,7 @@ TryAddHoistedQuantizedFullyConnected(
 
   auto fc_op = HoistedQuantizedFullyConnected::Create(
       builder->gpu_info(), src.tensor_desc, dst.tensor_desc, ext_weights,
-      bias_desc, dst_shape);
+      bias_desc, dst_shape, force_for_f32_scale);
   std::vector<ml_drift::GpuModelBuilder::ValueId> input_ids = {
       src.id, weights.weights.id, weights.scale->id};
   if (weights.zero_point.has_value()) {

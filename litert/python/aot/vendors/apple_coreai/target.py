@@ -15,15 +15,22 @@
 """Compilation target for Apple CoreAI SoCs."""
 
 import dataclasses
-import enum
+import sys
 from typing import Any
 
 from litert.python.aot.core import aot_types
 
+# pylint: disable=g-import-not-at-top,g-importing-member
+if sys.version_info >= (3, 11):
+  from enum import StrEnum
+else:
+  from backports.strenum import StrEnum
+# pylint: enable=g-import-not-at-top,g-importing-member
+
 _APPLE_COREAI_BACKEND_ID = "apple_coreai"
 
 
-class SocModel(enum.StrEnum):
+class SocModel(StrEnum):
   """Apple CoreAI SoC model.
 
   `ALL` and `APPLE_SILICON` select the portable model, which CoreAI compiles on
@@ -39,7 +46,7 @@ class SocModel(enum.StrEnum):
   H19P = "h19p"  # A20 Pro; iOS.
 
 
-class SocManufacturer(enum.StrEnum):
+class SocManufacturer(StrEnum):
   """Apple CoreAI SoC manufacturer."""
 
   APPLE = "Apple"

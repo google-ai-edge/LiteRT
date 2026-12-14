@@ -670,12 +670,12 @@ Expected<CompiledResult> CompilerPlugin::Compile(LiteRtModel partitions,
 
 namespace {
 
-LiteRtStatus PartitionSubgraph(
+Expected<void> PartitionSubgraph(
     std::vector<LiteRtOpWithPartitionIndex> selected_ops,
     LiteRtSubgraphT& subgraph, std::vector<LiteRtOp>& res_ops,
     LiteRtModelT& model,
     const LiteRtCompilerOptionsPartitionStrategy& partition_strategy_option,
-    size_t max_partitions = 0) {
+    size_t max_partitions = 0, bool reject_partial_compilation = false) {
   // Pick partition strategy based on compiler options.
   std::vector<std::vector<LiteRtOp>> (*partition_strategy_func)(
       const std::vector<LiteRtOpWithPartitionIndex>&, LiteRtSubgraph) = nullptr;
@@ -692,15 +692,40 @@ LiteRtStatus PartitionSubgraph(
     default:
       LITERT_LOG(LITERT_ERROR, "Unknown partition strategy: %d",
                  static_cast<int>(partition_strategy_option));
-      return kLiteRtStatusErrorInvalidArgument;
+      return Unexpected(kLiteRtStatusErrorInvalidArgument);
   }
   LITERT_LOG(LITERT_INFO, "Partition strategy: %d",
              static_cast<int>(partition_strategy_option));
 
+  if (reject_partial_compilation) {
+    absl::flat_hash_set<const LiteRtOpT*> selected_op_set;
+    for (const auto& [op, _] : selected_ops) {
+      selected_op_set.insert(op);
+    }
+    size_t unselected_ops = 0;
+    for (const LiteRtOp op : subgraph.Ops()) {
+      if (selected_op_set.contains(op)) {
+        continue;
+      }
+      auto info = GetOptionsAs<CompositeOptions>(op);
+      if (info && info->name == CompositeOptions::kNpuCall) {
+        continue;
+      }
+      ++unselected_ops;
+    }
+    if (unselected_ops > 0) {
+      std::string msg = absl::StrCat(
+          "Partial compilation rejected: ", unselected_ops, " of ",
+          subgraph.Ops().size(), " ops were not selected for compilation.");
+      LITERT_LOG(LITERT_ERROR, "%s", msg.c_str());
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure, std::move(msg));
+    }
+  }
+
   // Group selected ops into connected islands.
   auto islands = partition_strategy_func(selected_ops, &subgraph);
   if (islands.empty()) {
-    return kLiteRtStatusOk;
+    return {};
   }
 
   if (max_partitions > 0 && islands.size() > max_partitions) {
@@ -708,7 +733,7 @@ LiteRtStatus PartitionSubgraph(
                "Partitioning yielded %lu NPU islands, which exceeds the "
                "maximum allowed (%lu).",
                islands.size(), max_partitions);
-    return kLiteRtStatusErrorRuntimeFailure;
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure);
   }
 
   // For each connected island, slice into new subgraph and replace use with
@@ -720,7 +745,7 @@ LiteRtStatus PartitionSubgraph(
     res_ops.push_back(dispatch_op);
   }
 
-  return kLiteRtStatusOk;
+  return {};
 }
 
 // A set of subgraphs, keyed by pointer (stable while subgraphs are added or
@@ -968,6 +993,7 @@ struct PartitionWalkState {
   LiteRtCompilerOptionsPartitionStrategy strategy =
       kLiteRtCompilerOptionsPartitionStrategyDefault;
   size_t max_partitions = 0;
+  bool reject_partial_compilation = false;
   SubgraphSet pinned;
   std::vector<LiteRtOp> dispatch_ops;
   std::vector<LiteRtSubgraph> outlined;
@@ -1054,9 +1080,9 @@ Expected<void> PartitionOneSubgraph(CompilerPlugin& compiler_plugin,
   if (!selected.empty()) {
     MarkModified(state.model_modified);
   }
-  LITERT_RETURN_IF_ERROR(
-      PartitionSubgraph(std::move(selected), subgraph, state.dispatch_ops,
-                        model, state.strategy, state.max_partitions));
+  LITERT_RETURN_IF_ERROR(PartitionSubgraph(
+      std::move(selected), subgraph, state.dispatch_ops, model, state.strategy,
+      state.max_partitions, state.reject_partial_compilation));
   for (size_t i = num_subgraphs; i < model.NumSubgraphs(); ++i) {
     state.outlined.push_back(model.Subgraphs()[i]);
   }
@@ -1508,6 +1534,8 @@ Expected<PartitionResult> PartitionModel(
       compiler_options.HasValue()) {
     state.strategy = compiler_options->partition_strategy;
     state.max_partitions = compiler_options->max_partitions;
+    state.reject_partial_compilation =
+        compiler_options->reject_partial_compilation;
   } else if (compiler_options.Error().Status() != kLiteRtStatusErrorNotFound) {
     return compiler_options.Error();
   }

@@ -44,6 +44,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/options/litert_apple_coreai_options.h"
 #include "litert/cc/options/litert_gpu_options.h"
 #include "litert/core/filesystem.h"
 #include "litert/core/model/model.h"
@@ -52,7 +53,9 @@
 #include "litert/test/common.h"
 #include "litert/test/generators/common.h"
 #include "litert/test/generators/generators.h"
+#include "litert/test/generators/reference_evaluator.h"
 #include "litert/test/simple_buffer.h"
+#include "litert/tools/flags/vendors/apple_coreai_flags.h"
 #include "tflite/schema/schema_generated.h"
 
 // Simple validating logic for the registration of ATS tests. We cannot use
@@ -60,6 +63,33 @@
 
 namespace litert::testing {
 namespace {
+
+// Regression generator whose Reference() evaluates Graph() via
+// ReferenceEvaluator, verifying that AtsInferenceTest runs custom references
+// before NPU JIT mutates Graph() in-place into custom dispatch ops (opcode 32).
+template <typename Rank, typename T, typename OpCode>
+class GraphRefBinaryNoBroadcast : public BinaryNoBroadcast<Rank, T, OpCode> {
+ public:
+  using Base = BinaryNoBroadcast<Rank, T, OpCode>;
+  using Ptr = std::unique_ptr<GraphRefBinaryNoBroadcast>;
+
+  static constexpr absl::string_view Name() {
+    return "GraphRefBinaryNoBroadcast";
+  }
+
+  template <typename Rng>
+  static Expected<Ptr> Create(Rng& rng) {
+    LITERT_ASSIGN_OR_RETURN(auto base, Base::Create(rng));
+    return std::make_unique<GraphRefBinaryNoBroadcast>(std::move(*base));
+  }
+
+  explicit GraphRefBinaryNoBroadcast(Base&& base) : Base(std::move(base)) {}
+
+  Expected<void> Reference(const VarBuffers& inputs,
+                           VarBuffers& outputs) const override {
+    return ReferenceEvaluator::Evaluate(this->Graph(), inputs, outputs);
+  }
+};
 
 Expected<AtsConf> NpuInferenceOptions() {
   absl::FlagSaver saver;
@@ -266,6 +296,27 @@ Expected<void> CheckNpuDispatchEnvAndDumpFlags() {
   return {};
 }
 
+Expected<void> CheckAppleCoreAiOptions() {
+  absl::FlagSaver saver;
+  absl::SetFlag(&FLAGS_backend, "npu");
+  absl::SetFlag(
+      &FLAGS_apple_coreai_compute_unit,
+      litert::apple_coreai::AppleCoreAiOptions::ComputeUnit::kNeuralEngine);
+  LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+  LITERT_ASSIGN_OR_RETURN(auto opts, conf.CreateTargetOptions());
+  LITERT_ASSIGN_OR_RETURN(
+      auto& coreai_opts,
+      opts.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+  LITERT_ASSIGN_OR_RETURN(auto compute_unit, coreai_opts.GetComputeUnit());
+  LITERT_ENSURE(
+      compute_unit ==
+          litert::apple_coreai::AppleCoreAiOptions::ComputeUnit::kNeuralEngine,
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Unexpected Apple CoreAI compute unit parsed from "
+      "--apple_coreai_compute_unit.");
+  return {};
+}
+
 Expected<AtsConf> AotNpuInferenceOptions(absl::string_view aot_models_dir) {
   absl::FlagSaver saver;
   absl::SetFlag(&FLAGS_dispatch_dir, GetLiteRtPath("vendors/examples/"));
@@ -404,6 +455,7 @@ Expected<void> CheckAts() {
   LITERT_RETURN_IF_ERROR(CheckGpuInferenceOptions());
   LITERT_RETURN_IF_ERROR(CheckResolveRelativeDir());
   LITERT_RETURN_IF_ERROR(CheckNpuDispatchEnvAndDumpFlags());
+  LITERT_RETURN_IF_ERROR(CheckAppleCoreAiOptions());
   LITERT_RETURN_IF_ERROR(CheckExtraModelBoundedInputs());
 
   absl::SetFlag(&FLAGS_extra_models, {GetLiteRtPath("test/testdata/")});
@@ -463,6 +515,10 @@ Expected<void> CheckAts() {
     RegisterCombinations<AtsInferenceTest, BinaryNoBroadcast, SizeListC<1>,
                          TypeList<float>, OpCodeListC<kLiteRtOpCodeTflSub>>(
         /*iters=*/1, test_id, npu_inference_options, i_cap);
+    RegisterCombinations<AtsInferenceTest, GraphRefBinaryNoBroadcast,
+                         SizeListC<1>, TypeList<float>,
+                         OpCodeListC<kLiteRtOpCodeTflSub>>(
+        /*iters=*/1, test_id, npu_inference_options, i_cap);
   }
   {
     size_t aot_test_id = compile_test_id;
@@ -493,12 +549,22 @@ Expected<void> CheckAts() {
         std::count_if(i_cap.Rows().begin(), i_cap.Rows().end(),
                       [](const auto& row) { return row.model.precompiled; });
 
+    const auto num_fully_compiled = std::count_if(
+        i_cap.Rows().begin(), i_cap.Rows().end(), [](const auto& row) {
+          return row.compilation.status == CompilationStatus::kFullyCompiled;
+        });
+
+    const auto num_skipped = std::count_if(
+        i_cap.Rows().begin(), i_cap.Rows().end(),
+        [](const auto& row) { return row.run.status == RunStatus::kSkipped; });
+
     const auto i_cap_ok = std::all_of(
         i_cap.Rows().begin(), i_cap.Rows().end(),
         [](const auto& row) { return row.run.status != RunStatus::kError; });
 
     LITERT_ENSURE(i_cap_ok && i_cap.Rows().size() == test_id &&
-                      num_extra_models == 2 && num_precompiled == 1,
+                      num_extra_models == 2 && num_precompiled == 1 &&
+                      num_fully_compiled == 3 && num_skipped == 1,
                   Error(kLiteRtStatusErrorRuntimeFailure),
                   "Status capture contains errors.");
   }

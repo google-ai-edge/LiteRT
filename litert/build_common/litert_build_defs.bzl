@@ -964,6 +964,42 @@ linker layout.""",
     },
 )
 
+_BUILD_FOR_3P_SETTING = "//litert/build_common:build_for_3p"
+
+def _litert_build_for_3p_transition_impl(_settings, _attr):
+    return {_BUILD_FOR_3P_SETTING: True}
+
+_litert_build_for_3p_transition = transition(
+    implementation = _litert_build_for_3p_transition_impl,
+    inputs = [],
+    outputs = [_BUILD_FOR_3P_SETTING],
+)
+
+def _litert_build_for_3p_target_impl(ctx):
+    target = ctx.attr.target[0]
+    return [
+        DefaultInfo(
+            files = target[DefaultInfo].files,
+            runfiles = target[DefaultInfo].default_runfiles,
+        ),
+    ]
+
+litert_build_for_3p_target = rule(
+    implementation = _litert_build_for_3p_target_impl,
+    doc = """Builds `target` with `//litert/build_common:build_for_3p=True`.
+
+Forwards the output files of `target` built in 3P release mode without requiring
+`--define=BUILD_FOR_3P=1` on the command line.""",
+    attrs = {
+        "target": attr.label(
+            allow_files = True,
+            mandatory = True,
+            cfg = _litert_build_for_3p_transition,
+            doc = "The target to build in 3P release mode.",
+        ),
+    },
+)
+
 _COMMON_WRAPPER_ATTRS = [
     "testonly",
     "tags",

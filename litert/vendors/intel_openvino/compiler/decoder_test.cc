@@ -40,7 +40,6 @@
 namespace litert {
 namespace openvino {
 
-using ::testing::Values;
 
 TEST(TestLiteOvDecoder, ConstructDecoderOp) {
   auto cc_model =

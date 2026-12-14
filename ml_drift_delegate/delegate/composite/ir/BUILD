@@ -156,6 +156,23 @@ cc_library(
 )
 
 cc_library(
+    name = "l2_clip_parser",
+    srcs = ["l2_clip_parser.cc"],
+    hdrs = ["l2_clip_parser.h"],
+    deps = [
+        "//ml_drift_delegate/delegate/composite:l2_clip_parser",
+        "//ml_drift_delegate/tflite:custom_ir_operation_parser",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
+        "//ml_drift_delegate/tflite/convert:convert_aux",
+        "//tflite/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@ml_drift//ml_drift/common:ir_model",
+    ],
+)
+
+cc_library(
     name = "short_conv_step_parser",
     srcs = ["short_conv_step_parser.cc"],
     hdrs = ["short_conv_step_parser.h"],
@@ -281,6 +298,29 @@ cc_library(
 )
 
 cc_library(
+    name = "rotated_linear_parser",
+    srcs = ["rotated_linear_parser.cc"],
+    hdrs = ["rotated_linear_parser.h"],
+    deps = [
+        "//ml_drift_delegate/delegate/composite:kronecker_rotation_kernel",
+        "//ml_drift_delegate/delegate/composite:rotated_linear_parser",
+        "//ml_drift_delegate/tflite:custom_ir_operation_parser",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
+        "//tflite/c:common",
+        "@XNNPACK",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+    ],
+)
+
+cc_library(
     name = "custom_parsers",
     srcs = ["custom_parsers.cc"],
     hdrs = ["custom_parsers.h"],
@@ -290,10 +330,12 @@ cc_library(
         ":fused_sdpa_cache_update_parser",
         ":gated_delta_update_parser",
         ":glu_parser",
+        ":l2_clip_parser",
         ":moe_experts_parser",
         ":qkv_norm_rope_parser",
         ":qsa_indexer_update_parser",
         ":rope_parser",
+        ":rotated_linear_parser",
         ":runtime_batched_matmul_parser",
         ":sdpa_transposed_parser",
         ":short_conv_step_parser",
@@ -310,12 +352,16 @@ cc_library(
     srcs = ["litert_op_selector.cc"],
     hdrs = ["litert_op_selector.h"],
     deps = [
+        "//ml_drift_delegate/delegate:ml_drift_custom_op_registry_bridge",
         "//ml_drift_delegate/delegate/composite:add_values_to_cache_kernel",
         "//ml_drift_delegate/delegate/composite:block_ffw_kernel",
         "//ml_drift_delegate/delegate/composite:block_ffw_parser",
+        "//ml_drift_delegate/delegate/composite:fp32_sin_cos_kernel",
         "//ml_drift_delegate/delegate/composite:fused_sdpa_cache_update_kernel",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_kernel",
         "//ml_drift_delegate/delegate/composite:glu_kernel",
+        "//ml_drift_delegate/delegate/composite:kronecker_rotation_kernel",
+        "//ml_drift_delegate/delegate/composite:l2_clip_kernel",
         "//ml_drift_delegate/delegate/composite:moe_experts_kernel",
         "//ml_drift_delegate/delegate/composite:qkv_norm_rope_kernel",
         "//ml_drift_delegate/delegate/composite:qsa_indexer_update_kernel",
@@ -353,8 +399,10 @@ cc_test(
         ":litert_op_selector",
         "//ml_drift_delegate/delegate/composite:add_values_to_cache_parser",
         "//ml_drift_delegate/delegate/composite:block_ffw_parser",
+        "//ml_drift_delegate/delegate/composite:kronecker_rotation_kernel",
         "//ml_drift_delegate/delegate/composite:qsa_indexer_update_parser",
         "//ml_drift_delegate/delegate/composite:sdpa_transposed_parser",
+        "//ml_drift_delegate/delegate/composite:short_conv_step_parser",
         "//ml_drift_delegate/delegate/composite:sparse_sdpa_transposed_parser",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -529,6 +577,24 @@ cc_test(
     deps = [
         ":gated_delta_update_parser",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_parser",
+        "//ml_drift_delegate/tflite:custom_ir_operation_parser",
+        "//ml_drift_delegate/tflite/convert:convert_testing_utils",
+        "//ml_drift_delegate/tflite/convert:stub_delegate",
+        "//tflite:builtin_ops",
+        "//tflite:framework_stable",
+        "//tflite/c:common",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@ml_drift//ml_drift/common:ir_model",
+    ],
+)
+
+cc_test(
+    name = "l2_clip_parser_test",
+    srcs = ["l2_clip_parser_test.cc"],
+    deps = [
+        ":l2_clip_parser",
+        "//ml_drift_delegate/delegate/composite:l2_clip_parser",
         "//ml_drift_delegate/tflite:custom_ir_operation_parser",
         "//ml_drift_delegate/tflite/convert:convert_testing_utils",
         "//ml_drift_delegate/tflite/convert:stub_delegate",

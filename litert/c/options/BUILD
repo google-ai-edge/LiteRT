@@ -149,6 +149,10 @@ cc_library(
     name = "litert_google_tensor_options",
     srcs = ["litert_google_tensor_options.cc"],
     hdrs = ["litert_google_tensor_options.h"],
+    defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":litert_google_tensor_options_type",
         "//litert/c:litert_common",

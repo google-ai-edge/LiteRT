@@ -36,6 +36,9 @@ function cleanup_ats_aot() {
   if [[ -n "${models_out_is_ephemeral}" && -d "${models_out}" ]]; then
     rm -rf "${models_out}"
   fi
+  if [[ -n "${models_out_is_ephemeral}" && -n "${raw_models_dir}" && -d "${raw_models_dir}" ]]; then
+    rm -rf "${raw_models_dir}"
+  fi
   if type cleanup_remote_paths >/dev/null 2>&1; then
     cleanup_remote_paths
   fi
@@ -46,6 +49,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 fi
 
 compile_bin=""
+py_compiler=""
+py_soc_model=""
+py_backend_options=()
+raw_models_dir=""
 host_loader_bin=""
 compile_args=()
 upload_models_out=""
@@ -100,20 +107,47 @@ function parse_flags() {
       compile_args+=("--extra_models=${m_path}")
       compile_args+=("--do_register=ExtraModel")
       has_user_models="true"
+    elif [[ "${arg}" == "--backend_option="* ]]; then
+      py_backend_options+=("${arg}")
     else
+      if [[ "${arg}" == "--soc_model="* ]]; then
+        py_soc_model="${arg#*=}"
+      fi
       compile_args+=("${arg}")
     fi
   done
-  compile_args+=("--models_out=${models_out}")
 }
 
-# Locates the host compiler binary, compiler plugin, runtime library, and vendor
-# shared libraries packaged with this target, populating link_path.
+# Locates the host compiler binary, optional Python AOT compiler, compiler
+# plugin, runtime library, and vendor shared libraries packaged with this
+# target, populating link_path.
 function resolve_host_libraries() {
   compile_bin="$(host_bin)"
   if [[ -z "${compile_bin}" ]]; then
     fatal "No binary provided, please provide a binary to execute."
   fi
+
+  py_compiler="$(python_aot_compiler)"
+  if [[ -n "${py_compiler}" ]]; then
+    if [[ -n "${models_out_is_ephemeral}" ]]; then
+      raw_models_dir="$(mktemp -d -t litert_aot_raw.XXXXXX)"
+    else
+      raw_models_dir="${models_out}_raw"
+      mkdir -p "${raw_models_dir}"
+      rm -rf "${raw_models_dir:?}"/*
+    fi
+    compile_args+=(
+      "--dump_models_only=true"
+      "--models_out=${raw_models_dir}"
+    )
+    return 0
+  fi
+
+  if (( ${#py_backend_options[@]} > 0 )); then
+    fatal "--backend_option is only supported with Python AOT compiler backends."
+  fi
+
+  compile_args+=("--models_out=${models_out}")
 
   local plugin_lib
   plugin_lib="$(find_host_plugin)"
@@ -199,16 +233,30 @@ function print_args() {
   print_hightlight "<<< LiteRt ATS Aot >>>"
   print "compile_bin"
   print_file "${compile_bin}"
+  if [[ -n "${py_compiler}" ]]; then
+    print "py_compiler"
+    print_file "${py_compiler}"
+    print "raw_models_dir"
+    echo "    ${raw_models_dir}"
+  fi
   if [[ -n "${host_loader_bin}" ]]; then
     print "host_loader_bin"
     print_file "${host_loader_bin}"
   fi
-  print "plugin_dir"
-  print_file "${plugin_dir}"
-  print "runtime_lib_dir"
-  print_file "${runtime_lib_dir}"
+  if [[ -n "${plugin_dir}" ]]; then
+    print "plugin_dir"
+    print_file "${plugin_dir}"
+  fi
+  if [[ -n "${runtime_lib_dir}" ]]; then
+    print "runtime_lib_dir"
+    print_file "${runtime_lib_dir}"
+  fi
   print "compile_args"
   echo "    ${compile_args[*]}"
+  if (( ${#py_backend_options[@]} > 0 )); then
+    print "py_backend_options"
+    echo "    ${py_backend_options[*]}"
+  fi
   print "link_path"
   echo "    ${link_path}"
   if [[ -n "${upload_models_out}" ]]; then
@@ -233,6 +281,38 @@ function is_provider_sharded() {
 # Runs the host compiler binary with the resolved library path, optional bundled
 # dynamic loader, and shard env isolation when inputs were pre-sharded.
 function run_host_compiler() {
+  if [[ -n "${py_compiler}" ]]; then
+    local dump_prefix=(env -u XML_OUTPUT_FILE)
+    if is_provider_sharded; then
+      dump_prefix+=(
+        -u TEST_SHARD_INDEX -u TEST_TOTAL_SHARDS -u TEST_SHARD_STATUS_FILE
+      )
+    fi
+    local py_cmd=(
+      "${py_compiler}"
+      "--input_dir=${raw_models_dir}"
+      "--output_dir=${models_out}"
+    )
+    if [[ -n "${py_soc_model}" ]]; then
+      py_cmd+=("--soc_model=${py_soc_model}")
+    fi
+    if (( ${#py_backend_options[@]} > 0 )); then
+      py_cmd+=("${py_backend_options[@]}")
+    fi
+    if [[ -n "${XML_OUTPUT_FILE:-}" ]]; then
+      py_cmd+=("--xml_output=${XML_OUTPUT_FILE}")
+    fi
+    print "Running dump: \"${dump_prefix[*]} ${compile_bin} ${compile_args[*]}\""
+    print "Running python compiler: \"${py_cmd[*]}\""
+    if [[ -n "${dry_run}" ]]; then
+      print "[dry run]"
+      return 0
+    fi
+    "${dump_prefix[@]}" "${compile_bin}" "${compile_args[@]}" || return $?
+    "${py_cmd[@]}"
+    return $?
+  fi
+
   local cmd_prefix=()
   if is_provider_sharded; then
     cmd_prefix=(

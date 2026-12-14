@@ -189,9 +189,7 @@ struct MlDriftClBackend {
     ConstTensorUploadBatch(const ConstTensorUploadBatch&) = delete;
     ConstTensorUploadBatch& operator=(const ConstTensorUploadBatch&) = delete;
 
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI ~ConstTensorUploadBatch() {
-      CleanupBestEffort();
-    }
+    ~ConstTensorUploadBatch() { CleanupBestEffort(); }
 
     // Stages `data` for a copy into `dst_mem` that is enqueued by the next
     // `Flush()`, `Drain()` or `Finish()` (or when the staging buffer fills
@@ -294,14 +292,12 @@ struct MlDriftClBackend {
     // Flushes any staged copies to the in-order OpenCL command queue without
     // releasing the reusable staging buffer. Used before enqueuing GPU work
     // (e.g. `RunGpuWeightConversions`) that consumes the uploaded buffers.
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status Flush() {
-      return FlushStaging();
-    }
+    absl::Status Flush() { return FlushStaging(); }
 
     // Flushes staged copies and waits for all enqueued writes/copies to
     // complete, releasing pinned host owners while keeping `stage_mem_` alive
     // for subsequent upload batches.
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status Drain() {
+    absl::Status Drain() {
       absl::Status status = FlushStaging();
       if (has_pending_gpu_work_) {
         const absl::Status wait_status = env_->queue()->WaitForCompletion();

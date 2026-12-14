@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace {
@@ -58,12 +59,10 @@ __device__ __forceinline__ __half LoadHalf(const __half* p, int64_t i) {
 // plugin's test compares the two byte for byte.
 __device__ __forceinline__ int8_t Quantize(float x, float scale,
                                            int32_t zero_point) {
-  const float lo = -128.0f * scale;
-  const float hi = 127.0f * scale;
-  x = fminf(fmaxf(x, lo), hi);
-  int32_t q = __float2int_rn(x / scale) + zero_point;
-  q = q < -128 ? -128 : q > 127 ? 127 : q;
-  return static_cast<int8_t>(q);
+  const float lo = static_cast<float>(-128 - zero_point);
+  const float hi = static_cast<float>(127 - zero_point);
+  const float steps = fminf(fmaxf(x / scale, lo), hi);
+  return static_cast<int8_t>(__float2int_rn(steps) + zero_point);
 }
 
 // grid (blocks, writes): one thread per written element of one write. Key
@@ -136,7 +135,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchCacheWrites(
   for (int32_t w = 0; w < num_writes; ++w) {
     if (writes[w].cache == nullptr || writes[w].update == nullptr ||
         writes[w].position == nullptr ||
-        (writes[w].int8 != 0 && !(writes[w].scale > 0.0f))) {
+        (writes[w].int8 != 0 &&
+         (!std::isfinite(writes[w].scale) || writes[w].scale <= 0.0f ||
+          writes[w].zero_point < -128 || writes[w].zero_point > 127))) {
       return cudaErrorInvalidValue;
     }
     table.write[w] = writes[w];
