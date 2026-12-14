@@ -96,6 +96,10 @@ class ParamsGenerator:
 
     if model_qsvs is None:
       model_qsvs = {}
+    else:
+      model_qsvs = self._propagate_composite_boundary_qsvs(
+          model_recipe_manager, model_qsvs
+      )
 
     skip_subgraphs = set()
     op_codes = self.float_model.operatorCodes
@@ -187,6 +191,151 @@ class ParamsGenerator:
           self._update_model_quant_results(op_quant_results)
     self._post_process_results()
     return self.model_quant_results
+
+  def _propagate_composite_boundary_qsvs(
+      self,
+      model_recipe_manager: recipe_manager.RecipeManager,
+      model_qsvs: dict[str, qtyping.QSV],
+  ) -> dict[str, qtyping.QSV]:
+    """Aligns decomposition subgraph boundary QSVs with their composite op.
+
+    Copies each quantizable, non-NO_QUANTIZE STABLEHLO_COMPOSITE op's input and
+    output QSVs onto the matching boundary tensors of its decomposition
+    subgraph when that subgraph is uniquely owned (referenced by exactly one
+    non-skipped composite op). Returns a new dict with copied inner QSV dicts
+    so callers' QSV entries are never aliased or mutated in place during
+    materialization.
+
+    Args:
+      model_recipe_manager: Recipe manager used to resolve op quantization
+        configs.
+      model_qsvs: Mapping from tensor name to calibration QSV dict.
+
+    Returns:
+      A QSV mapping with propagated composite boundary QSVs, or `model_qsvs`
+      unchanged when no uniquely owned quantizable composite exists.
+    """
+    op_codes = self.float_model.operatorCodes
+    num_subgraphs = len(self.float_model.subgraphs)
+
+    # Identify subgraphs that will be skipped during materialization (e.g.,
+    # decompositions of NO_QUANTIZE or non-quantizable ops) so skipped inner
+    # composites do not inflate ref counts or propagate QSVs.
+    skip_subgraphs: set[int] = set()
+    changed = True
+    while changed:
+      changed = False
+      for sg_ind, subgraph in enumerate(self.float_model.subgraphs):
+        for op in subgraph.operators:
+          op_code_obj = op_codes[op.opcodeIndex]
+          op_code = op_code_obj.builtinCode
+          if op_code not in tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME:
+            is_no_quant = True
+          else:
+            op_key = tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME[op_code]
+            op_scope = tfl_flatbuffer_utils.get_op_scope(op, subgraph.tensors)
+            algorithm_name, _ = model_recipe_manager.get_quantization_configs(
+                op_key, op_scope
+            )
+            is_no_quant = (
+                sg_ind in skip_subgraphs
+                or policy.is_non_quantizable_composite_op(op)
+                or policy.is_non_quantizable_custom_op(op_code_obj)
+                or algorithm_name == algorithm_manager.AlgorithmName.NO_QUANTIZE
+            )
+          if is_no_quant:
+            for side_sg in tfl_flatbuffer_utils.get_op_side_effect_subgraphs(
+                op
+            ):
+              if 0 <= side_sg < num_subgraphs and side_sg not in skip_subgraphs:
+                skip_subgraphs.add(side_sg)
+                changed = True
+
+    decomp_ref_counts: dict[int, int] = {}
+    composite_edges: list[tuple[int, int, qtyping.OperatorT]] = []
+    for sg_ind, subgraph in enumerate(self.float_model.subgraphs):
+      if sg_ind in skip_subgraphs:
+        continue
+      for op in subgraph.operators:
+        op_code_obj = op_codes[op.opcodeIndex]
+        op_code = op_code_obj.builtinCode
+        if (
+            tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(op_code)
+            != _OpName.STABLEHLO_COMPOSITE
+        ):
+          continue
+        op_scope = tfl_flatbuffer_utils.get_op_scope(op, subgraph.tensors)
+        algorithm_name, _ = model_recipe_manager.get_quantization_configs(
+            _OpName.STABLEHLO_COMPOSITE, op_scope
+        )
+        is_quantizable = (
+            not policy.is_non_quantizable_composite_op(op)
+            and algorithm_name != algorithm_manager.AlgorithmName.NO_QUANTIZE
+        )
+        for dec_idx in tfl_flatbuffer_utils.get_op_side_effect_subgraphs(op):
+          if 0 <= dec_idx < num_subgraphs:
+            # Count every active composite reference (including NO_QUANTIZE and
+            # non-quantizable ones) so shared decompositions are left untouched.
+            decomp_ref_counts[dec_idx] = decomp_ref_counts.get(dec_idx, 0) + 1
+            if is_quantizable and dec_idx not in skip_subgraphs:
+              composite_edges.append((sg_ind, dec_idx, op))
+
+    if not composite_edges:
+      return model_qsvs
+
+    unique_edges = [
+        (sg_ind, dec_idx, op)
+        for sg_ind, dec_idx, op in composite_edges
+        if decomp_ref_counts[dec_idx] == 1
+    ]
+    if not unique_edges:
+      return model_qsvs
+
+    # Copy inner QSV dicts so in-place updates during materialization (e.g.,
+    # fixed output activation constraints) never mutate caller QSVs or alias
+    # across composite and decomposition tensors.
+    effective_qsvs: dict[str, qtyping.QSV] = {
+        name: dict(qsv) for name, qsv in model_qsvs.items()
+    }
+    tensor_ver: dict[str, int] = {}
+    last_copied: dict[tuple[str, str], int] = {}
+    # Repeat up to len(unique_edges) times to cover nested composites regardless
+    # of subgraph ordering, stopping early once no boundary updates remain.
+    for _ in range(len(unique_edges)):
+      changed = False
+      for sg_ind, dec_idx, op in unique_edges:
+        subgraph = self.float_model.subgraphs[sg_ind]
+        dec_subgraph = self.float_model.subgraphs[dec_idx]
+        for comp_ids, dec_ids in (
+            (op.inputs, dec_subgraph.inputs),
+            (op.outputs, dec_subgraph.outputs),
+        ):
+          if (
+              comp_ids is None
+              or dec_ids is None
+              or len(comp_ids) != len(dec_ids)
+          ):
+            continue
+          for comp_tid, dec_tid in zip(comp_ids, dec_ids):
+            if comp_tid == -1 or dec_tid == -1:
+              continue
+            comp_name = tfl_flatbuffer_utils.get_tensor_name(
+                subgraph.tensors[comp_tid]
+            )
+            dec_name = tfl_flatbuffer_utils.get_tensor_name(
+                dec_subgraph.tensors[dec_tid]
+            )
+            if comp_name not in effective_qsvs:
+              continue
+            src_ver = tensor_ver.get(comp_name, 0)
+            if last_copied.get((dec_name, comp_name)) != src_ver:
+              effective_qsvs[dec_name] = dict(effective_qsvs[comp_name])
+              last_copied[(dec_name, comp_name)] = src_ver
+              tensor_ver[dec_name] = tensor_ver.get(dec_name, 0) + 1
+              changed = True
+      if not changed:
+        break
+    return effective_qsvs
 
   def _check_tensor_names_are_unique(self):
     """Checks if the tensor names are unique in the model."""
