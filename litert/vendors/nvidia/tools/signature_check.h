@@ -169,10 +169,11 @@ struct Verdict {
 
 // Every tensor of the run in `ref_dir` against the same call's in `test_dir`.
 // Floats: the largest error over the largest magnitude of the reference, to
-// `tolerance`. Integers and bools: equal. A tensor whose name has
-// `idx_ring_k` ([batch, ring, width], the open block of an indexer): only the
-// slots below (the position after the call) % ring, the others are never
-// read. For `logits` the report also has the rows whose largest value is at
+// `tolerance`. INT8: max_delta <= 1 + floor(tolerance * max|reference|) when
+// `tolerance > 0`, exact at `tolerance == 0`. Other integers and bools: equal.
+// A tensor whose name has `idx_ring_k` ([batch, ring, width], the open block
+// of an indexer): only the slots below (the position after the call) % ring,
+// the others are never read. For `logits` the report also has the rows whose
 // another index in the test and the reference's smallest gap between its two
 // largest; and `draft_ids`, indices of the largest of the same call's
 // `logits`, may differ in a row if the logits compare, each index is its own
