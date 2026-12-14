@@ -2264,3 +2264,125 @@ cc_test(
         "@ml_drift//ml_drift/common/task:weights_layout",
     ],
 )
+
+cc_library(
+    name = "hc_graph",
+    hdrs = ["hc_graph.h"],
+    deps = [
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+    ],
+)
+
+# The HC down-side front end shares the up/mean fold's hook, device predicate
+# and dependencies, so it is part of the same library.
+cc_library(
+    name = "hc_up_mean",
+    srcs = [
+        "hc_down_front.cc",
+        "hc_up_mean.cc",
+    ],
+    hdrs = [
+        "hc_down_front.h",
+        "hc_up_mean.h",
+    ],
+    deps = [
+        ":hc_graph",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:gpu_tensor",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_test(
+    name = "hc_up_mean_test",
+    srcs = ["hc_up_mean_test.cc"],
+    copts = select({
+        "@platforms//os:macos": [
+            "-ObjC++",
+            "-fobjc-arc",
+            "-DHC_METAL",
+        ],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "@platforms//os:macos": [
+            "-framework",
+            "Metal",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":custom_transformations",
+        ":hc_up_mean",
+        ":litert_op_selector",
+        "//ml_drift_delegate/delegate:delegate_options",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:gpu_model_util",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common/kernels:fully_connected",
+        "@ml_drift//ml_drift/common/task:gpu_tensor",
+        "@ml_drift//ml_drift/common/task:weights_conversion",
+    ] + select({
+        "@platforms//os:macos": [
+            "//litert/c/internal:litert_runtime_context_header",
+            "//ml_drift_delegate/delegate:delegate_kernel_litert",
+            "//ml_drift_delegate/delegate:gpu_backend_metal_litert",
+            "@ml_drift//ml_drift/metal:environment",
+            "@ml_drift//ml_drift/metal:inference_context",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+cc_test(
+    name = "hc_down_front_test",
+    srcs = ["hc_down_front_test.cc"],
+    copts = select({
+        "@platforms//os:macos": [
+            "-ObjC++",
+            "-fobjc-arc",
+            "-DHC_METAL",
+        ],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "@platforms//os:macos": [
+            "-framework",
+            "Metal",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":custom_transformations",
+        ":hc_up_mean",
+        ":litert_op_selector",
+        "//ml_drift_delegate/delegate:delegate_options",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:gpu_model_util",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common/task:gpu_tensor",
+    ] + select({
+        "@platforms//os:macos": [
+            "@ml_drift//ml_drift/metal:environment",
+            "@ml_drift//ml_drift/metal:inference_context",
+        ],
+        "//conditions:default": [],
+    }),
+)
