@@ -858,6 +858,37 @@ cc_test(
     ],
 )
 
+# Pure host predicates recognizing ARG_MAX over a vocabulary head, without
+# TensorRT.
+cc_library(
+    name = "argmax_head",
+    hdrs = ["argmax_head.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "argmax_head_test",
+    srcs = ["argmax_head_test.cc"],
+    deps = [
+        ":argmax_head",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Pure host predicates over the readers of a linear-attention state, without
 # TensorRT.
 cc_library(
