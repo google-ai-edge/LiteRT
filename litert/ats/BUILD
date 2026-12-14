@@ -1389,6 +1389,24 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     "tfl[.]floor_mod",
     "tfl[.]arg_max.*f32",  # Intel NPU executes f32 ArgMax in FP16 precision, risking tie-break mismatches under kExact
     "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # Intel NPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
+    # TODO(b/595685530): Re-enable once Intel OpenVINO NPU JIT no longer crashes compiling 4D INT8 StridedSlice.
+    "tfl[.]strided_slice.*[(]4d_i8,",
+    # TODO(b/595685639): Re-enable once Intel OpenVINO NPU (Android PTL) invokes 1D INT16 ReverseV2 without wedging subsequent inferences.
+    "tfl[.]reverse_v2.*[(]1d_i16,",
+    # TODO(b/595684575): Re-enable once Intel OpenVINO NPU (Panther Lake) fixes quantized INT8/INT16 and INT32->BOOL Cast byte mismatches.
+    "tfl[.]gather_nd[{].*_i8",
+    "tfl[.]strided_slice.*_i16",
+    "tfl[.]pack[{].*(_i16|[(]2d_i8,)",
+    "tfl[.]unpack[{].*_i16",
+    "tfl[.]split[{].*_i16",
+    "tfl[.]expand_dims[{].*(_i16|[(][23]d_i8,)",
+    "tfl[.]tile[{].*_(i8|i16)",
+    "tfl[.]reverse_v2.*[(]1d_i8,",
+    "tfl[.]broadcast_to[{].*->[(]4d_i8",
+    "tfl[.]pad_v2[{].*_(i8|i16)",
+    "tfl[.]mirror_pad[{]mode=REFLECT[}][(]4d_i8,",
+    "tfl[.]quantize[{].*_i16",
+    "tfl[.]cast[{][^}]*[}][(][1-8]d_i32[)]->[(][1-8]d_i1[)]",
 ]
 
 INTEL_OPENVINO_SOC_MODELS = {
