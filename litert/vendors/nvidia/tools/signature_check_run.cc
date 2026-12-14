@@ -131,14 +131,38 @@ Expected<void> Write(TensorBuffer& buffer, const void* data, size_t size) {
   return {};
 }
 
+// Whether `name` matches `pattern`, in which `*` is any run of characters.
+bool Matches(absl::string_view pattern, absl::string_view name) {
+  // The last `*` passed, and how much of the name it has taken so far.
+  size_t p = 0, n = 0, star = absl::string_view::npos, taken = 0;
+  while (n < name.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star = p++;
+      taken = n;
+    } else if (p < pattern.size() && pattern[p] == name[n]) {
+      ++p;
+      ++n;
+    } else if (star != absl::string_view::npos) {
+      p = star + 1;
+      n = ++taken;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*') ++p;
+  return p == pattern.size();
+}
+
 class Session {
  public:
-  explicit Session(const RunOptions& options) : options_(options) {}
+  // The index is open from the start: what fails before the model loads is
+  // a line of it too.
+  explicit Session(const RunOptions& options)
+      : options_(options), index_(options.out_dir + "/index.jsonl") {}
 
   // Maps the model's file; of a container with no section named, the first
   // model that has `signature`.
   Expected<void> Open(const std::string& signature) {
-    index_.open(options_.out_dir + "/index.jsonl");
     if (!index_) {
       return Error(kLiteRtStatusErrorFileIO,
                    "Cannot write " + options_.out_dir + "/index.jsonl");
@@ -261,6 +285,15 @@ class Session {
   void Call(const std::string& signature, int position, int valid = 0,
             bool chained = false) {
     if (auto done = TryCall(signature, position, valid, chained); !done) {
+      Failed(signature, absl::StrCat(done.Error()));
+    }
+    ++call_;
+  }
+
+  // One call of `signature` with the inputs in `files`, by name.
+  void Replay(const std::string& signature,
+              const std::map<std::string, std::string>& files) {
+    if (auto done = TryReplay(signature, files); !done) {
       Failed(signature, absl::StrCat(done.Error()));
     }
     ++call_;
@@ -554,6 +587,65 @@ class Session {
       }
       LITERT_RETURN_IF_ERROR(Fill(name, io->inputs[i], rows));
     }
+    return RunAndWrite(signature, io, rows);
+  }
+
+  // A call whose inputs are files: `files` has each input's, by name. A
+  // state that has none is what the call before left, if a pattern of
+  // `carry` names it.
+  Expected<void> TryReplay(const std::string& signature,
+                           const std::map<std::string, std::string>& files) {
+    LITERT_ASSIGN_OR_RETURN(Io * io, IoOf(signature));
+    // Without recorded positions: the call's number, and all rows.
+    CallRows rows;
+    rows.position = call_;
+    rows.width = rows.valid = io->rows;
+    for (size_t i = 0; i < io->input_names.size(); ++i) {
+      const std::string& name = io->input_names[i];
+      const auto state = states_.find(name);
+      TensorBuffer* buffer = &io->inputs[i];
+      if (state != states_.end()) {
+        State& s = state->second;
+        LITERT_ASSIGN_OR_RETURN(io->inputs[i], s.banks[s.current].Duplicate());
+      }
+      const auto file = files.find(name);
+      if (file == files.end()) {
+        const bool carried = std::any_of(
+            options_.carry.begin(), options_.carry.end(),
+            [&](const std::string& pattern) { return Matches(pattern, name); });
+        if (state != states_.end() && carried) continue;
+        return Invalid("no file for input " + name +
+                       (carried ? ", which is no state to carry" : ""));
+      }
+      LITERT_ASSIGN_OR_RETURN(const std::string bytes, ReadFile(file->second));
+      if (auto written = Write(*buffer, bytes.data(), bytes.size()); !written) {
+        return Invalid(absl::StrCat("input ", name, " from ", file->second,
+                                    ": ", written.Error().Message()));
+      }
+      // The call's position is the recorded one, and its real rows are those
+      // that follow the first position by position: a padding row repeats a
+      // position or has none. The comparisons go by them.
+      if ((name == "input_pos" || name == "positions") &&
+          bytes.size() == static_cast<size_t>(io->rows) * sizeof(int32_t)) {
+        std::vector<int32_t> recorded(io->rows);
+        std::memcpy(recorded.data(), bytes.data(), bytes.size());
+        if (recorded[0] >= 0) {
+          rows.position = recorded[0];
+          rows.valid = 1;
+          while (rows.valid < io->rows &&
+                 recorded[rows.valid] == recorded[0] + rows.valid) {
+            ++rows.valid;
+          }
+        }
+      }
+    }
+    return RunAndWrite(signature, io, rows);
+  }
+
+  // Binds the states' outputs, runs, and writes every output.
+  Expected<void> RunAndWrite(const std::string& signature, Io* io,
+                             const CallRows& rows) {
+    const int position = rows.position;
     std::vector<State*> written(io->output_names.size(), nullptr);
     for (size_t i = 0; i < io->output_names.size(); ++i) {
       if (!Has(io->input_names, io->output_names[i])) continue;
@@ -689,6 +781,53 @@ Expected<void> Run(const RunOptions& options) {
     session.Failed("the model", absl::StrCat(error));
     return error;
   };
+  if (!options.recorded_inputs.empty()) {
+    // One call per line of the manifest: a prefix, which is not used, then
+    // NAME=FILE for the inputs; a FILE that is not a whole path is in the
+    // manifest's directory, or else where the tool runs. One that is in
+    // neither is reported as of the manifest's directory.
+    const std::string& dir = options.recorded_inputs;
+    std::ifstream manifest(dir + "/manifest.txt");
+    if (!manifest) {
+      return failed(Invalid("Cannot open " + dir + "/manifest.txt"));
+    }
+    if (options.signature.empty()) {
+      return failed(Invalid("Recorded inputs are of a signature: name it"));
+    }
+    if (auto opened = session.Open(options.signature); !opened) {
+      return failed(opened.Error());
+    }
+    if (auto compiled = session.Compile({options.signature}); !compiled) {
+      return failed(compiled.Error());
+    }
+    int calls = 0;
+    std::string line;
+    while (std::getline(manifest, line)) {
+      const std::vector<std::string> fields =
+          absl::StrSplit(line, absl::ByAnyChar(" \t\r"), absl::SkipEmpty());
+      if (fields.empty()) continue;
+      std::map<std::string, std::string> files;
+      for (size_t i = 1; i < fields.size(); ++i) {
+        const size_t equals = fields[i].find('=');
+        if (equals == std::string::npos) {
+          return failed(Invalid("Malformed manifest line: " + line));
+        }
+        std::string file = fields[i].substr(equals + 1);
+        if (std::filesystem::path(file).is_relative() &&
+            (std::filesystem::exists(dir + "/" + file, error) ||
+             !std::filesystem::exists(file, error))) {
+          file = dir + "/" + file;
+        }
+        files[fields[i].substr(0, equals)] = file;
+      }
+      session.Replay(options.signature, files);
+      ++calls;
+    }
+    if (calls == 0) {
+      return failed(Invalid(dir + "/manifest.txt has no call"));
+    }
+    return session.Finish();
+  }
   const std::vector<std::string> parts =
       absl::StrSplit(options.trajectory, ':');
   const bool drafter = parts[0] == "mtp";

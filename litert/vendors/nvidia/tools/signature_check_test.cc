@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <system_error>  // NOLINT
 #include <utility>
 #include <vector>
 
@@ -551,7 +552,8 @@ constexpr int kContext = 16;
 constexpr int kVocab = 12;
 
 void AddSignature(artifact::Builder& b, const std::string& key, int rows,
-                  bool unknown_input) {
+                  bool unknown_input,
+                  const std::string& state_name = "kv_cache_c_0") {
   const int32_t graph = b.NewSubgraph(key);
   const int32_t x = b.Input(b.F32("embeddings", {1, rows, kWidth}));
   const int32_t positions = b.Input(b.I32("input_pos", {rows}));
@@ -561,7 +563,7 @@ void AddSignature(artifact::Builder& b, const std::string& key, int rows,
       {"embeddings", x},
       {"input_pos", positions},
       {"mask", mask},
-      {"kv_cache_c_0", state}};
+      {state_name, state}};
   const int32_t all = b.Concat({state, x}, 1, {1, kTaps + rows, kWidth});
   std::vector<int32_t> sums;
   for (int r = 0; r < rows; ++r) {
@@ -600,7 +602,7 @@ void AddSignature(artifact::Builder& b, const std::string& key, int rows,
   std::vector<std::pair<std::string, int32_t>> outputs = {
       {"logits", logits},
       {"mtp_hidden", hidden},
-      {"kv_cache_c_0", b.Slice(all, {0, rows, 0}, {1, kTaps, kWidth})}};
+      {state_name, b.Slice(all, {0, rows, 0}, {1, kTaps, kWidth})}};
   for (int t = 0; t + 1 < rows; ++t) {
     outputs.emplace_back(absl::StrCat("kv_cache_vstep", t, "_c_0"),
                          b.Slice(all, {0, t + 1, 0}, {1, kTaps, kWidth}));
@@ -798,6 +800,239 @@ TEST_F(SignatureCheckRunTest, ASignatureThatCannotRunDoesNotStopTheOthers) {
   auto verdict = Consistency(decode, verify, 1e-6);
   ASSERT_TRUE(verdict);
   EXPECT_TRUE(verdict->ok) << verdict->report;
+}
+
+TEST_F(SignatureCheckRunTest, ReplaysRecordedCalls) {
+  WriteModel(false);
+  // Three calls of `decode` at position 0 with a mask that hides nothing:
+  // embeddings of ones, of twos and of threes. The activations are then the
+  // sum of the row and of the state's rows.
+  const std::string dir = root_ + "/recorded";
+  std::filesystem::create_directories(dir);
+  for (int call = 0; call < 3; ++call) {
+    WriteAll(absl::StrCat(dir, "/e", call),
+             Floats(std::vector<float>(kWidth, call + 1.0f)));
+  }
+  WriteAll(dir + "/p", std::string(4, '\0'));
+  WriteAll(dir + "/m", Floats(std::vector<float>(kContext, 0.0f)));
+  WriteAll(dir + "/zeros", Floats(std::vector<float>(kTaps * kWidth, 0.0f)));
+  // The state on the first line only; a file by its name in the directory,
+  // and one by its whole path.
+  WriteAll(dir + "/manifest.txt",
+           absl::StrCat(
+               "step0 embeddings=e0 input_pos=p mask=m kv_cache_c_0=zeros\n",
+               "\n", "step1 embeddings=e1 input_pos=p mask=m\n",
+               "step2 embeddings=", dir, "/e2 input_pos=p\tmask=m\r\n"));
+  RunOptions chained = Options("", "chained");
+  chained.signature = "decode";
+  chained.recorded_inputs = dir;
+  chained.carry = {"kv_cache_*"};
+  auto run = signature_check::Run(chained);
+  ASSERT_TRUE(run) << run.Error();
+  const float sums[] = {1.0f, 3.0f, 6.0f};
+  for (int call = 0; call < 3; ++call) {
+    const std::string bytes =
+        ReadAll(absl::StrCat(chained.out_dir, "/c00", call, ".mtp_hidden.raw"));
+    ASSERT_EQ(bytes, Floats(std::vector<float>(kWidth, sums[call]))) << call;
+  }
+  EXPECT_EQ(Lines(ReadAll(chained.out_dir + "/index.jsonl"), "\"call\""), 9);
+  // The same calls, each with the state that the call before wrote, from
+  // its file.
+  const std::string each = root_ + "/each";
+  std::filesystem::create_directories(each);
+  WriteAll(each + "/manifest.txt",
+           absl::StrCat("a embeddings=", dir, "/e0 input_pos=", dir,
+                        "/p mask=", dir, "/m kv_cache_c_0=", dir, "/zeros\n",
+                        "b embeddings=", dir, "/e1 input_pos=", dir,
+                        "/p mask=", dir, "/m kv_cache_c_0=", chained.out_dir,
+                        "/c000.kv_cache_c_0.raw\n", "c embeddings=", dir,
+                        "/e2 input_pos=", dir, "/p mask=", dir,
+                        "/m kv_cache_c_0=", chained.out_dir,
+                        "/c001.kv_cache_c_0.raw\n"));
+  RunOptions isolated = Options("", "isolated");
+  isolated.signature = "decode";
+  isolated.recorded_inputs = each;
+  ASSERT_TRUE(signature_check::Run(isolated));
+  auto verdict = Compare(chained.out_dir, isolated.out_dir, 0.0, "");
+  ASSERT_TRUE(verdict);
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+  EXPECT_EQ(verdict->compared, 9);
+}
+
+TEST_F(SignatureCheckRunTest, ARecordedCallWithoutItsInputsFails) {
+  WriteModel(false);
+  const std::string dir = root_ + "/recorded";
+  std::filesystem::create_directories(dir);
+  WriteAll(dir + "/e", Floats(std::vector<float>(kWidth, 1.0f)));
+  WriteAll(dir + "/short", Floats(std::vector<float>(kWidth - 1, 1.0f)));
+  WriteAll(dir + "/p", std::string(4, '\0'));
+  WriteAll(dir + "/m", Floats(std::vector<float>(kContext, 0.0f)));
+  WriteAll(dir + "/zeros", Floats(std::vector<float>(kTaps * kWidth, 0.0f)));
+  const std::string whole =
+      "x embeddings=e input_pos=p mask=m kv_cache_c_0=zeros\n";
+  struct Case {
+    std::string manifest;
+    std::vector<std::string> carry;
+    std::string error;
+  };
+  const std::vector<Case> cases = {
+      // A state that no pattern carries, or only patterns of other names.
+      {whole + "x embeddings=e input_pos=p mask=m\n",
+       {},
+       "no file for input kv_cache_c_0"},
+      {whole + "x embeddings=e input_pos=p mask=m\n",
+       {"kv_cache_r_*"},
+       "no file for input kv_cache_c_0"},
+      // An input that is no state cannot be carried.
+      {whole + "x embeddings=e input_pos=p kv_cache_c_0=zeros\n",
+       {"*"},
+       "no file for input mask, which is no state to carry"},
+      // A file of another size, one that is not there, a line that is none.
+      {"x embeddings=short input_pos=p mask=m kv_cache_c_0=zeros\n",
+       {},
+       "input embeddings from "},
+      {"x embeddings=none input_pos=p mask=m kv_cache_c_0=zeros\n",
+       {},
+       "/none is not a file"},
+      {"x embeddings input_pos=p mask=m kv_cache_c_0=zeros\n",
+       {},
+       "Malformed manifest line"}};
+  for (size_t i = 0; i < cases.size(); ++i) {
+    WriteAll(dir + "/manifest.txt", cases[i].manifest);
+    RunOptions options = Options("", absl::StrCat("case", i));
+    options.signature = "decode";
+    options.recorded_inputs = dir;
+    options.carry = cases[i].carry;
+    EXPECT_FALSE(signature_check::Run(options)) << i;
+    EXPECT_THAT(ReadAll(options.out_dir + "/index.jsonl"),
+                HasSubstr(cases[i].error))
+        << i;
+  }
+  // A whole line still runs after a line that failed; no manifest, and a
+  // signature the model has not.
+  WriteAll(dir + "/manifest.txt",
+           "x embeddings=e input_pos=p mask=m\n" + whole);
+  RunOptions options = Options("", "after");
+  options.signature = "decode";
+  options.recorded_inputs = dir;
+  EXPECT_FALSE(signature_check::Run(options));
+  const std::string index = ReadAll(options.out_dir + "/index.jsonl");
+  EXPECT_EQ(Lines(index, "\"error\""), 1);
+  EXPECT_EQ(Lines(index, "{\"call\":1,\"signature\":\"decode\",\"tensor\""), 3);
+  options.signature = "prefill";
+  EXPECT_FALSE(signature_check::Run(options));
+  // No signature named, a manifest without a call, no manifest: each is a
+  // line of the index.
+  const std::vector<std::pair<std::string, std::string>> failures = {
+      {"no_name", "Recorded inputs are of a signature"},
+      {"no_call", "manifest.txt has no call"},
+      {"no_manifest", "Cannot open "}};
+  for (const auto& [name, error] : failures) {
+    RunOptions none = Options("", name);
+    none.signature = name == "no_name" ? "" : "decode";
+    none.recorded_inputs = name == "no_manifest" ? root_ + "/nowhere" : dir;
+    WriteAll(dir + "/manifest.txt", name == "no_call" ? "\n \n" : whole);
+    EXPECT_FALSE(signature_check::Run(none)) << name;
+    EXPECT_THAT(ReadAll(none.out_dir + "/index.jsonl"), HasSubstr(error))
+        << name;
+  }
+}
+
+TEST_F(SignatureCheckRunTest, ARecordedCallIsAtItsRecordedPosition) {
+  // The toy model with its state under the name of an indexer's open block:
+  // three slots, of which those below the position after the call modulo 3
+  // are compared.
+  artifact::Builder b;
+  AddSignature(b, "decode", 1, false, "kv_cache_idx_ring_k_0");
+  AddSignature(b, "verify_2", 2, false, "kv_cache_idx_ring_k_0");
+  WriteAll(root_ + "/toy.tflite", b.Pack());
+  const std::string dir = root_ + "/recorded";
+  std::filesystem::create_directories(dir);
+  const auto ints = [](const std::vector<int32_t>& values) {
+    return std::string(reinterpret_cast<const char*>(values.data()),
+                       values.size() * sizeof(int32_t));
+  };
+  WriteAll(dir + "/e", Floats(std::vector<float>(kWidth, 1.0f)));
+  WriteAll(dir + "/e2", Floats(std::vector<float>(2 * kWidth, 1.0f)));
+  WriteAll(dir + "/m", Floats(std::vector<float>(kContext, 0.0f)));
+  WriteAll(dir + "/m2", Floats(std::vector<float>(2 * kContext, 0.0f)));
+  WriteAll(dir + "/s", Floats(std::vector<float>(kTaps * kWidth, 2.0f)));
+  WriteAll(dir + "/p4", ints({4}));
+  WriteAll(dir + "/p45", ints({4, 5}));
+  WriteAll(dir + "/p44", ints({4, 4}));
+  const auto replay = [&](const std::string& name, const std::string& signature,
+                          const std::string& line) {
+    WriteAll(dir + "/manifest.txt", line + "\n");
+    RunOptions options = Options("", name);
+    options.signature = signature;
+    options.recorded_inputs = dir;
+    auto run = signature_check::Run(options);
+    EXPECT_TRUE(run) << name << ": " << run.Error();
+    return options.out_dir;
+  };
+  const std::string state = " kv_cache_idx_ring_k_0=s";
+  // One row at position 4: the state is the one before position 5, two of
+  // its three slots live.
+  const std::string one =
+      replay("one", "decode", "x embeddings=e input_pos=p4 mask=m" + state);
+  EXPECT_THAT(ReadAll(one + "/index.jsonl"),
+              HasSubstr("\"tensor\":\"kv_cache_idx_ring_k_0\",\"kind\":"
+                        "\"state\",\"state\":\"kv_cache_idx_ring_k_0\","
+                        "\"dtype\":\"float32\",\"shape\":[1,3,8],\"pos\":4,"
+                        "\"rows\":1,\"width\":1,\"next_pos\":5,"));
+  const std::string other =
+      replay("other", "decode", "x embeddings=e input_pos=p4 mask=m" + state);
+  const std::string file = other + "/c000.kv_cache_idx_ring_k_0.raw";
+  const std::string bytes = ReadAll(file);
+  ASSERT_EQ(bytes.size(), kTaps * kWidth * sizeof(float));
+  for (const size_t slot : {2, 0}) {
+    std::string changed = bytes;
+    changed[(slot * kWidth + 1) * sizeof(float) - 1] ^= 0x40;
+    WriteAll(file, changed);
+    auto verdict = Compare(one, other, 0.0, "");
+    ASSERT_TRUE(verdict);
+    EXPECT_EQ(verdict->ok, slot == 2) << slot << ": " << verdict->report;
+  }
+  // Two rows at positions 4 and 5; and one row with a padding row, which
+  // repeats the position.
+  EXPECT_THAT(ReadAll(replay("two", "verify_2",
+                             "x embeddings=e2 input_pos=p45 mask=m2" + state) +
+                      "/index.jsonl"),
+              HasSubstr("\"tensor\":\"logits\",\"kind\":\"output\","
+                        "\"state\":\"\",\"dtype\":\"float32\",\"shape\":"
+                        "[1,2,12],\"pos\":4,\"rows\":2,\"width\":2,"
+                        "\"next_pos\":6,"));
+  EXPECT_THAT(ReadAll(replay("padded", "verify_2",
+                             "x embeddings=e2 input_pos=p44 mask=m2" + state) +
+                      "/index.jsonl"),
+              HasSubstr("\"pos\":4,\"rows\":1,\"width\":2,\"next_pos\":5,"));
+}
+
+TEST_F(SignatureCheckRunTest, AManifestsFileIsInItsDirectoryFirst) {
+  WriteModel(false);
+  // A file of the manifest's name where the test runs must not be the one
+  // that is read: this one is too short for the input.
+  const std::string dir = root_ + "/recorded";
+  std::filesystem::create_directories(dir);
+  const std::string name =
+      absl::StrCat("signature_check_test_",
+                   ::testing::UnitTest::GetInstance()->random_seed(), ".raw");
+  WriteAll(dir + "/" + name, Floats(std::vector<float>(kWidth, 1.0f)));
+  WriteAll(dir + "/p", std::string(4, '\0'));
+  WriteAll(dir + "/m", Floats(std::vector<float>(kContext, 0.0f)));
+  WriteAll(dir + "/zeros", Floats(std::vector<float>(kTaps * kWidth, 0.0f)));
+  WriteAll(dir + "/manifest.txt",
+           "x embeddings=" + name + " input_pos=p mask=m kv_cache_c_0=zeros\n");
+  std::error_code error;
+  const std::string here =
+      (std::filesystem::current_path(error) / name).string();
+  WriteAll(here, "abc");
+  RunOptions options = Options("", "run");
+  options.signature = "decode";
+  options.recorded_inputs = dir;
+  auto run = signature_check::Run(options);
+  std::filesystem::remove(here, error);
+  EXPECT_TRUE(run) << run.Error();
 }
 
 TEST_F(SignatureCheckRunTest, TrajectoriesTheModelCannotRunAreErrors) {

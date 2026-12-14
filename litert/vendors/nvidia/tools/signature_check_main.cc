@@ -23,6 +23,9 @@
 //                   --trajectory=decode|verify:W:K|mtp:prime|mtp:steps
 //                   [--steps=N] [--start=P] [--seed=S] [--hidden_from=DIR]
 //                   [--state_binding=inplace|pingpong]
+//   signature_check --model=FILE [--section=MODEL_TYPE] --accelerator=cpu|npu
+//                   [--runtime_libs=DIR] --out_dir=DIR --signature=NAME
+//                   --recorded_inputs=DIR [--carry=PATTERN,...]
 //   signature_check --compare --ref_dir=DIR --test_dir=DIR [--tolerance=T]
 //                   [--json=FILE]
 //   signature_check --consistency --dir=DECODE_DIR --with=DIR [--tolerance=T]
@@ -33,11 +36,33 @@
 // one-row calls leave). Both print a line per comparison and exit with 1 if
 // one fails. Through the plugin, LD_LIBRARY_PATH must reach the TensorRT-RTX
 // and CUDA libraries.
+//
+// RECORDED INPUTS
+// A signature on the inputs of a real run (a prompt through LiteRT-LM's
+// CLI), for which no trajectory stands in:
+//  1. Run the CLI through the plugin with
+//     LITERT_NVIDIA_DISPATCH_DUMP_IO=dir:DUMP_DIR and keep its log: the
+//     dispatch library writes every step's inputs under
+//     DUMP_DIR/FUNCTION/stepN/input_I.raw, and the log has a line
+//     "NVIDIA dispatch io in FUNCTION=input_I_tensor_T" per input.
+//  2. tools/teacher_forced.py replay-manifest --model FILE.tflite
+//     --signature NAME --function FUNCTION [--steps N,...] DUMP_DIR LOG DIR
+//     writes DIR/manifest.txt, a line per step with a file for every input
+//     of the signature (the caches and the mask, which the run sized by its
+//     context, padded to the model's length).
+//  3. signature_check --model=FILE --signature=NAME --recorded_inputs=DIR
+//     --accelerator=cpu --out_dir=A, the same with --accelerator=npu into B,
+//     then --compare --ref_dir=A --test_dir=B. Every step reads the recorded
+//     states: the comparison is of the steps, each on its own.
+// With --carry=PATTERN,... a line may leave out the states the patterns name
+// (kv_cache_*): the call reads what the call before wrote, and the steps
+// chain as they did in the run.
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/flags/parse.h"  // from @com_google_absl
@@ -66,6 +91,14 @@ ABSL_FLAG(int, seed, 1, "Seed of the tokens and the embeddings.");
 ABSL_FLAG(int, vocab, 0, "Token ids are below this (0: the logits' width).");
 ABSL_FLAG(int, eos_token, 0, "The token that limb embeddings are relative to.");
 ABSL_FLAG(double, masked_value, -45824.0, "A float mask's masked value.");
+ABSL_FLAG(std::string, signature, "", "With --recorded_inputs: the signature.");
+ABSL_FLAG(std::string, recorded_inputs, "",
+          "A directory whose manifest.txt has one call per line: a prefix, "
+          "then NAME=FILE for the inputs.");
+ABSL_FLAG(std::vector<std::string>, carry, {},
+          "With --recorded_inputs: patterns (* is any run of characters) of "
+          "the states a line may leave out, to read what the call before "
+          "wrote.");
 ABSL_FLAG(std::string, state_binding, "inplace",
           "Through the plugin, a state's output buffer: its input's "
           "(inplace) or the other of two (pingpong).");
@@ -131,6 +164,9 @@ int main(int argc, char** argv) {
   options.seed = static_cast<uint32_t>(absl::GetFlag(FLAGS_seed));
   options.vocab = absl::GetFlag(FLAGS_vocab);
   options.hidden_from = absl::GetFlag(FLAGS_hidden_from);
+  options.signature = absl::GetFlag(FLAGS_signature);
+  options.recorded_inputs = absl::GetFlag(FLAGS_recorded_inputs);
+  options.carry = absl::GetFlag(FLAGS_carry);
   options.eos_token = absl::GetFlag(FLAGS_eos_token);
   options.masked_value = static_cast<float>(absl::GetFlag(FLAGS_masked_value));
   options.ping_pong = binding == "pingpong";

@@ -71,6 +71,15 @@
 // A run through the plugin fails if no op of the model went to it: LiteRT
 // runs a model whose plugin did not load on the CPU, without a word.
 //
+// Instead of a trajectory, a run can replay recorded calls of one signature
+// (`signature`, `recorded_inputs`): each line of DIR/manifest.txt is a call,
+// a prefix (not used) then NAME=FILE for the inputs, FILE holding the input's
+// packed bytes, as tools/cpu_replay.cc reads it and tools/teacher_forced.py
+// replay-manifest writes it from the dispatch library's recording of a real
+// run. An input that a line does not name is an error, but for a state that
+// a pattern of `carry` names (`*` is any run of characters): it is what the
+// call before left.
+//
 // A run writes OUT_DIR/index.jsonl, one line per tensor of each call, and
 // the tensors' packed bytes (signature_check_index.h). A call that fails, or
 // a model that does not load, is one line with its error; the run goes on
@@ -78,6 +87,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "litert/cc/litert_expected.h"
 
@@ -98,6 +108,11 @@ struct RunOptions {
   int vocab = 0;
   // A `decode` run of the model whose `mtp_hidden` rows a drafter reads.
   std::string hidden_from;
+  // Instead of a trajectory: the calls of DIR/manifest.txt of `signature`,
+  // and the patterns of the states a call may leave to the next.
+  std::string signature;
+  std::string recorded_inputs;
+  std::vector<std::string> carry;
   int eos_token = 0;
   float masked_value = -45824.0f;  // LiteRT-LM's, finite in FP16
   bool ping_pong = false;
