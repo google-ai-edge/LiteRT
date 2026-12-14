@@ -19,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -277,8 +278,118 @@ class CompilerAotTest : public testing::Test {
     graph.Output(*value);
   }
 
-  // The ops a partition of `graph` selects under `policy` (nullptr: unset).
-  size_t SelectedOps(LiteRtSubgraphT& graph, const char* policy) {
+  // Two convolutions whose states windows of their rows also read, as a graph
+  // that gives the state after each of its rows holds them. Returns the two
+  // convolution ops.
+  //   kTogether:   both convolutions and their windows in one island.
+  //   kSplitFirst: a policy-skipped SIGN separates the first convolution from
+  //                its window, while the second sits with its window.
+  //   kCascade:    the first convolution sits between the second convolution
+  //                and the second window, so dropping the first splits the
+  //                second on the next pass.
+  enum class RowStatesLayout { kTogether, kSplitFirst, kCascade };
+  std::pair<LiteRtOp, LiteRtOp> AddRowStates(
+      litert::nvidia::quant_test::Graph& graph, RowStatesLayout layout) {
+    constexpr int kRows = 16;
+    constexpr int kChannels = 384;
+    constexpr int kTaps = 4;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const std::vector<int32_t> rows_dims = {1, kRows, kChannels};
+    const std::vector<int32_t> state_dims = {1, kTaps - 1, kChannels};
+    const auto exps = [&](LiteRtTensorT* value, const std::string& tag) {
+      for (int i = 0; i < 8; ++i) {
+        auto& next = graph.Tensor(
+            ("exp_" + tag + "_" + std::to_string(i)).c_str(), f32, rows_dims);
+        auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+        tflite::BuiltinOptionsUnion exp_options;
+        exp_options.Set(tflite::ExpOptionsT{});
+        litert::internal::SetTflOptions(exp, std::move(exp_options));
+        value = &next;
+      }
+      return value;
+    };
+    const auto add_conv = [&](LiteRtTensorT* rows, LiteRtTensorT& state,
+                              const std::string& tag,
+                              LiteRtTensorT** out_rows) -> LiteRtOp {
+      auto& taps =
+          graph.Zeros(("taps_" + tag).c_str(), f32, {1, kTaps, kChannels},
+                      kTaps * kChannels * sizeof(float));
+      auto& convolved =
+          graph.Tensor(("convolved_" + tag).c_str(), f32, rows_dims);
+      auto& state_out =
+          graph.Tensor(("kv_cache_c_" + tag + "_out").c_str(), f32, state_dims);
+      auto& op =
+          graph.Composite("odml.short_conv_step",
+                          [](flexbuffers::Builder* attributes) {
+                            attributes->Int("conv_L_cache", kTaps);
+                            attributes->Bool("is_gated", false);
+                          },
+                          {rows, &state, &taps}, {&convolved, &state_out});
+      graph.Output(state_out);
+      *out_rows = &convolved;
+      return &op;
+    };
+    const auto add_window = [&](LiteRtTensorT& state, LiteRtTensorT* rows,
+                                const std::string& tag) {
+      auto& window = graph.Tensor(("window_" + tag).c_str(), f32,
+                                  {1, kTaps - 1 + kRows, kChannels});
+      auto& concatenate =
+          graph.Op(kLiteRtOpCodeTflConcatenation, {&state, rows}, {&window});
+      tflite::ConcatenationOptionsT concatenation;
+      concatenation.axis = 1;
+      tflite::BuiltinOptionsUnion options;
+      options.Set(std::move(concatenation));
+      litert::internal::SetTflOptions(concatenate, std::move(options));
+      for (int row = 0; row < 2; ++row) {
+        const std::string suffix = tag + "_" + std::to_string(row);
+        auto& row_state =
+            graph.Tensor(("kv_cache_vstep" + suffix).c_str(), f32, state_dims);
+        graph.Op(kLiteRtOpCodeTflSlice,
+                 {&window,
+                  &graph.Constant(("begin_" + suffix).c_str(), {0, row + 1, 0}),
+                  &graph.Constant(("size_" + suffix).c_str(), state_dims)},
+                 {&row_state});
+        graph.Output(row_state);
+      }
+    };
+    const auto add_sign = [&]() {
+      const auto i32 = kLiteRtElementTypeInt32;
+      auto& positions = graph.Input("positions", i32, {1, kRows});
+      auto& signs = graph.Tensor("signs", i32, {1, kRows});
+      graph.Op(kLiteRtOpCodeTflSign, {&positions}, {&signs});
+      graph.Output(signs);
+    };
+
+    LiteRtTensorT* rows = exps(&graph.Input("x", f32, rows_dims), "in");
+    auto& state0 = graph.Input("kv_cache_c_0", f32, state_dims);
+    auto& state1 = graph.Input("kv_cache_c_1", f32, state_dims);
+    LiteRtTensorT* y0 = nullptr;
+    LiteRtTensorT* y1 = nullptr;
+    if (layout == RowStatesLayout::kCascade) {
+      LiteRtOp conv1 = add_conv(rows, state1, "1", &y1);
+      LiteRtOp conv0 = add_conv(rows, state0, "0", &y0);
+      add_window(state1, rows, "1");
+      graph.Output(*exps(y1, "mid"));
+      add_sign();
+      add_window(state0, rows, "0");
+      graph.Output(*exps(y0, "out"));
+      return {conv0, conv1};
+    }
+    LiteRtOp conv0 = add_conv(rows, state0, "0", &y0);
+    if (layout == RowStatesLayout::kSplitFirst) {
+      add_sign();
+    }
+    add_window(state0, rows, "0");
+    LiteRtOp conv1 = add_conv(y0, state1, "1", &y1);
+    add_window(state1, y0, "1");
+    graph.Output(*exps(y1, "out"));
+    return {conv0, conv1};
+  }
+
+  // The set of ops a partition of `graph` selects under `policy` (nullptr:
+  // unset).
+  std::unordered_set<LiteRtOp> SelectedOpSet(LiteRtSubgraphT& graph,
+                                             const char* policy) {
     if (policy == nullptr) {
       unsetenv("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY");
     } else {
@@ -289,7 +400,16 @@ class CompilerAotTest : public testing::Test {
                                               &graph, &selected),
               kLiteRtStatusOk);
     unsetenv("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY");
-    return selected.Values().size();
+    std::unordered_set<LiteRtOp> ops;
+    for (const auto& entry : selected.Values()) {
+      ops.insert(entry.first);
+    }
+    return ops;
+  }
+
+  // The ops a partition of `graph` selects under `policy` (nullptr: unset).
+  size_t SelectedOps(LiteRtSubgraphT& graph, const char* policy) {
+    return SelectedOpSet(graph, policy).size();
   }
 
   size_t CountFilesWithPrefix(const std::string& prefix) const {
@@ -457,6 +577,348 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
     AddPositionPreamble(graph, composite);
     EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8)
         << (composite != nullptr ? composite : "no composite");
+  }
+}
+
+// A step graph without QSA composites (INT32 input_pos + float embeddings)
+// takes the position-cone SIGN, SELECT and GATHER ops into the engine, while
+// graphs lacking embeddings (or carrying only per_layer_embeddings) keep them
+// on the CPU.
+TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfStepGraphs) {
+  using litert::nvidia::quant_test::Graph;
+  const auto build = [](Graph& graph, const char* emb_name) {
+    constexpr int kSteps = 4096;
+    constexpr int kRows = 64;
+    constexpr int kWidth = 8;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    if (emb_name != nullptr) {
+      graph.Input(emb_name, f32, {1, 1, kWidth});
+    }
+    auto& positions = graph.Input("mtp_step_input_pos", i32, {1, kSteps});
+    auto& signs = graph.Tensor("signs", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSign, {&positions}, {&signs});
+    auto& not_positive =
+        graph.Tensor("not_positive", kLiteRtElementTypeBool, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflNotEqual, {&signs, &graph.Constant("one", {1})},
+             {&not_positive});
+    auto& sub = graph.Tensor("sub", i32, {1, kSteps});
+    auto& sub_op = graph.Op(kLiteRtOpCodeTflSub,
+                            {&positions, &graph.Constant("sub1", {1})}, {&sub});
+    tflite::BuiltinOptionsUnion sub_options;
+    sub_options.Set(tflite::SubOptionsT{});
+    litert::internal::SetTflOptions(sub_op, std::move(sub_options));
+    auto& picked = graph.Tensor("picked", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSelect, {&not_positive, &sub, &positions},
+             {&picked});
+    auto& indices = graph.Tensor("indices", i32, {kSteps});
+    graph.Op(kLiteRtOpCodeTflReshape, {&picked}, {&indices});
+    auto& table = graph.Zeros("table", f32, {kRows, kWidth},
+                              kRows * kWidth * sizeof(float));
+    auto* value = &graph.Tensor("rows", f32, {kSteps, kWidth});
+    auto& gather =
+        graph.Op(kLiteRtOpCodeTflGather, {&table, &indices}, {value});
+    tflite::GatherOptionsT gather_options;
+    gather_options.axis = 0;
+    gather_options.batch_dims = 0;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(gather_options));
+    litert::internal::SetTflOptions(gather, std::move(options));
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {kSteps, kWidth});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_options;
+      exp_options.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_options));
+      value = &next;
+    }
+    graph.Output(*value);
+  };
+  {
+    Graph graph;
+    build(graph, "mtp_step_embeddings");
+    // SIGN, NOT_EQUAL, SUB, SELECT, RESHAPE, GATHER and the eight EXPs.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 14);
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 0);
+    ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE", "0", 1),
+              0);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+    ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE"), 0);
+  }
+  for (const char* emb_name :
+       {static_cast<const char*>(nullptr), "decode_per_layer_embeddings"}) {
+    Graph graph;
+    build(graph, emb_name);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8)
+        << (emb_name != nullptr ? emb_name : "none");
+  }
+}
+
+// ARG_MAX is admitted under the default policy only in its vocabulary-head
+// role (last axis over 1..8 rows of a FULLY_CONNECTED head's logits reaching
+// only graph outputs); non-head ARG_MAX and named policies leave it on CPU.
+TEST_F(CompilerAotTest, DefaultPolicyAdmitsArgMaxOnlyOnVocabularyHeads) {
+  using litert::nvidia::quant_test::Graph;
+  constexpr int kRows = 4;
+  constexpr int kDim = 64;
+  constexpr int kVocab = 512;
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto i32 = kLiteRtElementTypeInt32;
+  const auto i4 = kLiteRtElementTypeInt4;
+  auto attach_argmax_opts = [](LiteRtOpT& op) {
+    tflite::ArgMaxOptionsT opts;
+    opts.output_type = tflite::TensorType_INT32;
+    tflite::BuiltinOptionsUnion u;
+    u.Set(std::move(opts));
+    litert::internal::SetTflOptions(op, std::move(u));
+  };
+  {
+    // 8 EXPs + INT4 per-channel FULLY_CONNECTED head + ARG_MAX = 10 ops.
+    Graph graph;
+    auto* value = &graph.Input("hidden", f32, {1, kRows, kDim});
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {1, kRows, kDim});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_u;
+      exp_u.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_u));
+      value = &next;
+    }
+    auto& weights = graph.Zeros("lm_head_w", i4, {kVocab, kDim},
+                                static_cast<size_t>(kVocab) * kDim / 2);
+    std::vector<float> scales(kVocab, 0.25f);
+    std::vector<int64_t> zps(kVocab, 0);
+    weights.SetQarams(
+        MakePerChannelQuantization(scales, zps, /*quantized_dim=*/0, weights));
+    auto& logits = graph.Tensor("logits", f32, {1, kRows, kVocab});
+    auto& fc =
+        graph.Op(kLiteRtOpCodeTflFullyConnected, {value, &weights}, {&logits});
+    tflite::FullyConnectedOptionsT fc_opts;
+    fc_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    fc_opts.weights_format =
+        tflite::FullyConnectedOptionsWeightsFormat_DEFAULT;
+    fc_opts.keep_num_dims = true;
+    fc_opts.asymmetric_quantize_inputs = false;
+    tflite::BuiltinOptionsUnion fc_u;
+    fc_u.Set(std::move(fc_opts));
+    litert::internal::SetTflOptions(fc, std::move(fc_u));
+    auto& draft_ids = graph.Tensor("draft_ids", i32, {1, kRows});
+    auto& argmax = graph.Op(kLiteRtOpCodeTflArgMax,
+                            {&logits, &graph.Constant("axis", {-1})},
+                            {&draft_ids});
+    attach_argmax_opts(argmax);
+    graph.Output(draft_ids);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 10);
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 9);
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 1);
+    ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_DISABLE_OPS", "arg_max", 1), 0);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 9);
+    ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_DISABLE_OPS"), 0);
+  }
+  {
+    // 8 EXPs (large enough to form an island) + ARG_MAX without FC head:
+    // default policy leaves ARG_MAX on CPU; policy=all takes it.
+    Graph graph;
+    constexpr int kWidth = 4096;
+    auto* value = &graph.Input("scores", f32, {1, kRows, kWidth});
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {1, kRows, kWidth});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_u;
+      exp_u.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_u));
+      value = &next;
+    }
+    auto& indices = graph.Tensor("indices", i32, {1, kRows});
+    auto& argmax = graph.Op(kLiteRtOpCodeTflArgMax,
+                            {value, &graph.Constant("axis", {-1})}, {&indices});
+    attach_argmax_opts(argmax);
+    graph.Output(indices);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "all"), 9);
+  }
+}
+
+// A QSA indexer ring shared with per-row SELECT_V2 step states is selected
+// when all direct readers land in one island, and the indexer composite leaves
+// the selection if a direct reader is disabled or separated by an unselected
+// op (KeepSharedStatesTogether).
+TEST_F(CompilerAotTest, DefaultPolicyKeepsSharedQsaRingAndStepsTogether) {
+  using litert::nvidia::quant_test::Graph;
+  constexpr int kHeads = 4;
+  constexpr int kDim = 64;
+  constexpr int kRotary = 32;
+  constexpr int kBlocks = 256;
+  constexpr int kTopk = 8;
+  constexpr int kMaskLen = 1024;
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto f16 = kLiteRtElementTypeFloat16;
+  const auto i32 = kLiteRtElementTypeInt32;
+  const auto i1 = kLiteRtElementTypeBool;
+
+  auto build = [&](Graph& graph, int rows, bool barrier) {
+    auto& q_idx = graph.Input("q_idx", f16, {1, rows, kHeads, kDim});
+    auto& k_new = graph.Input("k_idx_new", f16, {1, rows, kDim});
+    auto& ring = graph.Input("kv_cache_idx_ring_k_0", f16, {1, 4, kDim});
+    auto& pool = graph.Input("kv_cache_idx_block_k_0", f16, {1, kBlocks, kDim});
+    auto& start_pos = graph.Input("start_pos", i32, {1});
+    auto& mask = graph.Input("mask", i1, {1, 1, rows, kMaskLen});
+    auto& exp_in = graph.Input("exp_in", f32, {1, rows, 2048});
+    auto& norm = graph.Zeros("k_norm", f32, {kDim}, kDim * sizeof(float));
+    auto& cos = graph.Zeros("b_cos", f32, {1, kBlocks, kRotary},
+                            static_cast<size_t>(kBlocks) * kRotary * 4);
+    auto& sin = graph.Zeros("b_sin", f32, {1, kBlocks, kRotary},
+                            static_cast<size_t>(kBlocks) * kRotary * 4);
+    auto& four = graph.Constant("four", {4});
+    auto& slots = graph.Constant("slots", {0, 1, 2, 3});
+
+    LiteRtTensorT* cur = &ring;
+    for (int t = 0; t + 1 < rows; ++t) {
+      const std::string tag = std::to_string(t);
+      LiteRtTensorT* pos_t = &start_pos;
+      if (t > 0) {
+        auto& added = graph.Tensor(("pos_" + tag).c_str(), i32, {1});
+        auto& add_op = graph.Op(
+            kLiteRtOpCodeTflAdd,
+            {&start_pos, &graph.Constant(("inc_" + tag).c_str(), {t})},
+            {&added});
+        tflite::AddOptionsT add_opts;
+        add_opts.fused_activation_function =
+            tflite::ActivationFunctionType_NONE;
+        tflite::BuiltinOptionsUnion u;
+        u.Set(std::move(add_opts));
+        litert::internal::SetTflOptions(add_op, std::move(u));
+        pos_t = &added;
+      }
+      auto& mod_t = graph.Tensor(("mod_" + tag).c_str(), i32, {1});
+      graph.Op(kLiteRtOpCodeTflFloorMod, {pos_t, &four}, {&mod_t});
+      auto& eq_t = graph.Tensor(("eq_" + tag).c_str(), i1, {4});
+      graph.Op(kLiteRtOpCodeTflEqual, {&mod_t, &slots}, {&eq_t});
+      auto& m_t = graph.Reshape(eq_t, ("mask_" + tag).c_str(), i1, {1, 4, 1},
+                                0.0f);
+      auto& k_row = graph.Tensor(("k_row_" + tag).c_str(), f16, {1, 1, kDim});
+      graph.Op(kLiteRtOpCodeTflSlice,
+               {&k_new, &graph.Constant(("beg_" + tag).c_str(), {0, t, 0}),
+                &graph.Constant(("sz_" + tag).c_str(), {1, 1, kDim})},
+               {&k_row});
+      auto& vstep = graph.Tensor(
+          ("kv_cache_vstep" + tag + "_idx_ring_k_0").c_str(), f16, {1, 4, kDim});
+      graph.Op(kLiteRtOpCodeTflSelectV2, {&m_t, &k_row, cur}, {&vstep});
+      graph.Output(vstep);
+      cur = &vstep;
+    }
+
+    if (barrier) {
+      auto& b_in = graph.Input("barrier_in", i1, {1});
+      auto& b_out = graph.Tensor("barrier_out", i1, {1});
+      graph.Op(kLiteRtOpCodeTflLogicalOr, {&b_in, &b_in}, {&b_out});
+      graph.Output(b_out);
+    }
+
+    auto& topk = graph.Tensor("topk", i32, {1, rows, kTopk});
+    auto& ring_out = graph.Tensor("ring_out", f16, {1, 4, kDim});
+    auto& pool_out = graph.Tensor("pool_out", f16, {1, kBlocks, kDim});
+    graph.Composite(
+        "odml.qsa_indexer_update",
+        [](flexbuffers::Builder* attributes) {
+          attributes->Int("compress_ratio", 4);
+          attributes->Int("block_topk", kTopk);
+          attributes->Float("rms_norm_eps", 1e-6f);
+          attributes->Float("scale", 0.125f);
+        },
+        {&q_idx, &k_new, &ring, &pool, &norm, &cos, &sin, &start_pos, &mask},
+        {&topk, &ring_out, &pool_out});
+    graph.Output(topk);
+    graph.Output(ring_out);
+    graph.Output(pool_out);
+
+    LiteRtTensorT* value = &exp_in;
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {1, rows, 2048});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_u;
+      exp_u.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_u));
+      value = &next;
+    }
+    graph.Output(*value);
+  };
+
+  {
+    Graph graph;
+    build(graph, /*rows=*/3, /*barrier=*/false);
+    // 5 (step 0) + 6 (step 1) + 1 (indexer) + 8 (EXPs) = 20 ops in one island.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 20);
+    // Disabling select_v2 splits the ring readers: KeepSharedStatesTogether
+    // drops odml.qsa_indexer_update, leaving only the 8 EXPs.
+    ScopedTestEnv disable_select("LITERT_NVIDIA_TENSORRT_DISABLE_OPS",
+                                 "select_v2");
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+  }
+  {
+    // With rows=2, disabling slice places SLICE outside the island while
+    // SELECT_V2 and odml.qsa_indexer_update stay together in one island:
+    // IsQsaRingKeyRow does not walk producers, so the 10-op island stays valid.
+    Graph graph;
+    build(graph, /*rows=*/2, /*barrier=*/false);
+    // 5 (step 0) + 1 (indexer) + 8 (EXPs) = 14 ops in one island.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 14);
+    ScopedTestEnv disable_slice("LITERT_NVIDIA_TENSORRT_DISABLE_OPS", "slice");
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 10);
+  }
+  {
+    // Unselected LOGICAL_OR between the step chain and the indexer puts them
+    // in different islands: KeepSharedStatesTogether drops the indexer.
+    Graph graph;
+    build(graph, /*rows=*/3, /*barrier=*/true);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+  }
+}
+
+// The readers of a linear-attention state with several readers go to one
+// engine, or its composite stays on the CPU: an engine with a part of them
+// would update the state in place under the others.
+TEST_F(CompilerAotTest, DefaultPolicyKeepsTheReadersOfASharedStateTogether) {
+  using litert::nvidia::quant_test::Graph;
+  {
+    // One island: both convolutions and their windows are taken.
+    Graph graph;
+    const auto [conv0, conv1] = AddRowStates(graph, RowStatesLayout::kTogether);
+    const auto selected = SelectedOpSet(graph.Get(), /*policy=*/nullptr);
+    EXPECT_EQ(selected.size(), 24);
+    EXPECT_EQ(selected.count(conv0), 1);
+    EXPECT_EQ(selected.count(conv1), 1);
+  }
+  {
+    // The SIGN separates conv0 from its window: conv0 leaves, conv1 stays.
+    Graph graph;
+    const auto [conv0, conv1] =
+        AddRowStates(graph, RowStatesLayout::kSplitFirst);
+    const auto selected = SelectedOpSet(graph.Get(), /*policy=*/nullptr);
+    EXPECT_EQ(selected.size(), 23);
+    EXPECT_EQ(selected.count(conv0), 0);
+    EXPECT_EQ(selected.count(conv1), 1);
+  }
+  {
+    // Dropping conv0 splits conv1 from its window on the next pass: both leave.
+    Graph graph;
+    const auto [conv0, conv1] = AddRowStates(graph, RowStatesLayout::kCascade);
+    const auto selected = SelectedOpSet(graph.Get(), /*policy=*/nullptr);
+    EXPECT_EQ(selected.size(), 30);
+    EXPECT_EQ(selected.count(conv0), 0);
+    EXPECT_EQ(selected.count(conv1), 0);
+  }
+  {
+    // Disabling slice leaves conv0 and its window together without the
+    // window's SLICEs: KeepSharedStatesTogether drops conv0 (and conv1).
+    Graph graph;
+    const auto [conv0, conv1] = AddRowStates(graph, RowStatesLayout::kTogether);
+    ScopedTestEnv disable_slice("LITERT_NVIDIA_TENSORRT_DISABLE_OPS", "slice");
+    const auto selected = SelectedOpSet(graph.Get(), /*policy=*/nullptr);
+    EXPECT_EQ(selected.size(), 16);
+    EXPECT_EQ(selected.count(conv0), 0);
+    EXPECT_EQ(selected.count(conv1), 0);
   }
 }
 

@@ -35,6 +35,7 @@
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_limits.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
@@ -118,6 +119,50 @@ enum class WeightKind {
   kInt8Blockwise,
 };
 
+enum class MatrixPattern {
+  kOrthogonal,
+  kRandom,
+  kUnitNormNonOrthogonal,
+  kOrthogonalWithDuplicateRow,
+};
+
+std::vector<float> MakeFactorValues(int32_t n, MatrixPattern pattern,
+                                    uint32_t seed) {
+  if (pattern == MatrixPattern::kOrthogonal) {
+    return MakeOrthogonal(n, seed);
+  }
+  const size_t sn = static_cast<size_t>(n);
+  if (pattern == MatrixPattern::kOrthogonalWithDuplicateRow) {
+    std::vector<float> mat = MakeOrthogonal(n, seed);
+    if (n >= 2) {
+      // Overwrite row 1 (outside the 8 evenly spaced sampled rows for n >= 16)
+      // with row 0 so ||q_0|| = 1 and all 8 sampled rows stay pairwise
+      // orthogonal, while |q_0 . q_1| == 1 violates orthogonality.
+      std::copy(mat.begin(), mat.begin() + sn, mat.begin() + sn);
+    }
+    return mat;
+  }
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+  std::vector<float> mat(sn * sn);
+  for (float& v : mat) v = dist(rng);
+  if (pattern == MatrixPattern::kUnitNormNonOrthogonal) {
+    for (size_t r = 0; r < sn; ++r) {
+      double norm_sq = 0.0;
+      for (size_t c = 0; c < sn; ++c) {
+        mat[r * sn + c] += 0.2f;
+        const double v = mat[r * sn + c];
+        norm_sq += v * v;
+      }
+      const double inv = 1.0 / std::sqrt(norm_sq);
+      for (size_t c = 0; c < sn; ++c) {
+        mat[r * sn + c] = static_cast<float>(mat[r * sn + c] * inv);
+      }
+    }
+  }
+  return mat;
+}
+
 struct ChainFixture {
   LiteRtModelT model;
   LiteRtSubgraphT* sg = nullptr;
@@ -131,6 +176,8 @@ struct ChainFixture {
   LiteRtElementType act_type = kLiteRtElementTypeFloat32;
   WeightKind w1_kind = WeightKind::kInt8PerAxisDim0;
   WeightKind w2_kind = WeightKind::kInt8PerAxisDim0;
+  MatrixPattern w1_pattern = MatrixPattern::kOrthogonal;
+  MatrixPattern w2_pattern = MatrixPattern::kOrthogonal;
   int64_t zp_offset = 0;
   bool bad_scale = false;
   bool non_const_weight = false;
@@ -170,10 +217,13 @@ struct ChainFixture {
   }
 
   LiteRtTensorT& MakeFactorWeight(const std::string& name, int32_t n,
-                                  WeightKind kind, uint32_t seed,
+                                  WeightKind kind, MatrixPattern pattern,
+                                  uint32_t seed,
                                   std::vector<float>* decoded_out) {
-    const std::vector<float> raw = MakeOrthogonal(n, seed);
-    ExpectNonSymmetric(raw, n);
+    const std::vector<float> raw = MakeFactorValues(n, pattern, seed);
+    if (pattern == MatrixPattern::kOrthogonal) {
+      ExpectNonSymmetric(raw, n);
+    }
     const size_t count = static_cast<size_t>(n) * n;
 
     if (non_const_weight) {
@@ -388,8 +438,8 @@ struct ChainFixture {
 
     auto& r1 = AddReshape(x, r1_dims, "r1", non_const_shape);
     first_reshape = &r1;
-    auto& w1 = MakeFactorWeight("w1", identity_reshape ? dim : d, w1_kind, 101,
-                                &q2_expected);
+    auto& w1 = MakeFactorWeight("w1", identity_reshape ? dim : d, w1_kind,
+                                w1_pattern, 101, &q2_expected);
     auto& fc1 = AddFc(*r1.Outputs()[0], w1, r1_dims, "fc1", fc1_bias, fc1_relu,
                       fc1_asymmetric, fc1_keep_num_dims);
     internal_fc1_out = fc1.Outputs()[0];
@@ -411,7 +461,8 @@ struct ChainFixture {
           bad_perm1 ? std::vector<int32_t>{1, m, rows, d}
                     : std::vector<int32_t>{1, rows, d, m};
       auto& tr1 = AddTranspose(*fc1.Outputs()[0], perm1, tr1_dims, "tr1");
-      auto& w2 = MakeFactorWeight("w2", m, w2_kind, 202, &q1_expected);
+      auto& w2 =
+          MakeFactorWeight("w2", m, w2_kind, w2_pattern, 202, &q1_expected);
       auto& fc2 = AddFc(*tr1.Outputs()[0], w2, tr1_dims, "fc2", false, false,
                         false, true);
       const std::vector<int32_t> perm2 = bad_perm2
@@ -665,6 +716,135 @@ TEST(MoeInputRotationTest, RejectsInvalidChainsAndNonSquarePublicFormFcs) {
   expect_rejected("act_int32", [](ChainFixture& f) {
     f.act_type = kLiteRtElementTypeInt32;
   });
+}
+
+TEST(MoeInputRotationTest, RejectsLargeNonOrthogonalFactorsAbovePrologueLimit) {
+  // Random INT8 per-channel 2048x2048 projection with m=4 (1-stage): above the
+  // fused prologue limit and not orthogonal, so it must lower as ordinary FC.
+  {
+    ChainFixture f;
+    f.two_stage = false;
+    f.one_stage_rank2 = false;
+    f.rows = 1;
+    f.d = 2048;
+    f.m = 4;
+    f.w1_kind = WeightKind::kInt8PerAxisDim0;
+    f.w1_pattern = MatrixPattern::kRandom;
+    std::unordered_set<LiteRtTensor> outs;
+    EXPECT_FALSE(
+        MatchKroneckerRotationChain(f.Build(&outs), &outs).has_value());
+  }
+
+  constexpr int32_t kLargeFactor =
+      kLiteRtNvidiaRotatedLinearPrologueMaxFactor + 64;
+
+  // Unit-norm rows that are not mutually orthogonal must be rejected.
+  {
+    ChainFixture f;
+    f.two_stage = false;
+    f.one_stage_rank2 = true;
+    f.fc1_keep_num_dims = false;
+    f.rows = 1;
+    f.d = kLargeFactor;
+    f.m = 2;
+    f.w1_kind = WeightKind::kFloat32;
+    f.w1_pattern = MatrixPattern::kUnitNormNonOrthogonal;
+    std::unordered_set<LiteRtTensor> outs;
+    EXPECT_FALSE(
+        MatchKroneckerRotationChain(f.Build(&outs), &outs).has_value());
+  }
+
+  // Orthogonal sampled rows with one non-orthogonal non-sampled row must fail.
+  {
+    ChainFixture f;
+    f.two_stage = false;
+    f.one_stage_rank2 = true;
+    f.fc1_keep_num_dims = false;
+    f.rows = 1;
+    f.d = kLargeFactor;
+    f.m = 2;
+    f.w1_kind = WeightKind::kFloat32;
+    f.w1_pattern = MatrixPattern::kOrthogonalWithDuplicateRow;
+    std::unordered_set<LiteRtTensor> outs;
+    EXPECT_FALSE(
+        MatchKroneckerRotationChain(f.Build(&outs), &outs).has_value());
+  }
+
+  // Two-stage chain with d <= limit and non-orthogonal m > limit must fail.
+  {
+    ChainFixture f;
+    f.two_stage = true;
+    f.rows = 1;
+    f.d = 16;
+    f.m = kLargeFactor;
+    f.w1_kind = WeightKind::kInt8PerAxisDim0;
+    f.w2_kind = WeightKind::kInt8PerAxisDim0;
+    f.w2_pattern = MatrixPattern::kRandom;
+    std::unordered_set<LiteRtTensor> outs;
+    EXPECT_FALSE(
+        MatchKroneckerRotationChain(f.Build(&outs), &outs).has_value());
+  }
+}
+
+TEST(MoeInputRotationTest,
+     AcceptsLargeOrthogonalFactorsAndAllFactorsAtPrologueLimit) {
+  constexpr int32_t kLargeFactor =
+      kLiteRtNvidiaRotatedLinearPrologueMaxFactor + 64;
+
+  // Factors above the prologue limit still match when orthogonal (FP32 & INT8).
+  for (WeightKind kind : {WeightKind::kFloat32, WeightKind::kInt8PerAxisDim0}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    {
+      ChainFixture f;
+      f.two_stage = false;
+      f.one_stage_rank2 = true;
+      f.fc1_keep_num_dims = false;
+      f.rows = 1;
+      f.d = kLargeFactor;
+      f.m = 2;
+      f.w1_kind = kind;
+      f.w1_pattern = MatrixPattern::kOrthogonal;
+      std::unordered_set<LiteRtTensor> outs;
+      const auto chain = MatchKroneckerRotationChain(f.Build(&outs), &outs);
+      ASSERT_TRUE(chain.has_value());
+      EXPECT_FALSE(chain->two_stage);
+      EXPECT_EQ(chain->d, kLargeFactor);
+      EXPECT_EQ(chain->m, 2);
+    }
+    {
+      ChainFixture f;
+      f.two_stage = true;
+      f.rows = 1;
+      f.d = 16;
+      f.m = kLargeFactor;
+      f.w1_kind = kind;
+      f.w2_kind = kind;
+      f.w2_pattern = MatrixPattern::kOrthogonal;
+      std::unordered_set<LiteRtTensor> outs;
+      const auto chain = MatchKroneckerRotationChain(f.Build(&outs), &outs);
+      ASSERT_TRUE(chain.has_value());
+      EXPECT_TRUE(chain->two_stage);
+      EXPECT_EQ(chain->d, 16);
+      EXPECT_EQ(chain->m, kLargeFactor);
+    }
+  }
+
+  // At or below the fused prologue limit, matching is unchanged from base.
+  {
+    ChainFixture f;
+    f.two_stage = false;
+    f.one_stage_rank2 = true;
+    f.fc1_keep_num_dims = false;
+    f.rows = 1;
+    f.d = kLiteRtNvidiaRotatedLinearPrologueMaxFactor;
+    f.m = 2;
+    f.w1_kind = WeightKind::kInt8PerAxisDim0;
+    f.w1_pattern = MatrixPattern::kRandom;
+    std::unordered_set<LiteRtTensor> outs;
+    const auto chain = MatchKroneckerRotationChain(f.Build(&outs), &outs);
+    ASSERT_TRUE(chain.has_value());
+    EXPECT_EQ(chain->d, kLiteRtNvidiaRotatedLinearPrologueMaxFactor);
+  }
 }
 
 }  // namespace
