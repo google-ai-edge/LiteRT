@@ -53,7 +53,8 @@ int32_t GemmaEmbeddingTable::ClampTokenId(int32_t token_id) const {
 
 absl::Status GemmaEmbeddingTable::Lookup(absl::Span<const int32_t> token_ids,
                                          absl::Span<float> output) const {
-  if (output.size() < token_ids.size() * static_cast<size_t>(emb_dim_)) {
+  if (emb_dim_ <= 0 ||
+      token_ids.size() > output.size() / static_cast<size_t>(emb_dim_)) {
     return absl::InvalidArgumentError(
         "Output buffer is smaller than requested lookup size");
   }
@@ -146,7 +147,11 @@ class Fp32GemmaEmbeddingTable : public GemmaEmbeddingTable {
   absl::StatusOr<LockedBufferSpan<const float>> Lookup(
       int32_t token_id) const override {
     token_id = ClampTokenId(token_id);
-    return locked_span_.SubSpan(token_id * emb_dim_, emb_dim_);
+    // The offset doesn't fit in an `int` for large tables, e.g. from token
+    // 199729 in the E4B per-layer embedding table (10752 columns).
+    return locked_span_.SubSpan(
+        static_cast<size_t>(token_id) * static_cast<size_t>(emb_dim_),
+        emb_dim_);
   }
 
  protected:

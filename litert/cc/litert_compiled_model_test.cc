@@ -112,18 +112,25 @@ constexpr bool kSupportsErrorReporterApi = true;
 #endif
 
 // copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+// // White-box tests that rely on accessing tflite::Interpreter
+// // don't work with LiteRT in Play services, in general, since there may be
+// // a version mismatch between the version of tflite::Interpreter
+// // in the runtime and the version in the client.
+// // Hence we disable such tests when testing LiteRT in Play services.
 // tflite::Subgraph::SubgraphAllocInfo GetPrimarySubgraphAllocInfo(
 //     tflite::Interpreter& interpreter) {
 //   tflite::Subgraph::SubgraphAllocInfo alloc_info{};
 //   interpreter.primary_subgraph().GetMemoryAllocInfo(&alloc_info);
 //   return alloc_info;
 // }
+// #endif
 // copybara:uncomment_end
 
 // A test fixture that creates a default LiteRT Environment.  This is the
 // parameterization point for alternate (e.g. Play-services) environments.
 //
-// [Formatting disabled because clang-format mishandles the copybara comments.]
+// [Formatting disabled because clang-format mishandles copybara comments.]
 // clang-format off
 class CompiledModelWithDefaultEnvironmentTest : public ::testing::Test {
  protected:
@@ -243,6 +250,10 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
       auto compiled,
       CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
+#if !TEST_LITERT_IN_PLAY_SERVICES
+  // We disable white-box tests that rely on accessing tflite::Interpreter
+  // when testing LiteRT in Play services -- see the comments on
+  // GetPrimarySubgraphAllocInfo (above).
   LITERT_ASSERT_OK_AND_ASSIGN(auto interp, GetInterpreter(compiled.Get()));
   LiteRtTensorBufferType host_type = kLiteRtTensorBufferTypeHostMemory;
   LiteRtTensorBufferRequirements raw_requirements = nullptr;
@@ -254,6 +265,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
                 interp->input_tensor(0),
                 LiteRtTensorBufferRequirementsPtr(raw_requirements)),
             kLiteRtStatusOk);
+#endif
   LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, compiled.CreateInputBuffers());
   LITERT_ASSERT_OK_AND_ASSIGN(auto outputs, compiled.CreateOutputBuffers());
   LITERT_ASSERT_OK(
@@ -261,8 +273,10 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   LITERT_ASSERT_OK(
       inputs[1].Write<float>(absl::MakeConstSpan(kTestInput1Tensor)));
   LITERT_ASSERT_OK(compiled.Run(inputs, outputs));
+#if !TEST_LITERT_IN_PLAY_SERVICES
   EXPECT_NE(interp->input_tensor(0)->data.raw, nullptr);
   EXPECT_NE(interp->input_tensor(0)->allocation_type, kTfLiteNonCpu);
+#endif
   LITERT_ASSERT_OK_AND_ASSIGN(auto locked,
                               TensorBufferScopedLock::Create<const float>(
                                   outputs[0], TensorBuffer::LockMode::kRead));
@@ -480,40 +494,63 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kTestOutputTensor));
 }
 
+// [Formatting disabled because clang format mishandles copybara comments.]
+// clang-format off
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CreateOutputBuffersDoesNotAllocateKnownOutputLayouts) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
+                            HwAccelerators::kCpu));
 // copybara:uncomment_begin(google internal)
-// TEST_F(CompiledModelWithDefaultEnvironmentTest,
-//        CreateOutputBuffersDoesNotAllocateKnownOutputLayouts) {
-//   LITERT_ASSERT_OK_AND_ASSIGN(
-//       CompiledModel compiled_model,
-//       CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
-//                             HwAccelerators::kCpu));
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+//   // We disable white-box tests that rely on accessing tflite::Interpreter
+//   // when testing LiteRT in Play services -- see the comments on
+//   // GetPrimarySubgraphAllocInfo (above).
 //   LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
 //                               GetInterpreter(compiled_model.Get()));
 // 
 //   const auto before = GetPrimarySubgraphAllocInfo(*interpreter);
-//   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
-//                               compiled_model.CreateOutputBuffers());
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+// copybara:uncomment_end
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
 //   const auto after = GetPrimarySubgraphAllocInfo(*interpreter);
 // 
 //   EXPECT_EQ(after.arena_size, before.arena_size);
 //   EXPECT_EQ(after.arena_persist_size, before.arena_persist_size);
 //   EXPECT_EQ(after.dynamic_size, before.dynamic_size);
 //   EXPECT_EQ(after.resource_size, before.resource_size);
-// }
-// 
-// TEST_F(CompiledModelWithDefaultEnvironmentTest,
-//        CreateOutputBuffersDoesNotAllocateUnknownOutputLayouts) {
-//   LITERT_ASSERT_OK_AND_ASSIGN(
-//       CompiledModel compiled_model,
-//       CompiledModel::Create(*env_,
-//                             testing::GetTestFilePath(kDynamicModelFileName),
-//                             HwAccelerators::kCpu));
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+// copybara:uncomment_end
+  EXPECT_EQ(output_buffers.size(), 1);
+}
+// clang-format on
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CreateOutputBuffersDoesNotAllocateUnknownOutputLayouts) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_,
+                            testing::GetTestFilePath(kDynamicModelFileName),
+                            HwAccelerators::kCpu));
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+//   // We disable white-box tests that rely on accessing tflite::Interpreter
+//   // when testing LiteRT in Play services -- see the comments on
+//   // GetPrimarySubgraphAllocInfo (above).
 //   LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
 //                               GetInterpreter(compiled_model.Get()));
 // 
 //   const auto before = GetPrimarySubgraphAllocInfo(*interpreter);
-//   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
-//                               compiled_model.CreateOutputBuffers());
+// #endif
+  // copybara:uncomment_end
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
 //   const auto after = GetPrimarySubgraphAllocInfo(*interpreter);
 // 
 //   // Output tensors are marked kTfLiteNonCpu during CompiledModel
@@ -524,8 +561,9 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 //   EXPECT_EQ(after.arena_persist_size, before.arena_persist_size);
 //   EXPECT_EQ(after.dynamic_size, before.dynamic_size);
 //   EXPECT_EQ(after.resource_size, before.resource_size);
-// }
-// copybara:uncomment_end
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
+}
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
        ResizeInputTensorReflectsInCreatedInputBufferForSignature) {

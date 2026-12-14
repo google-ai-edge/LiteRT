@@ -18,7 +18,8 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -46,7 +47,11 @@ namespace litert::tensor::examples::gemma4 {
 template <class... Mixins>
 struct Gemma4Inputs {
   Tensor<Mixins...> embedded_input = TensorHandle::Invalid();
-  std::vector<Tensor<Mixins...>> per_layer_token_embeddings;
+  // `[batch, seq_len, num_layers * per_layer_input_dim]`: the per-layer token
+  // embeddings of every layer, i.e. rows of
+  // "model.embed_tokens_per_layer.weight". Only used when
+  // `per_layer_input_dim > 0`.
+  Tensor<Mixins...> per_layer_token_embeddings = TensorHandle::Invalid();
   Tensor<Mixins...> global_attention_mask = TensorHandle::Invalid();
   Tensor<Mixins...> sliding_attention_mask = TensorHandle::Invalid();
   Tensor<Mixins...> rope_global_cos = TensorHandle::Invalid();
@@ -279,30 +284,32 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
         "BuildGemma4Graph expects a typed embedded_input, got Type::kUnknown.");
   }
   const bool has_per_layer_input = config.per_layer_input_dim > 0;
+  int per_layer_inputs_dim = 0;
   if (has_per_layer_input) {
-    if (inputs.per_layer_token_embeddings.size() !=
-        static_cast<size_t>(config.num_layers)) {
+    const int64_t dim = int64_t{config.num_layers} * config.per_layer_input_dim;
+    if (dim > std::numeric_limits<int>::max()) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "BuildGemma4Graph requires per_layer_token_embeddings of size "
-          "num_layers=",
-          config.num_layers, " when per_layer_input_dim=",
-          config.per_layer_input_dim, ", got ",
-          inputs.per_layer_token_embeddings.size(), "."));
+          "BuildGemma4Graph expects num_layers * per_layer_input_dim to fit in "
+          "an int, got ",
+          dim, "."));
     }
-    const Shape expected_tok_emb_shape = {emb_shape[0], emb_shape[1],
-                                          config.per_layer_input_dim};
-    for (int layer_idx = 0; layer_idx < config.num_layers; ++layer_idx) {
-      const Tensor<Mixins...>& layer_tok_emb =
-          inputs.per_layer_token_embeddings[layer_idx];
-      LRT_TENSOR_RETURN_IF_ERROR(layer_tok_emb);
-      const Shape& tok_emb_shape = layer_tok_emb.GetShape();
-      if (tok_emb_shape != expected_tok_emb_shape) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            "BuildGemma4Graph expects per_layer_token_embeddings[", layer_idx,
-            "] to have shape [", emb_shape[0], ", ", emb_shape[1], ", ",
-            config.per_layer_input_dim, "], got [",
-            absl::StrJoin(tok_emb_shape, ", "), "]."));
-      }
+    per_layer_inputs_dim = static_cast<int>(dim);
+    if (inputs.per_layer_token_embeddings == TensorHandle::Invalid()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "BuildGemma4Graph requires per_layer_token_embeddings when "
+          "per_layer_input_dim=",
+          config.per_layer_input_dim, "."));
+    }
+    LRT_TENSOR_RETURN_IF_ERROR(inputs.per_layer_token_embeddings);
+    const Shape& tok_emb_shape = inputs.per_layer_token_embeddings.GetShape();
+    if (tok_emb_shape !=
+        Shape({emb_shape[0], emb_shape[1], per_layer_inputs_dim})) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "BuildGemma4Graph expects per_layer_token_embeddings to have shape "
+          "[",
+          emb_shape[0], ", ", emb_shape[1], ", num_layers * per_layer_input_dim=",
+          per_layer_inputs_dim, "], got [", absl::StrJoin(tok_emb_shape, ", "),
+          "]."));
     }
   }
   ABSL_VLOG(4) << "Building Gemma4 Graph, seq_len=" << emb_shape[1];
@@ -315,16 +322,17 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
                               Mul(inputs.embedded_input, emb_scale_tensor));
   Tensor<Mixins...> eps_tensor(
       {.type = datatype, .shape = {1}, .buffer = config.rms_norm_eps});
-  std::optional<Tensor<Mixins...>> sqrt_per_layer_dim_tensor;
-  std::optional<Tensor<Mixins...>> rsqrt_2_tensor;
-  std::optional<Tensor<Mixins...>> per_layer_projection_norm_weight;
+
+  // The per-layer inputs of all the layers are computed at once, before the
+  // layers, as `[batch, seq_len, num_layers, per_layer_input_dim]`:
+  //   (RmsNorm(embedded_input @ projection^T) +
+  //    per_layer_token_embeddings * sqrt(per_layer_input_dim)) / sqrt(2)
+  // and each layer gets its `[batch, seq_len, per_layer_input_dim]` slice.
+  //
+  // The projection uses the unscaled `embedded_input`: the reference scales
+  // the scaled embeddings by `1 / sqrt(embed_dim)`, which cancels out.
+  std::vector<Tensor<Mixins...>> per_layer_inputs;
   if (has_per_layer_input) {
-    sqrt_per_layer_dim_tensor = Tensor<Mixins...>(
-        {.type = datatype,
-         .shape = {1},
-         .buffer = std::sqrt(static_cast<float>(config.per_layer_input_dim))});
-    rsqrt_2_tensor = Tensor<Mixins...>(
-        {.type = datatype, .shape = {1}, .buffer = 1.0f / std::sqrt(2.0f)});
     LRT_TENSOR_ASSIGN_OR_RETURN(
         Tensor<Mixins...> norm_w,
         weights.Get("model.per_layer_projection_norm.weight"));
@@ -335,7 +343,61 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
           config.per_layer_input_dim, "], got [",
           absl::StrJoin(norm_w.GetShape(), ", "), "]."));
     }
-    per_layer_projection_norm_weight = std::move(norm_w);
+    // HuggingFace stores the projection as a single 2D Linear weight
+    // [num_layers * per_layer_input_dim, embed_dim].
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        Tensor<Mixins...> proj_w,
+        weights.Get("model.per_layer_model_projection.weight"));
+    if (proj_w.GetShape() != Shape({per_layer_inputs_dim, config.embed_dim})) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "BuildGemma4Graph expects model.per_layer_model_projection.weight to "
+          "have shape [num_layers * per_layer_input_dim=",
+          per_layer_inputs_dim, ", embed_dim=", config.embed_dim, "], got [",
+          absl::StrJoin(proj_w.GetShape(), ", "), "]."));
+    }
+    const std::vector<int> per_layer_shape = {
+        static_cast<int>(emb_shape[0]), static_cast<int>(emb_shape[1]),
+        config.num_layers, config.per_layer_input_dim};
+
+    LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> proj,
+                                FullyConnected(inputs.embedded_input, proj_w));
+    LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> proj_4d,
+                                Reshape(proj, per_layer_shape));
+    LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> normed_proj,
+                                RmsNorm(proj_4d, norm_w, eps_tensor));
+
+    Tensor<Mixins...> sqrt_per_layer_dim_tensor(
+        {.type = datatype,
+         .shape = {1},
+         .buffer = std::sqrt(static_cast<float>(config.per_layer_input_dim))});
+    // Scale before reshaping: XNNPACK copies the external input to reshape it
+    // to rank 4, whereas it reshapes the internal product in place.
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        Tensor<Mixins...> scaled_tok_emb_3d,
+        Mul(inputs.per_layer_token_embeddings, sqrt_per_layer_dim_tensor));
+    LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> scaled_tok_emb,
+                                Reshape(scaled_tok_emb_3d, per_layer_shape));
+
+    LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> sum_emb,
+                                Add(normed_proj, scaled_tok_emb));
+    Tensor<Mixins...> rsqrt_2_tensor(
+        {.type = datatype, .shape = {1}, .buffer = 1.0f / std::sqrt(2.0f)});
+    LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> all_per_layer_inputs,
+                                Mul(sum_emb, rsqrt_2_tensor));
+
+    per_layer_inputs.reserve(config.num_layers);
+    for (int layer_idx = 0; layer_idx < config.num_layers; ++layer_idx) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          Tensor<Mixins...> layer_slice,
+          Slice(all_per_layer_inputs, {0, 0, layer_idx, 0},
+                {per_layer_shape[0], per_layer_shape[1], 1,
+                 config.per_layer_input_dim}));
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          Tensor<Mixins...> layer_input,
+          Reshape(layer_slice, {per_layer_shape[0], per_layer_shape[1],
+                                config.per_layer_input_dim}));
+      per_layer_inputs.push_back(std::move(layer_input));
+    }
   }
 
   std::vector<Tensor<Mixins...>> updated_key_caches;
@@ -391,39 +453,7 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
 
     std::optional<Tensor<Mixins...>> per_layer_input = std::nullopt;
     if (has_per_layer_input) {
-      const Tensor<Mixins...>& layer_tok_emb =
-          inputs.per_layer_token_embeddings[layer_idx];
-
-      LRT_TENSOR_ASSIGN_OR_RETURN(
-          Tensor<Mixins...> proj_w,
-          weights.Get(absl::StrCat(layer_prefix,
-                                   ".per_layer_model_projection.weight")));
-      if (proj_w.GetShape() !=
-          Shape({config.per_layer_input_dim, config.embed_dim})) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            "BuildGemma4Graph expects ", layer_prefix,
-            ".per_layer_model_projection.weight to have shape [",
-            config.per_layer_input_dim, ", ", config.embed_dim, "], got [",
-            absl::StrJoin(proj_w.GetShape(), ", "), "]."));
-      }
-      LRT_TENSOR_ASSIGN_OR_RETURN(
-          Tensor<Mixins...> proj_out,
-          FullyConnected(inputs.embedded_input, proj_w));
-
-      LRT_TENSOR_ASSIGN_OR_RETURN(
-          Tensor<Mixins...> normed_proj,
-          RmsNorm(proj_out, *per_layer_projection_norm_weight, eps_tensor));
-
-      LRT_TENSOR_ASSIGN_OR_RETURN(
-          Tensor<Mixins...> scaled_tok_emb,
-          Mul(layer_tok_emb, *sqrt_per_layer_dim_tensor));
-
-      LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> sum_emb,
-                                  Add(normed_proj, scaled_tok_emb));
-
-      LRT_TENSOR_ASSIGN_OR_RETURN(Tensor<Mixins...> ple,
-                                  Mul(sum_emb, *rsqrt_2_tensor));
-      per_layer_input = std::move(ple);
+      per_layer_input = per_layer_inputs[layer_idx];
     }
 
     LRT_TENSOR_ASSIGN_OR_RETURN(
