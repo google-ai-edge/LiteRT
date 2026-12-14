@@ -16,6 +16,9 @@
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_IR_LITERT_OP_SELECTOR_H_
 
 #include <memory>
+#include <optional>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
@@ -27,6 +30,8 @@
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/ir_model_util.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
+#include "tflite/c/common.h"
 
 namespace litert::ml_drift::ir {
 
@@ -74,13 +79,42 @@ class LiteRtOpSelector : public ::ml_drift::ir::IrModelOpSelector {
       const std::vector<const ::ml_drift::ir::IrTensor*>& inputs,
       ::ml_drift::GpuModelBuilder* model_builder);
 
+ protected:
   ::ml_drift::CreateGpuModelInfo create_info_;
   ::ml_drift::GpuInfo gpu_info_;
+
+ private:
   // Stores replaced tensors if they require different tensor descriptors than
   // the original tensors.
   absl::flat_hash_map<::ml_drift::ir::IrTensorId,
                       std::unique_ptr<::ml_drift::ir::IrTensor>>
       replaced_tensors_;
+};
+
+class MetalMoeOpSelector final : public LiteRtOpSelector {
+ public:
+  MetalMoeOpSelector(const ::ml_drift::CreateGpuModelInfo* info,
+                     const ::ml_drift::GpuInfo* gpu,
+                     const TfLiteContext* context = nullptr);
+  const MetalMoeSelection& selection() const { return selection_; }
+  absl::Status GPUOperationFromNode(
+      const ::ml_drift::OperationDef& op_def,
+      const std::vector<const ::ml_drift::ir::IrTensor*>& inputs,
+      const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
+      const ::ml_drift::ir::IrOp& op,
+      ::ml_drift::GpuModelBuilder* model_builder) override;
+
+  absl::Status GPUSubgraphFromIrModel(
+      const ::ml_drift::ir::IrModel& ir_model,
+      ::ml_drift::ir::IrOpId first_op_id,
+      const absl::flat_hash_set<::ml_drift::ir::IrOpId>& consumed_ops,
+      absl::flat_hash_set<::ml_drift::ir::IrOpId>* new_consumed_ops,
+      ::ml_drift::GpuModelBuilder* model_builder) override;
+
+ private:
+  const TfLiteContext* context_;
+  std::optional<std::set<::ml_drift::ValueId>> external_destinations_;
+  MetalMoeSelection selection_;
 };
 
 }  // namespace litert::ml_drift::ir

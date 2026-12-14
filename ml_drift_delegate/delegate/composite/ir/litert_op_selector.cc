@@ -284,4 +284,37 @@ absl::Status LiteRtOpSelector::GPUSubgraphFromIrModel(
                                             new_consumed_ops, model_builder);
 }
 
+MetalMoeOpSelector::MetalMoeOpSelector(
+    const ::ml_drift::CreateGpuModelInfo* info, const ::ml_drift::GpuInfo* gpu,
+    const TfLiteContext* context)
+    : LiteRtOpSelector(info, gpu), context_(context) {}
+
+absl::Status MetalMoeOpSelector::GPUOperationFromNode(
+    const ::ml_drift::OperationDef& op_def,
+    const std::vector<const ::ml_drift::ir::IrTensor*>& inputs,
+    const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
+    const ::ml_drift::ir::IrOp& op,
+    ::ml_drift::GpuModelBuilder* model_builder) {
+  if (op.name == "moe_experts") {
+    return CreateMoeExpertsFromIrOp(
+        create_info_, inputs, outputs, op, model_builder,
+        external_destinations_ ? &*external_destinations_ : nullptr,
+        &selection_, context_);
+  }
+  return LiteRtOpSelector::GPUOperationFromNode(op_def, inputs, outputs, op,
+                                                model_builder);
+}
+
+absl::Status MetalMoeOpSelector::GPUSubgraphFromIrModel(
+    const ::ml_drift::ir::IrModel& ir_model, ::ml_drift::ir::IrOpId first_op_id,
+    const absl::flat_hash_set<::ml_drift::ir::IrOpId>& consumed_ops,
+    absl::flat_hash_set<::ml_drift::ir::IrOpId>* new_consumed_ops,
+    ::ml_drift::GpuModelBuilder* model_builder) {
+  if (!external_destinations_ && IsDecodeMetalDevice(gpu_info_, 1)) {
+    external_destinations_ = MoeExternalDestinations(ir_model, create_info_);
+  }
+  return LiteRtOpSelector::GPUSubgraphFromIrModel(
+      ir_model, first_op_id, consumed_ops, new_consumed_ops, model_builder);
+}
+
 }  // namespace litert::ml_drift::ir

@@ -29,6 +29,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -74,6 +75,7 @@
 #include "ml_drift_delegate/delegate/composite/ir/custom_parsers.h"
 #include "ml_drift_delegate/delegate/composite/ir/litert_op_selector.h"
 #include "ml_drift_delegate/delegate/composite/litert_op_selector.h"
+#include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/gpu_backend.h"
 #include "ml_drift_delegate/delegate/incrementable_blocking_counter.h"
 #include "ml_drift_delegate/delegate/ml_drift_custom_op_registry_bridge.h"
@@ -89,11 +91,13 @@
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
 #include "weight_loader/external_weight_loader_litert.h"
+#include "tflite/builtin_ops.h"
 #include "tflite/c/c_api_types.h"
 #include "tflite/core/c/common.h"
 #include "tflite/core/subgraph.h"
 #include "tflite/delegates/serialization.h"
 #include "tflite/kernels/kernel_util.h"
+#include "tflite/minimal_logging.h"
 #include "tflite/profiling/memory_latency_logger.h"  // IWYU pragma: keep
 
 namespace litert::ml_drift {
@@ -413,6 +417,17 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
     ABSL_RETURN_IF_ERROR(InitializeExternalSharedConstantTensors(
         context, delegate_params, shared_tensors,
         std::make_unique<::ml_drift::GraphFloat32Adapter>(graph), create_info));
+    // At this point the only immutable bindings are the shared weight
+    // manager's. Its derived scales and zero points were created after
+    // input_ids_ was collected, so they are never caller I/O bindings.
+    if (delegate_data_->options->enable_moe_decode_fusion &&
+        IsDecodeMetalDevice(gpu_info, 1) &&
+        !create_info.external_immutable_tensors.empty() &&
+        MightSelectMoeDecode(graph, *context, create_info)) {
+      for (const auto& [id, tensor] : create_info.external_immutable_tensors) {
+        if (tensor) external_shared_constant_tensor_ids_.insert(id);
+      }
+    }
   }
 
   external_tensor_ids_.reserve(input_indices_.size() + output_indices_.size());
@@ -1053,12 +1068,128 @@ bool DelegateKernel::IsBufferStorageTensor(const TfLiteContext* context,
          ::ml_drift::TensorStorageType::kBuffer;
 }
 
+namespace {
+bool FitsMetalBufferBudget(const ::ml_drift::GpuModel& model,
+                           const ::ml_drift::GpuInfo& gpu) {
+  // With direct bindings Metal packs all active scalars into one buffer.
+  auto has_active = [](const auto& values) {
+    return std::any_of(values.begin(), values.end(),
+                       [](const auto& entry) { return entry.second.active; });
+  };
+  for (const auto& node : model.nodes) {
+    const auto& args = node.gpu_operation->args_;
+    size_t count =
+        has_active(args.GetIntValues()) || has_active(args.GetUintValues()) ||
+        has_active(args.GetFloatValues()) || has_active(args.GetHalfValues());
+    for (const auto* objects : {&args.GetObjects(), &args.GetObjectRefs()}) {
+      for (const auto& entry : *objects) {
+        count += entry.second->GetGPUResources(gpu).buffers.size();
+      }
+    }
+    if (count > gpu.GetMaxBufferArguments()) {
+      ABSL_LOG(INFO) << node.name << " needs " << count
+                     << " Metal buffer arguments, limit "
+                     << gpu.GetMaxBufferArguments();
+      return false;
+    }
+  }
+  return true;
+}
+
+// Main's cache fingerprint uses output sizes. Equal-sized taps on different
+// values need separate entries after a candidate declines selection.
+std::string PartitionCacheFingerprint(std::string key,
+                                      const ::ml_drift::GpuModel* lowered) {
+  if (lowered) {
+    absl::StrAppend(&key, "|stock-moe");
+    for (const auto& [id, ref] : lowered->output_ids_and_refs) {
+      absl::StrAppend(&key, "|", id, "/", ref);
+    }
+  }
+  return key;
+}
+}  // namespace
+
+template <class Graph, class Selector>
+absl::Status DelegateKernel::InitMetalMoePartition(
+    TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
+    const ::ml_drift::CreateGpuModelInfo& create_info,
+    const ::ml_drift::GpuInfo& gpu, Graph& graph, Selector& selector) {
+  auto info = create_info;
+  ::ml_drift::GpuModel model;
+  const bool convert =
+      delegate_data_->options->convert_weights_on_gpu &&
+      !delegate_data_->options->enable_constant_tensors_sharing &&
+      ::ml_drift::WeightsManager::IsGpuWeightsPreparationSupported(gpu);
+  if constexpr (std::is_same_v<Graph, ::ml_drift::GraphFloat32>) {
+    if (convert) {
+      ABSL_RETURN_IF_ERROR(
+          GraphToGpuModelWithGpuConverters(graph, info, &model, selector));
+    } else {
+      ABSL_RETURN_IF_ERROR(
+          ::ml_drift::GraphToGpuModel(graph, info, gpu, &model, &selector));
+    }
+  } else {
+    if (convert) {
+      ABSL_RETURN_IF_ERROR(
+          IrModelToGpuModelWithGpuConverters(&graph, info, &model, &selector));
+    } else {
+      ABSL_RETURN_IF_ERROR(::ml_drift::ir::IrModelToGpuModel(
+          graph, info, gpu, &model, &selector));
+    }
+  }
+  const auto& selected = selector.selection();
+  if (selected.routed == 0 && ReadFromSerializedData()) {
+    if constexpr (std::is_same_v<Graph, ::ml_drift::GraphFloat32>) {
+      return InitInferenceContextFromSerializedData(
+          context, delegate_params, info, &graph, selector, &model);
+    } else {
+      return InitInferenceContextFromSerializedData(
+          context, delegate_params, info, &graph, &selector, &model);
+    }
+  }
+  if (selected.routed == 0 || info.hints.use_metal_argument_buffers ||
+      FitsMetalBufferBudget(model, gpu)) {
+    auto result =
+        selected.routed != 0
+            ? backend_->CreateMoeDecodeInferenceContext(info, model)
+            : backend_->CreateInferenceContext(
+                  info, model, nullptr, /*may_share_memory_manager=*/true);
+    if (result.ok()) {
+      ctx_ = std::move(*result);
+      TFLITE_LOG_PROD(
+          tflite::TFLITE_LOG_VERBOSE,
+          "Metal MoE partition: routed %d, folded %d, router folded %d",
+          selected.routed, selected.folded, selected.router_folded);
+      return absl::OkStatus();
+    }
+    if (!result.status().GetPayload(kMoeDecodePipelineLimit)) {
+      return result.status();
+    }
+    ABSL_LOG(INFO) << result.status();
+  }
+  ABSL_LOG(INFO) << "Lowering Metal partition again with stock MoE kernels";
+  model = {};
+  conversion_context_.reset();
+  if constexpr (std::is_same_v<Graph, ::ml_drift::GraphFloat32>) {
+    LiteRtOpSelector stock(&create_info, &gpu);
+    return InitInferenceContextFromGraph(context, delegate_params, create_info,
+                                         &graph, stock, nullptr);
+  } else {
+    ir::LiteRtOpSelector stock(&create_info, &gpu);
+    return InitInferenceContextFromGraph(context, delegate_params, create_info,
+                                         &graph, &stock, nullptr);
+  }
+}
+
 // Restores inference context from the serialized data.
 absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
     const ::ml_drift::CreateGpuModelInfo& create_info,
-    ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector) {
-  const std::string options_fingerprint = ComputeOptionsFingerprint();
+    ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector,
+    ::ml_drift::GpuModel* lowered) {
+  const std::string options_fingerprint =
+      PartitionCacheFingerprint(ComputeOptionsFingerprint(), lowered);
 
   std::unique_ptr<tflite::delegates::SerializationEntry> data_key;
   std::unique_ptr<::ml_drift::SerializationProgramCache> program_cache;
@@ -1102,7 +1233,7 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     // trigger weights preparation and register the prepared weights into
     // create_info before restoring the inference context.
     ::ml_drift::CreateGpuModelInfo create_info_main = create_info;
-    if (delegate_data_->options->convert_weights_on_gpu &&
+    if (!lowered && delegate_data_->options->convert_weights_on_gpu &&
         !delegate_data_->options->enable_constant_tensors_sharing) {
       ::ml_drift::GpuModel gpu_model;
       ABSL_RETURN_IF_ERROR(GraphToGpuModelWithGpuConverters(
@@ -1130,9 +1261,15 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
 
   //  Init InferenceContext and serialize it.
   std::vector<uint8_t> serialized_model;
-  ABSL_RETURN_IF_ERROR(
-      InitInferenceContextFromGraph(context, delegate_params, create_info,
-                                    graph, op_selector, &serialized_model));
+  if (lowered) {
+    ABSL_ASSIGN_OR_RETURN(ctx_, backend_->CreateInferenceContext(
+                                    create_info, *lowered, &serialized_model,
+                                    /*may_share_memory_manager=*/true));
+  } else {
+    ABSL_RETURN_IF_ERROR(
+        InitInferenceContextFromGraph(context, delegate_params, create_info,
+                                      graph, op_selector, &serialized_model));
+  }
   auto save_status = program_cache->Insert(
       fingerprint_key,
       absl::string_view(reinterpret_cast<const char*>(serialized_model.data()),
@@ -1225,18 +1362,52 @@ absl::Status DelegateKernel::InitInferenceContext(
 #endif  // ML_DRIFT_MEM_STATS
 
   ABSL_ASSIGN_OR_RETURN(auto gpu_info, backend_->GetInfo());
-  LiteRtOpSelector op_selector(&create_info, &gpu_info);
-  if (ReadFromSerializedData()) {
-    ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
-                   << "-based API from serialized data.";
-    ABSL_RETURN_IF_ERROR(InitInferenceContextFromSerializedData(
-        context, delegate_params, create_info, graph, op_selector));
+  if (delegate_data_->options->enable_moe_decode_fusion &&
+      IsDecodeMetalDevice(gpu_info, 1) &&
+      MightSelectMoeDecode(*graph, *context, create_info)) {
+    absl::flat_hash_map<int, int> fc_weights;
+    // The parser preserves output tensor refs even when it embeds FC weights.
+    if (context->GetNodeAndRegistration && delegate_params &&
+        delegate_params->nodes_to_replace) {
+      for (int i = 0; i < delegate_params->nodes_to_replace->size; ++i) {
+        const int idx = delegate_params->nodes_to_replace->data[i];
+        TfLiteNode* node;
+        TfLiteRegistration* reg;
+        if (context->GetNodeAndRegistration(context, idx, &node, &reg) ==
+                kTfLiteOk &&
+            reg && reg->builtin_code == kTfLiteBuiltinFullyConnected && node &&
+            node->inputs && node->inputs->size >= 2 && node->outputs &&
+            node->outputs->size == 1) {
+          auto [it, inserted] =
+              fc_weights.emplace(node->outputs->data[0], node->inputs->data[1]);
+          if (!inserted) it->second = -1;
+        }
+      }
+    }
+    // The converter can bind additional immutable buffers after selection.
+    const auto* shared_ids =
+        delegate_data_->options->convert_weights_on_gpu &&
+                !delegate_data_->options->enable_constant_tensors_sharing
+            ? nullptr
+            : &external_shared_constant_tensor_ids_;
+    MetalMoeOpSelector selector(&create_info, &gpu_info, context, shared_ids,
+                                &fc_weights);
+    ABSL_RETURN_IF_ERROR(InitMetalMoePartition(
+        context, delegate_params, create_info, gpu_info, *graph, selector));
   } else {
-    ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
-                   << "-based API from graph.";
-    ABSL_RETURN_IF_ERROR(InitInferenceContextFromGraph(
-        context, delegate_params, create_info, graph, op_selector,
-        /*serialized_model=*/nullptr));
+    LiteRtOpSelector op_selector(&create_info, &gpu_info);
+    if (ReadFromSerializedData()) {
+      ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
+                     << "-based API from serialized data.";
+      ABSL_RETURN_IF_ERROR(InitInferenceContextFromSerializedData(
+          context, delegate_params, create_info, graph, op_selector));
+    } else {
+      ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
+                     << "-based API from graph.";
+      ABSL_RETURN_IF_ERROR(InitInferenceContextFromGraph(
+          context, delegate_params, create_info, graph, op_selector,
+          /*serialized_model=*/nullptr));
+    }
   }
 
 #ifdef ML_DRIFT_MEM_STATS
@@ -1622,8 +1793,10 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
     const ::ml_drift::CreateGpuModelInfo& create_info,
     ::ml_drift::ir::IrModel* model,
-    ::litert::ml_drift::ir::LiteRtOpSelector* op_selector) {
-  const std::string options_fingerprint = ComputeOptionsFingerprint();
+    ::litert::ml_drift::ir::LiteRtOpSelector* op_selector,
+    ::ml_drift::GpuModel* lowered) {
+  const std::string options_fingerprint =
+      PartitionCacheFingerprint(ComputeOptionsFingerprint(), lowered);
 
   std::unique_ptr<tflite::delegates::SerializationEntry> data_key;
   std::unique_ptr<::ml_drift::SerializationProgramCache> program_cache;
@@ -1667,7 +1840,7 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     // trigger weights preparation and register the prepared weights into
     // create_info before restoring the inference context.
     ::ml_drift::CreateGpuModelInfo create_info_main = create_info;
-    if (delegate_data_->options->convert_weights_on_gpu &&
+    if (!lowered && delegate_data_->options->convert_weights_on_gpu &&
         !delegate_data_->options->enable_constant_tensors_sharing) {
       ::ml_drift::GpuModel gpu_model;
       ABSL_RETURN_IF_ERROR(IrModelToGpuModelWithGpuConverters(
@@ -1695,9 +1868,15 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
 
   //  Init InferenceContext and serialize it.
   std::vector<uint8_t> serialized_model;
-  ABSL_RETURN_IF_ERROR(
-      InitInferenceContextFromGraph(context, delegate_params, create_info,
-                                    model, op_selector, &serialized_model));
+  if (lowered) {
+    ABSL_ASSIGN_OR_RETURN(ctx_, backend_->CreateInferenceContext(
+                                    create_info, *lowered, &serialized_model,
+                                    /*may_share_memory_manager=*/true));
+  } else {
+    ABSL_RETURN_IF_ERROR(
+        InitInferenceContextFromGraph(context, delegate_params, create_info,
+                                      model, op_selector, &serialized_model));
+  }
   auto save_status = program_cache->Insert(
       fingerprint_key,
       absl::string_view(reinterpret_cast<const char*>(serialized_model.data()),
@@ -1744,21 +1923,29 @@ absl::Status DelegateKernel::InitInferenceContext(
 
   ABSL_ASSIGN_OR_RETURN(auto gpu_info, backend_->GetInfo());
 
-  auto ir_op_selector =
-      std::make_unique<::litert::ml_drift::ir::LiteRtOpSelector>(&create_info,
-                                                                 &gpu_info);
-
-  if (ReadFromSerializedData()) {
-    ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
-                   << "-based API from serialized data.";
-    ABSL_RETURN_IF_ERROR(InitInferenceContextFromSerializedData(
-        context, delegate_params, create_info, model, ir_op_selector.get()));
+  if (delegate_data_->options->enable_moe_decode_fusion &&
+      IsDecodeMetalDevice(gpu_info, 1) &&
+      MightSelectMoeDecode(*model, *context, create_info)) {
+    ir::MetalMoeOpSelector selector(&create_info, &gpu_info, context);
+    ABSL_RETURN_IF_ERROR(InitMetalMoePartition(
+        context, delegate_params, create_info, gpu_info, *model, selector));
   } else {
-    ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
-                   << "-based API from graph.";
-    ABSL_RETURN_IF_ERROR(InitInferenceContextFromGraph(
-        context, delegate_params, create_info, model, ir_op_selector.get(),
-        /*serialized_model=*/nullptr));
+    auto ir_op_selector =
+        std::make_unique<::litert::ml_drift::ir::LiteRtOpSelector>(&create_info,
+                                                                   &gpu_info);
+
+    if (ReadFromSerializedData()) {
+      ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
+                     << "-based API from serialized data.";
+      ABSL_RETURN_IF_ERROR(InitInferenceContextFromSerializedData(
+          context, delegate_params, create_info, model, ir_op_selector.get()));
+    } else {
+      ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
+                     << "-based API from graph.";
+      ABSL_RETURN_IF_ERROR(InitInferenceContextFromGraph(
+          context, delegate_params, create_info, model, ir_op_selector.get(),
+          /*serialized_model=*/nullptr));
+    }
   }
 
 #ifdef ML_DRIFT_MEM_STATS
