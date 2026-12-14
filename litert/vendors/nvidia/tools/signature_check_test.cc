@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
@@ -28,11 +29,21 @@
 #include <utility>
 #include <vector>
 
+#include "litert/vendors/nvidia/windows_compat.h"
+// Include windows_compat.h above before the test headers so Win32's DELETE
+// macro stays defined when windows_compat.h uses it.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "litert/cc/litert_element_type.h"
+#include "litert/cc/litert_environment.h"
+#include "litert/cc/litert_environment_options.h"
+#include "litert/cc/litert_layout.h"
+#include "litert/cc/litert_ranked_tensor_type.h"
+#include "litert/cc/litert_tensor_buffer.h"
+#include "litert/cc/litert_tensor_buffer_types.h"
 #include "litert/vendors/nvidia/tools/tflite_builder.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -80,6 +91,86 @@ std::string OneTensor(const std::string& name, const std::string& tensor,
                         ",\"rows\":1,\"width\":1,\"next_pos\":", next_pos,
                         ",\"stale\":false,\"file\":\"t.raw\"}\n"));
   return dir;
+}
+
+// A value cache [1, heads, depth, length] that its buffer holds
+// sequence-major, as [1, heads, length, depth]: the strides by which the
+// dispatch library says so.
+constexpr int kCacheHeads = 2;
+constexpr int kCacheDepth = 3;
+constexpr int kCacheLength = 4;
+constexpr int kCacheCount = kCacheHeads * kCacheDepth * kCacheLength;
+const std::vector<int32_t> kCacheDims = {1, kCacheHeads, kCacheDepth,
+                                         kCacheLength};
+const std::vector<uint32_t> kCacheStrides = {
+    kCacheCount, kCacheDepth * kCacheLength, 1, kCacheDepth};
+
+TEST(SignatureCheckBufferTest, StridesGiveEveryElementItsPlace) {
+  const auto places = ElementPlaces(kCacheDims, kCacheStrides);
+  ASSERT_TRUE(places);
+  ASSERT_EQ(places->size(), kCacheCount);
+  for (int head = 0; head < kCacheHeads; ++head) {
+    for (int depth = 0; depth < kCacheDepth; ++depth) {
+      for (int at = 0; at < kCacheLength; ++at) {
+        EXPECT_EQ((*places)[(head * kCacheDepth + depth) * kCacheLength + at],
+                  (head * kCacheLength + at) * kCacheDepth + depth);
+      }
+    }
+  }
+  // The strides of the tensor's own order are none.
+  const auto dense = ElementPlaces(
+      kCacheDims, {kCacheCount, kCacheDepth * kCacheLength, kCacheLength, 1});
+  ASSERT_TRUE(dense);
+  EXPECT_TRUE(dense->empty());
+  // Strides that leave the buffer, that put two elements in one place, that
+  // are not one per dimension, and a shape that is not static.
+  EXPECT_FALSE(ElementPlaces(kCacheDims, {kCacheCount, 12, 4, 2}));
+  EXPECT_FALSE(ElementPlaces(kCacheDims, {kCacheCount, 12, 1, 1}));
+  EXPECT_FALSE(ElementPlaces(kCacheDims, {12, 4, 1}));
+  EXPECT_FALSE(
+      ElementPlaces({1, kCacheHeads, -1, kCacheLength}, kCacheStrides));
+}
+
+TEST(SignatureCheckBufferTest, ABufferWithStridesReadsInItsTensorsOrder) {
+  auto env = Environment::Create(EnvironmentOptions({}));
+  ASSERT_TRUE(env);
+  std::vector<float> values(kCacheCount);
+  for (int i = 0; i < kCacheCount; ++i) values[i] = 1.0f + i;
+  const size_t size = values.size() * sizeof(float);
+  const std::string logical(reinterpret_cast<const char*>(values.data()), size);
+  for (bool strided : {true, false}) {
+    const litert::Dimensions dims(kCacheDims.begin(), kCacheDims.end());
+    const litert::Strides strides(kCacheStrides.begin(), kCacheStrides.end());
+    const RankedTensorType type(ElementType::Float32,
+                                strided ? Layout(dims, strides) : Layout(dims));
+    auto buffer = TensorBuffer::CreateManaged(
+        *env, TensorBufferType::kHostMemory, type, size);
+    ASSERT_TRUE(buffer);
+    ASSERT_TRUE(WriteBuffer(*buffer, values.data(), size));
+    {
+      // What the buffer holds: the cache's rows by position, then by depth.
+      auto lock = TensorBufferScopedLock::Create<const float>(
+          *buffer, TensorBuffer::LockMode::kRead);
+      ASSERT_TRUE(lock);
+      for (int head = 0; head < kCacheHeads; ++head) {
+        for (int depth = 0; depth < kCacheDepth; ++depth) {
+          for (int at = 0; at < kCacheLength; ++at) {
+            const int element =
+                (head * kCacheDepth + depth) * kCacheLength + at;
+            const int place =
+                strided ? (head * kCacheLength + at) * kCacheDepth + depth
+                        : element;
+            EXPECT_EQ(lock->second[place], values[element]) << strided;
+          }
+        }
+      }
+    }
+    auto read = ReadBuffer(*buffer);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, logical) << strided;
+    // Bytes of another size are not the tensor's.
+    EXPECT_FALSE(WriteBuffer(*buffer, values.data(), size - sizeof(float)));
+  }
 }
 
 TEST(SignatureCheckCompareTest, FloatsCompareToTheTolerance) {
@@ -1057,12 +1148,43 @@ TEST_F(SignatureCheckRunTest, TrajectoriesTheModelCannotRunAreErrors) {
   RunOptions unplugged = Options("decode", "unplugged");
   unplugged.npu = true;
   unplugged.runtime_libs = root_ + "/no_libraries";
+  unsetenv(kAotModelPathVariable);
+  unsetenv(kAotCacheDirVariable);
   auto no_plugin = signature_check::Run(unplugged);
   ASSERT_FALSE(no_plugin);
   EXPECT_THAT(no_plugin.Error().Message(),
               HasSubstr("No op of the model went to the plugin"));
   EXPECT_EQ(Lines(ReadAll(unplugged.out_dir + "/index.jsonl"), "\"tensor\""),
             0);
+  // A run through the plugin names the model's file and a directory of its
+  // own to the plugin's weight store, unless the environment has.
+  const auto variable = [](const char* name) {
+    const char* value = std::getenv(name);
+    return std::string(value == nullptr ? "(none)" : value);
+  };
+  EXPECT_EQ(variable(kAotModelPathVariable), unplugged.model);
+  EXPECT_EQ(variable(kAotCacheDirVariable), unplugged.out_dir + "/aot_cache");
+  EXPECT_TRUE(std::filesystem::is_directory(unplugged.out_dir + "/aot_cache"));
+  setenv(kAotModelPathVariable, "elsewhere.tflite", /*overwrite=*/1);
+  setenv(kAotCacheDirVariable, "elsewhere", /*overwrite=*/1);
+  unplugged.out_dir = root_ + "/unplugged_again";
+  EXPECT_FALSE(signature_check::Run(unplugged));
+  EXPECT_EQ(variable(kAotModelPathVariable), "elsewhere.tflite");
+  EXPECT_EQ(variable(kAotCacheDirVariable), "elsewhere");
+  EXPECT_FALSE(std::filesystem::exists(unplugged.out_dir + "/aot_cache"));
+  // An empty value is none: the plugin reads it as unset.
+  setenv(kAotModelPathVariable, "", /*overwrite=*/1);
+  setenv(kAotCacheDirVariable, "", /*overwrite=*/1);
+  EXPECT_FALSE(signature_check::Run(unplugged));
+  EXPECT_EQ(variable(kAotModelPathVariable), unplugged.model);
+  EXPECT_EQ(variable(kAotCacheDirVariable), unplugged.out_dir + "/aot_cache");
+  EXPECT_TRUE(std::filesystem::is_directory(unplugged.out_dir + "/aot_cache"));
+  unsetenv(kAotModelPathVariable);
+  unsetenv(kAotCacheDirVariable);
+  // The CPU's run names neither.
+  ASSERT_TRUE(signature_check::Run(Options("decode", "cpu_names_none")));
+  EXPECT_EQ(variable(kAotModelPathVariable), "(none)");
+  EXPECT_EQ(variable(kAotCacheDirVariable), "(none)");
   RunOptions missing = Options("decode", "missing");
   missing.model = root_ + "/none.tflite";
   EXPECT_FALSE(signature_check::Run(missing));
@@ -1510,7 +1632,8 @@ TEST_F(SignatureCheckContainerTest, DescribesTheFile) {
   EXPECT_THAT(*all, HasSubstr("{\"index\":2,\"data_type\":7,\"model_type\":"
                               "\"tf_lite_prefill_decode\",\"begin\":49152,"));
   EXPECT_THAT(*all, HasSubstr("{\"model_type\":\"tf_lite_embedder\","
-                              "\"external_weights\":[],\"signatures\":[\n"
+                              "\"external_weights\":[],\"quantized\":false,"
+                              "\"signatures\":[\n"
                               "  {\"key\":\"embedder\",\"inputs\":[\n"
                               "    {\"name\":\"x\",\"type\":\"FLOAT32\","
                               "\"shape\":[1,4]}],"));
@@ -1528,7 +1651,29 @@ TEST_F(SignatureCheckContainerTest, DescribesTheFile) {
   ASSERT_TRUE(model);
   EXPECT_THAT(*model, HasSubstr("\"sections\":[],\n\"models\":[\n "
                                 "{\"model_type\":\"\",\"external_weights\":[],"
-                                "\"signatures\":[\n  {\"key\":\"decode\","));
+                                "\"quantized\":false,\"signatures\":[\n"
+                                "  {\"key\":\"decode\","));
+  // A model with a tensor quantized per tensor, and one with weights
+  // quantized in blocks.
+  for (bool blocks : {false, true}) {
+    artifact::Builder b;
+    const int32_t graph = b.NewSubgraph("quantized");
+    const int32_t x = b.Input(
+        blocks ? b.F32("x", {1, 32})
+               : b.Quantized("x", tflite::TensorType_INT8, {1, 4}, 0.5f, 0));
+    if (blocks) {
+      b.ConstInt4Blockwise("weights", 1, 32, std::vector<float>(32, 0.25f));
+    }
+    b.Output(x);
+    b.Signature("quantized", graph, {{"x", x}}, {{"y", x}});
+    WriteAll(root_ + "/quantized.tflite", b.Pack());
+    auto quantized = Describe(root_ + "/quantized.tflite", "");
+    ASSERT_TRUE(quantized) << blocks;
+    EXPECT_THAT(*quantized,
+                HasSubstr("\"external_weights\":[],\"quantized\":true,"
+                          "\"signatures\":[\n  {\"key\":\"quantized\","))
+        << blocks;
+  }
   EXPECT_FALSE(Describe(path, "tf_lite_vision"));
   EXPECT_FALSE(Describe(root_ + "/none.litertlm", ""));
 }

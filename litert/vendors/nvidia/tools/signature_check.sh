@@ -17,7 +17,8 @@
 # signature_check (signature_check.h) of the model MODEL (a .tflite or a
 # .litertlm) and, if given, of its drafter DRAFTER, on LiteRT's CPU and
 # through the NVIDIA compiler plugin and dispatch library in RUNTIME_LIBS with
-# FP32 and with BF16 activations. Then each NVIDIA run against the CPU's (FP32
+# FP32 and with BF16 activations (a quantized model: with BF16 only, the one
+# way the plugin runs it). Then each NVIDIA run against the CPU's (FP32
 # to 1e-3, BF16 to 3e-2), and in each backend the wide calls against the
 # one-row calls (the CPU to 1e-4, the others to the same tolerances). Every
 # run's log and every report stay under OUT_DIR; the script prints a line per
@@ -40,9 +41,10 @@
 #
 # Through the plugin a run has LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH (the
 # model's file: the plugin maps some weights from it) and
-# LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR (AOT_CACHE_DIR, by default
-# OUT_DIR/aot_cache; empty for none), and LD_LIBRARY_PATH must reach the
-# TensorRT-RTX and CUDA libraries.
+# LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR (a directory per backend under
+# AOT_CACHE_DIR, by default OUT_DIR/aot_cache): the plugin compiles some ops
+# with both only. LD_LIBRARY_PATH must reach the TensorRT-RTX and CUDA
+# libraries.
 #
 # SIGNATURE_CHECK names the tool (default: this tree's bazel-bin), WIDTHS the
 # verify widths ("2 3 4"), BACKENDS the backends ("cpu npu_fp32 npu_bf16";
@@ -56,7 +58,7 @@ drafter=${4:-}
 tool=${SIGNATURE_CHECK:-$(dirname "$0")/../../../../bazel-bin/litert/vendors/nvidia/tools/signature_check}
 widths=${WIDTHS:-2 3 4}
 backends=${BACKENDS:-cpu npu_fp32 npu_bf16}
-aot_cache=${AOT_CACHE_DIR-$out/aot_cache}
+aot_cache=${AOT_CACHE_DIR:-$out/aot_cache}
 status=0
 mkdir -p "$out"
 
@@ -76,8 +78,8 @@ run() {
       flags+=(--accelerator=npu --runtime_libs="$libs")
       export LD_LIBRARY_PATH=$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
       export LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH=$file
-      [[ -z $aot_cache ]] ||
-        export LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR=$aot_cache/$backend
+      export LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR=$aot_cache/$backend
+      mkdir -p "$aot_cache/$backend"
       if [[ $backend == npu_fp32 ]]; then
         export LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=0
       else
@@ -101,7 +103,33 @@ check() {
   [[ $code == 0 ]] || status=1
 }
 
+# quantized FILE SECTION SIGNATURE: whether the model of FILE that has
+# SIGNATURE (FILE's first, or the one of SECTION) is quantized, as --describe
+# says on the line before the model's signatures.
+quantized() {
+  local line flag=
+  while IFS= read -r line; do
+    case $line in
+      *'"quantized":true'*) flag=1 ;;
+      *'"quantized":false'*) flag= ;;
+      *'"key":"'"$3"'"'*)
+        [[ -n $flag ]]
+        return
+        ;;
+    esac
+  done < <("$tool" --describe --model="$1" ${2:+--section="$2"} 2> /dev/null)
+  return 1
+}
+
 for backend in $backends; do
+  if [[ $backend == npu_fp32 ]] && {
+    quantized "$model" "${SECTION:-}" decode ||
+      { [[ -n $drafter ]] &&
+        quantized "$drafter" "${DRAFTER_SECTION:-}" mtp_step; }
+  }; then
+    echo "skip npu_fp32: a quantized model runs with BF16 activations only"
+    continue
+  fi
   case $backend in
     cpu) tolerance=1e-3 consistent=1e-4 ;;
     npu_fp32) tolerance=1e-3 consistent=1e-3 ;;

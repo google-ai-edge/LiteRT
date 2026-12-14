@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
@@ -51,6 +52,7 @@
 #include "litert/vendors/nvidia/tools/signature_check.h"
 #include "litert/vendors/nvidia/tools/signature_check_index.h"
 #include "litert/vendors/nvidia/tools/signature_check_model.h"
+#include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/delegates/xnnpack/xnnpack_delegate.h"
 
 namespace litert::nvidia::signature_check {
@@ -110,25 +112,135 @@ float Draw(uint32_t seed, uint32_t stream, uint32_t token, uint32_t column) {
 // Running
 // ---------------------------------------------------------------------------
 
-Expected<std::string> Bytes(TensorBuffer& buffer) {
+// Where `buffer` holds each element of its tensor (ElementPlaces): empty for
+// a buffer in its tensor's order, which is every buffer but one whose layout
+// has strides. The files of a run and what a run writes into a buffer are in
+// the tensor's order, whatever the buffer's.
+Expected<std::vector<size_t>> Places(TensorBuffer& buffer) {
+  LITERT_ASSIGN_OR_RETURN(const auto type, buffer.TensorType());
+  const auto layout = type.Layout();
+  if (!layout.HasStrides()) {
+    return std::vector<size_t>();
+  }
+  const auto dims = layout.Dimensions();
+  const auto strides = layout.Strides();
+  return ElementPlaces(std::vector<int32_t>(dims.begin(), dims.end()),
+                       std::vector<uint32_t>(strides.begin(), strides.end()));
+}
+
+// The bytes of an element of a buffer of `size` bytes with a place for each
+// of `places`.
+Expected<size_t> ElementSize(size_t size, const std::vector<size_t>& places) {
+  if (size % places.size() != 0) {
+    return Invalid(absl::StrCat("a buffer of ", size, " bytes does not hold ",
+                                places.size(), " elements"));
+  }
+  return size / places.size();
+}
+
+// The bytes of the tensor of `buffer`. A buffer that holds fewer is a float
+// cache that its engine keeps in 16 bits: what it holds is not the tensor.
+Expected<size_t> TensorSize(TensorBuffer& buffer) {
   LITERT_ASSIGN_OR_RETURN(const size_t size, buffer.PackedSize());
+  LITERT_ASSIGN_OR_RETURN(const size_t held, buffer.Size());
+  if (held < size) {
+    return Invalid(absl::StrCat(
+        "the buffer holds ", held, " bytes of a tensor of ", size,
+        ": a cache that its engine stores in 16 bits "
+        "(LITERT_NVIDIA_TENSORRT_CACHE_STORAGE=native keeps the tensor's "
+        "type)"));
+  }
+  return size;
+}
+
+}  // namespace
+
+Expected<std::vector<size_t>> ElementPlaces(
+    const std::vector<int32_t>& dims, const std::vector<uint32_t>& strides) {
+  if (dims.size() != strides.size()) {
+    return Invalid("A layout has a stride per dimension");
+  }
+  size_t count = 1;
+  for (const int32_t dim : dims) {
+    if (dim <= 0) return Invalid("A layout with strides has a static shape");
+    count *= static_cast<size_t>(dim);
+  }
+  std::vector<size_t> places(count);
+  std::vector<bool> taken(count, false);
+  std::vector<int32_t> at(dims.size(), 0);
+  bool in_order = true;
+  for (size_t element = 0; element < count; ++element) {
+    size_t place = 0;
+    for (size_t d = 0; d < dims.size(); ++d) {
+      place += static_cast<size_t>(at[d]) * strides[d];
+    }
+    if (place >= count || taken[place]) {
+      return Invalid("The strides of a layout are not of its shape");
+    }
+    taken[place] = true;
+    places[element] = place;
+    in_order = in_order && place == element;
+    for (size_t d = dims.size(); d-- > 0;) {
+      if (++at[d] < dims[d]) break;
+      at[d] = 0;
+    }
+  }
+  if (in_order) places.clear();
+  return places;
+}
+
+Expected<std::string> ReadBuffer(TensorBuffer& buffer) {
+  LITERT_ASSIGN_OR_RETURN(const size_t size, TensorSize(buffer));
+  LITERT_ASSIGN_OR_RETURN(const auto places, Places(buffer));
   LITERT_ASSIGN_OR_RETURN(auto lock,
                           TensorBufferScopedLock::Create<const uint8_t>(
                               buffer, TensorBuffer::LockMode::kRead));
-  return std::string(reinterpret_cast<const char*>(lock.second), size);
+  const char* held = reinterpret_cast<const char*>(lock.second);
+  if (places.empty()) {
+    return std::string(held, size);
+  }
+  LITERT_ASSIGN_OR_RETURN(const size_t element, ElementSize(size, places));
+  std::string bytes(size, '\0');
+  for (size_t i = 0; i < places.size(); ++i) {
+    std::memcpy(&bytes[i * element], held + places[i] * element, element);
+  }
+  return bytes;
 }
 
-Expected<void> Write(TensorBuffer& buffer, const void* data, size_t size) {
-  LITERT_ASSIGN_OR_RETURN(const size_t packed, buffer.PackedSize());
+Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data,
+                           size_t size) {
+  LITERT_ASSIGN_OR_RETURN(const size_t packed, TensorSize(buffer));
   if (packed != size) {
     return Invalid(
         absl::StrCat("the buffer holds ", packed, " bytes, not ", size));
   }
+  LITERT_ASSIGN_OR_RETURN(const auto places, Places(buffer));
   LITERT_ASSIGN_OR_RETURN(auto lock,
                           TensorBufferScopedLock::Create<uint8_t>(
                               buffer, TensorBuffer::LockMode::kWrite));
-  std::memcpy(lock.second, data, size);
+  if (places.empty()) {
+    std::memcpy(lock.second, data, size);
+    return {};
+  }
+  LITERT_ASSIGN_OR_RETURN(const size_t element, ElementSize(size, places));
+  for (size_t i = 0; i < places.size(); ++i) {
+    std::memcpy(lock.second + places[i] * element,
+                static_cast<const char*>(data) + i * element, element);
+  }
   return {};
+}
+
+namespace {
+
+// Gives the variable `name` of the environment the value `value` unless it
+// has one that is not empty, and returns the value it then has.
+std::string SetUnlessSet(const char* name, const std::string& value) {
+  const char* have = std::getenv(name);
+  if (have != nullptr && have[0] != '\0') {
+    return have;
+  }
+  setenv(name, value.c_str(), /*overwrite=*/1);
+  return value;
 }
 
 // Whether `name` matches `pattern`, in which `*` is any run of characters.
@@ -178,6 +290,21 @@ class Session {
   Expected<void> Compile(const std::vector<std::string>& signatures) {
     std::vector<EnvironmentOptions::Option> env_options;
     if (options_.npu) {
+      // The plugin maps the weights of some ops from the model's file, into
+      // a store that it keeps with its engines: it needs the file and a
+      // directory, and compiles no partition with such an op without both.
+      // What the environment names stands; an empty value names nothing, as
+      // the plugin reads it.
+      const std::string cache = options_.out_dir + "/aot_cache";
+      const std::string model_path =
+          SetUnlessSet(kAotModelPathVariable, options_.model);
+      const std::string cache_dir = SetUnlessSet(kAotCacheDirVariable, cache);
+      if (cache_dir == cache) {
+        std::error_code error;
+        std::filesystem::create_directories(cache, error);
+      }
+      ABSL_LOG(INFO) << kAotModelPathVariable << "=" << model_path << " "
+                     << kAotCacheDirVariable << "=" << cache_dir;
       env_options.push_back({EnvironmentOptions::Tag::kDispatchLibraryDir,
                              options_.runtime_libs.c_str()});
       env_options.push_back({EnvironmentOptions::Tag::kCompilerPluginLibraryDir,
@@ -371,12 +498,15 @@ class Session {
         for (int b = 0; b < banks; ++b) {
           LITERT_ASSIGN_OR_RETURN(auto buffer,
                                   model_->CreateInputBuffer(key, name));
-          LITERT_ASSIGN_OR_RETURN(const size_t size, buffer.PackedSize());
+          // No more than the buffer holds: a float cache that its engine
+          // stores in 16 bits has a buffer of half its tensor's bytes.
+          LITERT_ASSIGN_OR_RETURN(const size_t packed, buffer.PackedSize());
+          LITERT_ASSIGN_OR_RETURN(const size_t held, buffer.Size());
           {
             LITERT_ASSIGN_OR_RETURN(
                 auto lock, TensorBufferScopedLock::Create<uint8_t>(
                                buffer, TensorBuffer::LockMode::kWrite));
-            std::memset(lock.second, 0, size);
+            std::memset(lock.second, 0, std::min(packed, held));
           }
           state.banks.push_back(std::move(buffer));
         }
@@ -467,7 +597,7 @@ class Session {
                 ? 0.0f
                 : static_cast<float>(part(token) - part(options_.eos_token));
       }
-      return Write(buffer, values.data(), count * sizeof(float));
+      return WriteBuffer(buffer, values.data(), count * sizeof(float));
     }
     if (name == "hidden") {
       if (element != ElementType::Float32 || !wide) return unexpected;
@@ -484,7 +614,7 @@ class Session {
         }
         values.replace(r * row_bytes, row_bytes, row);
       }
-      return Write(buffer, values.data(), values.size());
+      return WriteBuffer(buffer, values.data(), values.size());
     }
     const bool tokens =
         name == "tokens" || name == "token_ids" || name == "input_tokens";
@@ -504,7 +634,7 @@ class Session {
                     : slots ? (real ? (position + r) % ring : -1)
                             : position + std::min(r, rows.valid - 1);
       }
-      return Write(buffer, values.data(), count * sizeof(int32_t));
+      return WriteBuffer(buffer, values.data(), count * sizeof(int32_t));
     }
     if (name == "mask" || name == "attn_mask") {
       if (dims.size() != 4 || dims[2] != rows.width ||
@@ -530,21 +660,21 @@ class Session {
       if (element == ElementType::Bool) {
         std::vector<uint8_t> values(count);
         for (size_t i = 0; i < count; ++i) values[i] = attends(i) ? 1 : 0;
-        return Write(buffer, values.data(), count);
+        return WriteBuffer(buffer, values.data(), count);
       }
       if (element != ElementType::Float32) return unexpected;
       std::vector<float> values(count);
       for (size_t i = 0; i < count; ++i) {
         values[i] = attends(i) ? 0.0f : options_.masked_value;
       }
-      return Write(buffer, values.data(), count * sizeof(float));
+      return WriteBuffer(buffer, values.data(), count * sizeof(float));
     }
     if (name == "param_tensor") {
       if (element != ElementType::Int32 || count < 3) return unexpected;
       std::vector<int32_t> values(count, 0);
       values[0] = position;
       values[1] = values[2] = position + rows.valid;
-      return Write(buffer, values.data(), count * sizeof(int32_t));
+      return WriteBuffer(buffer, values.data(), count * sizeof(int32_t));
     }
     return Invalid("there is no rule to fill input " + name);
   }
@@ -618,7 +748,8 @@ class Session {
                        (carried ? ", which is no state to carry" : ""));
       }
       LITERT_ASSIGN_OR_RETURN(const std::string bytes, ReadFile(file->second));
-      if (auto written = Write(*buffer, bytes.data(), bytes.size()); !written) {
+      if (auto written = WriteBuffer(*buffer, bytes.data(), bytes.size());
+          !written) {
         return Invalid(absl::StrCat("input ", name, " from ", file->second,
                                     ": ", written.Error().Message()));
       }
@@ -689,7 +820,8 @@ class Session {
                        << " bytes, not written";
         continue;
       }
-      LITERT_ASSIGN_OR_RETURN(const std::string bytes, Bytes(io->outputs[i]));
+      LITERT_ASSIGN_OR_RETURN(const std::string bytes,
+                              ReadBuffer(io->outputs[i]));
       if (carries) {
         const size_t row_bytes = bytes.size() / rows.width;
         carried_ = bytes.substr((rows.valid - 1) * row_bytes, row_bytes);
@@ -726,10 +858,11 @@ class Session {
       if (state == states_.end()) {
         return Invalid(io->output_names[i] + " has no state " + name);
       }
-      LITERT_ASSIGN_OR_RETURN(const std::string bytes, Bytes(io->outputs[i]));
+      LITERT_ASSIGN_OR_RETURN(const std::string bytes,
+                              ReadBuffer(io->outputs[i]));
       State& s = state->second;
       LITERT_RETURN_IF_ERROR(
-          Write(s.banks[s.current], bytes.data(), bytes.size()));
+          WriteBuffer(s.banks[s.current], bytes.data(), bytes.size()));
       restored_.insert(name);
     }
     if (restored_.empty()) {

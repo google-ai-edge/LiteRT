@@ -146,7 +146,27 @@ void AppendTensors(
   }
 }
 
-// `"model_type":..,"external_weights":[..],"signatures":[..]` of a model.
+// Whether a tensor of the model has quantization parameters: a scale, or
+// the details of another scheme (the scales of blocks).
+bool IsQuantized(const tflite::Model& model) {
+  if (model.subgraphs() == nullptr) return false;
+  for (const auto* graph : *model.subgraphs()) {
+    if (graph->tensors() == nullptr) continue;
+    for (const auto* tensor : *graph->tensors()) {
+      const auto* quantization = tensor->quantization();
+      if (quantization == nullptr) continue;
+      if ((quantization->scale() != nullptr &&
+           quantization->scale()->size() != 0) ||
+          quantization->details_type() != tflite::QuantizationDetails_NONE) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// `"model_type":..,"external_weights":[..],"quantized":..,"signatures":[..]`
+// of a model.
 std::string DescribeModel(const tflite::Model& model, const std::string& type) {
   std::string json =
       absl::StrCat("\"model_type\":", Quoted(type), ",\"external_weights\":[");
@@ -155,7 +175,9 @@ std::string DescribeModel(const tflite::Model& model, const std::string& type) {
     absl::StrAppend(&json, first ? "" : ",", Quoted(group));
     first = false;
   }
-  absl::StrAppend(&json, "],\"signatures\":[");
+  absl::StrAppend(&json,
+                  "],\"quantized\":", IsQuantized(model) ? "true" : "false",
+                  ",\"signatures\":[");
   first = true;
   for (const auto* signature : SignaturesOf(model)) {
     const auto* graph = model.subgraphs()->Get(signature->subgraph_index());

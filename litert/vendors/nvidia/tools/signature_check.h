@@ -64,9 +64,12 @@
 // section of the model type `section`, or, by default, the first model
 // section that has the trajectory's first signature. The weight sections the
 // model names (its external buffer groups) are resolved as LiteRT-LM resolves
-// them. The file is mapped, not read. Through the plugin,
-// LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH must name the same file: the plugin
-// maps the weights of some ops from it.
+// them. The file is mapped, not read. The plugin maps the weights of some ops
+// from the file, into a store it keeps with its engines: a run through the
+// plugin sets LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH to the file and
+// LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR to OUT_DIR/aot_cache, each unless the
+// environment has a value for it that is not empty (then the path must name
+// the same file).
 //
 // A run through the plugin fails if no op of the model went to it: LiteRT
 // runs a model whose plugin did not load on the CPU, without a word.
@@ -81,17 +84,28 @@
 // call before left.
 //
 // A run writes OUT_DIR/index.jsonl, one line per tensor of each call, and
-// the tensors' packed bytes (signature_check_index.h). A call that fails, or
-// a model that does not load, is one line with its error; the run goes on
-// and fails at the end.
+// the tensors' packed bytes (signature_check_index.h), in the order of the
+// tensor's shape whatever the order its buffer holds them in (a layout with
+// strides: the dispatch library's sequence-major value caches). A call that
+// fails, or a model that does not load, is one line with its error; the run
+// goes on and fails at the end.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_tensor_buffer.h"
 
 namespace litert::nvidia::signature_check {
+
+// The variables of the plugin's weight store that a run through the plugin
+// sets when the environment has not.
+inline constexpr char kAotModelPathVariable[] =
+    "LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH";
+inline constexpr char kAotCacheDirVariable[] =
+    "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR";
 
 struct RunOptions {
   std::string model;         // a .tflite file or a LiteRT-LM container
@@ -122,10 +136,28 @@ struct RunOptions {
 
 Expected<void> Run(const RunOptions& options);
 
+// Where a buffer holds each element of a tensor of the shape `dims`, by the
+// tensor's order, when the buffer's layout has `strides` (in elements, one
+// per dimension): the dispatch library holds some value caches sequence-major
+// ([1, H, S, D] for the model's [1, H, D, S]) and says so with strides. Empty
+// when the buffer's order is the tensor's. An error when the strides do not
+// give every element a place of its own in the buffer.
+Expected<std::vector<size_t>> ElementPlaces(
+    const std::vector<int32_t>& dims, const std::vector<uint32_t>& strides);
+
+// The packed bytes of the tensor that `buffer` holds, in the order of the
+// tensor's shape whatever the buffer's (ElementPlaces), and the writing of
+// such bytes into it. An error for a buffer smaller than its tensor: a float
+// cache that its engine stores in 16 bits.
+Expected<std::string> ReadBuffer(TensorBuffer& buffer);
+Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data, size_t size);
+
 // JSON of what `model` holds: a container's sections and, for each model
 // (for the one of type `section` only, if not empty), its external weight
-// groups and its signatures with every input's and output's name, type and
-// shape.
+// groups, whether it is quantized (a tensor of it has quantization
+// parameters: through the plugin such a model runs with 16-bit activations
+// only) and its
+// signatures with every input's and output's name, type and shape.
 Expected<std::string> Describe(const std::string& model,
                                const std::string& section);
 
