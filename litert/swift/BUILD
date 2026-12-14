@@ -93,7 +93,6 @@ swift_interop_hint(
 swift_library(
     name = "LiteRT_Swift",
     srcs = glob(["Sources/LiteRT/*.swift"]),
-    copts = ["-enable-testing"],
     module_name = "LiteRT",
     deps = [
         ":CLiteRT_objc",

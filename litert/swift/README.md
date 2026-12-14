@@ -290,7 +290,8 @@ The main targets in `//litert/swift` are:
 Run the tests:
 
 ```shell
-bazel test //litert/swift:LiteRT_Swift_Tests
+bazel test --features=swift.enable_testing \
+  //litert/swift:LiteRT_Swift_Tests
 bazel test //litert/swift/Tests/TensorFlowLite:Tests
 ```
 
