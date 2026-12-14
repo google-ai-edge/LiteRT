@@ -26,7 +26,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include <cuda.h>
 #include "cuda_runtime_api.h"
 #include "litert/c/litert_common.h"
@@ -99,10 +101,18 @@ const DriverApi* GetDriverApi() {
   return api;
 }
 
+// Invokes a CUDA driver entry point resolved via dlsym / GetProcAddress without
+// CFI checks, since host driver libraries lack Clang kCFI type hashes.
+template <typename Fn, typename... Args>
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI decltype(auto) CallDriver(Fn fn,
+                                                         Args&&... args) {
+  return fn(std::forward<Args>(args)...);
+}
+
 Unexpected DriverError(const DriverApi& api, const char* call,
                        CUresult result) {
   const char* name = nullptr;
-  api.get_error_name(result, &name);
+  CallDriver(api.get_error_name, result, &name);
   return Error(kLiteRtStatusErrorRuntimeFailure,
                std::string(call) + " failed: " +
                    (name != nullptr ? name : "unknown CUDA driver error"));
@@ -133,15 +143,15 @@ Expected<uint64_t> CudaVmmGranule() {
   }
   LITERT_ASSIGN_OR_RETURN(auto properties, AllocationProperties());
   size_t granule = 0;
-  CUresult result = api->get_allocation_granularity(
-      &granule, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+  CUresult result = CallDriver(api->get_allocation_granularity, &granule,
+                               &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
   if (result == CUDA_ERROR_NOT_INITIALIZED ||
       result == CUDA_ERROR_INVALID_CONTEXT) {
     // The first device call of the process: let the runtime library
     // initialize the driver and the context of this thread.
     if (cudaDeviceSynchronize() == cudaSuccess) {
-      result = api->get_allocation_granularity(
-          &granule, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+      result = CallDriver(api->get_allocation_granularity, &granule,
+                          &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
     }
   }
   if (result != CUDA_SUCCESS) {
@@ -169,25 +179,25 @@ Expected<std::unique_ptr<CudaVmmBlock>> CudaVmmBlock::Create(uint64_t size) {
   std::unique_ptr<CudaVmmBlock> block(new CudaVmmBlock());
   block->size_ = size;
   CUcontext context = nullptr;
-  CUresult result = api->context_get_current(&context);
+  CUresult result = CallDriver(api->context_get_current, &context);
   if (result != CUDA_SUCCESS || context == nullptr) {
     return Error(kLiteRtStatusErrorRuntimeFailure,
                  "The thread has no current CUDA context");
   }
   block->context_ = context;
   CUmemGenericAllocationHandle handle = 0;
-  result = api->create(&handle, size, &properties, 0);
+  result = CallDriver(api->create, &handle, size, &properties, 0);
   if (result != CUDA_SUCCESS) {
     return DriverError(*api, "cuMemCreate", result);
   }
   block->handle_ = handle;
   CUdeviceptr address = 0;
-  result = api->address_reserve(&address, size, granule, 0, 0);
+  result = CallDriver(api->address_reserve, &address, size, granule, 0, 0);
   if (result != CUDA_SUCCESS) {
     return DriverError(*api, "cuMemAddressReserve", result);
   }
   block->address_ = address;
-  result = api->map(address, size, 0, handle, 0);
+  result = CallDriver(api->map, address, size, 0, handle, 0);
   if (result != CUDA_SUCCESS) {
     return DriverError(*api, "cuMemMap", result);
   }
@@ -195,7 +205,7 @@ Expected<std::unique_ptr<CudaVmmBlock>> CudaVmmBlock::Create(uint64_t size) {
   CUmemAccessDesc access{};
   access.location = properties.location;
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  result = api->set_access(address, size, &access, 1);
+  result = CallDriver(api->set_access, address, size, &access, 1);
   if (result != CUDA_SUCCESS) {
     return DriverError(*api, "cuMemSetAccess", result);
   }
@@ -209,21 +219,21 @@ CudaVmmBlock::~CudaVmmBlock() {
   }
   // The thread that destroys the block may never have used CUDA: release it
   // in the context it was created in.
-  if (api->context_push_current(static_cast<CUcontext>(context_)) !=
+  if (CallDriver(api->context_push_current, static_cast<CUcontext>(context_)) !=
       CUDA_SUCCESS) {
     return;
   }
   if (mapped_) {
-    api->unmap(address_, size_);
+    CallDriver(api->unmap, address_, size_);
   }
   if (address_ != 0) {
-    api->address_free(address_, size_);
+    CallDriver(api->address_free, address_, size_);
   }
   if (handle_ != 0) {
-    api->release(handle_);
+    CallDriver(api->release, handle_);
   }
   CUcontext popped = nullptr;
-  api->context_pop_current(&popped);
+  CallDriver(api->context_pop_current, &popped);
 }
 
 Expected<std::unique_ptr<CudaVmmRange>> CudaVmmRange::Create(uint64_t size) {
@@ -240,14 +250,14 @@ Expected<std::unique_ptr<CudaVmmRange>> CudaVmmRange::Create(uint64_t size) {
   std::unique_ptr<CudaVmmRange> range(new CudaVmmRange());
   range->granule_ = granule;
   CUcontext context = nullptr;
-  CUresult result = api->context_get_current(&context);
+  CUresult result = CallDriver(api->context_get_current, &context);
   if (result != CUDA_SUCCESS || context == nullptr) {
     return Error(kLiteRtStatusErrorRuntimeFailure,
                  "The thread has no current CUDA context");
   }
   range->context_ = context;
   CUdeviceptr address = 0;
-  result = api->address_reserve(&address, size, granule, 0, 0);
+  result = CallDriver(api->address_reserve, &address, size, granule, 0, 0);
   if (result != CUDA_SUCCESS) {
     return DriverError(*api, "cuMemAddressReserve", result);
   }
@@ -263,8 +273,8 @@ Expected<void> CudaVmmRange::Map(uint64_t offset, const CudaVmmBlock& block) {
                  "A block must fit the range at a multiple of the granule");
   }
   const DriverApi* api = GetDriverApi();
-  const CUresult result =
-      api->map(address_ + offset, block.size(), 0, block.handle(), 0);
+  const CUresult result = CallDriver(api->map, address_ + offset, block.size(),
+                                     0, block.handle(), 0);
   if (result != CUDA_SUCCESS) {
     return DriverError(*api, "cuMemMap", result);
   }
@@ -278,7 +288,8 @@ Expected<void> CudaVmmRange::EnableAccess() {
   access.location = properties.location;
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
   const DriverApi* api = GetDriverApi();
-  const CUresult result = api->set_access(address_, size_, &access, 1);
+  const CUresult result =
+      CallDriver(api->set_access, address_, size_, &access, 1);
   if (result != CUDA_SUCCESS) {
     return DriverError(*api, "cuMemSetAccess", result);
   }
@@ -290,18 +301,18 @@ CudaVmmRange::~CudaVmmRange() {
   if (api == nullptr || context_ == nullptr) {
     return;
   }
-  if (api->context_push_current(static_cast<CUcontext>(context_)) !=
+  if (CallDriver(api->context_push_current, static_cast<CUcontext>(context_)) !=
       CUDA_SUCCESS) {
     return;
   }
   for (const auto& [offset, size] : mappings_) {
-    api->unmap(address_ + offset, size);
+    CallDriver(api->unmap, address_ + offset, size);
   }
   if (address_ != 0) {
-    api->address_free(address_, size_);
+    CallDriver(api->address_free, address_, size_);
   }
   CUcontext popped = nullptr;
-  api->context_pop_current(&popped);
+  CallDriver(api->context_pop_current, &popped);
 }
 
 }  // namespace litert::nvidia

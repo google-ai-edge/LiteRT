@@ -473,6 +473,7 @@ cc_test(
     }),
     deps = [
         ":accelerator_memory_monitor",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",

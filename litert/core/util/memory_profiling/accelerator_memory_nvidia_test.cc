@@ -32,10 +32,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -60,6 +62,13 @@ using CUdevice = int;
 using CUcontext = struct CUctx_st*;
 using CUdeviceptr = uint64_t;
 constexpr CUresult kCudaSuccess = 0;
+
+// Invokes a CUDA driver entry point resolved via dlsym without CFI checks,
+// since host libcuda.so.1 lacks Clang kCFI type hashes.
+template <typename Fn, typename... Args>
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI decltype(auto) CallCuda(Fn fn, Args&&... args) {
+  return fn(std::forward<Args>(args)...);
+}
 
 // A CUDA context on device 0 holding one framebuffer allocation.
 class CudaAllocation {
@@ -94,19 +103,21 @@ class CudaAllocation {
       return nullptr;
     }
     CUdevice device = 0;
-    if (CUresult r = init(0); r != kCudaSuccess) {
+    if (CUresult r = CallCuda(init, 0); r != kCudaSuccess) {
       *skip_reason = absl::StrCat("cuInit failed: ", r);
       return nullptr;
     }
-    if (CUresult r = device_get(&device, 0); r != kCudaSuccess) {
+    if (CUresult r = CallCuda(device_get, &device, 0); r != kCudaSuccess) {
       *skip_reason = absl::StrCat("cuDeviceGet failed: ", r);
       return nullptr;
     }
-    if (CUresult r = ctx_create(&self->ctx_, 0, device); r != kCudaSuccess) {
+    if (CUresult r = CallCuda(ctx_create, &self->ctx_, 0, device);
+        r != kCudaSuccess) {
       *skip_reason = absl::StrCat("cuCtxCreate failed: ", r);
       return nullptr;
     }
-    if (CUresult r = mem_alloc(&self->ptr_, bytes); r != kCudaSuccess) {
+    if (CUresult r = CallCuda(mem_alloc, &self->ptr_, bytes);
+        r != kCudaSuccess) {
       *skip_reason = absl::StrCat("cuMemAlloc failed: ", r);
       return nullptr;
     }
@@ -114,8 +125,8 @@ class CudaAllocation {
   }
 
   ~CudaAllocation() {
-    if (ptr_ != 0) mem_free_(ptr_);
-    if (ctx_ != nullptr) ctx_destroy_(ctx_);
+    if (ptr_ != 0) CallCuda(mem_free_, ptr_);
+    if (ctx_ != nullptr) CallCuda(ctx_destroy_, ctx_);
   }
 
  private:
