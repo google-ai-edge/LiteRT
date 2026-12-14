@@ -319,3 +319,31 @@ cc_binary(
         "@flatbuffers",
     ],
 )
+
+# What a run of signature_check leaves in its directory, and the comparison
+# of two runs (signature_check.h).
+cc_library(
+    name = "signature_check_lib",
+    srcs = [
+        "signature_check_compare.cc",
+        "signature_check_index.h",
+    ],
+    hdrs = ["signature_check.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "signature_check_test",
+    srcs = ["signature_check_test.cc"],
+    deps = [
+        ":signature_check_lib",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
