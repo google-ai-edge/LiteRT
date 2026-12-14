@@ -31,10 +31,11 @@
 #include "litert/cc/litert_element_type.h"
 #include "litert/compiler/cc/litert_model.h"
 
-// The readers of a recurrent state of a linear-attention layer: the state of
-// an odml.gated_delta_block, or the shift register of an
-// odml.short_conv_step. Such a state is an FP32 input of the graph, and the
-// composite's second output is its updated value.
+// The readers of a recurrent state of a linear-attention layer or a QSA
+// indexer ring: the state of an odml.gated_delta_block, the shift register of
+// an odml.short_conv_step, or the incomplete-block ring of an
+// odml.qsa_indexer_update. Linear-attention states are FP32 inputs of the
+// graph; a QSA indexer ring is an FP16 or FP32 input of the graph.
 //
 // A graph that takes one step has one reader per state, the composite, whose
 // plugin then updates the state in place. A graph that takes several rows and
@@ -45,7 +46,10 @@
 //   * the state of a convolution by the odml.short_conv_step and by the
 //     windows of its shift register: CONCATENATION(state, x) along the rows,
 //     x being the rows the convolution reads, and one SLICE of it, of the
-//     state's shape, per state it gives.
+//     state's shape, per state it gives;
+//   * the ring of an indexer by the odml.qsa_indexer_update and by one or
+//     more chains of SELECT_V2 steps that write single runtime [1, 1, D] rows
+//     into the ring and leave as graph outputs.
 // Each of those readers takes the graph's input, and the updated states leave
 // through outputs of their own: such a state is updated out of place.
 //
@@ -68,16 +72,20 @@ enum class StateReaders {
   // One odml.short_conv_step, reading it as its state, and windows of the
   // shift register (IsStateWindow).
   kStateAndWindows,
+  // One odml.qsa_indexer_update, reading it as its ring state, and SELECT_V2
+  // step chains writing single runtime rows into the ring.
+  kQsaRingAndSteps,
   // Anything else.
   kOther,
 };
 
-// The operand of an odml.gated_delta_block and of an odml.short_conv_step
-// that is the state, and the axis of a convolution's rows, which is that of
-// its channels-last state's taps.
+// The operand of an odml.gated_delta_block, an odml.short_conv_step, or an
+// odml.qsa_indexer_update that is the state, and the row axis of a
+// convolution's channels-last state.
 inline constexpr LiteRtParamIndex kGatedDeltaBlockStateOperand = 5;
 inline constexpr LiteRtParamIndex kShortConvStateOperand = 1;
 inline constexpr int kShortConvRowAxis = 1;
+inline constexpr LiteRtParamIndex kQsaIndexerRingOperand = 2;
 
 namespace state_readers_internal {
 
@@ -95,6 +103,12 @@ inline bool IsComposite(const litert::compiler::Op& op, const char* name) {
 
 inline bool IsUnquantizedFloat32(const litert::compiler::Tensor& tensor) {
   return tensor.ElementType() == litert::ElementType::Float32 &&
+         tensor.QTypeId() == kLiteRtQuantizationNone;
+}
+
+inline bool IsUnquantizedFloat32Or16(const litert::compiler::Tensor& tensor) {
+  return (tensor.ElementType() == litert::ElementType::Float32 ||
+          tensor.ElementType() == litert::ElementType::Float16) &&
          tensor.QTypeId() == kLiteRtQuantizationNone;
 }
 
@@ -146,6 +160,86 @@ inline bool IsWindowState(const litert::compiler::Op& op,
          begin[kShortConvRowAxis] >= 0 && begin[kShortConvRowAxis] <= rows &&
          IsUnquantizedFloat32(given) && Rank3Dims(given) == state &&
          given.Uses().empty() && given.IsSubgraphOutput();
+}
+
+// Whether `k_row` is a runtime single-row tensor [1, 1, D] of `ring_type`
+// (unquantized). Does not walk producers, so the predicate holds unchanged
+// when an island cut places the row's producer outside the island.
+inline bool IsQsaRingKeyRow(const litert::compiler::Tensor& k_row,
+                            const std::vector<int32_t>& ring_dims,
+                            litert::ElementType ring_type) {
+  return !k_row.HasWeights() && k_row.ElementType() == ring_type &&
+         k_row.QTypeId() == kLiteRtQuantizationNone &&
+         Rank3Dims(k_row) ==
+             std::vector<int32_t>{ring_dims[0], 1, ring_dims[2]};
+}
+
+// Whether `mask` is an unquantized bool mask broadcastable to `ring_dims`
+// ([1, R, 1] or [1, R, D]).
+inline bool IsQsaRingStepMask(const litert::compiler::Tensor& mask,
+                              const std::vector<int32_t>& ring_dims) {
+  if (mask.ElementType() != litert::ElementType::Bool ||
+      mask.QTypeId() != kLiteRtQuantizationNone) {
+    return false;
+  }
+  const auto dims = Rank3Dims(mask);
+  return !dims.empty() && (dims[0] == 1 || dims[0] == ring_dims[0]) &&
+         dims[1] == ring_dims[1] && (dims[2] == 1 || dims[2] == ring_dims[2]);
+}
+
+// Whether `op` is a SELECT_V2(mask, k_row, prev_ring) step writing one runtime
+// row into `prev_ring`.
+inline bool IsQsaRingStep(const litert::compiler::Op& op,
+                          const litert::compiler::Tensor& prev_ring,
+                          const std::vector<int32_t>& ring_dims,
+                          litert::ElementType ring_type) {
+  if (op.Code() != kLiteRtOpCodeTflSelectV2 || op.Inputs().size() != 3 ||
+      op.Outputs().size() != 1 || op.Inputs()[2].Get() != prev_ring.Get()) {
+    return false;
+  }
+  const auto out = op.Outputs()[0];
+  return IsQsaRingStepMask(op.Inputs()[0], ring_dims) &&
+         IsQsaRingKeyRow(op.Inputs()[1], ring_dims, ring_type) &&
+         out.ElementType() == ring_type &&
+         out.QTypeId() == kLiteRtQuantizationNone &&
+         Rank3Dims(out) == ring_dims;
+}
+
+// Validates and collects a tree/chain of SELECT_V2 ring steps starting from
+// `step` (reading `prev_ring`) in topological order. Every leaf output must be
+// a graph output, and every non-leaf consumer must be another ring step reading
+// it at operand 2.
+inline bool CollectQsaRingSteps(const litert::compiler::Tensor& prev_ring,
+                                const std::vector<int32_t>& ring_dims,
+                                litert::ElementType ring_type,
+                                const litert::compiler::Op& step,
+                                std::vector<LiteRtOp>& found,
+                                std::unordered_set<LiteRtOp>& visited) {
+  if (!visited.insert(step.Get()).second ||
+      !IsQsaRingStep(step, prev_ring, ring_dims, ring_type)) {
+    return false;
+  }
+  found.push_back(step.Get());
+  const auto out = step.Outputs()[0];
+  const auto uses = out.Uses();
+  if (uses.empty()) {
+    return out.IsSubgraphOutput();
+  }
+  for (const auto& use : uses) {
+    if (use.user_arg_ind != 2 ||
+        !CollectQsaRingSteps(out, ring_dims, ring_type, use.user, found,
+                             visited)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool OpInIsland(LiteRtOp op,
+                       const std::unordered_map<LiteRtOp, size_t>& island_of,
+                       size_t target_island) {
+  const auto it = island_of.find(op);
+  return it != island_of.end() && it->second == target_island;
 }
 
 }  // namespace state_readers_internal
@@ -202,60 +296,106 @@ inline bool IsStateWindow(const litert::compiler::Op& op,
 }
 
 // What reads `state`. One reader is kSole whatever the state is, as the
-// plugins of the composites have always asked; the other kinds are of an
-// unquantized FP32 input of the graph. The readers are told by their form
-// alone: whether the engine takes each of them is not asked. With
-// kStateAndWindows, `windows` (when given) gets the windows.
+// plugins of the composites have always asked; the linear-attention kinds are
+// of an unquantized FP32 input of the graph, and kQsaRingAndSteps is of an
+// unquantized FP16 or FP32 input of the graph. The readers are told by their
+// form alone: whether the engine takes each of them is not asked. With
+// kStateAndWindows, `windows` (when given) gets the windows; with
+// kQsaRingAndSteps, `windows` (when given) gets the SELECT_V2 step ops in
+// topological order.
 inline StateReaders ClassifyStateReaders(
     const litert::compiler::Tensor& state,
     std::vector<LiteRtOp>* windows = nullptr) {
+  using state_readers_internal::CollectQsaRingSteps;
   using state_readers_internal::IsComposite;
+  using state_readers_internal::IsUnquantizedFloat32;
+  using state_readers_internal::IsUnquantizedFloat32Or16;
+  using state_readers_internal::Rank3Dims;
   const auto uses = state.Uses();
   if (uses.size() == 1) {
     return StateReaders::kSole;
   }
   if (uses.empty() || !state.IsSubgraphInput() ||
-      !state_readers_internal::IsUnquantizedFloat32(state)) {
+      !IsUnquantizedFloat32Or16(state)) {
     return StateReaders::kOther;
   }
-  bool blocks = true;
-  for (const auto& use : uses) {
-    blocks = blocks && IsComposite(use.user, "odml.gated_delta_block") &&
-             use.user_arg_ind == kGatedDeltaBlockStateOperand &&
-             use.user.Outputs().size() == 2 &&
-             use.user.Outputs()[1].Uses().empty();
+  if (IsUnquantizedFloat32(state)) {
+    bool blocks = true;
+    for (const auto& use : uses) {
+      blocks = blocks && IsComposite(use.user, "odml.gated_delta_block") &&
+               use.user_arg_ind == kGatedDeltaBlockStateOperand &&
+               use.user.Outputs().size() == 2 &&
+               use.user.Outputs()[1].Uses().empty();
+    }
+    if (blocks) {
+      return StateReaders::kSharedBlocks;
+    }
+    const litert::compiler::Tensor::TensorUse* conv = nullptr;
+    for (const auto& use : uses) {
+      if (!IsComposite(use.user, "odml.short_conv_step")) {
+        continue;
+      }
+      if (conv != nullptr || use.user_arg_ind != kShortConvStateOperand) {
+        return StateReaders::kOther;
+      }
+      conv = &use;
+    }
+    if (conv != nullptr) {
+      const auto x = conv->user.Inputs()[0];
+      std::vector<LiteRtOp> found;
+      for (const auto& use : uses) {
+        if (&use == conv) {
+          continue;
+        }
+        if (!IsStateWindow(use.user, state, x)) {
+          return StateReaders::kOther;
+        }
+        found.push_back(use.user.Get());
+      }
+      if (windows != nullptr) {
+        *windows = std::move(found);
+      }
+      return StateReaders::kStateAndWindows;
+    }
   }
-  if (blocks) {
-    return StateReaders::kSharedBlocks;
-  }
-  const litert::compiler::Tensor::TensorUse* conv = nullptr;
+  const litert::compiler::Tensor::TensorUse* indexer = nullptr;
   for (const auto& use : uses) {
-    if (!IsComposite(use.user, "odml.short_conv_step")) {
+    if (!IsComposite(use.user, "odml.qsa_indexer_update")) {
       continue;
     }
-    if (conv != nullptr || use.user_arg_ind != kShortConvStateOperand) {
+    if (indexer != nullptr || use.user_arg_ind != kQsaIndexerRingOperand ||
+        use.user.Inputs().size() != 9 || use.user.Outputs().size() != 3) {
       return StateReaders::kOther;
     }
-    conv = &use;
+    indexer = &use;
   }
-  if (conv == nullptr) {
+  if (indexer == nullptr) {
     return StateReaders::kOther;
   }
-  const auto x = conv->user.Inputs()[0];
+  const auto ring_dims = Rank3Dims(state);
+  const auto ring_out = indexer->user.Outputs()[1];
+  if (ring_dims.empty() || ring_dims[0] != 1 || !ring_out.Uses().empty() ||
+      ring_out.ElementType() != state.ElementType() ||
+      ring_out.QTypeId() != kLiteRtQuantizationNone ||
+      Rank3Dims(ring_out) != ring_dims) {
+    return StateReaders::kOther;
+  }
   std::vector<LiteRtOp> found;
+  std::unordered_set<LiteRtOp> visited;
   for (const auto& use : uses) {
-    if (&use == conv) {
+    if (&use == indexer) {
       continue;
     }
-    if (!IsStateWindow(use.user, state, x)) {
+    if (use.user_arg_ind != 2 ||
+        !CollectQsaRingSteps(state, ring_dims, state.ElementType(), use.user,
+                             found, visited)) {
       return StateReaders::kOther;
     }
-    found.push_back(use.user.Get());
   }
   if (windows != nullptr) {
     *windows = std::move(found);
   }
-  return StateReaders::kStateAndWindows;
+  return StateReaders::kQsaRingAndSteps;
 }
 
 // A state with several readers that a selection of ops splits, and every
@@ -267,18 +407,22 @@ struct SplitSharedState {
 };
 
 // The states of `graph` with several readers (kSharedBlocks,
-// kStateAndWindows) that have a composite in a selection of ops without
-// having every reader in that composite's island: a block, the convolution
-// or a window that is not selected, or that is in another island. `island_of`
-// has the island of each selected op. The SLICEs of a window read the window,
-// not the state, and may be anywhere. An engine is compiled from the ops of
-// its island alone: to one that held a part of the readers the state would
-// have fewer readers, or one, and a state with one reader is updated in
+// kStateAndWindows, kQsaRingAndSteps) that have a composite in a selection of
+// ops without having every required reader in that composite's island: a block,
+// the convolution or a window (and every SLICE reading each window, since a
+// SLICE outside the island makes the window a subgraph output, which
+// IsStateWindow refuses at compile), or the indexer or a direct ring step head
+// that is not selected, or that is in another island. `island_of` has the
+// island of each selected op. Downstream chained ring steps read intermediate
+// tensors, not the state, and may be anywhere. An engine is compiled from the
+// ops of its island alone: to one that held a part of the readers the state
+// would have fewer readers, or one, and a state with one reader is updated in
 // place. The composites of such a state are to leave the selection.
 inline std::vector<SplitSharedState> SplitSharedStates(
     const litert::compiler::Subgraph& graph,
     const std::unordered_map<LiteRtOp, size_t>& island_of) {
   using state_readers_internal::IsComposite;
+  using state_readers_internal::OpInIsland;
   std::vector<SplitSharedState> split;
   std::unordered_set<LiteRtTensor> seen;
   for (const auto& op : graph.Ops()) {
@@ -287,6 +431,8 @@ inline std::vector<SplitSharedState> SplitSharedStates(
       operand = kGatedDeltaBlockStateOperand;
     } else if (IsComposite(op, "odml.short_conv_step")) {
       operand = kShortConvStateOperand;
+    } else if (IsComposite(op, "odml.qsa_indexer_update")) {
+      operand = kQsaIndexerRingOperand;
     } else {
       continue;
     }
@@ -299,10 +445,11 @@ inline std::vector<SplitSharedState> SplitSharedStates(
     }
     const StateReaders readers = ClassifyStateReaders(state);
     if (readers != StateReaders::kSharedBlocks &&
-        readers != StateReaders::kStateAndWindows) {
+        readers != StateReaders::kStateAndWindows &&
+        readers != StateReaders::kQsaRingAndSteps) {
       continue;
     }
-    // Every reader of such a state is a composite or a window.
+    // Every reader of such a state is a composite, a window, or a ring step.
     SplitSharedState found;
     found.state = state.Get();
     bool together = true;
@@ -321,6 +468,23 @@ inline std::vector<SplitSharedState> SplitSharedStates(
       together = together && (island == nullptr || *island == selected->second);
       island = &selected->second;
       any_selected_composite = any_selected_composite || composite;
+    }
+    if (together && any_selected_composite && island != nullptr &&
+        readers == StateReaders::kStateAndWindows) {
+      for (const auto& use : state.Uses()) {
+        if (use.user.Get() == op.Get() || use.user.Outputs().empty()) {
+          continue;
+        }
+        for (const auto& slice_use : use.user.Outputs()[0].Uses()) {
+          if (!OpInIsland(slice_use.user.Get(), island_of, *island)) {
+            together = false;
+            break;
+          }
+        }
+        if (!together) {
+          break;
+        }
+      }
     }
     if (!together && any_selected_composite) {
       split.push_back(std::move(found));

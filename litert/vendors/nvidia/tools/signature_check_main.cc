@@ -22,10 +22,11 @@
 //                   [--runtime_libs=DIR] --out_dir=DIR
 //                   --trajectory=decode|verify:W:K|mtp:prime|mtp:steps
 //                   [--steps=N] [--start=P] [--seed=S] [--hidden_from=DIR]
-//                   [--state_binding=inplace|pingpong]
+//                   [--state_binding=inplace|pingpong] [--max_num_tokens=N]
 //   signature_check --model=FILE [--section=MODEL_TYPE] --accelerator=cpu|npu
 //                   [--runtime_libs=DIR] --out_dir=DIR --signature=NAME
 //                   --recorded_inputs=DIR [--carry=PATTERN,...]
+//                   [--max_num_tokens=N]
 //   signature_check --compare --ref_dir=DIR --test_dir=DIR [--tolerance=T]
 //                   [--json=FILE]
 //   signature_check --consistency --dir=DECODE_DIR --with=DIR [--tolerance=T]
@@ -104,6 +105,9 @@ ABSL_FLAG(std::string, state_binding, "inplace",
           "(inplace) or the other of two (pingpong).");
 ABSL_FLAG(int, max_dump_mb, 64, "Larger tensors are not written.");
 ABSL_FLAG(int, threads, 4, "CPU threads.");
+ABSL_FLAG(int, max_num_tokens, 0,
+          "Target context length for models whose cache/mask shapes use LiteRT "
+          "magic numbers (0: do not specialize).");
 ABSL_FLAG(bool, compare, false, "Compare --ref_dir and --test_dir.");
 ABSL_FLAG(std::string, ref_dir, "", "The reference run.");
 ABSL_FLAG(std::string, test_dir, "", "The run under test.");
@@ -172,6 +176,7 @@ int main(int argc, char** argv) {
   options.ping_pong = binding == "pingpong";
   options.max_dump_mb = absl::GetFlag(FLAGS_max_dump_mb);
   options.cpu_threads = absl::GetFlag(FLAGS_threads);
+  options.max_num_tokens = absl::GetFlag(FLAGS_max_num_tokens);
   if (auto result = check::Run(options); !result) {
     ABSL_LOG(ERROR) << result.Error();
     return EXIT_FAILURE;

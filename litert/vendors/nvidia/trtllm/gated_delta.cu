@@ -130,6 +130,123 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+// Same recurrence as GatedDeltaUpdateKernel, additionally writing per-row
+// state snapshots specified by `row_states` directly from registers `s[kRows]`
+// before overwriting `new_state` in place.
+template <int kKeyDim>
+__global__ void __launch_bounds__(kThreads)
+    GatedDeltaUpdateRowStatesKernel(const float* __restrict__ q,
+                                    const float* __restrict__ k,
+                                    const float* __restrict__ v,
+                                    const float* __restrict__ beta,
+                                    const float* __restrict__ g,
+                                    const float* state,
+                                    const int32_t* __restrict__ valid_len,
+                                    LiteRtNvidiaGatedDeltaParams p,
+                                    float* __restrict__ out, float* new_state,
+                                    LiteRtNvidiaRowStateOutputs row_states) {
+  constexpr int kRows = kKeyDim / kWarps;
+  __shared__ float key[2][kKeyDim];
+  __shared__ float query[2][kKeyDim];
+  __shared__ float key_partial[kWarps][kColumns];
+  __shared__ float out_partial[2][kWarps][kColumns];
+
+  const int head = blockIdx.x;
+  const int lane = threadIdx.x % kColumns;
+  const int warp = threadIdx.x / kColumns;
+  const int column = blockIdx.y * kColumns + lane;
+  const int key_head = head / (p.heads / p.key_heads);
+  const int tokens = p.tokens;
+  const int value_dim = p.value_dim;
+  int active = tokens;
+  if (valid_len != nullptr) {
+    active = min(max(valid_len[0], 0), tokens);
+  }
+
+  const size_t state_base =
+      (static_cast<size_t>(head) * kKeyDim + warp * kRows) * value_dim +
+      column;
+  float s[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    s[r] = state[state_base + static_cast<size_t>(r) * value_dim];
+  }
+
+  const float* q_head = q + static_cast<size_t>(key_head) * tokens * kKeyDim;
+  const float* k_head = k + static_cast<size_t>(key_head) * tokens * kKeyDim;
+  const float* v_head = v + static_cast<size_t>(head) * tokens * value_dim;
+  const float* beta_head = beta + static_cast<size_t>(head) * tokens;
+  const float* g_head = g + static_cast<size_t>(head) * tokens;
+  float* out_head = out + static_cast<size_t>(head) * tokens * value_dim;
+
+  for (int t = 0; t < active; ++t) {
+    const int buffer = t & 1;
+    for (int i = threadIdx.x; i < kKeyDim; i += kThreads) {
+      key[buffer][i] = k_head[static_cast<size_t>(t) * kKeyDim + i];
+      query[buffer][i] = q_head[static_cast<size_t>(t) * kKeyDim + i];
+    }
+    const float g_t = g_head[t];
+    const float beta_t = beta_head[t];
+    const float value = v_head[static_cast<size_t>(t) * value_dim + column];
+    __syncthreads();  // A: k_t, q_t staged
+
+    const float decay = g_t <= 0.0f ? expf(g_t) : 1.0f;
+    const float rate = beta_t > 0.0f ? beta_t : 0.0f;
+    float kv = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      s[r] *= decay;
+      kv += s[r] * key[buffer][warp * kRows + r];
+    }
+    key_partial[warp][lane] = kv;
+    __syncthreads();  // B: S^T k partials complete
+
+    float memory = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) memory += key_partial[w][lane];
+    const float delta = (value - memory) * rate;
+    float o = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      s[r] += key[buffer][warp * kRows + r] * delta;
+      o += s[r] * query[buffer][warp * kRows + r];
+    }
+    out_partial[buffer][warp][lane] = o;
+    __syncthreads();  // C: S^T q partials complete; key_partial consumed
+    if (warp == 0) {
+      float total = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) total += out_partial[buffer][w][lane];
+      out_head[static_cast<size_t>(t) * value_dim + column] = total;
+    }
+    for (int rs = 0; rs < row_states.count; ++rs) {
+      if (row_states.steps[rs] == t) {
+        float* dst = row_states.ptrs[rs];
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          dst[state_base + static_cast<size_t>(r) * value_dim] = s[r];
+        }
+      }
+    }
+  }
+  for (int t = active + warp; t < tokens; t += kWarps) {
+    out_head[static_cast<size_t>(t) * value_dim + column] = 0.0f;
+  }
+  for (int rs = 0; rs < row_states.count; ++rs) {
+    if (row_states.steps[rs] >= active) {
+      float* dst = row_states.ptrs[rs];
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        dst[state_base + static_cast<size_t>(r) * value_dim] = s[r];
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    new_state[state_base + static_cast<size_t>(r) * value_dim] = s[r];
+  }
+}
+
 // Chunkwise WY tensor-core update for multi-row key_dim == 128 prefill steps
 // (SM80+): processes 16 tokens per chunk using BF16 hi+lo split pairs on
 // m16n8k16 FP32-accumulate tensor cores and 8x8 block-recursive FP32
@@ -1313,6 +1430,58 @@ __global__ void __launch_bounds__(kConvThreads)
   }
 }
 
+// Same as ShortConvStateKernel, additionally writing per-row window slices
+// from `old_hist ++ x` before overwriting `new_state` in place.
+template <int kKept>
+__global__ void __launch_bounds__(kConvThreads)
+    ShortConvStateWithRowStatesKernel(
+        const float* __restrict__ x, const float* state,
+        const int32_t* __restrict__ valid_len, LiteRtNvidiaShortConvParams p,
+        float* new_state, LiteRtNvidiaRowStateOutputs row_states) {
+  const int c = blockIdx.x * kConvThreads + threadIdx.x;
+  if (c >= p.channels) return;
+  const int history = p.taps - 1;
+  int valid = p.tokens;
+  if (valid_len != nullptr) valid = min(max(valid_len[0], 0), p.tokens);
+  float old_hist[kKept];
+  for (int j = 0; j < history; ++j) {
+    old_hist[j] = state[ConvIndex(p, history, c, j)];
+  }
+  auto window_at = [&](int pos) -> float {
+    return pos < history ? old_hist[pos]
+                         : x[static_cast<size_t>(pos - history) * p.channels +
+                             c];
+  };
+  for (int rs = 0; rs < row_states.count; ++rs) {
+    const int begin = row_states.steps[rs];
+    float* dst = row_states.ptrs[rs];
+    for (int j = 0; j < history; ++j) {
+      dst[ConvIndex(p, history, c, j)] = window_at(begin + j);
+    }
+  }
+  for (int j = 0; j < history; ++j) {
+    new_state[ConvIndex(p, history, c, j)] = window_at(valid + j);
+  }
+}
+
+bool ValidateRowStates(const LiteRtNvidiaRowStateOutputs& rs, int32_t max_step,
+                       const void* state, const void* new_state,
+                       const void* out) {
+  if (rs.count < 0 || rs.count > kLiteRtNvidiaMaxRowStateOutputs) {
+    return false;
+  }
+  for (int32_t i = 0; i < rs.count; ++i) {
+    if (rs.ptrs[i] == nullptr || rs.steps[i] < 0 || rs.steps[i] > max_step ||
+        rs.ptrs[i] == state || rs.ptrs[i] == new_state || rs.ptrs[i] == out) {
+      return false;
+    }
+    for (int32_t j = 0; j < i; ++j) {
+      if (rs.ptrs[i] == rs.ptrs[j]) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 extern "C" bool LiteRtNvidiaGatedDeltaSupports(
@@ -1396,6 +1565,45 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
   return cudaPeekAtLastError();
 }
 
+extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdateWithRowStates(
+    const LiteRtNvidiaGatedDeltaParams* params, const float* q, const float* k,
+    const float* v, const float* beta, const float* g, const float* state,
+    const int32_t* valid_len, float* out, float* new_state,
+    const LiteRtNvidiaRowStateOutputs* row_states, void* workspace,
+    cudaStream_t stream) {
+  if (row_states == nullptr || row_states->count == 0) {
+    return LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+        params, q, k, v, beta, g, state, valid_len, out, new_state, workspace,
+        stream);
+  }
+  if (!LiteRtNvidiaGatedDeltaSupports(params) || q == nullptr ||
+      k == nullptr || v == nullptr || beta == nullptr || g == nullptr ||
+      state == nullptr || out == nullptr || new_state == nullptr ||
+      !ValidateRowStates(*row_states, params->tokens - 1, state, new_state,
+                         out)) {
+    return cudaErrorInvalidValue;
+  }
+  const dim3 grid(params->heads, params->value_dim / kColumns);
+  switch (params->key_dim) {
+    case 64:
+      GatedDeltaUpdateRowStatesKernel<64><<<grid, kThreads, 0, stream>>>(
+          q, k, v, beta, g, state, valid_len, *params, out, new_state,
+          *row_states);
+      break;
+    case 128:
+      GatedDeltaUpdateRowStatesKernel<128><<<grid, kThreads, 0, stream>>>(
+          q, k, v, beta, g, state, valid_len, *params, out, new_state,
+          *row_states);
+      break;
+    default:
+      GatedDeltaUpdateRowStatesKernel<256><<<grid, kThreads, 0, stream>>>(
+          q, k, v, beta, g, state, valid_len, *params, out, new_state,
+          *row_states);
+      break;
+  }
+  return cudaPeekAtLastError();
+}
+
 extern "C" bool LiteRtNvidiaShortConvSupports(
     const LiteRtNvidiaShortConvParams* params) {
   return params != nullptr && params->channels >= 1 && params->tokens >= 1 &&
@@ -1439,4 +1647,34 @@ extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
   return LiteRtNvidiaLaunchShortConvWithDynamic(
       params, x, state, weight, /*dyn_weight=*/nullptr, valid_len, y, new_state,
       stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchShortConvWithRowStates(
+    const LiteRtNvidiaShortConvParams* params, const float* x,
+    const float* state, const float* weight, const float* dyn_weight,
+    const int32_t* valid_len, float* y, float* new_state,
+    const LiteRtNvidiaRowStateOutputs* row_states, cudaStream_t stream) {
+  if (row_states == nullptr || row_states->count == 0) {
+    return LiteRtNvidiaLaunchShortConvWithDynamic(
+        params, x, state, weight, dyn_weight, valid_len, y, new_state, stream);
+  }
+  if (!LiteRtNvidiaShortConvSupports(params) || x == nullptr ||
+      state == nullptr || weight == nullptr || y == nullptr ||
+      new_state == nullptr ||
+      ((params->num_heads > 0) != (dyn_weight != nullptr)) ||
+      !ValidateRowStates(*row_states, params->tokens, state, new_state, y)) {
+    return cudaErrorInvalidValue;
+  }
+  const int blocks = (params->channels + kConvThreads - 1) / kConvThreads;
+  ShortConvOutputKernel<<<dim3(blocks, params->tokens), kConvThreads, 0,
+                          stream>>>(x, state, weight, dyn_weight, *params, y);
+  if (params->taps <= 8) {
+    ShortConvStateWithRowStatesKernel<8><<<blocks, kConvThreads, 0, stream>>>(
+        x, state, valid_len, *params, new_state, *row_states);
+  } else {
+    ShortConvStateWithRowStatesKernel<kMaxTaps>
+        <<<blocks, kConvThreads, 0, stream>>>(x, state, valid_len, *params,
+                                              new_state, *row_states);
+  }
+  return cudaPeekAtLastError();
 }

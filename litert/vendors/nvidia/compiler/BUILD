@@ -204,6 +204,7 @@ cc_library(
     tags = ["manual"],
     deps = [
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
@@ -650,6 +651,7 @@ cc_library(
         "//litert/cc:litert_element_type",
         "//litert/cc/internal:litert_tfl_types",
         "//litert/compiler/cc:litert_model",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
     ],
 )
 
@@ -665,6 +667,7 @@ cc_test(
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
         "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
     ],
@@ -740,6 +743,7 @@ cc_test(
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/debugging:leak_check",
         "@com_google_googletest//:gtest_main",
@@ -966,6 +970,39 @@ cc_test(
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
         "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+cc_library(
+    name = "gated_delta_row_states",
+    hdrs = ["gated_delta_row_states.h"],
+    deps = [
+        ":state_readers",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_row_states_test",
+    srcs = ["gated_delta_row_states_test.cc"],
+    deps = [
+        ":gated_delta_row_states",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
         "//tflite/schema:schema_fbs",
@@ -1695,6 +1732,7 @@ cc_library(
         ":decode_attention_plugin",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
+        ":gated_delta_row_states",
         ":hc_inject_norm_match",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
@@ -2097,6 +2135,7 @@ cc_test(
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:qsa_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",
