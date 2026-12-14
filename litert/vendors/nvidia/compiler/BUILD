@@ -204,6 +204,7 @@ cc_library(
     tags = ["manual"],
     deps = [
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
@@ -650,6 +651,7 @@ cc_library(
         "//litert/cc:litert_element_type",
         "//litert/cc/internal:litert_tfl_types",
         "//litert/compiler/cc:litert_model",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
     ],
 )
 
@@ -665,6 +667,7 @@ cc_test(
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
         "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
     ],
@@ -740,6 +743,7 @@ cc_test(
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_limits",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/debugging:leak_check",
         "@com_google_googletest//:gtest_main",
