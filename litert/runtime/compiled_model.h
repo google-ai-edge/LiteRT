@@ -462,6 +462,15 @@ class LiteRtCompiledModelT {
     TfLiteTensor* tensor;
   };
 
+  // Tracks a tensor whose `TfLiteAffineQuantization::scale` was redirected to
+  // point directly into the immutable FlatBuffer `Vector<float>` (avoiding
+  // multi-hundred-MiB heap copies for large per-channel quantized tables).
+  struct BorrowedFlatBufferScale {
+    int subgraph_index = 0;
+    int tensor_index = 0;
+    const TfLiteFloatArray* borrowed_scale = nullptr;
+  };
+
   // Registers the TensorBuffer for the given tensor with the SignatureRunner.
   // The `tensor_index` is the index of the tensor in the interpreter. It is
   // used when the `runner` is not available.
@@ -483,6 +492,14 @@ class LiteRtCompiledModelT {
 
   // Checks the CPU Tensors and stores them in the `cpu_tensors_` set.
   void CheckCpuTensors();
+
+  // Replaces large heap-copied per-channel `TfLiteAffineQuantization::scale`
+  // arrays with zero-copy pointers into the FlatBuffer `Vector<float>`.
+  void BorrowLargeFlatBufferQuantizationScales();
+
+  // Detaches any borrowed FlatBuffer scale pointers before `interp_` is
+  // destroyed so `TfLiteQuantizationFree` does not free FlatBuffer memory.
+  void DetachBorrowedFlatBufferScales();
 
   litert::Expected<void> ResizeInputTensorImpl(size_t signature_index,
                                                size_t input_index,
@@ -620,6 +637,10 @@ class LiteRtCompiledModelT {
   // NOTE: List below TFL interpreter related objects used to run the
   // model. Note that these fields will be destroyed before the TFL interpreter
   // is destroyed.
+
+  // Borrowed FlatBuffer scale references detached in `~LiteRtCompiledModelT()`
+  // before `interp_` is destroyed.
+  std::vector<BorrowedFlatBufferScale> borrowed_flatbuffer_scales_;
 
   std::vector<const std::string*> signature_keys_;
   // All subgraphs when no signature selection is configured; otherwise the

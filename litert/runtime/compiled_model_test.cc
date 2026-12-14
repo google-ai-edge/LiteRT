@@ -3926,5 +3926,311 @@ TEST(CompiledModelTest, HostMemoryUndersizedFallsBackToCpuAllocation) {
   LiteRtDestroyModel(model);
   LiteRtDestroyEnvironment(env_ptr);
 }
+
+flatbuffers::DetachedBuffer BuildQuantizedEmbeddingModel(int32_t vocab_size,
+                                                         int32_t hidden_dim) {
+  flatbuffers::FlatBufferBuilder builder;
+
+  auto opcode = tflite::CreateOperatorCode(
+      builder, tflite::BuiltinOperator_EMBEDDING_LOOKUP);
+  auto opcodes_vec = builder.CreateVector({opcode});
+
+  std::vector<uint8_t> weight_bytes(
+      static_cast<size_t>(vocab_size) * hidden_dim, 0);
+  std::vector<float> scales(vocab_size, 0.0f);
+  std::vector<int64_t> zero_points(vocab_size, 0);
+  for (int32_t row = 0; row < vocab_size; ++row) {
+    scales[row] = 0.0625f * static_cast<float>((row % 16) + 1);
+    for (int32_t col = 0; col < hidden_dim; ++col) {
+      const int8_t val = static_cast<int8_t>(((row + col) % 7) - 3);
+      weight_bytes[static_cast<size_t>(row) * hidden_dim + col] =
+          static_cast<uint8_t>(val);
+    }
+  }
+
+  auto empty_buffer = tflite::CreateBuffer(builder);
+  auto weight_buffer =
+      tflite::CreateBuffer(builder, builder.CreateVector(weight_bytes));
+  auto buffers_vec = builder.CreateVector({empty_buffer, weight_buffer});
+
+  auto quant = tflite::CreateQuantizationParameters(
+      builder, /*min=*/0, /*max=*/0, builder.CreateVector(scales),
+      builder.CreateVector(zero_points), tflite::QuantizationDetails_NONE,
+      /*details=*/0, /*quantized_dimension=*/0);
+
+  auto lookup_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector<int32_t>({1}), tflite::TensorType_INT32,
+      /*buffer=*/0, builder.CreateString("tokens"));
+  auto weight_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector<int32_t>({vocab_size, hidden_dim}),
+      tflite::TensorType_INT8, /*buffer=*/1, builder.CreateString("weights"),
+      quant);
+  auto output_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector<int32_t>({1, hidden_dim}),
+      tflite::TensorType_FLOAT32, /*buffer=*/0,
+      builder.CreateString("embeddings"));
+  auto tensors_vec =
+      builder.CreateVector({lookup_tensor, weight_tensor, output_tensor});
+
+  auto op = tflite::CreateOperator(builder, /*opcode_index=*/0,
+                                   builder.CreateVector<int32_t>({0, 1}),
+                                   builder.CreateVector<int32_t>({2}));
+  auto ops_vec = builder.CreateVector({op});
+
+  auto subgraph = tflite::CreateSubGraph(builder, tensors_vec,
+                                         builder.CreateVector<int32_t>({0}),
+                                         builder.CreateVector<int32_t>({2}),
+                                         ops_vec, builder.CreateString("main"));
+  auto subgraphs_vec = builder.CreateVector({subgraph});
+
+  auto input_map =
+      tflite::CreateTensorMap(builder, builder.CreateString("tokens"), 0);
+  auto output_map =
+      tflite::CreateTensorMap(builder, builder.CreateString("embeddings"), 2);
+  auto sig_def = tflite::CreateSignatureDef(
+      builder, builder.CreateVector({input_map}),
+      builder.CreateVector({output_map}),
+      builder.CreateString("serving_default"), /*subgraph_index=*/0);
+  auto sig_defs_vec = builder.CreateVector({sig_def});
+
+  auto model = tflite::CreateModel(
+      builder, /*version=*/3, opcodes_vec, subgraphs_vec,
+      builder.CreateString("quantized_embedder"), buffers_vec,
+      /*metadata_buffer=*/0, /*metadata=*/0, sig_defs_vec);
+  builder.Finish(model, "TFL3");
+  return builder.Release();
+}
+
+TEST(CompiledModelTest, BorrowsLargeFlatBufferQuantizationScalesZeroCopy) {
+  constexpr int32_t kVocabSize = 65536;
+  constexpr int32_t kHiddenDim = 4;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+  LiteRtEnvironmentT* env_ptr = env.release();
+
+  flatbuffers::DetachedBuffer model_buffer =
+      BuildQuantizedEmbeddingModel(kVocabSize, kHiddenDim);
+  LiteRtModel model;
+  ASSERT_EQ(LiteRtCreateModelFromBuffer(env_ptr, model_buffer.data(),
+                                        model_buffer.size(), &model),
+            kLiteRtStatusOk);
+
+  LiteRtOptions compilation_options;
+  ASSERT_EQ(LiteRtCreateOptions(&compilation_options), kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtSetOptionsHardwareAccelerators(compilation_options,
+                                                 kLiteRtHwAcceleratorCpu),
+            kLiteRtStatusOk);
+  LITERT_ASSERT_OK_AND_ASSIGN(RuntimeOptions runtime_options,
+                              RuntimeOptions::Create());
+  LITERT_ASSERT_OK(runtime_options.SetCompressQuantizationZeroPoints(true));
+  const char* identifier = nullptr;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  ASSERT_EQ(LrtGetOpaqueRuntimeOptionsData(runtime_options.Get(), &identifier,
+                                           &payload, &payload_deleter),
+            kLiteRtStatusOk);
+  LiteRtOpaqueOptions opaque_opts = nullptr;
+  ASSERT_EQ(LiteRtCreateOpaqueOptions(identifier, payload, payload_deleter,
+                                      &opaque_opts),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtAddOpaqueOptions(compilation_options, opaque_opts),
+            kLiteRtStatusOk);
+
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        LiteRtCompiledModelT::Ptr compiled_model,
+        LiteRtCompiledModelT::Create(env_ptr, model, compilation_options));
+    LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interp,
+                                GetInterpreter(compiled_model.get()));
+
+    const TfLiteTensor* weight_tensor = interp->subgraph(0)->tensor(1);
+    ASSERT_NE(weight_tensor, nullptr);
+    ASSERT_EQ(weight_tensor->quantization.type, kTfLiteAffineQuantization);
+    ASSERT_NE(weight_tensor->quantization.params, nullptr);
+    const auto* affine = reinterpret_cast<const TfLiteAffineQuantization*>(
+        weight_tensor->quantization.params);
+    ASSERT_NE(affine->scale, nullptr);
+    EXPECT_EQ(affine->scale->size, kVocabSize);
+    ASSERT_NE(affine->zero_point, nullptr);
+    EXPECT_EQ(affine->zero_point->size, 1);
+
+#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
+    defined(_WIN32)
+    const uintptr_t buf_begin =
+        reinterpret_cast<uintptr_t>(model_buffer.data());
+    const uintptr_t buf_end = buf_begin + model_buffer.size();
+    const uintptr_t scale_addr = reinterpret_cast<uintptr_t>(affine->scale);
+    EXPECT_GE(scale_addr, buf_begin);
+    EXPECT_LT(scale_addr, buf_end);
+#endif
+
+    absl::string_view signature_key = model->Signatures()[0]->Key();
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        std::vector<LiteRtTensorBuffer> input_buffers,
+        CreateInputBuffersFromRequirements(env_ptr, *model, signature_key,
+                                           *compiled_model));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        std::vector<LiteRtTensorBuffer> output_buffers,
+        CreateOutputBuffersFromRequirements(env_ptr, *model, signature_key,
+                                            *compiled_model));
+
+    for (int32_t token : {0, 1, 32768, kVocabSize - 1}) {
+      TensorBuffer in_buf =
+          TensorBuffer::WrapCObject(input_buffers[0], OwnHandle::kNo);
+      ASSERT_TRUE(in_buf.Write<int32_t>(absl::MakeConstSpan(&token, 1)));
+
+      bool async = false;
+      LITERT_ASSERT_OK(compiled_model->Run(signature_key, input_buffers,
+                                           output_buffers, async));
+
+      std::vector<float> output(kHiddenDim);
+      TensorBuffer out_buf =
+          TensorBuffer::WrapCObject(output_buffers[0], OwnHandle::kNo);
+      ASSERT_TRUE(out_buf.Read<float>(absl::MakeSpan(output)));
+
+      const float scale = 0.0625f * static_cast<float>((token % 16) + 1);
+      std::vector<float> expected(kHiddenDim);
+      for (int32_t col = 0; col < kHiddenDim; ++col) {
+        expected[col] = static_cast<float>(((token + col) % 7) - 3) * scale;
+      }
+      EXPECT_THAT(output, Pointwise(FloatNear(1e-5f), expected))
+          << "for token " << token;
+    }
+
+    for (auto& buf : input_buffers) {
+      LiteRtDestroyTensorBuffer(buf);
+    }
+    for (auto& buf : output_buffers) {
+      LiteRtDestroyTensorBuffer(buf);
+    }
+  }
+
+  LiteRtDestroyOptions(compilation_options);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+}
+
+TEST(CompiledModelTest, DoesNotBorrowSmallFlatBufferQuantizationScales) {
+  constexpr int32_t kVocabSize = 8;
+  constexpr int32_t kHiddenDim = 4;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+  LiteRtEnvironmentT* env_ptr = env.release();
+
+  flatbuffers::DetachedBuffer model_buffer =
+      BuildQuantizedEmbeddingModel(kVocabSize, kHiddenDim);
+  LiteRtModel model;
+  ASSERT_EQ(LiteRtCreateModelFromBuffer(env_ptr, model_buffer.data(),
+                                        model_buffer.size(), &model),
+            kLiteRtStatusOk);
+
+  LiteRtOptions compilation_options;
+  ASSERT_EQ(LiteRtCreateOptions(&compilation_options), kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtSetOptionsHardwareAccelerators(compilation_options,
+                                                 kLiteRtHwAcceleratorCpu),
+            kLiteRtStatusOk);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtCompiledModelT::Ptr compiled_model,
+      LiteRtCompiledModelT::Create(env_ptr, model, compilation_options));
+  LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interp,
+                              GetInterpreter(compiled_model.get()));
+
+  const TfLiteTensor* weight_tensor = interp->subgraph(0)->tensor(1);
+  ASSERT_NE(weight_tensor, nullptr);
+  ASSERT_EQ(weight_tensor->quantization.type, kTfLiteAffineQuantization);
+  const auto* affine = reinterpret_cast<const TfLiteAffineQuantization*>(
+      weight_tensor->quantization.params);
+  ASSERT_NE(affine->scale, nullptr);
+  EXPECT_EQ(affine->scale->size, kVocabSize);
+
+  const uintptr_t buf_begin = reinterpret_cast<uintptr_t>(model_buffer.data());
+  const uintptr_t buf_end = buf_begin + model_buffer.size();
+  const uintptr_t scale_addr = reinterpret_cast<uintptr_t>(affine->scale);
+  EXPECT_TRUE(scale_addr < buf_begin || scale_addr >= buf_end);
+
+  LiteRtDestroyOptions(compilation_options);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+}
+
+TEST(CompiledModelTest, RunsLargeQuantizedModelFromFileBackedMmap) {
+  constexpr int32_t kVocabSize = 65536;
+  constexpr int32_t kHiddenDim = 4;
+
+  flatbuffers::DetachedBuffer model_buffer =
+      BuildQuantizedEmbeddingModel(kVocabSize, kHiddenDim);
+  const std::string model_path = absl::StrCat(
+      ::testing::TempDir(), "/large_quantized_embedding_model.tflite");
+  {
+    std::ofstream out(model_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char*>(model_buffer.data()),
+              static_cast<std::streamsize>(model_buffer.size()));
+    ASSERT_TRUE(out.good());
+  }
+
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+  LiteRtEnvironmentT* env_ptr = env.release();
+
+  LiteRtModel model;
+  ASSERT_EQ(LiteRtCreateModelFromFile(env_ptr, model_path.c_str(), &model),
+            kLiteRtStatusOk);
+
+  LiteRtOptions compilation_options;
+  ASSERT_EQ(LiteRtCreateOptions(&compilation_options), kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtSetOptionsHardwareAccelerators(compilation_options,
+                                                 kLiteRtHwAcceleratorCpu),
+            kLiteRtStatusOk);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtCompiledModelT::Ptr compiled_model,
+      LiteRtCompiledModelT::Create(env_ptr, model, compilation_options));
+  absl::string_view signature_key = model->Signatures()[0]->Key();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<LiteRtTensorBuffer> input_buffers,
+      CreateInputBuffersFromRequirements(env_ptr, *model, signature_key,
+                                         *compiled_model));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<LiteRtTensorBuffer> output_buffers,
+      CreateOutputBuffersFromRequirements(env_ptr, *model, signature_key,
+                                          *compiled_model));
+
+  const int32_t token = 40000;
+  {
+    TensorBuffer in_buf =
+        TensorBuffer::WrapCObject(input_buffers[0], OwnHandle::kNo);
+    ASSERT_TRUE(in_buf.Write<int32_t>(absl::MakeConstSpan(&token, 1)));
+  }
+  bool async = false;
+  LITERT_ASSERT_OK(
+      compiled_model->Run(signature_key, input_buffers, output_buffers, async));
+
+  std::vector<float> output(kHiddenDim);
+  {
+    TensorBuffer out_buf =
+        TensorBuffer::WrapCObject(output_buffers[0], OwnHandle::kNo);
+    ASSERT_TRUE(out_buf.Read<float>(absl::MakeSpan(output)));
+  }
+  const float scale = 0.0625f * static_cast<float>((token % 16) + 1);
+  std::vector<float> expected(kHiddenDim);
+  for (int32_t col = 0; col < kHiddenDim; ++col) {
+    expected[col] = static_cast<float>(((token + col) % 7) - 3) * scale;
+  }
+  EXPECT_THAT(output, Pointwise(FloatNear(1e-5f), expected));
+
+  for (auto& buf : input_buffers) {
+    LiteRtDestroyTensorBuffer(buf);
+  }
+  for (auto& buf : output_buffers) {
+    LiteRtDestroyTensorBuffer(buf);
+  }
+  LiteRtDestroyOptions(compilation_options);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+}
 }  // namespace
 }  // namespace litert
