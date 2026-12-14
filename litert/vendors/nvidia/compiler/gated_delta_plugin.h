@@ -43,15 +43,16 @@ nvinfer1::IPluginV3* CreateGatedDeltaUpdatePlugin(int32_t heads,
 //           weight FP32 [channels, 1, taps], optional dynamic lag-indexed
 //           weights FP32 [1, n, num_heads * taps] when num_heads > 0, then
 //           INT32 valid length (a scalar) when has_valid_len
-//   outputs y FP32 [1, n, channels], state' FP32 like state
+//   outputs y FP32 [1, n, channels], state' FP32 like state, followed by
+//           `num_row_state_steps` FP32 outputs shaped like state.
 // With channels_last the state is [1, taps - 1, channels] and the weight
 // [1, taps, channels]. When residual_scale > 0, y = (conv + x) *
 // residual_scale.
-nvinfer1::IPluginV3* CreateShortConvPlugin(int32_t channels, int32_t taps,
-                                           bool silu, bool has_valid_len,
-                                           bool channels_last,
-                                           float residual_scale = 0.0f,
-                                           int32_t num_heads = 0) noexcept;
+nvinfer1::IPluginV3* CreateShortConvPlugin(
+    int32_t channels, int32_t taps, bool silu, bool has_valid_len,
+    bool channels_last, float residual_scale = 0.0f, int32_t num_heads = 0,
+    const int32_t* row_state_steps = nullptr,
+    int32_t num_row_state_steps = 0) noexcept;
 
 // A whole gated DeltaNet layer between its in-projections and its output
 // projection (trtllm/gated_delta_net.h; params.tokens is the runtime's):
@@ -87,11 +88,16 @@ nvinfer1::IPluginV3* CreateGatedDeltaBlockPlugin(
 //     inputs  conv_proj BF16 [.., n, C], zba_proj BF16 [.., n, Z], conv_state,
 //             conv_weight, constants, state, optional valid_len, optional mask
 //   outputs out BF16 [.., n, value_heads * value_dim], conv_state' FP32 like
-//           conv_state, state' FP32 like state
-// The runtime binds each state's input and output to one buffer.
+//           conv_state, state' FP32 like state, followed by
+//           `num_conv_row_steps` FP32 outputs shaped like conv_state and
+//           `num_rec_row_steps` FP32 outputs shaped like state.
+// The runtime binds each primary state's input and output to one buffer.
 nvinfer1::IPluginV3* CreateFusedGatedDeltaBlockPlugin(
     const LiteRtNvidiaFusedGatedDeltaBlockParams& params, bool has_valid_len,
-    bool has_mask, bool split_proj = false) noexcept;
+    bool has_mask, bool split_proj = false,
+    const int32_t* conv_row_steps = nullptr, int32_t num_conv_row_steps = 0,
+    const int32_t* rec_row_steps = nullptr,
+    int32_t num_rec_row_steps = 0) noexcept;
 
 // Referenced by the dispatch library so the creators' registration objects
 // are retained when linking the shared library used for engine
