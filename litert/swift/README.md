@@ -362,6 +362,12 @@ As in the release build, `--copt=-fembed-bitcode=off` overrides the
 `--config=ios`. Nothing uses the embedded LLVM bitcode, and it makes up about
 two-thirds of the static libraries.
 
+The device slice of `CLiteRT`, `CLiteRT_static` and `TensorFlowLiteC` is built
+for both arm64 and arm64e. Apps that enable pointer authentication, part of
+Apple's Enhanced Security, build for arm64e on device and link that slice.
+`LiteRtMetalAccelerator` is the exception: its device slice is arm64 only, and
+an arm64e app cannot link an arm64-only dynamic framework.
+
 The archives are written to
 `bazel-bin/litert/swift/`. Because the output directory
 depends on the build flags, look it up with the same flags when copying, for
