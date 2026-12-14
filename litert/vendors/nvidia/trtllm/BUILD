@@ -31,6 +31,13 @@ exports_files(
     visibility = ["//litert/vendors/nvidia/experimental/megakernel:__pkg__"],
 )
 
+# Shared factor-size limit of the fused rotated-linear prologue kernels, zero
+# CUDA dependency so pure-host compiler matchers and references share it.
+cc_library(
+    name = "rotated_linear_prologue_limits",
+    hdrs = ["rotated_linear_prologue_limits.h"],
+)
+
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
@@ -97,6 +104,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":rotated_linear_prologue_limits",
         "@local_cuda//:cuda_runtime",
     ],
 )
@@ -136,6 +144,7 @@ cc_library(
     tags = ["manual"],
     deps = [
         ":gemma4_head_kernels_archive",
+        ":rotated_linear_prologue_limits",
         "@local_cuda//:cuda_headers",
     ],
 )
@@ -1150,6 +1159,9 @@ cc_library(
     name = "rotated_linear_prologue_reference",
     testonly = 1,
     hdrs = ["rotated_linear_prologue_reference.h"],
+    deps = [
+        ":rotated_linear_prologue_limits",
+    ],
 )
 
 cc_test(
@@ -1290,6 +1302,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":rotated_linear_prologue_limits",
         "@local_cuda//:cuda_runtime",
     ],
 )
