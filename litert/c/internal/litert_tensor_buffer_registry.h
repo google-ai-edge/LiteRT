@@ -41,6 +41,18 @@ LiteRtStatus LiteRtGetTensorBufferRegistry(LiteRtEnvironment env,
 
 #ifdef __cplusplus
 }
+
+namespace litert::internal {
+
+// Registers handlers whose create function receives the dispatch endpoints.
+LiteRtStatus RegisterTensorBufferHandlersV2(
+    LiteRtEnvironment env, LiteRtTensorBufferType buffer_type,
+    CreateCustomTensorBufferV2 create_func_v2,
+    DestroyCustomTensorBuffer destroy_func, LockCustomTensorBuffer lock_func,
+    UnlockCustomTensorBuffer unlock_func, ClearCustomTensorBuffer clear_func,
+    LiteRtEnvOptionTag device_tag, LiteRtEnvOptionTag queue_tag);
+
+}  // namespace litert::internal
 #endif  // __cplusplus
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_C_INTERNAL_LITERT_TENSOR_BUFFER_REGISTRY_H_

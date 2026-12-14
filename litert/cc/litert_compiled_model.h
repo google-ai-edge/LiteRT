@@ -2200,6 +2200,26 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   Expected<TensorBuffer> CreateInputOutputBuffer(size_t signature_index,
                                                  StringView tensor_name,
                                                  bool is_input) const {
+    // Prefer the buffer context: it knows the dispatch endpoints of the tensor.
+    {
+      const std::string tensor_name_string(tensor_name.data(),
+                                           tensor_name.size());
+      LiteRtTensorBuffer tensor_buffer = nullptr;
+      const LiteRtStatus contextual_status =
+          env_.runtime->CompiledModelCreateBufferForIoTensor(
+              Get(), signature_index, tensor_name_string.c_str(), is_input,
+              &tensor_buffer);
+      if (contextual_status == kLiteRtStatusOk) {
+        LITERT_ASSIGN_OR_RETURN(auto env, GetEnvironment());
+        return TensorBuffer::WrapCObject(env.GetHolder(), tensor_buffer,
+                                         OwnHandle::kYes);
+      }
+      if (contextual_status != kLiteRtStatusErrorUnsupported &&
+          contextual_status != kLiteRtStatusErrorNotFound) {
+        return Unexpected(ToStatus(contextual_status),
+                          "Failed to create contextual I/O tensor buffer");
+      }
+    }
     Expected<RankedTensorType> tensor_type_expected =
         is_input ? GetInputTensorType(signature_index, tensor_name)
                  : GetOutputTensorType(signature_index, tensor_name);

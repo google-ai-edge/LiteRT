@@ -70,6 +70,27 @@ typedef LiteRtStatus (*ImportCustomTensorBuffer)(
     LiteRtTensorBufferType buffer_type, HwMemoryHandle hw_buffer_handle,
     size_t bytes, size_t packed_bytes, HwMemoryInfoPtr* hw_memory_info);
 
+// Identifies one dispatch endpoint for a tensor.
+typedef enum LiteRtCustomTensorBufferIoType {
+  kLiteRtCustomTensorBufferInput = 0,
+  kLiteRtCustomTensorBufferOutput = 1,
+} LiteRtCustomTensorBufferIoType;
+
+typedef struct LiteRtCustomTensorBufferEndpoint {
+  // Opaque vendor invocation context.
+  void* invocation_context;
+  int io_index;
+  LiteRtCustomTensorBufferIoType io_type;
+} LiteRtCustomTensorBufferEndpoint;
+
+// Returns Unsupported when the endpoints cannot share one allocation.
+typedef LiteRtStatus (*CreateCustomTensorBufferV2)(
+    LiteRtGpuDeviceId device_id, LiteRtGpuQueueId queue_id,
+    const LiteRtCustomTensorBufferEndpoint* endpoints, size_t num_endpoints,
+    const LiteRtRankedTensorType* tensor_type,
+    LiteRtTensorBufferType buffer_type, size_t bytes, size_t packed_bytes,
+    HwMemoryInfoPtr* hw_memory_info);
+
 // Custom TensorBuffer handler function to destroy a custom TensorBuffer.
 typedef LiteRtStatus (*DestroyCustomTensorBuffer)(
     HwMemoryInfoPtr hw_memory_info);

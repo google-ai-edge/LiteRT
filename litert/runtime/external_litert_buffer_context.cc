@@ -14,6 +14,7 @@
 
 #include "litert/runtime/external_litert_buffer_context.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,49 @@
 #include "tflite/c/common.h"
 
 using litert::internal::TfLiteTensorIdentifier;
+
+void LiteRtExternalLiteRtBufferContextT::RegisterDispatchCustomBufferEndpoint(
+    const TfLiteOpaqueTensor* tensor, void* invocation_context, int io_index,
+    LiteRtCustomTensorBufferIoType io_type) {
+  if (invocation_context == nullptr || io_index < 0) return;
+  const LiteRtCustomTensorBufferEndpoint endpoint = {
+      .invocation_context = invocation_context,
+      .io_index = io_index,
+      .io_type = io_type,
+  };
+  std::lock_guard<std::mutex> lock(dispatch_buffer_endpoints_mutex_);
+  auto& endpoints =
+      dispatch_buffer_endpoints_[get_tensor_identifier_fn_(tensor)];
+  const auto duplicate = std::find_if(
+      endpoints.begin(), endpoints.end(), [&](const auto& existing) {
+        return existing.invocation_context == endpoint.invocation_context &&
+               existing.io_index == endpoint.io_index &&
+               existing.io_type == endpoint.io_type;
+      });
+  if (duplicate == endpoints.end()) endpoints.push_back(endpoint);
+}
+
+void LiteRtExternalLiteRtBufferContextT::
+    UnregisterDispatchCustomBufferEndpoints(void* invocation_context) {
+  if (invocation_context == nullptr) return;
+  std::lock_guard<std::mutex> lock(dispatch_buffer_endpoints_mutex_);
+  for (auto it = dispatch_buffer_endpoints_.begin();
+       it != dispatch_buffer_endpoints_.end();) {
+    auto& endpoints = it->second;
+    endpoints.erase(
+        std::remove_if(endpoints.begin(), endpoints.end(),
+                       [&](const auto& endpoint) {
+                         return endpoint.invocation_context ==
+                                invocation_context;
+                       }),
+        endpoints.end());
+    if (endpoints.empty()) {
+      it = dispatch_buffer_endpoints_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
 
 LiteRtStatus LiteRtExternalLiteRtBufferContextT::RegisterBufferRequirements(
     const TfLiteOpaqueTensor* tensor,
@@ -115,16 +159,42 @@ LiteRtExternalLiteRtBufferContextT::CreateBufferForTensor(
         "Insufficient number of supported tensor buffer types");
   }
 
-  // For now we simply pick the first buffer type that's supported.
-  LiteRtTensorBufferType tensor_buffer_type = supported_tensor_buffer_types[0];
-
   size_t tensor_buffer_size = tensor_buffer_requirements->BufferSize();
   auto litert_tensor_type = static_cast<LiteRtRankedTensorType>(tensor_type);
+  const TfLiteTensorIdentifier tensor_id = get_tensor_identifier_fn_(tensor);
+  std::vector<LiteRtCustomTensorBufferEndpoint> endpoints;
+  {
+    std::lock_guard<std::mutex> lock(dispatch_buffer_endpoints_mutex_);
+    if (const auto it = dispatch_buffer_endpoints_.find(tensor_id);
+        it != dispatch_buffer_endpoints_.end()) {
+      endpoints = it->second;
+    }
+  }
 
-  LiteRtTensorBufferT* litert_tensor_buffer;
-  LITERT_RETURN_IF_ERROR(LiteRtCreateManagedTensorBuffer(
-      env_, tensor_buffer_type, &litert_tensor_type, tensor_buffer_size,
-      &litert_tensor_buffer));
+  litert::Error last_error(kLiteRtStatusErrorUnsupported,
+                           "No compatible tensor buffer type");
+  for (LiteRtTensorBufferType buffer_type : supported_tensor_buffer_types) {
+    if (IsUserCustomBuffer(buffer_type) && !endpoints.empty()) {
+      auto contextual = LiteRtTensorBufferT::CreateManagedCustomTensorBufferV2(
+          env_, endpoints, litert_tensor_type, buffer_type,
+          tensor_buffer_size);
+      if (contextual) return LiteRtTensorBufferPtr(contextual->release());
+      last_error = contextual.Error();
+      if (last_error.Status() != kLiteRtStatusErrorUnsupported &&
+          last_error.Status() != kLiteRtStatusErrorNotFound) {
+        return litert::Unexpected(last_error);
+      }
+      continue;
+    }
 
-  return LiteRtTensorBufferPtr(litert_tensor_buffer);
+    auto managed = LiteRtTensorBufferT::CreateManaged(
+        env_, buffer_type, litert_tensor_type, tensor_buffer_size);
+    if (managed) return LiteRtTensorBufferPtr(managed->release());
+    last_error = managed.Error();
+    if (last_error.Status() != kLiteRtStatusErrorUnsupported &&
+        last_error.Status() != kLiteRtStatusErrorNotFound) {
+      return litert::Unexpected(last_error);
+    }
+  }
+  return litert::Unexpected(last_error);
 }

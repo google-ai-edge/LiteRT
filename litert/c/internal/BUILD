@@ -655,6 +655,8 @@ cc_library(
         "//litert/c:litert_opaque_options_impl",
         "//litert/c:litert_options_impl",
         "//litert/c:litert_tensor_buffer_impl",
+        "//litert/cc:litert_macros",
+        "//litert/runtime:compiled_model",
     ],
     alwayslink = 1,
 )

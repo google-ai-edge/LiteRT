@@ -272,6 +272,9 @@ class LiteRtCompiledModelT {
     return buffer_context_.get();
   }
 
+  litert::Expected<LiteRtTensorBufferPtr> CreateBufferForIoTensor(
+      size_t signature_index, absl::string_view tensor_name, bool is_input);
+
   // Returns the number of signatures in the model.
   size_t GetNumSignatures() const { return signature_keys_.size(); }
 

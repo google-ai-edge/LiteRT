@@ -18,6 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include "litert/c/internal/litert_logging.h"
@@ -53,6 +56,14 @@ LiteRtStatus CreateMyCustomTensorBuffer(
       reinterpret_cast<HwMemoryHandle>(&kDummyHandleStorage);
   *hw_memory_info = memory_info;
   return kLiteRtStatusOk;
+}
+
+LiteRtStatus CreateMyEndpointAwareCustomTensorBuffer(
+    LiteRtGpuDeviceId, LiteRtGpuQueueId,
+    const LiteRtCustomTensorBufferEndpoint*, size_t,
+    const LiteRtRankedTensorType*, LiteRtTensorBufferType, size_t, size_t,
+    HwMemoryInfoPtr*) {
+  return kLiteRtStatusErrorUnsupported;
 }
 
 LiteRtStatus DestroyMyCustomTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
@@ -157,6 +168,176 @@ TEST(TensorBufferRegistryTest, RegistryOwnership) {
     EXPECT_EQ(mapped_ptr_char[i], kMockBufferValue);
   }
   EXPECT_TRUE(tensor_buffer->Unlock());
+}
+
+TEST(TensorBufferRegistryTest, EndpointAwareRegistration) {
+  LITERT_ASSIGN_OR_ABORT(litert::Environment env,
+                         litert::Environment::Create({}));
+  constexpr LiteRtTensorBufferType kEndpointAwareType =
+      static_cast<LiteRtTensorBufferType>(101);
+
+  LITERT_EXPECT_OK(litert::internal::RegisterTensorBufferHandlersV2(
+      env.Get(), kEndpointAwareType,
+      CreateMyEndpointAwareCustomTensorBuffer, DestroyMyCustomTensorBuffer,
+      LockMyCustomTensorBuffer, UnlockMyCustomTensorBuffer,
+      /*clear_func=*/nullptr, kLiteRtEnvOptionTagNull,
+      kLiteRtEnvOptionTagNull));
+
+  litert::internal::TensorBufferRegistry* registry = nullptr;
+  LITERT_EXPECT_OK(LiteRtGetTensorBufferRegistry(
+      env.Get(), reinterpret_cast<void**>(&registry)));
+  LITERT_ASSIGN_OR_ABORT(
+      auto handlers, registry->GetCustomHandlers(kEndpointAwareType));
+  EXPECT_EQ(handlers.create_func, nullptr);
+  EXPECT_EQ(handlers.create_func_v2,
+            CreateMyEndpointAwareCustomTensorBuffer);
+  EXPECT_EQ(handlers.destroy_func, DestroyMyCustomTensorBuffer);
+  EXPECT_EQ(handlers.lock_func, LockMyCustomTensorBuffer);
+  EXPECT_EQ(handlers.unlock_func, UnlockMyCustomTensorBuffer);
+
+  constexpr LiteRtRankedTensorType kTensorType = {
+      /*.element_type=*/kLiteRtElementTypeInt32, litert::BuildLayout({8})};
+  auto non_contextual = LiteRtTensorBufferT::CreateManaged(
+      env.Get(), kEndpointAwareType, kTensorType, 32);
+  ASSERT_FALSE(non_contextual);
+  EXPECT_EQ(non_contextual.Error().Status(),
+            kLiteRtStatusErrorUnsupported);
+}
+
+// Records the arguments of the last endpoint-aware create call.
+struct EndpointCreateRecord {
+  int calls = 0;
+  std::vector<LiteRtCustomTensorBufferEndpoint> endpoints;
+  size_t bytes = 0;
+  size_t packed_bytes = 0;
+  LiteRtStatus status = kLiteRtStatusOk;
+};
+EndpointCreateRecord g_endpoint_create;
+
+LiteRtStatus RecordingEndpointAwareCreate(
+    LiteRtGpuDeviceId, LiteRtGpuQueueId,
+    const LiteRtCustomTensorBufferEndpoint* endpoints, size_t num_endpoints,
+    const LiteRtRankedTensorType*, LiteRtTensorBufferType, size_t bytes,
+    size_t packed_bytes, HwMemoryInfoPtr* hw_memory_info) {
+  ++g_endpoint_create.calls;
+  g_endpoint_create.endpoints.assign(endpoints, endpoints + num_endpoints);
+  g_endpoint_create.bytes = bytes;
+  g_endpoint_create.packed_bytes = packed_bytes;
+  if (g_endpoint_create.status != kLiteRtStatusOk) {
+    return g_endpoint_create.status;
+  }
+  auto memory_info =
+      new CustomHwMemoryInfo{.bytes = bytes, .mapped_ptr = nullptr};
+  memory_info->memory_handle =
+      reinterpret_cast<HwMemoryHandle>(&kDummyHandleStorage);
+  *hw_memory_info = memory_info;
+  return kLiteRtStatusOk;
+}
+
+class EndpointAwareAllocTest : public testing::Test {
+ protected:
+  static constexpr LiteRtTensorBufferType kEndpointAwareType =
+      static_cast<LiteRtTensorBufferType>(102);
+  static constexpr LiteRtRankedTensorType kTensorType = {
+      /*.element_type=*/kLiteRtElementTypeInt32, litert::BuildLayout({8})};
+
+  void SetUp() override {
+    g_endpoint_create = EndpointCreateRecord();
+    LITERT_ASSIGN_OR_ABORT(auto env, litert::Environment::Create({}));
+    env_.emplace(std::move(env));
+    LITERT_EXPECT_OK(litert::internal::RegisterTensorBufferHandlersV2(
+        env_->Get(), kEndpointAwareType, RecordingEndpointAwareCreate,
+        DestroyMyCustomTensorBuffer, LockMyCustomTensorBuffer,
+        UnlockMyCustomTensorBuffer, /*clear_func=*/nullptr,
+        kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull));
+  }
+
+  std::optional<litert::Environment> env_;
+  int invocation_a_ = 0;
+  int invocation_b_ = 0;
+};
+
+TEST_F(EndpointAwareAllocTest, PassesEveryEndpointToVendor) {
+  const std::vector<LiteRtCustomTensorBufferEndpoint> endpoints = {
+      {&invocation_a_, /*io_index=*/0, kLiteRtCustomTensorBufferOutput},
+      {&invocation_b_, /*io_index=*/3, kLiteRtCustomTensorBufferInput},
+  };
+
+  LITERT_ASSIGN_OR_ABORT(
+      auto tensor_buffer,
+      LiteRtTensorBufferT::CreateManagedCustomTensorBufferV2(
+          env_->Get(), endpoints, kTensorType, kEndpointAwareType, 32));
+
+  EXPECT_EQ(g_endpoint_create.calls, 1);
+  EXPECT_EQ(g_endpoint_create.bytes, 32);
+  EXPECT_EQ(g_endpoint_create.packed_bytes, 32);
+  ASSERT_EQ(g_endpoint_create.endpoints.size(), 2);
+  for (size_t i = 0; i < endpoints.size(); ++i) {
+    EXPECT_EQ(g_endpoint_create.endpoints[i].invocation_context,
+              endpoints[i].invocation_context);
+    EXPECT_EQ(g_endpoint_create.endpoints[i].io_index, endpoints[i].io_index);
+    EXPECT_EQ(g_endpoint_create.endpoints[i].io_type, endpoints[i].io_type);
+  }
+  EXPECT_EQ(tensor_buffer->buffer_type(), kEndpointAwareType);
+  LITERT_ASSIGN_OR_ABORT(auto custom_buffer, tensor_buffer->GetCustomBuffer());
+  EXPECT_EQ(custom_buffer->hw_buffer_handle(), &kDummyHandleStorage);
+}
+
+TEST_F(EndpointAwareAllocTest, VendorUnsupportedIsReturnedAsUnsupported) {
+  g_endpoint_create.status = kLiteRtStatusErrorUnsupported;
+  const std::vector<LiteRtCustomTensorBufferEndpoint> endpoints = {
+      {&invocation_a_, 0, kLiteRtCustomTensorBufferInput}};
+
+  auto result = LiteRtTensorBufferT::CreateManagedCustomTensorBufferV2(
+      env_->Get(), endpoints, kTensorType, kEndpointAwareType, 32);
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.Error().Status(), kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(g_endpoint_create.calls, 1);
+}
+
+TEST_F(EndpointAwareAllocTest, EmptyEndpointsAreRejectedWithoutCallingVendor) {
+  auto result = LiteRtTensorBufferT::CreateManagedCustomTensorBufferV2(
+      env_->Get(), {}, kTensorType, kEndpointAwareType, 32);
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.Error().Status(), kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(g_endpoint_create.calls, 0);
+}
+
+TEST_F(EndpointAwareAllocTest, V1OnlyHandlerIsUnsupported) {
+  constexpr LiteRtTensorBufferType kV1OnlyType =
+      static_cast<LiteRtTensorBufferType>(103);
+  litert::internal::TensorBufferRegistry* registry = nullptr;
+  LITERT_EXPECT_OK(LiteRtGetTensorBufferRegistry(
+      env_->Get(), reinterpret_cast<void**>(&registry)));
+  litert::internal::CustomTensorBufferHandlers handlers = {
+      .create_func = CreateMyCustomTensorBuffer,
+      .destroy_func = DestroyMyCustomTensorBuffer,
+      .lock_func = LockMyCustomTensorBuffer,
+      .unlock_func = UnlockMyCustomTensorBuffer,
+  };
+  LITERT_EXPECT_OK(registry->RegisterHandlers(kV1OnlyType, handlers));
+  const std::vector<LiteRtCustomTensorBufferEndpoint> endpoints = {
+      {&invocation_a_, 0, kLiteRtCustomTensorBufferInput}};
+
+  auto result = LiteRtTensorBufferT::CreateManagedCustomTensorBufferV2(
+      env_->Get(), endpoints, kTensorType, kV1OnlyType, 32);
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.Error().Status(), kLiteRtStatusErrorUnsupported);
+}
+
+TEST_F(EndpointAwareAllocTest, UnregisteredTypeIsNotFound) {
+  const std::vector<LiteRtCustomTensorBufferEndpoint> endpoints = {
+      {&invocation_a_, 0, kLiteRtCustomTensorBufferInput}};
+
+  auto result = LiteRtTensorBufferT::CreateManagedCustomTensorBufferV2(
+      env_->Get(), endpoints, kTensorType,
+      static_cast<LiteRtTensorBufferType>(104), 32);
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.Error().Status(), kLiteRtStatusErrorNotFound);
 }
 
 }  // namespace

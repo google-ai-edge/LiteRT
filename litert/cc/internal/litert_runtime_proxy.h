@@ -564,6 +564,15 @@ class RuntimeProxy {
         signature_index, output_index, buffer_requirements);
   }
 
+  LiteRtStatus CompiledModelCreateBufferForIoTensor(
+      LiteRtCompiledModel compiled_model, LiteRtParamIndex signature_index,
+      const char* tensor_name, bool is_input,
+      LiteRtTensorBuffer* tensor_buffer) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 8, 0, litert_compiled_model_create_buffer_for_io_tensor,
+        compiled_model, signature_index, tensor_name, is_input, tensor_buffer);
+  }
+
   LiteRtStatus GetCompiledModelInputTensorLayout(
       LiteRtCompiledModel compiled_model, LiteRtParamIndex signature_index,
       LiteRtParamIndex input_index, LiteRtLayout* layout) {

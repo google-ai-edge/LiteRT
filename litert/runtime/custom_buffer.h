@@ -16,6 +16,7 @@
 #define ODML_LITERT_LITERT_RUNTIME_CUSTOM_BUFFER_H_
 
 #include <cstddef>
+#include <vector>
 
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_custom_tensor_buffer.h"
@@ -64,6 +65,14 @@ class CustomBuffer {
                                       LiteRtTensorBufferType buffer_type,
                                       size_t buffer_size,
                                       size_t packed_buffer_size);
+
+  // Creates a custom buffer for one or more concrete dispatch endpoints.
+  static Expected<CustomBuffer> Alloc(
+      LiteRtEnvironment env,
+      const std::vector<LiteRtCustomTensorBufferEndpoint>& endpoints,
+      const LiteRtRankedTensorType& tensor_type,
+      LiteRtTensorBufferType buffer_type, size_t buffer_size,
+      size_t packed_buffer_size);
 
   // Wraps an existing custom buffer. The function will not take ownership of
   // the custom buffer.

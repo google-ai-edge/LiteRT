@@ -47,7 +47,7 @@ extern "C" {
 // LiteRT CompiledModels ABI version number, in semver 2 format
 // (see https://semver.org).  This is the ABI version number for
 // the methods in LiteRtRuntimeCApiStruct, which is defined below.
-#define LITERT_RUNTIME_ABI_VERSION "1.7.0"
+#define LITERT_RUNTIME_ABI_VERSION "1.8.0"
 // TODO(b/493650900): declare that as an extern const (and
 // initialize it in a .cc file) rather than using a macro.
 
@@ -826,6 +826,12 @@ typedef struct LiteRtRuntimeCApiStruct {
   LiteRtStatus (*litert_set_op_resolver_option)(
       LiteRtOptions options, LiteRtFindBuiltinOpFunc find_builtin_op,
       LiteRtFindCustomOpFunc find_custom_op, void* user_data);
+  // Creates a model I/O buffer through the compiled model's buffer context.
+  // This API was added in version 1.8.0.
+  LiteRtStatus (*litert_compiled_model_create_buffer_for_io_tensor)(
+      LiteRtCompiledModel compiled_model, LiteRtParamIndex signature_index,
+      const char* tensor_name, bool is_input,
+      LiteRtTensorBuffer* tensor_buffer);
 } LiteRtRuntimeCApiStruct;
 
 // LINT.ThenChange(:version_number)

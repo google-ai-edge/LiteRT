@@ -49,3 +49,32 @@ LiteRtStatus LiteRtGetTensorBufferRegistry(LiteRtEnvironment env,
   *registry = reinterpret_cast<void*>(&env->GetTensorBufferRegistry());
   return kLiteRtStatusOk;
 }
+
+namespace litert::internal {
+
+LiteRtStatus RegisterTensorBufferHandlersV2(
+    LiteRtEnvironment env, LiteRtTensorBufferType buffer_type,
+    CreateCustomTensorBufferV2 create_func_v2,
+    DestroyCustomTensorBuffer destroy_func, LockCustomTensorBuffer lock_func,
+    UnlockCustomTensorBuffer unlock_func, ClearCustomTensorBuffer clear_func,
+    LiteRtEnvOptionTag device_tag, LiteRtEnvOptionTag queue_tag) {
+  if (!env || !create_func_v2 || !destroy_func || !lock_func || !unlock_func) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto& registry = env->GetTensorBufferRegistry();
+  CustomTensorBufferHandlers handlers = {
+      .create_func = nullptr,
+      .destroy_func = destroy_func,
+      .lock_func = lock_func,
+      .unlock_func = unlock_func,
+      .clear_func = clear_func,
+      .import_func = nullptr,
+      .create_func_v2 = create_func_v2,
+      .device_tag = device_tag,
+      .queue_tag = queue_tag,
+  };
+  LITERT_RETURN_IF_ERROR(registry.RegisterHandlers(buffer_type, handlers));
+  return kLiteRtStatusOk;
+}
+
+}  // namespace litert::internal

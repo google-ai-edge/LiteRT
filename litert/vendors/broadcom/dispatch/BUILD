@@ -69,6 +69,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_tensor_buffer_header",
         "//litert/c:litert_tensor_buffer_requirements_header",
         "//litert/cc:litert_buffer_ref",
