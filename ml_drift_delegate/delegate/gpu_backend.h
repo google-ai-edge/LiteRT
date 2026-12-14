@@ -164,6 +164,16 @@ class GpuBackend {
                          std::vector<uint8_t>* serialized_model,
                          bool may_share_memory_manager) = 0;
 
+  // A selected Metal decode program needs a separately accounted manager.
+  // Weight conversion continues to use the ordinary non-sharing factory.
+  virtual absl::StatusOr<std::unique_ptr<GpuInferenceContext>>
+  CreateMoeDecodeInferenceContext(
+      const ::ml_drift::CreateGpuModelInfo& create_info,
+      ::ml_drift::GpuModel& gpu_model) {
+    return CreateInferenceContext(create_info, gpu_model, nullptr,
+                                  /*may_share_memory_manager=*/false);
+  }
+
   // Creates a `GpuInferenceContext` without serialized model output parameter.
   absl::StatusOr<std::unique_ptr<GpuInferenceContext>> CreateInferenceContext(
       const ::ml_drift::CreateGpuModelInfo& create_info,

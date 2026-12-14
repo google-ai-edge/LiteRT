@@ -18,6 +18,7 @@
 #include <TargetConditionals.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -44,6 +45,7 @@
 #ifdef ML_DRIFT_MEM_STATS
 #include "third_party/odml/infra/ml_drift_delegate/ml_drift_metal_benchmark_util.h"
 #endif
+#include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/delegate_data.h"
 #include "ml_drift_delegate/delegate/delegate_utils.h"
 #include "ml_drift_delegate/delegate/gpu_backend.h"
@@ -96,8 +98,11 @@ GpuBackendMetal::GpuBackendMetal(::ml_drift::metal::MetalDevice* device,
 
 GpuBackendMetal::GpuBackendMetal(::ml_drift::metal::MetalDevice* device,
                                  GpuDelegateWaitType wait_type, id<MTLCommandQueue> command_queue,
-                                 bool enable_residency_set)
-    : device_(device), wait_type_(wait_type), command_queue_(command_queue) {
+                                 bool enable_residency_set, bool enable_moe_decode_fusion)
+    : enable_moe_decode_fusion_(enable_moe_decode_fusion),
+      device_(device),
+      wait_type_(wait_type),
+      command_queue_(command_queue) {
   if (@available(macOS 15.0, iOS 18.0, *)) {
     InitResidencySet();
     // Defer command-queue attachment, `requestResidency`, and starting the
@@ -349,23 +354,48 @@ GpuBackendMetal::GetGpuBufferRequirementsForNonExternalTensors() {
       "GetGpuBufferRequirementsForNonExternalTensors is not implemented.");
 }
 
+absl::Status GpuBackendMetal::InitMetalContext(GpuInferenceContextMetal& ctx,
+                                               const ::ml_drift::CreateGpuModelInfo& create_info,
+                                               ::ml_drift::GpuModel& gpu_model,
+                                               std::vector<uint8_t>* serialized_model) {
+  auto initialize = [&] {
+    return ctx.metal_ctx().InitFromGpuModel(create_info, &gpu_model, device_->device(),
+                                            serialized_model);
+  };
+  ABSL_RETURN_IF_ERROR(ctx.private_manager() ? WithMoeDecodeTuningStatus(initialize)
+                                             : initialize());
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    PopulateResidencySet(create_info, ctx.metal_ctx());
+  }
+  RegisterPrivateManager(ctx.private_manager());
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::unique_ptr<GpuInferenceContext>> GpuBackendMetal::CreateInferenceContext(
     const ::ml_drift::CreateGpuModelInfo& create_info, ::ml_drift::GpuModel& gpu_model,
     std::vector<uint8_t>* serialized_model, bool may_share_memory_manager) {
-  auto ctx = std::make_unique<GpuInferenceContextMetal>(
-      this, may_share_memory_manager ? &memory_manager_ : nullptr);
-  ABSL_RETURN_IF_ERROR(ctx->metal_ctx().InitFromGpuModel(create_info, &gpu_model, device_->device(),
-                                                         serialized_model));
-  if (@available(macOS 15.0, iOS 18.0, *)) {
-    PopulateResidencySet(create_info, ctx->metal_ctx());
-  }
+  auto ctx = NewInferenceContext(may_share_memory_manager ? &memory_manager_ : nullptr);
+  ABSL_RETURN_IF_ERROR(InitMetalContext(*ctx, create_info, gpu_model, serialized_model));
+  return std::move(ctx);
+}
+
+std::unique_ptr<GpuInferenceContextMetal> GpuBackendMetal::NewInferenceContext(
+    ::ml_drift::metal::MemoryManager* manager, bool selected_decode) {
+  return std::make_unique<GpuInferenceContextMetal>(this, manager, selected_decode);
+}
+
+absl::StatusOr<std::unique_ptr<GpuInferenceContext>>
+GpuBackendMetal::CreateMoeDecodeInferenceContext(const ::ml_drift::CreateGpuModelInfo& create_info,
+                                                 ::ml_drift::GpuModel& gpu_model) {
+  auto ctx = NewInferenceContext(nullptr, /*selected_decode=*/true);
+  ABSL_RETURN_IF_ERROR(InitMetalContext(*ctx, create_info, gpu_model, nullptr));
   return std::move(ctx);
 }
 
 absl::StatusOr<std::unique_ptr<GpuInferenceContext>> GpuBackendMetal::RestoreInferenceContext(
     const ::ml_drift::CreateGpuModelInfo& create_info,
     const absl::Span<const uint8_t> serialized_model) {
-  auto ctx = std::make_unique<GpuInferenceContextMetal>(this, &memory_manager_);
+  auto ctx = NewInferenceContext(&memory_manager_);
   ABSL_RETURN_IF_ERROR(
       ctx->metal_ctx().RestoreDeserialized(serialized_model, device_->device(), &create_info));
   if (@available(macOS 15.0, iOS 18.0, *)) {
@@ -591,22 +621,49 @@ GpuBackendMetal::CreateBuffer2TensorConverter(const ::ml_drift::BufferDescriptor
   return std::make_unique<Buffer2TensorConverterMetal>(this, std::move(converter));
 }
 
+void GpuBackendMetal::RegisterPrivateManager(
+    const std::shared_ptr<::ml_drift::metal::MemoryManager>& manager) {
+  if (!manager) return;
+  absl::MutexLock lock(&managers_mutex_);
+  private_managers_.erase(std::remove_if(private_managers_.begin(), private_managers_.end(),
+                                         [](const auto& entry) { return entry.expired(); }),
+                          private_managers_.end());
+  private_managers_.push_back(manager);
+}
+
 absl::StatusOr<uint64_t>
 GpuBackendMetal::GetSizeOfMemoryAllocatedForIntermediateTensors() const {
-  return memory_manager_.GetIntermediateTensorsSize();
+  uint64_t total = memory_manager_.GetIntermediateTensorsSize();
+  if (!enable_moe_decode_fusion_) return total;
+  absl::MutexLock lock(&managers_mutex_);
+  for (const auto& entry : private_managers_) {
+    if (auto manager = entry.lock()) total += manager->GetIntermediateTensorsSize();
+  }
+  return total;
 }
 
 absl::StatusOr<uint64_t>
 GpuBackendMetal::GetSizeOfMemoryAllocatedForConstantTensors() const {
-  return memory_manager_.GetConstantTensorsSize();
+  uint64_t total = memory_manager_.GetConstantTensorsSize();
+  if (!enable_moe_decode_fusion_) return total;
+  absl::MutexLock lock(&managers_mutex_);
+  for (const auto& entry : private_managers_) {
+    if (auto manager = entry.lock()) total += manager->GetConstantTensorsSize();
+  }
+  return total;
 }
 
 GpuInferenceContextMetal::GpuInferenceContextMetal(GpuBackendMetal* backend,
-                                                   ::ml_drift::metal::MemoryManager* memory_manager)
-    : backend_(backend),
-      ctx_(memory_manager != nullptr
-               ? std::make_unique<::ml_drift::metal::InferenceContext>(memory_manager)
-               : std::make_unique<::ml_drift::metal::InferenceContext>()) {}
+                                                   ::ml_drift::metal::MemoryManager* memory_manager,
+                                                   bool selected_decode)
+    : backend_(backend) {
+  if (selected_decode && backend->moe_decode_fusion_enabled()) {
+    private_manager_ = std::make_shared<::ml_drift::metal::MemoryManager>();
+    memory_manager = private_manager_.get();
+  }
+  ctx_ = memory_manager ? std::make_unique<::ml_drift::metal::InferenceContext>(memory_manager)
+                        : std::make_unique<::ml_drift::metal::InferenceContext>();
+}
 
 absl::StatusOr<::ml_drift::GpuSpatialTensor*> GpuInferenceContextMetal::GetSpatialTensor(
     ::ml_drift::ValueId id) {
