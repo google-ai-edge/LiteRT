@@ -42,7 +42,6 @@
 #include "litert/c/litert_model.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
-#include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/c/options/litert_runtime_options.h"
 #include "litert/cc/internal/litert_consts.h"
@@ -70,22 +69,35 @@
 #include "litert/core/model/model.h"
 #include "litert/core/options.h"
 #include "litert/runtime/compiled_model.h"
-#include "litert/runtime/external_litert_buffer_context.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
 #include "litert/test/testdata/simple_model_test_vectors.h"
+#include "tflite/schema/schema_generated.h"
+
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+// #include "litert/abi/litert_test_init.h"
+// #else
+// copybara:uncomment_end
+#include "litert/c/litert_tensor_buffer_requirements.h"
+#include "litert/runtime/external_litert_buffer_context.h"
 // copybara:uncomment_begin(google internal)
 // #include "tflite/core/subgraph.h"
 // copybara:uncomment_end
 #include "tflite/interpreter.h"
-#include "tflite/schema/schema_generated.h"
+// copybara:uncomment_begin(google internal)
+// #endif  // TEST_LITERT_IN_PLAY_SERVICES
+// copybara:uncomment_end
 
+#if !TEST_LITERT_IN_PLAY_SERVICES
 using ::testing::AllOf;
-using ::testing::Contains;
+#endif
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatNear;
+#if !TEST_LITERT_IN_PLAY_SERVICES
 using ::testing::HasSubstr;
+#endif
 using ::testing::Pointwise;
 using ::testing::SizeIs;
 using ::testing::litert::IsError;
@@ -106,24 +118,56 @@ constexpr bool kSupportsErrorReporterApi = true;
 #endif
 
 // copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+// // White-box tests that rely on accessing tflite::Interpreter
+// // don't work with LiteRT in Play services, in general, since there may be
+// // a version mismatch between the version of tflite::Interpreter
+// // in the runtime and the version in the client.
+// // Hence we disable such tests when testing LiteRT in Play services.
 // tflite::Subgraph::SubgraphAllocInfo GetPrimarySubgraphAllocInfo(
 //     tflite::Interpreter& interpreter) {
 //   tflite::Subgraph::SubgraphAllocInfo alloc_info{};
 //   interpreter.primary_subgraph().GetMemoryAllocInfo(&alloc_info);
 //   return alloc_info;
 // }
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
 // copybara:uncomment_end
 
-// A test fixture that creates a default LiteRT Environment.
-// The plan is that in the future this will become the parameterization point
-// for alternate (e.g. Play-services) environments.
+// A test fixture that creates a default LiteRT Environment.  This is the
+// parameterization point for alternate (e.g. Play-services) environments.
+//
+// [Formatting disabled because clang-format mishandles copybara comments.]
+// clang-format off
 class CompiledModelWithDefaultEnvironmentTest : public ::testing::Test {
  protected:
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+//   Expected<Environment> env_ = GmsLiteRtInitializeEnvironmentForTesting();
+// 
+//   void SetUp() override {
+//     ABSL_LOG(INFO) << "LiteRT environment set to use Play services native code";
+//     LITERT_ASSERT_OK(env_);
+//   }
+// #else
+// copybara:uncomment_end
   Expected<Environment> env_ = Environment::Create({});
+
   void SetUp() override { LITERT_ASSERT_OK(env_); }
+// copybara:uncomment_begin(google internal)
+// #endif
+// copybara:uncomment_end
 };
+// clang-format on
 
 TEST(CompiledModelTest, NpuSignatureSelectionPrunesMetadataOnCacheHit) {
+#if TEST_LITERT_IN_PLAY_SERVICES
+  // Disabled for LiteRT in Play services because tests that load plugins
+  // are not working with `android_cc_test`; the `.so` file listed in the
+  // `data` dependencies gets built for the wrong architecture.
+  // TODO(b/578420373): re-enable this for LiteRT in Play services once that
+  // issue is fixed.
+  GTEST_SKIP() << "Plugin tests not yet supported for LiteRT in Play services";
+#endif
   const std::string cache_dir =
       ::testing::TempDir() + "/signature_selection_cache";
   LITERT_ASSERT_OK(internal::MkDir(cache_dir));
@@ -220,6 +264,10 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
       auto compiled,
       CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
+#if !TEST_LITERT_IN_PLAY_SERVICES
+  // We disable white-box tests that rely on accessing tflite::Interpreter
+  // when testing LiteRT in Play services -- see the comments on
+  // GetPrimarySubgraphAllocInfo (above).
   LITERT_ASSERT_OK_AND_ASSIGN(auto interp, GetInterpreter(compiled.Get()));
   LiteRtTensorBufferType host_type = kLiteRtTensorBufferTypeHostMemory;
   LiteRtTensorBufferRequirements raw_requirements = nullptr;
@@ -231,6 +279,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
                 interp->input_tensor(0),
                 LiteRtTensorBufferRequirementsPtr(raw_requirements)),
             kLiteRtStatusOk);
+#endif  // !TEST_LITERT_IN_PLAY_SERVICES
   LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, compiled.CreateInputBuffers());
   LITERT_ASSERT_OK_AND_ASSIGN(auto outputs, compiled.CreateOutputBuffers());
   LITERT_ASSERT_OK(
@@ -238,8 +287,10 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   LITERT_ASSERT_OK(
       inputs[1].Write<float>(absl::MakeConstSpan(kTestInput1Tensor)));
   LITERT_ASSERT_OK(compiled.Run(inputs, outputs));
+#if !TEST_LITERT_IN_PLAY_SERVICES
   EXPECT_NE(interp->input_tensor(0)->data.raw, nullptr);
   EXPECT_NE(interp->input_tensor(0)->allocation_type, kTfLiteNonCpu);
+#endif  // !TEST_LITERT_IN_PLAY_SERVICES
   LITERT_ASSERT_OK_AND_ASSIGN(auto locked,
                               TensorBufferScopedLock::Create<const float>(
                                   outputs[0], TensorBuffer::LockMode::kRead));
@@ -249,6 +300,18 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
        CpuRuntimeSignatureSelectionStillExecutes) {
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+//   // Disabled for LiteRT in Play services because Model::CreateFromFile creates
+//   // a LiteRtModel via the client's statically linked C API rather than through
+//   // the Play services runtime proxy, which is unsafe to pass across
+//   // client/runtime boundaries via CompiledModelTestPeer::Create.
+//   // TODO(b/578420373): Fix Model::CreateFromFile to use runtime proxy, then
+//   // re-enable this test for LiteRT in Play services.
+//   GTEST_SKIP() << "Model::CreateFromFile does not yet use runtime proxy for "
+//                   "LiteRT in Play services";
+// #endif  // TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto model,
       Model::CreateFromFile(*env_, testing::GetTestFilePath(kModelFileName)));
@@ -287,6 +350,12 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, Basic) {
                               compiled_model.IsFullyAccelerated());
   ASSERT_TRUE(fullyAccelerated);
 
+// copybara:uncomment_begin(google internal)
+// #if !TFLITE_USE_LAST_KNOWN_GOOD
+//   // IsNonCpuFullyAccelerated and GetDelegationMetrics require LiteRT runtime
+//   // >= 1.2.0, which is not yet in the last-known-good Play services prod
+//   // module. Re-enable once last_known_good is updated.
+  // copybara:uncomment_end
   LITERT_ASSERT_OK_AND_ASSIGN(auto nonCpuFullyAccelerated,
                               compiled_model.IsNonCpuFullyAccelerated());
   ASSERT_FALSE(nonCpuFullyAccelerated);
@@ -309,6 +378,9 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, Basic) {
   }
   EXPECT_GT(cpu_delegated_nodes, 0);
   EXPECT_GT(cpu_partitions, 0);
+// copybara:uncomment_begin(google internal)
+// #endif  // !TFLITE_USE_LAST_KNOWN_GOOD
+        // copybara:uncomment_end
 
   // Check CompiledModel buffer requirements.
   // input and output expect host memory.
@@ -350,15 +422,30 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, Basic) {
       absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
 
   // Execute model with input and output buffers.
+// copybara:uncomment_begin(google internal)
+// #if !TFLITE_USE_LAST_KNOWN_GOOD
+//   // LastInferenceDurationNanoseconds requires LiteRT runtime >= 1.6.0, which
+//   // is not yet in the last-known-good Play services prod module. Re-enable
+//   // once last_known_good is updated.
+  // copybara:uncomment_end
   auto duration_before = compiled_model.LastInferenceDurationNanoseconds();
   ASSERT_TRUE(duration_before);
   EXPECT_EQ(*duration_before, -1);
+// copybara:uncomment_begin(google internal)
+// #endif  // !TFLITE_USE_LAST_KNOWN_GOOD
+        // copybara:uncomment_end
 
   compiled_model.Run(input_buffers, output_buffers);
 
+// copybara:uncomment_begin(google internal)
+// #if !TFLITE_USE_LAST_KNOWN_GOOD
+  // copybara:uncomment_end
   auto duration_after = compiled_model.LastInferenceDurationNanoseconds();
   ASSERT_TRUE(duration_after);
   EXPECT_GT(*duration_after, 0);
+// copybara:uncomment_begin(google internal)
+// #endif  // !TFLITE_USE_LAST_KNOWN_GOOD
+        // copybara:uncomment_end
 
   // Check model output.
   {
@@ -375,10 +462,16 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, Basic) {
 
   // Verify that a failed run resets the duration to -1.
   EXPECT_FALSE(compiled_model.Run(std::vector<TensorBuffer>{}, output_buffers));
+// copybara:uncomment_begin(google internal)
+// #if !TFLITE_USE_LAST_KNOWN_GOOD
+  // copybara:uncomment_end
   auto duration_after_failed =
       compiled_model.LastInferenceDurationNanoseconds();
   ASSERT_TRUE(duration_after_failed);
   EXPECT_EQ(*duration_after_failed, -1);
+// copybara:uncomment_begin(google internal)
+// #endif  // !TFLITE_USE_LAST_KNOWN_GOOD
+  // copybara:uncomment_end
 }
 
 // The reason for a compilation failure does not cross the C API, so the C API
@@ -404,9 +497,24 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   LITERT_ASSERT_OK(LiteRtUseStandardLogger());
 
   EXPECT_THAT(compiled_model, IsError(kLiteRtStatusErrorCompilation));
-  EXPECT_THAT(
-      logs, Contains(AllOf(HasSubstr("Failed to create compiled model: "),
-                           HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
+  // This assertion is disabled for LiteRT in Play services, because
+  // overriding the default logger with LiteRtUseSinkLogger currently doesn't
+  // work with LiteRT in Play services.  The runtime logs the correct message,
+  // but uses the default logger rather than the sink logger, because it has
+  // its own copy of the LiteRtGetDefaultLogger function from
+  // third_party/odml/litert/litert/c/internal/litert_logging.cc.
+  // TODO(b/578420373): consider exposing logger test hook functionality via
+  // methods in litert::RuntimeProxy, so that these test hooks work correctly
+  // with LiteRT in Play services.
+  EXPECT_THAT(logs, ::testing::Contains(
+                        AllOf(HasSubstr("Failed to create compiled model: "),
+                              HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+// copybara:uncomment_begin(google internal)
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
 }
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
@@ -428,6 +536,18 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
        OwningCreateRunsAfterModelMove) {
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+//   // Disabled for LiteRT in Play services because Model::CreateFromFile creates
+//   // a LiteRtModel via the client's statically linked C API rather than through
+//   // the Play services runtime proxy; transferring ownership to CompiledModel
+//   // causes the Play services runtime to destroy a client-allocated LiteRtModel.
+//   // TODO(b/578420373): Fix Model::CreateFromFile to use runtime proxy, then
+//   // re-enable this test for LiteRT in Play services.
+//   GTEST_SKIP() << "Model::CreateFromFile does not yet use runtime proxy for "
+//                   "LiteRT in Play services";
+// #endif  // TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
   LITERT_ASSERT_OK_AND_ASSIGN(
       Model model,
       Model::CreateFromFile(*env_, testing::GetTestFilePath(kModelFileName)));
@@ -457,40 +577,63 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kTestOutputTensor));
 }
 
+// [Formatting disabled because clang format mishandles copybara comments.]
+// clang-format off
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CreateOutputBuffersDoesNotAllocateKnownOutputLayouts) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
+                            HwAccelerators::kCpu));
 // copybara:uncomment_begin(google internal)
-// TEST_F(CompiledModelWithDefaultEnvironmentTest,
-//        CreateOutputBuffersDoesNotAllocateKnownOutputLayouts) {
-//   LITERT_ASSERT_OK_AND_ASSIGN(
-//       CompiledModel compiled_model,
-//       CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
-//                             HwAccelerators::kCpu));
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+//   // We disable white-box tests that rely on accessing tflite::Interpreter
+//   // when testing LiteRT in Play services -- see the comments on
+//   // GetPrimarySubgraphAllocInfo (above).
 //   LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
 //                               GetInterpreter(compiled_model.Get()));
 // 
 //   const auto before = GetPrimarySubgraphAllocInfo(*interpreter);
-//   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
-//                               compiled_model.CreateOutputBuffers());
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+// copybara:uncomment_end
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
 //   const auto after = GetPrimarySubgraphAllocInfo(*interpreter);
 // 
 //   EXPECT_EQ(after.arena_size, before.arena_size);
 //   EXPECT_EQ(after.arena_persist_size, before.arena_persist_size);
 //   EXPECT_EQ(after.dynamic_size, before.dynamic_size);
 //   EXPECT_EQ(after.resource_size, before.resource_size);
-// }
-// 
-// TEST_F(CompiledModelWithDefaultEnvironmentTest,
-//        CreateOutputBuffersDoesNotAllocateUnknownOutputLayouts) {
-//   LITERT_ASSERT_OK_AND_ASSIGN(
-//       CompiledModel compiled_model,
-//       CompiledModel::Create(*env_,
-//                             testing::GetTestFilePath(kDynamicModelFileName),
-//                             HwAccelerators::kCpu));
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+// copybara:uncomment_end
+  EXPECT_EQ(output_buffers.size(), 1);
+}
+// clang-format on
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CreateOutputBuffersDoesNotAllocateUnknownOutputLayouts) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_,
+                            testing::GetTestFilePath(kDynamicModelFileName),
+                            HwAccelerators::kCpu));
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+//   // We disable white-box tests that rely on accessing tflite::Interpreter
+//   // when testing LiteRT in Play services -- see the comments on
+//   // GetPrimarySubgraphAllocInfo (above).
 //   LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
 //                               GetInterpreter(compiled_model.Get()));
 // 
 //   const auto before = GetPrimarySubgraphAllocInfo(*interpreter);
-//   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
-//                               compiled_model.CreateOutputBuffers());
+// #endif
+  // copybara:uncomment_end
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
 //   const auto after = GetPrimarySubgraphAllocInfo(*interpreter);
 // 
 //   // Output tensors are marked kTfLiteNonCpu during CompiledModel
@@ -501,8 +644,9 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 //   EXPECT_EQ(after.arena_persist_size, before.arena_persist_size);
 //   EXPECT_EQ(after.dynamic_size, before.dynamic_size);
 //   EXPECT_EQ(after.resource_size, before.resource_size);
-// }
-// copybara:uncomment_end
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
+}
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
        ResizeInputTensorReflectsInCreatedInputBufferForSignature) {
@@ -1649,6 +1793,14 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
        EmptyInputResizeAndRunTransitions) {
+// copybara:uncomment_begin(google internal)
+// #if TFLITE_USE_LAST_KNOWN_GOOD
+//   // Zero-sized input tensor resizing and zero-byte managed TensorBuffer support
+//   // are not yet present in the last-known-good Play services prod module.
+//   // Re-enable once last_known_good is updated.
+//   GTEST_SKIP() << "Not yet supported in last-known-good Play services module";
+// #endif  // TFLITE_USE_LAST_KNOWN_GOOD
+  // copybara:uncomment_end
   for (bool strict : {true, false}) {
     SCOPED_TRACE(strict);
     LITERT_ASSERT_OK_AND_ASSIGN(
@@ -1697,6 +1849,14 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
        EmptyInputAutomaticResizeTransitions) {
+// copybara:uncomment_begin(google internal)
+// #if TFLITE_USE_LAST_KNOWN_GOOD
+//   // Zero-sized input tensor resizing and zero-byte managed TensorBuffer support
+//   // are not yet present in the last-known-good Play services prod module.
+//   // Re-enable once last_known_good is updated.
+//   GTEST_SKIP() << "Not yet supported in last-known-good Play services module";
+// #endif  // TFLITE_USE_LAST_KNOWN_GOOD
+  // copybara:uncomment_end
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel model,
       CompiledModel::Create(*env_,
@@ -1929,11 +2089,20 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
       CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             options));
 
+// copybara:uncomment_begin(google internal)
+// #if !TFLITE_USE_LAST_KNOWN_GOOD
+//   // IsNonCpuFullyAccelerated requires LiteRT runtime >= 1.2.0, which is not
+//   // yet in the last-known-good Play services prod module. Re-enable once
+//   // last_known_good is updated.
+  // copybara:uncomment_end
   // The model has no NPU ops and runs on CPU, so non-CPU fully accelerated
   // must be false.
   LITERT_ASSERT_OK_AND_ASSIGN(auto non_cpu_fully_accelerated,
                               compiled_model.IsNonCpuFullyAccelerated());
   EXPECT_FALSE(non_cpu_fully_accelerated);
+// copybara:uncomment_begin(google internal)
+// #endif  // !TFLITE_USE_LAST_KNOWN_GOOD
+        // copybara:uncomment_end
 
   // Verify the model executes successfully on CPU.
   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
@@ -1967,6 +2136,14 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, CreateWithConstEnvironment) {
 }
 
 TEST(CompiledModelTest, InvalidInputShapesFailCreateEvenWithCpuFallback) {
+#if TEST_LITERT_IN_PLAY_SERVICES
+  // Disabled for LiteRT in Play services because tests that load plugins
+  // are not working with `android_cc_test`; the `.so` file listed in the
+  // `data` dependencies gets built for the wrong architecture.
+  // TODO(b/578420373): re-enable this for LiteRT in Play services once that
+  // issue is fixed.
+  GTEST_SKIP() << "Plugin tests not yet supported for LiteRT in Play services";
+#endif
   const std::string plugin_dir = testing::GetLiteRtPath("vendors/examples/");
   const std::array environment_options = {
       EnvironmentOptions::Option{

@@ -14,6 +14,8 @@
 
 """External versions of LiteRT build rules that differ outside of Google."""
 
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
 def litert_friends():
     """Internal visibility for packages outside of LiteRT code location.
 
@@ -234,4 +236,48 @@ def litert_jni_friends():
 def litert_sdk_friends():
     """Internal visibility for direct clients of LiteRT SDK files."""
 
+    return []
+
+def gms_litert_cc_test(
+        name,
+        deps,
+        gms_deps = [],  # @unused
+        requires_full_emulation = False,  # @unused
+        **kwargs):
+    """Alternative to cc_test for tests that could also be run against the LiteRT-in-Play-services native code.
+
+    Generates a cc_test target with the specified <name>, that uses the default LiteRT runtime;
+    may also generate additional test targets that test against different LiteRT environments.
+    It also generates a <name_all> test_suite target that includes <name> plus all additional
+    test targets that it generates.
+
+    Args:
+      name: (str) Name to use for the test.
+      deps: (list of build targets) Dependencies. The deps provided should include,
+        or depend on (perhaps indirectly), "//litert/cc:litert_environment_api".
+        The deps provided should NOT include, or depend on (even indirectly),
+        "//litert/cc:litert_environment"; this rule will add the appropriate
+        environment implementation target automatically.
+      gms_deps: (list of build targets) Dependencies needed only for LiteRT-in-Play-services tests (unused in OSS).
+      requires_full_emulation: (Boolean) If set, it will force the test on fully emulated environment.
+        Otherwise it will run under QEMU user mode emulation.
+        This argument may be passed on to android_cc_test, but note the different default.
+        (Unused in OSS.)
+      **kwargs: other parameters are passed through to cc_test.
+    """
+    cc_test(
+        name = name,
+        deps = deps + [
+            "//litert/cc:litert_environment",
+        ],
+        **kwargs
+    )
+    native.test_suite(
+        name = name + "_all",
+        tags = ["manual"],
+        tests = [name],
+    )
+
+def litert_compiled_model_test_gms_deps():
+    """Returns an empty list outside of Google."""
     return []

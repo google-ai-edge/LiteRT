@@ -21,7 +21,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("//litert/build_common:litert_build_defs.bzl", "cc_library_with_testonly_vis")
-load("//litert/build_common:special_rule.bzl", "get_compatible_with_portable", "gles_linkopts", "litert_android_linkopts")
+load("//litert/build_common:special_rule.bzl", "get_compatible_with_portable", "gles_linkopts", "gms_litert_cc_test", "litert_android_linkopts", "litert_compiled_model_test_gms_deps")
 load("//litert/integration_test:litert_device.bzl", "litert_device_exec", "litert_device_test")
 
 LITERT_MIN_IOS_VERSION = "15.0"
@@ -759,7 +759,7 @@ cc_test(
     ],
 )
 
-cc_test(
+gms_litert_cc_test(
     name = "litert_compiled_model_test",
     srcs = ["litert_compiled_model_test.cc"],
     data = [
@@ -767,17 +767,18 @@ cc_test(
         "//litert/test:tflite_test_data",
         "//litert/vendors/examples:example_plugin_so",
     ],
+    gms_deps = litert_compiled_model_test_gms_deps(),
     deps = [
         ":litert_api_types",
         ":litert_buffer_ref",
         ":litert_common",
         ":litert_compiled_model",
         ":litert_element_type",
-        ":litert_environment",
+        ":litert_environment_api",
         ":litert_environment_options",
         ":litert_expected",
         ":litert_layout",
-        ":litert_model",
+        ":litert_model_api",
         ":litert_model_types",
         ":litert_options",
         ":litert_ranked_tensor_type",
@@ -812,9 +813,6 @@ cc_test(
         "//litert/test:matchers",
         "//litert/test:simple_model",
         "//tflite:framework",
-        "//tflite/c:c_api_opaque",
-        "//tflite/c:common",
-        "//tflite/kernels:builtin_ops",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:absl_log",
@@ -832,7 +830,7 @@ cc_library(
     deps = [
         ":litert_api_types",
         ":litert_element_type",
-        ":litert_environment",
+        ":litert_environment_api",
         ":litert_expected",
         ":litert_layout",
         ":litert_macros",
@@ -856,6 +854,9 @@ cc_test(
     ],
 )
 
+# This target provides no definition for `GetLiteRtRuntimeBuiltin`.
+# Apps that depend on this target will need to also depend on
+# `:litert_environment` or `:litert_environment_no_runtime`.
 cc_library_with_testonly_vis(
     name = "litert_environment_api",
     hdrs = ["litert_environment.h"],
@@ -877,6 +878,19 @@ cc_library_with_testonly_vis(
     ],
 )
 
+# This target provides a definition for `GetLiteRtRuntimeBuiltin`;
+# by default, it statically links the LiteRT runtime into the client,
+# but this is configurable at build time via build flags:
+#
+#     --define=litert_runtime_link_mode=static
+#         (The default.)
+#         Runtime will be linked statically into the client.
+#     --define=litert_runtime_link_mode=dynamic
+#         Runtime will be loaded dynamically from the LiteRT dynamic library
+#         (e.g. libLiteRt.so).
+#     --define=litert_runtime_link_mode=none
+#         No runtime linked; client must provide a runtime via the
+#         environment options (e.g. using LiteRT in Play services).
 cc_library_with_testonly_vis(
     name = "litert_environment",
     hdrs = ["litert_environment.h"],
@@ -900,7 +914,33 @@ cc_library_with_testonly_vis(
         "//litert/c:litert_environment_options",
         "//litert/c/internal:litert_logging",
         "//litert/cc/internal:litert_handle",
-        "//litert/cc/internal:litert_runtime_proxy",
+        "//litert/cc/internal:litert_runtime_proxy",  # buildcleaner: keep
+        "//litert/cc/internal:litert_runtime_proxy_api",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+# This target provides a definition for `GetLiteRtRuntimeBuiltin` that
+# does not link the LiteRT runtime into the client.  The client must obtain the
+# runtime from elsewhere, e.g. from Play services, and provide it via the
+# environment options.
+cc_library(
+    name = "litert_environment_no_runtime",
+    hdrs = ["litert_environment.h"],
+    tags = ["keep_dep"],
+    deps = [
+        ":litert_any",
+        ":litert_api_types",
+        ":litert_common",
+        ":litert_environment_options",
+        ":litert_expected",
+        ":litert_macros",
+        "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_runtime_builtin_none",  # buildcleaner: keep
+        "//litert/cc/internal:litert_handle",
         "//litert/cc/internal:litert_runtime_proxy_api",
         "@com_google_absl//absl/types:span",
     ],
@@ -1005,6 +1045,49 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+# This target provides no definition for `GetLiteRtRuntimeBuiltin`.
+# Apps that depend on this target must also depend on
+# `:litert_environment` or `:litert_environment_no_runtime`, and must not call
+# the deprecated `Model::CreateFromFile`/`Model::CreateFromBuffer` overloads
+# that omit an `Environment` argument.
+cc_library(
+    name = "litert_model_api",
+    hdrs = [":litert_model.h"],
+    defines = select({
+        "//litert:litert_runtime_link_mode_dynamic": ["LITERT_DYNAMIC_RUNTIME"],
+        "//conditions:default": [],
+    }),
+    tags = ["avoid_dep"],
+    visibility = [
+        # copybara:uncomment_begin(oss litert_lm)
+        # "//litert:litert_cc_users_static_link",
+        # copybara:uncomment_end_and_comment_begin
+        "//visibility:public",
+        # copybara:comment_end
+    ],
+    deps = [
+        ":litert_api_types",
+        ":litert_buffer_ref",
+        ":litert_common",
+        ":litert_element_type",
+        ":litert_environment_api",
+        ":litert_expected",
+        ":litert_macros",
+        ":litert_model_types",
+        ":litert_ranked_tensor_type",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model",
+        "//litert/c:litert_model_types",
+        "//litert/cc/internal:litert_consts",
+        "//litert/cc/internal:litert_detail",
+        "//litert/cc/internal:litert_handle",
+        "//litert/core/model:model_load",
+        "//tflite/converter:allocation",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
