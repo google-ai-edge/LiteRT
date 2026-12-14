@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/strings/strip.h"  // from @com_google_absl
@@ -193,6 +194,172 @@ std::string DescribeModel(const tflite::Model& model, const std::string& type) {
   return json + "]";
 }
 
+struct MagicNumbers {
+  int64_t context_length = 0;
+  // {P, R} when dim 1 of an idx_block input is a prime P and the signature's
+  // mask last dimension is R * P (R >= 2). Ignored if context_length > 0.
+  std::pair<int64_t, int64_t> idx_block = {0, 0};
+  std::vector<int64_t> prefill_lengths;
+  int64_t num_output_candidates = 0;
+};
+
+constexpr absl::string_view kPrefillPrefix = "prefill";
+constexpr absl::string_view kDecodePrefix = "decode";
+constexpr absl::string_view kVerifyPrefix = "verify";
+constexpr absl::string_view kMaskSubstr = "mask";
+constexpr absl::string_view kIdxBlockSubstr = "idx_block";
+constexpr int kIdxBlockDimIndex = 1;
+constexpr absl::string_view kPosSubstr = "pos";
+constexpr absl::string_view kLogitsSubstr = "logits";
+constexpr int64_t kDefaultTargetBase = 256;
+
+bool IsMagicNumber(int64_t number) {
+  if (number < 11 || number % 2 == 0) return false;
+  for (int64_t i = 3; i <= number / i; i += 2) {
+    if (number % i == 0) return false;
+  }
+  return true;
+}
+
+int64_t GetDefaultTargetNumber(int64_t magic_number) {
+  if (magic_number > kDefaultTargetBase) {
+    return magic_number / kDefaultTargetBase * kDefaultTargetBase;
+  }
+  int64_t target = kDefaultTargetBase;
+  while (target > magic_number) target /= 2;
+  return target;
+}
+
+int64_t GetTargetNumber(int64_t magic_number, int64_t hint) {
+  if (hint > 0 && hint <= magic_number) return hint;
+  const int64_t fallback = GetDefaultTargetNumber(magic_number);
+  ABSL_LOG(WARNING) << "Magic number target hint " << hint
+                    << " is 0 or larger than magic number " << magic_number
+                    << "; using default target " << fallback;
+  return fallback;
+}
+
+Expected<void> RecordPrimeDim(const tflite::Tensor& tensor, bool last_dim,
+                              int64_t& magic_number) {
+  if (tensor.shape() == nullptr || tensor.shape()->empty()) return {};
+  const int64_t dim =
+      last_dim ? tensor.shape()->Get(tensor.shape()->size() - 1)
+               : tensor.shape()->Get(0);
+  if (!IsMagicNumber(dim)) return {};
+  if (magic_number == 0) {
+    magic_number = dim;
+    return {};
+  }
+  if (magic_number != dim) {
+    return Invalid(absl::StrCat("conflicting magic numbers ", magic_number,
+                                " and ", dim));
+  }
+  return {};
+}
+
+Expected<void> RecordIdxBlockIfPrime(
+    const tflite::SubGraph& graph, const tflite::SignatureDef& signature,
+    const tflite::Tensor& tensor, std::pair<int64_t, int64_t>& idx_block) {
+  if (tensor.shape() == nullptr ||
+      tensor.shape()->size() <= static_cast<size_t>(kIdxBlockDimIndex) ||
+      signature.inputs() == nullptr) {
+    return {};
+  }
+  const int64_t size = tensor.shape()->Get(kIdxBlockDimIndex);
+  if (!IsMagicNumber(size)) return {};
+  for (const auto* input : *signature.inputs()) {
+    const tflite::Tensor* mask = TensorOf(graph, input);
+    if (mask == nullptr ||
+        !absl::StrContains(input->name()->str(), kMaskSubstr) ||
+        mask->shape() == nullptr || mask->shape()->empty()) {
+      continue;
+    }
+    const int64_t mask_dim = mask->shape()->Get(mask->shape()->size() - 1);
+    if (mask_dim % size != 0 || mask_dim / size < 2) return {};
+    const std::pair<int64_t, int64_t> found = {size, mask_dim / size};
+    if (idx_block.first == 0) {
+      idx_block = found;
+    } else if (idx_block != found) {
+      return Invalid(absl::StrCat("conflicting idx_block magic numbers {",
+                                  idx_block.first, ", ", idx_block.second,
+                                  "} and {", found.first, ", ", found.second,
+                                  "}"));
+    }
+    return {};
+  }
+  return {};
+}
+
+Expected<MagicNumbers> DetectMagicNumbers(const tflite::Model& model) {
+  MagicNumbers magic;
+  const auto scan_context_inputs =
+      [&](const tflite::SubGraph& graph, const tflite::SignatureDef& signature,
+          bool scan_prefill_pos) -> Expected<void> {
+    if (signature.inputs() == nullptr) return {};
+    for (const auto* input : *signature.inputs()) {
+      const tflite::Tensor* tensor = TensorOf(graph, input);
+      if (tensor == nullptr) continue;
+      const std::string name = input->name()->str();
+      if (absl::StrContains(name, kMaskSubstr)) {
+        LITERT_RETURN_IF_ERROR(
+            RecordPrimeDim(*tensor, /*last_dim=*/true, magic.context_length));
+      } else if (scan_prefill_pos && absl::StrContains(name, kPosSubstr)) {
+        int64_t prefill_len = 0;
+        LITERT_RETURN_IF_ERROR(
+            RecordPrimeDim(*tensor, /*last_dim=*/true, prefill_len));
+        if (prefill_len > 0) magic.prefill_lengths.push_back(prefill_len);
+      } else if (absl::StrContains(name, kIdxBlockSubstr)) {
+        LITERT_RETURN_IF_ERROR(
+            RecordIdxBlockIfPrime(graph, signature, *tensor, magic.idx_block));
+      }
+    }
+    return {};
+  };
+
+  for (const auto* signature : SignaturesOf(model)) {
+    const std::string key = signature->signature_key()->str();
+    const auto* graph = model.subgraphs()->Get(signature->subgraph_index());
+    if (absl::StartsWith(key, kPrefillPrefix)) {
+      LITERT_RETURN_IF_ERROR(
+          scan_context_inputs(*graph, *signature, /*scan_prefill_pos=*/true));
+    } else if (absl::StartsWith(key, kDecodePrefix)) {
+      LITERT_RETURN_IF_ERROR(
+          scan_context_inputs(*graph, *signature, /*scan_prefill_pos=*/false));
+      if (signature->outputs() != nullptr) {
+        for (const auto* output : *signature->outputs()) {
+          const tflite::Tensor* tensor = TensorOf(*graph, output);
+          if (tensor == nullptr ||
+              !absl::StrContains(output->name()->str(), kLogitsSubstr)) {
+            continue;
+          }
+          LITERT_RETURN_IF_ERROR(RecordPrimeDim(*tensor, /*last_dim=*/false,
+                                                magic.num_output_candidates));
+        }
+      }
+    }
+  }
+  // Fall back to verify* signatures when a carved/standalone model has neither
+  // decode nor prefill signatures.
+  if (magic.context_length == 0 && magic.idx_block.first == 0) {
+    for (const auto* signature : SignaturesOf(model)) {
+      const std::string key = signature->signature_key()->str();
+      if (!absl::StartsWith(key, kVerifyPrefix)) continue;
+      const auto* graph = model.subgraphs()->Get(signature->subgraph_index());
+      LITERT_RETURN_IF_ERROR(
+          scan_context_inputs(*graph, *signature, /*scan_prefill_pos=*/false));
+    }
+  }
+
+  std::sort(magic.prefill_lengths.begin(), magic.prefill_lengths.end());
+  magic.prefill_lengths.erase(
+      std::unique(magic.prefill_lengths.begin(), magic.prefill_lengths.end()),
+      magic.prefill_lengths.end());
+  if (magic.context_length > 0) {
+    magic.idx_block = {0, 0};
+  }
+  return magic;
+}
+
 }  // namespace
 
 ModelFile::~ModelFile() {
@@ -214,7 +381,10 @@ Expected<void> ModelFile::Map() {
                  path_ + " is not a file with a model");
   }
   const size_t size = static_cast<size_t>(stat_buffer.st_size);
-  void* data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  // Copy-on-write mapping: LiteRT's magic-number specialization mutates
+  // flatbuffer tensor shapes in place without touching the file on disk.
+  void* data =
+      mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
   const int mmap_errno = errno;
   close(fd);
   if (data == MAP_FAILED) {
@@ -339,6 +509,57 @@ Expected<void> ModelFile::SetExternalWeights(Options& options) const {
         absl::StrCat("Cannot open ", path_, ": ", scoped.status().message()));
   }
   return options.SetExternalWeightScopedFile(*scoped, std::move(weights));
+}
+
+Expected<std::vector<MagicNumberReplacement>> ModelFile::PlanMagicNumbers(
+    int max_num_tokens) const {
+  if (max_num_tokens <= 0) return std::vector<MagicNumberReplacement>{};
+  LITERT_ASSIGN_OR_RETURN(const MagicNumbers magic,
+                          DetectMagicNumbers(*tflite::GetModel(model_.Data())));
+  if (magic.context_length == 0 && magic.idx_block.first == 0 &&
+      magic.prefill_lengths.empty() && magic.num_output_candidates == 0) {
+    return std::vector<MagicNumberReplacement>{};
+  }
+
+  std::vector<MagicNumberReplacement> replacements;
+  const auto [idx_block_size, idx_block_multiple] = magic.idx_block;
+  const int64_t context_magic =
+      idx_block_size > 0 ? idx_block_size : magic.context_length;
+  const int64_t context_multiple = idx_block_size > 0 ? idx_block_multiple : 1;
+  int64_t target_context_units = 0;
+
+  if (context_magic > 0) {
+    const int64_t requested =
+        (static_cast<int64_t>(max_num_tokens) + context_multiple - 1) /
+        context_multiple;
+    target_context_units = GetTargetNumber(context_magic, requested);
+    replacements.push_back(
+        MagicNumberReplacement{context_magic, target_context_units, ""});
+  }
+  if (magic.num_output_candidates > 0) {
+    replacements.push_back(MagicNumberReplacement{
+        magic.num_output_candidates,
+        GetDefaultTargetNumber(magic.num_output_candidates),
+        std::string(kDecodePrefix)});
+  }
+  const int64_t target_context_length =
+      context_multiple * target_context_units;
+  for (const int64_t prefill_magic : magic.prefill_lengths) {
+    int64_t target = GetDefaultTargetNumber(prefill_magic);
+    if (target_context_length > 0 && target > target_context_length) {
+      target = target_context_length;
+    }
+    replacements.push_back(MagicNumberReplacement{
+        prefill_magic, target, std::string(kPrefillPrefix)});
+  }
+  return replacements;
+}
+
+bool ModelFile::HasMagicNumbers() const {
+  auto magic = DetectMagicNumbers(*tflite::GetModel(model_.Data()));
+  if (!magic) return false;
+  return magic->context_length > 0 || magic->idx_block.first > 0 ||
+         !magic->prefill_lengths.empty() || magic->num_output_candidates > 0;
 }
 
 Expected<std::string> ModelFile::Describe(const std::string& path,

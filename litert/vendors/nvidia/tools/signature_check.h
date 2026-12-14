@@ -132,7 +132,22 @@ struct RunOptions {
   bool ping_pong = false;
   int max_dump_mb = 64;  // larger tensors are not written
   int cpu_threads = 4;
+  // Target context length for models whose cache/mask shapes use LiteRT magic
+  // numbers (prime dimensions >= 11). 0 leaves the model's shapes unchanged.
+  int max_num_tokens = 0;
 };
+
+struct MagicNumberReplacement {
+  int64_t magic_number = 0;
+  int64_t target_number = 0;
+  std::string signature_prefix;  // empty applies to every signature
+};
+
+// Magic-number replacements planned for `model` (section `section`, if a
+// container) at `max_num_tokens` (> 0). Empty when the model has none or
+// `max_num_tokens <= 0`.
+Expected<std::vector<MagicNumberReplacement>> PlanMagicNumbers(
+    const std::string& model, const std::string& section, int max_num_tokens);
 
 Expected<void> Run(const RunOptions& options);
 

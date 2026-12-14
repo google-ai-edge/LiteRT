@@ -1838,5 +1838,211 @@ TEST_F(SignatureCheckContainerTest, AFileThatHoldsNoModelIsAnError) {
   EXPECT_FALSE(Describe(root_, ""));
 }
 
+TEST(SignatureCheckMagicNumbersTest,
+     PlansContextIdxBlockPrefillAndOutputCandidates) {
+  const std::string root = ::testing::TempDir() + "/magic_plan";
+  std::filesystem::create_directories(root);
+
+  // Power-of-two model: no magic numbers.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t mask = b.Input(b.F32("mask", {1, 1, 1, 16}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g, {{"mask", mask}}, {{"logits", logits}});
+    const std::string path = root + "/plain.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    EXPECT_TRUE(planned->empty());
+  }
+
+  // Prime context_length=31, prime prefill_length=13, prime candidates=11.
+  {
+    artifact::Builder b;
+    {
+      const int32_t g = b.NewSubgraph("decode");
+      const int32_t mask = b.Input(b.F32("mask", {1, 1, 1, 31}));
+      const int32_t logits = b.F32("logits", {11, 1, 8});
+      b.Output(logits);
+      b.Signature("decode", g, {{"mask", mask}}, {{"logits", logits}});
+    }
+    {
+      const int32_t g = b.NewSubgraph("prefill_13");
+      const int32_t pos = b.Input(b.I32("input_pos", {13}));
+      const int32_t mask = b.Input(b.F32("mask", {1, 1, 13, 31}));
+      const int32_t logits = b.F32("logits", {1, 13, 8});
+      b.Output(logits);
+      b.Signature("prefill_13", g, {{"input_pos", pos}, {"mask", mask}},
+                  {{"logits", logits}});
+    }
+    const std::string path = root + "/direct.tflite";
+    WriteAll(path, b.Pack());
+
+    EXPECT_FALSE(PlanMagicNumbers(path, "", -1));
+    auto off = PlanMagicNumbers(path, "", 0);
+    ASSERT_TRUE(off);
+    EXPECT_TRUE(off->empty());
+
+    auto at16 = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(at16) << at16.Error();
+    ASSERT_EQ(at16->size(), 3u);
+    EXPECT_EQ((*at16)[0].magic_number, 31);
+    EXPECT_EQ((*at16)[0].target_number, 16);
+    EXPECT_EQ((*at16)[0].signature_prefix, "");
+    EXPECT_EQ((*at16)[1].magic_number, 11);
+    EXPECT_EQ((*at16)[1].target_number, 8);
+    EXPECT_EQ((*at16)[1].signature_prefix, "decode");
+    EXPECT_EQ((*at16)[2].magic_number, 13);
+    EXPECT_EQ((*at16)[2].target_number, 8);
+    EXPECT_EQ((*at16)[2].signature_prefix, "prefill");
+
+    // Context smaller than default prefill target clamps prefill to context.
+    auto at4 = PlanMagicNumbers(path, "", 4);
+    ASSERT_TRUE(at4) << at4.Error();
+    ASSERT_EQ(at4->size(), 3u);
+    EXPECT_EQ((*at4)[0].target_number, 4);
+    EXPECT_EQ((*at4)[2].target_number, 4);
+
+    // Hint larger than exported magic falls back to default power-of-2 target.
+    auto over = PlanMagicNumbers(path, "", 64);
+    ASSERT_TRUE(over) << over.Error();
+    ASSERT_EQ(over->size(), 3u);
+    EXPECT_EQ((*over)[0].target_number, 16);
+  }
+
+  // Composite idx_block {P=17, R=4} with mask last dim = 68 = 4 * 17, including
+  // standalone verify-only fallback.
+  for (const std::string sig_key : {"decode", "verify_2"}) {
+    artifact::Builder b;
+    const int rows = sig_key == "decode" ? 1 : 2;
+    const int32_t g = b.NewSubgraph(sig_key);
+    const int32_t mask = b.Input(b.F32("mask", {1, 1, rows, 68}));
+    const int32_t idx_block =
+        b.Input(b.F32("kv_cache_idx_block_k_0", {1, 17, 4}));
+    const int32_t logits = b.F32("logits", {1, rows, 8});
+    b.Output(logits);
+    b.Signature(sig_key, g,
+                {{"mask", mask}, {"kv_cache_idx_block_k_0", idx_block}},
+                {{"logits", logits}});
+    const std::string path = root + "/idx_" + sig_key + ".tflite";
+    WriteAll(path, b.Pack());
+
+    auto at16 = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(at16) << sig_key << ": " << at16.Error();
+    ASSERT_EQ(at16->size(), 1u);
+    EXPECT_EQ((*at16)[0].magic_number, 17);
+    EXPECT_EQ((*at16)[0].target_number, 4);
+    EXPECT_EQ((*at16)[0].signature_prefix, "");
+
+    auto at17 = PlanMagicNumbers(path, "", 17);
+    ASSERT_TRUE(at17) << sig_key << ": " << at17.Error();
+    ASSERT_EQ(at17->size(), 1u);
+    EXPECT_EQ((*at17)[0].magic_number, 17);
+    EXPECT_EQ((*at17)[0].target_number, 5);
+  }
+}
+
+TEST(SignatureCheckMagicNumbersTest,
+     RunsEndToEndWithSpecializedMagicNumberContextAndIdxBlock) {
+  constexpr int kMagicBlocks = 17;
+  constexpr int kBlockMultiple = 4;
+  constexpr int kMagicContext = kMagicBlocks * kBlockMultiple;  // 68
+  const std::string root = ::testing::TempDir() + "/magic_run";
+  std::filesystem::create_directories(root);
+
+  artifact::Builder b;
+  const auto add_sig = [&](const std::string& key, int rows) {
+    const int32_t g = b.NewSubgraph(key);
+    const int32_t x = b.Input(b.F32("embeddings", {1, rows, kWidth}));
+    const int32_t pos = b.Input(b.I32("input_pos", {rows}));
+    const int32_t mask = b.Input(b.F32("mask", {1, 1, rows, kMagicContext}));
+    const int32_t state = b.Input(b.F32("state", {1, kTaps, kWidth}));
+    const int32_t idx_block =
+        b.Input(b.F32("idx_block", {1, kMagicBlocks, 4}));
+    const int32_t kv_k = b.Input(b.F32("kv_k", {1, 2, kMagicContext, 4}));
+
+    const int32_t all = b.Concat({state, x}, 1, {1, kTaps + rows, kWidth});
+    std::vector<int32_t> sums;
+    for (int r = 0; r < rows; ++r) {
+      sums.push_back(b.Reduce(tflite::BuiltinOperator_SUM,
+                              b.Slice(all, {0, r, 0}, {1, kTaps + 1, kWidth}),
+                              {1}, true, {1, 1, kWidth}));
+    }
+    int32_t hidden = rows == 1 ? sums[0] : b.Concat(sums, 1, {1, rows, kWidth});
+    const int32_t hides = b.Reduce(
+        tflite::BuiltinOperator_SUM,
+        b.Binary(tflite::BuiltinOperator_MAXIMUM, mask,
+                 b.ScalarF32("minus_one", -1.0f), tflite::TensorType_FLOAT32,
+                 {1, 1, rows, kMagicContext}),
+        {3}, false, {1, 1, rows});
+    hidden = b.AddF(
+        hidden,
+        b.MulF(b.Reshape(hides, {1, rows, 1}), b.ScalarF32("s", 0.0625f),
+               {1, rows, 1}),
+        {1, rows, kWidth});
+    const int32_t logits = b.BatchMatMul(
+        hidden,
+        b.ConstF32("head", {1, kWidth, kVocab},
+                   artifact::Random(7).Values(kWidth * kVocab, 0.5f)),
+        false, {1, rows, kVocab});
+    const int32_t idx_out = b.AddF(idx_block, b.ScalarF32("z_idx", 0.0f),
+                                   {1, kMagicBlocks, 4});
+    const int32_t kv_out =
+        b.AddF(kv_k, b.ScalarF32("z_kv", 0.0f), {1, 2, kMagicContext, 4});
+    std::vector<std::pair<std::string, int32_t>> outputs = {
+        {"logits", logits},
+        {"kv_cache_c_0", b.Slice(all, {0, rows, 0}, {1, kTaps, kWidth})},
+        {"kv_cache_idx_block_k_0", idx_out},
+        {"kv_cache_k_0", kv_out}};
+    for (int t = 0; t + 1 < rows; ++t) {
+      outputs.emplace_back(absl::StrCat("kv_cache_vstep", t, "_c_0"),
+                           b.Slice(all, {0, t + 1, 0}, {1, kTaps, kWidth}));
+    }
+    for (const auto& [name, tensor] : outputs) b.Output(tensor);
+    b.Signature(key, g,
+                {{"embeddings", x},
+                 {"input_pos", pos},
+                 {"mask", mask},
+                 {"kv_cache_c_0", state},
+                 {"kv_cache_idx_block_k_0", idx_block},
+                 {"kv_cache_k_0", kv_k}},
+                outputs);
+  };
+  add_sig("decode", 1);
+  add_sig("verify_2", 2);
+  const std::string model_path = root + "/magic.tflite";
+  WriteAll(model_path, b.Pack());
+
+  RunOptions decode;
+  decode.model = model_path;
+  decode.out_dir = root + "/decode";
+  decode.trajectory = "decode";
+  decode.steps = 4;
+  decode.max_num_tokens = 16;
+  ASSERT_TRUE(signature_check::Run(decode)) << ReadAll(decode.out_dir + "/index.jsonl");
+  const std::string index = ReadAll(decode.out_dir + "/index.jsonl");
+  EXPECT_THAT(index, HasSubstr("\"tensor\":\"kv_cache_idx_block_k_0\""));
+  EXPECT_THAT(index, HasSubstr("\"shape\":[1,4,4]"));
+  EXPECT_THAT(index, HasSubstr("\"tensor\":\"kv_cache_k_0\""));
+  EXPECT_THAT(index, HasSubstr("\"shape\":[1,2,16,4]"));
+  EXPECT_THAT(index, Not(HasSubstr("17")));
+  EXPECT_THAT(index, Not(HasSubstr("68")));
+
+  RunOptions verify = decode;
+  verify.out_dir = root + "/verify";
+  verify.trajectory = "verify:2:1";
+  ASSERT_TRUE(signature_check::Run(verify)) << ReadAll(verify.out_dir + "/index.jsonl");
+  auto verdict = Consistency(decode.out_dir, verify.out_dir, 1e-5);
+  ASSERT_TRUE(verdict) << verdict.Error();
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+
+  RunOptions bad = decode;
+  bad.out_dir = root + "/bad";
+  bad.max_num_tokens = -1;
+  EXPECT_FALSE(signature_check::Run(bad));
+}
+
 }  // namespace
 }  // namespace litert::nvidia::signature_check

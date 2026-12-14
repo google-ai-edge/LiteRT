@@ -336,6 +336,7 @@ cc_library(
     deps = [
         ":carve_container",
         "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
         "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_common",
         "//litert/cc:litert_compiled_model",
@@ -349,6 +350,7 @@ cc_library(
         "//litert/cc:litert_tensor_buffer",
         "//litert/cc/internal:scoped_file",
         "//litert/cc/options:litert_cpu_options",
+        "//litert/cc/options:litert_magic_number_options",
         "//litert/cc/options:litert_runtime_options",
         "//litert/experimental/custom_ops/gated_delta_net:gated_delta_update_litert_custom_op",
         "//litert/vendors/nvidia:windows_compat",
