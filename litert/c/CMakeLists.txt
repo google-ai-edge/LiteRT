@@ -381,7 +381,11 @@ target_link_libraries(litert_runtime_c_api_static
 if(LITERT_ENABLE_GPU)
   if(APPLE)
     target_link_libraries(litert_runtime_c_api_static
-        INTERFACE "-framework Metal" "-framework Foundation" "-framework OpenGL")
+        INTERFACE "-framework Metal" "-framework Foundation")
+    if(LITERT_PLATFORM_MACOS)
+      target_link_libraries(litert_runtime_c_api_static
+          INTERFACE "-framework OpenGL")
+    endif()
   elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Android")
     find_package(OpenGL)
     if (OpenGL_FOUND)
@@ -427,7 +431,9 @@ endif()
 # GPU/GL dependencies by platform
 if(LITERT_ENABLE_GPU)
   if(APPLE)
-    target_link_libraries(litert_runtime_c_api_shared_lib PRIVATE "-framework OpenGL")
+    if(LITERT_PLATFORM_MACOS)
+      target_link_libraries(litert_runtime_c_api_shared_lib PRIVATE "-framework OpenGL")
+    endif()
   elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Android")
     find_package(OpenGL)
     if (OpenGL_FOUND)

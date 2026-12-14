@@ -595,4 +595,5 @@ endif()
 # Install targets
 install(TARGETS run_model analyze_model apply_plugin_main extract_bytecode
     RUNTIME DESTINATION bin
+    BUNDLE DESTINATION bin
 )
