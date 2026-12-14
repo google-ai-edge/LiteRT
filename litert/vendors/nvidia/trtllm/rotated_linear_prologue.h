@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_limits.h"
 
 // Activation quantization mode for the odml.rotated_linear prologue kernel.
 enum LiteRtNvidiaRotatedLinearQuant : int32_t {

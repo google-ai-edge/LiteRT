@@ -19,7 +19,10 @@
 // runtime that binds both to one buffer, as LiteRT-LM does, gets the update
 // in that buffer, with no buffer of the dispatch's own; one that binds the
 // output elsewhere gets the new state there, through a buffer of the
-// dispatch's when that memory is another input's.
+// dispatch's when that memory is another input's. A state that has other
+// readers (the windows that give it after each row of a step) carries no
+// mark: bound to its input's buffer, it goes through a buffer of the
+// dispatch's and is copied back.
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +34,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -54,6 +58,7 @@
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_reference.h"
 #include "litert/vendors/nvidia/trtllm/qsa_reference.h"
+#include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
 namespace {
@@ -170,6 +175,59 @@ struct DelayGraph {
                     {&x, &state, &w}, {&y, &state_out});
     graph.Output(y);
     graph.Output(state_out);
+  }
+};
+
+// The delay stage's graph for a step that also gives the state as it was
+// after each row but the last: a window of the state and the rows,
+// CONCATENATION(state, x), and a SLICE of it per state. Inputs: x and the
+// state. Outputs: the delayed rows, the state, then the state after each row
+// but the last.
+struct RowStatesDelayGraph {
+  quant_test::Graph graph;
+  std::vector<float> weight;
+
+  RowStatesDelayGraph() {
+    weight.assign(static_cast<size_t>(kTaps) * kChannels, 0.0f);
+    std::fill(weight.begin(), weight.begin() + kChannels, 1.0f);
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const std::vector<int32_t> state_dims = {1, kTaps - 1, kChannels};
+    auto& x = graph.Input("x", f32, {1, kTokens, kChannels});
+    auto& state = graph.Input("kv_cache_c_0", f32, state_dims);
+    auto& w = graph.Tensor("weight", f32, {1, kTaps, kChannels});
+    SetWeightsFromUnownedBuffer(
+        w.Weights(),
+        litert::BufferRef<uint8_t>(weight.data(), weight.size() * 4));
+    auto& y = graph.Tensor("y", f32, {1, kTokens, kChannels});
+    auto& state_out = graph.Tensor("kv_cache_c_0_out", f32, state_dims);
+    graph.Composite("odml.short_conv_step",
+                    [](flexbuffers::Builder* attributes) {
+                      attributes->Int("conv_L_cache", kTaps);
+                      attributes->Bool("is_gated", false);
+                    },
+                    {&x, &state, &w}, {&y, &state_out});
+    auto& window =
+        graph.Tensor("window", f32, {1, kTaps - 1 + kTokens, kChannels});
+    auto& concatenate =
+        graph.Op(kLiteRtOpCodeTflConcatenation, {&state, &x}, {&window});
+    tflite::ConcatenationOptionsT concatenation;
+    concatenation.axis = 1;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(concatenation));
+    litert::internal::SetTflOptions(concatenate, std::move(options));
+    graph.Output(y);
+    graph.Output(state_out);
+    for (int row = 0; row + 1 < kTokens; ++row) {
+      const std::string suffix = std::to_string(row);
+      auto& row_state = graph.Tensor(
+          ("kv_cache_vstep" + suffix + "_c_0").c_str(), f32, state_dims);
+      graph.Op(kLiteRtOpCodeTflSlice,
+               {&window,
+                &graph.Constant(("begin" + suffix).c_str(), {0, row + 1, 0}),
+                &graph.Constant(("size" + suffix).c_str(), state_dims)},
+               {&row_state});
+      graph.Output(row_state);
+    }
   }
 };
 
@@ -367,6 +425,117 @@ TEST_F(InPlaceStateDispatchTest, AMarkedStateStaysInItsInputsBuffer) {
     EXPECT_EQ(Count(log, "shares an input's memory"),
               binding == Binding::kOtherInput ? 1 : 0);
   }
+}
+
+// A state that the convolution shares with the windows of its rows has no
+// mark. Its caller still binds its output to its input's buffer: the engine
+// then writes it to a buffer of the dispatch's, read by every reader before
+// it is copied back, and the states after each row leave in buffers of their
+// own. What the caller writes into the state between two steps (a state after
+// one of the rows: the rows it kept) is what the next step reads.
+TEST_F(InPlaceStateDispatchTest, AStateWithSeveralReadersIsCopiedBack) {
+  RowStatesDelayGraph delay;
+  const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
+                                            &delay.graph.Get());
+  for (const auto& op : subgraph.Ops()) {
+    EXPECT_TRUE(IsTensorRtOpSupported(op)) << "op code " << op.Code();
+  }
+  auto built = BuildTensorRtEngine(subgraph);
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  ASSERT_EQ(built->input_names.size(), 2u);
+  const size_t outputs = 2 + (kTokens - 1);
+  ASSERT_EQ(built->output_names.size(), outputs);
+  for (const auto& name : built->output_names) {
+    EXPECT_EQ(InPlaceStateInput(name), -1) << name;
+  }
+  auto bytecode = PackTensorRtBytecode(
+      "row_states", built->input_names, built->output_names,
+      built->engine.data(), built->engine.size());
+  ASSERT_TRUE(bytecode.HasValue()) << bytecode.Error().Message();
+  LiteRtMemBuffer bytecode_buffer{};
+  bytecode_buffer.fd = -1;
+  bytecode_buffer.base_addr = bytecode->data();
+  bytecode_buffer.size = bytecode->size();
+
+  TestBuffer* x = AddBuffer({1, kTokens, kChannels});
+  TestBuffer* state = AddBuffer({1, kTaps - 1, kChannels});
+  TestBuffer* y = AddBuffer({1, kTokens, kChannels});
+  std::vector<TestBuffer*> row_states;
+  for (int row = 0; row + 1 < kTokens; ++row) {
+    row_states.push_back(AddBuffer({1, kTaps - 1, kChannels}));
+  }
+
+  const LiteRtNvidiaShortConvParams conv = {kChannels, kTokens, kTaps,
+                                            /*silu=*/0, /*channels_last=*/1};
+  // Whole numbers below 128: the engine's activations hold them exactly.
+  uint32_t random = 77;
+  const auto values = [&](size_t count) {
+    std::vector<float> host(count);
+    for (auto& value : host) {
+      random = random * 1664525u + 1013904223u;
+      value = static_cast<float>(static_cast<int>((random >> 8) % 201) - 100);
+    }
+    return host;
+  };
+
+  StderrCapture capture;
+  LiteRtDispatchInvocationContext context = nullptr;
+  ASSERT_EQ(interface_->invocation_context_create(
+                &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                &bytecode_buffer, "row_states", 2, static_cast<int>(outputs),
+                &context),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 0, x->handle), kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 1, state->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_output(context, 0, y->handle), kLiteRtStatusOk);
+  // The state's output in the state's own buffer, as LiteRT-LM binds it.
+  ASSERT_EQ(interface_->attach_output(context, 1, state->handle),
+            kLiteRtStatusOk);
+  for (size_t row = 0; row < row_states.size(); ++row) {
+    ASSERT_EQ(interface_->attach_output(context, static_cast<int>(2 + row),
+                                        row_states[row]->handle),
+              kLiteRtStatusOk);
+  }
+
+  const size_t state_size = state->bytes / sizeof(float);
+  std::vector<float> history = values(state_size);
+  Upload(state, history);
+  for (int step = 0; step < 4; ++step) {
+    SCOPED_TRACE(::testing::Message() << "step " << step);
+    const std::vector<float> rows = values(x->bytes / sizeof(float));
+    Upload(x, rows);
+    ASSERT_EQ(interface_->invoke(context), kLiteRtStatusOk);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<float> want_rows, want_history;
+    gated_delta_reference::ShortConv(conv, rows, history, delay.weight,
+                                     std::nullopt, want_rows, want_history);
+    EXPECT_EQ(Download(y), want_rows);
+    EXPECT_EQ(Download(state), want_history);
+    // The state after a row: the rows of the state and of the step that
+    // follow it.
+    std::vector<float> window = history;
+    window.insert(window.end(), rows.begin(), rows.end());
+    std::vector<std::vector<float>> after;
+    for (size_t row = 0; row < row_states.size(); ++row) {
+      const auto begin = window.begin() + (row + 1) * kChannels;
+      after.emplace_back(begin, begin + state_size);
+      EXPECT_EQ(Download(row_states[row]), after.back()) << "row " << row;
+    }
+    // The caller keeps the rows up to one, or all of them.
+    if (step < static_cast<int>(after.size())) {
+      history = after[step];
+      Upload(state, history);
+    } else {
+      history = want_history;
+    }
+  }
+  EXPECT_EQ(interface_->invocation_context_destroy(context), kLiteRtStatusOk);
+
+  // Said once, for the one output that is bound to an input's memory.
+  const std::string log = capture.Take();
+  EXPECT_EQ(Count(log, "is updated in place of input"), 0);
+  EXPECT_EQ(Count(log, "shares an input's memory"), 1);
 }
 
 // An INT8 sparse-attention value cache carries both the transposed-layout

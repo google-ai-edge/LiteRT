@@ -65,10 +65,37 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdate(
 extern "C" size_t LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(
     const LiteRtNvidiaGatedDeltaParams* params);
 
+inline constexpr int32_t kLiteRtNvidiaMaxRowStateOutputs = 8;
+
+// Optional per-row state snapshot outputs written in the same launch as the
+// primary in-place state update. Passed by value to CUDA kernels so no device
+// pointer table allocation or H2D transfer is needed (CUDA-graph safe).
+//   - For gated delta recurrent updates: steps[i] in [0, tokens - 1] writes
+//     the recurrent state after applying rows 0..steps[i] under the active
+//     mask (if steps[i] >= active, equals the state after all active rows).
+//   - For short-conv updates: steps[i] in [0, tokens] writes the (taps - 1)-row
+//     window starting at row steps[i] in concat(state, x).
+struct LiteRtNvidiaRowStateOutputs {
+  int32_t count;
+  float* ptrs[kLiteRtNvidiaMaxRowStateOutputs];
+  int32_t steps[kLiteRtNvidiaMaxRowStateOutputs];
+};
+
 extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
     const LiteRtNvidiaGatedDeltaParams* params, const float* q, const float* k,
     const float* v, const float* beta, const float* g, const float* state,
     const int32_t* valid_len, float* out, float* new_state, void* workspace,
+    cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace, additionally writing
+// per-row recurrent state snapshots specified by `row_states` (if non-null and
+// count > 0) before overwriting `new_state` in place. When `row_states` is null
+// or count == 0, dispatches identically to the single-state launch.
+extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdateWithRowStates(
+    const LiteRtNvidiaGatedDeltaParams* params, const float* q, const float* k,
+    const float* v, const float* beta, const float* g, const float* state,
+    const int32_t* valid_len, float* out, float* new_state,
+    const LiteRtNvidiaRowStateOutputs* row_states, void* workspace,
     cudaStream_t stream);
 
 // For tests: 1, a launch with a workspace does not use it; anything else
@@ -111,6 +138,15 @@ extern "C" cudaError_t LiteRtNvidiaLaunchShortConvWithDynamic(
     const LiteRtNvidiaShortConvParams* params, const float* x,
     const float* state, const float* weight, const float* dyn_weight,
     const int32_t* valid_len, float* y, float* new_state, cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchShortConvWithDynamic, additionally writing
+// per-row window slices specified by `row_states` (if non-null and count > 0)
+// before overwriting `new_state` in place.
+extern "C" cudaError_t LiteRtNvidiaLaunchShortConvWithRowStates(
+    const LiteRtNvidiaShortConvParams* params, const float* x,
+    const float* state, const float* weight, const float* dyn_weight,
+    const int32_t* valid_len, float* y, float* new_state,
+    const LiteRtNvidiaRowStateOutputs* row_states, cudaStream_t stream);
 
 #if defined(__CUDACC__)
 namespace litert_nvidia_gated_delta_detail {
