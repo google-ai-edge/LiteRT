@@ -43,15 +43,16 @@ nvinfer1::IPluginV3* CreateGatedDeltaUpdatePlugin(int32_t heads,
 //           weight FP32 [channels, 1, taps], optional dynamic lag-indexed
 //           weights FP32 [1, n, num_heads * taps] when num_heads > 0, then
 //           INT32 valid length (a scalar) when has_valid_len
-//   outputs y FP32 [1, n, channels], state' FP32 like state
+//   outputs y FP32 [1, n, channels], state' FP32 like state, followed by
+//           `num_row_state_steps` FP32 outputs shaped like state.
 // With channels_last the state is [1, taps - 1, channels] and the weight
 // [1, taps, channels]. When residual_scale > 0, y = (conv + x) *
 // residual_scale.
-nvinfer1::IPluginV3* CreateShortConvPlugin(int32_t channels, int32_t taps,
-                                           bool silu, bool has_valid_len,
-                                           bool channels_last,
-                                           float residual_scale = 0.0f,
-                                           int32_t num_heads = 0) noexcept;
+nvinfer1::IPluginV3* CreateShortConvPlugin(
+    int32_t channels, int32_t taps, bool silu, bool has_valid_len,
+    bool channels_last, float residual_scale = 0.0f, int32_t num_heads = 0,
+    const int32_t* row_state_steps = nullptr,
+    int32_t num_row_state_steps = 0) noexcept;
 
 // A whole gated DeltaNet layer between its in-projections and its output
 // projection (trtllm/gated_delta_net.h; params.tokens is the runtime's):

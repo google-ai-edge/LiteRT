@@ -1217,6 +1217,7 @@ void CompareFusedVsSeparate(const PublishedMixerOptions& options,
   PublishedSession separate;
   {
     ScopedEnv env("LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK", "0");
+    ScopedEnv sc_env("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES", "0");
     ASSERT_NO_FATAL_FAILURE(separate.Build(&separate_graph));
   }
   EXPECT_FALSE(separate.LayersMention("cuda_fused_gated_delta_block_"));
@@ -1426,14 +1427,18 @@ void CheckRowStates(int rows, const std::string& activations) {
   RowStatesGraph row_states(whole, rows);
   const int row_outputs = 2 * (rows - 1);
   Session session;
-  ASSERT_NO_FATAL_FAILURE(
-      session.Build(&row_states.graph, 6u, 4u + row_outputs, {}));
+  ASSERT_NO_FATAL_FAILURE(session.Build(&row_states.graph, 6u, 4u + row_outputs,
+                                        {{kConvState, 2}}));
   EXPECT_TRUE(session.LayersMention("cuda_short_conv"));
   EXPECT_TRUE(session.LayersMention("cuda_gated_delta_block"));
-  // No state names an input: each is updated out of place, and the runtime
-  // copies the one that its caller binds to the input's buffer.
-  for (const auto& name : session.output_names()) {
-    EXPECT_EQ(litert::nvidia::InPlaceStateInput(name), -1) << name;
+  // Standalone ShortConv folds its window slices into the same in-place plugin
+  // launch; the shared recurrent blocks and all per-row snapshot outputs stay
+  // out of place.
+  for (size_t i = 0; i < session.output_names().size(); ++i) {
+    const int expected = static_cast<int>(i) == kConvState ? 2 : -1;
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(session.output_names()[i]),
+              expected)
+        << session.output_names()[i];
   }
 
   // States that 16 bits of float do not hold: 24 bits of mantissa, and
@@ -1547,6 +1552,131 @@ TEST(GatedDeltaBlockGraphTest,
       ASSERT_NO_FATAL_FAILURE(CompareFusedVsSeparate(
           opts, {rows, rows - 1, 0, 1}, init.conv, init.recurrent,
           static_cast<uint32_t>(2100 + rows * 10 + (direct_fold ? 1 : 0))));
+    }
+  }
+}
+
+TEST(GatedDeltaBlockGraphTest, StandaloneShortConvRowStatesUpdateInPlace) {
+  constexpr float kResidualScale = 0.70710678f;
+  const std::vector<int32_t> state_dims = {1, kTaps - 1, kDelayChannels};
+  Random weight_rng(3141);
+  const std::vector<float> conv_weight =
+      weight_rng.Values(static_cast<size_t>(kTaps) * kDelayChannels);
+
+  auto build_graph = [&](Graph* graph, int rows, bool direct_fold) {
+    const auto f32 = kLiteRtElementTypeFloat32;
+    auto& x = graph->Input("x", f32, {1, rows, kDelayChannels});
+    auto& state = graph->Input("kv_cache_ple_c_0_0", f32, state_dims);
+    auto& valid = graph->Input("num_valid", kLiteRtElementTypeInt32, {1});
+    auto& w = FloatConstant(*graph, "conv_weight", {1, kTaps, kDelayChannels},
+                            conv_weight);
+    auto& y = graph->Tensor("y", f32, {1, rows, kDelayChannels});
+    auto& state_out = graph->Tensor("kv_cache_ple_c_0_0_out", f32, state_dims);
+    graph->Composite(
+        "odml.short_conv_step",
+        [](flexbuffers::Builder* attributes) {
+          attributes->Int("conv_L_cache", kTaps);
+          attributes->Bool("is_gated", false);
+          attributes->Float("residual_scale", kResidualScale);
+        },
+        {&x, &state, &w, &valid}, {&y, &state_out});
+
+    auto& window = graph->Tensor("conv_window", f32,
+                                 {1, kTaps - 1 + rows, kDelayChannels});
+    auto& concat = graph->Op(kLiteRtOpCodeTflConcatenation, {&state, &x},
+                             {&window});
+    tflite::ConcatenationOptionsT concat_opt;
+    concat_opt.axis = 1;
+    tflite::BuiltinOptionsUnion concat_union;
+    concat_union.Set(std::move(concat_opt));
+    litert::internal::SetTflOptions(concat, std::move(concat_union));
+
+    graph->Output(y);
+    graph->Output(state_out);
+    for (int row = 0; row + 1 < rows; ++row) {
+      const std::string suffix = std::to_string(row);
+      const bool direct = direct_fold && row + 1 >= kTaps - 1;
+      LiteRtTensorT* src = direct ? &x : &window;
+      const int32_t row_begin = direct ? (row + 1 - (kTaps - 1)) : (row + 1);
+      auto& row_state = graph->Tensor(
+          ("kv_cache_vstep" + suffix + "_ple_c_0_0").c_str(), f32, state_dims);
+      graph->Op(kLiteRtOpCodeTflSlice,
+                {src, &graph->Constant(("b" + suffix).c_str(), {0, row_begin, 0}),
+                 &graph->Constant(("s" + suffix).c_str(), state_dims)},
+                {&row_state});
+      graph->Output(row_state);
+    }
+  };
+
+  for (const char* activations : {"0", "bf16"}) {
+    ScopedEnv mode("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", activations);
+    for (const int rows : {2, 3, 4}) {
+      for (const bool direct_fold :
+           rows >= kTaps ? std::vector<bool>{false, true}
+                         : std::vector<bool>{false}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "activations=" << activations << " rows=" << rows
+                     << " direct_fold=" << direct_fold);
+        const size_t num_outputs = static_cast<size_t>(2 + (rows - 1));
+        Graph fused_graph;
+        build_graph(&fused_graph, rows, direct_fold);
+        Session fused;
+        {
+          ScopedEnv env("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES",
+                        std::nullopt);
+          ASSERT_NO_FATAL_FAILURE(
+              fused.Build(&fused_graph, 3u, num_outputs, {{1, 1}}));
+        }
+        EXPECT_TRUE(fused.LayersMention("cuda_short_conv_"));
+        EXPECT_EQ(litert::nvidia::InPlaceStateInput(fused.output_names()[1]), 1);
+        for (size_t o = 2; o < num_outputs; ++o) {
+          EXPECT_EQ(litert::nvidia::InPlaceStateInput(fused.output_names()[o]),
+                    -1);
+        }
+
+        Graph ref_graph;
+        build_graph(&ref_graph, rows, direct_fold);
+        Session ref;
+        {
+          ScopedEnv env("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES",
+                        "0");
+          ASSERT_NO_FATAL_FAILURE(ref.Build(&ref_graph, 3u, num_outputs, {}));
+        }
+        for (size_t o = 0; o < num_outputs; ++o) {
+          EXPECT_EQ(litert::nvidia::InPlaceStateInput(ref.output_names()[o]),
+                    -1);
+        }
+
+        Random init_rng(4200 + rows);
+        std::vector<float> state =
+            init_rng.Values(static_cast<size_t>(kTaps - 1) * kDelayChannels);
+        for (size_t i = 0; i < state.size(); i += 5) {
+          state[i] = i % 2 == 0 ? 2047.0f : 1e-3f;
+        }
+        fused.SetInput(1, state);
+        std::vector<float> ref_state = state;
+        const std::vector<int> valid_steps = {rows, rows - 1, 0, 1};
+        for (size_t step = 0; step < valid_steps.size(); ++step) {
+          Random x_rng(static_cast<uint32_t>(5000 + rows * 10 + step));
+          const std::vector<float> x =
+              x_rng.Values(static_cast<size_t>(rows) * kDelayChannels);
+          fused.SetInput(0, x);
+          fused.SetInput(2, std::vector<int32_t>{valid_steps[step]});
+          ref.SetInput(0, x);
+          ref.SetInput(1, ref_state);
+          ref.SetInput(2, std::vector<int32_t>{valid_steps[step]});
+          ASSERT_NO_FATAL_FAILURE(fused.Run());
+          ASSERT_NO_FATAL_FAILURE(ref.Run());
+          for (size_t o = 0; o < num_outputs; ++o) {
+            ASSERT_NO_FATAL_FAILURE(ExpectSameBits(
+                fused.Output(static_cast<int>(o)),
+                ref.Output(static_cast<int>(o)),
+                "step=" + std::to_string(step) + " output=" +
+                    std::to_string(o)));
+          }
+          ref_state = ref.Output(1);
+        }
+      }
     }
   }
 }

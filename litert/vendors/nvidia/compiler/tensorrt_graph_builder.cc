@@ -5484,6 +5484,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindHcMixBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
+    FindShortConvRowStates(subgraph);
     FindStateWindows(subgraph);
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
@@ -19032,6 +19033,57 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out->getOutput(0));
   }
 
+  // Matches standalone channels-last odml.short_conv_step ops whose state is
+  // shared with per-row CONCATENATION + SLICE windows (e.g. PLE conv layers on
+  // verify signatures) so LowerCompositeShortConvStep emits the per-row state
+  // snapshots from the same in-place plugin launch and drops the windows.
+  void FindShortConvRowStates(const Subgraph& subgraph) {
+    if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES",
+                    /*default_value=*/true)) {
+      return;
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite ||
+          unlowered_ops_.count(op.Get()) != 0 ||
+          op_order_.count(op.Get()) == 0 ||
+          CompositeOpName(op) != "odml.short_conv_step") {
+        continue;
+      }
+      const auto parsed = ParseShortConvStep(op);
+      if (!parsed.has_value() || !parsed->shared_state ||
+          parsed->params.channels_last == 0) {
+        continue;
+      }
+      auto matched = MatchShortConvRowStateTaps(
+          op, parsed->params.tokens, parsed->params.taps,
+          parsed->params.channels, kLiteRtNvidiaMaxRowStateOutputs);
+      if (!matched.has_value() || matched->taps.empty()) continue;
+      bool ops_ok = true;
+      for (const LiteRtOp win_op : matched->window_ops) {
+        if (op_order_.count(win_op) == 0 || unlowered_ops_.count(win_op) != 0) {
+          ops_ok = false;
+          break;
+        }
+      }
+      for (const auto& tap : matched->taps) {
+        if (op_order_.count(tap.slice_op) == 0 ||
+            unlowered_ops_.count(tap.slice_op) != 0 ||
+            graph_outputs_.count(tap.state_output) == 0) {
+          ops_ok = false;
+          break;
+        }
+      }
+      if (!ops_ok) continue;
+      for (const LiteRtOp win_op : matched->window_ops) {
+        unlowered_ops_.insert(win_op);
+      }
+      for (const auto& tap : matched->taps) {
+        unlowered_ops_.insert(tap.slice_op);
+      }
+      short_conv_row_states_[op.Get()] = std::move(matched->taps);
+    }
+  }
+
   // odml.short_conv_step as the LiteRtNvidiaShortConv plugin
   // (trtllm/gated_delta.h), which takes the state and the weight in the
   // composite's layout.
@@ -19043,7 +19095,10 @@ class TensorRtGraphBuilder {
     }
     const auto& p = parsed->params;
     const bool channels_last = p.channels_last != 0;
-    if (parsed->shared_state) {
+    const auto rs_it = short_conv_row_states_.find(op.Get());
+    const bool has_row_states =
+        rs_it != short_conv_row_states_.end() && !rs_it->second.empty();
+    if (parsed->shared_state && !has_row_states) {
       ++shared_conv_states_;
     }
     LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
@@ -19080,34 +19135,80 @@ class TensorRtGraphBuilder {
       }
       inputs.push_back(valid_len);
     }
+    std::vector<int32_t> row_steps;
+    if (has_row_states) {
+      row_steps.reserve(rs_it->second.size());
+      for (const auto& tap : rs_it->second) {
+        row_steps.push_back(tap.step);
+      }
+    }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateShortConvPlugin(
         p.channels, p.taps, p.silu != 0, parsed->has_valid_len, channels_last,
-        p.residual_scale, p.num_heads));
+        p.residual_scale, p.num_heads,
+        row_steps.empty() ? nullptr : row_steps.data(),
+        static_cast<int32_t>(row_steps.size())));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the short_conv_step plugin");
     }
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
         *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
-    if (layer == nullptr || layer->getOutput(0) == nullptr ||
-        layer->getOutput(1) == nullptr) {
+    const int32_t total_outputs = 2 + static_cast<int32_t>(row_steps.size());
+    if (layer == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add the short_conv_step plugin layer");
+    }
+    for (int32_t o = 0; o < total_outputs; ++o) {
+      if (layer->getOutput(o) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add the short_conv_step plugin layer");
+      }
     }
     const std::string name =
         "cuda_short_conv_" + std::to_string(op.Inputs()[1].TensorIndex());
     layer->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
     if (channels_last) {
-      LITERT_LOG(LITERT_INFO,
-                 "NVIDIA TensorRT-RTX short convolution: %d rows, %d channels, "
-                 "%d taps, channels-last state%s%s, residual_scale=%.6g, "
-                 "num_heads=%d",
-                 p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
-                 parsed->has_valid_len ? ", valid length" : "",
-                 p.residual_scale, p.num_heads);
+      if (!has_row_states) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX short convolution: %d rows, %d "
+                   "channels, %d taps, channels-last state%s%s, "
+                   "residual_scale=%.6g, num_heads=%d",
+                   p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
+                   parsed->has_valid_len ? ", valid length" : "",
+                   p.residual_scale, p.num_heads);
+      } else {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX short convolution: %d rows, %d "
+                   "channels, %d taps, channels-last state%s%s, "
+                   "residual_scale=%.6g, num_heads=%d, %zu row states",
+                   p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
+                   parsed->has_valid_len ? ", valid length" : "",
+                   p.residual_scale, p.num_heads, row_steps.size());
+      }
     }
-    return SetStatefulPluginOutputs(op, op.Inputs()[1], state, layer, name);
+    if (!has_row_states) {
+      return SetStatefulPluginOutputs(op, op.Inputs()[1], state, layer, name);
+    }
+    for (int32_t o = 0; o < total_outputs; ++o) {
+      layer->getOutput(o)->setName(
+          KeepName(UniqueName(name + "_" + std::to_string(o))));
+    }
+    raw_output_map_[op.Outputs()[1].Get()] = layer->getOutput(1);
+    NoteInPlaceState(op.Inputs()[1], state, op.Outputs()[1],
+                     layer->getOutput(1), op.Get());
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[0], layer->getOutput(0)));
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[1], layer->getOutput(1)));
+    for (size_t i = 0; i < rs_it->second.size(); ++i) {
+      const auto& tap = rs_it->second[i];
+      const Tensor tap_out(op.ctx(), tap.state_output);
+      nvinfer1::ITensor* trt_out = layer->getOutput(static_cast<int32_t>(2 + i));
+      raw_output_map_[tap.state_output] = trt_out;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(tap_out, trt_out));
+    }
+    return {};
   }
 
   // odml.gated_delta_block as the LiteRtNvidiaGatedDeltaBlock plugin
@@ -23575,7 +23676,8 @@ class TensorRtGraphBuilder {
         continue;
       }
       const std::string name = CompositeOpName(op);
-      if (name == "odml.short_conv_step" && op.Inputs().size() >= 2) {
+      if (name == "odml.short_conv_step" && op.Inputs().size() >= 2 &&
+          short_conv_row_states_.count(op.Get()) == 0) {
         std::vector<LiteRtOp> windows;
         if (ClassifyStateReaders(op.Inputs()[kShortConvStateOperand],
                                  &windows) != StateReaders::kStateAndWindows) {
@@ -24143,6 +24245,10 @@ class TensorRtGraphBuilder {
   // that emits them (FindFusedGatedDeltaBlocks).
   std::vector<FusedGatedDeltaBlock> fused_gdb_blocks_;
   std::unordered_map<LiteRtOp, size_t> fused_gdb_anchor_ops_;
+  // Standalone channels-last odml.short_conv_step ops folded with per-row
+  // state window slices (FindShortConvRowStates).
+  std::unordered_map<LiteRtOp, std::vector<ShortConvRowStateTap>>
+      short_conv_row_states_;
   // The hyper-connection mixes fused into one plugin each, by their last op
   // (FindHcMixBlocks), and their two projections.
   std::vector<HcMixBlock> hc_mix_blocks_;
