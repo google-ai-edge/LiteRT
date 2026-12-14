@@ -603,6 +603,7 @@ cc_test(
         "//litert/vendors/nvidia/trtllm:gated_delta_reference",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",
