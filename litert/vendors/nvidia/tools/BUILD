@@ -328,11 +328,15 @@ cc_library(
     srcs = [
         "signature_check_compare.cc",
         "signature_check_index.h",
+        "signature_check_model.cc",
+        "signature_check_model.h",
         "signature_check_run.cc",
     ],
     hdrs = ["signature_check.h"],
     deps = [
+        ":carve_container",
         "//litert/c:litert_common",
+        "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_common",
         "//litert/cc:litert_compiled_model",
         "//litert/cc:litert_element_type",
@@ -343,13 +347,17 @@ cc_library(
         "//litert/cc:litert_options",
         "//litert/cc:litert_ranked_tensor_type",
         "//litert/cc:litert_tensor_buffer",
+        "//litert/cc/internal:scoped_file",
         "//litert/cc/options:litert_cpu_options",
         "//litert/cc/options:litert_runtime_options",
         "//litert/experimental/custom_ops/gated_delta_net:gated_delta_update_litert_custom_op",
+        "//litert/vendors/nvidia:windows_compat",
         "//tflite/delegates/xnnpack:xnnpack_delegate",
+        "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@flatbuffers",
     ],
 )
 
@@ -373,5 +381,6 @@ cc_test(
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
     ],
 )

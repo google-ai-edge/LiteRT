@@ -17,7 +17,8 @@
 // run, and the comparison of two runs.
 //
 // USAGE
-//   signature_check --model=FILE.tflite --accelerator=cpu|npu
+//   signature_check --model=FILE [--section=MODEL_TYPE] --describe
+//   signature_check --model=FILE [--section=MODEL_TYPE] --accelerator=cpu|npu
 //                   [--runtime_libs=DIR] --out_dir=DIR
 //                   --trajectory=decode|verify:W:K [--steps=N] [--start=P]
 //                   [--seed=S] [--state_binding=inplace|pingpong]
@@ -42,7 +43,13 @@
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "litert/vendors/nvidia/tools/signature_check.h"
 
-ABSL_FLAG(std::string, model, "", "The TFLite model.");
+ABSL_FLAG(std::string, model, "",
+          "A .tflite file or a LiteRT-LM container (.litertlm).");
+ABSL_FLAG(std::string, section, "",
+          "The model type of the container's section to run or describe "
+          "(default: the first model with the trajectory's signature).");
+ABSL_FLAG(bool, describe, false,
+          "Print the file's sections and its models' signatures as JSON.");
 ABSL_FLAG(std::string, accelerator, "cpu", "cpu or npu.");
 ABSL_FLAG(std::string, runtime_libs, "",
           "Directory of the dispatch library and the compiler plugin.");
@@ -89,6 +96,16 @@ int main(int argc, char** argv) {
                 verdict->ok ? "MATCH" : "MISMATCH", verdict->compared);
     return verdict->ok ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (absl::GetFlag(FLAGS_describe)) {
+    auto json = check::Describe(absl::GetFlag(FLAGS_model),
+                                absl::GetFlag(FLAGS_section));
+    if (!json) {
+      ABSL_LOG(ERROR) << json.Error();
+      return EXIT_FAILURE;
+    }
+    std::printf("%s", json->c_str());
+    return EXIT_SUCCESS;
+  }
   const std::string accelerator = absl::GetFlag(FLAGS_accelerator);
   const std::string binding = absl::GetFlag(FLAGS_state_binding);
   if ((accelerator != "cpu" && accelerator != "npu") ||
@@ -99,6 +116,7 @@ int main(int argc, char** argv) {
   }
   check::RunOptions options;
   options.model = absl::GetFlag(FLAGS_model);
+  options.section = absl::GetFlag(FLAGS_section);
   options.npu = accelerator == "npu";
   options.runtime_libs = absl::GetFlag(FLAGS_runtime_libs);
   options.out_dir = absl::GetFlag(FLAGS_out_dir);

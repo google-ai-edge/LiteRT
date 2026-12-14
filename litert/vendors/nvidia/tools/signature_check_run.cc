@@ -20,6 +20,7 @@
 #include <filesystem>  // NOLINT
 #include <fstream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -49,6 +50,7 @@
 #include "litert/experimental/custom_ops/gated_delta_net/gated_delta_update_litert_custom_op.h"
 #include "litert/vendors/nvidia/tools/signature_check.h"
 #include "litert/vendors/nvidia/tools/signature_check_index.h"
+#include "litert/vendors/nvidia/tools/signature_check_model.h"
 #include "tflite/delegates/xnnpack/xnnpack_delegate.h"
 
 namespace litert::nvidia::signature_check {
@@ -133,12 +135,23 @@ class Session {
  public:
   explicit Session(const RunOptions& options) : options_(options) {}
 
-  Expected<void> Open() {
+  // Maps the model's file; of a container with no section named, the first
+  // model that has `signature`.
+  Expected<void> Open(const std::string& signature) {
     index_.open(options_.out_dir + "/index.jsonl");
     if (!index_) {
       return Error(kLiteRtStatusErrorFileIO,
                    "Cannot write " + options_.out_dir + "/index.jsonl");
     }
+    LITERT_ASSIGN_OR_RETURN(
+        file_, ModelFile::Open(options_.model, options_.section, signature));
+    return {};
+  }
+
+  // Compiles the model's `signatures`, the ones the run calls: LiteRT would
+  // compile them all, the plugin an engine for each, and one that does not
+  // compile would hide the others.
+  Expected<void> Compile(const std::vector<std::string>& signatures) {
     std::vector<EnvironmentOptions::Option> env_options;
     if (options_.npu) {
       env_options.push_back({EnvironmentOptions::Tag::kDispatchLibraryDir,
@@ -166,10 +179,17 @@ class Session {
       LITERT_ASSIGN_OR_RETURN(auto& runtime, options.GetRuntimeOptions());
       LITERT_RETURN_IF_ERROR(runtime.SetCompressQuantizationZeroPoints(true));
     }
+    {
+      const std::vector<absl::string_view> selected(signatures.begin(),
+                                                    signatures.end());
+      LITERT_ASSIGN_OR_RETURN(auto& runtime, options.GetRuntimeOptions());
+      LITERT_RETURN_IF_ERROR(runtime.SetSelectedSignatures(selected));
+    }
     LITERT_RETURN_IF_ERROR(
         gated_delta_net::RegisterGatedDeltaNetCustomOps(options));
+    LITERT_RETURN_IF_ERROR(file_->SetExternalWeights(options));
     LITERT_ASSIGN_OR_RETURN(
-        auto model, CompiledModel::Create(*env_, options_.model, options));
+        auto model, CompiledModel::Create(*env_, file_->model(), options));
     model_.emplace(std::move(model));
     vocab_ = options_.vocab;
     if (vocab_ == 0) {
@@ -184,12 +204,9 @@ class Session {
 
   // The signature whose key starts with `prefix` and that has `rows` rows.
   Expected<std::string> SignatureOfRows(absl::string_view prefix, int rows) {
-    LITERT_ASSIGN_OR_RETURN(const auto keys, model_->GetSignatureKeys());
-    for (const auto key : keys) {
-      if (key.substr(0, prefix.size()) != prefix) continue;
-      // Without its buffers: only the signature that runs gets them.
-      if (const auto has = RowsOf(std::string(key)); has && *has == rows) {
-        return std::string(key);
+    for (const std::string& key : file_->Signatures()) {
+      if (key.substr(0, prefix.size()) == prefix && file_->Rows(key) == rows) {
+        return key;
       }
     }
     return Invalid(
@@ -255,18 +272,6 @@ class Session {
     return std::find(names.begin(), names.end(), name) != names.end();
   }
 
-  // The rows of a signature: the elements of its positions input.
-  Expected<int> RowsOf(const std::string& key) const {
-    for (const char* name : {"input_pos", "positions"}) {
-      if (const auto type = model_->GetInputTensorType(key, name)) {
-        int rows = 1;
-        for (const auto dim : type->Layout().Dimensions()) rows *= dim;
-        return rows;
-      }
-    }
-    return Invalid("The signature " + key + " has no positions input");
-  }
-
   Expected<Io*> IoOf(const std::string& key) {
     if (const auto it = ios_.find(key); it != ios_.end()) return &it->second;
     Io io;
@@ -304,7 +309,7 @@ class Session {
       LITERT_ASSIGN_OR_RETURN(io.inputs[i],
                               model_->CreateInputBuffer(key, name));
     }
-    if (const auto rows = RowsOf(key)) io.rows = *rows;
+    io.rows = std::max(file_->Rows(key), 1);
     for (size_t i = 0; i < io.output_names.size(); ++i) {
       if (Has(io.input_names, io.output_names[i])) continue;
       LITERT_ASSIGN_OR_RETURN(
@@ -504,6 +509,7 @@ class Session {
 
   const RunOptions options_;
   std::optional<Environment> env_;
+  std::unique_ptr<ModelFile> file_;
   std::optional<CompiledModel> model_;
   std::map<std::string, State> states_;
   std::map<std::string, Io> ios_;
@@ -526,14 +532,21 @@ Expected<void> Run(const RunOptions& options) {
   std::error_code error;
   std::filesystem::create_directories(options.out_dir, error);
   Session session(options);
-  if (auto opened = session.Open(); !opened) {
-    session.Failed("the model", absl::StrCat(opened.Error()));
-    return opened.Error();
+  // The model's own failures are a line of the index, as a call's.
+  const auto failed = [&](const Error& error) {
+    session.Failed("the model", absl::StrCat(error));
+    return error;
+  };
+  if (auto opened = session.Open("decode"); !opened) {
+    return failed(opened.Error());
   }
   const std::vector<std::string> parts =
       absl::StrSplit(options.trajectory, ':');
   int width = 0, kept = 0;
   if (options.trajectory == "decode") {
+    if (auto compiled = session.Compile({"decode"}); !compiled) {
+      return failed(compiled.Error());
+    }
     for (int i = 0; i < options.steps; ++i) {
       session.Call("decode", options.start + i);
     }
@@ -541,8 +554,12 @@ Expected<void> Run(const RunOptions& options) {
              absl::SimpleAtoi(parts[1], &width) &&
              absl::SimpleAtoi(parts[2], &kept) && width >= 2 && kept >= 1 &&
              kept <= width) {
-    LITERT_ASSIGN_OR_RETURN(const std::string verify,
-                            session.SignatureOfRows("verify", width));
+    const auto verify_key = session.SignatureOfRows("verify", width);
+    if (!verify_key) return failed(verify_key.Error());
+    const std::string verify = *verify_key;
+    if (auto compiled = session.Compile({"decode", verify}); !compiled) {
+      return failed(compiled.Error());
+    }
     session.Call("decode", options.start);
     session.Call(verify, options.start + 1);
     session.Rollback(verify, kept);
@@ -552,6 +569,11 @@ Expected<void> Run(const RunOptions& options) {
     return Invalid("Unknown trajectory " + options.trajectory);
   }
   return session.Finish();
+}
+
+Expected<std::string> Describe(const std::string& model,
+                               const std::string& section) {
+  return ModelFile::Describe(model, section);
 }
 
 }  // namespace litert::nvidia::signature_check

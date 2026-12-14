@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,7 @@
 #include <gtest/gtest.h>
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
 #include "litert/vendors/nvidia/tools/tflite_builder.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -643,6 +645,28 @@ TEST_F(SignatureCheckRunTest, AnInputWithoutARuleFailsTheCallAndIsNamed) {
   EXPECT_FALSE(verdict->ok);
 }
 
+TEST_F(SignatureCheckRunTest, ASignatureThatCannotRunDoesNotStopTheOthers) {
+  // A third signature with an op that no kernel knows, and no positions: not
+  // a `verify*` of any width. (LiteRT's CPU prepares a signature when it
+  // first runs, so this passes without the selection of signatures too; what
+  // the selection spares is the plugin's engines.)
+  artifact::Builder b;
+  AddSignature(b, "decode", 1, false);
+  AddSignature(b, "verify_2", 2, false);
+  const int32_t graph = b.NewSubgraph("verify_3");
+  const int32_t x = b.Input(b.F32("x", {1, 4}));
+  const int32_t y = b.F32("y", {1, 4});
+  b.Custom("no_such_kernel", {x}, {y});
+  b.Output(y);
+  b.Signature("verify_3", graph, {{"x", x}}, {{"y", y}});
+  WriteAll(root_ + "/toy.tflite", b.Pack());
+  const std::string decode = RunTo("decode", "decode");
+  const std::string verify = RunTo("verify:2:1", "verify");
+  auto verdict = Consistency(decode, verify, 1e-6);
+  ASSERT_TRUE(verdict);
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+}
+
 TEST_F(SignatureCheckRunTest, TrajectoriesTheModelCannotRunAreErrors) {
   WriteModel(false);
   EXPECT_FALSE(signature_check::Run(Options("verify:3:1", "no_width")));
@@ -665,6 +689,276 @@ TEST_F(SignatureCheckRunTest, TrajectoriesTheModelCannotRunAreErrors) {
   EXPECT_FALSE(signature_check::Run(missing));
   EXPECT_THAT(ReadAll(missing.out_dir + "/index.jsonl"),
               HasSubstr("\"signature\":\"the model\",\"error\":"));
+}
+
+// ---------------------------------------------------------------------------
+// The model in a container
+// ---------------------------------------------------------------------------
+
+struct Section {
+  uint8_t data_type = 0;  // 3 a model, 7 weights
+  std::string model_type;
+  std::string bytes;
+};
+
+// A LiteRT-LM container of `sections`: the magic, the version, the end of
+// the header, the header (by the field numbers of LiteRT-LM's header schema,
+// as carve_container.cc reads it), and the sections on 16 KiB boundaries.
+std::string Container(const std::vector<Section>& sections) {
+  using Table = flatbuffers::Offset<flatbuffers::Table>;
+  const auto header =
+      [&](const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+        flatbuffers::FlatBufferBuilder builder;
+        std::vector<Table> objects;
+        for (size_t i = 0; i < sections.size(); ++i) {
+          std::vector<Table> items;
+          if (!sections[i].model_type.empty()) {
+            const auto key = builder.CreateString("model_type");
+            const auto text = builder.CreateString(sections[i].model_type);
+            auto start = builder.StartTable();
+            builder.AddOffset(4, text);
+            const Table value(builder.EndTable(start));
+            start = builder.StartTable();
+            builder.AddOffset(4, key);
+            builder.AddElement<uint8_t>(6, 9, 0);  // a string value
+            builder.AddOffset(8, value);
+            items.push_back(Table(builder.EndTable(start)));
+          }
+          const auto items_vector = builder.CreateVector(items);
+          const auto start = builder.StartTable();
+          builder.AddOffset(4, items_vector);
+          builder.AddElement<uint64_t>(6, ranges[i].first, 0);
+          builder.AddElement<uint64_t>(8, ranges[i].second, 0);
+          builder.AddElement<uint8_t>(10, sections[i].data_type, 0);
+          objects.push_back(Table(builder.EndTable(start)));
+        }
+        const auto objects_vector = builder.CreateVector(objects);
+        auto start = builder.StartTable();
+        builder.AddOffset(4, objects_vector);
+        const Table section_metadata(builder.EndTable(start));
+        start = builder.StartTable();
+        builder.AddOffset(6, section_metadata);
+        builder.Finish(Table(builder.EndTable(start)));
+        return std::string(
+            reinterpret_cast<const char*>(builder.GetBufferPointer()),
+            builder.GetSize());
+      };
+  // The offsets are fields of fixed width: the header's size does not depend
+  // on them.
+  constexpr uint64_t kBlock = 16 * 1024;
+  std::vector<std::pair<uint64_t, uint64_t>> ranges(sections.size(), {1, 1});
+  const uint64_t header_end = 32 + header(ranges).size();
+  uint64_t position = header_end;
+  for (size_t i = 0; i < sections.size(); ++i) {
+    position = (position + kBlock - 1) / kBlock * kBlock;
+    ranges[i] = {position, position + sections[i].bytes.size()};
+    position = ranges[i].second;
+  }
+  std::string file = "LITERTLM";
+  const uint32_t version[] = {1, 9, 0, 0};
+  file.append(reinterpret_cast<const char*>(version), sizeof(version));
+  file.append(reinterpret_cast<const char*>(&header_end), sizeof(header_end));
+  file += header(ranges);
+  for (size_t i = 0; i < sections.size(); ++i) {
+    file.resize(ranges[i].first);
+    file += sections[i].bytes;
+  }
+  return file;
+}
+
+// The toy model with the projection's weights in the external buffer group
+// `group` instead of the flatbuffer, and those weights' bytes.
+std::string Externalized(const std::string& model, const std::string& group,
+                         std::string* weights) {
+  std::unique_ptr<tflite::ModelT> unpacked(
+      tflite::GetModel(model.data())->UnPack());
+  for (auto& graph : unpacked->subgraphs) {
+    for (auto& tensor : graph->tensors) {
+      if (tensor->name != "head") continue;
+      const auto& data = unpacked->buffers[tensor->buffer]->data;
+      weights->assign(data.begin(), data.end());
+      unpacked->buffers[tensor->buffer]->data.clear();
+      tensor->buffer = 0;
+      tensor->external_buffer = 1;
+    }
+  }
+  auto buffer_group = std::make_unique<tflite::ExternalBufferGroupT>();
+  buffer_group->name = group;
+  unpacked->external_buffer_groups.push_back(std::move(buffer_group));
+  auto buffer = std::make_unique<tflite::ExternalBufferT>();
+  buffer->id = 1;
+  buffer->group = 0;
+  buffer->offset = 0;
+  buffer->length = weights->size();
+  unpacked->external_buffers.push_back(std::move(buffer));
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, unpacked.get()));
+  return std::string(reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                     builder.GetSize());
+}
+
+class SignatureCheckContainerTest : public SignatureCheckRunTest {
+ protected:
+  // The run of `trajectory` on the file `bytes`, against the .tflite's.
+  Verdict RunAgainstTheModelFile(const std::string& bytes,
+                                 const std::string& name,
+                                 const std::string& section) {
+    WriteAll(root_ + "/" + name + ".litertlm", bytes);
+    RunOptions options = Options("verify:2:1", name);
+    options.model = root_ + "/" + name + ".litertlm";
+    options.section = section;
+    auto run = signature_check::Run(options);
+    EXPECT_TRUE(run) << name << ": " << run.Error();
+    auto verdict = Compare(reference_, options.out_dir, 0.0, "");
+    EXPECT_TRUE(verdict);
+    return verdict ? *verdict : Verdict{false, 0, ""};
+  }
+
+  void SetUp() override {
+    SignatureCheckRunTest::SetUp();
+    WriteModel(false);
+    model_ = ReadAll(root_ + "/toy.tflite");
+    reference_ = RunTo("verify:2:1", "reference");
+    // A model without the trajectory's signatures.
+    artifact::Builder b;
+    const int32_t graph = b.NewSubgraph("embedder");
+    const int32_t x = b.Input(b.F32("x", {1, 4}));
+    const int32_t y = b.AddF(x, x, {1, 4});
+    b.Output(y);
+    b.Signature("embedder", graph, {{"x", x}}, {{"y", y}});
+    other_ = b.Pack();
+  }
+
+  std::string model_, other_, reference_;
+};
+
+TEST_F(SignatureCheckContainerTest, RunsTheSectionThatHasTheSignature) {
+  const std::string file = Container({{5, "", "metadata"},
+                                      {3, "tf_lite_embedder", other_},
+                                      {3, "tf_lite_prefill_decode", model_}});
+  const Verdict first = RunAgainstTheModelFile(file, "by_signature", "");
+  EXPECT_TRUE(first.ok) << first.report;
+  EXPECT_EQ(first.compared, 13);
+  const Verdict named =
+      RunAgainstTheModelFile(file, "by_type", "tf_lite_prefill_decode");
+  EXPECT_TRUE(named.ok) << named.report;
+  // A section that is not there, one that has no `decode`, a file that is no
+  // container.
+  RunOptions options = Options("decode", "no_section");
+  options.model = root_ + "/by_type.litertlm";
+  options.section = "tf_lite_vision";
+  auto missing = signature_check::Run(options);
+  ASSERT_FALSE(missing);
+  EXPECT_THAT(missing.Error().Message(),
+              HasSubstr("has no model section tf_lite_vision; its model "
+                        "sections: tf_lite_embedder tf_lite_prefill_decode"));
+  options.section = "tf_lite_embedder";
+  EXPECT_FALSE(signature_check::Run(options));
+  options.model = root_ + "/toy.tflite";
+  EXPECT_FALSE(signature_check::Run(options));
+  WriteAll(root_ + "/only_other.litertlm",
+           Container({{3, "tf_lite_embedder", other_}}));
+  options.model = root_ + "/only_other.litertlm";
+  options.section = "";
+  auto none = signature_check::Run(options);
+  ASSERT_FALSE(none);
+  EXPECT_THAT(none.Error().Message(),
+              HasSubstr("has no model section with the signature decode"));
+}
+
+TEST_F(SignatureCheckContainerTest, ReadsTheWeightSectionsTheModelNames) {
+  std::string weights;
+  const std::string own = Externalized(model_, "tflite_weights", &weights);
+  ASSERT_EQ(weights.size(), kWidth * kVocab * sizeof(float));
+  const Verdict verdict = RunAgainstTheModelFile(
+      Container({{7, "tf_lite_embedder", std::string(weights.size(), '\0')},
+                 {3, "tf_lite_prefill_decode", own},
+                 {7, "tf_lite_prefill_decode", weights}}),
+      "own_weights", "");
+  EXPECT_TRUE(verdict.ok) << verdict.report;
+  EXPECT_EQ(verdict.compared, 13);
+  // Another model type's weights, by the group's name.
+  const std::string borrowed =
+      Externalized(model_, "tflite_weights:tf_lite_embedder", &weights);
+  const Verdict shared = RunAgainstTheModelFile(
+      Container({{3, "tf_lite_prefill_decode", borrowed},
+                 {7, "tf_lite_prefill_decode", std::string(weights.size(), 1)},
+                 {7, "tf_lite_embedder", weights}}),
+      "borrowed_weights", "");
+  EXPECT_TRUE(shared.ok) << shared.report;
+  // The values are the section's: other values give other logits (the
+  // activations do not read the projection).
+  std::string changed = weights;
+  for (size_t i = 3; i < changed.size(); i += 4) changed[i] ^= 0x80;  // signs
+  const Verdict negated = RunAgainstTheModelFile(
+      Container({{3, "tf_lite_prefill_decode", own},
+                 {7, "tf_lite_prefill_decode", changed}}),
+      "negated_weights", "");
+  EXPECT_FALSE(negated.ok);
+  EXPECT_EQ(Lines(negated.report, "(!)"), 4) << negated.report;
+  EXPECT_EQ(Lines(negated.report, " logits: relative 2 "), 4);
+}
+
+TEST_F(SignatureCheckContainerTest, DescribesTheFile) {
+  std::string weights;
+  const std::string path = root_ + "/described.litertlm";
+  WriteAll(path, Container({{3, "tf_lite_embedder", other_},
+                            {3, "tf_lite_prefill_decode",
+                             Externalized(model_, "tflite_weights", &weights)},
+                            {7, "tf_lite_prefill_decode", weights}}));
+  auto all = Describe(path, "");
+  ASSERT_TRUE(all);
+  EXPECT_THAT(*all, HasSubstr("{\"index\":2,\"data_type\":7,\"model_type\":"
+                              "\"tf_lite_prefill_decode\",\"begin\":49152,"));
+  EXPECT_THAT(*all, HasSubstr("{\"model_type\":\"tf_lite_embedder\","
+                              "\"external_weights\":[],\"signatures\":[\n"
+                              "  {\"key\":\"embedder\",\"inputs\":[\n"
+                              "    {\"name\":\"x\",\"type\":\"FLOAT32\","
+                              "\"shape\":[1,4]}],"));
+  EXPECT_THAT(*all, HasSubstr("{\"model_type\":\"tf_lite_prefill_decode\","
+                              "\"external_weights\":[\"tflite_weights\"],"));
+  EXPECT_THAT(*all, HasSubstr("{\"name\":\"kv_cache_vstep0_c_0\",\"type\":"
+                              "\"FLOAT32\",\"shape\":[1,3,8]}"));
+  auto one = Describe(path, "tf_lite_prefill_decode");
+  ASSERT_TRUE(one);
+  EXPECT_THAT(*one, Not(HasSubstr("\"key\":\"embedder\"")));
+  EXPECT_THAT(*one, HasSubstr("{\"key\":\"verify_2\",\"inputs\":[\n"
+                              "    {\"name\":\"embeddings\",\"type\":"
+                              "\"FLOAT32\",\"shape\":[1,2,8]},"));
+  auto model = Describe(root_ + "/toy.tflite", "");
+  ASSERT_TRUE(model);
+  EXPECT_THAT(*model, HasSubstr("\"sections\":[],\n\"models\":[\n "
+                                "{\"model_type\":\"\",\"external_weights\":[],"
+                                "\"signatures\":[\n  {\"key\":\"decode\","));
+  EXPECT_FALSE(Describe(path, "tf_lite_vision"));
+  EXPECT_FALSE(Describe(root_ + "/none.litertlm", ""));
+}
+
+TEST_F(SignatureCheckContainerTest, AFileThatHoldsNoModelIsAnError) {
+  // A model cut short, bytes that only start as a model, a section that is
+  // no model, a container cut in its header, an empty file, a directory.
+  std::string scrambled = model_;
+  for (size_t i = 8; i < scrambled.size(); ++i) scrambled[i] ^= 0x5a;
+  const std::vector<std::pair<std::string, std::string>> files = {
+      {"cut.tflite", model_.substr(0, model_.size() / 2)},
+      {"scrambled.tflite", scrambled},
+      {"scrambled.litertlm",
+       Container({{3, "tf_lite_prefill_decode", scrambled}})},
+      {"header.litertlm",
+       Container({{3, "tf_lite_prefill_decode", model_}}).substr(0, 100)},
+      {"empty.tflite", ""}};
+  for (const auto& [name, bytes] : files) {
+    WriteAll(root_ + "/" + name, bytes);
+    RunOptions options = Options("decode", name + "_run");
+    options.model = root_ + "/" + name;
+    EXPECT_FALSE(signature_check::Run(options)) << name;
+    EXPECT_FALSE(Describe(options.model, "")) << name;
+    EXPECT_THAT(ReadAll(options.out_dir + "/index.jsonl"),
+                HasSubstr("\"signature\":\"the model\",\"error\":"))
+        << name;
+  }
+  EXPECT_FALSE(Describe(root_, ""));
 }
 
 }  // namespace

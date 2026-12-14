@@ -46,6 +46,14 @@
 //    `kv_cache_<s>` through buffer locks; none for K = W), then two `decode`
 //    calls from the position after the kept rows.
 //
+// The model is a .tflite file, or a LiteRT-LM container (.litertlm): then the
+// section of the model type `section`, or, by default, the first model
+// section that has the trajectory's first signature. The weight sections the
+// model names (its external buffer groups) are resolved as LiteRT-LM resolves
+// them. The file is mapped, not read. Through the plugin,
+// LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH must name the same file: the plugin
+// maps the weights of some ops from it.
+//
 // A run writes OUT_DIR/index.jsonl, one line per tensor of each call, and
 // the tensors' packed bytes (signature_check_index.h). A call that fails, or
 // a model that does not load, is one line with its error; the run goes on
@@ -59,7 +67,8 @@
 namespace litert::nvidia::signature_check {
 
 struct RunOptions {
-  std::string model;         // a .tflite file
+  std::string model;         // a .tflite file or a LiteRT-LM container
+  std::string section;       // of a container: the model type of the section
   bool npu = false;          // through the plugin and dispatch libraries
   std::string runtime_libs;  // their directory
   std::string out_dir;
@@ -77,6 +86,13 @@ struct RunOptions {
 };
 
 Expected<void> Run(const RunOptions& options);
+
+// JSON of what `model` holds: a container's sections and, for each model
+// (for the one of type `section` only, if not empty), its external weight
+// groups and its signatures with every input's and output's name, type and
+// shape.
+Expected<std::string> Describe(const std::string& model,
+                               const std::string& section);
 
 struct Verdict {
   bool ok = true;
