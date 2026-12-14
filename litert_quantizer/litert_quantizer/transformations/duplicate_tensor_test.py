@@ -20,6 +20,7 @@ import numpy as np
 
 from litert_quantizer import qtyping
 from litert_quantizer.transformations import duplicate_tensor
+from litert_quantizer.transformations import quantize_tensor
 from litert_quantizer.transformations import transformation_utils
 from litert_quantizer.utils import test_utils
 from litert_quantizer.utils import tfl_flatbuffer_utils
@@ -90,8 +91,11 @@ class DuplicateTensorTest(absltest.TestCase):
     duplicated_tensor = subgraph.tensors[weight_tensor_idx]
     self.assertEqual(
         duplicated_tensor.name,
-        f'{original_tensor_name}_duplicated_{weight_tensor_idx}',
+        f'{original_tensor_name}_duplicated_{weight_tensor_idx}'.encode(
+            'utf-8'
+        ),
     )
+    self.assertIsInstance(duplicated_tensor.name, bytes)
     self.assertEqual(duplicated_tensor.type, original_tensor.type)
     self.assertTrue(np.all(duplicated_tensor.shape == original_tensor.shape))
     # Check that the new buffer is used by the duplicated tensor.
@@ -128,6 +132,47 @@ class DuplicateTensorTest(absltest.TestCase):
         'Duplicate Tensor transformation supports only constant tensors.',
     ):
       duplicate_tensor.duplicate_tensor(transformation_input)
+
+  def test_duplicate_tensor_followed_by_blockwise_quantize_tensor(self):
+    subgraph_idx = 1
+    fc1_op_idx = 0
+    prev_weight_tensor_idx = 1
+    subgraph = self.model.subgraphs[subgraph_idx]
+    dup_info = duplicate_tensor.duplicate_tensor(
+        self._get_transformation_input(
+            subgraph_idx, prev_weight_tensor_idx, consumers=[fc1_op_idx]
+        )
+    )
+    dup_tensor_idx = dup_info.output_tensor_id
+    dup_tensor = subgraph.tensors[dup_tensor_idx]
+    shape = tuple(int(d) for d in dup_tensor.shape)
+    block_size = shape[-1]
+    quant_input = transformation_utils.TransformationInput(
+        tensor_id=dup_tensor_idx,
+        model=self.model,
+        subgraph=subgraph,
+        producer=-1,
+        consumers=[fc1_op_idx],
+        quant_params=qtyping.UniformQuantParams(
+            num_bits=4,
+            quantized_dimension=0,
+            scale=np.ones((shape[0], 1), dtype=np.float32),
+            zero_point=np.zeros((shape[0], 1), dtype=np.int32),
+            symmetric=True,
+            quantized_data=np.zeros(shape, dtype=np.int8),
+            block_size=block_size,
+        ),
+    )
+    quantize_tensor.quantize_tensor(quant_input)
+    self.assertIsNotNone(dup_tensor.quantization)
+    self.assertEqual(
+        dup_tensor.quantization.detailsType,
+        qtyping.QuantizationDetails.BlockwiseQuantization,
+    )
+    scales_tensor = subgraph.tensors[dup_tensor.quantization.details.scales]
+    self.assertEqual(scales_tensor.name, dup_tensor.name + b'_scales')
+    self.assertIsInstance(scales_tensor.name, bytes)
+
 
 if __name__ == '__main__':
   absltest.main()
