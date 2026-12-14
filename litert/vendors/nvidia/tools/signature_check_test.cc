@@ -817,6 +817,17 @@ TEST_F(SignatureCheckRunTest, TrajectoriesTheModelCannotRunAreErrors) {
   RunOptions none = Options("decode", "no_steps");
   none.steps = 0;
   EXPECT_FALSE(signature_check::Run(none));
+  // A run through a plugin that is not there is no run: LiteRT would run it
+  // on the CPU and it would compare as if it were the plugin's.
+  RunOptions unplugged = Options("decode", "unplugged");
+  unplugged.npu = true;
+  unplugged.runtime_libs = root_ + "/no_libraries";
+  auto no_plugin = signature_check::Run(unplugged);
+  ASSERT_FALSE(no_plugin);
+  EXPECT_THAT(no_plugin.Error().Message(),
+              HasSubstr("No op of the model went to the plugin"));
+  EXPECT_EQ(Lines(ReadAll(unplugged.out_dir + "/index.jsonl"), "\"tensor\""),
+            0);
   RunOptions missing = Options("decode", "missing");
   missing.model = root_ + "/none.tflite";
   EXPECT_FALSE(signature_check::Run(missing));

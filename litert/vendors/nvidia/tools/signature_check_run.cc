@@ -191,6 +191,23 @@ class Session {
     LITERT_ASSIGN_OR_RETURN(
         auto model, CompiledModel::Create(*env_, file_->model(), options));
     model_.emplace(std::move(model));
+    // A plugin that did not load takes no op, and LiteRT then runs the whole
+    // model on the CPU without a word: that is not a run through the plugin.
+    LITERT_ASSIGN_OR_RETURN(const auto metrics, model_->GetDelegationMetrics());
+    bool plugin = false;
+    for (const auto& accelerator : metrics.accelerators) {
+      ABSL_LOG(INFO) << accelerator.accelerator_name << ": "
+                     << accelerator.delegated_node_count << " of "
+                     << metrics.total_node_count << " ops in "
+                     << accelerator.partition_count << " partitions";
+      plugin |= (accelerator.hardware_type & kLiteRtHwAcceleratorNpu) != 0;
+    }
+    if (options_.npu && !plugin) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "No op of the model went to the plugin: is --runtime_libs "
+                   "the directory of the compiler plugin and the dispatch "
+                   "library, and can they load?");
+    }
     // The tokens are below the width of the logits: this model's `decode`,
     // or the run's that the `hidden` rows come from.
     vocab_ = options_.vocab;

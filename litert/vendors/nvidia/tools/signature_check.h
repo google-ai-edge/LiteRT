@@ -68,6 +68,9 @@
 // LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH must name the same file: the plugin
 // maps the weights of some ops from it.
 //
+// A run through the plugin fails if no op of the model went to it: LiteRT
+// runs a model whose plugin did not load on the CPU, without a word.
+//
 // A run writes OUT_DIR/index.jsonl, one line per tensor of each call, and
 // the tensors' packed bytes (signature_check_index.h). A call that fails, or
 // a model that does not load, is one line with its error; the run goes on
