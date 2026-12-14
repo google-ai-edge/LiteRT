@@ -428,7 +428,7 @@ LiteRtStatus LiteRtDispatchInvocationContextT::InvokeAsync(
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  bool use_vendor_preferred_fence = false;
+  bool use_vendor_preferred_fence = true;
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   if (const auto& options = device_context_->GetGoogleTensorPrivilegedOptions();
       options.has_value()) {
