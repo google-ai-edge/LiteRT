@@ -494,9 +494,9 @@ load("//third_party/google_tensor:workspace.bzl", "google_tensor")
 google_tensor()
 
 # ML Drift ----------------------------------------------------------------------------------
-ML_DRIFT_COMMIT = "c54ce84d2f729eb4537078739074ef7a5a475360"
+ML_DRIFT_COMMIT = "22c0ba79714537e735efaa5cbb79589f066d5c95"
 
-ML_DRIFT_SHA256 = "3cadf4f1b648dbe43bbb545b0ec6d39482fd45d95b2608764906a834a73806ce"
+ML_DRIFT_SHA256 = "6782a316f061d34240ae9226e77b6bfe7066fb13eda723f0109e43a9e85bd1c1"
 
 http_archive(
     name = "ml_drift",
