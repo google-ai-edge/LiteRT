@@ -55,6 +55,7 @@
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_limits.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -1028,6 +1029,82 @@ TEST(MoeExtGraphCaptureTest,
     max_diff = std::max(max_diff, std::fabs(got[i] - exp_in_t[i]));
   }
   EXPECT_GT(max_diff, tol);
+}
+
+TEST(MoeExtGraphCaptureTest, NonOrthogonalLargeSquareProjectionUsesSubbyteGemv) {
+  constexpr int32_t kRows = 1;
+  constexpr int32_t kD = kLiteRtNvidiaRotatedLinearPrologueMaxFactor + 128;
+  static_assert(kD % 16 == 0, "cuda_subbyte_gemv requires K % 16 == 0");
+  constexpr int32_t kM = 2;
+  constexpr int32_t kDim = kM * kD;
+
+  std::mt19937 rng(4101);
+  std::uniform_real_distribution<float> w_dist(-0.25f, 0.25f);
+  std::vector<float> w_raw(static_cast<size_t>(kD) * kD);
+  for (float& v : w_raw) v = w_dist(rng);
+  ExpectNonSymmetric(w_raw, kD);
+  const QuantInt8Square q_w = QuantizeSquareInt8(w_raw, kD);
+
+  std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+  std::vector<float> act(static_cast<size_t>(kRows) * kDim);
+  for (float& v : act) v = ref::RoundToBf16(x_dist(rng));
+
+  LiteRtModelT model;
+  auto& graph = model.EmplaceSubgraph();
+  auto& x = graph.EmplaceTensor();
+  x.SetName("x");
+  x.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, kRows, kDim}));
+  graph.Inputs() = {&x};
+  std::vector<std::vector<uint8_t>> owned;
+  auto& out = AddKroneckerInputRotationChain(
+      graph, x, kRows, kD, kM, /*two_stage=*/false, q_w, nullptr, &owned);
+  graph.Outputs() = {&out};
+
+  std::vector<float> got;
+  std::string layers;
+  BuildAndRunWholeGraphCapture(graph, /*model_path=*/nullptr, {act}, &got,
+                               &layers);
+  EXPECT_NE(layers.find("cuda_subbyte_gemv"), std::string::npos) << layers;
+  EXPECT_EQ(layers.find("cuda_kronecker_rotation_"), std::string::npos)
+      << layers;
+
+  ASSERT_EQ(got.size(), act.size());
+  std::vector<float> expected(act.size(), 0.0f);
+  float max_abs = 0.0f;
+  for (int32_t b = 0; b < kRows * kM; ++b) {
+    for (int32_t o = 0; o < kD; ++o) {
+      double acc = 0.0;
+      for (int32_t i = 0; i < kD; ++i) {
+        acc += static_cast<double>(act[static_cast<size_t>(b) * kD + i]) *
+               static_cast<double>(q_w.decoded[static_cast<size_t>(o) * kD + i]);
+      }
+      const float val = static_cast<float>(acc);
+      expected[static_cast<size_t>(b) * kD + o] = val;
+      max_abs = std::max(max_abs, std::fabs(val));
+    }
+  }
+  const float tol = std::max(0.02f, 0.02f * max_abs);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(got[i], expected[i], tol) << "idx=" << i;
+  }
+
+  // Transpose control on the non-symmetric weight matrix.
+  const std::vector<float> w_t = TransposeMatrix(q_w.decoded, kD);
+  float max_diff_t = 0.0f;
+  for (int32_t b = 0; b < kRows * kM; ++b) {
+    for (int32_t o = 0; o < kD; ++o) {
+      double acc = 0.0;
+      for (int32_t i = 0; i < kD; ++i) {
+        acc += static_cast<double>(act[static_cast<size_t>(b) * kD + i]) *
+               static_cast<double>(w_t[static_cast<size_t>(o) * kD + i]);
+      }
+      max_diff_t =
+          std::max(max_diff_t,
+                   std::fabs(got[static_cast<size_t>(b) * kD + o] -
+                             static_cast<float>(acc)));
+    }
+  }
+  EXPECT_GT(max_diff_t, tol);
 }
 
 }  // namespace
