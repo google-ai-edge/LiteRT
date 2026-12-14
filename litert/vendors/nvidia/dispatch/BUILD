@@ -38,6 +38,13 @@ cc_library(
 )
 
 cc_library(
+    name = "tensor_buffer_copy_c_api",
+    hdrs = ["tensor_buffer_copy_c_api.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//litert/c:litert_common"],
+)
+
+cc_library(
     name = "token_table_c_api",
     hdrs = ["token_table_c_api.h"],
     visibility = ["//visibility:public"],
@@ -350,6 +357,7 @@ litert_dispatch_api(
         "fused_topk_registry.h",
         "in_place_state.h",
         "logits_snapshot.h",
+        "tensor_buffer_copy.h",
         "tensor_buffer_layout.h",
         "tensor_buffer_view.h",
         "//litert/vendors/c:litert_dispatch.h",
@@ -391,6 +399,7 @@ litert_dispatch_api(
         ":step_feed_kernel",
         ":step_sample_kernel",
         ":step_sampler_c_api",
+        ":tensor_buffer_copy_c_api",
         ":token_table_c_api",
         ":topk_candidates_c_api",
         ":topk_candidates_kernel",
