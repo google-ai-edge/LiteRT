@@ -14,8 +14,12 @@
 
 #include "litert/vendors/nvidia/tools/signature_check.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <utility>
@@ -24,6 +28,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_split.h"  // from @com_google_absl
+#include "litert/vendors/nvidia/tools/tflite_builder.h"
+#include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia::signature_check {
 namespace {
@@ -31,8 +38,22 @@ namespace {
 using ::testing::HasSubstr;
 using ::testing::Not;
 
+std::string ReadAll(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
 void WriteAll(const std::string& path, const std::string& bytes) {
   std::ofstream(path, std::ios::binary) << bytes;
+}
+
+// The lines of `text` that have `part`.
+int Lines(const std::string& text, const std::string& part) {
+  int count = 0;
+  for (const auto line : absl::StrSplit(text, '\n')) {
+    count += line.find(part) != line.npos;
+  }
+  return count;
 }
 
 std::string Floats(const std::vector<float>& values) {
@@ -380,6 +401,270 @@ TEST(SignatureCheckCompareTest, TheRecordsAreJsonWhateverTheNames) {
             "{\"call\":0,\"signature\":\"decode\",\"tensor\":\"a\\\"b c\","
             "\"ok\":true,\"relative\":0,\"error\":0,\"largest\":2,"
             "\"equal_bits\":true}");
+}
+
+// ---------------------------------------------------------------------------
+// Runs of a toy model: a row's activations are the sum of its embedding and
+// of the three before it (the state, a shift register), plus terms of its
+// position and of what its mask row hides; the logits are a projection.
+// `decode` has one row, `verify_2` two and the state after its first.
+// ---------------------------------------------------------------------------
+
+constexpr int kWidth = 8;
+constexpr int kTaps = 3;
+constexpr int kContext = 16;
+constexpr int kVocab = 12;
+
+void AddSignature(artifact::Builder& b, const std::string& key, int rows,
+                  bool unknown_input) {
+  const int32_t graph = b.NewSubgraph(key);
+  const int32_t x = b.Input(b.F32("embeddings", {1, rows, kWidth}));
+  const int32_t positions = b.Input(b.I32("input_pos", {rows}));
+  const int32_t mask = b.Input(b.F32("mask", {1, 1, rows, kContext}));
+  const int32_t state = b.Input(b.F32("state", {1, kTaps, kWidth}));
+  std::vector<std::pair<std::string, int32_t>> inputs = {
+      {"embeddings", x},
+      {"input_pos", positions},
+      {"mask", mask},
+      {"kv_cache_c_0", state}};
+  const int32_t all = b.Concat({state, x}, 1, {1, kTaps + rows, kWidth});
+  std::vector<int32_t> sums;
+  for (int r = 0; r < rows; ++r) {
+    sums.push_back(b.Reduce(tflite::BuiltinOperator_SUM,
+                            b.Slice(all, {0, r, 0}, {1, kTaps + 1, kWidth}),
+                            {1}, true, {1, 1, kWidth}));
+  }
+  int32_t hidden = rows == 1 ? sums[0] : b.Concat(sums, 1, {1, rows, kWidth});
+  const int32_t eighth = b.ScalarF32("eighth", 0.125f);
+  hidden =
+      b.AddF(hidden,
+             b.MulF(b.Reshape(b.Cast(positions, tflite::TensorType_FLOAT32),
+                              {1, rows, 1}),
+                    eighth, {1, rows, 1}),
+             {1, rows, kWidth});
+  // -1 per hidden position of the row: the mask is 0 or far below -1.
+  const int32_t hides =
+      b.Reduce(tflite::BuiltinOperator_SUM,
+               b.Binary(tflite::BuiltinOperator_MAXIMUM, mask,
+                        b.ScalarF32("minus_one", -1.0f),
+                        tflite::TensorType_FLOAT32, {1, 1, rows, kContext}),
+               {3}, false, {1, 1, rows});
+  hidden = b.AddF(hidden,
+                  b.MulF(b.Reshape(hides, {1, rows, 1}), eighth, {1, rows, 1}),
+                  {1, rows, kWidth});
+  if (unknown_input) {
+    const int32_t extra = b.Input(b.F32("extra", {1, rows, kWidth}));
+    inputs.emplace_back("temperature", extra);
+    hidden = b.AddF(hidden, extra, {1, rows, kWidth});
+  }
+  const int32_t logits = b.BatchMatMul(
+      hidden,
+      b.ConstF32("head", {1, kWidth, kVocab},
+                 artifact::Random(5).Values(kWidth * kVocab, 0.5f)),
+      false, {1, rows, kVocab});
+  std::vector<std::pair<std::string, int32_t>> outputs = {
+      {"logits", logits},
+      {"mtp_hidden", hidden},
+      {"kv_cache_c_0", b.Slice(all, {0, rows, 0}, {1, kTaps, kWidth})}};
+  for (int t = 0; t + 1 < rows; ++t) {
+    outputs.emplace_back(absl::StrCat("kv_cache_vstep", t, "_c_0"),
+                         b.Slice(all, {0, t + 1, 0}, {1, kTaps, kWidth}));
+  }
+  for (const auto& [name, tensor] : outputs) b.Output(tensor);
+  b.Signature(key, graph, inputs, outputs);
+}
+
+class SignatureCheckRunTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    root_ = absl::StrCat(
+        ::testing::TempDir(), "/",
+        ::testing::UnitTest::GetInstance()->current_test_info()->name());
+    std::filesystem::create_directories(root_);
+  }
+
+  void WriteModel(bool unknown_input) {
+    artifact::Builder b;
+    AddSignature(b, "decode", 1, unknown_input);
+    AddSignature(b, "verify_2", 2, false);
+    WriteAll(root_ + "/toy.tflite", b.Pack());
+  }
+
+  RunOptions Options(const std::string& trajectory, const std::string& name) {
+    RunOptions options;
+    options.model = root_ + "/toy.tflite";
+    options.out_dir = root_ + "/" + name;
+    options.trajectory = trajectory;
+    options.steps = 6;
+    options.start = 3;
+    return options;
+  }
+
+  std::string RunTo(const std::string& trajectory, const std::string& name) {
+    const RunOptions options = Options(trajectory, name);
+    auto run = signature_check::Run(options);
+    EXPECT_TRUE(run) << trajectory << ": " << run.Error();
+    return options.out_dir;
+  }
+
+  std::string root_;
+};
+
+TEST_F(SignatureCheckRunTest, AWideCallIsItsRowsOneAtATime) {
+  WriteModel(false);
+  const std::string decode = RunTo("decode", "decode");
+  // Six calls, each its logits, its activations and the state.
+  EXPECT_EQ(Lines(ReadAll(decode + "/index.jsonl"), "\"call\""), 18);
+  // With one kept row the calls after the wide one read the state after its
+  // first row: they match the one-row calls only if the rollback restored it.
+  for (const int kept : {1, 2}) {
+    const std::string verify =
+        RunTo(absl::StrCat("verify:2:", kept), absl::StrCat("kept_", kept));
+    auto verdict = Consistency(decode, verify, 1e-6);
+    ASSERT_TRUE(verdict);
+    EXPECT_TRUE(verdict->ok) << verdict->report;
+    // Three one-row calls (a row of each output and the state), and the two
+    // rows of each output, the state and its copy after the first row.
+    EXPECT_EQ(verdict->compared, 9 + 6) << verdict->report;
+    EXPECT_THAT(verdict->report,
+                HasSubstr("call 1 verify_2 kv_cache_vstep0_c_0 (kv_cache_c_0 "
+                          "before position 5)"));
+    EXPECT_THAT(verdict->report,
+                HasSubstr("call 1 verify_2 logits row 1 (position 5)"));
+    EXPECT_EQ(Lines(verdict->report, "(!)"), 0);
+    // The calls after it are at the positions after the kept rows.
+    EXPECT_THAT(ReadAll(verify + "/index.jsonl"),
+                HasSubstr(absl::StrCat(
+                    "{\"call\":2,\"signature\":\"decode\",\"tensor\":"
+                    "\"logits\",\"kind\":\"output\",\"state\":\"\","
+                    "\"dtype\":\"float32\",\"shape\":[1,1,12],\"pos\":",
+                    4 + kept, ",")));
+  }
+}
+
+TEST_F(SignatureCheckRunTest, AWrongPerRowStateOrRowIsNamed) {
+  WriteModel(false);
+  const std::string decode = RunTo("decode", "decode");
+  const std::string verify = RunTo("verify:2:1", "verify");
+  for (const char* file : {"c001.kv_cache_vstep0_c_0.raw", "c001.logits.raw"}) {
+    const std::string original = ReadAll(verify + "/" + file);
+    ASSERT_FALSE(original.empty()) << file;
+    std::string flipped = original;
+    flipped[flipped.size() - 1] ^= 0x40;  // the last value's exponent
+    WriteAll(verify + "/" + file, flipped);
+    auto verdict = Consistency(decode, verify, 1e-6);
+    ASSERT_TRUE(verdict);
+    EXPECT_FALSE(verdict->ok) << file;
+    EXPECT_EQ(Lines(verdict->report, "(!)"), 1) << verdict->report;
+    WriteAll(verify + "/" + file, original);
+  }
+  auto restored = Consistency(decode, verify, 1e-6);
+  ASSERT_TRUE(restored);
+  EXPECT_TRUE(restored->ok);
+}
+
+TEST_F(SignatureCheckRunTest,
+       ARunComparesWithItselfExactlyAndNamesAFlippedByte) {
+  WriteModel(false);
+  const std::string run = RunTo("verify:2:1", "run");
+  const std::string json = root_ + "/compare.json";
+  auto same = Compare(run, run, 0.0, json);
+  ASSERT_TRUE(same);
+  EXPECT_TRUE(same->ok) << same->report;
+  EXPECT_EQ(same->compared, 13);
+  EXPECT_EQ(Lines(same->report, "relative 0 (0 of "), 13);
+  EXPECT_EQ(Lines(same->report, "equal bits"), 13);
+  EXPECT_EQ(Lines(ReadAll(json), "\"ok\":true"), 13);
+  const std::string copy = root_ + "/copy";
+  std::filesystem::copy(run, copy);
+  std::string bytes = ReadAll(copy + "/c001.mtp_hidden.raw");
+  ASSERT_FALSE(bytes.empty());
+  bytes[0] ^= 1;  // the lowest bit of the first value
+  WriteAll(copy + "/c001.mtp_hidden.raw", bytes);
+  auto differ = Compare(run, copy, 0.0, "");
+  ASSERT_TRUE(differ);
+  EXPECT_FALSE(differ->ok);
+  EXPECT_EQ(Lines(differ->report, "(!)"), 1);
+  EXPECT_THAT(differ->report,
+              HasSubstr("call 1 verify_2 mtp_hidden: relative"));
+  // Within a tolerance.
+  auto close = Compare(run, copy, 1e-3, "");
+  ASSERT_TRUE(close);
+  EXPECT_TRUE(close->ok) << close->report;
+}
+
+TEST_F(SignatureCheckRunTest, ADecodeRunThatIsTooShortFailsTheCheck) {
+  WriteModel(false);
+  RunOptions options = Options("decode", "short");
+  options.steps = 2;
+  ASSERT_TRUE(signature_check::Run(options));
+  const std::string verify = RunTo("verify:2:1", "verify");
+  auto verdict = Consistency(options.out_dir, verify, 1e-6);
+  ASSERT_TRUE(verdict);
+  EXPECT_FALSE(verdict->ok);
+  EXPECT_THAT(verdict->report, HasSubstr("has no such row (!)"));
+  EXPECT_THAT(verdict->report, HasSubstr("has no such state (!)"));
+}
+
+TEST_F(SignatureCheckRunTest, RunsDependOnTheSeedAndTheStartOnly) {
+  WriteModel(false);
+  const std::string a = RunTo("decode", "a");
+  const std::string b = RunTo("decode", "b");
+  auto same = Compare(a, b, 0.0, "");
+  ASSERT_TRUE(same);
+  EXPECT_TRUE(same->ok) << same->report;
+  RunOptions seeded = Options("decode", "seeded");
+  seeded.seed = 2;
+  ASSERT_TRUE(signature_check::Run(seeded));
+  auto other = Compare(a, seeded.out_dir, 1e-3, "");
+  ASSERT_TRUE(other);
+  EXPECT_FALSE(other->ok);
+  // The masked value is not in the result: a row's mask hides whole
+  // positions, whatever stands for hidden.
+  RunOptions masked = Options("decode", "masked");
+  masked.masked_value = -1e4f;
+  ASSERT_TRUE(signature_check::Run(masked));
+  auto hidden = Compare(a, masked.out_dir, 0.0, "");
+  ASSERT_TRUE(hidden);
+  EXPECT_TRUE(hidden->ok) << hidden->report;
+}
+
+TEST_F(SignatureCheckRunTest, AnInputWithoutARuleFailsTheCallAndIsNamed) {
+  WriteModel(true);
+  const RunOptions options = Options("verify:2:1", "unknown");
+  auto run = signature_check::Run(options);
+  EXPECT_FALSE(run);
+  const std::string index = ReadAll(options.out_dir + "/index.jsonl");
+  // The three decode calls fail, the wide call between them is written.
+  EXPECT_EQ(Lines(index, "there is no rule to fill input temperature"), 3);
+  EXPECT_EQ(Lines(index, "\"signature\":\"verify_2\",\"tensor\""), 4);
+  auto verdict = Compare(options.out_dir, options.out_dir, 1.0, "");
+  ASSERT_TRUE(verdict);
+  EXPECT_FALSE(verdict->ok);
+}
+
+TEST_F(SignatureCheckRunTest, TrajectoriesTheModelCannotRunAreErrors) {
+  WriteModel(false);
+  EXPECT_FALSE(signature_check::Run(Options("verify:3:1", "no_width")));
+  EXPECT_FALSE(signature_check::Run(Options("verify:2:3", "kept_too_many")));
+  EXPECT_FALSE(signature_check::Run(Options("prefill", "unknown")));
+  for (int field = 0; field < 3; ++field) {
+    RunOptions options = Options("decode", "out_of_range");
+    (field == 0   ? options.start
+     : field == 1 ? options.steps
+                  : options.max_dump_mb) = -1;
+    auto run = signature_check::Run(options);
+    ASSERT_FALSE(run) << field;
+    EXPECT_THAT(run.Error().Message(), HasSubstr("The start is 0 or more"));
+  }
+  RunOptions none = Options("decode", "no_steps");
+  none.steps = 0;
+  EXPECT_FALSE(signature_check::Run(none));
+  RunOptions missing = Options("decode", "missing");
+  missing.model = root_ + "/none.tflite";
+  EXPECT_FALSE(signature_check::Run(missing));
+  EXPECT_THAT(ReadAll(missing.out_dir + "/index.jsonl"),
+              HasSubstr("\"signature\":\"the model\",\"error\":"));
 }
 
 }  // namespace

@@ -20,16 +20,63 @@
 // comparison of what they wrote. It knows no model: it reads signature keys,
 // tensor names, shapes and types.
 //
+// Inputs are functions of (seed, token, position) only, so two runs and two
+// backends read the same bytes:
+//  - the token at a position is drawn from the seed and the position;
+//  - `embeddings` rows are seeded values of the row's token (sums of uniform
+//    draws: integer arithmetic and one division, the same bits everywhere);
+//  - `per_layer_embeddings` likewise, or, four wide, the token's three
+//    base-2048 limbs less the end-of-sequence token's and a zero;
+//  - `tokens` (`token_ids`, `input_tokens`) are the tokens, `input_pos`
+//    (`positions`) the positions;
+//  - `mask` (`attn_mask`) is causal: a row attends the positions up to its
+//    own, as bool or as an additive float (0, or `masked_value`);
+//  - `param_tensor` is {start, end, end}.
+// Any other input is an error that names it. A tensor that is an input and an
+// output of a signature is a state: it starts at zero and each call reads
+// what the call before wrote, whatever the signature. Through the plugin a
+// state's output is its input's buffer, as LiteRT-LM binds it, or the other
+// of two buffers (`ping_pong`); on the CPU always the other.
+//
+// Trajectories, from fresh states at `start`:
+//  - `decode`: `steps` calls of `decode`, one position each.
+//  - `verify:W:K`: one `decode` call, the signature `verify*` of W rows over
+//    the next W positions, then the rollback to K kept rows as a host does
+//    it (each output `kv_cache_vstep<K-1>_<s>` copied over the state
+//    `kv_cache_<s>` through buffer locks; none for K = W), then two `decode`
+//    calls from the position after the kept rows.
+//
 // A run writes OUT_DIR/index.jsonl, one line per tensor of each call, and
 // the tensors' packed bytes (signature_check_index.h). A call that fails, or
 // a model that does not load, is one line with its error; the run goes on
 // and fails at the end.
 
+#include <cstdint>
 #include <string>
 
 #include "litert/cc/litert_expected.h"
 
 namespace litert::nvidia::signature_check {
+
+struct RunOptions {
+  std::string model;         // a .tflite file
+  bool npu = false;          // through the plugin and dispatch libraries
+  std::string runtime_libs;  // their directory
+  std::string out_dir;
+  std::string trajectory = "decode";
+  int steps = 8;
+  int start = 0;
+  uint32_t seed = 1;
+  // The token ids are below this; 0 takes the width of `decode`'s `logits`.
+  int vocab = 0;
+  int eos_token = 0;
+  float masked_value = -45824.0f;  // LiteRT-LM's, finite in FP16
+  bool ping_pong = false;
+  int max_dump_mb = 64;  // larger tensors are not written
+  int cpu_threads = 4;
+};
+
+Expected<void> Run(const RunOptions& options);
 
 struct Verdict {
   bool ok = true;
