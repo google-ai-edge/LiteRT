@@ -61,6 +61,7 @@
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
+#include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
@@ -7071,17 +7072,32 @@ class TensorRtGraphBuilder {
   // input `state` as the network input itself (`read`) and writes the updated
   // state `updated` as its output `written`, over the state when the runtime
   // binds both to one buffer. Noted only where that holds whatever TensorRT
-  // schedules around the plugin: no other op reads the input. MarkOutputs
-  // names such an output for dispatch (cache_layout.h, kInPlaceStateSuffix),
-  // which then leaves it in the input's buffer instead of giving it a buffer
-  // of its own.
+  // schedules around the plugin: no other op reads the input (when `owner` is
+  // provided, every other reader in the LiteRT graph must have been absorbed
+  // into `unlowered_ops_` by this plugin). MarkOutputs names such an output
+  // for dispatch (cache_layout.h, kInPlaceStateSuffix), which then leaves it
+  // in the input's buffer instead of giving it a buffer of its own.
   void NoteInPlaceState(const Tensor& state, const nvinfer1::ITensor* read,
-                        const Tensor& updated, nvinfer1::ITensor* written) {
+                        const Tensor& updated, nvinfer1::ITensor* written,
+                        LiteRtOp owner = nullptr) {
     const auto raw = raw_input_map_.find(state.Get());
-    if (!state.IsSubgraphInput() || state.Uses().size() != 1 ||
-        raw == raw_input_map_.end() || raw->second == nullptr ||
-        raw->second != read || written == nullptr) {
+    if (!state.IsSubgraphInput() || raw == raw_input_map_.end() ||
+        raw->second == nullptr || raw->second != read || written == nullptr) {
       return;
+    }
+    if (owner == nullptr) {
+      if (state.Uses().size() != 1) return;
+    } else {
+      if (graph_outputs_.count(state.Get()) != 0) return;
+      int owner_uses = 0;
+      for (const auto& use : state.Uses()) {
+        if (use.user.Get() == owner) {
+          ++owner_uses;
+        } else if (unlowered_ops_.count(use.user.Get()) == 0) {
+          return;
+        }
+      }
+      if (owner_uses != 1) return;
     }
     in_place_states_[updated.Get()] = {state.Get(), written};
   }
@@ -19184,7 +19200,7 @@ class TensorRtGraphBuilder {
   // A matched odml.short_conv_step + odml.gated_delta_block pair whose inputs
   // come either from two projections of one fused GEMV group (join == false) or
   // from separate odml.rotated_linear projections passed as split BF16 inputs
-  // (join == true).
+  // (join == true), optionally absorbing shared per-row state taps.
   struct FusedGatedDeltaBlock {
     LiteRtOp conv_op = nullptr;
     ShortConvStepOp conv;
@@ -19192,13 +19208,18 @@ class TensorRtGraphBuilder {
     LiteRtOp conv_fc = nullptr;
     LiteRtOp zba_fc = nullptr;
     bool join = false;
+    std::vector<LiteRtOp> conv_window_ops;
+    std::vector<ShortConvRowStateTap> conv_taps;
+    std::vector<GatedDeltaRowStateTap> rec_taps;
   };
 
   // Records every odml.short_conv_step -> odml.gated_delta_block pair fed by
   // two projections of one fused GEMV group or by odml.rotated_linear
   // projections so LowerFusedGatedDeltaBlock can emit one BF16-in/BF16-out
-  // plugin (dropping the intermediate slice and cast kernels).
-  // LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the two FP32 plugins.
+  // plugin (dropping the intermediate slice and cast kernels). Also folds
+  // multi-row prefix-masked sibling blocks and short-conv state window slices
+  // into the same in-place plugin launch.
+  // LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the separate plugins.
   Expected<void> FindFusedGatedDeltaBlocks(const Subgraph& subgraph) {
     if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
                     /*default_value=*/true) ||
@@ -19213,13 +19234,36 @@ class TensorRtGraphBuilder {
           op_order_.count(op.Get()) == 0) {
         continue;
       }
-      // A state with several readers is updated out of place, by the two
-      // plugins of the op-by-op lowering.
       const auto block_parsed = ParseGatedDeltaBlock(op);
-      if (!block_parsed.has_value() || block_parsed->shared_state) continue;
+      if (!block_parsed.has_value()) continue;
+      std::vector<GatedDeltaRowStateTap> rec_taps;
+      if (block_parsed->shared_state) {
+        const auto& bp = block_parsed->params;
+        auto matched = MatchGatedDeltaRowStateGroup(
+            op, bp.tokens, kLiteRtNvidiaMaxRowStateOutputs,
+            [&](const Op& other) {
+              if (op_order_.count(other.Get()) == 0 ||
+                  unlowered_ops_.count(other.Get()) != 0 ||
+                  graph_outputs_.count(other.Outputs()[1].Get()) == 0) {
+                return false;
+              }
+              const auto parsed = ParseGatedDeltaBlock(other);
+              if (!parsed.has_value()) return false;
+              const auto& op_p = parsed->params;
+              return op_p.tokens == bp.tokens &&
+                     op_p.key_heads == bp.key_heads &&
+                     op_p.value_heads == bp.value_heads &&
+                     op_p.key_dim == bp.key_dim &&
+                     op_p.value_dim == bp.value_dim && op_p.eps == bp.eps &&
+                     op_p.norm_eps == bp.norm_eps &&
+                     op_p.sigmoid_gate == bp.sigmoid_gate;
+            });
+        if (!matched.has_value()) continue;
+        rec_taps = std::move(*matched);
+      }
       ++candidates;
       const Tensor conv_out = op.Inputs()[0];
-      if (conv_out.Uses().size() != 1 ||
+      if ((!block_parsed->shared_state && conv_out.Uses().size() != 1) ||
           graph_outputs_.count(conv_out.Get()) != 0) {
         continue;
       }
@@ -19234,10 +19278,38 @@ class TensorRtGraphBuilder {
         continue;
       }
       const auto conv_parsed = ParseShortConvStep(*conv);
-      if (!conv_parsed.has_value() || conv_parsed->shared_state ||
+      if (!conv_parsed.has_value() ||
           conv_parsed->params.residual_scale != 0.0f ||
           conv_parsed->params.num_heads != 0) {
         continue;
+      }
+      std::vector<LiteRtOp> conv_window_ops;
+      std::vector<ShortConvRowStateTap> conv_taps;
+      if (conv_parsed->shared_state) {
+        if (conv_parsed->params.channels_last == 0) continue;
+        auto matched_conv = MatchShortConvRowStateTaps(
+            *conv, conv_parsed->params.tokens, conv_parsed->params.taps,
+            conv_parsed->params.channels, kLiteRtNvidiaMaxRowStateOutputs);
+        if (!matched_conv.has_value()) continue;
+        bool conv_ops_ok = true;
+        for (const LiteRtOp win_op : matched_conv->window_ops) {
+          if (op_order_.count(win_op) == 0 ||
+              unlowered_ops_.count(win_op) != 0) {
+            conv_ops_ok = false;
+            break;
+          }
+        }
+        for (const auto& tap : matched_conv->taps) {
+          if (op_order_.count(tap.slice_op) == 0 ||
+              unlowered_ops_.count(tap.slice_op) != 0 ||
+              graph_outputs_.count(tap.state_output) == 0) {
+            conv_ops_ok = false;
+            break;
+          }
+        }
+        if (!conv_ops_ok) continue;
+        conv_window_ops = std::move(matched_conv->window_ops);
+        conv_taps = std::move(matched_conv->taps);
       }
       const auto& bp = block_parsed->params;
       const auto& cp = conv_parsed->params;
@@ -19341,10 +19413,20 @@ class TensorRtGraphBuilder {
         join = true;
       }
       unlowered_ops_.insert(conv->Get());
+      for (const LiteRtOp win_op : conv_window_ops) {
+        unlowered_ops_.insert(win_op);
+      }
+      for (const auto& tap : conv_taps) {
+        unlowered_ops_.insert(tap.slice_op);
+      }
+      for (const auto& tap : rec_taps) {
+        unlowered_ops_.insert(tap.block_op);
+      }
       fused_gdb_anchor_ops_[op.Get()] = fused_gdb_blocks_.size();
-      fused_gdb_blocks_.push_back(
-          FusedGatedDeltaBlock{conv->Get(), *conv_parsed, *block_parsed,
-                               conv_fc->Get(), zba_fc->Get(), join});
+      fused_gdb_blocks_.push_back(FusedGatedDeltaBlock{
+          conv->Get(), *conv_parsed, *block_parsed, conv_fc->Get(),
+          zba_fc->Get(), join, std::move(conv_window_ops), std::move(conv_taps),
+          std::move(rec_taps)});
       ++found;
     }
     if (candidates != 0) {
@@ -19450,7 +19532,40 @@ class TensorRtGraphBuilder {
                            ? (conv_proj != nullptr && zba_proj != nullptr)
                            : (proj != nullptr);
     if (!ready) {
+      unlowered_ops_.erase(conv_op.Get());
+      const size_t anchor_order = op_order_[op.Get()];
+      std::vector<LiteRtOp> deferred_before;
+      for (const LiteRtOp win_op : entry.conv_window_ops) {
+        unlowered_ops_.erase(win_op);
+        if (Fp16ActivationsEnabled()) {
+          state_windows_.insert(
+              {win_op,
+               {conv_op.Inputs()[kShortConvStateOperand], conv_op.Inputs()[0]}});
+        }
+        if (op_order_[win_op] < anchor_order) {
+          deferred_before.push_back(win_op);
+        }
+      }
+      for (const auto& tap : entry.conv_taps) {
+        unlowered_ops_.erase(tap.slice_op);
+        if (op_order_[tap.slice_op] < anchor_order) {
+          deferred_before.push_back(tap.slice_op);
+        }
+      }
+      for (const auto& tap : entry.rec_taps) {
+        unlowered_ops_.erase(tap.block_op);
+        if (op_order_[tap.block_op] < anchor_order) {
+          deferred_before.push_back(tap.block_op);
+        }
+      }
+      std::sort(deferred_before.begin(), deferred_before.end(),
+                [&](LiteRtOp a, LiteRtOp b) {
+                  return op_order_[a] < op_order_[b];
+                });
       LITERT_RETURN_IF_ERROR(LowerCompositeShortConvStep(conv_op));
+      for (const LiteRtOp deferred : deferred_before) {
+        LITERT_RETURN_IF_ERROR(LowerOp(Op(op.ctx(), deferred)));
+      }
       return LowerCompositeGatedDeltaBlock(op);
     }
 
@@ -19527,22 +19642,44 @@ class TensorRtGraphBuilder {
       inputs.push_back(mask);
     }
 
+    std::vector<int32_t> conv_row_steps;
+    conv_row_steps.reserve(entry.conv_taps.size());
+    for (const auto& tap : entry.conv_taps) {
+      conv_row_steps.push_back(tap.step);
+    }
+    std::vector<int32_t> rec_row_steps;
+    rec_row_steps.reserve(entry.rec_taps.size());
+    for (const auto& tap : entry.rec_taps) {
+      rec_row_steps.push_back(tap.step);
+    }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateFusedGatedDeltaBlockPlugin(
-        p, entry.conv.has_valid_len, entry.block.has_mask, entry.join));
+        p, entry.conv.has_valid_len, entry.block.has_mask, entry.join,
+        conv_row_steps.empty() ? nullptr : conv_row_steps.data(),
+        static_cast<int32_t>(conv_row_steps.size()),
+        rec_row_steps.empty() ? nullptr : rec_row_steps.data(),
+        static_cast<int32_t>(rec_row_steps.size())));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the fused gated_delta_block plugin");
     }
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
         *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
-    if (layer == nullptr || layer->getOutput(0) == nullptr ||
-        layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
+    const int32_t total_outputs =
+        3 + static_cast<int32_t>(entry.conv_taps.size() +
+                                 entry.rec_taps.size());
+    if (layer == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add the fused gated_delta_block plugin layer");
     }
+    for (int32_t o = 0; o < total_outputs; ++o) {
+      if (layer->getOutput(o) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add the fused gated_delta_block plugin layer");
+      }
+    }
     const std::string name = "cuda_fused_gated_delta_block_" + suffix;
     layer->setName(KeepName(UniqueName(name)));
-    for (int o = 0; o < 3; ++o) {
+    for (int32_t o = 0; o < total_outputs; ++o) {
       layer->getOutput(o)->setName(
           KeepName(UniqueName(name + "_" + std::to_string(o))));
     }
@@ -19563,21 +19700,48 @@ class TensorRtGraphBuilder {
     raw_output_map_[conv_op.Outputs()[1].Get()] = layer->getOutput(1);
     raw_output_map_[op.Outputs()[1].Get()] = layer->getOutput(2);
     NoteInPlaceState(conv_op.Inputs()[1], conv_state, conv_op.Outputs()[1],
-                     layer->getOutput(1));
-    NoteInPlaceState(in[5], state, op.Outputs()[1], layer->getOutput(2));
+                     layer->getOutput(1), conv_op.Get());
+    NoteInPlaceState(in[5], state, op.Outputs()[1], layer->getOutput(2),
+                     op.Get());
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(conv_op.Outputs()[1], layer->getOutput(1)));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(op.Outputs()[1], layer->getOutput(2)));
-    LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX fused gated delta block: state=%s %d rows, "
-               "%d value heads of %d on %d key heads of %d, %d taps, %s gate%s"
-               "%s",
-               suffix.c_str(), p.block.tokens, p.block.value_heads,
-               p.block.value_dim, p.block.key_heads, p.block.key_dim, p.taps,
-               p.block.sigmoid_gate != 0 ? "sigmoid" : "silu",
-               entry.conv.has_valid_len ? ", valid length" : "",
-               entry.block.has_mask ? ", masked" : "");
+    int32_t next_output = 3;
+    for (const auto& tap : entry.conv_taps) {
+      const Tensor tap_out(op.ctx(), tap.state_output);
+      nvinfer1::ITensor* trt_out = layer->getOutput(next_output++);
+      raw_output_map_[tap.state_output] = trt_out;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(tap_out, trt_out));
+    }
+    for (const auto& tap : entry.rec_taps) {
+      const Tensor tap_out(op.ctx(), tap.state_output);
+      nvinfer1::ITensor* trt_out = layer->getOutput(next_output++);
+      raw_output_map_[tap.state_output] = trt_out;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(tap_out, trt_out));
+    }
+    if (entry.conv_taps.empty() && entry.rec_taps.empty()) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused gated delta block: state=%s %d "
+                 "rows, %d value heads of %d on %d key heads of %d, %d taps, "
+                 "%s gate%s%s",
+                 suffix.c_str(), p.block.tokens, p.block.value_heads,
+                 p.block.value_dim, p.block.key_heads, p.block.key_dim, p.taps,
+                 p.block.sigmoid_gate != 0 ? "sigmoid" : "silu",
+                 entry.conv.has_valid_len ? ", valid length" : "",
+                 entry.block.has_mask ? ", masked" : "");
+    } else {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused gated delta block: state=%s %d "
+                 "rows, %d value heads of %d on %d key heads of %d, %d taps, "
+                 "%s gate%s%s, %zu+%zu row states",
+                 suffix.c_str(), p.block.tokens, p.block.value_heads,
+                 p.block.value_dim, p.block.key_heads, p.block.key_dim, p.taps,
+                 p.block.sigmoid_gate != 0 ? "sigmoid" : "silu",
+                 entry.conv.has_valid_len ? ", valid length" : "",
+                 entry.block.has_mask ? ", masked" : "",
+                 entry.conv_taps.size(), entry.rec_taps.size());
+    }
     return SetOutputTensor(op.Outputs()[0], out);
   }
 

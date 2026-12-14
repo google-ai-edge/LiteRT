@@ -1728,6 +1728,7 @@ cc_library(
         ":decode_attention_plugin",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
+        ":gated_delta_row_states",
         ":hc_inject_norm_match",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
