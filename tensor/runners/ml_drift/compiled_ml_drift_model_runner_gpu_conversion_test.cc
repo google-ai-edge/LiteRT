@@ -503,26 +503,17 @@ TEST(GpuWeightConversionSharingTest, OnUploadReadsBackConvertedWeights) {
                                packed[0].begin() + packed[1].size()));
 }
 
-struct MlDriftClPowerVrBackend : public MlDriftClBackend {
-  static ml_drift::GpuInfo GetGpuInfoForBuilder(Environment& env,
-                                                bool env_initialized) {
-    ml_drift::GpuInfo info =
-        MlDriftClBackend::GetGpuInfoForBuilder(env, env_initialized);
-    info.vendor = ml_drift::GpuVendor::kPowerVR;
-    return info;
-  }
-};
-
 // `SetConvertWeightsOnGpu(true)` respects
-// `WeightsManager::IsGpuWeightsPreparationSupported` (disabled on PowerVR).
+// `WeightsManager::IsGpuWeightsPreparationSupported` (disabled on Mali).
 TEST(GpuWeightConversionSharingTest, RespectsGpuSupportCheck) {
-  using PowerVrRunner = CompiledMlDriftModelRunner<MlDriftClPowerVrBackend>;
+  using TextureRunner =
+      CompiledMlDriftModelRunner<MlDriftClTextureWeightsBackend>;
   constexpr int kIn = 32;
   constexpr int kOut = 8;
   const WeightsCase c{
-      .name = "powervr", .type = Type::kI4, .out = kOut, .in = kIn};
-  MlDriftClPowerVrBackend::Environment env;
-  ASSERT_THAT(MlDriftClPowerVrBackend::InitEnvironment(&env), IsOk());
+      .name = "mali", .type = Type::kI4, .out = kOut, .in = kIn};
+  MlDriftClTextureWeightsBackend::Environment env;
+  ASSERT_THAT(MlDriftClTextureWeightsBackend::InitEnvironment(&env), IsOk());
   TensorMLD w({.name = "w",
                .type = Type::kI4,
                .shape = {kOut, kIn},
@@ -533,7 +524,7 @@ TEST(GpuWeightConversionSharingTest, RespectsGpuSupportCheck) {
   TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 2, kIn}});
   TensorMLD y = FullyConnected(x, w);
   y.SetName("y");
-  PowerVrRunner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32, &env);
+  TextureRunner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32, &env);
   runner.SetConvertWeightsOnGpu(true);
   ASSERT_THAT(runner.BuildModel(), IsOk());
   EXPECT_FALSE(runner.weight_pack_stats().contains("gpu_convert"));
