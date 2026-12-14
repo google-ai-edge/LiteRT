@@ -587,6 +587,16 @@ LiteRtStatus LiteRtImportOpenClMemory(LiteRtGpuDeviceId device_id,
       .lock_state = LockState::kUnlocked,
       .context = cl_ctx_handle,
       .command_queue = static_cast<cl_command_queue>(queue_id)});
+  // Releases a `cl_mem` created by an import below if this function fails
+  // before ownership is handed to the caller; on success,
+  // `LiteRtDestroyOpenClMemory` releases it instead.
+  absl::Cleanup release_imported_cl_mem = [&memory_info] {
+    if (memory_info != nullptr && memory_info->imported_cl_mem != nullptr &&
+        ::ml_drift::cl::clReleaseMemObject != nullptr) {
+      CallOpenCl(::ml_drift::cl::clReleaseMemObject,
+                 memory_info->imported_cl_mem);
+    }
+  };
 
   // TODO(487801415): Add support for AHWB and OpenGL memory.
   cl_mem cl_memory = nullptr;
@@ -697,6 +707,7 @@ LiteRtStatus LiteRtImportOpenClMemory(LiteRtGpuDeviceId device_id,
   // Returns `Tensor*` as the `memory_handle`.
   memory_info->memory_handle = &memory_info->cl_tensor;
   memory_info->raw_handle = memory_info->cl_tensor.GetMemoryPtrForWriting();
+  std::move(release_imported_cl_mem).Cancel();
   *hw_memory_info = memory_info.release();
   return kLiteRtStatusOk;
 }
