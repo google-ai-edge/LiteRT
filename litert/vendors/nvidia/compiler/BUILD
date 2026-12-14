@@ -2097,6 +2097,7 @@ cc_test(
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:qsa_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",

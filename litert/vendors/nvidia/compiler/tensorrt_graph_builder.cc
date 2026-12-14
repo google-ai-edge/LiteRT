@@ -2885,10 +2885,13 @@ bool QsaCompressRatioIsFour(const flexbuffers::Map& map) {
 // k_norm_weight [D], block_cos and block_sin [1, B, R], start_pos (int32, one
 // value), mask [1, 1, S, L]) -> (topk_block_indices [1, S, block_topk] int32,
 // ring_k', block_k_pool'): trtllm/qsa_indexer.h. Attributes compress_ratio
-// (4), block_topk (512), rms_norm_eps (1e-6) and scale (1). The ring and the
-// pool are in-place states (IsInPlaceQsaState).
+// (4), block_topk (512), rms_norm_eps (1e-6) and scale (1). The pool is an
+// in-place state (IsInPlaceQsaState); the ring is either an in-place state or
+// shared with SELECT_V2 per-row step states (StateReaders::kQsaRingAndSteps),
+// in which case the ring is updated out of place.
 struct QsaIndexerOp {
   LiteRtNvidiaQsaIndexerParams params{};
+  bool shared_ring = false;
 };
 
 std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
@@ -2927,6 +2930,13 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
   const int32_t blocks = pool_type->Layout().Dimensions()[1];
   const int32_t rotary = cos_type->Layout().Dimensions()[2];
   const int32_t len = mask_type->Layout().Dimensions()[3];
+  const bool ring_io_ok =
+      in[2].IsSubgraphInput() && IsUnquantizedFloat32Or16(in[2]) &&
+      op.Outputs()[1].ElementType() == in[2].ElementType() &&
+      op.Outputs()[1].QTypeId() == kLiteRtQuantizationNone &&
+      op.Outputs()[1].Uses().empty();
+  const StateReaders ring_readers =
+      ring_io_ok ? ClassifyStateReaders(in[2]) : StateReaders::kOther;
   if (q[0] != 1 || in[0].HasWeights() || !IsFloatLike(in[0].ElementType()) ||
       in[0].QTypeId() != kLiteRtQuantizationNone ||
       in[1].ElementType() != in[0].ElementType() || in[1].HasWeights() ||
@@ -2934,7 +2944,8 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
       !TensorHasShape(in[2], {1, 4, dim}) ||
       !TensorHasShape(in[3], {1, blocks, dim}) ||
       in[3].ElementType() != in[2].ElementType() ||
-      !IsInPlaceQsaState(in[2], op.Outputs()[1]) ||
+      (ring_readers != StateReaders::kSole &&
+       ring_readers != StateReaders::kQsaRingAndSteps) ||
       !IsInPlaceQsaState(in[3], op.Outputs()[2]) ||
       !TensorHasShape(op.Outputs()[1], {1, 4, dim}) ||
       !TensorHasShape(op.Outputs()[2], {1, blocks, dim}) ||
@@ -2948,6 +2959,7 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
       !TensorHasShape(op.Outputs()[0], {1, rows, p.block_topk})) {
     return std::nullopt;
   }
+  result.shared_ring = ring_readers == StateReaders::kQsaRingAndSteps;
   p.rows = rows;
   p.index_heads = q[2];
   p.index_dim = dim;
@@ -22338,7 +22350,11 @@ class TensorRtGraphBuilder {
                "blocks, top %d",
                p.rows, p.index_heads, p.index_dim, p.max_blocks, p.block_topk);
     // The states leave the network in the model's type, unrounded, and the
-    // plugin updates them in place.
+    // plugin updates each single-reader state in place (a ring shared with
+    // per-row step states stays out of place).
+    if (parsed->shared_ring) {
+      ++shared_ring_states_;
+    }
     for (int o = 1; o < 3; ++o) {
       raw_output_map_[op.Outputs()[o].Get()] = layer->getOutput(o);
       NoteInPlaceState(in[1 + o], states[o - 1], op.Outputs()[o],
@@ -23366,6 +23382,9 @@ class TensorRtGraphBuilder {
         window != state_windows_.end()) {
       LITERT_RETURN_IF_ERROR(AddExactStateWindow(op, window->second));
     }
+    if (ring_step_selects_.count(op.Get()) != 0) {
+      return AddExactRingStepSelect(op);
+    }
     if (Fp16ActivationsEnabled() && IsExactFp32PathOp(op)) {
       return LowerExactFp32(op);
     }
@@ -23388,22 +23407,40 @@ class TensorRtGraphBuilder {
     }
     for (const auto& op : subgraph.Ops()) {
       if (op.Code() != kLiteRtOpCodeShloComposite ||
-          CompositeOpName(op) != "odml.short_conv_step" ||
-          unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2) {
+          unlowered_ops_.count(op.Get()) != 0) {
         continue;
       }
-      std::vector<LiteRtOp> windows;
-      if (ClassifyStateReaders(op.Inputs()[kShortConvStateOperand], &windows) !=
-          StateReaders::kStateAndWindows) {
-        continue;
-      }
-      const auto parsed = ParseShortConvStep(op);
-      if (!parsed.has_value() || !parsed->shared_state) {
-        continue;
-      }
-      for (const LiteRtOp window : windows) {
-        state_windows_.insert(
-            {window, {op.Inputs()[kShortConvStateOperand], op.Inputs()[0]}});
+      const std::string name = CompositeOpName(op);
+      if (name == "odml.short_conv_step" && op.Inputs().size() >= 2) {
+        std::vector<LiteRtOp> windows;
+        if (ClassifyStateReaders(op.Inputs()[kShortConvStateOperand],
+                                 &windows) != StateReaders::kStateAndWindows) {
+          continue;
+        }
+        const auto parsed = ParseShortConvStep(op);
+        if (!parsed.has_value() || !parsed->shared_state) {
+          continue;
+        }
+        for (const LiteRtOp window : windows) {
+          state_windows_.insert(
+              {window, {op.Inputs()[kShortConvStateOperand], op.Inputs()[0]}});
+        }
+      } else if (name == "odml.qsa_indexer_update" &&
+                 op.Inputs().size() > kQsaIndexerRingOperand &&
+                 op.Inputs()[kQsaIndexerRingOperand].ElementType() ==
+                     litert::ElementType::Float32) {
+        std::vector<LiteRtOp> steps;
+        if (ClassifyStateReaders(op.Inputs()[kQsaIndexerRingOperand], &steps) !=
+            StateReaders::kQsaRingAndSteps) {
+          continue;
+        }
+        const auto parsed = ParseQsaIndexerUpdate(op);
+        if (!parsed.has_value() || !parsed->shared_ring) {
+          continue;
+        }
+        for (const LiteRtOp step : steps) {
+          ring_step_selects_.insert(step);
+        }
       }
     }
   }
@@ -23435,19 +23472,69 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // Exact FP32 view of a SELECT_V2 per-row step on an FP32 QSA indexer ring
+  // state under FP16/BF16 activation mode, so unchanged ring slots keep their
+  // FP32 bits rather than rounding through the activation type.
+  Expected<void> AddExactRingStepSelect(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* cond, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* then_val, GetTensor(op.Inputs()[1]));
+    if (then_val->getType() != nvinfer1::DataType::kFLOAT) {
+      LITERT_ASSIGN_OR_RETURN(
+          then_val, AddCastTensor(then_val, nvinfer1::DataType::kFLOAT));
+    }
+    nvinfer1::ITensor* else_val = nullptr;
+    if (auto it = exact_fp32_map_.find(op.Inputs()[2].Get());
+        it != exact_fp32_map_.end() && it->second != nullptr) {
+      else_val = it->second;
+    } else {
+      LITERT_ASSIGN_OR_RETURN(else_val, GetFp32StateInput(op.Inputs()[2]));
+    }
+    const int target_rank = std::max({cond->getDimensions().nbDims,
+                                      then_val->getDimensions().nbDims,
+                                      else_val->getDimensions().nbDims});
+    LITERT_ASSIGN_OR_RETURN(cond, ExpandRankForElementwise(cond, target_rank));
+    LITERT_ASSIGN_OR_RETURN(then_val,
+                            ExpandRankForElementwise(then_val, target_rank));
+    LITERT_ASSIGN_OR_RETURN(else_val,
+                            ExpandRankForElementwise(else_val, target_rank));
+    auto* layer = network_->addSelect(*cond, *then_val, *else_val);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add exact FP32 QSA ring step select layer");
+    }
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    out->setName(KeepName(UniqueName(
+        "exact_fp32_tensor_" + std::to_string(op.Outputs()[0].TensorIndex()))));
+    exact_fp32_map_[op.Outputs()[0].Get()] = out;
+    return {};
+  }
+
   // What the log says of the states that have several readers: the plugins
   // update them out of place, and the runtime copies the one it binds to its
   // input's buffer.
   void LogSharedStates() const {
-    if (shared_block_states_.empty() && shared_conv_states_ == 0) {
+    if (shared_block_states_.empty() && shared_conv_states_ == 0 &&
+        shared_ring_states_ == 0) {
+      return;
+    }
+    if (shared_ring_states_ == 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX: %zu linear-attention states have "
+                 "several readers (%zu of gated delta blocks, %zu of a short "
+                 "convolution and its windows) and are updated out of place",
+                 shared_block_states_.size() + shared_conv_states_,
+                 shared_block_states_.size(), shared_conv_states_);
       return;
     }
     LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX: %zu linear-attention states have several "
-               "readers (%zu of gated delta blocks, %zu of a short convolution "
-               "and its windows) and are updated out of place",
-               shared_block_states_.size() + shared_conv_states_,
-               shared_block_states_.size(), shared_conv_states_);
+               "NVIDIA TensorRT-RTX: %zu states have several readers (%zu of "
+               "gated delta blocks, %zu of a short convolution and its "
+               "windows, %zu of a QSA indexer ring and its step states) and "
+               "are updated out of place",
+               shared_block_states_.size() + shared_conv_states_ +
+                   shared_ring_states_,
+               shared_block_states_.size(), shared_conv_states_,
+               shared_ring_states_);
   }
 
   // Counts `op` when the position path ends at it without a reader of the
@@ -23761,11 +23848,15 @@ class TensorRtGraphBuilder {
   // The windows of the shift registers of the convolutions that share their
   // state with them (FindStateWindows), by the window's op.
   std::unordered_map<LiteRtOp, StateWindow> state_windows_;
+  // SELECT_V2 per-row step ops on FP32 QSA indexer rings needing exact FP32
+  // views under FP16/BF16 activation mode (FindStateWindows).
+  std::unordered_set<LiteRtOp> ring_step_selects_;
   // The states with several readers that the plugins update out of place
-  // (LogSharedStates): those of gated delta blocks, and how many of short
-  // convolutions.
+  // (LogSharedStates): those of gated delta blocks, short convolutions, and
+  // QSA indexer rings.
   std::unordered_set<LiteRtTensor> shared_block_states_;
   size_t shared_conv_states_ = 0;
+  size_t shared_ring_states_ = 0;
   // The ops NoteExactFp32PathEnd counted, and the code of the first.
   size_t exact_fp32_path_ends_ = 0;
   LiteRtOpCode first_exact_fp32_path_end_ = kLiteRtOpCodeTflAdd;
