@@ -71,6 +71,7 @@
 #include "ml_drift_delegate/delegate/composite/custom_parsers.h"
 #include "ml_drift_delegate/delegate/composite/custom_transformations.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_parser.h"
+#include "ml_drift_delegate/delegate/composite/hc_up_mean.h"
 #include "ml_drift_delegate/delegate/composite/ir/custom_parsers.h"
 #include "ml_drift_delegate/delegate/composite/ir/litert_op_selector.h"
 #include "ml_drift_delegate/delegate/composite/litert_op_selector.h"
@@ -417,7 +418,12 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
 
   external_tensor_ids_.reserve(input_indices_.size() + output_indices_.size());
   absl::flat_hash_set<::ml_drift::ValueId> preserved_fp32_values;
+  const bool hc_enabled = SupportsHcUpMean(
+      delegate_data_->options->enable_hc_up_mean_fusion, &gpu_info);
+  std::vector<::ml_drift::NodeId> hc_site_seeds;
   for (const auto* node : graph.nodes()) {
+    if (hc_enabled && IsHcSiteSeed(graph, *node))
+      hc_site_seeds.push_back(node->id);
     if (node->operation.type == "gated_delta_update") {
       bool force_fp32 = true;
       if (node->operation.attributes.has_value()) {
@@ -448,8 +454,8 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
         << "Total " << external_tensor_ids_.size()
         << " external tensors are used for delegate inputs and outputs";
   }
-  ABSL_RETURN_IF_ERROR(
-      InitInferenceContext(context, delegate_params, create_info, &graph));
+  ABSL_RETURN_IF_ERROR(InitInferenceContext(
+      context, delegate_params, create_info, &graph, hc_site_seeds));
 
   if (delegate_data_->options->enable_op_profiling_detailed_report) {
     std::cout << create_info.external_mutable_tensors.size() << std::endl;
@@ -1057,7 +1063,10 @@ bool DelegateKernel::IsBufferStorageTensor(const TfLiteContext* context,
 absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
     const ::ml_drift::CreateGpuModelInfo& create_info,
-    ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector) {
+    ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector,
+    bool has_seeds,
+    absl::FunctionRef<bool(std::unique_ptr<::ml_drift::GpuModel>&)> try_hc) {
+  std::unique_ptr<::ml_drift::GpuModel> stock;
   const std::string options_fingerprint = ComputeOptionsFingerprint();
 
   std::unique_ptr<tflite::delegates::SerializationEntry> data_key;
@@ -1083,7 +1092,8 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     }
   } else {
     program_cache = std::make_unique<::ml_drift::SerializationProgramCache>(
-        delegate_data_->serialization_dir, delegate_data_->model_token);
+        delegate_data_->serialization_dir, delegate_data_->model_token,
+        /*create=*/!has_seeds);
     fingerprint_key = tflite::delegates::Serialization::GetFingerprint(
         delegate_data_->model_token, options_fingerprint, context,
         delegate_params);
@@ -1092,6 +1102,10 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
       program_data_handle = std::move(program_data.value());
     }
   }
+
+  // Refusals get the ordinary lookup before any HC trial work. Even on a
+  // hit an installed HC program must come from the original graph/uniforms.
+  if (try_hc(stock)) return absl::OkStatus();
 
   if (program_data_handle.IsMapped()) {
     // Restore InferenceContext from serialized data.
@@ -1130,9 +1144,14 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
 
   //  Init InferenceContext and serialize it.
   std::vector<uint8_t> serialized_model;
-  ABSL_RETURN_IF_ERROR(
-      InitInferenceContextFromGraph(context, delegate_params, create_info,
-                                    graph, op_selector, &serialized_model));
+  ABSL_RETURN_IF_ERROR(InitInferenceContextFromGraph(
+      context, delegate_params, create_info, graph, op_selector,
+      &serialized_model, stock.get()));
+  if (has_seeds && delegate_data_->options->program_cache_fd <= 0 &&
+      !program_cache->IsOpen()) {
+    program_cache = std::make_unique<::ml_drift::SerializationProgramCache>(
+        delegate_data_->serialization_dir, delegate_data_->model_token);
+  }
   auto save_status = program_cache->Insert(
       fingerprint_key,
       absl::string_view(reinterpret_cast<const char*>(serialized_model.data()),
@@ -1196,7 +1215,13 @@ absl::Status DelegateKernel::InitInferenceContextFromGraph(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
     const ::ml_drift::CreateGpuModelInfo& create_info,
     ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector,
-    std::vector<uint8_t>* serialized_model) {
+    std::vector<uint8_t>* serialized_model, ::ml_drift::GpuModel* stock) {
+  if (stock) {
+    ABSL_ASSIGN_OR_RETURN(ctx_, backend_->CreateInferenceContext(
+                                    create_info, *stock, serialized_model,
+                                    /*may_share_memory_manager=*/true));
+    return absl::OkStatus();
+  }
   ::ml_drift::CreateGpuModelInfo create_info_main = create_info;
   ABSL_ASSIGN_OR_RETURN(auto gpu_info, backend_->GetInfo());
   ::ml_drift::GpuModel gpu_model;
@@ -1218,25 +1243,66 @@ absl::Status DelegateKernel::InitInferenceContextFromGraph(
 absl::Status DelegateKernel::InitInferenceContext(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
     const ::ml_drift::CreateGpuModelInfo& create_info,
-    ::ml_drift::GraphFloat32* graph) {
+    ::ml_drift::GraphFloat32* graph,
+    absl::Span<const ::ml_drift::NodeId> seeds) {
 #ifdef ML_DRIFT_MEM_STATS
   tflite::profiling::memory::MemoryLatencyLogger logger;
   logger.Start();
 #endif  // ML_DRIFT_MEM_STATS
 
   ABSL_ASSIGN_OR_RETURN(auto gpu_info, backend_->GetInfo());
+  auto try_hc = [&](std::unique_ptr<::ml_drift::GpuModel>& stock) {
+    if (seeds.empty() || !SupportsHcUpMean(true, &gpu_info)) return false;
+    if ((delegate_data_->options->convert_weights_on_gpu &&
+         !delegate_data_->options->enable_constant_tensors_sharing &&
+         ::ml_drift::WeightsManager::IsGpuWeightsPreparationSupported(
+             gpu_info)) ||
+        !MayFoldHcSites(*graph, seeds, create_info)) {
+      return false;
+    }
+    HcSharedConstants shared;
+    for (auto id : external_shared_constant_tensor_ids_) {
+      auto it = create_info.external_immutable_tensors.find(id);
+      if (it != create_info.external_immutable_tensors.end())
+        shared.insert(*it);
+    }
+    ::ml_drift::GpuModel trial;
+    LiteRtOpSelector selector(&create_info, &gpu_info);
+    auto status = ::ml_drift::GraphToGpuModel(*graph, create_info, gpu_info,
+                                              &trial, &selector);
+    int count = status.ok() ? FoldHcSites(*graph, create_info, gpu_info, seeds,
+                                          &trial, shared)
+                            : 0;
+    if (count > 0) {
+      // Keep the fresh context on success. Its private allocations disappear
+      // with it on any compilation, allocation, binding or tuning failure.
+      auto fresh =
+          backend_->CreateInferenceContext(create_info, trial, nullptr,
+                                           /*may_share_memory_manager=*/false);
+      if (fresh.ok()) {
+        ctx_ = std::move(*fresh);
+        return true;
+      }
+    }
+    if (status.ok() && count == 0)
+      stock = std::make_unique<::ml_drift::GpuModel>(std::move(trial));
+    return false;
+  };
   LiteRtOpSelector op_selector(&create_info, &gpu_info);
   if (ReadFromSerializedData()) {
     ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
                    << "-based API from serialized data.";
     ABSL_RETURN_IF_ERROR(InitInferenceContextFromSerializedData(
-        context, delegate_params, create_info, graph, op_selector));
+        context, delegate_params, create_info, graph, op_selector,
+        !seeds.empty(), try_hc));
   } else {
+    std::unique_ptr<::ml_drift::GpuModel> stock;
+    if (try_hc(stock)) return absl::OkStatus();
     ABSL_LOG(INFO) << "Initializing " << backend_->GetBackendName()
                    << "-based API from graph.";
     ABSL_RETURN_IF_ERROR(InitInferenceContextFromGraph(
         context, delegate_params, create_info, graph, op_selector,
-        /*serialized_model=*/nullptr));
+        /*serialized_model=*/nullptr, stock.get()));
   }
 
 #ifdef ML_DRIFT_MEM_STATS

@@ -42,6 +42,11 @@ class SerializationProgramCache {
   SerializationProgramCache(absl::string_view directory_path,
                             absl::string_view model_token);
 
+  // A lookup-only open lets a speculative user leave an absent file absent.
+  SerializationProgramCache(absl::string_view directory_path,
+                            absl::string_view model_token, bool create);
+  bool IsOpen() const { return fd_.IsValid(); }
+
   // Writes a key-value pair to the cache file.
   // The file descriptor must be open for reading and writing.
   // If the key already exists, its value is updated (appended to the file,
