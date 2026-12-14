@@ -4192,6 +4192,18 @@ class GatherOperationParser : public TFLiteOperationParser {
     ABSL_RETURN_IF_ERROR(
         PreGetInputTensor(context, tflite_node, 0, &tfl_input));
 
+    // The legacy gather kernel reads one index per output element and cannot
+    // express rank-2 (or higher) indices, but the shared compatibility gate
+    // admits the embedding-lookup pattern; reject it here so such ops fall
+    // back instead of producing wrong results.
+    const TfLiteTensor* tfl_indices = nullptr;
+    ABSL_RETURN_IF_ERROR(
+        PreGetInputTensor(context, tflite_node, 1, &tfl_indices));
+    if (tfl_indices->dims->size != 1) {
+      return absl::UnimplementedError(
+          "GATHER supports only 1D indices in the legacy GPU pipeline.");
+    }
+
     ABSL_RETURN_IF_ERROR(PreCheckOutputs(context, tflite_node));
     if (!tflite_node->builtin_data) {
       return absl::InvalidArgumentError("Missing TfLiteGatherParams.");
