@@ -80,6 +80,12 @@
 #include "tflite/interpreter.h"
 #include "tflite/schema/schema_generated.h"
 
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+// #include "litert/abi/litert_test_init.h"
+// #endif
+// copybara:uncomment_end(google internal)
+
 using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::ElementsAre;
@@ -114,14 +120,31 @@ constexpr bool kSupportsErrorReporterApi = true;
 // }
 // copybara:uncomment_end
 
-// A test fixture that creates a default LiteRT Environment.
-// The plan is that in the future this will become the parameterization point
-// for alternate (e.g. Play-services) environments.
+// A test fixture that creates a default LiteRT Environment.  This is the
+// parameterization point for alternate (e.g. Play-services) environments.
+//
+// [Formatting disabled because clang-format mishandles the copybara comments.]
+// clang-format off
 class CompiledModelWithDefaultEnvironmentTest : public ::testing::Test {
  protected:
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+//   Expected<Environment> env_ = GmsLiteRtInitializeEnvironmentForTesting();
+// 
+//   void SetUp() override {
+//     ABSL_LOG(INFO) << "LiteRT environment set to use Play services native code";
+//     LITERT_ASSERT_OK(env_);
+//   }
+// #else
+// copybara:uncomment_end
   Expected<Environment> env_ = Environment::Create({});
+
   void SetUp() override { LITERT_ASSERT_OK(env_); }
+// copybara:uncomment_begin(google internal)
+// #endif
+// copybara:uncomment_end
 };
+// clang-format on
 
 TEST(CompiledModelTest, NpuSignatureSelectionPrunesMetadataOnCacheHit) {
   const std::string cache_dir =
