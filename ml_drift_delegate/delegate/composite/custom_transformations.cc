@@ -20,7 +20,6 @@
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/deduplicate_kronecker_rotations.h"
-#include "ml_drift_delegate/delegate/composite/fuse_fp32_sin_cos.h"
 #include "ml_drift_delegate/delegate/composite/fuse_generic_kronecker_rotations.h"
 #include "ml_drift_delegate/delegate/composite/fuse_qkv_norm_rope.h"
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
@@ -55,7 +54,6 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(FuseShortConvStep(graph));
   }
   ABSL_RETURN_IF_ERROR(FuseSdpaTransposedReshape(graph));
-  ABSL_RETURN_IF_ERROR(FuseFp32SinCos(graph));
   if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
     ABSL_RETURN_IF_ERROR(
         FuseSplitSdpaCacheUpdate(graph, context.is_buffer_storage_tensor));
@@ -74,7 +72,6 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(ir::FuseShortConvStep(ir_model));
   }
   ABSL_RETURN_IF_ERROR(ir::FuseSdpaTransposedReshape(ir_model));
-  ABSL_RETURN_IF_ERROR(ir::FuseFp32SinCos(ir_model));
   if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
     ABSL_RETURN_IF_ERROR(ir::FuseSplitSdpaCacheUpdate(
         ir_model, context.is_buffer_storage_tensor));
