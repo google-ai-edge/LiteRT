@@ -32,6 +32,7 @@ import {
   alignTo4,
   type ImageToTensorOptions,
   ingestPixelsRaw,
+  markEscapedGpuBuffer,
   type PixelInput,
   rawDataToImageData,
   type TensorToImageOptions,
@@ -903,7 +904,9 @@ export class Tensor implements Deletable, WithEnvironment {
     const gpuBufferId = unwrapWasmResult(
       this.liteRtTensorHandle.getWebGpuBuffer(),
     );
-    return liteRtWasm.WebGPU.getJsObject(gpuBufferId);
+    const gpuBuffer = liteRtWasm.WebGPU.getJsObject(gpuBufferId);
+    markEscapedGpuBuffer(gpuBuffer);
+    return gpuBuffer;
   }
 
   /**
@@ -3048,7 +3051,7 @@ export function fromPixels(
         res.onDelete,
       );
     } catch (err) {
-      res.onDelete?.();
+      res.gpuBuffer.destroy();
       throw err;
     }
   }
