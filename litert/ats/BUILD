@@ -1112,6 +1112,8 @@ MEDIATEK_MODELS_DONT_REGISTER = [
     "hf_all_minilm_l6_v2",
     "hf_deberta_large_mnli",
     "hf_detr_resnet50_dc5",
+    # TODO(b/595675629): Re-enable once MediaTek Neuron compilation succeeds on hf_distil_whisper_small_no_cache (mt6985/mt6989/mt6991).
+    "hf_distil_whisper_small_no_cache",
     "hf_distilbert",
     "hf_dpt_large",
     "hf_emotion_english_distilroberta_base",
@@ -1150,7 +1152,6 @@ MEDIATEK_MODELS_DONT_REGISTER = [
 
 MEDIATEK_MODELS_RUN_DONT_REGISTER = [
     # Partially delegated models (contain ops not offloaded to MediaTek APU under NPU-only execution):
-    "hf_distil_whisper_small_no_cache",
     "hf_distil_whisper_small_with_cache_init",
     "hf_mobilevit_small_e2e",
     "hf_pyannote_segmentation_3_0",
