@@ -15,7 +15,9 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_DISPATCH_LITERT_DISPATCH_INVOCATION_CONTEXT_H_
 #define ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_DISPATCH_LITERT_DISPATCH_INVOCATION_CONTEXT_H_
 
+#include <memory>
 #include <optional>
+#include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
@@ -23,10 +25,12 @@
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_google_tensor_options_type.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 #include "litert/c/options/google/litert_google_tensor_privileged_options_type.h"
 #endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 
 // This class is thread-compatible. All invocation contexts sharing the same
@@ -116,6 +120,23 @@ class LiteRtDispatchInvocationContextT {
 
   LiteRtStatus DetachAndUnregisterInFences();
 
+  LiteRtStatus AttachBufferToEdge(LiteRtDispatchEdgeId edge_id,
+                                  LiteRtTensorBufferHandle tensor_buffer_handle,
+                                  const char* absl_nonnull direction);
+
+  LiteRtStatus DetachBufferFromEdge(
+      LiteRtDispatchEdgeId edge_id,
+      LiteRtTensorBufferHandle tensor_buffer_handle,
+      const char* absl_nonnull direction);
+
+  // Validates that no attached `kGoogleTensorBuffer` is simultaneously bound to
+  // both a coherent and a non-coherent edge, transitions each buffer's
+  // coherency state (flushing/invalidating caches as needed), and returns
+  // active execution guards for the duration of the invoke submission.
+  litert::Expected<
+      std::vector<litert::google_tensor::GoogleTensorExecutionGuard>>
+  PrepareGoogleTensorBuffersForInvoke();
+
   LiteRtDispatchDeviceContext device_context_;
   // When `exec_handle_` contains a valid value, this means the invocation
   // context was created from bytecode, and therefore is responsible for
@@ -130,6 +151,12 @@ class LiteRtDispatchInvocationContextT {
   bool registered_with_graph_ = false;
   // Associates an input edge ID with its attached fence.
   absl::flat_hash_map<LiteRtDispatchEdgeId, ThrFenceHandle> in_fences_;
+  // Tracks attached Google Tensor custom buffers per edge so coherency is
+  // validated and synchronized at invoke time across all current edge bindings.
+  absl::flat_hash_map<
+      LiteRtDispatchEdgeId,
+      std::shared_ptr<litert::google_tensor::GoogleTensorBufferCoherencyState>>
+      attached_edge_buffers_;
 
   std::optional<LiteRtGoogleTensorOptionsPerformanceMode>
       performance_mode_override_;

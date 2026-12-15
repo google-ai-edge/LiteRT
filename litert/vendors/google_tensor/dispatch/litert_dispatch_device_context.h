@@ -16,14 +16,17 @@
 #define ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_DISPATCH_LITERT_DISPATCH_DEVICE_CONTEXT_H_
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/optional_ref.h"  // from @com_google_absl
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
@@ -34,6 +37,7 @@
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 #include "litert/c/options/google/litert_google_tensor_privileged_options_type.h"
 #endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 
 namespace litert::google_tensor {
@@ -70,6 +74,9 @@ class LiteRtDispatchDeviceContextT {
 
   LiteRtStatus UnregisterTensorBuffer(
       LiteRtTensorBufferHandle tensor_buffer_handle);
+
+  std::shared_ptr<litert::google_tensor::GoogleTensorBufferCoherencyState>
+  GetGoogleTensorBufferState(LiteRtTensorBufferHandle handle) const;
 
   LiteRtStatus LoadExecutable(LiteRtDispatchExecutableType type,
                               const LiteRtMemBuffer& bytecode_buffer,
@@ -209,6 +216,14 @@ class LiteRtDispatchDeviceContextT {
   // Associates an executable file's cache key with its handle.
   absl::flat_hash_map<ExecutableFileCacheKey, ExecutableData>
       cache_key_to_exec_data_;
+  // Maps registered SouthBound handles backed by
+  // `kLiteRtTensorBufferTypeGoogleTensorBuffer` to their per-buffer coherency
+  // state so invocation contexts can synchronize coherency at invoke time.
+  mutable absl::Mutex google_tensor_buffers_mu_;
+  absl::flat_hash_map<
+      LiteRtTensorBufferHandle,
+      std::shared_ptr<litert::google_tensor::GoogleTensorBufferCoherencyState>>
+      google_tensor_buffers_ ABSL_GUARDED_BY(google_tensor_buffers_mu_);
 
   LiteRtHook vendor_hook_ = nullptr;
   void* vendor_hook_user_data_ = nullptr;
