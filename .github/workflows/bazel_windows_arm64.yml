@@ -46,6 +46,7 @@ jobs:
               - '!g3doc/**'
               - '!site/**'
               - '!LICENSE'
+              - '!litert/ats/**'
               - '!litert/objc/**'
               - '!litert/swift/**'
               - '!litert_quantizer/**'
