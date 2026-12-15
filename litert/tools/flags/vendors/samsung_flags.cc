@@ -27,7 +27,9 @@
 #include "litert/cc/options/litert_samsung_options.h"
 #include "litert/tools/flags/options_parser_registry.h"
 
-ABSL_FLAG(std::string, samsung_soc_model, "E9965", "Target SoC model.");
+// TODO(b/597293544): Remove --samsung_soc_model in favor of --soc_model once
+// the Samsung compiler plugin supports on-device SoC auto-detection.
+ABSL_FLAG(std::string, samsung_soc_model, "", "Target SoC model.");
 ABSL_FLAG(bool, samsung_large_model_support, false,
           "Whether to enable large model support.");
 

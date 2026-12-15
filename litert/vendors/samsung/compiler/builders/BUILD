@@ -255,6 +255,7 @@ cc_library(
     name = "rms_norm_op_builder",
     srcs = ["rms_norm_op_builder.cc"],
     hdrs = ["rms_norm_op_builder.h"],
+    copts = ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"],
     tags = ["no_oss"],
     deps = [
         ":op_wrapper",
