@@ -213,7 +213,7 @@ void ConvertCustom(
   } else if (custom_name == "MaxPoolingWithArgmax2D") {
     ConvertPooling2d(context, node, registration, tensor_map, ir_model);
     return;
-  } else if (custom_name == "custom_call.MaxUnpooling2D") {
+  } else if (custom_name == "MaxUnpooling2D") {
     ConvertUnpooling2d(context, node, registration, tensor_map, ir_model);
     return;
   } else if (custom_name == "Resampler") {

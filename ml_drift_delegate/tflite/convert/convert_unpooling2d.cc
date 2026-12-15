@@ -14,9 +14,13 @@
 
 #include "ml_drift_delegate/tflite/convert/convert_unpooling2d.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift_delegate/tflite/convert/convert_aux.h"
@@ -30,17 +34,23 @@ void ConvertUnpooling2d(const TfLiteContext& context, const TfLiteNode& node,
                         const TfLiteRegistration& registration,
                         ::ml_drift::ir::TensorMap& tensor_map,
                         ::ml_drift::ir::IrModel& ir_model) {
-  const auto* params =
-      static_cast<const TfLitePoolParams*>(node.custom_initial_data);
+  ABSL_QCHECK(node.custom_initial_data != nullptr &&
+              node.custom_initial_data_size >=
+                  static_cast<int>(offsetof(TfLitePoolParams, computed)));
+  TfLitePoolParams params{};
+  std::memcpy(&params, node.custom_initial_data,
+              std::min(static_cast<size_t>(node.custom_initial_data_size),
+                       sizeof(TfLitePoolParams)));
 
   ::ml_drift::MaxUnpooling2DAttributes attr;
-  attr.kernel = ToHW(params->filter_height, params->filter_width);
-  attr.strides = ToHW(params->stride_height, params->stride_width);
+  attr.kernel = ToHW(params.filter_height, params.filter_width);
+  attr.strides = ToHW(params.stride_height, params.stride_width);
 
   const int input_id = node.inputs->data[0];
-  const ::ml_drift::ir::IrTensor* input_tensor =
-      ir_model.tensor(tensor_map[input_id]);
-  UpdatePadding(params->padding, input_tensor->desc.GetBHWDCShape(), &attr);
+  const int output_id = node.outputs->data[0];
+  const ::ml_drift::ir::IrTensor* output_tensor =
+      ir_model.tensor(tensor_map[output_id]);
+  UpdatePadding(params.padding, output_tensor->desc.GetBHWDCShape(), &attr);
 
   ::ml_drift::ir::IrOp* op = ir_model.add_op();
   op->name = ToString(::ml_drift::OperationType::kMaxUnpooling2D);
@@ -50,9 +60,7 @@ void ConvertUnpooling2d(const TfLiteContext& context, const TfLiteNode& node,
   // The second input is the indices
   ir_model.AddConsumer(tensor_map[node.inputs->data[1]], op->id);
 
-  const int output_id = node.outputs->data[0];
-  HandleFusedActivation(params->activation, ir_model, op, tensor_map,
-                        output_id);
+  HandleFusedActivation(params.activation, ir_model, op, tensor_map, output_id);
 
   op->attr = std::move(attr);
 }
