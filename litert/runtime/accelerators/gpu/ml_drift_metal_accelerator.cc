@@ -123,13 +123,12 @@ class GpuMetalAccelerator {
 // object name is looked up by dlsym().
 // The symbol is exported by runtime/accelerators/gpu/macos_exported_symbols.lds
 extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
-    .abi_header =
-        {
-            .struct_size = sizeof(LiteRtAcceleratorDefV1),
-            .major_version = 1,
-            .minor_version = 0,
-            .reserved = 0,
-        },
+    .abi_header = {
+        .struct_size = sizeof(LiteRtAcceleratorDefV1),
+        .major_version = 1,
+        .minor_version = 1,
+        .reserved = 0,
+    },
     .get_name = GpuMetalAccelerator::GetName,
     .get_version = GpuMetalAccelerator::GetVersion,
     .get_hardware_support = GpuMetalAccelerator::GetHardwareSupport,
@@ -138,26 +137,31 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
     .create_delegate = GpuMetalAccelerator::CreateDelegate,
     .start_metrics_collection = litert::ml_drift::StartMetricsCollection,
     .stop_metrics_collection = litert::ml_drift::StopMetricsCollection,
-    .buffer_handlers =
-        {
-            .create_func = LiteRtCreateMetalMemory,
-            .destroy_func = LiteRtDestroyMetalMemory,
-            .lock_func = LiteRtLockMetalMemory,
-            .unlock_func = LiteRtUnlockMetalMemory,
-            .clear_func = LiteRtClearMetalMemory,
-            .import_func = LiteRtImportMetalMemory,
-            .device_tag = kLiteRtEnvOptionTagMetalDevice,
-            .queue_tag = kLiteRtEnvOptionTagMetalCommandQueue,
-            .num_supported_buffer_types = 5,
-            .supported_buffer_types =
-                {
-                    kLiteRtTensorBufferTypeMetalBuffer,
-                    kLiteRtTensorBufferTypeMetalBufferFp16,
-                    kLiteRtTensorBufferTypeMetalTexture,
-                    kLiteRtTensorBufferTypeMetalTextureFp16,
-                    kLiteRtTensorBufferTypeMetalBufferPacked,
-                },
+    .buffer_handlers = {
+        .abi_header = {
+            .struct_size = sizeof(LiteRtAcceleratorDefV1::buffer_handlers),
+            .major_version = 1,
+            .minor_version = 1,
+            .reserved = 0,
         },
+        .create_func = LiteRtCreateMetalMemory,
+        .destroy_func = LiteRtDestroyMetalMemory,
+        .lock_func = LiteRtLockMetalMemory,
+        .unlock_func = LiteRtUnlockMetalMemory,
+        .clear_func = LiteRtClearMetalMemory,
+        .import_func = LiteRtImportMetalMemory,
+        .device_tag = kLiteRtEnvOptionTagMetalDevice,
+        .queue_tag = kLiteRtEnvOptionTagMetalCommandQueue,
+        .num_supported_buffer_types = 5,
+        .supported_buffer_types = {
+            kLiteRtTensorBufferTypeMetalBuffer,
+            kLiteRtTensorBufferTypeMetalBufferFp16,
+            kLiteRtTensorBufferTypeMetalTexture,
+            kLiteRtTensorBufferTypeMetalTextureFp16,
+            kLiteRtTensorBufferTypeMetalBufferPacked,
+        },
+        .copy_func = LiteRtCopyMetalMemory,
+    },
 };
 
 #if defined(LITERT_USE_STATIC_LINKED_GPU_ACCELERATOR)

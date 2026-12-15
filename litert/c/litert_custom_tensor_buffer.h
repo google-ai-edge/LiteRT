@@ -88,6 +88,14 @@ typedef LiteRtStatus (*UnlockCustomTensorBuffer)(
 // Custom TensorBuffer handler function to clear a custom TensorBuffer.
 typedef LiteRtStatus (*ClearCustomTensorBuffer)(HwMemoryInfoPtr hw_memory_info);
 
+#define LITERT_HAS_CUSTOM_TENSOR_BUFFER_COPY 1
+
+// Custom TensorBuffer handler function to copy from `src_hw_memory_info` into
+// `dst_hw_memory_info` on device. Both buffers have the same
+// `LiteRtTensorBufferType`.
+typedef LiteRtStatus (*CopyCustomTensorBuffer)(
+    HwMemoryInfoPtr dst_hw_memory_info, HwMemoryInfoPtr src_hw_memory_info);
+
 #ifdef __cplusplus
 }
 #endif  // __cplusplus

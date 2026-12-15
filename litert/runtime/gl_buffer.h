@@ -54,6 +54,8 @@ class GlBuffer {
   template <typename T>
   Expected<void> Unlock();
 
+  Expected<void> CopyFrom(GlBuffer& src, size_t size_bytes);
+
   LiteRtGLenum target() const;
   LiteRtGLuint id() const;
   size_t size_bytes() const;

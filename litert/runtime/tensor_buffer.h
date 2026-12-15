@@ -187,6 +187,7 @@ class LiteRtTensorBufferT {
   litert::Expected<void*> Lock(LiteRtTensorBufferLockMode mode);
   litert::Expected<void> Unlock();
   litert::Expected<void> Clear();
+  litert::Expected<void> CopyFrom(LiteRtTensorBufferT& src);
 
   // Used to duplicate the current tensor buffer. Internally it increases
   // reference count to the underlying buffer.

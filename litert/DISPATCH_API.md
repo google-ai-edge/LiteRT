@@ -262,6 +262,7 @@ typedef struct LiteRtCustomTensorBufferHandlersDef_V1 {
   size_t num_supported_buffer_types;
   LiteRtTensorBufferType
       supported_buffer_types[LITERT_CUSTOM_BUFFER_HANDLERS_DEF_MAX_SUPPORTED_BUFFER_TYPES];
+  CopyCustomTensorBuffer copy_func;
 } LiteRtCustomTensorBufferHandlersDef_V1;
 ```
 

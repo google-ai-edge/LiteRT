@@ -27,6 +27,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/core/environment.h"
 #include "litert/runtime/dispatch/litert_dispatch_test_helper.h"
+#include "litert/runtime/tensor_buffer_registry.h"
 #include "litert/test/matchers.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
@@ -55,12 +56,17 @@ LiteRtStatus DummyUnlock(HwMemoryInfoPtr hw_memory_info) {
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus DummyCopy(HwMemoryInfoPtr dst_memory_info,
+                       HwMemoryInfoPtr src_memory_info) {
+  return kLiteRtStatusOk;
+}
+
 const LiteRtCustomTensorBufferHandlersDef_V1 CustomBufferHandlersDef = {
     /*.abi_header=*/
     {
         /*.struct_size=*/sizeof(LiteRtCustomTensorBufferHandlersDef_V1),
         /*.major_version=*/1,
-        /*.minor_version=*/0,
+        /*.minor_version=*/1,
         /*.reserved=*/0,
     },
     /*.create_func=*/DummyCreate,
@@ -73,6 +79,7 @@ const LiteRtCustomTensorBufferHandlersDef_V1 CustomBufferHandlersDef = {
     /*.queue_tag=*/kLiteRtEnvOptionTagNull,
     /*.num_supported_buffer_types=*/1,
     /*.supported_buffer_types=*/{kLiteRtTensorBufferTypeUserCustomBuffer},
+    /*.copy_func=*/DummyCopy,
 };
 
 int InitializeCount = 0;
@@ -193,6 +200,7 @@ const LiteRtCustomTensorBufferHandlersDef_V1
         /*.queue_tag=*/kLiteRtEnvOptionTagNull,
         /*.num_supported_buffer_types=*/1,
         /*.supported_buffer_types=*/{kLiteRtTensorBufferTypeUserCustomBuffer},
+        /*.copy_func=*/nullptr,
     };
 
 LiteRtStatus QueryIncompatibleCustomBufferInterface(
@@ -224,6 +232,65 @@ TEST(DispatchDelegateCustomBufferTest,
             kLiteRtStatusErrorWrongVersion);
 }
 
+const LiteRtCustomTensorBufferHandlersDef_V1 LegacyV1_0CustomBufferHandlersDef =
+    {
+        /*.abi_header=*/
+        {
+            /*.struct_size=*/offsetof(LiteRtCustomTensorBufferHandlersDef_V1,
+                                      copy_func),
+            /*.major_version=*/1,
+            /*.minor_version=*/0,
+            /*.reserved=*/0,
+        },
+        /*.create_func=*/DummyCreate,
+        /*.destroy_func=*/DummyDestroy,
+        /*.lock_func=*/DummyLock,
+        /*.unlock_func=*/DummyUnlock,
+        /*.clear_func=*/nullptr,
+        /*.import_func=*/nullptr,
+        /*.device_tag=*/kLiteRtEnvOptionTagNull,
+        /*.queue_tag=*/kLiteRtEnvOptionTagNull,
+        /*.num_supported_buffer_types=*/1,
+        /*.supported_buffer_types=*/{kLiteRtTensorBufferTypeUserCustomBuffer},
+        // Populated in memory to verify LITERT_ABI_HAS_API respects
+        // struct_size and does not read fields past v1.0 struct_size.
+        /*.copy_func=*/DummyCopy,
+};
+
+LiteRtStatus QueryLegacyV1_0CustomBufferInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &CustomBufferTestInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlers) {
+      *out_interface = &LegacyV1_0CustomBufferHandlersDef;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
+}
+
+TEST(DispatchDelegateCustomBufferTest,
+     LegacyV1_0StructSizeIgnoresOutOfBoundsCopyFunc) {
+  StaticLinkedDispatchApiScope static_dispatch_api(
+      QueryLegacyV1_0CustomBufferInterface);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  ASSERT_EQ(LiteRtDispatchInitialize(LrtGetRuntimeContext(), env.Get(),
+                                     /*options=*/nullptr),
+            kLiteRtStatusOk);
+  Expected<internal::CustomTensorBufferHandlers> handlers =
+      env.Get()->GetTensorBufferRegistry().GetCustomHandlers(
+          kLiteRtTensorBufferTypeUserCustomBuffer);
+  ASSERT_TRUE(handlers.HasValue());
+  EXPECT_EQ(handlers->copy_func, nullptr);
+}
+
 TEST(DispatchDelegateCustomBufferTest,
      RegistersCustomBufferHandlersOnEveryEnvironment) {
   // This test has its own binary because the dispatch API is cached
@@ -243,7 +310,8 @@ TEST(DispatchDelegateCustomBufferTest,
 
     auto handlers_or = env1.Get()->GetTensorBufferRegistry().GetCustomHandlers(
         kLiteRtTensorBufferTypeUserCustomBuffer);
-    EXPECT_TRUE(handlers_or.HasValue());
+    ASSERT_TRUE(handlers_or.HasValue());
+    EXPECT_EQ(handlers_or->copy_func, DummyCopy);
   }
 
   // 2. Second environment: env1 was destroyed, so its TensorBufferRegistry was

@@ -460,6 +460,27 @@ TEST(EnvironmentTest, RuntimeProxyAbiVersion1_6_0) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       int64_t duration, compiled_model.LastInferenceDurationNanoseconds());
   EXPECT_EQ(duration, -1);
+
+  // 1.8.0 API (CopyTensorBuffer) should return kErrorUnsupported on 1.6.0.
+  EXPECT_EQ(proxy.CopyTensorBuffer(nullptr, nullptr),
+            kLiteRtStatusErrorUnsupported);
+}
+
+TEST(EnvironmentTest, RuntimeProxyAbiVersion1_7_0) {
+  internal::RuntimeProxy proxy(GetLiteRtRuntimeBuiltin(),
+                               internal::RuntimeAbiVersion(1, 7, 0));
+  EXPECT_EQ(proxy.CopyTensorBuffer(nullptr, nullptr),
+            kLiteRtStatusErrorUnsupported);
+}
+
+TEST(EnvironmentTest, RuntimeProxyAbiVersion1_8_0) {
+  internal::RuntimeProxy proxy(GetLiteRtRuntimeBuiltin(),
+                               internal::RuntimeAbiVersion(1, 8, 0));
+  // On 1.8.0, CopyTensorBuffer dispatches into the runtime (returning
+  // kLiteRtStatusErrorInvalidArgument for null handles rather than
+  // kLiteRtStatusErrorUnsupported).
+  EXPECT_EQ(proxy.CopyTensorBuffer(nullptr, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
 }
 
 TEST(EnvironmentTest, CreateWithSystemGpuAcceleratorHandle) {

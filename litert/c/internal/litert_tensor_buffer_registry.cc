@@ -29,6 +29,21 @@ LiteRtStatus LiteRtRegisterTensorBufferHandlers(
     UnlockCustomTensorBuffer unlock_func, ClearCustomTensorBuffer clear_func,
     ImportCustomTensorBuffer import_func, LiteRtEnvOptionTag device_tag,
     LiteRtEnvOptionTag queue_tag) {
+  return LiteRtRegisterTensorBufferHandlersWithCopy(
+      env, buffer_type, create_func, destroy_func, lock_func, unlock_func,
+      clear_func, import_func, /*copy_func=*/nullptr, device_tag, queue_tag);
+}
+
+LiteRtStatus LiteRtRegisterTensorBufferHandlersWithCopy(
+    LiteRtEnvironment env, LiteRtTensorBufferType buffer_type,
+    CreateCustomTensorBuffer create_func,
+    DestroyCustomTensorBuffer destroy_func, LockCustomTensorBuffer lock_func,
+    UnlockCustomTensorBuffer unlock_func, ClearCustomTensorBuffer clear_func,
+    ImportCustomTensorBuffer import_func, CopyCustomTensorBuffer copy_func,
+    LiteRtEnvOptionTag device_tag, LiteRtEnvOptionTag queue_tag) {
+  if (env == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   auto& registry = env->GetTensorBufferRegistry();
   litert::internal::CustomTensorBufferHandlers handlers = {
       .create_func = create_func,
@@ -37,6 +52,7 @@ LiteRtStatus LiteRtRegisterTensorBufferHandlers(
       .unlock_func = unlock_func,
       .clear_func = clear_func,
       .import_func = import_func,
+      .copy_func = copy_func,
       .device_tag = device_tag,
       .queue_tag = queue_tag,
   };

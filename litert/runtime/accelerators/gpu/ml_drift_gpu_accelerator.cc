@@ -136,6 +136,9 @@ class GpuAccelerator {
 
   static LiteRtStatus ClearGpuMemory(HwMemoryInfoPtr hw_memory_info);
 
+  static LiteRtStatus CopyGpuMemory(HwMemoryInfoPtr dst_memory_info,
+                                    HwMemoryInfoPtr src_memory_info);
+
   static LiteRtStatus ImportGpuMemory(LiteRtGpuDeviceId device_id,
                                       LiteRtGpuQueueId queue_id,
                                       const LiteRtRankedTensorType* tensor_type,
@@ -264,6 +267,25 @@ LiteRtStatus GpuAccelerator::ClearGpuMemory(HwMemoryInfoPtr hw_memory_info) {
   }
 }
 
+LiteRtStatus GpuAccelerator::CopyGpuMemory(HwMemoryInfoPtr dst_memory_info,
+                                           HwMemoryInfoPtr src_memory_info) {
+  if (!dst_memory_info || !src_memory_info) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* dst_wrapper = static_cast<HybridMemoryInfo*>(dst_memory_info);
+  auto* src_wrapper = static_cast<HybridMemoryInfo*>(src_memory_info);
+  if (dst_wrapper->backend != src_wrapper->backend) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  if (dst_wrapper->backend == kLiteRtGpuBackendWebGpu) {
+    return LiteRtCopyWebGpuMemory(dst_wrapper->real_info,
+                                  src_wrapper->real_info);
+  } else {
+    return LiteRtCopyOpenClMemory(dst_wrapper->real_info,
+                                  src_wrapper->real_info);
+  }
+}
+
 LiteRtStatus GpuAccelerator::ImportGpuMemory(
     LiteRtGpuDeviceId device_id, LiteRtGpuQueueId queue_id,
     const LiteRtRankedTensorType* tensor_type,
@@ -295,13 +317,12 @@ LiteRtStatus GpuAccelerator::ImportGpuMemory(
 // This object is used by the LiteRT environment constructor and the
 // object name is looked up by dlsym().
 extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
-    .abi_header =
-        {
-            .struct_size = sizeof(LiteRtAcceleratorDefV1),
-            .major_version = 1,
-            .minor_version = 0,
-            .reserved = 0,
-        },
+    .abi_header = {
+        .struct_size = sizeof(LiteRtAcceleratorDefV1),
+        .major_version = 1,
+        .minor_version = 1,
+        .reserved = 0,
+    },
     .get_name = GpuAccelerator::GetName,
     .get_version = GpuAccelerator::GetVersion,
     .get_hardware_support = GpuAccelerator::GetHardwareSupport,
@@ -310,35 +331,40 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
     .create_delegate = GpuAccelerator::CreateDelegate,
     .start_metrics_collection = litert::ml_drift::StartMetricsCollection,
     .stop_metrics_collection = litert::ml_drift::StopMetricsCollection,
-    .buffer_handlers =
-        {
-            .create_func = GpuAccelerator::CreateGpuMemory,
-            .destroy_func = GpuAccelerator::DestroyGpuMemory,
-            .lock_func = GpuAccelerator::LockGpuMemory,
-            .unlock_func = GpuAccelerator::UnlockGpuMemory,
-            .clear_func = GpuAccelerator::ClearGpuMemory,
-            .import_func = GpuAccelerator::ImportGpuMemory,
-            .device_tag = kLiteRtEnvOptionTagWebGpuDevice,
-            .queue_tag = kLiteRtEnvOptionTagWebGpuQueue,
-            .num_supported_buffer_types = 14,
-            .supported_buffer_types =
-                {
-                    kLiteRtTensorBufferTypeWebGpuBuffer,
-                    kLiteRtTensorBufferTypeWebGpuBufferFp16,
-                    kLiteRtTensorBufferTypeWebGpuTexture,
-                    kLiteRtTensorBufferTypeWebGpuTextureFp16,
-                    kLiteRtTensorBufferTypeWebGpuImageBuffer,
-                    kLiteRtTensorBufferTypeWebGpuImageBufferFp16,
-                    kLiteRtTensorBufferTypeWebGpuBufferPacked,
-                    kLiteRtTensorBufferTypeOpenClBuffer,
-                    kLiteRtTensorBufferTypeOpenClBufferFp16,
-                    kLiteRtTensorBufferTypeOpenClTexture,
-                    kLiteRtTensorBufferTypeOpenClTextureFp16,
-                    kLiteRtTensorBufferTypeOpenClBufferPacked,
-                    kLiteRtTensorBufferTypeOpenClImageBuffer,
-                    kLiteRtTensorBufferTypeOpenClImageBufferFp16,
-                },
+    .buffer_handlers = {
+        .abi_header = {
+            .struct_size = sizeof(LiteRtAcceleratorDefV1::buffer_handlers),
+            .major_version = 1,
+            .minor_version = 1,
+            .reserved = 0,
         },
+        .create_func = GpuAccelerator::CreateGpuMemory,
+        .destroy_func = GpuAccelerator::DestroyGpuMemory,
+        .lock_func = GpuAccelerator::LockGpuMemory,
+        .unlock_func = GpuAccelerator::UnlockGpuMemory,
+        .clear_func = GpuAccelerator::ClearGpuMemory,
+        .import_func = GpuAccelerator::ImportGpuMemory,
+        .device_tag = kLiteRtEnvOptionTagWebGpuDevice,
+        .queue_tag = kLiteRtEnvOptionTagWebGpuQueue,
+        .num_supported_buffer_types = 14,
+        .supported_buffer_types = {
+            kLiteRtTensorBufferTypeWebGpuBuffer,
+            kLiteRtTensorBufferTypeWebGpuBufferFp16,
+            kLiteRtTensorBufferTypeWebGpuTexture,
+            kLiteRtTensorBufferTypeWebGpuTextureFp16,
+            kLiteRtTensorBufferTypeWebGpuImageBuffer,
+            kLiteRtTensorBufferTypeWebGpuImageBufferFp16,
+            kLiteRtTensorBufferTypeWebGpuBufferPacked,
+            kLiteRtTensorBufferTypeOpenClBuffer,
+            kLiteRtTensorBufferTypeOpenClBufferFp16,
+            kLiteRtTensorBufferTypeOpenClTexture,
+            kLiteRtTensorBufferTypeOpenClTextureFp16,
+            kLiteRtTensorBufferTypeOpenClBufferPacked,
+            kLiteRtTensorBufferTypeOpenClImageBuffer,
+            kLiteRtTensorBufferTypeOpenClImageBufferFp16,
+        },
+        .copy_func = GpuAccelerator::CopyGpuMemory,
+    },
 };
 
 #if defined(LITERT_USE_STATIC_LINKED_GPU_ACCELERATOR)

@@ -290,5 +290,6 @@ extern "C" LITERT_CAPI_EXPORT const LiteRtRuntimeCApiStruct
         .litert_get_compiled_model_last_inference_duration =
             LiteRtGetCompiledModelLastInferenceDuration,
         .litert_set_op_resolver_option = LiteRtSetOpResolverOption,
+        .litert_copy_tensor_buffer = LiteRtCopyTensorBuffer,
         // Google-internal LINT.ThenChange()
     };

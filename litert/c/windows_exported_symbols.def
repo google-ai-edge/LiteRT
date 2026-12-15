@@ -91,6 +91,7 @@ EXPORTS
   LiteRtCompiledModelStartMetricsCollection
   LiteRtCompiledModelStopMetricsCollection
   LiteRtCompiledModelUnregisterTensorBuffer
+  LiteRtCopyTensorBuffer
   LiteRtCreateAccelerator
   LiteRtCreateCompiledModel
   LiteRtCreateEnvironment
@@ -365,6 +366,7 @@ EXPORTS
   LiteRtPushOp
   LiteRtRegisterAccelerator
   LiteRtRegisterTensorBufferHandlers
+  LiteRtRegisterTensorBufferHandlersWithCopy
   LiteRtResetProfiler
   LiteRtRunCompiledModel
   LiteRtRunCompiledModelAsync
