@@ -926,6 +926,12 @@ cc_library(
         "//conditions:default": [
             "-Wl,--undefined-glob=LiteRt*",
             "-Wl,--undefined=kLiteRtRuntimeBuiltin",
+            "-Wl,--undefined-glob=TfLiteFloatArray*",
+            "-Wl,--undefined-glob=TfLiteIntArray*",
+            "-Wl,--undefined-glob=TfLiteOpaque*",
+            "-Wl,--undefined-glob=TfLiteOperator*",
+            "-Wl,--undefined=TfLiteQuantizationTypeGetName",
+            "-Wl,--undefined=TfLiteTypeGetName",
         ],
     }),
     deps = LITERT_C_API_COMMON_DEPS,
