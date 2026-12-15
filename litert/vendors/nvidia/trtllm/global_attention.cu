@@ -699,6 +699,10 @@ __device__ __forceinline__ void StreamingAttentionBlock(
   }
 }
 
+// Clang reports the unroll hints it does not honor in the inlined block at
+// the kernel's declaration.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpass-failed"
 // Blocks of one or two row tiles: three or two of them fit a multiprocessor.
 template <typename T, int kTiles, bool kHighPrecision>
 __global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
@@ -805,6 +809,7 @@ __global__ void __launch_bounds__(kStreamThreads, 1)
       shared->max, shared->sum, shared->scale, shared->first, shared->end,
       shared->query);
 }
+#pragma clang diagnostic pop
 
 // One block per query row: merges the partial sums of the splits.
 constexpr int kCombineThreads = 256;
