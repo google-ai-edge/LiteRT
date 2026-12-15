@@ -58,6 +58,7 @@ cc_library(
     deps = [
         ":accelerator_implementation_helper",
         "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_environment_options",
         "//litert/c:litert_tensor_buffer_types",
         "//litert/c/internal:litert_abi_header",

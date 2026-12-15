@@ -136,6 +136,9 @@ class GpuAccelerator {
 
   static LiteRtStatus ClearGpuMemory(HwMemoryInfoPtr hw_memory_info);
 
+  static LiteRtStatus CopyGpuMemory(HwMemoryInfoPtr dst_memory_info,
+                                    HwMemoryInfoPtr src_memory_info);
+
   static LiteRtStatus ImportGpuMemory(LiteRtGpuDeviceId device_id,
                                       LiteRtGpuQueueId queue_id,
                                       const LiteRtRankedTensorType* tensor_type,
@@ -264,6 +267,25 @@ LiteRtStatus GpuAccelerator::ClearGpuMemory(HwMemoryInfoPtr hw_memory_info) {
   }
 }
 
+LiteRtStatus GpuAccelerator::CopyGpuMemory(HwMemoryInfoPtr dst_memory_info,
+                                           HwMemoryInfoPtr src_memory_info) {
+  if (!dst_memory_info || !src_memory_info) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* dst_wrapper = static_cast<HybridMemoryInfo*>(dst_memory_info);
+  auto* src_wrapper = static_cast<HybridMemoryInfo*>(src_memory_info);
+  if (dst_wrapper->backend != src_wrapper->backend) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  if (dst_wrapper->backend == kLiteRtGpuBackendWebGpu) {
+    return LiteRtCopyWebGpuMemory(dst_wrapper->real_info,
+                                  src_wrapper->real_info);
+  } else {
+    return LiteRtCopyOpenClMemory(dst_wrapper->real_info,
+                                  src_wrapper->real_info);
+  }
+}
+
 LiteRtStatus GpuAccelerator::ImportGpuMemory(
     LiteRtGpuDeviceId device_id, LiteRtGpuQueueId queue_id,
     const LiteRtRankedTensorType* tensor_type,
@@ -338,6 +360,7 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
                     kLiteRtTensorBufferTypeOpenClImageBuffer,
                     kLiteRtTensorBufferTypeOpenClImageBufferFp16,
                 },
+            .copy_func = GpuAccelerator::CopyGpuMemory,
         },
 };
 

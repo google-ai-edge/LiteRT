@@ -46,6 +46,7 @@ package(
         # "//third_party/odml/infra/ml_drift_delegate:__subpackages__",
         # "//third_party/odml/litert/weight_loader:__subpackages__",
         # "//third_party/odml/litert_lm/runtime/executor:__pkg__",
+        # "//third_party/odml/litert_lm/runtime/util:__pkg__",
         # copybara:uncomment_end_and_comment_begin
         "//visibility:public",
         # copybara:comment_end
@@ -361,6 +362,7 @@ cc_library(
         # "//litert/kotlin:__subpackages__",
         # "//third_party/odml/litert/weight_loader:__subpackages__",
         # "//third_party/odml/litert_lm/runtime/executor:__pkg__",
+        # "//third_party/odml/litert_lm/runtime/util:__pkg__",
         # copybara:uncomment_end_and_comment_begin
         "//visibility:public",
         # copybara:comment_end

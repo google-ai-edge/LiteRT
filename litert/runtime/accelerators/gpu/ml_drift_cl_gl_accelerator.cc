@@ -184,6 +184,7 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
                     kLiteRtTensorBufferTypeOpenClImageBuffer,
                     kLiteRtTensorBufferTypeOpenClImageBufferFp16,
                 },
+            .copy_func = LiteRtCopyOpenClMemory,
         },
 };
 

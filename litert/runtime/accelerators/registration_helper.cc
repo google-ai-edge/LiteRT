@@ -24,6 +24,7 @@
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_tensor_buffer_registry.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/internal/litert_shared_library.h"
@@ -94,6 +95,11 @@ LiteRtStatus RegisterAcceleratorFromDef(
   LITERT_RETURN_IF_ERROR(
       LiteRtRegisterAccelerator(env, accelerator.release(), nullptr, nullptr));
 
+  CopyCustomTensorBuffer copy_func =
+      LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                         buffer_handlers.copy_func)
+          ? accelerator_def->buffer_handlers.copy_func
+          : nullptr;
   for (size_t i = 0;
        i < accelerator_def->buffer_handlers.num_supported_buffer_types; ++i) {
     const LiteRtTensorBufferType buffer_type =
@@ -112,13 +118,14 @@ LiteRtStatus RegisterAcceleratorFromDef(
       device_tag = kLiteRtEnvOptionTagWebGpuDevice;
       queue_tag = kLiteRtEnvOptionTagWebGpuQueue;
     }
-    LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlers(
+    LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlersWithCopy(
         env, buffer_type, accelerator_def->buffer_handlers.create_func,
         accelerator_def->buffer_handlers.destroy_func,
         accelerator_def->buffer_handlers.lock_func,
         accelerator_def->buffer_handlers.unlock_func,
         accelerator_def->buffer_handlers.clear_func,
-        accelerator_def->buffer_handlers.import_func, device_tag, queue_tag));
+        accelerator_def->buffer_handlers.import_func, copy_func, device_tag,
+        queue_tag));
   }
 
   return kLiteRtStatusOk;

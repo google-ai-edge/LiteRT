@@ -390,6 +390,18 @@ LiteRtStatus LiteRtUnlockTensorBuffer(LiteRtTensorBuffer buffer);
 // synchronously.
 LiteRtStatus LiteRtClearTensorBuffer(LiteRtTensorBuffer buffer);
 
+// Copy data from `src` into `dst` directly (e.g. device-to-device on GPU) when
+// `dst` and `src` have the same buffer type and the backend supports direct
+// copying.
+//
+// Returns `kLiteRtStatusErrorInvalidArgument` if `dst` or `src` is null or has
+// incompatible tensor types. Returns `kLiteRtStatusErrorUnsupported` if `dst`
+// and `src` have different buffer types or the underlying buffer type does not
+// support direct device-to-device copy, in which case callers may fall back to
+// `LiteRtLockTensorBuffer` / `LiteRtUnlockTensorBuffer`.
+LiteRtStatus LiteRtCopyTensorBuffer(LiteRtTensorBuffer dst,
+                                    LiteRtTensorBuffer src);
+
 // Destroy an owned tensor buffer. If the tensor buffer is managed, the number
 // of references to it is decreased and released the underlying TensorBufferT
 // when the last reference is removed.

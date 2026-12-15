@@ -150,6 +150,7 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
                     kLiteRtTensorBufferTypeWebGpuImageBufferFp16,
                     kLiteRtTensorBufferTypeWebGpuBufferPacked,
                 },
+            .copy_func = LiteRtCopyWebGpuMemory,
         },
 };
 

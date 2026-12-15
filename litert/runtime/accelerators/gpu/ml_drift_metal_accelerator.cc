@@ -157,6 +157,7 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
                     kLiteRtTensorBufferTypeMetalTextureFp16,
                     kLiteRtTensorBufferTypeMetalBufferPacked,
                 },
+            .copy_func = LiteRtCopyMetalMemory,
         },
 };
 

@@ -320,6 +320,7 @@ cc_test(
         "//litert/cc:litert_environment",
         "//litert/cc:litert_expected",
         "//litert/core:environment",
+        "//litert/runtime:tensor_buffer_registry_header",
         "//litert/test:matchers",
         "//litert/vendors/c:litert_dispatch_c_api",
         "@com_google_googletest//:gtest_main",

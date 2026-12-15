@@ -1204,6 +1204,12 @@ class RuntimeProxy {
     LITERT_PROXY_METHOD_STATUS(litert_clear_tensor_buffer, tensor_buffer);
   }
 
+  LiteRtStatus CopyTensorBuffer(LiteRtTensorBuffer dst,
+                                LiteRtTensorBuffer src) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(1, 8, 0, litert_copy_tensor_buffer,
+                                           dst, src);
+  }
+
   void DestroyTensorBuffer(LiteRtTensorBuffer buffer) {
     LITERT_PROXY_METHOD_VOID(litert_destroy_tensor_buffer, buffer);
   }

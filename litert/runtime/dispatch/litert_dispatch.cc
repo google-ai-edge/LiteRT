@@ -130,15 +130,20 @@ LiteRtStatus RegisterCustomTensorBufferHandlers(
         LITERT_ABI_HAS_API(handlers_def, /*req_major=*/1, import_func)
             ? handlers_def->import_func
             : nullptr;
+    CopyCustomTensorBuffer copy_func =
+        LITERT_ABI_HAS_API(handlers_def, /*req_major=*/1, copy_func)
+            ? handlers_def->copy_func
+            : nullptr;
     for (size_t i = 0;
          i < handlers_def->num_supported_buffer_types &&
          i < LITERT_CUSTOM_BUFFER_HANDLERS_DEF_MAX_SUPPORTED_BUFFER_TYPES;
          ++i) {
-      LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlers(
+      LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlersWithCopy(
           env, handlers_def->supported_buffer_types[i],
           handlers_def->create_func, handlers_def->destroy_func,
           handlers_def->lock_func, handlers_def->unlock_func, clear_func,
-          import_func, handlers_def->device_tag, handlers_def->queue_tag));
+          import_func, copy_func, handlers_def->device_tag,
+          handlers_def->queue_tag));
     }
   }
   return kLiteRtStatusOk;

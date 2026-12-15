@@ -1432,8 +1432,12 @@ TEST(TensorBuffer, Event) {
 // pointer without taking ownership.
 struct FakeHostMemoryInfo : HwMemoryInfo {
   void* data;
+  size_t bytes;
   bool owns_data;
 };
+
+int g_fake_cc_lock_count = 0;
+int g_fake_cc_copy_count = 0;
 
 LiteRtStatus CreateFakeHostMemory(LiteRtGpuDeviceId, LiteRtGpuQueueId,
                                   const LiteRtRankedTensorType*,
@@ -1441,6 +1445,7 @@ LiteRtStatus CreateFakeHostMemory(LiteRtGpuDeviceId, LiteRtGpuQueueId,
                                   HwMemoryInfoPtr* hw_memory_info) {
   auto* info = new FakeHostMemoryInfo();
   info->data = std::calloc(bytes, 1);
+  info->bytes = bytes;
   info->owns_data = true;
   info->memory_handle = info->data;
   *hw_memory_info = info;
@@ -1450,10 +1455,11 @@ LiteRtStatus CreateFakeHostMemory(LiteRtGpuDeviceId, LiteRtGpuQueueId,
 LiteRtStatus ImportFakeHostMemory(LiteRtGpuDeviceId, LiteRtGpuQueueId,
                                   const LiteRtRankedTensorType*,
                                   LiteRtTensorBufferType,
-                                  HwMemoryHandle hw_buffer_handle, size_t,
+                                  HwMemoryHandle hw_buffer_handle, size_t bytes,
                                   size_t, HwMemoryInfoPtr* hw_memory_info) {
   auto* info = new FakeHostMemoryInfo();
   info->data = hw_buffer_handle;
+  info->bytes = bytes;
   info->owns_data = false;
   info->memory_handle = hw_buffer_handle;
   *hw_memory_info = info;
@@ -1472,11 +1478,27 @@ LiteRtStatus DestroyFakeHostMemory(HwMemoryInfoPtr hw_memory_info) {
 LiteRtStatus LockFakeHostMemory(HwMemoryInfoPtr hw_memory_info,
                                 LiteRtTensorBufferLockMode,
                                 void** host_memory_ptr) {
+  ++g_fake_cc_lock_count;
   *host_memory_ptr = static_cast<FakeHostMemoryInfo*>(hw_memory_info)->data;
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus UnlockFakeHostMemory(HwMemoryInfoPtr) { return kLiteRtStatusOk; }
+
+LiteRtStatus CopyFakeHostMemory(HwMemoryInfoPtr dst_memory_info,
+                                HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* dst = static_cast<FakeHostMemoryInfo*>(dst_memory_info);
+  auto* src = static_cast<FakeHostMemoryInfo*>(src_memory_info);
+  if (dst->bytes < src->bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  ++g_fake_cc_copy_count;
+  std::memcpy(dst->data, src->data, src->bytes);
+  return kLiteRtStatusOk;
+}
 
 // Goes through the C++ API, the runtime proxy and the runtime's C API table.
 TEST(TensorBuffer, CreateFromCustomHandleWrapsMemoryWithoutCopy) {
@@ -1556,6 +1578,147 @@ TEST(TensorBuffer, GetCustomHandleFailsForNonCustomBuffer) {
                                   RankedTensorType(kTestTensorType),
                                   sizeof(kTensorData)));
   EXPECT_FALSE(tensor_buffer.GetCustomHandle());
+}
+
+TEST(TensorBuffer, CopyFromUsesDeviceToDeviceHandlerWithoutHostLock) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  ASSERT_EQ(LiteRtRegisterTensorBufferHandlersWithCopy(
+                env.Get(), kLiteRtTensorBufferTypeUserCustomBuffer,
+                CreateFakeHostMemory, DestroyFakeHostMemory,
+                LockFakeHostMemory, UnlockFakeHostMemory,
+                /*clear_func=*/nullptr, ImportFakeHostMemory,
+                CopyFakeHostMemory, kLiteRtEnvOptionTagNull,
+                kLiteRtEnvOptionTagNull),
+            kLiteRtStatusOk);
+
+  const auto custom_type =
+      static_cast<TensorBufferType>(kLiteRtTensorBufferTypeUserCustomBuffer);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer src,
+      TensorBuffer::CreateManaged(env, custom_type,
+                                  RankedTensorType(kTestTensorType),
+                                  sizeof(kTensorData)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer dst,
+      TensorBuffer::CreateManaged(env, custom_type,
+                                  RankedTensorType(kTestTensorType),
+                                  sizeof(kTensorData)));
+  LITERT_ASSERT_OK(src.Write<float>(absl::MakeConstSpan(kTensorData)));
+
+  g_fake_cc_lock_count = 0;
+  g_fake_cc_copy_count = 0;
+  LITERT_ASSERT_OK(dst.CopyFrom(src));
+  EXPECT_EQ(g_fake_cc_copy_count, 1);
+  EXPECT_EQ(g_fake_cc_lock_count, 0);
+
+  float dst_data[kTensorDimensions[0]] = {};
+  LITERT_ASSERT_OK(dst.Read<float>(absl::MakeSpan(dst_data)));
+  for (int i = 0; i < kTensorDimensions[0]; ++i) {
+    EXPECT_EQ(dst_data[i], kTensorData[i]);
+  }
+}
+
+TEST(TensorBuffer, CopyFromFallsBackToHostStagingWhenUnsupported) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  ASSERT_EQ(LiteRtRegisterTensorBufferHandlers(
+                env.Get(), kLiteRtTensorBufferTypeUserCustomBuffer,
+                CreateFakeHostMemory, DestroyFakeHostMemory,
+                LockFakeHostMemory, UnlockFakeHostMemory,
+                /*clear_func=*/nullptr, ImportFakeHostMemory,
+                kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull),
+            kLiteRtStatusOk);
+
+  const auto custom_type =
+      static_cast<TensorBufferType>(kLiteRtTensorBufferTypeUserCustomBuffer);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer dev_src,
+      TensorBuffer::CreateManaged(env, custom_type,
+                                  RankedTensorType(kTestTensorType),
+                                  sizeof(kTensorData)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer dev_dst,
+      TensorBuffer::CreateManaged(env, custom_type,
+                                  RankedTensorType(kTestTensorType),
+                                  sizeof(kTensorData)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer host_dst,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+                                  RankedTensorType(kTestTensorType),
+                                  sizeof(kTensorData)));
+  LITERT_ASSERT_OK(dev_src.Write<float>(absl::MakeConstSpan(kTensorData)));
+
+  // Custom buffer without copy_func falls back to Lock/Unlock.
+  g_fake_cc_lock_count = 0;
+  g_fake_cc_copy_count = 0;
+  LITERT_ASSERT_OK(dev_dst.CopyFrom(dev_src));
+  EXPECT_EQ(g_fake_cc_copy_count, 0);
+  EXPECT_EQ(g_fake_cc_lock_count, 2);
+
+  float readback[kTensorDimensions[0]] = {};
+  LITERT_ASSERT_OK(dev_dst.Read<float>(absl::MakeSpan(readback)));
+  for (int i = 0; i < kTensorDimensions[0]; ++i) {
+    EXPECT_EQ(readback[i], kTensorData[i]);
+  }
+
+  // Cross-device (custom -> host) also falls back to Lock/Unlock.
+  LITERT_ASSERT_OK(host_dst.CopyFrom(dev_src));
+  float host_readback[kTensorDimensions[0]] = {};
+  LITERT_ASSERT_OK(host_dst.Read<float>(absl::MakeSpan(host_readback)));
+  for (int i = 0; i < kTensorDimensions[0]; ++i) {
+    EXPECT_EQ(host_readback[i], kTensorData[i]);
+  }
+}
+
+TEST(TensorBuffer, CopyFromSelfAndValidationErrors) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, Environment::Create({}));
+  const RankedTensorType float4_type(kTestTensorType);
+  const RankedTensorType int4_type(ElementType::Int32, Layout(Dimensions({4})));
+  const RankedTensorType float2_type(ElementType::Float32,
+                                     Layout(Dimensions({2})));
+  const RankedTensorType strided_type(
+      ElementType::Float32, Layout(Dimensions({2, 2}), Strides({4, 1})));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer float4_buf,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+                                  float4_type, sizeof(kTensorData)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer int4_buf,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory, int4_type,
+                                  4 * sizeof(int32_t)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer float2_buf,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+                                  float2_type, 2 * sizeof(float)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer strided_src,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+                                  strided_type, 8 * sizeof(float)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer strided_dst,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+                                  strided_type, 8 * sizeof(float)));
+  LITERT_ASSERT_OK(float4_buf.Write<float>(absl::MakeConstSpan(kTensorData)));
+
+  // Self-copy succeeds as a no-op without corrupting contents.
+  LITERT_ASSERT_OK(float4_buf.CopyFrom(float4_buf));
+  float readback[kTensorDimensions[0]] = {};
+  LITERT_ASSERT_OK(float4_buf.Read<float>(absl::MakeSpan(readback)));
+  for (int i = 0; i < kTensorDimensions[0]; ++i) {
+    EXPECT_EQ(readback[i], kTensorData[i]);
+  }
+
+  Expected<void> dtype_mismatch = float4_buf.CopyFrom(int4_buf);
+  ASSERT_FALSE(dtype_mismatch.HasValue());
+  EXPECT_EQ(dtype_mismatch.Error().StatusCC(), Status::kErrorInvalidArgument);
+
+  Expected<void> dim_mismatch = float4_buf.CopyFrom(float2_buf);
+  ASSERT_FALSE(dim_mismatch.HasValue());
+  EXPECT_EQ(dim_mismatch.Error().StatusCC(), Status::kErrorInvalidArgument);
+
+  Expected<void> strided_copy = strided_dst.CopyFrom(strided_src);
+  ASSERT_FALSE(strided_copy.HasValue());
+  EXPECT_EQ(strided_copy.Error().StatusCC(), Status::kErrorUnsupported);
 }
 
 }  // namespace
