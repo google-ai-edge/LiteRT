@@ -85,6 +85,11 @@ struct SharedConstTensor {
   std::optional<uint32_t> scale_global_tensor_id;
   std::optional<uint32_t> zero_point_global_tensor_id;
   std::optional<uint32_t> weights_sum_i_global_tensor_id;
+  // The output multipliers of the ops that consume the weights, or empty if
+  // there are none. They are set when the scale tensor holds scales divided by
+  // them, because the scales themselves are denormal in FLOAT16 (see
+  // `NormalizeDenormalFp16Scales()`).
+  std::vector<float> scale_output_multipliers;
 
   // Consumer representation mode recorded on first registration so a later
   // consumer requesting an incompatible representation (e.g., `dequant_forced`,

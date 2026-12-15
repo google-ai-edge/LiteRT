@@ -137,20 +137,60 @@ bool IsConvInt8KernelRecommendedForFullyConnectedOp(
          GetRecommendedMaxTotalSpatialSize(gpu_info, create_info.precision);
 }
 
-// We read weight scales as fp16, so if our hardware flushes denormals to zero
-// we need to rewrite the weight scales to be the smallest normal value if
-// they are denormal in f16.
-// If this is OpenCL, check if this is required. For all other APIs, we
-// will always rewrite the scales when in FP16.
+// Returns true if weight scales that are denormal in FLOAT16 can't be used as
+// they are: we read weight scales as fp16, and the hardware may flush denormals
+// to zero.
+// If this is OpenCL, check if the hardware does. For all other APIs, we always
+// assume it when in FP16.
+bool MustAvoidDenormalFp16Scales(const GpuInfo& gpu_info,
+                                 const CreateGpuModelInfo& create_info) {
+  return (!gpu_info.IsApiOpenCl() ||
+          gpu_info.opencl_info.is_fp16_ftz_hardware_forced) &&
+         create_info.precision != CalculationsPrecision::kF32;
+}
+
+// The exponent of the smallest normal FLOAT16 value, `kMinNormalHalf`.
+constexpr int kMinNormalHalfExponent = -14;
+
+// Multiplies each scale that is denormal in FLOAT16 by the smallest power of
+// two that makes it normal. An op that uses the multiplied scales produces
+// output channels that are multiplied by the same powers of two, before its
+// bias is added.
+//
+// Returns the inverse powers of two, the multipliers that restore the output
+// channels, or an empty vector if no scale is denormal in FLOAT16. The
+// multipliers are normal in FLOAT16 as well, so the scales below 2^-28 stay
+// denormal.
+std::vector<float> NormalizeDenormalFp16Scales(absl::Span<float> scales) {
+  std::vector<float> output_multipliers;
+  for (size_t i = 0; i < scales.size(); ++i) {
+    const float magnitude = std::abs(scales[i]);
+    if (magnitude == 0.0f || magnitude >= kMinNormalHalf) {
+      continue;
+    }
+    const int exponent_shift =
+        std::min(kMinNormalHalfExponent - std::ilogb(magnitude),
+                 -kMinNormalHalfExponent);
+    if (output_multipliers.empty()) {
+      output_multipliers.assign(scales.size(), 1.0f);
+    }
+    scales[i] = std::ldexp(scales[i], exponent_shift);
+    output_multipliers[i] = std::ldexp(1.0f, -exponent_shift);
+  }
+  return output_multipliers;
+}
+
+// Rewrites the weight scales that are denormal in f16 to be the smallest normal
+// value, if denormal scales can't be used. This changes the scales, so the
+// scales are normalized instead where the consuming ops support it (see
+// `NormalizeDenormalFp16Scales()`).
 void RewriteDenormalScales(const GpuInfo& gpu_info,
                            const CreateGpuModelInfo& create_info, float* scales,
                            int size) {
   if (scales == nullptr || size <= 0) {
     return;
   }
-  if ((!gpu_info.IsApiOpenCl() ||
-       gpu_info.opencl_info.is_fp16_ftz_hardware_forced) &&
-      create_info.precision != CalculationsPrecision::kF32) {
+  if (MustAvoidDenormalFp16Scales(gpu_info, create_info)) {
     const float min_normal_fp16 = 6.1035e-5f;
     for (int i = 0; i < size; ++i) {
       const float val = scales[i];
@@ -162,6 +202,14 @@ void RewriteDenormalScales(const GpuInfo& gpu_info,
       }
     }
   }
+}
+
+// Returns true if `op_type_name` is a quantized FullyConnected op, which
+// applies the output multipliers of normalized weight scales.
+bool IsQuantizedFullyConnectedOp(const std::string& op_type_name) {
+  return op_type_name == ToString(OperationType::kFullyConnectedInt8) ||
+         op_type_name == ToString(OperationType::kFullyConnectedInt4) ||
+         op_type_name == ToString(OperationType::kFullyConnectedInt2);
 }
 
 constexpr char kMoeExpertsOpType[] = "moe_experts";
@@ -810,6 +858,42 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
   }
 
   Linear scale_shape(scales.size());
+  // Scales that are denormal in FLOAT16 are normalized with powers of two,
+  // which the consuming ops undo with output multipliers. Only quantized
+  // FullyConnected ops apply output multipliers, so the scales are rewritten
+  // instead for other consumers, like the scales that stay denormal.
+  //
+  // The weights have one scale for each output channel, or a single scale for
+  // all of them.
+  const size_t output_channels = weights_shape.o;
+  const bool has_scale_of_each_output_channel =
+      scales.size() == output_channels || scales.size() == 1;
+  const bool consumers_apply_output_multipliers = std::all_of(
+      weight_consumers.begin(), weight_consumers.end(), [&](uint32_t op_id) {
+        return IsQuantizedFullyConnectedOp(
+            graph_adapter_->GetOpTypeName(op_id));
+      });
+  if (MustAvoidDenormalFp16Scales(gpu_info_, create_info_) &&
+      consumers_apply_output_multipliers && has_scale_of_each_output_channel) {
+    std::vector<float> normalized_scales = scales;
+    std::vector<float> output_multipliers =
+        NormalizeDenormalFp16Scales(absl::MakeSpan(normalized_scales));
+    if (!output_multipliers.empty()) {
+      // The ops expect a multiplier for each output channel, also if the
+      // channels share a single scale.
+      output_multipliers.resize(output_channels, output_multipliers[0]);
+      for (uint32_t op_id : weight_consumers) {
+        if (!graph_adapter_->SetFullyConnectedOutputMultipliers(
+                op_id, output_multipliers)) {
+          return absl::InternalError(
+              "Could not set the output multipliers of normalized weight "
+              "scales.");
+        }
+      }
+      scales = std::move(normalized_scales);
+      shared_tensor->scale_output_multipliers = std::move(output_multipliers);
+    }
+  }
   RewriteDenormalScales(gpu_info_, create_info_, scales.data(), scales.size());
 
   shared_tensor->scale_global_tensor_id = ++next_const_tensor_id_;
@@ -1581,6 +1665,17 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
               tflite_tensor.quantization.params);
       BHWC scale_or_zero_point_shape = BHWC(
           1, 1, 1, tflite_tensor.dims->data[quant_params->quantized_dimension]);
+
+      // The shared scales were normalized for the ops that consumed them
+      // first, so this op needs the same output multipliers.
+      if (!shared_tensor.scale_output_multipliers.empty() &&
+          !graph_adapter_->SetFullyConnectedOutputMultipliers(
+              fc_op_id, shared_tensor.scale_output_multipliers)) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "The normalized weight scales are shared with a ",
+            graph_adapter_->GetOpTypeName(fc_op_id),
+            " op, which does not apply their output multipliers."));
+      }
 
       ABSL_ASSIGN_OR_RETURN(
           ValueId scale_value_id,

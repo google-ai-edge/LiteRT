@@ -731,6 +731,10 @@ std::optional<QuantizedFcAttrSpec> ExtractFcAttrSpec(
   if (attr == nullptr || !attr->bias.data.empty() || attr->bias.shape.v != 0) {
     return std::nullopt;
   }
+  // The fused kernels don't apply output multipliers.
+  if (!attr->output_multipliers.data.empty()) {
+    return std::nullopt;
+  }
   const OHWI weights_shape = GetWeightsShape(attr->weights);
   return QuantizedFcAttrSpec{
       .weights_shape = weights_shape,
