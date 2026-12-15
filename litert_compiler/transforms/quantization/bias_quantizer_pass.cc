@@ -163,7 +163,11 @@ std::optional<quant::QuantizedType> GetQTypeForBlockwiseFilter(
 }
 
 std::optional<quant::QuantizedType> GetBiasQuantizedType(
-    RequiresQuantizedBiasInterface op) {
+    RequiresQuantizedBiasInterface op, bool enable_int8_input_float_output) {
+  if (enable_int8_input_float_output &&
+      IsInt8SrqFloatOutOp(op.getOperation())) {
+    return std::nullopt;
+  }
   int bias_index = op.GetBiasOperandIndex();
   std::vector<int> non_bias_operand_indices = op.GetNonBiasOperandIndices();
 
@@ -216,12 +220,16 @@ std::optional<quant::QuantizedType> GetBiasQuantizedType(
 
 class QuantizeBias
     : public OpInterfaceRewritePattern<RequiresQuantizedBiasInterface> {
-  using OpInterfaceRewritePattern<
-      RequiresQuantizedBiasInterface>::OpInterfaceRewritePattern;
+ public:
+  explicit QuantizeBias(MLIRContext* context,
+                        bool enable_int8_input_float_output)
+      : OpInterfaceRewritePattern<RequiresQuantizedBiasInterface>(context),
+        enable_int8_input_float_output_(enable_int8_input_float_output) {}
 
   LogicalResult matchAndRewrite(RequiresQuantizedBiasInterface op,
                                 PatternRewriter& rewriter) const override {
-    auto new_bias_qtype = GetBiasQuantizedType(op);
+    auto new_bias_qtype =
+        GetBiasQuantizedType(op, enable_int8_input_float_output_);
     if (!new_bias_qtype) {
       return rewriter.notifyMatchFailure(op->getLoc(),
                                          "Failed to get bias quantized type");
@@ -241,6 +249,9 @@ class QuantizeBias
     }
     return success();
   }
+
+ private:
+  bool enable_int8_input_float_output_;
 };
 
 //===----------------------------------------------------------------------===//
@@ -251,6 +262,11 @@ struct BiasQuantizerPass
     : public impl::BiasQuantizerPassBase<BiasQuantizerPass> {
  public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BiasQuantizerPass)
+
+  BiasQuantizerPass() = default;
+  explicit BiasQuantizerPass(bool enable_int8_input_float_output) {
+    enable_int8_input_float_output_ = enable_int8_input_float_output;
+  }
 
   void runOnOperation() override;
 };
@@ -264,7 +280,7 @@ void BiasQuantizerPass::runOnOperation() {
   mlir::ModuleOp module = getOperation();
 
   RewritePatternSet patterns(ctx);
-  patterns.add<QuantizeBias>(ctx);
+  patterns.add<QuantizeBias>(ctx, enable_int8_input_float_output_);
 
   GreedyRewriteConfig greedy_config;
   greedy_config.enableFolding(true);
@@ -282,8 +298,9 @@ void BiasQuantizerPass::runOnOperation() {
 // Pass Creation Function
 //===----------------------------------------------------------------------===//
 
-std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateBiasQuantizerPass() {
-  return std::make_unique<BiasQuantizerPass>();
+std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateBiasQuantizerPass(
+    bool enable_int8_input_float_output) {
+  return std::make_unique<BiasQuantizerPass>(enable_int8_input_float_output);
 }
 
 }  // namespace litert_compiler::tfl

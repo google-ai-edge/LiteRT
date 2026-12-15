@@ -99,9 +99,11 @@ std::unique_ptr<OperationPass<ModuleOp>> CreateLowerQuantAnnotationsPass();
 // scale and zero point (quantization parameters) through the graph.
 std::unique_ptr<OperationPass<ModuleOp>> CreatePropagateQParamsPass();
 
-std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateBiasQuantizerPass();
+std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateBiasQuantizerPass(
+    bool enable_int8_input_float_output = false);
 
-std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateFuseQDQPass();
+std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateFuseQDQPass(
+    bool enable_int8_input_float_output = false);
 
 // Creates an instance of the TensorFlow Lite dialect PostQuantize pass.
 std::unique_ptr<OperationPass<func::FuncOp>> CreatePostQuantizePass();
@@ -129,8 +131,8 @@ inline std::unique_ptr<mlir::Pass> CreateCleanupOptimizationBarrierPass() {
   return Create<CleanupOptimizationBarrierPass>();
 }
 
-
-
+#define GEN_PASS_DECL_BIASQUANTIZERPASS
+#define GEN_PASS_DECL_FUSEQDQPASS
 #define GEN_PASS_DECL_POSTQUANTIZEPASS
 #include "litert_compiler/transforms/passes.h.inc"
 

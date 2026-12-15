@@ -1920,6 +1920,20 @@ struct FuseFullyConnectedAndAdd : public OpRewritePattern<litert_compiler::tfl::
       return failure();
     }
 
+    // Quantized-input, float-output FULLY_CONNECTED only supports NONE, RELU,
+    // RELU_N1_TO_1, and RELU6 fused activations in the runtime kernel.
+    if (mlir::isa<quant::QuantizedType>(
+            getElementTypeOrSelf(fc_op.getInput().getType())) &&
+        (fc_output_type.getElementType().isF32() ||
+         fc_output_type.getElementType().isF16())) {
+      static constexpr llvm::StringLiteral kSupportedActivations[] = {
+          "NONE", "RELU", "RELU_N1_TO_1", "RELU6"};
+      if (!llvm::is_contained(kSupportedActivations,
+                              add_op.getFusedActivationFunction())) {
+        return failure();
+      }
+    }
+
     // Get the number of output channels.
     if (fc_output_type.getShape().empty()) {
       return failure();

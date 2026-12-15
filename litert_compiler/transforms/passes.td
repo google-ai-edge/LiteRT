@@ -133,6 +133,12 @@ def BiasQuantizerPass : Pass<"litert-tfl-bias-quantizer", "mlir::ModuleOp"> {
       other tensors in the same op.
   }];
   let constructor = "CreateBiasQuantizerPass()";
+  let options = [
+      Option<"enable_int8_input_float_output_", "enable-int8-input-float-output",
+             "bool", "false",
+             "If true, keep float biases for int8-input float-output "
+             "FULLY_CONNECTED ops.">,
+  ];
   let dependentDialects = [
     "litert_compiler::tfl::TensorFlowLiteDialect",
   ];
@@ -144,6 +150,12 @@ def FuseQDQPass : Pass<"litert-tfl-fuse-qdq", "mlir::ModuleOp"> {
       Fuses dq and q ops before and after ops that can be quantized..
   }];
   let constructor = "CreateFuseQDQPass()";
+  let options = [
+      Option<"enable_int8_input_float_output_", "enable-int8-input-float-output",
+             "bool", "false",
+             "If true, fuse int8-input float-output FULLY_CONNECTED and "
+             "BATCH_MATMUL ops.">,
+  ];
   let dependentDialects = [
     "litert_compiler::tfl::TensorFlowLiteDialect",
   ];

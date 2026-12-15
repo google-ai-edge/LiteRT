@@ -125,7 +125,13 @@ std::optional<unsigned> GetMoeExpectedWeightBitWidth(
 
 enum QuantizationTrait { kFullQuantization, kDynamicRangeQuantization };
 
-enum class OpQuantizationType { kSRQ, kDRQ, kWeightOnly, kUnsupported };
+enum class OpQuantizationType {
+  kSRQ,
+  kSrqFloatOut,
+  kDRQ,
+  kWeightOnly,
+  kUnsupported
+};
 
 // Float activation types: f32, and f16 / bf16 in float16 graphs.
 bool IsFloatActivationType(Type type) {
@@ -189,12 +195,14 @@ bool IsFullRangeInt8DrqTensor(mlir::Value value) {
 }
 
 LogicalResult HasDQParent(mlir::Operation* consumer, unsigned operand_index,
-                          mlir::Value value, mlir::Value& dq_input) {
+                          mlir::Value value, mlir::Value& dq_input,
+                          bool enable_int8_input_float_output = false) {
   if (auto dq_op =
           llvm::dyn_cast_or_null<DequantizeOp>(value.getDefiningOp())) {
     mlir::Value input = dq_op.getOperand();
     if (mlir::isa<BlockwiseQuantType>(getElementTypeOrSelf(input.getType())) &&
-        (operand_index != 1 || !IsInt8SrqBlockwiseWeightConsumer(consumer))) {
+        (operand_index != 1 || !IsInt8SrqBlockwiseWeightConsumer(
+                                   consumer, enable_int8_input_float_output))) {
       return failure();
     }
     dq_input = input;
@@ -245,7 +253,8 @@ bool IsQuantizableOp(mlir::Operation* op) {
   return quant_trait && quant_trait.getValue() == "fully_quantizable";
 }
 
-OpQuantizationType GetOpQuantizationType(mlir::Operation* op) {
+OpQuantizationType GetOpQuantizationType(mlir::Operation* op,
+                                         bool enable_int8_input_float_output) {
   // The assumption here is that the op has at least one DQ operand since the
   // pattern's root is that.
 
@@ -255,6 +264,10 @@ OpQuantizationType GetOpQuantizationType(mlir::Operation* op) {
   // "return" is not going to be quantized
   if (op->hasTrait<OpTrait::IsTerminator>()) {
     return OpQuantizationType::kUnsupported;
+  }
+
+  if (enable_int8_input_float_output && IsInt8SrqFloatOutOp(op)) {
+    return OpQuantizationType::kSrqFloatOut;
   }
 
   // Indicates if an input which is not an FQ is seen.
@@ -268,12 +281,15 @@ OpQuantizationType GetOpQuantizationType(mlir::Operation* op) {
       return OpQuantizationType::kDRQ;
     }
 
-    if (HasDQParent(op, operand_index, operand, dq_input).succeeded()) {
+    if (HasDQParent(op, operand_index, operand, dq_input,
+                    enable_int8_input_float_output)
+            .succeeded()) {
       // Operands with QDQ can not specify the quantization type.
       continue;
     }
 
-    if (CanFoldBlockwiseWeightOperand(op, operand_index, operand)) {
+    if (CanFoldBlockwiseWeightOperand(op, operand_index, operand,
+                                      enable_int8_input_float_output)) {
       // Constant blockwise-dequantized weights act like DQ operands when
       // determining whether the op is SRQ or weight-only.
       continue;
@@ -360,6 +376,7 @@ SmallVector<mlir::Operation*, 4> GetQuantizingOps(
 //  updated: A boolean flag that is set to true if any input is updated.
 LogicalResult GetQuantizedInputs(mlir::Operation* quantizing_op,
                                  OpQuantizationType op_quant_type,
+                                 bool enable_int8_input_float_output,
                                  PatternRewriter& rewriter,
                                  SmallVector<mlir::Value, 4>& inputs,
                                  SmallVectorImpl<unsigned>& blockwise_operands,
@@ -371,9 +388,15 @@ LogicalResult GetQuantizedInputs(mlir::Operation* quantizing_op,
     unsigned operand_index = enumerated_operand.index();
     Type operand_type = operand.getType();
 
-    if (mlir::Value dq_input;
-        HasDQParent(quantizing_op, operand_index, operand, dq_input)
-            .succeeded()) {
+    if (op_quant_type == OpQuantizationType::kSrqFloatOut &&
+        llvm::isa<litert_compiler::tfl::FullyConnectedOp>(quantizing_op) &&
+        operand_index == 2) {
+      // Float-output SRQ FULLY_CONNECTED keeps its optional bias in float.
+      inputs.push_back(operand);
+    } else if (mlir::Value dq_input;
+               HasDQParent(quantizing_op, operand_index, operand, dq_input,
+                           enable_int8_input_float_output)
+                   .succeeded()) {
       if (op_quant_type == OpQuantizationType::kWeightOnly) {
         inputs.push_back(operand);
       } else {
@@ -381,8 +404,10 @@ LogicalResult GetQuantizedInputs(mlir::Operation* quantizing_op,
         inputs.push_back(dq_input);
       }
     } else if (CanFoldBlockwiseWeightOperand(quantizing_op, operand_index,
-                                             operand)) {
-      if (op_quant_type == OpQuantizationType::kSRQ) {
+                                             operand,
+                                             enable_int8_input_float_output)) {
+      if (op_quant_type == OpQuantizationType::kSRQ ||
+          op_quant_type == OpQuantizationType::kSrqFloatOut) {
         updated = true;
         blockwise_operands.push_back(operand_index);
         inputs.push_back(operand);
@@ -861,8 +886,10 @@ class FoldBlockwiseWeightsIntoCustomMoe
 
 class FuseQDQ
     : public OpRewritePattern<mlir::litert_compiler::tfl::DequantizeOp> {
-  using OpRewritePattern<
-      mlir::litert_compiler::tfl::DequantizeOp>::OpRewritePattern;
+ public:
+  explicit FuseQDQ(MLIRContext* context, bool enable_int8_input_float_output)
+      : OpRewritePattern<mlir::litert_compiler::tfl::DequantizeOp>(context),
+        enable_int8_input_float_output_(enable_int8_input_float_output) {}
 
   LogicalResult matchAndRewrite(mlir::litert_compiler::tfl::DequantizeOp op,
                                 PatternRewriter& rewriter) const override {
@@ -879,7 +906,8 @@ class FuseQDQ
     // quantized (e.g. a `return` of the dequantized value) keep the dequantized
     // value and don't prevent quantizing the other users.
     for (mlir::Operation* quantizing_op : quantizing_ops) {
-      auto op_quant_type = GetOpQuantizationType(quantizing_op);
+      auto op_quant_type =
+          GetOpQuantizationType(quantizing_op, enable_int8_input_float_output_);
 
       if (op_quant_type == OpQuantizationType::kUnsupported) {
         continue;
@@ -888,7 +916,8 @@ class FuseQDQ
       bool updated = false;
       SmallVector<mlir::Value, 4> inputs;
       SmallVector<unsigned, 2> blockwise_operands;
-      if (failed(GetQuantizedInputs(quantizing_op, op_quant_type, rewriter,
+      if (failed(GetQuantizedInputs(quantizing_op, op_quant_type,
+                                    enable_int8_input_float_output_, rewriter,
                                     inputs, blockwise_operands, updated))) {
         continue;
       }
@@ -929,6 +958,9 @@ class FuseQDQ
     }
     return success();
   }
+
+ private:
+  bool enable_int8_input_float_output_;
 };
 
 // We need control over when this happens and so this cannot happen as a folder.
@@ -973,6 +1005,11 @@ struct FuseQDQPass : public impl::FuseQDQPassBase<FuseQDQPass> {
  public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseQDQPass)
 
+  FuseQDQPass() = default;
+  explicit FuseQDQPass(bool enable_int8_input_float_output) {
+    enable_int8_input_float_output_ = enable_int8_input_float_output;
+  }
+
   void runOnOperation() override;
 };
 
@@ -986,12 +1023,12 @@ void FuseQDQPass::runOnOperation() {
   mlir::ModuleOp module = getOperation();
 
   RewritePatternSet patterns(ctx);
-  patterns
-      .add<FuseQDQ, FuseDrqBlockwiseFullyConnected, PushForwardDrqFQ,
-           RemoveUnusedFQ, RemoveUnusedCustomCallFQ,
-           FixFullyConnectedKeepNumDims, FoldBlockwiseTableIntoEmbeddingLookup,
-           FoldBlockwiseWeightsIntoCustomMoe, QuantizeConstPattern,
-           FuseDqQToRequant, FuseQQToRequant, RemoveNoOpQ>(ctx);
+  patterns.add<FuseQDQ>(ctx, enable_int8_input_float_output_);
+  patterns.add<FuseDrqBlockwiseFullyConnected, PushForwardDrqFQ, RemoveUnusedFQ,
+               RemoveUnusedCustomCallFQ, FixFullyConnectedKeepNumDims,
+               FoldBlockwiseTableIntoEmbeddingLookup,
+               FoldBlockwiseWeightsIntoCustomMoe, QuantizeConstPattern,
+               FuseDqQToRequant, FuseQQToRequant, RemoveNoOpQ>(ctx);
 
   // Configure the greedy pattern rewrite driver.
   GreedyRewriteConfig greedy_config;
@@ -1009,8 +1046,9 @@ void FuseQDQPass::runOnOperation() {
 // Pass Creation Function
 //===----------------------------------------------------------------------===//
 
-std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateFuseQDQPass() {
-  return std::make_unique<FuseQDQPass>();
+std::unique_ptr<OperationPass<mlir::ModuleOp>> CreateFuseQDQPass(
+    bool enable_int8_input_float_output) {
+  return std::make_unique<FuseQDQPass>(enable_int8_input_float_output);
 }
 
 }  // namespace litert_compiler::tfl

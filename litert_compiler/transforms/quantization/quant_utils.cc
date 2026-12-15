@@ -272,28 +272,137 @@ LogicalResult InsertQDQ(mlir::Value value, quant::QuantizedType qtype,
   return success();
 }
 
-bool IsInt8SrqBlockwiseWeightConsumer(mlir::Operation* op) {
+namespace {
+
+bool IsSignedInt8UniformQuantized(mlir::Type type) {
+  auto qtype =
+      mlir::dyn_cast<quant::UniformQuantizedType>(getElementTypeOrSelf(type));
+  return qtype && qtype.isSigned() && qtype.getStorageTypeIntegralWidth() == 8;
+}
+
+bool IsFloat32OrFloat16(mlir::Type type) {
+  mlir::Type ele_type = getElementTypeOrSelf(type);
+  return ele_type.isF32() || ele_type.isF16();
+}
+
+bool IsConstantQuantizedValue(mlir::Value value) {
+  if (value.getDefiningOp<QConstOp>()) {
+    return true;
+  }
+  if (auto q_op = value.getDefiningOp<QuantizeOp>()) {
+    return GetConstantElements(q_op.getInput()) != nullptr;
+  }
+  return false;
+}
+
+bool IsSupportedSrqFloatOutAffineWeight(mlir::Operation* op,
+                                        mlir::Value weight_input) {
+  mlir::Type w_ele_type = getElementTypeOrSelf(weight_input.getType());
+  if (llvm::isa<litert_compiler::tfl::BatchMatMulOp>(op)) {
+    return IsConstantQuantizedValue(weight_input) &&
+           IsSignedInt8UniformQuantized(w_ele_type);
+  }
+  if (auto uq = mlir::dyn_cast<quant::UniformQuantizedType>(w_ele_type)) {
+    if (!uq.isSigned()) return false;
+    unsigned width = uq.getStorageTypeIntegralWidth();
+    if (width == 8) return true;
+    return (width == 4 || width == 2) && uq.getZeroPoint() == 0;
+  }
+  if (auto uq_pa =
+          mlir::dyn_cast<quant::UniformQuantizedPerAxisType>(w_ele_type)) {
+    if (!uq_pa.isSigned()) return false;
+    if (uq_pa.getQuantizedDimension() != 0) return false;
+    unsigned width = uq_pa.getStorageTypeIntegralWidth();
+    if (width != 8 && width != 4 && width != 2) return false;
+    return llvm::all_of(uq_pa.getZeroPoints(),
+                        [](int64_t zp) { return zp == 0; });
+  }
+  return false;
+}
+
+}  // namespace
+
+bool IsInt8SrqBlockwiseWeightConsumer(mlir::Operation* op,
+                                      bool allow_float_output) {
   if (auto fc = llvm::dyn_cast<litert_compiler::tfl::FullyConnectedOp>(op)) {
     if (!IsFullyConnectedBlockwiseFilterSupported(fc)) return false;
   } else if (!llvm::isa<litert_compiler::tfl::BatchMatMulOp>(op)) {
     return false;
   }
-  auto is_signed_i8 = [](mlir::Type type) {
-    auto qtype =
-        mlir::dyn_cast<quant::UniformQuantizedType>(getElementTypeOrSelf(type));
-    return qtype && qtype.isSigned() &&
-           qtype.getStorageTypeIntegralWidth() == 8;
-  };
   auto lhs_dq = op->getOperand(0).getDefiningOp<DequantizeOp>();
-  if (!lhs_dq || !is_signed_i8(lhs_dq.getInput().getType())) return false;
+  if (!lhs_dq || !IsSignedInt8UniformQuantized(lhs_dq.getInput().getType())) {
+    return false;
+  }
   // Only the first result is the matmul output (FULLY_CONNECTED may have an
   // unused shuffled-input workspace result for other weight formats).
   mlir::Value result = op->getResult(0);
   if (result.use_empty()) return false;
-  return llvm::all_of(result.getUsers(), [&](mlir::Operation* user) {
-    auto q = llvm::dyn_cast<QuantizeOp>(user);
-    return q && is_signed_i8(q.getType());
+  if (llvm::all_of(result.getUsers(), [&](mlir::Operation* user) {
+        auto q = llvm::dyn_cast<QuantizeOp>(user);
+        return q && IsSignedInt8UniformQuantized(q.getType());
+      })) {
+    return true;
+  }
+  if (!allow_float_output || !IsFloat32OrFloat16(result.getType())) {
+    return false;
+  }
+  if (auto fc = llvm::dyn_cast<litert_compiler::tfl::FullyConnectedOp>(op)) {
+    mlir::Type bias_type = fc.getBias().getType();
+    if (!mlir::isa<NoneType>(bias_type) &&
+        getElementTypeOrSelf(bias_type) !=
+            getElementTypeOrSelf(result.getType())) {
+      return false;
+    }
+  }
+  return llvm::none_of(result.getUsers(), [](mlir::Operation* user) {
+    return llvm::isa<QuantizeOp>(user);
   });
+}
+
+bool IsInt8SrqFloatOutOp(mlir::Operation* op) {
+  if (op->getNumResults() != 1) return false;
+  mlir::Value result = op->getResult(0);
+  if (result.use_empty() || !IsFloat32OrFloat16(result.getType())) return false;
+  if (llvm::any_of(result.getUsers(), [](mlir::Operation* user) {
+        return llvm::isa<QuantizeOp>(user);
+      })) {
+    return false;
+  }
+
+  auto fc = llvm::dyn_cast<litert_compiler::tfl::FullyConnectedOp>(op);
+  auto bmm = llvm::dyn_cast<litert_compiler::tfl::BatchMatMulOp>(op);
+  if (!fc && !bmm) return false;
+  if (fc) {
+    if (!IsFullyConnectedBlockwiseFilterSupported(fc)) return false;
+    if (fc.getQuantSpec()) return false;
+    mlir::Type bias_type = fc.getBias().getType();
+    if (!mlir::isa<NoneType>(bias_type) &&
+        getElementTypeOrSelf(bias_type) !=
+            getElementTypeOrSelf(result.getType())) {
+      return false;
+    }
+  }
+
+  auto lhs_dq = op->getOperand(0).getDefiningOp<DequantizeOp>();
+  if (!lhs_dq || !IsSignedInt8UniformQuantized(lhs_dq.getInput().getType())) {
+    return false;
+  }
+
+  mlir::Value rhs = op->getOperand(1);
+  if (CanFoldBlockwiseWeightOperand(op, /*operand_index=*/1, rhs,
+                                    /*allow_float_output=*/true)) {
+    return true;
+  }
+  auto rhs_dq = rhs.getDefiningOp<DequantizeOp>();
+  if (!rhs_dq) return false;
+  mlir::Value rhs_input = rhs_dq.getInput();
+  if (rhs_input.getDefiningOp<SparseQConstOp>()) return false;
+  if (mlir::isa<BlockwiseQuantType>(
+          getElementTypeOrSelf(rhs_input.getType()))) {
+    if (bmm && !IsConstantQuantizedValue(rhs_input)) return false;
+    return true;
+  }
+  return IsSupportedSrqFloatOutAffineWeight(op, rhs_input);
 }
 
 ElementsAttr GetConstantElements(mlir::Value value) {
@@ -361,10 +470,12 @@ bool IsConstantBlockwiseDequantizedFilter(mlir::Operation* op,
 }
 
 bool CanFoldBlockwiseWeightOperand(mlir::Operation* op, unsigned operand_index,
-                                   mlir::Value operand) {
+                                   mlir::Value operand,
+                                   bool allow_float_output) {
   // The int8 SRQ kernels don't read the expressed type, so float16 and
   // bfloat16 graphs (e.g. float16 activations) fold like float32 ones.
-  return operand_index == 1 && IsInt8SrqBlockwiseWeightConsumer(op) &&
+  return operand_index == 1 &&
+         IsInt8SrqBlockwiseWeightConsumer(op, allow_float_output) &&
          IsConstantBlockwiseDequantizedFilter(op, operand,
                                               /*allow_16_bit_float=*/true);
 }

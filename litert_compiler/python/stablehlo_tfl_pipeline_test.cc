@@ -866,6 +866,50 @@ TEST_F(ConverterV2OptionsPipelineTest, EnableDebugWritesPassTimingToDebugDir) {
       llvm::sys::fs::exists(absl::StrCat(debug_dir, "/mlir_pass_timing.log")));
 }
 
+constexpr llvm::StringLiteral kSrqFloatOutFullyConnected = R"mlir(
+module {
+  func.func @main(%x: tensor<1x4xf32>) -> tensor<1x2xf32> {
+    %w = stablehlo.constant dense<0.5> : tensor<2x4xf32>
+    %b = stablehlo.constant dense<1.0> : tensor<2xf32>
+    %qx = stablehlo.custom_call @tfl.quantize(%x) {backend_config = "{scale = 0.1 : f32, zero_point = 0 : i64}"} : (tensor<1x4xf32>) -> tensor<1x4xf32>
+    %dqx = stablehlo.custom_call @tfl.dequantize(%qx) {backend_config = "{scale = 0.1 : f32, zero_point = 0 : i64}"} : (tensor<1x4xf32>) -> tensor<1x4xf32>
+    %qw = stablehlo.custom_call @tfl.quantize(%w) {backend_config = "{scale = 0.01 : f32, zero_point = 0 : i64}"} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    %dqw = stablehlo.custom_call @tfl.dequantize(%qw) {backend_config = "{scale = 0.01 : f32, zero_point = 0 : i64}"} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    %fc = stablehlo.custom_call @tfl.fully_connected(%dqx, %dqw, %b) {backend_config = "{fused_activation_function = \"NONE\", keep_num_dims = false, weights_format = \"DEFAULT\"}"} : (tensor<1x4xf32>, tensor<2x4xf32>, tensor<2xf32>) -> tensor<1x2xf32>
+    return %fc : tensor<1x2xf32>
+  }
+}
+)mlir";
+
+TEST_F(ConverterV2OptionsPipelineTest, Int8InputFloatOutputIsOffByDefault) {
+  llvm::SmallString<0> flatbuffer = Convert(
+      kSrqFloatOutFullyConnected, ::litert_compiler::ConverterV2Options());
+  ASSERT_FALSE(flatbuffer.empty());
+  const tflite::Model* model = tflite::GetModel(flatbuffer.data());
+  const tflite::Operator* fc =
+      FindOp(model, tflite::BuiltinOperator_FULLY_CONNECTED);
+  ASSERT_NE(fc, nullptr);
+  EXPECT_EQ(Input(model, fc, 0)->type(), tflite::TensorType_FLOAT32);
+  EXPECT_THAT(Ops(model), Contains(tflite::BuiltinOperator_DEQUANTIZE));
+}
+
+TEST_F(ConverterV2OptionsPipelineTest,
+       EnableInt8InputFloatOutputFusesFullyConnected) {
+  ::litert_compiler::ConverterV2Options options;
+  options.enable_int8_input_float_output = true;
+  llvm::SmallString<0> flatbuffer =
+      Convert(kSrqFloatOutFullyConnected, options);
+  ASSERT_FALSE(flatbuffer.empty());
+  const tflite::Model* model = tflite::GetModel(flatbuffer.data());
+  const tflite::Operator* fc =
+      FindOp(model, tflite::BuiltinOperator_FULLY_CONNECTED);
+  ASSERT_NE(fc, nullptr);
+  EXPECT_EQ(Input(model, fc, 0)->type(), tflite::TensorType_INT8);
+  EXPECT_EQ(Input(model, fc, 1)->type(), tflite::TensorType_INT8);
+  EXPECT_EQ(Input(model, fc, 2)->type(), tflite::TensorType_FLOAT32);
+  EXPECT_THAT(Ops(model), Not(Contains(tflite::BuiltinOperator_DEQUANTIZE)));
+}
+
 // CHLO ops that `jax.export` preserves as `stablehlo.composite "chlo.<op>"`
 // lower like the CHLO ops instead of being exported as composites. Reuses the
 // conversion helpers of `PreserveRegionPipelineTest`.
