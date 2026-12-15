@@ -51,9 +51,8 @@ LiteRtStatus LiteRtCreateEventFromSyncFenceFd(LiteRtEnvironment env,
 #endif
 }
 
-LiteRtStatus LiteRtCreateEventFromOpenClEvent(LiteRtEnvironment env,
-                                              LiteRtClEvent cl_event,
-                                              LiteRtEvent* event) {
+LITERT_NO_CFI_CHECK LiteRtStatus LiteRtCreateEventFromOpenClEvent(
+    LiteRtEnvironment env, LiteRtClEvent cl_event, LiteRtEvent* event) {
   if (!event) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -156,8 +155,8 @@ LiteRtStatus LiteRtCreateManagedEvent(LiteRtEnvironment env,
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus LiteRtSetCustomEvent(LiteRtEvent event,
-                                  LiteRtCustomEvent custom_event) {
+LITERT_NO_CFI_CHECK LiteRtStatus
+LiteRtSetCustomEvent(LiteRtEvent event, LiteRtCustomEvent custom_event) {
   if (!event) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -191,7 +190,8 @@ LiteRtStatus LiteRtGetCustomEvent(LiteRtEvent event,
   return kLiteRtStatusErrorUnsupported;
 }
 
-LiteRtStatus LiteRtGetEventCustomNativeEvent(LiteRtEvent event, void** native) {
+LITERT_NO_CFI_CHECK LiteRtStatus
+LiteRtGetEventCustomNativeEvent(LiteRtEvent event, void** native) {
   if (!event || !native) {
     return kLiteRtStatusErrorInvalidArgument;
   }
