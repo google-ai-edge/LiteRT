@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensor/examples/gemma4/helpers/quantized_embedding.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -27,6 +28,11 @@ limitations under the License.
 #include "tensor/datatypes.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/matchers.h"
+
+// The sparse mapping tests need `mmap` and a 64-bit address space.
+#if !defined(_WIN32) && SIZE_MAX > UINT32_MAX
+#include <sys/mman.h>
+#endif  // !defined(_WIN32) && SIZE_MAX > UINT32_MAX
 
 namespace litert::tensor::examples::gemma4 {
 namespace {
@@ -264,6 +270,95 @@ TEST(QuantizedEmbeddingTest, LookupPerLayerSingleToken) {
                   Pointwise(FloatNearMatcher(1e-5f), {5.0f, 6.0f}),
                   Pointwise(FloatNearMatcher(1e-5f), {7.0f, 8.0f}))));
 }
+
+#if !defined(_WIN32) && SIZE_MAX > UINT32_MAX
+// Reserves `bytes` of zero-initialized virtual memory. Only the pages that are
+// written to are backed by physical memory.
+class SparseMapping {
+ public:
+  explicit SparseMapping(size_t bytes) : bytes_(bytes) {
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    void* data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+    data_ = data == MAP_FAILED ? nullptr : data;
+  }
+  SparseMapping(const SparseMapping&) = delete;
+  SparseMapping& operator=(const SparseMapping&) = delete;
+  ~SparseMapping() {
+    if (data_ != nullptr) {
+      munmap(data_, bytes_);
+    }
+  }
+
+  void* data() { return data_; }
+  size_t bytes() const { return bytes_; }
+
+ private:
+  size_t bytes_ = 0;
+  void* data_ = nullptr;
+};
+
+TEST(QuantizedEmbeddingTest, Fp32LookupRowOffsetDoesNotOverflowInt32) {
+  // Shape of the E4B per-layer embedding table: 42 layers * 256 values per
+  // layer. From token 199729 on, `token_id * emb_dim` overflows an `int32_t`.
+  // Optimized builds usually compute that product in 64 bits anyway (the
+  // overflow is undefined behavior), so a 32-bit row offset only makes this
+  // test fail with -O0 or --config=ubsan, which reports the overflow.
+  constexpr int kVocabSize = 262144;
+  constexpr int kNumLayers = 42;
+  constexpr int kPerLayerDim = 256;
+  constexpr int kEmbDim = kNumLayers * kPerLayerDim;
+  constexpr size_t kNumValues = size_t{kVocabSize} * kEmbDim;
+  SparseMapping mapping(kNumValues * sizeof(float));
+  if (mapping.data() == nullptr) {
+    GTEST_SKIP() << "Can't reserve " << mapping.bytes() << " bytes.";
+  }
+  float* const values = static_cast<float*>(mapping.data());
+  // The last token that fits, the first token that overflows, '?' and the last
+  // token of the vocabulary.
+  const std::vector<int32_t> tokens = {199728, 199729, 236881, kVocabSize - 1};
+  for (const int32_t token : tokens) {
+    float* row = values + static_cast<size_t>(token) * kEmbDim;
+    row[0] = static_cast<float>(token);
+    row[kEmbDim - 1] = -static_cast<float>(token);
+  }
+  TensorHandle tensor(
+      {.name = "embed_tokens_per_layer",
+       .type = Type::kFP32,
+       .shape = {kVocabSize, kEmbDim},
+       .buffer = std::make_shared<SpanCpuBuffer>(
+           static_cast<const std::byte*>(mapping.data()), mapping.bytes())});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor, kEmbDim));
+
+  for (const int32_t token : tokens) {
+    SCOPED_TRACE(token);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(LockedBufferSpan<const float> row,
+                                    table->Lookup(token));
+    ASSERT_EQ(row.size(), kEmbDim);
+    EXPECT_EQ(row.data()[0], static_cast<float>(token));
+    EXPECT_EQ(row.data()[kEmbDim - 1], -static_cast<float>(token));
+
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        std::vector<LockedBufferSpan<const float>> layers,
+        table->LookupPerLayer(token, kNumLayers, kPerLayerDim));
+    ASSERT_EQ(layers.size(), kNumLayers);
+    ASSERT_EQ(layers.front().size(), kPerLayerDim);
+    ASSERT_EQ(layers.back().size(), kPerLayerDim);
+    EXPECT_EQ(layers.front().data()[0], static_cast<float>(token));
+    EXPECT_EQ(layers.back().data()[kPerLayerDim - 1],
+              -static_cast<float>(token));
+
+    std::vector<float> batch_row(kEmbDim);
+    ASSERT_THAT(table->Lookup({token}, absl::MakeSpan(batch_row)), IsOk());
+    EXPECT_EQ(batch_row.front(), static_cast<float>(token));
+    EXPECT_EQ(batch_row.back(), -static_cast<float>(token));
+  }
+}
+#endif  // !defined(_WIN32) && SIZE_MAX > UINT32_MAX
 
 TEST(QuantizedEmbeddingTest, Int4BlockwisePhysicalHalvedShapeAutoDeduce) {
   // Physical packed shape = {2, 2} (2 rows, 2 bytes per row = 4 4-bit elements

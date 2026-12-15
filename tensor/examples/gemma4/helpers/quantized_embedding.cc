@@ -147,7 +147,11 @@ class Fp32GemmaEmbeddingTable : public GemmaEmbeddingTable {
   absl::StatusOr<LockedBufferSpan<const float>> Lookup(
       int32_t token_id) const override {
     token_id = ClampTokenId(token_id);
-    return locked_span_.SubSpan(token_id * emb_dim_, emb_dim_);
+    // The offset doesn't fit in an `int` for large tables, e.g. from token
+    // 199729 in the E4B per-layer embedding table (10752 columns).
+    return locked_span_.SubSpan(
+        static_cast<size_t>(token_id) * static_cast<size_t>(emb_dim_),
+        emb_dim_);
   }
 
  protected:
