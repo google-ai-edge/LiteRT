@@ -3071,7 +3071,8 @@ absl::Status BuildSdpaTransposedGpuGraph(
     const SdpaTransposedAttributes& attr,
     ::ml_drift::GpuModelBuilder* model_builder,
     uint64_t max_decomposed_score_bytes,
-    uint64_t max_decomposed_score_chunk_bytes) {
+    uint64_t max_decomposed_score_chunk_bytes,
+    UnpackedInt4KvCacheMap* unpacked_int4_kv_cache) {
   if (input_ids.size() < 3) {
     return absl::InvalidArgumentError(
         "SDPA transposed expects at least 3 inputs (Q, K, V).");
@@ -3339,31 +3340,58 @@ absl::Status BuildSdpaTransposedGpuGraph(
     // now, the packed caches are expanded into transient INT8 caches (2x the
     // packed size, plus one pass over the active cache slots) so that the
     // existing `FullyConnectedInt8ExternalWeights` kernels read them unchanged.
-    auto unpacked_k = model_builder->AddTensor(
-        k_cache_shape.b, k_cache_shape.h, k_cache_shape.w, q_shape.c,
-        ::ml_drift::TensorStorageType::kBuffer, ::ml_drift::DataType::kUint8);
-    auto unpacked_v = model_builder->AddTensor(
-        v_cache_shape.b, v_cache_shape.h, q_shape.c, v_cache_shape.c,
-        ::ml_drift::TensorStorageType::kBuffer, ::ml_drift::DataType::kUint8);
-    // The unpacked slots match the slots read by the matmuls, which bound them
-    // by the same active tokens in `params`.
+    // Reuse an already-unpacked pair when multiple KV-shared layers read the
+    // exact same packed cache tensors and runtime slot bound.
     const bool bound_by_params =
         param_desc != nullptr &&
         attr.runtime_check.src_end_ch_index.has_value();
-    auto unpack_op = CreateUnpackInt4KvCacheToInt8(
-        k.tensor_desc, v.tensor_desc, unpacked_k.tensor_desc,
-        unpacked_v.tensor_desc, bound_by_params ? param_desc : nullptr,
-        attr.runtime_check.src_end_ch_index.value_or(0),
-        /*empty_end_tokens=*/k_cache_shape.w);
-    std::vector<::ml_drift::GpuModelBuilder::TensorHandle> unpack_srcs = {k, v};
-    if (bound_by_params) {
-      unpack_srcs.push_back(param_tensor);
+    const int param_index =
+        bound_by_params ? *attr.runtime_check.src_end_ch_index : 0;
+    const UnpackedInt4KvCacheKey cache_key{
+        .model_builder = model_builder,
+        .k_id = k.id,
+        .v_id = v.id,
+        .param_id = bound_by_params ? param_tensor.id : 0,
+        .bound_by_params = bound_by_params,
+        .param_index = param_index,
+    };
+    bool reused = false;
+    if (unpacked_int4_kv_cache != nullptr) {
+      if (auto it = unpacked_int4_kv_cache->find(cache_key);
+          it != unpacked_int4_kv_cache->end()) {
+        k_for_bmm = it->second.k;
+        v_for_bmm = it->second.v;
+        reused = true;
+      }
     }
-    model_builder->AddGpuOperation(unpack_srcs, {unpacked_k, unpacked_v},
-                                   std::move(unpack_op),
-                                   "unpack_int4_kv_cache");
-    k_for_bmm = unpacked_k;
-    v_for_bmm = unpacked_v;
+    if (!reused) {
+      auto unpacked_k = model_builder->AddTensor(
+          k_cache_shape.b, k_cache_shape.h, k_cache_shape.w, q_shape.c,
+          ::ml_drift::TensorStorageType::kBuffer, ::ml_drift::DataType::kUint8);
+      auto unpacked_v = model_builder->AddTensor(
+          v_cache_shape.b, v_cache_shape.h, q_shape.c, v_cache_shape.c,
+          ::ml_drift::TensorStorageType::kBuffer, ::ml_drift::DataType::kUint8);
+      // The unpacked slots match the slots read by the matmuls, which bound
+      // them by the same active tokens in `params`.
+      auto unpack_op = CreateUnpackInt4KvCacheToInt8(
+          k.tensor_desc, v.tensor_desc, unpacked_k.tensor_desc,
+          unpacked_v.tensor_desc, bound_by_params ? param_desc : nullptr,
+          param_index, /*empty_end_tokens=*/k_cache_shape.w);
+      std::vector<::ml_drift::GpuModelBuilder::TensorHandle> unpack_srcs = {k,
+                                                                            v};
+      if (bound_by_params) {
+        unpack_srcs.push_back(param_tensor);
+      }
+      model_builder->AddGpuOperation(unpack_srcs, {unpacked_k, unpacked_v},
+                                     std::move(unpack_op),
+                                     "unpack_int4_kv_cache");
+      if (unpacked_int4_kv_cache != nullptr) {
+        unpacked_int4_kv_cache->emplace(
+            cache_key, UnpackedInt4KvCachePair{unpacked_k, unpacked_v});
+      }
+      k_for_bmm = unpacked_k;
+      v_for_bmm = unpacked_v;
+    }
   }
 
   const auto k_shape = k_for_bmm.tensor_desc.GetBHWCShape();
@@ -3454,28 +3482,34 @@ absl::Status BuildSdpaTransposedGpuGraph(
 absl::Status CreateSdpaTransposedFromNode(
     const std::vector<::ml_drift::Value*>& inputs,
     const std::vector<::ml_drift::Value*>& outputs,
-    const ::ml_drift::Node& node, ::ml_drift::GpuModelBuilder* model_builder) {
+    const ::ml_drift::Node& node, ::ml_drift::GpuModelBuilder* model_builder,
+    UnpackedInt4KvCacheMap* unpacked_int4_kv_cache) {
   const SdpaTransposedAttributes& attr =
       std::any_cast<const SdpaTransposedAttributes&>(node.operation.attributes);
   std::vector<uint32_t> input_ids;
   input_ids.reserve(inputs.size());
   for (const auto* input : inputs) input_ids.push_back(input->id);
-  return BuildSdpaTransposedGpuGraph(input_ids, outputs[0]->id, attr,
-                                     model_builder);
+  return BuildSdpaTransposedGpuGraph(
+      input_ids, outputs[0]->id, attr, model_builder,
+      kMaxDecomposedSdpaScoreBytes, kMaxDecomposedSdpaScoreChunkBytes,
+      unpacked_int4_kv_cache);
 }
 
 absl::Status CreateSdpaTransposedFromIrOp(
     const std::vector<const ::ml_drift::ir::IrTensor*>& inputs,
     const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
     const ::ml_drift::ir::IrOp& node,
-    ::ml_drift::GpuModelBuilder* model_builder) {
+    ::ml_drift::GpuModelBuilder* model_builder,
+    UnpackedInt4KvCacheMap* unpacked_int4_kv_cache) {
   const SdpaTransposedAttributes& attr =
       std::any_cast<const SdpaTransposedAttributes&>(node.attr);
   std::vector<uint32_t> input_ids;
   input_ids.reserve(inputs.size());
   for (const auto* input : inputs) input_ids.push_back(input->id);
-  return BuildSdpaTransposedGpuGraph(input_ids, outputs[0]->id, attr,
-                                     model_builder);
+  return BuildSdpaTransposedGpuGraph(
+      input_ids, outputs[0]->id, attr, model_builder,
+      kMaxDecomposedSdpaScoreBytes, kMaxDecomposedSdpaScoreChunkBytes,
+      unpacked_int4_kv_cache);
 }
 
 }  // namespace litert::ml_drift

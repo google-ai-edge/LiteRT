@@ -17,8 +17,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
@@ -33,6 +35,35 @@ namespace litert::ml_drift {
 
 // `SupportsFusedSdpaKernels` and the other device and shape checks of the
 // fused kernels are declared in `sdpa_transposed_support.h`.
+
+// Memoization key and entry for deduplicating `unpack_int4_kv_cache` ops across
+// `odml.sdpa_transposed` layers that share the exact same packed INT4 KV cache
+// tensors and active-slot runtime bound within a single GpuModelBuilder graph.
+struct UnpackedInt4KvCacheKey {
+  const ::ml_drift::GpuModelBuilder* model_builder = nullptr;
+  uint32_t k_id = 0;
+  uint32_t v_id = 0;
+  uint32_t param_id = 0;
+  bool bound_by_params = false;
+  int param_index = 0;
+
+  friend bool operator==(const UnpackedInt4KvCacheKey&,
+                         const UnpackedInt4KvCacheKey&) = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const UnpackedInt4KvCacheKey& key) {
+    return H::combine(std::move(h), key.model_builder, key.k_id, key.v_id,
+                      key.param_id, key.bound_by_params, key.param_index);
+  }
+};
+
+struct UnpackedInt4KvCachePair {
+  ::ml_drift::GpuModelBuilder::TensorHandle k;
+  ::ml_drift::GpuModelBuilder::TensorHandle v;
+};
+
+using UnpackedInt4KvCacheMap =
+    absl::flat_hash_map<UnpackedInt4KvCacheKey, UnpackedInt4KvCachePair>;
 
 // Builds `odml.sdpa_transposed` as a fused Flash-Attention kernel when one
 // applies, otherwise as the decomposed BatchedMatMul + Softmax graph.
@@ -52,18 +83,21 @@ absl::Status BuildSdpaTransposedGpuGraph(
     ::ml_drift::GpuModelBuilder* model_builder,
     uint64_t max_decomposed_score_bytes = kMaxDecomposedSdpaScoreBytes,
     uint64_t max_decomposed_score_chunk_bytes =
-        kMaxDecomposedSdpaScoreChunkBytes);
+        kMaxDecomposedSdpaScoreChunkBytes,
+    UnpackedInt4KvCacheMap* unpacked_int4_kv_cache = nullptr);
 
 absl::Status CreateSdpaTransposedFromNode(
     const std::vector<::ml_drift::Value*>& inputs,
     const std::vector<::ml_drift::Value*>& outputs,
-    const ::ml_drift::Node& node, ::ml_drift::GpuModelBuilder* model_builder);
+    const ::ml_drift::Node& node, ::ml_drift::GpuModelBuilder* model_builder,
+    UnpackedInt4KvCacheMap* unpacked_int4_kv_cache = nullptr);
 
 absl::Status CreateSdpaTransposedFromIrOp(
     const std::vector<const ::ml_drift::ir::IrTensor*>& inputs,
     const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
     const ::ml_drift::ir::IrOp& node,
-    ::ml_drift::GpuModelBuilder* model_builder);
+    ::ml_drift::GpuModelBuilder* model_builder,
+    UnpackedInt4KvCacheMap* unpacked_int4_kv_cache = nullptr);
 
 // Creates an operation that unpacks the packed INT4 K and V caches written by
 // `odml.cache_update` (`src_k` [1, H, S, D / 2] and `src_v` [1, H, D / 2, S]

@@ -25,6 +25,7 @@
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
 #include "ml_drift_delegate/delegate/composite/fuse_short_conv_step.h"
 #include "ml_drift_delegate/delegate/composite/fuse_split_sdpa_cache_update.h"
+#include "ml_drift_delegate/delegate/composite/simplify_quantize_and_layout.h"
 #include "ml_drift_delegate/delegate/delegate_options.h"
 
 namespace litert::ml_drift {
@@ -53,6 +54,7 @@ absl::Status ApplyCustomTransformations(
   if (options.enable_short_conv_step_fusion) {
     ABSL_RETURN_IF_ERROR(FuseShortConvStep(graph));
   }
+  ABSL_RETURN_IF_ERROR(SimplifyQuantizeAndLayout(graph));
   ABSL_RETURN_IF_ERROR(FuseSdpaTransposedReshape(graph));
   if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
     ABSL_RETURN_IF_ERROR(
@@ -71,6 +73,7 @@ absl::Status ApplyCustomTransformations(
   if (options.enable_short_conv_step_fusion) {
     ABSL_RETURN_IF_ERROR(ir::FuseShortConvStep(ir_model));
   }
+  ABSL_RETURN_IF_ERROR(ir::SimplifyQuantizeAndLayout(ir_model));
   ABSL_RETURN_IF_ERROR(ir::FuseSdpaTransposedReshape(ir_model));
   if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
     ABSL_RETURN_IF_ERROR(ir::FuseSplitSdpaCacheUpdate(
