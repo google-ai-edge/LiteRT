@@ -3,14 +3,18 @@
 By default the pinned Dawn release is downloaded and only its headers are used: the Dawn library is
 loaded at run time. Use `--config=dawn_from_source` to also build it with CMake (needs cmake, git,
 python3, a C++20 compiler and network access), to be deployed next to the accelerator library. The
-path of the built library is printed. Works on Linux and Windows, optionally with:
+paths of the files to deploy are printed. Works on Linux and Windows, optionally with:
 
   --repo_env=LITERT_DAWN_SRC_DIR=<path>   Build a local Dawn checkout instead of the pinned release
                                           (its dependencies are fetched into it if missing).
   --repo_env=LITERT_DAWN_CMAKE_ARGS=...   Extra Dawn CMake options, space separated,
                                           e.g. "-DDAWN_USE_X11=ON -DDAWN_ENABLE_OPENGLES=ON".
+                                          They override the defaults below.
 
 Without `--config=dawn_from_source`, LITERT_DAWN_SRC_DIR only uses the local checkout's headers.
+
+On Windows, DAWN_USE_BUILT_DXC is on by default and DAWN_USE_AGILITY_SDK is opt-in; see
+docs/instructions/GPU_BUILD_INSTRUCTIONS.md for what they enable and which files to deploy.
 """
 
 _DAWN_VERSION = "20260720.160313"
@@ -51,6 +55,26 @@ _WINDOWS_DEPENDENCIES = {
     "directx-headers/src": "CMakeLists.txt",
 }
 
+_AGILITY_SDK = {"agility-sdk": "src/build/native/include"}
+
+def _is_on(cmake_args, option):
+    """Whether the CMake option is true; the last -D<option>[:<type>]=<value> argument wins, like in CMake."""
+    values = [
+        a.split("=", 1)[1]
+        for a in cmake_args
+        if "=" in a and a.split("=", 1)[0].split(":", 1)[0] == "-D" + option
+    ]
+    return bool(values) and values[-1].upper() in ["ON", "1", "TRUE", "YES", "Y"]
+
+def _default_cmake_args(rctx):
+    """Dawn options that are on by default. LITERT_DAWN_CMAKE_ARGS comes after them."""
+    if not rctx.os.name.startswith("windows"):
+        return []
+
+    # Dawn's D3D12 backend only exposes shader-f16, subgroups and subgroup-size-control with the DXC it
+    # builds.
+    return ["-DDAWN_USE_BUILT_DXC=ON"]
+
 # Files of a local Dawn checkout that dawn.BUILD replaces.
 _REPLACED_FILES = ["BUILD.bazel", "WORKSPACE.bazel", "MODULE.bazel", "MODULE.bazel.lock", ".git"]
 
@@ -67,10 +91,20 @@ def _find_python(rctx):
             return candidate
     fail("Could not find a working `python3` or `python` executable in PATH to fetch Dawn dependencies.")
 
-def _fetch_dependencies(rctx, src):
+def _fetch_dependencies(rctx, src, cmake_args):
     dependencies = dict(_DEPENDENCIES)
+    fetch_args = []
     if rctx.os.name.startswith("windows"):
         dependencies.update(_WINDOWS_DEPENDENCIES)
+        if _is_on(cmake_args, "DAWN_USE_BUILT_DXC"):
+            dependencies["directx-shader-compiler/src"] = "CMakeLists.txt"
+        if _is_on(cmake_args, "DAWN_USE_AGILITY_SDK"):
+            if "--fetch-agility-sdk" not in rctx.read("%s/tools/fetch_dawn_dependencies.py" % src):
+                fail(("DAWN_USE_AGILITY_SDK (needed for subgroup matrix on D3D12) isn't supported by this " +
+                      "Dawn version, e.g. the pinned one. Use a Dawn checkout from December 2026 or later with " +
+                      "--repo_env=%s=<path to dawn>.") % _ENV_SRC_DIR)
+            dependencies.update(_AGILITY_SDK)
+            fetch_args.append("--fetch-agility-sdk")
 
     python = None
     for _ in range(3):
@@ -82,7 +116,7 @@ def _fetch_dependencies(rctx, src):
         for d in missing:
             # Dawn's script ignores git failures and then skips the empty clone left behind.
             rctx.delete("%s/third_party/%s/.git" % (src, d))
-        rctx.execute([str(python), "tools/fetch_dawn_dependencies.py"], working_directory = str(src), timeout = 3600)
+        rctx.execute([str(python), "tools/fetch_dawn_dependencies.py"] + fetch_args, working_directory = str(src), timeout = 3600)
     fail("Could not fetch Dawn's dependencies (needs git and network access). Still missing: " + ", ".join(missing))
 
 def _link_local_dawn(rctx, src):
@@ -102,11 +136,12 @@ def _link_local_dawn(rctx, src):
                 rctx.symlink(entry, path)
 
 def _build_dawn(rctx, src):
-    """Builds the monolithic shared Dawn library with CMake, returns its path in the repository."""
+    """Builds the monolithic shared Dawn library with CMake, returns the paths of the files to deploy."""
     cmake = rctx.which("cmake")
     if not cmake:
         fail("%s needs `cmake` in PATH." % _ENV_BUILD)
-    _fetch_dependencies(rctx, src)
+    cmake_args = _default_cmake_args(rctx) + [a for a in (rctx.getenv(_ENV_CMAKE_ARGS) or "").split(" ") if a]
+    _fetch_dependencies(rctx, src, cmake_args)
 
     build_dir = rctx.path("_litert_dawn_build")
     configure = [
@@ -128,11 +163,19 @@ def _build_dawn(rctx, src):
     ]
     if rctx.which("ninja") and not rctx.os.name.startswith("windows"):  # Needs the MSVC environment.
         configure.append("-GNinja")
-    configure += [a for a in (rctx.getenv(_ENV_CMAKE_ARGS) or "").split(" ") if a]
+    configure += cmake_args
+
+    # DXC is not part of webgpu_dawn: build its compiler and, in Dawn versions that have it, the copy
+    # of dxil.dll from the Windows SDK.
+    targets = []
+    if rctx.os.name.startswith("windows") and _is_on(cmake_args, "DAWN_USE_BUILT_DXC"):
+        targets.append("dxcompiler")
+        if "copy_dxil_dll" in rctx.read("%s/third_party/CMakeLists.txt" % src):
+            targets.append("copy_dxil_dll")
 
     for step, cmd in [
         ("configure", configure),
-        ("build", [str(cmake), "--build", str(build_dir), "--target", "webgpu_dawn", "--config", "Release"]),
+        ("build", [str(cmake), "--build", str(build_dir), "--target", "webgpu_dawn"] + targets + ["--config", "Release"]),
     ]:
         rctx.report_progress("Dawn: CMake " + step)
         result = rctx.execute(cmd, timeout = 7200)
@@ -144,9 +187,11 @@ def _build_dawn(rctx, src):
 
     # Visual Studio generators put the library in a Release/ subdirectory.
     for directory in ["Release", "src/dawn/native", "src/dawn/native/Release", "."]:
-        lib = "_litert_dawn_build/%s/%s" % (directory, name)
-        if rctx.path(lib).exists:
-            return lib
+        lib = rctx.path("_litert_dawn_build/%s/%s" % (directory, name))
+        if lib.exists:
+            # Files that Dawn loads from its own directory at run time, when they were built.
+            extra = [lib.dirname.get_child(f) for f in ["dxcompiler.dll", "dxil.dll", "D3D12"]]
+            return [lib] + [f for f in extra if f.exists]
     fail("Dawn was built but %s was not found in _litert_dawn_build/." % name)
 
 def _dawn_repo_impl(rctx):
@@ -172,7 +217,8 @@ def _dawn_repo_impl(rctx):
 
     if rctx.getenv(_ENV_BUILD, "0") not in ["", "0"]:
         # buildifier: disable=print
-        print("Dawn built from source: %s" % rctx.path(_build_dawn(rctx, src)))
+        print("Dawn built from source, deploy next to the accelerator library:\n  " +
+              "\n  ".join([str(f) for f in _build_dawn(rctx, src)]))
     rctx.symlink(rctx.attr.build_file, "BUILD.bazel")
 
 _dawn_repo = repository_rule(
