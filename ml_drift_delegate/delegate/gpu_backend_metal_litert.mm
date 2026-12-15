@@ -220,10 +220,20 @@ absl::StatusOr<GpuEventHandle> GpuInferenceContextMetalLitert::GetPostDispatchEv
   // buffer. Unlike PostConvert(), this runs in external-tensors mode too, where the output
   // conversion is skipped, and it is the only place that knows whether this invocation is
   // asynchronous, so synchronous invocations never create an event.
+  if (persistent_shared_event_ == nil || persistent_gpu_event_ == nil) {
+    id<MTLDevice> dev = metal_backend()->metal_device()->device();
+    persistent_shared_event_ = [dev newSharedEvent];
+    persistent_gpu_event_ = [dev newEvent];
+    next_event_base_value_ = 0;
+    if (persistent_shared_event_ == nil || persistent_gpu_event_ == nil) {
+      return absl::InternalError("Failed to create Metal dispatch event.");
+    }
+  }
   if (post_dispatch_event_ != nullptr) {
     post_dispatch_event_->Release(post_dispatch_event_);
   }
-  post_dispatch_event_ = new CustomEventMetal(metal_backend()->metal_device()->device());
+  post_dispatch_event_ = new CustomEventMetal(
+      persistent_shared_event_, persistent_gpu_event_, next_event_base_value_++);
   post_dispatch_event_->EncodeSignal(metal_backend()->command_buffer());
   [metal_backend()->command_buffer() commit];
   metal_backend()->set_command_buffer(nullptr);
@@ -262,6 +272,13 @@ absl::Status GpuInferenceContextMetalLitert::WaitForEventsCompleted(
 absl::Status GpuInferenceContextMetalLitert::PostConvert(bool input) {
   [metal_backend()->compute_command_encoder() endEncoding];
   metal_backend()->set_compute_command_encoder(nullptr);
+  // Kick off input BHWC->Tensor conversion on the GPU immediately instead of
+  // holding the command buffer uncommitted until Dispatch().
+  if (input && metal_backend()->wait_type() == kGpuDelegateWaitTypeActive &&
+      metal_backend()->command_buffer() != nullptr) {
+    [metal_backend()->command_buffer() commit];
+    metal_backend()->set_command_buffer(nullptr);
+  }
   return absl::OkStatus();
 }
 

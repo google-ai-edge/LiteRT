@@ -131,6 +131,21 @@ class DelegateKernelLiteRt : public DelegateKernel {
     return runtime_context_;
   }
 
+  // Returns true only when `toml_payload` is non-null and differs from the last
+  // GPU TOML payload parsed on this delegate kernel, avoiding per-step TOML
+  // re-parsing when identical run options are passed across invocations.
+  bool ShouldParseGpuOptionsToml(const char* toml_payload) {
+    if (toml_payload == nullptr) {
+      return false;
+    }
+    if (has_last_gpu_options_toml_ && last_gpu_options_toml_ == toml_payload) {
+      return false;
+    }
+    last_gpu_options_toml_ = toml_payload;
+    has_last_gpu_options_toml_ = true;
+    return true;
+  }
+
  protected:
   // A virtual function to update the create info with external tensors.
   // In addition to this, it conducts the following tasks:
@@ -271,6 +286,8 @@ class DelegateKernelLiteRt : public DelegateKernel {
   // AHardwareBuffer. Updated by BindExternalTensorBuffers() and used by
   // HandleOutputEvents().
   bool has_ahwb_tensor_buffers_ = false;
+  bool has_last_gpu_options_toml_ = false;
+  std::string last_gpu_options_toml_;
 };
 
 }  // namespace litert::ml_drift

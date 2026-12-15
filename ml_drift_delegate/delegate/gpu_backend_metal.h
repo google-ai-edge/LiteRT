@@ -119,6 +119,9 @@ class GpuBackendMetal : public GpuBackend {
   absl::StatusOr<std::unique_ptr<GpuTensorWrapper>> CreateTensorWrapper(
       const ::ml_drift::TensorDescriptor& desc,
       GpuMemoryHandle gpu_memory) override;
+  std::optional<bool> IsSameGpuMemory(
+      GpuMemoryHandle gpu_memory,
+      const GpuTensorWrapper& wrapper) const override;
   absl::Status ReadSpatialTensorToDescriptor(
       ::ml_drift::GpuSpatialTensor& tensor,
       ::ml_drift::TensorDescriptor& desc) override;

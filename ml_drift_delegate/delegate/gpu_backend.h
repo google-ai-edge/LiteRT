@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
@@ -230,6 +231,15 @@ class GpuBackend {
   // [OPTIONAL] Only for LiteRT delegates.
   virtual absl::StatusOr<std::unique_ptr<GpuTensorWrapper>> CreateTensorWrapper(
       const ::ml_drift::TensorDescriptor& desc, GpuMemoryHandle gpu_memory) = 0;
+
+  // Checks whether `gpu_memory` still refers to the exact same underlying
+  // device buffer/texture and offset wrapped by `wrapper` (which holds a live
+  // strong reference to the underlying GPU resource, ruling out ABA reuse).
+  // Returns `std::nullopt` if the backend does not implement identity checking.
+  virtual std::optional<bool> IsSameGpuMemory(
+      GpuMemoryHandle gpu_memory, const GpuTensorWrapper& wrapper) const {
+    return std::nullopt;
+  }
 
   virtual absl::Status ReadSpatialTensorToDescriptor(
       ::ml_drift::GpuSpatialTensor& tensor,

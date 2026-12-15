@@ -95,6 +95,12 @@ class GpuInferenceContextMetalLitert : public GpuInferenceContextMetal {
  private:
   // Cache the last post dispatch event for correct ref counting.
   CustomEventMetal* post_dispatch_event_ = nullptr;
+  // Persistent kernel event objects reused across asynchronous dispatches with
+  // a monotonically increasing 64-bit signal counter to avoid per-step IOKit
+  // newSharedEvent / newEvent kernel object allocation and teardown.
+  id<MTLSharedEvent> persistent_shared_event_ = nil;
+  id<MTLEvent> persistent_gpu_event_ = nil;
+  uint64_t next_event_base_value_ = 0;
 };
 
 }  // namespace litert::ml_drift

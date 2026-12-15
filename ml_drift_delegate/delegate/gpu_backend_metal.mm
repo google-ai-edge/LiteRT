@@ -441,6 +441,21 @@ absl::StatusOr<std::unique_ptr<GpuTensorWrapper>> GpuBackendMetal::CreateTensorW
   return std::move(metal_tensor);
 }
 
+std::optional<bool> GpuBackendMetal::IsSameGpuMemory(
+    GpuMemoryHandle gpu_memory, const GpuTensorWrapper& wrapper) const {
+  @autoreleasepool {
+    const auto* src =
+        reinterpret_cast<const ::ml_drift::metal::MetalSpatialTensor*>(
+            gpu_memory);
+    const auto& dst =
+        static_cast<const GpuTensorWrapperMetal&>(wrapper).metal_tensor();
+    return src != nullptr &&
+           src->GetBufferHandle() == dst.GetBufferHandle() &&
+           src->GetTextureHandle() == dst.GetTextureHandle() &&
+           src->GetBufferOffset() == dst.GetBufferOffset();
+  }
+}
+
 absl::Status GpuBackendMetal::ReadSpatialTensorToDescriptor(::ml_drift::GpuSpatialTensor& tensor,
                                                             ::ml_drift::TensorDescriptor& desc) {
   @autoreleasepool {
@@ -655,6 +670,7 @@ absl::Status GpuInferenceContextMetal::Dispatch() {
     // Commit the previous command buffer if any.
     if (backend_->command_buffer() != nullptr) {
       [backend_->command_buffer() commit];
+      backend_->set_command_buffer(nullptr);
     }
 
     // This drains all temporary Metal objects created during the graph encoding immediately.

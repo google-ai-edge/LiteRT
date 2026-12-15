@@ -1401,4 +1401,41 @@
     XCTAssertEqual(LiteRtDestroyMetalMemory(memoryInfo), kLiteRtStatusOk);
   }
 }
+
+- (void)testCustomEventMetalSharedPersistentEventMonotonicCounters {
+  XCTAssertNotNil(_device);
+  XCTAssertNotNil(_commandQueue);
+
+  id<MTLSharedEvent> sharedEvent = [_device newSharedEvent];
+  id<MTLEvent> gpuEvent = [_device newEvent];
+  XCTAssertNotNil(sharedEvent);
+  XCTAssertNotNil(gpuEvent);
+
+  uint64_t nextBaseValue = 0;
+  auto* event1 =
+      new litert::ml_drift::CustomEventMetal(sharedEvent, gpuEvent, nextBaseValue++);
+  id<MTLCommandBuffer> cb1 = [_commandQueue commandBuffer];
+  event1->EncodeSignal(cb1);
+  XCTAssertEqual(event1->IsSignaled(event1), 0);
+
+  auto* event2 =
+      new litert::ml_drift::CustomEventMetal(sharedEvent, gpuEvent, nextBaseValue++);
+  id<MTLCommandBuffer> cb2 = [_commandQueue commandBuffer];
+  event2->EncodeWait(cb2);
+  event2->EncodeSignal(cb2);
+  XCTAssertEqual(event2->IsSignaled(event2), 0);
+
+  [cb1 commit];
+  [cb1 waitUntilCompleted];
+  XCTAssertEqual(event1->IsSignaled(event1), 1);
+  XCTAssertEqual(event2->IsSignaled(event2), 0);
+
+  [cb2 commit];
+  event2->Wait(event2, /*timeout_in_ms=*/1000);
+  XCTAssertEqual(event1->IsSignaled(event1), 1);
+  XCTAssertEqual(event2->IsSignaled(event2), 1);
+
+  event1->Release(event1);
+  event2->Release(event2);
+}
 @end
