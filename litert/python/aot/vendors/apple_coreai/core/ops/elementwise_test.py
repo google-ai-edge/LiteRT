@@ -849,6 +849,45 @@ class ElementwiseTest(op_test_harness.OpTestCase, parameterized.TestCase):
     self.assert_outputs_close(outputs, {"y": _softmax(0.5 * x)})
 
   @parameterized.named_parameters(
+      *((label, et, dt) for label, et, dt in _FLOATS)
+  )
+  def test_softmax_guarded_lowering_emits_maximum_barrier(
+      self, element_type, dtype
+  ):
+    x = _rng().uniform(-5.0, 5.0, (2, 7)).astype(dtype)
+    compiled = self.compile_model(
+        _unary_model("SOFTMAX", (2, 7), input_type=element_type),
+        _REGISTRY,
+    )
+    self.assertIn("coreai.softmax", compiled.module_text)
+    self.assertIn(
+        "coreai.decomposable.broadcasting_maximum", compiled.module_text
+    )
+    outputs = op_test_harness.run_graph(compiled, [x])
+    self.assertEqual(outputs["y"].dtype, np.dtype(dtype))
+    self.assert_outputs_close(outputs, {"y": _softmax(x.astype(np.float64))})
+
+  @parameterized.named_parameters(
+      *((label, et, dt) for label, et, dt in _FLOATS)
+  )
+  def test_softmax_primitive_lowering_omits_maximum_barrier(
+      self, element_type, dtype
+  ):
+    x = _rng().uniform(-5.0, 5.0, (2, 7)).astype(dtype)
+    compiled = self.compile_model(
+        _unary_model("SOFTMAX", (2, 7), input_type=element_type),
+        _REGISTRY,
+        options=CompilerOptions(lowerings={"SOFTMAX": "primitive"}),
+    )
+    self.assertIn("coreai.softmax", compiled.module_text)
+    self.assertNotIn(
+        "coreai.decomposable.broadcasting_maximum", compiled.module_text
+    )
+    outputs = op_test_harness.run_graph(compiled, [x])
+    self.assertEqual(outputs["y"].dtype, np.dtype(dtype))
+    self.assert_outputs_close(outputs, {"y": _softmax(x.astype(np.float64))})
+
+  @parameterized.named_parameters(
       ("softmax", "SOFTMAX", _softmax),
       ("l2_normalization", "L2_NORMALIZATION", _l2_normalize),
   )

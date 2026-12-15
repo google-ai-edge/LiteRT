@@ -137,6 +137,7 @@ class ComputeUnit(enum.Enum):
 
 LOWERING_CHOICES: Mapping[str, tuple[str, ...]] = types.MappingProxyType({
     "HARD_SWISH": ("composite", "primitive"),
+    "SOFTMAX": ("guarded", "primitive"),
     "AVERAGE_POOL_2D": ("primitive", "composite"),
     "DEPTH_TO_SPACE": ("primitive", "composite"),
     "FULLY_CONNECTED": ("matmul", "conv"),

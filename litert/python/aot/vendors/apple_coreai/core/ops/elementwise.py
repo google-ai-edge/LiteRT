@@ -369,13 +369,32 @@ def _last_axis(ctx: LoweringContext, op: ir.Op, value: Value) -> int:
 
 
 def translate_softmax(ctx: LoweringContext, op: ir.Op) -> Value:
-  """SOFTMAX over the last axis, scaled by `SoftmaxOptions.beta`."""
+  """SOFTMAX over the last axis, scaled by `SoftmaxOptions.beta`.
+
+  By default (`SOFTMAX=guarded`), clamps the output with `maximum(y, 0.0)`
+  (a mathematical identity on softmax probabilities) to prevent Apple
+  `MPSGraph` from fusing `batch_matmul -> softmax -> batch_matmul` attention
+  blocks into its internal SDPA op, which fails ANE import (`Failed to import
+  MPS module`) and leaks `MPSTemporaryNDArray` / `IOAccelerator` buffers on
+  GPU on macOS 27.2.1 / Xcode 27.2. Use `SOFTMAX=primitive` to emit a bare
+  `softmax`.
+
+  Args:
+    ctx: The lowering context.
+    op: The `SOFTMAX` operator.
+
+  Returns:
+    The lowered `SOFTMAX` result.
+  """
   value = _float_input(ctx, op)
   beta = float(getattr(common.options_of(op), "beta", 1.0))
   axis = _last_axis(ctx, op, value)
   if beta != 1.0:
     value = ca.broadcasting_mul(value, common.scalar_like(value, beta))
-  return ca.softmax(value, np.array(axis, dtype=np.int32))
+  result = ca.softmax(value, np.array(axis, dtype=np.int32))
+  if ctx.options.lowering("SOFTMAX") == "guarded":
+    result = ca.broadcasting_maximum(result, common.scalar_like(result, 0.0))
+  return result
 
 
 def translate_l2_normalization(ctx: LoweringContext, op: ir.Op) -> Value:
