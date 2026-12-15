@@ -1373,6 +1373,22 @@ cc_test(
     ],
 )
 
+# The "diffusion" partition policy: what the plugin decides differently for
+# the graphs of an image generation model. Free of TensorRT.
+cc_library(
+    name = "diffusion_lowering",
+    hdrs = ["diffusion_lowering.h"],
+)
+
+cc_test(
+    name = "diffusion_lowering_test",
+    srcs = ["diffusion_lowering_test.cc"],
+    deps = [
+        ":diffusion_lowering",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The model of the partition call in progress, through which a predicate over
 # a composite reads its decomposition.
 cc_library(
@@ -1730,6 +1746,7 @@ cc_library(
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
+        ":diffusion_lowering",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
         ":gated_delta_row_states",
@@ -1802,6 +1819,37 @@ cc_library(
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+# Builds plans for single-op graphs of the shapes of a FLUX.2 export under the
+# diffusion partition policy. Build only: it needs the TensorRT-RTX library
+# (run the binary with the library on LD_LIBRARY_PATH) and no GPU.
+cc_test(
+    name = "flux_lowering_build_test",
+    srcs = ["flux_lowering_build_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
     ],
 )
 
@@ -2022,6 +2070,7 @@ litert_dynamic_lib(
         ":argmax_head",
         ":aux_stream_policy",
         ":decomposition_source",
+        ":diffusion_lowering",
         ":qsa_position_preamble",
         ":state_readers",
         ":tensorrt_graph_builder",

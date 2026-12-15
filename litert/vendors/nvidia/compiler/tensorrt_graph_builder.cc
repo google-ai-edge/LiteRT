@@ -59,6 +59,7 @@
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
@@ -734,6 +735,8 @@ Expected<bool> HasSymmetricTensorRtQuantization(const Tensor& tensor,
                                                 bool allow_per_channel);
 bool IsBlockwiseInt4Weights(const Tensor& tensor);
 bool BlockwiseFcPathEnabled();
+std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
+    const Op& op, std::vector<float>* block_scales = nullptr);
 
 bool IsSupportedFusedActivation(uint32_t activation) {
   using Opt = litert::ActivationFunctionType;
@@ -875,6 +878,76 @@ Expected<bool> IsElementwiseSupported(const Op& op) {
     return false;
   }
   return HasSupportedFusedActivation(op);
+}
+
+// What diffusion_lowering.h asks of a float operand.
+Expected<DiffusionOperand> DescribeDiffusionOperand(const Tensor& tensor) {
+  DiffusionOperand operand;
+  LITERT_ASSIGN_OR_RETURN(operand.static_float, IsStaticFloatTensor(tensor));
+  operand.element_type = static_cast<int>(tensor.ElementType());
+  operand.constant = tensor.HasWeights();
+  return operand;
+}
+
+// SQUARED_DIFFERENCE, under the diffusion partition policy only
+// (AcceptsSquaredDifference): the variance of the decomposed layer norms of a
+// diffusion transformer.
+Expected<bool> IsSquaredDifferenceSupported(const Op& op) {
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto lhs, DescribeDiffusionOperand(op.Inputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(auto rhs, DescribeDiffusionOperand(op.Inputs()[1]));
+  LITERT_ASSIGN_OR_RETURN(auto out, DescribeDiffusionOperand(op.Outputs()[0]));
+  return AcceptsSquaredDifference(DiffusionPolicyRequested(), lhs, rhs, out);
+}
+
+// How a RESIZE_NEAREST_NEIGHBOR lowers to a TensorRT resize layer, or nullopt
+// when it is not taken: under the diffusion partition policy only
+// (PlanNearestResize), the upsampling of an image decoder.
+Expected<std::optional<NearestResizePlan>> NearestResizePlanOf(const Op& op) {
+  const auto none = std::optional<NearestResizePlan>();
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return none;
+  }
+  const Tensor input = op.Inputs()[0];
+  const Tensor size = op.Inputs()[1];
+  const Tensor output = op.Outputs()[0];
+  NearestResizeFacts facts;
+  LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticFloatTensor(input));
+  LITERT_ASSIGN_OR_RETURN(bool output_static, IsStaticFloatTensor(output));
+  if (!input_static || !output_static) {
+    return none;
+  }
+  facts.static_float = SameElementType(input, output);
+  LITERT_ASSIGN_OR_RETURN(auto input_type, input.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto output_type, output.RankedTensorType());
+  for (auto dim : input_type.Layout().Dimensions()) {
+    facts.input_dims.push_back(dim);
+  }
+  for (auto dim : output_type.Layout().Dimensions()) {
+    facts.output_dims.push_back(dim);
+  }
+  if (size.HasWeights() && size.ElementType() == litert::ElementType::Int32) {
+    LITERT_ASSIGN_OR_RETURN(auto values, ReadInt32Constant(size));
+    if (values.size() == 2) {
+      facts.constant_size = true;
+      facts.size_height = values[0];
+      facts.size_width = values[1];
+    }
+  }
+  if (op.ctx()->get_resize_nearest_neighbor_align_corners_option(
+          op.Get(), &facts.align_corners) != kLiteRtStatusOk ||
+      op.ctx()->get_resize_nearest_neighbor_half_pixel_center_option(
+          op.Get(), &facts.half_pixel_centers) != kLiteRtStatusOk) {
+    return none;
+  }
+  return PlanNearestResize(DiffusionPolicyRequested(), facts);
+}
+
+Expected<bool> IsResizeNearestNeighborSupported(const Op& op) {
+  LITERT_ASSIGN_OR_RETURN(auto plan, NearestResizePlanOf(op));
+  return plan.has_value();
 }
 
 Expected<bool> IsComparisonSupported(const Op& op) {
@@ -4128,8 +4201,13 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
       weights_quantized = false;
     }
   }
-  bool weights_blockwise = false;
-  if (!weights_float && !weights_quantized &&
+  // Under the diffusion partition policy blockwise INT4 weights of any block
+  // size lower to TensorRT's block-scaled dequantize and matrix multiply
+  // (LowerNativeBlockwiseFullyConnected), which needs neither 16-bit
+  // activations nor a CUDA kernel for the activation rows.
+  const bool native_blockwise = NativeBlockwiseFullyConnected(op).has_value();
+  bool weights_blockwise = native_blockwise;
+  if (!native_blockwise && !weights_float && !weights_quantized &&
       IsBlockwiseInt4Weights(op.Inputs()[1])) {
     if (!BlockwiseFcPathEnabled()) {
       LogFullyConnectedReject(op, "blockwise weights need the CUDA GEMV path");
@@ -4705,6 +4783,82 @@ bool BlockwiseFcPathEnabled() {
   return Fp16ActivationsEnabled() &&
          PredequantizeFcWeightsMode() == PredequantMode::kCudaGemv &&
          GetCudaGemmMode() != CudaGemmMode::kOff;
+}
+
+// The blockwise INT4 weights of the float FULLY_CONNECTED `op` as TensorRT
+// takes them in a block-scaled dequantize, or nullopt when the op does not
+// lower that way: under the diffusion partition policy only
+// (MatchNativeBlockwiseInt4), with packed weights and scales of the sizes
+// their shapes imply and scales that are finite and positive. `block_scales`
+// receives the scales as FP32 values, row by row.
+std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
+    const Op& op, std::vector<float>* block_scales) {
+  if (!DiffusionPolicyRequested() || op.Inputs().size() < 2 ||
+      op.Outputs().size() != 1 || !IsFloatLike(op.Inputs()[0].ElementType()) ||
+      !IsFloatLike(op.Outputs()[0].ElementType())) {
+    return std::nullopt;
+  }
+  const Tensor weights = op.Inputs()[1];
+  BlockwiseInt4Facts facts;
+  facts.int4_constant = weights.ElementType() == litert::ElementType::Int4 &&
+                        weights.HasWeights();
+  facts.blockwise = weights.QTypeId() == kLiteRtQuantizationBlockWise;
+  if (!facts.int4_constant || !facts.blockwise) {
+    return std::nullopt;
+  }
+  const auto q = weights.BlockWiseQuantization();
+  if (q.scales == nullptr) {
+    return std::nullopt;
+  }
+  facts.has_zero_points = q.zero_points != nullptr;
+  facts.block_size = q.block_size;
+  const auto weights_type = weights.RankedTensorType();
+  const Tensor scales(weights.Context(), q.scales);
+  const auto scales_type = scales.RankedTensorType();
+  if (!weights_type || !scales_type) {
+    return std::nullopt;
+  }
+  for (auto dim : weights_type->Layout().Dimensions()) {
+    facts.dims.push_back(dim);
+  }
+  for (auto dim : scales_type->Layout().Dimensions()) {
+    facts.scales_dims.push_back(dim);
+  }
+  const bool scales_fp16 = scales.ElementType() == litert::ElementType::Float16;
+  facts.scales_constant_float =
+      scales.HasWeights() &&
+      (scales_fp16 || scales.ElementType() == litert::ElementType::Float32);
+  const auto match = MatchNativeBlockwiseInt4(/*diffusion_policy=*/true, facts);
+  if (!match.has_value()) {
+    return std::nullopt;
+  }
+  const size_t weight_count =
+      static_cast<size_t>(match->rows) * static_cast<size_t>(match->columns);
+  if (weights.Weights().Bytes().size() != (weight_count + 1) / 2) {
+    return std::nullopt;
+  }
+  const size_t scale_count = weight_count / static_cast<size_t>(match->block);
+  const auto scale_bytes = scales.Weights().Bytes();
+  if (scale_bytes.size() != scale_count * (scales_fp16 ? 2 : 4)) {
+    return std::nullopt;
+  }
+  std::vector<float> values(scale_count);
+  if (scales_fp16) {
+    for (size_t i = 0; i < scale_count; ++i) {
+      uint16_t bits;
+      std::memcpy(&bits, scale_bytes.data() + 2 * i, sizeof(bits));
+      values[i] = HalfBitsToFloat(bits);
+    }
+  } else {
+    std::memcpy(values.data(), scale_bytes.data(), scale_bytes.size());
+  }
+  if (!BlockScalesAreUsable(values)) {
+    return std::nullopt;
+  }
+  if (block_scales != nullptr) {
+    *block_scales = std::move(values);
+  }
+  return match;
 }
 
 Expected<bool> IsQuantizeSupported(const Op& op) {
@@ -9203,6 +9357,68 @@ class TensorRtGraphBuilder {
           AddQuantizeTensor(out, op.Outputs()[0], nvinfer1::DataType::kINT8));
     }
     return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // SQUARED_DIFFERENCE(a, b) = (a - b) * (a - b), the operands broadcast as
+  // for the other elementwise ops.
+  Expected<void> LowerSquaredDifference(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
+    LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(lhs, rhs));
+    auto* difference = network_->addElementWise(
+        *lhs, *rhs, nvinfer1::ElementWiseOperation::kSUB);
+    if (difference == nullptr || difference->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT difference of a squared "
+                   "difference");
+    }
+    auto* square = network_->addElementWise(
+        *difference->getOutput(0), *difference->getOutput(0),
+        nvinfer1::ElementWiseOperation::kPROD);
+    if (square == nullptr || square->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT square of a squared difference");
+    }
+    return SetOutputTensor(op.Outputs()[0], square->getOutput(0));
+  }
+
+  // RESIZE_NEAREST_NEIGHBOR as one resize layer on the NHWC tensor: H and W
+  // take the result's sizes, N and C keep theirs (NearestResizePlanOf).
+  Expected<void> LowerResizeNearestNeighbor(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto plan, NearestResizePlanOf(op));
+    if (!plan.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported TensorRT nearest-neighbor resize");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+    auto* layer = network_->addResize(*input);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT resize layer");
+    }
+    layer->setResizeMode(nvinfer1::InterpolationMode::kNEAREST);
+    switch (plan->coordinates) {
+      case ResizeCoordinates::kAsymmetric:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kASYMMETRIC);
+        break;
+      case ResizeCoordinates::kHalfPixel:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kHALF_PIXEL);
+        break;
+      case ResizeCoordinates::kAlignCorners:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kALIGN_CORNERS);
+        break;
+    }
+    layer->setNearestRounding(plan->rounding == ResizeRounding::kFloor
+                                  ? nvinfer1::ResizeRoundMode::kFLOOR
+                                  : nvinfer1::ResizeRoundMode::kHALF_UP);
+    layer->setOutputDimensions(output_dims);
+    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
   Expected<void> LowerComparison(const Op& op) {
@@ -14363,7 +14579,133 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
+  // The element type of the products of the diffusion policy
+  // (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE, diffusion_lowering.h).
+  static nvinfer1::DataType DiffusionGemmDataType() {
+    const char* value = std::getenv(kDiffusionGemmTypeEnv);
+    const DiffusionGemmTypeChoice choice = ParseDiffusionGemmType(value);
+    if (!choice.recognized) {
+      static const bool warned = [value] {
+        LITERT_LOG(LITERT_WARNING,
+                   "Ignoring %s=%s: expected fp16 or bf16; using the default",
+                   kDiffusionGemmTypeEnv, value);
+        return true;
+      }();
+      (void)warned;
+    }
+    DiffusionActivations activations = DiffusionActivations::kFloat32;
+    if (Fp16ActivationsEnabled()) {
+      activations = ModeFloatType() == nvinfer1::DataType::kBF16
+                        ? DiffusionActivations::kBf16
+                        : DiffusionActivations::kFp16;
+    }
+    return ResolveDiffusionGemmType(choice, activations) ==
+                   DiffusionGemmType::kBf16
+               ? nvinfer1::DataType::kBF16
+               : nvinfer1::DataType::kHALF;
+  }
+
+  // FULLY_CONNECTED over blockwise INT4 weights with TensorRT layers only
+  // (NativeBlockwiseFullyConnected): the INT4 constant [rows, columns], a
+  // dequantize with the model's scales [rows, columns / block] along the
+  // columns, and the product of the activation, flattened to [M, columns],
+  // with the transpose of the result. Activation, dequantized weights and
+  // bias are of the product type (DiffusionGemmDataType); the result is cast
+  // to the type of the engine's activations.
+  Expected<void> LowerNativeBlockwiseFullyConnected(
+      const Op& op, const NativeBlockwiseInt4& match,
+      const std::vector<float>& block_scales) {
+    const nvinfer1::DataType product_type = DiffusionGemmDataType();
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(op.Inputs()[1]));
+    if (weights->getType() != nvinfer1::DataType::kINT4) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Blockwise INT4 weights are not an INT4 TensorRT constant");
+    }
+    nvinfer1::Dims scale_dims{};
+    scale_dims.nbDims = 2;
+    scale_dims.d[0] = match.rows;
+    scale_dims.d[1] = match.columns / match.block;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scale,
+        AddFloatConstant(absl::MakeConstSpan(block_scales), scale_dims,
+                         "diffusion_block_scale_tensor_" +
+                             std::to_string(op.Inputs()[1].TensorIndex()),
+                         product_type));
+    auto* dequantize = network_->addDequantize(*weights, *scale, product_type);
+    if (dequantize == nullptr || dequantize->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT block-scaled dequantize layer");
+    }
+    dequantize->setAxis(1);
+    LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, product_type));
+    // The activation is flattened rather than the weights expanded: a reshape
+    // between the dequantize and the product keeps TensorRT from fusing the
+    // two (LowerFullyConnected).
+    const auto input_dims = input->getDimensions();
+    if (input_dims.nbDims < 1 ||
+        input_dims.d[input_dims.nbDims - 1] != match.columns) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Blockwise INT4 weights do not match the activation");
+    }
+    const bool flatten_input = input_dims.nbDims != 2;
+    nvinfer1::ITensor* matmul_input = input;
+    if (flatten_input) {
+      nvinfer1::Dims flat{};
+      flat.nbDims = 2;
+      flat.d[0] = 1;
+      for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+        flat.d[0] *= input_dims.d[i];
+      }
+      flat.d[1] = match.columns;
+      LITERT_ASSIGN_OR_RETURN(matmul_input, ReshapeTensor(input, flat));
+    }
+    auto* product = network_->addMatrixMultiply(
+        *matmul_input, nvinfer1::MatrixOperation::kNONE,
+        *dequantize->getOutput(0), nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (product == nullptr || product->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT blockwise fully connected product");
+    }
+    nvinfer1::ITensor* out = product->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    if (flatten_input) {
+      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
+    }
+    if (op.Inputs().size() == 3) {
+      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, product_type));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
+      auto* sum = network_->addElementWise(
+          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT fully connected bias layer");
+      }
+      out = sum->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
   Expected<void> LowerFullyConnected(const Op& op) {
+    {
+      // First, ahead of every CUDA plugin branch below.
+      std::vector<float> block_scales;
+      if (const auto native = NativeBlockwiseFullyConnected(op, &block_scales);
+          native.has_value()) {
+        return LowerNativeBlockwiseFullyConnected(op, *native, block_scales);
+      }
+    }
     if (auto fused = fused_gemv_outputs_.find(op.Get());
         fused != fused_gemv_outputs_.end()) {
       return FinishFullyConnected(op, fused->second, ModeFloatType());
@@ -23994,6 +24336,8 @@ class TensorRtGraphBuilder {
       case kLiteRtOpCodeTflMaximum:
       case kLiteRtOpCodeTflMinimum:
         return LowerElementwise(op);
+      case kLiteRtOpCodeTflSquaredDifference:
+        return LowerSquaredDifference(op);
       case kLiteRtOpCodeTflLess:
       case kLiteRtOpCodeTflGreater:
       case kLiteRtOpCodeTflGreaterEqual:
@@ -24076,6 +24420,8 @@ class TensorRtGraphBuilder {
         return LowerFloorMod(op);
       case kLiteRtOpCodeTflConv2d:
         return LowerConv2d(op);
+      case kLiteRtOpCodeTflResizeNearestNeighbor:
+        return LowerResizeNearestNeighbor(op);
       case kLiteRtOpCodeShloComposite:
         return LowerComposite(op);
       case kLiteRtOpCodeTflCustom:
@@ -24296,6 +24642,11 @@ class TensorRtGraphBuilder {
 }  // namespace
 
 bool TensorRtSharedWeightsEnabled() {
+  // Never under the diffusion partition policy, whose plans carry their own
+  // weights (diffusion_lowering.h).
+  if (!SharedWeightPlansAllowed(std::getenv(kPartitionPolicyEnv))) {
+    return false;
+  }
   // On by default when a weight store can hold the plans' packed weights: an
   // AOT cache directory, the model file the store maps (compiler_plugin.cc,
   // CreateWeightStore) and the store not turned off. Without the store, shared
@@ -24323,6 +24674,9 @@ bool IsTensorRtOpSupported(const Op& op) {
     case kLiteRtOpCodeTflMaximum:
     case kLiteRtOpCodeTflMinimum:
       result = IsElementwiseSupported(op);
+      break;
+    case kLiteRtOpCodeTflSquaredDifference:
+      result = IsSquaredDifferenceSupported(op);
       break;
     case kLiteRtOpCodeTflLess:
     case kLiteRtOpCodeTflGreater:
@@ -24445,6 +24799,9 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflConv2d:
       result = IsConv2dSupported(op);
+      break;
+    case kLiteRtOpCodeTflResizeNearestNeighbor:
+      result = IsResizeNearestNeighborSupported(op);
       break;
     case kLiteRtOpCodeShloComposite:
       result = IsCompositeSupported(op);

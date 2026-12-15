@@ -60,6 +60,7 @@
 #include "litert/vendors/nvidia/compiler/argmax_head.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
+#include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
@@ -104,6 +105,7 @@ enum class PartitionPolicy {
   kQwen35,
   kCompute,
   kAll,
+  kDiffusion,
 };
 
 std::string PartitionName(int index) {
@@ -282,7 +284,10 @@ bool LogUnsupportedOps() {
 // default the ops of the transformer exports the plugin is validated on
 // (IsValidatedLlmTensorRtOp); "safe" keeps a few elementwise ops in at most 8
 // islands, for a graph none of those exports resembles, and "gemma4" and
-// "qwen3_5" name the lists the default merges. An unknown value is "safe".
+// "qwen3_5" name the lists the default merges. "all" takes every op the
+// builder supports. "diffusion" takes them too, and is the policy of the
+// graphs of an image generation model: what else it decides is in
+// diffusion_lowering.h. An unknown value is "safe".
 PartitionPolicy GetPartitionPolicy() {
   const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY");
   if (value == nullptr || value[0] == '\0') {
@@ -294,6 +299,9 @@ PartitionPolicy GetPartitionPolicy() {
   }
   if (policy == "all") {
     return PartitionPolicy::kAll;
+  }
+  if (litert::nvidia::IsDiffusionPartitionPolicy(value)) {
+    return PartitionPolicy::kDiffusion;
   }
   if (policy == "gemma4") {
     return PartitionPolicy::kGemma4;
@@ -313,6 +321,8 @@ const char* PartitionPolicyName(PartitionPolicy policy) {
       return "default";
     case PartitionPolicy::kAll:
       return "all";
+    case PartitionPolicy::kDiffusion:
+      return litert::nvidia::kDiffusionPartitionPolicy;
     case PartitionPolicy::kCompute:
       return "compute";
     case PartitionPolicy::kGemma4:
@@ -585,6 +595,7 @@ bool IsPolicyAllowedOp(const litert::compiler::Op& op, PartitionPolicy policy) {
   }
   switch (policy) {
     case PartitionPolicy::kAll:
+    case PartitionPolicy::kDiffusion:
       return true;
     case PartitionPolicy::kCompute:
       return IsComputeHeavyOp(op);
@@ -826,6 +837,9 @@ std::string BuildCompilerSdkVersion() {
       // =0: materialize large low-rank fan-out BATCH_MATMULs upfront instead
       // of computing single-slice consumers lazily.
       "LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
+      // fp16 or bf16: the type of the products over blockwise INT4 weights
+      // under the diffusion partition policy (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1395,12 +1409,11 @@ Expected<void> AppendPartitionStructure(std::string& key,
   return {};
 }
 
+// The model file the direct AOT lookup is keyed on and the weight store maps
+// (LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH, else G4MODEL); none under the
+// diffusion partition policy (diffusion_lowering.h).
 std::string TensorRtAotModelPath() {
-  const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH");
-  if (value == nullptr || value[0] == '\0') {
-    value = std::getenv("G4MODEL");
-  }
-  return value == nullptr ? std::string() : std::string(value);
+  return litert::nvidia::AotSourceModelPath();
 }
 
 Expected<std::optional<litert::nvidia::TensorRtArtifactFingerprint>>
@@ -2354,7 +2367,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
         ++cap_rejected_counts[op.Code()];
       }
     } else if (!supported &&
-               (policy == PartitionPolicy::kAll || policy_allowed)) {
+               (policy == PartitionPolicy::kAll ||
+                policy == PartitionPolicy::kDiffusion || policy_allowed)) {
       ++unsupported_counts[op.Code()];
       if (LogUnsupportedOps()) {
         const std::string op_summary = OpSummary(op);
@@ -2674,6 +2688,13 @@ LiteRtStatus LiteRtCompilerPluginCompile(
       LITERT_LOG(LITERT_INFO, "NVIDIA TensorRT-RTX AOT cache miss: index=%s",
                  aot_manifest_path.c_str());
       memory_profiler.Log("aot_cache_miss", soc_model);
+    } else if (litert::nvidia::DiffusionPolicyRequested()) {
+      LITERT_LOG(
+          LITERT_INFO,
+          "NVIDIA TensorRT-RTX AOT direct lookup is disabled under the "
+          "diffusion partition policy (it does not tell apart graphs that "
+          "differ only in their weights); the locator remains compatible "
+          "with LiteRT's compilation cache");
     } else {
       LITERT_LOG(
           LITERT_INFO,

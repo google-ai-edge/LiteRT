@@ -1,0 +1,423 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
+#define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <vector>
+
+// The "diffusion" partition policy
+// (LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion): what the compiler
+// plugin decides differently for the graphs of an image generation model (the
+// text encoder shards, the transformer chunks and the image decoder of a
+// FLUX.2 export), which the policies validated on language models leave
+// partly on the CPU. Every decision here is a function of the policy, so that
+// no other policy changes what it selects or how it lowers.
+//
+// No TensorRT types: the plugin and the graph builder map these decisions to
+// layers, and the tests of this header need neither TensorRT nor a GPU.
+
+namespace litert::nvidia {
+
+inline constexpr char kPartitionPolicyEnv[] =
+    "LITERT_NVIDIA_TENSORRT_PARTITION_POLICY";
+inline constexpr char kDiffusionPartitionPolicy[] = "diffusion";
+inline constexpr char kAotModelPathEnv[] =
+    "LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH";
+// The older name of the same model file.
+inline constexpr char kAotModelPathFallbackEnv[] = "G4MODEL";
+
+// Whether `policy`, a value of kPartitionPolicyEnv (null when unset), is the
+// diffusion policy.
+inline bool IsDiffusionPartitionPolicy(const char* policy) {
+  return policy != nullptr &&
+         std::strcmp(policy, kDiffusionPartitionPolicy) == 0;
+}
+
+// Whether the process asks for the diffusion policy.
+inline bool DiffusionPolicyRequested() {
+  return IsDiffusionPartitionPolicy(std::getenv(kPartitionPolicyEnv));
+}
+
+// The model file that the plugin's direct AOT lookup is keyed on and that the
+// weight store maps: `aot_model_path` (kAotModelPathEnv), else `fallback`
+// (kAotModelPathFallbackEnv), each null or empty when unset. Empty turns both
+// off.
+//
+// Always empty under the diffusion policy. The direct lookup identifies a
+// compilation by the model file and the structure of its partitions, not by
+// the weights of the graph: the chunks of one model file that differ only in
+// their weights (the four single-block chunks of a FLUX.2 transformer, the
+// three text encoder shards) would all be answered with the engines of the
+// first one compiled. Without the file, plans carry their own weights.
+inline std::string AotSourceModelPath(const char* policy,
+                                      const char* aot_model_path,
+                                      const char* fallback) {
+  if (IsDiffusionPartitionPolicy(policy)) {
+    return std::string();
+  }
+  const char* value = aot_model_path;
+  if (value == nullptr || value[0] == '\0') {
+    value = fallback;
+  }
+  return value == nullptr ? std::string() : std::string(value);
+}
+
+// AotSourceModelPath of the process environment.
+inline std::string AotSourceModelPath() {
+  return AotSourceModelPath(std::getenv(kPartitionPolicyEnv),
+                            std::getenv(kAotModelPathEnv),
+                            std::getenv(kAotModelPathFallbackEnv));
+}
+
+// Whether plans may be built without their weights (weight-stripped plans that
+// are refitted at load, or plans that read a weight store): not under the
+// diffusion policy, whose plans are self-contained whatever
+// LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS says.
+inline bool SharedWeightPlansAllowed(const char* policy) {
+  return !IsDiffusionPartitionPolicy(policy);
+}
+
+// What the support predicates need to know of a float operand, in terms the
+// tests can write down: the graph builder fills it from a tensor.
+struct DiffusionOperand {
+  // A ranked tensor of static shape and a float element type.
+  bool static_float = false;
+  // The LiteRT element type, as an integer: operands of one type compare
+  // equal.
+  int element_type = 0;
+  // Its value is a constant of the model.
+  bool constant = false;
+};
+
+// Whether SQUARED_DIFFERENCE(a, b) -> out is taken: under the diffusion
+// policy only, for static float operands and result of one element type, at
+// least one operand computed at run time (a product of two constants is the
+// converter's to fold). It lowers to (a - b) * (a - b) with the broadcast of
+// the other elementwise ops.
+inline bool AcceptsSquaredDifference(bool diffusion_policy,
+                                     const DiffusionOperand& a,
+                                     const DiffusionOperand& b,
+                                     const DiffusionOperand& out) {
+  return diffusion_policy && a.static_float && b.static_float &&
+         out.static_float && a.element_type == b.element_type &&
+         a.element_type == out.element_type && !(a.constant && b.constant);
+}
+
+// RESIZE_NEAREST_NEIGHBOR as a TensorRT resize layer: how an output index maps
+// to an input coordinate, and how that coordinate rounds to an input index.
+// The names are TensorRT's (ResizeCoordinateTransformation, ResizeRoundMode).
+enum class ResizeCoordinates {
+  // in = out * in_size / out_size.
+  kAsymmetric,
+  // in = (out + 0.5) * in_size / out_size - 0.5.
+  kHalfPixel,
+  // in = out * (in_size - 1) / (out_size - 1), 0 for an output of size 1.
+  kAlignCorners,
+};
+enum class ResizeRounding {
+  kFloor,
+  // The nearest integer, a tie going up.
+  kHalfUp,
+};
+struct NearestResizePlan {
+  ResizeCoordinates coordinates = ResizeCoordinates::kAsymmetric;
+  ResizeRounding rounding = ResizeRounding::kFloor;
+
+  friend bool operator==(const NearestResizePlan& a,
+                         const NearestResizePlan& b) {
+    return a.coordinates == b.coordinates && a.rounding == b.rounding;
+  }
+};
+
+// What PlanNearestResize needs to know of a RESIZE_NEAREST_NEIGHBOR op.
+struct NearestResizeFacts {
+  // The input and the result are static float tensors of one element type.
+  bool static_float = false;
+  // Their shapes, [N, H, W, C].
+  std::vector<int64_t> input_dims;
+  std::vector<int64_t> output_dims;
+  // The size operand is a constant of two elements, the new H and W.
+  bool constant_size = false;
+  int64_t size_height = 0;
+  int64_t size_width = 0;
+  // The op's options.
+  bool align_corners = false;
+  bool half_pixel_centers = false;
+};
+
+// How RESIZE_NEAREST_NEIGHBOR lowers to one TensorRT resize layer on the NHWC
+// tensor, or nullopt when the op is not taken. Taken under the diffusion
+// policy only, for rank-4 static float tensors, a constant size that is the
+// result's H and W, N and C unchanged.
+//
+// The TFLite kernel reads input index
+//   min(in_size - 1, rounding((out + offset) * scale)), not below 0,
+// with offset 0.5 for half_pixel_centers, else 0; scale
+// (in_size - 1) / (out_size - 1) for align_corners and an output larger than
+// 1, else in_size / out_size; and rounding to nearest for align_corners, else
+// floor. In TensorRT's terms:
+//   neither option:      asymmetric coordinates, floor;
+//   half_pixel_centers:  half-pixel coordinates, half up
+//                        (floor(v) == half_up(v - 0.5));
+//   align_corners:       align-corners coordinates, half up.
+// Both options together are not taken: round((out + 0.5) * scale) is none of
+// TensorRT's transformations.
+inline std::optional<NearestResizePlan> PlanNearestResize(
+    bool diffusion_policy, const NearestResizeFacts& facts) {
+  if (!diffusion_policy || !facts.static_float || !facts.constant_size ||
+      facts.input_dims.size() != 4 || facts.output_dims.size() != 4) {
+    return std::nullopt;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (facts.input_dims[i] <= 0 || facts.output_dims[i] <= 0) {
+      return std::nullopt;
+    }
+  }
+  if (facts.input_dims[0] != facts.output_dims[0] ||
+      facts.input_dims[3] != facts.output_dims[3] ||
+      facts.size_height != facts.output_dims[1] ||
+      facts.size_width != facts.output_dims[2]) {
+    return std::nullopt;
+  }
+  if (facts.align_corners && facts.half_pixel_centers) {
+    return std::nullopt;
+  }
+  if (facts.align_corners) {
+    return NearestResizePlan{ResizeCoordinates::kAlignCorners,
+                             ResizeRounding::kHalfUp};
+  }
+  if (facts.half_pixel_centers) {
+    return NearestResizePlan{ResizeCoordinates::kHalfPixel,
+                             ResizeRounding::kHalfUp};
+  }
+  return NearestResizePlan{ResizeCoordinates::kAsymmetric,
+                           ResizeRounding::kFloor};
+}
+
+// The input index a resize layer of `plan` reads for output index `out`, in
+// exact arithmetic: twice the input coordinate is the rational
+// numerator / denominator, which is rounded and clamped to the input. For the
+// tests of the mapping above.
+inline int64_t NearestResizeSourceIndex(const NearestResizePlan& plan,
+                                        int64_t out, int64_t in_size,
+                                        int64_t out_size) {
+  // 2 * coordinate = numerator / denominator, denominator > 0.
+  int64_t numerator = 0;
+  int64_t denominator = 1;
+  switch (plan.coordinates) {
+    case ResizeCoordinates::kAsymmetric:
+      numerator = 2 * out * in_size;
+      denominator = out_size;
+      break;
+    case ResizeCoordinates::kHalfPixel:
+      numerator = (2 * out + 1) * in_size - out_size;
+      denominator = out_size;
+      break;
+    case ResizeCoordinates::kAlignCorners:
+      if (out_size > 1) {
+        numerator = 2 * out * (in_size - 1);
+        denominator = out_size - 1;
+      }
+      break;
+  }
+  // floor(numerator / (2 * denominator)), or with half added first.
+  if (plan.rounding == ResizeRounding::kHalfUp) {
+    numerator += denominator;
+  }
+  const int64_t divisor = 2 * denominator;
+  int64_t index = numerator / divisor;
+  if (numerator % divisor != 0 && numerator < 0) {
+    --index;
+  }
+  if (index < 0) {
+    return 0;
+  }
+  return index > in_size - 1 ? in_size - 1 : index;
+}
+
+// FULLY_CONNECTED over blockwise INT4 weights as TensorRT layers: the INT4
+// constant [rows, columns], a dequantize with one scale for each block of
+// `block` input dims of each row, and a matrix multiply. For blocks of any
+// size, where the CUDA kernels of the language model path take blocks of 32
+// only and need a GPU to build.
+
+// The element type the product is computed in
+// (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE): "fp16" or "bf16". The
+// activation is cast to it, the weights dequantize into it, a bias is added in
+// it, and the result is cast back to the type of the activations. FP16 is the
+// more precise (11 significant bits against 8) and overflows above 65504;
+// BF16 has the range of FP32. Read under the diffusion policy only.
+inline constexpr char kDiffusionGemmTypeEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE";
+
+enum class DiffusionGemmType { kFp16, kBf16 };
+
+struct DiffusionGemmTypeChoice {
+  DiffusionGemmType type = DiffusionGemmType::kFp16;
+  // The variable names a type.
+  bool is_set = false;
+  // False for a value that is neither unset nor a type: the caller warns and
+  // uses the default.
+  bool recognized = true;
+};
+
+// The choice `value` makes, the value of kDiffusionGemmTypeEnv (null or empty
+// when unset).
+inline DiffusionGemmTypeChoice ParseDiffusionGemmType(const char* value) {
+  DiffusionGemmTypeChoice choice;
+  if (value == nullptr || value[0] == '\0') {
+    return choice;
+  }
+  if (std::strcmp(value, "fp16") == 0) {
+    choice.is_set = true;
+  } else if (std::strcmp(value, "bf16") == 0) {
+    choice.type = DiffusionGemmType::kBf16;
+    choice.is_set = true;
+  } else {
+    choice.recognized = false;
+  }
+  return choice;
+}
+
+// The type of the activations of an engine, as far as the product type
+// depends on it.
+enum class DiffusionActivations { kFloat32, kFp16, kBf16 };
+
+// The product type: the one the variable names; without it, the type of
+// 16-bit activations, so that the product needs no cast, and FP16 for FP32
+// activations.
+inline DiffusionGemmType ResolveDiffusionGemmType(
+    const DiffusionGemmTypeChoice& choice, DiffusionActivations activations) {
+  if (choice.is_set) {
+    return choice.type;
+  }
+  return activations == DiffusionActivations::kBf16 ? DiffusionGemmType::kBf16
+                                                    : DiffusionGemmType::kFp16;
+}
+
+// What MatchNativeBlockwiseInt4 needs to know of the weights of a
+// FULLY_CONNECTED op.
+struct BlockwiseInt4Facts {
+  // An INT4 constant.
+  bool int4_constant = false;
+  // With blockwise quantization, and whether that has zero points.
+  bool blockwise = false;
+  bool has_zero_points = false;
+  // The block size the model states, 0 when it states none.
+  int64_t block_size = 0;
+  // The shape of the weights.
+  std::vector<int64_t> dims;
+  // The scales are a constant FLOAT16 or FLOAT32 tensor of this shape.
+  bool scales_constant_float = false;
+  std::vector<int64_t> scales_dims;
+};
+
+struct NativeBlockwiseInt4 {
+  int64_t rows = 0;     // Output channels.
+  int64_t columns = 0;  // Input dims.
+  int64_t block = 0;    // Input dims that share a scale, within a row.
+
+  friend bool operator==(const NativeBlockwiseInt4& a,
+                         const NativeBlockwiseInt4& b) {
+    return a.rows == b.rows && a.columns == b.columns && a.block == b.block;
+  }
+};
+
+// The weights as [rows, columns] with one scale per `block` input dims of a
+// row, or nullopt when they are not taken. Taken under the diffusion policy
+// only: constant INT4 weights of rank 2 with blockwise quantization and no
+// zero points, constant float scales of shape [rows, columns / block]. The
+// block is the one the model states, else the one the shape of the scales
+// implies; it divides the columns and is smaller than them (TensorRT's
+// requirement for block scales). The values of the scales are the caller's to
+// check (BlockScalesAreUsable).
+inline std::optional<NativeBlockwiseInt4> MatchNativeBlockwiseInt4(
+    bool diffusion_policy, const BlockwiseInt4Facts& facts) {
+  if (!diffusion_policy || !facts.int4_constant || !facts.blockwise ||
+      facts.has_zero_points || !facts.scales_constant_float ||
+      facts.dims.size() != 2 || facts.scales_dims.size() != 2) {
+    return std::nullopt;
+  }
+  NativeBlockwiseInt4 match;
+  match.rows = facts.dims[0];
+  match.columns = facts.dims[1];
+  const int64_t scales_per_row = facts.scales_dims[1];
+  if (match.rows <= 0 || match.columns <= 0 || scales_per_row <= 0 ||
+      facts.scales_dims[0] != match.rows || facts.block_size < 0) {
+    return std::nullopt;
+  }
+  if (facts.block_size > 0) {
+    match.block = facts.block_size;
+  } else if (match.columns % scales_per_row == 0) {
+    match.block = match.columns / scales_per_row;
+  } else {
+    return std::nullopt;
+  }
+  if (match.columns % match.block != 0 || match.block >= match.columns ||
+      match.columns / match.block != scales_per_row) {
+    return std::nullopt;
+  }
+  return match;
+}
+
+// The value of the FLOAT16 with bits `bits`.
+inline float HalfBitsToFloat(uint16_t bits) {
+  const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
+  uint32_t exponent = (bits >> 10) & 0x1Fu;
+  uint32_t mantissa = bits & 0x3FFu;
+  uint32_t result;
+  if (exponent == 0x1Fu) {
+    // Infinity or NaN.
+    result = sign | 0x7F800000u | (mantissa << 13);
+  } else if (exponent != 0) {
+    result = sign | ((exponent + 112) << 23) | (mantissa << 13);
+  } else if (mantissa == 0) {
+    result = sign;
+  } else {
+    // Subnormal: shift the leading one up to the hidden bit.
+    exponent = 113;
+    while ((mantissa & 0x400u) == 0) {
+      mantissa <<= 1;
+      --exponent;
+    }
+    result = sign | (exponent << 23) | ((mantissa & 0x3FFu) << 13);
+  }
+  float value;
+  std::memcpy(&value, &result, sizeof(value));
+  return value;
+}
+
+// Whether `scales` can scale a dequantize: every one finite and above zero.
+inline bool BlockScalesAreUsable(const std::vector<float>& scales) {
+  if (scales.empty()) {
+    return false;
+  }
+  for (const float scale : scales) {
+    if (!(scale > 0.0f) || !std::isfinite(scale)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace litert::nvidia
+
+#endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
