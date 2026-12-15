@@ -443,6 +443,30 @@ TEST(LrtGoogleTensorOptionsTest, PerformanceMode) {
   LrtDestroyGoogleTensorOptions(options);
 }
 
+TEST(LrtGoogleTensorOptionsTest, InvalidPerformanceModeFromToml) {
+  for (const char* invalid_toml : {
+           "performance_mode = -1\n",
+           "performance_mode = 6\n",
+           "performance_mode = 8\n",
+           // (1LL << 32) + 5: must not truncate to kBurst (5).
+           "performance_mode = 4294967301\n",
+       }) {
+    LrtGoogleTensorOptions parsed = nullptr;
+    EXPECT_EQ(LrtCreateGoogleTensorOptionsFromToml(invalid_toml, &parsed),
+              kLiteRtStatusErrorInvalidArgument)
+        << "TOML: " << invalid_toml;
+    EXPECT_EQ(parsed, nullptr);
+  }
+
+  LrtGoogleTensorOptions parsed = nullptr;
+  LITERT_ASSERT_OK(
+      LrtCreateGoogleTensorOptionsFromToml("performance_mode = 0\n", &parsed));
+  LiteRtGoogleTensorOptionsPerformanceMode mode;
+  LITERT_ASSERT_OK(LrtGoogleTensorOptionsGetPerformanceMode(parsed, &mode));
+  EXPECT_EQ(mode, kLiteRtGoogleTensorOptionsPerformanceModeExtremePowerSaver);
+  LrtDestroyGoogleTensorOptions(parsed);
+}
+
 TEST(LrtGoogleTensorOptionsTest, Coherency) {
   LrtGoogleTensorOptions options;
   LITERT_ASSERT_OK(LrtCreateGoogleTensorOptions(&options));

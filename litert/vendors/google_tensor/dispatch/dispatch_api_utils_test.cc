@@ -22,9 +22,14 @@
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/optional_ref.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_runtime_context.h"
+#include "litert/c/litert_common.h"
 #include "litert/cc/internal/litert_dispatch_delegate_vendor_options.h"
+#include "litert/cc/internal/litert_handle.h"
 #include "litert/cc/litert_environment.h"
+#include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_opaque_options.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/options/litert_google_tensor_options.h"
@@ -33,6 +38,7 @@
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_test_fixtures.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_graph.h"
+#include "litert/vendors/google_tensor/dispatch/litert_dispatch_invocation_context.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 
 namespace litert::google_tensor {
@@ -249,6 +255,158 @@ TEST_F(DispatchApiUtilsFixtureTest, AnnotateCoherencyEdgesSuccess) {
 
   LITERT_ASSERT_OK(LiteRtDispatchGraphDestroy(graph));
   LITERT_ASSERT_OK(LiteRtDispatchDeviceContextDestroy(custom_context));
+}
+
+using DispatchApiRunOptionsTest = testing::SimpleModelTest;
+
+Expected<internal::LiteRtOptionsPtr> BuildGtCAPIOptions(
+    LiteRtEnvironment env, GoogleTensorOptions::PerformanceMode mode) {
+  LITERT_ASSIGN_OR_RETURN(auto cc_options, Options::Create());
+  LITERT_ASSIGN_OR_RETURN(auto& gt,
+                          cc_options.GetOptions<GoogleTensorOptions>());
+  gt.SetPerformanceMode(mode);
+  auto env_wrap = Environment::WrapCObject(env, OwnHandle::kNo);
+  return internal::LiteRtOptionsPtrBuilder::Build(cc_options,
+                                                  env_wrap.GetHolder());
+}
+
+TEST_F(DispatchApiRunOptionsTest, PerInvokePerformanceModeLifecycle) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto saver_opts,
+      BuildGtCAPIOptions(env(),
+                         GoogleTensorOptions::PerformanceMode::kPowerSaver));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto burst_opts,
+      BuildGtCAPIOptions(env(), GoogleTensorOptions::PerformanceMode::kBurst));
+
+  LiteRtDispatchDeviceContext custom_context = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextCreate(
+      LrtGetRuntimeContext(), saver_opts.get(), &custom_context));
+
+  LiteRtDispatchInvocationContext icontext = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextCreate(
+      LrtGetRuntimeContext(), custom_context,
+      kLiteRtDispatchExecutableTypeMlModel, &model_bytecode(),
+      /*function_name=*/nullptr, /*num_inputs=*/2, /*num_outputs=*/1,
+      &icontext));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "1");
+
+  LITERT_ASSERT_OK(
+      LiteRtDispatchInvocationContextSetOptions(icontext, burst_opts.get()));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "5");
+  EXPECT_TRUE(
+      icontext->graph()->IsAnnotationSynced("edgetpu_performance_mode"));
+
+  // Creating a shared-graph sibling while an override is active invalidates
+  // sync state so re-applying the same override pushes to the new sibling.
+  LiteRtDispatchInvocationContext sibling = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextCreateFromGraph(
+      custom_context, icontext->graph(), &sibling));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "5");
+  EXPECT_FALSE(
+      icontext->graph()->IsAnnotationSynced("edgetpu_performance_mode"));
+  LITERT_ASSERT_OK(
+      LiteRtDispatchInvocationContextSetOptions(sibling, burst_opts.get()));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "5");
+  EXPECT_TRUE(
+      icontext->graph()->IsAnnotationSynced("edgetpu_performance_mode"));
+
+  // Clearing sibling options restores the baseline; Invoke and InvokeAsync each
+  // sync the shared graph to the invoking context's options.
+  LITERT_ASSERT_OK(
+      LiteRtDispatchInvocationContextSetOptions(sibling, nullptr));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "1");
+  LiteRtEvent out_event = nullptr;
+  (void)icontext->InvokeAsync(absl::MakeSpan(&out_event, 1));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "5");
+  (void)sibling->InvokeAsync(absl::MakeSpan(&out_event, 1));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "1");
+  (void)icontext->Invoke();
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "5");
+
+  // Clearing run options restores the compilation baseline.
+  LITERT_ASSERT_OK(
+      LiteRtDispatchInvocationContextSetOptions(icontext, nullptr));
+  EXPECT_EQ(icontext->graph()->GetAppliedAnnotation("edgetpu_performance_mode"),
+            "1");
+
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextDestroy(sibling));
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextDestroy(icontext));
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextDestroy(custom_context));
+
+  // Default graph falls back to kBalanced ("2") when cleared.
+  LiteRtDispatchInvocationContext default_icontext = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextCreate(
+      LrtGetRuntimeContext(), device_context(),
+      kLiteRtDispatchExecutableTypeMlModel, &model_bytecode(),
+      /*function_name=*/nullptr, /*num_inputs=*/2, /*num_outputs=*/1,
+      &default_icontext));
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextSetOptions(
+      default_icontext, burst_opts.get()));
+  EXPECT_EQ(default_icontext->graph()->GetAppliedAnnotation(
+                "edgetpu_performance_mode"),
+            "5");
+  LITERT_ASSERT_OK(
+      LiteRtDispatchInvocationContextSetOptions(default_icontext, nullptr));
+  EXPECT_EQ(default_icontext->graph()->GetAppliedAnnotation(
+                "edgetpu_performance_mode"),
+            "2");
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextDestroy(default_icontext));
+}
+
+TEST_F(DispatchApiRunOptionsTest,
+       SetRunOptionsHandlesNullRuntimeContextAndFindError) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto burst_opts,
+      BuildGtCAPIOptions(env(), GoogleTensorOptions::PerformanceMode::kBurst));
+
+  // Device context created without runtime_context rejects non-null options.
+  LiteRtDispatchDeviceContext null_rc_context = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextCreate(
+      /*runtime_context=*/nullptr, /*options=*/nullptr, &null_rc_context));
+  LiteRtDispatchInvocationContext null_rc_icontext = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextCreate(
+      /*runtime_context=*/nullptr, null_rc_context,
+      kLiteRtDispatchExecutableTypeMlModel, &model_bytecode(),
+      /*function_name=*/nullptr, /*num_inputs=*/2, /*num_outputs=*/1,
+      &null_rc_icontext));
+  EXPECT_EQ(LiteRtDispatchInvocationContextSetOptions(null_rc_icontext,
+                                                      nullptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtDispatchInvocationContextSetOptions(null_rc_icontext,
+                                                      burst_opts.get()),
+            kLiteRtStatusErrorInvalidArgument);
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextDestroy(null_rc_icontext));
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextDestroy(null_rc_context));
+
+  // Non-NotFound error from find_opaque_options_data is surfaced even when
+  // payload remains null.
+  LiteRtRuntimeContext failing_rc = *LrtGetRuntimeContext();
+  failing_rc.find_opaque_options_data = [](LiteRtOpaqueOptions, const char*,
+                                           void**) -> LiteRtStatus {
+    return kLiteRtStatusErrorRuntimeFailure;
+  };
+  LiteRtDispatchDeviceContext failing_context = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextCreate(
+      &failing_rc, /*options=*/nullptr, &failing_context));
+  LiteRtDispatchInvocationContext failing_icontext = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextCreate(
+      &failing_rc, failing_context, kLiteRtDispatchExecutableTypeMlModel,
+      &model_bytecode(), /*function_name=*/nullptr, /*num_inputs=*/2,
+      /*num_outputs=*/1, &failing_icontext));
+  EXPECT_EQ(LiteRtDispatchInvocationContextSetOptions(failing_icontext,
+                                                      burst_opts.get()),
+            kLiteRtStatusErrorRuntimeFailure);
+  LITERT_ASSERT_OK(LiteRtDispatchInvocationContextDestroy(failing_icontext));
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextDestroy(failing_context));
 }
 
 }  // namespace

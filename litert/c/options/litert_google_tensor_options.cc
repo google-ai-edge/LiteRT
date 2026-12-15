@@ -15,6 +15,7 @@
 #include "litert/c/options/litert_google_tensor_options.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -38,6 +39,30 @@
 //     "experimental_enable_input_validator";
 // #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
+
+namespace {
+
+std::optional<LiteRtGoogleTensorOptionsPerformanceMode>
+ParsePerformanceModeValue(int64_t val) {
+  switch (val) {
+    case kLiteRtGoogleTensorOptionsPerformanceModeExtremePowerSaver:
+      return kLiteRtGoogleTensorOptionsPerformanceModeExtremePowerSaver;
+    case kLiteRtGoogleTensorOptionsPerformanceModePowerSaver:
+      return kLiteRtGoogleTensorOptionsPerformanceModePowerSaver;
+    case kLiteRtGoogleTensorOptionsPerformanceModeBalanced:
+      return kLiteRtGoogleTensorOptionsPerformanceModeBalanced;
+    case kLiteRtGoogleTensorOptionsPerformanceModeHighPerformance:
+      return kLiteRtGoogleTensorOptionsPerformanceModeHighPerformance;
+    case kLiteRtGoogleTensorOptionsPerformanceModeSustainedPerformance:
+      return kLiteRtGoogleTensorOptionsPerformanceModeSustainedPerformance;
+    case kLiteRtGoogleTensorOptionsPerformanceModeBurst:
+      return kLiteRtGoogleTensorOptionsPerformanceModeBurst;
+    default:
+      return std::nullopt;
+  }
+}
+
+}  // namespace
 
 struct LrtGoogleTensorOptionsT {
   LrtGoogleTensorOptionsTruncationType float_truncation_type =
@@ -211,10 +236,14 @@ LiteRtStatus LrtCreateGoogleTensorOptionsFromToml(
           LITERT_ASSIGN_OR_RETURN(options_ref.enable_dynamic_range_quantization,
                                   litert::internal::ParseTomlBool(value));
         } else if (key == "performance_mode") {
-          LITERT_ASSIGN_OR_RETURN(auto val,
+          LITERT_ASSIGN_OR_RETURN(int64_t val,
                                   litert::internal::ParseTomlInt(value));
-          options_ref.performance_mode =
-              static_cast<LiteRtGoogleTensorOptionsPerformanceMode>(val);
+          std::optional<LiteRtGoogleTensorOptionsPerformanceMode> mode =
+              ParsePerformanceModeValue(val);
+          if (!mode.has_value()) {
+            return kLiteRtStatusErrorInvalidArgument;
+          }
+          options_ref.performance_mode = *mode;
         } else if (key == "op_filters_proto") {
           if (!absl::Base64Unescape(value, &options_ref.op_filters_proto)) {
             return kLiteRtStatusErrorInvalidArgument;

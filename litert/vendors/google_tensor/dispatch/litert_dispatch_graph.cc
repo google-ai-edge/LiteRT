@@ -21,8 +21,10 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
@@ -39,6 +41,19 @@ namespace gt = litert::google_tensor;
 namespace {
 
 constexpr char kPerformanceModeKey[] = "edgetpu_performance_mode";
+
+bool IsValidPerformanceMode(LiteRtGoogleTensorOptionsPerformanceMode mode) {
+  switch (mode) {
+    case kLiteRtGoogleTensorOptionsPerformanceModeExtremePowerSaver:
+    case kLiteRtGoogleTensorOptionsPerformanceModePowerSaver:
+    case kLiteRtGoogleTensorOptionsPerformanceModeBalanced:
+    case kLiteRtGoogleTensorOptionsPerformanceModeHighPerformance:
+    case kLiteRtGoogleTensorOptionsPerformanceModeSustainedPerformance:
+    case kLiteRtGoogleTensorOptionsPerformanceModeBurst:
+      return true;
+  }
+  return false;
+}
 
 LiteRtStatus ToThrNodeType(LiteRtDispatchNodeType node_type,
                            ThrNodeType& thr_node_type) {
@@ -285,13 +300,84 @@ LiteRtStatus LiteRtDispatchGraphT::AssignNodeFunction(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtDispatchGraphT::SendGraphAnnotationToSb(
+    absl::string_view key, absl::string_view value) {
+  const std::string key_str(key);
+  const std::string value_str(value);
+  GT_LOG_RETURN_IF_SB_ERROR(
+      thrGraphAnnotateGraph(thr_graph_, key_str.c_str(), value_str.c_str()),
+      "Failed to annotate SB graph with key '%s' and value '%s'",
+      key_str.c_str(), value_str.c_str());
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus LiteRtDispatchGraphT::AnnotateGraph(
     const char* absl_nonnull key, const char* absl_nonnull value) {
-  GT_LOG_RETURN_IF_SB_ERROR(
-      thrGraphAnnotateGraph(thr_graph_, key, value),
-      "Failed to annotate SB graph with key '%s' and value '%s'", key, value);
-
+  LITERT_RETURN_IF_ERROR(SendGraphAnnotationToSb(key, value));
+  baseline_annotations_[absl::string_view(key)] = value;
+  applied_annotations_[absl::string_view(key)] =
+      AppliedAnnotation{value, /*synced=*/true};
   return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtDispatchGraphT::ApplyAnnotationOverride(
+    absl::string_view key, absl::string_view value) {
+  auto it = applied_annotations_.find(key);
+  if (it != applied_annotations_.end() && it->second.synced &&
+      it->second.value == value) {
+    return kLiteRtStatusOk;
+  }
+  LITERT_RETURN_IF_ERROR(SendGraphAnnotationToSb(key, value));
+  if (it != applied_annotations_.end()) {
+    it->second.value = std::string(value);
+    it->second.synced = true;
+  } else {
+    applied_annotations_.emplace(
+        key, AppliedAnnotation{std::string(value), /*synced=*/true});
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtDispatchGraphT::RestoreAnnotationToBaseline(
+    absl::string_view key, absl::string_view default_value) {
+  if (std::optional<absl::string_view> baseline = GetBaselineAnnotation(key);
+      baseline.has_value()) {
+    return ApplyAnnotationOverride(key, *baseline);
+  }
+  // Only restore `default_value` if a prior override succeeded on SouthBound;
+  // on runtimes where the annotation is unsupported, `applied_annotations_`
+  // never records `key` so this remains a no-op.
+  if (GetAppliedAnnotation(key).has_value()) {
+    return ApplyAnnotationOverride(key, default_value);
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtDispatchGraphT::ApplyPerformanceModeOverride(
+    std::optional<LiteRtGoogleTensorOptionsPerformanceMode> performance_mode) {
+  if (!performance_mode.has_value()) {
+    constexpr int kDefaultPerformanceMode =
+        static_cast<int>(kLiteRtGoogleTensorOptionsPerformanceModeBalanced);
+    return RestoreAnnotationToBaseline(
+        kPerformanceModeKey, std::to_string(kDefaultPerformanceMode));
+  }
+
+  if (!IsValidPerformanceMode(*performance_mode)) {
+    LITERT_LOG(LITERT_ERROR, "Invalid GoogleTensor performance_mode: %d",
+               static_cast<int>(*performance_mode));
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const int mode_val = static_cast<int>(*performance_mode);
+  if (!GoogleTensorSouthBoundFeatureSupported(
+          GoogleTensorSouthBoundFeature::kPerformanceModeAnnotation)) {
+    LITERT_LOG(LITERT_WARNING,
+               "Skipped applying per-invocation edgetpu_performance_mode (%d): "
+               "not supported by the SouthBound runtime; try a newer "
+               "SouthBound runtime version.",
+               mode_val);
+    return kLiteRtStatusErrorUnsupported;
+  }
+  return ApplyAnnotationOverride(kPerformanceModeKey, std::to_string(mode_val));
 }
 
 LiteRtStatus LiteRtDispatchGraphT::AnnotateNode(
@@ -322,6 +408,12 @@ LiteRtStatus LiteRtDispatchGraphT::RegisterInvocationContext(
     LITERT_LOG(LITERT_ERROR, "Invocation context 0x%p is already registered",
                icontext);
     return kLiteRtStatusErrorInvalidArgument;
+  }
+  // New sibling executors inherit the frozen compile-time Program directives
+  // rather than runtime overrides pushed to existing contexts. Invalidate the
+  // sync flag so the next override/restore re-pushes to SouthBound.
+  for (auto& [_, state] : applied_annotations_) {
+    state.synced = false;
   }
 
   return kLiteRtStatusOk;
