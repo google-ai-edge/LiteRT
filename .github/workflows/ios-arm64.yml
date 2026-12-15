@@ -46,6 +46,7 @@ jobs:
               - '!g3doc/**'
               - '!site/**'
               - '!LICENSE'
+              - '!litert_compiler/**'
       - name: Determine if build should run
         id: check
         shell: bash

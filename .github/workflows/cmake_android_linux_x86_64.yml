@@ -48,6 +48,7 @@ jobs:
               - '!LICENSE'
               - '!litert/ats/**'
               - '!litert_quantizer/**'
+              - '!litert_compiler/**'
       - name: Determine if build should run
         id: check
         shell: bash

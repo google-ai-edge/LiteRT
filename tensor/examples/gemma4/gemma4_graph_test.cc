@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +40,7 @@ limitations under the License.
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/runners/xnnpack/runner.h"
 #include "tensor/tensor.h"
+#include "tensor/utils/macros.h"
 #include "tensor/utils/matchers.h"
 #include "tflite/delegates/xnnpack/weight_cache.h"
 
@@ -784,7 +786,7 @@ TYPED_TEST(Gemma4GraphTest, GrowingKVCacheDecodeGraphTest) {
   prefill_inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 3, 4}});
   LazyTensorMapping prefill_weights =
-      LazyTensorMapping(weight_map).Register<Gemma4WeightHooks>(config);
+      LazyTensorMapping(weight_map).Register<Gemma4WeightHooks>();
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
       Gemma4Outputs<Tag> prefill_outputs,
       BuildGemma4Graph(prefill_inputs, prefill_weights, config));
@@ -851,7 +853,7 @@ TYPED_TEST(Gemma4GraphTest, GrowingKVCacheDecodeGraphTest) {
                                                  .shape = {1, 2, 1, 4}}));
   }
   LazyTensorMapping decode_weights =
-      LazyTensorMapping(weight_map).Register<Gemma4WeightHooks>(config);
+      LazyTensorMapping(weight_map).Register<Gemma4WeightHooks>();
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
       Gemma4Outputs<Tag> decode_outputs,
       BuildGemma4Graph(decode_inputs, decode_weights, config));
@@ -939,7 +941,6 @@ TYPED_TEST(Gemma4GraphTest, GrowingKVCacheDecodeGraphTest) {
 
 TYPED_TEST(Gemma4GraphTest, PerLayerInputsGraphTest) {
   using Tag = typename TypeParam::Tag;
-  using Tensor = typename TypeParam::Tensor;
   using Runner = typename TypeParam::Runner;
 
   Config config = Config::E4B();
@@ -965,30 +966,24 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
-  inputs.per_layer_token_embeddings = {
-      Tensor({.name = "per_layer_token_embedding_0",
-              .type = Type::kFP32,
-              .shape = {1, 2, 2}}),
-      Tensor({.name = "per_layer_token_embedding_1",
-              .type = Type::kFP32,
-              .shape = {1, 2, 2}})};
+  // [batch, seq_len, num_layers * per_layer_input_dim].
+  inputs.per_layer_token_embeddings.Set({.name = "per_layer_token_embeddings",
+                                         .type = Type::kFP32,
+                                         .shape = {1, 2, 4}});
   absl::flat_hash_map<std::string, TensorHandle> weight_map =
       CreateGemma4GraphTestWeights(2);
 
+  // [num_layers * per_layer_input_dim, embed_dim]: the 2 rows of layer 0, then
+  // the 2 rows of layer 1.
   weight_map.emplace(
-      "model.layers.0.per_layer_model_projection.weight",
-      TensorInit{.name = "per_layer_model_projection_0",
+      "model.per_layer_model_projection.weight",
+      TensorInit{.name = "per_layer_model_projection",
                  .type = Type::kFP32,
-                 .shape = {2, 4},
-                 .buffer = std::vector<float>{0.1f, 0.2f, 0.3f, 0.4f, 0.1f,
-                                              0.2f, 0.3f, 0.4f}});
-  weight_map.emplace(
-      "model.layers.1.per_layer_model_projection.weight",
-      TensorInit{.name = "per_layer_model_projection_1",
-                 .type = Type::kFP32,
-                 .shape = {2, 4},
-                 .buffer = std::vector<float>{0.1f, 0.2f, 0.3f, 0.4f, 0.1f,
-                                              0.2f, 0.3f, 0.4f}});
+                 .shape = {4, 4},
+                 .buffer = std::vector<float>{0.1f, 0.2f, 0.3f, 0.4f,  //
+                                              0.1f, 0.2f, 0.3f, 0.4f,  //
+                                              0.1f, 0.2f, 0.3f, 0.4f,  //
+                                              0.1f, 0.2f, 0.3f, 0.4f}});
   weight_map.emplace("model.per_layer_projection_norm.weight",
                      TensorInit{.name = "per_layer_projection_norm",
                                 .type = Type::kFP32,
@@ -1043,12 +1038,10 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsGraphTest) {
       0.5f, 0.8660254f, 0.5f, 0.8660254f, 0.7071068f, 1.0f, 0.7071068f, 1.0f};
   ASSERT_THAT(runner.SetInput(inputs.rope_local_sin, sin_data), IsOk());
 
-  const std::array<float, 4> pli_0_data = {0.1f, 0.2f, 0.3f, 0.4f};
-  ASSERT_THAT(runner.SetInput(inputs.per_layer_token_embeddings[0], pli_0_data),
-              IsOk());
-
-  const std::array<float, 4> pli_1_data = {0.5f, 0.6f, 0.7f, 0.8f};
-  ASSERT_THAT(runner.SetInput(inputs.per_layer_token_embeddings[1], pli_1_data),
+  // Token 0 then token 1, each holding the embeddings of layer 0 then layer 1.
+  const std::array<float, 8> pli_data = {0.1f, 0.2f, 0.5f, 0.6f,
+                                         0.3f, 0.4f, 0.7f, 0.8f};
+  ASSERT_THAT(runner.SetInput(inputs.per_layer_token_embeddings, pli_data),
               IsOk());
 
   ASSERT_THAT(runner.Run(), IsOk());
@@ -1062,6 +1055,187 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsGraphTest) {
 
   EXPECT_THAT(runner.template ReadOutputAs<float>(model_outputs.logits),
               IsOkAndHolds(Pointwise(FloatNear(1e-2f), expected_data)));
+}
+
+// The per-layer projection rows of
+// `_generate_expected_values_for_per_layer_inputs_distinct_rows_graph_test` in
+// helpers/reference/gemma4_graph.py: int8 values times per-row scales.
+constexpr std::array<int8_t, 16> kDistinctProjectionRows = {
+    8, -4, 12, 2, -3, 5, 0, 8, 40, 4, -16, -20, 4, 14, 6, -12};
+constexpr std::array<float, 4> kDistinctProjectionScales = {
+    1.0f / 64, 1.0f / 32, 1.0f / 128, 1.0f / 64};
+
+// Builds and runs the 2-batch graph of
+// `_generate_expected_values_for_per_layer_inputs_distinct_rows_graph_test`
+// with the given `model.per_layer_model_projection.weight`, and returns its
+// logits.
+template <class Backend>
+absl::StatusOr<std::vector<float>> RunPerLayerInputsDistinctRowsGraph(
+    TensorInit projection) {
+  using Tag = typename Backend::Tag;
+  using Runner = typename Backend::Runner;
+
+  Config config = Config::E4B();
+  config.num_layers = 2;
+  config.vocab_size = 10;
+  config.embed_dim = 4;
+  config.hidden_dim = 6;
+  config.head_dim = 4;
+  config.global_key_size = 4;
+  config.num_heads = 2;
+  config.num_kv_heads = 1;
+  config.per_layer_input_dim = 2;
+  config.final_logit_softcap = 10.0f;
+  config.frac_shared_layers = 0.0f;
+  // Layer 1 is global. It uses the local attention mask and RoPE.
+  config.attention_pattern_size = 2;
+
+  Gemma4Inputs<Tag> inputs;
+  inputs.embedded_input.Set(
+      {.name = "embedded_input", .type = Type::kFP32, .shape = {2, 2, 4}});
+  inputs.sliding_attention_mask.Set({.name = "sliding_attention_mask",
+                                     .type = Type::kFP32,
+                                     .shape = {1, 1, 2, 2}});
+  inputs.rope_local_cos.Set(
+      {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  inputs.rope_local_sin.Set(
+      {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  inputs.global_attention_mask = inputs.sliding_attention_mask;
+  inputs.rope_global_cos = inputs.rope_local_cos;
+  inputs.rope_global_sin = inputs.rope_local_sin;
+  inputs.per_layer_token_embeddings.Set({.name = "per_layer_token_embeddings",
+                                         .type = Type::kFP32,
+                                         .shape = {2, 2, 4}});
+
+  absl::flat_hash_map<std::string, TensorHandle> weight_map =
+      CreateGemma4GraphTestWeights(2);
+  weight_map.emplace("model.per_layer_model_projection.weight",
+                     std::move(projection));
+  weight_map.emplace("model.per_layer_projection_norm.weight",
+                     TensorInit{.name = "per_layer_projection_norm",
+                                .type = Type::kFP32,
+                                .shape = {2},
+                                .buffer = std::vector<float>{1.2f, 0.8f}});
+  const std::array<std::vector<float>, 2> gates = {
+      std::vector<float>{0.5f, 0.0f, 0.25f, 0.0f, 0.0f, 0.5f, 0.0f, -0.25f},
+      std::vector<float>{0.3f, -0.2f, 0.0f, 0.1f, 0.1f, 0.0f, 0.4f, 0.0f}};
+  const std::array<std::vector<float>, 2> projections = {
+      std::vector<float>{1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.5f},
+      std::vector<float>{0.2f, 0.7f, -0.5f, 0.3f, 0.4f, 0.0f, 0.0f, -0.6f}};
+  const std::array<std::vector<float>, 2> post_norms = {
+      std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f},
+      std::vector<float>{1.1f, 0.9f, 1.0f, 1.2f}};
+  for (int l = 0; l < 2; ++l) {
+    const std::string prefix = absl::StrCat("model.layers.", l);
+    weight_map.emplace(absl::StrCat(prefix, ".per_layer_input_gate.weight"),
+                       TensorInit{.name = "per_layer_input_gate",
+                                  .type = Type::kFP32,
+                                  .shape = {2, 4},
+                                  .buffer = gates[l]});
+    weight_map.emplace(absl::StrCat(prefix, ".per_layer_projection.weight"),
+                       TensorInit{.name = "per_layer_projection",
+                                  .type = Type::kFP32,
+                                  .shape = {4, 2},
+                                  .buffer = projections[l]});
+    weight_map.emplace(
+        absl::StrCat(prefix, ".post_per_layer_input_norm.weight"),
+        TensorInit{.name = "post_per_layer_norm",
+                   .type = Type::kFP32,
+                   .shape = {4},
+                   .buffer = post_norms[l]});
+  }
+  LazyTensorMapping weights =
+      LazyTensorMapping(std::move(weight_map)).Register<Gemma4WeightHooks>();
+
+  LRT_TENSOR_ASSIGN_OR_RETURN(Gemma4Outputs<Tag> model_outputs,
+                              BuildGemma4Graph(inputs, weights, config));
+  LRT_TENSOR_ASSIGN_OR_RETURN(Runner runner,
+                              Runner::Create({model_outputs.logits}));
+
+  const std::array<float, 16> input_data = {
+      1.0f,  2.0f, 3.0f, 4.0f,  5.0f, 6.0f,  7.0f, 8.0f,
+      -1.0f, 0.5f, 2.0f, -3.0f, 4.0f, -2.0f, 1.0f, 0.5f};
+  LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(inputs.embedded_input, input_data));
+  const std::array<float, 4> mask_data = {0.0f, -1e9f, 0.0f, 0.0f};
+  LRT_TENSOR_RETURN_IF_ERROR(
+      runner.SetInput(inputs.sliding_attention_mask, mask_data));
+  const std::array<float, 8> cos_data = {0.8660254f, 0.5f, 0.8660254f, 0.5f,
+                                         0.7071068f, 0.0f, 0.7071068f, 0.0f};
+  LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(inputs.rope_local_cos, cos_data));
+  const std::array<float, 8> sin_data = {
+      0.5f, 0.8660254f, 0.5f, 0.8660254f, 0.7071068f, 1.0f, 0.7071068f, 1.0f};
+  LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(inputs.rope_local_sin, sin_data));
+  // Each token holds the embeddings of layer 0 then layer 1.
+  const std::array<float, 16> pli_data = {
+      0.1f,  0.2f, 0.5f, 0.6f,  0.3f, 0.4f,  0.7f, 0.8f,
+      -0.2f, 0.3f, 0.1f, -0.4f, 0.6f, -0.1f, 0.2f, 0.05f};
+  LRT_TENSOR_RETURN_IF_ERROR(
+      runner.SetInput(inputs.per_layer_token_embeddings, pli_data));
+  LRT_TENSOR_RETURN_IF_ERROR(runner.Run());
+
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      LockedBufferSpan<const float> logits,
+      runner.template ReadOutputAs<float>(model_outputs.logits));
+  return std::vector<float>(logits.begin(), logits.end());
+}
+
+// Expected values calculated using helpers/reference/gemma4_graph.py:
+constexpr std::array<float, 40> kPerLayerInputsDistinctRowsLogits = {
+    0.0633648f,  0.4575375f,  0.8502906f,  1.2404191f,  1.6267500f,
+    2.0081566f,  2.3835708f,  2.7519943f,  3.1125083f,  3.4642810f,
+    0.0609219f,  0.4598929f,  0.8574021f,  1.2522003f,  1.6430722f,
+    2.0288514f,  2.4084337f,  2.7807886f,  3.1449697f,  3.5001224f,
+    -0.0460410f, -0.1383649f, -0.2306653f, -0.3229264f, -0.4151324f,
+    -0.5072677f, -0.5993168f, -0.6912642f, -0.7830941f, -0.8747915f,
+    0.0057861f,  0.2042073f,  0.4024678f,  0.6004119f,  0.7978849f,
+    0.9947336f,  1.1908068f,  1.3859555f,  1.5800339f,  1.7728991f};
+
+TYPED_TEST(Gemma4GraphTest, PerLayerInputsDistinctRowsGraphTest) {
+  std::vector<float> projection(kDistinctProjectionRows.size());
+  for (size_t i = 0; i < projection.size(); ++i) {
+    projection[i] = kDistinctProjectionRows[i] * kDistinctProjectionScales[i / 4];
+  }
+  EXPECT_THAT(RunPerLayerInputsDistinctRowsGraph<TypeParam>(
+                  {.name = "per_layer_model_projection",
+                   .type = Type::kFP32,
+                   .shape = {4, 4},
+                   .buffer = std::move(projection)}),
+              IsOkAndHolds(Pointwise(FloatNear(1e-4f),
+                                     kPerLayerInputsDistinctRowsLogits)));
+}
+
+TYPED_TEST(Gemma4GraphTest, PerLayerInputsQuantizedProjectionGraphTest) {
+  // The activations are quantized dynamically, hence the larger tolerance.
+  EXPECT_THAT(
+      RunPerLayerInputsDistinctRowsGraph<TypeParam>(
+          {.name = "per_layer_model_projection",
+           .type = Type::kI8,
+           .shape = {4, 4},
+           .buffer = std::vector<int8_t>(kDistinctProjectionRows.begin(),
+                                         kDistinctProjectionRows.end()),
+           .quantization = std::make_shared<PerChannelAffineQuantization>(
+               std::vector<float>(kDistinctProjectionScales.begin(),
+                                  kDistinctProjectionScales.end()),
+               ZeroPoints::Int({0, 0, 0, 0}), /*quantized_dimension=*/0)}),
+      IsOkAndHolds(
+          Pointwise(FloatNear(2e-2f), kPerLayerInputsDistinctRowsLogits)));
+}
+
+TYPED_TEST(Gemma4GraphTest, PerLayerInputsDimOverflowIsRejected) {
+  using Tag = typename TypeParam::Tag;
+
+  Config config = Config::E4B();
+  config.num_layers = 2;
+  config.embed_dim = 4;
+  config.per_layer_input_dim = 1 << 30;  // 2 layers * 2^30 overflows an int.
+  Gemma4Inputs<Tag> inputs;
+  inputs.embedded_input.Set(
+      {.name = "embedded_input", .type = Type::kFP32, .shape = {1, 2, 4}});
+  LazyTensorMapping weights = LazyTensorMapping(CreateGemma4GraphTestWeights(2))
+                                  .Register<Gemma4WeightHooks>();
+  EXPECT_THAT(BuildGemma4Graph(inputs, weights, config),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("num_layers * per_layer_input_dim")));
 }
 
 TYPED_TEST(Gemma4GraphTest, NoLogitSoftcappingGraphTest) {
@@ -1178,16 +1352,16 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsWithProjectionGraphTest) {
 
   absl::flat_hash_map<std::string, TensorHandle> weights =
       CreateGemma4GraphTestWeights(2);
-  weights.emplace("model.layers.0.per_layer_model_projection.weight",
-                  TensorInit{.name = "per_layer_model_projection_0",
+  // Both layers use the first 4 rows of `proj_w_data`.
+  std::vector<float> combined_proj_w_data(proj_w_data.begin(),
+                                          proj_w_data.begin() + 16);
+  combined_proj_w_data.insert(combined_proj_w_data.end(), proj_w_data.begin(),
+                              proj_w_data.begin() + 16);
+  weights.emplace("model.per_layer_model_projection.weight",
+                  TensorInit{.name = "per_layer_model_projection",
                              .type = Type::kFP32,
-                             .shape = {4, 4},
-                             .buffer = proj_w_data});
-  weights.emplace("model.layers.1.per_layer_model_projection.weight",
-                  TensorInit{.name = "per_layer_model_projection_1",
-                             .type = Type::kFP32,
-                             .shape = {4, 4},
-                             .buffer = proj_w_data});
+                             .shape = {8, 4},
+                             .buffer = combined_proj_w_data});
   weights.emplace("model.per_layer_projection_norm.weight",
                   TensorInit{.name = "per_layer_projection_norm",
                              .type = Type::kFP32,
@@ -1213,12 +1387,9 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsWithProjectionGraphTest) {
                                .buffer = std::vector<float>(4, 0.0f)});
   }
 
-  for (int l = 0; l < 2; ++l) {
-    inputs.per_layer_token_embeddings.emplace_back(
-        TensorInit{.name = absl::StrCat("per_layer_token_embedding_", l),
-                   .type = Type::kFP32,
-                   .shape = {1, 2, 4}});
-  }
+  inputs.per_layer_token_embeddings.Set({.name = "per_layer_token_embeddings",
+                                         .type = Type::kFP32,
+                                         .shape = {1, 2, 8}});
   LazyTensorMapping weight_mapping =
       LazyTensorMapping(weights).Register<Gemma4WeightHooks>();
 
@@ -1241,11 +1412,9 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsWithProjectionGraphTest) {
       0.5f, 0.8660254f, 0.5f, 0.8660254f, 0.7071068f, 1.0f, 0.7071068f, 1.0f};
   ASSERT_THAT(runner.SetInput(inputs.rope_local_sin, sin_data), IsOk());
 
-  for (int l = 0; l < 2; ++l) {
-    ASSERT_THAT(runner.SetInputAsCopy(inputs.per_layer_token_embeddings[l],
-                                      std::vector<float>(2 * 4, 0.1f)),
-                IsOk());
-  }
+  ASSERT_THAT(runner.SetInputAsCopy(inputs.per_layer_token_embeddings,
+                                    std::vector<float>(2 * 8, 0.1f)),
+              IsOk());
   ASSERT_THAT(runner.Run(), IsOk());
 
   // Expected values calculated using helpers/reference/gemma4_graph.py:
@@ -1968,32 +2137,30 @@ TYPED_TEST(Gemma4GraphTest, InputAndWeightValidationErrors) {
     LazyTensorMapping weights =
         LazyTensorMapping(CreateGemma4GraphTestWeights(2))
             .Register<Gemma4WeightHooks>();
-    EXPECT_THAT(
-        BuildGemma4Graph(valid_inputs, weights, ple_config),
-        StatusIs(absl::StatusCode::kInvalidArgument,
-                 HasSubstr("requires per_layer_token_embeddings of size")));
+    EXPECT_THAT(BuildGemma4Graph(valid_inputs, weights, ple_config),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("requires per_layer_token_embeddings")));
 
     Gemma4Inputs<Tag> err_ple_inputs = valid_inputs;
-    err_ple_inputs.per_layer_token_embeddings = {
-        Tensor(absl::InternalError("ple embedding failure")),
-        Tensor({.type = Type::kFP32, .shape = {1, 2, 2}})};
+    err_ple_inputs.per_layer_token_embeddings =
+        Tensor(absl::InternalError("ple embedding failure"));
     EXPECT_THAT(BuildGemma4Graph(err_ple_inputs, weights, ple_config),
                 StatusIs(absl::StatusCode::kInternal,
                          HasSubstr("ple embedding failure")));
 
+    // The embeddings of each layer instead of all the layers.
     Gemma4Inputs<Tag> bad_shape_ple_inputs = valid_inputs;
-    bad_shape_ple_inputs.per_layer_token_embeddings = {
-        Tensor({.type = Type::kFP32, .shape = {1, 2, 3}}),
-        Tensor({.type = Type::kFP32, .shape = {1, 2, 2}})};
+    bad_shape_ple_inputs.per_layer_token_embeddings =
+        Tensor({.type = Type::kFP32, .shape = {1, 2, 2}});
     EXPECT_THAT(BuildGemma4Graph(bad_shape_ple_inputs, weights, ple_config),
                 StatusIs(absl::StatusCode::kInvalidArgument,
-                         HasSubstr("per_layer_token_embeddings[0] to have "
-                                   "shape")));
+                         HasSubstr("per_layer_token_embeddings to have shape "
+                                   "[1, 2, num_layers * "
+                                   "per_layer_input_dim=4]")));
 
     Gemma4Inputs<Tag> valid_ple_inputs = valid_inputs;
-    valid_ple_inputs.per_layer_token_embeddings = {
-        Tensor({.type = Type::kFP32, .shape = {1, 2, 2}}),
-        Tensor({.type = Type::kFP32, .shape = {1, 2, 2}})};
+    valid_ple_inputs.per_layer_token_embeddings =
+        Tensor({.type = Type::kFP32, .shape = {1, 2, 4}});
 
     {
       absl::flat_hash_map<std::string, TensorHandle> weight_map =
@@ -2016,18 +2183,20 @@ TYPED_TEST(Gemma4GraphTest, InputAndWeightValidationErrors) {
       weight_map.insert_or_assign(
           "model.per_layer_projection_norm.weight",
           TensorHandle({.type = Type::kFP32, .shape = {2}, .buffer = 1.0f}));
+      // The projection of a single layer.
       weight_map.insert_or_assign(
-          "model.layers.0.per_layer_model_projection.weight",
+          "model.per_layer_model_projection.weight",
           TensorHandle(
-              {.type = Type::kFP32, .shape = {3, 4}, .buffer = 0.1f}));
+              {.type = Type::kFP32, .shape = {2, 4}, .buffer = 0.1f}));
       LazyTensorMapping bad_proj_weights =
           LazyTensorMapping(std::move(weight_map))
               .Register<Gemma4WeightHooks>();
       EXPECT_THAT(
           BuildGemma4Graph(valid_ple_inputs, bad_proj_weights, ple_config),
           StatusIs(absl::StatusCode::kInvalidArgument,
-                   HasSubstr("per_layer_model_projection.weight to have "
-                             "shape")));
+                   HasSubstr("model.per_layer_model_projection.weight to "
+                             "have shape [num_layers * "
+                             "per_layer_input_dim=4, embed_dim=4]")));
     }
   }
 

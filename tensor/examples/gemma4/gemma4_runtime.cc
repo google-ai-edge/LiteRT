@@ -167,13 +167,55 @@ absl::StatusOr<ModelVariant> DeduceModelVariant(
       "Failed to deduce Gemma 4 model variant from safetensor metadata.");
 }
 
+namespace {
+
+// Returns `config.num_layers * config.per_layer_input_dim`, rejecting negative
+// inputs or products that exceed `int`.
+absl::StatusOr<int> CheckedPerLayerInputsDim(const Config& config) {
+  if (config.num_layers < 0 || config.per_layer_input_dim < 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected non-negative num_layers and per_layer_input_dim, got %d and "
+        "%d.",
+        config.num_layers, config.per_layer_input_dim));
+  }
+  const int64_t dim = int64_t{config.num_layers} * config.per_layer_input_dim;
+  if (dim > std::numeric_limits<int>::max()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "num_layers * per_layer_input_dim overflows int: %d.", dim));
+  }
+  return static_cast<int>(dim);
+}
+
+// Returns `seq_len * dim`, rejecting negative dimensions or sizes whose byte
+// count overflows `size_t` (e.g. long contexts on 32-bit targets).
+absl::StatusOr<size_t> CheckedFloatBufferSize(const size_t seq_len,
+                                              const int64_t dim) {
+  if (dim < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Expected non-negative embedding dim, got %d.", dim));
+  }
+  if (dim == 0 || seq_len == 0) {
+    return size_t{0};
+  }
+  constexpr size_t kMaxFloats =
+      std::numeric_limits<size_t>::max() / sizeof(float);
+  const uint64_t udim = static_cast<uint64_t>(dim);
+  if (udim > kMaxFloats || seq_len > kMaxFloats / static_cast<size_t>(udim)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Embedding buffer size %zu * %d overflows size_t.", seq_len, dim));
+  }
+  return seq_len * static_cast<size_t>(udim);
+}
+
+}  // namespace
+
 absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
     SafetensorLoader loader, const Config& config,
     absl::FunctionRef<void(LazyTensorMapping&)> register_backend_hooks) {
   TRACE_EVENT(kTensorApiCategory, "LoadWeightsAndPrepareTensors");
   LazyTensorMapping weights(GetGemma4WeightMapping(config.num_layers),
                             std::move(loader));
-  weights.Register<Gemma4WeightHooks>(config)
+  weights.Register<Gemma4WeightHooks>()
       .Register<FallbackBF16ToFp32Hooks>();
   register_backend_hooks(weights);
   LRT_TENSOR_ASSIGN_OR_RETURN(TensorHandle embed_tokens,
@@ -184,11 +226,12 @@ absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
   LRT_TENSOR_ASSIGN_OR_RETURN(
       TensorHandle embed_tokens_per_layer,
       weights.Get("model.embed_tokens_per_layer.weight"));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
+                              CheckedPerLayerInputsDim(config));
   LRT_TENSOR_ASSIGN_OR_RETURN(
       std::unique_ptr<GemmaEmbeddingTable> emb_per_layer_table,
-      GemmaEmbeddingTable::Create(
-          embed_tokens_per_layer,
-          config.num_layers * config.per_layer_input_dim));
+      GemmaEmbeddingTable::Create(embed_tokens_per_layer,
+                                  per_layer_inputs_dim));
 
   return LoadedTensors{std::move(weights), std::move(token_embedding),
                        std::move(emb_per_layer_table)};
@@ -197,6 +240,8 @@ absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
 absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
                                                   const int input_seq_len,
                                                   const int kv_cache_len) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
+                              CheckedPerLayerInputsDim(config));
   const int batch_size = 1;
   Gemma4Inputs<> inputs;
 
@@ -273,13 +318,10 @@ absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
                              layer_kv_cache_len, head_dim}});
   }
 
-  inputs.per_layer_token_embeddings.reserve(config.num_layers);
-  for (int l = 0; l < config.num_layers; ++l) {
-    inputs.per_layer_token_embeddings.emplace_back(TensorInit{
-        .name = absl::StrCat("per_layer_token_embedding_", l),
-        .type = Type::kFP32,
-        .shape = {batch_size, input_seq_len, config.per_layer_input_dim}});
-  }
+  inputs.per_layer_token_embeddings.Set(
+      {.name = "per_layer_token_embeddings",
+       .type = Type::kFP32,
+       .shape = {batch_size, input_seq_len, per_layer_inputs_dim}});
 
   return inputs;
 }
@@ -294,20 +336,37 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
   TRACE_EVENT(kTensorApiCategory, "Prefill");
   Timer::LapScope lap_scope = prefill_timing.prefill.Lap();
 
-  int seq_len = static_cast<int>(input_tokens.size());
-  std::vector<float> embedded_input(seq_len * config.embed_dim);
-  std::vector<std::vector<float>> per_layer_tok_embs(
-      config.num_layers,
-      std::vector<float>(seq_len * config.per_layer_input_dim));
+  // `Lookup` writes the rows with the width of the table: a table narrower than
+  // the graph inputs would leave them partly unwritten and misaligned.
+  LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
+                              CheckedPerLayerInputsDim(config));
+  if (token_embedding.EmbeddingDim() != config.embed_dim ||
+      emb_per_layer_table.EmbeddingDim() != per_layer_inputs_dim) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected embedding tables of widths embed_dim=%d and num_layers * "
+        "per_layer_input_dim=%d, got %d and %d.",
+        config.embed_dim, per_layer_inputs_dim, token_embedding.EmbeddingDim(),
+        emb_per_layer_table.EmbeddingDim()));
+  }
+  const size_t seq_len = input_tokens.size();
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const size_t embedded_size,
+      CheckedFloatBufferSize(seq_len, config.embed_dim));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const size_t per_layer_size,
+      CheckedFloatBufferSize(seq_len, per_layer_inputs_dim));
+  std::vector<float> embedded_input(embedded_size);
+  // The rows of the per-layer embedding table already hold the embeddings of
+  // every layer, in the layout of the graph input.
+  std::vector<float> per_layer_tok_embs(per_layer_size);
   {
     TRACE_EVENT(kTensorApiCategory, "CpuPrep");
     Timer::LapScope cpu_prep_scope = prefill_timing.cpu_prep.Lap();
     LRT_TENSOR_RETURN_IF_ERROR(
         token_embedding.Lookup(input_tokens, absl::MakeSpan(embedded_input)));
 
-    LRT_TENSOR_RETURN_IF_ERROR(emb_per_layer_table.LookupPerLayer(
-        input_tokens, config.num_layers, config.per_layer_input_dim,
-        absl::MakeSpan(per_layer_tok_embs)));
+    LRT_TENSOR_RETURN_IF_ERROR(emb_per_layer_table.Lookup(
+        input_tokens, absl::MakeSpan(per_layer_tok_embs)));
   }
 
   {
@@ -315,11 +374,8 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     Timer::LapScope uploads_scope = prefill_timing.uploads.Lap();
     LRT_TENSOR_RETURN_IF_ERROR(
         runner.SetInput(inputs.embedded_input, embedded_input));
-
-    for (int l = 0; l < config.num_layers; ++l) {
-      LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(
-          inputs.per_layer_token_embeddings[l], per_layer_tok_embs[l]));
-    }
+    LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(
+        inputs.per_layer_token_embeddings, per_layer_tok_embs));
   }
 
   {
@@ -372,7 +428,8 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
 
   LockedBufferSpan<const float> token_embeddings =
       LockedBufferSpan<const float>::Empty();
-  std::vector<LockedBufferSpan<const float>> token_per_layer_embs;
+  LockedBufferSpan<const float> token_per_layer_embs =
+      LockedBufferSpan<const float>::Empty();
 
   {
     TRACE_EVENT(kTensorApiCategory, "CpuPrep");
@@ -380,10 +437,8 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
 
     LRT_TENSOR_ASSIGN_OR_RETURN(token_embeddings,
                                 token_embedding_table.Lookup(current_token));
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        token_per_layer_embs,
-        emb_per_layer_table.LookupPerLayer(current_token, config.num_layers,
-                                           config.per_layer_input_dim));
+    LRT_TENSOR_ASSIGN_OR_RETURN(token_per_layer_embs,
+                                emb_per_layer_table.Lookup(current_token));
 
     RopeCosSin(/*start=*/cache_len, /*seq_len=*/1, config.global_key_size,
                config.global_base_frequency, config.global_rope_proportion,
@@ -418,12 +473,10 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     LRT_TENSOR_RETURN_IF_ERROR(
         decode_runner.SetInput(decode_inputs.rope_local_sin, local_sin));
 
-    for (int l = 0; l < config.num_layers; ++l) {
-      absl::Span<const float> layer_ple_span = absl::MakeConstSpan(
-          token_per_layer_embs[l].data(), token_per_layer_embs[l].size());
-      LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
-          decode_inputs.per_layer_token_embeddings[l], layer_ple_span));
-    }
+    absl::Span<const float> per_layer_embs_span = absl::MakeConstSpan(
+        token_per_layer_embs.data(), token_per_layer_embs.size());
+    LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
+        decode_inputs.per_layer_token_embeddings, per_layer_embs_span));
 
     LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
         decode_inputs.sliding_attention_mask, sliding_mask));

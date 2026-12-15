@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tensor/examples/gemma4/gemma4_weights.h"
 
-#include <cstdint>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -45,7 +44,6 @@ using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatEq;
-using ::testing::HasSubstr;
 using ::testing::Pair;
 using ::testing::SizeIs;
 
@@ -56,7 +54,7 @@ constexpr int kNumGlobalWeights = 6;
 // Number of checkpoint tensors that are mapped for each layer.
 constexpr int kNumWeightsPerLayer = 17;
 
-// Small config used to slice the per-layer model projection.
+// Small config of the checkpoint loading test.
 Config SmallConfig() {
   Config config = Config::E2B();
   config.num_layers = 3;
@@ -70,24 +68,6 @@ std::vector<float> Iota(int count, float start = 0) {
   std::vector<float> values(count);
   std::iota(values.begin(), values.end(), start);
   return values;
-}
-
-// Builds the combined per-layer model projection of `config` holding
-// consecutive values, i.e. layer `l` holds the values starting at
-// `l * per_layer_input_dim * embed_dim`.
-TensorHandle CombinedProjection(const Config& config) {
-  return TensorHandle(
-      {.name = kProjectionName,
-       .type = Type::kFP32,
-       .shape = {config.num_layers, config.per_layer_input_dim,
-                 config.embed_dim},
-       .buffer = Iota(config.num_layers * config.per_layer_input_dim *
-                      config.embed_dim)});
-}
-
-std::string LayerProjectionName(int layer) {
-  return absl::StrCat("model.layers.", layer,
-                      ".per_layer_model_projection.weight");
 }
 
 TEST(GetGemma4WeightMappingTest, MapsGlobalWeightsWithoutLayers) {
@@ -159,7 +139,7 @@ TEST(Gemma4WeightHooksTest, LmHeadFallsBackToTiedEmbeddings) {
                            .buffer = std::vector<float>({1, 2, 3, 4})});
   LazyTensorMapping mapping =
       LazyTensorMapping({{"model.embed_tokens.weight", embeddings}})
-          .Register<Gemma4WeightHooks>(SmallConfig());
+          .Register<Gemma4WeightHooks>();
 
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle lm_head,
                                   mapping.Get("lm_head.weight"));
@@ -169,151 +149,18 @@ TEST(Gemma4WeightHooksTest, LmHeadFallsBackToTiedEmbeddings) {
 
 TEST(Gemma4WeightHooksTest, LmHeadFailsWithoutEmbeddings) {
   LazyTensorMapping mapping;
-  mapping.Register<Gemma4WeightHooks>(SmallConfig());
+  mapping.Register<Gemma4WeightHooks>();
 
   EXPECT_THAT(mapping.Get("lm_head.weight"),
               StatusIs(absl::StatusCode::kNotFound));
 }
 
-TEST(Gemma4WeightHooksTest, SlicesPerLayerModelProjection) {
-  const Config config = SmallConfig();
-  LazyTensorMapping mapping =
-      LazyTensorMapping({{kProjectionName, CombinedProjection(config)}})
-          .Register<Gemma4WeightHooks>(config);
-
-  const int layer_elements = config.per_layer_input_dim * config.embed_dim;
-  for (int layer = 0; layer < config.num_layers; ++layer) {
-    SCOPED_TRACE(absl::StrCat("layer ", layer));
-    const std::string name = LayerProjectionName(layer);
-    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle slice, mapping.Get(name));
-    EXPECT_EQ(slice.GetName(), name);
-    EXPECT_EQ(slice.GetType(), Type::kFP32);
-    EXPECT_THAT(slice.GetShape(),
-                ElementsAre(config.per_layer_input_dim, config.embed_dim));
-    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & buffer, slice.GetBuffer());
-    EXPECT_THAT(buffer.Lock().As<const float>(),
-                ElementsAreArray(Iota(layer_elements, layer * layer_elements)));
-  }
-}
-
-TEST(Gemma4WeightHooksTest, SlicesViewTheCombinedProjection) {
-  const Config config = SmallConfig();
-  LazyTensorMapping mapping =
-      LazyTensorMapping({{kProjectionName, CombinedProjection(config)}})
-          .Register<Gemma4WeightHooks>(config);
-
-  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle combined,
-                                  mapping.Get(kProjectionName));
-  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle slice,
-                                  mapping.Get(LayerProjectionName(1)));
-  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & combined_buffer,
-                                  combined.GetBuffer());
-  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & slice_buffer, slice.GetBuffer());
-
-  // The slice doesn't copy the data of the combined weight.
-  const int layer_elements = config.per_layer_input_dim * config.embed_dim;
-  auto slice_locked = slice_buffer.Lock();
-  auto combined_locked = combined_buffer.Lock();
-  EXPECT_EQ(slice_locked.data(),
-            combined_locked.data() + layer_elements * sizeof(float));
-}
-
-TEST(Gemma4WeightHooksTest, FailsForOutOfRangeLayers) {
-  const Config config = SmallConfig();
-  LazyTensorMapping mapping =
-      LazyTensorMapping({{kProjectionName, CombinedProjection(config)}})
-          .Register<Gemma4WeightHooks>(config);
-
-  EXPECT_THAT(mapping.Get(LayerProjectionName(config.num_layers)),
-              StatusIs(absl::StatusCode::kNotFound, HasSubstr("3 layers")));
-  EXPECT_THAT(mapping.Get(LayerProjectionName(-1)),
-              StatusIs(absl::StatusCode::kNotFound));
-}
-
-TEST(Gemma4WeightHooksTest, FailsForMalformedLayerNames) {
-  const Config config = SmallConfig();
-  LazyTensorMapping mapping =
-      LazyTensorMapping({{kProjectionName, CombinedProjection(config)}})
-          .Register<Gemma4WeightHooks>(config);
-
-  EXPECT_THAT(mapping.Get("model.layers.x.per_layer_model_projection.weight"),
-              StatusIs(absl::StatusCode::kNotFound));
-  EXPECT_THAT(mapping.Get("model.layers..per_layer_model_projection.weight"),
-              StatusIs(absl::StatusCode::kNotFound));
-  EXPECT_THAT(mapping.Get("model.layers.0.per_layer_projection.weight"),
-              StatusIs(absl::StatusCode::kNotFound));
-}
-
 TEST(Gemma4WeightHooksTest, FailsForUnknownWeights) {
   LazyTensorMapping mapping;
-  mapping.Register<Gemma4WeightHooks>(SmallConfig());
+  mapping.Register<Gemma4WeightHooks>();
 
   EXPECT_THAT(mapping.Get("model.unknown.weight"),
               StatusIs(absl::StatusCode::kNotFound));
-}
-
-TEST(Gemma4WeightHooksTest, FailsWithoutCombinedProjection) {
-  LazyTensorMapping mapping;
-  mapping.Register<Gemma4WeightHooks>(SmallConfig());
-
-  EXPECT_THAT(mapping.Get(LayerProjectionName(0)),
-              StatusIs(absl::StatusCode::kNotFound));
-}
-
-TEST(Gemma4WeightHooksTest, FailsForQuantizedCombinedProjection) {
-  const Config config = SmallConfig();
-  TensorHandle quantized(
-      {.name = kProjectionName,
-       .type = Type::kI8,
-       .shape = {config.num_layers, config.per_layer_input_dim,
-                 config.embed_dim},
-       .buffer = std::vector<int8_t>(
-           config.num_layers * config.per_layer_input_dim * config.embed_dim),
-       .quantization = std::make_shared<PerChannelAffineQuantization>(
-           std::vector<float>{1.0f}, std::vector<int64_t>{0})});
-  LazyTensorMapping mapping = LazyTensorMapping({{kProjectionName, quantized}})
-                                  .Register<Gemma4WeightHooks>(config);
-
-  EXPECT_THAT(mapping.Get(LayerProjectionName(0)),
-              StatusIs(absl::StatusCode::kUnimplemented));
-}
-
-TEST(Gemma4WeightHooksTest, FailsForTooSmallCombinedProjection) {
-  const Config config = SmallConfig();
-  // Only holds the first layer.
-  TensorHandle too_small(
-      {.name = kProjectionName,
-       .type = Type::kFP32,
-       .shape = {1, config.per_layer_input_dim, config.embed_dim},
-       .buffer = Iota(config.per_layer_input_dim * config.embed_dim)});
-  LazyTensorMapping mapping = LazyTensorMapping({{kProjectionName, too_small}})
-                                  .Register<Gemma4WeightHooks>(config);
-
-  EXPECT_THAT(mapping.Get(LayerProjectionName(0)), IsOk());
-  EXPECT_THAT(mapping.Get(LayerProjectionName(1)),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("too small to slice layer 1")));
-}
-
-TEST(Gemma4WeightHooksTest, FailsForLayersThatDontStartOnAByteBoundary) {
-  Config config = SmallConfig();
-  config.per_layer_input_dim = 1;
-  config.embed_dim = 3;
-  // 3 INT4 elements per layer, i.e. 1.5 bytes.
-  TensorHandle int4_projection(
-      {.name = kProjectionName,
-       .type = Type::kI4,
-       .shape = {config.num_layers, config.per_layer_input_dim,
-                 config.embed_dim},
-       // Each int4_t packs 2 values: 5 hold the 3 * 3 = 9 elements.
-       .buffer = std::vector<int4_t>(5)});
-  LazyTensorMapping mapping =
-      LazyTensorMapping({{kProjectionName, int4_projection}})
-          .Register<Gemma4WeightHooks>(config);
-
-  EXPECT_THAT(
-      mapping.Get(LayerProjectionName(0)),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("byte boundary")));
 }
 
 TEST(FallbackBF16ToFp32HooksTest, ConvertsBF16Weights) {
@@ -359,7 +206,7 @@ TEST(Gemma4WeightsTest, LoadsCheckpointWithMappingAndHooks) {
            .buffer = std::vector<bf16_t>({1, 2, 3, 4})},
           {.name = "model.language_model.per_layer_model_projection.weight",
            .type = Type::kFP32,
-           .shape = {config.num_layers, config.per_layer_input_dim,
+           .shape = {config.num_layers * config.per_layer_input_dim,
                      config.embed_dim},
            .buffer = Iota(projection_elements)},
       },
@@ -369,7 +216,7 @@ TEST(Gemma4WeightsTest, LoadsCheckpointWithMappingAndHooks) {
   LazyTensorMapping mapping =
       LazyTensorMapping(GetGemma4WeightMapping(config.num_layers),
                         std::move(loader))
-          .Register<Gemma4WeightHooks>(config)
+          .Register<Gemma4WeightHooks>()
           .Register<FallbackBF16ToFp32Hooks>();
 
   // The checkpoint doesn't hold the LM head, which is tied to the BF16
@@ -381,13 +228,16 @@ TEST(Gemma4WeightsTest, LoadsCheckpointWithMappingAndHooks) {
   EXPECT_THAT(lm_head_buffer.Lock().As<const float>(),
               ElementsAre(FloatEq(1), FloatEq(2), FloatEq(3), FloatEq(4)));
 
-  // The checkpoint only holds the combined per-layer model projection.
-  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle layer2,
-                                  mapping.Get(LayerProjectionName(2)));
-  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & layer2_buffer, layer2.GetBuffer());
-  const int layer_elements = config.per_layer_input_dim * config.embed_dim;
-  EXPECT_THAT(layer2_buffer.Lock().As<const float>(),
-              ElementsAreArray(Iota(layer_elements, 2 * layer_elements)));
+  // The per-layer model projection of all the layers is a single weight.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle projection,
+                                  mapping.Get(kProjectionName));
+  EXPECT_THAT(projection.GetShape(),
+              ElementsAre(config.num_layers * config.per_layer_input_dim,
+                          config.embed_dim));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & projection_buffer,
+                                  projection.GetBuffer());
+  EXPECT_THAT(projection_buffer.Lock().As<const float>(),
+              ElementsAreArray(Iota(projection_elements)));
 }
 
 }  // namespace

@@ -88,6 +88,7 @@ cc_test(
         "//tensor/examples/ops/transformer:transformer_ops_xnnpack",
         "//tensor/examples/utils:tensor_mapping",
         "//tensor/runners/xnnpack:runner",
+        "//tensor/utils:macros",
         "//tensor/utils:matchers",
         "//tflite/delegates/xnnpack:weight_cache",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -103,7 +104,6 @@ cc_library(
     srcs = ["gemma4_weights.cc"],
     hdrs = ["gemma4_weights.h"],
     deps = [
-        ":gemma4_config",
         "//tensor",
         "//tensor:buffer",
         "//tensor:datatypes",

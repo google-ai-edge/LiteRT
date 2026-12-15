@@ -22,7 +22,6 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/tensor.h"
 
@@ -37,24 +36,10 @@ absl::flat_hash_map<std::string, std::string> GetGemma4WeightMapping(
 //
 // - "lm_head.weight" falls back to the tied embedding weights
 //   ("model.embed_tokens.weight").
-// - The combined per-layer model projection weight matrix
-//   ("model.per_layer_model_projection.weight") of shape
-//   [num_layers, per_layer_input_dim, embed_dim] is sliced into individual
-//   per-layer 2D weight tensors
-//   ("model.layers.<l>.per_layer_model_projection.weight") of shape
-//   [per_layer_input_dim, embed_dim] for each layer `l`.
 class Gemma4WeightHooks : public TensorMappingHooks {
  public:
-  explicit Gemma4WeightHooks(const Config& config = {}) : config_(config) {}
-
   absl::StatusOr<TensorHandle> OnNotFound(
       TensorMapping& mapping, absl::string_view model_name) override;
-
- private:
-  absl::StatusOr<TensorHandle> SlicePerLayerModelProjection(
-      TensorMapping& mapping, absl::string_view model_name, int layer);
-
-  Config config_;
 };
 
 // Mapping hooks that convert BF16 weights to FP32.
