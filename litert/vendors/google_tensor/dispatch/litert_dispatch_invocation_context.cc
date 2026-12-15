@@ -495,7 +495,8 @@ LiteRtStatus LiteRtDispatchInvocationContextT::InvokeAsync(
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   if (const auto& options = device_context_->GetGoogleTensorPrivilegedOptions();
       options.has_value()) {
-    use_vendor_preferred_fence = options->use_vendor_preferred_fence;
+    use_vendor_preferred_fence =
+        options->use_vendor_preferred_fence.value_or(false);
   }
 #endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   if (use_vendor_preferred_fence) {
