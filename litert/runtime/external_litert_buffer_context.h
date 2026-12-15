@@ -15,7 +15,9 @@
 #ifndef ODML_LITERT_LITERT_RUNTIME_EXTERNAL_LITERT_BUFFER_CONTEXT_H_
 #define ODML_LITERT_LITERT_RUNTIME_EXTERNAL_LITERT_BUFFER_CONTEXT_H_
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -145,6 +147,20 @@ class LiteRtExternalLiteRtBufferContextT : public TfLiteExternalContext {
   inline litert::Expected<LiteRtTensorBufferPtr> GetTensorBuffer(
       const TfLiteTensor* tensor) {
     return GetTensorBuffer(reinterpret_cast<const TfLiteOpaqueTensor*>(tensor));
+  }
+
+  // Monotonically increasing counter incremented whenever a tensor buffer is
+  // registered or unregistered.
+  uint64_t registration_generation() const { return registration_generation_; }
+
+  // Invalidates cached `TfLiteOpaqueTensor* -> LiteRtTensorBufferT*` pointer
+  // lookups (for example across `AllocateTensors()` if a subgraph tensor vector
+  // could have been resized). `tensor_buffers_` keyed by stable
+  // `TfLiteTensorIdentifier` remains intact.
+  void InvalidateTensorPointerCache() {
+    fast_l1_cache_ = {};
+    fast_ptr_to_buffer_.clear();
+    tensor_id_to_ptr_.clear();
   }
 
   // Creates a tensor buffer for the given tensor.
@@ -345,6 +361,21 @@ class LiteRtExternalLiteRtBufferContextT : public TfLiteExternalContext {
                      litert::internal::TensorIdentifierHash,
                      litert::internal::TensorIdentifierEqual>
       tensor_buffers_;
+
+  static constexpr size_t kFastL1CacheSlots = 512;
+  struct FastL1Entry {
+    const TfLiteOpaqueTensor* tensor = nullptr;
+    LiteRtTensorBufferT* buffer = nullptr;
+  };
+  std::array<FastL1Entry, kFastL1CacheSlots> fast_l1_cache_{};
+  std::unordered_map<const TfLiteOpaqueTensor*, LiteRtTensorBufferT*>
+      fast_ptr_to_buffer_;
+  std::unordered_map<litert::internal::TfLiteTensorIdentifier,
+                     const TfLiteOpaqueTensor*,
+                     litert::internal::TensorIdentifierHash,
+                     litert::internal::TensorIdentifierEqual>
+      tensor_id_to_ptr_;
+  uint64_t registration_generation_ = 0;
 
   LiteRtExternalLiteRtBufferContextT(
       const LiteRtExternalLiteRtBufferContextT&) = delete;
