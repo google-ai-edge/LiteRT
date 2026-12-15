@@ -127,28 +127,29 @@ The Tier L loop therefore runs as follows:
     **Balanced** = minimal promotions needed to pass the bound, **Quality** =
     generous promotion of all flagged-fragile blocks to INT8. `no_quantize`
     float skips remain a last resort at this tier.
-6.  **Optional INT2 demotion axis (aggressive size targets only)**: LiteRT Quantizer ships
-    INT2 weight presets (`dynamic_wi2b32_afp32`, `dynamic_wi2b64_afp32`,
-    channelwise and Hadamard-rotation variants), extending the granularity
-    ladder downward: `int2 b32 → int4 b64 → int4 b32 → int8 channelwise`.
-    If the INT4 baseline passes its bound with clear headroom and the user
-    needs deeper compression, run a SHORT demotion pass: take the blocks
-    that proved most robust during promotion (never the embedding table, LM
-    head, or first/last decoder blocks), demote them to INT2 blockwise-32
-    with a Hadamard/GPTQ algorithm upgrade, batched with bisection, gated on
-    the same stopping metric. Expect a much higher revert rate than INT4 —
-    budget at most ~2 validations for this axis and abandon it on the first
-    failed bisection.
-    *   **Runtime-support caveat**: XNNPACK's blockwise kernels (QB4W)
-        cover INT4 only — there is no INT2 CPU kernel path, so INT2 ops
-        fall back to reference/dequant execution. INT2 therefore buys
-        SIZE, not CPU latency, and may regress latency versus INT4.
-        Delegate support evolves, so verify what your installed runtime
+6.  **Optional INT2 demotion axis (aggressive size targets only)**: LiteRT
+    Quantizer ships channelwise INT2 weight presets for `FULLY_CONNECTED`
+    decoder blocks (`dynamic_wi2c_afp32`, `dynamic_wi2c_hr_afp32`), extending
+    the granularity ladder downward: `int2 channelwise → int4 b64 → int4 b32 →
+    int8 channelwise`. (`dynamic_wi2b32_afp32` and `dynamic_wi2b64_afp32`
+    apply to `EMBEDDING_LOOKUP` only and skip `FULLY_CONNECTED`.) If the INT4
+    baseline passes its bound with clear headroom and the user needs deeper
+    compression, run a SHORT demotion pass: take the blocks that proved most
+    robust during promotion (never the embedding table, LM head, or first/last
+    decoder blocks), demote them to INT2 channelwise (e.g.,
+    `dynamic_wi2c_afp32` or `dynamic_wi2c_hr_afp32`), batched with bisection,
+    gated on the same stopping metric. Expect a much higher revert rate than
+    INT4 — budget at most ~2 validations for this axis and abandon it on the
+    first failed bisection.
+    *   **Runtime-support caveat**: XNNPACK delegates channelwise INT2
+        `FULLY_CONNECTED` (`xnn_datatype_qcint2`, when input channels are a
+        multiple of 4), whereas XNNPACK's blockwise kernels (QB4W) cover INT4
+        only. Delegate support evolves, so verify what your installed runtime
         actually delegates at search time. The deployment-faithful stopping
-        metric (see `experiment_runner.md`) automatically measures the
-        fallback path's numerics, but you MUST benchmark latency per
-        `latency_benchmarking.md` before recommending an INT2 profile, and
-        state the delegation status in the report.
+        metric (see `experiment_runner.md`) measures the active runtime path's
+        numerics, and you MUST benchmark latency per `latency_benchmarking.md`
+        before recommending an INT2 profile and state the delegation status in
+        the report.
 
 ## 5. Memory Guardrails (All Tiers)
 

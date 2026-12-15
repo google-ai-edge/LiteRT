@@ -96,6 +96,53 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         output_tolerance,
     )
 
+  @parameterized.named_parameters(
+      # `*_i4rangedvalues_fc.tflite` weights span INT4-range values with
+      # `in_features=128`, so 2-bit min-max quantization has higher baseline
+      # error (~0.16 / ~21.1 tensorwise, ~0.25 / ~32.8 channelwise). Bounds sit
+      # just above those measured MSEs.
+      dict(
+          testcase_name='tensorwise',
+          model='tensor_i4rangedvalues_fc.tflite',
+          granularity=qtyping.QuantGranularity.TENSORWISE,
+          weight_tolerance=0.2,
+          output_tolerance=25.0,
+      ),
+      dict(
+          testcase_name='channelwise',
+          model='channel_i4rangedvalues_fc.tflite',
+          granularity=qtyping.QuantGranularity.CHANNELWISE,
+          weight_tolerance=0.3,
+          output_tolerance=36.0,
+      ),
+  )
+  def test_int2_weight_only_quantization_accuracy_and_size_within_tolerance(
+      self,
+      model: str,
+      granularity: qtyping.QuantGranularity,
+      weight_tolerance: float,
+      output_tolerance: float,
+  ):
+    model_path = pathlib.Path(_TEST_MODEL_FOLDER) / model
+    op_config = _OpQuantConfig(
+        weight_tensor_config=_TensorQuantConfig(
+            num_bits=2,
+            symmetric=True,
+            granularity=granularity,
+        ),
+        compute_precision=_ComputePrecision.FLOAT,
+        explicit_dequantize=True,
+    )
+    self.assert_quantization_accuracy_and_size(
+        _AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        model_path,
+        self._op_name,
+        op_config,
+        expected_model_size_reduction=85,
+        weight_tolerance=weight_tolerance,
+        output_tolerance=output_tolerance,
+    )
+
   def test_blockwise_dequantized_weight_recovery_accuracy_and_size(self):
     model = 'blockwise_i4rangedvalues_fc.tflite'
     model_path = pathlib.Path(_TEST_MODEL_FOLDER) / model

@@ -231,18 +231,7 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
     # The signature of `embedding_lookup.tflite` has no outputs, so
     # `validate()` would not compare the lookup results. Look up every row of
     # the quantized model instead.
-    interpreter = tfl_interpreter_utils.create_tfl_interpreter(quantized_model)
-    lookup_results = []
-    for row in range(len(table)):
-      tfl_interpreter_utils.invoke_interpreter_once(
-          interpreter, [np.array([row], dtype=np.int32)]
-      )
-      lookup_results.append(
-          interpreter.get_tensor(interpreter.get_output_details()[0]['index'])
-      )
-    self.assertLess(
-        np.mean((np.concatenate(lookup_results) - table) ** 2), 1e-4
-    )
+    self._assert_lookup_mse_below(quantized_model, table, max_mse=1e-4)
 
   @parameterized.named_parameters(
       dict(
@@ -306,6 +295,48 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
         if name.endswith(suffix):
           rotation_matrix_types[suffix] = tensor.type
     self.assertEqual(rotation_matrix_types, expected_rotation_matrix_types)
+
+  def test_dynamic_wi2b32_afp32_embedding_lookup_succeeds(self):
+    table = (
+        np.random.default_rng(77)
+        .normal(0.0, 0.25, size=(16, 64))
+        .astype(np.float32)
+    )
+    qt = quantizer.Quantizer(self._create_embedding_model(table))
+    qt.add_dynamic_config(
+        regex='.*',
+        operation_name=_OpName.EMBEDDING_LOOKUP,
+        num_bits=2,
+        granularity=qtyping.QuantGranularity.BLOCKWISE_32,
+    )
+    quantized_bytes = qt.quantize().quantized_model
+    self.assertIsNotNone(quantized_bytes)
+    quantized_model = tfl_flatbuffer_utils.read_model(quantized_bytes)
+    subgraph = quantized_model.subgraphs[0]
+    (q_table_tensor,) = [
+        t for t in subgraph.tensors if t.type == qtyping.TensorType.INT2
+    ]
+    self.assertLen(quantized_model.buffers[q_table_tensor.buffer].data, 256)
+    self.assertEqual(
+        q_table_tensor.quantization.detailsType,
+        qtyping.QuantizationDetails.BlockwiseQuantization,
+    )
+    self.assertEqual(q_table_tensor.quantization.details.blockSize, 32)
+    self._assert_lookup_mse_below(quantized_bytes, table, max_mse=3e-2)
+
+  def _assert_lookup_mse_below(
+      self, quantized_model: bytes, table: np.ndarray, max_mse: float
+  ) -> None:
+    interpreter = tfl_interpreter_utils.create_tfl_interpreter(quantized_model)
+    output_idx = interpreter.get_output_details()[0]['index']
+    lookup_results = []
+    for row in range(len(table)):
+      tfl_interpreter_utils.invoke_interpreter_once(
+          interpreter, [np.array([row], dtype=np.int32)]
+      )
+      lookup_results.append(interpreter.get_tensor(output_idx))
+    mse = float(np.mean((np.concatenate(lookup_results) - table) ** 2))
+    self.assertLess(mse, max_mse)
 
   def _create_embedding_model(self, table: np.ndarray) -> str:
     """Writes `embedding_lookup.tflite` with its `[16, 8]` table replaced.
