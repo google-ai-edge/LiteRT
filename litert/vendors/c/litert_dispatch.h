@@ -68,6 +68,13 @@ typedef enum LiteRtDispatchExecutableType {
   kLiteRtDispatchExecutableTypeTfliteModel = 4,  // TFLite model
 } LiteRtDispatchExecutableType;
 
+/// @note This concrete type is part of the public API and is ABI stable.
+///
+/// The layout is frozen: do not add, remove, reorder or resize fields. The
+/// struct has no size or version field, so a Dispatch library built against a
+/// larger definition cannot tell how many bytes an older runtime passed, and
+/// reading or copying the extra bytes is out of bounds. Pass new information
+/// through a separate struct that starts with LiteRtAbiHeader instead.
 typedef struct LiteRtMemBuffer {
   int fd;  // File descriptor for an mmapped buffer, -1 if unused.
   const void* base_addr;  // Base address of the buffer.
@@ -77,6 +84,25 @@ typedef struct LiteRtMemBuffer {
   // absolute fd offset when fd-backed loading is used.
   size_t alloc_base_file_offset;
 } LiteRtMemBuffer;
+
+// ABI compatibility check for LiteRtMemBuffer.
+//
+// Note: Please get review from the LiteRT ABI compatibility team when you make
+// changes to this struct.
+#if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
+    __SIZEOF_POINTER__ == 8
+static_assert(sizeof(LiteRtMemBuffer) == 40, "LiteRtMemBuffer size mismatch");
+static_assert(offsetof(LiteRtMemBuffer, fd) == 0,
+              "LiteRtMemBuffer fd offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, base_addr) == 8,
+              "LiteRtMemBuffer base_addr offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, offset) == 16,
+              "LiteRtMemBuffer offset offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, size) == 24,
+              "LiteRtMemBuffer size offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, alloc_base_file_offset) == 32,
+              "LiteRtMemBuffer alloc_base_file_offset offset mismatch");
+#endif  // __cplusplus
 
 // Initialize the Dispatch API runtime.
 //
