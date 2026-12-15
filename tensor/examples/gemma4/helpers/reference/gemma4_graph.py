@@ -106,7 +106,7 @@ def _gemma4_graph(
     rope_local_sin: np.ndarray | None = None,
     key_caches: list[np.ndarray] | None = None,
     value_caches: list[np.ndarray] | None = None,
-    per_layer_token_embeddings: list[np.ndarray] | None = None,
+    per_layer_token_embeddings: np.ndarray | None = None,
     num_layers: int = 2,
     embed_dim: int = 4,
     head_dim: int = 4,
@@ -142,8 +142,9 @@ def _gemma4_graph(
     rope_local_sin: Sine positional embeddings for local attention layers.
     key_caches: List of input key cache arrays for each layer.
     value_caches: List of input value cache arrays for each layer.
-    per_layer_token_embeddings: List of per-layer token embedding arrays for
-      each layer.
+    per_layer_token_embeddings: Per-layer token embeddings of every layer, of
+      shape `(batch_size, seq_len, num_layers * per_layer_input_dim)`. Required
+      when `per_layer_input_dim > 0`; ignored (may be `None`) otherwise.
     num_layers: Total number of transformer layers in the model.
     embed_dim: Dimensionality of the model embedding and hidden states.
     head_dim: Dimensionality of each attention head.
@@ -190,6 +191,30 @@ def _gemma4_graph(
       attention_pattern_size,
   )
 
+  # The per-layer inputs of all the layers, computed at once as
+  # `(batch_size, seq_len, num_layers, per_layer_input_dim)`.
+  per_layer_inputs = None
+  if per_layer_input_dim > 0:
+    if per_layer_token_embeddings is None:
+      raise ValueError(
+          "per_layer_token_embeddings is required when per_layer_input_dim > 0."
+      )
+    batch_size, seq_len, _ = embedded_input.shape
+    per_layer_shape = (batch_size, seq_len, num_layers, per_layer_input_dim)
+    proj_w = weights["model.per_layer_model_projection.weight"]
+    proj_out = np.matmul(embedded_input, proj_w.T).reshape(per_layer_shape)
+
+    norm_w = weights["model.per_layer_projection_norm.weight"]
+    _, normed_proj = rmsnorm.rms_norm(proj_out, scale=norm_w, eps=rms_norm_eps)
+
+    sqrt_per_layer_dim = np.sqrt(float(per_layer_input_dim))
+    scaled_tok_emb = (
+        per_layer_token_embeddings.reshape(per_layer_shape) * sqrt_per_layer_dim
+    )
+
+    rsqrt_2 = 1.0 / np.sqrt(2.0)
+    per_layer_inputs = (normed_proj + scaled_tok_emb) * rsqrt_2
+
   computed_keys = [None] * num_layers
   computed_values = [None] * num_layers
 
@@ -223,33 +248,8 @@ def _gemma4_graph(
         else None
     )
     pli = None
-    if per_layer_input_dim > 0:
-      assert (
-          per_layer_token_embeddings is not None
-          and layer_idx < len(per_layer_token_embeddings)
-          and per_layer_token_embeddings[layer_idx] is not None
-      ), (
-          f"per_layer_token_embeddings required for layer {layer_idx} when"
-          " per_layer_input_dim > 0"
-      )
-      proj_w = weights[
-          f"model.layers.{layer_idx}.per_layer_model_projection.weight"
-      ]
-      proj_out = np.matmul(embedded_input, proj_w.T)
-
-      norm_w = weights["model.per_layer_projection_norm.weight"]
-      _, normed_proj = rmsnorm.rms_norm(
-          proj_out, scale=norm_w, eps=rms_norm_eps
-      )
-
-      sqrt_per_layer_dim = np.sqrt(float(per_layer_input_dim))
-      scaled_tok_emb = (
-          per_layer_token_embeddings[layer_idx] * sqrt_per_layer_dim
-      )
-
-      sum_emb = normed_proj + scaled_tok_emb
-      rsqrt_2 = 1.0 / np.sqrt(2.0)
-      pli = sum_emb * rsqrt_2
+    if per_layer_inputs is not None:
+      pli = per_layer_inputs[:, :, layer_idx, :]
 
     layer_out, updated_k, updated_v, k_untiled, v_untiled = (
         transformer.transformer_layer(
@@ -535,11 +535,9 @@ def _generate_expected_values_for_per_layer_inputs_graph_test() -> None:
       dtype=np.float32,
   )
   weights = _create_test_weights(num_layers=2)
-  weights["model.layers.0.per_layer_model_projection.weight"] = np.array(
-      [[0.1, 0.2, 0.3, 0.4], [0.1, 0.2, 0.3, 0.4]], dtype=np.float32
-  )
-  weights["model.layers.1.per_layer_model_projection.weight"] = np.array(
-      [[0.1, 0.2, 0.3, 0.4], [0.1, 0.2, 0.3, 0.4]], dtype=np.float32
+  # The 2 rows of layer 0, then the 2 rows of layer 1.
+  weights["model.per_layer_model_projection.weight"] = np.array(
+      [[0.1, 0.2, 0.3, 0.4]] * 4, dtype=np.float32
   )
   weights["model.per_layer_projection_norm.weight"] = np.ones(
       (2,), dtype=np.float32
@@ -557,10 +555,10 @@ def _generate_expected_values_for_per_layer_inputs_graph_test() -> None:
         (4,), dtype=np.float32
     )
 
-  per_layer_token_embeddings = [
-      np.array([[[0.1, 0.2], [0.3, 0.4]]], dtype=np.float32),
-      np.array([[[0.5, 0.6], [0.7, 0.8]]], dtype=np.float32),
-  ]
+  # Token 0 then token 1, each holding the embeddings of layer 0 then layer 1.
+  per_layer_token_embeddings = np.array(
+      [[[0.1, 0.2, 0.5, 0.6], [0.3, 0.4, 0.7, 0.8]]], dtype=np.float32
+  )
 
   logits, _, _ = _gemma4_graph(
       embedded_input=embedded_input,
@@ -750,8 +748,9 @@ def _generate_expected_values_for_per_layer_inputs_with_projection_graph_test() 
   norm_w_data = np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32)
 
   weights = _create_test_weights(num_layers=2)
-  weights["model.layers.0.per_layer_model_projection.weight"] = proj_w_data
-  weights["model.layers.1.per_layer_model_projection.weight"] = proj_w_data
+  weights["model.per_layer_model_projection.weight"] = np.concatenate(
+      [proj_w_data, proj_w_data]
+  )
   weights["model.per_layer_projection_norm.weight"] = norm_w_data
 
   for l in range(2):
@@ -766,10 +765,7 @@ def _generate_expected_values_for_per_layer_inputs_with_projection_graph_test() 
         (4,), dtype=np.float32
     )
 
-  layer_emb_data = [
-      np.full((1, 2, 4), 0.1, dtype=np.float32),
-      np.full((1, 2, 4), 0.1, dtype=np.float32),
-  ]
+  layer_emb_data = np.full((1, 2, 8), 0.1, dtype=np.float32)
 
   logits, _, _ = _gemma4_graph(
       embedded_input=embedded_input,
@@ -816,6 +812,93 @@ def _generate_expected_values_for_last_token_logits_only_graph_test() -> None:
   utils.cpp_print("Value Cache Layer 1:", vc[1])
 
 
+def _generate_expected_values_for_per_layer_inputs_distinct_rows_graph_test() -> (
+    None
+):
+  """Generates the expected results for distinct per-layer projection rows.
+
+  Every row of the projection and every per-layer weight differ, which catches
+  mixed up layers or channels in the per-layer inputs. Two batches check the
+  batched slicing. Layer 1 is global and uses the local inputs.
+  """
+  print("\n=== Per-Layer Inputs With Distinct Rows Graph ===")
+  embedded_input = np.array(
+      [
+          [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
+          [[-1.0, 0.5, 2.0, -3.0], [4.0, -2.0, 1.0, 0.5]],
+      ],
+      dtype=np.float32,
+  )
+  sliding_mask = np.array([[[[0.0, -1e9], [0.0, 0.0]]]], dtype=np.float32)
+  cos = np.array(
+      [[[[0.8660254, 0.5, 0.8660254, 0.5], [0.7071068, 0.0, 0.7071068, 0.0]]]],
+      dtype=np.float32,
+  )
+  sin = np.array(
+      [[[[0.5, 0.8660254, 0.5, 0.8660254], [0.7071068, 1.0, 0.7071068, 1.0]]]],
+      dtype=np.float32,
+  )
+  weights = dict(_create_test_weights(num_layers=2))
+  # The 2 rows of layer 0, then the 2 rows of layer 1. They are exact int8
+  # values times the per-row scales {1/64, 1/32, 1/128, 1/64}, so that the
+  # quantized C++ test can reuse them.
+  weights["model.per_layer_model_projection.weight"] = np.array(
+      [
+          [8.0 / 64, -4.0 / 64, 12.0 / 64, 2.0 / 64],
+          [-3.0 / 32, 5.0 / 32, 0.0 / 32, 8.0 / 32],
+          [40.0 / 128, 4.0 / 128, -16.0 / 128, -20.0 / 128],
+          [4.0 / 64, 14.0 / 64, 6.0 / 64, -12.0 / 64],
+      ],
+      dtype=np.float32,
+  )
+  weights["model.per_layer_projection_norm.weight"] = np.array(
+      [1.2, 0.8], dtype=np.float32
+  )
+  weights["model.layers.0.per_layer_input_gate.weight"] = np.array(
+      [[0.5, 0.0, 0.25, 0.0], [0.0, 0.5, 0.0, -0.25]], dtype=np.float32
+  )
+  weights["model.layers.1.per_layer_input_gate.weight"] = np.array(
+      [[0.3, -0.2, 0.0, 0.1], [0.1, 0.0, 0.4, 0.0]], dtype=np.float32
+  )
+  weights["model.layers.0.per_layer_projection.weight"] = np.array(
+      [[1.0, 0.0], [0.0, 1.0], [0.5, 0.0], [0.0, 0.5]], dtype=np.float32
+  )
+  weights["model.layers.1.per_layer_projection.weight"] = np.array(
+      [[0.2, 0.7], [-0.5, 0.3], [0.4, 0.0], [0.0, -0.6]], dtype=np.float32
+  )
+  weights["model.layers.0.post_per_layer_input_norm.weight"] = np.ones(
+      (4,), dtype=np.float32
+  )
+  weights["model.layers.1.post_per_layer_input_norm.weight"] = np.array(
+      [1.1, 0.9, 1.0, 1.2], dtype=np.float32
+  )
+
+  # Each token holds the embeddings of layer 0 then layer 1.
+  per_layer_token_embeddings = np.array(
+      [
+          [[0.1, 0.2, 0.5, 0.6], [0.3, 0.4, 0.7, 0.8]],
+          [[-0.2, 0.3, 0.1, -0.4], [0.6, -0.1, 0.2, 0.05]],
+      ],
+      dtype=np.float32,
+  )
+
+  logits, _, _ = _gemma4_graph(
+      embedded_input=embedded_input,
+      weights=weights,
+      global_attention_mask=sliding_mask,
+      sliding_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
+      rope_local_cos=cos,
+      rope_local_sin=sin,
+      per_layer_token_embeddings=per_layer_token_embeddings,
+      per_layer_input_dim=2,
+      num_layers=2,
+      attention_pattern_size=2,
+  )
+  utils.cpp_print("Logits (per-layer inputs with distinct rows):", logits)
+
+
 def main() -> None:
   _generate_expected_values_for_default_gemma4_graph_test()
   _generate_expected_values_for_global_layer_graph_test()
@@ -827,6 +910,7 @@ def main() -> None:
   _generate_expected_values_for_disabled_post_norms_graph_test()
   _generate_expected_values_for_attn_logits_soft_cap_graph_test()
   _generate_expected_values_for_last_token_logits_only_graph_test()
+  _generate_expected_values_for_per_layer_inputs_distinct_rows_graph_test()
 
 
 if __name__ == "__main__":

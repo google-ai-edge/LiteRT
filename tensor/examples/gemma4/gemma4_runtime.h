@@ -100,8 +100,7 @@ Gemma4Inputs<ToMixins...> ChangeMixinsTo(
     const Gemma4Inputs<Mixins...>& inputs) {
   return Gemma4Inputs<ToMixins...>{
       .embedded_input = inputs.embedded_input,
-      .per_layer_token_embeddings = {inputs.per_layer_token_embeddings.begin(),
-                                     inputs.per_layer_token_embeddings.end()},
+      .per_layer_token_embeddings = inputs.per_layer_token_embeddings,
       .global_attention_mask = inputs.global_attention_mask,
       .sliding_attention_mask = inputs.sliding_attention_mask,
       .rope_global_cos = inputs.rope_global_cos,

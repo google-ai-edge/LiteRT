@@ -138,14 +138,14 @@ absl::flat_hash_map<std::string, TensorHandle> CreateWeights(
         {config.hidden_dim, embed});
     add(absl::StrCat(prefix, ".mlp.down_proj.weight"),
         {embed, config.hidden_dim});
-    add(absl::StrCat(prefix, ".per_layer_model_projection.weight"),
-        {ple, embed});
     add(absl::StrCat(prefix, ".per_layer_input_gate.weight"), {ple, embed});
     add(absl::StrCat(prefix, ".per_layer_projection.weight"), {embed, ple});
     add(absl::StrCat(prefix, ".post_per_layer_input_norm.weight"), {embed},
         0.1f, 1.0f);
     add(absl::StrCat(prefix, ".layer_scalar"), {1}, 0.1f, 1.0f);
   }
+  add("model.per_layer_model_projection.weight",
+      {config.num_layers * ple, embed});
   add("model.per_layer_projection_norm.weight", {ple}, 0.1f, 1.0f);
   add("model.norm.weight", {embed}, 0.1f, 1.0f);
   add("model.embed_tokens.weight", {config.vocab_size, embed}, 1.0f);
@@ -208,6 +208,35 @@ absl::StatusOr<std::vector<float>> LastTokenLogits(
 template <class Backend>
 class Gemma4RuntimeTest : public ::testing::Test {};
 TYPED_TEST_SUITE(Gemma4RuntimeTest, TestBackends, TestBackendNames);
+
+TYPED_TEST(Gemma4RuntimeTest, PrefillRejectsEmbeddingTablesOfOtherWidths) {
+  using Tag = typename TypeParam::Tag;
+  using Runner = typename TypeParam::Runner;
+
+  const Config config = TinyConfig();
+  const std::vector<int32_t> prompt = {2, 5, 7};
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TinyModel model, CreateTinyModel(config));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      BuiltGraphs graphs,
+      BuildModelGraphs<Tag>(config, static_cast<int>(prompt.size()),
+                            model.weights));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Runner runner, Runner::Create(graphs.prefill_outputs.GetAllHandles()));
+
+  // The token embedding table (8 wide) is narrower than the per-layer
+  // embeddings (16 wide) and the other way around.
+  PrefillTiming timing;
+  EXPECT_THAT(ExecutePrefillPass(runner, graphs.prefill_inputs,
+                                 graphs.prefill_outputs, config, prompt,
+                                 *model.token_embedding,
+                                 *model.token_embedding, timing),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ExecutePrefillPass(runner, graphs.prefill_inputs,
+                                 graphs.prefill_outputs, config, prompt,
+                                 *model.per_layer_embedding,
+                                 *model.per_layer_embedding, timing),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
 
 TYPED_TEST(Gemma4RuntimeTest, SlidingWindowDecodeMatchesFullSequencePrefill) {
   using Tag = typename TypeParam::Tag;
@@ -299,6 +328,27 @@ TYPED_TEST(Gemma4RuntimeTest, SlidingWindowDecodeMatchesFullSequencePrefill) {
       EXPECT_EQ(host_key_caches[1]->len(), cache_len);
     }
   }
+}
+
+TEST(CreateGemma4InputsTest, RejectsInvalidOrOverflowingPerLayerDim) {
+  Config config = TinyConfig();
+  config.num_layers = 100000;
+  config.per_layer_input_dim = 100000;
+  EXPECT_THAT(CreateGemma4Inputs(config, /*input_seq_len=*/1,
+                                 /*kv_cache_len=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  config = TinyConfig();
+  config.per_layer_input_dim = -1;
+  EXPECT_THAT(CreateGemma4Inputs(config, /*input_seq_len=*/1,
+                                 /*kv_cache_len=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  config = TinyConfig();
+  config.num_layers = -1;
+  EXPECT_THAT(CreateGemma4Inputs(config, /*input_seq_len=*/1,
+                                 /*kv_cache_len=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(CheckSlidingWindowSizeTest, RejectsASlidingWindowOfOneToken) {

@@ -53,7 +53,8 @@ int32_t GemmaEmbeddingTable::ClampTokenId(int32_t token_id) const {
 
 absl::Status GemmaEmbeddingTable::Lookup(absl::Span<const int32_t> token_ids,
                                          absl::Span<float> output) const {
-  if (output.size() < token_ids.size() * static_cast<size_t>(emb_dim_)) {
+  if (emb_dim_ <= 0 ||
+      token_ids.size() > output.size() / static_cast<size_t>(emb_dim_)) {
     return absl::InvalidArgumentError(
         "Output buffer is smaller than requested lookup size");
   }
