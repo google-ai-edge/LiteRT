@@ -250,6 +250,129 @@ private final class AsyncResultBox<T>: @unchecked Sendable {
   var result: Result<T, Error>?
 }
 
+// Removes the temporary folder MPSGraph leaves behind when it loads a CoreAI
+// function.
+//
+// When a CoreAI function runs partly on the GPU, `AIModel.loadFunction` has
+// MPSGraph write the function's Neural Engine region, constants included (about
+// 1 GB for Gemma 4 E2B), to
+// `<user temp>/com.apple.MetalPerformanceShadersGraph/mpsgraph-<pid>-<date>-<n>/`
+// as input for the Neural Engine compiler, on every load, cold or warm.
+// MPSGraph deletes the folder only in `-[MPSGraphExecutable dealloc]`, so a
+// process that ends without releasing the model (killed, crashed, or quitting
+// without tearing it down) leaves it behind, about 1 GB per load. Nothing reads
+// the folder after the load, so the bridge deletes it right after
+// `loadFunction` returns.
+//
+// Only folders that are provably this load's are deleted: named for this
+// process, absent before the call, and holding nothing but the dump for the
+// function being loaded. Cleanup is best effort and never fails a load.
+//
+// Trade-off: `AIModel.loadFunction` calls are serialized process-wide, so a
+// function load of one model waits for a function load of another model
+// running at the same time. Serializing is what makes the before/after
+// comparison safe: with concurrent loads, a folder created by another load
+// could appear in this load's window, and the file-name check alone cannot
+// always tell them apart (a function named `decode` would also match
+// `decode_cache_16384_…` files).
+enum MPSGraphTempFolders {
+  private static let lock = NSLock()
+
+  // MPSGraph resolves the per-user temporary directory itself and ignores
+  // `TMPDIR`; inside an App Sandbox this is the container's `tmp/`.
+  private static let root: URL? = {
+    var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+    // `confstr` returns the length the path needs, terminator included, and
+    // truncates the copy when that exceeds the buffer.
+    let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+    guard length > 0, length <= buffer.count else { return nil }
+    let path = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    return URL(fileURLWithPath: path, isDirectory: true)
+      .appendingPathComponent("com.apple.MetalPerformanceShadersGraph", isDirectory: true)
+  }()
+
+  // Runs `body` (a `loadFunction` call for `functionName`) and deletes the
+  // folder it left in the MPSGraph temporary directory.
+  static func cleaningUp<T>(
+    afterLoadingFunction functionName: String, _ body: () throws -> T
+  ) rethrows -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let root else { return try body() }
+    let before = ownFolderNames(in: root)
+    // Clean up after a failed load too: MPSGraph may have written the folder
+    // before the failure.
+    defer { removeFolders(createdSince: before, in: root, functionName: functionName) }
+    return try body()
+  }
+
+  private static func removeFolders(
+    createdSince before: Set<String>, in root: URL, functionName: String
+  ) {
+    let created = ownFolderNames(in: root).subtracting(before)
+    let doomed = foldersToDelete(created: created, functionName: functionName) { folder in
+      try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(folder).path)
+    }
+    for name in doomed {
+      remove(name, in: root, functionName: functionName)
+    }
+  }
+
+  // The folders among `created` to delete: those holding at least one file and
+  // only the Neural Engine region dump of `functionName`. `files` lists a
+  // folder's file names, or nil when it cannot be read. Pure, for testing.
+  static func foldersToDelete(
+    created: Set<String>, functionName: String, files: (String) -> [String]?
+  ) -> [String] {
+    created.sorted().filter { folder in
+      guard let names = files(folder), !names.isEmpty else { return false }
+      return names.allSatisfy { isRegionDump($0, of: functionName) }
+    }
+  }
+
+  // `<function>_…_ANE_region_….bc.mlir` or
+  // `compiler_options_<function>_…_ANE_region_….plist`. A prefix match: a
+  // function named `decode` also matches `decode_cache_16384_…` files, which is
+  // safe only because function loads are serialized (see above).
+  static func isRegionDump(_ file: String, of functionName: String) -> Bool {
+    guard file.contains("_ANE_region_") else { return false }
+    return (file.hasPrefix("\(functionName)_") && file.hasSuffix(".bc.mlir"))
+      || (file.hasPrefix("compiler_options_\(functionName)_") && file.hasSuffix(".plist"))
+  }
+
+  // `mpsgraph-<pid>-…` folders of this process.
+  private static func ownFolderNames(in root: URL) -> Set<String> {
+    let prefix = "mpsgraph-\(getpid())-"
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+    return Set(names.filter { $0.hasPrefix(prefix) })
+  }
+
+  private static func remove(_ name: String, in root: URL, functionName: String) {
+    let folder = root.appendingPathComponent(name)
+    let bytes =
+      (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?
+      .compactMap {
+        try? FileManager.default.attributesOfItem(
+          atPath: folder.appendingPathComponent($0).path)[.size] as? Int
+      }
+      .reduce(0, +) ?? 0
+    do {
+      try FileManager.default.removeItem(at: folder)
+      NSLog(
+        "%@",
+        "[LiteRT AppleCoreAI] Deleted MPSGraph temporary folder \(name) (\(bytes) bytes) "
+          + "after loading '\(functionName)'"
+      )
+    } catch {
+      NSLog(
+        "%@",
+        "[LiteRT AppleCoreAI] WARNING: could not delete MPSGraph temporary folder \(name) "
+          + "after loading '\(functionName)': \(error)"
+      )
+    }
+  }
+}
+
 // Runs the jobs of the bridge's async CoreAI calls on a dedicated concurrent
 // dispatch queue instead of the Swift cooperative thread pool. The C entry
 // points block their calling thread until the work finishes; keeping the work
@@ -1006,7 +1129,11 @@ private func coreAiModelLoadFunctionImpl(
       box: box,
       getModel: { $0.model },
       getGeneration: { $0.reloadGeneration },
-      loadFunction: { try $0.loadFunction(named: nameString) },
+      loadFunction: { model in
+        try MPSGraphTempFolders.cleaningUp(afterLoadingFunction: nameString) {
+          try model.loadFunction(named: nameString)
+        }
+      },
       notFoundError: BridgeError("Function not found: \(nameString)"),
       evictAndReload: { state, firstError in
         NSLog(

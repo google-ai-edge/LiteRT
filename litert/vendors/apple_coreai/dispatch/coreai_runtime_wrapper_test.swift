@@ -339,3 +339,54 @@ final class CoreAiRuntimeWrapperTest: XCTestCase {
     XCTAssertEqual(evictCount, 1)
   }
 }
+
+final class MPSGraphTempFoldersTest: XCTestCase {
+  private let region = "decode_cache_16384_9WUiYrt7kEJA7X9al6rqHQ_1_ANE_region_0_0.bc.mlir"
+  private let options =
+    "compiler_options_decode_cache_16384_9WUiYrt7kEJA7X9al6rqHQ_1_ANE_region_0_0.plist"
+
+  func testIsRegionDumpMatchesRegionAndOptionsFiles() {
+    XCTAssertTrue(MPSGraphTempFolders.isRegionDump(region, of: "decode_cache_16384"))
+    XCTAssertTrue(MPSGraphTempFolders.isRegionDump(options, of: "decode_cache_16384"))
+  }
+
+  func testIsRegionDumpRejectsOtherFunctionsAndFiles() {
+    XCTAssertFalse(MPSGraphTempFolders.isRegionDump(region, of: "verify_cache_8192"))
+    XCTAssertFalse(
+      MPSGraphTempFolders.isRegionDump(
+        "decode_cache_16384_9WUiYrt7kEJA7X9al6rqHQ_1.bc.mlir", of: "decode_cache_16384"))
+    XCTAssertFalse(
+      MPSGraphTempFolders.isRegionDump(
+        "decode_cache_16384_9WUiYrt7kEJA7X9al6rqHQ_1_ANE_region_0_0.txt",
+        of: "decode_cache_16384"))
+    XCTAssertFalse(MPSGraphTempFolders.isRegionDump("notes.txt", of: "decode_cache_16384"))
+  }
+
+  func testIsRegionDumpIsAPrefixMatch() {
+    // Safe only because function loads are serialized.
+    XCTAssertTrue(MPSGraphTempFolders.isRegionDump(region, of: "decode"))
+    XCTAssertTrue(MPSGraphTempFolders.isRegionDump(options, of: "decode"))
+  }
+
+  func testFoldersToDeleteSelectsOnlyFoldersHoldingTheFunctionsDump() {
+    let files: [String: [String]] = [
+      "mpsgraph-1-a": [region, options],
+      "mpsgraph-1-b": [region],
+      "mpsgraph-1-mixed": [region, "notes.txt"],
+      "mpsgraph-1-other-function": [
+        "verify_cache_8192_EPZxUCA4Rvn0DCzF0tsvkA_5_ANE_region_0_0.bc.mlir"
+      ],
+      "mpsgraph-1-empty": [],
+    ]
+    let doomed = MPSGraphTempFolders.foldersToDelete(
+      created: Set(files.keys).union(["mpsgraph-1-unreadable"]),
+      functionName: "decode_cache_16384"
+    ) { files[$0] }
+    XCTAssertEqual(doomed, ["mpsgraph-1-a", "mpsgraph-1-b"])
+  }
+
+  func testFoldersToDeleteWithNothingCreated() {
+    XCTAssertEqual(
+      MPSGraphTempFolders.foldersToDelete(created: [], functionName: "decode") { _ in [] }, [])
+  }
+}
