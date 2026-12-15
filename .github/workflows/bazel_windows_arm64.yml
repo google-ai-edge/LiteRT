@@ -136,21 +136,52 @@ jobs:
           echo "HERMETIC_PYTHON_VERSION=$env:PYTHON_VERSION" >> $env:GITHUB_ENV
           python configure.py
 
-      - name : Set up QAIRT cache key and bazel output base.
+      - name : Set up cache keys, bazel output base and bazel disk cache.
         id: cache-keys
         env:
           WORKFLOW_NAME: ${{ github.workflow }}
           QAIRT_HASH: ${{ hashFiles('third_party/qairt/workspace.bzl') }}
+          WORKSPACE_HASH: ${{ hashFiles('**/WORKSPACE', '**/.bazelrc') }}
+          BUILD_HASH: ${{ hashFiles('**/BUILD*') }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           echo "QAIRT_CACHE_KEY=$env:WORKFLOW_NAME-qairt-v1-$env:QAIRT_HASH" >> "$env:GITHUB_OUTPUT"
+          $CACHE_RESTORE_KEY_2="$env:WORKFLOW_NAME-bazel-v1"
+          $CACHE_RESTORE_KEY_1="$CACHE_RESTORE_KEY_2-$env:WORKSPACE_HASH"
+          $CACHE_RESTORE_KEY_0="$CACHE_RESTORE_KEY_1-$env:BUILD_HASH"
+          # If it's not a pull request, then it will be the same as $CACHE_RESTORE_KEY_0-.
+          $CACHE_RESTORE_KEY_HEAD="$CACHE_RESTORE_KEY_0-$env:PR_BASE_SHA"
+          $CACHE_KEY="$CACHE_RESTORE_KEY_0-$env:HEAD_SHA"
+          # A refresh run saves under its own key, so it never collides with an
+          # entry saved earlier for the same commit and needs no permission to
+          # delete caches. Restore keys match by prefix and pick the newest
+          # entry, so later runs start from the refreshed cache.
+          if ($env:REFRESH_CACHE -eq 'true') {
+            $CACHE_KEY="$CACHE_KEY-refresh-$env:RUN_ID"
+          }
+          echo "CACHE_RESTORE_KEY_2=$CACHE_RESTORE_KEY_2" >> "$env:GITHUB_OUTPUT"
+          echo "CACHE_RESTORE_KEY_1=$CACHE_RESTORE_KEY_1" >> "$env:GITHUB_OUTPUT"
+          echo "CACHE_RESTORE_KEY_0=$CACHE_RESTORE_KEY_0" >> "$env:GITHUB_OUTPUT"
+          echo "CACHE_RESTORE_KEY_HEAD=$CACHE_RESTORE_KEY_HEAD" >> "$env:GITHUB_OUTPUT"
+          echo "CACHE_KEY=$CACHE_KEY" >> "$env:GITHUB_OUTPUT"
           # D: is faster than C: for I/O, but self-hosted runners only have C:.
           echo "BAZEL_OUTPUT_USER_ROOT=C:/.cache/bazel-arm64" >> "$env:GITHUB_ENV"
+          # The runners are ephemeral, so the output base above starts empty on
+          # every run. Keep the action results in a disk cache that is saved to
+          # and restored from the GitHub cache instead. The build script splits
+          # CUSTOM_BAZEL_FLAGS on spaces, so the path must not contain any.
+          echo "CUSTOM_BAZEL_FLAGS=--disk_cache=C:/.cache/bazel-arm64-disk-cache" >> "$env:GITHUB_ENV"
 
       - name: Clean build outputs if cache is being refreshed.
         if: env.REFRESH_CACHE == 'true'
         run: |
           if ($env:BAZEL_OUTPUT_USER_ROOT -and (Test-Path $env:BAZEL_OUTPUT_USER_ROOT)) {
             bazel --output_user_root="$env:BAZEL_OUTPUT_USER_ROOT" clean --expunge
+          }
+          if (Test-Path C:/.cache/bazel-arm64-disk-cache) {
+            Remove-Item -Recurse -Force C:/.cache/bazel-arm64-disk-cache
           }
 
       - name: Restore and save QAIRT headers cache
@@ -162,6 +193,32 @@ jobs:
         with:
           path: C:/t/qairt_sdk
           key: ${{ steps.cache-keys.outputs.QAIRT_CACHE_KEY }}
+
+      - name: Restore bazel cache if cache is not being refreshed.
+        id: bazel-cache
+        if: env.REFRESH_CACHE != 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        env:
+          windir: ""
+          PATH: "C:/Program Files/Git/usr/bin;C:/tools/msys64/usr/bin;C:/Windows/System32;C:/Windows"
+        with:
+          path: C:/.cache/bazel-arm64-disk-cache
+          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+          restore-keys: |
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_HEAD }}
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_0 }}-
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_1 }}-
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_2 }}-
+
+      - name: Check cache hit
+        env:
+          CACHE_HIT: ${{ steps.bazel-cache.outputs.cache-hit }}
+          CACHE_PRIMARY_KEY: ${{ steps.bazel-cache.outputs.cache-primary-key }}
+          CACHE_MATCHED_KEY: ${{ steps.bazel-cache.outputs.cache-matched-key }}
+        run: |
+          echo "Cache Hit: $env:CACHE_HIT"
+          echo "Cache Primary Key: $env:CACHE_PRIMARY_KEY"
+          echo "Cache Matched Key: $env:CACHE_MATCHED_KEY"
 
       - name: Build Windows ARM64 prebuilt binaries
         run: |
@@ -186,12 +243,23 @@ jobs:
           name: ai-edge-litert-presubmit-windows-arm64-${{ env.PYTHON_VERSION }}
           path: dist/*.whl
 
+      # Also shuts the server down before the cache is saved.
       - name: Shutdown bazel server
         if: always() && env.BAZEL_OUTPUT_USER_ROOT != ''
         run: |
           if ($env:BAZEL_OUTPUT_USER_ROOT -and (Test-Path $env:BAZEL_OUTPUT_USER_ROOT)) {
             bazel --output_user_root="$env:BAZEL_OUTPUT_USER_ROOT" shutdown
           }
+
+      - name: Save bazel cache if it's new or being refreshed.
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: env.REFRESH_CACHE == 'true' || steps.bazel-cache.outputs.cache-hit != 'true'
+        env:
+          windir: ""
+          PATH: "C:/Program Files/Git/usr/bin;C:/tools/msys64/usr/bin;C:/Windows/System32;C:/Windows"
+        with:
+          path: C:/.cache/bazel-arm64-disk-cache
+          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
 
   # A PR is accepted only if this check concludes "success" ("skipped" doesn't
   # count). So this job always runs, and passes if Presubmit-Bazel-Windows-ARM64
