@@ -71,6 +71,9 @@ class GemmaEmbeddingTable {
   int32_t ClampTokenId(int32_t token_id) const;
 
   TensorHandle tensor_;
+  // Keeps the locked data alive even if a handle aliasing `tensor_` replaces
+  // its buffer: `Buffer::Lock()` does not have to manage the data lifetime.
+  std::shared_ptr<Buffer> buffer_;
   int vocab_size_ = 0;
   int emb_dim_ = 0;
   Type type_ = Type::kUnknown;

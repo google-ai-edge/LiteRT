@@ -19,13 +19,18 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
+#include "tensor/internal/type_id.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/matchers.h"
 
@@ -37,7 +42,9 @@ limitations under the License.
 namespace litert::tensor::examples::gemma4 {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::Not;
 using ::testing::Pointwise;
 
@@ -530,6 +537,453 @@ TEST(QuantizedEmbeddingTest, Int2EmbeddingDimNotMultipleOfFourIsRejected) {
   EXPECT_THAT(GemmaEmbeddingTable::Create(tensor), Not(IsOk()));
   EXPECT_THAT(GemmaEmbeddingTable::Create(tensor, /*expected_emb_dim=*/2),
               Not(IsOk()));
+}
+
+TEST(QuantizedEmbeddingTest, Uint4BlockwiseAsymmetricLookup) {
+  const std::vector<uint4_t> packed_bytes = {{1, 14}, {3, 12}, {0, 15}, {8, 7}};
+  std::vector<float> scales = {0.5f, 2.0f, 1.0f, 0.25f};
+  std::vector<int64_t> zero_points = {8, 5, 10, 3};
+
+  TensorHandle tensor({.name = "emb_u4_bw",
+                       .type = Type::kU4,
+                       .shape = {2, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(packed_bytes),
+                       .quantization = std::make_shared<BlockwiseQuantization>(
+                           scales, zero_points, /*block_size=*/2,
+                           /*quantized_dimension=*/0)});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+
+  std::vector<int32_t> tokens = {0, 1};
+  std::vector<float> output(tokens.size() * 4);
+  ASSERT_THAT(table->Lookup(tokens, absl::MakeSpan(output)), IsOk());
+  EXPECT_THAT(output, Pointwise(FloatNearMatcher(1e-5f),
+                                {// row 0: [(1-8)*0.5, (14-8)*0.5,
+                                 // (3-5)*2.0, (12-5)*2.0]
+                                 -3.5f, 3.0f, -4.0f, 14.0f,
+                                 // row 1: [(0-10)*1.0, (15-10)*1.0,
+                                 // (8-3)*0.25, (7-3)*0.25]
+                                 -10.0f, 5.0f, 1.25f, 1.0f}));
+}
+
+TEST(QuantizedEmbeddingTest, Uint4PerChannelLookup) {
+  const std::vector<uint4_t> packed_bytes = {{9, 7}, {15, 0}, {8, 12}, {4, 10}};
+  TensorHandle tensor(
+      {.name = "emb_u4_per_channel",
+       .type = Type::kU4,
+       .shape = {2, 4},
+       .buffer = std::make_shared<SpanCpuBuffer>(packed_bytes),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{0.5f, 2.0f}, std::vector<int64_t>{8},
+           /*quantized_dimension=*/0)});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+
+  std::vector<int32_t> tokens = {0, 1};
+  std::vector<float> output(tokens.size() * 4);
+  ASSERT_THAT(table->Lookup(tokens, absl::MakeSpan(output)), IsOk());
+  EXPECT_THAT(output, Pointwise(FloatNearMatcher(1e-5f),
+                                {// row 0: [9, 7, 15, 0] - 8, times 0.5
+                                 0.5f, -0.5f, 3.5f, -4.0f,
+                                 // row 1: [8, 12, 4, 10] - 8, times 2.0
+                                 0.0f, 8.0f, -8.0f, 4.0f}));
+}
+
+TEST(QuantizedEmbeddingTest, UnsupportedQuantizedTypeIsRejected) {
+  const std::vector<int16_t> data = {1, 2, 3, 4};
+  TensorHandle tensor(
+      {.name = "emb_i16",
+       .type = Type::kI16,
+       .shape = {2, 2},
+       .buffer = std::make_shared<SpanCpuBuffer>(data),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 2.0f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/0)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported quantized embedding")));
+}
+
+TEST(QuantizedEmbeddingTest, QuantizedDimensionOtherThanRowsIsRejected) {
+  const std::vector<int8_t> data = {1, 2, 3, 4, 5, 6, 7, 8};
+  TensorHandle per_channel(
+      {.name = "emb_i8_axis1",
+       .type = Type::kI8,
+       .shape = {2, 4},
+       .buffer = std::make_shared<SpanCpuBuffer>(data),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/1)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(per_channel),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dimension 0")));
+
+  TensorHandle blockwise(
+      {.name = "emb_i8_bw_axis1",
+       .type = Type::kI8,
+       .shape = {2, 4},
+       .buffer = std::make_shared<SpanCpuBuffer>(data),
+       .quantization = std::make_shared<BlockwiseQuantization>(
+           std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f}, std::vector<int64_t>{0},
+           /*block_size=*/2, /*quantized_dimension=*/1)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(blockwise),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dimension 0")));
+}
+
+TEST(QuantizedEmbeddingTest, PerTensorScaleIsRejected) {
+  // A single scale would be read out of bounds for every row but the first.
+  const std::vector<int8_t> data = {1, 2, 3, 4, 5, 6, 7, 8};
+  TensorHandle tensor(
+      {.name = "emb_i8_per_tensor",
+       .type = Type::kI8,
+       .shape = {2, 4},
+       .buffer = std::make_shared<SpanCpuBuffer>(data),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{0.5f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/0)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Expected 2 embedding table scales, got 1")));
+}
+
+TEST(QuantizedEmbeddingTest, BlockwiseScaleCountMismatchIsRejected) {
+  const std::vector<int4_t> packed_bytes = {{1, -2}, {3, -4}, {-8, 7}, {0, -1}};
+  // 2 rows of 2 blocks need 4 scales.
+  TensorHandle tensor(
+      {.name = "emb_i4_bw_scales",
+       .type = Type::kI4,
+       .shape = {2, 4},
+       .buffer = packed_bytes,
+       .quantization = std::make_shared<BlockwiseQuantization>(
+           std::vector<float>{0.5f, 2.0f, 1.0f}, std::vector<int64_t>{0},
+           /*block_size=*/2, /*quantized_dimension=*/0)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor, /*expected_emb_dim=*/4),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Expected 4 embedding table scales, got 3")));
+}
+
+TEST(QuantizedEmbeddingTest, TruncatedQuantizedBufferIsRejected) {
+  // 2 rows of 4 INT8 values need 8 bytes.
+  const std::vector<int8_t> int8_data = {1, 2, 3, 4, 5, 6, 7};
+  TensorHandle int8_tensor(
+      {.name = "emb_i8_truncated",
+       .type = Type::kI8,
+       .shape = {2, 4},
+       .buffer = std::make_shared<SpanCpuBuffer>(int8_data),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 1.0f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int8_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 7 bytes, expected 8")));
+
+  // 2 rows of 4 INT4 values need 4 bytes.
+  const std::vector<int4_t> int4_data = {{1, -2}, {3, -4}, {-8, 7}};
+  TensorHandle int4_tensor(
+      {.name = "emb_i4_truncated",
+       .type = Type::kI4,
+       .shape = {2, 4},
+       .buffer = int4_data,
+       .quantization = std::make_shared<BlockwiseQuantization>(
+           std::vector<float>{0.5f, 2.0f, 1.0f, 0.25f},
+           std::vector<int64_t>{0}, /*block_size=*/2,
+           /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int4_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 3 bytes, expected 4")));
+}
+
+TEST(QuantizedEmbeddingTest, TruncatedFp32BufferIsRejected) {
+  const std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f};
+  TensorHandle tensor({.name = "emb_truncated",
+                       .type = Type::kFP32,
+                       .shape = {2, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 28 bytes, expected 32")));
+}
+
+TEST(QuantizedEmbeddingTest, Fp32ExpectedEmbeddingDimMismatchIsRejected) {
+  const std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f,
+                                   5.0f, 6.0f, 7.0f, 8.0f};
+  TensorHandle tensor({.name = "emb",
+                       .type = Type::kFP32,
+                       .shape = {2, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor, /*expected_emb_dim=*/2),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has 4 columns, expected 2")));
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor, /*expected_emb_dim=*/4),
+              IsOk());
+}
+
+TEST(QuantizedEmbeddingTest, NegativeExpectedEmbeddingDimIsRejected) {
+  const std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  TensorHandle fp32({.name = "emb",
+                     .type = Type::kFP32,
+                     .shape = {2, 2},
+                     .buffer = std::make_shared<SpanCpuBuffer>(data)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(fp32, /*expected_emb_dim=*/-2),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must not be negative")));
+
+  const std::vector<int8_t> int8_data = {1, 2, 3, 4};
+  TensorHandle int8_tensor(
+      {.name = "emb_i8",
+       .type = Type::kI8,
+       .shape = {2, 2},
+       .buffer = std::make_shared<SpanCpuBuffer>(int8_data),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 1.0f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int8_tensor, /*expected_emb_dim=*/-2),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must not be negative")));
+}
+
+TEST(QuantizedEmbeddingTest, QuantizedExpectedEmbeddingDimMismatchIsRejected) {
+  // 2 rows of 8 INT8 values, read as rows of 4 would decode the wrong rows.
+  const std::vector<int8_t> data(16, 1);
+  TensorHandle int8_tensor(
+      {.name = "emb_i8",
+       .type = Type::kI8,
+       .shape = {2, 8},
+       .buffer = std::make_shared<SpanCpuBuffer>(data),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 1.0f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int8_tensor, /*expected_emb_dim=*/4),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has 8 I8 columns, expected 4")));
+  // INT8 has one value per byte, so no physical shape differs from the logical
+  // one.
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int8_tensor, /*expected_emb_dim=*/16),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int8_tensor, /*expected_emb_dim=*/8),
+              IsOk());
+
+  // An INT4 shape of 2 x 4 holds rows of 4 values (logical shape) or rows of
+  // 8 values (physical shape, here too short), never rows of 2 values.
+  const std::vector<int4_t> packed_bytes = {{1, -2}, {3, -4}, {-8, 7}, {0, -1}};
+  TensorHandle int4({.name = "emb_i4",
+                     .type = Type::kI4,
+                     .shape = {2, 4},
+                     .buffer = packed_bytes,
+                     .quantization =
+                         std::make_shared<PerChannelAffineQuantization>(
+                             std::vector<float>{1.0f, 1.0f},
+                             std::vector<int64_t>{0},
+                             /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int4, /*expected_emb_dim=*/2),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has 4 I4 columns, expected 2")));
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int4, /*expected_emb_dim=*/8),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 4 bytes, expected 8")));
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int4, /*expected_emb_dim=*/4),
+              IsOk());
+}
+
+TEST(QuantizedEmbeddingTest, BlockwiseAutoDeductionIgnoresInconsistentScales) {
+  const std::vector<int4_t> packed_bytes = {{1, -2}, {3, -4}, {-8, 7}, {0, -1}};
+  // A logical 2 x 4 shape with block size 2 needs 4 scales. 2 scales (a
+  // multiple of the vocabulary size) used to shrink rows to 2 values and 3
+  // scales (not a multiple) reported a misleading dimension.
+  for (const std::vector<float>& scales :
+       {std::vector<float>{0.5f, 2.0f}, std::vector<float>{0.5f, 2.0f, 1.0f}}) {
+    SCOPED_TRACE(scales.size());
+    TensorHandle tensor(
+        {.name = "emb_i4_bw_scales",
+         .type = Type::kI4,
+         .shape = {2, 4},
+         .buffer = packed_bytes,
+         .quantization = std::make_shared<BlockwiseQuantization>(
+             scales, std::vector<int64_t>{0}, /*block_size=*/2,
+             /*quantized_dimension=*/0)});
+    EXPECT_THAT(
+        GemmaEmbeddingTable::Create(tensor),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr(absl::StrCat("Expected 4 embedding table scales, "
+                                        "got ",
+                                        scales.size()))));
+  }
+}
+
+TEST(QuantizedEmbeddingTest, Uint4EmbeddingDimNotMultipleOfTwoIsRejected) {
+  const std::vector<uint4_t> packed_bytes = {{1, 14}, {3, 12}, {0, 15}};
+  TensorHandle tensor({.name = "emb_u4_odd",
+                       .type = Type::kU4,
+                       .shape = {2, 3},
+                       .buffer = std::make_shared<SpanCpuBuffer>(packed_bytes),
+                       .quantization =
+                           std::make_shared<PerChannelAffineQuantization>(
+                               std::vector<float>{1.0f, 1.0f},
+                               std::vector<int64_t>{8},
+                               /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("U4 embedding dimension must be even")));
+}
+
+TEST(QuantizedEmbeddingTest, TruncatedSubByteBuffersAreRejected) {
+  // 2 rows of 4 UINT4 values need 4 bytes.
+  const std::vector<uint4_t> uint4_data = {{1, 14}, {3, 12}, {0, 15}};
+  TensorHandle uint4_tensor(
+      {.name = "emb_u4_truncated",
+       .type = Type::kU4,
+       .shape = {2, 4},
+       .buffer = std::make_shared<SpanCpuBuffer>(uint4_data),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 1.0f}, std::vector<int64_t>{8},
+           /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(uint4_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 3 bytes, expected 4")));
+
+  // 2 rows of 8 INT2 values need 4 bytes.
+  const std::vector<int2_t> int2_data = {
+      {1, -2, 0, -1}, {-1, 0, 1, -2}, {0, 1, -1, 0}};
+  TensorHandle int2_tensor(
+      {.name = "emb_i2_truncated",
+       .type = Type::kI2,
+       .shape = {2, 8},
+       .buffer = int2_data,
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 1.0f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int2_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 3 bytes, expected 4")));
+}
+
+// Reports a size without being able to lock its data, like a non-CPU buffer
+// that failed to map.
+class UnlockableBuffer : public Buffer {
+ public:
+  explicit UnlockableBuffer(size_t bytes) : bytes_(bytes) {}
+
+  internal::TypeId GetTypeId() const override {
+    return internal::TypeId::Get<UnlockableBuffer>();
+  }
+  bool IsA(internal::TypeId id) const override { return id == GetTypeId(); }
+  absl::StatusOr<size_t> ByteSize() const override { return bytes_; }
+  LockedBufferSpan<const std::byte> Lock() override {
+    return LockedBufferSpan<const std::byte>::Empty();
+  }
+
+ private:
+  size_t bytes_;
+};
+
+TEST(QuantizedEmbeddingTest, BufferThatFailsToLockIsRejected) {
+  TensorHandle fp32({.name = "emb",
+                     .type = Type::kFP32,
+                     .shape = {2, 4},
+                     .buffer = std::make_shared<UnlockableBuffer>(
+                         2 * 4 * sizeof(float))});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(fp32),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("holds 0 bytes, expected 32")));
+
+  TensorHandle int8_tensor(
+      {.name = "emb_i8",
+       .type = Type::kI8,
+       .shape = {2, 4},
+       .buffer = std::make_shared<UnlockableBuffer>(8),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{1.0f, 1.0f}, std::vector<int64_t>{0},
+           /*quantized_dimension=*/0)});
+  EXPECT_THAT(GemmaEmbeddingTable::Create(int8_tensor),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("holds 0 bytes, expected 8")));
+}
+
+TEST(QuantizedEmbeddingTest, TableOutlivesReplacedTensorBuffer) {
+  auto data = std::make_shared<std::vector<float>>(
+      std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f});
+  // The buffer owns the data, so replacing it in the tensor frees the data
+  // unless the table keeps the buffer alive.
+  class OwningSpanBuffer : public SpanCpuBuffer {
+   public:
+    explicit OwningSpanBuffer(std::shared_ptr<std::vector<float>> data)
+        : SpanCpuBuffer(*data), owned_data_(std::move(data)) {}
+
+   private:
+    std::shared_ptr<std::vector<float>> owned_data_;
+  };
+  TensorHandle tensor({.name = "emb",
+                       .type = Type::kFP32,
+                       .shape = {2, 2},
+                       .buffer = std::make_shared<OwningSpanBuffer>(data)});
+  data.reset();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+
+  const std::vector<float> other = {5.0f, 6.0f, 7.0f, 8.0f};
+  tensor.SetBuffer(std::make_shared<SpanCpuBuffer>(other));
+  EXPECT_THAT(table->Lookup(/*token_id=*/1),
+              IsOkAndHolds(ElementsAre(3.0f, 4.0f)));
+}
+
+TEST(QuantizedEmbeddingTest, BlockwiseTableRematerializesAfterEviction) {
+  const std::vector<int8_t> data = {1, 2, 3, 4, 5, 6, 7, 8};
+  bool fail_materialize = false;
+  auto quant = BlockwiseQuantization::CreateLazily(
+      /*block_size=*/2, /*quantized_dimension=*/0, /*num_blocks=*/4,
+      [&]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+        if (fail_materialize) {
+          return {};
+        }
+        return {.scales = {0.5f, 1.0f, 2.0f, 4.0f},
+                .float_zero_points = {1.0f, 0.0f, 1.0f, 3.0f}};
+      },
+      {.zero_points = BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat});
+  TensorHandle tensor({.name = "emb_i8_lazy_bw",
+                       .type = Type::kI8,
+                       .shape = {2, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data),
+                       .quantization = quant});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+  EXPECT_THAT(table->Lookup(/*token_id=*/1),
+              IsOkAndHolds(ElementsAre(8.0f, 10.0f, 16.0f, 20.0f)));
+
+  quant->ReleaseMaterializedData();
+  EXPECT_THAT(table->Lookup(/*token_id=*/1),
+              IsOkAndHolds(ElementsAre(8.0f, 10.0f, 16.0f, 20.0f)));
+
+  fail_materialize = true;
+  quant->ReleaseMaterializedData();
+  EXPECT_THAT(table->Lookup(/*token_id=*/1),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(QuantizedEmbeddingTest, QuantizationParametersAreSharedWithTheTensor) {
+  const std::vector<int8_t> data = {1, 2, 3, 4};
+  auto quant = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{1.0f, 2.0f}, std::vector<int64_t>{0},
+      /*quantized_dimension=*/0);
+  TensorHandle tensor({.name = "emb_i8",
+                       .type = Type::kI8,
+                       .shape = {2, 2},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data),
+                       .quantization = quant});
+  const int64_t use_count_before = quant.use_count();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+  // The table references the tensor's scales instead of copying them.
+  EXPECT_GT(quant.use_count(), use_count_before);
+  EXPECT_THAT(table->Lookup(/*token_id=*/1),
+              IsOkAndHolds(ElementsAre(6.0f, 8.0f)));
 }
 
 }  // namespace
