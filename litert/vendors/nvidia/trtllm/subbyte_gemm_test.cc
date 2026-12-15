@@ -1248,13 +1248,15 @@ TEST(SubbyteGemmTest, GroupedGemmSoftcapSiluHostMatchesDeviceAndReference) {
   }
 
   // Verify host-spill and device-resident paths are bit-identical and match
-  // the FP32 CPU reference for both capped (4.0, 25.0) and uncapped (0.0, 0.0).
+  // the FP32 CPU reference for both capped, one-sided, and uncapped modes.
   const auto decode_int4 = [](const uint8_t* ptr, size_t idx) -> double {
     const int nibble = (ptr[idx / 2] >> (4 * (idx % 2))) & 0xf;
     return static_cast<double>(nibble >= 8 ? nibble - 16 : nibble);
   };
-  for (const auto [gate_cap, up_cap] :
-       {std::pair<float, float>{4.0f, 25.0f}, {0.0f, 0.0f}}) {
+  for (const auto [gate_cap, up_cap] : {std::pair<float, float>{4.0f, 25.0f},
+                                        {4.0f, 0.0f},
+                                        {0.0f, 25.0f},
+                                        {0.0f, 0.0f}}) {
     SCOPED_TRACE(::testing::Message()
                  << "gate_softcap=" << gate_cap << " up_softcap=" << up_cap);
     const auto w_dev = make_weights(weights_device.get(), scales_device.get(),

@@ -210,17 +210,18 @@ __device__ __forceinline__ float Softcap(float x, float cap) {
   return cap > 0.0f ? cap * tanhf(x / cap) : x;
 }
 
-__device__ __forceinline__ float ActivateGateUp(float gate_val, float up_val,
-                                                int gate, float gate_softcap,
-                                                float up_softcap) {
-  if (gate_softcap == 0.0f && up_softcap == 0.0f) {
-    return Gelu(gate_val, gate) * up_val;
-  }
+// Out of line: the caller validates gate == kLiteRtNvidiaGemmGateSilu when
+// either softcap is positive, and keeping the softcapped epilogue out of line
+// keeps the unrolled 4x4 epilogue loops small enough for LLVM to keep
+// acc[kWarpRowGroups][kWarpColGroups][4] in registers (STACK:0) instead of
+// spilling the 256-byte accumulator array to local memory.
+__device__ __noinline__ float ActivateSoftcappedSilu(float gate_val,
+                                                     float up_val,
+                                                     float gate_softcap,
+                                                     float up_softcap) {
   const float g_cap = Softcap(gate_val, gate_softcap);
   const float u_cap = Softcap(up_val, up_softcap);
-  const float g_act = gate_softcap > 0.0f ? g_cap / (1.0f + __expf(-gate_val))
-                                          : Gelu(gate_val, gate);
-  return g_act * u_cap;
+  return (g_cap / (1.0f + __expf(-gate_val))) * u_cap;
 }
 
 // One block per activation row: row_scale[m] is the power of two that brings
@@ -1027,24 +1028,31 @@ __global__ void __launch_bounds__(kThreads, 1)
             gate_s + row * block_channels + column);
         const float2 gate_hi = *reinterpret_cast<const float2*>(
             gate_s + (row + 8) * block_channels + column);
-        if (addressing.gate_softcap == 0.0f && addressing.up_softcap == 0.0f) {
+        if constexpr (kGrouped) {
+          if (addressing.gate_softcap == 0.0f && addressing.up_softcap == 0.0f) {
+            lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
+            lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
+            hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
+            hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
+          } else {
+            lo.x = ActivateSoftcappedSilu(gate_lo.x * gate_scale.x * unscale_lo,
+                                          lo.x, addressing.gate_softcap,
+                                          addressing.up_softcap);
+            lo.y = ActivateSoftcappedSilu(gate_lo.y * gate_scale.y * unscale_lo,
+                                          lo.y, addressing.gate_softcap,
+                                          addressing.up_softcap);
+            hi.x = ActivateSoftcappedSilu(gate_hi.x * gate_scale.x * unscale_hi,
+                                          hi.x, addressing.gate_softcap,
+                                          addressing.up_softcap);
+            hi.y = ActivateSoftcappedSilu(gate_hi.y * gate_scale.y * unscale_hi,
+                                          hi.y, addressing.gate_softcap,
+                                          addressing.up_softcap);
+          }
+        } else {
           lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
           lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
           hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
           hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
-        } else {
-          lo.x = ActivateGateUp(gate_lo.x * gate_scale.x * unscale_lo, lo.x,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          lo.y = ActivateGateUp(gate_lo.y * gate_scale.y * unscale_lo, lo.y,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          hi.x = ActivateGateUp(gate_hi.x * gate_scale.x * unscale_hi, hi.x,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          hi.y = ActivateGateUp(gate_hi.y * gate_scale.y * unscale_hi, hi.y,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
         }
       }
       if constexpr (kGather) {
@@ -1691,18 +1699,18 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
           hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
           hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
         } else {
-          lo.x = ActivateGateUp(gate_lo.x * gate_scale.x * unscale_lo, lo.x,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          lo.y = ActivateGateUp(gate_lo.y * gate_scale.y * unscale_lo, lo.y,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          hi.x = ActivateGateUp(gate_hi.x * gate_scale.x * unscale_hi, hi.x,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          hi.y = ActivateGateUp(gate_hi.y * gate_scale.y * unscale_hi, hi.y,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
+          lo.x = ActivateSoftcappedSilu(gate_lo.x * gate_scale.x * unscale_lo,
+                                        lo.x, addressing.gate_softcap,
+                                        addressing.up_softcap);
+          lo.y = ActivateSoftcappedSilu(gate_lo.y * gate_scale.y * unscale_lo,
+                                        lo.y, addressing.gate_softcap,
+                                        addressing.up_softcap);
+          hi.x = ActivateSoftcappedSilu(gate_hi.x * gate_scale.x * unscale_hi,
+                                        hi.x, addressing.gate_softcap,
+                                        addressing.up_softcap);
+          hi.y = ActivateSoftcappedSilu(gate_hi.y * gate_scale.y * unscale_hi,
+                                        hi.y, addressing.gate_softcap,
+                                        addressing.up_softcap);
         }
       }
       if constexpr (kGather) {
@@ -2104,18 +2112,18 @@ __global__ void __launch_bounds__(kGroupedWideThreads, 1)
           hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
           hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
         } else {
-          lo.x = ActivateGateUp(gate_lo.x * gate_scale.x * unscale_lo, lo.x,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          lo.y = ActivateGateUp(gate_lo.y * gate_scale.y * unscale_lo, lo.y,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          hi.x = ActivateGateUp(gate_hi.x * gate_scale.x * unscale_hi, hi.x,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
-          hi.y = ActivateGateUp(gate_hi.y * gate_scale.y * unscale_hi, hi.y,
-                                gate, addressing.gate_softcap,
-                                addressing.up_softcap);
+          lo.x = ActivateSoftcappedSilu(gate_lo.x * gate_scale.x * unscale_lo,
+                                        lo.x, addressing.gate_softcap,
+                                        addressing.up_softcap);
+          lo.y = ActivateSoftcappedSilu(gate_lo.y * gate_scale.y * unscale_lo,
+                                        lo.y, addressing.gate_softcap,
+                                        addressing.up_softcap);
+          hi.x = ActivateSoftcappedSilu(gate_hi.x * gate_scale.x * unscale_hi,
+                                        hi.x, addressing.gate_softcap,
+                                        addressing.up_softcap);
+          hi.y = ActivateSoftcappedSilu(gate_hi.y * gate_scale.y * unscale_hi,
+                                        hi.y, addressing.gate_softcap,
+                                        addressing.up_softcap);
         }
       }
       if constexpr (kGather) {
