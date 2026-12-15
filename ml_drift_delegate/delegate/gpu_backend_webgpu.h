@@ -268,6 +268,14 @@ class GpuInferenceContextWebGpu : public GpuInferenceContext {
   GpuBackendWebGpu* backend() const { return backend_; };
 
  private:
+  struct AsyncUpload {
+    std::shared_ptr<absl::Notification> notification;
+    std::shared_ptr<absl::Status> status;
+  };
+
+  static std::vector<AsyncUpload> CollectAsyncUploads(
+      const ::ml_drift::CreateGpuModelInfo& create_info);
+  absl::Status WaitForAsyncUploads();
   absl::StatusOr<::ml_drift::webgpu::SpatialTensor*> GetSpatialTensorInternal(
       ::ml_drift::ValueId id);
   void JoinNextCommandBuffersThread();
@@ -285,7 +293,10 @@ class GpuInferenceContextWebGpu : public GpuInferenceContext {
 
   GpuBackendWebGpu* const backend_;
   std::unique_ptr<::ml_drift::webgpu::InferenceContext> ctx_;
-  std::vector<std::shared_ptr<absl::Notification>> async_upload_notifications_;
+  std::vector<AsyncUpload> async_uploads_;
+  // Sticky error from async weight uploads; once non-OK, every subsequent
+  // Dispatch() and Profile() on this context fails with the first upload error.
+  absl::Status async_upload_error_;
   // Spatial tensor bindings staged while background command buffer preparation
   // is enabled, applied to ctx_ once next_command_buffers_thread_ finishes.
   absl::flat_hash_map<::ml_drift::ValueId, ::ml_drift::webgpu::SpatialTensor*>

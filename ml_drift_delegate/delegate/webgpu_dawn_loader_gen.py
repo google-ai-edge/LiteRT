@@ -60,6 +60,8 @@ def _generate_inc(procs: list[tuple[str, str]]) -> str:
           " context);"
       ),
       "",
+      "WGPUFuture FallbackDeviceGetLostFuture(WGPUDevice) { return {0}; }",
+      "",
       "bool PopulateDawnProcTable(SymbolResolver resolve, void* context,",
       "                           const char** missing_core_symbol) {",
       "  DawnProcTable table = {};",
@@ -84,6 +86,9 @@ def _generate_inc(procs: list[tuple[str, str]]) -> str:
     lines.append("  }")
 
   lines.extend([
+      "  if (table.deviceGetLostFuture == nullptr) {",
+      "    table.deviceGetLostFuture = &FallbackDeviceGetLostFuture;",
+      "  }",
       "  dawnProcSetProcs(&table);",
       "  return true;",
       "}",
