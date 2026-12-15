@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -725,6 +726,136 @@ Tensor<Mixins...> PadV2(
 }
 
 template <class... Mixins>
+Tensor<Mixins...> MirrorPad(
+    Tensor<Mixins...> a, Tensor<Mixins...> paddings,
+    MirrorPadMode mode = MirrorPadMode::kReflect,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(a, paddings));
+  if (mode != MirrorPadMode::kReflect && mode != MirrorPadMode::kSymmetric) {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError("Unsupported MirrorPad mode."), loc);
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& a_info,
+                              GetInfo(a.GetRaw()));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& p_info,
+                              GetInfo(paddings.GetRaw()));
+  const size_t rank = a_info.shape.size();
+  if (p_info.shape.size() != 2 ||
+      p_info.shape[0] != static_cast<int>(rank) || p_info.shape[1] != 2) {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError(absl::StrCat(
+            "MirrorPad paddings tensor must have shape [", rank, ", 2].")),
+        loc);
+  }
+  if (p_info.buffer == nullptr) {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError("The padding tensor must have a buffer."),
+        loc);
+  }
+  std::vector<int64_t> pad_values;
+  pad_values.reserve(2 * rank);
+  if (p_info.type == Type::kI32) {
+    const LockedBufferSpan<const int32_t> p_lock =
+        p_info.buffer->Lock().As<const int32_t>();
+    if (p_lock.size() != 2 * rank) {
+      return Tensor<Mixins...>(
+          absl::InvalidArgumentError(
+              "MirrorPad padding buffer size must equal 2 * input rank."),
+          loc);
+    }
+    for (int32_t v : p_lock) {
+      pad_values.push_back(v);
+    }
+  } else if (p_info.type == Type::kI64) {
+    const LockedBufferSpan<const int64_t> p_lock =
+        p_info.buffer->Lock().As<const int64_t>();
+    if (p_lock.size() != 2 * rank) {
+      return Tensor<Mixins...>(
+          absl::InvalidArgumentError(
+              "MirrorPad padding buffer size must equal 2 * input rank."),
+          loc);
+    }
+    for (int64_t v : p_lock) {
+      pad_values.push_back(v);
+    }
+  } else {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError(
+            "MirrorPad paddings tensor must have type kI32 or kI64."),
+        loc);
+  }
+
+  const int64_t offset = mode == MirrorPadMode::kReflect ? 1 : 0;
+  std::vector<int> out_shape(rank);
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t before = pad_values[2 * i];
+    const int64_t after = pad_values[2 * i + 1];
+    if (before < 0 || after < 0) {
+      return Tensor<Mixins...>(
+          absl::InvalidArgumentError(absl::StrCat(
+              "MirrorPad paddings must be non-negative on axis ", i, ".")),
+          loc);
+    }
+    const int64_t dim = a_info.shape[i];
+    if (dim < 0) {
+      // Unknown/dynamic dimension: pass through without static bounds check.
+      out_shape[i] = static_cast<int>(dim);
+      continue;
+    }
+    const int64_t max_pad = std::max<int64_t>(0, dim - offset);
+    if (before > max_pad || after > max_pad) {
+      return Tensor<Mixins...>(
+          absl::InvalidArgumentError(absl::StrCat(
+              "MirrorPad padding [", before, ", ", after, "] on axis ", i,
+              " exceeds maximum allowed ", max_pad, " for dimension size ", dim,
+              ".")),
+          loc);
+    }
+    if (before > std::numeric_limits<int>::max() - dim ||
+        after > std::numeric_limits<int>::max() - (dim + before)) {
+      return Tensor<Mixins...>(
+          absl::InvalidArgumentError(absl::StrCat(
+              "MirrorPad output dimension on axis ", i,
+              " exceeds INT32_MAX.")),
+          loc);
+    }
+    out_shape[i] = static_cast<int>(dim + before + after);
+  }
+
+  auto op = std::make_shared<graph::MirrorPadOperation>();
+  RegisterMixins<Mixins...>(op);
+  op->mode = mode;
+  AddInputs(op, a, paddings);
+  Tensor<Mixins...> output = AddOutput(op, loc);
+  LRT_TENSOR_ASSIGN_OR_RETURN(graph::TensorInformation & o_info,
+                              GetInfo(output.GetRaw()));
+  o_info.type = a_info.type;
+  o_info.shape = std::move(out_shape);
+  o_info.quantization = a_info.quantization;
+  graph::OpDebugger::DebugOp(*op);
+  return output;
+}
+
+template <class... Mixins>
+Tensor<Mixins...> MirrorPad(
+    Tensor<Mixins...> a, const std::vector<int32_t>& paddings,
+    MirrorPadMode mode = MirrorPadMode::kReflect,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  if (paddings.size() % 2 != 0) {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError(
+            "MirrorPad paddings vector must have an even number of elements."),
+        loc);
+  }
+  const int num_axes = static_cast<int>(paddings.size() / 2);
+  Tensor<Mixins...> paddings_tensor(
+      {.type = Type::kI32,
+       .shape = {num_axes, 2},
+       .buffer = OwningCpuBuffer::Copy<Type::kI32>(paddings)});
+  return MirrorPad(a, paddings_tensor, mode, loc);
+}
+
+template <class... Mixins>
 Tensor<Mixins...> ExpandDims(
     Tensor<Mixins...> input, Tensor<Mixins...> axis,
     absl::SourceLocation loc = absl::SourceLocation::current()) {
@@ -1175,6 +1306,97 @@ Tensor<Mixins...> ArgMax(
   }
   o_info.shape = {};
   for (int i = 0; i < a_info.shape.size(); ++i) {
+    if (i != axis) {
+      o_info.shape.push_back(a_info.shape[i]);
+    }
+  }
+
+  graph::OpDebugger::DebugOp(*op);
+  return output;
+}
+
+template <class... Mixins>
+Tensor<Mixins...> ArgMin(
+    Tensor<Mixins...> a, int axis, Type output_type = Type::kI64,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  Tensor<Mixins...> axis_tensor(
+      {.type = Type::kI32,
+       .shape = {1},
+       .buffer = OwningCpuBuffer::Copy<Type::kI32>({axis})});
+  return ArgMin(a, axis_tensor, output_type, loc);
+}
+
+template <class... Mixins>
+Tensor<Mixins...> ArgMin(
+    Tensor<Mixins...> a, Tensor<Mixins...> b, Type output_type = Type::kI64,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(a, b));
+  if (output_type != Type::kI32 && output_type != Type::kI64) {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError(
+            "Unsupported output type for ArgMin. Only kI32 and kI64 are "
+            "supported."),
+        loc);
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& a_info,
+                              GetInfo(a.GetRaw()));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& b_info,
+                              GetInfo(b.GetRaw()));
+  if (b_info.buffer == nullptr) {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError("The reduction tensor must have a buffer."),
+        loc);
+  }
+  int64_t raw_axis = 0;
+  if (b_info.type == Type::kI32) {
+    const LockedBufferSpan<const int32_t> b_lock =
+        b_info.buffer->Lock().As<const int32_t>();
+    if (b_lock.size() != 1) {
+      return Tensor<Mixins...>(
+          absl::InvalidArgumentError(
+              "The reduction axis tensor must contain exactly 1 element."),
+          loc);
+    }
+    raw_axis = b_lock.data()[0];
+  } else if (b_info.type == Type::kI64) {
+    const LockedBufferSpan<const int64_t> b_lock =
+        b_info.buffer->Lock().As<const int64_t>();
+    if (b_lock.size() != 1) {
+      return Tensor<Mixins...>(
+          absl::InvalidArgumentError(
+              "The reduction axis tensor must contain exactly 1 element."),
+          loc);
+    }
+    raw_axis = b_lock.data()[0];
+  } else {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError(
+            "The reduction axis tensor must have type kI32 or kI64."),
+        loc);
+  }
+  const int64_t rank = static_cast<int64_t>(a_info.shape.size());
+  int64_t axis = raw_axis;
+  if (axis < 0) {
+    axis += rank;
+  }
+  if (axis < 0 || axis >= rank) {
+    return Tensor<Mixins...>(
+        absl::InvalidArgumentError(
+            absl::StrCat("ArgMin axis ", raw_axis,
+                         " is out of bounds for tensor of rank ", rank, ".")),
+        loc);
+  }
+
+  auto op = std::make_shared<graph::ArgMinOperation>();
+  RegisterMixins<Mixins...>(op);
+  op->output_type = output_type;
+  AddInputs(op, a, b);
+  Tensor<Mixins...> output = AddOutput(op, loc);
+  LRT_TENSOR_ASSIGN_OR_RETURN(graph::TensorInformation & o_info,
+                              GetInfo(output.GetRaw()));
+  o_info.type = output_type;
+  o_info.shape = {};
+  for (int64_t i = 0; i < rank; ++i) {
     if (i != axis) {
       o_info.shape.push_back(a_info.shape[i]);
     }

@@ -48,6 +48,12 @@ enum Padding {
   kPaddingValid,
 };
 
+// Possible mirror padding modes.
+enum class MirrorPadMode {
+  kReflect = 0,
+  kSymmetric,
+};
+
 // Placeholder extent for dimensions that should be inferred.
 inline constexpr int kInferredDim = -1;
 
@@ -182,6 +188,15 @@ struct PadOperation : Operation {
 
 struct PadV2Operation : Operation {
   absl::string_view GetName() const override { return "PadV2"; }
+  LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
+};
+
+struct MirrorPadOperationData {
+  litert::tensor::MirrorPadMode mode = litert::tensor::MirrorPadMode::kReflect;
+};
+
+struct MirrorPadOperation : MirrorPadOperationData, Operation {
+  absl::string_view GetName() const override { return "MirrorPad"; }
   LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
 };
 
@@ -637,6 +652,17 @@ struct ArgMaxOperationTag {};
 
 struct ArgMaxOperation : ArgMaxOperationData, Operation {
   absl::string_view GetName() const override { return "ArgMax"; }
+  LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
+};
+
+struct ArgMinOperationData {
+  Type output_type = Type::kI64;
+};
+
+struct ArgMinOperationTag {};
+
+struct ArgMinOperation : ArgMinOperationData, Operation {
+  absl::string_view GetName() const override { return "ArgMin"; }
   LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
 };
 
