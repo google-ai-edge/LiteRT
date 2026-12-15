@@ -362,7 +362,6 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     std::vector<float>& local_cos, std::vector<float>& local_sin,
     DecodeTiming& decode_timing) {
   TRACE_EVENT(kTensorApiCategory, "Decode");
-  Timer::LapScope lap_scope = decode_timing.decode.Lap();
 
   // The local layers only attend to their sliding window and every key bound to
   // them is inside it (see `UpdateKvCache`), so both masks are all zeros.

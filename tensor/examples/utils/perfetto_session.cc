@@ -75,6 +75,9 @@ absl::Status PerfettoSession::Initialize() {
 
 absl::Status PerfettoSession::StopAndSave() {
   if (tracing_session_) {
+    // Commits the events still buffered by the tracing threads, which would be
+    // lost otherwise.
+    perfetto::TrackEvent::Flush();
     tracing_session_->StopBlocking();
     std::vector<char> trace_data = tracing_session_->ReadTraceBlocking();
     tracing_session_.reset();

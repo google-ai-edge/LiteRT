@@ -188,6 +188,9 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     PrefillTiming& prefill_timing);
 
 // Runs one decode step for `current_token` and returns the next token.
+//
+// `decode_timing.decode` isn't lapped here: the caller laps the whole step,
+// including the following `UpdateKvCache`.
 absl::StatusOr<int32_t> ExecuteDecodeStep(
     NnpackRunner& decode_runner, Gemma4Inputs<>& decode_inputs,
     Gemma4Outputs<>& decode_outputs, const Config& config,
@@ -233,6 +236,9 @@ struct GenerateOptions {
   // Maximum number of generated tokens, including the one predicted by the
   // prefill pass.
   int max_tokens = 100;
+  // Doesn't stop on stop tokens, so that exactly `max_tokens` tokens are
+  // generated. Useful for fixed-length benchmarks.
+  bool ignore_eos = false;
   bool instruction_tuned = true;
   bool verbose = false;
   TokenPrinter::Kind print = TokenPrinter::Kind::kTokens;
@@ -331,7 +337,7 @@ absl::Status Generate(
     ABSL_LOG(INFO) << prefill_timing.Stats();
   }
 
-  if (IsStopToken(current_token)) {
+  if (!options.ignore_eos && IsStopToken(current_token)) {
     if (verbose) {
       ABSL_LOG(INFO) << "Stop token predicted from prefill (token="
                      << current_token << ")";
@@ -370,22 +376,26 @@ absl::Status Generate(
   int tokens_generated = 0;
   for (int step = 1; step < max_tokens; ++step) {
     TRACE_EVENT(kTensorApiCategory, "DecodeStep");
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        current_token,
-        ExecuteDecodeStep(runners.decode_runner, graphs.decode_inputs,
-                          graphs.decode_outputs, config, current_token,
-                          cache_len, *loaded_tensors.token_embedding,
-                          *loaded_tensors.emb_per_layer_table, global_cos,
-                          global_sin, local_cos, local_sin, decode_timing));
+    {
+      // A decode step only ends once its K/V are in the caches.
+      Timer::LapScope step_lap = decode_timing.decode.Lap();
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          current_token,
+          ExecuteDecodeStep(runners.decode_runner, graphs.decode_inputs,
+                            graphs.decode_outputs, config, current_token,
+                            cache_len, *loaded_tensors.token_embedding,
+                            *loaded_tensors.emb_per_layer_table, global_cos,
+                            global_sin, local_cos, local_sin, decode_timing));
 
-    LRT_TENSOR_RETURN_IF_ERROR(UpdateKvCache(
-        runners.decode_runner, graphs.decode_inputs, graphs.decode_outputs,
-        config, cache_len, batch_size, sharing_patterns, host_key_caches,
-        host_value_caches, decode_timing));
+      LRT_TENSOR_RETURN_IF_ERROR(UpdateKvCache(
+          runners.decode_runner, graphs.decode_inputs, graphs.decode_outputs,
+          config, cache_len, batch_size, sharing_patterns, host_key_caches,
+          host_value_caches, decode_timing));
+    }
 
     cache_len += 1;
 
-    if (IsStopToken(current_token)) {
+    if (!options.ignore_eos && IsStopToken(current_token)) {
       if (verbose) {
         ABSL_LOG(INFO) << "Stop token generated at step " << step
                        << " (token=" << current_token << ")";
@@ -401,6 +411,8 @@ absl::Status Generate(
   ABSL_LOG(INFO) << "Decoded " << tokens_generated << " tokens in "
                  << decode_timing.decode.Duration();
   ABSL_LOG(INFO) << decode_timing.Stats();
+  ABSL_LOG(INFO) << "Decode windows (ms/tok) "
+                 << decode_timing.decode.WindowStats();
 
   return absl::OkStatus();
 }

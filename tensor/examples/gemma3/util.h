@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_TENSOR_EXAMPLES_GEMMA3_UTIL_H_
 #define THIRD_PARTY_ODML_LITERT_TENSOR_EXAMPLES_GEMMA3_UTIL_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <iomanip>
 #include <iostream>
@@ -69,6 +70,12 @@ class Timer {
     laps_.emplace_back(start_, absl::Now());
     return laps_.back();
   }
+  // Records a lap that lasted `duration`, e.g. to test the statistics with
+  // deterministic durations.
+  void AddLap(absl::Duration duration) {
+    const absl::Time now = absl::Now();
+    laps_.emplace_back(now, now + duration);
+  }
   void Reset() { laps_.clear(); }
   LapScope Lap() { return LapScope(*this); }
 
@@ -111,6 +118,40 @@ class Timer {
         (laps_.size() * count_per_lap_) / absl::ToDoubleSeconds(Duration()));
   }
 
+  // Returns "<name>=<ms>" with the total duration of all the laps in
+  // milliseconds, e.g. "run=12.5".
+  std::string TotalStats() const {
+    return absl::StrCat(name_, "=", absl::ToDoubleMilliseconds(Duration()));
+  }
+
+  // Returns the average duration in milliseconds (per `count_per_lap`) of the
+  // laps in the windows [1..128], [129..512], [513..1024], [1025..2048]... of
+  // lap indices, e.g. "decode[1..128]=21.2 decode[129..200]=21.9". The last
+  // window stops at the last lap. Returns an empty string when no laps were
+  // recorded or when `count_per_lap` is not positive.
+  std::string WindowStats() const {
+    std::string stats;
+    if (count_per_lap_ <= 0) {
+      return stats;
+    }
+    size_t begin = 0;
+    size_t end = 128;
+    while (begin < laps_.size()) {
+      const size_t last = std::min(end, laps_.size());
+      absl::Duration window_duration = absl::ZeroDuration();
+      for (size_t i = begin; i < last; ++i) {
+        window_duration += laps_[i];
+      }
+      const double count = static_cast<double>(last - begin) * count_per_lap_;
+      absl::StrAppend(&stats, stats.empty() ? "" : " ", name_, "[", begin + 1,
+                      "..", last, "]=",
+                      absl::ToDoubleMilliseconds(window_duration / count));
+      begin = end;
+      end = end < 512 ? 512 : end * 2;
+    }
+    return stats;
+  }
+
  private:
   std::string name_;
   absl::Time start_;
@@ -124,14 +165,16 @@ struct PrefillTiming {
   Timer uploads{"uploads"};
   Timer run{"run"};
   Timer readback{"readback"};
-  Timer cache_readback{"cache_readback"};
 
+  // Returns the prefill throughput and latency per token (set the number of
+  // tokens with `prefill.SetCountPerLap()`), followed by the total time spent
+  // in each phase.
   std::string Stats() const {
     std::stringstream os;
     os << "Prefill breakdown " << prefill.PerSec() << " <=> " << prefill.Stats()
-       << " ms/tok { " << cpu_prep.Stats() << ", " << uploads.Stats() << ", "
-       << run.Stats() << ", " << readback.Stats() << ", "
-       << cache_readback.Stats() << " }";
+       << " ms/tok, total=" << absl::ToDoubleMilliseconds(prefill.Duration())
+       << " ms { " << cpu_prep.TotalStats() << ", " << uploads.TotalStats()
+       << ", " << run.TotalStats() << ", " << readback.TotalStats() << " } ms";
     return os.str();
   }
 };

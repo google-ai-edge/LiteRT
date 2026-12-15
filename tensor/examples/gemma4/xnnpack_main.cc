@@ -55,6 +55,9 @@ ABSL_FLAG(std::string, tokenizer, "",
 ABSL_FLAG(std::string, prompt, "Write a short poem about coding.",
           "Prompt to run.");
 ABSL_FLAG(int, max_tokens, 100, "Maximum number of tokens to generate.");
+ABSL_FLAG(bool, ignore_eos, false,
+          "Keeps generating after stop tokens so that exactly --max_tokens "
+          "tokens are generated (fixed-length benchmarks).");
 ABSL_FLAG(int, num_threads, 4, "Number of threads for XNNPack.");
 ABSL_FLAG(bool, verbose, false, "Verbose logging.");
 ABSL_FLAG(litert::tensor::examples::TokenPrinter::Kind, print,
@@ -170,6 +173,7 @@ absl::Status Run() {
       .tokenizer_path = absl::GetFlag(FLAGS_tokenizer),
       .prompt = absl::GetFlag(FLAGS_prompt),
       .max_tokens = absl::GetFlag(FLAGS_max_tokens),
+      .ignore_eos = absl::GetFlag(FLAGS_ignore_eos),
       .instruction_tuned = absl::GetFlag(FLAGS_instruction_tuned),
       .verbose = absl::GetFlag(FLAGS_verbose),
       .print = absl::GetFlag(FLAGS_print),
