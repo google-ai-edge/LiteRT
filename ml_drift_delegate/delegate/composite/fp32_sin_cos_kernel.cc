@@ -126,7 +126,8 @@ absl::Status ValidateDstDescriptor(const ::ml_drift::TensorDescriptor& desc,
 // outputs.
 //
 // Example expanded UCL shader for `Layout::kHWC` `pos` (C = 1) and FP16
-// `dst_sin`/`dst_cos` (`Layout::kHWC`):
+// `dst_sin`/`dst_cos` (`Layout::kHWC`) on the default (non-Metal,
+// non-Adreno-OpenCL) path:
 //   MAIN_FUNCTION($0) {
 //     int X = ucl::GetGlobalId<0>();
 //     int Y = ucl::GetGlobalId<1>();
@@ -157,10 +158,14 @@ absl::Status ValidateDstDescriptor(const ::ml_drift::TensorDescriptor& desc,
 //     args.dst_cos.Write(cos_val, X, Y, S);
 //   }
 std::unique_ptr<::ml_drift::GPUOperation> CreateFp32SinCos(
+    const ::ml_drift::GpuInfo& gpu_info,
     const ::ml_drift::TensorDescriptor& pos_desc,
     const ::ml_drift::TensorDescriptor& freq_desc,
     const ::ml_drift::TensorDescriptor* dst_sin_desc,
-    const ::ml_drift::TensorDescriptor* dst_cos_desc, bool is_metal) {
+    const ::ml_drift::TensorDescriptor* dst_cos_desc) {
+  const bool is_metal = gpu_info.IsApiMetal();
+  const bool use_native_opencl_trig =
+      gpu_info.IsAdreno() && gpu_info.IsApiOpenCl();
   auto op = std::make_unique<::ml_drift::GPUOperation>();
   op->AddSrcTensor("pos", pos_desc);
   op->AddSrcTensor("freq", freq_desc);
@@ -278,9 +283,15 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateFp32SinCos(
   }
 
   // 4. Evaluate sin/cos in FP32 and downcast only the bounded [-1, 1] results.
+  //    On Adreno OpenCL, non-native `sin`/`cos` expand to heavy software range
+  //    reduction that is redundant after Cody-Waite reduction to [-pi, pi].
   const char* dst_batch_arg = dst_has_batch ? ", B" : "";
-  const char* sin_fn = is_metal ? "precise::sin" : "sin";
-  const char* cos_fn = is_metal ? "precise::cos" : "cos";
+  const char* sin_fn = is_metal
+                           ? "precise::sin"
+                           : (use_native_opencl_trig ? "native_sin" : "sin");
+  const char* cos_fn = is_metal
+                           ? "precise::cos"
+                           : (use_native_opencl_trig ? "native_cos" : "cos");
   if (dst_sin_desc != nullptr) {
     c += absl::Substitute(
         "  args.dst_sin::type sin_val = "
@@ -406,8 +417,8 @@ absl::Status BuildFp32SinCosGpuGraph(
   }
 
   auto op =
-      CreateFp32SinCos(pos.tensor_desc, freq_handle.tensor_desc, dst_sin_desc,
-                       dst_cos_desc, model_builder->gpu_info().IsApiMetal());
+      CreateFp32SinCos(model_builder->gpu_info(), pos.tensor_desc,
+                       freq_handle.tensor_desc, dst_sin_desc, dst_cos_desc);
   model_builder->AddGpuOperation(
       std::vector<::ml_drift::ValueId>{pos.id, freq_handle.id}, output_ids,
       std::move(op), std::string(kFp32SinCosType));

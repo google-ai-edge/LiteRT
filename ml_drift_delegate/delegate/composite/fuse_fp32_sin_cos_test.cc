@@ -57,6 +57,7 @@ using ::ml_drift::ElementwiseAttributes;
 using ::ml_drift::GpuApi;
 using ::ml_drift::GpuInfo;
 using ::ml_drift::GpuModel;
+using ::ml_drift::GpuVendor;
 using ::ml_drift::GraphFloat32;
 using ::ml_drift::half;
 using ::ml_drift::Linear;
@@ -74,6 +75,8 @@ using ::ml_drift::ir::IrOp;
 using ::ml_drift::ir::IrTensor;
 using ::testing::ElementsAre;
 using ::testing::FloatNear;
+using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::Pointwise;
 
 GpuInfo MakeTestGpuInfo() {
@@ -1584,6 +1587,151 @@ TEST(FuseFp32SinCosTest,
     EXPECT_EQ(attr.freq[1], 30.0f);
     EXPECT_EQ(attr.freq[2], 300.0f);
     EXPECT_TRUE(std::isinf(attr.freq[3]));
+  }
+}
+
+TEST(FuseFp32SinCosTest,
+     LowersNativeTrigOnlyOnAdrenoOpenClAndPreciseTrigOnMetal) {
+  auto make_gpu_info = [](GpuApi api, GpuVendor vendor) {
+    GpuInfo info = MakeTestGpuInfo();
+    info.gpu_api = api;
+    info.vendor = vendor;
+    if (api == GpuApi::kMetal) {
+      info.metal_info.buffer_max_size = 256 * 1024 * 1024;
+      info.metal_info.max_work_group_size_x = 256;
+      info.metal_info.max_work_group_size_y = 256;
+      info.metal_info.max_work_group_size_z = 256;
+    } else if (api == GpuApi::kWebGpu) {
+      info.webgpu_info.supports_fp16 = true;
+    } else if (api == GpuApi::kVulkan) {
+      info.vulkan_info.max_storage_buffer_range = 256 * 1024 * 1024;
+      info.vulkan_info.max_per_stage_descriptor_storage_buffers = 16;
+      info.vulkan_info.max_compute_work_group_size_x = 256;
+      info.vulkan_info.max_compute_work_group_size_y = 256;
+      info.vulkan_info.max_compute_work_group_size_z = 256;
+      info.vulkan_info.max_compute_work_group_invocations = 256;
+    }
+    return info;
+  };
+
+  auto lower_gf32_code = [](const GpuInfo& gpu_info) -> std::string {
+    GraphFloat32 graph;
+    Value* pos_int = AddValue(graph, DataType::kInt32, BHWC(1, 1, 8, 1));
+    Value* pos_f32 = AddValue(graph, DataType::kFloat32, BHWC(1, 1, 8, 1));
+    AddUnaryNode(graph, OperationType::kCast, pos_int, pos_f32);
+    Value* angle = AddValue(graph, DataType::kFloat32, BHWC(1, 1, 8, 4));
+    AddUnaryNode(graph, OperationType::kMul, pos_f32, angle,
+                 MakeLinearFreqAttr({1.0f, 0.5f, 0.25f, 0.125f}));
+    Value* sin_out = AddValue(graph, DataType::kFloat32, BHWC(1, 1, 8, 4));
+    Value* cos_out = AddValue(graph, DataType::kFloat32, BHWC(1, 1, 8, 4));
+    AddUnaryNode(graph, OperationType::kSin, angle, sin_out);
+    AddUnaryNode(graph, OperationType::kCos, angle, cos_out);
+
+    EXPECT_OK(FuseFp32SinCos(&graph));
+    CreateGpuModelInfo create_info;
+    create_info.precision = CalculationsPrecision::kF16;
+    create_info.storage_type = TensorStorageType::kBuffer;
+    LiteRtOpSelector selector(&create_info, &gpu_info);
+    GpuModel gpu_model;
+    EXPECT_OK(::ml_drift::GraphToGpuModel(graph, create_info, gpu_info,
+                                          &gpu_model, &selector));
+    if (gpu_model.nodes.size() != 1 || !gpu_model.nodes[0].gpu_operation) {
+      ADD_FAILURE() << "Expected 1 lowered GraphFloat32 GPU node with a "
+                       "non-null operation, got "
+                    << gpu_model.nodes.size();
+      return "";
+    }
+    return gpu_model.nodes[0].gpu_operation->code_;
+  };
+
+  auto lower_ir_code = [](const GpuInfo& gpu_info) -> std::string {
+    IrModel model;
+    IrTensor* pos_int = model.add_tensor(DataType::kInt32, BHWC(1, 1, 8, 1));
+    model.add_input(pos_int->id);
+    IrTensor* pos_f32 = model.add_tensor(DataType::kFloat32, BHWC(1, 1, 8, 1));
+    IrOp* cast_op = model.add_op();
+    cast_op->name = ToString(OperationType::kCast);
+    model.AddConsumer(pos_int->id, cast_op->id);
+    model.SetProducer(pos_f32->id, cast_op->id);
+
+    IrTensor* angle = model.add_tensor(DataType::kFloat32, BHWC(1, 1, 8, 4));
+    IrOp* mul_op = model.add_op();
+    mul_op->name = ToString(OperationType::kMul);
+    mul_op->attr = MakeLinearFreqAttr({1.0f, 0.5f, 0.25f, 0.125f});
+    model.AddConsumer(pos_f32->id, mul_op->id);
+    model.SetProducer(angle->id, mul_op->id);
+
+    IrTensor* sin_out = model.add_tensor(DataType::kFloat32, BHWC(1, 1, 8, 4));
+    IrOp* sin_op = model.add_op();
+    sin_op->name = ToString(OperationType::kSin);
+    model.AddConsumer(angle->id, sin_op->id);
+    model.SetProducer(sin_out->id, sin_op->id);
+
+    IrTensor* cos_out = model.add_tensor(DataType::kFloat32, BHWC(1, 1, 8, 4));
+    IrOp* cos_op = model.add_op();
+    cos_op->name = ToString(OperationType::kCos);
+    model.AddConsumer(angle->id, cos_op->id);
+    model.SetProducer(cos_out->id, cos_op->id);
+
+    model.add_output(sin_out->id);
+    model.add_output(cos_out->id);
+
+    EXPECT_OK(ir::FuseFp32SinCos(&model));
+    CreateGpuModelInfo create_info;
+    create_info.precision = CalculationsPrecision::kF16;
+    create_info.storage_type = TensorStorageType::kBuffer;
+    ir::LiteRtOpSelector selector(&create_info, &gpu_info);
+    GpuModel gpu_model;
+    EXPECT_OK(::ml_drift::ir::IrModelToGpuModel(model, create_info, gpu_info,
+                                                &gpu_model, &selector));
+    if (gpu_model.nodes.size() != 1 || !gpu_model.nodes[0].gpu_operation) {
+      ADD_FAILURE() << "Expected 1 lowered IrModel GPU node with a non-null "
+                       "operation, got "
+                    << gpu_model.nodes.size();
+      return "";
+    }
+    return gpu_model.nodes[0].gpu_operation->code_;
+  };
+
+  // Adreno OpenCL must use native_sin/native_cos after Cody-Waite reduction.
+  const GpuInfo adreno_cl =
+      make_gpu_info(GpuApi::kOpenCl, GpuVendor::kQualcomm);
+  for (const std::string& code :
+       {lower_gf32_code(adreno_cl), lower_ir_code(adreno_cl)}) {
+    EXPECT_THAT(code, HasSubstr("native_sin(reduced)"));
+    EXPECT_THAT(code, HasSubstr("native_cos(reduced)"));
+    EXPECT_THAT(code, Not(HasSubstr("precise::fma")));
+    EXPECT_THAT(code, Not(HasSubstr("precise::sin")));
+    EXPECT_THAT(code, Not(HasSubstr("precise::cos")));
+  }
+
+  // Non-Adreno OpenCL (e.g. Mali), Adreno WebGPU, and Adreno Vulkan keep
+  // standard sin/cos without OpenCL-only native_* or Metal-only precise::*.
+  for (const GpuInfo& gpu_info :
+       {make_gpu_info(GpuApi::kOpenCl, GpuVendor::kMali),
+        make_gpu_info(GpuApi::kWebGpu, GpuVendor::kQualcomm),
+        make_gpu_info(GpuApi::kVulkan, GpuVendor::kQualcomm)}) {
+    for (const std::string& code :
+         {lower_gf32_code(gpu_info), lower_ir_code(gpu_info)}) {
+      EXPECT_THAT(code, HasSubstr("(sin(reduced))"));
+      EXPECT_THAT(code, HasSubstr("(cos(reduced))"));
+      EXPECT_THAT(code, Not(HasSubstr("native_sin")));
+      EXPECT_THAT(code, Not(HasSubstr("native_cos")));
+      EXPECT_THAT(code, Not(HasSubstr("precise::fma")));
+      EXPECT_THAT(code, Not(HasSubstr("precise::sin")));
+      EXPECT_THAT(code, Not(HasSubstr("precise::cos")));
+    }
+  }
+
+  // Metal keeps precise::fma and precise::sin/cos under MTLMathModeFast.
+  const GpuInfo apple_metal = make_gpu_info(GpuApi::kMetal, GpuVendor::kApple);
+  for (const std::string& code :
+       {lower_gf32_code(apple_metal), lower_ir_code(apple_metal)}) {
+    EXPECT_THAT(code, HasSubstr("precise::fma("));
+    EXPECT_THAT(code, HasSubstr("precise::sin(reduced)"));
+    EXPECT_THAT(code, HasSubstr("precise::cos(reduced)"));
+    EXPECT_THAT(code, Not(HasSubstr("native_sin")));
+    EXPECT_THAT(code, Not(HasSubstr("native_cos")));
   }
 }
 
