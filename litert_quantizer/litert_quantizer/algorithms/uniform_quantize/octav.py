@@ -344,6 +344,10 @@ def get_tensor_quant_params(
   )
   if int2_in_int4 and not is_blockwise_quant:
     scale = scale.astype(np.float32)
+  if is_multi_axis:
+    scale = uniform_quantize_tensor.cast_multi_axis_scale(
+        scale, tensor_quant_config.algorithm_params
+    )
 
   quant_params = qtyping.UniformQuantParams(
       scale=scale,

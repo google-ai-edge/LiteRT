@@ -57,6 +57,15 @@ class, with the following exceptions:
         executing 2-bit-quantized weights on `INT4` kernels (does not reduce
         FlatBuffer storage size below `INT4`).
 
+    *   `"scale_dtype"` (`"float32"` or `"float16"`, default `"float32"`):
+        Supported for multi-axis weights (`quantized_dimensions`, such as MoE
+        expert weights of the `CUSTOM_OP` `moe` op) with the
+        `"min_max_uniform_quantize"`, `"OCTAV"` and
+        `"dequantized_weight_recovery"` algorithms; ignored for other weights.
+        `"float16"` stores the weight scales as `FLOAT16`, halving the scale
+        tensor size. Scales are clipped to the positive FP16 range, and weights
+        are quantized with the FP16 scales.
+
 ## Customizing Input/Output Precision
 
 If your hardware requires a specific data type (e.g., `uint8`, `int16`) for
