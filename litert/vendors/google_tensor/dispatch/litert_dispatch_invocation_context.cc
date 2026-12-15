@@ -37,6 +37,10 @@
 #include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+#include "litert/c/options/google/litert_google_tensor_privileged_options_type.h"
+#include "litert/vendors/google_tensor/dispatch/google/google_tensor_privileged_options_utils.h"
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_utils.h"
@@ -383,18 +387,60 @@ LiteRtStatus LiteRtDispatchInvocationContextT::DetachOutput(
 }
 
 LiteRtStatus LiteRtDispatchInvocationContextT::SetRunOptions(
-    LiteRtOptions options) {
-  std::optional<LiteRtGoogleTensorOptionsPerformanceMode> performance_mode;
+    LiteRtOptions run_options) {
+  std::optional<LiteRtGoogleTensorOptionsPerformanceMode> run_performance_mode;
   LITERT_RETURN_IF_ERROR(ParsePerformanceModeOptions(
-      device_context_->runtime_context(), options, performance_mode));
+      device_context_->runtime_context(), run_options, run_performance_mode));
+
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+  // Parse per-invocation privileged options from `run_options` (using
+  // `runtime_context()` only for opaque-option lookup callbacks), distinct from
+  // session-level privileged options set on `device_context_` at creation.
+  std::optional<LrtGoogleTensorPrivilegedOptionsT> run_privileged_options;
+  LITERT_RETURN_IF_ERROR(gt::ParseGoogleTensorPrivilegedOptions(
+      device_context_->runtime_context(), run_options, run_privileged_options));
+
+  const bool device_context_is_privileged =
+      device_context_->GetGoogleTensorPrivilegedOptions().has_value();
+  if (run_privileged_options.has_value() && !device_context_is_privileged) {
+    LITERT_LOG(LITERT_ERROR,
+               "GoogleTensorPrivilegedOptions requires a privileged device "
+               "context");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  if (device_context_is_privileged) {
+    LITERT_RETURN_IF_ERROR(gt::ValidateGoogleTensorRunPowerControlMode(
+        graph_, run_performance_mode.has_value(), run_privileged_options));
+    LITERT_RETURN_IF_ERROR(gt::ApplyGoogleTensorPrivilegedOptionsOverride(
+        graph_, run_privileged_options));
+    const LiteRtStatus perf_status =
+        graph_->ApplyPerformanceModeOverride(run_performance_mode);
+    if (perf_status != kLiteRtStatusOk) {
+      (void)gt::ApplyGoogleTensorPrivilegedOptionsOverride(
+          graph_, privileged_options_override_);
+      return perf_status;
+    }
+    privileged_options_override_ = std::move(run_privileged_options);
+    performance_mode_override_ = run_performance_mode;
+    return kLiteRtStatusOk;
+  }
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+
   LITERT_RETURN_IF_ERROR(
-      graph_->ApplyPerformanceModeOverride(performance_mode));
-  performance_mode_override_ = performance_mode;
+      graph_->ApplyPerformanceModeOverride(run_performance_mode));
+  performance_mode_override_ = run_performance_mode;
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus
 LiteRtDispatchInvocationContextT::SyncGraphWithInvocationOptions() {
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+  if (device_context_->GetGoogleTensorPrivilegedOptions().has_value()) {
+    LITERT_RETURN_IF_ERROR(gt::ApplyGoogleTensorPrivilegedOptionsOverride(
+        graph_, privileged_options_override_));
+  }
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   return graph_->ApplyPerformanceModeOverride(performance_mode_override_);
 }
 
@@ -493,11 +539,8 @@ LiteRtStatus LiteRtDispatchInvocationContextT::InvokeAsync(
 
   bool use_vendor_preferred_fence = false;
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
-  if (const auto& options = device_context_->GetGoogleTensorPrivilegedOptions();
-      options.has_value()) {
-    use_vendor_preferred_fence =
-        options->use_vendor_preferred_fence.value_or(false);
-  }
+  use_vendor_preferred_fence = gt::ShouldUseVendorPreferredFence(
+      device_context_, privileged_options_override_);
 #endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   if (use_vendor_preferred_fence) {
     if (!vendor_preferred_fence_supported_) {

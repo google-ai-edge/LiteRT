@@ -64,6 +64,12 @@ cc_library(
         "sb_api.h",
         "sb_api_features.h",
     ],
+    defines = select({
+        "//litert:build_for_3p": [],
+        "//conditions:default": [
+            # copybara:uncomment "LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT=1",
+        ],
+    }),
     deps = [
         "//litert/c:litert_any",
         "//litert/c:litert_common",

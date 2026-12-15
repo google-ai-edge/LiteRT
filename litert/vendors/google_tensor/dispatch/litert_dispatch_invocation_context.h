@@ -24,6 +24,9 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/vendors/c/litert_dispatch.h"
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+#include "litert/c/options/google/litert_google_tensor_privileged_options_type.h"
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 
 // This class is thread-compatible. All invocation contexts sharing the same
@@ -70,7 +73,7 @@ class LiteRtDispatchInvocationContextT {
 
   LiteRtStatus StopMetricsCollection(LiteRtDispatchMetrics& metrics);
 
-  LiteRtStatus SetRunOptions(LiteRtOptions options);
+  LiteRtStatus SetRunOptions(LiteRtOptions run_options);
 
   LiteRtStatus SetSchedulingInfo(const LiteRtSchedulingInfo* scheduling_info) {
     if (scheduling_info == nullptr) {
@@ -130,6 +133,9 @@ class LiteRtDispatchInvocationContextT {
 
   std::optional<LiteRtGoogleTensorOptionsPerformanceMode>
       performance_mode_override_;
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+  std::optional<LrtGoogleTensorPrivilegedOptionsT> privileged_options_override_;
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 
   std::optional<LiteRtSchedulingInfo> scheduling_info_;
 
