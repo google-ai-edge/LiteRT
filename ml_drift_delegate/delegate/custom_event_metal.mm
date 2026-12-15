@@ -33,6 +33,20 @@ CustomEventMetal::CustomEventMetal(id<MTLDevice> device) : ref_count_(1) {
   metal_event_ = [device newEvent];
 }
 
+CustomEventMetal::CustomEventMetal(id<MTLSharedEvent> shared_event,
+                                   id<MTLEvent> metal_event,
+                                   uint64_t base_value)
+    : ref_count_(1),
+      metal_shared_event_(shared_event),
+      metal_event_(metal_event),
+      value_to_wait_(base_value) {
+  Retain = RetainStatic;
+  Release = ReleaseStatic;
+  Wait = WaitStatic;
+  IsSignaled = IsSignaledStatic;
+  GetNative = GetNativeStatic;
+}
+
 void CustomEventMetal::EncodeSignal(id<MTLCommandBuffer> command_buffer) {
   ++value_to_wait_;
   [command_buffer encodeSignalEvent:metal_event_ value:value_to_wait_];

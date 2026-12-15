@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -159,15 +160,25 @@ absl::Status DelegateKernelLiteRt::BindGpuMemoryToInferenceContext(
     const ::ml_drift::TensorDescriptor& tensor_desc, GpuMemoryHandle gpu_memory,
     absl::flat_hash_map<::ml_drift::ValueId, BoundGpuTensor>& tensors) {
   auto it = tensors.find(tensor_id);
-  if (it == tensors.end() || it->second.gpu_memory != gpu_memory) {
-    ABSL_ASSIGN_OR_RETURN(auto gpu_tensor, backend_->CreateTensorWrapper(
-                                               tensor_desc, gpu_memory));
-    ABSL_RETURN_IF_ERROR(
-        ctx_->BindSpatialTensor(tensor_id, &gpu_tensor->Get()));
-    tensors[tensor_id] = BoundGpuTensor{gpu_memory, std::move(gpu_tensor)};
-    return absl::OkStatus();
+  if (it != tensors.end() && it->second.gpu_memory == gpu_memory) {
+    const std::optional<bool> same_gpu_memory =
+        backend_->IsSameGpuMemory(gpu_memory, *it->second.gpu_tensor);
+    if (same_gpu_memory.has_value()) {
+      if (*same_gpu_memory) {
+        auto bound = ctx_->GetSpatialTensor(tensor_id);
+        if (bound.ok() && *bound == &it->second.gpu_tensor->Get()) {
+          return absl::OkStatus();
+        }
+      }
+    } else {
+      return ctx_->BindSpatialTensor(tensor_id, &it->second.gpu_tensor->Get());
+    }
   }
-  return ctx_->BindSpatialTensor(tensor_id, &it->second.gpu_tensor->Get());
+  ABSL_ASSIGN_OR_RETURN(auto gpu_tensor,
+                        backend_->CreateTensorWrapper(tensor_desc, gpu_memory));
+  ABSL_RETURN_IF_ERROR(ctx_->BindSpatialTensor(tensor_id, &gpu_tensor->Get()));
+  tensors[tensor_id] = BoundGpuTensor{gpu_memory, std::move(gpu_tensor)};
+  return absl::OkStatus();
 }
 
 absl::Status DelegateKernelLiteRt::MarkToFlushIfGlBuffer(
@@ -264,6 +275,17 @@ absl::Status DelegateKernelLiteRt::ConvertNonExternalInputTensorsToGpuMemory(
   if (!NoExternalTensorsMode()) {
     return absl::OkStatus();
   }
+  bool has_non_external_input = false;
+  for (int i = 0; i < input_indices_.size(); ++i) {
+    if (!IsExternalSharedConstantTensor(input_ids_[i]) &&
+        !external_tensor_ids_.contains(input_ids_[i])) {
+      has_non_external_input = true;
+      break;
+    }
+  }
+  if (!has_non_external_input) {
+    return absl::OkStatus();
+  }
 
   ABSL_RETURN_IF_ERROR(ctx_->PreConvert(/*input=*/true));
 
@@ -299,6 +321,16 @@ absl::Status DelegateKernelLiteRt::ConvertNonExternalInputTensorsToGpuMemory(
 absl::Status DelegateKernelLiteRt::ConvertGpuMemoryToNonExternalOutputTensors(
     TfLiteContext* context) {
   if (!NoExternalTensorsMode()) {
+    return absl::OkStatus();
+  }
+  bool has_non_external_output = false;
+  for (int i = 0; i < output_ids_.size(); ++i) {
+    if (!external_tensor_ids_.contains(output_ids_[i])) {
+      has_non_external_output = true;
+      break;
+    }
+  }
+  if (!has_non_external_output) {
     return absl::OkStatus();
   }
 

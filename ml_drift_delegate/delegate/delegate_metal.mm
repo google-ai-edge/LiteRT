@@ -188,7 +188,9 @@ TfLiteStatus Invoke(TfLiteContext* context, TfLiteNode* node) {
           void* gpu_payload_data = nullptr;
           const char* identifier = LrtGetGpuOptionsIdentifier();
           if (delegate_kernel->runtime_context()->find_opaque_options_data(
-                  opaque_gpu_options, identifier, &gpu_payload_data) == kLiteRtStatusOk) {
+                  opaque_gpu_options, identifier, &gpu_payload_data) == kLiteRtStatusOk &&
+              delegate_kernel->ShouldParseGpuOptionsToml(
+                  reinterpret_cast<const char*>(gpu_payload_data))) {
             LrtGpuOptions* gpu_opts = nullptr;
             if (LrtCreateGpuOptionsFromToml(reinterpret_cast<const char*>(gpu_payload_data),
                                             &gpu_opts) == kLiteRtStatusOk) {

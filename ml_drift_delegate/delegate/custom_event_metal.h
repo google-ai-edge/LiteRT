@@ -42,6 +42,11 @@ namespace litert::ml_drift {
 class CustomEventMetal : public LiteRtCustomEventT {
  public:
   explicit CustomEventMetal(id<MTLDevice> device);
+  // Wraps caller-supplied persistent `(shared_event, metal_event)` kernel
+  // objects starting from `base_value` (the next `EncodeSignal()` will signal
+  // `base_value + 1`).
+  CustomEventMetal(id<MTLSharedEvent> shared_event, id<MTLEvent> metal_event,
+                   uint64_t base_value);
   ~CustomEventMetal() = default;
 
   // Encodes the signal command in the command buffer.
