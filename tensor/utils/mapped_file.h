@@ -87,6 +87,12 @@ class MappedFile {
   size_t size_ = 0;
 };
 
+// Asks the OS to start reading the pages of a memory-mapped file that cover
+// `[data, data + length)` into memory (`PrefetchVirtualMemory` on Windows,
+// `MADV_WILLNEED` on POSIX) and returns without waiting. Page faults on a
+// cold mapping otherwise read one small cluster at a time.
+void PrefetchMappedRange(const void* data, size_t length);
+
 }  // namespace litert::tensor
 
 #endif  // THIRD_PARTY_ODML_LITERT_TENSOR_UTILS_MAPPED_FILE_H_

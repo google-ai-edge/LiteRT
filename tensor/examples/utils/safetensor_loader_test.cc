@@ -987,6 +987,68 @@ TEST(SafetensorLoaderTest, LazyBlockwiseQuantizationAndMappedRelease) {
   EXPECT_EQ(locked.data()[locked.size() - 1], 0x21);
 }
 
+TEST(SafetensorLoaderTest, LazyFp16BlockwiseScalesArePreSanitized) {
+  constexpr int kRows = 256;
+  constexpr int kGroupsPerRow = 16;
+  constexpr int kGroupSize = 32;
+  constexpr int kNumBlocks = kRows * kGroupsPerRow;  // 4096 (>= lazy threshold)
+  constexpr int kCols = kGroupsPerRow * kGroupSize;  // 512
+  constexpr float kMinFp16Normal = 6.103515625e-5f;
+
+  std::vector<int8_t> weight_bytes(kRows * kCols / 2, 0x21);
+  std::vector<fp16_t> scale_vals(kNumBlocks);
+  std::vector<float> expected(kNumBlocks);
+  for (int i = 0; i < kNumBlocks; ++i) {
+    scale_vals[i] = fp16_t(0.25f + static_cast<float>(i % 7) * 0.125f);
+    expected[i] = static_cast<float>(scale_vals[i]);
+  }
+  // A zero and an FP16 subnormal scale are raised to the smallest normal.
+  scale_vals[3] = fp16_t(0.0f);
+  expected[3] = kMinFp16Normal;
+  scale_vals[10] = fp16_t(1e-6f);
+  expected[10] = kMinFp16Normal;
+
+  std::string json = R"({
+    "quant_method": "compressed-tensors",
+    "format": "int-quantized",
+    "config_groups": {
+      "group_0": {
+        "weights": { "num_bits": 4, "strategy": "group", "group_size": 32,
+                     "symmetric": true },
+        "targets": ["re:.*proj.*"]
+      }
+    }
+  })";
+  SafetensorFileGuard file = CreateTempSafetensor(
+      {
+          {.name = "model.layers.0.proj.weight",
+           .type = Type::kI8,
+           .shape = {kRows, kCols / 2},
+           .buffer = OwningCpuBuffer::Copy<Type::kI8>(weight_bytes)},
+          {.name = "model.layers.0.proj.weight_scale",
+           .type = Type::kFP16,
+           .shape = {kRows, kGroupsPerRow},
+           .buffer = OwningCpuBuffer::Copy<Type::kFP16>(scale_vals)},
+      },
+      json);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle tensor, loader.LoadTensor("model.layers.0.proj.weight"));
+  ASSERT_NE(tensor.GetQuantization(), nullptr);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const BlockwiseQuantization& bwq,
+      tensor.GetQuantization()->As<const BlockwiseQuantization>());
+  EXPECT_TRUE(bwq.HasLazySpec());
+  EXPECT_TRUE(bwq.IsPreSanitized());
+  EXPECT_FALSE(bwq.IsMaterialized());
+
+  bwq.EnsureMaterialized();
+  ASSERT_TRUE(bwq.IsMaterialized());
+  EXPECT_THAT(bwq.scales, ElementsAreArray(expected));
+}
+
 TEST(SafetensorLoaderTest, RejectsUnsupportedF64ZeroPointsAboveLazyThreshold) {
   constexpr size_t kNumBlocks = 4096;
   const size_t weight_bytes = kNumBlocks;
