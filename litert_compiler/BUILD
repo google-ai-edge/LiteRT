@@ -433,6 +433,7 @@ cc_library(
         ":shape_and_size_utils",
         ":status_macros",
         ":tensorflow_lite_ops",
+        ":utils",
         "//tflite/converter/schema:schema_fbs",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/functional:function_ref",

@@ -135,6 +135,8 @@ mlir::Type ConvertElementType(tflite::TensorType type, mlir::Builder builder) {
       return mlir::litert_compiler::tfl::ResourceType::get(builder.getContext());
     case tflite::TensorType_VARIANT:
       return mlir::litert_compiler::tfl::VariantType::get(builder.getContext());
+    default:
+      return nullptr;
   }
 }
 

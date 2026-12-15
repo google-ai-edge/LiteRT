@@ -1,4 +1,5 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//third_party/odml:license"],
@@ -27,7 +28,6 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -41,6 +41,26 @@ cc_library(
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:ReconcileUnrealizedCasts",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//:stablehlo_ops",
+        "@stablehlo//:vhlo_ops",
+    ],
+)
+
+cc_test(
+    name = "flatbuffer_import_test",
+    srcs = ["flatbuffer_import_test.cc"],
+    deps = [
+        ":flatbuffer_import",
+        "//litert_compiler:flatbuffer_tflite_operator_readers",
+        "//litert_compiler:tensorflow_lite_ops",
+        "//tflite/converter/schema:debug_metadata_fbs_with_mutable",
+        "//tflite/converter/schema:schema_fbs",
+        "//tflite/converter/schema:schema_fbs_with_mutable",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:vhlo_ops",

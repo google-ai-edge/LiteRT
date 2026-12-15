@@ -18,6 +18,7 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -50,6 +51,7 @@ limitations under the License.
 #include "litert_compiler/utils/low_bit_utils.h"
 #include "litert_compiler/utils/shape_and_size_utils.h"
 #include "litert_compiler/utils/status_macros.h"
+#include "litert_compiler/utils/utils.h"
 #include "tflite/converter/schema/schema_generated.h"
 
 namespace mlir {
@@ -153,7 +155,7 @@ StatusOr<QuantizedType> GetQuantizedType(const TensorT& tensor, Builder builder,
   if (!storage_type) {
     const mlir::Type raw_elem_type =
         tflite_util::ConvertElementType(tensor.type, builder);
-    if (!mlir::isa<mlir::IntegerType>(raw_elem_type)) {
+    if (!raw_elem_type || !mlir::isa<mlir::IntegerType>(raw_elem_type)) {
       return absl::InvalidArgumentError(
           "Quantized tensors must be stored as integers");
     }
@@ -205,6 +207,9 @@ StatusOr<QuantizedType> GetCalibratedQuantizedType(const TensorT& tensor,
   }
   mlir::Type raw_elem_type =
       tflite_util::ConvertElementType(tensor.type, builder);
+  if (!raw_elem_type) {
+    return absl::InvalidArgumentError("Unsupported tensor element type.");
+  }
   if (tensor.quantization->min.empty() || tensor.quantization->max.empty()) {
     return absl::InvalidArgumentError("The tensor has no min or max.");
   }
@@ -217,6 +222,9 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
                                          bool is_constant, bool is_intermediate,
                                          bool get_storage) {
   mlir::Type elem_type = tflite_util::ConvertElementType(tensor.type, builder);
+  if (!elem_type) {
+    return absl::InvalidArgumentError("Unsupported tensor element type.");
+  }
   if (tensor.type == tflite::TensorType_VARIANT) {
     llvm::SmallVector<mlir::TensorType> tensor_types;
     if (tensor.variant_tensors.size() > 1) {
@@ -226,9 +234,20 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
     for (const auto& nested_tensor : tensor.variant_tensors) {
       mlir::Type nested_elem_type =
           tflite_util::ConvertElementType(nested_tensor->type, builder);
+      if (!nested_elem_type) {
+        return absl::InvalidArgumentError(
+            "Unsupported nested variant tensor element type.");
+      }
       if (nested_tensor->has_rank) {
-        llvm::SmallVector<int64_t> shape(nested_tensor->shape.begin(),
-                                         nested_tensor->shape.end());
+        llvm::SmallVector<int64_t> shape;
+        shape.reserve(nested_tensor->shape.size());
+        for (int32_t dim : nested_tensor->shape) {
+          if (dim < -1) {
+            return absl::InvalidArgumentError(
+                "Invalid negative dimension in nested variant tensor shape.");
+          }
+          shape.push_back(dim);
+        }
         tensor_types.push_back(GetTypeFromTFLiteShape(shape, nested_elem_type));
       } else {
         tensor_types.push_back(UnrankedTensorType::get(nested_elem_type));
@@ -240,6 +259,10 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
     LITERT_COMPILER_ASSIGN_OR_RETURN(
         elem_type, GetQuantizedType(tensor, builder, is_constant));
   } else if (IsQuantized(tensor) && get_storage) {
+    if (!mlir::isa<mlir::IntegerType>(elem_type)) {
+      return absl::InvalidArgumentError(
+          "Quantized tensors must be stored as integers");
+    }
     // If the type is quantized we strip the signedness from the storage type.
     elem_type = mlir::IntegerType::get(elem_type.getContext(),
                                        elem_type.getIntOrFloatBitWidth());
@@ -258,14 +281,28 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
   }
 
   if (!tensor.shape_signature.empty()) {
-    llvm::SmallVector<int64_t, 4> shape(tensor.shape_signature.begin(),
-                                        tensor.shape_signature.end());
+    llvm::SmallVector<int64_t, 4> shape;
+    shape.reserve(tensor.shape_signature.size());
+    for (int32_t dim : tensor.shape_signature) {
+      if (dim < -1) {
+        return absl::InvalidArgumentError(
+            "Invalid negative dimension in tensor shape signature.");
+      }
+      shape.push_back(dim);
+    }
     return GetTypeFromTFLiteShape(shape, elem_type);
   }
 
   if (!tensor.shape.empty()) {
-    llvm::SmallVector<int64_t, 4> shape(tensor.shape.begin(),
-                                        tensor.shape.end());
+    llvm::SmallVector<int64_t, 4> shape;
+    shape.reserve(tensor.shape.size());
+    for (int32_t dim : tensor.shape) {
+      if (dim < -1) {
+        return absl::InvalidArgumentError(
+            "Invalid negative dimension in tensor shape.");
+      }
+      shape.push_back(dim);
+    }
     return GetTypeFromTFLiteShape(shape, elem_type);
   }
 
@@ -368,24 +405,33 @@ mlir::ElementsAttr GetSplat(RankedTensorType type, int unique_index,
   llvm_unreachable("unhandled element type");
 }
 
+// Returns the number of elements in `type`, or an error if the shape is
+// dynamic, has a negative dimension, or overflows int64_t.
+static StatusOr<int64_t> GetStaticElementCount(mlir::ShapedType type) {
+  if (!type.hasStaticShape()) {
+    return absl::InvalidArgumentError("Constants must have a static shape");
+  }
+  for (int64_t dim : type.getShape()) {
+    if (dim < 0) {
+      return absl::InvalidArgumentError("Constant has negative dimension");
+    }
+  }
+  std::optional<int64_t> count = type.tryGetNumElements();
+  if (!count.has_value()) {
+    return absl::InvalidArgumentError("Constant is too large");
+  }
+  return *count;
+}
+
 // Returns the size in bytes of the elements of `type`, of `bit_width` bits each
 // (packed if `packed`), or an error if the shape is dynamic or the size
 // overflows.
 static StatusOr<uint64_t> GetBufferSize(mlir::ShapedType type,
                                         unsigned bit_width, bool packed) {
-  if (!type.hasStaticShape()) {
-    return absl::InvalidArgumentError("Constants must have a static shape");
-  }
-  std::optional<uint64_t> size = 1;
-  for (int64_t dim : type.getShape()) {
-    size =
-        llvm::checkedMulUnsigned<uint64_t>(*size, static_cast<uint64_t>(dim));
-    if (!size) break;
-  }
-  if (size) {
-    const uint64_t factor = packed ? bit_width : (bit_width + 7) / 8;
-    size = llvm::checkedMulUnsigned<uint64_t>(*size, factor);
-  }
+  LITERT_COMPILER_ASSIGN_OR_RETURN(int64_t count, GetStaticElementCount(type));
+  const uint64_t factor = packed ? bit_width : (bit_width + 7) / 8;
+  std::optional<uint64_t> size =
+      llvm::checkedMulUnsigned<uint64_t>(static_cast<uint64_t>(count), factor);
   if (!size) {
     return absl::InvalidArgumentError("Constant is too large");
   }
@@ -593,33 +639,45 @@ StatusOr<mlir::ElementsAttr> ConvertFloatBuffer(
 
 absl::StatusOr<mlir::ElementsAttr> ConvertStringBuffer(
     mlir::RankedTensorType shaped_type, llvm::ArrayRef<uint8_t> buffer) {
-  // The buffer holds the number of strings N, then N + 1 offsets (from the
-  // start of the buffer) of the strings and of the end of the last string,
-  // then the string bytes. All integers are int32 in host endianness.
-  const char* data = reinterpret_cast<const char*>(buffer.data());
-  auto read_int32 = [&](size_t index) {
-    return llvm::support::endian::read<int32_t, llvm::endianness::native>(
-        data + index * sizeof(int32_t));
-  };
+  // The buffer holds the number of strings N, then (when N > 0) N + 1 offsets
+  // (from the start of the buffer) of the strings and of the end of the last
+  // string, then the string bytes. All integers are int32 in host endianness.
   if (buffer.size() < sizeof(int32_t)) {
     return absl::InvalidArgumentError("String buffer is too small.");
   }
+  const char* data = reinterpret_cast<const char*>(buffer.data());
+  auto read_int32 = [&](uint64_t index) {
+    int32_t value = 0;
+    std::memcpy(&value, data + static_cast<size_t>(index) * sizeof(int32_t),
+                sizeof(int32_t));
+    return value;
+  };
   const int32_t count = read_int32(0);
-  if (count < 0 ||
-      buffer.size() < (static_cast<size_t>(count) + 2) * sizeof(int32_t)) {
+  if (count < 0) {
     return absl::InvalidArgumentError("Invalid string buffer header.");
   }
-  if (!shaped_type.hasStaticShape() || shaped_type.getNumElements() != count) {
+  if (count > 0) {
+    const uint64_t header_bytes =
+        (static_cast<uint64_t>(count) + 2) * sizeof(int32_t);
+    if (header_bytes > static_cast<uint64_t>(buffer.size())) {
+      return absl::InvalidArgumentError("Invalid string buffer header.");
+    }
+  }
+  LITERT_COMPILER_ASSIGN_OR_RETURN(const int64_t num_elements,
+                                   GetStaticElementCount(shaped_type));
+  if (static_cast<int64_t>(count) != num_elements &&
+      !(num_elements > 0 && count == 1)) {
     return absl::InvalidArgumentError(absl::StrCat(
         "String buffer holds ", count, " strings, but the tensor has ",
-        shaped_type.getNumElements(), " elements."));
+        num_elements, " elements."));
   }
   llvm::SmallVector<llvm::StringRef> strings;
   strings.reserve(count);
   for (int32_t i = 0; i < count; ++i) {
-    const int32_t begin = read_int32(i + 1);
-    const int32_t end = read_int32(i + 2);
-    if (begin < 0 || end < begin || static_cast<size_t>(end) > buffer.size()) {
+    const int32_t begin = read_int32(static_cast<uint64_t>(i) + 1);
+    const int32_t end = read_int32(static_cast<uint64_t>(i) + 2);
+    if (begin < 0 || end < begin ||
+        static_cast<uint64_t>(end) > static_cast<uint64_t>(buffer.size())) {
       return absl::InvalidArgumentError("Invalid string buffer offsets.");
     }
     strings.push_back(llvm::StringRef(data + begin, end - begin));
