@@ -15,14 +15,18 @@
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 
 #include <cstdio>
+#include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/base/no_destructor.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/vendors/c/litert_dispatch.h"
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api_features.h"
 
@@ -51,9 +55,20 @@ char TheBuildId[256];
 // Capabilities of the available SouthBound implementation.
 int TheCapabilities = 0;
 
-// Tensor buffer types that are supported by the available SouthBound
-// implementation.
-std::vector<LiteRtTensorBufferType> TheSupportedTensorBufferTypes;
+// Supported tensor buffer types in default order (platform default first,
+// `kGoogleTensorBuffer` appended when managed allocation is supported).
+absl::NoDestructor<std::vector<LiteRtTensorBufferType>>
+    TheSupportedTensorBufferTypes;
+
+// Supported tensor buffer types in coherent-preferred order
+// (`kGoogleTensorBuffer` first when managed allocation is supported).
+absl::NoDestructor<std::vector<LiteRtTensorBufferType>>
+    TheCoherentSupportedTensorBufferTypes;
+
+// Whether SouthBound reports DMA-BUF registration capability (enables
+// registering imported `kGoogleTensorBuffer` instances even in processes that
+// cannot open `/dev/dma_heap/system`).
+bool TheDmaBufRegistrationSupported = false;
 
 }  // namespace
 
@@ -82,19 +97,31 @@ LiteRtStatus InitializeDispatchApiConfig(
     TheCapabilities |= kLiteRtDispatchCapabilitiesGraph;
   }
 
-  TheSupportedTensorBufferTypes = {
+  std::vector<LiteRtTensorBufferType> base_types = {
 #if LITERT_HAS_AHWB_SUPPORT
       kLiteRtTensorBufferTypeAhwb,
 #endif
   };
+  TheDmaBufRegistrationSupported = false;
 #if LITERT_HAS_DMABUF_SUPPORT
   if (GoogleTensorSouthBoundFeatureSupported(
           GoogleTensorSouthBoundFeature::kDmaBufRegistration)) {
-    TheSupportedTensorBufferTypes.push_back(kLiteRtTensorBufferTypeDmaBuf);
+    base_types.push_back(kLiteRtTensorBufferTypeDmaBuf);
+    TheDmaBufRegistrationSupported = true;
   }
 #endif
-  if (TheSupportedTensorBufferTypes.empty()) {
-    TheSupportedTensorBufferTypes.push_back(kLiteRtTensorBufferTypeHostMemory);
+  if (base_types.empty()) {
+    base_types.push_back(kLiteRtTensorBufferTypeHostMemory);
+  }
+
+  *TheSupportedTensorBufferTypes = base_types;
+  *TheCoherentSupportedTensorBufferTypes = std::move(base_types);
+  if (TheDmaBufRegistrationSupported && IsGoogleTensorBufferSupported()) {
+    TheSupportedTensorBufferTypes->push_back(
+        kLiteRtTensorBufferTypeGoogleTensorBuffer);
+    TheCoherentSupportedTensorBufferTypes->insert(
+        TheCoherentSupportedTensorBufferTypes->begin(),
+        kLiteRtTensorBufferTypeGoogleTensorBuffer);
   }
 
   TheDispatchApiConfigIsInitialized = true;
@@ -111,9 +138,19 @@ int GetTheCapabilities() {
   return TheCapabilities;
 }
 
-absl::Span<const LiteRtTensorBufferType> GetTheSupportedTensorBufferTypes() {
+absl::Span<const LiteRtTensorBufferType> GetTheSupportedTensorBufferTypes(
+    bool prefer_coherent) {
   CHECK_DISPATCH_API_CONFIG_INIT();
-  return TheSupportedTensorBufferTypes;
+  return prefer_coherent ? *TheCoherentSupportedTensorBufferTypes
+                         : *TheSupportedTensorBufferTypes;
+}
+
+bool IsTensorBufferTypeSupported(LiteRtTensorBufferType type) {
+  CHECK_DISPATCH_API_CONFIG_INIT();
+  if (type == kLiteRtTensorBufferTypeGoogleTensorBuffer) {
+    return TheDmaBufRegistrationSupported;
+  }
+  return absl::c_linear_search(*TheSupportedTensorBufferTypes, type);
 }
 
 }  // namespace litert::google_tensor

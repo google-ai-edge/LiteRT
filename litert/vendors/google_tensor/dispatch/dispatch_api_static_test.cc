@@ -14,9 +14,12 @@
 
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_compiled_model.h"
 #include "litert/c/litert_environment.h"
@@ -35,10 +38,14 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/litert_tensor_buffer.h"
+#include "litert/cc/litert_tensor_buffer_types.h"
 #include "litert/cc/options/litert_google_tensor_options.h"
 #include "litert/core/model/model_buffer.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
+#include "litert/test/testdata/simple_model_test_vectors.h"
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 
 namespace litert {
 namespace {
@@ -289,5 +296,97 @@ TEST(DispatchApiStaticLinkTest, CanRunCompiledModelWithPerInvokeOptions) {
   EXPECT_FLOAT_EQ(out[1], 24.0f);
 }
 
+// Verifies `kGoogleTensorBuffer` advertisement and `CompiledModel` execution
+// with both managed and externally imported (`CreateFromCustomHandle`) buffers
+// on platforms supporting DMA-BUF.
+TEST(DispatchApiStaticLinkTest,
+     CompiledModelRunsWithManagedAndImportedGoogleTensorBuffer) {
+  auto tfl_path = testing::GetTestFilePath("simple_model_npu.tflite");
+  auto bin_path = testing::GetLiteRtPath(
+      "vendors/google_tensor/dispatch/"
+      "simple_model_reference_google_tensor.bin");
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model_buf,
+      litert::internal::GetModelBufWithByteCode(tfl_path, bin_path));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      CompiledModel::Create(
+          env, BufferRef<uint8_t>(model_buf.Data(), model_buf.Size()),
+          HwAccelerators::kNpu));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto in0_reqs,
+                              compiled_model.GetInputBufferRequirements(0, 0));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto in0_types, in0_reqs.SupportedTypes());
+  ASSERT_FALSE(in0_types.empty());
+  if (!google_tensor::IsGoogleTensorBufferSupported()) {
+    EXPECT_THAT(in0_types, ::testing::Not(::testing::Contains(
+                               TensorBufferType::kGoogleTensorBuffer)));
+    GTEST_SKIP() << "DMA-BUF system heap is not supported on this platform";
+  }
+
+  EXPECT_NE(in0_types[0], TensorBufferType::kGoogleTensorBuffer);
+  EXPECT_THAT(in0_types,
+              ::testing::Contains(TensorBufferType::kGoogleTensorBuffer));
+
+  // Create imported external handle on `input[0]` and managed buffers on
+  // `input[1]` and `output[0]`.
+  LITERT_ASSERT_OK_AND_ASSIGN(size_t in0_size, in0_reqs.BufferSize());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto in0_type,
+                              compiled_model.GetInputTensorType(0, 0));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto backing_in0,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kDmaBuf, in0_type,
+                                  in0_size));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto in0_dmabuf, backing_in0.GetDmaBuf());
+  GoogleTensorBufferHandle in0_ext_handle = {.fd = in0_dmabuf.fd};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto in0_buf,
+      TensorBuffer::CreateFromCustomHandle(
+          env, in0_type, TensorBufferType::kGoogleTensorBuffer,
+          &in0_ext_handle, in0_size));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto in1_reqs,
+                              compiled_model.GetInputBufferRequirements(0, 1));
+  LITERT_ASSERT_OK_AND_ASSIGN(size_t in1_size, in1_reqs.BufferSize());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto in1_type,
+                              compiled_model.GetInputTensorType(0, 1));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto in1_buf,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kGoogleTensorBuffer,
+                                  in1_type, in1_size));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto out0_reqs,
+                              compiled_model.GetOutputBufferRequirements(0, 0));
+  LITERT_ASSERT_OK_AND_ASSIGN(size_t out0_size, out0_reqs.BufferSize());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto out0_type,
+                              compiled_model.GetOutputTensorType(0, 0));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto out0_buf,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kGoogleTensorBuffer,
+                                  out0_type, out0_size));
+
+  std::vector<TensorBuffer> input_buffers;
+  input_buffers.push_back(std::move(in0_buf));
+  input_buffers.push_back(std::move(in1_buf));
+  std::vector<TensorBuffer> output_buffers;
+  output_buffers.push_back(std::move(out0_buf));
+
+  LITERT_ASSERT_OK(input_buffers[0].Write<float>(
+      absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+  LITERT_ASSERT_OK(input_buffers[1].Write<float>(
+      absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+  LITERT_ASSERT_OK(
+      compiled_model.Run(size_t{0}, input_buffers, output_buffers));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto lock_and_addr,
+      TensorBufferScopedLock::Create<const float>(
+          output_buffers[0], TensorBuffer::LockMode::kRead));
+  EXPECT_THAT(
+      absl::MakeSpan(lock_and_addr.second, kTestOutputSize),
+      ::testing::Pointwise(::testing::FloatNear(1e-5), kTestOutputTensor));
+}
 }  // namespace
 }  // namespace litert

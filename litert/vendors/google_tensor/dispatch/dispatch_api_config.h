@@ -15,7 +15,6 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_DISPATCH_DISPATCH_API_CONFIG_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_DISPATCH_DISPATCH_API_CONFIG_H_
 
-#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
@@ -51,19 +50,16 @@ const char* absl_nonnull GetTheBuildId();
 // NOTE: the returned value is a bitmask of `LiteRtDispatchCapabilities`.
 int GetTheCapabilities();
 
-// Returns the tensor buffer types that are supported by the available
-// SouthBound implementation.
-absl::Span<const LiteRtTensorBufferType> GetTheSupportedTensorBufferTypes();
+// Returns the tensor buffer types supported by the available SouthBound
+// implementation. When `prefer_coherent` is true and managed
+// `kLiteRtTensorBufferTypeGoogleTensorBuffer` allocation is supported, it is
+// placed first; otherwise it is appended after the platform default.
+absl::Span<const LiteRtTensorBufferType> GetTheSupportedTensorBufferTypes(
+    bool prefer_coherent = false);
 
-// Returns `true` if the tensor buffer type `type` is supported by the available
-// SouthBound implementation, else `false`.
-inline bool IsTensorBufferTypeSupported(LiteRtTensorBufferType type) {
-  absl::Span<const LiteRtTensorBufferType> supported_tensor_buffer_types =
-      GetTheSupportedTensorBufferTypes();
-
-  return absl::c_find(supported_tensor_buffer_types, type) !=
-           supported_tensor_buffer_types.end();
-}
+// Returns `true` if `type` can be registered with the available SouthBound
+// implementation, else `false`.
+bool IsTensorBufferTypeSupported(LiteRtTensorBufferType type);
 
 }  // namespace litert::google_tensor
 

@@ -41,6 +41,7 @@ namespace gt = litert::google_tensor;
 namespace {
 
 constexpr char kPerformanceModeKey[] = "edgetpu_performance_mode";
+constexpr absl::string_view kCachePolicyKey = "cache_policy";
 
 bool IsValidPerformanceMode(LiteRtGoogleTensorOptionsPerformanceMode mode) {
   switch (mode) {
@@ -394,11 +395,50 @@ LiteRtStatus LiteRtDispatchGraphT::AnnotateNode(
 LiteRtStatus LiteRtDispatchGraphT::AnnotateEdge(
     LiteRtDispatchEdgeId edge_id, const char* absl_nonnull key,
     const char* absl_nonnull value) {
+  GT_LOG_RETURN_IF_NULL(key);
+  GT_LOG_RETURN_IF_NULL(value);
   GT_LOG_RETURN_IF_SB_ERROR(
       thrGraphAnnotateEdge(thr_graph_, gt::ToThrEdgeId(edge_id), key, value),
       "Failed to annotate edge %" PRIu64 " with key '%s' and value '%s'",
       edge_id, key, value);
+  // External graph builders (`LiteRtDispatchAnnotateEdge`) and
+  // `AnnotateCoherencyEdges` pass "cache_policy" through `AnnotateEdge`, so
+  // intercept it here to keep `edge_cache_policies_` in sync with Southbound.
+  if (absl::string_view(key) == kCachePolicyKey) {
+    const absl::string_view policy(value);
+    if (policy == "coherent") {
+      edge_cache_policies_[edge_id] = EdgeCachePolicy::kCoherent;
+    } else if (policy == "default") {
+      edge_cache_policies_[edge_id] = EdgeCachePolicy::kDefault;
+    } else {
+      edge_cache_policies_[edge_id] = EdgeCachePolicy::kDisableCmo;
+    }
+  }
 
+  return kLiteRtStatusOk;
+}
+
+bool LiteRtDispatchGraphT::IsEdgeCoherent(LiteRtDispatchEdgeId edge_id) const {
+  if (auto iter = edge_cache_policies_.find(edge_id);
+      iter != edge_cache_policies_.end()) {
+    return iter->second == EdgeCachePolicy::kCoherent;
+  }
+  return false;
+}
+
+LiteRtStatus LiteRtDispatchGraphT::IsInputCoherent(int input_index,
+                                                   bool& is_coherent) const {
+  LiteRtDispatchEdgeId edge_id;
+  LITERT_RETURN_IF_ERROR(GetInputEdgeId(input_index, edge_id));
+  is_coherent = IsEdgeCoherent(edge_id);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtDispatchGraphT::IsOutputCoherent(int output_index,
+                                                    bool& is_coherent) const {
+  LiteRtDispatchEdgeId edge_id;
+  LITERT_RETURN_IF_ERROR(GetOutputEdgeId(output_index, edge_id));
+  is_coherent = IsEdgeCoherent(edge_id);
   return kLiteRtStatusOk;
 }
 

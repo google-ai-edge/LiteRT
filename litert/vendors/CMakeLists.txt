@@ -210,6 +210,7 @@ function(_litert_add_dispatch_so VENDOR DIR OUTPUT_BASENAME)
     list(APPEND DISPATCH_SRCS
       "${SRC_DIR}/dispatch_api_config.cc"
       "${SRC_DIR}/dispatch_api_utils.cc"
+      "${SRC_DIR}/google_tensor_buffer.cc"
     )
   endif()
 
@@ -298,6 +299,9 @@ function(_litert_add_dispatch_so VENDOR DIR OUTPUT_BASENAME)
 
   set(TGT "dispatch_api_${VENDOR}_so")
   add_library(${TGT} SHARED ${DISPATCH_SRCS})
+  if(VENDOR STREQUAL "GoogleTensor")
+    target_link_libraries(${TGT} PRIVATE absl::synchronization)
+  endif()
   if(VENDOR STREQUAL "ArmVulkanML")
     if(ARM_VULKAN_ML_VULKAN_HEADERS_DIR)
       target_include_directories(${TGT} BEFORE PRIVATE "${ARM_VULKAN_ML_VULKAN_HEADERS_DIR}")

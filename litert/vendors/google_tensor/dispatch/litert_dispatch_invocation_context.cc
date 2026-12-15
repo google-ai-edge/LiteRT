@@ -15,6 +15,7 @@
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_invocation_context.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -22,8 +23,10 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
@@ -35,6 +38,7 @@
 #include "litert/c/litert_event_type.h"
 #include "litert/c/options/litert_google_tensor_options.h"
 #include "litert/c/options/litert_google_tensor_options_type.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
@@ -44,6 +48,7 @@
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_utils.h"
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_graph.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_metrics.h"
@@ -326,64 +331,101 @@ LiteRtStatus LiteRtDispatchInvocationContextT::Destroy() {
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus LiteRtDispatchInvocationContextT::AttachInput(
-    int graph_input_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
-  LiteRtDispatchEdgeId edge_id;
-  LITERT_RETURN_IF_ERROR(graph_->GetInputEdgeId(graph_input_index, edge_id));
-
+LiteRtStatus LiteRtDispatchInvocationContextT::AttachBufferToEdge(
+    LiteRtDispatchEdgeId edge_id, LiteRtTensorBufferHandle tensor_buffer_handle,
+    const char* absl_nonnull direction) {
   GT_LOG_RETURN_IF_SB_ERROR(
       thrInvocationContextAttachBuffer(
           thr_invocation_context_, device_context_->thr_context(),
           gt::ToThrEdgeId(edge_id), tensor_buffer_handle),
-      "Failed to attach tensor buffer %" PRIu64 " to input edge %" PRIu64,
-      tensor_buffer_handle, edge_id);
+      "Failed to attach tensor buffer %" PRIu64 " to %s edge %" PRIu64,
+      tensor_buffer_handle, direction, edge_id);
 
+  if (std::shared_ptr<gt::GoogleTensorBufferCoherencyState> state =
+          device_context_->GetGoogleTensorBufferState(tensor_buffer_handle);
+      state != nullptr) {
+    attached_edge_buffers_.insert_or_assign(edge_id, std::move(state));
+  } else {
+    attached_edge_buffers_.erase(edge_id);
+  }
   return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtDispatchInvocationContextT::DetachBufferFromEdge(
+    LiteRtDispatchEdgeId edge_id, LiteRtTensorBufferHandle tensor_buffer_handle,
+    const char* absl_nonnull direction) {
+  GT_LOG_RETURN_IF_SB_ERROR(
+      thrInvocationContextDetachBuffer(
+          thr_invocation_context_, device_context_->thr_context(),
+          gt::ToThrEdgeId(edge_id), tensor_buffer_handle),
+      "Failed to detach tensor buffer %" PRIu64 " from %s edge %" PRIu64,
+      tensor_buffer_handle, direction, edge_id);
+
+  attached_edge_buffers_.erase(edge_id);
+  return kLiteRtStatusOk;
+}
+
+litert::Expected<std::vector<gt::GoogleTensorExecutionGuard>>
+LiteRtDispatchInvocationContextT::PrepareGoogleTensorBuffersForInvoke() {
+  std::vector<gt::GoogleTensorExecutionGuard> guards;
+  if (attached_edge_buffers_.empty()) {
+    return guards;
+  }
+
+  // Resolve desired coherency per unique buffer across all currently attached
+  // edges and reject opposite-coherency bindings within the same invocation.
+  absl::flat_hash_map<std::shared_ptr<gt::GoogleTensorBufferCoherencyState>,
+                      bool>
+      buffer_policies;
+  buffer_policies.reserve(attached_edge_buffers_.size());
+  for (const auto& [edge_id, state] : attached_edge_buffers_) {
+    const bool is_coherent = graph_->IsEdgeCoherent(edge_id);
+    auto [it, inserted] = buffer_policies.try_emplace(state, is_coherent);
+    if (!inserted && it->second != is_coherent) {
+      LITERT_LOG(LITERT_ERROR,
+                 "Cannot bind GoogleTensor DMA-BUF fd %d simultaneously to "
+                 "both coherent and non-coherent edges",
+                 gt::GetGoogleTensorBufferStateFd(state));
+      return litert::Unexpected(kLiteRtStatusErrorInvalidArgument);
+    }
+  }
+
+  guards.reserve(buffer_policies.size());
+  for (const auto& [state, is_coherent] : buffer_policies) {
+    LITERT_ASSIGN_OR_RETURN(
+        gt::GoogleTensorExecutionGuard guard,
+        gt::GoogleTensorExecutionGuard::Acquire(state, is_coherent));
+    guards.push_back(std::move(guard));
+  }
+  return guards;
+}
+
+LiteRtStatus LiteRtDispatchInvocationContextT::AttachInput(
+    int graph_input_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
+  LiteRtDispatchEdgeId edge_id;
+  LITERT_RETURN_IF_ERROR(graph_->GetInputEdgeId(graph_input_index, edge_id));
+  return AttachBufferToEdge(edge_id, tensor_buffer_handle, "input");
 }
 
 LiteRtStatus LiteRtDispatchInvocationContextT::AttachOutput(
     int graph_output_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
   LiteRtDispatchEdgeId edge_id;
   LITERT_RETURN_IF_ERROR(graph_->GetOutputEdgeId(graph_output_index, edge_id));
-
-  GT_LOG_RETURN_IF_SB_ERROR(
-      thrInvocationContextAttachBuffer(
-          thr_invocation_context_, device_context_->thr_context(),
-          gt::ToThrEdgeId(edge_id), tensor_buffer_handle),
-      "Failed to attach tensor buffer %" PRIu64 " to output edge %" PRIu64,
-      tensor_buffer_handle, edge_id);
-
-  return kLiteRtStatusOk;
+  return AttachBufferToEdge(edge_id, tensor_buffer_handle, "output");
 }
 
 LiteRtStatus LiteRtDispatchInvocationContextT::DetachInput(
     int graph_input_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
   LiteRtDispatchEdgeId edge_id;
   LITERT_RETURN_IF_ERROR(graph_->GetInputEdgeId(graph_input_index, edge_id));
-
-  GT_LOG_RETURN_IF_SB_ERROR(
-      thrInvocationContextDetachBuffer(
-          thr_invocation_context_, device_context_->thr_context(),
-          gt::ToThrEdgeId(edge_id), tensor_buffer_handle),
-      "Failed to detach tensor buffer %" PRIu64 " from input edge %" PRIu64,
-      tensor_buffer_handle, edge_id);
-
-  return kLiteRtStatusOk;
+  return DetachBufferFromEdge(edge_id, tensor_buffer_handle, "input");
 }
 
 LiteRtStatus LiteRtDispatchInvocationContextT::DetachOutput(
     int graph_output_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
   LiteRtDispatchEdgeId edge_id;
   LITERT_RETURN_IF_ERROR(graph_->GetOutputEdgeId(graph_output_index, edge_id));
-
-  GT_LOG_RETURN_IF_SB_ERROR(
-      thrInvocationContextDetachBuffer(
-          thr_invocation_context_, device_context_->thr_context(),
-          gt::ToThrEdgeId(edge_id), tensor_buffer_handle),
-      "Failed to detach tensor buffer %" PRIu64 " from output edge %" PRIu64,
-      tensor_buffer_handle, edge_id);
-
-  return kLiteRtStatusOk;
+  return DetachBufferFromEdge(edge_id, tensor_buffer_handle, "output");
 }
 
 LiteRtStatus LiteRtDispatchInvocationContextT::SetRunOptions(
@@ -446,6 +488,10 @@ LiteRtDispatchInvocationContextT::SyncGraphWithInvocationOptions() {
 
 LiteRtStatus LiteRtDispatchInvocationContextT::Invoke() {
   LITERT_RETURN_IF_ERROR(SyncGraphWithInvocationOptions());
+
+  LITERT_ASSIGN_OR_RETURN(
+      std::vector<gt::GoogleTensorExecutionGuard> gt_buffer_guards,
+      PrepareGoogleTensorBuffersForInvoke());
 
   GT_LOG_RETURN_IF_SB_ERROR(
       thrInvocationContextPrepareForInvoke(thr_invocation_context_,
@@ -537,6 +583,10 @@ LiteRtStatus LiteRtDispatchInvocationContextT::InvokeAsync(
 
   LITERT_RETURN_IF_ERROR(SyncGraphWithInvocationOptions());
 
+  LITERT_ASSIGN_OR_RETURN(
+      std::vector<gt::GoogleTensorExecutionGuard> gt_buffer_guards,
+      PrepareGoogleTensorBuffersForInvoke());
+
   bool use_vendor_preferred_fence = false;
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   use_vendor_preferred_fence = gt::ShouldUseVendorPreferredFence(
@@ -567,7 +617,30 @@ LiteRtStatus LiteRtDispatchInvocationContextT::InvokeAsync(
       thrInvocationContextInvokeOnce(thr_invocation_context_),
       "Failed to invoke SB invocation context");
 
+  // Once `thrInvocationContextInvokeOnce` succeeds, device execution is in
+  // flight. If an error occurs (or no output fences exist) before deferring
+  // `gt_buffer_guards` to output completion fences, wait before releasing them
+  // so buffer coherency state cannot transition mid-flight.
+  absl::Cleanup wait_on_early_exit = [this,
+                                      has_guards = !gt_buffer_guards.empty()] {
+    if (has_guards) {
+      thrInvocationContextWait(thr_invocation_context_);
+    }
+  };
+
   LITERT_RETURN_IF_ERROR(DetachAndUnregisterInFences());
+
+  std::vector<int> completion_fence_fds;
+  if (!gt_buffer_guards.empty()) {
+    completion_fence_fds.reserve(output_events.size());
+  }
+  absl::Cleanup close_completion_fds = [&completion_fence_fds] {
+    for (int fd : completion_fence_fds) {
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  };
 
   for (int graph_output_index = 0; graph_output_index < output_events.size();
        graph_output_index++) {
@@ -595,6 +668,16 @@ LiteRtStatus LiteRtDispatchInvocationContextT::InvokeAsync(
       close(sync_fence_fd);
     };
 
+    if (!gt_buffer_guards.empty() && sync_fence_fd >= 0) {
+      const int tracked_fd = fcntl(sync_fence_fd, F_DUPFD_CLOEXEC, 0);
+      if (tracked_fd < 0) {
+        LITERT_LOG(LITERT_ERROR, "Failed to duplicate output fence fd %d: %s",
+                   sync_fence_fd, strerror(errno));
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+      completion_fence_fds.push_back(tracked_fd);
+    }
+
     if (use_vendor_preferred_fence) {
       std::move(sync_fence_fd_cleanup).Cancel();
       LITERT_RETURN_IF_ERROR(CreateCustomEventFromFd(
@@ -614,6 +697,20 @@ LiteRtStatus LiteRtDispatchInvocationContextT::InvokeAsync(
     GT_LOG_RETURN_IF_SB_ERROR(
         thrUnregisterFence(device_context_->thr_context(), thr_fence_handle),
         "Failed to unregister output SB fence %" PRIu64, thr_fence_handle);
+  }
+
+  if (!gt_buffer_guards.empty()) {
+    if (!completion_fence_fds.empty()) {
+      std::move(close_completion_fds).Cancel();
+      auto completion_fence = std::make_shared<gt::GoogleTensorCompletionFence>(
+          std::move(completion_fence_fds));
+      for (gt::GoogleTensorExecutionGuard& guard : gt_buffer_guards) {
+        guard.DeferReleaseUntilSignaled(completion_fence);
+      }
+      std::move(wait_on_early_exit).Cancel();
+    }
+  } else {
+    std::move(wait_on_early_exit).Cancel();
   }
 
   return kLiteRtStatusOk;
