@@ -864,6 +864,10 @@ std::string BuildCompilerSdkVersion() {
       // constant FP32 filters/biases in FP16 under diffusion + FP32/BF16
       // activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
+      // =1: FP16 islands, the values between the FP16 convolutions of a
+      // graph held in FP16 with the statistics of its norms in FP32
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

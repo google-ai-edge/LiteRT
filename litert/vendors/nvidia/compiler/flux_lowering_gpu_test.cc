@@ -24,6 +24,7 @@
 // Run on a GPU host with the TensorRT-RTX library on the path:
 //   LD_LIBRARY_PATH=<sdk>/lib flux_lowering_gpu_test
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +81,7 @@ using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
+using ::litert::nvidia::flux_test::kFp16Islands;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
@@ -90,6 +92,8 @@ using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
 using ::litert::nvidia::flux_test::NearestResizeGraph;
 using ::litert::nvidia::flux_test::Printable;
 using ::litert::nvidia::flux_test::ResizeCase;
+using ::litert::nvidia::flux_test::ResnetBlockGraph;
+using ::litert::nvidia::flux_test::ResnetBlockOptions;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
 using ::litert::nvidia::flux_test::SquaredDifferenceCase;
 using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
@@ -1464,6 +1468,134 @@ TEST(FluxLoweringGpuTest, EmbeddingLookupMatchesReference) {
           EXPECT_EQ(non_zero_outside, 0u);
         }
       }
+    }
+  }
+}
+
+// `count` values of mean 0 and variance 1, the same on every run: sums of
+// twelve uniform values, so none is beyond 6 in magnitude.
+std::vector<float> PseudoNormal(size_t count, uint32_t seed) {
+  std::vector<float> out(count);
+  uint32_t state = seed;
+  for (size_t i = 0; i < count; ++i) {
+    float sum = 0.0f;
+    for (int k = 0; k < 12; ++k) {
+      state = state * 1664525u + 1013904223u;
+      sum += static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
+    }
+    out[i] = sum - 6.0f;
+  }
+  return out;
+}
+
+// The PSNR of `actual` against `reference` in dB, over the range of the
+// reference; 999 for an exact match.
+double PsnrDb(const std::vector<float>& actual,
+              const std::vector<float>& reference) {
+  double low = reference[0];
+  double high = reference[0];
+  double squares = 0.0;
+  for (size_t i = 0; i < reference.size(); ++i) {
+    low = std::min(low, static_cast<double>(reference[i]));
+    high = std::max(high, static_cast<double>(reference[i]));
+    const double error =
+        static_cast<double>(actual[i]) - static_cast<double>(reference[i]);
+    squares += error * error;
+  }
+  if (squares == 0.0) {
+    return 999.0;
+  }
+  const double mse = squares / static_cast<double>(reference.size());
+  return 10.0 * std::log10((high - low) * (high - low) / mse);
+}
+
+// W1a (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=1): the residual block of
+// an image decoder, group norm op by op, against its double-precision
+// reference with the variable unset and set. The values between the
+// convolutions are FP16 when it is set; the statistics of the norm are FP32
+// in both, which the inputs here are chosen to show: group means of 100 and
+// 1000 standard deviations, values whose squares overflow FP16, and a group
+// of one value (variance 0). Gates, both ways: 3e-2 of the largest reference
+// magnitude, a PSNR of 50 dB over the range of the reference, no value that
+// is not finite. The engine's output is FLOAT32 in every case (RunEngine).
+TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  constexpr int32_t kSize = 32;
+  constexpr int32_t kChannels = 128;
+  constexpr int32_t kGroups = 32;
+  // The norm reads the input of the graph and nothing is added to the result
+  // of the convolution: the output is of the size of the normalized values,
+  // whatever the size of the input.
+  ResnetBlockOptions norm_first;
+  norm_first.stem_convolution = false;
+  norm_first.residual = false;
+  ResnetBlockOptions keeps_dims;
+  keeps_dims.variance_keeps_dims = true;
+  ResnetBlockOptions upsample_nchw;
+  upsample_nchw.upsample = true;
+  upsample_nchw.nchw_output = true;
+  ResnetBlockOptions no_stem;
+  no_stem.stem_convolution = false;
+  struct Case {
+    const char* name;
+    int32_t in_channels;
+    ResnetBlockOptions options;
+    // The input: mean + spread * N(0, 1); with `constant_group`, the channels
+    // of the first group hold one value.
+    float mean;
+    float spread;
+    bool constant_group;
+  };
+  const Case cases[] = {
+      {"block", 32, {}, 0.0f, 1.0f, false},
+      {"block variance keeps dims", 32, keeps_dims, 0.0f, 1.0f, false},
+      {"block upsample to nchw", 32, upsample_nchw, 0.0f, 1.0f, false},
+      {"block without stem", kChannels, no_stem, 0.0f, 1.0f, false},
+      {"norm first", kChannels, norm_first, 0.0f, 1.0f, false},
+      {"norm first mean 100 sigma", kChannels, norm_first, 100.0f, 1.0f, false},
+      {"norm first mean 1000 sigma", kChannels, norm_first, 1000.0f, 1.0f,
+       false},
+      // Values up to 1000 from the mean: their squares are beyond FP16.
+      {"norm first spread 1000", kChannels, norm_first, 0.0f, 1000.0f / 6.0f,
+       false},
+      {"norm first constant group", kChannels, norm_first, 0.5f, 1.0f, true},
+  };
+  for (const Case& c : cases) {
+    ResnetBlockGraph graph(kSize, c.in_channels, kChannels, kGroups, c.options);
+    std::vector<float> input = PseudoNormal(graph.InputElements(), 12345u);
+    for (float& value : input) {
+      value = c.mean + c.spread * value;
+    }
+    if (c.constant_group) {
+      const int32_t per_group = c.in_channels / kGroups;
+      for (size_t p = 0; p < static_cast<size_t>(kSize) * kSize; ++p) {
+        for (int32_t ch = 0; ch < per_group; ++ch) {
+          input[p * c.in_channels + ch] = 3.0f;
+        }
+      }
+    }
+    const std::vector<float> reference = graph.Reference(input);
+    ASSERT_EQ(reference.size(), graph.OutputElements());
+    for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+      const std::string label = std::string("fp16_islands ") + c.name +
+                                " islands=" + Printable(islands);
+      SCOPED_TRACE(label);
+      ScopedTestEnv islands_env(kFp16Islands, islands);
+      ASSERT_TRUE(graph.AllOpsSupported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+      const double psnr = PsnrDb(actual, reference);
+      std::printf(
+          "FLUX_GPU_CHECK case=\"%s\" psnr_db=%.2f limit_db=50 "
+          "plan_bytes=%zu\n",
+          label.c_str(), psnr, built->engine.size());
+      std::fflush(stdout);
+      EXPECT_GE(psnr, 50.0);
     }
   }
 }

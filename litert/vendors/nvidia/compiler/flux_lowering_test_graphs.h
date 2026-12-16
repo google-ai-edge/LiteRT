@@ -92,6 +92,8 @@ inline constexpr char kFp8Qdq[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
 inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
+inline constexpr char kFp16Islands[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS";
 
 // The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
 // FP16, BF16, and unset (null).
@@ -527,8 +529,12 @@ class BlockwiseFullyConnectedGraph {
 // (-> [1, size, size, units] FLOAT32).
 class ConvolutionGraph {
  public:
+  // `result_type` is the element type the model states for the result of
+  // the convolution: FLOAT32, or BFLOAT16 for a graph whose convolution
+  // leaves in another type than it reads.
   ConvolutionGraph(int32_t size, int32_t in_channels, int32_t out_channels,
-                   int32_t fully_connected_units = 0)
+                   int32_t fully_connected_units = 0,
+                   LiteRtElementType result_type = kLiteRtElementTypeFloat32)
       : size_(size),
         in_channels_(in_channels),
         out_channels_(out_channels),
@@ -564,8 +570,8 @@ class ConvolutionGraph {
     SetFloatWeights(bias, bias_);
 
     auto& conv_output = graph.EmplaceTensor();
-    conv_output.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
-                                             {1, size, size, out_channels}));
+    conv_output.SetType(
+        MakeRankedTensorType(result_type, {1, size, size, out_channels}));
     conv_output.SetName("conv_output");
 
     auto& conv = graph.EmplaceOp();
@@ -1895,6 +1901,455 @@ class EmbeddingLookupGraph {
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   LiteRtOpT* op_ = nullptr;
+};
+
+// Scalar reference for a group norm over NHWC [1, size, size, channels] with
+// `groups` groups of adjacent channels, as an image decoder computes it:
+// (x - mean) / sqrt(variance + epsilon) * weight[c] + bias[c], the statistics
+// of a group over its channels and every pixel.
+inline std::vector<float> GroupNormReference(const std::vector<float>& input,
+                                             int32_t size, int32_t channels,
+                                             int32_t groups, float epsilon,
+                                             const std::vector<float>& weight,
+                                             const std::vector<float>& bias) {
+  const size_t pixels = static_cast<size_t>(size) * size;
+  const int32_t per_group = channels / groups;
+  std::vector<float> out(input.size());
+  for (int32_t g = 0; g < groups; ++g) {
+    double sum = 0.0;
+    for (size_t p = 0; p < pixels; ++p) {
+      for (int32_t c = g * per_group; c < (g + 1) * per_group; ++c) {
+        sum += static_cast<double>(input[p * channels + c]);
+      }
+    }
+    const double count = static_cast<double>(pixels) * per_group;
+    const double mean = sum / count;
+    double squares = 0.0;
+    for (size_t p = 0; p < pixels; ++p) {
+      for (int32_t c = g * per_group; c < (g + 1) * per_group; ++c) {
+        const double d = static_cast<double>(input[p * channels + c]) - mean;
+        squares += d * d;
+      }
+    }
+    const double scale =
+        1.0 / std::sqrt(squares / count + static_cast<double>(epsilon));
+    for (size_t p = 0; p < pixels; ++p) {
+      for (int32_t c = g * per_group; c < (g + 1) * per_group; ++c) {
+        const double d = static_cast<double>(input[p * channels + c]) - mean;
+        out[p * channels + c] =
+            static_cast<float>(d * scale * static_cast<double>(weight[c]) +
+                               static_cast<double>(bias[c]));
+      }
+    }
+  }
+  return out;
+}
+
+// What a ResnetBlockGraph has beyond its norm and SiLU.
+struct ResnetBlockOptions {
+  // A 3x3 CONV_2D from `in_channels` to `channels` in front of the norm.
+  // Without it the norm reads the input of the graph, and `in_channels` is
+  // `channels`.
+  bool stem_convolution = true;
+  // The 3x3 CONV_2D behind the SiLU.
+  bool convolution = true;
+  // The ADD of the block's input (the result of the stem convolution, or the
+  // input of the graph) to its result.
+  bool residual = true;
+  // The second MEAN of the norm keeps its dims and no RESHAPE follows the
+  // ADD of epsilon. An image decoder export writes the other form.
+  bool variance_keeps_dims = false;
+  // A fused activation on one op of the norm core: RELU on the SUB or on the
+  // apply MUL, RELU6 on the square MUL or on the ADD of epsilon. No export
+  // writes one; a norm with one is not a norm core. Reference() does not
+  // model it.
+  enum class NormActivation {
+    kNone,
+    kSubRelu,
+    kSquareRelu6,
+    kEpsilonAddRelu6,
+    kApplyRelu,
+  };
+  NormActivation norm_activation = NormActivation::kNone;
+  // The model states the result of the convolution behind the SiLU as
+  // BFLOAT16. For a graph without the residual add, whose output it is.
+  // Reference() does not model it.
+  bool bfloat16_convolution_result = false;
+  // RESIZE_NEAREST_NEIGHBOR to twice the size, half_pixel_centers.
+  bool upsample = false;
+  // A final TRANSPOSE {0, 3, 1, 2}: the output of the graph is NCHW.
+  bool nchw_output = false;
+};
+
+// A graph of the residual block of an image decoder, with the group norm
+// written op by op as the export writes it:
+//   h   = CONV_2D 3x3 (x)                                      [stem]
+//   a   = RESHAPE(TRANSPOSE(h, {0, 3, 1, 2}), [1, G, C / G, S * S])
+//   m   = MEAN(a, {2, 3}, keep_dims)        d = SUB(a, m)
+//   v   = MEAN(MUL(d, d), {2, 3})           no keep_dims: [1, G]
+//   r   = RSQRT(RESHAPE(ADD(v, epsilon), [1, G, 1, 1]))
+//   n   = RESHAPE(MUL(d, r), [1, C, S, S]) * weight + bias     [1, C, 1, 1]
+//   act = n' * LOGISTIC(n'), n' = TRANSPOSE(n, {0, 2, 3, 1})   SiLU
+//   y   = CONV_2D 3x3 (act) + h
+// then optionally RESIZE_NEAREST_NEIGHBOR x2 and a TRANSPOSE to NCHW.
+// x [1, size, size, in_channels] FLOAT32 -> y FLOAT32.
+class ResnetBlockGraph {
+ public:
+  ResnetBlockGraph(int32_t size, int32_t in_channels, int32_t channels,
+                   int32_t groups, const ResnetBlockOptions& options = {})
+      : size_(size),
+        in_channels_(in_channels),
+        channels_(channels),
+        groups_(groups),
+        options_(options),
+        stem_filter_(static_cast<size_t>(channels) * 9 * in_channels),
+        stem_bias_(channels),
+        weight_(channels),
+        bias_(channels),
+        filter_(static_cast<size_t>(channels) * 9 * channels),
+        conv_bias_(channels),
+        group_shape_{1, groups, channels / groups, size * size},
+        statistic_shape_{1, groups, 1, 1},
+        nchw_shape_{1, channels, size, size},
+        resize_size_{2 * size, 2 * size} {
+    for (size_t i = 0; i < stem_filter_.size(); ++i) {
+      stem_filter_[i] =
+          0.01f * static_cast<float>(static_cast<int>(i % 41) - 20);
+    }
+    for (size_t i = 0; i < filter_.size(); ++i) {
+      filter_[i] = 0.002f * static_cast<float>(static_cast<int>(i % 37) - 18);
+    }
+    for (int32_t c = 0; c < channels; ++c) {
+      stem_bias_[c] = 0.0625f * static_cast<float>((c % 15) - 7);
+      weight_[c] = 0.5f + 0.03125f * static_cast<float>(c % 17);
+      bias_[c] = 0.0625f * static_cast<float>((c % 13) - 6);
+      conv_bias_[c] = 0.03125f * static_cast<float>((c % 11) - 5);
+    }
+
+    graph_ = &model_.EmplaceSubgraph();
+    auto& input = Float({1, size, size, in_channels}, "input");
+    graph_->Inputs().push_back(&input);
+    LiteRtTensorT* h = &input;
+    if (options.stem_convolution) {
+      h = &Convolution(input, stem_filter_, stem_bias_, in_channels, "stem");
+    }
+
+    // The norm.
+    auto& nchw = Float({1, channels, size, size}, "norm_nchw");
+    Shuffle(kLiteRtOpCodeTflTranspose, *h, to_nchw_, nchw);
+    auto& a = Float(group_shape_, "norm_a");
+    Shuffle(kLiteRtOpCodeTflReshape, nchw, group_shape_, a);
+    auto& m = Float(statistic_shape_, "norm_m");
+    Mean(a, /*keep_dims=*/true, m);
+    using NormActivation = ResnetBlockOptions::NormActivation;
+    const auto activation_at = [&options](NormActivation place, bool relu6) {
+      if (options.norm_activation != place) {
+        return tflite::ActivationFunctionType_NONE;
+      }
+      return relu6 ? tflite::ActivationFunctionType_RELU6
+                   : tflite::ActivationFunctionType_RELU;
+    };
+    auto& d = Float(group_shape_, "norm_d");
+    Binary<tflite::SubOptionsT>(
+        kLiteRtOpCodeTflSub, a, m, d,
+        activation_at(NormActivation::kSubRelu, /*relu6=*/false));
+    auto& sq = Float(group_shape_, "norm_sq");
+    Binary<tflite::MulOptionsT>(
+        kLiteRtOpCodeTflMul, d, d, sq,
+        activation_at(NormActivation::kSquareRelu6, /*relu6=*/true));
+    const std::vector<int32_t> flat_shape = {1, groups};
+    const std::vector<int32_t>& variance_shape =
+        options.variance_keeps_dims ? statistic_shape_ : flat_shape;
+    auto& v = Float(variance_shape, "norm_v");
+    Mean(sq, options.variance_keeps_dims, v);
+    auto& epsilon = graph_->EmplaceTensor();
+    epsilon.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+    epsilon.SetName("norm_epsilon");
+    SetWeightsFromUnownedBuffer(
+        epsilon.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&epsilon_),
+                                   sizeof(epsilon_)));
+    auto& ve = Float(variance_shape, "norm_ve");
+    Binary<tflite::AddOptionsT>(
+        kLiteRtOpCodeTflAdd, v, epsilon, ve,
+        activation_at(NormActivation::kEpsilonAddRelu6, /*relu6=*/true));
+    LiteRtTensorT* rsqrt_input = &ve;
+    if (!options.variance_keeps_dims) {
+      rsqrt_input = &Float(statistic_shape_, "norm_ve_reshaped");
+      Shuffle(kLiteRtOpCodeTflReshape, ve, statistic_shape_, *rsqrt_input);
+    }
+    auto& r = Float(statistic_shape_, "norm_r");
+    Unary(kLiteRtOpCodeTflRsqrt, *rsqrt_input, r);
+    auto& o = Float(group_shape_, "norm_o");
+    Binary<tflite::MulOptionsT>(
+        kLiteRtOpCodeTflMul, d, r, o,
+        activation_at(NormActivation::kApplyRelu, /*relu6=*/false));
+    auto& o_nchw = Float(nchw_shape_, "norm_o_nchw");
+    Shuffle(kLiteRtOpCodeTflReshape, o, nchw_shape_, o_nchw);
+    auto& weight = FloatConstant(weight_, {1, channels, 1, 1}, "norm_weight");
+    auto& weighted = Float(nchw_shape_, "norm_weighted");
+    Binary<tflite::MulOptionsT>(kLiteRtOpCodeTflMul, o_nchw, weight, weighted);
+    auto& bias = FloatConstant(bias_, {1, channels, 1, 1}, "norm_bias");
+    auto& biased = Float(nchw_shape_, "norm_biased");
+    Binary<tflite::AddOptionsT>(kLiteRtOpCodeTflAdd, weighted, bias, biased);
+    auto& n = Float({1, size, size, channels}, "norm_nhwc");
+    Shuffle(kLiteRtOpCodeTflTranspose, biased, to_nhwc_, n);
+
+    // SiLU.
+    auto& gate = Float({1, size, size, channels}, "silu_gate");
+    Unary(kLiteRtOpCodeTflLogistic, n, gate);
+    auto& act = Float({1, size, size, channels}, "silu");
+    Binary<tflite::MulOptionsT>(kLiteRtOpCodeTflMul, n, gate, act);
+
+    LiteRtTensorT* y = &act;
+    if (options.convolution) {
+      y = &Convolution(act, filter_, conv_bias_, channels, "conv",
+                       options.bfloat16_convolution_result
+                           ? kLiteRtElementTypeBFloat16
+                           : kLiteRtElementTypeFloat32);
+    }
+    if (options.residual) {
+      auto& sum = Float({1, size, size, channels}, "residual");
+      Binary<tflite::AddOptionsT>(kLiteRtOpCodeTflAdd, *y, *h, sum);
+      y = &sum;
+    }
+    if (options.upsample) {
+      auto& resized = Float({1, 2 * size, 2 * size, channels}, "upsampled");
+      auto& resize_size = Int32Constant(resize_size_, "resize_size");
+      auto& resize = graph_->EmplaceOp();
+      resize.SetOpCode(kLiteRtOpCodeTflResizeNearestNeighbor);
+      tflite::ResizeNearestNeighborOptionsT resize_options;
+      resize_options.align_corners = false;
+      resize_options.half_pixel_centers = true;
+      tflite::BuiltinOptionsUnion resize_union;
+      resize_union.Set(std::move(resize_options));
+      litert::internal::SetTflOptions(resize, std::move(resize_union));
+      litert::internal::AttachInput(y, resize);
+      litert::internal::AttachInput(&resize_size, resize);
+      litert::internal::AttachOutput(&resized, resize);
+      ops_.push_back(&resize);
+      y = &resized;
+    }
+    if (options.nchw_output) {
+      const int32_t out_size = options.upsample ? 2 * size : size;
+      auto& out_nchw = Float({1, channels, out_size, out_size}, "output_nchw");
+      Shuffle(kLiteRtOpCodeTflTranspose, *y, to_nchw_, out_nchw);
+      y = &out_nchw;
+    }
+    y->SetName("output");
+    graph_->Outputs().push_back(y);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  // The number of elements of the input and of the output.
+  size_t InputElements() const {
+    return static_cast<size_t>(size_) * size_ * in_channels_;
+  }
+  size_t OutputElements() const {
+    const size_t out_size = options_.upsample ? 2 * size_ : size_;
+    return out_size * out_size * channels_;
+  }
+
+  // The result for `input`, in double precision, in the layout of the output.
+  std::vector<float> Reference(const std::vector<float>& input) const {
+    const std::vector<float> h =
+        options_.stem_convolution
+            ? ConvolutionReference(input, size_, in_channels_, channels_,
+                                   stem_filter_, stem_bias_)
+            : input;
+    std::vector<float> y = GroupNormReference(h, size_, channels_, groups_,
+                                              epsilon_, weight_, bias_);
+    for (float& value : y) {
+      const double x = static_cast<double>(value);
+      value = static_cast<float>(x / (1.0 + std::exp(-x)));
+    }
+    if (options_.convolution) {
+      y = ConvolutionReference(y, size_, channels_, channels_, filter_,
+                               conv_bias_);
+    }
+    if (options_.residual) {
+      for (size_t i = 0; i < y.size(); ++i) {
+        y[i] = static_cast<float>(static_cast<double>(y[i]) +
+                                  static_cast<double>(h[i]));
+      }
+    }
+    int32_t out_size = size_;
+    if (options_.upsample) {
+      out_size = 2 * size_;
+      y = NearestResizeReference(y, size_, size_, channels_, out_size, out_size,
+                                 /*align_corners=*/false,
+                                 /*half_pixel_centers=*/true);
+    }
+    if (options_.nchw_output) {
+      const size_t pixels = static_cast<size_t>(out_size) * out_size;
+      std::vector<float> nchw(y.size());
+      for (size_t p = 0; p < pixels; ++p) {
+        for (int32_t c = 0; c < channels_; ++c) {
+          nchw[static_cast<size_t>(c) * pixels + p] = y[p * channels_ + c];
+        }
+      }
+      y = std::move(nchw);
+    }
+    return y;
+  }
+
+ private:
+  LiteRtTensorT& Float(const std::vector<int32_t>& dims, const char* name) {
+    auto& tensor = graph_->EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    tensor.SetName(name);
+    return tensor;
+  }
+
+  // A FLOAT32 constant over `values`, which the graph does not own.
+  LiteRtTensorT& FloatConstant(const std::vector<float>& values,
+                               const std::vector<int32_t>& dims,
+                               const char* name) {
+    auto& tensor = Float(dims, name);
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(values.data()),
+                              values.size() * sizeof(float)));
+    return tensor;
+  }
+
+  // An INT32 constant [n] over `values`, which the graph does not own.
+  LiteRtTensorT& Int32Constant(const std::vector<int32_t>& values,
+                               const char* name) {
+    auto& tensor = graph_->EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32,
+                                        {static_cast<int32_t>(values.size())}));
+    tensor.SetName(name);
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(values.data()),
+                              values.size() * sizeof(int32_t)));
+    return tensor;
+  }
+
+  // 3x3 SAME stride-1 CONV_2D of `input` to `channels_` channels, its result
+  // of `result_type`.
+  LiteRtTensorT& Convolution(
+      LiteRtTensorT& input, const std::vector<float>& filter_values,
+      const std::vector<float>& bias_values, int32_t in_channels,
+      const char* name,
+      LiteRtElementType result_type = kLiteRtElementTypeFloat32) {
+    auto& filter =
+        FloatConstant(filter_values, {channels_, 3, 3, in_channels}, name);
+    auto& bias = FloatConstant(bias_values, {channels_}, name);
+    auto& output = graph_->EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(result_type, {1, size_, size_, channels_}));
+    output.SetName(name);
+    auto& conv = graph_->EmplaceOp();
+    conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+    tflite::Conv2DOptionsT conv_options;
+    conv_options.padding = tflite::Padding_SAME;
+    conv_options.stride_w = 1;
+    conv_options.stride_h = 1;
+    conv_options.dilation_w_factor = 1;
+    conv_options.dilation_h_factor = 1;
+    tflite::BuiltinOptionsUnion conv_union;
+    conv_union.Set(std::move(conv_options));
+    litert::internal::SetTflOptions(conv, std::move(conv_union));
+    litert::internal::AttachInput(&input, conv);
+    litert::internal::AttachInput(&filter, conv);
+    litert::internal::AttachInput(&bias, conv);
+    litert::internal::AttachOutput(&output, conv);
+    ops_.push_back(&conv);
+    return output;
+  }
+
+  // TRANSPOSE or RESHAPE of `input` by the INT32 constant `argument`.
+  void Shuffle(LiteRtOpCode code, LiteRtTensorT& input,
+               const std::vector<int32_t>& argument, LiteRtTensorT& output) {
+    auto& constant = Int32Constant(argument, "shuffle_argument");
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(code);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&constant, op);
+    litert::internal::AttachOutput(&output, op);
+    ops_.push_back(&op);
+  }
+
+  // MEAN of `input` over the axes {2, 3}.
+  void Mean(LiteRtTensorT& input, bool keep_dims, LiteRtTensorT& output) {
+    auto& axes = Int32Constant(axes_, "mean_axes");
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflMean);
+    tflite::ReducerOptionsT reducer_options;
+    reducer_options.keep_dims = keep_dims;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(reducer_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&axes, op);
+    litert::internal::AttachOutput(&output, op);
+    ops_.push_back(&op);
+  }
+
+  void Unary(LiteRtOpCode code, LiteRtTensorT& input, LiteRtTensorT& output) {
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(code);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachOutput(&output, op);
+    ops_.push_back(&op);
+  }
+
+  template <typename Options>
+  void Binary(LiteRtOpCode code, LiteRtTensorT& lhs, LiteRtTensorT& rhs,
+              LiteRtTensorT& output,
+              tflite::ActivationFunctionType activation =
+                  tflite::ActivationFunctionType_NONE) {
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(code);
+    Options op_options;
+    op_options.fused_activation_function = activation;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(op_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&lhs, op);
+    litert::internal::AttachInput(&rhs, op);
+    litert::internal::AttachOutput(&output, op);
+    ops_.push_back(&op);
+  }
+
+  int32_t size_;
+  int32_t in_channels_;
+  int32_t channels_;
+  int32_t groups_;
+  ResnetBlockOptions options_;
+  float epsilon_ = 1e-6f;
+  std::vector<float> stem_filter_;
+  std::vector<float> stem_bias_;
+  std::vector<float> weight_;
+  std::vector<float> bias_;
+  std::vector<float> filter_;
+  std::vector<float> conv_bias_;
+  std::vector<int32_t> group_shape_;
+  std::vector<int32_t> statistic_shape_;
+  std::vector<int32_t> nchw_shape_;
+  std::vector<int32_t> resize_size_;
+  const std::vector<int32_t> to_nchw_ = {0, 3, 1, 2};
+  const std::vector<int32_t> to_nhwc_ = {0, 2, 3, 1};
+  const std::vector<int32_t> axes_ = {2, 3};
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
 };
 
 // The form of the table of a OneHotTableLookupGraph.

@@ -67,6 +67,7 @@ using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
+using ::litert::nvidia::flux_test::kFp16Islands;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
@@ -82,6 +83,8 @@ using ::litert::nvidia::flux_test::OneHotTableLookupGraph;
 using ::litert::nvidia::flux_test::PlanFingerprint;
 using ::litert::nvidia::flux_test::Printable;
 using ::litert::nvidia::flux_test::ResizeCase;
+using ::litert::nvidia::flux_test::ResnetBlockGraph;
+using ::litert::nvidia::flux_test::ResnetBlockOptions;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
 using ::litert::nvidia::flux_test::SquaredDifferenceCase;
 using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
@@ -1448,6 +1451,247 @@ TEST(FluxLoweringBuildTest, OneHotTableLookupBuildsTheSamePlan) {
             static_cast<unsigned long long>(PlanFingerprint(built->engine)));
         std::fflush(stdout);
       }
+    }
+  }
+}
+
+// The values of LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS a test builds
+// with: unset, off, on.
+constexpr const char* kIslandsValues[] = {nullptr, "0", "1"};
+
+struct ResnetBlockCase {
+  const char* name;
+  int32_t in_channels;
+  ResnetBlockOptions options;
+};
+
+std::vector<ResnetBlockCase> ResnetBlockCases() {
+  std::vector<ResnetBlockCase> cases;
+  cases.push_back({"export form", 32, {}});
+  ResnetBlockOptions keeps_dims;
+  keeps_dims.variance_keeps_dims = true;
+  cases.push_back({"variance keeps dims", 32, keeps_dims});
+  ResnetBlockOptions upsample_nchw;
+  upsample_nchw.upsample = true;
+  upsample_nchw.nchw_output = true;
+  cases.push_back({"upsample to nchw", 32, upsample_nchw});
+  // The norm reads the input of the graph, and the residual adds it: an FP32
+  // value next to the FP16 result of the convolution.
+  ResnetBlockOptions no_stem;
+  no_stem.stem_convolution = false;
+  cases.push_back({"no stem", 128, no_stem});
+  return cases;
+}
+
+// W1a (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS, a candidate, default
+// off): the residual block of an image decoder at [1, 64, 64, 128] with 32
+// groups, its group norm written op by op, builds with the variable unset,
+// "0" and "1" in every activation mode. Unset and "0" build the same plan;
+// with FP32 activations "1" builds another one; with 16-bit activations the
+// variable changes nothing. The size and fingerprint of every plan are
+// printed: the unset ones are those of a build before this change.
+TEST(FluxLoweringBuildTest, Fp16IslandsResnetBlockBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  for (const ResnetBlockCase& c : ResnetBlockCases()) {
+    ResnetBlockGraph graph(/*size=*/64, c.in_channels, /*channels=*/128,
+                           /*groups=*/32, c.options);
+    for (const char* activations : kActivationModes) {
+      ScopedTestEnv activation_mode(kActivations, activations);
+      std::vector<std::vector<uint8_t>> plans;
+      for (const char* islands : kIslandsValues) {
+        const std::string label = std::string(c.name) +
+                                  " act=" + Printable(activations) +
+                                  " islands=" + Printable(islands);
+        SCOPED_TRACE(label);
+        ScopedTestEnv islands_env(kFp16Islands, islands);
+        ASSERT_TRUE(graph.AllOpsSupported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_EQ(built->input_names.size(), 1u);
+        EXPECT_EQ(built->output_names.size(), 1u);
+        std::printf(
+            "FLUX_BUILD_CHECK case=\"resnet_block %s\" "
+            "plan_bytes=%zu plan_fnv1a=%016llx\n",
+            label.c_str(), built->engine.size(),
+            static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+        std::fflush(stdout);
+        plans.push_back(std::move(built->engine));
+      }
+      SCOPED_TRACE(std::string(c.name) + " act=" + Printable(activations));
+      ASSERT_EQ(plans.size(), 3u);
+      EXPECT_EQ(plans[0], plans[1]);
+      const bool fp32_activations =
+          activations == nullptr || std::string(activations) == "0";
+      if (fp32_activations) {
+        EXPECT_NE(plans[2], plans[0]);
+      } else {
+        EXPECT_EQ(plans[2], plans[0]);
+      }
+    }
+  }
+}
+
+// FP16 islands engage only in a graph with a convolution that computes in
+// FP16: a norm and SiLU without one, the graphs of a transformer, and every
+// graph with LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=0 build the plan they
+// build without the variable.
+TEST(FluxLoweringBuildTest, Fp16IslandsNeedAnFp16Convolution) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ResnetBlockOptions no_convolution;
+  no_convolution.stem_convolution = false;
+  no_convolution.convolution = false;
+  ResnetBlockGraph norm_only(/*size=*/32, /*in_channels=*/64, /*channels=*/64,
+                             /*groups=*/32, no_convolution);
+  ResnetBlockGraph block(/*size=*/32, /*in_channels=*/32, /*channels=*/64,
+                         /*groups=*/32);
+  SquaredDifferenceGraph squared_difference(/*tokens=*/256, /*channels=*/3072);
+  Int8PerChannelFullyConnectedGraph fully_connected(/*tokens=*/16, /*rows=*/64,
+                                                    /*columns=*/64);
+  const auto build = [](auto& graph, const char* islands) {
+    ScopedTestEnv islands_env(kFp16Islands, islands);
+    auto built = graph.Build();
+    EXPECT_TRUE(built.HasValue());
+    return built.HasValue() ? std::move(built->engine) : std::vector<uint8_t>();
+  };
+  for (const char* activations : kActivationModes) {
+    SCOPED_TRACE("activations " + Printable(activations));
+    ScopedTestEnv activation_mode(kActivations, activations);
+    ASSERT_TRUE(norm_only.AllOpsSupported());
+    EXPECT_EQ(build(norm_only, "1"), build(norm_only, nullptr));
+    EXPECT_EQ(build(squared_difference, "1"),
+              build(squared_difference, nullptr));
+    EXPECT_EQ(build(fully_connected, "1"), build(fully_connected, nullptr));
+    {
+      // With FP32 convolutions there is no FP16 island to extend.
+      ScopedTestEnv conv_env(kFp16Conv, "0");
+      const std::vector<uint8_t> unset = build(block, nullptr);
+      ASSERT_FALSE(unset.empty());
+      EXPECT_EQ(build(block, "1"), unset);
+    }
+  }
+}
+
+// A norm whose SUB, square, ADD of epsilon or apply states a fused activation
+// is not a norm core: it lowers op by op, each op with its activation, with
+// FP16 islands as without. The plans tell: with the activation taken for no
+// activation, the block would build the plan of the block without one.
+TEST(FluxLoweringBuildTest, Fp16IslandsKeepTheFusedActivationsOfANorm) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv activation_mode(kActivations, nullptr);
+  using NormActivation = ResnetBlockOptions::NormActivation;
+  const auto build = [](NormActivation norm_activation, const char* islands) {
+    ResnetBlockOptions options;
+    options.norm_activation = norm_activation;
+    ResnetBlockGraph graph(/*size=*/16, /*in_channels=*/16, /*channels=*/32,
+                           /*groups=*/8, options);
+    ScopedTestEnv islands_env(kFp16Islands, islands);
+    EXPECT_TRUE(graph.AllOpsSupported());
+    auto built = graph.Build();
+    EXPECT_TRUE(built.HasValue());
+    return built.HasValue() ? std::move(built->engine) : std::vector<uint8_t>();
+  };
+  const std::vector<uint8_t> plain_unset =
+      build(NormActivation::kNone, nullptr);
+  const std::vector<uint8_t> plain_islands = build(NormActivation::kNone, "1");
+  ASSERT_FALSE(plain_unset.empty());
+  ASSERT_FALSE(plain_islands.empty());
+  EXPECT_NE(plain_islands, plain_unset);
+  struct Case {
+    const char* name;
+    NormActivation norm_activation;
+  };
+  const Case cases[] = {
+      {"RELU on the SUB", NormActivation::kSubRelu},
+      {"RELU6 on the square", NormActivation::kSquareRelu6},
+      {"RELU6 on the ADD of epsilon", NormActivation::kEpsilonAddRelu6},
+      {"RELU on the apply", NormActivation::kApplyRelu},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::vector<uint8_t> unset = build(c.norm_activation, nullptr);
+    const std::vector<uint8_t> islands = build(c.norm_activation, "1");
+    std::printf(
+        "FLUX_BUILD_CHECK case=\"norm with %s\" unset_bytes=%zu "
+        "unset_fnv1a=%016llx islands_bytes=%zu islands_fnv1a=%016llx\n",
+        c.name, unset.size(),
+        static_cast<unsigned long long>(PlanFingerprint(unset)), islands.size(),
+        static_cast<unsigned long long>(PlanFingerprint(islands)));
+    std::fflush(stdout);
+    ASSERT_FALSE(unset.empty());
+    ASSERT_FALSE(islands.empty());
+    // The activation is in the plan, without the variable and with it.
+    EXPECT_NE(unset, plain_unset);
+    EXPECT_NE(islands, plain_islands);
+    // The convolutions of the block still give island values.
+    EXPECT_NE(islands, unset);
+  }
+}
+
+// Only a FLOAT32 result is an island value. A convolution whose result the
+// model states as BFLOAT16 does not engage FP16 islands on its own, and in a
+// graph that another convolution engages it keeps its result type.
+TEST(FluxLoweringBuildTest, Fp16IslandsAreOfFloat32ResultsOnly) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ConvolutionGraph bf16_result(/*size=*/8, /*in_channels=*/16,
+                               /*out_channels=*/16,
+                               /*fully_connected_units=*/0,
+                               kLiteRtElementTypeBFloat16);
+  ResnetBlockOptions bf16_tail;
+  bf16_tail.residual = false;
+  bf16_tail.bfloat16_convolution_result = true;
+  ResnetBlockGraph block(/*size=*/16, /*in_channels=*/16, /*channels=*/32,
+                         /*groups=*/8, bf16_tail);
+  for (const char* activations : kActivationModes) {
+    SCOPED_TRACE("activations " + Printable(activations));
+    ScopedTestEnv activation_mode(kActivations, activations);
+    ASSERT_TRUE(bf16_result.ConvolutionSupported());
+    std::vector<uint8_t> unset;
+    {
+      ScopedTestEnv islands_env(kFp16Islands, nullptr);
+      auto built = bf16_result.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv islands_env(kFp16Islands, "1");
+      auto built = bf16_result.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset);
+    }
+    // The stem convolution engages FP16 islands; the last convolution gives
+    // BFLOAT16 either way. What type the engine's output has can be read on
+    // a GPU only; here the two plans build.
+    ASSERT_TRUE(block.AllOpsSupported());
+    for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+      ScopedTestEnv islands_env(kFp16Islands, islands);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+    }
+  }
+}
+
+// Every other policy ignores the variable.
+TEST(FluxLoweringBuildTest, Fp16IslandsAreOfTheDiffusionPolicyOnly) {
+  ResnetBlockGraph block(/*size=*/32, /*in_channels=*/32, /*channels=*/64,
+                         /*groups=*/32);
+  for (const char* policy : {static_cast<const char*>(nullptr), "all"}) {
+    ScopedTestEnv partition_policy(kPolicy, policy);
+    for (const char* activations : kActivationModes) {
+      SCOPED_TRACE("policy " + Printable(policy) + ", activations " +
+                   Printable(activations));
+      ScopedTestEnv activation_mode(kActivations, activations);
+      std::vector<uint8_t> unset;
+      {
+        ScopedTestEnv islands_env(kFp16Islands, nullptr);
+        auto built = block.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        unset = std::move(built->engine);
+      }
+      ScopedTestEnv islands_env(kFp16Islands, "1");
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset);
     }
   }
 }

@@ -1129,6 +1129,335 @@ inline void ConvertInt8ToFp16IntegerBits(const int8_t* src, size_t count,
   }
 }
 
+// Candidate switch (default OFF; "1" turns it on): FP16 islands. Under the
+// diffusion policy with FP32 activations a CONV_2D computes in FP16
+// (UseDiffusionFp16Conv) and casts its result back to FP32, so everything
+// between two convolutions of an image decoder (the op-by-op group norm, the
+// SiLU, the residual add, the upsampling) runs on FP32 tensors of activation
+// size. With the switch, in a graph that has such a convolution, the result of
+// a convolution stays FP16 and the ops between convolutions that can take it
+// compute in FP16; the statistics of a norm (mean, variance, reciprocal
+// square root) stay in FP32. Every other op sees an FP32 view as before, and
+// a graph without such a convolution is built by the same calls as with the
+// switch unset.
+inline constexpr char kDiffusionFp16IslandsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS";
+
+// Whether the switch is on: the diffusion policy, FP32 activations (with
+// 16-bit activations every value already is 16-bit), FP16 convolutions
+// (`fp16_conv_env`, the value of kDiffusionFp16ConvEnv), and `env_value`
+// exactly "1".
+inline bool UseDiffusionFp16Islands(const char* policy,
+                                    DiffusionActivations activations,
+                                    const char* fp16_conv_env,
+                                    const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) &&
+         activations == DiffusionActivations::kFloat32 &&
+         UseDiffusionFp16Conv(policy, activations, fp16_conv_env) &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// Whether a FLOAT32 constant next to an FP16 island value is converted to
+// FP16, so that the op computes in FP16: every element finite and at most
+// 65504 in magnitude (no Inf), and the largest magnitude 0 or at least 2^-14
+// (the smallest normal FP16). The test is on the largest element: the weight
+// or bias of a norm with a few tiny elements is converted (a subnormal rounds
+// with an absolute error of at most 2^-25), a constant that is tiny
+// throughout (a small scale factor) is not, it would lose its significant
+// bits. An empty constant is not converted.
+inline bool Float32ConstantFitsFp16(const float* values, size_t count) {
+  if (count == 0) {
+    return false;
+  }
+  float largest = 0.0f;
+  for (size_t i = 0; i < count; ++i) {
+    const float magnitude = std::fabs(values[i]);
+    if (!std::isfinite(magnitude) || magnitude > 65504.0f) {
+      return false;
+    }
+    largest = std::max(largest, magnitude);
+  }
+  return largest == 0.0f || largest >= std::ldexp(1.0f, -14);
+}
+
+// The largest magnitude among `count` FLOAT32 values, 0 for none.
+inline float Float32MaxMagnitude(const float* values, size_t count) {
+  float largest = 0.0f;
+  for (size_t i = 0; i < count; ++i) {
+    largest = std::max(largest, std::fabs(values[i]));
+  }
+  return largest;
+}
+
+// A binary elementwise op with an FP16 island value among its operands.
+enum class IslandElementwiseOp { kAdd, kSub, kMul, kDiv, kMaximum, kMinimum };
+
+// The largest finite FLOAT16.
+inline constexpr float kFp16Max = 65504.0f;
+
+// What PlanIslandElementwise needs to know of one operand.
+struct IslandElementwiseOperand {
+  // A FLOAT32 value of the model computed at run time and held in FP16.
+  bool island_value = false;
+  // A bound on the magnitude of an island value that the builder recorded
+  // when it produced the value: 1 for the result of LOGISTIC or TANH, the
+  // square root of the reduced count for the result of a norm core, and what
+  // follows from those through the ops below. Most values have none (the
+  // result of a convolution).
+  bool has_bound = false;
+  float bound = 0.0f;
+  // An unquantized FLOAT32 constant of the model: whether it converts to FP16
+  // (Float32ConstantFitsFp16), and its largest magnitude.
+  bool float32_constant = false;
+  bool constant_fits_fp16 = false;
+  float constant_max_magnitude = 0.0f;
+};
+
+// Whether the op computes in FP16, its result an island value, and the bound
+// that result then carries.
+struct IslandElementwisePlan {
+  bool fp16 = false;
+  bool has_bound = false;
+  float bound = 0.0f;
+
+  friend bool operator==(const IslandElementwisePlan& a,
+                         const IslandElementwisePlan& b) {
+    return a.fp16 == b.fp16 && a.has_bound == b.has_bound &&
+           (!a.has_bound || a.bound == b.bound);
+  }
+};
+
+// The type an elementwise op with an island value computes in. The rule: an
+// FP16 result must not overflow where the FP32 graph of today is finite,
+// beyond what is accepted for the FP16 result of a convolution. When the op
+// does not compute in FP16, the island values among its operands are read
+// through their FP32 views and it computes in FP32, as without the switch.
+//   - No island value among the operands: not FP16 (the op is not the
+//     island's).
+//   - Two island values: FP16 for ADD, SUB, MAXIMUM and MINIMUM. For MUL only
+//     when one of them is bounded by 1 (SiLU, x * sigmoid(x)): the product of
+//     two unbounded FP16 values overflows above 65504, as the square of a
+//     norm written op by op does above 255. The product carries the bound of
+//     the other operand when that has one.
+//   - An island value and a constant that fits FP16: FP16 for ADD and SUB,
+//     with the bound B + max|c| when the value has a bound B. For MUL only
+//     when the value has a bound B and B * max|c| is at most 65504, which is
+//     then the bound of the product: the affine weight of a norm over the
+//     result of its core.
+//   - DIV: not FP16. A quotient is unbounded for a small divisor.
+//   - Anything else (an FP32 value computed at run time, a constant that does
+//     not fit, MAXIMUM or MINIMUM with a constant): not FP16.
+inline IslandElementwisePlan PlanIslandElementwise(
+    IslandElementwiseOp op, const IslandElementwiseOperand& lhs,
+    const IslandElementwiseOperand& rhs) {
+  IslandElementwisePlan plan;
+  if ((!lhs.island_value && !rhs.island_value) ||
+      op == IslandElementwiseOp::kDiv) {
+    return plan;
+  }
+  if (lhs.island_value && rhs.island_value) {
+    if (op != IslandElementwiseOp::kMul) {
+      plan.fp16 = true;
+      return plan;
+    }
+    const bool lhs_unit = lhs.has_bound && lhs.bound <= 1.0f;
+    const bool rhs_unit = rhs.has_bound && rhs.bound <= 1.0f;
+    if (!lhs_unit && !rhs_unit) {
+      return plan;
+    }
+    plan.fp16 = true;
+    // |x * y| <= |y| for |x| <= 1: the bound of the operand that is not the
+    // unit one, or of either when both are.
+    const IslandElementwiseOperand& other = lhs_unit ? rhs : lhs;
+    plan.has_bound = other.has_bound;
+    plan.bound = other.bound;
+    if (lhs_unit && rhs_unit) {
+      plan.bound = std::min(lhs.bound, rhs.bound);
+    }
+    return plan;
+  }
+  const IslandElementwiseOperand& value = lhs.island_value ? lhs : rhs;
+  const IslandElementwiseOperand& constant = lhs.island_value ? rhs : lhs;
+  if (!constant.float32_constant || !constant.constant_fits_fp16) {
+    return plan;
+  }
+  switch (op) {
+    case IslandElementwiseOp::kAdd:
+    case IslandElementwiseOp::kSub:
+      plan.fp16 = true;
+      if (value.has_bound) {
+        plan.has_bound = true;
+        plan.bound = value.bound + constant.constant_max_magnitude;
+      }
+      return plan;
+    case IslandElementwiseOp::kMul: {
+      if (!value.has_bound) {
+        return plan;
+      }
+      const float product = value.bound * constant.constant_max_magnitude;
+      if (!(product <= kFp16Max)) {
+        return plan;
+      }
+      plan.fp16 = true;
+      plan.has_bound = true;
+      plan.bound = product;
+      return plan;
+    }
+    case IslandElementwiseOp::kDiv:
+    case IslandElementwiseOp::kMaximum:
+    case IslandElementwiseOp::kMinimum:
+      return plan;
+  }
+  return plan;
+}
+
+// The norm core: the part of a group norm (or layer norm) written op by op
+// that normalizes, between the reshape to groups and the affine weight:
+//   m  = MEAN(a, axes, keep_dims)
+//   d  = SUB(a, m)
+//   sq = MUL(d, d)        or  SQUARED_DIFFERENCE(a, m), in either order
+//   v  = MEAN(sq, axes)   keep_dims or not
+//   ve = ADD(v, eps)      eps a FLOAT32 constant of one element, either
+//                         order; with one RESHAPE before or after it when the
+//                         second MEAN does not keep its dims
+//   r  = RSQRT(ve)        its operand has the shape of m
+//   o  = MUL(d, r)        in either order: the "apply" op
+// none of them with a fused activation.
+// Under FP16 islands the whole core lowers at the apply op, with the
+// statistics (m, the variance, r) in FP32 and the result in FP16, written as
+// a * r + (-m * r): the squares are never formed in FP16, and no FP32 tensor
+// of the size of `a` has more than one reader.
+
+// How the square of a norm core is written.
+enum class NormCoreSquare {
+  kNone,
+  // MUL(d, d): both operands are d.
+  kProductOfDifference,
+  // SQUARED_DIFFERENCE(a, m) or SQUARED_DIFFERENCE(m, a).
+  kSquaredDifference,
+};
+
+// What AcceptsDiffusionNormCore needs to know of the ops behind an RSQRT. The
+// builder fills it as far as the chain goes: a link that is missing leaves
+// its flag false.
+struct DiffusionNormCoreFacts {
+  // Every op of the chain is one the builder lowers in order: among the ops
+  // of the subgraph, not claimed by another lowering, each before its reader.
+  bool ops_in_order = false;
+  // Every tensor of the chain is FLOAT32, unquantized, of static shape.
+  bool static_float32 = false;
+  // `a` is computed at run time.
+  bool input_runtime = false;
+  // The shapes of a, of m, and of the operand of the RSQRT.
+  std::vector<int64_t> input_dims;
+  std::vector<int64_t> mean_dims;
+  std::vector<int64_t> rsqrt_input_dims;
+  // m = MEAN(a, mean_axes, mean_keep_dims), the axes constant.
+  bool mean_of_input = false;
+  std::vector<int32_t> mean_axes;
+  bool mean_keep_dims = false;
+  // d = SUB(a, m), in that order.
+  bool difference_of_input_and_mean = false;
+  // sq, and v = MEAN(sq, variance_axes), the axes constant.
+  NormCoreSquare square = NormCoreSquare::kNone;
+  bool variance_is_mean_of_square = false;
+  std::vector<int32_t> variance_axes;
+  // The tail from v to the operand of the RSQRT: one ADD of a FLOAT32
+  // constant of one element (`epsilon`), and the number of RESHAPE ops.
+  bool epsilon_added = false;
+  float epsilon = 0.0f;
+  int tail_reshapes = 0;
+  // The apply: MUL of d and r.
+  bool apply_is_product_of_difference_and_rsqrt = false;
+  // The readers of each tensor, an op that reads a tensor through two
+  // operands counted twice: m, d, sq, v, the most-read tensor of the tail,
+  // and r.
+  size_t mean_uses = 0;
+  size_t difference_uses = 0;
+  size_t square_uses = 0;
+  size_t variance_uses = 0;
+  size_t tail_uses = 0;
+  size_t rsqrt_uses = 0;
+  // One of m, d, sq, v, the tail tensors or r is an output of the subgraph.
+  bool intermediate_is_output = false;
+  // None of the ops of the chain has a fused activation: the SUB, the square,
+  // the ADD of epsilon and the apply can state one (RELU, RELU6, RELU_N1_TO_1),
+  // which the lowering of the core as one unit would not apply.
+  bool no_fused_activation = false;
+};
+
+// The largest number of elements one statistic of a norm core reduces: the
+// result (a - m) * r is at most the square root of that count in magnitude,
+// 32768 here, which FP16 holds.
+inline constexpr int64_t kMaxNormCoreReducedElements = int64_t{1} << 30;
+
+// Whether the chain described by `facts` is a norm core.
+inline bool AcceptsDiffusionNormCore(const DiffusionNormCoreFacts& facts) {
+  if (!facts.ops_in_order || !facts.static_float32 || !facts.input_runtime ||
+      !facts.mean_of_input || !facts.mean_keep_dims ||
+      !facts.difference_of_input_and_mean ||
+      facts.square == NormCoreSquare::kNone ||
+      !facts.variance_is_mean_of_square || !facts.epsilon_added ||
+      !facts.apply_is_product_of_difference_and_rsqrt ||
+      facts.intermediate_is_output || !facts.no_fused_activation) {
+    return false;
+  }
+  // The axes: at least one, each within the rank, none twice, the same for
+  // both statistics whatever their order.
+  const int rank = static_cast<int>(facts.input_dims.size());
+  if (rank == 0 || rank > 8 || facts.mean_axes.empty()) {
+    return false;
+  }
+  std::vector<bool> reduced(rank, false);
+  for (const int32_t axis : facts.mean_axes) {
+    if (axis < 0 || axis >= rank || reduced[axis]) {
+      return false;
+    }
+    reduced[axis] = true;
+  }
+  std::vector<bool> variance_reduced(rank, false);
+  for (const int32_t axis : facts.variance_axes) {
+    if (axis < 0 || axis >= rank || variance_reduced[axis]) {
+      return false;
+    }
+    variance_reduced[axis] = true;
+  }
+  if (reduced != variance_reduced) {
+    return false;
+  }
+  // The shapes: m is `a` with the reduced axes of size 1, and so is the
+  // operand of the RSQRT. The count each statistic reduces is bounded.
+  if (facts.mean_dims.size() != facts.input_dims.size() ||
+      facts.rsqrt_input_dims != facts.mean_dims) {
+    return false;
+  }
+  int64_t reduced_elements = 1;
+  for (int i = 0; i < rank; ++i) {
+    const int64_t dim = facts.input_dims[i];
+    if (dim <= 0 || facts.mean_dims[i] != (reduced[i] ? 1 : dim)) {
+      return false;
+    }
+    if (reduced[i]) {
+      if (dim > kMaxNormCoreReducedElements / reduced_elements) {
+        return false;
+      }
+      reduced_elements *= dim;
+    }
+  }
+  if (!std::isfinite(facts.epsilon) || facts.epsilon < 0.0f ||
+      facts.tail_reshapes < 0 || facts.tail_reshapes > 1) {
+    return false;
+  }
+  // The readers, exactly: m by the SUB (and by the SQUARED_DIFFERENCE); d by
+  // the apply (and by both operands of its square); everything else by one
+  // op.
+  const bool product = facts.square == NormCoreSquare::kProductOfDifference;
+  return facts.mean_uses == (product ? 1u : 2u) &&
+         facts.difference_uses == (product ? 3u : 1u) &&
+         facts.square_uses == 1 && facts.variance_uses == 1 &&
+         facts.tail_uses == 1 && facts.rsqrt_uses == 1;
+}
+
 }  // namespace litert::nvidia
 
 #endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_

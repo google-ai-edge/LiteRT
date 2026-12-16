@@ -119,6 +119,57 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV` | enabled (on) | `0` to disable | `CONV_2D` with constant `FLOAT32` filter (and optional `FLOAT32` bias), FP32/BF16 activations | Converts constant `FLOAT32` filter and bias weights to `FLOAT16` on the host, casts the NHWC-transposed input to `FLOAT16`, and casts the output back to the activation type. Set to `0` to roll back. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ` | enabled (on) | `0` to disable | Direct `FLOAT8_E4M3FN` constant FCs fed by single-consumer per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE`, FP32/BF16 activations | Fuses the activation Q/DQ chain with the weight `Dequantize` into TensorRT's Q/DQ FP8 matmul topology, quantizing directly from `FLOAT32` into `kFP8` and dequantizing to `kFLOAT` with no shift. Set to `0` to roll back. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS` | unset (off) | `1` to enable | Blockwise INT4 and per-channel INT8 FCs, FP32 activations | Emulates XNNPack's per-row dynamic asymmetric int8 input quantization (`xnn_qd8_asymmetric_quantization_params`) in FP32 before the matmul and rescales per row by `1 / inv_scale` before bias. Leaves FP16-constant and direct FP8 FCs untouched. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D` that computes in FP16 (`FP16_CONV` on), FP32 activations | Candidate, see "FP16 Islands" below: the values between FP16 convolutions stay FP16, the statistics of op-by-op norms stay FP32. Any other value, 16-bit activations, `FP16_CONV=0`, and a subgraph without such a convolution leave the plan unchanged. |
+
+### FP16 Islands (candidate, default off)
+
+Without the switch a `CONV_2D` computes in FP16 and casts its result back to
+FP32, so the op-by-op group norm, the SiLU, the residual add and the upsampling
+between two convolutions of an image decoder run on FP32 tensors of activation
+size. With `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=1`, in a subgraph
+that has such a convolution:
+
+- The result of an FP16 convolution is not cast back: it is an *island value*,
+  a `FLOAT32` tensor of the model held in FP16. Only an unquantized `FLOAT32`
+  result is ever one: an op whose result the model states in another type
+  (`BFLOAT16`, `FLOAT16`) reads and gives the types it does without the
+  switch, and a convolution with such a result does not engage the switch.
+- **Norm core.** The chain `m = MEAN(a, axes, keep_dims)`, `d = SUB(a, m)`,
+  `MUL(d, d)` (or `SQUARED_DIFFERENCE(a, m)`), `MEAN` over the same axes (with
+  or without `keep_dims`), `ADD` of a one-element epsilon and at most one
+  `RESHAPE` in either order, `RSQRT`, `MUL(d, r)` is matched before lowering
+  and lowered as one unit at its last op: mean, variance and reciprocal square
+  root in FP32, the result `a * r + (-(m * r))` cast to FP16. Each tensor of
+  the chain must have exactly the readers drawn and none may be a subgraph
+  output; no op of the chain may state a fused activation; a statistic
+  reduces at most `2^30` elements. The squares are never
+  formed in FP16. The compile log reports
+  `diffusion norm cores: matched=<k> rsqrt=<n>`; an unmatched norm still
+  computes correctly, in FP32 from its first `MEAN` on.
+- **Elementwise ops** with an island value compute in FP16 only where the
+  result cannot overflow beyond what an FP16 convolution result already can:
+  `ADD`/`SUB`/`MAXIMUM`/`MINIMUM` of two island values; `MUL` of two island
+  values when one is the result of `LOGISTIC` or `TANH` (SiLU); `ADD`/`SUB`
+  with a `FLOAT32` constant that converts to FP16 (finite, at most 65504, and
+  not tiny throughout); `MUL` with such a constant when the island value
+  carries a bound `B` with `B * max|c| <= 65504`. Bounds are recorded for the
+  result of a norm core (the square root of the reduced count) and of
+  `LOGISTIC`/`TANH` (1), and follow through `RESHAPE`, `TRANSPOSE`, constant
+  `SLICE`, `RESIZE_NEAREST_NEIGHBOR`, `CONCATENATION` and the ops above.
+  Everything else (`DIV`, a product of two unbounded values, an island value
+  next to an FP32 value computed at run time) computes in FP32 as before. The
+  compile log reports `fp16 islands: norm_cores=<n> elementwise_fp16=<k>
+  elementwise_fp32=<n> fp32_views=<n>` and one line for each elementwise op
+  that went back to FP32.
+- `LOGISTIC`, `TANH`, `RESHAPE`, `TRANSPOSE`, `RESIZE_NEAREST_NEIGHBOR`,
+  `CONCATENATION`, constant-offset `SLICE` and `CONV_2D` take an island value
+  as it is. Every other op (`FULLY_CONNECTED`, `BATCH_MATMUL`, `SOFTMAX`,
+  `MEAN`, `SUM`, ...) reads an FP32 view of it (one cast per value), and a
+  `FLOAT32` subgraph output that is an island value is cast to FP32, so the
+  types those ops and the caller see are the ones they see without the switch.
+
+The switch does not change `kDiffusionLoweringVersion`: unset, every graph
+builds the plan it built before.
 
 Separately, dispatch honors `LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0` (default
 enabled) to disable process-wide activation arena sharing for plans carrying

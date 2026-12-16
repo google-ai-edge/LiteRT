@@ -1671,5 +1671,497 @@ TEST(EmbeddingLookupTest, ConvertInt8ToFp16IntegerBitsIsExact) {
   EXPECT_EQ(dst[src.size()], 0xBEEF);
 }
 
+// FP16 islands: on only for "1", under the diffusion policy with FP32
+// activations and FP16 convolutions.
+TEST(Fp16IslandsTest, OnOnlyForOneUnderDiffusionFp32ActivationsAndFp16Conv) {
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, "1"));
+  // The FP16 convolution switch: unset, empty and "1" leave it on.
+  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "", "1"));
+  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "1", "1"));
+  EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, "0", "1"));
+  // Every other value of the switch itself.
+  for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2",
+                            "11", "true", "on", " 1", "1 "}) {
+    SCOPED_TRACE(value == nullptr ? "<unset>" : value);
+    EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, value));
+  }
+  // 16-bit activations: every value already is 16-bit.
+  for (const DiffusionActivations activations :
+       {DiffusionActivations::kFp16, DiffusionActivations::kBf16}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16Islands("diffusion", activations, nullptr, "1"));
+    EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", activations, "1", "1"));
+  }
+  // Every other policy.
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4",
+        "qwen3_5", "compute", "Diffusion", "diffusion "}) {
+    SCOPED_TRACE(policy == nullptr ? "<unset>" : policy);
+    for (const DiffusionActivations activations :
+         {DiffusionActivations::kFloat32, DiffusionActivations::kFp16,
+          DiffusionActivations::kBf16}) {
+      EXPECT_FALSE(UseDiffusionFp16Islands(policy, activations, nullptr, "1"));
+      EXPECT_FALSE(UseDiffusionFp16Islands(policy, activations, "1", "1"));
+    }
+  }
+}
+
+bool FitsFp16(const std::vector<float>& values) {
+  return Float32ConstantFitsFp16(values.data(), values.size());
+}
+
+// The test is on the largest magnitude: finite, at most 65504, and 0 or at
+// least 2^-14.
+TEST(Fp16IslandsTest, ConstantFitsFp16ByItsLargestMagnitude) {
+  const float tiny = std::ldexp(1.0f, -14);
+  EXPECT_TRUE(FitsFp16({0.0f}));
+  EXPECT_TRUE(FitsFp16({0.0f, -0.0f, 0.0f}));
+  EXPECT_TRUE(FitsFp16({1.0f}));
+  EXPECT_TRUE(FitsFp16({-1.0f}));
+  // A few tiny elements next to a normal one.
+  EXPECT_TRUE(FitsFp16({1.0f, 1e-7f}));
+  EXPECT_TRUE(FitsFp16({1e-30f, -0.5f, 0.0f}));
+  // Tiny throughout.
+  EXPECT_FALSE(FitsFp16({1e-6f}));
+  EXPECT_FALSE(FitsFp16({1e-6f, -1e-7f, 0.0f}));
+  // The smallest normal FP16 and the next float below it.
+  EXPECT_TRUE(FitsFp16({tiny}));
+  EXPECT_TRUE(FitsFp16({-tiny}));
+  EXPECT_FALSE(FitsFp16({std::nextafter(tiny, 0.0f)}));
+  // The largest finite FP16 and what lies above it.
+  EXPECT_TRUE(FitsFp16({65504.0f}));
+  EXPECT_TRUE(FitsFp16({-65504.0f, 1.0f}));
+  EXPECT_FALSE(FitsFp16({std::nextafter(65504.0f, 1e9f)}));
+  EXPECT_FALSE(FitsFp16({65520.0f}));
+  EXPECT_FALSE(FitsFp16({1.0f, -65520.0f}));
+  EXPECT_FALSE(FitsFp16({1e9f}));
+  // Not finite, anywhere.
+  EXPECT_FALSE(FitsFp16({std::numeric_limits<float>::quiet_NaN()}));
+  EXPECT_FALSE(FitsFp16({1.0f, std::numeric_limits<float>::quiet_NaN()}));
+  EXPECT_FALSE(FitsFp16({std::numeric_limits<float>::infinity(), 1.0f}));
+  EXPECT_FALSE(FitsFp16({1.0f, -std::numeric_limits<float>::infinity()}));
+  // No elements.
+  EXPECT_FALSE(Float32ConstantFitsFp16(nullptr, 0));
+
+  const std::vector<float> values = {0.5f, -3.0f, 2.0f};
+  EXPECT_EQ(Float32MaxMagnitude(values.data(), values.size()), 3.0f);
+  EXPECT_EQ(Float32MaxMagnitude(nullptr, 0), 0.0f);
+}
+
+IslandElementwiseOperand IslandValue() {
+  IslandElementwiseOperand operand;
+  operand.island_value = true;
+  return operand;
+}
+
+IslandElementwiseOperand BoundedIslandValue(float bound) {
+  IslandElementwiseOperand operand = IslandValue();
+  operand.has_bound = true;
+  operand.bound = bound;
+  return operand;
+}
+
+IslandElementwiseOperand Fp32Constant(float max_magnitude, bool fits = true) {
+  IslandElementwiseOperand operand;
+  operand.float32_constant = true;
+  operand.constant_fits_fp16 = fits;
+  operand.constant_max_magnitude = max_magnitude;
+  return operand;
+}
+
+IslandElementwisePlan Fp32Plan() { return IslandElementwisePlan(); }
+
+IslandElementwisePlan Fp16Plan() {
+  IslandElementwisePlan plan;
+  plan.fp16 = true;
+  return plan;
+}
+
+IslandElementwisePlan Fp16Plan(float bound) {
+  IslandElementwisePlan plan = Fp16Plan();
+  plan.has_bound = true;
+  plan.bound = bound;
+  return plan;
+}
+
+constexpr IslandElementwiseOp kIslandElementwiseOps[] = {
+    IslandElementwiseOp::kAdd,     IslandElementwiseOp::kSub,
+    IslandElementwiseOp::kMul,     IslandElementwiseOp::kDiv,
+    IslandElementwiseOp::kMaximum, IslandElementwiseOp::kMinimum};
+
+// An op without an island value among its operands is not the island's: an
+// FP32 value computed at run time (a default operand) or a constant.
+TEST(Fp16IslandsTest, ElementwiseWithoutAnIslandValueIsNotFp16) {
+  const IslandElementwiseOperand fp32_value;
+  for (const IslandElementwiseOp op : kIslandElementwiseOps) {
+    SCOPED_TRACE(static_cast<int>(op));
+    EXPECT_EQ(PlanIslandElementwise(op, fp32_value, fp32_value), Fp32Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, fp32_value, Fp32Constant(1.0f)),
+              Fp32Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, Fp32Constant(1.0f), fp32_value),
+              Fp32Plan());
+    // A bound without an island value means nothing.
+    IslandElementwiseOperand stray = fp32_value;
+    stray.has_bound = true;
+    stray.bound = 1.0f;
+    EXPECT_EQ(PlanIslandElementwise(op, stray, stray), Fp32Plan());
+  }
+}
+
+// An island value next to an FP32 value computed at run time: FP32, whatever
+// the op and the bound.
+TEST(Fp16IslandsTest, ElementwiseWithARunTimeFp32OperandIsNotFp16) {
+  const IslandElementwiseOperand fp32_value;
+  for (const IslandElementwiseOp op : kIslandElementwiseOps) {
+    SCOPED_TRACE(static_cast<int>(op));
+    EXPECT_EQ(PlanIslandElementwise(op, IslandValue(), fp32_value), Fp32Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, fp32_value, IslandValue()), Fp32Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, BoundedIslandValue(1.0f), fp32_value),
+              Fp32Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, fp32_value, BoundedIslandValue(1.0f)),
+              Fp32Plan());
+  }
+}
+
+// Two island values: FP16 for ADD, SUB, MAXIMUM, MINIMUM; for MUL only next
+// to a value bounded by 1; never for DIV.
+TEST(Fp16IslandsTest, ElementwiseOfTwoIslandValues) {
+  for (const IslandElementwiseOp op :
+       {IslandElementwiseOp::kAdd, IslandElementwiseOp::kSub,
+        IslandElementwiseOp::kMaximum, IslandElementwiseOp::kMinimum}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    EXPECT_EQ(PlanIslandElementwise(op, IslandValue(), IslandValue()),
+              Fp16Plan());
+    // No bound is derived for these, whatever the operands carry.
+    EXPECT_EQ(PlanIslandElementwise(op, BoundedIslandValue(1.0f),
+                                    BoundedIslandValue(2.0f)),
+              Fp16Plan());
+  }
+  const IslandElementwiseOp mul = IslandElementwiseOp::kMul;
+  // A square, or the product of two convolution results: unbounded.
+  EXPECT_EQ(PlanIslandElementwise(mul, IslandValue(), IslandValue()),
+            Fp32Plan());
+  // Bounds above 1 do not help.
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(2.0f),
+                                  BoundedIslandValue(1.5f)),
+            Fp32Plan());
+  EXPECT_EQ(PlanIslandElementwise(mul, IslandValue(), BoundedIslandValue(1.5f)),
+            Fp32Plan());
+  // SiLU: x * sigmoid(x), in either order; the product has the bound of x
+  // when x has one.
+  EXPECT_EQ(PlanIslandElementwise(mul, IslandValue(), BoundedIslandValue(1.0f)),
+            Fp16Plan());
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(1.0f), IslandValue()),
+            Fp16Plan());
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(300.0f),
+                                  BoundedIslandValue(1.0f)),
+            Fp16Plan(300.0f));
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(1.0f),
+                                  BoundedIslandValue(300.0f)),
+            Fp16Plan(300.0f));
+  // Both bounded by 1: the smaller bound.
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(1.0f),
+                                  BoundedIslandValue(0.5f)),
+            Fp16Plan(0.5f));
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(0.25f),
+                                  BoundedIslandValue(1.0f)),
+            Fp16Plan(0.25f));
+  // DIV, even by a value bounded by 1.
+  const IslandElementwiseOp div = IslandElementwiseOp::kDiv;
+  EXPECT_EQ(PlanIslandElementwise(div, IslandValue(), IslandValue()),
+            Fp32Plan());
+  EXPECT_EQ(PlanIslandElementwise(div, BoundedIslandValue(1.0f),
+                                  BoundedIslandValue(1.0f)),
+            Fp32Plan());
+}
+
+// An island value and a FLOAT32 constant.
+TEST(Fp16IslandsTest, ElementwiseOfAnIslandValueAndAConstant) {
+  for (const IslandElementwiseOp op :
+       {IslandElementwiseOp::kAdd, IslandElementwiseOp::kSub}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    // The bias of a norm, with and without a bound on the value, in either
+    // order.
+    EXPECT_EQ(PlanIslandElementwise(op, IslandValue(), Fp32Constant(3.0f)),
+              Fp16Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, Fp32Constant(3.0f), IslandValue()),
+              Fp16Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, BoundedIslandValue(100.0f),
+                                    Fp32Constant(3.0f)),
+              Fp16Plan(103.0f));
+    EXPECT_EQ(PlanIslandElementwise(op, Fp32Constant(3.0f),
+                                    BoundedIslandValue(100.0f)),
+              Fp16Plan(103.0f));
+    // A constant that does not convert to FP16.
+    EXPECT_EQ(PlanIslandElementwise(op, IslandValue(),
+                                    Fp32Constant(1e-6f, /*fits=*/false)),
+              Fp32Plan());
+    EXPECT_EQ(PlanIslandElementwise(op, BoundedIslandValue(1.0f),
+                                    Fp32Constant(1e9f, /*fits=*/false)),
+              Fp32Plan());
+  }
+  const IslandElementwiseOp mul = IslandElementwiseOp::kMul;
+  // The affine weight of a norm over the result of its core (bound 2048):
+  // FP16 while bound * max|c| is at most 65504.
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(2048.0f),
+                                  Fp32Constant(4.0f)),
+            Fp16Plan(8192.0f));
+  EXPECT_EQ(PlanIslandElementwise(mul, Fp32Constant(4.0f),
+                                  BoundedIslandValue(2048.0f)),
+            Fp16Plan(8192.0f));
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(1.0f),
+                                  Fp32Constant(65504.0f)),
+            Fp16Plan(65504.0f));
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(2048.0f),
+                                  Fp32Constant(31.984375f)),
+            Fp16Plan(65504.0f));
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(2048.0f),
+                                  Fp32Constant(32.0f)),
+            Fp32Plan());
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(2.0f),
+                                  Fp32Constant(65504.0f)),
+            Fp32Plan());
+  EXPECT_EQ(
+      PlanIslandElementwise(mul, BoundedIslandValue(0.0f), Fp32Constant(4.0f)),
+      Fp16Plan(0.0f));
+  // A product with a constant needs a bound on the value: the result of a
+  // convolution has none.
+  EXPECT_EQ(PlanIslandElementwise(mul, IslandValue(), Fp32Constant(0.5f)),
+            Fp32Plan());
+  EXPECT_EQ(PlanIslandElementwise(mul, Fp32Constant(0.0f), IslandValue()),
+            Fp32Plan());
+  // A constant that does not fit, whatever the bound.
+  EXPECT_EQ(PlanIslandElementwise(mul, BoundedIslandValue(1.0f),
+                                  Fp32Constant(1e-6f, /*fits=*/false)),
+            Fp32Plan());
+  // A bound that is not a number never passes.
+  EXPECT_EQ(
+      PlanIslandElementwise(
+          mul, BoundedIslandValue(std::numeric_limits<float>::quiet_NaN()),
+          Fp32Constant(1.0f)),
+      Fp32Plan());
+  EXPECT_EQ(PlanIslandElementwise(
+                mul, BoundedIslandValue(std::numeric_limits<float>::infinity()),
+                Fp32Constant(1.0f)),
+            Fp32Plan());
+  // DIV, MAXIMUM and MINIMUM with a constant: FP32.
+  for (const IslandElementwiseOp op :
+       {IslandElementwiseOp::kDiv, IslandElementwiseOp::kMaximum,
+        IslandElementwiseOp::kMinimum}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    EXPECT_EQ(
+        PlanIslandElementwise(op, BoundedIslandValue(1.0f), Fp32Constant(2.0f)),
+        Fp32Plan());
+    EXPECT_EQ(
+        PlanIslandElementwise(op, Fp32Constant(2.0f), BoundedIslandValue(1.0f)),
+        Fp32Plan());
+  }
+}
+
+// The norm core of a group norm as an image decoder export writes it:
+// a [1, 32, 16, 1024], m = MEAN(a, {2, 3}, keep_dims), d = SUB(a, m),
+// sq = MUL(d, d), v = MEAN(sq, {2, 3}) without keep_dims, ADD(v, 1e-6),
+// RESHAPE to [1, 32, 1, 1], RSQRT, MUL(d, r).
+DiffusionNormCoreFacts NormCoreFacts() {
+  DiffusionNormCoreFacts facts;
+  facts.ops_in_order = true;
+  facts.static_float32 = true;
+  facts.input_runtime = true;
+  facts.input_dims = {1, 32, 16, 1024};
+  facts.mean_dims = {1, 32, 1, 1};
+  facts.rsqrt_input_dims = {1, 32, 1, 1};
+  facts.mean_of_input = true;
+  facts.mean_axes = {2, 3};
+  facts.mean_keep_dims = true;
+  facts.difference_of_input_and_mean = true;
+  facts.square = NormCoreSquare::kProductOfDifference;
+  facts.variance_is_mean_of_square = true;
+  facts.variance_axes = {2, 3};
+  facts.epsilon_added = true;
+  facts.epsilon = 1e-6f;
+  facts.tail_reshapes = 1;
+  facts.apply_is_product_of_difference_and_rsqrt = true;
+  facts.mean_uses = 1;
+  facts.difference_uses = 3;
+  facts.square_uses = 1;
+  facts.variance_uses = 1;
+  facts.tail_uses = 1;
+  facts.rsqrt_uses = 1;
+  facts.no_fused_activation = true;
+  return facts;
+}
+
+TEST(NormCoreTest, AcceptsTheFormsOfAnOpByOpNorm) {
+  EXPECT_TRUE(AcceptsDiffusionNormCore(NormCoreFacts()));
+  // The second MEAN keeps its dims: no RESHAPE in the tail.
+  {
+    auto f = NormCoreFacts();
+    f.tail_reshapes = 0;
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+  }
+  // SQUARED_DIFFERENCE(a, m) for the square: m has two readers, d one.
+  {
+    auto f = NormCoreFacts();
+    f.square = NormCoreSquare::kSquaredDifference;
+    f.mean_uses = 2;
+    f.difference_uses = 1;
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+  }
+  // The axes in another order, the two statistics in different orders.
+  {
+    auto f = NormCoreFacts();
+    f.mean_axes = {3, 2};
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+    f.variance_axes = {3, 2};
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+  }
+  // A layer norm over the last axis of [1, 256, 3072].
+  {
+    auto f = NormCoreFacts();
+    f.input_dims = {1, 256, 3072};
+    f.mean_dims = {1, 256, 1};
+    f.rsqrt_input_dims = {1, 256, 1};
+    f.mean_axes = {2};
+    f.variance_axes = {2};
+    f.tail_reshapes = 0;
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+  }
+  // Statistics over three axes, frames included: [5, 32, 16, 1024].
+  {
+    auto f = NormCoreFacts();
+    f.input_dims = {5, 32, 16, 1024};
+    f.mean_dims = {1, 32, 1, 1};
+    f.rsqrt_input_dims = {1, 32, 1, 1};
+    f.mean_axes = {0, 2, 3};
+    f.variance_axes = {0, 2, 3};
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+  }
+  // An epsilon of 0, and the largest count a statistic may reduce.
+  {
+    auto f = NormCoreFacts();
+    f.epsilon = 0.0f;
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+    f.input_dims = {1, 2, 1 << 15, 1 << 15};
+    f.mean_dims = {1, 2, 1, 1};
+    f.rsqrt_input_dims = {1, 2, 1, 1};
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+  }
+}
+
+// One requirement dropped at a time.
+TEST(NormCoreTest, DeclinedOutsideTheForm) {
+  using Facts = DiffusionNormCoreFacts;
+  using Change = void (*)(Facts&);
+  struct Case {
+    const char* name;
+    Change change;
+  };
+  const Case cases[] = {
+      {"an op claimed by another lowering, or out of order",
+       [](Facts& f) { f.ops_in_order = false; }},
+      {"a tensor that is not static FLOAT32",
+       [](Facts& f) { f.static_float32 = false; }},
+      {"a constant input", [](Facts& f) { f.input_runtime = false; }},
+      {"m is not MEAN(a)", [](Facts& f) { f.mean_of_input = false; }},
+      {"the first MEAN does not keep its dims",
+       [](Facts& f) { f.mean_keep_dims = false; }},
+      {"d is not SUB(a, m)",
+       [](Facts& f) { f.difference_of_input_and_mean = false; }},
+      {"no square", [](Facts& f) { f.square = NormCoreSquare::kNone; }},
+      {"v is not the MEAN of the square",
+       [](Facts& f) { f.variance_is_mean_of_square = false; }},
+      {"no epsilon", [](Facts& f) { f.epsilon_added = false; }},
+      {"a negative epsilon", [](Facts& f) { f.epsilon = -1e-6f; }},
+      {"an epsilon that is not a number",
+       [](Facts& f) { f.epsilon = std::numeric_limits<float>::quiet_NaN(); }},
+      {"an infinite epsilon",
+       [](Facts& f) { f.epsilon = std::numeric_limits<float>::infinity(); }},
+      {"two RESHAPE ops in the tail", [](Facts& f) { f.tail_reshapes = 2; }},
+      {"the apply is not MUL(d, r)",
+       [](Facts& f) { f.apply_is_product_of_difference_and_rsqrt = false; }},
+      {"an intermediate tensor is an output of the subgraph",
+       [](Facts& f) { f.intermediate_is_output = true; }},
+      {"an op of the chain has a fused activation",
+       [](Facts& f) { f.no_fused_activation = false; }},
+      {"m has a second reader", [](Facts& f) { f.mean_uses = 2; }},
+      {"m has no reader", [](Facts& f) { f.mean_uses = 0; }},
+      {"d has a fourth reader", [](Facts& f) { f.difference_uses = 4; }},
+      {"d is read by the square once", [](Facts& f) { f.difference_uses = 2; }},
+      {"sq has a second reader", [](Facts& f) { f.square_uses = 2; }},
+      {"v has a second reader", [](Facts& f) { f.variance_uses = 2; }},
+      {"a tail tensor has a second reader", [](Facts& f) { f.tail_uses = 2; }},
+      {"no tail tensor", [](Facts& f) { f.tail_uses = 0; }},
+      {"r has a second reader", [](Facts& f) { f.rsqrt_uses = 2; }},
+      {"no axes",
+       [](Facts& f) {
+         f.mean_axes.clear();
+         f.variance_axes.clear();
+       }},
+      {"the variance over other axes", [](Facts& f) { f.variance_axes = {3}; }},
+      {"the variance over more axes",
+       [](Facts& f) { f.variance_axes = {1, 2, 3}; }},
+      {"an axis twice", [](Facts& f) { f.mean_axes = {2, 2, 3}; }},
+      {"an axis twice in the variance",
+       [](Facts& f) { f.variance_axes = {2, 3, 3}; }},
+      {"an axis beyond the rank",
+       [](Facts& f) {
+         f.mean_axes = {2, 4};
+         f.variance_axes = {2, 4};
+       }},
+      {"a negative axis",
+       [](Facts& f) {
+         f.mean_axes = {-1, 2};
+         f.variance_axes = {-1, 2};
+       }},
+      {"m of another shape", [](Facts& f) { f.mean_dims = {1, 32, 16, 1}; }},
+      {"m of another rank", [](Facts& f) { f.mean_dims = {1, 32}; }},
+      {"the operand of the RSQRT is not of the shape of m",
+       [](Facts& f) { f.rsqrt_input_dims = {1, 32}; }},
+      {"the operand of the RSQRT has other sizes",
+       [](Facts& f) { f.rsqrt_input_dims = {1, 1, 32, 1}; }},
+      {"an empty input",
+       [](Facts& f) {
+         f.input_dims = {1, 0, 16, 1024};
+         f.mean_dims = {1, 0, 1, 1};
+         f.rsqrt_input_dims = {1, 0, 1, 1};
+       }},
+      {"a scalar input",
+       [](Facts& f) {
+         f.input_dims = {};
+         f.mean_dims = {};
+         f.rsqrt_input_dims = {};
+       }},
+      {"a statistic over more than 2^30 elements",
+       [](Facts& f) {
+         f.input_dims = {1, 2, (1 << 15) + 1, 1 << 15};
+         f.mean_dims = {1, 2, 1, 1};
+         f.rsqrt_input_dims = {1, 2, 1, 1};
+       }},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    Facts facts = NormCoreFacts();
+    ASSERT_TRUE(AcceptsDiffusionNormCore(facts));
+    c.change(facts);
+    EXPECT_FALSE(AcceptsDiffusionNormCore(facts));
+  }
+  // The readers of the SQUARED_DIFFERENCE form are not those of the product
+  // form, and the reverse.
+  {
+    Facts f = NormCoreFacts();
+    f.square = NormCoreSquare::kSquaredDifference;
+    EXPECT_FALSE(AcceptsDiffusionNormCore(f));
+    f.mean_uses = 2;
+    EXPECT_FALSE(AcceptsDiffusionNormCore(f));
+    f.difference_uses = 1;
+    EXPECT_TRUE(AcceptsDiffusionNormCore(f));
+    f.square = NormCoreSquare::kProductOfDifference;
+    EXPECT_FALSE(AcceptsDiffusionNormCore(f));
+  }
+  // Nothing matched: the default facts.
+  EXPECT_FALSE(AcceptsDiffusionNormCore(Facts()));
+}
+
 }  // namespace
 }  // namespace litert::nvidia

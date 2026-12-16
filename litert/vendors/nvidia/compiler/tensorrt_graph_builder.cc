@@ -5848,6 +5848,7 @@ class TensorRtGraphBuilder {
       FindFp32RouterChains(subgraph);
     }
     LITERT_RETURN_IF_ERROR(FindDiffusionFp8QdqChains(subgraph));
+    LITERT_RETURN_IF_ERROR(FindDiffusionFp16Islands(subgraph));
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -5878,6 +5879,7 @@ class TensorRtGraphBuilder {
       }
     }
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
+    LogDiffusionFp16Islands();
     LogExactFp32PathEnds();
     LogSharedStates();
     LogRotatedLinearSummary();
@@ -7414,6 +7416,10 @@ class TensorRtGraphBuilder {
             LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, boundary_type));
           }
         }
+      } else if (fp16_islands_ && IsIslandValue(output, out)) {
+        // An island value leaves as the FLOAT32 the model declares.
+        LITERT_ASSIGN_OR_RETURN(out,
+                                AddCastTensor(out, nvinfer1::DataType::kFLOAT));
       }
       std::string name = TensorName("output", output, i);
       if (transposed_caches_.count(output.Get()) != 0) {
@@ -9242,6 +9248,57 @@ class TensorRtGraphBuilder {
     return layer->getOutput(0);
   }
 
+  // Declares the lowering that holds it half-aware for its scope: under FP16
+  // islands GetTensor then hands it island values in FP16. `aware` false
+  // declares nothing (a lowering that is half-aware for some of its ops).
+  // Without FP16 islands it has no effect.
+  class HalfAware {
+   public:
+    explicit HalfAware(TensorRtGraphBuilder* builder, bool aware = true)
+        : builder_(builder), previous_(builder->half_aware_) {
+      builder_->half_aware_ = aware;
+    }
+    ~HalfAware() { builder_->half_aware_ = previous_; }
+    HalfAware(const HalfAware&) = delete;
+    HalfAware& operator=(const HalfAware&) = delete;
+
+   private:
+    TensorRtGraphBuilder* builder_;
+    bool previous_;
+  };
+
+  // Whether `value`, what tensor_map_ holds for `tensor`, is an island value:
+  // a FLOAT32 tensor of the model held in FP16.
+  static bool IsIslandValue(const Tensor& tensor, nvinfer1::ITensor* value) {
+    return value != nullptr && value->getType() == nvinfer1::DataType::kHALF &&
+           tensor.ElementType() == litert::ElementType::Float32;
+  }
+
+  // The FP32 view of the island value `value` of `tensor`: one cast, shared
+  // by the lowerings that are not half-aware.
+  Expected<nvinfer1::ITensor*> IslandFp32View(const Tensor& tensor,
+                                              nvinfer1::ITensor* value) {
+    if (auto it = island_fp32_views_.find(tensor.Get());
+        it != island_fp32_views_.end()) {
+      return it->second;
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* view,
+                            AddCastTensor(value, nvinfer1::DataType::kFLOAT));
+    island_fp32_views_[tensor.Get()] = view;
+    return view;
+  }
+
+  // Gives `to` the bound of `from` when it has one: an op that moves or
+  // repeats values keeps the bound on their magnitude.
+  void CarryIslandBound(nvinfer1::ITensor* from, nvinfer1::ITensor* to) {
+    if (!fp16_islands_ || to->getType() != nvinfer1::DataType::kHALF) {
+      return;
+    }
+    if (auto it = island_bounds_.find(from); it != island_bounds_.end()) {
+      island_bounds_[to] = it->second;
+    }
+  }
+
   Expected<nvinfer1::ITensor*> GetTensor(const Tensor& tensor) {
     if (lowering_fp32_chain_) {
       // An op of an FP32 chain reads the chain's FP32 values and exact FP32
@@ -9257,6 +9314,9 @@ class TensorRtGraphBuilder {
       }
     }
     if (auto it = tensor_map_.find(tensor.Get()); it != tensor_map_.end()) {
+      if (fp16_islands_ && !half_aware_ && IsIslandValue(tensor, it->second)) {
+        return IslandFp32View(tensor, it->second);
+      }
       return it->second;
     }
     if (auto value = quant_values_.find(tensor.Get());
@@ -9523,9 +9583,122 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // What PlanIslandElementwise needs to know of the operand `tensor` of an
+  // elementwise op, `value` being what GetTensor gave for it.
+  IslandElementwiseOperand DescribeIslandOperand(const Tensor& tensor,
+                                                 nvinfer1::ITensor* value) {
+    IslandElementwiseOperand operand;
+    if (!tensor.HasWeights()) {
+      operand.island_value = IsIslandValue(tensor, value);
+      if (auto it = island_bounds_.find(value);
+          operand.island_value && it != island_bounds_.end()) {
+        operand.has_bound = true;
+        operand.bound = it->second;
+      }
+      return operand;
+    }
+    if (tensor.ElementType() != litert::ElementType::Float32 ||
+        tensor.QTypeId() != kLiteRtQuantizationNone ||
+        value->getType() != nvinfer1::DataType::kFLOAT) {
+      return operand;
+    }
+    const auto bytes = tensor.Weights().Bytes();
+    std::vector<float> values(bytes.size() / sizeof(float));
+    if (values.empty() || values.size() * sizeof(float) != bytes.size()) {
+      return operand;
+    }
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    operand.float32_constant = true;
+    operand.constant_fits_fp16 =
+        Float32ConstantFitsFp16(values.data(), values.size());
+    operand.constant_max_magnitude =
+        Float32MaxMagnitude(values.data(), values.size());
+    return operand;
+  }
+
+  // Under FP16 islands, gives the operands of the elementwise op `op` the type
+  // it computes in (PlanIslandElementwise): FP16, a constant next to an island
+  // value converted to it; or FP32, the island values read through their FP32
+  // views. An op without an island value is left as it is. Returns the plan,
+  // for the bound of the result.
+  Expected<IslandElementwisePlan> MatchIslandElementwiseTypes(
+      const Op& op, nvinfer1::ITensor*& lhs, nvinfer1::ITensor*& rhs) {
+    IslandElementwisePlan plan;
+    const Tensor lhs_tensor = op.Inputs()[0];
+    const Tensor rhs_tensor = op.Inputs()[1];
+    const IslandElementwiseOperand lhs_operand =
+        DescribeIslandOperand(lhs_tensor, lhs);
+    const IslandElementwiseOperand rhs_operand =
+        DescribeIslandOperand(rhs_tensor, rhs);
+    if (!lhs_operand.island_value && !rhs_operand.island_value) {
+      return plan;
+    }
+    IslandElementwiseOp island_op = IslandElementwiseOp::kAdd;
+    switch (op.Code()) {
+      case kLiteRtOpCodeTflAdd:
+        island_op = IslandElementwiseOp::kAdd;
+        break;
+      case kLiteRtOpCodeTflSub:
+        island_op = IslandElementwiseOp::kSub;
+        break;
+      case kLiteRtOpCodeTflMul:
+        island_op = IslandElementwiseOp::kMul;
+        break;
+      case kLiteRtOpCodeTflMaximum:
+        island_op = IslandElementwiseOp::kMaximum;
+        break;
+      case kLiteRtOpCodeTflMinimum:
+        island_op = IslandElementwiseOp::kMinimum;
+        break;
+      default:
+        island_op = IslandElementwiseOp::kDiv;
+        break;
+    }
+    plan = PlanIslandElementwise(island_op, lhs_operand, rhs_operand);
+    if (plan.fp16) {
+      LITERT_ASSIGN_OR_RETURN(lhs,
+                              AddCastTensor(lhs, nvinfer1::DataType::kHALF));
+      LITERT_ASSIGN_OR_RETURN(rhs,
+                              AddCastTensor(rhs, nvinfer1::DataType::kHALF));
+      ++island_elementwise_fp16_;
+      return plan;
+    }
+    if (lhs_operand.island_value) {
+      LITERT_ASSIGN_OR_RETURN(lhs, IslandFp32View(lhs_tensor, lhs));
+    }
+    if (rhs_operand.island_value) {
+      LITERT_ASSIGN_OR_RETURN(rhs, IslandFp32View(rhs_tensor, rhs));
+    }
+    ++island_elementwise_fp32_;
+    const auto kind = [](const IslandElementwiseOperand& operand) {
+      if (operand.island_value) {
+        return operand.has_bound ? "fp16 bounded" : "fp16";
+      }
+      if (operand.float32_constant) {
+        return operand.constant_fits_fp16 ? "constant"
+                                          : "constant that does not fit";
+      }
+      return "fp32";
+    };
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion fp16 islands: elementwise op "
+               "code=%d of tensor %u computes in FP32: operands %u (%s), %u "
+               "(%s)",
+               static_cast<int>(op.Code()), op.Outputs()[0].TensorIndex(),
+               lhs_tensor.TensorIndex(), kind(lhs_operand),
+               rhs_tensor.TensorIndex(), kind(rhs_operand));
+    return plan;
+  }
+
   Expected<void> LowerElementwise(const Op& op) {
+    const HalfAware half_aware(this, HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
+    IslandElementwisePlan island_plan;
+    if (fp16_islands_) {
+      LITERT_ASSIGN_OR_RETURN(island_plan,
+                              MatchIslandElementwiseTypes(op, lhs, rhs));
+    }
     nvinfer1::ElementWiseOperation operation;
     switch (op.Code()) {
       case kLiteRtOpCodeTflAdd:
@@ -9576,6 +9749,10 @@ class TensorRtGraphBuilder {
           out,
           AddQuantizeTensor(out, op.Outputs()[0], nvinfer1::DataType::kINT8));
     }
+    if (island_plan.fp16 && island_plan.has_bound) {
+      // A fused activation only lowers the magnitude.
+      island_bounds_[out] = island_plan.bound;
+    }
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
@@ -9610,6 +9787,7 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorUnsupported,
                    "Unsupported TensorRT nearest-neighbor resize");
     }
+    const HalfAware half_aware(this, HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto output_type,
                             op.Outputs()[0].RankedTensorType());
@@ -9638,6 +9816,7 @@ class TensorRtGraphBuilder {
                                   ? nvinfer1::ResizeRoundMode::kFLOOR
                                   : nvinfer1::ResizeRoundMode::kHALF_UP);
     layer->setOutputDimensions(output_dims);
+    CarryIslandBound(input, layer->getOutput(0));
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
@@ -9754,6 +9933,11 @@ class TensorRtGraphBuilder {
     if (IsInt32Sign(op)) {
       return LowerInt32Sign(op);
     }
+    // Under FP16 islands LOGISTIC and TANH take an island value as it is:
+    // their result is at most 1 in magnitude. The other unary ops read FP32.
+    const HalfAware half_aware(this, (op.Code() == kLiteRtOpCodeTflTanh ||
+                                      op.Code() == kLiteRtOpCodeTflLogistic) &&
+                                         HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     // Rotary angles reach whole radians at long positions; take them in FP32.
     // The result is in [-1, 1] and SetOutputTensor narrows it as usual.
@@ -9772,6 +9956,10 @@ class TensorRtGraphBuilder {
       if (layer == nullptr || layer->getOutput(0) == nullptr) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to add TensorRT activation layer");
+      }
+      if (fp16_islands_ &&
+          layer->getOutput(0)->getType() == nvinfer1::DataType::kHALF) {
+        island_bounds_[layer->getOutput(0)] = 1.0f;
       }
       return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
     }
@@ -9959,6 +10147,7 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerReshape(const Op& op) {
+    const HalfAware half_aware(this, HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto output_type,
                             op.Outputs()[0].RankedTensorType());
@@ -9973,6 +10162,7 @@ class TensorRtGraphBuilder {
     if (plugin_backed_tensors_.count(input) != 0) {
       plugin_backed_tensors_.insert(reshaped);
     }
+    CarryIslandBound(input, reshaped);
     return SetOutputTensor(op.Outputs()[0], reshaped);
   }
 
@@ -10018,6 +10208,11 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerSlice(const Op& op) {
+    // Under FP16 islands a slice at a constant offset takes an island value
+    // as it is; the gather of a run-time offset reads FP32.
+    const HalfAware half_aware(
+        this, static_cast<bool>(ReadInt32Constant(op.Inputs()[1])) &&
+                  HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto input_type, op.Inputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto output_type,
@@ -10089,6 +10284,7 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT slice layer");
     }
+    CarryIslandBound(input, layer->getOutput(0));
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
@@ -14294,6 +14490,7 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerTranspose(const Op& op) {
+    const HalfAware half_aware(this, HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto perm, ReadInt32Constant(op.Inputs()[1]));
     if (perm.size() > nvinfer1::Dims::MAX_DIMS) {
@@ -14310,10 +14507,12 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT transpose layer");
     }
     layer->setFirstTranspose(trt_perm);
+    CarryIslandBound(input, layer->getOutput(0));
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
   Expected<void> LowerConcatenation(const Op& op) {
+    const HalfAware half_aware(this, HasFloat32Result(op));
     std::vector<nvinfer1::ITensor*> inputs;
     inputs.reserve(op.Inputs().size());
     for (const auto& input : op.Inputs()) {
@@ -14328,7 +14527,8 @@ class TensorRtGraphBuilder {
       any_fp32 = any_fp32 || tensor->getType() == nvinfer1::DataType::kFLOAT;
       mixed = mixed || tensor->getType() != inputs[0]->getType();
     }
-    if (mixed && Fp16ActivationsEnabled()) {
+    // Under FP16 islands island values next to an FP32 one go to FP32.
+    if (mixed && (Fp16ActivationsEnabled() || fp16_islands_)) {
       const auto common =
           any_fp32 ? nvinfer1::DataType::kFLOAT : ModeFloatType();
       for (auto& tensor : inputs) {
@@ -14370,6 +14570,21 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
     LITERT_ASSIGN_OR_RETURN(auto* out,
                             AddFusedActivation(concat_out, activation));
+    if (fp16_islands_ && out->getType() == nvinfer1::DataType::kHALF) {
+      // The largest of the operands' bounds, when every operand has one.
+      float bound = 0.0f;
+      bool bounded = !inputs.empty();
+      for (auto* tensor : inputs) {
+        const auto it = island_bounds_.find(tensor);
+        bounded = bounded && it != island_bounds_.end();
+        if (bounded) {
+          bound = std::max(bound, it->second);
+        }
+      }
+      if (bounded) {
+        island_bounds_[out] = bound;
+      }
+    }
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
@@ -15484,6 +15699,437 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // A norm core the pre-scan matched (diffusion_lowering.h): what
+  // LowerDiffusionNormCore needs at its apply op.
+  struct DiffusionNormCoreMatch {
+    // `a`, the tensor the core normalizes.
+    Tensor input;
+    // The axes of its statistics, as a TensorRT reduce mask.
+    uint32_t axes_mask = 0;
+    float epsilon = 0.0f;
+    // The bound on the magnitude of the result: the square root of the
+    // number of elements a statistic reduces.
+    float bound = 0.0f;
+  };
+
+  // Whether the one result of `op` is an unquantized FLOAT32 tensor of the
+  // model: only such a result may be an island value. A lowering is
+  // half-aware for an op only then, so that an op whose result the model
+  // states in another type (BFLOAT16, FLOAT16) reads and gives the types it
+  // reads and gives without FP16 islands.
+  static bool HasFloat32Result(const Op& op) {
+    return op.Outputs().size() == 1 &&
+           op.Outputs()[0].ElementType() == litert::ElementType::Float32 &&
+           op.Outputs()[0].QTypeId() == kLiteRtQuantizationNone;
+  }
+
+  // Whether the result of CONV_2D `op` is an island value under FP16 islands:
+  // the convolution computes in FP16 under the diffusion policy
+  // (UseDiffusionFp16Conv; LowerConv2d converts its weights: a constant
+  // FLOAT32 filter, and no bias or a constant FLOAT32 one), and its result is
+  // a FLOAT32 tensor of the model.
+  static bool Conv2dGivesAnIslandValue(const Op& op) {
+    if (op.Inputs().size() < 2 || op.Inputs().size() > 3 ||
+        !HasFloat32Result(op)) {
+      return false;
+    }
+    for (size_t i = 1; i < op.Inputs().size(); ++i) {
+      const Tensor weights = op.Inputs()[i];
+      if (!weights.HasWeights() ||
+          weights.ElementType() != litert::ElementType::Float32 ||
+          weights.QTypeId() != kLiteRtQuantizationNone) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Engages FP16 islands for the subgraph (fp16_islands_): the switch is on
+  // (UseDiffusionFp16Islands) and the subgraph has a CONV_2D that computes in
+  // FP16. A subgraph without one (a transformer chunk, a text encoder) is
+  // built by the calls it is built by without the switch.
+  Expected<void> FindDiffusionFp16Islands(const Subgraph& subgraph) {
+    if (!UseDiffusionFp16Islands(std::getenv(kPartitionPolicyEnv),
+                                 CurrentDiffusionActivations(),
+                                 std::getenv(kDiffusionFp16ConvEnv),
+                                 std::getenv(kDiffusionFp16IslandsEnv))) {
+      return {};
+    }
+    bool has_fp16_conv = false;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() == kLiteRtOpCodeTflConv2d &&
+          op_order_.count(op.Get()) != 0 &&
+          unlowered_ops_.count(op.Get()) == 0 && Conv2dGivesAnIslandValue(op)) {
+        has_fp16_conv = true;
+        break;
+      }
+    }
+    if (!has_fp16_conv) {
+      return {};
+    }
+    fp16_islands_ = true;
+    return FindDiffusionNormCores(subgraph);
+  }
+
+  // Under FP16 islands: finds the norm cores of the subgraph
+  // (AcceptsDiffusionNormCore), one behind each RSQRT of a group norm written
+  // op by op. The apply op of a core lowers the whole core
+  // (LowerDiffusionNormCore); its other ops are not lowered.
+  Expected<void> FindDiffusionNormCores(const Subgraph& subgraph) {
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& out : subgraph.Outputs()) {
+      subgraph_outputs.insert(out.Get());
+    }
+    size_t rsqrt_ops = 0;
+    size_t matched = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflRsqrt ||
+          op_order_.count(op.Get()) == 0) {
+        continue;
+      }
+      ++rsqrt_ops;
+      std::vector<LiteRtOp> absorbed;
+      LiteRtOp apply = nullptr;
+      const auto core =
+          MatchDiffusionNormCore(op, subgraph_outputs, &absorbed, &apply);
+      if (!core.has_value()) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX diffusion norm cores: the RSQRT of "
+                   "tensor %u is not the reciprocal of a norm core",
+                   op.Outputs()[0].TensorIndex());
+        continue;
+      }
+      unlowered_ops_.insert(absorbed.begin(), absorbed.end());
+      diffusion_norm_cores_.emplace(apply, *core);
+      ++matched;
+    }
+    LITERT_LOG(
+        LITERT_INFO,
+        "NVIDIA TensorRT-RTX diffusion norm cores: matched=%zu rsqrt=%zu",
+        matched, rsqrt_ops);
+    return {};
+  }
+
+  // The norm core whose reciprocal square root is `rsqrt`, or nullopt. Fills
+  // `absorbed` with the ops of the core other than its apply op, and `apply`
+  // with that one.
+  std::optional<DiffusionNormCoreMatch> MatchDiffusionNormCore(
+      const Op& rsqrt, const std::unordered_set<LiteRtTensor>& subgraph_outputs,
+      std::vector<LiteRtOp>* absorbed, LiteRtOp* apply) {
+    if (rsqrt.Inputs().size() != 1 || rsqrt.Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    DiffusionNormCoreFacts facts;
+    const Tensor r = rsqrt.Outputs()[0];
+    // The apply op: the one reader of r, a MUL of r and d.
+    const auto r_uses = r.Uses();
+    facts.rsqrt_uses = r_uses.size();
+    if (r_uses.size() != 1) {
+      return std::nullopt;
+    }
+    const Op apply_op = r_uses[0].user;
+    if (apply_op.Code() != kLiteRtOpCodeTflMul ||
+        apply_op.Inputs().size() != 2 || apply_op.Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const Tensor d = apply_op.Inputs()[r_uses[0].user_arg_ind == 0 ? 1 : 0];
+    if (d.Get() == r.Get()) {
+      return std::nullopt;
+    }
+    facts.apply_is_product_of_difference_and_rsqrt = true;
+    // d = SUB(a, m), m = MEAN(a, axes).
+    const auto sub_op = d.GetDefiningOp();
+    if (!sub_op.HasValue() || sub_op->Code() != kLiteRtOpCodeTflSub ||
+        sub_op->Inputs().size() != 2 || sub_op->Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const Tensor a = sub_op->Inputs()[0];
+    const Tensor m = sub_op->Inputs()[1];
+    facts.difference_of_input_and_mean = true;
+    const auto mean_op = m.GetDefiningOp();
+    if (!mean_op.HasValue() || mean_op->Code() != kLiteRtOpCodeTflMean ||
+        mean_op->Inputs().size() != 2 || mean_op->Outputs().size() != 1 ||
+        mean_op->Inputs()[0].Get() != a.Get()) {
+      return std::nullopt;
+    }
+    const auto mean_axes = ReadInt32Constant(mean_op->Inputs()[1]);
+    if (!mean_axes ||
+        mean_op->ctx()->get_mean_keep_dims_option(
+            mean_op->Get(), &facts.mean_keep_dims) != kLiteRtStatusOk) {
+      return std::nullopt;
+    }
+    facts.mean_of_input = true;
+    // The tail, from the operand of the RSQRT back to v: one ADD of epsilon
+    // and RESHAPE ops, in either order.
+    std::vector<Tensor> chain = {m, d, r};
+    std::vector<Tensor> tail;
+    std::vector<Op> tail_ops;
+    Tensor cursor = rsqrt.Inputs()[0];
+    bool rsqrt_input_static = false;
+    DescribeStaticShape(cursor, &rsqrt_input_static, &facts.rsqrt_input_dims);
+    for (int step = 0; step < 4; ++step) {
+      const auto def = cursor.GetDefiningOp();
+      if (!def.HasValue() || def->Outputs().size() != 1) {
+        return std::nullopt;
+      }
+      if (def->Code() == kLiteRtOpCodeTflReshape && !def->Inputs().empty()) {
+        ++facts.tail_reshapes;
+        tail.push_back(cursor);
+        tail_ops.push_back(*def);
+        cursor = def->Inputs()[0];
+        continue;
+      }
+      if (def->Code() == kLiteRtOpCodeTflAdd && !facts.epsilon_added &&
+          def->Inputs().size() == 2) {
+        std::optional<float> epsilon = ReadFloat32Scalar(def->Inputs()[1]);
+        int value_index = 0;
+        if (!epsilon.has_value()) {
+          epsilon = ReadFloat32Scalar(def->Inputs()[0]);
+          value_index = 1;
+        }
+        if (!epsilon.has_value() || def->Inputs()[value_index].HasWeights()) {
+          return std::nullopt;
+        }
+        facts.epsilon_added = true;
+        facts.epsilon = *epsilon;
+        tail.push_back(cursor);
+        tail_ops.push_back(*def);
+        cursor = def->Inputs()[value_index];
+        continue;
+      }
+      break;
+    }
+    // v = MEAN(sq, axes).
+    const Tensor v = cursor;
+    const auto variance_op = v.GetDefiningOp();
+    if (!variance_op.HasValue() ||
+        variance_op->Code() != kLiteRtOpCodeTflMean ||
+        variance_op->Inputs().size() != 2 ||
+        variance_op->Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const auto variance_axes = ReadInt32Constant(variance_op->Inputs()[1]);
+    if (!variance_axes) {
+      return std::nullopt;
+    }
+    facts.variance_is_mean_of_square = true;
+    // sq = MUL(d, d), or SQUARED_DIFFERENCE of a and m.
+    const Tensor sq = variance_op->Inputs()[0];
+    const auto square_op = sq.GetDefiningOp();
+    if (!square_op.HasValue() || square_op->Inputs().size() != 2 ||
+        square_op->Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const LiteRtTensor square_lhs = square_op->Inputs()[0].Get();
+    const LiteRtTensor square_rhs = square_op->Inputs()[1].Get();
+    if (square_op->Code() == kLiteRtOpCodeTflMul && square_lhs == d.Get() &&
+        square_rhs == d.Get()) {
+      facts.square = NormCoreSquare::kProductOfDifference;
+    } else if (square_op->Code() == kLiteRtOpCodeTflSquaredDifference &&
+               ((square_lhs == a.Get() && square_rhs == m.Get()) ||
+                (square_lhs == m.Get() && square_rhs == a.Get()))) {
+      facts.square = NormCoreSquare::kSquaredDifference;
+    } else {
+      return std::nullopt;
+    }
+    chain.push_back(sq);
+    chain.push_back(v);
+    chain.insert(chain.end(), tail.begin(), tail.end());
+
+    // The ops, in the order they are lowered in.
+    std::vector<Op> ops = {*mean_op, *sub_op, *square_op, *variance_op};
+    ops.insert(ops.end(), tail_ops.rbegin(), tail_ops.rend());
+    ops.push_back(rsqrt);
+    const auto apply_order = op_order_.find(apply_op.Get());
+    facts.ops_in_order = apply_order != op_order_.end() &&
+                         unlowered_ops_.count(apply_op.Get()) == 0 &&
+                         diffusion_norm_cores_.count(apply_op.Get()) == 0;
+    for (const Op& member : ops) {
+      const auto order = op_order_.find(member.Get());
+      facts.ops_in_order = facts.ops_in_order && order != op_order_.end() &&
+                           order->second < apply_order->second &&
+                           unlowered_ops_.count(member.Get()) == 0;
+    }
+
+    // The tensors: FLOAT32 of static shape, the intermediate ones read as
+    // drawn and not outputs of the subgraph.
+    const auto static_float32 = [](const Tensor& tensor,
+                                   std::vector<int64_t>* dims) {
+      bool is_static = false;
+      DescribeStaticShape(tensor, &is_static, dims);
+      return is_static &&
+             tensor.ElementType() == litert::ElementType::Float32 &&
+             tensor.QTypeId() == kLiteRtQuantizationNone;
+    };
+    std::vector<int64_t> unused_dims;
+    facts.static_float32 = static_float32(a, &facts.input_dims) &&
+                           static_float32(m, &facts.mean_dims) &&
+                           static_float32(apply_op.Outputs()[0], &unused_dims);
+    for (const Tensor& tensor : chain) {
+      facts.static_float32 =
+          facts.static_float32 && static_float32(tensor, &unused_dims);
+      facts.intermediate_is_output = facts.intermediate_is_output ||
+                                     subgraph_outputs.count(tensor.Get()) != 0;
+    }
+    facts.static_float32 = facts.static_float32 && rsqrt_input_static;
+    facts.input_runtime = !a.HasWeights();
+    const int rank = static_cast<int>(facts.input_dims.size());
+    for (const int32_t axis : *mean_axes) {
+      facts.mean_axes.push_back(axis < 0 ? axis + rank : axis);
+    }
+    for (const int32_t axis : *variance_axes) {
+      facts.variance_axes.push_back(axis < 0 ? axis + rank : axis);
+    }
+    // An op of the core that states a fused activation is not part of one:
+    // the core lowers as a unit that applies none.
+    facts.no_fused_activation = HasNoFusedActivation(apply_op);
+    for (const Op& member : ops) {
+      facts.no_fused_activation =
+          facts.no_fused_activation && HasNoFusedActivation(member);
+    }
+    facts.mean_uses = m.Uses().size();
+    facts.difference_uses = d.Uses().size();
+    facts.square_uses = sq.Uses().size();
+    facts.variance_uses = v.Uses().size();
+    for (const Tensor& tensor : tail) {
+      facts.tail_uses = std::max(facts.tail_uses, tensor.Uses().size());
+    }
+    if (!AcceptsDiffusionNormCore(facts)) {
+      return std::nullopt;
+    }
+
+    DiffusionNormCoreMatch match{a};
+    double reduced = 1.0;
+    for (const int32_t axis : facts.mean_axes) {
+      match.axes_mask |= 1U << axis;
+      reduced *= static_cast<double>(facts.input_dims[axis]);
+    }
+    match.epsilon = facts.epsilon;
+    match.bound = static_cast<float>(std::sqrt(reduced));
+    for (const Op& member : ops) {
+      absorbed->push_back(member.Get());
+    }
+    *apply = apply_op.Get();
+    return match;
+  }
+
+  // The output of `layer`, or an error that names the part of a norm core it
+  // was to be.
+  static Expected<nvinfer1::ITensor*> NormCoreOutput(nvinfer1::ILayer* layer,
+                                                     const char* part) {
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   std::string("Failed to add the ") + part +
+                       " of a diffusion norm core");
+    }
+    return layer->getOutput(0);
+  }
+
+  // A norm core at its apply op `op` (FindDiffusionNormCores): the statistics
+  // in FP32, the result an island value.
+  //   m = Avg(Cast(a)),  v = Avg((Cast(a) - m)^2),  r = 1 / Sqrt(v + eps)
+  //   o = Cast(Cast(a) * r + (-(m * r)), FP16)
+  // Each of the three reads of `a` has its own cast to FP32, and the result is
+  // a * r + b rather than (a - m) * r, so that every FP32 tensor of the size
+  // of `a` has one reader and the apply reads `a` and two small tensors. The
+  // squares are formed in FP32. |(a - m) * r| is at most the square root of
+  // the count a statistic reduces, which FP16 holds
+  // (kMaxNormCoreReducedElements).
+  Expected<void> LowerDiffusionNormCore(const Op& op,
+                                        const DiffusionNormCoreMatch& core) {
+    const HalfAware half_aware(this);
+    LITERT_ASSIGN_OR_RETURN(auto* a, GetTensor(core.input));
+    const auto fp32 = nvinfer1::DataType::kFLOAT;
+    using Elementwise = nvinfer1::ElementWiseOperation;
+    LITERT_ASSIGN_OR_RETURN(auto* a_mean, AddCastTensor(a, fp32));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* mean, NormCoreOutput(network_->addReduce(
+                                       *a_mean, nvinfer1::ReduceOperation::kAVG,
+                                       core.axes_mask,
+                                       /*keepDimensions=*/true),
+                                   "mean"));
+    LITERT_ASSIGN_OR_RETURN(auto* a_difference, AddCastTensor(a, fp32));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* difference,
+        NormCoreOutput(
+            network_->addElementWise(*a_difference, *mean, Elementwise::kSUB),
+            "difference"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* square,
+        NormCoreOutput(network_->addElementWise(*difference, *difference,
+                                                Elementwise::kPROD),
+                       "square"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* variance,
+        NormCoreOutput(
+            network_->addReduce(*square, nvinfer1::ReduceOperation::kAVG,
+                                core.axes_mask,
+                                /*keepDimensions=*/true),
+            "variance"));
+    nvinfer1::Dims ones{};
+    ones.nbDims = a->getDimensions().nbDims;
+    for (int i = 0; i < ones.nbDims; ++i) {
+      ones.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* epsilon,
+        AddFloatConstant(absl::MakeConstSpan(&core.epsilon, 1), ones,
+                         "norm_core_epsilon_" +
+                             std::to_string(op.Outputs()[0].TensorIndex())));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* variance_epsilon,
+        NormCoreOutput(
+            network_->addElementWise(*variance, *epsilon, Elementwise::kSUM),
+            "epsilon sum"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* root,
+        NormCoreOutput(network_->addUnary(*variance_epsilon,
+                                          nvinfer1::UnaryOperation::kSQRT),
+                       "square root"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* rsqrt,
+        NormCoreOutput(
+            network_->addUnary(*root, nvinfer1::UnaryOperation::kRECIP),
+            "reciprocal"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scaled_mean,
+        NormCoreOutput(
+            network_->addElementWise(*mean, *rsqrt, Elementwise::kPROD),
+            "scaled mean"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* offset,
+        NormCoreOutput(
+            network_->addUnary(*scaled_mean, nvinfer1::UnaryOperation::kNEG),
+            "offset"));
+    LITERT_ASSIGN_OR_RETURN(auto* a_apply, AddCastTensor(a, fp32));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scaled, NormCoreOutput(network_->addElementWise(
+                                         *a_apply, *rsqrt, Elementwise::kPROD),
+                                     "scaled input"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* result, NormCoreOutput(network_->addElementWise(
+                                         *scaled, *offset, Elementwise::kSUM),
+                                     "result"));
+    LITERT_ASSIGN_OR_RETURN(auto* out,
+                            AddCastTensor(result, nvinfer1::DataType::kHALF));
+    island_bounds_[out] = core.bound;
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // The summary of FP16 islands for the subgraph: the elementwise ops with an
+  // island value that computed in FP16 and in FP32, and the FP32 views that
+  // lowerings outside the island read.
+  void LogDiffusionFp16Islands() {
+    if (!fp16_islands_) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion fp16 islands: norm_cores=%zu "
+               "elementwise_fp16=%zu elementwise_fp32=%zu fp32_views=%zu",
+               diffusion_norm_cores_.size(), island_elementwise_fp16_,
+               island_elementwise_fp32_, island_fp32_views_.size());
+  }
+
   // Candidate N14: lowers a fused QUANTIZE(FP8) -> DEQUANTIZE -> FC(FP8 const)
   // chain in TensorRT's Q/DQ fusion topology so nothing sits between the two
   // dequantize layers and the matrix multiply:
@@ -16407,6 +17053,7 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerConv2d(const Op& op) {
+    const HalfAware half_aware(this);
     LITERT_ASSIGN_OR_RETURN(auto* input_nhwc, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto* input_nchw, TransposeNhcwToNchw(input_nhwc));
     LITERT_ASSIGN_OR_RETURN(auto filter_type,
@@ -16507,6 +17154,13 @@ class TensorRtGraphBuilder {
                               op.Outputs()[0].RankedTensorType());
       LITERT_ASSIGN_OR_RETURN(result_type,
                               ConvertDataType(output_type.ElementType()));
+    }
+    if (fp16_islands_ && kernel_weights.type == nvinfer1::DataType::kHALF &&
+        result_type == nvinfer1::DataType::kFLOAT && HasFloat32Result(op)) {
+      // FP16 islands: the FLOAT32 result of a convolution that computed in
+      // FP16 is not cast back, it enters the tensor map as an island value.
+      // A result the model states in another type keeps that type.
+      result_type = nvinfer1::DataType::kHALF;
     }
     LITERT_ASSIGN_OR_RETURN(conv_output,
                             AddCastTensor(conv_output, result_type));
@@ -25430,6 +26084,10 @@ class TensorRtGraphBuilder {
     if (unlowered_ops_.count(op.Get()) != 0) {
       return {};
     }
+    if (auto core = diffusion_norm_cores_.find(op.Get());
+        core != diffusion_norm_cores_.end()) {
+      return LowerDiffusionNormCore(op, core->second);
+    }
     switch (op.Code()) {
       case kLiteRtOpCodeTflAdd:
       case kLiteRtOpCodeTflMul:
@@ -25548,6 +26206,27 @@ class TensorRtGraphBuilder {
   std::vector<OwnedRefitWeight> owned_refit_weights_;
   std::vector<TrtPtr<nvinfer1::IPluginV3>> owned_plugins_;
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> tensor_map_;
+  // FP16 islands (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS,
+  // diffusion_lowering.h), engaged for a subgraph by FindDiffusionFp16Islands.
+  // While engaged, tensor_map_ may hold a FLOAT32 value of the model as an
+  // FP16 tensor: an island value (IsIslandValue). A lowering that declares
+  // itself half-aware (HalfAware) reads it as it is; every other lowering
+  // reads its FP32 view through GetTensor, and so sees the types it sees
+  // without the switch.
+  bool fp16_islands_ = false;
+  bool half_aware_ = false;
+  // The FP32 views handed out so far: one cast for each island value.
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> island_fp32_views_;
+  // Bounds on the magnitude of island values, where the builder knows one
+  // (PlanIslandElementwise).
+  std::unordered_map<nvinfer1::ITensor*, float> island_bounds_;
+  // The norm cores of the subgraph, by their apply op
+  // (FindDiffusionNormCores).
+  std::unordered_map<LiteRtOp, DiffusionNormCoreMatch> diffusion_norm_cores_;
+  // The elementwise ops with an island value among their operands: those that
+  // computed in FP16, and those that went back to FP32.
+  size_t island_elementwise_fp16_ = 0;
+  size_t island_elementwise_fp32_ = 0;
   // In FP16/BF16 activation mode, FP32 views of the floats a model derives
   // from integer positions: casts, then arithmetic and data movement up to
   // sin/cos (rotary angles) or a cast back to integers (cache update offsets).

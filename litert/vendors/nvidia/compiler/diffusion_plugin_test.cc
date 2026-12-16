@@ -322,6 +322,29 @@ TEST_F(DiffusionPluginTest, Fp16ConvVariableChangesTheCacheKey) {
   EXPECT_NE(conv_off, conv_on);
 }
 
+// FP16 islands is a candidate, off unless set: the key of an engine built
+// without the variable is the key it had, and each value has its own.
+TEST_F(DiffusionPluginTest, Fp16IslandsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_islands(litert::nvidia::kDiffusionFp16IslandsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string off;
+  std::string on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp16IslandsEnv, "0");
+    off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp16IslandsEnv, "1");
+    on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, off);
+  EXPECT_NE(base, on);
+  EXPECT_NE(off, on);
+  // Unset again, the key is the one it was.
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
 TEST_F(DiffusionPluginTest, DiffusionPolicyMarksBytecodeToShareProcessArena) {
   const std::vector<uint8_t> diffusion_bytes =
       CompileSimpleAdd("diffusion", nullptr);
