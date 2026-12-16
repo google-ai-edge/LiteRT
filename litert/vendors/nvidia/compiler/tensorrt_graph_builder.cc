@@ -15277,11 +15277,14 @@ class TensorRtGraphBuilder {
   // chain in TensorRT's Q/DQ fusion topology so nothing sits between the two
   // dequantize layers and the matrix multiply:
   //   [Reshape(M, K)] -> IQuantize(kFLOAT, scale s, kFP8) ->
-  //   IDequantize(scale s * 2^-k, product_type) -> MatrixMultiply <-
-  //   IDequantize(weights_fp8, w_scale, product_type) -> [Unflatten] ->
-  //   Cast(FP32) -> [* 2^k] -> [Bias] -> [Activation].
+  //   IDequantize(scale s, kFLOAT) -> MatrixMultiply <-
+  //   IDequantize(weights_fp8, w_scale, kFLOAT) -> [Unflatten] ->
+  //   [Cast(result_type)] -> [Bias] -> [Activation].
   // Keeping activations in kFLOAT into IQuantize(..., kFP8) lets values above
   // FP16 max (65504) saturate cleanly to +/-448 instead of becoming Inf -> NaN.
+  // Keeping both IDequantize outputs in kFLOAT avoids FP16 overflow on raw
+  // unscaled FP8 dot products when Myelin folds per-channel scales into the
+  // post-GEMM epilogue, and drops FP16 pre/post-shift overhead.
   Expected<void> LowerFusedFp8QdqFullyConnected(
       const Op& op, const FusedFp8QdqFc& fused,
       nvinfer1::ITensor* weights_dequantized, nvinfer1::DataType product_type,
@@ -15401,7 +15404,6 @@ class TensorRtGraphBuilder {
                        "' contains NaN encoding at element " +
                        std::to_string(*nan_index));
     }
-    const nvinfer1::DataType product_type = DiffusionGemmDataType();
     LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(weight_tensor));
     if (weights->getType() != nvinfer1::DataType::kFP8) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -15413,14 +15415,20 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "FP8 fully connected weights must be rank-2");
     }
+    if (auto fused = fused_fp8_qdq_fcs_.find(op.Get());
+        fused != fused_fp8_qdq_fcs_.end()) {
+      constexpr nvinfer1::DataType kQdqDequantType =
+          nvinfer1::DataType::kFLOAT;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* dequantized,
+          AddDequantizeTensor(weight_tensor, weights, kQdqDequantType));
+      return LowerFusedFp8QdqFullyConnected(op, fused->second, dequantized,
+                                            kQdqDequantType, weight_dims.d[1]);
+    }
+    const nvinfer1::DataType product_type = DiffusionGemmDataType();
     LITERT_ASSIGN_OR_RETURN(
         auto* dequantized,
         AddDequantizeTensor(weight_tensor, weights, product_type));
-    if (auto fused = fused_fp8_qdq_fcs_.find(op.Get());
-        fused != fused_fp8_qdq_fcs_.end()) {
-      return LowerFusedFp8QdqFullyConnected(op, fused->second, dequantized,
-                                            product_type, weight_dims.d[1]);
-    }
     return LowerDiffusionProductFullyConnected(op, dequantized, product_type,
                                                weight_dims.d[1]);
   }
