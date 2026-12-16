@@ -33,20 +33,24 @@ def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
     axis: Axis along which softmax is computed.
 
   Returns:
-    Output tensor after softmax.
+    Output tensor after softmax. Rows that are entirely masked (`-inf`) give
+    zeros instead of NaNs, while rows holding NaNs stay NaN.
   """
-  e_x = np.exp(x - np.max(x, axis=axis, keepdims=True))
-  return e_x / np.sum(e_x, axis=axis, keepdims=True)
+  x_max = np.max(x, axis=axis, keepdims=True)
+  x_max = np.where(x_max == -np.inf, 0.0, x_max)
+  e_x = np.exp(x - x_max)
+  e_sum = np.sum(e_x, axis=axis, keepdims=True)
+  return np.divide(e_x, e_sum, out=np.zeros_like(e_x), where=e_sum != 0)
 
 
 def attention(
     x: np.ndarray,
     q_proj: np.ndarray,
-    k_proj: np.ndarray,
-    v_proj: np.ndarray,
+    k_proj: np.ndarray | None,
+    v_proj: np.ndarray | None,
     o_proj: np.ndarray,
     q_norm: np.ndarray,
-    k_norm: np.ndarray,
+    k_norm: np.ndarray | None,
     cos: np.ndarray,
     sin: np.ndarray,
     attention_mask: np.ndarray,
@@ -69,7 +73,9 @@ def attention(
   Args:
     x: Input tensor of shape [batch_size, seq_len, embed_dim].
     q_proj: Query projection matrix of shape [q_out_dim, embed_dim].
-    k_proj: Key projection matrix of shape [kv_out_dim, embed_dim].
+    k_proj: Key projection matrix of shape [kv_out_dim, embed_dim]. May be
+      `None` only with valid `shared_key` and `shared_value`, as are `v_proj`
+      and `k_norm`.
     v_proj: Value projection matrix of shape [kv_out_dim, embed_dim].
     o_proj: Output projection matrix of shape [embed_dim, q_out_dim].
     q_norm: Query normalization scale vector of shape [head_dim].
@@ -126,6 +132,10 @@ def attention(
     updated_key_cache = shared_key
     updated_value_cache = shared_value
   else:
+    if k_proj is None or v_proj is None or k_norm is None:
+      raise ValueError(
+          "k_proj, v_proj and k_norm are required without a valid shared KV."
+      )
     k = np.matmul(x, k_proj.T)
     v = np.matmul(x, v_proj.T)
 

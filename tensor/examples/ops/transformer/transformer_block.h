@@ -190,6 +190,30 @@ absl::Status ValidateSelfAttentionInputs(
   }
   const int batch_size = x.GetShape()[0];
   const int seq_len = x.GetShape()[1];
+  const int hidden_dim = x.GetShape()[2];
+
+  // The projections are 2D [out_features, in_features] weights.
+  auto check_weight_shape = [](const Tensor<Mixins...>& weight,
+                               absl::string_view name, int out_features,
+                               int in_features) -> absl::Status {
+    if (weight.GetShape() != Shape({out_features, in_features})) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "SelfAttention ", name, " must have shape [", out_features, ", ",
+          in_features, "], got [", absl::StrJoin(weight.GetShape(), ", "),
+          "]."));
+    }
+    return absl::OkStatus();
+  };
+  LRT_TENSOR_RETURN_IF_ERROR(check_weight_shape(
+      q_weight, "q_weight", num_heads * head_dim, hidden_dim));
+  LRT_TENSOR_RETURN_IF_ERROR(check_weight_shape(
+      o_weight, "o_weight", hidden_dim, num_heads * head_dim));
+  if (!shared_kv.has_value()) {
+    LRT_TENSOR_RETURN_IF_ERROR(check_weight_shape(
+        k_weight, "k_weight", num_kv_heads * head_dim, hidden_dim));
+    LRT_TENSOR_RETURN_IF_ERROR(check_weight_shape(
+        v_weight, "v_weight", num_kv_heads * head_dim, hidden_dim));
+  }
 
   if (kv_cache.has_value() && shared_kv.has_value()) {
     return absl::InvalidArgumentError(
@@ -530,6 +554,23 @@ absl::Status ValidateTransformerBlockInputs(
   if (weights.post_ffn_norm_weight.has_value()) {
     LRT_TENSOR_RETURN_IF_ERROR(check_norm_shape(*weights.post_ffn_norm_weight,
                                                 "post_ffn_norm_weight"));
+  }
+  // The FFN weights are 2D: gate and up are [ffn_dim, hidden_dim] and down is
+  // [hidden_dim, ffn_dim]. Any `ffn_dim` is accepted: checking it against the
+  // model config is the caller's job.
+  const Shape& gate_shape = weights.ffn_gate_weight.GetShape();
+  if (gate_shape.size() != 2 || gate_shape[0] <= 0 ||
+      gate_shape[1] != hidden_dim ||
+      weights.ffn_up_weight.GetShape() != gate_shape ||
+      weights.ffn_down_weight.GetShape() !=
+          Shape({hidden_dim, gate_shape[0]})) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "TransformerBlock expects ffn_gate_weight and ffn_up_weight of shape "
+        "[ffn_dim, hidden_dim=",
+        hidden_dim, "] and ffn_down_weight of shape [hidden_dim, ffn_dim], got [",
+        absl::StrJoin(gate_shape, ", "), "], [",
+        absl::StrJoin(weights.ffn_up_weight.GetShape(), ", "), "] and [",
+        absl::StrJoin(weights.ffn_down_weight.GetShape(), ", "), "]."));
   }
   if (weights.layer_scalar.has_value()) {
     const Shape& scalar_shape = weights.layer_scalar->GetShape();

@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensor/examples/gemma4/gemma4_config.h"
 
 #include <cstddef>
+#include <limits>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -124,6 +125,58 @@ TEST(Gemma4ConfigTest, NoSlidingWindowKeepsEveryToken) {
   EXPECT_EQ(config.KvCacheWindow(0), 0);
   EXPECT_EQ(config.KvCacheLen(0, 2000), 2000);
   EXPECT_EQ(config.SlidingWindowKvCacheLen(2000), 2000);
+}
+
+TEST(Gemma4ConfigTest, LastLayerIsAlwaysGlobal) {
+  Config config = Config::E4B();
+  config.num_layers = 3;
+  config.attention_pattern_size = 6;
+
+  EXPECT_EQ(config.GetLayerType(0), Config::LayerType::kLocalSliding);
+  EXPECT_EQ(config.GetLayerType(1), Config::LayerType::kLocalSliding);
+  EXPECT_EQ(config.GetLayerType(2), Config::LayerType::kGlobal);
+}
+
+TEST(Gemma4ConfigTest, E2BKvSharedLayersHaveADoubleWideMlp) {
+  const Config config = Config::E2B();
+  EXPECT_TRUE(config.use_double_wide_mlp);
+  EXPECT_EQ(config.NumKvSharedLayers(), 20);
+  for (int i = 0; i < config.num_layers; ++i) {
+    EXPECT_EQ(config.LayerHiddenDim(i), i < 15 ? 6144 : 12288) << "Layer " << i;
+  }
+}
+
+TEST(Gemma4ConfigTest, HelpersHandleOutOfRangeValues) {
+  Config config = Config::E2B();
+  config.frac_shared_layers = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_EQ(config.NumKvSharedLayers(), 0);
+  config.frac_shared_layers = -0.5f;
+  EXPECT_EQ(config.NumKvSharedLayers(), 0);
+  config.frac_shared_layers = std::numeric_limits<float>::infinity();
+  EXPECT_EQ(config.NumKvSharedLayers(), config.num_layers);
+  config.frac_shared_layers = 1e30f;
+  EXPECT_EQ(config.NumKvSharedLayers(), config.num_layers);
+
+  // Layers past the last one aren't KV shared layers.
+  config.frac_shared_layers = 0.5f;
+  EXPECT_EQ(config.LayerHiddenDim(config.num_layers - 1), 12288);
+  EXPECT_EQ(config.LayerHiddenDim(config.num_layers), 6144);
+  config.frac_shared_layers = 0.0f;
+  EXPECT_EQ(config.LayerHiddenDim(config.num_layers), 6144);
+
+  config.num_layers = 0;
+  EXPECT_EQ(config.NumKvSharedLayers(), 0);
+  EXPECT_EQ(config.LayerHiddenDim(0), 6144);
+  EXPECT_EQ(config.GetLayerType(0), Config::LayerType::kLocalSliding);
+}
+
+TEST(Gemma4ConfigTest, E4BMlpHasTheSameWidthInEveryLayer) {
+  const Config config = Config::E4B();
+  EXPECT_FALSE(config.use_double_wide_mlp);
+  EXPECT_EQ(config.NumKvSharedLayers(), 18);
+  for (int i = 0; i < config.num_layers; ++i) {
+    EXPECT_EQ(config.LayerHiddenDim(i), 10240) << "Layer " << i;
+  }
 }
 
 }  // namespace

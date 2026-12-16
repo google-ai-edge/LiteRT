@@ -93,11 +93,12 @@ def transformer_layer(
 
   # 2. Attention
   q_proj = weights[f"{layer_prefix}.self_attn.q_proj.weight"]
-  k_proj = weights[f"{layer_prefix}.self_attn.k_proj.weight"]
-  v_proj = weights[f"{layer_prefix}.self_attn.v_proj.weight"]
+  # The KV shared layers don't have their own K/V weights.
+  k_proj = weights.get(f"{layer_prefix}.self_attn.k_proj.weight")
+  v_proj = weights.get(f"{layer_prefix}.self_attn.v_proj.weight")
   o_proj = weights[f"{layer_prefix}.self_attn.o_proj.weight"]
   q_norm = weights[f"{layer_prefix}.self_attn.q_norm.weight"]
-  k_norm = weights[f"{layer_prefix}.self_attn.k_norm.weight"]
+  k_norm = weights.get(f"{layer_prefix}.self_attn.k_norm.weight")
 
   effective_head_dim = global_key_size if is_global else head_dim
 

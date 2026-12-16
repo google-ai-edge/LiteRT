@@ -112,11 +112,8 @@ inline std::vector<int> GetKvCacheSharingPatterns(const Config& config) {
   std::vector<int> patterns(config.num_layers);
   std::iota(patterns.begin(), patterns.end(), 0);
 
-  const int num_shared_layers = std::clamp(
-      static_cast<int>(std::lround(
-          static_cast<double>(config.frac_shared_layers) * config.num_layers)),
-      0, config.num_layers);
-  const int num_unshared_layers = config.num_layers - num_shared_layers;
+  const int num_unshared_layers =
+      config.num_layers - config.NumKvSharedLayers();
   for (int i = num_unshared_layers; i < config.num_layers; ++i) {
     const Config::LayerType layer_type = config.GetLayerType(i);
     const bool should_share =
@@ -138,13 +135,14 @@ inline std::vector<int> GetKvCacheSharingPatterns(const Config& config) {
 
 namespace internal {
 
-// Resolves the `TransformerBlockWeights` for `layer_prefix` from `weights`.
+// Resolves the `TransformerBlockWeights` of layer `layer_idx` from `weights`.
 // K/V projection and normalization weights are omitted when `is_shared` is
 // true; per-layer input weights are loaded iff `has_per_layer_input` is true.
 template <class... Mixins>
 absl::StatusOr<TransformerBlockWeights<Mixins...>> BuildGemma4BlockWeights(
-    TensorMapping& weights, absl::string_view layer_prefix,
-    const Config& config, bool is_shared, bool has_per_layer_input) {
+    TensorMapping& weights, int layer_idx, const Config& config,
+    bool is_shared, bool has_per_layer_input) {
+  const std::string layer_prefix = absl::StrCat("model.layers.", layer_idx);
   const std::string attn_prefix = absl::StrCat(layer_prefix, ".self_attn.");
   const std::string mlp_prefix = absl::StrCat(layer_prefix, ".mlp.");
 
@@ -188,6 +186,20 @@ absl::StatusOr<TransformerBlockWeights<Mixins...>> BuildGemma4BlockWeights(
   LRT_TENSOR_ASSIGN_OR_RETURN(
       Tensor<Mixins...> ffn_down_weight,
       weights.Get(absl::StrCat(mlp_prefix, "down_proj.weight")));
+  const int ffn_dim = config.LayerHiddenDim(layer_idx);
+  const Shape expected_gate_up_shape = {ffn_dim, config.embed_dim};
+  if (ffn_gate_weight.GetShape() != expected_gate_up_shape ||
+      ffn_up_weight.GetShape() != expected_gate_up_shape ||
+      ffn_down_weight.GetShape() != Shape({config.embed_dim, ffn_dim})) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "BuildGemma4Graph expects the MLP of ", layer_prefix,
+        " to have gate and up weights of shape [hidden_dim=", ffn_dim,
+        ", embed_dim=", config.embed_dim, "] and a down weight of shape [",
+        config.embed_dim, ", ", ffn_dim, "], got [",
+        absl::StrJoin(ffn_gate_weight.GetShape(), ", "), "], [",
+        absl::StrJoin(ffn_up_weight.GetShape(), ", "), "] and [",
+        absl::StrJoin(ffn_down_weight.GetShape(), ", "), "]."));
+  }
 
   std::optional<Tensor<Mixins...>> post_attn_norm_weight = std::nullopt;
   if (config.use_post_attn_norm) {
@@ -427,7 +439,6 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
     ABSL_VLOG(4) << "  Layer " << layer_idx << " ("
                  << config.GetLayerType(layer_idx) << ")";
 
-    const std::string layer_prefix = absl::StrCat("model.layers.", layer_idx);
     graph::ScopeGuard layer_scope("transformer_layer",
                                   absl::StrCat("layer_", layer_idx));
     layer_scope.Attr("layer_idx", layer_idx);
@@ -459,7 +470,7 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
     LRT_TENSOR_ASSIGN_OR_RETURN(
         TransformerBlockWeights<Mixins...> block_weights,
         internal::BuildGemma4BlockWeights<Mixins...>(
-            weights, layer_prefix, config, is_shared, has_per_layer_input));
+            weights, layer_idx, config, is_shared, has_per_layer_input));
 
     // Gemma 4 replaces 1/sqrt(head_dim) scaling with QK-norm (`scale = 1.0f`)
     // and normalizes V per head without a learned scale (`v_norm = true`).

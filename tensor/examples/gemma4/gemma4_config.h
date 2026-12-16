@@ -17,6 +17,7 @@ limitations under the License.
 #define THIRD_PARTY_ODML_LITERT_TENSOR_EXAMPLES_GEMMA4_GEMMA4_CONFIG_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -83,14 +84,47 @@ struct Config {
   // Attention pattern
   int attention_pattern_size;
 
+  // Whether the MLP of the KV shared layers is twice as wide
+  // (`2 * hidden_dim`), see `LayerHiddenDim`.
+  bool use_double_wide_mlp = false;
+
   enum class LayerType { kGlobal, kLocalSliding };
 
+  // Every `attention_pattern_size`-th layer is global and the others are
+  // local, except for the last layer, which is always global.
   LayerType GetLayerType(size_t layer_idx) const {
-    if (attention_pattern_size <= 0) {
+    if (attention_pattern_size <= 0 ||
+        (num_layers > 0 && layer_idx == static_cast<size_t>(num_layers - 1))) {
       return LayerType::kGlobal;
     }
     return (layer_idx + 1) % attention_pattern_size ? LayerType::kLocalSliding
                                                     : LayerType::kGlobal;
+  }
+
+  // Returns the number of last layers that reuse the K/V of an earlier layer
+  // (for the layer types that `share_global` and `share_local` enable).
+  int NumKvSharedLayers() const {
+    // Also handles NaN, which `std::lround` can't round.
+    if (num_layers <= 0 || !(frac_shared_layers > 0.0f)) {
+      return 0;
+    }
+    if (frac_shared_layers >= 1.0f) {
+      return num_layers;
+    }
+    return std::clamp(
+        static_cast<int>(std::lround(static_cast<double>(frac_shared_layers) *
+                                     num_layers)),
+        0, num_layers);
+  }
+
+  // Returns the width of the MLP of layer `layer_idx`.
+  int LayerHiddenDim(size_t layer_idx) const {
+    const int num_shared = NumKvSharedLayers();
+    const bool is_kv_shared_layer =
+        num_shared > 0 && layer_idx < static_cast<size_t>(num_layers) &&
+        layer_idx >= static_cast<size_t>(num_layers - num_shared);
+    return use_double_wide_mlp && is_kv_shared_layer ? 2 * hidden_dim
+                                                     : hidden_dim;
   }
 
   // Returns the maximum number of past tokens that layer `layer_idx` attends
@@ -175,6 +209,8 @@ struct Config {
     c.share_global = true;
     c.share_local = true;
     c.attention_pattern_size = 5;  // 4 local, 1 global for E2B
+    // The MLP of the 20 KV shared layers is 12288 wide.
+    c.use_double_wide_mlp = true;
     return c;
   }
 

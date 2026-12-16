@@ -33,6 +33,27 @@ from tensor.examples.gemma4.helpers.reference import transformer
 from tensor.examples.gemma4.helpers.reference import utils
 
 
+def _is_global_layer(
+    layer_idx: int, num_layers: int, attention_pattern_size: int
+) -> bool:
+  """Returns whether layer `layer_idx` is a global attention layer.
+
+  Every `attention_pattern_size`_th layer is global, as is the last layer
+  (HuggingFace forces it to `full_attention`). Every layer is global when
+  `attention_pattern_size <= 0`.
+
+  Args:
+    layer_idx: The index of the layer.
+    num_layers: The number of transformer layers in the model.
+    attention_pattern_size: The size of the attention pattern.
+  """
+  return (
+      attention_pattern_size <= 0
+      or layer_idx == num_layers - 1
+      or ((layer_idx + 1) % attention_pattern_size) == 0
+  )
+
+
 def _get_kv_cache_sharing_patterns(
     num_layers: int,
     frac_shared_layers: float,
@@ -49,7 +70,9 @@ def _get_kv_cache_sharing_patterns(
     share_local: Enables sharing for sliding window attention layers.
     share_global: Enables sharing for global attention layers.
     attention_pattern_size: The size of the attention pattern. Every
-      `attention_pattern_size`_th layer is global. The others are local.
+      `attention_pattern_size`_th layer is global, as is the last layer. The
+      others are local. Every layer is global when `attention_pattern_size <=
+      0`.
 
   Returns:
     A sequence holding the index of the transformer layer that the KV cache
@@ -66,10 +89,7 @@ def _get_kv_cache_sharing_patterns(
   num_unshared_layers = num_layers - num_shared_layers
 
   def _is_global(layer_idx: int) -> bool:
-    return (
-        attention_pattern_size > 0
-        and ((layer_idx + 1) % attention_pattern_size) == 0
-    )
+    return _is_global_layer(layer_idx, num_layers, attention_pattern_size)
 
   for i in range(num_unshared_layers, num_layers):
     is_global = _is_global(i)
@@ -228,9 +248,8 @@ def _gemma4_graph(
     shared_k = computed_keys[shared_idx] if is_shared else None
     shared_v = computed_values[shared_idx] if is_shared else None
 
-    is_global = (
-        attention_pattern_size > 0
-        and ((layer_idx + 1) % attention_pattern_size) == 0
+    is_global = _is_global_layer(
+        layer_idx, num_layers, attention_pattern_size
     )
 
     mask = global_attention_mask if is_global else sliding_attention_mask
@@ -437,6 +456,10 @@ def _generate_expected_values_for_default_gemma4_graph_test() -> None:
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       num_layers=2,
   )
   utils.cpp_print("Logits:", logits)
@@ -508,12 +531,17 @@ def _generate_expected_values_for_kv_cache_sharing_graph_test() -> None:
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       # num_layers = 3, frac_shared_layers = 1/3 -> layer 2 is shared.
       num_layers=3,
       frac_shared_layers=1.0 / 3.0,
+      # [local, global, global]: layer 2 shares layer 1's global KV.
       share_local=True,
-      share_global=False,
-      attention_pattern_size=6,
+      share_global=True,
+      attention_pattern_size=2,
   )
   utils.cpp_print("Logits (KV cache sharing):", logits)
   utils.cpp_print("Key Cache Layer 2 (Shared):", kc[2])
@@ -566,6 +594,10 @@ def _generate_expected_values_for_per_layer_inputs_graph_test() -> None:
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       per_layer_token_embeddings=per_layer_token_embeddings,
       per_layer_input_dim=2,
       num_layers=2,
@@ -596,6 +628,10 @@ def _generate_expected_values_for_no_softcap_graph_test() -> None:
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       num_layers=2,
       final_logit_softcap=0.0,
   )
@@ -682,6 +718,10 @@ def _generate_expected_values_for_disabled_post_norms_graph_test() -> None:
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       num_layers=2,
       use_post_attn_norm=False,
       use_post_ffw_norm=False,
@@ -712,6 +752,10 @@ def _generate_expected_values_for_attn_logits_soft_cap_graph_test() -> None:
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       num_layers=2,
       attn_logits_soft_cap=1.0,
   )
@@ -773,6 +817,10 @@ def _generate_expected_values_for_per_layer_inputs_with_projection_graph_test() 
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       per_layer_token_embeddings=layer_emb_data,
       per_layer_input_dim=4,
       num_layers=2,
@@ -804,6 +852,10 @@ def _generate_expected_values_for_last_token_logits_only_graph_test() -> None:
       sliding_attention_mask=sliding_mask,
       rope_local_cos=cos,
       rope_local_sin=sin,
+      # The last layer is global and uses the local inputs.
+      global_attention_mask=sliding_mask,
+      rope_global_cos=cos,
+      rope_global_sin=sin,
       num_layers=2,
       last_token_logits_only=True,
   )

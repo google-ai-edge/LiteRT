@@ -54,6 +54,17 @@ using ::testing::FloatNear;
 using ::testing::HasSubstr;
 using ::testing::Pointwise;
 
+// The last layer of every config is global (see `Config::GetLayerType`).
+// Makes the global layers use the local layers' attention mask, RoPE and head
+// size, so that they compute what a local layer would.
+template <class Tag>
+void UseLocalInputsInGlobalLayers(Config& config, Gemma4Inputs<Tag>& inputs) {
+  config.global_key_size = config.head_dim;
+  inputs.global_attention_mask = inputs.sliding_attention_mask;
+  inputs.rope_global_cos = inputs.rope_local_cos;
+  inputs.rope_global_sin = inputs.rope_local_sin;
+}
+
 absl::flat_hash_map<std::string, TensorHandle> CreateGemma4GraphTestWeights(
     int num_layers = 2) {
   absl::flat_hash_map<std::string, TensorHandle> weights;
@@ -222,6 +233,7 @@ TYPED_TEST(Gemma4GraphTest, ModelTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
   LazyTensorMapping weights = LazyTensorMapping(CreateGemma4GraphTestWeights(2))
                                   .Register<Gemma4WeightHooks>();
 
@@ -251,10 +263,10 @@ TYPED_TEST(Gemma4GraphTest, ModelTest) {
 
   // Expected values calculated using helpers/reference/gemma4_graph.py:
   const std::array<float, 20> expected_data = {
-      0.071322f, 0.443513f, 0.814477f, 1.183199f, 1.548685f,
-      1.909981f, 2.266176f, 2.616409f, 2.959886f, 3.295875f,
-      0.066592f, 0.460456f, 0.852894f, 1.242703f, 1.628713f,
-      2.009801f, 2.384902f, 2.753019f, 3.113236f, 3.464724f};
+      0.071180f, 0.444153f, 0.815891f, 1.185374f, 1.551602f,
+      1.913615f, 2.270495f, 2.621380f, 2.965468f, 3.302026f,
+      0.066561f, 0.460472f, 0.852956f, 1.242811f, 1.628866f,
+      2.009996f, 2.385138f, 2.753293f, 3.113547f, 3.465068f};
 
   EXPECT_THAT(runner.template ReadOutputAs<float>(model_outputs.logits),
               IsOkAndHolds(Pointwise(FloatNear(1e-4f), expected_data)));
@@ -289,6 +301,7 @@ TYPED_TEST(Gemma4GraphTest, LastTokenLogitsOnlyGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
   LazyTensorMapping weights = LazyTensorMapping(CreateGemma4GraphTestWeights(2))
                                   .Register<Gemma4WeightHooks>();
 
@@ -369,6 +382,7 @@ TYPED_TEST(Gemma4GraphTest, LastTokenLogitsOnlyIsNoOpForOneToken) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 1, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 1, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
   LazyTensorMapping weights = LazyTensorMapping(CreateGemma4GraphTestWeights(1))
                                   .Register<Gemma4WeightHooks>();
 
@@ -520,6 +534,7 @@ TYPED_TEST(Gemma4GraphTest, KVCacheGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
   inputs.key_caches = {Tensor(
       {.name = "key_cache", .type = Type::kFP32, .shape = {1, 1, 2, 4}})};
   inputs.value_caches = {Tensor(
@@ -599,8 +614,10 @@ TYPED_TEST(Gemma4GraphTest, SharedKVCacheGraphTest) {
   config.use_post_attn_norm = true;
   config.use_post_ffw_norm = true;
   config.final_logit_softcap = 10.0f;
+  // [local, global, global]: the last layer is always global.
+  config.attention_pattern_size = 2;
   config.frac_shared_layers = 1.0f / 3.0f;  // Layer 2 shares Layer 1's KV.
-  config.share_local = true;
+  config.share_global = true;
 
   Gemma4Inputs<Tag> inputs;
   inputs.embedded_input.Set(
@@ -612,6 +629,7 @@ TYPED_TEST(Gemma4GraphTest, SharedKVCacheGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
   LazyTensorMapping weights = LazyTensorMapping(CreateGemma4GraphTestWeights(3))
                                   .Register<Gemma4WeightHooks>();
 
@@ -665,6 +683,119 @@ TYPED_TEST(Gemma4GraphTest, SharedKVCacheGraphTest) {
                               0.232546f, -0.913679f, 1.293728f, 1.198907f})));
 }
 
+TYPED_TEST(Gemma4GraphTest, DoubleWideMlpGraphTest) {
+  using Tag = typename TypeParam::Tag;
+  using Runner = typename TypeParam::Runner;
+
+  // `SharedKVCacheGraphTest` with a 12 wide MLP in the KV shared layer 2.
+  Config config = Config::E4B();
+  config.num_layers = 3;
+  config.vocab_size = 10;
+  config.embed_dim = 4;
+  config.hidden_dim = 6;
+  config.head_dim = 4;
+  config.num_heads = 2;
+  config.num_kv_heads = 1;
+  config.per_layer_input_dim = 0;
+  config.final_logit_softcap = 10.0f;
+  config.attention_pattern_size = 2;
+  config.frac_shared_layers = 1.0f / 3.0f;
+  config.share_global = true;
+  config.use_double_wide_mlp = true;
+  ASSERT_EQ(config.LayerHiddenDim(1), 6);
+  ASSERT_EQ(config.LayerHiddenDim(2), 12);
+
+  Gemma4Inputs<Tag> inputs;
+  inputs.embedded_input.Set(
+      {.name = "embedded_input", .type = Type::kFP32, .shape = {1, 2, 4}});
+  inputs.sliding_attention_mask.Set({.name = "sliding_attention_mask",
+                                     .type = Type::kFP32,
+                                     .shape = {1, 1, 2, 2}});
+  inputs.rope_local_cos.Set(
+      {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  inputs.rope_local_sin.Set(
+      {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
+
+  // Widens the MLP of layer 2 with 6 extra gate and up rows and 6 zero down
+  // columns: the extra units don't change the output.
+  absl::flat_hash_map<std::string, TensorHandle> weight_map =
+      CreateGemma4GraphTestWeights(3);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Buffer & gate,
+      weight_map.at("model.layers.2.mlp.gate_proj.weight").GetBuffer());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Buffer & up,
+      weight_map.at("model.layers.2.mlp.up_proj.weight").GetBuffer());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Buffer & down,
+      weight_map.at("model.layers.2.mlp.down_proj.weight").GetBuffer());
+  const auto gate_values = gate.Lock().As<const float>();
+  std::vector<float> wide_gate(gate_values.begin(), gate_values.end());
+  wide_gate.resize(12 * 4, 0.5f);
+  const auto up_values = up.Lock().As<const float>();
+  std::vector<float> wide_up(up_values.begin(), up_values.end());
+  wide_up.resize(12 * 4, -0.25f);
+  const auto down_values = down.Lock().As<const float>();
+  std::vector<float> wide_down;
+  for (int row = 0; row < 4; ++row) {
+    wide_down.insert(wide_down.end(), down_values.begin() + row * 6,
+                     down_values.begin() + (row + 1) * 6);
+    wide_down.insert(wide_down.end(), 6, 0.0f);
+  }
+  weight_map.insert_or_assign(
+      "model.layers.2.mlp.gate_proj.weight",
+      TensorHandle(
+          {.type = Type::kFP32, .shape = {12, 4}, .buffer = wide_gate}));
+  weight_map.insert_or_assign(
+      "model.layers.2.mlp.up_proj.weight",
+      TensorHandle({.type = Type::kFP32, .shape = {12, 4}, .buffer = wide_up}));
+  absl::flat_hash_map<std::string, TensorHandle> narrow_down_weight_map =
+      weight_map;
+  weight_map.insert_or_assign(
+      "model.layers.2.mlp.down_proj.weight",
+      TensorHandle(
+          {.type = Type::kFP32, .shape = {4, 12}, .buffer = wide_down}));
+
+  // The down weight must widen too.
+  LazyTensorMapping narrow_down_weights =
+      LazyTensorMapping(std::move(narrow_down_weight_map))
+          .Register<Gemma4WeightHooks>();
+  EXPECT_THAT(BuildGemma4Graph(inputs, narrow_down_weights, config),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("MLP of model.layers.2 to have gate and up "
+                                 "weights of shape [hidden_dim=12")));
+
+  LazyTensorMapping weights =
+      LazyTensorMapping(std::move(weight_map)).Register<Gemma4WeightHooks>();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Gemma4Outputs<Tag> model_outputs,
+                                  BuildGemma4Graph(inputs, weights, config));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Runner runner,
+                                  Runner::Create({model_outputs.logits}));
+  const std::array<float, 8> input_data = {1.0f, 2.0f, 3.0f, 4.0f,
+                                           5.0f, 6.0f, 7.0f, 8.0f};
+  ASSERT_THAT(runner.SetInput(inputs.embedded_input, input_data), IsOk());
+  const std::array<float, 4> mask_data = {0.0f, -1e9f, 0.0f, 0.0f};
+  ASSERT_THAT(runner.SetInput(inputs.sliding_attention_mask, mask_data),
+              IsOk());
+  const std::array<float, 8> cos_data = {0.8660254f, 0.5f, 0.8660254f, 0.5f,
+                                         0.7071068f, 0.0f, 0.7071068f, 0.0f};
+  ASSERT_THAT(runner.SetInput(inputs.rope_local_cos, cos_data), IsOk());
+  const std::array<float, 8> sin_data = {
+      0.5f, 0.8660254f, 0.5f, 0.8660254f, 0.7071068f, 1.0f, 0.7071068f, 1.0f};
+  ASSERT_THAT(runner.SetInput(inputs.rope_local_sin, sin_data), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+
+  // The logits of `SharedKVCacheGraphTest`.
+  EXPECT_THAT(runner.template ReadOutputAs<float>(model_outputs.logits),
+              IsOkAndHolds(Pointwise(
+                  FloatNear(1e-4f),
+                  {0.069418f, 0.444620f, 0.818571f, 1.190232f, 1.558587f,
+                   1.922658f, 2.281512f, 2.634272f, 2.980126f, 3.318328f,
+                   0.066271f, 0.460083f, 0.852470f, 1.242231f, 1.628195f,
+                   2.009240f, 2.384300f, 2.752381f, 3.112565f, 3.464023f})));
+}
+
 TYPED_TEST(Gemma4GraphTest, GrowingKVCacheDecodeGraphTest) {
   using Tag = typename TypeParam::Tag;
   using Tensor = typename TypeParam::Tensor;
@@ -682,8 +813,10 @@ TYPED_TEST(Gemma4GraphTest, GrowingKVCacheDecodeGraphTest) {
   config.use_post_attn_norm = true;
   config.use_post_ffw_norm = true;
   config.final_logit_softcap = 10.0f;
+  // [local, global, global]: the last layer is always global.
+  config.attention_pattern_size = 2;
   config.frac_shared_layers = 1.0f / 3.0f;  // Layer 2 shares Layer 1's KV.
-  config.share_local = true;
+  config.share_global = true;
 
   auto make_values = [](size_t n, float scale, float offset) {
     std::vector<float> out(n);
@@ -785,6 +918,7 @@ TYPED_TEST(Gemma4GraphTest, GrowingKVCacheDecodeGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 3, 4}});
   prefill_inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 3, 4}});
+  UseLocalInputsInGlobalLayers(config, prefill_inputs);
   LazyTensorMapping prefill_weights =
       LazyTensorMapping(weight_map).Register<Gemma4WeightHooks>();
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
@@ -844,6 +978,7 @@ TYPED_TEST(Gemma4GraphTest, GrowingKVCacheDecodeGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 1, 4}});
   decode_inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 1, 4}});
+  UseLocalInputsInGlobalLayers(config, decode_inputs);
   for (int l = 0; l < config.num_layers; ++l) {
     decode_inputs.key_caches.push_back(Tensor({.name = absl::StrCat("kc_", l),
                                                .type = Type::kFP32,
@@ -966,6 +1101,7 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
   // [batch, seq_len, num_layers * per_layer_input_dim].
   inputs.per_layer_token_embeddings.Set({.name = "per_layer_token_embeddings",
                                          .type = Type::kFP32,
@@ -1265,6 +1401,7 @@ TYPED_TEST(Gemma4GraphTest, NoLogitSoftcappingGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
 
   LazyTensorMapping weights = LazyTensorMapping(CreateGemma4GraphTestWeights(2))
                                   .Register<Gemma4WeightHooks>();
@@ -1295,10 +1432,10 @@ TYPED_TEST(Gemma4GraphTest, NoLogitSoftcappingGraphTest) {
 
   // Expected values calculated using helpers/reference/gemma4_graph.py:
   const std::array<float, 20> expected_data = {
-      0.071323f, 0.443804f, 0.816286f, 1.188767f, 1.561248f,
-      1.933729f, 2.306210f, 2.678691f, 3.051172f, 3.423654f,
-      0.066593f, 0.460782f, 0.854971f, 1.249160f, 1.643349f,
-      2.037537f, 2.431726f, 2.825915f, 3.220104f, 3.614293f};
+      0.071181f, 0.444445f, 0.817709f, 1.190973f, 1.564237f,
+      1.937500f, 2.310764f, 2.684028f, 3.057292f, 3.430556f,
+      0.066562f, 0.460798f, 0.855033f, 1.249269f, 1.643505f,
+      2.037741f, 2.431977f, 2.826212f, 3.220448f, 3.614684f};
 
   EXPECT_THAT(runner.template ReadOutputAs<float>(model_outputs.logits),
               IsOkAndHolds(Pointwise(FloatNear(1e-4f), expected_data)));
@@ -1337,6 +1474,7 @@ TYPED_TEST(Gemma4GraphTest, PerLayerInputsWithProjectionGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
 
   std::vector<float> proj_w_data = {
       0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f,
@@ -1457,6 +1595,7 @@ TYPED_TEST(Gemma4GraphTest, EmptyKVCacheGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
   for (int l = 0; l < config.num_layers; ++l) {
     inputs.key_caches.push_back(Tensor({.name = absl::StrCat("key_cache_", l),
                                         .type = Type::kFP32,
@@ -1694,6 +1833,7 @@ TYPED_TEST(Gemma4GraphTest, DisabledPostNormsGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
 
   absl::flat_hash_map<std::string, TensorHandle> weight_map =
       CreateGemma4GraphTestWeights(2);
@@ -1770,6 +1910,7 @@ TYPED_TEST(Gemma4GraphTest, AttnLogitsSoftCapGraphTest) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, inputs);
 
   LazyTensorMapping weights = LazyTensorMapping(CreateGemma4GraphTestWeights(2))
                                   .Register<Gemma4WeightHooks>();
@@ -1876,6 +2017,7 @@ TEST(Gemma4GraphWeightCacheTest, WeightCacheTest) {
     inputs.sliding_attention_mask = sliding_attention_mask;
     inputs.rope_local_cos = rope_local_cos;
     inputs.rope_local_sin = rope_local_sin;
+    UseLocalInputsInGlobalLayers(config, inputs);
     LazyTensorMapping weight_mapping =
         LazyTensorMapping(weights).Register<Gemma4WeightHooks>();
 
@@ -1906,10 +2048,10 @@ TEST(Gemma4GraphWeightCacheTest, WeightCacheTest) {
     // Expected values calculated using helpers/reference/gemma4_graph.py, these
     // results are the same as for `ModelTest`.
     const std::array<float, 20> expected_data = {
-        0.071322f, 0.443513f, 0.814477f, 1.183199f, 1.548685f,
-        1.909981f, 2.266176f, 2.616409f, 2.959886f, 3.295875f,
-        0.066592f, 0.460456f, 0.852894f, 1.242703f, 1.628713f,
-        2.009801f, 2.384902f, 2.753019f, 3.113236f, 3.464724f};
+        0.071180f, 0.444153f, 0.815891f, 1.185374f, 1.551602f,
+        1.913615f, 2.270495f, 2.621380f, 2.965468f, 3.302026f,
+        0.066561f, 0.460472f, 0.852956f, 1.242811f, 1.628866f,
+        2.009996f, 2.385138f, 2.753293f, 3.113547f, 3.465068f};
 
     EXPECT_THAT(floats, Pointwise(FloatNear(1e-5f), expected_data));
     run1_logits.assign(floats.begin(), floats.end());
@@ -1928,6 +2070,7 @@ TEST(Gemma4GraphWeightCacheTest, WeightCacheTest) {
     inputs.sliding_attention_mask = sliding_attention_mask;
     inputs.rope_local_cos = rope_local_cos;
     inputs.rope_local_sin = rope_local_sin;
+    UseLocalInputsInGlobalLayers(config, inputs);
     LazyTensorMapping weight_mapping =
         LazyTensorMapping(weights).Register<Gemma4WeightHooks>();
 
@@ -2083,6 +2226,7 @@ TYPED_TEST(Gemma4GraphTest, InputAndWeightValidationErrors) {
       {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
   valid_inputs.rope_local_sin.Set(
       {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  UseLocalInputsInGlobalLayers(config, valid_inputs);
 
   // Non-positive `config.num_layers` fails cleanly.
   {
@@ -2225,6 +2369,35 @@ TYPED_TEST(Gemma4GraphTest, InputAndWeightValidationErrors) {
     EXPECT_THAT(BuildGemma4Graph(valid_inputs, weights, config),
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          HasSubstr("lm_head.weight to have shape")));
+  }
+
+  // Attention projections must be 2D [out_features, in_features].
+  {
+    absl::flat_hash_map<std::string, TensorHandle> weight_map =
+        CreateGemma4GraphTestWeights(2);
+    weight_map.insert_or_assign(
+        "model.layers.0.self_attn.q_proj.weight",
+        TensorHandle({.type = Type::kFP32, .shape = {32}, .buffer = 0.1f}));
+    LazyTensorMapping weights =
+        LazyTensorMapping(std::move(weight_map)).Register<Gemma4WeightHooks>();
+    EXPECT_THAT(BuildGemma4Graph(valid_inputs, weights, config),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("q_weight must have shape [8, 4]")));
+  }
+
+  // The MLP width must match `Config::LayerHiddenDim`: with
+  // `use_double_wide_mlp`, the KV shared layer 1 needs a 12 wide MLP.
+  {
+    Config double_wide_config = config;
+    double_wide_config.use_double_wide_mlp = true;
+    double_wide_config.frac_shared_layers = 0.5f;
+    LazyTensorMapping weights =
+        LazyTensorMapping(CreateGemma4GraphTestWeights(2))
+            .Register<Gemma4WeightHooks>();
+    EXPECT_THAT(BuildGemma4Graph(valid_inputs, weights, double_wide_config),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("MLP of model.layers.1 to have gate and up "
+                                   "weights of shape [hidden_dim=12")));
   }
 }
 
