@@ -29,11 +29,13 @@ import os
 import io
 from litert_quantizer import calibrator
 from litert_quantizer import qtyping
+from litert_quantizer import quantizer
 from litert_quantizer import recipe
 from litert_quantizer import recipe_manager
 from litert_quantizer.utils import histogram_range_utils
 from litert_quantizer.utils import histogram_utils
 from litert_quantizer.utils import test_utils
+from litert_quantizer.utils import tfl_flatbuffer_utils
 from litert_quantizer.utils import tfl_interpreter_utils
 from ai_edge_litert import _pywrap_tfl_calibration  # pylint: disable=g-direct-tensorflow-import
 
@@ -48,6 +50,19 @@ TEST_MIN_VAL, TEST_MAX_VAL = -1, 1
 
 _RNG = np.random.default_rng(66)
 _HAS_HISTOGRAM_SUPPORT = hasattr(_pywrap_tfl_calibration, "TensorHistogram")
+_DELEGATED_RMS_NORM_MODEL_PATH = str(
+    pathlib.Path(TEST_DATA_PREFIX_PATH)
+    / "tests/models/delegated_rms_norm_composite.tflite"
+)
+_DELEGATED_RMS_NORM_OMITTED_INPUT_MODEL_PATH = str(
+    pathlib.Path(TEST_DATA_PREFIX_PATH)
+    / "tests/models/delegated_rms_norm_composite_omitted_input.tflite"
+)
+
+
+def _delegated_rms_norm_calib_data() -> dict[str, Any]:
+  input_data = np.linspace(-2.0, 4.0, 32 * 32, dtype=np.float32).reshape(32, 32)
+  return {tfl_interpreter_utils.DEFAULT_SIGNATURE_KEY: [{"arg0": input_data}]}
 
 
 def _representative_dataset_gen(size=(1, 8), num_samples=10):
@@ -640,6 +655,10 @@ class CalibrationModesComparisonTest(parameterized.TestCase):
       dict(testcase_name="single_fc", model_name="single_fc.tflite"),
       dict(testcase_name="conv_mnist", model_name="conv_fc_mnist.tflite"),
       dict(testcase_name="two_signatures", model_name="two_signatures.tflite"),
+      dict(
+          testcase_name="delegated_rms_norm",
+          model_name="delegated_rms_norm_composite.tflite",
+      ),
   )
   def test_modes_results_match_with_calibrator_api(
       self, model_name: str
@@ -665,6 +684,10 @@ class CalibrationModesComparisonTest(parameterized.TestCase):
       dict(testcase_name="single_fc", model_name="single_fc.tflite"),
       dict(testcase_name="conv_mnist", model_name="conv_fc_mnist.tflite"),
       dict(testcase_name="two_signatures", model_name="two_signatures.tflite"),
+      dict(
+          testcase_name="delegated_rms_norm",
+          model_name="delegated_rms_norm_composite.tflite",
+      ),
   )
   def test_modes_results_match_with_calibration_interpreter_api(
       self, model_name: str
@@ -747,6 +770,11 @@ class CalibrationModesComparisonTest(parameterized.TestCase):
           testcase_name="two_signatures_percentile",
           model_name="two_signatures.tflite",
           range_method="histogram_percentile",
+      ),
+      dict(
+          testcase_name="delegated_rms_norm_mse",
+          model_name="delegated_rms_norm_composite.tflite",
+          range_method="histogram_mse",
       ),
   )
   @absltest.skipIf(
@@ -1058,6 +1086,202 @@ class CalibrationModesComparisonTest(parameterized.TestCase):
     cached_output = calib_nosig.get_cached_output()
     self.assertLen(cached_output, 1)
     self.assertEqual(list(cached_output[0]), ["StatefulPartitionedCall:0"])
+
+  @parameterized.product(
+      (
+          dict(activation_algorithm_params=None, expect_histogram=False),
+          dict(
+              activation_algorithm_params={"range_method": "histogram_mse"},
+              expect_histogram=True,
+          ),
+      ),
+      mode=[
+          _CalibrationMode.CALIBRATION_PRESERVE_ALL_TENSORS,
+          _CalibrationMode.CALIBRATION_PROFILER_BASED,
+      ],
+  )
+  def test_delegated_composite_propagates_boundary_qsvs(
+      self,
+      activation_algorithm_params: dict[str, Any] | None,
+      expect_histogram: bool,
+      mode: _CalibrationMode,
+  ):
+    if (
+        expect_histogram
+        and mode == _CalibrationMode.CALIBRATION_PROFILER_BASED
+        and not _HAS_HISTOGRAM_SUPPORT
+    ):
+      self.skipTest("Requires _pywrap_tfl_calibration.TensorHistogram")
+    calib_data = _delegated_rms_norm_calib_data()
+    # Confirm XNNPACK actually delegates `odml.rms_norm`, leaving subgraph 1
+    # unallocated so this test exercises the delegated-composite path.
+    raw_interpreter = tfl_interpreter_utils.create_tfl_interpreter(
+        _DELEGATED_RMS_NORM_MODEL_PATH,
+        use_xnnpack=True,
+        preserve_all_tensors=True,
+    )
+    tfl_interpreter_utils.invoke_interpreter_signature(
+        raw_interpreter,
+        calib_data[tfl_interpreter_utils.DEFAULT_SIGNATURE_KEY][0],
+    )
+    with self.assertRaisesRegex(ValueError, "Tensor data is null"):
+      tfl_interpreter_utils.get_tensor_name_to_content_map(
+          raw_interpreter, subgraph_index=1
+      )
+
+    # Default static recipe (without marking internal decomposition ops
+    # NO_QUANTIZE) must still calibrate boundary tensors cleanly.
+    rm = recipe_manager.RecipeManager()
+    rm.load_quantization_recipe(
+        recipe.static_wi8_ai8(
+            activation_algorithm_params=activation_algorithm_params
+        )
+    )
+    calib = calibrator.Calibrator(_DELEGATED_RMS_NORM_MODEL_PATH, mode=mode)
+    calib.calibrate(calib_data, rm)
+    qsvs = calib.get_model_qsvs()
+
+    # Parent activation input, constant weight input, and output must all be
+    # propagated to the decomposition subgraph's boundary tensors, while
+    # internal tensors get no QSVs because the decomposition never ran.
+    self.assertSequenceAlmostEqual(
+        qsvs["decomp_arg0"]["min"].flatten(), [-2.0], delta=1e-5
+    )
+    self.assertSequenceAlmostEqual(
+        qsvs["decomp_arg0"]["max"].flatten(), [4.0], delta=1e-5
+    )
+    self.assertSequenceAlmostEqual(
+        qsvs["decomp_arg1"]["min"].flatten(), [0.5], delta=1e-5
+    )
+    self.assertSequenceAlmostEqual(
+        qsvs["decomp_arg1"]["max"].flatten(), [2.0], delta=1e-5
+    )
+    np.testing.assert_allclose(
+        qsvs["tfl.add"]["min"].flatten(),
+        qsvs["output"]["min"].flatten(),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        qsvs["tfl.add"]["max"].flatten(),
+        qsvs["output"]["max"].flatten(),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    self.assertNotIn("decomp_intermediate", qsvs)
+    for tensor_name in ("decomp_arg0", "decomp_arg1", "tfl.add"):
+      self.assertEqual("histogram" in qsvs[tensor_name], expect_histogram)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="preserve_all_tensors",
+          mode=_CalibrationMode.CALIBRATION_PRESERVE_ALL_TENSORS,
+      ),
+      dict(
+          testcase_name="profiler_based",
+          mode=_CalibrationMode.CALIBRATION_PROFILER_BASED,
+      ),
+  )
+  def test_delegated_composite_quantizes_boundary_tensors(
+      self, mode: _CalibrationMode
+  ):
+    # Because a delegated composite skips its decomposition, only boundary I/O
+    # tensors are calibrated and inner decomposition ops remain NO_QUANTIZE
+    # (matching NPU composite recipes).
+    qt = quantizer.Quantizer(_DELEGATED_RMS_NORM_MODEL_PATH)
+    qt.load_quantization_recipe(recipe.static_wi8_ai8())
+    qt.update_quantization_recipe(
+        regex=".*",
+        operation_name=qtyping.TFLOperationName.ADD,
+        algorithm_key=quantizer.AlgorithmName.NO_QUANTIZE,
+    )
+    qsvs = qt.calibrate(_delegated_rms_norm_calib_data(), mode=mode)
+    quant_result = qt.quantize(qsvs)
+    assert quant_result.quantized_model is not None
+    q_model = tfl_flatbuffer_utils.read_model(quant_result.quantized_model)
+    decomposition_subgraph = q_model.subgraphs[1]
+    boundary_indices = list(decomposition_subgraph.inputs) + list(
+        decomposition_subgraph.outputs
+    )
+    self.assertLen(boundary_indices, 3)
+    for tensor_idx in boundary_indices:
+      tensor = decomposition_subgraph.tensors[tensor_idx]
+      self.assertEqual(tensor.type, qtyping.TensorType.INT8)
+      self.assertIsNotNone(tensor.quantization)
+      self.assertIsNotNone(tensor.quantization.scale)
+    decomp_arg0 = decomposition_subgraph.tensors[
+        decomposition_subgraph.inputs[0]
+    ]
+    self.assertEqual(decomp_arg0.name, b"decomp_arg0")
+    self.assertSequenceAlmostEqual(
+        decomp_arg0.quantization.scale, [0.023529412], delta=1e-6
+    )
+    self.assertSequenceEqual(decomp_arg0.quantization.zeroPoint, [-43])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="preserve_all_tensors",
+          mode=_CalibrationMode.CALIBRATION_PRESERVE_ALL_TENSORS,
+      ),
+      dict(
+          testcase_name="profiler_based",
+          mode=_CalibrationMode.CALIBRATION_PROFILER_BASED,
+      ),
+  )
+  def test_delegated_composite_omitted_optional_input_skipped_without_stale_reuse(
+      self, mode: _CalibrationMode
+  ):
+    calib = calibrator.Calibrator(
+        _DELEGATED_RMS_NORM_OMITTED_INPUT_MODEL_PATH, mode=mode
+    )
+    # Seed a stale entry in `_tensor_content_map` to verify the visit-scoped
+    # `io_contents` dict is used instead of the shared map.
+    calib._tensor_content_map["decomp_arg1"] = np.array(
+        [99.0], dtype=np.float32
+    )
+    calib.calibrate(_delegated_rms_norm_calib_data(), self._recipe_manager)
+
+    qsvs = calib.get_model_qsvs()
+    self.assertNotIn("decomp_arg1", qsvs)
+    self.assertSequenceAlmostEqual(
+        qsvs["decomp_arg0"]["min"].flatten(), [-2.0], delta=1e-5
+    )
+    self.assertSequenceAlmostEqual(
+        qsvs["decomp_arg0"]["max"].flatten(), [4.0], delta=1e-5
+    )
+    self.assertIn("tfl.add", qsvs)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty",
+          data=np.array([], dtype=np.float32),
+          collect_histogram=True,
+          expected_none=True,
+      ),
+      dict(
+          testcase_name="bool_non_numeric",
+          data=np.array([True, False], dtype=np.bool_),
+          collect_histogram=True,
+          expected_none=True,
+      ),
+      dict(
+          testcase_name="int32_skips_histogram",
+          data=np.array([-3, 7], dtype=np.int32),
+          collect_histogram=True,
+          expected_none=False,
+      ),
+  )
+  def test_qsv_from_constant_handles_edge_dtypes(
+      self, data: np.ndarray, collect_histogram: bool, expected_none: bool
+  ):
+    qsv = calibrator._qsv_from_constant(data, collect_histogram)
+    if expected_none:
+      self.assertIsNone(qsv)
+    else:
+      assert qsv is not None
+      self.assertSequenceAlmostEqual(qsv["min"].flatten(), [-3])
+      self.assertSequenceAlmostEqual(qsv["max"].flatten(), [7])
+      self.assertNotIn("histogram", qsv)
 
 
 class CalibrationInterpreterInferenceModeTest(absltest.TestCase):
