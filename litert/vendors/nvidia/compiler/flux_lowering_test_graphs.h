@@ -28,6 +28,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -2958,6 +2960,754 @@ class OneHotTableLookupGraph {
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   std::vector<LiteRtOpT*> ops_;
+};
+
+// The forms an export gives the weights of the products of a transformer
+// block.
+enum class BlockWeightKind {
+  // FLOAT16 constants, each behind a DEQUANTIZE right in front of its
+  // FULLY_CONNECTED.
+  kFloat16,
+  // Direct FLOAT8_E4M3FN constants with a scale per row.
+  kFp8PerRow,
+  // Direct FLOAT8_E4M3FN constants with one scale, and a static per-tensor
+  // QUANTIZE -> DEQUANTIZE in front of each product input: the q, k, v and
+  // MLP-in products of a block read one pair.
+  kFp8StaticQdq,
+};
+
+inline const char* BlockWeightKindName(BlockWeightKind kind) {
+  switch (kind) {
+    case BlockWeightKind::kFloat16:
+      return "fp16";
+    case BlockWeightKind::kFp8PerRow:
+      return "fp8_per_row";
+    case BlockWeightKind::kFp8StaticQdq:
+      return "fp8_static_qdq";
+  }
+  return "?";
+}
+
+// The sizes of a SingleStreamBlockGraph. The width of a token is
+// heads * head_depth, the MLP is three times as wide.
+struct SingleStreamBlockShape {
+  int32_t text_tokens = 0;
+  int32_t image_tokens = 0;
+  int32_t heads = 0;
+  int32_t head_depth = 0;
+  // Blocks in the graph, each over the result of the one before.
+  int32_t blocks = 1;
+
+  int32_t tokens() const { return text_tokens + image_tokens; }
+  int32_t width() const { return heads * head_depth; }
+};
+
+// The constant weights of the blocks of a SingleStreamBlockGraph:
+// deterministic pseudo-random values, the norm of each row of a product near
+// 1. They do not depend on the number of tokens, so graphs of several sizes
+// can read one object, which has to outlive them.
+class SingleStreamBlockWeights {
+ public:
+  // The products of a block, in the order of their ops.
+  enum ProductIndex {
+    kQuery = 0,
+    kKey,
+    kValue,
+    kAttentionOut,
+    kMlpIn,
+    kMlpOut,
+    kProductsPerBlock,
+  };
+
+  struct Product {
+    int32_t rows = 0;
+    int32_t columns = 0;
+    // FLOAT16 or FLOAT8_E4M3FN values, row by row.
+    std::vector<uint8_t> bytes;
+    // FP8 kinds: one scale per row, or one scale.
+    std::vector<float> scales;
+  };
+
+  SingleStreamBlockWeights(BlockWeightKind kind, int32_t heads,
+                           int32_t head_depth, int32_t blocks)
+      : kind_(kind), heads_(heads), head_depth_(head_depth), blocks_(blocks) {
+    const int32_t width = heads * head_depth;
+    const int32_t shapes[kProductsPerBlock][2] = {
+        {width, width}, {width, width},     {width, width},
+        {width, width}, {6 * width, width}, {width, 3 * width},
+    };
+    products_.resize(static_cast<size_t>(blocks) * kProductsPerBlock);
+    norm_weights_.resize(static_cast<size_t>(blocks) * 2);
+    uint32_t state = 0x9E3779B9u;
+    for (int32_t b = 0; b < blocks; ++b) {
+      for (int p = 0; p < kProductsPerBlock; ++p) {
+        Fill(shapes[p][0], shapes[p][1], &state,
+             &products_[static_cast<size_t>(b) * kProductsPerBlock + p]);
+      }
+      for (int n = 0; n < 2; ++n) {
+        std::vector<float>& weight =
+            norm_weights_[static_cast<size_t>(b) * 2 + n];
+        weight.resize(head_depth);
+        for (float& value : weight) {
+          value = 0.75f + 0.5f * NextUniform(&state);
+        }
+      }
+    }
+  }
+
+  BlockWeightKind kind() const { return kind_; }
+  int32_t heads() const { return heads_; }
+  int32_t head_depth() const { return head_depth_; }
+  int32_t blocks() const { return blocks_; }
+
+  const Product& product(int32_t block, int index) const {
+    return products_[static_cast<size_t>(block) * kProductsPerBlock + index];
+  }
+
+  // The weight [head_depth] of the RMS norm of q (`which` 0) or k (1).
+  const std::vector<float>& norm_weight(int32_t block, int which) const {
+    return norm_weights_[static_cast<size_t>(block) * 2 + which];
+  }
+
+  // The bytes of the weights of all the products.
+  size_t ProductBytes() const {
+    size_t bytes = 0;
+    for (const Product& product : products_) {
+      bytes += product.bytes.size();
+    }
+    return bytes;
+  }
+
+  // A value in [0, 1) of the sequence of `state`.
+  static float NextUniform(uint32_t* state) {
+    *state = *state * 1664525u + 1013904223u;
+    return static_cast<float>(*state >> 8) * (1.0f / 16777216.0f);
+  }
+
+ private:
+  // Fills `product` [rows, columns] with values of magnitude in
+  // [0.1 * a, a] and either sign, a such that a row has a norm near 1.
+  void Fill(int32_t rows, int32_t columns, uint32_t* state,
+            Product* product) const {
+    product->rows = rows;
+    product->columns = columns;
+    // The mean square of 0.1 + 0.9 * u, u uniform in [0, 1), is 0.37.
+    const float bound = 1.0f / std::sqrt(0.37f * static_cast<float>(columns));
+    const size_t count = static_cast<size_t>(rows) * columns;
+    const bool fp8 = kind_ != BlockWeightKind::kFloat16;
+    product->bytes.resize(fp8 ? count : 2 * count);
+    if (kind_ == BlockWeightKind::kFp8PerRow) {
+      product->scales.resize(rows);
+    } else if (kind_ == BlockWeightKind::kFp8StaticQdq) {
+      product->scales = {bound / 448.0f};
+    }
+    std::vector<float> row(columns);
+    for (int32_t r = 0; r < rows; ++r) {
+      float row_max = 0.0f;
+      for (float& value : row) {
+        const float magnitude = bound * (0.1f + 0.9f * NextUniform(state));
+        value = NextUniform(state) < 0.5f ? -magnitude : magnitude;
+        row_max = std::max(row_max, magnitude);
+      }
+      const size_t base = static_cast<size_t>(r) * columns;
+      if (!fp8) {
+        for (int32_t k = 0; k < columns; ++k) {
+          const uint16_t bits = Fp16Bits(row[k]);
+          std::memcpy(product->bytes.data() + 2 * (base + k), &bits,
+                      sizeof(bits));
+        }
+        continue;
+      }
+      float scale = product->scales[0];
+      if (kind_ == BlockWeightKind::kFp8PerRow) {
+        // The largest value of the row is the largest FP8 value, as a
+        // per-row export scales it.
+        scale = row_max / 448.0f;
+        product->scales[r] = scale;
+      }
+      for (int32_t k = 0; k < columns; ++k) {
+        product->bytes[base + k] = FloatToFp8E4M3FnBits(row[k] / scale);
+      }
+    }
+  }
+
+  BlockWeightKind kind_;
+  int32_t heads_;
+  int32_t head_depth_;
+  int32_t blocks_;
+  std::vector<Product> products_;
+  std::vector<std::vector<float>> norm_weights_;
+};
+
+// One block of a single-stream diffusion transformer, rebuilt op for op in
+// the order and with the shapes of a FLUX export (108 ops; a further block in
+// the same graph reuses the six modulation slices and the two `1 + scale`
+// sums of the first, 100 ops):
+//   - modulation: SLICE x6 of the two [1, 1, 3 * width] inputs into shift,
+//     scale and gate of the image and of the text tokens; ADD 1 to a scale;
+//   - a layer norm of each stream in scale-and-shift form (MEAN keep_dims=0
+//     over the width, SUB, MUL, MEAN, ADD epsilon, RSQRT, then
+//     x * r + (0 - r * mean)), MUL (1 + scale), ADD shift;
+//   - CONCATENATION of the text and the image tokens;
+//   - four FULLY_CONNECTED ops on that one tensor: q, k, v [width, width] and
+//     MLP-in [6 * width, width];
+//   - an RMS norm of q and of k over the head depth (MUL x * x, MEAN
+//     keep_dims=0, ADD epsilon, RESHAPE, RSQRT, MUL, MUL by a constant
+//     [1, 1, 1, head_depth]);
+//   - the rotation of q and of k: RESHAPE to pairs, two SLICEs, MUL -1,
+//     CONCATENATION, RESHAPE, MUL by the sine table, MUL by the cosine table,
+//     ADD;
+//   - MUL by head_depth^(-1/4), TRANSPOSE {0, 2, 1, 3} of q and v and
+//     {0, 2, 3, 1} of k, RESHAPEs, BATCH_MATMUL, ADD of the mask, SOFTMAX,
+//     BATCH_MATMUL, TRANSPOSE back, the attention-out FULLY_CONNECTED;
+//   - the gated MLP: two SLICEs of the MLP-in result, LOGISTIC, two MULs, the
+//     MLP-out FULLY_CONNECTED [width, 3 * width];
+//   - ADD of the two results, a SLICE per stream, MUL by its gate, ADD to the
+//     stream.
+// No product has a bias. Inputs, in order: image tokens [1, I, width], text
+// tokens [1, T, width], image modulation and text modulation [1, 1, 3 * width],
+// cosine and sine tables [1, T + I, 1, head_depth], mask [1, 1, 1, T + I], all
+// FLOAT32. Outputs: image tokens, text tokens.
+class SingleStreamBlockGraph {
+ public:
+  using Dims = std::vector<int32_t>;
+
+  // `weights` has to outlive the graph and to have at least `shape.blocks`
+  // blocks of the heads and head depth of `shape`.
+  SingleStreamBlockGraph(const SingleStreamBlockShape& shape,
+                         const SingleStreamBlockWeights& weights)
+      : shape_(shape), weights_(weights) {
+    graph_ = &model_.EmplaceSubgraph();
+    const int32_t width = shape.width();
+    const int32_t tokens = shape.tokens();
+    LiteRtTensorT* image =
+        &Input({1, shape.image_tokens, width}, "image_tokens");
+    LiteRtTensorT* text = &Input({1, shape.text_tokens, width}, "text_tokens");
+    auto& image_modulation = Input({1, 1, 3 * width}, "image_modulation");
+    auto& text_modulation = Input({1, 1, 3 * width}, "text_modulation");
+    cosines_ = &Input({1, tokens, 1, shape.head_depth}, "cosines");
+    sines_ = &Input({1, tokens, 1, shape.head_depth}, "sines");
+    mask_ = &Input({1, 1, 1, tokens}, "mask");
+
+    const Dims part = {1, 1, width};
+    auto& image_shift = Slice(image_modulation, {0, 0, 0}, part);
+    auto& image_scale = Slice(image_modulation, {0, 0, width}, part);
+    image_gate_ = &Slice(image_modulation, {0, 0, 2 * width}, part);
+    auto& text_shift = Slice(text_modulation, {0, 0, 0}, part);
+    auto& text_scale = Slice(text_modulation, {0, 0, width}, part);
+    text_gate_ = &Slice(text_modulation, {0, 0, 2 * width}, part);
+    image_shift_ = &image_shift;
+    text_shift_ = &text_shift;
+
+    for (int32_t block = 0; block < shape.blocks; ++block) {
+      if (block == 0) {
+        image_scale_plus_one_ = &Binary<tflite::AddOptionsT>(
+            kLiteRtOpCodeTflAdd, image_scale, Scalar(1.0f), part);
+      }
+      auto& image_normed = NormAndModulate(
+          *image, shape.image_tokens, *image_scale_plus_one_, *image_shift_);
+      if (block == 0) {
+        text_scale_plus_one_ = &Binary<tflite::AddOptionsT>(
+            kLiteRtOpCodeTflAdd, text_scale, Scalar(1.0f), part);
+      }
+      auto& text_normed = NormAndModulate(*text, shape.text_tokens,
+                                          *text_scale_plus_one_, *text_shift_);
+      AddBlockBody(block, text_normed, image_normed, &text, &image);
+    }
+    image->SetName("image_tokens_out");
+    text->SetName("text_tokens_out");
+    graph_->Outputs().push_back(image);
+    graph_->Outputs().push_back(text);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  // The op codes of the graph, in order.
+  std::vector<LiteRtOpCode> OpCodes() const {
+    std::vector<LiteRtOpCode> codes;
+    codes.reserve(ops_.size());
+    for (const LiteRtOpT* op : ops_) {
+      codes.push_back(op->OpCode());
+    }
+    return codes;
+  }
+
+  // Values for the inputs of the graph, in their order: unit normal tokens,
+  // small modulation values, the cosines and sines of real angles (one angle
+  // for the two halves of a pair), and a mask of zeros.
+  std::vector<std::vector<float>> Inputs() const {
+    const int32_t width = shape_.width();
+    const int32_t tokens = shape_.tokens();
+    const int32_t depth = shape_.head_depth;
+    uint32_t state = 0x2545F491u;
+    std::vector<std::vector<float>> inputs(7);
+    inputs[0] =
+        Normal(static_cast<size_t>(shape_.image_tokens) * width, 1.0f, &state);
+    inputs[1] =
+        Normal(static_cast<size_t>(shape_.text_tokens) * width, 1.0f, &state);
+    inputs[2] = Normal(static_cast<size_t>(3) * width, 0.1f, &state);
+    inputs[3] = Normal(static_cast<size_t>(3) * width, 0.1f, &state);
+    inputs[4].resize(static_cast<size_t>(tokens) * depth);
+    inputs[5].resize(static_cast<size_t>(tokens) * depth);
+    for (int32_t t = 0; t < tokens; ++t) {
+      for (int32_t d = 0; d < depth; ++d) {
+        const double frequency =
+            std::pow(10000.0, -static_cast<double>(2 * (d / 2)) / depth);
+        const double angle = static_cast<double>(t) * frequency;
+        const size_t at = static_cast<size_t>(t) * depth + d;
+        inputs[4][at] = static_cast<float>(std::cos(angle));
+        inputs[5][at] = static_cast<float>(std::sin(angle));
+      }
+    }
+    inputs[6].assign(tokens, 0.0f);
+    return inputs;
+  }
+
+  // The elements of the outputs of the graph, in their order.
+  std::vector<size_t> OutputElements() const {
+    const size_t width = static_cast<size_t>(shape_.width());
+    return {static_cast<size_t>(shape_.image_tokens) * width,
+            static_cast<size_t>(shape_.text_tokens) * width};
+  }
+
+ private:
+  // `count` values of a normal distribution of deviation `deviation`.
+  static std::vector<float> Normal(size_t count, float deviation,
+                                   uint32_t* state) {
+    std::vector<float> values(count);
+    for (float& value : values) {
+      // Box-Muller, over u1 in (0, 1].
+      const double u1 = 1.0 - static_cast<double>(
+                                  SingleStreamBlockWeights::NextUniform(state));
+      const double u2 =
+          static_cast<double>(SingleStreamBlockWeights::NextUniform(state));
+      value = deviation * static_cast<float>(std::sqrt(-2.0 * std::log(u1)) *
+                                             std::cos(6.283185307179586 * u2));
+    }
+    return values;
+  }
+
+  LiteRtTensorT& Float(const Dims& dims) {
+    auto& tensor = graph_->EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    tensor.SetName("t" + std::to_string(next_tensor_++));
+    return tensor;
+  }
+
+  LiteRtTensorT& Input(const Dims& dims, const char* name) {
+    auto& tensor = Float(dims);
+    tensor.SetName(name);
+    graph_->Inputs().push_back(&tensor);
+    return tensor;
+  }
+
+  // The INT32 constant [n] of `values`: one tensor for all its uses.
+  LiteRtTensorT& Ints(const Dims& values) {
+    if (const auto found = int_constants_.find(values);
+        found != int_constants_.end()) {
+      return *found->second;
+    }
+    int_values_.push_back(values);
+    const Dims& kept = int_values_.back();
+    auto& tensor = graph_->EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32,
+                                        {static_cast<int32_t>(kept.size())}));
+    tensor.SetName("t" + std::to_string(next_tensor_++));
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(kept.data()),
+                              kept.size() * sizeof(int32_t)));
+    int_constants_.emplace(values, &tensor);
+    return tensor;
+  }
+
+  // A FLOAT32 constant of `dims` over `values`, which the graph does not own.
+  LiteRtTensorT& FloatConstant(const float* values, size_t count,
+                               const Dims& dims) {
+    auto& tensor = Float(dims);
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(values),
+                                   count * sizeof(float)));
+    return tensor;
+  }
+
+  // The FLOAT32 constant of no dimension of `value`: one tensor for all its
+  // uses.
+  LiteRtTensorT& Scalar(float value) {
+    if (const auto found = scalar_constants_.find(value);
+        found != scalar_constants_.end()) {
+      return *found->second;
+    }
+    scalar_values_.push_back(value);
+    auto& tensor = FloatConstant(&scalar_values_.back(), 1, {});
+    scalar_constants_.emplace(value, &tensor);
+    return tensor;
+  }
+
+  LiteRtOpT& NewOp(LiteRtOpCode code) {
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(code);
+    ops_.push_back(&op);
+    return op;
+  }
+
+  template <typename Options>
+  LiteRtTensorT& Binary(LiteRtOpCode code, LiteRtTensorT& lhs,
+                        LiteRtTensorT& rhs, const Dims& dims) {
+    auto& output = Float(dims);
+    auto& op = NewOp(code);
+    tflite::BuiltinOptionsUnion options;
+    options.Set(Options{});
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&lhs, op);
+    litert::internal::AttachInput(&rhs, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  LiteRtTensorT& Add(LiteRtTensorT& lhs, LiteRtTensorT& rhs, const Dims& dims) {
+    return Binary<tflite::AddOptionsT>(kLiteRtOpCodeTflAdd, lhs, rhs, dims);
+  }
+  LiteRtTensorT& Sub(LiteRtTensorT& lhs, LiteRtTensorT& rhs, const Dims& dims) {
+    return Binary<tflite::SubOptionsT>(kLiteRtOpCodeTflSub, lhs, rhs, dims);
+  }
+  LiteRtTensorT& Mul(LiteRtTensorT& lhs, LiteRtTensorT& rhs, const Dims& dims) {
+    return Binary<tflite::MulOptionsT>(kLiteRtOpCodeTflMul, lhs, rhs, dims);
+  }
+
+  LiteRtTensorT& Unary(LiteRtOpCode code, LiteRtTensorT& input,
+                       const Dims& dims) {
+    auto& output = Float(dims);
+    auto& op = NewOp(code);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  // MEAN of `input` over `axes`, keep_dims = false.
+  LiteRtTensorT& Mean(LiteRtTensorT& input, const Dims& axes,
+                      const Dims& dims) {
+    auto& output = Float(dims);
+    auto& axes_constant = Ints(axes);
+    auto& op = NewOp(kLiteRtOpCodeTflMean);
+    tflite::ReducerOptionsT reducer_options;
+    reducer_options.keep_dims = false;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(reducer_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&axes_constant, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  // RESHAPE of `input` to `dims`.
+  LiteRtTensorT& Reshape(LiteRtTensorT& input, const Dims& dims) {
+    auto& output = Float(dims);
+    auto& shape = Ints(dims);
+    auto& op = NewOp(kLiteRtOpCodeTflReshape);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&shape, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  LiteRtTensorT& Transpose(LiteRtTensorT& input, const Dims& permutation,
+                           const Dims& dims) {
+    auto& output = Float(dims);
+    auto& permutation_constant = Ints(permutation);
+    auto& op = NewOp(kLiteRtOpCodeTflTranspose);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&permutation_constant, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  // SLICE of `size` elements of `input` from `begin`.
+  LiteRtTensorT& Slice(LiteRtTensorT& input, const Dims& begin,
+                       const Dims& size) {
+    auto& output = Float(size);
+    auto& begin_constant = Ints(begin);
+    auto& size_constant = Ints(size);
+    auto& op = NewOp(kLiteRtOpCodeTflSlice);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&begin_constant, op);
+    litert::internal::AttachInput(&size_constant, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  LiteRtTensorT& Concatenation(LiteRtTensorT& first, LiteRtTensorT& second,
+                               int32_t axis, const Dims& dims) {
+    auto& output = Float(dims);
+    auto& op = NewOp(kLiteRtOpCodeTflConcatenation);
+    tflite::ConcatenationOptionsT concat_options;
+    concat_options.axis = axis;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(concat_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&first, op);
+    litert::internal::AttachInput(&second, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  LiteRtTensorT& BatchMatmul(LiteRtTensorT& lhs, LiteRtTensorT& rhs,
+                             const Dims& dims) {
+    auto& output = Float(dims);
+    auto& op = NewOp(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT product_options;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(product_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&lhs, op);
+    litert::internal::AttachInput(&rhs, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  LiteRtTensorT& Softmax(LiteRtTensorT& input, const Dims& dims) {
+    auto& output = Float(dims);
+    auto& op = NewOp(kLiteRtOpCodeTflSoftmax);
+    tflite::SoftmaxOptionsT softmax_options;
+    softmax_options.beta = 1.0f;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(softmax_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  // QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN, one scale) -> DEQUANTIZE(-> FLOAT32)
+  // of `input`, whose values the scale takes up to `range`.
+  LiteRtTensorT& QuantizeDequantize(LiteRtTensorT& input, const Dims& dims,
+                                    float range) {
+    auto& quantized = graph_->EmplaceTensor();
+    quantized.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN, dims));
+    quantized.SetName("t" + std::to_string(next_tensor_++));
+    quantized.SetQarams(
+        MakePerTensorQuantization(range / 448.0f, /*zero_point=*/0));
+    auto& quantize = NewOp(kLiteRtOpCodeTflQuantize);
+    litert::internal::AttachInput(&input, quantize);
+    litert::internal::AttachOutput(&quantized, quantize);
+    auto& output = Float(dims);
+    auto& dequantize = NewOp(kLiteRtOpCodeTflDequantize);
+    litert::internal::AttachInput(&quantized, dequantize);
+    litert::internal::AttachOutput(&output, dequantize);
+    return output;
+  }
+
+  // FULLY_CONNECTED of `input` [1, tokens, columns] with the weights of
+  // product `index` of `block`, keep_num_dims, no bias.
+  LiteRtTensorT& Product(LiteRtTensorT& input, int32_t block, int index) {
+    const SingleStreamBlockWeights::Product& product =
+        weights_.product(block, index);
+    const Dims weight_dims = {product.rows, product.columns};
+    const bool fp8 = weights_.kind() != BlockWeightKind::kFloat16;
+    auto& constant = graph_->EmplaceTensor();
+    constant.SetType(MakeRankedTensorType(
+        fp8 ? kLiteRtElementTypeFloat8E4M3FN : kLiteRtElementTypeFloat16,
+        weight_dims));
+    constant.SetName("t" + std::to_string(next_tensor_++));
+    SetWeightsFromUnownedBuffer(
+        constant.Weights(),
+        litert::BufferRef<uint8_t>(product.bytes.data(), product.bytes.size()));
+    LiteRtTensorT* weights = &constant;
+    if (weights_.kind() == BlockWeightKind::kFp8PerRow) {
+      std::vector<int64_t> zero_points(product.rows, 0);
+      constant.SetQarams(MakePerChannelQuantization(
+          product.scales, zero_points, /*quantized_dimension=*/0, constant));
+    } else if (weights_.kind() == BlockWeightKind::kFp8StaticQdq) {
+      constant.SetQarams(MakePerTensorQuantization(product.scales[0], 0));
+    } else {
+      weights = &Float(weight_dims);
+      auto& dequantize = NewOp(kLiteRtOpCodeTflDequantize);
+      litert::internal::AttachInput(&constant, dequantize);
+      litert::internal::AttachOutput(weights, dequantize);
+    }
+    auto& output = Float({1, shape_.tokens(), product.rows});
+    auto& op = NewOp(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(weights, op);
+    litert::internal::AttachOutput(&output, op);
+    return output;
+  }
+
+  // The layer norm of `x` [1, n, width] over its width in scale-and-shift
+  // form, then `one_plus_scale * norm + shift`.
+  LiteRtTensorT& NormAndModulate(LiteRtTensorT& x, int32_t n,
+                                 LiteRtTensorT& one_plus_scale,
+                                 LiteRtTensorT& shift) {
+    const Dims full = {1, n, shape_.width()};
+    const Dims column = {1, n, 1};
+    auto& mean = Mean(x, {0, 2}, {n});
+    auto& mean_column = Reshape(mean, column);
+    auto& centered = Sub(x, mean_column, full);
+    auto& squares = Mul(centered, centered, full);
+    auto& variance = Mean(squares, {0, 2}, {n});
+    auto& sum = Add(variance, Scalar(1e-6f), {n});
+    auto& r = Unary(kLiteRtOpCodeTflRsqrt, sum, {n});
+    auto& r_mean = Mul(r, mean, {n});
+    auto& offset = Sub(Scalar(0.0f), r_mean, {n});
+    auto& r_column = Reshape(r, column);
+    auto& scaled = Mul(x, r_column, full);
+    auto& offset_column = Reshape(offset, column);
+    auto& normed = Add(scaled, offset_column, full);
+    auto& modulated = Mul(one_plus_scale, normed, full);
+    return Add(modulated, shift, full);
+  }
+
+  // The RMS norm of `x` [1, tokens, heads, head_depth] over the head depth,
+  // times the constant `weight` [1, 1, 1, head_depth].
+  LiteRtTensorT& RmsNorm(LiteRtTensorT& x, const std::vector<float>& weight) {
+    const int32_t tokens = shape_.tokens();
+    const Dims full = {1, tokens, shape_.heads, shape_.head_depth};
+    auto& squares = Mul(x, x, full);
+    auto& mean = Mean(squares, {3}, {1, tokens, shape_.heads});
+    auto& sum = Add(mean, Scalar(1e-6f), {1, tokens, shape_.heads});
+    auto& sum_column = Reshape(sum, {1, tokens, shape_.heads, 1});
+    auto& r =
+        Unary(kLiteRtOpCodeTflRsqrt, sum_column, {1, tokens, shape_.heads, 1});
+    auto& normed = Mul(x, r, full);
+    auto& weight_constant = FloatConstant(weight.data(), weight.size(),
+                                          {1, 1, 1, shape_.head_depth});
+    return Mul(normed, weight_constant, full);
+  }
+
+  // The rotation of the pairs of `x` [1, tokens, heads, head_depth] by the
+  // angles of the tables: x * cosines + (-x_odd, x_even) * sines.
+  LiteRtTensorT& Rotate(LiteRtTensorT& x) {
+    const int32_t tokens = shape_.tokens();
+    const int32_t rows = tokens * shape_.heads;
+    const int32_t pairs = shape_.head_depth / 2;
+    const Dims full = {1, tokens, shape_.heads, shape_.head_depth};
+    const Dims half = {rows, pairs, 1};
+    auto& by_cosine = Mul(x, *cosines_, full);
+    auto& paired = Reshape(x, {rows, pairs, 2});
+    auto& odd = Slice(paired, {0, 0, 1}, half);
+    auto& negated = Mul(odd, Scalar(-1.0f), half);
+    auto& even = Slice(paired, {0, 0, 0}, half);
+    auto& turned = Concatenation(negated, even, /*axis=*/2, {rows, pairs, 2});
+    auto& turned_full = Reshape(turned, full);
+    auto& by_sine = Mul(turned_full, *sines_, full);
+    return Add(by_cosine, by_sine, full);
+  }
+
+  // The ops of a block behind the two norms: `*text` and `*image` are the
+  // streams the block reads, and its results on return.
+  void AddBlockBody(int32_t block, LiteRtTensorT& text_normed,
+                    LiteRtTensorT& image_normed, LiteRtTensorT** text,
+                    LiteRtTensorT** image) {
+    using Weights = SingleStreamBlockWeights;
+    const bool qdq = weights_.kind() == BlockWeightKind::kFp8StaticQdq;
+    const int32_t tokens = shape_.tokens();
+    const int32_t heads = shape_.heads;
+    const int32_t depth = shape_.head_depth;
+    const int32_t width = shape_.width();
+    const Dims stream = {1, tokens, width};
+    const Dims by_head = {1, tokens, heads, depth};
+
+    LiteRtTensorT* x =
+        &Concatenation(text_normed, image_normed, /*axis=*/1, stream);
+    if (qdq) {
+      x = &QuantizeDequantize(*x, stream, /*range=*/8.0f);
+    }
+    auto& q = Reshape(Product(*x, block, Weights::kQuery), by_head);
+    auto& k = Reshape(Product(*x, block, Weights::kKey), by_head);
+    auto& v = Reshape(Product(*x, block, Weights::kValue), by_head);
+    auto& q_normed = RmsNorm(q, weights_.norm_weight(block, 0));
+    auto& k_normed = RmsNorm(k, weights_.norm_weight(block, 1));
+    auto& q_rotated = Rotate(q_normed);
+    auto& k_rotated = Rotate(k_normed);
+
+    const float scale = std::pow(static_cast<float>(depth), -0.25f);
+    auto& v_heads = Transpose(v, {0, 2, 1, 3}, {1, heads, tokens, depth});
+    auto& q_scaled = Mul(q_rotated, Scalar(scale), by_head);
+    auto& q_heads =
+        Transpose(q_scaled, {0, 2, 1, 3}, {1, heads, tokens, depth});
+    auto& k_scaled = Mul(k_rotated, Scalar(scale), by_head);
+    auto& k_heads =
+        Transpose(k_scaled, {0, 2, 3, 1}, {1, heads, depth, tokens});
+    auto& q_rows = Reshape(q_heads, {heads, tokens, depth});
+    auto& k_columns = Reshape(k_heads, {heads, depth, tokens});
+    auto& scores = BatchMatmul(q_rows, k_columns, {heads, tokens, tokens});
+    auto& masked = Add(scores, *mask_, {1, heads, tokens, tokens});
+    auto& weights = Softmax(masked, {1, heads, tokens, tokens});
+    auto& weight_rows = Reshape(weights, {heads, tokens, tokens});
+    auto& v_rows = Reshape(v_heads, {heads, tokens, depth});
+    auto& mixed = BatchMatmul(weight_rows, v_rows, {heads, tokens, depth});
+    auto& mixed_heads = Reshape(mixed, {1, heads, tokens, depth});
+    auto& mixed_tokens = Transpose(mixed_heads, {0, 2, 1, 3}, by_head);
+    LiteRtTensorT* attention = &Reshape(mixed_tokens, stream);
+    if (qdq) {
+      attention = &QuantizeDequantize(*attention, stream, /*range=*/8.0f);
+    }
+    auto& attention_out = Product(*attention, block, Weights::kAttentionOut);
+
+    const Dims hidden = {1, tokens, 3 * width};
+    auto& mlp_in = Product(*x, block, Weights::kMlpIn);
+    auto& gate_in = Slice(mlp_in, {0, 0, 0}, hidden);
+    auto& gate = Unary(kLiteRtOpCodeTflLogistic, gate_in, hidden);
+    auto& gated = Mul(gate_in, gate, hidden);
+    auto& linear = Slice(mlp_in, {0, 0, 3 * width}, hidden);
+    LiteRtTensorT* mlp_hidden = &Mul(gated, linear, hidden);
+    if (qdq) {
+      mlp_hidden = &QuantizeDequantize(*mlp_hidden, hidden, /*range=*/16.0f);
+    }
+    auto& mlp_out = Product(*mlp_hidden, block, Weights::kMlpOut);
+
+    auto& update = Add(attention_out, mlp_out, stream);
+    const Dims text_dims = {1, shape_.text_tokens, width};
+    const Dims image_dims = {1, shape_.image_tokens, width};
+    auto& text_update = Slice(update, {0, 0, 0}, text_dims);
+    auto& image_update = Slice(update, {0, shape_.text_tokens, 0}, image_dims);
+    auto& text_gated = Mul(*text_gate_, text_update, text_dims);
+    *text = &Add(**text, text_gated, text_dims);
+    auto& image_gated = Mul(*image_gate_, image_update, image_dims);
+    *image = &Add(**image, image_gated, image_dims);
+  }
+
+  SingleStreamBlockShape shape_;
+  const SingleStreamBlockWeights& weights_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+  int next_tensor_ = 0;
+  // The values of the shared constants, at addresses that do not move.
+  std::deque<Dims> int_values_;
+  std::deque<float> scalar_values_;
+  std::map<Dims, LiteRtTensorT*> int_constants_;
+  std::map<float, LiteRtTensorT*> scalar_constants_;
+  LiteRtTensorT* cosines_ = nullptr;
+  LiteRtTensorT* sines_ = nullptr;
+  LiteRtTensorT* mask_ = nullptr;
+  LiteRtTensorT* image_shift_ = nullptr;
+  LiteRtTensorT* text_shift_ = nullptr;
+  LiteRtTensorT* image_gate_ = nullptr;
+  LiteRtTensorT* text_gate_ = nullptr;
+  LiteRtTensorT* image_scale_plus_one_ = nullptr;
+  LiteRtTensorT* text_scale_plus_one_ = nullptr;
 };
 
 // A fingerprint of a serialized plan (FNV-1a, 64 bits), for the lines by

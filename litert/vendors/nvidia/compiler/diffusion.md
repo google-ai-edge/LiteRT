@@ -294,15 +294,43 @@ verifies multi-invocation host-cache coherence across aliased subview buffers.
 activation arena across independent device contexts and that
 `LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0` rolls back to per-context arenas.
 
+`diffusion_block_bench_gpu_test` is a bench, not a check of values: it builds
+one block of a single-stream diffusion transformer, rebuilt op for op from an
+export (`SingleStreamBlockGraph` in `flux_lowering_test_graphs.h`), and runs
+it on the device. A case is a size (`t80+i4096`: 80 text and 4096 image
+tokens; `t512+i256`), one or two blocks in the graph (`x1`, `x2`), a form of
+the weights (`fp16`: `FLOAT16` constants behind `DEQUANTIZE`; `fp8_per_row`:
+direct FP8 with a scale per row; `fp8_static_qdq`: FP8 with one scale and a
+static `QUANTIZE -> DEQUANTIZE` in front of every product input, q, k, v and
+MLP-in reading one pair) and an environment set next to the diffusion policy
+(`base`: none; `aux0`: `LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=0`; `half`:
+`LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=1`; `shift0`: `GEMM_SHIFT=0`; for the
+static form also `qdq_shared1` and `qdq_shared2`: `FP8_QDQ_SHARED=1` and
+`=2`). For each case it prints `FLUX_BENCH_BUILD` (plan bytes, build time),
+`FLUX_BENCH` (median, minimum and maximum of 30 executions after 5 warm-up
+ones, auxiliary streams, non-finite outputs), one `FLUX_BENCH_LAYER` line per
+layer of one more execution under a profiler, slowest first, and the engine
+inspector's JSON between `FLUX_ENGINE_INFO` markers. It asserts only that the
+outputs are finite (not in the `half` set). `--bench_cases=<substring>` runs
+the cases whose name (`"<size>x<blocks> <weights> <set>"`) contains it;
+`--bench_build_only` stops after the builds and needs no GPU. Any other
+variable of the caller's environment reaches every case, which is how a
+further candidate switch is timed.
+
 ```bash
 bazel build "${GPUFLAGS[@]}" \
   //litert/vendors/nvidia/compiler:flux_lowering_gpu_test \
+  //litert/vendors/nvidia/compiler:diffusion_block_bench_gpu_test \
   //litert/vendors/nvidia/dispatch:capture_fallback_dispatch_test \
   //litert/vendors/nvidia/dispatch:process_arena_dispatch_test
 
 LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
   bazel-bin/litert/vendors/nvidia/compiler/flux_lowering_gpu_test \
   --known_answer_dir=<dir>
+
+LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  bazel-bin/litert/vendors/nvidia/compiler/diffusion_block_bench_gpu_test \
+  --bench_cases="t80+i4096x1 "
 
 LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
   bazel-bin/litert/vendors/nvidia/dispatch/capture_fallback_dispatch_test

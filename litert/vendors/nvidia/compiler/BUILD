@@ -1905,6 +1905,38 @@ cc_test(
     ],
 )
 
+# Builds one block of a single-stream diffusion transformer under the
+# diffusion partition policy, in each form of its weights and under each of a
+# few sets of environment variables, runs it on a GPU and prints its time, the
+# time of each of its layers and the engine information. --bench_build_only
+# stops after the builds and needs no GPU.
+cc_test(
+    name = "diffusion_block_bench_gpu_test",
+    srcs = ["diffusion_block_bench_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":flux_lowering_test_graphs",
+        ":tensorrt_graph_builder",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
 cc_test(
     name = "tensorrt_graph_builder_test",
     srcs = ["tensorrt_graph_builder_test.cc"],

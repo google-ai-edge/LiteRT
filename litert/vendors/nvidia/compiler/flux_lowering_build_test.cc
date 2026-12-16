@@ -27,8 +27,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -41,6 +43,8 @@ using ::litert::nvidia::EmbeddingTableKind;
 using ::litert::nvidia::EmbeddingTableKindName;
 using ::litert::nvidia::flux_test::BatchMatmulGraph;
 using ::litert::nvidia::flux_test::BatchMatmulReference;
+using ::litert::nvidia::flux_test::BlockWeightKind;
+using ::litert::nvidia::flux_test::BlockWeightKindName;
 using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedReference;
@@ -92,6 +96,9 @@ using ::litert::nvidia::flux_test::ResnetBlockGraph;
 using ::litert::nvidia::flux_test::ResnetBlockOptions;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
 using ::litert::nvidia::flux_test::SharedFp8QdqProductsGraph;
+using ::litert::nvidia::flux_test::SingleStreamBlockGraph;
+using ::litert::nvidia::flux_test::SingleStreamBlockShape;
+using ::litert::nvidia::flux_test::SingleStreamBlockWeights;
 using ::litert::nvidia::flux_test::SquaredDifferenceCase;
 using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
 using ::litert::nvidia::flux_test::SquaredDifferenceReference;
@@ -2057,6 +2064,128 @@ TEST(FluxLoweringBuildTest, NchwTwinsNeedAConvolutionAndTheDiffusionPolicy) {
       const std::vector<uint8_t> unset = build(block, nullptr);
       ASSERT_FALSE(unset.empty());
       EXPECT_EQ(build(block, "1"), unset);
+    }
+  }
+}
+
+// The block of diffusion_block_bench_gpu_test at a small size: one block of
+// a single-stream diffusion transformer, rebuilt op for op from an export.
+// With each form of its weights, one block and two blocks in a graph have
+// the ops of the export and build under each environment the bench sets. The
+// products of the static Q/DQ form that share a pair (q, k, v and MLP-in)
+// are what LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED is for: it changes
+// that plan and no other.
+TEST(FluxLoweringBuildTest, SingleStreamBlockBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv shift_env(kGemmShift, nullptr);
+  ScopedTestEnv shared_env(kFp8QdqShared, nullptr);
+  constexpr char kMaxAuxStreams[] = "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS";
+  ScopedTestEnv aux_env(kMaxAuxStreams, nullptr);
+
+  // The ops of two blocks of the export, without those of the weight form.
+  const std::map<LiteRtOpCode, size_t> two_blocks = {
+      {kLiteRtOpCodeTflAdd, 30},          {kLiteRtOpCodeTflBatchMatmul, 4},
+      {kLiteRtOpCodeTflConcatenation, 6}, {kLiteRtOpCodeTflFullyConnected, 12},
+      {kLiteRtOpCodeTflLogistic, 2},      {kLiteRtOpCodeTflMean, 12},
+      {kLiteRtOpCodeTflMul, 52},          {kLiteRtOpCodeTflReshape, 42},
+      {kLiteRtOpCodeTflRsqrt, 8},         {kLiteRtOpCodeTflSlice, 22},
+      {kLiteRtOpCodeTflSoftmax, 2},       {kLiteRtOpCodeTflSub, 8},
+      {kLiteRtOpCodeTflTranspose, 8},
+  };
+  struct Set {
+    const char* name;
+    const char* variable;
+    const char* value;
+    // Whether the set is the shared Q/DQ switch.
+    bool shared_qdq;
+  };
+  const Set sets[] = {
+      {"base", nullptr, nullptr, false},
+      {"aux0", kMaxAuxStreams, "0", false},
+      {"half", kActivations, "1", false},
+      {"shift0", kGemmShift, "0", false},
+      {"qdq_shared1", kFp8QdqShared, "1", true},
+      {"qdq_shared2", kFp8QdqShared, "2", true},
+  };
+
+  for (const BlockWeightKind kind :
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
+        BlockWeightKind::kFp8StaticQdq}) {
+    SingleStreamBlockWeights weights(kind, /*heads=*/2, /*head_depth=*/16,
+                                     /*blocks=*/2);
+    for (const int32_t blocks : {1, 2}) {
+      SCOPED_TRACE(std::string(BlockWeightKindName(kind)) + " x" +
+                   std::to_string(blocks));
+      SingleStreamBlockShape shape;
+      shape.text_tokens = 6;
+      shape.image_tokens = 10;
+      shape.heads = 2;
+      shape.head_depth = 16;
+      shape.blocks = blocks;
+      SingleStreamBlockGraph graph(shape, weights);
+      ASSERT_TRUE(graph.AllOpsSupported());
+
+      // 108 ops in the first block, 100 in a further one, and per product a
+      // DEQUANTIZE of FLOAT16 weights, or per product input of the static
+      // form a QUANTIZE and a DEQUANTIZE (three inputs a block).
+      std::map<LiteRtOpCode, size_t> ops;
+      for (const LiteRtOpCode code : graph.OpCodes()) {
+        ++ops[code];
+      }
+      size_t expected_ops = blocks == 1 ? 108 : 208;
+      std::map<LiteRtOpCode, size_t> expected = two_blocks;
+      if (kind == BlockWeightKind::kFloat16) {
+        expected_ops += 6 * blocks;
+        expected[kLiteRtOpCodeTflDequantize] = 12;
+      } else if (kind == BlockWeightKind::kFp8StaticQdq) {
+        expected_ops += 6 * blocks;
+        expected[kLiteRtOpCodeTflQuantize] = 6;
+        expected[kLiteRtOpCodeTflDequantize] = 6;
+      }
+      EXPECT_EQ(graph.OpCodes().size(), expected_ops);
+      if (blocks == 2) {
+        EXPECT_EQ(ops, expected);
+      }
+      // The op codes in order, to set against a dump of an export.
+      std::string sequence;
+      for (const LiteRtOpCode code : graph.OpCodes()) {
+        sequence += ' ';
+        sequence += std::to_string(static_cast<int>(code));
+      }
+      std::printf(
+          "FLUX_BLOCK_OPS case=\"single_stream_block %s x%d\" ops=%zu:%s\n",
+          BlockWeightKindName(kind), blocks, graph.OpCodes().size(),
+          sequence.c_str());
+
+      std::vector<uint8_t> base;
+      for (const Set& set : sets) {
+        SCOPED_TRACE(set.name);
+        std::optional<ScopedTestEnv> variable;
+        if (set.variable != nullptr) {
+          variable.emplace(set.variable, set.value);
+        }
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        ASSERT_FALSE(built->engine.empty());
+        EXPECT_EQ(built->input_names.size(), 7u);
+        EXPECT_EQ(built->output_names.size(), 2u);
+        std::printf(
+            "FLUX_BUILD_CHECK case=\"single_stream_block %s x%d %s\" "
+            "plan_bytes=%zu fingerprint=%016llx\n",
+            BlockWeightKindName(kind), blocks, set.name, built->engine.size(),
+            static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+        std::fflush(stdout);
+        if (set.variable == nullptr) {
+          base = std::move(built->engine);
+        } else if (set.shared_qdq) {
+          if (kind == BlockWeightKind::kFp8StaticQdq) {
+            EXPECT_NE(built->engine, base);
+          } else {
+            EXPECT_EQ(built->engine, base);
+          }
+        }
+      }
     }
   }
 }
