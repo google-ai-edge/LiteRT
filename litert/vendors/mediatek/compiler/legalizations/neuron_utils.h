@@ -47,6 +47,9 @@ Expected<NeuronTensorType> GetNeuronTensorType(
     const litert::compiler::Tensor& t,
     const NeuronAdapterApi& neuron_adapter_api, int32_t tensor_flags = 0);
 
+// Returns the element storage size in bytes expected by NeuronAdapter for
+// `type`. Sub-byte quantized types (`QUANT4`, `QUANT2`) return 1 because
+// NeuronAdapter expects unpacked 1-byte-per-element buffers.
 Expected<uint32_t> GetNeuronDataSize(NeuronTensorType type);
 
 Expected<bool> IsQuantizedType(NeuronTensorType type);

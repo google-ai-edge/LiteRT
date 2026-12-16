@@ -144,6 +144,18 @@ LiteRtStatus ParseLiteRtCompilerOptions(const void* data, size_t size,
         } else if (key == "reject_partial_compilation") {
           LITERT_ASSIGN_OR_RETURN(options->reject_partial_compilation,
                                   ParseTomlBool(value));
+        } else if (key == "split_cache_attention") {
+          LITERT_ASSIGN_OR_RETURN(auto mode, ParseTomlInt(value));
+          switch (mode) {
+            case kLiteRtCompilerOptionsSplitCacheAttentionStandard:
+            case kLiteRtCompilerOptionsSplitCacheAttentionTransposed:
+            case kLiteRtCompilerOptionsSplitCacheAttentionAdaptive:
+              options->split_cache_attention =
+                  static_cast<LiteRtCompilerOptionsSplitCacheAttention>(mode);
+              break;
+            default:
+              return kLiteRtStatusErrorInvalidArgument;
+          }
         } else if (key == "positional_input_shapes") {
           LITERT_ASSIGN_OR_RETURN(auto arr, ParseTomlStringArray(value));
           for (const auto& item : arr) {

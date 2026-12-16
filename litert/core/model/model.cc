@@ -501,17 +501,32 @@ void LiteRtBuilderT::ApplyChanges(LiteRtSubgraphT* subgraph_to_apply) {
   }
 
   // Transfer ownership of tensors and ops to the root subgraph.
-  // Note: Maintain the original topological order of the ops.
+  // Maintain topological order: start from the earliest erased op, but never
+  // splice before any surviving op that defines an external input consumed by
+  // the newly built ops.
+  absl::flat_hash_set<const LiteRtOpT*> external_input_producers;
+  for (const LiteRtTensorT* input : subgraph_.Inputs()) {
+    if (input != nullptr && input->DefiningOp() != nullptr &&
+        !erases_.contains(input->DefiningOp())) {
+      external_input_producers.insert(input->DefiningOp());
+    }
+  }
   size_t splice_index = subgraph_to_apply->Ops().size();
+  size_t min_valid_splice_index = 0;
   LITERT_LOG(LITERT_DEBUG, "splice_index starting: %zu", splice_index);
   for (size_t original_op_index = 0;
        original_op_index < subgraph_to_apply->Ops().size();
        ++original_op_index) {
-    for (LiteRtOp op_to_erase : erases_) {
-      if (subgraph_to_apply->Ops().at(original_op_index) == op_to_erase) {
-        splice_index = std::min(splice_index, original_op_index);
-      }
+    const LiteRtOp op = subgraph_to_apply->Ops().at(original_op_index);
+    if (erases_.contains(op)) {
+      splice_index = std::min(splice_index, original_op_index);
     }
+    if (external_input_producers.contains(op)) {
+      min_valid_splice_index = original_op_index + 1;
+    }
+  }
+  if (splice_index < min_valid_splice_index) {
+    splice_index = min_valid_splice_index;
   }
   // Transfer ops from the subgraph to the root subgraph.
   subgraph_to_apply->TransferOpsFrom(subgraph_.OpsAllocation(), splice_index);
