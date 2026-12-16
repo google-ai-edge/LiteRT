@@ -295,9 +295,13 @@ jobs:
       - name: Shutdown bazel server before saving cache.
         run: bazel --output_base="$env:BAZEL_OUTPUT_BASE" shutdown
 
+      # Pull requests only read the cache. An entry saved by a pull request is
+      # visible to that pull request alone, so saving one per run fills the
+      # repository cache quota and evicts the entries saved from main.
       - name: Save bazel cache if it's new or being refreshed.
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: env.REFRESH_CACHE == 'true' || steps.bazel-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' &&
+            (env.REFRESH_CACHE == 'true' || steps.bazel-cache.outputs.cache-hit != 'true')
         env:
           windir: ""
           PATH: "C:/Program Files/Git/usr/bin;C:/Windows/System32;C:/Windows"
