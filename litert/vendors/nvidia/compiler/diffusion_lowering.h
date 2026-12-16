@@ -91,6 +91,32 @@ inline bool SharedWeightPlansAllowed(const char* policy) {
   return !IsDiffusionPartitionPolicy(policy);
 }
 
+// What the support predicates need to know of a float operand, in terms the
+// tests can write down: the graph builder fills it from a tensor.
+struct DiffusionOperand {
+  // A ranked tensor of static shape and a float element type.
+  bool static_float = false;
+  // The LiteRT element type, as an integer: operands of one type compare
+  // equal.
+  int element_type = 0;
+  // Its value is a constant of the model.
+  bool constant = false;
+};
+
+// Whether SQUARED_DIFFERENCE(a, b) -> out is taken: under the diffusion
+// policy only, for static float operands and result of one element type, at
+// least one operand computed at run time (a product of two constants is the
+// converter's to fold). It lowers to (a - b) * (a - b) with the broadcast of
+// the other elementwise ops.
+inline bool AcceptsSquaredDifference(bool diffusion_policy,
+                                     const DiffusionOperand& a,
+                                     const DiffusionOperand& b,
+                                     const DiffusionOperand& out) {
+  return diffusion_policy && a.static_float && b.static_float &&
+         out.static_float && a.element_type == b.element_type &&
+         a.element_type == out.element_type && !(a.constant && b.constant);
+}
+
 }  // namespace litert::nvidia
 
 #endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_

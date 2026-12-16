@@ -143,5 +143,44 @@ TEST(DiffusionPolicyTest, OnlyDiffusionForbidsSharedWeightPlans) {
   }
 }
 
+// A static FLOAT32 operand computed at run time, and variations of it.
+constexpr int kFloat32 = 1;
+constexpr int kFloat16 = 10;
+constexpr DiffusionOperand kRuntime = {true, kFloat32, false};
+constexpr DiffusionOperand kConstant = {true, kFloat32, true};
+
+TEST(SquaredDifferenceTest, TakenUnderDiffusionForStaticFloats) {
+  EXPECT_TRUE(AcceptsSquaredDifference(true, kRuntime, kRuntime, kRuntime));
+  // One constant operand: x - mean with a baked mean, in either position.
+  EXPECT_TRUE(AcceptsSquaredDifference(true, kRuntime, kConstant, kRuntime));
+  EXPECT_TRUE(AcceptsSquaredDifference(true, kConstant, kRuntime, kRuntime));
+  // Any one float type.
+  const DiffusionOperand half = {true, kFloat16, false};
+  EXPECT_TRUE(AcceptsSquaredDifference(true, half, half, half));
+}
+
+TEST(SquaredDifferenceTest, DeclinedWithoutTheDiffusionPolicy) {
+  EXPECT_FALSE(AcceptsSquaredDifference(false, kRuntime, kRuntime, kRuntime));
+  EXPECT_FALSE(AcceptsSquaredDifference(false, kRuntime, kConstant, kRuntime));
+}
+
+TEST(SquaredDifferenceTest, DeclinedOutsideTheStaticFloatCase) {
+  const DiffusionOperand dynamic_or_integer = {false, kFloat32, false};
+  const DiffusionOperand half = {true, kFloat16, false};
+  // An operand or the result that is not a static float tensor.
+  EXPECT_FALSE(
+      AcceptsSquaredDifference(true, dynamic_or_integer, kRuntime, kRuntime));
+  EXPECT_FALSE(
+      AcceptsSquaredDifference(true, kRuntime, dynamic_or_integer, kRuntime));
+  EXPECT_FALSE(
+      AcceptsSquaredDifference(true, kRuntime, kRuntime, dynamic_or_integer));
+  // Mixed element types, between the operands or against the result.
+  EXPECT_FALSE(AcceptsSquaredDifference(true, kRuntime, half, kRuntime));
+  EXPECT_FALSE(AcceptsSquaredDifference(true, half, kRuntime, kRuntime));
+  EXPECT_FALSE(AcceptsSquaredDifference(true, kRuntime, kRuntime, half));
+  // Two constants.
+  EXPECT_FALSE(AcceptsSquaredDifference(true, kConstant, kConstant, kRuntime));
+}
+
 }  // namespace
 }  // namespace litert::nvidia

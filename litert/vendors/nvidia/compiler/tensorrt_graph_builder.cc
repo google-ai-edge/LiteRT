@@ -878,6 +878,28 @@ Expected<bool> IsElementwiseSupported(const Op& op) {
   return HasSupportedFusedActivation(op);
 }
 
+// What diffusion_lowering.h asks of a float operand.
+Expected<DiffusionOperand> DescribeDiffusionOperand(const Tensor& tensor) {
+  DiffusionOperand operand;
+  LITERT_ASSIGN_OR_RETURN(operand.static_float, IsStaticFloatTensor(tensor));
+  operand.element_type = static_cast<int>(tensor.ElementType());
+  operand.constant = tensor.HasWeights();
+  return operand;
+}
+
+// SQUARED_DIFFERENCE, under the diffusion partition policy only
+// (AcceptsSquaredDifference): the variance of the decomposed layer norms of a
+// diffusion transformer.
+Expected<bool> IsSquaredDifferenceSupported(const Op& op) {
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto lhs, DescribeDiffusionOperand(op.Inputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(auto rhs, DescribeDiffusionOperand(op.Inputs()[1]));
+  LITERT_ASSIGN_OR_RETURN(auto out, DescribeDiffusionOperand(op.Outputs()[0]));
+  return AcceptsSquaredDifference(DiffusionPolicyRequested(), lhs, rhs, out);
+}
+
 Expected<bool> IsComparisonSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
@@ -9204,6 +9226,29 @@ class TensorRtGraphBuilder {
           AddQuantizeTensor(out, op.Outputs()[0], nvinfer1::DataType::kINT8));
     }
     return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // SQUARED_DIFFERENCE(a, b) = (a - b) * (a - b), the operands broadcast as
+  // for the other elementwise ops.
+  Expected<void> LowerSquaredDifference(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
+    LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(lhs, rhs));
+    auto* difference = network_->addElementWise(
+        *lhs, *rhs, nvinfer1::ElementWiseOperation::kSUB);
+    if (difference == nullptr || difference->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT difference of a squared "
+                   "difference");
+    }
+    auto* square = network_->addElementWise(
+        *difference->getOutput(0), *difference->getOutput(0),
+        nvinfer1::ElementWiseOperation::kPROD);
+    if (square == nullptr || square->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT square of a squared difference");
+    }
+    return SetOutputTensor(op.Outputs()[0], square->getOutput(0));
   }
 
   Expected<void> LowerComparison(const Op& op) {
@@ -23995,6 +24040,8 @@ class TensorRtGraphBuilder {
       case kLiteRtOpCodeTflMaximum:
       case kLiteRtOpCodeTflMinimum:
         return LowerElementwise(op);
+      case kLiteRtOpCodeTflSquaredDifference:
+        return LowerSquaredDifference(op);
       case kLiteRtOpCodeTflLess:
       case kLiteRtOpCodeTflGreater:
       case kLiteRtOpCodeTflGreaterEqual:
@@ -24329,6 +24376,9 @@ bool IsTensorRtOpSupported(const Op& op) {
     case kLiteRtOpCodeTflMaximum:
     case kLiteRtOpCodeTflMinimum:
       result = IsElementwiseSupported(op);
+      break;
+    case kLiteRtOpCodeTflSquaredDifference:
+      result = IsSquaredDifferenceSupported(op);
       break;
     case kLiteRtOpCodeTflLess:
     case kLiteRtOpCodeTflGreater:
