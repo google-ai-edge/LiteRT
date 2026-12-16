@@ -1,0 +1,167 @@
+# Diffusion Partition Policy
+
+Setting `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` selects the
+TensorRT-RTX compiler plugin's partition and lowering rules for image-generation
+graphs (text encoders, diffusion transformers, and image decoders). All
+policy-specific decisions live in `compiler/` (principally
+`diffusion_lowering.h`, `compiler_plugin.cc`, and `tensorrt_graph_builder.cc`);
+`dispatch/` never reads the policy or any `LITERT_NVIDIA_TENSORRT_DIFFUSION_*`
+variable, and every other partition policy keeps its existing selection and
+lowering unchanged.
+
+## Policy Defaults and Cache Keys
+
+When `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set:
+
+- **SDK version string**: appends `diffusion-schema=<n>` (currently
+  `kDiffusionLoweringVersion = 4` in `diffusion_lowering.h`) to the compiler
+  plugin SDK version so compilation caches separate plans across lowering
+  revisions. Other policies omit this suffix.
+- **Activations default to FP32**: when
+  `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS` is unset or empty, activations stay
+  in FP32 so elementwise norms (`MEAN`, `SQUARED_DIFFERENCE`, `RSQRT`) do not
+  overflow FP16 or lose precision in BF16. Setting
+  `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS` explicitly (`0`, `1`, or `bf16`)
+  overrides the default under every policy.
+- **Self-contained plans**: weight-stripped shared-weight plans
+  (`LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS`) and direct model-path AOT lookup
+  (`LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH` / `G4MODEL`) are disabled so chunks
+  that share structure while carrying different weights never collide. LiteRT's
+  compilation cache and `LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR` locators remain
+  supported.
+
+## Accepted Ops and Weight Forms
+
+Under `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion`, the plugin
+additionally accepts and lowers:
+
+- **`SQUARED_DIFFERENCE`**: static float operands and output of the same
+  element type with at least one runtime operand; lowers to `(a - b) * (a - b)`.
+- **`RESIZE_NEAREST_NEIGHBOR`**: rank-4 NHWC static float tensors with a
+  constant `[H, W]` target size and `align_corners` and `half_pixel_centers`
+  not both true; lowers to a TensorRT `IResizeLayer` matching TFLite's
+  coordinate transformation and rounding (`kASYMMETRIC`/`kFLOOR`,
+  `kHALF_PIXEL`/`kHALF_UP`, or `kALIGN_CORNERS`/`kHALF_UP`).
+- **`CONV_2D` filter-type cast**: casts the NHWC-transposed input to the
+  filter's float type when activation precision differs from filter precision.
+- **Blockwise INT4 `FULLY_CONNECTED` (any block size)**: constant rank-2 INT4
+  weights `[O, K]` with symmetric blockwise quantization (no zero points) and
+  constant `FLOAT16` or `FLOAT32` scales `[O, K / block]` where `block` divides
+  `K` and `block < K`; lowers to native TensorRT `Constant(INT4) ->
+  Dequantize(axis=1) -> MatrixMultiply` with no custom CUDA plugin.
+- **`FLOAT16` constant `DEQUANTIZE`**: unquantized `FLOAT16` constant widened
+  to unquantized `FLOAT32` of identical positive static shape; folded lazily so
+  a consuming `FULLY_CONNECTED` multiplies directly on the `FLOAT16` constant
+  without inflating weights to FP32 in the serialized plan, while any other
+  consumer receives a lazy cast.
+- **Direct `FLOAT8_E4M3FN` `FULLY_CONNECTED`**: constant rank-2 `FLOAT8_E4M3FN`
+  weights `[O, K]` with symmetric (zero point 0) per-tensor or per-row
+  (`quantized_dimension == 0`) finite positive scales, `FLOAT32` input and
+  output, and optional constant `FLOAT32` bias. Rejects IEEE/OFP8 E4M3FN NaN
+  encodings (`0x7F`, `0xFF`) at build time naming the tensor; keeps weights
+  packed in `kFP8` with TensorRT `Dequantize` into the product type.
+
+## Environment Variables (`LITERT_NVIDIA_TENSORRT_DIFFUSION_*`)
+
+All variables below are read only when
+`LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set and are included in
+the compiler plugin's opt-in cache-key switch list
+(`kSwitchEnvironmentVariables` in `compiler_plugin.cc`) when set:
+
+| Variable | Default | Values | Scope | Effect |
+|---|---|---|---|---|
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE` | `fp16` (or `bf16` if activations are BF16) | `fp16`, `bf16` | Blockwise INT4, folded FP16-const, and direct FP8 FCs | Element type for the dequantize and matrix multiply. Unrecognized values warn and fall back to default. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT` | `4` | Integer `0`..`8` | FP16 products with FP32 activations | Scales FP32 input by `2^-k` before FP16 cast and scales output by `2^k` after casting back to FP32 (raising the FP16 overflow limit by `2^k`). `0` inserts no scaling layers; ignored for BF16 products or 16-bit activations. Unrecognized values warn and use `4`. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS` | unset (off) | `1` to enable | Blockwise INT4 FCs, FP32 activations | Dequantizes blockwise INT4 weights on the host in FP32 and rounds nearest-even to a dense `FLOAT16` constant instead of packed `INT4 -> Dequantize`. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION` | unset (off) | `1` to enable | Runtime `FLOAT32` `BATCH_MATMUL` (both operands non-constant), FP32 activations | Computes `BATCH_MATMUL` (e.g. `QK^T`, `PV`) in FP16 with the `GEMM_SHIFT` scale on the second operand; `SOFTMAX` and constant-operand ops stay FP32. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS` | unset (off) | `1` to enable | Blockwise INT4 and per-channel INT8 FCs, FP32 activations | Emulates XNNPack's per-row dynamic asymmetric int8 input quantization (`xnn_qd8_asymmetric_quantization_params`) in FP32 before the matmul and rescales per row by `1 / inv_scale` before bias. Leaves FP16-constant and direct FP8 FCs untouched. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS` | unset (off) | `1` to enable | Constant per-channel (axis 0, symmetric) INT8 FCs, FP32 activations | Dequantizes INT8 FC weights on the host into an exact `FLOAT32` constant (`scale[o] * q[o, k]`) instead of `Constant(INT8) -> Dequantize`. Composes with `HYBRID_INPUTS=1`. |
+
+## Building and Running Tests
+
+Pass your platform's CUDA / TensorRT-RTX Bazel build flags when building
+TensorRT-RTX test binaries or shared libraries (for example, `GPUFLAGS=(-c opt)`
+plus any target SM architecture flags).
+
+### 1. Pure-CPU Unit Tests (No GPU or TensorRT Runtime Required)
+
+```bash
+blaze test //litert/vendors/nvidia/compiler:diffusion_lowering_test
+```
+
+### 2. Plugin Cache-Key and Build-Only Engine Tests (No GPU Required)
+
+These manual targets link the TensorRT-RTX runtime stub and run on a CPU host
+with `libtensorrt_rtx.so.1` on `LD_LIBRARY_PATH`:
+
+```bash
+bazel build "${GPUFLAGS[@]}" \
+  //litert/vendors/nvidia/compiler:diffusion_plugin_test \
+  //litert/vendors/nvidia/compiler:flux_lowering_build_test
+
+LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  bazel-bin/litert/vendors/nvidia/compiler/diffusion_plugin_test
+LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  bazel-bin/litert/vendors/nvidia/compiler/flux_lowering_build_test
+```
+
+### 3. Device Numeric and Dispatch Tests (Requires GPU)
+
+`flux_lowering_gpu_test` executes single-op plans on GPU and compares outputs
+against scalar C++ references (`1e-5` relative for FP32, `3e-2` relative for
+16-bit products). Pass `--known_answer_dir=<dir>` to also run external
+`.tflite` + `.input.npy` + `.output.npy` known-answer cases (`ka_fc_fp16`,
+`ka_fc_fp8_w_pertensor`, `ka_fc_fp8_w_perchannel` gated at `1e-3`, and
+`ka_fc_fp8_qdq_static` report-only; skipped when the flag is empty).
+
+`capture_fallback_dispatch_test` compiles FP32-activation FC, 3x3 CONV_2D, and
+INT8 per-channel FC graphs through the compiler plugin and invokes each four
+times through the dispatch C API with default dispatch settings.
+
+```bash
+bazel build "${GPUFLAGS[@]}" \
+  //litert/vendors/nvidia/compiler:flux_lowering_gpu_test \
+  //litert/vendors/nvidia/dispatch:capture_fallback_dispatch_test
+
+LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  bazel-bin/litert/vendors/nvidia/compiler/flux_lowering_gpu_test \
+  --known_answer_dir=<dir>
+
+LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  bazel-bin/litert/vendors/nvidia/dispatch/capture_fallback_dispatch_test
+```
+
+### 4. Full-Graph Partition and AOT Compilation Check (No GPU Required)
+
+Build `apply_plugin_main` and `compiler_plugin_so`, then verify strict
+single-partition acceptance and AOT plan emission on each `.tflite` graph:
+
+```bash
+bazel build "${GPUFLAGS[@]}" \
+  //litert/tools:apply_plugin_main \
+  //litert/vendors/nvidia/compiler:compiler_plugin_so
+
+PLUGIN_DIR=bazel-bin/litert/vendors/nvidia/compiler
+
+env LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion \
+  bazel-bin/litert/tools/apply_plugin_main \
+  --cmd=partition \
+  --compiler_options_reject_partial_compilation=true \
+  --soc_manufacturer=NVIDIA \
+  --soc_model=tensorrt-rtx \
+  --libs="${PLUGIN_DIR}" \
+  --model=<graph.tflite> \
+  --o=none
+
+env LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion \
+  LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR=<aot_out_dir> \
+  bazel-bin/litert/tools/apply_plugin_main \
+  --cmd=apply \
+  --soc_manufacturer=NVIDIA \
+  --soc_model=tensorrt-rtx \
+  --libs="${PLUGIN_DIR}" \
+  --model=<graph.tflite> \
+  --o=<out.applied.tflite>
+```
