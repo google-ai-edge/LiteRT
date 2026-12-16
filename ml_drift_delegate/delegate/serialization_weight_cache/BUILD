@@ -171,6 +171,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@flatbuffers//:runtime_cc",
+        "@ml_drift//ml_drift/common:access_type",
         "@ml_drift//ml_drift/common/task:serialization_base",
         "@ml_drift//ml_drift/common/task:tensor_desc",
     ],
@@ -179,7 +180,6 @@ cc_library(
 cc_test(
     name = "cache_builder_test",
     srcs = ["cache_builder_test.cc"],
-    tags = ["nomsan"],  # TODO: b/401276576 - fix and enable msan.
     deps = [
         ":cache_builder",
         ":file_util",
@@ -223,6 +223,7 @@ cc_library(
         "@com_google_absl//absl/types:span",
         "@farmhash_archive//:farmhash",
         "@flatbuffers//:runtime_cc",
+        "@ml_drift//ml_drift/common:access_type",
         "@ml_drift//ml_drift/common/task:serialization_base",
         "@ml_drift//ml_drift/common/task:tensor_desc",
     ],
@@ -231,7 +232,6 @@ cc_library(
 cc_test(
     name = "serialization_weight_cache_test",
     srcs = ["serialization_weight_cache_test.cc"],
-    tags = ["nomsan"],  # TODO: b/401276576 - fix and enable msan.
     deps = [
         ":build_identifier",
         ":cache_builder",

@@ -503,6 +503,62 @@ TEST_P(SerializationWeightCacheTest,
   }
 }
 
+TEST_P(SerializationWeightCacheTest,
+       InsertWithDefaultAccessTypeRoundTripsAsRead) {
+  const uint64_t unique_model_identifier = 4321;
+  const std::string model_token = "insert_default_access_type_model";
+  ASSERT_OK(cache.StartBuild(tmp_dir, model_token, unique_model_identifier));
+
+  // Leave GPUObjectDescriptor::access_type_ unset on every descriptor to verify
+  // that all insertion paths initialize it to AccessType::kRead before encoding
+  // (MSan).
+  ml_drift::TensorDescriptor insert_desc(
+      DataType::kInt32, TensorStorageType::kBuffer, Layout::kLinear);
+  insert_desc.SetData({1, 2, 3, 4});
+  ASSERT_OK(cache.Insert(/*global_tensor_id=*/1, GetQuantizationParamTensor(),
+                         insert_desc));
+
+  ml_drift::TensorDescriptor span_desc(
+      DataType::kFloat32, TensorStorageType::kBuffer, Layout::kLinear);
+  const std::vector<uint8_t> span_data = {5, 6, 7, 8};
+  ASSERT_OK(cache.InsertFromSpan(/*global_tensor_id=*/2,
+                                 GetQuantizationParamTensor(), span_desc,
+                                 span_data));
+
+  ml_drift::TensorDescriptor writer_desc(
+      DataType::kInt8, TensorStorageType::kBuffer, Layout::kLinear);
+  const std::vector<uint8_t> writer_data = {9, 10, 11, 12};
+  ASSERT_OK(cache.InsertWithWriter(
+      /*global_tensor_id=*/3, GetQuantizationParamTensor(), writer_desc,
+      writer_data.size(), [&](absl::Span<uint8_t> dst) -> absl::Status {
+        std::copy(writer_data.begin(), writer_data.end(), dst.begin());
+        return absl::OkStatus();
+      }));
+
+  ASSERT_OK(cache.StopBuild());
+  ASSERT_OK(cache.Load(tmp_dir, model_token, unique_model_identifier));
+
+  ml_drift::TensorDescriptor loaded_insert;
+  ASSERT_OK(cache.LookUp(/*global_tensor_id=*/1, GetQuantizationParamTensor(),
+                         loaded_insert));
+  EXPECT_THAT(loaded_insert, TensorDescEq(insert_desc));
+  EXPECT_EQ(loaded_insert.GetAccess(), ml_drift::AccessType::kRead);
+
+  ml_drift::TensorDescriptor loaded_span;
+  ASSERT_OK(cache.LookUp(/*global_tensor_id=*/2, GetQuantizationParamTensor(),
+                         loaded_span));
+  span_desc.SetData(std::vector<uint8_t>(span_data));
+  EXPECT_THAT(loaded_span, TensorDescEq(span_desc));
+  EXPECT_EQ(loaded_span.GetAccess(), ml_drift::AccessType::kRead);
+
+  ml_drift::TensorDescriptor loaded_writer;
+  ASSERT_OK(cache.LookUp(/*global_tensor_id=*/3, GetQuantizationParamTensor(),
+                         loaded_writer));
+  writer_desc.SetData(std::vector<uint8_t>(writer_data));
+  EXPECT_THAT(loaded_writer, TensorDescEq(writer_desc));
+  EXPECT_EQ(loaded_writer.GetAccess(), ml_drift::AccessType::kRead);
+}
+
 TEST_P(SerializationWeightCacheTest, ExceedsMaxSupportedSubgraphsFails) {
   const uint64_t unique_model_identifier_base = 1000;
   ml_drift::TensorDescriptor tensor_desc;

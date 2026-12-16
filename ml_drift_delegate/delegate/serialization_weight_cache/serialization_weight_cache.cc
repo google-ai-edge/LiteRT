@@ -57,6 +57,7 @@ inline uint64_t Fingerprint64(const char* s, size_t len) {
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "flatbuffers/verifier.h"  // from @flatbuffers
+#include "ml_drift/common/access_type.h"  // from @ml_drift
 #include "ml_drift/common/task/serialization_base.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/serialization_weight_cache/build_identifier.h"
@@ -461,6 +462,10 @@ absl::Status SerializationWeightCache::InsertFromSpan(
 
   TensorDescriptor tensor_desc_without_data;
   tensor_desc.CopyWithoutData(&tensor_desc_without_data);
+  // GPUObjectDescriptor::access_type_ is left uninitialized by default and is
+  // not copied by CopyWithoutData. Cached weights and quantization parameters
+  // are read-only constants.
+  tensor_desc_without_data.SetAccess(AccessType::kRead);
 
   BufferLocation location;
   ABSL_RETURN_IF_ERROR(builder_.Append(
@@ -502,6 +507,10 @@ absl::Status SerializationWeightCache::InsertWithWriter(
 
   TensorDescriptor tensor_desc_without_data;
   tensor_desc.CopyWithoutData(&tensor_desc_without_data);
+  // GPUObjectDescriptor::access_type_ is left uninitialized by default and is
+  // not copied by CopyWithoutData. Cached weights and quantization parameters
+  // are read-only constants.
+  tensor_desc_without_data.SetAccess(AccessType::kRead);
 
   BufferLocation location;
   ABSL_RETURN_IF_ERROR(

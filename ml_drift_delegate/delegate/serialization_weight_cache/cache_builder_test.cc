@@ -202,6 +202,9 @@ TEST(CacheBuilderTest, ReserveAppendWriteWorks) {
             ToFB(tensor_desc.GetStorageType()));
   ASSERT_EQ(buffer_fb->tensor_descriptor()->layout(),
             ToFB(tensor_desc.GetLayout()));
+  ASSERT_NE(buffer_fb->tensor_descriptor()->base_obj(), nullptr);
+  ASSERT_EQ(buffer_fb->tensor_descriptor()->base_obj()->access_type(),
+            ml_drift::data::AccessType::READ);
   ASSERT_EQ(buffer_fb->size(), size(payload));
 
   flatbuffers::Verifier verifier(handle.data() + header.buffer_list_offset,
@@ -274,6 +277,9 @@ TEST(CacheBuilderTest, AppendWithoutReserveWriteWorks) {
             ToFB(tensor_desc.GetStorageType()));
   ASSERT_EQ(buffer_fb->tensor_descriptor()->layout(),
             ToFB(tensor_desc.GetLayout()));
+  ASSERT_NE(buffer_fb->tensor_descriptor()->base_obj(), nullptr);
+  ASSERT_EQ(buffer_fb->tensor_descriptor()->base_obj()->access_type(),
+            ml_drift::data::AccessType::READ);
   ASSERT_EQ(buffer_fb->size(), size(payload));
 
   flatbuffers::Verifier verifier(handle.data() + header.buffer_list_offset,
