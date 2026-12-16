@@ -70,7 +70,6 @@ using ::litert::nvidia::flux_test::Int8PerChannelFullyConnectedGraph;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
-using ::litert::nvidia::flux_test::kDenseWeights;
 using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFoldInt8Weights;
@@ -868,45 +867,6 @@ TEST(FluxLoweringGpuTest, DirectFp8FullyConnectedMatchesReference) {
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp8_fc_bias 64x512x256 per_channel fp16", actual,
                           reference, kFp16RelTol);
-  }
-}
-
-// H1 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS=1): dense FP16
-// host-dequantized weights match the N6 blockwise INT4 reference within C3c's
-// 16-bit tolerance across all four real shapes, in fp16 and bf16.
-TEST(FluxLoweringGpuTest, DenseWeightsBlockwiseInt4MatchesReference) {
-  ScopedTestEnv policy(kPolicy, "diffusion");
-  ScopedTestEnv act_env(kActivations, nullptr);
-  ScopedTestEnv dense_env(kDenseWeights, "1");
-  constexpr int32_t kBaseRows = 8;
-  for (const BlockwiseCase& c : kBlockwiseCases) {
-    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
-    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
-    for (int32_t m = 0; m < kBaseRows; ++m) {
-      for (int32_t k = 0; k < c.columns; ++k) {
-        base_input[static_cast<size_t>(m) * c.columns + k] =
-            0.0625f *
-            static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
-      }
-    }
-    const std::vector<float> input =
-        ExpandScaledRows(base_input, kBaseRows, c.tokens, c.columns);
-    const std::vector<float> reference =
-        graph.ReferenceFromBaseRows(base_input, kBaseRows);
-    for (const char* gemm_type : {"fp16", "bf16"}) {
-      const std::string label = std::string("dense_int4_fc ") + c.name +
-                                " block=" + std::to_string(c.block) +
-                                " gemm=" + gemm_type;
-      SCOPED_TRACE(label);
-      ScopedTestEnv gemm_env(kGemmType, gemm_type);
-      ASSERT_TRUE(graph.Supported());
-      auto built = graph.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      std::vector<float> actual;
-      RunFloatEngine(*built, {input}, reference.size(), &actual);
-      ASSERT_FALSE(HasFatalFailure());
-      CheckAgainstReference(label, actual, reference, kFp16RelTol);
-    }
   }
 }
 

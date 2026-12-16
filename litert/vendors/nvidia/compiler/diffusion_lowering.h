@@ -668,20 +668,6 @@ inline uint8_t FloatToFp8E4M3FnBits(float value) {
   return sign;
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32
-// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS=1
-// dequantizes blockwise INT4 FC weights to dense FP16 on the host and lowers
-// them through the FP16 product path instead of TensorRT's block-scaled INT4
-// dequantize.
-inline constexpr char kDiffusionDenseWeightsEnv[] =
-    "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS";
-
-inline bool UseDiffusionDenseWeights(const char* policy, bool fp16_activations,
-                                     const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
-}
-
 // Rounds `value` to IEEE-754 binary16 (FLOAT16) using round-to-nearest-even.
 inline uint16_t FloatToHalfBits(float value) {
   uint32_t bits = 0;
@@ -725,34 +711,6 @@ inline uint16_t FloatToHalfBits(float value) {
     return static_cast<uint16_t>(sign | half_man);
   }
   return static_cast<uint16_t>(sign);
-}
-
-// Dequantizes packed TFLite signed INT4 weights [rows, columns] (low nibble
-// first) with per-block scales [rows, columns / block] into dense FP16 bits:
-// w[o, k] = round_nearest_even_fp16(scale[o, k / block] * float(q[o, k])).
-// `out` must point to at least `rows * columns` elements.
-inline void DequantizeBlockwiseInt4ToFp16(const uint8_t* packed, int64_t rows,
-                                          int64_t columns, int64_t block,
-                                          const std::vector<float>& scales,
-                                          uint16_t* out) {
-  const int64_t blocks_per_row = columns / block;
-  for (int64_t r = 0; r < rows; ++r) {
-    const size_t weight_row = static_cast<size_t>(r) * columns;
-    const size_t scale_row = static_cast<size_t>(r) * blocks_per_row;
-    for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
-      const float scale = scales[scale_row + blk];
-      const int64_t k0 = blk * block;
-      const int64_t k1 = k0 + block;
-      for (int64_t k = k0; k < k1; ++k) {
-        const size_t idx = weight_row + k;
-        const uint8_t byte = packed[idx / 2];
-        const uint8_t nibble = (idx % 2 == 0) ? (byte & 0x0Fu) : (byte >> 4);
-        const int q = nibble >= 8 ? static_cast<int>(nibble) - 16
-                                  : static_cast<int>(nibble);
-        out[idx] = FloatToHalfBits(scale * static_cast<float>(q));
-      }
-    }
-  }
 }
 
 // Optimization switch (default ON under diffusion + FP32 activations; =0 rolls

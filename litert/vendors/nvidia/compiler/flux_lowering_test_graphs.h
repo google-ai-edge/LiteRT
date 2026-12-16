@@ -82,8 +82,6 @@ inline constexpr char kGemmType[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE";
 inline constexpr char kGemmShift[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT";
-inline constexpr char kDenseWeights[] =
-    "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS";
 inline constexpr char kFp16Attention[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION";
 inline constexpr char kHybridInputs[] =

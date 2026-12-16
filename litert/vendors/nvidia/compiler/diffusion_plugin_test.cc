@@ -231,18 +231,6 @@ TEST_F(DiffusionPluginTest, GemmShiftVariableChangesTheCacheKey) {
   EXPECT_NE(shift0, shift8);
 }
 
-TEST_F(DiffusionPluginTest, DenseWeightsVariableChangesTheCacheKey) {
-  const std::string aot_dir = testing::TempDir();
-  ScopedEnv unset_dense(litert::nvidia::kDiffusionDenseWeightsEnv, nullptr);
-  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
-  std::string dense_on;
-  {
-    ScopedEnv s(litert::nvidia::kDiffusionDenseWeightsEnv, "1");
-    dense_on = SdkVersion("diffusion", aot_dir.c_str());
-  }
-  EXPECT_NE(base, dense_on);
-}
-
 TEST_F(DiffusionPluginTest, Fp16AttentionVariableChangesTheCacheKey) {
   const std::string aot_dir = testing::TempDir();
   ScopedEnv unset_attn(litert::nvidia::kDiffusionFp16AttentionEnv, nullptr);

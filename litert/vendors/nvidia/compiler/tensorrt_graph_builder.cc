@@ -15136,40 +15136,6 @@ class TensorRtGraphBuilder {
       const Op& op, const NativeBlockwiseInt4& match,
       const std::vector<float>& block_scales) {
     const nvinfer1::DataType product_type = DiffusionGemmDataType();
-    if (UseDiffusionDenseWeights(std::getenv(kPartitionPolicyEnv),
-                                 Fp16ActivationsEnabled(),
-                                 std::getenv(kDiffusionDenseWeightsEnv))) {
-      const Tensor weight_tensor = op.Inputs()[1];
-      const auto raw_bytes = weight_tensor.Weights().Bytes();
-      const size_t num_elements =
-          static_cast<size_t>(match.rows) * static_cast<size_t>(match.columns);
-      owned_weights_.emplace_back(num_elements * sizeof(uint16_t));
-      auto& storage = owned_weights_.back();
-      DequantizeBlockwiseInt4ToFp16(
-          reinterpret_cast<const uint8_t*>(raw_bytes.data()), match.rows,
-          match.columns, match.block, block_scales,
-          reinterpret_cast<uint16_t*>(storage.data()));
-      nvinfer1::Dims weight_dims{};
-      weight_dims.nbDims = 2;
-      weight_dims.d[0] = match.rows;
-      weight_dims.d[1] = match.columns;
-      nvinfer1::Weights trt_weights{nvinfer1::DataType::kHALF, storage.data(),
-                                    static_cast<int64_t>(num_elements)};
-      auto* constant = network_->addConstant(weight_dims, trt_weights);
-      if (constant == nullptr || constant->getOutput(0) == nullptr) {
-        return Error(kLiteRtStatusErrorCompilation,
-                     "Failed to add dense FP16 weight constant");
-      }
-      const std::string name = "diffusion_dense_fp16_weights_" +
-                               std::to_string(weight_tensor.TensorIndex());
-      LITERT_RETURN_IF_ERROR(RegisterRefitWeight(trt_weights, name));
-      constant->getOutput(0)->setName(KeepName(UniqueName(name)));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* weights, AddCastTensor(constant->getOutput(0), product_type));
-      return LowerDiffusionProductFullyConnected(
-          op, weights, product_type, match.columns,
-          /*allow_hybrid_inputs=*/true);
-    }
     LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(op.Inputs()[1]));
     if (weights->getType() != nvinfer1::DataType::kINT4) {
       return Error(kLiteRtStatusErrorCompilation,
