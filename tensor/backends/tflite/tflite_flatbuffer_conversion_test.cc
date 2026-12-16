@@ -585,6 +585,82 @@ TEST(SerializationTest, SignatureRetainsDisconnectedExplicitInput) {
               Not(nullptr));
 }
 
+TEST(SerializationTest, ExplicitSignatureOmitsUnusedMultiOutputSiblings) {
+  ModelFactory model_builder;
+  TensorTf scores({.name = "scores", .type = Type::kFP32, .shape = {4}});
+  TensorTf control({.name = "control", .type = Type::kI32, .shape = {1}});
+  std::vector<TensorTf> topk = TopK(scores, 2);
+  // Leave `topk[0]` (values) unused and expose only a consumer of `topk[1]`.
+  TensorTf one({.type = Type::kI32,
+                .shape = {1},
+                .buffer = OwningCpuBuffer::Copy<Type::kI32>({1})});
+  TensorTf out = Add(topk[1], one).SetName("out");
+  ASSERT_THAT(model_builder.AddSignature({scores, control}, {out}, "decode"),
+              IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  ASSERT_THAT(model->GetModel()->subgraphs(), Pointee(SizeIs(1)));
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  ASSERT_THAT(subgraph->outputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(model->GetModel()->signature_defs(), Pointee(SizeIs(1)));
+  const auto* sig = model->GetModel()->signature_defs()->Get(0);
+  std::vector<std::string> sig_inputs;
+  for (const auto* entry : *sig->inputs()) {
+    sig_inputs.push_back(entry->name()->str());
+  }
+  std::vector<std::string> sig_outputs;
+  for (const auto* entry : *sig->outputs()) {
+    sig_outputs.push_back(entry->name()->str());
+  }
+  EXPECT_THAT(sig_inputs, ElementsAre("scores", "control"));
+  EXPECT_THAT(sig_outputs, ElementsAre("out"));
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  TfLiteTensor* scores_tensor =
+      interpreter->input_tensor_by_signature("scores", "decode");
+  ASSERT_NE(scores_tensor, nullptr);
+  const float input_values[] = {1.0f, 5.0f, 3.0f, 4.0f};
+  std::memcpy(scores_tensor->data.f, input_values, sizeof(input_values));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+  const TfLiteTensor* out_tensor =
+      interpreter->output_tensor_by_signature("out", "decode");
+  ASSERT_NE(out_tensor, nullptr);
+  EXPECT_THAT(absl::MakeConstSpan(out_tensor->data.i32, 2), ElementsAre(2, 4));
+}
+
+TEST(SerializationTest, ExplicitSignaturePreservesRequestedOutputsInOrder) {
+  ModelFactory model_builder;
+  TensorTf scores({.name = "scores", .type = Type::kFP32, .shape = {4}});
+  std::vector<TensorTf> topk = TopK(scores, 2);
+  topk[0].SetName("values");
+  topk[1].SetName("indices");
+  ASSERT_THAT(
+      model_builder.AddSignature({scores}, {topk[1], scores, topk[0]}, "main"),
+      IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  ASSERT_THAT(subgraph->outputs(), Pointee(SizeIs(3)));
+  const auto* sig = model->GetModel()->signature_defs()->Get(0);
+  std::vector<std::string> sig_outputs;
+  for (const auto* entry : *sig->outputs()) {
+    sig_outputs.push_back(entry->name()->str());
+  }
+  EXPECT_THAT(sig_outputs, ElementsAre("indices", "scores", "values"));
+}
+
 TEST(SerializationTest, AddingAnEmptySubgraphFails) {
   ModelFactory model_builder;
   EXPECT_THAT(model_builder.AddSubgraph({}), Not(IsOk()));

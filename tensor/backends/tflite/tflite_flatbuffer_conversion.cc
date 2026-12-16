@@ -1020,7 +1020,8 @@ absl::Status ModelFactory::AddSignature(std::vector<TensorHandle> inputs,
                                         std::string name) {
   LRT_TENSOR_ASSIGN_OR_RETURN(
       const int subgraph_index,
-      AddSubgraph(std::move(inputs), std::move(outputs)));
+      AddSubgraphInternal(std::move(inputs), std::move(outputs),
+                          ImplicitOutputPolicy::kOmit));
   return AddSignatureDef(std::move(name), subgraph_index);
 }
 
