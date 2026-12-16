@@ -41,7 +41,6 @@ _DEPENDENCIES = {
     "spirv-tools/src": "CMakeLists.txt",
     "glslang/src": "CMakeLists.txt",
     "vulkan-headers/src": "CMakeLists.txt",
-    "vulkan-loader/src": "CMakeLists.txt",
     "vulkan-utility-libraries/src": "CMakeLists.txt",
     "webgpu-headers/src": "schema.json",
 }
