@@ -1668,11 +1668,31 @@ TEST(FluxLoweringGpuTest, Int8ProductsMatchReference) {
                                           actual.begin() + offset + kEdgeDim);
       const std::vector<float> ref_row(ref.begin() + offset,
                                        ref.begin() + offset + kEdgeDim);
-      if (r == 0 && !with_bias) {
+      if ((r == 0 || r == 1) && !with_bias) {
+        // Row 0 is all zeros and row 1 (magnitude <= 9e-14) is below the 1e-12
+        // scale floor, so INT8 activation quantization produces exact zeros
+        // with zero reference; assert exact zeros directly instead of calling
+        // CheckAgainstReference's non-zero reference guard.
+        size_t non_finite = 0;
+        float max_abs_ref = 0.0f;
+        float max_abs_err = 0.0f;
         for (int32_t o = 0; o < kEdgeDim; ++o) {
-          EXPECT_TRUE(std::isfinite(actual_row[o]));
-          EXPECT_NEAR(actual_row[o], 0.0f, 1e-6f);
+          max_abs_ref = std::max(max_abs_ref, std::fabs(ref_row[o]));
+          if (!std::isfinite(actual_row[o])) {
+            ++non_finite;
+            continue;
+          }
+          max_abs_err =
+              std::max(max_abs_err, std::fabs(actual_row[o] - ref_row[o]));
         }
+        std::printf(
+            "FLUX_GPU_CHECK case=\"int8_prod_edge bias=0 row=%d\" "
+            "max_abs_ref=%.6g max_abs_err=%.6g non_finite=%zu\n",
+            r, max_abs_ref, max_abs_err, non_finite);
+        std::fflush(stdout);
+        EXPECT_EQ(non_finite, 0u) << "row=" << r;
+        EXPECT_EQ(max_abs_ref, 0.0f) << "row=" << r;
+        EXPECT_EQ(max_abs_err, 0.0f) << "row=" << r;
       } else {
         CheckAgainstReference(std::string("int8_prod_edge bias=") +
                                   (with_bias ? "1" : "0") +

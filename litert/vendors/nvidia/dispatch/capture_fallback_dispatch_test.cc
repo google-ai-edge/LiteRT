@@ -231,6 +231,23 @@ class CaptureFallbackDispatchTest : public ::testing::Test {
   }
 
   CompiledArtifact CompileWithFp32Activations(LiteRtModelT& model) {
+    // Do not inherit partition policy or diffusion lowering switches from the
+    // caller environment: these graphs are compiled as plain FP32 graphs and
+    // gated against FP32/TF32 tolerances.
+    ScopedTestEnv policy_env("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY",
+                             nullptr);
+    ScopedTestEnv fp16_conv_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
+                                nullptr);
+    ScopedTestEnv fp16_islands_env(
+        "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS", nullptr);
+    ScopedTestEnv nchw_twins_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS",
+                                 nullptr);
+    ScopedTestEnv fold_int8_env(
+        "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS", nullptr);
+    ScopedTestEnv hybrid_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS",
+                             nullptr);
+    ScopedTestEnv int8_prod_env(
+        "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS", nullptr);
     ScopedTestEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "0");
     ScopedTestEnv aot_env("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR", nullptr);
     LiteRtCompilerPlugin plugin = nullptr;
