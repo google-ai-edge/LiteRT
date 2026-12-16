@@ -837,6 +837,9 @@ std::string BuildCompilerSdkVersion() {
       // =0: materialize large low-rank fan-out BATCH_MATMULs upfront instead
       // of computing single-slice consumers lazily.
       "LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
+      // fp16 or bf16: the type of the products over blockwise INT4 weights
+      // under the diffusion partition policy (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -15,8 +15,10 @@
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -373,6 +375,231 @@ TEST(NearestResizeTest, PlannedMappingReadsWhatTheTfLiteKernelReads) {
       }
     }
   }
+}
+
+TEST(DiffusionGemmTypeTest, ParsesTheVariable) {
+  EXPECT_STREQ(kDiffusionGemmTypeEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE");
+  for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+    const auto choice = ParseDiffusionGemmType(unset);
+    EXPECT_EQ(choice.type, DiffusionGemmType::kFp16);
+    EXPECT_FALSE(choice.is_set);
+    EXPECT_TRUE(choice.recognized);
+  }
+  {
+    const auto choice = ParseDiffusionGemmType("fp16");
+    EXPECT_EQ(choice.type, DiffusionGemmType::kFp16);
+    EXPECT_TRUE(choice.is_set);
+    EXPECT_TRUE(choice.recognized);
+  }
+  {
+    const auto choice = ParseDiffusionGemmType("bf16");
+    EXPECT_EQ(choice.type, DiffusionGemmType::kBf16);
+    EXPECT_TRUE(choice.is_set);
+    EXPECT_TRUE(choice.recognized);
+  }
+  // Anything else is not a type: the default, and the caller warns.
+  for (const char* other : {"FP16", "bf16 ", "fp32", "half", "1", "0"}) {
+    const auto choice = ParseDiffusionGemmType(other);
+    EXPECT_EQ(choice.type, DiffusionGemmType::kFp16) << other;
+    EXPECT_FALSE(choice.is_set) << other;
+    EXPECT_FALSE(choice.recognized) << other;
+  }
+}
+
+TEST(DiffusionGemmTypeTest, VariableDecidesElseTheActivations) {
+  const auto unset = ParseDiffusionGemmType(nullptr);
+  EXPECT_EQ(ResolveDiffusionGemmType(unset, DiffusionActivations::kFloat32),
+            DiffusionGemmType::kFp16);
+  EXPECT_EQ(ResolveDiffusionGemmType(unset, DiffusionActivations::kFp16),
+            DiffusionGemmType::kFp16);
+  EXPECT_EQ(ResolveDiffusionGemmType(unset, DiffusionActivations::kBf16),
+            DiffusionGemmType::kBf16);
+  // An unrecognized value behaves as unset.
+  const auto other = ParseDiffusionGemmType("fp32");
+  EXPECT_EQ(ResolveDiffusionGemmType(other, DiffusionActivations::kFloat32),
+            DiffusionGemmType::kFp16);
+  EXPECT_EQ(ResolveDiffusionGemmType(other, DiffusionActivations::kBf16),
+            DiffusionGemmType::kBf16);
+  for (const auto activations :
+       {DiffusionActivations::kFloat32, DiffusionActivations::kFp16,
+        DiffusionActivations::kBf16}) {
+    EXPECT_EQ(
+        ResolveDiffusionGemmType(ParseDiffusionGemmType("bf16"), activations),
+        DiffusionGemmType::kBf16);
+    EXPECT_EQ(
+        ResolveDiffusionGemmType(ParseDiffusionGemmType("fp16"), activations),
+        DiffusionGemmType::kFp16);
+  }
+}
+
+// Blockwise INT4 weights [rows, columns] with a stated block and scales
+// [rows, columns / block].
+BlockwiseInt4Facts Blockwise(int64_t rows, int64_t columns, int64_t block) {
+  BlockwiseInt4Facts facts;
+  facts.int4_constant = true;
+  facts.blockwise = true;
+  facts.block_size = block;
+  facts.dims = {rows, columns};
+  facts.scales_constant_float = true;
+  facts.scales_dims = {rows, columns / block};
+  return facts;
+}
+
+TEST(NativeBlockwiseInt4Test, TakesTheWeightsOfTheFluxExport) {
+  // Text encoder shards: blocks of 128.
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, Blockwise(9728, 2560, 128)),
+              Optional(NativeBlockwiseInt4{9728, 2560, 128}));
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, Blockwise(2560, 9728, 128)),
+              Optional(NativeBlockwiseInt4{2560, 9728, 128}));
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, Blockwise(1024, 2560, 128)),
+              Optional(NativeBlockwiseInt4{1024, 2560, 128}));
+  // Transformer chunks: blocks of 32.
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, Blockwise(27648, 3072, 32)),
+              Optional(NativeBlockwiseInt4{27648, 3072, 32}));
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, Blockwise(3072, 12288, 32)),
+              Optional(NativeBlockwiseInt4{3072, 12288, 32}));
+}
+
+TEST(NativeBlockwiseInt4Test, DeclinedWithoutTheDiffusionPolicy) {
+  EXPECT_EQ(MatchNativeBlockwiseInt4(false, Blockwise(9728, 2560, 128)),
+            std::nullopt);
+  EXPECT_EQ(MatchNativeBlockwiseInt4(false, Blockwise(3072, 3072, 32)),
+            std::nullopt);
+}
+
+TEST(NativeBlockwiseInt4Test, BlockFromTheShapeOfTheScales) {
+  BlockwiseInt4Facts facts = Blockwise(8, 96, 32);
+  facts.block_size = 0;
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, facts),
+              Optional(NativeBlockwiseInt4{8, 96, 32}));
+  // Scales that do not divide the columns imply no block.
+  facts.scales_dims = {8, 5};
+  EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  // One scale per row would be a block of all the columns.
+  facts.scales_dims = {8, 1};
+  EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+}
+
+TEST(NativeBlockwiseInt4Test, SmallestAndLargestBlocks) {
+  // A scale for each weight.
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, Blockwise(4, 64, 1)),
+              Optional(NativeBlockwiseInt4{4, 64, 1}));
+  // Two blocks to a row.
+  EXPECT_THAT(MatchNativeBlockwiseInt4(true, Blockwise(4, 64, 32)),
+              Optional(NativeBlockwiseInt4{4, 64, 32}));
+  // The block must be smaller than the columns.
+  EXPECT_EQ(MatchNativeBlockwiseInt4(true, Blockwise(4, 64, 64)), std::nullopt);
+}
+
+TEST(NativeBlockwiseInt4Test, DeclinedOutsideTheBlockScaledForm) {
+  const BlockwiseInt4Facts good = Blockwise(16, 256, 32);
+  ASSERT_TRUE(MatchNativeBlockwiseInt4(true, good).has_value());
+  {
+    BlockwiseInt4Facts facts = good;
+    facts.int4_constant = false;
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    BlockwiseInt4Facts facts = good;
+    facts.blockwise = false;
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    BlockwiseInt4Facts facts = good;
+    facts.has_zero_points = true;
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    BlockwiseInt4Facts facts = good;
+    facts.scales_constant_float = false;
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    // Weights that are not a matrix.
+    BlockwiseInt4Facts facts = good;
+    facts.dims = {16, 16, 16};
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+    facts.dims = {256};
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    // A block that does not divide the columns.
+    BlockwiseInt4Facts facts = good;
+    facts.block_size = 48;
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    // Scales of another shape than [rows, columns / block]: a block across
+    // rows ([rows / 2, columns / 16] has as many scales), a flat list, a
+    // stated block the scales disagree with.
+    BlockwiseInt4Facts facts = good;
+    facts.scales_dims = {8, 16};
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+    facts.scales_dims = {128};
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+    facts.scales_dims = {16, 4};
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    BlockwiseInt4Facts facts = good;
+    facts.block_size = -32;
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+  {
+    BlockwiseInt4Facts facts = good;
+    facts.dims = {0, 256};
+    facts.scales_dims = {0, 8};
+    EXPECT_EQ(MatchNativeBlockwiseInt4(true, facts), std::nullopt);
+  }
+}
+
+TEST(HalfBitsToFloatTest, KnownEncodings) {
+  EXPECT_EQ(HalfBitsToFloat(0x0000), 0.0f);
+  EXPECT_TRUE(std::signbit(HalfBitsToFloat(0x8000)));
+  EXPECT_EQ(HalfBitsToFloat(0x8000), 0.0f);
+  EXPECT_EQ(HalfBitsToFloat(0x3C00), 1.0f);
+  EXPECT_EQ(HalfBitsToFloat(0xC000), -2.0f);
+  EXPECT_EQ(HalfBitsToFloat(0x3800), 0.5f);
+  EXPECT_EQ(HalfBitsToFloat(0x3555), 0.333251953125f);
+  EXPECT_EQ(HalfBitsToFloat(0x7BFF), 65504.0f);          // Largest.
+  EXPECT_EQ(HalfBitsToFloat(0x0400), 6.103515625e-05f);  // Smallest normal.
+  EXPECT_EQ(HalfBitsToFloat(0x0001), 5.9604644775390625e-08f);  // 2^-24.
+  EXPECT_EQ(HalfBitsToFloat(0x03FF), 6.097555160522461e-05f);
+  EXPECT_TRUE(std::isinf(HalfBitsToFloat(0x7C00)));
+  EXPECT_TRUE(std::isinf(HalfBitsToFloat(0xFC00)));
+  EXPECT_LT(HalfBitsToFloat(0xFC00), 0.0f);
+  EXPECT_TRUE(std::isnan(HalfBitsToFloat(0x7E00)));
+}
+
+// Every FLOAT16 that is not a NaN is the value 2^(e - 15) * (1 + m / 1024),
+// or 2^-14 * m / 1024 for e = 0: computed here with ldexp.
+TEST(HalfBitsToFloatTest, EveryFiniteEncoding) {
+  for (uint32_t bits = 0; bits < 0x10000; ++bits) {
+    const int exponent = (bits >> 10) & 0x1F;
+    if (exponent == 0x1F) {
+      continue;
+    }
+    const int mantissa = bits & 0x3FF;
+    const float magnitude =
+        exponent == 0
+            ? std::ldexp(static_cast<float>(mantissa), -24)
+            : std::ldexp(static_cast<float>(1024 + mantissa), exponent - 25);
+    const float expected = (bits & 0x8000) != 0 ? -magnitude : magnitude;
+    ASSERT_EQ(HalfBitsToFloat(static_cast<uint16_t>(bits)), expected) << bits;
+  }
+}
+
+TEST(BlockScalesTest, UsableWhenFiniteAndPositive) {
+  EXPECT_TRUE(BlockScalesAreUsable({1.0f}));
+  EXPECT_TRUE(BlockScalesAreUsable({0.01f, 3.5f, 6.1e-5f}));
+  EXPECT_FALSE(BlockScalesAreUsable({}));
+  EXPECT_FALSE(BlockScalesAreUsable({0.01f, 0.0f}));
+  EXPECT_FALSE(BlockScalesAreUsable({0.01f, -0.5f}));
+  EXPECT_FALSE(
+      BlockScalesAreUsable({0.01f, std::numeric_limits<float>::infinity()}));
+  EXPECT_FALSE(
+      BlockScalesAreUsable({std::numeric_limits<float>::quiet_NaN(), 1.0f}));
 }
 
 }  // namespace

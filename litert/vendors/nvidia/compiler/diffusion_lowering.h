@@ -15,6 +15,7 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 #define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -250,6 +251,171 @@ inline int64_t NearestResizeSourceIndex(const NearestResizePlan& plan,
     return 0;
   }
   return index > in_size - 1 ? in_size - 1 : index;
+}
+
+// FULLY_CONNECTED over blockwise INT4 weights as TensorRT layers: the INT4
+// constant [rows, columns], a dequantize with one scale for each block of
+// `block` input dims of each row, and a matrix multiply. For blocks of any
+// size, where the CUDA kernels of the language model path take blocks of 32
+// only and need a GPU to build.
+
+// The element type the product is computed in
+// (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE): "fp16" or "bf16". The
+// activation is cast to it, the weights dequantize into it, a bias is added in
+// it, and the result is cast back to the type of the activations. FP16 is the
+// more precise (11 significant bits against 8) and overflows above 65504;
+// BF16 has the range of FP32. Read under the diffusion policy only.
+inline constexpr char kDiffusionGemmTypeEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE";
+
+enum class DiffusionGemmType { kFp16, kBf16 };
+
+struct DiffusionGemmTypeChoice {
+  DiffusionGemmType type = DiffusionGemmType::kFp16;
+  // The variable names a type.
+  bool is_set = false;
+  // False for a value that is neither unset nor a type: the caller warns and
+  // uses the default.
+  bool recognized = true;
+};
+
+// The choice `value` makes, the value of kDiffusionGemmTypeEnv (null or empty
+// when unset).
+inline DiffusionGemmTypeChoice ParseDiffusionGemmType(const char* value) {
+  DiffusionGemmTypeChoice choice;
+  if (value == nullptr || value[0] == '\0') {
+    return choice;
+  }
+  if (std::strcmp(value, "fp16") == 0) {
+    choice.is_set = true;
+  } else if (std::strcmp(value, "bf16") == 0) {
+    choice.type = DiffusionGemmType::kBf16;
+    choice.is_set = true;
+  } else {
+    choice.recognized = false;
+  }
+  return choice;
+}
+
+// The type of the activations of an engine, as far as the product type
+// depends on it.
+enum class DiffusionActivations { kFloat32, kFp16, kBf16 };
+
+// The product type: the one the variable names; without it, the type of
+// 16-bit activations, so that the product needs no cast, and FP16 for FP32
+// activations.
+inline DiffusionGemmType ResolveDiffusionGemmType(
+    const DiffusionGemmTypeChoice& choice, DiffusionActivations activations) {
+  if (choice.is_set) {
+    return choice.type;
+  }
+  return activations == DiffusionActivations::kBf16 ? DiffusionGemmType::kBf16
+                                                    : DiffusionGemmType::kFp16;
+}
+
+// What MatchNativeBlockwiseInt4 needs to know of the weights of a
+// FULLY_CONNECTED op.
+struct BlockwiseInt4Facts {
+  // An INT4 constant.
+  bool int4_constant = false;
+  // With blockwise quantization, and whether that has zero points.
+  bool blockwise = false;
+  bool has_zero_points = false;
+  // The block size the model states, 0 when it states none.
+  int64_t block_size = 0;
+  // The shape of the weights.
+  std::vector<int64_t> dims;
+  // The scales are a constant FLOAT16 or FLOAT32 tensor of this shape.
+  bool scales_constant_float = false;
+  std::vector<int64_t> scales_dims;
+};
+
+struct NativeBlockwiseInt4 {
+  int64_t rows = 0;     // Output channels.
+  int64_t columns = 0;  // Input dims.
+  int64_t block = 0;    // Input dims that share a scale, within a row.
+
+  friend bool operator==(const NativeBlockwiseInt4& a,
+                         const NativeBlockwiseInt4& b) {
+    return a.rows == b.rows && a.columns == b.columns && a.block == b.block;
+  }
+};
+
+// The weights as [rows, columns] with one scale per `block` input dims of a
+// row, or nullopt when they are not taken. Taken under the diffusion policy
+// only: constant INT4 weights of rank 2 with blockwise quantization and no
+// zero points, constant float scales of shape [rows, columns / block]. The
+// block is the one the model states, else the one the shape of the scales
+// implies; it divides the columns and is smaller than them (TensorRT's
+// requirement for block scales). The values of the scales are the caller's to
+// check (BlockScalesAreUsable).
+inline std::optional<NativeBlockwiseInt4> MatchNativeBlockwiseInt4(
+    bool diffusion_policy, const BlockwiseInt4Facts& facts) {
+  if (!diffusion_policy || !facts.int4_constant || !facts.blockwise ||
+      facts.has_zero_points || !facts.scales_constant_float ||
+      facts.dims.size() != 2 || facts.scales_dims.size() != 2) {
+    return std::nullopt;
+  }
+  NativeBlockwiseInt4 match;
+  match.rows = facts.dims[0];
+  match.columns = facts.dims[1];
+  const int64_t scales_per_row = facts.scales_dims[1];
+  if (match.rows <= 0 || match.columns <= 0 || scales_per_row <= 0 ||
+      facts.scales_dims[0] != match.rows || facts.block_size < 0) {
+    return std::nullopt;
+  }
+  if (facts.block_size > 0) {
+    match.block = facts.block_size;
+  } else if (match.columns % scales_per_row == 0) {
+    match.block = match.columns / scales_per_row;
+  } else {
+    return std::nullopt;
+  }
+  if (match.columns % match.block != 0 || match.block >= match.columns ||
+      match.columns / match.block != scales_per_row) {
+    return std::nullopt;
+  }
+  return match;
+}
+
+// The value of the FLOAT16 with bits `bits`.
+inline float HalfBitsToFloat(uint16_t bits) {
+  const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
+  uint32_t exponent = (bits >> 10) & 0x1Fu;
+  uint32_t mantissa = bits & 0x3FFu;
+  uint32_t result;
+  if (exponent == 0x1Fu) {
+    // Infinity or NaN.
+    result = sign | 0x7F800000u | (mantissa << 13);
+  } else if (exponent != 0) {
+    result = sign | ((exponent + 112) << 23) | (mantissa << 13);
+  } else if (mantissa == 0) {
+    result = sign;
+  } else {
+    // Subnormal: shift the leading one up to the hidden bit.
+    exponent = 113;
+    while ((mantissa & 0x400u) == 0) {
+      mantissa <<= 1;
+      --exponent;
+    }
+    result = sign | (exponent << 23) | ((mantissa & 0x3FFu) << 13);
+  }
+  float value;
+  std::memcpy(&value, &result, sizeof(value));
+  return value;
+}
+
+// Whether `scales` can scale a dequantize: every one finite and above zero.
+inline bool BlockScalesAreUsable(const std::vector<float>& scales) {
+  if (scales.empty()) {
+    return false;
+  }
+  for (const float scale : scales) {
+    if (!(scale > 0.0f) || !std::isfinite(scale)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace litert::nvidia
