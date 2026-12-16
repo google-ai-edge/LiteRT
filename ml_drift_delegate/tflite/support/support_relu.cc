@@ -27,6 +27,8 @@
 
 namespace litert::ml_drift::ir {
 
+constexpr int kMaxDims = 5;
+
 bool IsReluSupported(const TfLiteContext* absl_nonnull context,
                      const TfLiteNode* absl_nonnull node,
                      const TfLiteRegistration* absl_nonnull registration,
@@ -88,6 +90,12 @@ bool IsReluSupported(const TfLiteContext* absl_nonnull context,
       *error = "Missing TfLiteLeakyReluParams.";
       return false;
     }
+  }
+
+  // Check dims. Should <= kMaxDims.
+  if (!CheckTensorDims(input, /*min_dims=*/0, /*max_dims=*/kMaxDims,
+                       "inputs[0]", *error)) {
+    return false;
   }
 
   // Input and output shapes must be equal.

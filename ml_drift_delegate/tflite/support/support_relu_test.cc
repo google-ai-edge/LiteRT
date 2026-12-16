@@ -154,5 +154,41 @@ TEST_F(ReluOpTest, RejectsMismatchedInputOutputShapes) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
 }
 
+// Test suite for checking the number of dimensions.
+class DimsTest : public testing::Test {};
+
+TEST_F(DimsTest, Supports5d) {
+  StubContextBuilder context_builder;
+  const int in = context_builder.AddTensor(kDefaultDtype, {1, 2, 3, 4, 5});
+  const int out = context_builder.AddTensor(kDefaultDtype, {1, 2, 3, 4, 5});
+  context_builder.SetOp(kTfLiteBuiltinRelu, /*version=*/2, /*params=*/nullptr,
+                        /*inputs=*/{in}, /*outputs=*/{out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
+TEST_F(DimsTest, Supports0dScalar) {
+  StubContextBuilder context_builder;
+  const int in = context_builder.AddTensor(kDefaultDtype, {});
+  const int out = context_builder.AddTensor(kDefaultDtype, {});
+  context_builder.SetOp(kTfLiteBuiltinRelu, /*version=*/2, /*params=*/nullptr,
+                        /*inputs=*/{in}, /*outputs=*/{out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
+TEST_F(DimsTest, Rejects6d) {
+  StubContextBuilder context_builder;
+  const int in = context_builder.AddTensor(kDefaultDtype, {1, 2, 3, 4, 5, 6});
+  const int out = context_builder.AddTensor(kDefaultDtype, {1, 2, 3, 4, 5, 6});
+  context_builder.SetOp(kTfLiteBuiltinRelu, /*version=*/2, /*params=*/nullptr,
+                        /*inputs=*/{in}, /*outputs=*/{out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir
