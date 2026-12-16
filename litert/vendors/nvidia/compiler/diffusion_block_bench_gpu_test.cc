@@ -74,6 +74,7 @@ using ::litert::nvidia::TensorRtLogger;
 using ::litert::nvidia::flux_test::BlockWeightKind;
 using ::litert::nvidia::flux_test::BlockWeightKindName;
 using ::litert::nvidia::flux_test::kActivations;
+using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kPolicy;
@@ -117,27 +118,31 @@ struct BenchEnvironment {
   // Null: nothing is set.
   const char* variable;
   const char* value;
-  // Whether the set is of use only for BlockWeightKind::kFp8StaticQdq.
-  bool static_qdq_only;
+  // When set, the environment runs only for this weight kind.
+  std::optional<BlockWeightKind> only_for_kind;
   // Whether the outputs have to be finite.
   bool finite_outputs;
 };
 
 constexpr BenchEnvironment kBenchEnvironments[] = {
     // The plan as it is built today.
-    {"base", nullptr, nullptr, false, true},
+    {"base", nullptr, nullptr, std::nullopt, true},
     // No auxiliary streams: their effect on the time, and on what the
     // profiler attributes to each layer.
-    {"aux0", kMaxAuxStreams, "0", false, true},
+    {"aux0", kMaxAuxStreams, "0", std::nullopt, true},
     // Every activation in 16 bits: the ceiling of what typed values between
     // the products can win. The values of a real model overflow it.
-    {"half", kActivations, "1", false, false},
+    {"half", kActivations, "1", std::nullopt, false},
     // The cost of the power-of-two scales around the 16-bit products.
-    {"shift0", kGemmShift, "0", false, true},
+    {"shift0", kGemmShift, "0", std::nullopt, true},
     // Candidates: the products that share one Q/DQ pair fused, with one
     // quantize for the pair and with one per product.
-    {"qdq_shared1", kFp8QdqShared, "1", true, true},
-    {"qdq_shared2", kFp8QdqShared, "2", true, true},
+    {"qdq_shared1", kFp8QdqShared, "1", BlockWeightKind::kFp8StaticQdq, true},
+    {"qdq_shared2", kFp8QdqShared, "2", BlockWeightKind::kFp8StaticQdq, true},
+    // Candidates: per-row dynamic E4M3FN activation quantization on direct
+    // per-row FP8 products, one quantize per input (1) or per product (2).
+    {"fp8_dyn1", kFp8DynamicInputs, "1", BlockWeightKind::kFp8PerRow, true},
+    {"fp8_dyn2", kFp8DynamicInputs, "2", BlockWeightKind::kFp8PerRow, true},
 };
 
 class DeviceBuffer {
@@ -371,6 +376,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
   ScopedTestEnv no_activations(kActivations, nullptr);
   ScopedTestEnv no_shift(kGemmShift, nullptr);
   ScopedTestEnv no_shared_qdq(kFp8QdqShared, nullptr);
+  ScopedTestEnv no_fp8_dyn(kFp8DynamicInputs, nullptr);
   const bool build_only = absl::GetFlag(FLAGS_bench_build_only);
 
   size_t cases = 0;
@@ -382,8 +388,8 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
         std::unique_ptr<SingleStreamBlockGraph> graph;
         std::vector<std::vector<float>> inputs;
         for (const BenchEnvironment& environment : kBenchEnvironments) {
-          if (environment.static_qdq_only &&
-              kind != BlockWeightKind::kFp8StaticQdq) {
+          if (environment.only_for_kind.has_value() &&
+              kind != *environment.only_for_kind) {
             continue;
           }
           const std::string name = CaseName(size, blocks, kind, environment);

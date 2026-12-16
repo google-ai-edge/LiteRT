@@ -122,6 +122,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D` that computes in FP16 (`FP16_CONV` on), FP32 activations | Candidate, see "FP16 Islands" below: the values between FP16 convolutions stay FP16, the statistics of op-by-op norms stay FP32. Any other value, 16-bit activations, `FP16_CONV=0`, and a subgraph without such a convolution leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D`, FP32 activations | Candidate, see "NCHW Twins" below: the NHWC tensors between convolutions are held in NCHW, so that no transpose layer surrounds a convolution. Any other value, 16-bit activations, and a subgraph without a convolution leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED` | unset (off) | `1` or `2` to enable | Per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE` whose `DEQUANTIZE` feeds several direct `FLOAT8_E4M3FN` constant FCs and nothing else, where `FP8_QDQ` is on | Candidate, see "Shared FP8 Q/DQ" below: each of the FCs is fused as a single-consumer chain is, with one TensorRT quantize for the chain (`1`) or one per FC (`2`). Any other value, `FP8_QDQ=0`, 16-bit activations, and a chain with any other reader leave the plan unchanged. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` | unset (off) | `1` or `2` to enable | Direct `FLOAT8_E4M3FN` constant FCs with runtime `FLOAT32` input and no static FP8 Q/DQ chain, FP32/BF16 activations | Candidate, see "Dynamic Per-Row FP8 Inputs" below: dynamically quantizes each activation row by `s = max(max|x_row| / 448, 1e-12)` into TensorRT Q/DQ FP8 matmul with unit activation scale and rescales output rows by `s`, with one TensorRT quantize per input tensor (`1`) or one per FC (`2`). Any other value, FP16 activations, static Q/DQ chains, or other policies leave the plan unchanged. |
 
 ### FP16 Islands (candidate, default off)
 
@@ -238,6 +239,29 @@ fused chain the compile log reports, with or without the switch,
 fused, the products fused into them, and the chains with more than one
 product. The switch does not change `kDiffusionLoweringVersion`.
 
+### Dynamic Per-Row FP8 Inputs (candidate, default off)
+
+Direct `FLOAT8_E4M3FN` constant `FULLY_CONNECTED` ops exported without static
+activation `QUANTIZE -> DEQUANTIZE` pairs (per-row weight scales only) lower on
+the FP16 weight-dequantize path by default. With
+`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` set to `1` or `2` (under
+diffusion with FP32 or BF16 activations), each direct FP8 FC with a runtime
+unquantized `FLOAT32` input and no preceding `FLOAT8_E4M3FN` `DEQUANTIZE`
+dynamically quantizes each token row in `kFLOAT`:
+
+- `s = max(ReduceMax(Abs(x), last axis) / 448, 1e-12)` (computed once per
+  distinct input tensor `[M, K]`, matching per-token dynamic FP8 quantization);
+- `xq = IQuantize(x / s, scale 1.0, kFP8)`: added once per input tensor under
+  `1`, or once per FC under `2`;
+- private `IDequantize(xq, scale 1.0, kFLOAT)` and
+  `IDequantize(W_fp8, w_scale, kFLOAT)` feeding `MatrixMultiply` directly with
+  nothing between either dequantize and the product;
+- `out = product * s` before unflatten, cast, bias, and fused activation.
+
+When engaged, the compile log reports
+`diffusion FP8 dynamic inputs: inputs=<n> quantizes=<q> fused_fcs=<m>`. The
+switch does not change `kDiffusionLoweringVersion`.
+
 Separately, dispatch honors `LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0` (default
 enabled) to disable process-wide activation arena sharing for plans carrying
 `kTensorRtBytecodeFlagShareProcessArena`.
@@ -306,7 +330,9 @@ MLP-in reading one pair) and an environment set next to the diffusion policy
 (`base`: none; `aux0`: `LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=0`; `half`:
 `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=1`; `shift0`: `GEMM_SHIFT=0`; for the
 static form also `qdq_shared1` and `qdq_shared2`: `FP8_QDQ_SHARED=1` and
-`=2`). For each case it prints `FLUX_BENCH_BUILD` (plan bytes, build time),
+`=2`; for `fp8_per_row` also `fp8_dyn1` and `fp8_dyn2`:
+`FP8_DYNAMIC_INPUTS=1` and `=2`). For each case it prints `FLUX_BENCH_BUILD`
+(plan bytes, build time),
 `FLUX_BENCH` (median, minimum and maximum of 30 executions after 5 warm-up
 ones, auxiliary streams, non-finite outputs), one `FLUX_BENCH_LAYER` line per
 layer of one more execution under a profiler, slowest first, and the engine

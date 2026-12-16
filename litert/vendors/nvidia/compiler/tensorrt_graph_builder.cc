@@ -5882,6 +5882,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
     LogDiffusionFp16Islands();
     LogDiffusionNchwTwins();
+    LogDiffusionFp8DynamicInputs();
     LogExactFp32PathEnds();
     LogSharedStates();
     LogRotatedLinearSummary();
@@ -16063,6 +16064,17 @@ class TensorRtGraphBuilder {
                nchw_twin_map_.size(), nchw_twin_transposes_);
   }
 
+  void LogDiffusionFp8DynamicInputs() {
+    if (dynamic_fp8_fcs_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion FP8 dynamic inputs: "
+               "inputs=%zu quantizes=%zu fused_fcs=%zu",
+               dynamic_fp8_inputs_.size(), dynamic_fp8_quantizes_,
+               dynamic_fp8_fcs_);
+  }
+
   // Under FP16 islands: finds the norm cores of the subgraph
   // (AcceptsDiffusionNormCore), one behind each RSQRT of a group norm written
   // op by op. The apply op of a core lowers the whole core
@@ -16546,13 +16558,219 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
+  struct DynamicFp8ScaledInput {
+    // Flattened [M, K] FP32 normalized activation (x / s).
+    nvinfer1::ITensor* scaled = nullptr;
+    // [M, 1] FP32 per-row scale s = max(max|x_row| / 448, 1e-12).
+    nvinfer1::ITensor* row_scale = nullptr;
+    // Under FP8_DYNAMIC_INPUTS=1: the shared [M, K] kFP8 IQuantize output;
+    // null under =2 so each product adds its own quantize.
+    nvinfer1::ITensor* quantized = nullptr;
+  };
+
+  // Whether `op`'s activation input comes from a static FLOAT8_E4M3FN
+  // DEQUANTIZE (fused or unfused): dynamic per-row FP8 inputs apply only to
+  // direct FP8 products without a static Q/DQ chain.
+  static bool HasStaticFp8QdqInput(const Op& op) {
+    if (op.Inputs().empty()) {
+      return false;
+    }
+    const auto def = op.Inputs()[0].GetDefiningOp();
+    return def.HasValue() && def->Code() == kLiteRtOpCodeTflDequantize &&
+           def->Inputs().size() == 1 &&
+           def->Inputs()[0].ElementType() == litert::ElementType::Float8E4M3FN;
+  }
+
+  // Lowers a direct FLOAT8_E4M3FN constant FULLY_CONNECTED under
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS (1 or 2):
+  //   [Reshape(M, K)] -> Cast(kFLOAT) -> s = Max(ReduceMax(Abs(x))/448, 1e-12)
+  //   -> IQuantize(x / s, scale 1.0, kFP8) -> IDequantize(scale 1.0, kFLOAT)
+  //   -> MatrixMultiply <- IDequantize(weights_fp8, w_scale, kFLOAT)^T
+  //   -> Mul(s) -> [Unflatten] -> [Cast(result_type)] -> [Bias] -> [Act].
+  // Nothing sits between either IDequantize and the MatrixMultiply.
+  Expected<void> LowerDynamicFp8FullyConnected(
+      const Op& op, nvinfer1::ITensor* weights_dequantized,
+      int64_t expected_columns, DiffusionFp8DynamicInputs mode) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    const auto input_dims = input->getDimensions();
+    if (input_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for the input of a dynamic FP8 "
+                   "fully connected op: a layer before it was rejected");
+    }
+    if (input_dims.d[input_dims.nbDims - 1] != expected_columns) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Dynamic FP8 fully connected input width does not match "
+                   "weights");
+    }
+    const bool flatten_input = input_dims.nbDims != 2;
+    auto it = dynamic_fp8_inputs_.find(op.Inputs()[0].Get());
+    if (it == dynamic_fp8_inputs_.end()) {
+      nvinfer1::ITensor* act = input;
+      if (flatten_input) {
+        nvinfer1::Dims flat{};
+        flat.nbDims = 2;
+        flat.d[0] = 1;
+        for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+          if (input_dims.d[i] <= 0) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Dynamic FP8 fully connected requires static input "
+                         "dimensions");
+          }
+          flat.d[0] *= input_dims.d[i];
+        }
+        flat.d[1] = expected_columns;
+        LITERT_ASSIGN_OR_RETURN(act, ReshapeTensor(act, flat));
+      }
+      LITERT_ASSIGN_OR_RETURN(act,
+                              AddCastTensor(act, nvinfer1::DataType::kFLOAT));
+      auto* abs_layer =
+          network_->addUnary(*act, nvinfer1::UnaryOperation::kABS);
+      if (abs_layer == nullptr || abs_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 abs layer");
+      }
+      auto* max_layer = network_->addReduce(
+          *abs_layer->getOutput(0), nvinfer1::ReduceOperation::kMAX,
+          /*reduceAxes=*/uint32_t{1} << 1, /*keepDimensions=*/true);
+      if (max_layer == nullptr || max_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 row-max reduction");
+      }
+      nvinfer1::Dims scalar_2d{};
+      scalar_2d.nbDims = 2;
+      scalar_2d.d[0] = 1;
+      scalar_2d.d[1] = 1;
+      const std::string prefix = "diffusion_fp8_dyn_" +
+                                 std::to_string(op.Inputs()[0].TensorIndex()) +
+                                 "_";
+      const float fp8_max = kFp8E4M3FnMax;
+      const float min_scale = kFp8DynamicMinScale;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_448,
+          AddFloatConstant(absl::MakeConstSpan(&fp8_max, 1), scalar_2d,
+                           prefix + "448", nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_min,
+          AddFloatConstant(absl::MakeConstSpan(&min_scale, 1), scalar_2d,
+                           prefix + "min_scale", nvinfer1::DataType::kFLOAT));
+      auto* raw_scale =
+          network_->addElementWise(*max_layer->getOutput(0), *c_448,
+                                   nvinfer1::ElementWiseOperation::kDIV);
+      if (raw_scale == nullptr || raw_scale->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 scale division");
+      }
+      auto* row_scale =
+          network_->addElementWise(*raw_scale->getOutput(0), *c_min,
+                                   nvinfer1::ElementWiseOperation::kMAX);
+      if (row_scale == nullptr || row_scale->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 scale clamp");
+      }
+      auto* scaled = network_->addElementWise(
+          *act, *row_scale->getOutput(0), nvinfer1::ElementWiseOperation::kDIV);
+      if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 input normalization");
+      }
+      it = dynamic_fp8_inputs_
+               .emplace(op.Inputs()[0].Get(),
+                        DynamicFp8ScaledInput{scaled->getOutput(0),
+                                              row_scale->getOutput(0), nullptr})
+               .first;
+    }
+    DynamicFp8ScaledInput& entry = it->second;
+    nvinfer1::Dims scalar_0d{};
+    scalar_0d.nbDims = 0;
+    const float one = 1.0f;
+    const std::string out_tag = std::to_string(op.Outputs()[0].TensorIndex());
+    nvinfer1::ITensor* act_q = nullptr;
+    if (mode == DiffusionFp8DynamicInputs::kOneQuantize &&
+        entry.quantized != nullptr) {
+      act_q = entry.quantized;
+    } else {
+      LITERT_ASSIGN_OR_RETURN(
+          auto* q_scale,
+          AddFloatConstant(absl::MakeConstSpan(&one, 1), scalar_0d,
+                           "diffusion_fp8_dyn_q_scale_" + out_tag,
+                           nvinfer1::DataType::kFLOAT));
+      auto* q_layer = network_->addQuantize(*entry.scaled, *q_scale,
+                                            nvinfer1::DataType::kFP8);
+      if (q_layer == nullptr || q_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 quantize layer");
+      }
+      act_q = q_layer->getOutput(0);
+      ++dynamic_fp8_quantizes_;
+      if (mode == DiffusionFp8DynamicInputs::kOneQuantize) {
+        entry.quantized = act_q;
+      }
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* dq_scale,
+        AddFloatConstant(absl::MakeConstSpan(&one, 1), scalar_0d,
+                         "diffusion_fp8_dyn_dq_scale_" + out_tag,
+                         nvinfer1::DataType::kFLOAT));
+    auto* dq_layer =
+        network_->addDequantize(*act_q, *dq_scale, nvinfer1::DataType::kFLOAT);
+    if (dq_layer == nullptr || dq_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT dynamic FP8 dequantize layer");
+    }
+    auto* product = network_->addMatrixMultiply(
+        *dq_layer->getOutput(0), nvinfer1::MatrixOperation::kNONE,
+        *weights_dequantized, nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (product == nullptr || product->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT dynamic FP8 matrix multiply");
+    }
+    auto* rescaled =
+        network_->addElementWise(*product->getOutput(0), *entry.row_scale,
+                                 nvinfer1::ElementWiseOperation::kPROD);
+    if (rescaled == nullptr || rescaled->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT dynamic FP8 row rescale layer");
+    }
+    nvinfer1::ITensor* out = rescaled->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    if (flatten_input) {
+      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
+    }
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
+    if (op.Inputs().size() == 3) {
+      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, result_type));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
+      auto* sum = network_->addElementWise(
+          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 fully connected bias");
+      }
+      out = sum->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
+    ++dynamic_fp8_fcs_;
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
   // FULLY_CONNECTED over direct FLOAT8_E4M3FN constant weights [O, K] under
   // the diffusion policy (IsDiffusionDirectFp8FullyConnected): rejects any
   // E4M3FN NaN encoding (0x7F/0xFF) at build time naming the tensor, adds the
   // kFP8 constant and TensorRT dequantize in the C6 product type (scale type
   // follows the output type, axis 0 when per channel), and finishes via
-  // LowerFusedFp8QdqFullyConnected (when N14 matched) or
-  // LowerDiffusionProductFullyConnected.
+  // LowerFusedFp8QdqFullyConnected (when N14 matched),
+  // LowerDynamicFp8FullyConnected (when FP8_DYNAMIC_INPUTS is enabled and
+  // there is no static Q/DQ chain), or LowerDiffusionProductFullyConnected.
   Expected<void> LowerDirectFp8FullyConnected(const Op& op) {
     const Tensor weight_tensor = op.Inputs()[1];
     const auto raw_bytes = weight_tensor.Weights().Bytes();
@@ -16589,6 +16807,27 @@ class TensorRtGraphBuilder {
           AddDequantizeTensor(weight_tensor, weights, kQdqDequantType));
       return LowerFusedFp8QdqFullyConnected(op, fused->second, dequantized,
                                             kQdqDequantType, weight_dims.d[1]);
+    }
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const DiffusionActivations activations = CurrentDiffusionActivations();
+    const char* dynamic_env = std::getenv(kDiffusionFp8DynamicInputsEnv);
+    const Tensor input_tensor = op.Inputs()[0];
+    Fp8DynamicInputFacts dynamic_facts;
+    dynamic_facts.input_runtime_float32 =
+        !input_tensor.HasWeights() &&
+        input_tensor.ElementType() == litert::ElementType::Float32;
+    dynamic_facts.input_unquantized =
+        input_tensor.QTypeId() == kLiteRtQuantizationNone;
+    dynamic_facts.has_static_qdq_chain = HasStaticFp8QdqInput(op);
+    if (AcceptsFp8DynamicInputs(policy, activations, dynamic_env,
+                                dynamic_facts)) {
+      constexpr nvinfer1::DataType kQdqDequantType = nvinfer1::DataType::kFLOAT;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* dequantized,
+          AddDequantizeTensor(weight_tensor, weights, kQdqDequantType));
+      return LowerDynamicFp8FullyConnected(
+          op, dequantized, weight_dims.d[1],
+          PlanDiffusionFp8DynamicInputs(policy, activations, dynamic_env));
     }
     const nvinfer1::DataType product_type = DiffusionGemmDataType();
     LITERT_ASSIGN_OR_RETURN(
@@ -26756,6 +26995,12 @@ class TensorRtGraphBuilder {
   // for the products of the chain after the first.
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*>
       shared_fp8_qdq_quantizes_;
+  // Under LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: per-input
+  // normalized [M, K] activation, [M, 1] row scale, and (under =1) shared
+  // kFP8 IQuantize output, keyed by the model's input tensor.
+  std::unordered_map<LiteRtTensor, DynamicFp8ScaledInput> dynamic_fp8_inputs_;
+  size_t dynamic_fp8_fcs_ = 0;
+  size_t dynamic_fp8_quantizes_ = 0;
   bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode

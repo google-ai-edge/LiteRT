@@ -1454,6 +1454,128 @@ TEST(Fp8QdqTest, SharedChainNeedsEveryDequantizeUseToBeAProduct) {
   EXPECT_TRUE(accepts(single, "1"));
 }
 
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: candidate, off unless
+// "1" or "2", under diffusion + FP32/BF16 activations only.
+TEST(Fp8DynamicInputsTest, PlannedOnlyUnderDiffusionFullRangeWithOneOrTwo) {
+  EXPECT_STREQ(kDiffusionFp8DynamicInputsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS");
+  using Mode = DiffusionFp8DynamicInputs;
+  struct Case {
+    const char* policy;
+    DiffusionActivations activations;
+    const char* env;
+    Mode expected;
+  };
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  const DiffusionActivations bf16 = DiffusionActivations::kBf16;
+  const DiffusionActivations fp16 = DiffusionActivations::kFp16;
+  const Case cases[] = {
+      {"diffusion", fp32, nullptr, Mode::kOff},
+      {"diffusion", fp32, "", Mode::kOff},
+      {"diffusion", fp32, "0", Mode::kOff},
+      {"diffusion", fp32, "1", Mode::kOneQuantize},
+      {"diffusion", fp32, "2", Mode::kQuantizePerProduct},
+      {"diffusion", bf16, "1", Mode::kOneQuantize},
+      {"diffusion", bf16, "2", Mode::kQuantizePerProduct},
+      {"diffusion", fp32, "3", Mode::kOff},
+      {"diffusion", fp32, "true", Mode::kOff},
+      {"diffusion", fp32, " 1", Mode::kOff},
+      {"diffusion", fp16, "1", Mode::kOff},
+      {"diffusion", fp16, "2", Mode::kOff},
+      {nullptr, fp32, "1", Mode::kOff},
+      {"", fp32, "1", Mode::kOff},
+      {"all", fp32, "1", Mode::kOff},
+      {"safe", fp32, "2", Mode::kOff},
+      {"gemma4", fp32, "1", Mode::kOff},
+  };
+  for (const Case& c : cases) {
+    EXPECT_EQ(PlanDiffusionFp8DynamicInputs(c.policy, c.activations, c.env),
+              c.expected)
+        << (c.policy == nullptr ? "<null>" : c.policy)
+        << " env=" << (c.env == nullptr ? "<null>" : c.env);
+  }
+}
+
+TEST(Fp8DynamicInputsTest, AcceptsOnlyRuntimeUnquantizedFloatWithoutStaticQdq) {
+  Fp8DynamicInputFacts valid;
+  valid.input_runtime_float32 = true;
+  valid.input_unquantized = true;
+  valid.has_static_qdq_chain = false;
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, "1", valid));
+  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, "2", valid));
+  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kBf16,
+                                      "1", valid));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "3", "true"}) {
+    EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, off, valid));
+  }
+  EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kFp16,
+                                       "1", valid));
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(AcceptsFp8DynamicInputs(pol, fp32, "1", valid));
+  }
+  {
+    Fp8DynamicInputFacts f = valid;
+    f.input_runtime_float32 = false;
+    EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, "1", f));
+  }
+  {
+    Fp8DynamicInputFacts f = valid;
+    f.input_unquantized = false;
+    EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, "1", f));
+  }
+  {
+    Fp8DynamicInputFacts f = valid;
+    f.has_static_qdq_chain = true;
+    EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, "1", f));
+    EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, "2", f));
+  }
+}
+
+TEST(Fp8DynamicInputsTest, RowScaleAndReferenceHandleZeroOutlierAndWideRange) {
+  // Empty and zero rows clamp to kFp8DynamicMinScale (1e-12).
+  EXPECT_FLOAT_EQ(ComputeFp8DynamicRowScale(nullptr, 0), kFp8DynamicMinScale);
+  const std::vector<float> zero_row = {0.0f, 0.0f, 0.0f, 0.0f};
+  EXPECT_FLOAT_EQ(ComputeFp8DynamicRowScale(zero_row.data(), zero_row.size()),
+                  kFp8DynamicMinScale);
+  // Tiny row below 448 * 1e-12 also clamps to 1e-12.
+  const std::vector<float> tiny_row = {1e-15f, -2e-15f, 0.0f, 5e-16f};
+  EXPECT_FLOAT_EQ(ComputeFp8DynamicRowScale(tiny_row.data(), tiny_row.size()),
+                  kFp8DynamicMinScale);
+  // Exact 448 maximum gives unit scale and exact representable round-trip.
+  const std::vector<float> unit_row = {-448.0f, 224.0f, 1.5f, 0.0f};
+  EXPECT_FLOAT_EQ(ComputeFp8DynamicRowScale(unit_row.data(), unit_row.size()),
+                  1.0f);
+
+  // Four rows: zero, small (1e-3), large (1e3, 1e6x ratio), and outlier (1e6).
+  const std::vector<float> input = {
+      0.0f,      0.0f,     0.0f,     0.0f,  // row 0: zero
+      -4.48e-4f, 2.24e-4f, 1.12e-4f, 0.0f,  // row 1: max 4.48e-4 -> s = 1e-6
+      4.48e2f,   -2.24e2f, 1.12e2f,  0.0f,  // row 2: max 448     -> s = 1.0
+      1.0e6f,    -1.0f,    0.0f,     2.0f,  // row 3: large outlier
+  };
+  std::vector<float> out(input.size(), -1.0f);
+  std::vector<float> scales(4, 0.0f);
+  QuantizeDequantizeFp8DynamicRows(input.data(), /*rows=*/4, /*columns=*/4,
+                                   out.data(), scales.data());
+  EXPECT_FLOAT_EQ(scales[0], 1e-12f);
+  EXPECT_NEAR(scales[1], 1e-6f, 1e-11f);
+  EXPECT_FLOAT_EQ(scales[2], 1.0f);
+  EXPECT_NEAR(scales[3], 1.0e6f / 448.0f, 1e-1f);
+  for (int k = 0; k < 4; ++k) {
+    EXPECT_FLOAT_EQ(out[k], 0.0f);
+  }
+  // Row 1 and row 2 differ by 1e6 yet both round-trip accurately.
+  EXPECT_NEAR(out[4], -4.48e-4f, 1e-8f);
+  EXPECT_NEAR(out[5], 2.24e-4f, 1e-8f);
+  EXPECT_FLOAT_EQ(out[8], 448.0f);
+  EXPECT_FLOAT_EQ(out[9], -224.0f);
+  // Row 3 outlier is preserved without clipping.
+  EXPECT_NEAR(out[12], 1.0e6f, 1.0f);
+}
+
 TEST(Fp16ConvTest, DefaultOnUnderDiffusionFp32OrBf16ActivationsWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp16ConvEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV");

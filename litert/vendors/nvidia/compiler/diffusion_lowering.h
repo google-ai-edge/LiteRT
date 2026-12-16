@@ -970,6 +970,98 @@ inline bool AcceptsFp8QdqActivation(const char* policy,
          !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 
+// Candidate switch (off unless "1" or "2"): on a direct FLOAT8_E4M3FN
+// constant FULLY_CONNECTED with FLOAT32 input and no static FP8 Q/DQ chain,
+// dynamically quantizes each activation row into E4M3FN using its per-row
+// maximum (s = max(max|x_row| / 448, 1e-12)), runs the product in TensorRT's
+// Q/DQ FP8 matmul topology with unit activation scale, and rescales each
+// output row by s before bias and fused activation.
+//   "1": one TensorRT quantize (and row scale) per distinct input tensor,
+//        with a private dequantize per product.
+//   "2": one row scale per distinct input tensor, and a private quantize
+//        and dequantize per product.
+// Acts only under the diffusion policy with FP32 or BF16 activations; any
+// other value, FP16 activations, or another policy leaves the plan unchanged.
+inline constexpr char kDiffusionFp8DynamicInputsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS";
+
+inline constexpr float kFp8E4M3FnMax = 448.0f;
+inline constexpr float kFp8DynamicMinScale = 1e-12f;
+
+enum class DiffusionFp8DynamicInputs {
+  kOff,
+  kOneQuantize,
+  kQuantizePerProduct,
+};
+
+inline DiffusionFp8DynamicInputs PlanDiffusionFp8DynamicInputs(
+    const char* policy, DiffusionActivations activations,
+    const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      !SupportsDiffusionFullRangeActivations(activations) ||
+      env_value == nullptr) {
+    return DiffusionFp8DynamicInputs::kOff;
+  }
+  if (std::strcmp(env_value, "1") == 0) {
+    return DiffusionFp8DynamicInputs::kOneQuantize;
+  }
+  if (std::strcmp(env_value, "2") == 0) {
+    return DiffusionFp8DynamicInputs::kQuantizePerProduct;
+  }
+  return DiffusionFp8DynamicInputs::kOff;
+}
+
+struct Fp8DynamicInputFacts {
+  bool input_runtime_float32 = false;
+  bool input_unquantized = false;
+  bool has_static_qdq_chain = false;
+};
+
+inline bool AcceptsFp8DynamicInputs(const char* policy,
+                                    DiffusionActivations activations,
+                                    const char* env_value,
+                                    const Fp8DynamicInputFacts& facts) {
+  return PlanDiffusionFp8DynamicInputs(policy, activations, env_value) !=
+             DiffusionFp8DynamicInputs::kOff &&
+         facts.input_runtime_float32 && facts.input_unquantized &&
+         !facts.has_static_qdq_chain;
+}
+
+// Per-row dynamic E4M3FN activation scale:
+//   s = max(max_k |row[k]| / 448, 1e-12).
+inline float ComputeFp8DynamicRowScale(const float* row, size_t columns) {
+  float max_abs = 0.0f;
+  for (size_t k = 0; k < columns; ++k) {
+    const float mag = std::fabs(row[k]);
+    if (mag > max_abs) {
+      max_abs = mag;
+    }
+  }
+  const float raw_scale = max_abs / kFp8E4M3FnMax;
+  return raw_scale > kFp8DynamicMinScale ? raw_scale : kFp8DynamicMinScale;
+}
+
+// Per-row dynamic E4M3FN fake-quantization reference: scales each row by
+// s = ComputeFp8DynamicRowScale(row), rounds x / s to E4M3FN (saturating at
+// +/-448), and writes float(q) * s into `out`. If `row_scales` is non-null,
+// writes `rows` per-row scales to it.
+inline void QuantizeDequantizeFp8DynamicRows(const float* input, size_t rows,
+                                             size_t columns, float* out,
+                                             float* row_scales = nullptr) {
+  for (size_t r = 0; r < rows; ++r) {
+    const float* src = input + r * columns;
+    float* dst = out + r * columns;
+    const float scale = ComputeFp8DynamicRowScale(src, columns);
+    if (row_scales != nullptr) {
+      row_scales[r] = scale;
+    }
+    for (size_t k = 0; k < columns; ++k) {
+      const uint8_t code = FloatToFp8E4M3FnBits(src[k] / scale);
+      dst[k] = Fp8E4M3FnBitsToFloat(code) * scale;
+    }
+  }
+}
+
 // Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
 // rolls back): converts constant FLOAT32 CONV_2D filter (and bias) weights to
 // FLOAT16 on the host, casts the NHWC-transposed input to FLOAT16 for the

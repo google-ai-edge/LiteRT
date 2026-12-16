@@ -74,6 +74,7 @@ using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp16Islands;
+using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
@@ -95,6 +96,7 @@ using ::litert::nvidia::flux_test::ResizeCase;
 using ::litert::nvidia::flux_test::ResnetBlockGraph;
 using ::litert::nvidia::flux_test::ResnetBlockOptions;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
+using ::litert::nvidia::flux_test::SharedDirectFp8ProductsGraph;
 using ::litert::nvidia::flux_test::SharedFp8QdqProductsGraph;
 using ::litert::nvidia::flux_test::SingleStreamBlockGraph;
 using ::litert::nvidia::flux_test::SingleStreamBlockShape;
@@ -1350,6 +1352,193 @@ TEST(FluxLoweringBuildTest, SharedFp8QdqNeedsProductsOnlyAndFp8Qdq) {
   }
 }
 
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS (candidate, off unless
+// 1 or 2): per-row dynamic E4M3FN activation quantization on direct FP8
+// constant FCs without a static Q/DQ chain, at [3072, 3072] x 1536 (single FC
+// and four FCs sharing one input). Unset, "0" and unrecognized values build
+// one plan (fingerprint compared against parent commit); 1 and 2 build
+// cleanly with weights kept in FP8 (plan bytes / FP8 weight bytes <= 1.05).
+// Static Q/DQ graphs, FP16 activations and other policies are untouched.
+TEST(FluxLoweringBuildTest, Fp8DynamicInputsBuild) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+
+  for (const bool per_channel : {true, false}) {
+    const std::string tag = std::string("fp8_dyn 1x3072x3072x1536 ") +
+                            (per_channel ? "per_channel" : "per_tensor");
+    SCOPED_TRACE(tag);
+    DirectFp8FullyConnectedGraph graph(kTokens, kRows, kColumns, per_channel);
+    ASSERT_TRUE(graph.Supported());
+    const double weight_bytes = static_cast<double>(graph.WeightBytes());
+
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+      ASSERT_FALSE(unset_plan.empty());
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"%s unset\" "
+          "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+          tag.c_str(), unset_plan.size(),
+          static_cast<double>(unset_plan.size()) / weight_bytes,
+          static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+      std::fflush(stdout);
+    }
+    for (const char* off : {"0", "", "3", "true"}) {
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, off);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan) << off;
+    }
+    for (const char* on : {"1", "2"}) {
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, on);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, unset_plan) << on;
+      const double ratio =
+          static_cast<double>(built->engine.size()) / weight_bytes;
+      EXPECT_LE(ratio, 1.05) << on;
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"%s =%s\" "
+          "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+          tag.c_str(), on, built->engine.size(), ratio,
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+    }
+  }
+
+  // Four [3072, 3072] per-channel direct FP8 FCs sharing one [1, 1536, 3072]
+  // input (q, k, v and MLP-in fanout).
+  {
+    SCOPED_TRACE("4x3072x3072x1536 shared input");
+    SharedDirectFp8ProductsGraph graph(kTokens, kRows, kColumns, /*products=*/4,
+                                       /*per_channel=*/true);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    const double weight_bytes = static_cast<double>(graph.WeightBytes());
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+      ASSERT_FALSE(unset_plan.empty());
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"fp8_dyn 4x3072x3072x1536 unset\" "
+          "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+          unset_plan.size(),
+          static_cast<double>(unset_plan.size()) / weight_bytes,
+          static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+      std::fflush(stdout);
+    }
+    std::vector<uint8_t> plan_one;
+    std::vector<uint8_t> plan_two;
+    for (const char* on : {"1", "2"}) {
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, on);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, unset_plan) << on;
+      const double ratio =
+          static_cast<double>(built->engine.size()) / weight_bytes;
+      EXPECT_LE(ratio, 1.05) << on;
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"fp8_dyn 4x3072x3072x1536 =%s\" "
+          "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+          on, built->engine.size(), ratio,
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+      if (std::string(on) == "1") {
+        plan_one = std::move(built->engine);
+      } else {
+        plan_two = std::move(built->engine);
+      }
+    }
+    EXPECT_NE(plan_one, plan_two);
+  }
+
+  // Biased + fused RELU, BF16 engages, FP16 activations / other policies /
+  // static Q/DQ chains stay byte-identical to unset.
+  {
+    SharedDirectFp8ProductsGraph biased(
+        /*tokens=*/16, /*rows=*/64, /*columns=*/64, /*products=*/2,
+        /*per_channel=*/true, /*with_bias=*/true,
+        tflite::ActivationFunctionType_RELU);
+    ASSERT_TRUE(biased.AllOpsSupported());
+    {
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, "1");
+      auto built = biased.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+    }
+    {
+      ScopedTestEnv bf16_act(kActivations, "bf16");
+      std::vector<uint8_t> bf16_unset;
+      {
+        ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+        auto built = biased.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        bf16_unset = std::move(built->engine);
+      }
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, "1");
+      auto built = biased.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, bf16_unset);
+    }
+    {
+      ScopedTestEnv fp16_act(kActivations, "1");
+      std::vector<uint8_t> fp16_unset;
+      {
+        ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+        auto built = biased.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        fp16_unset = std::move(built->engine);
+      }
+      for (const char* on : {"1", "2"}) {
+        ScopedTestEnv dyn_env(kFp8DynamicInputs, on);
+        auto built = biased.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_EQ(built->engine, fp16_unset) << on;
+      }
+    }
+    // Static Q/DQ chains (both single-consumer fused and multi-consumer
+    // unfused, and with FP8_QDQ=0) must not be touched by dynamic FP8 inputs.
+    for (const char* qdq_val : {static_cast<const char*>(nullptr), "0"}) {
+      ScopedTestEnv qdq_env(kFp8Qdq, qdq_val);
+      ScopedTestEnv shared_env(kFp8QdqShared, nullptr);
+      SharedFp8QdqProductsGraph static_shared(/*tokens=*/16, /*rows=*/64,
+                                              /*columns=*/64);
+      std::vector<uint8_t> unset;
+      {
+        ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+        auto built = static_shared.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        unset = std::move(built->engine);
+      }
+      for (const char* on : {"1", "2"}) {
+        ScopedTestEnv dyn_env(kFp8DynamicInputs, on);
+        auto built = static_shared.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_EQ(built->engine, unset) << on;
+      }
+    }
+    // NaN weight byte still fails at build time naming the tensor.
+    DirectFp8FullyConnectedGraph nan_graph(
+        /*tokens=*/16, /*rows=*/32, /*columns=*/32, /*per_channel=*/true,
+        /*with_bias=*/false, /*scale_override=*/std::nullopt, /*zero_point=*/0,
+        /*quantized_dim=*/0, /*inject_nan_byte=*/0x7F);
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, "1");
+    auto built = nan_graph.Build();
+    ASSERT_FALSE(built.HasValue());
+    EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));
+    EXPECT_THAT(built.Error().Message(), HasSubstr("NaN"));
+  }
+}
+
 // H4 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV, default on, =0 rolls back):
 // converts constant FLOAT32 CONV_2D filter/bias to FP16 on the host under
 // diffusion + FP32/BF16 activations (plan bytes shrink by ~half the filter
@@ -2080,6 +2269,7 @@ TEST(FluxLoweringBuildTest, SingleStreamBlockBuilds) {
   ScopedTestEnv act_env(kActivations, nullptr);
   ScopedTestEnv shift_env(kGemmShift, nullptr);
   ScopedTestEnv shared_env(kFp8QdqShared, nullptr);
+  ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
   constexpr char kMaxAuxStreams[] = "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS";
   ScopedTestEnv aux_env(kMaxAuxStreams, nullptr);
 
@@ -2097,16 +2287,18 @@ TEST(FluxLoweringBuildTest, SingleStreamBlockBuilds) {
     const char* name;
     const char* variable;
     const char* value;
-    // Whether the set is the shared Q/DQ switch.
-    bool shared_qdq;
+    // Non-nullopt when the set should change only that weight kind.
+    std::optional<BlockWeightKind> target_kind;
   };
   const Set sets[] = {
-      {"base", nullptr, nullptr, false},
-      {"aux0", kMaxAuxStreams, "0", false},
-      {"half", kActivations, "1", false},
-      {"shift0", kGemmShift, "0", false},
-      {"qdq_shared1", kFp8QdqShared, "1", true},
-      {"qdq_shared2", kFp8QdqShared, "2", true},
+      {"base", nullptr, nullptr, std::nullopt},
+      {"aux0", kMaxAuxStreams, "0", std::nullopt},
+      {"half", kActivations, "1", std::nullopt},
+      {"shift0", kGemmShift, "0", std::nullopt},
+      {"qdq_shared1", kFp8QdqShared, "1", BlockWeightKind::kFp8StaticQdq},
+      {"qdq_shared2", kFp8QdqShared, "2", BlockWeightKind::kFp8StaticQdq},
+      {"fp8_dyn1", kFp8DynamicInputs, "1", BlockWeightKind::kFp8PerRow},
+      {"fp8_dyn2", kFp8DynamicInputs, "2", BlockWeightKind::kFp8PerRow},
   };
 
   for (const BlockWeightKind kind :
@@ -2178,8 +2370,8 @@ TEST(FluxLoweringBuildTest, SingleStreamBlockBuilds) {
         std::fflush(stdout);
         if (set.variable == nullptr) {
           base = std::move(built->engine);
-        } else if (set.shared_qdq) {
-          if (kind == BlockWeightKind::kFp8StaticQdq) {
+        } else if (set.target_kind.has_value()) {
+          if (kind == *set.target_kind) {
             EXPECT_NE(built->engine, base);
           } else {
             EXPECT_EQ(built->engine, base);

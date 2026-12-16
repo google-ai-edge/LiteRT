@@ -82,6 +82,7 @@ using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp16Islands;
+using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
@@ -97,6 +98,7 @@ using ::litert::nvidia::flux_test::ResizeCase;
 using ::litert::nvidia::flux_test::ResnetBlockGraph;
 using ::litert::nvidia::flux_test::ResnetBlockOptions;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
+using ::litert::nvidia::flux_test::SharedDirectFp8ProductsGraph;
 using ::litert::nvidia::flux_test::SharedFp8QdqProductsGraph;
 using ::litert::nvidia::flux_test::SquaredDifferenceCase;
 using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
@@ -1409,6 +1411,137 @@ TEST(FluxLoweringGpuTest, SharedFp8QdqProductsMatchReference) {
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference(label + " small_clamp", actual, small_reference,
                           kFp16RelTol);
+  }
+}
+
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS (candidate, 1 and 2):
+// per-row dynamic E4M3FN activation quantization on direct FP8 constant FCs
+// (single [3072, 3072] x 1536, four shared-input [3072, 3072] x 1536, and
+// edge-case rows: zero row, tiny row hitting 1e-12 floor, rows differing by
+// 1e6 checked individually per row, and +/-90k..120k outlier rows).
+TEST(FluxLoweringGpuTest, Fp8DynamicInputsMatchReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+  constexpr int32_t kBaseRows = 8;
+  std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+  for (int32_t m = 0; m < kBaseRows; ++m) {
+    // Vary row scale by orders of magnitude across rows.
+    const float row_mag = (m % 2 == 0) ? 0.125f : 125.0f;
+    for (int32_t k = 0; k < kColumns; ++k) {
+      base_input[static_cast<size_t>(m) * kColumns + k] =
+          row_mag *
+          static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+    }
+  }
+  const std::vector<float> full_input =
+      Fp8QdqFullyConnectedGraph::RepeatBaseRows(base_input, kBaseRows, kTokens,
+                                                kColumns);
+
+  // Single [3072, 3072] per-channel FC.
+  {
+    DirectFp8FullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                       /*per_channel=*/true);
+    ASSERT_TRUE(graph.Supported());
+    const std::vector<float> reference =
+        graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
+    for (const char* mode : {"1", "2"}) {
+      const std::string label =
+          std::string("fp8_dyn_1x3072x3072x1536 mode=") + mode;
+      SCOPED_TRACE(label);
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {full_input}, reference.size(), &actual,
+                     label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+    }
+  }
+
+  // Four [3072, 3072] per-channel FCs sharing one [1, 1536, 3072] input.
+  {
+    SharedDirectFp8ProductsGraph graph(kTokens, kRows, kColumns, /*products=*/4,
+                                       /*per_channel=*/true);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    const std::vector<float> reference =
+        graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
+    for (const char* mode : {"1", "2"}) {
+      const std::string label =
+          std::string("fp8_dyn_4x3072x3072x1536 mode=") + mode;
+      SCOPED_TRACE(label);
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {full_input}, reference.size(), &actual,
+                     label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+    }
+  }
+
+  // Edge-case rows checked individually per row: zero row, tiny row hitting
+  // the 1e-12 floor, rows differing in magnitude by 1e6 (1e-3 vs 1e3), and
+  // rows with a single large outlier (> FP16 max 65504).
+  constexpr int32_t kEdgeRows = 8;
+  constexpr int32_t kSmallOut = 32;
+  constexpr int32_t kSmallCols = 64;
+  std::vector<float> edge_input(static_cast<size_t>(kEdgeRows) * kSmallCols,
+                                0.0f);
+  auto set_row = [&](int32_t r, float scale) {
+    for (int32_t k = 0; k < kSmallCols; ++k) {
+      edge_input[static_cast<size_t>(r) * kSmallCols + k] =
+          scale * static_cast<float>(((r * 13 + k * 7) % 19) - 9);
+    }
+  };
+  // Row 0: all zeros.
+  set_row(1, 1e-14f);  // hits 1e-12 min scale clamp
+  set_row(2, 1e-3f);   // small magnitude (1e6x smaller than row 3)
+  set_row(3, 1e3f);    // large magnitude (1e6x larger than row 2)
+  set_row(4, 1.0f);
+  edge_input[4 * kSmallCols + 3] = 90000.0f;  // single large positive outlier
+  set_row(5, 1.0f);
+  edge_input[5 * kSmallCols + 7] = -120000.0f;  // single large negative outlier
+  set_row(6, 0.25f);
+  set_row(7, 4.0f);
+
+  for (const bool with_bias : {false, true}) {
+    DirectFp8FullyConnectedGraph graph(kEdgeRows, kSmallOut, kSmallCols,
+                                       /*per_channel=*/true, with_bias);
+    const std::vector<float> reference = graph.DynamicReference(edge_input);
+    for (const char* mode : {"1", "2"}) {
+      const std::string prefix = std::string("fp8_dyn_edge bias=") +
+                                 (with_bias ? "1" : "0") + " mode=" + mode;
+      SCOPED_TRACE(prefix);
+      ScopedTestEnv dyn_env(kFp8DynamicInputs, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {edge_input}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      for (int32_t r = 0; r < kEdgeRows; ++r) {
+        const size_t offset = static_cast<size_t>(r) * kSmallOut;
+        const std::vector<float> actual_row(
+            actual.begin() + offset, actual.begin() + offset + kSmallOut);
+        const std::vector<float> ref_row(
+            reference.begin() + offset, reference.begin() + offset + kSmallOut);
+        if (r == 0 && !with_bias) {
+          for (int32_t o = 0; o < kSmallOut; ++o) {
+            EXPECT_TRUE(std::isfinite(actual_row[o]));
+            EXPECT_NEAR(actual_row[o], 0.0f, 1e-6f) << prefix << " row 0";
+          }
+        } else {
+          CheckAgainstReference(prefix + " row=" + std::to_string(r),
+                                actual_row, ref_row, kFp16RelTol);
+        }
+      }
+    }
   }
 }
 

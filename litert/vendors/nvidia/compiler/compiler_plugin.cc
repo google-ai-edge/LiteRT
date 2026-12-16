@@ -877,6 +877,10 @@ std::string BuildCompilerSdkVersion() {
       // one TensorRT quantize for the chain (1) or one per product (2)
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED",
+      // =1 or =2: per-row dynamic E4M3FN activation quantization on direct FP8
+      // constant FCs without a static Q/DQ chain, with one TensorRT quantize
+      // per input tensor (1) or one per product (2) (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
