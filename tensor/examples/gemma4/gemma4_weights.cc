@@ -113,14 +113,22 @@ absl::flat_hash_map<std::string, std::string> GetGemma4WeightMapping(
 absl::StatusOr<TensorHandle> Gemma4WeightHooks::OnNotFound(
     TensorMapping& mapping, absl::string_view model_name) {
   if (model_name == "lm_head.weight") {
-    return mapping.Get("model.embed_tokens.weight");
+    // A clone, not the embedding tensor itself: the hooks convert the LM head
+    // for the graph while the embedding table keeps the host format, and
+    // neither sees the other's buffer replaced.
+    LRT_TENSOR_ASSIGN_OR_RETURN(TensorHandle embed_tokens,
+                                mapping.Get("model.embed_tokens.weight"));
+    TensorHandle lm_head = embed_tokens.ShallowClone();
+    lm_head.SetName(std::string(model_name));
+    return lm_head;
   }
   return TensorMappingHooks::OnNotFound(mapping, model_name);
 }
 
 absl::Status FallbackBF16ToFp32Hooks::OnLoaded(absl::string_view model_name,
                                                TensorHandle& weight) {
-  if (weight.GetType() != Type::kBF16) {
+  if (weight.GetType() != Type::kBF16 ||
+      host_only_weights_.contains(model_name)) {
     return absl::OkStatus();
   }
   TRACE_EVENT(kTensorApiCategory, "FallbackBF16ToFp32");

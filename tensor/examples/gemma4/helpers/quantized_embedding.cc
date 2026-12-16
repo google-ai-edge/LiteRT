@@ -171,6 +171,39 @@ class Fp32GemmaEmbeddingTable : public GemmaEmbeddingTable {
   LockedBufferSpan<const float> locked_span_;
 };
 
+// Lookup for BF16 stored embeddings.
+//
+// The table stays BF16 (e.g. in the memory mapped checkpoint): only the rows
+// that are looked up are converted to FP32.
+class Bf16GemmaEmbeddingTable : public GemmaEmbeddingTable {
+ public:
+  Bf16GemmaEmbeddingTable(TensorHandle tensor, int vocab_size, int emb_dim,
+                          LockedBufferSpan<const bf16_t> locked_span)
+      : GemmaEmbeddingTable(std::move(tensor), vocab_size, emb_dim,
+                            Type::kBF16),
+        locked_span_(std::move(locked_span)) {}
+
+  absl::StatusOr<LockedBufferSpan<const float>> Lookup(
+      int32_t token_id) const override {
+    token_id = ClampTokenId(token_id);
+    auto buffer = std::make_unique<float[]>(emb_dim_);
+    LRT_TENSOR_RETURN_IF_ERROR(DecodeRow(token_id, 0, emb_dim_, buffer.get()));
+    return LockedBufferSpan<const float>(std::move(buffer), emb_dim_);
+  }
+
+ protected:
+  absl::Status DecodeRow(int32_t row, int col_start, int num_cols,
+                         float* dst) const override {
+    const bf16_t* src =
+        locked_span_.data() + static_cast<size_t>(row) * emb_dim_ + col_start;
+    std::copy_n(src, num_cols, dst);
+    return absl::OkStatus();
+  }
+
+ private:
+  LockedBufferSpan<const bf16_t> locked_span_;
+};
+
 // On-the-fly dequantizing embedding table implementation for INT4 and INT8.
 class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
  public:
@@ -478,9 +511,10 @@ GemmaEmbeddingTable::Create(TensorHandle tensor, int expected_emb_dim) {
         std::move(blockwise_quant), expected_zp_count);
   }
 
-  if (type != Type::kFP32) {
+  if (type != Type::kFP32 && type != Type::kBF16) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "Unquantized embedding table must be FP32, got ", ToString(type)));
+        "Unquantized embedding table must be FP32 or BF16, got ",
+        ToString(type)));
   }
 
   // Rows are `emb_dim` values apart.
@@ -492,7 +526,7 @@ GemmaEmbeddingTable::Create(TensorHandle tensor, int expected_emb_dim) {
   LRT_TENSOR_ASSIGN_OR_RETURN(
       const size_t expected_bytes,
       CheckedTableSize(vocab_size,
-                    static_cast<uint64_t>(emb_dim) * sizeof(float)));
+                       static_cast<uint64_t>(emb_dim) * (BitSize(type) / 8)));
   if (buffer_bytes < expected_bytes) {
     return absl::InvalidArgumentError(
         absl::StrCat("Embedding table buffer holds ", buffer_bytes,
@@ -500,6 +534,10 @@ GemmaEmbeddingTable::Create(TensorHandle tensor, int expected_emb_dim) {
   }
   LRT_TENSOR_ASSIGN_OR_RETURN(LockedBufferSpan<const std::byte> locked,
                               LockTable(buffer, expected_bytes));
+  if (type == Type::kBF16) {
+    return std::make_unique<Bf16GemmaEmbeddingTable>(
+        std::move(tensor), vocab_size, emb_dim, locked.As<const bf16_t>());
+  }
   return std::make_unique<Fp32GemmaEmbeddingTable>(
       std::move(tensor), vocab_size, emb_dim, locked.As<const float>());
 }

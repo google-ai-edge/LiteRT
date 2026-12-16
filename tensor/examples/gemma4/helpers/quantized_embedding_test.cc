@@ -18,6 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -186,6 +187,126 @@ TEST(QuantizedEmbeddingTest, Int4BlockwisePackedLookup) {
                                  0.5f, -1.0f, 6.0f, -8.0f,
                                  // row 1: [-8*1.0, 7*1.0, 0*0.25, -1*0.25]
                                  -8.0f, 7.0f, 0.0f, -0.25f}));
+}
+
+TEST(QuantizedEmbeddingTest, Bf16Lookup) {
+  // Vocab size = 3, num_layers = 2, per_layer_dim = 2. The values are exact in
+  // BF16.
+  const std::vector<bf16_t> data = {
+      1.0f,  -2.0f, 0.5f,   4.0f,    // row 0
+      -1.5f, 3.0f,  -0.25f, 8.0f,    // row 1
+      16.0f, 0.0f,  -32.0f, 0.125f,  // row 2
+  };
+  TensorHandle tensor({.name = "emb_bf16",
+                       .type = Type::kBF16,
+                       .shape = {3, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GemmaEmbeddingTable> table,
+      GemmaEmbeddingTable::Create(tensor, /*expected_emb_dim=*/4));
+  EXPECT_EQ(table->VocabSize(), 3);
+  EXPECT_EQ(table->EmbeddingDim(), 4);
+
+  const std::vector<int32_t> tokens = {2, 0};
+  std::vector<float> output(tokens.size() * 4);
+  ASSERT_THAT(table->Lookup(tokens, absl::MakeSpan(output)), IsOk());
+  EXPECT_THAT(output, ElementsAre(16.0f, 0.0f, -32.0f, 0.125f,  // row 2
+                                  1.0f, -2.0f, 0.5f, 4.0f));    // row 0
+
+  EXPECT_THAT(table->Lookup(/*token_id=*/1),
+              IsOkAndHolds(ElementsAre(-1.5f, 3.0f, -0.25f, 8.0f)));
+
+  EXPECT_THAT(
+      table->LookupPerLayer(/*token_id=*/1, /*num_layers=*/2,
+                            /*per_layer_dim=*/2),
+      IsOkAndHolds(ElementsAre(ElementsAre(-1.5f, 3.0f),
+                               ElementsAre(-0.25f, 8.0f))));
+
+  std::vector<std::vector<float>> output_per_layer(2,
+                                                   std::vector<float>(2 * 2));
+  ASSERT_THAT(table->LookupPerLayer(tokens, /*num_layers=*/2,
+                                    /*per_layer_dim=*/2,
+                                    absl::MakeSpan(output_per_layer)),
+              IsOk());
+  EXPECT_THAT(output_per_layer,
+              ElementsAre(ElementsAre(16.0f, 0.0f, 1.0f, -2.0f),
+                          ElementsAre(-32.0f, 0.125f, 0.5f, 4.0f)));
+}
+
+TEST(QuantizedEmbeddingTest, TruncatedBf16BufferIsRejected) {
+  const std::vector<bf16_t> data = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f};
+  TensorHandle tensor({.name = "emb_bf16_truncated",
+                       .type = Type::kBF16,
+                       .shape = {2, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 14 bytes, expected 16")));
+}
+
+TEST(QuantizedEmbeddingTest, Bf16OutOfRangeTokensUseRowZero) {
+  const std::vector<bf16_t> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  TensorHandle tensor({.name = "emb_bf16",
+                       .type = Type::kBF16,
+                       .shape = {2, 2},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+
+  EXPECT_THAT(table->Lookup(/*token_id=*/-1),
+              IsOkAndHolds(ElementsAre(1.0f, 2.0f)));
+  EXPECT_THAT(table->Lookup(/*token_id=*/2),
+              IsOkAndHolds(ElementsAre(1.0f, 2.0f)));
+  std::vector<float> output(2 * 2);
+  ASSERT_THAT(table->Lookup({7, 1}, absl::MakeSpan(output)), IsOk());
+  EXPECT_THAT(output, ElementsAre(1.0f, 2.0f, 3.0f, 4.0f));
+}
+
+TEST(QuantizedEmbeddingTest, Bf16SpecialValuesAreConverted) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const std::vector<bf16_t> data = {kInf, -kInf, -0.0f, 65280.0f};
+  TensorHandle tensor({.name = "emb_bf16",
+                       .type = Type::kBF16,
+                       .shape = {1, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(LockedBufferSpan<const float> row,
+                                  table->Lookup(/*token_id=*/0));
+  ASSERT_EQ(row.size(), 4);
+  EXPECT_EQ(row.data()[0], kInf);
+  EXPECT_EQ(row.data()[1], -kInf);
+  EXPECT_EQ(row.data()[2], 0.0f);
+  EXPECT_TRUE(std::signbit(row.data()[2]));
+  EXPECT_EQ(row.data()[3], 65280.0f);
+}
+
+TEST(QuantizedEmbeddingTest, Bf16ExpectedEmbeddingDimMismatchIsRejected) {
+  const std::vector<bf16_t> data = {1.0f, 2.0f, 3.0f, 4.0f,
+                                    5.0f, 6.0f, 7.0f, 8.0f};
+  TensorHandle tensor({.name = "emb_bf16",
+                       .type = Type::kBF16,
+                       .shape = {2, 4},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor, /*expected_emb_dim=*/8),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has 4 columns, expected 8")));
+}
+
+TEST(QuantizedEmbeddingTest, UnsupportedUnquantizedTypeIsRejected) {
+  const std::vector<fp16_t> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  TensorHandle tensor({.name = "emb_fp16",
+                       .type = Type::kFP16,
+                       .shape = {2, 2},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
+
+  EXPECT_THAT(GemmaEmbeddingTable::Create(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must be FP32 or BF16, got FP16")));
 }
 
 TEST(QuantizedEmbeddingTest, LookupPerLayer) {
@@ -363,6 +484,53 @@ TEST(QuantizedEmbeddingTest, Fp32LookupRowOffsetDoesNotOverflowInt32) {
     ASSERT_THAT(table->Lookup({token}, absl::MakeSpan(batch_row)), IsOk());
     EXPECT_EQ(batch_row.front(), static_cast<float>(token));
     EXPECT_EQ(batch_row.back(), -static_cast<float>(token));
+  }
+}
+
+TEST(QuantizedEmbeddingTest, Bf16LookupRowOffsetDoesNotOverflowInt32) {
+  // Same shape as `Fp32LookupRowOffsetDoesNotOverflowInt32`, for BF16 tables
+  // that stay in the memory mapped checkpoint.
+  constexpr int kVocabSize = 262144;
+  constexpr int kNumLayers = 42;
+  constexpr int kPerLayerDim = 256;
+  constexpr int kEmbDim = kNumLayers * kPerLayerDim;
+  constexpr size_t kNumValues = size_t{kVocabSize} * kEmbDim;
+  SparseMapping mapping(kNumValues * sizeof(bf16_t));
+  if (mapping.data() == nullptr) {
+    GTEST_SKIP() << "Can't reserve " << mapping.bytes() << " bytes.";
+  }
+  bf16_t* const values = static_cast<bf16_t*>(mapping.data());
+  // BF16 can't hold the token IDs exactly, so rows hold their (small) index in
+  // `tokens` instead.
+  const std::vector<int32_t> tokens = {199728, 199729, 236881, kVocabSize - 1};
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    bf16_t* row = values + static_cast<size_t>(tokens[i]) * kEmbDim;
+    row[0] = bf16_t(static_cast<float>(i + 1));
+    row[kEmbDim - 1] = bf16_t(-static_cast<float>(i + 1));
+  }
+  TensorHandle tensor(
+      {.name = "embed_tokens_per_layer",
+       .type = Type::kBF16,
+       .shape = {kVocabSize, kEmbDim},
+       .buffer = std::make_shared<SpanCpuBuffer>(
+           static_cast<const std::byte*>(mapping.data()), mapping.bytes())});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor, kEmbDim));
+
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    SCOPED_TRACE(tokens[i]);
+    const float marker = static_cast<float>(i + 1);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(LockedBufferSpan<const float> row,
+                                    table->Lookup(tokens[i]));
+    ASSERT_EQ(row.size(), kEmbDim);
+    EXPECT_EQ(row.data()[0], marker);
+    EXPECT_EQ(row.data()[kEmbDim - 1], -marker);
+
+    std::vector<float> batch_row(kEmbDim);
+    ASSERT_THAT(table->Lookup({tokens[i]}, absl::MakeSpan(batch_row)), IsOk());
+    EXPECT_EQ(batch_row.front(), marker);
+    EXPECT_EQ(batch_row.back(), -marker);
   }
 }
 #endif  // !defined(_WIN32) && SIZE_MAX > UINT32_MAX

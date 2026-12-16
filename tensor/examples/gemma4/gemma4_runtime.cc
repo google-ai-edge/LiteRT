@@ -31,6 +31,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -213,10 +214,15 @@ absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
     SafetensorLoader loader, const Config& config,
     absl::FunctionRef<void(LazyTensorMapping&)> register_backend_hooks) {
   TRACE_EVENT(kTensorApiCategory, "LoadWeightsAndPrepareTensors");
+  // The embedding tables are only read on the host, one row per token, so BF16
+  // tables stay BF16. A tied LM head is a separate clone of the token
+  // embeddings (see `Gemma4WeightHooks`), which the hooks convert on its own.
+  absl::flat_hash_set<std::string> host_only_weights = {
+      "model.embed_tokens.weight", "model.embed_tokens_per_layer.weight"};
   LazyTensorMapping weights(GetGemma4WeightMapping(config.num_layers),
                             std::move(loader));
   weights.Register<Gemma4WeightHooks>()
-      .Register<FallbackBF16ToFp32Hooks>();
+      .Register<FallbackBF16ToFp32Hooks>(std::move(host_only_weights));
   register_backend_hooks(weights);
   LRT_TENSOR_ASSIGN_OR_RETURN(TensorHandle embed_tokens,
                               weights.Get("model.embed_tokens.weight"));

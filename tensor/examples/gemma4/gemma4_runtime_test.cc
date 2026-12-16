@@ -42,6 +42,8 @@ limitations under the License.
 #include "tensor/examples/gemma4/host_kv_cache.h"
 #include "tensor/examples/gemma4/test_backends.h"
 #include "tensor/examples/ops/transformer/transformer_ops_xnnpack.h"  // IWYU pragma: keep
+#include "tensor/examples/utils/safetensor_loader.h"
+#include "tensor/examples/utils/safetensor_test_util.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
@@ -51,6 +53,7 @@ namespace litert::tensor::examples::gemma4 {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::testing::ElementsAre;
 using ::absl_testing::StatusIs;
 using ::testing::FloatNear;
 using ::testing::Pointwise;
@@ -203,6 +206,136 @@ absl::StatusOr<std::vector<float>> LastTokenLogits(
       LockedBufferSpan<const float> logits,
       runner.template ReadOutputAs<float>(graphs.prefill_outputs.logits));
   return std::vector<float>(logits.begin(), logits.end());
+}
+
+// Returns `rows` x `cols` BF16 values where row `r` holds `(r + 1) * scale`,
+// which BF16 represents exactly for the tiny test vocabulary.
+std::vector<bf16_t> RowValues(const int rows, const int cols,
+                              const float scale) {
+  std::vector<bf16_t> values;
+  values.reserve(static_cast<size_t>(rows) * cols);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      values.push_back(bf16_t((r + 1) * scale));
+    }
+  }
+  return values;
+}
+
+// Writes a BF16 checkpoint with the embedding tables of `config`, plus a BF16
+// LM head if `untied_lm_head`. Row `r` of the token embeddings holds
+// `(r + 1) * 0.5` and of the LM head `(r + 1) * 2`.
+SafetensorFileGuard CreateBf16EmbeddingCheckpoint(const Config& config,
+                                                  const bool untied_lm_head) {
+  const int per_layer_dim = config.num_layers * config.per_layer_input_dim;
+  std::vector<TensorInit> tensors = {
+      {.name = "model.language_model.embed_tokens.weight",
+       .type = Type::kBF16,
+       .shape = {config.vocab_size, config.embed_dim},
+       .buffer = RowValues(config.vocab_size, config.embed_dim, 0.5f)},
+      {.name = "model.language_model.embed_tokens_per_layer.weight",
+       .type = Type::kBF16,
+       .shape = {config.vocab_size, per_layer_dim},
+       .buffer =
+           std::vector<bf16_t>(config.vocab_size * per_layer_dim, -0.25f)},
+  };
+  if (untied_lm_head) {
+    tensors.push_back(
+        {.name = "lm_head.weight",
+         .type = Type::kBF16,
+         .shape = {config.vocab_size, config.embed_dim},
+         .buffer = RowValues(config.vocab_size, config.embed_dim, 2.0f)});
+  }
+  return CreateTempSafetensor(tensors, /*quant_config_json=*/"");
+}
+
+// Returns row `row` of the FP32 `weight`.
+std::vector<float> Fp32Row(const TensorHandle& weight, const int row) {
+  const int cols = weight.GetShape()[1];
+  const LockedBufferSpan<const float> values =
+      weight.GetBufferPtr()->Lock().As<const float>();
+  return std::vector<float>(values.data() + static_cast<size_t>(row) * cols,
+                            values.data() + static_cast<size_t>(row + 1) * cols);
+}
+
+TEST(LoadWeightsAndPrepareTensorsTest, KeepsBf16EmbeddingsOnTheHost) {
+  const Config config = TinyConfig();
+  SafetensorFileGuard file =
+      CreateBf16EmbeddingCheckpoint(config, /*untied_lm_head=*/false);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      LoadedTensors loaded,
+      LoadWeightsAndPrepareTensors(std::move(loader), config,
+                                   [](LazyTensorMapping&) {}));
+
+  // The embedding tables are only read on the host, straight from the memory
+  // mapped checkpoint.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle per_layer,
+      loaded.weights.Get("model.embed_tokens_per_layer.weight"));
+  EXPECT_TRUE(per_layer.GetBufferPtr()->As<SpanCpuBuffer>().ok());
+  EXPECT_EQ(per_layer.GetType(), Type::kBF16);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::vector<LockedBufferSpan<const float>> per_layer_row,
+      loaded.emb_per_layer_table->LookupPerLayer(
+          /*token_id=*/3, config.num_layers, config.per_layer_input_dim));
+  ASSERT_EQ(per_layer_row.size(), config.num_layers);
+  EXPECT_THAT(per_layer_row.back(),
+              ElementsAre(-0.25f, -0.25f, -0.25f, -0.25f));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle embed_tokens,
+      loaded.weights.Get("model.embed_tokens.weight"));
+  EXPECT_EQ(embed_tokens.GetType(), Type::kBF16);
+  EXPECT_TRUE(embed_tokens.GetBufferPtr()->As<SpanCpuBuffer>().ok());
+  const std::vector<float> expected_row(config.embed_dim, 3.0f);
+  EXPECT_THAT(loaded.token_embedding->Lookup(/*token_id=*/5),
+              IsOkAndHolds(Pointwise(FloatNear(0.0f), expected_row)));
+
+  // The tied LM head, which the graph uses, is converted to FP32 on its own.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle lm_head,
+                                  loaded.weights.Get("lm_head.weight"));
+  EXPECT_NE(lm_head, embed_tokens);
+  EXPECT_EQ(lm_head.GetName(), "lm_head.weight");
+  EXPECT_EQ(lm_head.GetType(), Type::kFP32);
+  EXPECT_NE(lm_head.GetBufferPtr(), embed_tokens.GetBufferPtr());
+  EXPECT_THAT(Fp32Row(lm_head, /*row=*/5),
+              Pointwise(FloatNear(0.0f), expected_row));
+  // Converting the LM head left the embedding table untouched.
+  EXPECT_EQ(embed_tokens.GetType(), Type::kBF16);
+  EXPECT_THAT(loaded.token_embedding->Lookup(/*token_id=*/5),
+              IsOkAndHolds(Pointwise(FloatNear(0.0f), expected_row)));
+}
+
+TEST(LoadWeightsAndPrepareTensorsTest,
+     KeepsBf16TokenEmbeddingsOnTheHostWithUntiedLmHead) {
+  const Config config = TinyConfig();
+  SafetensorFileGuard file =
+      CreateBf16EmbeddingCheckpoint(config, /*untied_lm_head=*/true);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      LoadedTensors loaded,
+      LoadWeightsAndPrepareTensors(std::move(loader), config,
+                                   [](LazyTensorMapping&) {}));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle embed_tokens,
+      loaded.weights.Get("model.embed_tokens.weight"));
+  EXPECT_EQ(embed_tokens.GetType(), Type::kBF16);
+  EXPECT_TRUE(embed_tokens.GetBufferPtr()->As<SpanCpuBuffer>().ok());
+  const std::vector<float> expected_row(config.embed_dim, 3.0f);
+  EXPECT_THAT(loaded.token_embedding->Lookup(/*token_id=*/5),
+              IsOkAndHolds(Pointwise(FloatNear(0.0f), expected_row)));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle lm_head,
+                                  loaded.weights.Get("lm_head.weight"));
+  EXPECT_EQ(lm_head.GetType(), Type::kFP32);
+  EXPECT_THAT(Fp32Row(lm_head, /*row=*/5),
+              Pointwise(FloatNear(0.0f),
+                        std::vector<float>(config.embed_dim, 12.0f)));
 }
 
 template <class Backend>

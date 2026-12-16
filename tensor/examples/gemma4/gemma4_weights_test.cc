@@ -179,6 +179,26 @@ TEST(FallbackBF16ToFp32HooksTest, ConvertsBF16Weights) {
               ElementsAre(FloatEq(1.0f), FloatEq(-2.5f), FloatEq(0.125f)));
 }
 
+TEST(FallbackBF16ToFp32HooksTest, KeepsHostOnlyWeightsInBF16) {
+  TensorHandle host_only({.name = "host_only",
+                          .type = Type::kBF16,
+                          .shape = {2},
+                          .buffer = std::vector<bf16_t>({1.0f, -2.5f})});
+  const std::shared_ptr<Buffer> original_buffer = host_only.GetBufferPtr();
+  TensorHandle other({.name = "other",
+                      .type = Type::kBF16,
+                      .shape = {2},
+                      .buffer = std::vector<bf16_t>({1.0f, -2.5f})});
+
+  FallbackBF16ToFp32Hooks hooks({"host_only"});
+  ASSERT_THAT(hooks.OnLoaded("host_only", host_only), IsOk());
+  ASSERT_THAT(hooks.OnLoaded("other", other), IsOk());
+
+  EXPECT_EQ(host_only.GetType(), Type::kBF16);
+  EXPECT_EQ(host_only.GetBufferPtr(), original_buffer);
+  EXPECT_EQ(other.GetType(), Type::kFP32);
+}
+
 TEST(FallbackBF16ToFp32HooksTest, LeavesOtherTypesUnchanged) {
   TensorHandle weight({.name = "weight",
                        .type = Type::kFP32,

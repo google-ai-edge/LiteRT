@@ -17,8 +17,10 @@ limitations under the License.
 #define THIRD_PARTY_ODML_LITERT_TENSOR_EXAMPLES_GEMMA4_GEMMA4_WEIGHTS_H_
 
 #include <string>
+#include <utility>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -34,8 +36,10 @@ absl::flat_hash_map<std::string, std::string> GetGemma4WeightMapping(
 
 // Mapping hooks that provide the Gemma 4 weights that checkpoints may omit.
 //
-// - "lm_head.weight" falls back to the tied embedding weights
-//   ("model.embed_tokens.weight").
+// - "lm_head.weight" falls back to a shallow clone of the tied embedding
+//   weights ("model.embed_tokens.weight"). It shares their buffer until a hook
+//   replaces it, e.g. to convert the LM head while the host keeps reading the
+//   embedding table in its original format.
 class Gemma4WeightHooks : public TensorMappingHooks {
  public:
   absl::StatusOr<TensorHandle> OnNotFound(
@@ -43,10 +47,27 @@ class Gemma4WeightHooks : public TensorMappingHooks {
 };
 
 // Mapping hooks that convert BF16 weights to FP32.
+//
+// The weights named in `host_only_weights` stay BF16: only the host reads them
+// (e.g. the embedding tables, see `GemmaEmbeddingTable`), and it converts the
+// few values it reads. This keeps them in the memory mapped checkpoint instead
+// of holding an FP32 copy twice their size on the heap. The names are model
+// tensor names (e.g. "model.embed_tokens_per_layer.weight"), not checkpoint
+// names.
 class FallbackBF16ToFp32Hooks : public TensorMappingHooks {
  public:
+  explicit FallbackBF16ToFp32Hooks(
+      absl::flat_hash_set<std::string> host_only_weights = {})
+      : host_only_weights_(std::move(host_only_weights)) {}
+
+  FallbackBF16ToFp32Hooks(const FallbackBF16ToFp32Hooks&) = delete;
+  FallbackBF16ToFp32Hooks& operator=(const FallbackBF16ToFp32Hooks&) = delete;
+
   absl::Status OnLoaded(absl::string_view model_name,
                         TensorHandle& weight) override;
+
+ private:
+  absl::flat_hash_set<std::string> host_only_weights_;
 };
 
 }  // namespace litert::tensor::examples::gemma4
