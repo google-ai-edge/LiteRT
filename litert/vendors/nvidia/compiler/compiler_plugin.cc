@@ -856,9 +856,9 @@ std::string BuildCompilerSdkVersion() {
       // quantization on integer-weight FCs under diffusion + FP32 activations
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS",
-      // =1 (default off): fold constant per-channel INT8 FC weights into
-      // FLOAT32 constants on the host under diffusion + FP32 activations
-      // (diffusion_lowering.h).
+      // =0 (default on): keep constant per-channel INT8 FC weights as runtime
+      // Constant(INT8) -> Dequantize instead of folding to FLOAT32 on the host
+      // under diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS",
       // =1 (default off): fuse static FP8 activation QUANTIZE -> DEQUANTIZE
       // feeding direct FP8 constant FCs into TensorRT Q/DQ FP8 matmul topology

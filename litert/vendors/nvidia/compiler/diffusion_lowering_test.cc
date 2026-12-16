@@ -1217,19 +1217,21 @@ TEST(HybridInputsTest, QuantizeHybridInputRowHandlesEdgeCases) {
   }
 }
 
-TEST(FoldInt8WeightsTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
+TEST(FoldInt8WeightsTest, DefaultOnUnderDiffusionFp32ActivationsWithZeroOff) {
   EXPECT_STREQ(kDiffusionFoldInt8WeightsEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS");
-  EXPECT_TRUE(UseDiffusionFoldInt8Weights("diffusion", false, "1"));
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
-    EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", false, off))
-        << (off == nullptr ? "<null>" : off);
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    EXPECT_TRUE(UseDiffusionFoldInt8Weights("diffusion", false, on))
+        << (on == nullptr ? "<null>" : on);
   }
+  EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", false, "0"));
   for (const char* pol :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFoldInt8Weights(pol, false, nullptr));
     EXPECT_FALSE(UseDiffusionFoldInt8Weights(pol, false, "1"));
   }
+  EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", true, nullptr));
   EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", true, "1"));
 }
 

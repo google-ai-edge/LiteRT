@@ -70,7 +70,8 @@ inline bool DiffusionPolicyRequested() {
 //   3: FLOAT16 constant through DEQUANTIZE folded into FC products (N9)
 //   4: direct FLOAT8_E4M3FN constant FC weights (N10)
 //   5: bytecode share-process-arena flag for diffusion plans (N13)
-inline constexpr int kDiffusionLoweringVersion = 5;
+//   6: host-fold constant per-channel INT8 FC weights to FP32 by default (H3)
+inline constexpr int kDiffusionLoweringVersion = 6;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -861,19 +862,21 @@ inline HybridInputRowParams QuantizeHybridInputRow(const float* row,
   return params;
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32
-// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS=1
-// dequantizes constant per-channel INT8 FULLY_CONNECTED weights [rows, cols]
-// on the host into a FLOAT32 constant (w[o, k] = scale[o] * q[o, k], exact)
-// instead of Constant(INT8) -> Dequantize at runtime.
+// Optimization switch (default ON under diffusion + FP32 activations; =0
+// rolls back): dequantizes constant per-channel INT8 FULLY_CONNECTED weights
+// [rows, cols] on the host into a FLOAT32 constant (w[o, k] = scale[o] *
+// q[o, k], exact) instead of Constant(INT8) -> Dequantize at runtime.
 inline constexpr char kDiffusionFoldInt8WeightsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
 
 inline bool UseDiffusionFoldInt8Weights(const char* policy,
                                         bool fp16_activations,
                                         const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
 }
 
 // Dequantizes per-channel (axis 0, symmetric zero-point 0) signed INT8 weights

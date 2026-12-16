@@ -891,10 +891,10 @@ TEST(FluxLoweringBuildTest, HybridInputsBuildsAndLeavesNonIntegerFcsUntouched) {
   }
 }
 
-// H3 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS=1, default
-// off): folds constant per-channel INT8 FC weights into exact FLOAT32
+// H3 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS, default on, =0 rolls
+// back): folds constant per-channel INT8 FC weights into exact FLOAT32
 // constants under diffusion + FP32 activations (plan bytes ~ O*K*4 vs ~ O*K
-// when off); 0 is byte-identical to unset; 16-bit activation mode ignores =1;
+// when =0); unset is byte-identical to =1; 16-bit activation mode ignores it;
 // composes cleanly with HYBRID_INPUTS=1.
 TEST(FluxLoweringBuildTest, FoldInt8WeightsBuildsAtFp32Size) {
   ScopedTestEnv policy(kPolicy, "diffusion");
@@ -915,32 +915,34 @@ TEST(FluxLoweringBuildTest, FoldInt8WeightsBuildsAtFp32Size) {
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     unset_plan = std::move(built->engine);
   }
+  EXPECT_GT(unset_plan.size(), fp32_bytes * 95 / 100);
+  EXPECT_LT(unset_plan.size(), fp32_bytes + fp32_bytes / 4);
+
   {
-    ScopedTestEnv fold_env(kFoldInt8Weights, "0");
+    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_EQ(built->engine, unset_plan);
   }
-  EXPECT_LT(unset_plan.size(), fp32_bytes / 2);
 
   {
-    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+    ScopedTestEnv fold_env(kFoldInt8Weights, "0");
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-    EXPECT_GT(built->engine.size(), fp32_bytes * 95 / 100);
-    EXPECT_LT(built->engine.size(), fp32_bytes + fp32_bytes / 4);
+    EXPECT_LT(built->engine.size(), fp32_bytes / 2);
+    EXPECT_NE(built->engine, unset_plan);
   }
 
   // Composes cleanly with HYBRID_INPUTS=1.
   {
-    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+    ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
     ScopedTestEnv hybrid_env(kHybridInputs, "1");
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_GT(built->engine.size(), fp32_bytes * 95 / 100);
   }
 
-  // 16-bit activation mode ignores FOLD_INT8_WEIGHTS=1.
+  // 16-bit activation mode ignores FOLD_INT8_WEIGHTS (unset and =0 identical).
   {
     ScopedTestEnv bf16_act(kActivations, "bf16");
     std::vector<uint8_t> bf16_off;
@@ -950,7 +952,7 @@ TEST(FluxLoweringBuildTest, FoldInt8WeightsBuildsAtFp32Size) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       bf16_off = std::move(built->engine);
     }
-    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+    ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_EQ(built->engine, bf16_off);

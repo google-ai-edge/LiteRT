@@ -1163,9 +1163,9 @@ TEST(FluxLoweringGpuTest, HybridInputsMatchScalarReferenceIncludingOutlierRow) {
   }
 }
 
-// H3 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS=1, default
-// off): folded FLOAT32 constant INT8 per-channel FC matches exact scalar
-// reference (and composes with HYBRID_INPUTS=1).
+// H3 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS, default on, =0 rolls
+// back): folded FLOAT32 constant INT8 per-channel FC matches exact scalar
+// reference (default on, =0 rollback, and composition with HYBRID_INPUTS=1).
 TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -1183,9 +1183,11 @@ TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
   const std::vector<float> float_ref = graph.Reference(input);
   const std::vector<float> hybrid_ref = graph.HybridReference(input);
 
-  {
-    SCOPED_TRACE("fold_int8_fc float");
-    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+  for (const char* fold_val : {static_cast<const char*>(nullptr), "0"}) {
+    const std::string label =
+        std::string("fold_int8_fc float fold=") + Printable(fold_val);
+    SCOPED_TRACE(label);
+    ScopedTestEnv fold_env(kFoldInt8Weights, fold_val);
     ScopedTestEnv hybrid_env(kHybridInputs, "0");
     ASSERT_TRUE(graph.Supported());
     auto built = graph.Build();
@@ -1193,12 +1195,11 @@ TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
     std::vector<float> actual;
     RunFloatEngine(*built, {input}, float_ref.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
-    CheckAgainstReference("fold_int8_fc float 16x256x256", actual, float_ref,
-                          kTf32RelTol);
+    CheckAgainstReference(label, actual, float_ref, kTf32RelTol);
   }
   {
     SCOPED_TRACE("fold_int8_fc hybrid");
-    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+    ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
     ScopedTestEnv hybrid_env(kHybridInputs, "1");
     ASSERT_TRUE(graph.Supported());
     auto built = graph.Build();
