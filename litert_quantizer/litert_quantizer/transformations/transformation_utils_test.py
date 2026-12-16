@@ -299,6 +299,86 @@ class TransformationUtilsTest(parameterized.TestCase):
     self.assertTrue(updated)
     self.assertEqual(subgraph.operators[0].inputs[0], 99)
 
+  def test_update_fully_connected_consumers_skips_output_sentinel(self):
+    subgraph = self.model.subgraphs[0]
+    transformation = transformation_utils.TransformationInput(
+        tensor_id=0,
+        model=self.model,
+        subgraph=subgraph,
+        producer=-1,
+        consumers=[0, -1],
+        quant_params=qtyping.UniformQuantParams(
+            num_bits=8,
+            quantized_dimension=0,
+            scale=np.array([1.0], dtype=np.float32),
+            zero_point=np.array([0], dtype=np.int64),
+        ),
+    )
+    updated = transformation_utils.update_fully_connected_consumers(
+        transformation, new_tensor_id=99
+    )
+    self.assertTrue(updated)
+    self.assertEqual(subgraph.operators[0].inputs[0], 99)
+
+    output_only = transformation_utils.TransformationInput(
+        tensor_id=0,
+        model=self.model,
+        subgraph=subgraph,
+        producer=0,
+        consumers=[-1],
+        quant_params=transformation.quant_params,
+    )
+    self.assertFalse(
+        transformation_utils.update_fully_connected_consumers(
+            output_only, new_tensor_id=100
+        )
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="producer_with_real_and_output_consumers",
+          producer=2,
+          consumers=[5, -1],
+          expected_op_id=5,
+      ),
+      dict(
+          testcase_name="producer_with_output_only",
+          producer=2,
+          consumers=[-1],
+          expected_op_id=3,
+      ),
+      dict(
+          testcase_name="input_with_real_and_output_consumers",
+          producer=-1,
+          consumers=[3, 1, -1],
+          expected_op_id=1,
+      ),
+      dict(
+          testcase_name="input_passthrough_to_output",
+          producer=-1,
+          consumers=[-1],
+          expected_op_id=0,
+      ),
+  )
+  def test_get_insertion_op_id(self, producer, consumers, expected_op_id):
+    transformation = transformation_utils.TransformationInput(
+        tensor_id=0,
+        model=self.model,
+        subgraph=self.model.subgraphs[0],
+        producer=producer,
+        consumers=consumers,
+        quant_params=qtyping.UniformQuantParams(
+            num_bits=8,
+            quantized_dimension=0,
+            scale=np.array([1.0], dtype=np.float32),
+            zero_point=np.array([0], dtype=np.int64),
+        ),
+    )
+    self.assertEqual(
+        transformation_utils.get_insertion_op_id(transformation),
+        expected_op_id,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

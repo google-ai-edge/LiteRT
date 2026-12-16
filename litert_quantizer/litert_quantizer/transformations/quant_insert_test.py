@@ -267,6 +267,85 @@ class QuantInsertTest(absltest.TestCase):
     # check if the graph output is updated
     self.assertEqual(subgraph.outputs[0], 9)
 
+  def test_quant_insert_graph_output_does_not_mutate_last_op_consumer(self):
+    """Test that consumer_id == -1 does not rewrite subgraph.operators[-1]."""
+    subgraph = self._model.subgraphs[0]
+    model = self._model
+    # Tensor 7 is consumed by the last operator (op 4). Also expose it as a
+    # graph output and insert a quant only for the graph output (-1).
+    subgraph.outputs.append(7)
+    quant_insert.insert_quant(
+        transformation_utils.TransformationInput(
+            tensor_id=7,
+            model=model,
+            subgraph=subgraph,
+            producer=-1,
+            consumers=[-1],
+            quant_params=qtyping.UniformQuantParams(
+                8, None, np.array([1]), np.array([0])
+            ),
+        )
+    )
+    # The graph output must point to the new quantized tensor, while the last
+    # operator (shifted from index 4 to 5) must still consume tensor 7.
+    self.assertEqual(subgraph.outputs[-1], 9)
+    self.assertEqual(subgraph.operators[5].inputs[0], 6)
+    self.assertEqual(subgraph.operators[5].inputs[1], 7)
+
+  def test_quant_insert_op_consumer_does_not_mutate_graph_output(self):
+    """Test that subgraph.outputs is unchanged when -1 is not in consumers."""
+    subgraph = self._model.subgraphs[0]
+    model = self._model
+    # Expose tensor 4 (consumed by op 3) as a graph output too, but insert
+    # quant only for op 3.
+    subgraph.outputs.append(4)
+    quant_insert.insert_quant(
+        transformation_utils.TransformationInput(
+            tensor_id=4,
+            model=model,
+            subgraph=subgraph,
+            producer=1,
+            consumers=[3],
+            quant_params=qtyping.UniformQuantParams(
+                8, None, np.array([1]), np.array([0])
+            ),
+        )
+    )
+    self.assertEqual(subgraph.operators[4].inputs[0], 9)
+    self.assertEqual(subgraph.outputs[-1], 4)
+
+  def test_quant_insert_mixed_op_and_graph_output_consumers(self):
+    """Test insertion before first op consumer when consumers include -1."""
+    subgraph = self._model.subgraphs[0]
+    model = self._model
+    quant_opcode = qtyping.BuiltinOperator.QUANTIZE
+    # Tensor 7 is a constant (producer=-1) consumed by op 4. Also expose it as
+    # a graph output and insert a quant for both op 4 and graph output (-1).
+    subgraph.outputs.append(7)
+    post_trans_info = quant_insert.insert_quant(
+        transformation_utils.TransformationInput(
+            tensor_id=7,
+            model=model,
+            subgraph=subgraph,
+            producer=-1,
+            consumers=[4, -1],
+            quant_params=qtyping.UniformQuantParams(
+                8, None, np.array([1]), np.array([0])
+            ),
+        )
+    )
+    self.assertEqual(post_trans_info.op_id, 4)
+    self.assertEqual(post_trans_info.output_tensor_id, 9)
+    self.assertEqual(
+        model.operatorCodes[subgraph.operators[4].opcodeIndex].builtinCode,
+        quant_opcode,
+    )
+    self.assertEqual(subgraph.operators[4].inputs[0], 7)
+    self.assertEqual(subgraph.operators[4].outputs[0], 9)
+    self.assertEqual(subgraph.operators[5].inputs[0], 6)
+    self.assertEqual(subgraph.operators[5].inputs[1], 9)
+    self.assertEqual(subgraph.outputs[-1], 9)
+
 
 if __name__ == "__main__":
   absltest.main()

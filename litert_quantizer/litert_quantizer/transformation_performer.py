@@ -17,8 +17,6 @@
 
 from collections.abc import Sequence
 
-import numpy as np
-
 from litert_quantizer import qtyping
 from litert_quantizer.transformations import dequant_insert
 from litert_quantizer.transformations import duplicate_buffer
@@ -129,21 +127,21 @@ class TransformationPerformer:
       self._added_op_id_map.append([])
 
   def _update_op_id_map(
-      self, subgraph_id: int, original_op_id: int, num_ops_added: int
+      self, subgraph_id: int, inserted_op_id: int, num_ops_added: int
   ):
-    """Update the mapping between the original op id and modified op ids.
+    """Shifts mapped original op IDs at or after `inserted_op_id`.
 
     Args:
-      subgraph_id: the index of subgraph that we're interested in
-      original_op_id: the original id for which the first op is added
-      num_ops_added: the number of ops added starting from the op id
-
-    Returns:
-      None, modify self._original_op_id_map
+      subgraph_id: Subgraph index whose op ID map is updated.
+      inserted_op_id: Current subgraph index where new op(s) were inserted.
+      num_ops_added: Number of ops inserted at `inserted_op_id`.
     """
-    np_op_id_map = np.array(self._original_op_id_map[subgraph_id])
-    np_op_id_map[original_op_id:] += num_ops_added
-    self._original_op_id_map[subgraph_id] = np_op_id_map.tolist()
+    if num_ops_added <= 0:
+      return
+    self._original_op_id_map[subgraph_id] = [
+        op_id + num_ops_added if op_id >= inserted_op_id else op_id
+        for op_id in self._original_op_id_map[subgraph_id]
+    ]
 
   def _update_instructions(
       self,
@@ -269,12 +267,7 @@ class TransformationPerformer:
     )
     self._update_op_id_map(
         transformation_inst.subgraph_id,
-        # The added op must be right before the most immediate consumer, unless
-        # the consumer is the graph output (id=-1), then use the producer's
-        # index instead.
-        min(instruction.consumers)
-        if min(instruction.consumers) >= 0
-        else instruction.producer + 1,  # pyrefly: ignore[unsupported-operation]
+        trans_info.op_id,
         trans_info.num_ops_added,
     )
 
