@@ -547,8 +547,9 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 //   const auto before = GetPrimarySubgraphAllocInfo(*interpreter);
 // #endif
   // copybara:uncomment_end
-  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
-                              compiled_model.CreateOutputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      [[maybe_unused]] std::vector<TensorBuffer> output_buffers,
+      compiled_model.CreateOutputBuffers());
 // copybara:uncomment_begin(google internal)
 // #if !TEST_LITERT_IN_PLAY_SERVICES
 //   const auto after = GetPrimarySubgraphAllocInfo(*interpreter);
