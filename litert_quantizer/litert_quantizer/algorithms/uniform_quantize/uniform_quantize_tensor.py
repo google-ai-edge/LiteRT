@@ -47,6 +47,49 @@ def get_quantized_range(qtype: IntType) -> tuple[float, float]:
   return float(qmin), float(qmax)
 
 
+def _is_centered_int2_zero_point(
+    qtype: IntType, zero_points: np.ndarray
+) -> bool:
+  """Returns whether `zero_points` encodes centered signed INT2 (-0.5)."""
+  return (
+      qtype.num_bits == 2
+      and qtype.signed
+      and np.issubdtype(zero_points.dtype, np.floating)
+      and zero_points.size > 0
+      and bool(np.all(zero_points == -0.5))
+  )
+
+
+def get_centered_int2_option(
+    tensor_quant_config: qtyping.TensorQuantizationConfig,
+    is_weight: bool = True,
+) -> bool:
+  """Returns whether centered signed INT2 quantization should be used.
+
+  Args:
+    tensor_quant_config: Quantization configuration for the tensor.
+    is_weight: Whether the target tensor is a constant weight tensor.
+
+  Returns:
+    Whether centered INT2 quantization (`zero_point = -0.5`) is enabled.
+
+  Raises:
+    ValueError: If `algorithm_params["centered"]` is not a boolean, or if
+      centered quantization is requested for a non-weight tensor.
+  """
+  default_centered = False
+  centered = tensor_quant_config.algorithm_params.get(
+      "centered", default_centered
+  )
+  if not isinstance(centered, bool):
+    raise ValueError(f"centered must be a boolean, got {centered!r}.")
+  if centered and not is_weight:
+    raise ValueError(
+        "Centered quantization is only supported for weight tensors."
+    )
+  return centered
+
+
 def extract_block_size_from_granularity(
     granularity: qtyping.QuantGranularity,
 ) -> int:
@@ -277,6 +320,14 @@ def broadcast_scale_zp_for_blockwise(
   )
   if quant_params.zero_point is None or quant_params.zero_point.size == 0:
     expanded_zp = np.zeros_like(tensor_content, dtype=np.int32)
+  elif quant_params.zero_point.size == 1:
+    # `np.broadcast_to` returns a zero-stride read-only view (avoiding a
+    # full-size copy on large weights) and handles 1-D `(1,)` zero points that
+    # would hit `AxisError` in `np.expand_dims(..., quantized_dim + 1)`.
+    expanded_zp = np.broadcast_to(
+        quant_params.zero_point.reshape((1,) * tensor_content.ndim),
+        tensor_content.shape,
+    )
   else:
     expanded_zp = np.reshape(
         np.broadcast_to(
@@ -306,6 +357,10 @@ def uniform_quantize(
 
   Returns:
     The quantized tensor.
+
+  Raises:
+    ValueError: If `zero_points` is neither integer nor `-0.5` for signed INT2,
+      or if `zero_points` falls outside the quantized range.
   """
   # The reshaping for blockwise quantization is unique hence we do this here
   # to avoid unexpected broadcast behavior downstream.
@@ -337,7 +392,9 @@ def uniform_quantize(
   narrow_range = (
       quantization_params.symmetric and quantization_params.num_bits >= 8
   )
-  if not np.issubdtype(zero_points.dtype, np.integer):
+  if not _is_centered_int2_zero_point(qtype, zero_points) and not np.issubdtype(
+      zero_points.dtype, np.integer
+  ):
     raise ValueError(f"zero_points need to be integer. Got {zero_points.dtype}")
   qmin, qmax = get_quantized_range(qtype)
   if np.any(zero_points < qmin) or np.any(zero_points > qmax):
@@ -529,6 +586,7 @@ def tensor_zp_scale_from_min_max(
     granularity: qtyping.QuantGranularity,
     clipping_values: Optional[np.ndarray] = None,
     signed: bool = True,
+    centered: bool = False,
 ):
   """Get zero point and scale from min and max value.
 
@@ -545,10 +603,21 @@ def tensor_zp_scale_from_min_max(
       should be the same shape as min_value and max_value. If None, no clipping
       will be applied.
     signed: Whether the tensor is signed.
+    centered: Whether to use the centered signed INT2 grid (`zero_point = -0.5`
+      and levels `{-1.5, -0.5, 0.5, 1.5} * scale`).
 
   Returns:
     The zero point and scale of the tensor.
+
+  Raises:
+    ValueError: If `centered` is enabled without signed symmetric 2-bit
+      quantization.
   """
+  if centered and (num_bits != 2 or not symmetric or not signed):
+    raise ValueError(
+        "Centered quantization requires signed symmetric 2-bit quantization,"
+        f" got num_bits={num_bits}, symmetric={symmetric}, signed={signed}."
+    )
 
   qtype = IntType(
       num_bits,
@@ -587,6 +656,10 @@ def tensor_zp_scale_from_min_max(
     if clipping_values is not None:
       bound = np.clip(bound, neg_clipping_values, pos_clipping_values)
     bound = np.maximum(bound, min_bound)
+    if centered:
+      scale = (bound / 1.5).astype(np.float32)
+      zp = np.full((1,) * scale.ndim, -0.5, dtype=np.float32)
+      return zp, scale
     if not qtype.signed:
       half_q = (qmax - 1) / 2
       scale = bound / half_q

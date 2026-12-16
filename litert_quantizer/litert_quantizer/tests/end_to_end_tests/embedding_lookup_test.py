@@ -15,6 +15,8 @@
 
 """E2E tests for the quantizer for model with embedding_lookup."""
 
+from typing import cast
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
@@ -323,6 +325,82 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
     )
     self.assertEqual(q_table_tensor.quantization.details.blockSize, 32)
     self._assert_lookup_mse_below(quantized_bytes, table, max_mse=3e-2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='channelwise_drq',
+          granularity=qtyping.QuantGranularity.CHANNELWISE,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          expected_block_shape=[1, 64],
+          expected_scale_shape=[16, 1],
+      ),
+      dict(
+          testcase_name='blockwise_32_drq',
+          granularity=qtyping.QuantGranularity.BLOCKWISE_32,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          expected_block_shape=[1, 32],
+          expected_scale_shape=[16, 2],
+      ),
+      dict(
+          testcase_name='channelwise_weight_only',
+          granularity=qtyping.QuantGranularity.CHANNELWISE,
+          compute_precision=_ComputePrecision.FLOAT,
+          explicit_dequantize=True,
+          expected_block_shape=[1, 64],
+          expected_scale_shape=[16, 1],
+      ),
+  )
+  def test_centered_int2_embedding_lookup_end_to_end(
+      self,
+      granularity,
+      compute_precision,
+      explicit_dequantize,
+      expected_block_shape,
+      expected_scale_shape,
+  ):
+    rng = np.random.default_rng(77)
+    table = rng.normal(0.0, 0.25, size=(16, 64)).astype(np.float32)
+    qt = quantizer.Quantizer(self._create_embedding_model(table))
+    qt.update_quantization_recipe(
+        regex='.*',
+        operation_name=_OpName.EMBEDDING_LOOKUP,
+        algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        op_config=_OpQuantConfig(
+            weight_tensor_config=_TensorQuantConfig(
+                num_bits=2,
+                granularity=granularity,
+                algorithm_params={'centered': True},
+            ),
+            compute_precision=compute_precision,
+            explicit_dequantize=explicit_dequantize,
+        ),
+    )
+    quantized_bytes = qt.quantize().quantized_model
+    self.assertIsNotNone(quantized_bytes)
+    quantized_bytes = cast(bytes, quantized_bytes)
+    quantized_model = tfl_flatbuffer_utils.read_model(quantized_bytes)
+    subgraph = quantized_model.subgraphs[0]
+    (q_table_tensor,) = [
+        t for t in subgraph.tensors if t.type == qtyping.TensorType.INT2
+    ]
+    self.assertLen(quantized_model.buffers[q_table_tensor.buffer].data, 256)
+    details = q_table_tensor.quantization.details
+    self.assertSequenceEqual(list(details.blockShape), expected_block_shape)
+    self.assertSequenceEqual(
+        list(subgraph.tensors[details.scales].shape), expected_scale_shape
+    )
+    zp_tensor = subgraph.tensors[details.zeroPoints]
+    self.assertSequenceEqual(list(zp_tensor.shape), [1, 1])
+    np.testing.assert_array_equal(
+        tfl_flatbuffer_utils.get_tensor_data(
+            zp_tensor, quantized_model.buffers
+        ),
+        np.array([[-0.5]], dtype=np.float32),
+    )
+
+    self._assert_lookup_mse_below(quantized_bytes, table, max_mse=2e-2)
 
   def _assert_lookup_mse_below(
       self, quantized_model: bytes, table: np.ndarray, max_mse: float
