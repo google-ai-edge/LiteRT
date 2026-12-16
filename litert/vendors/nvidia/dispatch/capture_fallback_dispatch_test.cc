@@ -358,7 +358,11 @@ class CaptureFallbackDispatchTest : public ::testing::Test {
             step_max_ref > 0.0 ? step_max_abs / step_max_ref : step_max_abs;
         worst_abs_err = std::max(worst_abs_err, step_max_abs);
         worst_rel_err = std::max(worst_rel_err, step_rel);
-        EXPECT_LE(step_max_abs, 1e-4 * step_max_ref + 1e-5)
+        // TensorRT-RTX's AOT compiler backend uses TF32 (10-bit input mantissa,
+        // FP32 accumulation) for FP32 Conv2D/MatrixMultiply on SM80+ even with
+        // BuilderFlag::kTF32 cleared.
+        constexpr double kTf32RelTol = 2e-3;
+        EXPECT_LE(step_max_abs, kTf32RelTol * step_max_ref + 1e-5)
             << "case=" << case_name << " step=" << step
             << " max_abs=" << step_max_abs << " max_ref=" << step_max_ref;
       }

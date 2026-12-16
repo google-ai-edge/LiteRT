@@ -566,7 +566,11 @@ void CheckAgainstReference(const char* label, int step,
         std::max(max_abs, static_cast<double>(std::fabs(actual[i] - ref[i])));
   }
   *worst_abs_err = std::max(*worst_abs_err, max_abs);
-  EXPECT_LE(max_abs, 1e-4 * max_ref + 1e-5)
+  // TensorRT-RTX's AOT compiler backend uses TF32 (10-bit input mantissa,
+  // FP32 accumulation) for FP32 Conv2D/MatrixMultiply on SM80+ even with
+  // BuilderFlag::kTF32 cleared.
+  constexpr double kTf32RelTol = 2e-3;
+  EXPECT_LE(max_abs, kTf32RelTol * max_ref + 1e-5)
       << label << " step=" << step << " max_abs=" << max_abs
       << " max_ref=" << max_ref;
 }

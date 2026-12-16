@@ -4987,29 +4987,35 @@ class LiteRtDispatchInvocationContextT {
       }
       return;
     }
-    if (bytecode_.trtllm_head.has_value() && stream_ != nullptr) {
-      const cudaError_t status = cudaStreamSynchronize(stream_);
-      if (status != cudaSuccess) {
-        LITERT_LOG(LITERT_ERROR,
-                   "cudaStreamSynchronize external W2 head teardown: %s",
-                   cudaGetErrorString(status));
-      }
-    }
-    if (layer_profiler_) {
-      layer_profiler_->Dump(bytecode_.function_name);
-    }
+    SynchronizeForCleanup();
     SaveRuntimeCache();
     LogOwnGraphUse();
     DestroyStepFeed();
     DestroyDraftFeed();
     DestroyOwnGraphs();
     DestroyBoolMaskStaging();
+    // Tear down TensorRT execution/runtime objects before destroying the CUDA
+    // streams they were enqueued or captured on (mirroring
+    // ReleaseExecutionResources).
+    execution_context_.reset();
+    runtime_config_.reset();
+    runtime_cache_.reset();
     DestroyExternalHeadResources();
     for (cudaStream_t aux_stream : aux_streams_) {
       cudaStreamDestroy(aux_stream);
     }
+    aux_streams_.clear();
     if (stream_ != nullptr) {
       cudaStreamDestroy(stream_);
+      stream_ = nullptr;
+    }
+    weight_mapping_.reset();
+    engine_.reset();
+    runtime_.reset();
+    weight_memory_table_ = nullptr;
+    weight_memory_.reset();
+    if (layer_profiler_) {
+      layer_profiler_->Dump(bytecode_.function_name);
     }
   }
 

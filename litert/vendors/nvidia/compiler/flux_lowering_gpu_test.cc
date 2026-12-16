@@ -15,7 +15,10 @@
 // Runs TensorRT-RTX plans built for single-op graphs of the shapes of a FLUX.2
 // export under the diffusion partition policy on a GPU and compares each output
 // with its scalar C++ reference (acceptance criterion C3c):
-//   max|actual - ref| <= 1e-5 * max|ref|  for FP32 compute,
+//   max|actual - ref| <= 1e-5 * max|ref|  for FP32 elementwise/resize/dequant,
+//   max|actual - ref| <= 2e-3 * max|ref|  for FP32 Conv2D/MatMul (TRT-RTX's AOT
+//                                         backend uses TF32 on SM80+ even with
+//                                         BuilderFlag::kTF32 cleared),
 //   max|actual - ref| <= 3e-2 * max|ref|  for 16-bit compute.
 //
 // Run on a GPU host with the TensorRT-RTX library on the path:
@@ -88,6 +91,10 @@ using ::litert::nvidia::flux_test::SquaredDifferenceCase;
 using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
 
 constexpr float kFp32RelTol = 1e-5f;
+// TensorRT-RTX's AOT compiler backend uses TF32 (10-bit input mantissa, FP32
+// accumulation) for FP32 Conv2D and MatrixMultiply on SM80+ even when
+// BuilderFlag::kTF32 is cleared.
+constexpr float kTf32RelTol = 2e-3f;
 constexpr float kFp16RelTol = 3e-2f;
 
 bool IsFp32ActivationModeUnderDiffusion(const char* activations) {
@@ -503,22 +510,31 @@ TEST(FluxLoweringGpuTest, BlockwiseInt4ShiftPreventsFp16Overflow) {
   ScopedTestEnv activation_mode(kActivations, nullptr);
   ScopedTestEnv product_type(kGemmType, "fp16");
 
-  // (1) High-magnitude FC (~3e5 outputs; rows 0..3 have |x| ~ 3600 so the
-  // product overflows FP16 output; rows 4..7 also reach |x| ~ 90000 like the
-  // FLUX.2 DiT text stream so input cast overflows without shift).
+  // (1a) Realistic sparse outliers + high-magnitude FC (~3.4e5 outputs):
+  // rows 0..3 have |x| ~ 3600 so the product overflows FP16 output without
+  // shift; rows 4..7 have 16 sparse outlier channels per 3072-wide row
+  // reaching |x| = 90000 (like the FLUX.2 DiT text stream) over O(10)
+  // background so input cast overflows at shift=0 while default shift=4 stays
+  // finite and within C3c's 16-bit bound.
   {
     const BlockwiseCase& c = kBlockwiseCases[2];  // 256, 3072, 3072, block 32
     constexpr int32_t kBaseRows = 8;
     BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
     std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
     for (int32_t m = 0; m < kBaseRows; ++m) {
-      for (int32_t k = 0; k < c.columns; ++k) {
-        if (m < 4) {
-          base_input[static_cast<size_t>(m) * c.columns + k] =
+      float* row = base_input.data() + static_cast<size_t>(m) * c.columns;
+      if (m < 4) {
+        for (int32_t k = 0; k < c.columns; ++k) {
+          row[k] =
               3600.0f + 32.0f * static_cast<float>(((m * 29 + k * 5) % 17) - 8);
-        } else {
-          base_input[static_cast<size_t>(m) * c.columns + k] =
-              ((k + m) % 2 == 0) ? 60000.0f : -52800.0f;
+        }
+      } else {
+        for (int32_t k = 0; k < c.columns; ++k) {
+          row[k] = 4.0f * static_cast<float>(((m * 29 + k * 5) % 17) - 8);
+        }
+        for (int32_t j = 0; j < 16; ++j) {
+          const int32_t k = j * 191 + (m - 4);
+          row[k] = ((j + m) % 2 == 0) ? 60000.0f : -60000.0f;
         }
       }
     }
@@ -568,6 +584,36 @@ TEST(FluxLoweringGpuTest, BlockwiseInt4ShiftPreventsFp16Overflow) {
     }
   }
 
+  // (1b) Dense all-90k rows document the FP16-accumulation partial-sum ceiling:
+  // when every channel in a 3072-wide row has |x| ~ 90000, unscaled block
+  // partial sums exceed 65504 at k=4, whereas an explicit shift of k=6 keeps
+  // every intermediate and output finite and within C3c's 16-bit bound.
+  {
+    const BlockwiseCase& c = kBlockwiseCases[2];  // 256, 3072, 3072, block 32
+    constexpr int32_t kBaseRows = 8;
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < c.columns; ++k) {
+        base_input[static_cast<size_t>(m) * c.columns + k] =
+            ((k + m) % 2 == 0) ? 60000.0f : -52800.0f;
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, c.tokens, c.columns);
+    const std::vector<float> reference =
+        graph.ReferenceFromBaseRows(base_input, kBaseRows);
+    SCOPED_TRACE("overflow_dense_90k shift=6");
+    ScopedTestEnv shift_env(kGemmShift, "6");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("int4_fc_overflow_dense_90k shift=6", actual,
+                          reference, kFp16RelTol);
+  }
+
   // (2) Normal-range FC: k = 0 and default (k = 4) agree with each other and
   // with the reference within C3c's 16-bit bound.
   {
@@ -613,8 +659,8 @@ TEST(FluxLoweringGpuTest, BlockwiseInt4ShiftPreventsFp16Overflow) {
 }
 
 // Verifies both N7a (conv runs accurately across every activation mode) and N7b
-// (unset activations under diffusion compute in FP32, matching the reference
-// within 1e-5).
+// (unset activations under diffusion compute in FP32/TF32, matching the
+// reference within kTf32RelTol).
 TEST(FluxLoweringGpuTest, ConvolutionMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   constexpr int32_t kSize = 32;
@@ -644,7 +690,7 @@ TEST(FluxLoweringGpuTest, ConvolutionMatchesReference) {
     RunFloatEngine(*built, {input}, reference.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
     const float tol = IsFp32ActivationModeUnderDiffusion(activations)
-                          ? kFp32RelTol
+                          ? kTf32RelTol
                           : kFp16RelTol;
     CheckAgainstReference(label, actual, reference, tol);
   }
@@ -929,7 +975,7 @@ TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference(label, actual, reference, kFp16RelTol);
     }
-    // Control: switch off runs in FP32.
+    // Control: switch off runs in FP32/TF32.
     {
       ScopedTestEnv attn_env(kFp16Attention, "0");
       auto built = graph.Build();
@@ -938,7 +984,7 @@ TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
       RunFloatEngine(*built, {q, k_t}, reference.size(), &actual);
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference("fp16_attn=0 QKt 24x512x128x512", actual, reference,
-                            kFp32RelTol);
+                            kTf32RelTol);
     }
   }
 
@@ -1100,7 +1146,7 @@ TEST(FluxLoweringGpuTest, HybridInputsMatchScalarReferenceIncludingOutlierRow) {
       RunFloatEngine(*built, {input}, float_ref.size(), &actual);
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference("int8_fc_float 16x128x256", actual, float_ref,
-                            kFp32RelTol);
+                            kTf32RelTol);
     }
     {
       SCOPED_TRACE("hybrid_int8_fc 16x128x256");
@@ -1148,7 +1194,7 @@ TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
     RunFloatEngine(*built, {input}, float_ref.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fold_int8_fc float 16x256x256", actual, float_ref,
-                          kFp32RelTol);
+                          kTf32RelTol);
   }
   {
     SCOPED_TRACE("fold_int8_fc hybrid");
@@ -1239,7 +1285,7 @@ TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
 
 // H4 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1, default off):
 // FP16 convolution matches scalar reference within 16-bit tolerance while
-// FP16_CONV=0 keeps FP32 precision (1e-5).
+// FP16_CONV=0 keeps FP32/TF32 precision (kTf32RelTol).
 TEST(FluxLoweringGpuTest, Fp16ConvMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -1267,7 +1313,7 @@ TEST(FluxLoweringGpuTest, Fp16ConvMatchesReference) {
     RunFloatEngine(*built, {input}, reference.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp16_conv=0 32x32x32->512", actual, reference,
-                          kFp32RelTol);
+                          kTf32RelTol);
   }
   {
     SCOPED_TRACE("fp16_conv=1 32x32x32->512");
