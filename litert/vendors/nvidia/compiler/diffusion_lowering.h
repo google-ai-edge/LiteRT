@@ -77,7 +77,8 @@ inline bool DiffusionPolicyRequested() {
 //  10: EMBEDDING_LOOKUP over FLOAT32 and INT8 tables as TensorRT layers (M1)
 //  11: FP16 islands between FP16 convolutions by default (W1a)
 //  12: per-row dynamic FP8 activation quantization (=1) by default (W4-dyn)
-inline constexpr int kDiffusionLoweringVersion = 12;
+//  13: FP16 runtime-weight FC (W1c) and native 4-D GroupNorm (W1d) by default
+inline constexpr int kDiffusionLoweringVersion = 13;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -748,12 +749,11 @@ inline bool UseDiffusionFp16AttentionBatchMatmul(
          std::strcmp(env_value, "0") != 0;
 }
 
-// Candidate switch (default OFF; "1" turns it on): under the diffusion policy
-// with FP32 activations and FP16_ATTENTION enabled, lowers a FULLY_CONNECTED
-// whose weight operand is a run-time FLOAT32 rank-2 tensor [rows, cols], with
-// no bias and no fused activation, in FP16 with the GEMM_SHIFT power-of-two
-// scale on the weight operand (matching LowerBatchMatmul's FP16 attention
-// lowering).
+// Optimization switch (default ON under diffusion + FP32 activations with
+// FP16_ATTENTION enabled; "0" rolls back): lowers a FULLY_CONNECTED whose
+// weight operand is a run-time FLOAT32 rank-2 tensor [rows, cols], with no
+// bias and no fused activation, in FP16 with the GEMM_SHIFT power-of-two scale
+// on the weight operand (matching LowerBatchMatmul's FP16 attention lowering).
 inline constexpr char kDiffusionFp16RuntimeFcEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
 
@@ -769,8 +769,10 @@ inline bool UseDiffusionFp16RuntimeFc(const char* policy, bool fp16_activations,
                                       const char* fp16_attention_env,
                                       const char* env_value,
                                       const Fp16RuntimeFcFacts& facts) {
-  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations ||
-      env_value == nullptr || std::strcmp(env_value, "1") != 0) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations) {
+    return false;
+  }
+  if (env_value != nullptr && std::strcmp(env_value, "0") == 0) {
     return false;
   }
   const bool fp16_attention_on = fp16_attention_env == nullptr ||
@@ -2044,48 +2046,58 @@ inline bool AcceptsDiffusionNormCore(const DiffusionNormCoreFacts& facts) {
          facts.tail_uses == 1 && facts.rsqrt_uses == 1;
 }
 
-// Candidate switch (default OFF; unset or "core" keeps the reshaped norm core):
-// lowers a matched 4-D GroupNorm (RESHAPE [N, C, H, W] -> [N, G, C/G, H*W] ->
-// norm core over axes {2, 3} -> RESHAPE [N, C, H, W]) directly on the 4-D
-// tensor without forming the channel-major view.
+// Optimization switch (default "native" under FP16 islands; "core" rolls back;
+// "native32" opts into FP32 INormalizationLayer): lowers a matched 4-D
+// GroupNorm (RESHAPE [N, C, H, W] -> [N, G, C/G, H*W] -> norm core over axes
+// {2, 3} -> RESHAPE [N, C, H, W]) directly on the 4-D tensor without forming
+// the channel-major view.
 inline constexpr char kDiffusionGroupNormEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM";
 
 enum class DiffusionGroupNormMode {
-  // Unset, empty, "core", or unrecognized: keep the reshaped norm core.
+  // Rollback ("core") or FP16 islands disabled: keep the reshaped norm core.
   kCore,
-  // Exact two-pass FP32 channel-then-group statistics on the 4-D tensor.
-  kStats,
-  // Single-pass FP32 E[x^2] - E[x]^2 channel-then-group statistics on 4-D.
-  kStats1,
-  // TensorRT INormalizationLayer directly on x (kHALF in an island).
+  // Default under FP16 islands (unset, empty, or "native"): TensorRT
+  // INormalizationLayer directly on x (kHALF in an island).
   kNative,
-  // Cast(kFLOAT) -> TensorRT INormalizationLayer -> Cast(kHALF).
+  // Opt-in ("native32"): Cast(kFLOAT) -> TensorRT INormalizationLayer ->
+  // Cast(kHALF).
   kNative32,
 };
+
+struct DiffusionGroupNormChoice {
+  DiffusionGroupNormMode mode = DiffusionGroupNormMode::kNative;
+  // False for a value that is neither unset nor one of core/native/native32:
+  // the caller warns and uses the default (kNative).
+  bool recognized = true;
+};
+
+inline DiffusionGroupNormChoice ParseDiffusionGroupNorm(const char* value) {
+  DiffusionGroupNormChoice choice;
+  if (value == nullptr || value[0] == '\0') {
+    return choice;
+  }
+  if (std::strcmp(value, "core") == 0) {
+    choice.mode = DiffusionGroupNormMode::kCore;
+  } else if (std::strcmp(value, "native") == 0) {
+    choice.mode = DiffusionGroupNormMode::kNative;
+  } else if (std::strcmp(value, "native32") == 0) {
+    choice.mode = DiffusionGroupNormMode::kNative32;
+  } else {
+    choice.recognized = false;
+  }
+  return choice;
+}
 
 inline DiffusionGroupNormMode PlanDiffusionGroupNorm(
     const char* policy, DiffusionActivations activations,
     const char* fp16_conv_env, const char* fp16_islands_env,
     const char* env_value) {
   if (!UseDiffusionFp16Islands(policy, activations, fp16_conv_env,
-                               fp16_islands_env) ||
-      env_value == nullptr || env_value[0] == '\0') {
+                               fp16_islands_env)) {
     return DiffusionGroupNormMode::kCore;
   }
-  if (std::strcmp(env_value, "stats") == 0) {
-    return DiffusionGroupNormMode::kStats;
-  }
-  if (std::strcmp(env_value, "stats1") == 0) {
-    return DiffusionGroupNormMode::kStats1;
-  }
-  if (std::strcmp(env_value, "native") == 0) {
-    return DiffusionGroupNormMode::kNative;
-  }
-  if (std::strcmp(env_value, "native32") == 0) {
-    return DiffusionGroupNormMode::kNative32;
-  }
-  return DiffusionGroupNormMode::kCore;
+  return ParseDiffusionGroupNorm(env_value).mode;
 }
 
 // What AcceptsDiffusionSpatialGroupNorm needs to know of the RESHAPEs wrapping

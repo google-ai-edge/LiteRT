@@ -192,7 +192,7 @@ TEST_F(DiffusionPluginTest, SdkVersionEndsWithTheLoweringVersion) {
   EXPECT_EQ(SdkVersion("diffusion", nullptr), unset + suffix);
   // The number diffusion.md states.
   EXPECT_THAT(SdkVersion("diffusion", nullptr),
-              EndsWith(" diffusion-schema=12"));
+              EndsWith(" diffusion-schema=13"));
 
   // With one, the string carries the configuration, and the version still
   // closes it.
@@ -513,7 +513,7 @@ TEST_F(DiffusionPluginTest, GroupNormVariableChangesTheCacheKey) {
   ScopedEnv unset_var(litert::nvidia::kDiffusionGroupNormEnv, nullptr);
   const std::string base = SdkVersion("diffusion", aot_dir.c_str());
   std::vector<std::string> keys = {base};
-  for (const char* val : {"core", "stats", "stats1", "native", "native32"}) {
+  for (const char* val : {"core", "native", "native32"}) {
     ScopedEnv s(litert::nvidia::kDiffusionGroupNormEnv, val);
     keys.push_back(SdkVersion("diffusion", aot_dir.c_str()));
   }

@@ -885,14 +885,14 @@ std::string BuildCompilerSdkVersion() {
       // per-row INT8 products on eligible direct FP8 and FLOAT16-dequantize FCs
       // under diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS",
-      // =1 (default off): lower runtime-weight rank-2 FLOAT32 FULLY_CONNECTED
-      // (no bias, no fused activation) in FP16 with GEMM_SHIFT on the weight
-      // operand under diffusion + FP32 activations + FP16_ATTENTION
-      // (diffusion_lowering.h).
+      // =0 (default on, schema v13): keep runtime-weight rank-2 FLOAT32
+      // FULLY_CONNECTED (no bias, no fused activation) in FP32 instead of FP16
+      // with GEMM_SHIFT on the weight operand under diffusion + FP32
+      // activations + FP16_ATTENTION (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC",
-      // core (default/unset), stats, stats1, native, or native32: lower
-      // matched 4-D GroupNorm cores on the [N, C, H, W] tensor under FP16
-      // islands (diffusion_lowering.h).
+      // native (default/unset, schema v13), core (rollback), or native32: lower
+      // matched 4-D GroupNorm cores on the [N, C, H, W] tensor via TensorRT
+      // INormalizationLayer under FP16 islands (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
       // =1 (default off): keep attention scores, mask add, and softmax in
       // kHALF between score and value products under diffusion + FP32

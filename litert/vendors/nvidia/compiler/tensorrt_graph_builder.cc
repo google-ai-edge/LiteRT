@@ -17174,11 +17174,19 @@ class TensorRtGraphBuilder {
   // op by op. The apply op of a core lowers the whole core
   // (LowerDiffusionNormCore); its other ops are not lowered.
   Expected<void> FindDiffusionNormCores(const Subgraph& subgraph) {
+    const char* group_norm_env = std::getenv(kDiffusionGroupNormEnv);
+    const DiffusionGroupNormChoice group_norm_choice =
+        ParseDiffusionGroupNorm(group_norm_env);
+    if (!group_norm_choice.recognized) {
+      LITERT_LOG(LITERT_WARNING,
+                 "Ignoring %s=%s: expected core, native, or native32; using "
+                 "the default (native)",
+                 kDiffusionGroupNormEnv, group_norm_env);
+    }
     const DiffusionGroupNormMode group_norm_mode = PlanDiffusionGroupNorm(
         std::getenv(kPartitionPolicyEnv), CurrentDiffusionActivations(),
         std::getenv(kDiffusionFp16ConvEnv),
-        std::getenv(kDiffusionFp16IslandsEnv),
-        std::getenv(kDiffusionGroupNormEnv));
+        std::getenv(kDiffusionFp16IslandsEnv), group_norm_env);
     std::unordered_set<LiteRtTensor> subgraph_outputs;
     for (const auto& out : subgraph.Outputs()) {
       subgraph_outputs.insert(out.Get());
@@ -17520,7 +17528,6 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Spatial diffusion group norm expects a rank-4 input");
     }
-    const int64_t n = x_dims.d[0];
     const int64_t c = x_dims.d[1];
     const int64_t groups = core.groups;
     const int64_t c_per_g = core.channels_per_group;
@@ -17529,37 +17536,33 @@ class TensorRtGraphBuilder {
                    "Spatial diffusion group norm channel/group mismatch");
     }
     const std::string tag = std::to_string(op.Outputs()[0].TensorIndex());
-    const auto fp32 = nvinfer1::DataType::kFLOAT;
-    using Elementwise = nvinfer1::ElementWiseOperation;
-
-    if (core.spatial_mode == DiffusionGroupNormMode::kNative ||
-        core.spatial_mode == DiffusionGroupNormMode::kNative32) {
-      nvinfer1::ITensor* norm_input = x;
-      if (core.spatial_mode == DiffusionGroupNormMode::kNative32) {
-        LITERT_ASSIGN_OR_RETURN(norm_input, AddCastTensor(x, fp32));
-      }
-      const nvinfer1::DataType param_type = norm_input->getType();
-      nvinfer1::Dims group_dims{};
-      group_dims.nbDims = 4;
-      group_dims.d[0] = 1;
-      group_dims.d[1] = groups;
-      group_dims.d[2] = 1;
-      group_dims.d[3] = 1;
-      std::vector<float> ones_data(static_cast<size_t>(groups), 1.0f);
-      std::vector<float> zeros_data(static_cast<size_t>(groups), 0.0f);
-      LITERT_ASSIGN_OR_RETURN(
-          auto* ones, AddFloatConstant(ones_data, group_dims,
-                                       "spatial_gn_ones_" + tag, param_type));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* zeros, AddFloatConstant(zeros_data, group_dims,
-                                        "spatial_gn_zeros_" + tag, param_type));
-      // For nbGroups > 1, TensorRT requires axesMask to have only the spatial
-      // bits after axis 1 ({2, 3}); for nbGroups == 1, include axis 1 so all
-      // channels and spatial dims normalize as a single group.
-      const uint32_t axes =
-          groups == 1
-              ? ((uint32_t{1} << 1) | (uint32_t{1} << 2) | (uint32_t{1} << 3))
-              : ((uint32_t{1} << 2) | (uint32_t{1} << 3));
+    nvinfer1::ITensor* norm_input = x;
+    if (core.spatial_mode == DiffusionGroupNormMode::kNative32) {
+      LITERT_ASSIGN_OR_RETURN(norm_input,
+                              AddCastTensor(x, nvinfer1::DataType::kFLOAT));
+    }
+    const nvinfer1::DataType param_type = norm_input->getType();
+    nvinfer1::Dims group_dims{};
+    group_dims.nbDims = 4;
+    group_dims.d[0] = 1;
+    group_dims.d[1] = groups;
+    group_dims.d[2] = 1;
+    group_dims.d[3] = 1;
+    std::vector<float> ones_data(static_cast<size_t>(groups), 1.0f);
+    std::vector<float> zeros_data(static_cast<size_t>(groups), 0.0f);
+    LITERT_ASSIGN_OR_RETURN(
+        auto* ones, AddFloatConstant(ones_data, group_dims,
+                                     "spatial_gn_ones_" + tag, param_type));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zeros, AddFloatConstant(zeros_data, group_dims,
+                                      "spatial_gn_zeros_" + tag, param_type));
+    // For nbGroups > 1, TensorRT requires axesMask to have only the spatial
+    // bits after axis 1 ({2, 3}); for nbGroups == 1, include axis 1 so all
+    // channels and spatial dims normalize as a single group.
+    const uint32_t axes =
+        groups == 1
+            ? ((uint32_t{1} << 1) | (uint32_t{1} << 2) | (uint32_t{1} << 3))
+            : ((uint32_t{1} << 2) | (uint32_t{1} << 3));
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -17567,219 +17570,21 @@ class TensorRtGraphBuilder {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-      auto* norm = network_->addNormalization(*norm_input, *ones, *zeros, axes);
+    auto* norm = network_->addNormalization(*norm_input, *ones, *zeros, axes);
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
 #elif defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-      if (norm == nullptr || norm->getOutput(0) == nullptr) {
-        return Error(kLiteRtStatusErrorCompilation,
-                     "Failed to add TensorRT spatial group normalization");
-      }
-      norm->setNbGroups(groups);
-      norm->setEpsilon(core.epsilon);
-      LITERT_ASSIGN_OR_RETURN(
-          auto* out,
-          AddCastTensor(norm->getOutput(0), nvinfer1::DataType::kHALF));
-      island_bounds_[out] = core.bound;
-      return SetOutputTensor(op.Outputs()[0], out);
+    if (norm == nullptr || norm->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT spatial group normalization");
     }
-
-    constexpr uint32_t kSpatialAxes = (uint32_t{1} << 2) | (uint32_t{1} << 3);
-    constexpr uint32_t kGroupChannelAxis = uint32_t{1} << 2;
-    nvinfer1::Dims grouped_dims{};
-    grouped_dims.nbDims = 3;
-    grouped_dims.d[0] = n;
-    grouped_dims.d[1] = groups;
-    grouped_dims.d[2] = c_per_g;
-    nvinfer1::Dims scalar_3d{};
-    scalar_3d.nbDims = 3;
-    scalar_3d.d[0] = 1;
-    scalar_3d.d[1] = 1;
-    scalar_3d.d[2] = 1;
-
-    nvinfer1::ITensor* m_g = nullptr;
-    nvinfer1::ITensor* v_g = nullptr;
-    if (core.spatial_mode == DiffusionGroupNormMode::kStats) {
-      LITERT_ASSIGN_OR_RETURN(auto* x_mean, AddCastTensor(x, fp32));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* mu_c,
-          NormCoreOutput(
-              network_->addReduce(*x_mean, nvinfer1::ReduceOperation::kAVG,
-                                  kSpatialAxes,
-                                  /*keepDimensions=*/true),
-              "channel mean"));
-      LITERT_ASSIGN_OR_RETURN(auto* x_diff, AddCastTensor(x, fp32));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* diff, NormCoreOutput(network_->addElementWise(
-                                         *x_diff, *mu_c, Elementwise::kSUB),
-                                     "channel difference"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* sq, NormCoreOutput(network_->addElementWise(*diff, *diff,
-                                                            Elementwise::kPROD),
-                                   "channel square"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* var_c,
-          NormCoreOutput(network_->addReduce(
-                             *sq, nvinfer1::ReduceOperation::kAVG, kSpatialAxes,
-                             /*keepDimensions=*/true),
-                         "channel variance"));
-      LITERT_ASSIGN_OR_RETURN(auto* mu_grouped,
-                              ReshapeTensor(mu_c, grouped_dims));
-      LITERT_ASSIGN_OR_RETURN(auto* var_grouped,
-                              ReshapeTensor(var_c, grouped_dims));
-      LITERT_ASSIGN_OR_RETURN(
-          m_g, NormCoreOutput(network_->addReduce(
-                                  *mu_grouped, nvinfer1::ReduceOperation::kAVG,
-                                  kGroupChannelAxis, /*keepDimensions=*/true),
-                              "group mean"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* mean_diff,
-          NormCoreOutput(
-              network_->addElementWise(*mu_grouped, *m_g, Elementwise::kSUB),
-              "group mean difference"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* mean_diff_sq,
-          NormCoreOutput(network_->addElementWise(*mean_diff, *mean_diff,
-                                                  Elementwise::kPROD),
-                         "group mean variance"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* combined_var,
-          NormCoreOutput(network_->addElementWise(*var_grouped, *mean_diff_sq,
-                                                  Elementwise::kSUM),
-                         "combined channel variance"));
-      LITERT_ASSIGN_OR_RETURN(
-          v_g,
-          NormCoreOutput(network_->addReduce(
-                             *combined_var, nvinfer1::ReduceOperation::kAVG,
-                             kGroupChannelAxis, /*keepDimensions=*/true),
-                         "group variance"));
-    } else {
-      LITERT_ASSIGN_OR_RETURN(auto* x_stats, AddCastTensor(x, fp32));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* mu_c,
-          NormCoreOutput(
-              network_->addReduce(*x_stats, nvinfer1::ReduceOperation::kAVG,
-                                  kSpatialAxes,
-                                  /*keepDimensions=*/true),
-              "channel mean"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* x_sq,
-          NormCoreOutput(
-              network_->addElementWise(*x_stats, *x_stats, Elementwise::kPROD),
-              "channel square"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* q_c, NormCoreOutput(network_->addReduce(
-                                        *x_sq, nvinfer1::ReduceOperation::kAVG,
-                                        kSpatialAxes,
-                                        /*keepDimensions=*/true),
-                                    "channel mean square"));
-      LITERT_ASSIGN_OR_RETURN(auto* mu_grouped,
-                              ReshapeTensor(mu_c, grouped_dims));
-      LITERT_ASSIGN_OR_RETURN(auto* q_grouped,
-                              ReshapeTensor(q_c, grouped_dims));
-      LITERT_ASSIGN_OR_RETURN(
-          m_g, NormCoreOutput(network_->addReduce(
-                                  *mu_grouped, nvinfer1::ReduceOperation::kAVG,
-                                  kGroupChannelAxis, /*keepDimensions=*/true),
-                              "group mean"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* q_g,
-          NormCoreOutput(
-              network_->addReduce(*q_grouped, nvinfer1::ReduceOperation::kAVG,
-                                  kGroupChannelAxis,
-                                  /*keepDimensions=*/true),
-              "group mean square"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* m_g_sq, NormCoreOutput(network_->addElementWise(
-                                           *m_g, *m_g, Elementwise::kPROD),
-                                       "group mean square term"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* v_raw, NormCoreOutput(network_->addElementWise(
-                                          *q_g, *m_g_sq, Elementwise::kSUB),
-                                      "group raw variance"));
-      const float zero = 0.0f;
-      LITERT_ASSIGN_OR_RETURN(
-          auto* c_zero,
-          AddFloatConstant(absl::MakeConstSpan(&zero, 1), scalar_3d,
-                           "spatial_gn_zero_" + tag, fp32));
-      LITERT_ASSIGN_OR_RETURN(
-          v_g, NormCoreOutput(
-                   network_->addElementWise(*v_raw, *c_zero, Elementwise::kMAX),
-                   "group clamped variance"));
-    }
-
+    norm->setNbGroups(groups);
+    norm->setEpsilon(core.epsilon);
     LITERT_ASSIGN_OR_RETURN(
-        auto* epsilon,
-        AddFloatConstant(absl::MakeConstSpan(&core.epsilon, 1), scalar_3d,
-                         "spatial_gn_epsilon_" + tag, fp32));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* variance_epsilon,
-        NormCoreOutput(
-            network_->addElementWise(*v_g, *epsilon, Elementwise::kSUM),
-            "epsilon sum"));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* root,
-        NormCoreOutput(network_->addUnary(*variance_epsilon,
-                                          nvinfer1::UnaryOperation::kSQRT),
-                       "square root"));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* r_g, NormCoreOutput(network_->addUnary(
-                                      *root, nvinfer1::UnaryOperation::kRECIP),
-                                  "reciprocal"));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* scaled_mean,
-        NormCoreOutput(network_->addElementWise(*m_g, *r_g, Elementwise::kPROD),
-                       "scaled mean"));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* b_g,
-        NormCoreOutput(
-            network_->addUnary(*scaled_mean, nvinfer1::UnaryOperation::kNEG),
-            "offset"));
-
-    nvinfer1::ITensor* r_rep = r_g;
-    nvinfer1::ITensor* b_rep = b_g;
-    if (c_per_g > 1) {
-      nvinfer1::Dims repeat_dims{};
-      repeat_dims.nbDims = 3;
-      repeat_dims.d[0] = 1;
-      repeat_dims.d[1] = 1;
-      repeat_dims.d[2] = c_per_g;
-      std::vector<float> zeros_rep(static_cast<size_t>(c_per_g), 0.0f);
-      LITERT_ASSIGN_OR_RETURN(
-          auto* c_rep_zeros,
-          AddFloatConstant(zeros_rep, repeat_dims,
-                           "spatial_gn_repeat_zeros_" + tag, fp32));
-      LITERT_ASSIGN_OR_RETURN(
-          r_rep, NormCoreOutput(network_->addElementWise(*r_g, *c_rep_zeros,
-                                                         Elementwise::kSUM),
-                                "channel scale repeat"));
-      LITERT_ASSIGN_OR_RETURN(
-          b_rep, NormCoreOutput(network_->addElementWise(*b_g, *c_rep_zeros,
-                                                         Elementwise::kSUM),
-                                "channel offset repeat"));
-    }
-    nvinfer1::Dims channel_dims{};
-    channel_dims.nbDims = 4;
-    channel_dims.d[0] = n;
-    channel_dims.d[1] = c;
-    channel_dims.d[2] = 1;
-    channel_dims.d[3] = 1;
-    LITERT_ASSIGN_OR_RETURN(auto* r_c, ReshapeTensor(r_rep, channel_dims));
-    LITERT_ASSIGN_OR_RETURN(auto* b_c, ReshapeTensor(b_rep, channel_dims));
-
-    LITERT_ASSIGN_OR_RETURN(auto* x_apply, AddCastTensor(x, fp32));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* scaled, NormCoreOutput(network_->addElementWise(
-                                         *x_apply, *r_c, Elementwise::kPROD),
-                                     "scaled input"));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* result, NormCoreOutput(network_->addElementWise(
-                                         *scaled, *b_c, Elementwise::kSUM),
-                                     "result"));
-    LITERT_ASSIGN_OR_RETURN(auto* out,
-                            AddCastTensor(result, nvinfer1::DataType::kHALF));
+        auto* out,
+        AddCastTensor(norm->getOutput(0), nvinfer1::DataType::kHALF));
     island_bounds_[out] = core.bound;
     return SetOutputTensor(op.Outputs()[0], out);
   }

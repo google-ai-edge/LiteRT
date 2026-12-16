@@ -2709,45 +2709,49 @@ TEST(FluxLoweringBuildTest, Fp16RuntimeFcDecoderAttentionBuilds) {
         static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
     std::fflush(stdout);
   }
-  for (const char* off : {"0", "2"}) {
-    ScopedTestEnv env(kFp16RuntimeFc, off);
+  // Unset is default ON (matches "1" and other non-zero values).
+  for (const char* on : {"1", "2"}) {
+    ScopedTestEnv env(kFp16RuntimeFc, on);
     auto built = attn.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-    EXPECT_EQ(built->engine, unset_plan) << "runtime_fc=" << off;
+    EXPECT_EQ(built->engine, unset_plan) << "runtime_fc=" << on;
   }
+  // "0" rolls back to FP32 runtime-weight FC.
+  std::vector<uint8_t> rollback_plan;
   {
-    ScopedTestEnv env(kFp16RuntimeFc, "1");
+    ScopedTestEnv env(kFp16RuntimeFc, "0");
     auto built = attn.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     ASSERT_FALSE(built->engine.empty());
-    EXPECT_NE(built->engine, unset_plan);
+    rollback_plan = std::move(built->engine);
+    EXPECT_NE(rollback_plan, unset_plan);
     std::printf(
-        "FLUX_BUILD_CHECK case=\"decoder_attn runtime_fc=1\" "
+        "FLUX_BUILD_CHECK case=\"decoder_attn runtime_fc=0\" "
         "plan_bytes=%zu fingerprint=%016llx\n",
-        built->engine.size(),
-        static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+        rollback_plan.size(),
+        static_cast<unsigned long long>(PlanFingerprint(rollback_plan)));
     std::fflush(stdout);
   }
   {
-    ScopedTestEnv env(kFp16RuntimeFc, "1");
+    ScopedTestEnv env(kFp16RuntimeFc, nullptr);
     ScopedTestEnv shift0(kGemmShift, "0");
     auto built = attn.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     ASSERT_FALSE(built->engine.empty());
-    EXPECT_NE(built->engine, unset_plan);
+    EXPECT_NE(built->engine, rollback_plan);
   }
   // FP16_ATTENTION=0 disables W1c too.
   {
     ScopedTestEnv attn_off(kFp16Attention, "0");
     std::vector<uint8_t> off_base;
     {
-      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      ScopedTestEnv env(kFp16RuntimeFc, "0");
       auto built = attn.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       off_base = std::move(built->engine);
     }
     {
-      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
       auto built = attn.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, off_base);
@@ -2758,13 +2762,13 @@ TEST(FluxLoweringBuildTest, Fp16RuntimeFcDecoderAttentionBuilds) {
     ScopedTestEnv act_override(kActivations, act);
     std::vector<uint8_t> base_plan;
     {
-      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      ScopedTestEnv env(kFp16RuntimeFc, "0");
       auto built = attn.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       base_plan = std::move(built->engine);
     }
     {
-      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
       auto built = attn.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, base_plan) << "act=" << act;
@@ -2774,20 +2778,20 @@ TEST(FluxLoweringBuildTest, Fp16RuntimeFcDecoderAttentionBuilds) {
     ScopedTestEnv other_policy(kPolicy, "all");
     std::vector<uint8_t> base_plan;
     {
-      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      ScopedTestEnv env(kFp16RuntimeFc, "0");
       auto built = attn.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       base_plan = std::move(built->engine);
     }
     {
-      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
       auto built = attn.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, base_plan);
     }
   }
   // Negative graph forms: bias or fused activation on the runtime-weight FC
-  // leaves the plan unchanged under =1.
+  // leaves the plan unchanged between unset and "0".
   for (const bool with_bias : {true, false}) {
     DecoderAttentionOptions opts;
     opts.scores_only = true;
@@ -2798,13 +2802,13 @@ TEST(FluxLoweringBuildTest, Fp16RuntimeFcDecoderAttentionBuilds) {
     ASSERT_TRUE(neg.AllOpsSupported());
     std::vector<uint8_t> base_plan;
     {
-      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      ScopedTestEnv env(kFp16RuntimeFc, "0");
       auto built = neg.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       base_plan = std::move(built->engine);
     }
     {
-      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
       auto built = neg.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, base_plan)
@@ -2813,8 +2817,8 @@ TEST(FluxLoweringBuildTest, Fp16RuntimeFcDecoderAttentionBuilds) {
   }
 }
 
-// W1d: LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM=stats|stats1|native|native32
-// lowers matched 4-D GroupNorm cores on [N, C, H, W] under FP16 islands.
+// W1d: LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM defaults to native under
+// FP16 islands; "core" rolls back and "native32" opts into FP32 normalization.
 TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -2864,24 +2868,42 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
             static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
         std::fflush(stdout);
       }
-      // "core" and unrecognized values are byte-identical to unset.
-      for (const char* off : {"core", "unknown"}) {
-        ScopedTestEnv gn_env(kGroupNorm, off);
+      // "native" and unrecognized values (incl. removed stats) match unset.
+      for (const char* def : {"native", "unknown", "stats"}) {
+        ScopedTestEnv gn_env(kGroupNorm, def);
         auto built = graph.Build();
         ASSERT_TRUE(built.HasValue())
-            << c.name << " mode=" << off << ": " << built.Error().Message();
-        EXPECT_EQ(built->engine, unset_plan) << c.name << " mode=" << off;
+            << c.name << " mode=" << def << ": " << built.Error().Message();
+        EXPECT_EQ(built->engine, unset_plan) << c.name << " mode=" << def;
       }
-      // All four spatial modes build cleanly and differ from core.
-      for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+      // "core" (rollback) and "native32" (opt-in) build cleanly and differ
+      // from "core" (and when the norm input is a kHALF island value from a
+      // stem convolution, native32 also differs from native; without a stem
+      // convolution the subgraph input is already kFLOAT so native ==
+      // native32).
+      std::vector<uint8_t> core_plan;
+      for (const char* mode : {"core", "native32"}) {
         ScopedTestEnv gn_env(kGroupNorm, mode);
         auto built = graph.Build();
         ASSERT_TRUE(built.HasValue())
             << c.name << " twins=" << Printable(twins) << " mode=" << mode
             << ": " << built.Error().Message();
         ASSERT_FALSE(built->engine.empty());
-        EXPECT_NE(built->engine, unset_plan)
-            << c.name << " twins=" << Printable(twins) << " mode=" << mode;
+        if (std::string(mode) == "core") {
+          EXPECT_NE(built->engine, unset_plan)
+              << c.name << " twins=" << Printable(twins) << " mode=" << mode;
+          core_plan = built->engine;
+        } else {
+          EXPECT_NE(built->engine, core_plan)
+              << c.name << " twins=" << Printable(twins);
+          if (c.options.stem_convolution) {
+            EXPECT_NE(built->engine, unset_plan)
+                << c.name << " twins=" << Printable(twins) << " mode=" << mode;
+          } else {
+            EXPECT_EQ(built->engine, unset_plan)
+                << c.name << " twins=" << Printable(twins) << " mode=" << mode;
+          }
+        }
         std::printf(
             "FLUX_BUILD_CHECK case=\"group_norm %s twins=%s mode=%s\" "
             "plan_bytes=%zu fingerprint=%016llx\n",
@@ -2907,7 +2929,7 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       unset_plan = std::move(built->engine);
     }
-    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+    for (const char* mode : {"core", "native", "native32"}) {
       ScopedTestEnv gn_env(kGroupNorm, mode);
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -2916,7 +2938,7 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
   }
 
   // FP16_ISLANDS=0, 16-bit activations, other policies, and graphs without an
-  // FP16 convolution leave every spatial mode byte-identical to unset.
+  // FP16 convolution leave every mode byte-identical to unset.
   ResnetBlockGraph block(/*size=*/16, /*in_channels=*/16, /*channels=*/32,
                          /*groups=*/8);
   {
@@ -2928,7 +2950,7 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       base = std::move(built->engine);
     }
-    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+    for (const char* mode : {"core", "native", "native32"}) {
       ScopedTestEnv gn_env(kGroupNorm, mode);
       auto built = block.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -2944,7 +2966,7 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       base = std::move(built->engine);
     }
-    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+    for (const char* mode : {"core", "native", "native32"}) {
       ScopedTestEnv gn_env(kGroupNorm, mode);
       auto built = block.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -2960,7 +2982,7 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       base = std::move(built->engine);
     }
-    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+    for (const char* mode : {"core", "native", "native32"}) {
       ScopedTestEnv gn_env(kGroupNorm, mode);
       auto built = block.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -2981,7 +3003,7 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       base = std::move(built->engine);
     }
-    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+    for (const char* mode : {"core", "native", "native32"}) {
       ScopedTestEnv gn_env(kGroupNorm, mode);
       auto built = norm_only.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -3064,25 +3086,44 @@ TEST(FluxLoweringBuildTest, HalfScoresBuilds) {
     }
   }
 
-  // (2) DecoderAttentionGraph with W1c=1: P1 is a runtime-weight FC followed
-  // by scale MUL -> SOFTMAX -> RESHAPE -> BATCH_MATMUL.
+  // (2) DecoderAttentionGraph with default W1c (unset) and rollback (W1c=0):
+  // P1 is a runtime-weight FC followed by scale MUL -> SOFTMAX -> RESHAPE ->
+  // BATCH_MATMUL.
   {
     DecoderAttentionGraph dec(/*tokens=*/64, /*depth=*/64);
     ASSERT_TRUE(dec.AllOpsSupported());
-    ScopedTestEnv w1c_env(kFp16RuntimeFc, "1");
-    std::vector<uint8_t> base;
     {
-      ScopedTestEnv hs_env(kHalfScores, nullptr);
-      auto built = dec.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      base = std::move(built->engine);
+      ScopedTestEnv w1c_env(kFp16RuntimeFc, nullptr);
+      std::vector<uint8_t> base;
+      {
+        ScopedTestEnv hs_env(kHalfScores, nullptr);
+        auto built = dec.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        base = std::move(built->engine);
+      }
+      {
+        ScopedTestEnv hs_env(kHalfScores, "1");
+        auto built = dec.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        ASSERT_FALSE(built->engine.empty());
+        EXPECT_NE(built->engine, base);
+      }
     }
     {
-      ScopedTestEnv hs_env(kHalfScores, "1");
-      auto built = dec.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      ASSERT_FALSE(built->engine.empty());
-      EXPECT_NE(built->engine, base);
+      ScopedTestEnv w1c_off(kFp16RuntimeFc, "0");
+      std::vector<uint8_t> base;
+      {
+        ScopedTestEnv hs_env(kHalfScores, nullptr);
+        auto built = dec.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        base = std::move(built->engine);
+      }
+      {
+        ScopedTestEnv hs_env(kHalfScores, "1");
+        auto built = dec.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_EQ(built->engine, base);
+      }
     }
   }
 

@@ -1893,8 +1893,8 @@ TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
 // The number diffusion.md and the plugin's version string state: a change of
 // the default plan of a graph under the policy moves all three.
 TEST(DiffusionPolicyTest, LoweringVersionIsTheDocumentedOne) {
-  EXPECT_EQ(kDiffusionLoweringVersion, 12);
-  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=12");
+  EXPECT_EQ(kDiffusionLoweringVersion, 13);
+  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=13");
 }
 
 // An EMBEDDING_LOOKUP of the form PlanDiffusionEmbeddingLookup takes: INT32
@@ -2876,29 +2876,37 @@ TEST(Fp16RuntimeFcTest, PredicateRequiresDiffusionFp32AttnSwitchAndFacts) {
                                  /*no_bias=*/true,
                                  /*no_fused_activation=*/true};
 
-  // Switch is default off; only exact "1" enables it.
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "2", "true", "on"}) {
-    EXPECT_FALSE(
-        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, off, valid))
-        << (off == nullptr ? "<unset>" : off);
+  // Switch is default ON; "0" rolls back.
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "2", "true"}) {
+    EXPECT_TRUE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, on, valid))
+        << (on == nullptr ? "<unset>" : on);
   }
+  EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "0", valid));
 
   // Enabled when FP16_ATTENTION is unset, empty, or non-zero.
   for (const char* attn :
        {static_cast<const char*>(nullptr), "", "1", "true"}) {
-    EXPECT_TRUE(UseDiffusionFp16RuntimeFc("diffusion", false, attn, "1", valid))
+    EXPECT_TRUE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, attn, nullptr, valid))
         << (attn == nullptr ? "<unset>" : attn);
   }
   // Disabled when FP16_ATTENTION=0.
+  EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", false, "0", nullptr, valid));
   EXPECT_FALSE(UseDiffusionFp16RuntimeFc("diffusion", false, "0", "1", valid));
 
   // Disabled under 16-bit activations or any other policy.
   EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", true, nullptr, nullptr, valid));
+  EXPECT_FALSE(
       UseDiffusionFp16RuntimeFc("diffusion", true, nullptr, "1", valid));
   for (const char* policy :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
-    EXPECT_FALSE(UseDiffusionFp16RuntimeFc(policy, false, nullptr, "1", valid))
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc(policy, false, nullptr, nullptr, valid))
         << (policy == nullptr ? "<unset>" : policy);
   }
 
@@ -2907,31 +2915,31 @@ TEST(Fp16RuntimeFcTest, PredicateRequiresDiffusionFp32AttnSwitchAndFacts) {
     Fp16RuntimeFcFacts f = valid;
     f.input_runtime_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
   }
   {
     Fp16RuntimeFcFacts f = valid;
     f.weights_runtime_float32_rank2 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
   }
   {
     Fp16RuntimeFcFacts f = valid;
     f.output_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
   }
   {
     Fp16RuntimeFcFacts f = valid;
     f.no_bias = false;
     EXPECT_FALSE(
-        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
   }
   {
     Fp16RuntimeFcFacts f = valid;
     f.no_fused_activation = false;
     EXPECT_FALSE(
-        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
   }
 }
 
@@ -2939,52 +2947,69 @@ TEST(DiffusionGroupNormTest, PlanModeFollowsSwitchAndIslandsGate) {
   using Mode = DiffusionGroupNormMode;
   const auto fp32 = DiffusionActivations::kFloat32;
 
-  // Unset, empty, "core", and unknown values keep kCore.
-  for (const char* core_val :
-       {static_cast<const char*>(nullptr), "", "core", "0", "1", "unknown"}) {
+  // Recognized values: unset, empty, and "native" -> kNative; "core" -> kCore;
+  // "native32" -> kNative32.
+  for (const char* def : {static_cast<const char*>(nullptr), "", "native"}) {
+    const auto choice = ParseDiffusionGroupNorm(def);
+    EXPECT_EQ(choice.mode, Mode::kNative) << (def == nullptr ? "<unset>" : def);
+    EXPECT_TRUE(choice.recognized) << (def == nullptr ? "<unset>" : def);
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, def),
+              Mode::kNative)
+        << (def == nullptr ? "<unset>" : def);
+  }
+  {
+    const auto choice = ParseDiffusionGroupNorm("core");
+    EXPECT_EQ(choice.mode, Mode::kCore);
+    EXPECT_TRUE(choice.recognized);
     EXPECT_EQ(
-        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, core_val),
-        Mode::kCore)
-        << (core_val == nullptr ? "<unset>" : core_val);
+        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "core"),
+        Mode::kCore);
+  }
+  {
+    const auto choice = ParseDiffusionGroupNorm("native32");
+    EXPECT_EQ(choice.mode, Mode::kNative32);
+    EXPECT_TRUE(choice.recognized);
+    EXPECT_EQ(
+        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "native32"),
+        Mode::kNative32);
   }
 
-  // The four spatial modes activate under diffusion + FP32 + FP16_CONV +
-  // FP16_ISLANDS.
-  EXPECT_EQ(
-      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "stats"),
-      Mode::kStats);
-  EXPECT_EQ(
-      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "stats1"),
-      Mode::kStats1);
-  EXPECT_EQ(
-      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "native"),
-      Mode::kNative);
-  EXPECT_EQ(
-      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "native32"),
-      Mode::kNative32);
+  // Unrecognized values (including removed stats/stats1) report
+  // recognized=false and fall back to the default (kNative).
+  for (const char* unknown : {"stats", "stats1", "0", "1", "unknown"}) {
+    const auto choice = ParseDiffusionGroupNorm(unknown);
+    EXPECT_EQ(choice.mode, Mode::kNative) << unknown;
+    EXPECT_FALSE(choice.recognized) << unknown;
+    EXPECT_EQ(
+        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, unknown),
+        Mode::kNative)
+        << unknown;
+  }
 
-  // Disabled when FP16_ISLANDS=0, FP16_CONV=0, 16-bit activations, or other
-  // policies.
-  for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+  // Disabled (returns kCore) when FP16_ISLANDS=0, FP16_CONV=0, 16-bit
+  // activations, or other policies.
+  for (const char* mode :
+       {static_cast<const char*>(nullptr), "native", "native32"}) {
+    const char* label = mode == nullptr ? "<unset>" : mode;
     EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, nullptr, "0", mode),
               Mode::kCore)
-        << mode;
+        << label;
     EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, "0", nullptr, mode),
               Mode::kCore)
-        << mode;
+        << label;
     EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", DiffusionActivations::kFp16,
                                      nullptr, nullptr, mode),
               Mode::kCore)
-        << mode;
+        << label;
     EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", DiffusionActivations::kBf16,
                                      nullptr, nullptr, mode),
               Mode::kCore)
-        << mode;
+        << label;
     for (const char* policy :
          {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
       EXPECT_EQ(PlanDiffusionGroupNorm(policy, fp32, nullptr, nullptr, mode),
                 Mode::kCore)
-          << mode;
+          << label;
     }
   }
 }

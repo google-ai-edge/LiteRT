@@ -2287,14 +2287,14 @@ TEST(FluxLoweringGpuTest, GroupNormResnetBlockMatchesReference) {
       bool gate;
     };
     const Mode modes[] = {
-        {"stats", true},
-        {"stats1", false},
-        {"native", false},
+        {nullptr, true},
+        {"native", true},
         {"native32", true},
+        {"core", true},
     };
     for (const Mode& m : modes) {
       const std::string label =
-          std::string("group_norm ") + c.name + " mode=" + m.name;
+          std::string("group_norm ") + c.name + " mode=" + Printable(m.name);
       SCOPED_TRACE(label);
       ScopedTestEnv islands_on(kFp16Islands, nullptr);
       ScopedTestEnv twins_env(kNchwTwins, c.twins);
@@ -2583,7 +2583,7 @@ TEST(FluxLoweringGpuTest, Fp16RuntimeFcMatchesReference) {
     const auto& q = big ? q_big : q_norm;
     const auto& k = big ? k_big : k_norm;
     const std::vector<float> reference = graph.Reference(q, k);
-    for (const char* sw : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* sw : {"0", static_cast<const char*>(nullptr)}) {
       const std::string label = std::string("fp16_runtime_fc scores ") +
                                 (big ? "3e3" : "normal") +
                                 " sw=" + Printable(sw);
@@ -2595,7 +2595,7 @@ TEST(FluxLoweringGpuTest, Fp16RuntimeFcMatchesReference) {
       RunFloatEngine(*built, {q, k}, reference.size(), &actual);
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference(label, actual, reference,
-                            sw == nullptr ? kTf32RelTol : kFp16RelTol);
+                            sw != nullptr ? kTf32RelTol : kFp16RelTol);
     }
   }
 
@@ -2609,7 +2609,7 @@ TEST(FluxLoweringGpuTest, Fp16RuntimeFcMatchesReference) {
     const auto& k = big ? k_big : k_norm;
     const auto& v = big ? v_big : v_norm;
     const std::vector<float> reference = graph.Reference(q, k, v);
-    for (const char* sw : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* sw : {"0", static_cast<const char*>(nullptr)}) {
       const std::string label = std::string("fp16_runtime_fc attn ") +
                                 (big ? "3e3" : "normal") +
                                 " sw=" + Printable(sw);
@@ -2698,7 +2698,7 @@ TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
     }
   }
 
-  // Decoder attention with W1c + HALF_SCORES=1.
+  // Decoder attention with default W1c (unset) + HALF_SCORES=1.
   {
     DecoderAttentionGraph dec(/*tokens=*/64, /*depth=*/64);
     std::vector<float> dq(64 * 64);
@@ -2712,7 +2712,7 @@ TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
           0.25f * static_cast<float>(static_cast<int>((i * 7 + 1) % 17) - 8);
     }
     const std::vector<float> ref = dec.Reference(dq, dk, dv);
-    ScopedTestEnv w1c_on(kFp16RuntimeFc, "1");
+    ScopedTestEnv w1c_default(kFp16RuntimeFc, nullptr);
     ScopedTestEnv hs_on(kHalfScores, "1");
     ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
     auto built = dec.Build();
