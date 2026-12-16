@@ -1336,5 +1336,31 @@ TEST(Fp8QdqTest, EnabledAndMatchedOnlyUnderValidSingleConsumerDiffusionChain) {
   reject([](auto& f) { f.dequant_is_subgraph_output = true; });
 }
 
+TEST(Fp16ConvTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
+  EXPECT_STREQ(kDiffusionFp16ConvEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV");
+  EXPECT_TRUE(UseDiffusionFp16Conv("diffusion", false, "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
+    EXPECT_FALSE(UseDiffusionFp16Conv("diffusion", false, off))
+        << (off == nullptr ? "<null>" : off);
+  }
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFp16Conv(pol, false, "1"));
+  }
+  EXPECT_FALSE(UseDiffusionFp16Conv("diffusion", true, "1"));
+}
+
+TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
+  const std::vector<float> src = {0.0f, -0.0f, 1.0f, -2.5f,
+                                  1.0f + std::ldexp(1.0f, -11), 65504.0f};
+  std::vector<uint16_t> dst(src.size(), 0);
+  ConvertFloat32ToFp16Bits(src.data(), src.size(), dst.data());
+  for (size_t i = 0; i < src.size(); ++i) {
+    EXPECT_EQ(dst[i], FloatToHalfBits(src[i])) << i;
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

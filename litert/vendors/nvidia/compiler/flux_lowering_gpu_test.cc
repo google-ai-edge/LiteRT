@@ -72,6 +72,7 @@ using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
+using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
@@ -1232,6 +1233,51 @@ TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
     RunFloatEngine(*built, {input}, reference.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp8_qdq_small_bias_clamp", actual, reference,
+                          kFp16RelTol);
+  }
+}
+
+// H4 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1, default off):
+// FP16 convolution matches scalar reference within 16-bit tolerance while
+// FP16_CONV=0 keeps FP32 precision (1e-5).
+TEST(FluxLoweringGpuTest, Fp16ConvMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  constexpr int32_t kSize = 32;
+  constexpr int32_t kInChannels = 32;
+  constexpr int32_t kOutChannels = 512;
+  ConvolutionGraph graph(kSize, kInChannels, kOutChannels);
+  std::vector<float> input(static_cast<size_t>(kSize) * kSize * kInChannels);
+  for (int32_t h = 0; h < kSize; ++h) {
+    for (int32_t w = 0; w < kSize; ++w) {
+      for (int32_t c = 0; c < kInChannels; ++c) {
+        input[(static_cast<size_t>(h) * kSize + w) * kInChannels + c] =
+            0.0625f * static_cast<float>(((h * 37 + w * 19 + c * 7) % 33) - 16);
+      }
+    }
+  }
+  const std::vector<float> reference = graph.ConvReference(input);
+
+  {
+    SCOPED_TRACE("fp16_conv=0 32x32x32->512");
+    ScopedTestEnv conv_env(kFp16Conv, "0");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp16_conv=0 32x32x32->512", actual, reference,
+                          kFp32RelTol);
+  }
+  {
+    SCOPED_TRACE("fp16_conv=1 32x32x32->512");
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp16_conv=1 32x32x32->512", actual, reference,
                           kFp16RelTol);
   }
 }

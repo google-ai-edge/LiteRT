@@ -936,6 +936,29 @@ inline bool AcceptsFp8QdqActivation(const char* policy, bool fp16_activations,
          !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 
+// Candidate switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1 converts
+// constant FLOAT32 CONV_2D filter (and bias) weights to FLOAT16 on the host,
+// casts the NHWC-transposed input to FLOAT16 for the convolution, and casts
+// the output back to FLOAT32.
+inline constexpr char kDiffusionFp16ConvEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
+
+inline bool UseDiffusionFp16Conv(const char* policy, bool fp16_activations,
+                                 const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// Converts `count` IEEE-754 float32 values to binary16 bits using
+// round-to-nearest-even (FloatToHalfBits).
+inline void ConvertFloat32ToFp16Bits(const float* src, size_t count,
+                                     uint16_t* dst) {
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = FloatToHalfBits(src[i]);
+  }
+}
+
 // Whether `scales` can scale a dequantize: every one finite and above zero.
 inline bool BlockScalesAreUsable(const std::vector<float>& scales) {
   if (scales.empty()) {

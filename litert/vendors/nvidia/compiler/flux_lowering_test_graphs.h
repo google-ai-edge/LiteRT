@@ -92,6 +92,8 @@ inline constexpr char kFoldInt8Weights[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
 inline constexpr char kFp8Qdq[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
+inline constexpr char kFp16Conv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 
 // The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
 // FP16, BF16, and unset (null).

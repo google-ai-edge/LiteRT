@@ -62,6 +62,7 @@ using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
+using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
@@ -1090,6 +1091,70 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
     ASSERT_FALSE(built.HasValue());
     EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));
     EXPECT_THAT(built.Error().Message(), HasSubstr("NaN"));
+  }
+}
+
+// H4 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1, default off):
+// converts constant FLOAT32 CONV_2D filter/bias to FP16 on the host under
+// diffusion + FP32 activations (plan bytes shrink by ~half the filter bytes);
+// 0 is byte-identical to unset; 16-bit activation mode ignores =1; a
+// downstream FC still builds with FP32 activations restored.
+TEST(FluxLoweringBuildTest, Fp16ConvBuildsAtHalfWeightSize) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ConvolutionGraph graph(/*size=*/16, /*in_channels=*/256,
+                         /*out_channels=*/256);
+  const int64_t fp32_filter_bytes = 256 * 9 * 256 * sizeof(float);
+
+  ScopedTestEnv act_env(kActivations, nullptr);
+  std::vector<uint8_t> unset_plan;
+  {
+    ScopedTestEnv conv_env(kFp16Conv, nullptr);
+    ASSERT_TRUE(graph.ConvolutionSupported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    unset_plan = std::move(built->engine);
+  }
+  {
+    ScopedTestEnv conv_env(kFp16Conv, "0");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, unset_plan);
+  }
+  {
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_LT(static_cast<int64_t>(built->engine.size()) +
+                  fp32_filter_bytes / 4,
+              static_cast<int64_t>(unset_plan.size()))
+        << "fp16_conv_bytes=" << built->engine.size()
+        << " fp32_conv_bytes=" << unset_plan.size();
+  }
+
+  // Output returns to FP32: a downstream FC builds cleanly under FP16_CONV=1.
+  {
+    ConvolutionGraph with_fc(/*size=*/32, /*in_channels=*/32,
+                             /*out_channels=*/512,
+                             /*fully_connected_units=*/64);
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = with_fc.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  }
+
+  // 16-bit activation mode ignores FP16_CONV=1.
+  {
+    ScopedTestEnv bf16_act(kActivations, "bf16");
+    std::vector<uint8_t> bf16_off;
+    {
+      ScopedTestEnv conv_env(kFp16Conv, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      bf16_off = std::move(built->engine);
+    }
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, bf16_off);
   }
 }
 

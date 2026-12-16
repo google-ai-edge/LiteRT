@@ -16213,6 +16213,28 @@ class TensorRtGraphBuilder {
     if (op.Inputs().size() == 3) {
       LITERT_ASSIGN_OR_RETURN(bias_weights, MakeWeights(op.Inputs()[2]));
     }
+    if (UseDiffusionFp16Conv(std::getenv(kPartitionPolicyEnv),
+                             Fp16ActivationsEnabled(),
+                             std::getenv(kDiffusionFp16ConvEnv)) &&
+        kernel_weights.type == nvinfer1::DataType::kFLOAT &&
+        (bias_weights.values == nullptr ||
+         bias_weights.type == nvinfer1::DataType::kFLOAT)) {
+      const auto to_fp16 = [&](nvinfer1::Weights* weights) {
+        if (weights->values == nullptr || weights->count <= 0) {
+          return;
+        }
+        const size_t count = static_cast<size_t>(weights->count);
+        owned_weights_.emplace_back(count * sizeof(uint16_t));
+        auto& storage = owned_weights_.back();
+        ConvertFloat32ToFp16Bits(static_cast<const float*>(weights->values),
+                                 count,
+                                 reinterpret_cast<uint16_t*>(storage.data()));
+        weights->type = nvinfer1::DataType::kHALF;
+        weights->values = storage.data();
+      };
+      to_fp16(&kernel_weights);
+      to_fp16(&bias_weights);
+    }
 
     // TensorRT wants the input of a convolution in the type of its filter.
     // With 16-bit activations the input of an FP32 filter arrives in FP16 or
