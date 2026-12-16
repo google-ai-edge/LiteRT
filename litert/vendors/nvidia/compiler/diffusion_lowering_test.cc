@@ -1893,8 +1893,8 @@ TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
 // The number diffusion.md and the plugin's version string state: a change of
 // the default plan of a graph under the policy moves all three.
 TEST(DiffusionPolicyTest, LoweringVersionIsTheDocumentedOne) {
-  EXPECT_EQ(kDiffusionLoweringVersion, 14);
-  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=14");
+  EXPECT_EQ(kDiffusionLoweringVersion, 15);
+  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=15");
 }
 
 // An EMBEDDING_LOOKUP of the form PlanDiffusionEmbeddingLookup takes: INT32
@@ -3232,17 +3232,24 @@ TEST(DiffusionGroupNormTest, SpatialPredicateRejectsMismatchesAndExtraUses) {
 }
 
 TEST(DiffusionHalfScoresTest, SwitchGateRequiresDiffusionFp32AttnAndOne) {
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "2", "true"}) {
-    EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, nullptr, off));
+  // Default ON under diffusion + FP32 activations + FP16_ATTENTION; "0" rolls
+  // back.
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "2", "true"}) {
+    EXPECT_TRUE(UseDiffusionHalfScores("diffusion", false, nullptr, on))
+        << (on == nullptr ? "<unset>" : on);
   }
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, nullptr, "0"));
   for (const char* attn : {static_cast<const char*>(nullptr), "", "1"}) {
-    EXPECT_TRUE(UseDiffusionHalfScores("diffusion", false, attn, "1"));
+    EXPECT_TRUE(UseDiffusionHalfScores("diffusion", false, attn, nullptr));
   }
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, "0", nullptr));
   EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, "0", "1"));
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", true, nullptr, nullptr));
   EXPECT_FALSE(UseDiffusionHalfScores("diffusion", true, nullptr, "1"));
   for (const char* policy :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionHalfScores(policy, false, nullptr, nullptr));
     EXPECT_FALSE(UseDiffusionHalfScores(policy, false, nullptr, "1"));
   }
 }

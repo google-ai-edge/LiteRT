@@ -14,7 +14,7 @@ lowering unchanged.
 When `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set:
 
 - **SDK version string**: appends `diffusion-schema=<n>` (currently
-  `kDiffusionLoweringVersion = 14` in `diffusion_lowering.h`) to the compiler
+  `kDiffusionLoweringVersion = 15` in `diffusion_lowering.h`) to the compiler
   plugin SDK version so compilation caches separate plans across lowering
   revisions. Other policies omit this suffix.
 - **Activations default to FP32 (opt-in BF16)**: when
@@ -128,7 +128,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` | unset (off) | `1`, `2`, or `4` (probe) to enable | Constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs with at least `2^16` weight elements, runtime `FLOAT32` input, FP32 activations | Candidate, see "Dynamic INT8 Products" below: host-requantizes weights per row to symmetric INT8 `[-127, 127]`, dynamically quantizes each activation row by `a = max(max|x_row| / 127, 1e-12)` once per input tensor, and runs TensorRT Q/DQ INT8 matmul (`1`: all eligible FCs; `2`: shared-input FCs only; `4`: probe on all eligible FCs with `kHALF` dequantizes, `2^-4` folded into activation dequantize scale, and `Cast(kFLOAT)(y) * (a * 2^4)`). Takes precedence over FP8 lowerings; bypasses preceding static FP8 Q/DQ pairs when every consumer is taken. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC` | enabled (on) | `0` to disable | Runtime `FLOAT32` `FULLY_CONNECTED` whose weights are a runtime rank-2 `FLOAT32` tensor `[rows, cols]`, no bias, no fused activation, FP32 activations, `FP16_ATTENTION` enabled | Enabled by default (schema v13): computes runtime-weight `FULLY_CONNECTED` (such as an image decoder attention score product `QK^T`) in FP16 with `GEMM_SHIFT` scaling (`2^-k` on the weight operand, `2^k` after casting back to FP32), matching `FP16_ATTENTION` on `BATCH_MATMUL`. Set to `0` to roll back. Logs `diffusion FP16 runtime FC: fcs=<n>` when engaged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM` | `native` (on) | `native`, `core` (rollback), `native32` | Matched 4-D GroupNorm cores (`[N, C, H, W] -> [N, G, C/G, H*W] -> core over {2, 3} -> [N, C, H, W]`) under FP16 islands | Enabled by default as `native` (schema v13), see "4-D Spatial GroupNorm" below: lowers matched GroupNorm cores directly on the 4-D `[N, C, H, W]` tensor via TensorRT `INormalizationLayer` (`native`: on `x` as-is; `native32`: in FP32; `core`: rolls back to the reshaped norm core). Unrecognized values warn and use `native`. |
-| `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES` | unset (off) | `1` to enable | Attention score chains `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(beta=1) -> [RESHAPE] -> P2` where `P1` and `P2` take FP16 attention lowering (including W1c runtime-weight `FULLY_CONNECTED` for `P1`), FP32 activations | Candidate, see "Half-Precision Attention Scores" below: keeps scores, optional mask add, and softmax in `kHALF` end to end while keeping `P2`'s FP32 cast/post-shift unchanged. Logs `diffusion half scores: chains=<n>`. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES` | enabled (on, schema v15) | `0` to disable | Attention score chains `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(beta=1) -> [RESHAPE] -> P2` where `P1` and `P2` take FP16 attention lowering (including W1c runtime-weight `FULLY_CONNECTED` for `P1`), FP32 activations | Enabled by default (schema v15), see "Half-Precision Attention Scores" below: keeps scores, optional mask add, and softmax in `kHALF` end to end while keeping `P2`'s FP32 cast/post-shift unchanged. Set to `0` to roll back. Logs `diffusion half scores: chains=<n>`. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS` | unset (off) | `int8` or `fp8` to enable | Eligible constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs (`rows * cols >= 2^16`, `rows <= cols`, private effective input with no other FC consumer), FP32 activations | Candidate: dynamically quantizes only narrow private-input products (e.g. attention-out, MLP-out) using W5's INT8 lowering (`int8`) or W4-dyn's FP8 lowering (`fp8`, host-requantizing `FLOAT16` weights per row to E4M3FN), bypassing preceding static FP8 Q/DQ pairs while keeping wide/shared products untouched. Logs `diffusion narrow products: mode=<m> fcs=<n> bypassed_pairs=<k>`. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS` | unset (off) | `1` to enable | Constant blockwise INT4 `FULLY_CONNECTED` ops under the diffusion policy | Candidate: folds blockwise INT4 weights on the host (`int4 * block_scale` in FP32, rounded once to `FLOAT16`) into a `FLOAT16` constant and lowers through the FP16 product path instead of in-kernel INT4 dequantization. Trade-off: folded weights occupy 2 bytes per weight in the serialized plan instead of 0.5 bytes. Logs `diffusion folded INT4 weights: fcs=<n>`. |
 
@@ -206,29 +206,29 @@ with `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS`. Promoted to default
 `native` alongside `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC` in
 `kDiffusionLoweringVersion = 13`.
 
-### Half-Precision Attention Scores (candidate, default off)
+### Half-Precision Attention Scores (default on, schema v15)
 
-With `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES=1` (under diffusion with
-FP32 activations and `FP16_ATTENTION` enabled), a single-consumer attention
-chain `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(last axis,
-beta=1) -> [RESHAPE] -> P2` (where `P1` is an FP16-attention `BATCH_MATMUL` or
-W1c runtime-weight `FULLY_CONNECTED`, `P2` is an FP16-attention `BATCH_MATMUL`
-taking the probabilities as operand 0, and no intermediate tensor is a subgraph
-output) lowers `P1`'s post-shift `Mul(2^k)`, optional reshape/scale/mask add,
-softmax, and optional trailing reshape directly in `kHALF`, feeding `kHALF`
-probabilities into `P2` without an intermediate cast. Constant masks are
-converted to `kHALF` on the host with values below `-65504` clamped to
-`-65504`; runtime masks are clamped at `-65504` before casting to `kHALF`.
-`P2`'s output cast to `kFLOAT` and `2^k` post-shift remain unchanged.
+By default under diffusion with FP32 activations and `FP16_ATTENTION` enabled
+(schema v15; `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES=0` rolls back), a
+single-consumer attention chain `P1 -> [RESHAPE] -> [MUL(scalar)] ->
+[ADD(mask)] -> SOFTMAX(last axis, beta=1) -> [RESHAPE] -> P2` (where `P1` is an
+FP16-attention `BATCH_MATMUL` or W1c runtime-weight `FULLY_CONNECTED`, `P2` is
+an FP16-attention `BATCH_MATMUL` taking the probabilities as operand 0, and no
+intermediate tensor is a subgraph output) lowers `P1`'s post-shift `Mul(2^k)`,
+optional reshape/scale/mask add, softmax, and optional trailing reshape
+directly in `kHALF`, feeding `kHALF` probabilities into `P2` without an
+intermediate cast. Constant masks are converted to `kHALF` on the host with
+values below `-65504` clamped to `-65504`; runtime masks are clamped at
+`-65504` before casting to `kHALF`. `P2`'s output cast to `kFLOAT` and `2^k`
+post-shift remain unchanged.
 
 **Range contract**: attention scores must fit `kHALF` (`|score| <= 65504`).
 Default FP16 attention already requires `|score| <= 65504 * 2^k`. In diffusion
 transformers with RMS-normed `q` and `k`, scores are bounded by
 `D * (sqrt(D) * max|w| * c)^2`; image decoder attentions carry no such static
 bound and rely on device numerical checks (no NaN, PSNR) to admit the switch.
-When engaged, the compile log reports
-`diffusion half scores: chains=<n>`. The switch does not change
-`kDiffusionLoweringVersion`.
+When engaged, the compile log reports `diffusion half scores: chains=<n>`.
+Promoted to default ON in `kDiffusionLoweringVersion = 15`.
 
 ### NCHW Twins (default on without frame re-indexing, schema v14)
 
@@ -422,7 +422,8 @@ MLP-in reading one pair; `int4_block32`: blockwise INT4 weights with block size
 32 and `FLOAT16` block scales) and an environment set next to the diffusion
 policy (`base`: none; `aux0`: `LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=0`; `half`:
 `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=1`; `aux0_half`: one stream and
-kHALF; `half_scores`: one stream and `HALF_SCORES=1`; `shift0`: `GEMM_SHIFT=0`; for the static form also `qdq_shared1` and
+kHALF; `half_scores0`: one stream and `HALF_SCORES=0` rollback (`aux0` has
+default `HALF_SCORES` on); `shift0`: `GEMM_SHIFT=0`; for the static form also `qdq_shared1` and
 `qdq_shared2`: `FP8_QDQ_SHARED=1` and `=2`; for `fp8_per_row` also `fp8_dyn0`
 (`FP8_DYNAMIC_INPUTS=0` rollback) and `fp8_dyn2` (`=2`; `base` uses default
 `=1`); for `fp16`/`fp8_per_row`/`fp8_static_qdq` also `int8`, `int8_shared`,

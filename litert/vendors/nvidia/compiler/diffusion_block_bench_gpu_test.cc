@@ -161,9 +161,9 @@ std::vector<BenchEnvironment> BuiltinBenchEnvironments() {
       {"half", {{kActivations, "1"}}, {}, false},
       // One stream and kHALF: attributes the kHALF ceiling kernel by kernel.
       {"aux0_half", {{kMaxAuxStreams, "0"}, {kActivations, "1"}}, {}, false},
-      // Candidate HS: attention scores, mask and softmax in kHALF with one
-      // stream (directly comparable against aux0).
-      {"half_scores", {{kMaxAuxStreams, "0"}, {kHalfScores, "1"}}, {}, true},
+      // Rollback for default-ON HALF_SCORES (schema v15): FP32 scores/softmax
+      // with one stream (directly comparable against aux0).
+      {"half_scores0", {{kMaxAuxStreams, "0"}, {kHalfScores, "0"}}, {}, true},
       // The cost of the power-of-two scales around the 16-bit products.
       {"shift0", {{kGemmShift, "0"}}, {}, true},
       // Candidates: the products that share one Q/DQ pair fused, with one

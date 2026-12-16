@@ -2616,6 +2616,10 @@ TEST(FluxLoweringGpuTest, Fp16RuntimeFcMatchesReference) {
                                 (big ? "3e3" : "normal") +
                                 " sw=" + Printable(sw);
       SCOPED_TRACE(label);
+      // The 3e3 stress case produces unscaled scores (~72k > 65504) before
+      // scaling, explicitly exercising GEMM_SHIFT=4 outside HALF_SCORES's
+      // |score| <= 65504 contract; disable HALF_SCORES for the 3e3 case.
+      ScopedTestEnv hs_env(kHalfScores, big ? "0" : nullptr);
       ScopedTestEnv env(kFp16RuntimeFc, sw);
       ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
       auto built = graph.Build();
@@ -2671,11 +2675,11 @@ TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
     }
     const std::vector<float> reference = graph.Reference(q, k_t, v, mask);
 
-    // FP32 attention lowering baseline (FP16_ATTENTION=0).
+    // FP32 attention lowering baseline (FP16_ATTENTION=0, HALF_SCORES=0).
     std::vector<float> fp32_actual;
     {
       ScopedTestEnv attn_off(kFp16Attention, "0");
-      ScopedTestEnv hs_off(kHalfScores, nullptr);
+      ScopedTestEnv hs_off(kHalfScores, "0");
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       RunFloatEngine(*built, inputs, reference.size(), &fp32_actual);
@@ -2684,9 +2688,10 @@ TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
                             fp32_actual, reference, kTf32RelTol);
     }
 
-    // Half-scores lowering against both FP32 lowering and scalar reference.
+    // Default-ON half-scores lowering against both FP32 lowering and scalar
+    // reference.
     {
-      ScopedTestEnv hs_on(kHalfScores, "1");
+      ScopedTestEnv hs_default(kHalfScores, nullptr);
       ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -2700,7 +2705,7 @@ TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
     }
   }
 
-  // Decoder attention with default W1c (unset) + HALF_SCORES=1.
+  // Decoder attention with default W1c (unset) + default HALF_SCORES (unset).
   {
     DecoderAttentionGraph dec(/*tokens=*/64, /*depth=*/64);
     std::vector<float> dq(64 * 64);
@@ -2715,7 +2720,7 @@ TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
     }
     const std::vector<float> ref = dec.Reference(dq, dk, dv);
     ScopedTestEnv w1c_default(kFp16RuntimeFc, nullptr);
-    ScopedTestEnv hs_on(kHalfScores, "1");
+    ScopedTestEnv hs_default(kHalfScores, nullptr);
     ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
     auto built = dec.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();

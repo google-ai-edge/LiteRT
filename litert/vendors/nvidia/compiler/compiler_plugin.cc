@@ -894,9 +894,10 @@ std::string BuildCompilerSdkVersion() {
       // matched 4-D GroupNorm cores on the [N, C, H, W] tensor via TensorRT
       // INormalizationLayer under FP16 islands (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
-      // =1 (default off): keep attention scores, mask add, and softmax in
-      // kHALF between score and value products under diffusion + FP32
-      // activations + FP16_ATTENTION (diffusion_lowering.h).
+      // =0 (default on, schema v15): keep attention scores, mask add, and
+      // softmax in FP32 instead of kHALF between score and value products
+      // under diffusion + FP32 activations + FP16_ATTENTION
+      // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES",
       // int8 or fp8 (default off): dynamically quantize narrow private-input
       // constant-weight FULLY_CONNECTED ops (rows <= cols) under diffusion +

@@ -3116,20 +3116,21 @@ TEST(FluxLoweringBuildTest, HalfScoresBuilds) {
           static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
       std::fflush(stdout);
     }
+    // Unset is default ON (matches "1"); "0" rolls back and differs.
     {
-      ScopedTestEnv hs_env(kHalfScores, "0");
+      ScopedTestEnv hs_env(kHalfScores, "1");
       auto built = graph.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      ASSERT_TRUE(built.HasValue()) << name << ": " << built.Error().Message();
       EXPECT_EQ(built->engine, unset_plan) << name;
     }
     {
-      ScopedTestEnv hs_env(kHalfScores, "1");
+      ScopedTestEnv hs_env(kHalfScores, "0");
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << name << ": " << built.Error().Message();
       ASSERT_FALSE(built->engine.empty());
       EXPECT_NE(built->engine, unset_plan) << name;
       std::printf(
-          "FLUX_BUILD_CHECK case=\"half_scores %s hs=1\" "
+          "FLUX_BUILD_CHECK case=\"half_scores %s hs=0\" "
           "plan_bytes=%zu fingerprint=%016llx\n",
           name, built->engine.size(),
           static_cast<unsigned long long>(PlanFingerprint(built->engine)));
@@ -3140,13 +3141,13 @@ TEST(FluxLoweringBuildTest, HalfScoresBuilds) {
       ScopedTestEnv attn_off(kFp16Attention, "0");
       std::vector<uint8_t> base;
       {
-        ScopedTestEnv hs_env(kHalfScores, nullptr);
+        ScopedTestEnv hs_env(kHalfScores, "0");
         auto built = graph.Build();
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
         base = std::move(built->engine);
       }
       {
-        ScopedTestEnv hs_env(kHalfScores, "1");
+        ScopedTestEnv hs_env(kHalfScores, nullptr);
         auto built = graph.Build();
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
         EXPECT_EQ(built->engine, base) << name;
@@ -3162,40 +3163,41 @@ TEST(FluxLoweringBuildTest, HalfScoresBuilds) {
     ASSERT_TRUE(dec.AllOpsSupported());
     {
       ScopedTestEnv w1c_env(kFp16RuntimeFc, nullptr);
-      std::vector<uint8_t> base;
+      std::vector<uint8_t> rollback;
+      {
+        ScopedTestEnv hs_env(kHalfScores, "0");
+        auto built = dec.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        rollback = std::move(built->engine);
+      }
       {
         ScopedTestEnv hs_env(kHalfScores, nullptr);
         auto built = dec.Build();
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-        base = std::move(built->engine);
-      }
-      {
-        ScopedTestEnv hs_env(kHalfScores, "1");
-        auto built = dec.Build();
-        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
         ASSERT_FALSE(built->engine.empty());
-        EXPECT_NE(built->engine, base);
+        EXPECT_NE(built->engine, rollback);
       }
     }
     {
       ScopedTestEnv w1c_off(kFp16RuntimeFc, "0");
-      std::vector<uint8_t> base;
+      std::vector<uint8_t> rollback;
+      {
+        ScopedTestEnv hs_env(kHalfScores, "0");
+        auto built = dec.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        rollback = std::move(built->engine);
+      }
       {
         ScopedTestEnv hs_env(kHalfScores, nullptr);
         auto built = dec.Build();
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-        base = std::move(built->engine);
-      }
-      {
-        ScopedTestEnv hs_env(kHalfScores, "1");
-        auto built = dec.Build();
-        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-        EXPECT_EQ(built->engine, base);
+        EXPECT_EQ(built->engine, rollback);
       }
     }
   }
 
-  // (3) SingleStreamBlockGraph builds under HALF_SCORES=1 for all 3 kinds.
+  // (3) SingleStreamBlockGraph builds with default HALF_SCORES (unset) and
+  // differs from HALF_SCORES=0 for all 3 kinds.
   for (const BlockWeightKind kind :
        {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
         BlockWeightKind::kFp8StaticQdq}) {
@@ -3209,42 +3211,42 @@ TEST(FluxLoweringBuildTest, HalfScoresBuilds) {
     shape.blocks = 1;
     SingleStreamBlockGraph block(shape, weights);
     ASSERT_TRUE(block.AllOpsSupported());
-    std::vector<uint8_t> base;
+    std::vector<uint8_t> rollback;
+    {
+      ScopedTestEnv hs_env(kHalfScores, "0");
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      rollback = std::move(built->engine);
+    }
     {
       ScopedTestEnv hs_env(kHalfScores, nullptr);
       auto built = block.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      base = std::move(built->engine);
-    }
-    {
-      ScopedTestEnv hs_env(kHalfScores, "1");
-      auto built = block.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       ASSERT_FALSE(built->engine.empty());
-      EXPECT_NE(built->engine, base) << BlockWeightKindName(kind);
+      EXPECT_NE(built->engine, rollback) << BlockWeightKindName(kind);
     }
   }
 
   // (4) Negative cases: extra consumer or subgraph output on the path leaves
-  // the plan unchanged.
+  // the plan unchanged between unset and "0".
   for (const bool expose_sm : {true, false}) {
     MaskedAttentionOptions opts;
     opts.expose_softmax_output = expose_sm;
     opts.extra_scores_consumer = !expose_sm;
     MaskedAttentionGraph neg(/*heads=*/2, /*tokens=*/32, /*depth=*/16, opts);
     ASSERT_TRUE(neg.AllOpsSupported());
-    std::vector<uint8_t> base;
+    std::vector<uint8_t> rollback;
+    {
+      ScopedTestEnv hs_env(kHalfScores, "0");
+      auto built = neg.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      rollback = std::move(built->engine);
+    }
     {
       ScopedTestEnv hs_env(kHalfScores, nullptr);
       auto built = neg.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      base = std::move(built->engine);
-    }
-    {
-      ScopedTestEnv hs_env(kHalfScores, "1");
-      auto built = neg.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      EXPECT_EQ(built->engine, base)
+      EXPECT_EQ(built->engine, rollback)
           << (expose_sm ? "expose_softmax" : "extra_scores_consumer");
     }
   }

@@ -79,7 +79,8 @@ inline bool DiffusionPolicyRequested() {
 //  12: per-row dynamic FP8 activation quantization (=1) by default (W4-dyn)
 //  13: FP16 runtime-weight FC (W1c) and native 4-D GroupNorm (W1d) by default
 //  14: NCHW twins default ON for FP16-conv subgraphs without frame re-indexing
-inline constexpr int kDiffusionLoweringVersion = 14;
+//  15: half-precision attention scores, mask add, and softmax by default (HS)
+inline constexpr int kDiffusionLoweringVersion = 15;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -786,9 +787,10 @@ inline bool UseDiffusionFp16RuntimeFc(const char* policy, bool fp16_activations,
          facts.output_float32 && facts.no_bias && facts.no_fused_activation;
 }
 
-// Candidate switch (default OFF; "1" turns it on): keeps attention scores,
-// optional scale multiply, optional mask add, and softmax in kHALF between the
-// score product P1 (FP16 attention BATCH_MATMUL or W1c runtime-weight
+// Optimization switch (default ON under diffusion + FP32 activations with
+// FP16_ATTENTION enabled; "0" rolls back): keeps attention scores, optional
+// scale multiply, optional mask add, and softmax in kHALF between the score
+// product P1 (FP16 attention BATCH_MATMUL or W1c runtime-weight
 // FULLY_CONNECTED) and the value product P2 (FP16 attention BATCH_MATMUL).
 inline constexpr char kDiffusionHalfScoresEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES";
@@ -796,8 +798,10 @@ inline constexpr char kDiffusionHalfScoresEnv[] =
 inline bool UseDiffusionHalfScores(const char* policy, bool fp16_activations,
                                    const char* fp16_attention_env,
                                    const char* env_value) {
-  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations ||
-      env_value == nullptr || std::strcmp(env_value, "1") != 0) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations) {
+    return false;
+  }
+  if (env_value != nullptr && std::strcmp(env_value, "0") == 0) {
     return false;
   }
   return fp16_attention_env == nullptr || fp16_attention_env[0] == '\0' ||
