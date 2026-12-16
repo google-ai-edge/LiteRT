@@ -15,9 +15,12 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 #define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <vector>
 
 // The "diffusion" partition policy
 // (LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion): what the compiler
@@ -115,6 +118,138 @@ inline bool AcceptsSquaredDifference(bool diffusion_policy,
   return diffusion_policy && a.static_float && b.static_float &&
          out.static_float && a.element_type == b.element_type &&
          a.element_type == out.element_type && !(a.constant && b.constant);
+}
+
+// RESIZE_NEAREST_NEIGHBOR as a TensorRT resize layer: how an output index maps
+// to an input coordinate, and how that coordinate rounds to an input index.
+// The names are TensorRT's (ResizeCoordinateTransformation, ResizeRoundMode).
+enum class ResizeCoordinates {
+  // in = out * in_size / out_size.
+  kAsymmetric,
+  // in = (out + 0.5) * in_size / out_size - 0.5.
+  kHalfPixel,
+  // in = out * (in_size - 1) / (out_size - 1), 0 for an output of size 1.
+  kAlignCorners,
+};
+enum class ResizeRounding {
+  kFloor,
+  // The nearest integer, a tie going up.
+  kHalfUp,
+};
+struct NearestResizePlan {
+  ResizeCoordinates coordinates = ResizeCoordinates::kAsymmetric;
+  ResizeRounding rounding = ResizeRounding::kFloor;
+
+  friend bool operator==(const NearestResizePlan& a,
+                         const NearestResizePlan& b) {
+    return a.coordinates == b.coordinates && a.rounding == b.rounding;
+  }
+};
+
+// What PlanNearestResize needs to know of a RESIZE_NEAREST_NEIGHBOR op.
+struct NearestResizeFacts {
+  // The input and the result are static float tensors of one element type.
+  bool static_float = false;
+  // Their shapes, [N, H, W, C].
+  std::vector<int64_t> input_dims;
+  std::vector<int64_t> output_dims;
+  // The size operand is a constant of two elements, the new H and W.
+  bool constant_size = false;
+  int64_t size_height = 0;
+  int64_t size_width = 0;
+  // The op's options.
+  bool align_corners = false;
+  bool half_pixel_centers = false;
+};
+
+// How RESIZE_NEAREST_NEIGHBOR lowers to one TensorRT resize layer on the NHWC
+// tensor, or nullopt when the op is not taken. Taken under the diffusion
+// policy only, for rank-4 static float tensors, a constant size that is the
+// result's H and W, N and C unchanged.
+//
+// The TFLite kernel reads input index
+//   min(in_size - 1, rounding((out + offset) * scale)), not below 0,
+// with offset 0.5 for half_pixel_centers, else 0; scale
+// (in_size - 1) / (out_size - 1) for align_corners and an output larger than
+// 1, else in_size / out_size; and rounding to nearest for align_corners, else
+// floor. In TensorRT's terms:
+//   neither option:      asymmetric coordinates, floor;
+//   half_pixel_centers:  half-pixel coordinates, half up
+//                        (floor(v) == half_up(v - 0.5));
+//   align_corners:       align-corners coordinates, half up.
+// Both options together are not taken: round((out + 0.5) * scale) is none of
+// TensorRT's transformations.
+inline std::optional<NearestResizePlan> PlanNearestResize(
+    bool diffusion_policy, const NearestResizeFacts& facts) {
+  if (!diffusion_policy || !facts.static_float || !facts.constant_size ||
+      facts.input_dims.size() != 4 || facts.output_dims.size() != 4) {
+    return std::nullopt;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (facts.input_dims[i] <= 0 || facts.output_dims[i] <= 0) {
+      return std::nullopt;
+    }
+  }
+  if (facts.input_dims[0] != facts.output_dims[0] ||
+      facts.input_dims[3] != facts.output_dims[3] ||
+      facts.size_height != facts.output_dims[1] ||
+      facts.size_width != facts.output_dims[2]) {
+    return std::nullopt;
+  }
+  if (facts.align_corners && facts.half_pixel_centers) {
+    return std::nullopt;
+  }
+  if (facts.align_corners) {
+    return NearestResizePlan{ResizeCoordinates::kAlignCorners,
+                             ResizeRounding::kHalfUp};
+  }
+  if (facts.half_pixel_centers) {
+    return NearestResizePlan{ResizeCoordinates::kHalfPixel,
+                             ResizeRounding::kHalfUp};
+  }
+  return NearestResizePlan{ResizeCoordinates::kAsymmetric,
+                           ResizeRounding::kFloor};
+}
+
+// The input index a resize layer of `plan` reads for output index `out`, in
+// exact arithmetic: twice the input coordinate is the rational
+// numerator / denominator, which is rounded and clamped to the input. For the
+// tests of the mapping above.
+inline int64_t NearestResizeSourceIndex(const NearestResizePlan& plan,
+                                        int64_t out, int64_t in_size,
+                                        int64_t out_size) {
+  // 2 * coordinate = numerator / denominator, denominator > 0.
+  int64_t numerator = 0;
+  int64_t denominator = 1;
+  switch (plan.coordinates) {
+    case ResizeCoordinates::kAsymmetric:
+      numerator = 2 * out * in_size;
+      denominator = out_size;
+      break;
+    case ResizeCoordinates::kHalfPixel:
+      numerator = (2 * out + 1) * in_size - out_size;
+      denominator = out_size;
+      break;
+    case ResizeCoordinates::kAlignCorners:
+      if (out_size > 1) {
+        numerator = 2 * out * (in_size - 1);
+        denominator = out_size - 1;
+      }
+      break;
+  }
+  // floor(numerator / (2 * denominator)), or with half added first.
+  if (plan.rounding == ResizeRounding::kHalfUp) {
+    numerator += denominator;
+  }
+  const int64_t divisor = 2 * denominator;
+  int64_t index = numerator / divisor;
+  if (numerator % divisor != 0 && numerator < 0) {
+    --index;
+  }
+  if (index < 0) {
+    return 0;
+  }
+  return index > in_size - 1 ? in_size - 1 : index;
 }
 
 }  // namespace litert::nvidia

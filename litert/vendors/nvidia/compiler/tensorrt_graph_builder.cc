@@ -900,6 +900,54 @@ Expected<bool> IsSquaredDifferenceSupported(const Op& op) {
   return AcceptsSquaredDifference(DiffusionPolicyRequested(), lhs, rhs, out);
 }
 
+// How a RESIZE_NEAREST_NEIGHBOR lowers to a TensorRT resize layer, or nullopt
+// when it is not taken: under the diffusion partition policy only
+// (PlanNearestResize), the upsampling of an image decoder.
+Expected<std::optional<NearestResizePlan>> NearestResizePlanOf(const Op& op) {
+  const auto none = std::optional<NearestResizePlan>();
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return none;
+  }
+  const Tensor input = op.Inputs()[0];
+  const Tensor size = op.Inputs()[1];
+  const Tensor output = op.Outputs()[0];
+  NearestResizeFacts facts;
+  LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticFloatTensor(input));
+  LITERT_ASSIGN_OR_RETURN(bool output_static, IsStaticFloatTensor(output));
+  if (!input_static || !output_static) {
+    return none;
+  }
+  facts.static_float = SameElementType(input, output);
+  LITERT_ASSIGN_OR_RETURN(auto input_type, input.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto output_type, output.RankedTensorType());
+  for (auto dim : input_type.Layout().Dimensions()) {
+    facts.input_dims.push_back(dim);
+  }
+  for (auto dim : output_type.Layout().Dimensions()) {
+    facts.output_dims.push_back(dim);
+  }
+  if (size.HasWeights() && size.ElementType() == litert::ElementType::Int32) {
+    LITERT_ASSIGN_OR_RETURN(auto values, ReadInt32Constant(size));
+    if (values.size() == 2) {
+      facts.constant_size = true;
+      facts.size_height = values[0];
+      facts.size_width = values[1];
+    }
+  }
+  if (op.ctx()->get_resize_nearest_neighbor_align_corners_option(
+          op.Get(), &facts.align_corners) != kLiteRtStatusOk ||
+      op.ctx()->get_resize_nearest_neighbor_half_pixel_center_option(
+          op.Get(), &facts.half_pixel_centers) != kLiteRtStatusOk) {
+    return none;
+  }
+  return PlanNearestResize(DiffusionPolicyRequested(), facts);
+}
+
+Expected<bool> IsResizeNearestNeighborSupported(const Op& op) {
+  LITERT_ASSIGN_OR_RETURN(auto plan, NearestResizePlanOf(op));
+  return plan.has_value();
+}
+
 Expected<bool> IsComparisonSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
@@ -9249,6 +9297,45 @@ class TensorRtGraphBuilder {
                    "Failed to add the TensorRT square of a squared difference");
     }
     return SetOutputTensor(op.Outputs()[0], square->getOutput(0));
+  }
+
+  // RESIZE_NEAREST_NEIGHBOR as one resize layer on the NHWC tensor: H and W
+  // take the result's sizes, N and C keep theirs (NearestResizePlanOf).
+  Expected<void> LowerResizeNearestNeighbor(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto plan, NearestResizePlanOf(op));
+    if (!plan.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported TensorRT nearest-neighbor resize");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+    auto* layer = network_->addResize(*input);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT resize layer");
+    }
+    layer->setResizeMode(nvinfer1::InterpolationMode::kNEAREST);
+    switch (plan->coordinates) {
+      case ResizeCoordinates::kAsymmetric:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kASYMMETRIC);
+        break;
+      case ResizeCoordinates::kHalfPixel:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kHALF_PIXEL);
+        break;
+      case ResizeCoordinates::kAlignCorners:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kALIGN_CORNERS);
+        break;
+    }
+    layer->setNearestRounding(plan->rounding == ResizeRounding::kFloor
+                                  ? nvinfer1::ResizeRoundMode::kFLOOR
+                                  : nvinfer1::ResizeRoundMode::kHALF_UP);
+    layer->setOutputDimensions(output_dims);
+    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
   Expected<void> LowerComparison(const Op& op) {
@@ -24124,6 +24211,8 @@ class TensorRtGraphBuilder {
         return LowerFloorMod(op);
       case kLiteRtOpCodeTflConv2d:
         return LowerConv2d(op);
+      case kLiteRtOpCodeTflResizeNearestNeighbor:
+        return LowerResizeNearestNeighbor(op);
       case kLiteRtOpCodeShloComposite:
         return LowerComposite(op);
       case kLiteRtOpCodeTflCustom:
@@ -24501,6 +24590,9 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflConv2d:
       result = IsConv2dSupported(op);
+      break;
+    case kLiteRtOpCodeTflResizeNearestNeighbor:
+      result = IsResizeNearestNeighborSupported(op);
       break;
     case kLiteRtOpCodeShloComposite:
       result = IsCompositeSupported(op);
