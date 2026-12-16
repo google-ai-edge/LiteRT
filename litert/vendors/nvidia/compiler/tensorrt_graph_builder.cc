@@ -14667,6 +14667,38 @@ class TensorRtGraphBuilder {
                      transposed_caches_.end()) {
       adj_y = false;  // The value cache is already [B, H, S, D].
     }
+    Fp16AttentionBatchMatmulFacts attn_facts;
+    attn_facts.lhs_runtime_float32 =
+        !op.Inputs()[0].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[0].Get()) == 0 &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32;
+    attn_facts.rhs_runtime_float32 =
+        !op.Inputs()[1].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[1].Get()) == 0 &&
+        op.Inputs()[1].ElementType() == litert::ElementType::Float32;
+    attn_facts.output_float32 =
+        op.Outputs()[0].ElementType() == litert::ElementType::Float32;
+    const bool fp16_attention =
+        UseDiffusionFp16AttentionBatchMatmul(
+            std::getenv(kPartitionPolicyEnv), Fp16ActivationsEnabled(),
+            std::getenv(kDiffusionFp16AttentionEnv), attn_facts) &&
+        lhs->getType() == nvinfer1::DataType::kFLOAT &&
+        rhs->getType() == nvinfer1::DataType::kFLOAT;
+    int shift = 0;
+    if (fp16_attention) {
+      shift = DiffusionGemmShift(nvinfer1::DataType::kHALF);
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            rhs, AddFp32ScalarMultiply(
+                     rhs, std::ldexp(1.0f, -shift),
+                     "diffusion_attn_preshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+      LITERT_ASSIGN_OR_RETURN(lhs,
+                              AddCastTensor(lhs, nvinfer1::DataType::kHALF));
+      LITERT_ASSIGN_OR_RETURN(rhs,
+                              AddCastTensor(rhs, nvinfer1::DataType::kHALF));
+    }
     // Operands may arrive in different float precisions (e.g. BF16
     // probabilities from a runtime_bmm chain against FP16 chunk values) and in
     // different ranks, the lower one broadcasting over the other's leading
@@ -14684,7 +14716,19 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT batch matmul layer");
     }
-    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    if (fp16_attention) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            out, AddFp32ScalarMultiply(
+                     out, std::ldexp(1.0f, shift),
+                     "diffusion_attn_postshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+    }
+    return SetOutputTensor(op.Outputs()[0], out);
   }
 
   Expected<void> FinishFullyConnected(const Op& op, nvinfer1::ITensor* out,

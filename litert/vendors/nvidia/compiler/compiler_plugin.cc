@@ -848,6 +848,10 @@ std::string BuildCompilerSdkVersion() {
       // on the host under the diffusion policy with FP32 activations
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS",
+      // =1 (default off): run runtime FLOAT32 BATCH_MATMUL (QK^T, PV) in FP16
+      // with the N6b shift on the second operand under diffusion + FP32
+      // activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

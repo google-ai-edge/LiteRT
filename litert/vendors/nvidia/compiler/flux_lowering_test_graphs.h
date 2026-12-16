@@ -84,6 +84,8 @@ inline constexpr char kGemmShift[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT";
 inline constexpr char kDenseWeights[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS";
+inline constexpr char kFp16Attention[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION";
 
 // The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
 // FP16, BF16, and unset (null).
@@ -1209,6 +1211,126 @@ class DirectFp8FullyConnectedGraph {
   std::vector<uint8_t> weights_fp8_;
   std::vector<float> scales_;
   std::vector<float> bias_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* op_ = nullptr;
+};
+
+// Scalar reference for 4D BATCH_MATMUL over [1, heads, m, k] x [1, heads, k, n]
+// (with optional adj_x / adj_y transpose of the last two axes of lhs / rhs).
+inline std::vector<float> BatchMatmulReference(
+    const std::vector<float>& lhs, const std::vector<float>& rhs, int32_t heads,
+    int32_t m, int32_t k, int32_t n, bool adj_x = false, bool adj_y = false) {
+  std::vector<float> out(static_cast<size_t>(heads) * m * n, 0.0f);
+  const size_t lhs_stride = static_cast<size_t>(m) * k;
+  const size_t rhs_stride = static_cast<size_t>(k) * n;
+  const size_t out_stride = static_cast<size_t>(m) * n;
+  for (int32_t h = 0; h < heads; ++h) {
+    const float* a = lhs.data() + static_cast<size_t>(h) * lhs_stride;
+    const float* b = rhs.data() + static_cast<size_t>(h) * rhs_stride;
+    float* c = out.data() + static_cast<size_t>(h) * out_stride;
+    for (int32_t i = 0; i < m; ++i) {
+      for (int32_t j = 0; j < n; ++j) {
+        double sum = 0.0;
+        for (int32_t p = 0; p < k; ++p) {
+          const float av = adj_x ? a[static_cast<size_t>(p) * m + i]
+                                 : a[static_cast<size_t>(i) * k + p];
+          const float bv = adj_y ? b[static_cast<size_t>(j) * k + p]
+                                 : b[static_cast<size_t>(p) * n + j];
+          sum += static_cast<double>(av) * static_cast<double>(bv);
+        }
+        c[static_cast<size_t>(i) * n + j] = static_cast<float>(sum);
+      }
+    }
+  }
+  return out;
+}
+
+// A graph of one 4D FLOAT32 BATCH_MATMUL:
+// lhs [1, heads, adj_x?k:m, adj_x?m:k] x rhs [1, heads, adj_y?n:k, adj_y?k:n]
+// -> output [1, heads, m, n]. `constant_rhs` makes rhs a compile-time constant
+// (to verify H2 skips constant-operand BMMs).
+class BatchMatmulGraph {
+ public:
+  BatchMatmulGraph(int32_t heads, int32_t m, int32_t k, int32_t n,
+                   bool adj_x = false, bool adj_y = false,
+                   bool constant_rhs = false)
+      : heads_(heads),
+        m_(m),
+        k_(k),
+        n_(n),
+        adj_x_(adj_x),
+        adj_y_(adj_y),
+        const_rhs_(constant_rhs ? static_cast<size_t>(heads) * k * n : 0) {
+    for (size_t i = 0; i < const_rhs_.size(); ++i) {
+      const_rhs_[i] = 0.05f * static_cast<float>(static_cast<int>(i % 21) - 10);
+    }
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+
+    auto& lhs = graph.EmplaceTensor();
+    lhs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                     {1, heads, adj_x ? k : m, adj_x ? m : k}));
+    lhs.SetName("lhs");
+    graph.Inputs().push_back(&lhs);
+
+    auto& rhs = graph.EmplaceTensor();
+    rhs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                     {1, heads, adj_y ? n : k, adj_y ? k : n}));
+    rhs.SetName("rhs");
+    if (constant_rhs) {
+      SetWeightsFromUnownedBuffer(
+          rhs.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(const_rhs_.data()),
+              const_rhs_.size() * sizeof(float)));
+    } else {
+      graph.Inputs().push_back(&rhs);
+    }
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, heads, m, n}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& op = graph.EmplaceOp();
+    op_ = &op;
+    op.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT bmm_options;
+    bmm_options.adj_x = adj_x;
+    bmm_options.adj_y = adj_y;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(bmm_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&lhs, op);
+    litert::internal::AttachInput(&rhs, op);
+    litert::internal::AttachOutput(&output, op);
+  }
+
+  bool Supported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> Reference(const std::vector<float>& lhs,
+                               const std::vector<float>& rhs) const {
+    return BatchMatmulReference(lhs, rhs, heads_, m_, k_, n_, adj_x_, adj_y_);
+  }
+
+ private:
+  int32_t heads_;
+  int32_t m_;
+  int32_t k_;
+  int32_t n_;
+  bool adj_x_;
+  bool adj_y_;
+  std::vector<float> const_rhs_;
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   LiteRtOpT* op_ = nullptr;

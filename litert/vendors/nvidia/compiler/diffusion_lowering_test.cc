@@ -1060,5 +1060,51 @@ TEST(DenseWeightsTest, DequantizesBlock32AndBlock128HandValues) {
   }
 }
 
+TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
+  EXPECT_STREQ(kDiffusionFp16AttentionEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION");
+  Fp16AttentionBatchMatmulFacts valid;
+  valid.lhs_runtime_float32 = true;
+  valid.rhs_runtime_float32 = true;
+  valid.output_float32 = true;
+
+  EXPECT_TRUE(
+      UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", valid));
+  // Switch off or unrecognized.
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, off, valid))
+        << (off == nullptr ? "<null>" : off);
+  }
+  // Other policies.
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFp16AttentionBatchMatmul(pol, false, "1", valid));
+  }
+  // 16-bit activations.
+  EXPECT_FALSE(
+      UseDiffusionFp16AttentionBatchMatmul("diffusion", true, "1", valid));
+  // Constant or non-FP32 operands/output.
+  {
+    auto f = valid;
+    f.lhs_runtime_float32 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+  }
+  {
+    auto f = valid;
+    f.rhs_runtime_float32 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+  }
+  {
+    auto f = valid;
+    f.output_float32 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

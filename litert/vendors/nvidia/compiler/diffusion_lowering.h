@@ -703,6 +703,30 @@ inline void DequantizeBlockwiseInt4ToFp16(const uint8_t* packed, int64_t rows,
   }
 }
 
+// Candidate switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1
+// lowers runtime FLOAT32 BATCH_MATMUL ops (QK^T and PV) in FP16 with the N6b
+// shift on the second operand (rhs * 2^-k -> cast both to FP16 -> MatMul ->
+// cast to FP32 -> * 2^k), keeping SOFTMAX, mask ADD, and other ops in FP32.
+inline constexpr char kDiffusionFp16AttentionEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION";
+
+struct Fp16AttentionBatchMatmulFacts {
+  // Both operands are runtime (non-constant) FLOAT32 tensors, output FLOAT32.
+  bool lhs_runtime_float32 = false;
+  bool rhs_runtime_float32 = false;
+  bool output_float32 = false;
+};
+
+inline bool UseDiffusionFp16AttentionBatchMatmul(
+    const char* policy, bool fp16_activations, const char* env_value,
+    const Fp16AttentionBatchMatmulFacts& facts) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0 &&
+         facts.lhs_runtime_float32 && facts.rhs_runtime_float32 &&
+         facts.output_float32;
+}
+
 // Whether `scales` can scale a dequantize: every one finite and above zero.
 inline bool BlockScalesAreUsable(const std::vector<float>& scales) {
   if (scales.empty()) {

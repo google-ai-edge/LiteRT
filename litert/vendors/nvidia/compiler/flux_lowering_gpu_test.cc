@@ -40,6 +40,8 @@ namespace {
 
 using ::litert::nvidia::TensorRtBuildResult;
 using ::litert::nvidia::TensorRtLogger;
+using ::litert::nvidia::flux_test::BatchMatmulGraph;
+using ::litert::nvidia::flux_test::BatchMatmulReference;
 using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
@@ -55,6 +57,7 @@ using ::litert::nvidia::flux_test::kBlockwiseCases;
 using ::litert::nvidia::flux_test::kDenseWeights;
 using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
+using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kPolicy;
@@ -830,6 +833,168 @@ TEST(FluxLoweringGpuTest, DenseWeightsBlockwiseInt4MatchesReference) {
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference(label, actual, reference, kFp16RelTol);
     }
+  }
+}
+
+// H2 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1): runtime
+// FLOAT32 BATCH_MATMULs at [1,24,512,128] x [1,24,128,512] (QK^T),
+// [1,24,512,512] x [1,24,512,128] (PV), and adjoint [1,4,64,32] x [1,4,64,32]^T
+// match the scalar reference within C3c's 16-bit bound.
+TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  // Helper factoring 24 heads from 4 distinct base heads by exact binary
+  // scales so the GPU runs all 24 heads while the CPU reference takes ~0.1 s.
+  constexpr int32_t kBaseHeads = 4;
+  constexpr float kHeadScales[6] = {1.0f, -1.0f, 0.5f, -0.5f, 1.5f, -1.5f};
+
+  // (1) QK^T: [1, 24, 512, 128] x [1, 24, 128, 512].
+  {
+    constexpr int32_t kHeads = 24;
+    constexpr int32_t kM = 512;
+    constexpr int32_t kK = 128;
+    constexpr int32_t kN = 512;
+    BatchMatmulGraph graph(kHeads, kM, kK, kN);
+    std::vector<float> base_q(static_cast<size_t>(kBaseHeads) * kM * kK);
+    std::vector<float> base_k(static_cast<size_t>(kBaseHeads) * kK * kN);
+    for (size_t i = 0; i < base_q.size(); ++i) {
+      base_q[i] = 0.0625f * static_cast<float>(static_cast<int>(i % 17) - 8);
+    }
+    for (size_t i = 0; i < base_k.size(); ++i) {
+      base_k[i] =
+          0.0625f * static_cast<float>(static_cast<int>((i * 5 + 3) % 17) - 8);
+    }
+    const std::vector<float> base_out =
+        BatchMatmulReference(base_q, base_k, kBaseHeads, kM, kK, kN);
+    std::vector<float> q(static_cast<size_t>(kHeads) * kM * kK);
+    std::vector<float> k_t(static_cast<size_t>(kHeads) * kK * kN);
+    std::vector<float> reference(static_cast<size_t>(kHeads) * kM * kN);
+    for (int32_t h = 0; h < kHeads; ++h) {
+      const float sl = kHeadScales[(h / kBaseHeads) % 6];
+      const float sr = kHeadScales[(h / kBaseHeads + 1) % 6];
+      const int32_t bh = h % kBaseHeads;
+      for (size_t i = 0; i < static_cast<size_t>(kM) * kK; ++i) {
+        q[static_cast<size_t>(h) * kM * kK + i] =
+            sl * base_q[static_cast<size_t>(bh) * kM * kK + i];
+      }
+      for (size_t i = 0; i < static_cast<size_t>(kK) * kN; ++i) {
+        k_t[static_cast<size_t>(h) * kK * kN + i] =
+            sr * base_k[static_cast<size_t>(bh) * kK * kN + i];
+      }
+      for (size_t i = 0; i < static_cast<size_t>(kM) * kN; ++i) {
+        reference[static_cast<size_t>(h) * kM * kN + i] =
+            (sl * sr) * base_out[static_cast<size_t>(bh) * kM * kN + i];
+      }
+    }
+
+    for (const char* shift : {static_cast<const char*>(nullptr), "0"}) {
+      const std::string label =
+          std::string("fp16_attn QKt 24x512x128x512 shift=") + Printable(shift);
+      SCOPED_TRACE(label);
+      ScopedTestEnv attn_env(kFp16Attention, "1");
+      ScopedTestEnv shift_env(kGemmShift, shift);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {q, k_t}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+    }
+    // Control: switch off runs in FP32.
+    {
+      ScopedTestEnv attn_env(kFp16Attention, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {q, k_t}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("fp16_attn=0 QKt 24x512x128x512", actual, reference,
+                            kFp32RelTol);
+    }
+  }
+
+  // (2) PV: [1, 24, 512, 512] x [1, 24, 512, 128] (softmax-like [0, 1] weights
+  // in P; larger values in V so the second-operand 2^-k shift is exercised).
+  {
+    constexpr int32_t kHeads = 24;
+    constexpr int32_t kM = 512;
+    constexpr int32_t kK = 512;
+    constexpr int32_t kN = 128;
+    BatchMatmulGraph graph(kHeads, kM, kK, kN);
+    std::vector<float> base_p(static_cast<size_t>(kBaseHeads) * kM * kK);
+    std::vector<float> base_v(static_cast<size_t>(kBaseHeads) * kK * kN);
+    for (int32_t h = 0; h < kBaseHeads; ++h) {
+      for (int32_t i = 0; i < kM; ++i) {
+        float row_sum = 0.0f;
+        const size_t base = (static_cast<size_t>(h) * kM + i) * kK;
+        for (int32_t j = 0; j < kK; ++j) {
+          const float w =
+              static_cast<float>(1 + ((h * 13 + i * 7 + j * 5) % 11));
+          base_p[base + j] = w;
+          row_sum += w;
+        }
+        for (int32_t j = 0; j < kK; ++j) {
+          base_p[base + j] /= row_sum;
+        }
+      }
+    }
+    for (size_t i = 0; i < base_v.size(); ++i) {
+      base_v[i] =
+          4.0f * static_cast<float>(static_cast<int>((i * 7 + 1) % 33) - 16);
+    }
+    const std::vector<float> base_out =
+        BatchMatmulReference(base_p, base_v, kBaseHeads, kM, kK, kN);
+    std::vector<float> p(static_cast<size_t>(kHeads) * kM * kK);
+    std::vector<float> v(static_cast<size_t>(kHeads) * kK * kN);
+    std::vector<float> reference(static_cast<size_t>(kHeads) * kM * kN);
+    for (int32_t h = 0; h < kHeads; ++h) {
+      const float sv = kHeadScales[(h / kBaseHeads) % 6];
+      const int32_t bh = h % kBaseHeads;
+      for (size_t i = 0; i < static_cast<size_t>(kM) * kK; ++i) {
+        p[static_cast<size_t>(h) * kM * kK + i] =
+            base_p[static_cast<size_t>(bh) * kM * kK + i];
+      }
+      for (size_t i = 0; i < static_cast<size_t>(kK) * kN; ++i) {
+        v[static_cast<size_t>(h) * kK * kN + i] =
+            sv * base_v[static_cast<size_t>(bh) * kK * kN + i];
+      }
+      for (size_t i = 0; i < static_cast<size_t>(kM) * kN; ++i) {
+        reference[static_cast<size_t>(h) * kM * kN + i] =
+            sv * base_out[static_cast<size_t>(bh) * kM * kN + i];
+      }
+    }
+
+    ScopedTestEnv attn_env(kFp16Attention, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {p, v}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp16_attn PV 24x512x512x128", actual, reference,
+                          kFp16RelTol);
+  }
+
+  // (3) Adjoint flag check: adj_y=true on [1, 4, 64, 32] x [1, 4, 64, 32]^T.
+  {
+    BatchMatmulGraph graph(/*heads=*/4, /*m=*/64, /*k=*/32, /*n=*/64,
+                           /*adj_x=*/false, /*adj_y=*/true);
+    std::vector<float> a(4 * 64 * 32);
+    std::vector<float> b(4 * 64 * 32);
+    for (size_t i = 0; i < a.size(); ++i) {
+      a[i] = 0.125f * static_cast<float>(static_cast<int>(i % 17) - 8);
+      b[i] =
+          0.125f * static_cast<float>(static_cast<int>((i * 5 + 1) % 17) - 8);
+    }
+    const std::vector<float> reference = graph.Reference(a, b);
+    ScopedTestEnv attn_env(kFp16Attention, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {a, b}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp16_attn adj_y 4x64x32x64", actual, reference,
+                          kFp16RelTol);
   }
 }
 

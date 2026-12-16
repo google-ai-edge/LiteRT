@@ -36,6 +36,8 @@
 
 namespace {
 
+using ::litert::nvidia::flux_test::BatchMatmulGraph;
+using ::litert::nvidia::flux_test::BatchMatmulReference;
 using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedReference;
@@ -56,6 +58,7 @@ using ::litert::nvidia::flux_test::kBlockwiseCases;
 using ::litert::nvidia::flux_test::kDenseWeights;
 using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
+using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kPolicy;
@@ -182,6 +185,16 @@ TEST(FluxLoweringBuildTest, ReferenceFunctionsMatchHandValues) {
                                                /*columns=*/2, fp8_w,
                                                {0.5f, 2.0f}, &fp8_bias),
               ElementsAre(0.75f, 9.5f));
+
+  // BatchMatmul: [[1, 2], [3, 4]] x [[5, 6], [7, 8]] = [[19, 22], [43, 50]];
+  // adj_y: [[1, 2], [3, 4]] x [[5, 7], [6, 8]] = [[17, 23], [39, 53]].
+  EXPECT_THAT(BatchMatmulReference({1, 2, 3, 4}, {5, 6, 7, 8}, /*heads=*/1,
+                                   /*m=*/2, /*k=*/2, /*n=*/2),
+              ElementsAre(19.0f, 22.0f, 43.0f, 50.0f));
+  EXPECT_THAT(BatchMatmulReference({1, 2, 3, 4}, {5, 6, 7, 8}, /*heads=*/1,
+                                   /*m=*/2, /*k=*/2, /*n=*/2, /*adj_x=*/false,
+                                   /*adj_y=*/true),
+              ElementsAre(17.0f, 23.0f, 39.0f, 53.0f));
 }
 
 // SQUARED_DIFFERENCE at the transformer shapes builds under the diffusion
@@ -710,6 +723,61 @@ TEST(FluxLoweringBuildTest, DenseWeightsBuildsAtFp16Size) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_LT(built->engine.size(), fp16_bytes * 3 / 4);
     }
+  }
+}
+
+// H2 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1, default
+// off): builds FP16 attention BATCH_MATMULs (QK^T, PV, and adj_y) under
+// diffusion + FP32 activations; unset/0 and constant-operand BMMs stay FP32.
+TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  // QK^T and PV at [1, 24, 512, 128] and adjoint [1, 4, 64, 32].
+  BatchMatmulGraph qkt(/*heads=*/24, /*m=*/512, /*k=*/128, /*n=*/512);
+  BatchMatmulGraph pv(/*heads=*/24, /*m=*/512, /*k=*/512, /*n=*/128);
+  BatchMatmulGraph adj(/*heads=*/4, /*m=*/64, /*k=*/32, /*n=*/64,
+                       /*adj_x=*/false, /*adj_y=*/true);
+  for (BatchMatmulGraph* g : {&qkt, &pv, &adj}) {
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv attn_env(kFp16Attention, nullptr);
+      ASSERT_TRUE(g->Supported());
+      auto built = g->Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv attn_env(kFp16Attention, "0");
+      auto built = g->Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    for (const char* shift : {static_cast<const char*>(nullptr), "0"}) {
+      ScopedTestEnv attn_env(kFp16Attention, "1");
+      ScopedTestEnv shift_env(kGemmShift, shift);
+      auto built = g->Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+    }
+  }
+
+  // Constant-operand BMM is unchanged when FP16_ATTENTION=1.
+  BatchMatmulGraph const_rhs(/*heads=*/2, /*m=*/16, /*k=*/32, /*n=*/16,
+                             /*adj_x=*/false, /*adj_y=*/false,
+                             /*constant_rhs=*/true);
+  std::vector<uint8_t> off_plan;
+  {
+    ScopedTestEnv attn_env(kFp16Attention, "0");
+    auto built = const_rhs.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    off_plan = std::move(built->engine);
+  }
+  {
+    ScopedTestEnv attn_env(kFp16Attention, "1");
+    auto built = const_rhs.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, off_plan);
   }
 }
 
