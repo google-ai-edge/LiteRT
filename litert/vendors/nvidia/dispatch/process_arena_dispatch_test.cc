@@ -31,6 +31,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/debugging/leak_check.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/internal/litert_runtime_context.h"
@@ -505,10 +506,17 @@ struct BoundContext {
     mem.fd = -1;
     mem.base_addr = const_cast<uint8_t*>(bytecode.data());
     mem.size = bytecode.size();
-    ASSERT_EQ(api->invocation_context_create(
-                  runtime, device, kLiteRtDispatchExecutableTypeMlModel, &mem,
-                  function_name, 1, 1, &context),
-              kLiteRtStatusOk);
+    {
+      // TensorRT-RTX / CUDA runtime whole-graph capture (kWHOLE_GRAPH_CAPTURE)
+      // leaves internal 200-byte host allocations that whole-program
+      // HeapLeakChecker flags as leaks; scope the disabler strictly to
+      // execution-context creation and invocation.
+      absl::LeakCheckDisabler leak_disabler;
+      ASSERT_EQ(api->invocation_context_create(
+                    runtime, device, kLiteRtDispatchExecutableTypeMlModel, &mem,
+                    function_name, 1, 1, &context),
+                kLiteRtStatusOk);
+    }
     ASSERT_EQ(api->attach_input(context, 0, input.handle), kLiteRtStatusOk);
     ASSERT_EQ(api->attach_output(context, 0, output.handle), kLiteRtStatusOk);
   }
@@ -522,7 +530,10 @@ struct BoundContext {
     // completes; synchronize stream 0 before dispatch invokes on a
     // cudaStreamNonBlocking stream.
     EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
-    EXPECT_EQ(api->invoke(context), kLiteRtStatusOk);
+    {
+      absl::LeakCheckDisabler leak_disabler;
+      EXPECT_EQ(api->invoke(context), kLiteRtStatusOk);
+    }
     std::vector<float> host_output(output.bytes / sizeof(float), 0.0f);
     EXPECT_EQ(cudaMemcpy(host_output.data(), output.device_ptr, output.bytes,
                          cudaMemcpyDeviceToHost),

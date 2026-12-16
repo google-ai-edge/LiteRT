@@ -34,6 +34,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/debugging/leak_check.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
@@ -309,11 +310,18 @@ class CaptureFallbackDispatchTest : public ::testing::Test {
     bytecode_buffer.fd = -1;
     bytecode_buffer.base_addr = const_cast<uint8_t*>(artifact.bytecode.data());
     bytecode_buffer.size = artifact.bytecode.size();
-    ASSERT_EQ(
-        dispatch_api_->invocation_context_create(
-            &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
-            &bytecode_buffer, artifact.function_name.c_str(), 1, 1, &context_),
-        kLiteRtStatusOk);
+    {
+      // TensorRT-RTX / CUDA runtime whole-graph capture (kWHOLE_GRAPH_CAPTURE)
+      // leaves internal 200-byte host allocations that whole-program
+      // HeapLeakChecker flags as leaks; scope the disabler strictly to
+      // execution-context creation and invocation.
+      absl::LeakCheckDisabler leak_disabler;
+      ASSERT_EQ(dispatch_api_->invocation_context_create(
+                    &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                    &bytecode_buffer, artifact.function_name.c_str(), 1, 1,
+                    &context_),
+                kLiteRtStatusOk);
+    }
 
     ASSERT_EQ(dispatch_api_->register_tensor_buffer(
                   device_, input_buf->buffer(), &input_buf->handle),
@@ -340,8 +348,11 @@ class CaptureFallbackDispatchTest : public ::testing::Test {
         // completes; synchronize stream 0 before dispatch invokes on a
         // cudaStreamNonBlocking stream.
         ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
-        ASSERT_EQ(dispatch_api_->invoke(context_), kLiteRtStatusOk)
-            << "case=" << case_name << " step=" << step;
+        {
+          absl::LeakCheckDisabler leak_disabler;
+          ASSERT_EQ(dispatch_api_->invoke(context_), kLiteRtStatusOk)
+              << "case=" << case_name << " step=" << step;
+        }
         std::vector<float> actual(references[step].size(), 0.0f);
         ASSERT_EQ(actual.size() * sizeof(float), output_buf->bytes);
         ASSERT_EQ(cudaMemcpy(actual.data(), output_buf->device_ptr,
@@ -870,10 +881,13 @@ TEST_F(CaptureFallbackDispatchTest,
     buf.base_addr = const_cast<uint8_t*>(art.bytecode.data());
     buf.size = art.bytecode.size();
     LiteRtDispatchInvocationContext ctx = nullptr;
-    EXPECT_EQ(dispatch_api_->invocation_context_create(
-                  &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
-                  &buf, art.function_name.c_str(), 1, 1, &ctx),
-              kLiteRtStatusOk);
+    {
+      absl::LeakCheckDisabler leak_disabler;
+      EXPECT_EQ(dispatch_api_->invocation_context_create(
+                    &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                    &buf, art.function_name.c_str(), 1, 1, &ctx),
+                kLiteRtStatusOk);
+    }
     return ctx;
   };
   LiteRtDispatchInvocationContext ctx_view0 = make_ctx(half_art);
@@ -929,9 +943,15 @@ TEST_F(CaptureFallbackDispatchTest,
     ab.insert(ab.end(), b.begin(), b.end());
 
     in_half.WriteHost(a);
-    ASSERT_EQ(dispatch_api_->invoke(ctx_view0), kLiteRtStatusOk);
+    {
+      absl::LeakCheckDisabler leak_disabler;
+      ASSERT_EQ(dispatch_api_->invoke(ctx_view0), kLiteRtStatusOk);
+    }
     in_half.WriteHost(b);
-    ASSERT_EQ(dispatch_api_->invoke(ctx_view1), kLiteRtStatusOk);
+    {
+      absl::LeakCheckDisabler leak_disabler;
+      ASSERT_EQ(dispatch_api_->invoke(ctx_view1), kLiteRtStatusOk);
+    }
 
     check_vec("view0", view0.ReadHost(kHalf), a);
     check_vec("view1", view1.ReadHost(kHalf), b);
@@ -944,7 +964,10 @@ TEST_F(CaptureFallbackDispatchTest,
   const std::vector<float> first_half(full_v.begin(), full_v.begin() + kHalf);
   const std::vector<float> second_half(full_v.begin() + kHalf, full_v.end());
   in_full.WriteHost(full_v);
-  ASSERT_EQ(dispatch_api_->invoke(ctx_parent), kLiteRtStatusOk);
+  {
+    absl::LeakCheckDisabler leak_disabler;
+    ASSERT_EQ(dispatch_api_->invoke(ctx_parent), kLiteRtStatusOk);
+  }
 
   check_vec("parent_step2", parent.ReadHost(kFull), full_v);
   check_vec("view0_step2", view0.ReadHost(kHalf), first_half);
