@@ -935,7 +935,8 @@ class ElementwiseConstOperandTest : public ConvertElementwiseTest {
       return ::ml_drift::BHWC();
     }
     for (const auto& op : ir_model->ops()) {
-      if (op->name != ::ml_drift::ToString(::ml_drift::OperationType::CONSTANT))
+      if (op->name !=
+          ::ml_drift::ToString(::ml_drift::OperationType::kConstant))
         continue;
       if (op->outputs.size() != 1) {
         ADD_FAILURE() << "The const op produces " << op->outputs.size()

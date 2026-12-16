@@ -424,9 +424,9 @@ MaybeReshapeRuntimeInputForConstBroadcast(
 SizedLayout BroadcastConstLayout(int constant_rank, int runtime_rank) {
   SizedLayout layout;
   if (constant_rank < runtime_rank) {
-    layout.layout_1d = ::ml_drift::Layout::SCALAR;  // [C] -> 1x1x1xC
-    layout.layout_2d = ::ml_drift::Layout::HW;      // [W,C] -> 1x1xWxC
-    layout.layout_3d = ::ml_drift::Layout::HWC;     // [H,W,C] -> 1xHxWxC
+    layout.layout_1d = ::ml_drift::Layout::kScalar;  // [C] -> 1x1x1xC
+    layout.layout_2d = ::ml_drift::Layout::kHW;      // [W,C] -> 1x1xWxC
+    layout.layout_3d = ::ml_drift::Layout::kHWC;     // [H,W,C] -> 1xHxWxC
   }
   return layout;
 }

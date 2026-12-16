@@ -14,8 +14,6 @@
 
 #include "ml_drift_delegate/tflite/object_reader.h"
 
-
-#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
