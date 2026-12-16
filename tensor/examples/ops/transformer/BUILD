@@ -75,8 +75,11 @@ cc_library(
     hdrs = ["transformer_ops_common.h"],
     deps = [
         ":transformer_ops_graph",
+        "//tensor",
+        "//tensor:arithmetic",
         "//tensor:buffer",
         "//tensor:datatypes",
+        "//tensor/internal:arithmetic_helpers",
         "//tensor/internal:graph",
         "//tensor/utils:macros",
         "@com_google_absl//absl/status",
@@ -169,6 +172,20 @@ cc_library(
 # copybara:uncomment_end
 
 cc_library(
+    name = "transformer_ops_tflite",
+    hdrs = ["transformer_ops_tflite.h"],
+    deps = [
+        ":transformer_ops_common",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
+        "//tensor/backends/tflite:arithmetic_tflite",
+        "//tensor/internal:arithmetic_helpers",
+        "//tensor/utils:macros",
+    ],
+)
+
+cc_library(
     name = "transformer_ops_xnnpack",
     srcs = ["transformer_ops_xnnpack.cc"],
     hdrs = ["transformer_ops_xnnpack.h"],
@@ -245,6 +262,27 @@ cc_library(
 #         "//tensor/runners/ml_drift:ml_drift_dummy_weight_creator",
 #         "//tensor/utils:macros",
 #         "//tensor/utils:matchers",
+#     ],
+# )
+#
+# cc_test(
+#     name = "transformer_ops_tflite_test",
+#     srcs = ["transformer_ops_tflite_test.cc"],
+#     deps = [
+#         ":transformer_ops",
+#         ":transformer_ops_tflite",
+#         "@com_google_googletest//:gtest_main",
+#         "@com_google_absl//absl/status",
+#         "@com_google_absl//absl/types:span",
+#         "//tensor",
+#         "//tensor:datatypes",
+#         "//tensor/backends/tflite:arithmetic_tflite",
+#         "//tensor/backends/tflite:tflite_flatbuffer_conversion",
+#         "//tensor/utils:matchers",
+#         "//tflite:framework",
+#         "//tflite/c:c_api_types",
+#         "//tflite/core:framework",
+#         "//tflite/core/kernels:builtin_ops",
 #     ],
 # )
 #

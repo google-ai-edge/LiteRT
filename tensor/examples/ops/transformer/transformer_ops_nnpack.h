@@ -50,8 +50,7 @@ absl::Status LowerFillRopeCosSinOp(const graph::Operation& op,
 
 // Lowers an RMSNorm-like operation (`RmsNormOperation` or `QkNormOperation`)
 // for backends without a dedicated fused RMSNorm primitive (XNNPACK, YNNPACK)
-// by inlining the decomposed `input * rsqrt(mean(input^2) + eps) * scale`
-// implementation graph into `ctx`.
+// by inlining the `DecomposedRmsNorm` implementation graph into `ctx`.
 template <typename MixinTag, typename NormOp>
 absl::Status LowerRmsNormLikeOp(const graph::Operation& op,
                                 NnpackBuildContext& ctx,
@@ -114,15 +113,8 @@ absl::Status LowerRmsNormLikeOp(const graph::Operation& op,
                          .buffer = std::move(eps_buf)});
   }
 
-  BackendTensor x2 = Square(input);
-  const int last_axis = static_cast<int>(input.GetShape().size()) - 1;
-  BackendTensor mean_x2 = Mean(x2, {last_axis}, /*keep_dims=*/true);
-  BackendTensor mean_x2_eps = Add(mean_x2, eps);
-  BackendTensor rsqrt_mean_x2_eps = Rsqrt(mean_x2_eps);
-  BackendTensor norm_input = Mul(input, rsqrt_mean_x2_eps);
-
-  BackendTensor composite_output =
-      has_scale ? Mul(std::move(norm_input), scale) : std::move(norm_input);
+  BackendTensor composite_output = DecomposedRmsNorm(input, scale, eps);
+  LRT_TENSOR_RETURN_IF_ERROR(graph::GetStatus(composite_output.GetRaw()));
 
   std::vector<graph::Tensor> inlined_inputs = {input.GetRaw(), scale.GetRaw()};
   if (op.inputs.size() > 2) {
