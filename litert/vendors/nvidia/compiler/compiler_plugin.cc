@@ -864,9 +864,8 @@ std::string BuildCompilerSdkVersion() {
       // constant FP32 filters/biases in FP16 under diffusion + FP32/BF16
       // activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
-      // =1: FP16 islands, the values between the FP16 convolutions of a
-      // graph held in FP16 with the statistics of its norms in FP32
-      // (diffusion_lowering.h).
+      // =0 (default on): disable FP16 islands between FP16 convolutions under
+      // diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS",
       // =1: NCHW twins, the NHWC tensors between the convolutions of a graph
       // held in NCHW so that no transpose surrounds a convolution

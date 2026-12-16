@@ -75,7 +75,8 @@ inline bool DiffusionPolicyRequested() {
 //   8: FP16 CONV_2D lowering for constant FP32 filters by default (H4)
 //   9: fused FP8 static activation Q/DQ matmuls by default (N14)
 //  10: EMBEDDING_LOOKUP over FLOAT32 and INT8 tables as TensorRT layers (M1)
-inline constexpr int kDiffusionLoweringVersion = 10;
+//  11: FP16 islands between FP16 convolutions by default (W1a)
+inline constexpr int kDiffusionLoweringVersion = 11;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -1490,18 +1491,19 @@ inline void ConvertInt8ToFp16IntegerBits(const int8_t* src, size_t count,
 inline constexpr char kDiffusionFp16IslandsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS";
 
-// Whether the switch is on: the diffusion policy, FP32 activations (with
-// 16-bit activations every value already is 16-bit), FP16 convolutions
-// (`fp16_conv_env`, the value of kDiffusionFp16ConvEnv), and `env_value`
-// exactly "1".
+// Whether FP16 islands are enabled (default ON under diffusion + FP32
+// activations with FP16 convolutions on; =0 rolls back).
 inline bool UseDiffusionFp16Islands(const char* policy,
                                     DiffusionActivations activations,
                                     const char* fp16_conv_env,
                                     const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) &&
-         activations == DiffusionActivations::kFloat32 &&
-         UseDiffusionFp16Conv(policy, activations, fp16_conv_env) &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      activations != DiffusionActivations::kFloat32 ||
+      !UseDiffusionFp16Conv(policy, activations, fp16_conv_env)) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
 }
 
 // Whether a FLOAT32 constant next to an FP16 island value is converted to

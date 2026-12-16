@@ -192,7 +192,7 @@ TEST_F(DiffusionPluginTest, SdkVersionEndsWithTheLoweringVersion) {
   EXPECT_EQ(SdkVersion("diffusion", nullptr), unset + suffix);
   // The number diffusion.md states.
   EXPECT_THAT(SdkVersion("diffusion", nullptr),
-              EndsWith(" diffusion-schema=10"));
+              EndsWith(" diffusion-schema=11"));
 
   // With one, the string carries the configuration, and the version still
   // closes it.

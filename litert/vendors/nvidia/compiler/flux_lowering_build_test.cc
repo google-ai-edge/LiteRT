@@ -2086,13 +2086,12 @@ std::vector<ResnetBlockCase> ResnetBlockCases() {
   return cases;
 }
 
-// W1a (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS, a candidate, default
-// off): the residual block of an image decoder at [1, 64, 64, 128] with 32
+// W1a (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS, default ON, =0 rolls
+// back): the residual block of an image decoder at [1, 64, 64, 128] with 32
 // groups, its group norm written op by op, builds with the variable unset,
-// "0" and "1" in every activation mode. Unset and "0" build the same plan;
-// with FP32 activations "1" builds another one; with 16-bit activations the
-// variable changes nothing. The size and fingerprint of every plan are
-// printed: the unset ones are those of a build before this change.
+// "0" and "1" in every activation mode. Unset and "1" build the same plan;
+// with FP32 activations "0" rolls back to another; with 16-bit activations the
+// variable changes nothing.
 TEST(FluxLoweringBuildTest, Fp16IslandsResnetBlockBuilds) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   for (const ResnetBlockCase& c : ResnetBlockCases()) {
@@ -2122,13 +2121,14 @@ TEST(FluxLoweringBuildTest, Fp16IslandsResnetBlockBuilds) {
       }
       SCOPED_TRACE(std::string(c.name) + " act=" + Printable(activations));
       ASSERT_EQ(plans.size(), 3u);
-      EXPECT_EQ(plans[0], plans[1]);
+      // Unset and "1" build the same plan (default ON).
+      EXPECT_EQ(plans[0], plans[2]);
       const bool fp32_activations =
           activations == nullptr || std::string(activations) == "0";
       if (fp32_activations) {
-        EXPECT_NE(plans[2], plans[0]);
+        EXPECT_NE(plans[1], plans[0]);
       } else {
-        EXPECT_EQ(plans[2], plans[0]);
+        EXPECT_EQ(plans[1], plans[0]);
       }
     }
   }
@@ -2160,16 +2160,16 @@ TEST(FluxLoweringBuildTest, Fp16IslandsNeedAnFp16Convolution) {
     SCOPED_TRACE("activations " + Printable(activations));
     ScopedTestEnv activation_mode(kActivations, activations);
     ASSERT_TRUE(norm_only.AllOpsSupported());
-    EXPECT_EQ(build(norm_only, "1"), build(norm_only, nullptr));
-    EXPECT_EQ(build(squared_difference, "1"),
+    EXPECT_EQ(build(norm_only, "0"), build(norm_only, nullptr));
+    EXPECT_EQ(build(squared_difference, "0"),
               build(squared_difference, nullptr));
-    EXPECT_EQ(build(fully_connected, "1"), build(fully_connected, nullptr));
+    EXPECT_EQ(build(fully_connected, "0"), build(fully_connected, nullptr));
     {
       // With FP32 convolutions there is no FP16 island to extend.
       ScopedTestEnv conv_env(kFp16Conv, "0");
       const std::vector<uint8_t> unset = build(block, nullptr);
       ASSERT_FALSE(unset.empty());
-      EXPECT_EQ(build(block, "1"), unset);
+      EXPECT_EQ(build(block, "0"), unset);
     }
   }
 }
@@ -2193,12 +2193,13 @@ TEST(FluxLoweringBuildTest, Fp16IslandsKeepTheFusedActivationsOfANorm) {
     EXPECT_TRUE(built.HasValue());
     return built.HasValue() ? std::move(built->engine) : std::vector<uint8_t>();
   };
-  const std::vector<uint8_t> plain_unset =
+  const std::vector<uint8_t> plain_off = build(NormActivation::kNone, "0");
+  const std::vector<uint8_t> plain_islands =
       build(NormActivation::kNone, nullptr);
-  const std::vector<uint8_t> plain_islands = build(NormActivation::kNone, "1");
-  ASSERT_FALSE(plain_unset.empty());
+  ASSERT_FALSE(plain_off.empty());
   ASSERT_FALSE(plain_islands.empty());
-  EXPECT_NE(plain_islands, plain_unset);
+  EXPECT_EQ(build(NormActivation::kNone, "1"), plain_islands);
+  EXPECT_NE(plain_islands, plain_off);
   struct Case {
     const char* name;
     NormActivation norm_activation;
@@ -2211,22 +2212,22 @@ TEST(FluxLoweringBuildTest, Fp16IslandsKeepTheFusedActivationsOfANorm) {
   };
   for (const Case& c : cases) {
     SCOPED_TRACE(c.name);
-    const std::vector<uint8_t> unset = build(c.norm_activation, nullptr);
-    const std::vector<uint8_t> islands = build(c.norm_activation, "1");
+    const std::vector<uint8_t> off = build(c.norm_activation, "0");
+    const std::vector<uint8_t> islands = build(c.norm_activation, nullptr);
     std::printf(
-        "FLUX_BUILD_CHECK case=\"norm with %s\" unset_bytes=%zu "
-        "unset_fnv1a=%016llx islands_bytes=%zu islands_fnv1a=%016llx\n",
-        c.name, unset.size(),
-        static_cast<unsigned long long>(PlanFingerprint(unset)), islands.size(),
+        "FLUX_BUILD_CHECK case=\"norm with %s\" off_bytes=%zu "
+        "off_fnv1a=%016llx islands_bytes=%zu islands_fnv1a=%016llx\n",
+        c.name, off.size(),
+        static_cast<unsigned long long>(PlanFingerprint(off)), islands.size(),
         static_cast<unsigned long long>(PlanFingerprint(islands)));
     std::fflush(stdout);
-    ASSERT_FALSE(unset.empty());
+    ASSERT_FALSE(off.empty());
     ASSERT_FALSE(islands.empty());
-    // The activation is in the plan, without the variable and with it.
-    EXPECT_NE(unset, plain_unset);
+    // The activation is in the plan, with islands off and on.
+    EXPECT_NE(off, plain_off);
     EXPECT_NE(islands, plain_islands);
     // The convolutions of the block still give island values.
-    EXPECT_NE(islands, unset);
+    EXPECT_NE(islands, off);
   }
 }
 
@@ -2248,24 +2249,24 @@ TEST(FluxLoweringBuildTest, Fp16IslandsAreOfFloat32ResultsOnly) {
     SCOPED_TRACE("activations " + Printable(activations));
     ScopedTestEnv activation_mode(kActivations, activations);
     ASSERT_TRUE(bf16_result.ConvolutionSupported());
-    std::vector<uint8_t> unset;
+    std::vector<uint8_t> off;
+    {
+      ScopedTestEnv islands_env(kFp16Islands, "0");
+      auto built = bf16_result.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      off = std::move(built->engine);
+    }
     {
       ScopedTestEnv islands_env(kFp16Islands, nullptr);
       auto built = bf16_result.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      unset = std::move(built->engine);
-    }
-    {
-      ScopedTestEnv islands_env(kFp16Islands, "1");
-      auto built = bf16_result.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      EXPECT_EQ(built->engine, unset);
+      EXPECT_EQ(built->engine, off);
     }
     // The stem convolution engages FP16 islands; the last convolution gives
     // BFLOAT16 either way. What type the engine's output has can be read on
     // a GPU only; here the two plans build.
     ASSERT_TRUE(block.AllOpsSupported());
-    for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* islands : {"0", static_cast<const char*>(nullptr)}) {
       ScopedTestEnv islands_env(kFp16Islands, islands);
       auto built = block.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -2284,17 +2285,17 @@ TEST(FluxLoweringBuildTest, Fp16IslandsAreOfTheDiffusionPolicyOnly) {
       SCOPED_TRACE("policy " + Printable(policy) + ", activations " +
                    Printable(activations));
       ScopedTestEnv activation_mode(kActivations, activations);
-      std::vector<uint8_t> unset;
+      std::vector<uint8_t> off;
       {
-        ScopedTestEnv islands_env(kFp16Islands, nullptr);
+        ScopedTestEnv islands_env(kFp16Islands, "0");
         auto built = block.Build();
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-        unset = std::move(built->engine);
+        off = std::move(built->engine);
       }
-      ScopedTestEnv islands_env(kFp16Islands, "1");
+      ScopedTestEnv islands_env(kFp16Islands, nullptr);
       auto built = block.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      EXPECT_EQ(built->engine, unset);
+      EXPECT_EQ(built->engine, off);
     }
   }
 }
@@ -2323,9 +2324,10 @@ TEST(FluxLoweringBuildTest, NchwTwinsResnetBlockBuilds) {
       ScopedTestEnv activation_mode(kActivations, activations);
       const bool fp32_activations =
           activations == nullptr || std::string(activations) == "0";
-      // The plans for twins unset, "0" and "1": without islands, then with.
+      // The plans for twins unset, "0" and "1": without islands (=0), then
+      // with default islands (unset).
       std::vector<std::vector<uint8_t>> plans;
-      for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+      for (const char* islands : {"0", static_cast<const char*>(nullptr)}) {
         ScopedTestEnv islands_env(kFp16Islands, islands);
         for (const char* twins : kIslandsValues) {
           const std::string label =
@@ -2372,8 +2374,8 @@ TEST(FluxLoweringBuildTest, NchwTwinsGiveEachOutputItsOwnTensor) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv activation_mode(kActivations, nullptr);
   LayoutAliasGraph graph(/*size=*/8, /*channels=*/16);
-  std::vector<uint8_t> unset;
-  for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+  std::vector<uint8_t> off;
+  for (const char* islands : {"0", static_cast<const char*>(nullptr)}) {
     ScopedTestEnv islands_env(kFp16Islands, islands);
     for (const char* twins : kIslandsValues) {
       SCOPED_TRACE("islands " + Printable(islands) + ", twins " +
@@ -2397,10 +2399,11 @@ TEST(FluxLoweringBuildTest, NchwTwinsGiveEachOutputItsOwnTensor) {
       for (const std::string& name : built->output_names) {
         EXPECT_TRUE(in_plan(name)) << name;
       }
-      if (islands == nullptr && twins == nullptr) {
-        unset = built->engine;
+      if (islands != nullptr && std::string(islands) == "0" &&
+          twins == nullptr) {
+        off = built->engine;
       } else if (twins != nullptr && std::string(twins) == "1") {
-        EXPECT_NE(built->engine, unset);
+        EXPECT_NE(built->engine, off);
       }
     }
   }
@@ -2416,7 +2419,7 @@ TEST(FluxLoweringBuildTest, NchwTwinsLeaveHigherRankBroadcastInNhwc) {
     ConvRankFiveBroadcastGraph graph(/*size=*/8, /*channels=*/16,
                                      constant_first);
     ASSERT_TRUE(graph.AllOpsSupported());
-    for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* islands : {"0", static_cast<const char*>(nullptr)}) {
       ScopedTestEnv islands_env(kFp16Islands, islands);
       std::vector<uint8_t> unset;
       for (const char* twins : kIslandsValues) {
@@ -2622,7 +2625,7 @@ TEST(FluxLoweringBuildTest, ClampedLogBuilds) {
   ASSERT_TRUE(graph.AllOpsSupported());
 
   std::vector<uint8_t> base;
-  for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+  for (const char* islands : {"0", static_cast<const char*>(nullptr)}) {
     for (const char* twins : {static_cast<const char*>(nullptr), "1"}) {
       SCOPED_TRACE("islands=" + Printable(islands) +
                    " twins=" + Printable(twins));
@@ -2633,7 +2636,8 @@ TEST(FluxLoweringBuildTest, ClampedLogBuilds) {
       ASSERT_FALSE(built->engine.empty());
       EXPECT_EQ(built->input_names.size(), 1u);
       EXPECT_EQ(built->output_names.size(), 1u);
-      if (islands == nullptr && twins == nullptr) {
+      if (islands != nullptr && std::string(islands) == "0" &&
+          twins == nullptr) {
         base = std::move(built->engine);
       } else {
         EXPECT_EQ(built->engine, base);

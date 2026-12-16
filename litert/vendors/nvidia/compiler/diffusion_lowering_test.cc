@@ -1820,8 +1820,8 @@ TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
 // The number diffusion.md and the plugin's version string state: a change of
 // the default plan of a graph under the policy moves all three.
 TEST(DiffusionPolicyTest, LoweringVersionIsTheDocumentedOne) {
-  EXPECT_EQ(kDiffusionLoweringVersion, 10);
-  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=10");
+  EXPECT_EQ(kDiffusionLoweringVersion, 11);
+  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=11");
 }
 
 // An EMBEDDING_LOOKUP of the form PlanDiffusionEmbeddingLookup takes: INT32
@@ -2159,24 +2159,26 @@ TEST(EmbeddingLookupTest, ConvertInt8ToFp16IntegerBitsIsExact) {
   EXPECT_EQ(dst[src.size()], 0xBEEF);
 }
 
-// FP16 islands: on only for "1", under the diffusion policy with FP32
-// activations and FP16 convolutions.
-TEST(Fp16IslandsTest, OnOnlyForOneUnderDiffusionFp32ActivationsAndFp16Conv) {
+// FP16 islands: default ON under diffusion + FP32 activations with FP16
+// convolutions on; =0 rolls back; 16-bit activations, FP16_CONV=0, and other
+// policies stay off.
+TEST(Fp16IslandsTest, DefaultOnUnderDiffusionFp32ActivationsAndFp16Conv) {
   const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, "1"));
-  // The FP16 convolution switch: unset, empty and "1" leave it on.
-  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "", "1"));
-  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "1", "1"));
-  EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, "0", "1"));
-  // Every other value of the switch itself.
-  for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2",
-                            "11", "true", "on", " 1", "1 "}) {
-    SCOPED_TRACE(value == nullptr ? "<unset>" : value);
-    EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, value));
+  for (const char* on : {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    SCOPED_TRACE(on == nullptr ? "<unset>" : on);
+    EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, on));
+    EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "", on));
+    EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "1", on));
+    EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, "0", on));
   }
+  // =0 rolls back.
+  EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, "0"));
+  EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, "1", "0"));
   // 16-bit activations: every value already is 16-bit.
   for (const DiffusionActivations activations :
        {DiffusionActivations::kFp16, DiffusionActivations::kBf16}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16Islands("diffusion", activations, nullptr, nullptr));
     EXPECT_FALSE(
         UseDiffusionFp16Islands("diffusion", activations, nullptr, "1"));
     EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", activations, "1", "1"));
@@ -2189,6 +2191,8 @@ TEST(Fp16IslandsTest, OnOnlyForOneUnderDiffusionFp32ActivationsAndFp16Conv) {
     for (const DiffusionActivations activations :
          {DiffusionActivations::kFloat32, DiffusionActivations::kFp16,
           DiffusionActivations::kBf16}) {
+      EXPECT_FALSE(
+          UseDiffusionFp16Islands(policy, activations, nullptr, nullptr));
       EXPECT_FALSE(UseDiffusionFp16Islands(policy, activations, nullptr, "1"));
       EXPECT_FALSE(UseDiffusionFp16Islands(policy, activations, "1", "1"));
     }

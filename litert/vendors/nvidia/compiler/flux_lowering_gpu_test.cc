@@ -1943,9 +1943,10 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       const char* islands;
       const char* twins;
     };
-    // Neither variable first: the result twins alone are compared with.
+    // Neither enabled first (islands=0 rollback, twins unset): the result
+    // twins alone are compared with. Unset islands is default ON.
     const Switches switches[] = {
-        {nullptr, nullptr}, {"1", nullptr}, {nullptr, "1"}, {"1", "1"}};
+        {"0", nullptr}, {nullptr, nullptr}, {"0", "1"}, {nullptr, "1"}};
     std::vector<float> neither;
     for (const Switches& sw : switches) {
       std::string label = std::string("fp16_islands ") + c.name +
@@ -1963,9 +1964,11 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       RunFloatEngine(*built, {input}, reference.size(), &actual);
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference(label, actual, reference, kFp16RelTol);
-      if (sw.islands == nullptr && sw.twins == nullptr) {
+      const bool islands_off =
+          sw.islands != nullptr && std::string(sw.islands) == "0";
+      if (islands_off && sw.twins == nullptr) {
         neither = actual;
-      } else if (sw.islands == nullptr) {
+      } else if (islands_off) {
         // Twins alone: the arithmetic of the engine built with neither.
         CheckAgainstReference(label + " against neither", actual, neither,
                               kTf32RelTol);
@@ -2154,7 +2157,7 @@ TEST(FluxLoweringGpuTest, ClampedLogMatchesReference) {
     const std::string label =
         wave1_on ? "clamped_log wave1=on" : "clamped_log wave1=off";
     SCOPED_TRACE(label);
-    ScopedTestEnv islands_env(kFp16Islands, wave1_on ? "1" : nullptr);
+    ScopedTestEnv islands_env(kFp16Islands, wave1_on ? nullptr : "0");
     ScopedTestEnv twins_env(kNchwTwins, wave1_on ? "1" : nullptr);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
