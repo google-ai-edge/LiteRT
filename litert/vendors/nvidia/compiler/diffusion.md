@@ -127,6 +127,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC` | unset (off) | `1` to enable | Runtime `FLOAT32` `FULLY_CONNECTED` whose weights are a runtime rank-2 `FLOAT32` tensor `[rows, cols]`, no bias, no fused activation, FP32 activations, `FP16_ATTENTION` enabled | Candidate: computes runtime-weight `FULLY_CONNECTED` (such as an image decoder attention score product `QK^T`) in FP16 with `GEMM_SHIFT` scaling (`2^-k` on the weight operand, `2^k` after casting back to FP32), matching `FP16_ATTENTION` on `BATCH_MATMUL`. Logs `diffusion FP16 runtime FC: fcs=<n>` when engaged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM` | unset (`core`) | `core`, `stats`, `stats1`, `native`, `native32` | Matched 4-D GroupNorm cores (`[N, C, H, W] -> [N, G, C/G, H*W] -> core over {2, 3} -> [N, C, H, W]`) under FP16 islands | Candidate, see "4-D Spatial GroupNorm" below: lowers matched GroupNorm cores directly on the 4-D `[N, C, H, W]` tensor (`stats`: exact two-pass FP32 channel-then-group stats; `stats1`: single-pass FP32 `E[x^2] - E[x]^2`; `native`: TensorRT `INormalizationLayer` on `x` as-is; `native32`: FP32 `INormalizationLayer`). Unset/`core` keeps the reshaped norm core. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES` | unset (off) | `1` to enable | Attention score chains `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(beta=1) -> [RESHAPE] -> P2` where `P1` and `P2` take FP16 attention lowering (including W1c runtime-weight `FULLY_CONNECTED` for `P1`), FP32 activations | Candidate, see "Half-Precision Attention Scores" below: keeps scores, optional mask add, and softmax in `kHALF` end to end while keeping `P2`'s FP32 cast/post-shift unchanged. Logs `diffusion half scores: chains=<n>`. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS` | unset (off) | `int8` or `fp8` to enable | Eligible constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs (`rows * cols >= 2^16`, `rows <= cols`, private effective input with no other FC consumer), FP32 activations | Candidate: dynamically quantizes only narrow private-input products (e.g. attention-out, MLP-out) using W5's INT8 lowering (`int8`) or W4-dyn's FP8 lowering (`fp8`, host-requantizing `FLOAT16` weights per row to E4M3FN), bypassing preceding static FP8 Q/DQ pairs while keeping wide/shared products untouched. Logs `diffusion narrow products: mode=<m> fcs=<n> bypassed_pairs=<k>`. |
 
 ### FP16 Islands (default on, schema v11)
 
@@ -419,7 +420,8 @@ kHALF; `half_scores`: one stream and `HALF_SCORES=1`; `shift0`: `GEMM_SHIFT=0`; 
 `qdq_shared2`: `FP8_QDQ_SHARED=1` and `=2`; for `fp8_per_row` also `fp8_dyn0`
 (`FP8_DYNAMIC_INPUTS=0` rollback) and `fp8_dyn2` (`=2`; `base` uses default
 `=1`); and for all three weight kinds `int8` and `int8_shared`:
-`INT8_PRODUCTS=1` and `=2`). Passing
+`INT8_PRODUCTS=1` and `=2`; and for `fp16` and `fp8_per_row` also `narrow_int8`
+and `narrow_fp8`: one stream with `NARROW_PRODUCTS=int8` and `=fp8`). Passing
 `--bench_env="<name>:<VAR>=<v>,<VAR>=<v>;<name>:..."` defines runtime
 environment sets for built-in graphs and `--bench_model` alike (an empty list
 after `:` sets no overrides; an empty value `VAR=` unsets `VAR`). Model runs

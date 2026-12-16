@@ -3169,5 +3169,81 @@ TEST(DiffusionHalfScoresTest, ChainPredicateAndMaskConversion) {
   EXPECT_FALSE(ConvertMaskFloat32ToHalfBits(bad_inf, 1, dst));
 }
 
+TEST(DiffusionNarrowProductsTest, PlanNarrowPredicateAndFp8RowRequantize) {
+  const auto fp32 = DiffusionActivations::kFloat32;
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "1", "fp16", "INT8"}) {
+    EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion", fp32, off),
+              DiffusionNarrowProducts::kOff);
+  }
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion", fp32, "int8"),
+            DiffusionNarrowProducts::kInt8);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion", fp32, "fp8"),
+            DiffusionNarrowProducts::kFp8);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion",
+                                        DiffusionActivations::kFp16, "int8"),
+            DiffusionNarrowProducts::kOff);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion",
+                                        DiffusionActivations::kBf16, "fp8"),
+            DiffusionNarrowProducts::kOff);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("all", fp32, "int8"),
+            DiffusionNarrowProducts::kOff);
+
+  // Narrow predicate: rows <= cols and input_fc_consumers == 1.
+  EXPECT_TRUE(IsNarrowDiffusionProduct(3072, 3072, 1));
+  EXPECT_TRUE(IsNarrowDiffusionProduct(3072, 9216, 1));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(9216, 3072, 1));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(3072, 3072, 2));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(3072, 9216, 0));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(0, 3072, 1));
+
+  NarrowProductFacts facts;
+  facts.input_runtime_float32 = true;
+  facts.input_unquantized = true;
+  facts.output_float32 = true;
+  facts.output_unquantized = true;
+  facts.weight_kind = Int8ProductWeightKind::kFloat16Dequant;
+  facts.weight_rows = 256;
+  facts.weight_cols = 512;
+  facts.input_fc_consumers = 1;
+  EXPECT_TRUE(AcceptsNarrowProduct("diffusion", fp32, "int8", facts));
+  EXPECT_TRUE(AcceptsNarrowProduct("diffusion", fp32, "fp8", facts));
+  EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, nullptr, facts));
+
+  // Wide or shared-input or tiny (< 2^16) FCs reject.
+  {
+    auto f = facts;
+    f.weight_rows = 512;
+    f.weight_cols = 256;
+    EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, "int8", f));
+  }
+  {
+    auto f = facts;
+    f.input_fc_consumers = 2;
+    EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, "fp8", f));
+  }
+  {
+    auto f = facts;
+    f.weight_rows = 128;
+    f.weight_cols = 256;
+    EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, "int8", f));
+  }
+
+  // Host per-row FP8 weight conversion.
+  const float row[] = {0.0f, -2.0f, 4.0f, 1.0f};
+  uint8_t q[4] = {};
+  const float scale = RequantizeRowToFp8E4M3Fn(row, 4, q);
+  EXPECT_NEAR(scale, 4.0f / 448.0f, 1e-7f);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NEAR(Fp8E4M3FnBitsToFloat(q[i]) * scale, row[i], 0.08f * 4.0f);
+  }
+  const float zero_row[] = {0.0f, -0.0f, 0.0f};
+  uint8_t zq[3] = {1, 2, 3};
+  EXPECT_EQ(RequantizeRowToFp8E4M3Fn(zero_row, 3, zq), 1.0f);
+  EXPECT_EQ(zq[0], 0);
+  EXPECT_EQ(zq[1], 0);
+  EXPECT_EQ(zq[2], 0);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

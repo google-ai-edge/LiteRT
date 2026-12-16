@@ -95,6 +95,7 @@ using ::litert::nvidia::flux_test::kGroupNorm;
 using ::litert::nvidia::flux_test::kHalfScores;
 using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kInt8Products;
+using ::litert::nvidia::flux_test::kNarrowProducts;
 using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
@@ -1702,6 +1703,94 @@ TEST(FluxLoweringGpuTest, Int8ProductsMatchReference) {
                                   " row=" + std::to_string(r),
                               actual_row, ref_row, kFp16RelTol);
       }
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, NarrowProductsMatchReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 64;
+  constexpr int32_t kBaseRows = 8;
+  constexpr int32_t kRows = 256;
+  constexpr int32_t kCols = 512;
+  std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kCols);
+  for (size_t i = 0; i < base_input.size(); ++i) {
+    base_input[i] =
+        0.125f * static_cast<float>(static_cast<int>((i * 11 + 3) % 19) - 9);
+  }
+  std::vector<float> input(static_cast<size_t>(kTokens) * kCols);
+  for (int32_t m = 0; m < kTokens; ++m) {
+    const int32_t src = m % kBaseRows;
+    std::copy_n(base_input.data() + static_cast<size_t>(src) * kCols, kCols,
+                input.data() + static_cast<size_t>(m) * kCols);
+  }
+
+  // (1) Narrow FLOAT16-dequantize FC (256 x 512) under int8 and fp8.
+  {
+    Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kCols,
+                                               /*with_bias=*/true);
+    const std::vector<float> ref_int8 =
+        graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    const std::vector<float> ref_fp8 =
+        graph.Fp8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << mode << ": " << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("narrow_prod fp16 ") + mode;
+      RunFloatEngine(*built, {input}, ref_int8.size(), &actual, label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual,
+                            std::string(mode) == "int8" ? ref_int8 : ref_fp8,
+                            kFp16RelTol);
+    }
+  }
+
+  // (2) Narrow direct FP8 FC (256 x 512, per-channel) under int8 and fp8.
+  {
+    DirectFp8FullyConnectedGraph graph(kTokens, kRows, kCols,
+                                       /*per_channel=*/true,
+                                       /*with_bias=*/true);
+    const std::vector<float> ref_int8 =
+        graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    const std::vector<float> ref_fp8 =
+        graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << mode << ": " << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("narrow_prod direct_fp8 ") + mode;
+      RunFloatEngine(*built, {input}, ref_int8.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual,
+                            std::string(mode) == "int8" ? ref_int8 : ref_fp8,
+                            kFp16RelTol);
+    }
+  }
+
+  // (3) Private static FP8 Q/DQ narrow FC (256 x 512): static pair bypassed.
+  {
+    Fp8QdqFullyConnectedGraph graph(kTokens, kRows, kCols,
+                                    /*per_channel=*/false, /*act_scale=*/0.25f,
+                                    /*with_bias=*/true);
+    const std::vector<float> ref_int8 = graph.Int8RequantizedReference(input);
+    const std::vector<float> ref_fp8 = graph.DynamicFp8BypassReference(input);
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << mode << ": " << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("narrow_prod static_qdq ") + mode;
+      RunFloatEngine(*built, {input}, ref_int8.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual,
+                            std::string(mode) == "int8" ? ref_int8 : ref_fp8,
+                            kFp16RelTol);
     }
   }
 }

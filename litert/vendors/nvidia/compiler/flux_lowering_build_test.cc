@@ -87,6 +87,7 @@ using ::litert::nvidia::flux_test::kGroupNorm;
 using ::litert::nvidia::flux_test::kHalfScores;
 using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kInt8Products;
+using ::litert::nvidia::flux_test::kNarrowProducts;
 using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
@@ -3136,6 +3137,153 @@ TEST(FluxLoweringBuildTest, HalfScoresBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, base)
           << (expose_sm ? "expose_softmax" : "extra_scores_consumer");
+    }
+  }
+}
+
+// NP: LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8|fp8 dynamically
+// quantizes narrow private-input FCs (rows <= cols, single FC consumer) while
+// leaving wide (rows > cols) and shared-input FCs unchanged.
+TEST(FluxLoweringBuildTest, NarrowProductsBuild) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  // (1) Narrow FLOAT16-dequantize FC (rows <= cols, 1536 x 3072): both int8
+  // and fp8 shrink weights from 2 bytes to 1 byte per element and differ from
+  // unset.
+  {
+    Float16DequantizeFullyConnectedGraph narrow(/*tokens=*/64, /*rows=*/1536,
+                                                /*columns=*/3072,
+                                                /*with_bias=*/true);
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv np_env(kNarrowProducts, nullptr);
+      auto built = narrow.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"narrow_prod fp16 1536x3072 np=<unset>\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          unset_plan.size(),
+          static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+      std::fflush(stdout);
+    }
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = narrow.Build();
+      ASSERT_TRUE(built.HasValue()) << mode << ": " << built.Error().Message();
+      EXPECT_NE(built->engine, unset_plan) << mode;
+      const double ratio = static_cast<double>(built->engine.size()) /
+                           static_cast<double>(1536 * 3072);
+      EXPECT_LE(ratio, 1.10) << mode << " bytes=" << built->engine.size();
+      EXPECT_LT(built->engine.size() * 10, unset_plan.size() * 6)
+          << mode << " bytes=" << built->engine.size()
+          << " unset=" << unset_plan.size();
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"narrow_prod fp16 1536x3072 np=%s\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          mode, built->engine.size(),
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+    }
+  }
+
+  // (2) Wide FLOAT16-dequantize FC (rows > cols, 512 x 256): unchanged under
+  // both int8 and fp8.
+  {
+    Float16DequantizeFullyConnectedGraph wide(/*tokens=*/32, /*rows=*/512,
+                                              /*columns=*/256,
+                                              /*with_bias=*/false);
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv np_env(kNarrowProducts, nullptr);
+      auto built = wide.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = wide.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base) << "wide mode=" << mode;
+    }
+  }
+
+  // (3) Shared-input FCs (3 FCs sharing one input, even with rows <= cols):
+  // unchanged under both int8 and fp8.
+  {
+    SharedDirectFp8ProductsGraph shared(/*tokens=*/32, /*rows=*/256,
+                                        /*columns=*/512, /*products=*/3,
+                                        /*per_channel=*/true);
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv np_env(kNarrowProducts, nullptr);
+      auto built = shared.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = shared.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base) << "shared mode=" << mode;
+    }
+  }
+
+  // (4) Direct FP8 narrow private FC (256 x 512): int8 differs; fp8 builds.
+  {
+    DirectFp8FullyConnectedGraph narrow_fp8(/*tokens=*/32, /*rows=*/256,
+                                            /*columns=*/512,
+                                            /*per_channel=*/true,
+                                            /*with_bias=*/true);
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv np_env(kNarrowProducts, nullptr);
+      auto built = narrow_fp8.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = narrow_fp8.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      if (std::string(mode) == "int8") {
+        EXPECT_NE(built->engine, base);
+      }
+    }
+  }
+
+  // (5) SingleStreamBlockGraph (fp16 and fp8_per_row): builds under both int8
+  // and fp8 and differs from unset.
+  for (const BlockWeightKind kind :
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow}) {
+    SingleStreamBlockWeights weights(kind, /*heads=*/4, /*head_depth=*/64,
+                                     /*blocks=*/1);
+    SingleStreamBlockShape shape;
+    shape.text_tokens = 16;
+    shape.image_tokens = 32;
+    shape.heads = 4;
+    shape.head_depth = 64;
+    shape.blocks = 1;
+    SingleStreamBlockGraph block(shape, weights);
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv np_env(kNarrowProducts, nullptr);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << BlockWeightKindName(kind) << " " << mode
+                                    << ": " << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      if (kind == BlockWeightKind::kFloat16 || std::string(mode) == "int8") {
+        EXPECT_NE(built->engine, base)
+            << BlockWeightKindName(kind) << " " << mode;
+      }
     }
   }
 }

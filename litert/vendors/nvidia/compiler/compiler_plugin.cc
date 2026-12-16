@@ -897,6 +897,10 @@ std::string BuildCompilerSdkVersion() {
       // kHALF between score and value products under diffusion + FP32
       // activations + FP16_ATTENTION (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES",
+      // int8 or fp8 (default off): dynamically quantize narrow private-input
+      // constant-weight FULLY_CONNECTED ops (rows <= cols) under diffusion +
+      // FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -104,6 +104,8 @@ inline constexpr char kGroupNorm[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM";
 inline constexpr char kHalfScores[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES";
+inline constexpr char kNarrowProducts[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS";
 inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 inline constexpr char kFp16Islands[] =
@@ -860,6 +862,11 @@ inline constexpr Float16FcCase kFloat16FcCases[] = {
     {"fp16_fc_2560x9728", 256, 2560, 9728},
 };
 
+inline std::vector<float> DynamicFp8FullyConnectedReference(
+    const std::vector<float>& input, int32_t tokens, int32_t rows,
+    int32_t columns, const std::vector<uint8_t>& weights_fp8,
+    const std::vector<float>& scales, const std::vector<float>* bias = nullptr);
+
 // A graph of DEQUANTIZE(FLOAT16 const [rows, cols] -> FLOAT32) feeding
 // FULLY_CONNECTED(input [1, tokens, cols], weights [, bias]) -> [1, tokens,
 // rows].
@@ -1001,6 +1008,31 @@ class Float16DequantizeFullyConnectedGraph {
     const std::vector<float> base_out = Int8DynamicProductReference(
         base.data(), base_rows, rows_, columns_, w_q.data(), w_s.data(),
         with_bias_ ? bias_.data() : nullptr);
+    std::vector<float> full(static_cast<size_t>(tokens_) * rows_);
+    for (int32_t m = 0; m < tokens_; ++m) {
+      const int32_t src = m % base_rows;
+      std::copy_n(base_out.data() + static_cast<size_t>(src) * rows_, rows_,
+                  full.data() + static_cast<size_t>(m) * rows_);
+    }
+    return full;
+  }
+
+  std::vector<float> Fp8RequantizedReferenceRepeatedBaseRows(
+      const std::vector<float>& base, int32_t base_rows) const {
+    std::vector<uint8_t> w_q(static_cast<size_t>(rows_) * columns_);
+    std::vector<float> w_s(rows_);
+    std::vector<float> row_real(columns_);
+    for (int32_t r = 0; r < rows_; ++r) {
+      const size_t offset = static_cast<size_t>(r) * columns_;
+      for (int32_t k = 0; k < columns_; ++k) {
+        row_real[k] = HalfBitsToFloat(weights_fp16_[offset + k]);
+      }
+      w_s[r] = RequantizeRowToFp8E4M3Fn(row_real.data(), columns_,
+                                        w_q.data() + offset);
+    }
+    const std::vector<float> base_out =
+        DynamicFp8FullyConnectedReference(base, base_rows, rows_, columns_, w_q,
+                                          w_s, with_bias_ ? &bias_ : nullptr);
     std::vector<float> full(static_cast<size_t>(tokens_) * rows_);
     for (int32_t m = 0; m < tokens_; ++m) {
       const int32_t src = m % base_rows;
@@ -1178,8 +1210,7 @@ inline constexpr DirectFp8FcCase kDirectFp8FcCases[] = {
 inline std::vector<float> DynamicFp8FullyConnectedReference(
     const std::vector<float>& input, int32_t tokens, int32_t rows,
     int32_t columns, const std::vector<uint8_t>& weights_fp8,
-    const std::vector<float>& scales,
-    const std::vector<float>* bias = nullptr) {
+    const std::vector<float>& scales, const std::vector<float>* bias) {
   std::vector<float> q_act(input.size());
   std::vector<float> row_scales(tokens);
   for (int32_t m = 0; m < tokens; ++m) {
@@ -1827,6 +1858,32 @@ class Fp8QdqFullyConnectedGraph {
     return DirectFp8FullyConnectedReference(qdq, tokens_, rows_, columns_,
                                             weights_fp8_, scales_,
                                             with_bias_ ? &bias_ : nullptr);
+  }
+
+  std::vector<float> Int8RequantizedReference(
+      const std::vector<float>& input) const {
+    std::vector<int8_t> w_q(static_cast<size_t>(rows_) * columns_);
+    std::vector<float> w_s(rows_);
+    std::vector<float> row_real(columns_);
+    for (int32_t r = 0; r < rows_; ++r) {
+      const float s = scales_.size() == 1 ? scales_[0] : scales_[r];
+      const size_t offset = static_cast<size_t>(r) * columns_;
+      for (int32_t k = 0; k < columns_; ++k) {
+        row_real[k] = Fp8E4M3FnBitsToFloat(weights_fp8_[offset + k]) * s;
+      }
+      w_s[r] = RequantizeRowToSymmetricInt8(row_real.data(), columns_,
+                                            w_q.data() + offset);
+    }
+    return Int8DynamicProductReference(input.data(), tokens_, rows_, columns_,
+                                       w_q.data(), w_s.data(),
+                                       with_bias_ ? bias_.data() : nullptr);
+  }
+
+  std::vector<float> DynamicFp8BypassReference(
+      const std::vector<float>& input) const {
+    return DynamicFp8FullyConnectedReference(input, tokens_, rows_, columns_,
+                                             weights_fp8_, scales_,
+                                             with_bias_ ? &bias_ : nullptr);
   }
 
   // Computes reference when `tokens_` rows repeat `base` (`base_rows` rows)

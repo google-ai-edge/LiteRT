@@ -101,6 +101,7 @@ using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kHalfScores;
 using ::litert::nvidia::flux_test::kInt8Products;
+using ::litert::nvidia::flux_test::kNarrowProducts;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
 using ::litert::nvidia::flux_test::SingleStreamBlockGraph;
@@ -140,8 +141,8 @@ constexpr BlockWeightKind kBenchWeightKinds[] = {
 struct BenchEnvironment {
   std::string name;
   std::vector<std::pair<std::string, std::string>> vars;
-  // When set, the environment runs only for this built-in weight kind.
-  std::optional<BlockWeightKind> only_for_kind;
+  // When non-empty, the environment runs only for these built-in weight kinds.
+  std::vector<BlockWeightKind> allowed_kinds;
   // Whether the outputs have to be finite.
   bool finite_outputs = true;
 };
@@ -149,52 +150,56 @@ struct BenchEnvironment {
 std::vector<BenchEnvironment> BuiltinBenchEnvironments() {
   return {
       // The plan as it is built today.
-      {"base", {}, std::nullopt, true},
+      {"base", {}, {}, true},
       // No auxiliary streams: their effect on the time, and on what the
       // profiler attributes to each layer.
-      {"aux0", {{kMaxAuxStreams, "0"}}, std::nullopt, true},
+      {"aux0", {{kMaxAuxStreams, "0"}}, {}, true},
       // Every activation in 16 bits: the ceiling of what typed values between
       // the products can win. The values of a real model overflow it.
-      {"half", {{kActivations, "1"}}, std::nullopt, false},
+      {"half", {{kActivations, "1"}}, {}, false},
       // One stream and kHALF: attributes the kHALF ceiling kernel by kernel.
-      {"aux0_half",
-       {{kMaxAuxStreams, "0"}, {kActivations, "1"}},
-       std::nullopt,
-       false},
+      {"aux0_half", {{kMaxAuxStreams, "0"}, {kActivations, "1"}}, {}, false},
       // Candidate HS: attention scores, mask and softmax in kHALF with one
       // stream (directly comparable against aux0).
-      {"half_scores",
-       {{kMaxAuxStreams, "0"}, {kHalfScores, "1"}},
-       std::nullopt,
-       true},
+      {"half_scores", {{kMaxAuxStreams, "0"}, {kHalfScores, "1"}}, {}, true},
       // The cost of the power-of-two scales around the 16-bit products.
-      {"shift0", {{kGemmShift, "0"}}, std::nullopt, true},
+      {"shift0", {{kGemmShift, "0"}}, {}, true},
       // Candidates: the products that share one Q/DQ pair fused, with one
       // quantize for the pair and with one per product.
       {"qdq_shared1",
        {{kFp8QdqShared, "1"}},
-       BlockWeightKind::kFp8StaticQdq,
+       {BlockWeightKind::kFp8StaticQdq},
        true},
       {"qdq_shared2",
        {{kFp8QdqShared, "2"}},
-       BlockWeightKind::kFp8StaticQdq,
+       {BlockWeightKind::kFp8StaticQdq},
        true},
       // Dynamic E4M3FN activation quantization on direct per-row FP8 products
       // is default 1 (base); fp8_dyn0 rolls back and fp8_dyn2 uses one
       // quantize per product.
       {"fp8_dyn0",
        {{kFp8DynamicInputs, "0"}},
-       BlockWeightKind::kFp8PerRow,
+       {BlockWeightKind::kFp8PerRow},
        true},
       {"fp8_dyn2",
        {{kFp8DynamicInputs, "2"}},
-       BlockWeightKind::kFp8PerRow,
+       {BlockWeightKind::kFp8PerRow},
        true},
       // Candidate W5-int8: per-token dynamic INT8 x per-row INT8 products, on
       // every eligible FC (1) or shared-input FCs only (2), for all weight
       // kinds.
-      {"int8", {{kInt8Products, "1"}}, std::nullopt, true},
-      {"int8_shared", {{kInt8Products, "2"}}, std::nullopt, true},
+      {"int8", {{kInt8Products, "1"}}, {}, true},
+      {"int8_shared", {{kInt8Products, "2"}}, {}, true},
+      // Candidate NP: narrow private-input products dynamically quantized in
+      // INT8 or FP8, with one stream (comparable directly against aux0).
+      {"narrow_int8",
+       {{kMaxAuxStreams, "0"}, {kNarrowProducts, "int8"}},
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow},
+       true},
+      {"narrow_fp8",
+       {{kMaxAuxStreams, "0"}, {kNarrowProducts, "fp8"}},
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow},
+       true},
   };
 }
 
@@ -635,7 +640,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
   if (!model_flag.empty()) {
     const std::vector<BenchEnvironment> envs =
         custom_envs.empty()
-            ? std::vector<BenchEnvironment>{{"base", {}, std::nullopt, true}}
+            ? std::vector<BenchEnvironment>{{"base", {}, {}, true}}
             : custom_envs;
     size_t cases = 0;
     for (const std::string& model_path : SplitChar(model_flag, ',')) {
@@ -705,6 +710,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
   std::optional<ScopedTestEnv> no_fp8_dyn;
   std::optional<ScopedTestEnv> no_int8_products;
   std::optional<ScopedTestEnv> no_half_scores;
+  std::optional<ScopedTestEnv> no_narrow_products;
   if (custom_envs.empty()) {
     no_aux_streams.emplace(kMaxAuxStreams, nullptr);
     no_activations.emplace(kActivations, nullptr);
@@ -713,6 +719,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
     no_fp8_dyn.emplace(kFp8DynamicInputs, nullptr);
     no_int8_products.emplace(kInt8Products, nullptr);
     no_half_scores.emplace(kHalfScores, nullptr);
+    no_narrow_products.emplace(kNarrowProducts, nullptr);
   }
   const std::vector<BenchEnvironment> envs =
       custom_envs.empty() ? BuiltinBenchEnvironments() : custom_envs;
@@ -726,8 +733,10 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
         std::unique_ptr<SingleStreamBlockGraph> graph;
         std::vector<std::vector<float>> inputs;
         for (const BenchEnvironment& environment : envs) {
-          if (environment.only_for_kind.has_value() &&
-              kind != *environment.only_for_kind) {
+          if (!environment.allowed_kinds.empty() &&
+              std::find(environment.allowed_kinds.begin(),
+                        environment.allowed_kinds.end(),
+                        kind) == environment.allowed_kinds.end()) {
             continue;
           }
           const std::string name = CaseName(size, blocks, kind, environment);

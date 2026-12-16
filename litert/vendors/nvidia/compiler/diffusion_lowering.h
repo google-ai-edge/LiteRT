@@ -1330,6 +1330,98 @@ inline float ComputeInt8DynamicRowScale(const float* row, size_t columns) {
   return raw_scale > kInt8DynamicMinScale ? raw_scale : kInt8DynamicMinScale;
 }
 
+// Candidate switch (off unless "int8" or "fp8"): dynamically quantizes narrow
+// constant-weight FULLY_CONNECTED ops (eligible in W5's sense, rows <= cols,
+// and the effective input tensor has no other FULLY_CONNECTED consumer) under
+// diffusion + FP32 activations:
+//   "int8": W5 per-token dynamic INT8 x per-row INT8 lowering.
+//   "fp8":  W4-dyn per-token dynamic FP8 lowering (with FLOAT16 weights
+//           host-requantized per row to E4M3FN; direct FP8 weights kept).
+// Preceding static FP8 Q/DQ pairs are bypassed by W5's rule.
+inline constexpr char kDiffusionNarrowProductsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS";
+
+enum class DiffusionNarrowProducts {
+  kOff,
+  kInt8,
+  kFp8,
+};
+
+inline DiffusionNarrowProducts PlanDiffusionNarrowProducts(
+    const char* policy, DiffusionActivations activations,
+    const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      activations != DiffusionActivations::kFloat32 || env_value == nullptr) {
+    return DiffusionNarrowProducts::kOff;
+  }
+  if (std::strcmp(env_value, "int8") == 0) {
+    return DiffusionNarrowProducts::kInt8;
+  }
+  if (std::strcmp(env_value, "fp8") == 0) {
+    return DiffusionNarrowProducts::kFp8;
+  }
+  return DiffusionNarrowProducts::kOff;
+}
+
+// Whether a product with [rows, cols] weights and `input_fc_consumers` total
+// FULLY_CONNECTED consumers of its effective input tensor is "narrow".
+inline bool IsNarrowDiffusionProduct(int64_t rows, int64_t cols,
+                                     size_t input_fc_consumers) {
+  return rows > 0 && cols > 0 && rows <= cols && input_fc_consumers == 1;
+}
+
+struct NarrowProductFacts {
+  bool input_runtime_float32 = false;
+  bool input_unquantized = false;
+  bool output_float32 = false;
+  bool output_unquantized = false;
+  Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
+  int64_t weight_rows = 0;
+  int64_t weight_cols = 0;
+  size_t input_fc_consumers = 0;
+};
+
+inline bool AcceptsNarrowProduct(const char* policy,
+                                 DiffusionActivations activations,
+                                 const char* env_value,
+                                 const NarrowProductFacts& facts) {
+  return PlanDiffusionNarrowProducts(policy, activations, env_value) !=
+             DiffusionNarrowProducts::kOff &&
+         facts.input_runtime_float32 && facts.input_unquantized &&
+         facts.output_float32 && facts.output_unquantized &&
+         facts.weight_kind != Int8ProductWeightKind::kNone &&
+         IsInt8ProductWeightShapeEligible(facts.weight_rows,
+                                          facts.weight_cols) &&
+         IsNarrowDiffusionProduct(facts.weight_rows, facts.weight_cols,
+                                  facts.input_fc_consumers);
+}
+
+// Requantizes one row of real weights to symmetric E4M3FN FP8:
+//   s = max_k |row[k]| / 448  (1.0f for an all-zero or underflowing row),
+//   q[k] = FloatToFp8E4M3FnBits(row[k] / s).
+// Returns s.
+inline float RequantizeRowToFp8E4M3Fn(const float* row, size_t columns,
+                                      uint8_t* out_q) {
+  float max_abs = 0.0f;
+  for (size_t k = 0; k < columns; ++k) {
+    const float mag = std::fabs(row[k]);
+    if (mag > max_abs) {
+      max_abs = mag;
+    }
+  }
+  const float scale = max_abs / kFp8E4M3FnMax;
+  if (scale == 0.0f) {
+    for (size_t k = 0; k < columns; ++k) {
+      out_q[k] = 0;
+    }
+    return 1.0f;
+  }
+  for (size_t k = 0; k < columns; ++k) {
+    out_q[k] = FloatToFp8E4M3FnBits(row[k] / scale);
+  }
+  return scale;
+}
+
 // Scalar reference for per-token dynamic INT8 x per-row INT8 product:
 //   a_m = ComputeInt8DynamicRowScale(x[m, :]),
 //   xq[m, k] = clamp(round_half_even(x[m, k] / a_m), -127, 127),
