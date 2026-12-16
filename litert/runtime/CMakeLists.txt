@@ -149,6 +149,7 @@ target_link_libraries(litert_runtime
         absl::strings
         absl::span
         absl::flat_hash_map
+        absl::hash
         absl::synchronization
         flatbuffers::flatbuffers
         tensorflow-lite

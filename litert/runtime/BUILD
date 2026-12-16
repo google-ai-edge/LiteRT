@@ -567,6 +567,19 @@ cc_library(
 cc_library(
     name = "tensor_identifier",
     hdrs = ["tensor_identifier.h"],
+    deps = ["@com_google_absl//absl/hash"],
+)
+
+cc_test(
+    name = "tensor_identifier_test",
+    srcs = ["tensor_identifier_test.cc"],
+    deps = [
+        ":tensor_identifier",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/hash",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_test(
