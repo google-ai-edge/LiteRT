@@ -939,7 +939,8 @@ TEST(FluxLoweringBuildTest, FoldInt8WeightsBuildsAtFp32Size) {
     EXPECT_GT(built->engine.size(), fp32_bytes * 95 / 100);
   }
 
-  // 16-bit activation mode ignores FOLD_INT8_WEIGHTS (unset and =0 identical).
+  // BF16 activation mode engages FOLD_INT8_WEIGHTS (default != 0); FP16
+  // activation mode ignores it (unset and =0 identical).
   {
     ScopedTestEnv bf16_act(kActivations, "bf16");
     std::vector<uint8_t> bf16_off;
@@ -952,7 +953,21 @@ TEST(FluxLoweringBuildTest, FoldInt8WeightsBuildsAtFp32Size) {
     ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-    EXPECT_EQ(built->engine, bf16_off);
+    EXPECT_NE(built->engine, bf16_off);
+  }
+  {
+    ScopedTestEnv fp16_act(kActivations, "1");
+    std::vector<uint8_t> fp16_off;
+    {
+      ScopedTestEnv fold_env(kFoldInt8Weights, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      fp16_off = std::move(built->engine);
+    }
+    ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, fp16_off);
     EXPECT_LT(built->engine.size(), fp32_bytes / 2);
   }
 }
@@ -1031,7 +1046,8 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
     std::fflush(stdout);
   }
 
-  // Biased, bf16 gemm type, shift=0, and 16-bit activations ignore FP8_QDQ=1.
+  // Biased, bf16 gemm type, shift=0, BF16 activations engage FP8_QDQ=1, and
+  // FP16 activations ignore FP8_QDQ=1.
   {
     Fp8QdqFullyConnectedGraph biased(/*tokens=*/64, /*rows=*/256,
                                      /*columns=*/128, /*per_channel=*/true,
@@ -1045,18 +1061,44 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       }
     }
-    ScopedTestEnv bf16_act(kActivations, "bf16");
-    std::vector<uint8_t> bf16_off;
     {
-      ScopedTestEnv qdq_env(kFp8Qdq, "0");
+      ScopedTestEnv bf16_act(kActivations, "bf16");
+      ScopedTestEnv qdq_env(kFp8Qdq, "1");
       auto built = biased.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      bf16_off = std::move(built->engine);
+      EXPECT_FALSE(built->engine.empty());
     }
-    ScopedTestEnv qdq_env(kFp8Qdq, "1");
-    auto built = biased.Build();
-    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-    EXPECT_EQ(built->engine, bf16_off);
+    Fp8QdqFullyConnectedGraph per_tensor_small(
+        /*tokens=*/64, /*rows=*/256, /*columns=*/128, /*per_channel=*/false,
+        /*act_scale=*/0.25f, /*with_bias=*/true);
+    {
+      ScopedTestEnv bf16_act(kActivations, "bf16");
+      std::vector<uint8_t> bf16_off;
+      {
+        ScopedTestEnv qdq_env(kFp8Qdq, "0");
+        auto built = per_tensor_small.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        bf16_off = std::move(built->engine);
+      }
+      ScopedTestEnv qdq_env(kFp8Qdq, "1");
+      auto built = per_tensor_small.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, bf16_off);
+    }
+    {
+      ScopedTestEnv fp16_act(kActivations, "1");
+      std::vector<uint8_t> fp16_off;
+      {
+        ScopedTestEnv qdq_env(kFp8Qdq, "0");
+        auto built = per_tensor_small.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        fp16_off = std::move(built->engine);
+      }
+      ScopedTestEnv qdq_env(kFp8Qdq, "1");
+      auto built = per_tensor_small.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, fp16_off);
+    }
   }
 
   // Multi-consumer intermediate tensors stay unfused (byte-identical to =0).
@@ -1140,7 +1182,9 @@ TEST(FluxLoweringBuildTest, Fp16ConvBuildsAtHalfWeightSize) {
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
   }
 
-  // 16-bit activation mode ignores FP16_CONV=1.
+  // BF16 activation mode engages FP16_CONV=1 (explicit FP16 filter/bias vs
+  // BF16-narrowed FP32 filter, still ~half the FP32 plan size); FP16
+  // activation mode ignores it.
   {
     ScopedTestEnv bf16_act(kActivations, "bf16");
     std::vector<uint8_t> bf16_off;
@@ -1153,7 +1197,24 @@ TEST(FluxLoweringBuildTest, Fp16ConvBuildsAtHalfWeightSize) {
     ScopedTestEnv conv_env(kFp16Conv, "1");
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-    EXPECT_EQ(built->engine, bf16_off);
+    EXPECT_NE(built->engine, bf16_off);
+    EXPECT_LT(static_cast<int64_t>(built->engine.size()) +
+                  fp32_filter_bytes / 4,
+              static_cast<int64_t>(unset_plan.size()));
+  }
+  {
+    ScopedTestEnv fp16_act(kActivations, "1");
+    std::vector<uint8_t> fp16_off;
+    {
+      ScopedTestEnv conv_env(kFp16Conv, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      fp16_off = std::move(built->engine);
+    }
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, fp16_off);
   }
 }
 

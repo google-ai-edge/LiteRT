@@ -827,7 +827,15 @@ inline HybridInputRowParams QuantizeHybridInputRow(const float* row,
   return params;
 }
 
-// Optimization switch (default ON under diffusion + FP32 activations; =0
+// Whether `activations` preserves full FP32 exponent range (FP32 default or
+// opt-in BF16) and is eligible for diffusion lowering hooks.
+inline bool SupportsDiffusionFullRangeActivations(
+    DiffusionActivations activations) {
+  return activations == DiffusionActivations::kFloat32 ||
+         activations == DiffusionActivations::kBf16;
+}
+
+// Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
 // rolls back): dequantizes constant per-channel INT8 FULLY_CONNECTED weights
 // [rows, cols] on the host into a FLOAT32 constant (w[o, k] = scale[o] *
 // q[o, k], exact) instead of Constant(INT8) -> Dequantize at runtime.
@@ -835,9 +843,10 @@ inline constexpr char kDiffusionFoldInt8WeightsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
 
 inline bool UseDiffusionFoldInt8Weights(const char* policy,
-                                        bool fp16_activations,
+                                        DiffusionActivations activations,
                                         const char* env_value) {
-  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      !SupportsDiffusionFullRangeActivations(activations)) {
     return false;
   }
   return env_value == nullptr || env_value[0] == '\0' ||
@@ -860,7 +869,7 @@ inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
   }
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32
+// Candidate switch (default OFF): under the diffusion policy with FP32 or BF16
 // activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1 fuses a
 // single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->
 // DEQUANTIZE(-> FLOAT32) activation chain feeding a direct FLOAT8_E4M3FN
@@ -869,9 +878,11 @@ inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
 inline constexpr char kDiffusionFp8QdqEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
 
-inline bool UseDiffusionFp8Qdq(const char* policy, bool fp16_activations,
+inline bool UseDiffusionFp8Qdq(const char* policy,
+                               DiffusionActivations activations,
                                const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+  return IsDiffusionPartitionPolicy(policy) &&
+         SupportsDiffusionFullRangeActivations(activations) &&
          env_value != nullptr && std::strcmp(env_value, "1") == 0;
 }
 
@@ -891,10 +902,11 @@ struct Fp8QdqActivationFacts {
   bool dequant_is_subgraph_output = false;
 };
 
-inline bool AcceptsFp8QdqActivation(const char* policy, bool fp16_activations,
+inline bool AcceptsFp8QdqActivation(const char* policy,
+                                    DiffusionActivations activations,
                                     const char* env_value,
                                     const Fp8QdqActivationFacts& facts) {
-  return UseDiffusionFp8Qdq(policy, fp16_activations, env_value) &&
+  return UseDiffusionFp8Qdq(policy, activations, env_value) &&
          facts.input_runtime_float32 && facts.input_unquantized &&
          facts.quant_is_fp8 && !facts.quant_is_constant &&
          facts.quant_per_tensor && facts.scale > 0.0f &&
@@ -904,17 +916,19 @@ inline bool AcceptsFp8QdqActivation(const char* policy, bool fp16_activations,
          !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32
+// Candidate switch (default OFF): under the diffusion policy with FP32 or BF16
 // activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1 converts
 // constant FLOAT32 CONV_2D filter (and bias) weights to FLOAT16 on the host,
 // casts the NHWC-transposed input to FLOAT16 for the convolution, and casts
-// the output back to FLOAT32.
+// the output back to the activation type.
 inline constexpr char kDiffusionFp16ConvEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 
-inline bool UseDiffusionFp16Conv(const char* policy, bool fp16_activations,
+inline bool UseDiffusionFp16Conv(const char* policy,
+                                 DiffusionActivations activations,
                                  const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+  return IsDiffusionPartitionPolicy(policy) &&
+         SupportsDiffusionFullRangeActivations(activations) &&
          env_value != nullptr && std::strcmp(env_value, "1") == 0;
 }
 

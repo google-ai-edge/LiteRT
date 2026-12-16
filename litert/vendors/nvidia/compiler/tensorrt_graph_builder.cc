@@ -9783,7 +9783,8 @@ class TensorRtGraphBuilder {
 
   Expected<void> LowerQuantize(const Op& op) {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
-    if (Fp16ActivationsEnabled()) {
+    if (Fp16ActivationsEnabled() &&
+        op.Outputs()[0].ElementType() != litert::ElementType::Float8E4M3FN) {
       // Values already flow as FP16 reals; a (re)quantize only clamps to the
       // output tensor's representable range.
       nvinfer1::ITensor* out = input;
@@ -9805,6 +9806,10 @@ class TensorRtGraphBuilder {
                             op.Outputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto trt_type,
                             ConvertDataType(output_type.ElementType()));
+    if (trt_type == nvinfer1::DataType::kFP8) {
+      LITERT_ASSIGN_OR_RETURN(input,
+                              AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+    }
     LITERT_ASSIGN_OR_RETURN(
         auto* out, AddQuantizeTensor(input, op.Outputs()[0], trt_type));
     return SetOutputTensor(op.Outputs()[0], out);
@@ -9826,7 +9831,8 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     if (Fp16ActivationsEnabled() &&
         input->getType() != nvinfer1::DataType::kINT8 &&
-        input->getType() != nvinfer1::DataType::kINT4) {
+        input->getType() != nvinfer1::DataType::kINT4 &&
+        input->getType() != nvinfer1::DataType::kFP8) {
       // The value is already the dequantized FP16 real.
       return SetOutputTensor(op.Outputs()[0], input);
     }
@@ -14770,6 +14776,15 @@ class TensorRtGraphBuilder {
 
   // The element type of the products of the diffusion policy
   // (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE, diffusion_lowering.h).
+  static DiffusionActivations CurrentDiffusionActivations() {
+    if (!Fp16ActivationsEnabled()) {
+      return DiffusionActivations::kFloat32;
+    }
+    return ModeFloatType() == nvinfer1::DataType::kBF16
+               ? DiffusionActivations::kBf16
+               : DiffusionActivations::kFp16;
+  }
+
   static nvinfer1::DataType DiffusionGemmDataType() {
     const char* value = std::getenv(kDiffusionGemmTypeEnv);
     const DiffusionGemmTypeChoice choice = ParseDiffusionGemmType(value);
@@ -14783,13 +14798,7 @@ class TensorRtGraphBuilder {
       }();
       (void)warned;
     }
-    DiffusionActivations activations = DiffusionActivations::kFloat32;
-    if (Fp16ActivationsEnabled()) {
-      activations = ModeFloatType() == nvinfer1::DataType::kBF16
-                        ? DiffusionActivations::kBf16
-                        : DiffusionActivations::kFp16;
-    }
-    switch (ResolveDiffusionGemmType(choice, activations)) {
+    switch (ResolveDiffusionGemmType(choice, CurrentDiffusionActivations())) {
       case DiffusionGemmType::kBf16:
         return nvinfer1::DataType::kBF16;
       case DiffusionGemmType::kFp32:
@@ -14819,13 +14828,8 @@ class TensorRtGraphBuilder {
     } else if (product_type == nvinfer1::DataType::kFLOAT) {
       gemm_type = DiffusionGemmType::kFp32;
     }
-    DiffusionActivations activations = DiffusionActivations::kFloat32;
-    if (Fp16ActivationsEnabled()) {
-      activations = ModeFloatType() == nvinfer1::DataType::kBF16
-                        ? DiffusionActivations::kBf16
-                        : DiffusionActivations::kFp16;
-    }
-    return ResolveDiffusionGemmShift(choice, gemm_type, activations);
+    return ResolveDiffusionGemmShift(choice, gemm_type,
+                                     CurrentDiffusionActivations());
   }
 
   Expected<nvinfer1::ITensor*> AddFp32ScalarMultiply(nvinfer1::ITensor* tensor,
@@ -15187,12 +15191,13 @@ class TensorRtGraphBuilder {
 
   // Candidate N14: finds single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN
   // per-tensor symmetric) -> DEQUANTIZE(-> FLOAT32) chains feeding direct
-  // FLOAT8_E4M3FN constant FULLY_CONNECTED ops under diffusion + FP32
+  // FLOAT8_E4M3FN constant FULLY_CONNECTED ops under diffusion + FP32/BF16
   // activations when LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1.
   Expected<void> FindDiffusionFp8QdqChains(const Subgraph& subgraph) {
     const char* policy = std::getenv(kPartitionPolicyEnv);
     const char* env_value = std::getenv(kDiffusionFp8QdqEnv);
-    if (!UseDiffusionFp8Qdq(policy, Fp16ActivationsEnabled(), env_value)) {
+    const DiffusionActivations activations = CurrentDiffusionActivations();
+    if (!UseDiffusionFp8Qdq(policy, activations, env_value)) {
       return {};
     }
     std::unordered_set<LiteRtTensor> subgraph_outputs;
@@ -15262,8 +15267,7 @@ class TensorRtGraphBuilder {
           subgraph_outputs.count(q_tensor.Get()) != 0;
       facts.dequant_is_subgraph_output =
           subgraph_outputs.count(dq_out.Get()) != 0;
-      if (!AcceptsFp8QdqActivation(policy, Fp16ActivationsEnabled(), env_value,
-                                   facts)) {
+      if (!AcceptsFp8QdqActivation(policy, activations, env_value, facts)) {
         continue;
       }
       unlowered_ops_.insert(q_op->Get());
@@ -15598,9 +15602,10 @@ class TensorRtGraphBuilder {
         !static_m_is_one && rows > 1 && BatchedGemvTakes(rows);
     // INT4 projections read their RMS norm's input and apply the norm in
     // the kernel (FindNormFusion).
+    const bool allow_llm_gemv_plugins = !DiffusionPolicyRequested();
     std::optional<NormFusion> norm;
     if (op.Inputs()[1].ElementType() == litert::ElementType::Int4 &&
-        Fp16ActivationsEnabled() &&
+        Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
         predequant_mode == PredequantMode::kCudaGemv) {
       const auto in_dims = input->getDimensions();
       LITERT_ASSIGN_OR_RETURN(
@@ -15610,7 +15615,7 @@ class TensorRtGraphBuilder {
     nvinfer1::ITensor* gemv_input = norm.has_value() ? norm->input : input;
     // A gated pair runs as one launch: the GEMM over many rows, the
     // blockwise GEMV's gate mode over a few.
-    if (Fp16ActivationsEnabled() &&
+    if (Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
         predequant_mode == PredequantMode::kCudaGemv && sub_byte_weights &&
         (cuda_gemm || (blockwise && (static_m_is_one || cuda_batched_gemv)))) {
       if (const auto pair = FindGatedFeedForward(op); pair.has_value()) {
@@ -15639,7 +15644,7 @@ class TensorRtGraphBuilder {
             op.Inputs()[1].TensorIndex(), gated.Error().Message().c_str());
       }
     }
-    if (Fp16ActivationsEnabled() &&
+    if (Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
         predequant_mode == PredequantMode::kCudaGemv &&
         ((sub_byte_weights &&
           (static_m_is_one || cuda_batched_gemv ||
@@ -15680,7 +15685,8 @@ class TensorRtGraphBuilder {
                    "Blockwise weights need the CUDA GEMV path (BF16 "
                    "activations, cuda_gemv predequantization)");
     }
-    if (Fp16ActivationsEnabled() && predequant_mode != PredequantMode::kOff &&
+    if (Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
+        predequant_mode != PredequantMode::kOff &&
         predequant_mode != PredequantMode::kCudaGemv && static_m_is_one &&
         (op.Inputs()[1].ElementType() == litert::ElementType::Int8 ||
          op.Inputs()[1].ElementType() == litert::ElementType::Int4 ||
@@ -15702,11 +15708,11 @@ class TensorRtGraphBuilder {
       }
     }
     bool folded_int8_weights = false;
-    if (weights == nullptr && byte_weights && !Fp16ActivationsEnabled() &&
+    if (weights == nullptr && byte_weights &&
         IsFloatLike(op.Inputs()[0].ElementType()) &&
-        UseDiffusionFoldInt8Weights(std::getenv(kPartitionPolicyEnv),
-                                    Fp16ActivationsEnabled(),
-                                    std::getenv(kDiffusionFoldInt8WeightsEnv))) {
+        UseDiffusionFoldInt8Weights(
+            std::getenv(kPartitionPolicyEnv), CurrentDiffusionActivations(),
+            std::getenv(kDiffusionFoldInt8WeightsEnv))) {
       LITERT_ASSIGN_OR_RETURN(
           auto* folded, TryAddFoldedInt8PerChannelWeights(op.Inputs()[1]));
       if (folded != nullptr) {
@@ -16209,7 +16215,7 @@ class TensorRtGraphBuilder {
       LITERT_ASSIGN_OR_RETURN(bias_weights, MakeWeights(op.Inputs()[2]));
     }
     if (UseDiffusionFp16Conv(std::getenv(kPartitionPolicyEnv),
-                             Fp16ActivationsEnabled(),
+                             CurrentDiffusionActivations(),
                              std::getenv(kDiffusionFp16ConvEnv)) &&
         kernel_weights.type == nvinfer1::DataType::kFLOAT &&
         (bias_weights.values == nullptr ||
