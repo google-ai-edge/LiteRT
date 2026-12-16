@@ -439,9 +439,12 @@ TEST(FluxLoweringGpuTest, BlockwiseInt4FullyConnectedMatchesReference) {
     const std::vector<float> reference =
         graph.ReferenceFromBaseRows(base_input, kBaseRows);
 
-    for (const char* gemm_type : {"fp16", "bf16"}) {
+    for (const char* gemm_type : {"fp16", "bf16", "fp32"}) {
       for (const char* activations :
            {static_cast<const char*>(nullptr), "bf16"}) {
+        if (std::strcmp(gemm_type, "fp32") == 0 && activations != nullptr) {
+          continue;
+        }
         const std::string label = std::string("int4_fc ") + c.name +
                                   " block=" + std::to_string(c.block) +
                                   " gemm=" + gemm_type +
@@ -455,7 +458,9 @@ TEST(FluxLoweringGpuTest, BlockwiseInt4FullyConnectedMatchesReference) {
         std::vector<float> actual;
         RunFloatEngine(*built, {input}, reference.size(), &actual);
         ASSERT_FALSE(HasFatalFailure());
-        CheckAgainstReference(label, actual, reference, kFp16RelTol);
+        const float tol = std::strcmp(gemm_type, "fp32") == 0 ? kTf32RelTol
+                                                              : kFp16RelTol;
+        CheckAgainstReference(label, actual, reference, tol);
       }
     }
   }

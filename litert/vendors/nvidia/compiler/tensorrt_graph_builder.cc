@@ -14775,9 +14775,10 @@ class TensorRtGraphBuilder {
     const DiffusionGemmTypeChoice choice = ParseDiffusionGemmType(value);
     if (!choice.recognized) {
       static const bool warned = [value] {
-        LITERT_LOG(LITERT_WARNING,
-                   "Ignoring %s=%s: expected fp16 or bf16; using the default",
-                   kDiffusionGemmTypeEnv, value);
+        LITERT_LOG(
+            LITERT_WARNING,
+            "Ignoring %s=%s: expected fp16, bf16, or fp32; using the default",
+            kDiffusionGemmTypeEnv, value);
         return true;
       }();
       (void)warned;
@@ -14788,10 +14789,15 @@ class TensorRtGraphBuilder {
                         ? DiffusionActivations::kBf16
                         : DiffusionActivations::kFp16;
     }
-    return ResolveDiffusionGemmType(choice, activations) ==
-                   DiffusionGemmType::kBf16
-               ? nvinfer1::DataType::kBF16
-               : nvinfer1::DataType::kHALF;
+    switch (ResolveDiffusionGemmType(choice, activations)) {
+      case DiffusionGemmType::kBf16:
+        return nvinfer1::DataType::kBF16;
+      case DiffusionGemmType::kFp32:
+        return nvinfer1::DataType::kFLOAT;
+      case DiffusionGemmType::kFp16:
+        return nvinfer1::DataType::kHALF;
+    }
+    return nvinfer1::DataType::kHALF;
   }
 
   // The power-of-two pre/post shift around FP16 products with FP32 activations
@@ -14807,9 +14813,12 @@ class TensorRtGraphBuilder {
                  kDefaultDiffusionGemmShift);
       warned_gemm_shift_ = true;
     }
-    const DiffusionGemmType gemm_type =
-        product_type == nvinfer1::DataType::kBF16 ? DiffusionGemmType::kBf16
-                                                  : DiffusionGemmType::kFp16;
+    DiffusionGemmType gemm_type = DiffusionGemmType::kFp16;
+    if (product_type == nvinfer1::DataType::kBF16) {
+      gemm_type = DiffusionGemmType::kBf16;
+    } else if (product_type == nvinfer1::DataType::kFLOAT) {
+      gemm_type = DiffusionGemmType::kFp32;
+    }
     DiffusionActivations activations = DiffusionActivations::kFloat32;
     if (Fp16ActivationsEnabled()) {
       activations = ModeFloatType() == nvinfer1::DataType::kBF16
@@ -15145,20 +15154,29 @@ class TensorRtGraphBuilder {
     scale_dims.nbDims = 2;
     scale_dims.d[0] = match.rows;
     scale_dims.d[1] = match.columns / match.block;
+    // TensorRT blockwise INT4 IDequantize requires a 16-bit output; in
+    // diagnostic fp32 mode dequantize into FP16 first and cast to FP32 so the
+    // INT4 weights stay packed and the product accumulates in FP32.
+    const nvinfer1::DataType dequant_type =
+        product_type == nvinfer1::DataType::kFLOAT ? nvinfer1::DataType::kHALF
+                                                   : product_type;
     LITERT_ASSIGN_OR_RETURN(
         auto* scale,
         AddFloatConstant(absl::MakeConstSpan(block_scales), scale_dims,
                          "diffusion_block_scale_tensor_" +
                              std::to_string(op.Inputs()[1].TensorIndex()),
-                         product_type));
-    auto* dequantize = network_->addDequantize(*weights, *scale, product_type);
+                         dequant_type));
+    auto* dequantize = network_->addDequantize(*weights, *scale, dequant_type);
     if (dequantize == nullptr || dequantize->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT block-scaled dequantize layer");
     }
     dequantize->setAxis(1);
+    LITERT_ASSIGN_OR_RETURN(
+        auto* matmul_weights,
+        AddCastTensor(dequantize->getOutput(0), product_type));
     return LowerDiffusionProductFullyConnected(
-        op, dequantize->getOutput(0), product_type, match.columns,
+        op, matmul_weights, product_type, match.columns,
         /*allow_hybrid_inputs=*/true);
   }
 

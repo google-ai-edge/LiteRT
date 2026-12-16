@@ -305,15 +305,16 @@ inline int64_t NearestResizeSourceIndex(const NearestResizePlan& plan,
 // only and need a GPU to build.
 
 // The element type the product is computed in
-// (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE): "fp16" or "bf16". The
-// activation is cast to it, the weights dequantize into it, a bias is added in
-// it, and the result is cast back to the type of the activations. FP16 is the
-// more precise (11 significant bits against 8) and overflows above 65504;
-// BF16 has the range of FP32. Read under the diffusion policy only.
+// (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE): "fp16", "bf16", or "fp32".
+// The activation is cast to it, the weights dequantize (or cast) into it, and
+// the result is cast back to the type of the activations. FP16 is the default
+// (11 significant bits, shifted by N6b); BF16 has FP32 range; FP32 is an
+// opt-in diagnostic mode with FP32/TF32 accumulation and no shift. Read under
+// the diffusion policy only.
 inline constexpr char kDiffusionGemmTypeEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE";
 
-enum class DiffusionGemmType { kFp16, kBf16 };
+enum class DiffusionGemmType { kFp16, kBf16, kFp32 };
 
 struct DiffusionGemmTypeChoice {
   DiffusionGemmType type = DiffusionGemmType::kFp16;
@@ -335,6 +336,9 @@ inline DiffusionGemmTypeChoice ParseDiffusionGemmType(const char* value) {
     choice.is_set = true;
   } else if (std::strcmp(value, "bf16") == 0) {
     choice.type = DiffusionGemmType::kBf16;
+    choice.is_set = true;
+  } else if (std::strcmp(value, "fp32") == 0) {
+    choice.type = DiffusionGemmType::kFp32;
     choice.is_set = true;
   } else {
     choice.recognized = false;
@@ -396,7 +400,7 @@ inline DiffusionGemmShiftChoice ParseDiffusionGemmShift(const char* value) {
 }
 
 // Effective shift: applies only when the product is FP16 and activations are
-// FP32; 0 otherwise (BF16 product or 16-bit activations).
+// FP32; 0 otherwise (BF16/FP32 products or 16-bit activations).
 inline int ResolveDiffusionGemmShift(const DiffusionGemmShiftChoice& choice,
                                      DiffusionGemmType product_type,
                                      DiffusionActivations activations) {

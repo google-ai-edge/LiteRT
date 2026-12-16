@@ -396,12 +396,50 @@ TEST(FluxLoweringBuildTest, DiffusionGemmShiftBuilds) {
 TEST(FluxLoweringBuildTest, UnknownProductTypeBuildsWithTheDefault) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv activation_mode(kActivations, "0");
-  ScopedTestEnv product_type(kGemmType, "fp32");
+  ScopedTestEnv product_type(kGemmType, "fp64");
   BlockwiseFullyConnectedGraph graph(/*tokens=*/256, /*rows=*/1024,
                                      /*columns=*/2560, /*block=*/128);
   ASSERT_TRUE(graph.Supported());
   auto built = graph.Build();
   ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+}
+
+// Diagnostic LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE=fp32 builds packed
+// blockwise INT4 (block 32 and 128) without constant-folding weights to FP32,
+// and ignores shift (shift=0 and shift=8 are byte-identical).
+TEST(FluxLoweringBuildTest, DiagnosticFp32GemmTypeBuildsPackedAndIgnoresShift) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv gemm_env(kGemmType, "fp32");
+  for (const BlockwiseCase& c : {kBlockwiseCases[0], kBlockwiseCases[2]}) {
+    SCOPED_TRACE(c.name);
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    const size_t fp32_weight_bytes =
+        static_cast<size_t>(c.rows) * c.columns * sizeof(float);
+    std::vector<uint8_t> plan_0;
+    {
+      ScopedTestEnv shift_env(kGemmShift, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_0 = std::move(built->engine);
+    }
+    std::vector<uint8_t> plan_8;
+    {
+      ScopedTestEnv shift_env(kGemmShift, "8");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_8 = std::move(built->engine);
+    }
+    EXPECT_EQ(plan_0, plan_8);
+    // Must stay packed (far below dense FP32 O*K*4 bytes).
+    EXPECT_LT(plan_0.size(), fp32_weight_bytes / 2)
+        << "plan_bytes=" << plan_0.size()
+        << " fp32_weight_bytes=" << fp32_weight_bytes;
+    std::printf("FLUX_FP32_GEMM_PLAN_BYTES case=\"%s\" plan_bytes=%zu "
+                "fp32_weight_bytes=%zu\n",
+                c.name, plan_0.size(), fp32_weight_bytes);
+    std::fflush(stdout);
+  }
 }
 
 // Blocks of 128 have no lowering under any other policy; blocks of 32 keep

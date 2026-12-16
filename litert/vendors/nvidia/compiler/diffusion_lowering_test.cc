@@ -482,8 +482,14 @@ TEST(DiffusionGemmTypeTest, ParsesTheVariable) {
     EXPECT_TRUE(choice.is_set);
     EXPECT_TRUE(choice.recognized);
   }
+  {
+    const auto choice = ParseDiffusionGemmType("fp32");
+    EXPECT_EQ(choice.type, DiffusionGemmType::kFp32);
+    EXPECT_TRUE(choice.is_set);
+    EXPECT_TRUE(choice.recognized);
+  }
   // Anything else is not a type: the default, and the caller warns.
-  for (const char* other : {"FP16", "bf16 ", "fp32", "half", "1", "0"}) {
+  for (const char* other : {"FP16", "bf16 ", "fp64", "half", "1", "0"}) {
     const auto choice = ParseDiffusionGemmType(other);
     EXPECT_EQ(choice.type, DiffusionGemmType::kFp16) << other;
     EXPECT_FALSE(choice.is_set) << other;
@@ -500,7 +506,7 @@ TEST(DiffusionGemmTypeTest, VariableDecidesElseTheActivations) {
   EXPECT_EQ(ResolveDiffusionGemmType(unset, DiffusionActivations::kBf16),
             DiffusionGemmType::kBf16);
   // An unrecognized value behaves as unset.
-  const auto other = ParseDiffusionGemmType("fp32");
+  const auto other = ParseDiffusionGemmType("fp64");
   EXPECT_EQ(ResolveDiffusionGemmType(other, DiffusionActivations::kFloat32),
             DiffusionGemmType::kFp16);
   EXPECT_EQ(ResolveDiffusionGemmType(other, DiffusionActivations::kBf16),
@@ -514,6 +520,9 @@ TEST(DiffusionGemmTypeTest, VariableDecidesElseTheActivations) {
     EXPECT_EQ(
         ResolveDiffusionGemmType(ParseDiffusionGemmType("fp16"), activations),
         DiffusionGemmType::kFp16);
+    EXPECT_EQ(
+        ResolveDiffusionGemmType(ParseDiffusionGemmType("fp32"), activations),
+        DiffusionGemmType::kFp32);
   }
 }
 
@@ -554,8 +563,11 @@ TEST(DiffusionGemmShiftTest, AppliesOnlyToFp16ProductsWithFp32Activations) {
     EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp16,
                                         DiffusionActivations::kFloat32),
               k);
-    // BF16 products and 16-bit activation modes ignore k.
+    // BF16/FP32 products and 16-bit activation modes ignore k.
     EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kBf16,
+                                        DiffusionActivations::kFloat32),
+              0);
+    EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp32,
                                         DiffusionActivations::kFloat32),
               0);
     EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp16,
