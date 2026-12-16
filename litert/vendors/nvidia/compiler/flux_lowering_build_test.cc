@@ -192,6 +192,117 @@ class BlockwiseFullyConnectedGraph {
   LiteRtOpT* op_ = nullptr;
 };
 
+// A graph of one 3x3 CONV_2D with SAME padding and a bias, FLOAT32 filter,
+// and optionally a FULLY_CONNECTED with FLOAT32 weights over its result:
+// input [1, size, size, in] FLOAT32 -> [1, size, size, out] FLOAT32
+// (-> [1, size, size, units] FLOAT32).
+class ConvolutionGraph {
+ public:
+  ConvolutionGraph(int32_t size, int32_t in_channels, int32_t out_channels,
+                   int32_t fully_connected_units = 0)
+      : filter_(static_cast<size_t>(out_channels) * 9 * in_channels),
+        bias_(out_channels, 0.25f),
+        fc_weights_(static_cast<size_t>(fully_connected_units) * out_channels) {
+    for (size_t i = 0; i < filter_.size(); ++i) {
+      filter_[i] = 0.001f * static_cast<float>(static_cast<int>(i % 41) - 20);
+    }
+    for (size_t i = 0; i < fc_weights_.size(); ++i) {
+      fc_weights_[i] = 0.01f * static_cast<float>(static_cast<int>(i % 13) - 6);
+    }
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, size, size, in_channels}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& filter = graph.EmplaceTensor();
+    filter.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {out_channels, 3, 3, in_channels}));
+    filter.SetName("filter");
+    SetFloatWeights(filter, filter_);
+    auto& bias = graph.EmplaceTensor();
+    bias.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {out_channels}));
+    bias.SetName("bias");
+    SetFloatWeights(bias, bias_);
+
+    auto& conv_output = graph.EmplaceTensor();
+    conv_output.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                             {1, size, size, out_channels}));
+    conv_output.SetName("conv_output");
+
+    auto& conv = graph.EmplaceOp();
+    conv_ = &conv;
+    conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+    tflite::Conv2DOptionsT conv_options;
+    conv_options.padding = tflite::Padding_SAME;
+    conv_options.stride_w = 1;
+    conv_options.stride_h = 1;
+    conv_options.dilation_w_factor = 1;
+    conv_options.dilation_h_factor = 1;
+    tflite::BuiltinOptionsUnion conv_union;
+    conv_union.Set(std::move(conv_options));
+    litert::internal::SetTflOptions(conv, std::move(conv_union));
+    litert::internal::AttachInput(&input, conv);
+    litert::internal::AttachInput(&filter, conv);
+    litert::internal::AttachInput(&bias, conv);
+    litert::internal::AttachOutput(&conv_output, conv);
+
+    if (fully_connected_units == 0) {
+      graph.Outputs().push_back(&conv_output);
+      return;
+    }
+    auto& fc_weights = graph.EmplaceTensor();
+    fc_weights.SetType(MakeRankedTensorType(
+        kLiteRtElementTypeFloat32, {fully_connected_units, out_channels}));
+    fc_weights.SetName("fc_weights");
+    SetFloatWeights(fc_weights, fc_weights_);
+    auto& output = graph.EmplaceTensor();
+    output.SetType(MakeRankedTensorType(
+        kLiteRtElementTypeFloat32, {1, size, size, fully_connected_units}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+    auto& fc = graph.EmplaceOp();
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion fc_union;
+    fc_union.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(fc_union));
+    litert::internal::AttachInput(&conv_output, fc);
+    litert::internal::AttachInput(&fc_weights, fc);
+    litert::internal::AttachOutput(&output, fc);
+  }
+
+  bool ConvolutionSupported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), conv_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  static void SetFloatWeights(LiteRtTensorT& tensor,
+                              const std::vector<float>& values) {
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(values.data()),
+                              values.size() * sizeof(float)));
+  }
+
+  std::vector<float> filter_;
+  std::vector<float> bias_;
+  std::vector<float> fc_weights_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* conv_ = nullptr;
+};
+
 // The projections of the published FLUX.2 klein export: text encoder shards
 // in blocks of 128 over 256 tokens, transformer chunks in blocks of 32 over
 // 256 and 512 tokens.
@@ -293,6 +404,20 @@ TEST(FluxLoweringBuildTest, BlockwiseInt4WithZeroScalesIsDeclined) {
                                      /*columns=*/2560, /*block=*/128,
                                      /*with_bias=*/false, /*scale=*/0.0f);
   EXPECT_FALSE(graph.Supported());
+}
+
+// TensorRT reports a layer it rejects when the network is built, and gives
+// the tensors behind that layer no dimensions. A fully connected op behind
+// such a layer has to end in an error, where it used to index its shape
+// arithmetic with the missing dimensions. The rejected layer here is a
+// convolution over BF16 activations with an FP32 filter.
+TEST(FluxLoweringBuildTest, FullyConnectedBehindARejectedLayerIsAnError) {
+  ScopedTestEnv policy(kPolicy, "all");
+  ScopedTestEnv activation_mode(kActivations, "bf16");
+  ConvolutionGraph graph(/*size=*/32, /*in_channels=*/32, /*out_channels=*/512,
+                         /*fully_connected_units=*/64);
+  auto built = graph.Build();
+  EXPECT_FALSE(built.HasValue());
 }
 
 }  // namespace

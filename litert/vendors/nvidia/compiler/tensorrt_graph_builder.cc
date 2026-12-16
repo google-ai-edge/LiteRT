@@ -14711,6 +14711,15 @@ class TensorRtGraphBuilder {
       return FinishFullyConnected(op, fused->second, ModeFloatType());
     }
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    // TensorRT reports a layer it rejects (operand types that do not match,
+    // say) when the network is built, and until then gives the tensors behind
+    // that layer no dimensions. The shape arithmetic below indexes with the
+    // rank.
+    if (input->getDimensions().nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for the input of a fully connected "
+                   "op: a layer before it was rejected");
+    }
     // TensorRT executes sub-byte weight-only quantization (INT4) only with
     // half-precision activations, so those matmuls compute in FP16. Wider
     // weight types keep FP32 compute.
