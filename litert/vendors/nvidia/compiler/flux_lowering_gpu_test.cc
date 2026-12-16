@@ -83,6 +83,7 @@ using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp16Islands;
 using ::litert::nvidia::flux_test::kFp8Qdq;
+using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kHybridInputs;
@@ -96,6 +97,7 @@ using ::litert::nvidia::flux_test::ResizeCase;
 using ::litert::nvidia::flux_test::ResnetBlockGraph;
 using ::litert::nvidia::flux_test::ResnetBlockOptions;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
+using ::litert::nvidia::flux_test::SharedFp8QdqProductsGraph;
 using ::litert::nvidia::flux_test::SquaredDifferenceCase;
 using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
 
@@ -1322,6 +1324,90 @@ TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
     RunFloatEngine(*built, {input}, reference.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp8_qdq_90k_high_scale", actual, reference,
+                          kFp16RelTol);
+  }
+}
+
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED (candidate): three
+// [3072, 3072] FP8 products on one QUANTIZE -> DEQUANTIZE pair over
+// [1, 1536, 3072] match the scalar FP8 reference of each product without the
+// switch (the pair as layers, the products on the FP16 path), with one
+// quantize for the pair (1) and with one per product (2). The engine
+// information of each is printed: it tells which of them TensorRT-RTX runs as
+// FP8 kernels.
+TEST(FluxLoweringGpuTest, SharedFp8QdqProductsMatchReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+  ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+  constexpr int32_t kBaseRows = 8;
+  std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+  for (int32_t m = 0; m < kBaseRows; ++m) {
+    for (int32_t k = 0; k < kColumns; ++k) {
+      base_input[static_cast<size_t>(m) * kColumns + k] =
+          0.125f *
+          static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+    }
+  }
+  const std::vector<float> full_input =
+      Fp8QdqFullyConnectedGraph::RepeatBaseRows(base_input, kBaseRows, kTokens,
+                                                kColumns);
+  SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns);
+  ASSERT_TRUE(graph.AllOpsSupported());
+  const std::vector<float> reference =
+      graph.ReferenceRepeatedBaseRows(base_input, kBaseRows);
+
+  // Values the quantize saturates (above 448 * 0.25 = 112, and above the
+  // largest FP16 value) and ties it rounds to even, over a small graph.
+  constexpr int32_t kSmallTokens = 8;
+  constexpr int32_t kSmallRows = 32;
+  constexpr int32_t kSmallColumns = 64;
+  SharedFp8QdqProductsGraph small(kSmallTokens, kSmallRows, kSmallColumns);
+  std::vector<float> small_input(
+      static_cast<size_t>(kSmallTokens) * kSmallColumns, 0.0f);
+  for (size_t i = 0; i < small_input.size(); ++i) {
+    small_input[i] =
+        0.0625f * static_cast<float>(static_cast<int>(i % 23) - 11);
+  }
+  small_input[0] = 0.265625f;   // 1.0625 -> ties to even 1.0
+  small_input[1] = 0.2734375f;  // 1.09375 -> 1.125
+  small_input[2] = 300.0f;      // clamps to 112.0
+  small_input[3] = -300.0f;     // clamps to -112.0
+  small_input[4] = 90000.0f;    // above FP16 max: saturates, never NaN
+  small_input[5] = -90000.0f;
+  const std::vector<float> small_reference =
+      small.ReferenceRepeatedBaseRows(small_input, kSmallTokens);
+
+  for (const char* shared : {static_cast<const char*>(nullptr), "1", "2"}) {
+    const std::string label =
+        std::string("shared_fp8_qdq 3x3072x3072x1536 shared=") +
+        (shared == nullptr ? "unset" : shared);
+    SCOPED_TRACE(label);
+    ScopedTestEnv shared_env(kFp8QdqShared, shared);
+    {
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {full_input}, reference.size(), &actual,
+                     label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+    }
+    if (shared == nullptr) {
+      // Without the switch the products are on the FP16 path, which the
+      // values above its range are not for.
+      continue;
+    }
+    auto built = small.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {small_input}, small_reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference(label + " small_clamp", actual, small_reference,
                           kFp16RelTol);
   }
 }

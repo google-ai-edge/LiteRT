@@ -90,6 +90,8 @@ inline constexpr char kFoldInt8Weights[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
 inline constexpr char kFp8Qdq[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
+inline constexpr char kFp8QdqShared[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED";
 inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 inline constexpr char kFp16Islands[] =
@@ -1732,6 +1734,200 @@ class Fp8QdqFullyConnectedGraph {
   std::vector<uint8_t> weights_fp8_;
   std::vector<float> scales_;
   std::vector<float> bias_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
+// The q, k and v products of one attention stream as an FP8 export writes
+// them: one QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->
+// DEQUANTIZE(-> FLOAT32) pair over [1, tokens, columns], read by `products`
+// FULLY_CONNECTED ops, each over its own direct FLOAT8_E4M3FN constant
+// weights [rows, columns] with its own per-tensor scale and no bias. Their
+// results are concatenated along the last axis into the one output
+// [1, tokens, products * rows], so that a test reads all of them at once.
+// `extra_mul_consumer` adds a MUL that also reads the DEQUANTIZE output (a
+// second subgraph output); `dequantize_is_output` makes the DEQUANTIZE output
+// a subgraph output itself.
+class SharedFp8QdqProductsGraph {
+ public:
+  SharedFp8QdqProductsGraph(int32_t tokens, int32_t rows, int32_t columns,
+                            int32_t products = 3,
+                            bool extra_mul_consumer = false,
+                            bool dequantize_is_output = false,
+                            float act_scale = 0.25f)
+      : tokens_(tokens),
+        rows_(rows),
+        columns_(columns),
+        products_(products),
+        act_scale_(act_scale),
+        weights_fp8_(products),
+        scales_(products) {
+    for (int32_t p = 0; p < products; ++p) {
+      weights_fp8_[p].resize(static_cast<size_t>(rows) * columns);
+      for (size_t i = 0; i < weights_fp8_[p].size(); ++i) {
+        // A different pattern for each product, so that results that changed
+        // places do not pass for each other. No E4M3FN NaN encoding.
+        uint8_t b =
+            static_cast<uint8_t>((i * (29 + 2 * p) + 7 + 53 * p) & 0xFFu);
+        if ((b & 0x7Fu) == 0x7Fu) b &= 0xFEu;
+        weights_fp8_[p][i] = b;
+      }
+      scales_[p] = 0.001f * static_cast<float>(1 + p);
+    }
+
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& q_act = graph.EmplaceTensor();
+    q_act.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN,
+                                       {1, tokens, columns}));
+    q_act.SetName("q_act");
+    q_act.SetQarams(MakePerTensorQuantization(act_scale, /*zero_point=*/0));
+
+    auto& q_op = graph.EmplaceOp();
+    q_op.SetOpCode(kLiteRtOpCodeTflQuantize);
+    litert::internal::AttachInput(&input, q_op);
+    litert::internal::AttachOutput(&q_act, q_op);
+    ops_.push_back(&q_op);
+
+    auto& dq_act = graph.EmplaceTensor();
+    dq_act.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    dq_act.SetName("dq_act");
+
+    auto& dq_op = graph.EmplaceOp();
+    dq_op.SetOpCode(kLiteRtOpCodeTflDequantize);
+    litert::internal::AttachInput(&q_act, dq_op);
+    litert::internal::AttachOutput(&dq_act, dq_op);
+    ops_.push_back(&dq_op);
+
+    std::vector<LiteRtTensorT*> results;
+    for (int32_t p = 0; p < products; ++p) {
+      auto& weights = graph.EmplaceTensor();
+      weights.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN,
+                                           {rows, columns}));
+      weights.SetName("weights_fp8_" + std::to_string(p));
+      SetWeightsFromUnownedBuffer(
+          weights.Weights(),
+          litert::BufferRef<uint8_t>(weights_fp8_[p].data(),
+                                     weights_fp8_[p].size()));
+      weights.SetQarams(MakePerTensorQuantization(scales_[p], 0));
+
+      auto& result = graph.EmplaceTensor();
+      result.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, rows}));
+      result.SetName("product_" + std::to_string(p));
+      results.push_back(&result);
+
+      auto& fc = graph.EmplaceOp();
+      fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+      tflite::FullyConnectedOptionsT fc_options;
+      fc_options.keep_num_dims = true;
+      tflite::BuiltinOptionsUnion options;
+      options.Set(std::move(fc_options));
+      litert::internal::SetTflOptions(fc, std::move(options));
+      litert::internal::AttachInput(&dq_act, fc);
+      litert::internal::AttachInput(&weights, fc);
+      litert::internal::AttachOutput(&result, fc);
+      ops_.push_back(&fc);
+    }
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, tokens, products * rows}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+    auto& concat = graph.EmplaceOp();
+    concat.SetOpCode(kLiteRtOpCodeTflConcatenation);
+    tflite::ConcatenationOptionsT concat_options;
+    concat_options.axis = 2;
+    tflite::BuiltinOptionsUnion concat_union;
+    concat_union.Set(std::move(concat_options));
+    litert::internal::SetTflOptions(concat, std::move(concat_union));
+    for (LiteRtTensorT* result : results) {
+      litert::internal::AttachInput(result, concat);
+    }
+    litert::internal::AttachOutput(&output, concat);
+    ops_.push_back(&concat);
+
+    if (extra_mul_consumer) {
+      auto& extra_out = graph.EmplaceTensor();
+      extra_out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                             {1, tokens, columns}));
+      extra_out.SetName("extra_mul_out");
+      graph.Outputs().push_back(&extra_out);
+      auto& mul = graph.EmplaceOp();
+      mul.SetOpCode(kLiteRtOpCodeTflMul);
+      tflite::BuiltinOptionsUnion mul_opts;
+      mul_opts.Set(tflite::MulOptionsT{});
+      litert::internal::SetTflOptions(mul, std::move(mul_opts));
+      litert::internal::AttachInput(&dq_act, mul);
+      litert::internal::AttachInput(&input, mul);
+      litert::internal::AttachOutput(&extra_out, mul);
+      ops_.push_back(&mul);
+    }
+    if (dequantize_is_output) {
+      graph.Outputs().push_back(&dq_act);
+    }
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  // The bytes of the FP8 weights of all the products.
+  size_t WeightBytes() const {
+    return static_cast<size_t>(products_) * rows_ * columns_;
+  }
+
+  // The output for an input of `tokens_` rows that repeat the `base_rows`
+  // rows of `base` in turn (RepeatBaseRows of Fp8QdqFullyConnectedGraph): the
+  // scalar FP8 reference of each product over the quantized and dequantized
+  // input, side by side.
+  std::vector<float> ReferenceRepeatedBaseRows(const std::vector<float>& base,
+                                               int32_t base_rows) const {
+    const std::vector<float> base_qdq =
+        QuantizeDequantizeFp8Activations(base, act_scale_);
+    const size_t width = static_cast<size_t>(products_) * rows_;
+    std::vector<float> full(static_cast<size_t>(tokens_) * width);
+    for (int32_t p = 0; p < products_; ++p) {
+      const std::vector<float> base_out = DirectFp8FullyConnectedReference(
+          base_qdq, base_rows, rows_, columns_, weights_fp8_[p], {scales_[p]});
+      for (int32_t m = 0; m < tokens_; ++m) {
+        const int32_t src = m % base_rows;
+        std::copy_n(base_out.data() + static_cast<size_t>(src) * rows_, rows_,
+                    full.data() + static_cast<size_t>(m) * width +
+                        static_cast<size_t>(p) * rows_);
+      }
+    }
+    return full;
+  }
+
+ private:
+  int32_t tokens_;
+  int32_t rows_;
+  int32_t columns_;
+  int32_t products_;
+  float act_scale_;
+  std::vector<std::vector<uint8_t>> weights_fp8_;
+  std::vector<float> scales_;
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   std::vector<LiteRtOpT*> ops_;

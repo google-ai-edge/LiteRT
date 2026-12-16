@@ -71,6 +71,7 @@ using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp16Islands;
 using ::litert::nvidia::flux_test::kFp8Qdq;
+using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kHybridInputs;
@@ -90,6 +91,7 @@ using ::litert::nvidia::flux_test::ResizeCase;
 using ::litert::nvidia::flux_test::ResnetBlockGraph;
 using ::litert::nvidia::flux_test::ResnetBlockOptions;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
+using ::litert::nvidia::flux_test::SharedFp8QdqProductsGraph;
 using ::litert::nvidia::flux_test::SquaredDifferenceCase;
 using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
 using ::litert::nvidia::flux_test::SquaredDifferenceReference;
@@ -1166,6 +1168,178 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
     ASSERT_FALSE(built.HasValue());
     EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));
     EXPECT_THAT(built.Error().Message(), HasSubstr("NaN"));
+  }
+}
+
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED (candidate, off unless 1 or
+// 2): three [3072, 3072] FP8 products on one QUANTIZE -> DEQUANTIZE pair over
+// [1, 1536, 3072], as q, k and v of an attention stream. Unset, "0" and any
+// other value build one plan (the printed fingerprint is compared with the
+// parent commit's); 1 and 2 build other plans whose bytes stay within 5% of
+// the FP8 weight bytes, so the weights are still FP8 in them.
+TEST(FluxLoweringBuildTest, SharedFp8QdqProductsBuild) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+
+  SharedFp8QdqProductsGraph graph(/*tokens=*/1536, /*rows=*/3072,
+                                  /*columns=*/3072);
+  ASSERT_TRUE(graph.AllOpsSupported());
+  const double weight_bytes = static_cast<double>(graph.WeightBytes());
+
+  std::vector<uint8_t> unset_plan;
+  {
+    ScopedTestEnv shared_env(kFp8QdqShared, nullptr);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    unset_plan = std::move(built->engine);
+    ASSERT_FALSE(unset_plan.empty());
+    std::printf(
+        "FLUX_BUILD_CHECK case=\"shared_fp8_qdq 3x3072x3072x1536 unset\" "
+        "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+        unset_plan.size(),
+        static_cast<double>(unset_plan.size()) / weight_bytes,
+        static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+    std::fflush(stdout);
+  }
+  for (const char* off : {"0", "", "3", "true"}) {
+    SCOPED_TRACE(off);
+    ScopedTestEnv shared_env(kFp8QdqShared, off);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, unset_plan);
+  }
+  for (const char* on : {"1", "2"}) {
+    SCOPED_TRACE(on);
+    ScopedTestEnv shared_env(kFp8QdqShared, on);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_NE(built->engine, unset_plan);
+    const double ratio =
+        static_cast<double>(built->engine.size()) / weight_bytes;
+    EXPECT_LE(ratio, 1.05);
+    std::printf(
+        "FLUX_BUILD_CHECK case=\"shared_fp8_qdq 3x3072x3072x1536 =%s\" "
+        "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+        on, built->engine.size(), ratio,
+        static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+    std::fflush(stdout);
+  }
+}
+
+// The shared switch acts only where FP8_QDQ does, and on a chain only when
+// the products are every reader of its DEQUANTIZE: a MUL that also reads it,
+// or the DEQUANTIZE output leaving the subgraph, keeps the plan built without
+// the switch. A chain with one product is fused with or without it.
+TEST(FluxLoweringBuildTest, SharedFp8QdqNeedsProductsOnlyAndFp8Qdq) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr int32_t kTokens = 16;
+  constexpr int32_t kRows = 64;
+  constexpr int32_t kColumns = 64;
+
+  // Builds `graph` without the switch and with each of its values.
+  auto plans = [](auto& graph, std::vector<uint8_t>* unset,
+                  std::vector<uint8_t>* one, std::vector<uint8_t>* two) {
+    const char* const values[] = {nullptr, "1", "2"};
+    std::vector<uint8_t>* const built_plans[] = {unset, one, two};
+    for (int i = 0; i < 3; ++i) {
+      ScopedTestEnv shared_env(kFp8QdqShared, values[i]);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      *built_plans[i] = std::move(built->engine);
+    }
+  };
+
+  ScopedTestEnv act_env(kActivations, nullptr);
+  std::vector<uint8_t> shared_unset;
+  {
+    SCOPED_TRACE("three products");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    std::vector<uint8_t> one;
+    std::vector<uint8_t> two;
+    plans(graph, &shared_unset, &one, &two);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_NE(one, shared_unset);
+    EXPECT_NE(two, shared_unset);
+    EXPECT_NE(one, two);
+  }
+  {
+    SCOPED_TRACE("three products, FP8_QDQ=0");
+    ScopedTestEnv qdq_env(kFp8Qdq, "0");
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns);
+    std::vector<uint8_t> unset;
+    std::vector<uint8_t> one;
+    std::vector<uint8_t> two;
+    plans(graph, &unset, &one, &two);
+    ASSERT_FALSE(HasFatalFailure());
+    // Without the switch the chain is not fused, so FP8_QDQ changes nothing.
+    EXPECT_EQ(unset, shared_unset);
+    EXPECT_EQ(one, unset);
+    EXPECT_EQ(two, unset);
+  }
+  {
+    SCOPED_TRACE("three products, FP16 activations");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+    ScopedTestEnv fp16_act(kActivations, "1");
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns);
+    std::vector<uint8_t> unset;
+    std::vector<uint8_t> one;
+    std::vector<uint8_t> two;
+    plans(graph, &unset, &one, &two);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(one, unset);
+    EXPECT_EQ(two, unset);
+  }
+  {
+    SCOPED_TRACE("a MUL also reads the DEQUANTIZE");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns, /*products=*/3,
+                                    /*extra_mul_consumer=*/true);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    std::vector<uint8_t> unset;
+    std::vector<uint8_t> one;
+    std::vector<uint8_t> two;
+    plans(graph, &unset, &one, &two);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(one, unset);
+    EXPECT_EQ(two, unset);
+  }
+  {
+    SCOPED_TRACE("the DEQUANTIZE output is a subgraph output");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns, /*products=*/3,
+                                    /*extra_mul_consumer=*/false,
+                                    /*dequantize_is_output=*/true);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    std::vector<uint8_t> unset;
+    std::vector<uint8_t> one;
+    std::vector<uint8_t> two;
+    plans(graph, &unset, &one, &two);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(one, unset);
+    EXPECT_EQ(two, unset);
+  }
+  {
+    SCOPED_TRACE("one product");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns, /*products=*/1);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    std::vector<uint8_t> unset;
+    std::vector<uint8_t> one;
+    std::vector<uint8_t> two;
+    plans(graph, &unset, &one, &two);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(one, unset);
+    EXPECT_EQ(two, unset);
+    // It is the fused plan: FP8_QDQ=0 builds another.
+    ScopedTestEnv qdq_off(kFp8Qdq, "0");
+    ScopedTestEnv shared_env(kFp8QdqShared, nullptr);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_NE(built->engine, unset);
   }
 }
 

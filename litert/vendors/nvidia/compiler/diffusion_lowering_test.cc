@@ -1296,6 +1296,164 @@ TEST(Fp8QdqTest, EnabledAndMatchedOnlyUnderValidSingleConsumerDiffusionChain) {
   reject([](auto& f) { f.dequant_is_subgraph_output = true; });
 }
 
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED: a candidate, off unless "1"
+// or "2", and only where FP8_QDQ itself is on.
+TEST(Fp8QdqTest, SharedIsOffUnlessOneOrTwoWhereFp8QdqIsOn) {
+  EXPECT_STREQ(kDiffusionFp8QdqSharedEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED");
+  using Shared = DiffusionFp8QdqShared;
+  struct Case {
+    const char* policy;
+    DiffusionActivations activations;
+    const char* qdq;
+    const char* shared;
+    Shared expected;
+  };
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  const DiffusionActivations bf16 = DiffusionActivations::kBf16;
+  const DiffusionActivations fp16 = DiffusionActivations::kFp16;
+  const Case cases[] = {
+      {"diffusion", fp32, nullptr, nullptr, Shared::kOff},
+      {"diffusion", fp32, nullptr, "", Shared::kOff},
+      {"diffusion", fp32, nullptr, "0", Shared::kOff},
+      {"diffusion", fp32, nullptr, "1", Shared::kOneQuantize},
+      {"diffusion", fp32, nullptr, "2", Shared::kQuantizePerProduct},
+      {"diffusion", fp32, "1", "1", Shared::kOneQuantize},
+      {"diffusion", bf16, nullptr, "1", Shared::kOneQuantize},
+      {"diffusion", bf16, nullptr, "2", Shared::kQuantizePerProduct},
+      // Any other value is off.
+      {"diffusion", fp32, nullptr, "3", Shared::kOff},
+      {"diffusion", fp32, nullptr, "true", Shared::kOff},
+      {"diffusion", fp32, nullptr, "12", Shared::kOff},
+      {"diffusion", fp32, nullptr, " 1", Shared::kOff},
+      // FP8_QDQ rolled back, 16-bit activations, other policies.
+      {"diffusion", fp32, "0", "1", Shared::kOff},
+      {"diffusion", fp32, "0", "2", Shared::kOff},
+      {"diffusion", fp16, nullptr, "1", Shared::kOff},
+      {"diffusion", fp16, nullptr, "2", Shared::kOff},
+      {nullptr, fp32, nullptr, "1", Shared::kOff},
+      {"", fp32, nullptr, "1", Shared::kOff},
+      {"all", fp32, nullptr, "1", Shared::kOff},
+      {"safe", fp32, nullptr, "2", Shared::kOff},
+      {"gemma4", fp32, nullptr, "1", Shared::kOff},
+  };
+  for (const Case& c : cases) {
+    EXPECT_EQ(
+        PlanDiffusionFp8QdqShared(c.policy, c.activations, c.qdq, c.shared),
+        c.expected)
+        << (c.policy == nullptr ? "<null>" : c.policy)
+        << " qdq=" << (c.qdq == nullptr ? "<null>" : c.qdq)
+        << " shared=" << (c.shared == nullptr ? "<null>" : c.shared);
+  }
+}
+
+// A chain whose DEQUANTIZE feeds several products is fused only under the
+// shared switch, and only when the products are its every use.
+TEST(Fp8QdqTest, SharedChainNeedsEveryDequantizeUseToBeAProduct) {
+  Fp8QdqActivationFacts chain;
+  chain.input_runtime_float32 = true;
+  chain.input_unquantized = true;
+  chain.quant_is_fp8 = true;
+  chain.quant_is_constant = false;
+  chain.quant_per_tensor = true;
+  chain.scale = 0.25f;
+  chain.zero_point = 0;
+  chain.dequant_output_float32 = true;
+  chain.dequant_output_unquantized = true;
+  chain.quant_uses = 1;
+  chain.dequant_uses = 3;
+  chain.dequant_fc_uses = 3;
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  auto accepts = [&](const Fp8QdqActivationFacts& facts, const char* shared,
+                     const char* policy = "diffusion",
+                     DiffusionActivations activations =
+                         DiffusionActivations::kFloat32,
+                     const char* qdq = nullptr) {
+    return AcceptsFp8QdqActivation(policy, activations, qdq, facts, shared);
+  };
+
+  // Shared off: three uses are not fused, whatever they are.
+  EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", fp32, nullptr, chain));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "3", "true"}) {
+    EXPECT_FALSE(accepts(chain, off)) << (off == nullptr ? "<null>" : off);
+  }
+  // Shared on, three uses, three products.
+  EXPECT_TRUE(accepts(chain, "1"));
+  EXPECT_TRUE(accepts(chain, "2"));
+  EXPECT_TRUE(accepts(chain, "1", "diffusion", DiffusionActivations::kBf16));
+  EXPECT_TRUE(accepts(chain, "1", "diffusion", fp32, "1"));
+
+  // Two products of three uses: the whole chain stays as it is.
+  {
+    Fp8QdqActivationFacts f = chain;
+    f.dequant_fc_uses = 2;
+    EXPECT_FALSE(accepts(f, "1"));
+    EXPECT_FALSE(accepts(f, "2"));
+    f.dequant_fc_uses = 0;
+    EXPECT_FALSE(accepts(f, "1"));
+  }
+  // The QUANTIZE output still has one reader, and neither tensor leaves the
+  // subgraph.
+  {
+    Fp8QdqActivationFacts f = chain;
+    f.quant_uses = 2;
+    EXPECT_FALSE(accepts(f, "1"));
+    EXPECT_FALSE(accepts(f, "2"));
+  }
+  {
+    Fp8QdqActivationFacts f = chain;
+    f.dequant_is_subgraph_output = true;
+    EXPECT_FALSE(accepts(f, "1"));
+    f = chain;
+    f.quant_is_subgraph_output = true;
+    EXPECT_FALSE(accepts(f, "1"));
+  }
+  // A DEQUANTIZE nothing reads is no chain.
+  {
+    Fp8QdqActivationFacts f = chain;
+    f.dequant_uses = 0;
+    f.dequant_fc_uses = 0;
+    EXPECT_FALSE(accepts(f, "1"));
+  }
+  // The facts of the chain itself still hold under the switch.
+  {
+    Fp8QdqActivationFacts f = chain;
+    f.quant_per_tensor = false;
+    EXPECT_FALSE(accepts(f, "1"));
+    f = chain;
+    f.zero_point = 1;
+    EXPECT_FALSE(accepts(f, "1"));
+    f = chain;
+    f.scale = 0.0f;
+    EXPECT_FALSE(accepts(f, "2"));
+  }
+  // FP8_QDQ rolled back, 16-bit activations, other policies.
+  for (const char* on : {"1", "2"}) {
+    EXPECT_FALSE(accepts(chain, on, "diffusion", fp32, "0"));
+    EXPECT_FALSE(accepts(chain, on, "diffusion", DiffusionActivations::kFp16));
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+      EXPECT_FALSE(accepts(chain, on, policy))
+          << (policy == nullptr ? "<null>" : policy);
+    }
+  }
+
+  // The single-consumer chain is what it was, with the switch or without.
+  Fp8QdqActivationFacts single = chain;
+  single.dequant_uses = 1;
+  single.dequant_fc_uses = 1;
+  for (const char* any :
+       {static_cast<const char*>(nullptr), "0", "1", "2", "3"}) {
+    EXPECT_TRUE(accepts(single, any)) << (any == nullptr ? "<null>" : any);
+  }
+  // One use that is not a product is for the caller to tell (it starts from
+  // a product): the predicate takes a single use as it always did.
+  single.dequant_fc_uses = 0;
+  EXPECT_TRUE(accepts(single, nullptr));
+  EXPECT_TRUE(accepts(single, "1"));
+}
+
 TEST(Fp16ConvTest, DefaultOnUnderDiffusionFp32OrBf16ActivationsWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp16ConvEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV");

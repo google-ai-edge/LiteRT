@@ -121,6 +121,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS` | unset (off) | `1` to enable | Blockwise INT4 and per-channel INT8 FCs, FP32 activations | Emulates XNNPack's per-row dynamic asymmetric int8 input quantization (`xnn_qd8_asymmetric_quantization_params`) in FP32 before the matmul and rescales per row by `1 / inv_scale` before bias. Leaves FP16-constant and direct FP8 FCs untouched. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D` that computes in FP16 (`FP16_CONV` on), FP32 activations | Candidate, see "FP16 Islands" below: the values between FP16 convolutions stay FP16, the statistics of op-by-op norms stay FP32. Any other value, 16-bit activations, `FP16_CONV=0`, and a subgraph without such a convolution leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D`, FP32 activations | Candidate, see "NCHW Twins" below: the NHWC tensors between convolutions are held in NCHW, so that no transpose layer surrounds a convolution. Any other value, 16-bit activations, and a subgraph without a convolution leave the plan unchanged. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED` | unset (off) | `1` or `2` to enable | Per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE` whose `DEQUANTIZE` feeds several direct `FLOAT8_E4M3FN` constant FCs and nothing else, where `FP8_QDQ` is on | Candidate, see "Shared FP8 Q/DQ" below: each of the FCs is fused as a single-consumer chain is, with one TensorRT quantize for the chain (`1`) or one per FC (`2`). Any other value, `FP8_QDQ=0`, 16-bit activations, and a chain with any other reader leave the plan unchanged. |
 
 ### FP16 Islands (candidate, default off)
 
@@ -205,6 +206,37 @@ its only FP32 values of activation size are the casts inside the norm core
 that feed the FP32 statistics. The compile log reports
 `diffusion nchw twins: twins=<n> nhwc_transposes=<k>`. The switch does not
 change `kDiffusionLoweringVersion`.
+
+### Shared FP8 Q/DQ (candidate, default off)
+
+An FP8 export with static activation quantization writes one
+`QUANTIZE -> DEQUANTIZE` pair in front of the q, k and v products of an
+attention stream, so the `DEQUANTIZE` output has three readers. `FP8_QDQ`
+fuses a chain only when that output has one reader: here the pair is lowered
+as two layers of its own and each product takes the FP16 path, with a cast
+and the `GEMM_SHIFT` scale on each side. With
+`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED` set to `1` or `2`, a chain
+that `FP8_QDQ` would fuse but for the number of readers is fused into every
+product behind it, when each reader of the `DEQUANTIZE` output is the input
+of a direct `FLOAT8_E4M3FN` constant `FULLY_CONNECTED` (one other reader, or
+the output leaving the subgraph, keeps the whole chain as it is without the
+switch):
+
+- `1`: the flatten, the cast to `kFLOAT` and the TensorRT quantize are added
+  once for the chain; each product adds its own dequantize and matrix
+  multiply.
+- `2`: each product adds its own quantize and dequantize, as if it had a
+  chain of its own.
+
+In both, nothing lies between a dequantize and its matrix multiply, the form
+the single-consumer fusion has. Which of the two TensorRT-RTX runs as FP8
+kernels is for the device to tell (`SharedFp8QdqProductsMatchReference` in
+`flux_lowering_gpu_test` prints the engine information of each). A chain with
+one product builds the same plan under every value. For each subgraph with a
+fused chain the compile log reports, with or without the switch,
+`diffusion FP8 Q/DQ: chains=<n> fused_fcs=<m> shared_chains=<k>`: the chains
+fused, the products fused into them, and the chains with more than one
+product. The switch does not change `kDiffusionLoweringVersion`.
 
 Separately, dispatch honors `LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0` (default
 enabled) to disable process-wide activation arena sharing for plans carrying

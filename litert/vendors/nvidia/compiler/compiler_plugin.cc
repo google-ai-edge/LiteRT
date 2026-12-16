@@ -872,6 +872,11 @@ std::string BuildCompilerSdkVersion() {
       // held in NCHW so that no transpose surrounds a convolution
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS",
+      // =1 or =2: static FP8 activation QUANTIZE -> DEQUANTIZE chains that
+      // feed several direct FP8 products are fused into each of them, with
+      // one TensorRT quantize for the chain (1) or one per product (2)
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

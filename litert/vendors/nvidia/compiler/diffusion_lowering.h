@@ -904,21 +904,69 @@ struct Fp8QdqActivationFacts {
   bool dequant_output_unquantized = false;
   size_t quant_uses = 0;
   size_t dequant_uses = 0;
+  // Of dequant_uses, those that are the input of a direct FLOAT8_E4M3FN
+  // constant FULLY_CONNECTED this build lowers after the DEQUANTIZE.
+  size_t dequant_fc_uses = 0;
   bool quant_is_subgraph_output = false;
   bool dequant_is_subgraph_output = false;
 };
 
+// Candidate switch (off unless "1" or "2"), acting only where
+// UseDiffusionFp8Qdq holds: a QUANTIZE -> DEQUANTIZE chain whose DEQUANTIZE
+// feeds several direct FLOAT8_E4M3FN products and nothing else (q, k and v of
+// one attention stream) is fused into each of them, where the single-consumer
+// rule leaves all of them unfused.
+//   "1": one TensorRT quantize for the chain and a dequantize per product.
+//   "2": a quantize and a dequantize per product.
+// Any other value, another policy, 16-bit activations and FP8_QDQ=0 leave the
+// plan as it is without the variable.
+inline constexpr char kDiffusionFp8QdqSharedEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED";
+
+enum class DiffusionFp8QdqShared {
+  kOff,
+  kOneQuantize,
+  kQuantizePerProduct,
+};
+
+inline DiffusionFp8QdqShared PlanDiffusionFp8QdqShared(
+    const char* policy, DiffusionActivations activations,
+    const char* qdq_env_value, const char* shared_env_value) {
+  if (!UseDiffusionFp8Qdq(policy, activations, qdq_env_value) ||
+      shared_env_value == nullptr) {
+    return DiffusionFp8QdqShared::kOff;
+  }
+  if (std::strcmp(shared_env_value, "1") == 0) {
+    return DiffusionFp8QdqShared::kOneQuantize;
+  }
+  if (std::strcmp(shared_env_value, "2") == 0) {
+    return DiffusionFp8QdqShared::kQuantizePerProduct;
+  }
+  return DiffusionFp8QdqShared::kOff;
+}
+
+// Whether the chain of `facts` is fused into the products behind it. Without
+// `shared_env_value` the DEQUANTIZE has one use; with it (see
+// kDiffusionFp8QdqSharedEnv) it may have several, when every one of them is
+// such a product: one other reader keeps the whole chain as it is.
 inline bool AcceptsFp8QdqActivation(const char* policy,
                                     DiffusionActivations activations,
                                     const char* env_value,
-                                    const Fp8QdqActivationFacts& facts) {
+                                    const Fp8QdqActivationFacts& facts,
+                                    const char* shared_env_value = nullptr) {
+  const bool shared = PlanDiffusionFp8QdqShared(policy, activations, env_value,
+                                                shared_env_value) !=
+                      DiffusionFp8QdqShared::kOff;
+  const bool dequant_feeds_products_only =
+      facts.dequant_uses == 1 || (shared && facts.dequant_uses > 1 &&
+                                  facts.dequant_uses == facts.dequant_fc_uses);
   return UseDiffusionFp8Qdq(policy, activations, env_value) &&
          facts.input_runtime_float32 && facts.input_unquantized &&
          facts.quant_is_fp8 && !facts.quant_is_constant &&
          facts.quant_per_tensor && facts.scale > 0.0f &&
          std::isfinite(facts.scale) && facts.zero_point == 0 &&
          facts.dequant_output_float32 && facts.dequant_output_unquantized &&
-         facts.quant_uses == 1 && facts.dequant_uses == 1 &&
+         facts.quant_uses == 1 && dequant_feeds_products_only &&
          !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 

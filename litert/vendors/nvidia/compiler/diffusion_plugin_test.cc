@@ -379,6 +379,37 @@ TEST_F(DiffusionPluginTest, NchwTwinsVariableChangesTheCacheKey) {
   EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
 }
 
+// Shared FP8 Q/DQ is a candidate, off unless set: the key of an engine built
+// without the variable is the key it had, and each of its values has its own.
+TEST_F(DiffusionPluginTest, Fp8QdqSharedVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_shared(litert::nvidia::kDiffusionFp8QdqSharedEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string off;
+  std::string one_quantize;
+  std::string quantize_per_product;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp8QdqSharedEnv, "0");
+    off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp8QdqSharedEnv, "1");
+    one_quantize = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp8QdqSharedEnv, "2");
+    quantize_per_product = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, off);
+  EXPECT_NE(base, one_quantize);
+  EXPECT_NE(base, quantize_per_product);
+  EXPECT_NE(off, one_quantize);
+  EXPECT_NE(off, quantize_per_product);
+  EXPECT_NE(one_quantize, quantize_per_product);
+  // Unset again, the key is the one it was.
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
 TEST_F(DiffusionPluginTest, DiffusionPolicyMarksBytecodeToShareProcessArena) {
   const std::vector<uint8_t> diffusion_bytes =
       CompileSimpleAdd("diffusion", nullptr);

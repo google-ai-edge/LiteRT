@@ -15799,12 +15799,44 @@ class TensorRtGraphBuilder {
   struct FusedFp8QdqFc {
     Tensor input;
     Tensor quantized;
+    // Whether the products of the chain read one TensorRT quantize
+    // (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED=1) rather than one
+    // each.
+    bool one_quantize = false;
   };
+
+  // The uses of `dq_out`, the output of the DEQUANTIZE at `dq_order`, that
+  // are the input of a direct FLOAT8_E4M3FN constant FULLY_CONNECTED this
+  // build lowers after it (Fp8QdqActivationFacts::dequant_fc_uses).
+  Expected<size_t> CountDirectFp8ProductUses(const Tensor& dq_out,
+                                             size_t dq_order) {
+    size_t products = 0;
+    for (const auto& use : dq_out.Uses()) {
+      const Op& user = use.user;
+      if (use.user_arg_ind != 0 ||
+          user.Code() != kLiteRtOpCodeTflFullyConnected ||
+          unlowered_ops_.count(user.Get()) != 0) {
+        continue;
+      }
+      const auto order = op_order_.find(user.Get());
+      if (order == op_order_.end() || order->second <= dq_order) {
+        continue;
+      }
+      LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                              IsDiffusionDirectFp8FullyConnected(user));
+      if (direct_fp8) {
+        ++products;
+      }
+    }
+    return products;
+  }
 
   // Candidate N14: finds single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN
   // per-tensor symmetric) -> DEQUANTIZE(-> FLOAT32) chains feeding direct
   // FLOAT8_E4M3FN constant FULLY_CONNECTED ops under diffusion + FP32/BF16
-  // activations when LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1.
+  // activations when LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1. Under
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED the DEQUANTIZE of a chain
+  // may feed several such ops, and nothing else: each of them is fused.
   Expected<void> FindDiffusionFp8QdqChains(const Subgraph& subgraph) {
     const char* policy = std::getenv(kPartitionPolicyEnv);
     const char* env_value = std::getenv(kDiffusionFp8QdqEnv);
@@ -15812,6 +15844,15 @@ class TensorRtGraphBuilder {
     if (!UseDiffusionFp8Qdq(policy, activations, env_value)) {
       return {};
     }
+    const char* shared_env_value = std::getenv(kDiffusionFp8QdqSharedEnv);
+    const bool one_quantize =
+        PlanDiffusionFp8QdqShared(policy, activations, env_value,
+                                  shared_env_value) ==
+        DiffusionFp8QdqShared::kOneQuantize;
+    // The DEQUANTIZE of each chain accepted in this pass, with the number of
+    // its products found so far. The first product of a chain marks its
+    // QUANTIZE and DEQUANTIZE as not lowered; the later ones find them here.
+    std::unordered_map<LiteRtOp, size_t> chain_products;
     std::unordered_set<LiteRtTensor> subgraph_outputs;
     for (const auto& out : subgraph.Outputs()) {
       subgraph_outputs.insert(out.Get());
@@ -15841,6 +15882,16 @@ class TensorRtGraphBuilder {
           q_op->Outputs()[0].Get() != q_tensor.Get()) {
         continue;
       }
+      const Tensor x_tensor = q_op->Inputs()[0];
+      if (const auto chain = chain_products.find(dq_op->Get());
+          chain != chain_products.end()) {
+        // The chain was accepted with every use of its DEQUANTIZE, this
+        // product among them.
+        ++chain->second;
+        fused_fp8_qdq_fcs_.emplace(
+            op.Get(), FusedFp8QdqFc{x_tensor, q_tensor, one_quantize});
+        continue;
+      }
       const auto fc_ord = op_order_.find(op.Get());
       const auto dq_ord = op_order_.find(dq_op->Get());
       const auto q_ord = op_order_.find(q_op->Get());
@@ -15853,7 +15904,6 @@ class TensorRtGraphBuilder {
           quant_regions_.count(q_op->Get()) != 0) {
         continue;
       }
-      const Tensor x_tensor = q_op->Inputs()[0];
       Fp8QdqActivationFacts facts;
       facts.input_runtime_float32 =
           !x_tensor.HasWeights() &&
@@ -15875,16 +15925,37 @@ class TensorRtGraphBuilder {
           dq_out.QTypeId() == kLiteRtQuantizationNone;
       facts.quant_uses = q_tensor.Uses().size();
       facts.dequant_uses = dq_out.Uses().size();
+      LITERT_ASSIGN_OR_RETURN(
+          facts.dequant_fc_uses,
+          CountDirectFp8ProductUses(dq_out, dq_ord->second));
       facts.quant_is_subgraph_output =
           subgraph_outputs.count(q_tensor.Get()) != 0;
       facts.dequant_is_subgraph_output =
           subgraph_outputs.count(dq_out.Get()) != 0;
-      if (!AcceptsFp8QdqActivation(policy, activations, env_value, facts)) {
+      if (!AcceptsFp8QdqActivation(policy, activations, env_value, facts,
+                                   shared_env_value)) {
         continue;
       }
       unlowered_ops_.insert(q_op->Get());
       unlowered_ops_.insert(dq_op->Get());
-      fused_fp8_qdq_fcs_.emplace(op.Get(), FusedFp8QdqFc{x_tensor, q_tensor});
+      chain_products.emplace(dq_op->Get(), 1);
+      fused_fp8_qdq_fcs_.emplace(
+          op.Get(), FusedFp8QdqFc{x_tensor, q_tensor, one_quantize});
+    }
+    if (!chain_products.empty()) {
+      size_t fused_fcs = 0;
+      size_t shared_chains = 0;
+      for (const auto& [dequantize, products] : chain_products) {
+        static_cast<void>(dequantize);
+        fused_fcs += products;
+        if (products > 1) {
+          ++shared_chains;
+        }
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX diffusion FP8 Q/DQ: chains=%zu "
+                 "fused_fcs=%zu shared_chains=%zu",
+                 chain_products.size(), fused_fcs, shared_chains);
     }
     return {};
   }
@@ -16382,22 +16453,38 @@ class TensorRtGraphBuilder {
     // Flatten BEFORE Q -> DQ so nothing sits between IDequantize and
     // MatrixMultiply.
     const bool flatten_input = input_dims.nbDims != 2;
-    nvinfer1::ITensor* act = input;
-    if (flatten_input) {
-      nvinfer1::Dims flat{};
-      flat.nbDims = 2;
-      flat.d[0] = 1;
-      for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
-        flat.d[0] *= input_dims.d[i];
+    // Under FP8_QDQ_SHARED=1 the products of one chain read one quantize: the
+    // first of them adds the flatten, the cast and the IQuantize, the others
+    // find its output here. Each still adds its own IDequantize below.
+    nvinfer1::ITensor* act_q = nullptr;
+    if (fused.one_quantize) {
+      if (const auto shared =
+              shared_fp8_qdq_quantizes_.find(fused.quantized.Get());
+          shared != shared_fp8_qdq_quantizes_.end()) {
+        act_q = shared->second;
       }
-      flat.d[1] = expected_columns;
-      LITERT_ASSIGN_OR_RETURN(act, ReshapeTensor(act, flat));
     }
-    LITERT_ASSIGN_OR_RETURN(act,
-                            AddCastTensor(act, nvinfer1::DataType::kFLOAT));
-    LITERT_ASSIGN_OR_RETURN(
-        auto* act_q,
-        AddQuantizeTensor(act, fused.quantized, nvinfer1::DataType::kFP8));
+    if (act_q == nullptr) {
+      nvinfer1::ITensor* act = input;
+      if (flatten_input) {
+        nvinfer1::Dims flat{};
+        flat.nbDims = 2;
+        flat.d[0] = 1;
+        for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+          flat.d[0] *= input_dims.d[i];
+        }
+        flat.d[1] = expected_columns;
+        LITERT_ASSIGN_OR_RETURN(act, ReshapeTensor(act, flat));
+      }
+      LITERT_ASSIGN_OR_RETURN(act,
+                              AddCastTensor(act, nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          act_q,
+          AddQuantizeTensor(act, fused.quantized, nvinfer1::DataType::kFP8));
+      if (fused.one_quantize) {
+        shared_fp8_qdq_quantizes_.emplace(fused.quantized.Get(), act_q);
+      }
+    }
     int shift = DiffusionGemmShift(product_type);
     if (shift > 0 && product_type == nvinfer1::DataType::kHALF) {
       const float scaled =
@@ -26664,6 +26751,11 @@ class TensorRtGraphBuilder {
   // Direct FP8 constant FULLY_CONNECTED ops whose preceding single-consumer
   // QUANTIZE(FP8) -> DEQUANTIZE activation chain is fused by N14.
   std::unordered_map<LiteRtOp, FusedFp8QdqFc> fused_fp8_qdq_fcs_;
+  // Under LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED=1: the output of
+  // the TensorRT quantize of a fused chain, by the model's QUANTIZE output,
+  // for the products of the chain after the first.
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*>
+      shared_fp8_qdq_quantizes_;
   bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
