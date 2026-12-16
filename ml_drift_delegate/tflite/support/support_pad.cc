@@ -326,14 +326,6 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
       return false;
     }
   }
-  // ML Drift's padding kernel gates batch bounds checks on the source tensor
-  // having Axis::kBatch (b > 1), so padding dim 0 from 1 to > 1 replicates
-  // slice 0 instead of padding. Fall back to CPU for this case.
-  if (input_tensor.dims->data[0] == 1 &&
-      (paddings_data[0] > 0 || paddings_data[1] > 0)) {
-    *error = "Padding dimension 0 from size 1 to > 1 is not supported.";
-    return false;
-  }
 
   return true;
 }

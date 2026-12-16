@@ -129,7 +129,7 @@ TEST(PadSupportTest, Pad2DDim0Eq1ZeroBatchPadding) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
 }
 
-TEST(PadSupportTest, RejectsDim0Eq1NonZeroBatchPadding) {
+TEST(PadSupportTest, SupportsDim0Eq1NonZeroBatchPadding) {
   StubContextBuilder context_builder;
   const int input = context_builder.AddTensor(kTfLiteFloat32, {1, 4});
   const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {2, 2});
@@ -142,10 +142,10 @@ TEST(PadSupportTest, RejectsDim0Eq1NonZeroBatchPadding) {
   ASSERT_NE(context, nullptr);
   std::vector<int32_t> paddings_data = {1, 0, 0, 0};
   SetConstInt32Data(context, paddings, paddings_data);
-  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
 }
 
-TEST(PadSupportTest, RejectsDim0Eq1NonZeroBatchPadAfter) {
+TEST(PadSupportTest, SupportsDim0Eq1NonZeroBatchPadAfter) {
   StubContextBuilder context_builder;
   const int input = context_builder.AddTensor(kTfLiteFloat32, {1, 4});
   const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {2, 2});
@@ -158,7 +158,7 @@ TEST(PadSupportTest, RejectsDim0Eq1NonZeroBatchPadAfter) {
   ASSERT_NE(context, nullptr);
   std::vector<int32_t> paddings_data = {0, 1, 0, 0};
   SetConstInt32Data(context, paddings, paddings_data);
-  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
 }
 
 TEST(PadSupportTest, RejectsNegativePaddings) {
