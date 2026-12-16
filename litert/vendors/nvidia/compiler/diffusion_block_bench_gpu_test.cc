@@ -99,6 +99,7 @@ using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
+using ::litert::nvidia::flux_test::kHalfScores;
 using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
@@ -160,6 +161,12 @@ std::vector<BenchEnvironment> BuiltinBenchEnvironments() {
        {{kMaxAuxStreams, "0"}, {kActivations, "1"}},
        std::nullopt,
        false},
+      // Candidate HS: attention scores, mask and softmax in kHALF with one
+      // stream (directly comparable against aux0).
+      {"half_scores",
+       {{kMaxAuxStreams, "0"}, {kHalfScores, "1"}},
+       std::nullopt,
+       true},
       // The cost of the power-of-two scales around the 16-bit products.
       {"shift0", {{kGemmShift, "0"}}, std::nullopt, true},
       // Candidates: the products that share one Q/DQ pair fused, with one
@@ -697,6 +704,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
   std::optional<ScopedTestEnv> no_shared_qdq;
   std::optional<ScopedTestEnv> no_fp8_dyn;
   std::optional<ScopedTestEnv> no_int8_products;
+  std::optional<ScopedTestEnv> no_half_scores;
   if (custom_envs.empty()) {
     no_aux_streams.emplace(kMaxAuxStreams, nullptr);
     no_activations.emplace(kActivations, nullptr);
@@ -704,6 +712,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
     no_shared_qdq.emplace(kFp8QdqShared, nullptr);
     no_fp8_dyn.emplace(kFp8DynamicInputs, nullptr);
     no_int8_products.emplace(kInt8Products, nullptr);
+    no_half_scores.emplace(kHalfScores, nullptr);
   }
   const std::vector<BenchEnvironment> envs =
       custom_envs.empty() ? BuiltinBenchEnvironments() : custom_envs;

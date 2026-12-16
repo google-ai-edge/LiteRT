@@ -3066,5 +3066,108 @@ TEST(DiffusionGroupNormTest, SpatialPredicateRejectsMismatchesAndExtraUses) {
   }
 }
 
+TEST(DiffusionHalfScoresTest, SwitchGateRequiresDiffusionFp32AttnAndOne) {
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "2", "true"}) {
+    EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, nullptr, off));
+  }
+  for (const char* attn : {static_cast<const char*>(nullptr), "", "1"}) {
+    EXPECT_TRUE(UseDiffusionHalfScores("diffusion", false, attn, "1"));
+  }
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, "0", "1"));
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", true, nullptr, "1"));
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionHalfScores(policy, false, nullptr, "1"));
+  }
+}
+
+TEST(DiffusionHalfScoresTest, ChainPredicateAndMaskConversion) {
+  auto valid = []() {
+    DiffusionHalfScoresFacts f;
+    f.ops_in_order = true;
+    f.p1_fp16_attention = true;
+    f.p2_fp16_attention = true;
+    f.static_float32_chain = true;
+    f.softmax_beta_one = true;
+    f.single_consumer_chain = true;
+    return f;
+  };
+
+  // Absent, constant, and runtime masks all accepted when valid.
+  for (const HalfScoresMaskKind kind :
+       {HalfScoresMaskKind::kNone, HalfScoresMaskKind::kConstant,
+        HalfScoresMaskKind::kRuntime}) {
+    auto f = valid();
+    f.mask_kind = kind;
+    f.mask_valid = true;
+    EXPECT_TRUE(AcceptsDiffusionHalfScores(f));
+  }
+  // Optional scale mul accepted when scale fits FP16, rejected otherwise.
+  {
+    auto f = valid();
+    f.has_scale_mul = true;
+    f.scale_fits_fp16 = true;
+    EXPECT_TRUE(AcceptsDiffusionHalfScores(f));
+    f.scale_fits_fp16 = false;
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f));
+  }
+  // Invalid mask rejects when mask is present, ignored when kNone.
+  {
+    auto f = valid();
+    f.mask_kind = HalfScoresMaskKind::kConstant;
+    f.mask_valid = false;
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f));
+    f.mask_kind = HalfScoresMaskKind::kRuntime;
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f));
+    f.mask_kind = HalfScoresMaskKind::kNone;
+    EXPECT_TRUE(AcceptsDiffusionHalfScores(f));
+  }
+  // Every required boolean rejects when false (second consumer / subgraph
+  // output on path -> single_consumer_chain=false, etc.).
+  for (int i = 0; i < 6; ++i) {
+    auto f = valid();
+    switch (i) {
+      case 0:
+        f.ops_in_order = false;
+        break;
+      case 1:
+        f.p1_fp16_attention = false;
+        break;
+      case 2:
+        f.p2_fp16_attention = false;
+        break;
+      case 3:
+        f.static_float32_chain = false;
+        break;
+      case 4:
+        f.softmax_beta_one = false;
+        break;
+      case 5:
+        f.single_consumer_chain = false;
+        break;
+    }
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f)) << "case=" << i;
+  }
+
+  // Host constant mask conversion clamps below -65504 and rejects NaN / >
+  // 65504.
+  const float src[] = {0.0f, -10.0f, -65504.0f, -1e9f, -1e30f};
+  uint16_t dst[5] = {};
+  ASSERT_TRUE(ConvertMaskFloat32ToHalfBits(src, 5, dst));
+  EXPECT_EQ(HalfBitsToFloat(dst[0]), 0.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[1]), -10.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[2]), -65504.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[3]), -65504.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[4]), -65504.0f);
+
+  const float bad_pos[] = {0.0f, 70000.0f};
+  EXPECT_FALSE(ConvertMaskFloat32ToHalfBits(bad_pos, 2, dst));
+  const float bad_nan[] = {std::numeric_limits<float>::quiet_NaN()};
+  EXPECT_FALSE(ConvertMaskFloat32ToHalfBits(bad_nan, 1, dst));
+  const float bad_inf[] = {-std::numeric_limits<float>::infinity()};
+  EXPECT_FALSE(ConvertMaskFloat32ToHalfBits(bad_inf, 1, dst));
+}
+
 }  // namespace
 }  // namespace litert::nvidia

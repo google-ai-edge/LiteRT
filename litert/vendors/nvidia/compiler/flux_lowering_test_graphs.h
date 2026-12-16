@@ -102,6 +102,8 @@ inline constexpr char kFp16RuntimeFc[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
 inline constexpr char kGroupNorm[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM";
+inline constexpr char kHalfScores[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES";
 inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 inline constexpr char kFp16Islands[] =
@@ -4388,6 +4390,299 @@ class DecoderAttentionGraph {
   float scale_;
   std::array<int32_t, 2> probs_shape_;
   std::vector<float> bias_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
+// Options for MaskedAttentionGraph (P1 BMM -> [ADD mask] -> SOFTMAX ->
+// [RESHAPE] -> P2 BMM).
+struct MaskedAttentionOptions {
+  enum class MaskMode { kNone, kRuntime, kConstant };
+  MaskMode mask_mode = MaskMode::kRuntime;
+  // Constant mask values [tokens] used when mask_mode == kConstant.
+  std::vector<float> constant_mask;
+  // Expose softmax output as an extra subgraph output (negative test: HS must
+  // reject a chain with a subgraph output or extra consumer on the path).
+  bool expose_softmax_output = false;
+  // Add a second consumer to P1's score output (negative test).
+  bool extra_scores_consumer = false;
+};
+
+// Attention graph matching transformer score/mask/softmax topology:
+//   scores = BATCH_MATMUL(q [H, S, D], k_t [H, D, S]) -> [H, S, S]
+//   [ADD(scores, mask [1, 1, 1, S]) -> [1, H, S, S]]
+//   probs  = SOFTMAX(scores)
+//   [RESHAPE(probs -> [H, S, S])]
+//   out    = BATCH_MATMUL(probs, v [H, S, D]) -> [H, S, D]
+class MaskedAttentionGraph {
+ public:
+  MaskedAttentionGraph(int32_t heads, int32_t tokens, int32_t depth,
+                       const MaskedAttentionOptions& options = {})
+      : heads_(heads),
+        tokens_(tokens),
+        depth_(depth),
+        options_(options),
+        probs_3d_shape_{heads, tokens, tokens},
+        const_mask_(options.constant_mask) {
+    if (options_.mask_mode == MaskedAttentionOptions::MaskMode::kConstant &&
+        const_mask_.empty()) {
+      const_mask_.assign(tokens_, 0.0f);
+      for (int32_t j = tokens_ / 2; j < tokens_; ++j) {
+        const_mask_[j] = -1e9f;
+      }
+    }
+
+    graph_ = &model_.EmplaceSubgraph();
+    auto& q = graph_->EmplaceTensor();
+    q.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                   {heads, tokens, depth}));
+    q.SetName("q");
+    graph_->Inputs().push_back(&q);
+
+    auto& k_t = graph_->EmplaceTensor();
+    k_t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                     {heads, depth, tokens}));
+    k_t.SetName("k_t");
+    graph_->Inputs().push_back(&k_t);
+
+    auto& v = graph_->EmplaceTensor();
+    v.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                   {heads, tokens, depth}));
+    v.SetName("v");
+    graph_->Inputs().push_back(&v);
+
+    LiteRtTensorT* mask = nullptr;
+    if (options_.mask_mode == MaskedAttentionOptions::MaskMode::kRuntime) {
+      auto& m = graph_->EmplaceTensor();
+      m.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, 1, tokens}));
+      m.SetName("mask");
+      graph_->Inputs().push_back(&m);
+      mask = &m;
+    } else if (options_.mask_mode ==
+               MaskedAttentionOptions::MaskMode::kConstant) {
+      auto& m = graph_->EmplaceTensor();
+      m.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, 1, tokens}));
+      m.SetName("const_mask");
+      SetWeightsFromUnownedBuffer(
+          m.Weights(), litert::BufferRef<uint8_t>(
+                           reinterpret_cast<const uint8_t*>(const_mask_.data()),
+                           const_mask_.size() * sizeof(float)));
+      mask = &m;
+    }
+
+    auto& scores = graph_->EmplaceTensor();
+    scores.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {heads, tokens, tokens}));
+    scores.SetName("scores");
+    auto& p1 = graph_->EmplaceOp();
+    p1.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT bmm1_opts;
+    tflite::BuiltinOptionsUnion bmm1_union;
+    bmm1_union.Set(std::move(bmm1_opts));
+    litert::internal::SetTflOptions(p1, std::move(bmm1_union));
+    litert::internal::AttachInput(&q, p1);
+    litert::internal::AttachInput(&k_t, p1);
+    litert::internal::AttachOutput(&scores, p1);
+    ops_.push_back(&p1);
+
+    LiteRtTensorT* extra_out = nullptr;
+    if (options_.extra_scores_consumer) {
+      auto& extra = graph_->EmplaceTensor();
+      extra.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                         {heads, tokens, tokens}));
+      extra.SetName("extra_scores");
+      auto& add_zero = graph_->EmplaceOp();
+      add_zero.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::AddOptionsT add_opts;
+      tflite::BuiltinOptionsUnion add_union;
+      add_union.Set(std::move(add_opts));
+      litert::internal::SetTflOptions(add_zero, std::move(add_union));
+      auto& z = graph_->EmplaceTensor();
+      z.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+      z.SetName("zero");
+      SetWeightsFromUnownedBuffer(
+          z.Weights(),
+          litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&zero_),
+                                     sizeof(zero_)));
+      litert::internal::AttachInput(&scores, add_zero);
+      litert::internal::AttachInput(&z, add_zero);
+      litert::internal::AttachOutput(&extra, add_zero);
+      ops_.push_back(&add_zero);
+      extra_out = &extra;
+    }
+
+    LiteRtTensorT* sm_in = &scores;
+    const bool has_mask = mask != nullptr;
+    if (has_mask) {
+      auto& masked = graph_->EmplaceTensor();
+      masked.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                          {1, heads, tokens, tokens}));
+      masked.SetName("masked");
+      auto& add = graph_->EmplaceOp();
+      add.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::AddOptionsT add_opts;
+      tflite::BuiltinOptionsUnion add_union;
+      add_union.Set(std::move(add_opts));
+      litert::internal::SetTflOptions(add, std::move(add_union));
+      litert::internal::AttachInput(&scores, add);
+      litert::internal::AttachInput(mask, add);
+      litert::internal::AttachOutput(&masked, add);
+      ops_.push_back(&add);
+      sm_in = &masked;
+    }
+
+    auto& probs = graph_->EmplaceTensor();
+    if (has_mask) {
+      probs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                         {1, heads, tokens, tokens}));
+    } else {
+      probs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                         {heads, tokens, tokens}));
+    }
+    probs.SetName("probs");
+    auto& softmax = graph_->EmplaceOp();
+    softmax.SetOpCode(kLiteRtOpCodeTflSoftmax);
+    tflite::SoftmaxOptionsT sm_opts;
+    sm_opts.beta = 1.0f;
+    tflite::BuiltinOptionsUnion sm_union;
+    sm_union.Set(std::move(sm_opts));
+    litert::internal::SetTflOptions(softmax, std::move(sm_union));
+    litert::internal::AttachInput(sm_in, softmax);
+    litert::internal::AttachOutput(&probs, softmax);
+    ops_.push_back(&softmax);
+
+    LiteRtTensorT* p2_lhs = &probs;
+    if (has_mask) {
+      auto& shape_const = graph_->EmplaceTensor();
+      shape_const.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {3}));
+      shape_const.SetName("probs_3d_shape");
+      SetWeightsFromUnownedBuffer(
+          shape_const.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(probs_3d_shape_.data()),
+              probs_3d_shape_.size() * sizeof(int32_t)));
+      auto& probs_3d = graph_->EmplaceTensor();
+      probs_3d.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                            {heads, tokens, tokens}));
+      probs_3d.SetName("probs_3d");
+      auto& reshape = graph_->EmplaceOp();
+      reshape.SetOpCode(kLiteRtOpCodeTflReshape);
+      litert::internal::AttachInput(&probs, reshape);
+      litert::internal::AttachInput(&shape_const, reshape);
+      litert::internal::AttachOutput(&probs_3d, reshape);
+      ops_.push_back(&reshape);
+      p2_lhs = &probs_3d;
+    }
+
+    auto& out = graph_->EmplaceTensor();
+    out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                     {heads, tokens, depth}));
+    out.SetName("output");
+    graph_->Outputs().push_back(&out);
+    if (options_.expose_softmax_output) {
+      graph_->Outputs().push_back(&probs);
+    }
+    if (extra_out != nullptr) {
+      graph_->Outputs().push_back(extra_out);
+    }
+
+    auto& p2 = graph_->EmplaceOp();
+    p2.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT bmm2_opts;
+    tflite::BuiltinOptionsUnion bmm2_union;
+    bmm2_union.Set(std::move(bmm2_opts));
+    litert::internal::SetTflOptions(p2, std::move(bmm2_union));
+    litert::internal::AttachInput(p2_lhs, p2);
+    litert::internal::AttachInput(&v, p2);
+    litert::internal::AttachOutput(&out, p2);
+    ops_.push_back(&p2);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  size_t OutputElements() const {
+    return static_cast<size_t>(heads_) * static_cast<size_t>(tokens_) *
+           static_cast<size_t>(depth_);
+  }
+
+  std::vector<float> Reference(
+      const std::vector<float>& q, const std::vector<float>& k_t,
+      const std::vector<float>& v,
+      const std::vector<float>& runtime_mask = {}) const {
+    const std::vector<float>* mask_ptr = nullptr;
+    if (options_.mask_mode == MaskedAttentionOptions::MaskMode::kRuntime) {
+      mask_ptr = &runtime_mask;
+    } else if (options_.mask_mode ==
+               MaskedAttentionOptions::MaskMode::kConstant) {
+      mask_ptr = &const_mask_;
+    }
+    std::vector<float> out(OutputElements(), 0.0f);
+    std::vector<double> row_scores(tokens_, 0.0);
+    std::vector<double> row_probs(tokens_, 0.0);
+    for (int32_t h = 0; h < heads_; ++h) {
+      const size_t q_head = static_cast<size_t>(h) * tokens_ * depth_;
+      const size_t k_head = static_cast<size_t>(h) * depth_ * tokens_;
+      const size_t v_head = static_cast<size_t>(h) * tokens_ * depth_;
+      for (int32_t i = 0; i < tokens_; ++i) {
+        double max_val = -std::numeric_limits<double>::infinity();
+        for (int32_t j = 0; j < tokens_; ++j) {
+          double acc = 0.0;
+          for (int32_t d = 0; d < depth_; ++d) {
+            acc += static_cast<double>(q[q_head + i * depth_ + d]) *
+                   static_cast<double>(k_t[k_head + d * tokens_ + j]);
+          }
+          if (mask_ptr != nullptr) {
+            acc += static_cast<double>((*mask_ptr)[j]);
+          }
+          row_scores[j] = acc;
+          max_val = std::max(max_val, acc);
+        }
+        double sum = 0.0;
+        for (int32_t j = 0; j < tokens_; ++j) {
+          const double e = std::exp(row_scores[j] - max_val);
+          row_probs[j] = e;
+          sum += e;
+        }
+        for (int32_t j = 0; j < tokens_; ++j) {
+          row_probs[j] /= sum;
+        }
+        for (int32_t d = 0; d < depth_; ++d) {
+          double acc = 0.0;
+          for (int32_t j = 0; j < tokens_; ++j) {
+            acc +=
+                row_probs[j] * static_cast<double>(v[v_head + j * depth_ + d]);
+          }
+          out[q_head + i * depth_ + d] = static_cast<float>(acc);
+        }
+      }
+    }
+    return out;
+  }
+
+ private:
+  int32_t heads_;
+  int32_t tokens_;
+  int32_t depth_;
+  MaskedAttentionOptions options_;
+  std::array<int32_t, 3> probs_3d_shape_;
+  std::vector<float> const_mask_;
+  float zero_ = 0.0f;
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   std::vector<LiteRtOpT*> ops_;

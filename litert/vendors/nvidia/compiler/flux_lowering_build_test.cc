@@ -84,6 +84,7 @@ using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kGroupNorm;
+using ::litert::nvidia::flux_test::kHalfScores;
 using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kNchwTwins;
@@ -91,6 +92,8 @@ using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
 using ::litert::nvidia::flux_test::LayoutAliasGraph;
+using ::litert::nvidia::flux_test::MaskedAttentionGraph;
+using ::litert::nvidia::flux_test::MaskedAttentionOptions;
 using ::litert::nvidia::flux_test::NearestResizeGraph;
 using ::litert::nvidia::flux_test::NearestResizeReference;
 using ::litert::nvidia::flux_test::OneHotTableForm;
@@ -2982,6 +2985,157 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
       auto built = norm_only.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, base) << "no_conv mode=" << mode;
+    }
+  }
+}
+
+// HS: LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES=1 keeps attention scores,
+// optional scale multiply, optional mask add, and softmax in kHALF between P1
+// and P2.
+TEST(FluxLoweringBuildTest, HalfScoresBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv attn_env(kFp16Attention, nullptr);
+
+  // (1) MaskedAttentionGraph: runtime mask, constant mask, and no mask.
+  for (const auto mode : {MaskedAttentionOptions::MaskMode::kRuntime,
+                          MaskedAttentionOptions::MaskMode::kConstant,
+                          MaskedAttentionOptions::MaskMode::kNone}) {
+    const char* name =
+        mode == MaskedAttentionOptions::MaskMode::kRuntime
+            ? "runtime_mask"
+            : (mode == MaskedAttentionOptions::MaskMode::kConstant
+                   ? "const_mask"
+                   : "no_mask");
+    MaskedAttentionOptions opts;
+    opts.mask_mode = mode;
+    MaskedAttentionGraph graph(/*heads=*/4, /*tokens=*/64, /*depth=*/32, opts);
+    ASSERT_TRUE(graph.AllOpsSupported()) << name;
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv hs_env(kHalfScores, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << name << ": " << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      unset_plan = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"half_scores %s hs=<unset>\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          name, unset_plan.size(),
+          static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+      std::fflush(stdout);
+    }
+    {
+      ScopedTestEnv hs_env(kHalfScores, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan) << name;
+    }
+    {
+      ScopedTestEnv hs_env(kHalfScores, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << name << ": " << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan) << name;
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"half_scores %s hs=1\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          name, built->engine.size(),
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+    }
+    // FP16_ATTENTION=0 disables HS too.
+    {
+      ScopedTestEnv attn_off(kFp16Attention, "0");
+      std::vector<uint8_t> base;
+      {
+        ScopedTestEnv hs_env(kHalfScores, nullptr);
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        base = std::move(built->engine);
+      }
+      {
+        ScopedTestEnv hs_env(kHalfScores, "1");
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_EQ(built->engine, base) << name;
+      }
+    }
+  }
+
+  // (2) DecoderAttentionGraph with W1c=1: P1 is a runtime-weight FC followed
+  // by scale MUL -> SOFTMAX -> RESHAPE -> BATCH_MATMUL.
+  {
+    DecoderAttentionGraph dec(/*tokens=*/64, /*depth=*/64);
+    ASSERT_TRUE(dec.AllOpsSupported());
+    ScopedTestEnv w1c_env(kFp16RuntimeFc, "1");
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv hs_env(kHalfScores, nullptr);
+      auto built = dec.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hs_env(kHalfScores, "1");
+      auto built = dec.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, base);
+    }
+  }
+
+  // (3) SingleStreamBlockGraph builds under HALF_SCORES=1 for all 3 kinds.
+  for (const BlockWeightKind kind :
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
+        BlockWeightKind::kFp8StaticQdq}) {
+    SingleStreamBlockWeights weights(kind, /*heads=*/4, /*head_depth=*/32,
+                                     /*blocks=*/1);
+    SingleStreamBlockShape shape;
+    shape.text_tokens = 16;
+    shape.image_tokens = 32;
+    shape.heads = 4;
+    shape.head_depth = 32;
+    shape.blocks = 1;
+    SingleStreamBlockGraph block(shape, weights);
+    ASSERT_TRUE(block.AllOpsSupported());
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv hs_env(kHalfScores, nullptr);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hs_env(kHalfScores, "1");
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, base) << BlockWeightKindName(kind);
+    }
+  }
+
+  // (4) Negative cases: extra consumer or subgraph output on the path leaves
+  // the plan unchanged.
+  for (const bool expose_sm : {true, false}) {
+    MaskedAttentionOptions opts;
+    opts.expose_softmax_output = expose_sm;
+    opts.extra_scores_consumer = !expose_sm;
+    MaskedAttentionGraph neg(/*heads=*/2, /*tokens=*/32, /*depth=*/16, opts);
+    ASSERT_TRUE(neg.AllOpsSupported());
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv hs_env(kHalfScores, nullptr);
+      auto built = neg.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hs_env(kHalfScores, "1");
+      auto built = neg.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base)
+          << (expose_sm ? "expose_softmax" : "extra_scores_consumer");
     }
   }
 }

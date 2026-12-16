@@ -92,12 +92,15 @@ using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kGroupNorm;
+using ::litert::nvidia::flux_test::kHalfScores;
 using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
+using ::litert::nvidia::flux_test::MaskedAttentionGraph;
+using ::litert::nvidia::flux_test::MaskedAttentionOptions;
 using ::litert::nvidia::flux_test::NearestResizeGraph;
 using ::litert::nvidia::flux_test::Printable;
 using ::litert::nvidia::flux_test::ResizeCase;
@@ -2433,6 +2436,105 @@ TEST(FluxLoweringGpuTest, Fp16RuntimeFcMatchesReference) {
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference(label, actual, reference, kFp16RelTol);
     }
+  }
+}
+
+TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv attn_env(kFp16Attention, nullptr);
+  ScopedTestEnv shift_env(kGemmShift, nullptr);
+
+  constexpr int32_t kHeads = 8;
+  constexpr int32_t kTokens = 64;
+  constexpr int32_t kDepth = 64;
+  std::vector<float> q(static_cast<size_t>(kHeads) * kTokens * kDepth);
+  std::vector<float> k_t(static_cast<size_t>(kHeads) * kDepth * kTokens);
+  std::vector<float> v(static_cast<size_t>(kHeads) * kTokens * kDepth);
+  for (size_t i = 0; i < q.size(); ++i) {
+    q[i] = 0.0625f * static_cast<float>(static_cast<int>(i % 17) - 8);
+    k_t[i] =
+        0.0625f * static_cast<float>(static_cast<int>((i * 5 + 3) % 17) - 8);
+    v[i] = 0.25f * static_cast<float>(static_cast<int>((i * 7 + 1) % 17) - 8);
+  }
+  std::vector<float> mask(kTokens, 0.0f);
+  for (int32_t j = 0; j < kTokens; ++j) {
+    mask[j] = (j % 3 == 0) ? -1e9f : 0.0f;
+  }
+
+  for (const auto mode : {MaskedAttentionOptions::MaskMode::kRuntime,
+                          MaskedAttentionOptions::MaskMode::kConstant,
+                          MaskedAttentionOptions::MaskMode::kNone}) {
+    const char* name =
+        mode == MaskedAttentionOptions::MaskMode::kRuntime
+            ? "runtime_mask"
+            : (mode == MaskedAttentionOptions::MaskMode::kConstant
+                   ? "const_mask"
+                   : "no_mask");
+    MaskedAttentionOptions opts;
+    opts.mask_mode = mode;
+    opts.constant_mask = mask;
+    MaskedAttentionGraph graph(kHeads, kTokens, kDepth, opts);
+    std::vector<std::vector<float>> inputs = {q, k_t, v};
+    if (mode == MaskedAttentionOptions::MaskMode::kRuntime) {
+      inputs.push_back(mask);
+    }
+    const std::vector<float> reference = graph.Reference(q, k_t, v, mask);
+
+    // FP32 attention lowering baseline (FP16_ATTENTION=0).
+    std::vector<float> fp32_actual;
+    {
+      ScopedTestEnv attn_off(kFp16Attention, "0");
+      ScopedTestEnv hs_off(kHalfScores, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, inputs, reference.size(), &fp32_actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(std::string("half_scores fp32_base ") + name,
+                            fp32_actual, reference, kTf32RelTol);
+    }
+
+    // Half-scores lowering against both FP32 lowering and scalar reference.
+    {
+      ScopedTestEnv hs_on(kHalfScores, "1");
+      ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("half_scores ") + name;
+      RunFloatEngine(*built, inputs, reference.size(), &actual, label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label + " vs fp32", actual, fp32_actual,
+                            kFp16RelTol);
+      CheckAgainstReference(label + " vs ref", actual, reference, kFp16RelTol);
+    }
+  }
+
+  // Decoder attention with W1c + HALF_SCORES=1.
+  {
+    DecoderAttentionGraph dec(/*tokens=*/64, /*depth=*/64);
+    std::vector<float> dq(64 * 64);
+    std::vector<float> dk(64 * 64);
+    std::vector<float> dv(64 * 64);
+    for (size_t i = 0; i < dq.size(); ++i) {
+      dq[i] = 0.125f * static_cast<float>(static_cast<int>(i % 17) - 8);
+      dk[i] =
+          0.125f * static_cast<float>(static_cast<int>((i * 5 + 3) % 17) - 8);
+      dv[i] =
+          0.25f * static_cast<float>(static_cast<int>((i * 7 + 1) % 17) - 8);
+    }
+    const std::vector<float> ref = dec.Reference(dq, dk, dv);
+    ScopedTestEnv w1c_on(kFp16RuntimeFc, "1");
+    ScopedTestEnv hs_on(kHalfScores, "1");
+    ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+    auto built = dec.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {dq, dk, dv}, ref.size(), &actual,
+                   "half_scores decoder_attn_w1c");
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("half_scores decoder_attn_w1c", actual, ref,
+                          kFp16RelTol);
   }
 }
 

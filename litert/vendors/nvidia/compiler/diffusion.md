@@ -126,6 +126,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` | unset (off) | `1` or `2` to enable | Constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs with at least `2^16` weight elements, runtime `FLOAT32` input, FP32 activations | Candidate, see "Dynamic INT8 Products" below: host-requantizes weights per row to symmetric INT8 `[-127, 127]`, dynamically quantizes each activation row by `a = max(max|x_row| / 127, 1e-12)` once per input tensor, and runs TensorRT Q/DQ INT8 matmul (`1`: all eligible FCs; `2`: shared-input FCs only). Takes precedence over FP8 lowerings; bypasses preceding static FP8 Q/DQ pairs when every consumer is taken. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC` | unset (off) | `1` to enable | Runtime `FLOAT32` `FULLY_CONNECTED` whose weights are a runtime rank-2 `FLOAT32` tensor `[rows, cols]`, no bias, no fused activation, FP32 activations, `FP16_ATTENTION` enabled | Candidate: computes runtime-weight `FULLY_CONNECTED` (such as an image decoder attention score product `QK^T`) in FP16 with `GEMM_SHIFT` scaling (`2^-k` on the weight operand, `2^k` after casting back to FP32), matching `FP16_ATTENTION` on `BATCH_MATMUL`. Logs `diffusion FP16 runtime FC: fcs=<n>` when engaged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM` | unset (`core`) | `core`, `stats`, `stats1`, `native`, `native32` | Matched 4-D GroupNorm cores (`[N, C, H, W] -> [N, G, C/G, H*W] -> core over {2, 3} -> [N, C, H, W]`) under FP16 islands | Candidate, see "4-D Spatial GroupNorm" below: lowers matched GroupNorm cores directly on the 4-D `[N, C, H, W]` tensor (`stats`: exact two-pass FP32 channel-then-group stats; `stats1`: single-pass FP32 `E[x^2] - E[x]^2`; `native`: TensorRT `INormalizationLayer` on `x` as-is; `native32`: FP32 `INormalizationLayer`). Unset/`core` keeps the reshaped norm core. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES` | unset (off) | `1` to enable | Attention score chains `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(beta=1) -> [RESHAPE] -> P2` where `P1` and `P2` take FP16 attention lowering (including W1c runtime-weight `FULLY_CONNECTED` for `P1`), FP32 activations | Candidate, see "Half-Precision Attention Scores" below: keeps scores, optional mask add, and softmax in `kHALF` end to end while keeping `P2`'s FP32 cast/post-shift unchanged. Logs `diffusion half scores: chains=<n>`. |
 
 ### FP16 Islands (default on, schema v11)
 
@@ -205,6 +206,30 @@ absorbs both `RESHAPE` ops and lowers the GroupNorm directly on the 4-D tensor
 All four spatial modes record the same island output bound as the core and
 compose with `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS=1`. The switch does
 not change `kDiffusionLoweringVersion`.
+
+### Half-Precision Attention Scores (candidate, default off)
+
+With `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES=1` (under diffusion with
+FP32 activations and `FP16_ATTENTION` enabled), a single-consumer attention
+chain `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(last axis,
+beta=1) -> [RESHAPE] -> P2` (where `P1` is an FP16-attention `BATCH_MATMUL` or
+W1c runtime-weight `FULLY_CONNECTED`, `P2` is an FP16-attention `BATCH_MATMUL`
+taking the probabilities as operand 0, and no intermediate tensor is a subgraph
+output) lowers `P1`'s post-shift `Mul(2^k)`, optional reshape/scale/mask add,
+softmax, and optional trailing reshape directly in `kHALF`, feeding `kHALF`
+probabilities into `P2` without an intermediate cast. Constant masks are
+converted to `kHALF` on the host with values below `-65504` clamped to
+`-65504`; runtime masks are clamped at `-65504` before casting to `kHALF`.
+`P2`'s output cast to `kFLOAT` and `2^k` post-shift remain unchanged.
+
+**Range contract**: attention scores must fit `kHALF` (`|score| <= 65504`).
+Default FP16 attention already requires `|score| <= 65504 * 2^k`. In diffusion
+transformers with RMS-normed `q` and `k`, scores are bounded by
+`D * (sqrt(D) * max|w| * c)^2`; image decoder attentions carry no such static
+bound and rely on device numerical checks (no NaN, PSNR) to admit the switch.
+When engaged, the compile log reports
+`diffusion half scores: chains=<n>`. The switch does not change
+`kDiffusionLoweringVersion`.
 
 ### NCHW Twins (candidate, default off)
 
@@ -390,7 +415,7 @@ static `QUANTIZE -> DEQUANTIZE` in front of every product input, q, k, v and
 MLP-in reading one pair) and an environment set next to the diffusion policy
 (`base`: none; `aux0`: `LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=0`; `half`:
 `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=1`; `aux0_half`: one stream and
-kHALF; `shift0`: `GEMM_SHIFT=0`; for the static form also `qdq_shared1` and
+kHALF; `half_scores`: one stream and `HALF_SCORES=1`; `shift0`: `GEMM_SHIFT=0`; for the static form also `qdq_shared1` and
 `qdq_shared2`: `FP8_QDQ_SHARED=1` and `=2`; for `fp8_per_row` also `fp8_dyn0`
 (`FP8_DYNAMIC_INPUTS=0` rollback) and `fp8_dyn2` (`=2`; `base` uses default
 `=1`); and for all three weight kinds `int8` and `int8_shared`:

@@ -893,6 +893,10 @@ std::string BuildCompilerSdkVersion() {
       // matched 4-D GroupNorm cores on the [N, C, H, W] tensor under FP16
       // islands (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
+      // =1 (default off): keep attention scores, mask add, and softmax in
+      // kHALF between score and value products under diffusion + FP32
+      // activations + FP16_ATTENTION (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

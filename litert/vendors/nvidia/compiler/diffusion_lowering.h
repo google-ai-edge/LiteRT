@@ -783,6 +783,69 @@ inline bool UseDiffusionFp16RuntimeFc(const char* policy, bool fp16_activations,
          facts.output_float32 && facts.no_bias && facts.no_fused_activation;
 }
 
+// Candidate switch (default OFF; "1" turns it on): keeps attention scores,
+// optional scale multiply, optional mask add, and softmax in kHALF between the
+// score product P1 (FP16 attention BATCH_MATMUL or W1c runtime-weight
+// FULLY_CONNECTED) and the value product P2 (FP16 attention BATCH_MATMUL).
+inline constexpr char kDiffusionHalfScoresEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES";
+
+inline bool UseDiffusionHalfScores(const char* policy, bool fp16_activations,
+                                   const char* fp16_attention_env,
+                                   const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations ||
+      env_value == nullptr || std::strcmp(env_value, "1") != 0) {
+    return false;
+  }
+  return fp16_attention_env == nullptr || fp16_attention_env[0] == '\0' ||
+         std::strcmp(fp16_attention_env, "0") != 0;
+}
+
+enum class HalfScoresMaskKind { kNone, kConstant, kRuntime };
+
+struct DiffusionHalfScoresFacts {
+  bool ops_in_order = false;
+  bool p1_fp16_attention = false;
+  bool p2_fp16_attention = false;
+  bool static_float32_chain = false;
+  bool has_scale_mul = false;
+  bool scale_fits_fp16 = false;
+  HalfScoresMaskKind mask_kind = HalfScoresMaskKind::kNone;
+  bool mask_valid = true;
+  bool softmax_beta_one = false;
+  bool single_consumer_chain = false;
+};
+
+inline bool AcceptsDiffusionHalfScores(const DiffusionHalfScoresFacts& facts) {
+  if (!facts.ops_in_order || !facts.p1_fp16_attention ||
+      !facts.p2_fp16_attention || !facts.static_float32_chain ||
+      !facts.softmax_beta_one || !facts.single_consumer_chain) {
+    return false;
+  }
+  if (facts.has_scale_mul && !facts.scale_fits_fp16) {
+    return false;
+  }
+  if (facts.mask_kind != HalfScoresMaskKind::kNone && !facts.mask_valid) {
+    return false;
+  }
+  return true;
+}
+
+// Converts a constant FLOAT32 attention mask to IEEE FLOAT16 bits on the host,
+// clamping values below -65504 to -65504. Returns false if any entry is
+// non-finite or above +65504.
+inline bool ConvertMaskFloat32ToHalfBits(const float* src, size_t count,
+                                         uint16_t* dst) {
+  for (size_t i = 0; i < count; ++i) {
+    const float v = src[i];
+    if (!std::isfinite(v) || v > 65504.0f) {
+      return false;
+    }
+    dst[i] = FloatToHalfBits(v < -65504.0f ? -65504.0f : v);
+  }
+  return true;
+}
+
 // Opt-in diagnostic switch (default OFF): under the diffusion policy with FP32
 // activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS=1
 // emulates XNNPack's per-row dynamic int8 input quantization

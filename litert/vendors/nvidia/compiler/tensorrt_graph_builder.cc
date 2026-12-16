@@ -5373,6 +5373,25 @@ std::optional<float> ReadFloat32Scalar(const Tensor& tensor) {
   return value;
 }
 
+Expected<std::vector<float>> ReadFloat32Constant(const Tensor& tensor) {
+  if (!tensor.HasWeights() || !IsUnquantizedFloat32(tensor)) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "Expected an unquantized FLOAT32 constant tensor");
+  }
+  LITERT_ASSIGN_OR_RETURN(auto type, tensor.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto num_elements, NumElements(type));
+  const auto bytes = tensor.Weights().Bytes();
+  if (bytes.size() != static_cast<size_t>(num_elements) * sizeof(float)) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "FLOAT32 constant byte size does not match element count");
+  }
+  std::vector<float> values(static_cast<size_t>(num_elements));
+  if (!values.empty()) {
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+  }
+  return values;
+}
+
 float HalfBitsToFloat(uint16_t half) {
   const uint32_t sign = static_cast<uint32_t>(half & 0x8000) << 16;
   const uint32_t exponent = (half >> 10) & 0x1F;
@@ -5851,6 +5870,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindDiffusionFp8QdqChains(subgraph));
     LITERT_RETURN_IF_ERROR(FindDiffusionFp16Islands(subgraph));
     FindDiffusionNchwTwins(subgraph);
+    LITERT_RETURN_IF_ERROR(FindDiffusionHalfScores(subgraph));
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -5886,6 +5906,7 @@ class TensorRtGraphBuilder {
     LogDiffusionFp8DynamicInputs();
     LogDiffusionInt8Products();
     LogDiffusionFp16RuntimeFc();
+    LogDiffusionHalfScores();
     LogExactFp32PathEnds();
     LogSharedStates();
     LogRotatedLinearSummary();
@@ -15283,7 +15304,14 @@ class TensorRtGraphBuilder {
         IsOneHotTableLookupProduct(op)) {
       return LowerOneHotTableLookup(*selector, op);
     }
-    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
+    const bool half_scores_p2 = half_scores_p2_ops_.count(op.Get()) != 0;
+    nvinfer1::ITensor* lhs = nullptr;
+    if (half_scores_p2) {
+      const HalfAware half_aware(this);
+      LITERT_ASSIGN_OR_RETURN(lhs, GetTensor(op.Inputs()[0]));
+    } else {
+      LITERT_ASSIGN_OR_RETURN(lhs, GetTensor(op.Inputs()[0]));
+    }
     LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
     bool adj_x = false;
     bool adj_y = false;
@@ -15310,7 +15338,8 @@ class TensorRtGraphBuilder {
         UseDiffusionFp16AttentionBatchMatmul(
             std::getenv(kPartitionPolicyEnv), Fp16ActivationsEnabled(),
             std::getenv(kDiffusionFp16AttentionEnv), attn_facts) &&
-        lhs->getType() == nvinfer1::DataType::kFLOAT &&
+        (lhs->getType() == nvinfer1::DataType::kFLOAT ||
+         (half_scores_p2 && lhs->getType() == nvinfer1::DataType::kHALF)) &&
         rhs->getType() == nvinfer1::DataType::kFLOAT;
     int shift = 0;
     if (fp16_attention) {
@@ -16354,6 +16383,481 @@ class TensorRtGraphBuilder {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX diffusion FP16 runtime FC: fcs=%zu",
                fp16_runtime_fcs_);
+  }
+
+  void LogDiffusionHalfScores() {
+    if (half_scores_chains_lowered_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion half scores: chains=%zu",
+               half_scores_chains_lowered_);
+  }
+
+  // Matched attention score chain under
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES=1. Lowered as a unit at
+  // `anchor` (the softmax or trailing reshape) so P1, optional reshape/scale/
+  // mask-add, softmax, and optional trailing reshape stay in kHALF, and P2
+  // consumes the kHALF probabilities without a cast.
+  struct DiffusionHalfScoresChain {
+    LiteRtOp p1 = nullptr;
+    bool p1_is_fc = false;
+    LiteRtOp reshape1 = nullptr;
+    bool has_scale_mul = false;
+    float scale_value = 1.0f;
+    HalfScoresMaskKind mask_kind = HalfScoresMaskKind::kNone;
+    Tensor mask_tensor;
+    LiteRtOp reshape2 = nullptr;
+  };
+
+  static bool IsFloat16ConstantDequantizeProducer(const Tensor& tensor) {
+    const auto def = tensor.GetDefiningOp();
+    if (!def.HasValue() || def->Code() != kLiteRtOpCodeTflDequantize ||
+        def->Inputs().size() != 1) {
+      return false;
+    }
+    const Tensor src = def->Inputs()[0];
+    return src.HasWeights() &&
+           src.ElementType() == litert::ElementType::Float16 &&
+           src.QTypeId() == kLiteRtQuantizationNone;
+  }
+
+  Expected<void> FindDiffusionHalfScores(const Subgraph& subgraph) {
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const char* attn_env = std::getenv(kDiffusionFp16AttentionEnv);
+    const char* hs_env = std::getenv(kDiffusionHalfScoresEnv);
+    const char* runtime_fc_env = std::getenv(kDiffusionFp16RuntimeFcEnv);
+    if (!UseDiffusionHalfScores(policy, Fp16ActivationsEnabled(), attn_env,
+                                hs_env)) {
+      return {};
+    }
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& out : subgraph.Outputs()) {
+      subgraph_outputs.insert(out.Get());
+    }
+    const auto is_unquant_float32 = [](const Tensor& t) {
+      return t.ElementType() == litert::ElementType::Float32 &&
+             t.QTypeId() == kLiteRtQuantizationNone;
+    };
+    const auto is_runtime_f32 = [&](const Tensor& t) {
+      return !t.HasWeights() && !IsFloat16ConstantDequantizeProducer(t) &&
+             is_unquant_float32(t);
+    };
+    const auto op_free = [&](LiteRtOp raw) {
+      return op_order_.count(raw) != 0 && unlowered_ops_.count(raw) == 0 &&
+             diffusion_norm_cores_.count(raw) == 0 &&
+             half_scores_anchors_.count(raw) == 0 &&
+             half_scores_p2_ops_.count(raw) == 0;
+    };
+
+    for (const auto& op : subgraph.Ops()) {
+      if (!op_free(op.Get()) || op.Inputs().size() != 2 ||
+          op.Outputs().size() != 1) {
+        continue;
+      }
+      bool p1_is_fc = false;
+      bool p1_ok = false;
+      if (op.Code() == kLiteRtOpCodeTflBatchMatmul) {
+        if (const auto sel = op.Inputs()[0].GetDefiningOp();
+            sel && op_order_.count(sel->Get()) != 0 &&
+            IsOneHotTableLookupProduct(op)) {
+          continue;
+        }
+        Fp16AttentionBatchMatmulFacts f;
+        f.lhs_runtime_float32 = is_runtime_f32(op.Inputs()[0]);
+        f.rhs_runtime_float32 = is_runtime_f32(op.Inputs()[1]);
+        f.output_float32 = is_unquant_float32(op.Outputs()[0]);
+        p1_ok = UseDiffusionFp16AttentionBatchMatmul(
+            policy, Fp16ActivationsEnabled(), attn_env, f);
+      } else if (op.Code() == kLiteRtOpCodeTflFullyConnected) {
+        bool w_static = false;
+        std::vector<int64_t> w_dims;
+        DescribeStaticShape(op.Inputs()[1], &w_static, &w_dims);
+        Fp16RuntimeFcFacts f;
+        f.input_runtime_float32 = is_runtime_f32(op.Inputs()[0]);
+        f.weights_runtime_float32_rank2 =
+            is_runtime_f32(op.Inputs()[1]) && w_dims.size() == 2;
+        f.output_float32 = is_unquant_float32(op.Outputs()[0]);
+        f.no_bias = op.Inputs().size() == 2;
+        f.no_fused_activation = HasNoFusedActivation(op);
+        p1_is_fc = true;
+        p1_ok = UseDiffusionFp16RuntimeFc(policy, Fp16ActivationsEnabled(),
+                                          attn_env, runtime_fc_env, f);
+      }
+      if (!p1_ok) {
+        continue;
+      }
+
+      DiffusionHalfScoresFacts facts;
+      facts.p1_fp16_attention = true;
+      facts.static_float32_chain = is_unquant_float32(op.Outputs()[0]);
+      facts.single_consumer_chain = true;
+      DiffusionHalfScoresChain chain;
+      chain.p1 = op.Get();
+      chain.p1_is_fc = p1_is_fc;
+
+      std::vector<LiteRtOp> chain_ops = {op.Get()};
+      Tensor cursor = op.Outputs()[0];
+      auto peek_next = [&](Op* next_op, size_t* arg_ind) -> bool {
+        if (subgraph_outputs.count(cursor.Get()) != 0) {
+          return false;
+        }
+        const auto uses = cursor.Uses();
+        if (uses.size() != 1) {
+          return false;
+        }
+        const Op user = uses[0].user;
+        if (!op_free(user.Get()) || user.Outputs().size() != 1) {
+          return false;
+        }
+        *next_op = user;
+        *arg_ind = uses[0].user_arg_ind;
+        return true;
+      };
+
+      Op next(op.ctx(), nullptr);
+      size_t arg_ind = 0;
+
+      // Optional leading RESHAPE.
+      if (peek_next(&next, &arg_ind) &&
+          next.Code() == kLiteRtOpCodeTflReshape && arg_ind == 0) {
+        chain.reshape1 = next.Get();
+        chain_ops.push_back(next.Get());
+        cursor = next.Outputs()[0];
+        facts.static_float32_chain =
+            facts.static_float32_chain && is_unquant_float32(cursor);
+      }
+
+      // Optional scalar MUL by a one-element FLOAT32 constant.
+      if (peek_next(&next, &arg_ind) && next.Code() == kLiteRtOpCodeTflMul &&
+          next.Inputs().size() == 2 && HasNoFusedActivation(next)) {
+        const Tensor other = next.Inputs()[arg_ind == 0 ? 1 : 0];
+        if (const auto scalar = ReadFloat32Scalar(other); scalar.has_value()) {
+          facts.has_scale_mul = true;
+          facts.scale_fits_fp16 = Float32ConstantFitsFp16(&*scalar, 1);
+          chain.has_scale_mul = true;
+          chain.scale_value = *scalar;
+          chain_ops.push_back(next.Get());
+          cursor = next.Outputs()[0];
+          facts.static_float32_chain =
+              facts.static_float32_chain && is_unquant_float32(cursor);
+        }
+      }
+
+      // Optional ADD of a mask (constant or runtime independent of P1).
+      if (peek_next(&next, &arg_ind) && next.Code() == kLiteRtOpCodeTflAdd &&
+          next.Inputs().size() == 2 && HasNoFusedActivation(next)) {
+        const Tensor mask = next.Inputs()[arg_ind == 0 ? 1 : 0];
+        const bool self_add = mask.Get() == cursor.Get();
+        if (!self_add && is_unquant_float32(mask)) {
+          chain.mask_tensor = mask;
+          if (mask.HasWeights()) {
+            facts.mask_kind = HalfScoresMaskKind::kConstant;
+            chain.mask_kind = HalfScoresMaskKind::kConstant;
+            const auto vals = ReadFloat32Constant(mask);
+            if (!vals.HasValue()) {
+              facts.mask_valid = false;
+            } else {
+              std::vector<uint16_t> tmp(vals->size());
+              facts.mask_valid = ConvertMaskFloat32ToHalfBits(
+                  vals->data(), vals->size(), tmp.data());
+            }
+          } else {
+            facts.mask_kind = HalfScoresMaskKind::kRuntime;
+            chain.mask_kind = HalfScoresMaskKind::kRuntime;
+            facts.mask_valid = true;
+          }
+          chain_ops.push_back(next.Get());
+          cursor = next.Outputs()[0];
+          facts.static_float32_chain =
+              facts.static_float32_chain && is_unquant_float32(cursor);
+        }
+      }
+
+      // Required SOFTMAX (beta == 1.0f, last axis).
+      if (!peek_next(&next, &arg_ind) ||
+          next.Code() != kLiteRtOpCodeTflSoftmax || next.Inputs().size() != 1) {
+        continue;
+      }
+      float beta = 0.0f;
+      facts.softmax_beta_one = next.ctx()->get_softmax_beta_option(
+                                   next.Get(), &beta) == kLiteRtStatusOk &&
+                               beta == 1.0f;
+      chain_ops.push_back(next.Get());
+      cursor = next.Outputs()[0];
+      facts.static_float32_chain =
+          facts.static_float32_chain && is_unquant_float32(cursor);
+
+      // Optional trailing RESHAPE.
+      if (peek_next(&next, &arg_ind) &&
+          next.Code() == kLiteRtOpCodeTflReshape && arg_ind == 0) {
+        chain.reshape2 = next.Get();
+        chain_ops.push_back(next.Get());
+        cursor = next.Outputs()[0];
+        facts.static_float32_chain =
+            facts.static_float32_chain && is_unquant_float32(cursor);
+      }
+
+      // Required P2 = BATCH_MATMUL taking probabilities as operand 0.
+      if (!peek_next(&next, &arg_ind) ||
+          next.Code() != kLiteRtOpCodeTflBatchMatmul || arg_ind != 0 ||
+          next.Inputs().size() != 2 || next.Inputs()[1].Get() == cursor.Get()) {
+        continue;
+      }
+      if (const auto sel = next.Inputs()[0].GetDefiningOp();
+          sel && op_order_.count(sel->Get()) != 0 &&
+          IsOneHotTableLookupProduct(next)) {
+        continue;
+      }
+      {
+        Fp16AttentionBatchMatmulFacts f2;
+        f2.lhs_runtime_float32 = is_runtime_f32(next.Inputs()[0]);
+        f2.rhs_runtime_float32 = is_runtime_f32(next.Inputs()[1]);
+        f2.output_float32 = is_unquant_float32(next.Outputs()[0]);
+        facts.p2_fp16_attention = UseDiffusionFp16AttentionBatchMatmul(
+            policy, Fp16ActivationsEnabled(), attn_env, f2);
+      }
+      const LiteRtOp p2_op = next.Get();
+
+      // Verify strictly increasing op_order_ across P1 -> inner ops -> P2.
+      facts.ops_in_order = true;
+      size_t prev_order = op_order_[chain_ops[0]];
+      for (size_t i = 1; i < chain_ops.size(); ++i) {
+        const size_t cur_order = op_order_[chain_ops[i]];
+        if (cur_order <= prev_order) {
+          facts.ops_in_order = false;
+          break;
+        }
+        prev_order = cur_order;
+      }
+      if (op_order_[p2_op] <= prev_order) {
+        facts.ops_in_order = false;
+      }
+      if (!AcceptsDiffusionHalfScores(facts)) {
+        continue;
+      }
+
+      const LiteRtOp anchor = chain_ops.back();
+      for (size_t i = 0; i + 1 < chain_ops.size(); ++i) {
+        unlowered_ops_.insert(chain_ops[i]);
+      }
+      half_scores_anchors_.emplace(anchor, std::move(chain));
+      half_scores_p2_ops_.insert(p2_op);
+    }
+    return {};
+  }
+
+  Expected<void> LowerDiffusionHalfScores(
+      const Op& anchor_op, const DiffusionHalfScoresChain& chain) {
+    const Op p1(anchor_op.ctx(), chain.p1);
+    const auto fp16 = nvinfer1::DataType::kHALF;
+    const auto fp32 = nvinfer1::DataType::kFLOAT;
+    const int shift = DiffusionGemmShift(fp16);
+    const std::string tag =
+        std::to_string(anchor_op.Outputs()[0].TensorIndex());
+
+    nvinfer1::ITensor* scores = nullptr;
+    if (!chain.p1_is_fc) {
+      LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(p1.Inputs()[0]));
+      LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(p1.Inputs()[1]));
+      bool adj_x = false;
+      bool adj_y = false;
+      LITERT_RETURN_IF_ERROR(
+          p1.ctx()->get_batch_matmul_adj_x_option(p1.Get(), &adj_x));
+      LITERT_RETURN_IF_ERROR(
+          p1.ctx()->get_batch_matmul_adj_y_option(p1.Get(), &adj_y));
+      if (adj_y && transposed_caches_.find(p1.Inputs()[1].Get()) !=
+                       transposed_caches_.end()) {
+        adj_y = false;
+      }
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            rhs, AddFp32ScalarMultiply(rhs, std::ldexp(1.0f, -shift),
+                                       "diffusion_hs_preshift_" + tag));
+      }
+      LITERT_ASSIGN_OR_RETURN(lhs, AddCastTensor(lhs, fp16));
+      LITERT_ASSIGN_OR_RETURN(rhs, AddCastTensor(rhs, fp16));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(lhs, rhs));
+      auto* layer = network_->addMatrixMultiply(
+          *lhs,
+          adj_x ? nvinfer1::MatrixOperation::kTRANSPOSE
+                : nvinfer1::MatrixOperation::kNONE,
+          *rhs,
+          adj_y ? nvinfer1::MatrixOperation::kTRANSPOSE
+                : nvinfer1::MatrixOperation::kNONE);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores score batch matmul");
+      }
+      scores = layer->getOutput(0);
+    } else {
+      LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(p1.Inputs()[0]));
+      LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(p1.Inputs()[1]));
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            weights, AddFp32ScalarMultiply(weights, std::ldexp(1.0f, -shift),
+                                           "diffusion_hs_preshift_" + tag));
+      }
+      LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, fp16));
+      LITERT_ASSIGN_OR_RETURN(weights, AddCastTensor(weights, fp16));
+      const auto input_dims = input->getDimensions();
+      const bool flatten_input = input_dims.nbDims != 2;
+      nvinfer1::ITensor* matmul_input = input;
+      if (flatten_input) {
+        int64_t m = 1;
+        for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+          m *= input_dims.d[i];
+        }
+        nvinfer1::Dims flat{};
+        flat.nbDims = 2;
+        flat.d[0] = m;
+        flat.d[1] = input_dims.d[input_dims.nbDims - 1];
+        LITERT_ASSIGN_OR_RETURN(matmul_input, ReshapeTensor(input, flat));
+      }
+      auto* layer = network_->addMatrixMultiply(
+          *matmul_input, nvinfer1::MatrixOperation::kNONE, *weights,
+          nvinfer1::MatrixOperation::kTRANSPOSE);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores runtime FC matmul");
+      }
+      scores = layer->getOutput(0);
+      if (flatten_input) {
+        LITERT_ASSIGN_OR_RETURN(auto p1_out_type,
+                                p1.Outputs()[0].RankedTensorType());
+        LITERT_ASSIGN_OR_RETURN(auto p1_out_dims, ConvertDims(p1_out_type));
+        LITERT_ASSIGN_OR_RETURN(scores, ReshapeTensor(scores, p1_out_dims));
+      }
+      ++fp16_runtime_fcs_;
+    }
+
+    auto make_scalar_dims = [](int rank) {
+      nvinfer1::Dims dims{};
+      dims.nbDims = rank;
+      for (int i = 0; i < rank; ++i) {
+        dims.d[i] = 1;
+      }
+      return dims;
+    };
+
+    if (shift > 0) {
+      const float scale_up = std::ldexp(1.0f, shift);
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_up,
+          AddFloatConstant(absl::MakeConstSpan(&scale_up, 1),
+                           make_scalar_dims(scores->getDimensions().nbDims),
+                           "diffusion_hs_postshift_" + tag, fp16));
+      auto* mul = network_->addElementWise(
+          *scores, *c_up, nvinfer1::ElementWiseOperation::kPROD);
+      if (mul == nullptr || mul->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores post-shift");
+      }
+      scores = mul->getOutput(0);
+    }
+
+    if (chain.reshape1 != nullptr) {
+      const Op r1(anchor_op.ctx(), chain.reshape1);
+      LITERT_ASSIGN_OR_RETURN(auto r1_type, r1.Outputs()[0].RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(auto r1_dims, ConvertDims(r1_type));
+      LITERT_ASSIGN_OR_RETURN(scores, ReshapeTensor(scores, r1_dims));
+    }
+
+    if (chain.has_scale_mul) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_scale,
+          AddFloatConstant(absl::MakeConstSpan(&chain.scale_value, 1),
+                           make_scalar_dims(scores->getDimensions().nbDims),
+                           "diffusion_hs_scale_" + tag, fp16));
+      auto* mul = network_->addElementWise(
+          *scores, *c_scale, nvinfer1::ElementWiseOperation::kPROD);
+      if (mul == nullptr || mul->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores scale multiply");
+      }
+      scores = mul->getOutput(0);
+    }
+
+    if (chain.mask_kind != HalfScoresMaskKind::kNone) {
+      nvinfer1::ITensor* mask_half = nullptr;
+      if (chain.mask_kind == HalfScoresMaskKind::kConstant) {
+        LITERT_ASSIGN_OR_RETURN(auto mask_type,
+                                chain.mask_tensor.RankedTensorType());
+        LITERT_ASSIGN_OR_RETURN(auto mask_dims, ConvertDims(mask_type));
+        LITERT_ASSIGN_OR_RETURN(auto vals,
+                                ReadFloat32Constant(chain.mask_tensor));
+        owned_weights_.emplace_back(vals.size() * sizeof(uint16_t));
+        auto& storage = owned_weights_.back();
+        auto* half_dst = reinterpret_cast<uint16_t*>(storage.data());
+        if (!ConvertMaskFloat32ToHalfBits(vals.data(), vals.size(), half_dst)) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Half-scores constant mask contains non-finite or "
+                       "out-of-range positive values");
+        }
+        nvinfer1::Weights weights{fp16, storage.data(),
+                                  static_cast<int64_t>(vals.size())};
+        auto* constant = network_->addConstant(mask_dims, weights);
+        if (constant == nullptr || constant->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add TensorRT half-scores constant mask");
+        }
+        constant->setName(KeepName(UniqueName("diffusion_hs_mask_" + tag)));
+        mask_half = constant->getOutput(0);
+      } else {
+        LITERT_ASSIGN_OR_RETURN(auto* mask_raw, GetTensor(chain.mask_tensor));
+        if (mask_raw->getType() == fp16) {
+          mask_half = mask_raw;
+        } else {
+          LITERT_ASSIGN_OR_RETURN(mask_raw, AddCastTensor(mask_raw, fp32));
+          const float floor_val = -kFp16Max;
+          LITERT_ASSIGN_OR_RETURN(
+              auto* c_floor,
+              AddFloatConstant(
+                  absl::MakeConstSpan(&floor_val, 1),
+                  make_scalar_dims(mask_raw->getDimensions().nbDims),
+                  "diffusion_hs_mask_floor_" + tag, fp32));
+          auto* clamped = network_->addElementWise(
+              *mask_raw, *c_floor, nvinfer1::ElementWiseOperation::kMAX);
+          if (clamped == nullptr || clamped->getOutput(0) == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to clamp TensorRT half-scores runtime mask");
+          }
+          LITERT_ASSIGN_OR_RETURN(mask_half,
+                                  AddCastTensor(clamped->getOutput(0), fp16));
+        }
+      }
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(scores, mask_half));
+      auto* added = network_->addElementWise(
+          *scores, *mask_half, nvinfer1::ElementWiseOperation::kSUM);
+      if (added == nullptr || added->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores mask add");
+      }
+      scores = added->getOutput(0);
+    }
+
+    auto* softmax = network_->addSoftMax(*scores);
+    if (softmax == nullptr || softmax->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT half-scores softmax");
+    }
+    const int rank = scores->getDimensions().nbDims;
+    if (rank <= 0 || rank >= 32) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported half-scores softmax tensor rank");
+    }
+    softmax->setAxes(uint32_t{1} << (rank - 1));
+    nvinfer1::ITensor* probs = softmax->getOutput(0);
+
+    if (chain.reshape2 != nullptr) {
+      const Op r2(anchor_op.ctx(), chain.reshape2);
+      LITERT_ASSIGN_OR_RETURN(auto r2_type, r2.Outputs()[0].RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(auto r2_dims, ConvertDims(r2_type));
+      LITERT_ASSIGN_OR_RETURN(probs, ReshapeTensor(probs, r2_dims));
+    }
+
+    ++half_scores_chains_lowered_;
+    return SetOutputTensor(anchor_op.Outputs()[0], probs);
   }
 
   // Under FP16 islands: finds the norm cores of the subgraph
@@ -27607,6 +28111,10 @@ class TensorRtGraphBuilder {
         core != diffusion_norm_cores_.end()) {
       return LowerDiffusionNormCore(op, core->second);
     }
+    if (auto hs = half_scores_anchors_.find(op.Get());
+        hs != half_scores_anchors_.end()) {
+      return LowerDiffusionHalfScores(op, hs->second);
+    }
     switch (op.Code()) {
       case kLiteRtOpCodeTflAdd:
       case kLiteRtOpCodeTflMul:
@@ -27974,6 +28482,9 @@ class TensorRtGraphBuilder {
   size_t int8_dynamic_quantizes_ = 0;
   size_t int8_bypassed_pairs_ = 0;
   size_t fp16_runtime_fcs_ = 0;
+  std::unordered_map<LiteRtOp, DiffusionHalfScoresChain> half_scores_anchors_;
+  std::unordered_set<LiteRtOp> half_scores_p2_ops_;
+  size_t half_scores_chains_lowered_ = 0;
   bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
