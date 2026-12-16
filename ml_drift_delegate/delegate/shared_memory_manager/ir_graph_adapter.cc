@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/delegate/shared_memory_manager/ir_graph_adapter.h"
 
+#include <any>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -144,6 +145,14 @@ DataType IrModelAdapter::GetOpFirstInputType(uint32_t op_id) const {
   return graph_.tensor(input_id)->desc.GetDataType();
 }
 
+int IrModelAdapter::GetOpInputCount(uint32_t op_id) const {
+  return graph_.op(op_id)->inputs.size();
+}
+
+const std::any& IrModelAdapter::GetOpAttributes(uint32_t op_id) const {
+  return graph_.op(op_id)->attr;
+}
+
 uint32_t IrModelAdapter::AddConstantInput(uint32_t global_tensor_id,
                                           const BHWC& shape, DataType type,
                                           uint32_t consumer_op_id) {
@@ -154,6 +163,12 @@ uint32_t IrModelAdapter::AddConstantInput(uint32_t global_tensor_id,
   };
   graph_.AddConsumer(value->id, consumer_op_id);
   return static_cast<uint32_t>(value->id);
+}
+
+bool IrModelAdapter::MultiplyOpOutputChannels(
+    uint32_t op_id, const std::vector<float>& multipliers) {
+  // Not supported for ir::IrModel.
+  return false;
 }
 
 }  // namespace ml_drift

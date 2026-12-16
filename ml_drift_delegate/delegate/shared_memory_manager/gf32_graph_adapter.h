@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_SHARED_MEMORY_MANAGER_GF32_GRAPH_ADAPTER_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_SHARED_MEMORY_MANAGER_GF32_GRAPH_ADAPTER_H_
 
+#include <any>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -48,9 +49,13 @@ class GraphFloat32Adapter : public GraphAdapter {
   bool OpHasInputs(uint32_t op_id) const override;
   BHWC GetOpFirstInputShape(uint32_t op_id) const override;
   DataType GetOpFirstInputType(uint32_t op_id) const override;
+  int GetOpInputCount(uint32_t op_id) const override;
+  const std::any& GetOpAttributes(uint32_t op_id) const override;
 
   uint32_t AddConstantInput(uint32_t global_tensor_id, const BHWC& shape,
                             DataType type, uint32_t consumer_op_id) override;
+  bool MultiplyOpOutputChannels(uint32_t op_id,
+                                const std::vector<float>& multipliers) override;
 
  private:
   GraphFloat32& graph_;
