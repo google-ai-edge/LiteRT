@@ -262,3 +262,42 @@ cc_binary(
         "@perfetto//:libperfetto_client_experimental",
     ],
 )
+
+# copybara:uncomment_begin(google-only)
+# # Benchmarks the Gemma 4 building blocks on XNNPACK.
+# #
+# # Run it in opt mode with `--benchmark_filter=...` to select the cases.
+# cc_binary(
+#     name = "building_blocks_benchmark",
+#     srcs = ["building_blocks_benchmark.cc"],
+#     deps = [
+#         ":gemma4_config",
+#         ":gemma4_graph",
+#         "@XNNPACK",
+#         "@com_google_absl//absl/container:flat_hash_map",
+#         "@com_google_absl//absl/flags:flag",
+#         "@com_google_absl//absl/log:absl_check",
+#         "@com_google_absl//absl/log:absl_log",
+#         "@com_google_absl//absl/status",
+#         "@com_google_absl//absl/status:statusor",
+#         "@com_google_absl//absl/strings",
+#         "@com_google_absl//absl/time",
+#         "@com_google_absl//absl/types:span",
+#         "//third_party/benchmark",
+#         "//tensor",
+#         "//tensor:arithmetic",
+#         "//tensor:buffer",
+#         "//tensor:datatypes",
+#         "//tensor/backends/common_nnpack:graph",
+#         "//tensor/backends/xnnpack:arithmetic",
+#         "//tensor/examples/ops/transformer:transformer_block",
+#         "//tensor/examples/ops/transformer:transformer_ops",
+#         "//tensor/examples/ops/transformer:transformer_ops_xnnpack",
+#         "//tensor/examples/utils:initialization",
+#         "//tensor/examples/utils:tensor_mapping",
+#         "//tensor/runners/common_nnpack:runner",
+#         "//tensor/runners/xnnpack:runner",
+#         "//tensor/utils:macros",
+#     ],
+# )
+# copybara:uncomment_end
