@@ -25,10 +25,6 @@ from litert_quantizer.utils import tfl_flatbuffer_utils
 
 _TFLOpName = qtyping.TFLOperationName
 _OpQuantizationConfig = qtyping.OpQuantizationConfig
-_TensorQuantizationConfig = qtyping.TensorQuantizationConfig
-_ComputePrecision = qtyping.ComputePrecision
-_Granularity = qtyping.QuantGranularity
-_INT = qtyping.TensorDataType.INT
 
 # Default config check policy in JSON format. It has two keys: "configs" and
 # "ops_per_config". "configs" is a dictionary mapping from config name to config

@@ -35,17 +35,6 @@ _OpQuantConfig = qtyping.OpQuantizationConfig
 _RNG = np.random.default_rng(66)
 
 
-def _get_dummy_data(num_samples):
-  data = []
-  for _ in range(num_samples):
-    data.append({'inputs': _RNG.uniform(size=(1,)).astype(np.int32)})
-  return data
-
-
-# def _get_test_data(num_samples: int = 8):
-#   return _get_dummy_data(num_samples)
-
-
 class EmbeddingLookupTest(test_utils.BaseOpTestCase):
 
   def setUp(self):
@@ -105,17 +94,6 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
     )
     quant_result = self._quantizer.quantize()
     self.assertLess(len(quant_result.quantized_model), 2000)
-
-    # TODO: b/364405203 - Enable after 0 signature works.
-    # comparison_result = self._quantizer.validate(
-    #     error_metrics=[quantizer.ValidationErrorMetric.MSE],
-    #     signature_test_data=_get_test_data(),
-    # )
-    # self._check_comparison_result(
-    #     comparison_result,
-    #     weight_tolerance=1e-5,
-    #     output_tolerance=1e-5,
-    # )
 
   @parameterized.product(weight_bit_width=[4, 8])
   def test_hadamard_rotation_accuracy_and_size_within_tolerance(

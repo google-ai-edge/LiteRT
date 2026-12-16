@@ -15,8 +15,9 @@
 
 """Uniform quantize in tensor level."""
 
+from collections.abc import Sequence
 import dataclasses
-from typing import Any, Optional, Sequence
+from typing import Any
 import ml_dtypes
 import numpy as np
 from litert_quantizer import qtyping
@@ -273,9 +274,9 @@ def reshape_data_for_blockwise(
     A tuple containing the reshaped tensor data and the new reduce dimension.
   """
   if quantized_dim is None:
-    quantized_dim = tfl_flatbuffer_utils.TFL_OP_TO_BLOCKWISE_WEIGHT_QUANTIZED_DIM[
-        op_name
-    ]
+    quantized_dim = (
+        tfl_flatbuffer_utils.TFL_OP_TO_BLOCKWISE_WEIGHT_QUANTIZED_DIM[op_name]
+    )
   block_size = extract_block_size_from_granularity(granularity)
   new_shape = _get_tensor_shape_for_blockwise(
       tensor_data.shape, quantized_dim, block_size
@@ -351,7 +352,7 @@ def uniform_quantize(
     tensor_data: np.ndarray,
     quantization_params: qtyping.UniformQuantParams,
     is_blockwise_quant: bool = False,
-):
+) -> np.ndarray:
   """Uniform quantize a tensor.
 
   Args:
@@ -583,15 +584,15 @@ def symmetric_quantize_bias_tensor(
 
 
 def tensor_zp_scale_from_min_max(
-    min_value,
-    max_value,
+    min_value: np.ndarray,
+    max_value: np.ndarray,
     num_bits: int,
     symmetric: bool,
     granularity: qtyping.QuantGranularity,
-    clipping_values: Optional[np.ndarray] = None,
+    clipping_values: np.ndarray | None = None,
     signed: bool = True,
     centered: bool = False,
-):
+) -> tuple[np.ndarray, np.ndarray]:
   """Get zero point and scale from min and max value.
 
   Args:
