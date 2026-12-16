@@ -2099,6 +2099,14 @@ LiteRtStatus UnlockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
       status = CudaStatus(cudaMemcpy(info->memory_handle, info->host_cache,
                                      copy_bytes, cudaMemcpyHostToDevice),
                           "cudaMemcpy CUDA tensor buffer H2D unlock");
+      if (status == kLiteRtStatusOk) {
+        // Pageable H2D cudaMemcpy on legacy stream 0 can return once staged
+        // into CUDA's pinned buffer before DMA completes, and dispatch runs on
+        // cudaStreamNonBlocking streams that do not wait on stream 0.
+        status = CudaStatus(cudaStreamSynchronize(nullptr),
+                            "cudaStreamSynchronize CUDA tensor buffer H2D "
+                            "unlock");
+      }
     }
   }
   info->locked = false;

@@ -518,6 +518,10 @@ struct BoundContext {
     EXPECT_EQ(cudaMemcpy(input.device_ptr, host_input.data(), input.bytes,
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    // Pageable H2D cudaMemcpy on legacy stream 0 may return before DMA
+    // completes; synchronize stream 0 before dispatch invokes on a
+    // cudaStreamNonBlocking stream.
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     EXPECT_EQ(api->invoke(context), kLiteRtStatusOk);
     std::vector<float> host_output(output.bytes / sizeof(float), 0.0f);
     EXPECT_EQ(cudaMemcpy(host_output.data(), output.device_ptr, output.bytes,

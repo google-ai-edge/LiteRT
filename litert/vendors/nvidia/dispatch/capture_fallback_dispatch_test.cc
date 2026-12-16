@@ -336,6 +336,10 @@ class CaptureFallbackDispatchTest : public ::testing::Test {
         ASSERT_EQ(cudaMemcpy(input_buf->device_ptr, inputs[step].data(),
                              input_buf->bytes, cudaMemcpyHostToDevice),
                   cudaSuccess);
+        // Pageable H2D cudaMemcpy on legacy stream 0 may return before DMA
+        // completes; synchronize stream 0 before dispatch invokes on a
+        // cudaStreamNonBlocking stream.
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
         ASSERT_EQ(dispatch_api_->invoke(context_), kLiteRtStatusOk)
             << "case=" << case_name << " step=" << step;
         std::vector<float> actual(references[step].size(), 0.0f);
