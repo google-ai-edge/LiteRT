@@ -1233,6 +1233,8 @@ TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
     input[1] = 0.2734375f;  // 1.09375 -> 1.125
     input[2] = 300.0f;      // clamps to 448 * 0.25 = 112.0
     input[3] = -300.0f;     // clamps to -112.0
+    input[4] = 90000.0f;    // > FP16 max (65504): saturates to +112, never NaN
+    input[5] = -90000.0f;   // < -FP16 max: saturates to -112, never NaN
     const std::vector<float> reference = graph.Reference(input);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -1240,6 +1242,35 @@ TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
     RunFloatEngine(*built, {input}, reference.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp8_qdq_small_bias_clamp", actual, reference,
+                          kFp16RelTol);
+  }
+
+  // High-magnitude (~90k, above FP16 max 65504) text-stream activation scale
+  // (act_scale = 250, so 90000 / 250 = 360 <= 448 stays finite in E4M3FN):
+  // verifies IQuantize takes kFLOAT directly without a pre-quantize FP16 cast.
+  {
+    constexpr int32_t kSmallTokens = 8;
+    constexpr int32_t kSmallRows = 32;
+    constexpr int32_t kSmallCols = 64;
+    Fp8QdqFullyConnectedGraph graph(kSmallTokens, kSmallRows, kSmallCols,
+                                    /*per_channel=*/true, /*act_scale=*/250.0f,
+                                    /*with_bias=*/true);
+    std::vector<float> input(static_cast<size_t>(kSmallTokens) * kSmallCols,
+                             0.0f);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] = 25.0f * static_cast<float>(static_cast<int>(i % 23) - 11);
+    }
+    input[0] = 90000.0f;
+    input[1] = -90000.0f;
+    input[kSmallCols] = 120000.0f;
+    input[kSmallCols + 1] = -120000.0f;
+    const std::vector<float> reference = graph.Reference(input);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp8_qdq_90k_high_scale", actual, reference,
                           kFp16RelTol);
   }
 }
@@ -1441,13 +1472,13 @@ TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerChannelFc) {
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {
-  // Default (FP8_QDQ=0) stays report-only.
+  // Unfused (FP8_QDQ=0) and N14 fused (FP8_QDQ=1) are both gated at 1e-3;
+  // FP8_QDQ=1 also dumps detailed engine info to confirm FP8 kernel fusion.
   {
     ScopedTestEnv qdq_env(kFp8Qdq, "0");
-    RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/false, " fp8_qdq=0");
+    RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/true, " fp8_qdq=0");
   }
   if (IsSkipped()) return;
-  // N14 enabled (FP8_QDQ=1): gated at 1e-3 and dumps detailed engine info.
   {
     ScopedTestEnv qdq_env(kFp8Qdq, "1");
     ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");

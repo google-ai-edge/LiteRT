@@ -15258,10 +15258,12 @@ class TensorRtGraphBuilder {
   // Candidate N14: lowers a fused QUANTIZE(FP8) -> DEQUANTIZE -> FC(FP8 const)
   // chain in TensorRT's Q/DQ fusion topology so nothing sits between the two
   // dequantize layers and the matrix multiply:
-  //   [Reshape(M, K)] -> Cast(product_type) -> IQuantize(scale s, kFP8) ->
+  //   [Reshape(M, K)] -> IQuantize(kFLOAT, scale s, kFP8) ->
   //   IDequantize(scale s * 2^-k, product_type) -> MatrixMultiply <-
   //   IDequantize(weights_fp8, w_scale, product_type) -> [Unflatten] ->
   //   Cast(FP32) -> [* 2^k] -> [Bias] -> [Activation].
+  // Keeping activations in kFLOAT into IQuantize(..., kFP8) lets values above
+  // FP16 max (65504) saturate cleanly to +/-448 instead of becoming Inf -> NaN.
   Expected<void> LowerFusedFp8QdqFullyConnected(
       const Op& op, const FusedFp8QdqFc& fused,
       nvinfer1::ITensor* weights_dequantized, nvinfer1::DataType product_type,
@@ -15278,7 +15280,7 @@ class TensorRtGraphBuilder {
                    "FP8 Q/DQ fully connected input width does not match "
                    "weights");
     }
-    // Flatten BEFORE Cast -> Q -> DQ so nothing sits between IDequantize and
+    // Flatten BEFORE Q -> DQ so nothing sits between IDequantize and
     // MatrixMultiply.
     const bool flatten_input = input_dims.nbDims != 2;
     nvinfer1::ITensor* act = input;
@@ -15292,7 +15294,8 @@ class TensorRtGraphBuilder {
       flat.d[1] = expected_columns;
       LITERT_ASSIGN_OR_RETURN(act, ReshapeTensor(act, flat));
     }
-    LITERT_ASSIGN_OR_RETURN(act, AddCastTensor(act, product_type));
+    LITERT_ASSIGN_OR_RETURN(act,
+                            AddCastTensor(act, nvinfer1::DataType::kFLOAT));
     LITERT_ASSIGN_OR_RETURN(
         auto* act_q,
         AddQuantizeTensor(act, fused.quantized, nvinfer1::DataType::kFP8));
