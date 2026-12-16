@@ -192,7 +192,7 @@ TEST_F(DiffusionPluginTest, SdkVersionEndsWithTheLoweringVersion) {
   EXPECT_EQ(SdkVersion("diffusion", nullptr), unset + suffix);
   // The number diffusion.md states.
   EXPECT_THAT(SdkVersion("diffusion", nullptr),
-              EndsWith(" diffusion-schema=10"));
+              EndsWith(" diffusion-schema=15"));
 
   // With one, the string carries the configuration, and the version still
   // closes it.
@@ -298,9 +298,17 @@ TEST_F(DiffusionPluginTest, Fp8QdqVariableChangesTheCacheKey) {
     ScopedEnv s(litert::nvidia::kDiffusionFp8QdqEnv, "1");
     qdq_on = SdkVersion("diffusion", aot_dir.c_str());
   }
+  std::string qdq_narrow;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp8QdqEnv, "narrow");
+    qdq_narrow = SdkVersion("diffusion", aot_dir.c_str());
+  }
   EXPECT_NE(base, qdq_off);
   EXPECT_NE(base, qdq_on);
+  EXPECT_NE(base, qdq_narrow);
   EXPECT_NE(qdq_off, qdq_on);
+  EXPECT_NE(qdq_off, qdq_narrow);
+  EXPECT_NE(qdq_on, qdq_narrow);
 }
 
 TEST_F(DiffusionPluginTest, Fp16ConvVariableChangesTheCacheKey) {
@@ -438,6 +446,100 @@ TEST_F(DiffusionPluginTest, Fp8DynamicInputsVariableChangesTheCacheKey) {
   EXPECT_NE(off, one_quantize);
   EXPECT_NE(off, quantize_per_product);
   EXPECT_NE(one_quantize, quantize_per_product);
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
+TEST_F(DiffusionPluginTest, Fp16RuntimeFcVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_var(litert::nvidia::kDiffusionFp16RuntimeFcEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string off;
+  std::string on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp16RuntimeFcEnv, "0");
+    off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp16RuntimeFcEnv, "1");
+    on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, off);
+  EXPECT_NE(base, on);
+  EXPECT_NE(off, on);
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
+TEST_F(DiffusionPluginTest, GroupNormVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_var(litert::nvidia::kDiffusionGroupNormEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::vector<std::string> keys = {base};
+  for (const char* val : {"core", "native", "native32"}) {
+    ScopedEnv s(litert::nvidia::kDiffusionGroupNormEnv, val);
+    keys.push_back(SdkVersion("diffusion", aot_dir.c_str()));
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (size_t j = i + 1; j < keys.size(); ++j) {
+      EXPECT_NE(keys[i], keys[j]) << "i=" << i << " j=" << j;
+    }
+  }
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
+TEST_F(DiffusionPluginTest, HalfScoresVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_var(litert::nvidia::kDiffusionHalfScoresEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string off;
+  std::string on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionHalfScoresEnv, "0");
+    off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionHalfScoresEnv, "1");
+    on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, off);
+  EXPECT_NE(base, on);
+  EXPECT_NE(off, on);
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
+TEST_F(DiffusionPluginTest, NarrowProductsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_var(litert::nvidia::kDiffusionNarrowProductsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::vector<std::string> keys = {base};
+  for (const char* val : {"0", "int8", "fp8"}) {
+    ScopedEnv s(litert::nvidia::kDiffusionNarrowProductsEnv, val);
+    keys.push_back(SdkVersion("diffusion", aot_dir.c_str()));
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (size_t j = i + 1; j < keys.size(); ++j) {
+      EXPECT_NE(keys[i], keys[j]) << "i=" << i << " j=" << j;
+    }
+  }
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
+TEST_F(DiffusionPluginTest, FoldInt4WeightsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_var(litert::nvidia::kDiffusionFoldInt4WeightsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string off;
+  std::string on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFoldInt4WeightsEnv, "0");
+    off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFoldInt4WeightsEnv, "1");
+    on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, off);
+  EXPECT_NE(base, on);
+  EXPECT_NE(off, on);
   EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
 }
 

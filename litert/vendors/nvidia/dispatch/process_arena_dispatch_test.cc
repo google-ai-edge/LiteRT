@@ -592,6 +592,19 @@ void CheckAgainstReference(const char* label, int step,
 
 TEST(ProcessArenaDispatchTest,
      TwoDeviceContextsShareAndGrowProcessArenaWhenBytecodeFlagged) {
+  // Do not inherit partition policy or diffusion lowering switches from the
+  // caller environment: this test builds plain FP32 graphs and gates against
+  // FP32/TF32 tolerances.
+  ScopedTestEnv policy_env("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY", nullptr);
+  ScopedTestEnv fp16_conv_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
+                              nullptr);
+  ScopedTestEnv fp16_islands_env(
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS", nullptr);
+  ScopedTestEnv nchw_twins_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS",
+                               nullptr);
+  ScopedTestEnv group_norm_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
+                               nullptr);
+
   TwoLayerFcCase small_fc;
   small_fc.Build();
   ASSERT_FALSE(::testing::Test::HasFatalFailure());

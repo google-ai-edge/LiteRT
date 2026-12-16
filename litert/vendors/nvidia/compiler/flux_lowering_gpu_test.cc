@@ -64,6 +64,8 @@ using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::ClampedLogGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
+using ::litert::nvidia::flux_test::DecoderAttentionGraph;
+using ::litert::nvidia::flux_test::DecoderAttentionOptions;
 using ::litert::nvidia::flux_test::DirectFp8FcCase;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
 using ::litert::nvidia::flux_test::EmbeddingLookupGraph;
@@ -83,16 +85,22 @@ using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp16Islands;
+using ::litert::nvidia::flux_test::kFp16RuntimeFc;
 using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
+using ::litert::nvidia::flux_test::kGroupNorm;
+using ::litert::nvidia::flux_test::kHalfScores;
 using ::litert::nvidia::flux_test::kHybridInputs;
+using ::litert::nvidia::flux_test::kNarrowProducts;
 using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
+using ::litert::nvidia::flux_test::MaskedAttentionGraph;
+using ::litert::nvidia::flux_test::MaskedAttentionOptions;
 using ::litert::nvidia::flux_test::NearestResizeGraph;
 using ::litert::nvidia::flux_test::Printable;
 using ::litert::nvidia::flux_test::ResizeCase;
@@ -861,6 +869,10 @@ TEST(FluxLoweringGpuTest, Float16DequantizeNonFcMatchesReference) {
 TEST(FluxLoweringGpuTest, DirectFp8FullyConnectedMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
+  // Tests the weight-dequantize GEMM_TYPE=fp16/bf16 path (=0 rollback) against
+  // the unquantized-activation reference; default dynamic FP8 inputs are
+  // verified by Fp8DynamicInputsMatchReference below.
+  ScopedTestEnv dyn_env(kFp8DynamicInputs, "0");
   constexpr int32_t kBaseRows = 8;
   for (const DirectFp8FcCase& c : kDirectFp8FcCases) {
     std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
@@ -1450,9 +1462,9 @@ TEST(FluxLoweringGpuTest, Fp8DynamicInputsMatchReference) {
     ASSERT_TRUE(graph.Supported());
     const std::vector<float> reference =
         graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
-    for (const char* mode : {"1", "2"}) {
+    for (const char* mode : {static_cast<const char*>(nullptr), "1", "2"}) {
       const std::string label =
-          std::string("fp8_dyn_1x3072x3072x1536 mode=") + mode;
+          std::string("fp8_dyn_1x3072x3072x1536 mode=") + Printable(mode);
       SCOPED_TRACE(label);
       ScopedTestEnv dyn_env(kFp8DynamicInputs, mode);
       auto built = graph.Build();
@@ -1472,9 +1484,9 @@ TEST(FluxLoweringGpuTest, Fp8DynamicInputsMatchReference) {
     ASSERT_TRUE(graph.AllOpsSupported());
     const std::vector<float> reference =
         graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
-    for (const char* mode : {"1", "2"}) {
+    for (const char* mode : {static_cast<const char*>(nullptr), "1", "2"}) {
       const std::string label =
-          std::string("fp8_dyn_4x3072x3072x1536 mode=") + mode;
+          std::string("fp8_dyn_4x3072x3072x1536 mode=") + Printable(mode);
       SCOPED_TRACE(label);
       ScopedTestEnv dyn_env(kFp8DynamicInputs, mode);
       auto built = graph.Build();
@@ -1542,6 +1554,94 @@ TEST(FluxLoweringGpuTest, Fp8DynamicInputsMatchReference) {
                                 actual_row, ref_row, kFp16RelTol);
         }
       }
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, NarrowProductsMatchReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 64;
+  constexpr int32_t kBaseRows = 8;
+  constexpr int32_t kRows = 256;
+  constexpr int32_t kCols = 512;
+  std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kCols);
+  for (size_t i = 0; i < base_input.size(); ++i) {
+    base_input[i] =
+        0.125f * static_cast<float>(static_cast<int>((i * 11 + 3) % 19) - 9);
+  }
+  std::vector<float> input(static_cast<size_t>(kTokens) * kCols);
+  for (int32_t m = 0; m < kTokens; ++m) {
+    const int32_t src = m % kBaseRows;
+    std::copy_n(base_input.data() + static_cast<size_t>(src) * kCols, kCols,
+                input.data() + static_cast<size_t>(m) * kCols);
+  }
+
+  // (1) Narrow FLOAT16-dequantize FC (256 x 512) under int8 and fp8.
+  {
+    Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kCols,
+                                               /*with_bias=*/true);
+    const std::vector<float> ref_int8 =
+        graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    const std::vector<float> ref_fp8 =
+        graph.Fp8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << mode << ": " << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("narrow_prod fp16 ") + mode;
+      RunFloatEngine(*built, {input}, ref_int8.size(), &actual, label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual,
+                            std::string(mode) == "int8" ? ref_int8 : ref_fp8,
+                            kFp16RelTol);
+    }
+  }
+
+  // (2) Narrow direct FP8 FC (256 x 512, per-channel) under int8 and fp8.
+  {
+    DirectFp8FullyConnectedGraph graph(kTokens, kRows, kCols,
+                                       /*per_channel=*/true,
+                                       /*with_bias=*/true);
+    const std::vector<float> ref_int8 =
+        graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    const std::vector<float> ref_fp8 =
+        graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << mode << ": " << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("narrow_prod direct_fp8 ") + mode;
+      RunFloatEngine(*built, {input}, ref_int8.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual,
+                            std::string(mode) == "int8" ? ref_int8 : ref_fp8,
+                            kFp16RelTol);
+    }
+  }
+
+  // (3) Private static FP8 Q/DQ narrow FC (256 x 512): static pair bypassed.
+  {
+    Fp8QdqFullyConnectedGraph graph(kTokens, kRows, kCols,
+                                    /*per_channel=*/false, /*act_scale=*/0.25f,
+                                    /*with_bias=*/true);
+    const std::vector<float> ref_int8 = graph.Int8RequantizedReference(input);
+    const std::vector<float> ref_fp8 = graph.DynamicFp8BypassReference(input);
+    for (const char* mode : {"int8", "fp8"}) {
+      ScopedTestEnv np_env(kNarrowProducts, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << mode << ": " << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("narrow_prod static_qdq ") + mode;
+      RunFloatEngine(*built, {input}, ref_int8.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual,
+                            std::string(mode) == "int8" ? ref_int8 : ref_fp8,
+                            kFp16RelTol);
     }
   }
 }
@@ -1814,9 +1914,10 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       const char* islands;
       const char* twins;
     };
-    // Neither variable first: the result twins alone are compared with.
+    // Neither enabled first (islands=0 rollback, twins=0 rollback): the result
+    // twins alone are compared with. Unset islands and twins are default ON.
     const Switches switches[] = {
-        {nullptr, nullptr}, {"1", nullptr}, {nullptr, "1"}, {"1", "1"}};
+        {"0", "0"}, {nullptr, "0"}, {"0", nullptr}, {nullptr, nullptr}};
     std::vector<float> neither;
     for (const Switches& sw : switches) {
       std::string label = std::string("fp16_islands ") + c.name +
@@ -1834,9 +1935,13 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       RunFloatEngine(*built, {input}, reference.size(), &actual);
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference(label, actual, reference, kFp16RelTol);
-      if (sw.islands == nullptr && sw.twins == nullptr) {
+      const bool islands_off =
+          sw.islands != nullptr && std::string(sw.islands) == "0";
+      const bool twins_off =
+          sw.twins != nullptr && std::string(sw.twins) == "0";
+      if (islands_off && twins_off) {
         neither = actual;
-      } else if (sw.islands == nullptr) {
+      } else if (islands_off) {
         // Twins alone: the arithmetic of the engine built with neither.
         CheckAgainstReference(label + " against neither", actual, neither,
                               kTf32RelTol);
@@ -1861,6 +1966,132 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
           label.c_str(), psnr, built->engine.size());
       std::fflush(stdout);
       EXPECT_GE(psnr, 50.0);
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, GroupNormResnetBlockMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  constexpr int32_t kSize = 32;
+  constexpr int32_t kChannels = 128;
+  constexpr int32_t kGroups = 32;
+
+  ResnetBlockOptions norm_first;
+  norm_first.stem_convolution = false;
+  norm_first.residual = false;
+  struct Case {
+    const char* name;
+    int32_t in_channels;
+    int32_t groups;
+    ResnetBlockOptions options;
+    float mean;
+    float spread;
+    bool constant_group;
+    const char* twins;
+  };
+  const Case cases[] = {
+      {"block twins0", 32, kGroups, {}, 0.0f, 1.0f, false, "0"},
+      {"block twins", 32, kGroups, {}, 0.0f, 1.0f, false, nullptr},
+      {"block single group", 32, 1, {}, 0.0f, 1.0f, false, nullptr},
+      {"norm first", kChannels, kGroups, norm_first, 0.0f, 1.0f, false,
+       nullptr},
+      {"norm first mean 10 sigma", kChannels, kGroups, norm_first, 10.0f, 1.0f,
+       false, nullptr},
+      {"norm first mean 100 sigma", kChannels, kGroups, norm_first, 100.0f,
+       1.0f, false, nullptr},
+      {"norm first mean 1000 sigma", kChannels, kGroups, norm_first, 1000.0f,
+       1.0f, false, nullptr},
+      {"norm first spread 1000", kChannels, kGroups, norm_first, 0.0f,
+       1000.0f / 6.0f, false, nullptr},
+      {"norm first constant group", kChannels, kGroups, norm_first, 0.5f, 1.0f,
+       true, nullptr},
+  };
+
+  for (const Case& c : cases) {
+    ResnetBlockGraph graph(kSize, c.in_channels, kChannels, c.groups,
+                           c.options);
+    std::vector<float> input = PseudoNormal(graph.InputElements(), 12345u);
+    for (float& value : input) {
+      value = c.mean + c.spread * value;
+    }
+    if (c.constant_group) {
+      const int32_t per_group = c.in_channels / c.groups;
+      for (size_t p = 0; p < static_cast<size_t>(kSize) * kSize; ++p) {
+        for (int32_t ch = 0; ch < per_group; ++ch) {
+          input[p * c.in_channels + ch] = 3.0f;
+        }
+      }
+    }
+    // Baseline: the FP32 lowering (FP16_ISLANDS=0, NCHW_TWINS=0).
+    std::vector<float> fp32_baseline;
+    {
+      ScopedTestEnv islands_off(kFp16Islands, "0");
+      ScopedTestEnv twins_off(kNchwTwins, "0");
+      ScopedTestEnv gn_off(kGroupNorm, nullptr);
+      ASSERT_TRUE(graph.AllOpsSupported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, graph.OutputElements(), &fp32_baseline);
+      ASSERT_FALSE(HasFatalFailure());
+    }
+
+    struct Mode {
+      const char* name;
+      bool gate;
+    };
+    const Mode modes[] = {
+        {nullptr, true},
+        {"native", true},
+        {"native32", true},
+        {"core", true},
+    };
+    for (const Mode& m : modes) {
+      const std::string label =
+          std::string("group_norm ") + c.name + " mode=" + Printable(m.name);
+      SCOPED_TRACE(label);
+      ScopedTestEnv islands_on(kFp16Islands, nullptr);
+      ScopedTestEnv twins_env(kNchwTwins, c.twins);
+      ScopedTestEnv gn_env(kGroupNorm, m.name);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, fp32_baseline.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      if (m.gate) {
+        CheckAgainstReference(label, actual, fp32_baseline, kFp16RelTol);
+        const double psnr = PsnrDb(actual, fp32_baseline);
+        std::printf(
+            "FLUX_GPU_CHECK case=\"%s\" psnr_db=%.2f limit_db=50 "
+            "plan_bytes=%zu\n",
+            label.c_str(), psnr, built->engine.size());
+        std::fflush(stdout);
+        EXPECT_GE(psnr, 50.0);
+      } else {
+        size_t non_finite = 0;
+        float max_abs_ref = 0.0f;
+        float max_abs_err = 0.0f;
+        for (size_t i = 0; i < fp32_baseline.size(); ++i) {
+          max_abs_ref = std::max(max_abs_ref, std::fabs(fp32_baseline[i]));
+          if (!std::isfinite(actual[i])) {
+            ++non_finite;
+            continue;
+          }
+          max_abs_err =
+              std::max(max_abs_err, std::fabs(actual[i] - fp32_baseline[i]));
+        }
+        const float rel_err =
+            max_abs_ref > 0.0f ? max_abs_err / max_abs_ref : 0.0f;
+        const double psnr =
+            non_finite == 0 ? PsnrDb(actual, fp32_baseline) : 0.0;
+        std::printf(
+            "FLUX_GPU_CHECK case=\"%s\" report_only=1 max_abs_ref=%.6g "
+            "max_abs_err=%.6g rel_err=%.6g psnr_db=%.2f non_finite=%zu "
+            "plan_bytes=%zu\n",
+            label.c_str(), max_abs_ref, max_abs_err, rel_err, psnr, non_finite,
+            built->engine.size());
+        std::fflush(stdout);
+      }
     }
   }
 }
@@ -2025,8 +2256,8 @@ TEST(FluxLoweringGpuTest, ClampedLogMatchesReference) {
     const std::string label =
         wave1_on ? "clamped_log wave1=on" : "clamped_log wave1=off";
     SCOPED_TRACE(label);
-    ScopedTestEnv islands_env(kFp16Islands, wave1_on ? "1" : nullptr);
-    ScopedTestEnv twins_env(kNchwTwins, wave1_on ? "1" : nullptr);
+    ScopedTestEnv islands_env(kFp16Islands, wave1_on ? nullptr : "0");
+    ScopedTestEnv twins_env(kNchwTwins, wave1_on ? nullptr : "0");
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     std::vector<float> actual;
@@ -2048,16 +2279,245 @@ TEST(FluxLoweringGpuTest, ClampedLogMatchesReference) {
   }
 }
 
+TEST(FluxLoweringGpuTest, Fp16RuntimeFcMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv attn_env(kFp16Attention, nullptr);
+  ScopedTestEnv shift_env(kGemmShift, nullptr);
+
+  constexpr int32_t kTokens = 64;
+  constexpr int32_t kDepth = 64;
+
+  // Normal-scale inputs and large-operand inputs reaching 3e3 on both q and k
+  // (with dot products exceeding FP16 max 65504 so default GEMM_SHIFT=4 is
+  // exercised).
+  std::vector<float> q_norm(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> k_norm(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> v_norm(static_cast<size_t>(kTokens) * kDepth);
+  for (size_t i = 0; i < q_norm.size(); ++i) {
+    q_norm[i] = 0.125f * static_cast<float>(static_cast<int>(i % 17) - 8);
+    k_norm[i] =
+        0.125f * static_cast<float>(static_cast<int>((i * 5 + 3) % 17) - 8);
+    v_norm[i] =
+        0.25f * static_cast<float>(static_cast<int>((i * 7 + 1) % 17) - 8);
+  }
+
+  std::vector<float> q_big(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> k_big(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> v_big(static_cast<size_t>(kTokens) * kDepth);
+  for (int32_t i = 0; i < kTokens; ++i) {
+    for (int32_t d = 0; d < kDepth; ++d) {
+      const size_t idx = static_cast<size_t>(i) * kDepth + d;
+      if (d % 2 == 0) {
+        q_big[idx] = (d == (2 * i) % kDepth)
+                         ? (i % 2 == 0 ? 3000.0f : -3000.0f)
+                         : 16.0f * static_cast<float>(((i + d) % 7) - 3);
+        k_big[idx] = (i == 0 || d == (2 * i) % kDepth)
+                         ? 24.0f
+                         : 0.25f * static_cast<float>(((i * 5 + d) % 9) - 4);
+      } else {
+        k_big[idx] = (d == (2 * i + 1) % kDepth)
+                         ? (i % 2 == 0 ? 3000.0f : -3000.0f)
+                         : 16.0f * static_cast<float>(((i + d) % 7) - 3);
+        q_big[idx] = (i == 0 || d == (2 * i + 1) % kDepth)
+                         ? 24.0f
+                         : 0.25f * static_cast<float>(((i * 3 + d) % 9) - 4);
+      }
+      v_big[idx] = (d == i % kDepth)
+                       ? (i % 2 == 0 ? 3000.0f : -3000.0f)
+                       : 4.0f * static_cast<float>(((i * 7 + d) % 17) - 8);
+    }
+  }
+
+  // (1) Score product directly (scores_only=true), normal and 3e3 operands.
+  for (const bool big : {false, true}) {
+    DecoderAttentionOptions opts;
+    opts.scores_only = true;
+    DecoderAttentionGraph graph(kTokens, kDepth, opts);
+    const auto& q = big ? q_big : q_norm;
+    const auto& k = big ? k_big : k_norm;
+    const std::vector<float> reference = graph.Reference(q, k);
+    for (const char* sw : {"0", static_cast<const char*>(nullptr)}) {
+      const std::string label = std::string("fp16_runtime_fc scores ") +
+                                (big ? "3e3" : "normal") +
+                                " sw=" + Printable(sw);
+      SCOPED_TRACE(label);
+      ScopedTestEnv env(kFp16RuntimeFc, sw);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {q, k}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference,
+                            sw != nullptr ? kTf32RelTol : kFp16RelTol);
+    }
+  }
+
+  // (2) Full decoder attention sequence (FC -> MUL -> SOFTMAX -> BATCH_MATMUL),
+  // normal and 3e3 operands, dumping engine info to show kernel fusion.
+  for (const bool big : {false, true}) {
+    DecoderAttentionOptions opts;
+    opts.scale = big ? 2e-5f : 0.0f;
+    DecoderAttentionGraph graph(kTokens, kDepth, opts);
+    const auto& q = big ? q_big : q_norm;
+    const auto& k = big ? k_big : k_norm;
+    const auto& v = big ? v_big : v_norm;
+    const std::vector<float> reference = graph.Reference(q, k, v);
+    for (const char* sw : {"0", static_cast<const char*>(nullptr)}) {
+      const std::string label = std::string("fp16_runtime_fc attn ") +
+                                (big ? "3e3" : "normal") +
+                                " sw=" + Printable(sw);
+      SCOPED_TRACE(label);
+      // The 3e3 stress case produces unscaled scores (~72k > 65504) before
+      // scaling, explicitly exercising GEMM_SHIFT=4 outside HALF_SCORES's
+      // |score| <= 65504 contract; disable HALF_SCORES for the 3e3 case.
+      ScopedTestEnv hs_env(kHalfScores, big ? "0" : nullptr);
+      ScopedTestEnv env(kFp16RuntimeFc, sw);
+      ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {q, k, v}, reference.size(), &actual,
+                     big ? nullptr : label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, HalfScoresMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv attn_env(kFp16Attention, nullptr);
+  ScopedTestEnv shift_env(kGemmShift, nullptr);
+
+  constexpr int32_t kHeads = 8;
+  constexpr int32_t kTokens = 64;
+  constexpr int32_t kDepth = 64;
+  std::vector<float> q(static_cast<size_t>(kHeads) * kTokens * kDepth);
+  std::vector<float> k_t(static_cast<size_t>(kHeads) * kDepth * kTokens);
+  std::vector<float> v(static_cast<size_t>(kHeads) * kTokens * kDepth);
+  for (size_t i = 0; i < q.size(); ++i) {
+    q[i] = 0.0625f * static_cast<float>(static_cast<int>(i % 17) - 8);
+    k_t[i] =
+        0.0625f * static_cast<float>(static_cast<int>((i * 5 + 3) % 17) - 8);
+    v[i] = 0.25f * static_cast<float>(static_cast<int>((i * 7 + 1) % 17) - 8);
+  }
+  std::vector<float> mask(kTokens, 0.0f);
+  for (int32_t j = 0; j < kTokens; ++j) {
+    mask[j] = (j % 3 == 0) ? -1e9f : 0.0f;
+  }
+
+  for (const auto mode : {MaskedAttentionOptions::MaskMode::kRuntime,
+                          MaskedAttentionOptions::MaskMode::kConstant,
+                          MaskedAttentionOptions::MaskMode::kNone}) {
+    const char* name =
+        mode == MaskedAttentionOptions::MaskMode::kRuntime
+            ? "runtime_mask"
+            : (mode == MaskedAttentionOptions::MaskMode::kConstant
+                   ? "const_mask"
+                   : "no_mask");
+    MaskedAttentionOptions opts;
+    opts.mask_mode = mode;
+    opts.constant_mask = mask;
+    MaskedAttentionGraph graph(kHeads, kTokens, kDepth, opts);
+    std::vector<std::vector<float>> inputs = {q, k_t, v};
+    if (mode == MaskedAttentionOptions::MaskMode::kRuntime) {
+      inputs.push_back(mask);
+    }
+    const std::vector<float> reference = graph.Reference(q, k_t, v, mask);
+
+    // FP32 attention lowering baseline (FP16_ATTENTION=0, HALF_SCORES=0).
+    std::vector<float> fp32_actual;
+    {
+      ScopedTestEnv attn_off(kFp16Attention, "0");
+      ScopedTestEnv hs_off(kHalfScores, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, inputs, reference.size(), &fp32_actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(std::string("half_scores fp32_base ") + name,
+                            fp32_actual, reference, kTf32RelTol);
+    }
+
+    // Default-ON half-scores lowering against both FP32 lowering and scalar
+    // reference.
+    {
+      ScopedTestEnv hs_default(kHalfScores, nullptr);
+      ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      const std::string label = std::string("half_scores ") + name;
+      RunFloatEngine(*built, inputs, reference.size(), &actual, label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label + " vs fp32", actual, fp32_actual,
+                            kFp16RelTol);
+      CheckAgainstReference(label + " vs ref", actual, reference, kFp16RelTol);
+    }
+  }
+
+  // Decoder attention with default W1c (unset) + default HALF_SCORES (unset).
+  {
+    DecoderAttentionGraph dec(/*tokens=*/64, /*depth=*/64);
+    std::vector<float> dq(64 * 64);
+    std::vector<float> dk(64 * 64);
+    std::vector<float> dv(64 * 64);
+    for (size_t i = 0; i < dq.size(); ++i) {
+      dq[i] = 0.125f * static_cast<float>(static_cast<int>(i % 17) - 8);
+      dk[i] =
+          0.125f * static_cast<float>(static_cast<int>((i * 5 + 3) % 17) - 8);
+      dv[i] =
+          0.25f * static_cast<float>(static_cast<int>((i * 7 + 1) % 17) - 8);
+    }
+    const std::vector<float> ref = dec.Reference(dq, dk, dv);
+    ScopedTestEnv w1c_default(kFp16RuntimeFc, nullptr);
+    ScopedTestEnv hs_default(kHalfScores, nullptr);
+    ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+    auto built = dec.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {dq, dk, dv}, ref.size(), &actual,
+                   "half_scores decoder_attn_w1c");
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("half_scores decoder_attn_w1c", actual, ref,
+                          kFp16RelTol);
+  }
+}
+
 TEST(FluxLoweringGpuTest, KnownAnswerFp16ConstantFc) {
   RunKnownAnswerCase("ka_fc_fp16", /*gate=*/true);
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerTensorFc) {
-  RunKnownAnswerCase("ka_fc_fp8_w_pertensor", /*gate=*/true);
+  // Known-answer outputs were captured without dynamic FP8 activation
+  // quantization: gate the =0 rollback at 1e-3 and report the default (=1)
+  // dynamic FP8 path with engine info.
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, "0");
+    RunKnownAnswerCase("ka_fc_fp8_w_pertensor", /*gate=*/true, " fp8_dyn=0");
+  }
+  if (IsSkipped()) return;
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+    ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+    RunKnownAnswerCase("ka_fc_fp8_w_pertensor", /*gate=*/false,
+                       " fp8_dyn=default", /*dump_engine_info=*/true);
+  }
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerChannelFc) {
-  RunKnownAnswerCase("ka_fc_fp8_w_perchannel", /*gate=*/true);
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, "0");
+    RunKnownAnswerCase("ka_fc_fp8_w_perchannel", /*gate=*/true, " fp8_dyn=0");
+  }
+  if (IsSkipped()) return;
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+    ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+    RunKnownAnswerCase("ka_fc_fp8_w_perchannel", /*gate=*/false,
+                       " fp8_dyn=default", /*dump_engine_info=*/true);
+  }
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {
@@ -2074,6 +2534,65 @@ TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {
     ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
     RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/true,
                        " fp8_qdq=default", /*dump_engine_info=*/true);
+  }
+}
+
+// F4: LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS=1 folds blockwise
+// INT4 weights on the host to FLOAT16 constants and agrees with both the
+// unfolded blockwise INT4 lowering and the scalar reference within FP16
+// rounding.
+TEST(FluxLoweringGpuTest, FoldInt4WeightsMatchesUnfoldedAndReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+
+  struct Case {
+    const char* name;
+    int32_t tokens;
+    int32_t rows;
+    int32_t columns;
+    int32_t block;
+    bool with_bias;
+  };
+  const Case cases[] = {
+      {"fold_int4_b32_bias", 64, 512, 1024, 32, true},
+      {"fold_int4_b128_nobias", 64, 512, 1024, 128, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block,
+                                       c.with_bias);
+    ASSERT_TRUE(graph.Supported());
+    std::vector<float> input(static_cast<size_t>(c.tokens) * c.columns);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] =
+          0.25f * static_cast<float>(static_cast<int>((i * 7 + 3) % 17) - 8);
+    }
+    const std::vector<float> ref = graph.Reference(input);
+
+    std::vector<float> unfolded_out;
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights,
+                             nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, ref.size(), &unfolded_out);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(std::string(c.name) + " unfolded", unfolded_out,
+                            ref, kFp16RelTol);
+    }
+    std::vector<float> folded_out;
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, ref.size(), &folded_out, c.name);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(std::string(c.name) + " folded vs ref", folded_out,
+                            ref, kFp16RelTol);
+      CheckAgainstReference(std::string(c.name) + " folded vs unfolded",
+                            folded_out, unfolded_out, kFp16RelTol);
+    }
   }
 }
 

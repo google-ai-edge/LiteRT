@@ -856,31 +856,53 @@ std::string BuildCompilerSdkVersion() {
       // Constant(INT8) -> Dequantize instead of folding to FLOAT32 on the host
       // under diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS",
-      // =0 (default on): keep static FP8 activation QUANTIZE -> DEQUANTIZE
-      // unfused instead of fusing into TensorRT Q/DQ FP8 matmul topology under
-      // diffusion + FP32/BF16 activations (diffusion_lowering.h).
+      // =0 (default on; =narrow fuses narrow private-input products only): keep
+      // static FP8 activation QUANTIZE -> DEQUANTIZE unfused instead of fusing
+      // into TensorRT Q/DQ FP8 matmul topology under diffusion + FP32/BF16
+      // activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ",
       // =0 (default on): keep FLOAT32 CONV_2D ops in FP32 instead of lowering
       // constant FP32 filters/biases in FP16 under diffusion + FP32/BF16
       // activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
-      // =1: FP16 islands, the values between the FP16 convolutions of a
-      // graph held in FP16 with the statistics of its norms in FP32
-      // (diffusion_lowering.h).
+      // =0 (default on): disable FP16 islands between FP16 convolutions under
+      // diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS",
-      // =1: NCHW twins, the NHWC tensors between the convolutions of a graph
-      // held in NCHW so that no transpose surrounds a convolution
-      // (diffusion_lowering.h).
+      // Default on (schema v14) for FP16-CONV_2D subgraphs with no axis-0
+      // rank-4 float SLICE/CONCATENATION of batch > 1; =1 forces on for any
+      // CONV_2D subgraph, =0 forces off (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS",
       // =1 or =2: static FP8 activation QUANTIZE -> DEQUANTIZE chains that
       // feed several direct FP8 products are fused into each of them, with
       // one TensorRT quantize for the chain (1) or one per product (2)
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED",
-      // =1 or =2: per-row dynamic E4M3FN activation quantization on direct FP8
-      // constant FCs without a static Q/DQ chain, with one TensorRT quantize
-      // per input tensor (1) or one per product (2) (diffusion_lowering.h).
+      // =0 (default 1; =2 private quantize per product): disable per-row
+      // dynamic E4M3FN activation quantization on direct FP8 constant FCs
+      // without a static Q/DQ chain (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS",
+      // =0 (default on, schema v13): keep runtime-weight rank-2 FLOAT32
+      // FULLY_CONNECTED (no bias, no fused activation) in FP32 instead of FP16
+      // with GEMM_SHIFT on the weight operand under diffusion + FP32
+      // activations + FP16_ATTENTION (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC",
+      // native (default/unset, schema v13), core (rollback), or native32: lower
+      // matched 4-D GroupNorm cores on the [N, C, H, W] tensor via TensorRT
+      // INormalizationLayer under FP16 islands (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
+      // =0 (default on, schema v15): keep attention scores, mask add, and
+      // softmax in FP32 instead of kHALF between score and value products
+      // under diffusion + FP32 activations + FP16_ATTENTION
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES",
+      // int8 or fp8 (default off): dynamically quantize narrow private-input
+      // constant-weight FULLY_CONNECTED ops (rows <= cols) under diffusion +
+      // FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS",
+      // =1 (default off): fold constant blockwise INT4 FC weights on the host
+      // to FLOAT16 constants and take the FP16 product path under the
+      // diffusion policy (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -90,12 +90,22 @@ inline constexpr char kHybridInputs[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS";
 inline constexpr char kFoldInt8Weights[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
+inline constexpr char kFoldInt4Weights[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS";
 inline constexpr char kFp8Qdq[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
 inline constexpr char kFp8QdqShared[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED";
 inline constexpr char kFp8DynamicInputs[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS";
+inline constexpr char kFp16RuntimeFc[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
+inline constexpr char kGroupNorm[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM";
+inline constexpr char kHalfScores[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES";
+inline constexpr char kNarrowProducts[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS";
 inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 inline constexpr char kFp16Islands[] =
@@ -852,6 +862,11 @@ inline constexpr Float16FcCase kFloat16FcCases[] = {
     {"fp16_fc_2560x9728", 256, 2560, 9728},
 };
 
+inline std::vector<float> DynamicFp8FullyConnectedReference(
+    const std::vector<float>& input, int32_t tokens, int32_t rows,
+    int32_t columns, const std::vector<uint8_t>& weights_fp8,
+    const std::vector<float>& scales, const std::vector<float>* bias = nullptr);
+
 // A graph of DEQUANTIZE(FLOAT16 const [rows, cols] -> FLOAT32) feeding
 // FULLY_CONNECTED(input [1, tokens, cols], weights [, bias]) -> [1, tokens,
 // rows].
@@ -975,6 +990,56 @@ class Float16DequantizeFullyConnectedGraph {
         base, base_rows, rows_, columns_, weights_fp16_, /*bias=*/nullptr);
     return ExpandScaledOutputs(base_dots, base_rows, tokens_, rows_,
                                with_bias_ ? &bias_ : nullptr);
+  }
+
+  std::vector<float> Int8RequantizedReferenceRepeatedBaseRows(
+      const std::vector<float>& base, int32_t base_rows) const {
+    std::vector<int8_t> w_q(static_cast<size_t>(rows_) * columns_);
+    std::vector<float> w_s(rows_);
+    std::vector<float> row_real(columns_);
+    for (int32_t r = 0; r < rows_; ++r) {
+      const size_t offset = static_cast<size_t>(r) * columns_;
+      for (int32_t k = 0; k < columns_; ++k) {
+        row_real[k] = HalfBitsToFloat(weights_fp16_[offset + k]);
+      }
+      w_s[r] = RequantizeRowToSymmetricInt8(row_real.data(), columns_,
+                                            w_q.data() + offset);
+    }
+    const std::vector<float> base_out = Int8DynamicProductReference(
+        base.data(), base_rows, rows_, columns_, w_q.data(), w_s.data(),
+        with_bias_ ? bias_.data() : nullptr);
+    std::vector<float> full(static_cast<size_t>(tokens_) * rows_);
+    for (int32_t m = 0; m < tokens_; ++m) {
+      const int32_t src = m % base_rows;
+      std::copy_n(base_out.data() + static_cast<size_t>(src) * rows_, rows_,
+                  full.data() + static_cast<size_t>(m) * rows_);
+    }
+    return full;
+  }
+
+  std::vector<float> Fp8RequantizedReferenceRepeatedBaseRows(
+      const std::vector<float>& base, int32_t base_rows) const {
+    std::vector<uint8_t> w_q(static_cast<size_t>(rows_) * columns_);
+    std::vector<float> w_s(rows_);
+    std::vector<float> row_real(columns_);
+    for (int32_t r = 0; r < rows_; ++r) {
+      const size_t offset = static_cast<size_t>(r) * columns_;
+      for (int32_t k = 0; k < columns_; ++k) {
+        row_real[k] = HalfBitsToFloat(weights_fp16_[offset + k]);
+      }
+      w_s[r] = RequantizeRowToFp8E4M3Fn(row_real.data(), columns_,
+                                        w_q.data() + offset);
+    }
+    const std::vector<float> base_out =
+        DynamicFp8FullyConnectedReference(base, base_rows, rows_, columns_, w_q,
+                                          w_s, with_bias_ ? &bias_ : nullptr);
+    std::vector<float> full(static_cast<size_t>(tokens_) * rows_);
+    for (int32_t m = 0; m < tokens_; ++m) {
+      const int32_t src = m % base_rows;
+      std::copy_n(base_out.data() + static_cast<size_t>(src) * rows_, rows_,
+                  full.data() + static_cast<size_t>(m) * rows_);
+    }
+    return full;
   }
 
  private:
@@ -1145,8 +1210,7 @@ inline constexpr DirectFp8FcCase kDirectFp8FcCases[] = {
 inline std::vector<float> DynamicFp8FullyConnectedReference(
     const std::vector<float>& input, int32_t tokens, int32_t rows,
     int32_t columns, const std::vector<uint8_t>& weights_fp8,
-    const std::vector<float>& scales,
-    const std::vector<float>* bias = nullptr) {
+    const std::vector<float>& scales, const std::vector<float>* bias) {
   std::vector<float> q_act(input.size());
   std::vector<float> row_scales(tokens);
   for (int32_t m = 0; m < tokens; ++m) {
@@ -1313,6 +1377,38 @@ class DirectFp8FullyConnectedGraph {
   }
 
   size_t WeightBytes() const { return weights_fp8_.size(); }
+
+  std::vector<float> Int8RequantizedReference(
+      const std::vector<float>& input) const {
+    return Int8RequantizedReferenceRepeatedBaseRows(input, tokens_);
+  }
+
+  std::vector<float> Int8RequantizedReferenceRepeatedBaseRows(
+      const std::vector<float>& base, int32_t base_rows) const {
+    std::vector<int8_t> w_q(static_cast<size_t>(rows_) * columns_);
+    std::vector<float> w_s(rows_);
+    std::vector<float> row_real(columns_);
+    const bool per_channel = scales_.size() > 1;
+    for (int32_t r = 0; r < rows_; ++r) {
+      const size_t offset = static_cast<size_t>(r) * columns_;
+      const float scale = per_channel ? scales_[r] : scales_[0];
+      for (int32_t k = 0; k < columns_; ++k) {
+        row_real[k] = Fp8E4M3FnBitsToFloat(weights_fp8_[offset + k]) * scale;
+      }
+      w_s[r] = RequantizeRowToSymmetricInt8(row_real.data(), columns_,
+                                            w_q.data() + offset);
+    }
+    const std::vector<float> base_out = Int8DynamicProductReference(
+        base.data(), base_rows, rows_, columns_, w_q.data(), w_s.data(),
+        with_bias_ ? bias_.data() : nullptr);
+    std::vector<float> full(static_cast<size_t>(tokens_) * rows_);
+    for (int32_t m = 0; m < tokens_; ++m) {
+      const int32_t src = m % base_rows;
+      std::copy_n(base_out.data() + static_cast<size_t>(src) * rows_, rows_,
+                  full.data() + static_cast<size_t>(m) * rows_);
+    }
+    return full;
+  }
 
  private:
   int32_t tokens_;
@@ -1762,6 +1858,32 @@ class Fp8QdqFullyConnectedGraph {
     return DirectFp8FullyConnectedReference(qdq, tokens_, rows_, columns_,
                                             weights_fp8_, scales_,
                                             with_bias_ ? &bias_ : nullptr);
+  }
+
+  std::vector<float> Int8RequantizedReference(
+      const std::vector<float>& input) const {
+    std::vector<int8_t> w_q(static_cast<size_t>(rows_) * columns_);
+    std::vector<float> w_s(rows_);
+    std::vector<float> row_real(columns_);
+    for (int32_t r = 0; r < rows_; ++r) {
+      const float s = scales_.size() == 1 ? scales_[0] : scales_[r];
+      const size_t offset = static_cast<size_t>(r) * columns_;
+      for (int32_t k = 0; k < columns_; ++k) {
+        row_real[k] = Fp8E4M3FnBitsToFloat(weights_fp8_[offset + k]) * s;
+      }
+      w_s[r] = RequantizeRowToSymmetricInt8(row_real.data(), columns_,
+                                            w_q.data() + offset);
+    }
+    return Int8DynamicProductReference(input.data(), tokens_, rows_, columns_,
+                                       w_q.data(), w_s.data(),
+                                       with_bias_ ? bias_.data() : nullptr);
+  }
+
+  std::vector<float> DynamicFp8BypassReference(
+      const std::vector<float>& input) const {
+    return DynamicFp8FullyConnectedReference(input, tokens_, rows_, columns_,
+                                             weights_fp8_, scales_,
+                                             with_bias_ ? &bias_ : nullptr);
   }
 
   // Computes reference when `tokens_` rows repeat `base` (`base_rows` rows)
@@ -2417,6 +2539,9 @@ struct ResnetBlockOptions {
   bool upsample = false;
   // A final TRANSPOSE {0, 3, 1, 2}: the output of the graph is NCHW.
   bool nchw_output = false;
+  // Attach a second consumer to the norm core's apply output (before the
+  // trailing RESHAPE) so spatial GroupNorm must reject and keep the core.
+  bool norm_core_extra_consumer = false;
 };
 
 // A graph of the residual block of an image decoder, with the group norm
@@ -2528,6 +2653,12 @@ class ResnetBlockGraph {
         activation_at(NormActivation::kApplyRelu, /*relu6=*/false));
     auto& o_nchw = Float(nchw_shape_, "norm_o_nchw");
     Shuffle(kLiteRtOpCodeTflReshape, o, nchw_shape_, o_nchw);
+    LiteRtTensorT* extra_norm_out = nullptr;
+    if (options.norm_core_extra_consumer) {
+      auto& extra = Float(nchw_shape_, "norm_o_extra");
+      Shuffle(kLiteRtOpCodeTflReshape, o, nchw_shape_, extra);
+      extra_norm_out = &extra;
+    }
     auto& weight = FloatConstant(weight_, {1, channels, 1, 1}, "norm_weight");
     auto& weighted = Float(nchw_shape_, "norm_weighted");
     Binary<tflite::MulOptionsT>(kLiteRtOpCodeTflMul, o_nchw, weight, weighted);
@@ -2599,6 +2730,9 @@ class ResnetBlockGraph {
     }
     y->SetName("output");
     graph_->Outputs().push_back(y);
+    if (extra_norm_out != nullptr) {
+      graph_->Outputs().push_back(extra_norm_out);
+    }
   }
 
   bool AllOpsSupported() {
@@ -3209,6 +3343,8 @@ enum class BlockWeightKind {
   // QUANTIZE -> DEQUANTIZE in front of each product input: the q, k, v and
   // MLP-in products of a block read one pair.
   kFp8StaticQdq,
+  // Constant blockwise INT4 weights (block size 32) with FLOAT16 block scales.
+  kInt4Blockwise,
 };
 
 inline const char* BlockWeightKindName(BlockWeightKind kind) {
@@ -3219,6 +3355,8 @@ inline const char* BlockWeightKindName(BlockWeightKind kind) {
       return "fp8_per_row";
     case BlockWeightKind::kFp8StaticQdq:
       return "fp8_static_qdq";
+    case BlockWeightKind::kInt4Blockwise:
+      return "int4_block32";
   }
   return "?";
 }
@@ -3257,10 +3395,13 @@ class SingleStreamBlockWeights {
   struct Product {
     int32_t rows = 0;
     int32_t columns = 0;
-    // FLOAT16 or FLOAT8_E4M3FN values, row by row.
+    // FLOAT16, FLOAT8_E4M3FN, or packed INT4 values, row by row.
     std::vector<uint8_t> bytes;
     // FP8 kinds: one scale per row, or one scale.
     std::vector<float> scales;
+    // Blockwise INT4 kind: FLOAT16 scales [rows, columns / block_size].
+    std::vector<uint16_t> block_scales_fp16;
+    int32_t block_size = 0;
   };
 
   SingleStreamBlockWeights(BlockWeightKind kind, int32_t heads,
@@ -3329,6 +3470,45 @@ class SingleStreamBlockWeights {
     // The mean square of 0.1 + 0.9 * u, u uniform in [0, 1), is 0.37.
     const float bound = 1.0f / std::sqrt(0.37f * static_cast<float>(columns));
     const size_t count = static_cast<size_t>(rows) * columns;
+    if (kind_ == BlockWeightKind::kInt4Blockwise) {
+      constexpr int32_t kBlock = 32;
+      product->block_size = kBlock;
+      product->bytes.assign((count + 1) / 2, 0);
+      const int32_t blocks_per_row = columns / kBlock;
+      product->block_scales_fp16.resize(static_cast<size_t>(rows) *
+                                        blocks_per_row);
+      std::vector<float> row(columns);
+      for (int32_t r = 0; r < rows; ++r) {
+        for (float& value : row) {
+          const float magnitude = bound * (0.1f + 0.9f * NextUniform(state));
+          value = NextUniform(state) < 0.5f ? -magnitude : magnitude;
+        }
+        const size_t row_base = static_cast<size_t>(r) * columns;
+        const size_t scale_base = static_cast<size_t>(r) * blocks_per_row;
+        for (int32_t blk = 0; blk < blocks_per_row; ++blk) {
+          float blk_max = 0.0f;
+          for (int32_t j = 0; j < kBlock; ++j) {
+            blk_max = std::max(blk_max, std::fabs(row[blk * kBlock + j]));
+          }
+          const uint16_t scale_bits =
+              FloatToHalfBits(std::max(blk_max / 7.0f, 1e-4f));
+          product->block_scales_fp16[scale_base + blk] = scale_bits;
+          const float scale = HalfBitsToFloat(scale_bits);
+          for (int32_t j = 0; j < kBlock; ++j) {
+            const float rounded = std::round(row[blk * kBlock + j] / scale);
+            const int q = std::max(-8, std::min(7, static_cast<int>(rounded)));
+            const uint8_t nibble = static_cast<uint8_t>(q) & 0x0Fu;
+            const size_t idx = row_base + static_cast<size_t>(blk) * kBlock + j;
+            if (idx % 2 == 0) {
+              product->bytes[idx / 2] = nibble;
+            } else {
+              product->bytes[idx / 2] |= static_cast<uint8_t>(nibble << 4);
+            }
+          }
+        }
+      }
+      return;
+    }
     const bool fp8 = kind_ != BlockWeightKind::kFloat16;
     product->bytes.resize(fp8 ? count : 2 * count);
     if (kind_ == BlockWeightKind::kFp8PerRow) {
@@ -3754,11 +3934,14 @@ class SingleStreamBlockGraph {
     const SingleStreamBlockWeights::Product& product =
         weights_.product(block, index);
     const Dims weight_dims = {product.rows, product.columns};
-    const bool fp8 = weights_.kind() != BlockWeightKind::kFloat16;
+    const bool fp8 = weights_.kind() == BlockWeightKind::kFp8PerRow ||
+                     weights_.kind() == BlockWeightKind::kFp8StaticQdq;
+    const bool int4 = weights_.kind() == BlockWeightKind::kInt4Blockwise;
     auto& constant = graph_->EmplaceTensor();
-    constant.SetType(MakeRankedTensorType(
-        fp8 ? kLiteRtElementTypeFloat8E4M3FN : kLiteRtElementTypeFloat16,
-        weight_dims));
+    constant.SetType(MakeRankedTensorType(int4  ? kLiteRtElementTypeInt4
+                                          : fp8 ? kLiteRtElementTypeFloat8E4M3FN
+                                                : kLiteRtElementTypeFloat16,
+                                          weight_dims));
     constant.SetName("t" + std::to_string(next_tensor_++));
     SetWeightsFromUnownedBuffer(
         constant.Weights(),
@@ -3770,6 +3953,20 @@ class SingleStreamBlockGraph {
           product.scales, zero_points, /*quantized_dimension=*/0, constant));
     } else if (weights_.kind() == BlockWeightKind::kFp8StaticQdq) {
       constant.SetQarams(MakePerTensorQuantization(product.scales[0], 0));
+    } else if (int4) {
+      auto& scales = graph_->EmplaceTensor();
+      scales.SetType(MakeRankedTensorType(
+          kLiteRtElementTypeFloat16,
+          {product.rows, product.columns / product.block_size}));
+      scales.SetName("t" + std::to_string(next_tensor_++));
+      SetWeightsFromUnownedBuffer(
+          scales.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(
+                  product.block_scales_fp16.data()),
+              product.block_scales_fp16.size() * sizeof(uint16_t)));
+      constant.SetQarams(
+          MakeBlockWiseQuantization(&scales, nullptr, product.block_size));
     } else {
       weights = &Float(weight_dims);
       auto& dequantize = NewOp(kLiteRtOpCodeTflDequantize);
@@ -4025,6 +4222,833 @@ class ClampedLogGraph {
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   std::vector<LiteRtOpT*> ops_;
+};
+
+// Options for DecoderAttentionGraph.
+struct DecoderAttentionOptions {
+  // Stop after the runtime-weight FULLY_CONNECTED so tests can check the score
+  // product directly without softmax saturation.
+  bool scores_only = false;
+  // Attach a FLOAT32 bias [tokens] to the runtime-weight FULLY_CONNECTED.
+  bool with_bias = false;
+  // Attach a fused activation to the runtime-weight FULLY_CONNECTED.
+  tflite::ActivationFunctionType fused_activation =
+      tflite::ActivationFunctionType_NONE;
+  // Explicit score scale for the MUL before SOFTMAX; <= 0 uses 1 / sqrt(depth).
+  float scale = 0.0f;
+};
+
+// The mid-block attention sequence of an image decoder:
+//   scores = FULLY_CONNECTED(q [1, 1, S, D], k [S, D])   (runtime rank-2 k)
+//   scaled = MUL(scores, scale)
+//   probs  = SOFTMAX(scaled)
+//   probs2 = RESHAPE(probs, [S, S])
+//   out    = BATCH_MATMUL(probs2, v [S, D])
+// Inputs: q [1, 1, S, D], k [S, D], and (unless scores_only) v [S, D], all
+// FLOAT32. Output: [1, 1, S, S] (scores_only) or [S, D] FLOAT32.
+class DecoderAttentionGraph {
+ public:
+  DecoderAttentionGraph(int32_t tokens, int32_t depth,
+                        const DecoderAttentionOptions& options = {})
+      : tokens_(tokens),
+        depth_(depth),
+        options_(options),
+        scale_(options.scale > 0.0f
+                   ? options.scale
+                   : 1.0f / std::sqrt(static_cast<float>(depth))),
+        probs_shape_{tokens, tokens},
+        bias_(tokens) {
+    for (int32_t i = 0; i < tokens; ++i) {
+      bias_[i] = 0.0625f * static_cast<float>((i % 13) - 6);
+    }
+
+    graph_ = &model_.EmplaceSubgraph();
+    auto& q = graph_->EmplaceTensor();
+    q.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, tokens, depth}));
+    q.SetName("q");
+    graph_->Inputs().push_back(&q);
+
+    auto& k = graph_->EmplaceTensor();
+    k.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, depth}));
+    k.SetName("k");
+    graph_->Inputs().push_back(&k);
+
+    LiteRtTensorT* v = nullptr;
+    if (!options_.scores_only) {
+      auto& v_tensor = graph_->EmplaceTensor();
+      v_tensor.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, depth}));
+      v_tensor.SetName("v");
+      graph_->Inputs().push_back(&v_tensor);
+      v = &v_tensor;
+    }
+
+    auto& scores = graph_->EmplaceTensor();
+    scores.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, 1, tokens, tokens}));
+    scores.SetName("scores");
+
+    auto& fc = graph_->EmplaceOp();
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    fc_options.fused_activation_function = options_.fused_activation;
+    tflite::BuiltinOptionsUnion fc_union;
+    fc_union.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(fc_union));
+    litert::internal::AttachInput(&q, fc);
+    litert::internal::AttachInput(&k, fc);
+    if (options_.with_bias) {
+      auto& bias = graph_->EmplaceTensor();
+      bias.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens}));
+      bias.SetName("bias");
+      SetWeightsFromUnownedBuffer(
+          bias.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(bias_.data()),
+                              bias_.size() * sizeof(float)));
+      litert::internal::AttachInput(&bias, fc);
+    }
+    litert::internal::AttachOutput(&scores, fc);
+    ops_.push_back(&fc);
+
+    if (options_.scores_only) {
+      graph_->Outputs().push_back(&scores);
+      return;
+    }
+
+    auto& scale_const = graph_->EmplaceTensor();
+    scale_const.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+    scale_const.SetName("scale");
+    SetWeightsFromUnownedBuffer(
+        scale_const.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&scale_),
+                                   sizeof(scale_)));
+
+    auto& scaled = graph_->EmplaceTensor();
+    scaled.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, 1, tokens, tokens}));
+    scaled.SetName("scaled");
+    auto& mul = graph_->EmplaceOp();
+    mul.SetOpCode(kLiteRtOpCodeTflMul);
+    tflite::MulOptionsT mul_options;
+    tflite::BuiltinOptionsUnion mul_union;
+    mul_union.Set(std::move(mul_options));
+    litert::internal::SetTflOptions(mul, std::move(mul_union));
+    litert::internal::AttachInput(&scores, mul);
+    litert::internal::AttachInput(&scale_const, mul);
+    litert::internal::AttachOutput(&scaled, mul);
+    ops_.push_back(&mul);
+
+    auto& probs = graph_->EmplaceTensor();
+    probs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, 1, tokens, tokens}));
+    probs.SetName("probs");
+    auto& softmax = graph_->EmplaceOp();
+    softmax.SetOpCode(kLiteRtOpCodeTflSoftmax);
+    tflite::SoftmaxOptionsT sm_options;
+    sm_options.beta = 1.0f;
+    tflite::BuiltinOptionsUnion sm_union;
+    sm_union.Set(std::move(sm_options));
+    litert::internal::SetTflOptions(softmax, std::move(sm_union));
+    litert::internal::AttachInput(&scaled, softmax);
+    litert::internal::AttachOutput(&probs, softmax);
+    ops_.push_back(&softmax);
+
+    auto& shape_const = graph_->EmplaceTensor();
+    shape_const.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {2}));
+    shape_const.SetName("probs_shape");
+    SetWeightsFromUnownedBuffer(
+        shape_const.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(probs_shape_.data()),
+            probs_shape_.size() * sizeof(int32_t)));
+    auto& probs_2d = graph_->EmplaceTensor();
+    probs_2d.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, tokens}));
+    probs_2d.SetName("probs_2d");
+    auto& reshape = graph_->EmplaceOp();
+    reshape.SetOpCode(kLiteRtOpCodeTflReshape);
+    litert::internal::AttachInput(&probs, reshape);
+    litert::internal::AttachInput(&shape_const, reshape);
+    litert::internal::AttachOutput(&probs_2d, reshape);
+    ops_.push_back(&reshape);
+
+    auto& out = graph_->EmplaceTensor();
+    out.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, depth}));
+    out.SetName("output");
+    graph_->Outputs().push_back(&out);
+    auto& bmm = graph_->EmplaceOp();
+    bmm.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT bmm_options;
+    tflite::BuiltinOptionsUnion bmm_union;
+    bmm_union.Set(std::move(bmm_options));
+    litert::internal::SetTflOptions(bmm, std::move(bmm_union));
+    litert::internal::AttachInput(&probs_2d, bmm);
+    litert::internal::AttachInput(v, bmm);
+    litert::internal::AttachOutput(&out, bmm);
+    ops_.push_back(&bmm);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  size_t OutputElements() const {
+    return options_.scores_only
+               ? static_cast<size_t>(tokens_) * static_cast<size_t>(tokens_)
+               : static_cast<size_t>(tokens_) * static_cast<size_t>(depth_);
+  }
+
+  std::vector<float> Reference(const std::vector<float>& q,
+                               const std::vector<float>& k,
+                               const std::vector<float>& v = {}) const {
+    std::vector<double> scores(static_cast<size_t>(tokens_) * tokens_, 0.0);
+    for (int32_t i = 0; i < tokens_; ++i) {
+      const float* q_row = q.data() + static_cast<size_t>(i) * depth_;
+      for (int32_t j = 0; j < tokens_; ++j) {
+        const float* k_row = k.data() + static_cast<size_t>(j) * depth_;
+        double acc = options_.with_bias ? static_cast<double>(bias_[j]) : 0.0;
+        for (int32_t d = 0; d < depth_; ++d) {
+          acc += static_cast<double>(q_row[d]) * static_cast<double>(k_row[d]);
+        }
+        if (options_.fused_activation == tflite::ActivationFunctionType_RELU) {
+          acc = std::max(0.0, acc);
+        }
+        scores[static_cast<size_t>(i) * tokens_ + j] = acc;
+      }
+    }
+    if (options_.scores_only) {
+      std::vector<float> out(scores.size());
+      for (size_t i = 0; i < scores.size(); ++i) {
+        out[i] = static_cast<float>(scores[i]);
+      }
+      return out;
+    }
+    std::vector<double> probs(scores.size(), 0.0);
+    for (int32_t i = 0; i < tokens_; ++i) {
+      const size_t row = static_cast<size_t>(i) * tokens_;
+      double max_val = scores[row] * static_cast<double>(scale_);
+      for (int32_t j = 1; j < tokens_; ++j) {
+        max_val =
+            std::max(max_val, scores[row + j] * static_cast<double>(scale_));
+      }
+      double sum = 0.0;
+      for (int32_t j = 0; j < tokens_; ++j) {
+        const double e =
+            std::exp(scores[row + j] * static_cast<double>(scale_) - max_val);
+        probs[row + j] = e;
+        sum += e;
+      }
+      for (int32_t j = 0; j < tokens_; ++j) {
+        probs[row + j] /= sum;
+      }
+    }
+    std::vector<float> out(static_cast<size_t>(tokens_) * depth_, 0.0f);
+    for (int32_t i = 0; i < tokens_; ++i) {
+      const size_t p_row = static_cast<size_t>(i) * tokens_;
+      for (int32_t d = 0; d < depth_; ++d) {
+        double acc = 0.0;
+        for (int32_t j = 0; j < tokens_; ++j) {
+          acc += probs[p_row + j] *
+                 static_cast<double>(v[static_cast<size_t>(j) * depth_ + d]);
+        }
+        out[static_cast<size_t>(i) * depth_ + d] = static_cast<float>(acc);
+      }
+    }
+    return out;
+  }
+
+ private:
+  int32_t tokens_;
+  int32_t depth_;
+  DecoderAttentionOptions options_;
+  float scale_;
+  std::array<int32_t, 2> probs_shape_;
+  std::vector<float> bias_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
+// Options for MaskedAttentionGraph (P1 BMM -> [ADD mask] -> SOFTMAX ->
+// [RESHAPE] -> P2 BMM).
+struct MaskedAttentionOptions {
+  enum class MaskMode { kNone, kRuntime, kConstant };
+  MaskMode mask_mode = MaskMode::kRuntime;
+  // Constant mask values [tokens] used when mask_mode == kConstant.
+  std::vector<float> constant_mask;
+  // Expose softmax output as an extra subgraph output (negative test: HS must
+  // reject a chain with a subgraph output or extra consumer on the path).
+  bool expose_softmax_output = false;
+  // Add a second consumer to P1's score output (negative test).
+  bool extra_scores_consumer = false;
+};
+
+// Attention graph matching transformer score/mask/softmax topology:
+//   scores = BATCH_MATMUL(q [H, S, D], k_t [H, D, S]) -> [H, S, S]
+//   [ADD(scores, mask [1, 1, 1, S]) -> [1, H, S, S]]
+//   probs  = SOFTMAX(scores)
+//   [RESHAPE(probs -> [H, S, S])]
+//   out    = BATCH_MATMUL(probs, v [H, S, D]) -> [H, S, D]
+class MaskedAttentionGraph {
+ public:
+  MaskedAttentionGraph(int32_t heads, int32_t tokens, int32_t depth,
+                       const MaskedAttentionOptions& options = {})
+      : heads_(heads),
+        tokens_(tokens),
+        depth_(depth),
+        options_(options),
+        probs_3d_shape_{heads, tokens, tokens},
+        const_mask_(options.constant_mask) {
+    if (options_.mask_mode == MaskedAttentionOptions::MaskMode::kConstant &&
+        const_mask_.empty()) {
+      const_mask_.assign(tokens_, 0.0f);
+      for (int32_t j = tokens_ / 2; j < tokens_; ++j) {
+        const_mask_[j] = -1e9f;
+      }
+    }
+
+    graph_ = &model_.EmplaceSubgraph();
+    auto& q = graph_->EmplaceTensor();
+    q.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                   {heads, tokens, depth}));
+    q.SetName("q");
+    graph_->Inputs().push_back(&q);
+
+    auto& k_t = graph_->EmplaceTensor();
+    k_t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                     {heads, depth, tokens}));
+    k_t.SetName("k_t");
+    graph_->Inputs().push_back(&k_t);
+
+    auto& v = graph_->EmplaceTensor();
+    v.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                   {heads, tokens, depth}));
+    v.SetName("v");
+    graph_->Inputs().push_back(&v);
+
+    LiteRtTensorT* mask = nullptr;
+    if (options_.mask_mode == MaskedAttentionOptions::MaskMode::kRuntime) {
+      auto& m = graph_->EmplaceTensor();
+      m.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, 1, tokens}));
+      m.SetName("mask");
+      graph_->Inputs().push_back(&m);
+      mask = &m;
+    } else if (options_.mask_mode ==
+               MaskedAttentionOptions::MaskMode::kConstant) {
+      auto& m = graph_->EmplaceTensor();
+      m.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, 1, tokens}));
+      m.SetName("const_mask");
+      SetWeightsFromUnownedBuffer(
+          m.Weights(), litert::BufferRef<uint8_t>(
+                           reinterpret_cast<const uint8_t*>(const_mask_.data()),
+                           const_mask_.size() * sizeof(float)));
+      mask = &m;
+    }
+
+    auto& scores = graph_->EmplaceTensor();
+    scores.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {heads, tokens, tokens}));
+    scores.SetName("scores");
+    auto& p1 = graph_->EmplaceOp();
+    p1.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT bmm1_opts;
+    tflite::BuiltinOptionsUnion bmm1_union;
+    bmm1_union.Set(std::move(bmm1_opts));
+    litert::internal::SetTflOptions(p1, std::move(bmm1_union));
+    litert::internal::AttachInput(&q, p1);
+    litert::internal::AttachInput(&k_t, p1);
+    litert::internal::AttachOutput(&scores, p1);
+    ops_.push_back(&p1);
+
+    LiteRtTensorT* extra_out = nullptr;
+    if (options_.extra_scores_consumer) {
+      auto& extra = graph_->EmplaceTensor();
+      extra.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                         {heads, tokens, tokens}));
+      extra.SetName("extra_scores");
+      auto& add_zero = graph_->EmplaceOp();
+      add_zero.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::AddOptionsT add_opts;
+      tflite::BuiltinOptionsUnion add_union;
+      add_union.Set(std::move(add_opts));
+      litert::internal::SetTflOptions(add_zero, std::move(add_union));
+      auto& z = graph_->EmplaceTensor();
+      z.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+      z.SetName("zero");
+      SetWeightsFromUnownedBuffer(
+          z.Weights(),
+          litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&zero_),
+                                     sizeof(zero_)));
+      litert::internal::AttachInput(&scores, add_zero);
+      litert::internal::AttachInput(&z, add_zero);
+      litert::internal::AttachOutput(&extra, add_zero);
+      ops_.push_back(&add_zero);
+      extra_out = &extra;
+    }
+
+    LiteRtTensorT* sm_in = &scores;
+    const bool has_mask = mask != nullptr;
+    if (has_mask) {
+      auto& masked = graph_->EmplaceTensor();
+      masked.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                          {1, heads, tokens, tokens}));
+      masked.SetName("masked");
+      auto& add = graph_->EmplaceOp();
+      add.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::AddOptionsT add_opts;
+      tflite::BuiltinOptionsUnion add_union;
+      add_union.Set(std::move(add_opts));
+      litert::internal::SetTflOptions(add, std::move(add_union));
+      litert::internal::AttachInput(&scores, add);
+      litert::internal::AttachInput(mask, add);
+      litert::internal::AttachOutput(&masked, add);
+      ops_.push_back(&add);
+      sm_in = &masked;
+    }
+
+    auto& probs = graph_->EmplaceTensor();
+    if (has_mask) {
+      probs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                         {1, heads, tokens, tokens}));
+    } else {
+      probs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                         {heads, tokens, tokens}));
+    }
+    probs.SetName("probs");
+    auto& softmax = graph_->EmplaceOp();
+    softmax.SetOpCode(kLiteRtOpCodeTflSoftmax);
+    tflite::SoftmaxOptionsT sm_opts;
+    sm_opts.beta = 1.0f;
+    tflite::BuiltinOptionsUnion sm_union;
+    sm_union.Set(std::move(sm_opts));
+    litert::internal::SetTflOptions(softmax, std::move(sm_union));
+    litert::internal::AttachInput(sm_in, softmax);
+    litert::internal::AttachOutput(&probs, softmax);
+    ops_.push_back(&softmax);
+
+    LiteRtTensorT* p2_lhs = &probs;
+    if (has_mask) {
+      auto& shape_const = graph_->EmplaceTensor();
+      shape_const.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {3}));
+      shape_const.SetName("probs_3d_shape");
+      SetWeightsFromUnownedBuffer(
+          shape_const.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(probs_3d_shape_.data()),
+              probs_3d_shape_.size() * sizeof(int32_t)));
+      auto& probs_3d = graph_->EmplaceTensor();
+      probs_3d.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                            {heads, tokens, tokens}));
+      probs_3d.SetName("probs_3d");
+      auto& reshape = graph_->EmplaceOp();
+      reshape.SetOpCode(kLiteRtOpCodeTflReshape);
+      litert::internal::AttachInput(&probs, reshape);
+      litert::internal::AttachInput(&shape_const, reshape);
+      litert::internal::AttachOutput(&probs_3d, reshape);
+      ops_.push_back(&reshape);
+      p2_lhs = &probs_3d;
+    }
+
+    auto& out = graph_->EmplaceTensor();
+    out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                     {heads, tokens, depth}));
+    out.SetName("output");
+    graph_->Outputs().push_back(&out);
+    if (options_.expose_softmax_output) {
+      graph_->Outputs().push_back(&probs);
+    }
+    if (extra_out != nullptr) {
+      graph_->Outputs().push_back(extra_out);
+    }
+
+    auto& p2 = graph_->EmplaceOp();
+    p2.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT bmm2_opts;
+    tflite::BuiltinOptionsUnion bmm2_union;
+    bmm2_union.Set(std::move(bmm2_opts));
+    litert::internal::SetTflOptions(p2, std::move(bmm2_union));
+    litert::internal::AttachInput(p2_lhs, p2);
+    litert::internal::AttachInput(&v, p2);
+    litert::internal::AttachOutput(&out, p2);
+    ops_.push_back(&p2);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  size_t OutputElements() const {
+    return static_cast<size_t>(heads_) * static_cast<size_t>(tokens_) *
+           static_cast<size_t>(depth_);
+  }
+
+  std::vector<float> Reference(
+      const std::vector<float>& q, const std::vector<float>& k_t,
+      const std::vector<float>& v,
+      const std::vector<float>& runtime_mask = {}) const {
+    const std::vector<float>* mask_ptr = nullptr;
+    if (options_.mask_mode == MaskedAttentionOptions::MaskMode::kRuntime) {
+      mask_ptr = &runtime_mask;
+    } else if (options_.mask_mode ==
+               MaskedAttentionOptions::MaskMode::kConstant) {
+      mask_ptr = &const_mask_;
+    }
+    std::vector<float> out(OutputElements(), 0.0f);
+    std::vector<double> row_scores(tokens_, 0.0);
+    std::vector<double> row_probs(tokens_, 0.0);
+    for (int32_t h = 0; h < heads_; ++h) {
+      const size_t q_head = static_cast<size_t>(h) * tokens_ * depth_;
+      const size_t k_head = static_cast<size_t>(h) * depth_ * tokens_;
+      const size_t v_head = static_cast<size_t>(h) * tokens_ * depth_;
+      for (int32_t i = 0; i < tokens_; ++i) {
+        double max_val = -std::numeric_limits<double>::infinity();
+        for (int32_t j = 0; j < tokens_; ++j) {
+          double acc = 0.0;
+          for (int32_t d = 0; d < depth_; ++d) {
+            acc += static_cast<double>(q[q_head + i * depth_ + d]) *
+                   static_cast<double>(k_t[k_head + d * tokens_ + j]);
+          }
+          if (mask_ptr != nullptr) {
+            acc += static_cast<double>((*mask_ptr)[j]);
+          }
+          row_scores[j] = acc;
+          max_val = std::max(max_val, acc);
+        }
+        double sum = 0.0;
+        for (int32_t j = 0; j < tokens_; ++j) {
+          const double e = std::exp(row_scores[j] - max_val);
+          row_probs[j] = e;
+          sum += e;
+        }
+        for (int32_t j = 0; j < tokens_; ++j) {
+          row_probs[j] /= sum;
+        }
+        for (int32_t d = 0; d < depth_; ++d) {
+          double acc = 0.0;
+          for (int32_t j = 0; j < tokens_; ++j) {
+            acc +=
+                row_probs[j] * static_cast<double>(v[v_head + j * depth_ + d]);
+          }
+          out[q_head + i * depth_ + d] = static_cast<float>(acc);
+        }
+      }
+    }
+    return out;
+  }
+
+ private:
+  int32_t heads_;
+  int32_t tokens_;
+  int32_t depth_;
+  MaskedAttentionOptions options_;
+  std::array<int32_t, 3> probs_3d_shape_;
+  std::vector<float> const_mask_;
+  float zero_ = 0.0f;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
+// Two private static FP8 QUANTIZE -> DEQUANTIZE -> direct FP8 FULLY_CONNECTED
+// chains in one subgraph: one wide (wide_rows > cols) and one narrow
+// (narrow_rows <= cols). When `share_source_input` is true, both private Q/DQ
+// pairs read the same input tensor (so input_fc_consumers == 2 for both).
+class WideAndNarrowFp8QdqGraph {
+ public:
+  WideAndNarrowFp8QdqGraph(int32_t tokens, int32_t wide_rows,
+                           int32_t narrow_rows, int32_t columns,
+                           bool share_source_input = false,
+                           float act_scale = 0.25f)
+      : wide_weights_(static_cast<size_t>(wide_rows) * columns),
+        narrow_weights_(static_cast<size_t>(narrow_rows) * columns) {
+    auto fill_fp8 = [](std::vector<uint8_t>& buf, uint8_t seed) {
+      for (size_t i = 0; i < buf.size(); ++i) {
+        uint8_t b = static_cast<uint8_t>((i * 29 + seed) & 0xFFu);
+        if ((b & 0x7Fu) == 0x7Fu) b &= 0xFEu;
+        buf[i] = b;
+      }
+    };
+    fill_fp8(wide_weights_, 7);
+    fill_fp8(narrow_weights_, 19);
+
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& in_a = graph.EmplaceTensor();
+    in_a.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    in_a.SetName("in_a");
+    graph.Inputs().push_back(&in_a);
+
+    LiteRtTensorT* in_b_ptr = &in_a;
+    if (!share_source_input) {
+      auto& in_b = graph.EmplaceTensor();
+      in_b.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, tokens, columns}));
+      in_b.SetName("in_b");
+      graph.Inputs().push_back(&in_b);
+      in_b_ptr = &in_b;
+    }
+
+    auto add_chain = [&](LiteRtTensorT& src, int32_t rows,
+                         const std::vector<uint8_t>& w_bytes,
+                         const std::string& tag) {
+      auto& q_act = graph.EmplaceTensor();
+      q_act.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN,
+                                         {1, tokens, columns}));
+      q_act.SetName("q_" + tag);
+      q_act.SetQarams(MakePerTensorQuantization(act_scale, /*zero_point=*/0));
+      auto& q_op = graph.EmplaceOp();
+      q_op.SetOpCode(kLiteRtOpCodeTflQuantize);
+      litert::internal::AttachInput(&src, q_op);
+      litert::internal::AttachOutput(&q_act, q_op);
+
+      auto& dq_act = graph.EmplaceTensor();
+      dq_act.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                          {1, tokens, columns}));
+      dq_act.SetName("dq_" + tag);
+      auto& dq_op = graph.EmplaceOp();
+      dq_op.SetOpCode(kLiteRtOpCodeTflDequantize);
+      litert::internal::AttachInput(&q_act, dq_op);
+      litert::internal::AttachOutput(&dq_act, dq_op);
+
+      auto& weights = graph.EmplaceTensor();
+      weights.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN,
+                                           {rows, columns}));
+      weights.SetName("w_" + tag);
+      SetWeightsFromUnownedBuffer(
+          weights.Weights(),
+          litert::BufferRef<uint8_t>(w_bytes.data(), w_bytes.size()));
+      weights.SetQarams(MakePerTensorQuantization(0.001f, /*zero_point=*/0));
+
+      auto& out = graph.EmplaceTensor();
+      out.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, rows}));
+      out.SetName("out_" + tag);
+      graph.Outputs().push_back(&out);
+
+      auto& fc = graph.EmplaceOp();
+      fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+      tflite::FullyConnectedOptionsT fc_options;
+      fc_options.keep_num_dims = true;
+      tflite::BuiltinOptionsUnion options;
+      options.Set(std::move(fc_options));
+      litert::internal::SetTflOptions(fc, std::move(options));
+      litert::internal::AttachInput(&dq_act, fc);
+      litert::internal::AttachInput(&weights, fc);
+      litert::internal::AttachOutput(&out, fc);
+    };
+
+    add_chain(in_a, wide_rows, wide_weights_, "wide");
+    add_chain(*in_b_ptr, narrow_rows, narrow_weights_, "narrow");
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  std::vector<uint8_t> wide_weights_;
+  std::vector<uint8_t> narrow_weights_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+};
+
+// A 2-conv NHWC graph exercising frames-as-batch re-indexing along axis 0
+// vs channel-axis slicing/concatenation with batch > 1.
+class FramesAsBatchConvGraph {
+ public:
+  enum class Mode {
+    kSliceAndConcatAxis0,
+    kSliceOnlyAxis0,
+    kConcatOnlyAxis0,
+    kChannelSliceAndConcat,
+  };
+
+  FramesAsBatchConvGraph(int32_t batch, int32_t size, int32_t channels,
+                         Mode mode)
+      : filter1_(static_cast<size_t>(channels) * 9 * channels),
+        bias1_(channels),
+        filter2_(static_cast<size_t>(channels) * 9 * channels),
+        bias2_(channels) {
+    for (size_t i = 0; i < filter1_.size(); ++i) {
+      filter1_[i] = 0.01f * static_cast<float>(static_cast<int>(i % 23) - 11);
+      filter2_[i] =
+          0.01f * static_cast<float>(static_cast<int>((i * 5 + 3) % 23) - 11);
+    }
+    graph_ = &model_.EmplaceSubgraph();
+    auto& input = Float({batch, size, size, channels}, "input");
+    graph_->Inputs().push_back(&input);
+
+    auto& h1 = Float({batch, size, size, channels}, "conv1_out");
+    AddConv(input, filter1_, bias1_, channels, h1, "1");
+
+    LiteRtTensorT* mid = nullptr;
+    int32_t out_batch = batch;
+    if (mode == Mode::kSliceAndConcatAxis0) {
+      b0_ = {0, 0, 0, 0};
+      s0_ = {batch - 1, size, size, channels};
+      b1_ = {batch - 1, 0, 0, 0};
+      s1_ = {1, size, size, channels};
+      auto& p0 = Float({batch - 1, size, size, channels}, "slice0");
+      auto& p1 = Float({1, size, size, channels}, "slice1");
+      AddSlice(h1, b0_, s0_, p0, "0");
+      AddSlice(h1, b1_, s1_, p1, "1");
+      auto& merged = Float({batch, size, size, channels}, "concat_axis0");
+      AddConcat({&p1, &p0}, /*axis=*/0, merged);
+      mid = &merged;
+    } else if (mode == Mode::kSliceOnlyAxis0) {
+      b0_ = {0, 0, 0, 0};
+      s0_ = {1, size, size, channels};
+      auto& p0 = Float({1, size, size, channels}, "slice_axis0");
+      AddSlice(h1, b0_, s0_, p0, "0");
+      mid = &p0;
+      out_batch = 1;
+    } else if (mode == Mode::kConcatOnlyAxis0) {
+      auto& merged = Float({batch * 2, size, size, channels}, "concat_axis0");
+      AddConcat({&h1, &h1}, /*axis=*/0, merged);
+      mid = &merged;
+      out_batch = batch * 2;
+    } else {
+      const int32_t half = channels / 2;
+      b0_ = {0, 0, 0, 0};
+      s0_ = {batch, size, size, half};
+      b1_ = {0, 0, 0, half};
+      s1_ = {batch, size, size, half};
+      auto& p0 = Float({batch, size, size, half}, "slice_c0");
+      auto& p1 = Float({batch, size, size, half}, "slice_c1");
+      AddSlice(h1, b0_, s0_, p0, "c0");
+      AddSlice(h1, b1_, s1_, p1, "c1");
+      auto& merged = Float({batch, size, size, channels}, "concat_axis3");
+      AddConcat({&p1, &p0}, /*axis=*/3, merged);
+      mid = &merged;
+    }
+
+    auto& output = Float({out_batch, size, size, channels}, "output");
+    AddConv(*mid, filter2_, bias2_, channels, output, "2");
+    graph_->Outputs().push_back(&output);
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  LiteRtTensorT& Float(const std::vector<int32_t>& dims, const char* name) {
+    auto& t = graph_->EmplaceTensor();
+    t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    t.SetName(name);
+    return t;
+  }
+
+  void AddConv(LiteRtTensorT& in, const std::vector<float>& f_vals,
+               const std::vector<float>& b_vals, int32_t channels,
+               LiteRtTensorT& out, const std::string& tag) {
+    auto& f = Float({channels, 3, 3, channels}, ("filter_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        f.Weights(), litert::BufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(f_vals.data()),
+                         f_vals.size() * sizeof(float)));
+    auto& b = Float({channels}, ("bias_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        b.Weights(), litert::BufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(b_vals.data()),
+                         b_vals.size() * sizeof(float)));
+    auto& conv = graph_->EmplaceOp();
+    conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+    tflite::Conv2DOptionsT opts;
+    opts.padding = tflite::Padding_SAME;
+    opts.stride_w = 1;
+    opts.stride_h = 1;
+    opts.dilation_w_factor = 1;
+    opts.dilation_h_factor = 1;
+    tflite::BuiltinOptionsUnion u;
+    u.Set(std::move(opts));
+    litert::internal::SetTflOptions(conv, std::move(u));
+    litert::internal::AttachInput(&in, conv);
+    litert::internal::AttachInput(&f, conv);
+    litert::internal::AttachInput(&b, conv);
+    litert::internal::AttachOutput(&out, conv);
+  }
+
+  void AddSlice(LiteRtTensorT& in, const std::vector<int32_t>& begin,
+                const std::vector<int32_t>& size, LiteRtTensorT& out,
+                const std::string& tag) {
+    auto& bt = graph_->EmplaceTensor();
+    bt.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {4}));
+    bt.SetName(("begin_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        bt.Weights(), litert::BufferRef<uint8_t>(
+                          reinterpret_cast<const uint8_t*>(begin.data()),
+                          begin.size() * sizeof(int32_t)));
+    auto& st = graph_->EmplaceTensor();
+    st.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {4}));
+    st.SetName(("size_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        st.Weights(), litert::BufferRef<uint8_t>(
+                          reinterpret_cast<const uint8_t*>(size.data()),
+                          size.size() * sizeof(int32_t)));
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflSlice);
+    litert::internal::AttachInput(&in, op);
+    litert::internal::AttachInput(&bt, op);
+    litert::internal::AttachInput(&st, op);
+    litert::internal::AttachOutput(&out, op);
+  }
+
+  void AddConcat(const std::vector<LiteRtTensorT*>& ins, int32_t axis,
+                 LiteRtTensorT& out) {
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflConcatenation);
+    tflite::ConcatenationOptionsT opts;
+    opts.axis = axis;
+    tflite::BuiltinOptionsUnion u;
+    u.Set(std::move(opts));
+    litert::internal::SetTflOptions(op, std::move(u));
+    for (LiteRtTensorT* in : ins) {
+      litert::internal::AttachInput(in, op);
+    }
+    litert::internal::AttachOutput(&out, op);
+  }
+
+  std::vector<float> filter1_;
+  std::vector<float> bias1_;
+  std::vector<float> filter2_;
+  std::vector<float> bias2_;
+  std::vector<int32_t> b0_;
+  std::vector<int32_t> s0_;
+  std::vector<int32_t> b1_;
+  std::vector<int32_t> s1_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
 };
 
 // A fingerprint of a serialized plan (FNV-1a, 64 bits), for the lines by

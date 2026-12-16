@@ -1454,9 +1454,69 @@ TEST(Fp8QdqTest, SharedChainNeedsEveryDequantizeUseToBeAProduct) {
   EXPECT_TRUE(accepts(single, "1"));
 }
 
-// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: candidate, off unless
-// "1" or "2", under diffusion + FP32/BF16 activations only.
-TEST(Fp8DynamicInputsTest, PlannedOnlyUnderDiffusionFullRangeWithOneOrTwo) {
+TEST(Fp8QdqTest, NarrowModePlansAndAcceptsOnlyPrivateNarrowProducts) {
+  using Mode = DiffusionFp8QdqMode;
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  const DiffusionActivations bf16 = DiffusionActivations::kBf16;
+  const DiffusionActivations fp16 = DiffusionActivations::kFp16;
+
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, nullptr), Mode::kAll);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, ""), Mode::kAll);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, "1"), Mode::kAll);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, "0"), Mode::kOff);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, "narrow"),
+            Mode::kNarrowOnly);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", bf16, "narrow"),
+            Mode::kNarrowOnly);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp16, "narrow"), Mode::kOff);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("all", fp32, "narrow"), Mode::kOff);
+  EXPECT_EQ(PlanDiffusionFp8Qdq(nullptr, fp32, "narrow"), Mode::kOff);
+  EXPECT_TRUE(UseDiffusionFp8Qdq("diffusion", fp32, "narrow"));
+  EXPECT_FALSE(UseDiffusionFp8Qdq("diffusion", fp16, "narrow"));
+  EXPECT_EQ(PlanDiffusionFp8QdqShared("diffusion", fp32, "narrow", "1"),
+            DiffusionFp8QdqShared::kOff);
+  EXPECT_EQ(PlanDiffusionFp8QdqShared("diffusion", fp32, "narrow", "2"),
+            DiffusionFp8QdqShared::kOff);
+
+  Fp8QdqActivationFacts facts;
+  facts.input_runtime_float32 = true;
+  facts.input_unquantized = true;
+  facts.quant_is_fp8 = true;
+  facts.quant_is_constant = false;
+  facts.quant_per_tensor = true;
+  facts.scale = 0.25f;
+  facts.zero_point = 0;
+  facts.dequant_output_float32 = true;
+  facts.dequant_output_unquantized = true;
+  facts.quant_uses = 1;
+  facts.dequant_uses = 1;
+  facts.dequant_fc_uses = 1;
+  facts.fc_is_narrow = true;
+
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", fp32, "narrow", facts));
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", bf16, "narrow", facts));
+
+  // Wide product is rejected under narrow, accepted under default/all.
+  Fp8QdqActivationFacts wide = facts;
+  wide.fc_is_narrow = false;
+  EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", fp32, "narrow", wide));
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", fp32, nullptr, wide));
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", fp32, "1", wide));
+
+  // Shared chain is rejected under narrow even with FP8_QDQ_SHARED=1 or 2.
+  Fp8QdqActivationFacts shared = facts;
+  shared.dequant_uses = 3;
+  shared.dequant_fc_uses = 3;
+  EXPECT_FALSE(
+      AcceptsFp8QdqActivation("diffusion", fp32, "narrow", shared, "1"));
+  EXPECT_FALSE(
+      AcceptsFp8QdqActivation("diffusion", fp32, "narrow", shared, "2"));
+}
+
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: default "1" under
+// diffusion + FP32/BF16 activations; "0" rolls back; "2" unchanged; FP16
+// activations and other policies decline.
+TEST(Fp8DynamicInputsTest, DefaultOneUnderDiffusionFullRangeWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp8DynamicInputsEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS");
   using Mode = DiffusionFp8DynamicInputs;
@@ -1470,23 +1530,26 @@ TEST(Fp8DynamicInputsTest, PlannedOnlyUnderDiffusionFullRangeWithOneOrTwo) {
   const DiffusionActivations bf16 = DiffusionActivations::kBf16;
   const DiffusionActivations fp16 = DiffusionActivations::kFp16;
   const Case cases[] = {
-      {"diffusion", fp32, nullptr, Mode::kOff},
-      {"diffusion", fp32, "", Mode::kOff},
-      {"diffusion", fp32, "0", Mode::kOff},
+      {"diffusion", fp32, nullptr, Mode::kOneQuantize},
+      {"diffusion", fp32, "", Mode::kOneQuantize},
       {"diffusion", fp32, "1", Mode::kOneQuantize},
       {"diffusion", fp32, "2", Mode::kQuantizePerProduct},
+      {"diffusion", fp32, "0", Mode::kOff},
+      {"diffusion", fp32, "true", Mode::kOneQuantize},
+      {"diffusion", bf16, nullptr, Mode::kOneQuantize},
       {"diffusion", bf16, "1", Mode::kOneQuantize},
       {"diffusion", bf16, "2", Mode::kQuantizePerProduct},
-      {"diffusion", fp32, "3", Mode::kOff},
-      {"diffusion", fp32, "true", Mode::kOff},
-      {"diffusion", fp32, " 1", Mode::kOff},
+      {"diffusion", bf16, "0", Mode::kOff},
+      {"diffusion", fp16, nullptr, Mode::kOff},
       {"diffusion", fp16, "1", Mode::kOff},
       {"diffusion", fp16, "2", Mode::kOff},
+      {nullptr, fp32, nullptr, Mode::kOff},
       {nullptr, fp32, "1", Mode::kOff},
-      {"", fp32, "1", Mode::kOff},
+      {"", fp32, nullptr, Mode::kOff},
+      {"all", fp32, nullptr, Mode::kOff},
       {"all", fp32, "1", Mode::kOff},
       {"safe", fp32, "2", Mode::kOff},
-      {"gemma4", fp32, "1", Mode::kOff},
+      {"gemma4", fp32, nullptr, Mode::kOff},
   };
   for (const Case& c : cases) {
     EXPECT_EQ(PlanDiffusionFp8DynamicInputs(c.policy, c.activations, c.env),
@@ -1502,18 +1565,22 @@ TEST(Fp8DynamicInputsTest, AcceptsOnlyRuntimeUnquantizedFloatWithoutStaticQdq) {
   valid.input_unquantized = true;
   valid.has_static_qdq_chain = false;
   const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, "1", valid));
-  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, "2", valid));
-  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kBf16,
-                                      "1", valid));
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "3", "true"}) {
-    EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, off, valid));
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "2", "true"}) {
+    EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, on, valid));
   }
+  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kBf16,
+                                      nullptr, valid));
+  EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, "0", valid));
+  EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kBf16,
+                                       "0", valid));
+  EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kFp16,
+                                       nullptr, valid));
   EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kFp16,
                                        "1", valid));
   for (const char* pol :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(AcceptsFp8DynamicInputs(pol, fp32, nullptr, valid));
     EXPECT_FALSE(AcceptsFp8DynamicInputs(pol, fp32, "1", valid));
   }
   {
@@ -1576,6 +1643,128 @@ TEST(Fp8DynamicInputsTest, RowScaleAndReferenceHandleZeroOutlierAndWideRange) {
   EXPECT_NEAR(out[12], 1.0e6f, 1.0f);
 }
 
+// Shared INT8 product helpers used by NARROW_PRODUCTS=int8: weight shape
+// eligibility (>= 2^16 elements) and static FP8 Q/DQ pair bypass predicate.
+TEST(Int8ProductsTest, WeightShapeEligibilityAndPairBypassPredicates) {
+  // Below 2^16 weight elements is declined; exactly 2^16 is accepted.
+  EXPECT_TRUE(IsInt8ProductWeightShapeEligible(256, 256));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(255, 256));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(65535, 1));
+  EXPECT_TRUE(IsInt8ProductWeightShapeEligible(65536, 1));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(0, 256));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(256, -256));
+
+  // Static Q/DQ pair bypass predicate: bypassed only when every consumer of
+  // DEQUANTIZE is taken and neither intermediate tensor is exposed.
+  Int8BypassPairFacts pair;
+  pair.pair_valid = true;
+  pair.quant_uses = 1;
+  pair.dequant_uses = 3;
+  pair.dequant_taken_fcs = 3;
+  EXPECT_TRUE(BypassStaticFp8QdqPairForInt8(pair));
+  {
+    Int8BypassPairFacts f = pair;
+    f.dequant_taken_fcs = 2;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.quant_uses = 2;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.pair_valid = false;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.quant_is_subgraph_output = true;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.dequant_is_subgraph_output = true;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.dequant_uses = 0;
+    f.dequant_taken_fcs = 0;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+}
+
+TEST(Int8ProductsTest, RowRequantizationAndReference) {
+  // All-zero row returns scale 1.0f and all-zero quantized weights.
+  {
+    const std::vector<float> zeros = {0.0f, -0.0f, 0.0f, 0.0f};
+    std::vector<int8_t> q(zeros.size(), 99);
+    EXPECT_FLOAT_EQ(
+        RequantizeRowToSymmetricInt8(zeros.data(), zeros.size(), q.data()),
+        1.0f);
+    for (int8_t v : q) {
+      EXPECT_EQ(v, 0);
+    }
+  }
+  // Exact +/-127 steps and round-to-nearest-even ties (0.5->0, 1.5->2,
+  // -2.5->-2, -3.5->-4).
+  {
+    const std::vector<float> row = {127.0f, -127.0f, 0.5f,  1.5f,
+                                    2.5f,   -0.5f,   -1.5f, -2.5f};
+    std::vector<int8_t> q(row.size());
+    EXPECT_FLOAT_EQ(
+        RequantizeRowToSymmetricInt8(row.data(), row.size(), q.data()), 1.0f);
+    EXPECT_EQ(q[0], 127);
+    EXPECT_EQ(q[1], -127);
+    EXPECT_EQ(q[2], 0);
+    EXPECT_EQ(q[3], 2);
+    EXPECT_EQ(q[4], 2);
+    EXPECT_EQ(q[5], 0);
+    EXPECT_EQ(q[6], -2);
+    EXPECT_EQ(q[7], -2);
+  }
+  // Single large outlier maps to +/-127 with scale = outlier / 127.
+  {
+    const std::vector<float> row = {-254.0f, 0.0f, 2.0f, 1.0f};
+    std::vector<int8_t> q(row.size());
+    EXPECT_FLOAT_EQ(
+        RequantizeRowToSymmetricInt8(row.data(), row.size(), q.data()), 2.0f);
+    EXPECT_EQ(q[0], -127);
+    EXPECT_EQ(q[1], 0);
+    EXPECT_EQ(q[2], 1);
+    EXPECT_EQ(q[3], 0);  // 1.0 / 2.0 = 0.5 -> ties to even 0
+  }
+  // Dynamic row scale clamps zero/tiny rows to 1e-12 and computes reference
+  // product exactly for integer inputs/weights.
+  EXPECT_FLOAT_EQ(ComputeInt8DynamicRowScale(nullptr, 0), kInt8DynamicMinScale);
+  const std::vector<float> zero_row = {0.0f, 0.0f, 0.0f};
+  EXPECT_FLOAT_EQ(ComputeInt8DynamicRowScale(zero_row.data(), zero_row.size()),
+                  kInt8DynamicMinScale);
+  const std::vector<float> x = {
+      0.0f,   0.0f,   0.0f,   // row 0: zero
+      127.0f, -64.0f, 32.0f,  // row 1: scale 1.0
+  };
+  const std::vector<int8_t> w_q = {
+      1,  2, 3,   // out 0
+      -2, 1, -1,  // out 1
+  };
+  const std::vector<float> w_s = {0.5f, 2.0f};
+  const std::vector<float> bias = {0.25f, -1.0f};
+  const std::vector<float> out = Int8DynamicProductReference(
+      x.data(), /*tokens=*/2, /*rows=*/2, /*columns=*/3, w_q.data(), w_s.data(),
+      bias.data());
+  ASSERT_EQ(out.size(), 4u);
+  EXPECT_FLOAT_EQ(out[0], 0.25f);
+  EXPECT_FLOAT_EQ(out[1], -1.0f);
+  // row 1, out 0: (127*1 + (-64)*2 + 32*3) * 0.5 + 0.25 = 95 * 0.5 + 0.25
+  // = 47.75
+  EXPECT_FLOAT_EQ(out[2], 47.75f);
+  // row 1, out 1: (127*(-2) + (-64)*1 + 32*(-1)) * 2.0 - 1.0 = -350 * 2 - 1 =
+  // -701
+  EXPECT_FLOAT_EQ(out[3], -701.0f);
+}
+
 TEST(Fp16ConvTest, DefaultOnUnderDiffusionFp32OrBf16ActivationsWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp16ConvEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV");
@@ -1612,8 +1801,8 @@ TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
 // The number diffusion.md and the plugin's version string state: a change of
 // the default plan of a graph under the policy moves all three.
 TEST(DiffusionPolicyTest, LoweringVersionIsTheDocumentedOne) {
-  EXPECT_EQ(kDiffusionLoweringVersion, 10);
-  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=10");
+  EXPECT_EQ(kDiffusionLoweringVersion, 15);
+  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=15");
 }
 
 // An EMBEDDING_LOOKUP of the form PlanDiffusionEmbeddingLookup takes: INT32
@@ -1951,24 +2140,26 @@ TEST(EmbeddingLookupTest, ConvertInt8ToFp16IntegerBitsIsExact) {
   EXPECT_EQ(dst[src.size()], 0xBEEF);
 }
 
-// FP16 islands: on only for "1", under the diffusion policy with FP32
-// activations and FP16 convolutions.
-TEST(Fp16IslandsTest, OnOnlyForOneUnderDiffusionFp32ActivationsAndFp16Conv) {
+// FP16 islands: default ON under diffusion + FP32 activations with FP16
+// convolutions on; =0 rolls back; 16-bit activations, FP16_CONV=0, and other
+// policies stay off.
+TEST(Fp16IslandsTest, DefaultOnUnderDiffusionFp32ActivationsAndFp16Conv) {
   const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, "1"));
-  // The FP16 convolution switch: unset, empty and "1" leave it on.
-  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "", "1"));
-  EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "1", "1"));
-  EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, "0", "1"));
-  // Every other value of the switch itself.
-  for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2",
-                            "11", "true", "on", " 1", "1 "}) {
-    SCOPED_TRACE(value == nullptr ? "<unset>" : value);
-    EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, value));
+  for (const char* on : {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    SCOPED_TRACE(on == nullptr ? "<unset>" : on);
+    EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, on));
+    EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "", on));
+    EXPECT_TRUE(UseDiffusionFp16Islands("diffusion", fp32, "1", on));
+    EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, "0", on));
   }
+  // =0 rolls back.
+  EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, nullptr, "0"));
+  EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", fp32, "1", "0"));
   // 16-bit activations: every value already is 16-bit.
   for (const DiffusionActivations activations :
        {DiffusionActivations::kFp16, DiffusionActivations::kBf16}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16Islands("diffusion", activations, nullptr, nullptr));
     EXPECT_FALSE(
         UseDiffusionFp16Islands("diffusion", activations, nullptr, "1"));
     EXPECT_FALSE(UseDiffusionFp16Islands("diffusion", activations, "1", "1"));
@@ -1981,6 +2172,8 @@ TEST(Fp16IslandsTest, OnOnlyForOneUnderDiffusionFp32ActivationsAndFp16Conv) {
     for (const DiffusionActivations activations :
          {DiffusionActivations::kFloat32, DiffusionActivations::kFp16,
           DiffusionActivations::kBf16}) {
+      EXPECT_FALSE(
+          UseDiffusionFp16Islands(policy, activations, nullptr, nullptr));
       EXPECT_FALSE(UseDiffusionFp16Islands(policy, activations, nullptr, "1"));
       EXPECT_FALSE(UseDiffusionFp16Islands(policy, activations, "1", "1"));
     }
@@ -2443,20 +2636,93 @@ TEST(NormCoreTest, DeclinedOutsideTheForm) {
   EXPECT_FALSE(AcceptsDiffusionNormCore(Facts()));
 }
 
-// NCHW twins: on only for "1", under the diffusion policy with FP32
-// activations.
+// NCHW twins: default ON in schema v14 for FP16-CONV_2D subgraphs without
+// axis-0 rank-4 float frame re-indexing; "1" forces on for any CONV_2D
+// subgraph, "0" forces off, unknown warns and uses auto.
 TEST(NchwTwinsTest, OnOnlyForOneUnderDiffusionWithFp32Activations) {
+  using Setting = DiffusionNchwTwinsSetting;
   const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1"));
-  for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2",
-                            "11", "true", " 1", "1 "}) {
-    SCOPED_TRACE(value == nullptr ? "<unset>" : value);
-    EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, value));
+
+  // ParseDiffusionNchwTwins table.
+  for (const char* def : {static_cast<const char*>(nullptr), ""}) {
+    const auto c = ParseDiffusionNchwTwins(def);
+    EXPECT_EQ(c.setting, Setting::kAuto);
+    EXPECT_TRUE(c.recognized);
   }
-  EXPECT_FALSE(
-      UseDiffusionNchwTwins("diffusion", DiffusionActivations::kFp16, "1"));
-  EXPECT_FALSE(
-      UseDiffusionNchwTwins("diffusion", DiffusionActivations::kBf16, "1"));
+  {
+    const auto c = ParseDiffusionNchwTwins("1");
+    EXPECT_EQ(c.setting, Setting::kOn);
+    EXPECT_TRUE(c.recognized);
+  }
+  {
+    const auto c = ParseDiffusionNchwTwins("0");
+    EXPECT_EQ(c.setting, Setting::kOff);
+    EXPECT_TRUE(c.recognized);
+  }
+  for (const char* bad : {"2", "11", "true", " 1", "1 "}) {
+    const auto c = ParseDiffusionNchwTwins(bad);
+    EXPECT_EQ(c.setting, Setting::kAuto) << bad;
+    EXPECT_FALSE(c.recognized) << bad;
+  }
+
+  // Frame-reindexing SLICE and CONCATENATION predicates.
+  EXPECT_TRUE(IsFrameReindexingSlice(true, {5, 32, 32, 16}, {4, 32, 32, 16}));
+  EXPECT_TRUE(
+      IsFrameReindexingSlice(true, {5, 32, 32, 16}, {1, 32, 32, 16}, 4));
+  EXPECT_FALSE(IsFrameReindexingSlice(true, {1, 32, 32, 16}, {1, 32, 32, 8}));
+  EXPECT_FALSE(IsFrameReindexingSlice(true, {4, 32, 32, 16}, {4, 32, 32, 8}));
+  EXPECT_FALSE(IsFrameReindexingSlice(false, {5, 32, 32, 16}, {4, 32, 32, 16}));
+  EXPECT_FALSE(IsFrameReindexingSlice(true, {5, 32, 16}, {4, 32, 16}));
+
+  EXPECT_TRUE(IsFrameReindexingConcat(true, 0, {5, 32, 32, 16}));
+  EXPECT_TRUE(IsFrameReindexingConcat(true, -4, {2, 32, 32, 16}));
+  EXPECT_TRUE(IsFrameReindexingConcat(true, 0, {1, 32, 32, 16}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 0, {1, 32, 32, 16}, false));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 3, {5, 32, 32, 32}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, -1, {5, 32, 32, 32}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 1, {5, 32, 32, 16}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(false, 0, {5, 32, 32, 16}));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 0, {5, 32, 16}));
+
+  // UseDiffusionNchwTwins truth table over subgraph facts.
+  const DiffusionNchwTwinsFacts image_dec{/*has_conv2d=*/true,
+                                          /*has_fp16_conv2d=*/true,
+                                          /*has_frame_reindexing=*/false};
+  const DiffusionNchwTwinsFacts video_dec{/*has_conv2d=*/true,
+                                          /*has_fp16_conv2d=*/true,
+                                          /*has_frame_reindexing=*/true};
+  const DiffusionNchwTwinsFacts fp32_conv{/*has_conv2d=*/true,
+                                          /*has_fp16_conv2d=*/false,
+                                          /*has_frame_reindexing=*/false};
+  const DiffusionNchwTwinsFacts no_conv{/*has_conv2d=*/false,
+                                        /*has_fp16_conv2d=*/false,
+                                        /*has_frame_reindexing=*/false};
+
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, image_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "", image_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1", image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "0", image_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "unknown", image_dec));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, video_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "0", video_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1", video_dec));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, fp32_conv));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "0", fp32_conv));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1", fp32_conv));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, no_conv));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "1", no_conv));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kFp16,
+                                     nullptr, image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kFp16,
+                                     "1", image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kBf16,
+                                     nullptr, image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kBf16,
+                                     "1", image_dec));
   for (const char* policy :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4",
         "qwen3_5", "compute", "Diffusion", "diffusion "}) {
@@ -2464,7 +2730,9 @@ TEST(NchwTwinsTest, OnOnlyForOneUnderDiffusionWithFp32Activations) {
     for (const DiffusionActivations activations :
          {DiffusionActivations::kFloat32, DiffusionActivations::kFp16,
           DiffusionActivations::kBf16}) {
-      EXPECT_FALSE(UseDiffusionNchwTwins(policy, activations, "1"));
+      EXPECT_FALSE(
+          UseDiffusionNchwTwins(policy, activations, nullptr, image_dec));
+      EXPECT_FALSE(UseDiffusionNchwTwins(policy, activations, "1", image_dec));
     }
   }
 }
@@ -2582,6 +2850,545 @@ TEST(NchwTwinsTest, ElementwiseOnTwinsOfOneShapeOrWithAOneElementConstant) {
                                       TwinnedOperand({1, 64, 128})));
   EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand({1, 64, 128}),
                                       OneElementConstant()));
+}
+
+TEST(Fp16RuntimeFcTest, PredicateRequiresDiffusionFp32AttnSwitchAndFacts) {
+  const Fp16RuntimeFcFacts valid{/*input_runtime_float32=*/true,
+                                 /*weights_runtime_float32_rank2=*/true,
+                                 /*output_float32=*/true,
+                                 /*no_bias=*/true,
+                                 /*no_fused_activation=*/true};
+
+  // Switch is default ON; "0" rolls back.
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "2", "true"}) {
+    EXPECT_TRUE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, on, valid))
+        << (on == nullptr ? "<unset>" : on);
+  }
+  EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "0", valid));
+
+  // Enabled when FP16_ATTENTION is unset, empty, or non-zero.
+  for (const char* attn :
+       {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    EXPECT_TRUE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, attn, nullptr, valid))
+        << (attn == nullptr ? "<unset>" : attn);
+  }
+  // Disabled when FP16_ATTENTION=0.
+  EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", false, "0", nullptr, valid));
+  EXPECT_FALSE(UseDiffusionFp16RuntimeFc("diffusion", false, "0", "1", valid));
+
+  // Disabled under 16-bit activations or any other policy.
+  EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", true, nullptr, nullptr, valid));
+  EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", true, nullptr, "1", valid));
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc(policy, false, nullptr, nullptr, valid))
+        << (policy == nullptr ? "<unset>" : policy);
+  }
+
+  // Each fact is required.
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.input_runtime_float32 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.weights_runtime_float32_rank2 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.output_float32 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.no_bias = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.no_fused_activation = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, nullptr, f));
+  }
+}
+
+TEST(DiffusionGroupNormTest, PlanModeFollowsSwitchAndIslandsGate) {
+  using Mode = DiffusionGroupNormMode;
+  const auto fp32 = DiffusionActivations::kFloat32;
+
+  // Recognized values: unset, empty, and "native" -> kNative; "core" -> kCore;
+  // "native32" -> kNative32.
+  for (const char* def : {static_cast<const char*>(nullptr), "", "native"}) {
+    const auto choice = ParseDiffusionGroupNorm(def);
+    EXPECT_EQ(choice.mode, Mode::kNative) << (def == nullptr ? "<unset>" : def);
+    EXPECT_TRUE(choice.recognized) << (def == nullptr ? "<unset>" : def);
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, def),
+              Mode::kNative)
+        << (def == nullptr ? "<unset>" : def);
+  }
+  {
+    const auto choice = ParseDiffusionGroupNorm("core");
+    EXPECT_EQ(choice.mode, Mode::kCore);
+    EXPECT_TRUE(choice.recognized);
+    EXPECT_EQ(
+        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "core"),
+        Mode::kCore);
+  }
+  {
+    const auto choice = ParseDiffusionGroupNorm("native32");
+    EXPECT_EQ(choice.mode, Mode::kNative32);
+    EXPECT_TRUE(choice.recognized);
+    EXPECT_EQ(
+        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "native32"),
+        Mode::kNative32);
+  }
+
+  // Unrecognized values (including removed stats/stats1) report
+  // recognized=false and fall back to the default (kNative).
+  for (const char* unknown : {"stats", "stats1", "0", "1", "unknown"}) {
+    const auto choice = ParseDiffusionGroupNorm(unknown);
+    EXPECT_EQ(choice.mode, Mode::kNative) << unknown;
+    EXPECT_FALSE(choice.recognized) << unknown;
+    EXPECT_EQ(
+        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, unknown),
+        Mode::kNative)
+        << unknown;
+  }
+
+  // Disabled (returns kCore) when FP16_ISLANDS=0, FP16_CONV=0, 16-bit
+  // activations, or other policies.
+  for (const char* mode :
+       {static_cast<const char*>(nullptr), "native", "native32"}) {
+    const char* label = mode == nullptr ? "<unset>" : mode;
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, nullptr, "0", mode),
+              Mode::kCore)
+        << label;
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, "0", nullptr, mode),
+              Mode::kCore)
+        << label;
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", DiffusionActivations::kFp16,
+                                     nullptr, nullptr, mode),
+              Mode::kCore)
+        << label;
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", DiffusionActivations::kBf16,
+                                     nullptr, nullptr, mode),
+              Mode::kCore)
+        << label;
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+      EXPECT_EQ(PlanDiffusionGroupNorm(policy, fp32, nullptr, nullptr, mode),
+                Mode::kCore)
+          << label;
+    }
+  }
+}
+
+DiffusionSpatialGroupNormFacts ValidSpatialGroupNormFacts() {
+  DiffusionSpatialGroupNormFacts facts;
+  facts.ops_in_order = true;
+  facts.static_float32 = true;
+  facts.input_runtime = true;
+  facts.x_dims = {1, 512, 32, 32};
+  facts.a_dims = {1, 32, 16, 1024};
+  facts.out_dims = {1, 512, 32, 32};
+  facts.core_axes_mask = (uint32_t{1} << 2) | (uint32_t{1} << 3);
+  facts.lead_output_uses = 2;
+  facts.core_input_uses = 2;
+  facts.apply_output_uses = 1;
+  return facts;
+}
+
+TEST(DiffusionGroupNormTest, SpatialPredicateAcceptsValidShapesAndGroups) {
+  // Standard 32-group GroupNorm.
+  EXPECT_THAT(AcceptsDiffusionSpatialGroupNorm(ValidSpatialGroupNormFacts()),
+              Optional(DiffusionSpatialGroupNormPlan{32, 16}));
+
+  // Single group (G = 1), instance norm (G = C), batch N > 1, non-square HxW,
+  // and SQUARED_DIFFERENCE core (3 input uses).
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {2, 64, 16, 24};
+    f.a_dims = {2, 1, 64, 384};
+    f.out_dims = f.x_dims;
+    f.lead_output_uses = 3;
+    f.core_input_uses = 3;
+    EXPECT_THAT(AcceptsDiffusionSpatialGroupNorm(f),
+                Optional(DiffusionSpatialGroupNormPlan{1, 64}));
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 128, 8, 8};
+    f.a_dims = {1, 128, 1, 64};
+    f.out_dims = f.x_dims;
+    EXPECT_THAT(AcceptsDiffusionSpatialGroupNorm(f),
+                Optional(DiffusionSpatialGroupNormPlan{128, 1}));
+  }
+}
+
+TEST(DiffusionGroupNormTest, SpatialPredicateRejectsMismatchesAndExtraUses) {
+  // Wrong axes.
+  for (const uint32_t bad_axes :
+       {uint32_t{0}, uint32_t{1} << 2, uint32_t{1} << 3,
+        (uint32_t{1} << 1) | (uint32_t{1} << 2) | (uint32_t{1} << 3)}) {
+    auto f = ValidSpatialGroupNormFacts();
+    f.core_axes_mask = bad_axes;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt) << bad_axes;
+  }
+
+  // Shape mismatches: N, G*(C/G) != C, H*W != a[3], trailing RESHAPE != x,
+  // non-4D tensors, non-positive dims, and H*W overflow.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.a_dims = {2, 32, 16, 1024};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.a_dims = {1, 16, 16, 1024};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.a_dims = {1, 32, 16, 512};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.out_dims = {1, 32, 32, 512};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.out_dims = {1, 512, 1024};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 512, 1024};
+    f.out_dims = f.x_dims;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 512, 0, 32};
+    f.a_dims = {1, 32, 16, 0};
+    f.out_dims = f.x_dims;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 4, int64_t{1} << 40, int64_t{1} << 40};
+    f.a_dims = {1, 2, 2, 1};
+    f.out_dims = f.x_dims;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+
+  // Second consumer of the core's output, or core output is a subgraph output.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.apply_output_uses = 2;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.apply_output_is_subgraph_output = true;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+
+  // Extra consumer of the leading RESHAPE's output, or it is a subgraph output.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.lead_output_uses = 3;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.lead_output_is_subgraph_output = true;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+
+  // Ordering, dtype, runtime flags.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.ops_in_order = false;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.static_float32 = false;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.input_runtime = false;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+}
+
+TEST(DiffusionHalfScoresTest, SwitchGateRequiresDiffusionFp32AttnAndOne) {
+  // Default ON under diffusion + FP32 activations + FP16_ATTENTION; "0" rolls
+  // back.
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "2", "true"}) {
+    EXPECT_TRUE(UseDiffusionHalfScores("diffusion", false, nullptr, on))
+        << (on == nullptr ? "<unset>" : on);
+  }
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, nullptr, "0"));
+  for (const char* attn : {static_cast<const char*>(nullptr), "", "1"}) {
+    EXPECT_TRUE(UseDiffusionHalfScores("diffusion", false, attn, nullptr));
+  }
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, "0", nullptr));
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", false, "0", "1"));
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", true, nullptr, nullptr));
+  EXPECT_FALSE(UseDiffusionHalfScores("diffusion", true, nullptr, "1"));
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionHalfScores(policy, false, nullptr, nullptr));
+    EXPECT_FALSE(UseDiffusionHalfScores(policy, false, nullptr, "1"));
+  }
+}
+
+TEST(DiffusionHalfScoresTest, ChainPredicateAndMaskConversion) {
+  auto valid = []() {
+    DiffusionHalfScoresFacts f;
+    f.ops_in_order = true;
+    f.p1_fp16_attention = true;
+    f.p2_fp16_attention = true;
+    f.static_float32_chain = true;
+    f.softmax_beta_one = true;
+    f.single_consumer_chain = true;
+    return f;
+  };
+
+  // Absent, constant, and runtime masks all accepted when valid.
+  for (const HalfScoresMaskKind kind :
+       {HalfScoresMaskKind::kNone, HalfScoresMaskKind::kConstant,
+        HalfScoresMaskKind::kRuntime}) {
+    auto f = valid();
+    f.mask_kind = kind;
+    f.mask_valid = true;
+    EXPECT_TRUE(AcceptsDiffusionHalfScores(f));
+  }
+  // Optional scale mul accepted when scale fits FP16, rejected otherwise.
+  {
+    auto f = valid();
+    f.has_scale_mul = true;
+    f.scale_fits_fp16 = true;
+    EXPECT_TRUE(AcceptsDiffusionHalfScores(f));
+    f.scale_fits_fp16 = false;
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f));
+  }
+  // Invalid mask rejects when mask is present, ignored when kNone.
+  {
+    auto f = valid();
+    f.mask_kind = HalfScoresMaskKind::kConstant;
+    f.mask_valid = false;
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f));
+    f.mask_kind = HalfScoresMaskKind::kRuntime;
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f));
+    f.mask_kind = HalfScoresMaskKind::kNone;
+    EXPECT_TRUE(AcceptsDiffusionHalfScores(f));
+  }
+  // Every required boolean rejects when false (second consumer / subgraph
+  // output on path -> single_consumer_chain=false, etc.).
+  for (int i = 0; i < 6; ++i) {
+    auto f = valid();
+    switch (i) {
+      case 0:
+        f.ops_in_order = false;
+        break;
+      case 1:
+        f.p1_fp16_attention = false;
+        break;
+      case 2:
+        f.p2_fp16_attention = false;
+        break;
+      case 3:
+        f.static_float32_chain = false;
+        break;
+      case 4:
+        f.softmax_beta_one = false;
+        break;
+      case 5:
+        f.single_consumer_chain = false;
+        break;
+    }
+    EXPECT_FALSE(AcceptsDiffusionHalfScores(f)) << "case=" << i;
+  }
+
+  // Host constant mask conversion clamps below -65504 and rejects NaN / >
+  // 65504.
+  const float src[] = {0.0f, -10.0f, -65504.0f, -1e9f, -1e30f};
+  uint16_t dst[5] = {};
+  ASSERT_TRUE(ConvertMaskFloat32ToHalfBits(src, 5, dst));
+  EXPECT_EQ(HalfBitsToFloat(dst[0]), 0.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[1]), -10.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[2]), -65504.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[3]), -65504.0f);
+  EXPECT_EQ(HalfBitsToFloat(dst[4]), -65504.0f);
+
+  const float bad_pos[] = {0.0f, 70000.0f};
+  EXPECT_FALSE(ConvertMaskFloat32ToHalfBits(bad_pos, 2, dst));
+  const float bad_nan[] = {std::numeric_limits<float>::quiet_NaN()};
+  EXPECT_FALSE(ConvertMaskFloat32ToHalfBits(bad_nan, 1, dst));
+  const float bad_inf[] = {-std::numeric_limits<float>::infinity()};
+  EXPECT_FALSE(ConvertMaskFloat32ToHalfBits(bad_inf, 1, dst));
+}
+
+TEST(DiffusionNarrowProductsTest, PlanNarrowPredicateAndFp8RowRequantize) {
+  const auto fp32 = DiffusionActivations::kFloat32;
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "1", "fp16", "INT8"}) {
+    EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion", fp32, off),
+              DiffusionNarrowProducts::kOff);
+  }
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion", fp32, "int8"),
+            DiffusionNarrowProducts::kInt8);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion", fp32, "fp8"),
+            DiffusionNarrowProducts::kFp8);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion",
+                                        DiffusionActivations::kFp16, "int8"),
+            DiffusionNarrowProducts::kOff);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("diffusion",
+                                        DiffusionActivations::kBf16, "fp8"),
+            DiffusionNarrowProducts::kOff);
+  EXPECT_EQ(PlanDiffusionNarrowProducts("all", fp32, "int8"),
+            DiffusionNarrowProducts::kOff);
+
+  // Narrow predicate: rows <= cols and input_fc_consumers == 1.
+  EXPECT_TRUE(IsNarrowDiffusionProduct(3072, 3072, 1));
+  EXPECT_TRUE(IsNarrowDiffusionProduct(3072, 9216, 1));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(9216, 3072, 1));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(3072, 3072, 2));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(3072, 9216, 0));
+  EXPECT_FALSE(IsNarrowDiffusionProduct(0, 3072, 1));
+
+  NarrowProductFacts facts;
+  facts.input_runtime_float32 = true;
+  facts.input_unquantized = true;
+  facts.output_float32 = true;
+  facts.output_unquantized = true;
+  facts.weight_kind = Int8ProductWeightKind::kFloat16Dequant;
+  facts.weight_rows = 256;
+  facts.weight_cols = 512;
+  facts.input_fc_consumers = 1;
+  EXPECT_TRUE(AcceptsNarrowProduct("diffusion", fp32, "int8", facts));
+  EXPECT_TRUE(AcceptsNarrowProduct("diffusion", fp32, "fp8", facts));
+  EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, nullptr, facts));
+
+  // Wide or shared-input or tiny (< 2^16) FCs reject.
+  {
+    auto f = facts;
+    f.weight_rows = 512;
+    f.weight_cols = 256;
+    EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, "int8", f));
+  }
+  {
+    auto f = facts;
+    f.input_fc_consumers = 2;
+    EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, "fp8", f));
+  }
+  {
+    auto f = facts;
+    f.weight_rows = 128;
+    f.weight_cols = 256;
+    EXPECT_FALSE(AcceptsNarrowProduct("diffusion", fp32, "int8", f));
+  }
+
+  // Host per-row FP8 weight conversion.
+  const float row[] = {0.0f, -2.0f, 4.0f, 1.0f};
+  uint8_t q[4] = {};
+  const float scale = RequantizeRowToFp8E4M3Fn(row, 4, q);
+  EXPECT_NEAR(scale, 4.0f / 448.0f, 1e-7f);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NEAR(Fp8E4M3FnBitsToFloat(q[i]) * scale, row[i], 0.08f * 4.0f);
+  }
+  const float zero_row[] = {0.0f, -0.0f, 0.0f};
+  uint8_t zq[3] = {1, 2, 3};
+  EXPECT_EQ(RequantizeRowToFp8E4M3Fn(zero_row, 3, zq), 1.0f);
+  EXPECT_EQ(zq[0], 0);
+  EXPECT_EQ(zq[1], 0);
+  EXPECT_EQ(zq[2], 0);
+}
+
+TEST(FoldInt4WeightsTest, PredicateRequiresDiffusionAndExactOne) {
+  EXPECT_STREQ(kDiffusionFoldInt4WeightsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS");
+  EXPECT_TRUE(UseDiffusionFoldInt4Weights("diffusion", "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "2", "true", " 1"}) {
+    EXPECT_FALSE(UseDiffusionFoldInt4Weights("diffusion", off))
+        << (off == nullptr ? "<unset>" : off);
+  }
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFoldInt4Weights(policy, "1"))
+        << (policy == nullptr ? "<unset>" : policy);
+  }
+}
+
+TEST(FoldInt4WeightsTest, HostFoldMatchesScalarReferenceAndHandlesEdges) {
+  // 2 rows x 6 columns, block size 3 (exercises odd-column block edges,
+  // odd/even nibble boundaries, zero scale, and extreme codes -8 and +7).
+  const int8_t q_vals[12] = {
+      -8, 7, -1,
+      0,  7, -8,  // row 0: blk 0=[-8,7,-1], blk 1=[0,7,-8]
+      7,  0, -8,
+      -5, 3, 7,  // row 1: blk 0=[7,0,-8] (zero scale), blk 1=[-5,3,7]
+  };
+  std::vector<uint8_t> packed(6, 0);
+  for (size_t i = 0; i < 12; ++i) {
+    const uint8_t nib = static_cast<uint8_t>(q_vals[i]) & 0x0Fu;
+    if (i % 2 == 0) {
+      packed[i / 2] = nib;
+    } else {
+      packed[i / 2] |= static_cast<uint8_t>(nib << 4);
+    }
+  }
+  const float scales[4] = {0.25f, 1.5f, 0.0f, 0.125f};
+  std::vector<uint16_t> out(12, 0xFFFFu);
+  ASSERT_TRUE(FoldBlockwiseInt4ToFp16Bits(packed.data(), /*rows=*/2,
+                                          /*columns=*/6, /*block=*/3, scales,
+                                          out.data()));
+  for (int r = 0; r < 2; ++r) {
+    for (int k = 0; k < 6; ++k) {
+      const float expected =
+          static_cast<float>(q_vals[r * 6 + k]) * scales[r * 2 + (k / 3)];
+      EXPECT_EQ(out[r * 6 + k], FloatToHalfBits(expected))
+          << "r=" << r << " k=" << k;
+      if (scales[r * 2 + (k / 3)] == 0.0f) {
+        EXPECT_FLOAT_EQ(HalfBitsToFloat(out[r * 6 + k]), 0.0f);
+      }
+    }
+  }
+
+  // Overflow past FP16 max (65504) or non-finite scale returns false.
+  const float overflow_scales[4] = {0.25f, 9000.0f, 0.25f, 0.25f};  // -8*9000
+  EXPECT_FALSE(FoldBlockwiseInt4ToFp16Bits(packed.data(), 2, 6, 3,
+                                           overflow_scales, out.data()));
+  const float nan_scales[4] = {0.25f, std::numeric_limits<float>::quiet_NaN(),
+                               0.25f, 0.25f};
+  EXPECT_FALSE(FoldBlockwiseInt4ToFp16Bits(packed.data(), 2, 6, 3, nan_scales,
+                                           out.data()));
+  // Invalid shapes return false.
+  EXPECT_FALSE(
+      FoldBlockwiseInt4ToFp16Bits(packed.data(), 2, 6, 4, scales, out.data()));
+  EXPECT_FALSE(
+      FoldBlockwiseInt4ToFp16Bits(packed.data(), 0, 6, 3, scales, out.data()));
 }
 
 }  // namespace

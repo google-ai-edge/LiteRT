@@ -34,6 +34,7 @@
 #include "ml_drift_delegate/delegate/serialization_weight_cache/cache_builder.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/file_util.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/mmap_handle.h"
+#include "ml_drift_delegate/delegate/serialization_weight_cache/page_cache_warmer.h"
 #include "ml_drift_delegate/delegate/unowned_tensor_desc.h"
 #include "tflite/c/common.h"
 
@@ -208,6 +209,22 @@ class SerializationWeightCache {
   // Releases the cache's memory.
   void Release();
 
+  // Starts reading the buffers of the loaded cache from the cache file on a
+  // background thread, so that the operating system has them in its page cache
+  // by the time they are accessed through the memory mappings that LookUp()
+  // returns. This is useful right after the file was built, because the pages
+  // that were just written don't necessarily stay in the page cache.
+  //
+  // Subsequent calls for additional subgraphs append their buffer ranges
+  // without cancelling an in-progress read-ahead. The read is best effort and
+  // StopReadAhead() abandons it. Does nothing if the cache is building or isn't
+  // loaded.
+  void StartReadAhead();
+
+  // Stops the read that StartReadAhead() started, if it is still running.
+  // Thread-safe, and cheap when no read is running.
+  void StopReadAhead() { page_cache_warmer_.Stop(); }
+
   // Returns the current size of the cache.
   size_t GetCurrentSize() const {
     return global_tensor_id_to_cache_entry_.size();
@@ -258,7 +275,7 @@ class SerializationWeightCache {
   std::vector<MMapHandle> mmap_handles_;
 
   // The offset to the first buffer data in the MMap allocation.
-  size_t mmap_buffer_base_offset_;
+  size_t mmap_buffer_base_offset_ = 0;
 
   // Can hold a file descriptor when building a temporary cache to prevent it
   // from being deleted.
@@ -271,6 +288,10 @@ class SerializationWeightCache {
   // some of the buffers are not available/can't be retrieved.
   bool is_building_ = false;
 
+  // True after LoadInternal() succeeds, until the next build, load, or
+  // Release().
+  bool is_loaded_ = false;
+
   // Stores the loaded buffer addresses corresponding to the given offset in
   // the cache file.
   std::map<size_t, void*> offset_to_addr_;
@@ -278,6 +299,9 @@ class SerializationWeightCache {
   // True if this is the first build in the current instance. Used to determine
   // whether to truncate or append to the file.
   bool is_first_build_ = true;
+
+  // Reads the cache file in the background for StartReadAhead().
+  PageCacheWarmer page_cache_warmer_;
 };
 
 }  // namespace ml_drift

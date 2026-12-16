@@ -75,7 +75,12 @@ inline bool DiffusionPolicyRequested() {
 //   8: FP16 CONV_2D lowering for constant FP32 filters by default (H4)
 //   9: fused FP8 static activation Q/DQ matmuls by default (N14)
 //  10: EMBEDDING_LOOKUP over FLOAT32 and INT8 tables as TensorRT layers (M1)
-inline constexpr int kDiffusionLoweringVersion = 10;
+//  11: FP16 islands between FP16 convolutions by default (W1a)
+//  12: per-row dynamic FP8 activation quantization (=1) by default (W4-dyn)
+//  13: FP16 runtime-weight FC (W1c) and native 4-D GroupNorm (W1d) by default
+//  14: NCHW twins default ON for FP16-conv subgraphs without frame re-indexing
+//  15: half-precision attention scores, mask add, and softmax by default (HS)
+inline constexpr int kDiffusionLoweringVersion = 15;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -746,6 +751,108 @@ inline bool UseDiffusionFp16AttentionBatchMatmul(
          std::strcmp(env_value, "0") != 0;
 }
 
+// Optimization switch (default ON under diffusion + FP32 activations with
+// FP16_ATTENTION enabled; "0" rolls back): lowers a FULLY_CONNECTED whose
+// weight operand is a run-time FLOAT32 rank-2 tensor [rows, cols], with no
+// bias and no fused activation, in FP16 with the GEMM_SHIFT power-of-two scale
+// on the weight operand (matching LowerBatchMatmul's FP16 attention lowering).
+inline constexpr char kDiffusionFp16RuntimeFcEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
+
+struct Fp16RuntimeFcFacts {
+  bool input_runtime_float32 = false;
+  bool weights_runtime_float32_rank2 = false;
+  bool output_float32 = false;
+  bool no_bias = false;
+  bool no_fused_activation = false;
+};
+
+inline bool UseDiffusionFp16RuntimeFc(const char* policy, bool fp16_activations,
+                                      const char* fp16_attention_env,
+                                      const char* env_value,
+                                      const Fp16RuntimeFcFacts& facts) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations) {
+    return false;
+  }
+  if (env_value != nullptr && std::strcmp(env_value, "0") == 0) {
+    return false;
+  }
+  const bool fp16_attention_on = fp16_attention_env == nullptr ||
+                                 fp16_attention_env[0] == '\0' ||
+                                 std::strcmp(fp16_attention_env, "0") != 0;
+  if (!fp16_attention_on) {
+    return false;
+  }
+  return facts.input_runtime_float32 && facts.weights_runtime_float32_rank2 &&
+         facts.output_float32 && facts.no_bias && facts.no_fused_activation;
+}
+
+// Optimization switch (default ON under diffusion + FP32 activations with
+// FP16_ATTENTION enabled; "0" rolls back): keeps attention scores, optional
+// scale multiply, optional mask add, and softmax in kHALF between the score
+// product P1 (FP16 attention BATCH_MATMUL or W1c runtime-weight
+// FULLY_CONNECTED) and the value product P2 (FP16 attention BATCH_MATMUL).
+inline constexpr char kDiffusionHalfScoresEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES";
+
+inline bool UseDiffusionHalfScores(const char* policy, bool fp16_activations,
+                                   const char* fp16_attention_env,
+                                   const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations) {
+    return false;
+  }
+  if (env_value != nullptr && std::strcmp(env_value, "0") == 0) {
+    return false;
+  }
+  return fp16_attention_env == nullptr || fp16_attention_env[0] == '\0' ||
+         std::strcmp(fp16_attention_env, "0") != 0;
+}
+
+enum class HalfScoresMaskKind { kNone, kConstant, kRuntime };
+
+struct DiffusionHalfScoresFacts {
+  bool ops_in_order = false;
+  bool p1_fp16_attention = false;
+  bool p2_fp16_attention = false;
+  bool static_float32_chain = false;
+  bool has_scale_mul = false;
+  bool scale_fits_fp16 = false;
+  HalfScoresMaskKind mask_kind = HalfScoresMaskKind::kNone;
+  bool mask_valid = true;
+  bool softmax_beta_one = false;
+  bool single_consumer_chain = false;
+};
+
+inline bool AcceptsDiffusionHalfScores(const DiffusionHalfScoresFacts& facts) {
+  if (!facts.ops_in_order || !facts.p1_fp16_attention ||
+      !facts.p2_fp16_attention || !facts.static_float32_chain ||
+      !facts.softmax_beta_one || !facts.single_consumer_chain) {
+    return false;
+  }
+  if (facts.has_scale_mul && !facts.scale_fits_fp16) {
+    return false;
+  }
+  if (facts.mask_kind != HalfScoresMaskKind::kNone && !facts.mask_valid) {
+    return false;
+  }
+  return true;
+}
+
+// Converts a constant FLOAT32 attention mask to IEEE FLOAT16 bits on the host,
+// clamping values below -65504 to -65504. Returns false if any entry is
+// non-finite or above +65504.
+inline bool ConvertMaskFloat32ToHalfBits(const float* src, size_t count,
+                                         uint16_t* dst) {
+  for (size_t i = 0; i < count; ++i) {
+    const float v = src[i];
+    if (!std::isfinite(v) || v > 65504.0f) {
+      return false;
+    }
+    dst[i] = FloatToHalfBits(v < -65504.0f ? -65504.0f : v);
+  }
+  return true;
+}
+
 // Opt-in diagnostic switch (default OFF): under the diffusion policy with FP32
 // activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS=1
 // emulates XNNPack's per-row dynamic int8 input quantization
@@ -872,24 +979,99 @@ inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
   }
 }
 
+// Candidate switch (default OFF; "1" turns it on): under the diffusion policy,
+// folds constant blockwise INT4 FULLY_CONNECTED weights [rows, columns] on the
+// host to a FLOAT16 constant (int4 * block_scale in FP32, rounded once to
+// FLOAT16) and takes the FP16 product path, eliminating in-kernel INT4
+// dequantization at the cost of 2 bytes per weight in the plan instead of 0.5.
+inline constexpr char kDiffusionFoldInt4WeightsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS";
+
+inline bool UseDiffusionFoldInt4Weights(const char* policy,
+                                        const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && env_value != nullptr &&
+         std::strcmp(env_value, "1") == 0;
+}
+
+// Folds packed signed INT4 blockwise weights [rows, columns] (low nibble first,
+// two's complement in [-8, 7]) with block scales [rows, columns / block] into
+// IEEE binary16 bits on the host: out[r, k] = FloatToHalfBits(float(q) * s).
+// Returns false if any dimension/block is invalid or any folded weight is
+// non-finite or overflows FLOAT16 (|val| > 65504).
+inline bool FoldBlockwiseInt4ToFp16Bits(const uint8_t* packed, int64_t rows,
+                                        int64_t columns, int64_t block,
+                                        const float* scales, uint16_t* out) {
+  if (rows <= 0 || columns <= 0 || block <= 0 || columns % block != 0 ||
+      packed == nullptr || scales == nullptr || out == nullptr) {
+    return false;
+  }
+  const int64_t blocks_per_row = columns / block;
+  for (int64_t r = 0; r < rows; ++r) {
+    const size_t row_base = static_cast<size_t>(r) * columns;
+    const size_t scale_base = static_cast<size_t>(r) * blocks_per_row;
+    for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
+      const float scale = scales[scale_base + static_cast<size_t>(blk)];
+      if (!std::isfinite(scale)) {
+        return false;
+      }
+      const size_t blk_base = row_base + static_cast<size_t>(blk) * block;
+      for (int64_t j = 0; j < block; ++j) {
+        const size_t idx = blk_base + static_cast<size_t>(j);
+        const uint8_t byte = packed[idx / 2];
+        const uint8_t nibble = (idx % 2 == 0) ? (byte & 0x0Fu) : (byte >> 4);
+        const int8_t q =
+            static_cast<int8_t>(nibble >= 8u ? static_cast<int>(nibble) - 16
+                                             : static_cast<int>(nibble));
+        const float value = static_cast<float>(q) * scale;
+        if (!std::isfinite(value) || std::fabs(value) > 65504.0f) {
+          return false;
+        }
+        out[idx] = FloatToHalfBits(value);
+      }
+    }
+  }
+  return true;
+}
+
 // Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
-// rolls back): fuses a single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN
-// per-tensor symmetric) -> DEQUANTIZE(-> FLOAT32) activation chain feeding a
-// direct FLOAT8_E4M3FN constant FULLY_CONNECTED into TensorRT's Q/DQ FP8
-// matmul topology with no layers between the activation/weight dequantizes and
-// the MatrixMultiply.
+// rolls back; =narrow fuses only narrow private-input products): fuses a
+// single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->
+// DEQUANTIZE(-> FLOAT32) activation chain feeding a direct FLOAT8_E4M3FN
+// constant FULLY_CONNECTED into TensorRT's Q/DQ FP8 matmul topology with no
+// layers between the activation/weight dequantizes and the MatrixMultiply.
 inline constexpr char kDiffusionFp8QdqEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
+
+enum class DiffusionFp8QdqMode {
+  kOff,
+  kAll,
+  kNarrowOnly,
+};
+
+inline DiffusionFp8QdqMode PlanDiffusionFp8Qdq(const char* policy,
+                                               DiffusionActivations activations,
+                                               const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      !SupportsDiffusionFullRangeActivations(activations)) {
+    return DiffusionFp8QdqMode::kOff;
+  }
+  if (env_value == nullptr || env_value[0] == '\0') {
+    return DiffusionFp8QdqMode::kAll;
+  }
+  if (std::strcmp(env_value, "0") == 0) {
+    return DiffusionFp8QdqMode::kOff;
+  }
+  if (std::strcmp(env_value, "narrow") == 0) {
+    return DiffusionFp8QdqMode::kNarrowOnly;
+  }
+  return DiffusionFp8QdqMode::kAll;
+}
 
 inline bool UseDiffusionFp8Qdq(const char* policy,
                                DiffusionActivations activations,
                                const char* env_value) {
-  if (!IsDiffusionPartitionPolicy(policy) ||
-      !SupportsDiffusionFullRangeActivations(activations)) {
-    return false;
-  }
-  return env_value == nullptr || env_value[0] == '\0' ||
-         std::strcmp(env_value, "0") != 0;
+  return PlanDiffusionFp8Qdq(policy, activations, env_value) !=
+         DiffusionFp8QdqMode::kOff;
 }
 
 struct Fp8QdqActivationFacts {
@@ -909,17 +1091,20 @@ struct Fp8QdqActivationFacts {
   size_t dequant_fc_uses = 0;
   bool quant_is_subgraph_output = false;
   bool dequant_is_subgraph_output = false;
+  // Whether the consuming FC satisfies IsNarrowDiffusionProduct (used when
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=narrow).
+  bool fc_is_narrow = true;
 };
 
 // Candidate switch (off unless "1" or "2"), acting only where
-// UseDiffusionFp8Qdq holds: a QUANTIZE -> DEQUANTIZE chain whose DEQUANTIZE
+// PlanDiffusionFp8Qdq is kAll: a QUANTIZE -> DEQUANTIZE chain whose DEQUANTIZE
 // feeds several direct FLOAT8_E4M3FN products and nothing else (q, k and v of
 // one attention stream) is fused into each of them, where the single-consumer
 // rule leaves all of them unfused.
 //   "1": one TensorRT quantize for the chain and a dequantize per product.
 //   "2": a quantize and a dequantize per product.
-// Any other value, another policy, 16-bit activations and FP8_QDQ=0 leave the
-// plan as it is without the variable.
+// Any other value, another policy, 16-bit activations, FP8_QDQ=0, and
+// FP8_QDQ=narrow leave the plan as it is without the variable.
 inline constexpr char kDiffusionFp8QdqSharedEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED";
 
@@ -932,7 +1117,8 @@ enum class DiffusionFp8QdqShared {
 inline DiffusionFp8QdqShared PlanDiffusionFp8QdqShared(
     const char* policy, DiffusionActivations activations,
     const char* qdq_env_value, const char* shared_env_value) {
-  if (!UseDiffusionFp8Qdq(policy, activations, qdq_env_value) ||
+  if (PlanDiffusionFp8Qdq(policy, activations, qdq_env_value) !=
+          DiffusionFp8QdqMode::kAll ||
       shared_env_value == nullptr) {
     return DiffusionFp8QdqShared::kOff;
   }
@@ -948,20 +1134,29 @@ inline DiffusionFp8QdqShared PlanDiffusionFp8QdqShared(
 // Whether the chain of `facts` is fused into the products behind it. Without
 // `shared_env_value` the DEQUANTIZE has one use; with it (see
 // kDiffusionFp8QdqSharedEnv) it may have several, when every one of them is
-// such a product: one other reader keeps the whole chain as it is.
+// such a product: one other reader keeps the whole chain as it is. Under
+// FP8_QDQ=narrow only private narrow products (dequant_uses == 1 and
+// fc_is_narrow) are fused.
 inline bool AcceptsFp8QdqActivation(const char* policy,
                                     DiffusionActivations activations,
                                     const char* env_value,
                                     const Fp8QdqActivationFacts& facts,
                                     const char* shared_env_value = nullptr) {
+  const DiffusionFp8QdqMode mode =
+      PlanDiffusionFp8Qdq(policy, activations, env_value);
+  if (mode == DiffusionFp8QdqMode::kOff) {
+    return false;
+  }
+  if (mode == DiffusionFp8QdqMode::kNarrowOnly && !facts.fc_is_narrow) {
+    return false;
+  }
   const bool shared = PlanDiffusionFp8QdqShared(policy, activations, env_value,
                                                 shared_env_value) !=
                       DiffusionFp8QdqShared::kOff;
   const bool dequant_feeds_products_only =
       facts.dequant_uses == 1 || (shared && facts.dequant_uses > 1 &&
                                   facts.dequant_uses == facts.dequant_fc_uses);
-  return UseDiffusionFp8Qdq(policy, activations, env_value) &&
-         facts.input_runtime_float32 && facts.input_unquantized &&
+  return facts.input_runtime_float32 && facts.input_unquantized &&
          facts.quant_is_fp8 && !facts.quant_is_constant &&
          facts.quant_per_tensor && facts.scale > 0.0f &&
          std::isfinite(facts.scale) && facts.zero_point == 0 &&
@@ -970,18 +1165,20 @@ inline bool AcceptsFp8QdqActivation(const char* policy,
          !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 
-// Candidate switch (off unless "1" or "2"): on a direct FLOAT8_E4M3FN
-// constant FULLY_CONNECTED with FLOAT32 input and no static FP8 Q/DQ chain,
-// dynamically quantizes each activation row into E4M3FN using its per-row
-// maximum (s = max(max|x_row| / 448, 1e-12)), runs the product in TensorRT's
-// Q/DQ FP8 matmul topology with unit activation scale, and rescales each
-// output row by s before bias and fused activation.
-//   "1": one TensorRT quantize (and row scale) per distinct input tensor,
-//        with a private dequantize per product.
+// Optimization switch (default "1" under diffusion + FP32/BF16 activations;
+// "0" rolls back): on a direct FLOAT8_E4M3FN constant FULLY_CONNECTED with
+// FLOAT32 input and no static FP8 Q/DQ chain, dynamically quantizes each
+// activation row into E4M3FN using its per-row maximum
+// (s = max(max|x_row| / 448, 1e-12)), runs the product in TensorRT's Q/DQ FP8
+// matmul topology with unit activation scale, and rescales each output row by
+// s before bias and fused activation.
+//   unset / "" / "1": one TensorRT quantize (and row scale) per distinct input
+//        tensor, with a private dequantize per product.
 //   "2": one row scale per distinct input tensor, and a private quantize
 //        and dequantize per product.
-// Acts only under the diffusion policy with FP32 or BF16 activations; any
-// other value, FP16 activations, or another policy leaves the plan unchanged.
+//   "0": off (rolls back to the FP16 weight-dequantize path).
+// Acts only under the diffusion policy with FP32 or BF16 activations; FP16
+// activations and other policies return kOff.
 inline constexpr char kDiffusionFp8DynamicInputsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS";
 
@@ -998,17 +1195,19 @@ inline DiffusionFp8DynamicInputs PlanDiffusionFp8DynamicInputs(
     const char* policy, DiffusionActivations activations,
     const char* env_value) {
   if (!IsDiffusionPartitionPolicy(policy) ||
-      !SupportsDiffusionFullRangeActivations(activations) ||
-      env_value == nullptr) {
+      !SupportsDiffusionFullRangeActivations(activations)) {
     return DiffusionFp8DynamicInputs::kOff;
   }
-  if (std::strcmp(env_value, "1") == 0) {
+  if (env_value == nullptr || env_value[0] == '\0') {
     return DiffusionFp8DynamicInputs::kOneQuantize;
+  }
+  if (std::strcmp(env_value, "0") == 0) {
+    return DiffusionFp8DynamicInputs::kOff;
   }
   if (std::strcmp(env_value, "2") == 0) {
     return DiffusionFp8DynamicInputs::kQuantizePerProduct;
   }
-  return DiffusionFp8DynamicInputs::kOff;
+  return DiffusionFp8DynamicInputs::kOneQuantize;
 }
 
 struct Fp8DynamicInputFacts {
@@ -1060,6 +1259,233 @@ inline void QuantizeDequantizeFp8DynamicRows(const float* input, size_t rows,
       dst[k] = Fp8E4M3FnBitsToFloat(code) * scale;
     }
   }
+}
+
+// Shared helpers for per-token dynamic INT8 x per-row symmetric INT8 products
+// (used by LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8):
+//   weights (host):  s_w[r] = max|w_real[r, :]| / 127  (1 for an all-zero row)
+//                    q[r, :] = clamp(round_half_even(w_real[r, :] / s_w[r]),
+//                    -127, 127)
+//   input (device):  a = max(ReduceMax(Abs(x), last axis) / 127, 1e-12)
+//                    xq = IQuantize(x / a, scale 1.0, kINT8)  (one per input)
+//   product:         y = MatMul(IDequantize(xq, 1.0, kFLOAT),
+//                               IDequantize(q, s_w, axis 0, kFLOAT)^T)
+//   result:          y * a (+ bias, fused activation).
+inline constexpr float kInt8SymmetricMax = 127.0f;
+inline constexpr float kInt8DynamicMinScale = 1e-12f;
+inline constexpr uint64_t kInt8ProductMinWeightElements = 65536;
+
+enum class Int8ProductWeightKind {
+  kNone,
+  kDirectFp8,
+  kFloat16Dequant,
+};
+
+inline bool IsInt8ProductWeightShapeEligible(int64_t rows, int64_t cols) {
+  if (rows <= 0 || cols <= 0) {
+    return false;
+  }
+  const uint64_t r = static_cast<uint64_t>(rows);
+  const uint64_t c = static_cast<uint64_t>(cols);
+  if (r > std::numeric_limits<uint64_t>::max() / c) {
+    return true;
+  }
+  return r * c >= kInt8ProductMinWeightElements;
+}
+
+// Whether a static FP8 QUANTIZE -> DEQUANTIZE pair feeding taken INT8 products
+// can be placed in unlowered_ops_ (bypassed completely).
+struct Int8BypassPairFacts {
+  bool pair_valid = false;
+  size_t quant_uses = 0;
+  size_t dequant_uses = 0;
+  size_t dequant_taken_fcs = 0;
+  bool quant_is_subgraph_output = false;
+  bool dequant_is_subgraph_output = false;
+};
+
+inline bool BypassStaticFp8QdqPairForInt8(const Int8BypassPairFacts& facts) {
+  return facts.pair_valid && facts.quant_uses == 1 && facts.dequant_uses > 0 &&
+         facts.dequant_taken_fcs == facts.dequant_uses &&
+         !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
+}
+
+// Requantizes one row of real weights to symmetric INT8 in [-127, 127]:
+//   s = max_k |row[k]| / 127  (1.0f for an all-zero or underflowing row),
+//   q[k] = clamp(round_half_even(row[k] / s), -127, 127).
+// Returns s.
+inline float RequantizeRowToSymmetricInt8(const float* row, size_t columns,
+                                          int8_t* out_q) {
+  float max_abs = 0.0f;
+  for (size_t k = 0; k < columns; ++k) {
+    const float mag = std::fabs(row[k]);
+    if (mag > max_abs) {
+      max_abs = mag;
+    }
+  }
+  const float scale = max_abs / kInt8SymmetricMax;
+  if (scale == 0.0f) {
+    for (size_t k = 0; k < columns; ++k) {
+      out_q[k] = 0;
+    }
+    return 1.0f;
+  }
+  for (size_t k = 0; k < columns; ++k) {
+    const float rounded = RoundHalfToEven(row[k] / scale);
+    const float clamped =
+        std::max(-kInt8SymmetricMax, std::min(kInt8SymmetricMax, rounded));
+    out_q[k] = static_cast<int8_t>(clamped);
+  }
+  return scale;
+}
+
+// Per-row dynamic symmetric INT8 activation scale:
+//   a = max(max_k |row[k]| / 127, 1e-12).
+inline float ComputeInt8DynamicRowScale(const float* row, size_t columns) {
+  float max_abs = 0.0f;
+  for (size_t k = 0; k < columns; ++k) {
+    const float mag = std::fabs(row[k]);
+    if (mag > max_abs) {
+      max_abs = mag;
+    }
+  }
+  const float raw_scale = max_abs / kInt8SymmetricMax;
+  return raw_scale > kInt8DynamicMinScale ? raw_scale : kInt8DynamicMinScale;
+}
+
+// Candidate switch (off unless "int8" or "fp8"): dynamically quantizes narrow
+// constant-weight FULLY_CONNECTED ops (eligible in W5's sense, rows <= cols,
+// and the effective input tensor has no other FULLY_CONNECTED consumer) under
+// diffusion + FP32 activations:
+//   "int8": W5 per-token dynamic INT8 x per-row INT8 lowering.
+//   "fp8":  W4-dyn per-token dynamic FP8 lowering (with FLOAT16 weights
+//           host-requantized per row to E4M3FN; direct FP8 weights kept).
+// Preceding static FP8 Q/DQ pairs are bypassed by W5's rule.
+inline constexpr char kDiffusionNarrowProductsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS";
+
+enum class DiffusionNarrowProducts {
+  kOff,
+  kInt8,
+  kFp8,
+};
+
+inline DiffusionNarrowProducts PlanDiffusionNarrowProducts(
+    const char* policy, DiffusionActivations activations,
+    const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      activations != DiffusionActivations::kFloat32 || env_value == nullptr) {
+    return DiffusionNarrowProducts::kOff;
+  }
+  if (std::strcmp(env_value, "int8") == 0) {
+    return DiffusionNarrowProducts::kInt8;
+  }
+  if (std::strcmp(env_value, "fp8") == 0) {
+    return DiffusionNarrowProducts::kFp8;
+  }
+  return DiffusionNarrowProducts::kOff;
+}
+
+// Whether a product with [rows, cols] weights and `input_fc_consumers` total
+// FULLY_CONNECTED consumers of its effective input tensor is "narrow".
+inline bool IsNarrowDiffusionProduct(int64_t rows, int64_t cols,
+                                     size_t input_fc_consumers) {
+  return rows > 0 && cols > 0 && rows <= cols && input_fc_consumers == 1;
+}
+
+struct NarrowProductFacts {
+  bool input_runtime_float32 = false;
+  bool input_unquantized = false;
+  bool output_float32 = false;
+  bool output_unquantized = false;
+  Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
+  int64_t weight_rows = 0;
+  int64_t weight_cols = 0;
+  size_t input_fc_consumers = 0;
+};
+
+inline bool AcceptsNarrowProduct(const char* policy,
+                                 DiffusionActivations activations,
+                                 const char* env_value,
+                                 const NarrowProductFacts& facts) {
+  return PlanDiffusionNarrowProducts(policy, activations, env_value) !=
+             DiffusionNarrowProducts::kOff &&
+         facts.input_runtime_float32 && facts.input_unquantized &&
+         facts.output_float32 && facts.output_unquantized &&
+         facts.weight_kind != Int8ProductWeightKind::kNone &&
+         IsInt8ProductWeightShapeEligible(facts.weight_rows,
+                                          facts.weight_cols) &&
+         IsNarrowDiffusionProduct(facts.weight_rows, facts.weight_cols,
+                                  facts.input_fc_consumers);
+}
+
+// Requantizes one row of real weights to symmetric E4M3FN FP8:
+//   s = max_k |row[k]| / 448  (1.0f for an all-zero or underflowing row),
+//   q[k] = FloatToFp8E4M3FnBits(row[k] / s).
+// Returns s.
+inline float RequantizeRowToFp8E4M3Fn(const float* row, size_t columns,
+                                      uint8_t* out_q) {
+  float max_abs = 0.0f;
+  for (size_t k = 0; k < columns; ++k) {
+    const float mag = std::fabs(row[k]);
+    if (mag > max_abs) {
+      max_abs = mag;
+    }
+  }
+  const float scale = max_abs / kFp8E4M3FnMax;
+  if (scale == 0.0f) {
+    for (size_t k = 0; k < columns; ++k) {
+      out_q[k] = 0;
+    }
+    return 1.0f;
+  }
+  for (size_t k = 0; k < columns; ++k) {
+    out_q[k] = FloatToFp8E4M3FnBits(row[k] / scale);
+  }
+  return scale;
+}
+
+// Scalar reference for per-token dynamic INT8 x per-row INT8 product:
+//   a_m = ComputeInt8DynamicRowScale(x[m, :]),
+//   xq[m, k] = clamp(round_half_even(x[m, k] / a_m), -127, 127),
+//   out[m, r] = (sum_k xq[m, k] * weights_q[r, k]) * weight_scales[r] * a_m
+//               + bias[r].
+inline std::vector<float> Int8DynamicProductReference(
+    const float* input, size_t tokens, size_t rows, size_t columns,
+    const int8_t* weights_q, const float* weight_scales,
+    const float* bias = nullptr) {
+  std::vector<int8_t> x_q(tokens * columns);
+  std::vector<float> act_scales(tokens);
+  for (size_t m = 0; m < tokens; ++m) {
+    const float* src = input + m * columns;
+    int8_t* dst = x_q.data() + m * columns;
+    const float a = ComputeInt8DynamicRowScale(src, columns);
+    act_scales[m] = a;
+    for (size_t k = 0; k < columns; ++k) {
+      const float rounded = RoundHalfToEven(src[k] / a);
+      const float clamped =
+          std::max(-kInt8SymmetricMax, std::min(kInt8SymmetricMax, rounded));
+      dst[k] = static_cast<int8_t>(clamped);
+    }
+  }
+  std::vector<float> out(tokens * rows, 0.0f);
+  for (size_t r = 0; r < rows; ++r) {
+    const int8_t* w_row = weights_q + r * columns;
+    const double w_scale = static_cast<double>(weight_scales[r]);
+    const double b = bias == nullptr ? 0.0 : static_cast<double>(bias[r]);
+    for (size_t m = 0; m < tokens; ++m) {
+      const int8_t* a_row = x_q.data() + m * columns;
+      int64_t acc = 0;
+      for (size_t k = 0; k < columns; ++k) {
+        acc += static_cast<int64_t>(a_row[k]) * static_cast<int64_t>(w_row[k]);
+      }
+      out[m * rows + r] =
+          static_cast<float>(static_cast<double>(acc) * w_scale *
+                                 static_cast<double>(act_scales[m]) +
+                             b);
+    }
+  }
+  return out;
 }
 
 // Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
@@ -1283,18 +1709,19 @@ inline void ConvertInt8ToFp16IntegerBits(const int8_t* src, size_t count,
 inline constexpr char kDiffusionFp16IslandsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS";
 
-// Whether the switch is on: the diffusion policy, FP32 activations (with
-// 16-bit activations every value already is 16-bit), FP16 convolutions
-// (`fp16_conv_env`, the value of kDiffusionFp16ConvEnv), and `env_value`
-// exactly "1".
+// Whether FP16 islands are enabled (default ON under diffusion + FP32
+// activations with FP16 convolutions on; =0 rolls back).
 inline bool UseDiffusionFp16Islands(const char* policy,
                                     DiffusionActivations activations,
                                     const char* fp16_conv_env,
                                     const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) &&
-         activations == DiffusionActivations::kFloat32 &&
-         UseDiffusionFp16Conv(policy, activations, fp16_conv_env) &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      activations != DiffusionActivations::kFloat32 ||
+      !UseDiffusionFp16Conv(policy, activations, fp16_conv_env)) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
 }
 
 // Whether a FLOAT32 constant next to an FP16 island value is converted to
@@ -1598,30 +2025,233 @@ inline bool AcceptsDiffusionNormCore(const DiffusionNormCoreFacts& facts) {
          facts.tail_uses == 1 && facts.rsqrt_uses == 1;
 }
 
-// Candidate switch (default OFF; "1" turns it on): NCHW twins. A model for
-// this plugin is NHWC, a TensorRT convolution is NCHW, and an image decoder
-// export writes its group norm in NCHW between a TRANSPOSE to NCHW and one
-// back. Every convolution therefore has a transpose layer on each side, and
+// Optimization switch (default "native" under FP16 islands; "core" rolls back;
+// "native32" opts into FP32 INormalizationLayer): lowers a matched 4-D
+// GroupNorm (RESHAPE [N, C, H, W] -> [N, G, C/G, H*W] -> norm core over axes
+// {2, 3} -> RESHAPE [N, C, H, W]) directly on the 4-D tensor without forming
+// the channel-major view.
+inline constexpr char kDiffusionGroupNormEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM";
+
+enum class DiffusionGroupNormMode {
+  // Rollback ("core") or FP16 islands disabled: keep the reshaped norm core.
+  kCore,
+  // Default under FP16 islands (unset, empty, or "native"): TensorRT
+  // INormalizationLayer directly on x (kHALF in an island).
+  kNative,
+  // Opt-in ("native32"): Cast(kFLOAT) -> TensorRT INormalizationLayer ->
+  // Cast(kHALF).
+  kNative32,
+};
+
+struct DiffusionGroupNormChoice {
+  DiffusionGroupNormMode mode = DiffusionGroupNormMode::kNative;
+  // False for a value that is neither unset nor one of core/native/native32:
+  // the caller warns and uses the default (kNative).
+  bool recognized = true;
+};
+
+inline DiffusionGroupNormChoice ParseDiffusionGroupNorm(const char* value) {
+  DiffusionGroupNormChoice choice;
+  if (value == nullptr || value[0] == '\0') {
+    return choice;
+  }
+  if (std::strcmp(value, "core") == 0) {
+    choice.mode = DiffusionGroupNormMode::kCore;
+  } else if (std::strcmp(value, "native") == 0) {
+    choice.mode = DiffusionGroupNormMode::kNative;
+  } else if (std::strcmp(value, "native32") == 0) {
+    choice.mode = DiffusionGroupNormMode::kNative32;
+  } else {
+    choice.recognized = false;
+  }
+  return choice;
+}
+
+inline DiffusionGroupNormMode PlanDiffusionGroupNorm(
+    const char* policy, DiffusionActivations activations,
+    const char* fp16_conv_env, const char* fp16_islands_env,
+    const char* env_value) {
+  if (!UseDiffusionFp16Islands(policy, activations, fp16_conv_env,
+                               fp16_islands_env)) {
+    return DiffusionGroupNormMode::kCore;
+  }
+  return ParseDiffusionGroupNorm(env_value).mode;
+}
+
+// What AcceptsDiffusionSpatialGroupNorm needs to know of the RESHAPEs wrapping
+// a matched norm core:
+//   x [N, C, H, W] -> lead RESHAPE -> a [N, G, C/G, H*W]
+//                  -> norm core over axes {2, 3} -> o
+//                  -> trail RESHAPE -> y [N, C, H, W]
+struct DiffusionSpatialGroupNormFacts {
+  bool ops_in_order = false;
+  bool static_float32 = false;
+  bool input_runtime = false;
+  std::vector<int64_t> x_dims;
+  std::vector<int64_t> a_dims;
+  std::vector<int64_t> out_dims;
+  uint32_t core_axes_mask = 0;
+  size_t lead_output_uses = 0;
+  size_t core_input_uses = 0;
+  bool lead_output_is_subgraph_output = false;
+  size_t apply_output_uses = 0;
+  bool apply_output_is_subgraph_output = false;
+};
+
+struct DiffusionSpatialGroupNormPlan {
+  int64_t groups = 0;
+  int64_t channels_per_group = 0;
+
+  friend bool operator==(const DiffusionSpatialGroupNormPlan& a,
+                         const DiffusionSpatialGroupNormPlan& b) {
+    return a.groups == b.groups && a.channels_per_group == b.channels_per_group;
+  }
+};
+
+inline std::optional<DiffusionSpatialGroupNormPlan>
+AcceptsDiffusionSpatialGroupNorm(const DiffusionSpatialGroupNormFacts& facts) {
+  if (!facts.ops_in_order || !facts.static_float32 || !facts.input_runtime) {
+    return std::nullopt;
+  }
+  if (facts.core_axes_mask != ((uint32_t{1} << 2) | (uint32_t{1} << 3))) {
+    return std::nullopt;
+  }
+  if (facts.lead_output_is_subgraph_output ||
+      facts.apply_output_is_subgraph_output || facts.core_input_uses == 0 ||
+      facts.lead_output_uses != facts.core_input_uses ||
+      facts.apply_output_uses != 1) {
+    return std::nullopt;
+  }
+  if (facts.x_dims.size() != 4 || facts.a_dims.size() != 4 ||
+      facts.out_dims != facts.x_dims) {
+    return std::nullopt;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (facts.x_dims[i] <= 0 || facts.a_dims[i] <= 0) {
+      return std::nullopt;
+    }
+  }
+  const int64_t n = facts.x_dims[0];
+  const int64_t c = facts.x_dims[1];
+  const int64_t h = facts.x_dims[2];
+  const int64_t w = facts.x_dims[3];
+  const int64_t groups = facts.a_dims[1];
+  const int64_t c_per_g = facts.a_dims[2];
+  if (facts.a_dims[0] != n) {
+    return std::nullopt;
+  }
+  if (c % groups != 0 || c / groups != c_per_g) {
+    return std::nullopt;
+  }
+  if (h > std::numeric_limits<int64_t>::max() / w || facts.a_dims[3] != h * w) {
+    return std::nullopt;
+  }
+  return DiffusionSpatialGroupNormPlan{groups, c_per_g};
+}
+
+// Optimization switch (default ON in schema v14 for subgraphs with an FP16
+// convolution and no axis-0 rank-4 float SLICE/CONCATENATION with batch > 1;
+// "1" forces on for any subgraph with a CONV_2D, "0" forces off): NCHW twins.
+// A model for this plugin is NHWC, a TensorRT convolution is NCHW, and an image
+// decoder export writes its group norm in NCHW between a TRANSPOSE to NCHW and
+// one back. Every convolution therefore has a transpose layer on each side, and
 // they do not cancel: the SiLU and the residual add lie between the norm's
-// transpose back and the next convolution's transpose in. With the switch, in
-// a graph with a CONV_2D, an NHWC tensor that a convolution or a TRANSPOSE
-// {0, 2, 3, 1} produces is held as its NCHW twin, the same values in NCHW
-// order, and the ops between convolutions that can compute on the twin do so
-// (LOGISTIC, TANH, ADD, SUB, MUL, RESIZE_NEAREST_NEIGHBOR, SLICE,
-// CONCATENATION); a convolution reads the twin as it is, and a TRANSPOSE
-// {0, 3, 1, 2} is the twin itself. Any other op reads the NHWC tensor, which
-// is then transposed once from the twin.
+// transpose back and the next convolution's transpose in. With twins active, an
+// NHWC tensor that a convolution or a TRANSPOSE {0, 2, 3, 1} produces is held
+// as its NCHW twin, the same values in NCHW order, and the ops between
+// convolutions that can compute on the twin do so (LOGISTIC, TANH, ADD, SUB,
+// MUL, RESIZE_NEAREST_NEIGHBOR, SLICE, CONCATENATION); a convolution reads the
+// twin as it is, and a TRANSPOSE {0, 3, 1, 2} is the twin itself. Any other op
+// reads the NHWC tensor, which is then transposed once from the twin.
 inline constexpr char kDiffusionNchwTwinsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS";
 
-// Whether the switch is on: the diffusion policy, FP32 activations, and
-// `env_value` exactly "1".
+enum class DiffusionNchwTwinsSetting {
+  // Unset, empty, or unrecognized: ON when has_fp16_conv2d &&
+  // !has_frame_reindexing.
+  kAuto,
+  // "1": forced ON for any subgraph with a CONV_2D.
+  kOn,
+  // "0": forced OFF.
+  kOff,
+};
+
+struct DiffusionNchwTwinsChoice {
+  DiffusionNchwTwinsSetting setting = DiffusionNchwTwinsSetting::kAuto;
+  // False for a value other than unset, empty, "0", or "1": caller warns and
+  // uses the default (kAuto).
+  bool recognized = true;
+};
+
+inline DiffusionNchwTwinsChoice ParseDiffusionNchwTwins(const char* value) {
+  DiffusionNchwTwinsChoice choice;
+  if (value == nullptr || value[0] == '\0') {
+    return choice;
+  }
+  if (std::strcmp(value, "1") == 0) {
+    choice.setting = DiffusionNchwTwinsSetting::kOn;
+  } else if (std::strcmp(value, "0") == 0) {
+    choice.setting = DiffusionNchwTwinsSetting::kOff;
+  } else {
+    choice.recognized = false;
+  }
+  return choice;
+}
+
+// Whether a SLICE op re-indexes frames along axis 0 of a rank-4 float tensor
+// whose batch dimension (dim 0) on its input or output is above 1.
+inline bool IsFrameReindexingSlice(bool is_float,
+                                   const std::vector<int64_t>& input_dims,
+                                   const std::vector<int64_t>& output_dims,
+                                   int64_t begin_axis0 = 0) {
+  if (!is_float || input_dims.size() != 4 || output_dims.size() != 4) {
+    return false;
+  }
+  if (input_dims[0] <= 1 && output_dims[0] <= 1) {
+    return false;
+  }
+  return output_dims[0] != input_dims[0] || begin_axis0 != 0;
+}
+
+// Whether a CONCATENATION op concatenates along axis 0 of a rank-4 float tensor
+// whose batch dimension (dim 0) on any input or its output is above 1.
+inline bool IsFrameReindexingConcat(bool is_float, int32_t axis,
+                                    const std::vector<int64_t>& output_dims,
+                                    bool any_input_batch_gt_one = false) {
+  if (!is_float || output_dims.size() != 4) {
+    return false;
+  }
+  const int32_t normalized_axis = axis < 0 ? axis + 4 : axis;
+  return normalized_axis == 0 && (output_dims[0] > 1 || any_input_batch_gt_one);
+}
+
+struct DiffusionNchwTwinsFacts {
+  bool has_conv2d = false;
+  bool has_fp16_conv2d = false;
+  bool has_frame_reindexing = false;
+};
+
+// Whether NCHW twins engage for a subgraph: diffusion policy with FP32
+// activations; "1" forces on for any CONV_2D subgraph, "0" forces off, and
+// unset/empty engages when has_fp16_conv2d && !has_frame_reindexing.
 inline bool UseDiffusionNchwTwins(const char* policy,
                                   DiffusionActivations activations,
-                                  const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) &&
-         activations == DiffusionActivations::kFloat32 &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+                                  const char* env_value,
+                                  const DiffusionNchwTwinsFacts& facts) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      activations != DiffusionActivations::kFloat32) {
+    return false;
+  }
+  switch (ParseDiffusionNchwTwins(env_value).setting) {
+    case DiffusionNchwTwinsSetting::kOff:
+      return false;
+    case DiffusionNchwTwinsSetting::kOn:
+      return facts.has_conv2d;
+    case DiffusionNchwTwinsSetting::kAuto:
+      return facts.has_fp16_conv2d && !facts.has_frame_reindexing;
+  }
+  return false;
 }
 
 // What a TRANSPOSE is to the twins of rank-4 tensors.
