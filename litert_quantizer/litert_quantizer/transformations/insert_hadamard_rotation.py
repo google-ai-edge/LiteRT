@@ -134,19 +134,13 @@ def insert_hadamard_rotation(
         ' ops only, but no such ops were found.'
     )
 
-  # If the tensor is a graph output, we need to replace the tensor with the
-  # new tensor.
-  for i, output in enumerate(transformation_input.subgraph.outputs):
-    if output == transformation_input.tensor_id:
-      transformation_input.subgraph.outputs[i] = new_tensor_id
+  # If the tensor is a graph output, replace it with the new tensor.
+  if -1 in transformation_input.consumers:
+    for i, output in enumerate(transformation_input.subgraph.outputs):
+      if output == transformation_input.tensor_id:
+        transformation_input.subgraph.outputs[i] = new_tensor_id
 
-  # Find the actual insertion point. The insertion point should be after the
-  # producer op and before the first consumer op. The max() operation ensures
-  # that we're not using -1 as the insertion point.
-  first_consumer_id = min(transformation_input.consumers)
-  op_id = max(transformation_input.producer + 1, first_consumer_id)
-
-  # Insert the custom op.
+  op_id = transformation_utils.get_insertion_op_id(transformation_input)
   transformation_input.subgraph.operators.insert(op_id, custom_op)
 
   return qtyping.TransformationInfo(
