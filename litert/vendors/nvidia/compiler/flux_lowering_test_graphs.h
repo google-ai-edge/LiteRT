@@ -100,6 +100,8 @@ inline constexpr char kInt8Products[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS";
 inline constexpr char kFp16RuntimeFc[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
+inline constexpr char kGroupNorm[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM";
 inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 inline constexpr char kFp16Islands[] =
@@ -2510,6 +2512,9 @@ struct ResnetBlockOptions {
   bool upsample = false;
   // A final TRANSPOSE {0, 3, 1, 2}: the output of the graph is NCHW.
   bool nchw_output = false;
+  // Attach a second consumer to the norm core's apply output (before the
+  // trailing RESHAPE) so spatial GroupNorm must reject and keep the core.
+  bool norm_core_extra_consumer = false;
 };
 
 // A graph of the residual block of an image decoder, with the group norm
@@ -2621,6 +2626,12 @@ class ResnetBlockGraph {
         activation_at(NormActivation::kApplyRelu, /*relu6=*/false));
     auto& o_nchw = Float(nchw_shape_, "norm_o_nchw");
     Shuffle(kLiteRtOpCodeTflReshape, o, nchw_shape_, o_nchw);
+    LiteRtTensorT* extra_norm_out = nullptr;
+    if (options.norm_core_extra_consumer) {
+      auto& extra = Float(nchw_shape_, "norm_o_extra");
+      Shuffle(kLiteRtOpCodeTflReshape, o, nchw_shape_, extra);
+      extra_norm_out = &extra;
+    }
     auto& weight = FloatConstant(weight_, {1, channels, 1, 1}, "norm_weight");
     auto& weighted = Float(nchw_shape_, "norm_weighted");
     Binary<tflite::MulOptionsT>(kLiteRtOpCodeTflMul, o_nchw, weight, weighted);
@@ -2692,6 +2703,9 @@ class ResnetBlockGraph {
     }
     y->SetName("output");
     graph_->Outputs().push_back(y);
+    if (extra_norm_out != nullptr) {
+      graph_->Outputs().push_back(extra_norm_out);
+    }
   }
 
   bool AllOpsSupported() {

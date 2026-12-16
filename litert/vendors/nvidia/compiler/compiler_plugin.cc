@@ -889,6 +889,10 @@ std::string BuildCompilerSdkVersion() {
       // operand under diffusion + FP32 activations + FP16_ATTENTION
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC",
+      // core (default/unset), stats, stats1, native, or native32: lower
+      // matched 4-D GroupNorm cores on the [N, C, H, W] tensor under FP16
+      // islands (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

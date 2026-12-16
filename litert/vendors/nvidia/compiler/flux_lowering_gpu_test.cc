@@ -91,6 +91,7 @@ using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
+using ::litert::nvidia::flux_test::kGroupNorm;
 using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kNchwTwins;
@@ -2000,6 +2001,132 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
           label.c_str(), psnr, built->engine.size());
       std::fflush(stdout);
       EXPECT_GE(psnr, 50.0);
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, GroupNormResnetBlockMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  constexpr int32_t kSize = 32;
+  constexpr int32_t kChannels = 128;
+  constexpr int32_t kGroups = 32;
+
+  ResnetBlockOptions norm_first;
+  norm_first.stem_convolution = false;
+  norm_first.residual = false;
+  struct Case {
+    const char* name;
+    int32_t in_channels;
+    int32_t groups;
+    ResnetBlockOptions options;
+    float mean;
+    float spread;
+    bool constant_group;
+    const char* twins;
+  };
+  const Case cases[] = {
+      {"block", 32, kGroups, {}, 0.0f, 1.0f, false, nullptr},
+      {"block twins", 32, kGroups, {}, 0.0f, 1.0f, false, "1"},
+      {"block single group", 32, 1, {}, 0.0f, 1.0f, false, nullptr},
+      {"norm first", kChannels, kGroups, norm_first, 0.0f, 1.0f, false,
+       nullptr},
+      {"norm first mean 10 sigma", kChannels, kGroups, norm_first, 10.0f, 1.0f,
+       false, nullptr},
+      {"norm first mean 100 sigma", kChannels, kGroups, norm_first, 100.0f,
+       1.0f, false, nullptr},
+      {"norm first mean 1000 sigma", kChannels, kGroups, norm_first, 1000.0f,
+       1.0f, false, nullptr},
+      {"norm first spread 1000", kChannels, kGroups, norm_first, 0.0f,
+       1000.0f / 6.0f, false, nullptr},
+      {"norm first constant group", kChannels, kGroups, norm_first, 0.5f, 1.0f,
+       true, nullptr},
+  };
+
+  for (const Case& c : cases) {
+    ResnetBlockGraph graph(kSize, c.in_channels, kChannels, c.groups,
+                           c.options);
+    std::vector<float> input = PseudoNormal(graph.InputElements(), 12345u);
+    for (float& value : input) {
+      value = c.mean + c.spread * value;
+    }
+    if (c.constant_group) {
+      const int32_t per_group = c.in_channels / c.groups;
+      for (size_t p = 0; p < static_cast<size_t>(kSize) * kSize; ++p) {
+        for (int32_t ch = 0; ch < per_group; ++ch) {
+          input[p * c.in_channels + ch] = 3.0f;
+        }
+      }
+    }
+    // Baseline: the FP32 lowering (FP16_ISLANDS=0).
+    std::vector<float> fp32_baseline;
+    {
+      ScopedTestEnv islands_off(kFp16Islands, "0");
+      ScopedTestEnv twins_off(kNchwTwins, nullptr);
+      ScopedTestEnv gn_off(kGroupNorm, nullptr);
+      ASSERT_TRUE(graph.AllOpsSupported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, graph.OutputElements(), &fp32_baseline);
+      ASSERT_FALSE(HasFatalFailure());
+    }
+
+    struct Mode {
+      const char* name;
+      bool gate;
+    };
+    const Mode modes[] = {
+        {"stats", true},
+        {"stats1", false},
+        {"native", false},
+        {"native32", true},
+    };
+    for (const Mode& m : modes) {
+      const std::string label =
+          std::string("group_norm ") + c.name + " mode=" + m.name;
+      SCOPED_TRACE(label);
+      ScopedTestEnv islands_on(kFp16Islands, nullptr);
+      ScopedTestEnv twins_env(kNchwTwins, c.twins);
+      ScopedTestEnv gn_env(kGroupNorm, m.name);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, fp32_baseline.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      if (m.gate) {
+        CheckAgainstReference(label, actual, fp32_baseline, kFp16RelTol);
+        const double psnr = PsnrDb(actual, fp32_baseline);
+        std::printf(
+            "FLUX_GPU_CHECK case=\"%s\" psnr_db=%.2f limit_db=50 "
+            "plan_bytes=%zu\n",
+            label.c_str(), psnr, built->engine.size());
+        std::fflush(stdout);
+        EXPECT_GE(psnr, 50.0);
+      } else {
+        size_t non_finite = 0;
+        float max_abs_ref = 0.0f;
+        float max_abs_err = 0.0f;
+        for (size_t i = 0; i < fp32_baseline.size(); ++i) {
+          max_abs_ref = std::max(max_abs_ref, std::fabs(fp32_baseline[i]));
+          if (!std::isfinite(actual[i])) {
+            ++non_finite;
+            continue;
+          }
+          max_abs_err =
+              std::max(max_abs_err, std::fabs(actual[i] - fp32_baseline[i]));
+        }
+        const float rel_err =
+            max_abs_ref > 0.0f ? max_abs_err / max_abs_ref : 0.0f;
+        const double psnr =
+            non_finite == 0 ? PsnrDb(actual, fp32_baseline) : 0.0;
+        std::printf(
+            "FLUX_GPU_CHECK case=\"%s\" report_only=1 max_abs_ref=%.6g "
+            "max_abs_err=%.6g rel_err=%.6g psnr_db=%.2f non_finite=%zu "
+            "plan_bytes=%zu\n",
+            label.c_str(), max_abs_ref, max_abs_err, rel_err, psnr, non_finite,
+            built->engine.size());
+        std::fflush(stdout);
+      }
     }
   }
 }

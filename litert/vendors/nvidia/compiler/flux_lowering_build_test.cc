@@ -83,6 +83,7 @@ using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
+using ::litert::nvidia::flux_test::kGroupNorm;
 using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kNchwTwins;
@@ -2804,6 +2805,183 @@ TEST(FluxLoweringBuildTest, Fp16RuntimeFcDecoderAttentionBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, base_plan)
           << (with_bias ? "with_bias" : "with_relu");
+    }
+  }
+}
+
+// W1d: LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM=stats|stats1|native|native32
+// lowers matched 4-D GroupNorm cores on [N, C, H, W] under FP16 islands.
+TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv islands_env(kFp16Islands, nullptr);
+
+  struct GroupNormCase {
+    const char* name;
+    int32_t in_channels;
+    int32_t channels;
+    int32_t groups;
+    ResnetBlockOptions options;
+  };
+  ResnetBlockOptions keeps_dims;
+  keeps_dims.variance_keeps_dims = true;
+  ResnetBlockOptions no_stem;
+  no_stem.stem_convolution = false;
+  ResnetBlockOptions upsample_nchw;
+  upsample_nchw.upsample = true;
+  upsample_nchw.nchw_output = true;
+  const GroupNormCase cases[] = {
+      {"export form", 32, 128, 32, {}},
+      {"variance keeps dims", 32, 128, 32, keeps_dims},
+      {"no stem", 128, 128, 32, no_stem},
+      {"upsample nchw", 32, 128, 32, upsample_nchw},
+      {"single group", 32, 64, 1, {}},
+      {"instance groups", 32, 64, 64, {}},
+  };
+
+  for (const GroupNormCase& c : cases) {
+    ResnetBlockGraph graph(/*size=*/32, c.in_channels, c.channels, c.groups,
+                           c.options);
+    ASSERT_TRUE(graph.AllOpsSupported()) << c.name;
+    for (const char* twins : {static_cast<const char*>(nullptr), "1"}) {
+      ScopedTestEnv twins_env(kNchwTwins, twins);
+      std::vector<uint8_t> unset_plan;
+      {
+        ScopedTestEnv gn_env(kGroupNorm, nullptr);
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue())
+            << c.name << ": " << built.Error().Message();
+        ASSERT_FALSE(built->engine.empty());
+        unset_plan = std::move(built->engine);
+        std::printf(
+            "FLUX_BUILD_CHECK case=\"group_norm %s twins=%s mode=<unset>\" "
+            "plan_bytes=%zu fingerprint=%016llx\n",
+            c.name, Printable(twins).c_str(), unset_plan.size(),
+            static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+        std::fflush(stdout);
+      }
+      // "core" and unrecognized values are byte-identical to unset.
+      for (const char* off : {"core", "unknown"}) {
+        ScopedTestEnv gn_env(kGroupNorm, off);
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue())
+            << c.name << " mode=" << off << ": " << built.Error().Message();
+        EXPECT_EQ(built->engine, unset_plan) << c.name << " mode=" << off;
+      }
+      // All four spatial modes build cleanly and differ from core.
+      for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+        ScopedTestEnv gn_env(kGroupNorm, mode);
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue())
+            << c.name << " twins=" << Printable(twins) << " mode=" << mode
+            << ": " << built.Error().Message();
+        ASSERT_FALSE(built->engine.empty());
+        EXPECT_NE(built->engine, unset_plan)
+            << c.name << " twins=" << Printable(twins) << " mode=" << mode;
+        std::printf(
+            "FLUX_BUILD_CHECK case=\"group_norm %s twins=%s mode=%s\" "
+            "plan_bytes=%zu fingerprint=%016llx\n",
+            c.name, Printable(twins).c_str(), mode, built->engine.size(),
+            static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+        std::fflush(stdout);
+      }
+    }
+  }
+
+  // A second consumer on the norm core's output rejects spatial GroupNorm and
+  // keeps the reshaped core plan for every mode.
+  {
+    ResnetBlockOptions extra_consumer;
+    extra_consumer.norm_core_extra_consumer = true;
+    ResnetBlockGraph graph(/*size=*/16, /*in_channels=*/16, /*channels=*/32,
+                           /*groups=*/8, extra_consumer);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv gn_env(kGroupNorm, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+    }
+    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+      ScopedTestEnv gn_env(kGroupNorm, mode);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan) << "extra_consumer mode=" << mode;
+    }
+  }
+
+  // FP16_ISLANDS=0, 16-bit activations, other policies, and graphs without an
+  // FP16 convolution leave every spatial mode byte-identical to unset.
+  ResnetBlockGraph block(/*size=*/16, /*in_channels=*/16, /*channels=*/32,
+                         /*groups=*/8);
+  {
+    ScopedTestEnv islands_off(kFp16Islands, "0");
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv gn_env(kGroupNorm, nullptr);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+      ScopedTestEnv gn_env(kGroupNorm, mode);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base) << "islands=0 mode=" << mode;
+    }
+  }
+  for (const char* act : {"1", "bf16"}) {
+    ScopedTestEnv act_override(kActivations, act);
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv gn_env(kGroupNorm, nullptr);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+      ScopedTestEnv gn_env(kGroupNorm, mode);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base) << "act=" << act << " mode=" << mode;
+    }
+  }
+  {
+    ScopedTestEnv other_policy(kPolicy, "all");
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv gn_env(kGroupNorm, nullptr);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+      ScopedTestEnv gn_env(kGroupNorm, mode);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base) << "policy=all mode=" << mode;
+    }
+  }
+  {
+    ResnetBlockOptions no_conv;
+    no_conv.stem_convolution = false;
+    no_conv.convolution = false;
+    no_conv.residual = false;
+    ResnetBlockGraph norm_only(/*size=*/16, /*in_channels=*/32, /*channels=*/32,
+                               /*groups=*/8, no_conv);
+    std::vector<uint8_t> base;
+    {
+      ScopedTestEnv gn_env(kGroupNorm, nullptr);
+      auto built = norm_only.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base = std::move(built->engine);
+    }
+    for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+      ScopedTestEnv gn_env(kGroupNorm, mode);
+      auto built = norm_only.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base) << "no_conv mode=" << mode;
     }
   }
 }

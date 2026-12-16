@@ -125,6 +125,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` | `1` (on) | `0` to disable, `1` or `2` | Direct `FLOAT8_E4M3FN` constant FCs with runtime `FLOAT32` input and no static FP8 Q/DQ chain, FP32/BF16 activations | Enabled by default as `1` (schema v12), see "Dynamic Per-Row FP8 Inputs" below: dynamically quantizes each activation row by `s = max(max|x_row| / 448, 1e-12)` into TensorRT Q/DQ FP8 matmul with unit activation scale and rescales output rows by `s`, with one TensorRT quantize per input tensor (`1`) or one per FC (`2`). Set to `0` to roll back; FP16 activations, static Q/DQ chains, and other policies are unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` | unset (off) | `1` or `2` to enable | Constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs with at least `2^16` weight elements, runtime `FLOAT32` input, FP32 activations | Candidate, see "Dynamic INT8 Products" below: host-requantizes weights per row to symmetric INT8 `[-127, 127]`, dynamically quantizes each activation row by `a = max(max|x_row| / 127, 1e-12)` once per input tensor, and runs TensorRT Q/DQ INT8 matmul (`1`: all eligible FCs; `2`: shared-input FCs only). Takes precedence over FP8 lowerings; bypasses preceding static FP8 Q/DQ pairs when every consumer is taken. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC` | unset (off) | `1` to enable | Runtime `FLOAT32` `FULLY_CONNECTED` whose weights are a runtime rank-2 `FLOAT32` tensor `[rows, cols]`, no bias, no fused activation, FP32 activations, `FP16_ATTENTION` enabled | Candidate: computes runtime-weight `FULLY_CONNECTED` (such as an image decoder attention score product `QK^T`) in FP16 with `GEMM_SHIFT` scaling (`2^-k` on the weight operand, `2^k` after casting back to FP32), matching `FP16_ATTENTION` on `BATCH_MATMUL`. Logs `diffusion FP16 runtime FC: fcs=<n>` when engaged. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM` | unset (`core`) | `core`, `stats`, `stats1`, `native`, `native32` | Matched 4-D GroupNorm cores (`[N, C, H, W] -> [N, G, C/G, H*W] -> core over {2, 3} -> [N, C, H, W]`) under FP16 islands | Candidate, see "4-D Spatial GroupNorm" below: lowers matched GroupNorm cores directly on the 4-D `[N, C, H, W]` tensor (`stats`: exact two-pass FP32 channel-then-group stats; `stats1`: single-pass FP32 `E[x^2] - E[x]^2`; `native`: TensorRT `INormalizationLayer` on `x` as-is; `native32`: FP32 `INormalizationLayer`). Unset/`core` keeps the reshaped norm core. |
 
 ### FP16 Islands (default on, schema v11)
 
@@ -150,7 +151,7 @@ that has such a convolution:
   output; no op of the chain may state a fused activation; a statistic
   reduces at most `2^30` elements. The squares are never
   formed in FP16. The compile log reports
-  `diffusion norm cores: matched=<k> rsqrt=<n>`; an unmatched norm still
+  `diffusion norm cores: matched=<k> rsqrt=<n> spatial=<s>`; an unmatched norm still
   computes correctly, in FP32 from its first `MEAN` on.
 - **Elementwise ops** with an island value compute in FP16 only where the
   result cannot overflow beyond what an FP16 convolution result already can:
@@ -177,6 +178,33 @@ that has such a convolution:
 Promoted to default ON in `kDiffusionLoweringVersion = 11`; setting
 `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=0` rolls back to the pre-island
 plan.
+
+### 4-D Spatial GroupNorm (candidate, default off)
+
+When a matched norm core under FP16 islands is wrapped by
+`x [N, C, H, W] -> RESHAPE [N, G, C/G, H*W] -> core over axes {2, 3} -> RESHAPE [N, C, H, W]`
+(where `a` is read only by the core and the core's output has only the trailing
+`RESHAPE` as consumer), setting `LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM`
+absorbs both `RESHAPE` ops and lowers the GroupNorm directly on the 4-D tensor
+`x` (reporting `spatial=<n>` on the `diffusion norm cores` log line):
+
+- unset or `core`: keeps the reshaped norm core (`spatial=0`).
+- `stats`: computes per-channel FP32 mean `mu_c` and variance `var_c` over
+  spatial axes `{2, 3}`, combines channels within each group on `[N, G, C/G]`
+  as `m_g = mean_c(mu_c)` and `v_g = mean_c(var_c + (mu_c - m_g)^2)` (exact, no
+  cancellation), broadcasts `r_g = 1/sqrt(v_g + eps)` and `b_g = -m_g * r_g` to
+  `[N, C, 1, 1]`, and applies `Cast(kHALF)(Cast32(x) * r_c + b_c)`.
+- `stats1`: single statistics pass `q_c = mean(Cast32(x)^2)` with
+  `v_g = max(mean_c(q_c) - m_g^2, 0)`.
+- `native`: TensorRT `INormalizationLayer` (`addNormalization` with `[1, G, 1, 1]`
+  ones/zeros, `setNbGroups(G)`, `setEpsilon(eps)`) directly on `x` as it is
+  (`kHALF` in an island).
+- `native32`: casts `x` to `kFLOAT`, runs the same `INormalizationLayer`, and
+  casts the output to `kHALF`.
+
+All four spatial modes record the same island output bound as the core and
+compose with `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS=1`. The switch does
+not change `kDiffusionLoweringVersion`.
 
 ### NCHW Twins (candidate, default off)
 

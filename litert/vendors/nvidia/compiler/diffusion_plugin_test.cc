@@ -491,6 +491,23 @@ TEST_F(DiffusionPluginTest, Fp16RuntimeFcVariableChangesTheCacheKey) {
   EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
 }
 
+TEST_F(DiffusionPluginTest, GroupNormVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_var(litert::nvidia::kDiffusionGroupNormEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::vector<std::string> keys = {base};
+  for (const char* val : {"core", "stats", "stats1", "native", "native32"}) {
+    ScopedEnv s(litert::nvidia::kDiffusionGroupNormEnv, val);
+    keys.push_back(SdkVersion("diffusion", aot_dir.c_str()));
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (size_t j = i + 1; j < keys.size(); ++j) {
+      EXPECT_NE(keys[i], keys[j]) << "i=" << i << " j=" << j;
+    }
+  }
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
 TEST_F(DiffusionPluginTest, DiffusionPolicyMarksBytecodeToShareProcessArena) {
   const std::vector<uint8_t> diffusion_bytes =
       CompileSimpleAdd("diffusion", nullptr);

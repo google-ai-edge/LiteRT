@@ -2870,5 +2870,201 @@ TEST(Fp16RuntimeFcTest, PredicateRequiresDiffusionFp32AttnSwitchAndFacts) {
   }
 }
 
+TEST(DiffusionGroupNormTest, PlanModeFollowsSwitchAndIslandsGate) {
+  using Mode = DiffusionGroupNormMode;
+  const auto fp32 = DiffusionActivations::kFloat32;
+
+  // Unset, empty, "core", and unknown values keep kCore.
+  for (const char* core_val :
+       {static_cast<const char*>(nullptr), "", "core", "0", "1", "unknown"}) {
+    EXPECT_EQ(
+        PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, core_val),
+        Mode::kCore)
+        << (core_val == nullptr ? "<unset>" : core_val);
+  }
+
+  // The four spatial modes activate under diffusion + FP32 + FP16_CONV +
+  // FP16_ISLANDS.
+  EXPECT_EQ(
+      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "stats"),
+      Mode::kStats);
+  EXPECT_EQ(
+      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "stats1"),
+      Mode::kStats1);
+  EXPECT_EQ(
+      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "native"),
+      Mode::kNative);
+  EXPECT_EQ(
+      PlanDiffusionGroupNorm("diffusion", fp32, nullptr, nullptr, "native32"),
+      Mode::kNative32);
+
+  // Disabled when FP16_ISLANDS=0, FP16_CONV=0, 16-bit activations, or other
+  // policies.
+  for (const char* mode : {"stats", "stats1", "native", "native32"}) {
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, nullptr, "0", mode),
+              Mode::kCore)
+        << mode;
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", fp32, "0", nullptr, mode),
+              Mode::kCore)
+        << mode;
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", DiffusionActivations::kFp16,
+                                     nullptr, nullptr, mode),
+              Mode::kCore)
+        << mode;
+    EXPECT_EQ(PlanDiffusionGroupNorm("diffusion", DiffusionActivations::kBf16,
+                                     nullptr, nullptr, mode),
+              Mode::kCore)
+        << mode;
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+      EXPECT_EQ(PlanDiffusionGroupNorm(policy, fp32, nullptr, nullptr, mode),
+                Mode::kCore)
+          << mode;
+    }
+  }
+}
+
+DiffusionSpatialGroupNormFacts ValidSpatialGroupNormFacts() {
+  DiffusionSpatialGroupNormFacts facts;
+  facts.ops_in_order = true;
+  facts.static_float32 = true;
+  facts.input_runtime = true;
+  facts.x_dims = {1, 512, 32, 32};
+  facts.a_dims = {1, 32, 16, 1024};
+  facts.out_dims = {1, 512, 32, 32};
+  facts.core_axes_mask = (uint32_t{1} << 2) | (uint32_t{1} << 3);
+  facts.lead_output_uses = 2;
+  facts.core_input_uses = 2;
+  facts.apply_output_uses = 1;
+  return facts;
+}
+
+TEST(DiffusionGroupNormTest, SpatialPredicateAcceptsValidShapesAndGroups) {
+  // Standard 32-group GroupNorm.
+  EXPECT_THAT(AcceptsDiffusionSpatialGroupNorm(ValidSpatialGroupNormFacts()),
+              Optional(DiffusionSpatialGroupNormPlan{32, 16}));
+
+  // Single group (G = 1), instance norm (G = C), batch N > 1, non-square HxW,
+  // and SQUARED_DIFFERENCE core (3 input uses).
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {2, 64, 16, 24};
+    f.a_dims = {2, 1, 64, 384};
+    f.out_dims = f.x_dims;
+    f.lead_output_uses = 3;
+    f.core_input_uses = 3;
+    EXPECT_THAT(AcceptsDiffusionSpatialGroupNorm(f),
+                Optional(DiffusionSpatialGroupNormPlan{1, 64}));
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 128, 8, 8};
+    f.a_dims = {1, 128, 1, 64};
+    f.out_dims = f.x_dims;
+    EXPECT_THAT(AcceptsDiffusionSpatialGroupNorm(f),
+                Optional(DiffusionSpatialGroupNormPlan{128, 1}));
+  }
+}
+
+TEST(DiffusionGroupNormTest, SpatialPredicateRejectsMismatchesAndExtraUses) {
+  // Wrong axes.
+  for (const uint32_t bad_axes :
+       {uint32_t{0}, uint32_t{1} << 2, uint32_t{1} << 3,
+        (uint32_t{1} << 1) | (uint32_t{1} << 2) | (uint32_t{1} << 3)}) {
+    auto f = ValidSpatialGroupNormFacts();
+    f.core_axes_mask = bad_axes;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt) << bad_axes;
+  }
+
+  // Shape mismatches: N, G*(C/G) != C, H*W != a[3], trailing RESHAPE != x,
+  // non-4D tensors, non-positive dims, and H*W overflow.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.a_dims = {2, 32, 16, 1024};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.a_dims = {1, 16, 16, 1024};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.a_dims = {1, 32, 16, 512};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.out_dims = {1, 32, 32, 512};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.out_dims = {1, 512, 1024};
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 512, 1024};
+    f.out_dims = f.x_dims;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 512, 0, 32};
+    f.a_dims = {1, 32, 16, 0};
+    f.out_dims = f.x_dims;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.x_dims = {1, 4, int64_t{1} << 40, int64_t{1} << 40};
+    f.a_dims = {1, 2, 2, 1};
+    f.out_dims = f.x_dims;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+
+  // Second consumer of the core's output, or core output is a subgraph output.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.apply_output_uses = 2;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.apply_output_is_subgraph_output = true;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+
+  // Extra consumer of the leading RESHAPE's output, or it is a subgraph output.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.lead_output_uses = 3;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.lead_output_is_subgraph_output = true;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+
+  // Ordering, dtype, runtime flags.
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.ops_in_order = false;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.static_float32 = false;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+  {
+    auto f = ValidSpatialGroupNormFacts();
+    f.input_runtime = false;
+    EXPECT_EQ(AcceptsDiffusionSpatialGroupNorm(f), std::nullopt);
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

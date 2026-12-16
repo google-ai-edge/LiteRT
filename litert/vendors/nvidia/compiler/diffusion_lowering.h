@@ -1847,6 +1847,121 @@ inline bool AcceptsDiffusionNormCore(const DiffusionNormCoreFacts& facts) {
          facts.tail_uses == 1 && facts.rsqrt_uses == 1;
 }
 
+// Candidate switch (default OFF; unset or "core" keeps the reshaped norm core):
+// lowers a matched 4-D GroupNorm (RESHAPE [N, C, H, W] -> [N, G, C/G, H*W] ->
+// norm core over axes {2, 3} -> RESHAPE [N, C, H, W]) directly on the 4-D
+// tensor without forming the channel-major view.
+inline constexpr char kDiffusionGroupNormEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM";
+
+enum class DiffusionGroupNormMode {
+  // Unset, empty, "core", or unrecognized: keep the reshaped norm core.
+  kCore,
+  // Exact two-pass FP32 channel-then-group statistics on the 4-D tensor.
+  kStats,
+  // Single-pass FP32 E[x^2] - E[x]^2 channel-then-group statistics on 4-D.
+  kStats1,
+  // TensorRT INormalizationLayer directly on x (kHALF in an island).
+  kNative,
+  // Cast(kFLOAT) -> TensorRT INormalizationLayer -> Cast(kHALF).
+  kNative32,
+};
+
+inline DiffusionGroupNormMode PlanDiffusionGroupNorm(
+    const char* policy, DiffusionActivations activations,
+    const char* fp16_conv_env, const char* fp16_islands_env,
+    const char* env_value) {
+  if (!UseDiffusionFp16Islands(policy, activations, fp16_conv_env,
+                               fp16_islands_env) ||
+      env_value == nullptr || env_value[0] == '\0') {
+    return DiffusionGroupNormMode::kCore;
+  }
+  if (std::strcmp(env_value, "stats") == 0) {
+    return DiffusionGroupNormMode::kStats;
+  }
+  if (std::strcmp(env_value, "stats1") == 0) {
+    return DiffusionGroupNormMode::kStats1;
+  }
+  if (std::strcmp(env_value, "native") == 0) {
+    return DiffusionGroupNormMode::kNative;
+  }
+  if (std::strcmp(env_value, "native32") == 0) {
+    return DiffusionGroupNormMode::kNative32;
+  }
+  return DiffusionGroupNormMode::kCore;
+}
+
+// What AcceptsDiffusionSpatialGroupNorm needs to know of the RESHAPEs wrapping
+// a matched norm core:
+//   x [N, C, H, W] -> lead RESHAPE -> a [N, G, C/G, H*W]
+//                  -> norm core over axes {2, 3} -> o
+//                  -> trail RESHAPE -> y [N, C, H, W]
+struct DiffusionSpatialGroupNormFacts {
+  bool ops_in_order = false;
+  bool static_float32 = false;
+  bool input_runtime = false;
+  std::vector<int64_t> x_dims;
+  std::vector<int64_t> a_dims;
+  std::vector<int64_t> out_dims;
+  uint32_t core_axes_mask = 0;
+  size_t lead_output_uses = 0;
+  size_t core_input_uses = 0;
+  bool lead_output_is_subgraph_output = false;
+  size_t apply_output_uses = 0;
+  bool apply_output_is_subgraph_output = false;
+};
+
+struct DiffusionSpatialGroupNormPlan {
+  int64_t groups = 0;
+  int64_t channels_per_group = 0;
+
+  friend bool operator==(const DiffusionSpatialGroupNormPlan& a,
+                         const DiffusionSpatialGroupNormPlan& b) {
+    return a.groups == b.groups && a.channels_per_group == b.channels_per_group;
+  }
+};
+
+inline std::optional<DiffusionSpatialGroupNormPlan>
+AcceptsDiffusionSpatialGroupNorm(const DiffusionSpatialGroupNormFacts& facts) {
+  if (!facts.ops_in_order || !facts.static_float32 || !facts.input_runtime) {
+    return std::nullopt;
+  }
+  if (facts.core_axes_mask != ((uint32_t{1} << 2) | (uint32_t{1} << 3))) {
+    return std::nullopt;
+  }
+  if (facts.lead_output_is_subgraph_output ||
+      facts.apply_output_is_subgraph_output || facts.core_input_uses == 0 ||
+      facts.lead_output_uses != facts.core_input_uses ||
+      facts.apply_output_uses != 1) {
+    return std::nullopt;
+  }
+  if (facts.x_dims.size() != 4 || facts.a_dims.size() != 4 ||
+      facts.out_dims != facts.x_dims) {
+    return std::nullopt;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (facts.x_dims[i] <= 0 || facts.a_dims[i] <= 0) {
+      return std::nullopt;
+    }
+  }
+  const int64_t n = facts.x_dims[0];
+  const int64_t c = facts.x_dims[1];
+  const int64_t h = facts.x_dims[2];
+  const int64_t w = facts.x_dims[3];
+  const int64_t groups = facts.a_dims[1];
+  const int64_t c_per_g = facts.a_dims[2];
+  if (facts.a_dims[0] != n) {
+    return std::nullopt;
+  }
+  if (c % groups != 0 || c / groups != c_per_g) {
+    return std::nullopt;
+  }
+  if (h > std::numeric_limits<int64_t>::max() / w || facts.a_dims[3] != h * w) {
+    return std::nullopt;
+  }
+  return DiffusionSpatialGroupNormPlan{groups, c_per_g};
+}
+
 // Candidate switch (default OFF; "1" turns it on): NCHW twins. A model for
 // this plugin is NHWC, a TensorRT convolution is NCHW, and an image decoder
 // export writes its group norm in NCHW between a TRANSPOSE to NCHW and one
