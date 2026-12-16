@@ -2118,6 +2118,7 @@ cc_test(
         "//litert/c/internal:litert_compiler_context",
         "//litert/vendors/c:litert_compiler_plugin",
         "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
     ],
 )
