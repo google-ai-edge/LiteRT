@@ -4745,6 +4745,111 @@ class MaskedAttentionGraph {
   std::vector<LiteRtOpT*> ops_;
 };
 
+// Two private static FP8 QUANTIZE -> DEQUANTIZE -> direct FP8 FULLY_CONNECTED
+// chains in one subgraph: one wide (wide_rows > cols) and one narrow
+// (narrow_rows <= cols). When `share_source_input` is true, both private Q/DQ
+// pairs read the same input tensor (so input_fc_consumers == 2 for both).
+class WideAndNarrowFp8QdqGraph {
+ public:
+  WideAndNarrowFp8QdqGraph(int32_t tokens, int32_t wide_rows,
+                           int32_t narrow_rows, int32_t columns,
+                           bool share_source_input = false,
+                           float act_scale = 0.25f)
+      : wide_weights_(static_cast<size_t>(wide_rows) * columns),
+        narrow_weights_(static_cast<size_t>(narrow_rows) * columns) {
+    auto fill_fp8 = [](std::vector<uint8_t>& buf, uint8_t seed) {
+      for (size_t i = 0; i < buf.size(); ++i) {
+        uint8_t b = static_cast<uint8_t>((i * 29 + seed) & 0xFFu);
+        if ((b & 0x7Fu) == 0x7Fu) b &= 0xFEu;
+        buf[i] = b;
+      }
+    };
+    fill_fp8(wide_weights_, 7);
+    fill_fp8(narrow_weights_, 19);
+
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& in_a = graph.EmplaceTensor();
+    in_a.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    in_a.SetName("in_a");
+    graph.Inputs().push_back(&in_a);
+
+    LiteRtTensorT* in_b_ptr = &in_a;
+    if (!share_source_input) {
+      auto& in_b = graph.EmplaceTensor();
+      in_b.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, tokens, columns}));
+      in_b.SetName("in_b");
+      graph.Inputs().push_back(&in_b);
+      in_b_ptr = &in_b;
+    }
+
+    auto add_chain = [&](LiteRtTensorT& src, int32_t rows,
+                         const std::vector<uint8_t>& w_bytes,
+                         const std::string& tag) {
+      auto& q_act = graph.EmplaceTensor();
+      q_act.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN,
+                                         {1, tokens, columns}));
+      q_act.SetName("q_" + tag);
+      q_act.SetQarams(MakePerTensorQuantization(act_scale, /*zero_point=*/0));
+      auto& q_op = graph.EmplaceOp();
+      q_op.SetOpCode(kLiteRtOpCodeTflQuantize);
+      litert::internal::AttachInput(&src, q_op);
+      litert::internal::AttachOutput(&q_act, q_op);
+
+      auto& dq_act = graph.EmplaceTensor();
+      dq_act.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                          {1, tokens, columns}));
+      dq_act.SetName("dq_" + tag);
+      auto& dq_op = graph.EmplaceOp();
+      dq_op.SetOpCode(kLiteRtOpCodeTflDequantize);
+      litert::internal::AttachInput(&q_act, dq_op);
+      litert::internal::AttachOutput(&dq_act, dq_op);
+
+      auto& weights = graph.EmplaceTensor();
+      weights.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN,
+                                           {rows, columns}));
+      weights.SetName("w_" + tag);
+      SetWeightsFromUnownedBuffer(
+          weights.Weights(),
+          litert::BufferRef<uint8_t>(w_bytes.data(), w_bytes.size()));
+      weights.SetQarams(MakePerTensorQuantization(0.001f, /*zero_point=*/0));
+
+      auto& out = graph.EmplaceTensor();
+      out.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, rows}));
+      out.SetName("out_" + tag);
+      graph.Outputs().push_back(&out);
+
+      auto& fc = graph.EmplaceOp();
+      fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+      tflite::FullyConnectedOptionsT fc_options;
+      fc_options.keep_num_dims = true;
+      tflite::BuiltinOptionsUnion options;
+      options.Set(std::move(fc_options));
+      litert::internal::SetTflOptions(fc, std::move(options));
+      litert::internal::AttachInput(&dq_act, fc);
+      litert::internal::AttachInput(&weights, fc);
+      litert::internal::AttachOutput(&out, fc);
+    };
+
+    add_chain(in_a, wide_rows, wide_weights_, "wide");
+    add_chain(*in_b_ptr, narrow_rows, narrow_weights_, "narrow");
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  std::vector<uint8_t> wide_weights_;
+  std::vector<uint8_t> narrow_weights_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+};
+
 // A fingerprint of a serialized plan (FNV-1a, 64 bits), for the lines by
 // which two builds of one graph are compared across binaries.
 inline uint64_t PlanFingerprint(const std::vector<uint8_t>& plan) {

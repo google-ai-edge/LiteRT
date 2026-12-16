@@ -3288,4 +3288,87 @@ TEST(FluxLoweringBuildTest, NarrowProductsBuild) {
   }
 }
 
+TEST(FluxLoweringBuildTest, Fp8QdqNarrowFusesOnlyNarrowChain) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act(kActivations, nullptr);
+  ScopedTestEnv int8_env(kInt8Products, nullptr);
+  ScopedTestEnv np_env(kNarrowProducts, nullptr);
+  ScopedTestEnv shared_env(kFp8QdqShared, nullptr);
+
+  // (1) Independent inputs: one wide (512 x 256) and one narrow (256 x 256)
+  // private static FP8 Q/DQ chain. Unset fuses both, narrow fuses only the
+  // narrow chain, and 0 fuses neither.
+  {
+    litert::nvidia::flux_test::WideAndNarrowFp8QdqGraph graph(
+        /*tokens=*/32, /*wide_rows=*/512, /*narrow_rows=*/256,
+        /*columns=*/256, /*share_source_input=*/false);
+    std::vector<uint8_t> plan_unset;
+    std::vector<uint8_t> plan_narrow;
+    std::vector<uint8_t> plan_off;
+    {
+      ScopedTestEnv qdq(kFp8Qdq, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_unset = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"fp8_qdq_narrow independent qdq=<unset>\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          plan_unset.size(),
+          static_cast<unsigned long long>(PlanFingerprint(plan_unset)));
+      std::fflush(stdout);
+    }
+    {
+      ScopedTestEnv qdq(kFp8Qdq, "narrow");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_narrow = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"fp8_qdq_narrow independent qdq=narrow\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          plan_narrow.size(),
+          static_cast<unsigned long long>(PlanFingerprint(plan_narrow)));
+      std::fflush(stdout);
+    }
+    {
+      ScopedTestEnv qdq(kFp8Qdq, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_off = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"fp8_qdq_narrow independent qdq=0\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          plan_off.size(),
+          static_cast<unsigned long long>(PlanFingerprint(plan_off)));
+      std::fflush(stdout);
+    }
+    EXPECT_NE(plan_narrow, plan_unset);
+    EXPECT_NE(plan_narrow, plan_off);
+    EXPECT_NE(plan_unset, plan_off);
+  }
+
+  // (2) Shared source input feeding two private static FP8 Q/DQ pairs (both
+  // rows <= cols): input_fc_consumers == 2, so narrow fuses neither (matches
+  // FP8_QDQ=0).
+  {
+    litert::nvidia::flux_test::WideAndNarrowFp8QdqGraph shared_src(
+        /*tokens=*/32, /*wide_rows=*/256, /*narrow_rows=*/128,
+        /*columns=*/256, /*share_source_input=*/true);
+    std::vector<uint8_t> plan_narrow;
+    std::vector<uint8_t> plan_off;
+    {
+      ScopedTestEnv qdq(kFp8Qdq, "narrow");
+      auto built = shared_src.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_narrow = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv qdq(kFp8Qdq, "0");
+      auto built = shared_src.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_off = std::move(built->engine);
+    }
+    EXPECT_EQ(plan_narrow, plan_off);
+  }
+}
+
 }  // namespace

@@ -1454,6 +1454,65 @@ TEST(Fp8QdqTest, SharedChainNeedsEveryDequantizeUseToBeAProduct) {
   EXPECT_TRUE(accepts(single, "1"));
 }
 
+TEST(Fp8QdqTest, NarrowModePlansAndAcceptsOnlyPrivateNarrowProducts) {
+  using Mode = DiffusionFp8QdqMode;
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  const DiffusionActivations bf16 = DiffusionActivations::kBf16;
+  const DiffusionActivations fp16 = DiffusionActivations::kFp16;
+
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, nullptr), Mode::kAll);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, ""), Mode::kAll);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, "1"), Mode::kAll);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, "0"), Mode::kOff);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp32, "narrow"),
+            Mode::kNarrowOnly);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", bf16, "narrow"),
+            Mode::kNarrowOnly);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("diffusion", fp16, "narrow"), Mode::kOff);
+  EXPECT_EQ(PlanDiffusionFp8Qdq("all", fp32, "narrow"), Mode::kOff);
+  EXPECT_EQ(PlanDiffusionFp8Qdq(nullptr, fp32, "narrow"), Mode::kOff);
+  EXPECT_TRUE(UseDiffusionFp8Qdq("diffusion", fp32, "narrow"));
+  EXPECT_FALSE(UseDiffusionFp8Qdq("diffusion", fp16, "narrow"));
+  EXPECT_EQ(PlanDiffusionFp8QdqShared("diffusion", fp32, "narrow", "1"),
+            DiffusionFp8QdqShared::kOff);
+  EXPECT_EQ(PlanDiffusionFp8QdqShared("diffusion", fp32, "narrow", "2"),
+            DiffusionFp8QdqShared::kOff);
+
+  Fp8QdqActivationFacts facts;
+  facts.input_runtime_float32 = true;
+  facts.input_unquantized = true;
+  facts.quant_is_fp8 = true;
+  facts.quant_is_constant = false;
+  facts.quant_per_tensor = true;
+  facts.scale = 0.25f;
+  facts.zero_point = 0;
+  facts.dequant_output_float32 = true;
+  facts.dequant_output_unquantized = true;
+  facts.quant_uses = 1;
+  facts.dequant_uses = 1;
+  facts.dequant_fc_uses = 1;
+  facts.fc_is_narrow = true;
+
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", fp32, "narrow", facts));
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", bf16, "narrow", facts));
+
+  // Wide product is rejected under narrow, accepted under default/all.
+  Fp8QdqActivationFacts wide = facts;
+  wide.fc_is_narrow = false;
+  EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", fp32, "narrow", wide));
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", fp32, nullptr, wide));
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", fp32, "1", wide));
+
+  // Shared chain is rejected under narrow even with FP8_QDQ_SHARED=1 or 2.
+  Fp8QdqActivationFacts shared = facts;
+  shared.dequant_uses = 3;
+  shared.dequant_fc_uses = 3;
+  EXPECT_FALSE(
+      AcceptsFp8QdqActivation("diffusion", fp32, "narrow", shared, "1"));
+  EXPECT_FALSE(
+      AcceptsFp8QdqActivation("diffusion", fp32, "narrow", shared, "2"));
+}
+
 // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: default "1" under
 // diffusion + FP32/BF16 activations; "0" rolls back; "2" unchanged; FP16
 // activations and other policies decline.

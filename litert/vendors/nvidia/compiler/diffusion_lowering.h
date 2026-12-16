@@ -973,23 +973,44 @@ inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
 }
 
 // Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
-// rolls back): fuses a single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN
-// per-tensor symmetric) -> DEQUANTIZE(-> FLOAT32) activation chain feeding a
-// direct FLOAT8_E4M3FN constant FULLY_CONNECTED into TensorRT's Q/DQ FP8
-// matmul topology with no layers between the activation/weight dequantizes and
-// the MatrixMultiply.
+// rolls back; =narrow fuses only narrow private-input products): fuses a
+// single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->
+// DEQUANTIZE(-> FLOAT32) activation chain feeding a direct FLOAT8_E4M3FN
+// constant FULLY_CONNECTED into TensorRT's Q/DQ FP8 matmul topology with no
+// layers between the activation/weight dequantizes and the MatrixMultiply.
 inline constexpr char kDiffusionFp8QdqEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
+
+enum class DiffusionFp8QdqMode {
+  kOff,
+  kAll,
+  kNarrowOnly,
+};
+
+inline DiffusionFp8QdqMode PlanDiffusionFp8Qdq(const char* policy,
+                                               DiffusionActivations activations,
+                                               const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      !SupportsDiffusionFullRangeActivations(activations)) {
+    return DiffusionFp8QdqMode::kOff;
+  }
+  if (env_value == nullptr || env_value[0] == '\0') {
+    return DiffusionFp8QdqMode::kAll;
+  }
+  if (std::strcmp(env_value, "0") == 0) {
+    return DiffusionFp8QdqMode::kOff;
+  }
+  if (std::strcmp(env_value, "narrow") == 0) {
+    return DiffusionFp8QdqMode::kNarrowOnly;
+  }
+  return DiffusionFp8QdqMode::kAll;
+}
 
 inline bool UseDiffusionFp8Qdq(const char* policy,
                                DiffusionActivations activations,
                                const char* env_value) {
-  if (!IsDiffusionPartitionPolicy(policy) ||
-      !SupportsDiffusionFullRangeActivations(activations)) {
-    return false;
-  }
-  return env_value == nullptr || env_value[0] == '\0' ||
-         std::strcmp(env_value, "0") != 0;
+  return PlanDiffusionFp8Qdq(policy, activations, env_value) !=
+         DiffusionFp8QdqMode::kOff;
 }
 
 struct Fp8QdqActivationFacts {
@@ -1009,17 +1030,20 @@ struct Fp8QdqActivationFacts {
   size_t dequant_fc_uses = 0;
   bool quant_is_subgraph_output = false;
   bool dequant_is_subgraph_output = false;
+  // Whether the consuming FC satisfies IsNarrowDiffusionProduct (used when
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=narrow).
+  bool fc_is_narrow = true;
 };
 
 // Candidate switch (off unless "1" or "2"), acting only where
-// UseDiffusionFp8Qdq holds: a QUANTIZE -> DEQUANTIZE chain whose DEQUANTIZE
+// PlanDiffusionFp8Qdq is kAll: a QUANTIZE -> DEQUANTIZE chain whose DEQUANTIZE
 // feeds several direct FLOAT8_E4M3FN products and nothing else (q, k and v of
 // one attention stream) is fused into each of them, where the single-consumer
 // rule leaves all of them unfused.
 //   "1": one TensorRT quantize for the chain and a dequantize per product.
 //   "2": a quantize and a dequantize per product.
-// Any other value, another policy, 16-bit activations and FP8_QDQ=0 leave the
-// plan as it is without the variable.
+// Any other value, another policy, 16-bit activations, FP8_QDQ=0, and
+// FP8_QDQ=narrow leave the plan as it is without the variable.
 inline constexpr char kDiffusionFp8QdqSharedEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED";
 
@@ -1032,7 +1056,8 @@ enum class DiffusionFp8QdqShared {
 inline DiffusionFp8QdqShared PlanDiffusionFp8QdqShared(
     const char* policy, DiffusionActivations activations,
     const char* qdq_env_value, const char* shared_env_value) {
-  if (!UseDiffusionFp8Qdq(policy, activations, qdq_env_value) ||
+  if (PlanDiffusionFp8Qdq(policy, activations, qdq_env_value) !=
+          DiffusionFp8QdqMode::kAll ||
       shared_env_value == nullptr) {
     return DiffusionFp8QdqShared::kOff;
   }
@@ -1048,20 +1073,29 @@ inline DiffusionFp8QdqShared PlanDiffusionFp8QdqShared(
 // Whether the chain of `facts` is fused into the products behind it. Without
 // `shared_env_value` the DEQUANTIZE has one use; with it (see
 // kDiffusionFp8QdqSharedEnv) it may have several, when every one of them is
-// such a product: one other reader keeps the whole chain as it is.
+// such a product: one other reader keeps the whole chain as it is. Under
+// FP8_QDQ=narrow only private narrow products (dequant_uses == 1 and
+// fc_is_narrow) are fused.
 inline bool AcceptsFp8QdqActivation(const char* policy,
                                     DiffusionActivations activations,
                                     const char* env_value,
                                     const Fp8QdqActivationFacts& facts,
                                     const char* shared_env_value = nullptr) {
+  const DiffusionFp8QdqMode mode =
+      PlanDiffusionFp8Qdq(policy, activations, env_value);
+  if (mode == DiffusionFp8QdqMode::kOff) {
+    return false;
+  }
+  if (mode == DiffusionFp8QdqMode::kNarrowOnly && !facts.fc_is_narrow) {
+    return false;
+  }
   const bool shared = PlanDiffusionFp8QdqShared(policy, activations, env_value,
                                                 shared_env_value) !=
                       DiffusionFp8QdqShared::kOff;
   const bool dequant_feeds_products_only =
       facts.dequant_uses == 1 || (shared && facts.dequant_uses > 1 &&
                                   facts.dequant_uses == facts.dequant_fc_uses);
-  return UseDiffusionFp8Qdq(policy, activations, env_value) &&
-         facts.input_runtime_float32 && facts.input_unquantized &&
+  return facts.input_runtime_float32 && facts.input_unquantized &&
          facts.quant_is_fp8 && !facts.quant_is_constant &&
          facts.quant_per_tensor && facts.scale > 0.0f &&
          std::isfinite(facts.scale) && facts.zero_point == 0 &&

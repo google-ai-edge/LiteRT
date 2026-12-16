@@ -16348,14 +16348,19 @@ class TensorRtGraphBuilder {
   // Candidate N14: finds single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN
   // per-tensor symmetric) -> DEQUANTIZE(-> FLOAT32) chains feeding direct
   // FLOAT8_E4M3FN constant FULLY_CONNECTED ops under diffusion + FP32/BF16
-  // activations when LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1. Under
-  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED the DEQUANTIZE of a chain
-  // may feed several such ops, and nothing else: each of them is fused.
+  // activations when LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ is enabled (unset
+  // or non-zero; "narrow" restricts fusion to narrow private-input products
+  // with rows <= cols and a single FC consumer of the source tensor). Under
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED (when FP8_QDQ is not
+  // "narrow") the DEQUANTIZE of a chain may feed several such ops, and nothing
+  // else: each of them is fused.
   Expected<void> FindDiffusionFp8QdqChains(const Subgraph& subgraph) {
     const char* policy = std::getenv(kPartitionPolicyEnv);
     const char* env_value = std::getenv(kDiffusionFp8QdqEnv);
     const DiffusionActivations activations = CurrentDiffusionActivations();
-    if (!UseDiffusionFp8Qdq(policy, activations, env_value)) {
+    const DiffusionFp8QdqMode qdq_mode =
+        PlanDiffusionFp8Qdq(policy, activations, env_value);
+    if (qdq_mode == DiffusionFp8QdqMode::kOff) {
       return {};
     }
     const char* shared_env_value = std::getenv(kDiffusionFp8QdqSharedEnv);
@@ -16363,6 +16368,52 @@ class TensorRtGraphBuilder {
         PlanDiffusionFp8QdqShared(policy, activations, env_value,
                                   shared_env_value) ==
         DiffusionFp8QdqShared::kOneQuantize;
+    std::unordered_map<LiteRtTensor, size_t> fc_consumers_by_input;
+    if (qdq_mode == DiffusionFp8QdqMode::kNarrowOnly) {
+      for (const auto& op : subgraph.Ops()) {
+        if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
+            op_order_.count(op.Get()) == 0 ||
+            unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2) {
+          continue;
+        }
+        const size_t fc_ord = op_order_.at(op.Get());
+        Tensor source = op.Inputs()[0];
+        const auto dq_op = source.GetDefiningOp();
+        if (dq_op.HasValue() && dq_op->Code() == kLiteRtOpCodeTflDequantize &&
+            dq_op->Inputs().size() == 1 && dq_op->Outputs().size() == 1 &&
+            dq_op->Outputs()[0].Get() == source.Get()) {
+          const Tensor q_tensor = dq_op->Inputs()[0];
+          const auto q_op = q_tensor.GetDefiningOp();
+          if (q_op.HasValue() && q_op->Code() == kLiteRtOpCodeTflQuantize &&
+              q_op->Inputs().size() == 1 && q_op->Outputs().size() == 1 &&
+              q_op->Outputs()[0].Get() == q_tensor.Get()) {
+            const auto q_ord = op_order_.find(q_op->Get());
+            const auto dq_ord = op_order_.find(dq_op->Get());
+            const Tensor x_tensor = q_op->Inputs()[0];
+            bool q_scale_ok = false;
+            if (q_tensor.QTypeId() == kLiteRtQuantizationPerTensor) {
+              const auto q = q_tensor.PerTensorQuantization();
+              q_scale_ok =
+                  q.scale > 0.0f && std::isfinite(q.scale) && q.zero_point == 0;
+            }
+            if (q_ord != op_order_.end() && dq_ord != op_order_.end() &&
+                q_ord->second < dq_ord->second && dq_ord->second < fc_ord &&
+                unlowered_ops_.count(q_op->Get()) == 0 &&
+                unlowered_ops_.count(dq_op->Get()) == 0 &&
+                quant_regions_.count(q_op->Get()) == 0 &&
+                quant_regions_.count(dq_op->Get()) == 0 &&
+                !q_tensor.HasWeights() &&
+                q_tensor.ElementType() == litert::ElementType::Float8E4M3FN &&
+                q_scale_ok && !x_tensor.HasWeights() &&
+                x_tensor.ElementType() == litert::ElementType::Float32 &&
+                x_tensor.QTypeId() == kLiteRtQuantizationNone) {
+              source = x_tensor;
+            }
+          }
+        }
+        ++fc_consumers_by_input[source.Get()];
+      }
+    }
     // The DEQUANTIZE of each chain accepted in this pass, with the number of
     // its products found so far. The first product of a chain marks its
     // QUANTIZE and DEQUANTIZE as not lowered; the later ones find them here.
@@ -16448,6 +16499,14 @@ class TensorRtGraphBuilder {
           subgraph_outputs.count(q_tensor.Get()) != 0;
       facts.dequant_is_subgraph_output =
           subgraph_outputs.count(dq_out.Get()) != 0;
+      if (qdq_mode == DiffusionFp8QdqMode::kNarrowOnly) {
+        LITERT_ASSIGN_OR_RETURN(auto w_type, op.Inputs()[1].RankedTensorType());
+        const auto w_dims = w_type.Layout().Dimensions();
+        facts.fc_is_narrow =
+            w_dims.size() == 2 &&
+            IsNarrowDiffusionProduct(w_dims[0], w_dims[1],
+                                     fc_consumers_by_input[x_tensor.Get()]);
+      }
       if (!AcceptsFp8QdqActivation(policy, activations, env_value, facts,
                                    shared_env_value)) {
         continue;
