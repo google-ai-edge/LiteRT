@@ -14,15 +14,18 @@ lowering unchanged.
 When `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set:
 
 - **SDK version string**: appends `diffusion-schema=<n>` (currently
-  `kDiffusionLoweringVersion = 7` in `diffusion_lowering.h`) to the compiler
+  `kDiffusionLoweringVersion = 9` in `diffusion_lowering.h`) to the compiler
   plugin SDK version so compilation caches separate plans across lowering
   revisions. Other policies omit this suffix.
-- **Activations default to FP32**: when
+- **Activations default to FP32 (opt-in BF16)**: when
   `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS` is unset or empty, activations stay
   in FP32 so elementwise norms (`MEAN`, `SQUARED_DIFFERENCE`, `RSQRT`) do not
   overflow FP16 or lose precision in BF16. Setting
-  `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS` explicitly (`0`, `1`, or `bf16`)
-  overrides the default under every policy.
+  `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=bf16` enables full-range BF16
+  activations while keeping the diffusion FP8 Q/DQ, FP16 `CONV_2D`, folded
+  INT8, blockwise INT4, and FP16-constant lowerings active (and skipping
+  LLM-only CUDA GEMV plugins). Setting `0` or `1` overrides the default under
+  every policy.
 - **Self-contained plans**: weight-stripped shared-weight plans
   (`LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS`) and direct model-path AOT lookup
   (`LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH` / `G4MODEL`) are disabled so chunks
@@ -49,11 +52,12 @@ additionally accepts and lowers:
   not both true; lowers to a TensorRT `IResizeLayer` matching TFLite's
   coordinate transformation and rounding (`kASYMMETRIC`/`kFLOOR`,
   `kHALF_PIXEL`/`kHALF_UP`, or `kALIGN_CORNERS`/`kHALF_UP`).
-- **`CONV_2D` filter-type cast**: casts the NHWC-transposed input to the
-  filter's float type when activation precision differs from filter precision.
-  With `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1`, constant `FLOAT32`
-  filters and biases are converted to `FLOAT16` on the host and executed in
-  `FLOAT16`.
+- **`CONV_2D` filter-type cast and default FP16 lowering**: casts the
+  NHWC-transposed input to the filter's float type when activation precision
+  differs from filter precision. Under diffusion with FP32 or BF16 activations,
+  constant `FLOAT32` filters and biases are converted to `FLOAT16` on the host
+  and executed in `FLOAT16` by default
+  (`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=0` rolls back to FP32).
 - **Blockwise INT4 `FULLY_CONNECTED` (any block size)**: constant rank-2 INT4
   weights `[O, K]` with symmetric blockwise quantization (no zero points) and
   constant `FLOAT16` or `FLOAT32` scales `[O, K / block]` where `block` divides
@@ -64,22 +68,25 @@ additionally accepts and lowers:
   a consuming `FULLY_CONNECTED` multiplies directly on the `FLOAT16` constant
   without inflating weights to FP32 in the serialized plan, while any other
   consumer receives a lazy cast.
-- **Direct `FLOAT8_E4M3FN` `FULLY_CONNECTED`**: constant rank-2 `FLOAT8_E4M3FN`
-  weights `[O, K]` with symmetric (zero point 0) per-tensor or per-row
-  (`quantized_dimension == 0`) finite positive scales, `FLOAT32` input and
-  output, and optional constant `FLOAT32` bias. Rejects IEEE/OFP8 E4M3FN NaN
-  encodings (`0x7F`, `0xFF`) at build time naming the tensor; keeps weights
-  packed in `kFP8` with TensorRT `Dequantize` into the product type. With
-  `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1`, a single-consumer per-tensor
-  symmetric FP8 `QUANTIZE -> DEQUANTIZE` activation chain feeding the FC fuses
-  into TensorRT's Q/DQ FP8 matmul topology, quantizing `FLOAT32` directly into
-  `kFP8`.
-- **Default FP32-activation optimizations**: constant symmetric per-channel
-  INT8 `FULLY_CONNECTED` weights are host-folded into exact `FLOAT32` constants
-  by default (`LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS=0` rolls
-  back), and runtime `FLOAT32` `BATCH_MATMUL` ops (both operands non-constant)
-  compute in FP16 with the `GEMM_SHIFT` scale on the second operand by default
-  (`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=0` rolls back).
+- **Direct `FLOAT8_E4M3FN` `FULLY_CONNECTED` and default Q/DQ fusion**:
+  constant rank-2 `FLOAT8_E4M3FN` weights `[O, K]` with symmetric (zero point
+  0) per-tensor or per-row (`quantized_dimension == 0`) finite positive scales,
+  `FLOAT32` input and output, and optional constant `FLOAT32` bias. Rejects
+  IEEE/OFP8 E4M3FN NaN encodings (`0x7F`, `0xFF`) at build time naming the
+  tensor; keeps weights packed in `kFP8`. By default under diffusion with FP32
+  or BF16 activations (`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=0` rolls
+  back), a single-consumer per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE`
+  activation chain feeding the FC fuses into TensorRT's Q/DQ FP8 matmul
+  topology, quantizing `FLOAT32` directly into `kFP8` and dequantizing both
+  operands to `kFLOAT` (with no FP16 shift) so large per-channel raw dot
+  products do not overflow FP16.
+- **Additional default optimizations**: constant symmetric per-channel INT8
+  `FULLY_CONNECTED` weights are host-folded into exact `FLOAT32` constants by
+  default under FP32 or BF16 activations
+  (`LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS=0` rolls back), and
+  runtime `FLOAT32` `BATCH_MATMUL` ops (both operands non-constant) compute in
+  FP16 with the `GEMM_SHIFT` scale on the second operand by default under FP32
+  activations (`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=0` rolls back).
 
 ## Environment Variables (`LITERT_NVIDIA_TENSORRT_DIFFUSION_*`)
 
@@ -93,10 +100,10 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE` | `fp16` (or `bf16` if activations are BF16) | `fp16`, `bf16`, `fp32` | Blockwise INT4, folded FP16-const, and direct FP8 FCs | Element type for the dequantize and matrix multiply. `fp32` is an opt-in diagnostic mode that keeps blockwise INT4 weights packed (`INT4 -> HALF -> FLOAT`) while accumulating in FP32/TF32 with no shift. Unrecognized values warn and fall back to default. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT` | `4` | Integer `0`..`8` | FP16 products with FP32 activations | Scales FP32 input by `2^-k` before FP16 cast and scales output by `2^k` after casting back to FP32 (raising the FP16 overflow limit by `2^k`). `0` inserts no scaling layers; ignored for BF16/FP32 products or 16-bit activations. Unrecognized values warn and use `4`. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION` | enabled (on) | `0` to disable | Runtime `FLOAT32` `BATCH_MATMUL` (both operands non-constant), FP32 activations | Computes `BATCH_MATMUL` (e.g. `QK^T`, `PV`) in FP16 with the `GEMM_SHIFT` scale on the second operand; `SOFTMAX` and constant-operand ops stay FP32. Set to `0` to roll back to FP32 `BATCH_MATMUL`. |
-| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS` | enabled (on) | `0` to disable | Constant per-channel (axis 0, symmetric) INT8 FCs, FP32 activations | Dequantizes INT8 FC weights on the host into an exact `FLOAT32` constant (`scale[o] * q[o, k]`) instead of `Constant(INT8) -> Dequantize`. Composes with `HYBRID_INPUTS=1`. Set to `0` to roll back. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS` | enabled (on) | `0` to disable | Constant per-channel (axis 0, symmetric) INT8 FCs, FP32/BF16 activations | Dequantizes INT8 FC weights on the host into an exact `FLOAT32` constant (`scale[o] * q[o, k]`, cast to BF16 under BF16 activations) instead of `Constant(INT8) -> Dequantize`. Composes with `HYBRID_INPUTS=1`. Set to `0` to roll back. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV` | enabled (on) | `0` to disable | `CONV_2D` with constant `FLOAT32` filter (and optional `FLOAT32` bias), FP32/BF16 activations | Converts constant `FLOAT32` filter and bias weights to `FLOAT16` on the host, casts the NHWC-transposed input to `FLOAT16`, and casts the output back to the activation type. Set to `0` to roll back. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ` | enabled (on) | `0` to disable | Direct `FLOAT8_E4M3FN` constant FCs fed by single-consumer per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE`, FP32/BF16 activations | Fuses the activation Q/DQ chain with the weight `Dequantize` into TensorRT's Q/DQ FP8 matmul topology, quantizing directly from `FLOAT32` into `kFP8` and dequantizing to `kFLOAT` with no shift. Set to `0` to roll back. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS` | unset (off) | `1` to enable | Blockwise INT4 and per-channel INT8 FCs, FP32 activations | Emulates XNNPack's per-row dynamic asymmetric int8 input quantization (`xnn_qd8_asymmetric_quantization_params`) in FP32 before the matmul and rescales per row by `1 / inv_scale` before bias. Leaves FP16-constant and direct FP8 FCs untouched. |
-| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ` | unset (off) | `1` to enable | Direct `FLOAT8_E4M3FN` constant FCs fed by single-consumer per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE`, FP32 activations | Fuses the activation Q/DQ chain with the weight `Dequantize` into TensorRT's Q/DQ FP8 matmul topology, quantizing directly from `FLOAT32` into `kFP8` so values above FP16 max saturate cleanly to `+/-448`. |
-| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV` | unset (off) | `1` to enable | `CONV_2D` with constant `FLOAT32` filter (and optional `FLOAT32` bias), FP32 activations | Converts constant `FLOAT32` filter and bias weights to `FLOAT16` on the host, casts the NHWC-transposed input to `FLOAT16`, and casts the output back to `FLOAT32`. |
 
 Separately, dispatch honors `LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0` (default
 enabled) to disable process-wide activation arena sharing for plans carrying
@@ -141,8 +148,8 @@ and dequantize ops; `2e-3` relative for FP32 `CONV_2D` and matmul ops to cover
 TF32 tensor-core accumulation; `3e-2` relative for 16-bit products). Pass
 `--known_answer_dir=<dir>` to also run external `.tflite` + `.input.npy` +
 `.output.npy` known-answer cases (`ka_fc_fp16`, `ka_fc_fp8_w_pertensor`,
-`ka_fc_fp8_w_perchannel`, and `ka_fc_fp8_qdq_static` under both `FP8_QDQ=0` and
-`FP8_QDQ=1`; skipped when the flag is empty).
+`ka_fc_fp8_w_perchannel`, and `ka_fc_fp8_qdq_static` under both default fused
+and `FP8_QDQ=0` rollback; skipped when the flag is empty).
 
 `capture_fallback_dispatch_test` compiles FP32-activation FC, 3x3 `CONV_2D`,
 and INT8 per-channel FC graphs through the compiler plugin and invokes each
