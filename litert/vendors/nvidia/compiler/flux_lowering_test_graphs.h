@@ -3945,6 +3945,88 @@ class SingleStreamBlockGraph {
   LiteRtTensorT* text_scale_plus_one_ = nullptr;
 };
 
+// A graph of MAXIMUM(x [1, 1, width, channels], floor) -> LOG, as a vocoder
+// writes log-magnitude clamping. `floor` is a scalar FLOAT32 constant (default
+// 1e-5).
+class ClampedLogGraph {
+ public:
+  ClampedLogGraph(int32_t width, int32_t channels, float floor = 1e-5f)
+      : width_(width), channels_(channels), floor_(floor) {
+    graph_ = &model_.EmplaceSubgraph();
+    const std::vector<int32_t> dims = {1, 1, width, channels};
+
+    auto& input = graph_->EmplaceTensor();
+    input.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    input.SetName("input");
+    graph_->Inputs().push_back(&input);
+
+    auto& floor_const = graph_->EmplaceTensor();
+    floor_const.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+    floor_const.SetName("floor");
+    SetWeightsFromUnownedBuffer(
+        floor_const.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&floor_),
+                                   sizeof(floor_)));
+
+    auto& clamped = graph_->EmplaceTensor();
+    clamped.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    clamped.SetName("clamped");
+
+    auto& max_op = graph_->EmplaceOp();
+    max_op.SetOpCode(kLiteRtOpCodeTflMaximum);
+    litert::internal::AttachInput(&input, max_op);
+    litert::internal::AttachInput(&floor_const, max_op);
+    litert::internal::AttachOutput(&clamped, max_op);
+    ops_.push_back(&max_op);
+
+    auto& output = graph_->EmplaceTensor();
+    output.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    output.SetName("output");
+    graph_->Outputs().push_back(&output);
+
+    auto& log_op = graph_->EmplaceOp();
+    log_op.SetOpCode(kLiteRtOpCodeTflLog);
+    litert::internal::AttachInput(&clamped, log_op);
+    litert::internal::AttachOutput(&output, log_op);
+    ops_.push_back(&log_op);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  size_t Elements() const {
+    return static_cast<size_t>(width_) * static_cast<size_t>(channels_);
+  }
+
+  std::vector<float> Reference(const std::vector<float>& input) const {
+    std::vector<float> out(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+      out[i] = std::log(std::max(input[i], floor_));
+    }
+    return out;
+  }
+
+ private:
+  int32_t width_;
+  int32_t channels_;
+  float floor_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
 // A fingerprint of a serialized plan (FNV-1a, 64 bits), for the lines by
 // which two builds of one graph are compared across binaries.
 inline uint64_t PlanFingerprint(const std::vector<uint8_t>& plan) {

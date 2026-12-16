@@ -62,6 +62,7 @@ using ::litert::nvidia::flux_test::BatchMatmulGraph;
 using ::litert::nvidia::flux_test::BatchMatmulReference;
 using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
+using ::litert::nvidia::flux_test::ClampedLogGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::DirectFp8FcCase;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
@@ -2001,6 +2002,50 @@ void RunKnownAnswerCase(const std::string& name, bool gate,
       label.c_str(), max_abs_ref, max_abs_err, rel_err, kKnownAnswerRelTol,
       non_finite);
   std::fflush(stdout);
+}
+
+// MAXIMUM(x [1, 1, N, C], 1e-5) -> LOG matches std::log(std::max(x, 1e-5f))
+// within absolute tolerance 1e-4 under diffusion FP32 activations (and with the
+// Wave-1 switches enabled), covering values below, at, and well above 1e-5.
+TEST(FluxLoweringGpuTest, ClampedLogMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  ClampedLogGraph graph(/*width=*/16, /*channels=*/8, /*floor=*/1e-5f);
+  ASSERT_TRUE(graph.AllOpsSupported());
+  const std::vector<float> probes = {0.0f, 1e-7f, 1e-5f, 0.5f,
+                                     1.0f, 1e4f,  -1.0f, 1e-3f};
+  std::vector<float> input(graph.Elements());
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = probes[i % probes.size()];
+  }
+  const std::vector<float> reference = graph.Reference(input);
+
+  for (const bool wave1_on : {false, true}) {
+    const std::string label =
+        wave1_on ? "clamped_log wave1=on" : "clamped_log wave1=off";
+    SCOPED_TRACE(label);
+    ScopedTestEnv islands_env(kFp16Islands, wave1_on ? "1" : nullptr);
+    ScopedTestEnv twins_env(kNchwTwins, wave1_on ? "1" : nullptr);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(actual.size(), reference.size());
+    float max_abs_err = 0.0f;
+    for (size_t i = 0; i < reference.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(actual[i])) << label << " idx=" << i;
+      const float err = std::fabs(actual[i] - reference[i]);
+      max_abs_err = std::max(max_abs_err, err);
+      EXPECT_LE(err, 1e-4f)
+          << label << " idx=" << i << " x=" << input[i]
+          << " actual=" << actual[i] << " ref=" << reference[i];
+    }
+    std::printf("FLUX_GPU_CHECK case=\"%s\" max_abs_err=%.6g\n", label.c_str(),
+                max_abs_err);
+    std::fflush(stdout);
+  }
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp16ConstantFc) {

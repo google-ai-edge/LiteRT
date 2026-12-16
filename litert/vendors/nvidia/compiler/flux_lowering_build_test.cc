@@ -48,6 +48,7 @@ using ::litert::nvidia::flux_test::BlockWeightKindName;
 using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedReference;
+using ::litert::nvidia::flux_test::ClampedLogGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::ConvolutionReference;
 using ::litert::nvidia::flux_test::ConvRankFiveBroadcastGraph;
@@ -2377,6 +2378,37 @@ TEST(FluxLoweringBuildTest, SingleStreamBlockBuilds) {
             EXPECT_EQ(built->engine, base);
           }
         }
+      }
+    }
+  }
+}
+
+// MAXIMUM(x [1, 1, N, C], 1e-5) -> LOG (vocoder clamped log): fully supported
+// and builds cleanly under the diffusion policy with FP32 activations, alone
+// and with the Wave-1 switches enabled.
+TEST(FluxLoweringBuildTest, ClampedLogBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  ClampedLogGraph graph(/*width=*/64, /*channels=*/32, /*floor=*/1e-5f);
+  ASSERT_TRUE(graph.AllOpsSupported());
+
+  std::vector<uint8_t> base;
+  for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* twins : {static_cast<const char*>(nullptr), "1"}) {
+      SCOPED_TRACE("islands=" + Printable(islands) +
+                   " twins=" + Printable(twins));
+      ScopedTestEnv islands_env(kFp16Islands, islands);
+      ScopedTestEnv twins_env(kNchwTwins, twins);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      ASSERT_FALSE(built->engine.empty());
+      EXPECT_EQ(built->input_names.size(), 1u);
+      EXPECT_EQ(built->output_names.size(), 1u);
+      if (islands == nullptr && twins == nullptr) {
+        base = std::move(built->engine);
+      } else {
+        EXPECT_EQ(built->engine, base);
       }
     }
   }
