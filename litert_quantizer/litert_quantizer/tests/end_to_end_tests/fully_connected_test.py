@@ -15,6 +15,7 @@
 
 """E2E tests for the quantizer for model with fully connected op."""
 
+from collections.abc import Sequence
 import logging
 import pathlib
 from typing import cast
@@ -685,7 +686,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
       expected_block_shape: list[int],
       expected_block_size: int,
       expected_scale_shape: list[int],
-      expected_scale_prefix: list[float] | None = None,
+      expected_scale_prefix: Sequence[float] | None = None,
   ) -> tuple[np.ndarray, np.ndarray, bytes]:
     """Asserts centered INT2 weight metadata/codes; returns codes, scale, raw."""
     subgraph = quantized_model.subgraphs[0]
@@ -936,6 +937,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
       weight_tensor_name: str,
       continuous_weights: np.ndarray,
       max_weight_mse: float,
+      expected_scale_prefix: Sequence[float] | None = None,
   ) -> bytes:
     """Asserts Kronecker centered INT2 weights and MSE; returns packed bytes."""
     quantized_model = tfl_flatbuffer_utils.read_model(quantized_bytes)
@@ -960,6 +962,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         expected_block_shape=[1, 128],
         expected_block_size=128,
         expected_scale_shape=[64, 1],
+        expected_scale_prefix=expected_scale_prefix,
     )
     self.assertEqual(unpacked.size, continuous_weights.size)
 
@@ -994,6 +997,46 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         max_weight_mse,
     )
     return packed_bytes
+
+  def test_decomposed_hadamard_centered_int2_mse_grid_end_to_end(self):
+    continuous_model_path, weight_tensor_name, continuous_weights = (
+        self._create_continuous_weights_fc_model()
+    )
+    op_config = _OpQuantConfig(
+        weight_tensor_config=_TensorQuantConfig(
+            num_bits=2,
+            granularity=qtyping.QuantGranularity.CHANNELWISE,
+            algorithm_params={
+                'q_init_mode': 'auto',
+                'centered': True,
+                'scale_refinement': 'mse_grid',
+            },
+        ),
+        compute_precision=_ComputePrecision.INTEGER,
+    )
+    qt = quantizer.Quantizer(continuous_model_path)
+    qt.update_quantization_recipe(
+        algorithm_key=_AlgorithmName.DECOMPOSED_HADAMARD_ROTATION,
+        regex='.*',
+        operation_name=self._op_name,
+        op_config=op_config,
+    )
+    quantized_bytes = qt.quantize().quantized_model
+    self.assertIsNotNone(quantized_bytes)
+    quantized_bytes = cast(bytes, quantized_bytes)
+
+    self._assert_decomposed_kronecker_centered_int2(
+        quantized_bytes,
+        weight_tensor_name,
+        continuous_weights,
+        max_weight_mse=1.85e-3,
+        expected_scale_prefix=[0.16783127, 0.12258027, 0.14630343, 0.07389601],
+    )
+
+    # Validate end-to-end outputs directly because weights are rotated and
+    # Interpreter.get_tensor_details() does not yet dequantize block_shape.
+    validation_result = qt.validate(validate_output_tensors_only=True)
+    self.assert_output_errors_below_tolerance(validation_result, 0.22)
 
   def test_decomposed_hadamard_centered_int2_two_pass_preserves_int2_weight(
       self,

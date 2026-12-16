@@ -52,6 +52,65 @@ class TensorUtilsTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(
+          testcase_name="centered_int2_scalar_half",
+          zero_points=np.array([-0.5], dtype=np.float32),
+          expected=True,
+      ),
+      dict(
+          testcase_name="centered_int2_2d_half",
+          zero_points=np.array([[-0.5]], dtype=np.float32),
+          expected=True,
+      ),
+      dict(
+          testcase_name="int2_zero_int",
+          zero_points=np.array([0], dtype=np.int32),
+          expected=False,
+      ),
+      dict(
+          testcase_name="int2_zero_float",
+          zero_points=np.array([0.0], dtype=np.float32),
+          expected=False,
+      ),
+      dict(
+          testcase_name="int2_non_half_float",
+          zero_points=np.array([-0.25], dtype=np.float32),
+          expected=False,
+      ),
+      dict(
+          testcase_name="int2_mixed_float",
+          zero_points=np.array([-0.5, 0.0], dtype=np.float32),
+          expected=False,
+      ),
+      dict(
+          testcase_name="int2_empty_float",
+          zero_points=np.array([], dtype=np.float32),
+          expected=False,
+      ),
+      dict(
+          testcase_name="int4_half",
+          num_bits=4,
+          zero_points=np.array([-0.5], dtype=np.float32),
+          expected=False,
+      ),
+      dict(
+          testcase_name="uint2_half",
+          signed=False,
+          zero_points=np.array([-0.5], dtype=np.float32),
+          expected=False,
+      ),
+  )
+  def test_is_centered_int2_zero_point(
+      self, zero_points, expected, num_bits=2, signed=True
+  ):
+    self.assertEqual(
+        uniform_quantize_tensor.is_centered_int2_zero_point(
+            _IntType(num_bits, signed=signed), zero_points
+        ),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      dict(
           testcase_name="default_false",
           expected=False,
       ),

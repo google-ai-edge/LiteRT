@@ -335,6 +335,12 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
           explicit_dequantize=False,
           expected_block_shape=[1, 64],
           expected_scale_shape=[16, 1],
+          expected_scale_prefix=[
+              0.61074114,
+              0.44196114,
+              0.38770905,
+              0.47974005,
+          ],
           expected_max_mse=2e-2,
       ),
       dict(
@@ -345,6 +351,12 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
           explicit_dequantize=False,
           expected_block_shape=[1, 32],
           expected_scale_shape=[16, 2],
+          expected_scale_prefix=[
+              0.44241011,
+              0.61074114,
+              0.35498181,
+              0.44196114,
+          ],
           expected_max_mse=2e-2,
       ),
       dict(
@@ -355,6 +367,12 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
           explicit_dequantize=True,
           expected_block_shape=[1, 64],
           expected_scale_shape=[16, 1],
+          expected_scale_prefix=[
+              0.61074114,
+              0.44196114,
+              0.38770905,
+              0.47974005,
+          ],
           expected_max_mse=2e-2,
       ),
       dict(
@@ -365,6 +383,12 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
           explicit_dequantize=False,
           expected_block_shape=[1, 64],
           expected_scale_shape=[16, 1],
+          expected_scale_prefix=[
+              0.24948074,
+              0.22149065,
+              0.20231834,
+              0.22076474,
+          ],
           expected_max_mse=1e-2,
       ),
       dict(
@@ -375,6 +399,29 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
           explicit_dequantize=False,
           expected_block_shape=[1, 32],
           expected_scale_shape=[16, 2],
+          expected_scale_prefix=[
+              0.23140371,
+              0.27831241,
+              0.16711421,
+              0.24876475,
+          ],
+          expected_max_mse=1e-2,
+      ),
+      dict(
+          testcase_name='decomposed_hadamard_mse_grid_drq',
+          algorithm_key=quantizer.AlgorithmName.DECOMPOSED_HADAMARD_ROTATION,
+          algorithm_params={'centered': True, 'scale_refinement': 'mse_grid'},
+          granularity=qtyping.QuantGranularity.CHANNELWISE,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          expected_block_shape=[1, 64],
+          expected_scale_shape=[16, 1],
+          expected_scale_prefix=[
+              0.24050526,
+              0.25262171,
+              0.25926483,
+              0.2204321,
+          ],
           expected_max_mse=1e-2,
       ),
   )
@@ -386,7 +433,9 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
       explicit_dequantize,
       expected_block_shape,
       expected_scale_shape,
+      expected_scale_prefix,
       expected_max_mse,
+      algorithm_params=None,
   ):
     rng = np.random.default_rng(77)
     table = rng.normal(0.0, 0.25, size=(16, 64)).astype(np.float32)
@@ -399,7 +448,11 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
             weight_tensor_config=_TensorQuantConfig(
                 num_bits=2,
                 granularity=granularity,
-                algorithm_params={'centered': True},
+                algorithm_params=(
+                    {'centered': True}
+                    if algorithm_params is None
+                    else algorithm_params
+                ),
             ),
             compute_precision=compute_precision,
             explicit_dequantize=explicit_dequantize,
@@ -416,8 +469,19 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
     self.assertLen(quantized_model.buffers[q_table_tensor.buffer].data, 256)
     details = q_table_tensor.quantization.details
     self.assertSequenceEqual(list(details.blockShape), expected_block_shape)
-    self.assertSequenceEqual(
-        list(subgraph.tensors[details.scales].shape), expected_scale_shape
+    scales_tensor = subgraph.tensors[details.scales]
+    self.assertEqual(scales_tensor.type, qtyping.TensorType.FLOAT32)
+    self.assertSequenceEqual(list(scales_tensor.shape), expected_scale_shape)
+    stored_scale = tfl_flatbuffer_utils.get_tensor_data(
+        scales_tensor, quantized_model.buffers
+    )
+    self.assertIsNotNone(stored_scale)
+    stored_scale = cast(np.ndarray, stored_scale)
+    np.testing.assert_allclose(
+        stored_scale.ravel()[: len(expected_scale_prefix)],
+        expected_scale_prefix,
+        rtol=1e-6,
+        atol=1e-6,
     )
     zp_tensor = subgraph.tensors[details.zeroPoints]
     self.assertSequenceEqual(list(zp_tensor.shape), [1, 1])

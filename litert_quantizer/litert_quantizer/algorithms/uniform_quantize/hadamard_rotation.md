@@ -75,7 +75,7 @@ choose between two structures:
   "sizing_mode": "min_compute",   // "min_compute" | "max_power_of_two"
   "max_hadamard_size": 256,       // power-of-2 cap on d, or null
   "scale_refinement": "mse_grid", // "none" | "mse_grid"
-  "centered": false,              // true | false (opt-in centered INT2 for symmetric num_bits=2, scale_refinement="none")
+  "centered": false,              // true | false (opt-in centered INT2 for symmetric num_bits=2)
   "int2_in_int4": false,          // true | false (symmetric num_bits=4 only)
   "randomize": false,             // true | false
   "q_seed": 0
@@ -88,8 +88,8 @@ choose between two structures:
 | `q_init_mode`       | `str` (`"none"`)         | `"none"`, `"auto"`                             | `"none"` uses 1-stage Block-Hadamard ($$I_m \otimes H_d$$). `"auto"` enables 2-stage Kronecker rotation ($$Q_m \otimes H_d$$).                 |
 | `sizing_mode`       | `str` (`"min_compute"`)  | `"min_compute"`, `"max_power_of_two"`          | How $$D = m \cdot d$$ is factored into block count $$m$$ and Hadamard block size $$d$$ when `q_init_mode="auto"`.                              |
 | `max_hadamard_size` | `int` or `None` (`None`) | Power of 2 (`64`, `128`, `256`, ...) or `None` | Upper bound $$d_{\max}$$ on the Hadamard block size $$d$$.                                                                                     |
-| `scale_refinement`  | `str` (`"none"`)         | `"none"`, `"mse_grid"`                         | Post-OCTAV per-channel scale refinement to minimize discrete rounding MSE $$\lVert w - s \cdot \text{round}(w/s) \rVert_2^2$$.                 |
-| `centered`          | `bool` (`False`)         | `true`, `false`                                | Uses the 4-level centered `INT2` mid-riser grid $$\{-1.5, -0.5, +0.5, +1.5\}\cdot{s}$$ (`zero_point = -0.5`, `scale = clip / 2`, stored as `INT2` with `BlockwiseQuantization`) for symmetric signed `num_bits=2` weights when `scale_refinement="none"`. Needs TFLite 2.23+, and `XNNPACK` doesn't delegate it. With `false` (default), uses legacy `zero_point = 0` mid-tread `INT2` (`AffineQuantization`), and `XNNPACK` runs `"CHANNELWISE"` dynamic-range `FULLY_CONNECTED` if the number of input channels is a multiple of 4. |
+| `scale_refinement`  | `str` (`"none"`)         | `"none"`, `"mse_grid"`                         | Post-OCTAV per-channel scale refinement to minimize discrete rounding MSE $$\lVert w - s \cdot (q - z) \rVert_2^2$$.                           |
+| `centered`          | `bool` (`False`)         | `true`, `false`                                | Uses the 4-level centered `INT2` mid-riser grid $$\{-1.5, -0.5, +0.5, +1.5\}\cdot{s}$$ (`zero_point = -0.5`, `scale = clip / 2`, stored as `INT2` with `BlockwiseQuantization`) for symmetric signed `num_bits=2` weights. Needs TFLite 2.23+, and `XNNPACK` doesn't delegate it. With `false` (default), uses legacy `zero_point = 0` mid-tread `INT2` (`AffineQuantization`), and `XNNPACK` runs `"CHANNELWISE"` dynamic-range `FULLY_CONNECTED` if the number of input channels is a multiple of 4. |
 | `int2_in_int4`      | `bool` (`False`)         | `true`, `false`                                | Restricts symmetric `num_bits=4` weights to the odd codes `{-3, -1, +1, +3}` (`scale = clip / 4`): the same 4 levels as centered `INT2`, in an `INT4` container, for runtimes without centered `INT2` support such as `XNNPACK`. No size reduction over `INT4`. |
 | `randomize`         | `bool` (`False`)         | `true`, `false`                                | Multiplies $$H_d$$ by a deterministic random $$\pm 1$$ sign diagonal ($$\text{diag}(s) H_d$$) to break coherent alignment with weights.        |
 | `q_seed`            | `int` (`0`)              | Integer seed                                   | Deterministic RNG seed used when `randomize=true` or `q_init_mode="auto"`.                                                                     |
@@ -148,7 +148,7 @@ approximation, which is accurate at `int8` but can be refined at low bit-widths
 | `scale_refinement` | What It Does                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | :----------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `"none"`           | Uses the analytical OCTAV scale directly.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `"mse_grid"`       | 1. **Grid search**: Tests 25 candidate multipliers $$\alpha \in [0.80, 1.20]$$ around each channel's OCTAV scale ($$s = \alpha \cdot s_{\text{octav}}$$) and keeps the $$\alpha$$ with lowest rounding MSE $$\lVert w - s \cdot \text{round}(w/s) \rVert_2^2$$.<br>2. **Alternating least-squares refinement (2 steps)**: Holding the rounded integers $$q = \text{clip}(\text{round}(w/s), q_{\min}, q_{\max})$$ fixed, updates the scale to $$s^* = \frac{w \cdot q}{q \cdot q}$$ and re-rounds. |
+| `"mse_grid"`       | 1. **Grid search**: Tests 25 candidate multipliers $$\alpha \in [0.80, 1.20]$$ around each channel's OCTAV scale ($$s = \alpha \cdot s_{\text{octav}}$$) and keeps the $$\alpha$$ with lowest rounding MSE $$\lVert w - s \cdot (q - z) \rVert_2^2$$.<br>2. **Alternating least-squares refinement (2 steps)**: Holding the rounded codes $$q$$ (with effective levels $$q_{\text{eff}} = q - z$$, i.e., $$q + 0.5$$ for centered `INT2` and $$q$$ when $$z = 0$$) fixed, updates the scale to $$s^* = \frac{w \cdot q_{\text{eff}}}{q_{\text{eff}} \cdot q_{\text{eff}}}$$ and re-rounds. |
 <!-- mdformat on -->
 
 Tensors with more than 16384 rows, such as large embedding tables, test 15
@@ -166,8 +166,8 @@ candidate multipliers instead of 25 to bound quantization time.
     Hadamard/Kronecker-rotated weights are densest, resulting in higher
     quantization error than the 4-level symmetric mid-riser grid
     $$\{-1.5, -0.5, +0.5, +1.5\}\cdot\Delta$$.
--   **Native centered `INT2` (`num_bits=2`, `symmetric=true`, `centered=true`,
-    `scale_refinement="none"`; opt-in, default `false`)**:
+-   **Native centered `INT2` (`num_bits=2`, `symmetric=true`, `centered=true`;
+    opt-in, default `false`)**:
     -   **Codebook & storage**: $$q\in\{-2,-1,0,+1\}$$ stored as
         `TensorType.INT2` (4 weights per byte) using
         `QuantizationDetails.BlockwiseQuantization` with `FLOAT32` scales and
@@ -195,15 +195,13 @@ candidate multipliers instead of 25 to bound quantization time.
     -   **Storage caveat**: Because the weights remain stored in `INT4`
         containers during emulation, `"int2_in_int4": true` provides **no
         FlatBuffer file size or runtime memory reduction over `INT4`**.
--   **Why `scale_refinement="mse_grid"` must preserve $$\{-3,-1,+1,+3\}$$**:
-    When `scale_refinement="mse_grid"` is enabled together with
-    `int2_in_int4=true`, both the $$\alpha\in[0.80,1.20]$$ multiplier grid
-    search and the two alternating least-squares (`ALS`) steps re-quantize
-    candidate scales using the odd `INT4` mid-riser rounding rule above rather
-    than the full `[-8, 7]` `INT4` grid. Without this restriction, `mse_grid`
-    would round candidate scales onto the full `[-8, 7]` `INT4` grid,
-    overwriting the 4-level 2-bit emulation with 4-bit weights and invalidating
-    2-bit accuracy evaluations.
+-   **Why `scale_refinement="mse_grid"` preserves the 4-level mid-riser grid**:
+    When `scale_refinement="mse_grid"` is enabled with either centered `INT2`
+    (`centered=true`, `zero_point = -0.5`) or `int2_in_int4=true`, both the
+    $$\alpha\in[0.80,1.20]$$ multiplier grid search and the two alternating
+    least-squares (`ALS`) steps optimize against the mid-riser reconstruction
+    ($$(q+0.5)\cdot{s}$$ for centered `INT2`, or $$q\cdot{s_{\text{int4}}}$$ on
+    $$\{-3,-1,+1,+3\}$$ for `int2_in_int4=true`).
 
 ### 2.3 Two-Pass Quantization Pattern (Model Weights vs. Inserted Rotation Matrices)
 

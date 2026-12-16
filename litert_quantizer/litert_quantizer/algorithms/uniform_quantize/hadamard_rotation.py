@@ -37,6 +37,7 @@ from typing import Any, Optional
 import numpy as np
 from litert_quantizer import qtyping
 from litert_quantizer.algorithms.uniform_quantize import octav
+from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor
 from litert_quantizer.algorithms.utils import common_utils
 from litert_quantizer.utils import tfl_flatbuffer_utils
 
@@ -442,20 +443,26 @@ def _quantize_mse_chunk(
     qmin: float,
     qmax: float,
     int2_in_int4: bool,
+    code_offset: np.float32,
 ) -> np.ndarray:
   """Quantizes a weight chunk during MSE scale refinement.
 
   When `int2_in_int4=True`, candidate scales must be evaluated on the 4-level
   odd mid-riser codebook `{-3, -1, 1, 3}` (step `2 * s_chunk`) rather than the
   full `[-8, 7]` `INT4` grid; otherwise `scale_refinement="mse_grid"` would
-  overwrite the 2-bit emulation with 4-bit codes.
+  overwrite the 2-bit emulation with 4-bit codes. Otherwise rounds
+  `w_chunk / s_chunk - code_offset` onto `[qmin, qmax]`, preserving centered
+  `INT2` (`code_offset=0.5`, `zero_point=-0.5`) and standard `zero_point=0`
+  grids (`code_offset=0.0`).
 
   Args:
     w_chunk: Float32 rotated weight chunk `[rows, cols]`.
     s_chunk: Candidate per-row scale `[rows, 1]`.
     qmin: Minimum integer code for standard uniform rounding.
     qmax: Maximum integer code for standard uniform rounding.
-    int2_in_int4: Whether to restrict codes to `{-3, -1, 1, 3}`.
+    int2_in_int4: Whether to restrict `INT4` codes to `{-3, -1, 1, 3}`.
+    code_offset: Offset added to quantized codes during dequantization (`0.5`
+      for centered `INT2` with `zero_point=-0.5`, `0.0` when `zero_point=0`).
 
   Returns:
     Quantized float32 codes matching `w_chunk` shape.
@@ -463,7 +470,7 @@ def _quantize_mse_chunk(
   if int2_in_int4:
     # pylint: disable-next=protected-access
     return octav._to_odd_int4_codes(w_chunk, s_chunk).astype(np.float32)
-  return np.clip(np.rint(w_chunk / s_chunk), qmin, qmax)
+  return np.clip(np.rint(w_chunk / s_chunk - code_offset), qmin, qmax)
 
 
 def _refine_quant_params_mse(
@@ -473,11 +480,11 @@ def _refine_quant_params_mse(
 ) -> qtyping.UniformQuantParams:
   """Refines per-channel symmetric scale and quantized_data for L2 MSE.
 
-  When `int2_in_int4=True` (temporary 4-level 2-bit mid-riser emulation inside
-  an `INT4` container), both the multiplier grid search and the 2-step
-  alternating least-squares (ALS) update round candidate scales onto the odd
-  codebook `{-3, -1, 1, 3}` instead of the full `[-8, 7]` `INT4` grid so the
-  2-bit emulation is preserved.
+  Preserves both the centered `INT2` grid (`(q + 0.5) * scale` for `q in
+  {-2, -1, 0, 1}` when `zero_point = -0.5`) and the odd `INT4` mid-riser grid
+  (`q * scale` for `q in {-3, -1, 1, 3}` when `int2_in_int4=True`) across both
+  the multiplier grid search and the 2-step alternating least-squares (ALS)
+  update.
 
   Args:
     w_rotated: Rotated weight tensor `[m_rows, d_cols]`.
@@ -487,8 +494,13 @@ def _refine_quant_params_mse(
   Returns:
     Refined `UniformQuantParams`.
   """
+  centered_int2 = uniform_quantize_tensor.is_centered_int2_zero_point(
+      uniform_quantize_tensor.IntType(qparams.num_bits, signed=qparams.signed),
+      qparams.zero_point,
+  )
   if (
       not qparams.symmetric
+      or not (np.all(qparams.zero_point == 0) or centered_int2)
       or qparams.block_size != 0
       or qparams.quantized_dimension != 0
       or w_rotated.ndim != 2
@@ -500,6 +512,7 @@ def _refine_quant_params_mse(
   orig_scale_shape = qparams.scale.shape
   orig_scale_dtype = qparams.scale.dtype
   orig_q_dtype = qparams.quantized_data.dtype
+  code_offset = np.float32(0.5) if centered_int2 else np.float32(0.0)
 
   qmax = float((1 << (qparams.num_bits - 1)) - 1)
   narrow = qparams.symmetric and qparams.num_bits >= 8
@@ -524,12 +537,20 @@ def _refine_quant_params_mse(
     s_cur = best_scale[start:end].copy()
     s_base_chunk = base_scale[start:end]
     q_cur = best_q[start:end].astype(np.float32)
-    err_cur = np.sum((w_chunk - q_cur * s_cur) ** 2, axis=1, keepdims=True)
+    err_cur = np.sum(
+        (w_chunk - (q_cur + code_offset) * s_cur) ** 2, axis=1, keepdims=True
+    )
 
     for alpha in alphas:
       s_cand = np.maximum(s_base_chunk * alpha, 1e-9)
-      q_cand = _quantize_mse_chunk(w_chunk, s_cand, qmin, qmax, int2_in_int4)
-      err_cand = np.sum((w_chunk - q_cand * s_cand) ** 2, axis=1, keepdims=True)
+      q_cand = _quantize_mse_chunk(
+          w_chunk, s_cand, qmin, qmax, int2_in_int4, code_offset
+      )
+      err_cand = np.sum(
+          (w_chunk - (q_cand + code_offset) * s_cand) ** 2,
+          axis=1,
+          keepdims=True,
+      )
       improved = err_cand < err_cur
       err_cur = np.where(improved, err_cand, err_cur)
       s_cur = np.where(improved, s_cand, s_cur)
@@ -538,12 +559,19 @@ def _refine_quant_params_mse(
     # Perform 2 final alternating least-squares steps with exact re-rounding
     s_cand = s_cur
     for _ in range(2):
-      qq = np.sum(q_cur * q_cur, axis=1, keepdims=True)
-      wq = np.sum(w_chunk * q_cur, axis=1, keepdims=True)
+      q_eff = q_cur + code_offset
+      qq = np.sum(q_eff * q_eff, axis=1, keepdims=True)
+      wq = np.sum(w_chunk * q_eff, axis=1, keepdims=True)
       s_cand = np.where(qq > 0.0, wq / np.maximum(qq, 1e-12), s_cand)
       s_cand = np.maximum(s_cand, 1e-9)
-      q_cand = _quantize_mse_chunk(w_chunk, s_cand, qmin, qmax, int2_in_int4)
-      err_cand = np.sum((w_chunk - q_cand * s_cand) ** 2, axis=1, keepdims=True)
+      q_cand = _quantize_mse_chunk(
+          w_chunk, s_cand, qmin, qmax, int2_in_int4, code_offset
+      )
+      err_cand = np.sum(
+          (w_chunk - (q_cand + code_offset) * s_cand) ** 2,
+          axis=1,
+          keepdims=True,
+      )
       improved = err_cand < err_cur
       err_cur = np.where(improved, err_cand, err_cur)
       s_cur = np.where(improved, s_cand, s_cur)
@@ -573,12 +601,11 @@ def get_tensor_quant_params(
   Args:
     op_info: Aggregated information about the op (e.g., quantization config).
     tensor_quant_config: The quantization config for the tensor. Supports
-      `algorithm_params={'centered': True}` (default `False`) when `num_bits=2`,
-      `symmetric=True`, and `scale_refinement='none'` to quantize rotated
-      weights onto the centered 2-bit mid-riser grid `{-1.5, -0.5, 0.5, 1.5} *
-      scale` (`{-2, -1, 0, 1}` with `zero_point=-0.5`), as well as
-      `algorithm_params={'int2_in_int4': True}` when `num_bits=4` and
-      `symmetric=True`.
+      `algorithm_params={'centered': True}` (default `False`) when `num_bits=2`
+      and `symmetric=True` to quantize rotated weights onto the centered 2-bit
+      mid-riser grid `{-1.5, -0.5, 0.5, 1.5} * scale` (`{-2, -1, 0, 1}` with
+      `zero_point=-0.5`), as well as `algorithm_params={'int2_in_int4': True}`
+      when `num_bits=4` and `symmetric=True`.
     tensor_content: The content of the tensor. When None, it means the tensor is
       not a weight tensor (e.g. static quantization).
     tensor_qsv: A dictionary containing the min/max of the tensor.
@@ -598,8 +625,7 @@ def get_tensor_quant_params(
       symmetric 4-bit quantization.
     ValueError: If `centered` is not a boolean or is enabled without symmetric
       2-bit quantization.
-    ValueError: If `scale_refinement` is not in `VALID_SCALE_REFINEMENTS`, or
-      if `scale_refinement="mse_grid"` is used with centered INT2.
+    ValueError: If `scale_refinement` is not in `VALID_SCALE_REFINEMENTS`.
   """
   if tensor_content is None:
     raise ValueError("Hadamard rotation is only supported for weight tensors.")
@@ -646,11 +672,6 @@ def get_tensor_quant_params(
     raise ValueError(
         f"Unsupported scale_refinement: {scale_refinement!r}. Expected one of"
         f" {VALID_SCALE_REFINEMENTS}."
-    )
-  if scale_refinement == "mse_grid" and not np.all(qparams.zero_point == 0):
-    raise ValueError(
-        'scale_refinement="mse_grid" does not support centered INT2 yet.'
-        ' Set scale_refinement="none".'
     )
   if scale_refinement == "mse_grid":
     qparams = _refine_quant_params_mse(

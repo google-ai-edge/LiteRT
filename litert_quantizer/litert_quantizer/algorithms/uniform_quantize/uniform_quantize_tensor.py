@@ -47,7 +47,7 @@ def get_quantized_range(qtype: IntType) -> tuple[float, float]:
   return float(qmin), float(qmax)
 
 
-def _is_centered_int2_zero_point(
+def is_centered_int2_zero_point(
     qtype: IntType, zero_points: np.ndarray
 ) -> bool:
   """Returns whether `zero_points` encodes centered signed INT2 (-0.5)."""
@@ -392,7 +392,7 @@ def uniform_quantize(
   narrow_range = (
       quantization_params.symmetric and quantization_params.num_bits >= 8
   )
-  if not _is_centered_int2_zero_point(qtype, zero_points) and not np.issubdtype(
+  if not is_centered_int2_zero_point(qtype, zero_points) and not np.issubdtype(
       zero_points.dtype, np.integer
   ):
     raise ValueError(f"zero_points need to be integer. Got {zero_points.dtype}")
