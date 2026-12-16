@@ -881,9 +881,9 @@ std::string BuildCompilerSdkVersion() {
       // dynamic E4M3FN activation quantization on direct FP8 constant FCs
       // without a static Q/DQ chain (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS",
-      // =1 or =2: per-token dynamic INT8 x per-row INT8 products on eligible
-      // direct FP8 and FLOAT16-dequantize FCs under diffusion + FP32
-      // activations (diffusion_lowering.h).
+      // =1, =2, or =4 (probe with kHALF dequantizes): per-token dynamic INT8 x
+      // per-row INT8 products on eligible direct FP8 and FLOAT16-dequantize FCs
+      // under diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS",
       // =1 (default off): lower runtime-weight rank-2 FLOAT32 FULLY_CONNECTED
       // (no bias, no fused activation) in FP16 with GEMM_SHIFT on the weight

@@ -186,10 +186,11 @@ std::vector<BenchEnvironment> BuiltinBenchEnvironments() {
        {BlockWeightKind::kFp8PerRow},
        true},
       // Candidate W5-int8: per-token dynamic INT8 x per-row INT8 products, on
-      // every eligible FC (1) or shared-input FCs only (2), for all weight
-      // kinds.
+      // every eligible FC (1), shared-input FCs only (2), or the kHALF-dequant
+      // probe (4, one stream), for all weight kinds.
       {"int8", {{kInt8Products, "1"}}, {}, true},
       {"int8_shared", {{kInt8Products, "2"}}, {}, true},
+      {"int8_half", {{kMaxAuxStreams, "0"}, {kInt8Products, "4"}}, {}, true},
       // Candidate NP: narrow private-input products dynamically quantized in
       // INT8 or FP8, with one stream (comparable directly against aux0).
       {"narrow_int8",

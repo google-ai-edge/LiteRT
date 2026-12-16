@@ -1215,6 +1215,9 @@ inline void QuantizeDequantizeFp8DynamicRows(const float* input, size_t rows,
 //   "1": every eligible FULLY_CONNECTED.
 //   "2": only eligible FULLY_CONNECTED ops whose input tensor is shared by at
 //        least two eligible FULLY_CONNECTED ops (e.g. q/k/v/MLP-in).
+//   "4": bench/probe mode on every eligible FULLY_CONNECTED: both dequantizes
+//        emit kHALF, 2^-4 is folded into the activation dequantize scale, and
+//        the kHALF product is cast to kFLOAT and multiplied by (a * 2^4).
 // When it applies to an op it takes precedence over FP8 lowerings; if the
 // input comes through a static FP8 QUANTIZE -> DEQUANTIZE pair, the product
 // reads the pair's source tensor instead, bypassing the pair when every
@@ -1230,6 +1233,7 @@ enum class DiffusionInt8Products {
   kOff,
   kAll,
   kSharedInputOnly,
+  kAllHalfDequant,
 };
 
 inline DiffusionInt8Products PlanDiffusionInt8Products(
@@ -1244,6 +1248,9 @@ inline DiffusionInt8Products PlanDiffusionInt8Products(
   }
   if (std::strcmp(env_value, "2") == 0) {
     return DiffusionInt8Products::kSharedInputOnly;
+  }
+  if (std::strcmp(env_value, "4") == 0) {
+    return DiffusionInt8Products::kAllHalfDequant;
   }
   return DiffusionInt8Products::kOff;
 }
@@ -1301,6 +1308,7 @@ inline bool AcceptsInt8Product(const char* policy,
   const DiffusionInt8Products mode =
       PlanDiffusionInt8Products(policy, activations, env_value);
   return mode == DiffusionInt8Products::kAll ||
+         mode == DiffusionInt8Products::kAllHalfDequant ||
          facts.shared_input_eligible_fcs >= 2;
 }
 

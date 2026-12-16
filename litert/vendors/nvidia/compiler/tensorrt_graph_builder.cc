@@ -15841,11 +15841,14 @@ class TensorRtGraphBuilder {
     Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
     int64_t rows = 0;
     int64_t cols = 0;
+    // Probe mode (INT8_PRODUCTS=4): both dequantizes emit kHALF with 2^-4
+    // folded into the activation dequantize scale and Cast(kFLOAT)(y)*(a*2^4).
+    bool half_dequant = false;
   };
 
   // Candidate W5-int8: finds eligible direct FP8 and FLOAT16-dequantize
   // FULLY_CONNECTED ops under diffusion + FP32 activations when
-  // LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS is "1" or "2". Takes
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS is "1", "2", or "4". Takes
   // precedence over FP8 Q/DQ and FP8 dynamic input lowerings; bypasses
   // preceding static FP8 Q/DQ pairs (and FLOAT16 weight DEQUANTIZE ops) when
   // every consumer of their output is taken.
@@ -15853,10 +15856,12 @@ class TensorRtGraphBuilder {
     const char* policy = std::getenv(kPartitionPolicyEnv);
     const char* env_value = std::getenv(kDiffusionInt8ProductsEnv);
     const DiffusionActivations activations = CurrentDiffusionActivations();
-    if (PlanDiffusionInt8Products(policy, activations, env_value) ==
-        DiffusionInt8Products::kOff) {
+    const DiffusionInt8Products mode =
+        PlanDiffusionInt8Products(policy, activations, env_value);
+    if (mode == DiffusionInt8Products::kOff) {
       return {};
     }
+    const bool half_dequant = mode == DiffusionInt8Products::kAllHalfDequant;
     std::unordered_set<LiteRtTensor> subgraph_outputs;
     for (const auto& out : subgraph.Outputs()) {
       subgraph_outputs.insert(out.Get());
@@ -16015,7 +16020,8 @@ class TensorRtGraphBuilder {
       ++source_input_counts[source_input.Get()];
       candidates.push_back(Candidate{
           op,
-          Int8ProductPlan{source_input, *weight_const, weight_kind, rows, cols},
+          Int8ProductPlan{source_input, *weight_const, weight_kind, rows, cols,
+                          half_dequant},
           facts,
           act_q_op,
           act_dq_op,
@@ -18451,8 +18457,11 @@ class TensorRtGraphBuilder {
         AddFloatConstant(absl::MakeConstSpan(w_scales), w_scale_dims,
                          "diffusion_int8_w_scale_" + out_tag,
                          nvinfer1::DataType::kFLOAT));
-    auto* w_dq = network_->addDequantize(
-        *w_const->getOutput(0), *w_scale_tensor, nvinfer1::DataType::kFLOAT);
+    const nvinfer1::DataType dq_type = plan.half_dequant
+                                           ? nvinfer1::DataType::kHALF
+                                           : nvinfer1::DataType::kFLOAT;
+    auto* w_dq = network_->addDequantize(*w_const->getOutput(0),
+                                         *w_scale_tensor, dq_type);
     if (w_dq == nullptr || w_dq->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product weight dequantize");
@@ -18567,14 +18576,14 @@ class TensorRtGraphBuilder {
     // Private IDequantize per product, directly feeding MatrixMultiply.
     nvinfer1::Dims scalar_0d{};
     scalar_0d.nbDims = 0;
-    const float one = 1.0f;
+    const float act_dq_scale = plan.half_dequant ? std::ldexp(1.0f, -4) : 1.0f;
     LITERT_ASSIGN_OR_RETURN(
         auto* dq_scale,
-        AddFloatConstant(absl::MakeConstSpan(&one, 1), scalar_0d,
+        AddFloatConstant(absl::MakeConstSpan(&act_dq_scale, 1), scalar_0d,
                          "diffusion_int8_dq_scale_" + out_tag,
                          nvinfer1::DataType::kFLOAT));
-    auto* act_dq = network_->addDequantize(*it->second.quantized, *dq_scale,
-                                           nvinfer1::DataType::kFLOAT);
+    auto* act_dq =
+        network_->addDequantize(*it->second.quantized, *dq_scale, dq_type);
     if (act_dq == nullptr || act_dq->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product activation dequantize");
@@ -18586,9 +18595,32 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product matrix multiply");
     }
-    auto* rescaled =
-        network_->addElementWise(*product->getOutput(0), *it->second.row_scale,
-                                 nvinfer1::ElementWiseOperation::kPROD);
+    nvinfer1::ITensor* product_out = product->getOutput(0);
+    nvinfer1::ITensor* row_scale_out = it->second.row_scale;
+    if (plan.half_dequant) {
+      LITERT_ASSIGN_OR_RETURN(
+          product_out, AddCastTensor(product_out, nvinfer1::DataType::kFLOAT));
+      nvinfer1::Dims scalar_2d{};
+      scalar_2d.nbDims = 2;
+      scalar_2d.d[0] = 1;
+      scalar_2d.d[1] = 1;
+      const float unshift = std::ldexp(1.0f, 4);
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_unshift,
+          AddFloatConstant(absl::MakeConstSpan(&unshift, 1), scalar_2d,
+                           "diffusion_int8_unshift_" + out_tag,
+                           nvinfer1::DataType::kFLOAT));
+      auto* shifted_scale = network_->addElementWise(
+          *row_scale_out, *c_unshift, nvinfer1::ElementWiseOperation::kPROD);
+      if (shifted_scale == nullptr || shifted_scale->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product half-dequant row "
+                     "scale unshift");
+      }
+      row_scale_out = shifted_scale->getOutput(0);
+    }
+    auto* rescaled = network_->addElementWise(
+        *product_out, *row_scale_out, nvinfer1::ElementWiseOperation::kPROD);
     if (rescaled == nullptr || rescaled->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product row rescale");

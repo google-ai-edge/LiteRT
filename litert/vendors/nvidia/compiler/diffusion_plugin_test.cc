@@ -458,6 +458,7 @@ TEST_F(DiffusionPluginTest, Int8ProductsVariableChangesTheCacheKey) {
   std::string off;
   std::string all;
   std::string shared_only;
+  std::string half_dequant;
   {
     ScopedEnv s(litert::nvidia::kDiffusionInt8ProductsEnv, "0");
     off = SdkVersion("diffusion", aot_dir.c_str());
@@ -470,12 +471,20 @@ TEST_F(DiffusionPluginTest, Int8ProductsVariableChangesTheCacheKey) {
     ScopedEnv s(litert::nvidia::kDiffusionInt8ProductsEnv, "2");
     shared_only = SdkVersion("diffusion", aot_dir.c_str());
   }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionInt8ProductsEnv, "4");
+    half_dequant = SdkVersion("diffusion", aot_dir.c_str());
+  }
   EXPECT_NE(base, off);
   EXPECT_NE(base, all);
   EXPECT_NE(base, shared_only);
+  EXPECT_NE(base, half_dequant);
   EXPECT_NE(off, all);
   EXPECT_NE(off, shared_only);
+  EXPECT_NE(off, half_dequant);
   EXPECT_NE(all, shared_only);
+  EXPECT_NE(all, half_dequant);
+  EXPECT_NE(shared_only, half_dequant);
   EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
 }
 

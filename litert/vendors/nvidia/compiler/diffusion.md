@@ -125,7 +125,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D`, FP32 activations | Candidate, see "NCHW Twins" below: the NHWC tensors between convolutions are held in NCHW, so that no transpose layer surrounds a convolution. Any other value, 16-bit activations, and a subgraph without a convolution leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED` | unset (off) | `1` or `2` to enable | Per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE` whose `DEQUANTIZE` feeds several direct `FLOAT8_E4M3FN` constant FCs and nothing else, where `FP8_QDQ` is on | Candidate, see "Shared FP8 Q/DQ" below: each of the FCs is fused as a single-consumer chain is, with one TensorRT quantize for the chain (`1`) or one per FC (`2`). Any other value, `FP8_QDQ=0`, 16-bit activations, and a chain with any other reader leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` | `1` (on) | `0` to disable, `1` or `2` | Direct `FLOAT8_E4M3FN` constant FCs with runtime `FLOAT32` input and no static FP8 Q/DQ chain, FP32/BF16 activations | Enabled by default as `1` (schema v12), see "Dynamic Per-Row FP8 Inputs" below: dynamically quantizes each activation row by `s = max(max|x_row| / 448, 1e-12)` into TensorRT Q/DQ FP8 matmul with unit activation scale and rescales output rows by `s`, with one TensorRT quantize per input tensor (`1`) or one per FC (`2`). Set to `0` to roll back; FP16 activations, static Q/DQ chains, and other policies are unchanged. |
-| `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` | unset (off) | `1` or `2` to enable | Constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs with at least `2^16` weight elements, runtime `FLOAT32` input, FP32 activations | Candidate, see "Dynamic INT8 Products" below: host-requantizes weights per row to symmetric INT8 `[-127, 127]`, dynamically quantizes each activation row by `a = max(max|x_row| / 127, 1e-12)` once per input tensor, and runs TensorRT Q/DQ INT8 matmul (`1`: all eligible FCs; `2`: shared-input FCs only). Takes precedence over FP8 lowerings; bypasses preceding static FP8 Q/DQ pairs when every consumer is taken. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` | unset (off) | `1`, `2`, or `4` (probe) to enable | Constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs with at least `2^16` weight elements, runtime `FLOAT32` input, FP32 activations | Candidate, see "Dynamic INT8 Products" below: host-requantizes weights per row to symmetric INT8 `[-127, 127]`, dynamically quantizes each activation row by `a = max(max|x_row| / 127, 1e-12)` once per input tensor, and runs TensorRT Q/DQ INT8 matmul (`1`: all eligible FCs; `2`: shared-input FCs only; `4`: probe on all eligible FCs with `kHALF` dequantizes, `2^-4` folded into activation dequantize scale, and `Cast(kFLOAT)(y) * (a * 2^4)`). Takes precedence over FP8 lowerings; bypasses preceding static FP8 Q/DQ pairs when every consumer is taken. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC` | unset (off) | `1` to enable | Runtime `FLOAT32` `FULLY_CONNECTED` whose weights are a runtime rank-2 `FLOAT32` tensor `[rows, cols]`, no bias, no fused activation, FP32 activations, `FP16_ATTENTION` enabled | Candidate: computes runtime-weight `FULLY_CONNECTED` (such as an image decoder attention score product `QK^T`) in FP16 with `GEMM_SHIFT` scaling (`2^-k` on the weight operand, `2^k` after casting back to FP32), matching `FP16_ATTENTION` on `BATCH_MATMUL`. Logs `diffusion FP16 runtime FC: fcs=<n>` when engaged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM` | unset (`core`) | `core`, `stats`, `stats1`, `native`, `native32` | Matched 4-D GroupNorm cores (`[N, C, H, W] -> [N, G, C/G, H*W] -> core over {2, 3} -> [N, C, H, W]`) under FP16 islands | Candidate, see "4-D Spatial GroupNorm" below: lowers matched GroupNorm cores directly on the 4-D `[N, C, H, W]` tensor (`stats`: exact two-pass FP32 channel-then-group stats; `stats1`: single-pass FP32 `E[x^2] - E[x]^2`; `native`: TensorRT `INormalizationLayer` on `x` as-is; `native32`: FP32 `INormalizationLayer`). Unset/`core` keeps the reshaped norm core. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES` | unset (off) | `1` to enable | Attention score chains `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(beta=1) -> [RESHAPE] -> P2` where `P1` and `P2` take FP16 attention lowering (including W1c runtime-weight `FULLY_CONNECTED` for `P1`), FP32 activations | Candidate, see "Half-Precision Attention Scores" below: keeps scores, optional mask add, and softmax in `kHALF` end to end while keeping `P2`'s FP32 cast/post-shift unchanged. Logs `diffusion half scores: chains=<n>`. |
@@ -323,7 +323,7 @@ Promoted to default `1` in `kDiffusionLoweringVersion = 12`.
 
 ### Dynamic INT8 Products (candidate, default off)
 
-With `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` set to `1` or `2` (under
+With `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` set to `1`, `2`, or `4` (under
 the diffusion policy with FP32 activations), eligible constant-weight
 `FULLY_CONNECTED` ops (direct `FLOAT8_E4M3FN` or `FLOAT16` behind `DEQUANTIZE`,
 `rows * cols >= 65536`, runtime unquantized `FLOAT32` input and output) lower
@@ -331,7 +331,9 @@ as per-token dynamic INT8 x per-row INT8 products:
 
 - `1` takes every eligible `FULLY_CONNECTED`; `2` takes only those whose
   effective input tensor is read by at least two eligible `FULLY_CONNECTED` ops
-  (e.g. `q`, `k`, `v`, `MLP-in`).
+  (e.g. `q`, `k`, `v`, `MLP-in`); `4` is a bench/probe mode on every eligible
+  `FULLY_CONNECTED` that emits both dequantizes in `kHALF` with `2^-4` folded
+  into the activation dequantize scale and recovers `Cast(kFLOAT)(y) * (a * 2^4)`.
 - When an op applies, it takes precedence over FP8 Q/DQ and FP8 dynamic input
   lowerings. If its input comes through a static FP8 `QUANTIZE -> DEQUANTIZE`
   pair, it reads the pair's source tensor instead; the pair is omitted when
@@ -421,8 +423,8 @@ MLP-in reading one pair) and an environment set next to the diffusion policy
 kHALF; `half_scores`: one stream and `HALF_SCORES=1`; `shift0`: `GEMM_SHIFT=0`; for the static form also `qdq_shared1` and
 `qdq_shared2`: `FP8_QDQ_SHARED=1` and `=2`; for `fp8_per_row` also `fp8_dyn0`
 (`FP8_DYNAMIC_INPUTS=0` rollback) and `fp8_dyn2` (`=2`; `base` uses default
-`=1`); and for all three weight kinds `int8` and `int8_shared`:
-`INT8_PRODUCTS=1` and `=2`; and for `fp16` and `fp8_per_row` also `narrow_int8`
+`=1`); and for all three weight kinds `int8`, `int8_shared`, and `int8_half`:
+`INT8_PRODUCTS=1`, `=2`, and one-stream `=4` probe; and for `fp16` and `fp8_per_row` also `narrow_int8`
 and `narrow_fp8`: one stream with `NARROW_PRODUCTS=int8` and `=fp8`). Passing
 `--bench_env="<name>:<VAR>=<v>,<VAR>=<v>;<name>:..."` defines runtime
 environment sets for built-in graphs and `--bench_model` alike (an empty list

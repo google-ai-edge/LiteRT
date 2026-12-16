@@ -1707,6 +1707,105 @@ TEST(FluxLoweringGpuTest, Int8ProductsMatchReference) {
   }
 }
 
+// Probe INT8_PRODUCTS=4 (both dequantizes kHALF with 2^-4 folded into the
+// activation dequantize scale and Cast(kFLOAT)(y) * (a * 2^4)): verifies
+// finite outputs and agreement with the scalar INT8 reference on standard
+// shapes and a K=9216 large-sum correlated input whose unshifted dot product
+// exceeds the FP16 maximum (65504).
+TEST(FluxLoweringGpuTest, Int8ProductsHalfDequantProbeMatchReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv int8_env(kInt8Products, "4");
+  ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+
+  // (1) Standard 3072 x 3072 x 1536 FP16-dequantize and direct FP8 shapes.
+  {
+    constexpr int32_t kTokens = 1536;
+    constexpr int32_t kRows = 3072;
+    constexpr int32_t kColumns = 3072;
+    constexpr int32_t kBaseRows = 8;
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      const float row_mag = (m % 2 == 0) ? 0.125f : 125.0f;
+      for (int32_t k = 0; k < kColumns; ++k) {
+        base_input[static_cast<size_t>(m) * kColumns + k] =
+            row_mag *
+            static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+      }
+    }
+    const std::vector<float> full_input =
+        Fp8QdqFullyConnectedGraph::RepeatBaseRows(base_input, kBaseRows,
+                                                  kTokens, kColumns);
+    {
+      Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                                 /*with_bias=*/true);
+      const std::vector<float> ref =
+          graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {full_input}, ref.size(), &actual,
+                     "int8_half_fp16_3072x3072x1536");
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int8_half_fp16_3072x3072x1536", actual, ref,
+                            kFp16RelTol);
+    }
+    {
+      DirectFp8FullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                         /*per_channel=*/true,
+                                         /*with_bias=*/true);
+      const std::vector<float> ref =
+          graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {full_input}, ref.size(), &actual,
+                     "int8_half_fp8_3072x3072x1536");
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int8_half_fp8_3072x3072x1536", actual, ref,
+                            kFp16RelTol);
+    }
+  }
+
+  // (2) Large-sum K=9216 stress: inputs correlated with the signs of row 0
+  // weights so sum_k x_q[k] * w[0, k] exceeds 1e5 (> 65504 unshifted), while
+  // the 2^-4 shift keeps the kHALF product finite (~7.3e3) and unshifts back
+  // to FP32 cleanly even with large row scales.
+  {
+    constexpr int32_t kTokens = 64;
+    constexpr int32_t kRows = 3072;
+    constexpr int32_t kColumns = 9216;
+    constexpr int32_t kBaseRows = 4;
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      const float row_mag = (m == 0)   ? 1.0f
+                            : (m == 1) ? 100.0f
+                            : (m == 2) ? 0.01f
+                                       : 1000.0f;
+      for (int32_t k = 0; k < kColumns; ++k) {
+        const float sign = ((k % 41) >= 20) ? 1.0f : -1.0f;
+        base_input[static_cast<size_t>(m) * kColumns + k] =
+            row_mag * sign * (m == 3 ? -1.0f : 1.0f);
+      }
+    }
+    const std::vector<float> full_input =
+        Fp8QdqFullyConnectedGraph::RepeatBaseRows(base_input, kBaseRows,
+                                                  kTokens, kColumns);
+    Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                               /*with_bias=*/true);
+    const std::vector<float> ref =
+        graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {full_input}, ref.size(), &actual,
+                   "int8_half_large_sum_3072x9216x64");
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("int8_half_large_sum_3072x9216x64", actual, ref,
+                          kFp16RelTol);
+  }
+}
+
 TEST(FluxLoweringGpuTest, NarrowProductsMatchReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);

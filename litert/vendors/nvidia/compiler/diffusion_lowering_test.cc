@@ -1664,18 +1664,22 @@ TEST(Int8ProductsTest, PlannedOnlyUnderDiffusionFp32WithOneOrTwo) {
       {"diffusion", fp32, "0", Mode::kOff},
       {"diffusion", fp32, "1", Mode::kAll},
       {"diffusion", fp32, "2", Mode::kSharedInputOnly},
+      {"diffusion", fp32, "4", Mode::kAllHalfDequant},
       {"diffusion", fp32, "3", Mode::kOff},
       {"diffusion", fp32, "true", Mode::kOff},
       {"diffusion", fp32, " 1", Mode::kOff},
       // 16-bit activation modes decline.
       {"diffusion", fp16, "1", Mode::kOff},
       {"diffusion", fp16, "2", Mode::kOff},
+      {"diffusion", fp16, "4", Mode::kOff},
       {"diffusion", bf16, "1", Mode::kOff},
       {"diffusion", bf16, "2", Mode::kOff},
+      {"diffusion", bf16, "4", Mode::kOff},
       // Other policies decline.
       {nullptr, fp32, "1", Mode::kOff},
       {"", fp32, "1", Mode::kOff},
       {"all", fp32, "1", Mode::kOff},
+      {"all", fp32, "4", Mode::kOff},
       {"safe", fp32, "2", Mode::kOff},
       {"gemma4", fp32, "1", Mode::kOff},
   };
@@ -1697,15 +1701,17 @@ TEST(Int8ProductsTest, EligibilitySharedInputAndPairBypassPredicates) {
   valid.shared_input_eligible_fcs = 1;
   const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
 
-  // Value "1" takes single-consumer and shared-input eligible ops; value "2"
-  // requires shared_input_eligible_fcs >= 2.
+  // Value "1" and "4" take single-consumer and shared-input eligible ops;
+  // value "2" requires shared_input_eligible_fcs >= 2.
   EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", valid));
+  EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "4", valid));
   EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "2", valid));
   {
     Int8ProductFacts shared = valid;
     shared.shared_input_eligible_fcs = 2;
     EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", shared));
     EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "2", shared));
+    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "4", shared));
   }
   // FLOAT16 behind DEQUANTIZE is also eligible.
   {

@@ -3371,4 +3371,99 @@ TEST(FluxLoweringBuildTest, Fp8QdqNarrowFusesOnlyNarrowChain) {
   }
 }
 
+TEST(FluxLoweringBuildTest, Int8ProductsHalfDequantProbeBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act(kActivations, nullptr);
+  ScopedTestEnv np_env(kNarrowProducts, nullptr);
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+  const double one_byte_weights =
+      static_cast<double>(static_cast<size_t>(kRows) * kColumns);
+
+  // (1) FLOAT16-dequantize FC: INT8_PRODUCTS=4 builds cleanly with 1-byte
+  // INT8 weights and differs from both unset and INT8_PRODUCTS=1.
+  {
+    Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                               /*with_bias=*/true);
+    std::vector<uint8_t> plan_unset;
+    std::vector<uint8_t> plan_1;
+    std::vector<uint8_t> plan_4;
+    {
+      ScopedTestEnv int8_env(kInt8Products, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_unset = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"int8_half fp16 3072x3072 int8=<unset>\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          plan_unset.size(),
+          static_cast<unsigned long long>(PlanFingerprint(plan_unset)));
+      std::fflush(stdout);
+    }
+    {
+      ScopedTestEnv int8_env(kInt8Products, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_1 = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv int8_env(kInt8Products, "4");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_4 = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"int8_half fp16 3072x3072 int8=4\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          plan_4.size(),
+          static_cast<unsigned long long>(PlanFingerprint(plan_4)));
+      std::fflush(stdout);
+    }
+    EXPECT_NE(plan_4, plan_unset);
+    EXPECT_NE(plan_4, plan_1);
+    EXPECT_LE(static_cast<double>(plan_4.size()) / one_byte_weights, 1.05);
+  }
+
+  // (2) SingleStreamBlockGraph across all three weight kinds builds cleanly
+  // under INT8_PRODUCTS=4 and differs from unset and =1.
+  for (const BlockWeightKind kind :
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
+        BlockWeightKind::kFp8StaticQdq}) {
+    SingleStreamBlockWeights weights(kind, /*heads=*/4, /*head_depth=*/64,
+                                     /*blocks=*/1);
+    SingleStreamBlockShape shape;
+    shape.text_tokens = 16;
+    shape.image_tokens = 32;
+    shape.heads = 4;
+    shape.head_depth = 64;
+    shape.blocks = 1;
+    SingleStreamBlockGraph block(shape, weights);
+    std::vector<uint8_t> plan_unset;
+    std::vector<uint8_t> plan_1;
+    std::vector<uint8_t> plan_4;
+    {
+      ScopedTestEnv int8_env(kInt8Products, nullptr);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_unset = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv int8_env(kInt8Products, "1");
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_1 = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv int8_env(kInt8Products, "4");
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue())
+          << BlockWeightKindName(kind) << ": " << built.Error().Message();
+      plan_4 = std::move(built->engine);
+    }
+    EXPECT_NE(plan_4, plan_unset) << BlockWeightKindName(kind);
+    EXPECT_NE(plan_4, plan_1) << BlockWeightKindName(kind);
+  }
+}
+
 }  // namespace
