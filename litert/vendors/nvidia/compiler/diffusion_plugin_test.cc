@@ -345,6 +345,40 @@ TEST_F(DiffusionPluginTest, Fp16IslandsVariableChangesTheCacheKey) {
   EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
 }
 
+// NCHW twins is a candidate, off unless set: as for FP16 islands.
+TEST_F(DiffusionPluginTest, NchwTwinsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_twins(litert::nvidia::kDiffusionNchwTwinsEnv, nullptr);
+  ScopedEnv unset_islands(litert::nvidia::kDiffusionFp16IslandsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string off;
+  std::string on;
+  std::string both;
+  std::string islands_only;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionNchwTwinsEnv, "0");
+    off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionNchwTwinsEnv, "1");
+    on = SdkVersion("diffusion", aot_dir.c_str());
+    ScopedEnv islands(litert::nvidia::kDiffusionFp16IslandsEnv, "1");
+    both = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv islands(litert::nvidia::kDiffusionFp16IslandsEnv, "1");
+    islands_only = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, off);
+  EXPECT_NE(base, on);
+  EXPECT_NE(off, on);
+  // The two candidates are told apart, alone and together.
+  EXPECT_NE(on, islands_only);
+  EXPECT_NE(both, on);
+  EXPECT_NE(both, islands_only);
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
 TEST_F(DiffusionPluginTest, DiffusionPolicyMarksBytecodeToShareProcessArena) {
   const std::vector<uint8_t> diffusion_bytes =
       CompileSimpleAdd("diffusion", nullptr);

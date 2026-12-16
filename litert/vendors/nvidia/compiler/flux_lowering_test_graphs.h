@@ -94,6 +94,8 @@ inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 inline constexpr char kFp16Islands[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS";
+inline constexpr char kNchwTwins[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS";
 
 // The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
 // FP16, BF16, and unset (null).
@@ -1975,6 +1977,9 @@ struct ResnetBlockOptions {
   // BFLOAT16. For a graph without the residual add, whose output it is.
   // Reference() does not model it.
   bool bfloat16_convolution_result = false;
+  // Behind the SiLU, the left and right halves of the image change places:
+  // two SLICE ops along W and a CONCATENATION of their results on axis 2.
+  bool swap_halves = false;
   // RESIZE_NEAREST_NEIGHBOR to twice the size, half_pixel_centers.
   bool upsample = false;
   // A final TRANSPOSE {0, 3, 1, 2}: the output of the graph is NCHW.
@@ -1991,7 +1996,9 @@ struct ResnetBlockOptions {
 //   n   = RESHAPE(MUL(d, r), [1, C, S, S]) * weight + bias     [1, C, 1, 1]
 //   act = n' * LOGISTIC(n'), n' = TRANSPOSE(n, {0, 2, 3, 1})   SiLU
 //   y   = CONV_2D 3x3 (act) + h
-// then optionally RESIZE_NEAREST_NEIGHBOR x2 and a TRANSPOSE to NCHW.
+// then optionally RESIZE_NEAREST_NEIGHBOR x2 and a TRANSPOSE to NCHW; and
+// optionally, between the SiLU and the convolution, the halves of the image
+// swapped by SLICE and CONCATENATION.
 // x [1, size, size, in_channels] FLOAT32 -> y FLOAT32.
 class ResnetBlockGraph {
  public:
@@ -2011,7 +2018,9 @@ class ResnetBlockGraph {
         group_shape_{1, groups, channels / groups, size * size},
         statistic_shape_{1, groups, 1, 1},
         nchw_shape_{1, channels, size, size},
-        resize_size_{2 * size, 2 * size} {
+        resize_size_{2 * size, 2 * size},
+        half_begin_{0, 0, size / 2, 0},
+        half_size_{1, size, size / 2, channels} {
     for (size_t i = 0; i < stem_filter_.size(); ++i) {
       stem_filter_[i] =
           0.01f * static_cast<float>(static_cast<int>(i % 41) - 20);
@@ -2102,8 +2111,27 @@ class ResnetBlockGraph {
     Binary<tflite::MulOptionsT>(kLiteRtOpCodeTflMul, n, gate, act);
 
     LiteRtTensorT* y = &act;
+    if (options.swap_halves) {
+      auto& left = Float(half_size_, "left_half");
+      Slice(act, zero_begin_, left);
+      auto& right = Float(half_size_, "right_half");
+      Slice(act, half_begin_, right);
+      auto& swapped = Float({1, size, size, channels}, "swapped_halves");
+      auto& concat = graph_->EmplaceOp();
+      concat.SetOpCode(kLiteRtOpCodeTflConcatenation);
+      tflite::ConcatenationOptionsT concat_options;
+      concat_options.axis = 2;
+      tflite::BuiltinOptionsUnion concat_union;
+      concat_union.Set(std::move(concat_options));
+      litert::internal::SetTflOptions(concat, std::move(concat_union));
+      litert::internal::AttachInput(&right, concat);
+      litert::internal::AttachInput(&left, concat);
+      litert::internal::AttachOutput(&swapped, concat);
+      ops_.push_back(&concat);
+      y = &swapped;
+    }
     if (options.convolution) {
-      y = &Convolution(act, filter_, conv_bias_, channels, "conv",
+      y = &Convolution(*y, filter_, conv_bias_, channels, "conv",
                        options.bfloat16_convolution_result
                            ? kLiteRtElementTypeBFloat16
                            : kLiteRtElementTypeFloat32);
@@ -2176,6 +2204,21 @@ class ResnetBlockGraph {
     for (float& value : y) {
       const double x = static_cast<double>(value);
       value = static_cast<float>(x / (1.0 + std::exp(-x)));
+    }
+    if (options_.swap_halves) {
+      std::vector<float> swapped(y.size());
+      const int32_t half = size_ / 2;
+      for (int32_t row = 0; row < size_; ++row) {
+        for (int32_t column = 0; column < size_; ++column) {
+          const size_t from =
+              (static_cast<size_t>(row) * size_ + (column + half) % size_) *
+              channels_;
+          const size_t to =
+              (static_cast<size_t>(row) * size_ + column) * channels_;
+          std::copy_n(y.data() + from, channels_, swapped.data() + to);
+        }
+      }
+      y = std::move(swapped);
     }
     if (options_.convolution) {
       y = ConvolutionReference(y, size_, channels_, channels_, filter_,
@@ -2286,6 +2329,20 @@ class ResnetBlockGraph {
     ops_.push_back(&op);
   }
 
+  // SLICE of half of `input` along W, from `begin`.
+  void Slice(LiteRtTensorT& input, const std::vector<int32_t>& begin,
+             LiteRtTensorT& output) {
+    auto& begin_constant = Int32Constant(begin, "slice_begin");
+    auto& size_constant = Int32Constant(half_size_, "slice_size");
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflSlice);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&begin_constant, op);
+    litert::internal::AttachInput(&size_constant, op);
+    litert::internal::AttachOutput(&output, op);
+    ops_.push_back(&op);
+  }
+
   // MEAN of `input` over the axes {2, 3}.
   void Mean(LiteRtTensorT& input, bool keep_dims, LiteRtTensorT& output) {
     auto& axes = Int32Constant(axes_, "mean_axes");
@@ -2344,9 +2401,206 @@ class ResnetBlockGraph {
   std::vector<int32_t> statistic_shape_;
   std::vector<int32_t> nchw_shape_;
   std::vector<int32_t> resize_size_;
+  std::vector<int32_t> half_begin_;
+  std::vector<int32_t> half_size_;
+  const std::vector<int32_t> zero_begin_ = {0, 0, 0, 0};
   const std::vector<int32_t> to_nchw_ = {0, 3, 1, 2};
   const std::vector<int32_t> to_nhwc_ = {0, 2, 3, 1};
   const std::vector<int32_t> axes_ = {2, 3};
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
+// A graph whose tensors share values across the two layouts:
+//   y = TRANSPOSE(x, {0, 2, 3, 1})        x is NCHW, y its NHWC form
+//   a = TRANSPOSE(y, {0, 3, 1, 2})        x again
+//   b = TRANSPOSE(y, {0, 3, 1, 2})        and again
+//   c = CONV_2D 3x3 (y)
+// with a, b and c its outputs. Under NCHW twins neither TRANSPOSE is a layer,
+// so a and b are the input of the network itself, twice: each output still
+// needs a tensor of its own.
+// x [1, channels, size, size] FLOAT32 -> a, b [1, channels, size, size],
+// c [1, size, size, channels], FLOAT32.
+class LayoutAliasGraph {
+ public:
+  LayoutAliasGraph(int32_t size, int32_t channels)
+      : filter_(static_cast<size_t>(channels) * 9 * channels), bias_(channels) {
+    for (size_t i = 0; i < filter_.size(); ++i) {
+      filter_[i] = 0.01f * static_cast<float>(static_cast<int>(i % 23) - 11);
+    }
+    graph_ = &model_.EmplaceSubgraph();
+    auto& x = Float({1, channels, size, size}, "input");
+    graph_->Inputs().push_back(&x);
+    auto& y = Float({1, size, size, channels}, "nhwc");
+    Transpose(x, to_nhwc_, y);
+    auto& a = Float({1, channels, size, size}, "output_a");
+    Transpose(y, to_nchw_, a);
+    auto& b = Float({1, channels, size, size}, "output_b");
+    Transpose(y, to_nchw_, b);
+    auto& filter = Float({channels, 3, 3, channels}, "filter");
+    SetWeightsFromUnownedBuffer(
+        filter.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(filter_.data()),
+                              filter_.size() * sizeof(float)));
+    auto& bias = Float({channels}, "bias");
+    SetWeightsFromUnownedBuffer(
+        bias.Weights(), litert::BufferRef<uint8_t>(
+                            reinterpret_cast<const uint8_t*>(bias_.data()),
+                            bias_.size() * sizeof(float)));
+    auto& c = Float({1, size, size, channels}, "output_c");
+    auto& conv = graph_->EmplaceOp();
+    conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+    tflite::Conv2DOptionsT conv_options;
+    conv_options.padding = tflite::Padding_SAME;
+    conv_options.stride_w = 1;
+    conv_options.stride_h = 1;
+    conv_options.dilation_w_factor = 1;
+    conv_options.dilation_h_factor = 1;
+    tflite::BuiltinOptionsUnion conv_union;
+    conv_union.Set(std::move(conv_options));
+    litert::internal::SetTflOptions(conv, std::move(conv_union));
+    litert::internal::AttachInput(&y, conv);
+    litert::internal::AttachInput(&filter, conv);
+    litert::internal::AttachInput(&bias, conv);
+    litert::internal::AttachOutput(&c, conv);
+    graph_->Outputs().push_back(&a);
+    graph_->Outputs().push_back(&b);
+    graph_->Outputs().push_back(&c);
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  LiteRtTensorT& Float(const std::vector<int32_t>& dims, const char* name) {
+    auto& tensor = graph_->EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    tensor.SetName(name);
+    return tensor;
+  }
+
+  void Transpose(LiteRtTensorT& input, const std::vector<int32_t>& permutation,
+                 LiteRtTensorT& output) {
+    auto& constant = graph_->EmplaceTensor();
+    constant.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {4}));
+    constant.SetName("permutation");
+    SetWeightsFromUnownedBuffer(
+        constant.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(permutation.data()),
+            permutation.size() * sizeof(int32_t)));
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflTranspose);
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&constant, op);
+    litert::internal::AttachOutput(&output, op);
+  }
+
+  std::vector<float> filter_;
+  std::vector<float> bias_;
+  const std::vector<int32_t> to_nchw_ = {0, 3, 1, 2};
+  const std::vector<int32_t> to_nhwc_ = {0, 2, 3, 1};
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+};
+
+// A 3x3 SAME CONV_2D([1, size, size, channels]) followed by ADD with a rank-5
+// one-element constant [1, 1, 1, 1, 1], yielding a rank-5 output
+// [1, 1, size, size, channels]. Under NCHW twins the ADD raises the rank past
+// 4 and therefore must leave twins rather than holding a rank-5 tensor in the
+// twin map.
+class ConvRankFiveBroadcastGraph {
+ public:
+  ConvRankFiveBroadcastGraph(int32_t size, int32_t channels,
+                             bool constant_first = false)
+      : filter_(static_cast<size_t>(channels) * 9 * channels), bias_(channels) {
+    for (size_t i = 0; i < filter_.size(); ++i) {
+      filter_[i] = 0.01f * static_cast<float>(static_cast<int>(i % 23) - 11);
+    }
+    graph_ = &model_.EmplaceSubgraph();
+    auto& input = Float({1, size, size, channels}, "input");
+    graph_->Inputs().push_back(&input);
+
+    auto& filter = Float({channels, 3, 3, channels}, "filter");
+    SetWeightsFromUnownedBuffer(
+        filter.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(filter_.data()),
+                              filter_.size() * sizeof(float)));
+    auto& bias = Float({channels}, "bias");
+    SetWeightsFromUnownedBuffer(
+        bias.Weights(), litert::BufferRef<uint8_t>(
+                            reinterpret_cast<const uint8_t*>(bias_.data()),
+                            bias_.size() * sizeof(float)));
+    auto& conv_out = Float({1, size, size, channels}, "conv_out");
+    auto& conv = graph_->EmplaceOp();
+    conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+    tflite::Conv2DOptionsT conv_options;
+    conv_options.padding = tflite::Padding_SAME;
+    conv_options.stride_w = 1;
+    conv_options.stride_h = 1;
+    conv_options.dilation_w_factor = 1;
+    conv_options.dilation_h_factor = 1;
+    tflite::BuiltinOptionsUnion conv_union;
+    conv_union.Set(std::move(conv_options));
+    litert::internal::SetTflOptions(conv, std::move(conv_union));
+    litert::internal::AttachInput(&input, conv);
+    litert::internal::AttachInput(&filter, conv);
+    litert::internal::AttachInput(&bias, conv);
+    litert::internal::AttachOutput(&conv_out, conv);
+    ops_.push_back(&conv);
+
+    auto& offset = Float({1, 1, 1, 1, 1}, "rank5_offset");
+    SetWeightsFromUnownedBuffer(
+        offset.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&offset_),
+                                   sizeof(offset_)));
+    auto& output = Float({1, 1, size, size, channels}, "output");
+    auto& add = graph_->EmplaceOp();
+    add.SetOpCode(kLiteRtOpCodeTflAdd);
+    tflite::BuiltinOptionsUnion add_union;
+    add_union.Set(tflite::AddOptionsT{});
+    litert::internal::SetTflOptions(add, std::move(add_union));
+    if (constant_first) {
+      litert::internal::AttachInput(&offset, add);
+      litert::internal::AttachInput(&conv_out, add);
+    } else {
+      litert::internal::AttachInput(&conv_out, add);
+      litert::internal::AttachInput(&offset, add);
+    }
+    litert::internal::AttachOutput(&output, add);
+    ops_.push_back(&add);
+    graph_->Outputs().push_back(&output);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  LiteRtTensorT& Float(const std::vector<int32_t>& dims, const char* name) {
+    auto& tensor = graph_->EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    tensor.SetName(name);
+    return tensor;
+  }
+
+  std::vector<float> filter_;
+  std::vector<float> bias_;
+  float offset_ = 0.25f;
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   std::vector<LiteRtOpT*> ops_;

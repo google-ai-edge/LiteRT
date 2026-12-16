@@ -120,6 +120,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ` | enabled (on) | `0` to disable | Direct `FLOAT8_E4M3FN` constant FCs fed by single-consumer per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE`, FP32/BF16 activations | Fuses the activation Q/DQ chain with the weight `Dequantize` into TensorRT's Q/DQ FP8 matmul topology, quantizing directly from `FLOAT32` into `kFP8` and dequantizing to `kFLOAT` with no shift. Set to `0` to roll back. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS` | unset (off) | `1` to enable | Blockwise INT4 and per-channel INT8 FCs, FP32 activations | Emulates XNNPack's per-row dynamic asymmetric int8 input quantization (`xnn_qd8_asymmetric_quantization_params`) in FP32 before the matmul and rescales per row by `1 / inv_scale` before bias. Leaves FP16-constant and direct FP8 FCs untouched. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D` that computes in FP16 (`FP16_CONV` on), FP32 activations | Candidate, see "FP16 Islands" below: the values between FP16 convolutions stay FP16, the statistics of op-by-op norms stay FP32. Any other value, 16-bit activations, `FP16_CONV=0`, and a subgraph without such a convolution leave the plan unchanged. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D`, FP32 activations | Candidate, see "NCHW Twins" below: the NHWC tensors between convolutions are held in NCHW, so that no transpose layer surrounds a convolution. Any other value, 16-bit activations, and a subgraph without a convolution leave the plan unchanged. |
 
 ### FP16 Islands (candidate, default off)
 
@@ -170,6 +171,40 @@ that has such a convolution:
 
 The switch does not change `kDiffusionLoweringVersion`: unset, every graph
 builds the plan it built before.
+
+### NCHW Twins (candidate, default off)
+
+A model is NHWC, a TensorRT convolution is NCHW, and an image decoder export
+writes its group norm in NCHW between a `TRANSPOSE {0, 3, 1, 2}` and a
+`TRANSPOSE {0, 2, 3, 1}`. Without the switch every convolution has a transpose
+layer on each side, and they do not cancel against the norm's own: the SiLU
+and the residual add lie between them. With
+`LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS=1`, in a subgraph with a
+`CONV_2D`, a rank-4 NHWC tensor may be held as its *twin*, the same values in
+NCHW order, with no NHWC tensor in the network:
+
+- **Producers of a twin**: `CONV_2D` (its own NCHW result);
+  `TRANSPOSE {0, 2, 3, 1}` (its operand is the twin of its result, no layer);
+  `LOGISTIC` and `TANH` of a twin; `ADD`, `SUB` and `MUL` of two twins of one
+  shape, or of a twin and a one-element constant of rank at most 4;
+  `RESIZE_NEAREST_NEIGHBOR` of a twin; `SLICE` at a constant offset of a twin
+  (begin and size in the twin's axis order); `CONCATENATION` of run-time
+  operands that are all twins (axis 0 -> 0, 1 -> 2, 2 -> 3, 3 -> 1).
+- **Readers of a twin**: the ops above; `CONV_2D` (no transpose in front);
+  `TRANSPOSE {0, 3, 1, 2}` (its result is the twin, no layer).
+- **Every other op** reads the NHWC tensor, which is transposed from the twin
+  once, on first use; a subgraph output held as a twin leaves in NHWC the
+  same way. Since a transpose between the layouts adds no layer, one TensorRT
+  tensor can stand for several tensors of the model: an output that would be
+  an input of the network, or a tensor that already is an output, gets an
+  identity layer of its own.
+
+The switch is independent of FP16 islands and composes with it: with both, a
+convolution, group norm, SiLU, convolution run has no transpose layer, and
+its only FP32 values of activation size are the casts inside the norm core
+that feed the FP32 statistics. The compile log reports
+`diffusion nchw twins: twins=<n> nhwc_transposes=<k>`. The switch does not
+change `kDiffusionLoweringVersion`.
 
 Separately, dispatch honors `LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0` (default
 enabled) to disable process-wide activation arena sharing for plans carrying

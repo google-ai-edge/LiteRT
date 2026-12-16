@@ -21,6 +21,7 @@
 // Run the binary directly, with the library on the path:
 //   LD_LIBRARY_PATH=<sdk>/lib flux_lowering_build_test
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -45,6 +46,7 @@ using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedReference;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::ConvolutionReference;
+using ::litert::nvidia::flux_test::ConvRankFiveBroadcastGraph;
 using ::litert::nvidia::flux_test::DirectFp8FcCase;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedReference;
@@ -72,9 +74,11 @@ using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kHybridInputs;
+using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
+using ::litert::nvidia::flux_test::LayoutAliasGraph;
 using ::litert::nvidia::flux_test::NearestResizeGraph;
 using ::litert::nvidia::flux_test::NearestResizeReference;
 using ::litert::nvidia::flux_test::OneHotTableForm;
@@ -1692,6 +1696,193 @@ TEST(FluxLoweringBuildTest, Fp16IslandsAreOfTheDiffusionPolicyOnly) {
       auto built = block.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, unset);
+    }
+  }
+}
+
+// W1b (LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS, a candidate, default off):
+// the residual block builds with the variable unset, "0" and "1", alone and
+// with FP16 islands, in every activation mode. Unset and "0" build the same
+// plan; with FP32 activations "1" builds another one, and another one again
+// with FP16 islands; with 16-bit activations neither variable changes
+// anything. One of the blocks swaps the halves of the image between the SiLU
+// and the convolution, with SLICE and CONCATENATION on twins.
+TEST(FluxLoweringBuildTest, NchwTwinsResnetBlockBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  std::vector<ResnetBlockCase> cases = ResnetBlockCases();
+  ResnetBlockOptions swap_halves;
+  swap_halves.swap_halves = true;
+  cases.push_back({"swap halves", 32, swap_halves});
+  ResnetBlockOptions swap_upsample;
+  swap_upsample.swap_halves = true;
+  swap_upsample.upsample = true;
+  cases.push_back({"swap halves and upsample", 32, swap_upsample});
+  for (const ResnetBlockCase& c : cases) {
+    ResnetBlockGraph graph(/*size=*/64, c.in_channels, /*channels=*/128,
+                           /*groups=*/32, c.options);
+    for (const char* activations : kActivationModes) {
+      ScopedTestEnv activation_mode(kActivations, activations);
+      const bool fp32_activations =
+          activations == nullptr || std::string(activations) == "0";
+      // The plans for twins unset, "0" and "1": without islands, then with.
+      std::vector<std::vector<uint8_t>> plans;
+      for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+        ScopedTestEnv islands_env(kFp16Islands, islands);
+        for (const char* twins : kIslandsValues) {
+          const std::string label =
+              std::string(c.name) + " act=" + Printable(activations) +
+              " islands=" + Printable(islands) + " twins=" + Printable(twins);
+          SCOPED_TRACE(label);
+          ScopedTestEnv twins_env(kNchwTwins, twins);
+          ASSERT_TRUE(graph.AllOpsSupported());
+          auto built = graph.Build();
+          ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+          EXPECT_EQ(built->input_names.size(), 1u);
+          EXPECT_EQ(built->output_names.size(), 1u);
+          std::printf(
+              "FLUX_BUILD_CHECK case=\"resnet_block %s\" "
+              "plan_bytes=%zu plan_fnv1a=%016llx\n",
+              label.c_str(), built->engine.size(),
+              static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+          std::fflush(stdout);
+          plans.push_back(std::move(built->engine));
+        }
+      }
+      SCOPED_TRACE(std::string(c.name) + " act=" + Printable(activations));
+      ASSERT_EQ(plans.size(), 6u);
+      EXPECT_EQ(plans[0], plans[1]);
+      EXPECT_EQ(plans[3], plans[4]);
+      if (fp32_activations) {
+        EXPECT_NE(plans[2], plans[0]);
+        EXPECT_NE(plans[5], plans[3]);
+        EXPECT_NE(plans[5], plans[2]);
+      } else {
+        for (size_t i = 1; i < plans.size(); ++i) {
+          EXPECT_EQ(plans[i], plans[0]) << i;
+        }
+      }
+    }
+  }
+}
+
+// Under NCHW twins a TRANSPOSE between the layouts adds no layer, so one
+// TensorRT tensor can stand for several tensors of the model: here two
+// outputs are the input of the graph itself. Each output of the engine still
+// has a tensor and a name of its own, alone and with FP16 islands.
+TEST(FluxLoweringBuildTest, NchwTwinsGiveEachOutputItsOwnTensor) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv activation_mode(kActivations, nullptr);
+  LayoutAliasGraph graph(/*size=*/8, /*channels=*/16);
+  std::vector<uint8_t> unset;
+  for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+    ScopedTestEnv islands_env(kFp16Islands, islands);
+    for (const char* twins : kIslandsValues) {
+      SCOPED_TRACE("islands " + Printable(islands) + ", twins " +
+                   Printable(twins));
+      ScopedTestEnv twins_env(kNchwTwins, twins);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_EQ(built->input_names.size(), 1u);
+      ASSERT_EQ(built->output_names.size(), 3u);
+      EXPECT_NE(built->output_names[0], built->output_names[1]);
+      EXPECT_NE(built->output_names[0], built->output_names[2]);
+      EXPECT_NE(built->output_names[1], built->output_names[2]);
+      // A plan holds the names of its inputs and outputs: a tensor that was
+      // given a second name would have lost the first.
+      const auto in_plan = [&built](const std::string& name) {
+        return std::search(built->engine.begin(), built->engine.end(),
+                           name.begin(), name.end()) != built->engine.end();
+      };
+      EXPECT_TRUE(in_plan(built->input_names[0])) << built->input_names[0];
+      for (const std::string& name : built->output_names) {
+        EXPECT_TRUE(in_plan(name)) << name;
+      }
+      if (islands == nullptr && twins == nullptr) {
+        unset = built->engine;
+      } else if (twins != nullptr && std::string(twins) == "1") {
+        EXPECT_NE(built->engine, unset);
+      }
+    }
+  }
+}
+
+// A one-element constant of rank above 4 raises the result rank past 4, so
+// the elementwise op must leave NCHW twins rather than placing a rank-5 tensor
+// into the twin map (where a 4-axis transpose back to NHWC would fail).
+TEST(FluxLoweringBuildTest, NchwTwinsLeaveHigherRankBroadcastInNhwc) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv activation_mode(kActivations, nullptr);
+  for (const bool constant_first : {false, true}) {
+    ConvRankFiveBroadcastGraph graph(/*size=*/8, /*channels=*/16,
+                                     constant_first);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
+      ScopedTestEnv islands_env(kFp16Islands, islands);
+      std::vector<uint8_t> unset;
+      for (const char* twins : kIslandsValues) {
+        SCOPED_TRACE(std::string(constant_first ? "const_lhs" : "const_rhs") +
+                     " islands=" + Printable(islands) +
+                     " twins=" + Printable(twins));
+        ScopedTestEnv twins_env(kNchwTwins, twins);
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_FALSE(built->engine.empty());
+        EXPECT_EQ(built->input_names.size(), 1u);
+        EXPECT_EQ(built->output_names.size(), 1u);
+        if (twins == nullptr) {
+          unset = std::move(built->engine);
+        } else if (std::string(twins) == "0") {
+          EXPECT_EQ(built->engine, unset);
+        }
+      }
+    }
+  }
+}
+
+// NCHW twins engage only in a graph with a convolution, under the diffusion
+// policy.
+TEST(FluxLoweringBuildTest, NchwTwinsNeedAConvolutionAndTheDiffusionPolicy) {
+  ResnetBlockOptions no_convolution;
+  no_convolution.stem_convolution = false;
+  no_convolution.convolution = false;
+  ResnetBlockGraph norm_only(/*size=*/32, /*in_channels=*/64, /*channels=*/64,
+                             /*groups=*/32, no_convolution);
+  ResnetBlockGraph block(/*size=*/32, /*in_channels=*/32, /*channels=*/64,
+                         /*groups=*/32);
+  SquaredDifferenceGraph squared_difference(/*tokens=*/256, /*channels=*/3072);
+  const auto build = [](auto& graph, const char* twins) {
+    ScopedTestEnv twins_env(kNchwTwins, twins);
+    auto built = graph.Build();
+    EXPECT_TRUE(built.HasValue());
+    return built.HasValue() ? std::move(built->engine) : std::vector<uint8_t>();
+  };
+  {
+    ScopedTestEnv policy(kPolicy, "diffusion");
+    for (const char* activations : kActivationModes) {
+      SCOPED_TRACE("activations " + Printable(activations));
+      ScopedTestEnv activation_mode(kActivations, activations);
+      EXPECT_EQ(build(norm_only, "1"), build(norm_only, nullptr));
+      EXPECT_EQ(build(squared_difference, "1"),
+                build(squared_difference, nullptr));
+    }
+    // FP32 convolutions have twins too: the variable does not need FP16
+    // ones.
+    ScopedTestEnv activation_mode(kActivations, nullptr);
+    ScopedTestEnv conv_env(kFp16Conv, "0");
+    const std::vector<uint8_t> unset = build(block, nullptr);
+    ASSERT_FALSE(unset.empty());
+    EXPECT_NE(build(block, "1"), unset);
+  }
+  for (const char* policy : {static_cast<const char*>(nullptr), "all"}) {
+    ScopedTestEnv partition_policy(kPolicy, policy);
+    for (const char* activations : kActivationModes) {
+      SCOPED_TRACE("policy " + Printable(policy) + ", activations " +
+                   Printable(activations));
+      ScopedTestEnv activation_mode(kActivations, activations);
+      const std::vector<uint8_t> unset = build(block, nullptr);
+      ASSERT_FALSE(unset.empty());
+      EXPECT_EQ(build(block, "1"), unset);
     }
   }
 }

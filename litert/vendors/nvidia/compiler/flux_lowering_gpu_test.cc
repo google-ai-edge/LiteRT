@@ -86,6 +86,7 @@ using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kHybridInputs;
+using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
@@ -1518,6 +1519,14 @@ double PsnrDb(const std::vector<float>& actual,
 // of one value (variance 0). Gates, both ways: 3e-2 of the largest reference
 // magnitude, a PSNR of 50 dB over the range of the reference, no value that
 // is not finite. The engine's output is FLOAT32 in every case (RunEngine).
+//
+// W1b (LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS=1): the same blocks, and
+// one that moves the halves of the image with SLICE and CONCATENATION, with
+// twins alone and with both variables, under the same gates. Twins alone
+// change the layout the values between convolutions are held in and nothing
+// of the arithmetic: that result is also compared with the result of the
+// engine built with neither variable, to 2e-3 of the largest reference
+// magnitude, and the check reports whether the two are the same bit for bit.
 TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -1537,6 +1546,9 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
   upsample_nchw.nchw_output = true;
   ResnetBlockOptions no_stem;
   no_stem.stem_convolution = false;
+  ResnetBlockOptions swap_halves;
+  swap_halves.swap_halves = true;
+  swap_halves.upsample = true;
   struct Case {
     const char* name;
     int32_t in_channels;
@@ -1552,6 +1564,7 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       {"block variance keeps dims", 32, keeps_dims, 0.0f, 1.0f, false},
       {"block upsample to nchw", 32, upsample_nchw, 0.0f, 1.0f, false},
       {"block without stem", kChannels, no_stem, 0.0f, 1.0f, false},
+      {"block swap halves upsample", 32, swap_halves, 0.0f, 1.0f, false},
       {"norm first", kChannels, norm_first, 0.0f, 1.0f, false},
       {"norm first mean 100 sigma", kChannels, norm_first, 100.0f, 1.0f, false},
       {"norm first mean 1000 sigma", kChannels, norm_first, 1000.0f, 1.0f,
@@ -1577,11 +1590,23 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
     }
     const std::vector<float> reference = graph.Reference(input);
     ASSERT_EQ(reference.size(), graph.OutputElements());
-    for (const char* islands : {static_cast<const char*>(nullptr), "1"}) {
-      const std::string label = std::string("fp16_islands ") + c.name +
-                                " islands=" + Printable(islands);
+    struct Switches {
+      const char* islands;
+      const char* twins;
+    };
+    // Neither variable first: the result twins alone are compared with.
+    const Switches switches[] = {
+        {nullptr, nullptr}, {"1", nullptr}, {nullptr, "1"}, {"1", "1"}};
+    std::vector<float> neither;
+    for (const Switches& sw : switches) {
+      std::string label = std::string("fp16_islands ") + c.name +
+                          " islands=" + Printable(sw.islands);
+      if (sw.twins != nullptr) {
+        label += std::string(" twins=") + sw.twins;
+      }
       SCOPED_TRACE(label);
-      ScopedTestEnv islands_env(kFp16Islands, islands);
+      ScopedTestEnv islands_env(kFp16Islands, sw.islands);
+      ScopedTestEnv twins_env(kNchwTwins, sw.twins);
       ASSERT_TRUE(graph.AllOpsSupported());
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -1589,6 +1614,26 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       RunFloatEngine(*built, {input}, reference.size(), &actual);
       ASSERT_FALSE(HasFatalFailure());
       CheckAgainstReference(label, actual, reference, kFp16RelTol);
+      if (sw.islands == nullptr && sw.twins == nullptr) {
+        neither = actual;
+      } else if (sw.islands == nullptr) {
+        // Twins alone: the arithmetic of the engine built with neither.
+        CheckAgainstReference(label + " against neither", actual, neither,
+                              kTf32RelTol);
+        size_t different_bits = 0;
+        for (size_t i = 0; i < actual.size(); ++i) {
+          if (std::memcmp(&actual[i], &neither[i], sizeof(float)) != 0) {
+            ++different_bits;
+          }
+        }
+        std::printf(
+            "FLUX_GPU_CHECK case=\"%s against neither\" "
+            "report_only=1 bit_identical=%d different_bits=%zu of "
+            "%zu\n",
+            label.c_str(), different_bits == 0 ? 1 : 0, different_bits,
+            actual.size());
+        std::fflush(stdout);
+      }
       const double psnr = PsnrDb(actual, reference);
       std::printf(
           "FLUX_GPU_CHECK case=\"%s\" psnr_db=%.2f limit_db=50 "

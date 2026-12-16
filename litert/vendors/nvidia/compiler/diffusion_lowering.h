@@ -1458,6 +1458,111 @@ inline bool AcceptsDiffusionNormCore(const DiffusionNormCoreFacts& facts) {
          facts.tail_uses == 1 && facts.rsqrt_uses == 1;
 }
 
+// Candidate switch (default OFF; "1" turns it on): NCHW twins. A model for
+// this plugin is NHWC, a TensorRT convolution is NCHW, and an image decoder
+// export writes its group norm in NCHW between a TRANSPOSE to NCHW and one
+// back. Every convolution therefore has a transpose layer on each side, and
+// they do not cancel: the SiLU and the residual add lie between the norm's
+// transpose back and the next convolution's transpose in. With the switch, in
+// a graph with a CONV_2D, an NHWC tensor that a convolution or a TRANSPOSE
+// {0, 2, 3, 1} produces is held as its NCHW twin, the same values in NCHW
+// order, and the ops between convolutions that can compute on the twin do so
+// (LOGISTIC, TANH, ADD, SUB, MUL, RESIZE_NEAREST_NEIGHBOR, SLICE,
+// CONCATENATION); a convolution reads the twin as it is, and a TRANSPOSE
+// {0, 3, 1, 2} is the twin itself. Any other op reads the NHWC tensor, which
+// is then transposed once from the twin.
+inline constexpr char kDiffusionNchwTwinsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS";
+
+// Whether the switch is on: the diffusion policy, FP32 activations, and
+// `env_value` exactly "1".
+inline bool UseDiffusionNchwTwins(const char* policy,
+                                  DiffusionActivations activations,
+                                  const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) &&
+         activations == DiffusionActivations::kFloat32 &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// What a TRANSPOSE is to the twins of rank-4 tensors.
+enum class TwinTranspose {
+  // Any other permutation, or another rank.
+  kOther,
+  // {0, 3, 1, 2}, NHWC to NCHW: the result is the twin of the operand.
+  kToNchw,
+  // {0, 2, 3, 1}, NCHW to NHWC: the operand is the twin of the result.
+  kToNhwc,
+};
+
+inline TwinTranspose ClassifyTwinTranspose(
+    const std::vector<int32_t>& permutation) {
+  if (permutation == std::vector<int32_t>{0, 3, 1, 2}) {
+    return TwinTranspose::kToNchw;
+  }
+  if (permutation == std::vector<int32_t>{0, 2, 3, 1}) {
+    return TwinTranspose::kToNhwc;
+  }
+  return TwinTranspose::kOther;
+}
+
+// The axis of an NCHW twin that holds axis `axis` (0..3) of its NHWC tensor:
+// N stays 0, H and W move to 2 and 3, C moves to 1. -1 for any other axis.
+inline int NhwcAxisInNchw(int axis) {
+  switch (axis) {
+    case 0:
+      return 0;
+    case 1:
+      return 2;
+    case 2:
+      return 3;
+    case 3:
+      return 1;
+    default:
+      return -1;
+  }
+}
+
+// The NHWC shape, begin or size [n, h, w, c] of a rank-4 tensor as the one of
+// its NCHW twin, [n, c, h, w]. Empty for another rank.
+inline std::vector<int64_t> NhwcToNchw(const std::vector<int64_t>& nhwc) {
+  if (nhwc.size() != 4) {
+    return {};
+  }
+  return {nhwc[0], nhwc[3], nhwc[1], nhwc[2]};
+}
+
+// What TwinElementwiseOnTwins needs to know of one operand of an ADD, SUB or
+// MUL.
+struct TwinElementwiseOperand {
+  // Computed at run time and held as an NCHW twin.
+  bool twinned = false;
+  // A constant of the model of one element: of rank at most 4, it broadcasts
+  // the same way in either layout without raising the result's rank.
+  bool one_element_constant = false;
+  // The shape the model states (NHWC).
+  std::vector<int64_t> dims;
+};
+
+// Whether an ADD, SUB or MUL computes on the twins of its operands, its
+// result held as a twin: two twinned operands of one shape (no broadcast,
+// which would read the axes of the wrong layout), or a twinned operand and a
+// constant of one element of rank at most 4 (so the result stays rank 4).
+inline bool TwinElementwiseOnTwins(const TwinElementwiseOperand& lhs,
+                                   const TwinElementwiseOperand& rhs) {
+  if (lhs.twinned && rhs.twinned) {
+    return lhs.dims.size() == 4 && lhs.dims == rhs.dims;
+  }
+  if (lhs.twinned) {
+    return lhs.dims.size() == 4 && rhs.one_element_constant &&
+           rhs.dims.size() <= 4;
+  }
+  if (rhs.twinned) {
+    return rhs.dims.size() == 4 && lhs.one_element_constant &&
+           lhs.dims.size() <= 4;
+  }
+  return false;
+}
+
 }  // namespace litert::nvidia
 
 #endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_

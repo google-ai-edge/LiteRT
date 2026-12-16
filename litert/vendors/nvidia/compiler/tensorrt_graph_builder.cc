@@ -5849,6 +5849,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(FindDiffusionFp8QdqChains(subgraph));
     LITERT_RETURN_IF_ERROR(FindDiffusionFp16Islands(subgraph));
+    FindDiffusionNchwTwins(subgraph);
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -5880,6 +5881,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
     LogDiffusionFp16Islands();
+    LogDiffusionNchwTwins();
     LogExactFp32PathEnds();
     LogSharedStates();
     LogRotatedLinearSummary();
@@ -7313,6 +7315,12 @@ class TensorRtGraphBuilder {
               name.substr(name.size() - entry.size()) != entry) {
             continue;
           }
+          if (HasNchwTwin(output)) {
+            // A tensor held as its NCHW twin leaves in NHWC, as it is named.
+            const HalfAware half_aware(this);
+            LITERT_ASSIGN_OR_RETURN(auto* nhwc, GetTensor(output));
+            static_cast<void>(nhwc);
+          }
           auto it = tensor_map_.find(output.Get());
           if (it == tensor_map_.end() || it->second == nullptr ||
               it->second->isNetworkInput() || it->second->isNetworkOutput()) {
@@ -7364,7 +7372,9 @@ class TensorRtGraphBuilder {
       nvinfer1::ITensor* out = nullptr;
       if (it != tensor_map_.end() && it->second != nullptr) {
         out = it->second;
-      } else if (dequantized_fp16_constants_.count(output.Get()) != 0) {
+      } else if (dequantized_fp16_constants_.count(output.Get()) != 0 ||
+                 HasNchwTwin(output)) {
+        // A tensor held as its NCHW twin leaves in NHWC.
         LITERT_ASSIGN_OR_RETURN(out, GetTensor(output));
       } else {
         return Error(kLiteRtStatusErrorCompilation,
@@ -7420,6 +7430,18 @@ class TensorRtGraphBuilder {
         // An island value leaves as the FLOAT32 the model declares.
         LITERT_ASSIGN_OR_RETURN(out,
                                 AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      }
+      if (nchw_twins_ && (out->isNetworkInput() || out->isNetworkOutput())) {
+        // NCHW twins let one TensorRT tensor stand for several tensors of the
+        // model (a TRANSPOSE between the layouts adds no layer): an output
+        // that would be an input of the network, or an output it already
+        // has, gets a tensor of its own.
+        auto* identity = network_->addIdentity(*out);
+        if (identity == nullptr || identity->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add a TensorRT identity layer for an output");
+        }
+        out = identity->getOutput(0);
       }
       std::string name = TensorName("output", output, i);
       if (transposed_caches_.count(output.Get()) != 0) {
@@ -9274,18 +9296,54 @@ class TensorRtGraphBuilder {
            tensor.ElementType() == litert::ElementType::Float32;
   }
 
-  // The FP32 view of the island value `value` of `tensor`: one cast, shared
-  // by the lowerings that are not half-aware.
-  Expected<nvinfer1::ITensor*> IslandFp32View(const Tensor& tensor,
-                                              nvinfer1::ITensor* value) {
-    if (auto it = island_fp32_views_.find(tensor.Get());
+  // The FP32 view of the island value `value`: one cast, shared by the
+  // lowerings that are not half-aware.
+  Expected<nvinfer1::ITensor*> IslandFp32View(nvinfer1::ITensor* value) {
+    if (auto it = island_fp32_views_.find(value);
         it != island_fp32_views_.end()) {
       return it->second;
     }
     LITERT_ASSIGN_OR_RETURN(auto* view,
                             AddCastTensor(value, nvinfer1::DataType::kFLOAT));
-    island_fp32_views_[tensor.Get()] = view;
+    island_fp32_views_[value] = view;
     return view;
+  }
+
+  // The NCHW twin of `tensor` (see nchw_twins_), or null when it has none.
+  // Null also for a twin that is an island value when the lowering that asks
+  // is not half-aware: it reads the NHWC tensor through GetTensor, in FP32,
+  // as it does without the switches.
+  nvinfer1::ITensor* NchwTwin(const Tensor& tensor) const {
+    if (!nchw_twins_) {
+      return nullptr;
+    }
+    const auto it = nchw_twin_map_.find(tensor.Get());
+    if (it == nchw_twin_map_.end()) {
+      return nullptr;
+    }
+    if (fp16_islands_ && !half_aware_ && IsIslandValue(tensor, it->second)) {
+      return nullptr;
+    }
+    return it->second;
+  }
+
+  // Whether `tensor` is held as an NCHW twin, whoever asks.
+  bool HasNchwTwin(const Tensor& tensor) const {
+    return nchw_twins_ && nchw_twin_map_.count(tensor.Get()) != 0;
+  }
+
+  // Holds the result `tensor` of a lowering as its NCHW twin `twin`: no NHWC
+  // tensor is added for it unless a lowering that does not compute on twins
+  // asks (GetTensor).
+  Expected<void> SetNchwTwin(const Tensor& tensor, nvinfer1::ITensor* twin) {
+    if (twin == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT layer produced null output");
+    }
+    twin->setName(KeepName(UniqueName(
+        "tensor_" + std::to_string(tensor.TensorIndex()) + "_nchw")));
+    nchw_twin_map_[tensor.Get()] = twin;
+    return {};
   }
 
   // Gives `to` the bound of `from` when it has one: an op that moves or
@@ -9313,9 +9371,19 @@ class TensorRtGraphBuilder {
         return GetExactFp32Tensor(tensor);
       }
     }
-    if (auto it = tensor_map_.find(tensor.Get()); it != tensor_map_.end()) {
+    auto it = tensor_map_.find(tensor.Get());
+    if (it == tensor_map_.end() && HasNchwTwin(tensor)) {
+      // A lowering that does not compute on twins: the NHWC tensor,
+      // transposed from the twin once.
+      nvinfer1::ITensor* const twin = nchw_twin_map_.at(tensor.Get());
+      LITERT_ASSIGN_OR_RETURN(auto* nhwc, TransposeNchwToNhwc(twin));
+      CarryIslandBound(twin, nhwc);
+      ++nchw_twin_transposes_;
+      it = tensor_map_.emplace(tensor.Get(), nhwc).first;
+    }
+    if (it != tensor_map_.end()) {
       if (fp16_islands_ && !half_aware_ && IsIslandValue(tensor, it->second)) {
-        return IslandFp32View(tensor, it->second);
+        return IslandFp32View(it->second);
       }
       return it->second;
     }
@@ -9664,10 +9732,10 @@ class TensorRtGraphBuilder {
       return plan;
     }
     if (lhs_operand.island_value) {
-      LITERT_ASSIGN_OR_RETURN(lhs, IslandFp32View(lhs_tensor, lhs));
+      LITERT_ASSIGN_OR_RETURN(lhs, IslandFp32View(lhs));
     }
     if (rhs_operand.island_value) {
-      LITERT_ASSIGN_OR_RETURN(rhs, IslandFp32View(rhs_tensor, rhs));
+      LITERT_ASSIGN_OR_RETURN(rhs, IslandFp32View(rhs));
     }
     ++island_elementwise_fp32_;
     const auto kind = [](const IslandElementwiseOperand& operand) {
@@ -9690,10 +9758,47 @@ class TensorRtGraphBuilder {
     return plan;
   }
 
+  // What TwinElementwiseOnTwins needs to know of the operand `tensor` of an
+  // elementwise op.
+  TwinElementwiseOperand DescribeTwinOperand(const Tensor& tensor) const {
+    TwinElementwiseOperand operand;
+    bool is_static = false;
+    DescribeStaticShape(tensor, &is_static, &operand.dims);
+    if (!tensor.HasWeights()) {
+      operand.twinned = is_static && NchwTwin(tensor) != nullptr;
+      return operand;
+    }
+    int64_t elements = is_static ? 1 : 0;
+    for (const int64_t dim : operand.dims) {
+      elements *= dim;
+    }
+    operand.one_element_constant = elements == 1;
+    return operand;
+  }
+
+  // Whether ADD, SUB or MUL `op` computes on the NCHW twins of its operands
+  // (TwinElementwiseOnTwins), its result held as a twin.
+  bool ElementwiseOnTwins(const Op& op) const {
+    if (!nchw_twins_ || op.Inputs().size() != 2 ||
+        (op.Code() != kLiteRtOpCodeTflAdd && op.Code() != kLiteRtOpCodeTflSub &&
+         op.Code() != kLiteRtOpCodeTflMul)) {
+      return false;
+    }
+    return TwinElementwiseOnTwins(DescribeTwinOperand(op.Inputs()[0]),
+                                  DescribeTwinOperand(op.Inputs()[1]));
+  }
+
   Expected<void> LowerElementwise(const Op& op) {
     const HalfAware half_aware(this, HasFloat32Result(op));
-    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
-    LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
+    const bool on_twins = ElementwiseOnTwins(op);
+    nvinfer1::ITensor* lhs = on_twins ? NchwTwin(op.Inputs()[0]) : nullptr;
+    nvinfer1::ITensor* rhs = on_twins ? NchwTwin(op.Inputs()[1]) : nullptr;
+    if (lhs == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(lhs, GetTensor(op.Inputs()[0]));
+    }
+    if (rhs == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(rhs, GetTensor(op.Inputs()[1]));
+    }
     IslandElementwisePlan island_plan;
     if (fp16_islands_) {
       LITERT_ASSIGN_OR_RETURN(island_plan,
@@ -9753,6 +9858,9 @@ class TensorRtGraphBuilder {
       // A fused activation only lowers the magnitude.
       island_bounds_[out] = island_plan.bound;
     }
+    if (on_twins) {
+      return SetNchwTwin(op.Outputs()[0], out);
+    }
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
@@ -9788,10 +9896,20 @@ class TensorRtGraphBuilder {
                    "Unsupported TensorRT nearest-neighbor resize");
     }
     const HalfAware half_aware(this, HasFloat32Result(op));
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    // NCHW twins: the same resize of the twin, H and W being its last axes.
+    nvinfer1::ITensor* const twin = NchwTwin(op.Inputs()[0]);
+    nvinfer1::ITensor* input = twin;
+    if (input == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(input, GetTensor(op.Inputs()[0]));
+    }
     LITERT_ASSIGN_OR_RETURN(auto output_type,
                             op.Outputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+    if (twin != nullptr) {
+      output_dims = nvinfer1::Dims{4,
+                                   {output_dims.d[0], output_dims.d[3],
+                                    output_dims.d[1], output_dims.d[2]}};
+    }
     auto* layer = network_->addResize(*input);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -9817,6 +9935,9 @@ class TensorRtGraphBuilder {
                                   : nvinfer1::ResizeRoundMode::kHALF_UP);
     layer->setOutputDimensions(output_dims);
     CarryIslandBound(input, layer->getOutput(0));
+    if (twin != nullptr) {
+      return SetNchwTwin(op.Outputs()[0], layer->getOutput(0));
+    }
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
@@ -9935,10 +10056,17 @@ class TensorRtGraphBuilder {
     }
     // Under FP16 islands LOGISTIC and TANH take an island value as it is:
     // their result is at most 1 in magnitude. The other unary ops read FP32.
-    const HalfAware half_aware(this, (op.Code() == kLiteRtOpCodeTflTanh ||
-                                      op.Code() == kLiteRtOpCodeTflLogistic) &&
-                                         HasFloat32Result(op));
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    const bool bounded_activation = op.Code() == kLiteRtOpCodeTflTanh ||
+                                    op.Code() == kLiteRtOpCodeTflLogistic;
+    const HalfAware half_aware(this,
+                               bounded_activation && HasFloat32Result(op));
+    // NCHW twins: LOGISTIC and TANH of a twin are the twin of the result.
+    nvinfer1::ITensor* const twin =
+        bounded_activation ? NchwTwin(op.Inputs()[0]) : nullptr;
+    nvinfer1::ITensor* input = twin;
+    if (input == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(input, GetTensor(op.Inputs()[0]));
+    }
     // Rotary angles reach whole radians at long positions; take them in FP32.
     // The result is in [-1, 1] and SetOutputTensor narrows it as usual.
     const bool exact_trig = (op.Code() == kLiteRtOpCodeTflSin ||
@@ -9960,6 +10088,9 @@ class TensorRtGraphBuilder {
       if (fp16_islands_ &&
           layer->getOutput(0)->getType() == nvinfer1::DataType::kHALF) {
         island_bounds_[layer->getOutput(0)] = 1.0f;
+      }
+      if (twin != nullptr) {
+        return SetNchwTwin(op.Outputs()[0], layer->getOutput(0));
       }
       return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
     }
@@ -10210,10 +10341,17 @@ class TensorRtGraphBuilder {
   Expected<void> LowerSlice(const Op& op) {
     // Under FP16 islands a slice at a constant offset takes an island value
     // as it is; the gather of a run-time offset reads FP32.
-    const HalfAware half_aware(
-        this, static_cast<bool>(ReadInt32Constant(op.Inputs()[1])) &&
-                  HasFloat32Result(op));
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    const bool constant_begin =
+        static_cast<bool>(ReadInt32Constant(op.Inputs()[1]));
+    const HalfAware half_aware(this, constant_begin && HasFloat32Result(op));
+    // NCHW twins: a slice at a constant offset slices the twin, its begin and
+    // size in the order of the twin's axes.
+    nvinfer1::ITensor* const twin =
+        constant_begin ? NchwTwin(op.Inputs()[0]) : nullptr;
+    nvinfer1::ITensor* input = twin;
+    if (input == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(input, GetTensor(op.Inputs()[0]));
+    }
     LITERT_ASSIGN_OR_RETURN(auto input_type, op.Inputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto output_type,
                             op.Outputs()[0].RankedTensorType());
@@ -10279,12 +10417,26 @@ class TensorRtGraphBuilder {
     for (int i = 0; i < rank; ++i) {
       start.d[i] = (*begin)[i];
     }
+    if (twin != nullptr) {
+      if (rank != 4) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "An NCHW twin of a tensor that is not of rank 4");
+      }
+      start =
+          nvinfer1::Dims{4, {start.d[0], start.d[3], start.d[1], start.d[2]}};
+      output_dims = nvinfer1::Dims{4,
+                                   {output_dims.d[0], output_dims.d[3],
+                                    output_dims.d[1], output_dims.d[2]}};
+    }
     auto* layer = network_->addSlice(*input, start, output_dims, stride);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT slice layer");
     }
     CarryIslandBound(input, layer->getOutput(0));
+    if (twin != nullptr) {
+      return SetNchwTwin(op.Outputs()[0], layer->getOutput(0));
+    }
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
@@ -14491,8 +14643,26 @@ class TensorRtGraphBuilder {
 
   Expected<void> LowerTranspose(const Op& op) {
     const HalfAware half_aware(this, HasFloat32Result(op));
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto perm, ReadInt32Constant(op.Inputs()[1]));
+    if (nchw_twins_) {
+      // NCHW twins: a transpose between the two layouts adds no layer.
+      const TwinTranspose twin_transpose =
+          ClassifyTwinTranspose(std::vector<int32_t>(perm.begin(), perm.end()));
+      if (twin_transpose == TwinTranspose::kToNchw) {
+        if (auto* twin = NchwTwin(op.Inputs()[0]); twin != nullptr) {
+          // NHWC to NCHW of a tensor held as its twin: the twin is the result.
+          tensor_map_[op.Outputs()[0].Get()] = twin;
+          return {};
+        }
+      } else if (twin_transpose == TwinTranspose::kToNhwc &&
+                 HasFloat32Result(op)) {
+        // NCHW to NHWC: the operand is the twin of the result.
+        LITERT_ASSIGN_OR_RETURN(auto* operand, GetTensor(op.Inputs()[0]));
+        nchw_twin_map_[op.Outputs()[0].Get()] = operand;
+        return {};
+      }
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     if (perm.size() > nvinfer1::Dims::MAX_DIMS) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "Transpose permutation rank is too large");
@@ -14513,9 +14683,19 @@ class TensorRtGraphBuilder {
 
   Expected<void> LowerConcatenation(const Op& op) {
     const HalfAware half_aware(this, HasFloat32Result(op));
+    // NCHW twins: operands that are all computed at run time and held as
+    // twins are concatenated as twins, on the axis of the twin.
+    bool on_twins = nchw_twins_ && !op.Inputs().empty();
+    for (const auto& input : op.Inputs()) {
+      on_twins = on_twins && !input.HasWeights() && NchwTwin(input) != nullptr;
+    }
     std::vector<nvinfer1::ITensor*> inputs;
     inputs.reserve(op.Inputs().size());
     for (const auto& input : op.Inputs()) {
+      if (on_twins) {
+        inputs.push_back(NchwTwin(input));
+        continue;
+      }
       LITERT_ASSIGN_OR_RETURN(auto* tensor, GetTensor(input));
       inputs.push_back(tensor);
     }
@@ -14546,6 +14726,13 @@ class TensorRtGraphBuilder {
     const int rank = inputs.empty() ? 0 : inputs[0]->getDimensions().nbDims;
     if (axis < 0) {
       axis += rank;
+    }
+    if (on_twins) {
+      axis = NhwcAxisInNchw(axis);
+      if (axis < 0) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "A concatenation of NCHW twins on an axis beyond rank 4");
+      }
     }
     LITERT_ASSIGN_OR_RETURN(
         auto maybe_concat,
@@ -14584,6 +14771,9 @@ class TensorRtGraphBuilder {
       if (bounded) {
         island_bounds_[out] = bound;
       }
+    }
+    if (on_twins) {
+      return SetNchwTwin(op.Outputs()[0], out);
     }
     return SetOutputTensor(op.Outputs()[0], out);
   }
@@ -15769,6 +15959,37 @@ class TensorRtGraphBuilder {
     }
     fp16_islands_ = true;
     return FindDiffusionNormCores(subgraph);
+  }
+
+  // Engages NCHW twins for the subgraph (nchw_twins_): the switch is on
+  // (UseDiffusionNchwTwins) and the subgraph has a CONV_2D. A subgraph
+  // without one is built by the calls it is built by without the switch.
+  void FindDiffusionNchwTwins(const Subgraph& subgraph) {
+    if (!UseDiffusionNchwTwins(std::getenv(kPartitionPolicyEnv),
+                               CurrentDiffusionActivations(),
+                               std::getenv(kDiffusionNchwTwinsEnv))) {
+      return;
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() == kLiteRtOpCodeTflConv2d &&
+          op_order_.count(op.Get()) != 0 &&
+          unlowered_ops_.count(op.Get()) == 0) {
+        nchw_twins_ = true;
+        return;
+      }
+    }
+  }
+
+  // The summary of NCHW twins for the subgraph: the tensors held as twins,
+  // and those of them that a lowering read in NHWC (one transpose each).
+  void LogDiffusionNchwTwins() {
+    if (!nchw_twins_) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion nchw twins: twins=%zu "
+               "nhwc_transposes=%zu",
+               nchw_twin_map_.size(), nchw_twin_transposes_);
   }
 
   // Under FP16 islands: finds the norm cores of the subgraph
@@ -17054,8 +17275,12 @@ class TensorRtGraphBuilder {
 
   Expected<void> LowerConv2d(const Op& op) {
     const HalfAware half_aware(this);
-    LITERT_ASSIGN_OR_RETURN(auto* input_nhwc, GetTensor(op.Inputs()[0]));
-    LITERT_ASSIGN_OR_RETURN(auto* input_nchw, TransposeNhcwToNchw(input_nhwc));
+    // NCHW twins: the convolution reads the twin of its input as it is.
+    nvinfer1::ITensor* input_nchw = NchwTwin(op.Inputs()[0]);
+    if (input_nchw == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(auto* input_nhwc, GetTensor(op.Inputs()[0]));
+      LITERT_ASSIGN_OR_RETURN(input_nchw, TransposeNhcwToNchw(input_nhwc));
+    }
     LITERT_ASSIGN_OR_RETURN(auto filter_type,
                             op.Inputs()[1].RankedTensorType());
     const auto filter_dims = filter_type.Layout().Dimensions();
@@ -17164,6 +17389,10 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(conv_output,
                             AddCastTensor(conv_output, result_type));
+    if (nchw_twins_) {
+      // NCHW twins: the result of the convolution is the twin of its output.
+      return SetNchwTwin(op.Outputs()[0], conv_output);
+    }
     LITERT_ASSIGN_OR_RETURN(auto* output_nhwc,
                             TransposeNchwToNhwc(conv_output));
     return SetOutputTensor(op.Outputs()[0], output_nhwc);
@@ -26215,8 +26444,9 @@ class TensorRtGraphBuilder {
   // without the switch.
   bool fp16_islands_ = false;
   bool half_aware_ = false;
-  // The FP32 views handed out so far: one cast for each island value.
-  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> island_fp32_views_;
+  // The FP32 views handed out so far: one cast for each island value, by the
+  // FP16 tensor it views.
+  std::unordered_map<nvinfer1::ITensor*, nvinfer1::ITensor*> island_fp32_views_;
   // Bounds on the magnitude of island values, where the builder knows one
   // (PlanIslandElementwise).
   std::unordered_map<nvinfer1::ITensor*, float> island_bounds_;
@@ -26227,6 +26457,16 @@ class TensorRtGraphBuilder {
   // computed in FP16, and those that went back to FP32.
   size_t island_elementwise_fp16_ = 0;
   size_t island_elementwise_fp32_ = 0;
+  // NCHW twins (LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS,
+  // diffusion_lowering.h), engaged for a subgraph by FindDiffusionNchwTwins.
+  // While engaged, a rank-4 NHWC tensor of the model may be held here as its
+  // twin, the same values in NCHW order, with no entry in tensor_map_. A
+  // lowering that computes on twins reads it with NchwTwin; GetTensor gives
+  // every other lowering the NHWC tensor, transposed from the twin once.
+  bool nchw_twins_ = false;
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> nchw_twin_map_;
+  // The NHWC tensors transposed from a twin for a lowering that asked.
+  size_t nchw_twin_transposes_ = 0;
   // In FP16/BF16 activation mode, FP32 views of the floats a model derives
   // from integer positions: casts, then arithmetic and data movement up to
   // sin/cos (rotary angles) or a cast back to integers (cache update offsets).

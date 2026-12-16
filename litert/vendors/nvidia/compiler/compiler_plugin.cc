@@ -868,6 +868,10 @@ std::string BuildCompilerSdkVersion() {
       // graph held in FP16 with the statistics of its norms in FP32
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS",
+      // =1: NCHW twins, the NHWC tensors between the convolutions of a graph
+      // held in NCHW so that no transpose surrounds a convolution
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

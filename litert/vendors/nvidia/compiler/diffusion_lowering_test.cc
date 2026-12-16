@@ -2163,5 +2163,146 @@ TEST(NormCoreTest, DeclinedOutsideTheForm) {
   EXPECT_FALSE(AcceptsDiffusionNormCore(Facts()));
 }
 
+// NCHW twins: on only for "1", under the diffusion policy with FP32
+// activations.
+TEST(NchwTwinsTest, OnOnlyForOneUnderDiffusionWithFp32Activations) {
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1"));
+  for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2",
+                            "11", "true", " 1", "1 "}) {
+    SCOPED_TRACE(value == nullptr ? "<unset>" : value);
+    EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, value));
+  }
+  EXPECT_FALSE(
+      UseDiffusionNchwTwins("diffusion", DiffusionActivations::kFp16, "1"));
+  EXPECT_FALSE(
+      UseDiffusionNchwTwins("diffusion", DiffusionActivations::kBf16, "1"));
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4",
+        "qwen3_5", "compute", "Diffusion", "diffusion "}) {
+    SCOPED_TRACE(policy == nullptr ? "<unset>" : policy);
+    for (const DiffusionActivations activations :
+         {DiffusionActivations::kFloat32, DiffusionActivations::kFp16,
+          DiffusionActivations::kBf16}) {
+      EXPECT_FALSE(UseDiffusionNchwTwins(policy, activations, "1"));
+    }
+  }
+}
+
+// Only the two permutations between NHWC and NCHW concern twins.
+TEST(NchwTwinsTest, ClassifiesTheTransposesBetweenTheLayouts) {
+  EXPECT_EQ(ClassifyTwinTranspose({0, 3, 1, 2}), TwinTranspose::kToNchw);
+  EXPECT_EQ(ClassifyTwinTranspose({0, 2, 3, 1}), TwinTranspose::kToNhwc);
+  // Every other permutation of four axes.
+  std::vector<int32_t> permutation = {0, 1, 2, 3};
+  int others = 0;
+  do {
+    if (permutation == std::vector<int32_t>{0, 3, 1, 2} ||
+        permutation == std::vector<int32_t>{0, 2, 3, 1}) {
+      continue;
+    }
+    ++others;
+    EXPECT_EQ(ClassifyTwinTranspose(permutation), TwinTranspose::kOther);
+  } while (std::next_permutation(permutation.begin(), permutation.end()));
+  EXPECT_EQ(others, 22);
+  // Other ranks, and what is not a permutation.
+  EXPECT_EQ(ClassifyTwinTranspose({}), TwinTranspose::kOther);
+  EXPECT_EQ(ClassifyTwinTranspose({0, 2, 1}), TwinTranspose::kOther);
+  EXPECT_EQ(ClassifyTwinTranspose({0, 3, 1, 2, 4}), TwinTranspose::kOther);
+  EXPECT_EQ(ClassifyTwinTranspose({0, 1, 4, 2, 3}), TwinTranspose::kOther);
+  EXPECT_EQ(ClassifyTwinTranspose({0, 3, 1, 1}), TwinTranspose::kOther);
+}
+
+// The two mappings are those of the permutation {0, 3, 1, 2}: axis `a` of the
+// NHWC tensor is axis NhwcAxisInNchw(a) of the twin.
+TEST(NchwTwinsTest, AxesAndShapesOfATwin) {
+  EXPECT_EQ(NhwcAxisInNchw(0), 0);
+  EXPECT_EQ(NhwcAxisInNchw(1), 2);
+  EXPECT_EQ(NhwcAxisInNchw(2), 3);
+  EXPECT_EQ(NhwcAxisInNchw(3), 1);
+  EXPECT_EQ(NhwcAxisInNchw(4), -1);
+  EXPECT_EQ(NhwcAxisInNchw(-1), -1);
+  EXPECT_THAT(NhwcToNchw({1, 64, 32, 128}), ElementsAre(1, 128, 64, 32));
+  EXPECT_THAT(NhwcToNchw({0, 0, 16, 0}), ElementsAre(0, 0, 0, 16));
+  EXPECT_THAT(NhwcToNchw({1, 64, 128}), IsEmpty());
+  EXPECT_THAT(NhwcToNchw({1, 2, 3, 4, 5}), IsEmpty());
+  EXPECT_THAT(NhwcToNchw({}), IsEmpty());
+  // One describes the other: the size of axis a moves to NhwcAxisInNchw(a).
+  const std::vector<int64_t> nhwc = {5, 7, 11, 13};
+  const std::vector<int64_t> nchw = NhwcToNchw(nhwc);
+  for (int axis = 0; axis < 4; ++axis) {
+    EXPECT_EQ(nchw[NhwcAxisInNchw(axis)], nhwc[axis]) << axis;
+  }
+}
+
+TwinElementwiseOperand TwinnedOperand(std::vector<int64_t> dims) {
+  TwinElementwiseOperand operand;
+  operand.twinned = true;
+  operand.dims = std::move(dims);
+  return operand;
+}
+
+TwinElementwiseOperand OneElementConstant(std::vector<int64_t> dims = {}) {
+  TwinElementwiseOperand operand;
+  operand.one_element_constant = true;
+  operand.dims = std::move(dims);
+  return operand;
+}
+
+TwinElementwiseOperand NhwcOperand(std::vector<int64_t> dims) {
+  TwinElementwiseOperand operand;
+  operand.dims = std::move(dims);
+  return operand;
+}
+
+TEST(NchwTwinsTest, ElementwiseOnTwinsOfOneShapeOrWithAOneElementConstant) {
+  const std::vector<int64_t> dims = {1, 64, 64, 128};
+  // The residual add and the SiLU product.
+  EXPECT_TRUE(
+      TwinElementwiseOnTwins(TwinnedOperand(dims), TwinnedOperand(dims)));
+  // A constant of one element of rank at most 4, on either side.
+  for (const std::vector<int64_t>& scalar_dims :
+       {std::vector<int64_t>{}, {1}, {1, 1}, {1, 1, 1}, {1, 1, 1, 1}}) {
+    EXPECT_TRUE(TwinElementwiseOnTwins(TwinnedOperand(dims),
+                                       OneElementConstant(scalar_dims)))
+        << scalar_dims.size();
+    EXPECT_TRUE(TwinElementwiseOnTwins(OneElementConstant(scalar_dims),
+                                       TwinnedOperand(dims)))
+        << scalar_dims.size();
+  }
+  // A one-element constant of rank above 4 would raise the result's rank past
+  // 4, so it cannot stay an NCHW twin.
+  for (const std::vector<int64_t>& high_rank_dims :
+       {std::vector<int64_t>{1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}}) {
+    EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand(dims),
+                                        OneElementConstant(high_rank_dims)))
+        << high_rank_dims.size();
+    EXPECT_FALSE(TwinElementwiseOnTwins(OneElementConstant(high_rank_dims),
+                                        TwinnedOperand(dims)))
+        << high_rank_dims.size();
+  }
+  // A broadcast between twins would read the axes of the other layout.
+  EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand(dims),
+                                      TwinnedOperand({1, 1, 1, 128})));
+  EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand({1, 64, 64, 1}),
+                                      TwinnedOperand(dims)));
+  // An operand without a twin: computed at run time in NHWC, or a constant of
+  // more than one element (the bias of a channel).
+  EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand(dims), NhwcOperand(dims)));
+  EXPECT_FALSE(TwinElementwiseOnTwins(NhwcOperand(dims), TwinnedOperand(dims)));
+  EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand(dims),
+                                      NhwcOperand({1, 1, 1, 128})));
+  // No twin at all.
+  EXPECT_FALSE(TwinElementwiseOnTwins(NhwcOperand(dims), NhwcOperand(dims)));
+  EXPECT_FALSE(
+      TwinElementwiseOnTwins(OneElementConstant(), OneElementConstant()));
+  EXPECT_FALSE(TwinElementwiseOnTwins(NhwcOperand(dims), OneElementConstant()));
+  // A twin is of rank 4.
+  EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand({1, 64, 128}),
+                                      TwinnedOperand({1, 64, 128})));
+  EXPECT_FALSE(TwinElementwiseOnTwins(TwinnedOperand({1, 64, 128}),
+                                      OneElementConstant()));
+}
+
 }  // namespace
 }  // namespace litert::nvidia
