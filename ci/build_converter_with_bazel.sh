@@ -64,6 +64,10 @@ fi
 
 BAZEL_FLAGS="${BAZEL_FLAGS} --config=litert_converter"
 
+if [[ "${OS_NAME}" == "Linux" ]]; then
+  BAZEL_FLAGS="${BAZEL_FLAGS} --config=with_tensorflow_linux"
+fi
+
 if [[ "${OS_NAME}" == "Darwin" ]]; then
   # Ensure LiteRT runtime dylib is built and linked for macOS wheels.
   BAZEL_FLAGS="${BAZEL_FLAGS} --config=macos_wheel"

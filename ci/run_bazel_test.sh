@@ -237,6 +237,7 @@ SHIM_BUILD_FLAGS=("${COMMON_BUILD_FLAGS[@]}")
 LITERT_TF_TARGETS=()
 if [ "$LITERT_WITH_TENSORFLOW" == "1" ]; then
     COMMON_BUILD_FLAGS+=("--config=with_tensorflow")
+    COMMON_BUILD_FLAGS+=("--config=with_tensorflow_linux")
     for target in "${LITERT_TF_EXCLUDED_TARGETS[@]}"; do
         LITERT_TF_TARGETS+=("${target#-}")
     done

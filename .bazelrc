@@ -135,6 +135,16 @@ build --incompatible_enforce_config_setting_visibility
 common:with_tensorflow --repo_env=LITERT_WITH_TENSORFLOW=1
 build:with_tensorflow --define=litert_prefixes="external/org_tensorflow/"
 
+# Use with --config=with_tensorflow on Linux to build like TensorFlow does:
+# C++20 with LLVM 22 and static libc++ on the glibc 2.27 sysroot, which keeps
+# wheels manylinux_2_27-compatible.
+common:with_tensorflow_linux --repo_env=LLVM_VERSION=22
+common:with_tensorflow_linux --repo_env=SYSROOT_DIST=linux_glibc_2_27
+build:with_tensorflow_linux --@rules_ml_toolchain//common:stdlib=libc++
+build:with_tensorflow_linux --@rules_ml_toolchain//common:static_libcxx=true
+build:with_tensorflow_linux --cxxopt=-std=c++20
+build:with_tensorflow_linux --host_cxxopt=-std=c++20
+
 # LiteRT Converter build options
 build:litert_converter --config=with_tensorflow
 build:litert_converter --copt=-Wno-macro-redefined --copt=-DMLIR_PYTHON_PACKAGE_PREFIX=litert_converter.mlir.
