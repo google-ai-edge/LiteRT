@@ -72,7 +72,8 @@ inline bool DiffusionPolicyRequested() {
 //   5: bytecode share-process-arena flag for diffusion plans (N13)
 //   6: host-fold constant per-channel INT8 FC weights to FP32 by default (H3)
 //   7: FP16 runtime attention BATCH_MATMULs by default (H2)
-inline constexpr int kDiffusionLoweringVersion = 7;
+//   8: FP16 CONV_2D lowering for constant FP32 filters by default (H4)
+inline constexpr int kDiffusionLoweringVersion = 8;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -916,20 +917,22 @@ inline bool AcceptsFp8QdqActivation(const char* policy,
          !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32 or BF16
-// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1 converts
-// constant FLOAT32 CONV_2D filter (and bias) weights to FLOAT16 on the host,
-// casts the NHWC-transposed input to FLOAT16 for the convolution, and casts
-// the output back to the activation type.
+// Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
+// rolls back): converts constant FLOAT32 CONV_2D filter (and bias) weights to
+// FLOAT16 on the host, casts the NHWC-transposed input to FLOAT16 for the
+// convolution, and casts the output back to the activation type.
 inline constexpr char kDiffusionFp16ConvEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 
 inline bool UseDiffusionFp16Conv(const char* policy,
                                  DiffusionActivations activations,
                                  const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) &&
-         SupportsDiffusionFullRangeActivations(activations) &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      !SupportsDiffusionFullRangeActivations(activations)) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
 }
 
 // Converts `count` IEEE-754 float32 values to binary16 bits using

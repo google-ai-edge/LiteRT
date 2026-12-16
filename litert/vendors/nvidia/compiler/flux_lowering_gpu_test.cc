@@ -667,6 +667,7 @@ TEST(FluxLoweringGpuTest, BlockwiseInt4ShiftPreventsFp16Overflow) {
 // reference within kTf32RelTol).
 TEST(FluxLoweringGpuTest, ConvolutionMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv conv_env(kFp16Conv, "0");
   constexpr int32_t kSize = 32;
   constexpr int32_t kInChannels = 32;
   constexpr int32_t kOutChannels = 512;
@@ -1280,9 +1281,9 @@ TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
   }
 }
 
-// H4 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1, default off):
-// FP16 convolution matches scalar reference within 16-bit tolerance while
-// FP16_CONV=0 keeps FP32/TF32 precision (kTf32RelTol).
+// H4 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV, default on, =0 rolls back):
+// default FP16 convolution matches scalar reference within 16-bit tolerance
+// while FP16_CONV=0 rolls back to FP32/TF32 precision (kTf32RelTol).
 TEST(FluxLoweringGpuTest, Fp16ConvMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -1313,14 +1314,14 @@ TEST(FluxLoweringGpuTest, Fp16ConvMatchesReference) {
                           kTf32RelTol);
   }
   {
-    SCOPED_TRACE("fp16_conv=1 32x32x32->512");
-    ScopedTestEnv conv_env(kFp16Conv, "1");
+    SCOPED_TRACE("fp16_conv=<unset> 32x32x32->512");
+    ScopedTestEnv conv_env(kFp16Conv, nullptr);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     std::vector<float> actual;
     RunFloatEngine(*built, {input}, reference.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
-    CheckAgainstReference("fp16_conv=1 32x32x32->512", actual, reference,
+    CheckAgainstReference("fp16_conv=<unset> 32x32x32->512", actual, reference,
                           kFp16RelTol);
   }
 }

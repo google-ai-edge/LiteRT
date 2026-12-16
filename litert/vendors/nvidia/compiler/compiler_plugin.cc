@@ -860,9 +860,9 @@ std::string BuildCompilerSdkVersion() {
       // feeding direct FP8 constant FCs into TensorRT Q/DQ FP8 matmul topology
       // under diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ",
-      // =1 (default off): lower FLOAT32 CONV_2D ops in FP16 (host-converted
-      // FP16 filter/bias, cast in/out) under diffusion + FP32 activations
-      // (diffusion_lowering.h).
+      // =0 (default on): keep FLOAT32 CONV_2D ops in FP32 instead of lowering
+      // constant FP32 filters/biases in FP16 under diffusion + FP32/BF16
+      // activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
   };
   for (const char* name : kSwitchEnvironmentVariables) {

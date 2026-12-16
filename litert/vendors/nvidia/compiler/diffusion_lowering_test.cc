@@ -1295,22 +1295,25 @@ TEST(Fp8QdqTest, EnabledAndMatchedOnlyUnderValidSingleConsumerDiffusionChain) {
   reject([](auto& f) { f.dequant_is_subgraph_output = true; });
 }
 
-TEST(Fp16ConvTest, EnabledOnlyUnderDiffusionFp32OrBf16ActivationsWhenOne) {
+TEST(Fp16ConvTest, DefaultOnUnderDiffusionFp32OrBf16ActivationsWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp16ConvEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV");
   for (const DiffusionActivations act :
        {DiffusionActivations::kFloat32, DiffusionActivations::kBf16}) {
-    EXPECT_TRUE(UseDiffusionFp16Conv("diffusion", act, "1"));
-    for (const char* off :
-         {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
-      EXPECT_FALSE(UseDiffusionFp16Conv("diffusion", act, off))
-          << (off == nullptr ? "<null>" : off);
+    for (const char* on :
+         {static_cast<const char*>(nullptr), "", "1", "true"}) {
+      EXPECT_TRUE(UseDiffusionFp16Conv("diffusion", act, on))
+          << (on == nullptr ? "<null>" : on);
     }
+    EXPECT_FALSE(UseDiffusionFp16Conv("diffusion", act, "0"));
     for (const char* pol :
          {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+      EXPECT_FALSE(UseDiffusionFp16Conv(pol, act, nullptr));
       EXPECT_FALSE(UseDiffusionFp16Conv(pol, act, "1"));
     }
   }
+  EXPECT_FALSE(
+      UseDiffusionFp16Conv("diffusion", DiffusionActivations::kFp16, nullptr));
   EXPECT_FALSE(
       UseDiffusionFp16Conv("diffusion", DiffusionActivations::kFp16, "1"));
 }
