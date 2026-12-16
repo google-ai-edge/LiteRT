@@ -88,6 +88,8 @@ inline constexpr char kFp16Attention[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION";
 inline constexpr char kHybridInputs[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS";
+inline constexpr char kFoldInt8Weights[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
 
 // The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
 // FP16, BF16, and unset (null).

@@ -1217,5 +1217,37 @@ TEST(HybridInputsTest, QuantizeHybridInputRowHandlesEdgeCases) {
   }
 }
 
+TEST(FoldInt8WeightsTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
+  EXPECT_STREQ(kDiffusionFoldInt8WeightsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS");
+  EXPECT_TRUE(UseDiffusionFoldInt8Weights("diffusion", false, "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
+    EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", false, off))
+        << (off == nullptr ? "<null>" : off);
+  }
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFoldInt8Weights(pol, false, "1"));
+  }
+  EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", true, "1"));
+}
+
+TEST(FoldInt8WeightsTest, DequantizePerChannelInt8ToFp32MatchesExactFormula) {
+  const std::vector<int8_t> q = {-128, -1, 0, 127, 64, -32, 15, -7};
+  const std::vector<float> scales = {0.25f, 0.125f};
+  std::vector<float> out(q.size(), 0.0f);
+  DequantizePerChannelInt8ToFp32(q.data(), /*rows=*/2, /*columns=*/4,
+                                 scales.data(), out.data());
+  EXPECT_FLOAT_EQ(out[0], -32.0f);
+  EXPECT_FLOAT_EQ(out[1], -0.25f);
+  EXPECT_FLOAT_EQ(out[2], 0.0f);
+  EXPECT_FLOAT_EQ(out[3], 31.75f);
+  EXPECT_FLOAT_EQ(out[4], 8.0f);
+  EXPECT_FLOAT_EQ(out[5], -4.0f);
+  EXPECT_FLOAT_EQ(out[6], 1.875f);
+  EXPECT_FLOAT_EQ(out[7], -0.875f);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

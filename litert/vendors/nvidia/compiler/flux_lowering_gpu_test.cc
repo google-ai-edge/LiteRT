@@ -58,6 +58,7 @@ using ::litert::nvidia::flux_test::kBlockwiseCases;
 using ::litert::nvidia::flux_test::kDenseWeights;
 using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
+using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
@@ -1088,6 +1089,54 @@ TEST(FluxLoweringGpuTest, HybridInputsMatchScalarReferenceIncludingOutlierRow) {
       CheckAgainstReference("hybrid_int8_fc 16x128x256", actual, hybrid_ref,
                             kFp16RelTol);
     }
+  }
+}
+
+// H3 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS=1, default
+// off): folded FLOAT32 constant INT8 per-channel FC matches exact scalar
+// reference (and composes with HYBRID_INPUTS=1).
+TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 16;
+  constexpr int32_t kRows = 256;
+  constexpr int32_t kColumns = 256;
+  Int8PerChannelFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                          /*with_bias=*/true);
+  std::vector<float> input(static_cast<size_t>(kTokens) * kColumns);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = 0.0625f * static_cast<float>(static_cast<int>((i * 29 + 5) % 19) -
+                                            9);
+  }
+  const std::vector<float> float_ref = graph.Reference(input);
+  const std::vector<float> hybrid_ref = graph.HybridReference(input);
+
+  {
+    SCOPED_TRACE("fold_int8_fc float");
+    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+    ScopedTestEnv hybrid_env(kHybridInputs, "0");
+    ASSERT_TRUE(graph.Supported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, float_ref.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fold_int8_fc float 16x256x256", actual, float_ref,
+                          kFp32RelTol);
+  }
+  {
+    SCOPED_TRACE("fold_int8_fc hybrid");
+    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+    ScopedTestEnv hybrid_env(kHybridInputs, "1");
+    ASSERT_TRUE(graph.Supported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, hybrid_ref.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fold_int8_fc hybrid 16x256x256", actual, hybrid_ref,
+                          kFp16RelTol);
   }
 }
 

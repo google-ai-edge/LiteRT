@@ -856,6 +856,10 @@ std::string BuildCompilerSdkVersion() {
       // quantization on integer-weight FCs under diffusion + FP32 activations
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS",
+      // =1 (default off): fold constant per-channel INT8 FC weights into
+      // FLOAT32 constants on the host under diffusion + FP32 activations
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

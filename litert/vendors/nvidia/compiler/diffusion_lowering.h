@@ -812,6 +812,37 @@ inline HybridInputRowParams QuantizeHybridInputRow(const float* row,
   return params;
 }
 
+// Candidate switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS=1
+// dequantizes constant per-channel INT8 FULLY_CONNECTED weights [rows, cols]
+// on the host into a FLOAT32 constant (w[o, k] = scale[o] * q[o, k], exact)
+// instead of Constant(INT8) -> Dequantize at runtime.
+inline constexpr char kDiffusionFoldInt8WeightsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
+
+inline bool UseDiffusionFoldInt8Weights(const char* policy,
+                                        bool fp16_activations,
+                                        const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// Dequantizes per-channel (axis 0, symmetric zero-point 0) signed INT8 weights
+// [rows, columns] into exact FLOAT32 weights:
+// out[r, k] = scales[r] * float(quantized[r, k]).
+// `out` must point to at least `rows * columns` elements.
+inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
+                                           int64_t rows, int64_t columns,
+                                           const float* scales, float* out) {
+  for (int64_t r = 0; r < rows; ++r) {
+    const float scale = scales[r];
+    const size_t base = static_cast<size_t>(r) * columns;
+    for (int64_t k = 0; k < columns; ++k) {
+      out[base + k] = scale * static_cast<float>(quantized[base + k]);
+    }
+  }
+}
+
 // Whether `scales` can scale a dequantize: every one finite and above zero.
 inline bool BlockScalesAreUsable(const std::vector<float>& scales) {
   if (scales.empty()) {

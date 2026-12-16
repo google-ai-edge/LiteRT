@@ -197,4 +197,16 @@ TEST_F(DiffusionPluginTest, HybridInputsVariableChangesTheCacheKey) {
   EXPECT_NE(base, hybrid_on);
 }
 
+TEST_F(DiffusionPluginTest, FoldInt8WeightsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_fold(litert::nvidia::kDiffusionFoldInt8WeightsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string fold_on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFoldInt8WeightsEnv, "1");
+    fold_on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, fold_on);
+}
+
 }  // namespace

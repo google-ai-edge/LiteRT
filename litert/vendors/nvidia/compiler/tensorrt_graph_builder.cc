@@ -15231,6 +15231,64 @@ class TensorRtGraphBuilder {
                                                weight_dims.d[1]);
   }
 
+  // Candidate H3: folds constant per-channel (axis 0, symmetric) INT8 FC
+  // weights [rows, cols] into an exact FLOAT32 TensorRT constant on the host.
+  // Returns nullptr when the weight tensor does not match that form.
+  Expected<nvinfer1::ITensor*> TryAddFoldedInt8PerChannelWeights(
+      const Tensor& weight_tensor) {
+    if (weight_tensor.ElementType() != litert::ElementType::Int8 ||
+        !weight_tensor.HasWeights() ||
+        weight_tensor.QTypeId() != kLiteRtQuantizationPerChannel) {
+      return nullptr;
+    }
+    LITERT_ASSIGN_OR_RETURN(auto type, weight_tensor.RankedTensorType());
+    const auto dims = type.Layout().Dimensions();
+    if (dims.size() != 2 || dims[0] <= 0 || dims[1] <= 0) {
+      return nullptr;
+    }
+    const auto q = weight_tensor.PerChannelQuantization();
+    const int64_t rows = dims[0];
+    const int64_t columns = dims[1];
+    if (q.quantized_dimension != 0 ||
+        static_cast<int64_t>(q.num_channels) != rows || q.scales == nullptr ||
+        q.zero_points == nullptr) {
+      return nullptr;
+    }
+    for (int64_t r = 0; r < rows; ++r) {
+      if (q.zero_points[r] != 0 || !(q.scales[r] > 0.0f) ||
+          !std::isfinite(q.scales[r])) {
+        return nullptr;
+      }
+    }
+    const auto raw_bytes = weight_tensor.Weights().Bytes();
+    const size_t num_elements =
+        static_cast<size_t>(rows) * static_cast<size_t>(columns);
+    if (raw_bytes.size() != num_elements) {
+      return nullptr;
+    }
+    owned_weights_.emplace_back(num_elements * sizeof(float));
+    auto& storage = owned_weights_.back();
+    DequantizePerChannelInt8ToFp32(
+        reinterpret_cast<const int8_t*>(raw_bytes.data()), rows, columns,
+        q.scales, reinterpret_cast<float*>(storage.data()));
+    nvinfer1::Dims trt_dims{};
+    trt_dims.nbDims = 2;
+    trt_dims.d[0] = rows;
+    trt_dims.d[1] = columns;
+    nvinfer1::Weights trt_weights{nvinfer1::DataType::kFLOAT, storage.data(),
+                                  static_cast<int64_t>(num_elements)};
+    auto* constant = network_->addConstant(trt_dims, trt_weights);
+    if (constant == nullptr || constant->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add folded FP32 constant for INT8 FC weights");
+    }
+    const std::string name = "diffusion_folded_int8_weights_" +
+                             std::to_string(weight_tensor.TensorIndex());
+    LITERT_RETURN_IF_ERROR(RegisterRefitWeight(trt_weights, name));
+    constant->getOutput(0)->setName(KeepName(UniqueName(name)));
+    return constant->getOutput(0);
+  }
+
   Expected<void> LowerFullyConnected(const Op& op) {
     {
       // First, ahead of every CUDA plugin branch below.
@@ -15441,6 +15499,19 @@ class TensorRtGraphBuilder {
                    predequantized.Error().Message().c_str());
       }
     }
+    bool folded_int8_weights = false;
+    if (weights == nullptr && byte_weights && !Fp16ActivationsEnabled() &&
+        IsFloatLike(op.Inputs()[0].ElementType()) &&
+        UseDiffusionFoldInt8Weights(std::getenv(kPartitionPolicyEnv),
+                                    Fp16ActivationsEnabled(),
+                                    std::getenv(kDiffusionFoldInt8WeightsEnv))) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto* folded, TryAddFoldedInt8PerChannelWeights(op.Inputs()[1]));
+      if (folded != nullptr) {
+        weights = folded;
+        folded_int8_weights = true;
+      }
+    }
     if (weights == nullptr) {
       LITERT_ASSIGN_OR_RETURN(weights, GetTensor(op.Inputs()[1]));
     }
@@ -15488,7 +15559,7 @@ class TensorRtGraphBuilder {
       LITERT_ASSIGN_OR_RETURN(
           input, AddDequantizeTensor(op.Inputs()[0], input, compute_type));
     }
-    if (!Fp16ActivationsEnabled() &&
+    if (!Fp16ActivationsEnabled() && !folded_int8_weights &&
         !IsFloatLike(op.Inputs()[1].ElementType())) {
       LITERT_ASSIGN_OR_RETURN(
           weights, AddDequantizeTensor(op.Inputs()[1], weights, compute_type,
