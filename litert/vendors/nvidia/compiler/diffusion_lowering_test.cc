@@ -1249,5 +1249,92 @@ TEST(FoldInt8WeightsTest, DequantizePerChannelInt8ToFp32MatchesExactFormula) {
   EXPECT_FLOAT_EQ(out[7], -0.875f);
 }
 
+TEST(Fp8QdqTest, FloatToFp8E4M3FnRoundTripsClampsAndTiesToEven) {
+  // Every non-NaN E4M3FN byte round-trips bit-for-bit (including -0.0).
+  for (uint32_t b = 0; b < 256; ++b) {
+    if ((b & 0x7Fu) == 0x7Fu) continue;
+    const float v = Fp8E4M3FnBitsToFloat(static_cast<uint8_t>(b));
+    ASSERT_EQ(FloatToFp8E4M3FnBits(v), static_cast<uint8_t>(b)) << b;
+  }
+  // Exact values from ka_fc_fp8_qdq_static (scale = 0.25):
+  EXPECT_EQ(FloatToFp8E4M3FnBits(1.0f / 0.25f), 0x48u);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(0.5f / 0.25f), 0x40u);
+  // 0.265625 / 0.25 = 1.0625 (midpoint between 1.0 [even] and 1.125 [odd]).
+  EXPECT_EQ(FloatToFp8E4M3FnBits(0.265625f / 0.25f), 0x38u);
+  // 0.2734375 / 0.25 = 1.09375 -> 1.125.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(0.2734375f / 0.25f), 0x39u);
+  // Midpoint between 1.125 (odd, 0x39) and 1.25 (even, 0x3A) -> 0x3A.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(1.1875f), 0x3Au);
+  // Saturation clamp at +/-448 and -0.0 preservation.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(300.0f / 0.25f), 0x7Eu);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(-1000.0f), 0xFEu);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(-0.0f), 0x80u);
+  // Subnormal ties to even: min subnormal is 2^-9, half is 2^-10.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(std::ldexp(1.0f, -10)), 0x00u);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(std::ldexp(1.0f, -10) + std::ldexp(1.0f, -20)),
+            0x01u);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(std::ldexp(3.0f, -10)), 0x02u);
+  // Subnormal carry into normal 0x08 (2^-6).
+  EXPECT_EQ(FloatToFp8E4M3FnBits(7.5f * std::ldexp(1.0f, -9)), 0x08u);
+  // NaN maps to E4M3FN NaN encoding.
+  EXPECT_EQ(
+      FloatToFp8E4M3FnBits(std::numeric_limits<float>::quiet_NaN()) & 0x7Fu,
+      0x7Fu);
+}
+
+TEST(Fp8QdqTest, EnabledAndMatchedOnlyUnderValidSingleConsumerDiffusionChain) {
+  EXPECT_STREQ(kDiffusionFp8QdqEnv, "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ");
+  Fp8QdqActivationFacts valid;
+  valid.input_runtime_float32 = true;
+  valid.input_unquantized = true;
+  valid.quant_is_fp8 = true;
+  valid.quant_is_constant = false;
+  valid.quant_per_tensor = true;
+  valid.scale = 0.25f;
+  valid.zero_point = 0;
+  valid.dequant_output_float32 = true;
+  valid.dequant_output_unquantized = true;
+  valid.quant_uses = 1;
+  valid.dequant_uses = 1;
+  valid.quant_is_subgraph_output = false;
+  valid.dequant_is_subgraph_output = false;
+
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", false, "1", valid));
+
+  // Switch off / other policies / 16-bit activations.
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2"}) {
+    EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", false, off, valid));
+  }
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(AcceptsFp8QdqActivation(pol, false, "1", valid));
+  }
+  EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", true, "1", valid));
+
+  // Invalid facts individually rejected.
+  auto reject = [&](auto mutate) {
+    auto f = valid;
+    mutate(f);
+    EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", false, "1", f));
+  };
+  reject([](auto& f) { f.input_runtime_float32 = false; });
+  reject([](auto& f) { f.input_unquantized = false; });
+  reject([](auto& f) { f.quant_is_fp8 = false; });
+  reject([](auto& f) { f.quant_is_constant = true; });
+  reject([](auto& f) { f.quant_per_tensor = false; });
+  reject([](auto& f) { f.scale = 0.0f; });
+  reject([](auto& f) { f.scale = -0.25f; });
+  reject([](auto& f) { f.scale = std::numeric_limits<float>::infinity(); });
+  reject([](auto& f) { f.scale = std::numeric_limits<float>::quiet_NaN(); });
+  reject([](auto& f) { f.zero_point = 1; });
+  reject([](auto& f) { f.dequant_output_float32 = false; });
+  reject([](auto& f) { f.dequant_output_unquantized = false; });
+  reject([](auto& f) { f.quant_uses = 2; });
+  reject([](auto& f) { f.dequant_uses = 2; });
+  reject([](auto& f) { f.quant_is_subgraph_output = true; });
+  reject([](auto& f) { f.dequant_is_subgraph_output = true; });
+}
+
 }  // namespace
 }  // namespace litert::nvidia

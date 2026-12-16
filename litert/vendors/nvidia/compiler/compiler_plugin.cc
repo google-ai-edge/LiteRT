@@ -860,6 +860,10 @@ std::string BuildCompilerSdkVersion() {
       // FLOAT32 constants on the host under diffusion + FP32 activations
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS",
+      // =1 (default off): fuse static FP8 activation QUANTIZE -> DEQUANTIZE
+      // feeding direct FP8 constant FCs into TensorRT Q/DQ FP8 matmul topology
+      // under diffusion + FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

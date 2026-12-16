@@ -62,6 +62,7 @@ using ::litert::nvidia::flux_test::ExpandScaledRows;
 using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
 using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
 using ::litert::nvidia::flux_test::Float16FcCase;
+using ::litert::nvidia::flux_test::Fp8QdqFullyConnectedGraph;
 using ::litert::nvidia::flux_test::Int8PerChannelFullyConnectedGraph;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
@@ -71,6 +72,7 @@ using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
+using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kHybridInputs;
@@ -157,7 +159,8 @@ size_t TensorVolume(const nvinfer1::Dims& dims) {
 
 void RunFloatEngine(const TensorRtBuildResult& built,
                     const std::vector<std::vector<float>>& inputs,
-                    size_t output_elements, std::vector<float>* output) {
+                    size_t output_elements, std::vector<float>* output,
+                    const char* engine_info_label = nullptr) {
   ASSERT_EQ(built.input_names.size(), inputs.size());
   ASSERT_EQ(built.output_names.size(), 1u);
 
@@ -168,6 +171,16 @@ void RunFloatEngine(const TensorRtBuildResult& built,
   std::unique_ptr<nvinfer1::ICudaEngine> engine(
       runtime->deserializeCudaEngine(built.engine.data(), built.engine.size()));
   ASSERT_NE(engine, nullptr);
+  if (engine_info_label != nullptr) {
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    const char* info = inspector ? inspector->getEngineInformation(
+                                       nvinfer1::LayerInformationFormat::kJSON)
+                                 : nullptr;
+    std::printf("FLUX_ENGINE_INFO case=\"%s\"\n%s\nFLUX_ENGINE_INFO_END\n",
+                engine_info_label, info != nullptr ? info : "(null)");
+    std::fflush(stdout);
+  }
   std::unique_ptr<nvinfer1::IExecutionContext> context(
       engine->createExecutionContext());
   ASSERT_NE(context, nullptr);
@@ -1151,6 +1164,78 @@ TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
   }
 }
 
+// N14 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1, default off):
+// fused QUANTIZE(FP8) -> DEQUANTIZE -> FC(FP8 const) at [3072, 3072] x 1536
+// rows (per-tensor and per-channel) plus small clamping/tie edge cases,
+// dumping detailed engine-info JSON to verify FP8 kernel fusion on device.
+TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv qdq_env(kFp8Qdq, "1");
+  ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+  constexpr int32_t kBaseRows = 8;
+  std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+  for (int32_t m = 0; m < kBaseRows; ++m) {
+    for (int32_t k = 0; k < kColumns; ++k) {
+      base_input[static_cast<size_t>(m) * kColumns + k] =
+          0.125f *
+          static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+    }
+  }
+  const std::vector<float> full_input =
+      Fp8QdqFullyConnectedGraph::RepeatBaseRows(base_input, kBaseRows, kTokens,
+                                                kColumns);
+  for (bool per_channel : {false, true}) {
+    const std::string label =
+        std::string("fp8_qdq_3072x3072x1536 ") +
+        (per_channel ? "per_channel" : "per_tensor");
+    SCOPED_TRACE(label);
+    Fp8QdqFullyConnectedGraph graph(kTokens, kRows, kColumns, per_channel);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    const std::vector<float> reference =
+        graph.ReferenceRepeatedBaseRows(base_input, kBaseRows);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {full_input}, reference.size(), &actual,
+                   label.c_str());
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference(label, actual, reference, kFp16RelTol);
+  }
+
+  // Biased small shape exercising saturation clamp (> 448 * scale) and
+  // round-to-nearest-even ties.
+  {
+    constexpr int32_t kSmallTokens = 8;
+    constexpr int32_t kSmallRows = 32;
+    constexpr int32_t kSmallCols = 64;
+    Fp8QdqFullyConnectedGraph graph(kSmallTokens, kSmallRows, kSmallCols,
+                                    /*per_channel=*/true, /*act_scale=*/0.25f,
+                                    /*with_bias=*/true);
+    std::vector<float> input(static_cast<size_t>(kSmallTokens) * kSmallCols,
+                             0.0f);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] = 0.0625f * static_cast<float>(static_cast<int>(i % 23) - 11);
+    }
+    input[0] = 0.265625f;   // 1.0625 -> ties to even 1.0
+    input[1] = 0.2734375f;  // 1.09375 -> 1.125
+    input[2] = 300.0f;      // clamps to 448 * 0.25 = 112.0
+    input[3] = -300.0f;     // clamps to -112.0
+    const std::vector<float> reference = graph.Reference(input);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp8_qdq_small_bias_clamp", actual, reference,
+                          kFp16RelTol);
+  }
+}
+
 // Loads a C-order float32 (.npy v1.0 or v2.0, '<f4') array into `out`.
 bool LoadFloat32Npy(const std::filesystem::path& path,
                     std::vector<float>* out, std::string* error) {
@@ -1208,7 +1293,9 @@ bool LoadFloat32Npy(const std::filesystem::path& path,
   return true;
 }
 
-void RunKnownAnswerCase(const std::string& name, bool gate) {
+void RunKnownAnswerCase(const std::string& name, bool gate,
+                        const std::string& label_suffix = "",
+                        bool dump_engine_info = false) {
   const std::string dir = absl::GetFlag(FLAGS_known_answer_dir);
   if (dir.empty()) {
     GTEST_SKIP() << "--known_answer_dir is not set";
@@ -1230,16 +1317,17 @@ void RunKnownAnswerCase(const std::string& name, bool gate) {
 
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
+  const std::string label = "known_answer/" + name + label_suffix;
   const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
                                             &(*model)->Subgraph(0));
   for (const auto& op : subgraph.Ops()) {
     const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
     if (gate) {
-      ASSERT_TRUE(supported) << name << " unsupported op";
+      ASSERT_TRUE(supported) << label << " unsupported op";
     } else if (!supported) {
-      std::printf("FLUX_GPU_CHECK case=\"known_answer/%s\" report_only=1 "
+      std::printf("FLUX_GPU_CHECK case=\"%s\" report_only=1 "
                   "status=unsupported_op\n",
-                  name.c_str());
+                  label.c_str());
       std::fflush(stdout);
       return;
     }
@@ -1247,20 +1335,20 @@ void RunKnownAnswerCase(const std::string& name, bool gate) {
   auto built = litert::nvidia::BuildTensorRtEngine(subgraph);
   if (!built.HasValue()) {
     if (gate) {
-      FAIL() << name << ": " << built.Error().Message();
+      FAIL() << label << ": " << built.Error().Message();
     }
-    std::printf("FLUX_GPU_CHECK case=\"known_answer/%s\" report_only=1 "
+    std::printf("FLUX_GPU_CHECK case=\"%s\" report_only=1 "
                 "status=build_failed msg=\"%s\"\n",
-                name.c_str(), built.Error().Message().c_str());
+                label.c_str(), built.Error().Message().c_str());
     std::fflush(stdout);
     return;
   }
 
   std::vector<float> actual;
-  RunFloatEngine(*built, {input}, reference.size(), &actual);
+  RunFloatEngine(*built, {input}, reference.size(), &actual,
+                 dump_engine_info ? label.c_str() : nullptr);
   ASSERT_FALSE(::testing::Test::HasFatalFailure());
 
-  const std::string label = "known_answer/" + name;
   constexpr float kKnownAnswerRelTol = 1e-3f;
   if (gate) {
     CheckAgainstReference(label, actual, reference, kKnownAnswerRelTol);
@@ -1300,7 +1388,19 @@ TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerChannelFc) {
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {
-  RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/false);
+  // Default (FP8_QDQ=0) stays report-only.
+  {
+    ScopedTestEnv qdq_env(kFp8Qdq, "0");
+    RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/false, " fp8_qdq=0");
+  }
+  if (IsSkipped()) return;
+  // N14 enabled (FP8_QDQ=1): gated at 1e-3 and dumps detailed engine info.
+  {
+    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+    RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/true, " fp8_qdq=1",
+                       /*dump_engine_info=*/true);
+  }
 }
 
 }  // namespace

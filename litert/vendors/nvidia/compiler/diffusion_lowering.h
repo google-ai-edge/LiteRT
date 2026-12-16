@@ -618,6 +618,54 @@ inline float Fp8E4M3FnBitsToFloat(uint8_t bits) {
   return (bits & 0x80u) != 0 ? -magnitude : magnitude;
 }
 
+// Rounds `value` to IEEE/OFP8 E4M3FN (round-to-nearest-even, clamping finite
+// magnitudes >= 448 to +/-448, preserving -0.0 as 0x80). NaN maps to 0x7F/0xFF.
+inline uint8_t FloatToFp8E4M3FnBits(float value) {
+  const uint8_t sign = std::signbit(value) ? 0x80u : 0x00u;
+  if (std::isnan(value)) {
+    return static_cast<uint8_t>(sign | 0x7Fu);
+  }
+  const float mag = std::fabs(value);
+  if (mag >= 448.0f) {
+    return static_cast<uint8_t>(sign | 0x7Eu);
+  }
+  if (mag == 0.0f) {
+    return sign;
+  }
+  uint32_t bits = 0;
+  std::memcpy(&bits, &mag, sizeof(bits));
+  const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+  const uint32_t man = bits & 0x7FFFFFu;
+  if (exp >= -6) {
+    uint32_t e4 = static_cast<uint32_t>(exp + 7);
+    uint32_t m3 = man >> 20;
+    const uint32_t rem = man & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u) != 0)) {
+      ++m3;
+      if (m3 == 8u) {
+        m3 = 0u;
+        ++e4;
+      }
+    }
+    if (e4 > 15u || (e4 == 15u && m3 >= 7u)) {
+      return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    return static_cast<uint8_t>(sign | (e4 << 3) | m3);
+  }
+  if (exp >= -10) {
+    const uint32_t sig = 0x800000u | man;
+    const int shift = 14 - exp;
+    uint32_t m3 = sig >> shift;
+    const uint32_t half_bit = uint32_t{1} << (shift - 1);
+    const uint32_t rem = sig & ((uint32_t{1} << shift) - 1u);
+    if (rem > half_bit || (rem == half_bit && (m3 & 1u) != 0)) {
+      ++m3;
+    }
+    return static_cast<uint8_t>(sign | m3);
+  }
+  return sign;
+}
+
 // Candidate switch (default OFF): under the diffusion policy with FP32
 // activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS=1
 // dequantizes blockwise INT4 FC weights to dense FP16 on the host and lowers
@@ -842,6 +890,50 @@ inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
       out[base + k] = scale * static_cast<float>(quantized[base + k]);
     }
   }
+}
+
+// Candidate switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1 fuses a
+// single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->
+// DEQUANTIZE(-> FLOAT32) activation chain feeding a direct FLOAT8_E4M3FN
+// constant FULLY_CONNECTED into TensorRT's Q/DQ FP8 matmul topology with no
+// layers between the activation/weight dequantizes and the MatrixMultiply.
+inline constexpr char kDiffusionFp8QdqEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
+
+inline bool UseDiffusionFp8Qdq(const char* policy, bool fp16_activations,
+                               const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+struct Fp8QdqActivationFacts {
+  bool input_runtime_float32 = false;
+  bool input_unquantized = false;
+  bool quant_is_fp8 = false;
+  bool quant_is_constant = false;
+  bool quant_per_tensor = false;
+  float scale = 0.0f;
+  int64_t zero_point = 0;
+  bool dequant_output_float32 = false;
+  bool dequant_output_unquantized = false;
+  size_t quant_uses = 0;
+  size_t dequant_uses = 0;
+  bool quant_is_subgraph_output = false;
+  bool dequant_is_subgraph_output = false;
+};
+
+inline bool AcceptsFp8QdqActivation(const char* policy, bool fp16_activations,
+                                    const char* env_value,
+                                    const Fp8QdqActivationFacts& facts) {
+  return UseDiffusionFp8Qdq(policy, fp16_activations, env_value) &&
+         facts.input_runtime_float32 && facts.input_unquantized &&
+         facts.quant_is_fp8 && !facts.quant_is_constant &&
+         facts.quant_per_tensor && facts.scale > 0.0f &&
+         std::isfinite(facts.scale) && facts.zero_point == 0 &&
+         facts.dequant_output_float32 && facts.dequant_output_unquantized &&
+         facts.quant_uses == 1 && facts.dequant_uses == 1 &&
+         !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 
 // Whether `scales` can scale a dequantize: every one finite and above zero.
