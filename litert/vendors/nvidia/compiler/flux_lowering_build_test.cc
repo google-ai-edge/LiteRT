@@ -362,6 +362,33 @@ TEST(FluxLoweringBuildTest, BlockwiseInt4FullyConnectedWithBiasBuilds) {
   }
 }
 
+// Under the diffusion policy unset activations are FP32, where every other
+// policy runs BF16. Seen here through the size of a plan, the only thing a
+// build shows of it: TensorRT stores the FP32 filter of a convolution in four
+// bytes a weight with FP32 activations and in two with 16-bit ones.
+TEST(FluxLoweringBuildTest, UnsetActivationsAreFloat32UnderDiffusion) {
+  ConvolutionGraph graph(/*size=*/32, /*in_channels=*/32, /*out_channels=*/512);
+  const int64_t filter_bytes = 512 * 9 * 32 * sizeof(float);
+  const auto plan_bytes = [&](const char* policy, const char* activations) {
+    ScopedTestEnv partition_policy(kPolicy, policy);
+    ScopedTestEnv activation_mode(kActivations, activations);
+    auto built = graph.Build();
+    EXPECT_TRUE(built.HasValue());
+    return built.HasValue() ? static_cast<int64_t>(built->engine.size()) : 0;
+  };
+  const int64_t fp32 = plan_bytes("diffusion", "0");
+  const int64_t bf16 = plan_bytes("diffusion", "bf16");
+  // The two explicit modes differ by about half the filter.
+  ASSERT_GT(fp32, bf16 + filter_bytes / 4);
+  // Unset is the FP32 plan under diffusion and the BF16 plan otherwise.
+  EXPECT_LT(std::abs(plan_bytes("diffusion", nullptr) - fp32),
+            filter_bytes / 8);
+  EXPECT_LT(std::abs(plan_bytes("all", nullptr) - bf16), filter_bytes / 8);
+  EXPECT_LT(std::abs(plan_bytes(nullptr, nullptr) - bf16), filter_bytes / 8);
+  // An explicit value keeps its meaning under diffusion.
+  EXPECT_LT(std::abs(plan_bytes("all", "0") - fp32), filter_bytes / 8);
+}
+
 // A value of the product-type variable that is no type is ignored.
 TEST(FluxLoweringBuildTest, UnknownProductTypeBuildsWithTheDefault) {
   ScopedTestEnv policy(kPolicy, "diffusion");
@@ -388,12 +415,23 @@ TEST(FluxLoweringBuildTest, BlockwiseInt4IsNativeUnderDiffusionOnly) {
       EXPECT_FALSE(graph.Supported());
     }
   }
-  ScopedTestEnv partition_policy(kPolicy, "diffusion");
-  for (const BlockwiseCase& c : kBlockwiseCases) {
-    SCOPED_TRACE(c.name);
-    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+  // One graph through a change of policy and back: the policy of the moment
+  // decides.
+  ScopedTestEnv no_policy(kPolicy, nullptr);
+  const BlockwiseCase& c = kBlockwiseCases[0];
+  BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+  EXPECT_FALSE(graph.Supported());
+  {
+    ScopedTestEnv partition_policy(kPolicy, "diffusion");
     EXPECT_TRUE(graph.Supported());
+    for (const BlockwiseCase& other : kBlockwiseCases) {
+      SCOPED_TRACE(other.name);
+      BlockwiseFullyConnectedGraph other_graph(other.tokens, other.rows,
+                                               other.columns, other.block);
+      EXPECT_TRUE(other_graph.Supported());
+    }
   }
+  EXPECT_FALSE(graph.Supported());
 }
 
 // Scales that cannot scale a dequantize are declined.

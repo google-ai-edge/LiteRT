@@ -187,11 +187,15 @@ AuxStreamChoice TensorRtMaxAuxStreams(const AuxStreamEngine& engine) {
 // The type of the activations inside an island
 // (LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS). BF16 by default ("bf16"), the
 // type the Gemma 4 and Qwen 3.5 exports are validated in; "0" keeps FP32
-// activations, and any other value runs them in FP16.
+// activations, and any other value runs them in FP16. Under the diffusion
+// partition policy the default is FP32 (ActivationsDefaultToFloat32).
 enum class ActivationMode { kFloat32, kFp16, kBf16 };
 
 ActivationMode TensorRtActivationMode() {
   const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS");
+  if (ActivationsDefaultToFloat32(std::getenv(kPartitionPolicyEnv), value)) {
+    return ActivationMode::kFloat32;
+  }
   if (value == nullptr || value[0] == '\0' || std::strcmp(value, "bf16") == 0) {
     return ActivationMode::kBf16;
   }

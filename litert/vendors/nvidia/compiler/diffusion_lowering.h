@@ -95,6 +95,20 @@ inline bool SharedWeightPlansAllowed(const char* policy) {
   return !IsDiffusionPartitionPolicy(policy);
 }
 
+// Whether the activations of an engine are FP32 because nothing asks for
+// another type: under the diffusion policy an unset
+// LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS (`fp16_activations`, null or empty)
+// means FP32 activations, where every other policy runs 16-bit ones. The
+// graphs of a diffusion model compute their norms op by op (MEAN,
+// SQUARED_DIFFERENCE, RSQRT, x * x): FP16 overflows the squares above 255 and
+// BF16 keeps 8 significant bits of them. A value that is set keeps its
+// meaning under every policy.
+inline bool ActivationsDefaultToFloat32(const char* policy,
+                                        const char* fp16_activations) {
+  return IsDiffusionPartitionPolicy(policy) &&
+         (fp16_activations == nullptr || fp16_activations[0] == '\0');
+}
+
 // What the support predicates need to know of a float operand, in terms the
 // tests can write down: the graph builder fills it from a tensor.
 struct DiffusionOperand {

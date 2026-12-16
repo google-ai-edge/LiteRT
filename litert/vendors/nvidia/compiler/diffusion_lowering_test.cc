@@ -151,6 +151,70 @@ TEST(DiffusionPolicyTest, OnlyDiffusionForbidsSharedWeightPlans) {
   }
 }
 
+TEST(DiffusionPolicyTest, UnsetActivationsAreFloat32UnderDiffusionOnly) {
+  EXPECT_TRUE(ActivationsDefaultToFloat32("diffusion", nullptr));
+  EXPECT_TRUE(ActivationsDefaultToFloat32("diffusion", ""));
+  // A value that is set decides, under diffusion too.
+  for (const char* value : {"0", "1", "bf16", "fp16"}) {
+    EXPECT_FALSE(ActivationsDefaultToFloat32("diffusion", value)) << value;
+  }
+  // Every other policy keeps its default.
+  for (const char* policy : {static_cast<const char*>(nullptr), "", "all",
+                             "safe", "gemma4", "qwen3_5", "compute"}) {
+    EXPECT_FALSE(ActivationsDefaultToFloat32(policy, nullptr));
+    EXPECT_FALSE(ActivationsDefaultToFloat32(policy, ""));
+    EXPECT_FALSE(ActivationsDefaultToFloat32(policy, "0"));
+  }
+}
+
+// The policy is read where it is used, never remembered: one process that
+// compiles a language model, an image model and a language model again gets
+// each one's decisions.
+TEST(DiffusionPolicyTest, DecisionsFollowThePolicyOfTheMoment) {
+  const DiffusionOperand runtime = {true, /*element_type=*/1, false};
+  const auto squared_difference = [&] {
+    return AcceptsSquaredDifference(DiffusionPolicyRequested(), runtime,
+                                    runtime, runtime);
+  };
+  const auto block_128 = [] {
+    BlockwiseInt4Facts facts;
+    facts.int4_constant = true;
+    facts.blockwise = true;
+    facts.block_size = 128;
+    facts.dims = {1024, 2560};
+    facts.scales_constant_float = true;
+    facts.scales_dims = {1024, 20};
+    return MatchNativeBlockwiseInt4(DiffusionPolicyRequested(), facts)
+        .has_value();
+  };
+  const auto fp32_activations = [] {
+    return ActivationsDefaultToFloat32(std::getenv(kPartitionPolicyEnv),
+                                       nullptr);
+  };
+  ScopedEnv model(kAotModelPathEnv, "/m/a.litertlm");
+  for (const char* before : {static_cast<const char*>(nullptr), "all"}) {
+    ScopedEnv policy(kPartitionPolicyEnv, before);
+    EXPECT_FALSE(squared_difference());
+    EXPECT_FALSE(block_128());
+    EXPECT_FALSE(fp32_activations());
+    EXPECT_EQ(AotSourceModelPath(), "/m/a.litertlm");
+    EXPECT_TRUE(SharedWeightPlansAllowed(std::getenv(kPartitionPolicyEnv)));
+    {
+      ScopedEnv diffusion(kPartitionPolicyEnv, "diffusion");
+      EXPECT_TRUE(squared_difference());
+      EXPECT_TRUE(block_128());
+      EXPECT_TRUE(fp32_activations());
+      EXPECT_THAT(AotSourceModelPath(), IsEmpty());
+      EXPECT_FALSE(SharedWeightPlansAllowed(std::getenv(kPartitionPolicyEnv)));
+    }
+    EXPECT_FALSE(squared_difference());
+    EXPECT_FALSE(block_128());
+    EXPECT_FALSE(fp32_activations());
+    EXPECT_EQ(AotSourceModelPath(), "/m/a.litertlm");
+    EXPECT_TRUE(SharedWeightPlansAllowed(std::getenv(kPartitionPolicyEnv)));
+  }
+}
+
 // A static FLOAT32 operand computed at run time, and variations of it.
 constexpr int kFloat32 = 1;
 constexpr int kFloat16 = 10;
