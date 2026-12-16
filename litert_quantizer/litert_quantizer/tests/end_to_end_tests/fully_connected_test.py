@@ -742,6 +742,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
       dict(
           testcase_name='min_max_channelwise_drq',
           algorithm_key=_AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+          algorithm_params={'centered': True},
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           compute_precision=_ComputePrecision.INTEGER,
           explicit_dequantize=False,
@@ -760,6 +761,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
       dict(
           testcase_name='min_max_channelwise_weight_only',
           algorithm_key=_AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+          algorithm_params={'centered': True},
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           compute_precision=_ComputePrecision.FLOAT,
           explicit_dequantize=True,
@@ -819,6 +821,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
       expected_scale_prefix: list[float],
       expected_max_weight_mse: float,
       expected_max_output_mse: float,
+      algorithm_params: dict[str, object] | None = None,
   ):
     continuous_model_path, weight_tensor_name, continuous_weights = (
         self._create_continuous_weights_fc_model()
@@ -827,7 +830,11 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         weight_tensor_config=_TensorQuantConfig(
             num_bits=2,
             granularity=granularity,
-            algorithm_params={'centered': True},
+            **(
+                {'algorithm_params': algorithm_params}
+                if algorithm_params is not None
+                else {}
+            ),
         ),
         compute_precision=compute_precision,
         explicit_dequantize=explicit_dequantize,
@@ -881,6 +888,84 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         validation_result, expected_max_output_mse
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='octav_channelwise_drq',
+          algorithm_key=_AlgorithmName.OCTAV,
+          algorithm_params={'centered': False},
+          expected_max_weight_mse=4e-3,
+          expected_max_output_mse=0.5,
+      ),
+      dict(
+          testcase_name='min_max_channelwise_drq',
+          algorithm_key=_AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+          algorithm_params=None,
+          expected_max_weight_mse=1e-2,
+          expected_max_output_mse=1.3,
+      ),
+  )
+  def test_centered_int2_opt_out_end_to_end(
+      self,
+      algorithm_key: str,
+      algorithm_params: dict[str, object] | None,
+      expected_max_weight_mse: float,
+      expected_max_output_mse: float,
+  ):
+    continuous_model_path, weight_tensor_name, _ = (
+        self._create_continuous_weights_fc_model()
+    )
+    op_config = _OpQuantConfig(
+        weight_tensor_config=_TensorQuantConfig(
+            num_bits=2,
+            granularity=qtyping.QuantGranularity.CHANNELWISE,
+            **(
+                {'algorithm_params': algorithm_params}
+                if algorithm_params is not None
+                else {}
+            ),
+        ),
+        compute_precision=_ComputePrecision.INTEGER,
+        explicit_dequantize=False,
+    )
+
+    qt = quantizer.Quantizer(continuous_model_path)
+    qt.update_quantization_recipe(
+        algorithm_key=algorithm_key,
+        regex='.*',
+        operation_name=self._op_name,
+        op_config=op_config,
+    )
+    quantization_result = qt.quantize()
+    self.assertIsNotNone(quantization_result.quantized_model)
+
+    quantized_model = tfl_flatbuffer_utils.read_model(
+        quantization_result.quantized_model
+    )
+    (q_weight_tensor,) = [
+        t
+        for t in quantized_model.subgraphs[0].tensors
+        if tfl_flatbuffer_utils.get_tensor_name(t) == weight_tensor_name
+    ]
+    self.assertEqual(q_weight_tensor.type, qtyping.TensorType.INT2)
+    self.assertEqual(
+        q_weight_tensor.quantization.detailsType,
+        qtyping.QuantizationDetails.NONE,
+    )
+    expected_num_zps = 64
+    self.assertLen(q_weight_tensor.quantization.zeroPoint, expected_num_zps)
+    np.testing.assert_array_equal(
+        q_weight_tensor.quantization.zeroPoint,
+        np.zeros(expected_num_zps, dtype=np.int64),
+    )
+
+    validation_result = qt.validate()
+    self.assert_model_size_reduction_above_min_pct(validation_result, 85)
+    weight_mse, output_mse = self._get_weight_and_output_mse(
+        validation_result, weight_tensor_name
+    )
+    self.assertLess(weight_mse, expected_max_weight_mse)
+    self.assertLess(output_mse, expected_max_output_mse)
+
   def test_hadamard_rotation_centered_int2_end_to_end(self):
     continuous_model_path, weight_tensor_name, continuous_weights = (
         self._create_continuous_weights_fc_model()
@@ -889,7 +974,6 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         weight_tensor_config=_TensorQuantConfig(
             num_bits=2,
             granularity=qtyping.QuantGranularity.CHANNELWISE,
-            algorithm_params={'centered': True},
         ),
         compute_precision=_ComputePrecision.INTEGER,
     )
@@ -1008,7 +1092,6 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
             granularity=qtyping.QuantGranularity.CHANNELWISE,
             algorithm_params={
                 'q_init_mode': 'auto',
-                'centered': True,
                 'scale_refinement': 'mse_grid',
             },
         ),
@@ -1048,7 +1131,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         weight_tensor_config=_TensorQuantConfig(
             num_bits=2,
             granularity=qtyping.QuantGranularity.CHANNELWISE,
-            algorithm_params={'q_init_mode': 'auto', 'centered': True},
+            algorithm_params={'q_init_mode': 'auto'},
         ),
         compute_precision=_ComputePrecision.INTEGER,
     )

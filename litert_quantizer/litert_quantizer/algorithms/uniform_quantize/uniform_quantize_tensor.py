@@ -63,12 +63,18 @@ def is_centered_int2_zero_point(
 def get_centered_int2_option(
     tensor_quant_config: qtyping.TensorQuantizationConfig,
     is_weight: bool = True,
+    default_centered: bool = False,
 ) -> bool:
   """Returns whether centered signed INT2 quantization should be used.
 
   Args:
-    tensor_quant_config: Quantization configuration for the tensor.
+    tensor_quant_config: Quantization configuration for the tensor. Pass
+      `"centered": True` or `"centered": False` in `algorithm_params` to
+      explicitly enable or disable centered INT2 quantization (`zero_point =
+      -0.5`).
     is_weight: Whether the target tensor is a constant weight tensor.
+    default_centered: Whether to default to `True` when `"centered"` is omitted
+      from `algorithm_params` and `num_bits == 2`.
 
   Returns:
     Whether centered INT2 quantization (`zero_point = -0.5`) is enabled.
@@ -77,10 +83,8 @@ def get_centered_int2_option(
     ValueError: If `algorithm_params["centered"]` is not a boolean, or if
       centered quantization is requested for a non-weight tensor.
   """
-  default_centered = False
-  centered = tensor_quant_config.algorithm_params.get(
-      "centered", default_centered
-  )
+  default_value = default_centered and tensor_quant_config.num_bits == 2
+  centered = tensor_quant_config.algorithm_params.get("centered", default_value)
   if not isinstance(centered, bool):
     raise ValueError(f"centered must be a boolean, got {centered!r}.")
   if centered and not is_weight:

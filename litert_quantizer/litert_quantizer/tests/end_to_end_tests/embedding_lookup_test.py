@@ -330,6 +330,7 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
       dict(
           testcase_name='min_max_channelwise_drq',
           algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+          algorithm_params={'centered': True},
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           compute_precision=_ComputePrecision.INTEGER,
           explicit_dequantize=False,
@@ -346,6 +347,7 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
       dict(
           testcase_name='min_max_blockwise_32_drq',
           algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+          algorithm_params={'centered': True},
           granularity=qtyping.QuantGranularity.BLOCKWISE_32,
           compute_precision=_ComputePrecision.INTEGER,
           explicit_dequantize=False,
@@ -362,6 +364,7 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
       dict(
           testcase_name='min_max_channelwise_weight_only',
           algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+          algorithm_params={'centered': True},
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           compute_precision=_ComputePrecision.FLOAT,
           explicit_dequantize=True,
@@ -410,7 +413,7 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
       dict(
           testcase_name='decomposed_hadamard_mse_grid_drq',
           algorithm_key=quantizer.AlgorithmName.DECOMPOSED_HADAMARD_ROTATION,
-          algorithm_params={'centered': True, 'scale_refinement': 'mse_grid'},
+          algorithm_params={'scale_refinement': 'mse_grid'},
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           compute_precision=_ComputePrecision.INTEGER,
           explicit_dequantize=False,
@@ -448,10 +451,10 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
             weight_tensor_config=_TensorQuantConfig(
                 num_bits=2,
                 granularity=granularity,
-                algorithm_params=(
-                    {'centered': True}
-                    if algorithm_params is None
-                    else algorithm_params
+                **(
+                    {'algorithm_params': algorithm_params}
+                    if algorithm_params is not None
+                    else {}
                 ),
             ),
             compute_precision=compute_precision,
@@ -495,6 +498,44 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
     self._assert_lookup_mse_below(
         quantized_bytes, table, max_mse=expected_max_mse
     )
+
+  def test_centered_int2_embedding_lookup_opt_out_end_to_end(self):
+    rng = np.random.default_rng(77)
+    table = rng.normal(0.0, 0.25, size=(16, 64)).astype(np.float32)
+    qt = quantizer.Quantizer(self._create_embedding_model(table))
+    qt.update_quantization_recipe(
+        regex='.*',
+        operation_name=_OpName.EMBEDDING_LOOKUP,
+        algorithm_key=quantizer.AlgorithmName.OCTAV,
+        op_config=_OpQuantConfig(
+            weight_tensor_config=_TensorQuantConfig(
+                num_bits=2,
+                granularity=qtyping.QuantGranularity.CHANNELWISE,
+                algorithm_params={'centered': False},
+            ),
+            compute_precision=_ComputePrecision.INTEGER,
+            explicit_dequantize=False,
+        ),
+    )
+    quantized_bytes = qt.quantize().quantized_model
+    self.assertIsNotNone(quantized_bytes)
+    quantized_bytes = cast(bytes, quantized_bytes)
+    quantized_model = tfl_flatbuffer_utils.read_model(quantized_bytes)
+    (q_table_tensor,) = [
+        t
+        for t in quantized_model.subgraphs[0].tensors
+        if t.type == qtyping.TensorType.INT2
+    ]
+    self.assertLen(quantized_model.buffers[q_table_tensor.buffer].data, 256)
+    self.assertEqual(
+        q_table_tensor.quantization.detailsType,
+        qtyping.QuantizationDetails.NONE,
+    )
+    np.testing.assert_array_equal(
+        q_table_tensor.quantization.zeroPoint,
+        np.zeros(16, dtype=np.int64),
+    )
+    self._assert_lookup_mse_below(quantized_bytes, table, max_mse=1.2e-2)
 
   def _assert_lookup_mse_below(
       self, quantized_model: bytes, table: np.ndarray, max_mse: float

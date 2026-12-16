@@ -172,6 +172,7 @@ class FullyConnectedTest(op_test_utils.BaseQuantizeTest):
           ),
           (naive_min_max_quantize.get_tensor_quant_params, False, None),
           (octav.get_tensor_quant_params, True, None),
+          (octav.get_tensor_quant_params, True, {"centered": False}),
       ),
       test_case=(
           # 2-bit FULLY_CONNECTED only supports weight-only and DRQ (not SRQ).

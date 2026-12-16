@@ -75,7 +75,7 @@ choose between two structures:
   "sizing_mode": "min_compute",   // "min_compute" | "max_power_of_two"
   "max_hadamard_size": 256,       // power-of-2 cap on d, or null
   "scale_refinement": "mse_grid", // "none" | "mse_grid"
-  "centered": false,              // true | false (opt-in centered INT2 for symmetric num_bits=2)
+  "centered": true,               // true | false (default true for OCTAV/Hadamard symmetric signed num_bits=2)
   "int2_in_int4": false,          // true | false (symmetric num_bits=4 only)
   "randomize": false,             // true | false
   "q_seed": 0
@@ -89,7 +89,7 @@ choose between two structures:
 | `sizing_mode`       | `str` (`"min_compute"`)  | `"min_compute"`, `"max_power_of_two"`          | How $$D = m \cdot d$$ is factored into block count $$m$$ and Hadamard block size $$d$$ when `q_init_mode="auto"`.                              |
 | `max_hadamard_size` | `int` or `None` (`None`) | Power of 2 (`64`, `128`, `256`, ...) or `None` | Upper bound $$d_{\max}$$ on the Hadamard block size $$d$$.                                                                                     |
 | `scale_refinement`  | `str` (`"none"`)         | `"none"`, `"mse_grid"`                         | Post-OCTAV per-channel scale refinement to minimize discrete rounding MSE $$\lVert w - s \cdot (q - z) \rVert_2^2$$.                           |
-| `centered`          | `bool` (`False`)         | `true`, `false`                                | Uses the 4-level centered `INT2` mid-riser grid $$\{-1.5, -0.5, +0.5, +1.5\}\cdot{s}$$ (`zero_point = -0.5`, `scale = clip / 2`, stored as `INT2` with `BlockwiseQuantization`) for symmetric signed `num_bits=2` weights. Needs TFLite 2.23+, and `XNNPACK` doesn't delegate it. With `false` (default), uses legacy `zero_point = 0` mid-tread `INT2` (`AffineQuantization`), and `XNNPACK` runs `"CHANNELWISE"` dynamic-range `FULLY_CONNECTED` if the number of input channels is a multiple of 4. |
+| `centered`          | `bool` (`True` for symmetric signed `num_bits=2` weights under `OCTAV` / `HADAMARD_ROTATION` / `DECOMPOSED_HADAMARD_ROTATION`; `False` for `min_max_uniform_quantize` and otherwise) | `true`, `false` | Uses the 4-level centered `INT2` mid-riser grid $$\{-1.5, -0.5, +0.5, +1.5\}\cdot{s}$$ (`zero_point = -0.5`, `scale = clip / 2`, stored as `INT2` with `BlockwiseQuantization`) for symmetric signed `num_bits=2` weights (default `true` for `OCTAV` and Hadamard; `false` for `min_max_uniform_quantize`). Needs TFLite 2.23+, and `XNNPACK` doesn't delegate it. Pass `"centered": false` to opt out to legacy `zero_point = 0` mid-tread `INT2` (`AffineQuantization`), where `XNNPACK` runs `"CHANNELWISE"` dynamic-range `FULLY_CONNECTED` if the number of input channels is a multiple of 4. |
 | `int2_in_int4`      | `bool` (`False`)         | `true`, `false`                                | Restricts symmetric `num_bits=4` weights to the odd codes `{-3, -1, +1, +3}` (`scale = clip / 4`): the same 4 levels as centered `INT2`, in an `INT4` container, for runtimes without centered `INT2` support such as `XNNPACK`. No size reduction over `INT4`. |
 | `randomize`         | `bool` (`False`)         | `true`, `false`                                | Multiplies $$H_d$$ by a deterministic random $$\pm 1$$ sign diagonal ($$\text{diag}(s) H_d$$) to break coherent alignment with weights.        |
 | `q_seed`            | `int` (`0`)              | Integer seed                                   | Deterministic RNG seed used when `randomize=true` or `q_init_mode="auto"`.                                                                     |
@@ -166,8 +166,10 @@ candidate multipliers instead of 25 to bound quantization time.
     Hadamard/Kronecker-rotated weights are densest, resulting in higher
     quantization error than the 4-level symmetric mid-riser grid
     $$\{-1.5, -0.5, +0.5, +1.5\}\cdot\Delta$$.
--   **Native centered `INT2` (`num_bits=2`, `symmetric=true`, `centered=true`;
-    opt-in, default `false`)**:
+-   **Native centered `INT2` (`num_bits=2`, `symmetric=true`, `centered=true`,
+    default for symmetric signed 2-bit weights under `OCTAV`,
+    `HADAMARD_ROTATION`, and `DECOMPOSED_HADAMARD_ROTATION`; `false` by default
+    for `min_max_uniform_quantize`; pass `"centered": false` to opt out)**:
     -   **Codebook & storage**: $$q\in\{-2,-1,0,+1\}$$ stored as
         `TensorType.INT2` (4 weights per byte) using
         `QuantizationDetails.BlockwiseQuantization` with `FLOAT32` scales and

@@ -160,6 +160,7 @@ class EmbeddingLookupTest(op_test_utils.BaseQuantizeTest):
           ),
           (naive_min_max_quantize.get_tensor_quant_params, False, None),
           (octav.get_tensor_quant_params, True, None),
+          (octav.get_tensor_quant_params, True, {"centered": False}),
       ),
       test_case=(
           # Tuple holds compute precision and explicit dequantize.

@@ -977,7 +977,6 @@ class HadamardRotationFullyConnectedTest(parameterized.TestCase):
         granularity=qtyping.QuantGranularity.CHANNELWISE,
         algorithm_params={
             "max_hadamard_size": 64,
-            "centered": True,
             "scale_refinement": "none",
         },
     )
@@ -986,7 +985,6 @@ class HadamardRotationFullyConnectedTest(parameterized.TestCase):
         granularity=qtyping.QuantGranularity.CHANNELWISE,
         algorithm_params={
             "max_hadamard_size": 64,
-            "centered": True,
             "scale_refinement": "mse_grid",
         },
     )

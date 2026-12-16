@@ -535,6 +535,7 @@ class OctavQuantizeTest(parameterized.TestCase):
         num_bits=num_bits,
         symmetric=True,
         granularity=qtyping.QuantGranularity.CHANNELWISE,
+        algorithm_params=({"centered": False} if num_bits == 2 else {}),
     )
     fc_op_info = self._get_fc_op_info(tensor_config)
 
@@ -613,9 +614,9 @@ class OctavQuantizeTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(
-          testcase_name="channelwise_centered",
+          testcase_name="channelwise_default_centered",
           granularity=qtyping.QuantGranularity.CHANNELWISE,
-          alg_params={"centered": True},
+          alg_params={},
           expected_quantized_dim=0,
           expected_scale=[[12.0 / 17.0], [24.0 / 17.0]],
           expected_zp=[[-0.5]],
@@ -626,9 +627,9 @@ class OctavQuantizeTest(parameterized.TestCase):
           ],
       ),
       dict(
-          testcase_name="tensorwise_centered",
+          testcase_name="tensorwise_default_centered",
           granularity=qtyping.QuantGranularity.TENSORWISE,
-          alg_params={"centered": True},
+          alg_params={},
           expected_quantized_dim=None,
           expected_scale=[[72.0 / 55.0]],
           expected_zp=[[-0.5]],
@@ -639,9 +640,9 @@ class OctavQuantizeTest(parameterized.TestCase):
           ],
       ),
       dict(
-          testcase_name="channelwise_default_mid_tread",
+          testcase_name="channelwise_explicit_mid_tread",
           granularity=qtyping.QuantGranularity.CHANNELWISE,
-          alg_params={},
+          alg_params={"centered": False},
           expected_quantized_dim=0,
           expected_scale=[[1.2], [33.0 / 13.0]],
           expected_zp=[[0], [0]],
@@ -699,11 +700,11 @@ class OctavQuantizeTest(parameterized.TestCase):
     centered_cfg = qtyping.TensorQuantizationConfig(
         num_bits=2,
         granularity=qtyping.QuantGranularity.CHANNELWISE,
-        algorithm_params={"centered": True},
     )
     mid_tread_cfg = qtyping.TensorQuantizationConfig(
         num_bits=2,
         granularity=qtyping.QuantGranularity.CHANNELWISE,
+        algorithm_params={"centered": False},
     )
     emulated_cfg = qtyping.TensorQuantizationConfig(
         num_bits=4,
@@ -746,7 +747,6 @@ class OctavQuantizeTest(parameterized.TestCase):
         num_bits=2,
         granularity=qtyping.QuantGranularity.BLOCKWISE_32,
         quantized_dimensions=(0, 1),
-        algorithm_params={"centered": True},
     )
     op_info = qtyping.OpInfo(
         op=qtyping.OperatorT(),

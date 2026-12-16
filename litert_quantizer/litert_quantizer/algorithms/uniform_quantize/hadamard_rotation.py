@@ -600,12 +600,15 @@ def get_tensor_quant_params(
 
   Args:
     op_info: Aggregated information about the op (e.g., quantization config).
-    tensor_quant_config: The quantization config for the tensor. Supports
-      `algorithm_params={'centered': True}` (default `False`) when `num_bits=2`
-      and `symmetric=True` to quantize rotated weights onto the centered 2-bit
-      mid-riser grid `{-1.5, -0.5, 0.5, 1.5} * scale` (`{-2, -1, 0, 1}` with
-      `zero_point=-0.5`), as well as `algorithm_params={'int2_in_int4': True}`
-      when `num_bits=4` and `symmetric=True`.
+    tensor_quant_config: The quantization config for the tensor. When
+      `num_bits=2` and `symmetric=True` for signed weight tensors,
+      `algorithm_params['centered']` defaults to `True` to quantize rotated
+      weights onto the centered 2-bit mid-riser grid `{-1.5, -0.5, 0.5, 1.5} *
+      scale` (`{-2, -1, 0, 1}` with `zero_point=-0.5`); pass
+      `algorithm_params={'centered': False}` to opt out for legacy mid-tread
+      quantization (`zero_point=0`). Also supports
+      `algorithm_params={'int2_in_int4': True}` when `num_bits=4` and
+      `symmetric=True`.
     tensor_content: The content of the tensor. When None, it means the tensor is
       not a weight tensor (e.g. static quantization).
     tensor_qsv: A dictionary containing the min/max of the tensor.

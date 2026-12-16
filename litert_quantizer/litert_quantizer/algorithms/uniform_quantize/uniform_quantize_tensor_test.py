@@ -124,20 +124,47 @@ class TensorUtilsTest(parameterized.TestCase):
           algorithm_params={"centered": False},
           expected=False,
       ),
+      dict(
+          testcase_name="default_centered_symmetric_int2_weight",
+          default_centered=True,
+          expected=True,
+      ),
+      dict(
+          testcase_name="default_centered_explicit_false",
+          algorithm_params={"centered": False},
+          default_centered=True,
+          expected=False,
+      ),
+      dict(
+          testcase_name="default_centered_int4",
+          num_bits=4,
+          default_centered=True,
+          expected=False,
+      ),
   )
-  def test_get_centered_int2_option(self, expected, algorithm_params=None):
+  def test_get_centered_int2_option(
+      self,
+      expected,
+      algorithm_params=None,
+      num_bits=2,
+      default_centered=None,
+  ):
     tensor_config = qtyping.TensorQuantizationConfig(
-        num_bits=2,
+        num_bits=num_bits,
         **(
             {"algorithm_params": algorithm_params}
             if algorithm_params is not None
             else {}
         ),
     )
-    self.assertEqual(
-        uniform_quantize_tensor.get_centered_int2_option(tensor_config),
-        expected,
-    )
+    if default_centered is None:
+      actual = uniform_quantize_tensor.get_centered_int2_option(tensor_config)
+    else:
+      actual = uniform_quantize_tensor.get_centered_int2_option(
+          tensor_config,
+          default_centered=default_centered,
+      )
+    self.assertEqual(actual, expected)
 
   @parameterized.named_parameters(
       dict(
