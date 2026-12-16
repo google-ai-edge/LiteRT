@@ -16,7 +16,10 @@ limitations under the License.
 #define TENSORFLOW_LITE_CORE_TENSOR_IDENTIFIER_H_
 
 #include <cstddef>
-#include <functional>
+#include <utility>
+
+#include "absl/hash/hash.h"  // from @com_google_absl
+
 namespace litert::internal {
 
 // Uniquely identifies a tensor in the model by storing the subgraph index and
@@ -26,12 +29,16 @@ namespace litert::internal {
 struct TfLiteTensorIdentifier {
   int subgraph_idx;
   int tensor_idx;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const TfLiteTensorIdentifier& id) {
+    return H::combine(std::move(h), id.subgraph_idx, id.tensor_idx);
+  }
 };
 
 struct TensorIdentifierHash {
   std::size_t operator()(const TfLiteTensorIdentifier& id) const {
-    return std::hash<int>()(id.subgraph_idx) ^
-           (std::hash<int>()(id.tensor_idx) << 1);
+    return absl::HashOf(id.subgraph_idx, id.tensor_idx);
   }
 };
 
