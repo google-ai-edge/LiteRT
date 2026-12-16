@@ -66,6 +66,15 @@ TEST(NeronSDKVersionTypeFlagTest, Parse) {
     EXPECT_EQ(value, kLevelEnum);
     EXPECT_EQ(kVersion, absl::UnparseFlag(value));
   }
+
+  {
+    static constexpr absl::string_view kVersion = "version10";
+    static constexpr MediatekOptions::NeronSDKVersion kLevelEnum =
+        MediatekOptions::NeronSDKVersion::kVersion10;
+    EXPECT_TRUE(absl::ParseFlag(kVersion, &value, &error));
+    EXPECT_EQ(value, kLevelEnum);
+    EXPECT_EQ(kVersion, absl::UnparseFlag(value));
+  }
 }
 
 TEST(UpdateMediatekOptionsFromFlagsTest, DefaultValue) {
