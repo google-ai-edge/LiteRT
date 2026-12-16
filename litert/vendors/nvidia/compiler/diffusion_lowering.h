@@ -56,6 +56,27 @@ inline bool DiffusionPolicyRequested() {
   return IsDiffusionPartitionPolicy(std::getenv(kPartitionPolicyEnv));
 }
 
+// The version of what the plugin builds for a graph under the diffusion
+// policy when no variable asks for anything else. A change that makes the
+// plan of such a graph a different one increments it: the switches of this
+// policy are in the key of a compiled engine only when they are set, so
+// without this number a cache written by an older plugin would answer a newer
+// one with the older plan.
+inline constexpr int kDiffusionLoweringVersion = 1;
+
+// `sdk_version`, the string LiteRT's compilation cache and the plugin's own
+// keys identify the plugin by, as the plugin reports it under `policy`: under
+// the diffusion policy it ends with " diffusion-schema=<n>", n being
+// kDiffusionLoweringVersion; every other policy leaves it as it is.
+inline std::string SdkVersionForPolicy(std::string sdk_version,
+                                       const char* policy) {
+  if (IsDiffusionPartitionPolicy(policy)) {
+    sdk_version += " diffusion-schema=";
+    sdk_version += std::to_string(kDiffusionLoweringVersion);
+  }
+  return sdk_version;
+}
+
 // The model file that the plugin's direct AOT lookup is keyed on and that the
 // weight store maps: `aot_model_path` (kAotModelPathEnv), else `fallback`
 // (kAotModelPathFallbackEnv), each null or empty when unset. Empty turns both

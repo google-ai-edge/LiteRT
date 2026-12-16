@@ -93,6 +93,26 @@ TEST(DiffusionPolicyTest, RequestedReadsThePartitionPolicyVariable) {
 
 // Every other policy keeps the model file it had: the named variable, else
 // the older one.
+TEST(DiffusionPolicyTest, SdkVersionEndsWithTheLoweringVersionUnderDiffusion) {
+  EXPECT_GE(kDiffusionLoweringVersion, 1);
+  EXPECT_EQ(SdkVersionForPolicy("sdk 1.2.3 cache-schema=7", "diffusion"),
+            "sdk 1.2.3 cache-schema=7 diffusion-schema=" +
+                std::to_string(kDiffusionLoweringVersion));
+  EXPECT_EQ(SdkVersionForPolicy("", "diffusion"),
+            " diffusion-schema=" + std::to_string(kDiffusionLoweringVersion));
+}
+
+TEST(DiffusionPolicyTest, OtherPoliciesKeepTheSdkVersion) {
+  for (const char* other : {"", "all", "safe", "gemma4", "qwen3_5", "compute",
+                            "Diffusion", "diffusion ", "unknown"}) {
+    EXPECT_EQ(SdkVersionForPolicy("sdk 1.2.3 cache-schema=7", other),
+              "sdk 1.2.3 cache-schema=7")
+        << other;
+  }
+  EXPECT_EQ(SdkVersionForPolicy("sdk 1.2.3 cache-schema=7", nullptr),
+            "sdk 1.2.3 cache-schema=7");
+}
+
 TEST(DiffusionPolicyTest, OtherPoliciesKeepTheAotSourceModel) {
   for (const char* policy : {static_cast<const char*>(nullptr), "", "all",
                              "safe", "gemma4", "qwen3_5", "compute"}) {

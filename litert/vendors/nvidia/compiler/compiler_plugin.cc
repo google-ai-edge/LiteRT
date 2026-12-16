@@ -2022,6 +2022,11 @@ struct LiteRtCompilerPluginT {
     };
     append_names("read-only-value-cache", this->read_only_value_cache_inputs);
     append_names("shared-cache-inputs", this->shared_cache_inputs);
+    // Last, and under the diffusion policy alone: the version of that
+    // policy's lowering (diffusion_lowering.h).
+    sdk_version = litert::nvidia::SdkVersionForPolicy(
+        std::move(sdk_version),
+        std::getenv(litert::nvidia::kPartitionPolicyEnv));
   }
   const LiteRtCompilerContext* ctx = nullptr;
   std::string sdk_version;

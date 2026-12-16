@@ -2037,6 +2037,39 @@ cc_test(
     ],
 )
 
+# What the plugin reports under the diffusion partition policy. It needs the
+# TensorRT-RTX library (run the binary with the library on LD_LIBRARY_PATH)
+# and no GPU.
+cc_test(
+    name = "diffusion_plugin_test",
+    srcs = ["diffusion_plugin_test.cc"],
+    # As for compiler_plugin_test: naming the entry point makes the Windows
+    # linker load the plugin's object from its static library.
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":compiler_plugin",
+        ":diffusion_lowering",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 litert_dynamic_lib(
     name = "compiler_plugin",
     srcs = ["compiler_plugin.cc"],
