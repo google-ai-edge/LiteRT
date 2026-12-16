@@ -51,6 +51,7 @@ set(LITERT_RUNTIME_SOURCES
     model_buffer_writes.cc
     profiler.cc
     profiler_summarizer.cc
+    shape_specialization_utils.cc
     tensor_buffer.cc
     tensor_buffer_registry.cc
     tensor_buffer_requirements.cc

@@ -760,6 +760,38 @@ cc_test(
 )
 
 cc_test(
+    name = "litert_compiled_model_shape_specialization_test",
+    srcs = ["litert_compiled_model_shape_specialization_test.cc"],
+    data = [
+        "//litert/test:testdata/magic_number_composite.tflite",
+        "//litert/test:testdata/model_magic_test.tflite",
+        "//litert/test:testdata/simple_add_dynamic_shape_signature.tflite",
+        "//litert/test:testdata/simple_add_op_qc_v75_precompiled.tflite",
+    ],
+    deps = [
+        ":litert_buffer_ref",
+        ":litert_common",
+        ":litert_compiled_model",
+        ":litert_element_type",
+        ":litert_environment",
+        ":litert_environment_options",
+        ":litert_expected",
+        ":litert_layout",
+        ":litert_macros",
+        ":litert_options",
+        ":litert_ranked_tensor_type",
+        ":litert_tensor_buffer",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
+        "//litert/test:common",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "litert_compiled_model_test",
     srcs = ["litert_compiled_model_test.cc"],
     data = [
