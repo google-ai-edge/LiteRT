@@ -14,7 +14,7 @@ lowering unchanged.
 When `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set:
 
 - **SDK version string**: appends `diffusion-schema=<n>` (currently
-  `kDiffusionLoweringVersion = 13` in `diffusion_lowering.h`) to the compiler
+  `kDiffusionLoweringVersion = 14` in `diffusion_lowering.h`) to the compiler
   plugin SDK version so compilation caches separate plans across lowering
   revisions. Other policies omit this suffix.
 - **Activations default to FP32 (opt-in BF16)**: when
@@ -122,7 +122,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ` | enabled (on) | `0` to disable, `narrow` for narrow private-input products only | Direct `FLOAT8_E4M3FN` constant FCs fed by single-consumer per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE`, FP32/BF16 activations | Fuses the activation Q/DQ chain with the weight `Dequantize` into TensorRT's Q/DQ FP8 matmul topology, quantizing directly from `FLOAT32` into `kFP8` and dequantizing to `kFLOAT` with no shift. `narrow` fuses only narrow private-input products (`rows <= cols`, single FC consumer of the source tensor), leaving wide chains as separate `QUANTIZE`/`DEQUANTIZE` layers feeding FP16 products with `kHALF` results. Set to `0` to roll back. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS` | unset (off) | `1` to enable | Blockwise INT4 and per-channel INT8 FCs, FP32 activations | Emulates XNNPack's per-row dynamic asymmetric int8 input quantization (`xnn_qd8_asymmetric_quantization_params`) in FP32 before the matmul and rescales per row by `1 / inv_scale` before bias. Leaves FP16-constant and direct FP8 FCs untouched. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS` | enabled (on) | `0` to disable | Subgraphs with a `CONV_2D` that computes in FP16 (`FP16_CONV` on), FP32 activations | Enabled by default (schema v11), see "FP16 Islands" below: the values between FP16 convolutions stay FP16, the statistics of op-by-op norms stay FP32. Set to `0` to roll back; 16-bit activations, `FP16_CONV=0`, and a subgraph without such a convolution leave the plan unchanged. |
-| `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D`, FP32 activations | Candidate, see "NCHW Twins" below: the NHWC tensors between convolutions are held in NCHW, so that no transpose layer surrounds a convolution. Any other value, 16-bit activations, and a subgraph without a convolution leave the plan unchanged. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS` | auto (on without frame re-indexing, schema v14) | `0` to force off, `1` to force on | Subgraphs with a `CONV_2D`, FP32 activations | Enabled by default (schema v14) for subgraphs with an FP16 convolution and no `SLICE` or `CONCATENATION` along axis 0 of a rank-4 float tensor with batch > 1 (image decoders), see "NCHW Twins" below: NHWC tensors between convolutions are held in NCHW so no transpose layer surrounds a convolution. Frames-as-batch subgraphs stay off by default (`1` forces on, `0` forces off); unrecognized values warn and use the default. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED` | unset (off) | `1` or `2` to enable | Per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE` whose `DEQUANTIZE` feeds several direct `FLOAT8_E4M3FN` constant FCs and nothing else, where `FP8_QDQ` is on | Candidate, see "Shared FP8 Q/DQ" below: each of the FCs is fused as a single-consumer chain is, with one TensorRT quantize for the chain (`1`) or one per FC (`2`). Any other value, `FP8_QDQ=0`, 16-bit activations, and a chain with any other reader leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` | `1` (on) | `0` to disable, `1` or `2` | Direct `FLOAT8_E4M3FN` constant FCs with runtime `FLOAT32` input and no static FP8 Q/DQ chain, FP32/BF16 activations | Enabled by default as `1` (schema v12), see "Dynamic Per-Row FP8 Inputs" below: dynamically quantizes each activation row by `s = max(max|x_row| / 448, 1e-12)` into TensorRT Q/DQ FP8 matmul with unit activation scale and rescales output rows by `s`, with one TensorRT quantize per input tensor (`1`) or one per FC (`2`). Set to `0` to roll back; FP16 activations, static Q/DQ chains, and other policies are unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` | unset (off) | `1`, `2`, or `4` (probe) to enable | Constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs with at least `2^16` weight elements, runtime `FLOAT32` input, FP32 activations | Candidate, see "Dynamic INT8 Products" below: host-requantizes weights per row to symmetric INT8 `[-127, 127]`, dynamically quantizes each activation row by `a = max(max|x_row| / 127, 1e-12)` once per input tensor, and runs TensorRT Q/DQ INT8 matmul (`1`: all eligible FCs; `2`: shared-input FCs only; `4`: probe on all eligible FCs with `kHALF` dequantizes, `2^-4` folded into activation dequantize scale, and `Cast(kFLOAT)(y) * (a * 2^4)`). Takes precedence over FP8 lowerings; bypasses preceding static FP8 Q/DQ pairs when every consumer is taken. |
@@ -201,7 +201,7 @@ both `RESHAPE` ops and lowers the GroupNorm directly on the 4-D tensor `x`
 - Unrecognized values log a warning and fall back to `native`.
 
 Both spatial modes record the same island output bound as the core and compose
-with `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS=1`. Promoted to default
+with `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS`. Promoted to default
 `native` alongside `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC` in
 `kDiffusionLoweringVersion = 13`.
 
@@ -229,16 +229,21 @@ When engaged, the compile log reports
 `diffusion half scores: chains=<n>`. The switch does not change
 `kDiffusionLoweringVersion`.
 
-### NCHW Twins (candidate, default off)
+### NCHW Twins (default on without frame re-indexing, schema v14)
 
 A model is NHWC, a TensorRT convolution is NCHW, and an image decoder export
 writes its group norm in NCHW between a `TRANSPOSE {0, 3, 1, 2}` and a
-`TRANSPOSE {0, 2, 3, 1}`. Without the switch every convolution has a transpose
+`TRANSPOSE {0, 2, 3, 1}`. Without twins every convolution has a transpose
 layer on each side, and they do not cancel against the norm's own: the SiLU
-and the residual add lie between them. With
-`LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS=1`, in a subgraph with a
-`CONV_2D`, a rank-4 NHWC tensor may be held as its *twin*, the same values in
-NCHW order, with no NHWC tensor in the network:
+and the residual add lie between them. By default under diffusion with FP32
+activations (schema v14), NCHW twins engage for a subgraph that has an FP16
+`CONV_2D` and no `SLICE` or `CONCATENATION` along axis 0 of a rank-4 float
+tensor whose batch dimension (on input or output) is above 1; setting
+`LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS=1` forces twins on for any
+`CONV_2D` subgraph (including frames-as-batch video graphs and FP32
+convolutions) and `=0` forces them off. When engaged, a rank-4 NHWC tensor may
+be held as its *twin*, the same values in NCHW order, with no NHWC tensor in
+the network:
 
 - **Producers of a twin**: `CONV_2D` (its own NCHW result);
   `TRANSPOSE {0, 2, 3, 1}` (its operand is the twin of its result, no layer);
@@ -260,8 +265,8 @@ The switch is independent of FP16 islands and composes with it: with both, a
 convolution, group norm, SiLU, convolution run has no transpose layer, and
 its only FP32 values of activation size are the casts inside the norm core
 that feed the FP32 statistics. The compile log reports
-`diffusion nchw twins: twins=<n> nhwc_transposes=<k>`. The switch does not
-change `kDiffusionLoweringVersion`.
+`diffusion nchw twins: twins=<n> nhwc_transposes=<k>`. Promoted to default ON
+for subgraphs without frame re-indexing in `kDiffusionLoweringVersion = 14`.
 
 ### Shared FP8 Q/DQ (candidate, default off)
 

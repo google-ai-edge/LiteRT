@@ -4850,6 +4850,176 @@ class WideAndNarrowFp8QdqGraph {
   LiteRtSubgraphT* graph_ = nullptr;
 };
 
+// A 2-conv NHWC graph exercising frames-as-batch re-indexing along axis 0
+// vs channel-axis slicing/concatenation with batch > 1.
+class FramesAsBatchConvGraph {
+ public:
+  enum class Mode {
+    kSliceAndConcatAxis0,
+    kSliceOnlyAxis0,
+    kConcatOnlyAxis0,
+    kChannelSliceAndConcat,
+  };
+
+  FramesAsBatchConvGraph(int32_t batch, int32_t size, int32_t channels,
+                         Mode mode)
+      : filter1_(static_cast<size_t>(channels) * 9 * channels),
+        bias1_(channels),
+        filter2_(static_cast<size_t>(channels) * 9 * channels),
+        bias2_(channels) {
+    for (size_t i = 0; i < filter1_.size(); ++i) {
+      filter1_[i] = 0.01f * static_cast<float>(static_cast<int>(i % 23) - 11);
+      filter2_[i] =
+          0.01f * static_cast<float>(static_cast<int>((i * 5 + 3) % 23) - 11);
+    }
+    graph_ = &model_.EmplaceSubgraph();
+    auto& input = Float({batch, size, size, channels}, "input");
+    graph_->Inputs().push_back(&input);
+
+    auto& h1 = Float({batch, size, size, channels}, "conv1_out");
+    AddConv(input, filter1_, bias1_, channels, h1, "1");
+
+    LiteRtTensorT* mid = nullptr;
+    int32_t out_batch = batch;
+    if (mode == Mode::kSliceAndConcatAxis0) {
+      b0_ = {0, 0, 0, 0};
+      s0_ = {batch - 1, size, size, channels};
+      b1_ = {batch - 1, 0, 0, 0};
+      s1_ = {1, size, size, channels};
+      auto& p0 = Float({batch - 1, size, size, channels}, "slice0");
+      auto& p1 = Float({1, size, size, channels}, "slice1");
+      AddSlice(h1, b0_, s0_, p0, "0");
+      AddSlice(h1, b1_, s1_, p1, "1");
+      auto& merged = Float({batch, size, size, channels}, "concat_axis0");
+      AddConcat({&p1, &p0}, /*axis=*/0, merged);
+      mid = &merged;
+    } else if (mode == Mode::kSliceOnlyAxis0) {
+      b0_ = {0, 0, 0, 0};
+      s0_ = {1, size, size, channels};
+      auto& p0 = Float({1, size, size, channels}, "slice_axis0");
+      AddSlice(h1, b0_, s0_, p0, "0");
+      mid = &p0;
+      out_batch = 1;
+    } else if (mode == Mode::kConcatOnlyAxis0) {
+      auto& merged = Float({batch * 2, size, size, channels}, "concat_axis0");
+      AddConcat({&h1, &h1}, /*axis=*/0, merged);
+      mid = &merged;
+      out_batch = batch * 2;
+    } else {
+      const int32_t half = channels / 2;
+      b0_ = {0, 0, 0, 0};
+      s0_ = {batch, size, size, half};
+      b1_ = {0, 0, 0, half};
+      s1_ = {batch, size, size, half};
+      auto& p0 = Float({batch, size, size, half}, "slice_c0");
+      auto& p1 = Float({batch, size, size, half}, "slice_c1");
+      AddSlice(h1, b0_, s0_, p0, "c0");
+      AddSlice(h1, b1_, s1_, p1, "c1");
+      auto& merged = Float({batch, size, size, channels}, "concat_axis3");
+      AddConcat({&p1, &p0}, /*axis=*/3, merged);
+      mid = &merged;
+    }
+
+    auto& output = Float({out_batch, size, size, channels}, "output");
+    AddConv(*mid, filter2_, bias2_, channels, output, "2");
+    graph_->Outputs().push_back(&output);
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  LiteRtTensorT& Float(const std::vector<int32_t>& dims, const char* name) {
+    auto& t = graph_->EmplaceTensor();
+    t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+    t.SetName(name);
+    return t;
+  }
+
+  void AddConv(LiteRtTensorT& in, const std::vector<float>& f_vals,
+               const std::vector<float>& b_vals, int32_t channels,
+               LiteRtTensorT& out, const std::string& tag) {
+    auto& f = Float({channels, 3, 3, channels}, ("filter_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        f.Weights(), litert::BufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(f_vals.data()),
+                         f_vals.size() * sizeof(float)));
+    auto& b = Float({channels}, ("bias_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        b.Weights(), litert::BufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(b_vals.data()),
+                         b_vals.size() * sizeof(float)));
+    auto& conv = graph_->EmplaceOp();
+    conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+    tflite::Conv2DOptionsT opts;
+    opts.padding = tflite::Padding_SAME;
+    opts.stride_w = 1;
+    opts.stride_h = 1;
+    opts.dilation_w_factor = 1;
+    opts.dilation_h_factor = 1;
+    tflite::BuiltinOptionsUnion u;
+    u.Set(std::move(opts));
+    litert::internal::SetTflOptions(conv, std::move(u));
+    litert::internal::AttachInput(&in, conv);
+    litert::internal::AttachInput(&f, conv);
+    litert::internal::AttachInput(&b, conv);
+    litert::internal::AttachOutput(&out, conv);
+  }
+
+  void AddSlice(LiteRtTensorT& in, const std::vector<int32_t>& begin,
+                const std::vector<int32_t>& size, LiteRtTensorT& out,
+                const std::string& tag) {
+    auto& bt = graph_->EmplaceTensor();
+    bt.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {4}));
+    bt.SetName(("begin_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        bt.Weights(), litert::BufferRef<uint8_t>(
+                          reinterpret_cast<const uint8_t*>(begin.data()),
+                          begin.size() * sizeof(int32_t)));
+    auto& st = graph_->EmplaceTensor();
+    st.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {4}));
+    st.SetName(("size_" + tag).c_str());
+    SetWeightsFromUnownedBuffer(
+        st.Weights(), litert::BufferRef<uint8_t>(
+                          reinterpret_cast<const uint8_t*>(size.data()),
+                          size.size() * sizeof(int32_t)));
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflSlice);
+    litert::internal::AttachInput(&in, op);
+    litert::internal::AttachInput(&bt, op);
+    litert::internal::AttachInput(&st, op);
+    litert::internal::AttachOutput(&out, op);
+  }
+
+  void AddConcat(const std::vector<LiteRtTensorT*>& ins, int32_t axis,
+                 LiteRtTensorT& out) {
+    auto& op = graph_->EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflConcatenation);
+    tflite::ConcatenationOptionsT opts;
+    opts.axis = axis;
+    tflite::BuiltinOptionsUnion u;
+    u.Set(std::move(opts));
+    litert::internal::SetTflOptions(op, std::move(u));
+    for (LiteRtTensorT* in : ins) {
+      litert::internal::AttachInput(in, op);
+    }
+    litert::internal::AttachOutput(&out, op);
+  }
+
+  std::vector<float> filter1_;
+  std::vector<float> bias1_;
+  std::vector<float> filter2_;
+  std::vector<float> bias2_;
+  std::vector<int32_t> b0_;
+  std::vector<int32_t> s0_;
+  std::vector<int32_t> b1_;
+  std::vector<int32_t> s1_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+};
+
 // A fingerprint of a serialized plan (FNV-1a, 64 bits), for the lines by
 // which two builds of one graph are compared across binaries.
 inline uint64_t PlanFingerprint(const std::vector<uint8_t>& plan) {

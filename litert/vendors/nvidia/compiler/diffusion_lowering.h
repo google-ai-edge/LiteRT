@@ -78,7 +78,8 @@ inline bool DiffusionPolicyRequested() {
 //  11: FP16 islands between FP16 convolutions by default (W1a)
 //  12: per-row dynamic FP8 activation quantization (=1) by default (W4-dyn)
 //  13: FP16 runtime-weight FC (W1c) and native 4-D GroupNorm (W1d) by default
-inline constexpr int kDiffusionLoweringVersion = 13;
+//  14: NCHW twins default ON for FP16-conv subgraphs without frame re-indexing
+inline constexpr int kDiffusionLoweringVersion = 14;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -2171,30 +2172,108 @@ AcceptsDiffusionSpatialGroupNorm(const DiffusionSpatialGroupNormFacts& facts) {
   return DiffusionSpatialGroupNormPlan{groups, c_per_g};
 }
 
-// Candidate switch (default OFF; "1" turns it on): NCHW twins. A model for
-// this plugin is NHWC, a TensorRT convolution is NCHW, and an image decoder
-// export writes its group norm in NCHW between a TRANSPOSE to NCHW and one
-// back. Every convolution therefore has a transpose layer on each side, and
+// Optimization switch (default ON in schema v14 for subgraphs with an FP16
+// convolution and no axis-0 rank-4 float SLICE/CONCATENATION with batch > 1;
+// "1" forces on for any subgraph with a CONV_2D, "0" forces off): NCHW twins.
+// A model for this plugin is NHWC, a TensorRT convolution is NCHW, and an image
+// decoder export writes its group norm in NCHW between a TRANSPOSE to NCHW and
+// one back. Every convolution therefore has a transpose layer on each side, and
 // they do not cancel: the SiLU and the residual add lie between the norm's
-// transpose back and the next convolution's transpose in. With the switch, in
-// a graph with a CONV_2D, an NHWC tensor that a convolution or a TRANSPOSE
-// {0, 2, 3, 1} produces is held as its NCHW twin, the same values in NCHW
-// order, and the ops between convolutions that can compute on the twin do so
-// (LOGISTIC, TANH, ADD, SUB, MUL, RESIZE_NEAREST_NEIGHBOR, SLICE,
-// CONCATENATION); a convolution reads the twin as it is, and a TRANSPOSE
-// {0, 3, 1, 2} is the twin itself. Any other op reads the NHWC tensor, which
-// is then transposed once from the twin.
+// transpose back and the next convolution's transpose in. With twins active, an
+// NHWC tensor that a convolution or a TRANSPOSE {0, 2, 3, 1} produces is held
+// as its NCHW twin, the same values in NCHW order, and the ops between
+// convolutions that can compute on the twin do so (LOGISTIC, TANH, ADD, SUB,
+// MUL, RESIZE_NEAREST_NEIGHBOR, SLICE, CONCATENATION); a convolution reads the
+// twin as it is, and a TRANSPOSE {0, 3, 1, 2} is the twin itself. Any other op
+// reads the NHWC tensor, which is then transposed once from the twin.
 inline constexpr char kDiffusionNchwTwinsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS";
 
-// Whether the switch is on: the diffusion policy, FP32 activations, and
-// `env_value` exactly "1".
+enum class DiffusionNchwTwinsSetting {
+  // Unset, empty, or unrecognized: ON when has_fp16_conv2d &&
+  // !has_frame_reindexing.
+  kAuto,
+  // "1": forced ON for any subgraph with a CONV_2D.
+  kOn,
+  // "0": forced OFF.
+  kOff,
+};
+
+struct DiffusionNchwTwinsChoice {
+  DiffusionNchwTwinsSetting setting = DiffusionNchwTwinsSetting::kAuto;
+  // False for a value other than unset, empty, "0", or "1": caller warns and
+  // uses the default (kAuto).
+  bool recognized = true;
+};
+
+inline DiffusionNchwTwinsChoice ParseDiffusionNchwTwins(const char* value) {
+  DiffusionNchwTwinsChoice choice;
+  if (value == nullptr || value[0] == '\0') {
+    return choice;
+  }
+  if (std::strcmp(value, "1") == 0) {
+    choice.setting = DiffusionNchwTwinsSetting::kOn;
+  } else if (std::strcmp(value, "0") == 0) {
+    choice.setting = DiffusionNchwTwinsSetting::kOff;
+  } else {
+    choice.recognized = false;
+  }
+  return choice;
+}
+
+// Whether a SLICE op re-indexes frames along axis 0 of a rank-4 float tensor
+// whose batch dimension (dim 0) on its input or output is above 1.
+inline bool IsFrameReindexingSlice(bool is_float,
+                                   const std::vector<int64_t>& input_dims,
+                                   const std::vector<int64_t>& output_dims,
+                                   int64_t begin_axis0 = 0) {
+  if (!is_float || input_dims.size() != 4 || output_dims.size() != 4) {
+    return false;
+  }
+  if (input_dims[0] <= 1 && output_dims[0] <= 1) {
+    return false;
+  }
+  return output_dims[0] != input_dims[0] || begin_axis0 != 0;
+}
+
+// Whether a CONCATENATION op concatenates along axis 0 of a rank-4 float tensor
+// whose batch dimension (dim 0) on any input or its output is above 1.
+inline bool IsFrameReindexingConcat(bool is_float, int32_t axis,
+                                    const std::vector<int64_t>& output_dims,
+                                    bool any_input_batch_gt_one = false) {
+  if (!is_float || output_dims.size() != 4) {
+    return false;
+  }
+  const int32_t normalized_axis = axis < 0 ? axis + 4 : axis;
+  return normalized_axis == 0 && (output_dims[0] > 1 || any_input_batch_gt_one);
+}
+
+struct DiffusionNchwTwinsFacts {
+  bool has_conv2d = false;
+  bool has_fp16_conv2d = false;
+  bool has_frame_reindexing = false;
+};
+
+// Whether NCHW twins engage for a subgraph: diffusion policy with FP32
+// activations; "1" forces on for any CONV_2D subgraph, "0" forces off, and
+// unset/empty engages when has_fp16_conv2d && !has_frame_reindexing.
 inline bool UseDiffusionNchwTwins(const char* policy,
                                   DiffusionActivations activations,
-                                  const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) &&
-         activations == DiffusionActivations::kFloat32 &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+                                  const char* env_value,
+                                  const DiffusionNchwTwinsFacts& facts) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      activations != DiffusionActivations::kFloat32) {
+    return false;
+  }
+  switch (ParseDiffusionNchwTwins(env_value).setting) {
+    case DiffusionNchwTwinsSetting::kOff:
+      return false;
+    case DiffusionNchwTwinsSetting::kOn:
+      return facts.has_conv2d;
+    case DiffusionNchwTwinsSetting::kAuto:
+      return facts.has_fp16_conv2d && !facts.has_frame_reindexing;
+  }
+  return false;
 }
 
 // What a TRANSPOSE is to the twins of rank-4 tensors.

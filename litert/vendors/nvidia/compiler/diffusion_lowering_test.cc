@@ -1893,8 +1893,8 @@ TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
 // The number diffusion.md and the plugin's version string state: a change of
 // the default plan of a graph under the policy moves all three.
 TEST(DiffusionPolicyTest, LoweringVersionIsTheDocumentedOne) {
-  EXPECT_EQ(kDiffusionLoweringVersion, 13);
-  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=13");
+  EXPECT_EQ(kDiffusionLoweringVersion, 14);
+  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=14");
 }
 
 // An EMBEDDING_LOOKUP of the form PlanDiffusionEmbeddingLookup takes: INT32
@@ -2728,20 +2728,93 @@ TEST(NormCoreTest, DeclinedOutsideTheForm) {
   EXPECT_FALSE(AcceptsDiffusionNormCore(Facts()));
 }
 
-// NCHW twins: on only for "1", under the diffusion policy with FP32
-// activations.
+// NCHW twins: default ON in schema v14 for FP16-CONV_2D subgraphs without
+// axis-0 rank-4 float frame re-indexing; "1" forces on for any CONV_2D
+// subgraph, "0" forces off, unknown warns and uses auto.
 TEST(NchwTwinsTest, OnOnlyForOneUnderDiffusionWithFp32Activations) {
+  using Setting = DiffusionNchwTwinsSetting;
   const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1"));
-  for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2",
-                            "11", "true", " 1", "1 "}) {
-    SCOPED_TRACE(value == nullptr ? "<unset>" : value);
-    EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, value));
+
+  // ParseDiffusionNchwTwins table.
+  for (const char* def : {static_cast<const char*>(nullptr), ""}) {
+    const auto c = ParseDiffusionNchwTwins(def);
+    EXPECT_EQ(c.setting, Setting::kAuto);
+    EXPECT_TRUE(c.recognized);
   }
-  EXPECT_FALSE(
-      UseDiffusionNchwTwins("diffusion", DiffusionActivations::kFp16, "1"));
-  EXPECT_FALSE(
-      UseDiffusionNchwTwins("diffusion", DiffusionActivations::kBf16, "1"));
+  {
+    const auto c = ParseDiffusionNchwTwins("1");
+    EXPECT_EQ(c.setting, Setting::kOn);
+    EXPECT_TRUE(c.recognized);
+  }
+  {
+    const auto c = ParseDiffusionNchwTwins("0");
+    EXPECT_EQ(c.setting, Setting::kOff);
+    EXPECT_TRUE(c.recognized);
+  }
+  for (const char* bad : {"2", "11", "true", " 1", "1 "}) {
+    const auto c = ParseDiffusionNchwTwins(bad);
+    EXPECT_EQ(c.setting, Setting::kAuto) << bad;
+    EXPECT_FALSE(c.recognized) << bad;
+  }
+
+  // Frame-reindexing SLICE and CONCATENATION predicates.
+  EXPECT_TRUE(IsFrameReindexingSlice(true, {5, 32, 32, 16}, {4, 32, 32, 16}));
+  EXPECT_TRUE(
+      IsFrameReindexingSlice(true, {5, 32, 32, 16}, {1, 32, 32, 16}, 4));
+  EXPECT_FALSE(IsFrameReindexingSlice(true, {1, 32, 32, 16}, {1, 32, 32, 8}));
+  EXPECT_FALSE(IsFrameReindexingSlice(true, {4, 32, 32, 16}, {4, 32, 32, 8}));
+  EXPECT_FALSE(IsFrameReindexingSlice(false, {5, 32, 32, 16}, {4, 32, 32, 16}));
+  EXPECT_FALSE(IsFrameReindexingSlice(true, {5, 32, 16}, {4, 32, 16}));
+
+  EXPECT_TRUE(IsFrameReindexingConcat(true, 0, {5, 32, 32, 16}));
+  EXPECT_TRUE(IsFrameReindexingConcat(true, -4, {2, 32, 32, 16}));
+  EXPECT_TRUE(IsFrameReindexingConcat(true, 0, {1, 32, 32, 16}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 0, {1, 32, 32, 16}, false));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 3, {5, 32, 32, 32}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, -1, {5, 32, 32, 32}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 1, {5, 32, 32, 16}, true));
+  EXPECT_FALSE(IsFrameReindexingConcat(false, 0, {5, 32, 32, 16}));
+  EXPECT_FALSE(IsFrameReindexingConcat(true, 0, {5, 32, 16}));
+
+  // UseDiffusionNchwTwins truth table over subgraph facts.
+  const DiffusionNchwTwinsFacts image_dec{/*has_conv2d=*/true,
+                                          /*has_fp16_conv2d=*/true,
+                                          /*has_frame_reindexing=*/false};
+  const DiffusionNchwTwinsFacts video_dec{/*has_conv2d=*/true,
+                                          /*has_fp16_conv2d=*/true,
+                                          /*has_frame_reindexing=*/true};
+  const DiffusionNchwTwinsFacts fp32_conv{/*has_conv2d=*/true,
+                                          /*has_fp16_conv2d=*/false,
+                                          /*has_frame_reindexing=*/false};
+  const DiffusionNchwTwinsFacts no_conv{/*has_conv2d=*/false,
+                                        /*has_fp16_conv2d=*/false,
+                                        /*has_frame_reindexing=*/false};
+
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, image_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "", image_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1", image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "0", image_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "unknown", image_dec));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, video_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "0", video_dec));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1", video_dec));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, fp32_conv));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "0", fp32_conv));
+  EXPECT_TRUE(UseDiffusionNchwTwins("diffusion", fp32, "1", fp32_conv));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, nullptr, no_conv));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", fp32, "1", no_conv));
+
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kFp16,
+                                     nullptr, image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kFp16,
+                                     "1", image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kBf16,
+                                     nullptr, image_dec));
+  EXPECT_FALSE(UseDiffusionNchwTwins("diffusion", DiffusionActivations::kBf16,
+                                     "1", image_dec));
   for (const char* policy :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4",
         "qwen3_5", "compute", "Diffusion", "diffusion "}) {
@@ -2749,7 +2822,9 @@ TEST(NchwTwinsTest, OnOnlyForOneUnderDiffusionWithFp32Activations) {
     for (const DiffusionActivations activations :
          {DiffusionActivations::kFloat32, DiffusionActivations::kFp16,
           DiffusionActivations::kBf16}) {
-      EXPECT_FALSE(UseDiffusionNchwTwins(policy, activations, "1"));
+      EXPECT_FALSE(
+          UseDiffusionNchwTwins(policy, activations, nullptr, image_dec));
+      EXPECT_FALSE(UseDiffusionNchwTwins(policy, activations, "1", image_dec));
     }
   }
 }

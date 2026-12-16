@@ -16619,23 +16619,93 @@ class TensorRtGraphBuilder {
     return FindDiffusionNormCores(subgraph);
   }
 
-  // Engages NCHW twins for the subgraph (nchw_twins_): the switch is on
-  // (UseDiffusionNchwTwins) and the subgraph has a CONV_2D. A subgraph
-  // without one is built by the calls it is built by without the switch.
+  // Engages NCHW twins for the subgraph (nchw_twins_): under diffusion + FP32
+  // activations, default (unset) engages for subgraphs with an FP16 CONV_2D
+  // and no axis-0 rank-4 float SLICE/CONCATENATION with batch > 1; "1" forces
+  // on for any CONV_2D subgraph, and "0" forces off.
   void FindDiffusionNchwTwins(const Subgraph& subgraph) {
-    if (!UseDiffusionNchwTwins(std::getenv(kPartitionPolicyEnv),
-                               CurrentDiffusionActivations(),
-                               std::getenv(kDiffusionNchwTwinsEnv))) {
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const DiffusionActivations activations = CurrentDiffusionActivations();
+    if (!IsDiffusionPartitionPolicy(policy) ||
+        activations != DiffusionActivations::kFloat32) {
       return;
     }
+    const char* env_value = std::getenv(kDiffusionNchwTwinsEnv);
+    const DiffusionNchwTwinsChoice choice = ParseDiffusionNchwTwins(env_value);
+    if (!choice.recognized) {
+      LITERT_LOG(LITERT_WARNING,
+                 "Ignoring %s=%s: expected 0 or 1; using the default",
+                 kDiffusionNchwTwinsEnv, env_value);
+    }
+    if (choice.setting == DiffusionNchwTwinsSetting::kOff) {
+      return;
+    }
+    const bool fp16_conv_enabled = UseDiffusionFp16Conv(
+        policy, activations, std::getenv(kDiffusionFp16ConvEnv));
+    DiffusionNchwTwinsFacts facts;
     for (const auto& op : subgraph.Ops()) {
-      if (op.Code() == kLiteRtOpCodeTflConv2d &&
-          op_order_.count(op.Get()) != 0 &&
-          unlowered_ops_.count(op.Get()) == 0) {
-        nchw_twins_ = true;
-        return;
+      if (op_order_.count(op.Get()) == 0 ||
+          unlowered_ops_.count(op.Get()) != 0) {
+        continue;
+      }
+      if (op.Code() == kLiteRtOpCodeTflConv2d) {
+        facts.has_conv2d = true;
+        if (fp16_conv_enabled && Conv2dGivesAnIslandValue(op)) {
+          facts.has_fp16_conv2d = true;
+        }
+      } else if (op.Code() == kLiteRtOpCodeTflSlice &&
+                 op.Inputs().size() == 3 && op.Outputs().size() == 1) {
+        const Tensor in = op.Inputs()[0];
+        const Tensor out = op.Outputs()[0];
+        auto in_type = in.RankedTensorType();
+        auto out_type = out.RankedTensorType();
+        if (in_type && out_type) {
+          const auto in_dims_span = in_type->Layout().Dimensions();
+          const auto out_dims_span = out_type->Layout().Dimensions();
+          std::vector<int64_t> in_dims(in_dims_span.begin(),
+                                       in_dims_span.end());
+          std::vector<int64_t> out_dims(out_dims_span.begin(),
+                                        out_dims_span.end());
+          int64_t begin_axis0 = 0;
+          if (auto begin = ReadInt32Constant(op.Inputs()[1]);
+              begin && !begin->empty()) {
+            begin_axis0 = (*begin)[0];
+          }
+          if (IsFrameReindexingSlice(IsFloatLike(in.ElementType()) &&
+                                         IsFloatLike(out.ElementType()),
+                                     in_dims, out_dims, begin_axis0)) {
+            facts.has_frame_reindexing = true;
+          }
+        }
+      } else if (op.Code() == kLiteRtOpCodeTflConcatenation &&
+                 !op.Inputs().empty() && op.Outputs().size() == 1) {
+        int32_t axis = 0;
+        if (op.ctx()->get_concatenation_axis_option(op.Get(), &axis) ==
+            kLiteRtStatusOk) {
+          const Tensor out = op.Outputs()[0];
+          auto out_type = out.RankedTensorType();
+          if (out_type) {
+            const auto out_dims_span = out_type->Layout().Dimensions();
+            std::vector<int64_t> out_dims(out_dims_span.begin(),
+                                          out_dims_span.end());
+            bool any_input_batch_gt_one = false;
+            for (const auto& in : op.Inputs()) {
+              if (auto in_type = in.RankedTensorType(); in_type) {
+                const auto in_dims = in_type->Layout().Dimensions();
+                if (in_dims.size() == 4 && in_dims[0] > 1) {
+                  any_input_batch_gt_one = true;
+                }
+              }
+            }
+            if (IsFrameReindexingConcat(IsFloatLike(out.ElementType()), axis,
+                                        out_dims, any_input_batch_gt_one)) {
+              facts.has_frame_reindexing = true;
+            }
+          }
+        }
       }
     }
+    nchw_twins_ = UseDiffusionNchwTwins(policy, activations, env_value, facts);
   }
 
   // The summary of NCHW twins for the subgraph: the tensors held as twins,

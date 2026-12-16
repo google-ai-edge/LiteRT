@@ -868,9 +868,9 @@ std::string BuildCompilerSdkVersion() {
       // =0 (default on): disable FP16 islands between FP16 convolutions under
       // diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS",
-      // =1: NCHW twins, the NHWC tensors between the convolutions of a graph
-      // held in NCHW so that no transpose surrounds a convolution
-      // (diffusion_lowering.h).
+      // Default on (schema v14) for FP16-CONV_2D subgraphs with no axis-0
+      // rank-4 float SLICE/CONCATENATION of batch > 1; =1 forces on for any
+      // CONV_2D subgraph, =0 forces off (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS",
       // =1 or =2: static FP8 activation QUANTIZE -> DEQUANTIZE chains that
       // feed several direct FP8 products are fused into each of them, with

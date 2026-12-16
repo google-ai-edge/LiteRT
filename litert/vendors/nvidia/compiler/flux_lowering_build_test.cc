@@ -2386,12 +2386,14 @@ TEST(FluxLoweringBuildTest, NchwTwinsResnetBlockBuilds) {
       }
       SCOPED_TRACE(std::string(c.name) + " act=" + Printable(activations));
       ASSERT_EQ(plans.size(), 6u);
-      EXPECT_EQ(plans[0], plans[1]);
-      EXPECT_EQ(plans[3], plans[4]);
+      // kIslandsValues = {nullptr, "0", "1"}: on a batch-1 FP16-conv graph,
+      // unset defaults to ON (= "1") while "0" forces OFF.
+      EXPECT_EQ(plans[0], plans[2]);
+      EXPECT_EQ(plans[3], plans[5]);
       if (fp32_activations) {
-        EXPECT_NE(plans[2], plans[0]);
-        EXPECT_NE(plans[5], plans[3]);
-        EXPECT_NE(plans[5], plans[2]);
+        EXPECT_NE(plans[1], plans[0]);
+        EXPECT_NE(plans[4], plans[3]);
+        EXPECT_NE(plans[3], plans[0]);
       } else {
         for (size_t i = 1; i < plans.size(); ++i) {
           EXPECT_EQ(plans[i], plans[0]) << i;
@@ -2435,10 +2437,12 @@ TEST(FluxLoweringBuildTest, NchwTwinsGiveEachOutputItsOwnTensor) {
         EXPECT_TRUE(in_plan(name)) << name;
       }
       if (islands != nullptr && std::string(islands) == "0" &&
-          twins == nullptr) {
+          twins != nullptr && std::string(twins) == "0") {
         off = built->engine;
-      } else if (twins != nullptr && std::string(twins) == "1") {
-        EXPECT_NE(built->engine, off);
+      } else if (twins == nullptr || std::string(twins) == "1") {
+        if (!off.empty()) {
+          EXPECT_NE(built->engine, off);
+        }
       }
     }
   }
@@ -2469,7 +2473,7 @@ TEST(FluxLoweringBuildTest, NchwTwinsLeaveHigherRankBroadcastInNhwc) {
         EXPECT_EQ(built->output_names.size(), 1u);
         if (twins == nullptr) {
           unset = std::move(built->engine);
-        } else if (std::string(twins) == "0") {
+        } else if (std::string(twins) == "1") {
           EXPECT_EQ(built->engine, unset);
         }
       }
@@ -2503,12 +2507,13 @@ TEST(FluxLoweringBuildTest, NchwTwinsNeedAConvolutionAndTheDiffusionPolicy) {
       EXPECT_EQ(build(squared_difference, "1"),
                 build(squared_difference, nullptr));
     }
-    // FP32 convolutions have twins too: the variable does not need FP16
-    // ones.
+    // FP32 convolutions (FP16_CONV=0) keep twins off by default (unset == "0")
+    // while "=1" still forces twins on.
     ScopedTestEnv activation_mode(kActivations, nullptr);
     ScopedTestEnv conv_env(kFp16Conv, "0");
     const std::vector<uint8_t> unset = build(block, nullptr);
     ASSERT_FALSE(unset.empty());
+    EXPECT_EQ(build(block, "0"), unset);
     EXPECT_NE(build(block, "1"), unset);
   }
   for (const char* policy : {static_cast<const char*>(nullptr), "all"}) {
@@ -2519,8 +2524,71 @@ TEST(FluxLoweringBuildTest, NchwTwinsNeedAConvolutionAndTheDiffusionPolicy) {
       ScopedTestEnv activation_mode(kActivations, activations);
       const std::vector<uint8_t> unset = build(block, nullptr);
       ASSERT_FALSE(unset.empty());
+      EXPECT_EQ(build(block, "0"), unset);
       EXPECT_EQ(build(block, "1"), unset);
     }
+  }
+}
+
+// V2: unset NCHW_TWINS engages on FP16-conv subgraphs without frame
+// re-indexing (including batch > 1 with channel-only slice/concat), and stays
+// off by default on subgraphs with axis-0 rank-4 float SLICE or CONCATENATION
+// whose input or output batch > 1 (where "=1" still forces twins on).
+TEST(FluxLoweringBuildTest, NchwTwinsDefaultSkipsFrameReindexing) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  using Mode = litert::nvidia::flux_test::FramesAsBatchConvGraph::Mode;
+  struct Case {
+    const char* name;
+    int32_t batch;
+    Mode mode;
+    bool expect_auto_on;
+  };
+  const Case cases[] = {
+      {"axis0_slice_concat_b2", 2, Mode::kSliceAndConcatAxis0, false},
+      {"axis0_slice_only_b2", 2, Mode::kSliceOnlyAxis0, false},
+      {"axis0_concat_only_b1_to_b2", 1, Mode::kConcatOnlyAxis0, false},
+      {"channel_slice_concat_b2", 2, Mode::kChannelSliceAndConcat, true},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    litert::nvidia::flux_test::FramesAsBatchConvGraph graph(
+        c.batch, /*size=*/8, /*channels=*/16, c.mode);
+    std::vector<uint8_t> plan_unset;
+    std::vector<uint8_t> plan_off;
+    std::vector<uint8_t> plan_on;
+    {
+      ScopedTestEnv twins(kNchwTwins, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_unset = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv twins(kNchwTwins, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_off = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv twins(kNchwTwins, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_on = std::move(built->engine);
+    }
+    EXPECT_NE(plan_on, plan_off) << c.name;
+    if (c.expect_auto_on) {
+      EXPECT_EQ(plan_unset, plan_on) << c.name;
+      EXPECT_NE(plan_unset, plan_off) << c.name;
+    } else {
+      EXPECT_EQ(plan_unset, plan_off) << c.name;
+      EXPECT_NE(plan_unset, plan_on) << c.name;
+    }
+    std::printf(
+        "FLUX_BUILD_CHECK case=\"frame_reidx %s twins=<unset>\" "
+        "plan_bytes=%zu fingerprint=%016llx\n",
+        c.name, plan_unset.size(),
+        static_cast<unsigned long long>(PlanFingerprint(plan_unset)));
+    std::fflush(stdout);
   }
 }
 
@@ -2851,7 +2919,7 @@ TEST(FluxLoweringBuildTest, GroupNormResnetBlockBuilds) {
     ResnetBlockGraph graph(/*size=*/32, c.in_channels, c.channels, c.groups,
                            c.options);
     ASSERT_TRUE(graph.AllOpsSupported()) << c.name;
-    for (const char* twins : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* twins : {"0", static_cast<const char*>(nullptr)}) {
       ScopedTestEnv twins_env(kNchwTwins, twins);
       std::vector<uint8_t> unset_plan;
       {

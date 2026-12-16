@@ -2162,10 +2162,10 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       const char* islands;
       const char* twins;
     };
-    // Neither enabled first (islands=0 rollback, twins unset): the result
-    // twins alone are compared with. Unset islands is default ON.
+    // Neither enabled first (islands=0 rollback, twins=0 rollback): the result
+    // twins alone are compared with. Unset islands and twins are default ON.
     const Switches switches[] = {
-        {"0", nullptr}, {nullptr, nullptr}, {"0", "1"}, {nullptr, "1"}};
+        {"0", "0"}, {nullptr, "0"}, {"0", nullptr}, {nullptr, nullptr}};
     std::vector<float> neither;
     for (const Switches& sw : switches) {
       std::string label = std::string("fp16_islands ") + c.name +
@@ -2185,7 +2185,9 @@ TEST(FluxLoweringGpuTest, Fp16IslandsResnetBlockMatchesReference) {
       CheckAgainstReference(label, actual, reference, kFp16RelTol);
       const bool islands_off =
           sw.islands != nullptr && std::string(sw.islands) == "0";
-      if (islands_off && sw.twins == nullptr) {
+      const bool twins_off =
+          sw.twins != nullptr && std::string(sw.twins) == "0";
+      if (islands_off && twins_off) {
         neither = actual;
       } else if (islands_off) {
         // Twins alone: the arithmetic of the engine built with neither.
@@ -2237,8 +2239,8 @@ TEST(FluxLoweringGpuTest, GroupNormResnetBlockMatchesReference) {
     const char* twins;
   };
   const Case cases[] = {
-      {"block", 32, kGroups, {}, 0.0f, 1.0f, false, nullptr},
-      {"block twins", 32, kGroups, {}, 0.0f, 1.0f, false, "1"},
+      {"block twins0", 32, kGroups, {}, 0.0f, 1.0f, false, "0"},
+      {"block twins", 32, kGroups, {}, 0.0f, 1.0f, false, nullptr},
       {"block single group", 32, 1, {}, 0.0f, 1.0f, false, nullptr},
       {"norm first", kChannels, kGroups, norm_first, 0.0f, 1.0f, false,
        nullptr},
@@ -2269,11 +2271,11 @@ TEST(FluxLoweringGpuTest, GroupNormResnetBlockMatchesReference) {
         }
       }
     }
-    // Baseline: the FP32 lowering (FP16_ISLANDS=0).
+    // Baseline: the FP32 lowering (FP16_ISLANDS=0, NCHW_TWINS=0).
     std::vector<float> fp32_baseline;
     {
       ScopedTestEnv islands_off(kFp16Islands, "0");
-      ScopedTestEnv twins_off(kNchwTwins, nullptr);
+      ScopedTestEnv twins_off(kNchwTwins, "0");
       ScopedTestEnv gn_off(kGroupNorm, nullptr);
       ASSERT_TRUE(graph.AllOpsSupported());
       auto built = graph.Build();
@@ -2503,7 +2505,7 @@ TEST(FluxLoweringGpuTest, ClampedLogMatchesReference) {
         wave1_on ? "clamped_log wave1=on" : "clamped_log wave1=off";
     SCOPED_TRACE(label);
     ScopedTestEnv islands_env(kFp16Islands, wave1_on ? nullptr : "0");
-    ScopedTestEnv twins_env(kNchwTwins, wave1_on ? "1" : nullptr);
+    ScopedTestEnv twins_env(kNchwTwins, wave1_on ? nullptr : "0");
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     std::vector<float> actual;
