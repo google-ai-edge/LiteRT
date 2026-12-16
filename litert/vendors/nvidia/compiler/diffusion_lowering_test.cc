@@ -1329,5 +1329,347 @@ TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
   }
 }
 
+// The number diffusion.md and the plugin's version string state: a change of
+// the default plan of a graph under the policy moves all three.
+TEST(DiffusionPolicyTest, LoweringVersionIsTheDocumentedOne) {
+  EXPECT_EQ(kDiffusionLoweringVersion, 10);
+  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=10");
+}
+
+// An EMBEDDING_LOOKUP of the form PlanDiffusionEmbeddingLookup takes: INT32
+// ids [ids] computed at run time, a constant table [rows, columns] of `kind`,
+// a FLOAT32 result [ids, columns].
+DiffusionEmbeddingLookupFacts EmbeddingFacts(EmbeddingTableKind kind,
+                                             int64_t rows = 4096,
+                                             int64_t columns = 2560,
+                                             int64_t ids = 256) {
+  DiffusionEmbeddingLookupFacts facts;
+  facts.ids_int32 = true;
+  facts.ids_static = true;
+  facts.ids_dims = {ids};
+  facts.table_constant = true;
+  facts.table_static = true;
+  facts.table_dims = {rows, columns};
+  facts.output_float32 = true;
+  facts.output_unquantized = true;
+  facts.output_static = true;
+  facts.output_dims = {ids, columns};
+  switch (kind) {
+    case EmbeddingTableKind::kFloat32:
+      facts.table_element = EmbeddingTableElement::kFloat32;
+      facts.table_bytes = rows * columns * 4;
+      break;
+    case EmbeddingTableKind::kInt8PerTensor:
+      facts.table_element = EmbeddingTableElement::kInt8;
+      facts.table_bytes = rows * columns;
+      facts.quantization = EmbeddingTableQuantization::kPerTensor;
+      facts.scales = {0.01f};
+      facts.zero_points = {0};
+      break;
+    case EmbeddingTableKind::kInt8PerRow:
+      facts.table_element = EmbeddingTableElement::kInt8;
+      facts.table_bytes = rows * columns;
+      facts.quantization = EmbeddingTableQuantization::kPerChannel;
+      facts.quantized_dimension = 0;
+      facts.scales.assign(static_cast<size_t>(rows), 0.01f);
+      facts.zero_points.assign(static_cast<size_t>(rows), 0);
+      break;
+  }
+  return facts;
+}
+
+constexpr EmbeddingTableKind kEmbeddingTableKinds[] = {
+    EmbeddingTableKind::kFloat32, EmbeddingTableKind::kInt8PerTensor,
+    EmbeddingTableKind::kInt8PerRow};
+
+TEST(EmbeddingLookupTest, TakesTheThreeFormsOfTableUnderDiffusion) {
+  for (const EmbeddingTableKind kind : kEmbeddingTableKinds) {
+    SCOPED_TRACE(EmbeddingTableKindName(kind));
+    EXPECT_THAT(PlanDiffusionEmbeddingLookup(true, EmbeddingFacts(kind)),
+                Optional(kind));
+    // One id, one row, one column.
+    EXPECT_THAT(
+        PlanDiffusionEmbeddingLookup(true, EmbeddingFacts(kind, 1, 1, 1)),
+        Optional(kind));
+    // More ids than rows: ids repeat.
+    EXPECT_THAT(
+        PlanDiffusionEmbeddingLookup(true, EmbeddingFacts(kind, 8, 16, 64)),
+        Optional(kind));
+  }
+  EXPECT_STREQ(EmbeddingTableKindName(EmbeddingTableKind::kFloat32), "float32");
+  EXPECT_STREQ(EmbeddingTableKindName(EmbeddingTableKind::kInt8PerTensor),
+               "int8_per_tensor");
+  EXPECT_STREQ(EmbeddingTableKindName(EmbeddingTableKind::kInt8PerRow),
+               "int8_per_row");
+}
+
+// A scale is multiplied by, not dequantized with: zero (a row of zeros) and a
+// negative one are taken.
+TEST(EmbeddingLookupTest, TakesZeroAndNegativeScales) {
+  for (const float scale : {0.0f, -0.0f, -0.01f, 1e-30f, 1e30f}) {
+    SCOPED_TRACE(scale);
+    auto per_tensor = EmbeddingFacts(EmbeddingTableKind::kInt8PerTensor);
+    per_tensor.scales = {scale};
+    EXPECT_THAT(PlanDiffusionEmbeddingLookup(true, per_tensor),
+                Optional(EmbeddingTableKind::kInt8PerTensor));
+    auto per_row = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+    per_row.scales.front() = scale;
+    per_row.scales.back() = scale;
+    EXPECT_THAT(PlanDiffusionEmbeddingLookup(true, per_row),
+                Optional(EmbeddingTableKind::kInt8PerRow));
+  }
+}
+
+// The largest table is 2^30 elements, whatever its shape.
+TEST(EmbeddingLookupTest, TableSizeLimit) {
+  const int64_t limit = kMaxDiffusionEmbeddingTableElements;
+  EXPECT_EQ(limit, int64_t{1} << 30);
+  for (const EmbeddingTableKind kind :
+       {EmbeddingTableKind::kFloat32, EmbeddingTableKind::kInt8PerTensor}) {
+    SCOPED_TRACE(EmbeddingTableKindName(kind));
+    EXPECT_THAT(PlanDiffusionEmbeddingLookup(
+                    true, EmbeddingFacts(kind, int64_t{1} << 20, 1024)),
+                Optional(kind));
+    EXPECT_THAT(
+        PlanDiffusionEmbeddingLookup(true, EmbeddingFacts(kind, limit, 1)),
+        Optional(kind));
+    EXPECT_THAT(
+        PlanDiffusionEmbeddingLookup(true, EmbeddingFacts(kind, 1, limit)),
+        Optional(kind));
+    EXPECT_EQ(
+        PlanDiffusionEmbeddingLookup(true, EmbeddingFacts(kind, limit + 1, 1)),
+        std::nullopt);
+    EXPECT_EQ(
+        PlanDiffusionEmbeddingLookup(true, EmbeddingFacts(kind, 1, limit + 1)),
+        std::nullopt);
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(
+                  true, EmbeddingFacts(kind, (int64_t{1} << 20) + 1, 1024)),
+              std::nullopt);
+    // A product that overflows 64 bits is not below the limit.
+    auto huge = EmbeddingFacts(kind);
+    huge.table_dims = {int64_t{1} << 40, int64_t{1} << 40};
+    huge.output_dims[1] = int64_t{1} << 40;
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, huge), std::nullopt);
+  }
+}
+
+TEST(EmbeddingLookupTest, DeclinedWithoutTheDiffusionPolicy) {
+  for (const EmbeddingTableKind kind : kEmbeddingTableKinds) {
+    SCOPED_TRACE(EmbeddingTableKindName(kind));
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(false, EmbeddingFacts(kind)),
+              std::nullopt);
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4",
+          "qwen3_5", "compute", "Diffusion", "diffusion ", "diffusio"}) {
+      SCOPED_TRACE(policy == nullptr ? "<unset>" : policy);
+      EXPECT_EQ(PlanDiffusionEmbeddingLookup(IsDiffusionPartitionPolicy(policy),
+                                             EmbeddingFacts(kind)),
+                std::nullopt);
+    }
+    EXPECT_THAT(
+        PlanDiffusionEmbeddingLookup(IsDiffusionPartitionPolicy("diffusion"),
+                                     EmbeddingFacts(kind)),
+        Optional(kind));
+  }
+}
+
+// One fact changed at a time, for each form of table.
+TEST(EmbeddingLookupTest, DeclinedOutsideTheForm) {
+  using Facts = DiffusionEmbeddingLookupFacts;
+  using Change = void (*)(Facts&);
+  struct Case {
+    const char* name;
+    Change change;
+  };
+  const Case cases[] = {
+      {"constant ids", [](Facts& f) { f.ids_constant = true; }},
+      {"ids not INT32", [](Facts& f) { f.ids_int32 = false; }},
+      {"ids of dynamic shape", [](Facts& f) { f.ids_static = false; }},
+      {"ids of rank 0", [](Facts& f) { f.ids_dims = {}; }},
+      {"ids of rank 2", [](Facts& f) { f.ids_dims = {1, f.ids_dims[0]}; }},
+      {"no ids",
+       [](Facts& f) {
+         f.ids_dims = {0};
+         f.output_dims[0] = 0;
+       }},
+      {"table not constant", [](Facts& f) { f.table_constant = false; }},
+      {"table of dynamic shape", [](Facts& f) { f.table_static = false; }},
+      {"table of rank 1",
+       [](Facts& f) { f.table_dims = {f.table_dims[0] * f.table_dims[1]}; }},
+      {"table of rank 3",
+       [](Facts& f) { f.table_dims = {1, f.table_dims[0], f.table_dims[1]}; }},
+      {"table without rows",
+       [](Facts& f) {
+         f.table_dims[0] = 0;
+         f.table_bytes = 0;
+         if (f.quantization == EmbeddingTableQuantization::kPerChannel) {
+           f.scales.clear();
+           f.zero_points.clear();
+         }
+       }},
+      {"table without columns",
+       [](Facts& f) {
+         f.table_dims[1] = 0;
+         f.output_dims[1] = 0;
+         f.table_bytes = 0;
+       }},
+      {"table of another element type (INT4, UINT8, FLOAT16)",
+       [](Facts& f) { f.table_element = EmbeddingTableElement::kOther; }},
+      {"table bytes short of its elements", [](Facts& f) { --f.table_bytes; }},
+      {"table bytes beyond its elements", [](Facts& f) { ++f.table_bytes; }},
+      {"blockwise quantization",
+       [](Facts& f) { f.quantization = EmbeddingTableQuantization::kOther; }},
+      {"result not FLOAT32", [](Facts& f) { f.output_float32 = false; }},
+      {"quantized result", [](Facts& f) { f.output_unquantized = false; }},
+      {"result of dynamic shape", [](Facts& f) { f.output_static = false; }},
+      {"result with another column count",
+       [](Facts& f) { ++f.output_dims[1]; }},
+      {"result with another row count", [](Facts& f) { ++f.output_dims[0]; }},
+      {"result of rank 1",
+       [](Facts& f) { f.output_dims = {f.output_dims[0] * f.output_dims[1]}; }},
+      {"result of rank 3",
+       [](Facts& f) {
+         f.output_dims = {1, f.output_dims[0], f.output_dims[1]};
+       }},
+  };
+  for (const EmbeddingTableKind kind : kEmbeddingTableKinds) {
+    for (const Case& c : cases) {
+      SCOPED_TRACE(std::string(EmbeddingTableKindName(kind)) + ": " + c.name);
+      Facts facts = EmbeddingFacts(kind);
+      ASSERT_THAT(PlanDiffusionEmbeddingLookup(true, facts), Optional(kind));
+      c.change(facts);
+      EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, facts), std::nullopt);
+    }
+  }
+}
+
+// What is particular to one form of table.
+TEST(EmbeddingLookupTest, DeclinedQuantizationForms) {
+  // A FLOAT32 table with quantization parameters, of either sort.
+  {
+    auto f = EmbeddingFacts(EmbeddingTableKind::kFloat32);
+    f.quantization = EmbeddingTableQuantization::kPerTensor;
+    f.scales = {0.01f};
+    f.zero_points = {0};
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+    f.quantization = EmbeddingTableQuantization::kPerChannel;
+    f.scales.assign(4096, 0.01f);
+    f.zero_points.assign(4096, 0);
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+  }
+  // An INT8 table without quantization parameters.
+  {
+    auto f = EmbeddingFacts(EmbeddingTableKind::kInt8PerTensor);
+    f.quantization = EmbeddingTableQuantization::kNone;
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+    f.scales.clear();
+    f.zero_points.clear();
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+  }
+  // An INT8 table of the bytes of a FLOAT32 one, and the reverse.
+  {
+    auto f = EmbeddingFacts(EmbeddingTableKind::kInt8PerTensor);
+    f.table_bytes *= 4;
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+    auto g = EmbeddingFacts(EmbeddingTableKind::kFloat32);
+    g.table_bytes /= 4;
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, g), std::nullopt);
+  }
+  // Scales along the columns (quantized dimension 1), with a scale per
+  // column or per row.
+  {
+    auto f = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+    f.quantized_dimension = 1;
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+    f.scales.assign(2560, 0.01f);
+    f.zero_points.assign(2560, 0);
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+    auto square = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow, 64, 64);
+    square.quantized_dimension = 1;
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, square), std::nullopt);
+    square.quantized_dimension = -1;
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, square), std::nullopt);
+  }
+  // Not one scale and one zero point per row.
+  {
+    auto f = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+    f.scales.pop_back();
+    f.zero_points.pop_back();
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, f), std::nullopt);
+    auto more = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+    more.scales.push_back(0.01f);
+    more.zero_points.push_back(0);
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, more), std::nullopt);
+    auto one = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+    one.scales = {0.01f};
+    one.zero_points = {0};
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, one), std::nullopt);
+    auto fewer_zero_points = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+    fewer_zero_points.zero_points = {0};
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, fewer_zero_points),
+              std::nullopt);
+    auto two = EmbeddingFacts(EmbeddingTableKind::kInt8PerTensor);
+    two.scales = {0.01f, 0.01f};
+    two.zero_points = {0, 0};
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, two), std::nullopt);
+    auto none = EmbeddingFacts(EmbeddingTableKind::kInt8PerTensor);
+    none.scales.clear();
+    none.zero_points.clear();
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, none), std::nullopt);
+  }
+  // A scale that is not finite, anywhere.
+  for (const float bad_scale : {std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity(),
+                                std::numeric_limits<float>::quiet_NaN()}) {
+    SCOPED_TRACE(bad_scale);
+    auto per_tensor = EmbeddingFacts(EmbeddingTableKind::kInt8PerTensor);
+    per_tensor.scales = {bad_scale};
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, per_tensor), std::nullopt);
+    for (const size_t index : {size_t{0}, size_t{1777}, size_t{4095}}) {
+      auto per_row = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+      per_row.scales[index] = bad_scale;
+      EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, per_row), std::nullopt)
+          << index;
+    }
+  }
+  // A zero point that is not 0, anywhere.
+  for (const int64_t zero_point : {int64_t{1}, int64_t{-1}, int64_t{-128}}) {
+    SCOPED_TRACE(zero_point);
+    auto per_tensor = EmbeddingFacts(EmbeddingTableKind::kInt8PerTensor);
+    per_tensor.zero_points = {zero_point};
+    EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, per_tensor), std::nullopt);
+    for (const size_t index : {size_t{0}, size_t{1777}, size_t{4095}}) {
+      auto per_row = EmbeddingFacts(EmbeddingTableKind::kInt8PerRow);
+      per_row.zero_points[index] = zero_point;
+      EXPECT_EQ(PlanDiffusionEmbeddingLookup(true, per_row), std::nullopt)
+          << index;
+    }
+  }
+}
+
+// Every INT8 value becomes the FLOAT16 of that integer, exactly.
+TEST(EmbeddingLookupTest, ConvertInt8ToFp16IntegerBitsIsExact) {
+  std::vector<int8_t> src;
+  for (int q = -128; q <= 127; ++q) {
+    src.push_back(static_cast<int8_t>(q));
+  }
+  // Twice over, the second time in reverse: the result depends on the value
+  // alone.
+  for (int q = 127; q >= -128; --q) {
+    src.push_back(static_cast<int8_t>(q));
+  }
+  std::vector<uint16_t> dst(src.size() + 1, 0xBEEF);
+  ConvertInt8ToFp16IntegerBits(src.data(), src.size(), dst.data());
+  for (size_t i = 0; i < src.size(); ++i) {
+    EXPECT_EQ(HalfBitsToFloat(dst[i]), static_cast<float>(src[i])) << i;
+    EXPECT_EQ(dst[i], FloatToHalfBits(static_cast<float>(src[i]))) << i;
+  }
+  // Zero is the positive one, and nothing is written past `count`.
+  EXPECT_EQ(dst[128], 0u);
+  EXPECT_EQ(dst[src.size()], 0xBEEF);
+  ConvertInt8ToFp16IntegerBits(src.data(), 0, dst.data() + src.size());
+  EXPECT_EQ(dst[src.size()], 0xBEEF);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

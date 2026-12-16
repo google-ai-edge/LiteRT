@@ -4442,11 +4442,98 @@ Expected<bool> IsDepthwiseConv2dSupported(const Op& op) {
   return true;
 }
 
-// EMBEDDING_LOOKUP of INT32 ids in a constant FP32 table [rows, columns]
-// EMBEDDING_LOOKUP of an unquantized FP32 table or a symmetric per-row INT8
-// table [rows, columns]: the row gather plugin, with the table read from the
-// weight store when there is one (LowerEmbeddingLookup).
+// The shape of `tensor` when it is ranked and static: `is_static`, and the
+// dimensions in `dims`.
+void DescribeStaticShape(const Tensor& tensor, bool* is_static,
+                         std::vector<int64_t>* dims) {
+  *is_static = false;
+  dims->clear();
+  const auto type = tensor.RankedTensorType();
+  if (!type || type->Layout().HasStrides()) {
+    return;
+  }
+  for (auto dim : type->Layout().Dimensions()) {
+    if (dim < 0) {
+      dims->clear();
+      return;
+    }
+    dims->push_back(dim);
+  }
+  *is_static = true;
+}
+
+// The form of the table of an EMBEDDING_LOOKUP that lowers to TensorRT layers
+// (LowerDiffusionEmbeddingLookup), or nullopt when the op is not taken that
+// way: under the diffusion partition policy only
+// (PlanDiffusionEmbeddingLookup), the token embedding of a text encoder.
+std::optional<EmbeddingTableKind> DiffusionEmbeddingLookupKindOf(const Op& op) {
+  if (!DiffusionPolicyRequested() || op.Inputs().size() != 2 ||
+      op.Outputs().size() != 1) {
+    return std::nullopt;
+  }
+  const Tensor ids = op.Inputs()[0];
+  const Tensor table = op.Inputs()[1];
+  const Tensor output = op.Outputs()[0];
+  DiffusionEmbeddingLookupFacts facts;
+  facts.ids_constant = ids.HasWeights();
+  facts.ids_int32 = ids.ElementType() == litert::ElementType::Int32;
+  DescribeStaticShape(ids, &facts.ids_static, &facts.ids_dims);
+  facts.table_constant = table.HasWeights();
+  if (table.ElementType() == litert::ElementType::Float32) {
+    facts.table_element = EmbeddingTableElement::kFloat32;
+  } else if (table.ElementType() == litert::ElementType::Int8) {
+    facts.table_element = EmbeddingTableElement::kInt8;
+  }
+  DescribeStaticShape(table, &facts.table_static, &facts.table_dims);
+  if (facts.table_constant) {
+    facts.table_bytes = static_cast<int64_t>(table.Weights().Bytes().size());
+  }
+  switch (table.QTypeId()) {
+    case kLiteRtQuantizationNone:
+      break;
+    case kLiteRtQuantizationPerTensor: {
+      const auto q = table.PerTensorQuantization();
+      facts.quantization = EmbeddingTableQuantization::kPerTensor;
+      facts.scales.push_back(q.scale);
+      facts.zero_points.push_back(q.zero_point);
+      break;
+    }
+    case kLiteRtQuantizationPerChannel: {
+      const auto q = table.PerChannelQuantization();
+      // Only a table with a scale per row has its scales read: the others
+      // are declined whatever theirs are.
+      if (q.scales == nullptr || q.zero_points == nullptr ||
+          facts.table_dims.size() != 2 ||
+          q.num_channels != static_cast<uint64_t>(facts.table_dims[0])) {
+        facts.quantization = EmbeddingTableQuantization::kOther;
+        break;
+      }
+      facts.quantization = EmbeddingTableQuantization::kPerChannel;
+      facts.quantized_dimension = q.quantized_dimension;
+      facts.scales.assign(q.scales, q.scales + q.num_channels);
+      facts.zero_points.assign(q.zero_points, q.zero_points + q.num_channels);
+      break;
+    }
+    default:
+      facts.quantization = EmbeddingTableQuantization::kOther;
+      break;
+  }
+  facts.output_float32 = output.ElementType() == litert::ElementType::Float32;
+  facts.output_unquantized = output.QTypeId() == kLiteRtQuantizationNone;
+  DescribeStaticShape(output, &facts.output_static, &facts.output_dims);
+  return PlanDiffusionEmbeddingLookup(/*diffusion_policy=*/true, facts);
+}
+
+// EMBEDDING_LOOKUP of INT32 ids in an unquantized FP32 table or a symmetric
+// per-row INT8 table [rows, columns]: the row gather plugin, with the table
+// read from the weight store when there is one (LowerEmbeddingLookup). Under
+// the diffusion partition policy the answer is DiffusionEmbeddingLookupKindOf's
+// alone, INT8 tables included: its engines have no plugin and build without a
+// GPU.
 Expected<bool> IsEmbeddingLookupSupported(const Op& op) {
+  if (DiffusionPolicyRequested()) {
+    return DiffusionEmbeddingLookupKindOf(op).has_value();
+  }
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
   }
@@ -14521,58 +14608,63 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
-  // The product of a OneHotTableLookup: the rows its one-hot selects, by a
-  // gather. Each sum of the product has one term that is not a zero, the
-  // row's value, so the gather is exact. INT8 tables are kept as FP16 integers
-  // (exact) and scaled after the gather in FP32, as a dequantization does. An
-  // index outside [0, depth) selects no row (zeros), as in the one-hot.
-  Expected<void> LowerOneHotTableLookup(const Op& selector, const Op& op) {
-    const Tensor table = op.Inputs()[1];
-    LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
-    const auto table_dims = table_type.Layout().Dimensions();
-    const int32_t depth = table_dims[table_dims.size() - 2];
-    const int32_t columns = table_dims[table_dims.size() - 1];
+  // The constant of a lookup table [rows, columns] of the model (`what` names
+  // the lookup in an error): a FLOAT32 table as it is, an INT8 table as the
+  // FP16 integers of its values (exact), which the caller scales after the
+  // gather. The table stays in the plan, not among the refit constants
+  // (AddFloatConstant): refitting the vision export's two tables (47 MB) added
+  // seconds to every load of its engines.
+  Expected<nvinfer1::ITensor*> AddLookupTableConstant(const Tensor& table,
+                                                      int32_t rows,
+                                                      int32_t columns,
+                                                      const std::string& what) {
     const bool quantized = table.ElementType() == litert::ElementType::Int8;
-    std::vector<float> values(static_cast<size_t>(depth) * columns);
+    const size_t elements = static_cast<size_t>(rows) * columns;
     const auto bytes = table.Weights().Bytes();
-    if (bytes.size() != values.size() * (quantized ? 1 : sizeof(float))) {
+    if (bytes.size() != elements * (quantized ? 1 : sizeof(float))) {
       return Error(kLiteRtStatusErrorInvalidArgument,
-                   "Unexpected one-hot lookup table size");
+                   "Unexpected " + what + " table size");
     }
-    if (quantized) {
-      for (size_t i = 0; i < values.size(); ++i) {
-        values[i] = static_cast<float>(static_cast<int8_t>(bytes[i]));
-      }
-    } else {
-      std::memcpy(values.data(), bytes.data(), bytes.size());
-    }
-    // The table stays in the plan, not among the refit constants
-    // (AddFloatConstant): refitting the vision export's two tables (47 MB)
-    // added seconds to every load of its engines.
-    const nvinfer1::DataType table_type_trt =
-        quantized ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT;
-    owned_weights_.emplace_back(values.size() *
+    owned_weights_.emplace_back(elements *
                                 (quantized ? sizeof(uint16_t) : sizeof(float)));
     if (quantized) {
-      auto* half_data =
-          reinterpret_cast<uint16_t*>(owned_weights_.back().data());
-      for (size_t i = 0; i < values.size(); ++i) {
-        half_data[i] = Fp32ToFp16Bits(values[i]);
-      }
+      ConvertInt8ToFp16IntegerBits(
+          reinterpret_cast<const int8_t*>(bytes.data()), elements,
+          reinterpret_cast<uint16_t*>(owned_weights_.back().data()));
     } else {
-      std::memcpy(owned_weights_.back().data(), values.data(),
-                  owned_weights_.back().size());
+      std::memcpy(owned_weights_.back().data(), bytes.data(), bytes.size());
     }
     auto* table_layer = network_->addConstant(
-        nvinfer1::Dims{2, {depth, columns}},
-        nvinfer1::Weights{table_type_trt, owned_weights_.back().data(),
-                          static_cast<int64_t>(values.size())});
+        nvinfer1::Dims{2, {rows, columns}},
+        nvinfer1::Weights{
+            quantized ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT,
+            owned_weights_.back().data(), static_cast<int64_t>(elements)});
     if (table_layer == nullptr || table_layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add the one-hot lookup's table");
+                   "Failed to add the " + what + "'s table");
     }
-    nvinfer1::ITensor* table_tensor = table_layer->getOutput(0);
-    LITERT_ASSIGN_OR_RETURN(auto* indices, GetTensor(selector.Inputs()[0]));
+    return table_layer->getOutput(0);
+  }
+
+  // The rows a lookup gathers, and what it knows of their indices.
+  struct ClampedRowGather {
+    // The rows of the table at `clamped`: [index dims..., columns].
+    nvinfer1::ITensor* rows = nullptr;
+    // The indices, one outside [0, depth) moved to the nearest end of it.
+    nvinfer1::ITensor* clamped = nullptr;
+    // Whether each index was in [0, depth): kBOOL, of the indices' shape.
+    nvinfer1::ITensor* in_range = nullptr;
+  };
+
+  // Gathers the rows of `table` [depth, columns] at `indices` (kINT32, of any
+  // static shape). The indices are clamped first: of an index out of range
+  // TensorRT says only that a gather stores zero for it, and it reads a
+  // negative one from the end. AddZeroRowsOutOfRange makes the rows of those
+  // indices zeros.
+  Expected<ClampedRowGather> AddClampedRowGather(nvinfer1::ITensor* table,
+                                                 nvinfer1::ITensor* indices,
+                                                 int32_t depth,
+                                                 const std::string& what) {
     const nvinfer1::Dims index_dims = indices->getDimensions();
     nvinfer1::Dims ones{};
     ones.nbDims = index_dims.nbDims;
@@ -14599,18 +14691,74 @@ class TensorRtGraphBuilder {
             ? nullptr
             : network_->addElementWise(*clamped->getOutput(0), *indices,
                                        nvinfer1::ElementWiseOperation::kEQUAL);
-    auto* gather =
-        clamped == nullptr
-            ? nullptr
-            : network_->addGather(*table_tensor, *clamped->getOutput(0), 0);
+    auto* gather = clamped == nullptr
+                       ? nullptr
+                       : network_->addGather(*table, *clamped->getOutput(0), 0);
     if (in_range == nullptr || gather == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add TensorRT one-hot lookup layers");
+                   "Failed to add TensorRT " + what + " layers");
     }
-    nvinfer1::ITensor* rows = gather->getOutput(0);
-    nvinfer1::Dims row_dims = ones;
-    row_dims.nbDims = index_dims.nbDims + 1;
-    row_dims.d[index_dims.nbDims] = columns;
+    ClampedRowGather result;
+    result.rows = gather->getOutput(0);
+    result.clamped = clamped->getOutput(0);
+    result.in_range = in_range->getOutput(0);
+    return result;
+  }
+
+  // `rows` [index dims..., columns] with zeros in the rows whose index was
+  // not `in_range` (AddClampedRowGather).
+  Expected<nvinfer1::ITensor*> AddZeroRowsOutOfRange(
+      nvinfer1::ITensor* rows, nvinfer1::ITensor* in_range,
+      const std::string& what) {
+    const nvinfer1::Dims index_dims = in_range->getDimensions();
+    auto* condition = network_->addShuffle(*in_range);
+    if (condition == nullptr || condition->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to shape the " + what + "'s index check");
+    }
+    nvinfer1::Dims condition_dims = index_dims;
+    condition_dims.nbDims = index_dims.nbDims + 1;
+    condition_dims.d[index_dims.nbDims] = 1;
+    condition->setReshapeDimensions(condition_dims);
+    const float zero_value = 0.0f;
+    nvinfer1::Dims zero_dims{};
+    zero_dims.nbDims = index_dims.nbDims + 1;
+    for (int i = 0; i < zero_dims.nbDims; ++i) {
+      zero_dims.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zero_rows,
+        AddFloatConstant(absl::MakeConstSpan(&zero_value, 1), zero_dims,
+                         "lookup_zero_rows", rows->getType()));
+    auto* select =
+        network_->addSelect(*condition->getOutput(0), *rows, *zero_rows);
+    if (select == nullptr || select->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the " + what + "'s select");
+    }
+    return select->getOutput(0);
+  }
+
+  // The product of a OneHotTableLookup: the rows its one-hot selects, by a
+  // gather. Each sum of the product has one term that is not a zero, the
+  // row's value, so the gather is exact. INT8 tables are kept as FP16 integers
+  // (exact) and scaled after the gather in FP32, as a dequantization does. An
+  // index outside [0, depth) selects no row (zeros), as in the one-hot.
+  Expected<void> LowerOneHotTableLookup(const Op& selector, const Op& op) {
+    const std::string what = "one-hot lookup";
+    const Tensor table = op.Inputs()[1];
+    LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
+    const auto table_dims = table_type.Layout().Dimensions();
+    const int32_t depth = table_dims[table_dims.size() - 2];
+    const int32_t columns = table_dims[table_dims.size() - 1];
+    const bool quantized = table.ElementType() == litert::ElementType::Int8;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* table_tensor,
+        AddLookupTableConstant(table, depth, columns, what));
+    LITERT_ASSIGN_OR_RETURN(auto* indices, GetTensor(selector.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(
+        auto gathered, AddClampedRowGather(table_tensor, indices, depth, what));
+    nvinfer1::ITensor* rows = gathered.rows;
     if (quantized) {
       LITERT_ASSIGN_OR_RETURN(rows,
                               AddCastTensor(rows, nvinfer1::DataType::kFLOAT));
@@ -14622,6 +14770,12 @@ class TensorRtGraphBuilder {
         std::fill(scales.begin(), scales.end(),
                   table.PerTensorQuantization().scale);
       }
+      nvinfer1::Dims row_dims{};
+      row_dims.nbDims = indices->getDimensions().nbDims + 1;
+      for (int i = 0; i < row_dims.nbDims; ++i) {
+        row_dims.d[i] = 1;
+      }
+      row_dims.d[row_dims.nbDims - 1] = columns;
       LITERT_ASSIGN_OR_RETURN(
           auto* scale_tensor,
           AddFloatConstant(
@@ -14635,30 +14789,83 @@ class TensorRtGraphBuilder {
       }
       rows = scaled->getOutput(0);
     }
-    auto* condition = network_->addShuffle(*in_range->getOutput(0));
-    if (condition == nullptr || condition->getOutput(0) == nullptr) {
-      return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to shape the one-hot lookup's index check");
-    }
-    nvinfer1::Dims condition_dims = index_dims;
-    condition_dims.nbDims = index_dims.nbDims + 1;
-    condition_dims.d[index_dims.nbDims] = 1;
-    condition->setReshapeDimensions(condition_dims);
-    const float zero_value = 0.0f;
-    nvinfer1::Dims zero_dims = ones;
-    zero_dims.nbDims = index_dims.nbDims + 1;
-    zero_dims.d[index_dims.nbDims] = 1;
     LITERT_ASSIGN_OR_RETURN(
-        auto* zero_rows,
-        AddFloatConstant(absl::MakeConstSpan(&zero_value, 1), zero_dims,
-                         "lookup_zero_rows", rows->getType()));
-    auto* select =
-        network_->addSelect(*condition->getOutput(0), *rows, *zero_rows);
-    if (select == nullptr || select->getOutput(0) == nullptr) {
-      return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add the one-hot lookup's select");
+        rows, AddZeroRowsOutOfRange(rows, gathered.in_range, what));
+    return SetOutputTensor(op.Outputs()[0], rows);
+  }
+
+  // EMBEDDING_LOOKUP under the diffusion partition policy
+  // (DiffusionEmbeddingLookupKindOf): TensorRT layers only, where
+  // LowerEmbeddingLookup gathers with a CUDA plugin. The construction of
+  // LowerOneHotTableLookup with a scale per row instead of per column:
+  //   rows = Gather(table, clamp(ids))    FP32, or the FP16 integers of INT8
+  //   rows = Cast(rows, FP32) * scale     an INT8 table; with a scale per row,
+  //                                       scale = Gather(scales, clamp(ids))
+  //   out  = Select(ids in range, rows, 0)
+  // float(q) * scale is the one FP32 multiply of the TFLite kernel. Where that
+  // kernel fails the invoke for an id outside [0, rows), this yields a row of
+  // zeros.
+  Expected<void> LowerDiffusionEmbeddingLookup(const Op& op) {
+    const auto kind = DiffusionEmbeddingLookupKindOf(op);
+    if (!kind.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "EMBEDDING_LOOKUP has no lowering under the diffusion "
+                   "policy");
     }
-    return SetOutputTensor(op.Outputs()[0], select->getOutput(0));
+    const std::string what = "embedding lookup";
+    const Tensor table = op.Inputs()[1];
+    LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
+    const auto table_dims = table_type.Layout().Dimensions();
+    const int32_t rows = table_dims[0];
+    const int32_t columns = table_dims[1];
+    const std::string suffix = "_" + std::to_string(table.TensorIndex());
+    LITERT_ASSIGN_OR_RETURN(auto* table_tensor,
+                            AddLookupTableConstant(table, rows, columns, what));
+    LITERT_ASSIGN_OR_RETURN(auto* ids, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(ids,
+                            AddCastTensor(ids, nvinfer1::DataType::kINT32));
+    LITERT_ASSIGN_OR_RETURN(auto gathered,
+                            AddClampedRowGather(table_tensor, ids, rows, what));
+    nvinfer1::ITensor* out = gathered.rows;
+    if (*kind != EmbeddingTableKind::kFloat32) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      nvinfer1::ITensor* scale = nullptr;
+      if (*kind == EmbeddingTableKind::kInt8PerRow) {
+        const auto q = table.PerChannelQuantization();
+        LITERT_ASSIGN_OR_RETURN(
+            auto* scales, AddFloatConstant(absl::MakeConstSpan(q.scales, rows),
+                                           nvinfer1::Dims{2, {rows, 1}},
+                                           "embedding_lookup_scales" + suffix));
+        auto* row_scales = network_->addGather(*scales, *gathered.clamped, 0);
+        if (row_scales == nullptr || row_scales->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to gather the embedding lookup's scales");
+        }
+        scale = row_scales->getOutput(0);
+      } else {
+        const float value = table.PerTensorQuantization().scale;
+        LITERT_ASSIGN_OR_RETURN(
+            scale, AddFloatConstant(absl::MakeConstSpan(&value, 1),
+                                    nvinfer1::Dims{2, {1, 1}},
+                                    "embedding_lookup_scale" + suffix));
+      }
+      auto* scaled = network_->addElementWise(
+          *out, *scale, nvinfer1::ElementWiseOperation::kPROD);
+      if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to scale the embedding lookup's rows");
+      }
+      out = scaled->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        out, AddZeroRowsOutOfRange(out, gathered.in_range, what));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion embedding lookup: table=%u "
+               "[%d, %d] kind=%s",
+               table.TensorIndex(), rows, columns,
+               EmbeddingTableKindName(*kind));
+    return SetOutputTensor(op.Outputs()[0], out);
   }
 
   Expected<void> LowerBatchMatmul(const Op& op) {
@@ -25298,6 +25505,9 @@ class TensorRtGraphBuilder {
       case kLiteRtOpCodeTflCumsum:
         return LowerCumsum(op);
       case kLiteRtOpCodeTflEmbeddingLookup:
+        if (DiffusionPolicyRequested()) {
+          return LowerDiffusionEmbeddingLookup(op);
+        }
         return LowerEmbeddingLookup(op);
       case kLiteRtOpCodeTflDepthwiseConv2d:
         return LowerDepthwiseConv2d(op);

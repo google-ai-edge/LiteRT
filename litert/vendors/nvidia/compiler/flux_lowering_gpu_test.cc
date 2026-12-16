@@ -31,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,6 +53,8 @@ ABSL_FLAG(std::string, known_answer_dir, "",
 
 namespace {
 
+using ::litert::nvidia::EmbeddingTableKind;
+using ::litert::nvidia::EmbeddingTableKindName;
 using ::litert::nvidia::TensorRtBuildResult;
 using ::litert::nvidia::TensorRtLogger;
 using ::litert::nvidia::flux_test::BatchMatmulGraph;
@@ -61,6 +64,8 @@ using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::DirectFp8FcCase;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
+using ::litert::nvidia::flux_test::EmbeddingLookupGraph;
+using ::litert::nvidia::flux_test::EmbeddingLookupVariant;
 using ::litert::nvidia::flux_test::ExpandScaledRows;
 using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
 using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
@@ -164,10 +169,21 @@ size_t TensorVolume(const nvinfer1::Dims& dims) {
   return volume;
 }
 
-void RunFloatEngine(const TensorRtBuildResult& built,
-                    const std::vector<std::vector<float>>& inputs,
-                    size_t output_elements, std::vector<float>* output,
-                    const char* engine_info_label = nullptr) {
+// One input of an engine: its values on the host, and the type the engine is
+// to declare for it.
+struct HostInput {
+  const void* data = nullptr;
+  size_t elements = 0;
+  size_t bytes = 0;
+  nvinfer1::DataType type = nvinfer1::DataType::kFLOAT;
+};
+
+// Runs the engine of `built` over `inputs`, in the order of its input names,
+// and reads its one FLOAT32 output of `output_elements` elements.
+void RunEngine(const TensorRtBuildResult& built,
+               const std::vector<HostInput>& inputs, size_t output_elements,
+               std::vector<float>* output,
+               const char* engine_info_label = nullptr) {
   ASSERT_EQ(built.input_names.size(), inputs.size());
   ASSERT_EQ(built.output_names.size(), 1u);
 
@@ -195,13 +211,13 @@ void RunFloatEngine(const TensorRtBuildResult& built,
   std::vector<DeviceBuffer> device_inputs(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {
     const char* name = built.input_names[i].c_str();
-    ASSERT_EQ(engine->getTensorDataType(name), nvinfer1::DataType::kFLOAT)
+    ASSERT_EQ(engine->getTensorDataType(name), inputs[i].type)
         << "input " << name;
-    ASSERT_EQ(TensorVolume(engine->getTensorShape(name)), inputs[i].size())
+    ASSERT_EQ(TensorVolume(engine->getTensorShape(name)), inputs[i].elements)
         << "input " << name;
-    const size_t bytes = inputs[i].size() * sizeof(float);
+    const size_t bytes = inputs[i].bytes;
     ASSERT_EQ(device_inputs[i].Allocate(bytes), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(device_inputs[i].data(), inputs[i].data(), bytes,
+    ASSERT_EQ(cudaMemcpy(device_inputs[i].data(), inputs[i].data, bytes,
                          cudaMemcpyHostToDevice),
               cudaSuccess);
     ASSERT_TRUE(context->setTensorAddress(name, device_inputs[i].data()));
@@ -226,6 +242,30 @@ void RunFloatEngine(const TensorRtBuildResult& built,
   ASSERT_EQ(cudaMemcpy(output->data(), device_output.data(), output_bytes,
                        cudaMemcpyDeviceToHost),
             cudaSuccess);
+}
+
+// RunEngine over FLOAT32 inputs.
+void RunFloatEngine(const TensorRtBuildResult& built,
+                    const std::vector<std::vector<float>>& inputs,
+                    size_t output_elements, std::vector<float>* output,
+                    const char* engine_info_label = nullptr) {
+  std::vector<HostInput> host_inputs;
+  for (const std::vector<float>& input : inputs) {
+    host_inputs.push_back({input.data(), input.size(),
+                           input.size() * sizeof(float),
+                           nvinfer1::DataType::kFLOAT});
+  }
+  RunEngine(built, host_inputs, output_elements, output, engine_info_label);
+}
+
+// RunEngine over one INT32 input.
+void RunInt32Engine(const TensorRtBuildResult& built,
+                    const std::vector<int32_t>& input, size_t output_elements,
+                    std::vector<float>* output) {
+  RunEngine(built,
+            {{input.data(), input.size(), input.size() * sizeof(int32_t),
+              nvinfer1::DataType::kINT32}},
+            output_elements, output);
 }
 
 void CheckAgainstReference(const std::string& label,
@@ -1323,6 +1363,108 @@ TEST(FluxLoweringGpuTest, Fp16ConvMatchesReference) {
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp16_conv=<unset> 32x32x32->512", actual, reference,
                           kFp16RelTol);
+  }
+}
+
+// M1: EMBEDDING_LOOKUP as TensorRT layers matches the scalar reference for a
+// FLOAT32 table, an INT8 table with one scale and an INT8 table with a scale
+// per row (negative ones, and one that is 0): ids at both ends of the table
+// and repeated, and ids outside it, whose rows are zeros. With FP32
+// activations float(q) * scale is one FP32 multiply, as in the reference: the
+// gate is 1e-6 and the check reports whether the result is the same bit for
+// bit.
+TEST(FluxLoweringGpuTest, EmbeddingLookupMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr float kOneMultiplyRelTol = 1e-6f;
+  struct Case {
+    const char* name;
+    int32_t rows;
+    int32_t columns;
+  };
+  const Case cases[] = {
+      {"64x16", 64, 16},
+      {"5x7", 5, 7},
+      // The shape of a text encoder's token embedding, with fewer rows.
+      {"4096x2560", 4096, 2560},
+  };
+  constexpr int32_t kIds = 16;
+  constexpr int32_t kZeroScaleRow = 2;
+  for (const Case& c : cases) {
+    // Both ends, repeats, the row whose scale is 0, a negative scale (row 3).
+    const std::vector<int32_t> in_range = {
+        0, c.rows - 1, 3, 3,          0, c.rows - 1, kZeroScaleRow,
+        1, c.rows / 2, 4, c.rows - 2, 1, c.rows / 2, 0,
+        3, c.rows - 1};
+    // Ids outside the table between ids inside it.
+    const std::vector<int32_t> out_of_range = {
+        -1,
+        c.rows,
+        std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::min(),
+        0,
+        c.rows - 1,
+        -c.rows,
+        c.rows + 1,
+        3,
+        -2,
+        c.rows * 2,
+        1,
+        kZeroScaleRow,
+        -1,
+        c.rows,
+        c.rows - 1};
+    ASSERT_EQ(in_range.size(), static_cast<size_t>(kIds));
+    ASSERT_EQ(out_of_range.size(), static_cast<size_t>(kIds));
+    for (const EmbeddingTableKind kind :
+         {EmbeddingTableKind::kFloat32, EmbeddingTableKind::kInt8PerTensor,
+          EmbeddingTableKind::kInt8PerRow}) {
+      EmbeddingLookupVariant variant;
+      if (kind == EmbeddingTableKind::kInt8PerRow) {
+        variant.zero_scale_row = kZeroScaleRow;
+      }
+      EmbeddingLookupGraph graph(kIds, c.rows, c.columns, kind, variant);
+      for (const char* activations : kActivationModes) {
+        ScopedTestEnv activation_mode(kActivations, activations);
+        ASSERT_TRUE(graph.Supported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        const bool fp32 = IsFp32ActivationModeUnderDiffusion(activations);
+        for (const bool outside : {false, true}) {
+          const std::vector<int32_t>& ids = outside ? out_of_range : in_range;
+          const std::string label =
+              std::string("embedding_lookup ") + c.name + " " +
+              EmbeddingTableKindName(kind) +
+              (outside ? " ids=out_of_range" : " ids=in_range") +
+              " act=" + Printable(activations);
+          SCOPED_TRACE(label);
+          const std::vector<float> reference = graph.Reference(ids);
+          std::vector<float> actual;
+          RunInt32Engine(*built, ids, reference.size(), &actual);
+          ASSERT_FALSE(HasFatalFailure());
+          CheckAgainstReference(label, actual, reference,
+                                fp32 ? kOneMultiplyRelTol : kFp16RelTol);
+          size_t different_bits = 0;
+          size_t non_zero_outside = 0;
+          for (size_t i = 0; i < reference.size(); ++i) {
+            if (std::memcmp(&actual[i], &reference[i], sizeof(float)) != 0) {
+              ++different_bits;
+            }
+            const int32_t id = ids[i / static_cast<size_t>(c.columns)];
+            if ((id < 0 || id >= c.rows) && actual[i] != 0.0f) {
+              ++non_zero_outside;
+            }
+          }
+          std::printf(
+              "FLUX_GPU_CHECK case=\"%s\" report_only=1 "
+              "bit_identical=%d different_bits=%zu of %zu\n",
+              label.c_str(), different_bits == 0 ? 1 : 0, different_bits,
+              reference.size());
+          std::fflush(stdout);
+          // A row of zeros for an id outside the table, in every mode.
+          EXPECT_EQ(non_zero_outside, 0u);
+        }
+      }
+    }
   }
 }
 

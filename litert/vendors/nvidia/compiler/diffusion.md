@@ -14,7 +14,7 @@ lowering unchanged.
 When `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set:
 
 - **SDK version string**: appends `diffusion-schema=<n>` (currently
-  `kDiffusionLoweringVersion = 9` in `diffusion_lowering.h`) to the compiler
+  `kDiffusionLoweringVersion = 10` in `diffusion_lowering.h`) to the compiler
   plugin SDK version so compilation caches separate plans across lowering
   revisions. Other policies omit this suffix.
 - **Activations default to FP32 (opt-in BF16)**: when
@@ -68,6 +68,21 @@ additionally accepts and lowers:
   a consuming `FULLY_CONNECTED` multiplies directly on the `FLOAT16` constant
   without inflating weights to FP32 in the serialized plan, while any other
   consumer receives a lazy cast.
+- **`EMBEDDING_LOOKUP` (FLOAT32 and INT8 tables)**: runtime `INT32` ids `[N]`
+  in a constant table `[rows, columns]` (`rows * columns <= 2^30`) with an
+  unquantized `FLOAT32` result `[N, columns]`. The table is unquantized
+  `FLOAT32`, or `INT8` with one scale, or `INT8` with one scale per row
+  (`quantized_dimension == 0`); every scale is finite (zero and negative
+  scales are taken: the scales are multiplied by, no dequantize layer sees
+  them) and every zero point is 0. Lowers to TensorRT layers only, where the
+  other policies gather an FP32 table with a CUDA plugin: `Gather` of the
+  table (an `INT8` table is a `FLOAT16` constant of its integers, exact, two
+  bytes per element in the plan), `Cast` to FP32, and one FP32 multiply by the
+  scale, which for a scale per row is a `Gather` of the scales. The result is
+  `float(q) * scale`, the multiply of the TFLite kernel. An id outside
+  `[0, rows)` yields a row of zeros, where the TFLite kernel fails the invoke.
+  INT4, INT2, UINT8 and FLOAT16 tables, blockwise quantization, scales along
+  the columns and non-zero zero points are declined.
 - **Direct `FLOAT8_E4M3FN` `FULLY_CONNECTED` and default Q/DQ fusion**:
   constant rank-2 `FLOAT8_E4M3FN` weights `[O, K]` with symmetric (zero point
   0) per-tensor or per-row (`quantized_dimension == 0`) finite positive scales,

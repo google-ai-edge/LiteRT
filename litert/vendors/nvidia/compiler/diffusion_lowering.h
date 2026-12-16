@@ -74,7 +74,8 @@ inline bool DiffusionPolicyRequested() {
 //   7: FP16 runtime attention BATCH_MATMULs by default (H2)
 //   8: FP16 CONV_2D lowering for constant FP32 filters by default (H4)
 //   9: fused FP8 static activation Q/DQ matmuls by default (N14)
-inline constexpr int kDiffusionLoweringVersion = 9;
+//  10: EMBEDDING_LOOKUP over FLOAT32 and INT8 tables as TensorRT layers (M1)
+inline constexpr int kDiffusionLoweringVersion = 10;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -959,6 +960,173 @@ inline bool BlockScalesAreUsable(const std::vector<float>& scales) {
     }
   }
   return true;
+}
+
+// EMBEDDING_LOOKUP(ids, table) as TensorRT layers: the rows that INT32 ids [N]
+// select from a constant table [rows, columns], by a gather of the table and,
+// for an INT8 table, one FP32 multiply by the scale of each row. The text
+// encoder of an image generation model starts with one over an INT8 table
+// with a scale per row. The other policies take an FP32 table only, through a
+// CUDA plugin that needs a GPU to build.
+
+// The forms of table that are taken.
+enum class EmbeddingTableKind {
+  // FLOAT32 without quantization: out[i, j] = table[ids[i], j].
+  kFloat32,
+  // INT8 with one scale: out[i, j] = float(q[ids[i], j]) * scale.
+  kInt8PerTensor,
+  // INT8 with one scale per row (per-channel quantization along axis 0):
+  // out[i, j] = float(q[ids[i], j]) * scales[ids[i]].
+  kInt8PerRow,
+};
+
+// The element type of a table, as far as PlanDiffusionEmbeddingLookup tells
+// one from another.
+enum class EmbeddingTableElement { kOther, kFloat32, kInt8 };
+
+// How a table is quantized: not at all, with one scale and zero point, with
+// one of each per slice along an axis, or in another way (blockwise).
+enum class EmbeddingTableQuantization {
+  kNone,
+  kPerTensor,
+  kPerChannel,
+  kOther
+};
+
+// What PlanDiffusionEmbeddingLookup needs to know of an EMBEDDING_LOOKUP op.
+struct DiffusionEmbeddingLookupFacts {
+  // The ids: a constant of the model or a value computed at run time, INT32
+  // or not, and their shape when it is static.
+  bool ids_constant = false;
+  bool ids_int32 = false;
+  bool ids_static = false;
+  std::vector<int64_t> ids_dims;
+  // The table: a constant of the model or not, its element type, its shape
+  // when it is static, and the bytes the model holds for it.
+  bool table_constant = false;
+  EmbeddingTableElement table_element = EmbeddingTableElement::kOther;
+  bool table_static = false;
+  std::vector<int64_t> table_dims;
+  int64_t table_bytes = 0;
+  // Its quantization: one scale and zero point for kPerTensor, one of each
+  // per slice along `quantized_dimension` for kPerChannel.
+  EmbeddingTableQuantization quantization = EmbeddingTableQuantization::kNone;
+  int32_t quantized_dimension = 0;
+  std::vector<float> scales;
+  std::vector<int64_t> zero_points;
+  // The result: FLOAT32 or not, quantized or not, and its shape when it is
+  // static.
+  bool output_float32 = false;
+  bool output_unquantized = false;
+  bool output_static = false;
+  std::vector<int64_t> output_dims;
+};
+
+// The largest table that is taken, in elements: an INT8 table is a constant
+// of two bytes per element in the plan, which this keeps within 2 GiB.
+inline constexpr int64_t kMaxDiffusionEmbeddingTableElements = int64_t{1} << 30;
+
+// The form of the table of an EMBEDDING_LOOKUP that is taken, or nullopt when
+// the op is not. Taken under the diffusion policy only, for:
+//   - ids computed at run time, INT32, of static shape [N], N > 0;
+//   - a constant table of static shape [rows, columns], both above zero and
+//     rows * columns <= kMaxDiffusionEmbeddingTableElements, whose bytes are
+//     exactly its elements;
+//   - an unquantized FLOAT32 result of static shape [N, columns];
+//   - a table that is FLOAT32 without quantization, or INT8 with one scale,
+//     or INT8 with one scale per row (quantized dimension 0, `rows` scales),
+//     every scale finite and every zero point 0.
+//
+// A scale has to be finite, not above zero: a row of zeros may carry the scale
+// 0, and no dequantize layer sees these scales, the lowering multiplies by
+// them. The TFLite kernel computes float(q) * scale the same way and does not
+// apply a zero point; it requires the first one to be 0, this requires all.
+inline std::optional<EmbeddingTableKind> PlanDiffusionEmbeddingLookup(
+    bool diffusion_policy, const DiffusionEmbeddingLookupFacts& facts) {
+  if (!diffusion_policy || facts.ids_constant || !facts.ids_int32 ||
+      !facts.ids_static || facts.ids_dims.size() != 1 ||
+      facts.ids_dims[0] <= 0) {
+    return std::nullopt;
+  }
+  if (!facts.table_constant || !facts.table_static ||
+      facts.table_dims.size() != 2) {
+    return std::nullopt;
+  }
+  const int64_t rows = facts.table_dims[0];
+  const int64_t columns = facts.table_dims[1];
+  if (rows <= 0 || columns <= 0 ||
+      rows > kMaxDiffusionEmbeddingTableElements / columns) {
+    return std::nullopt;
+  }
+  if (!facts.output_float32 || !facts.output_unquantized ||
+      !facts.output_static || facts.output_dims.size() != 2 ||
+      facts.output_dims[0] != facts.ids_dims[0] ||
+      facts.output_dims[1] != columns) {
+    return std::nullopt;
+  }
+  const int64_t elements = rows * columns;
+  if (facts.table_element == EmbeddingTableElement::kFloat32) {
+    if (facts.quantization != EmbeddingTableQuantization::kNone ||
+        facts.table_bytes != elements * static_cast<int64_t>(sizeof(float))) {
+      return std::nullopt;
+    }
+    return EmbeddingTableKind::kFloat32;
+  }
+  if (facts.table_element != EmbeddingTableElement::kInt8 ||
+      facts.table_bytes != elements) {
+    return std::nullopt;
+  }
+  EmbeddingTableKind kind = EmbeddingTableKind::kInt8PerTensor;
+  size_t expected = 1;
+  switch (facts.quantization) {
+    case EmbeddingTableQuantization::kPerTensor:
+      break;
+    case EmbeddingTableQuantization::kPerChannel:
+      if (facts.quantized_dimension != 0) {
+        return std::nullopt;
+      }
+      kind = EmbeddingTableKind::kInt8PerRow;
+      expected = static_cast<size_t>(rows);
+      break;
+    case EmbeddingTableQuantization::kNone:
+    case EmbeddingTableQuantization::kOther:
+      return std::nullopt;
+  }
+  if (facts.scales.size() != expected || facts.zero_points.size() != expected) {
+    return std::nullopt;
+  }
+  for (size_t i = 0; i < expected; ++i) {
+    if (!std::isfinite(facts.scales[i]) || facts.zero_points[i] != 0) {
+      return std::nullopt;
+    }
+  }
+  return kind;
+}
+
+// The name of `kind` in the builder's log line.
+inline const char* EmbeddingTableKindName(EmbeddingTableKind kind) {
+  switch (kind) {
+    case EmbeddingTableKind::kFloat32:
+      return "float32";
+    case EmbeddingTableKind::kInt8PerTensor:
+      return "int8_per_tensor";
+    case EmbeddingTableKind::kInt8PerRow:
+      return "int8_per_row";
+  }
+  return "unknown";
+}
+
+// The FLOAT16 bits of float(q) for each of `count` INT8 values: an integer in
+// [-128, 127] is exact in FLOAT16. `dst` has room for `count` elements.
+inline void ConvertInt8ToFp16IntegerBits(const int8_t* src, size_t count,
+                                         uint16_t* dst) {
+  uint16_t bits[256];
+  for (int q = -128; q <= 127; ++q) {
+    bits[static_cast<uint8_t>(q)] = FloatToHalfBits(static_cast<float>(q));
+  }
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = bits[static_cast<uint8_t>(src[i])];
+  }
 }
 
 }  // namespace litert::nvidia

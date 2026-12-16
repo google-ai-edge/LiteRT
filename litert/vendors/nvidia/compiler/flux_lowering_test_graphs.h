@@ -1729,6 +1729,342 @@ class Fp8QdqFullyConnectedGraph {
   std::vector<LiteRtOpT*> ops_;
 };
 
+// Scalar reference for EMBEDDING_LOOKUP(ids [n], table [rows, columns]) ->
+// [n, columns]: out[i, j] = values[ids[i], j] * scale of row ids[i], in one
+// FP32 multiply as the TFLite kernel does. `values` holds the table before
+// scaling (float(q) for an INT8 table); `scales` is empty for a table without
+// quantization, one scale, or one per row. An id outside [0, rows) gives a row
+// of zeros: the answer of the diffusion lowering, where the TFLite kernel
+// fails the invoke.
+inline std::vector<float> EmbeddingLookupReference(
+    const std::vector<int32_t>& ids, int32_t rows, int32_t columns,
+    const std::vector<float>& values, const std::vector<float>& scales) {
+  std::vector<float> out(ids.size() * static_cast<size_t>(columns), 0.0f);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const int32_t id = ids[i];
+    if (id < 0 || id >= rows) {
+      continue;
+    }
+    const float* src = values.data() + static_cast<size_t>(id) * columns;
+    float* dst = out.data() + i * static_cast<size_t>(columns);
+    if (scales.empty()) {
+      std::copy(src, src + columns, dst);
+      continue;
+    }
+    const float scale = scales.size() == 1 ? scales[0] : scales[id];
+    for (int32_t j = 0; j < columns; ++j) {
+      dst[j] = src[j] * scale;
+    }
+  }
+  return out;
+}
+
+// What an EmbeddingLookupGraph changes from the form the diffusion policy
+// takes.
+struct EmbeddingLookupVariant {
+  // INT8 with a scale per row: the scales run along the columns instead
+  // (per-channel quantization on axis 1, `columns` scales).
+  bool scales_along_columns = false;
+  // The zero point of an INT8 table (the last one, with a scale per row).
+  int64_t zero_point = 0;
+  // INT8 with one scale: the table is INT4 instead, two elements per byte.
+  bool int4 = false;
+  // INT8 with a scale per row: the row whose scale is 0, when not negative.
+  int32_t zero_scale_row = -1;
+};
+
+// A graph of one EMBEDDING_LOOKUP over a constant table [rows, columns] of
+// `kind`: ids [n] INT32 -> output [n, columns] FLOAT32.
+class EmbeddingLookupGraph {
+ public:
+  EmbeddingLookupGraph(int32_t n, int32_t rows, int32_t columns,
+                       litert::nvidia::EmbeddingTableKind kind,
+                       const EmbeddingLookupVariant& variant = {})
+      : rows_(rows),
+        columns_(columns),
+        values_(static_cast<size_t>(rows) * columns) {
+    using litert::nvidia::EmbeddingTableKind;
+    const size_t elements = values_.size();
+    const bool is_float = kind == EmbeddingTableKind::kFloat32;
+    if (is_float) {
+      for (size_t i = 0; i < elements; ++i) {
+        values_[i] = 0.001f * static_cast<float>(
+                                  static_cast<int>((i * 29 + 7) % 977) - 488);
+      }
+      table_.resize(elements * sizeof(float));
+      std::memcpy(table_.data(), values_.data(), table_.size());
+    } else if (variant.int4) {
+      table_.resize((elements + 1) / 2);
+      for (size_t i = 0; i < table_.size(); ++i) {
+        table_[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+      }
+      for (size_t i = 0; i < elements; ++i) {
+        values_[i] = static_cast<float>(Int4At(table_, i));
+      }
+    } else {
+      // Every INT8 value, the two ends first.
+      table_.resize(elements);
+      for (size_t i = 0; i < elements; ++i) {
+        const int q = i == 0   ? -128
+                      : i == 1 ? 127
+                               : static_cast<int>((i * 37 + 5) % 256) - 128;
+        table_[i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+        values_[i] = static_cast<float>(q);
+      }
+    }
+    if (kind == EmbeddingTableKind::kInt8PerTensor) {
+      scales_ = {0.00390625f * 1.7f};
+    } else if (kind == EmbeddingTableKind::kInt8PerRow) {
+      // A scale per row, every fifth one negative.
+      scales_.resize(variant.scales_along_columns ? columns : rows);
+      for (size_t r = 0; r < scales_.size(); ++r) {
+        scales_[r] =
+            (r % 5 == 3 ? -0.0005f : 0.0005f) * static_cast<float>(1 + r % 7);
+      }
+      if (variant.zero_scale_row >= 0) {
+        scales_[variant.zero_scale_row] = 0.0f;
+      }
+    }
+
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& ids = graph.EmplaceTensor();
+    ids.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {n}));
+    ids.SetName("ids");
+    graph.Inputs().push_back(&ids);
+
+    auto& table = graph.EmplaceTensor();
+    table.SetType(MakeRankedTensorType(is_float ? kLiteRtElementTypeFloat32
+                                       : variant.int4 ? kLiteRtElementTypeInt4
+                                                      : kLiteRtElementTypeInt8,
+                                       {rows, columns}));
+    table.SetName("table");
+    SetWeightsFromUnownedBuffer(
+        table.Weights(),
+        litert::BufferRef<uint8_t>(table_.data(), table_.size()));
+    if (kind == EmbeddingTableKind::kInt8PerTensor) {
+      table.SetQarams(
+          MakePerTensorQuantization(scales_[0], variant.zero_point));
+    } else if (kind == EmbeddingTableKind::kInt8PerRow) {
+      std::vector<int64_t> zero_points(scales_.size(), 0);
+      zero_points.back() = variant.zero_point;
+      table.SetQarams(MakePerChannelQuantization(
+          scales_, zero_points,
+          /*quantized_dimension=*/variant.scales_along_columns ? 1 : 0, table));
+    }
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {n, columns}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& op = graph.EmplaceOp();
+    op_ = &op;
+    op.SetOpCode(kLiteRtOpCodeTflEmbeddingLookup);
+    litert::internal::AttachInput(&ids, op);
+    litert::internal::AttachInput(&table, op);
+    litert::internal::AttachOutput(&output, op);
+  }
+
+  bool Supported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  // The result for `ids` (n of them), of a graph of a form that is taken.
+  std::vector<float> Reference(const std::vector<int32_t>& ids) const {
+    return EmbeddingLookupReference(ids, rows_, columns_, values_, scales_);
+  }
+
+  // The table before scaling, and the scales (none, one, or one per row).
+  const std::vector<float>& values() const { return values_; }
+  const std::vector<float>& scales() const { return scales_; }
+
+ private:
+  int32_t rows_;
+  int32_t columns_;
+  std::vector<float> values_;
+  std::vector<uint8_t> table_;
+  std::vector<float> scales_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* op_ = nullptr;
+};
+
+// The form of the table of a OneHotTableLookupGraph.
+enum class OneHotTableForm { kFloat32, kInt8PerTensor, kInt8PerColumn };
+
+inline const char* OneHotTableFormName(OneHotTableForm form) {
+  switch (form) {
+    case OneHotTableForm::kFloat32:
+      return "float32";
+    case OneHotTableForm::kInt8PerTensor:
+      return "int8_per_tensor";
+    case OneHotTableForm::kInt8PerColumn:
+      return "int8_per_column";
+  }
+  return "unknown";
+}
+
+// A graph of ONE_HOT(ids [n], depth, on 1, off 0) along a new last axis whose
+// result is the left operand of a BATCH_MATMUL with a constant table
+// [depth, columns]: the row lookup that every policy lowers to a gather
+// (LowerOneHotTableLookup), with the layers it shares with EMBEDDING_LOOKUP
+// under the diffusion policy.
+// ids [n] INT32 -> output [n, columns] FLOAT32.
+class OneHotTableLookupGraph {
+ public:
+  OneHotTableLookupGraph(int32_t n, int32_t depth, int32_t columns,
+                         OneHotTableForm form)
+      : depth_(depth) {
+    const size_t elements = static_cast<size_t>(depth) * columns;
+    if (form == OneHotTableForm::kFloat32) {
+      std::vector<float> values(elements);
+      for (size_t i = 0; i < elements; ++i) {
+        values[i] = 0.001f * static_cast<float>(
+                                 static_cast<int>((i * 29 + 7) % 977) - 488);
+      }
+      table_.resize(elements * sizeof(float));
+      std::memcpy(table_.data(), values.data(), table_.size());
+    } else {
+      table_.resize(elements);
+      for (size_t i = 0; i < elements; ++i) {
+        table_[i] = static_cast<uint8_t>((i * 37 + 5) & 0xFF);
+      }
+    }
+    if (form == OneHotTableForm::kInt8PerTensor) {
+      scales_ = {0.0078125f};
+    } else if (form == OneHotTableForm::kInt8PerColumn) {
+      scales_.resize(columns);
+      for (int32_t c = 0; c < columns; ++c) {
+        scales_[c] = 0.0005f * static_cast<float>(1 + c % 7);
+      }
+    }
+
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& ids = graph.EmplaceTensor();
+    ids.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {n}));
+    ids.SetName("ids");
+    graph.Inputs().push_back(&ids);
+
+    auto& depth_tensor = graph.EmplaceTensor();
+    depth_tensor.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {}));
+    depth_tensor.SetName("depth");
+    SetWeightsFromUnownedBuffer(
+        depth_tensor.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&depth_),
+                                   sizeof(depth_)));
+    auto& on = graph.EmplaceTensor();
+    on.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+    on.SetName("on");
+    SetWeightsFromUnownedBuffer(
+        on.Weights(), litert::BufferRef<uint8_t>(
+                          reinterpret_cast<const uint8_t*>(&on_), sizeof(on_)));
+    auto& off = graph.EmplaceTensor();
+    off.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+    off.SetName("off");
+    SetWeightsFromUnownedBuffer(
+        off.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&off_),
+                                   sizeof(off_)));
+
+    auto& selection = graph.EmplaceTensor();
+    selection.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {n, depth}));
+    selection.SetName("selection");
+
+    auto& one_hot = graph.EmplaceOp();
+    one_hot.SetOpCode(kLiteRtOpCodeTflOneHot);
+    tflite::OneHotOptionsT one_hot_options;
+    one_hot_options.axis = -1;
+    tflite::BuiltinOptionsUnion one_hot_union;
+    one_hot_union.Set(std::move(one_hot_options));
+    litert::internal::SetTflOptions(one_hot, std::move(one_hot_union));
+    litert::internal::AttachInput(&ids, one_hot);
+    litert::internal::AttachInput(&depth_tensor, one_hot);
+    litert::internal::AttachInput(&on, one_hot);
+    litert::internal::AttachInput(&off, one_hot);
+    litert::internal::AttachOutput(&selection, one_hot);
+    ops_.push_back(&one_hot);
+
+    auto& table = graph.EmplaceTensor();
+    table.SetType(MakeRankedTensorType(form == OneHotTableForm::kFloat32
+                                           ? kLiteRtElementTypeFloat32
+                                           : kLiteRtElementTypeInt8,
+                                       {depth, columns}));
+    table.SetName("table");
+    SetWeightsFromUnownedBuffer(
+        table.Weights(),
+        litert::BufferRef<uint8_t>(table_.data(), table_.size()));
+    if (form == OneHotTableForm::kInt8PerTensor) {
+      table.SetQarams(MakePerTensorQuantization(scales_[0], /*zero_point=*/0));
+    } else if (form == OneHotTableForm::kInt8PerColumn) {
+      std::vector<int64_t> zero_points(columns, 0);
+      table.SetQarams(MakePerChannelQuantization(
+          scales_, zero_points, /*quantized_dimension=*/1, table));
+    }
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {n, columns}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& product = graph.EmplaceOp();
+    product.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT product_options;
+    tflite::BuiltinOptionsUnion product_union;
+    product_union.Set(std::move(product_options));
+    litert::internal::SetTflOptions(product, std::move(product_union));
+    litert::internal::AttachInput(&selection, product);
+    litert::internal::AttachInput(&table, product);
+    litert::internal::AttachOutput(&output, product);
+    ops_.push_back(&product);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+ private:
+  int32_t depth_;
+  float on_ = 1.0f;
+  float off_ = 0.0f;
+  std::vector<uint8_t> table_;
+  std::vector<float> scales_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
+// A fingerprint of a serialized plan (FNV-1a, 64 bits), for the lines by
+// which two builds of one graph are compared across binaries.
+inline uint64_t PlanFingerprint(const std::vector<uint8_t>& plan) {
+  uint64_t hash = 0xcbf29ce484222325ull;
+  for (const uint8_t byte : plan) {
+    hash = (hash ^ byte) * 0x100000001b3ull;
+  }
+  return hash;
+}
+
 }  // namespace litert::nvidia::flux_test
 
 #endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_FLUX_LOWERING_TEST_GRAPHS_H_

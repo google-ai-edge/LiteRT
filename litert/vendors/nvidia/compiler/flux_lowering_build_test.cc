@@ -36,6 +36,8 @@
 
 namespace {
 
+using ::litert::nvidia::EmbeddingTableKind;
+using ::litert::nvidia::EmbeddingTableKindName;
 using ::litert::nvidia::flux_test::BatchMatmulGraph;
 using ::litert::nvidia::flux_test::BatchMatmulReference;
 using ::litert::nvidia::flux_test::BlockwiseCase;
@@ -46,6 +48,9 @@ using ::litert::nvidia::flux_test::ConvolutionReference;
 using ::litert::nvidia::flux_test::DirectFp8FcCase;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedReference;
+using ::litert::nvidia::flux_test::EmbeddingLookupGraph;
+using ::litert::nvidia::flux_test::EmbeddingLookupReference;
+using ::litert::nvidia::flux_test::EmbeddingLookupVariant;
 using ::litert::nvidia::flux_test::ExpandScaledRows;
 using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
 using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
@@ -71,6 +76,10 @@ using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
 using ::litert::nvidia::flux_test::NearestResizeGraph;
 using ::litert::nvidia::flux_test::NearestResizeReference;
+using ::litert::nvidia::flux_test::OneHotTableForm;
+using ::litert::nvidia::flux_test::OneHotTableFormName;
+using ::litert::nvidia::flux_test::OneHotTableLookupGraph;
+using ::litert::nvidia::flux_test::PlanFingerprint;
 using ::litert::nvidia::flux_test::Printable;
 using ::litert::nvidia::flux_test::ResizeCase;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
@@ -200,6 +209,24 @@ TEST(FluxLoweringBuildTest, ReferenceFunctionsMatchHandValues) {
                                    /*m=*/2, /*k=*/2, /*n=*/2, /*adj_x=*/false,
                                    /*adj_y=*/true),
               ElementsAre(17.0f, 23.0f, 39.0f, 53.0f));
+
+  // EMBEDDING_LOOKUP in [[1, 2], [3, 4], [-128, 127]]: rows 2, 0 and 1 with
+  // the scales 2, 0.5 and 0.25 of those rows, and rows of zeros for the ids 3
+  // and -1.
+  const std::vector<float> lookup_values = {1.0f, 2.0f,    3.0f,
+                                            4.0f, -128.0f, 127.0f};
+  EXPECT_THAT(EmbeddingLookupReference({2, 0, 3, -1, 1}, /*rows=*/3,
+                                       /*columns=*/2, lookup_values,
+                                       {0.5f, 0.25f, 2.0f}),
+              ElementsAre(-256.0f, 254.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                          0.75f, 1.0f));
+  // One scale for the table, and none.
+  EXPECT_THAT(EmbeddingLookupReference({1, 1, 2}, /*rows=*/3, /*columns=*/2,
+                                       lookup_values, {0.5f}),
+              ElementsAre(1.5f, 2.0f, 1.5f, 2.0f, -64.0f, 63.5f));
+  EXPECT_THAT(EmbeddingLookupReference({2, 3, 0}, /*rows=*/3, /*columns=*/2,
+                                       lookup_values, {}),
+              ElementsAre(-128.0f, 127.0f, 0.0f, 0.0f, 1.0f, 2.0f));
 }
 
 // SQUARED_DIFFERENCE at the transformer shapes builds under the diffusion
@@ -1216,6 +1243,212 @@ TEST(FluxLoweringBuildTest, Fp16ConvBuildsAtHalfWeightSize) {
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_EQ(built->engine, fp16_off);
+  }
+}
+
+constexpr EmbeddingTableKind kEmbeddingTableKinds[] = {
+    EmbeddingTableKind::kFloat32, EmbeddingTableKind::kInt8PerTensor,
+    EmbeddingTableKind::kInt8PerRow};
+
+// M1: EMBEDDING_LOOKUP over a FLOAT32 table, an INT8 table with one scale and
+// an INT8 table with a scale per row (one of them 0) builds under the
+// diffusion policy in every activation mode, out of TensorRT layers alone:
+// this test has no GPU.
+TEST(FluxLoweringBuildTest, EmbeddingLookupBuildsInEveryActivationMode) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  for (const EmbeddingTableKind kind : kEmbeddingTableKinds) {
+    EmbeddingLookupVariant variant;
+    if (kind == EmbeddingTableKind::kInt8PerRow) {
+      variant.zero_scale_row = 9;
+    }
+    EmbeddingLookupGraph graph(/*n=*/8, /*rows=*/64, /*columns=*/16, kind,
+                               variant);
+    for (const char* activations : kActivationModes) {
+      SCOPED_TRACE(std::string(EmbeddingTableKindName(kind)) +
+                   ", activations " + Printable(activations));
+      ScopedTestEnv activation_mode(kActivations, activations);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_EQ(built->input_names.size(), 1u);
+      EXPECT_EQ(built->output_names.size(), 1u);
+    }
+  }
+  // A table whose columns are not a multiple of four, one row, one id.
+  for (const EmbeddingTableKind kind : kEmbeddingTableKinds) {
+    SCOPED_TRACE(EmbeddingTableKindName(kind));
+    ScopedTestEnv activation_mode(kActivations, nullptr);
+    EmbeddingLookupGraph odd(/*n=*/3, /*rows=*/5, /*columns=*/7, kind);
+    ASSERT_TRUE(odd.Supported());
+    auto built = odd.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EmbeddingLookupGraph one(/*n=*/1, /*rows=*/1, /*columns=*/1, kind);
+    ASSERT_TRUE(one.Supported());
+    auto built_one = one.Build();
+    ASSERT_TRUE(built_one.HasValue()) << built_one.Error().Message();
+  }
+}
+
+// The plan holds an INT8 table once, as FP16 integers (two bytes per
+// element), and no FP32 copy of it: [4096, 2560] with a scale per row and 256
+// ids, the shape of a text encoder's token embedding with fewer rows.
+TEST(FluxLoweringBuildTest, EmbeddingLookupInt8TableIsFp16InThePlan) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr int32_t kIds = 256;
+  constexpr int32_t kRows = 4096;
+  constexpr int32_t kColumns = 2560;
+  const size_t elements = static_cast<size_t>(kRows) * kColumns;
+  for (const EmbeddingTableKind kind :
+       {EmbeddingTableKind::kInt8PerRow, EmbeddingTableKind::kInt8PerTensor}) {
+    EmbeddingLookupGraph graph(kIds, kRows, kColumns, kind);
+    for (const char* activations : kActivationModes) {
+      SCOPED_TRACE(std::string(EmbeddingTableKindName(kind)) +
+                   ", activations " + Printable(activations));
+      ScopedTestEnv activation_mode(kActivations, activations);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"embedding_lookup %s act=%s\" "
+          "plan_bytes=%zu table_elements=%zu\n",
+          EmbeddingTableKindName(kind), Printable(activations).c_str(),
+          built->engine.size(), elements);
+      std::fflush(stdout);
+      EXPECT_GE(built->engine.size(), 2 * elements);
+      EXPECT_LE(built->engine.size(), 2 * elements + elements / 4);
+    }
+  }
+  // A FLOAT32 table is in the plan as it is.
+  EmbeddingLookupGraph float_graph(kIds, /*rows=*/1024, /*columns=*/1024,
+                                   EmbeddingTableKind::kFloat32);
+  ScopedTestEnv activation_mode(kActivations, nullptr);
+  ASSERT_TRUE(float_graph.Supported());
+  auto built = float_graph.Build();
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  const size_t float_bytes = size_t{1024} * 1024 * sizeof(float);
+  EXPECT_GE(built->engine.size(), float_bytes);
+  EXPECT_LE(built->engine.size(), float_bytes + float_bytes / 4);
+}
+
+// Every other policy keeps its answer: no INT8 table, and a FLOAT32 table as
+// the row gather plugin takes it (columns a multiple of four).
+TEST(FluxLoweringBuildTest, EmbeddingLookupIsLayersUnderDiffusionOnly) {
+  for (const char* activations : kActivationModes) {
+    ScopedTestEnv activation_mode(kActivations, activations);
+    for (const char* policy : {static_cast<const char*>(nullptr), "", "all",
+                               "safe", "gemma4", "qwen3_5"}) {
+      SCOPED_TRACE("policy " + Printable(policy) + ", activations " +
+                   Printable(activations));
+      ScopedTestEnv partition_policy(kPolicy, policy);
+      for (const EmbeddingTableKind kind : {EmbeddingTableKind::kInt8PerTensor,
+                                            EmbeddingTableKind::kInt8PerRow}) {
+        SCOPED_TRACE(EmbeddingTableKindName(kind));
+        EmbeddingLookupGraph graph(/*n=*/8, /*rows=*/64, /*columns=*/16, kind);
+        EXPECT_FALSE(graph.Supported());
+      }
+      EmbeddingLookupGraph plugin_form(/*n=*/8, /*rows=*/64, /*columns=*/16,
+                                       EmbeddingTableKind::kFloat32);
+      EXPECT_TRUE(plugin_form.Supported());
+      EmbeddingLookupGraph odd_columns(/*n=*/8, /*rows=*/64, /*columns=*/6,
+                                       EmbeddingTableKind::kFloat32);
+      EXPECT_FALSE(odd_columns.Supported());
+    }
+  }
+  // One graph through a change of policy and back: the policy of the moment
+  // decides.
+  ScopedTestEnv no_policy(kPolicy, nullptr);
+  EmbeddingLookupGraph int8_graph(/*n=*/8, /*rows=*/64, /*columns=*/16,
+                                  EmbeddingTableKind::kInt8PerRow);
+  EmbeddingLookupGraph odd_columns(/*n=*/8, /*rows=*/64, /*columns=*/6,
+                                   EmbeddingTableKind::kFloat32);
+  EXPECT_FALSE(int8_graph.Supported());
+  EXPECT_FALSE(odd_columns.Supported());
+  {
+    ScopedTestEnv partition_policy(kPolicy, "diffusion");
+    EXPECT_TRUE(int8_graph.Supported());
+    EXPECT_TRUE(odd_columns.Supported());
+  }
+  EXPECT_FALSE(int8_graph.Supported());
+  EXPECT_FALSE(odd_columns.Supported());
+}
+
+// Tables the diffusion policy does not take: scales along the columns, a zero
+// point that is not 0, INT4.
+TEST(FluxLoweringBuildTest, EmbeddingLookupDeclinesOtherTables) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  for (const char* activations : kActivationModes) {
+    SCOPED_TRACE("activations " + Printable(activations));
+    ScopedTestEnv activation_mode(kActivations, activations);
+    {
+      EmbeddingLookupVariant variant;
+      variant.scales_along_columns = true;
+      // With as many columns as rows, only the axis tells the scales apart.
+      for (const int32_t columns : {16, 64}) {
+        SCOPED_TRACE(columns);
+        EmbeddingLookupGraph graph(/*n=*/8, /*rows=*/64, columns,
+                                   EmbeddingTableKind::kInt8PerRow, variant);
+        EXPECT_FALSE(graph.Supported());
+      }
+    }
+    for (const EmbeddingTableKind kind : {EmbeddingTableKind::kInt8PerTensor,
+                                          EmbeddingTableKind::kInt8PerRow}) {
+      SCOPED_TRACE(EmbeddingTableKindName(kind));
+      EmbeddingLookupVariant variant;
+      variant.zero_point = 3;
+      EmbeddingLookupGraph graph(/*n=*/8, /*rows=*/64, /*columns=*/16, kind,
+                                 variant);
+      EXPECT_FALSE(graph.Supported());
+    }
+    {
+      EmbeddingLookupVariant variant;
+      variant.int4 = true;
+      EmbeddingLookupGraph graph(/*n=*/8, /*rows=*/64, /*columns=*/16,
+                                 EmbeddingTableKind::kInt8PerTensor, variant);
+      EXPECT_FALSE(graph.Supported());
+    }
+    // The forms next to them are taken.
+    EmbeddingLookupGraph taken(/*n=*/8, /*rows=*/64, /*columns=*/16,
+                               EmbeddingTableKind::kInt8PerRow);
+    EXPECT_TRUE(taken.Supported());
+  }
+}
+
+// The ONE_HOT -> BATCH_MATMUL row lookup of the other policies builds from the
+// layers it shares with the diffusion EMBEDDING_LOOKUP, under every policy and
+// in every activation mode, and one graph builds one plan each time. The
+// lines it prints (size and fingerprint of each plan) are for comparing two
+// builds of this test: a change that is not meant to alter this lowering
+// leaves them as they were.
+TEST(FluxLoweringBuildTest, OneHotTableLookupBuildsTheSamePlan) {
+  for (const OneHotTableForm form :
+       {OneHotTableForm::kFloat32, OneHotTableForm::kInt8PerTensor,
+        OneHotTableForm::kInt8PerColumn}) {
+    OneHotTableLookupGraph graph(/*n=*/16, /*depth=*/64, /*columns=*/24, form);
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "all", "diffusion"}) {
+      ScopedTestEnv partition_policy(kPolicy, policy);
+      for (const char* activations : kActivationModes) {
+        const std::string label = std::string(OneHotTableFormName(form)) +
+                                  " policy=" + Printable(policy) +
+                                  " act=" + Printable(activations);
+        SCOPED_TRACE(label);
+        ScopedTestEnv activation_mode(kActivations, activations);
+        ASSERT_TRUE(graph.AllOpsSupported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_FALSE(built->engine.empty());
+        auto again = graph.Build();
+        ASSERT_TRUE(again.HasValue()) << again.Error().Message();
+        EXPECT_EQ(again->engine, built->engine);
+        std::printf(
+            "FLUX_BUILD_CHECK case=\"one_hot_lookup %s\" "
+            "plan_bytes=%zu plan_fnv1a=%016llx\n",
+            label.c_str(), built->engine.size(),
+            static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+        std::fflush(stdout);
+      }
+    }
   }
 }
 

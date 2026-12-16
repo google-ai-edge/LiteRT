@@ -190,6 +190,9 @@ TEST_F(DiffusionPluginTest, SdkVersionEndsWithTheLoweringVersion) {
                                   "[0-9]+\\.[0-9]+\\.[0-9]+ "
                                   "cache-schema=[0-9]+"));
   EXPECT_EQ(SdkVersion("diffusion", nullptr), unset + suffix);
+  // The number diffusion.md states.
+  EXPECT_THAT(SdkVersion("diffusion", nullptr),
+              EndsWith(" diffusion-schema=10"));
 
   // With one, the string carries the configuration, and the version still
   // closes it.
