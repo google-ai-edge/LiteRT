@@ -981,6 +981,41 @@ cc_test(
 )
 
 cc_library(
+    name = "simplify_quantize_and_layout",
+    srcs = ["simplify_quantize_and_layout.cc"],
+    hdrs = ["simplify_quantize_and_layout.h"],
+    deps = [
+        ":fused_sdpa_cache_update_parser",
+        ":sdpa_transposed_parser",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+    ],
+)
+
+cc_test(
+    name = "simplify_quantize_and_layout_test",
+    srcs = ["simplify_quantize_and_layout_test.cc"],
+    deps = [
+        ":fused_sdpa_cache_update_parser",
+        ":simplify_quantize_and_layout",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+    ],
+)
+
+cc_library(
     name = "custom_transformations",
     srcs = ["custom_transformations.cc"],
     hdrs = ["custom_transformations.h"],
@@ -991,6 +1026,7 @@ cc_library(
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
         ":fuse_split_sdpa_cache_update",
+        ":simplify_quantize_and_layout",
         "//ml_drift_delegate/delegate:delegate_options",
         "//ml_drift_delegate/tflite:shared_const_tensor_map",
         "//tflite/c:common",
