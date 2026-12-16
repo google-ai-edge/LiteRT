@@ -122,6 +122,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:buffer_desc",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -181,7 +182,6 @@ cc_library(
     hdrs = ["conv_generic.h"],
     deps = [
         "//tflite/delegates/gpu/common:data_type",
-        "//tflite/delegates/gpu/common:gpu_info",
         "//tflite/delegates/gpu/common:operations",
         "//tflite/delegates/gpu/common:shape",
         "//tflite/delegates/gpu/common:status",
@@ -196,6 +196,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:weights_layout",
         "//tflite/delegates/gpu/common/task:work_group_picking",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -222,6 +223,8 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:util",
         "//tflite/delegates/gpu/common/task:weights_layout",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -235,6 +238,7 @@ cc_library(
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common/task:testing_util",
         "//tflite/delegates/gpu/common/task:weights_conversion",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -267,6 +271,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:weights_layout",
         "//tflite/delegates/gpu/common/task:work_group_picking",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -304,6 +309,9 @@ cc_library(
         "//tflite/delegates/gpu/common/task:weights_conversion",
         "//tflite/delegates/gpu/common/task:weights_layout",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -337,6 +345,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:weights_conversion",
         "//tflite/delegates/gpu/common/task:weights_layout",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -370,6 +379,8 @@ cc_library(
         "//tflite/delegates/gpu/common/task:weights_conversion",
         "//tflite/delegates/gpu/common/task:weights_layout",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -401,6 +412,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:tensor_desc",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -440,6 +452,7 @@ cc_library(
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common/task:testing_util",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -459,6 +472,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:tensor_desc",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -491,6 +505,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:tensor_desc",
         "//tflite/delegates/gpu/common/task:work_group_picking",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -517,6 +532,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:buffer_desc",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -667,7 +683,6 @@ cc_library(
         "//tflite/delegates/gpu/common:operations",
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common/task:testing_util",
-        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -709,7 +724,10 @@ cc_library(
         "//tflite/delegates/gpu/common/selectors:subgraph",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:any",
     ],
 )
 
@@ -735,7 +753,6 @@ cc_library(
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common:types",
         "//tflite/delegates/gpu/common/task:gpu_operation",
-        "//tflite/delegates/gpu/common/task:work_group_picking",
     ],
 )
 
@@ -746,9 +763,10 @@ cc_library(
     hdrs = ["one_hot_test_util.h"],
     deps = [
         ":one_hot",
-        "//tflite/delegates/gpu/common:operations",
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common/task:testing_util",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -818,7 +836,6 @@ cc_library(
         "//tflite/delegates/gpu/common:tensor",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:variant",
     ],
 )
 
@@ -845,8 +862,6 @@ cc_library(
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common:tensor",
         "//tflite/delegates/gpu/common/task:gpu_operation",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:variant",
     ],
 )
 
@@ -877,6 +892,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:util",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
     ],
 )
