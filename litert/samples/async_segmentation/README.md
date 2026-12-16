@@ -90,6 +90,11 @@ blaze build //litert/samples/async_segmentation:async_segmentation_npu \
 blaze build //litert/samples/async_segmentation:async_segmentation_npu_mtk \
   --config=android_arm64 \
   --nocheck_visibility
+
+# For Google Tensor NPU Build (Pixel 8 / 9 / 10 / 11)
+blaze build //litert/samples/async_segmentation:async_segmentation_npu_google_tensor \
+  --config=android_arm64 \
+  --nocheck_visibility
 ```
 
 > [!NOTE]
@@ -111,6 +116,9 @@ After building, use the local `deploy_and_run_on_android.sh` script to deploy an
 
 # For MediaTek APU (dim9400 chipset)
 ./litert/samples/async_segmentation/deploy_and_run_on_android.sh --accelerator=npu --phone=dim9400 --jit blaze-bin/
+
+# For Google Tensor NPU (pixel8, pixel9, pixel10, pixel11)
+./litert/samples/async_segmentation/deploy_and_run_on_android.sh --accelerator=npu --phone=pixel11 blaze-bin/
 ```
 The script pulls the generated final output image mask blending from the device `tmp` folder. Look for `output_segmented.png` in your current directory.
 
