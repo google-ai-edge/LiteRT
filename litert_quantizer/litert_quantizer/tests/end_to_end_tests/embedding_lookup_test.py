@@ -328,37 +328,65 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
 
   @parameterized.named_parameters(
       dict(
-          testcase_name='channelwise_drq',
+          testcase_name='min_max_channelwise_drq',
+          algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           compute_precision=_ComputePrecision.INTEGER,
           explicit_dequantize=False,
           expected_block_shape=[1, 64],
           expected_scale_shape=[16, 1],
+          expected_max_mse=2e-2,
       ),
       dict(
-          testcase_name='blockwise_32_drq',
+          testcase_name='min_max_blockwise_32_drq',
+          algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
           granularity=qtyping.QuantGranularity.BLOCKWISE_32,
           compute_precision=_ComputePrecision.INTEGER,
           explicit_dequantize=False,
           expected_block_shape=[1, 32],
           expected_scale_shape=[16, 2],
+          expected_max_mse=2e-2,
       ),
       dict(
-          testcase_name='channelwise_weight_only',
+          testcase_name='min_max_channelwise_weight_only',
+          algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           compute_precision=_ComputePrecision.FLOAT,
           explicit_dequantize=True,
           expected_block_shape=[1, 64],
           expected_scale_shape=[16, 1],
+          expected_max_mse=2e-2,
+      ),
+      dict(
+          testcase_name='octav_channelwise_drq',
+          algorithm_key=quantizer.AlgorithmName.OCTAV,
+          granularity=qtyping.QuantGranularity.CHANNELWISE,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          expected_block_shape=[1, 64],
+          expected_scale_shape=[16, 1],
+          expected_max_mse=1e-2,
+      ),
+      dict(
+          testcase_name='octav_blockwise_32_drq',
+          algorithm_key=quantizer.AlgorithmName.OCTAV,
+          granularity=qtyping.QuantGranularity.BLOCKWISE_32,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          expected_block_shape=[1, 32],
+          expected_scale_shape=[16, 2],
+          expected_max_mse=1e-2,
       ),
   )
   def test_centered_int2_embedding_lookup_end_to_end(
       self,
+      algorithm_key,
       granularity,
       compute_precision,
       explicit_dequantize,
       expected_block_shape,
       expected_scale_shape,
+      expected_max_mse,
   ):
     rng = np.random.default_rng(77)
     table = rng.normal(0.0, 0.25, size=(16, 64)).astype(np.float32)
@@ -366,7 +394,7 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
     qt.update_quantization_recipe(
         regex='.*',
         operation_name=_OpName.EMBEDDING_LOOKUP,
-        algorithm_key=quantizer.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        algorithm_key=algorithm_key,
         op_config=_OpQuantConfig(
             weight_tensor_config=_TensorQuantConfig(
                 num_bits=2,
@@ -400,7 +428,9 @@ class EmbeddingLookupTest(test_utils.BaseOpTestCase):
         np.array([[-0.5]], dtype=np.float32),
     )
 
-    self._assert_lookup_mse_below(quantized_bytes, table, max_mse=2e-2)
+    self._assert_lookup_mse_below(
+        quantized_bytes, table, max_mse=expected_max_mse
+    )
 
   def _assert_lookup_mse_below(
       self, quantized_model: bytes, table: np.ndarray, max_mse: float

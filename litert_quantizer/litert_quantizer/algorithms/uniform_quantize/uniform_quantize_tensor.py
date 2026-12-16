@@ -628,11 +628,12 @@ def tensor_zp_scale_from_min_max(
   pos_clipping_values = None if clipping_values is None else clipping_values
   neg_clipping_values = None if clipping_values is None else -clipping_values
 
-  if is_blockwise(granularity):
-    # Blockwise quantization uses float16 scale,
+  if is_blockwise(granularity) and not centered:
+    # Legacy 1-D blockwise quantization uses float16 scale,
     # with 7 bit mantissa, so the maximum scale value is 65280 and maximum
     # representable range is [-65280 * (2 ** num_bits),
     # 65280 * (2 ** num_bits - 1)].
+    # Centered INT2 stores float32 scales in BlockwiseQuantization instead.
     # Note that we have one extra value on the negative side.
     float16_max = np.broadcast_to(
         np.array(65280) * (2**num_bits - 1), max_value.shape

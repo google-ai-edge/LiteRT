@@ -954,9 +954,24 @@ class TensorUtilsTest(parameterized.TestCase):
           expected_scale=[[1.000002, 100000.0]],
           expected_zp=[[-0.5]],
       ),
+      dict(
+          testcase_name="blockwise_clipped_preserves_float32_scale",
+          min_val=np.array([[-300000.0]], dtype=np.float32),
+          max_val=np.array([[300000.0]], dtype=np.float32),
+          granularity=qtyping.QuantGranularity.BLOCKWISE_32,
+          clipping_values=np.array([[300000.0]], dtype=np.float32),
+          expected_scale=[[200000.0]],
+          expected_zp=[[-0.5]],
+      ),
   )
   def test_tensor_zp_scale_from_min_max_centered_int2(
-      self, min_val, max_val, granularity, expected_scale, expected_zp
+      self,
+      min_val,
+      max_val,
+      granularity,
+      expected_scale,
+      expected_zp,
+      clipping_values=None,
   ):
     zp, scale = uniform_quantize_tensor.tensor_zp_scale_from_min_max(
         min_val,
@@ -964,6 +979,7 @@ class TensorUtilsTest(parameterized.TestCase):
         num_bits=2,
         symmetric=True,
         granularity=granularity,
+        clipping_values=clipping_values,
         centered=True,
     )
     self.assertEqual(scale.dtype, np.float32)

@@ -428,30 +428,12 @@ def _rotate_with_diagonal_hadamard(
   )
 
 
-# Motivation for `int2_in_int4` (temporary 4-level 2-bit mid-riser emulation in
-# INT4):
-# Standard symmetric 2-bit quantization (`num_bits=2, symmetric=True`) in
-# LiteRT/TFLite uses the grid `{-2, -1, 0, +1} * scale` with `scale = clip` (so
-# `-2` is only reached below `-1.5 * clip`, leaving effectively 3 levels
-# `{-1, 0, +1} * scale` within `[-clip, clip]` to preserve `zero_point=0`),
-# which places a wide deadzone bin at zero and incurs high quantization error on
-# continuous Hadamard/Kronecker-rotated weight distributions that peak near zero
-# (~30% higher Relative RMSE / ~2x higher MSE than a 4-level symmetric grid). A
-# 4-level symmetric mid-riser codebook `{-1.5, -0.5, +0.5, +1.5} * delta` uses
-# all 4 states symmetrically around zero without a zero bin.
-#
-# Because TFLite/LiteRT FlatBuffers and runtime kernels (`XNNPACK`, CPU, GPU)
-# do not yet implement native 2-bit mid-riser unpacking and dequantization,
-# `int2_in_int4=True` is a temporary evaluation/emulation mode that encodes the
-# 4 mid-riser levels as odd integers `{-3, -1, +1, +3}` with half-step scale
-# `scale = delta / 2 = clip / 4` (`{-3, -1, +1, +3} * scale =
-# {-1.5, -0.5, +0.5, +1.5} * delta`) inside a standard signed `INT4` container
-# (`num_bits=4, symmetric=True, zero_point=0`). This enables end-to-end
-# accuracy evaluation and mixed-precision (`W2`/`W4`/`W8`) bit-allocation recipe
-# prototyping on existing `INT4` kernels before dedicated 2-bit mid-riser
-# kernels land. Because weights remain stored in `INT4` containers during this
-# emulation, `int2_in_int4=True` provides no FlatBuffer file size or runtime
-# memory reduction over `INT4`.
+# `int2_in_int4=True` encodes the 4-level mid-riser grid {-1.5, -0.5, 0.5, 1.5}
+# (centered INT2 with zero_point=-0.5) as odd INT4 codes {-3, -1, +1, +3}
+# (scale = clip / 4, zero_point = 0) for delegates such as XNNPACK that support
+# INT4 but not centered INT2 (BlockwiseQuantization). Because weights remain in
+# INT4 containers, it provides no FlatBuffer storage reduction over INT4. See
+# `hadamard_rotation.md` section 2.2 for details.
 
 
 def _quantize_mse_chunk(
@@ -590,10 +572,20 @@ def get_tensor_quant_params(
 
   Args:
     op_info: Aggregated information about the op (e.g., quantization config).
-    tensor_quant_config: The quantization config for the tensor.
+    tensor_quant_config: The quantization config for the tensor. Supports
+      `algorithm_params={'centered': True}` (default `False`) when `num_bits=2`,
+      `symmetric=True`, and `scale_refinement='none'` to quantize rotated
+      weights onto the centered 2-bit mid-riser grid `{-1.5, -0.5, 0.5, 1.5} *
+      scale` (`{-2, -1, 0, 1}` with `zero_point=-0.5`), as well as
+      `algorithm_params={'int2_in_int4': True}` when `num_bits=4` and
+      `symmetric=True`.
     tensor_content: The content of the tensor. When None, it means the tensor is
       not a weight tensor (e.g. static quantization).
     tensor_qsv: A dictionary containing the min/max of the tensor.
+
+  Returns:
+    The computed `UniformQuantParams`, including `hadamard` rotation metadata
+    and quantized tensor data.
 
   Raises:
     ValueError: If the blockwise quantization is requested.
@@ -604,6 +596,10 @@ def get_tensor_quant_params(
       less than 2.
     ValueError: If `int2_in_int4` is not a boolean or is enabled without
       symmetric 4-bit quantization.
+    ValueError: If `centered` is not a boolean or is enabled without symmetric
+      2-bit quantization.
+    ValueError: If `scale_refinement` is not in `VALID_SCALE_REFINEMENTS`, or
+      if `scale_refinement="mse_grid"` is used with centered INT2.
   """
   if tensor_content is None:
     raise ValueError("Hadamard rotation is only supported for weight tensors.")
@@ -640,7 +636,7 @@ def get_tensor_quant_params(
       sizing_mode=alg_params.get("sizing_mode", SizingMode.MIN_COMPUTE),
   )
 
-  # Get the quantized values of the rotated tensor (validates int2_in_int4).
+  # Quantize the rotated tensor (validates int2_in_int4 and centered).
   qparams = octav.get_tensor_quant_params(
       op_info, tensor_quant_config, w_rotated, tensor_qsv
   )
@@ -650,6 +646,11 @@ def get_tensor_quant_params(
     raise ValueError(
         f"Unsupported scale_refinement: {scale_refinement!r}. Expected one of"
         f" {VALID_SCALE_REFINEMENTS}."
+    )
+  if scale_refinement == "mse_grid" and not np.all(qparams.zero_point == 0):
+    raise ValueError(
+        'scale_refinement="mse_grid" does not support centered INT2 yet.'
+        ' Set scale_refinement="none".'
     )
   if scale_refinement == "mse_grid":
     qparams = _refine_quant_params_mse(
