@@ -1891,7 +1891,12 @@ cc_test(
     }),
     deps = [
         ":flux_lowering_test_graphs",
+        ":tensorrt_graph_builder",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model:model_load",
         "//litert/vendors/nvidia:tensorrt_logger",
+        "@com_google_absl//absl/flags:flag",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

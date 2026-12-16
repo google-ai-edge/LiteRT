@@ -26,15 +26,26 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
+#include "litert/c/internal/litert_compiler_context.h"
+#include "litert/compiler/cc/litert_model.h"
+#include "litert/core/model/model_load.h"
 #include "litert/vendors/nvidia/compiler/flux_lowering_test_graphs.h"
+#include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
+
+ABSL_FLAG(std::string, known_answer_dir, "",
+          "Directory containing known-answer .tflite, .input.npy, and "
+          ".output.npy files; tests are skipped when empty.");
 
 namespace {
 
@@ -1138,6 +1149,158 @@ TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
     CheckAgainstReference("fold_int8_fc hybrid 16x256x256", actual, hybrid_ref,
                           kFp16RelTol);
   }
+}
+
+// Loads a C-order float32 (.npy v1.0 or v2.0, '<f4') array into `out`.
+bool LoadFloat32Npy(const std::filesystem::path& path,
+                    std::vector<float>* out, std::string* error) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) {
+    *error = "cannot open " + path.string();
+    return false;
+  }
+  const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),
+                                   std::istreambuf_iterator<char>());
+  if (bytes.size() < 10 || std::memcmp(bytes.data(), "\x93NUMPY", 6) != 0) {
+    *error = "invalid NPY magic in " + path.string();
+    return false;
+  }
+  const uint8_t major = bytes[6];
+  size_t header_offset = 0;
+  size_t header_len = 0;
+  if (major == 1) {
+    header_offset = 10;
+    header_len = static_cast<size_t>(bytes[8]) |
+                 (static_cast<size_t>(bytes[9]) << 8);
+  } else if (major == 2) {
+    if (bytes.size() < 12) {
+      *error = "truncated NPY v2 header in " + path.string();
+      return false;
+    }
+    header_offset = 12;
+    header_len = static_cast<size_t>(bytes[8]) |
+                 (static_cast<size_t>(bytes[9]) << 8) |
+                 (static_cast<size_t>(bytes[10]) << 16) |
+                 (static_cast<size_t>(bytes[11]) << 24);
+  } else {
+    *error = "unsupported NPY version in " + path.string();
+    return false;
+  }
+  const size_t data_offset = header_offset + header_len;
+  if (data_offset > bytes.size()) {
+    *error = "truncated NPY header payload in " + path.string();
+    return false;
+  }
+  const std::string header(
+      reinterpret_cast<const char*>(bytes.data() + header_offset), header_len);
+  if (header.find("'<f4'") == std::string::npos ||
+      header.find("'fortran_order': False") == std::string::npos) {
+    *error = "expected C-order <f4 NPY in " + path.string() + ": " + header;
+    return false;
+  }
+  const size_t payload_bytes = bytes.size() - data_offset;
+  if (payload_bytes == 0 || payload_bytes % sizeof(float) != 0) {
+    *error = "unexpected NPY float32 byte size in " + path.string();
+    return false;
+  }
+  out->resize(payload_bytes / sizeof(float));
+  std::memcpy(out->data(), bytes.data() + data_offset, payload_bytes);
+  return true;
+}
+
+void RunKnownAnswerCase(const std::string& name, bool gate) {
+  const std::string dir = absl::GetFlag(FLAGS_known_answer_dir);
+  if (dir.empty()) {
+    GTEST_SKIP() << "--known_answer_dir is not set";
+  }
+  const std::filesystem::path base(dir);
+  const std::filesystem::path tflite_path = base / (name + ".tflite");
+  const std::filesystem::path input_path = base / (name + ".input.npy");
+  const std::filesystem::path output_path = base / (name + ".output.npy");
+
+  std::vector<float> input;
+  std::vector<float> reference;
+  std::string npy_error;
+  ASSERT_TRUE(LoadFloat32Npy(input_path, &input, &npy_error)) << npy_error;
+  ASSERT_TRUE(LoadFloat32Npy(output_path, &reference, &npy_error)) << npy_error;
+
+  auto model = litert::internal::LoadModelFromFile(tflite_path.string());
+  ASSERT_TRUE(model.HasValue()) << tflite_path.string();
+  ASSERT_GE((*model)->NumSubgraphs(), 1u);
+
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
+                                            &(*model)->Subgraph(0));
+  for (const auto& op : subgraph.Ops()) {
+    const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
+    if (gate) {
+      ASSERT_TRUE(supported) << name << " unsupported op";
+    } else if (!supported) {
+      std::printf("FLUX_GPU_CHECK case=\"known_answer/%s\" report_only=1 "
+                  "status=unsupported_op\n",
+                  name.c_str());
+      std::fflush(stdout);
+      return;
+    }
+  }
+  auto built = litert::nvidia::BuildTensorRtEngine(subgraph);
+  if (!built.HasValue()) {
+    if (gate) {
+      FAIL() << name << ": " << built.Error().Message();
+    }
+    std::printf("FLUX_GPU_CHECK case=\"known_answer/%s\" report_only=1 "
+                "status=build_failed msg=\"%s\"\n",
+                name.c_str(), built.Error().Message().c_str());
+    std::fflush(stdout);
+    return;
+  }
+
+  std::vector<float> actual;
+  RunFloatEngine(*built, {input}, reference.size(), &actual);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+  const std::string label = "known_answer/" + name;
+  constexpr float kKnownAnswerRelTol = 1e-3f;
+  if (gate) {
+    CheckAgainstReference(label, actual, reference, kKnownAnswerRelTol);
+    return;
+  }
+  ASSERT_EQ(actual.size(), reference.size()) << label;
+  size_t non_finite = 0;
+  float max_abs_ref = 0.0f;
+  float max_abs_err = 0.0f;
+  for (size_t i = 0; i < reference.size(); ++i) {
+    max_abs_ref = std::max(max_abs_ref, std::fabs(reference[i]));
+    if (!std::isfinite(actual[i])) {
+      ++non_finite;
+      continue;
+    }
+    max_abs_err = std::max(max_abs_err, std::fabs(actual[i] - reference[i]));
+  }
+  const float rel_err = max_abs_ref > 0.0f ? max_abs_err / max_abs_ref : 0.0f;
+  std::printf(
+      "FLUX_GPU_CHECK case=\"%s\" report_only=1 max_abs_ref=%.6g "
+      "max_abs_err=%.6g rel_err=%.6g limit=%.6g non_finite=%zu\n",
+      label.c_str(), max_abs_ref, max_abs_err, rel_err, kKnownAnswerRelTol,
+      non_finite);
+  std::fflush(stdout);
+}
+
+TEST(FluxLoweringGpuTest, KnownAnswerFp16ConstantFc) {
+  RunKnownAnswerCase("ka_fc_fp16", /*gate=*/true);
+}
+
+TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerTensorFc) {
+  RunKnownAnswerCase("ka_fc_fp8_w_pertensor", /*gate=*/true);
+}
+
+TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerChannelFc) {
+  RunKnownAnswerCase("ka_fc_fp8_w_perchannel", /*gate=*/true);
+}
+
+TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {
+  RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/false);
 }
 
 }  // namespace
