@@ -31,6 +31,7 @@ from litert_quantizer import quantizer
 from litert_quantizer.algorithms.uniform_quantize import naive_min_max_quantize
 from litert_quantizer.utils import recipe_utils
 from litert_quantizer.utils import test_utils
+from litert_quantizer.utils import tfl_flatbuffer_utils
 from litert_quantizer.utils import tfl_interpreter_utils
 
 _ComputePrecision = qtyping.ComputePrecision
@@ -497,6 +498,29 @@ class QuantizerTest(parameterized.TestCase):
         default_policy.DEFAULT_CONFIG_CHECK_POLICY,
     )
 
+  def _run_a8w8_srq_pass(
+      self, input_model_path: str, mode: _CalibrationMode
+  ) -> tuple[
+      quantizer.QuantizationResult, dict[str, list[dict[str, np.ndarray]]]
+  ]:
+    srq_recipe_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH) / 'recipes/default_a8w8_recipe.json'
+    )
+    srq_quantizer = quantizer.Quantizer(input_model_path)
+    srq_quantizer.load_quantization_recipe(srq_recipe_path)
+    representative_dataset = (
+        tfl_interpreter_utils.create_random_normal_input_data(
+            input_model_path, num_samples=1
+        )
+    )
+    calibration_result = srq_quantizer.calibrate(
+        representative_dataset, mode=mode
+    )
+    srq_result = srq_quantizer.quantize(calibration_result)
+    srq_model_path = str(pathlib.Path(self._tmp_save_path) / 'srq_model.tflite')
+    srq_result.export_model(srq_model_path)
+    return srq_result, representative_dataset
+
   @parameterized.parameters(
       _CalibrationMode.CALIBRATION_PRESERVE_ALL_TENSORS,
       _CalibrationMode.CALIBRATION_PROFILER_BASED,
@@ -514,22 +538,100 @@ class QuantizerTest(parameterized.TestCase):
     drq_model_path = str(pathlib.Path(self._tmp_save_path) / 'drq_model.tflite')
     drq_result.export_model(drq_model_path)
 
-    srq_recipe_path = str(
-        pathlib.Path(TEST_DATA_PREFIX_PATH) / 'recipes/default_a8w8_recipe.json'
+    self._run_a8w8_srq_pass(drq_model_path, mode)
+
+  @parameterized.parameters(
+      _CalibrationMode.CALIBRATION_PRESERVE_ALL_TENSORS,
+      _CalibrationMode.CALIBRATION_PROFILER_BASED,
+  )
+  def test_two_pass_quantization_with_centered_int2_and_srq_succeeds(
+      self, mode
+  ):
+    pass1_quantizer = quantizer.Quantizer(self._test_model_path)
+    pass1_quantizer.update_quantization_recipe(
+        regex='.*',
+        operation_name=_TFLOpName.FULLY_CONNECTED,
+        algorithm_key=_AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        op_config=qtyping.OpQuantizationConfig(
+            weight_tensor_config=_TensorQuantConfig(
+                num_bits=2,
+                granularity=qtyping.QuantGranularity.CHANNELWISE,
+                algorithm_params={'centered': True},
+            ),
+            compute_precision=_ComputePrecision.INTEGER,
+        ),
     )
-    srq_quantizer = quantizer.Quantizer(drq_model_path)
-    srq_quantizer.load_quantization_recipe(srq_recipe_path)
-    representative_dataset = (
-        tfl_interpreter_utils.create_random_normal_input_data(
-            drq_model_path, num_samples=1
-        )
+    pass1_result = pass1_quantizer.quantize()
+    pass1_model_path = str(
+        pathlib.Path(self._tmp_save_path) / 'centered_int2_model.tflite'
     )
-    calibration_result = srq_quantizer.calibrate(
-        representative_dataset, mode=mode
+    pass1_result.export_model(pass1_model_path)
+
+    srq_result, representative_dataset = self._run_a8w8_srq_pass(
+        pass1_model_path, mode
     )
-    srq_result = srq_quantizer.quantize(calibration_result)
-    srq_model_path = str(pathlib.Path(self._tmp_save_path) / 'srq_model.tflite')
-    srq_result.export_model(srq_model_path)
+
+    pass1_model = tfl_flatbuffer_utils.read_model(pass1_result.quantized_model)
+    srq_model = tfl_flatbuffer_utils.read_model(srq_result.quantized_model)
+    pass1_subgraph = pass1_model.subgraphs[0]
+    srq_subgraph = srq_model.subgraphs[0]
+    pass1_tensors = {
+        tfl_flatbuffer_utils.get_tensor_name(t): t
+        for t in pass1_subgraph.tensors
+    }
+    srq_fc_ops = [
+        op
+        for op in srq_subgraph.operators
+        if srq_model.operatorCodes[op.opcodeIndex].builtinCode
+        == qtyping.BuiltinOperator.FULLY_CONNECTED
+    ]
+    self.assertLen(srq_fc_ops, 2)
+
+    for fc_op in srq_fc_ops:
+      srq_weight = srq_subgraph.tensors[fc_op.inputs[1]]
+      weight_name = tfl_flatbuffer_utils.get_tensor_name(srq_weight)
+      pass1_weight = pass1_tensors[weight_name]
+      self.assertEqual(srq_weight.type, qtyping.TensorType.INT2)
+      self.assertEqual(
+          srq_weight.quantization.detailsType,
+          qtyping.QuantizationDetails.BlockwiseQuantization,
+      )
+      self.assertEqual(
+          bytes(srq_model.buffers[srq_weight.buffer].data),
+          bytes(pass1_model.buffers[pass1_weight.buffer].data),
+      )
+      zp_tensor = srq_subgraph.tensors[
+          srq_weight.quantization.details.zeroPoints
+      ]
+      self.assertEqual(
+          tfl_flatbuffer_utils.get_tensor_name(zp_tensor),
+          f'{weight_name}_zero_points',
+      )
+      zp_data = tfl_flatbuffer_utils.get_tensor_data(
+          zp_tensor, srq_model.buffers
+      )
+      np.testing.assert_array_equal(
+          zp_data,
+          np.array([[-0.5]], dtype=np.float32),
+      )
+
+    fc_with_bias = srq_fc_ops[0]
+    bias_tensor = srq_subgraph.tensors[fc_with_bias.inputs[2]]
+    bias_name = tfl_flatbuffer_utils.get_tensor_name(bias_tensor)
+    self.assertEqual(pass1_tensors[bias_name].type, qtyping.TensorType.FLOAT32)
+    self.assertEqual(bias_tensor.type, qtyping.TensorType.INT32)
+    self.assertIsNotNone(bias_tensor.quantization.scale)
+
+    interpreter = tfl_interpreter_utils.create_tfl_interpreter(
+        srq_result.quantized_model
+    )
+    outputs = tfl_interpreter_utils.invoke_interpreter_signature(
+        interpreter, representative_dataset['serving_default'][0]
+    )
+    self.assertNotEmpty(outputs)
+    for output_value in outputs.values():
+      self.assertEqual(output_value.shape, (1, 10))
+      self.assertTrue(np.all(np.isfinite(output_value)))
 
 
 class QuantizerBytearrayInputs(absltest.TestCase):
