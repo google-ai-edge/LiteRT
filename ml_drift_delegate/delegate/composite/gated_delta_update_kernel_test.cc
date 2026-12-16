@@ -886,6 +886,124 @@ TEST(GatedDeltaNetCodegenTest, LinkedElementwiseOutput) {
   }
 }
 
+TEST(GatedDeltaNetCodegenTest, SharedMemLoopEndBarrier) {
+  constexpr absl::string_view kBarrier = "ucl::SyncThreads<WorkGroup, Local>();";
+  const GdnTestCase test_case{.head_v_dim = 128, .seq_len = 8};
+  const auto attr = MakeAttributes(test_case);
+  const int key_dim = attr.num_k_heads * attr.head_k_dim;
+  const int value_dim = attr.num_v_heads * attr.head_v_dim;
+  const auto storage = ::ml_drift::TensorStorageType::kBuffer;
+  const auto f32 = ::ml_drift::DataType::kFloat32;
+
+  for (const ::ml_drift::GpuInfo& gpu_info : MakeAllBackendWave32GpuInfos()) {
+    for (::ml_drift::DataType data_type :
+         {::ml_drift::DataType::kFloat16, ::ml_drift::DataType::kFloat32}) {
+      // Block-mode shared-memory prefill recurrence must use single-buffered
+      // workgroup scratch arrays and synchronize after raw_out.Write before the
+      // next token iteration begins.
+      ::ml_drift::OperationDef rec_def;
+      rec_def.src_tensors = {
+          MakeDesc(data_type, storage,
+                   ::ml_drift::BHWC(1, 1, test_case.seq_len,
+                                    2 * key_dim + value_dim)),
+          MakeDesc(f32, storage,
+                   ::ml_drift::BHWC(1, 1, test_case.seq_len, 2 * key_dim)),
+          MakeDesc(f32, storage,
+                   ::ml_drift::BHWC(1, 1, test_case.seq_len,
+                                    4 * attr.num_v_heads)),
+      };
+      rec_def.dst_tensors = {
+          MakeDesc(f32, storage,
+                   ::ml_drift::BHWC(1, 1, test_case.seq_len, value_dim)),
+          MakeDesc(f32, storage,
+                   ::ml_drift::BHWC(1, attr.num_v_heads, attr.head_k_dim,
+                                    attr.head_v_dim)),
+      };
+      ASSERT_OK_AND_ASSIGN(
+          auto rec_op, CreateGatedDeltaNetRecurrence(rec_def, attr, gpu_info,
+                                                     /*use_wave_ops=*/false));
+      EXPECT_TRUE(absl::StrContains(rec_op->code_, "scratch_kv[64]"));
+      EXPECT_TRUE(absl::StrContains(rec_op->code_, "scratch_sq[64]"));
+      EXPECT_TRUE(absl::StrContains(rec_op->code_, "scratch_kq[32]"));
+      EXPECT_FALSE(absl::StrContains(rec_op->code_, "t % 2"));
+      const size_t raw_write_pos = rec_op->code_.find("args.raw_out.Write(");
+      ASSERT_NE(raw_write_pos, std::string::npos);
+      const size_t if_close_pos = rec_op->code_.find('}', raw_write_pos);
+      ASSERT_NE(if_close_pos, std::string::npos);
+      const size_t loop_close_pos = rec_op->code_.find('}', if_close_pos + 1);
+      ASSERT_NE(loop_close_pos, std::string::npos);
+      const size_t loop_end_barrier_pos =
+          rec_op->code_.find(kBarrier, if_close_pos + 1);
+      EXPECT_NE(loop_end_barrier_pos, std::string::npos);
+      EXPECT_LT(loop_end_barrier_pos, loop_close_pos);
+      ASSERT_OK(rec_op->AssembleCode(gpu_info));
+
+      // Standalone gated_delta_update shared-memory shader (mode=2) must also
+      // synchronize after output.Write before reusing scratch memory on the
+      // next token iteration, for both D_k = 128 (q_slices == 32) and D_k = 64.
+      for (int head_k_dim : {128, 64}) {
+        ::ml_drift::OperationDef op_def;
+        op_def.src_tensors = {
+            MakeDesc(data_type, storage,
+                     ::ml_drift::BHWC(1, kNumKHeads, 4, head_k_dim)),
+            MakeDesc(data_type, storage,
+                     ::ml_drift::BHWC(1, kNumKHeads, 4, head_k_dim)),
+            MakeDesc(data_type, storage, ::ml_drift::BHWC(1, 4, 4, 128)),
+            MakeDesc(data_type, storage, ::ml_drift::BHWC(1, 1, 4, 4)),
+            MakeDesc(data_type, storage, ::ml_drift::BHWC(1, 1, 4, 4)),
+        };
+        op_def.dst_tensors = {
+            MakeDesc(data_type, storage, ::ml_drift::BHWC(1, 4, 4, 128)),
+            MakeDesc(f32, storage, ::ml_drift::BHWC(1, 4, head_k_dim, 128)),
+        };
+        ::ml_drift::GpuModelBuilder builder(
+            gpu_info, ::ml_drift::GpuModelBuilderOptions());
+        std::vector<::ml_drift::ir::IrTensor> ir_inputs;
+        ir_inputs.reserve(op_def.src_tensors.size());
+        std::vector<const ::ml_drift::ir::IrTensor*> ir_input_ptrs;
+        for (const auto& src_desc : op_def.src_tensors) {
+          const auto handle = builder.AddTensor(src_desc);
+          ir_inputs.emplace_back(handle.id);
+          ir_inputs.back().desc = src_desc;
+          ir_input_ptrs.push_back(&ir_inputs.back());
+        }
+        std::vector<::ml_drift::ir::IrTensor> ir_outputs;
+        ir_outputs.reserve(op_def.dst_tensors.size());
+        std::vector<const ::ml_drift::ir::IrTensor*> ir_output_ptrs;
+        for (const auto& dst_desc : op_def.dst_tensors) {
+          const auto handle = builder.AddTensor(dst_desc);
+          ir_outputs.emplace_back(handle.id);
+          ir_outputs.back().desc = dst_desc;
+          ir_output_ptrs.push_back(&ir_outputs.back());
+        }
+        ::ml_drift::ir::IrOp ir_op(0);
+        GatedDeltaUpdateAttributes non_block_attr;
+        non_block_attr.mode = 2;
+        ir_op.attr = non_block_attr;
+        ASSERT_OK(CreateGatedDeltaUpdateFromIrOp(op_def, ir_input_ptrs,
+                                                 ir_output_ptrs, ir_op,
+                                                 &gpu_info, &builder));
+        ::ml_drift::GPUOperation* non_block_op =
+            builder.GetLastGpuOperation().get();
+        const size_t out_write_pos =
+            non_block_op->code_.find("args.output.Write(");
+        ASSERT_NE(out_write_pos, std::string::npos);
+        const size_t non_block_if_close_pos =
+            non_block_op->code_.find('}', out_write_pos);
+        ASSERT_NE(non_block_if_close_pos, std::string::npos);
+        const size_t non_block_loop_close_pos =
+            non_block_op->code_.find('}', non_block_if_close_pos + 1);
+        ASSERT_NE(non_block_loop_close_pos, std::string::npos);
+        const size_t non_block_barrier_pos =
+            non_block_op->code_.find(kBarrier, non_block_if_close_pos + 1);
+        EXPECT_NE(non_block_barrier_pos, std::string::npos);
+        EXPECT_LT(non_block_barrier_pos, non_block_loop_close_pos);
+        ASSERT_OK(non_block_op->AssembleCode(gpu_info));
+      }
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     GatedDeltaNetTestSuite, GatedDeltaNetTest,
     Combine(ValuesIn({::ml_drift::CalculationsPrecision::kF32,

@@ -754,7 +754,7 @@ MAIN_FUNCTION($0) {
 }
 )";
 
-// Shared memory-based shader (single-phase 2-barrier reduction for OpenCL /
+// Shared memory-based shader (single-phase 3-barrier reduction for OpenCL /
 // WebGPU without 32-lane subgroups, or when D_k > 512 exceeds the 4-round
 // per-thread register budget of a single 32-lane subgroup).
 //
@@ -876,6 +876,7 @@ MAIN_FUNCTION($0) {
 //       float4 out_sum = sq_sum + delta_slice * ucl::Init<float4>(kq_sum);
 //       args.output.Write(ucl::Convert<float4>(out_sum), t, h, v_slice, b);
 //     }
+//     ucl::SyncThreads<WorkGroup, Local>();
 //   }
 //
 //   if (k_slice == 0) {
@@ -977,6 +978,7 @@ MAIN_FUNCTION($0) {
     s3 = s3 + delta_slice * ucl::Init<StateType>(k_val.w);
 
     SHARED_REDUCE_ATTN_OUT
+    ucl::SyncThreads<WorkGroup, Local>();
   }
 
   ZERO_PAD_TAIL_STEP
@@ -1387,7 +1389,7 @@ CreateGatedDeltaUpdate(const ::ml_drift::OperationDef& definition, int mode,
 //     2. `kGatedDeltaNetPackedPrefillShader` (four lanes per value row),
 //        `kGatedDeltaNetPrefillShader` (32-lane wave shuffles, V_TILE = 4) or
 //        `kGatedDeltaNetSharedMemShader` (64-thread workgroup-memory
-//        reductions, V_TILE = 2, double-buffered 2 barriers per token) updates
+//        reductions, V_TILE = 2, 3 barriers per token) updates
 //        the recurrent state and writes the un-normalized output in float32.
 //     3. `kGatedDeltaNetNormShader` applies the gated RMSNorm x SiLU(z).
 
@@ -1834,9 +1836,9 @@ MAIN_FUNCTION($0) {
 // lane hardware wave on Adreno or two 32-lane subgroups) per (2 v_slices, value
 // head); thread `tid` owns rows 4 * (tid % 32) .. +3 of `v_slice =
 // group_id_x * 2 + (tid / 32)` (4 float4 state registers per thread).
-// Double-buffering the 1D workgroup scratch arrays by `t % 2` keeps every
-// token step to 2 barriers in uniform control flow while avoiding write-after-
-// read hazards across iterations.
+// Single-buffered workgroup scratch arrays with an end-of-iteration barrier
+// (3 barriers per token in uniform control flow) avoid cross-iteration
+// write-after-read hazards and Adreno 7xx OpenCL local-memory corruption.
 constexpr char kGatedDeltaNetSharedMemShader[] = R"(
 MAIN_FUNCTION($0) {
   int tid = ucl::GetLocalId<0>();
@@ -1850,9 +1852,10 @@ MAIN_FUNCTION($0) {
   int k_in_slice = K_SLICE_OFFSET + q_in_slice;
   int v_in_slice = V_SLICE_OFFSET + h * HEAD_V_DIM_SLICES + v_slice;
   int out_slice = h * HEAD_V_DIM_SLICES + v_slice;
-  __local float4 scratch_kv[128];
-  __local float4 scratch_sq[128];
-  __local float scratch_kq[64];
+  __local float4 scratch_kv[64];
+  __local float4 scratch_sq[64];
+  __local float scratch_kq[32];
+  int sh_base = v_local * 32;
   int k_base = lane * 4;
   float4 s0 = ucl::Convert<float4>(args.recurrent_state_out.Read(k_base + 0, h, v_slice, b));
   float4 s1 = ucl::Convert<float4>(args.recurrent_state_out.Read(k_base + 1, h, v_slice, b));
@@ -1878,15 +1881,12 @@ MAIN_FUNCTION($0) {
     s1 = s1 * decay_vec;
     s2 = s2 * decay_vec;
     s3 = s3 * decay_vec;
-    int buf = t % 2;
-    int sh_base = (buf * 2 + v_local) * 32;
-    int kq_base = buf * 32;
     scratch_kv[sh_base + lane] = s0 * ucl::Init<float4>(k_val.x) + s1 * ucl::Init<float4>(k_val.y) +
                                  s2 * ucl::Init<float4>(k_val.z) + s3 * ucl::Init<float4>(k_val.w);
     scratch_sq[sh_base + lane] = s0 * ucl::Init<float4>(q_val.x) + s1 * ucl::Init<float4>(q_val.y) +
                                  s2 * ucl::Init<float4>(q_val.z) + s3 * ucl::Init<float4>(q_val.w);
     if (v_local == 0) {
-      scratch_kq[kq_base + lane] = dot(k_val, q_val);
+      scratch_kq[lane] = dot(k_val, q_val);
     }
     ucl::SyncThreads<WorkGroup, Local>();
     // Fold the 32 partial sums per v_local into 8 (lanes 0..7 add +8, +16, +24).
@@ -1895,9 +1895,7 @@ MAIN_FUNCTION($0) {
       scratch_kv[idx] += scratch_kv[idx + 8] + scratch_kv[idx + 16] + scratch_kv[idx + 24];
       scratch_sq[idx] += scratch_sq[idx + 8] + scratch_sq[idx + 16] + scratch_sq[idx + 24];
       if (v_local == 0) {
-        int kq_idx = kq_base + lane;
-        scratch_kq[kq_idx] += scratch_kq[kq_idx + 8] + scratch_kq[kq_idx + 16] +
-                              scratch_kq[kq_idx + 24];
+        scratch_kq[lane] += scratch_kq[lane + 8] + scratch_kq[lane + 16] + scratch_kq[lane + 24];
       }
     }
     ucl::SyncThreads<WorkGroup, Local>();
@@ -1913,12 +1911,12 @@ MAIN_FUNCTION($0) {
       float4 sq_sum = scratch_sq[sh_base + 0] + scratch_sq[sh_base + 1] + scratch_sq[sh_base + 2] +
                       scratch_sq[sh_base + 3] + scratch_sq[sh_base + 4] + scratch_sq[sh_base + 5] +
                       scratch_sq[sh_base + 6] + scratch_sq[sh_base + 7];
-      float kq_sum = scratch_kq[kq_base + 0] + scratch_kq[kq_base + 1] + scratch_kq[kq_base + 2] +
-                     scratch_kq[kq_base + 3] + scratch_kq[kq_base + 4] + scratch_kq[kq_base + 5] +
-                     scratch_kq[kq_base + 6] + scratch_kq[kq_base + 7];
+      float kq_sum = scratch_kq[0] + scratch_kq[1] + scratch_kq[2] + scratch_kq[3] +
+                     scratch_kq[4] + scratch_kq[5] + scratch_kq[6] + scratch_kq[7];
       float4 attn_out = sq_sum + delta_slice * ucl::Init<float4>(kq_sum);
       args.raw_out.Write(attn_out, t, 0, out_slice, b);
     }
+    ucl::SyncThreads<WorkGroup, Local>();
   }
   args.recurrent_state_out.Write(s0, k_base + 0, h, v_slice, b);
   args.recurrent_state_out.Write(s1, k_base + 1, h, v_slice, b);
