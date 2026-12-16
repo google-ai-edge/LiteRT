@@ -616,6 +616,93 @@ inline float Fp8E4M3FnBitsToFloat(uint8_t bits) {
   return (bits & 0x80u) != 0 ? -magnitude : magnitude;
 }
 
+// Candidate switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS=1
+// dequantizes blockwise INT4 FC weights to dense FP16 on the host and lowers
+// them through the FP16 product path instead of TensorRT's block-scaled INT4
+// dequantize.
+inline constexpr char kDiffusionDenseWeightsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS";
+
+inline bool UseDiffusionDenseWeights(const char* policy, bool fp16_activations,
+                                     const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// Rounds `value` to IEEE-754 binary16 (FLOAT16) using round-to-nearest-even.
+inline uint16_t FloatToHalfBits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint32_t sign = (bits >> 16) & 0x8000u;
+  const uint32_t exp = (bits >> 23) & 0xFFu;
+  const uint32_t man = bits & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    if (man == 0) {
+      return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    const uint32_t payload = (man >> 13) | (man != 0 ? 1u : 0u);
+    return static_cast<uint16_t>(sign | 0x7E00u | payload);
+  }
+  const int e = static_cast<int>(exp) - 127;
+  if (e > 15) {
+    return static_cast<uint16_t>(sign | 0x7C00u);
+  }
+  if (e >= -14) {
+    uint32_t half_exp = static_cast<uint32_t>(e + 15);
+    uint32_t half_man = man >> 13;
+    const uint32_t rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_man & 1u) != 0)) {
+      ++half_man;
+      if (half_man == 0x400u) {
+        half_man = 0;
+        ++half_exp;
+      }
+    }
+    return static_cast<uint16_t>(sign | (half_exp << 10) | half_man);
+  }
+  if (e >= -25) {
+    const uint32_t sig = 0x800000u | man;
+    const int shift = -1 - e;  // 14..24
+    uint32_t half_man = sig >> shift;
+    const uint32_t half_bit = uint32_t{1} << (shift - 1);
+    const uint32_t rem = sig & ((uint32_t{1} << shift) - 1u);
+    if (rem > half_bit || (rem == half_bit && (half_man & 1u) != 0)) {
+      ++half_man;
+    }
+    return static_cast<uint16_t>(sign | half_man);
+  }
+  return static_cast<uint16_t>(sign);
+}
+
+// Dequantizes packed TFLite signed INT4 weights [rows, columns] (low nibble
+// first) with per-block scales [rows, columns / block] into dense FP16 bits:
+// w[o, k] = round_nearest_even_fp16(scale[o, k / block] * float(q[o, k])).
+// `out` must point to at least `rows * columns` elements.
+inline void DequantizeBlockwiseInt4ToFp16(const uint8_t* packed, int64_t rows,
+                                          int64_t columns, int64_t block,
+                                          const std::vector<float>& scales,
+                                          uint16_t* out) {
+  const int64_t blocks_per_row = columns / block;
+  for (int64_t r = 0; r < rows; ++r) {
+    const size_t weight_row = static_cast<size_t>(r) * columns;
+    const size_t scale_row = static_cast<size_t>(r) * blocks_per_row;
+    for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
+      const float scale = scales[scale_row + blk];
+      const int64_t k0 = blk * block;
+      const int64_t k1 = k0 + block;
+      for (int64_t k = k0; k < k1; ++k) {
+        const size_t idx = weight_row + k;
+        const uint8_t byte = packed[idx / 2];
+        const uint8_t nibble = (idx % 2 == 0) ? (byte & 0x0Fu) : (byte >> 4);
+        const int q = nibble >= 8 ? static_cast<int>(nibble) - 16
+                                  : static_cast<int>(nibble);
+        out[idx] = FloatToHalfBits(scale * static_cast<float>(q));
+      }
+    }
+  }
+}
+
 // Whether `scales` can scale a dequantize: every one finite and above zero.
 inline bool BlockScalesAreUsable(const std::vector<float>& scales) {
   if (scales.empty()) {

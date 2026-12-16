@@ -954,5 +954,111 @@ TEST(Fp8E4M3FnTest, DetectsNaNCodesAndDecodesAllValues) {
   }
 }
 
+TEST(DenseWeightsTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
+  EXPECT_STREQ(kDiffusionDenseWeightsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS");
+  EXPECT_TRUE(UseDiffusionDenseWeights("diffusion", false, "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
+    EXPECT_FALSE(UseDiffusionDenseWeights("diffusion", false, off))
+        << (off == nullptr ? "<null>" : off);
+  }
+  EXPECT_FALSE(UseDiffusionDenseWeights("diffusion", true, "1"));
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionDenseWeights(pol, false, "1"));
+  }
+}
+
+TEST(DenseWeightsTest, FloatToHalfBitsRoundTripsAndTiesToEven) {
+  // Every non-NaN FP16 value round-trips bit-for-bit (including -0.0 and
+  // subnormals).
+  for (uint32_t bits = 0; bits < 0x10000; ++bits) {
+    const uint32_t exp = (bits >> 10) & 0x1Fu;
+    const uint32_t man = bits & 0x3FFu;
+    if (exp == 0x1Fu && man != 0) continue;
+    ASSERT_EQ(FloatToHalfBits(HalfBitsToFloat(static_cast<uint16_t>(bits))),
+              static_cast<uint16_t>(bits))
+        << bits;
+  }
+  // Normal ties to even: ULP at 1.0 is 2^-10; half ULP is 2^-11.
+  // 1.0 + 2^-11 is equidistant between 0x3C00 (even) and 0x3C01 (odd) -> even.
+  EXPECT_EQ(FloatToHalfBits(1.0f + std::ldexp(1.0f, -11)), 0x3C00u);
+  // 1.0 + 3*2^-11 is equidistant between 0x3C01 (odd) and 0x3C02 (even) ->
+  // even.
+  EXPECT_EQ(FloatToHalfBits(1.0f + std::ldexp(3.0f, -11)), 0x3C02u);
+  EXPECT_EQ(FloatToHalfBits(-(1.0f + std::ldexp(1.0f, -11))), 0xBC00u);
+  EXPECT_EQ(FloatToHalfBits(-(1.0f + std::ldexp(3.0f, -11))), 0xBC02u);
+  // Subnormal ties to even: min subnormal is 2^-24; half is 2^-25.
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1.0f, -25)), 0x0000u);
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1.0f, -25) + std::ldexp(1.0f, -48)),
+            0x0001u);
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(3.0f, -25)), 0x0002u);
+  // Overflow boundary: max finite FP16 is 65504 (0x7BFF), tie at 65520 -> Inf.
+  EXPECT_EQ(FloatToHalfBits(65519.0f), 0x7BFFu);
+  EXPECT_EQ(FloatToHalfBits(65520.0f), 0x7C00u);
+  EXPECT_EQ(FloatToHalfBits(-65520.0f), 0xFC00u);
+  EXPECT_TRUE(std::isnan(HalfBitsToFloat(
+      FloatToHalfBits(std::numeric_limits<float>::quiet_NaN()))));
+}
+
+TEST(DenseWeightsTest, DequantizesBlock32AndBlock128HandValues) {
+  auto pack = [](const std::vector<int8_t>& vals) {
+    std::vector<uint8_t> packed((vals.size() + 1) / 2, 0);
+    for (size_t i = 0; i < vals.size(); ++i) {
+      const uint8_t nib = static_cast<uint8_t>(vals[i]) & 0x0Fu;
+      packed[i / 2] |= (i % 2 == 0) ? nib : static_cast<uint8_t>(nib << 4);
+    }
+    return packed;
+  };
+  // Block 32, 2 rows x 64 cols (2 blocks per row): checks ties, negatives,
+  // and exact block boundary at k = 31 -> 32.
+  {
+    constexpr int64_t kRows = 2;
+    constexpr int64_t kCols = 64;
+    constexpr int64_t kBlock = 32;
+    std::vector<int8_t> q(kRows * kCols, 0);
+    q[0] = 1;   // row 0, blk 0: tie 1.0 + 2^-11 -> 0x3C00
+    q[1] = -8;  // row 0, blk 0: negative extreme
+    q[31] = 7;  // last element of blk 0
+    q[32] = 7;  // first element of blk 1 (different scale!)
+    q[kCols + 0] = -1;
+    q[kCols + 31] = 3;
+    q[kCols + 32] = -4;
+    const float tie_scale = 1.0f + std::ldexp(1.0f, -11);
+    const std::vector<float> scales = {tie_scale, 0.25f, 0.5f, 2.0f};
+    const auto packed = pack(q);
+    std::vector<uint16_t> out(kRows * kCols);
+    DequantizeBlockwiseInt4ToFp16(packed.data(), kRows, kCols, kBlock, scales,
+                                  out.data());
+    EXPECT_EQ(out[0], 0x3C00u);  // 1.0 + 2^-11 ties to even 1.0
+    EXPECT_EQ(out[1], FloatToHalfBits(-8.0f * tie_scale));
+    EXPECT_EQ(out[31], FloatToHalfBits(7.0f * tie_scale));
+    EXPECT_EQ(out[32], FloatToHalfBits(7.0f * 0.25f));
+    EXPECT_EQ(out[kCols + 0], FloatToHalfBits(-0.5f));
+    EXPECT_EQ(out[kCols + 31], FloatToHalfBits(1.5f));
+    EXPECT_EQ(out[kCols + 32], FloatToHalfBits(-8.0f));
+  }
+  // Block 128, 1 row x 256 cols: boundary at k = 127 -> 128.
+  {
+    constexpr int64_t kCols = 256;
+    constexpr int64_t kBlock = 128;
+    std::vector<int8_t> q(kCols, 0);
+    q[0] = -8;
+    q[127] = 5;
+    q[128] = 5;
+    q[255] = -3;
+    const std::vector<float> scales = {0.125f, 0.5f};
+    const auto packed = pack(q);
+    std::vector<uint16_t> out(kCols);
+    DequantizeBlockwiseInt4ToFp16(packed.data(), 1, kCols, kBlock, scales,
+                                  out.data());
+    EXPECT_EQ(out[0], FloatToHalfBits(-1.0f));
+    EXPECT_EQ(out[127], FloatToHalfBits(0.625f));
+    EXPECT_EQ(out[128], FloatToHalfBits(2.5f));
+    EXPECT_EQ(out[255], FloatToHalfBits(-1.5f));
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

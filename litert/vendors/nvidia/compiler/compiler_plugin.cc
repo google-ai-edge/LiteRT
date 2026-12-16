@@ -844,6 +844,10 @@ std::string BuildCompilerSdkVersion() {
       // with FP32 activations under the diffusion policy
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT",
+      // =1 (default off): dequantize blockwise INT4 FC weights to dense FP16
+      // on the host under the diffusion policy with FP32 activations
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

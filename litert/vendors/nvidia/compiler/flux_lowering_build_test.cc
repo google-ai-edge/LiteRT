@@ -53,6 +53,7 @@ using ::litert::nvidia::flux_test::Fp16Bits;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kDenseWeights;
 using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kGemmShift;
@@ -661,6 +662,54 @@ TEST(FluxLoweringBuildTest, DirectFp8FullyConnectedDeclinesInvalidQuant) {
                      .Supported());
     EXPECT_FALSE(
         DirectFp8FullyConnectedGraph(16, 32, 32, true, false, bad).Supported());
+  }
+}
+
+// H1 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS=1, default off):
+// dequantizes blockwise INT4 weights to dense FP16 on the host under diffusion
+// with FP32 activations (plan bytes ~ O*K*2); unset/0 and 16-bit activations
+// keep packed INT4.
+TEST(FluxLoweringBuildTest, DenseWeightsBuildsAtFp16Size) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  for (const BlockwiseCase& c : {kBlockwiseCases[0], kBlockwiseCases[2]}) {
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    const size_t fp16_bytes =
+        static_cast<size_t>(c.rows) * c.columns * sizeof(uint16_t);
+    ScopedTestEnv act_env(kActivations, nullptr);
+
+    std::vector<uint8_t> packed_unset;
+    {
+      ScopedTestEnv dense_env(kDenseWeights, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      packed_unset = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv dense_env(kDenseWeights, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, packed_unset);
+    }
+    EXPECT_LT(packed_unset.size(), fp16_bytes * 3 / 4);
+
+    for (const char* gemm_type : {"fp16", "bf16"}) {
+      SCOPED_TRACE(std::string(c.name) + " dense=1 gemm=" + gemm_type);
+      ScopedTestEnv dense_env(kDenseWeights, "1");
+      ScopedTestEnv gemm_env(kGemmType, gemm_type);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_GT(built->engine.size(), fp16_bytes * 95 / 100);
+      EXPECT_LT(built->engine.size(), fp16_bytes + fp16_bytes / 4);
+    }
+
+    // 16-bit activation mode ignores DENSE_WEIGHTS=1 (stays packed).
+    {
+      ScopedTestEnv bf16_act(kActivations, "bf16");
+      ScopedTestEnv dense_env(kDenseWeights, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_LT(built->engine.size(), fp16_bytes * 3 / 4);
+    }
   }
 }
 
