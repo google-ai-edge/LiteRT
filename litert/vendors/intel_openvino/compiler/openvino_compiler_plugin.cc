@@ -335,6 +335,13 @@ bool DumpOvIr(const std::shared_ptr<ov::Model>& model, const std::string& dir,
   return false;
 }
 
+// Name of the litert-torch composite wrapping the whole post-conv Gated Delta
+// Net block (see decomposition in litert_torch gated_delta_rule.py). Like
+// odml.rms_norm, it is claimed by name and translated by the OpenVINO TFLite
+// frontend as a whole.
+constexpr std::string_view kGatedDeltaBlockCompositeName =
+    "odml.gated_delta_block";
+
 }  // namespace
 
 LiteRtStatus LiteRtGetCompilerPluginVersion(LiteRtApiVersion* api_version) {
@@ -539,6 +546,8 @@ bool IsOpSupported(const litert::compiler::Op& op) {
   return false;
 }
 
+// Composites are claimed by name: odml.rms_norm and odml.gated_delta_block,
+// both translated as a whole by the OpenVINO TFLite frontend.
 bool IsCompositeOpSupported(const litert::compiler::Op& op) {
   if (op.Code() != kLiteRtOpCodeShloComposite) {
     return true;
@@ -554,9 +563,10 @@ bool IsCompositeOpSupported(const litert::compiler::Op& op) {
     return false;
   }
 
-  return std::string_view(composite_op_name) ==
-         std::string_view(litert::compiler::CompositeOptions::kRmsNorm.data(),
-                          litert::compiler::CompositeOptions::kRmsNorm.size());
+  const std::string_view name(composite_op_name);
+  const auto& rms_norm = litert::compiler::CompositeOptions::kRmsNorm;
+  return name == std::string_view(rms_norm.data(), rms_norm.size()) ||
+         name == kGatedDeltaBlockCompositeName;
 }
 
 LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
