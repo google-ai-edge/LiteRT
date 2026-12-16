@@ -47,6 +47,7 @@ using ::litert::nvidia::flux_test::ExpandScaledRows;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
@@ -450,6 +451,125 @@ TEST(FluxLoweringGpuTest, BlockwiseInt4FullyConnectedWithBiasMatchesReference) {
     RunFloatEngine(*built, {input}, reference.size(), &actual);
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference(label, actual, reference, kFp16RelTol);
+  }
+}
+
+// AC C11 (N6b): an FP16 product whose exact outputs reach ~3e5 overflows FP16
+// without the power-of-two pre/post shift (k=0 produces non-finite values),
+// whereas the default shift (k=4) keeps every value finite and within the
+// 16-bit C3c bound. On a normal-range FC, k=0 and default agree within that
+// bound.
+TEST(FluxLoweringGpuTest, BlockwiseInt4ShiftPreventsFp16Overflow) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv activation_mode(kActivations, nullptr);
+  ScopedTestEnv product_type(kGemmType, "fp16");
+
+  // (1) High-magnitude FC (~3e5 outputs; rows 0..3 have |x| ~ 3600 so the
+  // product overflows FP16 output; rows 4..7 also reach |x| ~ 90000 like the
+  // FLUX.2 DiT text stream so input cast overflows without shift).
+  {
+    const BlockwiseCase& c = kBlockwiseCases[2];  // 256, 3072, 3072, block 32
+    constexpr int32_t kBaseRows = 8;
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < c.columns; ++k) {
+        if (m < 4) {
+          base_input[static_cast<size_t>(m) * c.columns + k] =
+              3600.0f + 32.0f * static_cast<float>(((m * 29 + k * 5) % 17) - 8);
+        } else {
+          base_input[static_cast<size_t>(m) * c.columns + k] =
+              ((k + m) % 2 == 0) ? 60000.0f : -52800.0f;
+        }
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, c.tokens, c.columns);
+    const std::vector<float> reference =
+        graph.ReferenceFromBaseRows(base_input, kBaseRows);
+    float max_abs_ref = 0.0f;
+    for (float v : reference) {
+      max_abs_ref = std::max(max_abs_ref, std::fabs(v));
+    }
+    ASSERT_GT(max_abs_ref, 2.0e5f);
+
+    // k = 0: documents the FP16 overflow hazard.
+    {
+      SCOPED_TRACE("overflow_3e5 shift=0");
+      ScopedTestEnv shift_env(kGemmShift, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      size_t non_finite = 0;
+      for (float v : actual) {
+        if (!std::isfinite(v)) ++non_finite;
+      }
+      std::printf(
+          "FLUX_GPU_CHECK case=\"int4_fc_overflow_3e5 shift=0\" "
+          "max_abs_ref=%.6g non_finite=%zu\n",
+          max_abs_ref, non_finite);
+      std::fflush(stdout);
+      EXPECT_GT(non_finite, 0u)
+          << "Expected FP16 overflow (non-finite outputs) at shift=0";
+    }
+
+    // Default shift (k = 4): finite and within C3c 16-bit tolerance.
+    {
+      SCOPED_TRACE("overflow_3e5 shift=<default>");
+      ScopedTestEnv shift_env(kGemmShift, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int4_fc_overflow_3e5 shift=<default>", actual,
+                            reference, kFp16RelTol);
+    }
+  }
+
+  // (2) Normal-range FC: k = 0 and default (k = 4) agree with each other and
+  // with the reference within C3c's 16-bit bound.
+  {
+    const BlockwiseCase& c = kBlockwiseCases[0];  // 256, 1024, 2560, block 128
+    constexpr int32_t kBaseRows = 8;
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < c.columns; ++k) {
+        base_input[static_cast<size_t>(m) * c.columns + k] =
+            0.0625f *
+            static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, c.tokens, c.columns);
+    const std::vector<float> reference =
+        graph.ReferenceFromBaseRows(base_input, kBaseRows);
+
+    std::vector<float> out_k0;
+    {
+      ScopedTestEnv shift_env(kGemmShift, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, reference.size(), &out_k0);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int4_fc_normal shift=0 vs ref", out_k0, reference,
+                            kFp16RelTol);
+    }
+    std::vector<float> out_default;
+    {
+      ScopedTestEnv shift_env(kGemmShift, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, reference.size(), &out_default);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int4_fc_normal shift=<default> vs ref",
+                            out_default, reference, kFp16RelTol);
+    }
+    CheckAgainstReference("int4_fc_normal shift=<default> vs shift=0",
+                          out_default, out_k0, kFp16RelTol);
   }
 }
 

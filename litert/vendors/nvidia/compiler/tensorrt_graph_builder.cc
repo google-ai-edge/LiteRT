@@ -14609,18 +14609,155 @@ class TensorRtGraphBuilder {
                : nvinfer1::DataType::kHALF;
   }
 
+  // The power-of-two pre/post shift around FP16 products with FP32 activations
+  // (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT, diffusion_lowering.h).
+  int DiffusionGemmShift(nvinfer1::DataType product_type) {
+    const char* value = std::getenv(kDiffusionGemmShiftEnv);
+    const DiffusionGemmShiftChoice choice = ParseDiffusionGemmShift(value);
+    if (!choice.recognized && !warned_gemm_shift_) {
+      LITERT_LOG(LITERT_WARNING,
+                 "Ignoring %s=%s: expected an integer in 0..%d; using the "
+                 "default (%d)",
+                 kDiffusionGemmShiftEnv, value, kMaxDiffusionGemmShift,
+                 kDefaultDiffusionGemmShift);
+      warned_gemm_shift_ = true;
+    }
+    const DiffusionGemmType gemm_type =
+        product_type == nvinfer1::DataType::kBF16 ? DiffusionGemmType::kBf16
+                                                  : DiffusionGemmType::kFp16;
+    DiffusionActivations activations = DiffusionActivations::kFloat32;
+    if (Fp16ActivationsEnabled()) {
+      activations = ModeFloatType() == nvinfer1::DataType::kBF16
+                        ? DiffusionActivations::kBf16
+                        : DiffusionActivations::kFp16;
+    }
+    return ResolveDiffusionGemmShift(choice, gemm_type, activations);
+  }
+
+  Expected<nvinfer1::ITensor*> AddFp32ScalarMultiply(nvinfer1::ITensor* tensor,
+                                                     float scale,
+                                                     const std::string& name) {
+    const int rank = tensor->getDimensions().nbDims;
+    if (rank < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for FP32 scalar scaling");
+    }
+    nvinfer1::Dims scalar_dims{};
+    scalar_dims.nbDims = rank;
+    for (int i = 0; i < rank; ++i) {
+      scalar_dims.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scalar,
+        AddFloatConstant(absl::MakeConstSpan(&scale, 1), scalar_dims, name,
+                         nvinfer1::DataType::kFLOAT));
+    auto* layer = network_->addElementWise(
+        *tensor, *scalar, nvinfer1::ElementWiseOperation::kPROD);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT FP32 scalar scaling layer");
+    }
+    return layer->getOutput(0);
+  }
+
+  // Completes a diffusion-policy FULLY_CONNECTED whose weights [rows, columns]
+  // are already in `product_type` (FP16 or BF16), keeping the weight input
+  // untouched ahead of MatrixMultiply so TensorRT can fuse weight-only
+  // dequantization. When `product_type` is FP16, activations are FP32, and
+  // shift k > 0, scales input by 2^-k in FP32 before the cast to FP16 and
+  // scales the result by 2^k in FP32 after the cast back, then applies bias
+  // and fused activation. When k == 0, adds no scaling layers.
+  Expected<void> LowerDiffusionProductFullyConnected(
+      const Op& op, nvinfer1::ITensor* weights, nvinfer1::DataType product_type,
+      int64_t expected_columns) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    const auto input_dims = input->getDimensions();
+    if (input_dims.nbDims < 1 ||
+        input_dims.d[input_dims.nbDims - 1] != expected_columns) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Fully connected weights do not match the activation");
+    }
+    const int shift = DiffusionGemmShift(product_type);
+    if (shift > 0) {
+      LITERT_ASSIGN_OR_RETURN(input,
+                              AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          input, AddFp32ScalarMultiply(
+                     input, std::ldexp(1.0f, -shift),
+                     "diffusion_gemm_preshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+    }
+    LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, product_type));
+    // The activation is flattened rather than the weights expanded: a reshape
+    // between the weight constant/dequantize and the product keeps TensorRT
+    // from fusing the two (LowerFullyConnected).
+    const bool flatten_input = input_dims.nbDims != 2;
+    nvinfer1::ITensor* matmul_input = input;
+    if (flatten_input) {
+      nvinfer1::Dims flat{};
+      flat.nbDims = 2;
+      flat.d[0] = 1;
+      for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+        flat.d[0] *= input_dims.d[i];
+      }
+      flat.d[1] = expected_columns;
+      LITERT_ASSIGN_OR_RETURN(matmul_input, ReshapeTensor(input, flat));
+    }
+    auto* product = network_->addMatrixMultiply(
+        *matmul_input, nvinfer1::MatrixOperation::kNONE, *weights,
+        nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (product == nullptr || product->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT diffusion fully connected product");
+    }
+    nvinfer1::ITensor* out = product->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    if (flatten_input) {
+      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
+    }
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    if (shift > 0) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          out, AddFp32ScalarMultiply(
+                   out, std::ldexp(1.0f, shift),
+                   "diffusion_gemm_postshift_" +
+                       std::to_string(op.Outputs()[0].TensorIndex())));
+    }
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
+    if (op.Inputs().size() == 3) {
+      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, result_type));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
+      auto* sum = network_->addElementWise(
+          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT fully connected bias layer");
+      }
+      out = sum->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
   // FULLY_CONNECTED over blockwise INT4 weights with TensorRT layers only
   // (NativeBlockwiseFullyConnected): the INT4 constant [rows, columns], a
   // dequantize with the model's scales [rows, columns / block] along the
   // columns, and the product of the activation, flattened to [M, columns],
-  // with the transpose of the result. Activation, dequantized weights and
-  // bias are of the product type (DiffusionGemmDataType); the result is cast
-  // to the type of the engine's activations.
+  // with the transpose of the result (LowerDiffusionProductFullyConnected).
   Expected<void> LowerNativeBlockwiseFullyConnected(
       const Op& op, const NativeBlockwiseInt4& match,
       const std::vector<float>& block_scales) {
     const nvinfer1::DataType product_type = DiffusionGemmDataType();
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(op.Inputs()[1]));
     if (weights->getType() != nvinfer1::DataType::kINT4) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -14642,63 +14779,8 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT block-scaled dequantize layer");
     }
     dequantize->setAxis(1);
-    LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, product_type));
-    // The activation is flattened rather than the weights expanded: a reshape
-    // between the dequantize and the product keeps TensorRT from fusing the
-    // two (LowerFullyConnected).
-    const auto input_dims = input->getDimensions();
-    if (input_dims.nbDims < 1 ||
-        input_dims.d[input_dims.nbDims - 1] != match.columns) {
-      return Error(kLiteRtStatusErrorCompilation,
-                   "Blockwise INT4 weights do not match the activation");
-    }
-    const bool flatten_input = input_dims.nbDims != 2;
-    nvinfer1::ITensor* matmul_input = input;
-    if (flatten_input) {
-      nvinfer1::Dims flat{};
-      flat.nbDims = 2;
-      flat.d[0] = 1;
-      for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
-        flat.d[0] *= input_dims.d[i];
-      }
-      flat.d[1] = match.columns;
-      LITERT_ASSIGN_OR_RETURN(matmul_input, ReshapeTensor(input, flat));
-    }
-    auto* product = network_->addMatrixMultiply(
-        *matmul_input, nvinfer1::MatrixOperation::kNONE,
-        *dequantize->getOutput(0), nvinfer1::MatrixOperation::kTRANSPOSE);
-    if (product == nullptr || product->getOutput(0) == nullptr) {
-      return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add TensorRT blockwise fully connected product");
-    }
-    nvinfer1::ITensor* out = product->getOutput(0);
-    LITERT_ASSIGN_OR_RETURN(auto output_type,
-                            op.Outputs()[0].RankedTensorType());
-    if (flatten_input) {
-      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
-      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
-    }
-    if (op.Inputs().size() == 3) {
-      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
-      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, product_type));
-      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
-      auto* sum = network_->addElementWise(
-          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
-      if (sum == nullptr || sum->getOutput(0) == nullptr) {
-        return Error(kLiteRtStatusErrorCompilation,
-                     "Failed to add TensorRT fully connected bias layer");
-      }
-      out = sum->getOutput(0);
-    }
-    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
-    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
-    nvinfer1::DataType result_type = ModeFloatType();
-    if (!Fp16ActivationsEnabled()) {
-      LITERT_ASSIGN_OR_RETURN(result_type,
-                              ConvertDataType(output_type.ElementType()));
-    }
-    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
-    return SetOutputTensor(op.Outputs()[0], out);
+    return LowerDiffusionProductFullyConnected(op, dequantize->getOutput(0),
+                                               product_type, match.columns);
   }
 
   Expected<void> LowerFullyConnected(const Op& op) {
@@ -24656,6 +24738,7 @@ class TensorRtGraphBuilder {
   // materialized lazily at each consumer (FindLazySliceFanoutBmmBlocks).
   std::vector<LazyFanoutBmmGroup> lazy_fanout_bmm_groups_;
   std::unordered_map<LiteRtTensor, LazyFanoutSlice> lazy_fanout_slices_;
+  bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
   // megakernel's lowering, as members of this builder.

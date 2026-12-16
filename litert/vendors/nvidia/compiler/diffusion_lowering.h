@@ -62,7 +62,9 @@ inline bool DiffusionPolicyRequested() {
 // policy are in the key of a compiled engine only when they are set, so
 // without this number a cache written by an older plugin would answer a newer
 // one with the older plan.
-inline constexpr int kDiffusionLoweringVersion = 1;
+//   1: initial diffusion lowering (N3-N7b)
+//   2: default power-of-two pre/post shift (k=4) on FP16 products (N6b)
+inline constexpr int kDiffusionLoweringVersion = 2;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -346,6 +348,55 @@ inline DiffusionGemmType ResolveDiffusionGemmType(
   }
   return activations == DiffusionActivations::kBf16 ? DiffusionGemmType::kBf16
                                                     : DiffusionGemmType::kFp16;
+}
+
+// Power-of-two pre/post shift for FP16 products with FP32 activations
+// (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT): an integer k in [0, 8],
+// default 4. Scales inputs by 2^-k in FP32 before the cast to FP16 and the
+// product output by 2^k after the cast back to FP32, moving the FP16 overflow
+// limit from 65504 to 65504 * 2^k without changing precision. k=0 inserts no
+// scaling layers; BF16 products and 16-bit activation modes ignore k.
+inline constexpr char kDiffusionGemmShiftEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT";
+inline constexpr int kDefaultDiffusionGemmShift = 4;
+inline constexpr int kMaxDiffusionGemmShift = 8;
+
+struct DiffusionGemmShiftChoice {
+  int shift = kDefaultDiffusionGemmShift;
+  // The variable names a valid shift.
+  bool is_set = false;
+  // False for a value that is neither unset nor an integer in [0, 8]: the
+  // caller warns and uses kDefaultDiffusionGemmShift.
+  bool recognized = true;
+};
+
+// The shift `value` asks for, the value of kDiffusionGemmShiftEnv (null or
+// empty when unset).
+inline DiffusionGemmShiftChoice ParseDiffusionGemmShift(const char* value) {
+  DiffusionGemmShiftChoice choice;
+  if (value == nullptr || value[0] == '\0') {
+    return choice;
+  }
+  if (value[0] >= '0' && value[0] <= '0' + kMaxDiffusionGemmShift &&
+      value[1] == '\0') {
+    choice.shift = value[0] - '0';
+    choice.is_set = true;
+  } else {
+    choice.recognized = false;
+  }
+  return choice;
+}
+
+// Effective shift: applies only when the product is FP16 and activations are
+// FP32; 0 otherwise (BF16 product or 16-bit activations).
+inline int ResolveDiffusionGemmShift(const DiffusionGemmShiftChoice& choice,
+                                     DiffusionGemmType product_type,
+                                     DiffusionActivations activations) {
+  if (product_type != DiffusionGemmType::kFp16 ||
+      activations != DiffusionActivations::kFloat32) {
+    return 0;
+  }
+  return choice.shift;
 }
 
 // What MatchNativeBlockwiseInt4 needs to know of the weights of a

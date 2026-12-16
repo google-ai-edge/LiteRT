@@ -840,6 +840,10 @@ std::string BuildCompilerSdkVersion() {
       // fp16 or bf16: the type of the products over blockwise INT4 weights
       // under the diffusion partition policy (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE",
+      // 0..8 (default 4): power-of-two pre/post shift around FP16 products
+      // with FP32 activations under the diffusion policy
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

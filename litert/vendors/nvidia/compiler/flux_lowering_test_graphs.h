@@ -80,6 +80,8 @@ inline constexpr char kActivations[] =
     "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS";
 inline constexpr char kGemmType[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE";
+inline constexpr char kGemmShift[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT";
 
 // The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
 // FP16, BF16, and unset (null).

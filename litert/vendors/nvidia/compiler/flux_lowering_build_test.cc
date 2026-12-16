@@ -43,6 +43,7 @@ using ::litert::nvidia::flux_test::Fp16Bits;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
@@ -288,6 +289,49 @@ TEST(FluxLoweringBuildTest, UnsetActivationsAreFloat32UnderDiffusion) {
   EXPECT_LT(std::abs(plan_bytes(nullptr, nullptr) - bf16), filter_bytes / 8);
   // An explicit value keeps its meaning under diffusion.
   EXPECT_LT(std::abs(plan_bytes("all", "0") - fp32), filter_bytes / 8);
+}
+
+// Power-of-two pre/post shift for FP16 products with FP32 activations: k = 0,
+// default (4), 8, and an out-of-range value (warns and falls back to default)
+// all build on block-32 and block-128 FCs; BF16 ignores k.
+TEST(FluxLoweringBuildTest, DiffusionGemmShiftBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv activation_mode(kActivations, nullptr);
+  // One block-128 shape (text encoder) and one block-32 shape (transformer).
+  for (const BlockwiseCase& c : {kBlockwiseCases[0], kBlockwiseCases[2]}) {
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    {
+      ScopedTestEnv gemm_type(kGemmType, "fp16");
+      for (const char* shift :
+           {"0", static_cast<const char*>(nullptr), "8", "9"}) {
+        SCOPED_TRACE(std::string(c.name) + " fp16 shift=" + Printable(shift));
+        ScopedTestEnv shift_env(kGemmShift, shift);
+        ASSERT_TRUE(graph.Supported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_FALSE(built->engine.empty());
+      }
+    }
+    // BF16 ignores shift: k = 0 and k = 8 build identical networks.
+    {
+      ScopedTestEnv gemm_type(kGemmType, "bf16");
+      std::vector<uint8_t> plan_0;
+      std::vector<uint8_t> plan_8;
+      {
+        ScopedTestEnv shift_env(kGemmShift, "0");
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        plan_0 = std::move(built->engine);
+      }
+      {
+        ScopedTestEnv shift_env(kGemmShift, "8");
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        plan_8 = std::move(built->engine);
+      }
+      EXPECT_EQ(plan_0, plan_8);
+    }
+  }
 }
 
 // A value of the product-type variable that is no type is ignored.

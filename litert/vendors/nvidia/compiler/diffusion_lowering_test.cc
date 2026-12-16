@@ -517,6 +517,67 @@ TEST(DiffusionGemmTypeTest, VariableDecidesElseTheActivations) {
   }
 }
 
+TEST(DiffusionGemmShiftTest, ParsesTheVariable) {
+  EXPECT_STREQ(kDiffusionGemmShiftEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT");
+  EXPECT_EQ(kDefaultDiffusionGemmShift, 4);
+  EXPECT_EQ(kMaxDiffusionGemmShift, 8);
+  for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+    const auto choice = ParseDiffusionGemmShift(unset);
+    EXPECT_EQ(choice.shift, kDefaultDiffusionGemmShift);
+    EXPECT_FALSE(choice.is_set);
+    EXPECT_TRUE(choice.recognized);
+  }
+  for (int k = 0; k <= kMaxDiffusionGemmShift; ++k) {
+    const std::string text = std::to_string(k);
+    const auto choice = ParseDiffusionGemmShift(text.c_str());
+    EXPECT_EQ(choice.shift, k) << text;
+    EXPECT_TRUE(choice.is_set) << text;
+    EXPECT_TRUE(choice.recognized) << text;
+  }
+  for (const char* bad :
+       {"-1", "9", "10", "4.0", " 4", "4 ", "+4", "04", "four", "0x4"}) {
+    const auto choice = ParseDiffusionGemmShift(bad);
+    EXPECT_EQ(choice.shift, kDefaultDiffusionGemmShift) << bad;
+    EXPECT_FALSE(choice.is_set) << bad;
+    EXPECT_FALSE(choice.recognized) << bad;
+  }
+}
+
+TEST(DiffusionGemmShiftTest, AppliesOnlyToFp16ProductsWithFp32Activations) {
+  const auto unset = ParseDiffusionGemmShift(nullptr);
+  EXPECT_EQ(ResolveDiffusionGemmShift(unset, DiffusionGemmType::kFp16,
+                                      DiffusionActivations::kFloat32),
+            4);
+  for (int k : {0, 1, 4, 8}) {
+    const auto set = ParseDiffusionGemmShift(std::to_string(k).c_str());
+    EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp16,
+                                        DiffusionActivations::kFloat32),
+              k);
+    // BF16 products and 16-bit activation modes ignore k.
+    EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kBf16,
+                                        DiffusionActivations::kFloat32),
+              0);
+    EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp16,
+                                        DiffusionActivations::kFp16),
+              0);
+    EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp16,
+                                        DiffusionActivations::kBf16),
+              0);
+    EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kBf16,
+                                        DiffusionActivations::kBf16),
+              0);
+  }
+  // An unrecognized value resolves as default for FP16+FP32 and 0 otherwise.
+  const auto bad = ParseDiffusionGemmShift("9");
+  EXPECT_EQ(ResolveDiffusionGemmShift(bad, DiffusionGemmType::kFp16,
+                                      DiffusionActivations::kFloat32),
+            4);
+  EXPECT_EQ(ResolveDiffusionGemmShift(bad, DiffusionGemmType::kBf16,
+                                      DiffusionActivations::kFloat32),
+            0);
+}
+
 // Blockwise INT4 weights [rows, columns] with a stated block and scales
 // [rows, columns / block].
 BlockwiseInt4Facts Blockwise(int64_t rows, int64_t columns, int64_t block) {

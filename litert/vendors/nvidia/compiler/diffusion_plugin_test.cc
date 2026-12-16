@@ -142,4 +142,23 @@ TEST_F(DiffusionPluginTest, OtherPoliciesReportNoLoweringVersion) {
   }
 }
 
+TEST_F(DiffusionPluginTest, GemmShiftVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_shift(litert::nvidia::kDiffusionGemmShiftEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string shift0;
+  std::string shift8;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionGemmShiftEnv, "0");
+    shift0 = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionGemmShiftEnv, "8");
+    shift8 = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, shift0);
+  EXPECT_NE(base, shift8);
+  EXPECT_NE(shift0, shift8);
+}
+
 }  // namespace
