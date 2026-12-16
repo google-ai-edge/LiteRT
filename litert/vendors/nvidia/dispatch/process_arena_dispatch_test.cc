@@ -604,8 +604,6 @@ TEST(ProcessArenaDispatchTest,
                                nullptr);
   ScopedTestEnv group_norm_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
                                nullptr);
-  ScopedTestEnv int8_prod_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS",
-                              nullptr);
 
   TwoLayerFcCase small_fc;
   small_fc.Build();

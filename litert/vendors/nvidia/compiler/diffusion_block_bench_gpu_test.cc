@@ -101,7 +101,6 @@ using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kHalfScores;
-using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kNarrowProducts;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
@@ -186,24 +185,6 @@ std::vector<BenchEnvironment> BuiltinBenchEnvironments() {
       {"fp8_dyn2",
        {{kFp8DynamicInputs, "2"}},
        {BlockWeightKind::kFp8PerRow},
-       true},
-      // Candidate W5-int8: per-token dynamic INT8 x per-row INT8 products, on
-      // every eligible FC (1), shared-input FCs only (2), or the kHALF-dequant
-      // probe (4, one stream), for FP16 and FP8 weight kinds.
-      {"int8",
-       {{kInt8Products, "1"}},
-       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
-        BlockWeightKind::kFp8StaticQdq},
-       true},
-      {"int8_shared",
-       {{kInt8Products, "2"}},
-       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
-        BlockWeightKind::kFp8StaticQdq},
-       true},
-      {"int8_half",
-       {{kMaxAuxStreams, "0"}, {kInt8Products, "4"}},
-       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
-        BlockWeightKind::kFp8StaticQdq},
        true},
       // Candidate NP: narrow private-input products dynamically quantized in
       // INT8 or FP8, with one stream (comparable directly against aux0).
@@ -729,7 +710,6 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
   std::optional<ScopedTestEnv> no_shift;
   std::optional<ScopedTestEnv> no_shared_qdq;
   std::optional<ScopedTestEnv> no_fp8_dyn;
-  std::optional<ScopedTestEnv> no_int8_products;
   std::optional<ScopedTestEnv> no_half_scores;
   std::optional<ScopedTestEnv> no_narrow_products;
   std::optional<ScopedTestEnv> no_fold_int4;
@@ -739,7 +719,6 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
     no_shift.emplace(kGemmShift, nullptr);
     no_shared_qdq.emplace(kFp8QdqShared, nullptr);
     no_fp8_dyn.emplace(kFp8DynamicInputs, nullptr);
-    no_int8_products.emplace(kInt8Products, nullptr);
     no_half_scores.emplace(kHalfScores, nullptr);
     no_narrow_products.emplace(kNarrowProducts, nullptr);
     no_fold_int4.emplace(kFoldInt4Weights, nullptr);

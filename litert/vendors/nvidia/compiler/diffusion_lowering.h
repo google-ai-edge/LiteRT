@@ -1261,10 +1261,8 @@ inline void QuantizeDequantizeFp8DynamicRows(const float* input, size_t rows,
   }
 }
 
-// Candidate switch (off unless "1" or "2"): lowers eligible constant-weight
-// FULLY_CONNECTED ops (direct FP8 or FLOAT16 behind DEQUANTIZE, at least 2^16
-// weight elements, runtime FLOAT32 input) under diffusion + FP32 activations as
-// per-token dynamic INT8 x per-row INT8 products:
+// Shared helpers for per-token dynamic INT8 x per-row symmetric INT8 products
+// (used by LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8):
 //   weights (host):  s_w[r] = max|w_real[r, :]| / 127  (1 for an all-zero row)
 //                    q[r, :] = clamp(round_half_even(w_real[r, :] / s_w[r]),
 //                    -127, 127)
@@ -1273,66 +1271,14 @@ inline void QuantizeDequantizeFp8DynamicRows(const float* input, size_t rows,
 //   product:         y = MatMul(IDequantize(xq, 1.0, kFLOAT),
 //                               IDequantize(q, s_w, axis 0, kFLOAT)^T)
 //   result:          y * a (+ bias, fused activation).
-//   "1": every eligible FULLY_CONNECTED.
-//   "2": only eligible FULLY_CONNECTED ops whose input tensor is shared by at
-//        least two eligible FULLY_CONNECTED ops (e.g. q/k/v/MLP-in).
-//   "4": bench/probe mode on every eligible FULLY_CONNECTED: both dequantizes
-//        emit kHALF, 2^-4 is folded into the activation dequantize scale, and
-//        the kHALF product is cast to kFLOAT and multiplied by (a * 2^4).
-// When it applies to an op it takes precedence over FP8 lowerings; if the
-// input comes through a static FP8 QUANTIZE -> DEQUANTIZE pair, the product
-// reads the pair's source tensor instead, bypassing the pair when every
-// consumer of its DEQUANTIZE is taken.
-inline constexpr char kDiffusionInt8ProductsEnv[] =
-    "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS";
-
 inline constexpr float kInt8SymmetricMax = 127.0f;
 inline constexpr float kInt8DynamicMinScale = 1e-12f;
 inline constexpr uint64_t kInt8ProductMinWeightElements = 65536;
-
-enum class DiffusionInt8Products {
-  kOff,
-  kAll,
-  kSharedInputOnly,
-  kAllHalfDequant,
-};
-
-inline DiffusionInt8Products PlanDiffusionInt8Products(
-    const char* policy, DiffusionActivations activations,
-    const char* env_value) {
-  if (!IsDiffusionPartitionPolicy(policy) ||
-      activations != DiffusionActivations::kFloat32 || env_value == nullptr) {
-    return DiffusionInt8Products::kOff;
-  }
-  if (std::strcmp(env_value, "1") == 0) {
-    return DiffusionInt8Products::kAll;
-  }
-  if (std::strcmp(env_value, "2") == 0) {
-    return DiffusionInt8Products::kSharedInputOnly;
-  }
-  if (std::strcmp(env_value, "4") == 0) {
-    return DiffusionInt8Products::kAllHalfDequant;
-  }
-  return DiffusionInt8Products::kOff;
-}
 
 enum class Int8ProductWeightKind {
   kNone,
   kDirectFp8,
   kFloat16Dequant,
-};
-
-struct Int8ProductFacts {
-  bool input_runtime_float32 = false;
-  bool input_unquantized = false;
-  bool output_float32 = false;
-  bool output_unquantized = false;
-  Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
-  int64_t weight_rows = 0;
-  int64_t weight_cols = 0;
-  // Number of eligible FULLY_CONNECTED ops reading the same effective input
-  // tensor (for LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS=2).
-  size_t shared_input_eligible_fcs = 1;
 };
 
 inline bool IsInt8ProductWeightShapeEligible(int64_t rows, int64_t cols) {
@@ -1345,32 +1291,6 @@ inline bool IsInt8ProductWeightShapeEligible(int64_t rows, int64_t cols) {
     return true;
   }
   return r * c >= kInt8ProductMinWeightElements;
-}
-
-inline bool AcceptsInt8ProductEligibility(const char* policy,
-                                          DiffusionActivations activations,
-                                          const char* env_value,
-                                          const Int8ProductFacts& facts) {
-  return PlanDiffusionInt8Products(policy, activations, env_value) !=
-             DiffusionInt8Products::kOff &&
-         facts.input_runtime_float32 && facts.input_unquantized &&
-         facts.output_float32 && facts.output_unquantized &&
-         facts.weight_kind != Int8ProductWeightKind::kNone &&
-         IsInt8ProductWeightShapeEligible(facts.weight_rows, facts.weight_cols);
-}
-
-inline bool AcceptsInt8Product(const char* policy,
-                               DiffusionActivations activations,
-                               const char* env_value,
-                               const Int8ProductFacts& facts) {
-  if (!AcceptsInt8ProductEligibility(policy, activations, env_value, facts)) {
-    return false;
-  }
-  const DiffusionInt8Products mode =
-      PlanDiffusionInt8Products(policy, activations, env_value);
-  return mode == DiffusionInt8Products::kAll ||
-         mode == DiffusionInt8Products::kAllHalfDequant ||
-         facts.shared_input_eligible_fcs >= 2;
 }
 
 // Whether a static FP8 QUANTIZE -> DEQUANTIZE pair feeding taken INT8 products

@@ -5866,7 +5866,6 @@ class TensorRtGraphBuilder {
     if (Fp16ActivationsEnabled() && Fp32RouterEnabled()) {
       FindFp32RouterChains(subgraph);
     }
-    LITERT_RETURN_IF_ERROR(FindDiffusionInt8Products(subgraph));
     LITERT_RETURN_IF_ERROR(FindDiffusionNarrowProducts(subgraph));
     LITERT_RETURN_IF_ERROR(FindDiffusionFp8QdqChains(subgraph));
     LITERT_RETURN_IF_ERROR(FindDiffusionFp16Islands(subgraph));
@@ -5905,7 +5904,6 @@ class TensorRtGraphBuilder {
     LogDiffusionFp16Islands();
     LogDiffusionNchwTwins();
     LogDiffusionFp8DynamicInputs();
-    LogDiffusionInt8Products();
     LogDiffusionNarrowProducts();
     LogDiffusionFp16RuntimeFc();
     LogDiffusionHalfScores();
@@ -15879,251 +15877,7 @@ class TensorRtGraphBuilder {
     Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
     int64_t rows = 0;
     int64_t cols = 0;
-    // Probe mode (INT8_PRODUCTS=4): both dequantizes emit kHALF with 2^-4
-    // folded into the activation dequantize scale and Cast(kFLOAT)(y)*(a*2^4).
-    bool half_dequant = false;
   };
-
-  // Candidate W5-int8: finds eligible direct FP8 and FLOAT16-dequantize
-  // FULLY_CONNECTED ops under diffusion + FP32 activations when
-  // LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS is "1", "2", or "4". Takes
-  // precedence over FP8 Q/DQ and FP8 dynamic input lowerings; bypasses
-  // preceding static FP8 Q/DQ pairs (and FLOAT16 weight DEQUANTIZE ops) when
-  // every consumer of their output is taken.
-  Expected<void> FindDiffusionInt8Products(const Subgraph& subgraph) {
-    const char* policy = std::getenv(kPartitionPolicyEnv);
-    const char* env_value = std::getenv(kDiffusionInt8ProductsEnv);
-    const DiffusionActivations activations = CurrentDiffusionActivations();
-    const DiffusionInt8Products mode =
-        PlanDiffusionInt8Products(policy, activations, env_value);
-    if (mode == DiffusionInt8Products::kOff) {
-      return {};
-    }
-    const bool half_dequant = mode == DiffusionInt8Products::kAllHalfDequant;
-    std::unordered_set<LiteRtTensor> subgraph_outputs;
-    for (const auto& out : subgraph.Outputs()) {
-      subgraph_outputs.insert(out.Get());
-    }
-
-    struct Candidate {
-      Op op;
-      Int8ProductPlan plan;
-      Int8ProductFacts facts;
-      // Non-null when the FC reads a valid static FP8 QUANTIZE -> DEQUANTIZE
-      // pair (plan.input is q_op's input).
-      LiteRtOp act_q_op = nullptr;
-      LiteRtOp act_dq_op = nullptr;
-      std::optional<Tensor> act_q_tensor;
-      std::optional<Tensor> act_dq_tensor;
-      // Non-null when weights come from a FLOAT16 constant DEQUANTIZE op.
-      LiteRtOp weight_dq_op = nullptr;
-      std::optional<Tensor> weight_dq_out;
-    };
-
-    std::vector<Candidate> candidates;
-    std::unordered_map<LiteRtTensor, size_t> source_input_counts;
-
-    for (const auto& op : subgraph.Ops()) {
-      if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
-          op_order_.count(op.Get()) == 0 ||
-          unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2 ||
-          op.Inputs().size() > 3 || op.Outputs().size() != 1) {
-        continue;
-      }
-      const size_t fc_ord = op_order_.at(op.Get());
-
-      // Check weight kind: direct FP8 or FLOAT16 behind DEQUANTIZE.
-      Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
-      std::optional<Tensor> weight_const;
-      int64_t rows = 0;
-      int64_t cols = 0;
-      LiteRtOp weight_dq_op = nullptr;
-      std::optional<Tensor> weight_dq_out;
-
-      LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
-                              IsDiffusionDirectFp8FullyConnected(op));
-      if (direct_fp8) {
-        const Tensor w = op.Inputs()[1];
-        LITERT_ASSIGN_OR_RETURN(auto w_type, w.RankedTensorType());
-        const auto w_dims = w_type.Layout().Dimensions();
-        if (w_dims.size() == 2) {
-          weight_kind = Int8ProductWeightKind::kDirectFp8;
-          weight_const = w;
-          rows = w_dims[0];
-          cols = w_dims[1];
-        }
-      } else {
-        const Tensor w_in = op.Inputs()[1];
-        const auto w_dq = w_in.GetDefiningOp();
-        if (w_dq.HasValue() && w_dq->Code() == kLiteRtOpCodeTflDequantize &&
-            op_order_.count(w_dq->Get()) != 0 &&
-            op_order_.at(w_dq->Get()) < fc_ord &&
-            unlowered_ops_.count(w_dq->Get()) == 0 &&
-            quant_regions_.count(w_dq->Get()) == 0) {
-          LITERT_ASSIGN_OR_RETURN(const bool fp16_dq,
-                                  IsDiffusionFloat16ConstantDequantize(*w_dq));
-          if (fp16_dq) {
-            const Tensor w_c = w_dq->Inputs()[0];
-            LITERT_ASSIGN_OR_RETURN(auto w_type, w_c.RankedTensorType());
-            const auto w_dims = w_type.Layout().Dimensions();
-            if (w_dims.size() == 2 && w_dims[0] > 0 && w_dims[1] > 0 &&
-                w_c.Weights().Bytes().size() ==
-                    static_cast<size_t>(w_dims[0]) *
-                        static_cast<size_t>(w_dims[1]) * sizeof(uint16_t)) {
-              weight_kind = Int8ProductWeightKind::kFloat16Dequant;
-              weight_const = w_c;
-              rows = w_dims[0];
-              cols = w_dims[1];
-              weight_dq_op = w_dq->Get();
-              weight_dq_out = w_in;
-            }
-          }
-        }
-      }
-      if (weight_kind == Int8ProductWeightKind::kNone) {
-        continue;
-      }
-
-      // Check optional bias compatibility (FLOAT32).
-      if (op.Inputs().size() == 3 &&
-          op.Inputs()[2].ElementType() != litert::ElementType::Float32) {
-        continue;
-      }
-
-      // Check whether the activation input comes through a static FP8
-      // QUANTIZE -> DEQUANTIZE pair; if so, read the pair's source tensor.
-      Tensor source_input = op.Inputs()[0];
-      LiteRtOp act_q_op = nullptr;
-      LiteRtOp act_dq_op = nullptr;
-      std::optional<Tensor> act_q_tensor;
-      std::optional<Tensor> act_dq_tensor;
-      {
-        const Tensor dq_out = op.Inputs()[0];
-        const auto dq_op = dq_out.GetDefiningOp();
-        if (dq_op.HasValue() && dq_op->Code() == kLiteRtOpCodeTflDequantize &&
-            dq_op->Inputs().size() == 1 && dq_op->Outputs().size() == 1 &&
-            dq_op->Outputs()[0].Get() == dq_out.Get()) {
-          const Tensor q_tensor = dq_op->Inputs()[0];
-          const auto q_op = q_tensor.GetDefiningOp();
-          if (q_op.HasValue() && q_op->Code() == kLiteRtOpCodeTflQuantize &&
-              q_op->Inputs().size() == 1 && q_op->Outputs().size() == 1 &&
-              q_op->Outputs()[0].Get() == q_tensor.Get()) {
-            const auto q_ord = op_order_.find(q_op->Get());
-            const auto dq_ord = op_order_.find(dq_op->Get());
-            const Tensor x_tensor = q_op->Inputs()[0];
-            bool q_scale_ok = false;
-            if (q_tensor.QTypeId() == kLiteRtQuantizationPerTensor) {
-              const auto q = q_tensor.PerTensorQuantization();
-              q_scale_ok =
-                  q.scale > 0.0f && std::isfinite(q.scale) && q.zero_point == 0;
-            }
-            if (q_ord != op_order_.end() && dq_ord != op_order_.end() &&
-                q_ord->second < dq_ord->second && dq_ord->second < fc_ord &&
-                unlowered_ops_.count(q_op->Get()) == 0 &&
-                unlowered_ops_.count(dq_op->Get()) == 0 &&
-                quant_regions_.count(q_op->Get()) == 0 &&
-                quant_regions_.count(dq_op->Get()) == 0 &&
-                !q_tensor.HasWeights() &&
-                q_tensor.ElementType() == litert::ElementType::Float8E4M3FN &&
-                q_scale_ok && !x_tensor.HasWeights() &&
-                x_tensor.ElementType() == litert::ElementType::Float32 &&
-                x_tensor.QTypeId() == kLiteRtQuantizationNone) {
-              source_input = x_tensor;
-              act_q_op = q_op->Get();
-              act_dq_op = dq_op->Get();
-              act_q_tensor = q_tensor;
-              act_dq_tensor = dq_out;
-            }
-          }
-        }
-      }
-
-      Int8ProductFacts facts;
-      facts.input_runtime_float32 =
-          !source_input.HasWeights() &&
-          source_input.ElementType() == litert::ElementType::Float32;
-      facts.input_unquantized =
-          source_input.QTypeId() == kLiteRtQuantizationNone;
-      facts.output_float32 =
-          op.Outputs()[0].ElementType() == litert::ElementType::Float32;
-      facts.output_unquantized =
-          op.Outputs()[0].QTypeId() == kLiteRtQuantizationNone;
-      facts.weight_kind = weight_kind;
-      facts.weight_rows = rows;
-      facts.weight_cols = cols;
-      if (!AcceptsInt8ProductEligibility(policy, activations, env_value,
-                                         facts)) {
-        continue;
-      }
-      ++source_input_counts[source_input.Get()];
-      candidates.push_back(Candidate{
-          op,
-          Int8ProductPlan{source_input, *weight_const, weight_kind, rows, cols,
-                          half_dequant},
-          facts,
-          act_q_op,
-          act_dq_op,
-          act_q_tensor,
-          act_dq_tensor,
-          weight_dq_op,
-          weight_dq_out,
-      });
-    }
-
-    struct PairTracker {
-      LiteRtOp q_op = nullptr;
-      Int8BypassPairFacts facts;
-    };
-    std::unordered_map<LiteRtOp, PairTracker> act_pairs;
-    struct WeightDqTracker {
-      Tensor out;
-      size_t taken_uses = 0;
-    };
-    std::unordered_map<LiteRtOp, WeightDqTracker> weight_dqs;
-
-    for (auto& c : candidates) {
-      c.facts.shared_input_eligible_fcs =
-          source_input_counts[c.plan.input.Get()];
-      if (!AcceptsInt8Product(policy, activations, env_value, c.facts)) {
-        continue;
-      }
-      int8_product_fcs_.emplace(c.op.Get(), c.plan);
-      if (c.act_dq_op != nullptr) {
-        auto [it, inserted] = act_pairs.emplace(
-            c.act_dq_op, PairTracker{c.act_q_op, Int8BypassPairFacts{}});
-        if (inserted) {
-          it->second.facts.pair_valid = true;
-          it->second.facts.quant_uses = c.act_q_tensor->Uses().size();
-          it->second.facts.dequant_uses = c.act_dq_tensor->Uses().size();
-          it->second.facts.quant_is_subgraph_output =
-              subgraph_outputs.count(c.act_q_tensor->Get()) != 0;
-          it->second.facts.dequant_is_subgraph_output =
-              subgraph_outputs.count(c.act_dq_tensor->Get()) != 0;
-        }
-        ++it->second.facts.dequant_taken_fcs;
-      }
-      if (c.weight_dq_op != nullptr) {
-        auto [it, inserted] = weight_dqs.emplace(
-            c.weight_dq_op, WeightDqTracker{*c.weight_dq_out, 0});
-        ++it->second.taken_uses;
-      }
-    }
-
-    for (const auto& [dq_op, tracker] : act_pairs) {
-      if (BypassStaticFp8QdqPairForInt8(tracker.facts)) {
-        unlowered_ops_.insert(tracker.q_op);
-        unlowered_ops_.insert(dq_op);
-        ++int8_bypassed_pairs_;
-      }
-    }
-    for (const auto& [w_dq_op, tracker] : weight_dqs) {
-      if (tracker.taken_uses == tracker.out.Uses().size() &&
-          subgraph_outputs.count(tracker.out.Get()) == 0) {
-        unlowered_ops_.insert(w_dq_op);
-      }
-    }
-    return {};
-  }
 
   struct NarrowProductPlan {
     Int8ProductPlan product;
@@ -16230,8 +15984,7 @@ class TensorRtGraphBuilder {
     for (const auto& op : subgraph.Ops()) {
       if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
           op_order_.count(op.Get()) == 0 ||
-          unlowered_ops_.count(op.Get()) != 0 ||
-          int8_product_fcs_.count(op.Get()) != 0 || op.Inputs().size() < 2 ||
+          unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2 ||
           op.Inputs().size() > 3 || op.Outputs().size() != 1) {
         continue;
       }
@@ -16372,7 +16125,6 @@ class TensorRtGraphBuilder {
       if (use.user_arg_ind != 0 ||
           user.Code() != kLiteRtOpCodeTflFullyConnected ||
           unlowered_ops_.count(user.Get()) != 0 ||
-          int8_product_fcs_.count(user.Get()) != 0 ||
           narrow_product_fcs_.count(user.Get()) != 0) {
         continue;
       }
@@ -16470,7 +16222,6 @@ class TensorRtGraphBuilder {
       if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
           op_order_.count(op.Get()) == 0 ||
           unlowered_ops_.count(op.Get()) != 0 ||
-          int8_product_fcs_.count(op.Get()) != 0 ||
           narrow_product_fcs_.count(op.Get()) != 0 || op.Inputs().size() < 2) {
         continue;
       }
@@ -16767,17 +16518,6 @@ class TensorRtGraphBuilder {
                "inputs=%zu quantizes=%zu fused_fcs=%zu",
                dynamic_fp8_inputs_.size(), dynamic_fp8_quantizes_,
                dynamic_fp8_fcs_);
-  }
-
-  void LogDiffusionInt8Products() {
-    if (int8_product_fcs_lowered_ == 0) {
-      return;
-    }
-    LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX diffusion INT8 products: "
-               "inputs=%zu quantizes=%zu fcs=%zu bypassed_pairs=%zu",
-               int8_dynamic_inputs_.size(), int8_dynamic_quantizes_,
-               int8_product_fcs_lowered_, int8_bypassed_pairs_);
   }
 
   void LogDiffusionNarrowProducts() {
@@ -18279,14 +18019,15 @@ class TensorRtGraphBuilder {
     nvinfer1::ITensor* row_scale = nullptr;
   };
 
-  // Candidate W5-int8: host-requantizes per-row weights from direct FP8 or
-  // FLOAT16 to symmetric INT8 [-127, 127], computes per-token dynamic INT8
-  // activation quantization (one IQuantize per distinct input tensor), and
-  // lowers IDequantize(xq, 1.0, kFLOAT) x IDequantize(q, s_w, axis 0,
-  // kFLOAT)^T -> Mul(a) -> [Unflatten] -> [Bias] -> [Act].
+  // Dynamic INT8 x per-row INT8 product lowering (used by candidate
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8): host-requantizes
+  // per-row weights from direct FP8 or FLOAT16 to symmetric INT8 [-127, 127],
+  // computes per-token dynamic INT8 activation quantization (one IQuantize per
+  // distinct input tensor), and lowers IDequantize(xq, 1.0, kFLOAT) x
+  // IDequantize(q, s_w, axis 0, kFLOAT)^T -> Mul(a) -> [Unflatten] -> [Bias]
+  // -> [Act].
   Expected<void> LowerInt8ProductFullyConnected(const Op& op,
-                                                const Int8ProductPlan& plan,
-                                                bool count_as_narrow = false) {
+                                                const Int8ProductPlan& plan) {
     const int64_t rows = plan.rows;
     const int64_t cols = plan.cols;
     const size_t weight_count =
@@ -18379,11 +18120,8 @@ class TensorRtGraphBuilder {
         AddFloatConstant(absl::MakeConstSpan(w_scales), w_scale_dims,
                          "diffusion_int8_w_scale_" + out_tag,
                          nvinfer1::DataType::kFLOAT));
-    const nvinfer1::DataType dq_type = plan.half_dequant
-                                           ? nvinfer1::DataType::kHALF
-                                           : nvinfer1::DataType::kFLOAT;
-    auto* w_dq = network_->addDequantize(*w_const->getOutput(0),
-                                         *w_scale_tensor, dq_type);
+    auto* w_dq = network_->addDequantize(
+        *w_const->getOutput(0), *w_scale_tensor, nvinfer1::DataType::kFLOAT);
     if (w_dq == nullptr || w_dq->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product weight dequantize");
@@ -18487,7 +18225,6 @@ class TensorRtGraphBuilder {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to add TensorRT INT8 product quantize layer");
       }
-      ++int8_dynamic_quantizes_;
       it = int8_dynamic_inputs_
                .emplace(plan.input.Get(),
                         DynamicInt8Input{q_layer->getOutput(0),
@@ -18498,14 +18235,14 @@ class TensorRtGraphBuilder {
     // Private IDequantize per product, directly feeding MatrixMultiply.
     nvinfer1::Dims scalar_0d{};
     scalar_0d.nbDims = 0;
-    const float act_dq_scale = plan.half_dequant ? std::ldexp(1.0f, -4) : 1.0f;
+    const float act_dq_scale = 1.0f;
     LITERT_ASSIGN_OR_RETURN(
         auto* dq_scale,
         AddFloatConstant(absl::MakeConstSpan(&act_dq_scale, 1), scalar_0d,
                          "diffusion_int8_dq_scale_" + out_tag,
                          nvinfer1::DataType::kFLOAT));
-    auto* act_dq =
-        network_->addDequantize(*it->second.quantized, *dq_scale, dq_type);
+    auto* act_dq = network_->addDequantize(*it->second.quantized, *dq_scale,
+                                           nvinfer1::DataType::kFLOAT);
     if (act_dq == nullptr || act_dq->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product activation dequantize");
@@ -18517,32 +18254,9 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product matrix multiply");
     }
-    nvinfer1::ITensor* product_out = product->getOutput(0);
-    nvinfer1::ITensor* row_scale_out = it->second.row_scale;
-    if (plan.half_dequant) {
-      LITERT_ASSIGN_OR_RETURN(
-          product_out, AddCastTensor(product_out, nvinfer1::DataType::kFLOAT));
-      nvinfer1::Dims scalar_2d{};
-      scalar_2d.nbDims = 2;
-      scalar_2d.d[0] = 1;
-      scalar_2d.d[1] = 1;
-      const float unshift = std::ldexp(1.0f, 4);
-      LITERT_ASSIGN_OR_RETURN(
-          auto* c_unshift,
-          AddFloatConstant(absl::MakeConstSpan(&unshift, 1), scalar_2d,
-                           "diffusion_int8_unshift_" + out_tag,
-                           nvinfer1::DataType::kFLOAT));
-      auto* shifted_scale = network_->addElementWise(
-          *row_scale_out, *c_unshift, nvinfer1::ElementWiseOperation::kPROD);
-      if (shifted_scale == nullptr || shifted_scale->getOutput(0) == nullptr) {
-        return Error(kLiteRtStatusErrorCompilation,
-                     "Failed to add TensorRT INT8 product half-dequant row "
-                     "scale unshift");
-      }
-      row_scale_out = shifted_scale->getOutput(0);
-    }
-    auto* rescaled = network_->addElementWise(
-        *product_out, *row_scale_out, nvinfer1::ElementWiseOperation::kPROD);
+    auto* rescaled =
+        network_->addElementWise(*product->getOutput(0), *it->second.row_scale,
+                                 nvinfer1::ElementWiseOperation::kPROD);
     if (rescaled == nullptr || rescaled->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT INT8 product row rescale");
@@ -18571,11 +18285,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
     LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
-    if (count_as_narrow) {
-      ++narrow_product_fcs_lowered_;
-    } else {
-      ++int8_product_fcs_lowered_;
-    }
+    ++narrow_product_fcs_lowered_;
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
@@ -18718,15 +18428,10 @@ class TensorRtGraphBuilder {
         return LowerNativeBlockwiseFullyConnected(op, *native, block_scales);
       }
     }
-    if (auto int8_fc = int8_product_fcs_.find(op.Get());
-        int8_fc != int8_product_fcs_.end()) {
-      return LowerInt8ProductFullyConnected(op, int8_fc->second);
-    }
     if (auto narrow_fc = narrow_product_fcs_.find(op.Get());
         narrow_fc != narrow_product_fcs_.end()) {
       if (narrow_fc->second.mode == DiffusionNarrowProducts::kInt8) {
-        return LowerInt8ProductFullyConnected(op, narrow_fc->second.product,
-                                              /*count_as_narrow=*/true);
+        return LowerInt8ProductFullyConnected(op, narrow_fc->second.product);
       }
       return LowerNarrowFp8ProductFullyConnected(op, narrow_fc->second.product);
     }
@@ -28880,14 +28585,9 @@ class TensorRtGraphBuilder {
   std::unordered_map<LiteRtTensor, DynamicFp8ScaledInput> dynamic_fp8_inputs_;
   size_t dynamic_fp8_fcs_ = 0;
   size_t dynamic_fp8_quantizes_ = 0;
-  // Under LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS (1 or 2): planned
-  // INT8-requantized FULLY_CONNECTED ops and cached per-input dynamic INT8
-  // activation quantizations.
-  std::unordered_map<LiteRtOp, Int8ProductPlan> int8_product_fcs_;
+  // Under LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS: cached per-input
+  // dynamic INT8 activation quantizations and planned narrow FCs.
   std::unordered_map<LiteRtTensor, DynamicInt8Input> int8_dynamic_inputs_;
-  size_t int8_product_fcs_lowered_ = 0;
-  size_t int8_dynamic_quantizes_ = 0;
-  size_t int8_bypassed_pairs_ = 0;
   DiffusionNarrowProducts narrow_products_mode_ = DiffusionNarrowProducts::kOff;
   std::unordered_map<LiteRtOp, NarrowProductPlan> narrow_product_fcs_;
   size_t narrow_product_fcs_lowered_ = 0;

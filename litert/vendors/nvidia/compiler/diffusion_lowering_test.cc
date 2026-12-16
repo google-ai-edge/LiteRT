@@ -1643,108 +1643,16 @@ TEST(Fp8DynamicInputsTest, RowScaleAndReferenceHandleZeroOutlierAndWideRange) {
   EXPECT_NEAR(out[12], 1.0e6f, 1.0f);
 }
 
-// LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS: candidate, off unless
-// "1" or "2", under diffusion + FP32 activations only.
-TEST(Int8ProductsTest, PlannedOnlyUnderDiffusionFp32WithOneOrTwo) {
-  EXPECT_STREQ(kDiffusionInt8ProductsEnv,
-               "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS");
-  using Mode = DiffusionInt8Products;
-  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-  const DiffusionActivations bf16 = DiffusionActivations::kBf16;
-  const DiffusionActivations fp16 = DiffusionActivations::kFp16;
-  struct Case {
-    const char* policy;
-    DiffusionActivations activations;
-    const char* env;
-    Mode expected;
-  };
-  const Case cases[] = {
-      {"diffusion", fp32, nullptr, Mode::kOff},
-      {"diffusion", fp32, "", Mode::kOff},
-      {"diffusion", fp32, "0", Mode::kOff},
-      {"diffusion", fp32, "1", Mode::kAll},
-      {"diffusion", fp32, "2", Mode::kSharedInputOnly},
-      {"diffusion", fp32, "4", Mode::kAllHalfDequant},
-      {"diffusion", fp32, "3", Mode::kOff},
-      {"diffusion", fp32, "true", Mode::kOff},
-      {"diffusion", fp32, " 1", Mode::kOff},
-      // 16-bit activation modes decline.
-      {"diffusion", fp16, "1", Mode::kOff},
-      {"diffusion", fp16, "2", Mode::kOff},
-      {"diffusion", fp16, "4", Mode::kOff},
-      {"diffusion", bf16, "1", Mode::kOff},
-      {"diffusion", bf16, "2", Mode::kOff},
-      {"diffusion", bf16, "4", Mode::kOff},
-      // Other policies decline.
-      {nullptr, fp32, "1", Mode::kOff},
-      {"", fp32, "1", Mode::kOff},
-      {"all", fp32, "1", Mode::kOff},
-      {"all", fp32, "4", Mode::kOff},
-      {"safe", fp32, "2", Mode::kOff},
-      {"gemma4", fp32, "1", Mode::kOff},
-  };
-  for (const Case& c : cases) {
-    EXPECT_EQ(PlanDiffusionInt8Products(c.policy, c.activations, c.env),
-              c.expected);
-  }
-}
-
-TEST(Int8ProductsTest, EligibilitySharedInputAndPairBypassPredicates) {
-  Int8ProductFacts valid;
-  valid.input_runtime_float32 = true;
-  valid.input_unquantized = true;
-  valid.output_float32 = true;
-  valid.output_unquantized = true;
-  valid.weight_kind = Int8ProductWeightKind::kDirectFp8;
-  valid.weight_rows = 256;
-  valid.weight_cols = 256;  // 65536 == 2^16
-  valid.shared_input_eligible_fcs = 1;
-  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-
-  // Value "1" and "4" take single-consumer and shared-input eligible ops;
-  // value "2" requires shared_input_eligible_fcs >= 2.
-  EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", valid));
-  EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "4", valid));
-  EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "2", valid));
-  {
-    Int8ProductFacts shared = valid;
-    shared.shared_input_eligible_fcs = 2;
-    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", shared));
-    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "2", shared));
-    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "4", shared));
-  }
-  // FLOAT16 behind DEQUANTIZE is also eligible.
-  {
-    Int8ProductFacts fp16_w = valid;
-    fp16_w.weight_kind = Int8ProductWeightKind::kFloat16Dequant;
-    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", fp16_w));
-  }
+// Shared INT8 product helpers used by NARROW_PRODUCTS=int8: weight shape
+// eligibility (>= 2^16 elements) and static FP8 Q/DQ pair bypass predicate.
+TEST(Int8ProductsTest, WeightShapeEligibilityAndPairBypassPredicates) {
   // Below 2^16 weight elements is declined; exactly 2^16 is accepted.
-  {
-    Int8ProductFacts small = valid;
-    small.weight_rows = 255;
-    small.weight_cols = 256;
-    EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "1", small));
-    small.weight_rows = 65535;
-    small.weight_cols = 1;
-    EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "1", small));
-    small.weight_rows = 65536;
-    small.weight_cols = 1;
-    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", small));
-  }
-  // Invalid individual facts declined.
-  auto reject = [&](auto mutate) {
-    Int8ProductFacts f = valid;
-    mutate(f);
-    EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "1", f));
-  };
-  reject([](auto& f) { f.input_runtime_float32 = false; });
-  reject([](auto& f) { f.input_unquantized = false; });
-  reject([](auto& f) { f.output_float32 = false; });
-  reject([](auto& f) { f.output_unquantized = false; });
-  reject([](auto& f) { f.weight_kind = Int8ProductWeightKind::kNone; });
-  reject([](auto& f) { f.weight_rows = 0; });
-  reject([](auto& f) { f.weight_cols = -256; });
+  EXPECT_TRUE(IsInt8ProductWeightShapeEligible(256, 256));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(255, 256));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(65535, 1));
+  EXPECT_TRUE(IsInt8ProductWeightShapeEligible(65536, 1));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(0, 256));
+  EXPECT_FALSE(IsInt8ProductWeightShapeEligible(256, -256));
 
   // Static Q/DQ pair bypass predicate: bypassed only when every consumer of
   // DEQUANTIZE is taken and neither intermediate tensor is exposed.

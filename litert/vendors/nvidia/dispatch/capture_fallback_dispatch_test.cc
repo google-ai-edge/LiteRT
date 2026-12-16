@@ -246,8 +246,6 @@ class CaptureFallbackDispatchTest : public ::testing::Test {
         "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS", nullptr);
     ScopedTestEnv hybrid_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS",
                              nullptr);
-    ScopedTestEnv int8_prod_env(
-        "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS", nullptr);
     ScopedTestEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "0");
     ScopedTestEnv aot_env("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR", nullptr);
     LiteRtCompilerPlugin plugin = nullptr;

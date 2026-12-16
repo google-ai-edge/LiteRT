@@ -98,8 +98,6 @@ inline constexpr char kFp8QdqShared[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED";
 inline constexpr char kFp8DynamicInputs[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS";
-inline constexpr char kInt8Products[] =
-    "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS";
 inline constexpr char kFp16RuntimeFc[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
 inline constexpr char kGroupNorm[] =
@@ -2103,38 +2101,6 @@ class SharedFp8QdqProductsGraph {
     for (int32_t p = 0; p < products_; ++p) {
       const std::vector<float> base_out = DirectFp8FullyConnectedReference(
           base_qdq, base_rows, rows_, columns_, weights_fp8_[p], {scales_[p]});
-      for (int32_t m = 0; m < tokens_; ++m) {
-        const int32_t src = m % base_rows;
-        std::copy_n(base_out.data() + static_cast<size_t>(src) * rows_, rows_,
-                    full.data() + static_cast<size_t>(m) * width +
-                        static_cast<size_t>(p) * rows_);
-      }
-    }
-    return full;
-  }
-
-  // Scalar reference when LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS
-  // bypasses the static FP8 Q/DQ pair and runs per-token INT8 x per-row INT8
-  // directly on the unquantized input.
-  std::vector<float> Int8RequantizedReferenceRepeatedBaseRows(
-      const std::vector<float>& base, int32_t base_rows) const {
-    const size_t width = static_cast<size_t>(products_) * rows_;
-    std::vector<float> full(static_cast<size_t>(tokens_) * width);
-    std::vector<int8_t> w_q(static_cast<size_t>(rows_) * columns_);
-    std::vector<float> w_s(rows_);
-    std::vector<float> row_real(columns_);
-    for (int32_t p = 0; p < products_; ++p) {
-      for (int32_t r = 0; r < rows_; ++r) {
-        const size_t offset = static_cast<size_t>(r) * columns_;
-        for (int32_t k = 0; k < columns_; ++k) {
-          row_real[k] =
-              Fp8E4M3FnBitsToFloat(weights_fp8_[p][offset + k]) * scales_[p];
-        }
-        w_s[r] = RequantizeRowToSymmetricInt8(row_real.data(), columns_,
-                                              w_q.data() + offset);
-      }
-      const std::vector<float> base_out = Int8DynamicProductReference(
-          base.data(), base_rows, rows_, columns_, w_q.data(), w_s.data());
       for (int32_t m = 0; m < tokens_; ++m) {
         const int32_t src = m % base_rows;
         std::copy_n(base_out.data() + static_cast<size_t>(src) * rows_, rows_,
