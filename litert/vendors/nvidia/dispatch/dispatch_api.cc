@@ -5164,6 +5164,10 @@ class LiteRtDispatchInvocationContextT {
       residency_lock = std::unique_lock<std::mutex>(aot_residency_->mutex);
       LITERT_RETURN_IF_ERROR(EnsureAotEngineResident());
     }
+    if (execution_context_ == nullptr) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "TensorRT execution context is not initialized");
+    }
     if (noted_thread_ != std::this_thread::get_id() ||
         noted_stream_ != stream_) {
       noted_thread_ = std::this_thread::get_id();
@@ -5476,10 +5480,19 @@ class LiteRtDispatchInvocationContextT {
         execution_context_->setDeviceMemoryV2(
             std::get<0>(arena), static_cast<int64_t>(std::get<2>(arena)));
         bound_arena_ptr_ = std::get<0>(arena);
+        bound_arena_size_ = std::get<2>(arena);
         bound_arena_version_ = std::get<1>(arena);
       }
     }
-    if (!batched) LITERT_RETURN_IF_ERROR(EnqueueStep());
+    if (!batched) {
+      auto enqueued = EnqueueStep();
+      if (!enqueued) {
+        if (CanFallbackFromWholeGraphCapture()) {
+          enqueued = RecoverFromWholeGraphCaptureFailure(enqueued.Error());
+        }
+        LITERT_RETURN_IF_ERROR(enqueued);
+      }
+    }
     if (invocation_count_ == 1 && whole_graph_capture_ && !slot_group_ &&
         bytecode_.step_feed.has_value() && !UpdatesStateInPlace() &&
         execution_context_->isStreamCapturable(stream_)) {
@@ -5864,7 +5877,9 @@ class LiteRtDispatchInvocationContextT {
     std::fill(bound_input_ptrs_.begin(), bound_input_ptrs_.end(), nullptr);
     std::fill(bound_output_ptrs_.begin(), bound_output_ptrs_.end(), nullptr);
     bound_arena_ptr_ = nullptr;
+    bound_arena_size_ = 0;
     bound_arena_version_ = 0;
+    whole_graph_capture_ = false;
     device_memory_bytes_ = -1;
     resident_has_run_ = false;
   }
@@ -9310,6 +9325,93 @@ class LiteRtDispatchInvocationContextT {
     return EnqueueDirect();
   }
 
+  // Whole-graph CUDA-graph capture is best effort for plain engines (no step
+  // feed, no in-place state updates, no batched slot group, no drafter, and
+  // not managing its own step graph).
+  bool CanFallbackFromWholeGraphCapture() {
+    return whole_graph_capture_ && !own_graph_enabled_ &&
+           !bytecode_.step_feed.has_value() && !slot_group_ &&
+           !draft_.enabled && !UpdatesStateInPlace();
+  }
+
+  // Recovers once per context when TensorRT-RTX whole-graph capture fails
+  // inside enqueueV3 by recreating the execution context with CUDA graph
+  // capture disabled and reapplying every binding in place.
+  Expected<void> RecoverFromWholeGraphCaptureFailure(const Error& error) {
+    whole_graph_capture_ = false;
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA dispatch %s: CUDA graph capture failed (%s); "
+               "this context runs without it",
+               bytecode_.function_name.c_str(), error.Message().c_str());
+    static_cast<void>(cudaGetLastError());
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream_, &capture_status) == cudaSuccess &&
+        capture_status != cudaStreamCaptureStatusNone) {
+      cudaGraph_t captured = nullptr;
+      if (cudaStreamEndCapture(stream_, &captured) == cudaSuccess &&
+          captured != nullptr) {
+        cudaGraphDestroy(captured);
+      }
+    }
+    static_cast<void>(cudaGetLastError());
+    if (!runtime_config_ || !engine_) {
+      return error;
+    }
+    execution_context_.reset();
+    if (!runtime_config_->setCudaGraphStrategy(
+            nvinfer1::CudaGraphStrategy::kDISABLED)) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Failed to disable TensorRT CUDA graph strategy");
+    }
+    execution_context_.reset(
+        engine_->createExecutionContext(runtime_config_.get()));
+    if (!execution_context_) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Failed to create fallback TensorRT execution context");
+    }
+    for (size_t i = 0; i < bound_input_ptrs_.size(); ++i) {
+      if (bound_input_ptrs_[i] == nullptr ||
+          bytecode_.input_names[i].empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(
+              bytecode_.input_names[i].c_str(), bound_input_ptrs_[i])) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT input tensor");
+      }
+    }
+    for (size_t i = 0; i < bound_output_ptrs_.size(); ++i) {
+      if (bound_output_ptrs_[i] == nullptr ||
+          bytecode_.output_names[i].empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(
+              bytecode_.output_names[i].c_str(), bound_output_ptrs_[i])) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT output tensor");
+      }
+    }
+    if (bound_arena_ptr_ != nullptr && bound_arena_size_ > 0) {
+      execution_context_->setDeviceMemoryV2(
+          bound_arena_ptr_, static_cast<int64_t>(bound_arena_size_));
+    }
+    if (layer_profiler_) {
+      execution_context_->setProfiler(layer_profiler_.get());
+    }
+    if (!aux_streams_.empty()) {
+      execution_context_->setAuxStreams(
+          aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
+    }
+    for (const auto& output : debug_outputs_) {
+      if (!execution_context_->setTensorAddress(output.name.c_str(),
+                                                output.device.get())) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Could not rebind debug output " + output.name);
+      }
+    }
+    return EnqueueStep();
+  }
+
   Expected<void> CaptureOwnGraph(OwnGraph* graph) {
     const char* name = bytecode_.function_name.c_str();
     cudaError_t status = cudaStreamBeginCapture(stream_, own_graph_mode_);
@@ -10376,10 +10478,11 @@ class LiteRtDispatchInvocationContextT {
                                 static_cast<size_t>(device_memory_bytes_)));
     if (arena.first != bound_arena_ptr_ ||
         arena.second != bound_arena_version_) {
-      execution_context_->setDeviceMemoryV2(
-          arena.first,
-          static_cast<int64_t>(device_context_->shared_arena_size()));
+      const size_t arena_size = device_context_->shared_arena_size();
+      execution_context_->setDeviceMemoryV2(arena.first,
+                                            static_cast<int64_t>(arena_size));
       bound_arena_ptr_ = arena.first;
+      bound_arena_size_ = arena_size;
       bound_arena_version_ = arena.second;
     }
     return {};
@@ -10583,6 +10686,7 @@ class LiteRtDispatchInvocationContextT {
   // its activation memory (kSTATIC allocation strategy).
   int64_t device_memory_bytes_ = -1;
   void* bound_arena_ptr_ = nullptr;
+  size_t bound_arena_size_ = 0;
   uint64_t bound_arena_version_ = 0;
   uint64_t invocation_count_ = 0;
   // UsesProcessArena(): decided once.
