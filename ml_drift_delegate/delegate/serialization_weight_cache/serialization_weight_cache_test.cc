@@ -49,6 +49,7 @@
 #include "ml_drift_delegate/delegate/precision.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/build_identifier.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/cache_builder.h"
+#include "ml_drift_delegate/delegate/serialization_weight_cache/page_cache_warmer.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_schema_generated.h"
 #include "tflite/c/common.h"
 
@@ -72,6 +73,9 @@ class SerializationWeightCacheTestPeer {
   }
   static const CacheBuilder& GetBuilder(const SerializationWeightCache& cache) {
     return cache.builder_;
+  }
+  static PageCacheWarmer& GetPageCacheWarmer(SerializationWeightCache& cache) {
+    return cache.page_cache_warmer_;
   }
 };
 }  // namespace ml_drift
@@ -559,6 +563,176 @@ TEST_P(SerializationWeightCacheTest,
   EXPECT_EQ(loaded_writer.GetAccess(), ml_drift::AccessType::kRead);
 }
 
+TEST_P(SerializationWeightCacheTest, StartReadAheadReadsLoadedBuffers) {
+  const uint64_t unique_model_identifier = 1234;
+  ASSERT_OK(cache.StartBuild(tmp_dir, "start_read_ahead_reads_loaded_buffers",
+                             unique_model_identifier));
+  InsertTensors(GetQuantizationParamTensor());
+  uint64_t total_size = 0;
+  for (const auto& [id, tensor_desc] : tensor_descs) {
+    total_size += tensor_desc.GetData().size();
+  }
+  ASSERT_GT(total_size, 0u);
+  ASSERT_OK(cache.StopBuild());
+  ASSERT_OK(cache.Load(tmp_dir, "start_read_ahead_reads_loaded_buffers",
+                       unique_model_identifier));
+  ml_drift::PageCacheWarmer& warmer =
+      ml_drift::SerializationWeightCacheTestPeer::GetPageCacheWarmer(cache);
+
+  cache.StartReadAhead();
+  warmer.Wait();
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+  EXPECT_EQ(warmer.bytes_read(), total_size);
+#else
+  EXPECT_EQ(warmer.bytes_read(), 0);
+#endif
+  // The cache is unaffected by the read.
+  for (const auto& [id, expected_desc] : tensor_descs) {
+    ml_drift::TensorDescriptor loaded_desc;
+    ASSERT_OK(cache.LookUp(id, GetQuantizationParamTensor(), loaded_desc));
+    EXPECT_THAT(loaded_desc, TensorDescEq(expected_desc));
+  }
+}
+
+TEST_P(SerializationWeightCacheTest, StartReadAheadDoesNothingWhileBuilding) {
+  const uint64_t unique_model_identifier = 1234;
+  ASSERT_OK(cache.StartBuild(tmp_dir, "start_read_ahead_while_building",
+                             unique_model_identifier));
+  InsertTensors(GetQuantizationParamTensor());
+  ml_drift::PageCacheWarmer& warmer =
+      ml_drift::SerializationWeightCacheTestPeer::GetPageCacheWarmer(cache);
+
+  cache.StartReadAhead();
+  warmer.Wait();
+
+  EXPECT_EQ(warmer.bytes_read(), 0);
+  EXPECT_OK(cache.StopBuild());
+}
+
+TEST_P(SerializationWeightCacheTest,
+       StartReadAheadDoesNothingAfterStopBuildWithoutLoad) {
+  const uint64_t unique_model_identifier = 1234;
+  ASSERT_OK(cache.StartBuild(tmp_dir, "start_read_ahead_without_load",
+                             unique_model_identifier));
+  InsertTensors(GetQuantizationParamTensor());
+  ASSERT_OK(cache.StopBuild());
+  ml_drift::PageCacheWarmer& warmer =
+      ml_drift::SerializationWeightCacheTestPeer::GetPageCacheWarmer(cache);
+
+  cache.StartReadAhead();
+  warmer.Wait();
+
+  EXPECT_EQ(warmer.bytes_read(), 0);
+}
+
+TEST_P(SerializationWeightCacheTest,
+       StartReadAheadAccumulatesMultipleSubgraphs) {
+  const std::string model_token = "start_read_ahead_multi_subgraph";
+  const uint64_t subgraph_1_id = 111;
+  const uint64_t subgraph_2_id = 222;
+  uint64_t total_size = 0;
+  for (const auto& [id, tensor_desc] : tensor_descs) {
+    total_size += tensor_desc.GetData().size();
+  }
+  ASSERT_GT(total_size, 0u);
+
+  ASSERT_OK(cache.StartBuild(tmp_dir, model_token, subgraph_1_id));
+  InsertTensors(GetQuantizationParamTensor());
+  ASSERT_OK(cache.StopBuild());
+  ASSERT_OK(cache.Load(tmp_dir, model_token, subgraph_1_id));
+  cache.StartReadAhead();
+
+  ASSERT_OK(cache.StartBuild(tmp_dir, model_token, subgraph_2_id));
+  constexpr uint32_t kSubgraph2TensorId = 1000;
+  ASSERT_OK(cache.Insert(kSubgraph2TensorId, GetQuantizationParamTensor(),
+                         tensor_descs.at(19)));
+  const uint64_t subgraph_2_size = tensor_descs.at(19).GetData().size();
+  ASSERT_GT(subgraph_2_size, 0u);
+  ASSERT_OK(cache.StopBuild());
+  ASSERT_OK(cache.Load(tmp_dir, model_token, subgraph_2_id));
+  cache.StartReadAhead();
+
+  ml_drift::PageCacheWarmer& warmer =
+      ml_drift::SerializationWeightCacheTestPeer::GetPageCacheWarmer(cache);
+  warmer.Wait();
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+  EXPECT_EQ(warmer.bytes_read(), total_size + subgraph_2_size);
+#else
+  EXPECT_EQ(warmer.bytes_read(), 0);
+#endif
+}
+
+TEST_P(SerializationWeightCacheTest, StartReadAheadCoalescesOverlappingRanges) {
+  const std::string model_token = "start_read_ahead_coalesces_overlapping";
+  const uint64_t unique_model_identifier = 1234;
+  ASSERT_OK(cache.StartBuild(tmp_dir, model_token, unique_model_identifier));
+  ml_drift::TensorDescriptor tensor_desc(DataType::kFloat32,
+                                         TensorStorageType::kBuffer,
+                                         Layout::kLinear);
+  tensor_desc.SetAccess(ml_drift::AccessType::kRead);
+  tensor_desc.SetData(std::vector<uint8_t>(256, 0xAB));
+  ASSERT_OK(cache.Insert(1, GetQuantizationParamTensor(), tensor_desc));
+  ASSERT_OK(cache.Insert(2, GetQuantizationParamTensor(), tensor_desc));
+  ASSERT_OK(cache.Insert(3, GetQuantizationParamTensor(), tensor_desc));
+  ASSERT_OK(cache.StopBuild());
+  ASSERT_OK(cache.Load(tmp_dir, model_token, unique_model_identifier));
+
+  // Duplicate [0, 100) and partially overlapping [50, 150) should coalesce to
+  // a single [0, 150) read instead of 300 bytes.
+  ml_drift::SerializationWeightCacheTestPeer::InjectMaliciousCacheEntry(
+      cache, 1, GetQuantizationParamTensor(), /*offset=*/0, /*size=*/100);
+  ml_drift::SerializationWeightCacheTestPeer::InjectMaliciousCacheEntry(
+      cache, 2, GetQuantizationParamTensor(), /*offset=*/0, /*size=*/100);
+  ml_drift::SerializationWeightCacheTestPeer::InjectMaliciousCacheEntry(
+      cache, 3, GetQuantizationParamTensor(), /*offset=*/50, /*size=*/100);
+
+  ml_drift::PageCacheWarmer& warmer =
+      ml_drift::SerializationWeightCacheTestPeer::GetPageCacheWarmer(cache);
+  cache.StartReadAhead();
+  warmer.Wait();
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+  EXPECT_EQ(warmer.bytes_read(), 150);
+#else
+  EXPECT_EQ(warmer.bytes_read(), 0);
+#endif
+}
+
+TEST_P(SerializationWeightCacheTest, StartReadAheadSkipsOverflowingOffset) {
+  const std::string model_token = "start_read_ahead_skips_overflowing_offset";
+  const uint64_t unique_model_identifier = 1234;
+  ASSERT_OK(cache.StartBuild(tmp_dir, model_token, unique_model_identifier));
+  ml_drift::TensorDescriptor tensor_desc(DataType::kFloat32,
+                                         TensorStorageType::kBuffer,
+                                         Layout::kLinear);
+  tensor_desc.SetAccess(ml_drift::AccessType::kRead);
+  tensor_desc.SetData(std::vector<uint8_t>(64, 0xAB));
+  ASSERT_OK(cache.Insert(1, GetQuantizationParamTensor(), tensor_desc));
+  ASSERT_OK(cache.StopBuild());
+  ASSERT_OK(cache.Load(tmp_dir, model_token, unique_model_identifier));
+
+  ml_drift::SerializationWeightCacheTestPeer::InjectMaliciousCacheEntry(
+      cache, 1, GetQuantizationParamTensor(),
+      /*offset=*/std::numeric_limits<size_t>::max(), /*size=*/64);
+
+  ml_drift::PageCacheWarmer& warmer =
+      ml_drift::SerializationWeightCacheTestPeer::GetPageCacheWarmer(cache);
+  cache.StartReadAhead();
+  warmer.Wait();
+
+  EXPECT_EQ(warmer.bytes_read(), 0);
+}
+
+TEST_P(SerializationWeightCacheTest, StopReadAheadWithoutStartDoesNothing) {
+  cache.StopReadAhead();
+
+  EXPECT_EQ(ml_drift::SerializationWeightCacheTestPeer::GetPageCacheWarmer(
+                cache)
+                .bytes_read(),
+            0);
+}
 TEST_P(SerializationWeightCacheTest, ExceedsMaxSupportedSubgraphsFails) {
   const uint64_t unique_model_identifier_base = 1000;
   ml_drift::TensorDescriptor tensor_desc;

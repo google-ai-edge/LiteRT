@@ -36,6 +36,7 @@ inline uint64_t Fingerprint64(const char* s, size_t len) {
 #include <unistd.h>
 #endif  // defined(_WIN32)
 
+#include <algorithm>
 #include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +65,7 @@ inline uint64_t Fingerprint64(const char* s, size_t len) {
 #include "ml_drift_delegate/delegate/serialization_weight_cache/cache_builder.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/file_util.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/mmap_handle.h"
+#include "ml_drift_delegate/delegate/serialization_weight_cache/page_cache_warmer.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_schema_generated.h"
 #include "tflite/delegates/serialization.h"
 
@@ -131,6 +133,35 @@ uint64_t ComputeConstantBufferIdsFingerprint(
                        buffer_data.size() * sizeof(uint64_t));
 }
 
+// Sorts `ranges` by offset and merges overlapping or adjacent ranges in place.
+void CoalesceRanges(std::vector<PageCacheWarmer::Range>& ranges) {
+  if (ranges.empty()) {
+    return;
+  }
+  absl::c_sort(ranges, [](const PageCacheWarmer::Range& a,
+                          const PageCacheWarmer::Range& b) {
+    return a.offset < b.offset;
+  });
+  auto range_end = [](const PageCacheWarmer::Range& range) -> uint64_t {
+    if (range.size > std::numeric_limits<uint64_t>::max() - range.offset) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return range.offset + range.size;
+  };
+  size_t write_idx = 0;
+  uint64_t current_end = range_end(ranges[0]);
+  for (size_t i = 1; i < ranges.size(); ++i) {
+    if (ranges[i].offset <= current_end) {
+      current_end = std::max(current_end, range_end(ranges[i]));
+      ranges[write_idx].size = current_end - ranges[write_idx].offset;
+    } else {
+      ++write_idx;
+      ranges[write_idx] = ranges[i];
+      current_end = range_end(ranges[write_idx]);
+    }
+  }
+  ranges.resize(write_idx + 1);
+}
 }  // namespace
 
 absl::Status SerializationWeightCache::StartBuild(
@@ -147,6 +178,10 @@ absl::Status SerializationWeightCache::StartBuild(
 
 absl::Status SerializationWeightCache::StartBuildInternal(
     uint64_t unique_model_identifier) {
+  is_loaded_ = false;
+  if (is_first_build_) {
+    page_cache_warmer_.Stop();
+  }
   unique_model_identifier_ = unique_model_identifier;
   if (!builder_.IsStarted()) {
     absl::Status status;
@@ -225,6 +260,7 @@ absl::Status SerializationWeightCache::Load(absl::string_view directory,
 
 absl::Status SerializationWeightCache::LoadInternal(
     const FileDescriptor& fd, uint64_t unique_model_identifier) {
+  is_loaded_ = false;
   mmap_buffer_base_offset_ = 0;
   global_tensor_id_to_cache_entry_.clear();
   mmap_handles_.resize(2);
@@ -327,6 +363,7 @@ absl::Status SerializationWeightCache::LoadInternal(
   }
 
   unmap_on_fail.Deactivate();
+  is_loaded_ = true;
   return absl::OkStatus();
 }
 
@@ -526,10 +563,37 @@ absl::Status SerializationWeightCache::InsertWithWriter(
 }
 
 void SerializationWeightCache::Release() {
+  page_cache_warmer_.Stop();
+  is_loaded_ = false;
   global_tensor_id_to_cache_entry_.clear();
   mmap_handles_.clear();
   mmap_buffer_base_offset_ = 0;
   builder_ = CacheBuilder();
+}
+
+void SerializationWeightCache::StartReadAhead() {
+  if (IsBuilding() || !is_loaded_ || !temporary_file_descriptor_.IsValid()) {
+    return;
+  }
+  std::vector<PageCacheWarmer::Range> ranges;
+  ranges.reserve(global_tensor_id_to_cache_entry_.size());
+  for (const auto& [key, cache_entry] : global_tensor_id_to_cache_entry_) {
+    // Skip the entries that LookUp() rejects.
+    if (cache_entry.location.size == 0 ||
+        cache_entry.location.offset >
+            std::numeric_limits<size_t>::max() - mmap_buffer_base_offset_) {
+      continue;
+    }
+    ranges.push_back(
+        {.offset = mmap_buffer_base_offset_ + cache_entry.location.offset,
+         .size = cache_entry.location.size});
+  }
+  if (ranges.empty()) {
+    return;
+  }
+  // Read the file front to back without re-reading overlapping buffer ranges.
+  CoalesceRanges(ranges);
+  page_cache_warmer_.Enqueue(temporary_file_descriptor_, std::move(ranges));
 }
 
 absl::Status SerializationWeightCache::SetFilePath(

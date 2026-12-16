@@ -19,6 +19,9 @@
 #else
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include <algorithm>
 #include <any>
@@ -173,6 +176,17 @@ constexpr bool kForceCompletion = false;
 // build from restoring a newer program after a rollback.
 constexpr absl::string_view kProgramCacheLoweringVersion = "|lowering:1";
 
+// Whether a weight cache file that was just built is read back in the
+// background (see SerializationWeightCache::StartReadAhead). iOS drops a large
+// part of the freshly written file from its page cache, which stalls the first
+// inference. macOS keeps the file cached (its first inference is as fast as
+// the later ones), so the read would be wasted there.
+#if defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_MACCATALYST
+constexpr bool kReadAheadFreshWeightCache = true;
+#else
+constexpr bool kReadAheadFreshWeightCache = false;
+#endif
+
 // Returns true if `tensor_idx` is a float tensor that the delegate added for
 // the dequantized values of a quantized tensor. `quant_conversion_map` maps
 // these float tensors to their original quantized tensors and back, so the
@@ -235,6 +249,12 @@ absl::Status DelegateKernel::Dispatch(TfLiteContext* context) {
   if (delegate_data_->weights_conversion_counter) {
     delegate_data_->weights_conversion_counter->Wait();
     delegate_data_->weights_conversion_counter.reset();
+  }
+
+  if (kReadAheadFreshWeightCache && delegate_data_->serialization_cache) {
+    // Inference takes priority over the best effort read-ahead of the weight
+    // cache file. This is a no-op once the read-ahead has ended.
+    delegate_data_->serialization_cache->StopReadAhead();
   }
 
   if (::ml_drift::IsTfLiteProfilerActive(context)) {
@@ -847,6 +867,14 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
                   global_id, /*is_param=*/true, entry_it->second.GetWeights()));
             }
           }
+        }
+        if (kReadAheadFreshWeightCache) {
+          // The weights now live in the cache file that was just written, and
+          // the OS has dropped a large part of that file from its page cache
+          // already. Read it back in the background while the rest of the
+          // model initializes, so that the first inference doesn't stall on
+          // reading the weights from storage through the no-copy buffers.
+          shared_memory_serialization_cache->StartReadAhead();
         }
       }
       // Flush the cache to disk.

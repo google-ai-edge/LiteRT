@@ -41,6 +41,28 @@ cc_test(
 )
 
 cc_library(
+    name = "page_cache_warmer",
+    srcs = ["page_cache_warmer.cc"],
+    hdrs = ["page_cache_warmer.h"],
+    deps = [
+        ":file_util",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "page_cache_warmer_test",
+    srcs = ["page_cache_warmer_test.cc"],
+    deps = [
+        ":file_util",
+        ":page_cache_warmer",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "mmap_handle",
     srcs = ["mmap_handle.cc"],
     hdrs = ["mmap_handle.h"],
@@ -210,6 +232,7 @@ cc_library(
         ":cache_builder",
         ":file_util",
         ":mmap_handle",
+        ":page_cache_warmer",
         ":serialization_schema",
         "//ml_drift_delegate/delegate:precision",
         "//ml_drift_delegate/delegate:unowned_tensor_desc",
@@ -235,6 +258,7 @@ cc_test(
     deps = [
         ":build_identifier",
         ":cache_builder",
+        ":page_cache_warmer",
         ":serialization_schema",
         ":serialization_weight_cache",
         "//ml_drift_delegate/delegate:precision",
