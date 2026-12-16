@@ -285,12 +285,19 @@ TEST_F(DiffusionPluginTest, Fp8QdqVariableChangesTheCacheKey) {
   const std::string aot_dir = testing::TempDir();
   ScopedEnv unset_qdq(litert::nvidia::kDiffusionFp8QdqEnv, nullptr);
   const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string qdq_off;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp8QdqEnv, "0");
+    qdq_off = SdkVersion("diffusion", aot_dir.c_str());
+  }
   std::string qdq_on;
   {
     ScopedEnv s(litert::nvidia::kDiffusionFp8QdqEnv, "1");
     qdq_on = SdkVersion("diffusion", aot_dir.c_str());
   }
+  EXPECT_NE(base, qdq_off);
   EXPECT_NE(base, qdq_on);
+  EXPECT_NE(qdq_off, qdq_on);
 }
 
 TEST_F(DiffusionPluginTest, Fp16ConvVariableChangesTheCacheKey) {

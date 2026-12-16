@@ -73,7 +73,8 @@ inline bool DiffusionPolicyRequested() {
 //   6: host-fold constant per-channel INT8 FC weights to FP32 by default (H3)
 //   7: FP16 runtime attention BATCH_MATMULs by default (H2)
 //   8: FP16 CONV_2D lowering for constant FP32 filters by default (H4)
-inline constexpr int kDiffusionLoweringVersion = 8;
+//   9: fused FP8 static activation Q/DQ matmuls by default (N14)
+inline constexpr int kDiffusionLoweringVersion = 9;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -870,21 +871,24 @@ inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
   }
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32 or BF16
-// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1 fuses a
-// single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->
-// DEQUANTIZE(-> FLOAT32) activation chain feeding a direct FLOAT8_E4M3FN
-// constant FULLY_CONNECTED into TensorRT's Q/DQ FP8 matmul topology with no
-// layers between the activation/weight dequantizes and the MatrixMultiply.
+// Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
+// rolls back): fuses a single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN
+// per-tensor symmetric) -> DEQUANTIZE(-> FLOAT32) activation chain feeding a
+// direct FLOAT8_E4M3FN constant FULLY_CONNECTED into TensorRT's Q/DQ FP8
+// matmul topology with no layers between the activation/weight dequantizes and
+// the MatrixMultiply.
 inline constexpr char kDiffusionFp8QdqEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
 
 inline bool UseDiffusionFp8Qdq(const char* policy,
                                DiffusionActivations activations,
                                const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) &&
-         SupportsDiffusionFullRangeActivations(activations) &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      !SupportsDiffusionFullRangeActivations(activations)) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
 }
 
 struct Fp8QdqActivationFacts {

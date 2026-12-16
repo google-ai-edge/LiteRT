@@ -1250,23 +1250,24 @@ TEST(Fp8QdqTest, EnabledAndMatchedOnlyUnderValidSingleConsumerDiffusionChain) {
   valid.quant_is_subgraph_output = false;
   valid.dequant_is_subgraph_output = false;
 
-  EXPECT_TRUE(AcceptsFp8QdqActivation(
-      "diffusion", DiffusionActivations::kFloat32, "1", valid));
-  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", DiffusionActivations::kBf16,
-                                      "1", valid));
-
-  // Switch off / other policies / FP16 activations.
+  // Default ON (unset / "" / "1" / non-zero) under diffusion + FP32 or BF16;
+  // "=0" rolls back; other policies and FP16 activations stay off.
   for (const DiffusionActivations act :
        {DiffusionActivations::kFloat32, DiffusionActivations::kBf16}) {
-    for (const char* off :
-         {static_cast<const char*>(nullptr), "", "0", "true", "2"}) {
-      EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", act, off, valid));
+    for (const char* on :
+         {static_cast<const char*>(nullptr), "", "1", "true"}) {
+      EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", act, on, valid))
+          << (on == nullptr ? "<null>" : on);
     }
+    EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", act, "0", valid));
     for (const char* pol :
          {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+      EXPECT_FALSE(AcceptsFp8QdqActivation(pol, act, nullptr, valid));
       EXPECT_FALSE(AcceptsFp8QdqActivation(pol, act, "1", valid));
     }
   }
+  EXPECT_FALSE(AcceptsFp8QdqActivation(
+      "diffusion", DiffusionActivations::kFp16, nullptr, valid));
   EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", DiffusionActivations::kFp16,
                                        "1", valid));
 
@@ -1275,7 +1276,7 @@ TEST(Fp8QdqTest, EnabledAndMatchedOnlyUnderValidSingleConsumerDiffusionChain) {
     auto f = valid;
     mutate(f);
     EXPECT_FALSE(AcceptsFp8QdqActivation(
-        "diffusion", DiffusionActivations::kFloat32, "1", f));
+        "diffusion", DiffusionActivations::kFloat32, nullptr, f));
   };
   reject([](auto& f) { f.input_runtime_float32 = false; });
   reject([](auto& f) { f.input_unquantized = false; });

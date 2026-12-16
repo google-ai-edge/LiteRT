@@ -973,11 +973,12 @@ TEST(FluxLoweringBuildTest, FoldInt8WeightsBuildsAtFp32Size) {
   }
 }
 
-// N14 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1, default off):
+// N14 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ, default on, =0 rolls back):
 // fuses single-consumer QUANTIZE(FP8) -> DEQUANTIZE -> FC(FP8 const) at
-// [3072, 3072] x 1536 rows (per-tensor and per-channel) under diffusion + FP32
-// activations; 0 matches unset; multi-consumer chains and 16-bit activations
-// stay unfused; NaN weights still fail at build time naming the tensor.
+// [3072, 3072] x 1536 rows (per-tensor and per-channel) under diffusion +
+// FP32/BF16 activations; =1 matches unset; =0 rolls back to unfused;
+// multi-consumer chains and FP16 activations stay unfused; NaN weights still
+// fail at build time naming the tensor.
 TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -987,8 +988,8 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
   constexpr int32_t kColumns = 3072;
   const size_t fp8_bytes = static_cast<size_t>(kRows) * kColumns;
 
-  // Per-tensor FP8 weights: both unfused (unset / 0, byte-identical) and fused
-  // (FP8_QDQ=1) build cleanly on TensorRT-RTX 1.7 and 1.8.
+  // Per-tensor FP8 weights: default fused (unset / =1, byte-identical) and
+  // unfused rollback (=0) build cleanly on TensorRT-RTX 1.7 and 1.8.
   {
     SCOPED_TRACE("3072x3072x1536 per_tensor");
     Fp8QdqFullyConnectedGraph graph(kTokens, kRows, kColumns,
@@ -1003,13 +1004,13 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
       unset_plan = std::move(built->engine);
     }
     {
-      ScopedTestEnv qdq_env(kFp8Qdq, "0");
+      ScopedTestEnv qdq_env(kFp8Qdq, "1");
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, unset_plan);
     }
     {
-      ScopedTestEnv qdq_env(kFp8Qdq, "1");
+      ScopedTestEnv qdq_env(kFp8Qdq, "0");
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_FALSE(built->engine.empty());
@@ -1018,23 +1019,22 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
           "FLUX_FP8_QDQ_PLAN_BYTES case=\"3072x3072x1536_per_tensor\" "
           "weights_fp8_bytes=%zu unfused_bytes=%zu fused_bytes=%zu "
           "ratio=%.3f\n",
-          fp8_bytes, unset_plan.size(), built->engine.size(),
-          static_cast<double>(built->engine.size()) /
+          fp8_bytes, built->engine.size(), unset_plan.size(),
+          static_cast<double>(unset_plan.size()) /
               static_cast<double>(fp8_bytes));
       std::fflush(stdout);
     }
   }
 
-  // Per-channel FP8 weights: the fused Q/DQ topology (FP8_QDQ=1) builds
-  // cleanly at [3072, 3072] x 1536 in fp16 (default shift and shift=0) and
-  // bf16. (Unfused FP32-scale activation Q/DQ + per-channel FP8 weight DQ
-  // hits a TensorRT-RTX 1.7/1.8 Myelin exception when FP8_QDQ=0.)
+  // Per-channel FP8 weights: the default fused Q/DQ topology builds cleanly at
+  // [3072, 3072] x 1536. (Unfused FP32-scale activation Q/DQ + per-channel FP8
+  // weight DQ hits a TensorRT-RTX 1.7/1.8 Myelin exception when FP8_QDQ=0.)
   {
     SCOPED_TRACE("3072x3072x1536 per_channel");
     Fp8QdqFullyConnectedGraph graph(kTokens, kRows, kColumns,
                                     /*per_channel=*/true);
     ASSERT_TRUE(graph.AllOpsSupported());
-    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_FALSE(built->engine.empty());
@@ -1047,15 +1047,15 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
     std::fflush(stdout);
   }
 
-  // Biased, bf16 gemm type, shift=0, BF16 activations engage FP8_QDQ=1, and
-  // FP16 activations ignore FP8_QDQ=1.
+  // Biased, bf16 gemm type, shift=0, BF16 activations engage default FP8_QDQ,
+  // and FP16 activations ignore it.
   {
     Fp8QdqFullyConnectedGraph biased(/*tokens=*/64, /*rows=*/256,
                                      /*columns=*/128, /*per_channel=*/true,
                                      /*act_scale=*/0.25f, /*with_bias=*/true);
     for (const char* gemm_type : {"fp16", "bf16"}) {
       for (const char* shift : {static_cast<const char*>(nullptr), "0"}) {
-        ScopedTestEnv qdq_env(kFp8Qdq, "1");
+        ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
         ScopedTestEnv gemm_env(kGemmType, gemm_type);
         ScopedTestEnv shift_env(kGemmShift, shift);
         auto built = biased.Build();
@@ -1064,7 +1064,7 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
     }
     {
       ScopedTestEnv bf16_act(kActivations, "bf16");
-      ScopedTestEnv qdq_env(kFp8Qdq, "1");
+      ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
       auto built = biased.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_FALSE(built->engine.empty());
@@ -1081,7 +1081,7 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
         bf16_off = std::move(built->engine);
       }
-      ScopedTestEnv qdq_env(kFp8Qdq, "1");
+      ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
       auto built = per_tensor_small.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_NE(built->engine, bf16_off);
@@ -1095,7 +1095,7 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
         ASSERT_TRUE(built.HasValue()) << built.Error().Message();
         fp16_off = std::move(built->engine);
       }
-      ScopedTestEnv qdq_env(kFp8Qdq, "1");
+      ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
       auto built = per_tensor_small.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, fp16_off);
@@ -1115,20 +1115,19 @@ TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       off_plan = std::move(built->engine);
     }
-    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
     auto built = multi.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_EQ(built->engine, off_plan);
   }
 
-  // NaN weight byte still fails at build time naming the tensor under
-  // FP8_QDQ=1.
+  // NaN weight byte still fails at build time naming the tensor by default.
   {
     Fp8QdqFullyConnectedGraph nan_graph(
         /*tokens=*/16, /*rows=*/32, /*columns=*/32, /*per_channel=*/false,
         /*act_scale=*/0.25f, /*with_bias=*/false, /*extra_q=*/false,
         /*extra_dq=*/false, /*inject_nan_byte=*/0x7F);
-    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
     auto built = nan_graph.Build();
     ASSERT_FALSE(built.HasValue());
     EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));

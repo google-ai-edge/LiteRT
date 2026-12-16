@@ -1178,14 +1178,14 @@ TEST(FluxLoweringGpuTest, FoldInt8WeightsMatchesReference) {
   }
 }
 
-// N14 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1, default off):
+// N14 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ, default on, =0 rolls back):
 // fused QUANTIZE(FP8) -> DEQUANTIZE -> FC(FP8 const) at [3072, 3072] x 1536
 // rows (per-tensor and per-channel) plus small clamping/tie edge cases,
 // dumping detailed engine-info JSON to verify FP8 kernel fusion on device.
 TEST(FluxLoweringGpuTest, Fp8QdqStaticFullyConnectedMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
-  ScopedTestEnv qdq_env(kFp8Qdq, "1");
+  ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
   ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
 
   constexpr int32_t kTokens = 1536;
@@ -1478,18 +1478,19 @@ TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerChannelFc) {
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {
-  // Unfused (FP8_QDQ=0) and N14 fused (FP8_QDQ=1) are both gated at 1e-3;
-  // FP8_QDQ=1 also dumps detailed engine info to confirm FP8 kernel fusion.
+  // Unfused rollback (FP8_QDQ=0) and default fused (unset) are both gated at
+  // 1e-3; the default fused run also dumps detailed engine info to confirm
+  // FP8 kernel fusion.
   {
     ScopedTestEnv qdq_env(kFp8Qdq, "0");
     RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/true, " fp8_qdq=0");
   }
   if (IsSkipped()) return;
   {
-    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
     ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
-    RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/true, " fp8_qdq=1",
-                       /*dump_engine_info=*/true);
+    RunKnownAnswerCase("ka_fc_fp8_qdq_static", /*gate=*/true,
+                       " fp8_qdq=default", /*dump_engine_info=*/true);
   }
 }
 
