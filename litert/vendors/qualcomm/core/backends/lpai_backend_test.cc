@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "LPAI/QnnLpaiCommon.h"  // from @qairt
@@ -194,28 +195,50 @@ TEST_F(LpaiBackendTest, InitSkipsPrepareConfigWithoutSdkSupport) {
 #endif
 
 #if !defined(__ANDROID__)
-TEST_F(LpaiBackendTest, InitConfiguresV6HardwareVersion) {
+class LpaiBackendHardwareVersionTest
+    : public LpaiBackendTest,
+      public ::testing::WithParamInterface<
+          std::pair<uint32_t, QnnLpaiBackend_HwVersion_t>> {};
+
+TEST_P(LpaiBackendHardwareVersionTest, InitConfiguresHardwareVersion) {
+  const auto [version, expected_version] = GetParam();
   Options options;
   options.SetLogLevel(LogLevel::kOff);
-  EXPECT_TRUE(
-      backend_->Init(options, SocInfo{"v6", 0, LpaiHardwareVersion::kV6}));
+  EXPECT_TRUE(backend_->Init(options, SocInfo{"CUSTOM_SOC", 0, version}));
   ASSERT_TRUE(captured_backend_config_.called);
   ASSERT_TRUE(captured_backend_config_.hw_info.has_value());
-  EXPECT_EQ(captured_backend_config_.hw_info->hwVersion,
-            QNN_LPAI_BACKEND_HW_VERSION_V6);
+  EXPECT_EQ(captured_backend_config_.hw_info->hwVersion, expected_version);
 }
 
-TEST_F(LpaiBackendTest, InitFailsForSocWithoutLpaiEntry) {
+INSTANTIATE_TEST_SUITE_P(
+    HardwareVersions, LpaiBackendHardwareVersionTest,
+    ::testing::Values(
+        std::make_pair(uint32_t{6}, QNN_LPAI_BACKEND_HW_VERSION_V6),
+        std::make_pair(uint32_t{7}, QNN_LPAI_BACKEND_HW_VERSION_V7),
+        std::make_pair(
+            static_cast<uint32_t>(QNN_LPAI_BACKEND_HW_VERSION_UNKNOWN),
+            QNN_LPAI_BACKEND_HW_VERSION_UNKNOWN),
+        std::make_pair(UINT32_MAX, QNN_LPAI_BACKEND_HW_VERSION_UNKNOWN)));
+
+TEST_F(LpaiBackendTest, InitPassesZeroHardwareVersionForSocWithoutLpaiEntry) {
   Options options;
   options.SetLogLevel(LogLevel::kOff);
   // A known-good SoC that has no LPAI capability entry.
-  EXPECT_FALSE(backend_->Init(options, FindOrCreateSocInfo("SM8550")));
+  EXPECT_TRUE(backend_->Init(options, FindOrCreateSocInfo("SM8550")));
+  ASSERT_TRUE(captured_backend_config_.called);
+  ASSERT_TRUE(captured_backend_config_.hw_info.has_value());
+  EXPECT_EQ(captured_backend_config_.hw_info->hwVersion,
+            QNN_LPAI_BACKEND_HW_VERSION_NA);
 }
 
-TEST_F(LpaiBackendTest, InitFailsForNumericSocWithoutLpaiHardwareVersion) {
+TEST_F(LpaiBackendTest, InitPassesZeroHardwareVersionForNumericSoc) {
   Options options;
   options.SetLogLevel(LogLevel::kOff);
-  EXPECT_FALSE(backend_->Init(options, FindOrCreateSocInfo("87")));
+  EXPECT_TRUE(backend_->Init(options, FindOrCreateSocInfo("87")));
+  ASSERT_TRUE(captured_backend_config_.called);
+  ASSERT_TRUE(captured_backend_config_.hw_info.has_value());
+  EXPECT_EQ(captured_backend_config_.hw_info->hwVersion,
+            QNN_LPAI_BACKEND_HW_VERSION_NA);
 }
 
 // Init ignores soc_info on device (see implementation), skipping this test.
@@ -228,8 +251,7 @@ TEST_F(LpaiBackendTest, InitFailsWithoutKnownLpaiHardwareVersion) {
 TEST_F(LpaiBackendTest, InitIgnoresHardwareVersionOnDevice) {
   Options options;
   options.SetLogLevel(LogLevel::kOff);
-  EXPECT_TRUE(
-      backend_->Init(options, SocInfo{"v6", 0, LpaiHardwareVersion::kV6}));
+  EXPECT_TRUE(backend_->Init(options, SocInfo{"v6", 0, 6}));
   ASSERT_TRUE(captured_backend_config_.called);
   EXPECT_FALSE(captured_backend_config_.hw_info.has_value());
 }
