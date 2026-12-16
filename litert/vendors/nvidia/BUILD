@@ -139,6 +139,36 @@ cc_library(
     deps = ["@local_tensorrt_rtx//:tensorrt_rtx_headers"],
 )
 
+# The version of a TensorRT-RTX runtime against the version of the headers:
+# the line that reports both and whether the pair may run. Free of TensorRT.
+cc_library(
+    name = "tensorrt_version",
+    hdrs = ["tensorrt_version.h"],
+)
+
+cc_test(
+    name = "tensorrt_version_test",
+    srcs = ["tensorrt_version_test.cc"],
+    deps = [
+        ":tensorrt_version",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The TensorRT-RTX runtime library the process loaded: file, version, and the
+# check the compiler plugin and the dispatch library run on it. Calls into the
+# library, which the targets that depend on this link.
+cc_library(
+    name = "tensorrt_runtime",
+    hdrs = ["tensorrt_runtime.h"],
+    deps = [
+        ":tensorrt_version",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_logging",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
 cc_library(
     name = "tensorrt_logger",
     hdrs = ["tensorrt_logger.h"],

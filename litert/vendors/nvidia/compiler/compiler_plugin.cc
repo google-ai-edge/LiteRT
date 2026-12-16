@@ -72,6 +72,7 @@
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "NvInferRuntime.h"
 #include "NvInferVersion.h"
+#include "litert/vendors/nvidia/tensorrt_runtime.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -2152,6 +2153,12 @@ LiteRtStatus LiteRtCreateCompilerPlugin(
     return kLiteRtStatusErrorInvalidArgument;
   }
   LiteRtPropagateMinLoggerSeverityWithCompilerContext(compiler_context, env);
+#if !defined(_WIN32)
+  // Logs the runtime library and its version once, and refuses a runtime of
+  // another major version or older than the headers (tensorrt_runtime.h). On
+  // Windows the dispatch library reports and checks the DLL it loaded.
+  LITERT_RETURN_IF_ERROR(litert::nvidia::CheckTensorRtRuntimeVersion());
+#endif
   LITERT_ASSIGN_OR_RETURN(auto read_only_inputs,
                           ReadOnlyValueCacheInputs(compiler_context, options));
   LITERT_ASSIGN_OR_RETURN(auto shared_inputs,

@@ -2053,6 +2053,7 @@ litert_dynamic_lib(
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:cuda_vmm",
         "//litert/vendors/nvidia:memory_profile",
+        "//litert/vendors/nvidia:tensorrt_runtime",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_lowering",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",

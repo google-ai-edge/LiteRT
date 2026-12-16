@@ -432,6 +432,7 @@ litert_dispatch_api(
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:memory_profile",
         "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:tensorrt_runtime",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:argmax_plugin",
         "//litert/vendors/nvidia/compiler:cache_update_plugin",

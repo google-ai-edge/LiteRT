@@ -115,6 +115,7 @@
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_plugin.h"
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
+#include "litert/vendors/nvidia/tensorrt_runtime.h"
 #include "NvInfer.h"
 #include "NvInferVersion.h"
 #include "litert/vendors/nvidia/trtllm/head_kernels.h"
@@ -10653,6 +10654,13 @@ LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
       runtime_build != NV_TENSORRT_BUILD) {
     LITERT_LOG(LITERT_ERROR, "TensorRT-RTX DLL does not match build headers");
     return kLiteRtStatusErrorRuntimeFailure;
+  }
+#else
+  // Logs the runtime library and its version once, and refuses a runtime of
+  // another major version or older than the headers (tensorrt_runtime.h).
+  if (const LiteRtStatus status = litert::nvidia::CheckTensorRtRuntimeVersion();
+      status != kLiteRtStatusOk) {
+    return status;
   }
 #endif
   return kLiteRtStatusOk;
