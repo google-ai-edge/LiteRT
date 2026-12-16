@@ -205,6 +205,23 @@ class DelegateKernel {
   // that the two cannot disagree on what identifies a cache entry.
   std::string ComputeOptionsFingerprint() const;
 
+  // Computes the 64-bit program-cache key for a delegated subgraph partition.
+  // Subgraph 0 preserves the existing key format unchanged (no cache churn for
+  // single-subgraph models); subgraphs with index > 0 incorporate subgraph
+  // index and name so distinct subgraphs with identical topology and tensor
+  // sizes never collide. Shared by both GraphFloat32 and IrModel paths.
+  //
+  // Note: Callers pruning a multi-subgraph model to a subset of signatures
+  // (e.g., `PruneModelToSignatures`, which compacts the retained subgraph down
+  // to index 0) must scope `model_token` per pruned signature set; otherwise a
+  // pruned peer subgraph at index 0 bypasses the `|sg:...` suffix and can
+  // collide with the original subgraph 0 entry.
+  uint64_t ComputeProgramCacheFingerprint(
+      TfLiteContext* context,
+      const TfLiteDelegateParams* delegate_params) const;
+
+  friend class DelegateKernelTestPeer;
+
   // Restores inference context from the serialized data.
   absl::Status InitInferenceContextFromSerializedData(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
@@ -252,6 +269,14 @@ class DelegateKernel {
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
       const ::ml_drift::CreateGpuModelInfo& create_info,
       ::ml_drift::ir::IrModel* model);
+
+  // Computes the 64-bit external weight-cache identifier for a delegated
+  // subgraph partition, incorporating constant/external buffer IDs across all
+  // subgraph tensors so peer subgraphs with identical topology and tensor
+  // sizes but distinct weights do not collide.
+  uint64_t ComputeExternalWeightCacheIdentifier(
+      TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
+      bool prepare_weights_in_batches) const;
 
   // Creates a new SerializationWeightCache and returns it. If the serialization
   // is disabled, it will return a nullptr. If there is an error, it will return

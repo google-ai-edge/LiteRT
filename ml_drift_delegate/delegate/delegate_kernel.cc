@@ -28,6 +28,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -182,6 +183,42 @@ bool IsDequantizedTensor(
     const absl::flat_hash_map<int, int>& quant_conversion_map) {
   return quant_conversion_map.contains(static_cast<int>(tensor_idx)) &&
          context->tensors[tensor_idx].type == kTfLiteFloat32;
+}
+
+// Resolves a TFLite tensor's backing constant buffer identifier (canonical
+// external buffer ID first, then inline FlatBuffer buffer ID) without reading
+// any weight bytes.
+std::optional<::ml_drift::ConstantBufferId> ResolveSubgraphConstantBufferId(
+    const tflite::Subgraph* subgraph,
+    const weight_loader::WeightLoader* weight_loader, size_t tensor_idx) {
+  if (subgraph == nullptr) {
+    return std::nullopt;
+  }
+  const auto& external_buffer_ids =
+      subgraph->GetExternalTensorBufferIdentifiers();
+  if (const auto it = external_buffer_ids.find(tensor_idx);
+      it != external_buffer_ids.end() && it->second != 0 &&
+      it->second != kTfLiteNoBufferIdentifier) {
+    uint64_t canonical_id = it->second;
+    if (weight_loader != nullptr) {
+      canonical_id = weight_loader->GetCanonicalExternalBufferId(
+          static_cast<uint32_t>(it->second));
+    }
+    return ::ml_drift::ConstantBufferId{
+        .source = ::ml_drift::ConstantBufferId::Source::kExternalBuffer,
+        .id = canonical_id,
+    };
+  }
+  const auto& inline_buffer_ids = subgraph->GetTensorBufferIdentifiers();
+  if (const auto it = inline_buffer_ids.find(tensor_idx);
+      it != inline_buffer_ids.end() &&
+      it->second != kTfLiteNoBufferIdentifier) {
+    return ::ml_drift::ConstantBufferId{
+        .source = ::ml_drift::ConstantBufferId::Source::kInlineBuffer,
+        .id = it->second,
+    };
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -1052,6 +1089,23 @@ std::string DelegateKernel::ComputeOptionsFingerprint() const {
   return options_fingerprint;
 }
 
+uint64_t DelegateKernel::ComputeProgramCacheFingerprint(
+    TfLiteContext* context, const TfLiteDelegateParams* delegate_params) const {
+  std::string options_fingerprint = ComputeOptionsFingerprint();
+  if (context != nullptr && context->impl_ != nullptr) {
+    const auto* subgraph =
+        reinterpret_cast<const tflite::Subgraph*>(context->impl_);
+    if (subgraph->GetSubgraphIndex() > 0) {
+      absl::StrAppend(&options_fingerprint,
+                      "|sg:", subgraph->GetSubgraphIndex(), ":",
+                      subgraph->GetName());
+    }
+  }
+  return tflite::delegates::Serialization::GetFingerprint(
+      delegate_data_->model_token, options_fingerprint, context,
+      delegate_params);
+}
+
 bool DelegateKernel::IsBufferStorageTensor(const TfLiteContext* context,
                                            int tflite_tensor_idx) const {
   if (context == nullptr || tflite_tensor_idx < 0 ||
@@ -1067,11 +1121,10 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
     const ::ml_drift::CreateGpuModelInfo& create_info,
     ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector) {
-  const std::string options_fingerprint = ComputeOptionsFingerprint();
-
   std::unique_ptr<tflite::delegates::SerializationEntry> data_key;
   std::unique_ptr<::ml_drift::SerializationProgramCache> program_cache;
-  uint64_t fingerprint_key;
+  const uint64_t fingerprint_key =
+      ComputeProgramCacheFingerprint(context, delegate_params);
   ::ml_drift::MMapHandle program_data_handle;
   if (delegate_data_->options->program_cache_fd > 0) {
     // Duplicate the fd since the program cache will take ownership of the fd.
@@ -1083,23 +1136,13 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     }
     program_cache =
         std::make_unique<::ml_drift::SerializationProgramCache>(dup_fd);
-    fingerprint_key = tflite::delegates::Serialization::GetFingerprint(
-        delegate_data_->model_token, options_fingerprint, context,
-        delegate_params);
-    auto program_data = program_cache->LookUpHandle(fingerprint_key);
-    if (program_data.ok()) {
-      program_data_handle = std::move(program_data.value());
-    }
   } else {
     program_cache = std::make_unique<::ml_drift::SerializationProgramCache>(
         delegate_data_->serialization_dir, delegate_data_->model_token);
-    fingerprint_key = tflite::delegates::Serialization::GetFingerprint(
-        delegate_data_->model_token, options_fingerprint, context,
-        delegate_params);
-    auto program_data = program_cache->LookUpHandle(fingerprint_key);
-    if (program_data.ok()) {
-      program_data_handle = std::move(program_data.value());
-    }
+  }
+  if (auto program_data = program_cache->LookUpHandle(fingerprint_key);
+      program_data.ok()) {
+    program_data_handle = std::move(program_data.value());
   }
 
   if (program_data_handle.IsMapped()) {
@@ -1254,6 +1297,37 @@ absl::Status DelegateKernel::InitInferenceContext(
   return absl::OkStatus();
 }
 
+uint64_t DelegateKernel::ComputeExternalWeightCacheIdentifier(
+    TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
+    bool prepare_weights_in_batches) const {
+  ::ml_drift::ModelIdentifierOptions identifier_options;
+  identifier_options.precision = delegate_data_->options->precision;
+  identifier_options.prefer_texture_weights =
+      delegate_data_->options->prefer_texture_weights;
+  identifier_options.allow_src_quantized_fc_conv_ops =
+      delegate_data_->options->allow_src_quantized_fc_conv_ops;
+  identifier_options.prepare_weights_in_batches = prepare_weights_in_batches;
+  identifier_options.serialize_external_tensors =
+      delegate_data_->options->serialize_external_tensors;
+  identifier_options.ordered_by_size = true;
+  identifier_options.use_ir_model = delegate_data_->options->use_ir_model;
+
+  const auto* subgraph =
+      (context != nullptr && context->impl_ != nullptr)
+          ? reinterpret_cast<const tflite::Subgraph*>(context->impl_)
+          : nullptr;
+  auto get_constant_buffer_id =
+      [subgraph,
+       weight_loader = delegate_data_->weight_loader](size_t tensor_idx) {
+        return ResolveSubgraphConstantBufferId(subgraph, weight_loader,
+                                               tensor_idx);
+      };
+  return ::ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+      delegate_data_->model_token, context, delegate_params,
+      backend_->GetSerializedDataPrefix(), identifier_options,
+      get_constant_buffer_id);
+}
+
 // Creates a new SerializationWeightCache and returns it. If the serialization
 // is disabled, it will return a nullptr. If there is an error, it will return
 // the error status.
@@ -1277,22 +1351,8 @@ DelegateKernel::TryInitializingExternalTensorsSerialization(
   }
 
   // Create a unique identifier for this subgraph.
-  ::ml_drift::ModelIdentifierOptions identifier_options;
-  identifier_options.precision = delegate_data_->options->precision;
-  identifier_options.prefer_texture_weights =
-      delegate_data_->options->prefer_texture_weights;
-  identifier_options.allow_src_quantized_fc_conv_ops =
-      delegate_data_->options->allow_src_quantized_fc_conv_ops;
-  identifier_options.prepare_weights_in_batches = prepare_weights_in_batches;
-  identifier_options.serialize_external_tensors =
-      delegate_data_->options->serialize_external_tensors;
-  identifier_options.ordered_by_size = true;
-  identifier_options.use_ir_model = delegate_data_->options->use_ir_model;
-
-  uint64_t unique_model_identifier =
-      ::ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
-          delegate_data_->model_token, context, delegate_params,
-          backend_->GetSerializedDataPrefix(), identifier_options);
+  const uint64_t unique_model_identifier = ComputeExternalWeightCacheIdentifier(
+      context, delegate_params, prepare_weights_in_batches);
 
   // Try loading from the cache.
   absl::Status load_status;
@@ -1632,11 +1692,10 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     const ::ml_drift::CreateGpuModelInfo& create_info,
     ::ml_drift::ir::IrModel* model,
     ::litert::ml_drift::ir::LiteRtOpSelector* op_selector) {
-  const std::string options_fingerprint = ComputeOptionsFingerprint();
-
   std::unique_ptr<tflite::delegates::SerializationEntry> data_key;
   std::unique_ptr<::ml_drift::SerializationProgramCache> program_cache;
-  uint64_t fingerprint_key;
+  const uint64_t fingerprint_key =
+      ComputeProgramCacheFingerprint(context, delegate_params);
   ::ml_drift::MMapHandle program_data_handle;
   if (delegate_data_->options->program_cache_fd > 0) {
     // Duplicate the fd since the program cache will take ownership of the fd.
@@ -1648,23 +1707,13 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     }
     program_cache =
         std::make_unique<::ml_drift::SerializationProgramCache>(dup_fd);
-    fingerprint_key = tflite::delegates::Serialization::GetFingerprint(
-        delegate_data_->model_token, options_fingerprint, context,
-        delegate_params);
-    auto program_data = program_cache->LookUpHandle(fingerprint_key);
-    if (program_data.ok()) {
-      program_data_handle = std::move(program_data.value());
-    }
   } else {
     program_cache = std::make_unique<::ml_drift::SerializationProgramCache>(
         delegate_data_->serialization_dir, delegate_data_->model_token);
-    fingerprint_key = tflite::delegates::Serialization::GetFingerprint(
-        delegate_data_->model_token, options_fingerprint, context,
-        delegate_params);
-    auto program_data = program_cache->LookUpHandle(fingerprint_key);
-    if (program_data.ok()) {
-      program_data_handle = std::move(program_data.value());
-    }
+  }
+  if (auto program_data = program_cache->LookUpHandle(fingerprint_key);
+      program_data.ok()) {
+    program_data_handle = std::move(program_data.value());
   }
 
   if (program_data_handle.IsMapped()) {

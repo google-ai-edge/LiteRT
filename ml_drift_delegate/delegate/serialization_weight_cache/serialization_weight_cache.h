@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -78,6 +79,19 @@ struct CacheEntry {
 
   BufferLocation location;
   TensorDescriptor tensor_desc;
+};
+
+// Identifies the backing constant buffer of a TFLite tensor without reading
+// its weight bytes. Inline FlatBuffer buffers (`model->buffers()`) and
+// external weight buffers (`Tensor.external_buffer`) live in distinct ID
+// spaces and are tagged separately.
+struct ConstantBufferId {
+  enum class Source : uint8_t {
+    kInlineBuffer = 1,
+    kExternalBuffer = 2,
+  };
+  Source source = Source::kInlineBuffer;
+  uint64_t id = 0;
 };
 
 // Options for generating a unique model identifier for the weight cache.
@@ -200,14 +214,21 @@ class SerializationWeightCache {
   }
 
   // A general helper function for generating a unique model + runtime options
-  // for the cache. Users may choose to use this function to generate a unique
-  // identifier for their cache or they may choose to use their own custom
-  // logic.
+  // identifier for the weight cache. Users may choose to use this function to
+  // generate a unique identifier for their cache or they may choose to use
+  // their own custom logic. When `get_constant_buffer_id` is provided, every
+  // constant tensor's buffer source, buffer ID, type, and byte size across the
+  // full subgraph (without the 100-tensor cap of
+  // `tflite::delegates::Serialization::GetFingerprint`) are mixed into the key
+  // without reading weight bytes so distinct subgraphs with identical topology
+  // and tensor sizes never collide.
   static uint64_t GenerateUniqueModelIdentifier(
       absl::string_view model_token, TfLiteContext* context,
       const TfLiteDelegateParams* delegate_params,
       absl::string_view serialization_prefix,
-      const ModelIdentifierOptions& options);
+      const ModelIdentifierOptions& options,
+      std::optional<absl::FunctionRef<std::optional<ConstantBufferId>(size_t)>>
+          get_constant_buffer_id = std::nullopt);
 
  private:
   friend class SerializationWeightCacheTestPeer;

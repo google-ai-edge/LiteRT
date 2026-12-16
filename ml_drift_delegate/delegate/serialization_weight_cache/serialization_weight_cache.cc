@@ -43,6 +43,7 @@ inline uint64_t Fingerprint64(const char* s, size_t len) {
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -99,6 +100,34 @@ uint64_t CombineFingerprints(uint64_t l, uint64_t h) {
   b ^= (b >> 41);
   b *= kMul;
   return b;
+}
+
+uint64_t ComputeConstantBufferIdsFingerprint(
+    const TfLiteContext& context,
+    absl::FunctionRef<std::optional<ConstantBufferId>(size_t)>
+        get_constant_buffer_id) {
+  // Scan all tensors in the subgraph (no 100-tensor cap) so distinct constant
+  // weights at tensor indices >= 100 never collide.
+  const size_t num_tensors =
+      context.tensors != nullptr ? context.tensors_size : 0;
+  std::vector<uint64_t> buffer_data;
+  buffer_data.reserve(1 + 5 * num_tensors);
+  buffer_data.push_back(static_cast<uint64_t>(context.tensors_size));
+  for (size_t i = 0; i < num_tensors; ++i) {
+    const std::optional<ConstantBufferId> buffer_id =
+        get_constant_buffer_id(i);
+    if (!buffer_id.has_value()) {
+      continue;
+    }
+    const TfLiteTensor& tensor = context.tensors[i];
+    buffer_data.push_back(static_cast<uint64_t>(i));
+    buffer_data.push_back(static_cast<uint64_t>(buffer_id->source));
+    buffer_data.push_back(buffer_id->id);
+    buffer_data.push_back(static_cast<uint64_t>(tensor.type));
+    buffer_data.push_back(static_cast<uint64_t>(tensor.bytes));
+  }
+  return Fingerprint64(reinterpret_cast<const char*>(buffer_data.data()),
+                       buffer_data.size() * sizeof(uint64_t));
 }
 
 }  // namespace
@@ -521,7 +550,9 @@ uint64_t SerializationWeightCache::GenerateUniqueModelIdentifier(
     absl::string_view model_token, TfLiteContext* context,
     const TfLiteDelegateParams* delegate_params,
     absl::string_view serialization_prefix,
-    const ModelIdentifierOptions& options) {
+    const ModelIdentifierOptions& options,
+    std::optional<absl::FunctionRef<std::optional<ConstantBufferId>(size_t)>>
+        get_constant_buffer_id) {
   // Generate fingerprints for the relevant delegate data options.
   uint64_t options_fingerprint = CombineFingerprints(
       Fingerprint64(reinterpret_cast<const char*>(&options), sizeof(options)),
@@ -533,8 +564,14 @@ uint64_t SerializationWeightCache::GenerateUniqueModelIdentifier(
   std::string custom_key = absl::StrCat(
       serialization_prefix, options_fingerprint, "_external_tensors");
   // Generate a unique fingerprint for the model and runtime options.
-  return tflite::delegates::Serialization::GetFingerprint(
-      model_token.data(), custom_key, context, delegate_params);
+  uint64_t fingerprint = tflite::delegates::Serialization::GetFingerprint(
+      std::string(model_token), custom_key, context, delegate_params);
+  if (context != nullptr && get_constant_buffer_id.has_value()) {
+    fingerprint = CombineFingerprints(
+        fingerprint,
+        ComputeConstantBufferIdsFingerprint(*context, *get_constant_buffer_id));
+  }
+  return fingerprint;
 }
 
 }  // namespace ml_drift

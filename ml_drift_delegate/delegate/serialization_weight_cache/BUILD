@@ -238,6 +238,7 @@ cc_test(
         ":serialization_schema",
         ":serialization_weight_cache",
         "//ml_drift_delegate/delegate:precision",
+        "//tflite/c:common",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/types:span",

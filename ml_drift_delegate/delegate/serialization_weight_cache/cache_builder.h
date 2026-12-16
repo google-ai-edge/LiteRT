@@ -67,7 +67,10 @@ struct MLDriftCacheHeader {
   // rolled back; skipping it makes those caches rebuild rather than be read.
   // v5: blockwise v2 INT2 weights add conv offset zero-point and weights_sum_i
   // cache entries.
-  enum : uint64_t { kInvalidHeader = 0, kVersion = 5 };
+  // v6: weight-cache identifiers incorporate constant/external buffer
+  // identities across all subgraph tensors (replacing v5 caches on upgrade
+  // rather than appending a second copy of weights).
+  enum : uint64_t { kInvalidHeader = 0, kVersion = 6 };
   // The version of the cache file header. If this doesn't match
   // `kVersion` then the cache file needs to be rebuilt.
   uint64_t version;

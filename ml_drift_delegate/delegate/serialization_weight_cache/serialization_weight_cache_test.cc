@@ -26,7 +26,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,6 +50,7 @@
 #include "ml_drift_delegate/delegate/serialization_weight_cache/build_identifier.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/cache_builder.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_schema_generated.h"
+#include "tflite/c/common.h"
 
 namespace ml_drift {
 class SerializationWeightCacheTestPeer {
@@ -760,6 +764,323 @@ TEST(SerializationWeightCacheUniqueModelIdentifierTest,
             ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
                 model_token, /*context=*/nullptr, /*delegate_params=*/nullptr,
                 prefix, fp_use_ir_model_options));
+}
+
+TEST(SerializationWeightCacheUniqueModelIdentifierTest,
+     ExternalWeightsConsistentAcrossAllocationTypes) {
+  const std::string model_token = "test_external_weights_model";
+  const std::string prefix = "gpuv3_metal_data_";
+  ml_drift::ModelIdentifierOptions options;
+  options.precision = kFp16;
+  options.prepare_weights_in_batches = true;
+  options.serialize_external_tensors = true;
+  options.ordered_by_size = true;
+
+  std::vector<TfLiteTensor> tensors(4, TfLiteTensor{});
+  tensors[0].type = kTfLiteInt4;
+  tensors[0].allocation_type = kTfLiteArenaRw;
+  tensors[0].bytes = 64 * 1024 * 1024;
+  tensors[1].type = kTfLiteFloat16;
+  tensors[1].allocation_type = kTfLiteCustom;
+  tensors[1].bytes = 4096 * 1024;
+  tensors[2].type = kTfLiteFloat16;
+  tensors[2].allocation_type = kTfLiteArenaRw;
+  tensors[2].bytes = 1024;
+  tensors[3].type = kTfLiteFloat16;
+  tensors[3].allocation_type = kTfLiteArenaRw;
+  tensors[3].bytes = 2048;
+
+  const absl::flat_hash_map<size_t, size_t> external_buffer_ids = {
+      {0, 42},
+      {2, 0},
+      {3, kTfLiteNoBufferIdentifier},
+  };
+  auto get_constant_buffer_id =
+      [&](size_t tensor_idx) -> std::optional<ml_drift::ConstantBufferId> {
+    auto it = external_buffer_ids.find(tensor_idx);
+    if (it != external_buffer_ids.end() && it->second != 0 &&
+        it->second != kTfLiteNoBufferIdentifier) {
+      return ml_drift::ConstantBufferId{
+          .source = ml_drift::ConstantBufferId::Source::kExternalBuffer,
+          .id = it->second,
+      };
+    }
+    return std::nullopt;
+  };
+
+  TfLiteContext context = {};
+  context.tensors = tensors.data();
+  context.tensors_size = tensors.size();
+
+  using IntArrayPtr =
+      std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)>;
+  auto make_int_array = [](std::initializer_list<int> values) -> IntArrayPtr {
+    IntArrayPtr arr(TfLiteIntArrayCreate(static_cast<int>(values.size())),
+                    &TfLiteIntArrayFree);
+    int idx = 0;
+    for (int v : values) {
+      arr->data[idx++] = v;
+    }
+    return arr;
+  };
+
+  IntArrayPtr nodes = make_int_array({0});
+  IntArrayPtr inputs = make_int_array({0, 1, 2, 3});
+  IntArrayPtr outputs = make_int_array({});
+  TfLiteDelegateParams params = {};
+  params.nodes_to_replace = nodes.get();
+  params.input_tensors = inputs.get();
+  params.output_tensors = outputs.get();
+
+  // GPU-only run (kTfLiteArenaRw), CPU+GPU pre-binding (kTfLiteMmapRo), and
+  // post-binding (kTfLiteCustom) must all produce the exact same fingerprint.
+  const uint64_t fp_gpu_only =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          get_constant_buffer_id);
+
+  tensors[0].allocation_type = kTfLiteMmapRo;
+  const uint64_t fp_cpu_restored =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          get_constant_buffer_id);
+  EXPECT_EQ(fp_gpu_only, fp_cpu_restored);
+
+  tensors[0].allocation_type = kTfLiteCustom;
+  const uint64_t fp_post_bind =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          get_constant_buffer_id);
+  EXPECT_EQ(fp_gpu_only, fp_post_bind);
+
+  // Changing the external weight's size must change the fingerprint even when
+  // its allocation_type is kTfLiteArenaRw or kTfLiteCustom.
+  tensors[0].bytes = 128 * 1024 * 1024;
+  EXPECT_NE(fp_gpu_only,
+            ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+                model_token, &context, &params, prefix, options,
+                get_constant_buffer_id));
+}
+
+TEST(SerializationWeightCacheUniqueModelIdentifierTest,
+     DistinctConstantBufferIdsProduceDistinctIdentifiers) {
+  const std::string model_token = "peer_stage_model";
+  const std::string prefix = "gpuv3_opencl_data_";
+  ml_drift::ModelIdentifierOptions options;
+  options.precision = kFp16;
+  options.serialize_external_tensors = true;
+
+  std::vector<TfLiteTensor> tensors(3, TfLiteTensor{});
+  tensors[0].type = kTfLiteFloat32;
+  tensors[0].allocation_type = kTfLiteArenaRw;
+  tensors[0].bytes = 4096;
+  tensors[1].type = kTfLiteInt8;
+  tensors[1].allocation_type = kTfLiteMmapRo;
+  tensors[1].bytes = 16 * 1024 * 1024;
+  tensors[2].type = kTfLiteFloat32;
+  tensors[2].allocation_type = kTfLiteArenaRw;
+  tensors[2].bytes = 4096;
+
+  TfLiteContext context = {};
+  context.tensors = tensors.data();
+  context.tensors_size = tensors.size();
+
+  using IntArrayPtr =
+      std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)>;
+  auto make_int_array = [](std::initializer_list<int> values) -> IntArrayPtr {
+    IntArrayPtr arr(TfLiteIntArrayCreate(static_cast<int>(values.size())),
+                    &TfLiteIntArrayFree);
+    int idx = 0;
+    for (int v : values) {
+      arr->data[idx++] = v;
+    }
+    return arr;
+  };
+  IntArrayPtr nodes = make_int_array({0});
+  IntArrayPtr inputs = make_int_array({0, 1});
+  IntArrayPtr outputs = make_int_array({2});
+  TfLiteDelegateParams params = {};
+  params.nodes_to_replace = nodes.get();
+  params.input_tensors = inputs.get();
+  params.output_tensors = outputs.get();
+
+  auto make_lookup = [](ml_drift::ConstantBufferId::Source source,
+                        uint64_t id) {
+    return [source, id](
+               size_t tensor_idx) -> std::optional<ml_drift::ConstantBufferId> {
+      if (tensor_idx == 1) {
+        return ml_drift::ConstantBufferId{.source = source, .id = id};
+      }
+      return std::nullopt;
+    };
+  };
+
+  const uint64_t fp_inline_1 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kInlineBuffer, 10));
+  const uint64_t fp_inline_2 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kInlineBuffer, 20));
+  const uint64_t fp_external_1 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kExternalBuffer, 10));
+  const uint64_t fp_external_2 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kExternalBuffer, 20));
+
+  EXPECT_NE(fp_inline_1, fp_inline_2);
+  EXPECT_NE(fp_external_1, fp_external_2);
+  // Inline and external buffer ID namespaces must not collide even on the same
+  // numeric ID.
+  EXPECT_NE(fp_inline_1, fp_external_1);
+}
+
+TEST(SerializationWeightCacheUniqueModelIdentifierTest,
+     NonConstantTensorSizeChangesAffectFingerprint) {
+  const std::string model_token = "multi_shape_model";
+  const std::string prefix = "gpuv3_opencl_data_";
+  ml_drift::ModelIdentifierOptions options;
+  options.precision = kFp16;
+  options.serialize_external_tensors = true;
+
+  using IntArrayPtr =
+      std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)>;
+  auto make_int_array = [](std::initializer_list<int> values) -> IntArrayPtr {
+    IntArrayPtr arr(TfLiteIntArrayCreate(static_cast<int>(values.size())),
+                    &TfLiteIntArrayFree);
+    int idx = 0;
+    for (int v : values) {
+      arr->data[idx++] = v;
+    }
+    return arr;
+  };
+
+  std::vector<TfLiteTensor> tensors(3, TfLiteTensor{});
+  tensors[0].type = kTfLiteFloat16;
+  tensors[0].allocation_type = kTfLiteArenaRw;
+  tensors[0].bytes = 64 * 2048 * 2;
+  tensors[1].type = kTfLiteInt4;
+  tensors[1].allocation_type = kTfLiteMmapRo;
+  tensors[1].bytes = 2048 * 2048 / 2;
+  tensors[2].type = kTfLiteFloat16;
+  tensors[2].allocation_type = kTfLiteArenaRw;
+  tensors[2].bytes = 64 * 2048 * 2;
+
+  TfLiteContext context = {};
+  context.tensors = tensors.data();
+  context.tensors_size = tensors.size();
+
+  IntArrayPtr nodes = make_int_array({0});
+  IntArrayPtr inputs = make_int_array({0, 1});
+  IntArrayPtr outputs = make_int_array({2});
+  TfLiteDelegateParams params = {};
+  params.nodes_to_replace = nodes.get();
+  params.input_tensors = inputs.get();
+  params.output_tensors = outputs.get();
+
+  auto shared_buffer_lookup =
+      [](size_t tensor_idx) -> std::optional<ml_drift::ConstantBufferId> {
+    if (tensor_idx == 1) {
+      return ml_drift::ConstantBufferId{
+          .source = ml_drift::ConstantBufferId::Source::kInlineBuffer,
+          .id = 7,
+      };
+    }
+    return std::nullopt;
+  };
+
+  const uint64_t weight_fp_64 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          shared_buffer_lookup);
+
+  // Resizing non-constant activation tensors must change the fingerprint even
+  // when constant buffer IDs are shared so backend-specific packed metadata
+  // keyed on input spatial size is never reused across mismatched shapes.
+  tensors[0].bytes = 128 * 2048 * 2;
+  tensors[2].bytes = 128 * 2048 * 2;
+
+  const uint64_t weight_fp_128 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, &params, prefix, options,
+          shared_buffer_lookup);
+
+  EXPECT_NE(weight_fp_64, weight_fp_128);
+}
+
+TEST(SerializationWeightCacheUniqueModelIdentifierTest,
+     ConstantsBeyondFirstHundredTensorsAffectFingerprint) {
+  const std::string model_token = "large_subgraph_model";
+  const std::string prefix = "gpuv3_opencl_data_";
+  ml_drift::ModelIdentifierOptions options;
+  options.precision = kFp16;
+  options.serialize_external_tensors = true;
+
+  constexpr size_t kNumTensors = 150;
+  constexpr size_t kLateWeightIdx = 125;
+  std::vector<TfLiteTensor> tensors(kNumTensors, TfLiteTensor{});
+  for (size_t i = 0; i < kNumTensors; ++i) {
+    tensors[i].type = kTfLiteFloat16;
+    tensors[i].allocation_type = kTfLiteArenaRw;
+    tensors[i].bytes = 1024;
+  }
+  tensors[kLateWeightIdx].type = kTfLiteInt8;
+  tensors[kLateWeightIdx].allocation_type = kTfLiteMmapRo;
+  tensors[kLateWeightIdx].bytes = 4 * 1024 * 1024;
+
+  TfLiteContext context = {};
+  context.tensors = tensors.data();
+  context.tensors_size = tensors.size();
+
+  auto make_lookup = [](ml_drift::ConstantBufferId::Source source,
+                        uint64_t id) {
+    return [source, id](
+               size_t tensor_idx) -> std::optional<ml_drift::ConstantBufferId> {
+      if (tensor_idx == kLateWeightIdx) {
+        return ml_drift::ConstantBufferId{
+            .source = source,
+            .id = id,
+        };
+      }
+      return std::nullopt;
+    };
+  };
+
+  const uint64_t fp_inline_101 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, /*delegate_params=*/nullptr, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kInlineBuffer, 101));
+  const uint64_t fp_inline_202 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, /*delegate_params=*/nullptr, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kInlineBuffer, 202));
+  const uint64_t fp_external_101 =
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, /*delegate_params=*/nullptr, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kExternalBuffer,
+                      101));
+
+  EXPECT_NE(fp_inline_101, fp_inline_202);
+  EXPECT_NE(fp_inline_101, fp_external_101);
+
+  tensors[kLateWeightIdx].bytes = 8 * 1024 * 1024;
+  EXPECT_NE(
+      fp_inline_101,
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, /*delegate_params=*/nullptr, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kInlineBuffer, 101)));
+  tensors[kLateWeightIdx].bytes = 4 * 1024 * 1024;
+
+  tensors[kLateWeightIdx].type = kTfLiteInt4;
+  EXPECT_NE(
+      fp_inline_101,
+      ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+          model_token, &context, /*delegate_params=*/nullptr, prefix, options,
+          make_lookup(ml_drift::ConstantBufferId::Source::kInlineBuffer, 101)));
 }
 
 TEST(SerializationWeightCacheTest, StartBuildClosesFdWhenAlreadyBuilding) {
