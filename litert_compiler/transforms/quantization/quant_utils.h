@@ -76,10 +76,11 @@ LogicalResult InsertQDQ(mlir::Value value, quant::QuantizedType qtype,
 bool IsInt8SrqBlockwiseWeightConsumer(mlir::Operation* op,
                                       bool allow_float_output = false);
 
-// Returns true if `op` is a `tfl.fully_connected` or `tfl.batch_matmul`
-// (constant RHS) that can be fused into an int8-input, float32/float16-output
-// quantized op: input 0 comes from a per-tensor signed int8 `tfl.dequantize`,
-// input 1 comes from a supported quantized `tfl.dequantize` or foldable
+// Returns true if `op` is a `tfl.fully_connected` or `tfl.batch_matmul` that
+// can be fused into an int8-input, float32/float16-output quantized op: input 0
+// comes from a per-tensor signed int8 `tfl.dequantize`, input 1 comes from a
+// supported quantized `tfl.dequantize` (constant for blockwise BMM; constant or
+// dynamic per-tensor signed int8 for affine BMM) or foldable
 // `tfl.blockwise_dequantize`, and the result is float32/float16 with no
 // `tfl.quantize` users.
 bool IsInt8SrqFloatOutOp(mlir::Operation* op);

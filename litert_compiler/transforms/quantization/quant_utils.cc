@@ -299,8 +299,7 @@ bool IsSupportedSrqFloatOutAffineWeight(mlir::Operation* op,
                                         mlir::Value weight_input) {
   mlir::Type w_ele_type = getElementTypeOrSelf(weight_input.getType());
   if (llvm::isa<litert_compiler::tfl::BatchMatMulOp>(op)) {
-    return IsConstantQuantizedValue(weight_input) &&
-           IsSignedInt8UniformQuantized(w_ele_type);
+    return IsSignedInt8UniformQuantized(w_ele_type);
   }
   if (auto uq = mlir::dyn_cast<quant::UniformQuantizedType>(w_ele_type)) {
     if (!uq.isSigned()) return false;
