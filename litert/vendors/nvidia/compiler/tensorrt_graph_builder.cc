@@ -15367,6 +15367,13 @@ class TensorRtGraphBuilder {
       LITERT_ASSIGN_OR_RETURN(bias_weights, MakeWeights(op.Inputs()[2]));
     }
 
+    // TensorRT wants the input of a convolution in the type of its filter.
+    // With 16-bit activations the input of an FP32 filter arrives in FP16 or
+    // BF16: the convolution computes in the filter's type, and its result
+    // returns to the type of the activations below.
+    LITERT_ASSIGN_OR_RETURN(input_nchw,
+                            AddCastTensor(input_nchw, kernel_weights.type));
+
     nvinfer1::Dims kernel_dims{};
     kernel_dims.nbDims = 2;
     kernel_dims.d[0] = kernel_h;
@@ -15417,6 +15424,15 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
     LITERT_ASSIGN_OR_RETURN(auto* conv_output,
                             AddFusedActivation(conv->getOutput(0), activation));
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(auto output_type,
+                              op.Outputs()[0].RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    LITERT_ASSIGN_OR_RETURN(conv_output,
+                            AddCastTensor(conv_output, result_type));
     LITERT_ASSIGN_OR_RETURN(auto* output_nhwc,
                             TransposeNchwToNhwc(conv_output));
     return SetOutputTensor(op.Outputs()[0], output_nhwc);

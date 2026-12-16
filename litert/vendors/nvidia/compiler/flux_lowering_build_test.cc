@@ -406,18 +406,41 @@ TEST(FluxLoweringBuildTest, BlockwiseInt4WithZeroScalesIsDeclined) {
   EXPECT_FALSE(graph.Supported());
 }
 
-// TensorRT reports a layer it rejects when the network is built, and gives
-// the tensors behind that layer no dimensions. A fully connected op behind
-// such a layer has to end in an error, where it used to index its shape
-// arithmetic with the missing dimensions. The rejected layer here is a
-// convolution over BF16 activations with an FP32 filter.
-TEST(FluxLoweringBuildTest, FullyConnectedBehindARejectedLayerIsAnError) {
+// A convolution computes in the type of its filter, whatever the type of the
+// activations: the 3x3 convolution of 32 to 512 channels that opens the image
+// decoder, with its FP32 filter, in every activation mode. With 16-bit
+// activations TensorRT used to reject the layer (BF16 or FP16 input, FP32
+// filter).
+TEST(FluxLoweringBuildTest, ConvolutionBuildsInEveryActivationMode) {
+  ConvolutionGraph graph(/*size=*/32, /*in_channels=*/32, /*out_channels=*/512);
+  for (const char* policy : {"diffusion", "all"}) {
+    ScopedTestEnv partition_policy(kPolicy, policy);
+    for (const char* activations : kActivationModes) {
+      SCOPED_TRACE(std::string("policy ") + policy + ", activations " +
+                   Printable(activations));
+      ScopedTestEnv activation_mode(kActivations, activations);
+      ASSERT_TRUE(graph.ConvolutionSupported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+    }
+  }
+}
+
+// The result of the convolution returns to the type of the activations: a
+// fully connected op over it builds in every mode. (Before the convolution
+// took its input in the filter's type, this graph was the one whose rejected
+// convolution left the fully connected op without an input shape.)
+TEST(FluxLoweringBuildTest, FullyConnectedBehindAConvolutionBuilds) {
   ScopedTestEnv policy(kPolicy, "all");
-  ScopedTestEnv activation_mode(kActivations, "bf16");
   ConvolutionGraph graph(/*size=*/32, /*in_channels=*/32, /*out_channels=*/512,
                          /*fully_connected_units=*/64);
-  auto built = graph.Build();
-  EXPECT_FALSE(built.HasValue());
+  for (const char* activations : kActivationModes) {
+    SCOPED_TRACE("activations " + Printable(activations));
+    ScopedTestEnv activation_mode(kActivations, activations);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  }
 }
 
 }  // namespace
