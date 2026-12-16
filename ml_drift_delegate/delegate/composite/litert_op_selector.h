@@ -19,14 +19,15 @@
 #include <set>
 #include <vector>
 
-#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_util.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/sdpa_transposed_kernel.h"
 
 namespace litert::ml_drift {
 
@@ -35,6 +36,11 @@ class LiteRtOpSelector : public ::ml_drift::OpSelector {
   LiteRtOpSelector(const ::ml_drift::CreateGpuModelInfo* create_info,
                    const ::ml_drift::GpuInfo* gpu_info);
   ~LiteRtOpSelector() override = default;
+
+  // Clears per-build tensor and KV-cache memoization state. Must be called
+  // before each reuse of this selector with a new `GpuModelBuilder`; otherwise
+  // the selector can hand out tensors of the previous builder.
+  void Reset();
 
   // ::ml_drift::OpSelector implementation:
   absl::Status GPUOperationFromNode(
@@ -76,6 +82,8 @@ class LiteRtOpSelector : public ::ml_drift::OpSelector {
   // original tensors.
   absl::flat_hash_map<::ml_drift::ValueId, std::unique_ptr<::ml_drift::Value>>
       replaced_tensors_;
+  // Deduplicates `unpack_int4_kv_cache` ops across KV-shared SDPA layers.
+  UnpackedInt4KvCache unpacked_int4_kv_cache_;
 };
 
 }  // namespace litert::ml_drift
