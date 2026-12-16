@@ -134,6 +134,16 @@ TEST(CompilerOptionsTest, AddShapeSpecializationSerializesToToml) {
             "\"decode@decode_512@tokens@1:512\"]\n");
 }
 
+TEST(CompilerOptionsTest, SetAndGetSplitCacheAttentionReturnsSetValue) {
+  LITERT_ASSERT_OK_AND_ASSIGN(::litert::CompilerOptions options,
+                              ::litert::CompilerOptions::Create());
+  EXPECT_FALSE(options.GetSplitCacheAttention().HasValue());
+  LITERT_EXPECT_OK(options.SetSplitCacheAttention(
+      kLiteRtCompilerOptionsSplitCacheAttentionTransposed));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto mode, options.GetSplitCacheAttention());
+  EXPECT_EQ(mode, kLiteRtCompilerOptionsSplitCacheAttentionTransposed);
+}
+
 TEST(CompilerOptionsTest, AddInputShapesSerializeToToml) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto options, CompilerOptions::Create());
 
