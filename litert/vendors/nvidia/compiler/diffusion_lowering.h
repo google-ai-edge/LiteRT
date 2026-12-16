@@ -71,7 +71,8 @@ inline bool DiffusionPolicyRequested() {
 //   4: direct FLOAT8_E4M3FN constant FC weights (N10)
 //   5: bytecode share-process-arena flag for diffusion plans (N13)
 //   6: host-fold constant per-channel INT8 FC weights to FP32 by default (H3)
-inline constexpr int kDiffusionLoweringVersion = 6;
+//   7: FP16 runtime attention BATCH_MATMULs by default (H2)
+inline constexpr int kDiffusionLoweringVersion = 7;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -754,10 +755,9 @@ inline void DequantizeBlockwiseInt4ToFp16(const uint8_t* packed, int64_t rows,
   }
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32
-// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1
-// lowers runtime FLOAT32 BATCH_MATMUL ops (QK^T and PV) in FP16 with the N6b
-// shift on the second operand (rhs * 2^-k -> cast both to FP16 -> MatMul ->
+// Optimization switch (default ON under diffusion + FP32 activations; =0 rolls
+// back): lowers runtime FLOAT32 BATCH_MATMUL ops (QK^T and PV) in FP16 with the
+// N6b shift on the second operand (rhs * 2^-k -> cast both to FP16 -> MatMul ->
 // cast to FP32 -> * 2^k), keeping SOFTMAX, mask ADD, and other ops in FP32.
 inline constexpr char kDiffusionFp16AttentionEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION";
@@ -772,10 +772,13 @@ struct Fp16AttentionBatchMatmulFacts {
 inline bool UseDiffusionFp16AttentionBatchMatmul(
     const char* policy, bool fp16_activations, const char* env_value,
     const Fp16AttentionBatchMatmulFacts& facts) {
-  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0 &&
-         facts.lhs_runtime_float32 && facts.rhs_runtime_float32 &&
-         facts.output_float32;
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations ||
+      !facts.lhs_runtime_float32 || !facts.rhs_runtime_float32 ||
+      !facts.output_float32) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
 }
 
 // Opt-in diagnostic switch (default OFF): under the diffusion policy with FP32

@@ -1060,7 +1060,7 @@ TEST(DenseWeightsTest, DequantizesBlock32AndBlock128HandValues) {
   }
 }
 
-TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
+TEST(Fp16AttentionTest, DefaultOnForRuntimeFp32BmmUnderDiffusionWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp16AttentionEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION");
   Fp16AttentionBatchMatmulFacts valid;
@@ -1068,21 +1068,24 @@ TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
   valid.rhs_runtime_float32 = true;
   valid.output_float32 = true;
 
-  EXPECT_TRUE(
-      UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", valid));
-  // Switch off or unrecognized.
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
-    EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, off, valid))
-        << (off == nullptr ? "<null>" : off);
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    EXPECT_TRUE(
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, on, valid))
+        << (on == nullptr ? "<null>" : on);
   }
+  EXPECT_FALSE(
+      UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "0", valid));
   // Other policies.
   for (const char* pol :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16AttentionBatchMatmul(pol, false, nullptr, valid));
     EXPECT_FALSE(UseDiffusionFp16AttentionBatchMatmul(pol, false, "1", valid));
   }
   // 16-bit activations.
+  EXPECT_FALSE(
+      UseDiffusionFp16AttentionBatchMatmul("diffusion", true, nullptr, valid));
   EXPECT_FALSE(
       UseDiffusionFp16AttentionBatchMatmul("diffusion", true, "1", valid));
   // Constant or non-FP32 operands/output.
@@ -1090,19 +1093,19 @@ TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
     auto f = valid;
     f.lhs_runtime_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, nullptr, f));
   }
   {
     auto f = valid;
     f.rhs_runtime_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, nullptr, f));
   }
   {
     auto f = valid;
     f.output_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, nullptr, f));
   }
 }
 

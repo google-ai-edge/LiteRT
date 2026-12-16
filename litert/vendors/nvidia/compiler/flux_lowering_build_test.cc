@@ -732,9 +732,10 @@ TEST(FluxLoweringBuildTest, DenseWeightsBuildsAtFp16Size) {
   }
 }
 
-// H2 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1, default
-// off): builds FP16 attention BATCH_MATMULs (QK^T, PV, and adj_y) under
-// diffusion + FP32 activations; unset/0 and constant-operand BMMs stay FP32.
+// H2 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION, default on, =0 rolls
+// back): builds FP16 attention BATCH_MATMULs (QK^T, PV, and adj_y) under
+// diffusion + FP32 activations; unset is byte-identical to =1; =0 rolls back
+// to FP32; constant-operand BMMs stay FP32.
 TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -754,21 +755,28 @@ TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
       unset_plan = std::move(built->engine);
     }
     {
-      ScopedTestEnv attn_env(kFp16Attention, "0");
+      ScopedTestEnv attn_env(kFp16Attention, "1");
       auto built = g->Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, unset_plan);
     }
-    for (const char* shift : {static_cast<const char*>(nullptr), "0"}) {
-      ScopedTestEnv attn_env(kFp16Attention, "1");
-      ScopedTestEnv shift_env(kGemmShift, shift);
+    {
+      ScopedTestEnv attn_env(kFp16Attention, "0");
+      auto built = g->Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv attn_env(kFp16Attention, nullptr);
+      ScopedTestEnv shift_env(kGemmShift, "0");
       auto built = g->Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_FALSE(built->engine.empty());
     }
   }
 
-  // Constant-operand BMM is unchanged when FP16_ATTENTION=1.
+  // Constant-operand BMM is unchanged between default and =0.
   BatchMatmulGraph const_rhs(/*heads=*/2, /*m=*/16, /*k=*/32, /*n=*/16,
                              /*adj_x=*/false, /*adj_y=*/false,
                              /*constant_rhs=*/true);
@@ -780,7 +788,7 @@ TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
     off_plan = std::move(built->engine);
   }
   {
-    ScopedTestEnv attn_env(kFp16Attention, "1");
+    ScopedTestEnv attn_env(kFp16Attention, nullptr);
     auto built = const_rhs.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_EQ(built->engine, off_plan);

@@ -848,9 +848,9 @@ std::string BuildCompilerSdkVersion() {
       // on the host under the diffusion policy with FP32 activations
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS",
-      // =1 (default off): run runtime FLOAT32 BATCH_MATMUL (QK^T, PV) in FP16
-      // with the N6b shift on the second operand under diffusion + FP32
-      // activations (diffusion_lowering.h).
+      // =0 (default on): keep runtime FLOAT32 BATCH_MATMUL (QK^T, PV) in FP32
+      // instead of FP16 with the N6b shift on the second operand under
+      // diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION",
       // =1 (default off): emulate per-row dynamic int8 hybrid input
       // quantization on integer-weight FCs under diffusion + FP32 activations

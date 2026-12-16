@@ -247,12 +247,19 @@ TEST_F(DiffusionPluginTest, Fp16AttentionVariableChangesTheCacheKey) {
   const std::string aot_dir = testing::TempDir();
   ScopedEnv unset_attn(litert::nvidia::kDiffusionFp16AttentionEnv, nullptr);
   const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string attn_off;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp16AttentionEnv, "0");
+    attn_off = SdkVersion("diffusion", aot_dir.c_str());
+  }
   std::string attn_on;
   {
     ScopedEnv s(litert::nvidia::kDiffusionFp16AttentionEnv, "1");
     attn_on = SdkVersion("diffusion", aot_dir.c_str());
   }
+  EXPECT_NE(base, attn_off);
   EXPECT_NE(base, attn_on);
+  EXPECT_NE(attn_off, attn_on);
 }
 
 TEST_F(DiffusionPluginTest, HybridInputsVariableChangesTheCacheKey) {

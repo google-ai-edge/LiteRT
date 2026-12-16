@@ -910,10 +910,10 @@ TEST(FluxLoweringGpuTest, DenseWeightsBlockwiseInt4MatchesReference) {
   }
 }
 
-// H2 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1): runtime
-// FLOAT32 BATCH_MATMULs at [1,24,512,128] x [1,24,128,512] (QK^T),
-// [1,24,512,512] x [1,24,512,128] (PV), and adjoint [1,4,64,32] x [1,4,64,32]^T
-// match the scalar reference within C3c's 16-bit bound.
+// H2 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION, default on, =0 rolls
+// back): runtime FLOAT32 BATCH_MATMULs at [1,24,512,128] x [1,24,128,512]
+// (QK^T), [1,24,512,512] x [1,24,512,128] (PV), and adjoint [1,4,64,32] x
+// [1,4,64,32]^T match the scalar reference within C3c's 16-bit bound.
 TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -966,7 +966,7 @@ TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
       const std::string label =
           std::string("fp16_attn QKt 24x512x128x512 shift=") + Printable(shift);
       SCOPED_TRACE(label);
-      ScopedTestEnv attn_env(kFp16Attention, "1");
+      ScopedTestEnv attn_env(kFp16Attention, nullptr);
       ScopedTestEnv shift_env(kGemmShift, shift);
       auto built = graph.Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
@@ -1039,7 +1039,7 @@ TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
       }
     }
 
-    ScopedTestEnv attn_env(kFp16Attention, "1");
+    ScopedTestEnv attn_env(kFp16Attention, nullptr);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     std::vector<float> actual;
@@ -1061,7 +1061,7 @@ TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
           0.125f * static_cast<float>(static_cast<int>((i * 5 + 1) % 17) - 8);
     }
     const std::vector<float> reference = graph.Reference(a, b);
-    ScopedTestEnv attn_env(kFp16Attention, "1");
+    ScopedTestEnv attn_env(kFp16Attention, nullptr);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     std::vector<float> actual;
