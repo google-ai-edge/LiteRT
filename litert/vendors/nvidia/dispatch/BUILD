@@ -740,6 +740,45 @@ cc_test(
 )
 
 cc_test(
+    name = "process_arena_dispatch_test",
+    srcs = ["process_arena_dispatch_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dispatch_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c:litert_tensor_buffer_requirements",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/util:tensor_type_util",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
     name = "greedy_sampler_kernel_test",
     srcs = ["greedy_sampler_kernel_test.cc"],
     tags = [

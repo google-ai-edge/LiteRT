@@ -9100,6 +9100,14 @@ class LiteRtDispatchInvocationContextT {
     return true;
   }
 
+  static bool ProcessArenaAllowed() {
+    const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_PROCESS_ARENA");
+    if (value != nullptr && value[0] != '\0') {
+      return std::strcmp(value, "0") != 0;
+    }
+    return true;
+  }
+
   static bool UseCudaGraph() {
     // Layer profiling requires per-kernel synchronization; it supersedes
     // graph capture.
@@ -10446,22 +10454,27 @@ class LiteRtDispatchInvocationContextT {
                values[1], values[2], values[3], checksum);
   }
 
-  // A context that is no decode step, with batched decode steps on: it binds
-  // the process's arena (ProcessActivationArena) when it enqueues.
-  // Not a step that runs outside an invocation or batched: a decode step
-  // (steps ahead), an MTP drafter's (DraftFeed: its steps ahead are launched
-  // from the sampler, without the arena's order), a step with batched
-  // engines (an MTP verify): those keep their engine's arena.
+  // A context that is no decode step, with batched decode steps on, or a plain
+  // engine whose bytecode carries kTensorRtBytecodeFlagShareProcessArena (and
+  // LITERT_NVIDIA_DISPATCH_PROCESS_ARENA is not "0"): it binds the process's
+  // arena (ProcessActivationArena) when it enqueues instead of holding a
+  // per-device-context activation arena.
   bool UsesProcessArena() {
     if (!process_arena_decided_) {
       process_arena_decided_ = true;
       std::error_code exists_error;
-      process_arena_ =
+      const bool slot_process_arena =
           DispatchSlots() >= 2 && !bytecode_.step_feed.has_value() &&
           !draft_.enabled && !aot_residency_ &&
           (aot_path_.empty() ||
            !std::filesystem::exists(
                litert::nvidia::SlotArtifactPath(aot_path_, 2), exists_error));
+      const bool plan_process_arena =
+          bytecode_.ShareProcessArena() && ProcessArenaAllowed() &&
+          !bytecode_.step_feed.has_value() && !draft_.enabled &&
+          !aot_residency_ && !slot_group_ && !own_graph_enabled_ &&
+          !UpdatesStateInPlace();
+      process_arena_ = slot_process_arena || plan_process_arena;
     }
     return process_arena_ && device_memory_bytes_ > 0;
   }

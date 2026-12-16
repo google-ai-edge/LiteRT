@@ -2914,11 +2914,17 @@ LiteRtStatus LiteRtCompilerPluginCompile(
       trtllm_head.bf16_scales_size = engine.trtllm_head->bf16_scales.size();
       trtllm_head_ptr = &trtllm_head;
     }
+    const uint32_t bytecode_flags =
+        (litert::nvidia::DiffusionPolicyRequested() &&
+         trtllm_head_ptr == nullptr)
+            ? litert::nvidia::kTensorRtBytecodeFlagShareProcessArena
+            : 0;
     LITERT_ASSIGN_OR_RETURN(
         auto packed,
         litert::nvidia::PackTensorRtBytecode(
             function_name, engine.input_names, engine.output_names,
-            engine.engine.data(), engine.engine.size(), trtllm_head_ptr));
+            engine.engine.data(), engine.engine.size(), trtllm_head_ptr,
+            bytecode_flags));
     total_bytecode_bytes += packed.size();
     LITERT_LOG(
         LITERT_INFO,

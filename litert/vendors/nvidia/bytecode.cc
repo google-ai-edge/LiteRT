@@ -774,7 +774,7 @@ Expected<TensorRtBytecode> ParseSharedWeightBundle(const uint8_t*& cur,
 Expected<std::vector<uint8_t>> PackTensorRtBytecode(
     const std::string& function_name, const std::vector<std::string>& inputs,
     const std::vector<std::string>& outputs, const void* engine_data,
-    size_t engine_size, const TensorRtLlmHead* trtllm_head) {
+    size_t engine_size, const TensorRtLlmHead* trtllm_head, uint32_t flags) {
   if (engine_data == nullptr || engine_size == 0) {
     return Error(kLiteRtStatusErrorInvalidArgument,
                  "TensorRT engine bytecode is empty");
@@ -782,6 +782,15 @@ Expected<std::vector<uint8_t>> PackTensorRtBytecode(
   if (engine_size > std::numeric_limits<uint64_t>::max()) {
     return Error(kLiteRtStatusErrorInvalidArgument,
                  "TensorRT engine too large");
+  }
+  if ((flags & ~kTensorRtBytecodeKnownFlags) != 0) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "Unknown TensorRT bytecode flags");
+  }
+  if (flags != 0 && trtllm_head != nullptr) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "TensorRT bytecode flags cannot be combined with an external "
+                 "LLM head");
   }
   if (trtllm_head != nullptr) {
     LITERT_RETURN_IF_ERROR(ValidateTrtLlmHead(*trtllm_head, outputs));
@@ -793,12 +802,15 @@ Expected<std::vector<uint8_t>> PackTensorRtBytecode(
                       TensorRtLlmHeadWeightFormat::kInt4ColumnMajorInterleaved
                   ? kTensorRtBytecodeVersionWithTrtLlmHead
                   : kTensorRtBytecodeVersionWithTypedHead;
+  } else if (flags != 0) {
+    version = kTensorRtBytecodeVersionWithFlags;
   }
 
   std::vector<uint8_t> out;
   out.reserve(
       sizeof(uint32_t) * 5 + function_name.size() + inputs.size() * 32 +
       outputs.size() * 32 + engine_size +
+      (flags != 0 ? sizeof(uint32_t) : 0) +
       (trtllm_head == nullptr
            ? 0
            : sizeof(uint32_t) *
@@ -814,6 +826,9 @@ Expected<std::vector<uint8_t>> PackTensorRtBytecode(
   AppendScalar<uint64_t>(out, static_cast<uint64_t>(engine_size));
   const auto* engine_bytes = static_cast<const uint8_t*>(engine_data);
   out.insert(out.end(), engine_bytes, engine_bytes + engine_size);
+  if (version == kTensorRtBytecodeVersionWithFlags) {
+    AppendScalar<uint32_t>(out, flags);
+  }
   if (trtllm_head != nullptr) {
     AppendScalar<uint32_t>(out, trtllm_head->hidden_output_port);
     AppendScalar<uint32_t>(out, trtllm_head->logits_output_port);
@@ -1381,11 +1396,13 @@ Expected<TensorRtBytecode> ParseTensorRtBytecode(const void* data, size_t size,
       version != kTensorRtBytecodeVersionWithWeightStore &&
       version != kTensorRtBytecodeVersionWithStepFeed &&
       version != kTensorRtBytecodeVersionWithPerLayerFeed &&
-      version != kTensorRtBytecodeVersionWithFeedTableFormat) {
+      version != kTensorRtBytecodeVersionWithFeedTableFormat &&
+      version != kTensorRtBytecodeVersionWithFlags) {
     return Error(kLiteRtStatusErrorUnsupportedCompilerVersion,
                  "Unsupported TensorRT bytecode version");
   }
-  if (version >= kTensorRtBytecodeVersionWithSharedWeights) {
+  if (version >= kTensorRtBytecodeVersionWithSharedWeights &&
+      version <= kTensorRtBytecodeVersionWithFeedTableFormat) {
     return ParseSharedWeightBundle(cur, end, function_name, version);
   }
 
@@ -1403,6 +1420,14 @@ Expected<TensorRtBytecode> ParseTensorRtBytecode(const void* data, size_t size,
   bytecode.engine_data = cur;
   bytecode.engine_size = static_cast<size_t>(engine_size_u64);
   cur += bytecode.engine_size;
+  if (version == kTensorRtBytecodeVersionWithFlags) {
+    LITERT_ASSIGN_OR_RETURN(uint32_t flags, ReadScalar<uint32_t>(cur, end));
+    if ((flags & ~kTensorRtBytecodeKnownFlags) != 0) {
+      return Error(kLiteRtStatusErrorInvalidArgument,
+                   "Unknown TensorRT bytecode flags");
+    }
+    bytecode.flags = flags;
+  }
   if (version == kTensorRtBytecodeVersionWithTrtLlmHead ||
       version == kTensorRtBytecodeVersionWithTypedHead) {
     TensorRtLlmHead head;

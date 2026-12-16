@@ -69,7 +69,8 @@ inline bool DiffusionPolicyRequested() {
 //   2: default power-of-two pre/post shift (k=4) on FP16 products (N6b)
 //   3: FLOAT16 constant through DEQUANTIZE folded into FC products (N9)
 //   4: direct FLOAT8_E4M3FN constant FC weights (N10)
-inline constexpr int kDiffusionLoweringVersion = 4;
+//   5: bytecode share-process-arena flag for diffusion plans (N13)
+inline constexpr int kDiffusionLoweringVersion = 5;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under

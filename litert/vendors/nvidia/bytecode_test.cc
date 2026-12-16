@@ -1147,5 +1147,86 @@ TEST(TensorRtBytecodeTest, RejectsImpossibleStringCountBeforeAllocation) {
   EXPECT_FALSE(ParseTensorRtBytecode(bytes.data(), bytes.size()).HasValue());
 }
 
+TEST(TensorRtBytecodeTest, PlanFlagsRoundTripAndValidation) {
+  const std::vector<uint8_t> engine = {0x11, 0x22, 0x33, 0x44, 0x55};
+
+  // Default (flags == 0) stays version 1 and ShareProcessArena() is false.
+  auto unflagged = PackTensorRtBytecode("part_0", {"in0"}, {"out0"},
+                                        engine.data(), engine.size());
+  ASSERT_TRUE(unflagged.HasValue()) << unflagged.Error().Message();
+  auto parsed_unflagged =
+      ParseTensorRtBytecode(unflagged->data(), unflagged->size());
+  ASSERT_TRUE(parsed_unflagged.HasValue())
+      << parsed_unflagged.Error().Message();
+  EXPECT_EQ(parsed_unflagged->version, kTensorRtBytecodeVersion);
+  EXPECT_EQ(parsed_unflagged->flags, 0u);
+  EXPECT_FALSE(parsed_unflagged->ShareProcessArena());
+
+  // Share-process-arena flag emits version 9 and round-trips cleanly.
+  auto flagged = PackTensorRtBytecode(
+      "part_0", {"in0", "in1"}, {"out0"}, engine.data(), engine.size(),
+      /*trtllm_head=*/nullptr, kTensorRtBytecodeFlagShareProcessArena);
+  ASSERT_TRUE(flagged.HasValue()) << flagged.Error().Message();
+  EXPECT_EQ(flagged->size(), unflagged->size() + sizeof(uint32_t) +
+                                 sizeof(uint32_t) + 3);
+  auto parsed = ParseTensorRtBytecode(flagged->data(), flagged->size());
+  ASSERT_TRUE(parsed.HasValue()) << parsed.Error().Message();
+  EXPECT_EQ(parsed->version, kTensorRtBytecodeVersionWithFlags);
+  EXPECT_EQ(parsed->function_name, "part_0");
+  EXPECT_EQ(parsed->input_names, (std::vector<std::string>{"in0", "in1"}));
+  EXPECT_EQ(parsed->output_names, (std::vector<std::string>{"out0"}));
+  EXPECT_EQ(parsed->engine_size, engine.size());
+  EXPECT_EQ(std::vector<uint8_t>(parsed->engine_data,
+                                 parsed->engine_data + parsed->engine_size),
+            engine);
+  EXPECT_EQ(parsed->flags, kTensorRtBytecodeFlagShareProcessArena);
+  EXPECT_TRUE(parsed->ShareProcessArena());
+
+  // Reject unknown flag bits on pack and parse.
+  EXPECT_FALSE(PackTensorRtBytecode("part_0", {"in0"}, {"out0"}, engine.data(),
+                                    engine.size(), nullptr, 1u << 1)
+                   .HasValue());
+  {
+    std::vector<uint8_t> corrupt = *flagged;
+    corrupt[corrupt.size() - 4] = 0x02;
+    EXPECT_FALSE(
+        ParseTensorRtBytecode(corrupt.data(), corrupt.size()).HasValue());
+  }
+
+  // Reject truncated version 9 (missing flags word) and trailing garbage.
+  {
+    std::vector<uint8_t> truncated(flagged->begin(),
+                                   flagged->end() - sizeof(uint32_t));
+    EXPECT_FALSE(
+        ParseTensorRtBytecode(truncated.data(), truncated.size()).HasValue());
+  }
+  {
+    std::vector<uint8_t> trailing = *flagged;
+    trailing.push_back(0);
+    EXPECT_FALSE(
+        ParseTensorRtBytecode(trailing.data(), trailing.size()).HasValue());
+  }
+
+  // Reject combining flags with an external LLM head.
+  const std::vector<uint8_t> weights(64 * 64 / 4, 0x93);
+  const std::vector<uint8_t> scales(64 * sizeof(uint16_t), 0x3f);
+  const TensorRtLlmHead head{
+      0,
+      1,
+      64,
+      64,
+      30.0f,
+      TensorRtLlmHeadWeightFormat::kInt2TfliteRowMajor,
+      weights.data(),
+      weights.size(),
+      scales.data(),
+      scales.size(),
+  };
+  EXPECT_FALSE(PackTensorRtBytecode("part_0", {}, {"hidden", ""}, engine.data(),
+                                    engine.size(), &head,
+                                    kTensorRtBytecodeFlagShareProcessArena)
+                   .HasValue());
+}
+
 }  // namespace
 }  // namespace litert::nvidia
