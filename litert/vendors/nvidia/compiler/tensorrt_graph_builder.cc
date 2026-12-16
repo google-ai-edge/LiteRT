@@ -59,6 +59,7 @@
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
@@ -24296,6 +24297,11 @@ class TensorRtGraphBuilder {
 }  // namespace
 
 bool TensorRtSharedWeightsEnabled() {
+  // Never under the diffusion partition policy, whose plans carry their own
+  // weights (diffusion_lowering.h).
+  if (!SharedWeightPlansAllowed(std::getenv(kPartitionPolicyEnv))) {
+    return false;
+  }
   // On by default when a weight store can hold the plans' packed weights: an
   // AOT cache directory, the model file the store maps (compiler_plugin.cc,
   // CreateWeightStore) and the store not turned off. Without the store, shared

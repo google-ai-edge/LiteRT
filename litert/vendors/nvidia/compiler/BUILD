@@ -1373,6 +1373,22 @@ cc_test(
     ],
 )
 
+# The "diffusion" partition policy: what the plugin decides differently for
+# the graphs of an image generation model. Free of TensorRT.
+cc_library(
+    name = "diffusion_lowering",
+    hdrs = ["diffusion_lowering.h"],
+)
+
+cc_test(
+    name = "diffusion_lowering_test",
+    srcs = ["diffusion_lowering_test.cc"],
+    deps = [
+        ":diffusion_lowering",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The model of the partition call in progress, through which a predicate over
 # a composite reads its decomposition.
 cc_library(
@@ -1730,6 +1746,7 @@ cc_library(
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
+        ":diffusion_lowering",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
         ":gated_delta_row_states",
@@ -2022,6 +2039,7 @@ litert_dynamic_lib(
         ":argmax_head",
         ":aux_stream_policy",
         ":decomposition_source",
+        ":diffusion_lowering",
         ":qsa_position_preamble",
         ":state_readers",
         ":tensorrt_graph_builder",
