@@ -190,12 +190,18 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
 //
 // `decode_timing.decode` isn't lapped here: the caller laps the whole step,
 // including the following `UpdateKvCache`.
+//
+// `token_embedding` (`config.embed_dim` values) and `per_layer_embedding`
+// (`config.num_layers * config.per_layer_input_dim` values) receive the
+// embeddings of `current_token`. The caller keeps them between steps, so that
+// the step doesn't allocate them.
 absl::StatusOr<int32_t> ExecuteDecodeStep(
     NnpackRunner& decode_runner, Gemma4Inputs<>& decode_inputs,
     Gemma4Outputs<>& decode_outputs, const Config& config,
     int32_t current_token, int cache_len,
     const GemmaEmbeddingTable& token_embedding_table,
     const GemmaEmbeddingTable& emb_per_layer_table,
+    absl::Span<float> token_embedding, absl::Span<float> per_layer_embedding,
     std::vector<float>& global_cos, std::vector<float>& global_sin,
     std::vector<float>& local_cos, std::vector<float>& local_sin,
     DecodeTiming& decode_timing);
@@ -367,6 +373,9 @@ absl::Status Generate(
       graphs.decode_inputs, config, cache_len, max_cache_len, batch_size,
       sharing_patterns, host_key_caches, host_value_caches));
 
+  std::vector<float> token_embedding(config.embed_dim);
+  std::vector<float> per_layer_embedding(config.num_layers *
+                                         config.per_layer_input_dim);
   std::vector<float> global_cos(config.global_key_size);
   std::vector<float> global_sin(config.global_key_size);
   std::vector<float> local_cos(config.head_dim);
@@ -383,7 +392,9 @@ absl::Status Generate(
           ExecuteDecodeStep(runners.decode_runner, graphs.decode_inputs,
                             graphs.decode_outputs, config, current_token,
                             cache_len, *loaded_tensors.token_embedding,
-                            *loaded_tensors.emb_per_layer_table, global_cos,
+                            *loaded_tensors.emb_per_layer_table,
+                            absl::MakeSpan(token_embedding),
+                            absl::MakeSpan(per_layer_embedding), global_cos,
                             global_sin, local_cos, local_sin, decode_timing));
 
       LRT_TENSOR_RETURN_IF_ERROR(UpdateKvCache(

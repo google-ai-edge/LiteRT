@@ -223,6 +223,7 @@ cc_test(
         "//tensor/examples/utils:safetensor_loader",
         "//tensor/examples/utils:safetensor_test_util",
         "//tensor/examples/utils:tensor_mapping",
+        "//tensor/runners/xnnpack:runner",
         "//tensor/utils:macros",
         "//tensor/utils:matchers",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -230,6 +231,7 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )

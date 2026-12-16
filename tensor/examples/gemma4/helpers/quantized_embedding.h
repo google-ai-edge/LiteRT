@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -52,21 +51,17 @@ class GemmaEmbeddingTable {
   virtual absl::StatusOr<LockedBufferSpan<const float>> Lookup(
       int32_t token_id) const = 0;
 
-  // Batch per-layer lookup for multiple token IDs (used in prefill pass).
-  virtual absl::Status LookupPerLayer(
-      absl::Span<const int32_t> token_ids, int num_layers, int per_layer_dim,
-      absl::Span<std::vector<float>> output_per_layer) const;
-
-  // Single-token per-layer lookup (used in decode step).
-  virtual absl::StatusOr<std::vector<LockedBufferSpan<const float>>>
-  LookupPerLayer(int32_t token_id, int num_layers, int per_layer_dim) const;
+  // Single-token lookup into `output`, which must hold at least
+  // `EmbeddingDim()` values (used in the decode step, which reuses `output` so
+  // that it doesn't allocate).
+  absl::Status LookupInto(int32_t token_id, absl::Span<float> output) const;
 
  protected:
   GemmaEmbeddingTable(TensorHandle tensor, int vocab_size, int emb_dim,
                       Type type);
 
-  virtual absl::Status DecodeRow(int32_t row, int col_start, int num_cols,
-                                 float* dst) const = 0;
+  // Writes the `EmbeddingDim()` values of `row` to `dst`.
+  virtual absl::Status DecodeRow(int32_t row, float* dst) const = 0;
 
   int32_t ClampTokenId(int32_t token_id) const;
 

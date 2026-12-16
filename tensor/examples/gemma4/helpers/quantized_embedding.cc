@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -64,79 +65,84 @@ absl::Status GemmaEmbeddingTable::Lookup(absl::Span<const int32_t> token_ids,
   for (size_t i = 0; i < token_ids.size(); ++i) {
     const int32_t token_id = ClampTokenId(token_ids[i]);
     LRT_TENSOR_RETURN_IF_ERROR(
-        DecodeRow(token_id, 0, emb_dim_, output.data() + i * emb_dim_));
+        DecodeRow(token_id, output.data() + i * emb_dim_));
   }
   return absl::OkStatus();
 }
 
-absl::Status GemmaEmbeddingTable::LookupPerLayer(
-    absl::Span<const int32_t> token_ids, int num_layers, int per_layer_dim,
-    absl::Span<std::vector<float>> output_per_layer) const {
-  if (output_per_layer.size() < static_cast<size_t>(num_layers)) {
-    return absl::InvalidArgumentError("output_per_layer size mismatch");
+absl::Status GemmaEmbeddingTable::LookupInto(int32_t token_id,
+                                             absl::Span<float> output) const {
+  if (output.size() < static_cast<size_t>(emb_dim_)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Output buffer holds ", output.size(), " values, expected at least ",
+        emb_dim_));
   }
-  if (emb_dim_ < num_layers * per_layer_dim) {
-    return absl::InvalidArgumentError(
-        "Embedding dimension smaller than num_layers * per_layer_dim");
-  }
-  const size_t seq_len = token_ids.size();
-  for (size_t l = 0; l < num_layers; ++l) {
-    if (output_per_layer[l].size() < seq_len * per_layer_dim) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Layer ", l, " output size is too small."));
-    }
-  }
-
-  for (size_t s = 0; s < seq_len; ++s) {
-    const int32_t token_id = ClampTokenId(token_ids[s]);
-    for (int l = 0; l < num_layers; ++l) {
-      const int col_start = l * per_layer_dim;
-      float* dst = output_per_layer[l].data() + s * per_layer_dim;
-      LRT_TENSOR_RETURN_IF_ERROR(
-          DecodeRow(token_id, col_start, per_layer_dim, dst));
-    }
-  }
-  return absl::OkStatus();
-}
-
-absl::StatusOr<std::vector<LockedBufferSpan<const float>>>
-GemmaEmbeddingTable::LookupPerLayer(int32_t token_id, int num_layers,
-                                    int per_layer_dim) const {
-  if (emb_dim_ < num_layers * per_layer_dim) {
-    return absl::InvalidArgumentError(
-        "Embedding dimension smaller than num_layers * per_layer_dim");
-  }
-
-  LRT_TENSOR_ASSIGN_OR_RETURN(LockedBufferSpan<const float> full_row,
-                              Lookup(token_id));
-
-  std::vector<LockedBufferSpan<const float>> result;
-  result.reserve(num_layers);
-  for (int l = 0; l < num_layers; ++l) {
-    result.push_back(full_row.SubSpan(l * per_layer_dim, per_layer_dim));
-  }
-  return result;
+  return DecodeRow(ClampTokenId(token_id), output.data());
 }
 
 namespace {
 
-// Extracts the `bit`-wide value at offset `col` from `raw_bytes`
+// Dequantizes the `num` values of a run that share `zero_point` and `scale`,
+// starting at value `col` of `row`, into `dst`.
 //
-// Note: Sub-byte data is assumed to be stored in little-endian order. Signed
-// values are stored in two's complement.
-constexpr int8_t ExtractPackedField(const uint8_t* const row_data,
-                                    const int col, const int bits,
-                                    const int fields_per_byte,
-                                    const bool is_signed) {
-  const int byte_index = col / fields_per_byte;
-  const int sub_byte_index = col % fields_per_byte;
-  const int shift = sub_byte_index * bits;
-  const unsigned int bits_mask = (1 << bits) - 1;
-  const unsigned int bits_msb = 1 << (bits - 1);
-  const uint8_t field = (row_data[byte_index] >> shift) & bits_mask;
-  return (is_signed && (field & bits_msb))
-             ? static_cast<int8_t>(field - (1 << bits))
-             : static_cast<int8_t>(field);
+// Sub-byte values are packed `8 / kBits` per byte in little-endian order, and
+// signed ones are stored in two's complement. The run is unpacked byte by byte
+// with shifts and masks: only its first and last bytes may hold values of other
+// runs.
+template <int kBits, bool kSigned>
+void DequantizeRun(const uint8_t* row, const uint32_t col, const uint32_t num,
+                   const float zero_point, const float scale, float* dst) {
+  if constexpr (kBits == 8) {
+    using Value = std::conditional_t<kSigned, int8_t, uint8_t>;
+    const Value* values = reinterpret_cast<const Value*>(row) + col;
+    for (uint32_t i = 0; i < num; ++i) {
+      dst[i] = (static_cast<float>(values[i]) - zero_point) * scale;
+    }
+  } else {
+    constexpr uint32_t kFieldsPerByte = 8 / kBits;
+    constexpr uint32_t kMask = (1u << kBits) - 1;
+    const auto dequantize = [zero_point, scale](const uint32_t field) {
+      int value = static_cast<int>(field);
+      if constexpr (kSigned) {
+        constexpr int kSignBit = 1 << (kBits - 1);
+        value = (value ^ kSignBit) - kSignBit;
+      }
+      return (static_cast<float>(value) - zero_point) * scale;
+    };
+    uint32_t i = 0;
+    // Values in a byte that starts in the previous run.
+    for (; i < num && (col + i) % kFieldsPerByte != 0; ++i) {
+      const uint32_t c = col + i;
+      dst[i] = dequantize(
+          (row[c / kFieldsPerByte] >> (c % kFieldsPerByte * kBits)) & kMask);
+    }
+    const uint8_t* bytes = row + (col + i) / kFieldsPerByte;
+    for (; i + kFieldsPerByte <= num; i += kFieldsPerByte, ++bytes) {
+      const uint32_t byte = *bytes;
+      for (uint32_t k = 0; k < kFieldsPerByte; ++k) {
+        dst[i + k] = dequantize((byte >> (k * kBits)) & kMask);
+      }
+    }
+    // Values in a byte that ends in the next run.
+    for (uint32_t shift = 0; i < num; ++i, shift += kBits) {
+      dst[i] = dequantize((*bytes >> shift) & kMask);
+    }
+  }
+}
+
+// Dequantizes the `num_blocks` blocks of `block_size` values of `row` into
+// `dst`. Block `b` uses `scales[b]` and `zero_points[zero_point_offset + b]`.
+template <int kBits, bool kSigned, class ZeroPointView>
+void DequantizeRow(const uint8_t* row, const float* scales,
+                   const ZeroPointView zero_points,
+                   const size_t zero_point_offset, const int num_blocks,
+                   const int block_size, float* dst) {
+  for (int b = 0; b < num_blocks; ++b) {
+    DequantizeRun<kBits, kSigned>(
+        row, b * block_size, block_size,
+        static_cast<float>(zero_points[zero_point_offset + b]), scales[b],
+        dst + b * block_size);
+  }
 }
 
 // Lookup for FP32 stored embeddings.
@@ -159,11 +165,9 @@ class Fp32GemmaEmbeddingTable : public GemmaEmbeddingTable {
   }
 
  protected:
-  absl::Status DecodeRow(int32_t row, int col_start, int num_cols,
-                         float* dst) const override {
-    std::copy_n(
-        locked_span_.data() + static_cast<size_t>(row) * emb_dim_ + col_start,
-        num_cols, dst);
+  absl::Status DecodeRow(int32_t row, float* dst) const override {
+    std::copy_n(locked_span_.data() + static_cast<size_t>(row) * emb_dim_,
+                emb_dim_, dst);
     return absl::OkStatus();
   }
 
@@ -187,16 +191,14 @@ class Bf16GemmaEmbeddingTable : public GemmaEmbeddingTable {
       int32_t token_id) const override {
     token_id = ClampTokenId(token_id);
     auto buffer = std::make_unique<float[]>(emb_dim_);
-    LRT_TENSOR_RETURN_IF_ERROR(DecodeRow(token_id, 0, emb_dim_, buffer.get()));
+    LRT_TENSOR_RETURN_IF_ERROR(DecodeRow(token_id, buffer.get()));
     return LockedBufferSpan<const float>(std::move(buffer), emb_dim_);
   }
 
  protected:
-  absl::Status DecodeRow(int32_t row, int col_start, int num_cols,
-                         float* dst) const override {
-    const bf16_t* src =
-        locked_span_.data() + static_cast<size_t>(row) * emb_dim_ + col_start;
-    std::copy_n(src, num_cols, dst);
+  absl::Status DecodeRow(int32_t row, float* dst) const override {
+    std::copy_n(locked_span_.data() + static_cast<size_t>(row) * emb_dim_,
+                emb_dim_, dst);
     return absl::OkStatus();
   }
 
@@ -204,7 +206,10 @@ class Bf16GemmaEmbeddingTable : public GemmaEmbeddingTable {
   LockedBufferSpan<const bf16_t> locked_span_;
 };
 
-// On-the-fly dequantizing embedding table implementation for INT4 and INT8.
+// On-the-fly dequantizing embedding table implementation for INT2, INT4 and
+// INT8.
+//
+// A per-channel table is handled as a blockwise table with one block per row.
 class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
  public:
   QuantizedGemmaEmbeddingTable(
@@ -217,88 +222,56 @@ class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
         locked_span_(std::move(locked_span)),
         per_channel_quant_(std::move(per_channel_quant)),
         blockwise_quant_(std::move(blockwise_quant)),
-        expected_zp_count_(expected_zp_count) {}
+        expected_zp_count_(expected_zp_count),
+        row_bytes_(BufferSize(type, emb_dim)),
+        block_size_(blockwise_quant_ != nullptr ? blockwise_quant_->block_size
+                                                : emb_dim),
+        blocks_per_row_(emb_dim / block_size_) {}
 
   absl::StatusOr<LockedBufferSpan<const float>> Lookup(
       int32_t token_id) const override {
     token_id = ClampTokenId(token_id);
     auto buffer = std::make_unique<float[]>(emb_dim_);
-    LRT_TENSOR_RETURN_IF_ERROR(DecodeRow(token_id, 0, emb_dim_, buffer.get()));
+    LRT_TENSOR_RETURN_IF_ERROR(DecodeRow(token_id, buffer.get()));
     return LockedBufferSpan<const float>(std::move(buffer), emb_dim_);
   }
 
  protected:
-  absl::Status DecodeRow(int32_t row, int col_start, int num_cols,
-                         float* dst) const override {
-    const uint8_t* raw_bytes = locked_span_.data();
+  absl::Status DecodeRow(int32_t row, float* dst) const override {
+    const uint8_t* row_data =
+        locked_span_.data() + static_cast<size_t>(row) * row_bytes_;
+    const size_t first_block = static_cast<size_t>(row) * blocks_per_row_;
     const auto decode_with_params = [&](absl::Span<const float> scales,
-                                        const ZeroPoints& zps) {
-      return zps.Visit(expected_zp_count_, [&](auto zp_view) {
-        if (type_ == Type::kI2 || type_ == Type::kI4 || type_ == Type::kU4) {
-          const int bits = BitSize(type_);
-          const int fields_per_byte = NumElements(type_);
-          const bool is_signed = type_ != Type::kU4;
-          const size_t row_byte_offset =
-              static_cast<size_t>(row) * (emb_dim_ / fields_per_byte);
-
-          if (blockwise_quant_ != nullptr) {
-            const int block_size = blockwise_quant_->block_size;
-            const int num_blocks_per_row = emb_dim_ / block_size;
-            const size_t row_block_offset =
-                static_cast<size_t>(row) * num_blocks_per_row;
-            const float* row_scales = scales.data() + row_block_offset;
-
-            for (int c = 0; c < num_cols; ++c) {
-              const int col = col_start + c;
-              const int8_t val =
-                  ExtractPackedField(raw_bytes + row_byte_offset, col, bits,
-                                     fields_per_byte, is_signed);
-              const size_t block_in_row = col / block_size;
-              const size_t block_idx = row_block_offset + block_in_row;
-              const float zp = static_cast<float>(zp_view[block_idx]);
-              const float scale = row_scales[block_in_row];
-              dst[c] = (static_cast<float>(val) - zp) * scale;
-            }
-          } else if (per_channel_quant_ != nullptr) {
-            const float scale = scales[row];
-            const float zp = static_cast<float>(zp_view[row]);
-            for (int c = 0; c < num_cols; ++c) {
-              const int8_t val =
-                  ExtractPackedField(raw_bytes + row_byte_offset, col_start + c,
-                                     bits, fields_per_byte, is_signed);
-              dst[c] = (static_cast<float>(val) - zp) * scale;
-            }
-          }
-        } else if (type_ == Type::kI8) {
-          const int8_t* int8_bytes = reinterpret_cast<const int8_t*>(raw_bytes);
-          const size_t row_offset =
-              static_cast<size_t>(row) * emb_dim_ + col_start;
-
-          if (per_channel_quant_ != nullptr) {
-            const float scale = scales[row];
-            const float zp = static_cast<float>(zp_view[row]);
-            for (int c = 0; c < num_cols; ++c) {
-              dst[c] =
-                  (static_cast<float>(int8_bytes[row_offset + c]) - zp) * scale;
-            }
-          } else if (blockwise_quant_ != nullptr) {
-            const int block_size = blockwise_quant_->block_size;
-            const int num_blocks_per_row = emb_dim_ / block_size;
-            const size_t row_block_offset =
-                static_cast<size_t>(row) * num_blocks_per_row;
-            const float* row_scales = scales.data() + row_block_offset;
-
-            for (int c = 0; c < num_cols; ++c) {
-              const int col = col_start + c;
-              const size_t block_in_row = col / block_size;
-              const size_t block_idx = row_block_offset + block_in_row;
-              const float zp = static_cast<float>(zp_view[block_idx]);
-              const float scale = row_scales[block_in_row];
-              dst[c] =
-                  (static_cast<float>(int8_bytes[row_offset + c]) - zp) * scale;
-            }
-          }
+                                        const ZeroPoints& zps) -> absl::Status {
+      const float* row_scales = scales.data() + first_block;
+      return zps.Visit(expected_zp_count_, [&](auto zp_view) -> absl::Status {
+        switch (type_) {
+          case Type::kI2:
+            DequantizeRow</*kBits=*/2, /*kSigned=*/true>(
+                row_data, row_scales, zp_view, first_block, blocks_per_row_,
+                block_size_, dst);
+            break;
+          case Type::kI4:
+            DequantizeRow</*kBits=*/4, /*kSigned=*/true>(
+                row_data, row_scales, zp_view, first_block, blocks_per_row_,
+                block_size_, dst);
+            break;
+          case Type::kU4:
+            DequantizeRow</*kBits=*/4, /*kSigned=*/false>(
+                row_data, row_scales, zp_view, first_block, blocks_per_row_,
+                block_size_, dst);
+            break;
+          case Type::kI8:
+            DequantizeRow</*kBits=*/8, /*kSigned=*/true>(
+                row_data, row_scales, zp_view, first_block, blocks_per_row_,
+                block_size_, dst);
+            break;
+          default:
+            // `Create` rejects the other types.
+            return absl::InternalError(absl::StrCat(
+                "Unsupported quantized embedding element type: ", type_));
         }
+        return absl::OkStatus();
       });
     };
 
@@ -329,10 +302,16 @@ class QuantizedGemmaEmbeddingTable : public GemmaEmbeddingTable {
     return status;
   }
 
+ private:
   LockedBufferSpan<const uint8_t> locked_span_;
   std::shared_ptr<const PerChannelAffineQuantization> per_channel_quant_;
   std::shared_ptr<const BlockwiseQuantization> blockwise_quant_;
   size_t expected_zp_count_ = 0;
+  // Bytes between the starts of consecutive rows.
+  size_t row_bytes_ = 0;
+  // Number of consecutive values of a row that share a scale and zero point.
+  int block_size_ = 0;
+  int blocks_per_row_ = 0;
 };
 
 // Returns `rows * per_row`, or an error if it doesn't fit in `size_t`.

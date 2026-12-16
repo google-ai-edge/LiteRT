@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -45,6 +46,7 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
 using ::testing::Not;
 using ::testing::Pointwise;
@@ -190,8 +192,7 @@ TEST(QuantizedEmbeddingTest, Int4BlockwisePackedLookup) {
 }
 
 TEST(QuantizedEmbeddingTest, Bf16Lookup) {
-  // Vocab size = 3, num_layers = 2, per_layer_dim = 2. The values are exact in
-  // BF16.
+  // Vocab size = 3, embedding dim = 4. The values are exact in BF16.
   const std::vector<bf16_t> data = {
       1.0f,  -2.0f, 0.5f,   4.0f,    // row 0
       -1.5f, 3.0f,  -0.25f, 8.0f,    // row 1
@@ -217,21 +218,9 @@ TEST(QuantizedEmbeddingTest, Bf16Lookup) {
   EXPECT_THAT(table->Lookup(/*token_id=*/1),
               IsOkAndHolds(ElementsAre(-1.5f, 3.0f, -0.25f, 8.0f)));
 
-  EXPECT_THAT(
-      table->LookupPerLayer(/*token_id=*/1, /*num_layers=*/2,
-                            /*per_layer_dim=*/2),
-      IsOkAndHolds(ElementsAre(ElementsAre(-1.5f, 3.0f),
-                               ElementsAre(-0.25f, 8.0f))));
-
-  std::vector<std::vector<float>> output_per_layer(2,
-                                                   std::vector<float>(2 * 2));
-  ASSERT_THAT(table->LookupPerLayer(tokens, /*num_layers=*/2,
-                                    /*per_layer_dim=*/2,
-                                    absl::MakeSpan(output_per_layer)),
-              IsOk());
-  EXPECT_THAT(output_per_layer,
-              ElementsAre(ElementsAre(16.0f, 0.0f, 1.0f, -2.0f),
-                          ElementsAre(-32.0f, 0.125f, 0.5f, 4.0f)));
+  std::vector<float> row(4);
+  ASSERT_THAT(table->LookupInto(/*token_id=*/1, absl::MakeSpan(row)), IsOk());
+  EXPECT_THAT(row, ElementsAre(-1.5f, 3.0f, -0.25f, 8.0f));
 }
 
 TEST(QuantizedEmbeddingTest, TruncatedBf16BufferIsRejected) {
@@ -309,39 +298,6 @@ TEST(QuantizedEmbeddingTest, UnsupportedUnquantizedTypeIsRejected) {
                        HasSubstr("must be FP32 or BF16, got FP16")));
 }
 
-TEST(QuantizedEmbeddingTest, LookupPerLayer) {
-  // Vocab size = 2, num_layers = 2, per_layer_dim = 2
-  const std::vector<float> data = {
-      1.0f, 2.0f, 3.0f, 4.0f,  // row 0: Layer 0 [1, 2], Layer 1 [3, 4]
-      5.0f, 6.0f, 7.0f, 8.0f   // row 1: Layer 0 [5, 6], Layer 1 [7, 8]
-  };
-  TensorHandle tensor({.name = "ple",
-                       .type = Type::kFP32,
-                       .shape = {2, 4},
-                       .buffer = std::make_shared<SpanCpuBuffer>(data)});
-
-  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
-                                  GemmaEmbeddingTable::Create(tensor));
-
-  std::vector<int32_t> tokens = {1, 0};
-  const int seq_len = tokens.size();
-  std::vector<std::vector<float>> output_per_layer(
-      2, std::vector<float>(seq_len * 2));
-
-  ASSERT_THAT(table->LookupPerLayer(tokens, /*num_layers=*/2,
-                                    /*per_layer_dim=*/2,
-                                    absl::MakeSpan(output_per_layer)),
-              IsOk());
-
-  EXPECT_THAT(
-      output_per_layer,
-      ElementsAre(
-          // Layer 0 for tokens [1, 0]: [5, 6] for token 1, [1, 2] for token 0
-          Pointwise(FloatNearMatcher(1e-5f), {5.0f, 6.0f, 1.0f, 2.0f}),
-          // Layer 1 for tokens [1, 0]: [7, 8] for token 1, [3, 4] for token 0
-          Pointwise(FloatNearMatcher(1e-5f), {7.0f, 8.0f, 3.0f, 4.0f})));
-}
-
 TEST(QuantizedEmbeddingTest, LookupSingleTokenFp32) {
   const std::vector<float> data = {
       1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f,
@@ -379,11 +335,11 @@ TEST(QuantizedEmbeddingTest, LookupSingleTokenInt4) {
                                      {0.5f, -1.0f, 6.0f, -8.0f})));
 }
 
-TEST(QuantizedEmbeddingTest, LookupPerLayerSingleToken) {
+TEST(QuantizedEmbeddingTest, LookupIntoFp32) {
   const std::vector<float> data = {
       1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f,
   };
-  TensorHandle tensor({.name = "ple",
+  TensorHandle tensor({.name = "emb",
                        .type = Type::kFP32,
                        .shape = {2, 4},
                        .buffer = std::make_shared<SpanCpuBuffer>(data)});
@@ -391,13 +347,132 @@ TEST(QuantizedEmbeddingTest, LookupPerLayerSingleToken) {
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
                                   GemmaEmbeddingTable::Create(tensor));
 
-  EXPECT_THAT(table->LookupPerLayer(/*token_id=*/1,
-                                    /*num_layers=*/2,
-                                    /*per_layer_dim=*/2),
-              IsOkAndHolds(ElementsAre(
-                  Pointwise(FloatNearMatcher(1e-5f), {5.0f, 6.0f}),
-                  Pointwise(FloatNearMatcher(1e-5f), {7.0f, 8.0f}))));
+  std::vector<float> row(4);
+  ASSERT_THAT(table->LookupInto(/*token_id=*/1, absl::MakeSpan(row)), IsOk());
+  EXPECT_THAT(row, ElementsAre(5.0f, 6.0f, 7.0f, 8.0f));
+  // Out of range tokens use token 0, like `Lookup`.
+  ASSERT_THAT(table->LookupInto(/*token_id=*/2, absl::MakeSpan(row)), IsOk());
+  EXPECT_THAT(row, ElementsAre(1.0f, 2.0f, 3.0f, 4.0f));
 }
+
+TEST(QuantizedEmbeddingTest, LookupIntoTooSmallOutputIsRejected) {
+  const std::vector<int4_t> packed_bytes = {{1, -2}, {3, -4}, {-8, 7}, {0, -1}};
+  TensorHandle tensor(
+      {.name = "emb_i4",
+       .type = Type::kI4,
+       .shape = {2, 4},
+       .buffer = std::make_shared<SpanCpuBuffer>(packed_bytes),
+       .quantization = std::make_shared<BlockwiseQuantization>(
+           std::vector<float>{0.5f, 2.0f, 1.0f, 0.25f},
+           /*zero_points=*/std::vector<int64_t>{0}, /*block_size=*/2,
+           /*quantized_dimension=*/0)});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+
+  std::vector<float> row(3);
+  EXPECT_THAT(table->LookupInto(/*token_id=*/0, absl::MakeSpan(row)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("holds 3 values, expected at least 4")));
+}
+
+// Packs `values` (each in the range of `type`) `8 / BitSize(type)` per byte, in
+// little-endian order.
+std::vector<uint8_t> PackValues(const std::vector<int>& values,
+                                const Type type) {
+  const int bits = BitSize(type);
+  const int fields_per_byte = 8 / bits;
+  std::vector<uint8_t> packed(
+      (values.size() + fields_per_byte - 1) / fields_per_byte, 0);
+  for (size_t i = 0; i < values.size(); ++i) {
+    const uint32_t mask = (1u << bits) - 1;
+    const uint32_t field = static_cast<uint32_t>(values[i]) & mask;
+    packed[i / fields_per_byte] |= field << (i % fields_per_byte * bits);
+  }
+  return packed;
+}
+
+struct DequantizationCase {
+  Type type;
+  // 0 for per-channel quantization.
+  int block_size;
+};
+
+class QuantizedLookupMatchesReferenceTest
+    : public testing::TestWithParam<DequantizationCase> {};
+
+// Checks every row against a straightforward dequantization, including blocks
+// that start and end in the middle of a byte.
+TEST_P(QuantizedLookupMatchesReferenceTest, AllRows) {
+  const auto [type, block_size] = GetParam();
+  constexpr int kVocabSize = 5;
+  constexpr int kEmbDim = 48;
+  const bool is_signed = type != Type::kU4;
+  const int bits = BitSize(type);
+  const int min_value = is_signed ? -(1 << (bits - 1)) : 0;
+  const int num_values = 1 << bits;
+
+  std::vector<int> values(kVocabSize * kEmbDim);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = min_value + static_cast<int>((i * 7 + i / 5) % num_values);
+  }
+  const int blocks_per_row = block_size == 0 ? 1 : kEmbDim / block_size;
+  const int num_blocks = kVocabSize * blocks_per_row;
+  std::vector<float> scales(num_blocks);
+  std::vector<int64_t> zero_points(num_blocks);
+  for (int b = 0; b < num_blocks; ++b) {
+    scales[b] = 0.25f + 0.125f * (b % 7);
+    zero_points[b] = min_value + (b * 3) % num_values;
+  }
+  std::shared_ptr<Quantization> quantization;
+  if (block_size == 0) {
+    quantization = std::make_shared<PerChannelAffineQuantization>(
+        scales, zero_points, /*quantized_dimension=*/0);
+  } else {
+    quantization = std::make_shared<BlockwiseQuantization>(
+        scales, zero_points, block_size, /*quantized_dimension=*/0);
+  }
+  const std::vector<uint8_t> data = PackValues(values, type);
+  TensorHandle tensor({.name = "emb",
+                       .type = type,
+                       .shape = {kVocabSize, kEmbDim},
+                       .buffer = std::make_shared<SpanCpuBuffer>(data),
+                       .quantization = quantization});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GemmaEmbeddingTable> table,
+                                  GemmaEmbeddingTable::Create(tensor));
+
+  std::vector<int32_t> tokens(kVocabSize);
+  std::iota(tokens.begin(), tokens.end(), 0);
+  std::vector<float> batch(kVocabSize * kEmbDim);
+  ASSERT_THAT(table->Lookup(tokens, absl::MakeSpan(batch)), IsOk());
+  std::vector<float> row(kEmbDim);
+  for (int r = 0; r < kVocabSize; ++r) {
+    SCOPED_TRACE(absl::StrCat("row ", r));
+    std::vector<float> expected(kEmbDim);
+    for (int c = 0; c < kEmbDim; ++c) {
+      const int b = r * blocks_per_row + c / (kEmbDim / blocks_per_row);
+      expected[c] =
+          (static_cast<float>(values[r * kEmbDim + c]) -
+           static_cast<float>(zero_points[b])) *
+          scales[b];
+    }
+    ASSERT_THAT(table->LookupInto(r, absl::MakeSpan(row)), IsOk());
+    EXPECT_THAT(row, ElementsAreArray(expected));
+    EXPECT_THAT(absl::MakeConstSpan(batch).subspan(r * kEmbDim, kEmbDim),
+                ElementsAreArray(expected));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllTypes, QuantizedLookupMatchesReferenceTest,
+    testing::Values(
+        DequantizationCase{Type::kI2, 0}, DequantizationCase{Type::kI2, 1},
+        DequantizationCase{Type::kI2, 3}, DequantizationCase{Type::kI2, 6},
+        DequantizationCase{Type::kI2, 16}, DequantizationCase{Type::kI4, 0},
+        DequantizationCase{Type::kI4, 1}, DequantizationCase{Type::kI4, 3},
+        DequantizationCase{Type::kI4, 16}, DequantizationCase{Type::kU4, 0},
+        DequantizationCase{Type::kU4, 3}, DequantizationCase{Type::kU4, 24},
+        DequantizationCase{Type::kI8, 0}, DequantizationCase{Type::kI8, 3},
+        DequantizationCase{Type::kI8, 48}));
 
 #if !defined(_WIN32) && SIZE_MAX > UINT32_MAX
 // Reserves `bytes` of zero-initialized virtual memory. Only the pages that are
@@ -470,15 +545,10 @@ TEST(QuantizedEmbeddingTest, Fp32LookupRowOffsetDoesNotOverflowInt32) {
     EXPECT_EQ(row.data()[0], static_cast<float>(token));
     EXPECT_EQ(row.data()[kEmbDim - 1], -static_cast<float>(token));
 
-    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
-        std::vector<LockedBufferSpan<const float>> layers,
-        table->LookupPerLayer(token, kNumLayers, kPerLayerDim));
-    ASSERT_EQ(layers.size(), kNumLayers);
-    ASSERT_EQ(layers.front().size(), kPerLayerDim);
-    ASSERT_EQ(layers.back().size(), kPerLayerDim);
-    EXPECT_EQ(layers.front().data()[0], static_cast<float>(token));
-    EXPECT_EQ(layers.back().data()[kPerLayerDim - 1],
-              -static_cast<float>(token));
+    std::vector<float> row_copy(kEmbDim);
+    ASSERT_THAT(table->LookupInto(token, absl::MakeSpan(row_copy)), IsOk());
+    EXPECT_EQ(row_copy.front(), static_cast<float>(token));
+    EXPECT_EQ(row_copy.back(), -static_cast<float>(token));
 
     std::vector<float> batch_row(kEmbDim);
     ASSERT_THAT(table->Lookup({token}, absl::MakeSpan(batch_row)), IsOk());
