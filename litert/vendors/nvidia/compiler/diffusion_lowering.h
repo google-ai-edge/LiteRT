@@ -748,6 +748,41 @@ inline bool UseDiffusionFp16AttentionBatchMatmul(
          std::strcmp(env_value, "0") != 0;
 }
 
+// Candidate switch (default OFF; "1" turns it on): under the diffusion policy
+// with FP32 activations and FP16_ATTENTION enabled, lowers a FULLY_CONNECTED
+// whose weight operand is a run-time FLOAT32 rank-2 tensor [rows, cols], with
+// no bias and no fused activation, in FP16 with the GEMM_SHIFT power-of-two
+// scale on the weight operand (matching LowerBatchMatmul's FP16 attention
+// lowering).
+inline constexpr char kDiffusionFp16RuntimeFcEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
+
+struct Fp16RuntimeFcFacts {
+  bool input_runtime_float32 = false;
+  bool weights_runtime_float32_rank2 = false;
+  bool output_float32 = false;
+  bool no_bias = false;
+  bool no_fused_activation = false;
+};
+
+inline bool UseDiffusionFp16RuntimeFc(const char* policy, bool fp16_activations,
+                                      const char* fp16_attention_env,
+                                      const char* env_value,
+                                      const Fp16RuntimeFcFacts& facts) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations ||
+      env_value == nullptr || std::strcmp(env_value, "1") != 0) {
+    return false;
+  }
+  const bool fp16_attention_on = fp16_attention_env == nullptr ||
+                                 fp16_attention_env[0] == '\0' ||
+                                 std::strcmp(fp16_attention_env, "0") != 0;
+  if (!fp16_attention_on) {
+    return false;
+  }
+  return facts.input_runtime_float32 && facts.weights_runtime_float32_rank2 &&
+         facts.output_float32 && facts.no_bias && facts.no_fused_activation;
+}
+
 // Opt-in diagnostic switch (default OFF): under the diffusion policy with FP32
 // activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS=1
 // emulates XNNPack's per-row dynamic int8 input quantization

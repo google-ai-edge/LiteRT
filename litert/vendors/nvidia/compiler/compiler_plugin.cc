@@ -884,6 +884,11 @@ std::string BuildCompilerSdkVersion() {
       // direct FP8 and FLOAT16-dequantize FCs under diffusion + FP32
       // activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS",
+      // =1 (default off): lower runtime-weight rank-2 FLOAT32 FULLY_CONNECTED
+      // (no bias, no fused activation) in FP16 with GEMM_SHIFT on the weight
+      // operand under diffusion + FP32 activations + FP16_ATTENTION
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

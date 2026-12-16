@@ -52,6 +52,8 @@ using ::litert::nvidia::flux_test::ClampedLogGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::ConvolutionReference;
 using ::litert::nvidia::flux_test::ConvRankFiveBroadcastGraph;
+using ::litert::nvidia::flux_test::DecoderAttentionGraph;
+using ::litert::nvidia::flux_test::DecoderAttentionOptions;
 using ::litert::nvidia::flux_test::DirectFp8FcCase;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedReference;
@@ -75,6 +77,7 @@ using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp16Islands;
+using ::litert::nvidia::flux_test::kFp16RuntimeFc;
 using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
@@ -2669,6 +2672,138 @@ TEST(FluxLoweringBuildTest, ClampedLogBuilds) {
       } else {
         EXPECT_EQ(built->engine, base);
       }
+    }
+  }
+}
+
+// W1c: LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC=1 lowers the decoder
+// attention score product (runtime-weight rank-2 FLOAT32 FULLY_CONNECTED, no
+// bias, no fused activation) in FP16 with GEMM_SHIFT on the weight operand.
+TEST(FluxLoweringBuildTest, Fp16RuntimeFcDecoderAttentionBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv attn_env(kFp16Attention, nullptr);
+  ScopedTestEnv shift_env(kGemmShift, nullptr);
+
+  // Full decoder attention sequence: FC(runtime w) -> MUL(scale) -> SOFTMAX ->
+  // RESHAPE -> BATCH_MATMUL.
+  DecoderAttentionGraph attn(/*tokens=*/64, /*depth=*/64);
+  ASSERT_TRUE(attn.AllOpsSupported());
+
+  std::vector<uint8_t> unset_plan;
+  {
+    ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+    auto built = attn.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_FALSE(built->engine.empty());
+    unset_plan = std::move(built->engine);
+    std::printf(
+        "FLUX_BUILD_CHECK case=\"decoder_attn runtime_fc=<unset>\" "
+        "plan_bytes=%zu fingerprint=%016llx\n",
+        unset_plan.size(),
+        static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+    std::fflush(stdout);
+  }
+  for (const char* off : {"0", "2"}) {
+    ScopedTestEnv env(kFp16RuntimeFc, off);
+    auto built = attn.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, unset_plan) << "runtime_fc=" << off;
+  }
+  {
+    ScopedTestEnv env(kFp16RuntimeFc, "1");
+    auto built = attn.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_FALSE(built->engine.empty());
+    EXPECT_NE(built->engine, unset_plan);
+    std::printf(
+        "FLUX_BUILD_CHECK case=\"decoder_attn runtime_fc=1\" "
+        "plan_bytes=%zu fingerprint=%016llx\n",
+        built->engine.size(),
+        static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+    std::fflush(stdout);
+  }
+  {
+    ScopedTestEnv env(kFp16RuntimeFc, "1");
+    ScopedTestEnv shift0(kGemmShift, "0");
+    auto built = attn.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_FALSE(built->engine.empty());
+    EXPECT_NE(built->engine, unset_plan);
+  }
+  // FP16_ATTENTION=0 disables W1c too.
+  {
+    ScopedTestEnv attn_off(kFp16Attention, "0");
+    std::vector<uint8_t> off_base;
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      auto built = attn.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      off_base = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      auto built = attn.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, off_base);
+    }
+  }
+  // 16-bit activations and non-diffusion policies are untouched.
+  for (const char* act : {"1", "bf16"}) {
+    ScopedTestEnv act_override(kActivations, act);
+    std::vector<uint8_t> base_plan;
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      auto built = attn.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      auto built = attn.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base_plan) << "act=" << act;
+    }
+  }
+  {
+    ScopedTestEnv other_policy(kPolicy, "all");
+    std::vector<uint8_t> base_plan;
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      auto built = attn.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      auto built = attn.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base_plan);
+    }
+  }
+  // Negative graph forms: bias or fused activation on the runtime-weight FC
+  // leaves the plan unchanged under =1.
+  for (const bool with_bias : {true, false}) {
+    DecoderAttentionOptions opts;
+    opts.scores_only = true;
+    opts.with_bias = with_bias;
+    opts.fused_activation = with_bias ? tflite::ActivationFunctionType_NONE
+                                      : tflite::ActivationFunctionType_RELU;
+    DecoderAttentionGraph neg(/*tokens=*/32, /*depth=*/32, opts);
+    ASSERT_TRUE(neg.AllOpsSupported());
+    std::vector<uint8_t> base_plan;
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, nullptr);
+      auto built = neg.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      base_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv env(kFp16RuntimeFc, "1");
+      auto built = neg.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, base_plan)
+          << (with_bias ? "with_bias" : "with_relu");
     }
   }
 }

@@ -5885,6 +5885,7 @@ class TensorRtGraphBuilder {
     LogDiffusionNchwTwins();
     LogDiffusionFp8DynamicInputs();
     LogDiffusionInt8Products();
+    LogDiffusionFp16RuntimeFc();
     LogExactFp32PathEnds();
     LogSharedStates();
     LogRotatedLinearSummary();
@@ -16340,6 +16341,15 @@ class TensorRtGraphBuilder {
                int8_product_fcs_lowered_, int8_bypassed_pairs_);
   }
 
+  void LogDiffusionFp16RuntimeFc() {
+    if (fp16_runtime_fcs_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion FP16 runtime FC: fcs=%zu",
+               fp16_runtime_fcs_);
+  }
+
   // Under FP16 islands: finds the norm cores of the subgraph
   // (AcceptsDiffusionNormCore), one behind each RSQRT of a group norm written
   // op by op. The apply op of a core lowers the whole core
@@ -17730,6 +17740,43 @@ class TensorRtGraphBuilder {
       input = hybrid.quantized;
       hybrid_row_scale = hybrid.row_scale;
     }
+    Fp16RuntimeFcFacts runtime_fc_facts;
+    runtime_fc_facts.input_runtime_float32 =
+        !op.Inputs()[0].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[0].Get()) == 0 &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32 &&
+        op.Inputs()[0].QTypeId() == kLiteRtQuantizationNone;
+    runtime_fc_facts.weights_runtime_float32_rank2 =
+        !op.Inputs()[1].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[1].Get()) == 0 &&
+        op.Inputs()[1].ElementType() == litert::ElementType::Float32 &&
+        op.Inputs()[1].QTypeId() == kLiteRtQuantizationNone &&
+        weights->getDimensions().nbDims == 2;
+    runtime_fc_facts.output_float32 =
+        op.Outputs()[0].ElementType() == litert::ElementType::Float32 &&
+        op.Outputs()[0].QTypeId() == kLiteRtQuantizationNone;
+    runtime_fc_facts.no_bias = op.Inputs().size() == 2;
+    runtime_fc_facts.no_fused_activation = HasNoFusedActivation(op);
+    const bool fp16_runtime_fc =
+        UseDiffusionFp16RuntimeFc(
+            std::getenv(kPartitionPolicyEnv), Fp16ActivationsEnabled(),
+            std::getenv(kDiffusionFp16AttentionEnv),
+            std::getenv(kDiffusionFp16RuntimeFcEnv), runtime_fc_facts) &&
+        input->getType() == nvinfer1::DataType::kFLOAT &&
+        weights->getType() == nvinfer1::DataType::kFLOAT;
+    int runtime_fc_shift = 0;
+    if (fp16_runtime_fc) {
+      runtime_fc_shift = DiffusionGemmShift(nvinfer1::DataType::kHALF);
+      if (runtime_fc_shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            weights, AddFp32ScalarMultiply(
+                         weights, std::ldexp(1.0f, -runtime_fc_shift),
+                         "diffusion_runtime_fc_preshift_" +
+                             std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+      compute_type = nvinfer1::DataType::kHALF;
+      ++fp16_runtime_fcs_;
+    }
     LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, compute_type));
     LITERT_ASSIGN_OR_RETURN(weights, AddCastTensor(weights, compute_type));
     // Flatten the activation to [M, K] instead of expanding the weights'
@@ -17765,6 +17812,18 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT fully connected matmul layer");
     }
     nvinfer1::ITensor* out = layer->getOutput(0);
+    if (fp16_runtime_fc) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      if (runtime_fc_shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            out, AddFp32ScalarMultiply(
+                     out, std::ldexp(1.0f, runtime_fc_shift),
+                     "diffusion_runtime_fc_postshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+      compute_type = nvinfer1::DataType::kFLOAT;
+    }
     if (flatten_input) {
       LITERT_ASSIGN_OR_RETURN(auto out_type,
                               op.Outputs()[0].RankedTensorType());
@@ -27554,6 +27613,7 @@ class TensorRtGraphBuilder {
   size_t int8_product_fcs_lowered_ = 0;
   size_t int8_dynamic_quantizes_ = 0;
   size_t int8_bypassed_pairs_ = 0;
+  size_t fp16_runtime_fcs_ = 0;
   bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode

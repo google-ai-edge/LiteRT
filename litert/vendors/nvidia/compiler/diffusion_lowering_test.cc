@@ -2804,5 +2804,71 @@ TEST(NchwTwinsTest, ElementwiseOnTwinsOfOneShapeOrWithAOneElementConstant) {
                                       OneElementConstant()));
 }
 
+TEST(Fp16RuntimeFcTest, PredicateRequiresDiffusionFp32AttnSwitchAndFacts) {
+  const Fp16RuntimeFcFacts valid{/*input_runtime_float32=*/true,
+                                 /*weights_runtime_float32_rank2=*/true,
+                                 /*output_float32=*/true,
+                                 /*no_bias=*/true,
+                                 /*no_fused_activation=*/true};
+
+  // Switch is default off; only exact "1" enables it.
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "2", "true", "on"}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, off, valid))
+        << (off == nullptr ? "<unset>" : off);
+  }
+
+  // Enabled when FP16_ATTENTION is unset, empty, or non-zero.
+  for (const char* attn :
+       {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    EXPECT_TRUE(UseDiffusionFp16RuntimeFc("diffusion", false, attn, "1", valid))
+        << (attn == nullptr ? "<unset>" : attn);
+  }
+  // Disabled when FP16_ATTENTION=0.
+  EXPECT_FALSE(UseDiffusionFp16RuntimeFc("diffusion", false, "0", "1", valid));
+
+  // Disabled under 16-bit activations or any other policy.
+  EXPECT_FALSE(
+      UseDiffusionFp16RuntimeFc("diffusion", true, nullptr, "1", valid));
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFp16RuntimeFc(policy, false, nullptr, "1", valid))
+        << (policy == nullptr ? "<unset>" : policy);
+  }
+
+  // Each fact is required.
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.input_runtime_float32 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.weights_runtime_float32_rank2 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.output_float32 = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.no_bias = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+  }
+  {
+    Fp16RuntimeFcFacts f = valid;
+    f.no_fused_activation = false;
+    EXPECT_FALSE(
+        UseDiffusionFp16RuntimeFc("diffusion", false, nullptr, "1", f));
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

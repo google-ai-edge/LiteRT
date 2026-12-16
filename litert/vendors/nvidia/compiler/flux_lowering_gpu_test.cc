@@ -64,6 +64,8 @@ using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::ClampedLogGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
+using ::litert::nvidia::flux_test::DecoderAttentionGraph;
+using ::litert::nvidia::flux_test::DecoderAttentionOptions;
 using ::litert::nvidia::flux_test::DirectFp8FcCase;
 using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
 using ::litert::nvidia::flux_test::EmbeddingLookupGraph;
@@ -83,6 +85,7 @@ using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kFp16Conv;
 using ::litert::nvidia::flux_test::kFp16Islands;
+using ::litert::nvidia::flux_test::kFp16RuntimeFc;
 using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
@@ -2181,6 +2184,108 @@ TEST(FluxLoweringGpuTest, ClampedLogMatchesReference) {
     std::printf("FLUX_GPU_CHECK case=\"%s\" max_abs_err=%.6g\n", label.c_str(),
                 max_abs_err);
     std::fflush(stdout);
+  }
+}
+
+TEST(FluxLoweringGpuTest, Fp16RuntimeFcMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv attn_env(kFp16Attention, nullptr);
+  ScopedTestEnv shift_env(kGemmShift, nullptr);
+
+  constexpr int32_t kTokens = 64;
+  constexpr int32_t kDepth = 64;
+
+  // Normal-scale inputs and large-operand inputs reaching 3e3 on both q and k
+  // (with dot products exceeding FP16 max 65504 so default GEMM_SHIFT=4 is
+  // exercised).
+  std::vector<float> q_norm(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> k_norm(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> v_norm(static_cast<size_t>(kTokens) * kDepth);
+  for (size_t i = 0; i < q_norm.size(); ++i) {
+    q_norm[i] = 0.125f * static_cast<float>(static_cast<int>(i % 17) - 8);
+    k_norm[i] =
+        0.125f * static_cast<float>(static_cast<int>((i * 5 + 3) % 17) - 8);
+    v_norm[i] =
+        0.25f * static_cast<float>(static_cast<int>((i * 7 + 1) % 17) - 8);
+  }
+
+  std::vector<float> q_big(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> k_big(static_cast<size_t>(kTokens) * kDepth);
+  std::vector<float> v_big(static_cast<size_t>(kTokens) * kDepth);
+  for (int32_t i = 0; i < kTokens; ++i) {
+    for (int32_t d = 0; d < kDepth; ++d) {
+      const size_t idx = static_cast<size_t>(i) * kDepth + d;
+      if (d % 2 == 0) {
+        q_big[idx] = (d == (2 * i) % kDepth)
+                         ? (i % 2 == 0 ? 3000.0f : -3000.0f)
+                         : 16.0f * static_cast<float>(((i + d) % 7) - 3);
+        k_big[idx] = (i == 0 || d == (2 * i) % kDepth)
+                         ? 24.0f
+                         : 0.25f * static_cast<float>(((i * 5 + d) % 9) - 4);
+      } else {
+        k_big[idx] = (d == (2 * i + 1) % kDepth)
+                         ? (i % 2 == 0 ? 3000.0f : -3000.0f)
+                         : 16.0f * static_cast<float>(((i + d) % 7) - 3);
+        q_big[idx] = (i == 0 || d == (2 * i + 1) % kDepth)
+                         ? 24.0f
+                         : 0.25f * static_cast<float>(((i * 3 + d) % 9) - 4);
+      }
+      v_big[idx] = (d == i % kDepth)
+                       ? (i % 2 == 0 ? 3000.0f : -3000.0f)
+                       : 4.0f * static_cast<float>(((i * 7 + d) % 17) - 8);
+    }
+  }
+
+  // (1) Score product directly (scores_only=true), normal and 3e3 operands.
+  for (const bool big : {false, true}) {
+    DecoderAttentionOptions opts;
+    opts.scores_only = true;
+    DecoderAttentionGraph graph(kTokens, kDepth, opts);
+    const auto& q = big ? q_big : q_norm;
+    const auto& k = big ? k_big : k_norm;
+    const std::vector<float> reference = graph.Reference(q, k);
+    for (const char* sw : {static_cast<const char*>(nullptr), "1"}) {
+      const std::string label = std::string("fp16_runtime_fc scores ") +
+                                (big ? "3e3" : "normal") +
+                                " sw=" + Printable(sw);
+      SCOPED_TRACE(label);
+      ScopedTestEnv env(kFp16RuntimeFc, sw);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {q, k}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference,
+                            sw == nullptr ? kTf32RelTol : kFp16RelTol);
+    }
+  }
+
+  // (2) Full decoder attention sequence (FC -> MUL -> SOFTMAX -> BATCH_MATMUL),
+  // normal and 3e3 operands, dumping engine info to show kernel fusion.
+  for (const bool big : {false, true}) {
+    DecoderAttentionOptions opts;
+    opts.scale = big ? 2e-5f : 0.0f;
+    DecoderAttentionGraph graph(kTokens, kDepth, opts);
+    const auto& q = big ? q_big : q_norm;
+    const auto& k = big ? k_big : k_norm;
+    const auto& v = big ? v_big : v_norm;
+    const std::vector<float> reference = graph.Reference(q, k, v);
+    for (const char* sw : {static_cast<const char*>(nullptr), "1"}) {
+      const std::string label = std::string("fp16_runtime_fc attn ") +
+                                (big ? "3e3" : "normal") +
+                                " sw=" + Printable(sw);
+      SCOPED_TRACE(label);
+      ScopedTestEnv env(kFp16RuntimeFc, sw);
+      ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {q, k, v}, reference.size(), &actual,
+                     big ? nullptr : label.c_str());
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+    }
   }
 }
 

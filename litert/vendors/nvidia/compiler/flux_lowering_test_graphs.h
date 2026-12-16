@@ -98,6 +98,8 @@ inline constexpr char kFp8DynamicInputs[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS";
 inline constexpr char kInt8Products[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS";
+inline constexpr char kFp16RuntimeFc[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC";
 inline constexpr char kFp16Conv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
 inline constexpr char kFp16Islands[] =
@@ -4113,6 +4115,265 @@ class ClampedLogGraph {
   int32_t width_;
   int32_t channels_;
   float floor_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  std::vector<LiteRtOpT*> ops_;
+};
+
+// Options for DecoderAttentionGraph.
+struct DecoderAttentionOptions {
+  // Stop after the runtime-weight FULLY_CONNECTED so tests can check the score
+  // product directly without softmax saturation.
+  bool scores_only = false;
+  // Attach a FLOAT32 bias [tokens] to the runtime-weight FULLY_CONNECTED.
+  bool with_bias = false;
+  // Attach a fused activation to the runtime-weight FULLY_CONNECTED.
+  tflite::ActivationFunctionType fused_activation =
+      tflite::ActivationFunctionType_NONE;
+  // Explicit score scale for the MUL before SOFTMAX; <= 0 uses 1 / sqrt(depth).
+  float scale = 0.0f;
+};
+
+// The mid-block attention sequence of an image decoder:
+//   scores = FULLY_CONNECTED(q [1, 1, S, D], k [S, D])   (runtime rank-2 k)
+//   scaled = MUL(scores, scale)
+//   probs  = SOFTMAX(scaled)
+//   probs2 = RESHAPE(probs, [S, S])
+//   out    = BATCH_MATMUL(probs2, v [S, D])
+// Inputs: q [1, 1, S, D], k [S, D], and (unless scores_only) v [S, D], all
+// FLOAT32. Output: [1, 1, S, S] (scores_only) or [S, D] FLOAT32.
+class DecoderAttentionGraph {
+ public:
+  DecoderAttentionGraph(int32_t tokens, int32_t depth,
+                        const DecoderAttentionOptions& options = {})
+      : tokens_(tokens),
+        depth_(depth),
+        options_(options),
+        scale_(options.scale > 0.0f
+                   ? options.scale
+                   : 1.0f / std::sqrt(static_cast<float>(depth))),
+        probs_shape_{tokens, tokens},
+        bias_(tokens) {
+    for (int32_t i = 0; i < tokens; ++i) {
+      bias_[i] = 0.0625f * static_cast<float>((i % 13) - 6);
+    }
+
+    graph_ = &model_.EmplaceSubgraph();
+    auto& q = graph_->EmplaceTensor();
+    q.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, tokens, depth}));
+    q.SetName("q");
+    graph_->Inputs().push_back(&q);
+
+    auto& k = graph_->EmplaceTensor();
+    k.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, depth}));
+    k.SetName("k");
+    graph_->Inputs().push_back(&k);
+
+    LiteRtTensorT* v = nullptr;
+    if (!options_.scores_only) {
+      auto& v_tensor = graph_->EmplaceTensor();
+      v_tensor.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, depth}));
+      v_tensor.SetName("v");
+      graph_->Inputs().push_back(&v_tensor);
+      v = &v_tensor;
+    }
+
+    auto& scores = graph_->EmplaceTensor();
+    scores.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, 1, tokens, tokens}));
+    scores.SetName("scores");
+
+    auto& fc = graph_->EmplaceOp();
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    fc_options.fused_activation_function = options_.fused_activation;
+    tflite::BuiltinOptionsUnion fc_union;
+    fc_union.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(fc_union));
+    litert::internal::AttachInput(&q, fc);
+    litert::internal::AttachInput(&k, fc);
+    if (options_.with_bias) {
+      auto& bias = graph_->EmplaceTensor();
+      bias.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens}));
+      bias.SetName("bias");
+      SetWeightsFromUnownedBuffer(
+          bias.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(bias_.data()),
+                              bias_.size() * sizeof(float)));
+      litert::internal::AttachInput(&bias, fc);
+    }
+    litert::internal::AttachOutput(&scores, fc);
+    ops_.push_back(&fc);
+
+    if (options_.scores_only) {
+      graph_->Outputs().push_back(&scores);
+      return;
+    }
+
+    auto& scale_const = graph_->EmplaceTensor();
+    scale_const.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+    scale_const.SetName("scale");
+    SetWeightsFromUnownedBuffer(
+        scale_const.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&scale_),
+                                   sizeof(scale_)));
+
+    auto& scaled = graph_->EmplaceTensor();
+    scaled.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, 1, tokens, tokens}));
+    scaled.SetName("scaled");
+    auto& mul = graph_->EmplaceOp();
+    mul.SetOpCode(kLiteRtOpCodeTflMul);
+    tflite::MulOptionsT mul_options;
+    tflite::BuiltinOptionsUnion mul_union;
+    mul_union.Set(std::move(mul_options));
+    litert::internal::SetTflOptions(mul, std::move(mul_union));
+    litert::internal::AttachInput(&scores, mul);
+    litert::internal::AttachInput(&scale_const, mul);
+    litert::internal::AttachOutput(&scaled, mul);
+    ops_.push_back(&mul);
+
+    auto& probs = graph_->EmplaceTensor();
+    probs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, 1, tokens, tokens}));
+    probs.SetName("probs");
+    auto& softmax = graph_->EmplaceOp();
+    softmax.SetOpCode(kLiteRtOpCodeTflSoftmax);
+    tflite::SoftmaxOptionsT sm_options;
+    sm_options.beta = 1.0f;
+    tflite::BuiltinOptionsUnion sm_union;
+    sm_union.Set(std::move(sm_options));
+    litert::internal::SetTflOptions(softmax, std::move(sm_union));
+    litert::internal::AttachInput(&scaled, softmax);
+    litert::internal::AttachOutput(&probs, softmax);
+    ops_.push_back(&softmax);
+
+    auto& shape_const = graph_->EmplaceTensor();
+    shape_const.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {2}));
+    shape_const.SetName("probs_shape");
+    SetWeightsFromUnownedBuffer(
+        shape_const.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(probs_shape_.data()),
+            probs_shape_.size() * sizeof(int32_t)));
+    auto& probs_2d = graph_->EmplaceTensor();
+    probs_2d.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, tokens}));
+    probs_2d.SetName("probs_2d");
+    auto& reshape = graph_->EmplaceOp();
+    reshape.SetOpCode(kLiteRtOpCodeTflReshape);
+    litert::internal::AttachInput(&probs, reshape);
+    litert::internal::AttachInput(&shape_const, reshape);
+    litert::internal::AttachOutput(&probs_2d, reshape);
+    ops_.push_back(&reshape);
+
+    auto& out = graph_->EmplaceTensor();
+    out.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {tokens, depth}));
+    out.SetName("output");
+    graph_->Outputs().push_back(&out);
+    auto& bmm = graph_->EmplaceOp();
+    bmm.SetOpCode(kLiteRtOpCodeTflBatchMatmul);
+    tflite::BatchMatMulOptionsT bmm_options;
+    tflite::BuiltinOptionsUnion bmm_union;
+    bmm_union.Set(std::move(bmm_options));
+    litert::internal::SetTflOptions(bmm, std::move(bmm_union));
+    litert::internal::AttachInput(&probs_2d, bmm);
+    litert::internal::AttachInput(v, bmm);
+    litert::internal::AttachOutput(&out, bmm);
+    ops_.push_back(&bmm);
+  }
+
+  bool AllOpsSupported() {
+    for (LiteRtOpT* op : ops_) {
+      if (!litert::nvidia::IsTensorRtOpSupported(
+              litert::compiler::Op(LrtGetCompilerContext(), op))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  size_t OutputElements() const {
+    return options_.scores_only
+               ? static_cast<size_t>(tokens_) * static_cast<size_t>(tokens_)
+               : static_cast<size_t>(tokens_) * static_cast<size_t>(depth_);
+  }
+
+  std::vector<float> Reference(const std::vector<float>& q,
+                               const std::vector<float>& k,
+                               const std::vector<float>& v = {}) const {
+    std::vector<double> scores(static_cast<size_t>(tokens_) * tokens_, 0.0);
+    for (int32_t i = 0; i < tokens_; ++i) {
+      const float* q_row = q.data() + static_cast<size_t>(i) * depth_;
+      for (int32_t j = 0; j < tokens_; ++j) {
+        const float* k_row = k.data() + static_cast<size_t>(j) * depth_;
+        double acc = options_.with_bias ? static_cast<double>(bias_[j]) : 0.0;
+        for (int32_t d = 0; d < depth_; ++d) {
+          acc += static_cast<double>(q_row[d]) * static_cast<double>(k_row[d]);
+        }
+        if (options_.fused_activation == tflite::ActivationFunctionType_RELU) {
+          acc = std::max(0.0, acc);
+        }
+        scores[static_cast<size_t>(i) * tokens_ + j] = acc;
+      }
+    }
+    if (options_.scores_only) {
+      std::vector<float> out(scores.size());
+      for (size_t i = 0; i < scores.size(); ++i) {
+        out[i] = static_cast<float>(scores[i]);
+      }
+      return out;
+    }
+    std::vector<double> probs(scores.size(), 0.0);
+    for (int32_t i = 0; i < tokens_; ++i) {
+      const size_t row = static_cast<size_t>(i) * tokens_;
+      double max_val = scores[row] * static_cast<double>(scale_);
+      for (int32_t j = 1; j < tokens_; ++j) {
+        max_val =
+            std::max(max_val, scores[row + j] * static_cast<double>(scale_));
+      }
+      double sum = 0.0;
+      for (int32_t j = 0; j < tokens_; ++j) {
+        const double e =
+            std::exp(scores[row + j] * static_cast<double>(scale_) - max_val);
+        probs[row + j] = e;
+        sum += e;
+      }
+      for (int32_t j = 0; j < tokens_; ++j) {
+        probs[row + j] /= sum;
+      }
+    }
+    std::vector<float> out(static_cast<size_t>(tokens_) * depth_, 0.0f);
+    for (int32_t i = 0; i < tokens_; ++i) {
+      const size_t p_row = static_cast<size_t>(i) * tokens_;
+      for (int32_t d = 0; d < depth_; ++d) {
+        double acc = 0.0;
+        for (int32_t j = 0; j < tokens_; ++j) {
+          acc += probs[p_row + j] *
+                 static_cast<double>(v[static_cast<size_t>(j) * depth_ + d]);
+        }
+        out[static_cast<size_t>(i) * depth_ + d] = static_cast<float>(acc);
+      }
+    }
+    return out;
+  }
+
+ private:
+  int32_t tokens_;
+  int32_t depth_;
+  DecoderAttentionOptions options_;
+  float scale_;
+  std::array<int32_t, 2> probs_shape_;
+  std::vector<float> bias_;
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   std::vector<LiteRtOpT*> ops_;
