@@ -130,6 +130,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM` | `native` (on) | `native`, `core` (rollback), `native32` | Matched 4-D GroupNorm cores (`[N, C, H, W] -> [N, G, C/G, H*W] -> core over {2, 3} -> [N, C, H, W]`) under FP16 islands | Enabled by default as `native` (schema v13), see "4-D Spatial GroupNorm" below: lowers matched GroupNorm cores directly on the 4-D `[N, C, H, W]` tensor via TensorRT `INormalizationLayer` (`native`: on `x` as-is; `native32`: in FP32; `core`: rolls back to the reshaped norm core). Unrecognized values warn and use `native`. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES` | unset (off) | `1` to enable | Attention score chains `P1 -> [RESHAPE] -> [MUL(scalar)] -> [ADD(mask)] -> SOFTMAX(beta=1) -> [RESHAPE] -> P2` where `P1` and `P2` take FP16 attention lowering (including W1c runtime-weight `FULLY_CONNECTED` for `P1`), FP32 activations | Candidate, see "Half-Precision Attention Scores" below: keeps scores, optional mask add, and softmax in `kHALF` end to end while keeping `P2`'s FP32 cast/post-shift unchanged. Logs `diffusion half scores: chains=<n>`. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS` | unset (off) | `int8` or `fp8` to enable | Eligible constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs (`rows * cols >= 2^16`, `rows <= cols`, private effective input with no other FC consumer), FP32 activations | Candidate: dynamically quantizes only narrow private-input products (e.g. attention-out, MLP-out) using W5's INT8 lowering (`int8`) or W4-dyn's FP8 lowering (`fp8`, host-requantizing `FLOAT16` weights per row to E4M3FN), bypassing preceding static FP8 Q/DQ pairs while keeping wide/shared products untouched. Logs `diffusion narrow products: mode=<m> fcs=<n> bypassed_pairs=<k>`. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS` | unset (off) | `1` to enable | Constant blockwise INT4 `FULLY_CONNECTED` ops under the diffusion policy | Candidate: folds blockwise INT4 weights on the host (`int4 * block_scale` in FP32, rounded once to `FLOAT16`) into a `FLOAT16` constant and lowers through the FP16 product path instead of in-kernel INT4 dequantization. Trade-off: folded weights occupy 2 bytes per weight in the serialized plan instead of 0.5 bytes. Logs `diffusion folded INT4 weights: fcs=<n>`. |
 
 ### FP16 Islands (default on, schema v11)
 
@@ -417,15 +418,18 @@ image tokens; `t512+i256`), one or two blocks in the graph (`x1`, `x2`), a form
 of the weights (`fp16`: `FLOAT16` constants behind `DEQUANTIZE`; `fp8_per_row`:
 direct FP8 with a scale per row; `fp8_static_qdq`: FP8 with one scale and a
 static `QUANTIZE -> DEQUANTIZE` in front of every product input, q, k, v and
-MLP-in reading one pair) and an environment set next to the diffusion policy
-(`base`: none; `aux0`: `LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=0`; `half`:
+MLP-in reading one pair; `int4_block32`: blockwise INT4 weights with block size
+32 and `FLOAT16` block scales) and an environment set next to the diffusion
+policy (`base`: none; `aux0`: `LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=0`; `half`:
 `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=1`; `aux0_half`: one stream and
 kHALF; `half_scores`: one stream and `HALF_SCORES=1`; `shift0`: `GEMM_SHIFT=0`; for the static form also `qdq_shared1` and
 `qdq_shared2`: `FP8_QDQ_SHARED=1` and `=2`; for `fp8_per_row` also `fp8_dyn0`
 (`FP8_DYNAMIC_INPUTS=0` rollback) and `fp8_dyn2` (`=2`; `base` uses default
-`=1`); and for all three weight kinds `int8`, `int8_shared`, and `int8_half`:
-`INT8_PRODUCTS=1`, `=2`, and one-stream `=4` probe; and for `fp16` and `fp8_per_row` also `narrow_int8`
-and `narrow_fp8`: one stream with `NARROW_PRODUCTS=int8` and `=fp8`). Passing
+`=1`); for `fp16`/`fp8_per_row`/`fp8_static_qdq` also `int8`, `int8_shared`,
+and `int8_half`: `INT8_PRODUCTS=1`, `=2`, and one-stream `=4` probe; for `fp16`
+and `fp8_per_row` also `narrow_int8` and `narrow_fp8`: one stream with
+`NARROW_PRODUCTS=int8` and `=fp8`; and for `int4_block32` also `fold_int4`:
+one stream with `FOLD_INT4_WEIGHTS=1`). Passing
 `--bench_env="<name>:<VAR>=<v>,<VAR>=<v>;<name>:..."` defines runtime
 environment sets for built-in graphs and `--bench_model` alike (an empty list
 after `:` sets no overrides; an empty value `VAR=` unsets `VAR`). Model runs

@@ -90,6 +90,8 @@ inline constexpr char kHybridInputs[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS";
 inline constexpr char kFoldInt8Weights[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
+inline constexpr char kFoldInt4Weights[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS";
 inline constexpr char kFp8Qdq[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
 inline constexpr char kFp8QdqShared[] =
@@ -3375,6 +3377,8 @@ enum class BlockWeightKind {
   // QUANTIZE -> DEQUANTIZE in front of each product input: the q, k, v and
   // MLP-in products of a block read one pair.
   kFp8StaticQdq,
+  // Constant blockwise INT4 weights (block size 32) with FLOAT16 block scales.
+  kInt4Blockwise,
 };
 
 inline const char* BlockWeightKindName(BlockWeightKind kind) {
@@ -3385,6 +3389,8 @@ inline const char* BlockWeightKindName(BlockWeightKind kind) {
       return "fp8_per_row";
     case BlockWeightKind::kFp8StaticQdq:
       return "fp8_static_qdq";
+    case BlockWeightKind::kInt4Blockwise:
+      return "int4_block32";
   }
   return "?";
 }
@@ -3423,10 +3429,13 @@ class SingleStreamBlockWeights {
   struct Product {
     int32_t rows = 0;
     int32_t columns = 0;
-    // FLOAT16 or FLOAT8_E4M3FN values, row by row.
+    // FLOAT16, FLOAT8_E4M3FN, or packed INT4 values, row by row.
     std::vector<uint8_t> bytes;
     // FP8 kinds: one scale per row, or one scale.
     std::vector<float> scales;
+    // Blockwise INT4 kind: FLOAT16 scales [rows, columns / block_size].
+    std::vector<uint16_t> block_scales_fp16;
+    int32_t block_size = 0;
   };
 
   SingleStreamBlockWeights(BlockWeightKind kind, int32_t heads,
@@ -3495,6 +3504,45 @@ class SingleStreamBlockWeights {
     // The mean square of 0.1 + 0.9 * u, u uniform in [0, 1), is 0.37.
     const float bound = 1.0f / std::sqrt(0.37f * static_cast<float>(columns));
     const size_t count = static_cast<size_t>(rows) * columns;
+    if (kind_ == BlockWeightKind::kInt4Blockwise) {
+      constexpr int32_t kBlock = 32;
+      product->block_size = kBlock;
+      product->bytes.assign((count + 1) / 2, 0);
+      const int32_t blocks_per_row = columns / kBlock;
+      product->block_scales_fp16.resize(static_cast<size_t>(rows) *
+                                        blocks_per_row);
+      std::vector<float> row(columns);
+      for (int32_t r = 0; r < rows; ++r) {
+        for (float& value : row) {
+          const float magnitude = bound * (0.1f + 0.9f * NextUniform(state));
+          value = NextUniform(state) < 0.5f ? -magnitude : magnitude;
+        }
+        const size_t row_base = static_cast<size_t>(r) * columns;
+        const size_t scale_base = static_cast<size_t>(r) * blocks_per_row;
+        for (int32_t blk = 0; blk < blocks_per_row; ++blk) {
+          float blk_max = 0.0f;
+          for (int32_t j = 0; j < kBlock; ++j) {
+            blk_max = std::max(blk_max, std::fabs(row[blk * kBlock + j]));
+          }
+          const uint16_t scale_bits =
+              FloatToHalfBits(std::max(blk_max / 7.0f, 1e-4f));
+          product->block_scales_fp16[scale_base + blk] = scale_bits;
+          const float scale = HalfBitsToFloat(scale_bits);
+          for (int32_t j = 0; j < kBlock; ++j) {
+            const float rounded = std::round(row[blk * kBlock + j] / scale);
+            const int q = std::max(-8, std::min(7, static_cast<int>(rounded)));
+            const uint8_t nibble = static_cast<uint8_t>(q) & 0x0Fu;
+            const size_t idx = row_base + static_cast<size_t>(blk) * kBlock + j;
+            if (idx % 2 == 0) {
+              product->bytes[idx / 2] = nibble;
+            } else {
+              product->bytes[idx / 2] |= static_cast<uint8_t>(nibble << 4);
+            }
+          }
+        }
+      }
+      return;
+    }
     const bool fp8 = kind_ != BlockWeightKind::kFloat16;
     product->bytes.resize(fp8 ? count : 2 * count);
     if (kind_ == BlockWeightKind::kFp8PerRow) {
@@ -3920,11 +3968,14 @@ class SingleStreamBlockGraph {
     const SingleStreamBlockWeights::Product& product =
         weights_.product(block, index);
     const Dims weight_dims = {product.rows, product.columns};
-    const bool fp8 = weights_.kind() != BlockWeightKind::kFloat16;
+    const bool fp8 = weights_.kind() == BlockWeightKind::kFp8PerRow ||
+                     weights_.kind() == BlockWeightKind::kFp8StaticQdq;
+    const bool int4 = weights_.kind() == BlockWeightKind::kInt4Blockwise;
     auto& constant = graph_->EmplaceTensor();
-    constant.SetType(MakeRankedTensorType(
-        fp8 ? kLiteRtElementTypeFloat8E4M3FN : kLiteRtElementTypeFloat16,
-        weight_dims));
+    constant.SetType(MakeRankedTensorType(int4  ? kLiteRtElementTypeInt4
+                                          : fp8 ? kLiteRtElementTypeFloat8E4M3FN
+                                                : kLiteRtElementTypeFloat16,
+                                          weight_dims));
     constant.SetName("t" + std::to_string(next_tensor_++));
     SetWeightsFromUnownedBuffer(
         constant.Weights(),
@@ -3936,6 +3987,20 @@ class SingleStreamBlockGraph {
           product.scales, zero_points, /*quantized_dimension=*/0, constant));
     } else if (weights_.kind() == BlockWeightKind::kFp8StaticQdq) {
       constant.SetQarams(MakePerTensorQuantization(product.scales[0], 0));
+    } else if (int4) {
+      auto& scales = graph_->EmplaceTensor();
+      scales.SetType(MakeRankedTensorType(
+          kLiteRtElementTypeFloat16,
+          {product.rows, product.columns / product.block_size}));
+      scales.SetName("t" + std::to_string(next_tensor_++));
+      SetWeightsFromUnownedBuffer(
+          scales.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(
+                  product.block_scales_fp16.data()),
+              product.block_scales_fp16.size() * sizeof(uint16_t)));
+      constant.SetQarams(
+          MakeBlockWiseQuantization(&scales, nullptr, product.block_size));
     } else {
       weights = &Float(weight_dims);
       auto& dequantize = NewOp(kLiteRtOpCodeTflDequantize);

@@ -3575,4 +3575,94 @@ TEST(FluxLoweringBuildTest, Int8ProductsHalfDequantProbeBuilds) {
   }
 }
 
+// F4: LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS=1 folds blockwise
+// INT4 weights on the host to FLOAT16 constants (~2 bytes per weight in the
+// plan instead of ~0.5 bytes).
+TEST(FluxLoweringBuildTest, FoldInt4WeightsBuild) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 64;
+  constexpr int32_t kRows = 1536;
+  constexpr int32_t kColumns = 3072;
+  constexpr int32_t kBlock = 32;
+  const double weight_count =
+      static_cast<double>(static_cast<size_t>(kRows) * kColumns);
+
+  // (1) Large blockwise INT4 FC: unset matches "0"/""/"2", while "1" folds
+  // weights to ~2 bytes per weight and differs from unset.
+  {
+    BlockwiseFullyConnectedGraph graph(kTokens, kRows, kColumns, kBlock,
+                                       /*with_bias=*/true);
+    ASSERT_TRUE(graph.Supported());
+    std::vector<uint8_t> plan_unset;
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights,
+                             nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_unset = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"fold_int4 1536x3072 fold=<unset>\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          plan_unset.size(),
+          static_cast<unsigned long long>(PlanFingerprint(plan_unset)));
+      std::fflush(stdout);
+    }
+    for (const char* off : {"0", "", "2"}) {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights, off);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << off << ": " << built.Error().Message();
+      EXPECT_EQ(built->engine, plan_unset) << off;
+    }
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, plan_unset);
+      const double bytes_per_weight =
+          static_cast<double>(built->engine.size()) / weight_count;
+      EXPECT_GE(bytes_per_weight, 1.9);
+      EXPECT_LE(bytes_per_weight, 2.2);
+      EXPECT_GT(built->engine.size(), plan_unset.size() * 3);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"fold_int4 1536x3072 fold=1\" "
+          "plan_bytes=%zu bytes_per_w=%.3f fingerprint=%016llx\n",
+          built->engine.size(), bytes_per_weight,
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+    }
+  }
+
+  // (2) SingleStreamBlockGraph with kInt4Blockwise builds cleanly under both
+  // unset and FOLD_INT4_WEIGHTS=1 and differs.
+  {
+    SingleStreamBlockWeights weights(BlockWeightKind::kInt4Blockwise,
+                                     /*heads=*/4, /*head_depth=*/32,
+                                     /*blocks=*/1);
+    SingleStreamBlockShape shape;
+    shape.text_tokens = 16;
+    shape.image_tokens = 32;
+    shape.heads = 4;
+    shape.head_depth = 32;
+    shape.blocks = 1;
+    SingleStreamBlockGraph block(shape, weights);
+    ASSERT_TRUE(block.AllOpsSupported());
+    std::vector<uint8_t> plan_unset;
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights,
+                             nullptr);
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_unset = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights, "1");
+      auto built = block.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, plan_unset);
+    }
+  }
+}
+
 }  // namespace

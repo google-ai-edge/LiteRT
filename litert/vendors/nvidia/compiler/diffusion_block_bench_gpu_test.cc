@@ -96,6 +96,7 @@ using ::litert::nvidia::TensorRtLogger;
 using ::litert::nvidia::flux_test::BlockWeightKind;
 using ::litert::nvidia::flux_test::BlockWeightKindName;
 using ::litert::nvidia::flux_test::kActivations;
+using ::litert::nvidia::flux_test::kFoldInt4Weights;
 using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
@@ -134,6 +135,7 @@ constexpr BlockWeightKind kBenchWeightKinds[] = {
     BlockWeightKind::kFloat16,
     BlockWeightKind::kFp8PerRow,
     BlockWeightKind::kFp8StaticQdq,
+    BlockWeightKind::kInt4Blockwise,
 };
 
 // One environment variable set for the build of a case, next to the
@@ -187,10 +189,22 @@ std::vector<BenchEnvironment> BuiltinBenchEnvironments() {
        true},
       // Candidate W5-int8: per-token dynamic INT8 x per-row INT8 products, on
       // every eligible FC (1), shared-input FCs only (2), or the kHALF-dequant
-      // probe (4, one stream), for all weight kinds.
-      {"int8", {{kInt8Products, "1"}}, {}, true},
-      {"int8_shared", {{kInt8Products, "2"}}, {}, true},
-      {"int8_half", {{kMaxAuxStreams, "0"}, {kInt8Products, "4"}}, {}, true},
+      // probe (4, one stream), for FP16 and FP8 weight kinds.
+      {"int8",
+       {{kInt8Products, "1"}},
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
+        BlockWeightKind::kFp8StaticQdq},
+       true},
+      {"int8_shared",
+       {{kInt8Products, "2"}},
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
+        BlockWeightKind::kFp8StaticQdq},
+       true},
+      {"int8_half",
+       {{kMaxAuxStreams, "0"}, {kInt8Products, "4"}},
+       {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow,
+        BlockWeightKind::kFp8StaticQdq},
+       true},
       // Candidate NP: narrow private-input products dynamically quantized in
       // INT8 or FP8, with one stream (comparable directly against aux0).
       {"narrow_int8",
@@ -200,6 +214,12 @@ std::vector<BenchEnvironment> BuiltinBenchEnvironments() {
       {"narrow_fp8",
        {{kMaxAuxStreams, "0"}, {kNarrowProducts, "fp8"}},
        {BlockWeightKind::kFloat16, BlockWeightKind::kFp8PerRow},
+       true},
+      // Candidate F4: fold blockwise INT4 weights to FLOAT16 constants on the
+      // host, with one stream (comparable against aux0 and base).
+      {"fold_int4",
+       {{kMaxAuxStreams, "0"}, {kFoldInt4Weights, "1"}},
+       {BlockWeightKind::kInt4Blockwise},
        true},
   };
 }
@@ -712,6 +732,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
   std::optional<ScopedTestEnv> no_int8_products;
   std::optional<ScopedTestEnv> no_half_scores;
   std::optional<ScopedTestEnv> no_narrow_products;
+  std::optional<ScopedTestEnv> no_fold_int4;
   if (custom_envs.empty()) {
     no_aux_streams.emplace(kMaxAuxStreams, nullptr);
     no_activations.emplace(kActivations, nullptr);
@@ -721,6 +742,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
     no_int8_products.emplace(kInt8Products, nullptr);
     no_half_scores.emplace(kHalfScores, nullptr);
     no_narrow_products.emplace(kNarrowProducts, nullptr);
+    no_fold_int4.emplace(kFoldInt4Weights, nullptr);
   }
   const std::vector<BenchEnvironment> envs =
       custom_envs.empty() ? BuiltinBenchEnvironments() : custom_envs;

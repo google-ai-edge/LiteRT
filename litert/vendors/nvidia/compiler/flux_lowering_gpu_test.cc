@@ -2780,4 +2780,63 @@ TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {
   }
 }
 
+// F4: LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS=1 folds blockwise
+// INT4 weights on the host to FLOAT16 constants and agrees with both the
+// unfolded blockwise INT4 lowering and the scalar reference within FP16
+// rounding.
+TEST(FluxLoweringGpuTest, FoldInt4WeightsMatchesUnfoldedAndReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+
+  struct Case {
+    const char* name;
+    int32_t tokens;
+    int32_t rows;
+    int32_t columns;
+    int32_t block;
+    bool with_bias;
+  };
+  const Case cases[] = {
+      {"fold_int4_b32_bias", 64, 512, 1024, 32, true},
+      {"fold_int4_b128_nobias", 64, 512, 1024, 128, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block,
+                                       c.with_bias);
+    ASSERT_TRUE(graph.Supported());
+    std::vector<float> input(static_cast<size_t>(c.tokens) * c.columns);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] =
+          0.25f * static_cast<float>(static_cast<int>((i * 7 + 3) % 17) - 8);
+    }
+    const std::vector<float> ref = graph.Reference(input);
+
+    std::vector<float> unfolded_out;
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights,
+                             nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, ref.size(), &unfolded_out);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(std::string(c.name) + " unfolded", unfolded_out,
+                            ref, kFp16RelTol);
+    }
+    std::vector<float> folded_out;
+    {
+      ScopedTestEnv fold_env(litert::nvidia::flux_test::kFoldInt4Weights, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      RunFloatEngine(*built, {input}, ref.size(), &folded_out, c.name);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(std::string(c.name) + " folded vs ref", folded_out,
+                            ref, kFp16RelTol);
+      CheckAgainstReference(std::string(c.name) + " folded vs unfolded",
+                            folded_out, unfolded_out, kFp16RelTol);
+    }
+  }
+}
+
 }  // namespace

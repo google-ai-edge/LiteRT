@@ -902,6 +902,10 @@ std::string BuildCompilerSdkVersion() {
       // constant-weight FULLY_CONNECTED ops (rows <= cols) under diffusion +
       // FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS",
+      // =1 (default off): fold constant blockwise INT4 FC weights on the host
+      // to FLOAT16 constants and take the FP16 product path under the
+      // diffusion policy (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -562,6 +562,26 @@ TEST_F(DiffusionPluginTest, NarrowProductsVariableChangesTheCacheKey) {
   EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
 }
 
+TEST_F(DiffusionPluginTest, FoldInt4WeightsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_var(litert::nvidia::kDiffusionFoldInt4WeightsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string off;
+  std::string on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFoldInt4WeightsEnv, "0");
+    off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFoldInt4WeightsEnv, "1");
+    on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, off);
+  EXPECT_NE(base, on);
+  EXPECT_NE(off, on);
+  EXPECT_EQ(SdkVersion("diffusion", aot_dir.c_str()), base);
+}
+
 TEST_F(DiffusionPluginTest, DiffusionPolicyMarksBytecodeToShareProcessArena) {
   const std::vector<uint8_t> diffusion_bytes =
       CompileSimpleAdd("diffusion", nullptr);

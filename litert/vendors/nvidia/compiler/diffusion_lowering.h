@@ -975,6 +975,60 @@ inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
   }
 }
 
+// Candidate switch (default OFF; "1" turns it on): under the diffusion policy,
+// folds constant blockwise INT4 FULLY_CONNECTED weights [rows, columns] on the
+// host to a FLOAT16 constant (int4 * block_scale in FP32, rounded once to
+// FLOAT16) and takes the FP16 product path, eliminating in-kernel INT4
+// dequantization at the cost of 2 bytes per weight in the plan instead of 0.5.
+inline constexpr char kDiffusionFoldInt4WeightsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS";
+
+inline bool UseDiffusionFoldInt4Weights(const char* policy,
+                                        const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && env_value != nullptr &&
+         std::strcmp(env_value, "1") == 0;
+}
+
+// Folds packed signed INT4 blockwise weights [rows, columns] (low nibble first,
+// two's complement in [-8, 7]) with block scales [rows, columns / block] into
+// IEEE binary16 bits on the host: out[r, k] = FloatToHalfBits(float(q) * s).
+// Returns false if any dimension/block is invalid or any folded weight is
+// non-finite or overflows FLOAT16 (|val| > 65504).
+inline bool FoldBlockwiseInt4ToFp16Bits(const uint8_t* packed, int64_t rows,
+                                        int64_t columns, int64_t block,
+                                        const float* scales, uint16_t* out) {
+  if (rows <= 0 || columns <= 0 || block <= 0 || columns % block != 0 ||
+      packed == nullptr || scales == nullptr || out == nullptr) {
+    return false;
+  }
+  const int64_t blocks_per_row = columns / block;
+  for (int64_t r = 0; r < rows; ++r) {
+    const size_t row_base = static_cast<size_t>(r) * columns;
+    const size_t scale_base = static_cast<size_t>(r) * blocks_per_row;
+    for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
+      const float scale = scales[scale_base + static_cast<size_t>(blk)];
+      if (!std::isfinite(scale)) {
+        return false;
+      }
+      const size_t blk_base = row_base + static_cast<size_t>(blk) * block;
+      for (int64_t j = 0; j < block; ++j) {
+        const size_t idx = blk_base + static_cast<size_t>(j);
+        const uint8_t byte = packed[idx / 2];
+        const uint8_t nibble = (idx % 2 == 0) ? (byte & 0x0Fu) : (byte >> 4);
+        const int8_t q =
+            static_cast<int8_t>(nibble >= 8u ? static_cast<int>(nibble) - 16
+                                             : static_cast<int>(nibble));
+        const float value = static_cast<float>(q) * scale;
+        if (!std::isfinite(value) || std::fabs(value) > 65504.0f) {
+          return false;
+        }
+        out[idx] = FloatToHalfBits(value);
+      }
+    }
+  }
+  return true;
+}
+
 // Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
 // rolls back; =narrow fuses only narrow private-input products): fuses a
 // single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->

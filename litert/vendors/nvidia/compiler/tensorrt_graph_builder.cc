@@ -5909,6 +5909,7 @@ class TensorRtGraphBuilder {
     LogDiffusionNarrowProducts();
     LogDiffusionFp16RuntimeFc();
     LogDiffusionHalfScores();
+    LogDiffusionFoldedInt4Weights();
     LogExactFp32PathEnds();
     LogSharedStates();
     LogRotatedLinearSummary();
@@ -15796,6 +15797,43 @@ class TensorRtGraphBuilder {
       const Op& op, const NativeBlockwiseInt4& match,
       const std::vector<float>& block_scales) {
     const nvinfer1::DataType product_type = DiffusionGemmDataType();
+    if (UseDiffusionFoldInt4Weights(
+            std::getenv(kPartitionPolicyEnv),
+            std::getenv(kDiffusionFoldInt4WeightsEnv))) {
+      const Tensor w_tensor = op.Inputs()[1];
+      const auto raw_bytes = w_tensor.Weights().Bytes();
+      const size_t weight_count =
+          static_cast<size_t>(match.rows) * static_cast<size_t>(match.columns);
+      std::vector<uint8_t> folded(weight_count * sizeof(uint16_t));
+      if (FoldBlockwiseInt4ToFp16Bits(
+              reinterpret_cast<const uint8_t*>(raw_bytes.data()), match.rows,
+              match.columns, match.block, block_scales.data(),
+              reinterpret_cast<uint16_t*>(folded.data()))) {
+        owned_weights_.push_back(std::move(folded));
+        nvinfer1::Dims w_dims{};
+        w_dims.nbDims = 2;
+        w_dims.d[0] = match.rows;
+        w_dims.d[1] = match.columns;
+        nvinfer1::Weights w_trt{nvinfer1::DataType::kHALF,
+                                owned_weights_.back().data(),
+                                static_cast<int64_t>(weight_count)};
+        auto* w_const = network_->addConstant(w_dims, w_trt);
+        if (w_const == nullptr || w_const->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add TensorRT folded INT4 weight constant");
+        }
+        w_const->getOutput(0)->setName(
+            KeepName(UniqueName("diffusion_folded_int4_w_" +
+                                std::to_string(w_tensor.TensorIndex()))));
+        LITERT_ASSIGN_OR_RETURN(
+            auto* matmul_weights,
+            AddCastTensor(w_const->getOutput(0), product_type));
+        ++folded_int4_fcs_;
+        return LowerDiffusionProductFullyConnected(
+            op, matmul_weights, product_type, match.columns,
+            /*allow_hybrid_inputs=*/true);
+      }
+    }
     LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(op.Inputs()[1]));
     if (weights->getType() != nvinfer1::DataType::kINT4) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -16771,6 +16809,15 @@ class TensorRtGraphBuilder {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX diffusion half scores: chains=%zu",
                half_scores_chains_lowered_);
+  }
+
+  void LogDiffusionFoldedInt4Weights() {
+    if (folded_int4_fcs_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion folded INT4 weights: fcs=%zu",
+               folded_int4_fcs_);
   }
 
   // Matched attention score chain under
@@ -28849,6 +28896,7 @@ class TensorRtGraphBuilder {
   std::unordered_map<LiteRtOp, DiffusionHalfScoresChain> half_scores_anchors_;
   std::unordered_set<LiteRtOp> half_scores_p2_ops_;
   size_t half_scores_chains_lowered_ = 0;
+  size_t folded_int4_fcs_ = 0;
   bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode

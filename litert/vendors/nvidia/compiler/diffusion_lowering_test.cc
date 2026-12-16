@@ -3410,5 +3410,71 @@ TEST(DiffusionNarrowProductsTest, PlanNarrowPredicateAndFp8RowRequantize) {
   EXPECT_EQ(zq[2], 0);
 }
 
+TEST(FoldInt4WeightsTest, PredicateRequiresDiffusionAndExactOne) {
+  EXPECT_STREQ(kDiffusionFoldInt4WeightsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS");
+  EXPECT_TRUE(UseDiffusionFoldInt4Weights("diffusion", "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "2", "true", " 1"}) {
+    EXPECT_FALSE(UseDiffusionFoldInt4Weights("diffusion", off))
+        << (off == nullptr ? "<unset>" : off);
+  }
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFoldInt4Weights(policy, "1"))
+        << (policy == nullptr ? "<unset>" : policy);
+  }
+}
+
+TEST(FoldInt4WeightsTest, HostFoldMatchesScalarReferenceAndHandlesEdges) {
+  // 2 rows x 6 columns, block size 3 (exercises odd-column block edges,
+  // odd/even nibble boundaries, zero scale, and extreme codes -8 and +7).
+  const int8_t q_vals[12] = {
+      -8, 7, -1,
+      0,  7, -8,  // row 0: blk 0=[-8,7,-1], blk 1=[0,7,-8]
+      7,  0, -8,
+      -5, 3, 7,  // row 1: blk 0=[7,0,-8] (zero scale), blk 1=[-5,3,7]
+  };
+  std::vector<uint8_t> packed(6, 0);
+  for (size_t i = 0; i < 12; ++i) {
+    const uint8_t nib = static_cast<uint8_t>(q_vals[i]) & 0x0Fu;
+    if (i % 2 == 0) {
+      packed[i / 2] = nib;
+    } else {
+      packed[i / 2] |= static_cast<uint8_t>(nib << 4);
+    }
+  }
+  const float scales[4] = {0.25f, 1.5f, 0.0f, 0.125f};
+  std::vector<uint16_t> out(12, 0xFFFFu);
+  ASSERT_TRUE(FoldBlockwiseInt4ToFp16Bits(packed.data(), /*rows=*/2,
+                                          /*columns=*/6, /*block=*/3, scales,
+                                          out.data()));
+  for (int r = 0; r < 2; ++r) {
+    for (int k = 0; k < 6; ++k) {
+      const float expected =
+          static_cast<float>(q_vals[r * 6 + k]) * scales[r * 2 + (k / 3)];
+      EXPECT_EQ(out[r * 6 + k], FloatToHalfBits(expected))
+          << "r=" << r << " k=" << k;
+      if (scales[r * 2 + (k / 3)] == 0.0f) {
+        EXPECT_FLOAT_EQ(HalfBitsToFloat(out[r * 6 + k]), 0.0f);
+      }
+    }
+  }
+
+  // Overflow past FP16 max (65504) or non-finite scale returns false.
+  const float overflow_scales[4] = {0.25f, 9000.0f, 0.25f, 0.25f};  // -8*9000
+  EXPECT_FALSE(FoldBlockwiseInt4ToFp16Bits(packed.data(), 2, 6, 3,
+                                           overflow_scales, out.data()));
+  const float nan_scales[4] = {0.25f, std::numeric_limits<float>::quiet_NaN(),
+                               0.25f, 0.25f};
+  EXPECT_FALSE(FoldBlockwiseInt4ToFp16Bits(packed.data(), 2, 6, 3, nan_scales,
+                                           out.data()));
+  // Invalid shapes return false.
+  EXPECT_FALSE(
+      FoldBlockwiseInt4ToFp16Bits(packed.data(), 2, 6, 4, scales, out.data()));
+  EXPECT_FALSE(
+      FoldBlockwiseInt4ToFp16Bits(packed.data(), 0, 6, 3, scales, out.data()));
+}
+
 }  // namespace
 }  // namespace litert::nvidia
