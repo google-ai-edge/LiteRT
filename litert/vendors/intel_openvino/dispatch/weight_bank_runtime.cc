@@ -59,6 +59,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include "openvino/core/version.hpp"  // ProviderSharesModelFileHandle
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -103,7 +105,13 @@ class LogErrorReporter : public tflite::ErrorReporter {  // NOLINT
 // ERROR_NOT_LOCKED, which is the expected result here. The pages move to the
 // standby list and are re-read from the file if touched again.
 void TrimFromWorkingSet(const uint8_t* data, size_t size) {
-  VirtualUnlock(const_cast<uint8_t*>(data), size);
+  // Only for a view of a file: on private (heap) memory VirtualUnlock would
+  // push the pages toward the page file instead.
+  MEMORY_BASIC_INFORMATION mbi;
+  if (VirtualQuery(data, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+      mbi.Type == MEM_MAPPED) {
+    VirtualUnlock(const_cast<uint8_t*>(data), size);
+  }
 }
 #endif  // LITERT_WINDOWS_OS
 
@@ -118,8 +126,8 @@ void TrimFromWorkingSet(const uint8_t* data, size_t size) {
 // If a chunk cannot be mapped the copy continues from the same position out of
 // the in-memory pool (logged); bytes already written came from the file at
 // consecutive offsets and stay valid. Without an fd the whole copy is from
-// memory, and on Windows it always is (the fd belongs to another module's C
-// runtime, see below). Returns false only on a destination (write) failure.
+// memory, and on Windows it always is (see below). Returns false only on a
+// destination (write) failure.
 template <typename WriteFn>
 bool CopyPoolChunked(const PoolSource& src, WriteFn&& write_chunk,
                      const char** strategy) {
@@ -129,45 +137,38 @@ bool CopyPoolChunked(const PoolSource& src, WriteFn&& write_chunk,
 
   bool from_file = src.fd >= 0;
   // Windows only: whether to drop each chunk from the working set after it is
-  // staged (the pool is then read through the model's file mapping).
+  // staged (when the pool is a view of the model file).
   bool trim_working_set = false;
+#ifdef LITERT_WINDOWS_OS
+  // src.fd is never used on Windows: a C runtime file descriptor is only valid
+  // in the modules that share the C runtime that issued it, and this dispatch
+  // DLL links its own (_dup() on it would fail-fast the process with
+  // 0xC0000409). Current runtimes pass -1 and the model file as an OS HANDLE
+  // through LiteRtDispatchDeviceContextSetModelFile, which MakeHandleProvider
+  // uses; staging only runs when that is not possible. Stage the pool from
+  // the in-memory model buffer and, where that is a view of the model file,
+  // drop each staged chunk from the working set so the pool does not stay
+  // resident.
+  LITERT_LOG(LITERT_WARNING,
+             "NPU weight sharing: staging %zu-byte pool from the model buffer, "
+             "trimming each chunk from the working set",
+             size);
+  from_file = false;
+  trim_working_set = true;
+#else
   if (!from_file) {
     LITERT_LOG(LITERT_WARNING,
                "NPU weight sharing: model is not file-backed (fd=%d); staging "
                "%zu-byte pool from memory, which faults it into RSS",
                src.fd, size);
-#ifdef LITERT_WINDOWS_OS
-  } else {
-    // On Windows src.fd cannot be used here: it is a C runtime file descriptor
-    // opened by the module that loaded the model (the LiteRT runtime in
-    // libLiteRt.dll or the application), while this dispatch DLL links its own
-    // CRT with a separate descriptor table. In this DLL the fd is either not
-    // open, so _dup()/_get_osfhandle() in tflite::MMAPAllocation invoke the CRT
-    // invalid parameter handler and fail-fast the process with 0xC0000409, or
-    // it refers to an unrelated file. Stage the pool from the in-memory model
-    // mapping instead, as before chunked staging was introduced, and drop each
-    // staged chunk from the working set so the pool does not stay resident.
-    // See also https://github.com/google-ai-edge/LiteRT-LM/issues/4023 for the
-    // same CRT file descriptor problem between LiteRT-LM and libLiteRt.dll.
-    // TODO: Restore chunked staging on Windows by passing an OS file HANDLE (or
-    // the model path) instead of a CRT file descriptor across the DLL boundary.
-    LITERT_LOG(LITERT_WARNING,
-               "NPU weight sharing: the model fd (%d) belongs to another "
-               "module's C runtime and cannot be used on Windows; staging "
-               "%zu-byte pool from the model mapping, trimming each chunk from "
-               "the working set",
-               src.fd, size);
-    from_file = false;
-    trim_working_set = true;
-#else
   } else if (!tflite::MMAPAllocation::IsSupported()) {
     LITERT_LOG(LITERT_WARNING,
                "NPU weight sharing: file mapping unsupported on this build; "
                "staging %zu-byte pool from memory, which faults it into RSS",
                size);
     from_file = false;
-#endif  // LITERT_WINDOWS_OS
   }
+#endif  // LITERT_WINDOWS_OS
 
   if (from_file) {
     *strategy = "mmap chunks of model fd";
@@ -217,6 +218,85 @@ bool CopyPoolChunked(const PoolSource& src, WriteFn&& write_chunk,
   }
   return true;
 }
+
+#ifdef LITERT_WINDOWS_OS
+// Opens a second handle on the file |handle| refers to; null on failure.
+//
+// The Windows counterpart of OpenIndependently: ReOpenFile creates a new file
+// object, hence an independent seek position, whereas DuplicateHandle shares
+// the file object -- seeking a duplicate would move |handle|'s position too.
+// Read-only, and sharing everything so it never conflicts with how the
+// runtime or the application opened the model. Falls back to DuplicateHandle
+// (logged once) where the file cannot be reopened, with the same benign
+// trade-off as the POSIX dup() fallback: every seek we issue writes the same
+// constant offset, and the runtime only maps the file.
+HANDLE ReopenIndependently(HANDLE handle) {
+  HANDLE reopened =
+      ::ReOpenFile(handle, GENERIC_READ,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+  if (reopened != INVALID_HANDLE_VALUE) return reopened;
+  const DWORD reopen_error = ::GetLastError();
+  HANDLE duplicate = nullptr;
+  if (!::DuplicateHandle(::GetCurrentProcess(), handle, ::GetCurrentProcess(),
+                         &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    return nullptr;
+  }
+  // Once: NPUW calls the provider once per weight.
+  static std::atomic<bool> warned{false};
+  if (!warned.exchange(true, std::memory_order_relaxed)) {
+    LITERT_LOG(LITERT_WARNING,
+               "NPU weight sharing: cannot reopen the model file handle "
+               "(error %lu); using DuplicateHandle, which shares the seek "
+               "position with the original handle",
+               reopen_error);
+  }
+  return duplicate;
+}
+
+// Closes the bank's model file handle, if any, and clears it.
+void CloseModelHandle(void*& handle) {
+  if (handle == nullptr) return;
+  ::CloseHandle(static_cast<HANDLE>(handle));
+  handle = nullptr;
+}
+
+// Whether the |size| bytes of |file| at |offset| equal |expected|; false also
+// when the range cannot be mapped (e.g. it lies past the end of the file).
+// Mapped rather than read so that no seek position is involved: with the
+// DuplicateHandle fallback of ReopenIndependently, |file| shares its position
+// with the runtime's handle.
+bool FileMatchesAt(HANDLE file, uint64_t offset, const void* expected,
+                   size_t size) {
+  HANDLE section =
+      ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (section == nullptr) return false;
+  // MapViewOfFile offsets must be multiples of the allocation granularity.
+  SYSTEM_INFO info;
+  ::GetSystemInfo(&info);
+  const uint64_t aligned = offset - offset % info.dwAllocationGranularity;
+  const size_t gap = static_cast<size_t>(offset - aligned);
+  const void* view = ::MapViewOfFile(section, FILE_MAP_READ,
+                                     static_cast<DWORD>(aligned >> 32),
+                                     static_cast<DWORD>(aligned & 0xFFFFFFFFu),
+                                     gap + size);
+  const bool match =
+      view != nullptr &&
+      std::memcmp(static_cast<const uint8_t*>(view) + gap, expected, size) ==
+          0;
+  if (view != nullptr) ::UnmapViewOfFile(view);
+  ::CloseHandle(section);
+  return match;
+}
+#endif  // LITERT_WINDOWS_OS
+
+#ifdef LITERT_WINDOWS_OS
+// Parses "<major>.<minor>" from OpenVINO's build number (e.g.
+// "2026.5.0-1-8b6419ae6bd"); false if it doesn't start that way.
+bool ParseOpenVinoVersion(const char* build_number, int* major, int* minor) {
+  return build_number != nullptr &&
+         std::sscanf(build_number, "%d.%d", major, minor) == 2;
+}
+#endif  // LITERT_WINDOWS_OS
 
 #ifndef LITERT_WINDOWS_OS
 // mkstemp needs the directory spelled out in its template, so mirror what
@@ -383,6 +463,18 @@ NpuSharedBank::~NpuSharedBank() {
       ::close(model_fd_);
       model_fd_ = -1;
     }
+#else
+    // Likewise for the handle: NPUW's file mappings hold their own references.
+    if (model_handle_ != nullptr) {
+      ::CloseHandle(static_cast<HANDLE>(model_handle_));
+      model_handle_ = nullptr;
+    }
+    if (const uint64_t provided = provided_handles_->load(); provided > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NPU weight sharing: handed %llu new model file handles to "
+                 "NPUW",
+                 static_cast<unsigned long long>(provided));
+    }
 #endif
     if (!owns_bank_file_) return;
     path = bank_path_;
@@ -396,14 +488,117 @@ NpuSharedBank::~NpuSharedBank() {
 #endif
 }
 
+bool ProviderSharesModelFileHandle() {
+#ifdef LITERT_WINDOWS_OS
+  // Up to 2026.5, OpenVINO's Windows ov::load_mmap_object(FileHandle) maps a
+  // DuplicateHandle copy of the handle it is given and never closes the
+  // original, unlike the POSIX version, which takes ownership as the
+  // FileHandleProvider contract says. NPUW calls the provider once per weight,
+  // so a fresh handle per call would be left open for every weight (hundreds
+  // per model); the provider therefore shares the bank's handle.
+  // https://github.com/openvinotoolkit/openvino/pull/40599 makes the Windows
+  // version take ownership and close the handle too, included in 2027.0 or
+  // newer: newer or unknown versions get a fresh handle per call.
+  static const bool share = [] {
+    int major = 0;
+    int minor = 0;
+    if (!ParseOpenVinoVersion(ov::get_openvino_version().buildNumber, &major,
+                              &minor)) {
+      return false;
+    }
+    return major < 2026 || (major == 2026 && minor <= 5);
+  }();
+  return share;
+#else
+  return false;
+#endif  // LITERT_WINDOWS_OS
+}
+
+void NpuSharedBank::SetModelFile(void* handle, uint64_t file_offset) {
+#ifdef LITERT_WINDOWS_OS
+  if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return;
+  // |handle| is the runtime's and only borrowed for this call: keep our own.
+  HANDLE own = ReopenIndependently(static_cast<HANDLE>(handle));
+  if (own == nullptr) {
+    LITERT_LOG(LITERT_WARNING,
+               "NPU weight sharing: cannot reopen the model file handle "
+               "(error %lu); the pool will be staged on disk",
+               ::GetLastError());
+    return;
+  }
+  absl::MutexLock lock(npu_bank_mutex_);
+  if (handle_resolved_) {
+    // The runtime sets the model file before any import; once the bank has
+    // decided how to serve the pool (and probed the file), a late call must
+    // not swap in an unprobed file.
+    LITERT_LOG(LITERT_WARNING,
+               "NPU weight sharing: model file set after the weights pool was "
+               "resolved; ignored");
+    ::CloseHandle(own);
+    return;
+  }
+  if (model_handle_ != nullptr) {
+    ::CloseHandle(static_cast<HANDLE>(model_handle_));
+  }
+  model_handle_ = own;
+  model_file_offset_ = file_offset;
+#else
+  // The model file descriptor comes with the bytecode buffer (LiteRtMemBuffer).
+  (void)handle;
+  (void)file_offset;
+#endif  // LITERT_WINDOWS_OS
+}
+
 ov::FileHandleProvider NpuSharedBank::MakeHandleProvider(const PoolSource& src) {
 #ifdef LITERT_WINDOWS_OS
-  // src.fd is a CRT descriptor of the module that loaded the model, not of
-  // this DLL (see CopyPoolChunked): _get_osfhandle() on it would either
-  // fail-fast the process or return an unrelated handle. No way to obtain the
-  // OS handle NPUW needs, so the caller stages the pool instead.
-  (void)src;
-  return nullptr;
+  // Mirrors the POSIX branch below with the model file HANDLE from
+  // SetModelFile: the model's C runtime descriptor (src.fd) belongs to
+  // another module's C runtime and is never used here.
+  absl::MutexLock lock(npu_bank_mutex_);
+  if (handle_resolved_) {
+    // model_handle_ is only kept once the probe below has passed.
+    return model_handle_ != nullptr ? MakeProviderLocked() : nullptr;
+  }
+  handle_resolved_ = true;
+
+  // Every fallback below closes model_handle_, so that later calls (e.g. the
+  // model's other partitions) don't get a provider over an unprobed file.
+  // A deployment that pins a pre-staged bank wants that file, not the model.
+  if (const char* override_path = std::getenv("LITERT_OV_WEIGHTS_PATH");
+      override_path != nullptr && override_path[0] != '\0') {
+    CloseModelHandle(model_handle_);
+    return nullptr;
+  }
+  if (model_handle_ == nullptr || src.data == nullptr || src.size == 0) {
+    LITERT_LOG(LITERT_INFO,
+               "NPU weight sharing: no model file handle from the LiteRT "
+               "runtime; falling back to staging the pool on disk");
+    CloseModelHandle(model_handle_);
+    return nullptr;
+  }
+
+  // A wrong file offset would shift every weight without any crash, so
+  // compare the first bytes at the pool's file offset against the pool we
+  // already have mapped in memory.
+  const uint64_t pool_file_offset = model_file_offset_ + src.offset_in_model;
+  if (!FileMatchesAt(static_cast<HANDLE>(model_handle_), pool_file_offset,
+                     src.data, std::min(kProbeBytes, src.size))) {
+    LITERT_LOG(LITERT_WARNING,
+               "NPU weight sharing: model file at offset %llu does not match "
+               "the in-memory pool (bad model file offset?); falling back to "
+               "staging the pool on disk",
+               static_cast<unsigned long long>(pool_file_offset));
+    CloseModelHandle(model_handle_);
+    return nullptr;
+  }
+
+  pool_file_offset_ = pool_file_offset;
+  LITERT_LOG(LITERT_INFO,
+             "NPU weight sharing: serving the %zu-byte weights pool straight "
+             "from the model file (pool at offset %llu, %s handle); no staging",
+             src.size, static_cast<unsigned long long>(pool_file_offset_),
+             ProviderSharesModelFileHandle() ? "shared" : "per-weight");
+  return MakeProviderLocked();
 #else
   absl::MutexLock lock(npu_bank_mutex_);
   if (handle_resolved_) {
@@ -463,7 +658,30 @@ ov::FileHandleProvider NpuSharedBank::MakeHandleProvider(const PoolSource& src) 
 
 ov::FileHandleProvider NpuSharedBank::MakeProviderLocked() {
 #ifdef LITERT_WINDOWS_OS
-  return nullptr;
+  // See ProviderSharesModelFileHandle: with the OpenVINO versions that never
+  // close what the provider returns, hand out model_handle_ itself (OpenVINO
+  // only maps a duplicate of it), so no handle is left open per weight.
+  // Otherwise follow the provider contract -- the caller owns the result --
+  // and hand out a fresh handle every time.
+  const bool share = ProviderSharesModelFileHandle();
+  // Captured by value for the same reasons as model_fd_ below.
+  return [handle = static_cast<HANDLE>(model_handle_),
+          offset = pool_file_offset_, provided = provided_handles_,
+          share]() -> ov::FileHandle {
+    HANDLE out = share ? handle : ReopenIndependently(handle);
+    if (out == nullptr) return INVALID_HANDLE_VALUE;
+    // The seek position IS the message, as on POSIX: NPUW reads it back and
+    // maps [pool, EOF). With the shared handle every call writes the same
+    // position, so concurrent calls can't disturb each other.
+    LARGE_INTEGER position;
+    position.QuadPart = static_cast<LONGLONG>(offset);
+    if (!::SetFilePointerEx(out, position, nullptr, FILE_BEGIN)) {
+      if (!share) ::CloseHandle(out);
+      return INVALID_HANDLE_VALUE;
+    }
+    if (!share) provided->fetch_add(1, std::memory_order_relaxed);
+    return out;
+  };
 #else
   // Captured by value: the bank owns model_fd_ and outlives every model
   // imported from this device context, and a plain int keeps the lambda free

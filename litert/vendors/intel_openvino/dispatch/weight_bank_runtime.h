@@ -16,9 +16,11 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_INTEL_OPENVINO_DISPATCH_WEIGHT_BANK_RUNTIME_H_
 #define ODML_LITERT_LITERT_VENDORS_INTEL_OPENVINO_DISPATCH_WEIGHT_BANK_RUNTIME_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -89,7 +91,17 @@ struct PoolSource {
   size_t size = 0;
   int fd = -1;
   uint64_t file_offset = 0;
+  // Offset of the pool from the start of the model buffer
+  // (LiteRtMemBuffer::base_addr). With the model file set through SetModelFile
+  // (Windows), the pool's file offset is that file offset plus this.
+  uint64_t offset_in_model = 0;
 };
+
+// Windows: whether NpuSharedBank's handle provider hands NPUW the bank's own
+// model file handle on every call instead of a fresh one, because the running
+// OpenVINO version never closes what the provider returns (see the
+// definition). Always false on other platforms.
+bool ProviderSharesModelFileHandle();
 
 // One on-disk copy of a model's deduplicated weight pool, owned by the model's
 // device context (so it is staged once and shared by the prefill and decode
@@ -116,19 +128,28 @@ class NpuSharedBank {
   // not file-backed or a chunk cannot be mapped.
   std::string EnsureOnDisk(const PoolSource& src);
 
-  // Returns a provider handing NPUW a file descriptor of the model file whose
-  // seek position is |src.file_offset| -- the first byte of the weight pool.
+  // Windows: keeps an independent handle on the model file, given by the
+  // LiteRT runtime through LiteRtDispatchDeviceContextSetModelFile (|handle| is
+  // only borrowed for this call), with |file_offset| the offset in it of the
+  // model buffer. MakeHandleProvider then serves the pool from that file.
+  // Other platforms: ignored, the model file descriptor comes with the
+  // bytecode buffer.
+  void SetModelFile(void* handle, uint64_t file_offset);
+
+  // Returns a provider handing NPUW a file descriptor (Windows: a HANDLE) of
+  // the model file whose seek position is the first byte of the weight pool:
+  // |src.file_offset| on POSIX, the SetModelFile offset plus
+  // |src.offset_in_model| on Windows.
   // NPUW reads that position back (ov::util::get_file_position) and maps
   // [pool, EOF) directly out of the model, so the pool is neither copied to a
   // temp file nor faulted into this process: NPUW's per-weight mappings and
   // the page cache do the paging. Preferred over EnsureOnDisk when available.
   //
   // Returns an empty provider -- caller must fall back to EnsureOnDisk -- when
-  // the model is not file-backed, when the descriptor cannot be reopened, when
-  // the bytes at |src.file_offset| do not match |src.data| (a wrong
-  // alloc_base_file_offset would otherwise shift every weight silently), or on
-  // Windows, where |src.fd| belongs to another module's C runtime and cannot
-  // be resolved to an OS handle here (see the note in EnsureOnDisk).
+  // the model is not file-backed (on Windows: no SetModelFile), when the
+  // descriptor cannot be reopened, or when the bytes at the pool's file offset
+  // do not match |src.data| (a wrong file offset would otherwise shift every
+  // weight silently).
   //
   // Thread-safe and resolve-once: the first successful call opens the
   // descriptor the bank owns until it is destroyed, so the returned provider
@@ -153,6 +174,14 @@ class NpuSharedBank {
   // and the pool's absolute offset in it. -1 until the first successful
   // MakeHandleProvider; closed by the destructor.
   int model_fd_ ABSL_GUARDED_BY(npu_bank_mutex_) = -1;
+  // Windows counterpart of model_fd_: a HANDLE set by SetModelFile (null if
+  // none), and the offset in that file of the model buffer.
+  void* model_handle_ ABSL_GUARDED_BY(npu_bank_mutex_) = nullptr;
+  uint64_t model_file_offset_ ABSL_GUARDED_BY(npu_bank_mutex_) = 0;
+  // Windows: number of handles the provider handed to NPUW, logged at
+  // destruction (see MakeProviderLocked).
+  std::shared_ptr<std::atomic<uint64_t>> provided_handles_ =
+      std::make_shared<std::atomic<uint64_t>>(0);
   uint64_t pool_file_offset_ ABSL_GUARDED_BY(npu_bank_mutex_) = 0;
   // True once MakeHandleProvider has decided, either way, so a failed probe is
   // not repeated for every partition.
