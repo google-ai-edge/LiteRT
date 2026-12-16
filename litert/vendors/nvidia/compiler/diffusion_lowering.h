@@ -1062,6 +1062,213 @@ inline void QuantizeDequantizeFp8DynamicRows(const float* input, size_t rows,
   }
 }
 
+// Candidate switch (off unless "1" or "2"): lowers eligible constant-weight
+// FULLY_CONNECTED ops (direct FP8 or FLOAT16 behind DEQUANTIZE, at least 2^16
+// weight elements, runtime FLOAT32 input) under diffusion + FP32 activations as
+// per-token dynamic INT8 x per-row INT8 products:
+//   weights (host):  s_w[r] = max|w_real[r, :]| / 127  (1 for an all-zero row)
+//                    q[r, :] = clamp(round_half_even(w_real[r, :] / s_w[r]),
+//                    -127, 127)
+//   input (device):  a = max(ReduceMax(Abs(x), last axis) / 127, 1e-12)
+//                    xq = IQuantize(x / a, scale 1.0, kINT8)  (one per input)
+//   product:         y = MatMul(IDequantize(xq, 1.0, kFLOAT),
+//                               IDequantize(q, s_w, axis 0, kFLOAT)^T)
+//   result:          y * a (+ bias, fused activation).
+//   "1": every eligible FULLY_CONNECTED.
+//   "2": only eligible FULLY_CONNECTED ops whose input tensor is shared by at
+//        least two eligible FULLY_CONNECTED ops (e.g. q/k/v/MLP-in).
+// When it applies to an op it takes precedence over FP8 lowerings; if the
+// input comes through a static FP8 QUANTIZE -> DEQUANTIZE pair, the product
+// reads the pair's source tensor instead, bypassing the pair when every
+// consumer of its DEQUANTIZE is taken.
+inline constexpr char kDiffusionInt8ProductsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS";
+
+inline constexpr float kInt8SymmetricMax = 127.0f;
+inline constexpr float kInt8DynamicMinScale = 1e-12f;
+inline constexpr uint64_t kInt8ProductMinWeightElements = 65536;
+
+enum class DiffusionInt8Products {
+  kOff,
+  kAll,
+  kSharedInputOnly,
+};
+
+inline DiffusionInt8Products PlanDiffusionInt8Products(
+    const char* policy, DiffusionActivations activations,
+    const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) ||
+      activations != DiffusionActivations::kFloat32 || env_value == nullptr) {
+    return DiffusionInt8Products::kOff;
+  }
+  if (std::strcmp(env_value, "1") == 0) {
+    return DiffusionInt8Products::kAll;
+  }
+  if (std::strcmp(env_value, "2") == 0) {
+    return DiffusionInt8Products::kSharedInputOnly;
+  }
+  return DiffusionInt8Products::kOff;
+}
+
+enum class Int8ProductWeightKind {
+  kNone,
+  kDirectFp8,
+  kFloat16Dequant,
+};
+
+struct Int8ProductFacts {
+  bool input_runtime_float32 = false;
+  bool input_unquantized = false;
+  bool output_float32 = false;
+  bool output_unquantized = false;
+  Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
+  int64_t weight_rows = 0;
+  int64_t weight_cols = 0;
+  // Number of eligible FULLY_CONNECTED ops reading the same effective input
+  // tensor (for LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS=2).
+  size_t shared_input_eligible_fcs = 1;
+};
+
+inline bool IsInt8ProductWeightShapeEligible(int64_t rows, int64_t cols) {
+  if (rows <= 0 || cols <= 0) {
+    return false;
+  }
+  const uint64_t r = static_cast<uint64_t>(rows);
+  const uint64_t c = static_cast<uint64_t>(cols);
+  if (r > std::numeric_limits<uint64_t>::max() / c) {
+    return true;
+  }
+  return r * c >= kInt8ProductMinWeightElements;
+}
+
+inline bool AcceptsInt8ProductEligibility(const char* policy,
+                                          DiffusionActivations activations,
+                                          const char* env_value,
+                                          const Int8ProductFacts& facts) {
+  return PlanDiffusionInt8Products(policy, activations, env_value) !=
+             DiffusionInt8Products::kOff &&
+         facts.input_runtime_float32 && facts.input_unquantized &&
+         facts.output_float32 && facts.output_unquantized &&
+         facts.weight_kind != Int8ProductWeightKind::kNone &&
+         IsInt8ProductWeightShapeEligible(facts.weight_rows, facts.weight_cols);
+}
+
+inline bool AcceptsInt8Product(const char* policy,
+                               DiffusionActivations activations,
+                               const char* env_value,
+                               const Int8ProductFacts& facts) {
+  if (!AcceptsInt8ProductEligibility(policy, activations, env_value, facts)) {
+    return false;
+  }
+  const DiffusionInt8Products mode =
+      PlanDiffusionInt8Products(policy, activations, env_value);
+  return mode == DiffusionInt8Products::kAll ||
+         facts.shared_input_eligible_fcs >= 2;
+}
+
+// Whether a static FP8 QUANTIZE -> DEQUANTIZE pair feeding taken INT8 products
+// can be placed in unlowered_ops_ (bypassed completely).
+struct Int8BypassPairFacts {
+  bool pair_valid = false;
+  size_t quant_uses = 0;
+  size_t dequant_uses = 0;
+  size_t dequant_taken_fcs = 0;
+  bool quant_is_subgraph_output = false;
+  bool dequant_is_subgraph_output = false;
+};
+
+inline bool BypassStaticFp8QdqPairForInt8(const Int8BypassPairFacts& facts) {
+  return facts.pair_valid && facts.quant_uses == 1 && facts.dequant_uses > 0 &&
+         facts.dequant_taken_fcs == facts.dequant_uses &&
+         !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
+}
+
+// Requantizes one row of real weights to symmetric INT8 in [-127, 127]:
+//   s = max_k |row[k]| / 127  (1.0f for an all-zero or underflowing row),
+//   q[k] = clamp(round_half_even(row[k] / s), -127, 127).
+// Returns s.
+inline float RequantizeRowToSymmetricInt8(const float* row, size_t columns,
+                                          int8_t* out_q) {
+  float max_abs = 0.0f;
+  for (size_t k = 0; k < columns; ++k) {
+    const float mag = std::fabs(row[k]);
+    if (mag > max_abs) {
+      max_abs = mag;
+    }
+  }
+  const float scale = max_abs / kInt8SymmetricMax;
+  if (scale == 0.0f) {
+    for (size_t k = 0; k < columns; ++k) {
+      out_q[k] = 0;
+    }
+    return 1.0f;
+  }
+  for (size_t k = 0; k < columns; ++k) {
+    const float rounded = RoundHalfToEven(row[k] / scale);
+    const float clamped =
+        std::max(-kInt8SymmetricMax, std::min(kInt8SymmetricMax, rounded));
+    out_q[k] = static_cast<int8_t>(clamped);
+  }
+  return scale;
+}
+
+// Per-row dynamic symmetric INT8 activation scale:
+//   a = max(max_k |row[k]| / 127, 1e-12).
+inline float ComputeInt8DynamicRowScale(const float* row, size_t columns) {
+  float max_abs = 0.0f;
+  for (size_t k = 0; k < columns; ++k) {
+    const float mag = std::fabs(row[k]);
+    if (mag > max_abs) {
+      max_abs = mag;
+    }
+  }
+  const float raw_scale = max_abs / kInt8SymmetricMax;
+  return raw_scale > kInt8DynamicMinScale ? raw_scale : kInt8DynamicMinScale;
+}
+
+// Scalar reference for per-token dynamic INT8 x per-row INT8 product:
+//   a_m = ComputeInt8DynamicRowScale(x[m, :]),
+//   xq[m, k] = clamp(round_half_even(x[m, k] / a_m), -127, 127),
+//   out[m, r] = (sum_k xq[m, k] * weights_q[r, k]) * weight_scales[r] * a_m
+//               + bias[r].
+inline std::vector<float> Int8DynamicProductReference(
+    const float* input, size_t tokens, size_t rows, size_t columns,
+    const int8_t* weights_q, const float* weight_scales,
+    const float* bias = nullptr) {
+  std::vector<int8_t> x_q(tokens * columns);
+  std::vector<float> act_scales(tokens);
+  for (size_t m = 0; m < tokens; ++m) {
+    const float* src = input + m * columns;
+    int8_t* dst = x_q.data() + m * columns;
+    const float a = ComputeInt8DynamicRowScale(src, columns);
+    act_scales[m] = a;
+    for (size_t k = 0; k < columns; ++k) {
+      const float rounded = RoundHalfToEven(src[k] / a);
+      const float clamped =
+          std::max(-kInt8SymmetricMax, std::min(kInt8SymmetricMax, rounded));
+      dst[k] = static_cast<int8_t>(clamped);
+    }
+  }
+  std::vector<float> out(tokens * rows, 0.0f);
+  for (size_t r = 0; r < rows; ++r) {
+    const int8_t* w_row = weights_q + r * columns;
+    const double w_scale = static_cast<double>(weight_scales[r]);
+    const double b = bias == nullptr ? 0.0 : static_cast<double>(bias[r]);
+    for (size_t m = 0; m < tokens; ++m) {
+      const int8_t* a_row = x_q.data() + m * columns;
+      int64_t acc = 0;
+      for (size_t k = 0; k < columns; ++k) {
+        acc += static_cast<int64_t>(a_row[k]) * static_cast<int64_t>(w_row[k]);
+      }
+      out[m * rows + r] =
+          static_cast<float>(static_cast<double>(acc) * w_scale *
+                                 static_cast<double>(act_scales[m]) +
+                             b);
+    }
+  }
+  return out;
+}
+
 // Optimization switch (default ON under diffusion + FP32/BF16 activations; =0
 // rolls back): converts constant FLOAT32 CONV_2D filter (and bias) weights to
 // FLOAT16 on the host, casts the NHWC-transposed input to FLOAT16 for the

@@ -81,6 +81,7 @@ using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kHybridInputs;
+using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
@@ -1533,6 +1534,233 @@ TEST(FluxLoweringBuildTest, Fp8DynamicInputsBuild) {
         /*with_bias=*/false, /*scale_override=*/std::nullopt, /*zero_point=*/0,
         /*quantized_dim=*/0, /*inject_nan_byte=*/0x7F);
     ScopedTestEnv dyn_env(kFp8DynamicInputs, "1");
+    auto built = nan_graph.Build();
+    ASSERT_FALSE(built.HasValue());
+    EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));
+    EXPECT_THAT(built.Error().Message(), HasSubstr("NaN"));
+  }
+}
+
+// W5-int8 (LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS, candidate, off
+// unless 1 or 2): per-token dynamic INT8 x per-row INT8 products on direct FP8
+// and FLOAT16-dequantize FCs with at least 2^16 weight elements under
+// diffusion + FP32 activations. At [3072, 3072] x 1536, each weight kind
+// builds cleanly with plan bytes / (rows * cols) <= 1.05; unset/0/invalid
+// match the parent commit byte-for-byte; value 2 takes shared-input groups
+// only; smaller weights, 16-bit activation modes, and other policies are
+// untouched.
+TEST(FluxLoweringBuildTest, Int8ProductsBuild) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+  const double one_byte_weights =
+      static_cast<double>(static_cast<size_t>(kRows) * kColumns);
+
+  // 1) FLOAT16 behind DEQUANTIZE ([3072, 3072] x 1536).
+  {
+    SCOPED_TRACE("int8_prod fp16 1x3072x3072x1536");
+    Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kColumns);
+    ASSERT_TRUE(graph.DequantizeSupported());
+    ASSERT_TRUE(graph.FullyConnectedSupported());
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv int8_env(kInt8Products, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"int8_prod fp16 1x3072x3072x1536 unset\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          unset_plan.size(),
+          static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+      std::fflush(stdout);
+    }
+    for (const char* off : {"0", "", "3", "true"}) {
+      ScopedTestEnv int8_env(kInt8Products, off);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan) << off;
+    }
+    // Single consumer: value 2 leaves it untouched.
+    {
+      ScopedTestEnv int8_env(kInt8Products, "2");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    // Value 1 shrinks 2-byte FP16 weights to 1-byte INT8 (ratio <= 1.05).
+    {
+      ScopedTestEnv int8_env(kInt8Products, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, unset_plan);
+      const double ratio =
+          static_cast<double>(built->engine.size()) / one_byte_weights;
+      EXPECT_LE(ratio, 1.05);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"int8_prod fp16 1x3072x3072x1536 =1\" "
+          "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+          built->engine.size(), ratio,
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+    }
+  }
+
+  // 2) Direct FP8 per-channel and per-tensor ([3072, 3072] x 1536).
+  for (const bool per_channel : {true, false}) {
+    const std::string tag = std::string("int8_prod fp8 ") +
+                            (per_channel ? "per_channel" : "per_tensor") +
+                            " 1x3072x3072x1536";
+    SCOPED_TRACE(tag);
+    DirectFp8FullyConnectedGraph graph(kTokens, kRows, kColumns, per_channel);
+    ASSERT_TRUE(graph.Supported());
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv int8_env(kInt8Products, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"%s unset\" "
+          "plan_bytes=%zu fingerprint=%016llx\n",
+          tag.c_str(), unset_plan.size(),
+          static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+      std::fflush(stdout);
+    }
+    {
+      ScopedTestEnv int8_env(kInt8Products, "2");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv int8_env(kInt8Products, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, unset_plan);
+      const double ratio =
+          static_cast<double>(built->engine.size()) / one_byte_weights;
+      EXPECT_LE(ratio, 1.05);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"%s =1\" "
+          "plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+          tag.c_str(), built->engine.size(), ratio,
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+    }
+  }
+
+  // 3) Static FP8 Q/DQ shared by 3 products ([3072, 3072] x 1536): both =1
+  // and =2 take all 3 products and bypass the Q/DQ pair cleanly.
+  {
+    SCOPED_TRACE("int8_prod shared_qdq 3x3072x3072x1536");
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv int8_env(kInt8Products, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"int8_prod shared_qdq 3x3072x3072x1536 "
+          "unset\" plan_bytes=%zu fingerprint=%016llx\n",
+          unset_plan.size(),
+          static_cast<unsigned long long>(PlanFingerprint(unset_plan)));
+      std::fflush(stdout);
+    }
+    std::vector<uint8_t> plan_one;
+    for (const char* on : {"1", "2"}) {
+      ScopedTestEnv int8_env(kInt8Products, on);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_NE(built->engine, unset_plan) << on;
+      const double ratio = static_cast<double>(built->engine.size()) /
+                           static_cast<double>(graph.WeightBytes());
+      EXPECT_LE(ratio, 1.05) << on;
+      std::printf(
+          "FLUX_BUILD_CHECK case=\"int8_prod shared_qdq 3x3072x3072x1536 "
+          "=%s\" plan_bytes=%zu ratio=%.3f fingerprint=%016llx\n",
+          on, built->engine.size(), ratio,
+          static_cast<unsigned long long>(PlanFingerprint(built->engine)));
+      std::fflush(stdout);
+      if (std::string(on) == "1") {
+        plan_one = std::move(built->engine);
+      } else {
+        EXPECT_EQ(built->engine, plan_one);
+      }
+    }
+  }
+
+  // 4) Edge cases: below 2^16 threshold stays unchanged; shared consumer on
+  // static Q/DQ pair or FP16 weight DEQUANTIZE stays valid; 16-bit modes and
+  // other policies leave plan untouched; FP8 NaN weights still rejected.
+  {
+    DirectFp8FullyConnectedGraph tiny(/*tokens=*/16, /*rows=*/128,
+                                      /*columns=*/256, /*per_channel=*/true);
+    std::vector<uint8_t> tiny_unset;
+    {
+      ScopedTestEnv int8_env(kInt8Products, nullptr);
+      auto built = tiny.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      tiny_unset = std::move(built->engine);
+    }
+    for (const char* on : {"1", "2"}) {
+      ScopedTestEnv int8_env(kInt8Products, on);
+      auto built = tiny.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, tiny_unset) << on;
+    }
+
+    // 256 x 256 == 65536 == 2^16 with extra MUL on Q/DQ pair -> pair stays
+    // lowered for MUL while FCs run INT8 from the pair's source tensor.
+    SharedFp8QdqProductsGraph mixed_qdq(
+        /*tokens=*/8, /*rows=*/256, /*columns=*/256, /*products=*/2,
+        /*extra_mul_consumer=*/true);
+    {
+      ScopedTestEnv int8_env(kInt8Products, "1");
+      auto built = mixed_qdq.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->output_names.size(), 2u);
+    }
+    // 256 x 256 FP16 weights with extra ADD consumer -> weight DEQUANTIZE
+    // stays lowered for ADD while FC runs INT8.
+    Float16DequantizeFullyConnectedGraph mixed_fp16(
+        /*tokens=*/8, /*rows=*/256, /*columns=*/256, /*with_bias=*/true,
+        /*also_add_consumer=*/true);
+    {
+      ScopedTestEnv int8_env(kInt8Products, "1");
+      auto built = mixed_fp16.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->output_names.size(), 2u);
+    }
+    // 16-bit activation modes (FP16 and BF16) leave plan untouched.
+    DirectFp8FullyConnectedGraph eligible(/*tokens=*/8, /*rows=*/256,
+                                          /*columns=*/256,
+                                          /*per_channel=*/true);
+    for (const char* act : {"1", "bf16"}) {
+      ScopedTestEnv act_mode(kActivations, act);
+      std::vector<uint8_t> unset;
+      {
+        ScopedTestEnv int8_env(kInt8Products, nullptr);
+        auto built = eligible.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        unset = std::move(built->engine);
+      }
+      ScopedTestEnv int8_env(kInt8Products, "1");
+      auto built = eligible.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset) << act;
+    }
+    // NaN FP8 weight byte still fails at build time naming the tensor.
+    DirectFp8FullyConnectedGraph nan_graph(
+        /*tokens=*/8, /*rows=*/256, /*columns=*/256, /*per_channel=*/true,
+        /*with_bias=*/false, /*scale_override=*/std::nullopt, /*zero_point=*/0,
+        /*quantized_dim=*/0, /*inject_nan_byte=*/0x7F);
+    ScopedTestEnv int8_env(kInt8Products, "1");
     auto built = nan_graph.Build();
     ASSERT_FALSE(built.HasValue());
     EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));

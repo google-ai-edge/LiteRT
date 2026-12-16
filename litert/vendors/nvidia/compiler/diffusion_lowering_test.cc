@@ -1576,6 +1576,214 @@ TEST(Fp8DynamicInputsTest, RowScaleAndReferenceHandleZeroOutlierAndWideRange) {
   EXPECT_NEAR(out[12], 1.0e6f, 1.0f);
 }
 
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS: candidate, off unless
+// "1" or "2", under diffusion + FP32 activations only.
+TEST(Int8ProductsTest, PlannedOnlyUnderDiffusionFp32WithOneOrTwo) {
+  EXPECT_STREQ(kDiffusionInt8ProductsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS");
+  using Mode = DiffusionInt8Products;
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+  const DiffusionActivations bf16 = DiffusionActivations::kBf16;
+  const DiffusionActivations fp16 = DiffusionActivations::kFp16;
+  struct Case {
+    const char* policy;
+    DiffusionActivations activations;
+    const char* env;
+    Mode expected;
+  };
+  const Case cases[] = {
+      {"diffusion", fp32, nullptr, Mode::kOff},
+      {"diffusion", fp32, "", Mode::kOff},
+      {"diffusion", fp32, "0", Mode::kOff},
+      {"diffusion", fp32, "1", Mode::kAll},
+      {"diffusion", fp32, "2", Mode::kSharedInputOnly},
+      {"diffusion", fp32, "3", Mode::kOff},
+      {"diffusion", fp32, "true", Mode::kOff},
+      {"diffusion", fp32, " 1", Mode::kOff},
+      // 16-bit activation modes decline.
+      {"diffusion", fp16, "1", Mode::kOff},
+      {"diffusion", fp16, "2", Mode::kOff},
+      {"diffusion", bf16, "1", Mode::kOff},
+      {"diffusion", bf16, "2", Mode::kOff},
+      // Other policies decline.
+      {nullptr, fp32, "1", Mode::kOff},
+      {"", fp32, "1", Mode::kOff},
+      {"all", fp32, "1", Mode::kOff},
+      {"safe", fp32, "2", Mode::kOff},
+      {"gemma4", fp32, "1", Mode::kOff},
+  };
+  for (const Case& c : cases) {
+    EXPECT_EQ(PlanDiffusionInt8Products(c.policy, c.activations, c.env),
+              c.expected);
+  }
+}
+
+TEST(Int8ProductsTest, EligibilitySharedInputAndPairBypassPredicates) {
+  Int8ProductFacts valid;
+  valid.input_runtime_float32 = true;
+  valid.input_unquantized = true;
+  valid.output_float32 = true;
+  valid.output_unquantized = true;
+  valid.weight_kind = Int8ProductWeightKind::kDirectFp8;
+  valid.weight_rows = 256;
+  valid.weight_cols = 256;  // 65536 == 2^16
+  valid.shared_input_eligible_fcs = 1;
+  const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
+
+  // Value "1" takes single-consumer and shared-input eligible ops; value "2"
+  // requires shared_input_eligible_fcs >= 2.
+  EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", valid));
+  EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "2", valid));
+  {
+    Int8ProductFacts shared = valid;
+    shared.shared_input_eligible_fcs = 2;
+    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", shared));
+    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "2", shared));
+  }
+  // FLOAT16 behind DEQUANTIZE is also eligible.
+  {
+    Int8ProductFacts fp16_w = valid;
+    fp16_w.weight_kind = Int8ProductWeightKind::kFloat16Dequant;
+    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", fp16_w));
+  }
+  // Below 2^16 weight elements is declined; exactly 2^16 is accepted.
+  {
+    Int8ProductFacts small = valid;
+    small.weight_rows = 255;
+    small.weight_cols = 256;
+    EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "1", small));
+    small.weight_rows = 65535;
+    small.weight_cols = 1;
+    EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "1", small));
+    small.weight_rows = 65536;
+    small.weight_cols = 1;
+    EXPECT_TRUE(AcceptsInt8Product("diffusion", fp32, "1", small));
+  }
+  // Invalid individual facts declined.
+  auto reject = [&](auto mutate) {
+    Int8ProductFacts f = valid;
+    mutate(f);
+    EXPECT_FALSE(AcceptsInt8Product("diffusion", fp32, "1", f));
+  };
+  reject([](auto& f) { f.input_runtime_float32 = false; });
+  reject([](auto& f) { f.input_unquantized = false; });
+  reject([](auto& f) { f.output_float32 = false; });
+  reject([](auto& f) { f.output_unquantized = false; });
+  reject([](auto& f) { f.weight_kind = Int8ProductWeightKind::kNone; });
+  reject([](auto& f) { f.weight_rows = 0; });
+  reject([](auto& f) { f.weight_cols = -256; });
+
+  // Static Q/DQ pair bypass predicate: bypassed only when every consumer of
+  // DEQUANTIZE is taken and neither intermediate tensor is exposed.
+  Int8BypassPairFacts pair;
+  pair.pair_valid = true;
+  pair.quant_uses = 1;
+  pair.dequant_uses = 3;
+  pair.dequant_taken_fcs = 3;
+  EXPECT_TRUE(BypassStaticFp8QdqPairForInt8(pair));
+  {
+    Int8BypassPairFacts f = pair;
+    f.dequant_taken_fcs = 2;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.quant_uses = 2;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.pair_valid = false;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.quant_is_subgraph_output = true;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.dequant_is_subgraph_output = true;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+  {
+    Int8BypassPairFacts f = pair;
+    f.dequant_uses = 0;
+    f.dequant_taken_fcs = 0;
+    EXPECT_FALSE(BypassStaticFp8QdqPairForInt8(f));
+  }
+}
+
+TEST(Int8ProductsTest, RowRequantizationAndReference) {
+  // All-zero row returns scale 1.0f and all-zero quantized weights.
+  {
+    const std::vector<float> zeros = {0.0f, -0.0f, 0.0f, 0.0f};
+    std::vector<int8_t> q(zeros.size(), 99);
+    EXPECT_FLOAT_EQ(
+        RequantizeRowToSymmetricInt8(zeros.data(), zeros.size(), q.data()),
+        1.0f);
+    for (int8_t v : q) {
+      EXPECT_EQ(v, 0);
+    }
+  }
+  // Exact +/-127 steps and round-to-nearest-even ties (0.5->0, 1.5->2,
+  // -2.5->-2, -3.5->-4).
+  {
+    const std::vector<float> row = {127.0f, -127.0f, 0.5f,  1.5f,
+                                    2.5f,   -0.5f,   -1.5f, -2.5f};
+    std::vector<int8_t> q(row.size());
+    EXPECT_FLOAT_EQ(
+        RequantizeRowToSymmetricInt8(row.data(), row.size(), q.data()), 1.0f);
+    EXPECT_EQ(q[0], 127);
+    EXPECT_EQ(q[1], -127);
+    EXPECT_EQ(q[2], 0);
+    EXPECT_EQ(q[3], 2);
+    EXPECT_EQ(q[4], 2);
+    EXPECT_EQ(q[5], 0);
+    EXPECT_EQ(q[6], -2);
+    EXPECT_EQ(q[7], -2);
+  }
+  // Single large outlier maps to +/-127 with scale = outlier / 127.
+  {
+    const std::vector<float> row = {-254.0f, 0.0f, 2.0f, 1.0f};
+    std::vector<int8_t> q(row.size());
+    EXPECT_FLOAT_EQ(
+        RequantizeRowToSymmetricInt8(row.data(), row.size(), q.data()), 2.0f);
+    EXPECT_EQ(q[0], -127);
+    EXPECT_EQ(q[1], 0);
+    EXPECT_EQ(q[2], 1);
+    EXPECT_EQ(q[3], 0);  // 1.0 / 2.0 = 0.5 -> ties to even 0
+  }
+  // Dynamic row scale clamps zero/tiny rows to 1e-12 and computes reference
+  // product exactly for integer inputs/weights.
+  EXPECT_FLOAT_EQ(ComputeInt8DynamicRowScale(nullptr, 0), kInt8DynamicMinScale);
+  const std::vector<float> zero_row = {0.0f, 0.0f, 0.0f};
+  EXPECT_FLOAT_EQ(ComputeInt8DynamicRowScale(zero_row.data(), zero_row.size()),
+                  kInt8DynamicMinScale);
+  const std::vector<float> x = {
+      0.0f,   0.0f,   0.0f,   // row 0: zero
+      127.0f, -64.0f, 32.0f,  // row 1: scale 1.0
+  };
+  const std::vector<int8_t> w_q = {
+      1,  2, 3,   // out 0
+      -2, 1, -1,  // out 1
+  };
+  const std::vector<float> w_s = {0.5f, 2.0f};
+  const std::vector<float> bias = {0.25f, -1.0f};
+  const std::vector<float> out = Int8DynamicProductReference(
+      x.data(), /*tokens=*/2, /*rows=*/2, /*columns=*/3, w_q.data(), w_s.data(),
+      bias.data());
+  ASSERT_EQ(out.size(), 4u);
+  EXPECT_FLOAT_EQ(out[0], 0.25f);
+  EXPECT_FLOAT_EQ(out[1], -1.0f);
+  // row 1, out 0: (127*1 + (-64)*2 + 32*3) * 0.5 + 0.25 = 95 * 0.5 + 0.25
+  // = 47.75
+  EXPECT_FLOAT_EQ(out[2], 47.75f);
+  // row 1, out 1: (127*(-2) + (-64)*1 + 32*(-1)) * 2.0 - 1.0 = -350 * 2 - 1 =
+  // -701
+  EXPECT_FLOAT_EQ(out[3], -701.0f);
+}
+
 TEST(Fp16ConvTest, DefaultOnUnderDiffusionFp32OrBf16ActivationsWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp16ConvEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV");

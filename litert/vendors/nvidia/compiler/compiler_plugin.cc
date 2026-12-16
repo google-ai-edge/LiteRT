@@ -881,6 +881,10 @@ std::string BuildCompilerSdkVersion() {
       // constant FCs without a static Q/DQ chain, with one TensorRT quantize
       // per input tensor (1) or one per product (2) (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS",
+      // =1 or =2: per-token dynamic INT8 x per-row INT8 products on eligible
+      // direct FP8 and FLOAT16-dequantize FCs under diffusion + FP32
+      // activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

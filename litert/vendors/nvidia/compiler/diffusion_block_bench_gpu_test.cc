@@ -77,6 +77,7 @@ using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kFp8DynamicInputs;
 using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
+using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::ScopedTestEnv;
 using ::litert::nvidia::flux_test::SingleStreamBlockGraph;
@@ -143,6 +144,10 @@ constexpr BenchEnvironment kBenchEnvironments[] = {
     // per-row FP8 products, one quantize per input (1) or per product (2).
     {"fp8_dyn1", kFp8DynamicInputs, "1", BlockWeightKind::kFp8PerRow, true},
     {"fp8_dyn2", kFp8DynamicInputs, "2", BlockWeightKind::kFp8PerRow, true},
+    // Candidate W5-int8: per-token dynamic INT8 x per-row INT8 products, on
+    // every eligible FC (1) or shared-input FCs only (2), for all weight kinds.
+    {"int8", kInt8Products, "1", std::nullopt, true},
+    {"int8_shared", kInt8Products, "2", std::nullopt, true},
 };
 
 class DeviceBuffer {
@@ -377,6 +382,7 @@ TEST(DiffusionBlockBench, SingleStreamBlock) {
   ScopedTestEnv no_shift(kGemmShift, nullptr);
   ScopedTestEnv no_shared_qdq(kFp8QdqShared, nullptr);
   ScopedTestEnv no_fp8_dyn(kFp8DynamicInputs, nullptr);
+  ScopedTestEnv no_int8_products(kInt8Products, nullptr);
   const bool build_only = absl::GetFlag(FLAGS_bench_build_only);
 
   size_t cases = 0;

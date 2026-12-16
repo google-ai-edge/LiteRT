@@ -89,6 +89,7 @@ using ::litert::nvidia::flux_test::kFp8QdqShared;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kHybridInputs;
+using ::litert::nvidia::flux_test::kInt8Products;
 using ::litert::nvidia::flux_test::kNchwTwins;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
@@ -1541,6 +1542,134 @@ TEST(FluxLoweringGpuTest, Fp8DynamicInputsMatchReference) {
           CheckAgainstReference(prefix + " row=" + std::to_string(r),
                                 actual_row, ref_row, kFp16RelTol);
         }
+      }
+    }
+  }
+}
+
+// W5-int8 (LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS=1|2): per-token
+// dynamic INT8 x per-row INT8 products match the scalar integer reference
+// across FP16-dequant, direct FP8, and shared static Q/DQ graphs (dumping
+// engine info), plus zero-row, 1e6 dynamic-range, and +/-90k..120k outlier
+// rows at 256x256 (with and without bias).
+TEST(FluxLoweringGpuTest, Int8ProductsMatchReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+  constexpr int32_t kBaseRows = 8;
+  std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+  for (int32_t m = 0; m < kBaseRows; ++m) {
+    const float row_mag = (m % 2 == 0) ? 0.125f : 125.0f;
+    for (int32_t k = 0; k < kColumns; ++k) {
+      base_input[static_cast<size_t>(m) * kColumns + k] =
+          row_mag *
+          static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+    }
+  }
+  const std::vector<float> full_input =
+      Fp8QdqFullyConnectedGraph::RepeatBaseRows(base_input, kBaseRows, kTokens,
+                                                kColumns);
+
+  // FP16-dequantize weights, direct FP8 per-channel weights, and 3-shared
+  // static Q/DQ products (bypassed pair).
+  {
+    ScopedTestEnv int8_env(kInt8Products, "1");
+    {
+      Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kColumns);
+      const std::vector<float> ref =
+          graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {full_input}, ref.size(), &actual,
+                     "int8_prod_fp16_3072x3072x1536");
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int8_prod_fp16_3072x3072x1536", actual, ref,
+                            kFp16RelTol);
+    }
+    {
+      DirectFp8FullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                         /*per_channel=*/true);
+      const std::vector<float> ref =
+          graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {full_input}, ref.size(), &actual,
+                     "int8_prod_fp8_3072x3072x1536");
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int8_prod_fp8_3072x3072x1536", actual, ref,
+                            kFp16RelTol);
+    }
+  }
+  {
+    ScopedTestEnv int8_env(kInt8Products, "2");
+    SharedFp8QdqProductsGraph graph(kTokens, kRows, kColumns);
+    const std::vector<float> ref =
+        graph.Int8RequantizedReferenceRepeatedBaseRows(base_input, kBaseRows);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {full_input}, ref.size(), &actual,
+                   "int8_prod_shared_qdq_3x3072x3072x1536");
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("int8_prod_shared_qdq_3x3072x3072x1536", actual, ref,
+                          kFp16RelTol);
+  }
+
+  // Edge-case rows at 256 x 256 (exactly 2^16 weight elements), checked row by
+  // row: zero row, tiny 1e-14 row, 1e-3 vs 1e3 (1e6 ratio), and +/-90k..120k
+  // outliers, with and without bias.
+  constexpr int32_t kEdgeRows = 8;
+  constexpr int32_t kEdgeDim = 256;
+  std::vector<float> edge_input(static_cast<size_t>(kEdgeRows) * kEdgeDim,
+                                0.0f);
+  auto set_row = [&](int32_t r, float scale) {
+    for (int32_t k = 0; k < kEdgeDim; ++k) {
+      edge_input[static_cast<size_t>(r) * kEdgeDim + k] =
+          scale * static_cast<float>(((r * 13 + k * 7) % 19) - 9);
+    }
+  };
+  set_row(1, 1e-14f);
+  set_row(2, 1e-3f);
+  set_row(3, 1e3f);
+  set_row(4, 1.0f);
+  edge_input[4 * kEdgeDim + 3] = 90000.0f;
+  set_row(5, 1.0f);
+  edge_input[5 * kEdgeDim + 7] = -120000.0f;
+  set_row(6, 0.25f);
+  set_row(7, 4.0f);
+
+  ScopedTestEnv int8_env(kInt8Products, "1");
+  for (const bool with_bias : {false, true}) {
+    DirectFp8FullyConnectedGraph graph(kEdgeRows, kEdgeDim, kEdgeDim,
+                                       /*per_channel=*/true, with_bias);
+    const std::vector<float> ref = graph.Int8RequantizedReference(edge_input);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {edge_input}, ref.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    for (int32_t r = 0; r < kEdgeRows; ++r) {
+      const size_t offset = static_cast<size_t>(r) * kEdgeDim;
+      const std::vector<float> actual_row(actual.begin() + offset,
+                                          actual.begin() + offset + kEdgeDim);
+      const std::vector<float> ref_row(ref.begin() + offset,
+                                       ref.begin() + offset + kEdgeDim);
+      if (r == 0 && !with_bias) {
+        for (int32_t o = 0; o < kEdgeDim; ++o) {
+          EXPECT_TRUE(std::isfinite(actual_row[o]));
+          EXPECT_NEAR(actual_row[o], 0.0f, 1e-6f);
+        }
+      } else {
+        CheckAgainstReference(std::string("int8_prod_edge bias=") +
+                                  (with_bias ? "1" : "0") +
+                                  " row=" + std::to_string(r),
+                              actual_row, ref_row, kFp16RelTol);
       }
     }
   }
