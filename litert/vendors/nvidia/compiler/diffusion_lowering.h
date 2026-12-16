@@ -15,6 +15,7 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 #define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -725,6 +726,90 @@ inline bool UseDiffusionFp16AttentionBatchMatmul(
          env_value != nullptr && std::strcmp(env_value, "1") == 0 &&
          facts.lhs_runtime_float32 && facts.rhs_runtime_float32 &&
          facts.output_float32;
+}
+
+// Opt-in diagnostic switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS=1
+// emulates XNNPack's per-row dynamic int8 input quantization
+// (xnn_qd8_asymmetric_quantization_params) on FULLY_CONNECTED ops with FLOAT32
+// activations and integer constant weights (blockwise INT4 and per-channel
+// INT8), leaving FLOAT16 and FLOAT8 weight FCs untouched.
+inline constexpr char kDiffusionHybridInputsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS";
+
+inline bool UseDiffusionHybridInputs(const char* policy, bool fp16_activations,
+                                     const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// IEEE-754 round-to-nearest-even for float, independent of FE_* rounding mode.
+inline float RoundHalfToEven(float value) {
+  if (!std::isfinite(value)) {
+    return value;
+  }
+  const float floored = std::floor(value);
+  const float frac = value - floored;
+  if (frac < 0.5f) {
+    return floored;
+  }
+  if (frac > 0.5f) {
+    return floored + 1.0f;
+  }
+  return std::fmod(floored, 2.0f) == 0.0f ? floored : floored + 1.0f;
+}
+
+struct HybridInputRowParams {
+  float inv_scale = 1.0f;
+  float scale = 1.0f;
+  float zero_point = 0.0f;
+};
+
+// Per-row dynamic int8 quantization parameters matching XNNPack's
+// xnn_qd8_asymmetric_quantization_params.
+inline HybridInputRowParams ComputeHybridInputRowParams(const float* row,
+                                                        size_t columns) {
+  HybridInputRowParams params;
+  if (columns == 0) {
+    return params;
+  }
+  float min_val = row[0];
+  float max_val = row[0];
+  for (size_t i = 1; i < columns; ++i) {
+    if (row[i] < min_val) min_val = row[i];
+    if (row[i] > max_val) max_val = row[i];
+  }
+  const float rmin = std::min(0.0f, min_val);
+  const float rmax = std::max(0.0f, max_val);
+  const float inv = (rmin == rmax) ? 1.0f : (255.0f / (rmax - rmin));
+  const float descaled_min = rmin * inv;
+  const float descaled_max = rmax * inv;
+  const float err_min = -128.0f + descaled_min;
+  const float err_max = 127.0f + descaled_max;
+  float zp = (err_min + err_max > 0.0f) ? (-128.0f - descaled_min)
+                                        : (127.0f - descaled_max);
+  zp = std::max(-128.0f, std::min(127.0f, zp));
+  zp = RoundHalfToEven(zp);
+  params.inv_scale = inv;
+  params.scale = 1.0f / inv;
+  params.zero_point = zp;
+  return params;
+}
+
+// Quantizes one FP32 activation row into integer-valued k[i] (|k[i]| <= 255,
+// exact in FP16 and FP32) such that the emulated hybrid activation is
+// k[i] * params.scale.
+inline HybridInputRowParams QuantizeHybridInputRow(const float* row,
+                                                   size_t columns,
+                                                   float* out_k) {
+  const HybridInputRowParams params = ComputeHybridInputRowParams(row, columns);
+  const float lo = -128.0f - params.zero_point;
+  const float hi = 127.0f - params.zero_point;
+  for (size_t i = 0; i < columns; ++i) {
+    const float rounded = RoundHalfToEven(row[i] * params.inv_scale);
+    out_k[i] = std::max(lo, std::min(hi, rounded));
+  }
+  return params;
 }
 
 // Whether `scales` can scale a dequantize: every one finite and above zero.

@@ -14839,6 +14839,184 @@ class TensorRtGraphBuilder {
     return layer->getOutput(0);
   }
 
+  // Emulates XNNPack per-row dynamic int8 input quantization in FP32 over the
+  // last dimension of `input`, returning integer-valued k (|k| <= 255) and the
+  // per-row post-scale (1 / inv_scale) with keepdims on the last axis.
+  struct HybridInputQuantized {
+    nvinfer1::ITensor* quantized = nullptr;
+    nvinfer1::ITensor* row_scale = nullptr;
+  };
+
+  Expected<HybridInputQuantized> AddHybridInputQuantization(
+      nvinfer1::ITensor* input, uint32_t tensor_index) {
+    LITERT_ASSIGN_OR_RETURN(input,
+                            AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+    if (auto it = hybrid_quantized_inputs_.find(input);
+        it != hybrid_quantized_inputs_.end()) {
+      return it->second;
+    }
+    const auto dims = input->getDimensions();
+    if (dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Hybrid input quantization requires a ranked tensor");
+    }
+    const uint32_t last_axis = uint32_t{1} << (dims.nbDims - 1);
+    nvinfer1::Dims scalar_dims{};
+    scalar_dims.nbDims = dims.nbDims;
+    for (int i = 0; i < dims.nbDims; ++i) {
+      scalar_dims.d[i] = 1;
+    }
+    const std::string prefix =
+        "diffusion_hybrid_in_" + std::to_string(tensor_index) + "_";
+    const auto make_scalar =
+        [&](float v, const char* tag) -> Expected<nvinfer1::ITensor*> {
+      return AddFloatConstant(absl::MakeConstSpan(&v, 1), scalar_dims,
+                              prefix + tag, nvinfer1::DataType::kFLOAT);
+    };
+    const auto add_ew =
+        [&](nvinfer1::ITensor* a, nvinfer1::ITensor* b,
+            nvinfer1::ElementWiseOperation op_type)
+        -> Expected<nvinfer1::ITensor*> {
+      auto* layer = network_->addElementWise(*a, *b, op_type);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT hybrid input elementwise layer");
+      }
+      return layer->getOutput(0);
+    };
+    const auto add_select =
+        [&](nvinfer1::ITensor* cond, nvinfer1::ITensor* then_val,
+            nvinfer1::ITensor* else_val) -> Expected<nvinfer1::ITensor*> {
+      auto* layer = network_->addSelect(*cond, *then_val, *else_val);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT hybrid input select layer");
+      }
+      return layer->getOutput(0);
+    };
+    const auto add_round =
+        [&](nvinfer1::ITensor* x) -> Expected<nvinfer1::ITensor*> {
+      auto* layer = network_->addUnary(*x, nvinfer1::UnaryOperation::kROUND);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT hybrid input round layer");
+      }
+      return layer->getOutput(0);
+    };
+
+    auto* min_layer = network_->addReduce(
+        *input, nvinfer1::ReduceOperation::kMIN, last_axis,
+        /*keepDimensions=*/true);
+    auto* max_layer = network_->addReduce(
+        *input, nvinfer1::ReduceOperation::kMAX, last_axis,
+        /*keepDimensions=*/true);
+    if (min_layer == nullptr || min_layer->getOutput(0) == nullptr ||
+        max_layer == nullptr || max_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT hybrid input min/max reductions");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* c_zero, make_scalar(0.0f, "zero"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_one, make_scalar(1.0f, "one"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_255, make_scalar(255.0f, "255"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_qmin, make_scalar(-128.0f, "qmin"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_qmax, make_scalar(127.0f, "qmax"));
+
+    LITERT_ASSIGN_OR_RETURN(
+        auto* rmin, add_ew(min_layer->getOutput(0), c_zero,
+                           nvinfer1::ElementWiseOperation::kMIN));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* rmax, add_ew(max_layer->getOutput(0), c_zero,
+                           nvinfer1::ElementWiseOperation::kMAX));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* eq, add_ew(rmin, rmax, nvinfer1::ElementWiseOperation::kEQUAL));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* range, add_ew(rmax, rmin, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(auto* safe_range, add_select(eq, c_255, range));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* inv,
+        add_ew(c_255, safe_range, nvinfer1::ElementWiseOperation::kDIV));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* descaled_min,
+        add_ew(rmin, inv, nvinfer1::ElementWiseOperation::kPROD));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* descaled_max,
+        add_ew(rmax, inv, nvinfer1::ElementWiseOperation::kPROD));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* err_min,
+        add_ew(c_qmin, descaled_min, nvinfer1::ElementWiseOperation::kSUM));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* err_max,
+        add_ew(c_qmax, descaled_max, nvinfer1::ElementWiseOperation::kSUM));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* err_sum,
+        add_ew(err_min, err_max, nvinfer1::ElementWiseOperation::kSUM));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* use_min,
+        add_ew(err_sum, c_zero, nvinfer1::ElementWiseOperation::kGREATER));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_min,
+        add_ew(c_qmin, descaled_min, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_max,
+        add_ew(c_qmax, descaled_max, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(auto* zp_raw, add_select(use_min, zp_min, zp_max));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_lo,
+        add_ew(zp_raw, c_qmin, nvinfer1::ElementWiseOperation::kMAX));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_clamped,
+        add_ew(zp_lo, c_qmax, nvinfer1::ElementWiseOperation::kMIN));
+    LITERT_ASSIGN_OR_RETURN(auto* zp, add_round(zp_clamped));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* lo, add_ew(c_qmin, zp, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* hi, add_ew(c_qmax, zp, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scaled_x,
+        add_ew(input, inv, nvinfer1::ElementWiseOperation::kPROD));
+    LITERT_ASSIGN_OR_RETURN(auto* rounded_x, add_round(scaled_x));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* k_lo,
+        add_ew(rounded_x, lo, nvinfer1::ElementWiseOperation::kMAX));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* k, add_ew(k_lo, hi, nvinfer1::ElementWiseOperation::kMIN));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* row_scale,
+        add_ew(c_one, inv, nvinfer1::ElementWiseOperation::kDIV));
+
+    HybridInputQuantized result{k, row_scale};
+    hybrid_quantized_inputs_.emplace(input, result);
+    return result;
+  }
+
+  Expected<nvinfer1::ITensor*> ApplyHybridRowScale(
+      nvinfer1::ITensor* out, nvinfer1::ITensor* row_scale) {
+    LITERT_ASSIGN_OR_RETURN(out,
+                            AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+    const auto out_dims = out->getDimensions();
+    if (out_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Hybrid row scale requires a ranked output tensor");
+    }
+    nvinfer1::Dims target_dims = out_dims;
+    target_dims.d[target_dims.nbDims - 1] = 1;
+    const auto scale_dims = row_scale->getDimensions();
+    bool same_shape = scale_dims.nbDims == target_dims.nbDims;
+    for (int i = 0; same_shape && i < target_dims.nbDims; ++i) {
+      same_shape = scale_dims.d[i] == target_dims.d[i];
+    }
+    if (!same_shape) {
+      LITERT_ASSIGN_OR_RETURN(row_scale, ReshapeTensor(row_scale, target_dims));
+    }
+    auto* scaled = network_->addElementWise(
+        *out, *row_scale, nvinfer1::ElementWiseOperation::kPROD);
+    if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to apply hybrid input per-row scale");
+    }
+    return scaled->getOutput(0);
+  }
+
   // Completes a diffusion-policy FULLY_CONNECTED whose weights [rows, columns]
   // are already in `product_type` (FP16 or BF16), keeping the weight input
   // untouched ahead of MatrixMultiply so TensorRT can fuse weight-only
@@ -14848,13 +15026,25 @@ class TensorRtGraphBuilder {
   // and fused activation. When k == 0, adds no scaling layers.
   Expected<void> LowerDiffusionProductFullyConnected(
       const Op& op, nvinfer1::ITensor* weights, nvinfer1::DataType product_type,
-      int64_t expected_columns) {
+      int64_t expected_columns, bool allow_hybrid_inputs = false) {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     const auto input_dims = input->getDimensions();
     if (input_dims.nbDims < 1 ||
         input_dims.d[input_dims.nbDims - 1] != expected_columns) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Fully connected weights do not match the activation");
+    }
+    nvinfer1::ITensor* hybrid_row_scale = nullptr;
+    if (allow_hybrid_inputs &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32 &&
+        UseDiffusionHybridInputs(std::getenv(kPartitionPolicyEnv),
+                                 Fp16ActivationsEnabled(),
+                                 std::getenv(kDiffusionHybridInputsEnv))) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto hybrid,
+          AddHybridInputQuantization(input, op.Inputs()[0].TensorIndex()));
+      input = hybrid.quantized;
+      hybrid_row_scale = hybrid.row_scale;
     }
     const int shift = DiffusionGemmShift(product_type);
     if (shift > 0) {
@@ -14909,6 +15099,9 @@ class TensorRtGraphBuilder {
                    out, std::ldexp(1.0f, shift),
                    "diffusion_gemm_postshift_" +
                        std::to_string(op.Outputs()[0].TensorIndex())));
+    }
+    if (hybrid_row_scale != nullptr) {
+      LITERT_ASSIGN_OR_RETURN(out, ApplyHybridRowScale(out, hybrid_row_scale));
     }
     LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
     if (op.Inputs().size() == 3) {
@@ -14967,8 +15160,9 @@ class TensorRtGraphBuilder {
       constant->getOutput(0)->setName(KeepName(UniqueName(name)));
       LITERT_ASSIGN_OR_RETURN(
           auto* weights, AddCastTensor(constant->getOutput(0), product_type));
-      return LowerDiffusionProductFullyConnected(op, weights, product_type,
-                                                 match.columns);
+      return LowerDiffusionProductFullyConnected(
+          op, weights, product_type, match.columns,
+          /*allow_hybrid_inputs=*/true);
     }
     LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(op.Inputs()[1]));
     if (weights->getType() != nvinfer1::DataType::kINT4) {
@@ -14991,8 +15185,9 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT block-scaled dequantize layer");
     }
     dequantize->setAxis(1);
-    return LowerDiffusionProductFullyConnected(op, dequantize->getOutput(0),
-                                               product_type, match.columns);
+    return LowerDiffusionProductFullyConnected(
+        op, dequantize->getOutput(0), product_type, match.columns,
+        /*allow_hybrid_inputs=*/true);
   }
 
   // FULLY_CONNECTED over direct FLOAT8_E4M3FN constant weights [O, K] under
@@ -15299,6 +15494,18 @@ class TensorRtGraphBuilder {
           weights, AddDequantizeTensor(op.Inputs()[1], weights, compute_type,
                                        weight_scale_multiplier));
     }
+    nvinfer1::ITensor* hybrid_row_scale = nullptr;
+    if (byte_weights &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32 &&
+        UseDiffusionHybridInputs(std::getenv(kPartitionPolicyEnv),
+                                 Fp16ActivationsEnabled(),
+                                 std::getenv(kDiffusionHybridInputsEnv))) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto hybrid,
+          AddHybridInputQuantization(input, op.Inputs()[0].TensorIndex()));
+      input = hybrid.quantized;
+      hybrid_row_scale = hybrid.row_scale;
+    }
     LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, compute_type));
     LITERT_ASSIGN_OR_RETURN(weights, AddCastTensor(weights, compute_type));
     // Flatten the activation to [M, K] instead of expanding the weights'
@@ -15339,6 +15546,9 @@ class TensorRtGraphBuilder {
                               op.Outputs()[0].RankedTensorType());
       LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
       LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+    }
+    if (hybrid_row_scale != nullptr) {
+      LITERT_ASSIGN_OR_RETURN(out, ApplyHybridRowScale(out, hybrid_row_scale));
     }
     return FinishFullyConnected(op, out, compute_type);
   }
@@ -25016,6 +25226,11 @@ class TensorRtGraphBuilder {
   // GetTensor).
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*>
       dequantized_fp16_constants_;
+  // Cached per-row dynamic int8 hybrid input quantization (k, 1/inv) keyed by
+  // the FP32 TensorRT activation tensor so shared inputs (e.g. Q/K/V) compute
+  // the quantization once.
+  std::unordered_map<nvinfer1::ITensor*, HybridInputQuantized>
+      hybrid_quantized_inputs_;
   bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode

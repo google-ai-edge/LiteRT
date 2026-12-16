@@ -86,6 +86,8 @@ inline constexpr char kDenseWeights[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS";
 inline constexpr char kFp16Attention[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION";
+inline constexpr char kHybridInputs[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS";
 
 // The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
 // FP16, BF16, and unset (null).
@@ -461,6 +463,32 @@ class BlockwiseFullyConnectedGraph {
     return BlockwiseFullyConnectedReference(input, tokens_, rows_, columns_,
                                             block_, packed_, scales_,
                                             with_bias_ ? &bias_ : nullptr);
+  }
+
+  std::vector<float> HybridReference(const std::vector<float>& input) const {
+    std::vector<float> q_input(input.size());
+    std::vector<float> row_scales(tokens_);
+    for (int32_t m = 0; m < tokens_; ++m) {
+      const size_t offset = static_cast<size_t>(m) * columns_;
+      const auto params = litert::nvidia::QuantizeHybridInputRow(
+          input.data() + offset, columns_, q_input.data() + offset);
+      row_scales[m] = params.scale;
+    }
+    std::vector<float> out = BlockwiseFullyConnectedReference(
+        q_input, tokens_, rows_, columns_, block_, packed_, scales_,
+        /*bias=*/nullptr);
+    for (int32_t m = 0; m < tokens_; ++m) {
+      const double scale = row_scales[m];
+      for (int32_t r = 0; r < rows_; ++r) {
+        const size_t idx = static_cast<size_t>(m) * rows_ + r;
+        double val = static_cast<double>(out[idx]) * scale;
+        if (with_bias_) {
+          val += static_cast<double>(bias_[r]);
+        }
+        out[idx] = static_cast<float>(val);
+      }
+    }
+    return out;
   }
 
   // Reference for inputs built with ExpandScaledRows(base, base_rows, tokens,
@@ -1331,6 +1359,145 @@ class BatchMatmulGraph {
   bool adj_x_;
   bool adj_y_;
   std::vector<float> const_rhs_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* op_ = nullptr;
+};
+
+// A graph of one FULLY_CONNECTED with INT8 per-channel (axis 0) constant
+// weights [rows, columns] and optional FLOAT32 bias [rows]:
+// input [1, tokens, columns] FLOAT32 -> output [1, tokens, rows] FLOAT32.
+class Int8PerChannelFullyConnectedGraph {
+ public:
+  Int8PerChannelFullyConnectedGraph(int32_t tokens, int32_t rows,
+                                    int32_t columns, bool with_bias = true)
+      : tokens_(tokens),
+        rows_(rows),
+        columns_(columns),
+        with_bias_(with_bias),
+        weights_q_(static_cast<size_t>(rows) * columns),
+        scales_(rows),
+        bias_(rows) {
+    for (size_t i = 0; i < weights_q_.size(); ++i) {
+      weights_q_[i] =
+          static_cast<int8_t>(static_cast<int>((i * 37 + 5) % 251) - 125);
+    }
+    for (int32_t r = 0; r < rows; ++r) {
+      scales_[r] = 0.0005f * static_cast<float>(1 + (r % 7));
+      bias_[r] = 0.0625f * static_cast<float>((r % 17) - 8);
+    }
+
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& weights = graph.EmplaceTensor();
+    weights.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeInt8, {rows, columns}));
+    weights.SetName("weights_int8");
+    SetWeightsFromUnownedBuffer(
+        weights.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(weights_q_.data()),
+            weights_q_.size()));
+    std::vector<int64_t> zps(rows, 0);
+    weights.SetQarams(MakePerChannelQuantization(
+        scales_, zps, /*quantized_dimension=*/0, weights));
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, rows}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& fc = graph.EmplaceOp();
+    op_ = &fc;
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(options));
+    litert::internal::AttachInput(&input, fc);
+    litert::internal::AttachInput(&weights, fc);
+    if (with_bias) {
+      auto& bias = graph.EmplaceTensor();
+      bias.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows}));
+      bias.SetName("bias");
+      SetWeightsFromUnownedBuffer(
+          bias.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(bias_.data()),
+                              bias_.size() * sizeof(float)));
+      litert::internal::AttachInput(&bias, fc);
+    }
+    litert::internal::AttachOutput(&output, fc);
+  }
+
+  bool Supported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> Reference(const std::vector<float>& input) const {
+    return ComputeReference(input, /*hybrid=*/false);
+  }
+
+  std::vector<float> HybridReference(const std::vector<float>& input) const {
+    return ComputeReference(input, /*hybrid=*/true);
+  }
+
+ private:
+  std::vector<float> ComputeReference(const std::vector<float>& input,
+                                      bool hybrid) const {
+    std::vector<float> effective_input = input;
+    std::vector<float> row_scales(tokens_, 1.0f);
+    if (hybrid) {
+      for (int32_t m = 0; m < tokens_; ++m) {
+        const size_t offset = static_cast<size_t>(m) * columns_;
+        const auto params = litert::nvidia::QuantizeHybridInputRow(
+            input.data() + offset, columns_, effective_input.data() + offset);
+        row_scales[m] = params.scale;
+      }
+    }
+    std::vector<float> out(static_cast<size_t>(tokens_) * rows_, 0.0f);
+    for (int32_t m = 0; m < tokens_; ++m) {
+      const float* x =
+          effective_input.data() + static_cast<size_t>(m) * columns_;
+      const double row_scale = row_scales[m];
+      for (int32_t r = 0; r < rows_; ++r) {
+        const size_t w_row = static_cast<size_t>(r) * columns_;
+        const double w_scale = scales_[r];
+        double acc = 0.0;
+        for (int32_t k = 0; k < columns_; ++k) {
+          acc += static_cast<double>(x[k]) *
+                 (w_scale * static_cast<double>(weights_q_[w_row + k]));
+        }
+        acc *= row_scale;
+        if (with_bias_) {
+          acc += static_cast<double>(bias_[r]);
+        }
+        out[static_cast<size_t>(m) * rows_ + r] = static_cast<float>(acc);
+      }
+    }
+    return out;
+  }
+
+  int32_t tokens_;
+  int32_t rows_;
+  int32_t columns_;
+  bool with_bias_;
+  std::vector<int8_t> weights_q_;
+  std::vector<float> scales_;
+  std::vector<float> bias_;
   LiteRtModelT model_;
   LiteRtSubgraphT* graph_ = nullptr;
   LiteRtOpT* op_ = nullptr;

@@ -1106,5 +1106,116 @@ TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
   }
 }
 
+TEST(HybridInputsTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
+  EXPECT_STREQ(kDiffusionHybridInputsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS");
+  EXPECT_TRUE(UseDiffusionHybridInputs("diffusion", false, "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
+    EXPECT_FALSE(UseDiffusionHybridInputs("diffusion", false, off))
+        << (off == nullptr ? "<null>" : off);
+  }
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionHybridInputs(pol, false, "1"));
+  }
+  EXPECT_FALSE(UseDiffusionHybridInputs("diffusion", true, "1"));
+  // Policy toggle: unset -> diffusion -> unset.
+  EXPECT_FALSE(UseDiffusionHybridInputs(nullptr, false, "1"));
+  EXPECT_TRUE(UseDiffusionHybridInputs("diffusion", false, "1"));
+  EXPECT_FALSE(UseDiffusionHybridInputs(nullptr, false, "1"));
+}
+
+TEST(HybridInputsTest, QuantizeHybridInputRowHandlesEdgeCases) {
+  // All-zero row: rmin == rmax == 0 -> inv = 1, zp = 127, k = 0.
+  {
+    const std::vector<float> row = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 1.0f);
+    EXPECT_FLOAT_EQ(p.scale, 1.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, 127.0f);
+    for (float v : k) EXPECT_FLOAT_EQ(v, 0.0f);
+  }
+
+  // All-positive row: rmin = 0, rmax = 4 -> inv = 63.75, zp = -128.
+  {
+    const std::vector<float> row = {1.0f, 2.0f, 4.0f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 255.0f / 4.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, -128.0f);
+    EXPECT_FLOAT_EQ(k[0], 64.0f);
+    EXPECT_FLOAT_EQ(k[1], 128.0f);
+    EXPECT_FLOAT_EQ(k[2], 255.0f);
+  }
+
+  // All-negative row: rmin = -4, rmax = 0 -> inv = 63.75, zp = 127.
+  {
+    const std::vector<float> row = {-4.0f, -2.0f, -1.0f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 255.0f / 4.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, 127.0f);
+    EXPECT_FLOAT_EQ(k[0], -255.0f);
+    EXPECT_FLOAT_EQ(k[1], -128.0f);
+    EXPECT_FLOAT_EQ(k[2], -64.0f);
+  }
+
+  // Outlier row: one 1e4 among 0.02 values -> step ~39.2, all 0.02 round to 0.
+  {
+    std::vector<float> row(64, 0.02f);
+    row[7] = 1.0e4f;
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_NEAR(p.scale, 1.0e4f / 255.0f, 1e-3f);
+    int zeros = 0;
+    for (size_t i = 0; i < row.size(); ++i) {
+      if (i == 7) {
+        EXPECT_FLOAT_EQ(k[i], 255.0f);
+      } else {
+        EXPECT_FLOAT_EQ(k[i], 0.0f);
+        ++zeros;
+      }
+    }
+    EXPECT_EQ(zeros, 63);
+  }
+
+  // Ties at .5 use round-half-to-even.
+  {
+    // Range [-128, 127] => inv = 1, zp = 0, exact integer steps.
+    const std::vector<float> row = {-128.0f, 127.0f, -2.5f, -1.5f,
+                                    -0.5f,   0.5f,   1.5f,  2.5f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 1.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, 0.0f);
+    EXPECT_FLOAT_EQ(k[2], -2.0f);
+    EXPECT_FLOAT_EQ(k[3], -2.0f);
+    EXPECT_FLOAT_EQ(k[4], 0.0f);
+    EXPECT_FLOAT_EQ(k[5], 0.0f);
+    EXPECT_FLOAT_EQ(k[6], 2.0f);
+    EXPECT_FLOAT_EQ(k[7], 2.0f);
+  }
+
+  // Rows where the two zero_point branches differ after rounding:
+  // (a) err_min + err_max > 0 picks (-128 - rmin*inv) -> -102 (else -103).
+  {
+    const std::vector<float> row = {-0.01f, 0.09f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.zero_point, -102.0f);
+    EXPECT_FLOAT_EQ(k[0], -26.0f);
+    EXPECT_FLOAT_EQ(k[1], 229.0f);
+  }
+  // (b) err_min + err_max <= 0 picks (127 - rmax*inv) -> 34 (else 33).
+  {
+    const std::vector<float> row = {-0.19f, 0.11f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.zero_point, 34.0f);
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

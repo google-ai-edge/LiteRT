@@ -52,6 +52,7 @@ using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
 using ::litert::nvidia::flux_test::Float16FcCase;
 using ::litert::nvidia::flux_test::Float16FullyConnectedReference;
 using ::litert::nvidia::flux_test::Fp16Bits;
+using ::litert::nvidia::flux_test::Int8PerChannelFullyConnectedGraph;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
@@ -61,6 +62,7 @@ using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
+using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
@@ -778,6 +780,110 @@ TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
     auto built = const_rhs.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_EQ(built->engine, off_plan);
+  }
+}
+
+// N12 (AC C12): LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS (default 0):
+// builds block 32, block 128, and INT8 per-channel FCs for both 0 and 1;
+// 0 is byte-identical to unset; N9 (FP16 const FC) and N10 (direct FP8 FC)
+// are unaffected when HYBRID_INPUTS=1.
+TEST(FluxLoweringBuildTest, HybridInputsBuildsAndLeavesNonIntegerFcsUntouched) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  // Blockwise INT4: block 32 and block 128.
+  for (int32_t block : {32, 128}) {
+    SCOPED_TRACE("int4 block=" + std::to_string(block));
+    BlockwiseFullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                       /*columns=*/256, block,
+                                       /*with_bias=*/true);
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, nullptr);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan);
+    }
+  }
+
+  // INT8 per-channel FC.
+  {
+    Int8PerChannelFullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                            /*columns=*/256,
+                                            /*with_bias=*/true);
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, nullptr);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan);
+    }
+  }
+
+  // N9 (FP16 constant DEQUANTIZE -> FC) is untouched by HYBRID_INPUTS=1.
+  {
+    Float16DequantizeFullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                               /*columns=*/128);
+    std::vector<uint8_t> off_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      off_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, off_plan);
+    }
+  }
+
+  // N10 (direct FP8 FC) is untouched by HYBRID_INPUTS=1.
+  {
+    DirectFp8FullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                       /*columns=*/128, /*per_channel=*/true);
+    std::vector<uint8_t> off_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      off_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, off_plan);
+    }
   }
 }
 

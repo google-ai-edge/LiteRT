@@ -185,4 +185,16 @@ TEST_F(DiffusionPluginTest, Fp16AttentionVariableChangesTheCacheKey) {
   EXPECT_NE(base, attn_on);
 }
 
+TEST_F(DiffusionPluginTest, HybridInputsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_hybrid(litert::nvidia::kDiffusionHybridInputsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string hybrid_on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionHybridInputsEnv, "1");
+    hybrid_on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, hybrid_on);
+}
+
 }  // namespace

@@ -51,6 +51,7 @@ using ::litert::nvidia::flux_test::ExpandScaledRows;
 using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
 using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
 using ::litert::nvidia::flux_test::Float16FcCase;
+using ::litert::nvidia::flux_test::Int8PerChannelFullyConnectedGraph;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
@@ -60,6 +61,7 @@ using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kFp16Attention;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
+using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
@@ -995,6 +997,97 @@ TEST(FluxLoweringGpuTest, Fp16AttentionBatchMatmulMatchesReference) {
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp16_attn adj_y 4x64x32x64", actual, reference,
                           kFp16RelTol);
+  }
+}
+
+// N12 (AC C12): LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS=1 emulates
+// XNNPack per-row dynamic int8 input quantization for blockwise INT4 and
+// per-channel INT8 FCs, including an outlier row of 1e4 among 0.02 values.
+TEST(FluxLoweringGpuTest, HybridInputsMatchScalarReferenceIncludingOutlierRow) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 16;
+  constexpr int32_t kRows = 128;
+  constexpr int32_t kColumns = 256;
+
+  // Construct inputs with normal rows, an all-zero row, an all-positive row,
+  // an all-negative row, and an outlier row (one 1e4 among 0.02 values).
+  std::vector<float> input(static_cast<size_t>(kTokens) * kColumns, 0.0f);
+  for (int32_t m = 0; m < kTokens; ++m) {
+    float* row = input.data() + static_cast<size_t>(m) * kColumns;
+    if (m == 0) {
+      // All-zero row.
+    } else if (m == 1) {
+      // Outlier row: 1e4 at index 13, 0.02 elsewhere.
+      std::fill(row, row + kColumns, 0.02f);
+      row[13] = 1.0e4f;
+    } else if (m == 2) {
+      // All-positive row.
+      for (int32_t k = 0; k < kColumns; ++k) {
+        row[k] = 0.05f * static_cast<float>(1 + (k % 19));
+      }
+    } else if (m == 3) {
+      // All-negative row.
+      for (int32_t k = 0; k < kColumns; ++k) {
+        row[k] = -0.05f * static_cast<float>(1 + (k % 19));
+      }
+    } else {
+      for (int32_t k = 0; k < kColumns; ++k) {
+        row[k] = 0.0625f *
+                 static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+      }
+    }
+  }
+
+  // (1) Blockwise INT4 FC (block 32 and block 128) with HYBRID_INPUTS=1.
+  for (int32_t block : {32, 128}) {
+    const std::string label =
+        "hybrid_int4_fc 16x128x256 b" + std::to_string(block);
+    SCOPED_TRACE(label);
+    BlockwiseFullyConnectedGraph graph(kTokens, kRows, kColumns, block,
+                                       /*with_bias=*/true);
+    const std::vector<float> hybrid_ref = graph.HybridReference(input);
+    ScopedTestEnv hybrid_env(kHybridInputs, "1");
+    ASSERT_TRUE(graph.Supported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, hybrid_ref.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference(label, actual, hybrid_ref, kFp16RelTol);
+  }
+
+  // (2) INT8 per-channel FC with HYBRID_INPUTS=0 (float) and HYBRID_INPUTS=1.
+  {
+    Int8PerChannelFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                            /*with_bias=*/true);
+    const std::vector<float> float_ref = graph.Reference(input);
+    const std::vector<float> hybrid_ref = graph.HybridReference(input);
+    {
+      SCOPED_TRACE("int8_fc_float 16x128x256");
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, float_ref.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("int8_fc_float 16x128x256", actual, float_ref,
+                            kFp32RelTol);
+    }
+    {
+      SCOPED_TRACE("hybrid_int8_fc 16x128x256");
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, hybrid_ref.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference("hybrid_int8_fc 16x128x256", actual, hybrid_ref,
+                            kFp16RelTol);
+    }
   }
 }
 

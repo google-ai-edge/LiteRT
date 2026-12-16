@@ -852,6 +852,10 @@ std::string BuildCompilerSdkVersion() {
       // with the N6b shift on the second operand under diffusion + FP32
       // activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION",
+      // =1 (default off): emulate per-row dynamic int8 hybrid input
+      // quantization on integer-weight FCs under diffusion + FP32 activations
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
