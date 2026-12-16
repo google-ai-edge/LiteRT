@@ -36,8 +36,10 @@
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
 #include "litert/c/internal/litert_compiler_context.h"
+#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
@@ -695,6 +697,254 @@ TEST_F(CaptureFallbackDispatchTest,
   RunAndCheckFourInvocations("fc_int8_per_channel_fp32", artifact,
                              {1, kTokens, kColumns}, {1, kTokens, kRows},
                              inputs, refs);
+}
+
+// Verifies aliased CUDA tensor buffer views (a parent buffer plus an offset-0
+// subview and an offset-N subview) return fresh host reads across >=2
+// invocations with output prefetching enabled.
+TEST_F(CaptureFallbackDispatchTest,
+       AliasedSubviewHostCacheReadsFreshAcrossInvocations) {
+  LiteRtInterface raw_handlers = nullptr;
+  ASSERT_EQ(LiteRtDispatchQueryInterface(
+                kLiteRtInterfaceCustomTensorBufferHandlers,
+                {LITERT_DISPATCH_ABI_VERSION_MAJOR,
+                 LITERT_DISPATCH_ABI_VERSION_MINOR,
+                 LITERT_DISPATCH_ABI_VERSION_PATCH},
+                &raw_handlers),
+            kLiteRtStatusOk);
+  const auto* handlers =
+      static_cast<const LiteRtCustomTensorBufferHandlersDef_V1*>(raw_handlers);
+  ASSERT_NE(handlers, nullptr);
+
+  auto build_identity_fc = [&](int32_t dim) {
+    std::vector<float> weights(static_cast<size_t>(dim) * dim, 0.0f);
+    for (int32_t i = 0; i < dim; ++i) {
+      weights[static_cast<size_t>(i) * dim + i] = 1.0f;
+    }
+    std::vector<float> bias(dim, 0.0f);
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto& input = graph.EmplaceTensor();
+    input.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, dim}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+    auto& w = graph.EmplaceTensor();
+    w.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {dim, dim}));
+    w.SetName("weights");
+    SetWeightsFromUnownedBuffer(
+        w.Weights(), litert::BufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(weights.data()),
+                         weights.size() * sizeof(float)));
+    auto& b = graph.EmplaceTensor();
+    b.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {dim}));
+    b.SetName("bias");
+    SetWeightsFromUnownedBuffer(
+        b.Weights(), litert::BufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(bias.data()),
+                         bias.size() * sizeof(float)));
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, dim}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+    auto& fc = graph.EmplaceOp();
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::BuiltinOptionsUnion options;
+    tflite::FullyConnectedOptionsT fc_opts;
+    fc_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    fc_opts.weights_format = tflite::FullyConnectedOptionsWeightsFormat_DEFAULT;
+    fc_opts.keep_num_dims = true;
+    options.Set(std::move(fc_opts));
+    litert::internal::SetTflOptions(fc, std::move(options));
+    litert::internal::AttachInput(&input, fc);
+    litert::internal::AttachInput(&w, fc);
+    litert::internal::AttachInput(&b, fc);
+    litert::internal::AttachOutput(&output, fc);
+    return CompileWithFp32Activations(model);
+  };
+
+  constexpr int32_t kHalf = 64;
+  constexpr int32_t kFull = 128;
+  constexpr size_t kHalfBytes = static_cast<size_t>(kHalf) * sizeof(float);
+  constexpr size_t kFullBytes = static_cast<size_t>(kFull) * sizeof(float);
+  const CompiledArtifact half_art = build_identity_fc(kHalf);
+  const CompiledArtifact full_art = build_identity_fc(kFull);
+  ASSERT_FALSE(half_art.bytecode.empty());
+  ASSERT_FALSE(full_art.bytecode.empty());
+
+  struct ManagedCudaBuffer {
+    const LiteRtCustomTensorBufferHandlersDef_V1* handlers = nullptr;
+    const LiteRtDispatchInterface_V1* dispatch_api = nullptr;
+    LiteRtDispatchDeviceContext device = nullptr;
+    HwMemoryInfoPtr hw_info = nullptr;
+    TestBuffer tb{};
+
+    ~ManagedCudaBuffer() {
+      if (tb.handle != 0) {
+        EXPECT_EQ(dispatch_api->unregister_tensor_buffer(device, tb.handle),
+                  kLiteRtStatusOk);
+      }
+      if (hw_info != nullptr) {
+        EXPECT_EQ(handlers->destroy_func(hw_info), kLiteRtStatusOk);
+      }
+    }
+
+    void Register(int32_t dim, size_t bytes) {
+      tb.type.element_type = kLiteRtElementTypeFloat32;
+      tb.type.layout.rank = 3;
+      tb.type.layout.dimensions[0] = 1;
+      tb.type.layout.dimensions[1] = 1;
+      tb.type.layout.dimensions[2] = dim;
+      tb.bytes = bytes;
+      tb.device_ptr = hw_info->memory_handle;
+      ASSERT_EQ(dispatch_api->register_tensor_buffer(device, tb.buffer(),
+                                                     &tb.handle),
+                kLiteRtStatusOk);
+    }
+
+    void WriteHost(const std::vector<float>& vals) {
+      void* ptr = nullptr;
+      ASSERT_EQ(handlers->lock_func(hw_info, kLiteRtTensorBufferLockModeWrite,
+                                    &ptr),
+                kLiteRtStatusOk);
+      std::memcpy(ptr, vals.data(), vals.size() * sizeof(float));
+      ASSERT_EQ(handlers->unlock_func(hw_info), kLiteRtStatusOk);
+    }
+
+    std::vector<float> ReadHost(size_t count) {
+      void* ptr = nullptr;
+      EXPECT_EQ(
+          handlers->lock_func(hw_info, kLiteRtTensorBufferLockModeRead, &ptr),
+          kLiteRtStatusOk);
+      std::vector<float> out(count, 0.0f);
+      if (ptr != nullptr) {
+        std::memcpy(out.data(), ptr, count * sizeof(float));
+      }
+      EXPECT_EQ(handlers->unlock_func(hw_info), kLiteRtStatusOk);
+      return out;
+    }
+  };
+
+  ManagedCudaBuffer in_half{handlers, dispatch_api_, device_};
+  ManagedCudaBuffer in_full{handlers, dispatch_api_, device_};
+  ManagedCudaBuffer parent{handlers, dispatch_api_, device_};
+  ManagedCudaBuffer view0{handlers, dispatch_api_, device_};
+  ManagedCudaBuffer view1{handlers, dispatch_api_, device_};
+
+  const LiteRtRankedTensorType half_type =
+      MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kHalf})
+          .second.ranked_tensor_type;
+  const LiteRtRankedTensorType full_type =
+      MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kFull})
+          .second.ranked_tensor_type;
+  ASSERT_EQ(handlers->create_func(0, 0, &half_type, kCudaBufferType, kHalfBytes,
+                                  kHalfBytes, &in_half.hw_info),
+            kLiteRtStatusOk);
+  ASSERT_EQ(handlers->create_func(0, 0, &full_type, kCudaBufferType, kFullBytes,
+                                  kFullBytes, &in_full.hw_info),
+            kLiteRtStatusOk);
+  ASSERT_EQ(handlers->create_func(0, 0, &full_type, kCudaBufferType, kFullBytes,
+                                  kFullBytes, &parent.hw_info),
+            kLiteRtStatusOk);
+  void* base_ptr = parent.hw_info->memory_handle;
+  ASSERT_EQ(handlers->import_func(0, 0, &half_type, kCudaBufferType, base_ptr,
+                                  kHalfBytes, kHalfBytes, &view0.hw_info),
+            kLiteRtStatusOk);
+  ASSERT_EQ(handlers->import_func(0, 0, &half_type, kCudaBufferType,
+                                  static_cast<char*>(base_ptr) + kHalfBytes,
+                                  kHalfBytes, kHalfBytes, &view1.hw_info),
+            kLiteRtStatusOk);
+  in_half.Register(kHalf, kHalfBytes);
+  in_full.Register(kFull, kFullBytes);
+  parent.Register(kFull, kFullBytes);
+  view0.Register(kHalf, kHalfBytes);
+  view1.Register(kHalf, kHalfBytes);
+
+  auto make_ctx = [&](const CompiledArtifact& art) {
+    LiteRtMemBuffer buf{};
+    buf.fd = -1;
+    buf.base_addr = const_cast<uint8_t*>(art.bytecode.data());
+    buf.size = art.bytecode.size();
+    LiteRtDispatchInvocationContext ctx = nullptr;
+    EXPECT_EQ(dispatch_api_->invocation_context_create(
+                  &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                  &buf, art.function_name.c_str(), 1, 1, &ctx),
+              kLiteRtStatusOk);
+    return ctx;
+  };
+  LiteRtDispatchInvocationContext ctx_view0 = make_ctx(half_art);
+  LiteRtDispatchInvocationContext ctx_view1 = make_ctx(half_art);
+  LiteRtDispatchInvocationContext ctx_parent = make_ctx(full_art);
+  ASSERT_NE(ctx_view0, nullptr);
+  ASSERT_NE(ctx_view1, nullptr);
+  ASSERT_NE(ctx_parent, nullptr);
+  struct CtxCleanup {
+    const LiteRtDispatchInterface_V1* api;
+    std::vector<LiteRtDispatchInvocationContext> ctxs;
+    ~CtxCleanup() {
+      for (auto* c : ctxs) {
+        if (c != nullptr) {
+          EXPECT_EQ(api->invocation_context_destroy(c), kLiteRtStatusOk);
+        }
+      }
+    }
+  } cleanup{dispatch_api_, {ctx_view0, ctx_view1, ctx_parent}};
+
+  ASSERT_EQ(dispatch_api_->attach_input(ctx_view0, 0, in_half.tb.handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(dispatch_api_->attach_output(ctx_view0, 0, view0.tb.handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(dispatch_api_->attach_input(ctx_view1, 0, in_half.tb.handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(dispatch_api_->attach_output(ctx_view1, 0, view1.tb.handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(dispatch_api_->attach_input(ctx_parent, 0, in_full.tb.handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(dispatch_api_->attach_output(ctx_parent, 0, parent.tb.handle),
+            kLiteRtStatusOk);
+
+  auto check_vec = [](const char* label, const std::vector<float>& got,
+                      const std::vector<float>& want) {
+    ASSERT_EQ(got.size(), want.size()) << label;
+    for (size_t i = 0; i < got.size(); ++i) {
+      EXPECT_NEAR(got[i], want[i], 1e-3f) << label << " i=" << i;
+    }
+  };
+  auto make_vec = [](int32_t n, float base) {
+    std::vector<float> v(n);
+    for (int32_t i = 0; i < n; ++i) v[i] = base + 0.25f * static_cast<float>(i);
+    return v;
+  };
+
+  // Steps 0 & 1: write view0 and view1 via dispatch; verify step 1 does not
+  // return stale step-0 host caches on view0, view1, or parent.
+  for (int step = 0; step < 2; ++step) {
+    const std::vector<float> a = make_vec(kHalf, 10.0f * (step + 1));
+    const std::vector<float> b = make_vec(kHalf, 100.0f * (step + 1));
+    std::vector<float> ab = a;
+    ab.insert(ab.end(), b.begin(), b.end());
+
+    in_half.WriteHost(a);
+    ASSERT_EQ(dispatch_api_->invoke(ctx_view0), kLiteRtStatusOk);
+    in_half.WriteHost(b);
+    ASSERT_EQ(dispatch_api_->invoke(ctx_view1), kLiteRtStatusOk);
+
+    check_vec("view0", view0.ReadHost(kHalf), a);
+    check_vec("view1", view1.ReadHost(kHalf), b);
+    check_vec("parent", parent.ReadHost(kFull), ab);
+  }
+
+  // Step 2: write full parent via dispatch; Discard must invalidate both
+  // offset-0 view0 AND offset-N view1.
+  const std::vector<float> full_v = make_vec(kFull, -50.0f);
+  const std::vector<float> first_half(full_v.begin(), full_v.begin() + kHalf);
+  const std::vector<float> second_half(full_v.begin() + kHalf, full_v.end());
+  in_full.WriteHost(full_v);
+  ASSERT_EQ(dispatch_api_->invoke(ctx_parent), kLiteRtStatusOk);
+
+  check_vec("parent_step2", parent.ReadHost(kFull), full_v);
+  check_vec("view0_step2", view0.ReadHost(kHalf), first_half);
+  check_vec("view1_step2", view1.ReadHost(kHalf), second_half);
 }
 
 }  // namespace

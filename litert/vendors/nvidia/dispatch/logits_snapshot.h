@@ -137,6 +137,14 @@ class BufferCopyState {
   // CUDA allocation received a host write).
   void ClearSnapshot() { snapshot_ = DeviceSnapshotRef{}; }
 
+  // Invalidates any cached host_current copy and attached device snapshot
+  // (e.g., when an overlapping alias received a host write or upload), while
+  // preserving a pending host write on this buffer itself.
+  void InvalidateCurrentAndSnapshot() {
+    host_current_ = false;
+    snapshot_ = DeviceSnapshotRef{};
+  }
+
   // A step ahead already wrote the exact same bytes to the device that the
   // host wrote to host_cache: the deferred upload is no longer needed.
   void ConfirmHostWrite() { host_dirty_ = false; }

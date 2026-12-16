@@ -353,6 +353,7 @@ litert_dispatch_api(
     name = "dispatch_api",
     srcs = ["dispatch_api.cc"],
     hdrs = [
+        "cuda_buffer_host_cache.h",
         "draft_chain.h",
         "dump_outputs_spec.h",
         "fused_topk_registry.h",
@@ -531,6 +532,18 @@ cc_test(
     deps = [
         "//litert/c:litert_layout",
         "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "cuda_buffer_host_cache_test",
+    srcs = [
+        "cuda_buffer_host_cache.h",
+        "cuda_buffer_host_cache_test.cc",
+        "logits_snapshot.h",
+    ],
+    deps = [
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -717,10 +730,12 @@ cc_test(
     deps = [
         ":dispatch_api",
         "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
         "//litert/c:litert_tensor_buffer_requirements",
         "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/cc:litert_buffer_ref",
         "//litert/core/model",
@@ -756,10 +771,12 @@ cc_test(
     deps = [
         ":dispatch_api",
         "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
         "//litert/c:litert_tensor_buffer_requirements",
         "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/cc:litert_buffer_ref",
         "//litert/compiler/cc:litert_model",
