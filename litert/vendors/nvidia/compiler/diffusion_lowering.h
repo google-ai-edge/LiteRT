@@ -64,7 +64,8 @@ inline bool DiffusionPolicyRequested() {
 // one with the older plan.
 //   1: initial diffusion lowering (N3-N7b)
 //   2: default power-of-two pre/post shift (k=4) on FP16 products (N6b)
-inline constexpr int kDiffusionLoweringVersion = 2;
+//   3: FLOAT16 constant through DEQUANTIZE folded into FC products (N9)
+inline constexpr int kDiffusionLoweringVersion = 3;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -489,6 +490,42 @@ inline float HalfBitsToFloat(uint16_t bits) {
   float value;
   std::memcpy(&value, &result, sizeof(value));
   return value;
+}
+
+// What AcceptsFloat16ConstantDequantize needs to know of a DEQUANTIZE op.
+struct Float16ConstantDequantizeFacts {
+  // The input is a compile-time constant of FLOAT16 with no quantization
+  // parameters.
+  bool input_constant = false;
+  bool input_float16 = false;
+  bool input_unquantized = false;
+  // The output is unquantized FLOAT32.
+  bool output_float32 = false;
+  bool output_unquantized = false;
+  // Static shapes of input and output (empty when unranked).
+  std::vector<int64_t> input_dims;
+  std::vector<int64_t> output_dims;
+};
+
+// Whether DEQUANTIZE widens an unquantized FLOAT16 constant to FLOAT32 of the
+// same positive static shape. Taken under the diffusion policy only: a
+// FULLY_CONNECTED whose weights are that output multiplies directly on the
+// FLOAT16 constant so no FP32 copy reaches the plan, while any other consumer
+// casts lazily to the activation type.
+inline bool AcceptsFloat16ConstantDequantize(
+    bool diffusion_policy, const Float16ConstantDequantizeFacts& facts) {
+  if (!diffusion_policy || !facts.input_constant || !facts.input_float16 ||
+      !facts.input_unquantized || !facts.output_float32 ||
+      !facts.output_unquantized || facts.input_dims.empty() ||
+      facts.input_dims != facts.output_dims) {
+    return false;
+  }
+  for (int64_t dim : facts.input_dims) {
+    if (dim <= 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Whether `scales` can scale a dequantize: every one finite and above zero.

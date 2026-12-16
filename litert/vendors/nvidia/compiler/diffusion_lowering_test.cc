@@ -747,5 +747,67 @@ TEST(BlockScalesTest, UsableWhenFiniteAndPositive) {
       BlockScalesAreUsable({std::numeric_limits<float>::quiet_NaN(), 1.0f}));
 }
 
+Float16ConstantDequantizeFacts Fp16ConstDequant(std::vector<int64_t> dims = {
+                                                    9728, 2560}) {
+  Float16ConstantDequantizeFacts facts;
+  facts.input_constant = true;
+  facts.input_float16 = true;
+  facts.input_unquantized = true;
+  facts.output_float32 = true;
+  facts.output_unquantized = true;
+  facts.input_dims = dims;
+  facts.output_dims = std::move(dims);
+  return facts;
+}
+
+TEST(Float16ConstantDequantizeTest, TakenUnderDiffusionForStaticFp16Const) {
+  EXPECT_TRUE(AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant()));
+  EXPECT_TRUE(
+      AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant({2560, 9728})));
+  EXPECT_TRUE(AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant({2560})));
+  EXPECT_TRUE(
+      AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant({1, 16, 32})));
+}
+
+TEST(Float16ConstantDequantizeTest, DeclinedOutsideDiffusionOrValidForm) {
+  // Other policies.
+  EXPECT_FALSE(AcceptsFloat16ConstantDequantize(false, Fp16ConstDequant()));
+  {
+    auto f = Fp16ConstDequant();
+    f.input_constant = false;
+    EXPECT_FALSE(AcceptsFloat16ConstantDequantize(true, f));
+  }
+  {
+    auto f = Fp16ConstDequant();
+    f.input_float16 = false;
+    EXPECT_FALSE(AcceptsFloat16ConstantDequantize(true, f));
+  }
+  {
+    auto f = Fp16ConstDequant();
+    f.input_unquantized = false;
+    EXPECT_FALSE(AcceptsFloat16ConstantDequantize(true, f));
+  }
+  {
+    auto f = Fp16ConstDequant();
+    f.output_float32 = false;
+    EXPECT_FALSE(AcceptsFloat16ConstantDequantize(true, f));
+  }
+  {
+    auto f = Fp16ConstDequant();
+    f.output_unquantized = false;
+    EXPECT_FALSE(AcceptsFloat16ConstantDequantize(true, f));
+  }
+  {
+    auto f = Fp16ConstDequant({9728, 2560});
+    f.output_dims = {2560, 9728};
+    EXPECT_FALSE(AcceptsFloat16ConstantDequantize(true, f));
+  }
+  EXPECT_FALSE(AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant({})));
+  EXPECT_FALSE(
+      AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant({-1, 2560})));
+  EXPECT_FALSE(
+      AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant({0, 2560})));
+}
+
 }  // namespace
 }  // namespace litert::nvidia

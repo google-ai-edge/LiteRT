@@ -4889,9 +4889,45 @@ Expected<bool> IsQuantizeSupported(const Op& op) {
       op.Outputs()[0], /*allow_per_channel=*/op.Inputs()[0].HasWeights());
 }
 
+// DEQUANTIZE(FLOAT16 constant without quantization -> FLOAT32, same static
+// shape), under the diffusion partition policy only
+// (AcceptsFloat16ConstantDequantize).
+Expected<bool> IsDiffusionFloat16ConstantDequantize(const Op& op) {
+  if (op.Inputs().size() != 1 || op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor input = op.Inputs()[0];
+  const Tensor output = op.Outputs()[0];
+  LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticRankedTensor(input));
+  LITERT_ASSIGN_OR_RETURN(bool output_static, IsStaticTensorRtTensor(output));
+  if (!input_static || !output_static) {
+    return false;
+  }
+  Float16ConstantDequantizeFacts facts;
+  facts.input_constant = input.HasWeights();
+  facts.input_float16 = input.ElementType() == litert::ElementType::Float16;
+  facts.input_unquantized = input.QTypeId() == kLiteRtQuantizationNone;
+  facts.output_float32 = output.ElementType() == litert::ElementType::Float32;
+  facts.output_unquantized = output.QTypeId() == kLiteRtQuantizationNone;
+  LITERT_ASSIGN_OR_RETURN(auto input_type, input.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto output_type, output.RankedTensorType());
+  for (auto dim : input_type.Layout().Dimensions()) {
+    facts.input_dims.push_back(dim);
+  }
+  for (auto dim : output_type.Layout().Dimensions()) {
+    facts.output_dims.push_back(dim);
+  }
+  return AcceptsFloat16ConstantDequantize(DiffusionPolicyRequested(), facts);
+}
+
 Expected<bool> IsDequantizeSupported(const Op& op) {
   if (op.Inputs().size() != 1 || op.Outputs().size() != 1) {
     return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool diffusion_fp16,
+                          IsDiffusionFloat16ConstantDequantize(op));
+  if (diffusion_fp16) {
+    return true;
   }
   const Tensor input = op.Inputs()[0];
   LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticRankedTensor(input));
@@ -7160,11 +7196,15 @@ class TensorRtGraphBuilder {
       }
       const auto& output = outputs[i];
       auto it = tensor_map_.find(output.Get());
-      if (it == tensor_map_.end() || it->second == nullptr) {
+      nvinfer1::ITensor* out = nullptr;
+      if (it != tensor_map_.end() && it->second != nullptr) {
+        out = it->second;
+      } else if (dequantized_fp16_constants_.count(output.Get()) != 0) {
+        LITERT_ASSIGN_OR_RETURN(out, GetTensor(output));
+      } else {
         return Error(kLiteRtStatusErrorCompilation,
                      "Subgraph output was not produced by TensorRT network");
       }
-      nvinfer1::ITensor* out = it->second;
       // Prefer a raw boundary-format tensor when one was recorded (cache
       // updates); in FP16 mode otherwise convert the in-network FP16 value
       // back to the tensor's boundary format (int8 for quantized, fp32 for
@@ -9067,6 +9107,19 @@ class TensorRtGraphBuilder {
         lazy != lazy_fanout_slices_.end()) {
       return MaterializeLazyFanoutSlice(tensor, lazy->second);
     }
+    if (auto it = dequantized_fp16_constants_.find(tensor.Get());
+        it != dequantized_fp16_constants_.end()) {
+      // A non-FC consumer (or subgraph output) reads a diffusion-policy
+      // DEQUANTIZE(FLOAT16 const -> FLOAT32): widen lazily to the activation
+      // type on first use.
+      const nvinfer1::DataType activation_type =
+          Fp16ActivationsEnabled() ? ModeFloatType()
+                                   : nvinfer1::DataType::kFLOAT;
+      LITERT_ASSIGN_OR_RETURN(auto* view,
+                              AddCastTensor(it->second, activation_type));
+      tensor_map_[tensor.Get()] = view;
+      return view;
+    }
     if (!tensor.HasWeights()) {
       return Error(kLiteRtStatusErrorCompilation,
                    "TensorRT tensor is not available");
@@ -9682,6 +9735,18 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerDequantize(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(bool diffusion_fp16,
+                            IsDiffusionFloat16ConstantDequantize(op));
+    if (diffusion_fp16) {
+      LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+      if (input->getType() != nvinfer1::DataType::kHALF) {
+        return Error(
+            kLiteRtStatusErrorCompilation,
+            "Expected a TensorRT FP16 constant for FLOAT16 DEQUANTIZE");
+      }
+      dequantized_fp16_constants_[op.Outputs()[0].Get()] = input;
+      return {};
+    }
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     if (Fp16ActivationsEnabled() &&
         input->getType() != nvinfer1::DataType::kINT8 &&
@@ -14791,6 +14856,19 @@ class TensorRtGraphBuilder {
           native.has_value()) {
         return LowerNativeBlockwiseFullyConnected(op, *native, block_scales);
       }
+    }
+    if (auto it = dequantized_fp16_constants_.find(op.Inputs()[1].Get());
+        it != dequantized_fp16_constants_.end()) {
+      const auto weight_dims = it->second->getDimensions();
+      if (weight_dims.nbDims != 2 || weight_dims.d[1] <= 0) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Dequantized FP16 fully connected weights must be rank-2");
+      }
+      const nvinfer1::DataType product_type = DiffusionGemmDataType();
+      LITERT_ASSIGN_OR_RETURN(auto* weights,
+                              AddCastTensor(it->second, product_type));
+      return LowerDiffusionProductFullyConnected(op, weights, product_type,
+                                                 weight_dims.d[1]);
     }
     if (auto fused = fused_gemv_outputs_.find(op.Get());
         fused != fused_gemv_outputs_.end()) {
@@ -24738,6 +24816,11 @@ class TensorRtGraphBuilder {
   // materialized lazily at each consumer (FindLazySliceFanoutBmmBlocks).
   std::vector<LazyFanoutBmmGroup> lazy_fanout_bmm_groups_;
   std::unordered_map<LiteRtTensor, LazyFanoutSlice> lazy_fanout_slices_;
+  // Output of a diffusion-policy DEQUANTIZE(FLOAT16 const -> FLOAT32) mapped
+  // to the underlying kHALF constant (LowerDequantize / LowerFullyConnected /
+  // GetTensor).
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*>
+      dequantized_fp16_constants_;
   bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode

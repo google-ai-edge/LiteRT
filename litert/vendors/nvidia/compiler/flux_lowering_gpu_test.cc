@@ -44,9 +44,13 @@ using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::ExpandScaledRows;
+using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
+using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
+using ::litert::nvidia::flux_test::Float16FcCase;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kPolicy;
@@ -608,6 +612,110 @@ TEST(FluxLoweringGpuTest, ConvolutionMatchesReference) {
                           ? kFp32RelTol
                           : kFp16RelTol;
     CheckAgainstReference(label, actual, reference, tol);
+  }
+}
+
+// AC C7 (N9): FLOAT16 constant through DEQUANTIZE folded into FULLY_CONNECTED
+// at [9728, 2560] and [2560, 9728] x 256 rows, in fp16 and bf16.
+TEST(FluxLoweringGpuTest, Float16DequantizeFullyConnectedMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr int32_t kBaseRows = 8;
+  for (const Float16FcCase& c : kFloat16FcCases) {
+    Float16DequantizeFullyConnectedGraph graph(c.tokens, c.rows, c.columns);
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < c.columns; ++k) {
+        base_input[static_cast<size_t>(m) * c.columns + k] =
+            0.0625f *
+            static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, c.tokens, c.columns);
+    const std::vector<float> reference =
+        graph.ReferenceFromBaseRows(base_input, kBaseRows);
+
+    ScopedTestEnv act_env(kActivations, nullptr);
+    for (const char* gemm_type : {"fp16", "bf16"}) {
+      const std::string label = std::string(c.name) + " gemm=" + gemm_type;
+      SCOPED_TRACE(label);
+      ScopedTestEnv gemm_env(kGemmType, gemm_type);
+      ASSERT_TRUE(graph.DequantizeSupported());
+      ASSERT_TRUE(graph.FullyConnectedSupported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp16RelTol);
+    }
+  }
+
+  // Biased case.
+  {
+    constexpr int32_t kTokens = 64;
+    constexpr int32_t kRows = 512;
+    constexpr int32_t kColumns = 256;
+    Float16DequantizeFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                               /*with_bias=*/true);
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < kColumns; ++k) {
+        base_input[static_cast<size_t>(m) * kColumns + k] =
+            0.0625f * static_cast<float>(((m * 29 + k * 5) % 17) - 8);
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, kTokens, kColumns);
+    const std::vector<float> reference =
+        graph.ReferenceFromBaseRows(base_input, kBaseRows);
+    ScopedTestEnv act_env(kActivations, nullptr);
+    ScopedTestEnv gemm_env(kGemmType, "fp16");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp16_fc_bias 64x512x256 fp16", actual, reference,
+                          kFp16RelTol);
+  }
+}
+
+// AC C7 (N9): non-FC consumer (ADD) and standalone DEQUANTIZE output receive
+// the exact widened FLOAT32 values.
+TEST(FluxLoweringGpuTest, Float16DequantizeNonFcMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  constexpr int32_t kRows = 64;
+  constexpr int32_t kCols = 128;
+
+  // Non-FC ADD consumer.
+  {
+    Float16DequantizeNonFcGraph graph(kRows, kCols, /*with_add=*/true);
+    std::vector<float> input(static_cast<size_t>(kRows) * kCols);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] = 0.05f * static_cast<float>(static_cast<int>(i % 41) - 20);
+    }
+    const std::vector<float> reference = graph.Reference(&input);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp16_dq_add 64x128", actual, reference, kFp32RelTol);
+  }
+
+  // Standalone DEQUANTIZE subgraph output.
+  {
+    Float16DequantizeNonFcGraph graph(kRows, kCols, /*with_add=*/false);
+    const std::vector<float> reference = graph.Reference();
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp16_dq_standalone 64x128", actual, reference,
+                          kFp32RelTol);
   }
 }
 

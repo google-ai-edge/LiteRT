@@ -39,10 +39,15 @@ using ::litert::nvidia::flux_test::BlockwiseFullyConnectedReference;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::ConvolutionReference;
 using ::litert::nvidia::flux_test::ExpandScaledRows;
+using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
+using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
+using ::litert::nvidia::flux_test::Float16FcCase;
+using ::litert::nvidia::flux_test::Float16FullyConnectedReference;
 using ::litert::nvidia::flux_test::Fp16Bits;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
 using ::litert::nvidia::flux_test::kPolicy;
@@ -142,6 +147,19 @@ TEST(FluxLoweringBuildTest, ReferenceFunctionsMatchHandValues) {
                              /*align_corners=*/false,
                              /*half_pixel_centers=*/true),
       ElementsAre(10.0f, 10.0f, 20.0f, 30.0f, 30.0f));
+
+  // Dense FLOAT16 FC: W = [[0.5, -1.0], [2.0, 0.25]], x = [4.0, 2.0] ->
+  // [0, 8.5]
+  const std::vector<uint16_t> fp16_w = {Fp16Bits(0.5f), Fp16Bits(-1.0f),
+                                        Fp16Bits(2.0f), Fp16Bits(0.25f)};
+  const std::vector<float> fp16_x = {4.0f, 2.0f};
+  const std::vector<float> fp16_bias = {1.5f, -0.5f};
+  EXPECT_THAT(Float16FullyConnectedReference(fp16_x, /*tokens=*/1, /*rows=*/2,
+                                             /*columns=*/2, fp16_w),
+              ElementsAre(0.0f, 8.5f));
+  EXPECT_THAT(Float16FullyConnectedReference(fp16_x, /*tokens=*/1, /*rows=*/2,
+                                             /*columns=*/2, fp16_w, &fp16_bias),
+              ElementsAre(1.5f, 8.0f));
 }
 
 // SQUARED_DIFFERENCE at the transformer shapes builds under the diffusion
@@ -423,6 +441,95 @@ TEST(FluxLoweringBuildTest, FullyConnectedBehindAConvolutionBuilds) {
     ScopedTestEnv activation_mode(kActivations, activations);
     auto built = graph.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  }
+}
+
+// AC C7 (N9): DEQUANTIZE(FLOAT16 const -> FLOAT32) feeding FULLY_CONNECTED is
+// accepted under diffusion only, and folds so no FP32 copy of the weights
+// reaches the plan (plan bytes < 1.25 * O * K * 2).
+TEST(FluxLoweringBuildTest, Float16DequantizeFullyConnectedBuilds) {
+  // Policy gating + C9 (unset -> diffusion -> unset on one graph).
+  {
+    Float16DequantizeFullyConnectedGraph small(/*tokens=*/16, /*rows=*/64,
+                                               /*columns=*/32);
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "all", "gemma4", "qwen3_5"}) {
+      SCOPED_TRACE("policy " + Printable(policy));
+      ScopedTestEnv partition_policy(kPolicy, policy);
+      EXPECT_FALSE(small.DequantizeSupported());
+    }
+    ScopedTestEnv unset_policy(kPolicy, nullptr);
+    EXPECT_FALSE(small.DequantizeSupported());
+    {
+      ScopedTestEnv diff(kPolicy, "diffusion");
+      EXPECT_TRUE(small.DequantizeSupported());
+      EXPECT_TRUE(small.FullyConnectedSupported());
+    }
+    EXPECT_FALSE(small.DequantizeSupported());
+  }
+
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  for (const Float16FcCase& c : kFloat16FcCases) {
+    Float16DequantizeFullyConnectedGraph graph(c.tokens, c.rows, c.columns);
+    const size_t fp16_weight_bytes =
+        static_cast<size_t>(c.rows) * c.columns * sizeof(uint16_t);
+    const size_t max_plan_bytes = fp16_weight_bytes + fp16_weight_bytes / 4;
+    for (const char* gemm_type :
+         {static_cast<const char*>(nullptr), "fp16", "bf16"}) {
+      for (const char* activations :
+           {static_cast<const char*>(nullptr), "0", "bf16"}) {
+        SCOPED_TRACE(std::string(c.name) + " gemm=" + Printable(gemm_type) +
+                     " act=" + Printable(activations));
+        ScopedTestEnv gemm_env(kGemmType, gemm_type);
+        ScopedTestEnv act_env(kActivations, activations);
+        ASSERT_TRUE(graph.DequantizeSupported());
+        ASSERT_TRUE(graph.FullyConnectedSupported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_FALSE(built->engine.empty());
+        EXPECT_LT(built->engine.size(), max_plan_bytes)
+            << "plan_bytes=" << built->engine.size()
+            << " limit=" << max_plan_bytes
+            << " (FP32 copy would be >= " << (fp16_weight_bytes * 2) << ")";
+      }
+    }
+  }
+
+  // With bias and shift=0 / default.
+  Float16DequantizeFullyConnectedGraph biased(/*tokens=*/64, /*rows=*/512,
+                                              /*columns=*/256,
+                                              /*with_bias=*/true);
+  for (const char* shift : {static_cast<const char*>(nullptr), "0"}) {
+    ScopedTestEnv shift_env(kGemmShift, shift);
+    ScopedTestEnv act_env(kActivations, nullptr);
+    auto built = biased.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  }
+}
+
+// Non-FC consumer (ADD), mixed FC+ADD consumer, and standalone DEQUANTIZE
+// output all widen lazily and build across every activation mode.
+TEST(FluxLoweringBuildTest, Float16DequantizeNonFcAndStandaloneBuild) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  Float16DequantizeNonFcGraph add_graph(/*rows=*/32, /*columns=*/64,
+                                        /*with_add=*/true);
+  Float16DequantizeNonFcGraph standalone(/*rows=*/32, /*columns=*/64,
+                                         /*with_add=*/false);
+  Float16DequantizeFullyConnectedGraph mixed(/*tokens=*/16, /*rows=*/32,
+                                             /*columns=*/64,
+                                             /*with_bias=*/false,
+                                             /*also_add_consumer=*/true);
+  for (const char* activations : kActivationModes) {
+    SCOPED_TRACE("activations " + Printable(activations));
+    ScopedTestEnv act_env(kActivations, activations);
+    ASSERT_TRUE(add_graph.DequantizeSupported());
+    ASSERT_TRUE(standalone.DequantizeSupported());
+    auto b1 = add_graph.Build();
+    ASSERT_TRUE(b1.HasValue()) << b1.Error().Message();
+    auto b2 = standalone.Build();
+    ASSERT_TRUE(b2.HasValue()) << b2.Error().Message();
+    auto b3 = mixed.Build();
+    ASSERT_TRUE(b3.HasValue()) << b3.Error().Message();
   }
 }
 

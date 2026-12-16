@@ -752,6 +752,288 @@ class NearestResizeGraph {
   LiteRtOpT* op_ = nullptr;
 };
 
+// Scalar reference for FULLY_CONNECTED over dense FLOAT16 weights [rows, cols]
+// and optional FLOAT32 bias [rows]:
+// input [tokens, cols] -> output [tokens, rows].
+inline std::vector<float> Float16FullyConnectedReference(
+    const std::vector<float>& input, int32_t tokens, int32_t rows,
+    int32_t columns, const std::vector<uint16_t>& weights_fp16,
+    const std::vector<float>* bias = nullptr) {
+  std::vector<float> out(static_cast<size_t>(tokens) * rows, 0.0f);
+  for (int32_t r = 0; r < rows; ++r) {
+    const size_t weight_row = static_cast<size_t>(r) * columns;
+    const double b = bias == nullptr ? 0.0 : static_cast<double>((*bias)[r]);
+    for (int32_t m = 0; m < tokens; ++m) {
+      const float* x = input.data() + static_cast<size_t>(m) * columns;
+      double sum0 = 0.0;
+      double sum1 = 0.0;
+      double sum2 = 0.0;
+      double sum3 = 0.0;
+      int32_t k = 0;
+      for (; k + 3 < columns; k += 4) {
+        sum0 += static_cast<double>(x[k]) *
+                HalfBitsToFloat(weights_fp16[weight_row + k]);
+        sum1 += static_cast<double>(x[k + 1]) *
+                HalfBitsToFloat(weights_fp16[weight_row + k + 1]);
+        sum2 += static_cast<double>(x[k + 2]) *
+                HalfBitsToFloat(weights_fp16[weight_row + k + 2]);
+        sum3 += static_cast<double>(x[k + 3]) *
+                HalfBitsToFloat(weights_fp16[weight_row + k + 3]);
+      }
+      for (; k < columns; ++k) {
+        sum0 += static_cast<double>(x[k]) *
+                HalfBitsToFloat(weights_fp16[weight_row + k]);
+      }
+      out[static_cast<size_t>(m) * rows + r] =
+          static_cast<float>((sum0 + sum1) + (sum2 + sum3) + b);
+    }
+  }
+  return out;
+}
+
+struct Float16FcCase {
+  const char* name;
+  int32_t tokens;
+  int32_t rows;
+  int32_t columns;
+};
+inline constexpr Float16FcCase kFloat16FcCases[] = {
+    {"fp16_fc_9728x2560", 256, 9728, 2560},
+    {"fp16_fc_2560x9728", 256, 2560, 9728},
+};
+
+// A graph of DEQUANTIZE(FLOAT16 const [rows, cols] -> FLOAT32) feeding
+// FULLY_CONNECTED(input [1, tokens, cols], weights [, bias]) -> [1, tokens,
+// rows].
+class Float16DequantizeFullyConnectedGraph {
+ public:
+  Float16DequantizeFullyConnectedGraph(int32_t tokens, int32_t rows,
+                                       int32_t columns, bool with_bias = false,
+                                       bool also_add_consumer = false)
+      : tokens_(tokens),
+        rows_(rows),
+        columns_(columns),
+        with_bias_(with_bias),
+        weights_fp16_(static_cast<size_t>(rows) * columns),
+        bias_(rows) {
+    for (size_t i = 0; i < weights_fp16_.size(); ++i) {
+      weights_fp16_[i] =
+          Fp16Bits(0.01f * static_cast<float>(static_cast<int>(i % 41) - 20));
+    }
+    for (int32_t r = 0; r < rows; ++r) {
+      bias_[r] = 0.0625f * static_cast<float>((r % 17) - 8);
+    }
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& weights_const = graph.EmplaceTensor();
+    weights_const.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat16, {rows, columns}));
+    weights_const.SetName("weights_fp16");
+    SetWeightsFromUnownedBuffer(
+        weights_const.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(weights_fp16_.data()),
+            weights_fp16_.size() * sizeof(uint16_t)));
+
+    auto& weights_fp32 = graph.EmplaceTensor();
+    weights_fp32.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows, columns}));
+    weights_fp32.SetName("weights_fp32");
+
+    auto& dq = graph.EmplaceOp();
+    dq_op_ = &dq;
+    dq.SetOpCode(kLiteRtOpCodeTflDequantize);
+    litert::internal::AttachInput(&weights_const, dq);
+    litert::internal::AttachOutput(&weights_fp32, dq);
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, rows}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& fc = graph.EmplaceOp();
+    fc_op_ = &fc;
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(options));
+    litert::internal::AttachInput(&input, fc);
+    litert::internal::AttachInput(&weights_fp32, fc);
+    if (with_bias) {
+      auto& bias = graph.EmplaceTensor();
+      bias.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows}));
+      bias.SetName("bias");
+      SetWeightsFromUnownedBuffer(
+          bias.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(bias_.data()),
+                              bias_.size() * sizeof(float)));
+      litert::internal::AttachInput(&bias, fc);
+    }
+    litert::internal::AttachOutput(&output, fc);
+
+    if (also_add_consumer) {
+      auto& extra_in = graph.EmplaceTensor();
+      extra_in.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows, columns}));
+      extra_in.SetName("extra_in");
+      graph.Inputs().push_back(&extra_in);
+
+      auto& extra_out = graph.EmplaceTensor();
+      extra_out.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows, columns}));
+      extra_out.SetName("extra_out");
+      graph.Outputs().push_back(&extra_out);
+
+      auto& add = graph.EmplaceOp();
+      add.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::BuiltinOptionsUnion add_opts;
+      add_opts.Set(tflite::AddOptionsT{});
+      litert::internal::SetTflOptions(add, std::move(add_opts));
+      litert::internal::AttachInput(&extra_in, add);
+      litert::internal::AttachInput(&weights_fp32, add);
+      litert::internal::AttachOutput(&extra_out, add);
+    }
+  }
+
+  bool DequantizeSupported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), dq_op_));
+  }
+
+  bool FullyConnectedSupported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), fc_op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> ReferenceFromBaseRows(const std::vector<float>& base,
+                                           int32_t base_rows) const {
+    const std::vector<float> base_dots = Float16FullyConnectedReference(
+        base, base_rows, rows_, columns_, weights_fp16_, /*bias=*/nullptr);
+    return ExpandScaledOutputs(base_dots, base_rows, tokens_, rows_,
+                               with_bias_ ? &bias_ : nullptr);
+  }
+
+ private:
+  int32_t tokens_;
+  int32_t rows_;
+  int32_t columns_;
+  bool with_bias_;
+  std::vector<uint16_t> weights_fp16_;
+  std::vector<float> bias_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* dq_op_ = nullptr;
+  LiteRtOpT* fc_op_ = nullptr;
+};
+
+// A non-FC graph (ADD or standalone output) reading DEQUANTIZE(FLOAT16 const).
+class Float16DequantizeNonFcGraph {
+ public:
+  Float16DequantizeNonFcGraph(int32_t rows, int32_t columns, bool with_add)
+      : rows_(rows),
+        columns_(columns),
+        with_add_(with_add),
+        const_fp16_(static_cast<size_t>(rows) * columns) {
+    for (size_t i = 0; i < const_fp16_.size(); ++i) {
+      const_fp16_[i] =
+          Fp16Bits(0.125f * static_cast<float>(static_cast<int>(i % 33) - 16));
+    }
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+
+    auto& c_fp16 = graph.EmplaceTensor();
+    c_fp16.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat16, {rows, columns}));
+    c_fp16.SetName("const_fp16");
+    SetWeightsFromUnownedBuffer(
+        c_fp16.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(const_fp16_.data()),
+            const_fp16_.size() * sizeof(uint16_t)));
+
+    auto& c_fp32 = graph.EmplaceTensor();
+    c_fp32.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows, columns}));
+    c_fp32.SetName("const_fp32");
+
+    auto& dq = graph.EmplaceOp();
+    dq_op_ = &dq;
+    dq.SetOpCode(kLiteRtOpCodeTflDequantize);
+    litert::internal::AttachInput(&c_fp16, dq);
+    litert::internal::AttachOutput(&c_fp32, dq);
+
+    if (!with_add) {
+      graph.Outputs().push_back(&c_fp32);
+      return;
+    }
+
+    auto& input = graph.EmplaceTensor();
+    input.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows, columns}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows, columns}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& add = graph.EmplaceOp();
+    add.SetOpCode(kLiteRtOpCodeTflAdd);
+    tflite::BuiltinOptionsUnion add_opts;
+    add_opts.Set(tflite::AddOptionsT{});
+    litert::internal::SetTflOptions(add, std::move(add_opts));
+    litert::internal::AttachInput(&input, add);
+    litert::internal::AttachInput(&c_fp32, add);
+    litert::internal::AttachOutput(&output, add);
+  }
+
+  bool DequantizeSupported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), dq_op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> Reference(
+      const std::vector<float>* input = nullptr) const {
+    std::vector<float> out(const_fp16_.size());
+    for (size_t i = 0; i < const_fp16_.size(); ++i) {
+      const float widened = HalfBitsToFloat(const_fp16_[i]);
+      out[i] =
+          (with_add_ && input != nullptr) ? ((*input)[i] + widened) : widened;
+    }
+    return out;
+  }
+
+ private:
+  int32_t rows_;
+  int32_t columns_;
+  bool with_add_;
+  std::vector<uint16_t> const_fp16_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* dq_op_ = nullptr;
+};
+
 }  // namespace litert::nvidia::flux_test
 
 #endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_FLUX_LOWERING_TEST_GRAPHS_H_
