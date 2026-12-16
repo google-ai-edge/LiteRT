@@ -140,9 +140,10 @@ constexpr BenchEnvironment kBenchEnvironments[] = {
     // quantize for the pair and with one per product.
     {"qdq_shared1", kFp8QdqShared, "1", BlockWeightKind::kFp8StaticQdq, true},
     {"qdq_shared2", kFp8QdqShared, "2", BlockWeightKind::kFp8StaticQdq, true},
-    // Candidates: per-row dynamic E4M3FN activation quantization on direct
-    // per-row FP8 products, one quantize per input (1) or per product (2).
-    {"fp8_dyn1", kFp8DynamicInputs, "1", BlockWeightKind::kFp8PerRow, true},
+    // Dynamic E4M3FN activation quantization on direct per-row FP8 products
+    // is default 1 (base); fp8_dyn0 rolls back and fp8_dyn2 uses one quantize
+    // per product.
+    {"fp8_dyn0", kFp8DynamicInputs, "0", BlockWeightKind::kFp8PerRow, true},
     {"fp8_dyn2", kFp8DynamicInputs, "2", BlockWeightKind::kFp8PerRow, true},
     // Candidate W5-int8: per-token dynamic INT8 x per-row INT8 products, on
     // every eligible FC (1) or shared-input FCs only (2), for all weight kinds.

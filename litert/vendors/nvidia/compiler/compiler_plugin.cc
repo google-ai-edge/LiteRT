@@ -876,9 +876,9 @@ std::string BuildCompilerSdkVersion() {
       // one TensorRT quantize for the chain (1) or one per product (2)
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED",
-      // =1 or =2: per-row dynamic E4M3FN activation quantization on direct FP8
-      // constant FCs without a static Q/DQ chain, with one TensorRT quantize
-      // per input tensor (1) or one per product (2) (diffusion_lowering.h).
+      // =0 (default 1; =2 private quantize per product): disable per-row
+      // dynamic E4M3FN activation quantization on direct FP8 constant FCs
+      // without a static Q/DQ chain (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS",
       // =1 or =2: per-token dynamic INT8 x per-row INT8 products on eligible
       // direct FP8 and FLOAT16-dequantize FCs under diffusion + FP32

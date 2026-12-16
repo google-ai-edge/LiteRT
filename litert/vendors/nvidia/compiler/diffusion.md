@@ -14,7 +14,7 @@ lowering unchanged.
 When `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set:
 
 - **SDK version string**: appends `diffusion-schema=<n>` (currently
-  `kDiffusionLoweringVersion = 11` in `diffusion_lowering.h`) to the compiler
+  `kDiffusionLoweringVersion = 12` in `diffusion_lowering.h`) to the compiler
   plugin SDK version so compilation caches separate plans across lowering
   revisions. Other policies omit this suffix.
 - **Activations default to FP32 (opt-in BF16)**: when
@@ -122,7 +122,7 @@ the compiler plugin's opt-in cache-key switch list
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS` | enabled (on) | `0` to disable | Subgraphs with a `CONV_2D` that computes in FP16 (`FP16_CONV` on), FP32 activations | Enabled by default (schema v11), see "FP16 Islands" below: the values between FP16 convolutions stay FP16, the statistics of op-by-op norms stay FP32. Set to `0` to roll back; 16-bit activations, `FP16_CONV=0`, and a subgraph without such a convolution leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS` | unset (off) | `1` to enable | Subgraphs with a `CONV_2D`, FP32 activations | Candidate, see "NCHW Twins" below: the NHWC tensors between convolutions are held in NCHW, so that no transpose layer surrounds a convolution. Any other value, 16-bit activations, and a subgraph without a convolution leave the plan unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED` | unset (off) | `1` or `2` to enable | Per-tensor symmetric FP8 `QUANTIZE -> DEQUANTIZE` whose `DEQUANTIZE` feeds several direct `FLOAT8_E4M3FN` constant FCs and nothing else, where `FP8_QDQ` is on | Candidate, see "Shared FP8 Q/DQ" below: each of the FCs is fused as a single-consumer chain is, with one TensorRT quantize for the chain (`1`) or one per FC (`2`). Any other value, `FP8_QDQ=0`, 16-bit activations, and a chain with any other reader leave the plan unchanged. |
-| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` | unset (off) | `1` or `2` to enable | Direct `FLOAT8_E4M3FN` constant FCs with runtime `FLOAT32` input and no static FP8 Q/DQ chain, FP32/BF16 activations | Candidate, see "Dynamic Per-Row FP8 Inputs" below: dynamically quantizes each activation row by `s = max(max|x_row| / 448, 1e-12)` into TensorRT Q/DQ FP8 matmul with unit activation scale and rescales output rows by `s`, with one TensorRT quantize per input tensor (`1`) or one per FC (`2`). Any other value, FP16 activations, static Q/DQ chains, or other policies leave the plan unchanged. |
+| `LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` | `1` (on) | `0` to disable, `1` or `2` | Direct `FLOAT8_E4M3FN` constant FCs with runtime `FLOAT32` input and no static FP8 Q/DQ chain, FP32/BF16 activations | Enabled by default as `1` (schema v12), see "Dynamic Per-Row FP8 Inputs" below: dynamically quantizes each activation row by `s = max(max|x_row| / 448, 1e-12)` into TensorRT Q/DQ FP8 matmul with unit activation scale and rescales output rows by `s`, with one TensorRT quantize per input tensor (`1`) or one per FC (`2`). Set to `0` to roll back; FP16 activations, static Q/DQ chains, and other policies are unchanged. |
 | `LITERT_NVIDIA_TENSORRT_DIFFUSION_INT8_PRODUCTS` | unset (off) | `1` or `2` to enable | Constant direct `FLOAT8_E4M3FN` or `FLOAT16`-behind-`DEQUANTIZE` FCs with at least `2^16` weight elements, runtime `FLOAT32` input, FP32 activations | Candidate, see "Dynamic INT8 Products" below: host-requantizes weights per row to symmetric INT8 `[-127, 127]`, dynamically quantizes each activation row by `a = max(max|x_row| / 127, 1e-12)` once per input tensor, and runs TensorRT Q/DQ INT8 matmul (`1`: all eligible FCs; `2`: shared-input FCs only). Takes precedence over FP8 lowerings; bypasses preceding static FP8 Q/DQ pairs when every consumer is taken. |
 
 ### FP16 Islands (default on, schema v11)
@@ -242,13 +242,12 @@ fused chain the compile log reports, with or without the switch,
 fused, the products fused into them, and the chains with more than one
 product. The switch does not change `kDiffusionLoweringVersion`.
 
-### Dynamic Per-Row FP8 Inputs (candidate, default off)
+### Dynamic Per-Row FP8 Inputs (default `1`, schema v12)
 
-Direct `FLOAT8_E4M3FN` constant `FULLY_CONNECTED` ops exported without static
-activation `QUANTIZE -> DEQUANTIZE` pairs (per-row weight scales only) lower on
-the FP16 weight-dequantize path by default. With
-`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS` set to `1` or `2` (under
-diffusion with FP32 or BF16 activations), each direct FP8 FC with a runtime
+By default under diffusion with FP32 or BF16 activations (schema v12;
+`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS=0` rolls back to the FP16
+weight-dequantize path, `=2` adds one quantize per FC), each direct
+`FLOAT8_E4M3FN` constant `FULLY_CONNECTED` with a runtime
 unquantized `FLOAT32` input and no preceding `FLOAT8_E4M3FN` `DEQUANTIZE`
 dynamically quantizes each token row in `kFLOAT`:
 
@@ -262,8 +261,8 @@ dynamically quantizes each token row in `kFLOAT`:
 - `out = product * s` before unflatten, cast, bias, and fused activation.
 
 When engaged, the compile log reports
-`diffusion FP8 dynamic inputs: inputs=<n> quantizes=<q> fused_fcs=<m>`. The
-switch does not change `kDiffusionLoweringVersion`.
+`diffusion FP8 dynamic inputs: inputs=<n> quantizes=<q> fused_fcs=<m>`.
+Promoted to default `1` in `kDiffusionLoweringVersion = 12`.
 
 ### Dynamic INT8 Products (candidate, default off)
 
@@ -361,8 +360,8 @@ MLP-in reading one pair) and an environment set next to the diffusion policy
 (`base`: none; `aux0`: `LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=0`; `half`:
 `LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=1`; `shift0`: `GEMM_SHIFT=0`; for the
 static form also `qdq_shared1` and `qdq_shared2`: `FP8_QDQ_SHARED=1` and
-`=2`; for `fp8_per_row` also `fp8_dyn1` and `fp8_dyn2`:
-`FP8_DYNAMIC_INPUTS=1` and `=2`; and for all three weight kinds `int8` and
+`=2`; for `fp8_per_row` also `fp8_dyn0` (`FP8_DYNAMIC_INPUTS=0` rollback) and
+`fp8_dyn2` (`=2`; `base` uses default `=1`); and for all three weight kinds `int8` and
 `int8_shared`: `INT8_PRODUCTS=1` and `=2`). For each case it prints
 `FLUX_BENCH_BUILD`
 (plan bytes, build time),

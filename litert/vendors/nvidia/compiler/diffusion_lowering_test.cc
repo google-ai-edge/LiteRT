@@ -1454,9 +1454,10 @@ TEST(Fp8QdqTest, SharedChainNeedsEveryDequantizeUseToBeAProduct) {
   EXPECT_TRUE(accepts(single, "1"));
 }
 
-// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: candidate, off unless
-// "1" or "2", under diffusion + FP32/BF16 activations only.
-TEST(Fp8DynamicInputsTest, PlannedOnlyUnderDiffusionFullRangeWithOneOrTwo) {
+// LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: default "1" under
+// diffusion + FP32/BF16 activations; "0" rolls back; "2" unchanged; FP16
+// activations and other policies decline.
+TEST(Fp8DynamicInputsTest, DefaultOneUnderDiffusionFullRangeWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp8DynamicInputsEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS");
   using Mode = DiffusionFp8DynamicInputs;
@@ -1470,23 +1471,26 @@ TEST(Fp8DynamicInputsTest, PlannedOnlyUnderDiffusionFullRangeWithOneOrTwo) {
   const DiffusionActivations bf16 = DiffusionActivations::kBf16;
   const DiffusionActivations fp16 = DiffusionActivations::kFp16;
   const Case cases[] = {
-      {"diffusion", fp32, nullptr, Mode::kOff},
-      {"diffusion", fp32, "", Mode::kOff},
-      {"diffusion", fp32, "0", Mode::kOff},
+      {"diffusion", fp32, nullptr, Mode::kOneQuantize},
+      {"diffusion", fp32, "", Mode::kOneQuantize},
       {"diffusion", fp32, "1", Mode::kOneQuantize},
       {"diffusion", fp32, "2", Mode::kQuantizePerProduct},
+      {"diffusion", fp32, "0", Mode::kOff},
+      {"diffusion", fp32, "true", Mode::kOneQuantize},
+      {"diffusion", bf16, nullptr, Mode::kOneQuantize},
       {"diffusion", bf16, "1", Mode::kOneQuantize},
       {"diffusion", bf16, "2", Mode::kQuantizePerProduct},
-      {"diffusion", fp32, "3", Mode::kOff},
-      {"diffusion", fp32, "true", Mode::kOff},
-      {"diffusion", fp32, " 1", Mode::kOff},
+      {"diffusion", bf16, "0", Mode::kOff},
+      {"diffusion", fp16, nullptr, Mode::kOff},
       {"diffusion", fp16, "1", Mode::kOff},
       {"diffusion", fp16, "2", Mode::kOff},
+      {nullptr, fp32, nullptr, Mode::kOff},
       {nullptr, fp32, "1", Mode::kOff},
-      {"", fp32, "1", Mode::kOff},
+      {"", fp32, nullptr, Mode::kOff},
+      {"all", fp32, nullptr, Mode::kOff},
       {"all", fp32, "1", Mode::kOff},
       {"safe", fp32, "2", Mode::kOff},
-      {"gemma4", fp32, "1", Mode::kOff},
+      {"gemma4", fp32, nullptr, Mode::kOff},
   };
   for (const Case& c : cases) {
     EXPECT_EQ(PlanDiffusionFp8DynamicInputs(c.policy, c.activations, c.env),
@@ -1502,18 +1506,22 @@ TEST(Fp8DynamicInputsTest, AcceptsOnlyRuntimeUnquantizedFloatWithoutStaticQdq) {
   valid.input_unquantized = true;
   valid.has_static_qdq_chain = false;
   const DiffusionActivations fp32 = DiffusionActivations::kFloat32;
-  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, "1", valid));
-  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, "2", valid));
-  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kBf16,
-                                      "1", valid));
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "3", "true"}) {
-    EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, off, valid));
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "2", "true"}) {
+    EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", fp32, on, valid));
   }
+  EXPECT_TRUE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kBf16,
+                                      nullptr, valid));
+  EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", fp32, "0", valid));
+  EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kBf16,
+                                       "0", valid));
+  EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kFp16,
+                                       nullptr, valid));
   EXPECT_FALSE(AcceptsFp8DynamicInputs("diffusion", DiffusionActivations::kFp16,
                                        "1", valid));
   for (const char* pol :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(AcceptsFp8DynamicInputs(pol, fp32, nullptr, valid));
     EXPECT_FALSE(AcceptsFp8DynamicInputs(pol, fp32, "1", valid));
   }
   {
@@ -1820,8 +1828,8 @@ TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
 // The number diffusion.md and the plugin's version string state: a change of
 // the default plan of a graph under the policy moves all three.
 TEST(DiffusionPolicyTest, LoweringVersionIsTheDocumentedOne) {
-  EXPECT_EQ(kDiffusionLoweringVersion, 11);
-  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=11");
+  EXPECT_EQ(kDiffusionLoweringVersion, 12);
+  EXPECT_EQ(SdkVersionForPolicy("sdk", "diffusion"), "sdk diffusion-schema=12");
 }
 
 // An EMBEDDING_LOOKUP of the form PlanDiffusionEmbeddingLookup takes: INT32

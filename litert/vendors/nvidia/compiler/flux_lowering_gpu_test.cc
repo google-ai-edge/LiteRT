@@ -862,6 +862,10 @@ TEST(FluxLoweringGpuTest, Float16DequantizeNonFcMatchesReference) {
 TEST(FluxLoweringGpuTest, DirectFp8FullyConnectedMatchesReference) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
+  // Tests the weight-dequantize GEMM_TYPE=fp16/bf16 path (=0 rollback) against
+  // the unquantized-activation reference; default dynamic FP8 inputs are
+  // verified by Fp8DynamicInputsMatchReference below.
+  ScopedTestEnv dyn_env(kFp8DynamicInputs, "0");
   constexpr int32_t kBaseRows = 8;
   for (const DirectFp8FcCase& c : kDirectFp8FcCases) {
     std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
@@ -1451,9 +1455,9 @@ TEST(FluxLoweringGpuTest, Fp8DynamicInputsMatchReference) {
     ASSERT_TRUE(graph.Supported());
     const std::vector<float> reference =
         graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
-    for (const char* mode : {"1", "2"}) {
+    for (const char* mode : {static_cast<const char*>(nullptr), "1", "2"}) {
       const std::string label =
-          std::string("fp8_dyn_1x3072x3072x1536 mode=") + mode;
+          std::string("fp8_dyn_1x3072x3072x1536 mode=") + Printable(mode);
       SCOPED_TRACE(label);
       ScopedTestEnv dyn_env(kFp8DynamicInputs, mode);
       auto built = graph.Build();
@@ -1473,9 +1477,9 @@ TEST(FluxLoweringGpuTest, Fp8DynamicInputsMatchReference) {
     ASSERT_TRUE(graph.AllOpsSupported());
     const std::vector<float> reference =
         graph.DynamicReferenceRepeatedBaseRows(base_input, kBaseRows);
-    for (const char* mode : {"1", "2"}) {
+    for (const char* mode : {static_cast<const char*>(nullptr), "1", "2"}) {
       const std::string label =
-          std::string("fp8_dyn_4x3072x3072x1536 mode=") + mode;
+          std::string("fp8_dyn_4x3072x3072x1536 mode=") + Printable(mode);
       SCOPED_TRACE(label);
       ScopedTestEnv dyn_env(kFp8DynamicInputs, mode);
       auto built = graph.Build();
@@ -2185,11 +2189,34 @@ TEST(FluxLoweringGpuTest, KnownAnswerFp16ConstantFc) {
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerTensorFc) {
-  RunKnownAnswerCase("ka_fc_fp8_w_pertensor", /*gate=*/true);
+  // Known-answer outputs were captured without dynamic FP8 activation
+  // quantization: gate the =0 rollback at 1e-3 and report the default (=1)
+  // dynamic FP8 path with engine info.
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, "0");
+    RunKnownAnswerCase("ka_fc_fp8_w_pertensor", /*gate=*/true, " fp8_dyn=0");
+  }
+  if (IsSkipped()) return;
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+    ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+    RunKnownAnswerCase("ka_fc_fp8_w_pertensor", /*gate=*/false,
+                       " fp8_dyn=default", /*dump_engine_info=*/true);
+  }
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8WeightPerChannelFc) {
-  RunKnownAnswerCase("ka_fc_fp8_w_perchannel", /*gate=*/true);
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, "0");
+    RunKnownAnswerCase("ka_fc_fp8_w_perchannel", /*gate=*/true, " fp8_dyn=0");
+  }
+  if (IsSkipped()) return;
+  {
+    ScopedTestEnv dyn_env(kFp8DynamicInputs, nullptr);
+    ScopedTestEnv info_env("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO", "1");
+    RunKnownAnswerCase("ka_fc_fp8_w_perchannel", /*gate=*/false,
+                       " fp8_dyn=default", /*dump_engine_info=*/true);
+  }
 }
 
 TEST(FluxLoweringGpuTest, KnownAnswerFp8QdqStaticFc) {

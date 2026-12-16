@@ -76,7 +76,8 @@ inline bool DiffusionPolicyRequested() {
 //   9: fused FP8 static activation Q/DQ matmuls by default (N14)
 //  10: EMBEDDING_LOOKUP over FLOAT32 and INT8 tables as TensorRT layers (M1)
 //  11: FP16 islands between FP16 convolutions by default (W1a)
-inline constexpr int kDiffusionLoweringVersion = 11;
+//  12: per-row dynamic FP8 activation quantization (=1) by default (W4-dyn)
+inline constexpr int kDiffusionLoweringVersion = 12;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -971,18 +972,20 @@ inline bool AcceptsFp8QdqActivation(const char* policy,
          !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
 }
 
-// Candidate switch (off unless "1" or "2"): on a direct FLOAT8_E4M3FN
-// constant FULLY_CONNECTED with FLOAT32 input and no static FP8 Q/DQ chain,
-// dynamically quantizes each activation row into E4M3FN using its per-row
-// maximum (s = max(max|x_row| / 448, 1e-12)), runs the product in TensorRT's
-// Q/DQ FP8 matmul topology with unit activation scale, and rescales each
-// output row by s before bias and fused activation.
-//   "1": one TensorRT quantize (and row scale) per distinct input tensor,
-//        with a private dequantize per product.
+// Optimization switch (default "1" under diffusion + FP32/BF16 activations;
+// "0" rolls back): on a direct FLOAT8_E4M3FN constant FULLY_CONNECTED with
+// FLOAT32 input and no static FP8 Q/DQ chain, dynamically quantizes each
+// activation row into E4M3FN using its per-row maximum
+// (s = max(max|x_row| / 448, 1e-12)), runs the product in TensorRT's Q/DQ FP8
+// matmul topology with unit activation scale, and rescales each output row by
+// s before bias and fused activation.
+//   unset / "" / "1": one TensorRT quantize (and row scale) per distinct input
+//        tensor, with a private dequantize per product.
 //   "2": one row scale per distinct input tensor, and a private quantize
 //        and dequantize per product.
-// Acts only under the diffusion policy with FP32 or BF16 activations; any
-// other value, FP16 activations, or another policy leaves the plan unchanged.
+//   "0": off (rolls back to the FP16 weight-dequantize path).
+// Acts only under the diffusion policy with FP32 or BF16 activations; FP16
+// activations and other policies return kOff.
 inline constexpr char kDiffusionFp8DynamicInputsEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS";
 
@@ -999,17 +1002,19 @@ inline DiffusionFp8DynamicInputs PlanDiffusionFp8DynamicInputs(
     const char* policy, DiffusionActivations activations,
     const char* env_value) {
   if (!IsDiffusionPartitionPolicy(policy) ||
-      !SupportsDiffusionFullRangeActivations(activations) ||
-      env_value == nullptr) {
+      !SupportsDiffusionFullRangeActivations(activations)) {
     return DiffusionFp8DynamicInputs::kOff;
   }
-  if (std::strcmp(env_value, "1") == 0) {
+  if (env_value == nullptr || env_value[0] == '\0') {
     return DiffusionFp8DynamicInputs::kOneQuantize;
+  }
+  if (std::strcmp(env_value, "0") == 0) {
+    return DiffusionFp8DynamicInputs::kOff;
   }
   if (std::strcmp(env_value, "2") == 0) {
     return DiffusionFp8DynamicInputs::kQuantizePerProduct;
   }
-  return DiffusionFp8DynamicInputs::kOff;
+  return DiffusionFp8DynamicInputs::kOneQuantize;
 }
 
 struct Fp8DynamicInputFacts {
