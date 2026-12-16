@@ -1,0 +1,494 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Runs TensorRT-RTX plans built for single-op graphs of the shapes of a FLUX.2
+// export under the diffusion partition policy on a GPU and compares each output
+// with its scalar C++ reference (acceptance criterion C3c):
+//   max|actual - ref| <= 1e-5 * max|ref|  for FP32 compute,
+//   max|actual - ref| <= 3e-2 * max|ref|  for 16-bit compute.
+//
+// Run on a GPU host with the TensorRT-RTX library on the path:
+//   LD_LIBRARY_PATH=<sdk>/lib flux_lowering_gpu_test
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/compiler/flux_lowering_test_graphs.h"
+#include "litert/vendors/nvidia/tensorrt_logger.h"
+#include "NvInfer.h"
+
+namespace {
+
+using ::litert::nvidia::TensorRtBuildResult;
+using ::litert::nvidia::TensorRtLogger;
+using ::litert::nvidia::flux_test::BlockwiseCase;
+using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
+using ::litert::nvidia::flux_test::ConvolutionGraph;
+using ::litert::nvidia::flux_test::ExpandScaledRows;
+using ::litert::nvidia::flux_test::kActivationModes;
+using ::litert::nvidia::flux_test::kActivations;
+using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kGemmType;
+using ::litert::nvidia::flux_test::kPolicy;
+using ::litert::nvidia::flux_test::kResizeCases;
+using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
+using ::litert::nvidia::flux_test::NearestResizeGraph;
+using ::litert::nvidia::flux_test::Printable;
+using ::litert::nvidia::flux_test::ResizeCase;
+using ::litert::nvidia::flux_test::ScopedTestEnv;
+using ::litert::nvidia::flux_test::SquaredDifferenceCase;
+using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
+
+constexpr float kFp32RelTol = 1e-5f;
+constexpr float kFp16RelTol = 3e-2f;
+
+bool IsFp32ActivationModeUnderDiffusion(const char* activations) {
+  return activations == nullptr || std::strcmp(activations, "0") == 0;
+}
+
+class DeviceBuffer {
+ public:
+  DeviceBuffer() = default;
+  ~DeviceBuffer() { Reset(); }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  DeviceBuffer(DeviceBuffer&& other) noexcept : ptr_(other.ptr_) {
+    other.ptr_ = nullptr;
+  }
+  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      ptr_ = other.ptr_;
+      other.ptr_ = nullptr;
+    }
+    return *this;
+  }
+
+  cudaError_t Allocate(size_t bytes) {
+    Reset();
+    return cudaMalloc(&ptr_, bytes);
+  }
+
+  void* data() const { return ptr_; }
+
+ private:
+  void Reset() {
+    if (ptr_ != nullptr) {
+      EXPECT_EQ(cudaFree(ptr_), cudaSuccess);
+      ptr_ = nullptr;
+    }
+  }
+
+  void* ptr_ = nullptr;
+};
+
+class CudaStream {
+ public:
+  CudaStream() = default;
+  ~CudaStream() {
+    if (stream_ != nullptr) {
+      EXPECT_EQ(cudaStreamDestroy(stream_), cudaSuccess);
+    }
+  }
+  CudaStream(const CudaStream&) = delete;
+  CudaStream& operator=(const CudaStream&) = delete;
+
+  cudaError_t Create() { return cudaStreamCreate(&stream_); }
+  cudaStream_t get() const { return stream_; }
+
+ private:
+  cudaStream_t stream_ = nullptr;
+};
+
+size_t TensorVolume(const nvinfer1::Dims& dims) {
+  if (dims.nbDims <= 0) return 0;
+  size_t volume = 1;
+  for (int i = 0; i < dims.nbDims; ++i) {
+    if (dims.d[i] < 0) return 0;
+    volume *= static_cast<size_t>(dims.d[i]);
+  }
+  return volume;
+}
+
+void RunFloatEngine(const TensorRtBuildResult& built,
+                    const std::vector<std::vector<float>>& inputs,
+                    size_t output_elements, std::vector<float>* output) {
+  ASSERT_EQ(built.input_names.size(), inputs.size());
+  ASSERT_EQ(built.output_names.size(), 1u);
+
+  TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(built.engine.data(), built.engine.size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  std::vector<DeviceBuffer> device_inputs(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const char* name = built.input_names[i].c_str();
+    ASSERT_EQ(engine->getTensorDataType(name), nvinfer1::DataType::kFLOAT)
+        << "input " << name;
+    ASSERT_EQ(TensorVolume(engine->getTensorShape(name)), inputs[i].size())
+        << "input " << name;
+    const size_t bytes = inputs[i].size() * sizeof(float);
+    ASSERT_EQ(device_inputs[i].Allocate(bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(device_inputs[i].data(), inputs[i].data(), bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(context->setTensorAddress(name, device_inputs[i].data()));
+  }
+
+  const char* output_name = built.output_names[0].c_str();
+  ASSERT_EQ(engine->getTensorDataType(output_name), nvinfer1::DataType::kFLOAT)
+      << "output " << output_name;
+  ASSERT_EQ(TensorVolume(engine->getTensorShape(output_name)), output_elements)
+      << "output " << output_name;
+  DeviceBuffer device_output;
+  const size_t output_bytes = output_elements * sizeof(float);
+  ASSERT_EQ(device_output.Allocate(output_bytes), cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress(output_name, device_output.data()));
+
+  CudaStream stream;
+  ASSERT_EQ(stream.Create(), cudaSuccess);
+  ASSERT_TRUE(context->enqueueV3(stream.get()));
+  ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+  output->assign(output_elements, 0.0f);
+  ASSERT_EQ(cudaMemcpy(output->data(), device_output.data(), output_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+}
+
+void CheckAgainstReference(const std::string& label,
+                           const std::vector<float>& actual,
+                           const std::vector<float>& reference,
+                           float rel_tolerance) {
+  ASSERT_EQ(actual.size(), reference.size()) << label;
+  size_t non_finite = 0;
+  float max_abs_ref = 0.0f;
+  float max_abs_err = 0.0f;
+  size_t worst_idx = 0;
+  for (size_t i = 0; i < reference.size(); ++i) {
+    max_abs_ref = std::max(max_abs_ref, std::fabs(reference[i]));
+    if (!std::isfinite(actual[i])) {
+      ++non_finite;
+      continue;
+    }
+    const float err = std::fabs(actual[i] - reference[i]);
+    if (err > max_abs_err) {
+      max_abs_err = err;
+      worst_idx = i;
+    }
+  }
+  const float rel_err = max_abs_ref > 0.0f ? max_abs_err / max_abs_ref : 0.0f;
+  std::printf(
+      "FLUX_GPU_CHECK case=\"%s\" max_abs_ref=%.6g max_abs_err=%.6g "
+      "rel_err=%.6g limit=%.6g non_finite=%zu\n",
+      label.c_str(), max_abs_ref, max_abs_err, rel_err, rel_tolerance,
+      non_finite);
+  std::fflush(stdout);
+
+  EXPECT_EQ(non_finite, 0u) << label;
+  EXPECT_GT(max_abs_ref, 0.0f) << label;
+  EXPECT_LE(max_abs_err, rel_tolerance * max_abs_ref)
+      << label << " worst_idx=" << worst_idx << " actual=" << actual[worst_idx]
+      << " ref=" << reference[worst_idx];
+}
+
+// Alternating signs across adjacent spatial pixels so any wrong coordinate
+// mapping misses by at least 2.0 (> 50% of the range), failing even under the
+// 16-bit tolerance.
+std::vector<float> MakeResizeInput(int32_t in_h, int32_t in_w,
+                                   int32_t channels) {
+  std::vector<float> input(static_cast<size_t>(in_h) * in_w * channels);
+  const bool small = static_cast<size_t>(in_h) * in_w * channels <= 256;
+  for (int32_t h = 0; h < in_h; ++h) {
+    for (int32_t w = 0; w < in_w; ++w) {
+      const float sign = ((h + w) % 2 == 0) ? 1.0f : -1.0f;
+      const size_t base = (static_cast<size_t>(h) * in_w + w) * channels;
+      for (int32_t c = 0; c < channels; ++c) {
+        if (small) {
+          input[base + c] =
+              sign * (1.0f + 0.125f * static_cast<float>(h * in_w * channels +
+                                                         w * channels + c));
+        } else {
+          input[base + c] =
+              sign * (1.0f + 0.0625f * static_cast<float>(
+                                           (h * 67 + w * 13 + c * 5) % 49));
+        }
+      }
+    }
+  }
+  return input;
+}
+
+TEST(FluxLoweringGpuTest, SquaredDifferenceMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  for (const SquaredDifferenceCase& c : kSquaredDifferenceCases) {
+    SquaredDifferenceGraph graph(c.tokens, c.channels);
+    std::vector<float> a(static_cast<size_t>(c.tokens) * c.channels);
+    for (int32_t t = 0; t < c.tokens; ++t) {
+      for (int32_t ch = 0; ch < c.channels; ++ch) {
+        a[static_cast<size_t>(t) * c.channels + ch] =
+            0.05f * static_cast<float>(((t * 131 + ch * 17) % 257) - 128);
+      }
+    }
+    std::vector<float> b(c.tokens);
+    for (int32_t t = 0; t < c.tokens; ++t) {
+      b[t] = 0.05f * static_cast<float>(((t * 29 + 7) % 65) - 32);
+    }
+    const std::vector<float> reference = graph.Reference(a, b);
+
+    for (const char* activations : kActivationModes) {
+      const std::string label =
+          std::string("sqdiff ") + c.name + " act=" + Printable(activations);
+      SCOPED_TRACE(label);
+      ScopedTestEnv activation_mode(kActivations, activations);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {a, b}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      const float tol = IsFp32ActivationModeUnderDiffusion(activations)
+                            ? kFp32RelTol
+                            : kFp16RelTol;
+      CheckAgainstReference(label, actual, reference, tol);
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, ResizeNearestNeighborMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  struct OptionPair {
+    const char* name;
+    bool align_corners;
+    bool half_pixel_centers;
+  };
+  constexpr OptionPair kOptions[] = {
+      {"neither", false, false},
+      {"half_pixel", false, true},
+      {"align_corners", true, false},
+  };
+
+  // All three option mappings on 32x32x512 -> 64x64x512 and odd 5x3x4 -> 7x5x4.
+  struct Shape {
+    const char* name;
+    int32_t in_h;
+    int32_t in_w;
+    int32_t channels;
+    int32_t out_h;
+    int32_t out_w;
+  };
+  constexpr Shape kOptionShapes[] = {
+      {"32->64", 32, 32, 512, 64, 64},
+      {"odd_5x3->7x5", 5, 3, 4, 7, 5},
+  };
+  for (const Shape& s : kOptionShapes) {
+    const std::vector<float> input =
+        MakeResizeInput(s.in_h, s.in_w, s.channels);
+    for (const OptionPair& opt : kOptions) {
+      const std::string label =
+          std::string("resize ") + s.name + " " + opt.name + " act=<unset>";
+      SCOPED_TRACE(label);
+      ScopedTestEnv activation_mode(kActivations, nullptr);
+      NearestResizeGraph graph(s.in_h, s.in_w, s.channels, s.out_h, s.out_w,
+                               opt.align_corners, opt.half_pixel_centers);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      const std::vector<float> reference = graph.Reference(input);
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      CheckAgainstReference(label, actual, reference, kFp32RelTol);
+    }
+  }
+
+  // Remaining real image decoder shapes (64->128 and 128->256, half_pixel).
+  for (size_t i = 1; i < sizeof(kResizeCases) / sizeof(kResizeCases[0]); ++i) {
+    const ResizeCase& c = kResizeCases[i];
+    const std::string label = std::string("resize ") + c.name + " act=<unset>";
+    SCOPED_TRACE(label);
+    ScopedTestEnv activation_mode(kActivations, nullptr);
+    const std::vector<float> input =
+        MakeResizeInput(c.in_h, c.in_w, c.channels);
+    NearestResizeGraph graph(c.in_h, c.in_w, c.channels, c.out_h, c.out_w,
+                             c.align_corners, c.half_pixel_centers);
+    ASSERT_TRUE(graph.Supported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    const std::vector<float> reference = graph.Reference(input);
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference(label, actual, reference, kFp32RelTol);
+  }
+
+  // 16-bit activation modes on the 32->64 image decoder resize.
+  {
+    const ResizeCase& c = kResizeCases[0];
+    const std::vector<float> input =
+        MakeResizeInput(c.in_h, c.in_w, c.channels);
+    NearestResizeGraph graph(c.in_h, c.in_w, c.channels, c.out_h, c.out_w,
+                             c.align_corners, c.half_pixel_centers);
+    const std::vector<float> reference = graph.Reference(input);
+    for (const char* activations : {"0", "1", "bf16"}) {
+      const std::string label =
+          std::string("resize ") + c.name + " act=" + Printable(activations);
+      SCOPED_TRACE(label);
+      ScopedTestEnv activation_mode(kActivations, activations);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      std::vector<float> actual;
+      RunFloatEngine(*built, {input}, reference.size(), &actual);
+      ASSERT_FALSE(HasFatalFailure());
+      const float tol = IsFp32ActivationModeUnderDiffusion(activations)
+                            ? kFp32RelTol
+                            : kFp16RelTol;
+      CheckAgainstReference(label, actual, reference, tol);
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, BlockwiseInt4FullyConnectedMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr int32_t kBaseRows = 8;
+  for (const BlockwiseCase& c : kBlockwiseCases) {
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < c.columns; ++k) {
+        base_input[static_cast<size_t>(m) * c.columns + k] =
+            0.0625f *
+            static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, c.tokens, c.columns);
+    const std::vector<float> reference =
+        graph.ReferenceFromBaseRows(base_input, kBaseRows);
+
+    for (const char* gemm_type : {"fp16", "bf16"}) {
+      for (const char* activations :
+           {static_cast<const char*>(nullptr), "bf16"}) {
+        const std::string label = std::string("int4_fc ") + c.name +
+                                  " block=" + std::to_string(c.block) +
+                                  " gemm=" + gemm_type +
+                                  " act=" + Printable(activations);
+        SCOPED_TRACE(label);
+        ScopedTestEnv activation_mode(kActivations, activations);
+        ScopedTestEnv product_type(kGemmType, gemm_type);
+        ASSERT_TRUE(graph.Supported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        std::vector<float> actual;
+        RunFloatEngine(*built, {input}, reference.size(), &actual);
+        ASSERT_FALSE(HasFatalFailure());
+        CheckAgainstReference(label, actual, reference, kFp16RelTol);
+      }
+    }
+  }
+}
+
+TEST(FluxLoweringGpuTest, BlockwiseInt4FullyConnectedWithBiasMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr int32_t kTokens = 256;
+  constexpr int32_t kRows = 1024;
+  constexpr int32_t kColumns = 2560;
+  constexpr int32_t kBlock = 128;
+  constexpr int32_t kBaseRows = 8;
+  BlockwiseFullyConnectedGraph graph(kTokens, kRows, kColumns, kBlock,
+                                     /*with_bias=*/true);
+  std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+  for (int32_t m = 0; m < kBaseRows; ++m) {
+    for (int32_t k = 0; k < kColumns; ++k) {
+      base_input[static_cast<size_t>(m) * kColumns + k] =
+          0.0625f *
+          static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+    }
+  }
+  const std::vector<float> input =
+      ExpandScaledRows(base_input, kBaseRows, kTokens, kColumns);
+  const std::vector<float> reference =
+      graph.ReferenceFromBaseRows(base_input, kBaseRows);
+
+  ScopedTestEnv activation_mode(kActivations, nullptr);
+  for (const char* gemm_type : {"fp16", "bf16"}) {
+    const std::string label =
+        std::string("int4_fc_bias 256x1024x2560 b128 gemm=") + gemm_type;
+    SCOPED_TRACE(label);
+    ScopedTestEnv product_type(kGemmType, gemm_type);
+    ASSERT_TRUE(graph.Supported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference(label, actual, reference, kFp16RelTol);
+  }
+}
+
+// Verifies both N7a (conv runs accurately across every activation mode) and N7b
+// (unset activations under diffusion compute in FP32, matching the reference
+// within 1e-5).
+TEST(FluxLoweringGpuTest, ConvolutionMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr int32_t kSize = 32;
+  constexpr int32_t kInChannels = 32;
+  constexpr int32_t kOutChannels = 512;
+  ConvolutionGraph graph(kSize, kInChannels, kOutChannels);
+  std::vector<float> input(static_cast<size_t>(kSize) * kSize * kInChannels);
+  for (int32_t h = 0; h < kSize; ++h) {
+    for (int32_t w = 0; w < kSize; ++w) {
+      for (int32_t c = 0; c < kInChannels; ++c) {
+        input[(static_cast<size_t>(h) * kSize + w) * kInChannels + c] =
+            0.0625f * static_cast<float>(((h * 37 + w * 19 + c * 7) % 33) - 16);
+      }
+    }
+  }
+  const std::vector<float> reference = graph.ConvReference(input);
+
+  for (const char* activations : kActivationModes) {
+    const std::string label =
+        std::string("conv2d 32x32x32->512 act=") + Printable(activations);
+    SCOPED_TRACE(label);
+    ScopedTestEnv activation_mode(kActivations, activations);
+    ASSERT_TRUE(graph.ConvolutionSupported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    const float tol = IsFp32ActivationModeUnderDiffusion(activations)
+                          ? kFp32RelTol
+                          : kFp16RelTol;
+    CheckAgainstReference(label, actual, reference, tol);
+  }
+}
+
+}  // namespace

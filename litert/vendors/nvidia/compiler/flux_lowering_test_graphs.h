@@ -1,0 +1,755 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_FLUX_LOWERING_TEST_GRAPHS_H_
+#define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_FLUX_LOWERING_TEST_GRAPHS_H_
+
+// Single-op graphs of the shapes of a FLUX.2 export, and what each op
+// computes as plain loops, for the tests of the diffusion partition policy:
+// flux_lowering_build_test builds plans for the graphs and checks the loops
+// against hand values; flux_lowering_gpu_test runs the plans on a device and
+// compares them with the loops.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "litert/c/internal/litert_compiler_context.h"
+#include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_code.h"
+#include "litert/cc/litert_buffer_ref.h"
+#include "litert/compiler/cc/litert_model.h"
+#include "litert/core/model/model.h"
+#include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
+#include "litert/vendors/nvidia/windows_compat.h"
+#include "tflite/schema/schema_generated.h"
+
+namespace litert::nvidia::flux_test {
+
+// Sets or clears an environment variable for a scope and restores the prior
+// value on exit.
+class ScopedTestEnv {
+ public:
+  ScopedTestEnv(const char* name, const char* value) : name_(name) {
+    if (const char* current = std::getenv(name); current != nullptr) {
+      previous_ = current;
+    }
+    if (value == nullptr) {
+      unsetenv(name_.c_str());
+    } else {
+      setenv(name_.c_str(), value, 1);
+    }
+  }
+  ~ScopedTestEnv() {
+    if (previous_.has_value()) {
+      setenv(name_.c_str(), previous_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  ScopedTestEnv(const ScopedTestEnv&) = delete;
+  ScopedTestEnv& operator=(const ScopedTestEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> previous_;
+};
+
+inline constexpr char kPolicy[] = "LITERT_NVIDIA_TENSORRT_PARTITION_POLICY";
+inline constexpr char kActivations[] =
+    "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS";
+inline constexpr char kGemmType[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE";
+
+// The values of LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS: FP32 activations,
+// FP16, BF16, and unset (null).
+inline constexpr const char* kActivationModes[] = {"0", "1", "bf16", nullptr};
+
+inline std::string Printable(const char* value) {
+  return value == nullptr ? "<unset>" : value;
+}
+
+// The bits of the FLOAT16 nearest to `value`, for zero and the normal values
+// the tests use as scales.
+inline uint16_t Fp16Bits(float value) {
+  if (value == 0.0f) {
+    return 0;
+  }
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint32_t sign = (bits >> 16) & 0x8000;
+  const uint32_t exponent = ((bits >> 23) & 0xFF) - 112;
+  uint32_t half = sign | (exponent << 10) | ((bits & 0x7FFFFF) >> 13);
+  const uint32_t rest = bits & 0x1FFF;
+  if (rest > 0x1000 || (rest == 0x1000 && (half & 1))) {
+    ++half;
+  }
+  return static_cast<uint16_t>(half);
+}
+
+// Signed INT4 at element `index` of TFLite packed bytes (low nibble first).
+inline int8_t Int4At(const std::vector<uint8_t>& packed, size_t index) {
+  const uint8_t byte = packed[index / 2];
+  const uint8_t nibble = (index % 2 == 0) ? (byte & 0x0Fu) : (byte >> 4);
+  return static_cast<int8_t>(nibble >= 8 ? static_cast<int>(nibble) - 16
+                                         : static_cast<int>(nibble));
+}
+
+// Scalar reference for FULLY_CONNECTED over blockwise INT4 weights [rows, cols]
+// with FLOAT16 scales [rows, cols / block] and optional bias [rows]:
+// input [tokens, cols] -> output [tokens, rows].
+inline std::vector<float> BlockwiseFullyConnectedReference(
+    const std::vector<float>& input, int32_t tokens, int32_t rows,
+    int32_t columns, int32_t block, const std::vector<uint8_t>& packed,
+    const std::vector<uint16_t>& scales_fp16,
+    const std::vector<float>* bias = nullptr) {
+  const int32_t blocks_per_row = columns / block;
+  std::vector<float> out(static_cast<size_t>(tokens) * rows, 0.0f);
+  for (int32_t r = 0; r < rows; ++r) {
+    const size_t weight_row = static_cast<size_t>(r) * columns;
+    const size_t scale_row = static_cast<size_t>(r) * blocks_per_row;
+    const double b = bias == nullptr ? 0.0 : static_cast<double>((*bias)[r]);
+    for (int32_t m = 0; m < tokens; ++m) {
+      const float* x = input.data() + static_cast<size_t>(m) * columns;
+      double sum0 = 0.0;
+      double sum1 = 0.0;
+      double sum2 = 0.0;
+      double sum3 = 0.0;
+      for (int32_t blk = 0; blk < blocks_per_row; ++blk) {
+        const double scale =
+            static_cast<double>(HalfBitsToFloat(scales_fp16[scale_row + blk]));
+        const int32_t k0 = blk * block;
+        double block_sum0 = 0.0;
+        double block_sum1 = 0.0;
+        double block_sum2 = 0.0;
+        double block_sum3 = 0.0;
+        int32_t k = 0;
+        for (; k + 3 < block; k += 4) {
+          const size_t idx = weight_row + k0 + k;
+          block_sum0 += static_cast<double>(x[k0 + k]) * Int4At(packed, idx);
+          block_sum1 +=
+              static_cast<double>(x[k0 + k + 1]) * Int4At(packed, idx + 1);
+          block_sum2 +=
+              static_cast<double>(x[k0 + k + 2]) * Int4At(packed, idx + 2);
+          block_sum3 +=
+              static_cast<double>(x[k0 + k + 3]) * Int4At(packed, idx + 3);
+        }
+        for (; k < block; ++k) {
+          block_sum0 += static_cast<double>(x[k0 + k]) *
+                        Int4At(packed, weight_row + k0 + k);
+        }
+        sum0 += block_sum0 * scale;
+        sum1 += block_sum1 * scale;
+        sum2 += block_sum2 * scale;
+        sum3 += block_sum3 * scale;
+      }
+      out[static_cast<size_t>(m) * rows + r] =
+          static_cast<float>((sum0 + sum1) + (sum2 + sum3) + b);
+    }
+  }
+  return out;
+}
+
+// Repeats `base_rows` distinct rows of length `columns` into `tokens` rows by
+// multiplying each copy by an exact binary factor from `row_scales`, so the
+// GPU runs the full [1, tokens, columns] matrix while the scalar reference
+// only needs the dot products of the `base_rows` rows.
+inline constexpr std::array<float, 8> kRowRepeatScales = {
+    1.0f, -1.0f, 0.5f, -0.5f, 1.5f, -1.5f, 0.25f, -0.25f};
+
+inline std::vector<float> ExpandScaledRows(const std::vector<float>& base,
+                                           int32_t base_rows, int32_t tokens,
+                                           int32_t columns) {
+  std::vector<float> full(static_cast<size_t>(tokens) * columns);
+  for (int32_t m = 0; m < tokens; ++m) {
+    const float scale =
+        kRowRepeatScales[(m / base_rows) %
+                         static_cast<int32_t>(kRowRepeatScales.size())];
+    const float* src =
+        base.data() + static_cast<size_t>(m % base_rows) * columns;
+    float* dst = full.data() + static_cast<size_t>(m) * columns;
+    for (int32_t k = 0; k < columns; ++k) {
+      dst[k] = scale * src[k];
+    }
+  }
+  return full;
+}
+
+inline std::vector<float> ExpandScaledOutputs(
+    const std::vector<float>& base_dots, int32_t base_rows, int32_t tokens,
+    int32_t rows, const std::vector<float>* bias = nullptr) {
+  std::vector<float> full(static_cast<size_t>(tokens) * rows);
+  for (int32_t m = 0; m < tokens; ++m) {
+    const double scale =
+        kRowRepeatScales[(m / base_rows) %
+                         static_cast<int32_t>(kRowRepeatScales.size())];
+    const float* src =
+        base_dots.data() + static_cast<size_t>(m % base_rows) * rows;
+    float* dst = full.data() + static_cast<size_t>(m) * rows;
+    for (int32_t r = 0; r < rows; ++r) {
+      const double b = bias == nullptr ? 0.0 : static_cast<double>((*bias)[r]);
+      dst[r] = static_cast<float>(scale * static_cast<double>(src[r]) + b);
+    }
+  }
+  return full;
+}
+
+// Scalar reference for 3x3 SAME stride-1 NHWC CONV_2D with bias:
+// input [1, size, size, in_c], filter [out_c, 3, 3, in_c], bias [out_c].
+inline std::vector<float> ConvolutionReference(const std::vector<float>& input,
+                                               int32_t size,
+                                               int32_t in_channels,
+                                               int32_t out_channels,
+                                               const std::vector<float>& filter,
+                                               const std::vector<float>& bias) {
+  std::vector<float> out(static_cast<size_t>(size) * size * out_channels, 0.0f);
+  for (int32_t oh = 0; oh < size; ++oh) {
+    for (int32_t ow = 0; ow < size; ++ow) {
+      float* dst =
+          out.data() + (static_cast<size_t>(oh) * size + ow) * out_channels;
+      for (int32_t oc = 0; oc < out_channels; ++oc) {
+        double sum = static_cast<double>(bias[oc]);
+        const float* f_oc =
+            filter.data() + static_cast<size_t>(oc) * 9 * in_channels;
+        for (int32_t kh = 0; kh < 3; ++kh) {
+          const int32_t ih = oh + kh - 1;
+          if (ih < 0 || ih >= size) continue;
+          for (int32_t kw = 0; kw < 3; ++kw) {
+            const int32_t iw = ow + kw - 1;
+            if (iw < 0 || iw >= size) continue;
+            const float* x =
+                input.data() +
+                (static_cast<size_t>(ih) * size + iw) * in_channels;
+            const float* f =
+                f_oc + static_cast<size_t>(kh * 3 + kw) * in_channels;
+            for (int32_t ic = 0; ic < in_channels; ++ic) {
+              sum += static_cast<double>(x[ic]) * static_cast<double>(f[ic]);
+            }
+          }
+        }
+        dst[oc] = static_cast<float>(sum);
+      }
+    }
+  }
+  return out;
+}
+
+// Scalar reference for SQUARED_DIFFERENCE([1, tokens, channels], [1, tokens,
+// 1]).
+inline std::vector<float> SquaredDifferenceReference(
+    const std::vector<float>& a, const std::vector<float>& b, int32_t tokens,
+    int32_t channels) {
+  std::vector<float> out(static_cast<size_t>(tokens) * channels);
+  for (int32_t t = 0; t < tokens; ++t) {
+    const double rhs = static_cast<double>(b[t]);
+    const size_t base = static_cast<size_t>(t) * channels;
+    for (int32_t c = 0; c < channels; ++c) {
+      const double diff = static_cast<double>(a[base + c]) - rhs;
+      out[base + c] = static_cast<float>(diff * diff);
+    }
+  }
+  return out;
+}
+
+// TFLite reference GetNearestNeighbor index (float formula of
+// tflite/kernels/internal/reference/resize_nearest_neighbor.h).
+inline int32_t TfLiteNearestSourceIndex(int32_t out_index, int32_t in_size,
+                                        int32_t out_size, bool align_corners,
+                                        bool half_pixel_centers) {
+  const float scale = (align_corners && out_size > 1)
+                          ? (in_size - 1) / static_cast<float>(out_size - 1)
+                          : in_size / static_cast<float>(out_size);
+  const float offset = half_pixel_centers ? 0.5f : 0.0f;
+  const float coord = (static_cast<float>(out_index) + offset) * scale;
+  int32_t idx =
+      std::min(align_corners ? static_cast<int32_t>(std::round(coord))
+                             : static_cast<int32_t>(std::floor(coord)),
+               in_size - 1);
+  if (half_pixel_centers) {
+    idx = std::max<int32_t>(0, idx);
+  }
+  return idx;
+}
+
+// Scalar reference for NHWC RESIZE_NEAREST_NEIGHBOR:
+// input [1, in_h, in_w, channels] -> output [1, out_h, out_w, channels].
+inline std::vector<float> NearestResizeReference(
+    const std::vector<float>& input, int32_t in_h, int32_t in_w,
+    int32_t channels, int32_t out_h, int32_t out_w, bool align_corners,
+    bool half_pixel_centers) {
+  std::vector<float> out(static_cast<size_t>(out_h) * out_w * channels);
+  for (int32_t oh = 0; oh < out_h; ++oh) {
+    const int32_t ih = TfLiteNearestSourceIndex(oh, in_h, out_h, align_corners,
+                                                half_pixel_centers);
+    for (int32_t ow = 0; ow < out_w; ++ow) {
+      const int32_t iw = TfLiteNearestSourceIndex(
+          ow, in_w, out_w, align_corners, half_pixel_centers);
+      const float* src =
+          input.data() + (static_cast<size_t>(ih) * in_w + iw) * channels;
+      float* dst =
+          out.data() + (static_cast<size_t>(oh) * out_w + ow) * channels;
+      std::copy(src, src + channels, dst);
+    }
+  }
+  return out;
+}
+
+// The projections of the published FLUX.2 klein export: text encoder shards
+// in blocks of 128 over 256 tokens, transformer chunks in blocks of 32 over
+// 256 and 512 tokens.
+struct BlockwiseCase {
+  const char* name;
+  int32_t tokens;
+  int32_t rows;
+  int32_t columns;
+  int32_t block;
+};
+inline constexpr BlockwiseCase kBlockwiseCases[] = {
+    {"text encoder k_proj", 256, 1024, 2560, 128},
+    {"text encoder down_proj", 256, 2560, 9728, 128},
+    {"transformer attention", 256, 3072, 3072, 32},
+    {"transformer single-block out", 512, 3072, 12288, 32},
+};
+
+// The SQUARED_DIFFERENCE shapes of the transformer chunks (variance in
+// decomposed layer norm: [1, tokens, 3072] minus [1, tokens, 1]).
+struct SquaredDifferenceCase {
+  const char* name;
+  int32_t tokens;
+  int32_t channels;
+};
+inline constexpr SquaredDifferenceCase kSquaredDifferenceCases[] = {
+    {"transformer double/final", 256, 3072},
+    {"transformer single", 512, 3072},
+};
+
+// The RESIZE_NEAREST_NEIGHBOR shapes of the image decoder.
+struct ResizeCase {
+  const char* name;
+  int32_t in_h;
+  int32_t in_w;
+  int32_t channels;
+  int32_t out_h;
+  int32_t out_w;
+  bool align_corners;
+  bool half_pixel_centers;
+};
+inline constexpr ResizeCase kResizeCases[] = {
+    {"image decoder 32->64", 32, 32, 512, 64, 64, false, true},
+    {"image decoder 64->128", 64, 64, 512, 128, 128, false, true},
+    {"image decoder 128->256", 128, 128, 256, 256, 256, false, true},
+};
+
+// A graph of one FULLY_CONNECTED over blockwise INT4 weights
+// [rows, columns], with FLOAT16 scales [rows, columns / block]:
+// input [1, tokens, columns] FLOAT32 -> output [1, tokens, rows] FLOAT32.
+class BlockwiseFullyConnectedGraph {
+ public:
+  BlockwiseFullyConnectedGraph(int32_t tokens, int32_t rows, int32_t columns,
+                               int32_t block, bool with_bias = false,
+                               float scale = 0.01f)
+      : tokens_(tokens),
+        rows_(rows),
+        columns_(columns),
+        block_(block),
+        with_bias_(with_bias),
+        packed_((static_cast<size_t>(rows) * columns + 1) / 2),
+        scales_(static_cast<size_t>(rows) * (columns / block)),
+        bias_(rows) {
+    // Every INT4 value, by position.
+    for (size_t i = 0; i < packed_.size(); ++i) {
+      packed_[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+    }
+    for (size_t i = 0; i < scales_.size(); ++i) {
+      scales_[i] = Fp16Bits(scale * static_cast<float>(1 + i % 7));
+    }
+    for (int32_t r = 0; r < rows; ++r) {
+      bias_[r] = 0.0625f * static_cast<float>((r % 17) - 8);
+    }
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& scales = graph.EmplaceTensor();
+    scales.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat16,
+                                        {rows, columns / block}));
+    scales.SetName("weights_scales");
+    SetWeightsFromUnownedBuffer(
+        scales.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(scales_.data()),
+                              scales_.size() * sizeof(uint16_t)));
+
+    auto& weights = graph.EmplaceTensor();
+    weights.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeInt4, {rows, columns}));
+    weights.SetName("weights");
+    SetWeightsFromUnownedBuffer(
+        weights.Weights(),
+        litert::BufferRef<uint8_t>(packed_.data(), packed_.size()));
+    weights.SetQarams(MakeBlockWiseQuantization(&scales, nullptr, block));
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, rows}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& fc = graph.EmplaceOp();
+    op_ = &fc;
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(options));
+    litert::internal::AttachInput(&input, fc);
+    litert::internal::AttachInput(&weights, fc);
+    if (with_bias) {
+      auto& bias = graph.EmplaceTensor();
+      bias.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows}));
+      bias.SetName("bias");
+      SetWeightsFromUnownedBuffer(
+          bias.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(bias_.data()),
+                              bias_.size() * sizeof(float)));
+      litert::internal::AttachInput(&bias, fc);
+    }
+    litert::internal::AttachOutput(&output, fc);
+  }
+
+  bool Supported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> Reference(const std::vector<float>& input) const {
+    return BlockwiseFullyConnectedReference(input, tokens_, rows_, columns_,
+                                            block_, packed_, scales_,
+                                            with_bias_ ? &bias_ : nullptr);
+  }
+
+  // Reference for inputs built with ExpandScaledRows(base, base_rows, tokens,
+  // columns): computes dot products only on the `base_rows` rows, then scales
+  // and adds bias for all `tokens_` rows.
+  std::vector<float> ReferenceFromBaseRows(const std::vector<float>& base,
+                                           int32_t base_rows) const {
+    const std::vector<float> base_dots = BlockwiseFullyConnectedReference(
+        base, base_rows, rows_, columns_, block_, packed_, scales_,
+        /*bias=*/nullptr);
+    return ExpandScaledOutputs(base_dots, base_rows, tokens_, rows_,
+                               with_bias_ ? &bias_ : nullptr);
+  }
+
+ private:
+  int32_t tokens_;
+  int32_t rows_;
+  int32_t columns_;
+  int32_t block_;
+  bool with_bias_;
+  std::vector<uint8_t> packed_;
+  std::vector<uint16_t> scales_;
+  std::vector<float> bias_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* op_ = nullptr;
+};
+
+// A graph of one 3x3 CONV_2D with SAME padding and a bias, FLOAT32 filter,
+// and optionally a FULLY_CONNECTED with FLOAT32 weights over its result:
+// input [1, size, size, in] FLOAT32 -> [1, size, size, out] FLOAT32
+// (-> [1, size, size, units] FLOAT32).
+class ConvolutionGraph {
+ public:
+  ConvolutionGraph(int32_t size, int32_t in_channels, int32_t out_channels,
+                   int32_t fully_connected_units = 0)
+      : size_(size),
+        in_channels_(in_channels),
+        out_channels_(out_channels),
+        filter_(static_cast<size_t>(out_channels) * 9 * in_channels),
+        bias_(out_channels),
+        fc_weights_(static_cast<size_t>(fully_connected_units) * out_channels) {
+    for (size_t i = 0; i < filter_.size(); ++i) {
+      filter_[i] = 0.001f * static_cast<float>(static_cast<int>(i % 41) - 20);
+    }
+    for (int32_t c = 0; c < out_channels; ++c) {
+      bias_[c] = 0.0625f * static_cast<float>((c % 15) - 7);
+    }
+    for (size_t i = 0; i < fc_weights_.size(); ++i) {
+      fc_weights_[i] = 0.01f * static_cast<float>(static_cast<int>(i % 13) - 6);
+    }
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, size, size, in_channels}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& filter = graph.EmplaceTensor();
+    filter.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {out_channels, 3, 3, in_channels}));
+    filter.SetName("filter");
+    SetFloatWeights(filter, filter_);
+    auto& bias = graph.EmplaceTensor();
+    bias.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {out_channels}));
+    bias.SetName("bias");
+    SetFloatWeights(bias, bias_);
+
+    auto& conv_output = graph.EmplaceTensor();
+    conv_output.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                             {1, size, size, out_channels}));
+    conv_output.SetName("conv_output");
+
+    auto& conv = graph.EmplaceOp();
+    conv_ = &conv;
+    conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+    tflite::Conv2DOptionsT conv_options;
+    conv_options.padding = tflite::Padding_SAME;
+    conv_options.stride_w = 1;
+    conv_options.stride_h = 1;
+    conv_options.dilation_w_factor = 1;
+    conv_options.dilation_h_factor = 1;
+    tflite::BuiltinOptionsUnion conv_union;
+    conv_union.Set(std::move(conv_options));
+    litert::internal::SetTflOptions(conv, std::move(conv_union));
+    litert::internal::AttachInput(&input, conv);
+    litert::internal::AttachInput(&filter, conv);
+    litert::internal::AttachInput(&bias, conv);
+    litert::internal::AttachOutput(&conv_output, conv);
+
+    if (fully_connected_units == 0) {
+      graph.Outputs().push_back(&conv_output);
+      return;
+    }
+    auto& fc_weights = graph.EmplaceTensor();
+    fc_weights.SetType(MakeRankedTensorType(
+        kLiteRtElementTypeFloat32, {fully_connected_units, out_channels}));
+    fc_weights.SetName("fc_weights");
+    SetFloatWeights(fc_weights, fc_weights_);
+    auto& output = graph.EmplaceTensor();
+    output.SetType(MakeRankedTensorType(
+        kLiteRtElementTypeFloat32, {1, size, size, fully_connected_units}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+    auto& fc = graph.EmplaceOp();
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion fc_union;
+    fc_union.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(fc_union));
+    litert::internal::AttachInput(&conv_output, fc);
+    litert::internal::AttachInput(&fc_weights, fc);
+    litert::internal::AttachOutput(&output, fc);
+  }
+
+  bool ConvolutionSupported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), conv_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> ConvReference(const std::vector<float>& input) const {
+    return ConvolutionReference(input, size_, in_channels_, out_channels_,
+                                filter_, bias_);
+  }
+
+ private:
+  static void SetFloatWeights(LiteRtTensorT& tensor,
+                              const std::vector<float>& values) {
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(values.data()),
+                              values.size() * sizeof(float)));
+  }
+
+  int32_t size_;
+  int32_t in_channels_;
+  int32_t out_channels_;
+  std::vector<float> filter_;
+  std::vector<float> bias_;
+  std::vector<float> fc_weights_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* conv_ = nullptr;
+};
+
+// A graph of one SQUARED_DIFFERENCE:
+// a [1, tokens, channels] FLOAT32, b [1, tokens, 1] FLOAT32
+// -> output [1, tokens, channels] FLOAT32.
+class SquaredDifferenceGraph {
+ public:
+  SquaredDifferenceGraph(int32_t tokens, int32_t channels)
+      : tokens_(tokens), channels_(channels) {
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& a = graph.EmplaceTensor();
+    a.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, channels}));
+    a.SetName("a");
+    graph.Inputs().push_back(&a);
+
+    auto& b = graph.EmplaceTensor();
+    b.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, 1}));
+    b.SetName("b");
+    graph.Inputs().push_back(&b);
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, channels}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& op = graph.EmplaceOp();
+    op_ = &op;
+    op.SetOpCode(kLiteRtOpCodeTflSquaredDifference);
+    tflite::BuiltinOptionsUnion options;
+    options.Set(tflite::SquaredDifferenceOptionsT{});
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&a, op);
+    litert::internal::AttachInput(&b, op);
+    litert::internal::AttachOutput(&output, op);
+  }
+
+  bool Supported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> Reference(const std::vector<float>& a,
+                               const std::vector<float>& b) const {
+    return SquaredDifferenceReference(a, b, tokens_, channels_);
+  }
+
+ private:
+  int32_t tokens_;
+  int32_t channels_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* op_ = nullptr;
+};
+
+// A graph of one RESIZE_NEAREST_NEIGHBOR:
+// input [1, in_h, in_w, channels] FLOAT32, size [2] INT32 constant
+// -> output [1, out_h, out_w, channels] FLOAT32.
+class NearestResizeGraph {
+ public:
+  NearestResizeGraph(int32_t in_h, int32_t in_w, int32_t channels,
+                     int32_t out_h, int32_t out_w, bool align_corners,
+                     bool half_pixel_centers)
+      : in_h_(in_h),
+        in_w_(in_w),
+        channels_(channels),
+        out_h_(out_h),
+        out_w_(out_w),
+        align_corners_(align_corners),
+        half_pixel_centers_(half_pixel_centers),
+        size_values_{out_h, out_w} {
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, in_h, in_w, channels}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& size = graph.EmplaceTensor();
+    size.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {2}));
+    size.SetName("size");
+    SetWeightsFromUnownedBuffer(
+        size.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(size_values_.data()),
+            size_values_.size() * sizeof(int32_t)));
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                        {1, out_h, out_w, channels}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& op = graph.EmplaceOp();
+    op_ = &op;
+    op.SetOpCode(kLiteRtOpCodeTflResizeNearestNeighbor);
+    tflite::ResizeNearestNeighborOptionsT resize_options;
+    resize_options.align_corners = align_corners;
+    resize_options.half_pixel_centers = half_pixel_centers;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(resize_options));
+    litert::internal::SetTflOptions(op, std::move(options));
+    litert::internal::AttachInput(&input, op);
+    litert::internal::AttachInput(&size, op);
+    litert::internal::AttachOutput(&output, op);
+  }
+
+  bool Supported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> Reference(const std::vector<float>& input) const {
+    return NearestResizeReference(input, in_h_, in_w_, channels_, out_h_,
+                                  out_w_, align_corners_, half_pixel_centers_);
+  }
+
+ private:
+  int32_t in_h_;
+  int32_t in_w_;
+  int32_t channels_;
+  int32_t out_h_;
+  int32_t out_w_;
+  bool align_corners_;
+  bool half_pixel_centers_;
+  std::array<int32_t, 2> size_values_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* op_ = nullptr;
+};
+
+}  // namespace litert::nvidia::flux_test
+
+#endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_FLUX_LOWERING_TEST_GRAPHS_H_
