@@ -43,6 +43,8 @@ using ::litert::nvidia::TensorRtLogger;
 using ::litert::nvidia::flux_test::BlockwiseCase;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
+using ::litert::nvidia::flux_test::DirectFp8FcCase;
+using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
 using ::litert::nvidia::flux_test::ExpandScaledRows;
 using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
 using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
@@ -50,6 +52,7 @@ using ::litert::nvidia::flux_test::Float16FcCase;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
@@ -716,6 +719,77 @@ TEST(FluxLoweringGpuTest, Float16DequantizeNonFcMatchesReference) {
     ASSERT_FALSE(HasFatalFailure());
     CheckAgainstReference("fp16_dq_standalone 64x128", actual, reference,
                           kFp32RelTol);
+  }
+}
+
+// AC C8 (N10): direct FLOAT8_E4M3FN constant FC weights (per-tensor and
+// per-channel along dim 0) at [3072, 3072] and [9216, 3072] x 512 rows, in
+// fp16 and bf16.
+TEST(FluxLoweringGpuTest, DirectFp8FullyConnectedMatchesReference) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  constexpr int32_t kBaseRows = 8;
+  for (const DirectFp8FcCase& c : kDirectFp8FcCases) {
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * c.columns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < c.columns; ++k) {
+        base_input[static_cast<size_t>(m) * c.columns + k] =
+            0.0625f *
+            static_cast<float>(((m * 29 + k * 5 + (k / 17) * 3) % 17) - 8);
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, c.tokens, c.columns);
+    for (bool per_channel : {false, true}) {
+      DirectFp8FullyConnectedGraph graph(c.tokens, c.rows, c.columns,
+                                         per_channel);
+      const std::vector<float> reference =
+          graph.ReferenceFromBaseRows(base_input, kBaseRows);
+      for (const char* gemm_type : {"fp16", "bf16"}) {
+        const std::string label =
+            std::string(c.name) +
+            (per_channel ? " per_channel" : " per_tensor") +
+            " gemm=" + gemm_type;
+        SCOPED_TRACE(label);
+        ScopedTestEnv gemm_env(kGemmType, gemm_type);
+        ASSERT_TRUE(graph.Supported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        std::vector<float> actual;
+        RunFloatEngine(*built, {input}, reference.size(), &actual);
+        ASSERT_FALSE(HasFatalFailure());
+        CheckAgainstReference(label, actual, reference, kFp16RelTol);
+      }
+    }
+  }
+
+  // Biased per-channel FP8 FC.
+  {
+    constexpr int32_t kTokens = 64;
+    constexpr int32_t kRows = 512;
+    constexpr int32_t kColumns = 256;
+    DirectFp8FullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                       /*per_channel=*/true,
+                                       /*with_bias=*/true);
+    std::vector<float> base_input(static_cast<size_t>(kBaseRows) * kColumns);
+    for (int32_t m = 0; m < kBaseRows; ++m) {
+      for (int32_t k = 0; k < kColumns; ++k) {
+        base_input[static_cast<size_t>(m) * kColumns + k] =
+            0.0625f * static_cast<float>(((m * 29 + k * 5) % 17) - 8);
+      }
+    }
+    const std::vector<float> input =
+        ExpandScaledRows(base_input, kBaseRows, kTokens, kColumns);
+    const std::vector<float> reference =
+        graph.ReferenceFromBaseRows(base_input, kBaseRows);
+    ScopedTestEnv gemm_env(kGemmType, "fp16");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::vector<float> actual;
+    RunFloatEngine(*built, {input}, reference.size(), &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    CheckAgainstReference("fp8_fc_bias 64x512x256 per_channel fp16", actual,
+                          reference, kFp16RelTol);
   }
 }
 

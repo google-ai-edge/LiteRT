@@ -741,6 +741,7 @@ bool IsBlockwiseInt4Weights(const Tensor& tensor);
 bool BlockwiseFcPathEnabled();
 std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
     const Op& op, std::vector<float>* block_scales = nullptr);
+Expected<bool> IsDiffusionDirectFp8FullyConnected(const Op& op);
 
 bool IsSupportedFusedActivation(uint32_t activation) {
   using Opt = litert::ActivationFunctionType;
@@ -4210,9 +4211,11 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
   // (LowerNativeBlockwiseFullyConnected), which needs neither 16-bit
   // activations nor a CUDA kernel for the activation rows.
   const bool native_blockwise = NativeBlockwiseFullyConnected(op).has_value();
+  LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                          IsDiffusionDirectFp8FullyConnected(op));
   bool weights_blockwise = native_blockwise;
-  if (!native_blockwise && !weights_float && !weights_quantized &&
-      IsBlockwiseInt4Weights(op.Inputs()[1])) {
+  if (!native_blockwise && !direct_fp8 && !weights_float &&
+      !weights_quantized && IsBlockwiseInt4Weights(op.Inputs()[1])) {
     if (!BlockwiseFcPathEnabled()) {
       LogFullyConnectedReject(op, "blockwise weights need the CUDA GEMV path");
       return false;
@@ -4239,7 +4242,8 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
     }
     weights_blockwise = true;
   }
-  if (!weights_float && !weights_quantized && !weights_blockwise) {
+  if (!weights_float && !weights_quantized && !weights_blockwise &&
+      !direct_fp8) {
     LogFullyConnectedReject(
         op, "weights are neither float nor supported quantized");
     return false;
@@ -4863,6 +4867,72 @@ std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
     *block_scales = std::move(values);
   }
   return match;
+}
+
+// Whether `op` is a FULLY_CONNECTED over direct FLOAT8_E4M3FN constant weights
+// [O, K] under the diffusion partition policy (AcceptsDirectFp8FullyConnected).
+Expected<bool> IsDiffusionDirectFp8FullyConnected(const Op& op) {
+  if (!DiffusionPolicyRequested() || op.Inputs().size() < 2 ||
+      op.Inputs().size() > 3 || op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor weights = op.Inputs()[1];
+  if (weights.ElementType() != litert::ElementType::Float8E4M3FN ||
+      !weights.HasWeights()) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool weights_static, IsStaticRankedTensor(weights));
+  if (!weights_static) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto weights_type, weights.RankedTensorType());
+  DirectFp8FcFacts facts;
+  facts.fp8_constant = true;
+  for (auto dim : weights_type.Layout().Dimensions()) {
+    facts.dims.push_back(dim);
+  }
+  if (facts.dims.size() != 2 || facts.dims[0] <= 0 || facts.dims[1] <= 0) {
+    return false;
+  }
+  const size_t expected_bytes =
+      static_cast<size_t>(facts.dims[0]) * static_cast<size_t>(facts.dims[1]);
+  if (weights.Weights().Bytes().size() != expected_bytes) {
+    return false;
+  }
+  switch (weights.QTypeId()) {
+    case kLiteRtQuantizationPerTensor: {
+      const auto q = weights.PerTensorQuantization();
+      facts.quant_kind = Fp8QuantKind::kPerTensor;
+      facts.scales.push_back(q.scale);
+      facts.zero_points.push_back(q.zero_point);
+      break;
+    }
+    case kLiteRtQuantizationPerChannel: {
+      const auto q = weights.PerChannelQuantization();
+      if (q.scales == nullptr || q.zero_points == nullptr ||
+          q.num_channels != static_cast<uint64_t>(facts.dims[0])) {
+        return false;
+      }
+      facts.quant_kind = Fp8QuantKind::kPerChannel;
+      facts.quantized_dimension = q.quantized_dimension;
+      facts.scales.assign(q.scales, q.scales + q.num_channels);
+      facts.zero_points.assign(q.zero_points, q.zero_points + q.num_channels);
+      break;
+    }
+    default:
+      return false;
+  }
+  facts.input_float32 =
+      op.Inputs()[0].ElementType() == litert::ElementType::Float32;
+  facts.output_float32 =
+      op.Outputs()[0].ElementType() == litert::ElementType::Float32;
+  if (op.Inputs().size() == 3) {
+    const Tensor bias = op.Inputs()[2];
+    LITERT_ASSIGN_OR_RETURN(bool bias_static, IsStaticFloatTensor(bias));
+    facts.bias_ok = bias.HasWeights() && bias_static &&
+                    bias.ElementType() == litert::ElementType::Float32;
+  }
+  return AcceptsDirectFp8FullyConnected(/*diffusion_policy=*/true, facts);
 }
 
 Expected<bool> IsQuantizeSupported(const Op& op) {
@@ -14848,6 +14918,47 @@ class TensorRtGraphBuilder {
                                                product_type, match.columns);
   }
 
+  // FULLY_CONNECTED over direct FLOAT8_E4M3FN constant weights [O, K] under
+  // the diffusion policy (IsDiffusionDirectFp8FullyConnected): rejects any
+  // E4M3FN NaN encoding (0x7F/0xFF) at build time naming the tensor, adds the
+  // kFP8 constant and TensorRT dequantize in the C6 product type (scale type
+  // follows the output type, axis 0 when per channel), and finishes via
+  // LowerDiffusionProductFullyConnected.
+  Expected<void> LowerDirectFp8FullyConnected(const Op& op) {
+    const Tensor weight_tensor = op.Inputs()[1];
+    const auto raw_bytes = weight_tensor.Weights().Bytes();
+    if (const auto nan_index = FindFp8E4M3FnNaNIndex(
+            reinterpret_cast<const uint8_t*>(raw_bytes.data()),
+            raw_bytes.size());
+        nan_index.has_value()) {
+      const std::string tensor_name =
+          weight_tensor.Name().empty()
+              ? "tensor_" + std::to_string(weight_tensor.TensorIndex())
+              : std::string(weight_tensor.Name());
+      return Error(kLiteRtStatusErrorInvalidArgument,
+                   "FP8 fully connected weight tensor '" + tensor_name +
+                       "' contains NaN encoding at element " +
+                       std::to_string(*nan_index));
+    }
+    const nvinfer1::DataType product_type = DiffusionGemmDataType();
+    LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(weight_tensor));
+    if (weights->getType() != nvinfer1::DataType::kFP8) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "FP8 fully connected weights are not a TensorRT FP8 "
+                   "constant");
+    }
+    const auto weight_dims = weights->getDimensions();
+    if (weight_dims.nbDims != 2 || weight_dims.d[1] <= 0) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "FP8 fully connected weights must be rank-2");
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* dequantized,
+        AddDequantizeTensor(weight_tensor, weights, product_type));
+    return LowerDiffusionProductFullyConnected(op, dequantized, product_type,
+                                               weight_dims.d[1]);
+  }
+
   Expected<void> LowerFullyConnected(const Op& op) {
     {
       // First, ahead of every CUDA plugin branch below.
@@ -14869,6 +14980,13 @@ class TensorRtGraphBuilder {
                               AddCastTensor(it->second, product_type));
       return LowerDiffusionProductFullyConnected(op, weights, product_type,
                                                  weight_dims.d[1]);
+    }
+    {
+      LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                              IsDiffusionDirectFp8FullyConnected(op));
+      if (direct_fp8) {
+        return LowerDirectFp8FullyConnected(op);
+      }
     }
     if (auto fused = fused_gemv_outputs_.find(op.Get());
         fused != fused_gemv_outputs_.end()) {

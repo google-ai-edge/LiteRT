@@ -23,7 +23,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,6 +41,9 @@ using ::litert::nvidia::flux_test::BlockwiseFullyConnectedGraph;
 using ::litert::nvidia::flux_test::BlockwiseFullyConnectedReference;
 using ::litert::nvidia::flux_test::ConvolutionGraph;
 using ::litert::nvidia::flux_test::ConvolutionReference;
+using ::litert::nvidia::flux_test::DirectFp8FcCase;
+using ::litert::nvidia::flux_test::DirectFp8FullyConnectedGraph;
+using ::litert::nvidia::flux_test::DirectFp8FullyConnectedReference;
 using ::litert::nvidia::flux_test::ExpandScaledRows;
 using ::litert::nvidia::flux_test::Float16DequantizeFullyConnectedGraph;
 using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
@@ -47,6 +53,7 @@ using ::litert::nvidia::flux_test::Fp16Bits;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
+using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
@@ -63,6 +70,7 @@ using ::litert::nvidia::flux_test::SquaredDifferenceGraph;
 using ::litert::nvidia::flux_test::SquaredDifferenceReference;
 using ::litert::nvidia::flux_test::TfLiteNearestSourceIndex;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 // Packs signed INT4 values two per byte, low nibble first.
 std::vector<uint8_t> PackInt4(const std::vector<int8_t>& values) {
@@ -160,6 +168,19 @@ TEST(FluxLoweringBuildTest, ReferenceFunctionsMatchHandValues) {
   EXPECT_THAT(Float16FullyConnectedReference(fp16_x, /*tokens=*/1, /*rows=*/2,
                                              /*columns=*/2, fp16_w, &fp16_bias),
               ElementsAre(1.5f, 8.0f));
+
+  // Direct FP8 FC: E4M3FN 0x38=1.0, 0xC0=-2.0, 0x40=2.0, 0xB8=-1.0.
+  // row 0: [1.0, -2.0] dot [3.0, 1.0] = 1.0; row 1: [2.0, -1.0] dot = 5.0.
+  const std::vector<uint8_t> fp8_w = {0x38, 0xC0, 0x40, 0xB8};
+  const std::vector<float> fp8_x = {3.0f, 1.0f};
+  EXPECT_THAT(DirectFp8FullyConnectedReference(fp8_x, /*tokens=*/1, /*rows=*/2,
+                                               /*columns=*/2, fp8_w, {0.5f}),
+              ElementsAre(0.5f, 2.5f));
+  const std::vector<float> fp8_bias = {0.25f, -0.5f};
+  EXPECT_THAT(DirectFp8FullyConnectedReference(fp8_x, /*tokens=*/1, /*rows=*/2,
+                                               /*columns=*/2, fp8_w,
+                                               {0.5f, 2.0f}, &fp8_bias),
+              ElementsAre(0.75f, 9.5f));
 }
 
 // SQUARED_DIFFERENCE at the transformer shapes builds under the diffusion
@@ -530,6 +551,116 @@ TEST(FluxLoweringBuildTest, Float16DequantizeNonFcAndStandaloneBuild) {
     ASSERT_TRUE(b2.HasValue()) << b2.Error().Message();
     auto b3 = mixed.Build();
     ASSERT_TRUE(b3.HasValue()) << b3.Error().Message();
+  }
+}
+
+// AC C8 (N10): direct FLOAT8_E4M3FN constant FC weights (per-tensor and
+// per-channel along dim 0) accepted under diffusion only; builds at
+// [3072, 3072] and [9216, 3072] x 512 rows and logs the serialized plan bytes.
+TEST(FluxLoweringBuildTest, DirectFp8FullyConnectedBuilds) {
+  // Policy gating + C9 (unset -> diffusion -> unset).
+  for (bool per_channel : {false, true}) {
+    DirectFp8FullyConnectedGraph small(/*tokens=*/16, /*rows=*/64,
+                                       /*columns=*/32, per_channel);
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "all", "gemma4", "qwen3_5"}) {
+      SCOPED_TRACE(std::string(per_channel ? "per_channel " : "per_tensor ") +
+                   "policy " + Printable(policy));
+      ScopedTestEnv partition_policy(kPolicy, policy);
+      EXPECT_FALSE(small.Supported());
+    }
+    ScopedTestEnv unset_policy(kPolicy, nullptr);
+    EXPECT_FALSE(small.Supported());
+    {
+      ScopedTestEnv diff(kPolicy, "diffusion");
+      EXPECT_TRUE(small.Supported());
+    }
+    EXPECT_FALSE(small.Supported());
+  }
+
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  for (const DirectFp8FcCase& c : kDirectFp8FcCases) {
+    const size_t fp8_bytes = static_cast<size_t>(c.rows) * c.columns;
+    for (bool per_channel : {false, true}) {
+      DirectFp8FullyConnectedGraph graph(c.tokens, c.rows, c.columns,
+                                         per_channel);
+      for (const char* gemm_type : {"fp16", "bf16"}) {
+        const std::string tag = std::string(c.name) +
+                                (per_channel ? " per_channel" : " per_tensor") +
+                                " gemm=" + gemm_type;
+        SCOPED_TRACE(tag);
+        ScopedTestEnv act_env(kActivations, nullptr);
+        ScopedTestEnv gemm_env(kGemmType, gemm_type);
+        ASSERT_TRUE(graph.Supported());
+        auto built = graph.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+        EXPECT_FALSE(built->engine.empty());
+        std::printf(
+            "FLUX_FP8_PLAN_BYTES case=\"%s\" weights_fp8_bytes=%zu "
+            "plan_bytes=%zu ratio=%.3f\n",
+            tag.c_str(), fp8_bytes, built->engine.size(),
+            static_cast<double>(built->engine.size()) /
+                static_cast<double>(fp8_bytes));
+        std::fflush(stdout);
+      }
+    }
+  }
+
+  // Biased + 16-bit activation mode smoke check.
+  DirectFp8FullyConnectedGraph biased(/*tokens=*/32, /*rows=*/256,
+                                      /*columns=*/128, /*per_channel=*/true,
+                                      /*with_bias=*/true);
+  for (const char* activations : kActivationModes) {
+    ScopedTestEnv act_env(kActivations, activations);
+    ASSERT_TRUE(biased.Supported());
+    auto built = biased.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  }
+}
+
+// AC C8 (N10): a NaN encoding (0x7F or 0xFF) in direct FP8 FC weights returns
+// a build-time error status that names the tensor.
+TEST(FluxLoweringBuildTest, DirectFp8FullyConnectedRejectsNaNWeightsAtBuild) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  for (uint8_t nan_code : {uint8_t{0x7F}, uint8_t{0xFF}}) {
+    for (bool per_channel : {false, true}) {
+      SCOPED_TRACE("nan=0x" + std::to_string(nan_code) +
+                   (per_channel ? " per_channel" : " per_tensor"));
+      DirectFp8FullyConnectedGraph graph(/*tokens=*/16, /*rows=*/32,
+                                         /*columns=*/32, per_channel,
+                                         /*with_bias=*/false, std::nullopt,
+                                         /*zero_point=*/0, /*quantized_dim=*/0,
+                                         nan_code);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_FALSE(built.HasValue());
+      EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));
+      EXPECT_THAT(built.Error().Message(), HasSubstr("NaN"));
+    }
+  }
+}
+
+// AC C8 (N10): non-zero zero points, quantized_dimension != 0, and non-finite
+// or non-positive scales are declined by the predicate.
+TEST(FluxLoweringBuildTest, DirectFp8FullyConnectedDeclinesInvalidQuant) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  EXPECT_FALSE(DirectFp8FullyConnectedGraph(16, 32, 32, false, false,
+                                            std::nullopt, /*zero_point=*/1)
+                   .Supported());
+  EXPECT_FALSE(DirectFp8FullyConnectedGraph(16, 32, 32, true, false,
+                                            std::nullopt, /*zero_point=*/-1)
+                   .Supported());
+  EXPECT_FALSE(DirectFp8FullyConnectedGraph(16, 32, 32, true, false,
+                                            std::nullopt, 0,
+                                            /*quantized_dim=*/1)
+                   .Supported());
+  for (float bad : {0.0f, -0.01f, std::numeric_limits<float>::infinity(),
+                    std::numeric_limits<float>::quiet_NaN()}) {
+    EXPECT_FALSE(DirectFp8FullyConnectedGraph(16, 32, 32, false, false, bad)
+                     .Supported());
+    EXPECT_FALSE(
+        DirectFp8FullyConnectedGraph(16, 32, 32, true, false, bad).Supported());
   }
 }
 

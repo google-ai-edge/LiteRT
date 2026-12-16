@@ -16,9 +16,11 @@
 #define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -65,7 +67,8 @@ inline bool DiffusionPolicyRequested() {
 //   1: initial diffusion lowering (N3-N7b)
 //   2: default power-of-two pre/post shift (k=4) on FP16 products (N6b)
 //   3: FLOAT16 constant through DEQUANTIZE folded into FC products (N9)
-inline constexpr int kDiffusionLoweringVersion = 3;
+//   4: direct FLOAT8_E4M3FN constant FC weights (N10)
+inline constexpr int kDiffusionLoweringVersion = 4;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -526,6 +529,91 @@ inline bool AcceptsFloat16ConstantDequantize(
     }
   }
   return true;
+}
+
+// Quantization scheme of direct FLOAT8_E4M3FN FULLY_CONNECTED weights.
+enum class Fp8QuantKind { kNone, kPerTensor, kPerChannel };
+
+// What AcceptsDirectFp8FullyConnected needs to know of a FULLY_CONNECTED op
+// with FLOAT8_E4M3FN constant weights.
+struct DirectFp8FcFacts {
+  // Weight tensor is a compile-time FLOAT8_E4M3FN constant of shape [O, K].
+  bool fp8_constant = false;
+  std::vector<int64_t> dims;
+  Fp8QuantKind quant_kind = Fp8QuantKind::kNone;
+  // Quantized axis when quant_kind == kPerChannel (must be 0, output rows).
+  int32_t quantized_dimension = 0;
+  std::vector<float> scales;
+  std::vector<int64_t> zero_points;
+  // FC input and output are FLOAT32; bias is absent or a FLOAT32 constant.
+  bool input_float32 = false;
+  bool output_float32 = false;
+  bool bias_ok = true;
+};
+
+// Whether FULLY_CONNECTED with direct FLOAT8_E4M3FN constant weights [O, K]
+// is accepted under the diffusion policy: per-tensor symmetric scale or
+// per-row (quantized_dimension == 0, O scales) symmetric scales, every scale
+// finite and positive, every zero point 0, FLOAT32 input/output, bias absent
+// or a FLOAT32 constant.
+inline bool AcceptsDirectFp8FullyConnected(bool diffusion_policy,
+                                           const DirectFp8FcFacts& facts) {
+  if (!diffusion_policy || !facts.fp8_constant || !facts.input_float32 ||
+      !facts.output_float32 || !facts.bias_ok || facts.dims.size() != 2 ||
+      facts.dims[0] <= 0 || facts.dims[1] <= 0) {
+    return false;
+  }
+  size_t expected_scales = 0;
+  switch (facts.quant_kind) {
+    case Fp8QuantKind::kPerTensor:
+      expected_scales = 1;
+      break;
+    case Fp8QuantKind::kPerChannel:
+      if (facts.quantized_dimension != 0) {
+        return false;
+      }
+      expected_scales = static_cast<size_t>(facts.dims[0]);
+      break;
+    case Fp8QuantKind::kNone:
+      return false;
+  }
+  if (facts.scales.size() != expected_scales ||
+      facts.zero_points.size() != expected_scales) {
+    return false;
+  }
+  for (size_t i = 0; i < expected_scales; ++i) {
+    if (!(facts.scales[i] > 0.0f) || !std::isfinite(facts.scales[i]) ||
+        facts.zero_points[i] != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// First index in `bytes` holding an IEEE/OFP8 E4M3FN NaN encoding (0x7F or
+// 0xFF), or nullopt when every byte is finite.
+inline std::optional<size_t> FindFp8E4M3FnNaNIndex(const uint8_t* bytes,
+                                                   size_t size) {
+  for (size_t i = 0; i < size; ++i) {
+    if ((bytes[i] & 0x7Fu) == 0x7Fu) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+// Decodes one E4M3FN byte (1 sign, 4 exponent bias-7, 3 mantissa, no infinity;
+// 0x7F and 0xFF are NaN) to float.
+inline float Fp8E4M3FnBitsToFloat(uint8_t bits) {
+  const uint32_t exp = (bits >> 3) & 0x0Fu;
+  const uint32_t man = bits & 0x07u;
+  if (exp == 15 && man == 7) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  const float magnitude = exp == 0 ? std::ldexp(static_cast<float>(man), -9)
+                                   : std::ldexp(static_cast<float>(8 + man),
+                                                static_cast<int>(exp) - 10);
+  return (bits & 0x80u) != 0 ? -magnitude : magnitude;
 }
 
 // Whether `scales` can scale a dequantize: every one finite and above zero.

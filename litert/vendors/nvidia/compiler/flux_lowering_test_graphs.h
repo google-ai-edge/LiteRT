@@ -1034,6 +1034,184 @@ class Float16DequantizeNonFcGraph {
   LiteRtOpT* dq_op_ = nullptr;
 };
 
+// Scalar reference for FULLY_CONNECTED over direct FLOAT8_E4M3FN weights
+// [rows, cols] with per-tensor (scales.size() == 1) or per-row
+// (scales.size() == rows) symmetric scales and optional FLOAT32 bias [rows].
+inline std::vector<float> DirectFp8FullyConnectedReference(
+    const std::vector<float>& input, int32_t tokens, int32_t rows,
+    int32_t columns, const std::vector<uint8_t>& weights_fp8,
+    const std::vector<float>& scales,
+    const std::vector<float>* bias = nullptr) {
+  const bool per_channel = scales.size() > 1;
+  std::vector<float> out(static_cast<size_t>(tokens) * rows, 0.0f);
+  for (int32_t r = 0; r < rows; ++r) {
+    const size_t weight_row = static_cast<size_t>(r) * columns;
+    const double scale =
+        static_cast<double>(per_channel ? scales[r] : scales[0]);
+    const double b = bias == nullptr ? 0.0 : static_cast<double>((*bias)[r]);
+    for (int32_t m = 0; m < tokens; ++m) {
+      const float* x = input.data() + static_cast<size_t>(m) * columns;
+      double sum0 = 0.0;
+      double sum1 = 0.0;
+      double sum2 = 0.0;
+      double sum3 = 0.0;
+      int32_t k = 0;
+      for (; k + 3 < columns; k += 4) {
+        sum0 += static_cast<double>(x[k]) *
+                Fp8E4M3FnBitsToFloat(weights_fp8[weight_row + k]);
+        sum1 += static_cast<double>(x[k + 1]) *
+                Fp8E4M3FnBitsToFloat(weights_fp8[weight_row + k + 1]);
+        sum2 += static_cast<double>(x[k + 2]) *
+                Fp8E4M3FnBitsToFloat(weights_fp8[weight_row + k + 2]);
+        sum3 += static_cast<double>(x[k + 3]) *
+                Fp8E4M3FnBitsToFloat(weights_fp8[weight_row + k + 3]);
+      }
+      for (; k < columns; ++k) {
+        sum0 += static_cast<double>(x[k]) *
+                Fp8E4M3FnBitsToFloat(weights_fp8[weight_row + k]);
+      }
+      out[static_cast<size_t>(m) * rows + r] =
+          static_cast<float>(((sum0 + sum1) + (sum2 + sum3)) * scale + b);
+    }
+  }
+  return out;
+}
+
+struct DirectFp8FcCase {
+  const char* name;
+  int32_t tokens;
+  int32_t rows;
+  int32_t columns;
+};
+inline constexpr DirectFp8FcCase kDirectFp8FcCases[] = {
+    {"fp8_fc_3072x3072", 512, 3072, 3072},
+    {"fp8_fc_9216x3072", 512, 9216, 3072},
+};
+
+// A graph of one FULLY_CONNECTED with direct FLOAT8_E4M3FN constant weights
+// [rows, cols], symmetric per-tensor or per-row quantization, and optional
+// FLOAT32 bias.
+class DirectFp8FullyConnectedGraph {
+ public:
+  DirectFp8FullyConnectedGraph(
+      int32_t tokens, int32_t rows, int32_t columns, bool per_channel,
+      bool with_bias = false,
+      std::optional<float> scale_override = std::nullopt,
+      int64_t zero_point = 0, int32_t quantized_dim = 0,
+      uint8_t inject_nan_byte = 0)
+      : tokens_(tokens),
+        rows_(rows),
+        columns_(columns),
+        with_bias_(with_bias),
+        weights_fp8_(static_cast<size_t>(rows) * columns),
+        bias_(rows) {
+    for (size_t i = 0; i < weights_fp8_.size(); ++i) {
+      uint8_t b = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+      // Avoid NaN encodings (0x7F, 0xFF) unless explicitly injected.
+      if ((b & 0x7Fu) == 0x7Fu) b &= 0xFEu;
+      weights_fp8_[i] = b;
+    }
+    if (inject_nan_byte != 0 && !weights_fp8_.empty()) {
+      weights_fp8_[weights_fp8_.size() / 2] = inject_nan_byte;
+    }
+    if (per_channel) {
+      scales_.resize(rows);
+      for (int32_t r = 0; r < rows; ++r) {
+        scales_[r] = scale_override.has_value()
+                         ? *scale_override
+                         : 0.0005f * static_cast<float>(1 + r % 5);
+      }
+    } else {
+      scales_ = {scale_override.value_or(0.001f)};
+    }
+    for (int32_t r = 0; r < rows; ++r) {
+      bias_[r] = 0.0625f * static_cast<float>((r % 17) - 8);
+    }
+
+    auto& graph = model_.EmplaceSubgraph();
+    graph_ = &graph;
+    auto& input = graph.EmplaceTensor();
+    input.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, columns}));
+    input.SetName("input");
+    graph.Inputs().push_back(&input);
+
+    auto& weights = graph.EmplaceTensor();
+    weights.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat8E4M3FN, {rows, columns}));
+    weights.SetName("weights_fp8");
+    SetWeightsFromUnownedBuffer(
+        weights.Weights(),
+        litert::BufferRef<uint8_t>(weights_fp8_.data(), weights_fp8_.size()));
+    if (per_channel) {
+      std::vector<int64_t> zps(rows, zero_point);
+      weights.SetQarams(
+          MakePerChannelQuantization(scales_, zps, quantized_dim, weights));
+    } else {
+      weights.SetQarams(MakePerTensorQuantization(scales_[0], zero_point));
+    }
+
+    auto& output = graph.EmplaceTensor();
+    output.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, rows}));
+    output.SetName("output");
+    graph.Outputs().push_back(&output);
+
+    auto& fc = graph.EmplaceOp();
+    op_ = &fc;
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(options));
+    litert::internal::AttachInput(&input, fc);
+    litert::internal::AttachInput(&weights, fc);
+    if (with_bias) {
+      auto& bias = graph.EmplaceTensor();
+      bias.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {rows}));
+      bias.SetName("bias");
+      SetWeightsFromUnownedBuffer(
+          bias.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(bias_.data()),
+                              bias_.size() * sizeof(float)));
+      litert::internal::AttachInput(&bias, fc);
+    }
+    litert::internal::AttachOutput(&output, fc);
+  }
+
+  bool Supported() {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), op_));
+  }
+
+  litert::Expected<litert::nvidia::TensorRtBuildResult> Build() {
+    return litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), graph_));
+  }
+
+  std::vector<float> ReferenceFromBaseRows(const std::vector<float>& base,
+                                           int32_t base_rows) const {
+    const std::vector<float> base_dots = DirectFp8FullyConnectedReference(
+        base, base_rows, rows_, columns_, weights_fp8_, scales_,
+        /*bias=*/nullptr);
+    return ExpandScaledOutputs(base_dots, base_rows, tokens_, rows_,
+                               with_bias_ ? &bias_ : nullptr);
+  }
+
+ private:
+  int32_t tokens_;
+  int32_t rows_;
+  int32_t columns_;
+  bool with_bias_;
+  std::vector<uint8_t> weights_fp8_;
+  std::vector<float> scales_;
+  std::vector<float> bias_;
+  LiteRtModelT model_;
+  LiteRtSubgraphT* graph_ = nullptr;
+  LiteRtOpT* op_ = nullptr;
+};
+
 }  // namespace litert::nvidia::flux_test
 
 #endif  // ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_FLUX_LOWERING_TEST_GRAPHS_H_

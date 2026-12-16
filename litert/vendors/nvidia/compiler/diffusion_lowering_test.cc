@@ -809,5 +809,150 @@ TEST(Float16ConstantDequantizeTest, DeclinedOutsideDiffusionOrValidForm) {
       AcceptsFloat16ConstantDequantize(true, Fp16ConstDequant({0, 2560})));
 }
 
+DirectFp8FcFacts Fp8PerTensor(int64_t rows = 3072, int64_t cols = 3072) {
+  DirectFp8FcFacts facts;
+  facts.fp8_constant = true;
+  facts.dims = {rows, cols};
+  facts.quant_kind = Fp8QuantKind::kPerTensor;
+  facts.scales = {0.001f};
+  facts.zero_points = {0};
+  facts.input_float32 = true;
+  facts.output_float32 = true;
+  facts.bias_ok = true;
+  return facts;
+}
+
+DirectFp8FcFacts Fp8PerChannel(int64_t rows = 4, int64_t cols = 3072) {
+  DirectFp8FcFacts facts;
+  facts.fp8_constant = true;
+  facts.dims = {rows, cols};
+  facts.quant_kind = Fp8QuantKind::kPerChannel;
+  facts.quantized_dimension = 0;
+  facts.scales.assign(static_cast<size_t>(rows), 0.001f);
+  facts.zero_points.assign(static_cast<size_t>(rows), 0);
+  facts.input_float32 = true;
+  facts.output_float32 = true;
+  facts.bias_ok = true;
+  return facts;
+}
+
+TEST(DirectFp8FcTest, TakenUnderDiffusionForSymmetricPerTensorAndPerChannel) {
+  EXPECT_TRUE(AcceptsDirectFp8FullyConnected(true, Fp8PerTensor(3072, 3072)));
+  EXPECT_TRUE(AcceptsDirectFp8FullyConnected(true, Fp8PerTensor(9216, 3072)));
+  EXPECT_TRUE(AcceptsDirectFp8FullyConnected(true, Fp8PerChannel(4, 3072)));
+}
+
+TEST(DirectFp8FcTest, DeclinedOutsideDiffusionOrValidForm) {
+  // Other policies.
+  EXPECT_FALSE(AcceptsDirectFp8FullyConnected(false, Fp8PerTensor()));
+  EXPECT_FALSE(AcceptsDirectFp8FullyConnected(false, Fp8PerChannel()));
+  // Non-constant.
+  {
+    auto f = Fp8PerTensor();
+    f.fp8_constant = false;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  // Zero point != 0.
+  {
+    auto f = Fp8PerTensor();
+    f.zero_points = {1};
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  {
+    auto f = Fp8PerChannel();
+    f.zero_points[2] = -1;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  // Scale <= 0 or non-finite.
+  for (float bad_scale : {0.0f, -0.001f, std::numeric_limits<float>::infinity(),
+                          -std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+    auto pt = Fp8PerTensor();
+    pt.scales = {bad_scale};
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, pt)) << bad_scale;
+    auto pc = Fp8PerChannel();
+    pc.scales[1] = bad_scale;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, pc)) << bad_scale;
+  }
+  // Per-channel on dimension 1.
+  {
+    auto f = Fp8PerChannel();
+    f.quantized_dimension = 1;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  // Scale count mismatch.
+  {
+    auto f = Fp8PerChannel(4, 3072);
+    f.scales.pop_back();
+    f.zero_points.pop_back();
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  // Rank != 2 or non-positive dims.
+  {
+    auto f = Fp8PerTensor();
+    f.dims = {3072};
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  {
+    auto f = Fp8PerTensor();
+    f.dims = {1, 3072, 3072};
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  {
+    auto f = Fp8PerTensor();
+    f.dims = {0, 3072};
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  // Input/output/bias/no-quant checks.
+  {
+    auto f = Fp8PerTensor();
+    f.input_float32 = false;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  {
+    auto f = Fp8PerTensor();
+    f.output_float32 = false;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  {
+    auto f = Fp8PerTensor();
+    f.bias_ok = false;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+  {
+    auto f = Fp8PerTensor();
+    f.quant_kind = Fp8QuantKind::kNone;
+    EXPECT_FALSE(AcceptsDirectFp8FullyConnected(true, f));
+  }
+}
+
+TEST(Fp8E4M3FnTest, DetectsNaNCodesAndDecodesAllValues) {
+  std::vector<uint8_t> finite;
+  for (uint32_t b = 0; b < 256; ++b) {
+    if (b != 0x7F && b != 0xFF) finite.push_back(static_cast<uint8_t>(b));
+  }
+  EXPECT_EQ(FindFp8E4M3FnNaNIndex(finite.data(), finite.size()), std::nullopt);
+  const uint8_t with_pos_nan[] = {0x00, 0x38, 0x7F, 0x40};
+  EXPECT_THAT(FindFp8E4M3FnNaNIndex(with_pos_nan, sizeof(with_pos_nan)),
+              Optional(2u));
+  const uint8_t with_neg_nan[] = {0x00, 0xFF};
+  EXPECT_THAT(FindFp8E4M3FnNaNIndex(with_neg_nan, sizeof(with_neg_nan)),
+              Optional(1u));
+
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0x00), 0.0f);
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0x80), 0.0f);
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0x01), std::ldexp(1.0f, -9));
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0x08), std::ldexp(1.0f, -6));
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0x38), 1.0f);
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0xB8), -1.0f);
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0x7E), 448.0f);
+  EXPECT_EQ(Fp8E4M3FnBitsToFloat(0xFE), -448.0f);
+  EXPECT_TRUE(std::isnan(Fp8E4M3FnBitsToFloat(0x7F)));
+  EXPECT_TRUE(std::isnan(Fp8E4M3FnBitsToFloat(0xFF)));
+  for (uint8_t b : finite) {
+    EXPECT_TRUE(std::isfinite(Fp8E4M3FnBitsToFloat(b))) << int{b};
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia
