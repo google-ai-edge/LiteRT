@@ -32,8 +32,12 @@ extern "C" {
 
 // Current ABI version for LiteRT Dispatch interface tables.
 #define LITERT_DISPATCH_ABI_VERSION_MAJOR 1
-#define LITERT_DISPATCH_ABI_VERSION_MINOR 0
+#define LITERT_DISPATCH_ABI_VERSION_MINOR 1
 #define LITERT_DISPATCH_ABI_VERSION_PATCH 0
+
+// Dispatch ABI history (minor versions of major 1):
+//   1.1: Appended `device_context_set_model_file` to
+//        `LiteRtDispatchInterface_V1`.
 
 // /////////////////////////////////////////////////////////////////////////////
 
@@ -149,6 +153,10 @@ typedef LiteRtStatus (*LiteRtDispatchDeviceContextSetExpectedFunctionsT)(
     LiteRtDispatchDeviceContext device_context,
     const char* const* function_names, int num_function_names);
 
+typedef LiteRtStatus (*LiteRtDispatchDeviceContextSetModelFileT)(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file);
+
 typedef struct LiteRtDispatchInterface_V1 {
   LiteRtAbiHeader abi_header;
 
@@ -187,6 +195,9 @@ typedef struct LiteRtDispatchInterface_V1 {
   // Optional, may be null.
   LiteRtDispatchDeviceContextSetExpectedFunctionsT
       device_context_set_expected_functions;
+
+  // Optional, may be null. Since 1.1.
+  LiteRtDispatchDeviceContextSetModelFileT device_context_set_model_file;
 } LiteRtDispatchInterface_V1;
 
 static_assert(offsetof(LiteRtDispatchInterface_V1, abi_header) == 0,

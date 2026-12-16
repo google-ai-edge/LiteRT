@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <array>
+#include <cstddef>
 #include <filesystem>  // NOLINT
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
@@ -43,6 +45,22 @@ using ::litert::internal::ResetDispatchForTest;
 using ::litert::testing::GetLiteRtPath;
 using ::litert::testing::SimpleBuffer;
 using ::testing::ElementsAre;
+
+// A model file description as the current runtime fills it in.
+LiteRtDispatchModelFile MakeModelFile() {
+  return {
+      .abi_header =
+          {
+              .struct_size = sizeof(LiteRtDispatchModelFile),
+              .major_version = 1,
+              .minor_version = 0,
+              .reserved = 0,
+          },
+      .os_file_handle = nullptr,
+      .file_offset = 4096,
+      .size = 8192,
+  };
+}
 
 class DispatchCompatibilityTest : public ::testing::Test {
  protected:
@@ -178,6 +196,12 @@ TEST_F(DispatchCompatibilityTest, Scenario1a_OlderVendor_SupportedInterface) {
   LiteRtStatus opt_status =
       LiteRtDispatchInvocationContextSetOptions(invocation_context_, options_);
   EXPECT_EQ(opt_status, kLiteRtStatusErrorUnsupported);
+
+  // device_context_set_model_file is beyond struct_size too. The model file is
+  // optional information, so the call succeeds without reaching the vendor.
+  const LiteRtDispatchModelFile model_file = MakeModelFile();
+  LITERT_EXPECT_OK(
+      LiteRtDispatchDeviceContextSetModelFile(device_context_, &model_file));
 }
 
 // 1b: Older vendor returns non-supported interface (query returns unsupported).
@@ -230,7 +254,7 @@ TEST_F(DispatchCompatibilityTest, Scenario3a_SameVersion_SupportedInterface) {
   LiteRtApiVersion api_version;
   LITERT_ASSERT_OK(LiteRtDispatchGetApiVersion(&api_version));
   EXPECT_EQ(api_version.major, 1);
-  EXPECT_EQ(api_version.minor, 0);
+  EXPECT_EQ(api_version.minor, 1);
 
   const char* vendor_id = nullptr;
   LITERT_ASSERT_OK(LiteRtDispatchGetVendorId(&vendor_id));
@@ -242,6 +266,23 @@ TEST_F(DispatchCompatibilityTest, Scenario3a_SameVersion_SupportedInterface) {
   // Full interface supports invocation_context_set_options.
   LITERT_ASSERT_OK(
       LiteRtDispatchInvocationContextSetOptions(invocation_context_, options_));
+
+  // Full interface supports device_context_set_model_file.
+  LiteRtDispatchModelFile model_file = MakeModelFile();
+  LITERT_EXPECT_OK(
+      LiteRtDispatchDeviceContextSetModelFile(device_context_, &model_file));
+
+  // A caller with a shorter LiteRtDispatchModelFile still reaches the vendor,
+  // which finds the field it needs missing instead of reading past the struct.
+  model_file.abi_header.struct_size = offsetof(LiteRtDispatchModelFile, size);
+  EXPECT_EQ(
+      LiteRtDispatchDeviceContextSetModelFile(device_context_, &model_file),
+      kLiteRtStatusErrorUnsupported);
+
+  EXPECT_EQ(LiteRtDispatchDeviceContextSetModelFile(device_context_, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtDispatchDeviceContextSetModelFile(nullptr, &model_file),
+            kLiteRtStatusErrorInvalidArgument);
 }
 
 // 3b: Vendor returns non-supported interface (returns OK but null interface).

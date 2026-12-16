@@ -160,6 +160,12 @@ Within major version `1`, all interface tables (`LiteRtDispatchInterface_V1`,
 > added after `1.0.0`. Use `LITERT_ABI_HAS_API(ctx, 1, some_new_fn)` so your
 > library never reads past `ctx->abi_header.struct_size` on an older host.
 
+Data structs passed by pointer follow the same rule. A struct that may grow,
+such as `LiteRtDispatchModelFile`, starts with `LiteRtAbiHeader`: check
+`LITERT_ABI_HAS_MEMBER(ptr, 1, field)` before reading a field, and never copy
+more than `ptr->abi_header.struct_size` bytes. `LiteRtMemBuffer` has no header,
+so its layout is frozen and it never gains fields.
+
 ### 2.3 No `libLiteRt.so` Link Dependency
 
 Neither `libLiteRtDispatch_<Vendor>.so` nor
@@ -339,7 +345,13 @@ function specifications.
     Optional `_V1` hook called before `invocation_context_create` when the
     caller filters signatures via `RuntimeOptions::SetSelectedSignatures()`.
     Use it to skip loading unused subgraphs from multi-entry NPU binaries.
-5.  **Partition Context (`invocation_context_create` /
+5.  **Model File (`device_context_set_model_file`):** Optional `_V1` hook
+    (Dispatch ABI 1.1) called before `invocation_context_create` with a
+    `LiteRtDispatchModelFile`. On Windows it carries the OS file `HANDLE` of
+    the model file, because the C runtime descriptor in `LiteRtMemBuffer::fd`
+    is not valid in another module. The handle is borrowed for the call:
+    reopen or duplicate it to keep using the file, and never close it.
+6.  **Partition Context (`invocation_context_create` /
     `invocation_context_destroy`):** Created per `DISPATCH_OP` partition.
     *   `exec_type`: `kLiteRtDispatchExecutableTypeMlModel` for serialized
         bytecode, or `kLiteRtDispatchExecutableTypeJitHandle` for an in-memory
@@ -351,7 +363,7 @@ function specifications.
         from disk without extra heap copies.
     *   `function_name`: Entry-point string emitted by your compiler plugin's
         `get_compiled_result_call_info`.
-6.  **Buffer Handshake and Execution:**
+7.  **Buffer Handshake and Execution:**
     *   `get_input_requirements` / `get_output_requirements`: Report supported
         `LiteRtTensorBufferType`s in priority order, padded byte size, strides,
         and byte alignment.
@@ -617,6 +629,7 @@ const LiteRtDispatchInterface_V1 kAcmeDispatchInterfaceV1 = {
     .attach_edge_buffer = nullptr,
     .detach_edge_buffer = nullptr,
     .device_context_set_expected_functions = nullptr,
+    .device_context_set_model_file = nullptr,
 };
 
 }  // namespace
@@ -1241,7 +1254,7 @@ and [`vendors/c/litert_vendor_c_api_common_test.c`](./vendors/c/litert_vendor_c_
 | :--- | :--- |
 | [`c/internal/litert_abi_header.h`](./c/internal/litert_abi_header.h) | `LiteRtAbiHeader` and `LITERT_ABI_HAS_API` / `LITERT_ABI_HAS_MEMBER` macros |
 | [`vendors/c/litert_dispatch_api.h`](./vendors/c/litert_dispatch_api.h) | `LiteRtDispatchInterface_V1`, async/graph sub-interfaces, `LiteRtDispatchQueryInterface` |
-| [`vendors/c/litert_dispatch.h`](./vendors/c/litert_dispatch.h) | `LiteRtMemBuffer`, `LiteRtDispatchCapabilities`, `LiteRtDispatchExecutableType` |
+| [`vendors/c/litert_dispatch.h`](./vendors/c/litert_dispatch.h) | `LiteRtMemBuffer`, `LiteRtDispatchModelFile`, `LiteRtDispatchCapabilities`, `LiteRtDispatchExecutableType` |
 | [`vendors/c/litert_compiler_plugin_api.h`](./vendors/c/litert_compiler_plugin_api.h) | `LiteRtCompilerPluginInterface_V1` and `LiteRtCompilerPluginQueryInterface` |
 | [`vendors/c/litert_compiler_plugin.h`](./vendors/c/litert_compiler_plugin.h) | `LiteRtCompilerPlugin`, `LiteRtCompiledResult`, `LiteRtTransformation` |
 | [`c/internal/litert_runtime_context.h`](./c/internal/litert_runtime_context.h) | `LiteRtRuntimeContext` host callback table for Dispatch |

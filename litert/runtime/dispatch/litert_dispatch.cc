@@ -655,6 +655,28 @@ LiteRtStatus LiteRtDispatchDeviceContextSetExpectedFunctions(
       device_context, function_names, num_function_names);
 }
 
+LiteRtStatus LiteRtDispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file) {
+  if (!device_context || !model_file) {
+    LITERT_LOG(LITERT_ERROR, "Null input");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const auto* basic = TheBasicInterface_V1.load(std::memory_order_acquire);
+  if (!basic) {
+    LITERT_LOG(LITERT_ERROR, "Dispatch API interface not found");
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  // Vendors that don't read the model file themselves don't implement this,
+  // and vendors built against Dispatch ABI 1.0 don't have the entry at all.
+  if (!LITERT_ABI_HAS_API(basic, /*req_major=*/1,
+                          device_context_set_model_file)) {
+    return kLiteRtStatusOk;
+  }
+  LITERT_PERFETTO_TRACE_EVENT("Dispatch API device_context_set_model_file");
+  return basic->device_context_set_model_file(device_context, model_file);
+}
+
 LiteRtStatus LiteRtDispatchStartMetricsCollection(
     LiteRtDispatchInvocationContext invocation_context, int detail_level) {
   if (!invocation_context) {

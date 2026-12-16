@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_metrics.h"
@@ -104,6 +105,56 @@ static_assert(offsetof(LiteRtMemBuffer, alloc_base_file_offset) == 32,
               "LiteRtMemBuffer alloc_base_file_offset offset mismatch");
 #endif  // __cplusplus
 
+/// Describes the file that backs a model, for Dispatch libraries that read or
+/// map the model file themselves. See
+/// `LiteRtDispatchDeviceContextSetModelFile()`.
+///
+/// The caller sets `abi_header.struct_size` to its own
+/// `sizeof(LiteRtDispatchModelFile)`, `abi_header.major_version` to 1 and
+/// `abi_header.minor_version` to 0. New fields are only appended. A reader
+/// must check `LITERT_ABI_HAS_MEMBER(model_file, 1, field)` before it reads a
+/// field, and must not copy more than `abi_header.struct_size` bytes.
+///
+/// @note This concrete type is part of the public API and is ABI stable.
+typedef struct LiteRtDispatchModelFile {
+  LiteRtAbiHeader abi_header;
+  // Windows: the OS file HANDLE of the model file, NULL if there is none.
+  // Other platforms: NULL; the file descriptor is in `LiteRtMemBuffer::fd`.
+  //
+  // A C runtime file descriptor is only valid in the modules that share the C
+  // runtime that issued it, so on Windows it cannot be passed to a Dispatch
+  // library; the HANDLE can.
+  //
+  // Owned by the caller and only valid during the call that receives this
+  // struct. A Dispatch library that keeps using the file must reopen or
+  // duplicate the handle before it returns, and must never close it.
+  void* os_file_handle;
+  // Offset in the file of the first byte of the model buffer, i.e. of
+  // `LiteRtMemBuffer::base_addr` for the buffers passed with this device
+  // context.
+  uint64_t file_offset;
+  // Size in bytes of the model buffer in the file, 0 if unknown.
+  uint64_t size;
+} LiteRtDispatchModelFile;
+
+// ABI compatibility check for LiteRtDispatchModelFile.
+//
+// Note: Please get review from the LiteRT ABI compatibility team when you make
+// changes to this struct.
+#if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
+    __SIZEOF_POINTER__ == 8
+static_assert(sizeof(LiteRtDispatchModelFile) == 32,
+              "LiteRtDispatchModelFile size mismatch");
+static_assert(offsetof(LiteRtDispatchModelFile, abi_header) == 0,
+              "LiteRtDispatchModelFile abi_header must be at offset 0");
+static_assert(offsetof(LiteRtDispatchModelFile, os_file_handle) == 8,
+              "LiteRtDispatchModelFile os_file_handle offset mismatch");
+static_assert(offsetof(LiteRtDispatchModelFile, file_offset) == 16,
+              "LiteRtDispatchModelFile file_offset offset mismatch");
+static_assert(offsetof(LiteRtDispatchModelFile, size) == 24,
+              "LiteRtDispatchModelFile size offset mismatch");
+#endif  // __cplusplus
+
 // Initialize the Dispatch API runtime.
 //
 // This function should be called before calling any other Dispatch API
@@ -162,6 +213,16 @@ LiteRtDispatchDeviceContextDestroy(LiteRtDispatchDeviceContext device_context);
 LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextSetExpectedFunctions(
     LiteRtDispatchDeviceContext device_context,
     const char* const* function_names, int num_function_names);
+
+// Tells the Dispatch API runtime which file backs the model whose executables
+// will be used with `device_context`, so that it can read or map the file
+// itself. It must be called before any invocation context is created on
+// `device_context`. `model_file` and the handle it holds are only valid during
+// the call. Runtimes that don't implement it ignore the call, and the function
+// then returns `kLiteRtStatusOk`.
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file);
 
 // Given a tensor type for an invocation context input, obtain the attributes
 // the HW requires for the associated tensor buffer. The returned

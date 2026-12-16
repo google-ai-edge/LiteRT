@@ -159,6 +159,36 @@ accept invocation contexts for other functions. Runtimes that do not implement
 `device_context_set_expected_functions` in `LiteRtDispatchInterface_V1` ignore
 the call.
 
+### LiteRtDispatchDeviceContextSetModelFile (optional)
+
+```c
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file);
+```
+
+Tells the Dispatch API runtime which file backs the model, for vendor runtimes
+that read or map the model file themselves. `LiteRtDispatchModelFile` carries
+the Windows OS file `HANDLE` of the model file, the offset of the model buffer
+in that file, and its size. On Windows a C runtime file descriptor is only valid
+in the modules that share the C runtime that issued it, so the descriptor in
+`LiteRtMemBuffer::fd` cannot be used across the Dispatch library boundary; the
+`HANDLE` can.
+
+If used, this function must be called after
+`LiteRtDispatchDeviceContextCreate()` and before any
+`LiteRtDispatchInvocationContextCreate()` call on `device_context`. The struct
+and the handle it holds are only valid during the call: a vendor runtime that
+keeps using the file must reopen or duplicate the handle before it returns, and
+must never close it. Runtimes that do not implement
+`device_context_set_model_file` in `LiteRtDispatchInterface_V1` (added in
+Dispatch ABI 1.1) ignore the call.
+
+`LiteRtDispatchModelFile` starts with `LiteRtAbiHeader`, and new fields are only
+appended. Check `LITERT_ABI_HAS_MEMBER(model_file, 1, field)` before reading a
+field, and do not copy more than `model_file->abi_header.struct_size` bytes.
+`LiteRtMemBuffer` has no such header, so its layout is frozen.
+
 ### LiteRtDispatchInvocationContextCreate
 
 ```c
@@ -611,7 +641,9 @@ negotiation across shared library boundaries.
     starts with `LiteRtAbiHeader abi_header` (`struct_size`, `major_version`,
     `minor_version`) at offset 0. New functions within a major version are
     appended to the end of the struct, and `struct_size` grows automatically
-    via `sizeof(...)`.
+    via `sizeof(...)`. Data structs that may grow, such as
+    `LiteRtDispatchModelFile`, start with the same header. `LiteRtMemBuffer`
+    has no header and is frozen.
 4.  **Bounds-Checked Invocation:** The runtime inspects
     `abi_header.major_version` and uses
     `LITERT_ABI_HAS_API(api, /*req_major=*/1, member)` to verify struct bounds

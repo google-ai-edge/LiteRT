@@ -254,6 +254,7 @@ litert_lib(
         "//litert/c:litert_metrics_header",
         "//litert/c:litert_model_types",
         "//litert/c:litert_profiler_types",
+        "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_scheduling_info",
     ],
 )

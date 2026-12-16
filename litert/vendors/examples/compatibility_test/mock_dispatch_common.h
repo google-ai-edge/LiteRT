@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
@@ -194,6 +195,20 @@ inline LiteRtStatus MockDispatchDeviceContextCreate(
 inline LiteRtStatus MockDispatchDeviceContextDestroy(
     LiteRtDispatchDeviceContext device_context) {
   delete reinterpret_cast<MockDispatchDeviceContextT*>(device_context);
+  return kLiteRtStatusOk;
+}
+
+// Reads `model_file` the way a vendor has to: a field is only read once the
+// caller's `struct_size` is known to cover it.
+inline LiteRtStatus MockDispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file) {
+  if (!device_context || !model_file) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (!LITERT_ABI_HAS_MEMBER(model_file, /*req_major=*/1, size)) {
+    return kLiteRtStatusErrorUnsupported;
+  }
   return kLiteRtStatusOk;
 }
 

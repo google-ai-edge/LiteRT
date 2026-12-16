@@ -43,6 +43,7 @@ cc_library(
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
+        "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/vendors/c:litert_dispatch_c_api",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -425,6 +426,7 @@ cc_test(
         "//litert/c:litert_environment",
         "//litert/c:litert_environment_options",
         "//litert/c:litert_options",
+        "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_runtime_context_testonly",
         "//litert/cc:litert_environment",
         "//litert/cc:litert_macros",
