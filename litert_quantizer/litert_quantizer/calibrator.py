@@ -31,6 +31,7 @@ from litert_quantizer import default_policy as policy
 from litert_quantizer import qtyping
 from litert_quantizer import recipe
 from litert_quantizer import recipe_manager
+from litert_quantizer.algorithms.uniform_quantize import common_quantize
 from litert_quantizer.algorithms.uniform_quantize import naive_min_max_quantize
 from litert_quantizer.utils import calibration_utils
 from litert_quantizer.utils import histogram_utils
@@ -69,6 +70,10 @@ _SignatureOutput = dict[
 _MISSING_FUNC = cast(
     Callable[[qtyping.QSV, qtyping.QSV], qtyping.QSV], object()
 )
+# Substring of the TFLite interpreter ValueError raised when reading a tensor
+# from a subgraph that was never allocated or executed (e.g. a delegated
+# composite's skipped decomposition subgraph).
+_UNALLOCATED_TENSOR_ERROR = "Tensor data is null"
 
 
 class CalibrationInterpreter:
@@ -504,6 +509,80 @@ class _InferenceOnlyCalibrator(Calibrator):
     )
 
 
+def _composite_boundary_tensors(
+    parent_subgraph: qtyping.SubGraphT,
+    op: qtyping.OperatorT,
+    decomposition_subgraph: qtyping.SubGraphT,
+) -> list[tuple[qtyping.TensorT, str, str]]:
+  """Returns `(parent_tensor, parent_name, decomposition_name)` for composite I/O.
+
+  A composite op's inputs and outputs match its decomposition subgraph's inputs
+  and outputs by position (the composite boundary). Indices equal to `-1` mark
+  omitted optional inputs or outputs and are skipped.
+
+  Args:
+    parent_subgraph: Subgraph containing the `STABLEHLO_COMPOSITE` op.
+    op: The `STABLEHLO_COMPOSITE` operator.
+    decomposition_subgraph: Decomposition subgraph referenced by `op`.
+
+  Returns:
+    Tuples of `(parent_tensor, parent_name, decomposition_name)` for each named
+    input/output pair on the composite boundary.
+  """
+  boundary_tensors = []
+  for parent_ids, decomposition_ids in (
+      (op.inputs, decomposition_subgraph.inputs),
+      (op.outputs, decomposition_subgraph.outputs),
+  ):
+    if parent_ids is None or decomposition_ids is None:
+      continue
+    for parent_idx, decomposition_idx in zip(parent_ids, decomposition_ids):
+      if parent_idx == -1 or decomposition_idx == -1:
+        continue
+      parent_tensor = parent_subgraph.tensors[parent_idx]
+      parent_name = tfl_flatbuffer_utils.get_tensor_name(parent_tensor)
+      decomposition_name = tfl_flatbuffer_utils.get_tensor_name(
+          decomposition_subgraph.tensors[decomposition_idx]
+      )
+      if parent_name and decomposition_name:
+        boundary_tensors.append(
+            (parent_tensor, parent_name, decomposition_name)
+        )
+  return boundary_tensors
+
+
+def _qsv_from_constant(
+    data: np.ndarray, collect_histogram: bool
+) -> qtyping.QSV | None:
+  """Computes valid-range min/max (and optional histogram) for a constant tensor.
+
+  Args:
+    data: Constant tensor array from the model flatbuffer.
+    collect_histogram: Whether to also compute an activation histogram for float
+      tensors.
+
+  Returns:
+    A QSV dict containing `min`, `max`, and optionally `histogram`; or `None` if
+    `data` is empty or has a non-numeric dtype.
+  """
+  if data.size == 0 or (
+      not np.issubdtype(data.dtype, np.number)
+      and data.dtype.name != "bfloat16"
+  ):
+    return None
+  lo, hi = naive_min_max_quantize.DEFAULT_VALID_RANGE
+  qsv: qtyping.QSV = dict(
+      common_quantize.get_activation_min_max(
+          data, valid_float_range_min=lo, valid_float_range_max=hi
+      )
+  )
+  if collect_histogram:
+    hist = naive_min_max_quantize.compute_activation_histogram(data)
+    if hist is not None:
+      qsv["histogram"] = hist
+  return qsv
+
+
 class _PreserveAllTensorsCalibrator(Calibrator):
   """Calibrator using the preserve_all_tensors interpreter mode."""
 
@@ -546,16 +625,34 @@ class _PreserveAllTensorsCalibrator(Calibrator):
       self._cached_output.append(signature_output)
 
     # Step2: go through each op in subgraph to update quantization
-    # statistic values.
-    subgraphs_inds = [subgraph_idx]
-    while subgraphs_inds:
-      subgraph_ind = subgraphs_inds.pop()
-      self._tensor_content_map.update(
-          tfl_interpreter_utils.get_tensor_name_to_content_map(
-              self._tfl_interpreter, subgraph_ind
-          )
-      )
-      subgraph = self._flatbuffer_model.subgraphs[subgraph_ind]
+    # statistic values. Each entry is `(subgraph_idx, io_contents)`; for a
+    # composite op's decomposition subgraph, `io_contents` maps the
+    # decomposition's input/output tensor names to the composite op's
+    # input/output contents in the parent subgraph, which hold the same values.
+    subgraphs_to_visit: list[tuple[int, dict[str, np.ndarray] | None]] = [
+        (subgraph_idx, None)
+    ]
+    while subgraphs_to_visit:
+      current_subgraph_idx, io_contents = subgraphs_to_visit.pop()
+      decomposition_not_run = False
+      tensor_content_map = self._tensor_content_map
+      try:
+        self._tensor_content_map.update(
+            tfl_interpreter_utils.get_tensor_name_to_content_map(
+                self._tfl_interpreter, current_subgraph_idx
+            )
+        )
+      except ValueError as e:
+        if io_contents is None or _UNALLOCATED_TENSOR_ERROR not in str(e):
+          raise
+        # A delegate (e.g. XNNPACK for `odml.rms_norm`) ran the composite op
+        # directly, so its decomposition never ran and its internal tensors get
+        # no QSVs. Use this visit's composite input/output contents to calibrate
+        # the decomposition's inputs/outputs without mutating the shared
+        # `_tensor_content_map`.
+        tensor_content_map = io_contents
+        decomposition_not_run = True
+      subgraph = self._flatbuffer_model.subgraphs[current_subgraph_idx]
       graph_info = qtyping.GraphInfo(
           subgraph.tensors, self._flatbuffer_model.buffers
       )
@@ -572,6 +669,11 @@ class _PreserveAllTensorsCalibrator(Calibrator):
           op_code_obj = None
           op_key = op.op_key
         else:
+          # Only calibrate input/output pseudo-ops when the decomposition never
+          # ran: its internal tensors have no data, but its inputs/outputs still
+          # need QSVs.
+          if decomposition_not_run:
+            continue
           op_code_obj = op_codes[op.opcodeIndex]
           op_code = op_code_obj.builtinCode
           if op_code not in tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME:
@@ -596,13 +698,35 @@ class _PreserveAllTensorsCalibrator(Calibrator):
         calibrate_func = algorithm_manager.get_quantization_func(
             algorithm_name, op_key, qtyping.QuantizeMode.CALIBRATE
         )
-        op_qsvs = calibrate_func(op, graph_info, self._tensor_content_map)
+        op_to_calibrate = op
+        if decomposition_not_run and isinstance(op, qtyping.IOOperator):
+          # Skip decomposition boundary tensors absent from `io_contents` (e.g.
+          # omitted `-1` optional parent inputs or zero-element tensors) so
+          # calibration neither raises KeyError nor reuses stale tensors.
+          def _has_content(idx: int) -> bool:
+            return (
+                idx != -1
+                and tfl_flatbuffer_utils.get_tensor_name(subgraph.tensors[idx])
+                in tensor_content_map
+            )
+
+          op_to_calibrate = qtyping.IOOperator(
+              inputs=[idx for idx in op.inputs if _has_content(idx)],
+              outputs=[idx for idx in op.outputs if _has_content(idx)],
+              op_key=op.op_key,
+          )
+        op_qsvs = calibrate_func(
+            op_to_calibrate, graph_info, tensor_content_map
+        )
         if collect_histogram:
           # `_update_qsvs` skips tensors already updated in this step, so only
           # build histograms for the tensors it will update.
           for tensor_name, tensor_qsv in op_qsvs.items():
-            tensor_content = self._tensor_content_map.get(tensor_name)
-            if tensor_name in updated_tensor_names or tensor_content is None:
+            tensor_content = tensor_content_map.get(tensor_name)
+            if (
+                tensor_name in updated_tensor_names
+                or tensor_content is None
+            ):
               continue
             histogram = naive_min_max_quantize.compute_activation_histogram(
                 tensor_content
@@ -623,9 +747,30 @@ class _PreserveAllTensorsCalibrator(Calibrator):
         updated_tensor_names.update(op_updated_tensor_name)
 
         # Step4: Invoke any subgraphs invoked as a side effect of the op.
-        subgraphs_inds.extend(
+        for side_effect_subgraph_idx in (
             tfl_flatbuffer_utils.get_op_side_effect_subgraphs(op)
-        )
+        ):
+          # Keep the composite op's input/output contents in case the delegate
+          # skips its decomposition.
+          io_contents = None
+          if (
+              op_code_obj is not None
+              and op_code_obj.builtinCode
+              == qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+          ):
+            decomposition_subgraph = self._flatbuffer_model.subgraphs[
+                side_effect_subgraph_idx
+            ]
+            io_contents = {
+                decomposition_name: self._tensor_content_map[parent_name]
+                for _, parent_name, decomposition_name in (
+                    _composite_boundary_tensors(
+                        subgraph, op, decomposition_subgraph
+                    )
+                )
+                if parent_name in self._tensor_content_map
+            }
+          subgraphs_to_visit.append((side_effect_subgraph_idx, io_contents))
 
 
 def _histogram_dict(stats: Any) -> dict[str, Any]:
@@ -758,4 +903,99 @@ class _ProfilerBasedCalibrator(Calibrator):
       if collect_histogram and stats.histogram is not None:
         qsv["histogram"] = _histogram_dict(stats)
       op_qsvs[tensor_name] = qsv
+    self._fill_unprofiled_decomposition_qsvs(
+        subgraph_index, op_qsvs, collect_histogram
+    )
     self._update_qsvs(op_qsvs, set(), self._qsv_update_func)
+
+  def _fill_unprofiled_decomposition_qsvs(
+      self,
+      subgraph_index: int,
+      tensor_qsvs: dict[str, qtyping.QSV],
+      collect_histogram: bool,
+  ) -> None:
+    """Fills QSVs for composite decomposition I/O skipped by the profiler.
+
+    When a delegate (such as XNNPACK for `odml.rms_norm`) runs a composite op
+    directly, the profiler records nothing for its decomposition subgraph. This
+    copies the composite op's input/output QSVs into any unprofiled
+    decomposition inputs/outputs; the decomposition's internal tensors get no
+    QSVs because it never ran.
+
+    Args:
+      subgraph_index: Entry subgraph index for this calibration step.
+      tensor_qsvs: Per-step tensor QSVs populated by `InvokeWithCalibration`,
+        updated in place.
+      collect_histogram: Whether to also collect histograms for constant parent
+        inputs.
+    """
+    op_codes = self._flatbuffer_model.operatorCodes
+    subgraph_indices = [subgraph_index]
+    visited: set[int] = set()
+    while subgraph_indices:
+      current_subgraph_idx = subgraph_indices.pop()
+      if current_subgraph_idx in visited:
+        continue
+      visited.add(current_subgraph_idx)
+      subgraph = self._flatbuffer_model.subgraphs[current_subgraph_idx]
+      for op in subgraph.operators:
+        if (
+            isinstance(op, qtyping.IOOperator)
+            or op_codes[op.opcodeIndex].builtinCode
+            != qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+            or policy.is_non_quantizable_composite_op(op)
+        ):
+          continue
+        decomposition_subgraph_indices = (
+            tfl_flatbuffer_utils.get_op_side_effect_subgraphs(op)
+        )
+        if not decomposition_subgraph_indices:
+          continue
+        (decomposition_subgraph_idx,) = decomposition_subgraph_indices
+        subgraph_indices.append(decomposition_subgraph_idx)
+        decomposition_subgraph = self._flatbuffer_model.subgraphs[
+            decomposition_subgraph_idx
+        ]
+        self._copy_composite_boundary_qsvs(
+            subgraph,
+            op,
+            decomposition_subgraph,
+            tensor_qsvs,
+            collect_histogram,
+        )
+
+  def _copy_composite_boundary_qsvs(
+      self,
+      parent_subgraph: qtyping.SubGraphT,
+      op: qtyping.OperatorT,
+      decomposition_subgraph: qtyping.SubGraphT,
+      tensor_qsvs: dict[str, qtyping.QSV],
+      collect_histogram: bool,
+  ) -> None:
+    """Copies parent QSVs or constant ranges into unprofiled composite I/O."""
+    for (
+        parent_tensor,
+        parent_name,
+        decomposition_name,
+    ) in _composite_boundary_tensors(
+        parent_subgraph, op, decomposition_subgraph
+    ):
+      if decomposition_name in tensor_qsvs:
+        continue
+      if parent_name in tensor_qsvs:
+        # Deep-copy so later per-tensor updates do not mutate the parent
+        # tensor's QSV dict or histogram arrays.
+        parent_qsv = copy.deepcopy(tensor_qsvs[parent_name])
+      else:
+        # The profiler skips constant tensors (such as RMSNorm weights), so
+        # compute min/max (and optional histogram) from the flatbuffer buffer.
+        parent_data = tfl_flatbuffer_utils.get_tensor_data(
+            parent_tensor, self._flatbuffer_model.buffers
+        )
+        parent_qsv = (
+            _qsv_from_constant(parent_data, collect_histogram)
+            if parent_data is not None
+            else None
+        )
+      if parent_qsv is not None:
+        tensor_qsvs[decomposition_name] = parent_qsv
