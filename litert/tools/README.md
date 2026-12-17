@@ -240,12 +240,19 @@ passed directly.
 ### Vendor-Specific Flags
 
 The tool also supports vendor-specific flags when compiled with appropriate
-options: - Qualcomm: Additional logging and runtime configuration flags -
-MediaTek: Hardware-specific optimization flags - Google Tensor: Custom runtime
-parameters
+options:
+
+-   Qualcomm: Additional logging and runtime configuration flags
+-   MediaTek: Hardware-specific optimization flags
+-   Google Tensor: Custom runtime parameters
+-   Apple CoreAI: Compute unit and model cache flags
+    (`--apple_coreai_compute_unit`, `--apple_coreai_model_cache_directory`,
+    `--apple_coreai_keep_model_cache`)
 
 Note: These flags are only available when the tool is built with the
-corresponding vendor support enabled.
+corresponding vendor support enabled. Targets using `commandline_flag_copts()`
+preserve command-line flag names on Android and macOS by default, and on iOS
+when built with `--//litert/build_common:enable_ios_commandline_flags=true`.
 
 ## `run_model_simple`
 
