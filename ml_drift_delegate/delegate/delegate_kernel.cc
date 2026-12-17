@@ -235,6 +235,13 @@ std::optional<::ml_drift::ConstantBufferId> ResolveSubgraphConstantBufferId(
   return std::nullopt;
 }
 
+std::optional<size_t> StatusOrToOptional(absl::StatusOr<size_t> value) {
+  if (!value.ok()) {
+    return std::nullopt;
+  }
+  return *value;
+}
+
 }  // namespace
 
 DelegateKernel::~DelegateKernel() {
@@ -258,9 +265,7 @@ absl::Status DelegateKernel::Dispatch(TfLiteContext* context) {
   }
 
   if (::ml_drift::IsTfLiteProfilerActive(context)) {
-    ::ml_drift::ProfilingInfo profiling_info;
-    ABSL_RETURN_IF_ERROR(ctx_->Profile(profiling_info));
-    AddTfLiteProfilerEvents(context, &profiling_info);
+    ABSL_RETURN_IF_ERROR(ProfileDispatch(context));
   }
 
   ABSL_RETURN_IF_ERROR(ctx_->Dispatch());
@@ -268,6 +273,40 @@ absl::Status DelegateKernel::Dispatch(TfLiteContext* context) {
     return backend_->WaitForCompletion();
   }
 
+  return absl::OkStatus();
+}
+
+absl::Status DelegateKernel::ProfileDispatch(TfLiteContext* context) {
+  ::ml_drift::ProfilingInfo profiling_info;
+  ABSL_RETURN_IF_ERROR(ctx_->Profile(profiling_info));
+
+  // Only emit unique kernel IDs and static telemetry events when per-op GPU
+  // profiling is explicitly enabled; other profiler hooks (e.g. legacy
+  // telemetry profilers) keep the default event shape.
+  if (delegate_data_->options == nullptr ||
+      !delegate_data_->options->enable_op_profiling) {
+    ::ml_drift::AddTfLiteProfilerEvents(context, &profiling_info);
+    return absl::OkStatus();
+  }
+
+  if (!kernel_id_.has_value()) {
+    kernel_id_ = ::ml_drift::AllocateTfLiteProfilerKernelId();
+  }
+  // Emit dispatch metadata and GPU memory telemetry on every profiled dispatch.
+  // `tflite::Profiler` does not expose whether recording is currently enabled
+  // or has been reset, so latching once per kernel would drop telemetry after
+  // disabled warmup runs or `Reset()`/`StartProfiling()` cycles.
+  ::ml_drift::AddTfLiteProfilerEvents(
+      context, &profiling_info,
+      {.kernel_id = *kernel_id_, .include_dispatch_metadata = true});
+  ::ml_drift::AddTfLiteProfilerGpuMemoryEvent(
+      context, *kernel_id_,
+      {.intermediate_bytes = StatusOrToOptional(
+           ctx_->GetSizeOfMemoryAllocatedForIntermediateTensors()),
+       .constant_bytes = StatusOrToOptional(
+           ctx_->GetSizeOfMemoryAllocatedForConstantTensors()),
+       .external_bytes = StatusOrToOptional(
+           ctx_->GetSizeOfMemoryAllocatedForExternalTensors())});
   return absl::OkStatus();
 }
 

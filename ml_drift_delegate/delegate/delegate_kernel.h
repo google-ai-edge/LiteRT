@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -291,6 +292,10 @@ class DelegateKernel {
   absl::Status CleanupExternalTensorsSerialization(
       ::ml_drift::SerializationWeightCache* shared_memory_serialization_cache);
 
+  // Profiles the current dispatch and records per-op timings, static dispatch
+  // metadata, and GPU tensor memory totals in `context`'s profiler.
+  absl::Status ProfileDispatch(TfLiteContext* context);
+
  protected:
   // MlDriftDelegateData referenced by delegate->data_.
   MlDriftDelegateData* delegate_data_;
@@ -322,6 +327,8 @@ class DelegateKernel {
   // Map the tensor index of each originally quantized (8-bit) tensor to its
   // float version added in model_builder.
   absl::flat_hash_map<int, int> quant_conversion_map_;
+  // Lazily allocated process-unique ID tagging this kernel's profiler events.
+  std::optional<int64_t> kernel_id_;
 };
 
 }  // namespace litert::ml_drift

@@ -32,6 +32,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
@@ -49,6 +50,7 @@
 #include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
 #include "litert/c/litert_common.h"
 #include "ml_drift_delegate/delegate/delegate_data.h"
 #include "ml_drift_delegate/delegate/delegate_options.h"
@@ -58,9 +60,11 @@
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_weight_cache.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager.h"
+#include "ml_drift_delegate/delegate/tflite_profile.h"
 #include "ml_drift_delegate/delegate/unowned_tensor_desc.h"
 #include "weight_loader/external_weight_loader_litert.h"
 #include "tflite/c/c_api_types.h"
+#include "tflite/core/api/profiler.h"
 #include "tflite/core/c/common.h"
 #include "tflite/core/subgraph.h"
 #include "tflite/delegates/serialization.h"
@@ -89,11 +93,18 @@ class DelegateKernelTestPeer {
     return kernel.ComputeExternalWeightCacheIdentifier(
         context, delegate_params, /*prepare_weights_in_batches=*/false);
   }
+  static absl::Status ProfileDispatch(DelegateKernel& kernel,
+                                      TfLiteContext* context) {
+    return kernel.ProfileDispatch(context);
+  }
 };
 
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::FieldsAre;
+using ::testing::IsEmpty;
 using ::testing::Ne;
 
 class ScopedTempDir {
@@ -245,20 +256,24 @@ class FakeGpuInferenceContext : public GpuInferenceContext {
   }
   absl::Status PreConvert(bool) override { return absl::OkStatus(); }
   absl::Status PostConvert(bool) override { return absl::OkStatus(); }
-  absl::Status Profile(::ml_drift::ProfilingInfo&) override {
+  absl::Status Profile(::ml_drift::ProfilingInfo& info) override {
+    if (!profile_result_.ok()) {
+      return profile_result_.status();
+    }
+    info = *profile_result_;
     return absl::OkStatus();
   }
   absl::StatusOr<size_t> GetSizeOfMemoryAllocatedForIntermediateTensors()
       const override {
-    return 0;
+    return intermediate_bytes_;
   }
   absl::StatusOr<size_t> GetSizeOfMemoryAllocatedForConstantTensors()
       const override {
-    return 0;
+    return constant_bytes_;
   }
   absl::StatusOr<size_t> GetSizeOfMemoryAllocatedForExternalTensors()
       const override {
-    return 0;
+    return external_bytes_;
   }
   absl::Status ReportMemoryBenchmarkIfEnabled(
       const ::ml_drift::CreateGpuModelInfo&) override {
@@ -266,10 +281,26 @@ class FakeGpuInferenceContext : public GpuInferenceContext {
   }
   absl::Status SetCommandBufferHint(int) override { return absl::OkStatus(); }
 
+  void SetProfileResult(absl::StatusOr<::ml_drift::ProfilingInfo> result) {
+    profile_result_ = std::move(result);
+  }
+  void SetMemoryAllocated(absl::StatusOr<size_t> intermediate,
+                          absl::StatusOr<size_t> constant,
+                          absl::StatusOr<size_t> external) {
+    intermediate_bytes_ = std::move(intermediate);
+    constant_bytes_ = std::move(constant);
+    external_bytes_ = std::move(external);
+  }
+
  private:
   std::vector<uint8_t> encoded_gpu_model_;
   absl::flat_hash_map<::ml_drift::ValueId, ::ml_drift::GpuSpatialTensor*>
       external_immutable_tensors_;
+  absl::StatusOr<::ml_drift::ProfilingInfo> profile_result_ =
+      ::ml_drift::ProfilingInfo{};
+  absl::StatusOr<size_t> intermediate_bytes_ = 0;
+  absl::StatusOr<size_t> constant_bytes_ = 0;
+  absl::StatusOr<size_t> external_bytes_ = 0;
 };
 
 class FakeGpuBackend : public GpuBackend {
@@ -462,6 +493,9 @@ class TestDelegateKernel : public DelegateKernel {
  public:
   const FakeGpuInferenceContext* fake_ctx() const {
     return static_cast<const FakeGpuInferenceContext*>(ctx_.get());
+  }
+  FakeGpuInferenceContext* mutable_fake_ctx() {
+    return static_cast<FakeGpuInferenceContext*>(ctx_.get());
   }
 
  protected:
@@ -1255,6 +1289,221 @@ TEST(DelegateKernelFingerprintTest,
           kernel, sg1->context(), /*delegate_params=*/nullptr);
   EXPECT_NE(ext_sg0_canonical_id, ext_sg1_distinct_id);
   session.delegate_data->weight_loader = nullptr;
+}
+
+struct RecordedProfilerEvent {
+  std::string tag;
+  tflite::Profiler::EventType type;
+  uint64_t metric;
+  int64_t metadata1;
+  int64_t metadata2;
+};
+
+class RecordingProfiler : public tflite::Profiler {
+ public:
+  uint32_t BeginEvent(const char*, EventType, int64_t, int64_t) override {
+    return 0;
+  }
+  void EndEvent(uint32_t) override {}
+  void AddEvent(const char* tag, EventType event_type, uint64_t metric,
+                int64_t event_metadata1, int64_t event_metadata2) override {
+    events_.push_back(RecordedProfilerEvent{
+        .tag = tag != nullptr ? tag : "",
+        .type = event_type,
+        .metric = metric,
+        .metadata1 = event_metadata1,
+        .metadata2 = event_metadata2,
+    });
+  }
+
+  const std::vector<RecordedProfilerEvent>& events() const { return events_; }
+  void Clear() { events_.clear(); }
+
+ private:
+  std::vector<RecordedProfilerEvent> events_;
+};
+
+::ml_drift::ProfilingInfo MakeSampleProfilingInfo() {
+  ::ml_drift::ProfilingInfo info;
+  info.dispatches.push_back(::ml_drift::ProfilingInfo::DispatchInfo{
+      .label = "add",
+      .duration = absl::Microseconds(42),
+      .read_mem_size = 512,
+      .write_mem_size = 256,
+      .flops = 128,
+      .inshape = {::ml_drift::BHWC(1, 1, 1, 4).ToShape()},
+      .outshape = {::ml_drift::BHWC(1, 1, 1, 4).ToShape()},
+      .work_group_size = ::ml_drift::int3(32, 1, 1),
+  });
+  return info;
+}
+
+TEST(DelegateKernelProfileDispatchTest,
+     DisabledEmitsDefaultEventShapeWithoutTelemetry) {
+  const std::vector<uint8_t> model_bytes =
+      BuildTwoSubgraphAddModel({1.0f, 2.0f, 3.0f, 4.0f},
+                               {5.0f, 6.0f, 7.0f, 8.0f});
+  ScopedTempDir temp_dir("profile_dispatch_disabled");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "profile_dispatch_disabled",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->enable_op_profiling = false;
+
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+
+  TestDelegateKernel* kernel = session.kernels[0];
+  kernel->mutable_fake_ctx()->SetProfileResult(MakeSampleProfilingInfo());
+  kernel->mutable_fake_ctx()->SetMemoryAllocated(1000, 2000, 3000);
+
+  RecordingProfiler profiler;
+  TfLiteContext context = {};
+  context.profiler = &profiler;
+
+  ASSERT_OK(DelegateKernelTestPeer::ProfileDispatch(*kernel, &context));
+  EXPECT_THAT(
+      profiler.events(),
+      ElementsAre(FieldsAre(
+          "add",
+          tflite::Profiler::EventType::DELEGATE_PROFILED_OPERATOR_INVOKE_EVENT,
+          42, 0, 0)));
+
+  // Null options should also preserve the default event shape.
+  profiler.Clear();
+  session.delegate_data->options.reset();
+  ASSERT_OK(DelegateKernelTestPeer::ProfileDispatch(*kernel, &context));
+  EXPECT_THAT(
+      profiler.events(),
+      ElementsAre(FieldsAre(
+          "add",
+          tflite::Profiler::EventType::DELEGATE_PROFILED_OPERATOR_INVOKE_EVENT,
+          42, 0, 0)));
+}
+
+TEST(DelegateKernelProfileDispatchTest,
+     EnabledReusesKernelIdAcrossRepeatedDispatchesAndSeparatesKernels) {
+  const std::vector<uint8_t> model_bytes =
+      BuildTwoSubgraphAddModel({1.0f, 2.0f, 3.0f, 4.0f},
+                               {5.0f, 6.0f, 7.0f, 8.0f});
+  ScopedTempDir temp_dir("profile_dispatch_enabled");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "profile_dispatch_enabled",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->enable_op_profiling = true;
+
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 1));
+
+  TestDelegateKernel* kernel0 = session.kernels[0];
+  TestDelegateKernel* kernel1 = session.kernels[1];
+  kernel0->mutable_fake_ctx()->SetProfileResult(MakeSampleProfilingInfo());
+  kernel0->mutable_fake_ctx()->SetMemoryAllocated(1000, 2000, 3000);
+  kernel1->mutable_fake_ctx()->SetProfileResult(MakeSampleProfilingInfo());
+  kernel1->mutable_fake_ctx()->SetMemoryAllocated(4000, 5000, 6000);
+
+  RecordingProfiler profiler;
+  TfLiteContext context = {};
+  context.profiler = &profiler;
+
+  ASSERT_OK(DelegateKernelTestPeer::ProfileDispatch(*kernel0, &context));
+  ASSERT_EQ(profiler.events().size(), 3);
+  const int64_t kernel0_id = profiler.events()[0].metadata2;
+  EXPECT_GE(kernel0_id, ::ml_drift::kMinTfLiteProfilerKernelId);
+  const std::string expected_meta0 = absl::StrCat(
+      "ml_drift_dispatch_meta|", kernel0_id,
+      "|0|512|256|128|32,1,1|{bhwc, {1, 1, 1, 4}}|{bhwc, {1, 1, 1, 4}}|add");
+  const std::string expected_mem0 =
+      absl::StrCat("ml_drift_gpu_mem|", kernel0_id, "|1000|2000|3000");
+  EXPECT_THAT(
+      profiler.events(),
+      ElementsAre(
+          FieldsAre("add",
+                    tflite::Profiler::EventType::
+                        DELEGATE_PROFILED_OPERATOR_INVOKE_EVENT,
+                    42, 0, kernel0_id),
+          FieldsAre(expected_meta0,
+                    tflite::Profiler::EventType::TELEMETRY_DELEGATE_EVENT, 0, 0,
+                    kernel0_id),
+          FieldsAre(expected_mem0,
+                    tflite::Profiler::EventType::TELEMETRY_DELEGATE_EVENT, 0,
+                    -1, kernel0_id)));
+
+  // A repeated dispatch after a profiler reset reuses the same `kernel_id_`
+  // and still re-emits the metadata and memory telemetry events.
+  profiler.Clear();
+  ASSERT_OK(DelegateKernelTestPeer::ProfileDispatch(*kernel0, &context));
+  EXPECT_THAT(
+      profiler.events(),
+      ElementsAre(
+          FieldsAre("add",
+                    tflite::Profiler::EventType::
+                        DELEGATE_PROFILED_OPERATOR_INVOKE_EVENT,
+                    42, 0, kernel0_id),
+          FieldsAre(expected_meta0,
+                    tflite::Profiler::EventType::TELEMETRY_DELEGATE_EVENT, 0, 0,
+                    kernel0_id),
+          FieldsAre(expected_mem0,
+                    tflite::Profiler::EventType::TELEMETRY_DELEGATE_EVENT, 0,
+                    -1, kernel0_id)));
+
+  // A second kernel instance receives a distinct kernel ID.
+  profiler.Clear();
+  ASSERT_OK(DelegateKernelTestPeer::ProfileDispatch(*kernel1, &context));
+  ASSERT_EQ(profiler.events().size(), 3);
+  const int64_t kernel1_id = profiler.events()[0].metadata2;
+  EXPECT_GE(kernel1_id, ::ml_drift::kMinTfLiteProfilerKernelId);
+  EXPECT_NE(kernel1_id, kernel0_id);
+  EXPECT_EQ(profiler.events()[2].tag,
+            absl::StrCat("ml_drift_gpu_mem|", kernel1_id, "|4000|5000|6000"));
+}
+
+TEST(DelegateKernelProfileDispatchTest,
+     MemoryQueryErrorsMapToNegativeOneAndProfileErrorsPropagate) {
+  const std::vector<uint8_t> model_bytes =
+      BuildTwoSubgraphAddModel({1.0f, 2.0f, 3.0f, 4.0f},
+                               {5.0f, 6.0f, 7.0f, 8.0f});
+  ScopedTempDir temp_dir("profile_dispatch_errors");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "profile_dispatch_errors",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->enable_op_profiling = true;
+
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+
+  TestDelegateKernel* kernel = session.kernels[0];
+  kernel->mutable_fake_ctx()->SetProfileResult(MakeSampleProfilingInfo());
+  kernel->mutable_fake_ctx()->SetMemoryAllocated(
+      absl::UnimplementedError("intermediate unsupported"), 4096,
+      absl::InternalError("external failed"));
+
+  RecordingProfiler profiler;
+  TfLiteContext context = {};
+  context.profiler = &profiler;
+
+  ASSERT_OK(DelegateKernelTestPeer::ProfileDispatch(*kernel, &context));
+  ASSERT_EQ(profiler.events().size(), 3);
+  const int64_t kernel_id = profiler.events()[0].metadata2;
+  EXPECT_THAT(
+      profiler.events()[2],
+      FieldsAre(absl::StrCat("ml_drift_gpu_mem|", kernel_id, "|-1|4096|-1"),
+                tflite::Profiler::EventType::TELEMETRY_DELEGATE_EVENT, 0, -1,
+                kernel_id));
+
+  // Errors from `ctx_->Profile` propagate without emitting profiler events.
+  profiler.Clear();
+  kernel->mutable_fake_ctx()->SetProfileResult(
+      absl::UnavailableError("gpu timing unavailable"));
+  EXPECT_EQ(DelegateKernelTestPeer::ProfileDispatch(*kernel, &context).code(),
+            absl::StatusCode::kUnavailable);
+  EXPECT_THAT(profiler.events(), IsEmpty());
 }
 
 INSTANTIATE_TEST_SUITE_P(GraphAndIrPipelines, DelegateKernelCacheCollisionTest,
