@@ -151,6 +151,11 @@ class PerChannelHybridDepthwiseConvolutionOpModel
 
   void SetBias(const std::vector<float>& data) { PopulateTensor(bias_, data); }
 
+  // Quantizes the filter with the single scale of a per-tensor filter.
+  void SetPerTensorFilter(const std::vector<float>& data) {
+    QuantizeAndPopulate<int8_t>(filter_, data);
+  }
+
   std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
 };
 
@@ -452,6 +457,45 @@ TEST_P(PerChannelHybridDepthwiseConvolutionOpTest,
                       24, 36, 0, 0,  4,  8,  0,  0,  16, 24, 0,  0,
                   },
                   0.16)));
+}
+
+// A filter quantized per-tensor has a single scale. Every output channel must
+// use it: the hybrid kernels read one filter scale per output channel.
+TEST_P(PerChannelHybridDepthwiseConvolutionOpTest, PerTensorFilterTest) {
+  PerChannelHybridDepthwiseConvolutionOpModel m(
+      GetRegistration(), {TensorType_FLOAT32, {1, 2, 3, 2}},
+      {TensorType_INT8,
+       // [1 * 2 * 2 * 4] as [input_channel, y, x, output_channel]
+       {1, 2, 2, 4},
+       /*min=*/0,
+       /*max=*/0,
+       /*scale=*/0.1,
+       /*zero_point=*/0},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+  m.SetInput({
+      // [1 * 2 * 3 * 2] as [batch, y, x, input_channel]
+      3, 2,    // batch = 0, y = 0, x = 0
+      1, -1,   // batch = 0, y = 0, x = 1
+      -2, -3,  // batch = 0, y = 0, x = 2
+      4, 3,    // batch = 0, y = 1, x = 0
+      2, -2,   // batch = 0, y = 1, x = 1
+      -3, -4,  // batch = 0, y = 1, x = 2
+  });
+  m.SetPerTensorFilter({
+      // [1 * 2 * 2 * 4] as [input_channel, y, x, output_channel]
+      // depth multiplier = 2
+      1, 2, 3, 4,  // y = 0, x = 0
+      3, 4, 5, 6,  // y = 0, x = 1
+      7, 8, 5, 6,  // y = 1, x = 0
+      3, 4, 1, 2,  // y = 1, x = 1
+  });
+  m.SetBias({3, -2, 4, 6});
+
+  // Invoke and verify output.
+  // output has dimension [1 * 1 * 2 * 4] as [batch, y, x, output_channel]
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
+                                 {43, 48, 18, 22, 3, -4, -28, -36}, 0.16)));
 }
 
 INSTANTIATE_TEST_SUITE_P(

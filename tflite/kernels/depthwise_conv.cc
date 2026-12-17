@@ -83,6 +83,9 @@ struct OpData {
   int32_t input_quantized_index;
   int32_t scaling_factors_index;
   int32_t input_offset_index;
+  // Hybrid filter scales, one per output channel. A per-tensor filter scale
+  // is broadcast to every output channel.
+  std::vector<float> per_channel_scale;
 };
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
@@ -238,6 +241,15 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     TF_LITE_ENSURE_EQ(
         context, affine_quantization->scale->size,
         filter->dims->data[affine_quantization->quantized_dimension]);
+    // The hybrid kernels read one filter scale per output channel. A filter
+    // quantized per-tensor carries a single scale, so broadcast it.
+    const int num_scales = affine_quantization->scale->size;
+    TF_LITE_ENSURE(context, num_scales == 1 || num_scales == output_channels);
+    data->per_channel_scale.resize(output_channels);
+    for (int i = 0; i < output_channels; ++i) {
+      data->per_channel_scale[i] =
+          affine_quantization->scale->data[num_scales == 1 ? 0 : i];
+    }
     // Eval uses NumElements(input) in int arithmetic for per-batch
     // quantization, so reject oversized shapes during Prepare.
     int input_num_elements = 0;
@@ -588,15 +600,15 @@ TfLiteStatus EvalHybridPerChannel(TfLiteContext* context, TfLiteNode* node,
   op_params.float_activation_min = output_activation_min;
   op_params.float_activation_max = output_activation_max;
   TF_LITE_ENSURE(context, filter->quantization.type != kTfLiteNoQuantization);
-  const auto* affine_quantization =
-      reinterpret_cast<TfLiteAffineQuantization*>(filter->quantization.params);
+  TF_LITE_ENSURE_EQ(context, data->per_channel_scale.size(),
+                    SizeOfDimension(filter, 3));
   if (kernel_type == kReference) {
     reference_integer_ops::DepthwiseConvHybridPerChannel(
         op_params, scaling_factors_ptr, GetTensorShape(input),
         quantized_input_ptr_batch, GetTensorShape(filter),
         GetTensorData<int8>(filter), GetTensorShape(bias),
         GetTensorData<float>(bias), GetTensorShape(output),
-        GetTensorData<float>(output), affine_quantization->scale->data,
+        GetTensorData<float>(output), data->per_channel_scale.data(),
         input_offset_ptr);
   } else {
     optimized_integer_ops::DepthwiseConvHybridPerChannel(
@@ -604,7 +616,7 @@ TfLiteStatus EvalHybridPerChannel(TfLiteContext* context, TfLiteNode* node,
         quantized_input_ptr_batch, GetTensorShape(filter),
         GetTensorData<int8>(filter), GetTensorShape(bias),
         GetTensorData<float>(bias), GetTensorShape(output),
-        GetTensorData<float>(output), affine_quantization->scale->data,
+        GetTensorData<float>(output), data->per_channel_scale.data(),
         input_offset_ptr, CpuBackendContext::GetFromContext(context));
   }
 
