@@ -109,7 +109,29 @@ Expected<size_t> AhwbBuffer::GetSize(AHardwareBuffer* ahwb) {
          ahwb_desc.layers * bytes_per_pixel;
 }
 
-Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event) {
+uint64_t AhwbBuffer::ResolveLockUsage(uint64_t alloc_usage,
+                                      LiteRtTensorBufferLockMode mode) {
+  const uint64_t alloc_read = alloc_usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK;
+  const uint64_t alloc_write =
+      alloc_usage & AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK;
+  const uint64_t read_usage =
+      alloc_read != 0 ? alloc_read : AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
+  const uint64_t write_usage =
+      alloc_write != 0 ? alloc_write : AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
+
+  switch (mode) {
+    case kLiteRtTensorBufferLockModeRead:
+      return read_usage;
+    case kLiteRtTensorBufferLockModeWrite:
+      return write_usage;
+    case kLiteRtTensorBufferLockModeReadWrite:
+    default:
+      return read_usage | write_usage;
+  }
+}
+
+Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event,
+                                 LiteRtTensorBufferLockMode mode) {
   if (!IsSupported()) {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "AHardwareBuffers are not supported on this platform");
@@ -124,12 +146,13 @@ Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event) {
     // dispatch invocation).
     LITERT_ASSIGN_OR_RETURN(fence, event->DupFd());
   }
+  AHardwareBuffer_Desc lock_desc;
+  AhwbWrapper().Describe(ahwb, &lock_desc);
+  const uint64_t lock_usage = ResolveLockUsage(lock_desc.usage, mode);
   void* host_addr;
   LITERT_RETURN_IF_ERROR(
-      AhwbWrapper().Lock(ahwb,
-                         AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
-                             AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY,
-                         fence, /*rect=*/nullptr, &host_addr) == 0,
+      AhwbWrapper().Lock(ahwb, lock_usage, fence, /*rect=*/nullptr,
+                         &host_addr) == 0,
       Unexpected(kLiteRtStatusErrorRuntimeFailure, "Failed to lock AHWB"));
   return host_addr;
 }
