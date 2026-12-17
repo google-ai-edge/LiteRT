@@ -112,6 +112,10 @@ struct Config {
   // channel, like the ones of the 26B-A4B and 31B models.
   bool empty_thought_channel = false;
 
+  // Whether the LM head is the token embedding table. Checkpoints with an
+  // untied LM head hold "lm_head.weight".
+  bool tie_word_embeddings = true;
+
   enum class LayerType { kGlobal, kLocalSliding };
 
   // Every `attention_pattern_size`-th layer is global and the others are

@@ -220,6 +220,7 @@ void ExpectSameConfig(const Config& actual, const Config& expected) {
   EXPECT_EQ(actual.num_global_kv_heads, expected.num_global_kv_heads);
   EXPECT_EQ(actual.attention_k_eq_v, expected.attention_k_eq_v);
   EXPECT_EQ(actual.empty_thought_channel, expected.empty_thought_channel);
+  EXPECT_EQ(actual.tie_word_embeddings, expected.tie_word_embeddings);
   if (expected.vocab_size_per_layer_input != 0) {
     EXPECT_EQ(actual.vocab_size_per_layer_input,
               expected.vocab_size_per_layer_input);
@@ -357,6 +358,40 @@ TEST(Gemma4ConfigTest, Dense31BGlobalLayersUseKAsVWithFewerKvHeads) {
   EXPECT_EQ(config.LayerHeadDim(kLocalLayer), 256);
   EXPECT_EQ(config.LayerHeadDim(kGlobalLayer), 512);
   EXPECT_EQ(config.NumKvSharedLayers(), 0);
+}
+
+TEST(Gemma4ConfigTest, TopLevelTieWordEmbeddingsWins) {
+  // Like the multimodal QAT checkpoints, whose text config says the opposite.
+  const std::string base_json = E2BConfigJson();
+  std::string json = base_json;
+  absl::StrReplaceAll({{R"("model_type": "gemma4_text",)",
+                        R"("model_type": "gemma4_text",
+                           "tie_word_embeddings": false,)"}},
+                      &json);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Config config,
+                                  Config::FromHfConfigJson(json));
+  EXPECT_TRUE(config.tie_word_embeddings);
+
+  // Top-level false over a text config true.
+  json = base_json;
+  absl::StrReplaceAll({{R"("tie_word_embeddings": true)",
+                        R"("tie_word_embeddings": false)"},
+                       {R"("model_type": "gemma4_text",)",
+                        R"("model_type": "gemma4_text",
+                           "tie_word_embeddings": true,)"}},
+                      &json);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(config, Config::FromHfConfigJson(json));
+  EXPECT_FALSE(config.tie_word_embeddings);
+
+  // The text config applies without a top-level value.
+  json = base_json;
+  absl::StrReplaceAll({{R"("tie_word_embeddings": true,)", ""},
+                       {R"("model_type": "gemma4_text",)",
+                        R"("model_type": "gemma4_text",
+                           "tie_word_embeddings": false,)"}},
+                      &json);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(config, Config::FromHfConfigJson(json));
+  EXPECT_FALSE(config.tie_word_embeddings);
 }
 
 TEST(Gemma4ConfigTest, GlobalHeadDimDefaultsTo512) {

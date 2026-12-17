@@ -109,10 +109,15 @@ struct LoadedTensors {
 // Creates the weight mapping and the embedding tables.
 //
 // `register_backend_hooks` is called to register backend specific hooks after
-// the common Gemma 4 ones and before any weight is loaded.
+// the common Gemma 4 ones and before any weight is loaded. When
+// `clamp_blockwise_scales_to_fp16` is true (XNNPACK), the blockwise scales of
+// the graph weights are clamped to the normal FP16 range; when false (e.g.
+// YNNPACK), only their non-finite scales are replaced. See
+// `SanitizeQuantizedScalesHooks`.
 absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
     SafetensorLoader loader, const Config& config,
-    absl::FunctionRef<void(LazyTensorMapping&)> register_backend_hooks);
+    absl::FunctionRef<void(LazyTensorMapping&)> register_backend_hooks,
+    bool clamp_blockwise_scales_to_fp16 = true);
 
 // Returns handles to the same graph tensors with different backend mixins.
 template <class... ToMixins, class... Mixins>
@@ -285,6 +290,9 @@ struct GenerateOptions {
   SamplerOptions sampling;
   bool verbose = false;
   TokenPrinter::Kind print = TokenPrinter::Kind::kTokens;
+  // Whether the backend stores blockwise scales as FP16 (XNNPACK), see
+  // `LoadWeightsAndPrepareTensors`.
+  bool clamp_blockwise_scales_to_fp16 = true;
 };
 
 // Runs Gemma 4.
@@ -343,7 +351,8 @@ absl::Status Generate(
   LRT_TENSOR_ASSIGN_OR_RETURN(
       LoadedTensors loaded_tensors,
       LoadWeightsAndPrepareTensors(std::move(loader), config,
-                                   register_backend_hooks));
+                                   register_backend_hooks,
+                                   options.clamp_blockwise_scales_to_fp16));
 
   TRACE_EVENT_BEGIN(kTensorApiCategory, "TokenizerEncode");
   std::vector<int32_t> input_tokens =

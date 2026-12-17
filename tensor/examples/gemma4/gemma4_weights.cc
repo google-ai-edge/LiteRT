@@ -15,14 +15,25 @@ limitations under the License.
 
 #include "tensor/examples/gemma4/gemma4_weights.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/strings/strip.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/examples/utils/perfetto_session.h"
@@ -33,86 +44,72 @@ limitations under the License.
 
 namespace litert::tensor::examples::gemma4 {
 
-absl::flat_hash_map<std::string, std::string> GetGemma4WeightMapping(
-    int n_layers) {
-  absl::flat_hash_map<std::string, std::string> mapping;
-
-  // Embedding
-  mapping["model.language_model.embed_tokens.weight"] =
-      "model.embed_tokens.weight";
-
-  // LM head.
-  mapping["lm_head.weight"] = "lm_head.weight";
-
-  // Final norm
-  mapping["model.language_model.norm.weight"] = "model.norm.weight";
-
-  // Per-layer input weights
-  mapping["model.language_model.embed_tokens_per_layer.weight"] =
-      "model.embed_tokens_per_layer.weight";
-  mapping["model.language_model.per_layer_model_projection.weight"] =
-      "model.per_layer_model_projection.weight";
-  mapping["model.language_model.per_layer_projection_norm.weight"] =
-      "model.per_layer_projection_norm.weight";
-
-  // Per-layer weights
-  for (int i = 0; i < n_layers; ++i) {
-    std::string hf_prefix = absl::StrCat("model.language_model.layers.", i);
-    std::string model_prefix = absl::StrCat("model.layers.", i);
-
-    // Attention weights
-    mapping[absl::StrCat(hf_prefix, ".self_attn.q_proj.weight")] =
-        absl::StrCat(model_prefix, ".self_attn.q_proj.weight");
-    mapping[absl::StrCat(hf_prefix, ".self_attn.k_proj.weight")] =
-        absl::StrCat(model_prefix, ".self_attn.k_proj.weight");
-    mapping[absl::StrCat(hf_prefix, ".self_attn.v_proj.weight")] =
-        absl::StrCat(model_prefix, ".self_attn.v_proj.weight");
-    mapping[absl::StrCat(hf_prefix, ".self_attn.o_proj.weight")] =
-        absl::StrCat(model_prefix, ".self_attn.o_proj.weight");
-
-    // QK normalization
-    mapping[absl::StrCat(hf_prefix, ".self_attn.q_norm.weight")] =
-        absl::StrCat(model_prefix, ".self_attn.q_norm.weight");
-    mapping[absl::StrCat(hf_prefix, ".self_attn.k_norm.weight")] =
-        absl::StrCat(model_prefix, ".self_attn.k_norm.weight");
-
-    // MLP weights
-    mapping[absl::StrCat(hf_prefix, ".mlp.gate_proj.weight")] =
-        absl::StrCat(model_prefix, ".mlp.gate_proj.weight");
-    mapping[absl::StrCat(hf_prefix, ".mlp.up_proj.weight")] =
-        absl::StrCat(model_prefix, ".mlp.up_proj.weight");
-    mapping[absl::StrCat(hf_prefix, ".mlp.down_proj.weight")] =
-        absl::StrCat(model_prefix, ".mlp.down_proj.weight");
-
-    // Layer norms
-    mapping[absl::StrCat(hf_prefix, ".input_layernorm.weight")] =
-        absl::StrCat(model_prefix, ".input_layernorm.weight");
-    mapping[absl::StrCat(hf_prefix, ".post_attention_layernorm.weight")] =
-        absl::StrCat(model_prefix, ".post_attention_layernorm.weight");
-    mapping[absl::StrCat(hf_prefix, ".pre_feedforward_layernorm.weight")] =
-        absl::StrCat(model_prefix, ".pre_feedforward_layernorm.weight");
-    mapping[absl::StrCat(hf_prefix, ".post_feedforward_layernorm.weight")] =
-        absl::StrCat(model_prefix, ".post_feedforward_layernorm.weight");
-
-    // Per-layer input integration weights
-    mapping[absl::StrCat(hf_prefix, ".per_layer_input_gate.weight")] =
-        absl::StrCat(model_prefix, ".per_layer_input_gate.weight");
-    mapping[absl::StrCat(hf_prefix, ".per_layer_projection.weight")] =
-        absl::StrCat(model_prefix, ".per_layer_projection.weight");
-    mapping[absl::StrCat(hf_prefix, ".post_per_layer_input_norm.weight")] =
-        absl::StrCat(model_prefix, ".post_per_layer_input_norm.weight");
-
-    // Layer Scalar (replaces Gemma3 skip_scale)
-    mapping[absl::StrCat(hf_prefix, ".layer_scalar")] =
-        absl::StrCat(model_prefix, ".layer_scalar");
+std::optional<std::string> GetGemma4ModelName(
+    const absl::string_view checkpoint_name) {
+  absl::string_view name = checkpoint_name;
+  // `compressed-tensors` packs `<module>.weight` into
+  // `<module>.weight_{packed,scale,zero_point,shape}`, which the loader reads
+  // together when asked for `<module>.weight`.
+  if (absl::ConsumeSuffix(&name, "_packed")) {
+    if (!absl::EndsWith(name, ".weight")) {
+      return std::nullopt;
+    }
+  } else if (absl::EndsWith(name, ".weight_scale") ||
+             absl::EndsWith(name, ".weight_zero_point") ||
+             absl::EndsWith(name, ".weight_shape")) {
+    return std::nullopt;
   }
 
+  // Multimodal checkpoints nest the text model.
+  std::string model_name;
+  if (absl::ConsumePrefix(&name, "model.language_model.") ||
+      absl::ConsumePrefix(&name, "language_model.model.")) {
+    model_name = absl::StrCat("model.", name);
+  } else {
+    absl::ConsumePrefix(&name, "language_model.");
+    model_name = std::string(name);
+  }
+  if (model_name == "lm_head.weight") {
+    return model_name;
+  }
+
+  // Only the text model weights are used.
+  static constexpr absl::string_view kTextModules[] = {
+      "layers.",
+      "embed_tokens.",
+      "embed_tokens_per_layer.",
+      "norm.",
+      "per_layer_model_projection.",
+      "per_layer_projection_norm.",
+  };
+  absl::string_view module = model_name;
+  if (!absl::ConsumePrefix(&module, "model.") ||
+      absl::c_none_of(kTextModules, [&](absl::string_view prefix) {
+        return absl::StartsWith(module, prefix);
+      })) {
+    return std::nullopt;
+  }
+  return model_name;
+}
+
+absl::flat_hash_map<std::string, std::string> GetGemma4WeightMapping(
+    const absl::Span<const std::string> checkpoint_names) {
+  absl::flat_hash_map<std::string, std::string> mapping;
+  for (const std::string& checkpoint_name : checkpoint_names) {
+    if (std::optional<std::string> model_name =
+            GetGemma4ModelName(checkpoint_name)) {
+      // The packed weights are loaded through their logical name.
+      absl::string_view loaded_name = checkpoint_name;
+      absl::ConsumeSuffix(&loaded_name, "_packed");
+      mapping.emplace(loaded_name, *std::move(model_name));
+    }
+  }
   return mapping;
 }
 
 absl::StatusOr<TensorHandle> Gemma4WeightHooks::OnNotFound(
     TensorMapping& mapping, absl::string_view model_name) {
-  if (model_name == "lm_head.weight") {
+  if (model_name == "lm_head.weight" && tie_word_embeddings_) {
     // A clone, not the embedding tensor itself: the hooks convert the LM head
     // for the graph while the embedding table keeps the host format, and
     // neither sees the other's buffer replaced.
@@ -141,6 +138,117 @@ absl::Status FallbackBF16ToFp32Hooks::OnLoaded(absl::string_view model_name,
   }
   weight.SetType(Type::kFP32);
   weight.SetBuffer(fp32_buf);
+  return absl::OkStatus();
+}
+
+namespace {
+
+// Smallest normal FP16 value (2^-14). XNNPACK converts blockwise scales to
+// FP16, where smaller scales lose precision or flush to zero and larger ones
+// than `kMaxFp16` overflow. This floor keeps them valid on every XNNPACK
+// version.
+constexpr float kMinFp16Normal = 6.103515625e-5f;
+constexpr float kMaxFp16 = 65504.0f;
+
+// Returns `scale` clamped to [min_scale, max_scale], or `min_scale` if it isn't
+// finite (NaN or +/-inf).
+float ClampScale(const float scale, const float min_scale,
+                 const float max_scale) {
+  return std::isfinite(scale) ? std::clamp(scale, min_scale, max_scale)
+                              : min_scale;
+}
+
+// Returns `scale`, or 0 if it isn't finite.
+float ZeroIfNotFinite(const float scale) {
+  return std::isfinite(scale) ? scale : 0.0f;
+}
+
+// Returns a copy of `quantization` with `scales`.
+std::shared_ptr<PerChannelAffineQuantization> WithScales(
+    const PerChannelAffineQuantization& quantization,
+    std::vector<float> scales) {
+  auto copy = std::make_shared<PerChannelAffineQuantization>(quantization);
+  copy->scales = std::move(scales);
+  return copy;
+}
+
+// Returns an eager copy of the materialized `quantization` with `scales`. A
+// copy constructed one would keep the lazy spec of `quantization`, and
+// `ReleaseMaterializedData()` would then restore the original scales.
+std::shared_ptr<BlockwiseQuantization> WithScales(
+    const BlockwiseQuantization& quantization, std::vector<float> scales) {
+  auto copy = std::make_shared<BlockwiseQuantization>(
+      std::move(scales), quantization.zero_points, quantization.block_size,
+      quantization.quantized_dimension);
+  copy->block_shape = quantization.block_shape;
+  copy->scales_tensor_name = quantization.scales_tensor_name;
+  // Lets backends skip sanitizing normal FP16 scales again.
+  copy->SetPreSanitized(absl::c_all_of(copy->scales, [](const float scale) {
+    return scale >= kMinFp16Normal && scale <= kMaxFp16;
+  }));
+  return copy;
+}
+
+// Replaces the scales of `quantization` with `sanitize(scale)` and returns the
+// number of changed scales.
+//
+// Other tensors may share `quantization` (e.g. a tied LM head cloned from the
+// embedding table), so it isn't modified: `weight` gets a sanitized copy if
+// some scale changes.
+template <class QuantizationT, class Sanitize>
+int SanitizeScales(TensorHandle& weight, const QuantizationT& quantization,
+                   Sanitize sanitize) {
+  // NaN != NaN, but non-finite scales always sanitize to finite ones.
+  const int changed = static_cast<int>(absl::c_count_if(
+      quantization.scales,
+      [&](const float scale) { return sanitize(scale) != scale; }));
+  if (changed == 0) {
+    return 0;
+  }
+  std::vector<float> scales(quantization.scales.size());
+  absl::c_transform(quantization.scales, scales.begin(), sanitize);
+  weight.SetQuantization(WithScales(quantization, std::move(scales)));
+  return changed;
+}
+
+}  // namespace
+
+absl::Status SanitizeQuantizedScalesHooks::OnLoaded(
+    const absl::string_view model_name, TensorHandle& weight) {
+  const std::shared_ptr<const Quantization> quantization =
+      std::as_const(weight).GetQuantization();
+  if (quantization == nullptr) {
+    return absl::OkStatus();
+  }
+  int changed = 0;
+  if (absl::StatusOr<const PerChannelAffineQuantization&> per_channel =
+          quantization->As<const PerChannelAffineQuantization>();
+      per_channel.ok()) {
+    changed = SanitizeScales(weight, *per_channel, [](const float scale) {
+      return ClampScale(scale, std::numeric_limits<float>::min(),
+                        std::numeric_limits<float>::max());
+    });
+  } else if (absl::StatusOr<const BlockwiseQuantization&> blockwise =
+                 quantization->As<const BlockwiseQuantization>();
+             blockwise.ok()) {
+    if (blockwise->IsPreSanitized()) {
+      // The scales are finite and in the FP16 range: there's nothing to clamp,
+      // and lazy ones can stay unmaterialized.
+      return absl::OkStatus();
+    }
+    blockwise->EnsureMaterialized();
+    if (clamp_blockwise_to_fp16_ && !host_only_weights_.contains(model_name)) {
+      changed = SanitizeScales(weight, *blockwise, [](const float scale) {
+        return ClampScale(scale, kMinFp16Normal, kMaxFp16);
+      });
+    } else {
+      changed = SanitizeScales(weight, *blockwise, ZeroIfNotFinite);
+    }
+  }
+  if (changed > 0) {
+    ABSL_LOG(INFO) << "Clamped " << changed << " quantization scales of "
+                   << model_name;
+  }
   return absl::OkStatus();
 }
 

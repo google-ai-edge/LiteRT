@@ -403,6 +403,27 @@ TEST(ExecuteDecodeStepTest, RejectsEmbeddingTablesOfOtherWidths) {
       absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(LoadWeightsAndPrepareTensorsTest, UntiedConfigDoesNotFallBackToEmbeddings) {
+  Config config = TinyConfig();
+  config.tie_word_embeddings = false;
+  SafetensorFileGuard file =
+      CreateBf16EmbeddingCheckpoint(config, /*untied_lm_head=*/false);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      LoadedTensors loaded,
+      LoadWeightsAndPrepareTensors(std::move(loader), config,
+                                   [](LazyTensorMapping&) {}));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle embed_tokens,
+      loaded.weights.Get("model.embed_tokens.weight"));
+  EXPECT_EQ(embed_tokens.GetType(), Type::kBF16);
+  EXPECT_THAT(loaded.weights.Get("lm_head.weight"),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
 template <class Backend>
 class Gemma4RuntimeTest : public ::testing::Test {};
 TYPED_TEST_SUITE(Gemma4RuntimeTest, TestBackends, TestBackendNames);
@@ -913,6 +934,24 @@ TEST(ResolveConfigTest, PrefersTheConfigJsonNextToTheWeights) {
   WriteFile(weights_path.parent_path() / "config.json", "{");
   EXPECT_THAT(ResolveConfig(weights_path.string(), std::nullopt, loader),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(DeduceModelVariantTest, ReadsTheNormOfEveryTextModelPrefix) {
+  for (const absl::string_view name :
+       {"model.norm.weight", "model.language_model.norm.weight",
+        "language_model.model.norm.weight",
+        "language_model.model.layers.0.input_layernorm.weight"}) {
+    SCOPED_TRACE(name);
+    SafetensorFileGuard file = CreateTempSafetensor(
+        {{.name = std::string(name),
+          .type = Type::kFP32,
+          .shape = {2560},
+          .buffer = std::vector<float>(2560, 1.0f)}},
+        /*quant_config_json=*/"");
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                    SafetensorLoader::Load(file.GetPath()));
+    EXPECT_THAT(DeduceModelVariant(loader), IsOkAndHolds(ModelVariant::kE4B));
+  }
 }
 
 TEST(DeduceModelVariantTest, UsesTheHiddenSizeOfTheWeights) {

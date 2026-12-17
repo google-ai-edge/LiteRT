@@ -78,7 +78,11 @@ class TensorMappingHooks {
   //
   // May build the tensor, e.g. from other tensors obtained through
   // `mapping.Get()`, as long as it doesn't request `model_name` again. The
-  // result goes through `OnLoaded()` and is cached by the mapping.
+  // result goes through `OnLoaded()` and is cached by the mapping, unless it is
+  // a tensor that the mapping already holds (e.g. a tied weight returned by
+  // `mapping.Get()`), whose `OnLoaded()` hooks already ran. A shallow clone of
+  // a held tensor (`TensorHandle::ShallowClone()`) is a new tensor: it goes
+  // through `OnLoaded()` even though it shares its buffer.
   //
   // Returning a `NotFound` error lets the next chained hook handle the tensor.
   // Any other result stops the chain.
@@ -94,7 +98,9 @@ class TensorMappingHooks {
 // When a tensor isn't cached, it is loaded from the checkpoint. If the
 // checkpoint doesn't hold it, the hooks `TensorMappingHooks::OnNotFound()` are
 // called until one of them provides it. The resulting tensor then goes through
-// every hook `TensorMappingHooks::OnLoaded()` and is cached.
+// every hook `TensorMappingHooks::OnLoaded()`, unless it is a tensor that the
+// mapping already holds (the same handle, not a shallow clone, either cached or
+// loaded by a nested `Get()` while caching is disabled), and is cached.
 class LazyTensorMapping : public TensorMapping {
  public:
   // Creates an empty mapping.
@@ -189,6 +195,10 @@ class LazyTensorMapping : public TensorMapping {
   // Returns a `NotFound` error if the checkpoint doesn't hold that tensor.
   absl::StatusOr<TensorHandle> Load(absl::string_view model_name);
 
+  // Implements `Get()`, which tracks the nesting of the calls that hooks make
+  // from `TensorMappingHooks::OnNotFound()`.
+  absl::StatusOr<TensorHandle> LookUpOrLoad(absl::string_view model_name);
+
   // Maps the graph building names to the checkpoint names.
   absl::flat_hash_map<std::string, std::string> name_mapping_;
   // The loader of the checkpoint, or the loader function (at most one).
@@ -200,6 +210,13 @@ class LazyTensorMapping : public TensorMapping {
   std::vector<std::unique_ptr<TensorMappingHooks>> hooks_;
   absl::flat_hash_map<std::string, TensorHandle> tensors_;
   bool cache_loaded_tensors_ = true;
+  // The nesting depth of the `Get()` calls.
+  int get_depth_ = 0;
+  // The tensors that went through `OnLoaded()` during the outermost `Get()`
+  // call while caching was disabled (`SetCacheLoadedTensors(false)`), so that
+  // `OnLoaded()` doesn't run again when a hook returns one of them from
+  // `OnNotFound()`. Cleared when the outermost `Get()` returns.
+  std::vector<TensorHandle> uncached_loaded_tensors_;
 };
 
 }  // namespace litert::tensor::examples

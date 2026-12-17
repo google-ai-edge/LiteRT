@@ -111,6 +111,7 @@ cc_library(
         ":safetensor_loader",
         "//tensor",
         "//tensor/utils:macros",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:any_invocable",

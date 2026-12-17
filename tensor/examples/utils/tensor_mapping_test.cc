@@ -200,13 +200,12 @@ TEST(LazyTensorMappingTest, ChainsHooksInRegistrationOrder) {
                                   mapping.Get("model.alias"));
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle tensor, mapping.Get("model.a"));
   EXPECT_EQ(alias.GetBufferPtr(), tensor.GetBufferPtr());
-  // Every `OnLoaded()` is called. `OnNotFound()` stops at the hooks that
+  // Every `OnLoaded()` is called, once per buffer: the alias is the tensor
+  // that the mapping already loaded. `OnNotFound()` stops at the hooks that
   // provide the tensor.
-  EXPECT_THAT(
-      log,
-      ElementsAre("first.OnNotFound(model.alias)", "first.OnLoaded(model.a)",
-                  "last.OnLoaded(model.a)", "first.OnLoaded(model.alias)",
-                  "last.OnLoaded(model.alias)"));
+  EXPECT_THAT(log, ElementsAre("first.OnNotFound(model.alias)",
+                               "first.OnLoaded(model.a)",
+                               "last.OnLoaded(model.a)"));
 
   log.clear();
   EXPECT_THAT(mapping.Get("model.missing"),
@@ -222,12 +221,75 @@ TEST(LazyTensorMappingTest, RegisterAppendsHooks) {
           .Register<AliasHooks>()
           .Register<RecordingHooks>(log, "hooks");
 
-  // Tensors provided at construction don't go through the hooks.
+  // Tensors provided at construction don't go through the hooks, nor do the
+  // aliases of tensors that the mapping holds.
   ASSERT_THAT(mapping.Get("model.a"), IsOk());
+  ASSERT_THAT(mapping.Get("model.alias"), IsOk());
   EXPECT_THAT(log, IsEmpty());
 
-  ASSERT_THAT(mapping.Get("model.alias"), IsOk());
-  EXPECT_THAT(log, ElementsAre("hooks.OnLoaded(model.alias)"));
+  // The appended hooks run for the tensors that the mapping misses.
+  EXPECT_THAT(mapping.Get("model.missing"),
+              StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(log, ElementsAre("hooks.OnNotFound(model.missing)"));
+}
+
+// Provides "model.copy" as a new tensor holding the values of "model.a".
+class CopyHooks : public TensorMappingHooks {
+ public:
+  absl::StatusOr<TensorHandle> OnNotFound(
+      TensorMapping& mapping, absl::string_view model_name) override {
+    if (model_name == "model.copy") {
+      return MappingTestTensor();
+    }
+    return TensorMappingHooks::OnNotFound(mapping, model_name);
+  }
+};
+
+TEST(LazyTensorMappingTest, CallsOnLoadedOnNewTensorsProvidedByHooks) {
+  std::vector<std::string> log;
+  LazyTensorMapping mapping =
+      LazyTensorMapping({{"model.a", MappingTestTensor()}})
+          .Register<CopyHooks>()
+          .Register<RecordingHooks>(log, "hooks");
+
+  ASSERT_THAT(mapping.Get("model.copy"), IsOk());
+  EXPECT_THAT(log, ElementsAre("hooks.OnLoaded(model.copy)"));
+}
+
+// Provides "model.clone" as a shallow clone of "model.a".
+class CloneHooks : public TensorMappingHooks {
+ public:
+  absl::StatusOr<TensorHandle> OnNotFound(
+      TensorMapping& mapping, absl::string_view model_name) override {
+    if (model_name == "model.clone") {
+      LRT_TENSOR_ASSIGN_OR_RETURN(TensorHandle tensor, mapping.Get("model.a"));
+      return tensor.ShallowClone();
+    }
+    return TensorMappingHooks::OnNotFound(mapping, model_name);
+  }
+};
+
+TEST(LazyTensorMappingTest, CallsOnLoadedOnShallowClonesOfHeldTensors) {
+  std::vector<std::string> log;
+  LazyTensorMapping mapping =
+      LazyTensorMapping({{"model.a", MappingTestTensor()}})
+          .Register<AliasHooks>()
+          .Register<CloneHooks>()
+          .Register<RecordingHooks>(log, "hooks");
+
+  // The same handle as a held tensor skips `OnLoaded()`.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle tensor, mapping.Get("model.a"));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle alias,
+                                  mapping.Get("model.alias"));
+  EXPECT_EQ(alias, tensor);
+  EXPECT_THAT(log, IsEmpty());
+
+  // A shallow clone sharing its buffer goes through `OnLoaded()`.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle clone,
+                                  mapping.Get("model.clone"));
+  EXPECT_NE(clone, tensor);
+  EXPECT_EQ(clone.GetBufferPtr(), tensor.GetBufferPtr());
+  EXPECT_THAT(log, ElementsAre("hooks.OnLoaded(model.clone)"));
 }
 
 TEST(LazyTensorMappingTest, SetBypassesHooks) {
@@ -375,6 +437,26 @@ TEST(LazyTensorMappingTest, SetCacheLoadedTensorsFalseStreamsCheckpointLoads) {
                                   mapping.Get("model.pinned"));
   EXPECT_FALSE(weak_pinned.expired());
   EXPECT_EQ(got_pinned.GetBufferPtr(), weak_pinned.lock());
+}
+
+TEST(LazyTensorMappingTest,
+     SetCacheLoadedTensorsFalseCallsOnLoadedOnceForNestedGets) {
+  SafetensorFileGuard file = CreateMappingTestSafetensor();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(LazyTensorMapping mapping,
+                                  CreateMappingTestMapping(file));
+  std::vector<std::string> log;
+  mapping.Register<AliasHooks>().Register<RecordingHooks>(log, "hooks");
+  mapping.SetCacheLoadedTensors(false);
+
+  // The alias is the tensor that the nested `Get()` loaded, even though the
+  // mapping doesn't cache it.
+  ASSERT_THAT(mapping.Get("model.alias"), IsOk());
+  EXPECT_THAT(log, ElementsAre("hooks.OnLoaded(model.a)"));
+
+  // The next `Get()` loads the tensor again.
+  log.clear();
+  ASSERT_THAT(mapping.Get("model.alias"), IsOk());
+  EXPECT_THAT(log, ElementsAre("hooks.OnLoaded(model.a)"));
 }
 
 TEST(LazyTensorMappingTest, LoaderFnRetainedHandleNotMutatedAcrossEvictions) {

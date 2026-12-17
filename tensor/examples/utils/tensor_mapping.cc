@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -53,24 +54,52 @@ LazyTensorMapping::LazyTensorMapping(
 
 absl::StatusOr<TensorHandle> LazyTensorMapping::Get(
     absl::string_view model_name) {
+  ++get_depth_;
+  absl::StatusOr<TensorHandle> tensor = LookUpOrLoad(model_name);
+  if (--get_depth_ == 0) {
+    uncached_loaded_tensors_.clear();
+  }
+  return tensor;
+}
+
+absl::StatusOr<TensorHandle> LazyTensorMapping::LookUpOrLoad(
+    absl::string_view model_name) {
   if (auto it = tensors_.find(model_name); it != tensors_.end()) {
     return it->second;
   }
   absl::StatusOr<TensorHandle> tensor_or = Load(model_name);
+  bool provided_by_hooks = false;
   for (const std::unique_ptr<TensorMappingHooks>& hooks : hooks_) {
     if (!absl::IsNotFound(tensor_or.status())) {
       break;
     }
     tensor_or = hooks->OnNotFound(*this, model_name);
+    provided_by_hooks = true;
   }
   LRT_TENSOR_ASSIGN_OR_RETURN(TensorHandle tensor, std::move(tensor_or));
-  for (const std::unique_ptr<TensorMappingHooks>& hooks : hooks_) {
-    LRT_TENSOR_RETURN_IF_ERROR(hooks->OnLoaded(model_name, tensor));
+  // A hook may return a tensor that the mapping already holds (e.g. a tied
+  // weight): its `OnLoaded()` hooks already ran, running them again would
+  // e.g. convert it twice. A shallow clone is a new tensor, even if it shares
+  // its buffer with a held one, and goes through `OnLoaded()`. Without
+  // caching, `tensors_` misses the tensors that a nested `Get()` loaded.
+  const bool already_held =
+      provided_by_hooks &&
+      (absl::c_any_of(tensors_,
+                      [&](const auto& name_and_tensor) {
+                        return name_and_tensor.second == tensor;
+                      }) ||
+       absl::c_linear_search(uncached_loaded_tensors_, tensor));
+  if (!already_held) {
+    for (const std::unique_ptr<TensorMappingHooks>& hooks : hooks_) {
+      LRT_TENSOR_RETURN_IF_ERROR(hooks->OnLoaded(model_name, tensor));
+    }
   }
   // The hooks may have added tensors to the cache, the lookup above can't be
   // reused.
   if (cache_loaded_tensors_) {
     tensors_.insert_or_assign(model_name, tensor);
+  } else if (!already_held) {
+    uncached_loaded_tensors_.push_back(tensor);
   }
   return tensor;
 }

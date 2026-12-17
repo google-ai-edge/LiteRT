@@ -465,6 +465,12 @@ absl::StatusOr<Config> Config::FromHfConfigJson(absl::string_view json) {
       text.Read("use_double_wide_mlp", &config.use_double_wide_mlp));
   LRT_TENSOR_RETURN_IF_ERROR(
       text.Read("attention_k_eq_v", &config.attention_k_eq_v));
+  // Multimodal checkpoints may say it in both configs: the top-level one
+  // describes the whole model, which is what the checkpoint holds.
+  LRT_TENSOR_RETURN_IF_ERROR(
+      text.Read("tie_word_embeddings", &config.tie_word_embeddings));
+  LRT_TENSOR_RETURN_IF_ERROR(
+      root.Read("tie_word_embeddings", &config.tie_word_embeddings));
   int num_kv_shared_layers = 0;
   LRT_TENSOR_RETURN_IF_ERROR(
       text.Read("num_kv_shared_layers", &num_kv_shared_layers));
