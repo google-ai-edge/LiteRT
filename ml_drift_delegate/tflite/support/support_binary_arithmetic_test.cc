@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <array>
+#include <cstdint>
 #include <tuple>
 #include <vector>
 
@@ -610,6 +611,79 @@ INSTANTIATE_TEST_SUITE_P(
           ::tflite::EnumNamesBuiltinOperator()[std::get<0>(info.param)], "_",
           TfLiteTypeGetName(std::get<1>(info.param)));
     });
+
+TEST(ConstInputTest, SupportsUnquantizedInt8AndUint8Scalar) {
+  for (const TfLiteType dtype : {kTfLiteInt8, kTfLiteUInt8}) {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddTensor(dtype, kDefaultDims);
+    int8_t value = 5;
+    const int b = context_builder.AddScalarConstTensor(dtype, &value);
+    const int c = context_builder.AddTensor(dtype, kDefaultDims);
+    TfLiteAddParams params{};
+    context_builder.SetOp(kTfLiteBuiltinAdd, /*version=*/1, &params,
+                          /*inputs=*/{a, b}, /*outputs=*/{c});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0))
+        << TfLiteTypeGetName(dtype);
+  }
+}
+
+TEST(ConstInputTest, RejectsUnquantizedInt8AndUint8Array) {
+  for (const TfLiteType dtype : {kTfLiteInt8, kTfLiteUInt8}) {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddTensor(dtype, kDefaultDims);
+    const int b = context_builder.AddConstTensor(dtype, {4});
+    const int c = context_builder.AddTensor(dtype, kDefaultDims);
+    TfLiteAddParams params{};
+    context_builder.SetOp(kTfLiteBuiltinAdd, /*version=*/1, &params,
+                          /*inputs=*/{a, b}, /*outputs=*/{c});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty())
+        << TfLiteTypeGetName(dtype);
+  }
+}
+
+TEST(ConstInputTest, RejectsUnquantizedInt4) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteInt4, kDefaultDims);
+  const int b = context_builder.AddConstTensor(kTfLiteInt4, {1});
+  const int c = context_builder.AddTensor(kTfLiteInt4, kDefaultDims);
+  TfLiteAddParams params{};
+  context_builder.SetOp(kTfLiteBuiltinAdd, /*version=*/1, &params,
+                        /*inputs=*/{a, b}, /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST(ConstInputTest, SupportsQuantizedInt8Array) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultDims);
+  const int b = context_builder.AddQuantizedTensor(kTfLiteInt8, {4});
+  context_builder.SetConst(b);
+  const int c = context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultDims);
+  TfLiteAddParams params{};
+  context_builder.SetOp(kTfLiteBuiltinAdd, /*version=*/1, &params,
+                        /*inputs=*/{a, b}, /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
+TEST(ConstInputTest, RejectsUnsupportedConstDtype) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteInt16, kDefaultDims);
+  const int b = context_builder.AddConstTensor(kTfLiteInt16, {4});
+  const int c = context_builder.AddTensor(kTfLiteInt16, kDefaultDims);
+  TfLiteAddParams params{};
+  context_builder.SetOp(kTfLiteBuiltinAdd, /*version=*/1, &params,
+                        /*inputs=*/{a, b}, /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
 
 }  // namespace
 }  // namespace litert::ml_drift::ir

@@ -121,6 +121,7 @@ cc_library(
     srcs = ["support_aux.cc"],
     hdrs = ["support_aux.h"],
     deps = [
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
         "//ml_drift_delegate/tflite:operation_parser",
         "//tflite/c:common",
         "//tflite/kernels:kernel_util",

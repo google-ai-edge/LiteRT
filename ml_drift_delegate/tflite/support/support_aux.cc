@@ -19,6 +19,7 @@
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "tflite/c/builtin_op_data.h"
 #include "tflite/c/common.h"
 #include "tflite/kernels/kernel_util.h"
@@ -79,6 +80,17 @@ bool CheckTensorDtype(const TfLiteTensor& tensor,
   if (supported_dtypes.find(tensor.type) == supported_dtypes.end()) {
     error =
         absl::StrCat("Unsupported dtype for ", tensor_name, ": ", tensor.type);
+    return false;
+  }
+  return true;
+}
+
+bool CheckConstDtype(const TfLiteTensor& tensor, const std::string& tensor_name,
+                     std::string& error) {
+  if (::tflite::IsConstantTensor(&tensor) &&
+      !IsConstInputDtypeSupported(tensor.type)) {
+    error = absl::StrCat("Unsupported dtype for constant ", tensor_name, ": ",
+                         tensor.type);
     return false;
   }
   return true;
