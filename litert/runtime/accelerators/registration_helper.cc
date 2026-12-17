@@ -94,6 +94,49 @@ LiteRtStatus RegisterAcceleratorFromDef(
   LITERT_RETURN_IF_ERROR(
       LiteRtRegisterAccelerator(env, accelerator.release(), nullptr, nullptr));
 
+  // Populate a local versioned handlers def gated by the outer
+  // `accelerator_def->abi_header` so pre-existing 200-byte accelerator
+  // prebuilts (which leave `buffer_handlers.abi_header` zero-initialized)
+  // neither fail version checks nor read past `struct_size`.
+  LiteRtCustomTensorBufferHandlersDef handlers_def = {};
+  handlers_def.abi_header = {
+      .struct_size = sizeof(LiteRtCustomTensorBufferHandlersDef),
+      .major_version = 1,
+      .minor_version = 1,
+      .reserved = 0,
+  };
+  handlers_def.create_func =
+      LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                         buffer_handlers.create_func)
+          ? accelerator_def->buffer_handlers.create_func
+          : nullptr;
+  handlers_def.destroy_func =
+      LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                         buffer_handlers.destroy_func)
+          ? accelerator_def->buffer_handlers.destroy_func
+          : nullptr;
+  handlers_def.lock_func = LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                                              buffer_handlers.lock_func)
+                               ? accelerator_def->buffer_handlers.lock_func
+                               : nullptr;
+  handlers_def.unlock_func =
+      LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                         buffer_handlers.unlock_func)
+          ? accelerator_def->buffer_handlers.unlock_func
+          : nullptr;
+  handlers_def.clear_func = LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                                               buffer_handlers.clear_func)
+                                ? accelerator_def->buffer_handlers.clear_func
+                                : nullptr;
+  handlers_def.import_func =
+      LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                         buffer_handlers.import_func)
+          ? accelerator_def->buffer_handlers.import_func
+          : nullptr;
+  handlers_def.copy_func = LITERT_ABI_HAS_API(accelerator_def, /*req_major=*/1,
+                                              buffer_handlers.copy_func)
+                               ? accelerator_def->buffer_handlers.copy_func
+                               : nullptr;
   for (size_t i = 0;
        i < accelerator_def->buffer_handlers.num_supported_buffer_types; ++i) {
     const LiteRtTensorBufferType buffer_type =
@@ -112,13 +155,8 @@ LiteRtStatus RegisterAcceleratorFromDef(
       device_tag = kLiteRtEnvOptionTagWebGpuDevice;
       queue_tag = kLiteRtEnvOptionTagWebGpuQueue;
     }
-    LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlers(
-        env, buffer_type, accelerator_def->buffer_handlers.create_func,
-        accelerator_def->buffer_handlers.destroy_func,
-        accelerator_def->buffer_handlers.lock_func,
-        accelerator_def->buffer_handlers.unlock_func,
-        accelerator_def->buffer_handlers.clear_func,
-        accelerator_def->buffer_handlers.import_func, device_tag, queue_tag));
+    LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlersFromDef(
+        env, buffer_type, device_tag, queue_tag, &handlers_def));
   }
 
   return kLiteRtStatusOk;

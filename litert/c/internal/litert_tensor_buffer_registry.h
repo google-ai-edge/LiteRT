@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 
+#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_environment_options.h"
@@ -34,6 +35,15 @@ LiteRtStatus LiteRtRegisterTensorBufferHandlers(
     UnlockCustomTensorBuffer unlock_func, ClearCustomTensorBuffer clear_func,
     ImportCustomTensorBuffer import_func, LiteRtEnvOptionTag device_tag,
     LiteRtEnvOptionTag queue_tag);
+
+// Registers custom tensor buffer handlers for `buffer_type` from a versioned
+// `LiteRtCustomTensorBufferHandlersDef`. `device_tag` and `queue_tag` are
+// passed explicitly so callers (such as hybrid accelerators) can override tags
+// per buffer type without copying or mutating `def`.
+LiteRtStatus LiteRtRegisterTensorBufferHandlersFromDef(
+    LiteRtEnvironment env, LiteRtTensorBufferType buffer_type,
+    LiteRtEnvOptionTag device_tag, LiteRtEnvOptionTag queue_tag,
+    const LiteRtCustomTensorBufferHandlersDef* def);
 
 // Retrieves a singleton instance of the tensor buffer registry.
 LiteRtStatus LiteRtGetTensorBufferRegistry(LiteRtEnvironment env,

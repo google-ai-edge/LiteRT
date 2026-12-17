@@ -58,6 +58,12 @@ class CustomBuffer {
   // Clears the Custom buffer.
   Expected<void> Clear();
 
+  // Returns OK if direct device-to-device copy from `src` is supported.
+  Expected<void> CanCopyFrom(const CustomBuffer& src) const;
+
+  // Copies data from `src` into this custom buffer on device.
+  Expected<void> CopyFrom(CustomBuffer& src);
+
   // Creates a custom buffer.
   static Expected<CustomBuffer> Alloc(LiteRtEnvironment env,
                                       const LiteRtRankedTensorType& tensor_type,

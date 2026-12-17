@@ -34,6 +34,7 @@ litert::Expected<void> TensorBufferRegistry::RegisterHandlers(
         it->second.unlock_func == handlers.unlock_func &&
         it->second.clear_func == handlers.clear_func &&
         it->second.import_func == handlers.import_func &&
+        it->second.copy_func == handlers.copy_func &&
         it->second.device_tag == handlers.device_tag &&
         it->second.queue_tag == handlers.queue_tag) {
       LITERT_LOG(LITERT_INFO,

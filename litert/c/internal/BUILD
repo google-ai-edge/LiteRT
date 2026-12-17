@@ -366,6 +366,8 @@ cc_library(
         # copybara:comment_end
     ],
     deps = [
+        ":litert_abi_header",
+        ":litert_custom_tensor_buffer_handlers_def",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_environment_options_header",
@@ -392,6 +394,7 @@ cc_library(
         # copybara:comment_end
     ],
     deps = [
+        ":litert_custom_tensor_buffer_handlers_def",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_environment_options_header",
@@ -409,6 +412,7 @@ cc_library(
         ":litert_accelerator.h",
         ":litert_runtime_context.h",
         ":litert_accelerator_registration.h",
+        ":litert_custom_tensor_buffer_handlers_def.h",
         ":litert_dispatch_delegate.h",
         ":litert_external_litert_buffer_context.h",
         ":litert_tensor_buffer_registry.h",

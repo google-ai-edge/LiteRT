@@ -88,6 +88,28 @@ typedef LiteRtStatus (*UnlockCustomTensorBuffer)(
 // Custom TensorBuffer handler function to clear a custom TensorBuffer.
 typedef LiteRtStatus (*ClearCustomTensorBuffer)(HwMemoryInfoPtr hw_memory_info);
 
+// Custom TensorBuffer handler function to copy from `src_hw_memory_info` into
+// `dst_hw_memory_info` on device. Both handles must be owned by the same
+// handler (the runtime currently restricts direct copies to matching
+// `LiteRtTensorBufferType`s, while this contract allows future interop-view
+// copies within the same handler).
+//
+// Handlers must validate destination capacity and storage compatibility (such
+// as buffer sizes, texture formats/dimensions, and device/context equality)
+// rather than assuming equal underlying allocations: packed buffer types copy
+// `packed_bytes`, while layout-specific GPU buffer/texture types copy the full
+// backing tensor storage. Handlers that do not support a buffer's layout or
+// strides should return `kLiteRtStatusErrorUnsupported`.
+//
+// This is the synchronous copy handler. When it returns `kLiteRtStatusOk`, any
+// later access to `dst_hw_memory_info` through LiteRT (`Lock`, inference,
+// another copy) observes the copied data, so the runtime does not attach an
+// event to `dst`. A backend with a single in-order device queue (such as
+// WebGPU) may satisfy this by queue ordering instead of a host wait.
+// Non-blocking copy will use a separate handler.
+typedef LiteRtStatus (*CopyCustomTensorBuffer)(
+    HwMemoryInfoPtr dst_hw_memory_info, HwMemoryInfoPtr src_hw_memory_info);
+
 #ifdef __cplusplus
 }
 #endif  // __cplusplus

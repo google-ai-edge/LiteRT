@@ -242,5 +242,39 @@ TEST(RegistrationHelperTest, MultipleEnvironmentsResolveOwnOpenClResources) {
   EXPECT_EQ(reinterpret_cast<std::uintptr_t>(info2->queue_id), kClQueue2);
 }
 
+TEST(RegistrationHelperTest, LegacyV1_0StructSizeIgnoresOutOfBoundsCopyFunc) {
+  static int copy_call_count = 0;
+  copy_call_count = 0;
+  auto sentinel_copy = [](HwMemoryInfoPtr, HwMemoryInfoPtr) -> LiteRtStatus {
+    ++copy_call_count;
+    return kLiteRtStatusOk;
+  };
+
+  Expected<LiteRtEnvironmentT::Ptr> env =
+      LiteRtEnvironmentT::CreateWithOptions({});
+  ASSERT_TRUE(env.HasValue());
+
+  LiteRtAcceleratorDef def = MakeHybridAcceleratorDef();
+  def.abi_header.struct_size =
+      offsetof(LiteRtAcceleratorDefV1, buffer_handlers.copy_func);
+  def.abi_header.minor_version = 0;
+  def.buffer_handlers.copy_func = sentinel_copy;
+
+  ASSERT_EQ(RegisterAcceleratorFromDef(env->get(), &def), kLiteRtStatusOk);
+
+  LiteRtRankedTensorType tensor_type{};
+  Expected<CustomBuffer> src = CustomBuffer::Alloc(
+      env->get(), tensor_type, kLiteRtTensorBufferTypeOpenClBuffer, 16, 16);
+  ASSERT_TRUE(src.HasValue());
+  Expected<CustomBuffer> dst = CustomBuffer::Alloc(
+      env->get(), tensor_type, kLiteRtTensorBufferTypeOpenClBuffer, 16, 16);
+  ASSERT_TRUE(dst.HasValue());
+
+  Expected<void> copy_result = dst->CopyFrom(*src);
+  ASSERT_FALSE(copy_result.HasValue());
+  EXPECT_EQ(copy_result.Error().Status(), kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(copy_call_count, 0);
+}
+
 }  // namespace
 }  // namespace litert::internal
