@@ -424,7 +424,6 @@ cc_library(
     ],
     visibility = [
         "//litert/core:__subpackages__",
-        "//litert/runtime/dispatch:__pkg__",
     ],
     deps = [
         "//litert/c:litert_common",
@@ -442,14 +441,11 @@ cc_test(
         ":tensor_buffer",
         ":tensor_buffer_registry",
         "//litert/c:litert_common",
-        "//litert/c:litert_environment_options",
         "//litert/c:litert_model_types",
         "//litert/c:litert_tensor_buffer_types",
-        "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_tensor_buffer_registry",
         "//litert/cc:litert_environment",
-        "//litert/cc:litert_expected",
         "//litert/cc:litert_layout",
         "//litert/cc:litert_macros",
         "//litert/test:matchers",
