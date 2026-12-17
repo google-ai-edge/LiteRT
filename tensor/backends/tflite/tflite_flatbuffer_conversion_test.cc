@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstring>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1018,6 +1019,72 @@ TEST(SerializationTest, StableHLOCompositeRetainsDisconnectedInput) {
                 ->name()
                 ->str(),
             "test.disconnected_input/decomposition_input_1");
+}
+
+TEST(SerializationTest,
+     StableHLOCompositePreservesOutputOrderUnderCreationOrder) {
+  std::vector<char> model_data;
+  {
+    TensorTf a({.name = "a", .type = Type::kFP32, .shape = {2, 2}});
+    TensorTf b({.name = "b", .type = Type::kFP32, .shape = {2, 4}});
+    auto [out_small, out_large] = StableHLOComposite(
+        "test.multi_output",
+        [](TensorTf x, TensorTf y) {
+          // Create the second output first so kCreationOrder visits it before
+          // the first.
+          TensorTf second = Add(y, y).SetName("decomp_second");
+          TensorTf first = Add(x, x).SetName("decomp_first");
+          return std::make_tuple(first, second);
+        },
+        a, b);
+    out_small.SetName("out_small");
+    out_large.SetName("out_large");
+
+    ModelFactory model_builder;
+    model_builder.SetExecutionPlanOrder(ExecutionPlanOrder::kCreationOrder);
+    ASSERT_THAT(model_builder.AddSubgraph({out_small, out_large}), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data,
+                                    model_builder.CreateFlatbuffer());
+  }
+
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_THAT(model_fb->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* parent = model_fb->subgraphs()->Get(0);
+  const tflite::SubGraph* decomposition = model_fb->subgraphs()->Get(1);
+
+  ASSERT_THAT(parent->outputs(), Pointee(SizeIs(2)));
+  EXPECT_EQ(parent->tensors()->Get(parent->outputs()->Get(0))->name()->str(),
+            "out_small");
+  EXPECT_EQ(parent->tensors()->Get(parent->outputs()->Get(1))->name()->str(),
+            "out_large");
+
+  // Operators follow creation order (decomp_second before decomp_first), while
+  // outputs preserve the caller-requested order (decomp_first, decomp_second).
+  ASSERT_THAT(decomposition->operators(), Pointee(SizeIs(2)));
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->operators()->Get(0)->outputs()->Get(0))
+                ->name()
+                ->str(),
+            "decomp_second");
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->operators()->Get(1)->outputs()->Get(0))
+                ->name()
+                ->str(),
+            "decomp_first");
+
+  ASSERT_THAT(decomposition->outputs(), Pointee(SizeIs(2)));
+  const tflite::Tensor* decomp_out0 =
+      decomposition->tensors()->Get(decomposition->outputs()->Get(0));
+  const tflite::Tensor* decomp_out1 =
+      decomposition->tensors()->Get(decomposition->outputs()->Get(1));
+  EXPECT_EQ(decomp_out0->name()->str(), "decomp_first");
+  EXPECT_THAT(*decomp_out0->shape(), ElementsAre(2, 2));
+  EXPECT_EQ(decomp_out1->name()->str(), "decomp_second");
+  EXPECT_THAT(*decomp_out1->shape(), ElementsAre(2, 4));
 }
 
 TEST(SerializationTest,

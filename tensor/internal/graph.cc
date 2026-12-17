@@ -30,6 +30,9 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
+#include "absl/base/const_init.h"  // from @com_google_absl
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl  // IWYU pragma: keep
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -48,6 +51,9 @@ namespace {
 
 constexpr float kMinFp16Normal = 6.103515625e-5f;
 constexpr float kMaxFp16Normal = 65504.0f;
+
+ABSL_CONST_INIT absl::Mutex next_operation_id_mu(absl::kConstInit);
+uint64_t next_operation_id ABSL_GUARDED_BY(next_operation_id_mu) = 1;
 
 // Heap-allocated `thread_local` pointer avoids non-trivial TLS destructor
 // ordering issues across shared libraries and thread teardown.
@@ -646,6 +652,11 @@ ScopeGuard& ScopeGuard::Bind(absl::string_view role, const Tensor& tensor) {
 }
 
 Operation::~Operation() = default;
+
+uint64_t Operation::NextOperationId() {
+  absl::MutexLock lock(next_operation_id_mu);
+  return next_operation_id++;
+}
 
 Tensor ErrorTensor(absl::Status status, absl::SourceLocation op_loc) {
   Tensor t{.group = NewTensorGroup(0, std::move(op_loc)), .index = 0};

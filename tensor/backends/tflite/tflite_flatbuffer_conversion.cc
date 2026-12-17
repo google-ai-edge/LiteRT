@@ -333,8 +333,9 @@ absl::Status ModelFactory::Explore(std::vector<TensorHandle> outputs) {
         "No output tensor provided. No graph to explore.");
   }
 
-  LRT_TENSOR_ASSIGN_OR_RETURN(execution_plan_,
-                              GetExecutionPlan(absl::MakeConstSpan(outputs)));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      execution_plan_,
+      GetExecutionPlan(absl::MakeConstSpan(outputs), execution_plan_order_));
 
   std::vector<graph::Tensor> visited_tensors;
   for (const auto& op : execution_plan_) {

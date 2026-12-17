@@ -199,6 +199,7 @@ cc_library(
     deps = [
         ":graph",
         "//tensor",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -216,6 +217,8 @@ cc_test(
         "//tensor",
         "//tensor:arithmetic",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:source_location",
         "@com_google_absl//absl/types:span",

@@ -35,6 +35,7 @@ limitations under the License.
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
+#include "tensor/internal/graph_traversal.h"
 #include "tensor/internal/mixin.h"
 #include "tensor/tensor.h"
 #include "tflite/c/c_api_types.h"
@@ -112,6 +113,11 @@ class ModelFactory {
   // AddSubgraph().
   absl::Status AddExternalBufferMap(
       const ExternalBufferMap& external_buffer_map);
+
+  // Sets the op ordering for subsequent AddSubgraph/AddSignature calls.
+  void SetExecutionPlanOrder(ExecutionPlanOrder order) {
+    execution_plan_order_ = order;
+  }
 
  protected:
   // Explores a new subgraph that is reachable from the given output tensors.
@@ -204,6 +210,7 @@ class ModelFactory {
   std::vector<SerializedScopeRecord> serialized_scopes_;
   std::vector<SubgraphScopeSerializationInfo> subgraph_scope_infos_;
   bool scopes_metadata_serialized_ = false;
+  ExecutionPlanOrder execution_plan_order_ = ExecutionPlanOrder::kPostOrderDfs;
 };
 
 class TfLiteMixinRegistrar : public graph::MixinRegistrar {

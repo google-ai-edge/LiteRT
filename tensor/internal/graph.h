@@ -936,6 +936,9 @@ struct Operation {
     return nullptr;
   }
 
+  // Monotonic ID assigned on construction.
+  uint64_t id() const { return id_; }
+
   std::vector<Tensor> inputs;
   std::weak_ptr<TensorGroup> outputs_group;
 
@@ -946,6 +949,11 @@ struct Operation {
   virtual absl::string_view GetName() const = 0;
 
   absl::InlinedVector<std::unique_ptr<BackendExtension>, 4> extensions;
+
+ private:
+  static uint64_t NextOperationId();
+
+  uint64_t id_ = NextOperationId();
 };
 
 class OpDebugger {

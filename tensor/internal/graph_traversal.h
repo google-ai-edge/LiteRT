@@ -36,11 +36,23 @@ enum class ExecutionPlanInputOrder {
   kReverse,
 };
 
-// Performs a reverse topological sort on the graph reachable from the given
+// Ordering of independent operations in the execution plan.
+enum class ExecutionPlanOrder {
+  kPostOrderDfs,   // Output-driven post-order DFS (default).
+  kCreationOrder,  // Topological sort prioritizing Operation::id().
+};
+
+// Performs a topological sort on the graph reachable from the given
 // output tensors to produce a deterministic execution plan.
 absl::StatusOr<std::vector<const graph::Operation*>> GetExecutionPlan(
     absl::Span<const TensorHandle> outputs,
-    ExecutionPlanInputOrder input_order = ExecutionPlanInputOrder::kForward);
+    ExecutionPlanInputOrder input_order = ExecutionPlanInputOrder::kForward,
+    ExecutionPlanOrder order = ExecutionPlanOrder::kPostOrderDfs);
+
+inline absl::StatusOr<std::vector<const graph::Operation*>> GetExecutionPlan(
+    absl::Span<const TensorHandle> outputs, ExecutionPlanOrder order) {
+  return GetExecutionPlan(outputs, ExecutionPlanInputOrder::kForward, order);
+}
 
 }  // namespace tensor
 }  // namespace litert
