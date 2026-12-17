@@ -49,6 +49,7 @@ limitations under the License.
 #include "tensor/examples/gemma3/util.h"
 #include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/gemma4/gemma4_graph.h"
+#include "tensor/examples/gemma4/gemma4_sampler.h"
 #include "tensor/examples/gemma4/gemma4_tokenizer.h"
 #include "tensor/examples/gemma4/gemma4_weights.h"
 #include "tensor/examples/gemma4/helpers/quantized_embedding.h"
@@ -424,7 +425,7 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     const Config& config, const std::vector<int32_t>& input_tokens,
     const GemmaEmbeddingTable& token_embedding,
     const GemmaEmbeddingTable* emb_per_layer_table,
-    PrefillTiming& prefill_timing) {
+    PrefillTiming& prefill_timing, Gemma4Sampler* sampler) {
   TRACE_EVENT(kTensorApiCategory, "Prefill");
   if (input_tokens.empty()) {
     return absl::InvalidArgumentError("The prefill needs at least 1 token.");
@@ -513,9 +514,8 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
         config.vocab_size, prefill_logits.size()));
   }
 
-  int32_t current_token =
-      absl::c_max_element(prefill_logits) - prefill_logits.begin();
-  return current_token;
+  return sampler != nullptr ? sampler->Sample(prefill_logits)
+                            : ArgMax(prefill_logits);
 }
 
 // Runs one decode step for `current_token` and returns the next token.
@@ -528,7 +528,7 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     absl::Span<float> token_embedding, absl::Span<float> per_layer_embedding,
     std::vector<float>& global_cos, std::vector<float>& global_sin,
     std::vector<float>& local_cos, std::vector<float>& local_sin,
-    DecodeTiming& decode_timing) {
+    DecodeTiming& decode_timing, Gemma4Sampler* sampler) {
   TRACE_EVENT(kTensorApiCategory, "Decode");
   const bool has_per_layer_input = config.per_layer_input_dim > 0;
   if (has_per_layer_input && emb_per_layer_table == nullptr) {
@@ -624,7 +624,10 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
   if (logits_locked.size() == 0) {
     return absl::InternalError("Decode logits span is empty.");
   }
-  return absl::c_max_element(logits_locked) - logits_locked.begin();
+  // Reads the logits in place.
+  const absl::Span<const float> logits(logits_locked.data(),
+                                       logits_locked.size());
+  return sampler != nullptr ? sampler->Sample(logits) : ArgMax(logits);
 }
 
 namespace {

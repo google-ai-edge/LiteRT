@@ -44,6 +44,7 @@ limitations under the License.
 #include "tensor/examples/gemma3/util.h"
 #include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/gemma4/gemma4_graph.h"
+#include "tensor/examples/gemma4/gemma4_sampler.h"
 #include "tensor/examples/gemma4/gemma4_tokenizer.h"
 #include "tensor/examples/gemma4/helpers/quantized_embedding.h"
 #include "tensor/examples/gemma4/host_kv_cache.h"
@@ -202,7 +203,8 @@ absl::StatusOr<BuiltGraphs> BuildModelGraphs(const Config& config, int seq_len,
                      std::move(decode_inputs), ChangeMixinsTo(decode_outputs)};
 }
 
-// Runs the prefill graph and returns the first predicted token.
+// Runs the prefill graph and returns the first predicted token, drawn by
+// `sampler` (the most likely token if null).
 //
 // `emb_per_layer_table` may be null if the model has no per-layer inputs.
 absl::StatusOr<int32_t> ExecutePrefillPass(
@@ -210,9 +212,10 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     const Config& config, const std::vector<int32_t>& input_tokens,
     const GemmaEmbeddingTable& token_embedding,
     const GemmaEmbeddingTable* emb_per_layer_table,
-    PrefillTiming& prefill_timing);
+    PrefillTiming& prefill_timing, Gemma4Sampler* sampler = nullptr);
 
-// Runs one decode step for `current_token` and returns the next token.
+// Runs one decode step for `current_token` and returns the next token, drawn
+// by `sampler` (the most likely token if null).
 //
 // `decode_timing.decode` isn't lapped here: the caller laps the whole step,
 // including the following `UpdateKvCache`.
@@ -231,7 +234,7 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     absl::Span<float> token_embedding, absl::Span<float> per_layer_embedding,
     std::vector<float>& global_cos, std::vector<float>& global_sin,
     std::vector<float>& local_cos, std::vector<float>& local_sin,
-    DecodeTiming& decode_timing);
+    DecodeTiming& decode_timing, Gemma4Sampler* sampler = nullptr);
 
 // Returns an `InvalidArgumentError` if `config.sliding_window_size` is 1: the
 // local layers would keep no past token, which the decode graph can't express.
@@ -278,6 +281,8 @@ struct GenerateOptions {
   // generated. Useful for fixed-length benchmarks.
   bool ignore_eos = false;
   bool instruction_tuned = true;
+  // How the generated tokens are picked (the most likely one by default).
+  SamplerOptions sampling;
   bool verbose = false;
   TokenPrinter::Kind print = TokenPrinter::Kind::kTokens;
 };
@@ -301,6 +306,8 @@ absl::Status Generate(
   if (max_tokens <= 0) {
     return absl::InvalidArgumentError("max_tokens must be positive");
   }
+  LRT_TENSOR_ASSIGN_OR_RETURN(Gemma4Sampler sampler,
+                              Gemma4Sampler::Create(options.sampling));
 
   TRACE_EVENT_BEGIN(kTensorApiCategory, "Load tokenizer");
   LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -373,7 +380,7 @@ absl::Status Generate(
                          graphs.prefill_outputs, config, input_tokens,
                          *loaded_tensors.token_embedding,
                          loaded_tensors.emb_per_layer_table.get(),
-                         prefill_timing));
+                         prefill_timing, &sampler));
 
   std::cout << prompt << std::flush;
 
@@ -435,7 +442,8 @@ absl::Status Generate(
                             loaded_tensors.emb_per_layer_table.get(),
                             absl::MakeSpan(token_embedding),
                             absl::MakeSpan(per_layer_embedding), global_cos,
-                            global_sin, local_cos, local_sin, decode_timing));
+                            global_sin, local_cos, local_sin, decode_timing,
+                            &sampler));
 
       LRT_TENSOR_RETURN_IF_ERROR(UpdateKvCache(
           runners.decode_runner, graphs.decode_inputs, graphs.decode_outputs,

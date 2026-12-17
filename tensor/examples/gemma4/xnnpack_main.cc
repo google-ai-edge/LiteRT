@@ -69,6 +69,17 @@ ABSL_FLAG(bool, ignore_eos, false,
           "tokens are generated (fixed-length benchmarks).");
 ABSL_FLAG(int, num_threads, 4, "Number of threads for XNNPack.");
 ABSL_FLAG(bool, verbose, false, "Verbose logging.");
+ABSL_FLAG(float, temperature, 0.0f,
+          "Sampling temperature. 0 picks the most likely token (greedy).");
+ABSL_FLAG(int, top_k, 0,
+          "Samples among the top_k most likely tokens (0: all of them).");
+ABSL_FLAG(float, top_p, 1.0f,
+          "Samples among the most likely tokens whose cumulative probability "
+          "reaches top_p (1: all of them).");
+ABSL_FLAG(float, min_p, 0.0f,
+          "Samples tokens at least min_p times as likely as the most likely "
+          "one (0: all of them).");
+ABSL_FLAG(uint64_t, seed, 0, "Sampling seed (0: a fixed default seed).");
 ABSL_FLAG(litert::tensor::examples::TokenPrinter::Kind, print,
           litert::tensor::examples::TokenPrinter::Kind::kTokens,
           "Output mode (tokens or progress).");
@@ -185,6 +196,14 @@ absl::Status Run() {
       .max_tokens = absl::GetFlag(FLAGS_max_tokens),
       .ignore_eos = absl::GetFlag(FLAGS_ignore_eos),
       .instruction_tuned = absl::GetFlag(FLAGS_instruction_tuned),
+      .sampling =
+          {
+              .temperature = absl::GetFlag(FLAGS_temperature),
+              .top_k = absl::GetFlag(FLAGS_top_k),
+              .top_p = absl::GetFlag(FLAGS_top_p),
+              .min_p = absl::GetFlag(FLAGS_min_p),
+              .seed = absl::GetFlag(FLAGS_seed),
+          },
       .verbose = absl::GetFlag(FLAGS_verbose),
       .print = absl::GetFlag(FLAGS_print),
   };

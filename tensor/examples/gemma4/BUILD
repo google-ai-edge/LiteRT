@@ -181,6 +181,35 @@ cc_test(
 )
 
 cc_library(
+    name = "gemma4_sampler",
+    srcs = ["gemma4_sampler.cc"],
+    hdrs = ["gemma4_sampler.h"],
+    deps = [
+        "//tensor/utils:macros",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "gemma4_sampler_test",
+    srcs = ["gemma4_sampler_test.cc"],
+    deps = [
+        ":gemma4_sampler",
+        "//tensor/utils:matchers",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "gemma4_tokenizer",
     srcs = ["gemma4_tokenizer.cc"],
     hdrs = ["gemma4_tokenizer.h"],
@@ -222,6 +251,7 @@ cc_library(
     deps = [
         ":gemma4_config",
         ":gemma4_graph",
+        ":gemma4_sampler",
         ":gemma4_tokenizer",
         ":gemma4_weights",
         ":host_kv_cache",
@@ -256,6 +286,7 @@ cc_test(
         ":gemma4_config",
         ":gemma4_graph",
         ":gemma4_runtime",
+        ":gemma4_sampler",
         ":gemma4_tokenizer",
         ":gemma4_weights",
         ":host_kv_cache",

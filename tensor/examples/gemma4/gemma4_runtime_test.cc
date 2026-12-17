@@ -43,6 +43,7 @@ limitations under the License.
 #include "tensor/examples/gemma3/util.h"
 #include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/gemma4/gemma4_graph.h"
+#include "tensor/examples/gemma4/gemma4_sampler.h"
 #include "tensor/examples/gemma4/gemma4_tokenizer.h"
 #include "tensor/examples/gemma4/gemma4_weights.h"
 #include "tensor/examples/gemma4/helpers/quantized_embedding.h"
@@ -772,6 +773,87 @@ TYPED_TEST(Gemma4RuntimeTest, TokensPastThePerLayerVocabUseTokenZero) {
   }
 }
 
+TYPED_TEST(Gemma4RuntimeTest, PrefillAndDecodeDrawTheirTokensWithTheSampler) {
+  using Tag = typename TypeParam::Tag;
+  using Runner = typename TypeParam::Runner;
+
+  const Config config = TinyConfig();
+  const std::vector<int32_t> prompt = {2, 5, 7};
+  const int prompt_len = static_cast<int>(prompt.size());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TinyModel model, CreateTinyModel(config));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      BuiltGraphs graphs,
+      BuildModelGraphs<Tag>(config, prompt_len, model.weights));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Runner prefill_runner,
+      Runner::Create(graphs.prefill_outputs.GetAllHandles()));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Runner decode_runner,
+      Runner::Create(graphs.decode_outputs.GetAllHandles()));
+  // `top_k = 1` always picks the most likely token, like no sampler.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      Gemma4Sampler greedy,
+      Gemma4Sampler::Create({.temperature = 1.0f, .top_k = 1}));
+  const SamplerOptions stochastic_options = {.temperature = 2.0f, .seed = 11};
+
+  PrefillTiming prefill_timing;
+  auto prefill = [&](Gemma4Sampler* sampler) {
+    return ExecutePrefillPass(
+        prefill_runner, graphs.prefill_inputs, graphs.prefill_outputs, config,
+        prompt, *model.token_embedding, model.per_layer_embedding.get(),
+        prefill_timing, sampler);
+  };
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const int32_t most_likely, prefill(nullptr));
+  EXPECT_THAT(prefill(&greedy), IsOkAndHolds(most_likely));
+  // Samplers with the same seed draw the same tokens.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Gemma4Sampler sampler_a,
+                                  Gemma4Sampler::Create(stochastic_options));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Gemma4Sampler sampler_b,
+                                  Gemma4Sampler::Create(stochastic_options));
+  for (int i = 0; i < 8; ++i) {
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const int32_t token, prefill(&sampler_a));
+    EXPECT_THAT(prefill(&sampler_b), IsOkAndHolds(token));
+    EXPECT_GE(token, 0);
+    EXPECT_LT(token, config.vocab_size);
+  }
+
+  const std::vector<int> sharing_patterns = GetKvCacheSharingPatterns(config);
+  std::vector<std::optional<HostKvCache>> host_key_caches(config.num_layers);
+  std::vector<std::optional<HostKvCache>> host_value_caches(config.num_layers);
+  ASSERT_THAT(InitKvCacheFromPrefill(prefill_runner, graphs.prefill_outputs,
+                                     decode_runner, graphs.decode_inputs,
+                                     config, prompt_len, prompt_len + 1,
+                                     /*batch_size=*/1, sharing_patterns,
+                                     host_key_caches, host_value_caches),
+              IsOk());
+  std::vector<float> token_embedding(config.embed_dim);
+  std::vector<float> per_layer_embedding(config.num_layers *
+                                         config.per_layer_input_dim);
+  std::vector<float> global_cos(config.global_key_size);
+  std::vector<float> global_sin(config.global_key_size);
+  std::vector<float> local_cos(config.head_dim);
+  std::vector<float> local_sin(config.head_dim);
+  DecodeTiming decode_timing;
+  // Decodes the same position again at each call.
+  auto decode = [&](Gemma4Sampler* sampler) {
+    return ExecuteDecodeStep(
+        decode_runner, graphs.decode_inputs, graphs.decode_outputs, config,
+        most_likely, prompt_len, *model.token_embedding,
+        model.per_layer_embedding.get(), absl::MakeSpan(token_embedding),
+        absl::MakeSpan(per_layer_embedding), global_cos, global_sin, local_cos,
+        local_sin, decode_timing, sampler);
+  };
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const int32_t next_most_likely,
+                                  decode(nullptr));
+  EXPECT_THAT(decode(&greedy), IsOkAndHolds(next_most_likely));
+  for (int i = 0; i < 8; ++i) {
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const int32_t token, decode(&sampler_a));
+    EXPECT_THAT(decode(&sampler_b), IsOkAndHolds(token));
+    EXPECT_GE(token, 0);
+    EXPECT_LT(token, config.vocab_size);
+  }
+}
+
 // Writes `contents` to `path`.
 void WriteFile(const std::filesystem::path& path, absl::string_view contents) {
   std::ofstream file(path);
@@ -780,12 +862,12 @@ void WriteFile(const std::filesystem::path& path, absl::string_view contents) {
 }
 
 TEST(ResolveConfigTest, PrefersTheConfigJsonNextToTheWeights) {
-  SafetensorFileGuard file = CreateTempSafetensor(
-      {{.name = "model.language_model.norm.weight",
-        .type = Type::kFP32,
-        .shape = {1536},
-        .buffer = std::vector<float>(1536, 1.0f)}},
-      /*quant_config_json=*/"");
+  SafetensorFileGuard file =
+      CreateTempSafetensor({{.name = "model.language_model.norm.weight",
+                             .type = Type::kFP32,
+                             .shape = {1536},
+                             .buffer = std::vector<float>(1536, 1.0f)}},
+                           /*quant_config_json=*/"");
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
                                   SafetensorLoader::Load(file.GetPath()));
   const std::filesystem::path weights_path(file.GetPath());
