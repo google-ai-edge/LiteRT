@@ -1,0 +1,104 @@
+/* Copyright 2026 Google LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+// Registers LFM 2 / 2.5 with the Tensor API `DecoderRegistry` under
+// `model_type` "lfm2": XNNPACK on CPU, ML Drift with the fused LFM 2 kernels on
+// GPU.
+
+#include <memory>
+#include <utility>
+
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
+#include "tensor/models/common/ml_drift_runtime_backend.h"
+#include "tensor/models/common/tensor_api_decoder.h"
+#include "tensor/models/common/traits_based_decoder.h"
+#include "tensor/models/common/xnnpack_runtime_backend.h"
+#include "tensor/models/lfm2/lfm2_forward_pass.h"
+#include "tensor/models/lfm2/lfm2_ops_ml_drift.h"  // IWYU pragma: keep
+#include "tensor/models/lfm2/lfm2_runtime.h"
+#include "tensor/utils/macros.h"
+
+namespace litert::tensor::models::lfm2 {
+namespace {
+
+// Hugging Face `config.json` `"model_type"` values for LFM 2 / 2.5 dense and
+// MoE checkpoints.
+constexpr absl::string_view kLfm2ModelType = "lfm2";
+constexpr absl::string_view kLfm2MoeModelType = "lfm2_moe";
+
+// `Append()` decomposes arbitrary-length prompts into a small set of static
+// power-of-4 prefill buckets (plus single-token decode steps for any
+// remainder) rather than compiling a graph for every dynamic prompt length:
+// both XNNPACK and ML Drift bake static tensor shapes, workgroup grids, and
+// kernel specializations at compilation time, so pre-compiling fixed bucket
+// passes during `Warmup()` avoids multi-hundred-millisecond recompilation
+// latency and per-length intermediate buffer allocations on new prompt lengths.
+// On the GPU, including a 1024-token bucket prefills long prompts much faster
+// than 256-token passes.
+constexpr int kCpuPrefillBuckets[] = {256, 64, 16};
+constexpr int kGpuPrefillBuckets[] = {1024, 256, 64, 16};
+
+absl::StatusOr<std::unique_ptr<common::TensorApiDecoder>> CreateLfm2DecoderImpl(
+    absl::string_view model_type,
+    const common::DecoderOptions& decoder_options) {
+  const common::DecoderOptions options = common::WithDefaultPrefillBuckets(
+      decoder_options, decoder_options.hardware == common::DecoderHardware::kGpu
+                           ? absl::MakeConstSpan(kGpuPrefillBuckets)
+                           : absl::MakeConstSpan(kCpuPrefillBuckets));
+  std::unique_ptr<RuntimeBackend> backend;
+  switch (options.hardware) {
+    case common::DecoderHardware::kCpu:
+      backend =
+          std::make_unique<common::XnnpackRuntimeBackend<Lfm2ModelTraits>>(
+              common::XnnpackBackendOptions{
+                  .num_threads = options.num_threads,
+                  .decode_num_threads = options.decode_num_threads});
+      break;
+    case common::DecoderHardware::kGpu: {
+      const common::MlDriftBackendOptions ml_drift_options{
+          .gpu_api = common::ToMlDriftGpuApi(options.gpu_api),
+          .use_fp16 = options.use_fp16,
+      };
+      LRT_TENSOR_RETURN_IF_ERROR(
+          common::MlDriftRuntimeBackend<Lfm2ModelTraits>::CheckAvailable(
+              ml_drift_options));
+      backend =
+          std::make_unique<common::MlDriftRuntimeBackend<Lfm2ModelTraits>>(
+              ml_drift_options);
+      break;
+    }
+  }
+  return common::CreateTraitsBasedDecoder<Lfm2RuntimeTraits>(
+      model_type, options, std::move(backend));
+}
+
+absl::StatusOr<std::unique_ptr<common::TensorApiDecoder>> CreateLfm2Decoder(
+    const common::DecoderOptions& decoder_options) {
+  return CreateLfm2DecoderImpl(kLfm2ModelType, decoder_options);
+}
+
+absl::StatusOr<std::unique_ptr<common::TensorApiDecoder>> CreateLfm2MoeDecoder(
+    const common::DecoderOptions& decoder_options) {
+  return CreateLfm2DecoderImpl(kLfm2MoeModelType, decoder_options);
+}
+
+}  // namespace
+
+LITERT_TENSOR_REGISTER_DECODER(kLfm2ModelType, CreateLfm2Decoder);
+LITERT_TENSOR_REGISTER_DECODER(kLfm2MoeModelType, CreateLfm2MoeDecoder);
+
+}  // namespace litert::tensor::models::lfm2

@@ -327,3 +327,14 @@ def litert_workspace():
         strip_prefix = "json-3.12.0",
         urls = tf_mirror_urls("https://github.com/nlohmann/json/archive/v3.12.0.zip"),
     )
+
+    # llama.cpp (ggml/GGUF parser for LiteRT Tensor API models)
+    tf_http_archive(
+        name = "llama_cpp",
+        build_file = "//third_party/llama_cpp:llama_cpp.BUILD",
+        sha256 = "ae8556670b17c25931cd39eb7c95617650eaf6091bbcff206750583ddde1acb4",
+        strip_prefix = "llama.cpp-b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+        urls = tf_mirror_urls(
+            "https://github.com/ggml-org/llama.cpp/archive/b1b770d90d94cad9e9ea5b993bdbc383a522fb28.tar.gz",
+        ),
+    )

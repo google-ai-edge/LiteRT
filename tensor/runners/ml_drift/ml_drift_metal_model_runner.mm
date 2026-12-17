@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "third_party/odml/litert/tensor/runners/ml_drift/ml_drift_metal_model_runner.h"
+#include "tensor/runners/ml_drift/ml_drift_metal_model_runner.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -46,8 +46,8 @@ limitations under the License.
 #include "ml_drift/metal/environment.h"  // from @ml_drift
 #include "ml_drift/metal/inference_context.h"  // from @ml_drift
 #include "ml_drift/metal/metal_spatial_tensor.h"  // from @ml_drift
-#include "third_party/odml/litert/tensor/buffer.h"
-#include "third_party/odml/litert/tensor/utils/macros.h"
+#include "tensor/buffer.h"
+#include "tensor/utils/macros.h"
 
 // Forwards every message to an `MTLCommandQueue` and reports each command
 // buffer it creates to `onCreate`, so the environment can check the status of

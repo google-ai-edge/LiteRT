@@ -747,6 +747,7 @@ struct Tensor {
   bool operator==(const Tensor& b) const {
     return group == b.group && index == b.index;
   }
+  bool operator!=(const Tensor& b) const { return !(*this == b); }
 
   template <class H>
   friend H AbslHashValue(H h, const Tensor& t) {
