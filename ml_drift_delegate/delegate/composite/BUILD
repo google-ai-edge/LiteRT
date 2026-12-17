@@ -431,6 +431,7 @@ cc_library(
     deps = [
         ":sdpa_transposed_parser",
         ":sdpa_transposed_support",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -2133,6 +2134,7 @@ cc_test(
         ":fused_sdpa_cache_update_parser",
         ":kronecker_rotation_kernel",
         ":litert_op_selector",
+        ":sdpa_transposed_kernel",
         ":sdpa_transposed_parser",
         ":short_conv_step_parser",
         ":sparse_sdpa_transposed_parser",

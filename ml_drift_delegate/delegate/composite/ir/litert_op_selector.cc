@@ -63,6 +63,11 @@ LiteRtOpSelector::LiteRtOpSelector(
     const ::ml_drift::GpuInfo* gpu_info)
     : create_info_(*create_info), gpu_info_(*gpu_info) {}
 
+void LiteRtOpSelector::Reset() {
+  replaced_tensors_.clear();
+  unpacked_int4_kv_cache_.Clear();
+}
+
 void LiteRtOpSelector::TensorToBuffer(
     const ::ml_drift::ir::IrTensor& tensor, bool copy_from_original,
     ::ml_drift::GpuModelBuilder* model_builder) {
@@ -214,8 +219,8 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     }
     std::vector<const ::ml_drift::ir::IrTensor*> sdpa_inputs =
         ResolveInputsWithBufferParam(param_index, inputs, model_builder);
-    return CreateSdpaTransposedFromIrOp(sdpa_inputs, outputs, op,
-                                        model_builder);
+    return CreateSdpaTransposedFromIrOp(sdpa_inputs, outputs, op, model_builder,
+                                        &unpacked_int4_kv_cache_);
   } else if (op.name == "swiglu") {
     return CreateGluFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "qkv_norm_rope") {
