@@ -621,6 +621,18 @@ TYPED_TEST(Gemma4RuntimeTest, OneTokenPromptPrefillsAndDecodes) {
   }
 }
 
+TEST(IsStopTokenTest, StopsOnTheGenerationConfigEosTokens) {
+  // `eos_token_id` of Gemma 4's generation_config.json.
+  EXPECT_TRUE(IsStopToken(1));    // <eos>
+  EXPECT_TRUE(IsStopToken(106));  // <turn|>
+  EXPECT_TRUE(IsStopToken(50));   // <|tool_response>
+
+  EXPECT_FALSE(IsStopToken(0));    // <pad>
+  EXPECT_FALSE(IsStopToken(2));    // <bos>
+  EXPECT_FALSE(IsStopToken(105));  // <|turn>
+  EXPECT_FALSE(IsStopToken(51));   // <tool_response|>
+}
+
 TEST(CreateGemma4InputsTest, OneTokenPrefillHasConstantRopeTablesAndMasks) {
   const Config config = TinyConfig();
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(

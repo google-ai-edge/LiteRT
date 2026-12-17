@@ -59,8 +59,11 @@ namespace litert::tensor::examples::gemma4 {
 
 inline constexpr int32_t kStartOfTurnToken = 105;
 inline constexpr int32_t kEndOfTurnToken = 106;
+// `<|tool_response>`: the model hands over to the tool it called.
+inline constexpr int32_t kToolResponseToken = 50;
 
-// Returns true if `token` ends the generation.
+// Returns true if `token` ends the generation: `<eos>`, `<turn|>` or
+// `<|tool_response>`, the `eos_token_id`s of Gemma 4's generation config.
 bool IsStopToken(int32_t token);
 
 // Wraps `raw_prompt` with the user/model turn markers when `instruction_tuned`
@@ -365,7 +368,7 @@ absl::Status Generate(
   }
 
   TokenPrinter printer(options.print, max_tokens);
-  printer.Push(tokenizer.DecodeToken(current_token));
+  printer.Push(tokenizer.TokenBytes(current_token));
   // Prefill already predicted the first generated token.
   if (max_tokens == 1) {
     printer.Flush();
@@ -426,7 +429,7 @@ absl::Status Generate(
       break;
     }
 
-    printer.Push(tokenizer.DecodeToken(current_token));
+    printer.Push(tokenizer.TokenBytes(current_token));
     tokens_generated++;
   }
   printer.Flush();

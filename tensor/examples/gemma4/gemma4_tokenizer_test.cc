@@ -28,6 +28,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "tensor/utils/matchers.h"
 #include "sentencepiece_model.pb.h"  // from @sentencepiece
@@ -87,7 +88,8 @@ constexpr absl::string_view kTokenizerJson = R"json({
     "fuse_unk": true, "byte_fallback": true, "ignore_merges": false,
     "vocab": {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "h": 4, "i": 5,
               "\u2581": 6, "y": 7, "o": 8, "hi": 9, "\u2581y": 10,
-              "\u2581yo": 11, "<0x7A>": 12, "<|turn>": 13},
+              "\u2581yo": 11, "<0x7A>": 12, "<|turn>": 13, "<0xC3>": 14,
+              "<0xA9>": 15},
     "merges": ["h i", "\u2581 y", "\u2581y o"]
   }
 })json";
@@ -162,6 +164,31 @@ TEST(Gemma4TokenizerTest, HuggingFaceTokenizerKeepsTurnMarkers) {
   EXPECT_EQ(tokenizer.DecodeToken(13), "<|turn>");
   EXPECT_THAT(tokenizer.Encode("<|turn>hi", /*add_bos=*/false),
               ElementsAre(13, 9));
+}
+
+// Generated tokens are printed one at a time: the bytes of a character split
+// over byte fallback tokens must be kept as is until the character completes.
+TEST(Gemma4TokenizerTest, HuggingFaceTokenBytesKeepMultiByteCharacters) {
+  const std::filesystem::path dir = MakeTestDir("hf_token_bytes");
+  WriteFile(dir / "tokenizer.json", kTokenizerJson);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const Gemma4Tokenizer tokenizer,
+      Gemma4Tokenizer::Load((dir / "tokenizer.json").string()));
+
+  // "é" (U+00E9, 0xC3 0xA9 in UTF-8) isn't in the vocabulary.
+  ASSERT_THAT(tokenizer.Encode("\xC3\xA9", /*add_bos=*/false),
+              ElementsAre(14, 15));
+  EXPECT_EQ(tokenizer.TokenBytes(14), "\xC3");
+  EXPECT_EQ(tokenizer.TokenBytes(15), "\xA9");
+  EXPECT_NE(absl::StrCat(tokenizer.DecodeToken(14), tokenizer.DecodeToken(15)),
+            "\xC3\xA9");
+
+  EXPECT_EQ(tokenizer.TokenBytes(12), "z");
+  EXPECT_EQ(tokenizer.TokenBytes(11), " yo");
+  EXPECT_EQ(tokenizer.TokenBytes(13), "<|turn>");
+  EXPECT_EQ(tokenizer.TokenBytes(-1), "");
+  EXPECT_EQ(tokenizer.TokenBytes(16), "");
 }
 
 TEST(Gemma4TokenizerTest, LoadsTokenizerNextToTheWeights) {

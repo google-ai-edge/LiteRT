@@ -18,16 +18,32 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/strings/strip.h"  // from @com_google_absl
 #include "sentencepiece_processor.h"  // from @sentencepiece
 
 namespace litert::tensor::examples {
+
+std::optional<char> ParseByteFallbackPiece(absl::string_view piece) {
+  // `SimpleHexAtoi` alone would also accept signs, spaces and a "0x" prefix.
+  int byte = 0;
+  if (!absl::ConsumePrefix(&piece, "<0x") || !absl::ConsumeSuffix(&piece, ">") ||
+      piece.size() != 2 || !absl::ascii_isxdigit(piece[0]) ||
+      !absl::ascii_isxdigit(piece[1]) || !absl::SimpleHexAtoi(piece, &byte)) {
+    return std::nullopt;
+  }
+  return static_cast<char>(byte);
+}
 
 absl::StatusOr<GemmaTokenizerSP> GemmaTokenizerSP::Load(
     const std::string& model_path) {
@@ -106,6 +122,9 @@ std::string GemmaTokenizerSP::Decode(const std::vector<int32_t>& tokens) const {
 }
 
 std::string GemmaTokenizerSP::DecodeToken(int32_t token) const {
+  if (token < 0 || token >= processor_->GetPieceSize()) {
+    return "";
+  }
   // Use IdToPiece to get the raw token representation
   const std::string& piece = processor_->IdToPiece(token);
 
@@ -118,6 +137,23 @@ std::string GemmaTokenizerSP::DecodeToken(int32_t token) const {
   }
 
   return text;
+}
+
+std::string GemmaTokenizerSP::TokenBytes(const int32_t token) const {
+  if (token < 0 || token >= processor_->GetPieceSize()) {
+    return "";
+  }
+  if (!processor_->IsByte(token)) {
+    return DecodeToken(token);
+  }
+  const absl::string_view piece = processor_->IdToPiece(token);
+  const std::optional<char> byte = ParseByteFallbackPiece(piece);
+  if (!byte.has_value()) {
+    ABSL_LOG(ERROR) << "Unexpected byte piece for token " << token << ": "
+                    << piece;
+    return "";
+  }
+  return std::string(1, *byte);
 }
 
 size_t GemmaTokenizerSP::VocabSize() const {

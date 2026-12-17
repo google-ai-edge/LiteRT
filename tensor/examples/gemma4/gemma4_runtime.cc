@@ -63,7 +63,7 @@ namespace litert::tensor::examples::gemma4 {
 
 bool IsStopToken(const int32_t token) {
   return token == Gemma4Tokenizer::kEosToken || token == kEndOfTurnToken ||
-         token == kStartOfTurnToken;
+         token == kToolResponseToken;
 }
 
 std::string FormatPrompt(const Gemma4Tokenizer& tokenizer,

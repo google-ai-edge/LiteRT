@@ -20,6 +20,7 @@ limitations under the License.
 #include <fstream>
 #include <ios>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>  // NOLINT
 #include <utility>
@@ -491,6 +492,33 @@ std::string Gemma4Tokenizer::DecodeToken(const int32_t token) const {
 #ifdef LITERT_GEMMA4_WITH_TOKENIZERS_CPP
   absl::MutexLock lock(*mutex_);
   return huggingface_->Decode({token});
+#else
+  return "";
+#endif
+}
+
+std::string Gemma4Tokenizer::TokenBytes(const int32_t token) const {
+  if (sentencepiece_ != nullptr) {
+    return sentencepiece_->TokenBytes(token);
+  }
+#ifdef LITERT_GEMMA4_WITH_TOKENIZERS_CPP
+  // Unknown tokens, including the IDs past the vocabulary, have no piece. Added
+  // tokens can have IDs past `GetVocabSize()`.
+  std::string piece;
+  if (token >= 0) {
+    // `DecodeToken` below takes the lock again, so only hold it here.
+    absl::MutexLock lock(*mutex_);
+    piece = huggingface_->IdToToken(token);
+  }
+  if (piece.empty()) {
+    return "";
+  }
+  // Byte fallback tokens are spelled "<0xHH>", like in SentencePiece.
+  if (const std::optional<char> byte = ParseByteFallbackPiece(piece);
+      byte.has_value()) {
+    return std::string(1, *byte);
+  }
+  return DecodeToken(token);
 #else
   return "";
 #endif

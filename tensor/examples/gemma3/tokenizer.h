@@ -19,13 +19,19 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "sentencepiece_processor.h"  // from @sentencepiece
 
 namespace litert::tensor::examples {
+
+// Returns the byte of a byte fallback piece, spelled "<0xHH>" with exactly 2
+// hexadecimal digits, or `std::nullopt` for any other piece.
+std::optional<char> ParseByteFallbackPiece(absl::string_view piece);
 
 // SentencePiece-based tokenizer for Gemma models.
 // Loads vocabulary from SentencePiece .model file (tokenizer.model).
@@ -51,6 +57,15 @@ class GemmaTokenizerSP {
 
   // Decode single token to text.
   std::string DecodeToken(int32_t token) const;
+
+  // Returns the bytes that `token` stands for: its text, or the single byte of
+  // a byte fallback token (`<0xHH>`), which can be part of a multi-byte UTF-8
+  // character. Concatenating the bytes of a sequence of tokens gives valid
+  // UTF-8 text, unlike `DecodeToken`, which replaces the bytes of an incomplete
+  // character with U+FFFD.
+  //
+  // Returns an empty string for control and out of range tokens.
+  std::string TokenBytes(int32_t token) const;
 
   // Get vocabulary size.
   size_t VocabSize() const;

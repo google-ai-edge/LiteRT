@@ -85,6 +85,13 @@ class Gemma4Tokenizer {
   // Decodes a single token to text.
   std::string DecodeToken(int32_t token) const;
 
+  // Returns the bytes that `token` stands for: its text, or the single byte of
+  // a byte fallback token (`<0xHH>`), which can be part of a multi-byte UTF-8
+  // character. Unlike `DecodeToken`, concatenating the bytes of the generated
+  // tokens gives valid UTF-8 text. Returns an empty string for out of range
+  // tokens.
+  std::string TokenBytes(int32_t token) const;
+
  private:
   explicit Gemma4Tokenizer(std::unique_ptr<GemmaTokenizerSP> sentencepiece)
       : sentencepiece_(std::move(sentencepiece)) {}
