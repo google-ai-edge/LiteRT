@@ -857,15 +857,24 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
       static_cast<TfLiteAffineQuantization*>(tflite_tensor.quantization.params);
   auto* shared_tensor = &buffer_id_to_spatial_tensor_.at(global_tensor_id);
 
-  // Copy scales and zero points.
+  // Copy scales and zero points (as float so UploadData matches
+  // kFloat32/kFloat16).
   std::vector<float> scales(
       quant_params->scale->data,
       quant_params->scale->data + quant_params->scale->size);
-  std::vector<int> zero_points(
+  std::vector<float> zero_points(
       quant_params->zero_point->data,
       quant_params->zero_point->data + quant_params->zero_point->size);
+  // Broadcast per-tensor quantization params across output channels so GPU
+  // tensors match `weights_shape.o` (`Linear(weights_shape.o)`) expected by
+  // per-channel linear scale lookups, `weights_sum_i`, and subsequent
+  // subgraphs.
+  if (scales.size() == 1 && weights_shape.o > 1) {
+    scales.resize(weights_shape.o, scales[0]);
+  }
   if (zero_points.size() != scales.size()) {
-    zero_points.resize(scales.size(), zero_points[0]);
+    zero_points.resize(scales.size(),
+                       zero_points.empty() ? 0.0f : zero_points[0]);
   }
 
   Linear scale_shape(scales.size());
