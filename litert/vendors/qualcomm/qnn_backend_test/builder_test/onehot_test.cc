@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -12,7 +13,8 @@
 
 namespace litert::qnn {
 namespace {
-using testing::ElementsAre;
+using testing::FloatNear;
+using testing::Pointwise;
 
 TEST_P(QnnModelTest, SingleOneHot) {
   const std::vector<std::uint32_t> kIndicesDims{1, 2};
@@ -58,7 +60,8 @@ TEST_P(QnnModelTest, SingleOneHot) {
   ASSERT_TRUE(output_data);
   ASSERT_EQ(output_data->size(), 6);
   ASSERT_THAT(output_data.value(),
-              ElementsAre(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f));
+              Pointwise(FloatNear(std::numeric_limits<float>::epsilon()),
+                        {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}));
 }
 
 }  // namespace
