@@ -452,6 +452,12 @@ LiteRtStatus LrtQualcommOptionsSetHtpContextInitAcceleration(
 LiteRtStatus LrtQualcommOptionsGetHtpContextInitAcceleration(
     LrtQualcommOptions options, bool* htp_context_init_acceleration);
 
+LiteRtStatus LrtQualcommOptionsSetUseHtpExtendedUdma(
+    LrtQualcommOptions options, bool use_htp_extended_udma);
+
+LiteRtStatus LrtQualcommOptionsGetUseHtpExtendedUdma(
+    LrtQualcommOptions options, bool* use_htp_extended_udma);
+
 LiteRtStatus LrtQualcommOptionsSetNumHvxThreads(LrtQualcommOptions options,
                                                 uint32_t num_hvx_threads);
 

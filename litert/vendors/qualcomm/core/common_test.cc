@@ -358,6 +358,13 @@ TEST(QnnOptionTest, HtpContextInitAcceleration) {
   EXPECT_TRUE(options.GetHtpContextInitAcceleration());
 }
 
+TEST(QnnOptionTest, UseHtpExtendedUdma) {
+  Options options;
+  EXPECT_FALSE(options.GetUseHtpExtendedUdma());
+  options.SetUseHtpExtendedUdma(true);
+  EXPECT_TRUE(options.GetUseHtpExtendedUdma());
+}
+
 TEST(QnnOptionTest, SetHvxThread) {
   Options options;
   options.SetNumHvxThreads(4);
@@ -476,6 +483,7 @@ TEST(QnnOptionTest, Default) {
   EXPECT_EQ(options.GetVtcmSize(), 0);
   EXPECT_EQ(options.GetHtpDeviceId(), 0);
   EXPECT_FALSE(options.GetHtpContextInitAcceleration());
+  EXPECT_FALSE(options.GetUseHtpExtendedUdma());
   EXPECT_EQ(options.GetNumHvxThreads(), 0);
   EXPECT_EQ(options.GetHtpFileReadMemoryBudgetMB(), 0);
   EXPECT_EQ(options.GetOptimizationLevel(),

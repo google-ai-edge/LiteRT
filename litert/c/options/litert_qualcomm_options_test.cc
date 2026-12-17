@@ -506,6 +506,23 @@ TEST(LiteRtQualcommOptionsTest, HtpContextInitAcceleration) {
   LrtDestroyQualcommOptions(qualcomm_options);
 }
 
+TEST(LiteRtQualcommOptionsTest, UseHtpExtendedUdma) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  bool enabled = true;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetUseHtpExtendedUdma(qualcomm_options, &enabled));
+  EXPECT_FALSE(enabled);
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetUseHtpExtendedUdma(qualcomm_options, true));
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_TRUE(parsed.GetUseHtpExtendedUdma());
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
 TEST(LiteRtQualcommOptionsTest, NumHvxThreads) {
   LrtQualcommOptions qualcomm_options;
   LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
@@ -752,6 +769,10 @@ TEST(QualcommOptionsTest, CppWrapper) {
   EXPECT_FALSE(options->GetHtpContextInitAcceleration());
   options->SetHtpContextInitAcceleration(true);
   EXPECT_TRUE(options->GetHtpContextInitAcceleration());
+
+  EXPECT_FALSE(options->GetUseHtpExtendedUdma());
+  options->SetUseHtpExtendedUdma(true);
+  EXPECT_TRUE(options->GetUseHtpExtendedUdma());
 
   EXPECT_EQ(options->GetNumHvxThreads(), 0);
   options->SetNumHvxThreads(4);
