@@ -13,14 +13,30 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>  // NOLINT
 #include <numeric>
+#include <optional>
 #include <string>
+#include <system_error>  // NOLINT
 #include <utility>
 #include <vector>
+
+#if defined(__ANDROID__)
+#include <dirent.h>
+#include <sys/stat.h>
+
+#include <fstream>
+#include <unordered_map>
+
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#endif
 
 #include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/flags/parse.h"  // from @com_google_absl
@@ -28,6 +44,7 @@
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/random/random.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -42,6 +59,7 @@
 #include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/cc/litert_model.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/options/litert_gpu_options.h"
@@ -62,7 +80,14 @@ ABSL_FLAG(std::string, accelerator, "cpu",
           "included as a fallback.");
 ABSL_FLAG(std::string, gpu_precision, "auto",
           "GPU precision option [auto|fp16|fp32].");
+ABSL_FLAG(bool, gpu_delegation_check_only, false,
+          "Report whether the model is fully delegated to the GPU instead of "
+          "running it. With the WebGPU backend the check needs no GPU, so it "
+          "also works on hosts without one. Requires --accelerator=gpu.");
 ABSL_FLAG(size_t, signature_index, 0, "Index of the signature to run.");
+ABSL_FLAG(bool, load_selected_signature_only, false,
+          "Only load the signature selected by --signature_index. When false, "
+          "all signatures are loaded, but only the selected signature is run.");
 ABSL_FLAG(bool, print_tensors, false, "Print tensor values after execution.");
 ABSL_FLAG(bool, compare_numerical, false,
           "Decide if random value should be filled into tensor buffer to "
@@ -76,12 +101,28 @@ ABSL_FLAG(bool, language_model, false,
           "Whether the model is a language model,"
           " so that the input tensors will be reasonable.");
 
-ABSL_FLAG(std::string, cpu_kernel_mode, "xnnpack",
-          "Selects which CPU kernel mode LiteRT should use. Options: xnnpack, "
-          "builtin, reference");
+ABSL_FLAG(std::string, cpu_kernel_mode, "delegate",
+          "Selects which CPU kernel mode LiteRT should use. Options: "
+          "delegate, builtin, reference (xnnpack is a legacy alias)");
+ABSL_FLAG(bool, enable_ynnpack, false,
+          "Delegate supported CPU ops to YNNPACK before XNNPACK. Requires a "
+          "build with --define litert_enable_ynnpack=true.");
 
 ABSL_FLAG(std::string, input_dir, "",
           "An input folder containing .raw files with model input signatures "
+          "as their file names.");
+ABSL_FLAG(std::string, input_list, "",
+          "Path to an input_list.txt manifest: one line per inference, each "
+          "a whitespace-separated list of input file paths. An entry may "
+          "optionally use name:=path notation. Runs all lines in a single "
+          "process invocation. Mutually exclusive with --input_dir; ignores "
+          "--iterations.");
+ABSL_FLAG(bool, quantize_inputs, false,
+          "Automatically quantize unquantized (FP32) input data when model "
+          "inputs are quantized.");
+
+ABSL_FLAG(std::string, output_dir, "",
+          "An output folder to write .raw files with model output signatures "
           "as their file names.");
 
 ABSL_FLAG(std::string, scoped_weight_file, "",
@@ -95,10 +136,153 @@ ABSL_FLAG(int64_t, scoped_weight_length, -1,
           "Byte length for --scoped_weight_group in --scoped_weight_file. "
           "-1 means until EOF.");
 ABSL_FLAG(int32_t, kernel_batch_size, -1, "Kernel batch size for the model.");
+ABSL_FLAG(bool, report_peak_memory_footprint, true,
+          "Report peak system RAM and DMA-BUF memory footprint.");
 
 namespace litert {
 namespace {
 
+#if defined(__ANDROID__)
+struct DmaBufSummary {
+  uint64_t total_bytes = 0;
+  struct Entry {
+    uint64_t inode = 0;
+    uint64_t size_bytes = 0;
+    std::string name;
+    std::string exp_name;
+  };
+  std::vector<Entry> entries;
+};
+
+DmaBufSummary GetProcessDmaBufUsage() {
+  DmaBufSummary summary;
+  DIR* dir = opendir("/proc/self/fdinfo");
+  if (dir == nullptr) {
+    return summary;
+  }
+
+  struct dirent* de = nullptr;
+  struct DmaBufItem {
+    uint64_t size = 0;
+    std::string name;
+    std::string exp_name;
+  };
+  std::unordered_map<uint64_t, DmaBufItem> buffers;
+
+  while ((de = readdir(dir)) != nullptr) {
+    if (de->d_name[0] == '.') {
+      continue;
+    }
+    std::string fd_path = absl::StrCat("/proc/self/fdinfo/", de->d_name);
+    std::ifstream file(fd_path);
+    if (!file.is_open()) {
+      continue;
+    }
+
+    uint64_t cur_ino = 0;
+    uint64_t cur_size = 0;
+    std::string cur_name;
+    std::string cur_exp;
+    std::string line;
+
+    while (std::getline(file, line)) {
+      if (absl::StartsWith(line, "size:\t") ||
+          absl::StartsWith(line, "size: ")) {
+        (void)absl::SimpleAtoi(line.substr(line.find_first_of(" \t") + 1),
+                               &cur_size);
+      } else if (absl::StartsWith(line, "ino:\t") ||
+                 absl::StartsWith(line, "ino: ")) {
+        (void)absl::SimpleAtoi(line.substr(line.find_first_of(" \t") + 1),
+                               &cur_ino);
+      } else if (absl::StartsWith(line, "exp_name:\t") ||
+                 absl::StartsWith(line, "exp_name: ")) {
+        cur_exp = std::string(absl::StripTrailingAsciiWhitespace(
+            line.substr(line.find_first_of(" \t") + 1)));
+      } else if (absl::StartsWith(line, "name:\t") ||
+                 absl::StartsWith(line, "name: ")) {
+        cur_name = std::string(absl::StripTrailingAsciiWhitespace(
+            line.substr(line.find_first_of(" \t") + 1)));
+      }
+    }
+
+    if (cur_size != 0 && !cur_exp.empty()) {
+      if (cur_ino == 0) {
+        struct stat st;
+        if (stat(absl::StrCat("/proc/self/fd/", de->d_name).c_str(), &st) ==
+            0) {
+          cur_ino = st.st_ino;
+        } else {
+          (void)absl::SimpleAtoi(de->d_name, &cur_ino);
+        }
+      }
+      buffers[cur_ino] = DmaBufItem{
+          .size = cur_size,
+          .name = cur_name.empty() ? cur_exp : cur_name,
+          .exp_name = cur_exp,
+      };
+    }
+  }
+  closedir(dir);
+
+  summary.entries.reserve(buffers.size());
+  for (const auto& [ino, item] : buffers) {
+    summary.total_bytes += item.size;
+    summary.entries.push_back({
+        .inode = ino,
+        .size_bytes = item.size,
+        .name = item.name,
+        .exp_name = item.exp_name,
+    });
+  }
+
+  std::sort(
+      summary.entries.begin(), summary.entries.end(),
+      [](const auto& a, const auto& b) { return a.size_bytes > b.size_bytes; });
+  return summary;
+}
+
+void ReportMemoryUsage() {
+  std::ifstream status_file("/proc/self/status");
+  if (status_file.is_open()) {
+    std::string line;
+    while (std::getline(status_file, line)) {
+      if (absl::StartsWith(line, "VmHWM:") ||
+          absl::StartsWith(line, "VmRSS:")) {
+        ABSL_LOG(INFO) << line;
+      }
+    }
+  }
+
+  DmaBufSummary dmabuf = GetProcessDmaBufUsage();
+  if (dmabuf.total_bytes > 0) {
+    const double total_mb =
+        static_cast<double>(dmabuf.total_bytes) / (1024.0 * 1024.0);
+    ABSL_LOG(INFO) << "========================================";
+    ABSL_LOG(INFO) << absl::StrFormat(
+        "DMA-BUF hardware usage: %.2f MB (%zu unique buffers)", total_mb,
+        dmabuf.entries.size());
+    for (const auto& entry : dmabuf.entries) {
+      double sz_mb = static_cast<double>(entry.size_bytes) / (1024.0 * 1024.0);
+      if (sz_mb >= 0.1) {
+        ABSL_LOG(INFO) << absl::StrFormat(
+            "  - %-28s: %6.2f MB (Inode %llu, %s)", entry.name, sz_mb,
+            static_cast<uint64_t>(entry.inode), entry.exp_name);
+      }
+    }
+    ABSL_LOG(INFO) << "========================================";
+  } else {
+    ABSL_LOG(INFO) << "DMA-BUF usage: 0 bytes (no dmabuf fds found).";
+  }
+}
+#endif  // defined(__ANDROID__)
+
+void MaybeReportPeakMemoryFootprint() {
+#if defined(__ANDROID__)
+  if (absl::GetFlag(FLAGS_report_peak_memory_footprint)) {
+    ReportMemoryUsage();
+  }
+#endif
+}
 
 litert::HwAcceleratorSet GetAccelerator() {
   const std::string accelerator_str = absl::GetFlag(FLAGS_accelerator);
@@ -222,42 +406,57 @@ Expected<void> ConfigureScopedWeightSource(Options& options) {
   return {};
 }
 
-Expected<Options> GetOptions() {
+Expected<Options> GetOptions(
+    const std::optional<std::string>& selected_signature) {
   LITERT_ASSIGN_OR_RETURN(auto options, Options::Create());
   auto accelerators = GetAccelerator();
   options.SetHardwareAccelerators(accelerators);
 
+  if (selected_signature.has_value()) {
+    LITERT_ASSIGN_OR_RETURN(auto& runtime_options, options.GetRuntimeOptions());
+    const std::array<StringView, 1>  // NOLINT(misc-include-cleaner)
+        selected_signatures = {*selected_signature};
+    LITERT_RETURN_IF_ERROR(
+        runtime_options.SetSelectedSignatures(selected_signatures));
+  }
+
   if (accelerators & litert::HwAccelerators::kGpu) {
+    LITERT_ASSIGN_OR_RETURN(auto& gpu_opts, options.GetGpuOptions());
+    // Wait for the GPU to finish each run, so that the reported run times
+    // cover the whole inference instead of only enqueuing the GPU work.
+    LITERT_RETURN_IF_ERROR(gpu_opts.EnableBenchmarkMode(/*enabled=*/true));
     int kernel_batch_size = absl::GetFlag(FLAGS_kernel_batch_size);
     if (kernel_batch_size > 0) {
-      LITERT_ASSIGN_OR_RETURN(auto& gpu_opts, options.GetGpuOptions());
       LITERT_RETURN_IF_ERROR(gpu_opts.SetKernelBatchSize(kernel_batch_size));
     }
     std::string gpu_precision = absl::GetFlag(FLAGS_gpu_precision);
     if (gpu_precision == "fp32") {
-      LITERT_ASSIGN_OR_RETURN(auto& gpu_opts, options.GetGpuOptions());
       LITERT_RETURN_IF_ERROR(
           gpu_opts.SetPrecision(GpuOptions::Precision::kFp32));
     } else if (gpu_precision == "fp16") {
-      LITERT_ASSIGN_OR_RETURN(auto& gpu_opts, options.GetGpuOptions());
       LITERT_RETURN_IF_ERROR(
           gpu_opts.SetPrecision(GpuOptions::Precision::kFp16));
     } else if (gpu_precision == "auto") {
-      LITERT_ASSIGN_OR_RETURN(auto& gpu_opts, options.GetGpuOptions());
       LITERT_RETURN_IF_ERROR(
           gpu_opts.SetPrecision(GpuOptions::Precision::kDefault));
     } else {
       return Error(kLiteRtStatusErrorInvalidArgument,
                    "Invalid gpu_precision flag value.");
     }
+    if (absl::GetFlag(FLAGS_gpu_delegation_check_only)) {
+      LITERT_RETURN_IF_ERROR(gpu_opts.SetPartitionOnly(true));
+    }
+  } else if (absl::GetFlag(FLAGS_gpu_delegation_check_only)) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "--gpu_delegation_check_only requires --accelerator=gpu.");
   }
 
   const std::string kernel_mode_str = absl::GetFlag(FLAGS_cpu_kernel_mode);
   if (!kernel_mode_str.empty()) {
     LITERT_ASSIGN_OR_RETURN(auto& cpu_opts, options.GetCpuOptions());
-    if (kernel_mode_str == "xnnpack") {
+    if (kernel_mode_str == "delegate" || kernel_mode_str == "xnnpack") {
       LITERT_RETURN_IF_ERROR(
-          cpu_opts.SetKernelMode(kLiteRtCpuKernelModeXnnpack));
+          cpu_opts.SetKernelMode(kLiteRtCpuKernelModeDelegate));
     } else if (kernel_mode_str == "builtin") {
       LITERT_RETURN_IF_ERROR(
           cpu_opts.SetKernelMode(kLiteRtCpuKernelModeBuiltin));
@@ -268,6 +467,11 @@ Expected<Options> GetOptions() {
       return Error(kLiteRtStatusErrorInvalidArgument,
                    "Invalid cpu_kernel_mode flag value.");
     }
+  }
+
+  if (absl::GetFlag(FLAGS_enable_ynnpack)) {
+    LITERT_ASSIGN_OR_RETURN(auto& cpu_opts, options.GetCpuOptions());
+    LITERT_RETURN_IF_ERROR(cpu_opts.SetEnableYNNPack(true));
   }
 
   LITERT_RETURN_IF_ERROR(
@@ -403,43 +607,213 @@ Expected<void> PrintTensorBuffer(TensorBuffer& buffer,
   return {};
 }
 
+void LogTimingStats(absl::Span<const uint64_t> timers) {
+  ABSL_LOG(INFO) << "First run took " << timers[0] << " microseconds";
+  ABSL_LOG(INFO) << "Slowest run took "
+                 << *std::max_element(timers.begin(), timers.end())
+                 << " microseconds";
+  ABSL_LOG(INFO) << "Fastest run took "
+                 << *std::min_element(timers.begin(), timers.end())
+                 << " microseconds";
+  ABSL_LOG(INFO) << "All runs took average "
+                 << std::accumulate(timers.begin(), timers.end(), uint64_t{0}) /
+                        timers.size()
+                 << " microseconds";
+}
+
+Expected<uint64_t> RunOnceAndMaybeWriteOutputs(
+    CompiledModel& compiled_model, size_t signature_index,
+    std::vector<TensorBuffer>& input_buffers,
+    std::vector<TensorBuffer>& output_buffers,
+    const std::string& result_output_dir) {
+  uint64_t start = tflite::profiling::time::NowMicros();
+  LITERT_RETURN_IF_ERROR(
+      compiled_model.Run(signature_index, input_buffers, output_buffers));
+  uint64_t end = tflite::profiling::time::NowMicros();
+
+  if (absl::GetFlag(FLAGS_print_tensors)) {
+    for (size_t i = 0; i < output_buffers.size(); ++i) {
+      LITERT_RETURN_IF_ERROR(
+          PrintTensorBuffer(output_buffers[i], "Output", i));
+    }
+  }
+  if (!result_output_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(result_output_dir, ec);
+    if (ec) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   absl::StrFormat("Failed to create output directory %s: %s",
+                                   result_output_dir, ec.message()));
+    }
+    LITERT_RETURN_IF_ERROR(tensor_utils::WriteOutputBuffersToFiles(
+        compiled_model, signature_index, output_buffers, result_output_dir));
+  }
+  return end - start;
+}
+
+Expected<void> RunModelWithInputList(
+    CompiledModel& compiled_model, size_t signature_index,
+    std::vector<TensorBuffer>& input_buffers,
+    std::vector<TensorBuffer>& output_buffers,
+    const std::string& input_list_path) {
+  if (absl::GetFlag(FLAGS_iterations) != 1) {
+    ABSL_LOG(WARNING) << "--iterations is ignored when --input_list is set; "
+                          "the number of inferences is taken from the "
+                          "number of lines in the input list.";
+  }
+  LITERT_ASSIGN_OR_RETURN(auto sample_file_lists,
+                          tensor_utils::ParseInputListFile(input_list_path));
+
+  const std::string output_dir = absl::GetFlag(FLAGS_output_dir);
+  std::vector<uint64_t> timers;
+  timers.reserve(sample_file_lists.size());
+  for (size_t sample_index = 0; sample_index < sample_file_lists.size();
+       ++sample_index) {
+    LITERT_RETURN_IF_ERROR(tensor_utils::FillInputBuffersFromFileList(
+        compiled_model, signature_index, input_buffers,
+        absl::MakeConstSpan(sample_file_lists[sample_index]),
+        absl::GetFlag(FLAGS_quantize_inputs)));
+
+    if (absl::GetFlag(FLAGS_print_tensors)) {
+      for (size_t i = 0; i < input_buffers.size(); ++i) {
+        LITERT_RETURN_IF_ERROR(
+            PrintTensorBuffer(input_buffers[i], "Input", i));
+      }
+    }
+
+    const std::string result_output_dir =
+        output_dir.empty() ? ""
+                           : (std::filesystem::path(output_dir) /
+                              absl::StrFormat("Result_%d", sample_index))
+                                 .string();
+    LITERT_ASSIGN_OR_RETURN(
+        uint64_t elapsed,
+        RunOnceAndMaybeWriteOutputs(compiled_model, signature_index,
+                                    input_buffers, output_buffers,
+                                    result_output_dir));
+    timers.push_back(elapsed);
+  }
+
+  ABSL_LOG(INFO) << "Ran " << timers.size() << " samples from "
+                 << input_list_path;
+  LogTimingStats(absl::MakeConstSpan(timers));
+  return {};
+}
+
 Expected<void> RunModel() {
   if (absl::GetFlag(FLAGS_graph).empty()) {
     return Error(kLiteRtStatusErrorInvalidArgument,
                  "Model filename is empty. Use --graph to provide it.");
   }
+  const std::string input_dir = absl::GetFlag(FLAGS_input_dir);
+  const std::string input_list = absl::GetFlag(FLAGS_input_list);
+  if (!input_dir.empty() && !input_list.empty()) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "--input_dir and --input_list are mutually exclusive.");
+  }
 
   LITERT_ASSIGN_OR_RETURN(auto env, GetEnvironment());
-  LITERT_ASSIGN_OR_RETURN(auto options, GetOptions());
+  const std::string model_path = absl::GetFlag(FLAGS_graph);
+  ABSL_LOG(INFO) << "Model: " << model_path;
 
-  ABSL_LOG(INFO) << "Model: " << absl::GetFlag(FLAGS_graph);
-  LITERT_ASSIGN_OR_RETURN(
-      auto compiled_model,
-      CompiledModel::Create(env, absl::GetFlag(FLAGS_graph), options));
+  const size_t requested_signature_index = absl::GetFlag(FLAGS_signature_index);
+  std::optional<std::string> selected_signature_key;
+  if (absl::GetFlag(FLAGS_load_selected_signature_only)) {
+    LITERT_ASSIGN_OR_RETURN(auto model, Model::CreateFromFile(env, model_path));
+    if (requested_signature_index >= model.GetNumSignatures()) {
+      return Error(
+          kLiteRtStatusErrorIndexOOB,
+          absl::StrFormat("Signature index %zu is out of range for %zu "
+                          "signatures.",
+                          requested_signature_index, model.GetNumSignatures()));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto signature,
+                            model.GetSignature(requested_signature_index));
+    selected_signature_key = std::string(signature.Key());
+    ABSL_LOG(INFO) << "Selected signature: " << *selected_signature_key
+                   << " (index " << requested_signature_index << ")";
+  }
 
-  size_t signature_index = absl::GetFlag(FLAGS_signature_index);
-  ABSL_LOG(INFO) << "Signature index: " << signature_index;
+  LITERT_ASSIGN_OR_RETURN(auto options, GetOptions(selected_signature_key));
+  LITERT_ASSIGN_OR_RETURN(auto compiled_model,
+                          CompiledModel::Create(env, model_path, options));
+
+  if (absl::GetFlag(FLAGS_gpu_delegation_check_only)) {
+    // The model can't be run: only report how it was partitioned.
+    //
+    // The CPU is always a fallback, so without a GPU accelerator the model is
+    // compiled for the CPU alone, which is not what was asked to be checked.
+    LITERT_ASSIGN_OR_RETURN(const auto metrics,
+                            compiled_model.GetDelegationMetrics());
+    const auto gpu = std::find_if(
+        metrics.accelerators.begin(), metrics.accelerators.end(),
+        [](const CompiledModel::AcceleratorDelegationMetrics& accelerator) {
+          return accelerator.hardware_type & kLiteRtHwAcceleratorGpu;
+        });
+    if (gpu == metrics.accelerators.end()) {
+      return Error(kLiteRtStatusErrorNotFound,
+                   "No GPU accelerator was applied to the model, so the GPU "
+                   "delegation can't be checked.");
+    }
+    ABSL_LOG(INFO) << gpu->accelerator_name << ": " << gpu->delegated_node_count
+                   << " of " << metrics.total_node_count << " ops delegated in "
+                   << gpu->partition_count << " partition(s).";
+    LITERT_ASSIGN_OR_RETURN(const bool fully_delegated,
+                            compiled_model.IsNonCpuFullyAccelerated());
+    ABSL_LOG(INFO) << (fully_delegated
+                           ? "The model is fully delegated."
+                           : "The model is not fully delegated: some ops are "
+                             "left to the CPU.");
+    return {};
+  }
+
+  size_t signature_index = requested_signature_index;
+  if (selected_signature_key.has_value()) {
+    LITERT_ASSIGN_OR_RETURN(
+        signature_index,
+        compiled_model.GetSignatureIndex(*selected_signature_key));
+  }
 
   ABSL_LOG(INFO) << "Prepare input buffers";
 
   LITERT_ASSIGN_OR_RETURN(auto input_buffers,
                           compiled_model.CreateInputBuffers(signature_index));
 
-  std::string input_dir = absl::GetFlag(FLAGS_input_dir);
+  ABSL_LOG(INFO) << "Prepare output buffers";
+
+  LITERT_ASSIGN_OR_RETURN(auto output_buffers,
+                          compiled_model.CreateOutputBuffers(signature_index));
+
+  if (!input_list.empty()) {
+    LITERT_RETURN_IF_ERROR(RunModelWithInputList(
+        compiled_model, signature_index, input_buffers, output_buffers,
+        input_list));
+    MaybeReportPeakMemoryFootprint();
+    ABSL_LOG(INFO) << "Model run completed";
+    return {};
+  }
+
   if (!input_dir.empty()) {
     // Use the inputs given by the user.
     LITERT_RETURN_IF_ERROR(tensor_utils::FillInputBuffersWithCustomData(
-        compiled_model, signature_index, input_buffers, input_dir));
-  } else if (absl::GetFlag(FLAGS_language_model)) {
-    // Language model, hard assumption on tensor order here TODO: generalize
-    // when we find other examples.
-    LITERT_RETURN_IF_ERROR(
-        FillLanguageModelInputBuffers(absl::MakeSpan(input_buffers)));
+        compiled_model, signature_index, input_buffers, input_dir,
+        absl::GetFlag(FLAGS_quantize_inputs)));
   } else {
-    // Non-language model, Fill input buffers with sample data.
-    for (size_t i = 0; i < input_buffers.size(); ++i) {
-      auto& buffer = input_buffers[i];
-      LITERT_RETURN_IF_ERROR(tensor_utils::FillBufferWithRandomData(buffer));
+    if (absl::GetFlag(FLAGS_quantize_inputs)) {
+      ABSL_LOG(WARNING)
+          << "--quantize_inputs was specified without --input_dir; ignoring.";
+    }
+    if (absl::GetFlag(FLAGS_language_model)) {
+      // Language model, hard assumption on tensor order here TODO: generalize
+      // when we find other examples.
+      LITERT_RETURN_IF_ERROR(
+          FillLanguageModelInputBuffers(absl::MakeSpan(input_buffers)));
+    } else {
+      // Non-language model, Fill input buffers with sample data.
+      for (size_t i = 0; i < input_buffers.size(); ++i) {
+        auto& buffer = input_buffers[i];
+        LITERT_RETURN_IF_ERROR(tensor_utils::FillBufferWithRandomData(buffer));
+      }
     }
   }
 
@@ -448,11 +822,6 @@ Expected<void> RunModel() {
       LITERT_RETURN_IF_ERROR(PrintTensorBuffer(input_buffers[i], "Input", i));
     }
   }
-
-  ABSL_LOG(INFO) << "Prepare output buffers";
-
-  LITERT_ASSIGN_OR_RETURN(auto output_buffers,
-                          compiled_model.CreateOutputBuffers(signature_index));
 
   const size_t iterations = absl::GetFlag(FLAGS_iterations);
   if (iterations <= 0) {
@@ -469,17 +838,7 @@ Expected<void> RunModel() {
     uint64_t end = tflite::profiling::time::NowMicros();
     timer = end - start;
   }
-  ABSL_LOG(INFO) << "First run took " << timers[0] << " microseconds";
-  ABSL_LOG(INFO) << "Slowest run took "
-                 << *std::max_element(timers.begin(), timers.end())
-                 << " microseconds";
-  ABSL_LOG(INFO) << "Fastest run took "
-                 << *std::min_element(timers.begin(), timers.end())
-                 << " microseconds";
-  ABSL_LOG(INFO) << "All runs took average "
-                 << std::accumulate(timers.begin(), timers.end(), uint64_t{0}) /
-                        timers.size()
-                 << " microseconds";
+  LogTimingStats(absl::MakeConstSpan(timers));
 
   // Print output tensor information and values if requested
   if (absl::GetFlag(FLAGS_print_tensors)) {
@@ -488,6 +847,15 @@ Expected<void> RunModel() {
       LITERT_RETURN_IF_ERROR(PrintTensorBuffer(buffer, "Output", i));
     }
   }
+
+  // Write output tensors to files if requested.
+  std::string output_dir = absl::GetFlag(FLAGS_output_dir);
+  if (!output_dir.empty()) {
+    LITERT_RETURN_IF_ERROR(tensor_utils::WriteOutputBuffersToFiles(
+        compiled_model, signature_index, output_buffers, output_dir));
+  }
+
+  MaybeReportPeakMemoryFootprint();
 
   ABSL_LOG(INFO) << "Model run completed";
 

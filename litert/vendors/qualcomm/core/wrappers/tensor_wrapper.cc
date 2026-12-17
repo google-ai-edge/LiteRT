@@ -12,18 +12,22 @@
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "QnnTypes.h"  // from @qairt
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/vendors/qualcomm/core/utils/log.h"
 #include "litert/vendors/qualcomm/core/utils/miscs.h"
 #include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
-#include "QnnTypes.h"  // from @qairt
 
 namespace qnn {
+namespace {
+constexpr int32_t kSUFixed16OffsetDiff = 32768;
+}  // namespace
 std::size_t GetDataTypeSize(const Qnn_DataType_t data_type) {
   std::size_t bytes = 0;
   switch (data_type) {
@@ -80,15 +84,6 @@ TensorWrapper::TensorWrapper(
   qnn_tensor_.v2.rank = dimensions_.size();
   qnn_tensor_.v2.dimensions = dimensions_.data();
   qnn_tensor_.v2.memType = QNN_TENSORMEMTYPE_RAW;
-}
-
-void TensorWrapper::ConvertAxisScaleOffsetToScaleOffset() {
-  if (!std::holds_alternative<AxisScaleOffsetQuantizeParamsWrapper>(
-          quantize_params_)) {
-    return;
-  }
-  quantize_params_.emplace<ScaleOffsetQuantizeParamsWrapper>(0.0, 0);
-  UpdateQnnQuantParams();
 }
 
 TensorWrapper::TensorWrapper(
@@ -242,7 +237,6 @@ bool TensorWrapper::IsPerTensorQuantWithOffsetDiff(
               rhs.GetDataType() == QNN_DATATYPE_UFIXED_POINT_16) ||
              (GetDataType() == QNN_DATATYPE_UFIXED_POINT_16 &&
               rhs.GetDataType() == QNN_DATATYPE_SFIXED_POINT_16)) {
-    constexpr int kSUFixed16OffsetDiff = 32768;
     if (std::fabs(lhs_scale - rhs_scale) <
             std::numeric_limits<float>::epsilon() &&
         std::abs(lhs_offset - rhs_offset) == kSUFixed16OffsetDiff) {
@@ -362,5 +356,43 @@ void TensorWrapper::SetQuantBitwidth(std::uint32_t bitwidth) {
   }
 
   UpdateQnnQuantParams();
+}
+
+void TensorWrapper::ConvertFromQuantI16ToQuantU16() {
+  auto* p =
+      std::get_if<::qnn::ScaleOffsetQuantizeParamsWrapper>(&quantize_params_);
+  if (IsTensorStatic() || !IsQuantI16() || !p) {
+    QNN_LOG_WARNING("Cannot convert %s to UINT16.", GetName().data());
+    return;
+  }
+
+  // Signed and unsigned 16-bit differ only by where zero sits.
+  quantize_params_ = ::qnn::ScaleOffsetQuantizeParamsWrapper(
+      p->GetScale(), p->GetZeroPoint() + kSUFixed16OffsetDiff);
+  qnn_tensor_.v2.dataType = QNN_DATATYPE_UFIXED_POINT_16;
+  UpdateQnnQuantParams();
+  QNN_LOG_INFO("Convert %s to UINT16.", GetName().data());
+}
+
+std::string TensorWrapper::ToString() const {
+  std::ostringstream out;
+  out << "name=\"" << GetName()
+      << "\" dtype=" << QnnDataTypeName(GetDataType());
+  out << " dims=[";
+  for (size_t i = 0; i < dimensions_.size(); ++i) {
+    out << (i == 0 ? "" : ",") << dimensions_[i];
+  }
+  out << "]";
+  // Quantization kind, stated factually without diagnosing any failure.
+  if (IsPerChannelQuant()) {
+    out << " per-channel-quant";
+  } else if (IsPerTensorQuant()) {
+    out << " per-tensor-quant";
+  } else if (IsQuant()) {
+    out << " quant";
+  } else {
+    out << " (no quantization)";
+  }
+  return out.str();
 }
 }  // namespace qnn

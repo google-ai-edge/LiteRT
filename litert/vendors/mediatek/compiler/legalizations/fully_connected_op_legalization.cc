@@ -37,9 +37,10 @@ size_t GetRank(const litert::compiler::Tensor& op) {
   return tensor_type.Layout().Rank();
 }
 
-absl::Span<const int32_t> GetDimensions(const litert::compiler::Tensor& op) {
+std::vector<int32_t> GetDimensions(const litert::compiler::Tensor& op) {
   LITERT_ASSIGN_OR_ABORT(auto tensor_type, op.RankedTensorType());
-  return tensor_type.Layout().Dimensions();
+  auto dims = tensor_type.Layout().Dimensions();
+  return std::vector<int32_t>(dims.begin(), dims.end());
 }
 
 }  // namespace
@@ -83,7 +84,8 @@ Expected<void> LegalizeFullyConnectedOp(
   }
   input_indices.push_back(*fused_activation_operand_index);
 
-  auto output_operand = OperandType::Create(op.Outputs()[0]);
+  auto output_operand =
+      OperandType::Create(op.Outputs()[0], neuron_adapter_api);
   std::vector<uint32_t> output_indices;
 
   if (!neuron_adapter_api.IsFeatureEnabled(

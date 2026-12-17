@@ -24,6 +24,7 @@ args:
   --version: Version of the wheel.
   --src: List of source files for the wheel.
   --platform: Platform name to be passed to build module.
+  --license_file: Path to the LICENSE file to bundle in the wheel.
 
 output:
   A python wheel file is created in the output directory. The name of the wheel
@@ -72,6 +73,10 @@ def parse_args() -> argparse.Namespace:
       "--platform",
       required=True,
       help="Platform name to be passed to build module",
+  )
+  parser.add_argument(
+      "--license_file",
+      help="Path to the LICENSE file to bundle in the wheel",
   )
   parser.add_argument(
       "--nightly_suffix",
@@ -179,17 +184,18 @@ if _sys.platform == "win32" and hasattr(_os, "add_dll_directory"):
     except ImportError:
         pass
     # Register vendor SDK data dirs so in-process dispatch DLLs can resolve
-    # vendor-shipped dependencies (e.g. openvino_intel_npu_compiler.dll).
-    # The SDK packages also self-register on import; this loop covers the
+    # vendor-shipped dependencies (e.g. openvino_intel_npu_compiler.dll, or
+    # QnnHtp.dll's dependencies on Windows ARM64).
+    # The SDK packages also register them when used; this loop covers the
     # case where the user imports ai_edge_litert before the SDK.
-    for _sdk_mod in ("ai_edge_litert_sdk_intel",):
+    for _sdk_mod in ("ai_edge_litert_sdk_intel", "ai_edge_litert_sdk_qualcomm"):
         try:
             _sdk = __import__(_sdk_mod)
         except ImportError:
             continue
         try:
             _sdk_dir = _sdk.path_to_sdk_libs()
-        except AttributeError:
+        except (AttributeError, NotImplementedError):
             continue
         if _sdk_dir and _os.path.isdir(str(_sdk_dir)):
             _dll_dirs.append(str(_sdk_dir))
@@ -228,6 +234,19 @@ else:
 
 
 def create_init_files(dst_dir: str, meta_dict: Optional[dict[str, str]] = None):
+  """Creates `__init__.py` files under `dst_dir`, populating the top-level one.
+
+  Empty `__init__.py` files are created (where missing) in every subdirectory
+  of `dst_dir`, recursively. The top-level `__init__.py` is (re)written with
+  the key/value pairs from `meta_dict` as module-level string constants,
+  followed by the platform initialization code (`_PLATFORM_INIT`). If
+  `meta_dict` is empty or `None`, the top-level `__init__.py` is left empty.
+
+  Args:
+    dst_dir: Root directory of the package in which to create the files.
+    meta_dict: Optional mapping of metadata attribute names to string values
+      (e.g. `__version__`) to write into the top-level `__init__.py`.
+  """
   create_empty_init_files(dst_dir)
 
   with open(os.path.join(dst_dir, "__init__.py"), "w") as f:
@@ -355,11 +374,22 @@ def prepare_build_tree(tree_path, args, project_name: str):
     tree_path: Path to the build tree.
     args: Command line arguments.
     project_name: Name of the project.
+
+  Raises:
+    FileNotFoundError: If the license file does not exist.
   """
   src_dir = os.path.join(tree_path, project_name.replace("-", "_"))
   os.makedirs(src_dir)
 
   shutil.copyfile(args.setup_py, os.path.join(tree_path, "setup.py"))
+
+  if args.license_file:
+    if os.path.exists(args.license_file):
+      shutil.copyfile(args.license_file, os.path.join(tree_path, "LICENSE"))
+    else:
+      raise FileNotFoundError(
+          f"License file missing at {args.license_file}"
+      )
 
   for src in args.src:
     shutil.copyfile(src, os.path.join(src_dir, os.path.basename(src)))
@@ -368,12 +398,18 @@ def prepare_build_tree(tree_path, args, project_name: str):
     src_posix = _to_posix(src)
     if src_posix.startswith("litert/python/"):
       src_path = src_posix.removeprefix("litert/python/")
+    elif src_posix.startswith("litert/vendors/"):
+      # Vendor modules outside litert/python/ (e.g. the Apple CoreAI AOT
+      # compiler's) go to <package>/vendors/.
+      src_path = src_posix.removeprefix("litert/")
     elif src_posix.startswith("bazel-out/"):
       delimiter = None  # pylint: disable=unused-variable
       if "litert/python/" in src_posix:
         delimiter = "litert/python/"
       elif "ai_edge_litert/" in src_posix:
         delimiter = "ai_edge_litert/"
+      elif "litert/vendors/" in src_posix:
+        delimiter = "litert/"
       else:
         raise ValueError(f"Unsupported source file: {src}")
       _, src_path = src_posix.split(delimiter, 1)

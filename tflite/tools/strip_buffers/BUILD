@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 # Tools to strip out eligible buffers (tensor data) from a TFLite flatbuffer, and load them with
 # random values at runtime.
 
@@ -28,7 +43,6 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
         "@flatbuffers//:runtime_cc",
-        "@org_tensorflow//tensorflow/core:tflite_portable_logging",
     ],
 )
 
@@ -45,7 +59,6 @@ cc_binary(
         "//tflite/tools:command_line_flags",
         "@com_google_absl//absl/log",
         "@flatbuffers//:runtime_cc",
-        "@org_tensorflow//tensorflow/core:tflite_portable_logging",
     ],
 )
 
@@ -62,6 +75,5 @@ cc_binary(
         "//tflite/tools:command_line_flags",
         "@com_google_absl//absl/log",
         "@flatbuffers//:runtime_cc",
-        "@org_tensorflow//tensorflow/core:tflite_portable_logging",
     ],
 )

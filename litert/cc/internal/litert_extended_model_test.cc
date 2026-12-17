@@ -31,6 +31,7 @@
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_model_types.h"
 #include "litert/core/model/model.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/common.h"
@@ -190,7 +191,7 @@ TEST(CcTensorTest, QuantizationNone) {
   litert_tensor.Qparams().first = kLiteRtQuantizationNone;
 
   Tensor tensor(&litert_tensor);
-  EXPECT_EQ(tensor.QTypeId(), kLiteRtQuantizationNone);
+  EXPECT_EQ(tensor.QTypeId(), QuantizationTypeId::None);
   EXPECT_FALSE(tensor.HasQuantization());
 }
 
@@ -202,7 +203,7 @@ TEST(CcTensorTest, QuantizationPerTensor) {
   litert_tensor.SetQarams(MakePerTensorQuantization(kScale, kZeroPoint));
 
   Tensor tensor(&litert_tensor);
-  ASSERT_EQ(tensor.QTypeId(), kLiteRtQuantizationPerTensor);
+  ASSERT_EQ(tensor.QTypeId(), QuantizationTypeId::PerTensor);
   ASSERT_TRUE(tensor.HasQuantization());
 
   const auto per_tensor_quantization = tensor.PerTensorQuantization();
@@ -222,7 +223,7 @@ TEST(CcTensorTest, QuantizationPerChannel) {
   litert_tensor.SetQarams(per_channel);
 
   Tensor tensor(&litert_tensor);
-  ASSERT_EQ(tensor.QTypeId(), kLiteRtQuantizationPerChannel);
+  ASSERT_EQ(tensor.QTypeId(), QuantizationTypeId::PerChannel);
   ASSERT_TRUE(tensor.HasQuantization());
 
   const auto per_channel_quantization = tensor.PerChannelQuantization();
@@ -348,7 +349,46 @@ TEST(CcModelTest, SerializePreCompiledModelHasSameSizeAsOriginal) {
   Expected<OwningBufferRef<uint8_t>> serialized =
       ExtendedModel::Serialize(std::move(model), serialization_options);
   ASSERT_TRUE(serialized.HasValue());
-  EXPECT_EQ(serialized->Size(), flatbuffer->get()->Buf().Size());
+  // Serialized model includes 128 bytes trailing padding for SIMD kernels.
+  EXPECT_EQ(serialized->Size(), flatbuffer->get()->Buf().Size() + 128);
+}
+
+TEST(CcModelTest, NotFoundErrorsContainNames) {
+  auto model = testing::LoadTestFileModel("one_mul.tflite");
+  auto subgraph = model.MainSubgraph();
+  ASSERT_TRUE(subgraph);
+
+  auto input = subgraph->Input("nonexistent_subgraph_input");
+  ASSERT_FALSE(input);
+  EXPECT_THAT(
+      input.Error().Message(),
+      ::testing::HasSubstr("Failed to find input: nonexistent_subgraph_input"));
+
+  auto output = subgraph->Output("nonexistent_subgraph_output");
+  ASSERT_FALSE(output);
+  EXPECT_THAT(output.Error().Message(),
+              ::testing::HasSubstr(
+                  "Failed to find output: nonexistent_subgraph_output"));
+
+  auto sig_subgraph = model.Subgraph("nonexistent_subgraph_sig");
+  ASSERT_FALSE(sig_subgraph);
+  EXPECT_THAT(
+      sig_subgraph.Error().Message(),
+      ::testing::HasSubstr("Signature not found: nonexistent_subgraph_sig"));
+
+  auto input_names =
+      model.GetSignatureInputNames("nonexistent_input_names_sig");
+  ASSERT_FALSE(input_names);
+  EXPECT_THAT(
+      input_names.Error().Message(),
+      ::testing::HasSubstr("Signature not found: nonexistent_input_names_sig"));
+
+  auto output_names =
+      model.GetSignatureOutputNames("nonexistent_output_names_sig");
+  ASSERT_FALSE(output_names);
+  EXPECT_THAT(output_names.Error().Message(),
+              ::testing::HasSubstr(
+                  "Signature not found: nonexistent_output_names_sig"));
 }
 
 }  // namespace

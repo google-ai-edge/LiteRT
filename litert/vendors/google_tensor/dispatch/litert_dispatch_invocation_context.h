@@ -20,11 +20,20 @@
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/vendors/c/litert_dispatch.h"
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+#include "litert/c/options/google/litert_google_tensor_privileged_options_type.h"
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 
-// This class is thread-compatible.
+// This class is thread-compatible. All invocation contexts sharing the same
+// `LiteRtDispatchGraph` must be externally serialized across `SetRunOptions`,
+// `Invoke`, and `InvokeAsync`, since per-invocation option updates mutate
+// shared graph annotation state and SouthBound graph attributes across sibling
+// contexts.
 class LiteRtDispatchInvocationContextT {
  public:
   static LiteRtStatus CreateFromBytecode(
@@ -64,12 +73,7 @@ class LiteRtDispatchInvocationContextT {
 
   LiteRtStatus StopMetricsCollection(LiteRtDispatchMetrics& metrics);
 
-  LiteRtStatus SetRunOptions(LiteRtOptions options) {
-    run_options_ = options;
-    return kLiteRtStatusOk;
-  }
-
-  LiteRtOptions GetRunOptions() const { return run_options_; }
+  LiteRtStatus SetRunOptions(LiteRtOptions run_options);
 
   LiteRtStatus SetSchedulingInfo(const LiteRtSchedulingInfo* scheduling_info) {
     if (scheduling_info == nullptr) {
@@ -106,6 +110,10 @@ class LiteRtDispatchInvocationContextT {
   // Consumers of this class must use `Destroy` to delete the instance.
   ~LiteRtDispatchInvocationContextT() = default;
 
+  // Re-applies this context's per-invocation overrides onto `graph_` before
+  // execution in case multiple invocation contexts share the same graph.
+  LiteRtStatus SyncGraphWithInvocationOptions();
+
   LiteRtStatus DetachAndUnregisterInFences();
 
   LiteRtDispatchDeviceContext device_context_;
@@ -123,9 +131,17 @@ class LiteRtDispatchInvocationContextT {
   // Associates an input edge ID with its attached fence.
   absl::flat_hash_map<LiteRtDispatchEdgeId, ThrFenceHandle> in_fences_;
 
-  LiteRtOptions run_options_ = nullptr;
+  std::optional<LiteRtGoogleTensorOptionsPerformanceMode>
+      performance_mode_override_;
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+  std::optional<LrtGoogleTensorPrivilegedOptionsT> privileged_options_override_;
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 
   std::optional<LiteRtSchedulingInfo> scheduling_info_;
+
+  // Optimistically true; latched to false if SouthBound rejects
+  // `kThrFenceTypeVendorPreferred` in `InvokeAsync`.
+  bool vendor_preferred_fence_supported_ = true;
 };
 
 #endif  // ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_DISPATCH_LITERT_DISPATCH_INVOCATION_CONTEXT_H_

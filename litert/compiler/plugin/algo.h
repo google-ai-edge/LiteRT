@@ -39,11 +39,19 @@ std::vector<std::vector<LiteRtOp>> GroupPartitionsV2(
     const std::vector<LiteRtOpWithPartitionIndex>& ops,
     LiteRtSubgraph subgraph);
 
+// Strategy 3: Epoch layering and quotient-DAG convex contraction.
+// Groups selected ops sharing the same partition index into provably acyclic
+// partitions ordered topologically within each partition.
+std::vector<std::vector<LiteRtOp>> GroupPartitionsAcyclic(
+    const std::vector<LiteRtOpWithPartitionIndex>& ops,
+    LiteRtSubgraph subgraph);
+
 // Outlines "partition" from "root" into the empty subgraph "slice". Assumes
 // the partition is a valid sub-DAG, and replaces it with a single
 // tfl.custom_op in "root". A reference to that op is returned.
-LiteRtOp OutlinePartition(LiteRtSubgraphT& root, LiteRtSubgraph slice,
-                          std::vector<LiteRtOp>& partition);
+litert::Expected<LiteRtOp> OutlinePartition(LiteRtSubgraphT& root,
+                                            LiteRtSubgraph slice,
+                                            std::vector<LiteRtOp>& partition);
 
 // Inline a subgraph to a destination op.
 //
@@ -70,6 +78,12 @@ LiteRtOp OutlinePartition(LiteRtSubgraphT& root, LiteRtSubgraph slice,
 // Returns true if the inlining is successful.
 Expected<void> InlineSubgraph(LiteRtModelT& model, LiteRtOpT& destination_op,
                               LiteRtSubgraph source_subgraph);
+
+// Checks the preconditions of InlineSubgraph() that depend only on
+// `destination_op` and `source_subgraph`: the same number of inputs and
+// outputs, with matching tensor types.
+Expected<void> CheckInlinable(const LiteRtOpT& destination_op,
+                              const LiteRtSubgraphT& source_subgraph);
 
 }  // namespace litert::internal
 

@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 """Definitions for targets that use the TFLite shims."""
 
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
@@ -126,6 +141,7 @@ def cc_library_with_tflite(
         name,
         srcs = [],
         tflite_jni_binaries = [],
+        android_jni_library = None,
         deps = [],
         tflite_deps = [],
         tflite_deps_selects = [],
@@ -146,6 +162,8 @@ def cc_library_with_tflite(
       srcs: as for cc_library.
       tflite_jni_binaries: dependencies on shared libraries that are defined
         using 'jni_binary_with_tflite'.
+      android_jni_library: Optional Android JNI library target to use on Android
+        instead of tflite_jni_binaries. Unused in open-source builds.
       deps: as for cc_library.
       tflite_deps: dependencies on rules that are themselves defined using
         'cc_library_with_tflite'.
@@ -159,6 +177,7 @@ def cc_library_with_tflite(
         dependencies listed in 'tflite_deps' use _opaque_delegate variant.
       **kwargs: Additional cc_library parameters.
     """
+    _ = android_jni_library
     native.cc_library(
         name = name,
         srcs = srcs + tflite_jni_binaries,

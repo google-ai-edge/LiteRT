@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
@@ -5,6 +20,10 @@ load("@org_tensorflow//tensorflow:tensorflow.bzl", "if_google", "if_not_windows"
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load(
+    "//tflite:api_visibility.bzl",
+    "TFLITE_FRAMEWORK_VISIBILITY",
+)
 load("//tflite:build_def.bzl", "tflite_cc_shared_object", "tflite_copts", "tflite_copts_warnings", "tflite_linkopts_no_undefined", "tflite_self_contained_libs_test_suite")
 load("//tflite:special_rules.bzl", "SPECIAL_RULES_DEPS", "internal_visibility_allowlist", "tflite_internal_cc_3p_api_deps_src_all_visibility_allowlist", "tflite_portable_test_suite")
 load("//tflite/core/shims:cc_library_with_tflite.bzl", "alias_with_tflite", "cc_library_with_tflite", "cc_test_with_tflite")
@@ -27,6 +46,7 @@ exports_files(glob([
     "testdata/*.csv",
     "models/testdata/*",
 ]) + [
+    "METADATA",
     "create_op_resolver.h",
     "create_op_resolver_with_selected_ops.cc",
 ])
@@ -136,6 +156,7 @@ filegroup(
         ":array.cc",
         ":array.h",
         ":builtin_ops.h",
+        ":checked_int.h",
         ":logger.h",
         ":minimal_logging.cc",
         ":minimal_logging.h",
@@ -425,6 +446,7 @@ cc_library(
 #         "@tsl//tsl/profiler/lib:scoped_memory_debug_annotation",
 #         "@tsl//tsl/profiler/lib:traceme",
 #         "@tsl//tsl/profiler/lib:traceme_encode",
+#         "@org_tensorflow//third_party/tcmalloc:malloc_hook",
 #     ],
 #     alwayslink = 1,
 # )
@@ -536,6 +558,7 @@ cc_library_with_tflite(
     tflite_deps = [
         ":cc_api_stable",
     ],
+    visibility = TFLITE_FRAMEWORK_VISIBILITY,
     deps = [
         ":allocation",
         ":array",
@@ -583,6 +606,7 @@ cc_library_with_tflite(
     tflite_deps = [
         ":cc_api_experimental",
     ],
+    visibility = TFLITE_FRAMEWORK_VISIBILITY,
     deps = [
         ":allocation",
         ":array",
@@ -860,7 +884,7 @@ cc_library_with_tflite(
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts() + tflite_copts_warnings(),
     tflite_deps = [
-        "//tflite/c:c_api",
+        "//tflite/c:c_api_nocreate",
         "//tflite/c:c_api_opaque",
         "//tflite/c:common",
     ],
@@ -1213,11 +1237,46 @@ cc_library(
     copts = tflite_copts_warnings() + tflite_copts(),
     deps = [
         ":array",
+        ":checked_int",
         ":kernel_api",
         ":macros",
         "//tflite/core/c:common",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
+    name = "checked_int",
+    hdrs = ["checked_int.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts_warnings() + tflite_copts(),
+    deps = [
+        ":macros",
+        "//tflite/core/c:c_api_types",
+    ],
+)
+
+cc_test(
+    name = "checked_int_test",
+    size = "small",
+    srcs = ["checked_int_test.cc"],
+    deps = [
+        ":checked_int",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Runs the same tests with the implementation used by compilers that don't
+# provide builtins.
+cc_test(
+    name = "checked_int_without_builtins_test",
+    size = "small",
+    srcs = ["checked_int_test.cc"],
+    local_defines = ["TFLITE_HAS_OVERFLOW_BUILTINS=0"],
+    deps = [
+        ":checked_int",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

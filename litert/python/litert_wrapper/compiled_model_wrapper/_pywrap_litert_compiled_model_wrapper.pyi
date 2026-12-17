@@ -14,7 +14,24 @@
 
 """Python type stubs for the LiteRT compiled model wrapper."""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, TypedDict
+
+
+class AcceleratorDelegationMetrics(TypedDict):
+    """Per-accelerator delegation metrics for a compiled model."""
+
+    accelerator_name: str
+    hardware_type: int
+    delegated_node_count: int
+    partition_count: int
+
+
+class DelegationMetrics(TypedDict):
+    """Delegation metrics for a compiled model."""
+
+    total_node_count: int
+    accelerators: List[AcceleratorDelegationMetrics]
+
 
 class CompiledModelWrapper:
     """Wrapper for a compiled LiteRT model."""
@@ -83,6 +100,14 @@ class CompiledModelWrapper:
 
     def IsFullyAccelerated(self) -> bool:
         """Returns whether the compiled model is fully accelerated."""
+        ...
+
+    def IsNonCpuFullyAccelerated(self) -> bool:
+        """Returns whether the compiled model is fully accelerated on non-CPU hardware."""
+        ...
+
+    def GetDelegationMetrics(self) -> DelegationMetrics:
+        """Returns delegation metrics for the compiled model."""
         ...
 
     def CreateInputBufferByName(self, sig_key: str, in_name: str) -> object:
@@ -177,6 +202,7 @@ def CreateCompiledModelFromFile(
         gpu_enforce_f32: bool = ...,
         gpu_share_constant_tensors: bool = ...,
         cpu_kernel_mode: int = ...,
+        cpu_enable_ynnpack: bool = ...,
         xnnpack_flags: int = ...,
         xnnpack_weight_cache_path: str = ...,
         enable_constant_tensor_sharing: bool = ...,
@@ -189,6 +215,7 @@ def CreateCompiledModelFromFile(
         qualcomm_dsp_performance_mode: int = ...,
         qualcomm_use_int64_bias_as_int32: int = ...,
         qualcomm_enable_weight_sharing: int = ...,
+        qualcomm_enable_just_in_time: int = ...,
         qualcomm_use_conv_hmx: int = ...,
         qualcomm_use_fold_relu: int = ...,
         qualcomm_profiling: int = ...,
@@ -203,9 +230,15 @@ def CreateCompiledModelFromFile(
         qualcomm_backend: int = ...,
         qualcomm_saver_output_dir: str = ...,
         qualcomm_graph_io_tensor_mem_type: int = ...,
+        qualcomm_qnn_lib_dir: str = ...,
+        qualcomm_dsp_skel_dir: str = ...,
         intel_openvino_graph_backend: int = ...,
         intel_openvino_performance_mode: int = ...,
         intel_openvino_configs_map: Dict[str, str] = ...,
+        intel_openvino_enable_weight_sharing: int = ...,
+        apple_coreai_compute_unit: int = ...,
+        apple_coreai_model_cache_directory: str = ...,
+        apple_coreai_keep_model_cache: int = ...,
 ) -> CompiledModelWrapper:
     """Creates a compiled model from a model file.
 
@@ -228,6 +261,7 @@ def CreateCompiledModelFromBuffer(
         gpu_enforce_f32: bool = ...,
         gpu_share_constant_tensors: bool = ...,
         cpu_kernel_mode: int = ...,
+        cpu_enable_ynnpack: bool = ...,
         xnnpack_flags: int = ...,
         xnnpack_weight_cache_path: str = ...,
         enable_constant_tensor_sharing: bool = ...,
@@ -240,6 +274,7 @@ def CreateCompiledModelFromBuffer(
         qualcomm_dsp_performance_mode: int = ...,
         qualcomm_use_int64_bias_as_int32: int = ...,
         qualcomm_enable_weight_sharing: int = ...,
+        qualcomm_enable_just_in_time: int = ...,
         qualcomm_use_conv_hmx: int = ...,
         qualcomm_use_fold_relu: int = ...,
         qualcomm_profiling: int = ...,
@@ -254,9 +289,15 @@ def CreateCompiledModelFromBuffer(
         qualcomm_backend: int = ...,
         qualcomm_saver_output_dir: str = ...,
         qualcomm_graph_io_tensor_mem_type: int = ...,
+        qualcomm_qnn_lib_dir: str = ...,
+        qualcomm_dsp_skel_dir: str = ...,
         intel_openvino_graph_backend: int = ...,
         intel_openvino_performance_mode: int = ...,
         intel_openvino_configs_map: Dict[str, str] = ...,
+        intel_openvino_enable_weight_sharing: int = ...,
+        apple_coreai_compute_unit: int = ...,
+        apple_coreai_model_cache_directory: str = ...,
+        apple_coreai_keep_model_cache: int = ...,
 ) -> CompiledModelWrapper:
     """Creates a compiled model from a model buffer.
 

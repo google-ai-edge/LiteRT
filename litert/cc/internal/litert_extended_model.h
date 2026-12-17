@@ -119,48 +119,48 @@ FetchExtendedTensorType(LiteRtTensor tensor, LiteRtTensorTypeId type_id) {
   }
 }
 
-inline LiteRtQuantizationTypeId FetchExtendedTensorQuantizationTypeId(
+inline QuantizationTypeId FetchExtendedTensorQuantizationTypeId(
     LiteRtTensor tensor) {
   if (tensor == nullptr) {
-    return kLiteRtQuantizationNone;
+    return QuantizationTypeId::None;
   }
   LiteRtQuantizationTypeId quantization_type_id;
   internal::AssertOk(LiteRtGetQuantizationTypeId, tensor,
                      &quantization_type_id);
-  return quantization_type_id;
+  return static_cast<QuantizationTypeId>(quantization_type_id);
 }
 
-inline LiteRtQuantizationPerTensor FetchExtendedTensorQuantizationPerTensor(
+inline QuantizationPerTensor FetchExtendedTensorQuantizationPerTensor(
     LiteRtTensor tensor) {
   if (FetchExtendedTensorQuantizationTypeId(tensor) !=
-      kLiteRtQuantizationPerTensor) {
+      QuantizationTypeId::PerTensor) {
     return {};
   }
-  LiteRtQuantizationPerTensor per_tensor_quantization;
+  QuantizationPerTensor per_tensor_quantization;
   internal::AssertOk(LiteRtGetPerTensorQuantization, tensor,
                      &per_tensor_quantization);
   return per_tensor_quantization;
 }
 
-inline LiteRtQuantizationPerChannel FetchExtendedTensorQuantizationPerChannel(
+inline QuantizationPerChannel FetchExtendedTensorQuantizationPerChannel(
     LiteRtTensor tensor) {
   if (FetchExtendedTensorQuantizationTypeId(tensor) !=
-      kLiteRtQuantizationPerChannel) {
+      QuantizationTypeId::PerChannel) {
     return {};
   }
-  LiteRtQuantizationPerChannel per_channel_quantization;
+  QuantizationPerChannel per_channel_quantization;
   internal::AssertOk(LiteRtGetPerChannelQuantization, tensor,
                      &per_channel_quantization);
   return per_channel_quantization;
 }
 
-inline LiteRtQuantizationBlockWise FetchExtendedTensorQuantizationBlockWise(
+inline QuantizationBlockWise FetchExtendedTensorQuantizationBlockWise(
     LiteRtTensor tensor) {
   if (FetchExtendedTensorQuantizationTypeId(tensor) !=
-      kLiteRtQuantizationBlockWise) {
+      QuantizationTypeId::BlockWise) {
     return {};
   }
-  LiteRtQuantizationBlockWise block_wise_quantization;
+  QuantizationBlockWise block_wise_quantization;
   internal::AssertOk(LiteRtGetBlockWiseQuantization, tensor,
                      &block_wise_quantization);
   return block_wise_quantization;
@@ -207,30 +207,30 @@ class Tensor : public internal::NonOwnedHandle<LiteRtTensor>,
   // We need to keep these functions in sync with the SimpleTensor class. These
   // function are used when Tensor is used as a live handle, reflects the most
   // up-to-date state of the underlying LiteRtTensor.
-  LiteRtQuantizationTypeId QTypeId() const {
+  QuantizationTypeId QTypeId() const {
     LiteRtQuantizationTypeId q_type_id;
     internal::AssertOk(LiteRtGetQuantizationTypeId, Get(), &q_type_id);
-    return q_type_id;
+    return static_cast<QuantizationTypeId>(q_type_id);
   }
 
-  bool HasQuantization() const { return QTypeId() != kLiteRtQuantizationNone; }
+  bool HasQuantization() const { return QTypeId() != QuantizationTypeId::None; }
 
-  LiteRtQuantizationPerTensor PerTensorQuantization() const {
-    LiteRtQuantizationPerTensor per_tensor_quantization;
+  QuantizationPerTensor PerTensorQuantization() const {
+    QuantizationPerTensor per_tensor_quantization;
     internal::AssertOk(LiteRtGetPerTensorQuantization, Get(),
                        &per_tensor_quantization);
     return per_tensor_quantization;
   }
 
-  LiteRtQuantizationPerChannel PerChannelQuantization() const {
-    LiteRtQuantizationPerChannel per_channel_quantization;
+  QuantizationPerChannel PerChannelQuantization() const {
+    QuantizationPerChannel per_channel_quantization;
     internal::AssertOk(LiteRtGetPerChannelQuantization, Get(),
                        &per_channel_quantization);
     return per_channel_quantization;
   }
 
-  LiteRtQuantizationBlockWise BlockWiseQuantization() const {
-    LiteRtQuantizationBlockWise block_wise_quantization;
+  QuantizationBlockWise BlockWiseQuantization() const {
+    QuantizationBlockWise block_wise_quantization;
     internal::AssertOk(LiteRtGetBlockWiseQuantization, Get(),
                        &block_wise_quantization);
     return block_wise_quantization;
@@ -593,7 +593,8 @@ class Subgraph : public internal::NonOwnedHandle<LiteRtSubgraph> {
         return Tensor(input);
       }
     }
-    return Unexpected(Status::kErrorNotFound, "Failed to find input");
+    return Unexpected(Status::kErrorNotFound,
+                      "Failed to find input: " + std::string(name));
   }
 
   /// @brief Returns the output tensor with the given output signature name.
@@ -610,7 +611,8 @@ class Subgraph : public internal::NonOwnedHandle<LiteRtSubgraph> {
         return Tensor(output);
       }
     }
-    return Unexpected(Status::kErrorNotFound, "Failed to find output");
+    return Unexpected(Status::kErrorNotFound,
+                      "Failed to find output: " + std::string(name));
   }
 };
 
@@ -794,7 +796,8 @@ class ExtendedModel : public litert::Model {
         return litert::Subgraph(subgraph);
       }
     }
-    return Unexpected(Status::kErrorNotFound, "Signature not found");
+    return Unexpected(Status::kErrorNotFound,
+                      "Signature not found: " + std::string(signature_key));
   }
 
   /// @brief Returns the list of signatures defined in the model.
@@ -846,11 +849,8 @@ class ExtendedModel : public litert::Model {
   /// @brief Returns the list of input names defined in the signature.
   Expected<std::vector<absl::string_view>> GetSignatureInputNames(
       absl::string_view signature_key) const {
-    auto signature = FindSignature(signature_key);
-    if (!signature) {
-      return Unexpected(Status::kErrorNotFound, "Signature not found");
-    }
-    return signature->InputNames();
+    LITERT_ASSIGN_OR_RETURN(auto signature, FindSignature(signature_key));
+    return signature.InputNames();
   }
 
   /// @brief Returns the list of output names defined in the signature.
@@ -871,11 +871,8 @@ class ExtendedModel : public litert::Model {
   /// @brief Returns the list of output names defined in the signature.
   Expected<std::vector<absl::string_view>> GetSignatureOutputNames(
       absl::string_view signature_key) const {
-    auto signature = FindSignature(signature_key);
-    if (!signature) {
-      return Unexpected(Status::kErrorNotFound, "Signature not found");
-    }
-    return signature->OutputNames();
+    LITERT_ASSIGN_OR_RETURN(auto signature, FindSignature(signature_key));
+    return signature.OutputNames();
   }
 
   /// @brief Serializes a model to a buffer.

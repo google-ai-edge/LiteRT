@@ -68,7 +68,6 @@ constexpr char kMinNumericErrorFlag[] = "min_numeric_error";
 
 using ::tflite::Flag;
 using ::tflite::Flags;
-using ::tflite::Interpreter;
 using ::tflite::tools::ProvidedDelegateList;
 using ::tflite::tools::ToolParam;
 
@@ -300,10 +299,7 @@ bool CulpritFinder::CulpritSearchMatchCondition(
       overall_stat.total_error >= params_.Get<float>(kMinNumericErrorFlag)) {
     return true;
   }
-  if (overall_stat.is_crash) {
-    return true;
-  }
-  return false;
+  return overall_stat.is_crash;
 }
 
 TfLiteStatus CulpritFinder::RunCulpritFinderBinarySearch() {

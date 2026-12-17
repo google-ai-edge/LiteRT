@@ -1,4 +1,4 @@
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("//ci/tools/python/wheel/utils:platforms.bzl", "get_wheel_platform_name")
 load("//ci/tools/python/wheel/utils:py_manylinux_compliance_test.bzl", "verify_manylinux_compliance_test")
 load("//ci/tools/python/wheel/utils:py_wheel.bzl", "py_wheel")
@@ -13,16 +13,6 @@ package(
 string_flag(
     name = "nightly_iso_date",
     build_setting_default = "",
-)
-
-bool_flag(
-    name = "build_converter",
-    build_setting_default = False,
-)
-
-config_setting(
-    name = "build_converter_enabled",
-    flag_values = {":build_converter": "true"},
 )
 
 genrule(
@@ -142,38 +132,36 @@ ALL_PY_SRC_MODULES = [
     "//litert/python/aot/vendors/samsung:target",
     "//litert/python/aot/vendors/intel_openvino:intel_openvino_backend",
     "//litert/python/aot/vendors/intel_openvino:target",
-    # TODO(b/445163709): Remove the following module once litert_lm publishes a pypi package.
-    "//litert/python/internal:litertlm_core",
-    "//litert/python/internal:litertlm_header_schema_py",
-    "//litert/python/internal:llm_metadata_py_pb2",
-    "//litert/python/internal:sampler_params_py_pb2",
-    "//litert/python/internal:litertlm_builder",
+    "//litert/python/litert_model",
     "//litert/python/tools:flatbuffer_utils",
     "//litert/python/tools:benchmark_litert_model",
-] + select({
-    ":build_converter_enabled": [
-        "//litert/python/mlir",
-        "//litert/python/tools/model_utils",
-        "//litert/python/tools/model_utils:testing",
+]
+
+# The Apple CoreAI AOT backend (opt-in), including the compiler's modules outside
+# litert/python/, which the wheel packages as ai_edge_litert.vendors.apple_coreai.
+# Not on Windows, which the CoreAI compiler does not support.
+APPLE_COREAI_PY_SRC_MODULES = select({
+    "//litert:windows": [],
+    "//conditions:default": [
+        "//litert/python/aot/vendors/apple_coreai:apple_coreai_backend",
+        "//litert/python/aot/vendors/apple_coreai:target",
+        "//litert/vendors/apple_coreai/schema:lcai_manifest_schema_py",
+        "//litert/vendors/apple_coreai/tools:aimodel_device_compiler",
+        "//litert/vendors/apple_coreai/tools:aimodel_manifest",
+        "//litert/vendors/apple_coreai/tools:lcai_writer",
     ],
-    "//conditions:default": [],
 })
 
 # This includes the dependencies that lives outside of litert/python/. e.g. litert/tools/
 PACKAGE_DATA = select({
     "//litert:linux_x86_64": [
         "//litert/tools:apply_plugin_main",
-        "//litert/vendors/google_tensor/compiler:google_tensor_compiler_plugin_so",
-        "//litert/vendors/intel_openvino/compiler:intel_openvino_compiler_plugin_so",
-        "//litert/vendors/intel_openvino/dispatch:dispatch_api_so",
-        "//litert/vendors/mediatek/compiler:compiler_plugin_so",
-        "//litert/vendors/qualcomm/compiler:qnn_compiler_plugin_so",
-        "//litert/vendors/samsung/compiler:compiler_plugin_so",
+    ],
+    "//litert:linux_aarch64": [
+        "//litert/tools:apply_plugin_main",
     ],
     "//litert:windows": [
         "//litert/tools:apply_plugin_main",
-        "//litert/vendors/intel_openvino/compiler:LiteRtCompilerPlugin",
-        "//litert/vendors/intel_openvino/dispatch:LiteRtDispatch",
     ],
     "//conditions:default": [],
 })
@@ -202,20 +190,15 @@ py_wheel(
         "//tflite/profiling/proto:profiling_info_py",
         "//tflite/python:schema_py",
         "//tflite/python/metrics:metrics_interface",
-    ] + litert_gpu_accelerator_prebuilts() + select({
-        ":build_converter_enabled": [
-            "//litert/python:pywrap_litert_with_converter_binaries",
-            "//litert/python/mlir/_mlir_libs:libLiteRTCompilerMLIR.so",
-        ],
-        "//conditions:default": [
-            "//litert/python:pywrap_litert_binaries",
-        ],
-    }),
+    ] + litert_gpu_accelerator_prebuilts() + [
+        "//litert/python:pywrap_litert_binaries",
+    ],
+    license_file = "//:LICENSE",
     nightly_suffix = ":nightly_iso_date",
     package_data = PACKAGE_DATA,
     platform_name = WHEEL_PLATFORM_NAME,
     project_name = "ai_edge_litert",
-    py_srcs = ALL_PY_SRC_MODULES + [
+    py_srcs = ALL_PY_SRC_MODULES + APPLE_COREAI_PY_SRC_MODULES + [
         ":relocated_tflite_protos",
     ],
     setup_py = ":setup_py",
@@ -233,6 +216,7 @@ py_wheel(
         "//tflite/python:schema_py",
     ],
     append_nightly_to_project_name = False,
+    license_file = "//:LICENSE",
     nightly_suffix = ":nightly_iso_date",
     platform_name = WHEEL_PLATFORM_NAME,
     project_name = "litert_converter",

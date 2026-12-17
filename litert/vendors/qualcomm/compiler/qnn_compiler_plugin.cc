@@ -30,17 +30,19 @@
 #include <utility>
 #include <vector>
 
+#include "QnnCommon.h"  // from @qairt
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_compiler_context.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
-#include "litert/c/litert_model.h"
-#include "litert/c/litert_opaque_options.h"
-#include "litert/c/litert_options.h"
 #include "litert/c/options/litert_qualcomm_options.h"
 #include "litert/cc/internal/litert_context_wrapper.h"
 #include "litert/cc/internal/litert_handle.h"
@@ -50,16 +52,26 @@
 #include "litert/cc/options/litert_qualcomm_options.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
+#include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/qualcomm/common.h"
 #include "litert/vendors/qualcomm/compiler/qnn_compose_graph.h"
+#include "litert/vendors/qualcomm/compiler/transformations/attention_chunk_transformation.h"
+#include "litert/vendors/qualcomm/compiler/transformations/entry_embedding_transformation.h"
+#include "litert/vendors/qualcomm/compiler/transformations/gqa_transformation.h"
+#include "litert/vendors/qualcomm/compiler/transformations/fold_const_dequantize.h"
+#include "litert/vendors/qualcomm/compiler/transformations/legalize_int32_ops_transformation.h"
+#include "litert/vendors/qualcomm/compiler/transformations/mlp_quant_transformation.h"
+#include "litert/vendors/qualcomm/compiler/transformations/orphan_cleanup_transformation.h"
+#include "litert/vendors/qualcomm/compiler/transformations/rope_transformation.h"
+#include "litert/vendors/qualcomm/core/backends/backend_factory.h"
+#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
+#include "litert/vendors/qualcomm/core/context_config_builder.h"
 #include "litert/vendors/qualcomm/core/schema/soc_table.h"
 #include "litert/vendors/qualcomm/core/tensor_pool.h"
-#include "litert/vendors/qualcomm/core/utils/miscs.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/tensor_wrapper.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
-#include "QnnCommon.h"  // from @qairt
 
 using ::litert::qnn::QnnManager;
 using LiteRtBufferId = uint32_t;
@@ -79,17 +91,111 @@ constexpr LiteRtParamIndex kDefaultPartitionNum = 1;
 
 static constexpr absl::string_view kEntryPointNameFmt = "qnn_partition_%d";
 
-bool IsWeightSharingSupported(::qnn::DspArch dsp_arch) {
+LiteRtStatus ResolveTargetSocInfo(const ::qnn::Options& options,
+                                  const char* soc_model,
+                                  std::optional<::qnn::SocInfo>& soc_info) {
+  if (options.GetBackendType() == ::qnn::BackendType::kLpaiBackend) {
+    const auto requested_soc_info = ::qnn::FindOrCreateSocInfo(soc_model);
+    if (requested_soc_info.has_value() &&
+        requested_soc_info->lpai_hw_version !=
+            ::qnn::LpaiHardwareVersion::kUnknown) {
+      soc_info = *requested_soc_info;
+      return kLiteRtStatusOk;
+    }
+
+    LITERT_LOG(LITERT_ERROR, "Invalid LPAI target: %s.",
+               soc_model != nullptr ? soc_model : "(unset)");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  soc_info = ::qnn::FindOrCreateSocInfo(soc_model);
+  if (soc_model != nullptr && !soc_info.has_value()) {
+    LITERT_LOG(LITERT_ERROR, "Unexpected SoC model: %s", soc_model);
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  return kLiteRtStatusOk;
+}
+
+bool IsWeightSharingSupported() {
 #if defined(__x86_64__) || defined(_M_X64)
-  return dsp_arch >= ::qnn::DspArch::V73;
+  // TODO(jiunkaiy): Enable weight sharing only on SoCs v73 and later.
+  // For now, rely on the QAIRT SDK to disable it on unsupported platforms.
+  return true;
 #else
   return false;
 #endif
 }
 
-// Compile-time custom-op packages always target the CPU backend; this is
-// the value passed to QNN's RegisterOpPackage for compilation.
-constexpr char kCustomOpPackageCompileTarget[] = "CPU";
+LiteRtStatus MoveSchematic(absl::string_view graph_name,
+                           absl::string_view dest_dir_str) {
+  if (dest_dir_str.empty()) return kLiteRtStatusOk;
+  std::error_code ec;
+  std::filesystem::path dest_dir = std::string(dest_dir_str);
+  std::filesystem::path schematic_file_name(
+      absl::StrCat(graph_name, "_schematic.bin"));
+  std::filesystem::path src_path =
+      std::filesystem::current_path(ec) / schematic_file_name;
+  if (ec) {
+    LITERT_LOG(LITERT_ERROR, "Failed to get current CWD for schematic move: %s",
+               ec.message().c_str());
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  if (!std::filesystem::exists(src_path, ec) || ec) {
+    LITERT_LOG(LITERT_ERROR, "QNN schematic file does not exist at %s: %s",
+               src_path.c_str(), ec ? ec.message().c_str() : "Not found");
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  std::filesystem::create_directories(dest_dir, ec);
+  if (ec) {
+    LITERT_LOG(LITERT_ERROR, "Failed to create directory %s: %s",
+               dest_dir.c_str(), ec.message().c_str());
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  std::filesystem::path dest_path = dest_dir / schematic_file_name;
+  if (std::filesystem::exists(dest_path, ec) && !ec) {
+    if (std::filesystem::equivalent(src_path, dest_path, ec)) {
+      // Source and destination are the same file, no need to copy.
+      return kLiteRtStatusOk;
+    }
+    if (ec) {
+      // Ignore error from equivalent if it's just because file doesn't exist,
+      // but here we already checked exists(dest_path), so it shouldn't fail
+      // unless there is a permissions issue.
+      LITERT_LOG(LITERT_ERROR, "Failed to check if paths are equivalent: %s",
+                 ec.message().c_str());
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+  }
+  std::filesystem::copy_file(src_path, dest_path,
+                             std::filesystem::copy_options::overwrite_existing,
+                             ec);
+  if (ec) {
+    LITERT_LOG(LITERT_ERROR, "Failed to copy schematic file from %s to %s: %s",
+               src_path.c_str(), dest_path.c_str(), ec.message().c_str());
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  std::filesystem::remove(src_path, ec);
+  if (ec) {
+    LITERT_LOG(LITERT_ERROR, "Failed to remove source schematic file %s: %s",
+               src_path.c_str(), ec.message().c_str());
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  return kLiteRtStatusOk;
+}
+
+::qnn::ContextConfigs BuildCompileContextConfigs(
+    const ::qnn::Options& options, bool enable_effective_weight_sharing) {
+  ::qnn::ContextConfigsBuilder builder;
+  if (enable_effective_weight_sharing) {
+    builder.Emplace<::qnn::HtpWeightSharingConfig>(true);
+    LITERT_LOG(LITERT_INFO, "Enable weight sharing feature");
+  } else if (const auto performance_mode = options.GetGpuPerformanceMode();
+             options.GetBackendType() == ::qnn::BackendType::kGpuBackend &&
+             performance_mode != ::qnn::GpuPerformanceMode::kDefault) {
+    builder.Emplace<::qnn::GpuPerformanceConfig>(performance_mode);
+  }
+  return std::move(builder).Build();
+}
 
 }  // namespace
 
@@ -123,7 +229,7 @@ LiteRtStatus LiteRtGetNumCompilerPluginSupportedSocModels(
   if (!compiler_plugin || !num_supported_soc_models) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  *num_supported_soc_models = ::qnn::kNumSocInfos;
+  *num_supported_soc_models = ::qnn::kSocInfos.size();
   return kLiteRtStatusOk;
 }
 
@@ -132,10 +238,10 @@ LiteRtStatus LiteRtGetCompilerPluginSupportedSocModel(
     const char** soc_model_name) {
   if (!compiler_plugin || !soc_model_name) {
     return kLiteRtStatusErrorInvalidArgument;
-  } else if (soc_model_idx < 0 || soc_model_idx >= ::qnn::kNumSocInfos) {
+  } else if (soc_model_idx < 0 || soc_model_idx >= ::qnn::kSocInfos.size()) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  *soc_model_name = ::qnn::kSocInfos[soc_model_idx].soc_name;
+  *soc_model_name = ::qnn::kSocInfos[soc_model_idx].soc_name.data();
   return kLiteRtStatusOk;
 }
 
@@ -275,23 +381,55 @@ class LiteRtCompilerPluginT {
 
   const ::qnn::Options& Options() const { return qnn_options_; }
 
-  LiteRtStatus initQnnManager(std::unique_ptr<QnnManager> qnn_manager) {
-    if (const auto& custom_op_package = qnn_options_.GetCustomOpPackage();
-        !custom_op_package.name.empty()) {
-      LITERT_RETURN_IF_ERROR(qnn_manager->RegisterOpPackage(
-          custom_op_package.compile_package_path,
-          custom_op_package.interface_provider, kCustomOpPackageCompileTarget));
+  QnnManager* GetOrCreateQnnManager(const ::qnn::Options& options) {
+    if (qnn_manager_) {
+      if (qnn_manager_->GetOptions().GetBackendType() ==
+          options.GetBackendType()) {
+        return qnn_manager_.get();
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "Recreating QNN manager because backend type changed from %d "
+                 "to %d",
+                 static_cast<int>(qnn_manager_->GetOptions().GetBackendType()),
+                 static_cast<int>(options.GetBackendType()));
     }
-    qnn_manager_ = std::move(qnn_manager);
-    return kLiteRtStatusOk;
+    auto qnn_manager_or = QnnManager::Create(options, shared_library_dir_);
+    if (!qnn_manager_or) {
+      LITERT_LOG(LITERT_ERROR, "%s", qnn_manager_or.Error().Message().data());
+      return nullptr;
+    }
+    qnn_backend_.reset();
+    qnn_manager_ = std::move(*qnn_manager_or);
+    return qnn_manager_.get();
   }
 
-  QnnManager* QNN() { return qnn_manager_.get(); }
+  ::qnn::QnnBackend* GetOrCreateQnnBackend(
+      const ::qnn::Options& options, std::optional<::qnn::SocInfo> soc_info) {
+    if (qnn_backend_) {
+      if (soc_info.has_value() &&
+          qnn_backend_->GetSocInfo().soc_model != soc_info->soc_model) {
+        LITERT_LOG(LITERT_ERROR,
+                   "QNN backend SoC mismatch: current %s, target %s",
+                   qnn_backend_->GetSocInfo().soc_name.data(),
+                   soc_info->soc_name.data());
+        return nullptr;
+      }
+      return qnn_backend_.get();
+    }
+    auto backend =
+        ::qnn::CreateBackend(qnn_manager_->Api(), options, soc_info, true);
+    if (!backend) {
+      LITERT_LOG(LITERT_ERROR, "Failed to initialize QNN backend");
+      return nullptr;
+    }
+    qnn_backend_ = std::move(backend);
+    return qnn_backend_.get();
+  }
 
   const LiteRtCompilerContext* ctx() const { return ctx_; }
 
-  const std::optional<std::string>& shared_library_dir() const {
-    return shared_library_dir_;
+  std::vector<LiteRtTransformation>& Transformations() {
+    return transformations_;
   }
 
  private:
@@ -301,8 +439,10 @@ class LiteRtCompilerPluginT {
   litert::Expected<litert::qualcomm::QualcommOptions> qualcomm_options_ =
       litert::Error(kLiteRtStatusErrorInvalidArgument, "Null Qualcomm options");
   ::qnn::Options qnn_options_{};
-  QnnManager::Ptr qnn_manager_ = nullptr;
   std::optional<std::string> shared_library_dir_;
+  QnnManager::Ptr qnn_manager_ = nullptr;
+  std::unique_ptr<::qnn::QnnBackend> qnn_backend_ = nullptr;
+  std::vector<LiteRtTransformation> transformations_;
 };
 
 LiteRtStatus LiteRtCreateCompilerPlugin(
@@ -324,6 +464,10 @@ LiteRtStatus LiteRtCreateCompilerPlugin(
   }
 
   auto* plugin = new LiteRtCompilerPluginT(compiler_context, env, options);
+  if (!plugin->GetOrCreateQnnManager(plugin->Options())) {
+    delete plugin;
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
   *compiler_plugin = plugin;
   return kLiteRtStatusOk;
 }
@@ -337,22 +481,11 @@ LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
   if (!compiler_plugin || !sdk_version) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  QnnManager* qnn_manager = compiler_plugin->QNN();
+  QnnManager* qnn_manager =
+      compiler_plugin->GetOrCreateQnnManager(compiler_plugin->Options());
   if (!qnn_manager) {
-    std::optional<::qnn::SocInfo> soc_info = std::nullopt;
-#if defined(__x86_64__) || defined(_M_X64)
-    soc_info = qnn::FindSocModel("SM8750");
-#endif
-    auto qnn_manager_or =
-        QnnManager::Create(compiler_plugin->Options(), std::nullopt, soc_info);
-    if (!qnn_manager_or) {
-      LITERT_LOG(LITERT_ERROR, "Failed to create QNN manager: %s",
-                 qnn_manager_or.Error().Message().data());
-      return qnn_manager_or.Error().Status();
-    }
-    LITERT_RETURN_IF_ERROR(
-        compiler_plugin->initQnnManager(std::move(*qnn_manager_or)));
-    qnn_manager = compiler_plugin->QNN();
+    LITERT_LOG(LITERT_ERROR, "QNN manager is not initialized");
+    return kLiteRtStatusErrorRuntimeFailure;
   }
 
   const char* build_id = nullptr;
@@ -374,34 +507,23 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                                            LiteRtSubgraph subgraph,
                                            LiteRtOpList selected_ops) {
   ::litert::compiler::Subgraph graph(compiler_plugin->ctx(), subgraph);
-  QnnManager* qnn_manager = compiler_plugin->QNN();
-  auto opt_soc_model = soc_model ? qnn::FindSocModel(soc_model) : std::nullopt;
-  bool soc_model_mismatch = false;
-  if (qnn_manager && opt_soc_model.has_value()) {
-    soc_model_mismatch =
-        (qnn_manager->GetSocInfo().soc_model != opt_soc_model->soc_model);
+  std::optional<::qnn::SocInfo> opt_soc_model;
+  LITERT_RETURN_IF_ERROR(ResolveTargetSocInfo(compiler_plugin->Options(),
+                                              soc_model, opt_soc_model));
+  QnnManager* qnn_manager =
+      compiler_plugin->GetOrCreateQnnManager(compiler_plugin->Options());
+  if (!qnn_manager) {
+    return kLiteRtStatusErrorRuntimeFailure;
   }
-  if (!qnn_manager || soc_model_mismatch) {
-    if (soc_model_mismatch) {
-      LITERT_LOG(LITERT_INFO,
-                 "Recreating QNN manager due to SoC mismatch: current %s, "
-                 "target %s",
-                 qnn_manager->GetSocInfo().soc_name, opt_soc_model->soc_name);
-    }
-    auto qnn_manager_or = QnnManager::Create(
-        compiler_plugin->Options(), compiler_plugin->shared_library_dir(),
-        opt_soc_model);
-    if (!qnn_manager_or) {
-      LITERT_LOG(LITERT_ERROR, "%s", qnn_manager_or.Error().Message().data());
-      return qnn_manager_or.Error().Status();
-    }
-    LITERT_LOG(LITERT_INFO, "%s", "QNN manager created");
-    LITERT_RETURN_IF_ERROR(
-        compiler_plugin->initQnnManager(std::move(*qnn_manager_or)));
-    qnn_manager = compiler_plugin->QNN();
+  ::qnn::QnnBackend* qnn_backend = compiler_plugin->GetOrCreateQnnBackend(
+      compiler_plugin->Options(), opt_soc_model);
+  if (!qnn_backend) {
+    return kLiteRtStatusErrorRuntimeFailure;
   }
 
-  for (const auto& op : graph.Ops()) {
+  const auto ops = graph.Ops();
+  for (size_t op_index = 0; op_index < ops.size(); ++op_index) {
+    const auto& op = ops[op_index];
     // default constructed, won't add tensor to QNN
     ::qnn::TensorPool tensor_pool;
     std::vector<::qnn::TensorWrapperRef> input_tensors;
@@ -422,9 +544,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
 
     std::vector<::qnn::OpWrapper> op_wrappers;
     LITERT_RETURN_IF_ERROR(litert::qnn::ConvertOp(
-        compiler_plugin->Options().GetUseInt64BiasAsInt32(),
-        compiler_plugin->Options().GetCustomOpPackage(), op, tensor_pool,
-        input_tensors, output_tensors, op_wrappers));
+        compiler_plugin->Options(), op, tensor_pool, input_tensors,
+        output_tensors, op_wrappers, op_index, qnn_manager->GetSdkVersion()));
 
     // Empty op_wrappers means the op is not supported by QNN.
     if (op_wrappers.empty()) {
@@ -432,16 +553,20 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
     }
 
     // Validate all OPs by QNN.
-    if (std::all_of(op_wrappers.begin(), op_wrappers.end(),
-                    [&qnn_manager](::qnn::OpWrapper& op_wrapper) -> bool {
-                      return kLiteRtStatusOk ==
-                             qnn_manager->ValidateOp(op_wrapper);
-                    })) {
+    if (std::all_of(
+            op_wrappers.begin(), op_wrappers.end(),
+            [qnn_manager, qnn_backend](::qnn::OpWrapper& op_wrapper) -> bool {
+              return kLiteRtStatusOk ==
+                     qnn_manager->ValidateOp(*qnn_backend, op_wrapper);
+            })) {
       LITERT_RETURN_IF_ERROR(
           // Use default partition index if vendor doesn't support multiple
           // partitions.
           compiler_plugin->ctx()->push_op(selected_ops, op.Get(),
                                           kDefaultPartitionIndex));
+    } else {
+      LITERT_LOG(LITERT_ERROR, "%s",
+                 litert::qnn::DescribeUnsupportedOp(op_index, op).c_str());
     }
   }
 
@@ -454,16 +579,20 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   litert::compiler::Model model(compiler_plugin->ctx(), partitions);
   auto num_partitions = model.NumSubgraphs();
 
-  LITERT_LOG(LITERT_INFO,
-             "Starting QNN Compilation for %d subgraphs, soc_model=%s",
-             num_partitions, soc_model);
+  LITERT_LOG(LITERT_INFO, "Starting QNN compilation for %d subgraphs.",
+             num_partitions);
 
-  auto opt_soc_model = soc_model ? qnn::FindSocModel(soc_model) : std::nullopt;
-  if (opt_soc_model) {
-    LITERT_LOG(LITERT_INFO, "Compiling QNN SoC model: %s", soc_model);
-  } else if (soc_model) {
-    LITERT_LOG(LITERT_ERROR, "Unexpected SoC model: %s", soc_model);
-    return kLiteRtStatusErrorInvalidArgument;
+  auto backend_options = compiler_plugin->Options();
+  auto compose_graph_options = compiler_plugin->Options();
+  std::optional<::qnn::SocInfo> opt_soc_model;
+  LITERT_RETURN_IF_ERROR(
+      ResolveTargetSocInfo(backend_options, soc_model, opt_soc_model));
+  if (soc_model != nullptr) {
+    LITERT_LOG(LITERT_INFO, "Compiling QNN SoC target: %s", soc_model);
+  }
+  if (backend_options.GetBackendType() == ::qnn::BackendType::kLpaiBackend) {
+    LITERT_LOG(LITERT_INFO, "LPAI HW version: v%d.",
+               static_cast<int>(opt_soc_model->lpai_hw_version));
   }
 
   auto result = std::make_unique<LiteRtCompiledResultT>();
@@ -472,25 +601,32 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   // model.
   result->context_bin.resize(num_partitions);
   result->byte_code_index.resize(num_partitions);
-  QnnManager* qnn_manager = compiler_plugin->QNN();
-  auto options = compiler_plugin->Options();
-  if (!options.GetSaverOutputDir().empty()) {
+  if (!backend_options.GetSchematicDir().empty()) {
+    LITERT_LOG(LITERT_INFO,
+               "Schematic directory is set. Enabling optrace profiling. "
+               "(Original profiling level: %d)",
+               static_cast<int>(backend_options.GetProfiling()));
+    backend_options.SetProfiling(::qnn::Profiling::kOptrace);
+  }
+  if (!backend_options.GetSaverOutputDir().empty()) {
     LITERT_LOG(
         LITERT_WARNING,
         "Overriding graph IO tensor mem type to Raw because Saver is enabled.");
-    options.SetGraphIOTensorMemType(::qnn::GraphIOTensorMemType::kRaw);
+    backend_options.SetGraphIOTensorMemType(::qnn::GraphIOTensorMemType::kRaw);
+    compose_graph_options.SetGraphIOTensorMemType(
+        ::qnn::GraphIOTensorMemType::kRaw);
   }
   const bool ir_backend_override =
-      !options.GetDlcDir().empty() &&
-      options.GetBackendType() != ::qnn::BackendType::kIrBackend;
+      !backend_options.GetDlcDir().empty() &&
+      backend_options.GetBackendType() != ::qnn::BackendType::kIrBackend;
   if (ir_backend_override) {
     LITERT_LOG(LITERT_WARNING,
-               "Overriding backend type to IR Backend because DLC dir is set.");
-    options.SetBackendType(::qnn::BackendType::kIrBackend);
+               "Using IR Backend for compilation because DLC dir is set.");
+    backend_options.SetBackendType(::qnn::BackendType::kIrBackend);
   }
 
-  if (options.GetBackendType() == ::qnn::BackendType::kIrBackend) {
-    std::string dlc_dir(options.GetDlcDir());
+  if (backend_options.GetBackendType() == ::qnn::BackendType::kIrBackend) {
+    std::string dlc_dir(backend_options.GetDlcDir());
     if (!dlc_dir.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(dlc_dir, ec);
@@ -502,31 +638,15 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     }
   }
 
-  bool soc_model_mismatch = false;
-  if (qnn_manager && opt_soc_model.has_value()) {
-    soc_model_mismatch =
-        (qnn_manager->GetSocInfo().soc_model != opt_soc_model->soc_model);
+  QnnManager* qnn_manager =
+      compiler_plugin->GetOrCreateQnnManager(backend_options);
+  if (!qnn_manager) {
+    return kLiteRtStatusErrorRuntimeFailure;
   }
-
-  if (!qnn_manager || ir_backend_override || soc_model_mismatch) {
-    if (soc_model_mismatch) {
-      LITERT_LOG(LITERT_INFO,
-                 "Recreating QNN manager due to SoC mismatch: current %s, "
-                 "target %s",
-                 qnn_manager->GetSocInfo().soc_name, opt_soc_model->soc_name);
-    }
-    // Initialize SDK and load qnn shared libraries.
-    LITERT_LOG(LITERT_INFO, "%s", "Creating QNN manager");
-    auto qnn_manager_or = QnnManager::Create(
-        options, compiler_plugin->shared_library_dir(), opt_soc_model);
-    if (!qnn_manager_or) {
-      LITERT_LOG(LITERT_ERROR, "%s", qnn_manager_or.Error().Message().data());
-      return qnn_manager_or.Error().Status();
-    }
-    LITERT_LOG(LITERT_INFO, "%s", "QNN manager created");
-    LITERT_RETURN_IF_ERROR(
-        compiler_plugin->initQnnManager(std::move(*qnn_manager_or)));
-    qnn_manager = compiler_plugin->QNN();
+  ::qnn::QnnBackend* qnn_backend =
+      compiler_plugin->GetOrCreateQnnBackend(backend_options, opt_soc_model);
+  if (!qnn_backend) {
+    return kLiteRtStatusErrorRuntimeFailure;
   }
 
   // Map of LiteRt buffer id to context handle index.
@@ -535,6 +655,7 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   WeightSharingMap weight_sharing_map;
   LiteRtContextHandleIdx next_context_handle_idx = 0;
 
+  const bool share_contexts = backend_options.GetEnableWeightSharing();
   std::vector<QnnManager::ContextHandle> context_handles;
 
   // Compile each partition (subgraph) individually.
@@ -545,15 +666,17 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     // seen and added to existing qnn context, use the largest weight size to
     // determine which context to use.
     LITERT_ASSIGN_OR_RETURN(auto subgraph, model.Subgraph(partition_idx));
-    for (const auto& op : subgraph.Ops()) {
-      for (const auto& input : op.Inputs()) {
-        if (input.IsConstant()) {
-          auto buffer_id = input.Weights().BufferId();
-          auto it = weight_sharing_map.find(buffer_id);
-          if (it != weight_sharing_map.end()) {
-            if (input.Weights().Bytes().size() >= largest_weight_size) {
-              context_handle_idx = it->second;
-              largest_weight_size = input.Weights().Bytes().size();
+    if (share_contexts) {
+      for (const auto& op : subgraph.Ops()) {
+        for (const auto& input : op.Inputs()) {
+          if (input.IsConstant()) {
+            auto buffer_id = input.Weights().BufferId();
+            auto it = weight_sharing_map.find(buffer_id);
+            if (it != weight_sharing_map.end()) {
+              if (input.Weights().Bytes().size() >= largest_weight_size) {
+                context_handle_idx = it->second;
+                largest_weight_size = input.Weights().Bytes().size();
+              }
             }
           }
         }
@@ -564,44 +687,29 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     if (context_handle_idx == next_context_handle_idx) {
       // Initialize context.
       LITERT_LOG(LITERT_INFO, "%s", "Creating context handle");
-      // We enable weight sharing by default, this could lead to issue when
-      // support legacy SoC.
-      auto context_configs = QnnManager::DefaultContextConfigs();
-      if (options.GetEnableWeightSharing()) {
-        switch (options.GetBackendType()) {
-          case ::qnn::BackendType::kHtpBackend: {
-            // Only enable weight sharing if we have multiple partitions and
-            // the current SoC support weight sharing feature.
-            bool enable_weight_sharing =
-                num_partitions != kDefaultPartitionNum &&
-                IsWeightSharingSupported(opt_soc_model.value().dsp_arch);
-            if (enable_weight_sharing) {
-              context_configs = QnnManager::WeightSharingContextConfigs();
-              LITERT_LOG(LITERT_INFO, "Enable weight sharing feature");
-            } else {
-              LITERT_LOG(LITERT_WARNING,
-                         "Disable weight sharing feature. Only support with "
-                         "multiple partitions and dsp_arch >= v73");
-            }
-            break;
-          }
-          default: {
-            LITERT_LOG(LITERT_ERROR,
-                       "Weight sharing is only supported in HTP backend.");
-            return kLiteRtStatusErrorInvalidArgument;
-          }
+      bool enable_effective_weight_sharing = false;
+      if (backend_options.GetEnableWeightSharing()) {
+        if (backend_options.GetBackendType() !=
+            ::qnn::BackendType::kHtpBackend) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Weight sharing is only supported in HTP backend.");
+          return kLiteRtStatusErrorInvalidArgument;
         }
-      } else if (options.GetBackendType() == ::qnn::BackendType::kGpuBackend) {
-        if (options.GetGpuPerformanceMode() !=
-            ::qnn::GpuPerformanceMode::kDefault) {
-          context_configs = QnnManager::GpuPerformanceContextConfigs(
-              options.GetGpuPerformanceMode());
-          LITERT_LOG(LITERT_INFO, "Enable GPU performance mode: %d",
-                     static_cast<int>(options.GetGpuPerformanceMode()));
+        if (num_partitions != kDefaultPartitionNum &&
+            IsWeightSharingSupported()) {
+          enable_effective_weight_sharing = true;
+        } else {
+          LITERT_LOG(LITERT_WARNING,
+                     "Disable weight sharing feature. Only support with "
+                     "multiple partitions and on x86-64 host");
         }
       }
+      const auto context_configs = BuildCompileContextConfigs(
+          backend_options, enable_effective_weight_sharing);
       auto context_handle = qnn_manager->CreateContextHandle(
-          context_configs, options.GetProfiling());
+          *qnn_backend,
+          context_configs.NullTerminatedConfigs(),
+          backend_options.GetProfiling());
       if (!context_handle) {
         LITERT_LOG(LITERT_ERROR, "%s", context_handle.Error().Message().data());
         return context_handle.Error().Status();
@@ -632,15 +740,23 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     std::vector<::qnn::TensorWrapper> outputs;
 
     LITERT_RETURN_IF_ERROR(litert::qnn::ComposeGraph(
-        compiler_plugin->ctx(), *qnn_manager,
+        compiler_plugin->ctx(), *qnn_manager, *qnn_backend,
         context_handles[context_handle_idx].Get(),
         context_handles[context_handle_idx].get_profile_handle(),
-        partition.Get(), entry_point_name, options, &inputs, &outputs));
+        partition.Get(), entry_point_name, compose_graph_options, &inputs,
+        &outputs));
     LITERT_LOG(LITERT_INFO, "%s", "Graph composed");
 
-    if (options.GetEnableJustInTime()) {
+    if (!backend_options.GetSchematicDir().empty()) {
+      LITERT_RETURN_IF_ERROR(
+          MoveSchematic(entry_point_name, backend_options.GetSchematicDir()));
+    }
+
+    if (backend_options.GetEnableJustInTime()) {
       auto jit_graph = std::make_unique<litert::qnn::QnnJitGraph>();
       jit_graph->context_handle = context_handles[context_handle_idx].Get();
+      jit_graph->profile_handle =
+          context_handles[context_handle_idx].get_profile_handle();
       jit_graph->graph_name = entry_point_name;
       jit_graph->inputs = std::move(inputs);
       jit_graph->outputs = std::move(outputs);
@@ -648,7 +764,7 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     }
   }
 
-  if (!options.GetSaverOutputDir().empty()) {
+  if (!backend_options.GetSaverOutputDir().empty()) {
     LITERT_LOG(LITERT_WARNING,
                "Since Saver is enabled, functional context binaries are "
                "excluded from the compiled TFLite.");
@@ -657,14 +773,14 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     return kLiteRtStatusOk;
   }
 
-  if (options.GetBackendType() == ::qnn::BackendType::kIrBackend) {
+  if (backend_options.GetBackendType() == ::qnn::BackendType::kIrBackend) {
     LITERT_LOG(LITERT_WARNING,
                "Since IR backend is enabled, functional context binaries are "
                "excluded from the compiled TFLite.");
     result->context_bin.resize(next_context_handle_idx);
     *compiled_result = result.release();
     return kLiteRtStatusOk;
-  } else if (options.GetEnableJustInTime()) {
+  } else if (backend_options.GetEnableJustInTime()) {
     LITERT_LOG(LITERT_INFO,
                "Just-In-Time enabled. Skipping context binary generation.");
     result->context_handles = std::move(context_handles);
@@ -683,10 +799,160 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   return kLiteRtStatusOk;
 }
 
+namespace {
+
+// Experimental graph transformations (disabled by default; enabled manually
+// via comma-separated tokens in QualcommOptions::GetGraphTransform()).
+struct GraphTransformFilter {
+  bool legalize_int32_sign = false;
+  bool legalize_int32_reduce_max = false;
+  bool entry_embedding = false;
+  bool mlp_quant = false;
+  bool attention_chunk = false;
+  bool rope = false;
+  bool gqa = false;
+  bool fold_const_dequantize = false;
+
+  static GraphTransformFilter FromOptions(absl::string_view graph_transform) {
+    GraphTransformFilter filter;
+    if (graph_transform.empty()) {
+      return filter;
+    }
+    const auto tokens = absl::StrSplit(graph_transform, ',', absl::SkipEmpty());
+    for (absl::string_view raw_token : tokens) {
+      absl::string_view token = absl::StripAsciiWhitespace(raw_token);
+      bool enable = true;
+      if (!token.empty() && token.front() == '-') {
+        enable = false;
+        token.remove_prefix(1);
+      }
+      if (token == "experimental_all") {
+        filter.legalize_int32_sign = enable;
+        filter.legalize_int32_reduce_max = enable;
+        filter.entry_embedding = enable;
+        filter.mlp_quant = enable;
+        filter.attention_chunk = enable;
+        filter.rope = enable;
+        filter.gqa = enable;
+      } else if (token == "experimental_legalize") {
+        filter.legalize_int32_sign = enable;
+        filter.legalize_int32_reduce_max = enable;
+      } else if (token == "experimental_model") {
+        filter.entry_embedding = enable;
+        filter.mlp_quant = enable;
+        filter.attention_chunk = enable;
+        filter.rope = enable;
+      } else if (token == "int32_sign") {
+        filter.legalize_int32_sign = enable;
+      } else if (token == "int32_reduce_max") {
+        filter.legalize_int32_reduce_max = enable;
+      } else if (token == "entry_embedding") {
+        filter.entry_embedding = enable;
+      } else if (token == "mlp_quant") {
+        filter.mlp_quant = enable;
+      } else if (token == "attention_chunk") {
+        filter.attention_chunk = enable;
+      } else if (token == "rope") {
+        filter.rope = enable;
+      } else if (token == "gqa") {
+        filter.gqa = enable;
+      } else if (token == "fold_const_dequantize") {
+        filter.fold_const_dequantize = enable;
+      }
+    }
+    return filter;
+  }
+};
+
+}  // namespace
+
 LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
     LiteRtCompilerPlugin compiler_plugin,
     LiteRtTransformation** transformations, LiteRtParamIndex* num_patterns) {
-  *num_patterns = 0;
+  if (!compiler_plugin || !transformations || !num_patterns) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  ResetOrphanRegistry();
+  ResetRopeTransformationState();
+  ResetAttentionChunkTransformationState();
+  ResetEntryEmbeddingTransformationState();
+  compiler_plugin->Transformations().clear();
+
+  const auto filter = GraphTransformFilter::FromOptions(
+      compiler_plugin->Options().GetGraphTransform());
+
+  if (filter.gqa) {
+    compiler_plugin->Transformations().push_back({
+        &GqaTransformation,
+        "GqaTransformation",
+        100,
+    });
+  }
+  if (filter.legalize_int32_sign) {
+    compiler_plugin->Transformations().push_back({
+        &LegalizeInt32SignTransformation,
+        "LegalizeInt32SignTransformation",
+        100,
+    });
+  }
+  if (filter.legalize_int32_reduce_max) {
+    compiler_plugin->Transformations().push_back({
+        &LegalizeInt32ReduceMaxTransformation,
+        "LegalizeInt32ReduceMaxTransformation",
+        100,
+    });
+  }
+  if (filter.entry_embedding) {
+    compiler_plugin->Transformations().push_back({
+        &EntryEmbeddingTransformation,
+        "EntryEmbeddingTransformation",
+        100,
+    });
+    compiler_plugin->Transformations().push_back({
+        &EntryEmbeddingTrigFoldTransformation,
+        "EntryEmbeddingTrigFoldTransformation",
+        95,
+    });
+  }
+  if (filter.mlp_quant) {
+    compiler_plugin->Transformations().push_back({
+        &MLPInt8QuantTransformation,
+        "MLPInt8QuantTransformation",
+        100,
+    });
+  }
+  if (filter.attention_chunk) {
+    compiler_plugin->Transformations().push_back({
+        &AttentionChunkTransformation,
+        "AttentionChunkTransformation",
+        100,
+    });
+  }
+  if (filter.rope) {
+    compiler_plugin->Transformations().push_back({
+        &RopeTransformation,
+        "RopeTransformation",
+        90,
+    });
+  }
+  if (filter.entry_embedding || filter.rope || filter.attention_chunk ||
+      filter.gqa) {
+    compiler_plugin->Transformations().push_back({
+        &OrphanCleanupTransformation,
+        "OrphanCleanupTransformation",
+        80,
+    });
+  }
+  if (filter.fold_const_dequantize) {
+    compiler_plugin->Transformations().push_back({
+        &FoldConstDequantizeTransformation,
+        "FoldConstDequantizeTransformation",
+        100,
+    });
+  }
+
+  *num_patterns = compiler_plugin->Transformations().size();
+  *transformations = compiler_plugin->Transformations().data();
   return kLiteRtStatusOk;
 }
 
@@ -694,9 +960,6 @@ LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
     LiteRtApiVersion api_version, LiteRtCompilerPlugin compiler_plugin,
     LiteRtEnvironmentOptions env, LiteRtOptions options,
     const char* soc_model_name) {
-  // TODO(jiunkaiy): Check if the QAIRT SDK version meets the minimum required
-  // version.
-
   // Check LiteRt API version for backward compatibility.
   static constexpr LiteRtApiVersion kApiVersion{LITERT_API_VERSION_MAJOR,
                                                 LITERT_API_VERSION_MINOR,
@@ -718,12 +981,80 @@ LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
   }
 
   // Check if the SoC model is supported.
-  if (!soc_model_name) {
-    LITERT_LOG(LITERT_WARNING, "SoC model name is not specified.");
-  } else if (!::qnn::FindSocModel(soc_model_name).has_value()) {
-    LITERT_LOG(LITERT_ERROR, "Unsupported SoC model: %s", soc_model_name);
+  // TODO(jiunkaiy): Validate SoC support through the global config API.
+  std::optional<::qnn::SocInfo> soc_info;
+  LITERT_RETURN_IF_ERROR(ResolveTargetSocInfo(compiler_plugin->Options(),
+                                              soc_model_name, soc_info));
+
+  // Check if the QAIRT SDK version meets the minimum required version.
+  QnnManager* qnn_manager =
+      compiler_plugin->GetOrCreateQnnManager(compiler_plugin->Options());
+  if (!qnn_manager) {
+    LITERT_LOG(LITERT_ERROR, "Failed to obtain QNN manager");
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  // The QNN fix for QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION was introduced in
+  // v2.35.0.
+  const auto sdk_version = qnn_manager->GetSdkVersion();
+  if (sdk_version < ::qnn::SdkVersion{2, 35, 0}) {
+    LITERT_LOG(LITERT_ERROR,
+               "QAIRT SDK v%d.%d.%d is not supported; please upgrade to "
+               "v2.35.0 or later",
+               sdk_version.major, sdk_version.minor, sdk_version.patch);
     return kLiteRtStatusErrorUnsupportedCompilerVersion;
   }
-
   return kLiteRtStatusOk;
+}
+
+namespace {
+
+static const LiteRtCompilerPluginInterface_V1 QnnCompilerPluginInterface = {
+    .abi_header =
+        {
+            .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
+            .major_version = 1,
+            .minor_version = 0,
+            .reserved = 0,
+        },
+    .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
+    .get_compiler_plugin_soc_manufacturer =
+        LiteRtGetCompilerPluginSocManufacturer,
+    .create_compiler_plugin = LiteRtCreateCompilerPlugin,
+    .destroy_compiler_plugin = LiteRtDestroyCompilerPlugin,
+    .get_compiler_plugin_supported_hardware =
+        LiteRtGetCompilerPluginSupportedHardware,
+    .get_num_compiler_plugin_supported_models =
+        LiteRtGetNumCompilerPluginSupportedSocModels,
+    .get_compiler_plugin_supported_soc_model =
+        LiteRtGetCompilerPluginSupportedSocModel,
+    .compiler_plugin_partition = LiteRtCompilerPluginPartition,
+    .compiler_plugin_compile = LiteRtCompilerPluginCompile,
+    .destroy_compiled_result = LiteRtDestroyCompiledResult,
+    .get_compiled_result_byte_code = LiteRtGetCompiledResultByteCode,
+    .get_compiled_result_num_byte_code = LiteRtCompiledResultNumByteCodeModules,
+    .get_compiled_result_call_info = LiteRtGetCompiledResultCallInfo,
+    .get_num_compiled_result_calls = LiteRtGetNumCompiledResultCalls,
+    .register_all_transformations =
+        LiteRtCompilerPluginRegisterAllTransformations,
+    .get_compiler_plugin_sdk_version = LiteRtGetCompilerPluginSDKVersion,
+    .get_compiled_result_handle = LiteRtGetCompiledResultHandle,
+    .check_compiler_compatibility =
+        LiteRtCompilerPluginCheckCompilerCompatibility,
+};
+
+}  // namespace
+
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtCompilerPluginQueryInterface(
+    LiteRtCompilerPluginInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtCompilerPluginInterfaceBasic) {
+      *out_interface = &QnnCompilerPluginInterface;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
 }

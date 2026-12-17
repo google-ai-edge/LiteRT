@@ -155,6 +155,7 @@ OpWrapper& CreateOpWrapper(std::vector<OpWrapper>& ops, const char* op_type) {
           {QNN_OP_GRID_SAMPLE, QnnOpCode::kGridSample},
           {QNN_OP_GROUP_NORM, QnnOpCode::kGroupNorm},
           {QNN_OP_GRU, QnnOpCode::kGru},
+          {QNN_OP_HADAMARD_TRANSFORM, QnnOpCode::kHadamardTransform},
           {QNN_OP_HARD_SWISH, QnnOpCode::kHardSwish},
           {QNN_OP_HEAT_MAP_MAX_KEY_POINT, QnnOpCode::kHeatMapMaxKeyPoint},
           {QNN_OP_IM2_COL, QnnOpCode::kIm2Col},
@@ -269,47 +270,35 @@ void AddFusedActivationNode(std::vector<OpWrapper>& res,
       break;
     }
     case FusedActivationRelu: {
-      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_ELEMENT_WISE_NEURON);
+      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_RELU);
       elementwise_op.AddInputTensor(input_tensor);
       elementwise_op.AddOutputTensor(output_tensor);
-      elementwise_op.AddScalarParam<std::uint32_t>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_OPERATION,
-          QNN_OP_ELEMENT_WISE_NEURON_OPERATION_RELU);
       break;
     }
     case FusedActivationReluN1To1: {
-      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_ELEMENT_WISE_NEURON);
+      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_RELU_MIN_MAX);
       elementwise_op.AddInputTensor(input_tensor);
       elementwise_op.AddOutputTensor(output_tensor);
-      elementwise_op.AddScalarParam<std::uint32_t>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_OPERATION,
-          QNN_OP_ELEMENT_WISE_NEURON_OPERATION_RELU_MIN_MAX);
-      elementwise_op.AddScalarParam<float>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_MIN_VALUE, -1);
-      elementwise_op.AddScalarParam<float>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_MAX_VALUE, 1);
+      elementwise_op.AddScalarParam<float>(QNN_OP_RELU_MIN_MAX_PARAM_MIN_VALUE,
+                                           -1);
+      elementwise_op.AddScalarParam<float>(QNN_OP_RELU_MIN_MAX_PARAM_MAX_VALUE,
+                                           1);
       break;
     }
     case FusedActivationRelu6: {
-      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_ELEMENT_WISE_NEURON);
+      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_RELU_MIN_MAX);
       elementwise_op.AddInputTensor(input_tensor);
       elementwise_op.AddOutputTensor(output_tensor);
-      elementwise_op.AddScalarParam<std::uint32_t>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_OPERATION,
-          QNN_OP_ELEMENT_WISE_NEURON_OPERATION_RELU_MIN_MAX);
-      elementwise_op.AddScalarParam<float>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_MIN_VALUE, 0);
-      elementwise_op.AddScalarParam<float>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_MAX_VALUE, 6);
+      elementwise_op.AddScalarParam<float>(QNN_OP_RELU_MIN_MAX_PARAM_MIN_VALUE,
+                                           0);
+      elementwise_op.AddScalarParam<float>(QNN_OP_RELU_MIN_MAX_PARAM_MAX_VALUE,
+                                           6);
       break;
     }
     case FusedActivationTanh: {
-      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_ELEMENT_WISE_NEURON);
+      auto& elementwise_op = CreateOpWrapper(res, QNN_OP_TANH);
       elementwise_op.AddInputTensor(input_tensor);
       elementwise_op.AddOutputTensor(output_tensor);
-      elementwise_op.AddScalarParam<std::uint32_t>(
-          QNN_OP_ELEMENT_WISE_NEURON_PARAM_OPERATION,
-          QNN_OP_ELEMENT_WISE_NEURON_OPERATION_TANH);
       break;
     }
     default: {

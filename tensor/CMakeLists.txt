@@ -14,24 +14,35 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-add_library(litert_tensor_api_utils INTERFACE)
+add_library(litert_tensor_api_utils STATIC
+    utils/parallel.cc
+)
 
 target_include_directories(litert_tensor_api_utils
-    INTERFACE
+    PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/core/model/generated/include>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
         $<BUILD_INTERFACE:${TFLITE_SOURCE_DIR}>
 )
 
 target_link_libraries(litert_tensor_api_utils
-    INTERFACE
+    PUBLIC
         litert_cc_internal
         absl::log
         absl::status
+        absl::status_builder
         absl::statusor
+        absl::source_location
 )
+
+if(TARGET pthreadpool)
+    target_link_libraries(litert_tensor_api_utils PUBLIC pthreadpool)
+else()
+    target_compile_definitions(litert_tensor_api_utils
+        PRIVATE LITERT_TENSOR_NO_PTHREADPOOL
+    )
+endif()
 
 add_library(litert_tensor_api_internal STATIC
     internal/graph.cc
@@ -45,7 +56,6 @@ target_include_directories(litert_tensor_api_internal
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/core/model/generated/include>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
         $<BUILD_INTERFACE:${TFLITE_SOURCE_DIR}>
 )
 
@@ -73,7 +83,6 @@ target_include_directories(litert_tensor_api_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/core/model/generated/include>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
         $<BUILD_INTERFACE:${TFLITE_SOURCE_DIR}>
 )
 
@@ -100,7 +109,6 @@ target_include_directories(litert_tensor_api_tflite_backend
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/core/model/generated/include>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
         $<BUILD_INTERFACE:${TFLITE_SOURCE_DIR}>
 )
 

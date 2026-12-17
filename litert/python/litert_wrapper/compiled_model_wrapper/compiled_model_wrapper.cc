@@ -28,7 +28,6 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
-#include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/options/litert_cpu_options.h"
 #include "litert/c/options/litert_intel_openvino_options.h"
 #include "litert/cc/internal/litert_extended_model.h"
@@ -36,7 +35,6 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_compiled_model.h"
-#include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_layout.h"
 #include "litert/cc/litert_model_types.h"
@@ -46,6 +44,7 @@
 #include "litert/cc/options/litert_intel_openvino_options.h"
 #include "litert/cc/options/litert_qualcomm_options.h"
 #include "litert/python/litert_wrapper/common/litert_wrapper_utils.h"
+#include "litert/python/litert_wrapper/compiled_model_wrapper/apple_coreai_compilation_options.h"
 
 namespace litert::compiled_model_wrapper {
 
@@ -148,6 +147,8 @@ bool HasQualcommOptions(const CompilationOptions& compilation_options) {
              compilation_options.qualcomm_use_int64_bias_as_int32) ||
          TriStateBoolIsSet(
              compilation_options.qualcomm_enable_weight_sharing) ||
+         TriStateBoolIsSet(
+             compilation_options.qualcomm_enable_just_in_time) ||
          TriStateBoolIsSet(compilation_options.qualcomm_use_conv_hmx) ||
          TriStateBoolIsSet(compilation_options.qualcomm_use_fold_relu) ||
          compilation_options.qualcomm_profiling >= 0 ||
@@ -160,13 +161,17 @@ bool HasQualcommOptions(const CompilationOptions& compilation_options) {
          compilation_options.qualcomm_graph_priority >= 0 ||
          compilation_options.qualcomm_backend >= 0 ||
          !compilation_options.qualcomm_saver_output_dir.empty() ||
-         compilation_options.qualcomm_graph_io_tensor_mem_type >= 0;
+         compilation_options.qualcomm_graph_io_tensor_mem_type >= 0 ||
+         !compilation_options.qualcomm_qnn_lib_dir.empty() ||
+         !compilation_options.qualcomm_dsp_skel_dir.empty();
 }
 
 bool HasIntelOpenVinoOptions(const CompilationOptions& compilation_options) {
   return compilation_options.intel_openvino_graph_backend >= 0 ||
          compilation_options.intel_openvino_performance_mode >= 0 ||
-         !compilation_options.intel_openvino_configs_map.empty();
+         !compilation_options.intel_openvino_configs_map.empty() ||
+         TriStateBoolIsSet(
+             compilation_options.intel_openvino_enable_weight_sharing);
 }
 
 bool PopulateCompilationOptions(litert::Options& options,
@@ -214,6 +219,7 @@ bool PopulateCompilationOptions(litert::Options& options,
 
   if (compilation_options.cpu_num_threads > 0 ||
       compilation_options.cpu_kernel_mode >= 0 ||
+      compilation_options.cpu_enable_ynnpack ||
       compilation_options.xnnpack_flags >= 0 ||
       !compilation_options.xnnpack_weight_cache_path.empty()) {
     auto cpu_options_or = options.GetCpuOptions();
@@ -228,6 +234,9 @@ bool PopulateCompilationOptions(litert::Options& options,
       cpu_options_or->SetKernelMode(static_cast<LiteRtCpuKernelMode>(
           compilation_options.cpu_kernel_mode));
     }
+    if (compilation_options.cpu_enable_ynnpack) {
+      cpu_options_or->SetEnableYNNPack(true);
+    }
     if (compilation_options.xnnpack_flags >= 0) {
       cpu_options_or->SetXNNPackFlags(
           static_cast<uint32_t>(compilation_options.xnnpack_flags));
@@ -239,7 +248,7 @@ bool PopulateCompilationOptions(litert::Options& options,
   }
 
   if (HasQualcommOptions(compilation_options)) {
-    auto qualcomm_options_or = options.GetQualcommOptions();
+    auto qualcomm_options_or = options.GetOptions<qualcomm::QualcommOptions>();
     if (!qualcomm_options_or) {
       if (out_error) *out_error = qualcomm_options_or.Error().Message();
       return false;
@@ -268,6 +277,10 @@ bool PopulateCompilationOptions(litert::Options& options,
     if (TriStateBoolIsSet(compilation_options.qualcomm_enable_weight_sharing)) {
       qualcomm_options.SetEnableWeightSharing(TriStateBoolValue(
           compilation_options.qualcomm_enable_weight_sharing));
+    }
+    if (TriStateBoolIsSet(compilation_options.qualcomm_enable_just_in_time)) {
+      qualcomm_options.SetEnableJustInTime(
+          TriStateBoolValue(compilation_options.qualcomm_enable_just_in_time));
     }
     if (TriStateBoolIsSet(compilation_options.qualcomm_use_conv_hmx)) {
       qualcomm_options.SetUseConvHMX(
@@ -324,10 +337,17 @@ bool PopulateCompilationOptions(litert::Options& options,
           static_cast<qualcomm::QualcommOptions::GraphIOTensorMemType>(
               compilation_options.qualcomm_graph_io_tensor_mem_type));
     }
+    if (!compilation_options.qualcomm_qnn_lib_dir.empty()) {
+      qualcomm_options.SetQnnLibDir(compilation_options.qualcomm_qnn_lib_dir);
+    }
+    if (!compilation_options.qualcomm_dsp_skel_dir.empty()) {
+      qualcomm_options.SetDspSkelDir(compilation_options.qualcomm_dsp_skel_dir);
+    }
   }
 
   if (HasIntelOpenVinoOptions(compilation_options)) {
-    auto intel_openvino_options_or = options.GetIntelOpenVinoOptions();
+    auto intel_openvino_options_or =
+        options.GetOptions<intel_openvino::IntelOpenVinoOptions>();
     if (!intel_openvino_options_or) {
       if (out_error) *out_error = intel_openvino_options_or.Error().Message();
       return false;
@@ -344,10 +364,27 @@ bool PopulateCompilationOptions(litert::Options& options,
           static_cast<LiteRtIntelOpenVinoPerformanceMode>(
               compilation_options.intel_openvino_performance_mode));
     }
+    if (TriStateBoolIsSet(
+            compilation_options.intel_openvino_enable_weight_sharing)) {
+      intel_openvino_options.SetEnableWeightSharing(TriStateBoolValue(
+          compilation_options.intel_openvino_enable_weight_sharing));
+    }
     for (const auto& [key, value] :
          compilation_options.intel_openvino_configs_map) {
       intel_openvino_options.SetConfigsMapOption(key.c_str(), value.c_str());
     }
+  }
+
+  if (auto status = PopulateAppleCoreAiOptions(
+          options,
+          {.compute_unit = compilation_options.apple_coreai_compute_unit,
+           .model_cache_directory =
+               compilation_options.apple_coreai_model_cache_directory,
+           .keep_model_cache =
+               compilation_options.apple_coreai_keep_model_cache});
+      !status) {
+    if (out_error) *out_error = status.Error().Message();
+    return false;
   }
 
   return true;
@@ -359,21 +396,37 @@ size_t CompiledModelWrapper::ByteWidthOfDType(const std::string& dtype) {
   if (dtype == "float32") return 4;
   if (dtype == "int8") return 1;
   if (dtype == "int32") return 4;
+  if (dtype == "bool") return 1;
   return 0;  // Unknown type
 }
 
 // Constructor for CompiledModelWrapper.
 CompiledModelWrapper::CompiledModelWrapper(ExtendedModel model,
-                                           CompiledModel compiled)
-    : model_(std::move(model)), compiled_model_(std::move(compiled)) {}
+                                           CompiledModel compiled,
+                                           PyObject* environment)
+    : model_(std::move(model)),
+      compiled_model_(std::move(compiled)),
+      environment_(environment) {
+  if (environment_ && Py_IsInitialized()) {
+    Py_INCREF(environment_);
+  }
+}
 
 // Destructor for CompiledModelWrapper.
 CompiledModelWrapper::~CompiledModelWrapper() {
+  // Force destruction of C++ handles before releasing the environment.
+  compiled_model_.reset();
+  model_ = litert::ExtendedModel();
+
   // Release Python buffer reference if we're holding one
   // Check Py_IsInitialized to handle destruction during Python shutdown
   if (model_buffer_ && Py_IsInitialized()) {
     Py_DECREF(model_buffer_);
     model_buffer_ = nullptr;
+  }
+  if (environment_ && Py_IsInitialized()) {
+    Py_DECREF(environment_);
+    environment_ = nullptr;
   }
 }
 
@@ -427,7 +480,8 @@ CompiledModelWrapper* CompiledModelWrapper::CreateWrapperFromFile(
     return nullptr;
   }
 
-  return new CompiledModelWrapper(std::move(model), std::move(*compiled_or));
+  return new CompiledModelWrapper(std::move(model), std::move(*compiled_or),
+                                  environment_capsule);
 }
 
 // Converts a Python string or bytes object to a C string.
@@ -486,8 +540,8 @@ CompiledModelWrapper* CompiledModelWrapper::CreateWrapperFromBuffer(
     return nullptr;
   }
 
-  auto* wrapper =
-      new CompiledModelWrapper(std::move(model), std::move(*compiled_or));
+  auto* wrapper = new CompiledModelWrapper(
+      std::move(model), std::move(*compiled_or), environment_capsule);
   // Keep the Python buffer alive for the lifetime of the wrapper
   Py_INCREF(model_data);
   wrapper->model_buffer_ = model_data;
@@ -649,7 +703,7 @@ PyObject* CompiledModelWrapper::GetSignatureIndex(const char* signature_key) {
 // Returns requirements for an input buffer.
 PyObject* CompiledModelWrapper::GetInputBufferRequirements(int signature_index,
                                                            int input_index) {
-  auto req_or = compiled_model_.GetInputBufferRequirements(
+  auto req_or = compiled_model_->GetInputBufferRequirements(
       (size_t)signature_index, (size_t)input_index);
   if (!req_or) {
     return ConvertErrorToPyExc(req_or.Error());
@@ -705,7 +759,7 @@ PyObject* CompiledModelWrapper::GetInputBufferRequirements(int signature_index,
 // Returns requirements for an output buffer.
 PyObject* CompiledModelWrapper::GetOutputBufferRequirements(int signature_index,
                                                             int output_index) {
-  auto req_or = compiled_model_.GetOutputBufferRequirements(
+  auto req_or = compiled_model_->GetOutputBufferRequirements(
       static_cast<size_t>(signature_index), static_cast<size_t>(output_index));
   if (!req_or) {
     return ConvertErrorToPyExc(req_or.Error());
@@ -760,7 +814,8 @@ PyObject* CompiledModelWrapper::GetOutputBufferRequirements(int signature_index,
 
 PyObject* CompiledModelWrapper::CreateInputBufferByName(
     const char* signature_key, const char* input_name) {
-  auto buffer_or = compiled_model_.CreateInputBuffer(signature_key, input_name);
+  auto buffer_or =
+      compiled_model_->CreateInputBuffer(signature_key, input_name);
   if (!buffer_or) {
     return ConvertErrorToPyExc(buffer_or.Error());
   }
@@ -773,7 +828,7 @@ PyObject* CompiledModelWrapper::CreateInputBufferByName(
 PyObject* CompiledModelWrapper::CreateOutputBufferByName(
     const char* signature_key, const char* output_name) {
   auto buffer_or =
-      compiled_model_.CreateOutputBuffer(signature_key, output_name);
+      compiled_model_->CreateOutputBuffer(signature_key, output_name);
   if (!buffer_or) {
     return ConvertErrorToPyExc(buffer_or.Error());
   }
@@ -785,7 +840,7 @@ PyObject* CompiledModelWrapper::CreateOutputBufferByName(
 
 PyObject* CompiledModelWrapper::CreateInputBuffers(int signature_index) {
   auto buffers_or =
-      compiled_model_.CreateInputBuffers(static_cast<size_t>(signature_index));
+      compiled_model_->CreateInputBuffers(static_cast<size_t>(signature_index));
   if (!buffers_or) {
     return ConvertErrorToPyExc(buffers_or.Error());
   }
@@ -801,8 +856,8 @@ PyObject* CompiledModelWrapper::CreateInputBuffers(int signature_index) {
 }
 
 PyObject* CompiledModelWrapper::CreateOutputBuffers(int signature_index) {
-  auto buffers_or =
-      compiled_model_.CreateOutputBuffers(static_cast<size_t>(signature_index));
+  auto buffers_or = compiled_model_->CreateOutputBuffers(
+      static_cast<size_t>(signature_index));
   if (!buffers_or) {
     return ConvertErrorToPyExc(buffers_or.Error());
   }
@@ -818,12 +873,12 @@ PyObject* CompiledModelWrapper::CreateOutputBuffers(int signature_index) {
 
 PyObject* CompiledModelWrapper::GetInputTensorDetails(
     const char* signature_key) {
-  auto signature_index_or = compiled_model_.GetSignatureIndex(signature_key);
+  auto signature_index_or = compiled_model_->GetSignatureIndex(signature_key);
   if (!signature_index_or) {
     return ConvertErrorToPyExc(signature_index_or.Error());
   }
   const size_t signature_index = *signature_index_or;
-  auto sig_or = compiled_model_.GetSignature(signature_index);
+  auto sig_or = compiled_model_->GetSignature(signature_index);
   if (!sig_or) {
     return ConvertErrorToPyExc(sig_or.Error());
   }
@@ -843,7 +898,7 @@ PyObject* CompiledModelWrapper::GetInputTensorDetails(
     std::optional<Layout> input_layout;
     if (tensor.TypeId() == kLiteRtRankedTensorType) {
       auto input_layout_or =
-          compiled_model_.GetInputTensorLayout(signature_index, i);
+          compiled_model_->GetInputTensorLayout(signature_index, i);
       if (!input_layout_or) {
         Py_DECREF(result_dict);
         return ConvertErrorToPyExc(input_layout_or.Error());
@@ -862,19 +917,19 @@ PyObject* CompiledModelWrapper::GetInputTensorDetails(
 
 PyObject* CompiledModelWrapper::GetOutputTensorDetails(
     const char* signature_key) {
-  auto signature_index_or = compiled_model_.GetSignatureIndex(signature_key);
+  auto signature_index_or = compiled_model_->GetSignatureIndex(signature_key);
   if (!signature_index_or) {
     return ConvertErrorToPyExc(signature_index_or.Error());
   }
   const size_t signature_index = *signature_index_or;
-  auto sig_or = compiled_model_.GetSignature(signature_index);
+  auto sig_or = compiled_model_->GetSignature(signature_index);
   if (!sig_or) {
     return ConvertErrorToPyExc(sig_or.Error());
   }
   auto sig = std::move(*sig_or);
   auto output_names = sig.OutputNames();
   auto output_layouts_or =
-      compiled_model_.GetOutputTensorLayouts(signature_index, true);
+      compiled_model_->GetOutputTensorLayouts(signature_index, true);
   if (!output_layouts_or) {
     return ConvertErrorToPyExc(output_layouts_or.Error());
   }
@@ -907,11 +962,76 @@ PyObject* CompiledModelWrapper::GetOutputTensorDetails(
 }
 
 PyObject* CompiledModelWrapper::IsFullyAccelerated() {
-  auto is_fully_accelerated_or = compiled_model_.IsFullyAccelerated();
+  auto is_fully_accelerated_or = compiled_model_->IsFullyAccelerated();
   if (!is_fully_accelerated_or) {
     return ConvertErrorToPyExc(is_fully_accelerated_or.Error());
   }
   return PyBool_FromLong(*is_fully_accelerated_or ? 1 : 0);
+}
+
+PyObject* CompiledModelWrapper::IsNonCpuFullyAccelerated() {
+  auto is_non_cpu_fully_accelerated =
+      compiled_model_->IsNonCpuFullyAccelerated();
+  if (!is_non_cpu_fully_accelerated) {
+    return ConvertErrorToPyExc(is_non_cpu_fully_accelerated.Error());
+  }
+  return PyBool_FromLong(*is_non_cpu_fully_accelerated ? 1 : 0);
+}
+
+PyObject* CompiledModelWrapper::GetDelegationMetrics() {
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  if (!metrics) {
+    return ConvertErrorToPyExc(metrics.Error());
+  }
+
+  PyObject* result = PyDict_New();
+  if (result == nullptr) {
+    return nullptr;
+  }
+  if (!SetDictItemStringSteal(result, "total_node_count",
+                              PyLong_FromLong(metrics->total_node_count))) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+
+  PyObject* accelerators_list =
+      PyList_New(static_cast<Py_ssize_t>(metrics->accelerators.size()));
+  if (accelerators_list == nullptr) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  for (size_t i = 0; i < metrics->accelerators.size(); ++i) {
+    const auto& acc = metrics->accelerators[i];
+    PyObject* acc_dict = PyDict_New();
+    if (acc_dict == nullptr) {
+      Py_DECREF(accelerators_list);
+      Py_DECREF(result);
+      return nullptr;
+    }
+    if (!SetDictItemStringSteal(
+            acc_dict, "accelerator_name",
+            PyUnicode_FromStringAndSize(acc.accelerator_name.data(),
+                                        acc.accelerator_name.size())) ||
+        !SetDictItemStringSteal(acc_dict, "hardware_type",
+                                PyLong_FromLong(acc.hardware_type)) ||
+        !SetDictItemStringSteal(acc_dict, "delegated_node_count",
+                                PyLong_FromLong(acc.delegated_node_count)) ||
+        !SetDictItemStringSteal(acc_dict, "partition_count",
+                                PyLong_FromLong(acc.partition_count))) {
+      Py_DECREF(acc_dict);
+      Py_DECREF(accelerators_list);
+      Py_DECREF(result);
+      return nullptr;
+    }
+    PyList_SetItem(accelerators_list, static_cast<Py_ssize_t>(i),
+                   acc_dict);  // steal ref
+  }
+
+  if (!SetDictItemStringSteal(result, "accelerators", accelerators_list)) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  return result;
 }
 
 PyObject* CompiledModelWrapper::RunByName(const char* signature_key,
@@ -964,8 +1084,11 @@ PyObject* CompiledModelWrapper::RunByName(const char* signature_key,
         static_cast<LiteRtTensorBuffer>(ptr), OwnHandle::kNo);
   }
 
-  if (auto run_or = compiled_model_.Run(signature_key, in_map, out_map);
-      !run_or) {
+  // Release the GIL so that other Python threads can run during inference.
+  PyThreadState* thread_state = PyEval_SaveThread();
+  auto run_or = compiled_model_->Run(signature_key, in_map, out_map);
+  PyEval_RestoreThread(thread_state);
+  if (!run_or) {
     return ConvertErrorToPyExc(run_or.Error());
   }
   Py_RETURN_NONE;
@@ -1015,9 +1138,12 @@ PyObject* CompiledModelWrapper::RunByIndex(int signature_index,
         static_cast<LiteRtTensorBuffer>(ptr), OwnHandle::kNo));
   }
 
-  if (auto run_or = compiled_model_.Run(static_cast<size_t>(signature_index),
-                                        inputs, outputs);
-      !run_or) {
+  // Release the GIL so that other Python threads can run during inference.
+  PyThreadState* thread_state = PyEval_SaveThread();
+  auto run_or = compiled_model_->Run(static_cast<size_t>(signature_index),
+                                     inputs, outputs);
+  PyEval_RestoreThread(thread_state);
+  if (!run_or) {
     return ConvertErrorToPyExc(run_or.Error());
   }
   Py_RETURN_NONE;
@@ -1028,9 +1154,9 @@ PyObject* CompiledModelWrapper::ResizeInputTensor(int signature_index,
                                                   const std::vector<int>& dims,
                                                   bool strict) {
   auto resize_or =
-      strict ? compiled_model_.ResizeInputTensor(signature_index, input_index,
-                                                 absl::MakeConstSpan(dims))
-             : compiled_model_.ResizeInputTensorNonStrict(
+      strict ? compiled_model_->ResizeInputTensor(signature_index, input_index,
+                                                  absl::MakeConstSpan(dims))
+             : compiled_model_->ResizeInputTensorNonStrict(
                    signature_index, input_index, absl::MakeConstSpan(dims));
   if (!resize_or) {
     return ConvertErrorToPyExc(resize_or.Error());

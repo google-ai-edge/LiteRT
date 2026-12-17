@@ -1,8 +1,23 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@flatbuffers//:build_defs.bzl", "flatbuffer_cc_library")
-load("@org_tensorflow//tensorflow:tensorflow.bzl", "workspace_root")
 load("@org_tensorflow//tensorflow/core/platform:build_config.bzl", "tf_platform_alias")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//tflite:build_def.bzl", "workspace_root")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -51,6 +66,15 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "gpu_info_test",
+    srcs = ["gpu_info_test.cc"],
+    deps = [
+        ":gpu_info",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "gpu_model",
     srcs = ["gpu_model.cc"],
@@ -71,6 +95,8 @@ cc_library(
         "//tflite/delegates/gpu/common/transformations:merge_padding_with",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -103,6 +129,8 @@ cc_library(
         "//tflite/delegates/gpu/common/tasks:prelu",
         "//tflite/delegates/gpu/common/tasks:reshape",
         "//tflite/delegates/gpu/common/tasks:strided_slice",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -217,6 +245,7 @@ cc_library(
         "//tflite/kernels/internal:tensor_utils",
         "//tflite/kernels/internal:types",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:any",
     ],
@@ -267,12 +296,16 @@ cc_test(
     srcs = ["model_builder_test.cc"],
     deps = [
         ":data_type",
+        ":model",
         ":model_builder",
+        ":object_reader",
+        ":operations",
         ":shape",
         ":tensor",
         "//tflite:framework",
         "//tflite:kernel_api",
         "//tflite/core/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/types:span",

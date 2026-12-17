@@ -44,23 +44,23 @@ struct OemOperandValue {
 };
 
 Expected<NeuronTensorType> GetNeuronTensorType(
-    const litert::compiler::Tensor& t, int32_t tensor_flags = 0);
+    const litert::compiler::Tensor& t,
+    const NeuronAdapterApi& neuron_adapter_api, int32_t tensor_flags = 0);
 
 Expected<uint32_t> GetNeuronDataSize(NeuronTensorType type);
 
 Expected<bool> IsQuantizedType(NeuronTensorType type);
 
+// Returns true if `type` is one of the Neuron per-channel-quantized tensor
+// types.
+bool IsPerChannelQuantizedType(NeuronTensorType type);
+
 NeuronReturnCode ModelAddOperation(const NeuronAdapterApi& api,
-                                   NeuronModel* model, NeuronOperationType type,
+                                   NeuronModel* model, int32_t type,
                                    std::vector<uint32_t> input,
                                    std::vector<uint32_t> output);
 
 size_t PackOemScalarString(const char* str, uint8_t** out_buffer);
-
-// Unpack or inflate `src_buffer` by taking each element and splitting it as
-// two elements into `dst_buffer`.
-Expected<void> UnpackDenseInt4IntoInt8(const int8_t* src_buffer,
-                                       int num_elements, int8_t* dst_buffer);
 
 Expected<void> CastInt64IntoInt32(const int64_t* src_buffer, int num_elements,
                                   int32_t* dst_buffer);

@@ -20,10 +20,11 @@ limitations under the License.
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
+#include "mlir/IR/MLIRContext.h"  // from @llvm-project
+#include "mlir/IR/PatternMatch.h"  // from @llvm-project
 #include "mlir/Pass/Pass.h"  // from @llvm-project
 
-namespace mlir {
-namespace odml {
+namespace mlir::odml {
 
 // Applies various optimizations on MHLO IR.
 std::unique_ptr<Pass> createOptimizePass();
@@ -58,18 +59,43 @@ std::unique_ptr<OperationPass<ModuleOp>> CreateCompositeLoweringPass();
 // Legalizes CHLO to tflite dialect.
 std::unique_ptr<OperationPass<func::FuncOp>> CreateLegalizeChloToTflPass();
 
+// Recomposes CHLO ops serialized as `stablehlo.composite "chlo.<op>"`.
+std::unique_ptr<OperationPass<func::FuncOp>> CreateChloRecomposeOpsPass();
+
 // Rewrites MHLO in preparation for tflite legalization.
 std::unique_ptr<OperationPass<func::FuncOp>> CreatePrepareHloPass();
+
+// Folds and simplifies StableHLO before prepare-hlo.
+std::unique_ptr<OperationPass<func::FuncOp>> CreateSimplifyHloPass();
 
 // Adds the HLO to TF rewrite patterns to the specified pattern list.
 void PopulateLegalizeHloToTfPatterns(RewritePatternSet* patterns,
                                      MLIRContext* context);
 
+// Drops vhlo/stablehlo custom calls targeting 'shape_assertion'.
+std::unique_ptr<OperationPass<ModuleOp>> CreateDropShapeAssertionsPass();
+
+// Legalizes vhlo custom calls for quantization ops to stablehlo.custom_call.
+std::unique_ptr<OperationPass<ModuleOp>>
+CreateLegalizeVhloQuantCustomCallsPass();
+
+// Legalizes stablehlo.einsum ops to stablehlo.dot_general (+ transpose).
+std::unique_ptr<OperationPass<func::FuncOp>>
+CreateLegalizeStablehloEinsumToDotGeneralPass();
+
+// Legalizes stablehlo.torch_index_select ops to stablehlo.gather.
+std::unique_ptr<OperationPass<func::FuncOp>>
+CreateLegalizeStablehloTorchIndexSelectToGatherPass();
+
+// Constant folds stablehlo.broadcast_in_dim ops feeding stablehlo.multiply ops.
+std::unique_ptr<OperationPass<func::FuncOp>> CreateStablehloFoldBroadcastPass();
+
 #define GEN_PASS_DECL
+#include "tflite/converter/stablehlo/transforms/stablehlo_passes.h.inc"
+
 #define GEN_PASS_REGISTRATION
 #include "tflite/converter/stablehlo/transforms/stablehlo_passes.h.inc"
 
-}  // namespace odml
-}  // namespace mlir
+}  // namespace mlir::odml
 
 #endif  // TENSORFLOW_COMPILER_MLIR_LITE_STABLEHLO_TRANSFORMS_STABLEHLO_PASSES_H_

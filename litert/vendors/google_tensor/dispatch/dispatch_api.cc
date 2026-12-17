@@ -31,11 +31,16 @@
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/util/tensor_type_util.h"
+#include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
+// copybara:uncomment_begin(google-only)
+// #if LITERT_GOOGLE_TENSOR_HAS_HOOKS
+// #include "litert/vendors/google_tensor/dispatch/google_tensor_hook.h"
+// #endif  // LITERT_GOOGLE_TENSOR_HAS_HOOKS
+// copybara:uncomment_end
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_graph.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_invocation_context.h"
@@ -62,8 +67,11 @@ LiteRtStatus CreateTensorBufferRequirements(
     return kLiteRtStatusErrorUnsupported;
   }
 
+  // Unlike litert::internal::GetNumPackedBytes, RankedTensorType::Bytes() does
+  // not support Complex128 or check the byte count for size_t overflow. Neither
+  // applies to EdgeTPU tensor buffers.
   LITERT_ASSIGN_OR_RETURN(size_t size_bytes,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          litert::RankedTensorType(tensor_type).Bytes());
 
   return runtime_context->create_tensor_buffer_requirements(
       GetTheSupportedTensorBufferTypes().size(),
@@ -244,7 +252,25 @@ LiteRtStatus DetachOutput(LiteRtDispatchInvocationContext invocation_context,
 LiteRtStatus Invoke(LiteRtDispatchInvocationContext invocation_context) {
   GT_LOG_RETURN_IF_NULL(invocation_context);
 
-  return invocation_context->Invoke();
+  if (invocation_context->device_context() &&
+      invocation_context->device_context()->GetVendorHook()) {
+    invocation_context->device_context()->GetVendorHook()(
+        kLiteRtHookTypeRuntimeStart, &invocation_context,
+        sizeof(LiteRtDispatchInvocationContext),
+        invocation_context->device_context()->GetVendorHookUserData());
+  }
+
+  auto status = invocation_context->Invoke();
+
+  if (invocation_context->device_context() &&
+      invocation_context->device_context()->GetVendorHook()) {
+    invocation_context->device_context()->GetVendorHook()(
+        kLiteRtHookTypeRuntimeStop, &invocation_context,
+        sizeof(LiteRtDispatchInvocationContext),
+        invocation_context->device_context()->GetVendorHookUserData());
+  }
+
+  return status;
 }
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -360,14 +386,14 @@ LiteRtStatus ConnectGraphInput(LiteRtDispatchGraph graph, int input_index,
                                LiteRtDispatchEdgeId edge_id) {
   GT_LOG_RETURN_IF_NULL(graph);
 
-  return graph->ConnectGraphInput(edge_id);
+  return graph->ConnectGraphInput(input_index, edge_id);
 }
 
 LiteRtStatus ConnectGraphOutput(LiteRtDispatchGraph graph, int output_index,
                                 LiteRtDispatchEdgeId edge_id) {
   GT_LOG_RETURN_IF_NULL(graph);
 
-  return graph->ConnectGraphOutput(edge_id);
+  return graph->ConnectGraphOutput(output_index, edge_id);
 }
 
 LiteRtStatus LoadExecutable(LiteRtDispatchDeviceContext device_context,
@@ -451,7 +477,14 @@ LiteRtStatus InvocationContextGetGraph(
 
 namespace {
 
-LiteRtDispatchInterface TheInterface = {
+static const LiteRtDispatchInterface_V1 TheInterface = {
+    .abi_header =
+        {
+            .struct_size = sizeof(LiteRtDispatchInterface_V1),
+            .major_version = 1,
+            .minor_version = 0,
+            .reserved = 0,
+        },
     .initialize = litert::google_tensor::Initialize,
     .get_vendor_id = litert::google_tensor::GetVendorId,
     .get_build_id = litert::google_tensor::GetBuildId,
@@ -481,14 +514,33 @@ LiteRtDispatchInterface TheInterface = {
         litert::google_tensor::CheckRuntimeCompatibility,
     .invocation_context_set_options =
         litert::google_tensor::InvocationContextSetOptions,
+    // copybara:uncomment_begin(google-only)
+// #if LITERT_GOOGLE_TENSOR_HAS_HOOKS
+    // .get_hooks = litert::google_tensor::GetHooks,
+// #endif  // LITERT_GOOGLE_TENSOR_HAS_HOOKS
+    // copybara:uncomment_end
 };
 
-LiteRtDispatchAsyncInterface TheAsyncInterface = {
+static const LiteRtDispatchAsyncInterface_V1 TheAsyncInterface = {
+    .abi_header =
+        {
+            .struct_size = sizeof(LiteRtDispatchAsyncInterface_V1),
+            .major_version = 1,
+            .minor_version = 0,
+            .reserved = 0,
+        },
     .attach_input_event = litert::google_tensor::AttachInputEvent,
     .invoke_async = litert::google_tensor::InvokeAsync,
 };
 
-LiteRtDispatchGraphInterface TheGraphInterface = {
+static const LiteRtDispatchGraphInterface_V1 TheGraphInterface = {
+    .abi_header =
+        {
+            .struct_size = sizeof(LiteRtDispatchGraphInterface_V1),
+            .major_version = 1,
+            .minor_version = 0,
+            .reserved = 0,
+        },
     .graph_create = litert::google_tensor::GraphCreate,
     .graph_destroy = litert::google_tensor::GraphDestroy,
     .add_node = litert::google_tensor::AddNode,
@@ -509,20 +561,25 @@ LiteRtDispatchGraphInterface TheGraphInterface = {
         litert::google_tensor::InvocationContextGetGraph,
 };
 
-LiteRtDispatchApi TheApi = {
-    .version = {.major = LITERT_API_VERSION_MAJOR,
-                .minor = LITERT_API_VERSION_MINOR,
-                .patch = LITERT_API_VERSION_PATCH},
-    .interface = &TheInterface,
-    .async_interface = &TheAsyncInterface,
-    .graph_interface = &TheGraphInterface,
-};
-
 }  // namespace
 
-LiteRtStatus LiteRtDispatchGetApi(LiteRtDispatchApi* api) {
-  GT_LOG_RETURN_IF_NULL(api);
-
-  *api = TheApi;
-  return kLiteRtStatusOk;
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &TheInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceAsync) {
+      *out_interface = &TheAsyncInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceGraph) {
+      *out_interface = &TheGraphInterface;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
 }

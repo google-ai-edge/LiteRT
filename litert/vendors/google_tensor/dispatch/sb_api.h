@@ -434,16 +434,31 @@ ThrStatus thrLoadSqContainerFile(ThrContext* context, ThrSqContainerType type,
 ThrStatus thrUnloadSqContainer(ThrContext* context,
                                ThrSqContainerHandle handle);
 
-// Pins the resources of the SqContainer associated with the given
-// `ThrSqContainerHandle`. This can be used to preload the resources of the
-// SqContainer and prevent them from being released when they are not in use.
-// Note: Pinning a pinned SqContainer is a no-op.
+// Triggers asynchronous acquisition of resources consumed by all "active"
+// functions in the SQ container referred to by `handle`.
+//
+// In this context, "active" functions are functions that are currently being
+// consumed by at least one live invocation context.
+//
+// NOTE: pinning an active SQ function is not cumulative.
 ThrStatus thrPinSqContainer(ThrContext* context, ThrSqContainerHandle handle);
 
-// Unpins the resources of the SqContainer associated with the given
-// `ThrSqContainerHandle`.
-// Note: Unpinning an unpinned SqContainer is a no-op.
+// Triggers asynchronous release of resources consumed by all pinned functions
+// in the SQ container referred to by `handle`.
 ThrStatus thrUnpinSqContainer(ThrContext* context, ThrSqContainerHandle handle);
+
+// Triggers asynchronous acquisition of resources consumed by `func_name`.
+//
+// Conceptually, this API increments a reference count associated with
+// `func_name`s resources. A 0 -> 1 transition will trigger resource
+// acquisition, and conversely, a 1 -> 0 transition will trigger resource
+// release. This implies that repeated calls to this API are cumulative.
+ThrStatus thrPinSqFunction(ThrContext* context, ThrSqContainerHandle handle,
+                           const char* func_name);
+
+// Triggers asynchronous release of resources consumed by `func_name`.
+ThrStatus thrUnpinSqFunction(ThrContext* context, ThrSqContainerHandle handle,
+                             const char* func_name);
 
 // Assigns a SchedulingQuantum for the node of `ThrNodeId`.
 // `func_name` needs to be provided for a DSP function.
@@ -516,6 +531,23 @@ ThrStatus thrSqAttachScratchPadBuffer(ThrContext* context,
 // `ThrGraph` should have assign buffers.
 // After the execution, buffers can be detached by
 // `thrInvocationContextDetachBuffer` API when they're not used anymore.
+//
+// Colocated I/O pairs: A model may declare that an input and an output of a
+// node share one buffer, such as an LLM's KV cache. The TPU updates the buffer
+// in place. Like the node's inputs and outputs, the colocated pairs are part of
+// the model's contract. Southbound doesn't report them. For each colocated
+// pair:
+//  - Connect the input and the output to two edges. Register the buffer once,
+//    and attach its `ThrBufferHandle` to both edges. Separate registrations,
+//    even of one dma-buf, can fail the invocation.
+//  - Give both edges the same "cache_policy" edge annotation, or none.
+//    `thrInvocationContextGet` fails if their cache policies differ.
+//  - The input's edge holds valid data only until the node starts. Any other
+//    node that reads it must finish before then. Connect other readers to the
+//    output's edge, and don't make the input's edge a graph output.
+//
+// Clients may also attach one buffer to an input and an output that aren't a
+// declared pair. Correctness is then the client's responsibility.
 
 // Registers `buffer` to the given `ThrContext`, assuming an offset of 0.
 //
@@ -636,7 +668,8 @@ ThrStatus thrInvocationContextAttachBuffer(ThrInvocationContext* icontext,
 
 // Detaches the previously attached buffer `ThrBufferHandle` from the
 // ThrInvocationContext. The provided `ThrEdgeId` and `ThrBufferHandle` must be
-// valid.
+// valid. If the `ThrBufferHandle` does not match the attached buffer, the
+// function will still detach the attached buffer but also log a warning.
 ThrStatus thrInvocationContextDetachBuffer(ThrInvocationContext* icontext,
                                            ThrContext* context,
                                            ThrEdgeId edge_id,
@@ -833,20 +866,41 @@ ThrStatus thrInvocationContextStopMetricsCollection(
 // --------------------------------------------------------------------------
 // Vendor APIs.
 //
-// These APIs are used to retrieve and set vendor specific attributes to
-// SouthBound runtime.
+// These APIs are used to retrieve and set vendor-specific attributes on the
+// SouthBound runtime context.
 //
 // WARNING: APIs are experimental and subject to change.
 
 // Sets the given string `key` attribute of the vendor SouthBound
 // implementation associated with the given `context`.
 //
+// System attributes typically fall into two categories depending on the vendor
+// implementation:
+//   - Initialization attributes: Attributes that configure the underlying
+//     driver, hardware device, or runtime initialization (such as driver
+//     backend selection, memory partition configurations, execution groups, or
+//     allowlist checks). These must be set immediately after context creation
+//     and before any scheduling quantums (SQs) are loaded or graphs are
+//     prepared. Attempting to alter an initialization attribute after
+//     runtime/driver initialization returns `kThrStatusFail`.
+//   - Mutable attributes: Attributes that configure dynamic or operational
+//     policies (such as QoS boosting or container loading mechanisms). These
+//     can be set or updated even after scheduling quantum (SQ) loading.
+//
+// The supported keys, valid values, and mutability semantics are defined by the
+// respective vendor SouthBound implementation. For Google Tensor TPU (a.k.a.
+// DarwiNN), refer to the SystemAttribute key/annotation definitions within
+// `hardware/gchips/hetero_runtime/star_ship/south_bound/`.
+//
 // WARNING: This API is experimental and subject to change.
 ThrStatus thrVendorSetSystemAttributeStr(ThrContext* context, const char* key,
                                          const char* value);
 
 // Sets the given int64_t `key` attribute of the vendor SouthBound
-// implementation associated with the given `context`
+// implementation associated with the given `context`.
+//
+// Follows the same initialization vs. mutable lifecycle semantics as
+// `thrVendorSetSystemAttributeStr`.
 //
 // WARNING: This API is experimental and subject to change.
 ThrStatus thrVendorSetSystemAttributeInt64(ThrContext* context, const char* key,

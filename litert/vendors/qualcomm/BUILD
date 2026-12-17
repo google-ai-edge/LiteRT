@@ -57,7 +57,6 @@ cc_library(
         "//litert/cc/internal:litert_shared_library",
         "//litert/vendors/qualcomm/core:common",
         "//litert/vendors/qualcomm/core/backends:qnn_backend",
-        "//litert/vendors/qualcomm/core/schema:soc_table",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -85,11 +84,14 @@ litert_cc_lib_with_qnn(
         "//litert/core:dynamic_loading",
         "//litert/core:filesystem",
         "//litert/vendors/qualcomm/core:common",
+        "//litert/vendors/qualcomm/core:context_config_builder",
         "//litert/vendors/qualcomm/core:op_code",
+        "//litert/vendors/qualcomm/core/backends:backend_utils",
         "//litert/vendors/qualcomm/core/backends:dsp_backend",
         "//litert/vendors/qualcomm/core/backends:gpu_backend",
         "//litert/vendors/qualcomm/core/backends:htp_backend",
         "//litert/vendors/qualcomm/core/backends:ir_backend",
+        "//litert/vendors/qualcomm/core/backends:lpai_backend",
         "//litert/vendors/qualcomm/core/backends:qnn_backend",
         "//litert/vendors/qualcomm/core/schema:soc_table",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
@@ -133,14 +135,13 @@ litert_test(
     deps = [
         ":qnn_manager",
         "//litert/test:common",
-        "//litert/test:matchers",
         "//litert/vendors/qualcomm/core:common",
         "//litert/vendors/qualcomm/core/schema:soc_table",
         "//litert/vendors/qualcomm/core/utils:test_main_no_heapcheck",
         "//litert/vendors/qualcomm/core/utils:test_utils",
         "//litert/vendors/qualcomm/tools:dump",
     ] + select({
-        "@org_tensorflow//tensorflow:linux_x86_64": [
+        "//litert:linux_x86_64": [
             # copybara:uncomment_begin(google-only)
             # "@qairt//:linux_deps",
             # copybara:uncomment_end
@@ -165,6 +166,7 @@ cc_library(
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
+        "//litert/vendors/qualcomm/core:common",
         "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",
         "@qairt//:qnn_lib_headers",
     ],
@@ -189,7 +191,6 @@ cc_library(
         "//litert/cc:litert_macros",
         "//litert/cc/internal:litert_shared_library",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
         "@qairt//:qnn_lib_headers",
     ],
 )

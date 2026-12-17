@@ -23,8 +23,11 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
@@ -36,15 +39,18 @@
 #include "litert/cc/internal/litert_detail.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_macros.h"
 #include "litert/core/build_stamp.h"
+#include "litert/core/model/buffer_manager.h"
+#include "litert/core/model/subgraph_call_graph.h"
+#include "litert/core/model/subgraph_refs.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "tflite/converter/schema/schema_generated.h"
 
 using ::litert::internal::AttachInput;
 using ::litert::internal::AttachOutput;
 using ::litert::internal::DCE;
-using ::litert::internal::Drop;
-using ::litert::internal::TflBuffer;
-using ::litert::internal::TflBufferPtr;
+using ::litert::internal::MarkDead;
 using ::litert::internal::TflOpCode;
 using ::litert::internal::TflOpCodePtr;
 using ::litert::internal::TflOptions;
@@ -89,7 +95,7 @@ TensorType MakeRankedTensorType(LiteRtElementType element_type,
   ranked.element_type = element_type;
   ABSL_DCHECK_LE(dims.size(), LITERT_TENSOR_MAX_RANK);
   ranked.layout.rank = dims.size();
-  std::copy(dims.begin(), dims.end(), ranked.layout.dimensions);
+  absl::c_copy(dims, ranked.layout.dimensions);
   // Strides not yet supported.
   ranked.layout.has_strides = false;
   return tensor_type;
@@ -137,47 +143,168 @@ LiteRtSignatureT MakeDefaultSignature(LiteRtSubgraph subgraph) {
   return &sig->get().GetSubgraph();
 }
 
-void LiteRtModelT::TransferSubgraphTo(LiteRtSubgraphT::Alloc& dest,
-                                      std::vector<size_t> indices) {
-  if (indices.empty()) {
-    return;
-  }
-  std::sort(indices.begin(), indices.end());
-  std::vector<int> new_inds(subgraphs_.Size(), 0);
-  auto num_removed = 0;
-  auto i = indices.begin();
-  for (size_t j = 0; j < new_inds.size(); ++j) {
-    if (i != indices.end() && *i == j) {
-      ++num_removed;
-      // Keep track of removed sgs just for dcheck.
-      new_inds[j] = -1;
-      ++i;
-      continue;
-    }
-    new_inds[j] = j - num_removed;
+::litert::Expected<void> PruneModelToSignatures(
+    LiteRtModelT& model, absl::Span<const absl::string_view> signature_keys) {
+  if (signature_keys.empty()) {
+    return {};
   }
 
-  ForEachIr(
-      this, [&](LiteRtSubgraph subgraph, int32_t subgraph_index, LiteRtOp op) {
-        if (op->OpCode() != kLiteRtOpCodeShloComposite) {
-          return;
-        }
-        auto opts = litert::internal::TakeTflOptions2(*op);
-        auto& decomp_ind =
-            opts.AsStableHLOCompositeOptions()->decomposition_subgraph_index;
-        // Skip update for decomposition ops that are already removed.
-        if (decomp_ind != -1) {
-          const auto new_ind = new_inds[decomp_ind];
-          decomp_ind = new_ind;
-        }
-        litert::internal::SetTflOptions2(*op, std::move(opts));
+  absl::flat_hash_set<std::string> retained_keys;
+  retained_keys.reserve(signature_keys.size());
+  for (absl::string_view key : signature_keys) {
+    if (!model.FindSignature(key)) {
+      return ::litert::Unexpected(
+          kLiteRtStatusErrorNotFound,
+          std::string("Cannot retain missing model signature: ") +
+              std::string(key));
+    }
+    retained_keys.insert(std::string(key));
+  }
+
+  std::vector<LiteRtSubgraph> roots;
+  for (LiteRtSignature signature : model.Signatures()) {
+    if (retained_keys.contains(signature->Key())) {
+      roots.push_back(&signature->GetSubgraph());
+    }
+  }
+
+  const size_t num_subgraphs = model.NumSubgraphs();
+  LITERT_RETURN_IF_ERROR(PruneUnreachableSubgraphs(model, roots));
+  const size_t removed_signatures = model.RemoveSignaturesIf(
+      [&retained_keys](const LiteRtSignatureT& signature) {
+        return !retained_keys.contains(signature.Key());
       });
-  subgraphs_.TransferTo(dest, std::move(indices));
+  LITERT_LOG(LITERT_INFO,
+             "Pruned model to %zu signatures and %zu reachable subgraphs "
+             "(%zu signatures and %zu subgraphs removed)",
+             model.Signatures().size(), model.Subgraphs().size(),
+             removed_signatures, num_subgraphs - model.Subgraphs().size());
+  return {};
 }
 
-LiteRtModelT LiteRtModelT::Yank(std::vector<size_t> indices) {
+::litert::Expected<void> PruneUnreachableSubgraphs(
+    LiteRtModelT& model, absl::Span<const LiteRtSubgraph> roots) {
+  const auto subgraphs = model.Subgraphs();
+  std::vector<int32_t> root_indices;
+  root_indices.reserve(roots.size());
+  for (LiteRtSubgraph root : roots) {
+    const auto it = absl::c_find(subgraphs, root);
+    if (it == subgraphs.end()) {
+      return ::litert::Unexpected(
+          kLiteRtStatusErrorInvalidArgument,
+          "Root subgraph for pruning is not owned by the model");
+    }
+    root_indices.push_back(static_cast<int32_t>(it - subgraphs.begin()));
+  }
+
+  LITERT_ASSIGN_OR_RETURN(auto graph,
+                          litert::internal::BuildSubgraphCallGraph(model));
+  const auto reachable = litert::internal::SubgraphClosure(graph, root_indices);
+  std::vector<size_t> unreachable;
+  for (size_t i = 0; i < subgraphs.size(); ++i) {
+    if (!reachable.contains(static_cast<int32_t>(i))) {
+      unreachable.push_back(i);
+    }
+  }
+  if (unreachable.empty()) {
+    return {};
+  }
+  LITERT_RETURN_IF_ERROR(model.DiscardSubgraphs(std::move(unreachable)));
+  return {};
+}
+
+litert::Expected<std::vector<int32_t>> LiteRtModelT::MoveSubgraphsTo(
+    LiteRtSubgraphT::Alloc& dest, std::vector<size_t> ordered_indices,
+    bool remap_moved) {
+  const size_t num_subgraphs = subgraphs_.Size();
+  const size_t dest_size = dest.Size();
+
+  // Position of each subgraph in `dest` once moved, or -1 if it stays.
+  std::vector<int32_t> moved_map(num_subgraphs, -1);
+  std::vector<size_t> unique_indices;
+  unique_indices.reserve(ordered_indices.size());
+  for (const size_t index : ordered_indices) {
+    if (index >= num_subgraphs) {
+      return ::litert::Unexpected(
+          kLiteRtStatusErrorIndexOOB,
+          absl::StrCat("Cannot move subgraph ", index, " of ", num_subgraphs));
+    }
+    if (moved_map[index] == -1) {
+      moved_map[index] =
+          static_cast<int32_t>(dest_size + unique_indices.size());
+      unique_indices.push_back(index);
+    }
+  }
+
+  // Position of each remaining subgraph in this model, or -1 if it moves.
+  std::vector<int32_t> kept_map(num_subgraphs, -1);
+  int32_t next_kept = 0;
+  for (size_t i = 0; i < num_subgraphs; ++i) {
+    if (moved_map[i] == -1) {
+      kept_map[i] = next_kept++;
+    }
+  }
+
+  // Validate every reference before mutating anything.
+  const auto subgraphs = subgraphs_.Elements();
+  for (size_t i = 0; i < num_subgraphs; ++i) {
+    const bool is_moved = moved_map[i] != -1;
+    if (is_moved && !remap_moved) {
+      continue;
+    }
+    const auto& target_map = is_moved ? moved_map : kept_map;
+    for (const LiteRtOpT* op : subgraphs[i]->Ops()) {
+      for (const int32_t ref : litert::internal::SubgraphRefs(*op)) {
+        if (ref < 0 || static_cast<size_t>(ref) >= num_subgraphs) {
+          return ::litert::Unexpected(
+              kLiteRtStatusErrorUnsupported,
+              absl::StrCat("An op in subgraph ", i,
+                           " references invalid subgraph index ", ref));
+        }
+        if (target_map[ref] == -1) {
+          return ::litert::Unexpected(
+              kLiteRtStatusErrorInvalidGraphInvariant,
+              absl::StrCat("An op in ", is_moved ? "moved" : "remaining",
+                           " subgraph ", i, " references ",
+                           is_moved ? "remaining" : "moved", " subgraph ",
+                           ref));
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i < num_subgraphs; ++i) {
+    const bool is_moved = moved_map[i] != -1;
+    if (is_moved && !remap_moved) {
+      continue;
+    }
+    const auto& target_map = is_moved ? moved_map : kept_map;
+    for (LiteRtOp op : subgraphs[i]->Ops()) {
+      LITERT_RETURN_IF_ERROR(
+          litert::internal::RemapSubgraphRefs(*op, target_map));
+    }
+  }
+
+  // `IrAllocator::TransferTo` appends in ascending index order; restore the
+  // requested order afterwards.
+  std::vector<LiteRtSubgraph> dest_order(dest.Elements().begin(),
+                                         dest.Elements().end());
+  for (const size_t index : unique_indices) {
+    dest_order.push_back(subgraphs[index]);
+  }
+  const bool already_ascending = absl::c_is_sorted(unique_indices);
+  subgraphs_.TransferTo(dest, std::move(unique_indices));
+  if (!already_ascending) {
+    dest.Reorder(dest_order);
+  }
+  return kept_map;
+}
+
+litert::Expected<LiteRtModelT> LiteRtModelT::Yank(
+    std::vector<size_t> ordered_indices) {
   LiteRtSubgraphT::Alloc yanked;
-  TransferSubgraphTo(yanked, std::move(indices));
+  LITERT_RETURN_IF_ERROR(MoveSubgraphsTo(yanked, std::move(ordered_indices),
+                                         /*remap_moved=*/true));
 
   LiteRtModelT res;
   res.TransferSubgraphsFrom(std::move(yanked));
@@ -199,6 +326,36 @@ LiteRtModelT LiteRtModelT::Yank(std::vector<size_t> indices) {
   return res;
 }
 
+litert::Expected<std::vector<int32_t>> LiteRtModelT::DiscardSubgraphs(
+    std::vector<size_t> indices) {
+  LiteRtSubgraphT::Alloc discarded;
+  LITERT_ASSIGN_OR_RETURN(
+      auto kept_map,
+      MoveSubgraphsTo(discarded, std::move(indices), /*remap_moved=*/false));
+  for (LiteRtSubgraph subgraph : discarded.Elements()) {
+    for (LiteRtOp op : subgraph->Ops()) {
+      RemoveAssetFromOp(op);
+    }
+  }
+  return kept_map;
+}
+
+litert::Expected<void> LiteRtModelT::AbsorbSubgraphsFrom(
+    LiteRtModelT& other, std::vector<size_t> ordered_indices) {
+  if (&other == this) {
+    return ::litert::Unexpected(kLiteRtStatusErrorInvalidArgument,
+                                "Cannot absorb subgraphs from the same model");
+  }
+  if (other.Buffers() != Buffers()) {
+    return ::litert::Unexpected(
+        kLiteRtStatusErrorInvalidArgument,
+        "Absorbed subgraphs must share the model's buffer manager");
+  }
+  LITERT_RETURN_IF_ERROR(other.MoveSubgraphsTo(
+      subgraphs_, std::move(ordered_indices), /*remap_moved=*/true));
+  return {};
+}
+
 LiteRtWeightsT& LiteRtBuilderT::BuildWeights(const uint8_t* data, size_t size,
                                              LiteRtTensor tensor) {
   ABSL_DCHECK(tensor != nullptr) << "Tensor is null";
@@ -214,9 +371,12 @@ LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtWeightsT& weights,
                                            TensorType tensor_type,
                                            std::optional<std::string> name) {
   LiteRtTensorT& tensor = subgraph_.EmplaceTensor();
+  tensor.SetSubgraph(nullptr);
   tensor.SetType(tensor_type);
   tensor.SetQarams(quantization);
-  if (weights.GetBufferManager() != nullptr) {
+  if (weights.GetBufferManager() != nullptr &&
+      weights.GetBufferId() !=
+          litert::internal::BufferManager::kEmptyBufferId) {
     // In case of the weights have been registered in any buffer manager,
     // reassign the tensor to the same buffer manager.
     tensor.Weights().SetBufferId(weights.GetBufferId());
@@ -232,8 +392,10 @@ LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtWeightsT& weights,
 }
 
 LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtTensorT& src) {
-  return BuildTensor(src.Weights(), src.Qparams(), src.Type(),
-                     std::string(src.Name()));
+  LiteRtTensorT& tensor = BuildTensor(src.Weights(), src.Qparams(), src.Type(),
+                                      std::string(src.Name()));
+  tensor.SetBlockShape(src.BlockShape());
+  return tensor;
 }
 
 LiteRtOpT& LiteRtBuilderT::BuildOp(LiteRtOpCode code,
@@ -277,10 +439,37 @@ void LiteRtBuilderT::EraseOp(LiteRtOp opToErase) {
   erases_.insert(opToErase);
 }
 
+void LiteRtBuilderT::SetOpInput(LiteRtOp op, LiteRtParamIndex input_index,
+                                LiteRtTensor new_tensor) {
+  ABSL_DCHECK(op != nullptr) << "Op is null";
+  ABSL_DCHECK(new_tensor != nullptr) << "New tensor is null";
+  input_updates_.push_back({op, input_index, new_tensor});
+}
+
 void LiteRtBuilderT::ApplyChanges(LiteRtSubgraphT* subgraph_to_apply) {
+  // Apply staged input updates in call order, before erased ops are dropped.
+  for (const auto& [op, input_index, new_tensor] : input_updates_) {
+    if (erases_.contains(op) || input_index >= op->Inputs().size()) {
+      continue;
+    }
+    LiteRtTensor old_tensor = op->Inputs()[input_index];
+    if (old_tensor != nullptr) {
+      for (LiteRtParamIndex i = 0; i < old_tensor->NumUses(); ++i) {
+        auto [user, arg_ind] = old_tensor->GetUse(i);
+        if (user == op && arg_ind == input_index) {
+          old_tensor->RemoveUse(i);
+          break;
+        }
+      }
+    }
+    op->Inputs()[input_index] = new_tensor;
+    new_tensor->Users().push_back(op);
+    new_tensor->UserArgInds().push_back(input_index);
+  }
+
   // Remove all ops that are marked for erases.
   for (LiteRtOp op : erases_) {
-    Drop(*op);
+    MarkDead(*op);
   }
 
   // Clear dead ops and tensors in user defined subgraph.
@@ -340,12 +529,17 @@ void LiteRtBuilderT::ApplyChanges(LiteRtSubgraphT* subgraph_to_apply) {
           std::move(src_buffer.Value()));
       tensor->Weights().SetBufferId(new_buf_id);
       tensor->Weights().SetBufferManager(dst_buffer_manager);
+    } else if (tensor->Weights().GetBufferManager() == src_buffer_manager) {
+      tensor->Weights().SetBufferId(
+          litert::internal::BufferManager::kEmptyBufferId);
+      tensor->Weights().SetBufferManager(dst_buffer_manager);
     }
   }
   // Transfer ownership of tensors to the root subgraph.
   subgraph_to_apply->TransferTensorsFrom(subgraph_.TensorsAllocation());
 
   erases_.clear();
+  input_updates_.clear();
   allocated_ops_.clear();
   allocated_tensors_.clear();
 }
@@ -400,7 +594,9 @@ const LiteRtModelT::TflFlatbuffer& GetTflFlatbuffer(
 namespace {
 
 bool IsOpDead(const LiteRtOpT& op) {
-  return op.Inputs().empty() && op.Outputs().empty();
+  // An op without edges is dead unless it still references subgraphs, as a
+  // CALL_ONCE does. `MarkDead` clears those references.
+  return op.Inputs().empty() && op.Outputs().empty() && !HasSubgraphRefs(op);
 }
 
 bool IsTensorDead(const LiteRtTensorT& tensor) {
@@ -412,6 +608,7 @@ bool IsTensorDead(const LiteRtTensorT& tensor) {
 void CloneTo(const LiteRtTensorT& src, LiteRtTensorT& dest) {
   dest.SetName({src.Name().cbegin(), src.Name().cend()});
   dest.SetQarams(src.Qparams());
+  dest.SetBlockShape(src.BlockShape());
   dest.SetType(src.Type());
   dest.SetTensorIndex(src.TensorIndex());
 
@@ -442,7 +639,8 @@ void CloneTo(const LiteRtTensorT& src, LiteRtTensorT& dest) {
 
   if (same_manager) {
     dest_weights.SetBufferId(src_weights.GetBufferId());
-  } else {
+  } else if (src_weights.Buffer().Data() != nullptr &&
+             src_weights.Buffer().Size() > 0) {
     OwningBufferRef<uint8_t> weights_buffer(src_weights.Buffer().Data(),
                                             src_weights.Buffer().Size());
     SetWeightsFromOwnedBuffer(dest_weights, std::move(weights_buffer));
@@ -461,16 +659,102 @@ void CloneTo(const LiteRtOpT& src, LiteRtOpT& dest) {
   }
 }
 
-LiteRtTensorT& MakeClone(LiteRtSubgraphT& parent, const LiteRtTensorT& src) {
+litert::Expected<LiteRtTensorT*> MakeClone(LiteRtSubgraphT& parent,
+                                           const LiteRtTensorT& src) {
+  switch (src.Qparams().first) {
+    case kLiteRtQuantizationNone:
+    case kLiteRtQuantizationPerTensor:
+    case kLiteRtQuantizationPerChannel:
+    case kLiteRtQuantizationBlockWise:
+      break;
+    default:
+      LITERT_LOG(LITERT_ERROR, "Unsupported quantization type: %d",
+                 static_cast<int>(src.Qparams().first));
+      return litert::Error(kLiteRtStatusErrorInvalidArgument,
+                           absl::StrCat("Unsupported quantization type: ",
+                                        static_cast<int>(src.Qparams().first)));
+  }
+
   auto& new_tensor = parent.EmplaceTensor();
   CloneTo(src, new_tensor);
-  return new_tensor;
+
+  if (new_tensor.Qparams().first == kLiteRtQuantizationBlockWise) {
+    auto& block_wise = new_tensor.Qparams().second.block_wise;
+    if (block_wise.scales != nullptr) {
+      LiteRtTensorT* scales_clone = nullptr;
+      LITERT_ASSIGN_OR_RETURN(
+          scales_clone, MakeClone(parent, *static_cast<const LiteRtTensorT*>(
+                                              block_wise.scales)));
+      block_wise.scales = scales_clone;
+    }
+    if (block_wise.zero_points != nullptr) {
+      LiteRtTensorT* zp_clone = nullptr;
+      LITERT_ASSIGN_OR_RETURN(
+          zp_clone, MakeClone(parent, *static_cast<const LiteRtTensorT*>(
+                                          block_wise.zero_points)));
+      block_wise.zero_points = zp_clone;
+    }
+  }
+
+  return &new_tensor;
 }
 
 LiteRtOpT& MakeClone(LiteRtSubgraphT& parent, const LiteRtOpT& src) {
   auto& new_op = parent.EmplaceOp();
   CloneTo(src, new_op);
   return new_op;
+}
+
+litert::Expected<LiteRtSubgraph> CloneSubgraph(LiteRtModelT& model,
+                                               const LiteRtSubgraphT& src,
+                                               std::string name) {
+  auto& dest = model.EmplaceSubgraph();
+  dest.SetName(std::move(name));
+
+  // Clone each tensor exactly once. `MakeClone` is not used because it also
+  // clones the block-wise scale and zero-point tensors, which are themselves
+  // tensors of `src` and would be cloned twice.
+  absl::flat_hash_map<const LiteRtTensorT*, LiteRtTensor> tensor_map;
+  tensor_map.reserve(src.Tensors().size());
+  for (const LiteRtTensorT* src_tensor : src.Tensors()) {
+    auto& dest_tensor = dest.EmplaceTensor();
+    CloneTo(*src_tensor, dest_tensor);
+    tensor_map.emplace(src_tensor, &dest_tensor);
+  }
+  auto map_tensor =
+      [&tensor_map](const LiteRtTensorT* src_tensor) -> LiteRtTensor {
+    const auto it = tensor_map.find(src_tensor);
+    return it == tensor_map.end() ? nullptr : it->second;
+  };
+  for (LiteRtTensor dest_tensor : dest.Tensors()) {
+    if (dest_tensor->Qparams().first != kLiteRtQuantizationBlockWise) {
+      continue;
+    }
+    auto& block_wise = dest_tensor->Qparams().second.block_wise;
+    if (block_wise.scales != nullptr) {
+      block_wise.scales = map_tensor(block_wise.scales);
+    }
+    if (block_wise.zero_points != nullptr) {
+      block_wise.zero_points = map_tensor(block_wise.zero_points);
+    }
+  }
+
+  for (const LiteRtOpT* src_op : src.Ops()) {
+    auto& dest_op = MakeClone(dest, *src_op);
+    for (const LiteRtTensorT* input : src_op->Inputs()) {
+      AttachInput(map_tensor(input), dest_op);
+    }
+    for (const LiteRtTensorT* output : src_op->Outputs()) {
+      AttachOutput(map_tensor(output), dest_op);
+    }
+  }
+  for (const LiteRtTensorT* input : src.Inputs()) {
+    dest.Inputs().push_back(map_tensor(input));
+  }
+  for (const LiteRtTensorT* output : src.Outputs()) {
+    dest.Outputs().push_back(map_tensor(output));
+  }
+  return &dest;
 }
 
 std::optional<LiteRtParamIndex> FindInput(const LiteRtOpT& op,
@@ -512,7 +796,14 @@ bool IsConstant(const LiteRtTensorT& tensor) {
       is_zero_sized = true;
     }
   }
-  const auto is_const = tensor.Weights().Buffer().Size() > 0 || is_zero_sized;
+  bool is_external = false;
+  if (auto ctx = tensor.Weights().GetBufferManager()->GetContext(
+          tensor.Weights().GetBufferId());
+      ctx && ctx->get().external.has_value()) {
+    is_external = true;
+  }
+  const auto is_const =
+      tensor.Weights().Buffer().Size() > 0 || is_zero_sized || is_external;
   ABSL_DCHECK(!is_const || tensor.DefiningOp() == nullptr)
       << "Constant tensors should not be defined by an op";
   return is_const;
@@ -520,6 +811,13 @@ bool IsConstant(const LiteRtTensorT& tensor) {
 // TODO: reuse this in cc api.
 bool IsSubgraphInput(const LiteRtTensorT& tensor) {
   return !IsConstant(tensor) && tensor.DefiningOp() == nullptr;
+}
+
+bool IsSubgraphOutput(const LiteRtTensorT& tensor) {
+  if (tensor.Subgraph() == nullptr) {
+    return false;
+  }
+  return FindOutput(*tensor.Subgraph(), tensor).has_value();
 }
 
 void AttachInput(LiteRtTensor tensor, LiteRtOpT& op) {
@@ -617,11 +915,22 @@ void Drop(LiteRtOpT& litert_op) {
   }
 }
 
+void MarkDead(LiteRtOpT& litert_op) {
+  Drop(litert_op);
+  ClearTflOptions(litert_op);
+  litert_op.ClearCustomOptions();
+}
+
 bool DCE(LiteRtSubgraphT& subgraph) {
   const auto ops_removed = subgraph.RemoveOpIf(IsOpDead);
 
   absl::flat_hash_set<const LiteRtTensorT*> referenced_tensors;
   for (const auto* tensor : subgraph.Tensors()) {
+    // A tensor this pass removes keeps nothing alive: the scales of a dead
+    // blockwise-quantized constant go with it.
+    if (IsTensorDead(*tensor) && !IsIO(subgraph, *tensor)) {
+      continue;
+    }
     if (tensor->Qparams().first == kLiteRtQuantizationBlockWise) {
       const auto& block_wise = tensor->Qparams().second.block_wise;
       if (block_wise.scales) {

@@ -43,13 +43,19 @@ std::vector<OpWrapper> BuildConv2dOp(
   // transpose filter
   TensorWrapper& filter_tensor = inputs[kFilterIndex];
   const std::vector<uint32_t>& filters_dims = filter_tensor.GetDimensions();
-  auto& filter_quant_params = filter_tensor.GetQuantParams();
+  auto filter_quant_params = filter_tensor.GetQuantParams();
   std::vector<std::uint32_t> permute_dims{filters_dims[1], filters_dims[2],
                                           filters_dims[3], filters_dims[0]};
   if (std::holds_alternative<AxisScaleOffsetQuantizeParamsWrapper>(
           filter_quant_params)) {
     auto& axis_quant_params =
         std::get<AxisScaleOffsetQuantizeParamsWrapper>(filter_quant_params);
+    const std::array<std::int32_t, 4> new_axis{3, 0, 1, 2};
+    axis_quant_params.SetAxis(new_axis[axis_quant_params.GetAxis()]);
+  } else if (std::holds_alternative<BwAxisScaleOffsetQuantizeParamsWrapper>(
+                 filter_quant_params)) {
+    auto& axis_quant_params =
+        std::get<BwAxisScaleOffsetQuantizeParamsWrapper>(filter_quant_params);
     const std::array<std::int32_t, 4> new_axis{3, 0, 1, 2};
     axis_quant_params.SetAxis(new_axis[axis_quant_params.GetAxis()]);
   }
@@ -77,8 +83,8 @@ std::vector<OpWrapper> BuildConv2dOp(
         filter_tensor.GetDataType(), filter_quant_params, permute_dims,
         filter_bytes, transpose_weight_uint8.data()));
   } else {
-    transposed_filter_tensor =
-        &(tensor_pool.CloneNativeTensorFrom(filter_tensor, permute_dims));
+    transposed_filter_tensor = &(tensor_pool.CloneNativeTensorFrom(
+        filter_tensor, filter_quant_params, permute_dims));
 
     const std::vector<std::uint32_t> permute_shape{4};
     const std::array<std::uint32_t, 4> permute_data{kHeightIndex, kWidthIndex,
@@ -101,10 +107,6 @@ std::vector<OpWrapper> BuildConv2dOp(
   conv_op.AddInputTensor(*transposed_filter_tensor);
   if (inputs.size() - 1 >= kBiasIndex) {
     TensorWrapper& bias_tensor = inputs[kBiasIndex];
-    // QNN only support per-tensor quant for bias,
-    // and the scale and offset are both zero.
-    bias_tensor.ConvertAxisScaleOffsetToScaleOffset();
-
     if (use_int64_bias_as_int32 && bias_tensor.IsTensorStatic() &&
         bias_tensor.GetDataType() == QNN_DATATYPE_INT_64) {
       auto* converted_bias_tensor =
@@ -130,15 +132,6 @@ std::vector<OpWrapper> BuildConv2dOp(
       stride_data.data());
   conv_op.AddTensorParam(QNN_OP_CONV_2D_PARAM_STRIDE, stride_tensor);
 
-  // dilation param
-  const std::array<std::uint32_t, 2> dilation_data{dilation_h, dilation_w};
-  const std::vector<std::uint32_t> dilation_shape{2};
-  auto& dilation_tensor = tensor_pool.CreateStaticTensor(
-      QNN_DATATYPE_UINT_32, QuantizeParamsWrapperVariant{}, dilation_shape,
-      sizeof(decltype(dilation_data)::value_type) * dilation_data.size(),
-      dilation_data.data());
-  conv_op.AddTensorParam(QNN_OP_CONV_2D_PARAM_DILATION, dilation_tensor);
-
   // padding param
   const auto [padding_before_height, padding_after_height] =
       ComputePaddingBeforeAfter(input_tensor.GetDimension(kHeightIndex),
@@ -157,6 +150,15 @@ std::vector<OpWrapper> BuildConv2dOp(
       sizeof(decltype(padding_data)::value_type) * padding_data.size(),
       padding_data.data());
   conv_op.AddTensorParam(QNN_OP_CONV_2D_PARAM_PAD_AMOUNT, padding_tensor);
+
+  // dilation param
+  const std::array<std::uint32_t, 2> dilation_data{dilation_h, dilation_w};
+  const std::vector<std::uint32_t> dilation_shape{2};
+  auto& dilation_tensor = tensor_pool.CreateStaticTensor(
+      QNN_DATATYPE_UINT_32, QuantizeParamsWrapperVariant{}, dilation_shape,
+      sizeof(decltype(dilation_data)::value_type) * dilation_data.size(),
+      dilation_data.data());
+  conv_op.AddTensorParam(QNN_OP_CONV_2D_PARAM_DILATION, dilation_tensor);
 
   // group param
   if ((input_tensor.GetDimension(kChannelIndex) %

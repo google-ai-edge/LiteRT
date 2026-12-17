@@ -15,16 +15,30 @@
 #ifndef THIRD_PARTY_ODML_LITERT_EXTERNAL_WEIGHT_EXTERNAL_WEIGHT_LOADER_LITERT_H_
 #define THIRD_PARTY_ODML_LITERT_EXTERNAL_WEIGHT_EXTERNAL_WEIGHT_LOADER_LITERT_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 
-#include "absl/status/status.h"  // from @com_google_absl
-#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
+#if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
+#include "absl/status/status.h"  // from @com_google_absl
+// copybara:comment_begin
+#include <webgpu/webgpu_cpp.h>
+// copybara:comment_end
+// copybara:uncomment_begin
+// #include "ml_drift/webgpu/webgpu_headers.h"  // from @ml_drift
+// copybara:uncomment_end
+#else
+namespace wgpu {
+class Buffer;
+class Queue;
+}  // namespace wgpu
+#endif  // defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
 #include "litert/cc/internal/scoped_weight_source.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -75,8 +89,11 @@ using LiteRtTensorBufferPtr =
 struct WeightInfo {
   // The ID of the external buffer that contains the tensor data.
   uint32_t external_buffer_id;
-  // The packing format of the tensor data.
-  absl::string_view packing;
+  // The packing format of the tensor data as a NULL-terminated string for ABI
+  // stability. Never null. An empty string means no packing was specified.
+  // Points into the model flatbuffer (or static storage), so it remains valid
+  // for the lifetime of the `WeightLoader`.
+  const char* packing = "";
 };
 
 // A request to access the data of an external weight tensor.
@@ -92,6 +109,10 @@ struct WeightAccessRequest {
 struct WeightAccess;
 
 // An abstract class that defines the interface for loading external weights.
+//
+// Instances of this class are handed to dynamically loaded accelerators (e.g.
+// prebuilt GPU accelerator shared libraries), so its virtual methods must be
+// ABI-stable.
 class WeightLoader {
  public:
   virtual ~WeightLoader() = default;
@@ -104,12 +125,12 @@ class WeightLoader {
   // `SetExternalWeightByBuffer`. The `request` parameter specifies how the
   // data should be accessed (e.g., on the CPU or on an OpenCL device). The
   // `env` parameter is the LiteRT environment.
-  virtual absl::Status PrepareAccess(const WeightAccessRequest& request,
+  virtual LiteRtStatus PrepareAccess(const WeightAccessRequest& request,
                                      LiteRtEnvironmentT* env) = 0;
 
   // Prepares access to one external weight tensor. This is used by delegates
   // that only need a CPU mapping while a specific tensor is being uploaded.
-  virtual absl::Status PrepareAccessForBuffer(
+  virtual LiteRtStatus PrepareAccessForBuffer(
       uint32_t external_buffer_id, const WeightAccessRequest& request,
       LiteRtEnvironmentT* env) = 0;
 
@@ -125,7 +146,7 @@ class WeightLoader {
 
   // Sets the external weight tensor with the given buffer ID. The `access`
   // parameter provides access to the tensor data.
-  virtual absl::Status SetExternalWeightByBuffer(uint32_t external_buffer_id,
+  virtual LiteRtStatus SetExternalWeightByBuffer(uint32_t external_buffer_id,
                                                  WeightAccess access) = 0;
 
   // Gets access to the data of the external weight tensor with the given
@@ -133,14 +154,22 @@ class WeightLoader {
   virtual const WeightAccess* GetExternalWeightByBuffer(
       uint32_t external_buffer_id) const = 0;
 
+#if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
+  virtual LiteRtStatus UploadWeightsOnWeb(
+      const wgpu::Queue& queue,
+      const absl::flat_hash_map<int, wgpu::Buffer>& tfl_id_to_wgpu_buffer) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+#endif  // defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
+
   // Marks the host mapping for the external weight tensor as discardable.
-  virtual absl::Status DiscardExternalWeightByBuffer(
+  virtual LiteRtStatus DiscardExternalWeightByBuffer(
       uint32_t external_buffer_id) = 0;
 
   // Releases the prepared host/device access for one external weight tensor.
   // Callers must only use this after all consumers have finished reading the
   // data returned by GetExternalWeightByBuffer().
-  virtual absl::Status ReleaseExternalWeightByBuffer(
+  virtual LiteRtStatus ReleaseExternalWeightByBuffer(
       uint32_t external_buffer_id) = 0;
 };
 
@@ -174,15 +203,86 @@ struct WeightAccess {
   LiteRtTensorBufferPtr device_tensor_buffer;
 };
 
+// Map from group ID (string) to weight data in host memory.
+using WeightInMemoryMap =
+    absl::flat_hash_map<std::string, absl::Span<const std::byte>>;
+
+// Uploads the external weights of one model to WebGPU buffers on the web. Only
+// defined in web builds with WebGPU support; see below.
+class WebWeightUploader;
+
 // Creates a `WeightLoader` instance from a TFLite model flatbuffer.
-// The `flatbuffer` parameter is the TFLite model flatbuffer. The
-// `model_directory` parameter is the directory where the external weight files
-// are located. If `model_directory` is not specified, treat the group path
-// as the absolute path.
+// - flatbuffer: the TFLite model flatbuffer.
+// - model_directory: the directory where the external weight files are located.
+//     If not specified, treat the group path as the absolute path.
+// - scoped_weight_source: a `ScopedWeightSource` instance that owns the
+//     external weight files.
+// - weight_in_memory_map: a map from group ID to weight data in host memory.
+//     If specified, the `WeightLoader` will use the weight data in the map
+//     in addition to the external weight files.
+// - web_weight_uploader: uploads the weights that are not in host memory to
+//     WebGPU buffers on the web. If not specified, the callback registered with
+//     `RegisterWebWeightUploadCallback()` is used instead. Ignored unless built
+//     for the web with WebGPU support.
 std::unique_ptr<WeightLoader> CreateLiteRtWeightLoader(
     LiteRtRuntimeContext* runtime_context, const tflite::Model* flatbuffer,
     std::optional<std::string> model_directory = std::nullopt,
-    std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source = nullptr);
+    std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source = nullptr,
+    const WeightInMemoryMap* weight_in_memory_map = nullptr,
+    std::shared_ptr<WebWeightUploader> web_weight_uploader = nullptr);
+
+#if !defined(_WIN32)
+// Test-only factory that overrides whether 64-bit POSIX shares one contiguous
+// mmap per external weight group (default: enabled on 64-bit Apple platforms).
+std::unique_ptr<WeightLoader> CreateLiteRtWeightLoaderForTesting(
+    LiteRtRuntimeContext* runtime_context, const tflite::Model* flatbuffer,
+    std::optional<std::string> model_directory,
+    std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source,
+    bool use_shared_group_mmap);
+#endif  // !defined(_WIN32)
+
+#if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
+struct WebWeightUploadRequest {
+  int tfl_id;
+  wgpu::Buffer buffer;
+  uint64_t offset;
+  uint64_t length;
+
+  bool operator==(const WebWeightUploadRequest& other) const {
+    return tfl_id == other.tfl_id && buffer.Get() == other.buffer.Get() &&
+           offset == other.offset && length == other.length;
+  }
+};
+
+using WebWeightUploadCallback =
+    absl::Status (*)(const wgpu::Queue& queue,
+                     absl::Span<const WebWeightUploadRequest> requests);
+
+// Registers the process-wide callback that uploads the external weights which
+// are not in host memory to WebGPU buffers, for models compiled without a
+// `WebWeightUploader`.
+void RegisterWebWeightUploadCallback(WebWeightUploadCallback callback);
+
+// Uploads the external weights of one model to WebGPU buffers on the web, for
+// the weights that are not in host memory (e.g. because they are streamed).
+//
+// Unlike the callback registered with `RegisterWebWeightUploadCallback()`, an
+// uploader is set per model being compiled (see
+// `litert::Options::SetWebWeightUploader()`), so it can read the weights of
+// that particular model without relying on global state.
+class WebWeightUploader {
+ public:
+  virtual ~WebWeightUploader() = default;
+
+  // Writes the `length` bytes at `offset` in the model's external weights to
+  // the start of `buffer`, using `queue`, for each request. The requests are
+  // in no particular order. WebGPU requires the size of each write to be a
+  // multiple of 4 bytes.
+  virtual absl::Status Upload(
+      const wgpu::Queue& queue,
+      absl::Span<const WebWeightUploadRequest> requests) = 0;
+};
+#endif  // defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
 
 }  // namespace weight_loader
 

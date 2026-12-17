@@ -18,19 +18,19 @@
 #include "litert/vendors/qualcomm/qnn_manager.h"
 
 #include <stdlib.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <array>
-#include <charconv>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <vector>
 
-#include "GPU/QnnGpuContext.h"  // from @qairt
-#include "HTP/QnnHtpContext.h"  // from @qairt
 #include "HTP/QnnHtpProfile.h"  // from @qairt
 #include "QnnCommon.h"  // from @qairt
 #include "QnnContext.h"  // from @qairt
@@ -49,16 +49,17 @@
 #include "litert/cc/internal/litert_shared_library.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/dynamic_loading.h"
 #include "litert/core/filesystem.h"
 #include "litert/vendors/qualcomm/common.h"
 #include "litert/vendors/qualcomm/core/backends/dsp_backend.h"
 #include "litert/vendors/qualcomm/core/backends/gpu_backend.h"
 #include "litert/vendors/qualcomm/core/backends/htp_backend.h"
 #include "litert/vendors/qualcomm/core/backends/ir_backend.h"
+#include "litert/vendors/qualcomm/core/backends/lpai_backend.h"
+#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/core/op_code.h"
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
+#include "litert/vendors/qualcomm/core/utils/miscs.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
 #include "litert/vendors/qualcomm/qnn_saver_utils.h"
 
@@ -133,34 +134,67 @@ Expected<absl::Span<const QnnSystemInterface_t*>> LoadSystemProvidersFromLib(
 
 }  // namespace
 
-QnnManager::~QnnManager() = default;
+LiteRtStatus QnnManager::LoadSharedLibHelper(absl::string_view path,
+                                             bool needs_global_symbols,
+                                             SharedLibrary& out_lib) {
+  const auto rtld_flags = GetRtldFlags(needs_global_symbols);
+
+  // 1. Try explicit qnn_lib_dir from Options
+  if (!options_.GetQnnLibDir().empty()) {
+    std::string resolved_path =
+        litert::internal::Join({options_.GetQnnLibDir(), path});
+    LITERT_LOG(LITERT_INFO, "Loading qnn shared library from \"%s\"",
+               resolved_path.c_str());
+    auto lib_or = SharedLibrary::Load(resolved_path, rtld_flags);
+    if (lib_or) {
+      out_lib = std::move(lib_or.Value());
+      return kLiteRtStatusOk;
+    }
+    LITERT_LOG(LITERT_INFO, "Falling back from qnn_lib_dir to loading \"%s\"",
+               path.data());
+  }
+
+  // 2. Try shared_library_dir_ (plugin directory)
+  if (shared_library_dir_ && !shared_library_dir_->empty() &&
+      *shared_library_dir_ != options_.GetQnnLibDir()) {
+    std::string resolved_path =
+        litert::internal::Join({*shared_library_dir_, path});
+    LITERT_LOG(LITERT_INFO, "Loading qnn shared library from \"%s\"",
+               resolved_path.c_str());
+    auto lib_or = SharedLibrary::Load(resolved_path, rtld_flags);
+    if (lib_or) {
+      out_lib = std::move(lib_or.Value());
+      return kLiteRtStatusOk;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "Falling back from shared_library_dir to loading \"%s\"",
+               path.data());
+  }
+
+  // 3. Fallback to path directly (system loader paths)
+  LITERT_LOG(LITERT_INFO, "Loading qnn shared library from \"%s\"",
+             path.data());
+  auto lib_or = SharedLibrary::Load(path, rtld_flags);
+  if (!lib_or) {
+    LITERT_LOG(LITERT_ERROR,
+               "Failed to load qnn shared library from \"%s\": %s", path.data(),
+               lib_or.Error().Message().data());
+    return lib_or.Error().Status();
+  }
+  out_lib = std::move(lib_or.Value());
+  return kLiteRtStatusOk;
+}
 
 LiteRtStatus QnnManager::LoadLib(absl::string_view path) {
   auto saver_output_dir = options_.GetSaverOutputDir();
   const bool needs_global_symbols = !options_.GetCustomOpPackage().name.empty();
   if (saver_output_dir.empty()) {
-    LITERT_LOG(LITERT_INFO, "Loading qnn shared library from \"%s\"",
-               path.data());
-    auto lib_or = SharedLibrary::Load(path, GetRtldFlags(needs_global_symbols));
-    if (!lib_or) {
-      LITERT_LOG(LITERT_ERROR,
-                 "Failed to load qnn shared library from \"%s\": %s",
-                 path.data(), lib_or.Error().Message().data());
-      return lib_or.Error().Status();
-    }
-    lib_ = std::move(lib_or.Value());
+    LITERT_RETURN_IF_ERROR(
+        LoadSharedLibHelper(path, needs_global_symbols, lib_));
   } else {
     path = kSaverLibraryName;
-    LITERT_LOG(LITERT_INFO, "Loading qnn shared library from \"%s\"",
-               path.data());
-    auto lib_or = SharedLibrary::Load(path, GetRtldFlags(needs_global_symbols));
-    if (!lib_or) {
-      LITERT_LOG(LITERT_ERROR,
-                 "Failed to load qnn shared library from \"%s\": %s",
-                 path.data(), lib_or.Error().Message().data());
-      return lib_or.Error().Status();
-    }
-    lib_ = std::move(lib_or.Value());
+    LITERT_RETURN_IF_ERROR(
+        LoadSharedLibHelper(path, needs_global_symbols, lib_));
     LITERT_RETURN_IF_ERROR(InitSaver(lib_, saver_output_dir));
   }
   LITERT_LOG(LITERT_INFO, "Loaded qnn shared library", "");
@@ -169,32 +203,7 @@ LiteRtStatus QnnManager::LoadLib(absl::string_view path) {
 
 LiteRtStatus QnnManager::LoadSystemLib(absl::string_view path) {
   const bool needs_global_symbols = !options_.GetCustomOpPackage().name.empty();
-  if (shared_library_dir_) {
-    std::string resolved_path =
-        litert::internal::Join({*shared_library_dir_, path});
-    LITERT_LOG(LITERT_INFO, "Loading qnn system shared library from \"%s\"",
-               resolved_path.c_str());
-    auto lib_system_or =
-        SharedLibrary::Load(resolved_path, GetRtldFlags(needs_global_symbols));
-    if (lib_system_or) {
-      lib_system_ = std::move(lib_system_or.Value());
-      return kLiteRtStatusOk;
-    }
-    LITERT_LOG(LITERT_INFO,
-               "Falling back to loading qnn system shared library from \"%s\"",
-               path.data());
-  }
-  LITERT_LOG(LITERT_INFO, "Loading qnn system shared library from \"%s\"",
-             path.data());
-
-  auto lib_system_or =
-      SharedLibrary::Load(path, GetRtldFlags(needs_global_symbols));
-  if (!lib_system_or) {
-    LITERT_LOG(LITERT_ERROR, "%s", lib_system_or.Error().Message().data());
-    return lib_system_or.Error().Status();
-  }
-  lib_system_ = std::move(lib_system_or.Value());
-  return kLiteRtStatusOk;
+  return LoadSharedLibHelper(path, needs_global_symbols, lib_system_);
 }
 
 const QnnApi* QnnManager::Api() const {
@@ -401,10 +410,12 @@ LiteRtStatus QnnManager::GenerateContextBinary(
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus QnnManager::ValidateOp(::qnn::OpWrapper& op) {
+LiteRtStatus QnnManager::ValidateOp(::qnn::QnnBackend& qnn_backend,
+                                    ::qnn::OpWrapper& op) {
   // TODO(jiunkaiy): Remove version check and break backward compatibility when
   // acceptable.
   const auto sdk_version = GetSdkVersion();
+  using ::qnn::SdkVersion;
   // Bypass RmsNorm OP validation.
   if (SdkVersion{2, 35, 0} <= sdk_version &&
       sdk_version < SdkVersion{2, 37, 0} &&
@@ -442,95 +453,89 @@ LiteRtStatus QnnManager::ValidateOp(::qnn::OpWrapper& op) {
         "SDK version is in [2.35.0, 2.37.0); Split OP validation is bypassed.");
     return kLiteRtStatusOk;
   }
+
+  // Bypass StridedSlice OP validation.
+  if (sdk_version < SdkVersion{2, 52, 0} &&
+      op.IsOpCode(::qnn::QnnOpCode::kStridedSlice) &&
+      op.GetInputTensor(0).GetDataType() == QNN_DATATYPE_BOOL_8 &&
+      op.GetOutputTensor(0).GetDataType() == QNN_DATATYPE_BOOL_8) {
+    LITERT_LOG(LITERT_WARNING,
+               "SDK version is earlier than 2.52.0; bool StridedSlice OP "
+               "validation is bypassed.");
+    return kLiteRtStatusOk;
+  }
+
+  if (op.IsOpCode(::qnn::QnnOpCode::kFullyConnected) &&
+      op.GetInputTensor(0).IsQuantI8() && op.GetInputTensor(1).IsQuantI8() &&
+      op.GetInputTensor(1).IsQuantBitwidth(::qnn::kQuantBitWidth2) &&
+      op.GetOutputTensor(0).IsQuantI8() &&
+      SdkVersion{2, 47, 0} <= sdk_version &&
+      sdk_version < SdkVersion{2, 49, 0}) {
+    LITERT_LOG(LITERT_WARNING,
+               "SDK version is in [2.47.0, 2.49.0); A8W2 FC OP validation is "
+               "bypassed.");
+    return kLiteRtStatusOk;
+  }
+
   const auto op_config = op.GetOpConfig();
-  if (Qnn_ErrorHandle_t error =
-          Api()->backendValidateOpConfig(BackendHandle(), op_config);
+  if (Qnn_ErrorHandle_t error = Api()->backendValidateOpConfig(
+          qnn_backend.GetBackendHandle(), op_config);
       QNN_SUCCESS != error) {
-    LITERT_LOG(LITERT_ERROR, "Failed to validate op %s\n, error: %lld",
-               op_config.v1.name, static_cast<long long>(error));
+    // Detailed message on the failure path only: which op failed, the QNN
+    // error code, and every operand's dtype / dims / quantization kind.
+    LITERT_LOG(
+        LITERT_ERROR,
+        "\nQNN op validation failed: %s\n"
+        "  QNN error=%lld. See the QNN validator log lines above for the "
+        "specific reason.",
+        op.ToString().c_str(), static_cast<long long>(error));
     return kLiteRtStatusErrorInvalidLegalization;
   }
 
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus QnnManager::RegisterOpPackage(
-    const std::string& package_path, const std::string& interface_provider,
-    const std::string& target) {
-  if (options_.GetBackendType() == ::qnn::BackendType::kIrBackend) {
-    LITERT_LOG(LITERT_INFO,
-               "Custom op package is not supported in IrBackend. Ignore.");
-    return kLiteRtStatusOk;
-  }
-
-  if (auto status = Api()->backendRegisterOpPackage(
-          backend_->GetBackendHandle(), package_path.c_str(),
-          interface_provider.c_str(), target.c_str());
-      status != QNN_SUCCESS) {
-    LITERT_LOG(LITERT_ERROR, "Failed to register op package. Error code: %d",
-               status);
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
-
-  LITERT_LOG(LITERT_INFO, "Op package loaded successfully.");
-  return kLiteRtStatusOk;
-}
-
 LiteRtStatus QnnManager::Init(std::optional<std::string> shared_library_dir,
-                              std::optional<::qnn::SocInfo> soc_info,
                               const ::qnn::Options& options) {
   shared_library_dir_ = shared_library_dir;
   options_ = options;
   auto backend_type = options_.GetBackendType();
 
-  // If shared_library_dir is provided, add it to the path as it may contain
-  // libs to be loaded.
-  // TOOD: This should probably be done upstream in litert_dispatch.
-  if (shared_library_dir) {
-    LITERT_LOG(LITERT_INFO, "Adding shared library dir to path: %s",
-               shared_library_dir->c_str());
+  // Determine ADSP library directory:
+  // 1. Explicit dsp_skel_dir from options
+  // 2. Explicit qnn_lib_dir from options
+  // 3. Fallback shared_library_dir (plugin dir)
+  std::string adsp_dir;
+  if (!options_.GetDspSkelDir().empty()) {
+    adsp_dir = std::string(options_.GetDspSkelDir());
+  } else if (!options_.GetQnnLibDir().empty()) {
+    adsp_dir = std::string(options_.GetQnnLibDir());
+  } else if (shared_library_dir.has_value() && !shared_library_dir->empty()) {
+    adsp_dir = *shared_library_dir;
+  }
 
-    // Always overwrite the environment variable as we want to use the
-    // provided library paths only.
+  if (!adsp_dir.empty()) {
+    LITERT_LOG(LITERT_INFO, "Configuring ADSP_LIBRARY_PATH with dir: %s",
+               adsp_dir.c_str());
     static constexpr char kAdsp[] = "ADSP_LIBRARY_PATH";
     const char* adsp_library_path = getenv(kAdsp);
-    if (adsp_library_path == nullptr) {
-      LITERT_RETURN_IF_ERROR(SetEnvVar(kAdsp, shared_library_dir->c_str()));
+    if (adsp_library_path == nullptr || adsp_library_path[0] == '\0') {
+      LITERT_RETURN_IF_ERROR(SetEnvVar(kAdsp, adsp_dir.c_str()));
     } else {
       bool found = false;
       for (absl::string_view part : absl::StrSplit(adsp_library_path, ';')) {
-        if (part == shared_library_dir.value()) {
+        if (part == adsp_dir) {
           found = true;
           break;
         }
       }
       if (!found) {
         auto new_adsp_library_path =
-            absl::StrCat(shared_library_dir.value(), ";", adsp_library_path);
+            absl::StrCat(adsp_dir, ";", adsp_library_path);
         LITERT_RETURN_IF_ERROR(SetEnvVar(kAdsp, new_adsp_library_path.c_str()));
       }
     }
     LITERT_LOG(LITERT_DEBUG, "ADSP_LIBRARY_PATH: %s", getenv(kAdsp));
-
-    const char* lib_name = nullptr;
-    switch (backend_type) {
-      case ::qnn::BackendType::kHtpBackend:
-        lib_name = ::qnn::HtpBackend::GetLibraryName();
-        break;
-      case ::qnn::BackendType::kIrBackend:
-        lib_name = ::qnn::IrBackend::GetLibraryName();
-        break;
-      case ::qnn::BackendType::kDspBackend:
-        lib_name = ::qnn::DspBackend::GetLibraryName();
-        break;
-      default:
-        break;
-    }
-
-    if (lib_name) {
-      // TODO: Put dynamic loading module in cc or vendor/cc.
-      litert::internal::PutLibOnLdPath(*shared_library_dir, lib_name);
-    }
   }
 
   LITERT_RETURN_IF_ERROR(LoadSystemLib(kLibQnnSystemSo));
@@ -541,42 +546,30 @@ LiteRtStatus QnnManager::Init(std::optional<std::string> shared_library_dir,
       LITERT_RETURN_IF_ERROR(LoadLib(::qnn::GpuBackend::GetLibraryName()));
       LITERT_RETURN_IF_ERROR(
           ResolveApi(::qnn::GpuBackend::GetExpectedBackendVersion()));
-
-      backend_ = std::make_unique<::qnn::GpuBackend>(Api());
-      LITERT_RETURN_IF_ERROR(backend_->Init(options_, std::nullopt));
-
       break;
     }
     case ::qnn::BackendType::kHtpBackend: {
       LITERT_RETURN_IF_ERROR(LoadLib(::qnn::HtpBackend::GetLibraryName()));
       LITERT_RETURN_IF_ERROR(
           ResolveApi(::qnn::HtpBackend::GetExpectedBackendVersion()));
-
-      auto htp_backend = std::make_unique<::qnn::HtpBackend>(Api());
-      LITERT_RETURN_IF_ERROR(htp_backend->Init(options_, soc_info));
-      soc_info_ = htp_backend->GetSocInfo();
-      backend_ = std::move(htp_backend);
-
       break;
     }
     case ::qnn::BackendType::kIrBackend: {
       LITERT_RETURN_IF_ERROR(LoadLib(::qnn::IrBackend::GetLibraryName()));
       LITERT_RETURN_IF_ERROR(
           ResolveApi(::qnn::IrBackend::GetExpectedBackendVersion()));
-
-      backend_ = std::make_unique<::qnn::IrBackend>(Api());
-      LITERT_RETURN_IF_ERROR(backend_->Init(options_, std::nullopt));
-
       break;
     }
     case ::qnn::BackendType::kDspBackend: {
       LITERT_RETURN_IF_ERROR(LoadLib(::qnn::DspBackend::GetLibraryName()));
       LITERT_RETURN_IF_ERROR(
           ResolveApi(::qnn::DspBackend::GetExpectedBackendVersion()));
-
-      backend_ = std::make_unique<::qnn::DspBackend>(Api());
-      LITERT_RETURN_IF_ERROR(backend_->Init(options_, soc_info));
-
+      break;
+    }
+    case ::qnn::BackendType::kLpaiBackend: {
+      LITERT_RETURN_IF_ERROR(LoadLib(::qnn::LpaiBackend::GetLibraryName()));
+      LITERT_RETURN_IF_ERROR(
+          ResolveApi(::qnn::LpaiBackend::GetExpectedBackendVersion()));
       break;
     }
     default: {
@@ -589,7 +582,12 @@ LiteRtStatus QnnManager::Init(std::optional<std::string> shared_library_dir,
   // Get SDK version from build ID.
   const char* build_id;
   Api()->backendGetBuildId(&build_id);
-  LITERT_ASSIGN_OR_RETURN(sdk_version_, ParseSdkVersion(build_id));
+  auto parsed_version = ::qnn::ParseSdkVersion(build_id);
+  if (!parsed_version) {
+    LITERT_LOG(LITERT_ERROR, "Failed to parse build ID", "");
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  sdk_version_ = *parsed_version;
   return kLiteRtStatusOk;
 }
 
@@ -607,15 +605,17 @@ QnnManager::CreateSystemContextHandle() {
 }
 
 Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
-    absl::Span<const QnnContext_Config_t*> configs,
+    ::qnn::QnnBackend& qnn_backend,
+    absl::Span<const QnnContext_Config_t* const> configs,
     ::qnn::Profiling profiling_level) {
+  auto* qnn_configs = const_cast<const QnnContext_Config_t**>(configs.data());
   Qnn_ContextHandle_t context_handle;
   if (auto status = Api()->contextCreate(
-          BackendHandle(), DeviceHandle(),
+          qnn_backend.GetBackendHandle(), qnn_backend.GetDeviceHandle(),
           // `configs` should be null-terminated. For empty `configs`, most
           // backend libraries accept nullptr so we use nullptr directly instead
           // of a array which contains only one nullptr.
-          configs.size() <= 1 ? nullptr : configs.data(), &context_handle);
+          configs.size() <= 1 ? nullptr : qnn_configs, &context_handle);
       status != QNN_SUCCESS) {
     LITERT_LOG(LITERT_ERROR, "Failed to create QNN context: %d", status);
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
@@ -636,8 +636,8 @@ Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
   } else if (profiling_level == ::qnn::Profiling::kOptrace) {
     profiling = QNN_PROFILE_LEVEL_DETAILED;
   }
-  if (auto status =
-          Api()->profileCreate(BackendHandle(), profiling, &profile_handle);
+  if (auto status = Api()->profileCreate(qnn_backend.GetBackendHandle(),
+                                         profiling, &profile_handle);
       status != QNN_SUCCESS) {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "Failed to create profile handle");
@@ -661,17 +661,59 @@ Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
 }
 
 Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
-    absl::Span<const QnnContext_Config_t*> configs,
+    ::qnn::QnnBackend& qnn_backend,
+    absl::Span<const QnnContext_Config_t* const> configs,
     absl::Span<const uint8_t> bytecode, Qnn_ProfileHandle_t profile_handle) {
+#if !defined(_WIN32)
+  const int64_t page_size = sysconf(_SC_PAGESIZE);
+  uintptr_t aligned_start = 0;
+  uintptr_t aligned_end = 0;
+  if (page_size > 0 && !bytecode.empty()) {
+    const uintptr_t mask = static_cast<uintptr_t>(page_size) - 1;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(bytecode.data());
+    const uintptr_t end = start + bytecode.size();
+    aligned_start = (start + mask) & ~mask;
+    aligned_end = end & ~mask;
+#if defined(MADV_NOHUGEPAGE)
+    const uintptr_t outer_start = start & ~mask;
+    const uintptr_t outer_end = (end + mask) & ~mask;
+    if (outer_end > outer_start) {
+      madvise(reinterpret_cast<void*>(outer_start), outer_end - outer_start,
+              MADV_NOHUGEPAGE);
+    }
+#endif
+  }
+#endif
+
+  auto* qnn_configs = const_cast<const QnnContext_Config_t**>(configs.data());
   Qnn_ContextHandle_t context_handle;
-  if (auto status = Api()->contextCreateFromBinary(
-          BackendHandle(), DeviceHandle(), configs.data(), bytecode.data(),
-          bytecode.size(), &context_handle, profile_handle);
-      status != QNN_SUCCESS) {
+  const bool vote_during_load =
+      options_.GetBackendType() == ::qnn::BackendType::kHtpBackend &&
+      options_.GetHtpPerfCtrlMode() == ::qnn::HtpPerfCtrlMode::kAuto &&
+      options_.GetHtpPerformanceMode() != ::qnn::HtpPerformanceMode::kDefault;
+  if (vote_during_load) {
+    qnn_backend.UpVote();
+  }
+  const Qnn_ErrorHandle_t status = Api()->contextCreateFromBinary(
+      qnn_backend.GetBackendHandle(), qnn_backend.GetDeviceHandle(),
+      qnn_configs, bytecode.data(), bytecode.size(), &context_handle,
+      profile_handle);
+  if (vote_during_load) {
+    qnn_backend.ScheduleDownVote();
+  }
+  if (status != QNN_SUCCESS) {
     LITERT_LOG(LITERT_ERROR, "Failed to create QNN context: %d", status);
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "Failed to create QNN context");
   }
+
+#if !defined(_WIN32)
+  if (aligned_end > aligned_start) {
+    madvise(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start,
+            MADV_DONTNEED);
+  }
+#endif
+
   auto context_deleter = Api()->contextFree;
   auto profile_deleter = Api()->profileFree;
   return ContextHandle{context_handle, profile_handle, context_deleter,
@@ -680,98 +722,13 @@ Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
 
 Expected<QnnManager::Ptr> QnnManager::Create(
     const ::qnn::Options& options,
-    std::optional<std::string> shared_library_dir,
-    std::optional<::qnn::SocInfo> soc_info) {
+    std::optional<std::string> shared_library_dir) {
   Ptr qnn_manager(new QnnManager);
-  if (auto status = qnn_manager->Init(shared_library_dir, soc_info, options);
+  if (auto status = qnn_manager->Init(shared_library_dir, options);
       status != kLiteRtStatusOk) {
     return Unexpected(status, "Failed to set up QNN manager");
   }
   return qnn_manager;
-}
-
-absl::Span<const QnnContext_Config_t*> QnnManager::DefaultContextConfigs() {
-  static const QnnContext_Config_t* configs[] = {nullptr};
-  return absl::MakeSpan(configs);
-}
-
-absl::Span<const QnnContext_Config_t*>
-QnnManager::WeightSharingContextConfigs() {
-  static QnnHtpContext_CustomConfig_t customConfig =
-      QNN_HTP_CONTEXT_CUSTOM_CONFIG_INIT;
-  customConfig.option = QNN_HTP_CONTEXT_CONFIG_OPTION_WEIGHT_SHARING_ENABLED;
-  customConfig.weightSharingEnabled = true;
-  static QnnContext_Config_t contextConfig = QNN_CONTEXT_CONFIG_INIT;
-  contextConfig.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
-  contextConfig.customConfig = &customConfig;
-  static const QnnContext_Config_t* configs[2] = {&contextConfig, nullptr};
-  return absl::MakeSpan(configs);
-}
-
-Expected<SdkVersion> QnnManager::ParseSdkVersion(const char* build_id) {
-  // A generic error to be returned on any parsing failure.
-  const auto parsing_error =
-      Unexpected(kLiteRtStatusErrorRuntimeFailure, "Failed to parse build ID");
-
-  std::string_view version_str = build_id;
-  if (!build_id) return parsing_error;
-
-  // Check for and remove the 'v' prefix.
-  if (version_str.empty() || version_str.front() != 'v') {
-    return parsing_error;
-  }
-  version_str.remove_prefix(1);
-
-  SdkVersion version{};
-  const char* current = version_str.data();
-  const char* const end = version_str.data() + version_str.size();
-
-  auto parse_component = [&current, &end](int& component) {
-    auto [ptr, ec] = std::from_chars(current, end, component);
-    if (ec != std::errc()) {
-      return false;
-    }
-    current = ptr;
-    return true;
-  };
-
-  // Parse major, minor, and patch versions, checking for dots in between.
-  if (!parse_component(version.major)) return parsing_error;
-
-  if (current == end || *current++ != '.') return parsing_error;
-  if (!parse_component(version.minor)) return parsing_error;
-
-  if (current == end || *current++ != '.') return parsing_error;
-  if (!parse_component(version.patch)) return parsing_error;
-
-  return version;
-}
-
-absl::Span<const QnnContext_Config_t*> QnnManager::GpuPerformanceContextConfigs(
-    ::qnn::GpuPerformanceMode performance_mode) {
-  static QnnGpuContext_CustomConfig_t customConfig =
-      QNN_GPU_CONTEXT_CUSTOM_CONFIG_INIT;
-  customConfig.option = QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT;
-  switch (performance_mode) {
-    case ::qnn::GpuPerformanceMode::kHigh:
-      customConfig.perfHint = QNN_GPU_CONTEXT_PERF_HINT_HIGH;
-      break;
-    case ::qnn::GpuPerformanceMode::kNormal:
-      customConfig.perfHint = QNN_GPU_CONTEXT_PERF_HINT_NORMAL;
-      break;
-    case ::qnn::GpuPerformanceMode::kLow:
-      customConfig.perfHint = QNN_GPU_CONTEXT_PERF_HINT_LOW;
-      break;
-    case ::qnn::GpuPerformanceMode::kDefault:
-    default:
-      return DefaultContextConfigs();
-  }
-
-  static QnnContext_Config_t contextConfig = QNN_CONTEXT_CONFIG_INIT;
-  contextConfig.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
-  contextConfig.customConfig = &customConfig;
-  static const QnnContext_Config_t* configs[2] = {&contextConfig, nullptr};
-  return absl::MakeSpan(configs);
 }
 
 };  // namespace litert::qnn

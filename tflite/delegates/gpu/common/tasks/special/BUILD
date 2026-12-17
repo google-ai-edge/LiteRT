@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("//tflite/delegates/gpu:build_defs.bzl", "gtest_main_no_heapcheck_deps")
@@ -17,7 +32,10 @@ cc_library(
         "//tflite/delegates/gpu/common:operations",
         "//tflite/delegates/gpu/common:util",
         "//tflite/delegates/gpu/common/selectors:subgraph",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:any",
     ],
 )
 
@@ -28,7 +46,7 @@ cc_test(
         "noasan",
         "nomsan",
         "notsan",
-        "requires-gpu-nvidia",
+        "requires-gpu-sm90",
     ],
     # TODO(b/279977471) Once b/279347631 is resolved, check for heap again
     deps = [
@@ -57,6 +75,8 @@ cc_library(
         "//tflite/delegates/gpu/common:tensor",
         "//tflite/delegates/gpu/common/selectors:subgraph",
         "//tflite/delegates/gpu/common/task:qcom_thin_filter_desc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:any",
     ],
 )
 
@@ -75,6 +95,8 @@ cc_library(
         "//tflite/delegates/gpu/common/selectors:subgraph",
         "//tflite/delegates/gpu/common/task:buffer_desc",
         "//tflite/delegates/gpu/common/task:gpu_operation",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:any",
     ],
 )
 
@@ -93,6 +115,8 @@ cc_library(
         "//tflite/delegates/gpu/common/tasks:elementwise",
         "//tflite/delegates/gpu/common/tasks:prelu",
         "//tflite/delegates/gpu/common/tasks:relu",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:any",
     ],
 )

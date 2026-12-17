@@ -14,26 +14,40 @@
 #include "litert/c/options/litert_mediatek_options.h"
 
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 
-#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/core/litert_options_encoder.h"
 #include "litert/core/litert_toml_parser.h"
+
+// Bundles used when `gemma_compiler_optimizations` is enabled and the caller
+// has not overridden them.
+constexpr char kDefaultOptionBundleDecode[] = "gemma-decode-accuracy";
+constexpr char kDefaultOptionBundlePrefill[] = "gemma-prefill-accuracy";
+constexpr int32_t kMinBoostHint = 0;
+constexpr int32_t kMaxBoostHint = 100;
 
 struct LrtMediatekOptions {
   std::optional<LiteRtMediatekOptionsNeronSDKVersionType> neron_sdk_version;
   std::optional<bool> gemma_compiler_optimizations;
+  // Unset means "use the default", which is applied in the getters. Keeping
+  // these unset rather than pre-filled means an untouched options object still
+  // serializes to an empty payload.
+  std::optional<std::string> option_bundle;
+  std::optional<std::string> option_bundle_decode;
+  std::optional<std::string> option_bundle_prefill;
   std::optional<LiteRtMediatekNeuronAdapterPerformanceMode> performance_mode;
   std::optional<bool> l1_cache_optimizations;
   std::optional<LiteRtMediatekNeuronAdapterOptimizationHint> optimization_hint;
   std::optional<bool> disable_dla_dir_removal;
+  std::optional<bool> use_get_supported_operations;
   std::string mediatek_dla_dir;
   std::string aot_compilation_options;
+  std::optional<int32_t> boost_hint;
 };
 
 LiteRtStatus LrtCreateMediatekOptions(LrtMediatekOptions** options) {
@@ -74,6 +88,18 @@ LiteRtStatus LrtCreateMediatekOptionsFromToml(const char* toml_payload,
           return LrtSetMediatekOptionsGemmaCompilerOptimizations(*options,
                                                                  gemma_opts);
         }
+        if (key == "option_bundle") {
+          return LrtSetMediatekOptionsOptionBundle(*options,
+                                                   std::string(value).c_str());
+        }
+        if (key == "option_bundle_decode") {
+          return LrtSetMediatekOptionsOptionBundleDecode(
+              *options, std::string(value).c_str());
+        }
+        if (key == "option_bundle_prefill") {
+          return LrtSetMediatekOptionsOptionBundlePrefill(
+              *options, std::string(value).c_str());
+        }
         if (key == "performance_mode") {
           LITERT_ASSIGN_OR_RETURN(auto mode,
                                   ::litert::internal::ParseTomlInt(value));
@@ -98,6 +124,12 @@ LiteRtStatus LrtCreateMediatekOptionsFromToml(const char* toml_payload,
                                   ::litert::internal::ParseTomlBool(value));
           return LrtSetMediatekOptionsDisableDlaDirRemoval(*options, disable);
         }
+        if (key == "use_get_supported_operations") {
+          LITERT_ASSIGN_OR_RETURN(auto use_gso,
+                                  ::litert::internal::ParseTomlBool(value));
+          return LrtSetMediatekOptionsUseGetSupportedOperations(*options,
+                                                                use_gso);
+        }
         if (key == "mediatek_dla_dir") {
           return LrtSetMediatekOptionsMediatekDlaDir(
               *options, std::string(value).c_str());
@@ -105,6 +137,15 @@ LiteRtStatus LrtCreateMediatekOptionsFromToml(const char* toml_payload,
         if (key == "aot_compilation_options") {
           return LrtSetMediatekOptionsAotCompilationOptions(
               *options, std::string(value).c_str());
+        }
+        if (key == "boost_hint") {
+          LITERT_ASSIGN_OR_RETURN(auto boost_hint,
+                                  ::litert::internal::ParseTomlInt(value));
+          if (boost_hint < kMinBoostHint || boost_hint > kMaxBoostHint) {
+            return kLiteRtStatusErrorInvalidArgument;
+          }
+          return LrtSetMediatekOptionsBoostHint(
+              *options, static_cast<int32_t>(boost_hint));
         }
 
         // Ignore unknown keys to allow for forward compatibility.
@@ -127,44 +168,64 @@ LiteRtStatus LrtGetOpaqueMediatekOptionsData(const LrtMediatekOptions* options,
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  // Construct a TOML string from the options.
-  std::string toml_str;
+  litert::internal::OptionsEncoder encoder;
   if (options->neron_sdk_version.has_value()) {
-    absl::StrAppendFormat(&toml_str, "neron_sdk_version = %d\n",
-                          static_cast<int>(*options->neron_sdk_version));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "neron_sdk_version", static_cast<int>(*options->neron_sdk_version)));
   }
   if (options->gemma_compiler_optimizations.has_value()) {
-    absl::StrAppendFormat(
-        &toml_str, "gemma_compiler_optimizations = %s\n",
-        *options->gemma_compiler_optimizations ? "true" : "false");
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("gemma_compiler_optimizations",
+                           *options->gemma_compiler_optimizations));
+  }
+  if (options->option_bundle.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeString("option_bundle", *options->option_bundle));
+  }
+  if (options->option_bundle_decode.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "option_bundle_decode", *options->option_bundle_decode));
+  }
+  if (options->option_bundle_prefill.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "option_bundle_prefill", *options->option_bundle_prefill));
   }
   if (options->performance_mode.has_value()) {
-    absl::StrAppendFormat(&toml_str, "performance_mode = %d\n",
-                          static_cast<int>(*options->performance_mode));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "performance_mode", static_cast<int>(*options->performance_mode)));
   }
   if (options->l1_cache_optimizations.has_value()) {
-    absl::StrAppendFormat(&toml_str, "l1_cache_optimizations = %s\n",
-                          *options->l1_cache_optimizations ? "true" : "false");
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool(
+        "l1_cache_optimizations", *options->l1_cache_optimizations));
   }
   if (options->optimization_hint.has_value()) {
-    absl::StrAppendFormat(&toml_str, "optimization_hint = %d\n",
-                          static_cast<int>(*options->optimization_hint));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "optimization_hint", static_cast<int>(*options->optimization_hint)));
   }
   if (options->disable_dla_dir_removal.has_value()) {
-    absl::StrAppendFormat(&toml_str, "disable_dla_dir_removal = %s\n",
-                          *options->disable_dla_dir_removal ? "true" : "false");
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool(
+        "disable_dla_dir_removal", *options->disable_dla_dir_removal));
+  }
+  if (options->use_get_supported_operations.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("use_get_supported_operations",
+                           *options->use_get_supported_operations));
   }
   if (!options->mediatek_dla_dir.empty()) {
-    absl::StrAppendFormat(&toml_str, "mediatek_dla_dir = \"%s\"\n",
-                          options->mediatek_dla_dir);
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeString("mediatek_dla_dir", options->mediatek_dla_dir));
   }
   if (!options->aot_compilation_options.empty()) {
-    absl::StrAppendFormat(&toml_str, "aot_compilation_options = \"%s\"\n",
-                          options->aot_compilation_options);
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "aot_compilation_options", options->aot_compilation_options));
+  }
+  if (options->boost_hint.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeInt("boost_hint", *options->boost_hint));
   }
 
   *identifier = "mediatek";
-  litert::internal::MakeCStringPayload(toml_str, payload, payload_deleter);
+  litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
   return kLiteRtStatusOk;
 }
 
@@ -213,6 +274,68 @@ LiteRtStatus LrtGetMediatekOptionsGemmaCompilerOptimizations(
   return kLiteRtStatusOk;
 }
 
+// option_bundle -------------------------------------------------------------
+LiteRtStatus LrtSetMediatekOptionsOptionBundle(LrtMediatekOptions* options,
+                                               const char* option_bundle) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->option_bundle = option_bundle == nullptr ? "" : option_bundle;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsOptionBundle(
+    const LrtMediatekOptions* options, const char** option_bundle) {
+  if (options == nullptr || option_bundle == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *option_bundle =
+      options->option_bundle.has_value() ? options->option_bundle->c_str() : "";
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetMediatekOptionsOptionBundleDecode(
+    LrtMediatekOptions* options, const char* option_bundle_decode) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->option_bundle_decode =
+      option_bundle_decode == nullptr ? "" : option_bundle_decode;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsOptionBundleDecode(
+    const LrtMediatekOptions* options, const char** option_bundle_decode) {
+  if (options == nullptr || option_bundle_decode == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *option_bundle_decode = options->option_bundle_decode.has_value()
+                              ? options->option_bundle_decode->c_str()
+                              : kDefaultOptionBundleDecode;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetMediatekOptionsOptionBundlePrefill(
+    LrtMediatekOptions* options, const char* option_bundle_prefill) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->option_bundle_prefill =
+      option_bundle_prefill == nullptr ? "" : option_bundle_prefill;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsOptionBundlePrefill(
+    const LrtMediatekOptions* options, const char** option_bundle_prefill) {
+  if (options == nullptr || option_bundle_prefill == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *option_bundle_prefill = options->option_bundle_prefill.has_value()
+                               ? options->option_bundle_prefill->c_str()
+                               : kDefaultOptionBundlePrefill;
+  return kLiteRtStatusOk;
+}
+
 // neuron_adapter_peformance_mode --------------------------------------------
 LiteRtStatus LrtSetMediatekOptionsPerformanceMode(
     LrtMediatekOptions* options,
@@ -235,6 +358,15 @@ LiteRtStatus LrtGetMediatekOptionsPerformanceMode(
 
   *performance_mode = options->performance_mode.value_or(
       kLiteRtMediatekNeuronAdapterPerformanceModeNeuronPreferSustainedSpeed);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtHasMediatekOptionsPerformanceMode(
+    const LrtMediatekOptions* options, bool* has_performance_mode) {
+  if (options == nullptr || has_performance_mode == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *has_performance_mode = options->performance_mode.has_value();
   return kLiteRtStatusOk;
 }
 
@@ -305,6 +437,26 @@ LiteRtStatus LrtGetMediatekOptionsDisableDlaDirRemoval(
   return kLiteRtStatusOk;
 }
 
+// use_get_supported_operations ----------------------------------------------
+LiteRtStatus LrtSetMediatekOptionsUseGetSupportedOperations(
+    LrtMediatekOptions* options, bool use_get_supported_operations) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->use_get_supported_operations = use_get_supported_operations;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsUseGetSupportedOperations(
+    const LrtMediatekOptions* options, bool* use_get_supported_operations) {
+  if (use_get_supported_operations == nullptr || options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *use_get_supported_operations =
+      options->use_get_supported_operations.value_or(true);
+  return kLiteRtStatusOk;
+}
+
 // mediatek_dla_dir -------------------------------------------------
 LiteRtStatus LrtSetMediatekOptionsMediatekDlaDir(LrtMediatekOptions* options,
                                                  const char* mediatek_dla_dir) {
@@ -344,5 +496,30 @@ LiteRtStatus LrtGetMediatekOptionsAotCompilationOptions(
     return kLiteRtStatusErrorInvalidArgument;
   }
   *aot_compilation_options = options->aot_compilation_options.c_str();
+  return kLiteRtStatusOk;
+}
+
+// DISPATCH OPTIONS ////////////////////////////////////////////////////////////
+
+// boost_hint ------------------------------------------------------------------
+LiteRtStatus LrtSetMediatekOptionsBoostHint(LrtMediatekOptions* options,
+                                            int32_t boost_hint) {
+  if (options == nullptr || boost_hint < kMinBoostHint ||
+      boost_hint > kMaxBoostHint) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->boost_hint = boost_hint;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsBoostHint(const LrtMediatekOptions* options,
+                                            int32_t* boost_hint) {
+  if (options == nullptr || boost_hint == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (!options->boost_hint.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *boost_hint = *options->boost_hint;
   return kLiteRtStatusOk;
 }

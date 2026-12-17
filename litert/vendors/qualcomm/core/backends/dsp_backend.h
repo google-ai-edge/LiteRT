@@ -4,15 +4,20 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_BACKENDS_DSP_BACKEND_H_
 #define ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_BACKENDS_DSP_BACKEND_H_
 
+#include <list>
 #include <memory>
 #include <optional>
+#include <vector>
 
-#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
-#include "litert/vendors/qualcomm/core/common.h"
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
+#include "DSP/QnnDspBackend.h"  // from @qairt
 #include "DSP/QnnDspCommon.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/vendors/qualcomm/core/backends/graph_config_builder.h"
+#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
+#include "litert/vendors/qualcomm/core/common.h"
+#include "litert/vendors/qualcomm/core/schema/soc_table.h"
 
 namespace qnn {
 
@@ -36,6 +41,8 @@ class DspBackend : public QnnBackend {
 
   explicit DspBackend(const QNN_INTERFACE_VER_TYPE* qnn_api);
 
+  // Declared here, defined in .cc so the unique_ptr to the incomplete
+  // DspPerfControl (pimpl) is destroyed where its type is complete.
   ~DspBackend();
 
   DspBackend(const DspBackend&) = delete;
@@ -45,7 +52,25 @@ class DspBackend : public QnnBackend {
 
   bool Init(const Options& options, std::optional<SocInfo> soc_info) override;
 
+  bool SetPerformanceMode(const Options& options) override;
+  void ScheduleUpVote() override;
+  void ScheduleDownVote() override;
+
+  // TODO: DSP does not build any graph configs yet; returns an empty builder.
+  GraphConfigBuilder BuildGraphConfigs(
+      const Options& options, absl::string_view qnn_graph_name) override;
+
  private:
+  QnnDspBackend_CustomConfig_t& AllocateDspBackendCustomConfig() {
+    auto& back = dsp_backend_custom_configs_.emplace_back();
+    back = QNN_DSP_BACKEND_CUSTOM_CONFIG_INIT;
+    return back;
+  }
+
+  std::vector<const QnnBackend_Config_t*> CreateBackendConfigs(
+      const Options& options);
+
+  std::list<QnnDspBackend_CustomConfig_t> dsp_backend_custom_configs_;
   class DspPerfControl;
   std::unique_ptr<DspPerfControl> dsp_perf_control_{nullptr};
 };

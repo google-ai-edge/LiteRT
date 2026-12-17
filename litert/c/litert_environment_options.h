@@ -20,12 +20,17 @@
 
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
-#include "litert/c/litert_custom_tensor_buffer.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif  // __cplusplus
 
+// Tags for LiteRtEnvironment options.
+//
+// NOTE: Enum values are part of the ABI-stable public C API. Do not renumber or
+// reorder existing entries; append new tags in contiguous ascending order
+// before `kLiteRtEnvOptionTagNull`.
+// LINT.IfChange(LiteRtEnvOptionTag)
 typedef enum {
   kLiteRtEnvOptionTagCompilerPluginLibraryDir = 0,
   kLiteRtEnvOptionTagDispatchLibraryDir = 1,
@@ -39,7 +44,8 @@ typedef enum {
   kLiteRtEnvOptionTagWebGpuQueue = 9,
   kLiteRtEnvOptionTagMetalDevice = 10,
   kLiteRtEnvOptionTagMetalCommandQueue = 11,
-  // WARNING: Vulkan support is experimental.
+  // WARNING: Vulkan support is experimental. See also external Vulkan handle
+  // tags (kLiteRtEnvOptionTagVulkanInstance, etc.) appended below.
   kLiteRtEnvOptionTagVulkanEnvironment = 12,
   // kLiteRtEnvOptionTagVulkanCommandPool = 13,  // Deprecated.
   kLiteRtEnvOptionTagCallbackOnGpuEnvDestroy = 14,
@@ -52,7 +58,7 @@ typedef enum {
   kLiteRtEnvOptionTagWebGpuInstance = 19,
   // Dawn procedure table pointer for shared libraries to populate their tables
   // with the shared procedures instead of their own procedures.
-  kLiteRtEnvOptionTagWebGpuProcs = 20,  // Deprecated.
+  kLiteRtEnvOptionTagWebGpuProcs = 20,                            // Deprecated.
   kLiteRtEnvOptionTagCustomTensorBufferHandlers_deprecated = 21,  // Deprecated.
   kLiteRtEnvOptionTagRuntimeLibraryDir = 22,
   /// \internal This is for internal use only, for a custom runtime.
@@ -65,9 +71,36 @@ typedef enum {
   // Maximum number of configurations to store per model in the compiler cache.
   kLiteRtEnvOptionTagCompilerCacheMaxConfigsPerModel = 26,
   kLiteRtEnvOptionTagCompilerCacheMaxTotalSize = 27,
+  /// \internal This is for internal use only. Reserved for use by LiteRT in
+  /// Play services.
+  kLiteRtEnvOptionTagContext = 28,
+  // An optional custom callback (`void (*)()`) invoked during synchronous
+  // WebGPU buffer readback (e.g., with Dawn Wire handler) to flush outbound
+  // wire commands and pump inbound events on the thread message loop.
+  kLiteRtEnvOptionTagWebGpuFlushCallback = 29,
+  /// \internal This is for internal use only, for a custom GPU accelerator
+  /// handle.
+  kLiteRtEnvOptionTagSystemGpuAcceleratorHandle = 30,
+  /// \internal This is for internal use only. Populated by
+  /// LiteRtCreateEnvironment with the runtime's LITERT_RUNTIME_ABI_VERSION.
+  kLiteRtEnvOptionTagRuntimeAbiVersion = 31,
+  // External Vulkan handles for sharing a caller-managed Vulkan device/queue
+  // (WARNING: Vulkan support is experimental).
+  kLiteRtEnvOptionTagVulkanInstance = 32,
+  kLiteRtEnvOptionTagVulkanPhysicalDevice = 33,
+  kLiteRtEnvOptionTagVulkanDevice = 34,
+  kLiteRtEnvOptionTagVulkanQueue = 35,
+  kLiteRtEnvOptionTagVulkanQueueFamilyIndex = 36,
+  // Pointer to a litert::ml_drift::MlDriftCustomOpRegistry that adds custom
+  // operators to the GPU accelerator (WARNING: experimental). The registry is
+  // a C++ object, so the application and the GPU accelerator must be built
+  // together from source. It must outlive the environment and every model
+  // created from it.
+  kLiteRtEnvOptionTagMlDriftCustomOpRegistry = 37,
   // Internal use only. Virtual null tag for option that is not defined.
   kLiteRtEnvOptionTagNull = 255,
 } LiteRtEnvOptionTag;
+// LINT.ThenChange(../kotlin/src/main/kotlin/com/google/ai/edge/litert/Environment.kt)
 
 /// An object that holds option data for the LiteRtEnvironment.
 ///
@@ -85,7 +118,7 @@ static_assert(offsetof(LiteRtEnvOption, value) == 8,
 #endif  // __cplusplus
 
 // Arbitrary size of array following the pattern in TfLiteIntArray.
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
 #define _LITERT_ARBITRARY_ARRAY_SIZE 1
 #elif (!defined(__clang__) && defined(__GNUC__) && __GNUC__ == 6 && \
        __GNUC_MINOR__ >= 1) ||                                      \

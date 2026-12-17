@@ -36,6 +36,17 @@ run_model --graph=<model_path>
         run_model --graph=model.tflite --accelerator=gpu
         ```
 
+-   **`--gpu_delegation_check_only`** (bool, default: false): Reports whether
+    the model is fully delegated to the GPU instead of running it
+
+    -   With the WebGPU backend the check needs no GPU, so it also works on
+        hosts without one
+    -   Requires `--accelerator=gpu`
+
+        ```bash
+        run_model --graph=model.tflite --accelerator=gpu --gpu_delegation_check_only
+        ```
+
 -   **`--dispatch_library_dir`** (string): Path to dispatch library directory
     (required for NPU)
 
@@ -70,6 +81,21 @@ run_model --graph=<model_path>
 
     ```bash
     run_model --graph=model.tflite --signature_index=1
+    ```
+
+-   **`--input_dir`** (string, default: ""): Path to a folder containing `.raw`
+    input files named after model input tensor names (e.g. `<input_name>.raw`).
+
+    ```bash
+    run_model --graph=model.tflite --input_dir=/path/to/inputs
+    ```
+
+-   **`--quantize_inputs`** (bool, default: false): Automatically quantize
+    unquantized (FP32) input data from `--input_dir` when model inputs are
+    quantized (using the model's per-tensor scale and zero point).
+
+    ```bash
+    run_model --graph=model.tflite --input_dir=/path/to/inputs --quantize_inputs=true
     ```
 
 #### Debug and Analysis Parameters
@@ -188,8 +214,28 @@ for tensor_name, detail in input_details.items():
     data.tofile(Path(OUTPUT_FOLDER) / f"{tensor_name}.raw")
 ```
 
-Then specify the input folder at `--input_dir`. `bash run_model
---graph=model.tflite --signature_index=1 --input_dir=inputs`
+Then specify the input folder at `--input_dir`:
+
+```bash
+run_model --graph=model.tflite --signature_index=0 --input_dir=inputs
+```
+
+#### Automatic Input Quantization
+
+When running quantized models, you can provide unquantized standard
+floating-point (FP32) inputs in the `.raw` files (e.g. from float images or
+preprocessing) and have `run_model` automatically quantize the inputs according
+to the model's per-tensor quantization parameters:
+
+```bash
+run_model --graph=model.tflite --signature_index=0 --input_dir=inputs --quantize_inputs=true
+```
+
+The tool will read the FP32 floats, apply affine quantization
+($q = \text{round}(x / \text{scale}) + \text{zero\_point}$) with boundary
+clamping, and fill the target quantized tensor buffers (e.g. `INT8`, `UINT8`,
+`INT16`, `UINT16`, `INT32`). Raw quantized inputs can also continue to be
+passed directly.
 
 ### Vendor-Specific Flags
 
@@ -347,6 +393,53 @@ performance and reduce on-device compilation time.
 apply_plugin --model=<input_model_path> --soc_manufacturer=<manufacturer> --soc_model=<soc_model> --libs=<path_to_plugin> --o=<output_model_path>
 ```
 
+## `build_custom_npu_model_main`
+
+Construct a LiteRT model containing a custom NPU Dispatch operator and compiled
+NPU bytecode binary payload (e.g., Qualcomm context binary, MediaTek binary).
+
+### Basic Usage
+
+```bash
+blaze run //litert/tools/build_custom_npu_model:build_custom_npu_model_main -- \
+  --model=/path/to/qnn_partition_0_0.bin \
+  -o /path/to/output_model.tflite \
+  --input_shapes="1x256x256x3" \
+  --output_shapes="1x256x256x6" \
+  --input_dtypes="f32" \
+  --output_dtypes="f32" \
+  --soc_manufacturer=Qualcomm \
+  --soc_model=SM8750 \
+  --entry_point=qnn_partition_0
+```
+
+### Parameter Reference
+
+-   **`--model`** (string, required): Path to compiled NPU bytecode binary file
+    (e.g., Qualcomm context binary).
+-   **`-o` / `--output_model`** (string, required): Output `.tflite` model path.
+-   **`--input_shapes`** (string, required): Input tensor dimensions in
+    `AxBxCxD` format (e.g. `'1x256x256x3'` or `'1x256x256x3,1x128'` for multiple
+    inputs).
+-   **`--output_shapes`** (string, required): Output tensor dimensions in
+    `AxBxCxD` format (e.g. `'1x256x256x6'` or `'1x1000,1x128'`).
+-   **`--input_dtypes`** (string, default: `"f32"`): Input element types
+    (`f32`, `i32`, `u8`, `i8`, `i16`, `f16`, `bool`).
+-   **`--output_dtypes`** (string, default: `"f32"`): Output element types
+    (`f32`, `i32`, `u8`, `i8`, `i16`, `f16`, `bool`).
+-   **`--input_names`** (string, optional): Custom input tensor names (e.g.
+    `'image,mask'`, default: `'input_0,input_1'`).
+-   **`--output_names`** (string, optional): Custom output tensor names (e.g.
+    `'logits,scores'`, default: `'output_0,output_1'`).
+-   **`--soc_manufacturer`** (string, optional): Target SoC manufacturer (e.g.,
+    `Qualcomm`, `MediaTek`).
+-   **`--soc_model`** (string, optional): Target SoC model (e.g., `SM8750`,
+    `PTL`).
+-   **`--entry_point`** (string, default: `"main"`): Entry point graph/function
+    name within NPU bytecode (e.g., `qnn_partition_0`).
+-   **`--signature_key`** (string, default: `"serving_default"`): TFLite
+    signature key name.
+
 ## `npu_numerics_check`
 
 Compare the output of a model running on an NPU with the output from a CPU to
@@ -374,3 +467,57 @@ A powerful debugging tool to identify the specific operator ("culprit") in a
 model that causes issues (e.g., crashes, numerical errors) when using hardware
 acceleration. It performs a binary search over the model's operators to isolate
 the problematic one. Please see the subdirectory for more detailed information.
+
+## `litert_vision_eval`
+
+Evaluate static-shape LiteRT vision models across CPU, GPU, and NPU backends
+with resumable per-sample checkpoints, task accuracy metrics, and optional
+reference baseline parity comparison. Supported tasks include image
+classification, semantic segmentation, metric depth estimation, and surface
+normal estimation.
+
+Use `litert_vision_eval_dynamic_runtime` (built with
+`--define=litert_runtime_link_mode=dynamic`) when loading a pinned
+`libLiteRt.so` via `LD_LIBRARY_PATH` or `--runtime_library_dir`.
+
+### Basic Usage
+
+```bash
+litert_vision_eval \
+  --model=<model_path> \
+  --manifest=<manifest_path> \
+  --output_dir=<output_dir>
+```
+
+### Parameter Reference
+
+-   **`--model`** (string, required unless `--score_only=true`): Path to the
+    candidate `.tflite` model.
+-   **`--manifest`** (string, required): Path to a `.tsv` classification
+    manifest (`id\tlabel\tpath`) or a `.txtpb` / `.binpb` `DatasetManifest`.
+-   **`--output_dir`** (string, required): Directory where run provenance
+    (`identity.binpb`), per-sample checkpoints (`samples/<id>/result.binpb`),
+    and the aggregated `RunSummary` (`summary.txtpb` or `summary.binpb`) are
+    written. Re-running with an identical configuration resumes completed
+    samples.
+-   **`--config`** (string, optional): Path to an `EvaluationConfig` `.txtpb` or
+    `.binpb` file. Explicit command-line flags override fields loaded from
+    `--config`.
+-   **`--task`** (string, default: `"auto"`): Evaluation task override (`auto`,
+    `classification`, `segmentation`, `depth`, `normals`).
+-   **`--accelerator`** (string, default: `"cpu"`): Comma-separated hardware
+    accelerators (`cpu`, `gpu`, `npu`), with optional
+    `--require_full_acceleration=true`, `--dispatch_library_dir`,
+    `--compiler_plugin_library_dir`, and `--runtime_library_dir`.
+-   **`--baseline_model`** / **`--baseline_accelerator`** (string, optional):
+    Compare candidate outputs against a reference model (`inherit` or `cpu`) and
+    optionally gate on `--require_output_parity=true`,
+    `--require_prediction_agreement=true`, or `--compare_int8_codes=true`.
+-   **`--score_only`** / **`--predictions_dir`** / **`--reference_dir`**
+    (optional): Score previously dumped raw prediction tensors offline without
+    invoking the LiteRT runtime.
+-   **`--start_sample`** / **`--max_samples`** / **`--warmup_runs`**: Slice the
+    manifest sample range or run untimed warmup invocations before timing.
+
+Please see the `vision_eval` subdirectory for dataset manifest contracts,
+preprocessing parameters, and dataset preparation utilities.

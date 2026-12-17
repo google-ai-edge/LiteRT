@@ -18,22 +18,28 @@
 #include <utility>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_accelerator_def.h"
 #include "litert/c/internal/litert_accelerator_registration.h"
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_tensor_buffer_registry.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/internal/litert_shared_library.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/core/environment.h"
+#include "litert/runtime/accelerators/accelerator_implementation_helper.h"
 
 namespace litert::internal {
 
 LiteRtStatus RegisterAcceleratorFromDef(
     LiteRtEnvironment env, const LiteRtAcceleratorDef* accelerator_def) {
-  if (accelerator_def->version != LITERT_ACCELERATOR_DEF_CURRENT_VERSION)
+  if (!LITERT_ABI_IS_COMPATIBLE(accelerator_def, /*req_major=*/1,
+                                /*req_minor=*/0)) {
     return kLiteRtStatusErrorWrongVersion;
+  }
 
   if (accelerator_def->get_name == nullptr ||
       accelerator_def->get_version == nullptr ||
@@ -46,36 +52,73 @@ LiteRtStatus RegisterAcceleratorFromDef(
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  LiteRtAccelerator accelerator;
-  LITERT_RETURN_IF_ERROR(LiteRtCreateAccelerator(&accelerator));
-  LITERT_RETURN_IF_ERROR(
-      LiteRtSetAcceleratorGetName(accelerator, accelerator_def->get_name));
+  LiteRtAccelerator accelerator_handle;
+  LITERT_RETURN_IF_ERROR(LiteRtCreateAccelerator(&accelerator_handle));
+  AcceleratorGuard accelerator(accelerator_handle);
+
+  // If a system runtime handle is provided (e.g. Google Play services), the
+  // accelerator's hardware compatibility allowlist is not applied.
+  if (env == nullptr ||
+      !env->GetOption(kLiteRtEnvOptionTagSystemRuntimeHandle).has_value()) {
+    LiteRtHwAcceleratorSet supported_hardware = kLiteRtHwAcceleratorNone;
+    if (LiteRtStatus status = accelerator_def->get_hardware_support(
+            accelerator.get(), &supported_hardware);
+        status != kLiteRtStatusOk ||
+        supported_hardware == kLiteRtHwAcceleratorNone) {
+      return status != kLiteRtStatusOk ? status : kLiteRtStatusErrorUnsupported;
+    }
+  }
+
+  LITERT_RETURN_IF_ERROR(LiteRtSetAcceleratorGetName(
+      accelerator.get(), accelerator_def->get_name));
   LITERT_RETURN_IF_ERROR(LiteRtSetAcceleratorGetVersion(
-      accelerator, accelerator_def->get_version));
+      accelerator.get(), accelerator_def->get_version));
   LITERT_RETURN_IF_ERROR(LiteRtSetAcceleratorGetHardwareSupport(
-      accelerator, accelerator_def->get_hardware_support));
-  LITERT_RETURN_IF_ERROR(
-      LiteRtSetDelegateFunction(accelerator, accelerator_def->create_delegate));
+      accelerator.get(), accelerator_def->get_hardware_support));
+  LITERT_RETURN_IF_ERROR(LiteRtSetDelegateFunction(
+      accelerator.get(), accelerator_def->create_delegate));
   LITERT_RETURN_IF_ERROR(
       LiteRtSetIsAcceleratorDelegateResponsibleForJitCompilation(
-          accelerator,
+          accelerator.get(),
           accelerator_def->is_tflite_delegate_responsible_for_jit_compilation));
 
+  if (accelerator_def->start_metrics_collection != nullptr) {
+    LITERT_RETURN_IF_ERROR(LiteRtSetAcceleratorStartMetricsCollection(
+        accelerator.get(), accelerator_def->start_metrics_collection));
+  }
+  if (accelerator_def->stop_metrics_collection != nullptr) {
+    LITERT_RETURN_IF_ERROR(LiteRtSetAcceleratorStopMetricsCollection(
+        accelerator.get(), accelerator_def->stop_metrics_collection));
+  }
+
   LITERT_RETURN_IF_ERROR(
-      LiteRtRegisterAccelerator(env, accelerator, nullptr, nullptr));
+      LiteRtRegisterAccelerator(env, accelerator.release(), nullptr, nullptr));
 
   for (size_t i = 0;
        i < accelerator_def->buffer_handlers.num_supported_buffer_types; ++i) {
+    const LiteRtTensorBufferType buffer_type =
+        accelerator_def->buffer_handlers.supported_buffer_types[i];
+    LiteRtEnvOptionTag device_tag = accelerator_def->buffer_handlers.device_tag;
+    LiteRtEnvOptionTag queue_tag = accelerator_def->buffer_handlers.queue_tag;
+    // Hybrid GPU accelerators register both OpenCL and WebGPU buffer types
+    // under one LiteRtCustomTensorBufferHandlersDef whose device_tag/queue_tag
+    // can only name a single backend. Map each GPU buffer family to its own
+    // environment tags so CustomBuffer resolves resources from the owning
+    // LiteRtEnvironment.
+    if (IsOpenClMemory(buffer_type)) {
+      device_tag = kLiteRtEnvOptionTagOpenClContext;
+      queue_tag = kLiteRtEnvOptionTagOpenClCommandQueue;
+    } else if (IsWebGpuMemory(buffer_type)) {
+      device_tag = kLiteRtEnvOptionTagWebGpuDevice;
+      queue_tag = kLiteRtEnvOptionTagWebGpuQueue;
+    }
     LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlers(
-        env, accelerator_def->buffer_handlers.supported_buffer_types[i],
-        accelerator_def->buffer_handlers.create_func,
+        env, buffer_type, accelerator_def->buffer_handlers.create_func,
         accelerator_def->buffer_handlers.destroy_func,
         accelerator_def->buffer_handlers.lock_func,
         accelerator_def->buffer_handlers.unlock_func,
         accelerator_def->buffer_handlers.clear_func,
-        accelerator_def->buffer_handlers.import_func,
-        accelerator_def->buffer_handlers.device_tag,
-        accelerator_def->buffer_handlers.queue_tag));
+        accelerator_def->buffer_handlers.import_func, device_tag, queue_tag));
   }
 
   return kLiteRtStatusOk;
@@ -110,9 +153,9 @@ Expected<void> RegisterSharedObjectAcceleratorViaAcceleratorDef(
     absl::string_view accelerator_def_name, bool try_default_on_failure) {
   LITERT_ASSIGN_OR_RETURN(
       auto shlib, LoadSharedLibrary(shlib_path, try_default_on_failure));
-  LITERT_ASSIGN_OR_RETURN(
-      auto accelerator_def,
-      shlib.LookupSymbol<LiteRtAcceleratorDef*>(accelerator_def_name.data()));
+  LITERT_ASSIGN_OR_RETURN(auto accelerator_def,
+                          shlib.LookupSymbol<const LiteRtAcceleratorDef*>(
+                              accelerator_def_name.data()));
 
   LITERT_RETURN_IF_ERROR(
       RegisterAcceleratorFromDef(&environment, accelerator_def));

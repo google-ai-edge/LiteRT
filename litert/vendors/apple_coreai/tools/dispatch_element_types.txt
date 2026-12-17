@@ -1,0 +1,19 @@
+# LCAI element types (`LcaiElementType` enumerator names) that the Apple CoreAI
+# dispatch runtime can bind to tensors, i.e. those for which
+# `MapElementType(MapLcaiElementType(type))` in
+# vendors/apple_coreai/dispatch/coreai_tensor_buffer.cc is not "unknown".
+#
+# `aimodel_manifest.ELEMENT_TYPES` accepts exactly these types. Both sides are
+# pinned to this file: `aimodel_manifest_test` checks the Python table and
+# `lcai_dispatch_model_e2e_test` checks the runtime. Update all three together.
+FLOAT32
+FLOAT16
+INT32
+UINT8
+INT64
+INT16
+INT8
+UINT64
+UINT32
+UINT16
+BOOL

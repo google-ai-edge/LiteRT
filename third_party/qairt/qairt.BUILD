@@ -15,6 +15,7 @@ cc_library(
             "include/QNN/System/*.h",
             "include/QNN/IR/*.h",
             "include/QNN/DSP/*.h",
+            "include/QNN/LPAI/*.h",
             "include/QNN/Saver/*.h",
         ],
         exclude = [
@@ -49,6 +50,14 @@ cc_import(
     shared_library = select({
         "@platforms//os:android": "lib/aarch64-android/libQnnIr.so",
         "//conditions:default": "lib/x86_64-linux-clang/libQnnIr.so",
+    }),
+)
+
+cc_import(
+    name = "libQnnLpai.so",
+    shared_library = select({
+        "@platforms//os:android": "lib/aarch64-android/libQnnLpai.so",
+        "//conditions:default": "lib/x86_64-linux-clang/libQnnLpai.so",
     }),
 )
 

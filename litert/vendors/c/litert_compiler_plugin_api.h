@@ -15,10 +15,13 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_C_LITERT_COMPILER_PLUGIN_API_H_
 #define ODML_LITERT_LITERT_VENDORS_C_LITERT_COMPILER_PLUGIN_API_H_
 
+#include <assert.h>
 #include <stddef.h>
 
+#include "litert/c/internal/litert_abi_header.h"
+#include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
-#include "litert/vendors/c/litert_compiler_plugin.h"
+#include "litert/vendors/c/litert_compiler_plugin.h"  // IWYU pragma: export
 
 // Wrapper for dynamically loaded LiteRtCompilerPlugin library. See
 // "litert_compiler_plugin.h".
@@ -27,6 +30,11 @@
 extern "C" {
 #endif  // __cplusplus
 
+// Current ABI version for LiteRT Compiler Plugin interface tables.
+#define LITERT_COMPILER_PLUGIN_ABI_VERSION_MAJOR 1
+#define LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR 1
+#define LITERT_COMPILER_PLUGIN_ABI_VERSION_PATCH 0
+
 //
 // Api Interface
 //
@@ -34,8 +42,6 @@ extern "C" {
 typedef LiteRtStatus (*LiteRtGetCompilerPluginVersionT)(LiteRtApiVersion*);
 
 typedef const char* (*LiteRtGetCompilerPluginSocManufacturerT)();
-
-typedef struct LiteRtCompilerContext LiteRtCompilerContext;
 
 typedef LiteRtStatus (*LiteRtCreateCompilerPluginT)(
     const LiteRtCompilerContext*, LiteRtCompilerPlugin*,
@@ -51,7 +57,7 @@ typedef LiteRtStatus (*LiteRtGetNumCompilerPluginSupportedSocModelsT)(
 
 typedef LiteRtStatus (*LiteRtGetCompilerPluginSupportedSocModelT)(
     LiteRtCompilerPlugin, LiteRtParamIndex soc_model_idx,
-    const char** soc_moel_idx);
+    const char** soc_model_name);
 
 typedef LiteRtStatus (*LiteRtGetCompilerPluginSDKVersionT)(LiteRtCompilerPlugin,
                                                            const char**);
@@ -93,12 +99,47 @@ typedef LiteRtStatus (*LiteRtCompilerPluginCheckCompilerCompatibilityT)(
     LiteRtEnvironmentOptions env, LiteRtOptions options,
     const char* soc_model_name);
 
-//
-// Function Pointer Container
-//
+/// Selects ops in `model`'s subgraph at `subgraph_index` for compilation.
+///
+/// Same contract as `LiteRtCompilerPluginPartitionT`, except that the plugin
+/// receives the owning `model` and `subgraph_index` so it can follow op
+/// subgraph references (via `LiteRtCompilerContext::get_num_op_subgraph_refs`,
+/// `get_op_subgraph_ref`, and `get_model_subgraph`) to inspect control-flow
+/// bodies, region computations, and composite decompositions before selecting.
+///
+/// The plugin must treat `model` as read-only, must select only ops belonging
+/// to `subgraph_index`, and must tolerate being called more than once on the
+/// same subgraph (for example, after an unselected composite is inlined).
+typedef LiteRtStatus (*LiteRtCompilerPluginPartitionV2T)(
+    LiteRtCompilerPlugin, const char* soc_model, LiteRtModel model,
+    LiteRtParamIndex subgraph_index, LiteRtOpList selected_ops);
 
-// Wraps all resolved functions from api interface.
-struct LiteRtCompilerPluginApi {
+/// Compiles `partitions`, whose subgraphs are laid out as
+/// `[entry subgraphs..., helper subgraphs...]` with `num_entry_subgraphs`
+/// leading entries.
+///
+/// Helpers (indices `[num_entry_subgraphs, num_subgraphs)`) are private
+/// subgraphs referenced transitively by ops in the entries (region bodies,
+/// control-flow branches, composite decompositions). The plugin must emit
+/// exactly one call per entry subgraph (call `i` for entry `i`) and none for
+/// helpers.
+typedef LiteRtStatus (*LiteRtCompilerPluginCompileV2T)(
+    LiteRtCompilerPlugin, const char* soc_model, LiteRtModel partitions,
+    LiteRtParamIndex num_entry_subgraphs,
+    LiteRtCompiledResult* compiled_result);
+
+/// Identifiers for the versioned compiler plugin interface tables queried via
+/// LiteRtCompilerPluginQueryInterface.
+///
+/// @note This enum is shared across the runtime and compiler plugins, so
+///     enumerator values must remain ABI stable.
+typedef enum {
+  kLiteRtCompilerPluginInterfaceBasic = 0,
+} LiteRtCompilerPluginInterfaceId;
+
+typedef struct LiteRtCompilerPluginInterface_V1 {
+  LiteRtAbiHeader abi_header;
+
   LiteRtGetCompilerPluginVersionT get_compiler_plugin_version;
   LiteRtGetCompilerPluginSocManufacturerT get_compiler_plugin_soc_manufacturer;
   LiteRtCreateCompilerPluginT create_compiler_plugin;
@@ -110,70 +151,60 @@ struct LiteRtCompilerPluginApi {
       get_num_compiler_plugin_supported_models;
   LiteRtGetCompilerPluginSupportedSocModelT
       get_compiler_plugin_supported_soc_model;
-  LiteRtGetCompilerPluginSDKVersionT get_compiler_plugin_sdk_version;
 
   LiteRtCompilerPluginPartitionT compiler_plugin_partition;
   LiteRtCompilerPluginCompileT compiler_plugin_compile;
 
   LiteRtDestroyCompiledResultT destroy_compiled_result;
   LiteRtGetCompiledResultByteCodeT get_compiled_result_byte_code;
-  LiteRtGetCompiledResultHandleT get_compiled_result_handle;
   LiteRtCompiledResultNumByteCodeModulesT get_compiled_result_num_byte_code;
   LiteRtGetCompiledResultCallInfoT get_compiled_result_call_info;
-  LiteRtGetNumCompiledResultCallsT get_compiled_result_num_calls;
+  LiteRtGetNumCompiledResultCallsT get_num_compiled_result_calls;
   LiteRtCompilerPluginRegisterAllTransformationsT register_all_transformations;
+
+  LiteRtGetCompilerPluginSDKVersionT get_compiler_plugin_sdk_version;
+  LiteRtGetCompiledResultHandleT get_compiled_result_handle;
   LiteRtCompilerPluginCheckCompilerCompatibilityT check_compiler_compatibility;
-};
+
+  // Added in version 1.1.
+  LiteRtCompilerPluginPartitionV2T compiler_plugin_partition_v2;
+  LiteRtCompilerPluginCompileV2T compiler_plugin_compile_v2;
+} LiteRtCompilerPluginInterface_V1;
+
+static_assert(
+    offsetof(LiteRtCompilerPluginInterface_V1, abi_header) == 0,
+    "LiteRtCompilerPluginInterface_V1 abi_header must be at offset 0");
+#if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
+    __SIZEOF_POINTER__ == 8
+static_assert(offsetof(LiteRtCompilerPluginInterface_V1,
+                       compiler_plugin_partition_v2) == 152,
+              "LiteRtCompilerPluginInterface_V1 "
+              "compiler_plugin_partition_v2 offset mismatch");
+static_assert(offsetof(LiteRtCompilerPluginInterface_V1,
+                       compiler_plugin_compile_v2) == 160,
+              "LiteRtCompilerPluginInterface_V1 "
+              "compiler_plugin_compile_v2 offset mismatch");
+static_assert(sizeof(LiteRtCompilerPluginInterface_V1) == 168,
+              "LiteRtCompilerPluginInterface_V1 size mismatch");
+#endif  // __cplusplus
+
+typedef LiteRtStatus (*LiteRtCompilerPluginQueryInterfaceT)(
+    LiteRtCompilerPluginInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface);
+
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtCompilerPluginQueryInterface(
+    LiteRtCompilerPluginInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface);
 
 #ifdef __cplusplus
 }
+#endif  // __cplusplus
 
+#ifdef __cplusplus
 #include "absl/strings/string_view.h"  // from @com_google_absl
 
-static constexpr absl::string_view kLiteRtGetCompilerPluginVersion =
-    "LiteRtGetCompilerPluginVersion";
-
-static constexpr absl::string_view kLiteRtGetCompilerPluginSupportedHardware =
-    "LiteRtGetCompilerPluginSupportedHardware";
-
-static constexpr absl::string_view kLiteRtGetCompilerPluginSocManufacturer =
-    "LiteRtGetCompilerPluginSocManufacturer";
-static constexpr absl::string_view
-    kLiteRtGetNumCompilerPluginSupportedSocModels =
-        "LiteRtGetNumCompilerPluginSupportedSocModels";
-static constexpr absl::string_view kLiteRtGetCompilerPluginSupportedSocModel =
-    "LiteRtGetCompilerPluginSupportedSocModel";
-static constexpr absl::string_view kLiteRtGetCompilerPluginSDKVersion =
-    "LiteRtGetCompilerPluginSDKVersion";
-
-static constexpr absl::string_view kLiteRtCreateCompilerPlugin =
-    "LiteRtCreateCompilerPlugin";
-static constexpr absl::string_view kLiteRtDestroyCompilerPlugin =
-    "LiteRtDestroyCompilerPlugin";
-
-static constexpr absl::string_view kLiteRtCompilerPluginPartition =
-    "LiteRtCompilerPluginPartition";
-static constexpr absl::string_view kLiteRtCompilerPluginCompile =
-    "LiteRtCompilerPluginCompile";
-
-static constexpr absl::string_view kLiteRtDestroyCompiledResult =
-    "LiteRtDestroyCompiledResult";
-static constexpr absl::string_view kLiteRtGetCompiledResultByteCode =
-    "LiteRtGetCompiledResultByteCode";
-static constexpr absl::string_view kLiteRtGetCompiledResultHandle =
-    "LiteRtGetCompiledResultHandle";
-static constexpr absl::string_view kLiteRtCompiledResultNumByteCodeModules =
-    "LiteRtCompiledResultNumByteCodeModules";
-static constexpr absl::string_view kLiteRtGetCompiledResultCallInfo =
-    "LiteRtGetCompiledResultCallInfo";
-static constexpr absl::string_view kLiteRtGetNumCompiledResultCalls =
-    "LiteRtGetNumCompiledResultCalls";
-static constexpr absl::string_view
-    kLiteRtCompilerPluginRegisterAllTransformations =
-        "LiteRtCompilerPluginRegisterAllTransformations";
-static constexpr absl::string_view
-    kLiteRtCompilerPluginCheckCompilerCompatibility =
-        "LiteRtCompilerPluginCheckCompilerCompatibility";
+static constexpr absl::string_view kLiteRtCompilerPluginQueryInterface =
+    "LiteRtCompilerPluginQueryInterface";
 
 #endif  // __cplusplus
 

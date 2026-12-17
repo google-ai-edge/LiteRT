@@ -29,6 +29,7 @@
 #include "litert/c/litert_layout.h"
 #include "litert/c/litert_metrics.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_resolver.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_opencl_types.h"
 #include "litert/c/litert_tensor_buffer_types.h"
@@ -38,15 +39,15 @@
 extern "C" {
 #endif
 
-// For any changes to this file that would affect the ABI,
-// don't forget to also bump the ABI version number.
+// For any changes to this file that would affect the ABI, update the ABI
+// version number. See litert/C_API.md for instructions on adding a new C API.
 
 // LINT.IfChange(version_number)
 
 // LiteRT CompiledModels ABI version number, in semver 2 format
 // (see https://semver.org).  This is the ABI version number for
 // the methods in LiteRtRuntimeCApiStruct, which is defined below.
-#define LITERT_RUNTIME_ABI_VERSION "1.0.0"
+#define LITERT_RUNTIME_ABI_VERSION "1.7.0"
 // TODO(b/493650900): declare that as an extern const (and
 // initialize it in a .cc file) rather than using a macro.
 
@@ -744,6 +745,87 @@ typedef struct LiteRtRuntimeCApiStruct {
   LiteRtStatus (*litert_get_block_wise_quantization)(
       LiteRtTensor tensor,
       LiteRtQuantizationBlockWise* block_wise_quantization);
+
+  // litert_accelerator.h: LiteRtGetNumAccelerators
+  LiteRtStatus (*litert_get_num_accelerators)(
+      LiteRtEnvironment environment, LiteRtParamIndex* num_accelerators);
+  // litert_accelerator.h: LiteRtGetAccelerator
+  LiteRtStatus (*litert_get_accelerator)(LiteRtEnvironment environment,
+                                         LiteRtParamIndex index,
+                                         LiteRtAccelerator* accelerator);
+  // litert_accelerator.h: LiteRtGetAcceleratorHardwareSupport
+  LiteRtStatus (*litert_get_accelerator_hardware_support)(
+      LiteRtAcceleratorConst accelerator,
+      LiteRtHwAcceleratorSet* supported_hardware);
+  // litert_compiled_model.h: LiteRtCompiledModelIsNonCpuFullyAccelerated
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_compiled_model_is_non_cpu_fully_accelerated)(
+      LiteRtCompiledModel compiled_model, bool* non_cpu_fully_accelerated);
+  // litert_compiled_model.h: LiteRtCompiledModelGetDelegationMetrics
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_compiled_model_get_delegation_metrics)(
+      LiteRtCompiledModelConst compiled_model,
+      LiteRtDelegationMetricsConst* delegation_metrics);
+  // litert_compiled_model.h: LiteRtGetDelegationMetricsTotalNodeCount
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_get_delegation_metrics_total_node_count)(
+      LiteRtDelegationMetricsConst metrics, int* total_node_count);
+  // litert_compiled_model.h: LiteRtGetNumDelegationMetricsAccelerators
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_get_num_delegation_metrics_accelerators)(
+      LiteRtDelegationMetricsConst metrics, LiteRtParamIndex* num_accelerators);
+  // litert_compiled_model.h: LiteRtGetDelegationMetricsAccelerator
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_get_delegation_metrics_accelerator)(
+      LiteRtDelegationMetricsConst metrics, LiteRtParamIndex index,
+      LiteRtAcceleratorDelegationMetricsConst* accelerator_metrics);
+  // litert_compiled_model.h: LiteRtGetAcceleratorDelegationMetricsName
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_get_accelerator_delegation_metrics_name)(
+      LiteRtAcceleratorDelegationMetricsConst metrics, const char** name);
+  // litert_compiled_model.h: LiteRtGetAcceleratorDelegationMetricsHardwareType
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_get_accelerator_delegation_metrics_hardware_type)(
+      LiteRtAcceleratorDelegationMetricsConst metrics,
+      LiteRtHwAcceleratorSet* hardware_type);
+  // litert_compiled_model.h:
+  // LiteRtGetAcceleratorDelegationMetricsDelegatedNodeCount
+  // This API was added in version 1.2.0.
+  LiteRtStatus (
+      *litert_get_accelerator_delegation_metrics_delegated_node_count)(
+      LiteRtAcceleratorDelegationMetricsConst metrics,
+      int* delegated_node_count);
+  // litert_compiled_model.h:
+  // LiteRtGetAcceleratorDelegationMetricsPartitionCount
+  // This API was added in version 1.2.0.
+  LiteRtStatus (*litert_get_accelerator_delegation_metrics_partition_count)(
+      LiteRtAcceleratorDelegationMetricsConst metrics, int* partition_count);
+  // litert_tensor_buffer.h: LiteRtCreateTensorBufferFromCustomHandle
+  // This API was added in version 1.3.0.
+  LiteRtStatus (*litert_create_tensor_buffer_from_custom_handle)(
+      LiteRtEnvironment env, const LiteRtRankedTensorType* tensor_type,
+      LiteRtTensorBufferType buffer_type, HwMemoryHandle handle,
+      size_t buffer_size, LiteRtTensorBuffer* buffer);
+  // litert_environment.h: LiteRtGetRuntimeAbiVersion
+  // This API was added in version 1.4.0.
+  LiteRtStatus (*litert_get_runtime_abi_version)(const char** abi_version);
+  // litert_compiled_model.h: LiteRtCompiledModelRegisterTensorBuffer
+  // This API was added in version 1.5.0.
+  LiteRtStatus (*litert_compiled_model_register_tensor_buffer)(
+      LiteRtCompiledModel compiled_model, LiteRtTensorBuffer tensor_buffer);
+  // litert_compiled_model.h: LiteRtCompiledModelUnregisterTensorBuffer
+  // This API was added in version 1.5.0.
+  LiteRtStatus (*litert_compiled_model_unregister_tensor_buffer)(
+      LiteRtCompiledModel compiled_model, LiteRtTensorBuffer tensor_buffer);
+  // litert_compiled_model.h: LiteRtGetCompiledModelLastInferenceDuration
+  // This API was added in version 1.6.0.
+  LiteRtStatus (*litert_get_compiled_model_last_inference_duration)(
+      LiteRtCompiledModelConst compiled_model, int64_t* duration_nanoseconds);
+  // litert_options.h: LiteRtSetOpResolverOption
+  // This API was added in version 1.7.0.
+  LiteRtStatus (*litert_set_op_resolver_option)(
+      LiteRtOptions options, LiteRtFindBuiltinOpFunc find_builtin_op,
+      LiteRtFindCustomOpFunc find_custom_op, void* user_data);
 } LiteRtRuntimeCApiStruct;
 
 // LINT.ThenChange(:version_number)

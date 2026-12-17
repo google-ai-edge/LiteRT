@@ -122,9 +122,54 @@ ABSL_FLAG(litert::qualcomm::QualcommOptions::DspPerformanceMode,
           litert::qualcomm::QualcommOptions::DspPerformanceMode::kDefault,
           "DSP performance mode.");
 
+ABSL_FLAG(litert::qualcomm::QualcommOptions::HtpPerfCtrlMode,
+          qualcomm_htp_perf_ctrl_mode,
+          litert::qualcomm::QualcommOptions::HtpPerfCtrlMode::kManual,
+          "HTP performance control mode. 'manual' (default): upvote once when "
+          "the context is ready and hold it for the context's lifetime. "
+          "'auto': per-inference upvote with a 300ms debounced downvote. "
+          "Only single-threaded (serialized) execution is supported: "
+          "concurrent inferences share one device power vote and would "
+          "interfere with each other.");
+
+ABSL_FLAG(litert::qualcomm::QualcommOptions::HtpPdSession,
+          qualcomm_htp_pd_session,
+          litert::qualcomm::QualcommOptions::HtpPdSession::kUnsigned,
+          "HTP Process Domain session. 'unsigned' (default) preserves the "
+          "existing HTP device configuration. 'signed' is required on "
+          "platforms that load signed HTP Skel libraries. 'adaptive' uses "
+          "unsigned PD when supported, otherwise signed PD.");
+
+ABSL_FLAG(litert::qualcomm::QualcommOptions::DspPerfCtrlMode,
+          qualcomm_dsp_perf_ctrl_mode,
+          litert::qualcomm::QualcommOptions::DspPerfCtrlMode::kManual,
+          "DSP performance control mode. 'manual' (default): upvote once when "
+          "the context is ready and hold it for the context's lifetime. "
+          "'auto': per-inference upvote with a 300ms debounced downvote. "
+          "Only single-threaded (serialized) execution is supported: "
+          "concurrent inferences share one device power vote and would "
+          "interfere with each other.");
+
+ABSL_FLAG(litert::qualcomm::QualcommOptions::DspPdSession,
+          qualcomm_dsp_pd_session,
+          litert::qualcomm::QualcommOptions::DspPdSession::kUnsigned,
+          "DSP Process Domain session. 'unsigned' (default) uses unsigned "
+          "PD. 'signed' uses signed PD. 'adaptive' uses unsigned PD when "
+          "supported, otherwise signed PD.");
+
+ABSL_FLAG(litert::qualcomm::QualcommOptions::DspEncoding, qualcomm_dsp_encoding,
+          litert::qualcomm::QualcommOptions::DspEncoding::kStatic,
+          "DSP graph encoding. 'static' (default): more performant, less "
+          "precise. 'dynamic': more precise, less performant.");
+
 ABSL_FLAG(::litert::tools::IntList, qualcomm_dump_tensor_ids, {},
           "Debug Feature. Ids to dump as outputs. Comma-separated list of "
           "string. Use -1 to dump all op outputs.");
+ABSL_FLAG(
+    std::string, qualcomm_tensor_dump_dir, "",
+    "Directory for tensor dumps during inference. Select tensors at compile "
+    "time with --qualcomm_dump_tensor_ids. Empty uses dumped_tensors/ in the "
+    "current working directory.");
 namespace litert::qualcomm {
 
 bool AbslParseFlag(absl::string_view text,
@@ -265,6 +310,144 @@ std::string AbslUnparseFlag(QualcommOptions::DspPerformanceMode options) {
   }
 }
 
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::HtpPerfCtrlMode* options,
+                   std::string* error) {
+  if (text == "manual") {
+    *options = QualcommOptions::HtpPerfCtrlMode::kManual;
+    return true;
+  }
+  if (text == "auto") {
+    *options = QualcommOptions::HtpPerfCtrlMode::kAuto;
+    return true;
+  }
+  *error = "Unknown htp_perf_ctrl_mode; valid values: manual, auto";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::HtpPerfCtrlMode options) {
+  switch (options) {
+    case QualcommOptions::HtpPerfCtrlMode::kManual:
+      return "manual";
+    case QualcommOptions::HtpPerfCtrlMode::kAuto:
+      return "auto";
+    default:
+      return "manual";
+  }
+}
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::HtpPdSession* out,
+                   std::string* error) {
+  if (text == "unsigned") {
+    *out = QualcommOptions::HtpPdSession::kUnsigned;
+    return true;
+  }
+  if (text == "signed") {
+    *out = QualcommOptions::HtpPdSession::kSigned;
+    return true;
+  }
+  if (text == "adaptive") {
+    *out = QualcommOptions::HtpPdSession::kAdaptive;
+    return true;
+  }
+  *error = "Unknown htp_pd_session; valid values: unsigned, signed, adaptive";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::HtpPdSession value) {
+  switch (value) {
+    case QualcommOptions::HtpPdSession::kUnsigned:
+      return "unsigned";
+    case QualcommOptions::HtpPdSession::kSigned:
+      return "signed";
+    case QualcommOptions::HtpPdSession::kAdaptive:
+      return "adaptive";
+  }
+  ABSL_CHECK(false) << "Unknown HtpPdSession: " << static_cast<int>(value);
+}
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::DspPerfCtrlMode* options,
+                   std::string* error) {
+  if (text == "manual") {
+    *options = QualcommOptions::DspPerfCtrlMode::kManual;
+    return true;
+  }
+  if (text == "auto") {
+    *options = QualcommOptions::DspPerfCtrlMode::kAuto;
+    return true;
+  }
+  *error = "Unknown dsp_perf_ctrl_mode; valid values: manual, auto";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::DspPerfCtrlMode options) {
+  switch (options) {
+    case QualcommOptions::DspPerfCtrlMode::kManual:
+      return "manual";
+    case QualcommOptions::DspPerfCtrlMode::kAuto:
+      return "auto";
+    default:
+      return "manual";
+  }
+}
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::DspPdSession* out,
+                   std::string* error) {
+  if (text == "unsigned") {
+    *out = QualcommOptions::DspPdSession::kUnsigned;
+    return true;
+  }
+  if (text == "signed") {
+    *out = QualcommOptions::DspPdSession::kSigned;
+    return true;
+  }
+  if (text == "adaptive") {
+    *out = QualcommOptions::DspPdSession::kAdaptive;
+    return true;
+  }
+  *error = "Unknown dsp_pd_session; valid values: unsigned, signed, adaptive";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::DspPdSession value) {
+  switch (value) {
+    case QualcommOptions::DspPdSession::kUnsigned:
+      return "unsigned";
+    case QualcommOptions::DspPdSession::kSigned:
+      return "signed";
+    case QualcommOptions::DspPdSession::kAdaptive:
+      return "adaptive";
+  }
+  ABSL_CHECK(false) << "Unknown DspPdSession: " << static_cast<int>(value);
+}
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::DspEncoding* dsp_encoding,
+                   std::string* error) {
+  if (text == "static") {
+    *dsp_encoding = QualcommOptions::DspEncoding::kStatic;
+    return true;
+  }
+  if (text == "dynamic") {
+    *dsp_encoding = QualcommOptions::DspEncoding::kDynamic;
+    return true;
+  }
+  *error = "Unknown dsp_encoding; valid values: static, dynamic";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::DspEncoding dsp_encoding) {
+  switch (dsp_encoding) {
+    case QualcommOptions::DspEncoding::kStatic:
+      return "static";
+    case QualcommOptions::DspEncoding::kDynamic:
+      return "dynamic";
+    default:
+      return "static";
+  }
+}
+
 }  // namespace litert::qualcomm
 
 ABSL_FLAG(litert::qualcomm::QualcommOptions::GraphIOTensorMemType,
@@ -361,9 +544,28 @@ ABSL_FLAG(
     std::string, qualcomm_dlc_dir, "",
     "DLC directory. If provided, you can obtain Qnn graphs in DLC format.");
 
+ABSL_FLAG(std::string, qualcomm_graph_transform, "",
+          "Comma-separated list of graph transform options to apply, e.g. "
+          "\"option1,option2\".");
+
 ABSL_FLAG(uint32_t, qualcomm_vtcm_size, 0,
           "The vtcm size of the target device. If this option is set to 0, the "
           "max size of vtcm size will be used.");
+
+ABSL_FLAG(uint32_t, qualcomm_htp_device_id, 0,
+          "The HTP device ID to select from QNN platform information. "
+          "A nonzero value requires a matching platform-reported device; 0 "
+          "leaves device selection to QNN's default configuration.");
+
+ABSL_FLAG(uint32_t, qualcomm_htp_file_read_memory_budget_mb, 0,
+          "Caps the host memory (MB) used to read a context binary during HTP "
+          "deserialization. 0 disables the feature (default). A smaller budget "
+          "may reduce peak host RSS and increase initialization time.");
+
+ABSL_FLAG(
+    bool, qualcomm_htp_context_init_acceleration, false,
+    "Use all HTP hardware threads to accelerate context-binary "
+    "deserialization. This can contend with concurrent HTP graph execution.");
 
 ABSL_FLAG(uint32_t, qualcomm_num_hvx_thread, 0,
           "The number of hvx threads for the target device. If this option is "
@@ -378,14 +580,35 @@ ABSL_FLAG(litert::qualcomm::QualcommOptions::OptimizationLevel,
 ABSL_FLAG(litert::qualcomm::QualcommOptions::GraphPriority,
           qualcomm_graph_priority,
           litert::qualcomm::QualcommOptions::GraphPriority::kDefault,
-          "QNN graph priority, If the option is set to 'default', the "
-          "QNN_PRIORITY_DEFAULT (Equal to QNN_PRIORITY_NORMAL) will be used.");
+          "QNN graph priority. 'default' maps to QNN_PRIORITY_NORMAL. "
+          "Effective at both compile and dispatch time; on HTP the "
+          "dispatch-time value wins.");
 
 ABSL_FLAG(std::string, qualcomm_saver_output_dir, "",
           "Saver output directory. If provided, you can obtain saver_output.c "
           "and params.bin. Saver records all QNN API calls into files which "
           "can be replayed on any QNN backend. See Qualcomm "
           "AI Runtime (QAIRT) SDK document for more details.");
+
+ABSL_FLAG(std::string, qualcomm_schematic_dir, "",
+          "Qualcomm schematic directory. If provided, you can obtain "
+          "schematic.bin for optrace.");
+
+ABSL_FLAG(std::string, qualcomm_qnn_lib_dir, "",
+          "Path to directory containing CPU host QNN shared libraries "
+          "(libQnnSystem.so, libQnnHtp.so, etc.). If not set, falls back to "
+          "the plugin directory (shared_library_dir), then to standard system "
+          "loader paths.");
+
+ABSL_FLAG(std::string, qualcomm_dsp_skel_dir, "",
+          "Path to directory containing Hexagon DSP Skel shared libraries "
+          "(libQnnHtpV*Skel.so) used to configure ADSP_LIBRARY_PATH for "
+          "FastRPC. If not set, falls back to qualcomm_qnn_lib_dir, then to "
+          "the plugin directory (shared_library_dir).");
+
+ABSL_FLAG(std::string, qualcomm_lpai_prepare_config, "",
+          "Path to an LPAI native prepare JSON file. Native prepare JSON is "
+          "supported by QAIRT SDK v2.51.1 or newer.");
 
 namespace litert::qualcomm {
 
@@ -479,10 +702,56 @@ ABSL_FLAG(bool, qualcomm_use_fold_relu, true,
           "optimization is correct when quantization ranges for convolution "
           "are equal to or are subset of the Relu operation.");
 
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::OpNameFormat* out,
+                   std::string* error) {
+  if (text == "basic") {
+    *out = QualcommOptions::OpNameFormat::kBasic;
+    return true;
+  }
+  if (text == "detailed") {
+    *out = QualcommOptions::OpNameFormat::kDetailed;
+    return true;
+  }
+  *error = "Unknown op_name_format; expected \"detailed\" or \"basic\"";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::OpNameFormat v) {
+  switch (v) {
+    case QualcommOptions::OpNameFormat::kBasic:
+      return "basic";
+    case QualcommOptions::OpNameFormat::kDetailed:
+      return "detailed";
+  }
+  return "basic";
+}
+
+}  // namespace litert::qualcomm
+
+ABSL_FLAG(
+    litert::qualcomm::QualcommOptions::OpNameFormat, qualcomm_op_name_format,
+    litert::qualcomm::QualcommOptions::OpNameFormat::kBasic,
+    "Op name format for QNN graph ops. \"detailed\" includes the "
+    "tensor-path namespace prefix and LiteRt op ID suffix, giving "
+    "full traceability at the cost of longer op names. \"basic\" "
+    "omits them, producing shorter op names.");
+
+ABSL_FLAG(bool, qualcomm_htp_dlbc, false,
+          "Enable HTP DLBC input compression.");
+
+ABSL_FLAG(bool, qualcomm_htp_dlbc_weights, false,
+          "Enable HTP DLBC weight compression.");
+
 ABSL_FLAG(
     std::int32_t, qualcomm_htp_p_point, 0,
     "P points are experimental (HTP backend with O3 only) and map to "
     "predefined compiler configurations affecting latency and DRAM bandwidth.");
+
+ABSL_FLAG(std::int32_t, qualcomm_htp_weight_sharing_channel_tile_size, 0,
+          "Channel tile size used by weight sharing during graph finalization. "
+          "A value of 0 disables this config.");
 
 ABSL_FLAG(litert::qualcomm::QualcommOptions::Backend, qualcomm_backend,
           litert::qualcomm::QualcommOptions::Backend::kHtp,
@@ -508,6 +777,10 @@ bool AbslParseFlag(absl::string_view text, QualcommOptions::Backend* options,
     *options = QualcommOptions::Backend::kIr;
     return true;
   }
+  if (text == "lpai") {
+    *options = QualcommOptions::Backend::kLpai;
+    return true;
+  }
   *error = "Unknown QNN backend";
   return false;
 }
@@ -524,6 +797,138 @@ std::string AbslUnparseFlag(QualcommOptions::Backend options) {
       return "dsp";
     case QualcommOptions::Backend::kIr:
       return "ir";
+    case QualcommOptions::Backend::kLpai:
+      return "lpai";
+  }
+}
+
+}  // namespace litert::qualcomm
+// NOLINTEND(*alien-types*)
+
+// LPAI OPTIONS ////////////////////////////////////////////////////////////////
+
+// NOLINTBEGIN(*alien-types*)
+ABSL_FLAG(litert::qualcomm::QualcommOptions::LpaiTarget, qualcomm_lpai_target,
+          litert::qualcomm::QualcommOptions::LpaiTarget::kAdsp,
+          "LPAI target environment. Valid settings: \"x86\", "
+          "\"arm\", \"adsp\", \"tensilica\".");
+
+ABSL_FLAG(uint32_t, qualcomm_lpai_fps, 1,
+          "LPAI target inference rate (invocations per second).");
+
+ABSL_FLAG(uint32_t, qualcomm_lpai_ftrt_ratio, 10,
+          "LPAI faster-than-real-time ratio.");
+
+ABSL_FLAG(litert::qualcomm::QualcommOptions::LpaiClientPerfType,
+          qualcomm_lpai_client_perf_type,
+          litert::qualcomm::QualcommOptions::LpaiClientPerfType::kDefault,
+          "LPAI client perf type. Valid settings: \"default\", \"real_time\", "
+          "\"non_real_time\".");
+
+ABSL_FLAG(litert::qualcomm::QualcommOptions::LpaiCoreAffinityType,
+          qualcomm_lpai_core_affinity_type,
+          litert::qualcomm::QualcommOptions::LpaiCoreAffinityType::kDefault,
+          "LPAI core affinity. Valid settings: \"default\", \"soft\", "
+          "\"hard\".");
+
+ABSL_FLAG(uint32_t, qualcomm_lpai_core_selection, 0,
+          "LPAI core selection bitmask: 0x01 = core 0, 0x02 = core 1, 0 = no "
+          "preference.");
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::LpaiTarget* options,
+                   std::string* error) {
+  if (text == "x86") {
+    *options = QualcommOptions::LpaiTarget::kX86;
+    return true;
+  }
+  if (text == "arm") {
+    *options = QualcommOptions::LpaiTarget::kArm;
+    return true;
+  }
+  if (text == "adsp") {
+    *options = QualcommOptions::LpaiTarget::kAdsp;
+    return true;
+  }
+  if (text == "tensilica") {
+    *options = QualcommOptions::LpaiTarget::kTensilica;
+    return true;
+  }
+  *error = "Unknown LPAI target environment";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::LpaiTarget options) {
+  switch (options) {
+    case QualcommOptions::LpaiTarget::kX86:
+      return "x86";
+    case QualcommOptions::LpaiTarget::kArm:
+      return "arm";
+    case QualcommOptions::LpaiTarget::kAdsp:
+      return "adsp";
+    case QualcommOptions::LpaiTarget::kTensilica:
+      return "tensilica";
+  }
+}
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::LpaiClientPerfType* options,
+                   std::string* error) {
+  if (text == "default") {
+    *options = QualcommOptions::LpaiClientPerfType::kDefault;
+    return true;
+  }
+  if (text == "real_time") {
+    *options = QualcommOptions::LpaiClientPerfType::kRealTime;
+    return true;
+  }
+  if (text == "non_real_time") {
+    *options = QualcommOptions::LpaiClientPerfType::kNonRealTime;
+    return true;
+  }
+  *error = "Unknown LPAI client perf type";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::LpaiClientPerfType options) {
+  switch (options) {
+    case QualcommOptions::LpaiClientPerfType::kDefault:
+      return "default";
+    case QualcommOptions::LpaiClientPerfType::kRealTime:
+      return "real_time";
+    case QualcommOptions::LpaiClientPerfType::kNonRealTime:
+      return "non_real_time";
+  }
+}
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::LpaiCoreAffinityType* options,
+                   std::string* error) {
+  if (text == "default") {
+    *options = QualcommOptions::LpaiCoreAffinityType::kDefault;
+    return true;
+  }
+  if (text == "soft") {
+    *options = QualcommOptions::LpaiCoreAffinityType::kSoft;
+    return true;
+  }
+  if (text == "hard") {
+    *options = QualcommOptions::LpaiCoreAffinityType::kHard;
+    return true;
+  }
+  *error = "Unknown LPAI core affinity type";
+  return false;
+}
+
+std::string AbslUnparseFlag(QualcommOptions::LpaiCoreAffinityType options) {
+  switch (options) {
+    case QualcommOptions::LpaiCoreAffinityType::kDefault:
+      return "default";
+    case QualcommOptions::LpaiCoreAffinityType::kSoft:
+      return "soft";
+    case QualcommOptions::LpaiCoreAffinityType::kHard:
+      return "hard";
   }
 }
 
@@ -632,12 +1037,30 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
       absl::GetFlag(FLAGS_qualcomm_dsp_performance_mode);
   opts.SetDspPerformanceMode(dsp_performance_mode);
 
+  const auto htp_perf_ctrl_mode =
+      absl::GetFlag(FLAGS_qualcomm_htp_perf_ctrl_mode);
+  opts.SetHtpPerfCtrlMode(htp_perf_ctrl_mode);
+
+  const auto htp_pd_session = absl::GetFlag(FLAGS_qualcomm_htp_pd_session);
+  opts.SetHtpPdSession(htp_pd_session);
+
+  const auto dsp_perf_ctrl_mode =
+      absl::GetFlag(FLAGS_qualcomm_dsp_perf_ctrl_mode);
+  opts.SetDspPerfCtrlMode(dsp_perf_ctrl_mode);
+
+  const auto dsp_pd_session = absl::GetFlag(FLAGS_qualcomm_dsp_pd_session);
+  opts.SetDspPdSession(dsp_pd_session);
+
+  const auto dsp_encoding = absl::GetFlag(FLAGS_qualcomm_dsp_encoding);
+  opts.SetDspEncoding(dsp_encoding);
+
   const auto profiling = absl::GetFlag(FLAGS_qualcomm_profiling);
   opts.SetProfiling(profiling);
 
   const auto dump_tensor_ids =
       absl::GetFlag(FLAGS_qualcomm_dump_tensor_ids).elements;
   opts.SetDumpTensorIds(dump_tensor_ids);
+  opts.SetTensorDumpDir(absl::GetFlag(FLAGS_qualcomm_tensor_dump_dir));
 
   const std::string ir_json_dir = absl::GetFlag(FLAGS_qualcomm_ir_json_dir);
   opts.SetIrJsonDir(ir_json_dir);
@@ -645,8 +1068,23 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
   const std::string dlc_dir = absl::GetFlag(FLAGS_qualcomm_dlc_dir);
   opts.SetDlcDir(dlc_dir);
 
+  const std::string graph_transform =
+      absl::GetFlag(FLAGS_qualcomm_graph_transform);
+  opts.SetGraphTransform(graph_transform);
+
   const auto vtcm_size = absl::GetFlag(FLAGS_qualcomm_vtcm_size);
   opts.SetVtcmSize(vtcm_size);
+
+  const auto htp_device_id = absl::GetFlag(FLAGS_qualcomm_htp_device_id);
+  opts.SetHtpDeviceId(htp_device_id);
+
+  const auto htp_file_read_memory_budget_mb =
+      absl::GetFlag(FLAGS_qualcomm_htp_file_read_memory_budget_mb);
+  opts.SetHtpFileReadMemoryBudgetMB(htp_file_read_memory_budget_mb);
+
+  const auto htp_context_init_acceleration =
+      absl::GetFlag(FLAGS_qualcomm_htp_context_init_acceleration);
+  opts.SetHtpContextInitAcceleration(htp_context_init_acceleration);
 
   const auto num_hvx_threads = absl::GetFlag(FLAGS_qualcomm_num_hvx_thread);
   opts.SetNumHvxThreads(num_hvx_threads);
@@ -664,8 +1102,22 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
   const auto use_fold_relu = absl::GetFlag(FLAGS_qualcomm_use_fold_relu);
   opts.SetUseFoldReLU(use_fold_relu);
 
+  const auto op_name_format = absl::GetFlag(FLAGS_qualcomm_op_name_format);
+  opts.SetOpNameFormat(op_name_format);
+
+  const auto htp_dlbc = absl::GetFlag(FLAGS_qualcomm_htp_dlbc);
+  opts.SetHtpDlbc(htp_dlbc);
+
+  const auto htp_dlbc_weights = absl::GetFlag(FLAGS_qualcomm_htp_dlbc_weights);
+  opts.SetHtpDlbcWeights(htp_dlbc_weights);
+
   const auto htp_p_point = absl::GetFlag(FLAGS_qualcomm_htp_p_point);
   opts.SetHtpPPoint(htp_p_point);
+
+  const auto htp_weight_sharing_channel_tile_size =
+      absl::GetFlag(FLAGS_qualcomm_htp_weight_sharing_channel_tile_size);
+  opts.SetHtpWeightSharingChannelTileSize(
+      htp_weight_sharing_channel_tile_size);
 
   const auto qnn_backend = absl::GetFlag(FLAGS_qualcomm_backend);
   opts.SetBackend(qnn_backend);
@@ -678,9 +1130,47 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
       absl::GetFlag(FLAGS_qualcomm_graph_io_tensor_mem_type);
   opts.SetGraphIOTensorMemType(graph_io_tensor_mem_type);
 
+  const std::string schematic_dir = absl::GetFlag(FLAGS_qualcomm_schematic_dir);
+  opts.SetSchematicDir(schematic_dir);
+
+  const std::string qnn_lib_dir = absl::GetFlag(FLAGS_qualcomm_qnn_lib_dir);
+  if (!qnn_lib_dir.empty()) {
+    opts.SetQnnLibDir(qnn_lib_dir);
+  }
+
+  const std::string dsp_skel_dir = absl::GetFlag(FLAGS_qualcomm_dsp_skel_dir);
+  if (!dsp_skel_dir.empty()) {
+    opts.SetDspSkelDir(dsp_skel_dir);
+  }
+
   const auto custom_op_package =
       absl::GetFlag(FLAGS_qualcomm_custom_op_package);
   LITERT_RETURN_IF_ERROR(opts.SetCustomOpPackage(custom_op_package));
+
+  const auto lpai_target = absl::GetFlag(FLAGS_qualcomm_lpai_target);
+  opts.SetLpaiTarget(lpai_target);
+
+  const auto lpai_fps = absl::GetFlag(FLAGS_qualcomm_lpai_fps);
+  opts.SetLpaiFps(lpai_fps);
+
+  const auto lpai_ftrt_ratio = absl::GetFlag(FLAGS_qualcomm_lpai_ftrt_ratio);
+  opts.SetLpaiFtrtRatio(lpai_ftrt_ratio);
+
+  const auto lpai_client_perf_type =
+      absl::GetFlag(FLAGS_qualcomm_lpai_client_perf_type);
+  opts.SetLpaiClientPerfType(lpai_client_perf_type);
+
+  const auto lpai_core_affinity_type =
+      absl::GetFlag(FLAGS_qualcomm_lpai_core_affinity_type);
+  opts.SetLpaiCoreAffinityType(lpai_core_affinity_type);
+
+  const auto lpai_core_selection =
+      absl::GetFlag(FLAGS_qualcomm_lpai_core_selection);
+  opts.SetLpaiCoreSelection(lpai_core_selection);
+
+  const std::string lpai_prepare_config =
+      absl::GetFlag(FLAGS_qualcomm_lpai_prepare_config);
+  opts.SetLpaiPrepareConfig(lpai_prepare_config);
 
   return {};
 }
@@ -690,7 +1180,8 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
 namespace litert::qualcomm {
 
 LITERT_REGISTER_OPTIONS_PARSER([](Options& options) -> Expected<void> {
-  LITERT_ASSIGN_OR_RETURN(auto& qualcomm_opts, options.GetQualcommOptions());
+  LITERT_ASSIGN_OR_RETURN(auto& qualcomm_opts,
+                          options.GetOptions<QualcommOptions>());
   return UpdateQualcommOptionsFromFlags(qualcomm_opts);
 });
 

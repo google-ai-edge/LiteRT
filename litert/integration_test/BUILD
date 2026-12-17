@@ -16,12 +16,16 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_library.bzl", "sh_library")
+
+# copybara:uncomment load("//litert:version.bzl", "LITERT_ANDROID_NDK_MIN_SDK_VERSION")
 load("//litert/build_common:litert_build_defs.bzl", "if_oss")
 load("//litert/build_common:special_rule.bzl", "litert_android_linkopts")
 load("//litert/integration_test:litert_device.bzl", "litert_device_exec", "litert_device_test", "litert_integration_test")
 load("//litert/integration_test:litert_device_common.bzl", "cc_import_files", "device_rlocation", "get_libs")
 load("//litert/integration_test:litert_device_script.bzl", "litert_device_script", "make_download_model_provider")
-# copybara:uncomment load("//litert/integration_test/google:litert_device_guitar.bzl", "litert_intel_openvino_mh_guitar_test", "litert_mediatek_mh_guitar_test", "litert_mh_guitar_test", "litert_pixel_9_mh_guitar_test", "litert_qualcomm_mh_guitar_test")
+# copybara:uncomment load("//litert/integration_test/google:litert_device_guitar.bzl", "litert_intel_openvino_mh_guitar_test", "litert_mediatek_mh_guitar_test", "litert_mh_guitar_test", "litert_pixel_9_mh_guitar_test", "litert_pixel_mh_guitar_test", "litert_qualcomm_mh_guitar_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -180,6 +184,32 @@ litert_integration_test(
     models = "//litert/integration_test/models:classic_ml",
 )
 
+# APPLE COREAI -------------------------------------------------------------------------------------
+
+cc_test(
+    name = "apple_coreai_smoketest",
+    srcs = ["smoketests/apple_coreai_smoketest.cc"],
+    data = [
+        "//litert/vendors/apple_coreai/dispatch:libLiteRtDispatch_AppleCoreAI_dylib",
+    ],
+    tags = [
+        "manual",
+        "nobuilder",
+        "notap",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_runtime_context_testonly",
+        "//litert/cc:litert_expected",
+        "//litert/cc/internal:litert_shared_library",
+        "//litert/test:common",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # copybara:uncomment_begin(google-only)
 # # GOOGLE-ONLY ######################################################################################
 #
@@ -195,7 +225,7 @@ litert_integration_test(
 # # --test_output=streamed \
 # # --notest_loasd \
 # # --test_arg=--allocation_exit_strategy=FAIL_FAST_NO_MATCH --test_arg=--run_as=mobileiq-user \
-# # --android_ndk_min_sdk_version=23
+# # --android_ndk_min_sdk_version=24
 # # ```
 # #
 # # The following can be copied into your bazelrc to set these with --config=litert_mh
@@ -207,7 +237,7 @@ litert_integration_test(
 # # build:litert_mh --test_output=streamed
 # # build:litert_mh --test_arg=--allocation_exit_strategy=FAIL_FAST_NO_MATCH --test_arg=--run_as=mobileiq-user
 # # build:litert_mh --compilation_mode=opt`
-# # build:litert_mh --android_ndk_min_sdk_version=23
+# # build:litert_mh --android_ndk_min_sdk_version=24
 # #```
 #
 # # MH PERMISSIONS
@@ -227,12 +257,11 @@ litert_integration_test(
 #     # "//litert/runtime/dispatch:dispatch_delegate_google_tensor_test",
 #     # "//litert/runtime/dispatch:dispatch_delegate_cascade_google_tensor_test",
 #     # "//litert/runtime/dispatch:dispatch_delegate_mixed_cascade_google_tensor_test",
-#     # "//litert/cc:litert_compiled_model_gpu_device_test",
+#     "//litert/cc:litert_compiled_model_gpu_device_test",
 #     # "//litert/cc:litert_compiled_model_google_tensor_test",
 #     # "//litert/vendors/google_tensor/dispatch:dispatch_api_google_tensor_test",
 #     # "//litert/vendors/google_tensor/dispatch:dispatch_api_async_google_tensor_test",
 #     # "//litert/runtime:gl_buffer_device_test",
-#     # "//litert/cc/dynamic_runtime:litert_tensor_buffer_device_test",
 # ]
 #
 # guitar_workflow_test(
@@ -275,7 +304,6 @@ litert_integration_test(
 #     "//litert/runtime:gl_buffer_device_test",
 #     # TODO: b/466050076 - Reenable once pthread issue is resolved.
 #     # "//litert/cc:litert_compiled_model_qualcomm_test",
-#     "//litert/cc/dynamic_runtime:litert_tensor_buffer_device_test",
 #     "//litert/cc:litert_compiled_model_gpu_device_test",
 # ]
 #
@@ -330,6 +358,7 @@ litert_integration_test(
 #     "//litert/runtime/dispatch:dispatch_delegate_mediatek_test",
 #     "//litert/runtime/dispatch:dispatch_delegate_cascade_mediatek_test",
 #     "//litert/runtime/dispatch:dispatch_delegate_mixed_cascade_mediatek_test",
+#     "//litert/cc:litert_compiled_model_gpu_device_test",
 # ]
 #
 # guitar_workflow_test(
@@ -339,6 +368,36 @@ litert_integration_test(
 #         tests = [
 #             litert_mediatek_mh_guitar_test(
 #                 targets = MEDIATEK_GUITAR_TARGS_SMALL,
+#             ),
+#         ],
+#     ),
+#     tags = [
+#         "external",
+#         "guitar",
+#         "manual",
+#         "notap",
+#     ],
+# )
+#
+# # Guitar GPU ---------------------------------------------------------------------------------------
+#
+# GPU_GUITAR_TARGS_SMALL = [
+#     "//litert/cc:litert_compiled_model_gpu_device_test",
+# ]
+#
+# guitar_workflow_test(
+#     name = "litert_guitar_device_tests_small_gpu",
+#     auto_deps = GPU_GUITAR_TARGS_SMALL,
+#     integration_test = guitar.IntegrationTest(
+#         tests = [
+#             litert_pixel_9_mh_guitar_test(
+#                 targets = GPU_GUITAR_TARGS_SMALL,
+#             ),
+#             litert_qualcomm_mh_guitar_test(
+#                 targets = GPU_GUITAR_TARGS_SMALL,
+#             ),
+#             litert_mediatek_mh_guitar_test(
+#                 targets = GPU_GUITAR_TARGS_SMALL,
 #             ),
 #         ],
 #     ),
@@ -372,6 +431,8 @@ litert_integration_test(
 #         "manual",
 #         "notap",
 #     ],
+#     # OpenVINO targets are only built for android_x86_64.
+#     validation_test_tags = ["not_build:arm"],
 # )
 #
 # INTEL_OPENVINO_GUITAR_TARGS_INTEGRATION = [
@@ -394,6 +455,8 @@ litert_integration_test(
 #         "manual",
 #         "notap",
 #     ],
+#     # OpenVINO targets are only built for android_x86_64.
+#     validation_test_tags = ["not_build:arm"],
 # )
 #
 # # Guitar CPU ---------------------------------------------------------------------------------------
@@ -425,10 +488,13 @@ litert_integration_test(
 #     name = "litert_guitar_device_integration_tests_kotlin",
 #     auto_deps = [
 #         "//litert/kotlin/src/tests/google:litert_kotlin_api_mh_test",
+#         "//litert/kotlin/src/tests/google:litert_kotlin_api_gpu_mh_test",
 #         "//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_qualcomm",
-#         # TODO: b/450621174 - Reenable flaky device tests
-#         # "//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_google_tensor",
+#         "//litert/kotlin/src/tests/google:litert_kotlin_api_npu_jit_mh_test_qualcomm",
+#         "//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_google_tensor",
+#         "//litert/kotlin/src/tests/google:litert_kotlin_api_npu_jit_mh_test_google_tensor",
 #         "//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_mediatek",
+#         "//litert/kotlin/src/tests/google:litert_kotlin_api_npu_jit_mh_test_mediatek",
 #     ],
 #     integration_test = guitar.IntegrationTest(
 #         tests = [
@@ -439,15 +505,30 @@ litert_integration_test(
 #                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_gpu_mh_test"],
 #             ),
 #             litert_qualcomm_mh_guitar_test(
+#                 is_instrumentation_test = True,
 #                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_qualcomm"],
 #             ),
-#             # TODO: b/450621174 - Reenable flaky device tests
-#             # litert_pixel_9_mh_guitar_test(
-#             #     dimension_model = "pixel 9",
-#             #     targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_google_tensor"],
-#             # ),
+#             litert_qualcomm_mh_guitar_test(
+#                 is_instrumentation_test = True,
+#                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_npu_jit_mh_test_qualcomm"],
+#             ),
+#             litert_pixel_mh_guitar_test(
+#                 dimension_model = "pixel 11",
+#                 is_instrumentation_test = True,
+#                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_google_tensor"],
+#             ),
+#             litert_pixel_mh_guitar_test(
+#                 dimension_model = "pixel 11",
+#                 is_instrumentation_test = True,
+#                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_npu_jit_mh_test_google_tensor"],
+#             ),
 #             litert_mediatek_mh_guitar_test(
+#                 is_instrumentation_test = True,
 #                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_npu_mh_test_mediatek"],
+#             ),
+#             litert_mediatek_mh_guitar_test(
+#                 is_instrumentation_test = True,
+#                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_npu_jit_mh_test_mediatek"],
 #             ),
 #         ],
 #     ),
@@ -459,17 +540,17 @@ litert_integration_test(
 #     ],
 # )
 #
-# # Same as above, but for SDK 23 devices. NPU is not included as it requires 31+.
+# # Same as above, but for min SDK devices. NPU is not included as it requires 31+.
 # # GPU is not included due to OpenCL unavailability on some devices.
 # guitar_workflow_test(
-#     name = "litert_guitar_device_integration_tests_kotlin_sdk_23",
+#     name = "litert_guitar_device_integration_tests_kotlin_min_sdk",
 #     auto_deps = [
 #         "//litert/kotlin/src/tests/google:litert_kotlin_api_mh_test",
 #     ],
 #     integration_test = guitar.IntegrationTest(
 #         tests = [
 #             litert_mh_guitar_test(
-#                 sdk_version = 23,
+#                 sdk_version = LITERT_ANDROID_NDK_MIN_SDK_VERSION,
 #                 targets = ["//litert/kotlin/src/tests/google:litert_kotlin_api_mh_test"],
 #             ),
 #         ],
@@ -661,6 +742,32 @@ cc_import_files(
     target = "@qairt//:libQnnHtpPrepare.so",
 )
 
+# copybara:uncomment_begin(google-only)
+# cc_import_files(
+#     name = "libQnnHtpV69Stub.so",
+#     testonly = True,
+#     target = "@qairt//:libQnnHtpV69Stub.so",
+# )
+#
+# cc_import_files(
+#     name = "libQnnHtpV69Skel.so",
+#     testonly = True,
+#     target = "@qairt//:libQnnHtpV69Skel.so",
+# )
+#
+# cc_import_files(
+#     name = "libQnnHtpV73Stub.so",
+#     testonly = True,
+#     target = "@qairt//:libQnnHtpV73Stub.so",
+# )
+#
+# cc_import_files(
+#     name = "libQnnHtpV73Skel.so",
+#     testonly = True,
+#     target = "@qairt//:libQnnHtpV73Skel.so",
+# )
+# copybara:uncomment_end
+
 cc_import_files(
     name = "libQnnHtpV75Stub.so",
     testonly = True,
@@ -684,6 +791,20 @@ cc_import_files(
     testonly = True,
     target = "@qairt//:libQnnHtpV79Skel.so",
 )
+
+# copybara:uncomment_begin(google-only)
+# cc_import_files(
+#     name = "libQnnHtpV81Stub.so",
+#     testonly = True,
+#     target = "@qairt//:libQnnHtpV81Stub.so",
+# )
+#
+# cc_import_files(
+#     name = "libQnnHtpV81Skel.so",
+#     testonly = True,
+#     target = "@qairt//:libQnnHtpV81Skel.so",
+# )
+# copybara:uncomment_end
 
 cc_import_files(
     name = "libQnnIr.so",

@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "tflite/delegates/gpu/cl/buffer.h"
@@ -253,7 +254,7 @@ absl::Status ClarifyWithCommandBuffer(ProfilingCommandQueue* queue,
       RETURN_IF_ERROR(cbs[index].Enqueue(queue, &events[index]));
     }
   }
-  clFinish(queue->queue());
+  queue->WaitForCompletion().IgnoreError();
   for (int node_index = 0; node_index < nodes.size(); ++node_index) {
     double min_time_ns = std::numeric_limits<double>::max();
     for (int t = 0; t < num_tries; ++t) {
@@ -473,7 +474,8 @@ void InferenceContext::InitFromGpuModel(const GpuInfo& gpu_info,
     output_ids_.push_back(output.first);
   }
   if (gpu_info.opencl_info.IsCLVK() &&
-      gpu_info.SupportsExtension("cl_khr_command_buffer")) {
+      gpu_info.SupportsExtension("cl_khr_command_buffer") &&
+      clCreateCommandBufferKHR != nullptr) {
     use_command_buffer_ = true;
     command_buffer_ = nullptr;
   }
@@ -858,13 +860,15 @@ absl::Status InferenceContext::AddCommandBufferToQueue(CLCommandQueue* queue) {
   return absl::OkStatus();
 }
 
-void InferenceContext::FlushQueue(CLCommandQueue* queue) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InferenceContext::FlushQueue(
+    CLCommandQueue* queue) {
   if (!gpu_info_.opencl_info.IsCLVK()) {
     clFlush(queue->queue());
   }
 }
 
-absl::Status InferenceContext::AddToQueue(CLCommandQueue* queue) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status InferenceContext::AddToQueue(
+    CLCommandQueue* queue) {
   if (recordable_queue_ && recordable_queue_->IsSupported()) {
     return recordable_queue_->Execute(queue);
   }
@@ -959,7 +963,8 @@ absl::Status InferenceContext::ProfileTime(ProfilingCommandQueue* queue,
   }
 
   if (gpu_info_.IsPowerVR()) {
-    if (gpu_info_.SupportsExtension("cl_khr_command_buffer")) {
+    if (gpu_info_.SupportsExtension("cl_khr_command_buffer") &&
+        clCreateCommandBufferKHR != nullptr) {
       RETURN_IF_ERROR(ClarifyTimeWithCommandBuffer(queue, result));
       RETURN_IF_ERROR(ClarifyTimeWithCommandBuffer(queue, result));
     } else {

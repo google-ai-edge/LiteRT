@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# copybara:uncomment load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
+# copybara:uncomment load("@rules_python//python:py_test.bzl", "py_test")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 
 WINDOWS_PYBIND_UNDEFS = select({
     "//litert:windows": [
@@ -39,20 +39,21 @@ cc_library(
     ],
     deps = [
         "//litert/c:litert_common",
-        "//litert/cc:litert_api_with_dynamic_runtime",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_model",
+        "//litert/cc:litert_tensor_buffer",
+        "//litert/cc/internal:litert_handle",
         "//litert/python/litert_wrapper/common:litert_wrapper_utils",
         "//tflite:framework",
         "//tflite/core:framework",
         "//tflite/types:half",
+        "//third_party/py/python_runtime:headers",  # buildcleaner: keep
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/types:span",
-        "@xla//third_party/python_runtime:headers",  # buildcleaner: keep
-    ] + select({
-        "//litert:windows": [
-            "//litert/c:litert_runtime_c_api_import",
-        ],
-        "//conditions:default": [],
-    }),
+    ],
 )
 
 pybind_extension(
@@ -75,10 +76,11 @@ pybind_extension(
     wrap_py_init = True,
     deps = [
         ":tensor_buffer_wrapper_lib",
-        "//litert/cc:litert_api_with_dynamic_runtime",
+        "//litert/cc:litert_model",
+        "//litert/cc:litert_tensor_buffer",
         "//tflite:framework",
+        "//third_party/py/python_runtime:headers",
         "@pybind11",
-        "@xla//third_party/python_runtime:headers",
     ],
 )
 
@@ -88,10 +90,12 @@ py_library(
         "tensor_buffer.py",
     ],
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_litert_tensor_buffer_wrapper",
-        "@org_tensorflow//third_party/py/numpy:headers",
+        "//third_party/py/numpy",
+        "@ml_dtypes_py//ml_dtypes",
     ],
 )
 
@@ -102,9 +106,11 @@ py_library(
 #     # Static linking is required because this loads a cc_binary as a shared
 #     # library, which would otherwise create ODR violations.
 #     # copybara:uncomment linking_mode = "static",
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":tensor_buffer",
-#         "@org_tensorflow//third_party/py/numpy:headers",
+#         "@ml_dtypes_py//ml_dtypes",
+#         "//third_party/py/numpy",
 #     ],
 # )
 # copybara:uncomment_end

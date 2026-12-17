@@ -56,6 +56,9 @@ class TensorWrapper final {
 
   void CloneTo(Qnn_Tensor_t& dst) const;
 
+  // Single-line description (name / dtype / dims / quant kind), for logging.
+  std::string ToString() const;
+
   // Accessors /////////////////////////////////////////////////////////
 
   template <typename T>
@@ -85,6 +88,11 @@ class TensorWrapper final {
   };
 
   QuantizeParamsWrapperVariant& GetQuantParams() { return quantize_params_; };
+
+  void SetQuantParams(const QuantizeParamsWrapperVariant& quantize_params) {
+    quantize_params_ = quantize_params;
+    UpdateQnnQuantParams();
+  }
 
   std::uint32_t GetRank() const;
 
@@ -159,8 +167,6 @@ class TensorWrapper final {
     qnn_tensor_.v2.clientBuf.data = owned_data_.data();
   }
 
-  void ConvertAxisScaleOffsetToScaleOffset();
-
   void MarkDump() {
     if (!absl::EndsWith(name_, kDumpSuffix)) {
       name_ += kDumpSuffix;
@@ -176,11 +182,28 @@ class TensorWrapper final {
     qnn_tensor_.v2.memHandle = memory_handle;
   }
 
+  // Overrides shape and data type in-place. Used by builders that know the
+  // correct spec for a tensor whose shape/type was set to a placeholder by
+  // the TFLite model (e.g. TFLite_Detection_PostProcess outputs).
+  void OverrideDataType(Qnn_DataType_t data_type) { SetDataType(data_type); }
+
+  void OverrideDimensions(const std::vector<std::uint32_t>& dimensions) {
+    SetDimensions(dimensions);
+  }
+
+  void ConvertFromQuantI16ToQuantU16();
+
  private:
   void SetDataBy(std::uint32_t bytes, const void* data, bool copy_data);
 
   void SetDataType(Qnn_DataType_t data_type) {
     qnn_tensor_.v2.dataType = data_type;
+  }
+
+  void SetDimensions(const std::vector<std::uint32_t>& dimensions) {
+    dimensions_ = dimensions;
+    qnn_tensor_.v2.rank = dimensions_.size();
+    qnn_tensor_.v2.dimensions = dimensions_.data();
   }
 
   void SetTensorType(Qnn_TensorType_t tensor_type) {
@@ -307,7 +330,14 @@ bool TensorWrapper::SetTensorData(absl::Span<const T> data) {
                     tensor_bytes, data_bytes, tensor_bytes);
   }
 
-  if constexpr (std::is_same_v<T, float>) {
+  if constexpr (std::is_same_v<T, bool>) {
+    if (qnn_tensor_.v2.dataType != QNN_DATATYPE_BOOL_8) {
+      QNN_LOG_ERROR(
+          "Cannot set tensor data, setting bool data on QNN data type %d.",
+          qnn_tensor_.v2.dataType);
+      return false;
+    }
+  } else if constexpr (std::is_same_v<T, float>) {
     if (qnn_tensor_.v2.dataType != QNN_DATATYPE_FLOAT_32) {
       QNN_LOG_ERROR(
           "Cannot set tensor data, setting float data on QNN data type %d.",

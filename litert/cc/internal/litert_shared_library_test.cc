@@ -59,6 +59,12 @@ TEST(RtldFlagsTest, FlagFactoryWorks) {
 #endif  // defined(RTLD_DEEPBIND)
 }
 
+TEST(SharedLibraryDetailTest, DlCloseIgnoresNullHandle) {
+  // Without the null check, this calls dlclose(nullptr), which crashes on
+  // glibc.
+  internal::shared_library_detail::DlClose(nullptr);
+}
+
 TEST(SharedLibraryTest, LoadRtldDefaultWorks) {
   LITERT_ASSERT_OK_AND_ASSIGN(SharedLibrary lib,
                               SharedLibrary::Load(RtldFlags::kDefault));
@@ -101,10 +107,11 @@ TEST(SharedLibraryTest, LoadPathWorks) {
   EXPECT_THAT(lib.Path(), StrEq(lib_path));
   EXPECT_THAT(lib.Handle(), NotNull());
 
-  using TestFunctionSignature = char* (*)();
+  using TestFunctionSignature = const char* (*)();
 
-  LITERT_ASSERT_OK_AND_ASSIGN(TestFunctionSignature test_function,
-                              lib.LookupSymbol<char* (*)()>("TestFunction"));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TestFunctionSignature test_function,
+      lib.LookupSymbol<TestFunctionSignature>("TestFunction"));
   ASSERT_NE(test_function, nullptr);
   EXPECT_THAT(test_function(), StrEq("test_shared_library"));
 
@@ -142,6 +149,43 @@ TEST(SharedLibraryTest, ConstructionAndAssignmentWork) {
   EXPECT_THAT(lib.Path(), StrEq(lib_path));
   EXPECT_THAT(lib.Handle(), Eq(lib_handle));
   // NOLINTEND(bugprone-use-after-move)
+}
+
+TEST(SharedLibraryTest, LoadNoDeleteKeepsLibraryLoadedAfterClose) {
+  // Note: RTLD_NODELETE pins `test_shared_library.so` for the lifetime of this
+  // test process, so it cannot be unloaded by subsequent tests in the same run.
+  const std::string lib_path = absl::StrCat(
+      "litert/cc/internal/"
+      "test_shared_library.so");
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      SharedLibrary lib,
+      SharedLibrary::Load(lib_path, RtldFlags::Now().Local().NoDelete()));
+  const void* const lib_handle = lib.Handle();
+  ASSERT_THAT(lib_handle, NotNull());
+
+  using TestFunctionSignature = const char* (*)();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TestFunctionSignature test_function,
+      lib.LookupSymbol<TestFunctionSignature>("TestFunction"));
+  ASSERT_THAT(test_function, NotNull());
+
+  lib.Close();
+  EXPECT_FALSE(lib.Loaded());
+
+  // Symbols resolved before Close() must remain mapped and callable after
+  // Close() on every platform (including Darwin dyld, where RTLD_NODELETE sets
+  // `leaveMapped` to keep segments mapped even though dlclose() removes the
+  // loader from subsequent RTLD_NOLOAD lookups).
+  EXPECT_THAT(test_function(), StrEq("test_shared_library"));
+
+#if !defined(__APPLE__)
+  // On Linux, Android, and Windows, RTLD_NODELETE also keeps the library
+  // registered in the loader table so RTLD_NOLOAD returns the original handle.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      SharedLibrary still_loaded,
+      SharedLibrary::Load(lib_path, RtldFlags::Now().Local().NoLoad()));
+  EXPECT_THAT(still_loaded.Handle(), Eq(lib_handle));
+#endif  // !defined(__APPLE__)
 }
 
 }  // namespace

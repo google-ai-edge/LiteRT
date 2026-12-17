@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "tflite/core/api/profiler.h"
 #include "tflite/core/async/async_signature_runner.h"
@@ -35,6 +36,14 @@ TfLiteStatus Interpreter::SetCustomAllocationForTensor(
     int tensor_index, const TfLiteCustomAllocation& allocation, int64_t flags) {
   return primary_subgraph().SetCustomAllocationForTensor(tensor_index,
                                                          allocation, flags);
+}
+
+TfLiteStatus Interpreter::SetAllocator(TfLiteAllocator* allocator) {
+  for (auto& subgraph : subgraphs_) {
+    TF_LITE_ENSURE_STATUS(subgraph->SetAllocator(allocator));
+  }
+  allocator_ = allocator;
+  return kTfLiteOk;
 }
 
 TfLiteStatus Interpreter::ReleaseNonPersistentMemory() {
@@ -76,6 +85,18 @@ TfLiteStatus Interpreter::ModifyGraphWithDelegate(
     TfLiteOpaqueDelegateStruct* delegate) {
   return ModifyGraphWithDelegateImpl(
       reinterpret_cast<TfLiteDelegate*>(delegate));
+}
+
+TfLiteStatus Interpreter::ModifyGraphWithDelegate(
+    TfLiteDelegate* delegate, const std::vector<int>& active_subgraph_indices) {
+  return ModifyGraphWithDelegateImpl(delegate, active_subgraph_indices);
+}
+
+TfLiteStatus Interpreter::ModifyGraphWithDelegate(
+    TfLiteOpaqueDelegateStruct* delegate,
+    const std::vector<int>& active_subgraph_indices) {
+  return ModifyGraphWithDelegateImpl(
+      reinterpret_cast<TfLiteDelegate*>(delegate), active_subgraph_indices);
 }
 
 bool Interpreter::HasDelegates() { return primary_subgraph().HasDelegates(); }
@@ -161,9 +182,13 @@ async::AsyncSignatureRunner* Interpreter::GetAsyncSignatureRunner(
 
   for (const auto& signature : signature_defs_) {
     if (signature.signature_key == signature_key) {
+      Subgraph* target_subgraph = subgraph(signature.subgraph_index);
+      if (target_subgraph == nullptr) {
+        return nullptr;
+      }
       auto status = async_signature_runner_map_.insert(
-          {signature_key, async::AsyncSignatureRunner(
-                              &signature, subgraph(signature.subgraph_index))});
+          {signature_key,
+           async::AsyncSignatureRunner(&signature, target_subgraph)});
       return &(status.first->second);
     }
   }

@@ -15,19 +15,54 @@
 #include "litert/c/options/litert_google_tensor_options.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <optional>
-#include <sstream>
 #include <string>
-#include <vector>
+#include <utility>
 
+#include "absl/container/btree_map.h"  // from @com_google_absl
 #include "absl/strings/escaping.h"  // from @com_google_absl
-#include "absl/strings/str_format.h"  // from @com_google_absl
-#include "absl/strings/str_replace.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/strings/strip.h"  // from @com_google_absl
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/core/litert_options_encoder.h"
 #include "litert/core/litert_toml_parser.h"
+
+// copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+// constexpr char kExperimentalEnableInputValidatorKey[] =
+//     "experimental_enable_input_validator";
+// #endif  // !BUILD_FOR_3P
+// copybara:uncomment_end
+
+namespace {
+
+std::optional<LiteRtGoogleTensorOptionsPerformanceMode>
+ParsePerformanceModeValue(int64_t val) {
+  switch (val) {
+    case kLiteRtGoogleTensorOptionsPerformanceModeExtremePowerSaver:
+      return kLiteRtGoogleTensorOptionsPerformanceModeExtremePowerSaver;
+    case kLiteRtGoogleTensorOptionsPerformanceModePowerSaver:
+      return kLiteRtGoogleTensorOptionsPerformanceModePowerSaver;
+    case kLiteRtGoogleTensorOptionsPerformanceModeBalanced:
+      return kLiteRtGoogleTensorOptionsPerformanceModeBalanced;
+    case kLiteRtGoogleTensorOptionsPerformanceModeHighPerformance:
+      return kLiteRtGoogleTensorOptionsPerformanceModeHighPerformance;
+    case kLiteRtGoogleTensorOptionsPerformanceModeSustainedPerformance:
+      return kLiteRtGoogleTensorOptionsPerformanceModeSustainedPerformance;
+    case kLiteRtGoogleTensorOptionsPerformanceModeBurst:
+      return kLiteRtGoogleTensorOptionsPerformanceModeBurst;
+    default:
+      return std::nullopt;
+  }
+}
+
+}  // namespace
 
 struct LrtGoogleTensorOptionsT {
   LrtGoogleTensorOptionsTruncationType float_truncation_type =
@@ -44,6 +79,18 @@ struct LrtGoogleTensorOptionsT {
       std::nullopt;
   std::string op_filters_proto = "";
   std::string extra_options_path = "";
+  // Map from (signature_name, tensor_name) to coherency preference (true =
+  // coherent).
+  absl::btree_map<std::pair<std::string, std::string>, bool> input_coherency;
+  // Map from (signature_name, tensor_name) to coherency preference (true =
+  // coherent).
+  absl::btree_map<std::pair<std::string, std::string>, bool> output_coherency;
+  std::string extra_options = "";
+  // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+  // bool experimental_enable_input_validator = false;
+// #endif  // !BUILD_FOR_3P
+  // copybara:uncomment_end
 };
 
 LiteRtStatus LrtCreateGoogleTensorOptions(LrtGoogleTensorOptions* options) {
@@ -68,53 +115,78 @@ LiteRtStatus LrtGetOpaqueGoogleTensorOptionsData(
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  std::string toml_str;
+  litert::internal::OptionsEncoder encoder;
   if (options->float_truncation_type !=
       kLiteRtGoogleTensorFloatTruncationTypeAuto) {
-    absl::StrAppendFormat(&toml_str, "float_truncation_type = %d\n",
-                          static_cast<int>(options->float_truncation_type));
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeInt("float_truncation_type",
+                          static_cast<int>(options->float_truncation_type)));
   }
   if (options->int64_to_int32_truncation) {
-    absl::StrAppendFormat(&toml_str, "int64_to_int32_truncation = true\n");
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("int64_to_int32_truncation", true));
   }
   if (!options->output_dir.empty()) {
-    absl::StrAppendFormat(&toml_str, "output_dir = \"%s\"\n",
-                          options->output_dir);
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeString("output_dir", options->output_dir));
   }
   if (options->dump_op_timings) {
-    absl::StrAppendFormat(&toml_str, "dump_op_timings = true\n");
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool("dump_op_timings", true));
   }
   if (options->enable_large_model_support) {
-    absl::StrAppendFormat(&toml_str, "enable_large_model_support = true\n");
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("enable_large_model_support", true));
   }
   if (options->enable_4bit_compilation) {
-    absl::StrAppendFormat(&toml_str, "enable_four_bit_compilation = true\n");
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("enable_four_bit_compilation", true));
   }
   if (options->sharding_intensity !=
       kLiteRtGoogleTensorShardingIntensityUnspecified) {
-    absl::StrAppendFormat(&toml_str, "sharding_intensity = %d\n",
-                          static_cast<int>(options->sharding_intensity));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "sharding_intensity", static_cast<int>(options->sharding_intensity)));
   }
   if (options->enable_dynamic_range_quantization) {
-    absl::StrAppendFormat(&toml_str,
-                          "enable_dynamic_range_quantization = true\n");
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("enable_dynamic_range_quantization", true));
   }
   if (options->performance_mode.has_value()) {
-    absl::StrAppendFormat(&toml_str, "performance_mode = %d\n",
-                          static_cast<int>(*options->performance_mode));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "performance_mode", static_cast<int>(*options->performance_mode)));
   }
 
   if (!options->op_filters_proto.empty()) {
-    absl::StrAppendFormat(&toml_str, "op_filters_proto = \"%s\"\n",
-                          absl::Base64Escape(options->op_filters_proto));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "op_filters_proto", absl::Base64Escape(options->op_filters_proto)));
   }
   if (!options->extra_options_path.empty()) {
-    absl::StrAppendFormat(&toml_str, "extra_options_path = \"%s\"\n",
-                          options->extra_options_path);
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString("extra_options_path",
+                                                options->extra_options_path));
+  }
+  if (!options->extra_options.empty()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "extra_options", absl::Base64Escape(options->extra_options)));
+  }
+  for (const auto& [key, pref] : options->input_coherency) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool(
+        absl::StrCat("input_coherency_", key.first, ":", key.second), pref));
+  }
+  for (const auto& [key, pref] : options->output_coherency) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool(
+        absl::StrCat("output_coherency_", key.first, ":", key.second), pref));
   }
 
+  // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+  // if (options->experimental_enable_input_validator) {
+    // LITERT_RETURN_IF_ERROR(
+        // encoder.EncodeBool(kExperimentalEnableInputValidatorKey, true));
+  // }
+// #endif  // !BUILD_FOR_3P
+  // copybara:uncomment_end
+
   *identifier = LrtGoogleTensorOptionsGetIdentifier();
-  litert::internal::MakeCStringPayload(toml_str, payload, payload_deleter);
+  litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
   return kLiteRtStatusOk;
 }
 
@@ -164,16 +236,54 @@ LiteRtStatus LrtCreateGoogleTensorOptionsFromToml(
           LITERT_ASSIGN_OR_RETURN(options_ref.enable_dynamic_range_quantization,
                                   litert::internal::ParseTomlBool(value));
         } else if (key == "performance_mode") {
-          LITERT_ASSIGN_OR_RETURN(auto val,
+          LITERT_ASSIGN_OR_RETURN(int64_t val,
                                   litert::internal::ParseTomlInt(value));
-          options_ref.performance_mode =
-              static_cast<LiteRtGoogleTensorOptionsPerformanceMode>(val);
+          std::optional<LiteRtGoogleTensorOptionsPerformanceMode> mode =
+              ParsePerformanceModeValue(val);
+          if (!mode.has_value()) {
+            return kLiteRtStatusErrorInvalidArgument;
+          }
+          options_ref.performance_mode = *mode;
         } else if (key == "op_filters_proto") {
           if (!absl::Base64Unescape(value, &options_ref.op_filters_proto)) {
             return kLiteRtStatusErrorInvalidArgument;
           }
         } else if (key == "extra_options_path") {
           options_ref.extra_options_path = std::string(value);
+        } else if (absl::string_view rest = key;
+                   absl::ConsumePrefix(&rest, "input_coherency_")) {
+          size_t colon_pos = rest.find(':');
+          if (colon_pos != absl::string_view::npos) {
+            std::string sig(rest.substr(0, colon_pos));
+            std::string tensor(rest.substr(colon_pos + 1));
+            LITERT_ASSIGN_OR_RETURN(bool pref,
+                                    litert::internal::ParseTomlBool(value));
+            options_ref.input_coherency[{std::move(sig), std::move(tensor)}] =
+                pref;
+          }
+        } else if (absl::string_view rest = key;
+                   absl::ConsumePrefix(&rest, "output_coherency_")) {
+          size_t colon_pos = rest.find(':');
+          if (colon_pos != absl::string_view::npos) {
+            std::string sig(rest.substr(0, colon_pos));
+            std::string tensor(rest.substr(colon_pos + 1));
+            LITERT_ASSIGN_OR_RETURN(bool pref,
+                                    litert::internal::ParseTomlBool(value));
+            options_ref.output_coherency[{std::move(sig), std::move(tensor)}] =
+                pref;
+          }
+        } else if (key == "extra_options") {
+          if (!absl::Base64Unescape(value, &options_ref.extra_options)) {
+            return kLiteRtStatusErrorInvalidArgument;
+          }
+          // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+        // } else if (key == kExperimentalEnableInputValidatorKey) {
+          // LITERT_ASSIGN_OR_RETURN(
+              // options_ref.experimental_enable_input_validator,
+              // litert::internal::ParseTomlBool(value));
+// #endif  // !BUILD_FOR_3P
+          // copybara:uncomment_end
         }
         return kLiteRtStatusOk;
       });
@@ -236,7 +346,11 @@ LiteRtStatus LrtGoogleTensorOptionsSetOutputDir(LrtGoogleTensorOptions options,
   if (options == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  options->output_dir = output_dir;
+  if (output_dir == nullptr) {
+    options->output_dir = "";
+  } else {
+    options->output_dir = output_dir;
+  }
   return kLiteRtStatusOk;
 }
 
@@ -421,3 +535,165 @@ LiteRtStatus LrtGoogleTensorOptionsGetExtraOptionsPath(
   *extra_options_path = options->extra_options_path.c_str();
   return kLiteRtStatusOk;
 }
+
+// input_coherency --------------------------------------------------
+
+LiteRtStatus LrtGoogleTensorOptionsSetInputCoherency(
+    LrtGoogleTensorOptions options, const char* signature_name,
+    const char* tensor_name, bool prefer_coherent) {
+  if (options == nullptr || signature_name == nullptr ||
+      tensor_name == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->input_coherency[{std::string(signature_name),
+                            std::string(tensor_name)}] = prefer_coherent;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGoogleTensorOptionsGetInputCoherency(
+    LrtGoogleTensorOptions options, const char* signature_name,
+    const char* tensor_name, bool* prefer_coherent) {
+  if (options == nullptr || signature_name == nullptr ||
+      tensor_name == nullptr || prefer_coherent == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto it = options->input_coherency.find(
+      {std::string(signature_name), std::string(tensor_name)});
+  if (it == options->input_coherency.end()) {
+    *prefer_coherent = false;
+  } else {
+    *prefer_coherent = it->second;
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGoogleTensorOptionsGetNumInputCoherencyEntries(
+    LrtGoogleTensorOptions options, int* num_entries) {
+  if (options == nullptr || num_entries == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *num_entries = static_cast<int>(options->input_coherency.size());
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGoogleTensorOptionsGetInputCoherencyEntry(
+    LrtGoogleTensorOptions options, int entry_idx, const char** signature_name,
+    const char** tensor_name, bool* prefer_coherent) {
+  if (options == nullptr || signature_name == nullptr ||
+      tensor_name == nullptr || prefer_coherent == nullptr || entry_idx < 0 ||
+      static_cast<size_t>(entry_idx) >= options->input_coherency.size()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto it = options->input_coherency.begin();
+  std::advance(it, entry_idx);
+  *signature_name = it->first.first.c_str();
+  *tensor_name = it->first.second.c_str();
+  *prefer_coherent = it->second;
+  return kLiteRtStatusOk;
+}
+
+// output_coherency --------------------------------------------------
+
+LiteRtStatus LrtGoogleTensorOptionsSetOutputCoherency(
+    LrtGoogleTensorOptions options, const char* signature_name,
+    const char* tensor_name, bool prefer_coherent) {
+  if (options == nullptr || signature_name == nullptr ||
+      tensor_name == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->output_coherency[{std::string(signature_name),
+                             std::string(tensor_name)}] = prefer_coherent;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGoogleTensorOptionsGetOutputCoherency(
+    LrtGoogleTensorOptions options, const char* signature_name,
+    const char* tensor_name, bool* prefer_coherent) {
+  if (options == nullptr || signature_name == nullptr ||
+      tensor_name == nullptr || prefer_coherent == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto it = options->output_coherency.find(
+      {std::string(signature_name), std::string(tensor_name)});
+  if (it == options->output_coherency.end()) {
+    *prefer_coherent = false;
+  } else {
+    *prefer_coherent = it->second;
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGoogleTensorOptionsGetNumOutputCoherencyEntries(
+    LrtGoogleTensorOptions options, int* num_entries) {
+  if (options == nullptr || num_entries == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *num_entries = static_cast<int>(options->output_coherency.size());
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGoogleTensorOptionsGetOutputCoherencyEntry(
+    LrtGoogleTensorOptions options, int entry_idx, const char** signature_name,
+    const char** tensor_name, bool* prefer_coherent) {
+  if (options == nullptr || signature_name == nullptr ||
+      tensor_name == nullptr || prefer_coherent == nullptr || entry_idx < 0 ||
+      static_cast<size_t>(entry_idx) >= options->output_coherency.size()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto it = options->output_coherency.begin();
+  std::advance(it, entry_idx);
+  *signature_name = it->first.first.c_str();
+  *tensor_name = it->first.second.c_str();
+  *prefer_coherent = it->second;
+  return kLiteRtStatusOk;
+}
+
+// extra_options --------------------------------------------------
+
+LiteRtStatus LrtGoogleTensorOptionsSetExtraOptions(
+    LrtGoogleTensorOptions options, const char* extra_options) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (extra_options == nullptr) {
+    options->extra_options = "";
+  } else {
+    options->extra_options = extra_options;
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGoogleTensorOptionsGetExtraOptions(
+    LrtGoogleTensorOptions options, const char** extra_options) {
+  if (options == nullptr || extra_options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *extra_options = options->extra_options.c_str();
+  return kLiteRtStatusOk;
+}
+
+// copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+// // experimental_enable_input_validator ---------------------------------
+// 
+// LiteRtStatus LrtGoogleTensorOptionsSetExperimentalEnableInputValidator(
+//     LrtGoogleTensorOptions options, bool experimental_enable_input_validator) {
+//   if (options == nullptr) {
+//     return kLiteRtStatusErrorInvalidArgument;
+//   }
+//   options->experimental_enable_input_validator =
+//       experimental_enable_input_validator;
+//   return kLiteRtStatusOk;
+// }
+// 
+// LiteRtStatus LrtGoogleTensorOptionsGetExperimentalEnableInputValidator(
+//     LrtGoogleTensorOptions options, bool* experimental_enable_input_validator) {
+//   if (options == nullptr || experimental_enable_input_validator == nullptr) {
+//     return kLiteRtStatusErrorInvalidArgument;
+//   }
+//   *experimental_enable_input_validator =
+//       options->experimental_enable_input_validator;
+//   return kLiteRtStatusOk;
+// }
+// #endif  // !BUILD_FOR_3P
+// copybara:uncomment_end

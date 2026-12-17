@@ -24,6 +24,7 @@ limitations under the License.
 #include "tflite/delegates/xnnpack/dynamically_quantized_fully_connected_tester.h"
 #include "tflite/delegates/xnnpack/fingerprint_test_helpers.h"
 #include "tflite/delegates/xnnpack/xnnpack_delegate.h"
+#include "tflite/schema/schema_generated.h"
 
 namespace tflite {
 namespace xnnpack {
@@ -391,6 +392,129 @@ TEST_P(DynamicallyQuantizedFullyConnectedTest, WeightsCache) {
   tester.Test(xnnpack_delegate.get());
   // Second run to test cache lookup runs.
   tester.Test(xnnpack_delegate.get());
+}
+
+TEST_P(DynamicallyQuantizedFullyConnectedTest, Float16InputOutput) {
+  auto rng = std::mt19937(0);
+  auto batch_rng =
+      std::bind(std::uniform_int_distribution<int32_t>(2, 5), std::ref(rng));
+  auto channels_rng =
+      std::bind(std::uniform_int_distribution<int32_t>(2, 9), std::ref(rng));
+  const auto batch = batch_rng();
+  WeightsType weights_type = GetParam();
+  const auto input_channels = GenInputChannels(channels_rng, weights_type);
+  const auto output_channels = channels_rng();
+
+  DynamicallyQuantizedFullyConnectedTester tester;
+  tester.Float16(true)
+      .InputShape({batch, input_channels})
+      .InputChannels(input_channels)
+      .OutputChannels(output_channels)
+      .WeightsType(weights_type);
+  tester.Test(xnnpack_delegate.get());
+}
+
+TEST_P(DynamicallyQuantizedFullyConnectedTest, Float16InputOutputNoBias) {
+  auto rng = std::mt19937(0);
+  auto batch_rng =
+      std::bind(std::uniform_int_distribution<int32_t>(2, 5), std::ref(rng));
+  auto channels_rng =
+      std::bind(std::uniform_int_distribution<int32_t>(2, 9), std::ref(rng));
+  const auto batch = batch_rng();
+  WeightsType weights_type = GetParam();
+  const auto input_channels = GenInputChannels(channels_rng, weights_type);
+  const auto output_channels = channels_rng();
+
+  DynamicallyQuantizedFullyConnectedTester tester;
+  tester.Float16(true)
+      .NoBias()
+      .InputShape({batch, input_channels})
+      .InputChannels(input_channels)
+      .OutputChannels(output_channels)
+      .WeightsType(weights_type);
+  tester.Test(xnnpack_delegate.get());
+}
+
+TEST_F(DelegateTest, BlockwiseQuantizationV2Int4Delegated) {
+  DynamicallyQuantizedFullyConnectedTester()
+      .InputShape({2, 64})
+      .InputChannels(64)
+      .OutputChannels(16)
+      .WeightsType(WeightsType::kChannelWiseQuantizedInt4)
+      .BlockShape({1, 32})
+      .ExpectDelegated(true)
+      .Test(xnnpack_delegate.get());
+}
+
+TEST_F(DelegateTest, BlockwiseQuantizationV2Int4NoBiasDelegated) {
+  DynamicallyQuantizedFullyConnectedTester()
+      .InputShape({1, 3, 128})
+      .InputChannels(128)
+      .OutputChannels(16)
+      .KeepDims(true)
+      .NoBias()
+      .WeightsType(WeightsType::kChannelWiseQuantizedInt4)
+      .BlockShape({1, 64})
+      .ExpectDelegated(true)
+      .Test(xnnpack_delegate.get());
+}
+
+TEST_F(DelegateTest, BlockwiseQuantizationV2UnsupportedLeadingBlockFallsBack) {
+  DynamicallyQuantizedFullyConnectedTester()
+      .InputShape({2, 64})
+      .InputChannels(64)
+      .OutputChannels(16)
+      .WeightsType(WeightsType::kChannelWiseQuantizedInt4)
+      .BlockShape({2, 32})
+      .ExpectDelegated(false)
+      .Test(xnnpack_delegate.get());
+}
+
+TEST_F(DelegateTest, BlockwiseQuantizationV2NonFp16ScaleFallsBack) {
+  DynamicallyQuantizedFullyConnectedTester()
+      .InputShape({2, 64})
+      .InputChannels(64)
+      .OutputChannels(16)
+      .WeightsType(WeightsType::kChannelWiseQuantizedInt4)
+      .BlockShape({1, 32})
+      .BlockwiseScaleType(TensorType_FLOAT32)
+      .ExpectDelegated(false)
+      .Test(xnnpack_delegate.get());
+}
+
+TEST_F(DelegateTest,
+       BlockwiseQuantizationV2NonDivisibleInputChannelsFallsBack) {
+  DynamicallyQuantizedFullyConnectedTester()
+      .InputShape({2, 48})
+      .InputChannels(48)
+      .OutputChannels(16)
+      .WeightsType(WeightsType::kChannelWiseQuantizedInt4)
+      .BlockShape({1, 32})
+      .ExpectDelegated(false)
+      .Test(xnnpack_delegate.get());
+}
+
+TEST_F(DelegateTest, BlockwiseQuantizationV2NonMultipleOf32BlockSizeFallsBack) {
+  DynamicallyQuantizedFullyConnectedTester()
+      .InputShape({2, 64})
+      .InputChannels(64)
+      .OutputChannels(16)
+      .WeightsType(WeightsType::kChannelWiseQuantizedInt4)
+      .BlockShape({1, 16})
+      .ExpectDelegated(false)
+      .Test(xnnpack_delegate.get());
+}
+
+TEST_F(DelegateTest, BlockwiseQuantizationV2ExplicitZeroPointFallsBack) {
+  DynamicallyQuantizedFullyConnectedTester()
+      .InputShape({2, 64})
+      .InputChannels(64)
+      .OutputChannels(16)
+      .WeightsType(WeightsType::kChannelWiseQuantizedInt4)
+      .BlockShape({1, 32})
+      .BlockwiseZeroPoint(true)
+      .ExpectDelegated(false)
+      .Test(xnnpack_delegate.get());
 }
 
 // Returns a human readable string representation of the test parameter.

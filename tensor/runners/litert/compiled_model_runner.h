@@ -4,7 +4,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    http://www.apache.org/licenses/LICENSE-2.0
+  http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_compiled_model.h"
@@ -47,6 +49,7 @@ limitations under the License.
 #include "tensor/internal/graph.h"
 #include "tensor/internal/graph_probe.h"
 #include "tensor/internal/graph_traversal.h"
+#include "tensor/runners/litert/feedback_loop_config.h"
 #include "tensor/runners/litert/litert_buffer.h"
 #include "tensor/tensor.h"
 
@@ -56,12 +59,16 @@ namespace tensor {
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 class CompiledModelRunner {
  public:
-  explicit CompiledModelRunner(Environment& env, Options& options,
-                               ModelFunctor model_func,
-                               bool build_model_now = true);
+  CompiledModelRunner(Environment& env, Options& options,
+                      ModelFunctor model_func, bool build_model_now = true);
+  CompiledModelRunner(Environment& env, Options& options,
+                      ModelFunctor model_func,
+                      const std::vector<FeedbackLoopConfig>& feedback_loops,
+                      bool build_model_now = true);
 
   absl::Status BuildModel(
-      const std::vector<Tensor<TfLiteMixinTag>>& output_tensors = {});
+      const std::vector<Tensor<TfLiteMixinTag>>& output_tensors = {},
+      std::optional<ModelFactory> model_factory = std::nullopt);
 
   absl::Status SetInput(const std::string& name,
                         const std::vector<float>& data);
@@ -88,6 +95,13 @@ class CompiledModelRunner {
 
   absl::StatusOr<std::vector<std::string>> GetInputNames() const;
 
+  absl::Status RegisterFeedbackLoop(const std::string& input_name,
+                                    const std::string& output_name);
+  absl::Status Reset();
+
+  absl::StatusOr<size_t> GetInputIndex(const std::string& name) const;
+  absl::StatusOr<size_t> GetOutputIndex(const std::string& name) const;
+
   static Type ConvertType(ElementType et) {
     switch (et) {
       case ElementType::Float32:
@@ -102,7 +116,7 @@ class CompiledModelRunner {
   }
 
   absl::StatusOr<TensorHandle> GetInput(const std::string& name) {
-    LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+    LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
     for (size_t i = 0; i < signature.InputNames().size(); ++i) {
       if (signature.InputNames()[i] == name) {
         TensorInit init;
@@ -127,6 +141,8 @@ class CompiledModelRunner {
       const absl::flat_hash_map<GraphProbe::StableTensorId, std::string,
                                 GraphProbe::StableTensorIdHash>& probe_tensors);
 
+  CompiledModel& compiled_model() { return *compiled_model_; }
+
  private:
   static Environment CreateEnvironmentOrDie() {
     LITERT_ASSIGN_OR_ABORT(auto env, Environment::Create({}));
@@ -136,7 +152,7 @@ class CompiledModelRunner {
   using TensorTf = Tensor<TfLiteMixinTag>;
 
   bool IsHostMemorySupported(const std::string& name) {
-    auto req = compiled_model_.GetInputBufferRequirements(name);
+    auto req = compiled_model_->GetInputBufferRequirements(name);
     if (!req.HasValue()) return false;
     auto types = req->SupportedTypes();
     if (!types.HasValue()) return false;
@@ -151,17 +167,14 @@ class CompiledModelRunner {
     return (reinterpret_cast<uintptr_t>(ptr) % kBufferAlignment) == 0;
   }
 
-  ModelFunctor model_func_;
-  Inputs inputs_;
-  Outputs outputs_;
+  std::optional<Outputs> outputs_;
 
   absl::flat_hash_map<GraphProbe::StableTensorId, std::string,
                       GraphProbe::StableTensorIdHash>
       probed_tensors_;
-  std::vector<char> model_buffer_;
   Environment& env_;
   Options& options_;
-  CompiledModel compiled_model_;
+  std::optional<CompiledModel> compiled_model_;
 
   std::vector<TensorBuffer> input_buffers_;
   std::vector<TensorBuffer> output_buffers_;
@@ -173,17 +186,29 @@ class CompiledModelRunner {
     int index;
   };
   std::vector<ReplacedBuffer> replaced_buffers_;
+  std::vector<char> model_buffer_;
+
+  struct FeedbackLoop {
+    size_t input_index;
+    size_t output_index;
+  };
+  std::vector<FeedbackLoopConfig> feedback_loop_configs_;
+  std::vector<FeedbackLoop> feedback_loops_;
+  bool first_run_ = true;
+  bool swapped_ = false;
 };
 
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 CompiledModelRunner<ModelFunctor, Inputs, Outputs>::CompiledModelRunner(
     Environment& env, Options& options, ModelFunctor model_func,
     bool build_model_now)
-    : model_func_(model_func), env_(env), options_(options) {
-  outputs_ = model_func_(inputs_);
+    : env_(env), options_(options) {
+  Inputs inputs;
+  outputs_ = model_func(inputs);
   if (build_model_now) {
     std::vector<TensorTf> output_tensors;
-    for (auto const& [name, tensor_ptr] : outputs_.tensors()) {
+    output_tensors.reserve(outputs_->tensors().size());
+    for (auto const& [name, tensor_ptr] : outputs_->tensors()) {
       tensor_ptr->SetName(name);
       output_tensors.push_back(*tensor_ptr);
     }
@@ -193,17 +218,29 @@ CompiledModelRunner<ModelFunctor, Inputs, Outputs>::CompiledModelRunner(
 
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::BuildModel(
-    const std::vector<TensorTf>& output_tensors) {
-  absl::Status status = Save(output_tensors, model_buffer_);
-  ABSL_CHECK_OK(status) << "Failed to serialize model to flatbuffer.";
-
+    const std::vector<TensorTf>& output_tensors,
+    std::optional<ModelFactory> model_factory) {
+  if (!model_factory.has_value()) {
+    model_factory = ModelFactory();
+  }
+  LITERT_RETURN_IF_ERROR(model_factory->AddSubgraph(output_tensors));
+  LITERT_ASSIGN_OR_RETURN(model_buffer_, model_factory->CreateFlatbuffer());
   BufferRef<> model_buffer(model_buffer_.data(), model_buffer_.size());
   LITERT_ASSIGN_OR_RETURN(compiled_model_,
                           CompiledModel::Create(env_, model_buffer, options_));
 
-  LITERT_ASSIGN_OR_RETURN(input_buffers_, compiled_model_.CreateInputBuffers());
+  LITERT_ASSIGN_OR_RETURN(input_buffers_,
+                          compiled_model_->CreateInputBuffers());
   LITERT_ASSIGN_OR_RETURN(output_buffers_,
-                          compiled_model_.CreateOutputBuffers());
+                          compiled_model_->CreateOutputBuffers());
+  // Okay to release the output tensors now as output buffers are created.
+  outputs_.reset();
+
+  for (const auto& loop : feedback_loop_configs_) {
+    LITERT_RETURN_IF_ERROR(
+        RegisterFeedbackLoop(loop.input_name, loop.output_name));
+  }
+
   return absl::OkStatus();
 }
 
@@ -215,7 +252,8 @@ CompiledModelRunner<ModelFunctor, Inputs, Outputs>::AddTensorsAsOutputs(
   probed_tensors_ = probe_tensors;
 
   std::vector<TensorTf> original_output_tensors;
-  for (auto const& [name, tensor_ptr] : outputs_.tensors()) {
+  original_output_tensors.reserve(outputs_->tensors().size());
+  for (auto const& [name, tensor_ptr] : outputs_->tensors()) {
     tensor_ptr->SetName(name);
     original_output_tensors.push_back(*tensor_ptr);
   }
@@ -279,7 +317,7 @@ CompiledModelRunner<ModelFunctor, Inputs, Outputs>::AddTensorsAsOutputs(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
     const std::string& name, const std::vector<float>& data) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.InputNames().size(); ++i) {
     if (signature.InputNames()[i] == name) {
       LITERT_RETURN_IF_ERROR(
@@ -293,7 +331,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
     const std::string& name, const std::vector<int8_t>& data) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.InputNames().size(); ++i) {
     if (signature.InputNames()[i] == name) {
       LITERT_RETURN_IF_ERROR(
@@ -307,7 +345,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
     const std::string& name, const std::vector<int32_t>& data) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.InputNames().size(); ++i) {
     if (signature.InputNames()[i] == name) {
       LITERT_RETURN_IF_ERROR(
@@ -321,7 +359,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
     const std::string& name, const TensorHandle& tensor) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
 
   for (int i = 0; i < signature.InputNames().size(); ++i) {
     if (signature.InputNames()[i] == name) {
@@ -346,7 +384,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
     const std::string& name, absl::Span<const std::byte> data) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
 
   for (int i = 0; i < signature.InputNames().size(); ++i) {
     if (signature.InputNames()[i] == name) {
@@ -372,7 +410,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetOutput(
     const std::string& name, const TensorHandle& tensor) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.OutputNames().size(); ++i) {
     if (signature.OutputNames()[i] == name) {
       LITERT_ASSIGN_OR_RETURN(auto& buffer, tensor.GetBuffer());
@@ -388,7 +426,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetOutput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetOutput(
     const std::string& name, absl::Span<std::byte> data) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.OutputNames().size(); ++i) {
     if (signature.OutputNames()[i] == name) {
       if (IsHostMemorySupported(name) && IsAligned(data.data())) {
@@ -416,7 +454,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetOutput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
     const std::string& name, const std::vector<bool>& data) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.InputNames().size(); ++i) {
     if (signature.InputNames()[i] == name) {
       std::vector<uint8_t> temp_data(data.begin(), data.end());
@@ -431,7 +469,7 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
     const std::string& name, const std::vector<uint8_t>& data) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.InputNames().size(); ++i) {
     if (signature.InputNames()[i] == name) {
       LITERT_RETURN_IF_ERROR(
@@ -444,7 +482,16 @@ absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::SetInput(
 
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::Run() {
-  LITERT_RETURN_IF_ERROR(compiled_model_.Run(input_buffers_, output_buffers_));
+  if (!first_run_) {
+    for (const auto& loop : feedback_loops_) {
+      std::swap(input_buffers_[loop.input_index],
+                output_buffers_[loop.output_index]);
+    }
+    swapped_ = !swapped_;
+  }
+  first_run_ = false;
+
+  LITERT_RETURN_IF_ERROR(compiled_model_->Run(input_buffers_, output_buffers_));
 
   // Revert the replaced buffers to their original state, or copy the data from
   // the original output buffers to the external output buffers.
@@ -470,11 +517,11 @@ template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::StatusOr<std::vector<float>>
 CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetFloatOutput(
     const std::string& name) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.OutputNames().size(); ++i) {
     if (signature.OutputNames()[i] == name) {
       LITERT_ASSIGN_OR_RETURN(auto ranked_tensor_type,
-                              compiled_model_.GetOutputTensorType(0, i));
+                              compiled_model_->GetOutputTensorType(0, i));
       size_t num_elements = 1;
       for (int dim : ranked_tensor_type.Layout().Dimensions()) {
         num_elements *= dim;
@@ -492,11 +539,11 @@ template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::StatusOr<std::vector<int32_t>>
 CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetInt32Output(
     const std::string& name) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.OutputNames().size(); ++i) {
     if (signature.OutputNames()[i] == name) {
       LITERT_ASSIGN_OR_RETURN(auto ranked_tensor_type,
-                              compiled_model_.GetOutputTensorType(0, i));
+                              compiled_model_->GetOutputTensorType(0, i));
       size_t num_elements = 1;
       for (int dim : ranked_tensor_type.Layout().Dimensions()) {
         num_elements *= dim;
@@ -514,11 +561,11 @@ template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::StatusOr<std::vector<bool>>
 CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetBoolOutput(
     const std::string& name) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.OutputNames().size(); ++i) {
     if (signature.OutputNames()[i] == name) {
       LITERT_ASSIGN_OR_RETURN(auto ranked_tensor_type,
-                              compiled_model_.GetOutputTensorType(0, i));
+                              compiled_model_->GetOutputTensorType(0, i));
       size_t num_elements = 1;
       for (int dim : ranked_tensor_type.Layout().Dimensions()) {
         num_elements *= dim;
@@ -537,11 +584,11 @@ template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::StatusOr<TensorHandle>
 CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetOutput(
     const std::string& name) {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   for (int i = 0; i < signature.OutputNames().size(); ++i) {
     if (signature.OutputNames()[i] == name) {
       LITERT_ASSIGN_OR_RETURN(auto ranked_tensor_type,
-                              compiled_model_.GetOutputTensorType(0, i));
+                              compiled_model_->GetOutputTensorType(0, i));
       LITERT_ASSIGN_OR_RETURN(auto dup, output_buffers_[i].Duplicate());
       auto litert_buffer = std::make_shared<LitertBuffer>(std::move(dup));
 
@@ -555,6 +602,9 @@ CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetOutput(
           break;
         case ElementType::Int8:
           type = Type::kI8;
+          break;
+        case ElementType::Bool:
+          type = Type::kBOOL;
           break;
         default:
           break;
@@ -580,12 +630,97 @@ CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetOutput(
 template <typename ModelFunctor, typename Inputs, typename Outputs>
 absl::StatusOr<std::vector<std::string>>
 CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetInputNames() const {
-  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_.GetSignature(0));
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
   std::vector<std::string> input_names;
   for (const auto& name : signature.InputNames()) {
     input_names.emplace_back(name);
   }
   return input_names;
+}
+
+template <typename ModelFunctor, typename Inputs, typename Outputs>
+CompiledModelRunner<ModelFunctor, Inputs, Outputs>::CompiledModelRunner(
+    Environment& env, Options& options, ModelFunctor model_func,
+    const std::vector<FeedbackLoopConfig>& feedback_loops, bool build_model_now)
+    : env_(env), options_(options) {
+  auto gpu_options_or = options.GetGpuOptions();
+  if (gpu_options_or.HasValue() && !feedback_loops.empty()) {
+    LITERT_ABORT_IF_ERROR(gpu_options_or->EnableExternalTensorsMode(true));
+    for (const auto& loop : feedback_loops) {
+      LITERT_ABORT_IF_ERROR(
+          gpu_options_or->AddExternalTensorPattern(loop.input_name.c_str()));
+      LITERT_ABORT_IF_ERROR(
+          gpu_options_or->AddExternalTensorPattern(loop.output_name.c_str()));
+    }
+  }
+
+  Inputs inputs;
+  outputs_ = model_func(inputs);
+  feedback_loop_configs_ = feedback_loops;
+
+  if (build_model_now) {
+    std::vector<TensorTf> output_tensors;
+    output_tensors.reserve(outputs_->tensors().size());
+    for (auto const& [name, tensor_ptr] : outputs_->tensors()) {
+      tensor_ptr->SetName(name);
+      output_tensors.push_back(*tensor_ptr);
+    }
+    ABSL_CHECK_OK(BuildModel(output_tensors));
+  }
+}
+
+template <typename ModelFunctor, typename Inputs, typename Outputs>
+absl::StatusOr<size_t>
+CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetInputIndex(
+    const std::string& name) const {
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
+  for (size_t i = 0; i < signature.InputNames().size(); ++i) {
+    if (signature.InputNames()[i] == name) {
+      return i;
+    }
+  }
+  return absl::NotFoundError(absl::StrCat("Input tensor not found: ", name));
+}
+
+template <typename ModelFunctor, typename Inputs, typename Outputs>
+absl::StatusOr<size_t>
+CompiledModelRunner<ModelFunctor, Inputs, Outputs>::GetOutputIndex(
+    const std::string& name) const {
+  LITERT_ASSIGN_OR_RETURN(auto signature, compiled_model_->GetSignature(0));
+  for (size_t i = 0; i < signature.OutputNames().size(); ++i) {
+    if (signature.OutputNames()[i] == name) {
+      return i;
+    }
+  }
+  return absl::NotFoundError(absl::StrCat("Output tensor not found: ", name));
+}
+
+template <typename ModelFunctor, typename Inputs, typename Outputs>
+absl::Status
+CompiledModelRunner<ModelFunctor, Inputs, Outputs>::RegisterFeedbackLoop(
+    const std::string& input_name, const std::string& output_name) {
+  LITERT_ASSIGN_OR_RETURN(size_t input_idx, GetInputIndex(input_name));
+  LITERT_ASSIGN_OR_RETURN(size_t output_idx, GetOutputIndex(output_name));
+
+  FeedbackLoop loop;
+  loop.input_index = input_idx;
+  loop.output_index = output_idx;
+  feedback_loops_.push_back(loop);
+  return absl::OkStatus();
+}
+
+template <typename ModelFunctor, typename Inputs, typename Outputs>
+absl::Status CompiledModelRunner<ModelFunctor, Inputs, Outputs>::Reset() {
+  first_run_ = true;
+  if (swapped_) {
+    auto loops = feedback_loops_;
+    for (const auto& loop : loops) {
+      std::swap(input_buffers_[loop.input_index],
+                output_buffers_[loop.output_index]);
+    }
+    swapped_ = false;
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace tensor

@@ -274,7 +274,25 @@ LiteRtStatus LiteRtInvocationContextSetSchedulingInfo(
   if (invocation_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  invocation_context->SetSchedulingInfo(scheduling_info);
+  if (auto status = invocation_context->SetSchedulingInfo(scheduling_info);
+      !status) {
+    LITERT_LOG(LITERT_ERROR, "Failed to set Scheduling Info: %s",
+               status.Error().Message().c_str());
+    return status.Error().Status();
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtInvocationContextSetOptions(
+    LiteRtDispatchInvocationContext invocation_context, LiteRtOptions options) {
+  if (invocation_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (auto status = invocation_context->SetOptions(options); !status) {
+    LITERT_LOG(LITERT_ERROR, "Failed to set invocation context options: %s",
+               status.Error().Message().c_str());
+    return status.Error().Status();
+  }
   return kLiteRtStatusOk;
 }
 
@@ -373,7 +391,14 @@ LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
 
 namespace {
 
-LiteRtDispatchInterface TheInterface = {
+static const LiteRtDispatchInterface_V1 TheInterface = {
+    .abi_header =
+        {
+            .struct_size = sizeof(LiteRtDispatchInterface_V1),
+            .major_version = 1,
+            .minor_version = 0,
+            .reserved = 0,
+        },
     .initialize = litert::mediatek::LiteRtInitialize,
     .get_vendor_id = litert::mediatek::LiteRtGetVendorId,
     .get_build_id = litert::mediatek::LiteRtGetBuildId,
@@ -401,20 +426,23 @@ LiteRtDispatchInterface TheInterface = {
     .get_metric = nullptr,
     .destroy_metrics = nullptr,
     .check_runtime_compatibility = litert::mediatek::CheckRuntimeCompatibility,
-};
-
-LiteRtDispatchApi TheApi = {
-    .version = {.major = LITERT_API_VERSION_MAJOR,
-                .minor = LITERT_API_VERSION_MINOR,
-                .patch = LITERT_API_VERSION_PATCH},
-    .interface = &TheInterface,
-    .async_interface = nullptr,
-    .graph_interface = nullptr,
+    .invocation_context_set_options =
+        litert::mediatek::LiteRtInvocationContextSetOptions,
 };
 
 }  // namespace
 
-LiteRtStatus LiteRtDispatchGetApi(LiteRtDispatchApi* api) {
-  *api = TheApi;
-  return kLiteRtStatusOk;
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &TheInterface;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
 }

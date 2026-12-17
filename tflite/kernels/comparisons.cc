@@ -16,6 +16,10 @@ limitations under the License.
 
 #include <stdint.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include "Eigen/Core"  // from @eigen_archive
 #include "tflite/core/c/common.h"
 #include "tflite/kernels/internal/compatibility.h"
@@ -57,6 +61,37 @@ TfLiteStatus ComparisonPrepareCommon(TfLiteContext* context, TfLiteNode* node,
   }
   // Currently only support tensors have the same type.
   TF_LITE_ENSURE_TYPES_EQ(context, input1->type, input2->type);
+  if (input1->type == kTfLiteInt16) {
+    TF_LITE_ENSURE_EQ(context,
+                      input1->quantization.type == kTfLiteNoQuantization,
+                      input2->quantization.type == kTfLiteNoQuantization);
+  }
+  const bool is_quantized =
+      input1->type == kTfLiteUInt8 || input1->type == kTfLiteInt8 ||
+      (input1->type == kTfLiteInt16 &&
+       input1->quantization.type != kTfLiteNoQuantization);
+  if (is_quantized) {
+    TF_LITE_ENSURE(context, input1->params.scale > 0.0f &&
+                                std::isfinite(input1->params.scale));
+    TF_LITE_ENSURE(context, input2->params.scale > 0.0f &&
+                                std::isfinite(input2->params.scale));
+    int32_t integer_type_min = 0;
+    int32_t integer_type_max = 0;
+    if (input1->type == kTfLiteUInt8) {
+      integer_type_min = std::numeric_limits<uint8_t>::min();
+      integer_type_max = std::numeric_limits<uint8_t>::max();
+    } else if (input1->type == kTfLiteInt8) {
+      integer_type_min = std::numeric_limits<int8_t>::min();
+      integer_type_max = std::numeric_limits<int8_t>::max();
+    } else {
+      integer_type_min = std::numeric_limits<int16_t>::min();
+      integer_type_max = std::numeric_limits<int16_t>::max();
+    }
+    TF_LITE_ENSURE(context, input1->params.zero_point >= integer_type_min &&
+                                input1->params.zero_point <= integer_type_max);
+    TF_LITE_ENSURE(context, input2->params.zero_point >= integer_type_min &&
+                                input2->params.zero_point <= integer_type_max);
+  }
   output->type = kTfLiteBool;
 
   bool requires_broadcast = !HaveSameShapes(input1, input2);
@@ -81,32 +116,37 @@ TfLiteStatus ComparisonPrepareStringAllowed(TfLiteContext* context,
   return ComparisonPrepareCommon(context, node, true);
 }
 
-void QuantizeMultiplier(double double_multiplier, int32_t* quantized_multiplier,
-                        int* left_shift) {
-  if (double_multiplier < 1.0) {
-    QuantizeMultiplierSmallerThanOneExp(double_multiplier, quantized_multiplier,
-                                        left_shift);
-  } else {
-    QuantizeMultiplierGreaterThanOne(double_multiplier, quantized_multiplier,
-                                     left_shift);
-  }
-}
-
-template <typename input_dtype, reference_ops::ComparisonFn<int32> opname>
+template <typename input_dtype, typename OpName>
 void ComparisonQuantized(const TfLiteTensor* input1, const TfLiteTensor* input2,
                          TfLiteTensor* output, bool requires_broadcast) {
   if (input1->type == kTfLiteUInt8 || input1->type == kTfLiteInt8 ||
       input1->type == kTfLiteInt16) {
     auto input1_offset = -input1->params.zero_point;
     auto input2_offset = -input2->params.zero_point;
-    const int left_shift = 8;
+    // Rescale relative to the larger input scale so that both multipliers stay
+    // strictly below 1 (required by
+    // MultiplyByQuantizedMultiplierSmallerThanOneExp) and adjacent quantized
+    // values stay distinct regardless of the absolute scale. The offset input
+    // fits in 9 signed bits for 8-bit types (17 for int16), so shifting by 20
+    // (14 for int16) cannot overflow int32.
+    const int left_shift = (input1->type == kTfLiteInt16) ? 14 : 20;
+    double input1_scale = input1->params.scale;
+    double input2_scale = input2->params.scale;
+    const double twice_max_input_scale =
+        2 * std::max(input1_scale, input2_scale);
+    if (twice_max_input_scale > 0) {
+      input1_scale /= twice_max_input_scale;
+      input2_scale /= twice_max_input_scale;
+    }
 
     int32 input1_multiplier;
     int32 input2_multiplier;
     int input1_shift;
     int input2_shift;
-    QuantizeMultiplier(input1->params.scale, &input1_multiplier, &input1_shift);
-    QuantizeMultiplier(input2->params.scale, &input2_multiplier, &input2_shift);
+    QuantizeMultiplierSmallerThanOneExp(input1_scale, &input1_multiplier,
+                                        &input1_shift);
+    QuantizeMultiplierSmallerThanOneExp(input2_scale, &input2_multiplier,
+                                        &input2_shift);
 
     ComparisonParams op_params;
     op_params.left_shift = left_shift;
@@ -117,12 +157,12 @@ void ComparisonQuantized(const TfLiteTensor* input1, const TfLiteTensor* input2,
     op_params.input2_multiplier = input2_multiplier;
     op_params.input2_shift = input2_shift;
     if (requires_broadcast) {
-      reference_ops::BroadcastComparison4DSlowWithScaling<input_dtype, opname>(
+      reference_ops::BroadcastComparison4DSlowWithScaling<input_dtype, OpName>(
           op_params, GetTensorShape(input1), GetTensorData<input_dtype>(input1),
           GetTensorShape(input2), GetTensorData<input_dtype>(input2),
           GetTensorShape(output), GetTensorData<bool>(output));
     } else {
-      reference_ops::ComparisonWithScaling<input_dtype, opname>(
+      reference_ops::ComparisonWithScaling<input_dtype, OpName>(
           op_params, GetTensorShape(input1), GetTensorData<input_dtype>(input1),
           GetTensorShape(input2), GetTensorData<input_dtype>(input2),
           GetTensorShape(output), GetTensorData<bool>(output));
@@ -130,16 +170,16 @@ void ComparisonQuantized(const TfLiteTensor* input1, const TfLiteTensor* input2,
   }
 }
 
-template <typename T, reference_ops::ComparisonFn<T> opname>
+template <typename T, typename OpName>
 void Comparison(const TfLiteTensor* input1, const TfLiteTensor* input2,
                 TfLiteTensor* output, bool requires_broadcast) {
   ComparisonParams op_params;
   requires_broadcast
-      ? reference_ops::BroadcastComparison4DSlowImpl<T, opname>(
+      ? reference_ops::BroadcastComparison4DSlowImpl<T, OpName>(
             op_params, GetTensorShape(input1), GetTensorData<T>(input1),
             GetTensorShape(input2), GetTensorData<T>(input2),
             GetTensorShape(output), GetTensorData<bool>(output))
-      : reference_ops::ComparisonImpl<T, opname>(
+      : reference_ops::ComparisonImpl<T, OpName>(
             op_params, GetTensorShape(input1), GetTensorData<T>(input1),
             GetTensorShape(input2), GetTensorData<T>(input2),
             GetTensorShape(output), GetTensorData<bool>(output));
@@ -173,40 +213,40 @@ TfLiteStatus EqualEval(TfLiteContext* context, TfLiteNode* node) {
   bool requires_broadcast = !HaveSameShapes(input1, input2);
   switch (input1->type) {
     case kTfLiteBool:
-      Comparison<bool, reference_ops::EqualFn>(input1, input2, output,
-                                               requires_broadcast);
+      Comparison<bool, reference_ops::EqualFn<bool>>(input1, input2, output,
+                                                     requires_broadcast);
       break;
     case kTfLiteFloat32:
-      Comparison<float, reference_ops::EqualFn>(input1, input2, output,
-                                                requires_broadcast);
+      Comparison<float, reference_ops::EqualFn<float>>(input1, input2, output,
+                                                       requires_broadcast);
       break;
     case kTfLiteFloat16:
-      Comparison<Eigen::half, reference_ops::EqualFn>(input1, input2, output,
-                                                      requires_broadcast);
+      Comparison<Eigen::half, reference_ops::EqualFn<Eigen::half>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt16:
       if (input1->quantization.type == kTfLiteNoQuantization) {
-        Comparison<int16_t, reference_ops::EqualFn>(input1, input2, output,
-                                                    requires_broadcast);
+        Comparison<int16_t, reference_ops::EqualFn<int16_t>>(
+            input1, input2, output, requires_broadcast);
       } else {
-        ComparisonQuantized<int16_t, reference_ops::EqualFn>(
+        ComparisonQuantized<int16_t, reference_ops::EqualFn<int32_t>>(
             input1, input2, output, requires_broadcast);
       }
       break;
     case kTfLiteInt32:
-      Comparison<int32_t, reference_ops::EqualFn>(input1, input2, output,
-                                                  requires_broadcast);
+      Comparison<int32_t, reference_ops::EqualFn<int32_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt64:
-      Comparison<int64_t, reference_ops::EqualFn>(input1, input2, output,
-                                                  requires_broadcast);
+      Comparison<int64_t, reference_ops::EqualFn<int64_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteUInt8:
-      ComparisonQuantized<uint8_t, reference_ops::EqualFn>(
+      ComparisonQuantized<uint8_t, reference_ops::EqualFn<int32_t>>(
           input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt8:
-      ComparisonQuantized<int8_t, reference_ops::EqualFn>(
+      ComparisonQuantized<int8_t, reference_ops::EqualFn<int32_t>>(
           input1, input2, output, requires_broadcast);
       break;
     case kTfLiteString:
@@ -236,36 +276,39 @@ TfLiteStatus NotEqualEval(TfLiteContext* context, TfLiteNode* node) {
   bool requires_broadcast = !HaveSameShapes(input1, input2);
   switch (input1->type) {
     case kTfLiteBool:
-      Comparison<bool, reference_ops::NotEqualFn>(input1, input2, output,
-                                                  requires_broadcast);
+      Comparison<bool, reference_ops::NotEqualFn<bool>>(input1, input2, output,
+                                                        requires_broadcast);
       break;
     case kTfLiteFloat32:
-      Comparison<float, reference_ops::NotEqualFn>(input1, input2, output,
-                                                   requires_broadcast);
+      Comparison<float, reference_ops::NotEqualFn<float>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteFloat16:
-      Comparison<Eigen::half, reference_ops::NotEqualFn>(input1, input2, output,
-                                                         requires_broadcast);
+      Comparison<Eigen::half, reference_ops::NotEqualFn<Eigen::half>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt32:
-      Comparison<int32_t, reference_ops::NotEqualFn>(input1, input2, output,
-                                                     requires_broadcast);
+      Comparison<int32_t, reference_ops::NotEqualFn<int32_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt64:
-      Comparison<int64_t, reference_ops::NotEqualFn>(input1, input2, output,
-                                                     requires_broadcast);
+      Comparison<int64_t, reference_ops::NotEqualFn<int64_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteUInt8:
-      ComparisonQuantized<uint8_t, reference_ops::NotEqualFn>(
+      ComparisonQuantized<uint8_t, reference_ops::NotEqualFn<int32_t>>(
           input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt8:
-      ComparisonQuantized<int8_t, reference_ops::NotEqualFn>(
+      ComparisonQuantized<int8_t, reference_ops::NotEqualFn<int32_t>>(
           input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt16:
-      if (input1->quantization.type != kTfLiteNoQuantization) {
-        ComparisonQuantized<int16_t, reference_ops::NotEqualFn>(
+      if (input1->quantization.type == kTfLiteNoQuantization) {
+        Comparison<int16_t, reference_ops::NotEqualFn<int16_t>>(
+            input1, input2, output, requires_broadcast);
+      } else {
+        ComparisonQuantized<int16_t, reference_ops::NotEqualFn<int32_t>>(
             input1, input2, output, requires_broadcast);
       }
       break;
@@ -295,36 +338,41 @@ TfLiteStatus LessEval(TfLiteContext* context, TfLiteNode* node, int lhs,
   bool requires_broadcast = !HaveSameShapes(input1, input2);
   switch (input1->type) {
     case kTfLiteFloat32:
-      Comparison<float, reference_ops::LessFn>(input1, input2, output,
-                                               requires_broadcast);
+      Comparison<float, reference_ops::LessFn<float>>(input1, input2, output,
+                                                      requires_broadcast);
       break;
     case kTfLiteFloat16:
-      Comparison<Eigen::half, reference_ops::LessFn>(input1, input2, output,
-                                                     requires_broadcast);
+      Comparison<Eigen::half, reference_ops::LessFn<Eigen::half>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteBFloat16:
-      Comparison<Eigen::bfloat16, reference_ops::LessFn>(input1, input2, output,
-                                                         requires_broadcast);
+      Comparison<Eigen::bfloat16, reference_ops::LessFn<Eigen::bfloat16>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt16:
-      Comparison<int16_t, reference_ops::LessFn>(input1, input2, output,
-                                                 requires_broadcast);
+      if (input1->quantization.type == kTfLiteNoQuantization) {
+        Comparison<int16_t, reference_ops::LessFn<int16_t>>(
+            input1, input2, output, requires_broadcast);
+      } else {
+        ComparisonQuantized<int16_t, reference_ops::LessFn<int32_t>>(
+            input1, input2, output, requires_broadcast);
+      }
       break;
     case kTfLiteInt32:
-      Comparison<int32_t, reference_ops::LessFn>(input1, input2, output,
-                                                 requires_broadcast);
+      Comparison<int32_t, reference_ops::LessFn<int32_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt64:
-      Comparison<int64_t, reference_ops::LessFn>(input1, input2, output,
-                                                 requires_broadcast);
+      Comparison<int64_t, reference_ops::LessFn<int64_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteUInt8:
-      ComparisonQuantized<uint8_t, reference_ops::LessFn>(
+      ComparisonQuantized<uint8_t, reference_ops::LessFn<int32_t>>(
           input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt8:
-      ComparisonQuantized<int8_t, reference_ops::LessFn>(input1, input2, output,
-                                                         requires_broadcast);
+      ComparisonQuantized<int8_t, reference_ops::LessFn<int32_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     default:
       TF_LITE_KERNEL_LOG(context,
@@ -347,31 +395,36 @@ TfLiteStatus LessEqualEval(TfLiteContext* context, TfLiteNode* node, int lhs,
   bool requires_broadcast = !HaveSameShapes(input1, input2);
   switch (input1->type) {
     case kTfLiteFloat32:
-      Comparison<float, reference_ops::LessEqualFn>(input1, input2, output,
-                                                    requires_broadcast);
+      Comparison<float, reference_ops::LessEqualFn<float>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteFloat16:
-      Comparison<Eigen::half, reference_ops::LessEqualFn>(
+      Comparison<Eigen::half, reference_ops::LessEqualFn<Eigen::half>>(
           input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt16:
-      Comparison<int16_t, reference_ops::LessEqualFn>(input1, input2, output,
-                                                      requires_broadcast);
+      if (input1->quantization.type == kTfLiteNoQuantization) {
+        Comparison<int16_t, reference_ops::LessEqualFn<int16_t>>(
+            input1, input2, output, requires_broadcast);
+      } else {
+        ComparisonQuantized<int16_t, reference_ops::LessEqualFn<int32_t>>(
+            input1, input2, output, requires_broadcast);
+      }
       break;
     case kTfLiteInt32:
-      Comparison<int32_t, reference_ops::LessEqualFn>(input1, input2, output,
-                                                      requires_broadcast);
+      Comparison<int32_t, reference_ops::LessEqualFn<int32_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt64:
-      Comparison<int64_t, reference_ops::LessEqualFn>(input1, input2, output,
-                                                      requires_broadcast);
+      Comparison<int64_t, reference_ops::LessEqualFn<int64_t>>(
+          input1, input2, output, requires_broadcast);
       break;
     case kTfLiteUInt8:
-      ComparisonQuantized<uint8_t, reference_ops::LessEqualFn>(
+      ComparisonQuantized<uint8_t, reference_ops::LessEqualFn<int32_t>>(
           input1, input2, output, requires_broadcast);
       break;
     case kTfLiteInt8:
-      ComparisonQuantized<int8_t, reference_ops::LessEqualFn>(
+      ComparisonQuantized<int8_t, reference_ops::LessEqualFn<int32_t>>(
           input1, input2, output, requires_broadcast);
       break;
     default:

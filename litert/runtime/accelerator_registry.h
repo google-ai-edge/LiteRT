@@ -37,7 +37,7 @@ class AcceleratorRegistry {
     // environment doesn't allow to share heap between shared libraries (where
     // it modify vectors) and the main executable (where it allocates vectors).
     static constexpr size_t kMaxSharedLibraries = 4;
-    static constexpr size_t kMaxAccelerators = 4;
+    static constexpr size_t kMaxAccelerators = 5;
     accelerator_shared_libraries_.reserve(kMaxSharedLibraries);
     accelerators_.reserve(kMaxAccelerators);
   }
@@ -70,7 +70,7 @@ class AcceleratorRegistry {
 
   // Goes through accelerators and find the index of the given one.
   Expected<LiteRtParamIndex> FindAcceleratorIndex(
-      LiteRtAcceleratorT* accelerator);
+      const LiteRtAcceleratorT* accelerator) const;
 
   // Gives ownership of the shared library to the registry.
   //

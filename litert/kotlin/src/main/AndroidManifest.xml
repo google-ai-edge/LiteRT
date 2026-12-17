@@ -17,12 +17,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.google.ai.edge.litert">
 
-    <uses-sdk android:minSdkVersion="23" />
+    <uses-sdk android:minSdkVersion="24" />
 
-    <!-- NOTE: Developers need to copy permission declarations to their app's manifest. -->
-    <!-- Required for downloading AiPack models. -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android NPU Manager -->
     <uses-feature android:name="android.hardware.npu" android:required="false" />
 

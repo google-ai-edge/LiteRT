@@ -12,13 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <optional>
-#include <string_view>
 #include <system_error>
 #include <vector>
 
-#include "absl/types/span.h"  // from @com_google_absl
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
 #include "litert/vendors/qualcomm/core/utils/log.h"
 #include "QnnCommon.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
@@ -156,17 +152,6 @@ const QNN_INTERFACE_VER_TYPE* ResolveQnnApi(
 }
 #endif  // !defined(_WIN32)
 
-std::optional<::qnn::SocInfo> FindSocModel(std::string_view soc_model_name) {
-  std::optional<::qnn::SocInfo> soc_model;
-  for (auto i = 0; i < ::qnn::kNumSocInfos; ++i) {
-    if (soc_model_name == ::qnn::kSocInfos[i].soc_name) {
-      soc_model = ::qnn::kSocInfos[i];
-      break;
-    }
-  }
-  return soc_model;
-}
-
 namespace {
 
 constexpr std::array<int8_t, 256 * 4> MakeInt2LUT() {
@@ -222,4 +207,43 @@ std::vector<std::int8_t> UnpackInt4Data(const void* src, size_t src_bytes) {
   }
   return dst;
 }
+
+#define QNN_DATATYPE_LIST         \
+  X(QNN_DATATYPE_INT_8)           \
+  X(QNN_DATATYPE_INT_16)          \
+  X(QNN_DATATYPE_INT_32)          \
+  X(QNN_DATATYPE_INT_64)          \
+  X(QNN_DATATYPE_UINT_8)          \
+  X(QNN_DATATYPE_UINT_16)         \
+  X(QNN_DATATYPE_UINT_32)         \
+  X(QNN_DATATYPE_UINT_64)         \
+  X(QNN_DATATYPE_FLOAT_16)        \
+  X(QNN_DATATYPE_BFLOAT_16)       \
+  X(QNN_DATATYPE_FLOAT_32)        \
+  X(QNN_DATATYPE_FLOAT_64)        \
+  X(QNN_DATATYPE_SFIXED_POINT_4)  \
+  X(QNN_DATATYPE_SFIXED_POINT_8)  \
+  X(QNN_DATATYPE_SFIXED_POINT_16) \
+  X(QNN_DATATYPE_SFIXED_POINT_32) \
+  X(QNN_DATATYPE_UFIXED_POINT_4)  \
+  X(QNN_DATATYPE_UFIXED_POINT_8)  \
+  X(QNN_DATATYPE_UFIXED_POINT_16) \
+  X(QNN_DATATYPE_UFIXED_POINT_32) \
+  X(QNN_DATATYPE_BOOL_8)          \
+  X(QNN_DATATYPE_STRING)
+
+const char* QnnDataTypeName(Qnn_DataType_t data_type) {
+  switch (data_type) {
+#define X(name) \
+  case name:    \
+    return #name;
+    QNN_DATATYPE_LIST
+#undef X
+    default:
+      return "QNN_DATATYPE_UNKNOWN";
+  }
+}
+
+#undef QNN_DATATYPE_LIST
+
 }  // namespace qnn

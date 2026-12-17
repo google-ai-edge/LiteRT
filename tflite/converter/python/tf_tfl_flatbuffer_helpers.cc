@@ -24,16 +24,19 @@ limitations under the License.
 #include "absl/log/log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
 #include "mlir/IR/OwningOpRef.h"  // from @llvm-project
-#include "mlir/IR/Visitors.h"  // from @llvm-project
-#include "mlir/Support/FileUtilities.h"  // from @llvm-project
+#include "mlir/Parser/Parser.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
+#include "mlir/Support/WalkResult.h"  // from @llvm-project
 #include "tflite/converter/common/tfl_pass_config.h"
 #include "tflite/converter/converter_flags.pb.h"
+#include "tflite/converter/ir/tfl_ops.h"
 #include "tflite/converter/model_flags.pb.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_config.h"
+#include "tflite/converter/quantization/common/quantization_lib/tf_quantization_config.h"
 #include "tflite/converter/tf_to_tfl_flatbuffer.h"
 #include "tflite/converter/tools/optimize/reduced_precision_metadata.h"
 #include "tflite/converter/transforms/passes.h"
@@ -47,11 +50,9 @@ limitations under the License.
 #include "tensorflow/core/framework/op_def.pb.h"
 #include "tensorflow/core/framework/op_def_builder.h"
 #include "tensorflow/core/framework/types.pb.h"
-#include "tensorflow/core/lib/core/errors.h"
 #include "tsl/platform/protobuf.h"  // IWYU pragma: keep
 
-namespace tensorflow {
-namespace internal {
+namespace tensorflow::internal {
 namespace {
 
 using ::tensorflow::quantization::PyFunctionLibrary;
@@ -221,14 +222,16 @@ absl::Status PopulateQuantizationSpecs(
     std::vector<std::optional<std::vector<int>>>* node_shapes,
     std::vector<std::optional<double>>* node_mins,
     std::vector<std::optional<double>>* node_maxs) {
-  quant_specs->inference_input_type =
+  const DataType inference_input_type =
       ConvertIODataTypeToDataType(converter_flags.inference_input_type());
+  quant_specs->inference_input_type =
+      mlir::TFL::ConvertDataTypeToInferenceDataType(inference_input_type);
   DataType inference_type =
       ConvertIODataTypeToDataType(converter_flags.inference_type());
   // Use non-float flag `inference_input_type` to override the `inference_type`
   // because we have to apply quantization to satisfy that.
-  if (quant_specs->inference_input_type != DT_FLOAT) {
-    inference_type = quant_specs->inference_input_type;
+  if (inference_input_type != DT_FLOAT) {
+    inference_type = inference_input_type;
   }
 
   for (auto& flag : model_flags.input_arrays()) {
@@ -277,11 +280,11 @@ absl::Status PopulateQuantizationSpecs(
     quant_specs->disable_per_channel =
         converter_flags.disable_per_channel_quantization();
     if (converter_flags.quantize_to_float16()) {
-      quant_specs->inference_type = DT_HALF;
-      quant_specs->inference_input_type = DT_HALF;
+      quant_specs->inference_type = mlir::TFL::InferenceDataType::kHalf;
+      quant_specs->inference_input_type = mlir::TFL::InferenceDataType::kHalf;
     } else {
-      quant_specs->inference_type = DT_QINT8;
-      quant_specs->inference_input_type = DT_QINT8;
+      quant_specs->inference_type = mlir::TFL::InferenceDataType::kQInt8;
+      quant_specs->inference_input_type = mlir::TFL::InferenceDataType::kQInt8;
     }
   } else {
     // These flags are incompatible with post_training_quantize() as only
@@ -380,5 +383,4 @@ void WarningUnusedFlags(const tflite::ModelFlags& model_flags,
   }
 }
 
-}  // namespace internal
-}  // namespace tensorflow
+}  // namespace tensorflow::internal

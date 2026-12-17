@@ -19,15 +19,55 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
+  check:
+    name: Check Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run_build: ${{ steps.check.outputs.run_build }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.0
+        id: filter
+        with:
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            src:
+              - '**'
+              - '!*.md'
+              - '!**/*.md'
+              - '!docs/**'
+              - '!g3doc/**'
+              - '!site/**'
+              - '!LICENSE'
+              - '!litert/ats/**'
+              - '!litert_quantizer/**'
+      - name: Determine if build should run
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SRC_CHANGED: ${{ steps.filter.outputs.src }}
+        run: |
+          if [[ "${EVENT_NAME}" != "pull_request" || "${SRC_CHANGED}" == "true" ]]; then
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
   presubmit:
     name: "Presubmit-Android-Linux"
-    runs-on: linux-x86-n2-16
+    needs: check
+    if: needs.check.outputs.run_build == 'true'
+    runs-on: linux-x86-n4-16
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     permissions:
       actions: write
       contents: write
@@ -44,7 +84,7 @@ jobs:
           git lfs install
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           submodules: recursive
@@ -52,38 +92,34 @@ jobs:
 
       - name: Set up cache keys
         id: cache-keys
+        env:
+          WORKFLOW_NAME: ${{ github.workflow }}
         run: |
-          CACHE_RESTORE_KEY_1="${{ github.workflow }}"
-          CACHE_RESTORE_KEY_0="$CACHE_RESTORE_KEY_1-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake') }}"
-          CACHE_RESTORE_KEY_HEAD="$CACHE_RESTORE_KEY_0-${{ github.event.pull_request.base.sha }}"
-          CACHE_KEY="$CACHE_RESTORE_KEY_0-${{ github.sha }}"
+          CACHE_RESTORE_KEY_1="${WORKFLOW_NAME}-flatc"
+          CACHE_RESTORE_KEY_0="$CACHE_RESTORE_KEY_1-${{ hashFiles('litert/CMakeLists.txt') }}"
           echo "CACHE_RESTORE_KEY_1=$CACHE_RESTORE_KEY_1" >> "$GITHUB_OUTPUT"
           echo "CACHE_RESTORE_KEY_0=$CACHE_RESTORE_KEY_0" >> "$GITHUB_OUTPUT"
-          echo "CACHE_RESTORE_KEY_HEAD=$CACHE_RESTORE_KEY_HEAD" >> "$GITHUB_OUTPUT"
-          echo "CACHE_KEY=$CACHE_KEY" >> "$GITHUB_OUTPUT"
-      - name: Clean build outputs if cache is being refreshed.
+          echo "CACHE_KEY=$CACHE_RESTORE_KEY_0" >> "$GITHUB_OUTPUT"
+      - name: Clean build outputs and remove cache if cache is being refreshed.
         if: env.REFRESH_CACHE == 'true'
+        continue-on-error: true
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.CACHE_KEY }}
         run: |
-          rm -rf litert/cmake_build_android_arm64
           rm -rf host_flatc_build
-      - name: Restore cmake cache if cache is not being refreshed.
+          gh cache delete "${CACHE_KEY}"
+      - name: Restore and save host flatc cache
         id: cmake-cache
-        if: env.REFRESH_CACHE != 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.2.0
         with:
-          path: |
-            litert/cmake_build_android_arm64
-            host_flatc_build
+          path: host_flatc_build
           key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
-          restore-keys: |
-            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_HEAD }}
-            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_0 }}-
-            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_1 }}-
+          restore-keys: ${{ env.REFRESH_CACHE != 'true' && format('{0}-', steps.cache-keys.outputs.CACHE_RESTORE_KEY_1) || '' }}
       - name: Check cache hit
+        env:
+          CACHE_HIT: ${{ steps.cmake-cache.outputs.cache-hit }}
         run: |
-          echo "Cache Hit: ${{ steps.cmake-cache.outputs.cache-hit }}"
-          echo "Cache Primary Key: ${{ steps.cmake-cache.outputs.cache-primary-key }}"
-          echo "Cache Matched Key: ${{ steps.cmake-cache.outputs.cache-matched-key }}"
+          echo "Cache Hit: ${CACHE_HIT}"
       - name: Setup CMake 3.28.3
         run: |
           sudo apt-get update
@@ -100,12 +136,14 @@ jobs:
           clang --version
       - name: Install Android NDK r27
         id: setup-ndk
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.1.2
         with:
           ndk-version: r27
 
       - name: Export ANDROID_NDK_HOME
-        run: echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+        env:
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
 
       - name: Configure host flatbuffers tools
         run: cmake --preset android-arm64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -119,23 +157,40 @@ jobs:
         working-directory: litert
 
       - name: Configure Android build
-        run: cmake --preset android-arm64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DTFLITE_HOST_TOOLS_DIR="${{ steps.host-tools.outputs.dir }}"
+        env:
+          HOST_TOOLS_DIR: ${{ steps.host-tools.outputs.dir }}
+        run: cmake --preset android-arm64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DTFLITE_HOST_TOOLS_DIR="${HOST_TOOLS_DIR}"
         working-directory: litert
 
       - name: Build Android artifacts
         run: cmake --build cmake_build_android_arm64 --parallel
         working-directory: litert
 
-      - name: Remove cache if cache is being refreshed.
-        if: env.REFRESH_CACHE == 'true'
-        continue-on-error: true
-        run: gh cache delete ${{ steps.cache-keys.outputs.CACHE_KEY }}
-
-      - name: Save cmake cache if it's new or being refreshed.
-        uses: actions/cache/save@v4
-        if: env.REFRESH_CACHE == 'true' || steps.cmake-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            litert/cmake_build_android_arm64
-            host_flatc_build
-          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+  # A PR is accepted only if this check concludes "success" ("skipped" doesn't
+  # count). So this job always runs, and passes if Presubmit-Android-Linux
+  # passed or was skipped because the PR has no relevant changes. This check is
+  # required by name, so keep the name unique across workflows.
+  gate:
+    name: "Presubmit-Android-Linux-Gate"
+    needs: [check, presubmit]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check results
+        shell: bash
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          RUN_BUILD: ${{ needs.check.outputs.run_build }}
+          BUILD_RESULT: ${{ needs.presubmit.result }}
+        run: |
+          echo "check=${CHECK_RESULT} run_build=${RUN_BUILD} build=${BUILD_RESULT}"
+          if [[ "${CHECK_RESULT}" == "success" ]]; then
+            if [[ "${BUILD_RESULT}" == "success" ]]; then
+              exit 0
+            fi
+            if [[ "${BUILD_RESULT}" == "skipped" && "${RUN_BUILD}" == "false" ]]; then
+              exit 0
+            fi
+          fi
+          exit 1

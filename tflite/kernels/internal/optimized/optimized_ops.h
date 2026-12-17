@@ -24,10 +24,9 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "tflite/core/macros.h"
 #include "tflite/kernels/internal/common.h"
@@ -1829,20 +1828,32 @@ inline typename std::enable_if<is_int32_or_int64<T>::value, void>::type Add(
   auto input1_map = MapAsVector(input1_data, input1_shape);
   auto input2_map = MapAsVector(input2_data, input2_shape);
   auto output_map = MapAsVector(output_data, output_shape);
+  // The element-wise sum is performed in the unsigned domain so that any
+  // overflow wraps in a well-defined manner instead of triggering
+  // signed-integer-overflow UB inside Eigen's expression evaluators. The
+  // wrapped result is bit-identical to the previous two's-complement behavior
+  // and is then clamped back in the signed domain by the activation min/max.
+  using UnsignedT = typename std::make_unsigned<T>::type;
   if (input1_shape == input2_shape) {
-    output_map.array() = (input1_map.array() + input2_map.array())
+    output_map.array() = (input1_map.array().template cast<UnsignedT>() +
+                          input2_map.array().template cast<UnsignedT>())
+                             .template cast<T>()
                              .cwiseMax(activation_min)
                              .cwiseMin(activation_max);
   } else if (input2_shape.FlatSize() == 1) {
-    auto scalar = input2_data[0];
-    output_map.array() = (input1_map.array() + scalar)
-                             .cwiseMax(activation_min)
-                             .cwiseMin(activation_max);
+    UnsignedT scalar = static_cast<UnsignedT>(input2_data[0]);
+    output_map.array() =
+        (input1_map.array().template cast<UnsignedT>() + scalar)
+            .template cast<T>()
+            .cwiseMax(activation_min)
+            .cwiseMin(activation_max);
   } else if (input1_shape.FlatSize() == 1) {
-    auto scalar = input1_data[0];
-    output_map.array() = (scalar + input2_map.array())
-                             .cwiseMax(activation_min)
-                             .cwiseMin(activation_max);
+    UnsignedT scalar = static_cast<UnsignedT>(input1_data[0]);
+    output_map.array() =
+        (scalar + input2_map.array().template cast<UnsignedT>())
+            .template cast<T>()
+            .cwiseMax(activation_min)
+            .cwiseMin(activation_max);
   } else {
     reference_ops::BroadcastAdd6DSlow<T>(params, input1_shape, input1_data,
                                          input2_shape, input2_data,
@@ -2002,8 +2013,9 @@ inline void MulElementwise(int32_t n, const ArithmeticParams& params,
 
   // This will handle leftovers when n is not aligned to 4 elements.
   for (; i < n; ++i) {
-    out[i] = ActivationFunctionWithMinMax(lhs[i] * rhs[i], activation_min_val,
-                                          activation_max_val);
+    out[i] =
+        ActivationFunctionWithMinMax(WrappingMul<int32_t>(lhs[i], rhs[i]),
+                                     activation_min_val, activation_max_val);
   }
 }
 
@@ -2361,13 +2373,22 @@ void BroadcastDivSlow(const ArithmeticParams& params,
   T output_activation_max;
   GetActivationParams(params, &output_activation_min, &output_activation_max);
 
-  reference_ops::ForEachBroadcastedElement(
-      unextended_input1_shape, unextended_input2_shape, unextended_output_shape,
-      [&](int output_index, int input1_index, int input2_index) {
-        output_data[output_index] = ActivationFunctionWithMinMax(
-            input1_data[input1_index] / input2_data[input2_index],
-            output_activation_min, output_activation_max);
-      });
+  auto op = [output_activation_min, output_activation_max](T a, T b) {
+    T div_result;
+    // Guard against signed integer overflow: INT_MIN / -1 is undefined
+    // behavior in C++. Saturate to T::max() instead.
+    if (std::is_integral<T>::value && std::is_signed<T>::value &&
+        b == static_cast<T>(-1) && a == std::numeric_limits<T>::min()) {
+      div_result = std::numeric_limits<T>::max();
+    } else {
+      div_result = a / b;
+    }
+    return ActivationFunctionWithMinMax(div_result, output_activation_min,
+                                        output_activation_max);
+  };
+  reference_ops::BroadcastBinaryOpSimple(
+      unextended_input1_shape, input1_data, unextended_input2_shape,
+      input2_data, unextended_output_shape, output_data, op);
 }
 
 // BroadcastDiv is intentionally duplicated from reference_ops.h.
@@ -2402,35 +2423,40 @@ inline void BroadcastDivSlowQuantized(
     TFLITE_DCHECK_LT(params.output_offset, 32768);
   }
 
-  reference_ops::ForEachBroadcastedElement(
-      unextended_input1_shape, unextended_input2_shape, unextended_output_shape,
-      [&](int output_index, int input1_index, int input2_index) {
-        int32_t input1_val = params.input1_offset + input1_data[input1_index];
-        int32_t input2_val = params.input2_offset + input2_data[input2_index];
-        TFLITE_DCHECK_NE(input2_val, 0);
-        if (input2_val < 0) {
-          // Invert signs to avoid a negative input2_val as input2_inv needs to
-          // be positive to be used as multiplier of
-          // MultiplyByQuantizedMultiplier.
-          input1_val = -input1_val;
-          input2_val = -input2_val;
-        }
-        int recip_shift;
-        const int32_t input2_inv = GetReciprocal(input2_val, 31, &recip_shift);
-        const int headroom = CountLeadingSignBits(input1_val);
-        const int32_t unscaled_quotient =
-            MultiplyByQuantizedMultiplierGreaterThanOne(input1_val, input2_inv,
-                                                        headroom);
-        const int total_shift = params.output_shift - recip_shift - headroom;
-        const int32_t unclamped_result =
-            params.output_offset +
-            MultiplyByQuantizedMultiplierSmallerThanOneExp(
-                unscaled_quotient, params.output_multiplier, total_shift);
-        const int32_t clamped_output = std::min(
-            params.quantized_activation_max,
-            std::max(params.quantized_activation_min, unclamped_result));
-        output_data[output_index] = static_cast<T>(clamped_output);
-      });
+  auto op = [&params](T a, T b) {
+    int32_t input1_val = params.input1_offset + a;
+    int32_t input2_val = params.input2_offset + b;
+    TFLITE_DCHECK_NE(input2_val, 0);
+    if (input2_val < 0) {
+      // Invert signs to avoid a negative input2_val as input2_inv needs to
+      // be positive to be used as multiplier of
+      // MultiplyByQuantizedMultiplier.
+      input1_val = -input1_val;
+      input2_val = -input2_val;
+    }
+    int recip_shift;
+    const int32_t input2_inv = GetReciprocal(input2_val, 31, &recip_shift);
+    const int headroom = CountLeadingSignBits(input1_val);
+    const int total_shift = params.output_shift - recip_shift - headroom;
+    int32_t scaled_quotient = 0;
+    // For shifts below -31, the scaled quotient rounds to zero.
+    if (total_shift >= -31) {
+      const int32_t unscaled_quotient =
+          MultiplyByQuantizedMultiplierGreaterThanOne(input1_val, input2_inv,
+                                                      headroom);
+      scaled_quotient = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          unscaled_quotient, params.output_multiplier, total_shift);
+    }
+    const int32_t unclamped_result = params.output_offset + scaled_quotient;
+    const int32_t clamped_output =
+        std::min(params.quantized_activation_max,
+                 std::max(params.quantized_activation_min, unclamped_result));
+    return static_cast<T>(clamped_output);
+  };
+
+  reference_ops::BroadcastBinaryOpSimple(
+      unextended_input1_shape, input1_data, unextended_input2_shape,
+      input2_data, unextended_output_shape, output_data, op);
 }
 
 template <int N = 5>
@@ -4387,17 +4413,38 @@ TFLITE_NOINLINE void TypedMemset(void* ptr, T value, size_t num) {
 //
 // Note that two typenames are required, so that T=P=int32_t is considered a
 // specialization distinct from P=int32_t.
-template <typename T, typename P>
-inline void PadImpl(const tflite::PadParams& op_params,
-                    const RuntimeShape& input_shape, const T* input_data,
-                    const P* pad_value_ptr, const RuntimeShape& output_shape,
-                    T* output_data) {
+// Fills `num` elements at `ptr` with the element that `value` points to.
+using PadFillFn = void (*)(void* ptr, const void* value, size_t num);
+
+template <typename T>
+void PadFill(void* ptr, const void* value, size_t num) {
+  TypedMemset<T>(ptr, *static_cast<const T*>(value), num);
+}
+
+// The body of PadImpl() for elements of `element_size` bytes. This is
+// deliberately not a template: nothing in it depends on the element type other
+// than the element size and how a region is filled with the pad value, so all
+// instantiations of PadImpl() share this one copy. `fill` is called once per
+// padded region and the data is copied with memcpy, as before.
+TFLITE_NOINLINE inline void PadImplGeneric(
+    const tflite::PadParams& op_params, const RuntimeShape& input_shape,
+    const void* input_data, const void* pad_value_ptr, size_t element_size,
+    PadFillFn fill, const RuntimeShape& output_shape, void* output_data) {
   ruy::profiler::ScopeLabel label("PadImpl");
   const int max_supported_dims = 5;
+  const char* const input = static_cast<const char*>(input_data);
+  char* const output = static_cast<char*>(output_data);
   const RuntimeShape ext_input_shape =
       RuntimeShape::ExtendedShape(max_supported_dims, input_shape);
   const RuntimeShape ext_output_shape =
       RuntimeShape::ExtendedShape(max_supported_dims, output_shape);
+  // A zero-element tensor may legitimately have null data pointers. There is
+  // nothing to copy or fill in that case, and even a zero-byte memcpy must not
+  // receive those null pointers under UBSan. Scan dimensions instead of using
+  // FlatSize(), which intentionally does not check for integer overflow.
+  if (output_shape.HasZeroDimension()) {
+    return;
+  }
   TFLITE_DCHECK_LE(op_params.left_padding_count, max_supported_dims);
   TFLITE_DCHECK_LE(op_params.right_padding_count, max_supported_dims);
 
@@ -4435,89 +4482,105 @@ inline void PadImpl(const tflite::PadParams& op_params,
   const int right_c_padding = right_padding_copy[4];
 
   const int input_depth = ext_input_shape.Dims(4);
-  const T pad_value = *pad_value_ptr;
 
   if (left_b_padding != 0) {
-    TypedMemset<T>(output_data, pad_value,
-                   left_b_padding * output_spatial_dim1 * output_spatial_dim2 *
-                       output_spatial_dim3 * output_channel);
+    fill(output, pad_value_ptr,
+         left_b_padding * output_spatial_dim1 * output_spatial_dim2 *
+             output_spatial_dim3 * output_channel);
   }
   for (int out_b = left_b_padding; out_b < output_batch - right_b_padding;
        ++out_b) {
     if (left_s1_padding != 0) {
-      TypedMemset<T>(output_data + Offset(ext_output_shape, out_b, 0, 0, 0, 0),
-                     pad_value,
-                     left_s1_padding * output_spatial_dim2 *
-                         output_spatial_dim3 * output_channel);
+      fill(output + Offset(ext_output_shape, out_b, 0, 0, 0, 0) * element_size,
+           pad_value_ptr,
+           left_s1_padding * output_spatial_dim2 * output_spatial_dim3 *
+               output_channel);
     }
     for (int out_p = left_s1_padding;
          out_p < output_spatial_dim1 - right_s1_padding; ++out_p) {
       if (left_s2_padding != 0) {
-        TypedMemset<T>(
-            output_data + Offset(ext_output_shape, out_b, out_p, 0, 0, 0),
-            pad_value, left_s2_padding * output_spatial_dim3 * output_channel);
+        fill(output +
+                 Offset(ext_output_shape, out_b, out_p, 0, 0, 0) * element_size,
+             pad_value_ptr,
+             left_s2_padding * output_spatial_dim3 * output_channel);
       }
       for (int out_h = left_s2_padding;
            out_h < output_spatial_dim2 - right_s2_padding; ++out_h) {
         if (left_s3_padding != 0) {
-          TypedMemset<T>(
-              output_data + Offset(ext_output_shape, out_b, out_p, out_h, 0, 0),
-              pad_value, left_s3_padding * output_channel);
+          fill(output + Offset(ext_output_shape, out_b, out_p, out_h, 0, 0) *
+                            element_size,
+               pad_value_ptr, left_s3_padding * output_channel);
         }
         for (int out_w = left_s3_padding;
              out_w < output_spatial_dim3 - right_s3_padding; ++out_w) {
           if (left_c_padding != 0) {
-            TypedMemset<T>(output_data + Offset(ext_output_shape, out_b, out_p,
-                                                out_h, out_w, 0),
-                           pad_value, left_c_padding);
+            fill(output +
+                     Offset(ext_output_shape, out_b, out_p, out_h, out_w, 0) *
+                         element_size,
+                 pad_value_ptr, left_c_padding);
           }
 
-          T* out = output_data + Offset(ext_output_shape, out_b, out_p, out_h,
-                                        out_w, left_c_padding);
-          const T* in = input_data +
-                        Offset(ext_input_shape, out_b - left_b_padding,
+          if (input_depth != 0) {
+            char* out = output + Offset(ext_output_shape, out_b, out_p, out_h,
+                                        out_w, left_c_padding) *
+                                     element_size;
+            const char* in =
+                input + Offset(ext_input_shape, out_b - left_b_padding,
                                out_p - left_s1_padding, out_h - left_s2_padding,
-                               out_w - left_s3_padding, 0);
-          memcpy(out, in, input_depth * sizeof(T));
+                               out_w - left_s3_padding, 0) *
+                            element_size;
+            memcpy(out, in, input_depth * element_size);
+          }
 
           if (right_c_padding != 0) {
-            TypedMemset<T>(
-                output_data + Offset(ext_output_shape, out_b, out_p, out_h,
-                                     out_w, output_channel - right_c_padding),
-                pad_value, right_c_padding);
+            fill(output + Offset(ext_output_shape, out_b, out_p, out_h, out_w,
+                                 output_channel - right_c_padding) *
+                              element_size,
+                 pad_value_ptr, right_c_padding);
           }
         }
         if (right_s3_padding != 0) {
-          TypedMemset<T>(
-              output_data + Offset(ext_output_shape, out_b, out_p, out_h,
-                                   output_spatial_dim3 - right_s3_padding, 0),
-              pad_value, right_s3_padding * output_channel);
+          fill(output + Offset(ext_output_shape, out_b, out_p, out_h,
+                               output_spatial_dim3 - right_s3_padding, 0) *
+                            element_size,
+               pad_value_ptr, right_s3_padding * output_channel);
         }
       }
       if (right_s2_padding != 0) {
-        TypedMemset<T>(
-            output_data + Offset(ext_output_shape, out_b, out_p,
-                                 output_spatial_dim2 - right_s2_padding, 0, 0),
-            pad_value, right_s2_padding * output_spatial_dim3 * output_channel);
+        fill(output + Offset(ext_output_shape, out_b, out_p,
+                             output_spatial_dim2 - right_s2_padding, 0, 0) *
+                          element_size,
+             pad_value_ptr,
+             right_s2_padding * output_spatial_dim3 * output_channel);
       }
     }
     if (right_s1_padding != 0) {
-      TypedMemset<T>(
-          output_data + Offset(ext_output_shape, out_b,
-                               output_spatial_dim1 - right_s1_padding, 0, 0, 0),
-          pad_value,
-          right_s1_padding * output_spatial_dim2 * output_spatial_dim3 *
-              output_channel);
+      fill(output + Offset(ext_output_shape, out_b,
+                           output_spatial_dim1 - right_s1_padding, 0, 0, 0) *
+                        element_size,
+           pad_value_ptr,
+           right_s1_padding * output_spatial_dim2 * output_spatial_dim3 *
+               output_channel);
     }
   }
   if (right_b_padding != 0) {
-    TypedMemset<T>(
-        output_data + Offset(ext_output_shape, output_batch - right_b_padding,
-                             0, 0, 0, 0),
-        pad_value,
-        right_b_padding * output_spatial_dim1 * output_spatial_dim2 *
-            output_spatial_dim3 * output_channel);
+    fill(output + Offset(ext_output_shape, output_batch - right_b_padding, 0, 0,
+                         0, 0) *
+                      element_size,
+         pad_value_ptr,
+         right_b_padding * output_spatial_dim1 * output_spatial_dim2 *
+             output_spatial_dim3 * output_channel);
   }
+}
+
+template <typename T, typename P>
+inline void PadImpl(const tflite::PadParams& op_params,
+                    const RuntimeShape& input_shape, const T* input_data,
+                    const P* pad_value_ptr, const RuntimeShape& output_shape,
+                    T* output_data) {
+  const T pad_value = *pad_value_ptr;
+  PadImplGeneric(op_params, input_shape, input_data, &pad_value, sizeof(T),
+                 &PadFill<T>, output_shape, output_data);
 }
 
 template <typename T, typename P>
@@ -4574,6 +4637,9 @@ inline void PadImageStyleMemset(const tflite::PadParams& op_params,
       RuntimeShape::ExtendedShape(4, input_shape);
   const RuntimeShape ext_output_shape =
       RuntimeShape::ExtendedShape(4, output_shape);
+  if (output_shape.HasZeroDimension()) {
+    return;
+  }
   TFLITE_DCHECK_LE(op_params.left_padding_count, 4);
   TFLITE_DCHECK_LE(op_params.right_padding_count, 4);
 
@@ -4625,9 +4691,10 @@ inline void PadImageStyleMemset(const tflite::PadParams& op_params,
   const int inner_line_size = input_width * depth;
   const size_t num_inner_line_bytes = inner_line_size * sizeof(T);
 
-  if (input_height == 0) {
-    memset(output_data, pad_value,
-           num_top_block_bytes + num_bottom_block_bytes);
+  // Empty tensors may have null data pointers. If an empty spatial dimension
+  // is padded into a non-empty output, every output element is padding.
+  if (input_height == 0 || input_width == 0) {
+    TypedMemset<T>(output_data, pad_value, ext_output_shape.FlatSize());
   } else {
     for (int i = 0; i < batch; ++i) {
       // For each image in the batch, apply the top padding, then iterate
@@ -4971,7 +5038,7 @@ void Col2im(const T* col_data, const int depth, const int height,
           if (ih >= 0 && ih < height && iw >= 0 && iw < width) {
             // TODO(andydavis) Vectorize this loop (if compiler does not).
             for (int i = 0; i < depth; ++i) {
-              im_patch_data[i] += col_data[i];
+              im_patch_data[i] = WrappingAdd<T>(im_patch_data[i], col_data[i]);
             }
           }
           im_patch_data += depth;
@@ -4995,7 +5062,7 @@ void BiasAdd(T* im_data, const T* bias_data, const int batch_size,
       for (int h = 0; h < height; ++h) {
         for (int w = 0; w < width; ++w) {
           for (int d = 0; d < depth; ++d) {
-            im_data[d] += bias_data[d];
+            im_data[d] = WrappingAdd<T>(im_data[d], bias_data[d]);
           }
           im_data += depth;
         }
@@ -7313,8 +7380,11 @@ inline void BroadcastMinimumDispatch(const ArithmeticParams& params,
 }
 
 template <typename T>
-void CumsumImpl(const T* input_data, const RuntimeShape& shape, int axis,
-                bool exclusive, bool reverse, T* output_data) {
+TFLITE_NO_SANITIZE_INTEGER_OVERFLOW void CumsumImpl(const T* input_data,
+                                                    const RuntimeShape& shape,
+                                                    int axis, bool exclusive,
+                                                    bool reverse,
+                                                    T* output_data) {
   Eigen::array<Eigen::DenseIndex, 3> dims = {1, 1, 1};
 
   for (int i = 0; i < axis; ++i) {
@@ -7345,8 +7415,10 @@ void CumsumImpl(const T* input_data, const RuntimeShape& shape, int axis,
 }
 
 template <typename T>
-void CumSum(const T* input_data, const RuntimeShape& shape, int axis,
-            bool exclusive, bool reverse, T* output_data) {
+TFLITE_NO_SANITIZE_INTEGER_OVERFLOW void CumSum(const T* input_data,
+                                                const RuntimeShape& shape,
+                                                int axis, bool exclusive,
+                                                bool reverse, T* output_data) {
   const int dim = shape.DimensionsCount();
   TFLITE_DCHECK_GE(dim, 1);
   CumsumImpl<T>(input_data, shape, axis, exclusive, reverse, output_data);
@@ -7520,11 +7592,20 @@ inline int ArgMinVector(const float* input_data, int size) {
       // Increase indices by 4.
       index_s32x4 = vaddq_s32(index_s32x4, inc);
       float32x4_t v = vld1q_f32(&input_data[i]);
-      uint32x4_t mask = vcltq_f32(v, min_value_f32x4);
-      min_value_f32x4 = vminq_f32(min_value_f32x4, v);
+      // NaN-aware comparison: update if candidate is finite AND
+      // (current is NaN OR candidate < current).
+      uint32x4_t v_not_nan = vceqq_f32(v, v);
+      uint32x4_t min_is_nan =
+          vmvnq_u32(vceqq_f32(min_value_f32x4, min_value_f32x4));
+      uint32x4_t v_lt_min = vcltq_f32(v, min_value_f32x4);
+      uint32x4_t mask = vandq_u32(v_not_nan, vorrq_u32(min_is_nan, v_lt_min));
+      min_value_f32x4 = vbslq_f32(mask, v, min_value_f32x4);
       min_index_s32x4 = vbslq_s32(mask, index_s32x4, min_index_s32x4);
     }
     // Find min element within float32x4_t.
+    // Note: on ARMv8, vminvq_f32 uses fminnm which correctly ignores NaN
+    // lanes. On ARMv7, vpmin_f32 may propagate NaN; this is a pre-existing
+    // limitation that does not affect non-NaN inputs.
 #ifdef __aarch64__
     min_value = vminvq_f32(min_value_f32x4);
 #else
@@ -7549,15 +7630,17 @@ inline int ArgMinVector(const float* input_data, int size) {
 #endif  // __aarch64__
   }
 #endif  // USE_NEON
-  // Leftover loop.
+  // Leftover loop (NaN-aware).
   for (; i < size; ++i) {
     const float curr_value = input_data[i];
-    if (curr_value < min_value) {
+    if (!std::isnan(curr_value) &&
+        (std::isnan(min_value) || curr_value < min_value)) {
       min_value = curr_value;
       min_index = i;
     }
   }
-  return min_index;
+  // All-NaN inputs: deterministically return first index.
+  return std::isnan(min_value) ? 0 : min_index;
 }
 
 template <>
@@ -7576,11 +7659,20 @@ inline int ArgMaxVector(const float* input_data, int size) {
       // Increase indices by 4.
       index_s32x4 = vaddq_s32(index_s32x4, inc);
       float32x4_t v = vld1q_f32(&input_data[i]);
-      uint32x4_t mask = vcgtq_f32(v, max_value_f32x4);
-      max_value_f32x4 = vmaxq_f32(max_value_f32x4, v);
+      // NaN-aware comparison: update if candidate is finite AND
+      // (current is NaN OR candidate > current).
+      uint32x4_t v_not_nan = vceqq_f32(v, v);
+      uint32x4_t max_is_nan =
+          vmvnq_u32(vceqq_f32(max_value_f32x4, max_value_f32x4));
+      uint32x4_t v_gt_max = vcgtq_f32(v, max_value_f32x4);
+      uint32x4_t mask = vandq_u32(v_not_nan, vorrq_u32(max_is_nan, v_gt_max));
+      max_value_f32x4 = vbslq_f32(mask, v, max_value_f32x4);
       max_index_s32x4 = vbslq_s32(mask, index_s32x4, max_index_s32x4);
     }
     // Find max element within float32x4_t.
+    // Note: on ARMv8, vmaxvq_f32 uses fmaxnm which correctly ignores NaN
+    // lanes. On ARMv7, vpmax_f32 may propagate NaN; this is a pre-existing
+    // limitation that does not affect non-NaN inputs.
 #ifdef __aarch64__
     max_value = vmaxvq_f32(max_value_f32x4);
 #else
@@ -7605,15 +7697,17 @@ inline int ArgMaxVector(const float* input_data, int size) {
 #endif  // __aarch64__
   }
 #endif  // USE_NEON
-  // Leftover loop.
+  // Leftover loop (NaN-aware).
   for (; i < size; ++i) {
     const float curr_value = input_data[i];
-    if (curr_value > max_value) {
+    if (!std::isnan(curr_value) &&
+        (std::isnan(max_value) || curr_value > max_value)) {
       max_value = curr_value;
       max_index = i;
     }
   }
-  return max_index;
+  // All-NaN inputs: deterministically return first index.
+  return std::isnan(max_value) ? 0 : max_index;
 }
 
 template <>
@@ -7916,7 +8010,8 @@ void Col2im(const T* col_data, const int channel, const int planes,
               if (ip >= 0 && ip < planes && ih >= 0 && ih < height && iw >= 0 &&
                   iw < width) {
                 for (int i = 0; i < channel; ++i) {
-                  im_patch_data[i] += col_data[i];
+                  im_patch_data[i] =
+                      WrappingAdd<T>(im_patch_data[i], col_data[i]);
                 }
               }
               im_patch_data += channel;
@@ -7993,7 +8088,7 @@ inline void Conv3DTranspose(
 
   const int spatial_dim_1_padding_before = params.padding_values.depth;
   const int spatial_dim_1_padding_after =
-      params.padding_values.height + params.padding_values.depth_offset;
+      params.padding_values.depth + params.padding_values.depth_offset;
   const int spatial_dim_2_padding_before = params.padding_values.height;
   const int spatial_dim_2_padding_after =
       params.padding_values.height + params.padding_values.height_offset;

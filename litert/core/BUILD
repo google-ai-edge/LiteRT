@@ -32,12 +32,25 @@ cc_library(
     hdrs = [
         "options.h",
         "//litert/c:litert_custom_op_kernel.h",
+        "//litert/c:litert_op_resolver.h",
         "//litert/c:litert_options.h",
     ],
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_layout",
+        "//litert/c:litert_op_resolver",
         "//litert/cc/internal:scoped_weight_source",
+    ],
+)
+
+cc_test(
+    name = "options_test",
+    srcs = ["options_test.cc"],
+    deps = [
+        ":options",
+        "//litert/c:litert_common",
+        "//litert/cc/internal:scoped_weight_source",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -52,7 +65,6 @@ cc_library(
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -90,19 +102,18 @@ cc_library(
     visibility = ["//litert:litert_public"],
     deps = [
         "//litert/c:litert_common",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ] + select({
         "//litert:windows": [
             ":filesystem",
             "//litert/c/internal:litert_logging",
-            "@com_google_absl//absl/strings",
-            "@com_google_absl//absl/strings:str_format",
         ],
         "//conditions:default": [
             ":filesystem",
             "//litert/c/internal:litert_logging",  # buildcleaner: keep
             "//litert/cc:litert_macros",
-            "@com_google_absl//absl/strings",
         ],
     }),
 )
@@ -175,7 +186,10 @@ cc_test(
         "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_environment_options",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
         "//litert/test:matchers",
+        "@com_google_absl//absl/cleanup",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -186,8 +200,11 @@ cc_test(
     deps = [
         ":environment",
         "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
         "//litert/cc:litert_any",
-        "//litert/runtime:gpu_environment",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
         "//litert/test:matchers",
         "@com_google_googletest//:gtest_main",
     ],
@@ -202,7 +219,7 @@ cc_library_with_testonly_vis(
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_expected",
-        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
     ],
@@ -240,6 +257,7 @@ cc_test(
 #         "noasan",
 #         "nomsan",
 #         "nosan",
+#         "nowindows",
 #     ],
 #     deps = [
 #         ":dynamic_loading",
@@ -267,7 +285,18 @@ cc_library(
     hdrs = ["version.h"],
     deps = [
         "//litert/c:litert_common",
-        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_abi_header",
+    ],
+)
+
+cc_test(
+    name = "version_test",
+    srcs = ["version_test.cc"],
+    deps = [
+        ":version",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_abi_header",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -325,3 +354,48 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "litert_options_encoder",
+    srcs = ["litert_options_encoder.cc"],
+    hdrs = ["litert_options_encoder.h"],
+    deps = [
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "litert_options_encoder_test",
+    srcs = ["litert_options_encoder_test.cc"],
+    deps = [
+        ":litert_options_encoder",
+        ":litert_toml_parser",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_common",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Files that make up the LiteRT C++ SDK.
+#
+# lint IfChange(litert_cc_sdk_files)
+filegroup(
+    name = "litert_cc_sdk_files",
+    srcs = [
+        "litert_options_encoder.cc",
+        "litert_options_encoder.h",
+        "litert_toml_parser.cc",
+        "litert_toml_parser.h",
+        "options.h",
+    ],
+    visibility = ["//litert/cc_sdk:__pkg__"],
+)
+# lint ThenChange(litert/cc_sdk/litert_cc_sdk_hdrs.txt, litert/cc_sdk/litert_cc_sdk_srcs.txt)

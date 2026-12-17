@@ -14,14 +14,14 @@
 
 #include "litert/c/options/litert_samsung_options.h"
 
-#include <cstring>
 #include <optional>
-#include <sstream>
 #include <string>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/core/litert_options_encoder.h"
 #include "litert/core/litert_toml_parser.h"
 
 struct LrtSamsungOptionsT {
@@ -79,7 +79,7 @@ LiteRtStatus LrtCreateSamsungOptionsFromToml(const char* toml_payload,
     *options = nullptr;
   }
 
-  return kLiteRtStatusOk;
+  return status;
 }
 
 LiteRtStatus LrtGetOpaqueSamsungOptionsData(LrtSamsungOptions options,
@@ -91,18 +91,18 @@ LiteRtStatus LrtGetOpaqueSamsungOptionsData(LrtSamsungOptions options,
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  *identifier = LrtSamsungOptionsGetIdentifier();
-
-  std::ostringstream toml;
+  litert::internal::OptionsEncoder encoder;
   if (options->enable_large_model_support.has_value()) {
-    toml << "enable_large_model_support = "
-         << (*options->enable_large_model_support ? "true" : "false") << "\n";
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool(
+        "enable_large_model_support", *options->enable_large_model_support));
+  }
+  if (options->soc_model.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeString("samsung_soc_model", *options->soc_model));
   }
 
-  std::string toml_str = toml.str();
-  *payload = new char[toml_str.size() + 1];
-  memcpy(*payload, toml_str.c_str(), toml_str.size() + 1);
-  *payload_deleter = [](void* p) { delete[] static_cast<char*>(p); };
+  *identifier = LrtSamsungOptionsGetIdentifier();
+  litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
   return kLiteRtStatusOk;
 }
 
@@ -118,7 +118,7 @@ LiteRtStatus LrtSamsungOptionsSetEnableLargeModelSupport(
 
 LiteRtStatus LrtSamsungOptionsGetEnableLargeModelSupport(
     LrtSamsungOptions options, bool* enable_large_model_support) {
-  if (options == nullptr) {
+  if (options == nullptr || enable_large_model_support == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   *enable_large_model_support =

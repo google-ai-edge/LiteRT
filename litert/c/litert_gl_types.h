@@ -16,18 +16,18 @@
 #define ODML_LITERT_LITERT_C_LITERT_GL_TYPES_H_
 
 #include <stdint.h>
-#if LITERT_HAS_OPENGL_SUPPORT
+#if LITERT_HAS_OPENGL_SUPPORT && defined(__ANDROID__)
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
 #include <GLES3/gl32.h>
-#endif  // LITERT_HAS_OPENGL_SUPPORT
+#endif  // LITERT_HAS_OPENGL_SUPPORT && defined(__ANDROID__)
 
 #ifdef __cplusplus
 extern "C" {
 #endif  // __cplusplus
 
-#if LITERT_HAS_OPENGL_SUPPORT
+#if LITERT_HAS_OPENGL_SUPPORT && defined(__ANDROID__)
 typedef GLenum LiteRtGLenum;
 typedef GLuint LiteRtGLuint;
 typedef GLint LiteRtGLint;
@@ -36,6 +36,20 @@ typedef EGLDisplay LiteRtEglDisplay;
 typedef EGLSyncKHR LiteRtEglSyncKhr;
 #define LITE_RT_EGL_NO_CONTEXT EGL_NO_CONTEXT
 #define LITE_RT_EGL_NO_DISPLAY EGL_NO_DISPLAY
+#elif LITERT_HAS_OPENGL_SUPPORT
+// Desktop Linux (LITERT_ENABLE_LINUX_OPENGL_SUPPORT). Android gets the EGL/GLES
+// headers from the NDK sysroot; elsewhere they are a separate dependency that
+// users of this header should not need. These are the types that the Khronos
+// headers define, so they are interchangeable with GLenum, EGLContext, etc. in
+// code that includes those headers.
+typedef unsigned int LiteRtGLenum;
+typedef unsigned int LiteRtGLuint;
+typedef int LiteRtGLint;
+typedef void* LiteRtEglContext;
+typedef void* LiteRtEglDisplay;
+typedef void* LiteRtEglSyncKhr;
+#define LITE_RT_EGL_NO_CONTEXT ((LiteRtEglContext)0)
+#define LITE_RT_EGL_NO_DISPLAY ((LiteRtEglDisplay)0)
 #else
 // Allows for compilation of GL types when OpenGl support is not available.
 typedef uint32_t LiteRtGLenum;

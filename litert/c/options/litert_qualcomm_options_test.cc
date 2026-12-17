@@ -17,14 +17,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <utility>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_opaque_options.h"
-#include "litert/cc/litert_opaque_options.h"
 #include "litert/cc/options/litert_qualcomm_options.h"
 #include "litert/test/matchers.h"
 
@@ -156,6 +155,74 @@ TEST(LiteRtQualcommOptionsTest, UseFoldReLU) {
   LrtDestroyQualcommOptions(qualcomm_options);
 }
 
+TEST(LiteRtQualcommOptionsTest, OpNameFormat) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetOpNameFormat(
+      qualcomm_options, kLiteRtQualcommOpNameFormatBasic));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetOpNameFormat(),
+            litert::qualcomm::QualcommOptions::OpNameFormat::kBasic);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetOpNameFormat(
+      qualcomm_options, kLiteRtQualcommOpNameFormatDetailed));
+
+  auto parsed_detailed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed_detailed.GetOpNameFormat(),
+            litert::qualcomm::QualcommOptions::OpNameFormat::kDetailed);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, HtpWeightSharingChannelTileSize) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  std::int32_t default_value;
+  LITERT_ASSERT_OK(LrtQualcommOptionsGetHtpWeightSharingChannelTileSize(
+      qualcomm_options, &default_value));
+  EXPECT_EQ(default_value, 0);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetHtpWeightSharingChannelTileSize(
+      qualcomm_options, 64));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetHtpWeightSharingChannelTileSize(), 64);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetHtpWeightSharingChannelTileSize(
+      qualcomm_options, 0));
+  auto parsed_zero = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed_zero.GetHtpWeightSharingChannelTileSize(), 0);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, HtpDlbc) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetHtpDlbc(qualcomm_options, true));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_TRUE(parsed.GetHtpDlbc());
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, HtpDlbcWeights) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetHtpDlbcWeights(qualcomm_options, true));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_TRUE(parsed.GetHtpDlbcWeights());
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
 TEST(LiteRtQualcommOptionsTest, HtpPerformanceMode) {
   LrtQualcommOptions qualcomm_options;
   LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
@@ -184,6 +251,135 @@ TEST(LiteRtQualcommOptionsTest, DspPerformanceMode) {
   LrtDestroyQualcommOptions(qualcomm_options);
 }
 
+TEST(LiteRtQualcommOptionsTest, HtpPerfCtrlMode) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetHtpPerfCtrlMode(
+      qualcomm_options, kLiteRtQualcommHtpPerfCtrlModeAuto));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetHtpPerfCtrlMode(),
+            QualcommOptions::HtpPerfCtrlMode::kAuto);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, HtpPdSession) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LrtQualcommOptionsHtpPdSession default_value;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetHtpPdSession(qualcomm_options, &default_value));
+  EXPECT_EQ(default_value, kLiteRtQualcommHtpUnsignedPd);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetHtpPdSession(
+      qualcomm_options, kLiteRtQualcommHtpAdaptivePd));
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetHtpPdSession(),
+            QualcommOptions::HtpPdSession::kAdaptive);
+
+  EXPECT_EQ(
+      LrtQualcommOptionsSetHtpPdSession(
+          qualcomm_options,
+          static_cast<LrtQualcommOptionsHtpPdSession>(
+              static_cast<int>(QualcommOptions::HtpPdSession::kAdaptive) +
+              1)),
+      kLiteRtStatusErrorInvalidArgument);
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, DspPerfCtrlMode) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetDspPerfCtrlMode(
+      qualcomm_options, kLiteRtQualcommDspPerfCtrlModeAuto));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetDspPerfCtrlMode(),
+            QualcommOptions::DspPerfCtrlMode::kAuto);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, DspPdSession) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LrtQualcommOptionsDspPdSession default_value;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetDspPdSession(qualcomm_options, &default_value));
+  EXPECT_EQ(default_value, kLiteRtQualcommDspUnsignedPd);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetDspPdSession(
+      qualcomm_options, kLiteRtQualcommDspAdaptivePd));
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetDspPdSession(), QualcommOptions::DspPdSession::kAdaptive);
+
+  EXPECT_EQ(
+      LrtQualcommOptionsSetDspPdSession(
+          qualcomm_options,
+          static_cast<LrtQualcommOptionsDspPdSession>(
+              static_cast<int>(QualcommOptions::DspPdSession::kAdaptive) +
+              1)),
+      kLiteRtStatusErrorInvalidArgument);
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, DspEncoding) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  EXPECT_EQ(LrtQualcommOptionsSetDspEncoding(
+                nullptr, kLiteRtQualcommDspEncodingDynamic),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LrtQualcommOptions invalid_options = nullptr;
+  EXPECT_EQ(
+      LrtCreateQualcommOptionsFromToml("dsp_encoding = 2", &invalid_options),
+      kLiteRtStatusErrorInvalidArgument);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetDspEncoding(
+      qualcomm_options, kLiteRtQualcommDspEncodingDynamic));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetDspEncoding(), QualcommOptions::DspEncoding::kDynamic);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, TensorDumpDir) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, QualcommOptions::Create());
+  const char* dir = nullptr;
+  LITERT_ASSERT_OK(LrtQualcommOptionsGetTensorDumpDir(options.Get(), &dir));
+  EXPECT_STREQ(dir, "");
+  EXPECT_EQ(SerializeAndParse(options.Get()).GetTensorDumpDir(), "");
+
+  std::string input_dir = "/tmp/dump";
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetTensorDumpDir(options.Get(), input_dir.c_str()));
+  input_dir.assign("changed");
+  LITERT_ASSERT_OK(LrtQualcommOptionsGetTensorDumpDir(options.Get(), &dir));
+  EXPECT_STREQ(dir, "/tmp/dump");
+  EXPECT_EQ(SerializeAndParse(options.Get()).GetTensorDumpDir(), "/tmp/dump");
+}
+
+TEST(LiteRtQualcommOptionsTest, TensorDumpDirInvalidArguments) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, QualcommOptions::Create());
+  const char* dir = nullptr;
+  EXPECT_EQ(LrtQualcommOptionsSetTensorDumpDir(nullptr, "/tmp/dump"),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsSetTensorDumpDir(options.Get(), nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsGetTensorDumpDir(nullptr, &dir),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsGetTensorDumpDir(options.Get(), nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(options.GetTensorDumpDir(), "");
+}
+
 TEST(LiteRtQualcommOptionsTest, IrJsonDir) {
   LrtQualcommOptions qualcomm_options;
   LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
@@ -209,6 +405,47 @@ TEST(LiteRtQualcommOptionsTest, DlcDir) {
   LrtDestroyQualcommOptions(qualcomm_options);
 }
 
+TEST(LiteRtQualcommOptionsTest, LpaiPrepareConfig) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  EXPECT_EQ(LrtQualcommOptionsSetLpaiPrepareConfig(nullptr, "config.json"),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsSetLpaiPrepareConfig(qualcomm_options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  const char* lpai_prepare_config = nullptr;
+  EXPECT_EQ(
+      LrtQualcommOptionsGetLpaiPrepareConfig(nullptr, &lpai_prepare_config),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsGetLpaiPrepareConfig(qualcomm_options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetLpaiPrepareConfig(
+      qualcomm_options, "/tmp/lpai_prepare.json"));
+
+  const QualcommOptions default_options;
+  EXPECT_EQ(default_options.GetLpaiPrepareConfig(), "");
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetLpaiPrepareConfig(),
+            "/tmp/lpai_prepare.json");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, GraphTransform) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetGraphTransform(qualcomm_options, "option1,option2"));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetGraphTransform(), "option1,option2");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
 TEST(LiteRtQualcommOptionsTest, VtcmSize) {
   LrtQualcommOptions qualcomm_options;
   LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
@@ -217,6 +454,54 @@ TEST(LiteRtQualcommOptionsTest, VtcmSize) {
 
   auto parsed = SerializeAndParse(qualcomm_options);
   EXPECT_EQ(parsed.GetVtcmSize(), 4);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, HtpDeviceId) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetHtpDeviceId(qualcomm_options, 1));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetHtpDeviceId(), 1);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, HtpFileReadMemoryBudgetMB) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  // Default is 0 (feature disabled).
+  std::uint32_t default_budget = 123;
+  LITERT_ASSERT_OK(LrtQualcommOptionsGetHtpFileReadMemoryBudgetMB(
+      qualcomm_options, &default_budget));
+  EXPECT_EQ(default_budget, 0);
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetHtpFileReadMemoryBudgetMB(qualcomm_options, 16));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetHtpFileReadMemoryBudgetMB(), 16);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, HtpContextInitAcceleration) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  bool enabled = true;
+  LITERT_ASSERT_OK(LrtQualcommOptionsGetHtpContextInitAcceleration(
+      qualcomm_options, &enabled));
+  EXPECT_FALSE(enabled);
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetHtpContextInitAcceleration(qualcomm_options, true));
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_TRUE(parsed.GetHtpContextInitAcceleration());
 
   LrtDestroyQualcommOptions(qualcomm_options);
 }
@@ -269,6 +554,19 @@ TEST(LiteRtQualcommOptionsTest, SaverOutputDir) {
 
   auto parsed = SerializeAndParse(qualcomm_options);
   EXPECT_EQ(parsed.GetSaverOutputDir(), "test_dir");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, SchematicDir) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetSchematicDir(qualcomm_options, "test_dir"));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetSchematicDir(), "test_dir");
 
   LrtDestroyQualcommOptions(qualcomm_options);
 }
@@ -384,15 +682,36 @@ TEST(QualcommOptionsTest, CppWrapper) {
   EXPECT_EQ(options->GetHtpPerformanceMode(),
             QualcommOptions::HtpPerformanceMode::kBurst);
 
+  EXPECT_EQ(options->GetHtpPdSession(),
+            QualcommOptions::HtpPdSession::kUnsigned);
+  options->SetHtpPdSession(QualcommOptions::HtpPdSession::kAdaptive);
+  EXPECT_EQ(options->GetHtpPdSession(),
+            QualcommOptions::HtpPdSession::kAdaptive);
+
   EXPECT_EQ(options->GetDspPerformanceMode(),
             QualcommOptions::DspPerformanceMode::kDefault);
   options->SetDspPerformanceMode(QualcommOptions::DspPerformanceMode::kBurst);
   EXPECT_EQ(options->GetDspPerformanceMode(),
             QualcommOptions::DspPerformanceMode::kBurst);
 
+  EXPECT_EQ(options->GetDspPdSession(),
+            QualcommOptions::DspPdSession::kUnsigned);
+  options->SetDspPdSession(QualcommOptions::DspPdSession::kAdaptive);
+  EXPECT_EQ(options->GetDspPdSession(),
+            QualcommOptions::DspPdSession::kAdaptive);
+
+  EXPECT_EQ(options->GetDspEncoding(), QualcommOptions::DspEncoding::kStatic);
+  options->SetDspEncoding(QualcommOptions::DspEncoding::kDynamic);
+  EXPECT_EQ(options->GetDspEncoding(),
+            QualcommOptions::DspEncoding::kDynamic);
+
   EXPECT_EQ(options->GetProfiling(), QualcommOptions::Profiling::kOff);
   options->SetProfiling(QualcommOptions::Profiling::kDetailed);
   EXPECT_EQ(options->GetProfiling(), QualcommOptions::Profiling::kDetailed);
+
+  EXPECT_EQ(options->GetTensorDumpDir(), "");
+  options->SetTensorDumpDir("tmp");
+  EXPECT_EQ(options->GetTensorDumpDir(), "tmp");
 
   const std::vector<std::int32_t> kDumpTensorIds{1, 2, 3};
   EXPECT_TRUE(options->GetDumpTensorIds().empty());
@@ -410,9 +729,29 @@ TEST(QualcommOptionsTest, CppWrapper) {
   options->SetDlcDir("tmp");
   EXPECT_EQ(options->GetDlcDir(), "tmp");
 
+  EXPECT_EQ(options->GetLpaiPrepareConfig(), "");
+  options->SetLpaiPrepareConfig("tmp/lpai_prepare.json");
+  EXPECT_EQ(options->GetLpaiPrepareConfig(), "tmp/lpai_prepare.json");
+
+  EXPECT_EQ(options->GetGraphTransform(), "");
+  options->SetGraphTransform("option1,option2");
+  EXPECT_EQ(options->GetGraphTransform(), "option1,option2");
+
   EXPECT_EQ(options->GetVtcmSize(), 0);
   options->SetVtcmSize(4);
   EXPECT_EQ(options->GetVtcmSize(), 4);
+
+  EXPECT_EQ(options->GetHtpDeviceId(), 0);
+  options->SetHtpDeviceId(1);
+  EXPECT_EQ(options->GetHtpDeviceId(), 1);
+
+  EXPECT_EQ(options->GetHtpFileReadMemoryBudgetMB(), 0);
+  options->SetHtpFileReadMemoryBudgetMB(16);
+  EXPECT_EQ(options->GetHtpFileReadMemoryBudgetMB(), 16);
+
+  EXPECT_FALSE(options->GetHtpContextInitAcceleration());
+  options->SetHtpContextInitAcceleration(true);
+  EXPECT_TRUE(options->GetHtpContextInitAcceleration());
 
   EXPECT_EQ(options->GetNumHvxThreads(), 0);
   options->SetNumHvxThreads(4);
@@ -438,6 +777,31 @@ TEST(QualcommOptionsTest, CppWrapper) {
   options->SetUseFoldReLU(false);
   EXPECT_FALSE(options->GetUseFoldReLU());
 
+  EXPECT_EQ(options->GetOpNameFormat(),
+            litert::qualcomm::QualcommOptions::OpNameFormat::kBasic);
+  options->SetOpNameFormat(
+      litert::qualcomm::QualcommOptions::OpNameFormat::kDetailed);
+  EXPECT_EQ(options->GetOpNameFormat(),
+            litert::qualcomm::QualcommOptions::OpNameFormat::kDetailed);
+
+  EXPECT_EQ(options->GetHtpWeightSharingChannelTileSize(), 0);
+  options->SetHtpWeightSharingChannelTileSize(64);
+  EXPECT_EQ(options->GetHtpWeightSharingChannelTileSize(), 64);
+  options->SetHtpWeightSharingChannelTileSize(0);
+  EXPECT_EQ(options->GetHtpWeightSharingChannelTileSize(), 0);
+
+  EXPECT_FALSE(options->GetHtpDlbc());
+  options->SetHtpDlbc(true);
+  EXPECT_TRUE(options->GetHtpDlbc());
+  options->SetHtpDlbc(false);
+  EXPECT_FALSE(options->GetHtpDlbc());
+
+  EXPECT_FALSE(options->GetHtpDlbcWeights());
+  options->SetHtpDlbcWeights(true);
+  EXPECT_TRUE(options->GetHtpDlbcWeights());
+  options->SetHtpDlbcWeights(false);
+  EXPECT_FALSE(options->GetHtpDlbcWeights());
+
   EXPECT_EQ(options->GetBackend(), QualcommOptions::Backend::kHtp);
   options->SetBackend(QualcommOptions::Backend::kDsp);
   EXPECT_EQ(options->GetBackend(), QualcommOptions::Backend::kDsp);
@@ -445,6 +809,10 @@ TEST(QualcommOptionsTest, CppWrapper) {
   EXPECT_EQ(options->GetSaverOutputDir(), "");
   options->SetSaverOutputDir("tmp");
   EXPECT_EQ(options->GetSaverOutputDir(), "tmp");
+
+  EXPECT_EQ(options->GetSchematicDir(), "");
+  options->SetSchematicDir("tmp");
+  EXPECT_EQ(options->GetSchematicDir(), "tmp");
 
   EXPECT_EQ(options->GetGraphIOTensorMemType(),
             QualcommOptions::GraphIOTensorMemType::kMemHandle);
@@ -469,6 +837,114 @@ TEST(QualcommOptionsTest, CppWrapper) {
   EXPECT_EQ(custom_op_package.compile_package_path, "compile.so");
   EXPECT_EQ(custom_op_package.dispatch_package_path, "dispatch.so");
   EXPECT_EQ(custom_op_package.target, "HTP");
+
+  EXPECT_EQ(options->GetLpaiTarget(), QualcommOptions::LpaiTarget::kAdsp);
+  options->SetLpaiTarget(QualcommOptions::LpaiTarget::kX86);
+  EXPECT_EQ(options->GetLpaiTarget(), QualcommOptions::LpaiTarget::kX86);
+
+  EXPECT_EQ(options->GetLpaiFps(), 1);
+  options->SetLpaiFps(30);
+  EXPECT_EQ(options->GetLpaiFps(), 30);
+
+  EXPECT_EQ(options->GetLpaiFtrtRatio(), 10);
+  options->SetLpaiFtrtRatio(20);
+  EXPECT_EQ(options->GetLpaiFtrtRatio(), 20);
+
+  EXPECT_EQ(options->GetLpaiClientPerfType(),
+            QualcommOptions::LpaiClientPerfType::kDefault);
+  options->SetLpaiClientPerfType(
+      QualcommOptions::LpaiClientPerfType::kRealTime);
+  EXPECT_EQ(options->GetLpaiClientPerfType(),
+            QualcommOptions::LpaiClientPerfType::kRealTime);
+
+  EXPECT_EQ(options->GetLpaiCoreAffinityType(),
+            QualcommOptions::LpaiCoreAffinityType::kDefault);
+  options->SetLpaiCoreAffinityType(
+      QualcommOptions::LpaiCoreAffinityType::kHard);
+  EXPECT_EQ(options->GetLpaiCoreAffinityType(),
+            QualcommOptions::LpaiCoreAffinityType::kHard);
+
+  EXPECT_EQ(options->GetLpaiCoreSelection(), 0);
+  options->SetLpaiCoreSelection(0x01);
+  EXPECT_EQ(options->GetLpaiCoreSelection(), 0x01u);
+
+  EXPECT_EQ(options->GetQnnLibDir(), "");
+  options->SetQnnLibDir("/path/to/qnn/lib");
+  EXPECT_EQ(options->GetQnnLibDir(), "/path/to/qnn/lib");
+
+  EXPECT_EQ(options->GetDspSkelDir(), "");
+  options->SetDspSkelDir("/path/to/dsp/skel");
+  EXPECT_EQ(options->GetDspSkelDir(), "/path/to/dsp/skel");
+}
+
+TEST(LiteRtQualcommOptionsTest, LpaiOptions) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetLpaiTarget(
+      qualcomm_options, kLiteRtQualcommLpaiTargetX86));
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetLpaiFps(qualcomm_options, 30));
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetLpaiFtrtRatio(qualcomm_options, 10));
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetLpaiClientPerfType(
+      qualcomm_options, kLiteRtQualcommLpaiClientPerfTypeRealTime));
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetLpaiCoreAffinityType(
+      qualcomm_options, kLiteRtQualcommLpaiCoreAffinityTypeHard));
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetLpaiCoreSelection(qualcomm_options, 0x01));
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetLpaiTarget(), QualcommOptions::LpaiTarget::kX86);
+  EXPECT_EQ(parsed.GetLpaiFps(), 30);
+  EXPECT_EQ(parsed.GetLpaiFtrtRatio(), 10);
+  EXPECT_EQ(parsed.GetLpaiClientPerfType(),
+            QualcommOptions::LpaiClientPerfType::kRealTime);
+  EXPECT_EQ(parsed.GetLpaiCoreAffinityType(),
+            QualcommOptions::LpaiCoreAffinityType::kHard);
+  EXPECT_EQ(parsed.GetLpaiCoreSelection(), 0x01u);
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, QnnLibDir) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  const char* qnn_lib_dir = nullptr;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetQnnLibDir(qualcomm_options, &qnn_lib_dir));
+  EXPECT_STREQ(qnn_lib_dir, "");
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetQnnLibDir(qualcomm_options, "/path/to/qnn/lib"));
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetQnnLibDir(qualcomm_options, &qnn_lib_dir));
+  EXPECT_STREQ(qnn_lib_dir, "/path/to/qnn/lib");
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetQnnLibDir(), "/path/to/qnn/lib");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, DspSkelDir) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  const char* dsp_skel_dir = nullptr;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetDspSkelDir(qualcomm_options, &dsp_skel_dir));
+  EXPECT_STREQ(dsp_skel_dir, "");
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetDspSkelDir(qualcomm_options, "/path/to/dsp/skel"));
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetDspSkelDir(qualcomm_options, &dsp_skel_dir));
+  EXPECT_STREQ(dsp_skel_dir, "/path/to/dsp/skel");
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetDspSkelDir(), "/path/to/dsp/skel");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
 }
 
 }  // namespace

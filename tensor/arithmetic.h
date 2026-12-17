@@ -23,6 +23,8 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/types/optional.h"  // from @com_google_absl
+#include "absl/types/source_location.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/arithmetic_graph.h"  // IWYU pragma: export
 #include "tensor/buffer.h"
@@ -41,9 +44,92 @@ limitations under the License.
 #include "tensor/internal/graph.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
-#include "tensor/utils/source_location.h"
 
 namespace litert::tensor {
+
+struct StableHLOCompositeOptions {
+  std::string name;
+  std::vector<uint8_t> composite_attributes;
+  int32_t version = 1;
+};
+
+namespace internal {
+
+template <typename T>
+struct IsTuple : std::false_type {};
+
+template <typename... Ts>
+struct IsTuple<std::tuple<Ts...>> : std::true_type {};
+
+template <class... Mixins>
+Tensor<Mixins...> CloneStableHLOCompositeInput(Tensor<Mixins...> input) {
+  Tensor<Mixins...> clone({.name = std::string(input.GetName()),
+                           .type = input.GetType(),
+                           .shape = input.GetShape()});
+  clone.SetQuantization(input.GetQuantization());
+  return clone;
+}
+
+template <typename TensorLike>
+void FlattenStableHLOCompositeTensors(const TensorLike& tensor,
+                                      std::vector<TensorHandle>& flat_outputs) {
+  flat_outputs.push_back(TensorHandle(tensor));
+}
+
+template <typename... Ts>
+void FlattenStableHLOCompositeTensors(const std::tuple<Ts...>& tensors,
+                                      std::vector<TensorHandle>& flat_outputs) {
+  std::apply(
+      [&flat_outputs](const auto&... tensor) {
+        (FlattenStableHLOCompositeTensors(tensor, flat_outputs), ...);
+      },
+      tensors);
+}
+
+template <class... Mixins, typename TensorLike>
+Tensor<Mixins...> CreateStableHLOCompositeOutputLike(
+    const TensorLike& traced_output,
+    std::shared_ptr<graph::StableHLOCompositeOperation>& op,
+    absl::SourceLocation loc) {
+  TensorHandle traced_handle(traced_output);
+  Tensor<Mixins...> output = AddOutput(op, loc);
+  graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
+  output_info.name = std::string(traced_handle.GetName());
+  output_info.type = traced_handle.GetType();
+  output_info.shape = traced_handle.GetShape();
+  output_info.quantization = traced_handle.GetQuantization();
+  return output;
+}
+
+template <class... Mixins, typename Tuple, size_t... Is>
+auto CreateStableHLOCompositeOutputTupleLike(
+    const Tuple& traced_outputs,
+    std::shared_ptr<graph::StableHLOCompositeOperation>& op,
+    absl::SourceLocation loc, std::index_sequence<Is...>) {
+  std::vector<Tensor<Mixins...>> outputs;
+  outputs.reserve(sizeof...(Is));
+  (outputs.push_back(CreateStableHLOCompositeOutputLike<Mixins...>(
+       std::get<Is>(traced_outputs), op, loc)),
+   ...);
+  return std::make_tuple(std::move(outputs[Is])...);
+}
+
+template <class... Mixins, typename Outputs>
+auto CreateStableHLOCompositeOutputsLike(
+    const Outputs& traced_outputs,
+    std::shared_ptr<graph::StableHLOCompositeOperation>& op,
+    absl::SourceLocation loc) {
+  if constexpr (IsTuple<std::decay_t<Outputs>>::value) {
+    return CreateStableHLOCompositeOutputTupleLike<Mixins...>(
+        traced_outputs, op, loc,
+        std::make_index_sequence<std::tuple_size_v<std::decay_t<Outputs>>>());
+  } else {
+    return CreateStableHLOCompositeOutputLike<Mixins...>(traced_outputs, op,
+                                                         loc);
+  }
+}
+
+}  // namespace internal
 
 template <class... Mixins>
 absl::Status CheckUnaryElementwiseOp(const graph::Tensor& a) {
@@ -59,7 +145,7 @@ template <class... Mixins>
 Tensor<Mixins...> Add(
     Tensor<Mixins...> a, Tensor<Mixins...> b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::AddOperation, Mixins...>(loc, a, b);
   return output;
@@ -69,7 +155,7 @@ template <class... Mixins>
 Tensor<Mixins...> Add(
     Tensor<Mixins...> a, float b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> b_tensor(
       {.type = Type::kFP32,
        .shape = {},
@@ -81,7 +167,7 @@ template <class... Mixins>
 Tensor<Mixins...> Mul(
     Tensor<Mixins...> a, Tensor<Mixins...> b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::MulOperation, Mixins...>(loc, a, b);
   return output;
@@ -91,7 +177,7 @@ template <class... Mixins>
 Tensor<Mixins...> Mul(
     Tensor<Mixins...> a, float b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> b_tensor(
       {.type = Type::kFP32,
        .shape = {},
@@ -103,7 +189,7 @@ template <class... Mixins>
 Tensor<Mixins...> Sub(
     Tensor<Mixins...> a, Tensor<Mixins...> b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   return ElementwiseOp<graph::SubOperation, Mixins...>(loc, a, b);
 }
 
@@ -111,7 +197,7 @@ template <class... Mixins>
 Tensor<Mixins...> Sub(
     float a, Tensor<Mixins...> b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> a_tensor(
       {.type = Type::kFP32,
        .shape = {},
@@ -123,7 +209,7 @@ template <class... Mixins>
 Tensor<Mixins...> Div(
     Tensor<Mixins...> a, Tensor<Mixins...> b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::DivOperation, Mixins...>(loc, a, b);
   return output;
@@ -133,7 +219,7 @@ template <class... Mixins>
 Tensor<Mixins...> Div(
     Tensor<Mixins...> a, float b,
     FusedActivation fused_activation = FusedActivation::kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> b_tensor(
       {.type = Type::kFP32,
        .shape = {1},
@@ -142,56 +228,63 @@ Tensor<Mixins...> Div(
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Abs(Tensor<Mixins...> a,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Abs(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::AbsOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Relu(Tensor<Mixins...> a,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Relu(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::ReluOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Relu6(Tensor<Mixins...> a,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Relu6(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::Relu6Operation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ReluN1To1(Tensor<Mixins...> a,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> ReluN1To1(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::ReluN1To1Operation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ZerosLike(Tensor<Mixins...> a,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> ZerosLike(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::ZerosLikeOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Relu0To1(Tensor<Mixins...> a,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> Relu0To1(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::Relu0To1Operation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> LeakyRelu(Tensor<Mixins...> a, float alpha = 0.2f,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> LeakyRelu(
+    Tensor<Mixins...> a, float alpha = 0.2f,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::LeakyReluOperation>();
   RegisterMixins<Mixins...>(op);
   op->alpha = alpha;
@@ -205,25 +298,60 @@ Tensor<Mixins...> LeakyRelu(Tensor<Mixins...> a, float alpha = 0.2f,
   return output;
 }
 
+// Clamps each element of `a` to `[min, max]`. Backends lower it to a single
+// elementwise clamp that can be fused into the producing op.
 template <class... Mixins>
-Tensor<Mixins...> Elu(Tensor<Mixins...> a,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Clamp(
+    Tensor<Mixins...> a, float min, float max,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  if (absl::Status status = graph::GetStatus(a.GetRaw()); !status.ok()) {
+    return {status, loc};
+  }
+  if (!(min <= max)) {
+    return {absl::InvalidArgumentError(absl::StrCat(
+                "Clamp requires min <= max, got [", min, ", ", max, "].")),
+            loc};
+  }
+  auto op = std::make_shared<graph::ClampOperation>();
+  RegisterMixins<Mixins...>(op);
+  op->min = min;
+  op->max = max;
+  AddInputs(op, a);
+  Tensor<Mixins...> output = AddOutput(op, loc);
+  absl::StatusOr<const graph::TensorInformation&> a_info =
+      graph::GetInfo(a.GetRaw());
+  absl::StatusOr<graph::TensorInformation&> o_info =
+      graph::GetInfo(output.GetRaw());
+  if (!a_info.ok()) return {a_info.status(), loc};
+  if (!o_info.ok()) return {o_info.status(), loc};
+  o_info->shape = a_info->shape;
+  o_info->type = a_info->type;
+  graph::OpDebugger::DebugOp(*op);
+  return output;
+}
+
+template <class... Mixins>
+Tensor<Mixins...> Elu(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::EluOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> HardSwish(Tensor<Mixins...> a,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> HardSwish(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::HardSwishOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> PRelu(Tensor<Mixins...> a, Tensor<Mixins...> alpha,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> PRelu(
+    Tensor<Mixins...> a, Tensor<Mixins...> alpha,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::PReluOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, a, alpha);
@@ -238,7 +366,8 @@ Tensor<Mixins...> PRelu(Tensor<Mixins...> a, Tensor<Mixins...> alpha,
 
 template <class... Mixins>
 Tensor<Mixins...> L2Normalization(
-    Tensor<Mixins...> input, source_location loc = source_location::current()) {
+    Tensor<Mixins...> input,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::L2NormalizationOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, input);
@@ -252,73 +381,98 @@ Tensor<Mixins...> L2Normalization(
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Square(Tensor<Mixins...> a,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> Square(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::SquareOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Rsqrt(Tensor<Mixins...> a,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Rsqrt(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::RsqrtOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Pow(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Pow(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::PowOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Neg(Tensor<Mixins...> a,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Neg(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::NegOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Sqrt(Tensor<Mixins...> a,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Sqrt(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::SqrtOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Less(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Less(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::LessOperation, Mixins...>(loc, a, b);
+  graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
+  o_info.type = Type::kBOOL;
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Greater(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                          source_location loc = source_location::current()) {
+Tensor<Mixins...> LessEqual(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  Tensor<Mixins...> output =
+      ElementwiseOp<graph::LessEqualOperation, Mixins...>(loc, a, b);
+  graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
+  o_info.type = Type::kBOOL;
+  return output;
+}
+
+template <class... Mixins>
+Tensor<Mixins...> Greater(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::GreaterOperation, Mixins...>(loc, a, b);
+  graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
+  o_info.type = Type::kBOOL;
   return output;
 }
 
 template <class... Mixins>
 Tensor<Mixins...> GreaterEqual(
     Tensor<Mixins...> a, Tensor<Mixins...> b,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::GreaterEqualOperation, Mixins...>(loc, a, b);
+  graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
+  o_info.type = Type::kBOOL;
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Equal(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Equal(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::EqualOperation, Mixins...>(loc, a, b);
   graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
@@ -327,8 +481,9 @@ Tensor<Mixins...> Equal(Tensor<Mixins...> a, Tensor<Mixins...> b,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> NotEqual(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> NotEqual(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::NotEqualOperation, Mixins...>(loc, a, b);
   graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
@@ -337,160 +492,180 @@ Tensor<Mixins...> NotEqual(Tensor<Mixins...> a, Tensor<Mixins...> b,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Minimum(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                          source_location loc = source_location::current()) {
+Tensor<Mixins...> Minimum(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::MinimumOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Maximum(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                          source_location loc = source_location::current()) {
+Tensor<Mixins...> Maximum(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::MaximumOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> LogicalAnd(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> LogicalAnd(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::LogicalAndOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> LogicalOr(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> LogicalOr(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::LogicalOrOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> LogicalNot(Tensor<Mixins...> a,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> LogicalNot(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::LogicalNotOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> BitwiseXor(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> BitwiseXor(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::BitwiseXorOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> RightShift(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> RightShift(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::RightShiftOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Cos(Tensor<Mixins...> a,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Cos(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::CosOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Sin(Tensor<Mixins...> a,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Sin(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::SinOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Exp(Tensor<Mixins...> a,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Exp(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::ExpOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Log(Tensor<Mixins...> a,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Log(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::LogOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Ceil(Tensor<Mixins...> a,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Ceil(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::CeilOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Floor(Tensor<Mixins...> a,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Floor(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::FloorOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> FloorDiv(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> FloorDiv(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::FloorDivOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> FloorMod(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> FloorMod(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::FloorModOperation, Mixins...>(loc, a, b);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Sign(Tensor<Mixins...> a,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Sign(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::SignOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Round(Tensor<Mixins...> a,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Round(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::RoundOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Logistic(Tensor<Mixins...> a,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> Logistic(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::LogisticOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Tanh(Tensor<Mixins...> a,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Tanh(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::TanhOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Pad(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Pad(
+    Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::PadOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, a, b);
@@ -501,22 +676,27 @@ Tensor<Mixins...> Pad(Tensor<Mixins...> a, Tensor<Mixins...> b,
   o_info.type = a_info.type;
   o_info.shape = a_info.shape;
   if (b_info.buffer) {
-    const auto b_data = b_info.buffer->Lock().As<const int32_t>().data();
+    const LockedBufferSpan<const int32_t> b_lock =
+        b_info.buffer->Lock().As<const int32_t>();
+    if (b_lock.size() < 2 * o_info.shape.size()) {
+      return absl::InvalidArgumentError(
+          "Padding buffer size must be at least 2 * input rank.");
+    }
+    const int32_t* b_data = b_lock.data();
     for (int i = 0; i < o_info.shape.size(); ++i) {
       o_info.shape[i] += b_data[i * 2] + b_data[i * 2 + 1];
     }
   } else {
-    return Tensor<Mixins...>(graph::ErrorTensor(
-        absl::InvalidArgumentError("The padding tensor must have a buffer.")));
+    return absl::InvalidArgumentError("The padding tensor must have a buffer.");
   }
   graph::OpDebugger::DebugOp(*op);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> PadV2(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                        Tensor<Mixins...> c,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> PadV2(
+    Tensor<Mixins...> a, Tensor<Mixins...> b, Tensor<Mixins...> c,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::PadV2Operation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, a, b, c);
@@ -527,21 +707,27 @@ Tensor<Mixins...> PadV2(Tensor<Mixins...> a, Tensor<Mixins...> b,
   o_info.type = a_info.type;
   o_info.shape = a_info.shape;
   if (b_info.buffer) {
-    const auto b_data = b_info.buffer->Lock().As<const int32_t>().data();
+    const LockedBufferSpan<const int32_t> b_lock =
+        b_info.buffer->Lock().As<const int32_t>();
+    if (b_lock.size() < 2 * o_info.shape.size()) {
+      return absl::InvalidArgumentError(
+          "Padding buffer size must be at least 2 * input rank.");
+    }
+    const int32_t* b_data = b_lock.data();
     for (int i = 0; i < o_info.shape.size(); ++i) {
       o_info.shape[i] += b_data[i * 2] + b_data[i * 2 + 1];
     }
   } else {
-    return Tensor<Mixins...>(graph::ErrorTensor(
-        absl::InvalidArgumentError("The padding tensor must have a buffer.")));
+    return absl::InvalidArgumentError("The padding tensor must have a buffer.");
   }
   graph::OpDebugger::DebugOp(*op);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ExpandDims(Tensor<Mixins...> input, Tensor<Mixins...> axis,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> ExpandDims(
+    Tensor<Mixins...> input, Tensor<Mixins...> axis,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ExpandDimsOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, input, axis);
@@ -555,10 +741,15 @@ Tensor<Mixins...> ExpandDims(Tensor<Mixins...> input, Tensor<Mixins...> axis,
   output_info.type = input_info.type;
 
   if (axis_info.buffer) {
-    int real_axis =
-        axis_info.buffer->Lock().template As<const int32_t>().data()[0];
+    LockedBufferSpan<const int32_t> axis_lock =
+        axis_info.buffer->Lock().template As<const int32_t>();
+    int real_axis = axis_lock.data()[0];
     if (real_axis < 0) {
       real_axis += input_info.shape.size() + 1;
+    }
+    if (real_axis < 0 ||
+        real_axis > static_cast<int>(input_info.shape.size())) {
+      return absl::InvalidArgumentError("The ExpandDims axis is out of range.");
     }
     output_info.shape.insert(output_info.shape.begin() + real_axis, 1);
   }
@@ -568,8 +759,9 @@ Tensor<Mixins...> ExpandDims(Tensor<Mixins...> input, Tensor<Mixins...> axis,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ExpandDims(Tensor<Mixins...> input, int axis,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> ExpandDims(
+    Tensor<Mixins...> input, int axis,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> axis_tensor(
       {.type = Type::kI32,
        .shape = {1},
@@ -578,9 +770,9 @@ Tensor<Mixins...> ExpandDims(Tensor<Mixins...> input, int axis,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Squeeze(Tensor<Mixins...> input,
-                          std::vector<int> squeeze_dims = {},
-                          source_location loc = source_location::current()) {
+Tensor<Mixins...> Squeeze(
+    Tensor<Mixins...> input, std::vector<int> squeeze_dims = {},
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::SqueezeOperation>();
   RegisterMixins<Mixins...>(op);
   op->squeeze_dims = squeeze_dims;
@@ -618,25 +810,68 @@ Tensor<Mixins...> Squeeze(Tensor<Mixins...> input,
   return output;
 }
 
+// Reshapes `input` to `new_shape`.
+//
+// - `new_shape` may have exactly one of its dimensions set as `kInferredDim`.
 template <class... Mixins>
-Tensor<Mixins...> Reshape(Tensor<Mixins...> input, std::vector<int> new_shape,
-                          source_location loc = source_location::current()) {
+Tensor<Mixins...> Reshape(
+    Tensor<Mixins...> input, std::vector<int> new_shape,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ReshapeOperation>();
   RegisterMixins<Mixins...>(op);
-  op->new_shape = new_shape;
-  AddInputs(op, input);
-  Tensor<Mixins...> output = AddOutput(op, loc);
   const graph::TensorInformation& input_info = *GetInfo(input.GetRaw());
+
+  size_t known_size = 1;
+  for (size_t i = 0; i < new_shape.size(); ++i) {
+    if (new_shape[i] == kInferredDim) {
+      if (op->inferred_axis >= 0) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("At most one dimension may be inferred. Found ",
+                         op->inferred_axis, " and ", i, "."));
+      }
+      op->inferred_axis = static_cast<int>(i);
+      continue;
+    }
+    if (new_shape[i] < 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Negative dimensions in the new shape are unsupported. Got ",
+          new_shape[i], " for dimension ", i, "."));
+    }
+    known_size *= new_shape[i];
+  }
+  if (op->inferred_axis >= 0) {
+    if (known_size == 0 || input_info.GetSize() % known_size != 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "The inferred dimension must divide the input size. "
+          "input_size: ",
+          input_info.GetSize(), " size of the other dimensions: ", known_size,
+          " input_name: ", input.GetName()));
+    }
+    new_shape[op->inferred_axis] =
+        static_cast<int>(input_info.GetSize() / known_size);
+  }
+
+  op->new_shape = new_shape;
+  // Keep the runtime inference marker in the shape operand. Output metadata
+  // still records the concrete shape at graph construction time.
+  if (op->inferred_axis >= 0) {
+    new_shape[op->inferred_axis] = kInferredDim;
+  }
+  Tensor<Mixins...> shape_tensor(
+      {.type = Type::kI32,
+       .shape = {static_cast<int>(new_shape.size())},
+       .buffer = OwningCpuBuffer::Copy<Type::kI32>(new_shape)});
+  AddInputs(op, input, shape_tensor);
+  Tensor<Mixins...> output = AddOutput(op, loc);
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.shape = op->new_shape;
   output_info.type = input_info.type;
   if (input_info.GetSize() != output_info.GetSize()) {
-    return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
-        absl::StrCat("The output size must be the same as the input size. "
-                     "input_size: ",
-                     input_info.GetSize(), " output_size: ",
-                     output_info.GetSize(), " input_name: ", input.GetName(),
-                     " output_name: ", output.GetName()))));
+    return absl::InvalidArgumentError(absl::StrCat(
+        "The output size must be the same as the input size. "
+        "input_size: ",
+        input_info.GetSize(), " output_size: ", output_info.GetSize(),
+        " input_name: ", input.GetName(), " output_name: ", output.GetName()));
   }
 
   graph::OpDebugger::DebugOp(*op);
@@ -644,8 +879,9 @@ Tensor<Mixins...> Reshape(Tensor<Mixins...> input, std::vector<int> new_shape,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Softmax(Tensor<Mixins...> a, float beta = 1,
-                          source_location loc = source_location::current()) {
+Tensor<Mixins...> Softmax(
+    Tensor<Mixins...> a, float beta = 1,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto operation = std::make_shared<graph::SoftmaxOperation>();
   RegisterMixins<Mixins...>(operation);
   operation->beta = beta;
@@ -660,17 +896,18 @@ Tensor<Mixins...> Softmax(Tensor<Mixins...> a, float beta = 1,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> LogSoftmax(Tensor<Mixins...> a,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> LogSoftmax(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::LogSoftmaxOperation, Mixins...>(loc, a);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Sum(Tensor<Mixins...> a, std::vector<int> axes,
-                      bool keep_dims,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Sum(
+    Tensor<Mixins...> a, std::vector<int> axes, bool keep_dims,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> axes_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(axes.size())},
@@ -679,8 +916,9 @@ Tensor<Mixins...> Sum(Tensor<Mixins...> a, std::vector<int> axes,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Sum(Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
-                      source_location loc = source_location::current()) {
+Tensor<Mixins...> Sum(
+    Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::SumOperation>();
   RegisterMixins<Mixins...>(op);
   op->keep_dims = keep_dims;
@@ -691,25 +929,45 @@ Tensor<Mixins...> Sum(Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
   graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
   o_info.type = a_info.type;
   if (b_info.buffer == nullptr) {
-    return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
-        "The reduction tensor must have a buffer.")));
+    return absl::InvalidArgumentError(
+        "The reduction tensor must have a buffer.");
   }
-  const auto b_data = b_info.buffer->Lock().As<const int32_t>().data();
+  const LockedBufferSpan<const int32_t> b_lock =
+      b_info.buffer->Lock().As<const int32_t>();
+  const int32_t* b_data = b_lock.data();
+  int rank = static_cast<int>(a_info.shape.size());
   if (op->keep_dims) {
     o_info.shape = a_info.shape;
     if (b_info.shape.empty()) {
-      o_info.shape.push_back(o_info.shape[b_data[0]]);
+      int axis = b_data[0] < 0 ? b_data[0] + rank : b_data[0];
+      if (axis < 0 || axis >= rank) {
+        return absl::InvalidArgumentError(
+            "The reduction axis is out of range.");
+      }
+      o_info.shape.push_back(o_info.shape[axis]);
     } else {
       for (int i = 0; i < b_info.shape[0]; ++i) {
-        o_info.shape[b_data[i]] = 1;
+        int axis = b_data[i] < 0 ? b_data[i] + rank : b_data[i];
+        if (axis < 0 || axis >= rank) {
+          return Tensor<Mixins...>(
+              graph::ErrorTensor(absl::InvalidArgumentError(
+                  "The reduction axis is out of range.")));
+        }
+        o_info.shape[axis] = 1;
       }
     }
   } else {
     o_info.shape = {};
-    for (int i = 0; i < a_info.shape.size(); ++i) {
+    for (int i = 0; i < rank; ++i) {
       bool found = false;
       for (int j = 0; j < b_info.shape[0]; ++j) {
-        if (i == b_data[j]) {
+        int axis = b_data[j] < 0 ? b_data[j] + rank : b_data[j];
+        if (axis < 0 || axis >= rank) {
+          return Tensor<Mixins...>(
+              graph::ErrorTensor(absl::InvalidArgumentError(
+                  "The reduction axis is out of range.")));
+        }
+        if (i == axis) {
           found = true;
           break;
         }
@@ -725,9 +983,9 @@ Tensor<Mixins...> Sum(Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ReduceMax(Tensor<Mixins...> a, std::vector<int> axes,
-                            bool keep_dims,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> ReduceMax(
+    Tensor<Mixins...> a, std::vector<int> axes, bool keep_dims,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> axes_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(axes.size())},
@@ -736,9 +994,9 @@ Tensor<Mixins...> ReduceMax(Tensor<Mixins...> a, std::vector<int> axes,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ReduceMax(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                            bool keep_dims,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> ReduceMax(
+    Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ReduceMaxOperation>();
   RegisterMixins<Mixins...>(op);
   op->keep_dims = keep_dims;
@@ -749,25 +1007,45 @@ Tensor<Mixins...> ReduceMax(Tensor<Mixins...> a, Tensor<Mixins...> b,
   graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
   o_info.type = a_info.type;
   if (b_info.buffer == nullptr) {
-    return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
-        "The reduction tensor must have a buffer.")));
+    return absl::InvalidArgumentError(
+        "The reduction tensor must have a buffer.");
   }
-  const auto b_data = b_info.buffer->Lock().As<const int32_t>().data();
+  const LockedBufferSpan<const int32_t> b_lock =
+      b_info.buffer->Lock().As<const int32_t>();
+  const int32_t* b_data = b_lock.data();
+  int rank = static_cast<int>(a_info.shape.size());
   if (op->keep_dims) {
     o_info.shape = a_info.shape;
     if (b_info.shape.empty()) {
-      o_info.shape.push_back(o_info.shape[b_data[0]]);
+      int axis = b_data[0] < 0 ? b_data[0] + rank : b_data[0];
+      if (axis < 0 || axis >= rank) {
+        return absl::InvalidArgumentError(
+            "The reduction axis is out of range.");
+      }
+      o_info.shape.push_back(o_info.shape[axis]);
     } else {
       for (int i = 0; i < b_info.shape[0]; ++i) {
-        o_info.shape[b_data[i]] = 1;
+        int axis = b_data[i] < 0 ? b_data[i] + rank : b_data[i];
+        if (axis < 0 || axis >= rank) {
+          return Tensor<Mixins...>(
+              graph::ErrorTensor(absl::InvalidArgumentError(
+                  "The reduction axis is out of range.")));
+        }
+        o_info.shape[axis] = 1;
       }
     }
   } else {
     o_info.shape = {};
-    for (int i = 0; i < a_info.shape.size(); ++i) {
+    for (int i = 0; i < rank; ++i) {
       bool found = false;
       for (int j = 0; j < b_info.shape[0]; ++j) {
-        if (i == b_data[j]) {
+        int axis = b_data[j] < 0 ? b_data[j] + rank : b_data[j];
+        if (axis < 0 || axis >= rank) {
+          return Tensor<Mixins...>(
+              graph::ErrorTensor(absl::InvalidArgumentError(
+                  "The reduction axis is out of range.")));
+        }
+        if (i == axis) {
           found = true;
           break;
         }
@@ -783,9 +1061,9 @@ Tensor<Mixins...> ReduceMax(Tensor<Mixins...> a, Tensor<Mixins...> b,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Mean(Tensor<Mixins...> a, std::vector<int> axes,
-                       bool keep_dims,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Mean(
+    Tensor<Mixins...> a, std::vector<int> axes, bool keep_dims,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> axes_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(axes.size())},
@@ -794,8 +1072,9 @@ Tensor<Mixins...> Mean(Tensor<Mixins...> a, std::vector<int> axes,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Mean(Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Mean(
+    Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::MeanOperation>();
   RegisterMixins<Mixins...>(op);
   op->keep_dims = keep_dims;
@@ -806,25 +1085,45 @@ Tensor<Mixins...> Mean(Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
   graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
   o_info.type = a_info.type;
   if (b_info.buffer == nullptr) {
-    return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
-        "The reduction tensor must have a buffer.")));
+    return absl::InvalidArgumentError(
+        "The reduction tensor must have a buffer.");
   }
-  const auto b_data = b_info.buffer->Lock().As<const int32_t>().data();
+  const LockedBufferSpan<const int32_t> b_lock =
+      b_info.buffer->Lock().As<const int32_t>();
+  const int32_t* b_data = b_lock.data();
+  int rank = static_cast<int>(a_info.shape.size());
   if (op->keep_dims) {
     o_info.shape = a_info.shape;
     if (b_info.shape.empty()) {
-      o_info.shape.push_back(o_info.shape[b_data[0]]);
+      int axis = b_data[0] < 0 ? b_data[0] + rank : b_data[0];
+      if (axis < 0 || axis >= rank) {
+        return absl::InvalidArgumentError(
+            "The reduction axis is out of range.");
+      }
+      o_info.shape.push_back(o_info.shape[axis]);
     } else {
       for (int i = 0; i < b_info.shape[0]; ++i) {
-        o_info.shape[b_data[i]] = 1;
+        int axis = b_data[i] < 0 ? b_data[i] + rank : b_data[i];
+        if (axis < 0 || axis >= rank) {
+          return Tensor<Mixins...>(
+              graph::ErrorTensor(absl::InvalidArgumentError(
+                  "The reduction axis is out of range.")));
+        }
+        o_info.shape[axis] = 1;
       }
     }
   } else {
     o_info.shape = {};
-    for (int i = 0; i < a_info.shape.size(); ++i) {
+    for (int i = 0; i < rank; ++i) {
       bool found = false;
       for (int j = 0; j < b_info.shape[0]; ++j) {
-        if (i == b_data[j]) {
+        int axis = b_data[j] < 0 ? b_data[j] + rank : b_data[j];
+        if (axis < 0 || axis >= rank) {
+          return Tensor<Mixins...>(
+              graph::ErrorTensor(absl::InvalidArgumentError(
+                  "The reduction axis is out of range.")));
+        }
+        if (i == axis) {
           found = true;
           break;
         }
@@ -840,9 +1139,9 @@ Tensor<Mixins...> Mean(Tensor<Mixins...> a, Tensor<Mixins...> b, bool keep_dims,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ArgMax(Tensor<Mixins...> a, int axis,
-                         Type output_type = Type::kI64,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> ArgMax(
+    Tensor<Mixins...> a, int axis, Type output_type = Type::kI64,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> axis_tensor(
       {.type = Type::kI32,
        .shape = {1},
@@ -851,9 +1150,9 @@ Tensor<Mixins...> ArgMax(Tensor<Mixins...> a, int axis,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> ArgMax(Tensor<Mixins...> a, Tensor<Mixins...> b,
-                         Type output_type = Type::kI64,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> ArgMax(
+    Tensor<Mixins...> a, Tensor<Mixins...> b, Type output_type = Type::kI64,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ArgMaxOperation>();
   RegisterMixins<Mixins...>(op);
   op->output_type = output_type;
@@ -864,10 +1163,12 @@ Tensor<Mixins...> ArgMax(Tensor<Mixins...> a, Tensor<Mixins...> b,
   graph::TensorInformation& o_info = *GetInfo(output.GetRaw());
   o_info.type = output_type;
   if (b_info.buffer == nullptr) {
-    return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
-        "The reduction tensor must have a buffer.")));
+    return absl::InvalidArgumentError(
+        "The reduction tensor must have a buffer.");
   }
-  const auto b_data = b_info.buffer->Lock().As<const int32_t>().data();
+  const LockedBufferSpan<const int32_t> b_lock =
+      b_info.buffer->Lock().As<const int32_t>();
+  const int32_t* b_data = b_lock.data();
   int axis = b_data[0];
   if (axis < 0) {
     axis += a_info.shape.size();
@@ -886,7 +1187,8 @@ Tensor<Mixins...> ArgMax(Tensor<Mixins...> a, Tensor<Mixins...> b,
 template <class... Mixins>
 Tensor<Mixins...> BatchMatMul(
     Tensor<Mixins...> x, Tensor<Mixins...> y, bool adj_x = false,
-    bool adj_y = false, source_location loc = source_location::current()) {
+    bool adj_y = false,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::BatchMatMulOperation>();
   RegisterMixins<Mixins...>(op);
   op->adj_x = adj_x;
@@ -944,11 +1246,11 @@ Tensor<Mixins...> BatchMatMul(
     int y_dim = (y_idx >= 0) ? y_shape[y_idx] : 1;
 
     if (x_dim != y_dim && x_dim != 1 && y_dim != 1) {
-      return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
+      return absl::InvalidArgumentError(
           absl::StrCat("The batch dimensions of the input tensors must be "
                        "broadcastable. x_shape: ",
                        absl::StrJoin(x_info.shape, ","),
-                       " y_shape: ", absl::StrJoin(y_info.shape, ",")))));
+                       " y_shape: ", absl::StrJoin(y_info.shape, ",")));
     }
     output_info.shape[out_idx] = std::max(x_dim, y_dim);
   }
@@ -966,7 +1268,7 @@ Tensor<Mixins...> FullyConnected(
     FusedActivation activation = kActNone, bool keep_num_dims = true,
     bool asymmetric_quantize_inputs = false,
     FullyConnectedWeightsFormat weights_format = kWeightsFormatDefault,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::FullyConnectedOperation>();
   RegisterMixins<Mixins...>(op);
   op->activation = activation;
@@ -981,6 +1283,14 @@ Tensor<Mixins...> FullyConnected(
   const graph::TensorInformation& input_info = *GetInfo(input.GetRaw());
   const graph::TensorInformation& weights_info = *GetInfo(weights.GetRaw());
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
+  if (input_info.shape.empty()) {
+    return absl::InvalidArgumentError(
+        "FullyConnected input must have rank >= 1.");
+  }
+  if (weights_info.shape.empty()) {
+    return absl::InvalidArgumentError(
+        "FullyConnected weights must have rank >= 1.");
+  }
   if (keep_num_dims) {
     output_info.shape = input_info.shape;
     output_info.shape.back() = weights_info.shape[0];
@@ -1003,7 +1313,7 @@ Tensor<Mixins...> FullyConnected(
     FusedActivation activation = kActNone, bool keep_num_dims = true,
     bool asymmetric_quantize_inputs = false,
     FullyConnectedWeightsFormat weights_format = kWeightsFormatDefault,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   return FullyConnected(input, weights, std::optional(std::move(bias)),
                         activation, keep_num_dims, asymmetric_quantize_inputs,
                         weights_format, loc);
@@ -1015,7 +1325,7 @@ Tensor<Mixins...> FullyConnected(
     FusedActivation activation = kActNone, bool keep_num_dims = true,
     bool asymmetric_quantize_inputs = false,
     FullyConnectedWeightsFormat weights_format = kWeightsFormatDefault,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   return FullyConnected(input, weights,
                         /*bias=*/std::optional<Tensor<Mixins...>>(std::nullopt),
                         activation, keep_num_dims, asymmetric_quantize_inputs,
@@ -1026,7 +1336,7 @@ template <class... Mixins>
 Tensor<Mixins...> AveragePool2D(
     Tensor<Mixins...> input, int filter_height, int filter_width, int stride_h,
     int stride_w, Padding padding, FusedActivation activation = kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::AveragePool2DOperation>();
   RegisterMixins<Mixins...>(op);
   op->filter_height = filter_height;
@@ -1041,6 +1351,10 @@ Tensor<Mixins...> AveragePool2D(
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.type = input_info.type;
 
+  if (input_info.shape.size() < 4) {
+    return absl::InvalidArgumentError(
+        "AveragePool2D input must be rank 4 (NHWC).");
+  }
   const int input_h = input_info.shape[1];
   const int input_w = input_info.shape[2];
 
@@ -1062,11 +1376,10 @@ Tensor<Mixins...> AveragePool2D(
 }
 
 template <class... Mixins>
-Tensor<Mixins...> MaxPool2D(Tensor<Mixins...> input, int filter_height,
-                            int filter_width, int stride_h, int stride_w,
-                            Padding padding,
-                            FusedActivation activation = kActNone,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> MaxPool2D(
+    Tensor<Mixins...> input, int filter_height, int filter_width, int stride_h,
+    int stride_w, Padding padding, FusedActivation activation = kActNone,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::MaxPool2DOperation>();
   RegisterMixins<Mixins...>(op);
   op->filter_height = filter_height;
@@ -1081,6 +1394,9 @@ Tensor<Mixins...> MaxPool2D(Tensor<Mixins...> input, int filter_height,
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.type = input_info.type;
 
+  if (input_info.shape.size() < 4) {
+    return absl::InvalidArgumentError("MaxPool2D input must be rank 4 (NHWC).");
+  }
   const int input_h = input_info.shape[1];
   const int input_w = input_info.shape[2];
 
@@ -1102,11 +1418,12 @@ Tensor<Mixins...> MaxPool2D(Tensor<Mixins...> input, int filter_height,
 }
 
 template <class... Mixins>
-TensorHandle Conv2DImpl(Tensor<Mixins...> input, Tensor<Mixins...> filter,
-                        absl::optional<Tensor<Mixins...>> bias, int stride_h,
-                        int stride_w, Padding padding, int dilation_h_factor,
-                        int dilation_w_factor, FusedActivation activation,
-                        source_location loc = source_location::current()) {
+TensorHandle Conv2DImpl(
+    Tensor<Mixins...> input, Tensor<Mixins...> filter,
+    absl::optional<Tensor<Mixins...>> bias, int stride_h, int stride_w,
+    Padding padding, int dilation_h_factor, int dilation_w_factor,
+    FusedActivation activation,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::Conv2DOperation>();
   RegisterMixins<Mixins...>(op);
   op->stride_h = stride_h;
@@ -1126,6 +1443,10 @@ TensorHandle Conv2DImpl(Tensor<Mixins...> input, Tensor<Mixins...> filter,
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.type = input_info.type;
 
+  if (input_info.shape.size() < 4 || filter_info.shape.size() < 4) {
+    return TensorHandle(graph::ErrorTensor(absl::InvalidArgumentError(
+        "Conv2D input and filter must be rank 4 (NHWC).")));
+  }
   const int input_h = input_info.shape[1];
   const int input_w = input_info.shape[2];
   const int filter_h = filter_info.shape[1];
@@ -1152,23 +1473,22 @@ TensorHandle Conv2DImpl(Tensor<Mixins...> input, Tensor<Mixins...> filter,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Conv2D(Tensor<Mixins...> input, Tensor<Mixins...> filter,
-                         Tensor<Mixins...> bias, int stride_h, int stride_w,
-                         Padding padding, int dilation_h_factor = 1,
-                         int dilation_w_factor = 1,
-                         FusedActivation activation = kActNone,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> Conv2D(
+    Tensor<Mixins...> input, Tensor<Mixins...> filter, Tensor<Mixins...> bias,
+    int stride_h, int stride_w, Padding padding, int dilation_h_factor = 1,
+    int dilation_w_factor = 1, FusedActivation activation = kActNone,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   return Conv2DImpl(input, filter, absl::optional(bias), stride_h, stride_w,
                     padding, dilation_h_factor, dilation_w_factor, activation,
                     loc);
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Conv2D(Tensor<Mixins...> input, Tensor<Mixins...> filter,
-                         int stride_h, int stride_w, Padding padding,
-                         int dilation_h_factor = 1, int dilation_w_factor = 1,
-                         FusedActivation activation = kActNone,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> Conv2D(
+    Tensor<Mixins...> input, Tensor<Mixins...> filter, int stride_h,
+    int stride_w, Padding padding, int dilation_h_factor = 1,
+    int dilation_w_factor = 1, FusedActivation activation = kActNone,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   return Conv2DImpl(input, filter, absl::optional<Tensor<Mixins...>>(),
                     stride_h, stride_w, padding, dilation_h_factor,
                     dilation_w_factor, activation, loc);
@@ -1179,7 +1499,8 @@ Tensor<Mixins...> DepthwiseConv2DImpl(
     Tensor<Mixins...> input, Tensor<Mixins...> filter,
     absl::optional<Tensor<Mixins...>> bias, int stride_h, int stride_w,
     Padding padding, int dilation_h_factor, int dilation_w_factor,
-    int depth_multiplier, FusedActivation activation, source_location loc) {
+    int depth_multiplier, FusedActivation activation,
+    absl::SourceLocation loc) {
   auto op = std::make_shared<graph::DepthwiseConv2DOperation>();
   RegisterMixins<Mixins...>(op);
   op->stride_h = stride_h;
@@ -1200,6 +1521,10 @@ Tensor<Mixins...> DepthwiseConv2DImpl(
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.type = input_info.type;
 
+  if (input_info.shape.size() < 4 || filter_info.shape.size() < 4) {
+    return absl::InvalidArgumentError(
+        "DepthwiseConv2D input and filter must be rank 4 (NHWC).");
+  }
   const int input_h = input_info.shape[1];
   const int input_w = input_info.shape[2];
   const int filter_h = filter_info.shape[1];
@@ -1231,7 +1556,7 @@ Tensor<Mixins...> DepthwiseConv2D(
     int stride_h, int stride_w, Padding padding, int dilation_h_factor = 1,
     int dilation_w_factor = 1, int depth_multiplier = 1,
     FusedActivation activation = kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   return DepthwiseConv2DImpl(
       input, filter, absl::optional(bias), stride_h, stride_w, padding,
       dilation_h_factor, dilation_w_factor, depth_multiplier, activation, loc);
@@ -1243,7 +1568,7 @@ Tensor<Mixins...> DepthwiseConv2D(
     int stride_w, Padding padding, int dilation_h_factor = 1,
     int dilation_w_factor = 1, int depth_multiplier = 1,
     FusedActivation activation = kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   return DepthwiseConv2DImpl(input, filter, absl::optional<Tensor<Mixins...>>(),
                              stride_h, stride_w, padding, dilation_h_factor,
                              dilation_w_factor, depth_multiplier, activation,
@@ -1254,7 +1579,7 @@ template <class... Mixins>
 Tensor<Mixins...> Concatenation(
     absl::Span<Tensor<Mixins...>> inputs, int axis,
     FusedActivation activation = kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ConcatenationOperation>();
   RegisterMixins<Mixins...>(op);
   op->axis = axis;
@@ -1266,6 +1591,10 @@ Tensor<Mixins...> Concatenation(
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.type = first_input_info.type;
   output_info.shape = first_input_info.shape;
+  if (axis < 0 || axis >= static_cast<int>(first_input_info.shape.size())) {
+    return absl::InvalidArgumentError(
+        "The Concatenation axis is out of range.");
+  }
   for (size_t i = 1; i < inputs.size(); ++i) {
     const graph::TensorInformation& input_info = *GetInfo(inputs[i].GetRaw());
     output_info.shape[axis] += input_info.shape[axis];
@@ -1279,24 +1608,31 @@ template <class... Mixins>
 Tensor<Mixins...> Concatenation(
     std::initializer_list<Tensor<Mixins...>> inputs, int axis,
     FusedActivation activation = kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   std::vector input_storage(inputs);
   return Concatenation(absl::MakeSpan(input_storage), axis, activation, loc);
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Pack(absl::Span<Tensor<Mixins...>> inputs, int axis,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Pack(
+    absl::Span<Tensor<Mixins...>> inputs, int axis,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::PackOperation>();
   RegisterMixins<Mixins...>(op);
   op->axis = axis;
   AddInputs(op, inputs);
   Tensor<Mixins...> output = AddOutput(op, loc);
+  if (inputs.empty()) {
+    return absl::InvalidArgumentError("Pack requires at least one input.");
+  }
   const graph::TensorInformation& first_input_info =
       *GetInfo(inputs[0].GetRaw());
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.type = first_input_info.type;
   output_info.shape = first_input_info.shape;
+  if (axis < 0 || axis > static_cast<int>(first_input_info.shape.size())) {
+    return absl::InvalidArgumentError("The Pack axis is out of range.");
+  }
   output_info.shape.insert(output_info.shape.begin() + axis, inputs.size());
 
   graph::OpDebugger::DebugOp(*op);
@@ -1304,9 +1640,9 @@ Tensor<Mixins...> Pack(absl::Span<Tensor<Mixins...>> inputs, int axis,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Pack(std::initializer_list<Tensor<Mixins...>> inputs,
-                       int axis,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Pack(
+    std::initializer_list<Tensor<Mixins...>> inputs, int axis,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   std::vector input_storage(inputs);
   return Pack(absl::MakeSpan(input_storage), axis, loc);
 }
@@ -1314,7 +1650,7 @@ Tensor<Mixins...> Pack(std::initializer_list<Tensor<Mixins...>> inputs,
 template <class... Mixins>
 std::vector<Tensor<Mixins...>> Unpack(
     Tensor<Mixins...> input, int num, int axis,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::UnpackOperation>();
   RegisterMixins<Mixins...>(op);
   op->num = num;
@@ -1326,6 +1662,10 @@ std::vector<Tensor<Mixins...>> Unpack(
   std::vector<Tensor<Mixins...>> outputs;
   outputs.reserve(num);
   const graph::TensorInformation& input_info = GetInfo(input.GetRaw()).value();
+  if (axis < 0 || axis >= static_cast<int>(input_info.shape.size())) {
+    return {Tensor<Mixins...>(graph::ErrorTensor(
+        absl::InvalidArgumentError("The Unpack axis is out of range.")))};
+  }
   std::vector<int> output_shape = input_info.shape;
   output_shape.erase(output_shape.begin() + axis);
   for (int i = 0; i < num; ++i) {
@@ -1342,7 +1682,7 @@ std::vector<Tensor<Mixins...>> Unpack(
 template <class... Mixins>
 std::vector<Tensor<Mixins...>> Split(
     Tensor<Mixins...> input, Tensor<Mixins...> axis, int num_splits,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::SplitOperation>();
   RegisterMixins<Mixins...>(op);
   op->num_splits = num_splits;
@@ -1357,7 +1697,9 @@ std::vector<Tensor<Mixins...>> Split(
   const graph::TensorInformation& axis_info = GetInfo(axis.GetRaw()).value();
   int axis_val = 0;
   if (axis_info.buffer) {
-    axis_val = axis_info.buffer->Lock().As<const int32_t>().data()[0];
+    LockedBufferSpan<const int32_t> axis_lock =
+        axis_info.buffer->Lock().As<const int32_t>();
+    axis_val = axis_lock.data()[0];
   } else {
     // TODO(b/269489748): Support dynamic axis for shape inference.
     return {Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
@@ -1366,6 +1708,12 @@ std::vector<Tensor<Mixins...>> Split(
 
   if (axis_val < 0) {
     axis_val += input_info.shape.size();
+  }
+
+  if (axis_val < 0 ||
+      static_cast<size_t>(axis_val) >= input_info.shape.size()) {
+    return {Tensor<Mixins...>(graph::ErrorTensor(
+        absl::InvalidArgumentError("The Split axis is out of range.")))};
   }
 
   if (input_info.shape[axis_val] % num_splits != 0) {
@@ -1390,7 +1738,7 @@ std::vector<Tensor<Mixins...>> Split(
 template <class... Mixins>
 std::vector<Tensor<Mixins...>> Split(
     Tensor<Mixins...> input, int axis, int num_splits,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> axis_tensor(
       {.type = Type::kI32,
        .shape = {},
@@ -1401,7 +1749,7 @@ std::vector<Tensor<Mixins...>> Split(
 template <class... Mixins>
 Tensor<Mixins...> SpaceToDepth(
     Tensor<Mixins...> input, int block_size,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::SpaceToDepthOperation>();
   RegisterMixins<Mixins...>(op);
   op->block_size = block_size;
@@ -1428,7 +1776,7 @@ Tensor<Mixins...> SpaceToDepth(
 template <class... Mixins>
 Tensor<Mixins...> DepthToSpace(
     Tensor<Mixins...> input, int block_size,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::DepthToSpaceOperation>();
   RegisterMixins<Mixins...>(op);
   op->block_size = block_size;
@@ -1451,8 +1799,9 @@ Tensor<Mixins...> DepthToSpace(
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Transpose(Tensor<Mixins...> input, Tensor<Mixins...> perm,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> Transpose(
+    Tensor<Mixins...> input, Tensor<Mixins...> perm,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   const graph::TensorInformation& input_info = *GetInfo(input.GetRaw());
   const graph::TensorInformation& perm_info = *GetInfo(perm.GetRaw());
   ABSL_CHECK_EQ(perm_info.type, Type::kI32)
@@ -1465,8 +1814,17 @@ Tensor<Mixins...> Transpose(Tensor<Mixins...> input, Tensor<Mixins...> perm,
   if (perm_info.buffer) {
     const auto perm_data = perm_info.buffer->Lock().As<const int32_t>();
     const auto& input_shape = input_info.shape;
+    if (perm_data.size() != input_shape.size()) {
+      return absl::InvalidArgumentError(
+          "Transpose permutation length must equal input rank.");
+    }
     output_info.shape.resize(input_shape.size());
     for (size_t i = 0; i < perm_data.size(); ++i) {
+      if (perm_data.data()[i] < 0 ||
+          static_cast<size_t>(perm_data.data()[i]) >= input_shape.size()) {
+        return absl::InvalidArgumentError(
+            "Transpose permutation value is out of range.");
+      }
       output_info.shape[i] = input_shape[perm_data.data()[i]];
     }
   } else {
@@ -1475,15 +1833,50 @@ Tensor<Mixins...> Transpose(Tensor<Mixins...> input, Tensor<Mixins...> perm,
     output_info.shape = input_info.shape;
   }
   output_info.type = input_info.type;
+  if (input_info.quantization) {
+    if (auto quantization =
+            input_info.quantization->As<const PerChannelAffineQuantization>();
+        quantization.ok()) {
+      auto output_quantization =
+          std::make_shared<PerChannelAffineQuantization>(*quantization);
+      if (perm_info.buffer) {
+        const auto perm_data = perm_info.buffer->Lock().As<const int32_t>();
+        for (size_t i = 0; i < perm_data.size(); ++i) {
+          if (perm_data.data()[i] == quantization->quantized_dimension) {
+            output_quantization->quantized_dimension = i;
+            break;
+          }
+        }
+      }
+      output_info.quantization = std::move(output_quantization);
+    } else if (auto quantization =
+                   input_info.quantization->As<const BlockwiseQuantization>();
+               quantization.ok()) {
+      auto output_quantization =
+          std::make_shared<BlockwiseQuantization>(*quantization);
+      if (perm_info.buffer) {
+        const auto perm_data = perm_info.buffer->Lock().As<const int32_t>();
+        for (size_t i = 0; i < perm_data.size(); ++i) {
+          if (perm_data.data()[i] == quantization->quantized_dimension) {
+            output_quantization->quantized_dimension = i;
+            break;
+          }
+        }
+      }
+      output_info.quantization = std::move(output_quantization);
+    } else {
+      output_info.quantization = input_info.quantization;
+    }
+  }
 
   graph::OpDebugger::DebugOp(*op);
   return output;
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Transpose(Tensor<Mixins...> input,
-                            const std::vector<int>& perm,
-                            source_location loc = source_location::current()) {
+Tensor<Mixins...> Transpose(
+    Tensor<Mixins...> input, const std::vector<int>& perm,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> perm_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(perm.size())},
@@ -1492,8 +1885,9 @@ Tensor<Mixins...> Transpose(Tensor<Mixins...> input,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Tile(Tensor<Mixins...> input, Tensor<Mixins...> multiples,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Tile(
+    Tensor<Mixins...> input, Tensor<Mixins...> multiples,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   const graph::TensorInformation& input_info = *GetInfo(input.GetRaw());
   const graph::TensorInformation& multiples_info = *GetInfo(multiples.GetRaw());
   ABSL_CHECK_EQ(multiples_info.type, Type::kI32)
@@ -1507,6 +1901,10 @@ Tensor<Mixins...> Tile(Tensor<Mixins...> input, Tensor<Mixins...> multiples,
     const auto multiples_data =
         multiples_info.buffer->Lock().As<const int32_t>();
     const auto& input_shape = input_info.shape;
+    if (multiples_data.size() != input_shape.size()) {
+      return absl::InvalidArgumentError(
+          "Tile multiples length must equal input rank.");
+    }
     output_info.shape.resize(input_shape.size());
     for (size_t i = 0; i < multiples_data.size(); ++i) {
       output_info.shape[i] = input_shape[i] * multiples_data.data()[i];
@@ -1523,9 +1921,9 @@ Tensor<Mixins...> Tile(Tensor<Mixins...> input, Tensor<Mixins...> multiples,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Tile(Tensor<Mixins...> input,
-                       const std::vector<int>& multiples,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Tile(
+    Tensor<Mixins...> input, const std::vector<int>& multiples,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> multiples_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(multiples.size())},
@@ -1534,8 +1932,9 @@ Tensor<Mixins...> Tile(Tensor<Mixins...> input,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Gelu(Tensor<Mixins...> input, bool approximate = false,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Gelu(
+    Tensor<Mixins...> input, bool approximate = false,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::GeluOperation>();
   RegisterMixins<Mixins...>(op);
   op->approximate = approximate;
@@ -1551,8 +1950,9 @@ Tensor<Mixins...> Gelu(Tensor<Mixins...> input, bool approximate = false,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Cast(Tensor<Mixins...> input, Type to,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Cast(
+    Tensor<Mixins...> input, Type to,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   if (input.GetType() == to) {
     return input;
   }
@@ -1595,9 +1995,9 @@ inline absl::StatusOr<std::vector<int>> BroadcastShapes(
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Select(Tensor<Mixins...> condition, Tensor<Mixins...> a,
-                         Tensor<Mixins...> b,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> Select(
+    Tensor<Mixins...> condition, Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::SelectOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, condition, a, b);
@@ -1608,21 +2008,21 @@ Tensor<Mixins...> Select(Tensor<Mixins...> condition, Tensor<Mixins...> a,
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
 
   if (a_info.shape != b_info.shape) {
-    return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
+    return absl::InvalidArgumentError(
         absl::StrCat("Shapes of a and b must match for Select. a: ",
                      absl::StrJoin(a_info.shape, ","),
-                     " b: ", absl::StrJoin(b_info.shape, ",")))));
+                     " b: ", absl::StrJoin(b_info.shape, ",")));
   }
   // In TFLite, Select condition can be a 1D tensor with length matching the
   // first dimension of the inputs, or match the inputs completely.
   if (condition_info.shape != a_info.shape) {
-    if (condition_info.shape.size() != 1 ||
+    if (condition_info.shape.size() != 1 || a_info.shape.empty() ||
         condition_info.shape[0] != a_info.shape[0]) {
-      return Tensor<Mixins...>(graph::ErrorTensor(absl::InvalidArgumentError(
+      return absl::InvalidArgumentError(
           absl::StrCat("Shape of condition must match a and b or be 1D with "
                        "length matching the first dimension. condition: ",
                        absl::StrJoin(condition_info.shape, ","),
-                       " a: ", absl::StrJoin(a_info.shape, ",")))));
+                       " a: ", absl::StrJoin(a_info.shape, ",")));
     }
   }
 
@@ -1634,9 +2034,9 @@ Tensor<Mixins...> Select(Tensor<Mixins...> condition, Tensor<Mixins...> a,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> SelectV2(Tensor<Mixins...> condition, Tensor<Mixins...> a,
-                           Tensor<Mixins...> b,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> SelectV2(
+    Tensor<Mixins...> condition, Tensor<Mixins...> a, Tensor<Mixins...> b,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::SelectV2Operation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, condition, a, b);
@@ -1648,11 +2048,11 @@ Tensor<Mixins...> SelectV2(Tensor<Mixins...> condition, Tensor<Mixins...> a,
 
   auto broadcast_ab = BroadcastShapes(a_info.shape, b_info.shape);
   if (!broadcast_ab.ok()) {
-    return Tensor<Mixins...>(graph::ErrorTensor(broadcast_ab.status()));
+    return broadcast_ab.status();
   }
   auto final_shape = BroadcastShapes(condition_info.shape, *broadcast_ab);
   if (!final_shape.ok()) {
-    return Tensor<Mixins...>(graph::ErrorTensor(final_shape.status()));
+    return final_shape.status();
   }
 
   output_info.shape = *final_shape;
@@ -1663,9 +2063,9 @@ Tensor<Mixins...> SelectV2(Tensor<Mixins...> condition, Tensor<Mixins...> a,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Slice(Tensor<Mixins...> input, Tensor<Mixins...> begin,
-                        Tensor<Mixins...> size,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Slice(
+    Tensor<Mixins...> input, Tensor<Mixins...> begin, Tensor<Mixins...> size,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::SliceOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, input, begin, size);
@@ -1676,10 +2076,32 @@ Tensor<Mixins...> Slice(Tensor<Mixins...> input, Tensor<Mixins...> begin,
   output_info.type = input_info.type;
   if (size_info.buffer) {
     const auto size_data = size_info.buffer->Lock().As<const int32_t>();
+    if (size_data.size() != input_info.shape.size()) {
+      return absl::InvalidArgumentError(
+          "Slice size tensor length must equal input rank.");
+    }
     output_info.shape.assign(size_data.begin(), size_data.end());
+    absl::Span<const int32_t> begin_data;
+    std::optional<LockedBufferSpan<const std::byte>> begin_lock;
+    if (auto begin_info = GetInfo(begin.GetRaw());
+        begin_info.ok() && begin_info->buffer != nullptr) {
+      begin_lock.emplace(begin_info->buffer->Lock());
+      begin_data = begin_lock->As<const int32_t>();
+    }
     for (size_t i = 0; i < output_info.shape.size(); ++i) {
-      if (output_info.shape[i] == -1) {
-        output_info.shape[i] = input_info.shape[i];
+      if (input_info.shape[i] < 0) {
+        if (output_info.shape[i] <= -1) {
+          output_info.shape[i] = -1;
+        }
+        continue;
+      }
+      const int32_t raw_begin =
+          i < begin_data.size() ? begin_data[i] : int32_t{0};
+      const int32_t eff_begin =
+          raw_begin < 0 ? (input_info.shape[i] + raw_begin) : raw_begin;
+      if (output_info.shape[i] <= -1) {
+        const int32_t tail_trim = -1 - output_info.shape[i];
+        output_info.shape[i] = input_info.shape[i] - eff_begin - tail_trim;
       }
     }
   } else {
@@ -1693,9 +2115,10 @@ Tensor<Mixins...> Slice(Tensor<Mixins...> input, Tensor<Mixins...> begin,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Slice(Tensor<Mixins...> input, const std::vector<int>& begin,
-                        const std::vector<int>& size,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Slice(
+    Tensor<Mixins...> input, const std::vector<int>& begin,
+    const std::vector<int>& size,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> begin_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(begin.size())},
@@ -1711,7 +2134,7 @@ template <class... Mixins>
 Tensor<Mixins...> EmbeddingLookup(
     Tensor<Mixins...> ids, Tensor<Mixins...> value,
     Type output_type = Type::kFP32,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::EmbeddingLookupOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, ids, value);
@@ -1723,6 +2146,10 @@ Tensor<Mixins...> EmbeddingLookup(
 
   output_info.type = output_type;
 
+  if (value_info.shape.empty()) {
+    return absl::InvalidArgumentError(
+        "EmbeddingLookup value must have rank >= 1.");
+  }
   output_info.shape = ids_info.shape;
   output_info.shape.push_back(value_info.shape.back());
 
@@ -1733,7 +2160,7 @@ Tensor<Mixins...> EmbeddingLookup(
 template <class... Mixins>
 Tensor<Mixins...> EmbeddingLookup(
     const std::vector<int>& ids, Tensor<Mixins...> value,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> ids_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(ids.size())},
@@ -1745,7 +2172,7 @@ template <class... Mixins>
 Tensor<Mixins...> DynamicUpdateSlice(
     Tensor<Mixins...> operand, Tensor<Mixins...> update,
     Tensor<Mixins...> start_indices,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::DynamicUpdateSliceOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, operand, update, start_indices);
@@ -1754,6 +2181,7 @@ Tensor<Mixins...> DynamicUpdateSlice(
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.shape = operand_info.shape;
   output_info.type = operand_info.type;
+  output_info.quantization = operand_info.quantization;
 
   graph::OpDebugger::DebugOp(*op);
   return output;
@@ -1763,7 +2191,7 @@ template <class... Mixins>
 Tensor<Mixins...> DynamicUpdateSlice(
     Tensor<Mixins...> operand, Tensor<Mixins...> update,
     const std::vector<int>& start_indices,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> start_indices_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(start_indices.size())},
@@ -1777,7 +2205,7 @@ std::vector<Tensor<Mixins...>> Custom(
     std::vector<uint8_t> custom_options,
     const std::vector<std::vector<int>>& output_shapes,
     const std::vector<Type>& output_types,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::CustomOperation>();
   RegisterMixins<Mixins...>(op);
   op->custom_code = std::move(custom_code);
@@ -1805,16 +2233,66 @@ std::vector<Tensor<Mixins...>> Custom(
     std::vector<uint8_t> custom_options,
     const std::vector<std::vector<int>>& output_shapes,
     const std::vector<Type>& output_types,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   std::vector input_storage(inputs);
   return Custom(absl::MakeSpan(input_storage), std::move(custom_code),
                 std::move(custom_options), output_shapes, output_types, loc);
 }
 
+template <class... Mixins, typename Lambda, typename... Inputs>
+auto StableHLOComposite(StableHLOCompositeOptions options,
+                        Lambda&& decomposition, Tensor<Mixins...> first_input,
+                        Inputs... remaining_inputs) {
+  auto op = std::make_shared<graph::StableHLOCompositeOperation>();
+  RegisterMixins<Mixins...>(op);
+  op->name = std::move(options.name);
+  op->composite_attributes = std::move(options.composite_attributes);
+  op->version = options.version;
+
+  auto decomposition_inputs = std::make_tuple(
+      internal::CloneStableHLOCompositeInput(first_input),
+      internal::CloneStableHLOCompositeInput(remaining_inputs)...);
+  std::vector<TensorHandle> flat_decomposition_inputs;
+  internal::FlattenStableHLOCompositeTensors(decomposition_inputs,
+                                             flat_decomposition_inputs);
+  op->decomposition_inputs.reserve(flat_decomposition_inputs.size());
+  for (size_t i = 0; i < flat_decomposition_inputs.size(); ++i) {
+    TensorHandle& input = flat_decomposition_inputs[i];
+    GetInfo(input.GetRaw())->name =
+        absl::StrCat(op->name, "/decomposition_input_", i);
+    op->decomposition_inputs.push_back(input.GetRaw());
+  }
+  auto decomposition_outputs =
+      std::apply(std::forward<Lambda>(decomposition), decomposition_inputs);
+
+  std::vector<TensorHandle> flat_decomposition_outputs;
+  internal::FlattenStableHLOCompositeTensors(decomposition_outputs,
+                                             flat_decomposition_outputs);
+  op->decomposition_outputs.reserve(flat_decomposition_outputs.size());
+  for (const TensorHandle& output : flat_decomposition_outputs) {
+    op->decomposition_outputs.push_back(output.GetRaw());
+  }
+
+  AddInputs(op, first_input, remaining_inputs...);
+  auto outputs = internal::CreateStableHLOCompositeOutputsLike<Mixins...>(
+      decomposition_outputs, op, absl::SourceLocation::current());
+  graph::OpDebugger::DebugOp(*op);
+  return outputs;
+}
+
+template <class... Mixins, typename Lambda, typename... Inputs>
+auto StableHLOComposite(std::string name, Lambda&& decomposition,
+                        Tensor<Mixins...> first_input,
+                        Inputs... remaining_inputs) {
+  return StableHLOComposite(StableHLOCompositeOptions{.name = std::move(name)},
+                            std::forward<Lambda>(decomposition), first_input,
+                            remaining_inputs...);
+}
+
 template <class... Mixins>
 std::vector<Tensor<Mixins...>> TopK(
     Tensor<Mixins...> input, Tensor<Mixins...> k,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::TopKOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, input, k);
@@ -1827,20 +2305,34 @@ std::vector<Tensor<Mixins...>> TopK(
   graph::TensorInformation& values_info = *GetInfo(values.GetRaw());
   values_info.type = input_info.type;
   values_info.shape = input_info.shape;
-  values_info.shape.back() = GetInfo(k.GetRaw())
-                                 ->buffer->Lock()
-                                 .template As<const int32_t>()
-                                 .data()[0];
+  if (values_info.shape.empty()) {
+    auto error = absl::InvalidArgumentError("TopK input must have rank >= 1.");
+    return {Tensor<Mixins...>(graph::ErrorTensor(error)),
+            Tensor<Mixins...>(graph::ErrorTensor(error))};
+  }
+  if (GetInfo(k.GetRaw())->buffer == nullptr) {
+    auto error =
+        absl::InvalidArgumentError("TopK k tensor must have a buffer.");
+    return {Tensor<Mixins...>(graph::ErrorTensor(error)),
+            Tensor<Mixins...>(graph::ErrorTensor(error))};
+  }
+  LockedBufferSpan<const int32_t> k_lock =
+      GetInfo(k.GetRaw())->buffer->Lock().template As<const int32_t>();
+  if (k_lock.size() < 1) {
+    auto error = absl::InvalidArgumentError(
+        "TopK k tensor buffer must contain at least one element.");
+    return {Tensor<Mixins...>(graph::ErrorTensor(error)),
+            Tensor<Mixins...>(graph::ErrorTensor(error))};
+  }
+  const int k_val = k_lock.data()[0];
+  values_info.shape.back() = k_val;
   outputs.push_back(values);
 
   Tensor<Mixins...> indices = AddOutput(op, loc);
   graph::TensorInformation& indices_info = *GetInfo(indices.GetRaw());
   indices_info.type = Type::kI32;
   indices_info.shape = input_info.shape;
-  indices_info.shape.back() = GetInfo(k.GetRaw())
-                                  ->buffer->Lock()
-                                  .template As<const int32_t>()
-                                  .data()[0];
+  indices_info.shape.back() = k_val;
   outputs.push_back(indices);
 
   graph::OpDebugger::DebugOp(*op);
@@ -1850,7 +2342,7 @@ std::vector<Tensor<Mixins...>> TopK(
 template <class... Mixins>
 std::vector<Tensor<Mixins...>> TopK(
     Tensor<Mixins...> input, int k,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> k_tensor(
       {.type = Type::kI32,
        .shape = {},
@@ -1859,9 +2351,10 @@ std::vector<Tensor<Mixins...>> TopK(
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Cumsum(Tensor<Mixins...> input, Tensor<Mixins...> axis,
-                         bool exclusive = false, bool reverse = false,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> Cumsum(
+    Tensor<Mixins...> input, Tensor<Mixins...> axis, bool exclusive = false,
+    bool reverse = false,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::CumsumOperation>();
   RegisterMixins<Mixins...>(op);
   op->exclusive = exclusive;
@@ -1878,9 +2371,10 @@ Tensor<Mixins...> Cumsum(Tensor<Mixins...> input, Tensor<Mixins...> axis,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Cumsum(Tensor<Mixins...> input, int axis,
-                         bool exclusive = false, bool reverse = false,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> Cumsum(
+    Tensor<Mixins...> input, int axis, bool exclusive = false,
+    bool reverse = false,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> axis_tensor(
       {.type = Type::kI32,
        .shape = {},
@@ -1889,8 +2383,9 @@ Tensor<Mixins...> Cumsum(Tensor<Mixins...> input, int axis,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Reverse(Tensor<Mixins...> input, Tensor<Mixins...> axes,
-                          source_location loc = source_location::current()) {
+Tensor<Mixins...> Reverse(
+    Tensor<Mixins...> input, Tensor<Mixins...> axes,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ReverseOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, input, axes);
@@ -1905,9 +2400,10 @@ Tensor<Mixins...> Reverse(Tensor<Mixins...> input, Tensor<Mixins...> axes,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Gather(Tensor<Mixins...> input, Tensor<Mixins...> indices,
-                         int axis, int batch_dims = 0,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> Gather(
+    Tensor<Mixins...> input, Tensor<Mixins...> indices, int axis,
+    int batch_dims = 0,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::GatherOperation>();
   RegisterMixins<Mixins...>(op);
   op->axis = axis;
@@ -1919,14 +2415,28 @@ Tensor<Mixins...> Gather(Tensor<Mixins...> input, Tensor<Mixins...> indices,
   graph::TensorInformation& output_info = *GetInfo(output.GetRaw());
   output_info.type = input_info.type;
   output_info.shape.clear();
+  int resolved_axis = axis;
+  if (resolved_axis < 0) {
+    resolved_axis += static_cast<int>(input_info.shape.size());
+  }
+  if (resolved_axis < 0 ||
+      resolved_axis >= static_cast<int>(input_info.shape.size())) {
+    return absl::InvalidArgumentError("The Gather axis is out of range.");
+  }
+  op->axis = resolved_axis;
+  if (batch_dims < 0 ||
+      batch_dims > static_cast<int>(indices_info.shape.size())) {
+    return absl::InvalidArgumentError("The Gather batch_dims is out of range.");
+  }
   int i = 0;
-  for (; i < axis; ++i) {
+  for (; i < resolved_axis; ++i) {
     output_info.shape.push_back(input_info.shape[i]);
   }
   output_info.shape.insert(output_info.shape.end(),
                            indices_info.shape.begin() + batch_dims,
                            indices_info.shape.end());
-  for (i = axis + 1; i < input_info.shape.size(); ++i) {
+  for (i = resolved_axis + 1; i < static_cast<int>(input_info.shape.size());
+       ++i) {
     output_info.shape.push_back(input_info.shape[i]);
   }
 
@@ -1935,10 +2445,10 @@ Tensor<Mixins...> Gather(Tensor<Mixins...> input, Tensor<Mixins...> indices,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> OneHot(Tensor<Mixins...> indices, Tensor<Mixins...> depth,
-                         Tensor<Mixins...> on_value,
-                         Tensor<Mixins...> off_value, int axis = -1,
-                         source_location loc = source_location::current()) {
+Tensor<Mixins...> OneHot(
+    Tensor<Mixins...> indices, Tensor<Mixins...> depth,
+    Tensor<Mixins...> on_value, Tensor<Mixins...> off_value, int axis = -1,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::OneHotOperation>();
   RegisterMixins<Mixins...>(op);
   op->axis = axis;
@@ -1960,8 +2470,13 @@ Tensor<Mixins...> OneHot(Tensor<Mixins...> indices, Tensor<Mixins...> depth,
   output_info.shape = indices_info.shape;
   int depth_val = -1;
   if (depth_info.buffer) {
-    depth_val =
-        depth_info.buffer->Lock().template As<const int32_t>().data()[0];
+    LockedBufferSpan<const int32_t> depth_lock =
+        depth_info.buffer->Lock().template As<const int32_t>();
+    depth_val = depth_lock.data()[0];
+  }
+  if (resolved_axis < 0 ||
+      resolved_axis > static_cast<int>(indices_info.shape.size())) {
+    return absl::InvalidArgumentError("The OneHot axis is out of range.");
   }
   output_info.shape.insert(output_info.shape.begin() + resolved_axis,
                            depth_val);
@@ -1971,8 +2486,9 @@ Tensor<Mixins...> OneHot(Tensor<Mixins...> indices, Tensor<Mixins...> depth,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> GatherNd(Tensor<Mixins...> input, Tensor<Mixins...> indices,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> GatherNd(
+    Tensor<Mixins...> input, Tensor<Mixins...> indices,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::GatherNdOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, input, indices);
@@ -1986,7 +2502,13 @@ Tensor<Mixins...> GatherNd(Tensor<Mixins...> input, Tensor<Mixins...> indices,
 
   int indices_ndims = indices_info.shape.size();
   int input_ndims = input_info.shape.size();
+  if (indices_info.shape.empty()) {
+    return absl::InvalidArgumentError("GatherNd indices must have rank >= 1.");
+  }
   int index_depth = indices_info.shape.back();
+  if (index_depth < 0 || index_depth > input_ndims) {
+    return absl::InvalidArgumentError("GatherNd index depth is out of range.");
+  }
   int outer_dims = indices_ndims - 1;
 
   for (int i = 0; i < outer_dims; ++i) {
@@ -2002,15 +2524,15 @@ Tensor<Mixins...> GatherNd(Tensor<Mixins...> input, Tensor<Mixins...> indices,
 
 // Performs an element-wise `Quantize` operation.
 template <class... Mixins>
-Tensor<Mixins...> Quantize(Tensor<Mixins...> a, Type type,
-                           std::vector<float> scale,
-                           std::vector<int64_t> zero_point,
-                           source_location loc = source_location::current()) {
+Tensor<Mixins...> Quantize(
+    Tensor<Mixins...> a, Type type, std::vector<float> scale,
+    std::vector<int64_t> zero_point,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::QuantizeOperation>();
   RegisterMixins<Mixins...>(op);
   auto status = CheckUnaryElementwiseOp(a.GetRaw());
   if (!status.ok()) {
-    return Tensor<Mixins...>(graph::ErrorTensor(status, loc));
+    return {status, loc};
   }
   op->inputs = {a.GetRaw()};
   auto out_group = graph::NewTensorGroup(1, loc);
@@ -2018,7 +2540,7 @@ Tensor<Mixins...> Quantize(Tensor<Mixins...> a, Type type,
   out_group->producer = std::move(op);
   auto& out_info = out_group->tensor_infos[0];
   auto& a_info = graph::GetInfo(a.GetRaw()).value();
-  out_info = a_info;
+  out_info.shape = a_info.shape;
   out_info.type = type;
   auto quantization = std::make_shared<graph::PerChannelAffineQuantization>();
   quantization->scales = scale;
@@ -2034,13 +2556,14 @@ Tensor<Mixins...> Quantize(Tensor<Mixins...> a, Type type,
 
 // Performs an element-wise `Dequantize` operation.
 template <class... Mixins>
-Tensor<Mixins...> Dequantize(Tensor<Mixins...> a,
-                             source_location loc = source_location::current()) {
+Tensor<Mixins...> Dequantize(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::DequantizeOperation>();
   RegisterMixins<Mixins...>(op);
   auto status = CheckUnaryElementwiseOp(a.GetRaw());
   if (!status.ok()) {
-    return Tensor<Mixins...>(graph::ErrorTensor(status, loc));
+    return {status, loc};
   }
   op->inputs = {a.GetRaw()};
   auto out_group = graph::NewTensorGroup(1, loc);
@@ -2048,8 +2571,9 @@ Tensor<Mixins...> Dequantize(Tensor<Mixins...> a,
   out_group->producer = std::move(op);
   auto& out_info = out_group->tensor_infos[0];
   auto& a_info = graph::GetInfo(a.GetRaw()).value();
-  out_info = a_info;
+  out_info.shape = a_info.shape;
   out_info.type = Type::kFP32;
+  out_info.quantization = nullptr;
 
   graph::OpDebugger::DebugOp(*out_group->producer);
   a_info.consumers.push_back(out_group->producer);
@@ -2058,8 +2582,9 @@ Tensor<Mixins...> Dequantize(Tensor<Mixins...> a,
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Probe(Tensor<Mixins...> a,
-                        source_location loc = source_location::current()) {
+Tensor<Mixins...> Probe(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output =
       ElementwiseOp<graph::ProbeOperation, Mixins...>(loc, a);
   if (auto producer = graph::GetProducer(output.GetRaw());
@@ -2069,11 +2594,26 @@ Tensor<Mixins...> Probe(Tensor<Mixins...> a,
   return output;
 }
 
+// Inserts an IdentityOperation node and returns a distinct Tensor with the same
+// shape, dtype, quantization, and values as `a` (rather than aliasing `a`
+// directly).
+template <class... Mixins>
+Tensor<Mixins...> Identity(
+    Tensor<Mixins...> a,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  Tensor<Mixins...> output =
+      ElementwiseOp<graph::IdentityOperation, Mixins...>(loc, a);
+  if (output.GetStatus().ok()) {
+    output.SetQuantization(a.GetQuantization());
+  }
+  return output;
+}
+
 template <class... Mixins>
 Tensor<Mixins...> ResizeBilinear(
     Tensor<Mixins...> input, Tensor<Mixins...> size, bool align_corners = false,
     bool half_pixel_centers = false,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ResizeBilinearOperation>();
   RegisterMixins<Mixins...>(op);
   op->align_corners = align_corners;
@@ -2102,7 +2642,7 @@ template <class... Mixins>
 Tensor<Mixins...> ResizeBilinear(
     Tensor<Mixins...> input, const std::vector<int>& size,
     bool align_corners = false, bool half_pixel_centers = false,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> size_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(size.size())},
@@ -2115,7 +2655,7 @@ template <class... Mixins>
 Tensor<Mixins...> ResizeNearestNeighbor(
     Tensor<Mixins...> input, Tensor<Mixins...> size, bool align_corners = false,
     bool half_pixel_centers = false,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::ResizeNearestNeighborOperation>();
   RegisterMixins<Mixins...>(op);
   op->align_corners = align_corners;
@@ -2142,7 +2682,7 @@ template <class... Mixins>
 Tensor<Mixins...> ResizeNearestNeighbor(
     Tensor<Mixins...> input, const std::vector<int>& size,
     bool align_corners = false, bool half_pixel_centers = false,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> size_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(size.size())},
@@ -2156,7 +2696,7 @@ std::vector<Tensor<Mixins...>> NonMaxSuppressionV5(
     Tensor<Mixins...> boxes, Tensor<Mixins...> scores,
     Tensor<Mixins...> max_output_size, Tensor<Mixins...> iou_threshold,
     Tensor<Mixins...> score_threshold, Tensor<Mixins...> soft_nms_sigma,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   // max_output_size must be a constant tensor to ensure static output shapes.
   if (graph::GetInfo(max_output_size.GetRaw())->buffer == nullptr) {
     auto error = absl::InvalidArgumentError(
@@ -2189,8 +2729,9 @@ std::vector<Tensor<Mixins...>> NonMaxSuppressionV5(
   // Infer shape from max_output_size.
   if (auto* max_output_size_buffer =
           graph::GetInfo(max_output_size.GetRaw())->buffer.get()) {
-    const int max_output_size_val =
-        *max_output_size_buffer->Lock().template As<const int32_t>().data();
+    LockedBufferSpan<const int32_t> max_output_size_lock =
+        max_output_size_buffer->Lock().template As<const int32_t>();
+    const int max_output_size_val = *max_output_size_lock.data();
     indices_info.shape = {max_output_size_val};
     scores_info.shape = {max_output_size_val};
   }
@@ -2213,7 +2754,7 @@ std::vector<Tensor<Mixins...>> NonMaxSuppressionV5(
     Tensor<Mixins...> boxes, Tensor<Mixins...> scores, int max_output_size,
     Tensor<Mixins...> iou_threshold, Tensor<Mixins...> score_threshold,
     Tensor<Mixins...> soft_nms_sigma,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> max_output_size_tensor(
       {.type = Type::kI32,
        .shape = {},
@@ -2226,7 +2767,7 @@ std::vector<Tensor<Mixins...>> NonMaxSuppressionV5(
 template <class... Mixins>
 std::vector<Tensor<Mixins...>> Lstm(
     Tensor<Mixins...> intermediate, Tensor<Mixins...> prev_state,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::LstmOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, intermediate, prev_state);
@@ -2262,7 +2803,7 @@ Tensor<Mixins...> TransposeConv(
     Tensor<Mixins...> filter, Tensor<Mixins...> input, Tensor<Mixins...> bias,
     const std::vector<int>& output_shape, Padding padding, int stride_h,
     int stride_w, FusedActivation activation = kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output_shape_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(output_shape.size())},
@@ -2295,7 +2836,7 @@ Tensor<Mixins...> TransposeConv2D(
     Tensor<Mixins...> filter, Tensor<Mixins...> input, Tensor<Mixins...> bias,
     const std::vector<int>& output_shape, Padding padding, int stride_h,
     int stride_w, FusedActivation activation = kActNone,
-    source_location loc = source_location::current()) {
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   Tensor<Mixins...> output_shape_tensor(
       {.type = Type::kI32,
        .shape = {static_cast<int>(output_shape.size())},
@@ -2323,8 +2864,9 @@ Tensor<Mixins...> TransposeConv2D(
 }
 
 template <class... Mixins>
-Tensor<Mixins...> Rope(Tensor<Mixins...> input, Tensor<Mixins...> weights,
-                       source_location loc = source_location::current()) {
+Tensor<Mixins...> Rope(
+    Tensor<Mixins...> input, Tensor<Mixins...> weights,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
   auto op = std::make_shared<graph::RopeOperation>();
   RegisterMixins<Mixins...>(op);
   AddInputs(op, input, weights);

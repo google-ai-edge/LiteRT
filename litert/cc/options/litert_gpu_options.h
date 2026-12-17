@@ -19,15 +19,37 @@
 #include "litert/c/options/litert_gpu_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/cc/options/litert_concrete_options_base.h"
+
+namespace mediapipe {
+class InferenceRunnerLiteRt;
+}  // namespace mediapipe
 
 namespace litert {
 
+namespace benchmark {
+class BenchmarkLiteRtModel;
+}  // namespace benchmark
+
+namespace test {
+class GpuOptionsTestPeer;
+}  // namespace test
+
+namespace tools {
+class GpuNumericsCheck;
+}  // namespace tools
+
 /// @brief Defines the C++ wrapper for LiteRT GPU options.
-class GpuOptions {
+class GpuOptions : public ConcreteOptionsBase {
  public:
+  friend class benchmark::BenchmarkLiteRtModel;
+  friend class test::GpuOptionsTestPeer;
+  friend class tools::GpuNumericsCheck;
+  friend class mediapipe::InferenceRunnerLiteRt;
+
   GpuOptions() : options_(nullptr) {}
   explicit GpuOptions(LrtGpuOptions* options) : options_(options) {}
-  ~GpuOptions() {
+  ~GpuOptions() override {
     if (options_) {
       LrtDestroyGpuOptions(options_);
     }
@@ -65,16 +87,25 @@ class GpuOptions {
     return LrtGetGpuOptionsIdentifier();
   }
 
+  LiteRtStatus GetOpaqueOptionsData(
+      const char** identifier, void** payload,
+      void (**payload_deleter)(void*)) const override {
+    return LrtGetOpaqueGpuOptionsData(Get(), identifier, payload,
+                                      payload_deleter);
+  }
+
   /// @brief Sets whether to enable constant tensor sharing.
   /// This feature enables sharing of constant tensors (weights) between
-  /// subgraphs. Internally, it manages constant tensor separately with
-  /// SharedMemoryManager.
-  /// @note: This feature has the following trade-offs:
-  /// The benefit is reducing additional memory allocation
-  /// for these constant tensors (by leveraging mmap and madvise behavior) even
-  /// though tensors are not shared with other subgraphs.
-  /// The downside is the performance penalty due to external tensor binding
-  /// APIs.
+  /// subgraphs for supported operations (e.g., FullyConnected and
+  /// EmbeddingLookup), which is typical for LLMs. Internally, it manages
+  /// constant tensors separately with SharedMemoryManager.
+  /// @note This feature has the following trade-offs:
+  /// The benefit is reducing application memory footprint (RAM)
+  /// by preventing the duplication of constant tensors across subgraphs.
+  /// The downside is increased warm startup time (initialization with shader
+  /// cache) because external weights are not serialized into the standard
+  /// program cache. This also results in smaller disk cache sizes. To avoid
+  /// the warm startup overhead, enable `SetSerializeExternalTensors`.
   LiteRtStatus EnableConstantTensorSharing(bool enabled) {
     return LrtSetGpuOptionsConstantTensorsSharing(options_, enabled);
   }
@@ -90,11 +121,14 @@ class GpuOptions {
   }
 
   /// @brief Sets whether to convert weights on the GPU.
-  /// LiteRT GPU Accelerator uses different memory layout for constant tensors
-  /// (weights). So there is a step to convert weights to the GPU specific
+  /// LiteRT GPU Accelerator uses a different memory layout for constant tensors
+  /// (weights). So there is a step to convert weights to the GPU-specific
   /// layout. By default, the conversion is done on the CPU. Enabling this
-  /// option will convert weights on the GPU. Enabling this option will reduce
-  /// the CPU memory usage but increase the GPU memory usage.
+  /// option will convert weights on the GPU, which is typically faster and
+  /// reduces CPU memory usage (at the cost of increased GPU memory usage).
+  /// @note When combined with `EnableConstantTensorSharing`, converting weights
+  /// on the GPU accelerates the dynamic weight rearrangement performed during
+  /// initialization.
   LiteRtStatus SetConvertWeightsOnGpu(bool convert_weights_on_gpu) {
     return LrtSetGpuAcceleratorRuntimeOptionsConvertWeightsOnGpu(
         options_, convert_weights_on_gpu);
@@ -132,6 +166,7 @@ class GpuOptions {
     kDefault = kLiteRtDelegatePrecisionDefault,
     kFp16 = kLiteRtDelegatePrecisionFp16,
     kFp32 = kLiteRtDelegatePrecisionFp32,
+    kFp16WithFp32Accum = kLiteRtDelegatePrecisionFp16WithFp32Accum,
   };
 
   /// @brief Sets the calculation precision of the GPU Accelerator.
@@ -186,6 +221,11 @@ class GpuOptions {
     return LrtSetGpuAcceleratorCompilationOptionsSerializeProgramCache(
         options_, serialize_program_cache);
   }
+  /// @brief Sets whether to serialize external tensors.
+  /// When `EnableConstantTensorSharing` is enabled, setting this to true caches
+  /// all rearranged weights of the external tensors into the serialization
+  /// cache. This eliminates dynamic weight rearrangement during initialization,
+  /// significantly reducing warm startup times.
   LiteRtStatus SetSerializeExternalTensors(bool serialize_external_tensors) {
     return LrtSetGpuAcceleratorCompilationOptionsSerializeExternalTensors(
         options_, serialize_external_tensors);
@@ -198,6 +238,25 @@ class GpuOptions {
   }
   LiteRtStatus AddBufferStorageTensorPattern(const char* pattern) {
     return LrtAddGpuOptionsBufferStorageTensorPattern(options_, pattern);
+  }
+
+  /// @internal
+  /// WARNING: This API is not ABI-stable and only for internal usage. It works
+  /// only when the client is built together with the LiteRT and ML Drift
+  /// delegate. Unless you know what you are doing, do not use this API.
+  ///
+  /// @brief Sets the pointer to the shared tensor maps.
+  /// It should be used only to share the tensor maps among the GPU delegates of
+  /// separate models.
+  ///
+  /// @note The caller is responsible for maintaining the lifetime of the struct
+  /// until the model is destroyed.
+  ///
+  /// @param shared_tensor_maps pointer of litert::ml_drift::SharedTensorMaps
+  /// struct.
+  LiteRtStatus SetSharedTensorMaps(void* shared_tensor_maps) {
+    return LrtSetGpuAcceleratorCompilationOptionsSharedTensorMaps(
+        options_, shared_tensor_maps);
   }
 
   enum class Backend : int {
@@ -246,6 +305,12 @@ class GpuOptions {
   LiteRtStatus SetUseMetalArgumentBuffers(bool use_metal_argument_buffers) {
     return LrtSetGpuOptionsUseMetalArgumentBuffers(options_,
                                                    use_metal_argument_buffers);
+  }
+
+  /// @brief Sets whether to use MTLResidencySet to prevent memory swapping.
+  /// @warning This is only applicable to the Metal backend.
+  LiteRtStatus EnableMetalResidencySet(bool enabled) {
+    return LrtSetGpuOptionsMetalResidencySet(options_, enabled);
   }
 #endif  // __APPLE__
 
@@ -315,6 +380,62 @@ class GpuOptions {
   LiteRtStatus SetKernelBatchSize(int kernel_batch_size) {
     return LrtSetGpuAcceleratorRuntimeOptionsKernelBatchSize(options_,
                                                              kernel_batch_size);
+  }
+
+  /// @brief Speeds up tuning at the cost of potentially slower inference.
+  /// This trades steady-state performance for initialization time.
+  LiteRtStatus EnableFastTuning(bool enabled) {
+    return LrtSetGpuOptionsEnableFastTuning(options_, enabled);
+  }
+
+  /// @brief Enables per-op profiling.
+  LiteRtStatus EnableOpProfiling(bool enabled) {
+    return LrtSetGpuOptionsEnableOpProfiling(options_, enabled);
+  }
+
+  /// @brief Enables the detailed report of the per-op profiling.
+  LiteRtStatus EnableOpProfilingDetailedReport(bool enabled) {
+    return LrtSetGpuOptionsEnableOpProfilingDetailedReport(options_, enabled);
+  }
+
+  /// @brief Restricts delegation to the node range set with
+  /// `SetDebugFirstDelegateNodeIndex` and `SetDebugLastDelegateNodeIndex`.
+  /// @note For debugging purposes only, e.g. to bisect which node breaks
+  /// delegation.
+  LiteRtStatus SetDebugDelegatePartition(bool enabled) {
+    return LrtSetGpuOptionsDebugDelegatePartition(options_, enabled);
+  }
+
+  /// @brief Sets the index of the first node that could be delegated.
+  /// @note Only used when `SetDebugDelegatePartition` is enabled.
+  LiteRtStatus SetDebugFirstDelegateNodeIndex(int node_index) {
+    return LrtSetGpuOptionsDebugFirstDelegateNodeIndex(options_, node_index);
+  }
+
+  /// @brief Sets the index of the last node that could be delegated.
+  /// @note Only used when `SetDebugDelegatePartition` is enabled.
+  LiteRtStatus SetDebugLastDelegateNodeIndex(int node_index) {
+    return LrtSetGpuOptionsDebugLastDelegateNodeIndex(options_, node_index);
+  }
+
+  /// @brief Only partitions the graph: the nodes the accelerator supports are
+  /// replaced with delegate nodes as usual, but nothing is initialized on the
+  /// GPU. Use it on a host without a GPU (driver) to tell whether a model can
+  /// be fully delegated, e.g. with
+  /// `CompiledModel::IsNonCpuFullyAccelerated()`. The compiled model can't be
+  /// run.
+  /// @note Only supported by the WebGPU backend.
+  LiteRtStatus SetPartitionOnly(bool enabled) {
+    return LrtSetGpuOptionsPartitionOnly(options_, enabled);
+  }
+
+  /// @brief Selects the IrModel initialization pipeline instead of the legacy
+  /// GraphFloat32 pipeline. Both pipelines are always compiled and linked, the
+  /// selection happens at runtime.
+  /// If LITERT_GPU_USE_IR_MODEL is defined, the set value is ignored and the
+  /// flag is forced to the value of LITERT_GPU_USE_IR_MODEL.
+  LiteRtStatus SetUseIrModel(bool use_ir_model) {
+    return LrtSetGpuOptionsUseIrModel(options_, use_ir_model);
   }
 
  private:

@@ -14,9 +14,14 @@ limitations under the License.
 ==============================================================================*/
 #include "tflite/converter/tools/versioning/op_version.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "tflite/converter/core/c/builtin_op_data.h"
 #include "tflite/converter/core/c/tflite_types.h"
 #include "tflite/converter/schema/mutable/schema_generated.h"
@@ -97,6 +102,59 @@ std::vector<OpSignatureTensorSpec> CreateOpSignatureTensorSpecs(
   }
   tensor_specs.push_back(tensor_spec2);
   return tensor_specs;
+}
+
+// A tensor of a one-op test model.
+struct TestTensor {
+  TensorType type;
+  std::vector<int32_t> shape;
+};
+
+// Serializes a model holding one `op` node over `inputs` and `outputs`, with
+// the operator code at version 0 (the placeholder the converter writes), runs
+// UpdateOpVersion on the buffer and returns the version it stamped. This is
+// the path the converter takes, including the option parser. `options` is the
+// options table of the node, for example a Conv2DOptionsT.
+template <typename Options>
+int StampVersion(BuiltinOperator op, Options options,
+                 const std::vector<TestTensor>& inputs,
+                 const std::vector<TestTensor>& outputs) {
+  ModelT model;
+  model.version = 3;
+  model.buffers.push_back(std::make_unique<BufferT>());
+  auto op_code = std::make_unique<OperatorCodeT>();
+  op_code->builtin_code = op;
+  op_code->deprecated_builtin_code = static_cast<int8_t>(
+      std::min(op, BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES));
+  op_code->version = 0;
+  model.operator_codes.push_back(std::move(op_code));
+
+  auto subgraph = std::make_unique<SubGraphT>();
+  auto node = std::make_unique<OperatorT>();
+  node->opcode_index = 0;
+  node->builtin_options.Set(std::move(options));
+  auto add_tensor = [&subgraph](const TestTensor& spec) {
+    auto tensor = std::make_unique<TensorT>();
+    tensor->type = spec.type;
+    tensor->shape = spec.shape;
+    subgraph->tensors.push_back(std::move(tensor));
+    return static_cast<int32_t>(subgraph->tensors.size() - 1);
+  };
+  for (const TestTensor& input : inputs) {
+    node->inputs.push_back(add_tensor(input));
+  }
+  for (const TestTensor& output : outputs) {
+    node->outputs.push_back(add_tensor(output));
+  }
+  subgraph->operators.push_back(std::move(node));
+  model.subgraphs.push_back(std::move(subgraph));
+
+  flatbuffers::FlatBufferBuilder builder;
+  FinishModelBuffer(builder, Model::Pack(builder, &model));
+  std::vector<uint8_t> buffer(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+  UpdateOpVersion(buffer.data());
+  return GetModel(buffer.data())->operator_codes()->Get(0)->version();
 }
 
 }  // namespace
@@ -218,6 +276,12 @@ TEST(OpVersionTest, VersioningLessEqualTest) {
 
 TEST(OpVersionTest, VersioningGreaterTest) {
   SimpleVersioningTest(BuiltinOperator_GREATER);
+
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_GREATER,
+      .inputs = CreateOpSignatureTensorSpecs(kTfLiteFloat16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
 }
 
 TEST(OpVersionTest, VersioningGreaterEqualTest) {
@@ -419,7 +483,29 @@ TEST(OpVersionTest, VersioningSliceTest) {
 }
 
 TEST(OpVersionTest, VersioningLogisticTest) {
-  SimpleVersioningTest(BuiltinOperator_SPACE_TO_DEPTH);
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_LOGISTIC,
+      .inputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt8);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 2);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteUInt8);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteUInt8);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  // The float16 kernel (like TANH's) shipped at version 1.
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteFloat16);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat16);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
 }
 
 TEST(OpVersionTest, VersioningL2NormTest) {
@@ -474,6 +560,12 @@ TEST(OpVersionTest, VersioningMeanTest) {
 
 TEST(OpVersionTest, VersioningSumTest) {
   SimpleVersioningTest(BuiltinOperator_SUM);
+
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_SUM,
+      .inputs = CreateOpSignatureTensorSpecs(kTfLiteFloat16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
 }
 
 TEST(OpVersionTest, VersioningReduceMinTest) {
@@ -723,6 +815,43 @@ TEST(OpVersionTest, VersioningFullyConnectedTest) {
   };
   fully_connected_params.quantized_bias_type = kTfLiteInt32;
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 11);
+  fully_connected_params.quantized_bias_type = kTfLiteInt64;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 11);
+  // Without the option (the FLOAT32 default of a serialized model), 16x8 is
+  // version 7.
+  fully_connected_params.quantized_bias_type = kTfLiteFloat32;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 7);
+  fully_connected_params.quantized_bias_type = kTfLiteNoType;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 7);
+  // An int64 bias is the 16x8 default; an int32 bias needs version 11 even
+  // without the option, since runtimes before it read a 16x8 bias as int64.
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt64});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 7);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt32});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 11);
+  fully_connected_params.quantized_bias_type = kTfLiteInt32;
+
+  // A caller that passes no options (no `builtin_data`) leaves all of them
+  // unset.
+  fake_op_sig = {
+      .op = BuiltinOperator_FULLY_CONNECTED,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt64}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 7);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt32});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 11);
+  fake_op_sig = {
+      .op = BuiltinOperator_FULLY_CONNECTED,
+      .inputs = CreateOpSignatureTensorSpecs(std::vector<TfLiteType>{
+          kTfLiteFloat32, kTfLiteFloat32, kTfLiteFloat32}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
 
   fake_op_sig = {
       .op = BuiltinOperator_FULLY_CONNECTED,
@@ -751,6 +880,180 @@ TEST(OpVersionTest, VersioningFullyConnectedTest) {
       .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
   };
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 14);
+
+  // An N-D blockwise quantized weight is version 16 regardless of its type.
+  for (TfLiteType weight_type : {kTfLiteInt2, kTfLiteInt4, kTfLiteUInt4,
+                                 kTfLiteInt8, kTfLiteUInt8, kTfLiteInt16}) {
+    fully_connected_params = {};
+    fake_op_sig = {
+        .op = BuiltinOperator_FULLY_CONNECTED,
+        .inputs = CreateOpSignatureTensorSpecs(
+            std::vector<TfLiteType>{kTfLiteInt8, weight_type, kTfLiteInt32}),
+        .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
+        .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+    };
+    fake_op_sig.ext_options.fully_connected.is_weight_blockwise_quantized =
+        true;
+    EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 16);
+
+    // The dynamic range variant (float32 or float16 input and output) is
+    // version 17.
+    for (TfLiteType float_type : {kTfLiteFloat32, kTfLiteFloat16}) {
+      fully_connected_params = {};
+      fake_op_sig = {
+          .op = BuiltinOperator_FULLY_CONNECTED,
+          .inputs = CreateOpSignatureTensorSpecs(
+              std::vector<TfLiteType>{float_type, weight_type, float_type}),
+          .outputs = CreateOpSignatureTensorSpecs(float_type),
+          .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+      };
+      fake_op_sig.ext_options.fully_connected.is_weight_blockwise_quantized =
+          true;
+      EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 17);
+    }
+  }
+
+  // Static range quantized int8 input with float32 or float16 output is
+  // version 18 for both affine and blockwise weights.
+  for (TfLiteType out_type : {kTfLiteFloat32, kTfLiteFloat16}) {
+    for (TfLiteType weight_type : {kTfLiteInt8, kTfLiteInt4, kTfLiteInt2}) {
+      fully_connected_params = {};
+      fake_op_sig = {
+          .op = BuiltinOperator_FULLY_CONNECTED,
+          .inputs = CreateOpSignatureTensorSpecs(
+              std::vector<TfLiteType>{kTfLiteInt8, weight_type, out_type}),
+          .outputs = CreateOpSignatureTensorSpecs(out_type),
+          .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+      };
+      EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 18);
+    }
+    for (TfLiteType weight_type : {kTfLiteInt2, kTfLiteInt4, kTfLiteUInt4,
+                                   kTfLiteInt8, kTfLiteUInt8, kTfLiteInt16}) {
+      fully_connected_params = {};
+      fake_op_sig = {
+          .op = BuiltinOperator_FULLY_CONNECTED,
+          .inputs = CreateOpSignatureTensorSpecs(
+              std::vector<TfLiteType>{kTfLiteInt8, weight_type, out_type}),
+          .outputs = CreateOpSignatureTensorSpecs(out_type),
+          .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+      };
+      fake_op_sig.ext_options.fully_connected.is_weight_blockwise_quantized =
+          true;
+      EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 18);
+    }
+  }
+}
+
+TEST(OpVersionTest, VersioningEmbeddingLookupTest) {
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_EMBEDDING_LOOKUP,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt32, kTfLiteFloat32}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt4});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt8});
+  fake_op_sig.ext_options.embedding_lookup.is_per_channel_quantized = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  // A per-channel int2 table needs version 5, the version that added int2.
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt2});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  fake_op_sig.ext_options.embedding_lookup.is_per_channel_quantized = false;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+
+  // An N-D blockwise quantized table is version 6 regardless of its type.
+  for (TfLiteType table_type : {kTfLiteInt2, kTfLiteInt4, kTfLiteUInt4,
+                                kTfLiteInt8, kTfLiteUInt8, kTfLiteInt16}) {
+    fake_op_sig = {
+        .op = BuiltinOperator_EMBEDDING_LOOKUP,
+        .inputs = CreateOpSignatureTensorSpecs(
+            std::vector<TfLiteType>{kTfLiteInt32, table_type}),
+        .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
+    };
+    fake_op_sig.ext_options.embedding_lookup.is_blockwise_quantized = true;
+    EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+  }
+}
+
+// A node that uses several versioned features needs the highest of their
+// versions.
+TEST(OpVersionTest, VersioningFullyConnectedCombinedFeaturesTest) {
+  TfLiteFullyConnectedParams fully_connected_params = {};
+  // Int8 activations with int4 weights are version 10, without a bias...
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_FULLY_CONNECTED,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt4}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
+      .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+  // ...with `keep_num_dims` (version 5)...
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt4, kTfLiteInt32});
+  fully_connected_params.keep_num_dims = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+  // ...and with sparse weights (version 8).
+  fully_connected_params.keep_num_dims = false;
+  fake_op_sig.ext_options.fully_connected.sparse_weight = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+
+  // A hybrid op with asymmetric input quantization is version 9 in the same
+  // combinations.
+  fake_op_sig = {
+      .op = BuiltinOperator_FULLY_CONNECTED,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
+      .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+  };
+  fully_connected_params.asymmetric_quantize_inputs = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 9);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8, kTfLiteFloat32});
+  fully_connected_params.keep_num_dims = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 9);
+  fully_connected_params.keep_num_dims = false;
+  fake_op_sig.ext_options.fully_connected.sparse_weight = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 9);
+
+  // Without asymmetric quantization, a hybrid op without a bias is version 6.
+  fully_connected_params.asymmetric_quantize_inputs = false;
+  fake_op_sig.ext_options.fully_connected.sparse_weight = false;
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+}
+
+TEST(OpVersionTest, VersioningConv2DCombinedFeaturesTest) {
+  // A grouped convolution (version 6) with int4 weights (version 7).
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt4}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
+  };
+  fake_op_sig.ext_options.conv_2d.is_grouped_convolution = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 7);
+
+  // A grouped per-channel hybrid convolution stays at version 6.
+  fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
+  };
+  fake_op_sig.ext_options.conv_2d.is_grouped_convolution = true;
+  fake_op_sig.ext_options.conv_2d.is_per_channel_quantized = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
 }
 
 TEST(OpVersionTest, VersioningDequantizeTest) {
@@ -792,6 +1095,16 @@ TEST(OpVersionTest, VersioningDequantizeTest) {
       .inputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
   };
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  // N-D blockwise quantization takes precedence over the input type.
+  for (TfLiteType type : {kTfLiteInt8, kTfLiteInt4, kTfLiteInt2}) {
+    fake_op_sig = {
+        .op = BuiltinOperator_DEQUANTIZE,
+        .inputs = CreateOpSignatureTensorSpecs(type),
+    };
+    fake_op_sig.ext_options.dequantize.is_blockwise_quantized = true;
+    EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+  }
 }
 
 TEST(OpVersionTest, VersioningQuantizeTest) {
@@ -818,6 +1131,35 @@ TEST(OpVersionTest, VersioningQuantizeTest) {
 
   fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteUInt4);
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+
+  // Float16 inputs keep the version of their output type.
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteFloat16);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt4);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteUInt4);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 2);
+  fake_op_sig.ext_options.quantize.is_per_channel_quantized = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
+
+  // Requantizing int8 or uint8 to int16 is version 6.
+  fake_op_sig.ext_options.quantize.is_per_channel_quantized = false;
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt8);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteUInt8);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+  fake_op_sig.ext_options.quantize.is_per_channel_quantized = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+
+  // Requantizing int8 to int8 keeps version 1.
+  fake_op_sig.ext_options.quantize.is_per_channel_quantized = false;
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt8);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
 }
 
 TEST(OpVersionTest, VersioningConv2DTest) {
@@ -872,6 +1214,151 @@ TEST(OpVersionTest, VersioningConv2DTest) {
   };
   conv_params.quantized_bias_type = kTfLiteInt32;
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
+  conv_params.quantized_bias_type = kTfLiteInt64;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
+}
+
+TEST(OpVersionTest, VersioningConv2D16x8Test) {
+  // 16x8 quantization: int16 activations with int8 weights.
+  TfLiteConvParams conv_params = {};
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt64}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+      .builtin_data = reinterpret_cast<void*>(&conv_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  // A serialized model without the option parses to the FLOAT32 default,
+  // which means "not set".
+  conv_params.quantized_bias_type = kTfLiteFloat32;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  fake_op_sig.ext_options.conv_2d.is_grouped_convolution = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+
+  // An int32 bias needs the version that introduced `quantized_bias_type`,
+  // even when the option keeps its default.
+  fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt32}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+      .builtin_data = reinterpret_cast<void*>(&conv_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
+
+  // Int16 weights match no rule; the signature has a single output.
+  fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt16}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+      .builtin_data = reinterpret_cast<void*>(&conv_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  // Without a bias tensor, 16x8 is version 4.
+  fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+      .builtin_data = reinterpret_cast<void*>(&conv_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  // The bias type version wins over the grouped convolution version.
+  fake_op_sig.ext_options.conv_2d.is_grouped_convolution = true;
+  conv_params.quantized_bias_type = kTfLiteInt64;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
+
+  // A caller that passes no options (no `builtin_data`) leaves the bias type
+  // unset.
+  fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt64}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt32});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
+}
+
+// Serialized options without `quantized_bias_type` hold its FLOAT32 default.
+// 16x8 nodes then need the version that introduced 16x8, not the version that
+// introduced the option.
+TEST(OpVersionTest, UpdateOpVersionStamps16x8Nodes) {
+  EXPECT_EQ(StampVersion(BuiltinOperator_CONV_2D, Conv2DOptionsT(),
+                         {{TensorType_INT16, {1, 4, 4, 2}},
+                          {TensorType_INT8, {3, 1, 1, 2}},
+                          {TensorType_INT64, {3}}},
+                         {{TensorType_INT16, {1, 4, 4, 3}}}),
+            4);
+
+  EXPECT_EQ(StampVersion(BuiltinOperator_CONV_2D, Conv2DOptionsT(),
+                         {{TensorType_INT16, {1, 4, 4, 2}},
+                          {TensorType_INT8, {3, 1, 1, 2}},
+                          {TensorType_INT32, {3}}},
+                         {{TensorType_INT16, {1, 4, 4, 3}}}),
+            8);
+
+  Conv2DOptionsT conv_with_bias_type;
+  conv_with_bias_type.quantized_bias_type = TensorType_INT64;
+  EXPECT_EQ(StampVersion(BuiltinOperator_CONV_2D, conv_with_bias_type,
+                         {{TensorType_INT16, {1, 4, 4, 2}},
+                          {TensorType_INT8, {3, 1, 1, 2}},
+                          {TensorType_INT64, {3}}},
+                         {{TensorType_INT16, {1, 4, 4, 3}}}),
+            8);
+
+  DepthwiseConv2DOptionsT depthwise;
+  depthwise.depth_multiplier = 1;
+  EXPECT_EQ(StampVersion(BuiltinOperator_DEPTHWISE_CONV_2D, depthwise,
+                         {{TensorType_INT16, {1, 4, 4, 2}},
+                          {TensorType_INT8, {1, 1, 1, 2}},
+                          {TensorType_INT64, {2}}},
+                         {{TensorType_INT16, {1, 4, 4, 2}}}),
+            5);
+
+  EXPECT_EQ(
+      StampVersion(BuiltinOperator_FULLY_CONNECTED, FullyConnectedOptionsT(),
+                   {{TensorType_INT16, {1, 4}},
+                    {TensorType_INT8, {3, 4}},
+                    {TensorType_INT64, {3}}},
+                   {{TensorType_INT16, {1, 3}}}),
+      7);
+  // The converter's 16x8 quantizer gives FULLY_CONNECTED an int32 bias without
+  // setting the option.
+  EXPECT_EQ(
+      StampVersion(BuiltinOperator_FULLY_CONNECTED, FullyConnectedOptionsT(),
+                   {{TensorType_INT16, {1, 4}},
+                    {TensorType_INT8, {3, 4}},
+                    {TensorType_INT32, {3}}},
+                   {{TensorType_INT16, {1, 3}}}),
+      11);
+
+  EXPECT_EQ(
+      StampVersion(BuiltinOperator_TRANSPOSE_CONV, TransposeConvOptionsT(),
+                   {{TensorType_INT32, {4}},
+                    {TensorType_INT8, {3, 1, 1, 2}},
+                    {TensorType_INT16, {1, 4, 4, 2}}},
+                   {{TensorType_INT16, {1, 4, 4, 3}}}),
+      3);
+
+  TransposeConvOptionsT transpose_conv_with_bias_type;
+  transpose_conv_with_bias_type.quantized_bias_type = TensorType_INT32;
+  EXPECT_EQ(StampVersion(BuiltinOperator_TRANSPOSE_CONV,
+                         transpose_conv_with_bias_type,
+                         {{TensorType_INT32, {4}},
+                          {TensorType_INT8, {3, 1, 1, 2}},
+                          {TensorType_INT16, {1, 4, 4, 2}},
+                          {TensorType_INT32, {3}}},
+                         {{TensorType_INT16, {1, 4, 4, 3}}}),
+            5);
 }
 
 TEST(OpVersionTest, VersioningFloorDivOperatorTest) {
@@ -948,15 +1435,46 @@ TEST(OpVersionTest, VersioningTransposeConvOperatorTest) {
   };
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
 
+  // 16x8 quantization: the inputs are the output shape, int8 weights and
+  // int16 activations.
   transpose_conv_params = {};
   fake_op_sig = {
       .op = BuiltinOperator_TRANSPOSE_CONV,
       .inputs = CreateOpSignatureTensorSpecs(
-          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8}),
+          std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt8, kTfLiteInt16}),
       .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
       .builtin_data = reinterpret_cast<void*>(&transpose_conv_params),
   };
   transpose_conv_params.quantized_bias_type = kTfLiteInt32;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  transpose_conv_params.quantized_bias_type = kTfLiteInt64;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  // Without the option (the FLOAT32 default of a serialized model), 16x8 is
+  // version 3, the version the first release running it registered.
+  transpose_conv_params.quantized_bias_type = kTfLiteFloat32;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(std::vector<TfLiteType>{
+      kTfLiteInt32, kTfLiteInt8, kTfLiteInt16, kTfLiteInt64});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(std::vector<TfLiteType>{
+      kTfLiteInt32, kTfLiteInt8, kTfLiteInt16, kTfLiteInt32});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt8, kTfLiteInt16});
+  transpose_conv_params.activation = kTfLiteActRelu;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  // A caller that passes no options (no `builtin_data`) leaves the bias type
+  // unset.
+  fake_op_sig = {
+      .op = BuiltinOperator_TRANSPOSE_CONV,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt8, kTfLiteInt16}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(std::vector<TfLiteType>{
+      kTfLiteInt32, kTfLiteInt8, kTfLiteInt16, kTfLiteInt32});
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
 }
 
@@ -1038,6 +1556,24 @@ TEST(OpVersionTest, VersioningDepthwiseConv2DTest) {
   };
   depthwise_conv_params.dilation_width_factor = 1;
   depthwise_conv_params.dilation_height_factor = 1;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  // 16x8 quantization: int16 activations with int8 weights.
+  fake_op_sig = {
+      .op = BuiltinOperator_DEPTHWISE_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt8, kTfLiteInt64}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+      .builtin_data = reinterpret_cast<void*>(&depthwise_conv_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  depthwise_conv_params.dilation_width_factor = 2;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+
+  // Int16 weights match no rule; the signature has a single output.
+  depthwise_conv_params.dilation_width_factor = 1;
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt16});
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
 }
 TEST(OpVersionTest, VersioningTileOperatorTest) {
@@ -1365,6 +1901,73 @@ TEST(OpVersionTest, VersioningBatchMatMulTest) {
   };
   batch_mat_mul_params.asymmetric_quantize_inputs = true;
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  // Sub-byte RHS without N-D block_shape is version 5.
+  for (TfLiteType rhs_type : {kTfLiteInt4, kTfLiteUInt4, kTfLiteInt2}) {
+    batch_mat_mul_params = {};
+    fake_op_sig = {
+        .op = BuiltinOperator_BATCH_MATMUL,
+        .inputs = CreateOpSignatureTensorSpecs(
+            std::vector<TfLiteType>{kTfLiteInt8, rhs_type}),
+        .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
+        .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+    };
+    EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  }
+
+  // N-D blockwise quantized RHS is version 5 regardless of RHS integer type.
+  for (TfLiteType rhs_type : {kTfLiteInt8, kTfLiteUInt8, kTfLiteInt16,
+                              kTfLiteInt4, kTfLiteUInt4, kTfLiteInt2}) {
+    batch_mat_mul_params = {};
+    fake_op_sig = {
+        .op = BuiltinOperator_BATCH_MATMUL,
+        .inputs = CreateOpSignatureTensorSpecs(
+            std::vector<TfLiteType>{kTfLiteInt8, rhs_type}),
+        .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
+        .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+    };
+    fake_op_sig.ext_options.batch_matmul.is_rhs_blockwise_quantized = true;
+    EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  }
+
+  // Raw int32 output with int8 inputs remains version 2.
+  batch_mat_mul_params = {};
+  fake_op_sig = {
+      .op = BuiltinOperator_BATCH_MATMUL,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt8}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt32),
+      .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 2);
+
+  // Static range quantized int8 LHS with float32 or float16 output is
+  // version 6 for both affine and blockwise RHS.
+  for (TfLiteType out_type : {kTfLiteFloat32, kTfLiteFloat16}) {
+    batch_mat_mul_params = {};
+    fake_op_sig = {
+        .op = BuiltinOperator_BATCH_MATMUL,
+        .inputs = CreateOpSignatureTensorSpecs(
+            std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt8}),
+        .outputs = CreateOpSignatureTensorSpecs(out_type),
+        .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+    };
+    EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+
+    for (TfLiteType rhs_type : {kTfLiteInt8, kTfLiteUInt8, kTfLiteInt16,
+                                kTfLiteInt4, kTfLiteUInt4, kTfLiteInt2}) {
+      batch_mat_mul_params = {};
+      fake_op_sig = {
+          .op = BuiltinOperator_BATCH_MATMUL,
+          .inputs = CreateOpSignatureTensorSpecs(
+              std::vector<TfLiteType>{kTfLiteInt8, rhs_type}),
+          .outputs = CreateOpSignatureTensorSpecs(out_type),
+          .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+      };
+      fake_op_sig.ext_options.batch_matmul.is_rhs_blockwise_quantized = true;
+      EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+    }
+  }
 }
 TEST(OpVersionTest, VersioningSquaredDifferenceTest) {
   // Default.
@@ -1419,6 +2022,13 @@ TEST(OpVersionTest, VersioningBroadcastToTest) {
       .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
   };
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
+
+  fake_op_sig = {
+      .op = BuiltinOperator_BROADCAST_TO,
+      .inputs = CreateOpSignatureTensorSpecs(kTfLiteFloat16),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
 }
 
 TEST(OpVersionTest, VersioningGeluTest) {
@@ -1530,6 +2140,18 @@ TEST(OpVersionTest, VersioningCastTest) {
   fake_op_sig.op = BuiltinOperator_CAST;
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt2);
   fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt4);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteUInt4);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt2);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32);
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
 
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
@@ -1537,7 +2159,7 @@ TEST(OpVersionTest, VersioningCastTest) {
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
 
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteUInt4);
-  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32);
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
 
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
@@ -1599,5 +2221,23 @@ TEST(OpVersionTest, VersioningCastTest) {
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
   fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  // Packed -> Float8 stays at v9 (Float8 check precedes the v10 branch).
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt4);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat8E4M3FN);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 9);
+
+  // Packed -> packed casts are not supported by the v10 kernel path.
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt4);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt4);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt4);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteUInt4);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
+
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteInt2);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt4);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 8);
 }
 }  // namespace tflite

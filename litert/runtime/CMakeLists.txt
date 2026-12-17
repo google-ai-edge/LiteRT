@@ -32,6 +32,7 @@ set(LITERT_RUNTIME_SOURCES
     custom_op_dispatcher.cc
     dispatch/dispatch_delegate.cc
     dispatch/dispatch_delegate_kernel.cc
+    dispatch/dispatch_kernel_facade.cc
     dispatch/dispatch_opaque_options.cc
     dispatch/litert_dispatch.cc
     dmabuf_buffer.cc
@@ -47,8 +48,10 @@ set(LITERT_RUNTIME_SOURCES
     litert_cpu_options.cc
     litert_runtime_options.cc
     magic_number_utils.cc
+    model_buffer_writes.cc
     profiler.cc
     profiler_summarizer.cc
+    shape_specialization_utils.cc
     tensor_buffer.cc
     tensor_buffer_registry.cc
     tensor_buffer_requirements.cc
@@ -60,6 +63,10 @@ set(LITERT_RUNTIME_SOURCES
     ${TFLITE_SOURCE_DIR}/profiling/time.cc
 )
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dispatch/fabric/fabric_kernel.cc")
+  list(APPEND LITERT_RUNTIME_SOURCES dispatch/fabric/fabric_kernel.cc)
+endif()
+
 # Runtime library
 add_library(litert_runtime STATIC ${LITERT_RUNTIME_SOURCES})
 
@@ -70,7 +77,36 @@ set(LITERT_PTHREADPOOL_INCLUDE_DIR "${CMAKE_BINARY_DIR}/pthreadpool-source/inclu
 if(APPLE)
   target_sources(litert_runtime PRIVATE metal_info.cc)
 endif()
-target_sources(litert_runtime PRIVATE open_cl_memory.cc open_cl_sync.cc)
+if(LITERT_ENABLE_GPU)
+  target_sources(litert_runtime PRIVATE open_cl_memory.cc open_cl_sync.cc)
+endif()
+if(LITERT_ENABLE_GPU AND NOT APPLE AND NOT LITERT_PLATFORM_WINDOWS)
+  target_sources(litert_runtime PRIVATE
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/data_type.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/gpu_info.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/precision.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/shape.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/util.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/task/buffer_desc.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/task/compiler_options.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/task/profiling_info.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/task/tensor_desc.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/common/task/util.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/buffer.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_command_queue.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_context.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_device.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_event.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_image_format.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_kernel.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_memory.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/cl_program.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/opencl_wrapper.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/tensor.cc
+    ${ml_drift_SOURCE_DIR}/ml_drift/cl/util.cc
+  )
+endif()
+add_dependencies(litert_runtime mldrift_serialization_gen)
 
 # Link Apple frameworks for Metal and OpenGL interop
 if(APPLE)
@@ -87,7 +123,7 @@ target_include_directories(litert_runtime
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${ml_drift_SOURCE_DIR}>
         $<BUILD_INTERFACE:${LITERT_XNNPACK_INCLUDE_DIR}>
         $<BUILD_INTERFACE:${LITERT_PTHREADPOOL_INCLUDE_DIR}>
         $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/opencl_headers>
@@ -107,6 +143,8 @@ target_link_libraries(litert_runtime
         litert_cc_internal
         litert_compiler_plugin
         absl::status
+        absl::status_builder
+        absl::status_macros
         absl::statusor
         absl::strings
         absl::span
@@ -135,5 +173,6 @@ target_compile_definitions(litert_runtime
         $<$<BOOL:${LITERT_PLATFORM_MACOS}>:LITERT_PLATFORM_MACOS>
         $<$<BOOL:${LITERT_PLATFORM_LINUX}>:LITERT_PLATFORM_LINUX>
         $<$<BOOL:${LITERT_PLATFORM_ANDROID}>:LITERT_PLATFORM_ANDROID>
+        $<$<BOOL:${LITERT_PLATFORM_OHOS}>:LITERT_PLATFORM_OHOS>
         $<$<BOOL:${LITERT_PLATFORM_WINDOWS}>:LITERT_PLATFORM_WINDOWS>
 )

@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "litert/c/options/litert_google_tensor_options.h"
@@ -39,12 +40,13 @@
 #include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
-#if LITERT_HAS_DARWINN_OPTIONS_SUPPORT
-#include "litert/vendors/google_tensor/dispatch/google/darwinn_options_utils.h"
-#include "litert/vendors/google_tensor/dispatch/google/litert_darwinn_runtime_options.h"
-#endif  // LITERT_HAS_DARWINN_OPTIONS_SUPPORT
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+#include "litert/c/options/google/litert_google_tensor_privileged_options_type.h"
+#include "litert/vendors/google_tensor/dispatch/google/google_tensor_privileged_options_utils.h"
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
+#include "litert/vendors/google_tensor/dispatch/dispatch_api_utils.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api_features.h"
 
@@ -52,8 +54,8 @@ namespace gt = litert::google_tensor;
 
 namespace {
 std::optional<LiteRtDispatchDeviceContextT::GoogleTensorOptionsData>
-GetGoogleTensorOptions(const LiteRtRuntimeContext* runtime_context,
-                       LiteRtOptions options) {
+ParseGoogleTensorOptions(const LiteRtRuntimeContext* runtime_context,
+                         LiteRtOptions options) {
   if (options == nullptr) return std::nullopt;
   LiteRtOpaqueOptions opaque_opts = nullptr;
   runtime_context->get_opaque_options(options, &opaque_opts);
@@ -85,6 +87,56 @@ GetGoogleTensorOptions(const LiteRtRuntimeContext* runtime_context,
   if (LrtGoogleTensorOptionsGetPerformanceMode(
           google_tensor_options, &performance_mode) == kLiteRtStatusOk) {
     google_tensor_options_data.performance_mode = performance_mode;
+  }
+
+  // Build up the input and output coherency maps.
+  int num_input_entries = 0;
+  if (LrtGoogleTensorOptionsGetNumInputCoherencyEntries(
+          google_tensor_options, &num_input_entries) == kLiteRtStatusOk) {
+    for (int i = 0; i < num_input_entries; ++i) {
+      const char* signature_name = nullptr;
+      const char* tensor_name = nullptr;
+      bool prefer_coherent = false;
+      if (LrtGoogleTensorOptionsGetInputCoherencyEntry(
+              google_tensor_options, i, &signature_name, &tensor_name,
+              &prefer_coherent) == kLiteRtStatusOk) {
+        if (signature_name == nullptr || tensor_name == nullptr) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Ignored input coherency entry %d. signature_name '%s' or"
+                     " tensor_name '%s' is null",
+                     i, signature_name ? signature_name : "<null>",
+                     tensor_name ? tensor_name : "<null>");
+          continue;
+        }
+        google_tensor_options_data.input_coherency_map[{
+            std::string(signature_name), std::string(tensor_name)}] =
+            prefer_coherent;
+      }
+    }
+  }
+  int num_output_entries = 0;
+  if (LrtGoogleTensorOptionsGetNumOutputCoherencyEntries(
+          google_tensor_options, &num_output_entries) == kLiteRtStatusOk) {
+    for (int i = 0; i < num_output_entries; ++i) {
+      const char* signature_name = nullptr;
+      const char* tensor_name = nullptr;
+      bool prefer_coherent = false;
+      if (LrtGoogleTensorOptionsGetOutputCoherencyEntry(
+              google_tensor_options, i, &signature_name, &tensor_name,
+              &prefer_coherent) == kLiteRtStatusOk) {
+        if (signature_name == nullptr || tensor_name == nullptr) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Ignored output coherency entry %d. signature_name '%s' or"
+                     " tensor_name '%s' is null",
+                     i, signature_name ? signature_name : "<null>",
+                     tensor_name ? tensor_name : "<null>");
+          continue;
+        }
+        google_tensor_options_data.output_coherency_map[{
+            std::string(signature_name), std::string(tensor_name)}] =
+            prefer_coherent;
+      }
+    }
   }
 
   return google_tensor_options_data;
@@ -129,21 +181,31 @@ LiteRtStatus LiteRtDispatchDeviceContextT::Create(
 
   // The returned instance must be allocated with `new`, as it will be
   // deallocated via `delete` in `Destroy`.
-  device_context =
+  LiteRtDispatchDeviceContext new_device_context =
       new LiteRtDispatchDeviceContextT(runtime_context, thr_context);
+  absl::Cleanup device_context_cleanup = [new_device_context] {
+    delete new_device_context;
+  };
 
-#if LITERT_HAS_DARWINN_OPTIONS_SUPPORT
-  std::optional<litert::LiteRtDarwinnRuntimeOptionsT> options_data =
-      gt::GetDarwinnOptionsData(runtime_context, options);
-  LITERT_RETURN_IF_ERROR(
-      gt::ApplyDarwinnOptionsToDeviceContext(device_context, options_data));
-  device_context->darwinn_options() = std::move(options_data);
-#endif  // LITERT_HAS_DARWINN_OPTIONS_SUPPORT
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+  std::optional<LrtGoogleTensorPrivilegedOptionsT> options_data =
+      gt::GetGoogleTensorPrivilegedOptionsData(runtime_context, options);
+  LITERT_RETURN_IF_ERROR(gt::ApplyGoogleTensorPrivilegedOptionsToDeviceContext(
+      new_device_context, options_data));
+  new_device_context->SetGoogleTensorPrivilegedOptions(std::move(options_data));
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 
-  device_context->google_tensor_options() =
-      GetGoogleTensorOptions(runtime_context, options);
+  new_device_context->SetGoogleTensorOptions(
+      ParseGoogleTensorOptions(runtime_context, options));
 
+  if (options != nullptr) {
+    new_device_context->SetDispatchDelegateVendorOptions(
+        gt::FindDispatchDelegateVendorOptions(runtime_context, options));
+  }
+
+  std::move(device_context_cleanup).Cancel();
   std::move(thr_context_cleanup).Cancel();
+  device_context = new_device_context;
   return kLiteRtStatusOk;
 }
 
@@ -152,14 +214,6 @@ LiteRtStatus LiteRtDispatchDeviceContextT::Destroy() {
     LITERT_LOG(LITERT_ERROR,
                "Cannot destroy device context with %zu graphs registered",
                registered_graphs_.size());
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
-
-  if (!mmap_regions_.empty()) {
-    LITERT_LOG(LITERT_ERROR,
-               "Cannot destroy device context with %zu mmap'd executable(s) "
-               "still loaded",
-               mmap_regions_.size());
     return kLiteRtStatusErrorRuntimeFailure;
   }
 
@@ -198,6 +252,15 @@ LiteRtStatus LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
   LITERT_RETURN_IF_ERROR(runtime_context_->get_tensor_buffer_offset(
       tensor_buffer, &tensor_buffer_offset));
 
+  if (tensor_buffer_offset > 0 && tensor_buffer_offset >= tensor_buffer_size) {
+    LITERT_LOG(LITERT_ERROR,
+               "Tensor buffer 0x%p offset %zu is out of bounds for tensor "
+               "buffer size %zu",
+               tensor_buffer, tensor_buffer_offset, tensor_buffer_size);
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const size_t offset_adjusted_size = tensor_buffer_size - tensor_buffer_offset;
+
   switch (tensor_buffer_type) {
 #if LITERT_HAS_AHWB_SUPPORT
     case kLiteRtTensorBufferTypeAhwb: {
@@ -208,7 +271,8 @@ LiteRtStatus LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
       GT_LOG_RETURN_IF_SB_ERROR(
           thrRegisterBufferWithOffset(
               thr_context_, kThrBufferTypeAHardwareBuffer, ahwb,
-              tensor_buffer_offset, tensor_buffer_size, &tensor_buffer_handle),
+              tensor_buffer_offset, offset_adjusted_size,
+              &tensor_buffer_handle),
           "Failed to register AHardwareBuffer with SB");
       break;
     }
@@ -223,7 +287,7 @@ LiteRtStatus LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
       GT_LOG_RETURN_IF_SB_ERROR(
           thrRegisterBufferDmaBufWithOffset(
               thr_context_, dmabuf_buffer_fd, tensor_buffer_offset,
-              tensor_buffer_size, &tensor_buffer_handle),
+              offset_adjusted_size, &tensor_buffer_handle),
           "Failed to register dma-buf with SB");
       break;
     }
@@ -234,9 +298,10 @@ LiteRtStatus LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
           tensor_buffer, &host_memory_addr));
 
       GT_LOG_RETURN_IF_SB_ERROR(
-          thrRegisterBufferWithOffset(
-              thr_context_, kThrBufferTypeHostMemory, host_memory_addr,
-              tensor_buffer_offset, tensor_buffer_size, &tensor_buffer_handle),
+          thrRegisterBufferWithOffset(thr_context_, kThrBufferTypeHostMemory,
+                                      host_memory_addr, tensor_buffer_offset,
+                                      offset_adjusted_size,
+                                      &tensor_buffer_handle),
           "Failed to register host memory with SB");
       break;
     }
@@ -267,52 +332,75 @@ LiteRtStatus LiteRtDispatchDeviceContextT::LoadExecutable(
     case kLiteRtDispatchExecutableTypeMlModel:
       thr_type = kThrSqContainerTypeMlModel;
       break;
+    case kLiteRtDispatchExecutableTypeTfliteModel:
+      thr_type = kThrSqContainerTypeTflite;
+      break;
     default:
       LITERT_LOG(LITERT_ERROR, "Invalid executable type %d", type);
       return kLiteRtStatusErrorInvalidArgument;
   }
 
   if (bytecode_buffer.fd >= 0) {
-    const size_t fd_offset =
+    size_t offset =
         bytecode_buffer.alloc_base_file_offset + bytecode_buffer.offset;
+    ExecutableFileCacheKey cache_key{bytecode_buffer.fd, bytecode_buffer.size,
+                                     offset};
+
+    if (auto it = cache_key_to_exec_data_.find(cache_key);
+        it != cache_key_to_exec_data_.end()) {
+      LITERT_LOG(LITERT_INFO,
+                 "Executable file cache hit: fd=%d, size=%zu, offset=%zu",
+                 bytecode_buffer.fd, bytecode_buffer.size, offset);
+
+      it->second.ref_count++;
+      exec_handle = it->second.handle;
+      return kLiteRtStatusOk;
+    }
+
     if (GoogleTensorSouthBoundFeatureSupported(
             GoogleTensorSouthBoundFeature::kSqContainerFdWithOffset)) {
       GT_LOG_RETURN_IF_SB_ERROR(
           thrLoadSqContainerFdWithOffset(
               thr_context_, thr_type, bytecode_buffer.fd, bytecode_buffer.size,
-              fd_offset, /*lazy_loading=*/false, &exec_handle),
+              offset, /*lazy_loading=*/false, &exec_handle),
           "Failed to load SQ container from FD with offset");
-      if (IsTflite(bytecode_buffer.fd, fd_offset)) {
+
+      if (IsTflite(bytecode_buffer.fd, offset)) {
         tflite_executables_.insert(exec_handle);
       }
+
+      cache_key_to_exec_data_.try_emplace(cache_key, exec_handle);
       return kLiteRtStatusOk;
     }
 
     // Old SouthBound, offset == 0: legacy FD entry point handles it directly.
-    if (fd_offset == 0) {
+    if (offset == 0) {
       GT_LOG_RETURN_IF_SB_ERROR(
           thrLoadSqContainerFd(thr_context_, thr_type, bytecode_buffer.fd,
                                bytecode_buffer.size, /*lazy_loading=*/false,
                                &exec_handle),
           "Failed to load SQ container from FD");
+
       if (IsTflite(bytecode_buffer.fd, 0)) {
         tflite_executables_.insert(exec_handle);
       }
+
+      cache_key_to_exec_data_.try_emplace(cache_key, exec_handle);
       return kLiteRtStatusOk;
     }
 
     // Old SouthBound, offset > 0 (e.g. AOT .tflite with embedded DISPATCH_OP):
     // mmap a page-aligned region and load via the pointer-based API.
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    const size_t aligned_offset = fd_offset & ~(page_size - 1);
-    const size_t offset_delta = fd_offset - aligned_offset;
+    const size_t aligned_offset = offset & ~(page_size - 1);
+    const size_t offset_delta = offset - aligned_offset;
     const size_t map_length = bytecode_buffer.size + offset_delta;
     void* mapped = mmap(nullptr, map_length, PROT_READ, MAP_PRIVATE,
                         bytecode_buffer.fd, static_cast<off_t>(aligned_offset));
     if (mapped == MAP_FAILED) {
       LITERT_LOG(LITERT_ERROR,
                  "Failed to mmap SQ bytecode (fd=%d, size=%zu, offset=%zu)",
-                 bytecode_buffer.fd, bytecode_buffer.size, fd_offset);
+                 bytecode_buffer.fd, bytecode_buffer.size, offset);
       return kLiteRtStatusErrorRuntimeFailure;
     }
     absl::Cleanup mmap_cleanup = [mapped, map_length] {
@@ -332,6 +420,8 @@ LiteRtStatus LiteRtDispatchDeviceContextT::LoadExecutable(
 
     mmap_regions_.push_back({exec_handle, mapped, map_length});
     std::move(mmap_cleanup).Cancel();
+
+    cache_key_to_exec_data_.try_emplace(cache_key, exec_handle);
     return kLiteRtStatusOk;
   } else {
     const auto* sq_bytecode =
@@ -359,10 +449,23 @@ bool LiteRtDispatchDeviceContextT::IsTfliteExecutable(
 
 LiteRtStatus LiteRtDispatchDeviceContextT::UnloadExecutable(
     LiteRtDispatchExecutableHandle exec_handle) {
-  tflite_executables_.erase(exec_handle);
+  for (auto it = cache_key_to_exec_data_.begin();
+       it != cache_key_to_exec_data_.end(); ++it) {
+    if (it->second.handle == exec_handle) {
+      if (--(it->second.ref_count) > 0) {
+        return kLiteRtStatusOk;
+      }
+
+      cache_key_to_exec_data_.erase(it);
+      break;
+    }
+  }
+
   GT_LOG_RETURN_IF_SB_ERROR(thrUnloadSqContainer(thr_context_, exec_handle),
                             "Failed to unload SQ container %" PRIu64,
                             exec_handle);
+
+  tflite_executables_.erase(exec_handle);
 
   // Release any mmap'd region associated with this executable.
   for (auto it = mmap_regions_.begin(); it != mmap_regions_.end(); ++it) {
@@ -402,4 +505,20 @@ LiteRtStatus LiteRtDispatchDeviceContextT::AnnotateSystemAttribute(
       thrVendorSetSystemAttributeStr(thr_context_, key, value),
       "Failed to set system attribute %s to %s", key, value);
   return kLiteRtStatusOk;
+}
+
+void LiteRtDispatchDeviceContextT::SetVendorHook(LiteRtHook hook) {
+  vendor_hook_ = hook;
+}
+
+LiteRtHook LiteRtDispatchDeviceContextT::GetVendorHook() const {
+  return vendor_hook_;
+}
+
+void LiteRtDispatchDeviceContextT::SetVendorHookUserData(void* data) {
+  vendor_hook_user_data_ = data;
+}
+
+void* LiteRtDispatchDeviceContextT::GetVendorHookUserData() const {
+  return vendor_hook_user_data_;
 }

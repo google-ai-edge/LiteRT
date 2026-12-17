@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/types/source_location.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/string.h"  // from @flatbuffers
 #include "ml_drift/webgpu/spatial_tensor.h"  // from @ml_drift
@@ -109,6 +110,7 @@ using litert::tensor::PerChannelAffineQuantization;
 using litert::tensor::TensorHandle;
 using litert::tensor::TfLiteMixinTag;
 using litert::tensor::Type;
+using litert::tensor::ZeroPoints;
 
 emscripten::val GetTensorWebGpuBufferId(const TensorHandle& tensor);
 
@@ -239,7 +241,11 @@ emscripten::val GetTensorWebGpuBufferId(const TensorHandle& tensor) {
 // Helper structure for Quantization mapping
 struct JSQuantizationParams {
   std::vector<float> scales;
+  // Integer zero points, empty if there are none or they are floats.
   std::vector<int> zeroPoints;
+  // Float zero points (e.g. -0.5 for centered INT2), empty if there are none
+  // or they are integers.
+  std::vector<float> floatZeroPoints;
   int quantizedDimension;
 };
 
@@ -249,12 +255,16 @@ JSQuantizationParams GetQuantizationParams(const TensorHandle& tensor) {
 
   auto affine_or = quant_ptr->As<PerChannelAffineQuantization>();
   if (affine_or.ok()) {
-    std::vector<int> zero_points_i32(affine_or->zero_points.begin(),
-                                     affine_or->zero_points.end());
-    return JSQuantizationParams{
+    JSQuantizationParams params{
         .scales = affine_or->scales,
-        .zeroPoints = zero_points_i32,
         .quantizedDimension = affine_or->quantized_dimension};
+    if (const auto zps = affine_or->zero_points.Data<int64_t>(); zps.ok()) {
+      params.zeroPoints.assign(zps->begin(), zps->end());
+    } else if (const auto float_zps = affine_or->zero_points.Data<float>();
+               float_zps.ok()) {
+      params.floatZeroPoints = *float_zps;
+    }
+    return params;
   }
   return {};
 }
@@ -840,6 +850,7 @@ EMSCRIPTEN_BINDINGS(litert_tensor_core) {
   value_object<JSQuantizationParams>("QuantizationParams")
       .field("scales", &JSQuantizationParams::scales)
       .field("zeroPoints", &JSQuantizationParams::zeroPoints)
+      .field("floatZeroPoints", &JSQuantizationParams::floatZeroPoints)
       .field("quantizedDimension", &JSQuantizationParams::quantizedDimension);
 
   // Register vectors for shape handling
@@ -993,7 +1004,8 @@ EMSCRIPTEN_BINDINGS(litert_tensor_core) {
             }
 
             auto quant = std::make_shared<PerChannelAffineQuantization>(
-                std::move(scales), std::move(zero_points), quantized_dimension);
+                std::move(scales), ZeroPoints::Int(std::move(zero_points)),
+                quantized_dimension);
             self.SetQuantization(quant);
           }))
       .function("abs", emscripten::optional_override([](TensorHandle& self) {
@@ -1358,7 +1370,7 @@ EMSCRIPTEN_BINDINGS(litert_tensor_core) {
                     stride_h, stride_w,
                     static_cast<::litert::tensor::Padding>(padding), 1, 1,
                     depth_multiplier, ::litert::tensor::kActNone,
-                    std::source_location::current()));
+                    absl::SourceLocation::current()));
               }))
       .function(
           "transposeConv2d",

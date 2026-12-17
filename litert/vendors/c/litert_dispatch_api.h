@@ -15,18 +15,29 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_C_LITERT_DISPATCH_API_H_
 #define ODML_LITERT_LITERT_VENDORS_C_LITERT_DISPATCH_API_H_
 
+#include <assert.h>
 #include <stddef.h>
 
-#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_metrics.h"
 #include "litert/c/litert_model_types.h"
-#include "litert/vendors/c/litert_dispatch.h"
+#include "litert/c/litert_profiler_types.h"
+#include "litert/vendors/c/litert_dispatch.h"  // IWYU pragma: export
 
 #ifdef __cplusplus
 extern "C" {
 #endif  // __cplusplus
+
+// Current ABI version for LiteRT Dispatch interface tables.
+#define LITERT_DISPATCH_ABI_VERSION_MAJOR 1
+#define LITERT_DISPATCH_ABI_VERSION_MINOR 1
+#define LITERT_DISPATCH_ABI_VERSION_PATCH 0
+
+// Dispatch ABI history (minor versions of major 1):
+//   1.1: Appended `device_context_set_model_file` to
+//        `LiteRtDispatchInterface_V1`.
 
 // /////////////////////////////////////////////////////////////////////////////
 
@@ -100,7 +111,6 @@ typedef LiteRtStatus (*LiteRtDispatchDetachOutputT)(
     LiteRtDispatchInvocationContext invocation_context, int graph_output_index,
     LiteRtTensorBufferHandle tensor_buffer_handle);
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
 typedef LiteRtStatus (*LiteRtDispatchAttachEdgeBufferT)(
     LiteRtDispatchInvocationContext invocation_context,
     LiteRtDispatchEdgeId edge_id,
@@ -110,7 +120,6 @@ typedef LiteRtStatus (*LiteRtDispatchDetachEdgeBufferT)(
     LiteRtDispatchInvocationContext invocation_context,
     LiteRtDispatchEdgeId edge_id,
     LiteRtTensorBufferHandle tensor_buffer_handle);
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
 
 typedef LiteRtStatus (*LiteRtDispatchInvokeT)(
     LiteRtDispatchInvocationContext invocation_context);
@@ -136,7 +145,21 @@ typedef LiteRtStatus (*LiteRtDispatchCheckRuntimeCompatibilityT)(
     LiteRtApiVersion api_version, LiteRtEnvironmentOptions env,
     LiteRtOptions options);
 
-typedef struct LiteRtDispatchInterface {
+typedef LiteRtStatus (*LiteRtDispatchGetHooksT)(
+    LiteRtDispatchDeviceContext device_context, LiteRtHook* hook,
+    void** user_data);
+
+typedef LiteRtStatus (*LiteRtDispatchDeviceContextSetExpectedFunctionsT)(
+    LiteRtDispatchDeviceContext device_context,
+    const char* const* function_names, int num_function_names);
+
+typedef LiteRtStatus (*LiteRtDispatchDeviceContextSetModelFileT)(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file);
+
+typedef struct LiteRtDispatchInterface_V1 {
+  LiteRtAbiHeader abi_header;
+
   LiteRtDispatchInitializeT initialize;
   LiteRtDispatchGetVendorIdT get_vendor_id;
   LiteRtDispatchGetBuildIdT get_build_id;
@@ -163,13 +186,22 @@ typedef struct LiteRtDispatchInterface {
   LiteRtDispatchDestroyMetricsT destroy_metrics;
   LiteRtDispatchCheckRuntimeCompatibilityT check_runtime_compatibility;
   LiteRtDispatchInvocationContextSetOptionsT invocation_context_set_options;
+  LiteRtDispatchGetHooksT get_hooks;
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
   // Optional extensions (capability-gated).
   LiteRtDispatchAttachEdgeBufferT attach_edge_buffer;
   LiteRtDispatchDetachEdgeBufferT detach_edge_buffer;
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-} LiteRtDispatchInterface;
+
+  // Optional, may be null.
+  LiteRtDispatchDeviceContextSetExpectedFunctionsT
+      device_context_set_expected_functions;
+
+  // Optional, may be null. Since 1.1.
+  LiteRtDispatchDeviceContextSetModelFileT device_context_set_model_file;
+} LiteRtDispatchInterface_V1;
+
+static_assert(offsetof(LiteRtDispatchInterface_V1, abi_header) == 0,
+              "LiteRtDispatchInterface_V1 abi_header must be at offset 0");
 
 // /////////////////////////////////////////////////////////////////////////////
 
@@ -181,10 +213,15 @@ typedef LiteRtStatus (*LiteRtDispatchInvokeAsyncT)(
     LiteRtDispatchInvocationContext invocation_context, int num_output_events,
     LiteRtEvent* output_events);
 
-typedef struct LiteRtDispatchAsyncInterface {
+typedef struct LiteRtDispatchAsyncInterface_V1 {
+  LiteRtAbiHeader abi_header;
+
   LiteRtDispatchAttachInputEventT attach_input_event;
   LiteRtDispatchInvokeAsyncT invoke_async;
-} LiteRtDispatchAsyncInterface;
+} LiteRtDispatchAsyncInterface_V1;
+
+static_assert(offsetof(LiteRtDispatchAsyncInterface_V1, abi_header) == 0,
+              "LiteRtDispatchAsyncInterface_V1 abi_header must be at offset 0");
 
 // /////////////////////////////////////////////////////////////////////////////
 
@@ -223,7 +260,6 @@ typedef LiteRtStatus (*LiteRtDispatchUnloadExecutableT)(
     LiteRtDispatchDeviceContext device_context,
     LiteRtDispatchExecutableHandle exec_handle);
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
 typedef LiteRtStatus (*LiteRtDispatchGetScratchpadRequirementsT)(
     LiteRtDispatchDeviceContext device_context,
     LiteRtDispatchExecutableHandle exec_handle, const char* function_name,
@@ -233,7 +269,6 @@ typedef LiteRtStatus (*LiteRtDispatchAttachScratchpadBufferT)(
     LiteRtDispatchDeviceContext device_context,
     LiteRtDispatchExecutableHandle exec_handle, const char* function_name,
     LiteRtTensorBufferHandle scratchpad_buffer_handle);
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
 
 typedef LiteRtStatus (*LiteRtDispatchAssignNodeFunctionT)(
     LiteRtDispatchGraph graph, LiteRtDispatchNodeId node_id,
@@ -259,7 +294,9 @@ typedef LiteRtStatus (*LiteRtDispatchAnnotateEdgeT)(
     LiteRtDispatchGraph graph, LiteRtDispatchEdgeId edge_id, const char* key,
     const char* value);
 
-typedef struct LiteRtDispatchGraphInterface {
+typedef struct LiteRtDispatchGraphInterface_V1 {
+  LiteRtAbiHeader abi_header;
+
   LiteRtDispatchGraphCreateT graph_create;
   LiteRtDispatchGraphDestroyT graph_destroy;
   LiteRtDispatchAddNodeT add_node;
@@ -277,52 +314,57 @@ typedef struct LiteRtDispatchGraphInterface {
   LiteRtDispatchInvocationContextCreateFromGraphT
       invocation_context_create_from_graph;
   LiteRtDispatchInvocationContextGetGraphT invocation_context_get_graph;
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
   // Optional extensions (capability-gated).
   LiteRtDispatchGetScratchpadRequirementsT get_scratchpad_requirements;
   LiteRtDispatchAttachScratchpadBufferT attach_scratchpad_buffer;
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-} LiteRtDispatchGraphInterface;
+} LiteRtDispatchGraphInterface_V1;
+
+static_assert(offsetof(LiteRtDispatchGraphInterface_V1, abi_header) == 0,
+              "LiteRtDispatchGraphInterface_V1 abi_header must be at offset 0");
 
 // /////////////////////////////////////////////////////////////////////////////
 
-/// A internal struct that holds pointers to all the Dispatch API functions.
-/// Dispatch Delegate will look up this struct to extract the Dispatch API
-/// functions.
+/// Identifiers for the versioned dispatch interface tables queried via
+/// LiteRtDispatchQueryInterface.
 ///
-/// @note This concrete type is shared between the runtime and the Dispatch
-///     plugin, so it must be ABI stable.
-typedef struct LiteRtDispatchApi {
-  LiteRtApiVersion version;
-  LiteRtDispatchInterface* interface;
-  LiteRtDispatchAsyncInterface* async_interface;
-  LiteRtDispatchGraphInterface* graph_interface;
-  LiteRtCustomTensorBufferHandlersDef* tensor_buffer_handlers_def;
-} LiteRtDispatchApi;
+/// @note This enum is shared across the runtime and dispatch backends, so
+///     enumerator values must remain ABI stable.
+typedef enum {
+  kLiteRtInterfaceBasic = 0,
+  kLiteRtInterfaceAsync = 1,
+  kLiteRtInterfaceGraph = 2,
+  kLiteRtInterfaceCustomTensorBufferHandlers = 3,
+} LiteRtDispatchInterfaceId;
 
-#if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
-    __SIZEOF_POINTER__ == 8
-static_assert(sizeof(LiteRtDispatchApi) == 48,
-              "LiteRtDispatchApi size mismatch");
-static_assert(offsetof(LiteRtDispatchApi, interface) == 16,
-              "LiteRtDispatchApi interface offset mismatch");
-static_assert(offsetof(LiteRtDispatchApi, tensor_buffer_handlers_def) == 40,
-              "LiteRtDispatchApi tensor_buffer_handlers_def offset mismatch");
-#endif  // __cplusplus
+typedef LiteRtStatus (*LiteRtDispatchQueryInterfaceT)(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface);
 
-LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchGetApi(LiteRtDispatchApi* api);
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface);
 
 // Pointer to a statically linked dispatch API implementation.
 // Vendors that are statically linked can set this pointer to their
-// implementation of LiteRtDispatchGetApi during static initialization.
+// implementation of LiteRtDispatchQueryInterface during static initialization.
 // The storage for this pointer is defined in the internal runtime at
 // litert/runtime/dispatch/litert_dispatch.cc.
 // The runtime will invoke this function to get the API instead of loading a
 // dynamic library if it is not null.
-extern LiteRtStatus (*LiteRtStaticLinkedDispatchGetApi)(LiteRtDispatchApi*);
+extern LiteRtStatus (*LiteRtStaticLinkedDispatchQueryInterface)(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface);
 
 #ifdef __cplusplus
 }
+#endif  // __cplusplus
+
+#ifdef __cplusplus
+#include "absl/strings/string_view.h"  // from @com_google_absl
+
+static constexpr absl::string_view kLiteRtDispatchQueryInterface =
+    "LiteRtDispatchQueryInterface";
+
 #endif  // __cplusplus
 
 #endif  // ODML_LITERT_LITERT_VENDORS_C_LITERT_DISPATCH_API_H_

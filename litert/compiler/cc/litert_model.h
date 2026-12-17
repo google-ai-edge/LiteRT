@@ -22,6 +22,7 @@
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
@@ -35,6 +36,7 @@
 namespace litert::compiler {
 
 class Op;
+class Subgraph;
 class Tensor;
 
 class Weights {
@@ -59,6 +61,16 @@ class Weights {
     return absl::MakeSpan(static_cast<const uint8_t*>(addr), size);
   }
 
+  absl::string_view StrView() const {
+    auto bytes = Bytes();
+    return absl::string_view(reinterpret_cast<const char*>(bytes.data()),
+                             bytes.size());
+  }
+
+  LiteRtWeights Get() const { return weights_; }
+  const LiteRtCompilerContext* ctx() const { return ctx_; }
+  const LiteRtCompilerContext* Context() const { return ctx_; }
+
  private:
   const LiteRtCompilerContext* ctx_;
   LiteRtWeights weights_;
@@ -66,10 +78,13 @@ class Weights {
 
 class Tensor {
  public:
+  Tensor() : ctx_(nullptr), tensor_(nullptr) {}
   Tensor(const LiteRtCompilerContext* ctx, LiteRtTensor tensor)
       : ctx_(ctx), tensor_(tensor) {}
 
   LiteRtTensor Get() const { return tensor_; }
+  const LiteRtCompilerContext* ctx() const { return ctx_; }
+  const LiteRtCompilerContext* Context() const { return ctx_; }
 
   absl::string_view Name() const {
     const char* name = "";
@@ -98,10 +113,14 @@ class Tensor {
 
   litert::ElementType ElementType() const {
     auto ranked_type = RankedTensorType();
-    if (!ranked_type.HasValue()) {
-      return litert::ElementType::None;
+    if (ranked_type.HasValue()) {
+      return ranked_type.Value().ElementType();
     }
-    return ranked_type.Value().ElementType();
+    auto unranked_type = UnrankedTensorType();
+    if (unranked_type.HasValue()) {
+      return static_cast<enum ElementType>(unranked_type.Value().element_type);
+    }
+    return litert::ElementType::None;
   }
 
   Expected<LiteRtUnrankedTensorType> UnrankedTensorType() const {
@@ -206,12 +225,78 @@ class Tensor {
     return per_channel_quantization;
   }
 
+  LiteRtQuantizationBlockWise BlockWiseQuantization() const {
+    LiteRtQuantizationBlockWise block_wise_quantization{};
+    if (LITERT_ABI_HAS_API(ctx_, /*req_major=*/1,
+                           get_block_wise_quantization)) {
+      internal::AssertOk(ctx_->get_block_wise_quantization, Get(),
+                         &block_wise_quantization);
+    }
+    return block_wise_quantization;
+  }
+
   struct TensorUse;
   std::vector<TensorUse> Uses() const;
+
+  Expected<Subgraph> GetSubgraph() const;
 
   bool IsSubgraphInput() const {
     auto def_op = DefiningOp();
     return !HasWeights() && !def_op.has_value();
+  }
+
+  /// @brief Returns true if this tensor is an output of the subgraph being
+  /// rewritten by `builder`. Conservatively returns true if the query is
+  /// unsupported or fails.
+  bool IsSubgraphOutput(LiteRtBuilder builder) const {
+    if (!ctx_ ||
+        !LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, is_subgraph_output)) {
+      return true;
+    }
+    bool is_output = true;
+    if (ctx_->is_subgraph_output(builder, tensor_, &is_output) !=
+        kLiteRtStatusOk) {
+      return true;
+    }
+    return is_output;
+  }
+
+  /// @brief Returns true if this tensor is an output of its owning subgraph.
+  /// Returns false for null or unattached/staged tensors, and conservatively
+  /// returns true if the runtime context predates `get_tensor_subgraph` or a
+  /// query fails.
+  bool IsSubgraphOutput() const {
+    if (tensor_ == nullptr) {
+      return false;
+    }
+    if (!LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_tensor_subgraph)) {
+      return true;
+    }
+    LiteRtSubgraph subgraph = nullptr;
+    if (ctx_->get_tensor_subgraph(tensor_, &subgraph) != kLiteRtStatusOk) {
+      return true;
+    }
+    if (subgraph == nullptr) {
+      return false;
+    }
+    if (!ctx_->get_num_subgraph_outputs || !ctx_->get_subgraph_output) {
+      return true;
+    }
+    LiteRtParamIndex num_outputs = 0;
+    if (ctx_->get_num_subgraph_outputs(subgraph, &num_outputs) !=
+        kLiteRtStatusOk) {
+      return true;
+    }
+    for (LiteRtParamIndex i = 0; i < num_outputs; ++i) {
+      LiteRtTensor output = nullptr;
+      if (ctx_->get_subgraph_output(subgraph, i, &output) != kLiteRtStatusOk) {
+        return true;
+      }
+      if (output == tensor_) {
+        return true;
+      }
+    }
+    return false;
   }
 
   uint32_t TensorIndex() const {
@@ -236,11 +321,13 @@ class Tensor {
 
 class Op {
  public:
+  Op() : ctx_(nullptr), op_(nullptr) {}
   Op(const LiteRtCompilerContext* ctx, LiteRtOp op) : ctx_(ctx), op_(op) {}
 
   LiteRtOp Get() const { return op_; }
 
   const LiteRtCompilerContext* ctx() const { return ctx_; }
+  const LiteRtCompilerContext* Context() const { return ctx_; }
 
   LiteRtOpCode Code() const {
     LiteRtOpCode opcode = kLiteRtOpCodeTflCustom;
@@ -248,6 +335,19 @@ class Op {
       internal::AssertOk(ctx_->get_op_code, op_, &opcode);
     }
     return opcode;
+  }
+
+  std::optional<Tensor> Input(size_t index) const {
+    LiteRtParamIndex num_inputs = 0;
+    if (ctx_ && ctx_->get_num_op_inputs) {
+      internal::AssertOk(ctx_->get_num_op_inputs, op_, &num_inputs);
+    }
+    if (index >= num_inputs) return std::nullopt;
+    LiteRtTensor input = nullptr;
+    if (ctx_ && ctx_->get_op_input) {
+      internal::AssertOk(ctx_->get_op_input, op_, index, &input);
+    }
+    return Tensor(ctx_, input);
   }
 
   std::vector<Tensor> Inputs() const {
@@ -265,6 +365,19 @@ class Op {
       inputs.emplace_back(ctx_, input);
     }
     return inputs;
+  }
+
+  std::optional<Tensor> Output(size_t index) const {
+    LiteRtParamIndex num_outputs = 0;
+    if (ctx_ && ctx_->get_num_op_outputs) {
+      internal::AssertOk(ctx_->get_num_op_outputs, op_, &num_outputs);
+    }
+    if (index >= num_outputs) return std::nullopt;
+    LiteRtTensor output = nullptr;
+    if (ctx_ && ctx_->get_op_output) {
+      internal::AssertOk(ctx_->get_op_output, op_, index, &output);
+    }
+    return Tensor(ctx_, output);
   }
 
   std::vector<Tensor> Outputs() const {
@@ -309,6 +422,9 @@ class Op {
 
   bool Is(LiteRtOpCode code) const { return Code() == code; }
 
+  bool operator==(const Op& other) const { return op_ == other.op_; }
+  bool operator!=(const Op& other) const { return op_ != other.op_; }
+
  private:
   const LiteRtCompilerContext* ctx_;
   LiteRtOp op_;
@@ -352,6 +468,18 @@ class Subgraph {
       : ctx_(ctx), subgraph_(subgraph) {}
 
   LiteRtSubgraph Get() const { return subgraph_; }
+  const LiteRtCompilerContext* ctx() const { return ctx_; }
+  const LiteRtCompilerContext* Context() const { return ctx_; }
+
+  /// @brief Returns the subgraph's name. Returns an empty string if the
+  /// subgraph has no name or the compiler context cannot report it.
+  absl::string_view Name() const {
+    const char* name = "";
+    if (LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_subgraph_name)) {
+      internal::AssertOk(ctx_->get_subgraph_name, subgraph_, &name);
+    }
+    return absl::string_view(name);
+  }
 
   std::vector<Tensor> Inputs() const {
     LiteRtParamIndex num_inputs = 0;
@@ -405,10 +533,29 @@ class Subgraph {
     return ops;
   }
 
+  bool operator==(const Subgraph& other) const {
+    return subgraph_ == other.subgraph_;
+  }
+  bool operator!=(const Subgraph& other) const {
+    return subgraph_ != other.subgraph_;
+  }
+
  private:
   const LiteRtCompilerContext* ctx_;
   LiteRtSubgraph subgraph_;
 };
+
+inline Expected<Subgraph> Tensor::GetSubgraph() const {
+  if (!LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_tensor_subgraph)) {
+    return Unexpected(kLiteRtStatusErrorWrongVersion);
+  }
+  LiteRtSubgraph subgraph = nullptr;
+  LITERT_RETURN_IF_ERROR(ctx_->get_tensor_subgraph(tensor_, &subgraph));
+  if (subgraph == nullptr) {
+    return Unexpected(kLiteRtStatusErrorNotFound);
+  }
+  return Subgraph(ctx_, subgraph);
+}
 
 class Model {
  public:
@@ -440,6 +587,9 @@ class Model {
   const LiteRtCompilerContext* ctx_;
   LiteRtModel model_;
 };
+
+using OpInputs = std::vector<Tensor>;
+using OpOutputs = std::vector<Tensor>;
 
 }  // namespace litert::compiler
 

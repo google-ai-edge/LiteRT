@@ -48,32 +48,22 @@ IS_X86_ARCHITECTURE = platform.machine() in ('x86_64', 'AMD64', 'i386', 'i686')
 
 # --- Configuration for OpenVINO NPU Compiler Download ---
 #
-# Must match the OpenVINO build pinned in third_party/intel_openvino/
-# openvino.bzl. That workspace file pins the OpenVINO SDK used to compile
-# the Intel OV compiler plugin and dispatch library at build time; the
-# archive URL below pins the matching toolkit build from which we extract
-# the NPU compiler shared library at pip install time. OpenVINO's build
-# number (the numeric segment in `2026.2.0-21820-<commit>/`) uniquely
-# identifies a build — ci/check_openvino_version_sync.py enforces that
-# this file and openvino.bzl pin the same one.
+# The archive URLs and PyPI version below are baked in at sdist-build time
+# (see ci/tools/python/vendor_sdk/sdist_wrapper.py's `--substitution`
+# handling, wired up in ci/tools/python/vendor_sdk/intel/BUILD) from the
+# single source of truth, third_party/intel_openvino/openvino_version.bzl.
+# That file also pins the OpenVINO SDK used to compile the Intel OV
+# compiler plugin and dispatch library at Bazel build time, so the two are
+# always in sync. To bump the OpenVINO build or switch release/nightly
+# channel, run `python ci/tools/update_openvino_version.py`; do not
+# hand-edit this file or openvino_version.bzl.
 #
 # install_requires pins the matching PyPI `openvino` wheel by PEP 440
-# version string (date-stamped, e.g. `2026.2.0.dev20260506`). PyPI does
-# not allow direct-URL dependencies in hosted packages, so users need
+# version string. Release versions (e.g. `2026.3.1`) are on PyPI directly;
+# nightly versions (date-stamped, e.g. `2026.4.0.dev20260826`) require
 # `--extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly`
 # at install time to locate the nightly wheel.
-# LINT.IfChange(wheel_openvino_sdk_version)
-_OV_BUILD_NUMBER = '21820'
-_OV_COMMIT = '9a25caa5a15'
-_OV_PEP440_VERSION = '2026.2.0.dev20260506'
-_OV_ARCHIVE_DIR = f'2026.2.0-{_OV_BUILD_NUMBER}-{_OV_COMMIT}'
-_OV_BASE_URL = (
-    'https://storage.openvinotoolkit.org/repositories/openvino/packages/nightly'
-    f'/{_OV_ARCHIVE_DIR}'
-)
-# LINT.ThenChange(
-#   ../../../../../third_party/intel_openvino/openvino.bzl:openvino_packages,
-# )
+_OV_PEP440_VERSION = '{{ OPENVINO_PEP440_VERSION }}'
 
 # Archive -> list of members to extract. OpenVINO 2026.2 split the NPU VCL
 # adapter out of libopenvino_intel_npu_compiler.{so,dll}: the `_compiler_loader`
@@ -111,21 +101,15 @@ _WINDOWS_MEMBERS = (
 
 _ARCHIVES = {
     'ubuntu22': {
-        'url': (
-            f'{_OV_BASE_URL}/openvino_toolkit_ubuntu22_{_OV_PEP440_VERSION}_x86_64.tgz'
-        ),
+        'url': '{{ OPENVINO_UBUNTU22_URL }}',
         'members': _LINUX_MEMBERS,
     },
     'ubuntu24': {
-        'url': (
-            f'{_OV_BASE_URL}/openvino_toolkit_ubuntu24_{_OV_PEP440_VERSION}_x86_64.tgz'
-        ),
+        'url': '{{ OPENVINO_UBUNTU24_URL }}',
         'members': _LINUX_MEMBERS,
     },
     'windows': {
-        'url': (
-            f'{_OV_BASE_URL}/openvino_toolkit_windows_{_OV_PEP440_VERSION}_x86_64.zip'
-        ),
+        'url': '{{ OPENVINO_WINDOWS_URL }}',
         'members': _WINDOWS_MEMBERS,
     },
 }
@@ -354,6 +338,35 @@ def _download_and_extract_compiler(target_dir: str) -> None:
       )
 
 
+def _download_litert_prebuilts(*unused_args):  # {{ LITERT_PREBUILTS_HELPER }}
+  raise NotImplementedError
+
+
+def _prebuilt_members() -> dict[str, str]:
+  """Returns the LiteRT Intel prebuilt files needed for the current host."""
+  if platform.machine() not in ('x86_64', 'AMD64'):
+    return {}
+  if IS_LINUX:
+    return {
+        'linux_x86_64/libLiteRtCompilerPlugin_IntelOpenvino.so': (
+            'ai_edge_litert_sdk_intel/vendors/intel_openvino/compiler/libLiteRtCompilerPlugin_IntelOpenvino.so'
+        ),
+        'linux_x86_64/libLiteRtDispatch_IntelOpenvino.so': (
+            'ai_edge_litert_sdk_intel/vendors/intel_openvino/dispatch/libLiteRtDispatch_IntelOpenvino.so'
+        ),
+    }
+  if IS_WINDOWS:
+    return {
+        'windows_x86_64/LiteRtCompilerPlugin_IntelOpenvino.dll': (
+            'ai_edge_litert_sdk_intel/vendors/intel_openvino/compiler/LiteRtCompilerPlugin_IntelOpenvino.dll'
+        ),
+        'windows_x86_64/LiteRtDispatch_IntelOpenvino.dll': (
+            'ai_edge_litert_sdk_intel/vendors/intel_openvino/dispatch/LiteRtDispatch_IntelOpenvino.dll'
+        ),
+    }
+  return {}
+
+
 class CustomBuildPy(_build_py):
   """Runs the NPU compiler download as part of build_py."""
 
@@ -363,6 +376,9 @@ class CustomBuildPy(_build_py):
       print('SKIP_SDK_DOWNLOAD set; skipping NPU compiler download.')
     else:
       _download_and_extract_compiler(_TARGET_DIR)
+    # LiteRT's own plugin/dispatch libraries are fetched even with
+    # SKIP_SDK_DOWNLOAD (which only skips the vendor SDK).
+    _download_litert_prebuilts(PACKAGE_VERSION, _prebuilt_members())
     super().run()
 
 
@@ -372,7 +388,7 @@ setuptools.setup(
     description='Intel OpenVINO SDK for AI Edge LiteRT',
     long_description='Intel OpenVINO SDK for AI Edge LiteRT.',
     long_description_content_type='text/markdown',
-    url='https://www.tensorflow.org/lite/',
+    url='https://developers.google.com/edge/litert',
     author='Google AI Edge Authors',
     author_email='packages@tensorflow.org',
     license='Apache 2.0',
@@ -386,7 +402,6 @@ setuptools.setup(
         'Intended Audience :: Science/Research',
         'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
         'Programming Language :: Python :: 3.12',
         'Programming Language :: Python :: 3.13',
@@ -400,7 +415,7 @@ setuptools.setup(
     ],
     packages=['ai_edge_litert_sdk_intel'],
     package_dir={'ai_edge_litert_sdk_intel': 'ai_edge_litert_sdk_intel'},
-    python_requires='>=3.10',
+    python_requires='>=3.11',
     install_requires=[f'openvino=={_OV_PEP440_VERSION}'],
     cmdclass={
         'build_py': CustomBuildPy,

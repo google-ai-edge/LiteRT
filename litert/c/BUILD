@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: Apache-2.0
+#
 
-load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@build_bazel_rules_apple//apple:ios.bzl", "ios_framework", "ios_unit_test")
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_dylib")
 
@@ -32,12 +35,13 @@ load(
     "export_lrt_tflite_runtime_linkopt",
     "export_lrt_tflite_runtime_script",
     "litert_c_api_library",
+    "litert_size_tracking_target",
 )
 load(
     "//litert/build_common:special_rule.bzl",
+    "exclude_wasm_target_compatible_with",
     "exclude_windows_target_compatible_with",
     "get_compatible_with_portable",
-    "gles_deps",
     "gles_headers",
     "gles_linkopts",
     "litert_android_linkopts",
@@ -138,6 +142,7 @@ cc_test(
     name = "litert_metrics_test",
     srcs = ["litert_metrics_test.cc"],
     deps = [
+        ":litert_any",
         ":litert_common",
         ":litert_metrics",
         "@com_google_googletest//:gtest_main",
@@ -151,11 +156,13 @@ litert_c_api_library(
     header_deps = [":litert_environment_options_header"],
     header_kwargs = {"compatible_with": get_compatible_with_portable()},
     impl_deps = [
+        ":litert_any",
         ":litert_environment_options",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_runtime_c_api",
         "//litert/cc:litert_macros",
         "//litert/core:environment",
         "//litert/runtime/accelerators:auto_registration",
@@ -196,6 +203,8 @@ cc_test(
         ":litert_common",
         ":litert_environment",
         ":litert_environment_options",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
         "//litert/core:environment_options",
         "//litert/test:matchers",
         "@com_google_googletest//:gtest_main",
@@ -351,8 +360,12 @@ litert_c_api_library(
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_macros",
         "//litert/runtime:event",
-        "//tflite/delegates/gpu/cl:opencl_wrapper",
-    ],
+    ] + select({
+        "//litert/build_common:build_include_gpu_enabled": [
+            "@ml_drift//ml_drift/cl:opencl_wrapper",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         ":litert_common",
         ":litert_event_type",
@@ -418,7 +431,7 @@ litert_c_api_library(
         "//litert/runtime:tensor_buffer_requirements",
         "@opencl_headers",
         ":litert_tensor_buffer_requirements_impl",
-    ] + gles_deps(),
+    ],
     linkopts = litert_android_linkopts() + gles_linkopts() + litert_metal_linkopts(),
     deps = [
         ":litert_common",
@@ -449,12 +462,13 @@ litert_c_api_library(
 cc_test(
     name = "litert_tensor_buffer_test",
     srcs = ["litert_tensor_buffer_test.cc"],
-    tags = ["requires-gpu-nvidia"],
     deps = [
         ":litert_any",
         ":litert_common",
+        ":litert_custom_tensor_buffer",
         ":litert_environment",
         ":litert_environment_options",
+        ":litert_model_types",
         ":litert_platform_support",
         ":litert_tensor_buffer",
         ":litert_tensor_buffer_types",
@@ -471,7 +485,9 @@ cc_test(
 # cc_test(
 #     name = "litert_tensor_buffer_cl_test",
 #     srcs = ["litert_tensor_buffer_cl_test.cc"],
-#     tags = ["requires-gpu-nvidia"],
+#     tags = [
+#         "requires-gpu-sm90",  # OpenCL/MIG-compatible
+#     ],
 #     deps = [
 #         ":litert_any",
 #         ":litert_common",
@@ -490,7 +506,7 @@ cc_test(
 #         "//litert/cc:litert_any",
 #         "//litert/cc:litert_layout",
 #         "//litert/test:matchers",
-#         "//third_party/odml/litert/ml_drift/delegate:buffer_handler_opencl",
+#         "//ml_drift_delegate/delegate:buffer_handler_opencl",
 #     ],
 # )
 #
@@ -498,20 +514,24 @@ cc_test(
 #     name = "litert_tensor_buffer_test_custom",
 #     srcs = ["litert_tensor_buffer_test.cc"],
 #     defines = ["LITERT_CUSTOM_TENSOR_BUFFER_TEST=1"],
-#     tags = ["requires-gpu-nvidia"],
+#     env = {
+#         "LITERT_DISABLE_OPENCL": "1",
+#         "LITERT_DISABLE_OPENGL": "1",
+#     },
+#     tags = [
+#         "requires-gpu-sm90-full",  # Vulkan/WebGPU: no driver on MIG
+#     ],
 #     deps = [
 #         ":litert_any",
 #         ":litert_common",
+#         ":litert_custom_tensor_buffer",
 #         ":litert_environment",
 #         ":litert_environment_options",
+#         ":litert_model_types",
 #         ":litert_platform_support",
 #         ":litert_tensor_buffer",
 #         ":litert_tensor_buffer_types",
 #         "@com_google_googletest//:gtest_main",
-#         "@ml_drift//ml_drift/cl:cl_command_queue",
-#         "@ml_drift//ml_drift/cl:cl_context",
-#         "@ml_drift//ml_drift/cl:environment",
-#         "@ml_drift//ml_drift/cl:opencl_wrapper",
 #         "@ml_drift//ml_drift/syrtis:environment",
 #         "@ml_drift//ml_drift/syrtis:vulkan_wrapper",
 #         "@ml_drift//ml_drift/webgpu:environment",
@@ -520,10 +540,9 @@ cc_test(
 #         "//litert/cc:litert_layout",
 #         "//litert/runtime:event",
 #         "//litert/test:matchers",
-#         "//third_party/odml/litert/ml_drift/delegate:buffer_handler_opencl",
-#         "//third_party/odml/litert/ml_drift/delegate:buffer_handler_vulkan",
-#         "//third_party/odml/litert/ml_drift/delegate:buffer_handler_webgpu",
-#         "//third_party/odml/litert/ml_drift/delegate:shared_vulkan_env",
+#         "//ml_drift_delegate/delegate:buffer_handler_vulkan",
+#         "//ml_drift_delegate/delegate:buffer_handler_webgpu",
+#         "//ml_drift_delegate/delegate:shared_vulkan_env",
 #         "//third_party/vulkan_loader",
 #     ],
 # )
@@ -542,10 +561,22 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "litert_op_resolver",
+    hdrs = ["litert_op_resolver.h"],
+    compatible_with = get_compatible_with_portable(),
+)
+
 litert_c_api_library(
     name = "litert_options",
     srcs = ["litert_options.cc"],
     hdrs = ["litert_options.h"],
+    copts = select({
+        "//litert/build_common:litert_disable_cpu": [
+            "-DLITERT_DISABLE_CPU",
+        ],
+        "//conditions:default": [],
+    }),
     # We want `compatible_with = get_compatible_with_portable()` only
     # for the header target, not for the impl target, to avoid having
     # to propagage similar `compatible_with` declarations into all the
@@ -560,6 +591,7 @@ litert_c_api_library(
     deps = [
         ":litert_common",
         ":litert_custom_op_kernel",
+        ":litert_op_resolver",
     ],
 )
 
@@ -568,6 +600,7 @@ cc_test(
     srcs = ["litert_options_test.cc"],
     deps = [
         ":litert_common",
+        ":litert_op_resolver",
         ":litert_opaque_options",
         ":litert_options",
         "//litert/cc:litert_expected",
@@ -622,14 +655,18 @@ cc_test(
         ":litert_environment_options",
         ":litert_layout",
         ":litert_model",
+        ":litert_op_resolver",
         ":litert_options",
         ":litert_tensor_buffer",
+        ":litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
         "//litert/test:common",
         "//litert/test:matchers",
         "//litert/test:simple_model",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
@@ -643,16 +680,25 @@ cc_test(
         "//litert/test:testdata/dynamic_add_model.tflite",
         "//litert/test:testdata/simple_model.tflite",
     ],
+    tags = [
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
     deps = [
         ":litert_common",
         ":litert_environment_options",
+        ":litert_op_resolver",
         ":litert_runtime_c_api_shared_lib",
+        ":litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
         "//litert/test:common",
         "//litert/test:matchers",
         "//litert/test:simple_model",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
@@ -701,10 +747,18 @@ cc_library(
     deps = [":litert_common"],
 )
 
+cc_library(
+    name = "litert_profiler_types",
+    hdrs = ["litert_profiler_types.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [":litert_common"],
+)
+
 litert_c_api_library(
     name = "litert_profiler",
     srcs = ["litert_profiler.cc"],
     hdrs = ["litert_profiler.h"],
+    header_kwargs = {"compatible_with": get_compatible_with_portable()},
     impl_deps = [
         "//litert/cc:litert_macros",
         "//litert/runtime:compiled_model",
@@ -719,6 +773,7 @@ litert_c_api_library(
 cc_library(
     name = "litert_profiler_event",
     hdrs = ["litert_profiler_event.h"],
+    compatible_with = get_compatible_with_portable(),
 )
 
 cc_test(
@@ -763,6 +818,7 @@ cc_test(
         "//litert/cc:litert_buffer_ref",
         "//litert/core/model",
         "//litert/core/model:buffer_manager",
+        "//litert/core/util:flatbuffer_tools",
         "//litert/test:matchers",
         "//tflite/converter/schema:schema_fbs",
         "@com_google_absl//absl/strings:string_view",
@@ -779,6 +835,21 @@ filegroup(
     ],
     visibility = ["//litert/core/model:__pkg__"],
 )
+
+# copybara:uncomment_begin(google-only)
+# # Wrap the select() in a cc_library so LITERT_C_API_COMMON_DEPS stays a plain
+# # list (OSS rules_apple macos_dylib calls list(deps) at package load time).
+# cc_library(
+#     name = "litert_google_tensor_privileged_options_for_c_api",
+#     visibility = ["//visibility:private"],
+#     deps = select({
+#         "//litert:build_for_3p": [],
+#         "//conditions:default": [
+#             "//litert/c/options/google:litert_google_tensor_privileged_options",
+#         ],
+#     }),
+# )
+# copybara:uncomment_end
 
 # Collection of all C API targets.
 LITERT_C_API_COMMON_DEPS = [
@@ -797,16 +868,18 @@ LITERT_C_API_COMMON_DEPS = [
     ":litert_op_options",
     ":litert_opaque_options_impl",
     ":litert_profiler_impl",
-    ":litert_builder",
+    ":litert_builder_impl",
     ":litert_tensor_buffer_impl",
     "//litert/c/internal:litert_accelerator_registration",
-    "//litert/c/internal:litert_accelerator",
+    "//litert/c/internal:litert_accelerator_impl",
     "//litert/c/internal:litert_dispatch_delegate",
     "//litert/c/internal:litert_external_litert_buffer_context",
     "//litert/c/internal:litert_logging",
+    "//litert/c/internal:litert_runtime_api_export",
     "//litert/c/internal:litert_tensor_buffer_registry",
     "//litert/c/options:litert_cpu_options",
-    # copybara:uncomment "//litert/c/options/google:litert_darwinn_runtime_options",
+    "//litert/c/options:litert_apple_coreai_options",
+    "//litert/c/options:litert_arm_vulkan_ml_options",
     "//litert/c/options:litert_google_tensor_options_type",
     "//litert/c/options:litert_google_tensor_options",
     "//litert/c/options:litert_gpu_options",
@@ -814,6 +887,9 @@ LITERT_C_API_COMMON_DEPS = [
     "//litert/c/options:litert_qualcomm_options",
     "//litert/c/options:litert_intel_openvino_options",
     "//litert/c/options:litert_samsung_options",
+    # copybara:uncomment_begin(google-only)
+    # ":litert_google_tensor_privileged_options_for_c_api",
+    # copybara:uncomment_end
 ]
 
 LITERT_RUNTIME_C_API_DARWIN_FORCE_LINKOPTS = [
@@ -833,6 +909,7 @@ cc_test(
     linkopts = ["-ldl"],
     deps = LITERT_C_API_COMMON_DEPS + [
         ":litert_profiler_event",
+        "//litert/c/internal:litert_runtime_builtin_header",
         "//litert/c/internal:litert_runtime_context_testonly",
         "//litert/c/options:litert_compiler_options",
         "//litert/c/options:litert_runtime_options",
@@ -846,7 +923,16 @@ cc_library(
     linkopts = select({
         "//litert:macos": [],
         "//litert:ios": [],
-        "//conditions:default": ["-Wl,--undefined-glob=LiteRt*"],
+        "//conditions:default": [
+            "-Wl,--undefined-glob=LiteRt*",
+            "-Wl,--undefined=kLiteRtRuntimeBuiltin",
+            "-Wl,--undefined-glob=TfLiteFloatArray*",
+            "-Wl,--undefined-glob=TfLiteIntArray*",
+            "-Wl,--undefined-glob=TfLiteOpaque*",
+            "-Wl,--undefined-glob=TfLiteOperator*",
+            "-Wl,--undefined=TfLiteQuantizationTypeGetName",
+            "-Wl,--undefined=TfLiteTypeGetName",
+        ],
     }),
     deps = LITERT_C_API_COMMON_DEPS,
 )
@@ -856,12 +942,21 @@ cc_shared_library(
     name = "litert_runtime_c_api_so",
     additional_linker_inputs = export_lrt_runtime_only_script(),
     shared_lib_name = "libLiteRt.so",
-    target_compatible_with = exclude_windows_target_compatible_with(),
+    target_compatible_with = exclude_windows_target_compatible_with() +
+                             exclude_wasm_target_compatible_with(),
     user_link_flags = export_lrt_runtime_only_linkopt() + select({
         "//litert:macos": ["-Wl,-install_name,@rpath/libLiteRt.so"],
+        "//litert:ios": ["-Wl,-install_name,@rpath/libLiteRt.so"],
         "//conditions:default": ["-Wl,-soname=libLiteRt.so"],
     }) + litert_android_linkopts(),
     deps = [":litert_runtime_c_api_so_shim"],
+)
+
+# Size-tracking variant of libLiteRt.so for WeightWatcher (litert.blueprint).
+# Not for distribution; see litert_size_tracking_target.
+litert_size_tracking_target(
+    name = "litert_runtime_c_api_so_ww",
+    target = ":litert_runtime_c_api_so",
 )
 
 sh_test(
@@ -871,6 +966,62 @@ sh_test(
         "litert_runtime_c_api_so_symbols.txt",
         ":libLiteRt.so",
     ],
+    tags = [
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+)
+
+# Unstripped binary linking all LiteRt* C API and Lrt* option entrypoints,
+# used for symbol leak testing.
+cc_binary(
+    name = "litert_runtime_for_symbol_test",
+    testonly = True,
+    srcs = ["litert_c_api_common_test.c"],
+    copts = ["--std=c11"],
+    features = ["-legacy_whole_archive"],
+    linkopts = select({
+        "//litert:macos": [],
+        "//litert:ios": [],
+        "//litert:windows": [],
+        "//conditions:default": [
+            "-Wl,--gc-sections",
+            "-Wl,--as-needed",
+            "-Wl,--undefined-glob=LiteRt*",
+            "-Wl,--undefined-glob=Lrt*",
+            "-Wl,--undefined=kLiteRtRuntimeBuiltin",
+            "-Wl,--export-dynamic-symbol=LiteRt*",
+            "-Wl,--export-dynamic-symbol=Lrt*",
+            "-Wl,--export-dynamic-symbol=kLiteRtRuntimeBuiltin",
+        ],
+    }) + litert_android_linkopts(),
+    linkstatic = 1,
+    # copybara:uncomment malloc = "//base:system_malloc",
+    deps = LITERT_C_API_COMMON_DEPS + [
+        ":litert_profiler_event",
+        "//litert/c/internal:litert_runtime_builtin_header",
+        "//litert/c/internal:litert_runtime_context_testonly",
+        "//litert/c/options:litert_compiler_options",
+        "//litert/c/options:litert_runtime_options",
+        "//litert/c/options:litert_webnn_options",
+    ],
+)
+
+sh_test(
+    name = "litert_runtime_symbol_test",
+    srcs = ["//litert/test:litert_runtime_symbol_test.sh"],
+    args = [
+        "$(rootpath :litert_runtime_for_symbol_test)",
+    ],
+    data = [
+        ":litert_runtime_for_symbol_test",
+    ],
+    tags = [
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
 )
 
 macos_dylib(
@@ -878,6 +1029,7 @@ macos_dylib(
     exported_symbols_lists = export_lrt_runtime_only_script(),
     linkopts = [
         "-install_name @rpath/libLiteRt.dylib",
+        "-headerpad_max_install_names",
     ] + LITERT_RUNTIME_C_API_DARWIN_FORCE_LINKOPTS,
     minimum_os_version = LITERT_MIN_MACOS_VERSION,
     deps = LITERT_C_API_COMMON_DEPS,
@@ -898,11 +1050,14 @@ ios_framework(
         "iphone",
         "ipad",
     ],
+    # copybara:uncomment google_create_srl_bindings_module = False,
     infoplists = ["LiteRtInfo.plist"],
     linkopts = [
         "-install_name @rpath/libLiteRt.dylib",
+        "-headerpad_max_install_names",
     ] + LITERT_RUNTIME_C_API_DARWIN_FORCE_LINKOPTS,
     minimum_os_version = LITERT_MIN_IOS_VERSION,
+    tags = ["notap"],
     deps = LITERT_C_API_COMMON_DEPS,
 )
 
@@ -941,33 +1096,9 @@ cc_import(
     target_compatible_with = ["@platforms//os:windows"],
 )
 
-genrule(
-    name = "litert_runtime_c_api_exe_interface_lib",
-    srcs = [":windows_exported_symbols.def"],
-    outs = ["litert_runtime_c_api_exe_import.lib"],
-    # Prepend LIBRARY name before building the import library.
-    cmd = "echo 'LIBRARY litert_lm_main.exe' > $(RULEDIR)/def.tmp; " +
-          "cat $(SRCS) >> $(RULEDIR)/def.tmp; " +
-          "$(AR) /def:$(RULEDIR)/def.tmp /out:$(OUTS) /machine:x64; " +
-          "rm $(RULEDIR)/def.tmp",
-    tags = ["manual"],
-    toolchains = ["@bazel_tools//tools/cpp:toolchain_type"],
-)
-
-# Import library to resolve symbols in executables.
-cc_import(
-    name = "litert_runtime_c_api_exe_import",
-    interface_library = ":litert_runtime_c_api_exe_interface_lib",
-    system_provided = True,
-    target_compatible_with = ["@platforms//os:windows"],
-)
-
 alias(
     name = "litert_runtime_c_api_import",
-    actual = select({
-        ":resolve_symbols_in_exec": ":litert_runtime_c_api_exe_import",
-        "//conditions:default": ":litert_runtime_c_api_dll_import",
-    }),
+    actual = ":litert_runtime_c_api_dll_import",
 )
 
 exports_files(srcs = ["windows_exported_symbols.def"])
@@ -996,16 +1127,19 @@ cc_shared_library(
     additional_linker_inputs = export_lrt_tflite_runtime_script(),
     shared_lib_name = "libLiteRt.so",
     tags = ["manual"],  # To prevent build together with `litert_runtime_c_api_so`.
-    target_compatible_with = exclude_windows_target_compatible_with(),
+    target_compatible_with = exclude_windows_target_compatible_with() +
+                             exclude_wasm_target_compatible_with(),
     user_link_flags = export_lrt_tflite_runtime_linkopt() + litert_android_linkopts(),
     deps = [":litert_tflite_runtime_c_api_so_shim"],
 )
 
 SELECT_LITERT_RUNTIME_C_API_SHARED_LIB = select({
-    ":resolve_symbols_in_exec": [],
     "//litert:ios": [":litert_runtime_c_api_dylib"],
     "//litert:macos": [":litert_runtime_c_api_dylib"],
     "//litert:windows": [],
+    # The Emscripten toolchain can't emit a shared library; wasm clients link
+    # the LiteRT runtime statically.
+    "//litert:emscripten": [],
     "//conditions:default": [":litert_runtime_c_api_so"],
 })
 
@@ -1016,34 +1150,13 @@ filegroup(
     visibility = ["//litert:litert_public"],
 )
 
-# Config for LiteRT client executables to export LiteRt* symbols and let accelerator shared libs
-config_setting(
-    name = "resolve_symbols_in_exec_define",
-    define_values = {"resolve_symbols_in_exec": "true"},
-)
-
-config_setting(
-    name = "resolve_symbols_in_exec_flag",
-    flag_values = {"//litert/build_common:resolve_symbols_in_exec": "true"},
-)
-
-# Config for LiteRT client executables to export LiteRt* symbols and let accelerator shared libs
-# resolve the symbols, not from libLiteRt.so.
-selects.config_setting_group(
-    name = "resolve_symbols_in_exec",
-    match_any = [
-        ":resolve_symbols_in_exec_define",
-        ":resolve_symbols_in_exec_flag",
-    ],
-)
-
 filegroup(
     name = "c_api_headers",
     srcs = glob(
         ["litert_*.h"],
         exclude = ["litert_common.h"],
     ),
-    visibility = ["//litert/cc:__pkg__"],
+    visibility = ["//visibility:private"],
 )
 
 # This is cc_library target based on `libLiteRt.so`.
@@ -1072,6 +1185,7 @@ cc_library(
         ":litert_webgpu_types",
         # only depend on headers
         "@com_google_absl//absl/types:span",
+        "//litert/c/internal:litert_runtime_c_api",
         "//litert/c/internal:litert_scheduling_info",
         "@opencl_headers",
         "//litert/vendors/c:litert_dispatch_c_api",
@@ -1080,8 +1194,7 @@ cc_library(
         "//tflite/profiling:profile_buffer",
         "//litert/build_common:build_config",
     ] + gles_headers() + select({
-        ":resolve_symbols_in_exec": [],
-        "//litert:windows": [":litert_runtime_c_api_import"],
+        "//litert:windows": [":litert_runtime_c_api_dll_import"],
         "//conditions:default": [],
     }),
 )
@@ -1089,8 +1202,54 @@ cc_library(
 # copybara:uncomment_begin(google-only)
 # # Check that litert runtime doesn't depend on MLIR.
 # check_dependencies(
+#     name = "litert_runtime_c_api_no_mlir_deps_test",
 #     of = [":litert_runtime_c_api_shared_lib"],
 #     dont_match_regexp = "^//third_party/llvm/llvm-project/mlir",
+#     tags = ["nowindows"],
+# )
+#
+# # Prevent LiteRT C API and runtime implementations from directly depending on
+# # absl::StrFormat, which pulls FormatPack and formatting tables into minimal builds.
+# check_dependencies(
+#     name = "litert_c_api_no_str_format_deps_test",
+#     of = [
+#         ":litert_compiled_model_impl",
+#         ":litert_environment_impl",
+#         ":litert_event_impl",
+#         ":litert_model_impl",
+#         ":litert_options_impl",
+#         ":litert_tensor_buffer_impl",
+#         "//litert/compiler/plugin:compiler_plugin",
+#         "//litert/core/model",
+#         "//litert/core/model:model_buffer",
+#         "//litert/runtime:compiled_model",
+#         "//litert/runtime:gpu_environment",
+#         "//litert/runtime:profiler_summarizer",
+#         "//litert/runtime/dispatch:dispatch_delegate",
+#         "//litert/runtime/dispatch:dispatch_delegate_kernel",
+#         "//weight_loader:external_weight_loader",
+#     ],
+#     depth = 1,
+#     dont_match_regexp = "^//third_party/absl/strings:str_format$",
+#     tags = ["nowindows"],
+# )
+#
+# # Prevent LiteRT C API and core runtime implementations from directly depending on
+# # absl::Status and absl::StatusOr, which pull CordRep and StatusRep into minimal builds.
+# check_dependencies(
+#     name = "litert_c_api_no_status_deps_test",
+#     of = [
+#         ":litert_compiled_model_impl",
+#         ":litert_environment_impl",
+#         ":litert_event_impl",
+#         ":litert_model_impl",
+#         ":litert_options_impl",
+#         ":litert_tensor_buffer_impl",
+#         "//litert/runtime:compiled_model",
+#     ],
+#     depth = 1,
+#     dont_match_regexp = "^//third_party/absl/status(:.*)?$",
+#     tags = ["nowindows"],
 # )
 # copybara:uncomment_end
 
@@ -1100,6 +1259,7 @@ objc_library(
     name = "litert_tensor_buffer_test_library",
     testonly = True,
     srcs = ["litert_tensor_buffer_test.mm"],
+    tags = ["objc"],
     deps = [
         ":litert_any",
         ":litert_common",
@@ -1119,6 +1279,48 @@ objc_library(
 ios_unit_test(
     name = "litert_tensor_buffer_test_ios",
     minimum_os_version = LITERT_MIN_IOS_VERSION,
+    # copybara:uncomment requires_booted_simulator = True,
     runner = "@build_bazel_rules_apple//apple/testing/default_runner:ios_default_runner",
     deps = [":litert_tensor_buffer_test_library"],
 )
+
+# Files that make up the LiteRT C++ SDK.
+#
+# lint IfChange(litert_cc_sdk_files)
+filegroup(
+    name = "litert_cc_sdk_files",
+    srcs = [
+        "litert_any.h",
+        "litert_builder.h",
+        "litert_common.cc",
+        "litert_common.h",
+        "litert_compiled_model.h",
+        "litert_custom_op_kernel.h",
+        "litert_custom_tensor_buffer.h",
+        "litert_environment.h",
+        "litert_environment_options.h",
+        "litert_event.h",
+        "litert_event_type.h",
+        "litert_gl_types.h",
+        "litert_layout.cc",
+        "litert_layout.h",
+        "litert_metrics.h",
+        "litert_model.h",
+        "litert_model_types.h",
+        "litert_op_code.h",
+        "litert_op_options.h",
+        "litert_op_resolver.h",
+        "litert_opaque_options.h",
+        "litert_opencl_types.h",
+        "litert_options.h",
+        "litert_platform_support.h",
+        "litert_profiler.h",
+        "litert_profiler_event.h",
+        "litert_tensor_buffer.h",
+        "litert_tensor_buffer_requirements.h",
+        "litert_tensor_buffer_types.h",
+        "litert_webgpu_types.h",
+    ],
+    visibility = ["//litert/cc_sdk:__pkg__"],
+)
+# lint ThenChange(litert/cc_sdk/litert_cc_sdk_hdrs.txt, litert/cc_sdk/litert_cc_sdk_srcs.txt)

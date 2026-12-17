@@ -133,9 +133,40 @@ class DynamicallyQuantizedFullyConnectedTester
     return *this;
   }
 
+  DynamicallyQuantizedFullyConnectedTester& Float16(bool float16) {
+    float16_ = float16;
+    return *this;
+  }
+
+  bool Float16() const { return float16_; }
+
   inline DynamicallyQuantizedFullyConnectedTester& WeightsCache(
       TfLiteXNNPackDelegateWeightsCache* weights_cache) {
     weights_cache_ = weights_cache;
+    return *this;
+  }
+
+  DynamicallyQuantizedFullyConnectedTester& BlockShape(
+      std::initializer_list<int32_t> block_shape) {
+    block_shape_.assign(block_shape.begin(), block_shape.end());
+    return *this;
+  }
+
+  DynamicallyQuantizedFullyConnectedTester& BlockwiseScaleType(
+      TensorType scale_type) {
+    blockwise_scale_type_ = scale_type;
+    return *this;
+  }
+
+  DynamicallyQuantizedFullyConnectedTester& BlockwiseZeroPoint(
+      bool has_zero_point) {
+    blockwise_zero_point_ = has_zero_point;
+    return *this;
+  }
+
+  DynamicallyQuantizedFullyConnectedTester& ExpectDelegated(
+      bool expect_delegated) {
+    expect_delegated_ = expect_delegated;
     return *this;
   }
 
@@ -167,9 +198,14 @@ class DynamicallyQuantizedFullyConnectedTester
   float filter_scale_ = 0.75f;
   bool keep_dims_ = false;
   bool has_bias_ = true;
+  bool float16_ = false;
   ::tflite::ActivationFunctionType activation_ =
       ::tflite::ActivationFunctionType_NONE;
   TfLiteXNNPackDelegateWeightsCache* weights_cache_ = nullptr;
+  std::vector<int32_t> block_shape_;
+  TensorType blockwise_scale_type_ = TensorType_FLOAT16;
+  bool blockwise_zero_point_ = false;
+  bool expect_delegated_ = true;
 };
 
 }  // namespace xnnpack

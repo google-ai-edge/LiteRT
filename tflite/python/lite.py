@@ -16,6 +16,7 @@
 
 import enum
 import functools
+import os
 import pprint
 import shutil
 import sys
@@ -41,11 +42,14 @@ from tflite.python.convert import build_conversion_flags as _build_conversion_fl
 from tflite.python.convert import convert_graphdef as _convert_graphdef
 from tflite.python.convert import convert_graphdef_with_arrays as _convert_graphdef_with_arrays
 from tflite.python.convert import convert_jax_hlo as _convert_jax_hlo
+from tflite.python.convert import convert_mlir_bytecode as _convert_mlir_bytecode
 from tflite.python.convert import convert_saved_model as _convert_saved_model
 from tflite.python.convert import ConverterError  # pylint: disable=unused-import
 from tflite.python.convert import deduplicate_readonly_buffers as _deduplicate_readonly_buffers
+from tflite.python.convert import flatbuffer_to_mlir as _flatbuffer_to_mlir
 from tflite.python.convert import mlir_quantize as _mlir_quantize
 from tflite.python.convert import mlir_sparsify as _mlir_sparsify
+from tflite.python.convert import mlir_to_flatbuffer as _mlir_to_flatbuffer
 from tflite.python.convert import OpsSet
 from tflite.python.convert import toco_convert  # pylint: disable=unused-import
 from tflite.python.convert_phase import Component
@@ -61,6 +65,7 @@ from tflite.python.op_hint import is_ophint_converted as _is_ophint_converted
 from tflite.python.op_hint import OpHint  # pylint: disable=unused-import
 from tflite.python.optimize import calibrator as _calibrator
 from tflite.python.util import _jit
+from tflite.python.util import _mlir
 from tflite.python.util import build_debug_info_func as _build_debug_info_func
 from tflite.python.util import convert_debug_info_func as _convert_debug_info_func
 from tflite.python.util import freeze_graph as _freeze_graph
@@ -115,9 +120,14 @@ class Optimize(enum.Enum):
   DEFAULT
       The default optimization strategy that enables post-training quantization.
       The type of post-training quantization that will be used is dependent on
-      the other converter options supplied. Refer to the
-      [documentation](https://ai.google.dev/edge/litert/models/post_training_quantization)
-      for further information on the types available and how to use them.
+      the other converter options supplied.
+
+      Post-training quantization in the converter is deprecated. Convert the
+      model to float32 and quantize it with [LiteRT
+      Quantizer](https://github.com/google-ai-edge/LiteRT/tree/main/litert_quantizer)
+      instead. See the [migration
+      guide](https://developers.google.com/edge/litert/quantization/tflq_to_litertq_migration).
+      `DEFAULT` is still needed to convert quantization-aware trained models.
 
   OPTIMIZE_FOR_SIZE
       Deprecated. Does the same as DEFAULT.
@@ -170,6 +180,11 @@ class Optimize(enum.Enum):
 @_tf_export("lite.RepresentativeDataset")
 class RepresentativeDataset:
   """Representative dataset used to optimize the model.
+
+  Deprecated: the converter only uses it for post-training integer
+  quantization, which is deprecated. LiteRT Quantizer takes calibration data
+  directly. See the [migration
+  guide](https://developers.google.com/edge/litert/quantization/tflq_to_litertq_migration).
 
   This is a generator function that provides a small dataset to calibrate or
   estimate the range, i.e, (min, max) of all floating-point arrays in the model
@@ -237,6 +252,14 @@ class TargetSpec:
     # used for fp16 post-training quantization, where some models can use fp16
     # accumulators instead of the typical fp32 type.
     self._experimental_supported_accumulation_type = None
+
+
+_POST_TRAINING_QUANTIZATION_DEPRECATION_WARNING = (
+    "Post-training quantization in the TFLite converter is deprecated. Convert"
+    " the model to float32 (without `tf.lite.Optimize.DEFAULT`) and quantize it"
+    " with LiteRT Quantizer instead. See the migration guide:"
+    " https://developers.google.com/edge/litert/quantization/tflq_to_litertq_migration"
+)
 
 
 class QuantizationMode:
@@ -392,6 +415,22 @@ class QuantizationMode:
         self.is_any_optimization_enabled()
         and self._smallest_supported_type().size == 2
         and _dtypes.bfloat16 in self._target_spec.supported_types
+    )
+
+  def is_post_training_quantization(self):
+    """Whether the converter applies post-training quantization."""
+    # Exclude quantization-aware trained models first: the post-training checks
+    # below can be true for them too (e.g. with a representative dataset or QDQ
+    # annotations), but their conversion still needs `Optimize.DEFAULT`.
+    if (
+        self.is_quantization_aware_training()
+        or self.is_low_bit_quantize_aware_training()
+    ):
+      return False
+    return (
+        self.is_post_training_integer_quantization()
+        or self.is_post_training_dynamic_range_quantization()
+        or self.is_post_training_float16_quantization()
     )
 
   def activations_type(self):
@@ -641,6 +680,8 @@ class TFLiteConverterBase:
     self._experimental_lower_tensor_list_ops = True
     self._experimental_default_to_single_batch_in_tensor_list_ops = False
     self._experimental_unfold_large_splat_constant = False
+    self._experimental_fold_fp16_resource_casts = True
+    self._experimental_fold_fp16_casts_into_fully_connected = False
     self._experimental_tf_quantization_mode = None
     # If unset, bias:int32 is by default except 16x8 quant.
     # For 16x8 quant, bias:int64 is used to prevent any overflow by default.
@@ -685,6 +726,14 @@ class TFLiteConverterBase:
     self.canonicalizing_inf_as_min_max_float = True
     self._experimental_strict_qdq = False
     self._experimental_unsafe_fuse_dynamic_shaped_broadcast = False
+    # Runs RankReductionPass (folds unit dims out of rank > 4 ops; assumes the
+    # exported batch size is kept).
+    self._experimental_rank_reduction = False
+    # Runs GpuCompatibilityPass (GPU-delegate-only rewrites, unbounded
+    # materialization).
+    self._experimental_unsafe_gpu_compatibility = False
+    # Deprecated: former name of the two flags above, which it enabled
+    # together. Setting it to True still enables both.
     self._experimental_unsafe_single_batch_rank_reduction = False
 
     # Debug parameters
@@ -697,6 +746,8 @@ class TFLiteConverterBase:
     self.print_ir_module_scope = None
     self.elide_elementsattrs_if_larger = None
     self.serialize_debug_metadata = False
+    self.enable_debug = False
+    self.debug_dir = None
 
   def _grappler_config(self, optimizers=None):
     """Creates a tf.compat.v1.ConfigProto for configuring Grappler.
@@ -752,6 +803,7 @@ class TFLiteConverterBase:
           self.representative_dataset
       )
 
+    calibrated = None
     # Add intermediate tensors to the model if needed.
     result = _calibrator.add_intermediate_tensors(result)
     calibrate_quantize = _calibrator.Calibrator(
@@ -767,16 +819,22 @@ class TFLiteConverterBase:
     elif self.experimental_new_quantizer and (
         activations_type != _dtypes.int16
     ):
+      disable_dense = (
+          self._experimental_disable_per_channel_quantization_for_dense_layers
+      )
       return _mlir_quantize(
           calibrated,
           self._experimental_disable_per_channel,
           input_data_type=input_type,
           output_data_type=output_type,
           enable_variable_quantization=enable_variable_quantization,
-          disable_per_channel_for_dense_layers=self._experimental_disable_per_channel_quantization_for_dense_layers,
+          disable_per_channel_for_dense_layers=disable_dense,
           debug_options_str=debug_options.SerializeToString(),
       )
     else:
+      disable_dense = (
+          self._experimental_disable_per_channel_quantization_for_dense_layers
+      )
       return calibrate_quantize.calibrate_and_quantize(
           self.representative_dataset.input_gen,
           input_type,
@@ -785,7 +843,7 @@ class TFLiteConverterBase:
           activations_type,
           bias_type,
           disable_per_channel=self._experimental_disable_per_channel,
-          disable_per_channel_quantization_for_dense_layers=self._experimental_disable_per_channel_quantization_for_dense_layers,
+          disable_per_channel_quantization_for_dense_layers=disable_dense,
       )
 
   def _is_unknown_shapes_allowed(self):
@@ -810,6 +868,10 @@ class TFLiteConverterBase:
         "lower_tensor_list_ops": self._experimental_lower_tensor_list_ops,
         "unfold_large_splat_constant": (
             self._experimental_unfold_large_splat_constant
+        ),
+        "fold_fp16_resource_casts": self._experimental_fold_fp16_resource_casts,
+        "fold_fp16_casts_into_fully_connected": (
+            self._experimental_fold_fp16_casts_into_fully_connected
         ),
         "default_to_single_batch_in_tensor_list_ops": (
             self._experimental_default_to_single_batch_in_tensor_list_ops
@@ -836,6 +898,8 @@ class TFLiteConverterBase:
         "print_ir_after": self.print_ir_after,
         "print_ir_module_scope": self.print_ir_module_scope,
         "elide_elementsattrs_if_larger": self.elide_elementsattrs_if_larger,
+        "enable_debug": self.enable_debug,
+        "debug_dir": self.debug_dir,
         "use_buffer_offset": self._experimental_use_buffer_offset,
         "reduce_type_precision": self._experimental_reduce_type_precision,
         "use_stablehlo_quantizer": self.experimental_use_stablehlo_quantizer,
@@ -858,8 +922,13 @@ class TFLiteConverterBase:
         "unsafe_fuse_dynamic_shaped_broadcast": (
             self._experimental_unsafe_fuse_dynamic_shaped_broadcast
         ),
-        "unsafe_single_batch_rank_reduction": (
-            self._experimental_unsafe_single_batch_rank_reduction
+        "rank_reduction": (
+            self._experimental_rank_reduction
+            or self._experimental_unsafe_single_batch_rank_reduction
+        ),
+        "unsafe_gpu_compatibility": (
+            self._experimental_unsafe_gpu_compatibility
+            or self._experimental_unsafe_single_batch_rank_reduction
         ),
     }
 
@@ -1133,6 +1202,9 @@ class TFLiteConverterBase:
   ):
     """Apply optimizations on a TFLite model."""
 
+    if quant_mode.is_post_training_quantization():
+      logging.warning(_POST_TRAINING_QUANTIZATION_DEPRECATION_WARNING)
+
     # Disable TFLite quantization pass when
     # `experimental_use_stablehlo_quantizer` is set to `True`. StableHLO
     # Quantizer performs quantization during the conversion step, which happens
@@ -1212,7 +1284,12 @@ class TFLiteConverterBase:
       self._increase_conversion_success_metric()
     self._set_conversion_latency_metric(round(elapsed_time_ms))
     self._tflite_metrics.export_metrics()
-    if self.exclude_conversion_metadata or self._experimental_use_buffer_offset:
+    if (
+        self.exclude_conversion_metadata
+        or self._experimental_use_buffer_offset
+        or result is None
+        or isinstance(result, (str, os.PathLike))
+    ):
       return result
     # TODO(b/286886803): add support for adding user metadata with
     # use_buffer_offset flags
@@ -1577,18 +1654,27 @@ class TFLiteSavedModelConverterV2(TFLiteConverterBaseV2):
           graph_def, input_tensors, output_tensors
       )
 
-    trackable_obj = _load(self.saved_model_dir, self._saved_model_tags)
-    if trackable_obj is None:
-      self._debug_info = _get_debug_info(
-          _build_debug_info_func(self._funcs[0].graph), graph_def
-      )
-    else:
-      self._debug_info = _get_debug_info(
-          _convert_debug_info_func(trackable_obj.graph_debug_info),
-          graph_def,
-      )
-
-    del trackable_obj
+    # Read debug info directly from the SavedModel directory instead of loading
+    # the full model with _load(). Loading the model allocates all variable
+    # tensors (~25MB for DenseNet121) plus registers function defs in the
+    # EagerContext, and these can leak across convert() calls due to reference
+    # cycles that are slow to collect.  The debug info proto is already written
+    # to disk alongside saved_model.pb and can be read cheaply.
+    #
+    # Note on adjust_debug_info_func_names: _convert_debug_info_func() (in
+    # util.py) ignores its original_nodes argument entirely and returns the
+    # saved_debug_info proto unchanged, so the function-name adjustment that
+    # _load() applies via adjust_debug_info_func_names() has no effect on this
+    # code path.  The on-disk proto already contains the names as written during
+    # save(), which is what the TFLite C++ pipeline uses for source-location
+    # tracking.
+    _, saved_debug_info = _parse_saved_model_with_debug_info(
+        self.saved_model_dir
+    )
+    self._debug_info = _get_debug_info(
+        _convert_debug_info_func(saved_debug_info),
+        graph_def,
+    )
     return self._convert_from_saved_model(graph_def)
 
 
@@ -1610,6 +1696,7 @@ class TFLiteKerasModelConverterV2(TFLiteConverterBaseV2):
     self._keras_model = keras_model
     self._trackable_obj = trackable_obj
     self.experimental_lower_to_saved_model = True
+    self._saved_model_export_error = None
 
   @convert_phase(
       Component.PREPARE_TF_MODEL, SubComponent.CONVERT_KERAS_TO_SAVED_MODEL
@@ -1625,6 +1712,7 @@ class TFLiteKerasModelConverterV2(TFLiteConverterBaseV2):
       input_tensors: List of input tensors.
       output_tensors: List of output tensors.
     """
+    self._saved_model_export_error = None
     try:
 
       def _is_keras_3():
@@ -1678,9 +1766,10 @@ class TFLiteKerasModelConverterV2(TFLiteConverterBaseV2):
             output_dir,
             options=_save_options.SaveOptions(save_debug_info=True),
         )
-    except Exception:  # pylint: disable=broad-except
+    except Exception as error:  # pylint: disable=broad-except
       # When storing the given keras model to a saved model is failed, let's
       # use original keras model conversion pipeline.
+      self._saved_model_export_error = error
       return None, None, None
     self.saved_model_dir = output_dir
     self._saved_model_tags = set([_tag_constants.SERVING])
@@ -1753,9 +1842,20 @@ class TFLiteKerasModelConverterV2(TFLiteConverterBaseV2):
           self._convert_keras_to_saved_model(temp_dir)
       )
       if self.saved_model_dir:
-        return super(TFLiteKerasModelConverterV2, self).convert(
-            graph_def, input_tensors, output_tensors
-        )
+        try:
+          return super(TFLiteKerasModelConverterV2, self).convert(
+              graph_def, input_tensors, output_tensors
+          )
+        except Exception as e:  # pylint: disable=broad-except
+          # We catch all exceptions (such as MLIR translation or conversion
+          # failures) to safely fall back to freezing the Keras model.
+          logging.warning(
+              "SavedModel conversion failed. Fallback to freezing Keras "
+              "model: %s",
+              e,
+          )
+          self.saved_model_dir = None
+          return None
     finally:
       shutil.rmtree(temp_dir, True)
 
@@ -1776,9 +1876,19 @@ class TFLiteKerasModelConverterV2(TFLiteConverterBaseV2):
     if saved_model_convert_result:
       return saved_model_convert_result
 
+    saved_model_export_error = self._saved_model_export_error
+    self._saved_model_export_error = None
     graph_def, input_tensors, output_tensors, frozen_func = (
         self._freeze_keras_model()
     )
+    if not output_tensors:
+      if saved_model_export_error is not None:
+        raise ConverterError(
+            "SavedModel export failed, and legacy Keras fallback tracing also "
+            "failed to produce any output tensors. SavedModel export error: "
+            f"{saved_model_export_error}"
+        ) from saved_model_export_error
+      raise ValueError("The Keras model has no outputs after tracing.")
 
     graph_def = self._optimize_tf_model(
         graph_def, input_tensors, output_tensors, frozen_func
@@ -2058,7 +2168,12 @@ class TFLiteJaxConverterV2(TFLiteConverterBaseV2):
       hlo_proto = (
           _jit(self._serving_funcs[0])
           .trace(*ordered_inputs)
-          .lower(lowering_platforms=("cpu",))
+          .lower(
+              lowering_platforms=("cpu",),
+              _private_parameters=_mlir.LoweringParameters(
+                  hoist_constants_as_args=False
+              ),
+          )
           .compiler_ir("hlo")
           .as_serialized_hlo_module_proto()
       )
@@ -2094,22 +2209,49 @@ class TFLiteJaxConverterV2(TFLiteConverterBaseV2):
     )
 
 
+class TFLiteMlirBytecodeConverterV2(TFLiteConverterBaseV2):
+  """Converts the given MLIR bytecode into TensorFlow Lite model."""
+
+  def __init__(self, model_dir):
+    """Constructor for TFLiteConverter.
+
+    Args:
+      model_dir: Directory containing the MLIR bytecode and weights.
+    """
+    super(TFLiteMlirBytecodeConverterV2, self).__init__()
+    self._model_dir = model_dir
+
+  @_export_metrics
+  def convert(self, output_file_path=None):
+    """Converts the MLIR bytecode and saves directly to output_file_path without heap RAM spike."""
+    converter_kwargs = self._get_base_converter_args()
+    # Build conversion flags.
+    conversion_flags = _build_conversion_flags(**converter_kwargs)
+    if output_file_path is None:
+      output_file_path = os.path.join(self._model_dir, "model.tflite")
+    _convert_mlir_bytecode(conversion_flags, self._model_dir, output_file_path)
+    return output_file_path
+
+
 @_tf_export("lite.TFLiteConverter", v1=[])
 class TFLiteConverterV2(TFLiteFrozenGraphConverterV2):
   """Converts a TensorFlow model into TensorFlow Lite model.
 
   Attributes:
-    optimizations: Experimental flag, subject to change. Set of optimizations to
-      apply. e.g {tf.lite.Optimize.DEFAULT}. (default None, must be None or a
-      set of values of type `tf.lite.Optimize`)
-    representative_dataset: A generator function used for integer quantization
-      where each generated sample has the same order, type and shape as the
-      inputs to the model. Usually, this is a small subset of a few hundred
-      samples randomly chosen, in no particular order, from the training or
-      evaluation dataset. This is an optional attribute, but required for full
-      integer quantization, i.e, if `tf.int8` is the only supported type in
-      `target_spec.supported_types`. Refer to `tf.lite.RepresentativeDataset`.
-      (default None)
+    optimizations: Post-training quantization with `tf.lite.Optimize.DEFAULT`
+      is deprecated; quantize the converted float32 model with LiteRT Quantizer
+      instead (see `tf.lite.Optimize`). Experimental flag, subject to change.
+      Set of optimizations to apply. e.g {tf.lite.Optimize.DEFAULT}. (default
+      None, must be None or a set of values of type `tf.lite.Optimize`)
+    representative_dataset: Deprecated along with post-training quantization in
+      the converter (see `tf.lite.Optimize`). A generator function used for
+      integer quantization where each generated sample has the same order, type
+      and shape as the inputs to the model. Usually, this is a small subset of a
+      few hundred samples randomly chosen, in no particular order, from the
+      training or evaluation dataset. This is an optional attribute, but
+      required for full integer quantization, i.e, if `tf.int8` is the only
+      supported type in `target_spec.supported_types`. Refer to
+      `tf.lite.RepresentativeDataset`. (default None)
     target_spec: Experimental flag, subject to change. Specifications of the
       target device, including supported ops set, supported types and a set 
       of user's defined TensorFlow operators required in the TensorFlow Lite 
@@ -2349,6 +2491,19 @@ class TFLiteConverterV2(TFLiteFrozenGraphConverterV2):
     )
     # pylint: enable=protected-access
     return TFLiteJaxConverterV2(serving_funcs, inputs)
+
+  @classmethod
+  def _from_mlir_bytecode(cls, model_dir):
+    """Creates a TFLiteConverter object from MLIR bytecode.
+
+    Args:
+      model_dir: Directory containing the MLIR bytecode and weights.
+
+    Returns:
+      TFLiteConverter object.
+    """
+
+    return TFLiteMlirBytecodeConverterV2(model_dir)
 
   # pylint: disable=useless-super-delegation
   def convert(self):
@@ -3024,17 +3179,20 @@ class TFLiteConverter(TFLiteFrozenGraphConverter):
   model into either a TFLite FlatBuffer or graph visualization.
 
   Attributes:
-    optimizations: Experimental flag, subject to change. Set of optimizations to
-      apply. e.g {tf.lite.Optimize.DEFAULT}. (default None, must be None or a
-      set of values of type `tf.lite.Optimize`)
-    representative_dataset: A generator function used for integer quantization
-      where each generated sample has the same order, type and shape as the
-      inputs to the model. Usually, this is a small subset of a few hundred
-      samples randomly chosen, in no particular order, from the training or
-      evaluation dataset. This is an optional attribute, but required for full
-      integer quantization, i.e, if `tf.int8` is the only supported type in
-      `target_spec.supported_types`. Refer to `tf.lite.RepresentativeDataset`.
-      (default None)
+    optimizations: Post-training quantization with `tf.lite.Optimize.DEFAULT` is
+      deprecated; quantize the converted float32 model with LiteRT Quantizer
+      instead (see `tf.lite.Optimize`). Experimental flag, subject to change.
+      Set of optimizations to apply. e.g {tf.lite.Optimize.DEFAULT}. (default
+      None, must be None or a set of values of type `tf.lite.Optimize`)
+    representative_dataset: Deprecated along with post-training quantization in
+      the converter (see `tf.lite.Optimize`). A generator function used for
+      integer quantization where each generated sample has the same order, type
+      and shape as the inputs to the model. Usually, this is a small subset of a
+      few hundred samples randomly chosen, in no particular order, from the
+      training or evaluation dataset. This is an optional attribute, but
+      required for full integer quantization, i.e, if `tf.int8` is the only
+      supported type in `target_spec.supported_types`. Refer to
+      `tf.lite.RepresentativeDataset`. (default None)
     target_spec: Experimental flag, subject to change. Specifications of target
       device, including supported ops set, supported types and a set of user's
       defined TensorFlow operators required in the TensorFlow Lite runtime.
@@ -3087,8 +3245,8 @@ class TFLiteConverter(TFLiteFrozenGraphConverter):
     exclude_conversion_metadata: Whether not to embed the conversion metadata
       into the converted model. (default False)
     target_ops: Deprecated. Please use `target_spec.supported_ops` instead.
-    post_training_quantize: Deprecated. Please use `optimizations` instead and
-      set it to `{tf.lite.Optimize.DEFAULT}`. (default False)
+    post_training_quantize: Deprecated. Quantize the converted float32 model
+      with LiteRT Quantizer instead (see `tf.lite.Optimize`). (default False)
     experimental_new_converter: Experimental flag, subject to change. Enables
       MLIR-based conversion. (default True)
     experimental_new_quantizer: Experimental flag, subject to change. Enables
@@ -3453,3 +3611,4 @@ class TocoConverter:
     return TFLiteConverter.from_keras_model_file(
         model_file, input_arrays, input_shapes, output_arrays
     )
+

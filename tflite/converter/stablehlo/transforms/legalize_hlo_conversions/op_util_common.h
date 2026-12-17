@@ -51,7 +51,7 @@ class Layout {
   // there are more than 2 special dims.
   int64_t SpecialDim1() const { return special_dim1_; }
 
-  // Conveniance accesor for getting the dimension size of the first
+  // Convenience accessor for getting the dimension size of the first
   // special dimension from a shape.
   int64_t SpecialDim1(llvm::ArrayRef<int64_t> shape) const {
     return shape[special_dim1_];
@@ -65,7 +65,7 @@ class Layout {
     return shape[special_dim2_];
   }
 
-  // Conveniance method for equality checking special dims.
+  // Convenience method for equality checking special dims.
   bool HasSpecialDims(int64_t special_dim1, int64_t special_dim2) const;
 
   // Determines if the spatial dimensions are all adjacent and in
@@ -79,8 +79,8 @@ class Layout {
   llvm::SmallVector<int64_t, 4> GetPermForReLayout(
       const Layout& to_layout) const;
 
-  // Permutes given shape based on the permutaion implied to take this Layout to
-  // the given one.
+  // Permutes given shape based on the permutation implied to take this Layout
+  // to the given one.
   llvm::SmallVector<int64_t, 4> PermuteShape(const Layout& to_layout,
                                              ArrayRef<int64_t> shape) const;
 
@@ -126,6 +126,13 @@ inline llvm::SmallVector<int64_t> UnrollI64Splat(DenseElementsAttr data) {
 // will return trivial 1's vector.
 llvm::SmallVector<int64_t, 4> ResolveStridesOrDilations(
     int64_t rank, std::optional<mlir::DenseIntElementsAttr> opt_attr);
+llvm::SmallVector<int64_t, 4> ResolveStridesOrDilations(
+    int64_t rank, std::optional<llvm::ArrayRef<int64_t>> opt_attr);
+
+// Resolves optional window reversal attributes. If not present,
+// will return trivial false vector.
+llvm::SmallVector<bool, 4> ResolveWindowReversal(
+    int64_t rank, std::optional<llvm::ArrayRef<bool>> opt_attr);
 
 // Resolves optional paddings attributes. If not present, will return
 // trivial [0, 0] paddings on each dim.

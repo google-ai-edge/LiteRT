@@ -42,6 +42,33 @@ backends:
 -   **Cumulative Throughput**: Optimize for cumulative throughput across
     multiple requests
 
+### Weight Sharing
+
+-   **`enable_weight_sharing`** (default `true`): Controls cross-partition
+    weight sharing. When enabled, all partitions' distinct weights are
+    deduplicated by LiteRT `BufferId` into a single `GlobalGraph` container
+    (shared buffer pool + per-subgraph payload), serialized once and reused by
+    every partition. This only takes effect when the model has more than one
+    partition and every partition targets the *same* shareable device (all GPU
+    or all NPU); mixed devices or CPU fall back to standalone bytecode
+    regardless. Set to `false` to force standalone per-partition bytecode with
+    baked-in weights.
+
+### Debug: OpenVINO IR Dump
+
+-   **`dump_ovir_dir`** (default empty = disabled): When set, the compiler
+    plugin serializes each partition's OpenVINO model as OpenVINO IR
+    (`Partition_<idx>.xml` / `Partition_<idx>.bin`) into this directory. When
+    the partition's tensor names start with `prefill`, `decode`, `vision` (or
+    `image`/`pixel`) or `audio` (or `spectrogram`), that role is appended, e.g.
+    `Partition_0_prefill_1024.xml`. The model is dumped right after the
+    optimization passes and before any weight-sharing rewrites, so every IR is
+    self-contained with its own weights. The directory is created if missing.
+    If the directory cannot be created or a dump cannot be written, compilation
+    fails. Dumps from different models into one directory overwrite each other,
+    so use a separate directory per model. CLI flag:
+    `--intel_openvino_dump_ovir_dir=/path/to/dir`.
+
 ### Configuration Map
 
 Allows setting arbitrary OpenVINO configuration properties as key-value pairs.
@@ -88,9 +115,53 @@ apply_plugin_main \
     --intel_openvino_configs_map="optimize_fq_after_matmul=true,INFERENCE_PRECISION_HINT=f16"
 ```
 
-The plugin recognizes `optimize_fq_after_matmul` as an internal key and consumes
-it directly; the remaining entries are forwarded to the OpenVINO Core as
-configuration properties.
+The plugin recognizes a few internal keys and consumes them directly; the
+remaining entries are forwarded to the OpenVINO Core as configuration
+properties. Internal keys (all default `false`):
+
+-   `optimize_fq_after_matmul` — eliminate FakeQuantize nodes after MatMul.
+-   `fuse_split_attention_to_sdpa` — fuse the Gemma-style split-cache attention
+    pattern (separate QK against the persistent KV cache and the new step's KV,
+    merged via Concat) into a single `ov::op::v13::ScaledDotProductAttention`.
+-   `sdpa_pad_kv_to_alignment` — only meaningful with
+    `fuse_split_attention_to_sdpa=true`. When the merged KV sequence length is
+    not a multiple of 16, pad K/V (and the mask) up to the next multiple so the
+    block still fuses.
+-   `unfold_gqa_sequence_fold` — only meaningful with
+    `fuse_split_attention_to_sdpa=true`, since it matches the fused SDPA. The
+    generative export covers all `Hq` query heads with one `Hkv`-head SDPA by
+    folding the GQA group ratio `r = Hq / Hkv` into the sequence axis, which
+    forces the attention mask to be tiled `r` times. This rewrites that back
+    into head-parallel attention: Q keeps its `[1,Hq,S,D]` shape, K/V are
+    broadcast over the query heads, and the mask is left untiled.
+-   `enable_hfa` — enables NPUW's Host Flash Attention (HFA) on the prefill
+    graphs, with no graph index needed. It turns on
+    `fuse_split_attention_to_sdpa` and `unfold_gqa_sequence_fold`, then
+    rewrites each fused SDPA whose query covers more than one token (read
+    through any GQA fold, so decode steps stay fused) into the
+    `MatMul -> Add(mask) -> Softmax -> MatMul` form that HFA converts, reading
+    a K/V cache stored as `[B,H,D,S]` through `transpose_b` instead of an
+    explicit Transpose. Under NPU weight sharing, every graph that had SDPAs
+    rewritten (and references the shared weight pool) also gets
+    `NPUW_ATTN=HFA`; the other graphs keep NPUW's `STATIC` default. HFA needs
+    NPUW's repeated-blocks pipeline, so those graphs also get
+    `NPUW_ONLINE_PIPELINE=REP` with attention isolated, MoE or dense (other
+    dense graphs keep the single-function CWAI pipeline). Explicit values
+    (model-wide or per graph) win over all of these, `NPUW_ATTN` included, but
+    a pipeline other than `REP` leaves HFA unattached and the compiler warns.
+    A per-graph `N:enable_hfa=false` opts graph `N` out. `NPUW_ATTN=HFA`
+    alone does not enable HFA: the attention stays fused, which NPUW cannot
+    convert.
+-   `split_shared_constants` — splits multi-consumer Constants into private
+    per-consumer copies (e.g. two different transformer layers' RMSNorm gain
+    vectors that were unified into one upstream Constant node). Currently
+    limited to Constants of exactly 256 or 512 elements, the sizes those gain
+    vectors take. Defaults to `false`.
+-   `enable_moe_gather` — rewrites Gemma4's dense masked Mixture-of-Experts
+    block into gather-based selective expert computation: single-token chunks
+    Gather just the top-K expert weights, multi-token chunks compute all
+    experts densely and combine them via a scattered per-token routing-weight
+    matrix. Defaults to `false`.
 
 ## Usage Example
 
@@ -107,6 +178,9 @@ auto options = IntelOpenVinoOptions::Create().Value();
 // Configure backend for partition 0 and performance mode
 options.SetGraphBackend(/*graph_index=*/0, kLiteRtIntelOpenVinoGraphBackendNPU);
 options.SetPerformanceMode(kLiteRtIntelOpenVinoPerformanceModeLatency);
+
+// Opt out of cross-partition weight sharing (enabled by default).
+options.SetEnableWeightSharing(false);
 
 // Set custom OpenVINO configuration properties
 options.SetConfigsMapOption("INFERENCE_PRECISION_HINT", "f16");
@@ -238,8 +312,5 @@ void ConfigureOpenVinoFromOptions(ov::Core& core, const IntelOpenVinoOptions& op
 
 -   Graph Backend (per partition, when no override is set): NPU
 -   Performance Mode: Latency
-
-## Artificial Intelligence
-
-These contents may have been developed with support from one or more
-Intel-operated generative artificial intelligence solutions.
+-   Weight Sharing: enabled (still requires >1 partition on a common GPU/NPU
+    device to actually take effect)

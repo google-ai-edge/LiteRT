@@ -16,7 +16,6 @@ limitations under the License.
 #define THIRD_PARTY_ODML_LITERT_TENSOR_EXAMPLES_GEMMA3_GRAPH_HELPERS_H_
 
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -24,12 +23,12 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
-#include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/examples/gemma3/config.h"
 #include "tensor/examples/ops/transformer/transformer_ops.h"
@@ -49,6 +48,7 @@ Tensor<Mixins...> GetWeight(
   if (it != weights.end()) {
     return it->second;
   }
+  ABSL_LOG(WARNING) << "!!! WEIGHT NOT FOUND !!!: " << name;
   // Create placeholder weight tensor if not provided.
   return Tensor<Mixins...>(
       {.name = std::move(name), .type = type, .shape = shape});
@@ -59,47 +59,27 @@ template <class... Mixins>
 Tensor<Mixins...> Gemma3RmsNorm(const Tensor<Mixins...>& input,
                                 const Tensor<Mixins...>& scale,
                                 float eps = 1e-6f) {
-  // Compute: sqrt(mean(x^2) + eps).
+  // Compute: sqrt(mean(x^2) + eps). Express the mean as sum / dim so the
+  // exported graph can use TFLite SUM, which is supported by the TensorRT path.
   Tensor x_squared = Mul(input, input);
 
-  // Mean over last dimension (emb_dim).
   int last_axis = static_cast<int>(input.GetShape().size()) - 1;
-  Tensor mean_squared = Mean(x_squared, {last_axis}, /*keep_dims=*/true);
+  Tensor sum_squared = Sum(x_squared, {last_axis}, /*keep_dims=*/true);
+  const float inv_dim = 1.0f / static_cast<float>(input.GetShape().back());
+  Tensor<Mixins...> inv_dim_tensor(
+      {.type = Type::kFP32, .shape = {1}, .buffer = inv_dim});
+  Tensor mean_squared = Mul(sum_squared, inv_dim_tensor);
 
   // Add epsilon and compute rsqrt.
-  Tensor eps_tensor =
-      Tensor<Mixins...>({.type = Type::kFP32,
-                         .shape = {1},
-                         .buffer = OwningCpuBuffer::Copy<Type::kFP32>({eps})});
+  Tensor<Mixins...> eps_tensor(
+      {.type = Type::kFP32, .shape = {1}, .buffer = eps});
   Tensor variance_plus_eps = Add(mean_squared, eps_tensor);
   Tensor inv_rms = Rsqrt(variance_plus_eps);
 
   // Normalize
   Tensor x_norm = Mul(input, inv_rms);
 
-  // Apply Gemma's zero-centered scale: $out = x_norm * (1 + scale)$.
-  Tensor<Mixins...> scale_plus_one;
-  auto scale_buf_or = scale.GetBuffer();
-  if (scale_buf_or.ok()) {
-    auto lock = scale_buf_or->Lock().template As<const float>();
-    std::vector<float> folded(lock.size());
-    for (size_t i = 0; i < lock.size(); ++i) {
-      folded[i] = lock.data()[i] + 1.0f;
-    }
-    scale_plus_one = Tensor<Mixins...>(
-        {.name = absl::StrCat(scale.GetName(), "_plus_one"),
-         .type = Type::kFP32,
-         .shape = scale.GetShape(),
-         .buffer = OwningCpuBuffer::Copy<Type::kFP32>(folded)});
-  } else {
-    Tensor one_tensor = Tensor<Mixins...>(
-        {.type = Type::kFP32,
-         .shape = {1},
-         .buffer = OwningCpuBuffer::Copy<Type::kFP32>({1.0f})});
-    scale_plus_one = Add(scale, one_tensor);
-  }
-
-  return Mul(x_norm, scale_plus_one);
+  return Mul(x_norm, scale);
 }
 
 // GELU activation with tanh approximation.
@@ -123,41 +103,13 @@ Tensor<Mixins...> MakeFeedForwardLayer(
       GetWeight(weights, absl::StrCat(name, ".down_proj.weight"), Type::kFP32,
                 {config.emb_dim, config.hidden_dim});
 
-  // SwiGLU: out = down_proj(gelu(gate_proj(x)) * up_proj(x)).
-  Tensor gate = GeluTanh(FullyConnected(input, gate_proj));
-  Tensor up = FullyConnected(input, up_proj);
-  return FullyConnected(Mul(gate, up), down_proj);
+  Tensor ffn_out = FeedForward(input, gate_proj, up_proj, down_proj,
+                               FFNActivation::kGeluApproximate);
+  ffn_out.SetName(absl::StrCat(name, ".output"));
+  return ffn_out;
 }
 
-// Rotary positional embedding.
-template <class... Mixins>
-Tensor<Mixins...> ApplyRotaryEmbedding(const Tensor<Mixins...>& x,
-                                       const Tensor<Mixins...>& cos,
-                                       const Tensor<Mixins...>& sin) {
-  // x shape: [batch, n_heads, seq_len, head_dim].
-  const auto& x_shape = x.GetShape();
-  int head_dim = x_shape[3];
-  int half_dim = head_dim / 2;
-
-  // Split x into first and second half along head_dim.
-  Tensor x1 =
-      Slice(x, {0, 0, 0, 0}, {x_shape[0], x_shape[1], x_shape[2], half_dim});
-  Tensor x2 = Slice(x, {0, 0, 0, half_dim},
-                    {x_shape[0], x_shape[1], x_shape[2], half_dim});
-
-  // rotated = cat(-x2, x1).
-  Tensor neg_one = Tensor<Mixins...>(
-      {.type = Type::kFP32,
-       .shape = {1},
-       .buffer = OwningCpuBuffer::Copy<Type::kFP32>({-1.0f})});
-  Tensor neg_x2 = Mul(x2, neg_one);
-  Tensor rotated = Concatenation({neg_x2, x1}, /*axis=*/3);
-
-  // Apply rotation: x * cos + rotated * sin.
-  Tensor x_cos = Mul(x, cos);
-  Tensor rotated_sin = Mul(rotated, sin);
-  return Add(x_cos, rotated_sin);
-}
+using ::litert::tensor::RoPE;
 
 // Self-attention layer output structure.
 template <class... Mixins>
@@ -175,7 +127,10 @@ SelfAttentionOutput<Mixins...> MakeSelfAttentionLayer(
     const Tensor<Mixins...>& input, const std::string& name,
     const Config& config, bool is_sliding_attention,
     const Tensor<Mixins...>& attention_mask, const Tensor<Mixins...>& cos,
-    const Tensor<Mixins...>& sin, const Tensor<Mixins...>& key_cache,
+    const Tensor<Mixins...>& sin, const Tensor<Mixins...>& slice_offset_1,
+    const Tensor<Mixins...>& slice_size_1,
+    const Tensor<Mixins...>& slice_offset_2,
+    const Tensor<Mixins...>& slice_size_2, const Tensor<Mixins...>& key_cache,
     const Tensor<Mixins...>& value_cache,
     const absl::flat_hash_map<std::string, Tensor<Mixins...>>& weights,
     const std::optional<Tensor<Mixins...>> cache_params = std::nullopt) {
@@ -225,8 +180,8 @@ SelfAttentionOutput<Mixins...> MakeSelfAttentionLayer(
   k = Gemma3RmsNorm(k, k_norm, config.rms_norm_eps);
 
   // Apply rotary positional embedding.
-  q = ApplyRotaryEmbedding(q, cos, sin);
-  k = ApplyRotaryEmbedding(k, cos, sin);
+  q = RoPE(q, cos, sin);
+  k = RoPE(k, cos, sin);
 
   Tensor updated_key_cache = k;
   Tensor updated_value_cache = v;
@@ -257,31 +212,12 @@ SelfAttentionOutput<Mixins...> MakeSelfAttentionLayer(
   }
 
   int num_groups = config.n_heads / config.n_kv_groups;
-  if (num_groups > 1) {
-    k_for_attn = Tile(k_for_attn, {1, num_groups, 1, 1});
-    v_for_attn = Tile(v_for_attn, {1, num_groups, 1, 1});
-  }
+  k_for_attn = RepeatKVHeads(k_for_attn, num_groups);
+  v_for_attn = RepeatKVHeads(v_for_attn, num_groups);
 
-  // Scaled dot-product attention.
-  // scores = Q @ K^T / sqrt(query_pre_attn_scalar)
-  Tensor scores = BatchMatMul(q, k_for_attn, /*adj_x=*/false, /*adj_y=*/true);
-
-  // Scale by query_pre_attn_scalar^(-0.5).
-  float scale = 1.0f / std::sqrt(config.query_pre_attn_scalar);
-  Tensor scale_tensor = Tensor<Mixins...>(
-      {.type = Type::kFP32,
-       .shape = {1},
-       .buffer = OwningCpuBuffer::Copy<Type::kFP32>({scale})});
-  scores = Mul(scores, scale_tensor);
-
-  // Apply attention mask (add -inf for masked positions).
-  scores = Add(scores, attention_mask);
-
-  // Softmax.
-  Tensor attn_weights = Softmax(scores);
-
-  // Attention output = weights @ V.
-  Tensor attn_output = BatchMatMul(attn_weights, v_for_attn);
+  Tensor attn_output = ScaledDotProductAttention(
+      q, k_for_attn, v_for_attn, attention_mask,
+      /*scale=*/1.0f / std::sqrt(config.query_pre_attn_scalar));
 
   // Reshape back: [batch, n_heads, seq, head_dim] -> [batch, seq, n_heads *
   // head_dim].

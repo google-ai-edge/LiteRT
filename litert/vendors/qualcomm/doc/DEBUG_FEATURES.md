@@ -7,7 +7,7 @@ implementation under `dispatch/`. Backend-specific options are declared in
 `litert/c/options/litert_qualcomm_options.h` and exposed as `--qualcomm_*` CLI
 flags via `litert/tools/flags/vendors/qualcomm_flags.h`.
 
-LiteRT exposes three compile-time debug knobs that map directly to QNN native
+LiteRT exposes two compile-time debug knobs that map directly to QNN native
 artifacts. They are independent and can be combined in a single compile run.
 Each one takes an output **directory** path; if the directory is empty (the
 default), the feature is off.
@@ -16,9 +16,8 @@ Option flag                         | Artifact                        | C++ sett
 ----------------------------------- | ------------------------------- | ----------
 `--qualcomm_saver_output_dir=<dir>` | `saver_output.c` + `params.bin` | `SetSaverOutputDir()`
 `--qualcomm_ir_json_dir=<dir>`      | `<graph>.json`                  | `SetIrJsonDir()`
-`--qualcomm_dlc_dir=<dir>`          | `<graph>.dlc`                   | `SetDlcDir()`
 
-All three are wired through `apply_plugin_main` (the AOT compile entry point). A
+All are wired through `apply_plugin_main` (the AOT compile entry point). A
 typical compile invocation looks like:
 
 ```bash
@@ -36,6 +35,10 @@ bazel run //litert/tools:apply_plugin_main -- \
 The `bazel build` of `qnn_compiler_plugin_so` is required before
 `apply_plugin_main` can load the Qualcomm compiler plugin via `--libs`.
 
+Tensor dumps also support a dispatch-time destination, described below. Unlike
+the compile-time directory knobs above, an empty tensor dump directory preserves
+the existing default destination.
+
 The sections below describe each feature, how to enable it, and how the artifact
 relates to the QAIRT SDK. For deeper information on the QNN-side artifacts and
 tools, refer to the QAIRT SDK documentation under
@@ -44,6 +47,35 @@ tools, refer to the QAIRT SDK documentation under
 --------------------------------------------------------------------------------
 
 # Features
+
+## Tensor dumps
+
+Compile with `--qualcomm_dump_tensor_ids=<ids>` to mark selected tensors as
+extra graph outputs. Use `-1` to mark all op outputs. Then set the destination
+when executing the compiled model:
+
+```bash
+run_model --graph=<compiled.tflite> --accelerator=npu \
+    --dispatch_library_dir=<dispatch-library-dir> \
+    --qualcomm_tensor_dump_dir=<dump-dir>
+```
+
+`tensor_dump_dir` is a **dispatch option**. Changing it does not require
+recompiling the model, and setting it alone does not mark tensors for dumping.
+It is also available as the TOML key `tensor_dump_dir`, the C API
+`LrtQualcommOptionsSetTensorDumpDir()`, and the C++ API
+`QualcommOptions::SetTensorDumpDir()`.
+
+Configure the directory before creating the compiled model. Per-inference
+options do not change it. If no directory is configured, dispatch uses
+`dumped_tensors/` in the process's current working directory. Relative paths
+are resolved against the current working directory when tensors are written.
+
+Dispatch creates the directory recursively and writes `<tensor-name>.raw` data
+and `<tensor-name>.csv` containing scale and zero point. Repeated runs overwrite
+the same filenames. Dump failures are logged without failing inference.
+
+--------------------------------------------------------------------------------
 
 ## Saver
 
@@ -113,42 +145,3 @@ tensors, and their attributes/encodings.
 > *content* describes the QNN graph (op types, tensor shapes, quantization
 > parameters), so the QAIRT SDK documentation under `general/operations.html`
 > and the QNN op definition references are useful when interpreting the dump.
-
---------------------------------------------------------------------------------
-
-## DLC
-
-DLC (Deep Learning Container) is Qualcomm's serialized model format. QNN
-provides a dedicated **IR Backend** (`libQnnIr.so`) whose only job is to
-serialize a composed graph into DLC. Setting `--qualcomm_dlc_dir` causes LiteRT
-to switch to the IR Backend at compile time and ask it to write a `.dlc` file
-per partition.
-
-Enable it:
-
-```bash
-bazel build //litert/vendors/qualcomm/compiler:qnn_compiler_plugin_so
-
-bazel run //litert/tools:apply_plugin_main -- \
-  --cmd apply \
-  --model <input.tflite> \
-  --soc_manufacturer Qualcomm --soc_model SM8650 \
-  --libs litert/vendors/qualcomm/compiler \
-  -o <output.tflite> \
-  --qualcomm_dlc_dir /tmp/qnn_dlc
-```
-
-You will get one `<graph_name>.dlc` per partition.
-
-> ⚠️ **Side effect.** When `--qualcomm_dlc_dir` is non-empty, the compiler
-> automatically overrides the backend to the IR Backend (a warning is logged).
-> The resulting compiled `.tflite` therefore reflects IR-Backend semantics, not
-> HTP/CPU/GPU execution. Use this flag for artifact extraction, not for
-> producing a deployable model.
-
-> **QNN relationship.** The output DLC files are standard QNN/SNPE artifacts and
-> can be consumed by QNN native tools (for example, `qnn-net-run` and
-> `qnn-context-binary-generator` accept `--dlc_path`, and Qualcomm Neural
-> Processing SDK provides `dlc-info` / `dlc-viewer` for inspection). See
-> `general/overview.html`, `general/tools.html`, and the "Utilizing DLCs"
-> tutorial (`general/tutorial5.html`) in the QAIRT SDK documentation.

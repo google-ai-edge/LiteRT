@@ -20,11 +20,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
+#include "absl/debugging/leak_check.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
+#include "tflite/delegates/gpu/cl/cooperative_matrix.h"
 #include "tflite/delegates/gpu/cl/opencl_wrapper.h"
 #include "tflite/delegates/gpu/cl/util.h"
 #include "tflite/delegates/gpu/common/status.h"
@@ -98,7 +101,8 @@ static void ParsePowerVRDriverVersion(const std::string& cl_driver_version,
 }
 
 template <>
-std::string GetDeviceInfo<std::string>(cl_device_id id, cl_device_info info) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI std::string GetDeviceInfo<std::string>(
+    cl_device_id id, cl_device_info info) {
   size_t size;
   cl_int error = clGetDeviceInfo(id, info, 0, nullptr, &size);
   if (error != CL_SUCCESS) {
@@ -115,7 +119,8 @@ std::string GetDeviceInfo<std::string>(cl_device_id id, cl_device_info info) {
 
 namespace {
 template <typename T>
-T GetPlatformInfo(cl_platform_id id, cl_platform_info info) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI T GetPlatformInfo(cl_platform_id id,
+                                                 cl_platform_info info) {
   T result;
   cl_int error = clGetPlatformInfo(id, info, sizeof(T), &result, nullptr);
   if (error != CL_SUCCESS) {
@@ -124,7 +129,8 @@ T GetPlatformInfo(cl_platform_id id, cl_platform_info info) {
   return result;
 }
 
-std::string GetPlatformInfo(cl_platform_id id, cl_platform_info info) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI std::string GetPlatformInfo(
+    cl_platform_id id, cl_platform_info info) {
   size_t size;
   cl_int error = clGetPlatformInfo(id, info, 0, nullptr, &size);
   if (error != CL_SUCCESS) {
@@ -139,7 +145,8 @@ std::string GetPlatformInfo(cl_platform_id id, cl_platform_info info) {
   return result;
 }
 
-void GetDeviceWorkDimsSizes(cl_device_id id, int3* result) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void GetDeviceWorkDimsSizes(cl_device_id id,
+                                                           int3* result) {
   int dims_count =
       GetDeviceInfo<cl_uint>(id, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS);
   if (dims_count < 3) {
@@ -195,7 +202,8 @@ bool IsGPUVersionInRange(int gpu_version, int min_version, int max_version) {
   return gpu_version >= min_version && gpu_version < max_version;
 }
 
-GpuInfo GpuInfoFromDeviceID(cl_device_id id, cl_platform_id platform_id) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI GpuInfo
+GpuInfoFromDeviceID(cl_device_id id, cl_platform_id platform_id) {
   GpuInfo info;
   info.opencl_info.platform_version =
       GetPlatformInfo(platform_id, CL_PLATFORM_VERSION);
@@ -377,6 +385,16 @@ GpuInfo GpuInfoFromDeviceID(cl_device_id id, cl_platform_id platform_id) {
     ParsePowerVRDriverVersion(info.opencl_info.driver_version,
                               info.powervr_info.driver_version);
   }
+  if (info.SupportsExtension("cl_khr_cooperative_matrix") &&
+      clGetExtensionFunctionAddressForPlatform) {
+    // Resolve for this device's platform, not a process-global driver. Device
+    // construction precedes loading the remaining platform extension functions.
+    const auto get_matrix_info = reinterpret_cast<cooperative_matrix::GetInfo>(
+        clGetExtensionFunctionAddressForPlatform(
+            platform_id, "clGetDeviceCooperativeMatrixInfoKHR"));
+    cooperative_matrix::ReadInfo(id, clGetDeviceInfo, get_matrix_info,
+                                 &info.opencl_info);
+  }
   return info;
 }
 
@@ -386,6 +404,7 @@ CLDevice::CLDevice(cl_device_id id, cl_platform_id platform_id)
     : info_(GpuInfoFromDeviceID(id, platform_id)),
       id_(id),
       platform_id_(platform_id) {
+  LoadOpenCLFunctionExtensions(platform_id_);
   if (info_.IsAdreno() &&
       info_.adreno_info.adreno_gpu == AdrenoGpu::kAdreno630) {
     acceleration::AndroidInfo android_info;
@@ -435,10 +454,18 @@ void CLDevice::DisableOneLayerTextureArray() {
   info_.adreno_info.support_one_layer_texture_array = false;
 }
 
-absl::Status CreateDefaultGPUDevice(CLDevice* result) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status CreateDefaultGPUDevice(
+    CLDevice* result) {
   // Get num. platforms
   cl_uint num_platforms;
-  cl_int status = clGetPlatformIDs(0, nullptr, &num_platforms);
+  cl_int status;
+  {
+    // Some OpenCL drivers leak memory during initial platform discovery.
+    // Don't report those leaks, as they are out of our control, in third party
+    // proprietary code.
+    absl::LeakCheckDisabler disabler;
+    status = clGetPlatformIDs(0, nullptr, &num_platforms);
+  }
   if (status != CL_SUCCESS) {
     return absl::UnknownError(
         absl::StrFormat("clGetPlatformIDs returned %d", status));
@@ -492,8 +519,6 @@ absl::Status CreateDefaultGPUDevice(CLDevice* result) {
     return absl::UnknownError("No GPU detected.");
   }
   *result = CLDevice(device_id_fastest, platform_id_fastest);
-
-  LoadOpenCLFunctionExtensions(platform_id_fastest);
 
   return absl::OkStatus();
 }

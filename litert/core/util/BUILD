@@ -20,13 +20,18 @@ package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = [
         # copybara:uncomment "@mediapipe//mediapipe/calculators/tensor:__subpackages__",
-        "//litert:litert_internal_users",
+        # copybara:uncomment_begin(oss litert_lm)
+        # "//litert:litert_internal_users",
+        # copybara:uncomment_end_and_comment_begin
+        "//visibility:public",
+        # copybara:comment_end
     ],
 )
 
 cc_library(
     name = "to_string",
     hdrs = ["to_string.h"],
+    deps = ["@com_google_absl//absl/strings"],
 )
 
 cc_library_with_testonly_vis(
@@ -35,6 +40,14 @@ cc_library_with_testonly_vis(
     hdrs = [
         "flatbuffer_tools.h",
     ],
+    # Minimal (selective) builds skip the full flatbuffer schema verifier,
+    # which otherwise links Verify() for every table in the TFLite schema.
+    copts = select({
+        "//litert:without_builtin_ops": [
+            "-DLITERT_SKIP_FLATBUFFER_VERIFICATION",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         "//litert/c:litert_common",
         "//litert/cc:litert_buffer_ref",
@@ -86,6 +99,7 @@ cc_library(
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_model_header",
+        "//litert/c:litert_model_types",
         "//litert/cc:litert_expected",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
@@ -99,6 +113,34 @@ cc_test(
         ":tensor_type_util",
         "//litert/c:litert_model",
         "//litert/c:litert_model_types",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "tensor_layout_util",
+    srcs = ["tensor_layout_util.cc"],
+    hdrs = ["tensor_layout_util.h"],
+    deps = [
+        ":tensor_type_util",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "tensor_layout_util_test",
+    srcs = ["tensor_layout_util_test.cc"],
+    deps = [
+        ":tensor_layout_util",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
@@ -127,7 +169,7 @@ cc_library(
     hdrs = ["perfetto_profiling.h"],
     defines = ["LITERT_PERFETTO_ENABLED"],
     visibility = ["//visibility:private"],
-    # copybara:uncomment deps = ["//third_party/perfetto:libperfetto_client_experimental"],
+    # copybara:uncomment deps = ["@perfetto//:libperfetto_client_experimental"],
 )
 
 cc_library(

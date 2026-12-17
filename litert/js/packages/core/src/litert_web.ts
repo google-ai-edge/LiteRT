@@ -14,16 +14,17 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {WasmModule} from '@litertjs/utils';
 
 import {CompiledModel} from './compiled_model';
 import {Environment} from './environment';
 import {getGlobalLiteRt} from './global_litert';
 import {readableStreamDefaultReaderToUint8Array, urlToUint8Array} from './load_utils';
 import {Model} from './model';
-import {CompileOptions} from './model_types';
+import {CompileOptions, fillCompileOptions} from './model_types';
 import {Deletable, LiteRtWasm} from './wasm_binding_types';
 import {isJspiSupported} from './wasm_feature_detect';
+import {TensorFunction, AuthoredModel} from './authored_model';
 
 /**
  * Check if the browser supports WebGPU.
@@ -60,6 +61,20 @@ export function loadAndCompile(
     compileOptions?: CompileOptions,
     ): Promise<CompiledModel> {
   return getGlobalLiteRt().loadAndCompile(model, compileOptions);
+}
+
+/**
+ * Authors a tensor arithmetic function into an AuthoredModel.
+ *
+ * @param fn A function containing tensor arithmetic operations.
+ * @param compileOptions Options for compilation (e.g. accelerator, environment).
+ * @return An AuthoredModel instance ready to run or compile.
+ */
+export function author(
+    fn: TensorFunction,
+    compileOptions?: CompileOptions,
+): AuthoredModel {
+  return getGlobalLiteRt().author(fn, compileOptions);
 }
 
 /**
@@ -114,6 +129,22 @@ export class LiteRt {
   }
 
   /**
+   * Registers an object to be deleted when this LiteRt instance is deleted.
+   * Internal use only.
+   */
+  _registerObjectForDeletion(object: Deletable) {
+    this.objectsToDelete.add(object);
+  }
+
+  /**
+   * Unregisters an object from being deleted when this LiteRt instance is
+   * deleted. Internal use only.
+   */
+  _unregisterObjectForDeletion(object: Deletable) {
+    this.objectsToDelete.delete(object);
+  }
+
+  /**
    * Loads and compiles a LiteRt model.
    *
    * @param model The model data. This can be a string (the model url), a URL
@@ -152,25 +183,36 @@ export class LiteRt {
           'environment.');
     }
 
-    const cpuOptions = compileOptions.cpuOptions ??
-        {numThreads: this.liteRtWasm.getThreadCount()};
+    const filledCompileOptions = fillCompileOptions(
+        compileOptions, environment, this.liteRtWasm.getThreadCount());
 
-    const filledCompileOptions: Required<CompileOptions> = {
-      environment,
-      accelerator,
-      cpuOptions,
-      gpuOptions: compileOptions.gpuOptions ?? {},
-      webNNOptions: compileOptions.webNNOptions ?? {},
-    };
-
-    const ptr = this.liteRtWasm._malloc(modelData.byteLength);
+    // `_malloc` returns a signed i32, which reads back negative once the heap
+    // grows past 2GB. Reinterpret it as unsigned before using it to index the
+    // heap, or the `HEAPU8.set` below throws a `RangeError`.
+    const ptr = this.liteRtWasm._malloc(modelData.byteLength) >>> 0;
+    if (ptr === 0) {
+      throw new Error(
+          `Failed to allocate ${modelData.byteLength} bytes of Wasm memory ` +
+          `for the model.`);
+    }
     this.liteRtWasm.HEAPU8.set(modelData, ptr);
-    const wasmModel = this.liteRtWasm.loadModel(
+    const wasmModelResult = this.liteRtWasm.loadModel(
         filledCompileOptions.environment.liteRtEnvironment, ptr,
         modelData.byteLength);
-    const wasmCompiledModel = await this.liteRtWasm.compileModel(
+    if (wasmModelResult instanceof Error) {
+      this.liteRtWasm._free(ptr);
+      throw wasmModelResult;
+    }
+    const wasmModel = wasmModelResult;
+    const wasmCompiledModelResult = await this.liteRtWasm.compileModel(
         filledCompileOptions.environment.liteRtEnvironment, wasmModel,
         filledCompileOptions);
+    if (wasmCompiledModelResult instanceof Error) {
+      wasmModel.delete();
+      this.liteRtWasm._free(ptr);
+      throw wasmCompiledModelResult;
+    }
+    const wasmCompiledModel = wasmCompiledModelResult;
     const loadedModel = new Model(wasmModel, () => {
       this.liteRtWasm._free(ptr);
     });
@@ -212,6 +254,17 @@ export class LiteRt {
     }
 
     return compiledModel;
+  }
+
+  /**
+   * Authors a tensor arithmetic function into an AuthoredModel.
+   */
+  author(fn: TensorFunction, compileOptions: CompileOptions = {}): AuthoredModel {
+    // Leave `environment` unset when omitted so AuthoredModel can infer it
+    // from concrete Tensor inputs, falling back to the default environment.
+    const model = new AuthoredModel(fn, compileOptions);
+    this.objectsToDelete.add(model);
+    return model;
   }
 
   delete() {

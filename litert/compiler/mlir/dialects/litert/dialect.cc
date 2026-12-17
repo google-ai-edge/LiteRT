@@ -31,7 +31,6 @@
 namespace litert {
 
 void LITERTDialect::initialize() {
-  registerOps();
   addInterface<LazyBlobManagerDialectInterface>();
   addInterface<CallbackResourceManagerDialectInterface>();
   registerAttributes();

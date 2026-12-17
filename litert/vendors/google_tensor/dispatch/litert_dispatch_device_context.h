@@ -17,18 +17,33 @@
 
 #include <cstddef>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/types/optional_ref.h"  // from @com_google_absl
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_profiler_types.h"
 #include "litert/c/options/litert_google_tensor_options_type.h"
+#include "litert/cc/internal/litert_dispatch_delegate_vendor_options.h"
 #include "litert/vendors/c/litert_dispatch.h"
-#if LITERT_HAS_DARWINN_OPTIONS_SUPPORT
-#include "litert/vendors/google_tensor/dispatch/google/litert_darwinn_runtime_options.h"
-#endif  // LITERT_HAS_DARWINN_OPTIONS_SUPPORT
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+#include "litert/c/options/google/litert_google_tensor_privileged_options_type.h"
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
+
+namespace litert::google_tensor {
+
+// Maps (signature_name, tensor_name) to coherency preference
+// (true for coherent).
+using TensorCoherencyMap =
+    absl::flat_hash_map<std::pair<std::string, std::string>, bool>;
+
+}  // namespace litert::google_tensor
 
 // This class is thread-compatible.
 class LiteRtDispatchDeviceContextT {
@@ -37,6 +52,10 @@ class LiteRtDispatchDeviceContextT {
   struct GoogleTensorOptionsData {
     std::optional<LiteRtGoogleTensorOptionsPerformanceMode> performance_mode =
         std::nullopt;
+    // Map from (signature_name, tensor_name) to coherency preference.
+    litert::google_tensor::TensorCoherencyMap input_coherency_map;
+    // Map from (signature_name, tensor_name) to coherency preference.
+    litert::google_tensor::TensorCoherencyMap output_coherency_map;
   };
 
   static LiteRtStatus Create(const LiteRtRuntimeContext* runtime_context,
@@ -73,24 +92,86 @@ class LiteRtDispatchDeviceContextT {
 
   ThrContext* absl_nonnull thr_context() { return thr_context_; }
 
-#if LITERT_HAS_DARWINN_OPTIONS_SUPPORT
-  std::optional<litert::LiteRtDarwinnRuntimeOptionsT>& darwinn_options() {
-    return darwinn_options_;
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+  absl::optional_ref<const LrtGoogleTensorPrivilegedOptionsT>
+  GetGoogleTensorPrivilegedOptions() const {
+    return google_tensor_privileged_options_;
   }
-#endif  // LITERT_HAS_DARWINN_OPTIONS_SUPPORT
 
-  std::optional<GoogleTensorOptionsData>& google_tensor_options() {
+  void SetGoogleTensorPrivilegedOptions(
+      std::optional<LrtGoogleTensorPrivilegedOptionsT>
+          google_tensor_privileged_options) {
+    google_tensor_privileged_options_ =
+        std::move(google_tensor_privileged_options);
+  }
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+
+  absl::optional_ref<const GoogleTensorOptionsData> GetGoogleTensorOptions()
+      const {
     return google_tensor_options_;
   }
 
+  void SetGoogleTensorOptions(
+      std::optional<GoogleTensorOptionsData> google_tensor_options) {
+    google_tensor_options_ = std::move(google_tensor_options);
+  }
+
+  void SetVendorHook(LiteRtHook hook);
+  LiteRtHook GetVendorHook() const;
+
+  void SetVendorHookUserData(void* data);
+  void* GetVendorHookUserData() const;
+
   const LiteRtRuntimeContext* runtime_context() const {
     return runtime_context_;
+  }
+
+  absl::optional_ref<const litert::internal::DispatchDelegateVendorOptions>
+  GetDispatchDelegateVendorOptions() const {
+    return dispatch_delegate_vendor_options_;
+  }
+
+  void SetDispatchDelegateVendorOptions(
+      std::optional<litert::internal::DispatchDelegateVendorOptions>
+          dispatch_delegate_vendor_options) {
+    dispatch_delegate_vendor_options_ =
+        std::move(dispatch_delegate_vendor_options);
   }
 
   LiteRtStatus AnnotateSystemAttribute(const char* absl_nonnull key,
                                        const char* absl_nonnull value);
 
  private:
+  // Cache key for loaded executable files.
+  struct ExecutableFileCacheKey {
+    ExecutableFileCacheKey(int fd, size_t size, size_t offset)
+        : fd(fd), size(size), offset(offset) {}
+
+    template <typename H>
+    friend H AbslHashValue(H h, const ExecutableFileCacheKey& other) {
+      return H::combine(std::move(h), other.fd, other.size, other.offset);
+    }
+
+    friend bool operator==(const ExecutableFileCacheKey& lhs,
+                           const ExecutableFileCacheKey& rhs) {
+      return lhs.fd == rhs.fd && lhs.size == rhs.size &&
+             lhs.offset == rhs.offset;
+    }
+
+    int fd;
+    size_t size;
+    size_t offset;
+  };
+
+  // Aggregates data associated with an executable.
+  struct ExecutableData {
+    explicit ExecutableData(LiteRtDispatchExecutableHandle handle)
+        : handle(handle), ref_count(1) {}
+
+    LiteRtDispatchExecutableHandle handle;
+    int ref_count;
+  };
+
   struct MmapRegion {
     LiteRtDispatchExecutableHandle exec_handle;
     void* addr;
@@ -107,10 +188,13 @@ class LiteRtDispatchDeviceContextT {
 
   const LiteRtRuntimeContext* runtime_context_;
   ThrContext* absl_nonnull thr_context_;
-#if LITERT_HAS_DARWINN_OPTIONS_SUPPORT
-  std::optional<litert::LiteRtDarwinnRuntimeOptionsT> darwinn_options_;
-#endif  // LITERT_HAS_DARWINN_OPTIONS_SUPPORT
+#if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
+  std::optional<LrtGoogleTensorPrivilegedOptionsT>
+      google_tensor_privileged_options_;
+#endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   std::optional<GoogleTensorOptionsData> google_tensor_options_;
+  std::optional<litert::internal::DispatchDelegateVendorOptions>
+      dispatch_delegate_vendor_options_;
   // A device context cannot be destroyed with any registered graphs.
   absl::flat_hash_set<LiteRtDispatchGraph> registered_graphs_;
   // Each region backs an executable's bytecode and must outlive any graph
@@ -122,6 +206,12 @@ class LiteRtDispatchDeviceContextT {
   // other executable types like custom-compiled binaries. TFLite
   // flatbuffers can contain multiple signatures.
   absl::flat_hash_set<LiteRtDispatchExecutableHandle> tflite_executables_;
+  // Associates an executable file's cache key with its handle.
+  absl::flat_hash_map<ExecutableFileCacheKey, ExecutableData>
+      cache_key_to_exec_data_;
+
+  LiteRtHook vendor_hook_ = nullptr;
+  void* vendor_hook_user_data_ = nullptr;
 };
 
 #endif  // ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_DISPATCH_LITERT_DISPATCH_DEVICE_CONTEXT_H_

@@ -16,6 +16,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+// Lint prefers absl over <chrono>, but we need a steady monotonic clock that
+// measures elapsed real time unaffected by wall-clock adjustments and ignoring
+// periods when the device is suspended, which absl does not provide.
+#include <chrono>  // NOLINT(build/c++11)
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -30,8 +35,16 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#if !defined(LITERT_DISABLE_CPU)
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
+#endif  // !defined(LITERT_DISABLE_CPU)
 #include "litert/c/options/litert_cpu_options.h"
-#include "litert/cc/internal/scoped_weight_source.h"
+#include "tflite/c/c_api.h"
 #include "tflite/mutable_op_resolver.h"
 
 #if !defined(LITERT_WINDOWS_OS)
@@ -39,7 +52,6 @@
 #endif  // !defined(LITERT_WINDOWS_OS)
 
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
-#include "absl/status/status.h"  // from @com_google_absl
 #include "litert/c/litert_layout.h"
 #include "litert/cc/internal/litert_consts.h"
 #include "litert/core/filesystem.h"
@@ -48,16 +60,14 @@
 #include <android/hardware_buffer.h>
 #endif
 
-#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
-#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_accelerator.h"
-#include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_delegate_wrapper.h"
+#include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
@@ -66,6 +76,7 @@
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_profiler_event.h"
+#include "litert/c/litert_profiler_types.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/c/litert_tensor_buffer_types.h"
@@ -75,15 +86,21 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_opaque_options.h"
+#include "litert/compiler/plugin/litert_compiler_options.h"
 #include "litert/core/buffer_error_reporter.h"
 #include "litert/core/build_stamp.h"
+#include "litert/core/dispatch_op_schema.h"
 #include "litert/core/error_reporter.h"
+#include "litert/core/model/buffer_manager.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/subgraph_call_graph.h"
 #include "litert/core/util/perfetto_profiling.h"
 #include "tflite/model_builder.h"
 #if !defined(LITERT_DISABLE_NPU)
+#include "litert/cc/internal/litert_dispatch_delegate_vendor_options.h"
 #include "litert/compiler/plugin/compiler_plugin.h"
 #include "litert/core/cache/compilation_cache.h"
+#include "litert/core/model/model_load.h"
 #include "litert/core/model/model_serialize.h"
 #endif  // !defined(LITERT_DISABLE_NPU)
 #include "litert/core/options.h"
@@ -96,22 +113,23 @@
 #include "litert/runtime/litert_cpu_options.h"
 #endif  // !defined(LITERT_DISABLE_CPU)
 #include "litert/runtime/litert_runtime_options.h"
+#if !defined(LITERT_NO_BUILTIN_OPS)
 #include "litert/runtime/magic_number_utils.h"
+#include "litert/runtime/shape_specialization_utils.h"
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
 #include "litert/runtime/metrics.h"
+#include "litert/runtime/model_buffer_writes.h"
+#include "litert/runtime/stub_op_resolver.h"
 #include "litert/runtime/tensor_buffer.h"
 #include "litert/runtime/tensor_buffer_requirements.h"
 #include "litert/runtime/tensor_identifier.h"
 #include "litert/runtime/tfl_utils.h"
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-#include "third_party/odml/infra/fabric/runtime/tg_proto_converter.h"
-#include "third_party/odml/infra/fabric/runtime/transmission_graph.pb.h"
-#include "litert/runtime/fabric/compiled_model_fabric_internal.h"
-#include "litert/runtime/fabric/dispatch_runner_sb.h"
-#include "litert/runtime/fabric/litert_fabric_options.h"
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #include "weight_loader/external_weight_loader_litert.h"
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #include "tflite/converter/allocation.h"
 #include "tflite/builtin_ops.h"
+#include "tflite/core/api/op_resolver.h"
 #include "tflite/core/api/profiler.h"
 #include "tflite/core/interpreter_builder.h"
 #include "tflite/interpreter.h"
@@ -120,9 +138,10 @@
 #include "tflite/kernels/register.h"
 #include "tflite/kernels/register_ref.h"
 #endif  // LITERT_NO_BUILTIN_OPS
+#include "tflite/schema/schema_generated.h"
 
 #if defined(LITERT_NO_BUILTIN_OPS)
-#include "litert/runtime/stub_op_resolver.h"
+#include "litert/tflite_support/op_resolver/selected_ops_registry.h"
 #endif  // LITERT_NO_BUILTIN_OPS
 
 using litert::Error;
@@ -154,6 +173,50 @@ std::optional<std::string> ExtractDirectory(absl::string_view path) {
   return std::string(path.substr(0, last_sep));
 }
 
+// Whether `subgraph` executes an NPU dispatch op.
+bool HasDispatchOp(const tflite::Subgraph& subgraph) {
+  const auto& nodes_and_registration = subgraph.nodes_and_registration();
+  for (int node_index : subgraph.execution_plan()) {
+    const TfLiteRegistration& reg = nodes_and_registration[node_index].second;
+    if (reg.builtin_code == kTfLiteBuiltinCustom && reg.custom_name &&
+        absl::StrContains(reg.custom_name,
+                          litert::internal::kLiteRtDispatchOpCustomName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns the function names of the dispatch ops in the active subgraphs (see
+// `InitializeActiveSubgraphs`). A `DISPATCH_OP` in any other subgraph relies on
+// the vendor dispatch fallback for unreported functions.
+std::vector<std::string> GetExpectedDispatchFunctionNames(
+    const tflite::Interpreter& interp,
+    absl::Span<const int> active_subgraph_indices) {
+  std::vector<std::string> names;
+  for (int subgraph_no : active_subgraph_indices) {
+    const auto* const subgraph = interp.subgraph(subgraph_no);
+    const auto& nodes_and_registration = subgraph->nodes_and_registration();
+    for (int node_index : subgraph->execution_plan()) {
+      const auto& [node, reg] = nodes_and_registration[node_index];
+      if (reg.builtin_code != kTfLiteBuiltinCustom || !reg.custom_name ||
+          !absl::StrContains(reg.custom_name,
+                             litert::internal::kLiteRtDispatchOpCustomName) ||
+          !node.custom_initial_data || node.custom_initial_data_size <= 0) {
+        continue;
+      }
+      auto dispatch_opts =
+          litert::internal::GetDispatchOpOptions(litert::BufferRef<uint8_t>(
+              node.custom_initial_data, node.custom_initial_data_size));
+      if (!dispatch_opts.name.empty() &&
+          !absl::c_linear_search(names, dispatch_opts.name)) {
+        names.push_back(std::move(dispatch_opts.name));
+      }
+    }
+  }
+  return names;
+}
+
 void* StubOpInit([[maybe_unused]] TfLiteContext* context,
                  [[maybe_unused]] const char* buffer,
                  [[maybe_unused]] size_t length) {
@@ -182,6 +245,255 @@ TfLiteRegistration sStubRegistration = {
     .prepare = StubOpPrepare,
     .invoke = StubOpEval,
 };
+
+#if !defined(LITERT_DISABLE_CPU)
+class CApiForwardingOpResolver : public tflite::OpResolver {
+ public:
+  CApiForwardingOpResolver(
+      const LiteRtOptionsT::OpResolverCallbacks& callbacks,
+      std::vector<std::unique_ptr<TfLiteRegistration>>& owned_registrations)
+      : callbacks_(callbacks), owned_registrations_(owned_registrations) {}
+
+  const TfLiteRegistration* FindOp(tflite::BuiltinOperator op,
+                                   int version) const override {
+    if (callbacks_.find_builtin_op == nullptr) {
+      return nullptr;
+    }
+    const auto key = std::make_pair(static_cast<int>(op), version);
+    {
+      absl::MutexLock lock(mutex_);
+      if (auto it = builtin_cache_.find(key); it != builtin_cache_.end()) {
+        return it->second;
+      }
+    }
+    const TfLiteOperator* op_ext = callbacks_.find_builtin_op(
+        callbacks_.user_data, static_cast<int>(op), version);
+    if (op_ext == nullptr) {
+      return nullptr;
+    }
+    absl::MutexLock lock(mutex_);
+    auto [it, inserted] = builtin_cache_.try_emplace(key, nullptr);
+    if (!inserted) {
+      return it->second;
+    }
+    auto new_reg = std::make_unique<TfLiteRegistration>();
+    new_reg->builtin_code = static_cast<int32_t>(op);
+    new_reg->custom_name = nullptr;
+    new_reg->version = version;
+    new_reg->registration_external = const_cast<TfLiteOperator*>(op_ext);
+    it->second = new_reg.get();
+    owned_registrations_.push_back(std::move(new_reg));
+    return it->second;
+  }
+
+  const TfLiteRegistration* FindOp(const char* op, int version) const override {
+    if (op == nullptr || callbacks_.find_custom_op == nullptr) {
+      return nullptr;
+    }
+    const auto key = std::make_pair(std::string(op), version);
+    {
+      absl::MutexLock lock(mutex_);
+      if (auto it = custom_cache_.find(key); it != custom_cache_.end()) {
+        return it->second;
+      }
+    }
+    const TfLiteOperator* op_ext =
+        callbacks_.find_custom_op(callbacks_.user_data, op, version);
+    if (op_ext == nullptr) {
+      return nullptr;
+    }
+    absl::MutexLock lock(mutex_);
+    auto [it, inserted] = custom_cache_.try_emplace(key, nullptr);
+    if (!inserted) {
+      return it->second;
+    }
+    auto new_reg = std::make_unique<TfLiteRegistration>();
+    new_reg->builtin_code = tflite::BuiltinOperator_CUSTOM;
+    new_reg->custom_name = TfLiteOperatorGetCustomName(op_ext);
+    new_reg->version = version;
+    new_reg->registration_external = const_cast<TfLiteOperator*>(op_ext);
+    it->second = new_reg.get();
+    owned_registrations_.push_back(std::move(new_reg));
+    return it->second;
+  }
+
+ private:
+  LiteRtOptionsT::OpResolverCallbacks callbacks_;
+  mutable absl::Mutex mutex_;
+  std::vector<std::unique_ptr<TfLiteRegistration>>& owned_registrations_
+      ABSL_GUARDED_BY(mutex_);
+  mutable absl::flat_hash_map<std::pair<int, int>, const TfLiteRegistration*>
+      builtin_cache_ ABSL_GUARDED_BY(mutex_);
+  mutable absl::flat_hash_map<std::pair<std::string, int>,
+                              const TfLiteRegistration*>
+      custom_cache_ ABSL_GUARDED_BY(mutex_);
+};
+
+class CApiOpResolver : public tflite::MutableOpResolver {
+ public:
+  CApiOpResolver(
+      const LiteRtOptionsT::OpResolverCallbacks& callbacks,
+      std::vector<std::unique_ptr<TfLiteRegistration>>& owned_registrations,
+      std::unique_ptr<tflite::OpResolver> fallback_resolver = nullptr)
+      : c_api_forwarder_(callbacks, owned_registrations),
+        fallback_resolver_(std::move(fallback_resolver)) {
+    ChainOpResolver(&c_api_forwarder_);
+    if (fallback_resolver_ != nullptr) {
+      ChainOpResolver(fallback_resolver_.get());
+    }
+    may_directly_contain_user_defined_ops_ = true;
+  }
+
+ private:
+  CApiForwardingOpResolver c_api_forwarder_;
+  std::unique_ptr<tflite::OpResolver> fallback_resolver_;
+};
+#endif  // !defined(LITERT_DISABLE_CPU)
+
+using OpResolverPtr = std::unique_ptr<tflite::MutableOpResolver>;
+
+// Creates an op resolver forwarding lookups to C API callbacks, chained ahead
+// of `fallback_resolver` when non-null. Omitted in minimal CPU builds
+// (`LITERT_DISABLE_CPU`), which are always statically linked and pass an
+// in-process `tflite::MutableOpResolver` directly.
+Expected<OpResolverPtr> CreateCApiOpResolver(
+    [[maybe_unused]] const LiteRtOptionsT::OpResolverCallbacks& callbacks,
+    [[maybe_unused]] std::vector<std::unique_ptr<TfLiteRegistration>>&
+        owned_registrations,
+    [[maybe_unused]] OpResolverPtr fallback_resolver) {
+#if !defined(LITERT_DISABLE_CPU)
+  return OpResolverPtr(std::make_unique<CApiOpResolver>(
+      callbacks, owned_registrations, std::move(fallback_resolver)));
+#else
+  return Unexpected(
+      kLiteRtStatusErrorUnsupported,
+      "Op resolver callbacks are not supported in minimal CPU builds.");
+#endif  // !defined(LITERT_DISABLE_CPU)
+}
+
+// Whether the TFLite builtin and reference kernels are linked into this build.
+#if defined(LITERT_NO_BUILTIN_OPS)
+constexpr bool kHasBuiltinKernels = false;
+#else
+constexpr bool kHasBuiltinKernels = true;
+#endif  // defined(LITERT_NO_BUILTIN_OPS)
+
+// Returns the TFLite builtin kernels (or the reference kernels if
+// `use_reference_kernels` is set), or nullptr if they are not linked into this
+// build.
+OpResolverPtr MaybeCreateBuiltinKernels(
+    [[maybe_unused]] bool use_reference_kernels) {
+#if !defined(LITERT_NO_BUILTIN_OPS)
+  if (use_reference_kernels) {
+    return std::make_unique<tflite::ops::builtin::BuiltinRefOpResolver>();
+  }
+  return std::make_unique<
+      tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates>();
+#else
+  return nullptr;
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
+}
+
+// Returns the ops selected at build time (e.g. via `models = [...]`), or
+// nullptr if there are none.
+OpResolverPtr MaybeCreateSelectedOps() {
+#if defined(LITERT_NO_BUILTIN_OPS)
+  if (litert::tflite_support::HasSelectedOpsCallback()) {
+    auto resolver = std::make_unique<tflite::MutableOpResolver>();
+    litert::tflite_support::ApplySelectedOpsCallbacks(resolver.get());
+    return resolver;
+  }
+#endif  // defined(LITERT_NO_BUILTIN_OPS)
+  return nullptr;
+}
+
+// Creates the op resolver backed by the kernels available in the runtime.
+// Only used by `CreateOpResolver()` below.
+//
+// When `as_fallback` is false, the result is used as the only op resolver and
+// is never null. When `as_fallback` is true, the result is chained behind an
+// application-provided op resolver, and may be null if the runtime has nothing
+// to resolve builtin ops with.
+Expected<OpResolverPtr> CreateDefaultOpResolver(
+    LiteRtHwAcceleratorSet hardware_accelerators,
+    bool use_builtin_or_reference_cpu_backend, bool use_reference_cpu_kernels,
+    bool as_fallback) {
+  const bool use_cpu = (hardware_accelerators & kLiteRtHwAcceleratorCpu) != 0;
+
+  // 1. Builtin (or reference) kernels, when linked.
+  if (auto resolver =
+          MaybeCreateBuiltinKernels(use_cpu && use_reference_cpu_kernels)) {
+    return resolver;
+  }
+  // From here on, the build has no builtin or reference kernels.
+  if (use_cpu && use_reference_cpu_kernels) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Reference CPU kernel mode requires reference kernels.");
+  }
+
+  // 2. Ops selected at build time.
+  if (auto resolver = MaybeCreateSelectedOps()) {
+    return resolver;
+  }
+
+  // 3. No kernels at all: StubOpResolver provides minimal stub implementations
+  // for all builtin ops. These stubs allow the model to pass validation, but
+  // the actual operations must be handled by LiteRT's accelerator system
+  // (NPU > GPU > CPU) through their respective delegates.
+  const bool wants_cpu_kernels =
+      use_cpu && use_builtin_or_reference_cpu_backend;
+  if (as_fallback) {
+    const bool has_delegate =
+        (use_cpu && !wants_cpu_kernels) ||
+        (hardware_accelerators & ~kLiteRtHwAcceleratorCpu) != 0;
+    if (!has_delegate) {
+      return OpResolverPtr();
+    }
+  } else if (wants_cpu_kernels) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Builtin and reference CPU kernel modes require "
+                      "builtin kernels.");
+  }
+  return OpResolverPtr(std::make_unique<litert::internal::StubOpResolver>());
+}
+
+// Creates the op resolver used to build the interpreter, in order of
+// preference:
+//   1. Application-provided op resolver callbacks, with the runtime's default
+//      op resolver as fallback.
+//   2. Application-provided `tflite::MutableOpResolver`.
+//   3. The runtime's default op resolver.
+Expected<OpResolverPtr> CreateOpResolver(
+    LiteRtHwAcceleratorSet hardware_accelerators,
+    bool use_builtin_or_reference_cpu_backend, bool use_reference_cpu_kernels,
+    LiteRtOptions options,
+    std::vector<std::unique_ptr<TfLiteRegistration>>& owned_registrations) {
+  if (options != nullptr && options->op_resolver_callbacks.has_value()) {
+    LITERT_ASSIGN_OR_RETURN(
+        OpResolverPtr fallback_resolver,
+        CreateDefaultOpResolver(hardware_accelerators,
+                                use_builtin_or_reference_cpu_backend,
+                                use_reference_cpu_kernels,
+                                /*as_fallback=*/true));
+    return CreateCApiOpResolver(*options->op_resolver_callbacks,
+                                owned_registrations,
+                                std::move(fallback_resolver));
+  }
+  if (options != nullptr && options->op_resolver != nullptr) {
+    if (!kHasBuiltinKernels &&
+        (hardware_accelerators & kLiteRtHwAcceleratorCpu) &&
+        use_reference_cpu_kernels) {
+      return Unexpected(
+          kLiteRtStatusErrorInvalidArgument,
+          "Reference CPU kernel mode requires reference kernels.");
+    }
+    return std::make_unique<tflite::MutableOpResolver>(*options->op_resolver);
+  }
+  return CreateDefaultOpResolver(hardware_accelerators,
+                                 use_builtin_or_reference_cpu_backend,
+                                 use_reference_cpu_kernels,
+                                 /*as_fallback=*/false);
+}
 
 #if !defined(LITERT_DISABLE_NPU)
 LiteRtLogSeverity GetLogSeverityForJitCompilationFailure(
@@ -232,11 +544,10 @@ Expected<void> ValidateSchedulingInfo(
       !IsValidSchedulingPriority(scheduling_info.job_priority)) {
     return Unexpected(
         kLiteRtStatusErrorInvalidArgument,
-        absl::StrFormat(
-            "Scheduling info job_priority=%d is out of range [%d, %d]",
-            scheduling_info.job_priority,
-            kLiteRtSchedulingInfoJobPriorityHighest,
-            kLiteRtSchedulingInfoJobPriorityLowest));
+        absl::StrCat(
+            "Scheduling info job_priority=", scheduling_info.job_priority,
+            " is out of range [", kLiteRtSchedulingInfoJobPriorityHighest, ", ",
+            kLiteRtSchedulingInfoJobPriorityLowest, "]"));
   }
   return {};
 }
@@ -265,9 +576,20 @@ LiteRtCompiledModelT::LiteRtCompiledModelT(LiteRtEnvironmentT* env)
 
 LiteRtCompiledModelT::~LiteRtCompiledModelT() {
   if (profiler_ != nullptr) {
+    profiler_->TriggerHook(kLiteRtHookTypeStopAndProcess, nullptr, 0);
     delete profiler_;
     profiler_ = nullptr;
   }
+}
+
+LiteRtProfilerT* LiteRtCompiledModelT::GetOrCreateProfiler() {
+  if (profiler_ == nullptr) {
+    // Increase the default profiling buffer size to 512 * 1024 entries to
+    // prevent dropping events during LLM benchmarks.
+    profiler_ =
+        new LiteRtProfilerT(/*max_profiling_buffer_entries=*/512 * 1024);
+  }
+  return profiler_;
 }
 
 Expected<void> LiteRtCompiledModelT::InitializeRuntime(
@@ -275,8 +597,8 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
     LiteRtOptions jit_compilation_options) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Runtime Initialization");
   int num_threads = 1;
-  [[maybe_unused]] bool use_non_xnnpack_cpu_backend = false;
-  bool use_reference_cpu_kernels = false;
+  [[maybe_unused]] bool use_builtin_or_reference_cpu_backend = false;
+  [[maybe_unused]] bool use_reference_cpu_kernels = false;
 #if !defined(LITERT_DISABLE_CPU)
   LiteRtCpuOptionsT cpu_options;
   if (jit_compilation_options &&
@@ -293,40 +615,42 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
         LITERT_LOG(LITERT_WARNING, "Failed to parse CPU options");
       } else {
         num_threads = cpu_options.xnn.num_threads;
-        use_non_xnnpack_cpu_backend =
-            cpu_options.kernel_mode != kLiteRtCpuKernelModeXnnpack;
+        use_builtin_or_reference_cpu_backend =
+            cpu_options.kernel_mode == kLiteRtCpuKernelModeBuiltin ||
+            cpu_options.kernel_mode == kLiteRtCpuKernelModeReference;
         use_reference_cpu_kernels =
             cpu_options.kernel_mode == kLiteRtCpuKernelModeReference;
+        if (cpu_options.enable_ynnpack &&
+            !use_builtin_or_reference_cpu_backend) {
+          bool ynnpack_registered = false;
+          for (const auto& accelerator : env->GetAcceleratorRegistry()) {
+            const char* name = nullptr;
+            if (accelerator->GetName(accelerator.get(), &name) ==
+                    kLiteRtStatusOk &&
+                name != nullptr &&
+                absl::string_view(name) == "YNNPackAccelerator") {
+              ynnpack_registered = true;
+              break;
+            }
+          }
+          if (!ynnpack_registered) {
+            return Unexpected(kLiteRtStatusErrorUnsupported,
+                              "enable_ynnpack was requested, but the YNNPACK "
+                              "accelerator is not registered or linked.");
+          }
+        }
       }
     }
   }
 #endif  // !defined(LITERT_DISABLE_CPU)
 
-#ifdef LITERT_NO_BUILTIN_OPS
-  if ((hardware_accelerators & kLiteRtHwAcceleratorCpu) &&
-      use_non_xnnpack_cpu_backend) {
-    return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                      "Builtin and reference CPU kernel modes require builtin "
-                      "kernels.");
-  }
-  // Use StubOpResolver which provides minimal stub implementations for all
-  // builtin ops. These stubs allow the model to pass validation, but the
-  // actual operations will be handled by LiteRT's accelerator system
-  // (NPU > GPU > CPU) through their respective delegates.
-  litert::internal::StubOpResolver resolver_storage;
-  tflite::MutableOpResolver* resolver = &resolver_storage;
-#else
-  std::unique_ptr<tflite::MutableOpResolver> resolver_storage;
-  if ((hardware_accelerators & kLiteRtHwAcceleratorCpu) &&
-      use_reference_cpu_kernels) {
-    resolver_storage =
-        std::make_unique<tflite::ops::builtin::BuiltinRefOpResolver>();
-  } else {
-    resolver_storage = std::make_unique<
-        tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates>();
-  }
+  LITERT_ASSIGN_OR_RETURN(
+      std::unique_ptr<tflite::MutableOpResolver> resolver_storage,
+      CreateOpResolver(hardware_accelerators,
+                       use_builtin_or_reference_cpu_backend,
+                       use_reference_cpu_kernels, jit_compilation_options,
+                       owned_tflite_registrations_));
   tflite::MutableOpResolver* resolver = resolver_storage.get();
-#endif  // LITERT_NO_BUILTIN_OPS
 
   // Apply custom ops.
   if (jit_compilation_options) {
@@ -337,6 +661,32 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
           custom_op_dispatchers_.back()->GetTfLiteRegistration();
       resolver->AddCustom(option.op_name.c_str(), tflite_registration);
     }
+    for (const auto* reg :
+         jit_compilation_options->custom_tflite_op_registrations) {
+      if (reg->custom_name == nullptr) {
+        LITERT_LOG(LITERT_WARNING,
+                   "Custom op name is null, skipping registration");
+        continue;
+      }
+      resolver->AddCustom(reg->custom_name, reg);
+    }
+    for (const auto* op : jit_compilation_options->custom_tflite_op_operators) {
+      const char* custom_name = TfLiteOperatorGetCustomName(op);
+      if (custom_name == nullptr) {
+        LITERT_LOG(LITERT_WARNING,
+                   "Custom op name is null for TfLiteOperator, skipping "
+                   "registration");
+        continue;
+      }
+      auto new_reg = std::make_unique<TfLiteRegistration>();
+      new_reg->custom_name = custom_name;
+      new_reg->version = TfLiteOperatorGetVersion(op);
+      new_reg->registration_external = const_cast<TfLiteOperator*>(op);
+
+      resolver->AddCustom(new_reg->custom_name, new_reg.get());
+
+      owned_tflite_registrations_.push_back(std::move(new_reg));
+    }
   }
 
   // Add custom ops that are supported by the CPU / GPU accelerators.
@@ -345,6 +695,7 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
         "Convolution2DTransposeBias",
         "MaxPoolingWithArgmax2D",
         "MaxUnpooling2D",
+        "moe",
         "Resampler",
         "custom_call.GroupNorm",
         "custom_call.LayerNorm",
@@ -356,7 +707,7 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
   } else if (hardware_accelerators & kLiteRtHwAcceleratorCpu) {
     const char* accelerator_supported_custom_ops[] = {
         "Convolution2DTransposeBias", "MaxPoolingWithArgmax2D",
-        "MaxUnpooling2D"};
+        "MaxUnpooling2D", "moe"};
     for (const auto& op_name : accelerator_supported_custom_ops) {
       resolver->AddCustom(op_name, &sStubRegistration);
     }
@@ -390,8 +741,7 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
         interpreter_options.SetCompressQuantizationZeroPoints(
             runtime_options.compress_quantization_zero_points);
         if (runtime_options.enable_profiling) {
-          profiler_ =
-              new LiteRtProfilerT(/*max_profiling_buffer_entries=*/2048);
+          GetOrCreateProfiler();
         }
         interpreter_options.SetDisableDelegateClustering(
             runtime_options.disable_delegate_clustering);
@@ -415,6 +765,17 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
   tflite::InterpreterBuilder builder(
       fb_model_->GetModel(), *resolver, error_reporter_.get(),
       &interpreter_options, fb_model_->allocation());
+#if !defined(LITERT_NO_BUILTIN_OPS)
+  if (shape_specializations_ != nullptr) {
+    std::vector<tflite::InterpreterBuilder::SubgraphSpecialization> subgraphs;
+    subgraphs.reserve(shape_specializations_->size());
+    for (const litert::internal::SubgraphWithSpecializedShapes& specialization :
+         *shape_specializations_) {
+      subgraphs.push_back(specialization.subgraph);
+    }
+    builder.SetSubgraphSpecializations(std::move(subgraphs));
+  }
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
   {
     LITERT_PERFETTO_TRACE_EVENT("CompiledModel TFLite Graph Conversion");
     builder(&interp_);
@@ -434,9 +795,9 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
                     binding.tensor_name.c_str());
         return Unexpected(
             kLiteRtStatusErrorInvalidArgument,
-            absl::StrFormat("Failed to apply external tensor binding for "
-                            "signature %s, tensor %s.",
-                            binding.signature_name, binding.tensor_name));
+            absl::StrCat(
+                "Failed to apply external tensor binding for signature ",
+                binding.signature_name, ", tensor ", binding.tensor_name, "."));
       }
     }
   }
@@ -451,6 +812,8 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
         new std::string(litert::kDefaultSignatureKey);
     signature_keys_.push_back(default_signature_key);
   }
+  LITERT_RETURN_IF_ERROR(InitializeActiveSubgraphs(jit_compilation_options));
+  MarkSignatureIoTensorsNonCpu();
 
   signature_needs_allocation_.clear();
 
@@ -475,65 +838,178 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
   interp_->SetExternalContext(kTfLiteLiteRtBufferContext,
                               buffer_context_.get());
 
-  std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source;
-  auto* options_impl =
-      reinterpret_cast<LiteRtOptionsT*>(jit_compilation_options);
-  if (options_impl != nullptr) {
-    options_impl->weight_loader = nullptr;
-    scoped_weight_source = std::move(options_impl->scoped_weight_source);
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  // Check if the external weights is provided by the client.
+  if (jit_compilation_options == nullptr) {
+    weight_loader_owned_ = weight_loader::CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), fb_model_->GetModel(), model_directory_);
+    weight_loader_ = weight_loader_owned_.get();
+  } else if (jit_compilation_options->weight_loader == nullptr) {
+    weight_loader_owned_ = weight_loader::CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), fb_model_->GetModel(), model_directory_,
+        std::move(jit_compilation_options->scoped_weight_source),
+        static_cast<const weight_loader::WeightInMemoryMap*>(
+            jit_compilation_options->weight_in_memory_map),
+        std::static_pointer_cast<weight_loader::WebWeightUploader>(
+            jit_compilation_options->web_weight_uploader));
+    weight_loader_ = weight_loader_owned_.get();
+  } else {
+    weight_loader_ = jit_compilation_options->weight_loader;
   }
-  weight_loader_ = weight_loader::CreateLiteRtWeightLoader(
-      LrtGetRuntimeContext(), fb_model_->GetModel(), model_directory_,
-      std::move(scoped_weight_source));
-  has_external_weights_ = false;
-  if (weight_loader_) {
-    auto weight_infos = weight_loader_->GetWeightInfo();
-    has_external_weights_ = !weight_infos.empty();
-    if (!has_external_weights_) {
-      LITERT_LOG(LITERT_DEBUG,
-                 "External weight loader: no external weight tensors found");
-      return {};
-    }
-    if (hardware_accelerators & kLiteRtHwAcceleratorCpu) {
-      weight_loader::WeightAccessRequest request;
-      request.cpu = true;
-      // TODO(b/456318365): Handle weight access request to support multiple
-      // backends.
-      request.opencl = false;
-      absl::Status prepare_status = weight_loader_->PrepareAccess(request, env);
-      if (!prepare_status.ok()) {
-        return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                                  std::string(prepare_status.message()));
-      }
-    }
-
-    if (options_impl != nullptr) {
-      options_impl->weight_loader = weight_loader_.get();
-    }
-
-    // Inspect the weight infos to log the available weights for GPU delegates.
+  auto weight_infos = weight_loader_->GetWeightInfo();
+  if (weight_infos.empty()) {
+    weight_loader_ = nullptr;
     LITERT_LOG(LITERT_DEBUG,
-               "External weight loader: %zu weight tensors available for GPU "
-               "delegates",
-               weight_infos.size());
-    for (const auto& info : weight_infos) {
-      if (info.packing.empty()) {
-        LITERT_LOG(LITERT_DEBUG,
-                   "  Weight tensor: external_buffer_id=%u, packing=<none>",
-                   info.external_buffer_id);
-      } else {
-        LITERT_LOG(LITERT_DEBUG,
-                   "  Weight tensor: external_buffer_id=%u, packing=%.*s",
-                   info.external_buffer_id,
-                   static_cast<int>(info.packing.size()), info.packing.data());
+               "External weight loader: no external weight tensors found");
+    return {};
+  }
+
+  if (hardware_accelerators & kLiteRtHwAcceleratorCpu) {
+    weight_loader::WeightAccessRequest request;
+    request.cpu = true;
+    // TODO(b/456318365): Handle weight access request to support multiple
+    // backends.
+    request.opencl = false;
+    LiteRtStatus prepare_status = kLiteRtStatusOk;
+    if (jit_compilation_options != nullptr &&
+        jit_compilation_options->weight_loader != nullptr &&
+        fb_model_ != nullptr && fb_model_->GetModel() != nullptr) {
+      const auto* ext_buffers = fb_model_->GetModel()->external_buffers();
+      if (ext_buffers != nullptr) {
+        for (const auto* ext_buf : *ext_buffers) {
+          if (ext_buf != nullptr) {
+            prepare_status = weight_loader_->PrepareAccessForBuffer(
+                ext_buf->id(), request, env);
+            if (prepare_status != kLiteRtStatusOk) {
+              break;
+            }
+          }
+        }
       }
+    } else {
+      prepare_status = weight_loader_->PrepareAccess(request, env);
+    }
+#ifdef __EMSCRIPTEN__
+    if (prepare_status != kLiteRtStatusOk) {
+      LITERT_LOG(LITERT_WARNING,
+                 "External weight loader: failed to prepare CPU access: %s. "
+                 "Continuing as weights may be provided via other means (e.g. "
+                 "streaming).",
+                 LiteRtGetStatusString(prepare_status));
+    }
+#else
+    if (prepare_status != kLiteRtStatusOk) {
+      weight_loader_ = nullptr;
+      return litert::Unexpected(prepare_status,
+                                "External weight loader: failed to prepare CPU "
+                                "access to external weights.");
+    }
+#endif
+  }
+
+  // Inform delegates and the other components about the weight loader.
+  if (jit_compilation_options != nullptr) {
+    jit_compilation_options->weight_loader = weight_loader_;
+  }
+
+  // Inspect the weight infos to log the available weights for GPU delegates.
+  LITERT_LOG(LITERT_DEBUG,
+             "External weight loader: %zu weight tensors available for GPU "
+             "delegates",
+             weight_infos.size());
+  for (const auto& info : weight_infos) {
+    if (info.packing == nullptr || info.packing[0] == '\0') {
+      LITERT_LOG(LITERT_DEBUG,
+                 "  Weight tensor: external_buffer_id=%u, packing=<none>",
+                 info.external_buffer_id);
+    } else {
+      LITERT_LOG(LITERT_DEBUG,
+                 "  Weight tensor: external_buffer_id=%u, packing=%s",
+                 info.external_buffer_id, info.packing);
     }
   }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  return {};
+}
+
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+Expected<void> LiteRtCompiledModelT::ResolveExternalWeightsForCompilation(
+    LiteRtModelT& model, LiteRtOptions jit_compilation_options,
+    LiteRtEnvironmentT& env) {
+  auto* buffers = model.Buffers();
+  std::vector<LiteRtModelT::BufferId> external_ids;
+  for (LiteRtModelT::BufferId id = 1; id < buffers->NumBuffers(); ++id) {
+    auto context = buffers->GetContext(id);
+    if (context && context->get().external.has_value()) {
+      external_ids.push_back(id);
+    }
+  }
+  if (external_ids.empty()) {
+    return {};
+  }
+
+  const auto& tfl_wrapper = litert::internal::GetTflFlatbuffer(model);
+  if (tfl_wrapper.PackedModel() == nullptr) {
+    return litert::Unexpected(
+        kLiteRtStatusErrorRuntimeFailure,
+        "External weights need the model's original flatbuffer");
+  }
+  if (jit_compilation_options->weight_loader != nullptr) {
+    weight_loader_ = jit_compilation_options->weight_loader;
+  } else {
+    weight_loader_owned_ = weight_loader::CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), tfl_wrapper.PackedModel(), model_directory_,
+        std::move(jit_compilation_options->scoped_weight_source),
+        static_cast<const weight_loader::WeightInMemoryMap*>(
+            jit_compilation_options->weight_in_memory_map),
+        std::static_pointer_cast<weight_loader::WebWeightUploader>(
+            jit_compilation_options->web_weight_uploader));
+    weight_loader_ = weight_loader_owned_.get();
+  }
+  weight_loader::WeightAccessRequest request;
+  request.cpu = true;
+  request.opencl = false;
+  if (LiteRtStatus status = weight_loader_->PrepareAccess(request, &env);
+      status != kLiteRtStatusOk) {
+    return litert::Unexpected(
+        status,
+        "External weight loader: failed to map the external weights for "
+        "compilation");
+  }
+
+  for (const auto id : external_ids) {
+    auto context = buffers->GetContext(id);
+    const auto& external = context->get().external;
+    const weight_loader::WeightAccess* access =
+        weight_loader_->GetExternalWeightByBuffer(external->id);
+    LiteRtTensorBuffer host_buffer =
+        access != nullptr ? access->GetHostBuffer() : nullptr;
+    void* host_memory = nullptr;
+    if (host_buffer == nullptr ||
+        LiteRtGetTensorBufferHostMemory(host_buffer, &host_memory) !=
+            kLiteRtStatusOk ||
+        host_memory == nullptr) {
+      return litert::Unexpected(
+          kLiteRtStatusErrorRuntimeFailure,
+          absl::StrCat("External weight loader: no host mapping for external "
+                       "buffer id ",
+                       external->id));
+    }
+    LITERT_RETURN_IF_ERROR(buffers->SetNonOwnedBuffer(
+        id, litert::BufferRef<uint8_t>(host_memory, external->length)));
+  }
+  // The runtime initialization keeps using this loader: the serialized model
+  // refers to the same external buffer ids.
+  jit_compilation_options->weight_loader = weight_loader_;
+  LITERT_LOG(LITERT_INFO,
+             "External weight loader: %zu external constants mapped for "
+             "compilation",
+             external_ids.size());
   return {};
 }
 
 Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
-  if (!weight_loader_ || !has_external_weights_) {
+  if (!weight_loader_) {
     return {};
   }
 
@@ -550,18 +1026,16 @@ Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
       if (!weight_access) {
         return litert::Unexpected(
             kLiteRtStatusErrorRuntimeFailure,
-            absl::StrFormat(
-                "Failed to get external weight for buffer id %u (tensor %zu)",
-                external_buffer_id, tensor_index));
+            absl::StrCat("Failed to get external weight for buffer id ",
+                         external_buffer_id, " (tensor ", tensor_index, ")"));
       }
 
       LiteRtTensorBuffer host_buffer = weight_access->GetHostBuffer();
       if (!host_buffer) {
         return litert::Unexpected(
             kLiteRtStatusErrorRuntimeFailure,
-            absl::StrFormat(
-                "Host tensor buffer is null for buffer id %u (tensor %zu)",
-                external_buffer_id, tensor_index));
+            absl::StrCat("Host tensor buffer is null for buffer id ",
+                         external_buffer_id, " (tensor ", tensor_index, ")"));
       }
 
       void* host_memory_addr = nullptr;
@@ -569,17 +1043,16 @@ Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
           kLiteRtStatusOk) {
         return litert::Unexpected(
             kLiteRtStatusErrorRuntimeFailure,
-            absl::StrFormat(
-                "Failed to get host memory for buffer id %u (tensor %zu)",
-                external_buffer_id, tensor_index));
+            absl::StrCat("Failed to get host memory for buffer id ",
+                         external_buffer_id, " (tensor ", tensor_index, ")"));
       }
 
       TfLiteTensor* tensor = subgraph->tensor(tensor_index);
       if (!tensor) {
         return litert::Unexpected(
             kLiteRtStatusErrorRuntimeFailure,
-            absl::StrFormat("Tensor %zu not found in subgraph %d", tensor_index,
-                            subgraph_idx));
+            absl::StrCat("Tensor ", tensor_index, " not found in subgraph ",
+                         subgraph_idx));
       }
 
       // Set the tensor data to point to the external weight buffer.
@@ -599,6 +1072,7 @@ Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
   }
   return {};
 }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
 namespace {
 
@@ -665,7 +1139,6 @@ void SetModelSourceInfoFromAllocation(const tflite::Allocation* allocation,
 }
 
 #if !defined(LITERT_DISABLE_NPU)
-
 Expected<std::vector<litert::internal::CompilerPlugin>> TryGetCompilerPlugins(
     LiteRtOptionsT& options, LiteRtEnvironmentT& env,
     LiteRtHwAcceleratorSet hw_accelerators) {
@@ -721,31 +1194,6 @@ std::optional<litert::internal::CompilationCache> MaybeCreateCompilationCache(
   }
   return std::nullopt;
 }
-
-void TryApplyPluginsImpl(
-    LiteRtModel model, LiteRtHwAcceleratorSet selected_hw_accelerators,
-    std::vector<litert::internal::CompilerPlugin>& compiler_plugins,
-    bool* mutated) {
-  LITERT_LOG(LITERT_INFO, "Applying compiler plugins...");
-  // TODO: b/409819691 - Pass user provided `LiteRtOptions` down to the
-  // vendor code (nullptr are safe for now).
-  auto jit_result = litert::internal::ApplyPlugins(
-      model, selected_hw_accelerators, compiler_plugins, mutated);
-  if (!jit_result) {
-    LITERT_LOG(GetLogSeverityForJitCompilationFailure(selected_hw_accelerators),
-               "Failed to apply compiler plugins: %s",
-               jit_result.Error().Message().c_str());
-  } else {
-    LITERT_LOG(LITERT_INFO, "%d compiler plugins were applied successfully: %s",
-               jit_result->num_applied_plugins,
-               jit_result->success_message.c_str());
-    if (!jit_result->error_message.empty()) {
-      LITERT_LOG(LITERT_ERROR, "Plugin errs: %s",
-                 jit_result->error_message.c_str());
-    }
-  }
-}
-
 #endif  // !defined(LITERT_DISABLE_NPU)
 
 }  // namespace
@@ -754,8 +1202,22 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
     LiteRtModelT& model, LiteRtHwAcceleratorSet hw_accelerators,
     LiteRtOptions options, LiteRtEnvironmentT& env) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Graph Loading");
+  // Windows charges a copy-on-write view of the model file in full; the model
+  // is written to only through MakeModelBufferWritable. A model for NPU or GPU
+  // has its view made read-only: their weights are copied out (to the NPU or
+  // the GPU), so the view would otherwise hold a commit charge as large as the
+  // inline weights for nothing. A CPU-only model keeps the copy-on-write view,
+  // because making it read-only costs initialization time.
+  if (hw_accelerators & (kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorGpu)) {
+    litert::internal::KeepModelBufferReadOnlyUntilWritten(
+        litert::internal::GetTflFlatbuffer(model).Buf().Data());
+  }
+#if !defined(LITERT_NO_BUILTIN_OPS)
+  // Shape specializations were computed from the magic numbers in Create(),
+  // which are replaced in place here.
   LITERT_RETURN_IF_ERROR(
       litert::internal::ReplaceMagicNumbersIfAny(env, model));
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
 
   if (auto source_path = model.SourcePath()) {
     model_directory_ = ExtractDirectory(*source_path);
@@ -763,18 +1225,43 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
     model_directory_.reset();
   }
 
-  // If hardware acceleration is requested then apply the plugins to the model
-  // and initialize the compiled model from the translated LiteRt model.
-  if (hw_accelerators != kLiteRtHwAcceleratorNone) {
+  // Recorded before plugins run, for when `fb_model_` is built from the
+  // original FlatBuffer; the other paths record the model they build from.
+  record_call_graph_ = (hw_accelerators & kLiteRtHwAcceleratorNpu) &&
+                       options != nullptr &&
+                       !options->selected_signature_keys.empty();
+  RecordSubgraphCallGraph(model);
+
+  // A compiler plugin is applied only if its supported hardware overlaps the
+  // requested accelerators (see LiteRtGetCompilerPluginSupportedHardware): NPU
+  // for all plugins, and GPU for some (e.g. NVIDIA). A CPU-only request can
+  // never use one, so it skips loading the plugins, which would otherwise cost
+  // initialization time and log errors when a plugin's vendor SDK is not
+  // installed.
+  const bool maybe_using_compiler_plugin =
+      (hw_accelerators & (kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorGpu)) !=
+      0;
+
+  // If a compiler plugin may be used then apply the plugins to the model and
+  // initialize the compiled model from the translated LiteRt model.
+  if (maybe_using_compiler_plugin) {
 #if !defined(LITERT_DISABLE_NPU)
     // Check if the model is pre-compiled by looking for LiteRt build stamp.
     // Fall through to the next step if it's pre-compiled, else try to apply
     // plugins to the model.
     if (!IsCompiled(model)) {
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+      if (hw_accelerators & kLiteRtHwAcceleratorNpu) {
+        LITERT_RETURN_IF_ERROR(
+            ResolveExternalWeightsForCompilation(model, options, env));
+      }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
       Expected<bool> maybe_initialized_model =
           ApplyPluginsWithCaching(model, hw_accelerators, *options, env);
-      if (maybe_initialized_model.HasValue() &&
-          maybe_initialized_model.Value() == true) {
+      if (!maybe_initialized_model.HasValue()) {
+        return maybe_initialized_model.Error();
+      }
+      if (maybe_initialized_model.Value() == true) {
         // The compiled model's flatbuffer has initialized by applying the
         // plugins.
         return {};
@@ -847,11 +1334,36 @@ class ScopedCompilationOptionsModifier {
   int num_appended_options_ = 0;
 };
 
+LITERT_NO_CFI_CHECK LiteRtStatus
+GetAcceleratorHardwareSupport(LiteRtAcceleratorT* accelerator,
+                              LiteRtHwAcceleratorSet* supported_hardware) {
+  return accelerator->GetHardwareSupport(accelerator, supported_hardware);
+}
+
+LITERT_NO_CFI_CHECK LiteRtStatus
+GetAcceleratorName(LiteRtAcceleratorT* accelerator, const char** name) {
+  return accelerator->GetName(accelerator, name);
+}
+
+LITERT_NO_CFI_CHECK LiteRtStatus CreateAcceleratorDelegate(
+    LiteRtRuntimeContext* runtime_context, LiteRtEnvironmentT* env,
+    LiteRtAcceleratorT* accelerator, LiteRtOptions compilation_options,
+    LiteRtDelegateWrapper* delegate) {
+  return accelerator->CreateDelegate(runtime_context, env, accelerator,
+                                     compilation_options, delegate);
+}
+
+LITERT_NO_CFI_CHECK LiteRtStatus GetAcceleratorHooks(
+    LiteRtAcceleratorT* accelerator, LiteRtRuntimeContext* runtime_context,
+    LiteRtDelegateWrapper delegate, LiteRtHook* hook, void** user_data) {
+  return accelerator->GetHooks(runtime_context, delegate, hook, user_data);
+}
+
 }  // namespace
 
-LITERT_NO_CFI_CHECK Expected<LiteRtCompiledModelT::Ptr>
-LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
-                             LiteRtOptions jit_compilation_options) {
+Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
+    LiteRtEnvironmentT* env, LiteRtModel model,
+    LiteRtOptions jit_compilation_options) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Creation");
   if (!jit_compilation_options) {
     return litert::ErrorStatusBuilder::InvalidArgument()
@@ -869,21 +1381,86 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
            << "No acceleration provided.";
   }
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  {
-    auto opaque_options = litert::OpaqueOptions::WrapCObject(
-        jit_compilation_options->options, litert::OwnHandle::kNo);
-    if (auto fabric_options = litert::FindOpaqueData<LiteRtFabricOptionsT>(
-            opaque_options, LiteRtFabricOptionsT::Identifier());
-        fabric_options) {
-      LITERT_LOG(LITERT_INFO,
-                 "Fabric options found; initializing Fabric runtime.");
-      LITERT_RETURN_IF_ERROR(compiled_model->InitializeFabricRuntime(
-          jit_compilation_options, **fabric_options));
-      return compiled_model;
+  // Decode selection before model conversion, not only before delegation.
+  // Otherwise JIT retains inactive graphs and copies their weights again.
+  auto opaque_options = litert::OpaqueOptions::WrapCObject(
+      jit_compilation_options->options, litert::OwnHandle::kNo);
+  if (auto data = litert::FindOpaqueData<const char>(
+          opaque_options, LiteRtRuntimeOptionsT::Identifier());
+      data) {
+    LiteRtRuntimeOptionsT runtime_options;
+    absl::string_view serialized_options(*data);
+    if (ParseLiteRtRuntimeOptions(serialized_options.data(),
+                                  serialized_options.size(),
+                                  &runtime_options) == kLiteRtStatusOk &&
+        !runtime_options.selected_signature_keys.empty()) {
+      jit_compilation_options->selected_signature_keys =
+          std::move(runtime_options.selected_signature_keys);
     }
   }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+
+  // "Add" mode shape specializations. They are resolved here because they
+  // depend on the magic numbers of the model, which InitializeModel() replaces.
+  if (auto data = litert::FindOpaqueData<const char>(
+          opaque_options, LiteRtCompilerOptionsT::Identifier());
+      data && absl::StrContains(*data, "shape_specializations")) {
+    // A name in the options may contain that substring too, so they are
+    // parsed to tell.
+    LiteRtCompilerOptionsT compiler_options;
+    absl::string_view serialized_options(*data);
+    LITERT_RETURN_IF_ERROR(litert::internal::ParseLiteRtCompilerOptions(
+        serialized_options.data(), serialized_options.size(),
+        &compiler_options));
+    if (compiler_options.HasShapeSpecializations()) {
+#if !defined(LITERT_NO_BUILTIN_OPS)
+      // TODO: b/582311047 - Reject a source signature whose input shapes are
+      // also refined in place (`*_input_shapes`).
+      if (IsCompiled(*model)) {
+        // Its dispatch ops were compiled for the shapes of the model.
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "Shape specializations are not supported for models "
+                     "compiled for NPU yet.");
+      }
+      const LiteRtMagicNumberConfigs* magic_number_configs = nullptr;
+      if (auto option =
+              env->GetOption(kLiteRtEnvOptionTagMagicNumberConfigs)) {
+        magic_number_configs =
+            reinterpret_cast<const LiteRtMagicNumberConfigs*>(
+                option->ptr_value);
+      }
+      LITERT_ASSIGN_OR_RETURN(
+          auto shape_specializations,
+          litert::internal::BuildSubgraphsWithSpecializedShapes(
+              *model, magic_number_configs,
+              compiler_options.shape_specializations));
+      // A new signature that is not selected could never be used. Checked
+      // here, before the model is changed and the interpreter is built.
+      const std::vector<std::string>& selected_keys =
+          jit_compilation_options->selected_signature_keys;
+      for (const litert::internal::SubgraphWithSpecializedShapes&
+               specialization : shape_specializations) {
+        const std::string& key = specialization.subgraph.signature_key;
+        if (!selected_keys.empty() &&
+            !absl::c_linear_search(selected_keys, key)) {
+          return Error(
+              kLiteRtStatusErrorInvalidArgument,
+              absl::StrCat("Shape specialization '", key,
+                           "' adds a signature that is not selected. Add it "
+                           "to the selected signatures or remove the shape "
+                           "specialization."));
+        }
+      }
+      if (!shape_specializations.empty()) {
+        compiled_model->shape_specializations_ = std::make_shared<
+            const std::vector<litert::internal::SubgraphWithSpecializedShapes>>(
+            std::move(shape_specializations));
+      }
+#else
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Shape specializations need the builtin ops.");
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
+    }
+  }
 
   LITERT_RETURN_IF_ERROR(compiled_model->InitializeModel(
       *model, hardware_accelerators, jit_compilation_options, *env));
@@ -920,17 +1497,70 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
       LITERT_RETURN_IF_ERROR(
           dispatch_options.SetAllocBaseSize(compiled_model->fb_model_size_));
     }
+#if !defined(LITERT_DISABLE_NPU)
+    // Only needed when delegating to NPU. Skip when a failed JIT plugin
+    // invalidated `*model` and we fell back to the original FlatBuffer.
+    if (!compiled_model->jit_model_invalidated_) {
+      LITERT_ASSIGN_OR_RETURN(
+          litert::internal::DispatchDelegateVendorOptions vendor_options,
+          litert::internal::BuildDispatchDelegateVendorOptions(*model));
+      if (!vendor_options.FunctionMappings().empty()) {
+        const char* identifier = nullptr;
+        void* payload = nullptr;
+        void (*payload_deleter)(void*) = nullptr;
+        LITERT_RETURN_IF_ERROR(vendor_options.GetOpaqueOptionsData(
+            &identifier, &payload, &payload_deleter));
+        auto cleaner = absl::MakeCleanup([&] {
+          if (payload_deleter != nullptr && payload != nullptr) {
+            payload_deleter(payload);
+          }
+        });
+        LITERT_ASSIGN_OR_RETURN(
+            litert::OpaqueOptions vendor_node,
+            litert::OpaqueOptions::Create(identifier, payload,
+                                          payload_deleter));
+        std::move(cleaner).Cancel();
+        LITERT_RETURN_IF_ERROR(scoped_modifier.Append(std::move(vendor_node)));
+      }
+    }
+#endif  // !defined(LITERT_DISABLE_NPU)
+    // When only a subset of signatures is selected, tell the dispatch delegate
+    // which dispatch functions can be invoked, so that it can let the Dispatch
+    // API skip loading the others.
+    if (!compiled_model->selected_signature_keys_.empty()) {
+      LITERT_RETURN_IF_ERROR(dispatch_options.SetExpectedFunctionNames(
+          GetExpectedDispatchFunctionNames(
+              *compiled_model->interp_,
+              compiled_model->active_subgraph_indices_)));
+    }
     LITERT_RETURN_IF_ERROR(scoped_modifier.Append(std::move(dispatch_options)));
   }
 
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   // Load and restore external weights for CPU execution before delegates are
   // applied. This ensures that XNNPack and other CPU delegates can see the
   // weight data.
-  if (hardware_accelerators & kLiteRtHwAcceleratorCpu) {
+  bool should_restore_cpu = false;
+#if defined(__EMSCRIPTEN__)
+  // On Web, only restore if CPU is the only requested accelerator,
+  // as we want to avoid loading weights to CPU when streaming to GPU.
+  should_restore_cpu = (hardware_accelerators & kLiteRtHwAcceleratorCpu) &&
+                       !(hardware_accelerators &
+                         (kLiteRtHwAcceleratorGpu | kLiteRtHwAcceleratorNpu));
+#else
+  // On non-Web, always restore to support fallback and constant sharing.
+  should_restore_cpu = (hardware_accelerators & kLiteRtHwAcceleratorCpu);
+#endif
+
+  if (should_restore_cpu) {
     LITERT_RETURN_IF_ERROR(compiled_model->RestoreExternalWeightsForCpu());
   }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
-  if (hardware_accelerators & kLiteRtHwAcceleratorNpu) {
+  const bool npu_requested = hardware_accelerators & kLiteRtHwAcceleratorNpu;
+  const bool has_npu_ops = compiled_model->HasNpuOps();
+
+  if (npu_requested && has_npu_ops) {
     // Gives the user a warning if they are trying to use NPU without setting
     // the dispatch library directory.
     auto dispatch_lib_dir =
@@ -942,6 +1572,17 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
     }
   }
 
+  compiled_model->delegation_metrics_.total_node_count =
+      compiled_model->CountTotalNodes();
+  GraphCounts prev_counts = {
+      .undelegated_nodes = compiled_model->delegation_metrics_.total_node_count,
+      .partitions = 0,
+  };
+  int cpu_delegated_node_count = 0;
+  // Hardware supported by any accelerator registered in the environment, used
+  // to explain a compilation failure when a requested accelerator is missing.
+  LiteRtHwAcceleratorSet registered_hardware = kLiteRtHwAcceleratorNone;
+
   // Apply accelerators matching the requested hardware support to the
   // model in the order they were registered.
   for (auto& accelerator : env->GetAcceleratorRegistry()) {
@@ -951,8 +1592,9 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
             accelerator.get(), &delegate_responsible_for_jit));
 
     LiteRtHwAcceleratorSet accelerator_supported_hardware;
-    LITERT_RETURN_IF_ERROR(accelerator->GetHardwareSupport(
+    LITERT_RETURN_IF_ERROR(GetAcceleratorHardwareSupport(
         accelerator.get(), &accelerator_supported_hardware));
+    registered_hardware |= accelerator_supported_hardware;
 
     // We don't apply the delegate if:
     //   - the delegate is responsible for JIT compilation
@@ -962,21 +1604,29 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
       continue;
     }
 
-    LITERT_DEBUG_CODE({
-      const char* accelerator_name = nullptr;
-      if (accelerator->GetName(accelerator.get(), &accelerator_name) !=
-              kLiteRtStatusOk ||
-          !accelerator_name) {
-        LITERT_LOG(LITERT_WARNING, "Failed to get name for accelerator");
-      } else {
-        LITERT_LOG(LITERT_DEBUG, "Apply accelerator %s", accelerator_name);
-      }
-    });
+    const bool is_npu_accelerator =
+        accelerator_supported_hardware & kLiteRtHwAcceleratorNpu;
+
+    // For NPU accelerator (which handles AOT-compiled dispatch ops), don't
+    // apply if the model has no NPU ops.
+    if (is_npu_accelerator && !has_npu_ops) {
+      continue;
+    }
+
+    const char* accelerator_name = nullptr;
+    if (GetAcceleratorName(accelerator.get(), &accelerator_name) !=
+            kLiteRtStatusOk ||
+        !accelerator_name) {
+      accelerator_name = "";
+      LITERT_LOG(LITERT_WARNING, "Failed to get name for accelerator");
+    } else {
+      LITERT_LOG(LITERT_DEBUG, "Apply accelerator %s", accelerator_name);
+    }
 
     {
       LITERT_PERFETTO_TRACE_EVENT("CompiledModel Delegate Graph Conversion");
       LiteRtDelegateWrapper delegate_wrapper = nullptr;
-      LITERT_RETURN_IF_ERROR(accelerator->CreateDelegate(
+      LITERT_RETURN_IF_ERROR(CreateAcceleratorDelegate(
           LrtGetRuntimeContext(), env, accelerator.get(),
           jit_compilation_options, &delegate_wrapper));
       if (delegate_wrapper == nullptr) {
@@ -990,42 +1640,388 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
                                       void (*)(LiteRtDelegateWrapper)>{
           delegate_wrapper, &LiteRtDestroyDelegateWrapper};
 
-      if (compiled_model->interp_->ModifyGraphWithDelegate(delegate_ptr) !=
+      if (accelerator->GetHooks != nullptr) {
+        LiteRtHook hook = nullptr;
+        void* user_data = nullptr;
+        LiteRtStatus status =
+            GetAcceleratorHooks(accelerator.get(), LrtGetRuntimeContext(),
+                                delegate_wrapper, &hook, &user_data);
+        if (status == kLiteRtStatusOk && hook != nullptr) {
+          LITERT_LOG(LITERT_INFO,
+                     "Successfully retrieved and registered vendor hooks in "
+                     "CompiledModel.");
+          LiteRtProfilerT* profiler = compiled_model->GetOrCreateProfiler();
+          compiled_model->interp_->SetProfiler(profiler);
+          profiler->RegisterHook(hook, user_data);
+          profiler->TriggerHook(kLiteRtHookTypeCompilerStart, nullptr, 0);
+        } else if (status != kLiteRtStatusOk) {
+          LITERT_LOG(LITERT_ERROR, "Failed to get hooks from accelerator: %d",
+                     status);
+        } else {
+          LITERT_LOG(LITERT_INFO, "Accelerator returned null hooks.");
+        }
+      }
+
+      // Register first: the delegate must outlive the interpreter even when
+      // ModifyGraphWithDelegate fails and leaves delegate kernels in the graph.
+      compiled_model->RegisterDelegate({std::move(delegate),
+                                        accelerator->StartMetricsCollection,
+                                        accelerator->StopMetricsCollection});
+
+      if (compiled_model->interp_->ModifyGraphWithDelegate(
+              delegate_ptr, compiled_model->active_subgraph_indices_) !=
           kTfLiteOk) {
         return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                           "Failed to modify graph with delegate");
       }
 
-      compiled_model->RegisterDelegate({std::move(delegate),
-                                        accelerator->StartMetricsCollection,
-                                        accelerator->StopMetricsCollection});
+      GraphCounts counts = compiled_model->GetGraphCounts();
+      int delegated_ops =
+          prev_counts.undelegated_nodes - counts.undelegated_nodes;
+      int partitions = counts.partitions - prev_counts.partitions;
+      prev_counts = counts;
+
+      if (accelerator_supported_hardware & kLiteRtHwAcceleratorCpu) {
+        cpu_delegated_node_count += delegated_ops;
+      }
+
+      compiled_model->delegation_metrics_.accelerators.push_back(
+          LiteRtAcceleratorDelegationMetricsT{
+              /*accelerator_name=*/accelerator_name,
+              /*hardware_type=*/accelerator_supported_hardware,
+              /*delegated_node_count=*/delegated_ops,
+              /*partition_count=*/partitions,
+          });
+
+      if (compiled_model->profiler_ != nullptr) {
+        compiled_model->profiler_->TriggerHook(kLiteRtHookTypeCompilerStop,
+                                               nullptr, 0);
+      }
     }
   }
 
-  LITERT_ASSIGN_OR_RETURN(bool has_non_delegated_ops,
-                          compiled_model->HasNonDelegatedOps());
+  compiled_model->non_cpu_fully_delegated_ =
+      (cpu_delegated_node_count == 0) &&
+      (prev_counts.undelegated_nodes == 0) &&
+      (compiled_model->delegation_metrics_.total_node_count > 0);
+
   if (!(hardware_accelerators & kLiteRtHwAcceleratorCpu) &&
-      has_non_delegated_ops) {
+      prev_counts.undelegated_nodes > 0) {
+    // If none of the requested accelerators is registered in the environment,
+    // e.g. because the device is not on the GPU compatibility list, no op was
+    // delegated. Say so instead of suggesting a CPU fallback for "some" ops.
+    // When at least one requested accelerator is registered, the failure is a
+    // real partial delegation and is reported as such below.
+    const LiteRtHwAcceleratorSet requested_hardware =
+        hardware_accelerators &
+        (kLiteRtHwAcceleratorGpu | kLiteRtHwAcceleratorNpu);
+    if (requested_hardware != kLiteRtHwAcceleratorNone &&
+        (requested_hardware & registered_hardware) ==
+            kLiteRtHwAcceleratorNone) {
+      std::string names;
+      std::string hints;
+      if (requested_hardware & kLiteRtHwAcceleratorGpu) {
+        absl::StrAppend(&names, "GPU");
+        absl::StrAppend(&hints,
+                        " The GPU accelerator is not registered on devices "
+                        "that are not on the GPU compatibility list.");
+      }
+      if (requested_hardware & kLiteRtHwAcceleratorNpu) {
+        absl::StrAppend(&names, names.empty() ? "" : " or ", "NPU");
+        absl::StrAppend(&hints,
+                        " The NPU accelerator is not registered when no vendor "
+                        "dispatch library is found (see the DispatchLibraryDir "
+                        "environment option).");
+      }
+      return Error(
+          kLiteRtStatusErrorCompilation,
+          absl::StrCat(
+              "No ", names,
+              " accelerator is registered in the LiteRT environment, so the "
+              "model cannot run on it. The accelerator may be unavailable on "
+              "this device or disabled by the environment options.",
+              hints,
+              " Add kLiteRtHwAcceleratorCpu to the compilation accelerator set "
+              "to fall back to the CPU."));
+    }
     return Error(
         kLiteRtStatusErrorCompilation,
         "Some ops are not accelerated. Add kLiteRtHwAcceleratorCpu to the "
         "compilation accelerator set to allow using the CPU to run those.");
   }
-  compiled_model->non_cpu_fully_delegated_ =
-      !(hardware_accelerators & kLiteRtHwAcceleratorCpu) &&
-      !has_non_delegated_ops;
+#if !defined(LITERT_NO_BUILTIN_OPS)
+  if (compiled_model->shape_specializations_ != nullptr) {
+    LITERT_RETURN_IF_ERROR(
+        compiled_model->CheckSpecializationsFullyDelegated());
+    LITERT_RETURN_IF_ERROR(
+        compiled_model->AppendSignaturesWithSpecializedShapes(*model));
+  }
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
   compiled_model->CheckCpuTensors();
   return compiled_model;
 }
 
-Expected<bool> LiteRtCompiledModelT::HasNonDelegatedOps() {
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return false;
+Expected<void> LiteRtCompiledModelT::InitializeActiveSubgraphs(
+    LiteRtOptions options) {
+  auto release_call_graph =
+      absl::MakeCleanup([this] { fb_call_graph_.reset(); });
+  active_subgraph_indices_.clear();
+  selected_signature_keys_.clear();
+
+  if (options == nullptr || options->selected_signature_keys.empty()) {
+    active_subgraph_indices_.reserve(interp_->subgraphs_size());
+    for (int subgraph_index = 0; subgraph_index < interp_->subgraphs_size();
+         ++subgraph_index) {
+      active_subgraph_indices_.push_back(subgraph_index);
+    }
+    return {};
   }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  for (int subgraph_no = 0; subgraph_no < interp_->subgraphs_size();
-       ++subgraph_no) {
+
+  const std::vector<std::string>& selected_keys =
+      options->selected_signature_keys;
+  if (selected_keys.empty()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Selected signature keys must not be empty.");
+  }
+
+  selected_signature_keys_.reserve(selected_keys.size());
+  absl::flat_hash_set<int> root_subgraph_indices;
+  root_subgraph_indices.reserve(selected_keys.size());
+
+  const bool has_signature_defs = !interp_->signature_keys().empty();
+  for (const std::string& signature_key : selected_keys) {
+    int subgraph_index = -1;
+    if (!has_signature_defs && signature_key == litert::kDefaultSignatureKey) {
+      subgraph_index = 0;
+    } else {
+      subgraph_index =
+          interp_->GetSubgraphIndexFromSignature(signature_key.c_str());
+    }
+    if (subgraph_index < 0) {
+      return Unexpected(
+          kLiteRtStatusErrorInvalidArgument,
+          absl::StrCat("Unknown selected signature key: ", signature_key, "."));
+    }
+    if (subgraph_index >= interp_->subgraphs_size()) {
+      return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                        absl::StrCat("Selected signature '", signature_key,
+                                     "' references invalid subgraph index ",
+                                     subgraph_index, "."));
+    }
+    selected_signature_keys_.insert(signature_key);
+    root_subgraph_indices.insert(subgraph_index);
+  }
+
+  // The call graph is only recorded for NPU (see `record_call_graph_`).
+  absl::flat_hash_set<int> dispatch_subgraphs;
+  if (fb_call_graph_.has_value()) {
+    for (int i = 0; i < interp_->subgraphs_size(); ++i) {
+      if (HasDispatchOp(*interp_->subgraph(i))) {
+        dispatch_subgraphs.insert(i);
+      }
+    }
+  }
+  active_subgraph_indices_ = litert::internal::ActiveSubgraphIndices(
+      fb_call_graph_, root_subgraph_indices, dispatch_subgraphs,
+      interp_->subgraphs_size());
+  return {};
+}
+
+namespace litert::internal {
+
+std::vector<int> ActiveSubgraphIndices(
+    const std::optional<SubgraphCallGraph>& call_graph,
+    const absl::flat_hash_set<int>& roots,
+    const absl::flat_hash_set<int>& dispatch_subgraphs, int num_subgraphs) {
+  absl::flat_hash_set<int> active = roots;
+  if (!dispatch_subgraphs.empty() && call_graph.has_value()) {
+    if (call_graph->callees.size() == static_cast<size_t>(num_subgraphs)) {
+      const std::vector<int32_t> root_indices(roots.begin(), roots.end());
+      const auto closure = SubgraphClosure(*call_graph, root_indices);
+      if (absl::c_any_of(closure, [&](int32_t index) {
+            return !roots.contains(index) && dispatch_subgraphs.contains(index);
+          })) {
+        active.insert(closure.begin(), closure.end());
+      }
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "Subgraph call graph has %zu subgraphs but the interpreter "
+                 "has %d; only the selected signatures' own subgraphs are "
+                 "active.",
+                 call_graph->callees.size(), num_subgraphs);
+    }
+  }
+  std::vector<int> indices(active.begin(), active.end());
+  absl::c_sort(indices);
+  return indices;
+}
+
+}  // namespace litert::internal
+
+void LiteRtCompiledModelT::RecordSubgraphCallGraph(const LiteRtModelT& model) {
+  if (!record_call_graph_) {
+    return;
+  }
+  auto graph = litert::internal::BuildSubgraphCallGraph(model);
+  if (!graph) {
+    LITERT_LOG(LITERT_WARNING, "Failed to build subgraph call graph: %s",
+               graph.Error().Message().c_str());
+    fb_call_graph_.reset();
+    return;
+  }
+  fb_call_graph_ = std::move(*graph);
+}
+
+Expected<void> LiteRtCompiledModelT::ValidateSignatureIsActive(
+    absl::string_view signature_key) const {
+  if (selected_signature_keys_.empty() ||
+      selected_signature_keys_.contains(signature_key)) {
+    return {};
+  }
+  return Unexpected(
+      kLiteRtStatusErrorNotFound,
+      absl::StrCat("Signature '", signature_key,
+                   "' was not selected when the compiled model was created."));
+}
+
+void LiteRtCompiledModelT::MarkSignatureIoTensorsNonCpu() {
+  const bool has_signature_defs = !interp_->signature_keys().empty();
+  for (const std::string* signature_key : signature_keys_) {
+    const int subgraph_index =
+        has_signature_defs
+            ? interp_->GetSubgraphIndexFromSignature(signature_key->c_str())
+            : 0;
+    if (subgraph_index < 0 || subgraph_index >= interp_->subgraphs_size()) {
+      continue;
+    }
+    tflite::Subgraph* subgraph = interp_->subgraph(subgraph_index);
+    for (const std::vector<int>* io :
+         {&subgraph->inputs(), &subgraph->outputs()}) {
+      for (int tensor_index : *io) {
+        // Subgraph::tensor() returns nullptr for kTfLiteOptionalTensor and
+        // out-of-range indices.
+        TfLiteTensor* tensor = subgraph->tensor(tensor_index);
+        if (tensor == nullptr || tensor->type == kTfLiteString) continue;
+        if (tensor->allocation_type == kTfLiteArenaRw ||
+            tensor->allocation_type == kTfLiteArenaRwPersistent) {
+          tensor->allocation_type = kTfLiteNonCpu;
+          tensor->data.data = nullptr;
+        }
+      }
+    }
+  }
+}
+
+Expected<LiteRtTensorBuffer> LiteRtCompiledModelT::GetBufferForUnboundInput(
+    TfLiteTensor* tensor) {
+  if (tensor->type == kTfLiteString || tensor->bytes == 0) return nullptr;
+  LITERT_ASSIGN_OR_RETURN(const auto tensor_id,
+                          GetTensorIdentifier(*interp_, tensor));
+
+  // Only unbound inputs consumed by CPU nodes require runtime-allocated backing
+  // memory. Accelerator nodes (GPU, NPU) manage their own tensor buffers and
+  // do not require CPU host memory for unbound inputs. Allocating host buffers
+  // for them would unnecessarily allocate and touch large blocks of host RAM
+  // (e.g. LLM weights).
+  if (!cpu_tensors_.contains(tensor_id)) {
+    return nullptr;
+  }
+
+  auto it = unbound_input_buffers_.find(tensor_id);
+  if (it == unbound_input_buffers_.end()) {
+    // Never bound by the runtime: leave tensors that already have backing
+    // memory (external tensor bindings, accelerator buffers) alone.
+    if (tensor->data.raw != nullptr ||
+        buffer_context_->GetTensorBuffer(tensor)) {
+      return nullptr;
+    }
+  } else {
+    // Reuse the existing buffer unless the tensor has been resized since. The
+    // layout must match exactly, otherwise RegisterBuffer() would resize the
+    // tensor back to the buffer's shape.
+    const LiteRtLayout& layout = it->second->tensor_type().layout;
+    absl::Span<const int> tensor_shape;
+    if (tensor->dims != nullptr) {
+      tensor_shape =
+          absl::MakeConstSpan(tensor->dims->data, tensor->dims->size);
+    }
+    if (absl::MakeConstSpan(layout.dimensions, layout.rank) == tensor_shape) {
+      return it->second.get();
+    }
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      const LiteRtRankedTensorType tensor_type,
+      litert::internal::ConvertTensorType(
+          reinterpret_cast<const TfLiteOpaqueTensor*>(tensor)));
+  LITERT_ASSIGN_OR_RETURN(
+      LiteRtTensorBufferT::Ptr buffer,
+      LiteRtTensorBufferT::CreateManaged(
+          env_, kLiteRtTensorBufferTypeHostMemory, tensor_type, tensor->bytes));
+  LITERT_ASSIGN_OR_RETURN(void* host_memory, buffer->GetHostBuffer());
+  std::memset(host_memory, 0, tensor->bytes);
+  LITERT_LOG(LITERT_VERBOSE,
+             "Bound zero-filled host buffer to unbound input %s",
+             tensor->name ? tensor->name : "<unnamed>");
+  // Ref-counted ownership: RegisterBuffer() may share it with the buffer
+  // context.
+  LiteRtTensorBufferPtr& slot = unbound_input_buffers_[tensor_id];
+  slot = LiteRtTensorBufferPtr(buffer.release());
+  return slot.get();
+}
+
+bool LiteRtCompiledModelT::HasNpuOps() const {
+#if !defined(LITERT_DISABLE_NPU)
+  if (apply_plugins_result_.has_value() &&
+      apply_plugins_result_->num_applied_plugins > 0) {
+    return true;
+  }
+#endif  // !defined(LITERT_DISABLE_NPU)
+  for (int subgraph_no : active_subgraph_indices_) {
+    const auto* const subgraph = interp_->subgraph(subgraph_no);
+    if (!subgraph->IsDelegationSkippable() && HasDispatchOp(*subgraph)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int LiteRtCompiledModelT::CountTotalNodes() const {
+  int total_node_count = 0;
+  for (int subgraph_no : active_subgraph_indices_) {
+    const auto* const subgraph = interp_->subgraph(subgraph_no);
+    if (!subgraph->IsDelegationSkippable()) {
+      total_node_count += subgraph->execution_plan().size();
+    }
+  }
+  return total_node_count;
+}
+
+LiteRtCompiledModelT::GraphCounts LiteRtCompiledModelT::GetGraphCounts() const {
+  GraphCounts counts;
+  for (int subgraph_no : active_subgraph_indices_) {
+    const auto* const subgraph = interp_->subgraph(subgraph_no);
+    if (subgraph->IsDelegationSkippable()) {
+      continue;
+    }
+    const auto& execution_plan = subgraph->execution_plan();
+    const auto& nodes_and_registration = subgraph->nodes_and_registration();
+    for (int node_index : execution_plan) {
+      const TfLiteRegistration& reg = nodes_and_registration[node_index].second;
+      if (reg.builtin_code == kTfLiteBuiltinDelegate ||
+          (reg.builtin_code == kTfLiteBuiltinCustom &&
+           litert::internal::kLiteRtDispatchOpCustomName == reg.custom_name)) {
+        counts.partitions++;
+      } else {
+        counts.undelegated_nodes++;
+      }
+    }
+  }
+  return counts;
+}
+
+bool LiteRtCompiledModelT::HasNonDelegatedOps() const {
+  for (int subgraph_no : active_subgraph_indices_) {
     const auto* const subgraph = interp_->subgraph(subgraph_no);
     if (subgraph->IsDelegationSkippable()) {
       continue;
@@ -1046,10 +2042,113 @@ Expected<bool> LiteRtCompiledModelT::HasNonDelegatedOps() {
   return false;
 }
 
+#if !defined(LITERT_NO_BUILTIN_OPS)
+Expected<void> LiteRtCompiledModelT::CheckSpecializationsFullyDelegated() {
+  for (const litert::internal::SubgraphWithSpecializedShapes& specialization :
+       *shape_specializations_) {
+    if (!specialization.fully_delegated_only) {
+      continue;
+    }
+    const std::string& key = specialization.subgraph.signature_key;
+    const int subgraph_index =
+        interp_->GetSubgraphIndexFromSignature(key.c_str());
+    if (subgraph_index < 0 ||
+        !interp_->subgraph(subgraph_index)->IsFullyDelegated()) {
+      return Unexpected(
+          kLiteRtStatusErrorUnsupported,
+          absl::StrCat(
+              "Shape specialization '", key,
+              "' has a composite op whose decomposition depends on the "
+              "specialized shape, so it must be fully delegated to an "
+              "accelerator that implements the composite op (e.g. GPU)."));
+    }
+  }
+  return {};
+}
+
+namespace {
+
+// Whether the shapes of the outputs of `runner` are only known once its
+// tensors are allocated.
+bool OutputShapesNeedAllocation(tflite::SignatureRunner& runner) {
+  for (const char* name : runner.subgraph_output_names()) {
+    const TfLiteTensor* tensor = runner.output_tensor(name);
+    if (tensor == nullptr || tensor->dims == nullptr ||
+        tensor->dims->size == 0) {
+      return true;
+    }
+    const TfLiteIntArray* signature = tensor->dims_signature;
+    for (int i = 0; signature != nullptr && i < signature->size; ++i) {
+      if (signature->data[i] < 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+Expected<std::vector<int32_t>> LiteRtCompiledModelT::GetInterpreterTensorShape(
+    absl::string_view signature_key, absl::string_view name, bool is_input) {
+  tflite::SignatureRunner* runner = GetSignatureRunner(signature_key);
+  const std::string tensor_name(name);
+  const TfLiteTensor* tensor =
+      runner == nullptr ? nullptr
+      : is_input        ? runner->input_tensor(tensor_name.c_str())
+                        : runner->output_tensor(tensor_name.c_str());
+  if (tensor == nullptr || tensor->dims == nullptr) {
+    return Unexpected(
+        kLiteRtStatusErrorNotFound,
+        absl::StrCat("No tensor '", name, "' in signature '", signature_key,
+                     "'"));
+  }
+  return std::vector<int32_t>(tensor->dims->data,
+                              tensor->dims->data + tensor->dims->size);
+}
+
+Expected<void> LiteRtCompiledModelT::AppendSignaturesWithSpecializedShapes(
+    LiteRtModelT& model) {
+  for (const litert::internal::SubgraphWithSpecializedShapes& specialization :
+       *shape_specializations_) {
+    const tflite::InterpreterBuilder::SubgraphSpecialization& spec =
+        specialization.subgraph;
+    tflite::SignatureRunner* runner = GetSignatureRunner(spec.signature_key);
+    if (runner == nullptr) {
+      return Unexpected(kLiteRtStatusErrorNotFound,
+                        absl::StrCat("No signature runner of shape "
+                                     "specialization '",
+                                     spec.signature_key, "'"));
+    }
+    // New input shapes only reach the outputs once the tensors are allocated,
+    // even if the model does not mark the outputs as dynamic.
+    if (spec.input_dims.empty() && !OutputShapesNeedAllocation(*runner)) {
+      continue;
+    }
+    if (runner->AllocateTensors() != kTfLiteOk) {
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        absl::StrCat("Failed to allocate tensors of shape "
+                                     "specialization '",
+                                     spec.signature_key, "'"));
+    }
+    LITERT_RETURN_IF_ERROR(MarkSignatureAllocationUpToDate(runner));
+  }
+  // The new signatures report the shapes they have in the interpreter.
+  auto shape_of = [this](absl::string_view signature_key,
+                         absl::string_view name, bool is_input) {
+    return GetInterpreterTensorShape(signature_key, name, is_input);
+  };
+  LITERT_RETURN_IF_ERROR(
+      litert::internal::AppendSignaturesWithSpecializedShapes(
+          model, *shape_specializations_, shape_of));
+  shape_specializations_.reset();
+  return {};
+}
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
+
 void LiteRtCompiledModelT::CheckCpuTensors() {
   cpu_tensors_.clear();
-  for (int subgraph_no = 0; subgraph_no < interp_->subgraphs_size();
-       ++subgraph_no) {
+  for (int subgraph_no : active_subgraph_indices_) {
     auto* subgraph = interp_->subgraph(subgraph_no);
     auto& execution_plan = subgraph->execution_plan();
     auto& nodes_and_registration = subgraph->nodes_and_registration();
@@ -1057,11 +2156,13 @@ void LiteRtCompiledModelT::CheckCpuTensors() {
       const TfLiteNode& node = nodes_and_registration[node_index].first;
       const TfLiteRegistration& registration =
           nodes_and_registration[node_index].second;
-      // Don't mark delegate nodes as CPU nodes except for XNNPack ones.
+      // Don't mark delegate nodes as CPU nodes except for CPU delegates.
       if (registration.builtin_code == kTfLiteBuiltinDelegate &&
           !(registration.custom_name &&
-            registration.custom_name ==
-                absl::string_view("TfLiteXNNPackDelegate"))) {
+            (registration.custom_name ==
+                 absl::string_view("TfLiteXNNPackDelegate") ||
+             registration.custom_name ==
+                 absl::string_view("YNNPackDelegate")))) {
         continue;
       }
       // Don't mark AOT compiled NPU custom ops as CPU nodes.
@@ -1071,22 +2172,163 @@ void LiteRtCompiledModelT::CheckCpuTensors() {
                             litert::internal::kLiteRtDispatchOpCustomName)) {
         continue;
       }
-      // Mark input of node as CPU tensors.
+      // Mark inputs of node as CPU tensors.
       for (int i = 0; i < node.inputs->size; ++i) {
         int input_tensor_index = node.inputs->data[i];
         if (input_tensor_index == kTfLiteOptionalTensor) continue;
         cpu_tensors_.insert({subgraph_no, input_tensor_index});
+      }
+      // Mark outputs of node as CPU tensors.
+      for (int i = 0; i < node.outputs->size; ++i) {
+        int output_tensor_index = node.outputs->data[i];
+        if (output_tensor_index == kTfLiteOptionalTensor) continue;
+        cpu_tensors_.insert({subgraph_no, output_tensor_index});
       }
     }
   }
 }
 
 #if !defined(LITERT_DISABLE_NPU)
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+namespace {
+
+Expected<void> PrepareExternalWeightsForJit(
+    LiteRtModelT& model, LiteRtOptionsT& options, LiteRtEnvironmentT& env,
+    const std::optional<std::string>& model_directory,
+    std::unique_ptr<weight_loader::WeightLoader>& jit_weight_loader_owned,
+    std::vector<litert::internal::BufferManager::BufferId>& bound_buffer_ids,
+    std::vector<uint32_t>& prepared_external_buffer_ids) {
+  const auto* packed_model =
+      litert::internal::GetTflFlatbuffer(model).PackedModel();
+  if (packed_model == nullptr || packed_model->external_buffers() == nullptr ||
+      packed_model->external_buffers()->empty()) {
+    return {};
+  }
+
+  auto* buffers = model.Buffers();
+  std::vector<litert::internal::BufferManager::BufferId> active_ext_buffer_ids;
+  std::vector<uint8_t> seen_ext_buf(buffers->NumBuffers(), 0);
+  for (const LiteRtSubgraph& subgraph : model.Subgraphs()) {
+    for (const LiteRtTensor& tensor : subgraph->Tensors()) {
+      const auto buf_id = tensor->Weights().GetBufferId();
+      if (buf_id >= buffers->NumBuffers() || seen_ext_buf[buf_id]) {
+        continue;
+      }
+      auto ctx = buffers->GetContext(buf_id);
+      if (ctx && ctx->get().external.has_value()) {
+        seen_ext_buf[buf_id] = 1;
+        active_ext_buffer_ids.push_back(buf_id);
+      }
+    }
+  }
+  if (active_ext_buffer_ids.empty()) {
+    return {};
+  }
+
+  const bool has_explicit_weight_source =
+      options.weight_loader != nullptr ||
+      (options.scoped_weight_source != nullptr &&
+       !options.scoped_weight_source->empty()) ||
+      options.weight_in_memory_map != nullptr;
+
+  bool needs_weight_loader = has_explicit_weight_source;
+  if (!needs_weight_loader) {
+    for (const auto buf_id : active_ext_buffer_ids) {
+      auto buf = buffers->GetBuffer(buf_id);
+      if (!buf || buf->Size() == 0) {
+        needs_weight_loader = true;
+        break;
+      }
+    }
+  }
+  if (!needs_weight_loader) {
+    return {};
+  }
+
+  weight_loader::WeightLoader* loader = options.weight_loader;
+  if (loader == nullptr) {
+    std::unique_ptr<litert::ScopedWeightSource> duplicated_scoped_source;
+    litert::ScopedWeightSource* raw_dup_source = nullptr;
+    if (options.scoped_weight_source != nullptr &&
+        options.scoped_weight_source->file.IsValid()) {
+      auto dup_file = options.scoped_weight_source->file.Duplicate();
+      if (!dup_file.ok()) {
+        return Unexpected(kLiteRtStatusErrorFileIO,
+                          "Failed to duplicate scoped weight file for JIT");
+      }
+      duplicated_scoped_source = std::make_unique<litert::ScopedWeightSource>(
+          std::move(*dup_file),
+          std::move(options.scoped_weight_source->sections));
+      raw_dup_source = duplicated_scoped_source.get();
+    }
+    jit_weight_loader_owned = weight_loader::CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), packed_model, model_directory,
+        std::move(duplicated_scoped_source),
+        static_cast<const weight_loader::WeightInMemoryMap*>(
+            options.weight_in_memory_map));
+    if (raw_dup_source != nullptr) {
+      options.scoped_weight_source->sections =
+          std::move(raw_dup_source->sections);
+    }
+    loader = jit_weight_loader_owned.get();
+  }
+
+  if (loader == nullptr || loader->GetWeightInfo().empty()) {
+    return {};
+  }
+
+  weight_loader::WeightAccessRequest request;
+  request.cpu = true;
+  for (const auto buf_id : active_ext_buffer_ids) {
+    auto ctx = buffers->GetContext(buf_id);
+    if (!ctx || !ctx->get().external.has_value()) {
+      continue;
+    }
+    const uint32_t ext_buf_id = ctx->get().external->id;
+    if (loader->FindWeightInfoByBuffer(ext_buf_id) == nullptr) {
+      continue;
+    }
+    LiteRtStatus status =
+        loader->PrepareAccessForBuffer(ext_buf_id, request, &env);
+    if (status != kLiteRtStatusOk) {
+      return Unexpected(
+          status, absl::StrCat("Failed to prepare external weight buffer ",
+                               ext_buf_id, " for JIT compilation"));
+    }
+    const weight_loader::WeightAccess* access =
+        loader->GetExternalWeightByBuffer(ext_buf_id);
+    if (access == nullptr || access->GetHostBuffer() == nullptr) {
+      return Unexpected(
+          kLiteRtStatusErrorRuntimeFailure,
+          absl::StrCat("Missing host buffer for external weight buffer ",
+                       ext_buf_id));
+    }
+    void* host_mem_addr = nullptr;
+    LITERT_RETURN_IF_ERROR(LiteRtGetTensorBufferHostMemory(
+        access->GetHostBuffer(), &host_mem_addr));
+    size_t byte_size = 0;
+    LITERT_RETURN_IF_ERROR(
+        LiteRtGetTensorBufferSize(access->GetHostBuffer(), &byte_size));
+    LITERT_RETURN_IF_ERROR(model.Buffers()->SetNonOwnedBuffer(
+        buf_id, litert::BufferRef<uint8_t>(
+                    static_cast<const uint8_t*>(host_mem_addr), byte_size)));
+    bound_buffer_ids.push_back(buf_id);
+    prepared_external_buffer_ids.push_back(ext_buf_id);
+  }
+
+  return {};
+}
+
+}  // namespace
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+
 Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
     LiteRtModelT& model, LiteRtHwAcceleratorSet hw_accelerators,
     LiteRtOptionsT& options, LiteRtEnvironmentT& env) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Graph Conversion");
   bool need_reserialization = false;
+  // Whether `model` was pruned to `options.selected_signature_keys`.
+  bool pruned_to_signatures = false;
   compilation_cache_ = MaybeCreateCompilationCache(env);
   std::optional<litert::internal::CompilationCache::CacheKey> cache_key =
       std::nullopt;
@@ -1099,6 +2341,42 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
   // cache first.
   auto maybe_compiled_plugins =
       TryGetCompilerPlugins(options, env, hw_accelerators);
+  // Rejected before the model is pruned, compiled or cached. Only a plugin
+  // for the requested accelerators would be applied: an NPU plugin does not
+  // get in the way of the GPU.
+  if (shape_specializations_ != nullptr && maybe_compiled_plugins.HasValue()) {
+    for (const auto& plugin : *maybe_compiled_plugins) {
+      auto supported_hardware = plugin.SupportedHardware();
+      if (supported_hardware && (*supported_hardware & hw_accelerators) != 0) {
+        return Unexpected(kLiteRtStatusErrorUnsupported,
+                          "Shape specializations are not supported for models "
+                          "compiled by a compiler plugin yet.");
+      }
+    }
+  }
+  // Keep caller-visible signatures consistent with the compiled FlatBuffer,
+  // including when compilation is skipped because the cache already has it.
+  if (maybe_compiled_plugins.HasValue() &&
+      (hw_accelerators & kLiteRtHwAcceleratorNpu) != 0 &&
+      !maybe_compiled_plugins->empty() &&
+      !options.selected_signature_keys.empty()) {
+    const auto& selected = options.selected_signature_keys;
+    std::vector<absl::string_view> retained(selected.begin(), selected.end());
+    auto pruned = PruneModelToSignatures(model, retained);
+    if (pruned) {
+      // Even if a plugin selects no operations, the pruned graph must be
+      // reserialized instead of falling back to the original FlatBuffer.
+      need_reserialization = true;
+      pruned_to_signatures = true;
+    } else if (pruned.Error().Status() == kLiteRtStatusErrorUnsupported) {
+      // Pruning validates references before mutating. If they are invalid or
+      // cyclic, compile the unpruned graph.
+      LITERT_LOG(LITERT_WARNING, "Skipping signature pruning: %s",
+                 pruned.Error().Message().c_str());
+    } else {
+      return pruned.Error();
+    }
+  }
   // If we have a cache (user provided
   // 'kLiteRtEnvOptionTagCompilerPluginLibraryDir'), and we loaded the plugins
   // successfully, we can try to load the model from the cache.
@@ -1114,8 +2392,26 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
       }
     }
   }
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  std::unique_ptr<weight_loader::WeightLoader> jit_weight_loader_owned;
+  std::vector<litert::internal::BufferManager::BufferId> jit_bound_buffer_ids;
+  std::vector<uint32_t> jit_prepared_ext_buffer_ids;
+  auto unbind_jit_weights = absl::MakeCleanup([&]() {
+    if (jit_weight_loader_owned != nullptr) {
+      for (const auto buf_id : jit_bound_buffer_ids) {
+        (void)model.Buffers()->SetNonOwnedBuffer(
+            buf_id, litert::BufferRef<uint8_t>());
+      }
+    }
+  });
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   // Cache miss, we need to continue with JIT compilation.
   if (maybe_compiled_plugins.HasValue()) {
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+    LITERT_RETURN_IF_ERROR(PrepareExternalWeightsForJit(
+        model, options, env, model_directory_, jit_weight_loader_owned,
+        jit_bound_buffer_ids, jit_prepared_ext_buffer_ids));
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
     auto jit_result = litert::internal::ApplyPlugins(
         &model, hw_accelerators, maybe_compiled_plugins.Value(),
         &need_reserialization);
@@ -1123,6 +2419,9 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
       LITERT_LOG(GetLogSeverityForJitCompilationFailure(hw_accelerators),
                  "Failed to apply compiler plugins: %s",
                  jit_result.Error().Message().c_str());
+      if (!maybe_compiled_plugins->empty()) {
+        return jit_result.Error();
+      }
     } else {
       LITERT_LOG(
           LITERT_INFO, "%d compiler plugins were applied successfully: %s",
@@ -1131,17 +2430,41 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
         LITERT_LOG(LITERT_ERROR, "Plugin errs: %s",
                    jit_result->error_message.c_str());
       }
-      apply_plugins_result_ = std::move(*jit_result);
+      jit_model_invalidated_ = jit_result->model_invalidated;
+      if (!jit_model_invalidated_) {
+        apply_plugins_result_ = std::move(*jit_result);
+      }
     }
     // Store the compiler plugins to a member variable to postpone its
     // destruction and reduce initialization time.
     maybe_compiled_plugins_ = std::move(maybe_compiled_plugins.Value());
+  }
+  if (jit_model_invalidated_) {
+    // `model` may hold dispatch ops without byte code.
+    LITERT_LOG(LITERT_ERROR,
+               "A compiler plugin failed after modifying the model; the "
+               "remaining plugins were skipped and the original model is used "
+               "without compiler plugins.");
+    if (!pruned_to_signatures) {
+      // InitializeModel() builds the compiled model from the original
+      // FlatBuffer.
+      return false;
+    }
+    LITERT_RETURN_IF_ERROR(InitializeFromPrunedOriginalModel(
+        model, options.selected_signature_keys));
+    return true;
   }
   if (!need_reserialization) {
     return false;
   }
   LITERT_LOG(LITERT_INFO, "JIT compilation changed model, reserializing...");
 
+  // Serialization keeps subgraph order, so the graph of `model` (before it is
+  // consumed below) describes the reserialized flatbuffer.
+  RecordSubgraphCallGraph(model);
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  std::move(unbind_jit_weights).Cancel();
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   LITERT_ASSIGN_OR_RETURN(auto serialized, SerializeModel(std::move(model)));
 
   bool has_jit_handles = apply_plugins_result_.has_value() &&
@@ -1156,6 +2479,37 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
         serialized, cache_key.value(), model_name));
   }
 
+  LITERT_RETURN_IF_ERROR(SetSerializedModel(std::move(serialized)));
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  if (options.weight_loader != nullptr &&
+      !jit_prepared_ext_buffer_ids.empty()) {
+    const auto* packed = fb_model_->GetModel();
+    const auto* ext_buffers =
+        packed != nullptr ? packed->external_buffers() : nullptr;
+    for (const uint32_t ext_buf_id : jit_prepared_ext_buffer_ids) {
+      bool still_referenced = false;
+      if (ext_buffers != nullptr) {
+        for (const auto* ext_buf : *ext_buffers) {
+          if (ext_buf != nullptr && ext_buf->id() == ext_buf_id) {
+            still_referenced = true;
+            break;
+          }
+        }
+      }
+      if (!still_referenced) {
+        (void)options.weight_loader->ReleaseExternalWeightByBuffer(ext_buf_id);
+      }
+    }
+  }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  LITERT_LOG(LITERT_DEBUG,
+             "Plugins applied, flatbuffer model initialized from  JIT compiled "
+             "model.");
+  return true;
+}
+
+Expected<void> LiteRtCompiledModelT::SetSerializedModel(
+    litert::OwningBufferRef<uint8_t> serialized) {
   model_buf_ = std::move(serialized);
   fb_model_ = tflite::FlatBufferModel::BuildFromBuffer(
       reinterpret_cast<const char*>(model_buf_.Data()), model_buf_.Size(),
@@ -1164,12 +2518,34 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
     return Unexpected(kLiteRtStatusErrorFileIO,
                       "Failed to build flatbuffer from buffer");
   }
-  LITERT_LOG(LITERT_DEBUG,
-             "Plugins applied, flatbuffer model initialized from  JIT compiled "
-             "model.");
   SetModelSourceInfoFromAllocation(fb_model_->allocation(), fb_model_fd_,
                                    fb_model_file_offset_, fb_model_size_);
-  return true;
+  return {};
+}
+
+// TODO(b/585196531): Move JIT model preparation into a helper that sets
+// `fb_model_` and `fb_call_graph_` together.
+Expected<void> LiteRtCompiledModelT::InitializeFromPrunedOriginalModel(
+    LiteRtModelT& model,
+    const std::vector<std::string>& selected_signature_keys) {
+  // InitializeModel() replaced the magic numbers in the original FlatBuffer in
+  // place, so the fresh copy already has the target numbers.
+  const auto& tfl_wrapper = litert::internal::GetTflFlatbuffer(model);
+  const auto original = tfl_wrapper.Buf();
+  if (original.Data() == nullptr) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "The original FlatBuffer of the model is not available");
+  }
+  LITERT_ASSIGN_OR_RETURN(
+      auto fresh,
+      litert::internal::LoadModelFromBuffer(
+          litert::BufferRef<uint8_t>(original.Data(), original.Size())));
+  std::vector<absl::string_view> retained(selected_signature_keys.begin(),
+                                          selected_signature_keys.end());
+  LITERT_RETURN_IF_ERROR(PruneModelToSignatures(*fresh, retained));
+  RecordSubgraphCallGraph(*fresh);
+  LITERT_ASSIGN_OR_RETURN(auto serialized, SerializeModel(std::move(*fresh)));
+  return SetSerializedModel(std::move(serialized));
 }
 
 bool LiteRtCompiledModelT::TryLoadingFromCache(
@@ -1208,6 +2584,7 @@ bool LiteRtCompiledModelT::TryLoadingFromCache(
   SetModelSourceInfoFromAllocation(
       tfl_wrapper_from_cached_model.FlatbufferModel().allocation(),
       fb_model_fd_, fb_model_file_offset_, fb_model_size_);
+  RecordSubgraphCallGraph(*cached_model.value());
   cached_model_ = std::move(cached_model.value());
   return true;
 }
@@ -1215,13 +2592,6 @@ bool LiteRtCompiledModelT::TryLoadingFromCache(
 
 Expected<const LiteRtTensorBufferRequirementsT*>
 LiteRtCompiledModelT::GetTensorBufferRequirements(const TfLiteTensor* tensor) {
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return Unexpected(kLiteRtStatusErrorUnsupported,
-                      "Tensor buffer requirements are not supported for "
-                      "Fabric runtime.");
-  }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
   LITERT_ASSIGN_OR_RETURN(const auto tensor_id,
                           GetTensorIdentifier(*interp_, tensor));
   // Use the buffer context to get the buffer requirements only if the tensor
@@ -1258,11 +2628,8 @@ LiteRtCompiledModelT::GetTensorBufferRequirements(const TfLiteTensor* tensor) {
 Expected<const LiteRtTensorBufferRequirementsT*>
 LiteRtCompiledModelT::GetInputBufferRequirements(
     absl::string_view signature_key, size_t input_index) {
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return GetFabricInputBufferRequirements(signature_key, input_index);
-  }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+  LITERT_RETURN_IF_ERROR(ValidateSignatureIsActive(signature_key));
+
   auto runner = GetSignatureRunner(signature_key);
   if (runner == nullptr) {
     return Unexpected(kLiteRtStatusErrorNotFound,
@@ -1284,11 +2651,8 @@ LiteRtCompiledModelT::GetInputBufferRequirements(
 Expected<const LiteRtTensorBufferRequirementsT*>
 LiteRtCompiledModelT::GetOutputBufferRequirements(
     absl::string_view signature_key, size_t output_index) {
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return GetFabricOutputBufferRequirements(signature_key, output_index);
-  }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+  LITERT_RETURN_IF_ERROR(ValidateSignatureIsActive(signature_key));
+
   auto runner = GetSignatureRunner(signature_key);
   if (runner == nullptr) {
     return Unexpected(kLiteRtStatusErrorNotFound,
@@ -1310,16 +2674,13 @@ LiteRtCompiledModelT::GetOutputBufferRequirements(
 
 Expected<LiteRtLayout> LiteRtCompiledModelT::GetInputTensorLayout(
     size_t signature_index, size_t input_index) {
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return GetFabricInputTensorLayout(signature_index, input_index);
-  }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
   if (signature_index >= signature_keys_.size()) {
     return Unexpected(kLiteRtStatusErrorIndexOOB,
                       "Signature index is out of range of signature keys");
   }
-  auto* runner = GetSignatureRunner(*signature_keys_[signature_index]);
+  const absl::string_view signature_key = *signature_keys_[signature_index];
+  LITERT_RETURN_IF_ERROR(ValidateSignatureIsActive(signature_key));
+  auto* runner = GetSignatureRunner(signature_key);
   if (runner == nullptr) {
     return Unexpected(kLiteRtStatusErrorInvalidArgument,
                       "Failed to get signature runner");
@@ -1354,85 +2715,11 @@ Expected<LiteRtLayout> LiteRtCompiledModelT::GetInputTensorLayout(
   return layout;
 }
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-Expected<LiteRtRankedTensorType>
-LiteRtCompiledModelT::GetRuntimeOutputTensorType(size_t signature_index,
-                                                 size_t output_index) {
-  if (signature_index >= signature_keys_.size()) {
-    return Unexpected(kLiteRtStatusErrorIndexOOB,
-                      "Signature index is out of range of signature keys");
-  }
-  const absl::string_view signature_key = *signature_keys_[signature_index];
-  if (fabric_runtime_) {
-    return GetFabricRuntimeOutputTensorType(signature_key, output_index);
-  }
-  auto* runner = GetSignatureRunner(signature_key);
-  if (runner == nullptr) {
-    return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                      "Failed to get signature runner");
-  }
-  const auto& output_names = runner->subgraph_output_names();
-  if (output_index >= output_names.size()) {
-    return Unexpected(kLiteRtStatusErrorIndexOOB, "Output index out of range");
-  }
-  auto* output_tensor = runner->output_tensor(output_names[output_index]);
-  if (output_tensor == nullptr) {
-    return Unexpected(kLiteRtStatusErrorNotFound,
-                      "Failed to get output tensor");
-  }
-  LiteRtElementType element_type = kLiteRtElementTypeNone;
-  switch (output_tensor->type) {
-    case kTfLiteBool:
-      element_type = kLiteRtElementTypeBool;
-      break;
-    case kTfLiteInt32:
-      element_type = kLiteRtElementTypeInt32;
-      break;
-    case kTfLiteInt64:
-      element_type = kLiteRtElementTypeInt64;
-      break;
-    case kTfLiteUInt8:
-      element_type = kLiteRtElementTypeUInt8;
-      break;
-    case kTfLiteUInt32:
-      element_type = kLiteRtElementTypeUInt32;
-      break;
-    case kTfLiteUInt64:
-      element_type = kLiteRtElementTypeUInt64;
-      break;
-    case kTfLiteBFloat16:
-      element_type = kLiteRtElementTypeBFloat16;
-      break;
-    case kTfLiteFloat32:
-      element_type = kLiteRtElementTypeFloat32;
-      break;
-    case kTfLiteFloat64:
-      element_type = kLiteRtElementTypeFloat64;
-      break;
-    default:
-      return Unexpected(kLiteRtStatusErrorUnsupported,
-                        "Unsupported runtime output tensor type");
-  }
-  std::vector<LiteRtLayout> output_layouts(output_names.size());
-  auto output_layouts_span = absl::MakeSpan(output_layouts);
-  LITERT_RETURN_IF_ERROR(GetOutputTensorShapes(signature_key,
-                                               output_layouts_span,
-                                               /*update_allocation=*/false));
-  return LiteRtRankedTensorType{
-      .element_type = element_type,
-      .layout = output_layouts[output_index],
-  };
-}
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-
 Expected<void> LiteRtCompiledModelT::GetOutputTensorShapes(
     absl::string_view signature_key, absl::Span<LiteRtLayout>& output_layouts,
     bool update_allocation) {
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return GetFabricOutputTensorShapes(signature_key, output_layouts);
-  }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+  LITERT_RETURN_IF_ERROR(ValidateSignatureIsActive(signature_key));
+
   auto runner = GetSignatureRunner(signature_key);
   if (runner == nullptr) {
     return Unexpected(kLiteRtStatusErrorNotFound,
@@ -1457,9 +2744,8 @@ Expected<void> LiteRtCompiledModelT::GetOutputTensorShapes(
   if (output_layouts.size() != output_names.size()) {
     return Unexpected(
         kLiteRtStatusErrorInvalidArgument,
-        absl::StrFormat("Output layout size is incorrect, expected "
-                        "%d but got %d",
-                        output_names.size(), output_layouts.size()));
+        absl::StrCat("Output layout size is incorrect, expected ",
+                     output_names.size(), " but got ", output_layouts.size()));
   }
   for (int i = 0; i < output_names.size(); ++i) {
     const TfLiteIntArray* dims = runner->output_tensor(output_names[i])->dims;
@@ -1473,25 +2759,28 @@ Expected<void> LiteRtCompiledModelT::GetOutputTensorShapes(
 
 tflite::SignatureRunner* LiteRtCompiledModelT::GetSignatureRunner(
     absl::string_view signature_key) {
-  if (!interp_) {
+  if (!interp_ || !ValidateSignatureIsActive(signature_key)) {
     return nullptr;
   }
-  if (signature_runners_.contains(signature_key)) {
-    return signature_runners_[signature_key];
+  if (auto it = signature_runners_.find(signature_key);
+      it != signature_runners_.end()) {
+    return it->second;
   }
   auto runner =
       interp_->GetSignatureRunner(signature_key == litert::kDefaultSignatureKey
                                       ? nullptr
                                       : std::string(signature_key).c_str());
-  signature_runners_[signature_key] = runner;
+  // The map owns its keys: `signature_key` may not outlive this call.
+  signature_runners_.emplace(signature_key, runner);
   return runner;
 }
 
 Expected<void> LiteRtCompiledModelT::RegisterBuffer(
     tflite::SignatureRunner* runner, TfLiteTensor* tensor, int tensor_index,
     const char* tensor_name, LiteRtTensorBufferT* buffer, bool is_input,
-    std::vector<LiteRtTensorBuffer>& locked_buffers,
-    std::vector<ConstantOutputInfo>& constant_outputs) {
+    absl::flat_hash_map<LiteRtTensorBuffer, void*>& locked_buffers,
+    std::vector<ConstantOutputInfo>& constant_outputs,
+    std::vector<PendingCopy>& pending_string_output_copies) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Buffer Registration");
   LITERT_DEBUG_CODE({
     absl::string_view io = is_input ? "input" : "output";
@@ -1549,34 +2838,61 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
     }
   }
 
-  bool buffer_requires_cpu_sync = false;
+  LITERT_ASSIGN_OR_RETURN(const auto tensor_id,
+                          GetTensorIdentifier(*interp_, tensor));
 
-  Expected<LiteRtTensorBufferRequirementsConst> requirements =
-      buffer_context_->GetBufferRequirements(tensor);
-  if (requirements) {
-    const auto& supported_types = (*requirements)->SupportedBufferTypes();
-
-    for (auto& type : supported_types) {
-      if (type == buffer->buffer_type()) {
-        // Register tensor buffer if it can be used by the backend.
-        buffer->Duplicate();
-        LiteRtTensorBufferPtr duplicated_buffer(buffer);
-        if (auto status = buffer_context_->RegisterTensorBuffer(
-                tensor, std::move(duplicated_buffer));
-            status != kLiteRtStatusOk) {
-          return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                            "Failed to register tensor buffer");
-        }
-
-        // Mark the tensor as non-CPU to avoid TFLite from allocating it.
-        tensor->allocation_type = kTfLiteNonCpu;
-        tensor->data.data = nullptr;
-        return {};
+  auto can_register_with_backend =
+      [&](LiteRtTensorBufferRequirementsConst reqs) -> Expected<bool> {
+    if (!absl::c_linear_search(reqs->SupportedBufferTypes(),
+                               buffer->buffer_type())) {
+      return false;
+    }
+    if (buffer->buffer_type() != kLiteRtTensorBufferTypeHostMemory) {
+      return true;
+    }
+    // A host buffer shared with CPU nodes needs a CPU allocation and must
+    // not be registered into the backend buffer context.
+    if (cpu_tensors_.contains(tensor_id)) {
+      return false;
+    }
+    if (reqs->BufferSize() > 0 && buffer->buffer_size() < reqs->BufferSize()) {
+      return false;
+    }
+    if (reqs->Alignment() > 0) {
+      LITERT_ASSIGN_OR_RETURN(void* host_mem_addr, buffer->GetHostBuffer());
+      if (reinterpret_cast<uintptr_t>(host_mem_addr) % reqs->Alignment() != 0) {
+        return false;
       }
     }
-    // At this point, none of the supported buffer types of the backend matches
-    // the buffer type of the tensor. Also, the backend does not support host
-    // memory buffer.
+    return true;
+  };
+
+  bool buffer_requires_cpu_sync = false;
+  if (Expected<LiteRtTensorBufferRequirementsConst> requirements =
+          buffer_context_->GetBufferRequirements(tensor);
+      requirements) {
+    LITERT_ASSIGN_OR_RETURN(const bool can_register,
+                            can_register_with_backend(*requirements));
+    if (can_register) {
+      // Register tensor buffer if it can be used by the backend.
+      buffer->Duplicate();
+      LiteRtTensorBufferPtr duplicated_buffer(buffer);
+      if (auto status = buffer_context_->RegisterTensorBuffer(
+              tensor, std::move(duplicated_buffer));
+          status != kLiteRtStatusOk) {
+        return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                          "Failed to register tensor buffer");
+      }
+      user_registered_buffers_.insert(tensor_id);
+
+      // Mark the tensor as non-CPU to avoid TFLite from allocating it.
+      tensor->allocation_type = kTfLiteNonCpu;
+      tensor->data.data = nullptr;
+      return {};
+    }
+    // Unmatched host buffers (e.g. unaligned/undersized) and CPU-shared host
+    // buffers both need a CPU allocation and must unregister any stale backend
+    // registration.
     // TODO: b/452064364 - refactor register buffer logic.
     buffer_requires_cpu_sync =
         buffer->buffer_type() == kLiteRtTensorBufferTypeHostMemory;
@@ -1587,6 +2903,11 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
   }
 
   if (buffer_requires_cpu_sync) {
+    // Unregister a stale buffer that was registered by an earlier
+    // RegisterBuffer() call before falling back to CPU allocation.
+    if (user_registered_buffers_.erase(tensor_id) > 0) {
+      buffer_context_->UnregisterTensorBuffer(tensor);
+    }
     // When backend requires CPU buffer.
     bool buffer_is_cpu_compatible =
         buffer->buffer_type() == kLiteRtTensorBufferTypeHostMemory ||
@@ -1614,17 +2935,43 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
     }
 #endif
     if (buffer_is_cpu_compatible) {
-      void* host_mem_addr;
-      LiteRtTensorBufferLockMode lock_mode =
-          is_input ? kLiteRtTensorBufferLockModeRead
-                   : kLiteRtTensorBufferLockModeWrite;
-      if (auto status =
-              LiteRtLockTensorBuffer(buffer, &host_mem_addr, lock_mode);
-          status != kLiteRtStatusOk) {
-        return Unexpected(
-            status, absl::StrFormat("Failed to lock the tensor buffer: %s",
-                                    tensor->name ? tensor->name : "<unnamed>"));
+      if (tensor->type == kTfLiteString && !is_input) {
+        buffer->Duplicate();
+        LiteRtTensorBufferPtr duplicated_buffer(buffer);
+        if (auto status = buffer_context_->RegisterTensorBuffer(
+                tensor, std::move(duplicated_buffer));
+            status != kLiteRtStatusOk) {
+          return Unexpected(
+              kLiteRtStatusErrorRuntimeFailure,
+              "Failed to register string output buffer in buffer_context_");
+        }
+        pending_string_output_copies.push_back({buffer, tensor});
+        return {};
       }
+
+      void* host_mem_addr = nullptr;
+      if (auto it = locked_buffers.find(buffer); it != locked_buffers.end()) {
+        host_mem_addr = it->second;
+      } else {
+        LiteRtTensorBufferLockMode lock_mode =
+            is_input ? kLiteRtTensorBufferLockModeRead
+                     : kLiteRtTensorBufferLockModeWrite;
+        if (auto status =
+                LiteRtLockTensorBuffer(buffer, &host_mem_addr, lock_mode);
+            status != kLiteRtStatusOk) {
+          return Unexpected(
+              status, absl::StrCat("Failed to lock the tensor buffer: ",
+                                   tensor->name ? tensor->name : "<unnamed>"));
+        }
+        locked_buffers[buffer] = host_mem_addr;
+      }
+
+      // For string inputs, we must fake kTfLiteCustom to bypass the guard check
+      // in SetCustomAllocation.
+      if (tensor->type == kTfLiteString && is_input) {
+        tensor->allocation_type = kTfLiteCustom;
+      }
+
       // For the following tflite custom allocation call, we explicitly use
       // buffer_size instead of tensor->bytes. This is because tensor->bytes
       // might be updated to the latest value if resize didn't trigger tensor
@@ -1640,32 +2987,52 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
                    "Tracked constant output tensor %s with locked address",
                    tensor_name);
       }
+      TfLiteStatus status = kTfLiteOk;
       if (is_input) {
         if (runner) {
-          runner->SetCustomAllocationForInputTensor(tensor_name,
-                                                    custom_allocation,
-                                                    /*flags=*/0);
+          status = runner->SetCustomAllocationForInputTensor(tensor_name,
+                                                             custom_allocation,
+                                                             /*flags=*/0);
         } else {
-          interp_->SetCustomAllocationForTensor(tensor_index, custom_allocation,
-                                                /*flags=*/0);
+          status = interp_->SetCustomAllocationForTensor(tensor_index,
+                                                         custom_allocation,
+                                                         /*flags=*/0);
         }
-        // TODO: b/419350199 - Ad-hoc solution to unlock input buffers.
-        LITERT_RETURN_IF_ERROR(LiteRtUnlockTensorBuffer(buffer));
-      } else {
-        locked_buffers.push_back(buffer);
+        if (status != kTfLiteOk) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Failed to set custom allocation for input tensor %s "
+                     "(index %d): %d",
+                     tensor_name ? tensor_name : "", tensor_index, status);
+          return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                            "Failed to set custom allocation for input");
+        }
 
+        // For string inputs, we must manually set tensor->bytes because TFLite
+        // cannot calculate it.
+        if (tensor->type == kTfLiteString) {
+          tensor->bytes = buffer->buffer_size();
+        }
+      } else {
         // Skip SetCustomAllocationForOutputTensor for constant tensors
         // TFLite doesn't allow custom allocation for read-only memory-mapped
         // tensors
         if (!is_constant_output) {
           if (runner) {
-            runner->SetCustomAllocationForOutputTensor(tensor_name,
-                                                       custom_allocation,
-                                                       /*flags=*/0);
+            status = runner->SetCustomAllocationForOutputTensor(
+                tensor_name, custom_allocation,
+                /*flags=*/0);
           } else {
-            interp_->SetCustomAllocationForTensor(tensor_index,
-                                                  custom_allocation,
-                                                  /*flags=*/0);
+            status = interp_->SetCustomAllocationForTensor(tensor_index,
+                                                           custom_allocation,
+                                                           /*flags=*/0);
+          }
+          if (status != kTfLiteOk) {
+            LITERT_LOG(LITERT_ERROR,
+                       "Failed to set custom allocation for output tensor %s "
+                       "(index %d): %d",
+                       tensor_name ? tensor_name : "", tensor_index, status);
+            return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                              "Failed to set custom allocation for output");
           }
         }
       }
@@ -1673,18 +3040,22 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
     }
   }
 
-  // If the tensor is shared with CPU, register tensor buffer as is and let
-  // accelerator handle the conversion.
-  LITERT_ASSIGN_OR_RETURN(const auto tensor_id,
-                          GetTensorIdentifier(*interp_, tensor));
   if (cpu_tensors_.find(tensor_id) != cpu_tensors_.end()) {
-    void* host_mem_addr;
-    if (auto status = LiteRtLockTensorBuffer(
-            buffer, &host_mem_addr, kLiteRtTensorBufferLockModeReadWrite);
-        status != kLiteRtStatusOk) {
-      return Unexpected(
-          status, absl::StrFormat("Failed to lock the tensor buffer: %s",
-                                  tensor->name ? tensor->name : "<unnamed>"));
+    void* host_mem_addr = nullptr;
+    if (auto it = locked_buffers.find(buffer); it != locked_buffers.end()) {
+      host_mem_addr = it->second;
+    } else {
+      LiteRtTensorBufferLockMode lock_mode =
+          is_input ? kLiteRtTensorBufferLockModeRead
+                   : kLiteRtTensorBufferLockModeWrite;
+      if (auto status =
+              LiteRtLockTensorBuffer(buffer, &host_mem_addr, lock_mode);
+          status != kLiteRtStatusOk) {
+        return Unexpected(
+            status, absl::StrCat("Failed to lock the tensor buffer: ",
+                                 tensor->name ? tensor->name : "<unnamed>"));
+      }
+      locked_buffers[buffer] = host_mem_addr;
     }
     // If this is a constant output, save the locked address for later data
     // copying
@@ -1754,11 +3125,8 @@ Expected<void> LiteRtCompiledModelT::Run(
     const std::vector<LiteRtTensorBuffer>& output_buffers, bool& async,
     LiteRtOptions run_options, const LiteRtSchedulingInfo* scheduling_info) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Inference");
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return RunWithFabric(signature_key, input_buffers, output_buffers, async);
-  }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+  last_inference_duration_nanos_.store(-1, std::memory_order_relaxed);
+  LITERT_RETURN_IF_ERROR(ValidateSignatureIsActive(signature_key));
 
   uint64_t event_handle = std::numeric_limits<uint64_t>::max();
   if (profiler_ && profiler_->IsProfiling()) {
@@ -1808,14 +3176,19 @@ Expected<void> LiteRtCompiledModelT::Run(
     }
   }
 
-  // The collection of locked buffers. It is used to unlock the buffers after
-  // the inference is done.
-  std::vector<LiteRtTensorBuffer> locked_buffers;
+  // The collection of locked buffers mapped to their host memory addresses.
+  // It is used to unlock the buffers after the inference is done and to reuse
+  // host addresses when a buffer is shared (e.g. as both input and output).
+  absl::flat_hash_map<LiteRtTensorBuffer, void*> locked_buffers;
   locked_buffers.reserve(num_inputs + num_outputs);
   // Vector to track only constant output tensors.
   std::vector<ConstantOutputInfo> constant_outputs;
+  // Tracks output string tensors that need to be copied back from TFLite
+  // to LiteRT TensorBuffers after execution, since TFLite does not support
+  // custom allocations (zero-copy) for dynamic string tensors.
+  std::vector<PendingCopy> pending_string_output_copies;
   auto unlock_buffers = absl::MakeCleanup([&locked_buffers]() {
-    for (auto locked_buffer : locked_buffers) {
+    for (const auto& [locked_buffer, _] : locked_buffers) {
       if (LiteRtUnlockTensorBuffer(locked_buffer) != kLiteRtStatusOk) {
         LITERT_LOG(LITERT_ERROR, "Failed to unlock buffer %p", locked_buffer);
         ABSL_DCHECK(false);
@@ -1824,10 +3197,6 @@ Expected<void> LiteRtCompiledModelT::Run(
   });
 
   for (int i = 0; i < num_inputs; ++i) {
-    if (input_buffers[i] == nullptr) {
-      continue;
-    }
-
     int tensor_index = -1;
     const char* tensor_name = nullptr;
     TfLiteTensor* input_tensor = nullptr;
@@ -1841,9 +3210,18 @@ Expected<void> LiteRtCompiledModelT::Run(
       input_tensor = runner->input_tensor(tensor_name);
     }
 
+    LiteRtTensorBuffer input_buffer = input_buffers[i];
+    if (input_buffer == nullptr) {
+      // The caller may leave some inputs unbound (e.g. external tensor
+      // bindings). Tensors without backing memory get a runtime-owned buffer.
+      LITERT_ASSIGN_OR_RETURN(input_buffer,
+                              GetBufferForUnboundInput(input_tensor));
+      if (input_buffer == nullptr) continue;
+    }
+
     auto res = RegisterBuffer(runner, input_tensor, tensor_index, tensor_name,
-                              input_buffers[i], /*is_input=*/true,
-                              locked_buffers, constant_outputs);
+                              input_buffer, /*is_input=*/true, locked_buffers,
+                              constant_outputs, pending_string_output_copies);
 
     if (!res) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
@@ -1866,10 +3244,10 @@ Expected<void> LiteRtCompiledModelT::Run(
       output_tensor = runner->output_tensor(tensor_name);
     }
 
-    auto res =
-        RegisterBuffer(runner, const_cast<TfLiteTensor*>(output_tensor),
-                       tensor_index, tensor_name, output_buffers[i],
-                       /*is_input=*/false, locked_buffers, constant_outputs);
+    auto res = RegisterBuffer(runner, const_cast<TfLiteTensor*>(output_tensor),
+                              tensor_index, tensor_name, output_buffers[i],
+                              /*is_input=*/false, locked_buffers,
+                              constant_outputs, pending_string_output_copies);
 
     if (!res) {
       return Unexpected(
@@ -1931,7 +3309,17 @@ Expected<void> LiteRtCompiledModelT::Run(
     }
   };
 
+  if (profiler_ != nullptr) {
+    profiler_->TriggerHook(kLiteRtHookTypeRuntimeStart, nullptr, 0);
+  }
+  absl::Cleanup stop_hooks = [this]() {
+    if (profiler_ != nullptr) {
+      profiler_->TriggerHook(kLiteRtHookTypeRuntimeStop, nullptr, 0);
+    }
+  };
+
   TfLiteStatus invoke_status = kTfLiteOk;
+  const auto inference_start = std::chrono::steady_clock::now();
   {
     LITERT_PERFETTO_TRACE_EVENT("CompiledModel Invoke");
     if (use_interpreter_directly) {
@@ -1945,29 +3333,6 @@ Expected<void> LiteRtCompiledModelT::Run(
       return Unexpected(kLiteRtStatusCancelled, "Execution was cancelled");
     }
     return Unexpected(kLiteRtStatusErrorRuntimeFailure, "Failed to invoke");
-  }
-  // Copy constant data to constant output tensors after invoke
-  // This only iterates through constant outputs that were identified during
-  // RegisterBuffer
-  for (const auto& constant_output : constant_outputs) {
-    // Get the constant tensor to access its data
-    const TfLiteTensor* output_tensor = nullptr;
-    if (use_interpreter_directly) {
-      output_tensor = interp_->tensor(constant_output.tensor_index);
-    } else {
-      output_tensor = runner->output_tensor(constant_output.tensor_name);
-    }
-    if (output_tensor && output_tensor->data.raw != nullptr) {
-      const void* const_data_ptr = output_tensor->data.raw;
-      if (constant_output.locked_address != nullptr) {
-        memcpy(constant_output.locked_address, const_data_ptr,
-               constant_output.data_size);
-      } else {
-        LITERT_LOG(LITERT_WARNING,
-                   "Failed to obtain CPU view for constant output tensor %s",
-                   constant_output.tensor_name);
-      }
-    }
   }
 
   if (profiler_ && profiler_->IsProfiling()) {
@@ -1993,12 +3358,78 @@ Expected<void> LiteRtCompiledModelT::Run(
       }
     }
   }
+
+  const auto inference_end = std::chrono::steady_clock::now();
+  const int64_t inference_duration_nanos =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(inference_end -
+                                                           inference_start)
+          .count();
+
   if (profiler_ && profiler_->IsProfiling() &&
       event_handle != std::numeric_limits<uint64_t>::max()) {
     profiler_->SetCurrentEventSource(LITERT);
     profiler_->EndEvent(event_handle);
   }
 
+  // Copy data from TfLiteTensor to LiteRtTensorBuffer for pending outputs (e.g.
+  // strings)
+  LITERT_LOG(LITERT_DEBUG, "Run: pending_string_output_copies size=%d",
+             pending_string_output_copies.size());
+  for (const auto& pending_copy : pending_string_output_copies) {
+    void* host_mem_addr;
+    if (auto status =
+            LiteRtLockTensorBuffer(pending_copy.buffer, &host_mem_addr,
+                                   kLiteRtTensorBufferLockModeWrite);
+        status != kLiteRtStatusOk) {
+      return Unexpected(status, "Failed to lock output buffer for copying");
+    }
+    auto unlock = absl::MakeCleanup(
+        [pending_copy]() { LiteRtUnlockTensorBuffer(pending_copy.buffer); });
+
+    size_t tensor_bytes = pending_copy.tensor->bytes;
+    size_t buffer_size = pending_copy.buffer->buffer_size();
+    if (tensor_bytes == 0 || pending_copy.tensor->data.raw == nullptr) {
+      continue;
+    }
+    LITERT_LOG(LITERT_DEBUG,
+               "Copying output string: tensor_bytes=%d, buffer_size=%d, "
+               "raw=%p, allocation_type=%d",
+               tensor_bytes, buffer_size, pending_copy.tensor->data.raw,
+               pending_copy.tensor->allocation_type);
+    if (buffer_size < tensor_bytes) {
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        absl::StrCat("Output buffer too small: allocated ",
+                                     buffer_size, ", required ", tensor_bytes));
+    }
+    std::memcpy(host_mem_addr, pending_copy.tensor->data.raw, tensor_bytes);
+  }
+
+  // Copy constant data to constant output tensors after invoke
+  // This only iterates through constant outputs that were identified during
+  // RegisterBuffer
+  for (const auto& constant_output : constant_outputs) {
+    // Get the constant tensor to access its data
+    const TfLiteTensor* output_tensor = nullptr;
+    if (use_interpreter_directly) {
+      output_tensor = interp_->tensor(constant_output.tensor_index);
+    } else {
+      output_tensor = runner->output_tensor(constant_output.tensor_name);
+    }
+    if (output_tensor && output_tensor->data.raw != nullptr) {
+      const void* const_data_ptr = output_tensor->data.raw;
+      if (constant_output.locked_address != nullptr) {
+        memcpy(constant_output.locked_address, const_data_ptr,
+               constant_output.data_size);
+      } else {
+        LITERT_LOG(LITERT_WARNING,
+                   "Failed to obtain CPU view for constant output tensor %s",
+                   constant_output.tensor_name);
+      }
+    }
+  }
+
+  last_inference_duration_nanos_.store(inference_duration_nanos,
+                                       std::memory_order_relaxed);
   return {};
 }
 
@@ -2146,9 +3577,9 @@ Expected<bool> LiteRtCompiledModelT::InputTensorNeedsResize(
                                   " (current: ", signature_shape[i],
                                   ", new: ", new_shape[i], ")")));
     } else {
-      // Dynamic dim ⇒ new value must be positive.
+      // A dynamic dimension may be zero for an empty tensor.
       LITERT_RETURN_IF_ERROR(
-          new_shape[i] > 0,
+          new_shape[i] >= 0,
           Unexpected(kLiteRtStatusErrorInvalidArgument,
                      absl::StrCat("Cannot auto-resize tensor ",
                                   tensor->name ? tensor->name : "<unnamed>",
@@ -2179,19 +3610,14 @@ Expected<void> LiteRtCompiledModelT::ResizeInputTensorNonStrict(
 Expected<void> LiteRtCompiledModelT::ResizeInputTensorImpl(
     size_t signature_index, size_t input_index, absl::Span<const int> dims,
     bool strict_mode) {
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  if (fabric_runtime_) {
-    return litert::Unexpected(kLiteRtStatusErrorUnsupported,
-                              "ResizeInputTensor is not supported for Fabric "
-                              "runtime.");
-  }
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
   if (signature_index >= signature_keys_.size()) {
     return Unexpected(kLiteRtStatusErrorIndexOOB,
                       "Signature index is out of range of signature keys");
   }
 
-  auto* runner = GetSignatureRunner(*signature_keys_[signature_index]);
+  const absl::string_view signature_key = *signature_keys_[signature_index];
+  LITERT_RETURN_IF_ERROR(ValidateSignatureIsActive(signature_key));
+  auto* runner = GetSignatureRunner(signature_key);
   if (runner == nullptr) {
     return Unexpected(kLiteRtStatusErrorInvalidArgument,
                       "Failed to get signature runner");
@@ -2214,9 +3640,9 @@ Expected<void> LiteRtCompiledModelT::ResizeInputTensorImpl(
                       "New shape must not be empty.");
   }
   for (int dim : dims) {
-    if (dim <= 0) {
+    if (dim < 0) {
       return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                        "Dimensions must be positive.");
+                        "Dimensions must be nonnegative.");
     }
   }
 

@@ -41,8 +41,9 @@ cc_library(
         "//litert/cc:litert_macros",
         "//litert/compiler/cc:litert_model",
         "//litert/vendors/mediatek:neuron_adapter_api",
+        "//tflite/kernels/internal:tensor_utils",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@neuro_pilot//:v8_latest_host_headers",
+        "@neuro_pilot//:neuron_host_headers",
     ],
 )
 
@@ -86,7 +87,7 @@ cc_library(
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/compiler/cc:litert_model",
-        "@neuro_pilot//:v8_latest_host_headers",
+        "@neuro_pilot//:neuron_host_headers",
     ],
 )
 
@@ -279,8 +280,10 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c:litert_op_code",
         "//litert/c/internal:litert_logging",
+        "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
         "//litert/vendors/mediatek:neuron_adapter_api",
     ],
 )
@@ -460,6 +463,28 @@ cc_library(
         "//litert/cc:litert_expected",
         "//litert/compiler/cc:litert_model",
         "//litert/vendors/mediatek:neuron_adapter_api",
+    ],
+)
+
+cc_library(
+    name = "layer_norm_op_legalization",
+    srcs = ["layer_norm_op_legalization.cc"],
+    hdrs = ["layer_norm_op_legalization.h"],
+    tags = [
+        # Don't build/test in OS until MediaTek SDK is available.
+        "nobuilder",
+        "notap",
+    ],
+    deps = [
+        ":operand_map",
+        "//litert/c:litert_common",
+        "//litert/c:litert_options_header",
+        "//litert/c/internal:litert_logging",
+        "//litert/cc:litert_expected",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "//litert/vendors/mediatek:neuron_adapter_api",
+        "@com_google_absl//absl/types:span",
     ],
 )
 

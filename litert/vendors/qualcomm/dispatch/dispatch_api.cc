@@ -12,24 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#if defined(__ANDROID__)
+#include <malloc.h>
+
+extern "C" int mallopt(int param, int value) __attribute__((weak));
+#endif
+
 #include <cstdio>
 #include <memory>
+#include <mutex>  // NOLINT(build/c++11)
 #include <optional>
 #include <string>
 #include <utility>
 
+#include "QnnCommon.h"  // from @qairt
+#include "QnnTypes.h"  // from @qairt
 #include "absl/base/no_destructor.h"  // from @com_google_absl
-#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_runtime_context.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
-#include "litert/c/litert_environment.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_model_types.h"
-#include "litert/c/litert_opaque_options.h"
-#include "litert/c/litert_options.h"
 #include "litert/c/options/litert_qualcomm_options.h"
 #include "litert/cc/internal/litert_context_wrapper.h"
 #include "litert/cc/internal/litert_options_wrapper.h"
@@ -39,23 +45,55 @@
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/qualcomm/common.h"
+#include "litert/vendors/qualcomm/core/backends/backend_factory.h"
+#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/qualcomm/dispatch/litert_dispatch_invocation_context.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
-#include "QnnCommon.h"  // from @qairt
-#include "QnnTypes.h"  // from @qairt
 
 namespace {
 
 using ::litert::qnn::QnnManager;
 
-static std::unique_ptr<QnnManager>& QnnManagerStorage() {
+void PurgeNativeHeap() {
+#if defined(__ANDROID__)
+  // Check runtime Android API availability so builds with default NDK minSdk
+  // (__ANDROID_API__ == 24) still purge Scudo arenas on Android 28+ devices.
+#ifndef M_PURGE
+#define M_PURGE (-101)
+#endif
+#ifndef M_PURGE_ALL
+#define M_PURGE_ALL (-104)
+#endif
+  if (__builtin_available(android 34, *)) {
+    if (mallopt(M_PURGE_ALL, 0) == 0) {
+      mallopt(M_PURGE, 0);
+    }
+  } else if (__builtin_available(android 28, *)) {
+    mallopt(M_PURGE, 0);
+  }
+#endif
+}
+
+std::unique_ptr<QnnManager>& QnnManagerStorage() {
   static absl::NoDestructor<std::unique_ptr<QnnManager>> storage;
   return *storage;
 }
 
 QnnManager& Qnn() { return *QnnManagerStorage(); }
+
+std::unique_ptr<::qnn::QnnBackend>& QnnBackendStorage() {
+  static absl::NoDestructor<std::unique_ptr<::qnn::QnnBackend>> storage;
+  return *storage;
+}
+
+::qnn::QnnBackend& QnnBackend() { return *QnnBackendStorage(); }
+
+std::mutex& InitMutex() {  // NOLINT(build/c++11)
+  static absl::NoDestructor<std::mutex> mutex;  // NOLINT(build/c++11)
+  return *mutex;
+}
 
 LiteRtEnvironmentOptions TheEnvironmentOptions = nullptr;
 
@@ -69,7 +107,15 @@ char BuildId[256];
 
 LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
                         LiteRtEnvironment environment, LiteRtOptions options) {
-  LiteRtEnvironmentOptions environment_options;
+  std::lock_guard<std::mutex> lock(InitMutex());  // NOLINT(build/c++11)
+  if (QnnManagerStorage() != nullptr && QnnBackendStorage() != nullptr) {
+    LITERT_LOG(LITERT_WARNING,
+               "Qualcomm Dispatch API is already initialized; new options may "
+               "not be applied to QnnManager and QnnBackend.");
+    return kLiteRtStatusOk;
+  }
+
+  LiteRtEnvironmentOptions environment_options = nullptr;
   if (runtime_context->get_environment_options(
           environment, &environment_options) == kLiteRtStatusOk) {
     LiteRtPropagateMinLoggerSeverityWithRuntimeContext(runtime_context,
@@ -127,24 +173,31 @@ LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
                "Failed to parse qnn options, using default settings. %s",
                qnn_opts.Error().Message().c_str());
   }
+#if defined(_WIN32)
+  // Graph I/O defaults to kMemHandle, which makes GetTensorBufferRequirements()
+  // advertise FastRPC and DMA-BUF tensor buffers. Both are Android
+  // shared-memory types that do not exist on Windows, so buffer allocation
+  // fails with "FastRPC buffer is not supported". Plain host memory is the only
+  // option here.
+  qnn_options.SetGraphIOTensorMemType(::qnn::GraphIOTensorMemType::kRaw);
+#endif  // defined(_WIN32)
+
   if (auto qnn_manager = QnnManager::Create(
           /*options=*/qnn_options,
-          /*shared_library_dir=*/shared_library_dir_opt,
-          /*soc_model*/ std::nullopt);
+          /*shared_library_dir=*/shared_library_dir_opt);
       !qnn_manager) {
     LITERT_LOG(LITERT_ERROR, "%s", qnn_manager.Error().Message().c_str());
     return qnn_manager.Error().Status();
   } else {
-    if (const auto& custom_op_package = qnn_options.GetCustomOpPackage();
-        !custom_op_package.name.empty()) {
-      LITERT_RETURN_IF_ERROR(
-          (*qnn_manager)
-              ->RegisterOpPackage(custom_op_package.dispatch_package_path,
-                                  custom_op_package.interface_provider,
-                                  custom_op_package.target));
+    auto qnn_backend = ::qnn::CreateBackend((*qnn_manager)->Api(), qnn_options,
+                                            std::nullopt, false);
+    if (!qnn_backend) {
+      LITERT_LOG(LITERT_ERROR, "Failed to initialize QNN backend");
+      return kLiteRtStatusErrorRuntimeFailure;
     }
 
     std::swap(QnnManagerStorage(), *qnn_manager);
+    std::swap(QnnBackendStorage(), qnn_backend);
   }
 
   Qnn_ApiVersion_t qnn_api_version;
@@ -191,8 +244,8 @@ LiteRtStatus GetCapabilities(int* capabilities) {
 LiteRtStatus DeviceContextCreate(const LiteRtRuntimeContext* runtime_context,
                                  LiteRtOptions options,
                                  LiteRtDispatchDeviceContext* device_context) {
-  if (auto context =
-          LiteRtDispatchDeviceContextT::Create(runtime_context, Qnn());
+  if (auto context = LiteRtDispatchDeviceContextT::Create(runtime_context,
+                                                          Qnn(), QnnBackend());
       context) {
     *device_context = context->release();
     return kLiteRtStatusOk;
@@ -205,6 +258,33 @@ LiteRtStatus DeviceContextCreate(const LiteRtRuntimeContext* runtime_context,
 
 LiteRtStatus DeviceContextDestroy(LiteRtDispatchDeviceContext device_context) {
   delete device_context;
+  PurgeNativeHeap();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus DeviceContextSetExpectedFunctions(
+    LiteRtDispatchDeviceContext device_context,
+    const char* const* function_names, int num_function_names) {
+  if (!device_context || num_function_names < 0 ||
+      (num_function_names > 0 && !function_names)) {
+    LITERT_LOG(LITERT_ERROR,
+               "Invalid argument in DeviceContextSetExpectedFunctions");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  absl::flat_hash_set<std::string> expected_functions;
+  for (int i = 0; i < num_function_names; ++i) {
+    if (function_names[i] != nullptr) {
+      expected_functions.emplace(function_names[i]);
+    }
+  }
+  LITERT_LOG(LITERT_INFO, "Expected dispatch functions: %zu",
+             expected_functions.size());
+  if (auto status =
+          device_context->SetExpectedFunctions(std::move(expected_functions));
+      !status) {
+    LITERT_LOG(LITERT_ERROR, "%s", status.Error().Message().c_str());
+    return status.Error().Status();
+  }
   return kLiteRtStatusOk;
 }
 
@@ -272,7 +352,9 @@ LiteRtStatus InvocationContextCreate(
     int num_inputs, int num_outputs,
     LiteRtDispatchInvocationContext* invocation_context) {
   auto context = LiteRtDispatchInvocationContextT::Create(
-      Qnn(), *device_context, exec_type, exec_bytecode_buffer, function_name);
+      Qnn(), QnnBackend(), *device_context, exec_type, exec_bytecode_buffer,
+      function_name);
+  PurgeNativeHeap();
   if (!context) {
     LITERT_LOG(LITERT_ERROR,
                "Failed to create context from context binary: %s for function "
@@ -282,7 +364,6 @@ LiteRtStatus InvocationContextCreate(
     return context.Error().Status();
   }
   *invocation_context = context->release();
-  device_context->SetInvocationContext(*invocation_context);
   return kLiteRtStatusOk;
 }
 
@@ -299,6 +380,19 @@ LiteRtStatus InvocationContextSetSchedulingInfo(
     return kLiteRtStatusErrorInvalidArgument;
   }
   invocation_context->SetSchedulingInfo(scheduling_info);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus InvocationContextSetOptions(
+    LiteRtDispatchInvocationContext invocation_context, LiteRtOptions options) {
+  if (invocation_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (auto status = invocation_context->SetOptions(options); !status) {
+    LITERT_LOG(LITERT_ERROR, "Failed to set invocation context options: %s",
+               status.Error().Message().c_str());
+    return status.Error().Status();
+  }
   return kLiteRtStatusOk;
 }
 
@@ -380,7 +474,13 @@ LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
 
 // /////////////////////////////////////////////////////////////////////////////
 
-LiteRtDispatchInterface TheInterface = {
+const LiteRtDispatchInterface_V1 TheInterface = {
+    /*.abi_header=*/{
+        .struct_size = sizeof(LiteRtDispatchInterface_V1),
+        .major_version = 1,
+        .minor_version = 0,
+        .reserved = 0,
+    },
     /*.initialize=*/Initialize,
     /*.get_vendor_id=*/GetVendorId,
     /*.get_build_id=*/GetBuildId,
@@ -406,20 +506,26 @@ LiteRtDispatchInterface TheInterface = {
     /*.get_metric=*/nullptr,
     /*.destroy_metrics=*/nullptr,
     /*.check_runtime_compatibility=*/CheckRuntimeCompatibility,
+    /*.invocation_context_set_options=*/InvocationContextSetOptions,
+    /*.get_hooks=*/nullptr,
+    /*.attach_edge_buffer=*/nullptr,
+    /*.detach_edge_buffer=*/nullptr,
+    /*.device_context_set_expected_functions=*/
+    DeviceContextSetExpectedFunctions,
 };
-
-LiteRtDispatchApi TheApi = {
-    /*.version=*/{/*.major=*/LITERT_API_VERSION_MAJOR,
-                  /*.minor=*/LITERT_API_VERSION_MINOR,
-                  /*.patch=*/LITERT_API_VERSION_PATCH},
-    /*.interface=*/&TheInterface,
-    /*.async_interface=*/nullptr,
-    /*.graph_interface=*/nullptr,
-};
-
 }  // namespace
 
-LiteRtStatus LiteRtDispatchGetApi(LiteRtDispatchApi* api) {
-  *api = TheApi;
-  return kLiteRtStatusOk;
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &TheInterface;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
 }

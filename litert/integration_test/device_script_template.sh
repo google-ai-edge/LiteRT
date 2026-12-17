@@ -32,6 +32,46 @@ function host_bin() {
   fi
 }
 
+# Path to an optional dynamic loader for executing host_bin.
+function host_loader() {
+  local host_loader=@@host_loader@@
+  if [[ "$host_loader" == "@@"*"@@" ]]; then
+    echo ""
+  else
+    echo "$host_loader"
+  fi
+}
+
+# Colon-separated library directories required by host_loader.
+function host_loader_lib_dirs() {
+  local loader_dirs=@@host_loader_lib_dirs@@
+  if [[ "$loader_dirs" == "@@"*"@@" ]]; then
+    echo ""
+  else
+    echo "$loader_dirs"
+  fi
+}
+
+# Path to an optional remote path helper script.
+function remote_path_helper() {
+  local helper=@@remote_path_helper@@
+  if [[ "$helper" == "@@"*"@@" ]]; then
+    echo ""
+  else
+    echo "$helper"
+  fi
+}
+
+# Path to an optional Python AOT compiler binary packaged with this library.
+function python_aot_compiler() {
+  local compiler=@@python_aot_compiler@@
+  if [[ "$compiler" == "@@"*"@@" ]]; then
+    echo ""
+  else
+    echo "$compiler"
+  fi
+}
+
 # Path to the binary built for device that is packed with this library.
 function device_bin() {
   local device_bin=@@device_bin@@
@@ -57,6 +97,18 @@ function data_files() {
   fi
 }
 
+function _realpath() {
+  if command -v realpath &>/dev/null; then
+    realpath "$1"
+  elif command -v readlink &>/dev/null; then
+    readlink -f "$1"
+  else
+    local dir
+    dir="$(cd "$(dirname "$1")" &>/dev/null && pwd)"
+    echo "${dir}/$(basename "$1")"
+  fi
+}
+
 # Paths to all shared libraries built for host that are packed with this library.
 function host_libs() {
   local host_libs=@@host_libs@@
@@ -66,7 +118,7 @@ function host_libs() {
   else
     for file in $host_libs; do
       if [[ "$file" == *"for_host"* ]]; then
-        the_host_libs+=($(realpath $file))
+        the_host_libs+=($(_realpath "$file"))
       else
         the_host_libs+=(${file})
       fi
@@ -113,8 +165,9 @@ function device_path() {
 # Locate the compiler plugin directory for host if one has been packaged with this library.
 function find_host_plugin() {
   for file in $(host_libs); do
-    if [[ "$file" == *"libLiteRtCompilerPlugin"*."so" ]]; then
+    if [[ "$file" == *"libLiteRtCompilerPlugin"* ]]; then
       echo "$file"
+      return 0
     fi
   done
 }
@@ -122,8 +175,9 @@ function find_host_plugin() {
 # Locate the compiler plugin directory for device if one has been packaged with this library.
 function find_device_plugin() {
   for file in $(device_libs); do
-    if [[ "$file" == *"libLiteRtCompilerPlugin"*."so" ]]; then
+    if [[ "$file" == *"libLiteRtCompilerPlugin"* ]]; then
       echo "$file"
+      return 0
     fi
   done
 }
@@ -131,8 +185,9 @@ function find_device_plugin() {
 # Locate the dispatch directory for host if one has been packaged with this library.
 function find_host_dispatch() {
   for file in $(host_libs); do
-    if [[ "$file" == *"libLiteRtDispatch"*."so" ]]; then
+    if [[ "$file" == *"libLiteRtDispatch"* ]]; then
       echo "$file"
+      return 0
     fi
   done
 }
@@ -140,8 +195,9 @@ function find_host_dispatch() {
 # Locate the dispatch directory for device if one has been packaged with this library.
 function find_device_dispatch() {
   for file in $(device_libs); do
-    if [[ "$file" == *"libLiteRtDispatch"*."so" ]]; then
+    if [[ "$file" == *"libLiteRtDispatch"* ]]; then
       echo "$file"
+      return 0
     fi
   done
 }
@@ -149,8 +205,9 @@ function find_device_dispatch() {
 # Locate the runtime so directory for host if one has been packaged with this library.
 function find_host_runtime_lib() {
   for file in $(host_libs); do
-    if [[ "$file" == *"libLiteRt.so" ]]; then
+    if [[ "$file" == *"libLiteRt.so"* && "$file" != *"CompilerPlugin"* && "$file" != *"Dispatch"* ]]; then
       echo "$file"
+      return 0
     fi
   done
 }
@@ -158,8 +215,9 @@ function find_host_runtime_lib() {
 # Locate the runtime so directory for device if one has been packaged with this library.
 function find_device_runtime_lib() {
   for file in $(device_libs); do
-    if [[ "$file" == *"libLiteRt.so" ]]; then
+    if [[ "$file" == *"libLiteRt.so"* && "$file" != *"CompilerPlugin"* && "$file" != *"Dispatch"* ]]; then
       echo "$file"
+      return 0
     fi
   done
 }
@@ -172,7 +230,7 @@ function get_provided_models() {
     echo ""
   else
     for provider in ${model_providers[@]}; do
-      $provider
+      "${provider}" || return $?
     done
   fi
 }

@@ -14,20 +14,23 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_CC_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_CC_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
+#include "litert/c/litert_common.h"
 #include "litert/c/options/litert_mediatek_options.h"
 #include "litert/cc/internal/litert_detail.h"
 #include "litert/cc/internal/litert_handle.h"
 #include "litert/cc/litert_api_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/cc/options/litert_concrete_options_base.h"
 
 namespace litert::mediatek {
 
 /// @brief Defines the C++ wrapper for MediaTek-specific LiteRT options.
-class MediatekOptions {
+class MediatekOptions : public ConcreteOptionsBase {
  public:
   MediatekOptions() = delete;
   explicit MediatekOptions(LrtMediatekOptions* options,
@@ -45,11 +48,21 @@ class MediatekOptions {
   LrtMediatekOptions* Get() const { return options_.get(); }
   LrtMediatekOptions* Release() { return options_.release(); }
 
+  static const char* Discriminator() { return "mediatek"; }
+
+  LiteRtStatus GetOpaqueOptionsData(
+      const char** identifier, void** payload,
+      void (**payload_deleter)(void*)) const override {
+    return LrtGetOpaqueMediatekOptionsData(Get(), identifier, payload,
+                                           payload_deleter);
+  }
+
   /// @brief Specifies the version of the Neuron SDK to use.
   enum class NeronSDKVersion : int {
     kVersion7 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion7,
     kVersion8 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion8,
     kVersion9 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion9,
+    kVersion10 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10,
   };
 
   /// @brief Configures MTK devices to optimize for performance or power
@@ -97,6 +110,48 @@ class MediatekOptions {
     internal::AssertOk(LrtGetMediatekOptionsGemmaCompilerOptimizations, Get(),
                        &enable_gemma_compiler_optimizations);
     return enable_gemma_compiler_optimizations;
+  }
+
+  // Overrides the Neuron compiler `--option-bundle=` value for every subgraph.
+  // Only has an effect when Gemma compiler optimizations are enabled. Empty
+  // (the default) means the per-partition bundles below are used instead.
+  void SetOptionBundle(const std::string& option_bundle) {
+    internal::AssertOk(LrtSetMediatekOptionsOptionBundle, Get(),
+                       option_bundle.c_str());
+  }
+
+  StringView GetOptionBundle() {
+    const char* option_bundle;
+    internal::AssertOk(LrtGetMediatekOptionsOptionBundle, Get(),
+                       &option_bundle);
+    return StringView(option_bundle);
+  }
+
+  // Bundle used for the decode partition, and for any partition that is
+  // neither decode nor prefill.
+  void SetOptionBundleDecode(const std::string& option_bundle_decode) {
+    internal::AssertOk(LrtSetMediatekOptionsOptionBundleDecode, Get(),
+                       option_bundle_decode.c_str());
+  }
+
+  StringView GetOptionBundleDecode() {
+    const char* option_bundle_decode;
+    internal::AssertOk(LrtGetMediatekOptionsOptionBundleDecode, Get(),
+                       &option_bundle_decode);
+    return StringView(option_bundle_decode);
+  }
+
+  // Bundle used for the prefill partition.
+  void SetOptionBundlePrefill(const std::string& option_bundle_prefill) {
+    internal::AssertOk(LrtSetMediatekOptionsOptionBundlePrefill, Get(),
+                       option_bundle_prefill.c_str());
+  }
+
+  StringView GetOptionBundlePrefill() {
+    const char* option_bundle_prefill;
+    internal::AssertOk(LrtGetMediatekOptionsOptionBundlePrefill, Get(),
+                       &option_bundle_prefill);
+    return StringView(option_bundle_prefill);
   }
 
   void SetPerformanceMode(PerformanceMode performance_mode) {
@@ -149,6 +204,18 @@ class MediatekOptions {
     return disable_dla_dir_removal;
   }
 
+  void SetUseGetSupportedOperations(bool use_get_supported_operations) {
+    internal::AssertOk(LrtSetMediatekOptionsUseGetSupportedOperations, Get(),
+                       use_get_supported_operations);
+  }
+
+  bool GetUseGetSupportedOperations() {
+    bool use_get_supported_operations;
+    internal::AssertOk(LrtGetMediatekOptionsUseGetSupportedOperations, Get(),
+                       &use_get_supported_operations);
+    return use_get_supported_operations;
+  }
+
   void SetMediatekDlaDir(const std::string& mediatek_dla_dir) {
     internal::AssertOk(LrtSetMediatekOptionsMediatekDlaDir, Get(),
                        mediatek_dla_dir.c_str());
@@ -171,6 +238,21 @@ class MediatekOptions {
     internal::AssertOk(LrtGetMediatekOptionsAotCompilationOptions, Get(),
                        &aot_compilation_options);
     return StringView(aot_compilation_options);
+  }
+
+  // Sets the per-invocation NPU execution boost hint in [0, 100].
+  Expected<void> SetBoostHint(int32_t boost_hint) {
+    LITERT_RETURN_IF_ERROR(LrtSetMediatekOptionsBoostHint(Get(), boost_hint));
+    return {};
+  }
+
+  int32_t GetBoostHint() const {
+    int32_t boost_hint = 100;
+    if (LrtGetMediatekOptionsBoostHint(Get(), &boost_hint) ==
+        kLiteRtStatusErrorNotFound) {
+      return 100;
+    }
+    return boost_hint;
   }
 
  private:

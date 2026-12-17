@@ -23,6 +23,8 @@
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
+#include "litert/c/internal/litert_runtime_c_api.h"
+#include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/cc/litert_macros.h"
@@ -69,10 +71,16 @@ LiteRtStatus LiteRtCreateEnvironment(int num_options,
 
   LITERT_ASSIGN_OR_RETURN(auto env,
                           LiteRtEnvironmentT::CreateWithOptions(options_span));
+  LiteRtAny abi_version_any{};
+  abi_version_any.type = kLiteRtAnyTypeString;
+  abi_version_any.str_value = LITERT_RUNTIME_ABI_VERSION;
+  LITERT_RETURN_IF_ERROR(env->GetOptions().SetOption(
+      LiteRtEnvOption{kLiteRtEnvOptionTagRuntimeAbiVersion, abi_version_any},
+      /*overwrite=*/true));
   litert::TriggerAcceleratorAutomaticRegistration(*env);
 
   // Check if any GPU-related options are present using modern C++ algorithms
-  constexpr std::array<LiteRtEnvOptionTag, 11> kGpuOptionTags = {
+  constexpr std::array<LiteRtEnvOptionTag, 12> kGpuOptionTags = {
       kLiteRtEnvOptionTagOpenClDeviceId,
       kLiteRtEnvOptionTagOpenClPlatformId,
       kLiteRtEnvOptionTagOpenClContext,
@@ -81,6 +89,7 @@ LiteRtStatus LiteRtCreateEnvironment(int num_options,
       kLiteRtEnvOptionTagEglDisplay,
       kLiteRtEnvOptionTagWebGpuDevice,
       kLiteRtEnvOptionTagWebGpuQueue,
+      kLiteRtEnvOptionTagWebGpuFlushCallback,
       kLiteRtEnvOptionTagMetalDevice,
       kLiteRtEnvOptionTagMetalCommandQueue,
       kLiteRtEnvOptionTagVulkanEnvironment};
@@ -239,6 +248,15 @@ void LiteRtEnvironmentHasGpuEnvironment(LiteRtEnvironment environment,
     return;
   }
   *has_gpu_environment = environment->HasGpuEnvironment();
+}
+
+LiteRtStatus LiteRtGetRuntimeAbiVersion(const char** abi_version) {
+  LITERT_RETURN_IF_ERROR(
+      abi_version != nullptr,
+      litert::ErrorStatusBuilder(kLiteRtStatusErrorInvalidArgument)
+          << "Output pointer is null.");
+  *abi_version = LITERT_RUNTIME_ABI_VERSION;
+  return kLiteRtStatusOk;
 }
 
 #ifdef __cplusplus

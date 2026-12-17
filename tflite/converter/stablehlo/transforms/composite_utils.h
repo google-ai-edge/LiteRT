@@ -27,8 +27,8 @@ limitations under the License.
 #include "mlir/IR/PatternMatch.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Transforms/DialectConversion.h"  // from @llvm-project
-#include "tflite/converter/transforms/passes.h"  // IWYU pragma: keep
-#include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"  // IWYU pragma: keep
+#include "stablehlo/dialect/StablehloOps.h"  // from @stablehlo  // IWYU pragma: keep
+#include "tflite/converter/transforms/tfl_passes.h"  // IWYU pragma: keep
 
 namespace mlir {
 namespace odml {
@@ -76,6 +76,16 @@ DenseIntElementsAttr DenseI64AttrToI32Attr(
 // aten.avg_pool2d works with the NCHW layout while tfl.average_pool_2d assumes
 // NHWC.
 ShapedType GetNhwcReturnTypeFromNchw(Operation* old_op);
+
+// Extracts the mirror pad mode from composite attributes and returns it as a
+// TFLite MirrorPaddingAttr.
+mlir::Attribute GetMirrorPadMode(const DictionaryAttr& composite_attrs,
+                                 Builder& builder);
+
+// Builds a 4x2 padding matrix attribute for TFLite MirrorPad from a 4-element
+// [left, right, top, bottom] composite attribute.
+DenseIntElementsAttr BuildPaddingsAttr(const DictionaryAttr& composite_attrs,
+                                       Builder& builder);
 
 }  // namespace odml
 

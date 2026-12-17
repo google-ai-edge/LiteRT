@@ -28,6 +28,8 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+# copybara:uncomment(g3 only) exports_files(["selfie_multiclass_256x256.tflite"])
+
 cc_library(
     name = "image_utils",
     srcs = ["image_utils.cc"],
@@ -83,7 +85,7 @@ cc_binary(
 #         "@com_google_absl//absl/log:absl_check",
 #         "@com_google_absl//absl/log:absl_log",
 #         "@com_google_absl//absl/types:span",
-#         "@dawn//dawn:dawn_headers",
+#         "@dawn//:dawn_headers",
 #         "@ml_drift//ml_drift/webgpu:execution_environment",
 #         "@ml_drift//ml_drift/webgpu:webgpu_headers",
 #         "//litert/cc:litert_common",
@@ -110,7 +112,7 @@ cc_binary(
 #         "//litert/runtime/accelerators/gpu:ml_drift_cl_accelerator_so",
 #     ],
 #     linkopts = litert_android_linkopts(),
-#     tags = ["requires-gpu-nvidia"],
+#     tags = ["requires-gpu-sm90"],  # OpenCL/MIG-compatible
 #     deps = [
 #         ":image_utils",
 #         "@com_google_absl//absl/container:flat_hash_map",

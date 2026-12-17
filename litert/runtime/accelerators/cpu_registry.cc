@@ -14,43 +14,74 @@
 
 #include "litert/runtime/accelerators/cpu_registry.h"
 
+#include "litert/c/internal/litert_accelerator_def.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
-
-#if defined(LITERT_USE_XNNPACK)
-#include "litert/c/internal/litert_accelerator_def.h"
 #include "litert/runtime/accelerators/registration_helper.h"
 
 extern "C" {
-// Assume it is defined in xnnpack_accelerator.cc
-extern LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorCpuDef;
-}
-#endif  // defined(LITERT_USE_XNNPACK)
+// Overridden by the strong definition in ynnpack_accelerator.cc when
+// ynnpack_accelerator is linked into the binary.
+#if defined(LITERT_HAS_YNNPACK)
+extern const LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorYnnpackDef;
+#elif !defined(_MSC_VER) || defined(__clang__)
+// clang-cl supports weak symbols on Windows too (lld-link prefers a strong
+// definition over a weak one), so only MSVC proper needs the non-weak fallback.
+__attribute__((weak))
+const LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorYnnpackDef = nullptr;
+#else
+const LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorYnnpackDef = nullptr;
+#endif
+
+#if defined(LITERT_USE_XNNPACK)
+// Defined in xnnpack_accelerator.cc.
+extern const LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorXnnpackDef;
+#else
+const LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorXnnpackDef = nullptr;
+#endif
+}  // extern "C"
 
 namespace litert::internal {
 
 LiteRtStatus RegisterCpuAccelerator(LiteRtEnvironment environment) {
-#if defined(LITERT_USE_XNNPACK)
-  if (LiteRtStaticLinkedAcceleratorCpuDef == nullptr) {
-    LITERT_LOG(LITERT_VERBOSE, "CPU accelerator is disabled.");
+  bool cpu_accelerator_registered = false;
+
+  // CompiledModel applies delegates in registration order. Register YNNPACK
+  // first so XNNPACK can delegate only the remaining CPU nodes.
+  if (LiteRtStaticLinkedAcceleratorYnnpackDef != nullptr) {
+    auto status = litert::internal::RegisterAcceleratorFromDef(
+        environment, LiteRtStaticLinkedAcceleratorYnnpackDef);
+    if (status != kLiteRtStatusOk) {
+      LITERT_LOG(
+          LITERT_WARNING,
+          "YNNPACK CPU accelerator could not be loaded and registered: %s.",
+          LiteRtGetStatusString(status));
+      return status;
+    }
+    LITERT_LOG(LITERT_INFO, "YNNPACK CPU accelerator registered.");
+    cpu_accelerator_registered = true;
+  }
+
+  if (LiteRtStaticLinkedAcceleratorXnnpackDef != nullptr) {
+    auto status = litert::internal::RegisterAcceleratorFromDef(
+        environment, LiteRtStaticLinkedAcceleratorXnnpackDef);
+    if (status != kLiteRtStatusOk) {
+      LITERT_LOG(
+          LITERT_WARNING,
+          "XNNPACK CPU accelerator could not be loaded and registered: %s.",
+          LiteRtGetStatusString(status));
+      return status;
+    }
+    LITERT_LOG(LITERT_INFO, "XNNPACK CPU accelerator registered.");
+    cpu_accelerator_registered = true;
+  }
+
+  if (!cpu_accelerator_registered) {
+    LITERT_LOG(LITERT_VERBOSE, "CPU accelerators are disabled.");
     return kLiteRtStatusErrorUnsupported;
   }
 
-  auto status = litert::internal::RegisterAcceleratorFromDef(
-      environment, LiteRtStaticLinkedAcceleratorCpuDef);
-  if (status == kLiteRtStatusOk) {
-    LITERT_LOG(LITERT_INFO, "CPU accelerator registered.");
-  } else {
-    LITERT_LOG(LITERT_WARNING,
-               "CPU accelerator could not be loaded and registered: %s.",
-               LiteRtGetStatusString(status));
-  }
-  return status;
-#else
-  LITERT_LOG(LITERT_VERBOSE,
-             "CPU accelerator is disabled (LITERT_USE_XNNPACK not defined).");
-  return kLiteRtStatusErrorUnsupported;
-#endif  // defined(LITERT_USE_XNNPACK)
+  return kLiteRtStatusOk;
 }
 
 }  // namespace litert::internal

@@ -16,6 +16,8 @@
 
 package com.google.ai.edge.litert
 
+import java.nio.ByteBuffer
+
 /** TensorBuffer represents the raw memory where tensor data is stored. */
 class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
   // TODO(niuchl): Add support for different types of tensor buffers.
@@ -26,6 +28,13 @@ class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
     assertNotDestroyed()
 
     nativeWriteInt(handle, data)
+  }
+
+  @Throws(LiteRtException::class)
+  fun writeInt16(data: ShortArray) {
+    assertNotDestroyed()
+
+    nativeWriteInt16(handle, data)
   }
 
   @Throws(LiteRtException::class)
@@ -56,11 +65,54 @@ class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
     nativeWriteLong(handle, data)
   }
 
+  /**
+   * Writes the remaining bytes of a direct [ByteBuffer] to the tensor buffer.
+   *
+   * The bytes are copied as they are, so [data] must hold the elements in the native byte order
+   * (see [java.nio.ByteOrder.nativeOrder]). Unlike the array based write functions, no JVM array is
+   * needed. The position and the limit of [data] are not changed.
+   *
+   * @throws IllegalArgumentException if [data] is not a direct buffer.
+   * @throws LiteRtException if [data] has more remaining bytes than the tensor buffer holds.
+   */
+  @Throws(LiteRtException::class)
+  fun write(data: ByteBuffer) {
+    assertNotDestroyed()
+    require(data.isDirect) { "The ByteBuffer must be a direct buffer." }
+
+    nativeWriteByteBuffer(handle, data, data.position(), data.remaining())
+  }
+
+  /**
+   * Reads the tensor buffer into the remaining bytes of a direct [ByteBuffer].
+   *
+   * The bytes are copied as they are, so [data] holds the elements in the native byte order (see
+   * [java.nio.ByteOrder.nativeOrder]). The position and the limit of [data] are not changed.
+   *
+   * @throws IllegalArgumentException if [data] is not a direct buffer or is read-only.
+   * @throws LiteRtException if [data] has more remaining bytes than the tensor buffer holds.
+   */
+  @Throws(LiteRtException::class)
+  fun read(data: ByteBuffer) {
+    assertNotDestroyed()
+    require(data.isDirect) { "The ByteBuffer must be a direct buffer." }
+    require(!data.isReadOnly) { "The ByteBuffer must not be read-only." }
+
+    nativeReadByteBuffer(handle, data, data.position(), data.remaining())
+  }
+
   @Throws(LiteRtException::class)
   fun readInt(): IntArray {
     assertNotDestroyed()
 
     return nativeReadInt(handle)
+  }
+
+  @Throws(LiteRtException::class)
+  fun readInt16(): ShortArray {
+    assertNotDestroyed()
+
+    return nativeReadInt16(handle)
   }
 
   @Throws(LiteRtException::class)
@@ -102,6 +154,8 @@ class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
 
     @JvmStatic private external fun nativeWriteInt(handle: Long, data: IntArray)
 
+    @JvmStatic private external fun nativeWriteInt16(handle: Long, data: ShortArray)
+
     @JvmStatic private external fun nativeWriteFloat(handle: Long, data: FloatArray)
 
     @JvmStatic private external fun nativeWriteInt8(handle: Long, data: ByteArray)
@@ -110,7 +164,25 @@ class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
 
     @JvmStatic private external fun nativeWriteLong(handle: Long, data: LongArray)
 
+    @JvmStatic
+    private external fun nativeWriteByteBuffer(
+      handle: Long,
+      data: ByteBuffer,
+      position: Int,
+      numBytes: Int,
+    )
+
+    @JvmStatic
+    private external fun nativeReadByteBuffer(
+      handle: Long,
+      data: ByteBuffer,
+      position: Int,
+      numBytes: Int,
+    )
+
     @JvmStatic private external fun nativeReadInt(handle: Long): IntArray
+
+    @JvmStatic private external fun nativeReadInt16(handle: Long): ShortArray
 
     @JvmStatic private external fun nativeReadFloat(handle: Long): FloatArray
 
@@ -181,6 +253,7 @@ enum class TensorBufferType(private val type: Int) {
 }
 
 /** Requirements for allocating a TensorBuffer. */
+@UsedByNative("litert_compiled_model_jni.cc")
 data class TensorBufferRequirements
 constructor(
   val supportedTypes: List<TensorBufferType>,
@@ -191,6 +264,7 @@ constructor(
    * Alternate constructor for creating a TensorBufferRequirements, which takes int array for
    * supportedTypes, and strides.
    */
+  @UsedByNative("litert_compiled_model_jni.cc")
   constructor(
     supportedTypes: IntArray,
     bufferSize: Int,

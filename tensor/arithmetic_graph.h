@@ -48,6 +48,9 @@ enum Padding {
   kPaddingValid,
 };
 
+// Placeholder extent for dimensions that should be inferred.
+inline constexpr int kInferredDim = -1;
+
 }  // namespace litert::tensor
 
 namespace litert::tensor::graph {
@@ -102,6 +105,17 @@ struct LeakyReluOperationData {
 
 struct LeakyReluOperation : LeakyReluOperationData, Operation {
   absl::string_view GetName() const override { return "LeakyRelu"; }
+  LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
+};
+
+// Elementwise `min(max(x, min), max)`.
+struct ClampOperationData {
+  float min;
+  float max;
+};
+
+struct ClampOperation : ClampOperationData, Operation {
+  absl::string_view GetName() const override { return "Clamp"; }
   LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
 };
 
@@ -467,6 +481,11 @@ struct LessOperation : Operation {
   LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
 };
 
+struct LessEqualOperation : Operation {
+  absl::string_view GetName() const override { return "LessEqual"; }
+  LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
+};
+
 struct GreaterOperation : Operation {
   absl::string_view GetName() const override { return "Greater"; }
   LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
@@ -534,6 +553,12 @@ struct SinOperation : Operation {
 
 struct ReshapeOperationData {
   std::vector<int> new_shape;
+  // Axis that should be infered from the input shape and the other dimensions
+  // in `new_shape`.
+  //
+  // Note: `new_shape[inferred_axis]` holds the extent computed when the graph
+  // was built.
+  int inferred_axis = -1;
 };
 
 struct ReshapeOperation : ReshapeOperationData, Operation {
@@ -581,6 +606,21 @@ struct CustomOperationData {
 
 struct CustomOperation : CustomOperationData, Operation {
   absl::string_view GetName() const override { return "Custom"; }
+  LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
+};
+
+struct StableHLOCompositeOperationData {
+  std::string name;
+  std::vector<uint8_t> composite_attributes;
+  int32_t version = 1;
+  std::vector<Tensor> decomposition_inputs;
+  std::vector<Tensor> decomposition_outputs;
+  int32_t decomposition_subgraph_index = -1;
+};
+
+struct StableHLOCompositeOperation : StableHLOCompositeOperationData,
+                                     Operation {
+  absl::string_view GetName() const override { return "StableHLOComposite"; }
   LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
 };
 
@@ -655,6 +695,11 @@ struct OneHotOperation : OneHotOperationData, Operation {
 
 struct ProbeOperation : Operation {
   absl::string_view GetName() const override { return "Probe"; }
+  LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
+};
+
+struct IdentityOperation : Operation {
+  absl::string_view GetName() const override { return "Identity"; }
   LRT_TENSOR_DEFINE_OPERATION_TYPE_IDENTIFICATION
 };
 

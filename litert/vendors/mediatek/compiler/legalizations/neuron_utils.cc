@@ -32,14 +32,35 @@
 
 namespace litert::mediatek {
 
+namespace {
+
+bool PerChannelZeroPointsAreAllZero(const litert::compiler::Tensor& t) {
+  auto quant_info = t.PerChannelQuantization();
+  for (uint64_t i = 0; i < quant_info.num_channels; ++i) {
+    if (quant_info.zero_points[i] != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool PerTensorZeroPointIsZero(const litert::compiler::Tensor& t) {
+  return t.PerTensorQuantization().zero_point == 0;
+}
+
+}  // namespace
+
 Expected<NeuronTensorType> GetNeuronTensorType(
-    const litert::compiler::Tensor& t, int32_t tensor_flags) {
+    const litert::compiler::Tensor& t,
+    const NeuronAdapterApi& neuron_adapter_api, int32_t tensor_flags) {
   auto element_type = t.ElementType();
 
   const bool use_int8_asymm_signed =
       tensor_flags & NN_TENSOR_FLAG_USE_INT8_ASYMM_SIGNED;
-  const bool use_invalid_tensor_type =
-      tensor_flags & NN_TENSOR_FLAG_USE_INVALID_TENSOR_TYPE;
+  // Extended per-channel quant4/int32 types require Neuron SDK major >= 8.
+  const bool ext_quant4_int32_per_channel_supported =
+      neuron_adapter_api.IsFeatureEnabled(
+          NeuronFeatureType::NEURON_FEATURE_EXT_QUANT4_INT32_PER_CHANNEL);
 
   int32_t mtk_type = -1;
   switch (element_type) {
@@ -50,26 +71,50 @@ Expected<NeuronTensorType> GetNeuronTensorType(
       mtk_type = NEURON_TENSOR_FLOAT16;
       break;
     case ElementType::Int32:
-      mtk_type = NEURON_TENSOR_INT32;
+      if (t.QTypeId() == kLiteRtQuantizationPerChannel) {
+        mtk_type = ext_quant4_int32_per_channel_supported
+                       ? NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL
+                       : NEURON_TENSOR_INT32;
+      } else {
+        mtk_type = NEURON_TENSOR_INT32;
+      }
       break;
     case ElementType::Int16:
       if (t.QTypeId() == kLiteRtQuantizationPerTensor) {
-        mtk_type = NEURON_TENSOR_QUANT16_SYMM;
+        mtk_type = PerTensorZeroPointIsZero(t)
+                       ? NEURON_TENSOR_QUANT16_SYMM
+                       : NEURON_EXT_TENSOR_QUANT16_ASYMM_SIGNED;
       } else {
         return Error(kLiteRtStatusErrorRuntimeFailure,
                      "Int16 is not supported.");
       }
       break;
     case ElementType::UInt8:
-      mtk_type = NEURON_TENSOR_QUANT8_ASYMM;
+      if (t.QTypeId() == kLiteRtQuantizationPerChannel) {
+        mtk_type = NEURON_EXT_TENSOR_QUANT8_ASYMM_PER_CHANNEL;
+      } else {
+        mtk_type = NEURON_TENSOR_QUANT8_ASYMM;
+      }
+      break;
+    case ElementType::UInt16:
+      if (t.QTypeId() == kLiteRtQuantizationPerTensor) {
+        mtk_type = NEURON_TENSOR_QUANT16_ASYMM;
+      } else {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "UInt16 is not supported.");
+      }
       break;
     case ElementType::Int8:
-      if (use_int8_asymm_signed) {
-        mtk_type = NEURON_TENSOR_QUANT8_ASYMM_SIGNED;
-      } else if (t.QTypeId() == kLiteRtQuantizationPerTensor) {
-        mtk_type = NEURON_TENSOR_QUANT8_SYMM;
+      if (t.QTypeId() == kLiteRtQuantizationPerTensor) {
+        mtk_type = (use_int8_asymm_signed || !PerTensorZeroPointIsZero(t))
+                       ? NEURON_TENSOR_QUANT8_ASYMM_SIGNED
+                       : NEURON_TENSOR_QUANT8_SYMM;
       } else if (t.QTypeId() == kLiteRtQuantizationPerChannel) {
-        mtk_type = NEURON_TENSOR_QUANT8_SYMM_PER_CHANNEL;
+        mtk_type = PerChannelZeroPointsAreAllZero(t)
+                       ? NEURON_TENSOR_QUANT8_SYMM_PER_CHANNEL
+                       : NEURON_EXT_TENSOR_QUANT8_ASYMM_SIGNED_PER_CHANNEL;
+      } else if (use_int8_asymm_signed) {
+        mtk_type = NEURON_TENSOR_QUANT8_ASYMM_SIGNED;
       } else {
         return Error(kLiteRtStatusErrorRuntimeFailure,
                      "Int8 is not supported.");
@@ -77,9 +122,19 @@ Expected<NeuronTensorType> GetNeuronTensorType(
       break;
     case ElementType::Int4:
       if (t.QTypeId() == kLiteRtQuantizationPerTensor) {
-        mtk_type = NEURON_EXT_TENSOR_QUANT4_SYMM;
+        mtk_type = PerTensorZeroPointIsZero(t)
+                       ? NEURON_EXT_TENSOR_QUANT4_SYMM
+                       : NEURON_EXT_TENSOR_QUANT4_ASYMM_SIGNED;
       } else if (t.QTypeId() == kLiteRtQuantizationPerChannel) {
-        mtk_type = NEURON_EXT_TENSOR_QUANT4_SYMM_PER_CHANNEL;
+        if (ext_quant4_int32_per_channel_supported) {
+          mtk_type = PerChannelZeroPointsAreAllZero(t)
+                         ? NEURON_EXT_TENSOR_QUANT4_SYMM_PER_CHANNEL
+                         : NEURON_TENSOR_QUANT4_ASYMM_SIGNED_PER_CHANNEL;
+        } else {
+          mtk_type = PerChannelZeroPointsAreAllZero(t)
+                         ? NEURON_EXT_TENSOR_QUANT4_SYMM
+                         : NEURON_EXT_TENSOR_QUANT4_ASYMM_SIGNED;
+        }
       } else {
         return Error(kLiteRtStatusErrorRuntimeFailure,
                      "Int4 is not supported.");
@@ -94,7 +149,9 @@ Expected<NeuronTensorType> GetNeuronTensorType(
             t.QTypeId() == kLiteRtQuantizationNone) {
           mtk_type = NEURON_TENSOR_INT32;
         } else if (t.QTypeId() == kLiteRtQuantizationPerChannel) {
-          mtk_type = NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL;
+          mtk_type = ext_quant4_int32_per_channel_supported
+                         ? NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL
+                         : NEURON_TENSOR_INT32;
         } else {
           return Error(kLiteRtStatusErrorRuntimeFailure,
                        "Int64 is not supported.");
@@ -103,18 +160,26 @@ Expected<NeuronTensorType> GetNeuronTensorType(
                    "Currently force casting int64 to int32 on constant.");
       }
       break;
+    case ElementType::Int2:
+      if (t.QTypeId() == kLiteRtQuantizationPerTensor) {
+        mtk_type = PerTensorZeroPointIsZero(t)
+                       ? NEURON_EXT_TENSOR_QUANT2_SYMM
+                       : NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED;
+      } else if (t.QTypeId() == kLiteRtQuantizationPerChannel) {
+        mtk_type = PerChannelZeroPointsAreAllZero(t)
+                       ? NEURON_EXT_TENSOR_QUANT2_SYMM_PER_CHANNEL
+                       : NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED_PER_CHANNEL;
+      } else {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Int2 is not supported.");
+      }
+      break;
     default:
       break;
   }
-  // Currently use TQ8AS as invalid tensor type
   if (mtk_type == -1) {
-    if (use_invalid_tensor_type) {
-      mtk_type = NEURON_TENSOR_QUANT8_ASYMM_SIGNED;
-    } else {
-      return Error(
-          kLiteRtStatusErrorRuntimeFailure,
-          absl::StrFormat("Unsupported element type: %d", element_type));
-    }
+    return Error(kLiteRtStatusErrorRuntimeFailure,
+                 absl::StrFormat("Unsupported element type: %d", element_type));
   }
   return mtk_type;
 }
@@ -125,6 +190,7 @@ Expected<uint32_t> GetNeuronDataSize(NeuronTensorType type) {
     case NEURON_TENSOR_FLOAT32:
     case NEURON_INT32:
     case NEURON_TENSOR_INT32:
+    case NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL:
       return 4;
     case NEURON_FLOAT16:
     case NEURON_TENSOR_FLOAT16:
@@ -134,6 +200,20 @@ Expected<uint32_t> GetNeuronDataSize(NeuronTensorType type) {
     case NEURON_TENSOR_BOOL8:
     case NEURON_TENSOR_QUANT8_ASYMM:
     case NEURON_TENSOR_QUANT8_ASYMM_SIGNED:
+    case NEURON_TENSOR_QUANT8_SYMM:
+    case NEURON_TENSOR_QUANT8_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT8_ASYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT8_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT4_ASYMM:
+    case NEURON_EXT_TENSOR_QUANT4_ASYMM_SIGNED:
+    case NEURON_EXT_TENSOR_QUANT4_SYMM:
+    case NEURON_EXT_TENSOR_QUANT4_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT4_ASYMM_PER_CHANNEL:
+    case NEURON_TENSOR_QUANT4_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT2_SYMM:
+    case NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED:
+    case NEURON_EXT_TENSOR_QUANT2_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED_PER_CHANNEL:
       return 1;
     default:
       return Error(kLiteRtStatusErrorRuntimeFailure,
@@ -146,19 +226,51 @@ Expected<bool> IsQuantizedType(NeuronTensorType type) {
   switch (type) {
     case NEURON_TENSOR_QUANT16_SYMM:
     case NEURON_TENSOR_QUANT16_ASYMM:
+    case NEURON_EXT_TENSOR_QUANT16_ASYMM_SIGNED:
     case NEURON_TENSOR_QUANT8_ASYMM:
     case NEURON_TENSOR_QUANT8_ASYMM_SIGNED:
+    case NEURON_TENSOR_QUANT8_SYMM:
+    case NEURON_TENSOR_QUANT8_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT8_ASYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT8_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT4_ASYMM:
+    case NEURON_EXT_TENSOR_QUANT4_ASYMM_SIGNED:
+    case NEURON_EXT_TENSOR_QUANT4_SYMM:
+    case NEURON_EXT_TENSOR_QUANT4_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT4_ASYMM_PER_CHANNEL:
+    case NEURON_TENSOR_QUANT4_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT2_SYMM:
+    case NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED:
+    case NEURON_EXT_TENSOR_QUANT2_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL:
       return true;
   }
   return false;
 }
 
+bool IsPerChannelQuantizedType(NeuronTensorType type) {
+  switch (type) {
+    case NEURON_TENSOR_QUANT8_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT8_ASYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT8_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT4_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT4_ASYMM_PER_CHANNEL:
+    case NEURON_TENSOR_QUANT4_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL:
+      return true;
+    default:
+      return false;
+  }
+}
+
 NeuronReturnCode ModelAddOperation(const NeuronAdapterApi& api,
-                                   NeuronModel* model, NeuronOperationType type,
+                                   NeuronModel* model, int32_t type,
                                    std::vector<uint32_t> input,
                                    std::vector<uint32_t> output) {
-  return api.api().model_add_operation(model, type, input.size(), input.data(),
-                                       output.size(), output.data());
+  return api.api().model_add_operation(
+      model, static_cast<NeuronOperationType>(type), input.size(), input.data(),
+      output.size(), output.data());
 };
 
 /*
@@ -225,31 +337,6 @@ size_t PackOemScalarString(const char* str, uint8_t** out_buffer) {
   free(operand_value.data);
 
   return out_len;
-}
-
-Expected<void> UnpackDenseInt4IntoInt8(const int8_t* src_buffer,
-                                       int num_elements, int8_t* dst_buffer) {
-  // num_elements means the number of elements regardless of packed or
-  // For example, 3 elements means both
-  //   1) Packed: 3 int4's = 12 bit -> 16 bits (padded) = 2 bytes.
-  //      stored in src_buffer[0] and src_buffer[1] (i = 0..1)
-  //   2) Unpacked: 3 int8's = 3 bytes.
-  //.     stored in dst_buffer[0], dst_buffer[1] and dst_buffer[2] (j =
-  for (int i = 0; i < num_elements / 2; i++) {
-    int8_t byte = src_buffer[i];
-    // Shift left first so that sign is properly extended when shifted
-    int8_t lower = static_cast<int8_t>(byte << 4) >> 4;
-    int8_t higher = byte >> 4;
-    dst_buffer[2 * i] = lower;
-    dst_buffer[2 * i + 1] = higher;
-  }
-
-  // If the buffer size is odd, extract the final lower nibble.
-  if (num_elements % 2 != 0) {
-    dst_buffer[num_elements - 1] =
-        static_cast<int8_t>(src_buffer[num_elements / 2] << 4) >> 4;
-  }
-  return {};
 }
 
 Expected<void> CastInt64IntoInt32(const int64_t* src_buffer, int num_elements,

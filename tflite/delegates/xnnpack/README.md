@@ -14,7 +14,7 @@ floating-point inference.
 ### Enable XNNPACK via Java API on Android (recommended on Android)
 
 Pre-built
-[nightly TensorFlow Lite binaries for Android](https://www.tensorflow.org/lite/guide/android#use_the_tensorflow_lite_aar_from_mavencentral)
+[nightly TensorFlow Lite binaries for Android](https://developers.google.com/edge/litert/android/lite_build#use_nightly_snapshots)
 include XNNPACK, albeit it is disabled by default. Use the `setUseXNNPACK`
 method in `Interpreter.Options` class to enable it:
 
@@ -27,7 +27,7 @@ Interpreter interpreter = new Interpreter(model, interpreterOptions);
 ### Enable XNNPACK via Swift/Objective-C API on iOS (recommended on iOS)
 
 Pre-built
-[nightly TensorFlow Lite CocoaPods](https://www.tensorflow.org/lite/guide/ios#specifying_versions)
+[nightly TensorFlow Lite CocoaPods](https://developers.google.com/edge/litert/ios/quickstart#specifying_versions)
 include XNNPACK, but do not enable it by default. Swift developers can use
 `InterpreterOptions` object to enable XNNPACK:
 
@@ -52,9 +52,9 @@ TFLInterpreter *interpreter =
 
 ### Enable XNNPACK via Bazel build flags (recommended on desktop)
 
-When building TensorFlow Lite with Bazel, add `--define
-tflite_with_xnnpack=true`, and the TensorFlow Lite interpreter will use XNNPACK
-engine by default.
+When building TensorFlow Lite with Bazel, add
+`--define tflite_with_xnnpack=true`, and the TensorFlow Lite interpreter will
+use XNNPACK engine by default.
 
 The exact command depends on the target platform, e.g. for Android AAR you'd use
 
@@ -224,8 +224,7 @@ instead of saving it to disk.
 
 You will lose advantages 1 and 4 but can still profit from 2 and 3.
 
-Note: Currently, this is only accessible on systems that have the `memfd_create`
-system call.
+`weight_cache_lock_memory` currently has no effect on the in-memory cache.
 
 ```c++
 std::unique_ptr<tflite::Interpreter> interpreter;
@@ -592,8 +591,8 @@ is used. Forcing FP16 inference has several effects:
 *   If any floating-point operator offloaded to XNNPACK is not supported for
     FP16 inference, inference will fail rather than fall back to FP32.
 
-To force FP16 inference, either build the delegate with `--define
-xnnpack_force_float_precision=fp16` option, or add
+To force FP16 inference, either build the delegate with
+`--define xnnpack_force_float_precision=fp16` option, or add
 `TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16` flag to the
 `TfLiteXNNPackDelegateOptions.flags` bitmask passed into the
 `TfLiteXNNPackDelegateCreate` call:

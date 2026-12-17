@@ -22,12 +22,10 @@
 #include <functional>
 #include <iterator>
 #include <numeric>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "neuron/api/NeuronAdapter.h"
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -37,13 +35,15 @@
 #include "litert/vendors/mediatek/compiler/legalizations/extra_data_mgr.h"
 #include "litert/vendors/mediatek/compiler/legalizations/neuron_utils.h"
 #include "litert/vendors/mediatek/neuron_adapter_api.h"
+#include "neuron/api/NeuronAdapter.h"
 
 namespace litert::mediatek {
 
 class OperandType : public NeuronOperandType {
  public:
-  static Expected<OperandType> Create(const litert::compiler::Tensor& t,
-                                      int32_t tensor_flags = 0) {
+  static Expected<OperandType> Create(
+      const litert::compiler::Tensor& t,
+      const NeuronAdapterApi& neuron_adapter_api, int32_t tensor_flags = 0) {
     auto ranked_tensor_type = t.RankedTensorType();
     if (!ranked_tensor_type) {
       return ranked_tensor_type.Error();
@@ -68,9 +68,18 @@ class OperandType : public NeuronOperandType {
                    "Doesn't support BlockWise quantize now");
     }
 
-    auto mtk_type = GetNeuronTensorType(t, tensor_flags);
+    auto mtk_type = GetNeuronTensorType(t, neuron_adapter_api, tensor_flags);
+    bool has_unsupported_element_type = false;
     if (!mtk_type) {
-      return mtk_type.Error();
+      // Fallback path for unrepresentable element types: only used for
+      // NEURON_UNKNOWN ops, where the operand value is don't-care.
+      if (!(tensor_flags & NN_TENSOR_FLAG_USE_INVALID_TENSOR_TYPE)) {
+        return mtk_type.Error();
+      }
+      mtk_type = (t.QTypeId() == kLiteRtQuantizationPerChannel)
+                     ? NEURON_TENSOR_QUANT8_SYMM_PER_CHANNEL
+                     : NEURON_TENSOR_QUANT8_ASYMM_SIGNED;
+      has_unsupported_element_type = true;
     }
 
     if (t.QTypeId() == kLiteRtQuantizationPerTensor) {
@@ -78,20 +87,13 @@ class OperandType : public NeuronOperandType {
       LITERT_LOG(LITERT_DEBUG, "zeroPoint: %d, scale: %f",
                  quant_info.zero_point, quant_info.scale);
       return OperandType(*mtk_type, std::move(mtk_dimensions), quant_info.scale,
-                         quant_info.zero_point, std::nullopt);
+                         quant_info.zero_point, has_unsupported_element_type);
     } else if (t.QTypeId() == kLiteRtQuantizationPerChannel) {
-      auto quant_info = t.PerChannelQuantization();
-      NeuronSymmPerChannelQuantParams params;
-      params.scaleCount = quant_info.num_channels;
-      params.scales = quant_info.scales;
-      params.channelDim = quant_info.quantized_dimension;
-      LITERT_LOG(LITERT_DEBUG, "quantized_dimension: %d",
-                 quant_info.quantized_dimension);
-      LITERT_LOG(LITERT_DEBUG, "params.channelDim: %d", params.channelDim);
-      return OperandType(*mtk_type, std::move(mtk_dimensions), 0, 0, params);
+      return OperandType(*mtk_type, std::move(mtk_dimensions), 0, 0,
+                         has_unsupported_element_type);
     } else {
       return OperandType(*mtk_type, std::move(mtk_dimensions), /*scale*/ 0,
-                         /*zero_point*/ 0, std::nullopt);
+                         /*zero_point*/ 0, has_unsupported_element_type);
     }
   }
 
@@ -115,13 +117,17 @@ class OperandType : public NeuronOperandType {
 
   OperandType(OperandType&& other)
       : dimensions_(std::move(other.dimensions_)),
-        neuron_per_channel_params_(other.neuron_per_channel_params_) {
+        has_unsupported_element_type_(other.has_unsupported_element_type_) {
     // Copy all the scalar fields from other.
     *static_cast<NeuronOperandType*>(this) =
         *static_cast<NeuronOperandType*>(&other);
     // Reset the pointer fields by using own data.
     dimensions = dimensions_.data();
-  };
+  }
+
+  bool HasUnsupportedElementType() const {
+    return has_unsupported_element_type_;
+  }
 
   Expected<void> Reshape(std::vector<uint32_t>& shape) {
     auto elements = GetElementCount();
@@ -134,13 +140,6 @@ class OperandType : public NeuronOperandType {
     this->dimensionCount = this->dimensions_.size();
     this->dimensions = this->dimensions_.data();
     return {};
-  }
-
-  Expected<NeuronSymmPerChannelQuantParams> GetPerChannelQuantParams() {
-    if (!neuron_per_channel_params_.has_value()) {
-      return Error(kLiteRtStatusErrorRuntimeFailure, "No quant param is set");
-    }
-    return neuron_per_channel_params_.value();
   }
 
   int32_t GetNeuronType() const { return this->type; }
@@ -160,9 +159,9 @@ class OperandType : public NeuronOperandType {
  private:
   explicit OperandType(int32_t mtk_type, std::vector<uint32_t>&& mtk_dimensions,
                        float scale, int32_t zero_point,
-                       std::optional<NeuronSymmPerChannelQuantParams> pararms)
+                       bool has_unsupported_element_type = false)
       : dimensions_(std::move(mtk_dimensions)),
-        neuron_per_channel_params_(pararms) {
+        has_unsupported_element_type_(has_unsupported_element_type) {
     this->scale = scale;
     this->zeroPoint = zero_point;
     this->type = mtk_type;
@@ -172,8 +171,10 @@ class OperandType : public NeuronOperandType {
 
   std::vector<uint32_t> dimensions_;
 
-  std::optional<NeuronSymmPerChannelQuantParams> neuron_per_channel_params_ =
-      std::nullopt;
+  // True if the element type has no Neuron equivalent and a placeholder QUANT8
+  // type was substituted. Only allowed for NEURON_UNKNOWN ops, where the
+  // operand value is don't-care.
+  bool has_unsupported_element_type_ = false;
 };
 
 // This class takes care of registering Tensors and scalars with a given
@@ -221,7 +222,7 @@ class OperandMap {
 
   // Add Oem Extension operand to the model and get oem op type
   Expected<uint32_t> AddOemExtensionOperand(const char* value,
-                                            NeuronOperationType* nn_op_type) {
+                                            int32_t* nn_op_type) {
     // Pack the string to the extension format
     size_t oem_scalar_size = 0;
     uint8_t* oem_scalar = nullptr;
@@ -232,7 +233,14 @@ class OperandMap {
     }
 
     // Add oem operand
-    int32_t operand_type;
+    if (neuron_adapter_api_.api().model_get_extension_operand_type == nullptr ||
+        neuron_adapter_api_.api().model_get_extension_operation_type ==
+            nullptr) {
+      free(oem_scalar);
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Extension operand/operation APIs are not available");
+    }
+    int32_t operand_type = 0;
     if (neuron_adapter_api_.api().model_get_extension_operand_type(
             model_, kExtensionGeneralOpration,
             ADAPTER_EXTENSION_GENERAL_OPERAND_ARGSTRING,
@@ -255,7 +263,7 @@ class OperandMap {
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "Failed to get extension operation type");
     }
-    *nn_op_type = static_cast<NeuronOperationType>(operation_type);
+    *nn_op_type = operation_type;
 
     return result;
   }

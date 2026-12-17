@@ -36,12 +36,15 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #include "weight_loader/external_weight_loader_litert.h"
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #if !defined(LITERT_DISABLE_NPU)
 #include "litert/core/cache/compilation_cache.h"
 #endif  // !defined(LITERT_DISABLE_NPU)
 #include "litert/core/environment.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/subgraph_call_graph.h"
 #include "litert/runtime/accelerator.h"
 #include "litert/runtime/custom_op_dispatcher.h"
 #include "litert/runtime/external_litert_buffer_context.h"
@@ -51,7 +54,6 @@
 #include "litert/runtime/tfl_utils.h"
 #include "tflite/converter/allocation.h"
 #include "tflite/core/api/error_reporter.h"
-#include "tflite/delegates/utils/simple_opaque_delegate.h"
 #include "tflite/interpreter.h"
 #include "tflite/model_builder.h"
 
@@ -59,13 +61,33 @@ using TfLiteTensorIdentifier = litert::internal::TfLiteTensorIdentifier;
 using TensorIdentifierHash = litert::internal::TensorIdentifierHash;
 using TensorIdentifierEqual = litert::internal::TensorIdentifierEqual;
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-namespace litert::internal {
-struct FabricRuntimeState;
-}  // namespace litert::internal
+class LiteRtAcceleratorDelegationMetricsT {
+ public:
+  const char* accelerator_name = nullptr;
+  LiteRtHwAcceleratorSet hardware_type = kLiteRtHwAcceleratorNone;
+  int delegated_node_count = 0;
+  int partition_count = 0;
+};
 
-struct LiteRtFabricOptionsT;
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+class LiteRtDelegationMetricsT {
+ public:
+  int total_node_count = 0;
+  std::vector<LiteRtAcceleratorDelegationMetricsT> accelerators;
+};
+
+namespace litert::internal {
+
+struct SubgraphWithSpecializedShapes;
+
+// `roots` plus, if one of their transitive callees in `call_graph` is in
+// `dispatch_subgraphs`, all of those callees. Falls back to `roots` if there
+// is no `call_graph` or it does not have `num_subgraphs` entries. Sorted.
+std::vector<int> ActiveSubgraphIndices(
+    const std::optional<SubgraphCallGraph>& call_graph,
+    const absl::flat_hash_set<int>& roots,
+    const absl::flat_hash_set<int>& dispatch_subgraphs, int num_subgraphs);
+
+}  // namespace litert::internal
 
 // The LiteRtCompiledModelT is internal implementation of CompiledModel C++ API.
 class LiteRtCompiledModelT {
@@ -143,10 +165,7 @@ class LiteRtCompiledModelT {
                                  output_layouts, update_allocation);
   }
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  litert::Expected<LiteRtRankedTensorType> GetRuntimeOutputTensorType(
-      size_t signature_index, size_t output_index);
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+
 
   // Returns the layout for an input tensor identified by signature and index.
   litert::Expected<LiteRtLayout> GetInputTensorLayout(size_t signature_index,
@@ -200,13 +219,43 @@ class LiteRtCompiledModelT {
   litert::Expected<LiteRtMetricsT> StopMetricsCollection() const;
 
   // Returns true if a non delegated operation is found in the interpreter.
-  litert::Expected<bool> HasNonDelegatedOps();
+  bool HasNonDelegatedOps() const;
+
+  // Returns true if the model was fully delegated on non-CPU accelerators.
+  bool IsNonCpuFullyDelegated() const { return non_cpu_fully_delegated_; }
+
+  // Returns true if the model contains NPU operations (dispatch ops).
+  bool HasNpuOps() const;
+
+  // Counts total number of operations across active subgraphs before
+  // delegation.
+  int CountTotalNodes() const;
+
+  struct GraphCounts {
+    int undelegated_nodes = 0;
+    int partitions = 0;
+  };
+
+  // Counts undelegated nodes and partitions across active subgraphs in a single
+  // pass.
+  GraphCounts GetGraphCounts() const;
+
+  using AcceleratorDelegationMetrics = LiteRtAcceleratorDelegationMetricsT;
+  using DelegationMetrics = LiteRtDelegationMetricsT;
+
+  // Returns delegation metrics for the compiled model.
+  const DelegationMetrics& GetDelegationMetrics() const {
+    return delegation_metrics_;
+  }
 
   // Returns the environment associated with the compiled model.
   litert::Expected<LiteRtEnvironmentT*> GetEnvironment() { return env_; }
 
   // Returns the profiler used by the compiled model.
   litert::Expected<LiteRtProfilerT*> GetProfiler() { return profiler_; }
+
+  // Returns or lazily creates the profiler used by the compiled model.
+  LiteRtProfilerT* GetOrCreateProfiler();
 
   // Resizes the specified input tensor to support dynamic shapes.
   litert::Expected<void> ResizeInputTensor(size_t signature_index,
@@ -227,6 +276,12 @@ class LiteRtCompiledModelT {
 
   // Returns the number of signatures in the model.
   size_t GetNumSignatures() const { return signature_keys_.size(); }
+
+  // Returns the duration of the last native inference in nanoseconds (-1 if
+  // none or failed).
+  int64_t GetLastInferenceDurationNanoseconds() const {
+    return last_inference_duration_nanos_.load(std::memory_order_relaxed);
+  }
 
   // Error reporter APIs
 
@@ -363,6 +418,37 @@ class LiteRtCompiledModelT {
   // If the signature key is not found, returns nullptr.
   tflite::SignatureRunner* GetSignatureRunner(absl::string_view signature_key);
 
+  // Resolves selected signatures to their deduplicated root subgraphs. When
+  // NPU is requested and a subgraph the roots reference (e.g. a WHILE body)
+  // holds a dispatch op, every subgraph the roots transitively reference is
+  // added so that the dispatch delegate reaches it. CPU- and GPU-only
+  // inference keeps the root set.
+  litert::Expected<void> InitializeActiveSubgraphs(LiteRtOptions options);
+
+  // If `record_call_graph_`, records the subgraph call graph of `model`, the
+  // LiteRt model `fb_model_` is (or is about to be) built from. Subgraph
+  // indices in the flatbuffer match `model`'s.
+  void RecordSubgraphCallGraph(const LiteRtModelT& model);
+
+  // Marks signature subgraph input and output tensors as kTfLiteNonCpu to
+  // prevent TFLite's ArenaPlanner from allocating host heap buffers for them.
+  void MarkSignatureIoTensorsNonCpu();
+
+  // Returns the buffer to bind to an input tensor for which the caller passed
+  // nullptr in Run(). Since signature I/O tensors are not allocated by TFLite's
+  // ArenaPlanner (see MarkSignatureIoTensorsNonCpu), such tensors would
+  // otherwise have no backing memory if consumed by CPU ops, so the runtime
+  // binds a zero-filled host buffer it owns, exactly as if the caller had
+  // provided one. Returns nullptr if the tensor is not consumed by CPU ops
+  // (accelerator nodes manage their own buffers) or already has backing memory
+  // (e.g. an external tensor binding) and must be left untouched.
+  litert::Expected<LiteRtTensorBuffer> GetBufferForUnboundInput(
+      TfLiteTensor* tensor);
+
+  // Returns NotFound when an explicitly unselected signature is used.
+  litert::Expected<void> ValidateSignatureIsActive(
+      absl::string_view signature_key) const;
+
   // Structure to track constant output tensors and their locked buffer
   // addresses
   struct ConstantOutputInfo {
@@ -371,6 +457,11 @@ class LiteRtCompiledModelT {
     int tensor_index;
     const char* tensor_name;
     size_t data_size;
+  };
+
+  struct PendingCopy {
+    LiteRtTensorBuffer buffer;
+    TfLiteTensor* tensor;
   };
 
   // Registers the TensorBuffer for the given tensor with the SignatureRunner.
@@ -384,8 +475,9 @@ class LiteRtCompiledModelT {
   litert::Expected<void> RegisterBuffer(
       tflite::SignatureRunner* runner, TfLiteTensor* tensor, int tensor_index,
       const char* tensor_name, LiteRtTensorBufferT* buffer, bool is_input,
-      std::vector<LiteRtTensorBuffer>& locked_buffers,
-      std::vector<ConstantOutputInfo>& constant_outputs);
+      absl::flat_hash_map<LiteRtTensorBuffer, void*>& locked_buffers,
+      std::vector<ConstantOutputInfo>& constant_outputs,
+      std::vector<PendingCopy>& pending_string_output_copies);
 
   void RegisterDelegate(Delegate&& delegate) {
     delegates_.push_back(std::move(delegate));
@@ -394,38 +486,27 @@ class LiteRtCompiledModelT {
   // Checks the CPU Tensors and stores them in the `cpu_tensors_` set.
   void CheckCpuTensors();
 
+  // Checks, once the delegates are applied, that the new signatures of
+  // `shape_specializations_` that must be fully delegated are.
+  litert::Expected<void> CheckSpecializationsFullyDelegated();
+
+  // Adds the new signatures of `shape_specializations_` to `model` with the
+  // shapes they have in the interpreter, which must have its delegates applied.
+  // Resets `shape_specializations_`.
+  litert::Expected<void> AppendSignaturesWithSpecializedShapes(
+      LiteRtModelT& model);
+
+  // Returns the shape that the input (or the output) `name` of the signature
+  // `signature_key` has in the interpreter.
+  litert::Expected<std::vector<int32_t>> GetInterpreterTensorShape(
+      absl::string_view signature_key, absl::string_view name, bool is_input);
+
   litert::Expected<void> ResizeInputTensorImpl(size_t signature_index,
                                                size_t input_index,
                                                absl::Span<const int> dims,
                                                bool strict_mode);
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  // Initializes the Fabric runtime path when Fabric options are provided.
-  litert::Expected<void> InitializeFabricRuntime(
-      LiteRtOptions options, const LiteRtFabricOptionsT& fabric_options);
-  litert::Expected<const LiteRtTensorBufferRequirementsT*>
-  GetFabricInputBufferRequirements(absl::string_view signature_key,
-                                   size_t input_index);
 
-  litert::Expected<const LiteRtTensorBufferRequirementsT*>
-  GetFabricOutputBufferRequirements(absl::string_view signature_key,
-                                    size_t output_index);
-
-  litert::Expected<LiteRtLayout> GetFabricInputTensorLayout(
-      size_t signature_index, size_t input_index);
-
-  litert::Expected<LiteRtRankedTensorType> GetFabricRuntimeOutputTensorType(
-      absl::string_view signature_key, size_t output_index);
-
-  litert::Expected<void> GetFabricOutputTensorShapes(
-      absl::string_view signature_key,
-      absl::Span<LiteRtLayout>& output_layouts);
-
-  litert::Expected<void> RunWithFabric(
-      absl::string_view signature_key,
-      const std::vector<LiteRtTensorBuffer>& input_buffers,
-      const std::vector<LiteRtTensorBuffer>& output_buffers, bool& async);
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
 
   // Marks that the given signature needs tensor allocation.
   litert::Expected<void> MarkSignatureNeedsAllocation(
@@ -439,10 +520,22 @@ class LiteRtCompiledModelT {
   litert::Expected<bool> SignatureNeedsAllocation(
       const tflite::SignatureRunner* runner) const;
 
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   // Restores external weights into tensor for CPU execution.
   // This is called before delegates are applied so that XNNPack and other
   // CPU delegates can see the weight data in the tensors.
   litert::Expected<void> RestoreExternalWeightsForCpu();
+
+  // Gives the external constants of the litert model their bytes before the
+  // compiler plugins see it: creates the weight loader from the original
+  // flatbuffer, maps every external slice for host access and points each
+  // constant's weights at its mapping. Compiler plugins read weights through
+  // the model, so without this an external constant compiles as an empty
+  // tensor. No-op when the model has no external constants.
+  litert::Expected<void> ResolveExternalWeightsForCompilation(
+      LiteRtModelT& model, LiteRtOptions jit_compilation_options,
+      LiteRtEnvironmentT& env);
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
 #if !defined(LITERT_DISABLE_NPU)
   // Applies the plugins to the model and caches the compiled model if
@@ -451,6 +544,18 @@ class LiteRtCompiledModelT {
   litert::Expected<bool> ApplyPluginsWithCaching(
       LiteRtModelT& model, LiteRtHwAcceleratorSet hw_accelerators,
       LiteRtOptionsT& options, LiteRtEnvironmentT& env);
+
+  // Takes ownership of `serialized` and builds the FlatBuffer model from it.
+  litert::Expected<void> SetSerializedModel(
+      litert::OwningBufferRef<uint8_t> serialized);
+
+  // Initializes the compiled model after a compiler plugin failed and left
+  // `model`, which was pruned to `selected_signature_keys`, modified: a fresh
+  // copy of the original FlatBuffer of `model` is pruned the same way and
+  // serialized.
+  litert::Expected<void> InitializeFromPrunedOriginalModel(
+      LiteRtModelT& model,
+      const std::vector<std::string>& selected_signature_keys);
 
   // Tries to load the model from the cache. Returns true if the model is loaded
   // from the cache, false otherwise.
@@ -465,20 +570,27 @@ class LiteRtCompiledModelT {
   // NOTE: Any fields that must be destroyed after the TFL interpreter
   // is destroyed must be listed before field interp_.
 
-  std::vector<Delegate> delegates_;
-  std::vector<std::unique_ptr<litert::internal::CustomOpDispatcher>>
-      custom_op_dispatchers_;
+  // File system hints about the originating model location.
+  std::optional<std::string> model_directory_;
 
-  // The TFL interpreter.
-  std::unique_ptr<::tflite::Interpreter> interp_;
-
-  // NOTE: List below TFL interpreter related objects used to run the
-  // model. Note that these fields will be destroyed before the TFL interpreter
-  // is destroyed.
-
-  std::unique_ptr<::tflite::FlatBufferModel> fb_model_;
   litert::OwningBufferRef<uint8_t> model_buf_;
-  std::vector<const std::string*> signature_keys_;
+#if !defined(LITERT_DISABLE_NPU)
+  std::optional<LiteRtModelT::Ptr> cached_model_;
+  // Set when a compiler plugin failed after mutating the incoming model and
+  // we fell back to the original FlatBuffer.
+  bool jit_model_invalidated_ = false;
+#endif  // !defined(LITERT_DISABLE_NPU)
+  // Flatbuffer model should outlive the interp_.
+  std::unique_ptr<::tflite::FlatBufferModel> fb_model_;
+  // Subgraph call graph of the model `fb_model_` was built from, if known.
+  // Recorded only if `record_call_graph_` (NPU with selected signatures).
+  std::optional<litert::internal::SubgraphCallGraph> fb_call_graph_;
+  bool record_call_graph_ = false;
+  // "Add" mode shape specializations, only set while the model is created.
+  std::shared_ptr<
+      const std::vector<litert::internal::SubgraphWithSpecializedShapes>>
+      shape_specializations_;
+
   // If JIT compilation hasn't happened, the flatbuffer fd belongs to the
   // incoming literal model. If JIT compilation has happened, the fd belongs to
   // a newly serialized flatbuffer owned by the compiled model. If the model is
@@ -494,10 +606,48 @@ class LiteRtCompiledModelT {
   // found in the cache, the compiled model will be loaded from the cache.
   // Otherwise, the compiled model will be compiled and saved to the cache.
   std::optional<litert::internal::CompilationCache> compilation_cache_;
-  std::optional<LiteRtModelT::Ptr> cached_model_;
   std::vector<litert::internal::CompilerPlugin> maybe_compiled_plugins_;
   std::optional<litert::internal::ApplyPluginsResult> apply_plugins_result_;
 #endif  // !defined(LITERT_DISABLE_NPU)
+
+  std::vector<Delegate> delegates_;
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  // The loader that manages external weight metadata and bindings.
+  std::unique_ptr<weight_loader::WeightLoader> weight_loader_owned_;
+  // It may point to weight_loader_owned_ or the weight loader owned by the
+  // client. If there are no external weights to use, this will be nullptr.
+  weight_loader::WeightLoader* weight_loader_ = nullptr;
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+
+  std::vector<std::unique_ptr<litert::internal::CustomOpDispatcher>>
+      custom_op_dispatchers_;
+
+  // The ExternalLiteRtBufferContext used to register tensor buffers with
+  // Delegates.
+  // Note: The ExternalLiteRtBufferContext must be destroyed after the
+  // Interpreter.
+  std::unique_ptr<LiteRtExternalLiteRtBufferContextT> buffer_context_;
+
+  // Zero-filled host buffers the runtime binds to input tensors for which the
+  // caller passed nullptr in Run(). See GetBufferForUnboundInput().
+  // Note: These buffers must be destroyed after the Interpreter.
+  absl::flat_hash_map<TfLiteTensorIdentifier, LiteRtTensorBufferPtr,
+                      TensorIdentifierHash, TensorIdentifierEqual>
+      unbound_input_buffers_;
+
+  // The TFL interpreter.
+  std::unique_ptr<::tflite::Interpreter> interp_;
+
+  // NOTE: List below TFL interpreter related objects used to run the
+  // model. Note that these fields will be destroyed before the TFL interpreter
+  // is destroyed.
+
+  std::vector<const std::string*> signature_keys_;
+  // All subgraphs when no signature selection is configured; otherwise the
+  // deduplicated signature root set. Transitive expansion is a follow-up.
+  std::vector<int> active_subgraph_indices_;
+  // Empty means every signature is active.
+  absl::flat_hash_set<std::string> selected_signature_keys_;
 
   // The buffer requirement maps for CPU buffers. For delegates with CPU
   // buffers, they don't register TensorBufferRequirements. Instead, the
@@ -509,18 +659,11 @@ class LiteRtCompiledModelT {
 
   // Map from signature key to SignatureRunner. This is used to lazy calling
   // GetSignatureRunner() which is expensive.
-  absl::flat_hash_map<absl::string_view, tflite::SignatureRunner*>
-      signature_runners_;
+  absl::flat_hash_map<std::string, tflite::SignatureRunner*> signature_runners_;
 
   // Map to track which signature needs allocation.
   absl::flat_hash_map<const tflite::SignatureRunner*, bool>
       signature_needs_allocation_;
-
-  // The ExternalLiteRtBufferContext used to register tensor buffers with
-  // Delegates.
-  // Note: The ExternalLiteRtBufferContext must be destroyed after the
-  // Interpreter.
-  std::unique_ptr<LiteRtExternalLiteRtBufferContextT> buffer_context_;
 
   // Model-level scheduling info overrides (bitmask in `fields_mask` indicates
   // which fields are set).
@@ -530,25 +673,19 @@ class LiteRtCompiledModelT {
   // `SetSchedulingInfo`.
   std::string model_debug_feature_id_;
 
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
-  // Fabric runtime path state (non-null when CompiledModel runs Fabric).
-  std::unique_ptr<litert::internal::FabricRuntimeState> fabric_runtime_;
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
 
-  // The loader that manages external weight metadata and bindings.
-  std::unique_ptr<weight_loader::WeightLoader> weight_loader_;
-
-  // Indicates whether this model actually uses external weights.
-  bool has_external_weights_ = false;
-
-  // File system hints about the originating model location.
-  std::optional<std::string> model_directory_;
 
   // The set of CPU Tensors. This is used to manage TensorBufferRequirements
   // for shared CPU Tensors.
   absl::flat_hash_set<TfLiteTensorIdentifier, TensorIdentifierHash,
                       TensorIdentifierEqual>
       cpu_tensors_;
+
+  // The set of tensors that currently have a caller-supplied TensorBuffer
+  // registered in `buffer_context_` via `RegisterBuffer()`.
+  absl::flat_hash_set<TfLiteTensorIdentifier, TensorIdentifierHash,
+                      TensorIdentifierEqual>
+      user_registered_buffers_;
 
   // The profiler used by the compiled model. This is used to forward the
   // profiler events to the TFLite interpreter.
@@ -563,6 +700,16 @@ class LiteRtCompiledModelT {
 
   // Indicates whether the model is fully delegated on GPU or NPU.
   bool non_cpu_fully_delegated_ = false;
+
+  // Delegation metrics for the compiled model.
+  DelegationMetrics delegation_metrics_ = {};
+
+  // Owns dynamically created TfLiteRegistration objects for TfLiteOperator.
+  std::vector<std::unique_ptr<TfLiteRegistration>> owned_tflite_registrations_;
+
+  // Duration of the last native inference in nanoseconds (-1 if none or
+  // failed).
+  std::atomic<int64_t> last_inference_duration_nanos_{-1};
 };
 
 #endif  // ODML_LITERT_LITERT_RUNTIME_COMPILED_MODEL_H_

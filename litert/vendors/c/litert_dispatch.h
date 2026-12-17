@@ -19,10 +19,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_metrics.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/c/litert_profiler_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +53,11 @@ typedef enum LiteRtDispatchCapabilities {
   // The vendor supports querying and attaching scratchpad buffers.
   kLiteRtDispatchCapabilitiesScratchpad = 16,
 #endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+  // The vendor supports multiple in-flight async invocations simultaneously.
+  // If not set, the runtime falls back to sequential async execution (waiting
+  // for any previous async invocation's output events to complete before
+  // preparing and scheduling the next invocation).
+  kLiteRtDispatchCapabilitiesMultiInflightAsync = 32,
 } LiteRtDispatchCapabilities;
 
 // Types of executable that can run on the HW accelerators.
@@ -59,8 +66,16 @@ typedef enum LiteRtDispatchExecutableType {
   kLiteRtDispatchExecutableTypeDspLibrary = 1,  // DSP library
   kLiteRtDispatchExecutableTypeMlModel = 2,     // Vendor-specific ML model
   kLiteRtDispatchExecutableTypeJitHandle = 3,   // JIT execution graph
+  kLiteRtDispatchExecutableTypeTfliteModel = 4,  // TFLite model
 } LiteRtDispatchExecutableType;
 
+/// @note This concrete type is part of the public API and is ABI stable.
+///
+/// The layout is frozen: do not add, remove, reorder or resize fields. The
+/// struct has no size or version field, so a Dispatch library built against a
+/// larger definition cannot tell how many bytes an older runtime passed, and
+/// reading or copying the extra bytes is out of bounds. Pass new information
+/// through a separate struct that starts with LiteRtAbiHeader instead.
 typedef struct LiteRtMemBuffer {
   int fd;  // File descriptor for an mmapped buffer, -1 if unused.
   const void* base_addr;  // Base address of the buffer.
@@ -70,6 +85,75 @@ typedef struct LiteRtMemBuffer {
   // absolute fd offset when fd-backed loading is used.
   size_t alloc_base_file_offset;
 } LiteRtMemBuffer;
+
+// ABI compatibility check for LiteRtMemBuffer.
+//
+// Note: Please get review from the LiteRT ABI compatibility team when you make
+// changes to this struct.
+#if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
+    __SIZEOF_POINTER__ == 8
+static_assert(sizeof(LiteRtMemBuffer) == 40, "LiteRtMemBuffer size mismatch");
+static_assert(offsetof(LiteRtMemBuffer, fd) == 0,
+              "LiteRtMemBuffer fd offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, base_addr) == 8,
+              "LiteRtMemBuffer base_addr offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, offset) == 16,
+              "LiteRtMemBuffer offset offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, size) == 24,
+              "LiteRtMemBuffer size offset mismatch");
+static_assert(offsetof(LiteRtMemBuffer, alloc_base_file_offset) == 32,
+              "LiteRtMemBuffer alloc_base_file_offset offset mismatch");
+#endif  // __cplusplus
+
+/// Describes the file that backs a model, for Dispatch libraries that read or
+/// map the model file themselves. See
+/// `LiteRtDispatchDeviceContextSetModelFile()`.
+///
+/// The caller sets `abi_header.struct_size` to its own
+/// `sizeof(LiteRtDispatchModelFile)`, `abi_header.major_version` to 1 and
+/// `abi_header.minor_version` to 0. New fields are only appended. A reader
+/// must check `LITERT_ABI_HAS_MEMBER(model_file, 1, field)` before it reads a
+/// field, and must not copy more than `abi_header.struct_size` bytes.
+///
+/// @note This concrete type is part of the public API and is ABI stable.
+typedef struct LiteRtDispatchModelFile {
+  LiteRtAbiHeader abi_header;
+  // Windows: the OS file HANDLE of the model file, NULL if there is none.
+  // Other platforms: NULL; the file descriptor is in `LiteRtMemBuffer::fd`.
+  //
+  // A C runtime file descriptor is only valid in the modules that share the C
+  // runtime that issued it, so on Windows it cannot be passed to a Dispatch
+  // library; the HANDLE can.
+  //
+  // Owned by the caller and only valid during the call that receives this
+  // struct. A Dispatch library that keeps using the file must reopen or
+  // duplicate the handle before it returns, and must never close it.
+  void* os_file_handle;
+  // Offset in the file of the first byte of the model buffer, i.e. of
+  // `LiteRtMemBuffer::base_addr` for the buffers passed with this device
+  // context.
+  uint64_t file_offset;
+  // Size in bytes of the model buffer in the file, 0 if unknown.
+  uint64_t size;
+} LiteRtDispatchModelFile;
+
+// ABI compatibility check for LiteRtDispatchModelFile.
+//
+// Note: Please get review from the LiteRT ABI compatibility team when you make
+// changes to this struct.
+#if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
+    __SIZEOF_POINTER__ == 8
+static_assert(sizeof(LiteRtDispatchModelFile) == 32,
+              "LiteRtDispatchModelFile size mismatch");
+static_assert(offsetof(LiteRtDispatchModelFile, abi_header) == 0,
+              "LiteRtDispatchModelFile abi_header must be at offset 0");
+static_assert(offsetof(LiteRtDispatchModelFile, os_file_handle) == 8,
+              "LiteRtDispatchModelFile os_file_handle offset mismatch");
+static_assert(offsetof(LiteRtDispatchModelFile, file_offset) == 16,
+              "LiteRtDispatchModelFile file_offset offset mismatch");
+static_assert(offsetof(LiteRtDispatchModelFile, size) == 24,
+              "LiteRtDispatchModelFile size offset mismatch");
+#endif  // __cplusplus
 
 // Initialize the Dispatch API runtime.
 //
@@ -117,6 +201,28 @@ LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextCreate(
 // objects.
 LITERT_CAPI_EXPORT LiteRtStatus
 LiteRtDispatchDeviceContextDestroy(LiteRtDispatchDeviceContext device_context);
+
+// Informs the Dispatch API runtime that only the given functions (see
+// `function_name` in `LiteRtDispatchInvocationContextCreate()`) will be used
+// with `device_context`, e.g. because only a subset of the model signatures is
+// selected. It must be called before any invocation context is created on
+// `device_context`. This is only a hint: runtimes may use it to avoid loading
+// the other functions of an executable that holds several functions, and must
+// still accept invocation contexts for other functions. Runtimes that don't
+// implement it ignore the call.
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextSetExpectedFunctions(
+    LiteRtDispatchDeviceContext device_context,
+    const char* const* function_names, int num_function_names);
+
+// Tells the Dispatch API runtime which file backs the model whose executables
+// will be used with `device_context`, so that it can read or map the file
+// itself. It must be called before any invocation context is created on
+// `device_context`. `model_file` and the handle it holds are only valid during
+// the call. Runtimes that don't implement it ignore the call, and the function
+// then returns `kLiteRtStatusOk`.
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file);
 
 // Given a tensor type for an invocation context input, obtain the attributes
 // the HW requires for the associated tensor buffer. The returned
@@ -231,6 +337,10 @@ LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchCheckRuntimeCompatibility(
     LiteRtApiVersion api_version, LiteRtEnvironmentOptions env,
     LiteRtOptions options);
 
+LITERT_CAPI_EXPORT LiteRtStatus
+LiteRtDispatchGetHooks(LiteRtDispatchDeviceContext device_context,
+                       LiteRtHook* hook, void** user_data);
+
 // /////////////////////////////////////////////////////////////////////////////
 // Async Execution API
 // /////////////////////////////////////////////////////////////////////////////
@@ -263,6 +373,7 @@ typedef enum LiteRtDispatchNodeType {
   kLiteRtDispatchNodeTypeDsp =
       1,  // Can execute both ML models and Dsp libraries
   kLiteRtDispatchNodeTypeNpu = 2,  // Can execute only ML models
+  kLiteRtDispatchNodeTypeCpu = 3,  // Can execute CPU/TFLite models
 } LiteRtDispatchNodeType;
 
 LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchGraphCreate(
@@ -307,7 +418,7 @@ LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchLoadExecutable(
 LITERT_CAPI_EXPORT LiteRtStatus
 LiteRtDispatchUnloadExecutable(LiteRtDispatchDeviceContext device_context,
                                LiteRtDispatchExecutableHandle exec_handle);
-#if defined(LITERT_ENABLE_FABRIC_INTEGRATION)
+
 // Query scratchpad buffer requirements for a specific executable function.
 //
 // The returned `scratchpad_requirements` object is owned by the caller.
@@ -321,7 +432,6 @@ LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchAttachScratchpadBuffer(
     LiteRtDispatchDeviceContext device_context,
     LiteRtDispatchExecutableHandle exec_handle, const char* function_name,
     LiteRtTensorBufferHandle scratchpad_buffer_handle);
-#endif  // defined(LITERT_ENABLE_FABRIC_INTEGRATION)
 
 // Assign an executable function to a graph node. Parameter `function_name` is
 // mandatory if the given executable includes multiple functions.

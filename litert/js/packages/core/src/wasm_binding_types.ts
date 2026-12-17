@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {WasmModule} from '@litertjs/utils';
 
 // These external interfaces that are implemented by the C++ code must use the
 // `declare` keyword to prevent the JS Compiler from renaming them.
@@ -35,6 +35,24 @@ import {WasmModule} from '@litertjs/wasm-utils';
  */
 export declare interface Deletable {
   delete(): void;
+}
+
+/**
+ * The result of a Wasm binding that can fail: either the value or an `Error`.
+ *
+ * Bindings return errors instead of throwing them because throwing from C++
+ * leaks memory and Wasm stack. Use `unwrapWasmResult` to get the value.
+ */
+export type WasmResult<T> = T|Error;
+
+/**
+ * Returns the value of a `WasmResult`, or throws its error.
+ */
+export function unwrapWasmResult<T>(result: WasmResult<T>): T {
+  if (result instanceof Error) {
+    throw result;
+  }
+  return result;
 }
 
 /**
@@ -73,7 +91,7 @@ export declare interface LiteRtEnvironmentConstructor {
   // Do not use this constructor. It is only here to allow checking
   // `instanceof LiteRtEnvironment` in TS. Use `create` instead.
   new(...args: never[]): LiteRtEnvironment;
-  create(webGpuDevice: GPUDevice|null): LiteRtEnvironment;
+  create(webGpuDevice: GPUDevice|null): WasmResult<LiteRtEnvironment>;
 }
 
 /**
@@ -127,7 +145,7 @@ export declare interface LiteRtLayout extends Deletable {
   dimensions(): EmscriptenVector<number>;
   hasStrides(): boolean;
   strides(): EmscriptenVector<number>;
-  numElements(): number;
+  numElements(): WasmResult<number>;
 }
 
 /**
@@ -145,7 +163,7 @@ export declare interface LiteRtRankedTensorTypeConstructor {
 export declare interface LiteRtRankedTensorType extends Deletable {
   elementType(): EmscriptenEnumElement<ElementType>;
   layout(): LiteRtLayout;
-  bytes(): number;
+  bytes(): WasmResult<number>;
 }
 
 /**
@@ -154,11 +172,11 @@ export declare interface LiteRtRankedTensorType extends Deletable {
 export declare interface LiteRtModel extends Deletable {
   [liteRtModelBrand]: void;
   getNumSignatures(): number;
-  getSignature(signatureIndex: number): LiteRtSimpleSignature;
+  getSignature(signatureIndex: number): WasmResult<LiteRtSimpleSignature>;
   getInputTensorType(signatureIndex: number, inputIndex: number):
-      LiteRtRankedTensorType;
+      WasmResult<LiteRtRankedTensorType>;
   getOutputTensorType(signatureIndex: number, outputIndex: number):
-      LiteRtRankedTensorType;
+      WasmResult<LiteRtRankedTensorType>;
 }
 
 /**
@@ -174,7 +192,7 @@ export declare interface LiteRtSimpleSignature extends Deletable {
  * A C++ litert::TensorBufferRequirements in Wasm.
  */
 export declare interface LiteRtTensorBufferRequirements extends Deletable {
-  supportedTypes(): EmscriptenVector<LiteRtTensorBufferType>;
+  supportedTypes(): WasmResult<EmscriptenVector<LiteRtTensorBufferType>>;
 }
 
 declare const liteRtCompiledModelBrand: unique symbol;
@@ -185,12 +203,13 @@ declare const liteRtCompiledModelBrand: unique symbol;
 export declare interface LiteRtCompiledModel extends Deletable {
   [liteRtCompiledModelBrand]: void;
   getInputBufferRequirements(signatureIndex: number, inputIndex: number):
-      LiteRtTensorBufferRequirements;
+      WasmResult<LiteRtTensorBufferRequirements>;
   getOutputBufferRequirements(signatureIndex: number, outputIndex: number):
-      LiteRtTensorBufferRequirements;
-  run(signatureIndex: number, inputTensors: LiteRtTensorBuffer[]):
-      LiteRtTensorBuffer[]|Promise<LiteRtTensorBuffer[]>;
-  isFullyAccelerated(): boolean;
+      WasmResult<LiteRtTensorBufferRequirements>;
+  run(signatureIndex: number, inputTensors: LiteRtTensorHandle[]):
+      WasmResult<LiteRtTensorHandle[]>|
+      Promise<WasmResult<LiteRtTensorHandle[]>>;
+  isFullyAccelerated(): WasmResult<boolean>;
 }
 
 /**
@@ -338,21 +357,26 @@ export type LiteRtTensorBufferLockMode =
     LiteRtTensorBufferLockModeEnum[keyof LiteRtTensorBufferLockModeEnum];
 
 /**
- * The constructor for the C++ litert::TensorBuffer class in Wasm.
+ * The constructor for the C++ litert::tensor::TensorHandle class in Wasm.
  */
-export declare interface LiteRtTensorBufferConstructor {
+export declare interface LiteRtTensorHandleConstructor {
   /**
    * Do not use this constructor. It is only here to allow checking
-   * `instanceof LiteRtTensorBuffer` in TS. Use `createManaged` instead.
+   * `instanceof LiteRtTensorHandle` in TS. Use `createManaged` instead.
    */
-  new(...args: never[]): LiteRtTensorBuffer;
+  new(...args: never[]): LiteRtTensorHandle;
+
+  createPlaceholder(
+      tensorType: LiteRtRankedTensorType,
+      name: string,
+      ): LiteRtTensorHandle;
 
   createManaged(
       environment: LiteRtEnvironment,
       bufferType: LiteRtTensorBufferType,
       tensorType: LiteRtRankedTensorType,
       bufferSize: number,
-      ): LiteRtTensorBuffer;
+      ): WasmResult<LiteRtTensorHandle>;
 
   createFromWebGpuBuffer(
       environment: LiteRtEnvironment,
@@ -360,55 +384,337 @@ export declare interface LiteRtTensorBufferConstructor {
       tensorBufferType: LiteRtTensorBufferType,
       webGpuBufferPtr: number, /* use wasm.WebGPU.importJsBuffer() */
       size: number,
-      ): LiteRtTensorBuffer;
+      ): WasmResult<LiteRtTensorHandle>;
 }
 
 /**
- * An instance of the C++ litert::TensorBuffer class in Wasm.
+ * An instance of the C++ litert::tensor::TensorHandle class in Wasm.
  */
-export declare interface LiteRtTensorBuffer extends Deletable {
-  lock(mode: LiteRtTensorBufferLockMode): number;  // Returns the pointer to the locked buffer.
-  unlock(): void;
-  bufferType(): LiteRtTensorBufferType;
-  tensorType(): LiteRtRankedTensorType;
-  isWebGpuMemory(): boolean;
-  getWebGpuBuffer(): number;  // Use wasm.WebGPU.getJsObject() to get GPUBuffer.
-  size(): number;
-  packedSize(): number;
-  offset(): number;
+export declare interface LiteRtTensorHandle extends Deletable {
+  // Returns the pointer to the locked buffer.
+  lock(mode: LiteRtTensorBufferLockMode): WasmResult<number>;
+  unlock(): WasmResult<void>;
+  bufferType(): WasmResult<LiteRtTensorBufferType>;
+  tensorType(): WasmResult<LiteRtRankedTensorType>;
+  isWebGpuMemory(): WasmResult<boolean>;
+  // Use wasm.WebGPU.getJsObject() to get GPUBuffer.
+  getWebGpuBuffer(): WasmResult<number>;
+  size(): WasmResult<number>;
+  packedSize(): WasmResult<number>;
+  offset(): WasmResult<number>;
+  hasBuffer(): boolean;
+  name(): string;
+  setName(name: string): void;
+  rawId(): string;
+}
+
+/** @deprecated Use LiteRtTensorHandle instead. */
+export type LiteRtTensorBuffer = LiteRtTensorHandle;
+/** @deprecated Use LiteRtTensorHandleConstructor instead. */
+export type LiteRtTensorBufferConstructor = LiteRtTensorHandleConstructor;
+
+/**
+ * Temporary host buffer override for a WebGPU-resident constant tensor during
+ * FlatBuffer serialization.
+ */
+export interface LiteRtHostBufferOverride {
+  gpuHandle: LiteRtTensorHandle;
+  hostHandle: LiteRtTensorHandle;
+}
+
+/**
+ * Specification for a signature graph in a multi-signature model.
+ */
+export interface LiteRtSignatureGraphSpec {
+  name: string;
+  inputHandles?: LiteRtTensorHandle[];
+  inputs?: LiteRtTensorHandle[];
+  outputHandles?: LiteRtTensorHandle[];
+  outputs?: LiteRtTensorHandle[];
+  hostBufferOverrides?: LiteRtHostBufferOverride[];
 }
 
 /**
  * Interface for the C++ LiteRt bindings.
  */
 export declare interface LiteRtWasm extends WasmModule {
+  hasWebGpuSupport?(): boolean;
   setupLogging(): void;
   LiteRtEnvironment: LiteRtEnvironmentConstructor;
   loadModel(
       environment: LiteRtEnvironment,
       modelDataPtr: number,
       modelSize: number,
-      ): LiteRtModel;
+      ): WasmResult<LiteRtModel>;
+  collectWebGpuConstantHandles(
+      signatures: LiteRtSignatureGraphSpec[],
+      ): LiteRtTensorHandle[];
+  createModelDataFromTensorGraph(
+      signatures: LiteRtSignatureGraphSpec[],
+      ): WasmResult<{modelDataPtr: number; modelSize: number}>;
+  createModelDataFromTensorGraph(
+      inputHandles: LiteRtTensorHandle[],
+      outputHandles: LiteRtTensorHandle[],
+      ): WasmResult<{modelDataPtr: number; modelSize: number}>;
   compileModel(
       environment: LiteRtEnvironment,
       model: LiteRtModel,
       options?: LiteRtCompileOptions,
-      ): LiteRtCompiledModel|Promise<LiteRtCompiledModel>;
+      ): WasmResult<LiteRtCompiledModel>|
+      Promise<WasmResult<LiteRtCompiledModel>>;
   wgpuBufferRelease(bufferPtr: number): void;
-  LiteRtTensorBuffer: LiteRtTensorBufferConstructor;
+  LiteRtTensorHandle: LiteRtTensorHandleConstructor;
   LiteRtTensorBufferType: LiteRtTensorBufferTypeEnum;
   LiteRtTensorBufferLockMode: LiteRtTensorBufferLockModeEnum;
   LiteRtLayout: LiteRtLayoutConstructor;
   LiteRtRankedTensorType: LiteRtRankedTensorTypeConstructor;
   VectorInt32: EmscriptenVectorInt32Constructor;
-  liteRtGetByteWidth(elementType: EmscriptenEnumElement<ElementType>): number;
+  liteRtGetByteWidth(elementType: EmscriptenEnumElement<ElementType>):
+      WasmResult<number>;
   WebGPU: WasmWebGpuObjectInterface;
   checkTensorBufferCompatible(
-      tensorBuffer: LiteRtTensorBuffer,
+      tensorHandle: LiteRtTensorHandle,
       expectedRankedTensorType: LiteRtRankedTensorType,
       requirements: LiteRtTensorBufferRequirements,
-      ): void;
+      ): WasmResult<void>;
+  registerStreamWeightsCallback(
+      callback:
+          | ((
+                queue: GPUQueue,
+                requests: EmscriptenVector<WebWeightUploadRequest>,
+            ) => Promise<boolean | void>)
+          | undefined,
+  ): void;
   getThreadCount(): number;
+  add(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  mul(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  sub(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  div(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  relu(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  batchMatMul(
+    x: LiteRtTensorHandle,
+    y: LiteRtTensorHandle,
+    adjX?: boolean,
+    adjY?: boolean,
+  ): LiteRtTensorHandle;
+  fullyConnected(
+    input: LiteRtTensorHandle,
+    weights: LiteRtTensorHandle,
+    bias?: LiteRtTensorHandle,
+  ): LiteRtTensorHandle;
+  softmax(a: LiteRtTensorHandle, beta?: number): LiteRtTensorHandle;
+  logistic(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  tanh(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  gelu(input: LiteRtTensorHandle, approximate?: boolean): LiteRtTensorHandle;
+  conv2d(
+    input: LiteRtTensorHandle,
+    filter: LiteRtTensorHandle,
+    bias?: LiteRtTensorHandle,
+    strideH?: number,
+    strideW?: number,
+    padding?: number,
+    dilationH?: number,
+    dilationW?: number,
+  ): LiteRtTensorHandle;
+  depthwiseConv2d(
+    input: LiteRtTensorHandle,
+    filter: LiteRtTensorHandle,
+    bias?: LiteRtTensorHandle,
+    strideH?: number,
+    strideW?: number,
+    padding?: number,
+    depthMultiplier?: number,
+    dilationH?: number,
+    dilationW?: number,
+  ): LiteRtTensorHandle;
+  reshape(input: LiteRtTensorHandle, shape: number[]): LiteRtTensorHandle;
+  transpose(input: LiteRtTensorHandle, perm: number[]): LiteRtTensorHandle;
+  concatenation(
+    inputs: LiteRtTensorHandle[],
+    axis: number,
+  ): WasmResult<LiteRtTensorHandle>;
+  slice(
+    input: LiteRtTensorHandle,
+    begin: number[],
+    size: number[],
+  ): LiteRtTensorHandle;
+  pad(input: LiteRtTensorHandle, paddings: LiteRtTensorHandle): LiteRtTensorHandle;
+  mean(
+    a: LiteRtTensorHandle,
+    axes: number[],
+    keepDims: boolean,
+  ): LiteRtTensorHandle;
+  sum(
+    a: LiteRtTensorHandle,
+    axes: number[],
+    keepDims: boolean,
+  ): LiteRtTensorHandle;
+  abs(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  neg(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  sqrt(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  rsqrt(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  exp(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  log(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  sin(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  cos(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  ceil(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  floor(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  round(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  pow(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  minimum(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  maximum(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  floorDiv(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  floorMod(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  equal(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  notEqual(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  less(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  greater(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  greaterEqual(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  logicalAnd(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  logicalOr(a: LiteRtTensorHandle, b: LiteRtTensorHandle): LiteRtTensorHandle;
+  logicalNot(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  select(
+    condition: LiteRtTensorHandle,
+    trueVal: LiteRtTensorHandle,
+    falseVal: LiteRtTensorHandle,
+  ): LiteRtTensorHandle;
+  relu6(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  leakyRelu(a: LiteRtTensorHandle, alpha?: number): LiteRtTensorHandle;
+  elu(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  hardSwish(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  logSoftmax(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  expandDims(input: LiteRtTensorHandle, axis: number): LiteRtTensorHandle;
+  squeeze(input: LiteRtTensorHandle, squeezeDims?: number[]): LiteRtTensorHandle;
+  tile(input: LiteRtTensorHandle, multiples: number[]): LiteRtTensorHandle;
+  pack(tensors: LiteRtTensorHandle[], axis: number): LiteRtTensorHandle;
+  unpack(input: LiteRtTensorHandle, num: number, axis: number): LiteRtTensorHandle[];
+  split(
+    input: LiteRtTensorHandle,
+    axis: number,
+    numSplits: number,
+  ): LiteRtTensorHandle[];
+  reduceMax(
+    a: LiteRtTensorHandle,
+    axes: number[],
+    keepDims: boolean,
+  ): LiteRtTensorHandle;
+  argMax(
+    a: LiteRtTensorHandle,
+    axis: number,
+    outputType?: string,
+  ): LiteRtTensorHandle;
+  cast(
+    a: LiteRtTensorHandle,
+    dtype: EmscriptenEnumElement<ElementType>,
+  ): WasmResult<LiteRtTensorHandle>;
+  identity(a: LiteRtTensorHandle): LiteRtTensorHandle;
+  resizeBilinear(
+    input: LiteRtTensorHandle,
+    size: number[],
+    alignCorners: boolean,
+    halfPixelCenters: boolean,
+  ): LiteRtTensorHandle;
+  resizeNearestNeighbor(
+    input: LiteRtTensorHandle,
+    size: number[],
+    alignCorners: boolean,
+    halfPixelCenters: boolean,
+  ): LiteRtTensorHandle;
+  maxPool2d(
+    input: LiteRtTensorHandle,
+    filterHeight: number,
+    filterWidth: number,
+    strideH: number,
+    strideW: number,
+    padding: number,
+  ): LiteRtTensorHandle;
+  avgPool2d(
+    input: LiteRtTensorHandle,
+    filterHeight: number,
+    filterWidth: number,
+    strideH: number,
+    strideW: number,
+    padding: number,
+  ): LiteRtTensorHandle;
+  transposeConv2d(
+    input: LiteRtTensorHandle,
+    filter: LiteRtTensorHandle,
+    outputShape: number[],
+    bias: LiteRtTensorHandle | undefined,
+    strideH: number,
+    strideW: number,
+    padding: number,
+  ): LiteRtTensorHandle;
+  gather(
+    input: LiteRtTensorHandle,
+    indices: LiteRtTensorHandle,
+    axis: number,
+    batchDims: number,
+  ): LiteRtTensorHandle;
+  gatherNd(
+    input: LiteRtTensorHandle,
+    indices: LiteRtTensorHandle,
+  ): LiteRtTensorHandle;
+  oneHot(
+    indices: LiteRtTensorHandle,
+    depth: number,
+    onValue: number,
+    offValue: number,
+    axis: number,
+  ): LiteRtTensorHandle;
+  embeddingLookup(
+    weights: LiteRtTensorHandle,
+    ids: LiteRtTensorHandle,
+  ): LiteRtTensorHandle;
+  topK(
+    input: LiteRtTensorHandle,
+    k: number,
+  ): [LiteRtTensorHandle, LiteRtTensorHandle];
+  nonMaxSuppressionV5(
+    boxes: LiteRtTensorHandle,
+    scores: LiteRtTensorHandle,
+    maxOutputSize: number,
+    iouThreshold: number,
+    scoreThreshold: number,
+    softNmsSigma: number,
+  ): [LiteRtTensorHandle, LiteRtTensorHandle, LiteRtTensorHandle];
+  cumsum(
+    input: LiteRtTensorHandle,
+    axis: number,
+    exclusive: boolean,
+    reverse: boolean,
+  ): LiteRtTensorHandle;
+  reverse(
+    input: LiteRtTensorHandle,
+    axes: number[],
+  ): LiteRtTensorHandle;
+  spaceToDepth(
+    input: LiteRtTensorHandle,
+    blockSize: number,
+  ): LiteRtTensorHandle;
+  depthToSpace(
+    input: LiteRtTensorHandle,
+    blockSize: number,
+  ): LiteRtTensorHandle;
+  prelu(
+    input: LiteRtTensorHandle,
+    alpha: LiteRtTensorHandle,
+  ): LiteRtTensorHandle;
+  dynamicUpdateSlice(
+    operand: LiteRtTensorHandle,
+    update: LiteRtTensorHandle,
+    startIndices: number[],
+  ): LiteRtTensorHandle;
+}
+
+/**
+ * A C++ weight_loader::WebWeightUploadRequest in Wasm.
+ */
+export declare interface WebWeightUploadRequest {
+  tflId: number;
+  wgpuBufferId: number;
+  offset: number;
+  length: number;
 }
 
 /**

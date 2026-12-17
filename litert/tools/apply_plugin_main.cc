@@ -30,25 +30,26 @@
 #include "litert/c/litert_common.h"  // NOLINT
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/options/litert_google_tensor_options.h"
+#include "litert/cc/options/litert_intel_openvino_options.h"
+#include "litert/cc/options/litert_mediatek_options.h"
+#include "litert/cc/options/litert_qualcomm_options.h"
+#include "litert/cc/options/litert_samsung_options.h"
 #include "litert/tools/apply_plugin.h"
 #include "litert/tools/flags/apply_plugin_flags.h"
 #include "litert/tools/flags/common_flags.h"
 #include "litert/tools/flags/flag_types.h"
-#include "litert/tools/flags/vendors/intel_openvino_flags.h"  // IWYU pragma: keep
-#include "litert/tools/outstream.h"
-
-#if !defined(LITERT_WINDOWS_OS)
 #include "litert/tools/flags/vendors/google_tensor_flags.h"  // IWYU pragma: keep
+#include "litert/tools/flags/vendors/intel_openvino_flags.h"  // IWYU pragma: keep
 #include "litert/tools/flags/vendors/mediatek_flags.h"  // IWYU pragma: keep
 #include "litert/tools/flags/vendors/qualcomm_flags.h"  // IWYU pragma: keep
 #include "litert/tools/flags/vendors/samsung_flags.h"  // IWYU pragma: keep
-#endif  // !defined(LITERT_WINDOWS_OS)
+#include "litert/tools/outstream.h"
 
 namespace {
 
 using ::litert::tools::ApplyPlugin;
 using ::litert::tools::ApplyPluginRun;
-using ::litert::tools::IntList;
 using ::litert::tools::UserStream;
 
 ApplyPluginRun::Ptr ParseFlags() {
@@ -91,16 +92,19 @@ ApplyPluginRun::Ptr ParseFlags() {
 }
 
 template <typename OptionsGetter, typename OptionsUpdater>
-void ParseOptionsFlags(litert::tools::UserStream& dump_out,
+bool ParseOptionsFlags(litert::tools::UserStream& dump_out,
                        const char* option_name, OptionsGetter getter,
                        OptionsUpdater updater,
                        absl::string_view failure_message) {
   if (auto opts = getter(); !opts) {
     dump_out.Get().get() << "Failed to create " << option_name
                          << " options: " << opts.Error().Message() << "\n";
+    return false;
   } else if (auto status = updater(*opts); !status) {
     dump_out.Get().get() << failure_message << status.Error().Message() << "\n";
+    return false;
   }
+  return true;
 }
 
 }  // namespace
@@ -135,37 +139,44 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-#if !defined(LITERT_WINDOWS_OS)
-  ParseOptionsFlags(
-      run->dump_out, "Compiler", [&] { return opts->GetCompilerOptions(); },
-      litert::UpdateCompilerOptionsFromFlags,
-      "Failed to add Compiler options to list\n ");
+  if (!ParseOptionsFlags(
+          run->dump_out, "Compiler", [&] { return opts->GetCompilerOptions(); },
+          litert::UpdateCompilerOptionsFromFlags,
+          "Failed to add Compiler options to list: ")) {
+    return 1;
+  }
 
   ParseOptionsFlags(
       run->dump_out, "Google Tensor",
-      [&] { return opts->GetGoogleTensorOptions(); },
+      [&] {
+        return opts->GetOptions<litert::google_tensor::GoogleTensorOptions>();
+      },
       litert::google_tensor::UpdateGoogleTensorOptionsFromFlags,
       "Failed to parse Google Tensor flags, Error: ");
 
   ParseOptionsFlags(
-      run->dump_out, "Qualcomm", [&] { return opts->GetQualcommOptions(); },
+      run->dump_out, "Qualcomm",
+      [&] { return opts->GetOptions<litert::qualcomm::QualcommOptions>(); },
       litert::qualcomm::UpdateQualcommOptionsFromFlags,
       "Failed to parse Qualcomm flags, Error: ");
 
   ParseOptionsFlags(
-      run->dump_out, "Mediatek", [&] { return opts->GetMediatekOptions(); },
+      run->dump_out, "Mediatek",
+      [&] { return opts->GetOptions<litert::mediatek::MediatekOptions>(); },
       litert::mediatek::UpdateMediatekOptionsFromFlags,
       "Failed to parse Mediatek flags, Error: ");
 
   ParseOptionsFlags(
-      run->dump_out, "Samsung", [&] { return opts->GetSamsungOptions(); },
+      run->dump_out, "Samsung",
+      [&] { return opts->GetOptions<litert::samsung::SamsungOptions>(); },
       litert::samsung::UpdateSamsungOptionsFromFlags,
       "Failed to parse Samsung flags, Error: ");
-#endif  // !defined(LITERT_WINDOWS_OS)
 
   ParseOptionsFlags(
       run->dump_out, "Intel OpenVINO",
-      [&] { return opts->GetIntelOpenVinoOptions(); },
+      [&] {
+        return opts->GetOptions<litert::intel_openvino::IntelOpenVinoOptions>();
+      },
       litert::intel_openvino::UpdateIntelOpenVinoOptionsFromFlags,
       "Failed to parse Intel OpenVINO flags, Error: ");
 

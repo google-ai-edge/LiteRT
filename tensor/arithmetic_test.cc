@@ -16,14 +16,15 @@ limitations under the License.
 #include "tensor/arithmetic.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "absl/types/optional.h"  // from @com_google_absl
 #include "tensor/arithmetic_graph.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
@@ -81,6 +82,50 @@ TEST(ArithmeticTest, ChainingOpsKeepsTrackOfProducersAndConsumers) {
   EXPECT_THAT(GetConsumers(d), IsOkAndHolds(Contains(LockedPtr(add_op))));
 }
 
+TEST(ArithmeticTest,
+     StableHLOCompositeTracesDecompositionOnIndependentTensors) {
+  Tensor a({.name = "a", .type = Type::kFP32, .shape = {3, 3}});
+  Tensor b({.name = "b", .type = Type::kFP32, .shape = {3, 3}});
+
+  Tensor output = StableHLOComposite(
+      "stablehlo.add",
+      [](auto x, auto y) { return Add(x, y).SetName("decomposition_sum"); }, a,
+      b);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::shared_ptr composite_op,
+                                  GetProducer(output));
+  ASSERT_NE(composite_op, nullptr);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      graph::StableHLOCompositeOperation & composite,
+      composite_op->As<graph::StableHLOCompositeOperation>());
+  ASSERT_EQ(composite.decomposition_outputs.size(), 1);
+  ASSERT_EQ(composite.decomposition_inputs.size(), 2);
+
+  const graph::Tensor& decomposition_output =
+      composite.decomposition_outputs.front();
+  EXPECT_FALSE(decomposition_output == output.GetRaw());
+  EXPECT_NE(decomposition_output.group, output.GetRaw().group);
+
+  TensorHandle decomposition_output_handle(decomposition_output);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::shared_ptr decomposition_op,
+                                  GetProducer(decomposition_output_handle));
+  ASSERT_NE(decomposition_op, nullptr);
+  EXPECT_EQ(decomposition_op->GetName(), "Add");
+  ASSERT_EQ(decomposition_op->inputs.size(), 2);
+  EXPECT_FALSE(decomposition_op->inputs[0] == a.GetRaw());
+  EXPECT_FALSE(decomposition_op->inputs[1] == b.GetRaw());
+  EXPECT_EQ(decomposition_op->inputs[0].group->producer, nullptr);
+  EXPECT_EQ(decomposition_op->inputs[1].group->producer, nullptr);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& output_info,
+                                  GetInfo(output));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const graph::TensorInformation& decomposition_output_info,
+      GetInfo(decomposition_output_handle));
+  EXPECT_EQ(output_info.type, decomposition_output_info.type);
+  EXPECT_EQ(output_info.shape, decomposition_output_info.shape);
+}
+
 void IsAUnaryElementwiseOp(absl::string_view op_name, TensorHandle in,
                            TensorHandle out) {
   ASSERT_THAT(in, IsValidTensor());
@@ -103,8 +148,8 @@ void IsAUnaryElementwiseOp(absl::string_view op_name, TensorHandle in,
 
 void IsABinaryElementwiseOp(absl::string_view op_name, TensorHandle in_1,
                             TensorHandle in_2, TensorHandle out,
-                            absl::optional<Type>
-                              expected_output_type = absl::nullopt) {
+                            std::optional<Type>
+                              expected_output_type = std::nullopt) {
   ASSERT_THAT(in_1, IsValidTensor());
   ASSERT_THAT(in_2, IsValidTensor());
   ASSERT_THAT(out, IsValidTensor());
@@ -157,6 +202,29 @@ TEST(ArithmeticTest, Relu6Works) {
 TEST(ArithmeticTest, LeakyReluWorks) {
   Tensor a({.type = Type::kFP32, .shape = {3, 3}});
   ASSERT_NO_FATAL_FAILURE(IsAUnaryElementwiseOp("LeakyRelu", a, LeakyRelu(a)));
+}
+
+TEST(ArithmeticTest, ClampWorks) {
+  Tensor a({.type = Type::kFP32, .shape = {3, 3}});
+  Tensor out = Clamp(a, -2.0f, 3.0f);
+  ASSERT_NO_FATAL_FAILURE(IsAUnaryElementwiseOp("Clamp", a, out));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::shared_ptr op, GetProducer(out));
+  ASSERT_NE(op, nullptr);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(graph::ClampOperation & clamp,
+                                  op->As<graph::ClampOperation>());
+  EXPECT_EQ(clamp.min, -2.0f);
+  EXPECT_EQ(clamp.max, 3.0f);
+}
+
+TEST(ArithmeticTest, ClampRejectsInvertedRange) {
+  Tensor a({.type = Type::kFP32, .shape = {3, 3}});
+  Tensor out = Clamp(a, 1.0f, -1.0f);
+  EXPECT_EQ(GetStatus(out.GetRaw()).code(), absl::StatusCode::kInvalidArgument);
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_EQ(GetStatus(Clamp(a, kNaN, 1.0f).GetRaw()).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(GetStatus(Clamp(a, -1.0f, kNaN).GetRaw()).code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 TEST(ArithmeticTest, EluWorks) {
@@ -277,6 +345,20 @@ TEST(ArithmeticTest, TransposeWithVectorWorks) {
   Tensor b = Transpose(a, {2, 0, 1});
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& b_info, GetInfo(b));
   EXPECT_THAT(b_info.shape, ElementsAre(4, 2, 3));
+}
+
+TEST(ArithmeticTest, TransposeRemapsQuantizedDimension) {
+  Tensor a({.type = Type::kI8, .shape = {2, 3, 4}});
+  a.SetQuantization(std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>(4, 0.5f), std::vector<int64_t>(4, 0), 2));
+  Tensor b = Transpose(a, {2, 0, 1});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& b_info, GetInfo(b));
+  ASSERT_NE(b_info.quantization, nullptr);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const PerChannelAffineQuantization& quantization,
+      b_info.quantization->As<const PerChannelAffineQuantization>());
+  EXPECT_EQ(quantization.quantized_dimension, 0);
 }
 
 TEST(ArithmeticTest, TransposeConv2DWorks) {
@@ -534,6 +616,14 @@ TEST(ArithmeticTest, LessWorks) {
   EXPECT_THAT(c_info.shape, ElementsAre(2, 4));
 }
 
+TEST(ArithmeticTest, LessEqualWorks) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 4}});
+  Tensor b({.type = Type::kFP32, .shape = {2, 4}});
+  Tensor c = LessEqual(a, b);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& c_info, GetInfo(c));
+  EXPECT_THAT(c_info.shape, ElementsAre(2, 4));
+}
+
 TEST(ArithmeticTest, GreaterWorks) {
   Tensor a({.type = Type::kFP32, .shape = {2, 4}});
   Tensor b({.type = Type::kFP32, .shape = {2, 4}});
@@ -685,13 +775,19 @@ TEST(ArithmeticTest, EmbeddingLookupWithVectorWorks) {
 }
 
 TEST(ArithmeticTest, DynamicUpdateSliceWorks) {
-  Tensor operand({.type = Type::kFP32, .shape = {10, 10}});
-  Tensor update({.type = Type::kFP32, .shape = {2, 2}});
+  auto quantization = std::make_shared<PerChannelAffineQuantization>();
+  quantization->scales = {0.5f};
+  quantization->zero_points = ZeroPoints::Int({0});
+  Tensor operand(
+      {.type = Type::kI8, .shape = {10, 10}, .quantization = quantization});
+  Tensor update(
+      {.type = Type::kI8, .shape = {2, 2}, .quantization = quantization});
   Tensor start_indices({.type = Type::kI32, .shape = {2}});
   Tensor result = DynamicUpdateSlice(operand, update, start_indices);
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& result_info, GetInfo(result));
   EXPECT_THAT(result_info.shape, ElementsAre(10, 10));
-  EXPECT_EQ(result_info.type, Type::kFP32);
+  EXPECT_EQ(result_info.type, Type::kI8);
+  EXPECT_EQ(result_info.quantization, quantization);
 }
 
 TEST(ArithmeticTest, DynamicUpdateSliceWithVectorWorks) {
@@ -1045,6 +1141,11 @@ TEST(OperationCastTest, Div) {
 TEST(OperationCastTest, LeakyRelu) {
   Tensor a({.type = Type::kFP32, .shape = {2, 4}});
   VerifyOperationRTTI<graph::LeakyReluOperation>(LeakyRelu(a, 0.1f));
+}
+
+TEST(OperationCastTest, Clamp) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 4}});
+  VerifyOperationRTTI<graph::ClampOperation>(Clamp(a, -1.0f, 1.0f));
 }
 
 TEST(OperationCastTest, Softmax) {
@@ -1436,6 +1537,12 @@ TEST(OperationCastTest, Less) {
   VerifyOperationRTTI<graph::LessOperation>(Less(a, b));
 }
 
+TEST(OperationCastTest, LessEqual) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 4}});
+  Tensor b({.type = Type::kFP32, .shape = {2, 4}});
+  VerifyOperationRTTI<graph::LessEqualOperation>(LessEqual(a, b));
+}
+
 TEST(OperationCastTest, Greater) {
   Tensor a({.type = Type::kFP32, .shape = {2, 4}});
   Tensor b({.type = Type::kFP32, .shape = {2, 4}});
@@ -1554,6 +1661,44 @@ TEST(OperationCastTest, Dequantize) {
   VerifyOperationRTTI<graph::DequantizeOperation>(Dequantize(a));
 }
 
+// The output of Quantize is computed: it gets neither the buffer nor the
+// consumers of its input.
+TEST(QuantizeTest, OutputOfConstantIsNotConstant) {
+  Tensor a({.type = Type::kFP32,
+            .shape = {2, 4},
+            .buffer = std::vector<float>(8, 1.0f)});
+  Tensor first = Quantize(a, Type::kI8, {0.5f}, {0});
+  Tensor second = Quantize(a, Type::kI8, {0.5f}, {0});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& info,
+                                  graph::GetInfo(second.GetRaw()));
+  EXPECT_EQ(info.type, Type::kI8);
+  EXPECT_THAT(info.shape, ElementsAre(2, 4));
+  EXPECT_EQ(info.buffer, nullptr);
+  EXPECT_TRUE(info.consumers.empty());
+}
+
+// The output of Dequantize is computed: it gets neither the buffer nor the
+// consumers of its input.
+TEST(DequantizeTest, OutputOfConstantIsNotConstant) {
+  Tensor a({.type = Type::kI8,
+            .shape = {2, 4},
+            .buffer = std::vector<int8_t>(8, 1),
+            .quantization = std::make_shared<PerChannelAffineQuantization>(
+                std::vector<float>{0.5f}, std::vector<int64_t>{0},
+                /*quantized_dimension=*/0)});
+  Tensor first = Dequantize(a);
+  Tensor second = Dequantize(a);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& info,
+                                  graph::GetInfo(second.GetRaw()));
+  EXPECT_EQ(info.type, Type::kFP32);
+  EXPECT_THAT(info.shape, ElementsAre(2, 4));
+  EXPECT_EQ(info.buffer, nullptr);
+  EXPECT_EQ(info.quantization, nullptr);
+  EXPECT_TRUE(info.consumers.empty());
+}
+
 TEST(OperationCastTest, GatherNd) {
   Tensor a({.type = Type::kFP32, .shape = {2, 4}});
   Tensor b({.type = Type::kI32, .shape = {2, 2}});
@@ -1563,6 +1708,26 @@ TEST(OperationCastTest, GatherNd) {
 TEST(OperationCastTest, Probe) {
   Tensor a({.type = Type::kFP32, .shape = {2, 4}});
   VerifyOperationRTTI<graph::ProbeOperation>(Probe(a));
+}
+
+TEST(OperationCastTest, Identity) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 4}});
+  VerifyOperationRTTI<graph::IdentityOperation>(Identity(a));
+}
+
+TEST(ArithmeticTest, IdentityPreservesQuantization) {
+  auto quantization = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f, 0.25f}, std::vector<int64_t>{3, -2},
+      /*quantized_dimension=*/0);
+  Tensor a({.type = Type::kI8, .shape = {2, 4}, .quantization = quantization});
+  Tensor b = Identity(a);
+
+  EXPECT_NE(b, a);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& b_info,
+                                  graph::GetInfo(b.GetRaw()));
+  EXPECT_EQ(b_info.type, Type::kI8);
+  EXPECT_THAT(b_info.shape, ElementsAre(2, 4));
+  EXPECT_EQ(b_info.quantization, quantization);
 }
 
 TEST(OperationCastTest, NonMaxSuppressionV5) {

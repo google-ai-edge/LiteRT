@@ -15,6 +15,7 @@
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//litert/build_common:litert_build_defs.bzl", "litert_dynamic_lib")
+load("//litert/build_common:special_rule.bzl", "litert_android_linkopts")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -46,12 +47,9 @@ litert_dynamic_lib(
         "-fdata-sections",
     ],
     export_litert_only = True,
-    linkopts = select({
-        "//litert:android": ["-landroid"],
-        "//conditions:default": [],
-    }) + [
+    linkopts = litert_android_linkopts() + [
         "-Wl,-soname=libLiteRtDispatch_Samsung.so",
-        "-Wl,-lc++abi",
+        "-Wl,-lc++abi",  # copybara:comment
     ],
     shared_lib_name = "dispatch_api_so",
     so_name = "libLiteRtDispatch_Samsung.so",
@@ -59,7 +57,6 @@ litert_dynamic_lib(
     deps = [
         "//litert/c:litert_any",
         "//litert/c:litert_common",
-        "//litert/c:litert_environment_header",
         "//litert/c:litert_environment_options_header",
         "//litert/c:litert_model_header",
         "//litert/c:litert_model_types",
@@ -73,8 +70,8 @@ litert_dynamic_lib(
         "//litert/c/internal:litert_scheduling_info",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
+        "//litert/cc:litert_ranked_tensor_type",
         "//litert/cc/internal:litert_shared_library",
-        "//litert/core/util:tensor_type_util",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/samsung/schema:litert_samsung_header",
         "@com_google_absl//absl/base:no_destructor",
@@ -86,8 +83,8 @@ sh_test(
     name = "samsung_dispatch_so_symbol_test",
     srcs = ["//litert/test:litert_c_api_dependency_test.sh"],
     args = [
-        "LiteRtDispatchGetApi",
-        "$(location :dispatch_api_so)",
+        "LiteRtDispatchQueryInterface",
+        "$(rootpath :dispatch_api_so)",
     ],
     data = [
         ":dispatch_api_so",

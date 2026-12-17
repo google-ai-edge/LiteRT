@@ -269,11 +269,14 @@ void TfLiteFloatArrayFree(TfLiteFloatArray* a);
 
 #define TF_LITE_ENSURE_NEAR(context, a, b, epsilon)                          \
   do {                                                                       \
-    auto delta = ((a) > (b)) ? ((a) - (b)) : ((b) - (a));                    \
-    if (delta > epsilon) {                                                   \
-      TF_LITE_KERNEL_LOG((context), "%s:%d %s not near %s (%f != %f)",       \
-                         __FILE__, __LINE__, #a, #b, static_cast<double>(a), \
-                         static_cast<double>(b));                            \
+    const auto _val_a = (a);                                                 \
+    const auto _val_b = (b);                                                 \
+    const auto _eps = (epsilon);                                             \
+    const auto _delta = _val_a - _val_b;                                     \
+    if (_delta > _eps || _delta < -_eps) {                                   \
+      TF_LITE_KERNEL_LOG(                                                    \
+          (context), "%s:%d %s not near %s (%f != %f)", __FILE__, __LINE__,  \
+          #a, #b, static_cast<double>(_val_a), static_cast<double>(_val_b)); \
       return kTfLiteError;                                                   \
     }                                                                        \
   } while (0)
@@ -356,7 +359,15 @@ typedef enum TfLiteQuantizationType {
   kTfLiteAffineQuantization = 1,
   /// Blockwise quantization.
   kTfLiteBlockwiseQuantization = 2,
+  /// Multi-axis quantization.
+  kTfLiteMultiAxisQuantization = 3,
+  /// N-D blockwise quantization.
+  /// Corresponds to TfLiteBlockwiseQuantizationV2.
+  kTfLiteBlockwiseQuantizationV2 = 4,
 } TfLiteQuantizationType;
+
+/// Return the name of a given quantization type, for error reporting purposes.
+const char* TfLiteQuantizationTypeGetName(TfLiteQuantizationType type);
 
 /// Structure specifying the quantization used by the tensor, if-any.
 typedef struct TfLiteQuantization {
@@ -394,6 +405,34 @@ typedef struct TfLiteBlockwiseQuantization {
   int32_t blocksize;
   int32_t quantized_dimension;
 } TfLiteBlockwiseQuantization;
+
+/// Parameters for N-D blockwise quantization.
+/// `block_shape->data[d]` is the extent of a single block along dimension `d`,
+/// so the scale and zero point tensors have shape
+/// `ceil(tensor_shape / block_shape)`. `block_shape` is owned by this struct.
+typedef struct TfLiteBlockwiseQuantizationV2 {
+  // Index of the tensor containing the scales.
+  int32_t scale;
+  // Index of the tensor containing the zero points.
+  int32_t zero_point;
+  // Quantization blocksize. Only expresses blocking along the last dimension.
+  // Ignored when `block_shape` is non-null.
+  int32_t blocksize;
+  int32_t quantized_dimension;
+  // N-D block shape, with one entry per dimension of the quantized tensor.
+  // Owned by this struct.
+  TfLiteIntArray* block_shape;
+} TfLiteBlockwiseQuantizationV2;
+
+/// Parameters for multi-axis quantization. The scales and zero_points fields
+/// refer to tensor indices in the same subgraph. If zero_points is -1, zero
+/// point is assumed to be 0. For per-channel quantization, blocksize is 0.
+typedef struct TfLiteMultiAxisQuantization {
+  int32_t scales;
+  int32_t zero_points;
+  int32_t blocksize;
+  TfLiteIntArray* quantized_dimensions;
+} TfLiteMultiAxisQuantization;
 
 /// A union of pointers that points to memory for a given tensor.
 ///
@@ -516,6 +555,23 @@ typedef struct TfLiteCustomAllocation {
   void* data;
   size_t bytes;
 } TfLiteCustomAllocation;
+
+/// Defines a custom allocator used by the runtime for TFLite-owned CPU
+/// buffers. The runtime does not take ownership of this object, and it must
+/// outlive every interpreter that uses it.
+///
+/// `alignment` is the minimum byte alignment requested for the returned
+/// pointer. `reallocate` may be null; in that case the runtime allocates a new
+/// buffer, copies the preserved bytes when needed, and deallocates the old
+/// buffer. If `reallocate` is provided and returns null, the original
+/// allocation must remain valid.
+typedef struct TfLiteAllocator {
+  void* data;
+  void* (*allocate)(void* data, size_t bytes, size_t alignment);
+  void* (*reallocate)(void* data, void* ptr, size_t old_bytes, size_t new_bytes,
+                      size_t alignment);
+  void (*deallocate)(void* data, void* ptr, size_t bytes, size_t alignment);
+} TfLiteAllocator;
 
 /// The flags used in `Interpreter::SetCustomAllocationForTensor`.
 /// Note that this is a bitmask, so the values should be 1, 2, 4, 8, ...etc.
@@ -756,6 +812,11 @@ typedef struct TfLiteEvalTensor {
 /// Free data memory of tensor `t`.
 void TfLiteTensorDataFree(TfLiteTensor* t);
 
+/// Same as `TfLiteTensorDataFree`, but uses `allocator` for runtime-owned
+/// buffers when non-null.
+void TfLiteTensorDataFreeWithAllocator(TfLiteTensor* t,
+                                       TfLiteAllocator* allocator);
+
 /// Free quantization data.
 void TfLiteQuantizationFree(TfLiteQuantization* quantization);
 
@@ -796,6 +857,12 @@ TfLiteTensor TfLiteTensorClone(TfLiteTensor src);
 TfLiteStatus TfLiteTensorResizeMaybeCopy(size_t num_bytes, TfLiteTensor* tensor,
                                          bool preserve_data);
 
+/// Same as `TfLiteTensorResizeMaybeCopy`, but uses `allocator` for
+/// runtime-owned buffers when non-null.
+TfLiteStatus TfLiteTensorResizeMaybeCopyWithAllocator(
+    size_t num_bytes, TfLiteTensor* tensor, bool preserve_data,
+    TfLiteAllocator* allocator);
+
 /// Change the size of the memory block owned by `tensor` to `num_bytes`.
 /// Tensors with allocation types other than `kTfLiteDynamic` will be ignored
 /// and a `kTfLiteOk` will be returned. `tensor`'s internal data buffer will be
@@ -804,6 +871,12 @@ TfLiteStatus TfLiteTensorResizeMaybeCopy(size_t num_bytes, TfLiteTensor* tensor,
 /// start of the region up to the minimum of the old and new sizes. In the case
 /// of NULL tensor, or an error allocating new memory, returns `kTfLiteError`.
 TfLiteStatus TfLiteTensorRealloc(size_t num_bytes, TfLiteTensor* tensor);
+
+/// Same as `TfLiteTensorRealloc`, but uses `allocator` for runtime-owned
+/// buffers when non-null.
+TfLiteStatus TfLiteTensorReallocWithAllocator(size_t num_bytes,
+                                              TfLiteTensor* tensor,
+                                              TfLiteAllocator* allocator);
 
 /// Returns the shape of the tensor, with -1 for any unknown dimension sizes.
 /// If any dimension is unknown, this is the same as `t->dims_signature`.
@@ -1682,6 +1755,14 @@ TfLiteStatus TfLiteTensorVariantRealloc(TfLiteTensor* t,
 
 // Returns a copy of the quantization parameters of the tensor.
 TfLiteQuantization TfLiteQuantizationClone(const TfLiteQuantization& src);
+
+// Overload for `TfLiteTypeGetName()`.
+inline const char* GetName(TfLiteType type) { return TfLiteTypeGetName(type); }
+
+// Overload for `TfLiteQuantizeationTypeGetName()`.
+inline const char* GetName(TfLiteQuantizationType type) {
+  return TfLiteQuantizationTypeGetName(type);
+}
 
 #endif  // __cplusplus
 #endif  // TENSORFLOW_LITE_CORE_C_COMMON_H_

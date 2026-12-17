@@ -143,8 +143,8 @@ reporting.
 | `--csv` | `std::string` | File path to save the detailed report in CSV format. |
 | `--dump_report` | `bool` | Whether to dump the entire report details directly to the user's console output. |
 | `--data_seed` | std::optional&lt;int&gt; | A single seed for global data generation. |
-| `--do_register` | std::vector&lt;std::string&gt; | Regex(es) for explicitly including specific tests (e.g., `*mobilenet*`). |
-| `--dont_register` | std::vector&lt;std::string&gt; | Regex(es) to exclude specific tests. |
+| `--do_register` | std::vector&lt;std::string&gt; | Regex(es) for explicitly including specific tests in registration (non-matching tests are omitted from registration). |
+| `--dont_register` | std::vector&lt;std::string&gt; | Regex(es) for skipping specific tests (matching tests are registered in GTest and marked `SKIPPED` for coverage tracking). |
 | `--extra_models` | std::vector&lt;std::string&gt; | Optional list of directories or model files to add to the test suite. |
 | `--limit` | `int32_t` | Limit the total number of tests registered and run. |
 | `--quiet` | `bool` | Minimize logging output during the test run. |
@@ -198,9 +198,9 @@ def _ExampleSpec():
             id = "example",
             libs = [
                 # Dispatch Library and how to find it on device
-                ("//third_party/odml/litert/litert/vendors/examples:libLiteRtDispatch_Example.so", "LD_LIBRARY_PATH"),
+                ("//litert/vendors/examples:libLiteRtDispatch_Example.so", "LD_LIBRARY_PATH"),
                 # Compiler Plugin Library
-                ("//third_party/odml/litert/litert/vendors/examples:libLiteRtCompilerPlugin_Example.so", "LD_LIBRARY_PATH"),
+                ("//litert/vendors/examples:libLiteRtCompilerPlugin_Example.so", "LD_LIBRARY_PATH"),
             ],
             plugin = "libLiteRtCompilerPlugin_Example.so",
             dispatch = "libLiteRtDispatch_Example.so",
@@ -230,7 +230,7 @@ litert_device_exec(
     name = "example_bin_device",
     backend_id = "example",  # Uses the libraries registered under "example"
     data = [
-        "//third_party/odml/litert/litert/test:testdata/constant_output_tensor.tflite",
+        "//litert/test:testdata/constant_output_tensor.tflite",
     ],
     target = ":example_bin",
 )

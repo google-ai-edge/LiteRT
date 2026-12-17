@@ -43,6 +43,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
+#include "mlir/IR/DialectResourceBlobManager.h"  // from @llvm-project  // IWYU pragma: keep
 #include "mlir/IR/IRMapping.h"  // from @llvm-project
 #include "mlir/IR/Location.h"  // from @llvm-project
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
@@ -51,15 +52,15 @@ limitations under the License.
 #include "mlir/IR/Operation.h"  // from @llvm-project
 #include "mlir/IR/OperationSupport.h"  // from @llvm-project
 #include "mlir/IR/PatternMatch.h"  // from @llvm-project
+#include "mlir/IR/TypeUtilities.h"  // from @llvm-project
 #include "mlir/IR/Types.h"  // from @llvm-project
 #include "mlir/IR/Value.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "tflite/converter/quantization/common/quantization_lib/quantization_config.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_traits.h"
+#include "tflite/converter/quantization/ir/FakeQuantSupport.h"
 #include "tflite/converter/quantization/ir/QuantOps.h"
-#include "tensorflow/compiler/mlir/quantization/common/ir/FakeQuantSupport.h"
-#include "tensorflow/core/framework/types.pb.h"
 
 namespace mlir {
 namespace TFL {
@@ -249,9 +250,9 @@ struct ConvertStatsToQDQs : public OpRewritePattern<quantfork::StatisticsOp> {
         mins.push_back(rmin);
         maxs.push_back(rmax);
       }
-      quant_type = quantfork::fakeQuantAttrsToType(
-          op.getLoc(), num_bits, *op.getAxis(), mins, maxs, narrow_range,
-          expressed, is_signed);
+      quant_type =
+          TFL::fakeQuantAttrsToType(op.getLoc(), num_bits, *op.getAxis(), mins,
+                                    maxs, narrow_range, expressed, is_signed);
       if (legacy_float_scale) {
         quant_type =
             mlir::TFL::DownCastScale(quant_type, mins, maxs, op->getLoc());
@@ -276,8 +277,8 @@ struct ConvertStatsToQDQs : public OpRewritePattern<quantfork::StatisticsOp> {
       }
       TensorRangeSanityCheck(op, rmin, rmax);
       quant_type =
-          quantfork::fakeQuantAttrsToType(op.getLoc(), num_bits, rmin, rmax,
-                                          narrow_range, expressed, is_signed);
+          TFL::fakeQuantAttrsToType(op.getLoc(), num_bits, rmin, rmax,
+                                    narrow_range, expressed, is_signed);
       if (legacy_float_scale) {
         quant_type =
             mlir::TFL::DownCastScale(quant_type, rmin, rmax, op->getLoc());
@@ -426,8 +427,7 @@ class QuantizationPattern : public RewritePattern {
       }
     }
 
-    tensorflow::DataType inference_type =
-        quant_params_.quant_spec.inference_type;
+    InferenceDataType inference_type = quant_params_.quant_spec.inference_type;
     bool weight_only_quantization =
         quant_params_.quant_spec.weight_only_quantization;
     bool enable_verify = quant_params_.numeric_verify_spec.verify_numeric;
@@ -440,7 +440,7 @@ class QuantizationPattern : public RewritePattern {
     CustomMap custom_map = quant_params_.quant_spec.custom_map;
 
     // Rewrite the floating-point ops to the quantized version, by fusing
-    // preceding dequantize ops and succeding quantize ops.
+    // preceding dequantize ops and succeeding quantize ops.
     for (mlir::Operation* quantizing_op : quantizing_ops) {
       // If it is requantize op, we shouldn't rewrite this op.
       if (llvm::isa<QuantizeOpT, DequantizeOpT>(quantizing_op)) {
@@ -490,6 +490,27 @@ class QuantizationPattern : public RewritePattern {
               (nodes_blocklist.find(sloc) != nodes_blocklist.end())) {
             return failure();
           }
+        } else if (auto fused_loc =
+                       llvm::dyn_cast<FusedLoc>(quantizing_op->getLoc())) {
+          llvm::SmallVector<mlir::Location, 4> stack;
+          stack.push_back(fused_loc);
+          bool blocked = false;
+          while (!stack.empty()) {
+            mlir::Location l = stack.pop_back_val();
+            if (auto name_loc = llvm::dyn_cast<NameLoc>(l)) {
+              std::string sloc = name_loc.getName().str();
+              if (!sloc.empty() &&
+                  (nodes_blocklist.find(sloc) != nodes_blocklist.end())) {
+                blocked = true;
+                break;
+              }
+            } else if (auto fused = llvm::dyn_cast<FusedLoc>(l)) {
+              for (auto child_loc : fused.getLocations()) {
+                stack.push_back(child_loc);
+              }
+            }
+          }
+          if (blocked) return failure();
         }
       }
 
@@ -518,7 +539,7 @@ class QuantizationPattern : public RewritePattern {
                                                     custom_map)) {
           auto dq_op = dyn_cast_or_null<DequantizeOpT>(operand.getDefiningOp());
 
-          if (dq_op && inference_type == tensorflow::DT_QINT8 &&
+          if (dq_op && inference_type == InferenceDataType::kQInt8 &&
               !static_cast<const ConcreteT*>(this)->IsWeightOnlyOp(
                   quantizing_op, ops_blocklist, weight_only_quantization,
                   custom_map)) {
@@ -604,7 +625,7 @@ class QuantizationPattern : public RewritePattern {
 
         // For float16 quantization if none of the operand or result is
         // modified, replacing the op. See b/335025403.
-        if (inference_type == tensorflow::DT_HALF &&
+        if (inference_type == InferenceDataType::kHalf &&
             !is_operand_or_result_modified) {
           return failure();
         }
@@ -641,8 +662,24 @@ class QuantizationPattern : public RewritePattern {
         for (int i = 0, e = quantized_op->getNumOperands(); i < e; ++i) {
           auto def = quantized_op->getOperand(i).getDefiningOp();
           if (auto q = llvm::dyn_cast_or_null<QuantizeOpT>(def)) {
-            DenseFPElementsAttr attr;
+            ElementsAttr attr;
             if (!matchPattern(q.getOperand(), m_Constant(&attr))) {
+              continue;
+            }
+            if (auto resourceAttr =
+                    mlir::dyn_cast<DenseResourceElementsAttr>(attr)) {
+              if (AsmResourceBlob* blob =
+                      resourceAttr.getRawHandle().getBlob()) {
+                ArrayRef<char> ptr = blob->getData();
+                if (DenseElementsAttr::isValidRawBuffer(resourceAttr.getType(),
+                                                        ptr)) {
+                  attr = DenseElementsAttr::getFromRawBuffer(
+                      resourceAttr.getType(), ptr);
+                }
+              }
+            }
+            if (!mlir::isa<FloatType>(
+                    mlir::getElementTypeOrSelf(attr.getType()))) {
               continue;
             }
             auto cst = arith::ConstantOp::create(rewriter,

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("//litert/build_common:litert_build_defs.bzl", "if_google", "if_oss")
 load("//litert/build_common:special_rule.bzl", "litert_friends")
 
@@ -227,6 +228,15 @@ config_setting(
 )
 
 config_setting(
+    name = "windows_arm64",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:windows",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
     name = "emscripten",
     constraint_values = ["@platforms//os:emscripten"],
     visibility = ["//visibility:public"],
@@ -249,42 +259,10 @@ config_setting(
 )
 
 # Controls visibility into LiteRT C++ and C APIs.
-# Access to LiteRT C++ API is controlled by :litert_cc_users_dynamic_link and
-# :litert_cc_users_static_link.
+# Access to LiteRT C++ API is controlled by :litert_cc_users_static_link.
 # Access to LiteRT C API is controlled by :litert_c_users.
 
-# Users with access to the LiteRT C++ API linked dynamically (litert/cc/dynamic_runtime).
-# Requires linking against libLiteRt.so.
-# For statically linked C++ API, use :litert_cc_users_static_link.
-#
-# Note: External users should use litert/cc:litert_api_with_dynamic_runtime which is litert_public.
-# This should be only used for internal LiteRT targets.
-package_group(
-    name = "litert_cc_users_dynamic_link",
-    packages = [
-        "//litert/cc/...",
-        "//litert/compiler/plugin/...",
-        "//litert/google/...",
-        "//litert/integration_test/...",
-        "//litert/kotlin/...",
-        "//litert/python/...",
-        "//litert/runtime/accelerators/gpu/...",
-        "//litert/runtime/dispatch/...",
-        "//third_party/odml/litert/ml_drift/delegate/...",
-        "//litert/rust/...",
-        "//litert/samples/...",
-        "//litert/sdk_util/...",
-        "//litert/test/...",
-        "//litert/tools/...",
-        "//litert/vendors/...",
-        # When litert_link_capi_so=false
-        "//ci/tools/...",
-        # copybara:uncomment "//tensor/...",
-    ] + litert_friends(),
-)
-
 # Users with access to the LiteRT C++ API linked statically (i.e. litert/cc/).
-# For dynamically linked C++ API, use :litert_cc_users_dynamic_link.
 # This is public for now.
 package_group(
     name = "litert_cc_users_static_link",
@@ -309,11 +287,14 @@ package_group(
         "//litert/runtime/...",
         "//litert/sdk_util/...",
         "//litert/test/...",
+        "//litert/tflite_support/...",
         "//litert/tools/...",
         "//litert/vendors/...",
+        "//ml_drift_delegate/...",
         "//third_party/odml/generative/fabric/adapters/litert/...",
         "//third_party/odml/infra/fabric/...",
-        "//third_party/odml/litert/ml_drift/...",
+        "//third_party/odml/infra/northbound/...",
+        "//third_party/odml/infra/southbound/...",
         "//third_party/odml/litert/support/...",
         "//third_party/odml/litert/weight_loader/...",
         "//third_party/odml/litert_lm/...",
@@ -335,9 +316,11 @@ package_group(
     ],
     packages = [
         "//litert/kotlin/...",
+        "//litert/objc/...",
         "//litert/rust/...",
         "//litert/swift/...",
         "//litert/vendors/...",
+        "//tensor/...",
     ],
 )
 
@@ -350,9 +333,10 @@ package_group(
 package_group(
     name = "litert_python_internal_users",
     packages = [
+        # copybara:uncomment "//litert/ats/google/...",
         "//litert/python/...",
         "//ci/tools/...",
-        # copybara:uncomment "//third_party/py/litert_torch/aot/...",
+        # copybara:uncomment "//third_party/py/litert_torch/...",
     ],
 )
 
@@ -365,7 +349,7 @@ package_group(
 )
 
 exports_files(
-    glob(["*.gwsq"]),
+    glob(["*.gwsq"]) + ["METADATA"],
     visibility = ["//visibility:public"],
 )
 
@@ -388,18 +372,45 @@ config_setting(
 config_setting(
     name = "litert_runtime_link_mode_dynamic",
     values = {"define": "litert_runtime_link_mode=dynamic"},
+    visibility = ["//visibility:public"],
 )
 
 # LiteRT runtime will be linked statically. (This is the default behavior.)
 config_setting(
     name = "litert_runtime_link_mode_static",
     values = {"define": "litert_runtime_link_mode=static"},
+    visibility = ["//visibility:public"],
 )
 
 # LiteRT runtime will not be linked in the binary.
 config_setting(
     name = "litert_runtime_link_mode_none",
     values = {"define": "litert_runtime_link_mode=none"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "litert_webgpu_dawn_dynamic_loader_define",
+    define_values = {"litert_webgpu_dawn_dynamic_loader": "true"},
+)
+
+# Dynamically loads WebGPU Dawn (libwebgpu_dawn.so / .dylib / .dll) at runtime
+# via libdawn_proc instead of linking Dawn at build or load time. Evaluates to
+# false on Emscripten (:linux cannot match when :emscripten matches) so select()
+# blocks never hit ambiguous-match errors when combined with :emscripten.
+alias(
+    name = "litert_webgpu_dawn_dynamic_loader",
+    actual = select({
+        ":emscripten": ":linux",
+        "//conditions:default": ":litert_webgpu_dawn_dynamic_loader_define",
+    }),
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "litert_webgpu_dawn_dynamic_loader_disabled",
+    define_values = {"litert_webgpu_dawn_dynamic_loader": "false"},
+    visibility = ["//visibility:public"],
 )
 
 # Configuration for building with built-in kernels (default)
@@ -410,8 +421,16 @@ config_setting(
 
 # Configuration for building without built-in kernels
 config_setting(
-    name = "without_builtin_ops",
+    name = "without_builtin_ops_define",
     values = {"define": "litert_builtin_ops=false"},
+)
+
+selects.config_setting_group(
+    name = "without_builtin_ops",
+    match_any = [
+        ":without_builtin_ops_define",
+        "//litert/build_common:cpu_backend_selective",
+    ],
 )
 
 # Configuration for building Android builds that can't depend on libandroid.so
@@ -427,6 +446,81 @@ config_setting(
 # Configuration to keep symbols even in optimized builds, useful for profiling
 config_setting(
     name = "litert_keep_symbols",
-    values = {"define": "litert_keep_symbols=true"},
+    define_values = {"litert_keep_symbols": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# Configuration for Microdroid guest VM builds.
+config_setting(
+    name = "microdroid",
+    constraint_values = ["@platforms//os:android"],
+    values = {
+        "define": "microdroid=1",
+    },
+    visibility = ["//visibility:public"],
+)
+
+# Configuration for 3P external releases, excluding Google-internal features
+# and unreleased hardware references (aligned with
+# //third_party/mediapipe/tasks:build_for_3p).
+config_setting(
+    name = "build_for_3p_define",
+    define_values = {"BUILD_FOR_3P": "1"},
+)
+
+config_setting(
+    name = "build_for_3p_flag",
+    flag_values = {
+        "//litert/build_common:build_for_3p": "true",
+    },
+)
+
+# Matches when 3P release mode is enabled via either `--define=BUILD_FOR_3P=1`
+# or `--//litert/build_common:build_for_3p=true`.
+selects.config_setting_group(
+    name = "build_for_3p",
+    match_any = [
+        ":build_for_3p_define",
+        ":build_for_3p_flag",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Strictly specializes :android so select() blocks can combine :android and
+# :build_for_3p without ambiguity.
+config_setting(
+    name = "android_build_for_3p_define",
+    constraint_values = if_google(
+        ["@platforms//os:android"],
+        [],
+    ),
+    define_values = {"BUILD_FOR_3P": "1"},
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
+)
+
+config_setting(
+    name = "android_build_for_3p_flag",
+    constraint_values = if_google(
+        ["@platforms//os:android"],
+        [],
+    ),
+    flag_values = {
+        "//litert/build_common:build_for_3p": "true",
+    },
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
+)
+
+selects.config_setting_group(
+    name = "android_build_for_3p",
+    match_any = [
+        ":android_build_for_3p_define",
+        ":android_build_for_3p_flag",
+    ],
     visibility = ["//visibility:public"],
 )

@@ -9,13 +9,14 @@
 #include <variant>
 #include <vector>
 
+#include "QnnOpDef.h"  // from @qairt
+#include "QnnTypes.h"  // from @qairt
 #include "litert/vendors/qualcomm/core/builders/op_builder.h"
 #include "litert/vendors/qualcomm/core/tensor_pool.h"
+#include "litert/vendors/qualcomm/core/utils/log.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/tensor_wrapper.h"
-#include "QnnOpDef.h"  // from @qairt
-#include "QnnTypes.h"  // from @qairt
 
 namespace qnn {
 
@@ -35,19 +36,26 @@ constexpr size_t kFilterChannelInIndex = 3;
 std::vector<OpWrapper> BuildTransposeConvOp(
     TensorPool& tensor_pool, const std::vector<TensorWrapperRef>& inputs,
     const std::vector<TensorWrapperRef>& outputs, const std::uint32_t stride_h,
-    const std::uint32_t stride_w, const PaddingType padding_type) {
+    const std::uint32_t stride_w, const PaddingType padding_type,
+    bool use_int64_bias_as_int32) {
   std::vector<OpWrapper> res;
 
   // reshape filter
   TensorWrapper& filter_tensor = inputs[kFilterIndex];
   const std::vector<uint32_t>& filters_dims = filter_tensor.GetDimensions();
-  auto& filter_quant_params = filter_tensor.GetQuantParams();
+  auto filter_quant_params = filter_tensor.GetQuantParams();
   std::vector<std::uint32_t> permute_dims{filters_dims[1], filters_dims[2],
                                           filters_dims[3], filters_dims[0]};
   if (std::holds_alternative<AxisScaleOffsetQuantizeParamsWrapper>(
           filter_quant_params)) {
     auto& axis_quant_params =
         std::get<AxisScaleOffsetQuantizeParamsWrapper>(filter_quant_params);
+    const std::array<std::int32_t, 4> new_axis{3, 0, 1, 2};
+    axis_quant_params.SetAxis(new_axis[axis_quant_params.GetAxis()]);
+  } else if (std::holds_alternative<BwAxisScaleOffsetQuantizeParamsWrapper>(
+                 filter_quant_params)) {
+    auto& axis_quant_params =
+        std::get<BwAxisScaleOffsetQuantizeParamsWrapper>(filter_quant_params);
     const std::array<std::int32_t, 4> new_axis{3, 0, 1, 2};
     axis_quant_params.SetAxis(new_axis[axis_quant_params.GetAxis()]);
   }
@@ -75,8 +83,8 @@ std::vector<OpWrapper> BuildTransposeConvOp(
         filter_tensor.GetDataType(), filter_quant_params, permute_dims,
         filter_bytes, transpose_weight_uint8.data()));
   } else {
-    transposed_filter_tensor =
-        &(tensor_pool.CloneNativeTensorFrom(filter_tensor, permute_dims));
+    transposed_filter_tensor = &(tensor_pool.CloneNativeTensorFrom(
+        filter_tensor, filter_quant_params, permute_dims));
 
     const std::vector<std::uint32_t> permute_shape{4};
     const std::array<std::uint32_t, 4> permute_data{kHeightIndex, kWidthIndex,
@@ -100,10 +108,19 @@ std::vector<OpWrapper> BuildTransposeConvOp(
   conv_op.AddInputTensor(*transposed_filter_tensor);
   if (inputs.size() - 1 >= kBiasIndex) {
     TensorWrapper& bias_tensor = inputs[kBiasIndex];
-    // QNN only support per-tensor quant for bias,
-    // and the scale and offset are both zero.
-    bias_tensor.ConvertAxisScaleOffsetToScaleOffset();
-    conv_op.AddInputTensor(bias_tensor);
+    if (use_int64_bias_as_int32 && bias_tensor.IsTensorStatic() &&
+        bias_tensor.GetDataType() == QNN_DATATYPE_INT_64) {
+      auto* converted_bias_tensor =
+          tensor_pool.ConvertStaticTensorFrom<std::int32_t>(bias_tensor);
+      if (converted_bias_tensor == nullptr) {
+        return {};
+      }
+      conv_op.AddInputTensor(*converted_bias_tensor);
+      QNN_LOG_WARNING(
+          "Convert bias tensor in transpose conv op from int64 to int32.");
+    } else {
+      conv_op.AddInputTensor(bias_tensor);
+    }
   }
 
   TensorWrapper& output_tensor = outputs[kOutputIndex];

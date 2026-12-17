@@ -1,0 +1,114 @@
+/* Copyright 2021 The TensorFlow Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_COMPILER_TOOLS_VERSIONING_OP_SIGNATURE_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_COMPILER_TOOLS_VERSIONING_OP_SIGNATURE_H_
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "litert_compiler/core/c/tflite_types.h"
+// The mutable schema is a superset of the immutable one and shares its include
+// guard, so include it here for users that need the mutable API.
+#include "tflite/converter/schema/mutable/schema_generated.h"
+
+namespace mlir::litert_compiler::tflite_util {
+
+// OpSignature contains operator parameters for version functions.
+typedef struct {
+  TfLiteType type;
+  std::vector<int32_t> dims;
+  bool is_const;
+  bool is_shape_dynamic;
+} OpSignatureTensorSpec;
+
+struct OpSignature {
+  ::tflite::BuiltinOperator op = ::tflite::BuiltinOperator_ADD;
+  std::vector<OpSignatureTensorSpec> inputs;
+  std::vector<OpSignatureTensorSpec> outputs;
+  void* builtin_data = nullptr;
+  int version = 0;
+  const void* custom_initial_data = nullptr;
+  std::string custom_name;
+  struct {
+    struct {
+      bool is_per_channel_quantized = false;
+      bool is_grouped_convolution = false;
+    } conv_2d;
+    struct {
+      bool is_per_channel_quantized = false;
+    } depthwise_conv_2d;
+    struct {
+      // TODO(b/156530611): Make this global when more ops support sparse
+      // computation.
+      bool sparse_weight = false;
+      bool is_per_channel_quantized = false;
+      // The weight (input 1) is quantized with `BlockwiseQuantization` with a
+      // non-empty `block_shape`.
+      bool is_weight_blockwise_quantized = false;
+    } fully_connected;
+    struct {
+      float input1_scale = 0.0f;
+      float input2_scale = 0.0f;
+      float output_scale = 0.0f;
+      bool input_quantized = false;
+    } mul;
+    struct {
+      int32_t num_dims = 0;
+    } strided_slice;
+    struct {
+      bool input_quantized = false;
+    } abs;
+    struct {
+      bool is_per_channel_quantized = false;
+      // The input is quantized with `BlockwiseQuantization` with a non-empty
+      // `block_shape`.
+      bool is_blockwise_quantized = false;
+    } dequantize;
+    struct {
+      bool is_per_channel_quantized = false;
+    } quantize;
+    struct {
+      bool input_quantized = false;
+    } add;
+    struct {
+      bool is_per_channel_quantized = false;
+      // The table (input 1) is quantized with `BlockwiseQuantization` with a
+      // non-empty `block_shape`.
+      bool is_blockwise_quantized = false;
+    } embedding_lookup;
+    struct {
+      // RHS (input 1) is quantized with `BlockwiseQuantization` with a
+      // non-empty `block_shape`.
+      bool is_rhs_blockwise_quantized = false;
+    } batch_matmul;
+  } ext_options = {};
+};
+
+// Generate OpSignature with the given OperatorCode, Operator and Tensors (from
+// SubGraph). The OpSignature will be used by GetBuiltinOperatorVersion() and
+// mostly input and output tensor types are enough to figure out op version.
+// But some ops (DEPTHWISE_CONV_2D,  FULLY_CONNECTED, ...) require to pass their
+// options to decide op version.
+//
+// WARNING: The caller is responsible to free the allocated
+// OpSignature.builtin_data memory.
+OpSignature GetOpSignature(const ::tflite::OperatorCode* op_code,
+                           const ::tflite::Operator* op,
+                           const ::tflite::SubGraph* subgraph,
+                           const ::tflite::Model* model);
+
+}  // namespace mlir::litert_compiler::tflite_util
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_COMPILER_TOOLS_VERSIONING_OP_SIGNATURE_H_

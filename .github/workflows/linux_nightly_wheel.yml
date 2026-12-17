@@ -6,26 +6,54 @@ on:
       timezone: 'America/Los_Angeles'
   workflow_dispatch:
     inputs:
-      build_converter:
-        description: 'When true, build the converter into the wheels.'
-        required: true
-        default: false
-        type: boolean
+      nightly_date:
+        description: 'Optional YYYYMMDD date override (America/Los_Angeles); defaults to today'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-nightly
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  init:
+    name: "Determine Nightly Release Date"
+    runs-on: ubuntu-latest
+    outputs:
+      nightly_date: ${{ steps.date.outputs.nightly_date }}
+    steps:
+      - name: Set nightly date
+        id: date
+        shell: bash
+        env:
+          INPUT_NIGHTLY_DATE: ${{ inputs.nightly_date }}
+        run: |
+          if [[ -n "${INPUT_NIGHTLY_DATE}" ]]; then
+            if [[ ! "${INPUT_NIGHTLY_DATE}" =~ ^[0-9]{8}$ ]]; then
+              echo "::error::Invalid nightly_date '${INPUT_NIGHTLY_DATE}' (expected YYYYMMDD)."
+              exit 1
+            fi
+            NIGHTLY_DATE="${INPUT_NIGHTLY_DATE}"
+          else
+            NIGHTLY_DATE="$(TZ='America/Los_Angeles' date +%Y%m%d)"
+          fi
+          echo "nightly_date=${NIGHTLY_DATE}" >> "$GITHUB_OUTPUT"
+          echo "Using NIGHTLY_RELEASE_DATE=${NIGHTLY_DATE}"
+
   build_wheels:
     name: "Build Wheels - Python ${{ matrix.python-version }}"
-    runs-on: linux-x86-n2-16
+    needs: init
+    runs-on: linux-x86-n4-16
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     strategy:
       fail-fast: false # Allow other matrix jobs to continue if one fails
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Install Git LFS
@@ -35,7 +63,7 @@ jobs:
           git lfs install
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: 'recursive'
           lfs: true
@@ -47,10 +75,13 @@ jobs:
       - name: Set up cache keys and bazel output base.
         id: cache-keys
         shell: bash
+        env:
+          WORKFLOW_NAME: ${{ github.workflow }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           # The month is used as a cache-buster.
           CACHE_MONTH=$(TZ='America/Los_Angeles' date +%Y-%m)
-          CACHE_RESTORE_KEY_2="${{ github.workflow }}-${{ matrix.python-version }}-$CACHE_MONTH"
+          CACHE_RESTORE_KEY_2="${WORKFLOW_NAME}-${PYTHON_VERSION}-$CACHE_MONTH"
           echo "CACHE_RESTORE_KEY_2=$CACHE_RESTORE_KEY_2" >> "$GITHUB_OUTPUT"
 
           if [ -f "WORKSPACE" ]; then
@@ -82,9 +113,9 @@ jobs:
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-8)
           echo "BAZEL_OUTPUT_BASE=${HOME}/bazel-output-bases/w-$SHORT_SHA" >> "$GITHUB_ENV"
 
-      - name: Restore bazel cache
+      - name: Restore and save bazel cache
         id: bazel-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
         with:
           path: ~/.cache/bazel
           key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
@@ -95,10 +126,10 @@ jobs:
             ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_2 }}-
 
       - name: Check cache hit
+        env:
+          CACHE_HIT: ${{ steps.bazel-cache.outputs.cache-hit }}
         run: |
-          echo "Cache Hit: ${{ steps.bazel-cache.outputs.cache-hit }}"
-          echo "Cache Primary Key: ${{ steps.bazel-cache.outputs.cache-primary-key }}"
-          echo "Cache Matched Key: ${{ steps.bazel-cache.outputs.cache-matched-key }}"
+          echo "Cache Hit: ${CACHE_HIT}"
 
       - name: Set BAZEL_CONFIG_FLAGS for Cache
         shell: bash
@@ -109,14 +140,16 @@ jobs:
       - name: Build and generate wheel
         shell: bash
         env:
+          NIGHTLY_RELEASE_DATE: ${{ needs.init.outputs.nightly_date }}
           DOCKER_PYTHON_VERSION: ${{ matrix.python-version }}
           CUSTOM_BAZEL_FLAGS: "--config=release_cpu_linux"
-          USE_LOCAL_TF: "false"
           TEST_MANYLINUX_COMPLIANCE: "true"
           BAZEL_CONFIG_FLAGS: ${{ env.BAZEL_CONFIG_FLAGS }}
-          BUILD_CONVERTER: ${{ inputs.build_converter }}
+          # Pin the SDK sdists to today's nightly/archive/litert_prebuilts_<date>.zip
+          # (URL + SHA-256). If it is not on GCS within an hour, the SDK sdists
+          # are skipped and only the wheels are published.
+          LITERT_PREBUILTS_PIN: "required"
         run: |
-          export NIGHTLY_RELEASE_DATE=$(TZ='America/Los_Angeles' date +%Y%m%d)
           export CI_BUILD_PYTHON="python${DOCKER_PYTHON_VERSION}"
           export HERMETIC_PYTHON_VERSION="${DOCKER_PYTHON_VERSION}"
           chmod +x configure.py
@@ -145,46 +178,156 @@ jobs:
           find $(pwd)/dist -type f
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: lite-rt-artifacts-py${{ matrix.python-version }}-${{ github.run_id }}
           path: |
             dist/*.whl
             dist/*.tar.gz
 
-      - name: Save bazel cache
-        uses: actions/cache/save@v4
-        if: always()
-        with:
-          path: ~/.cache/bazel
-          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
-
   upload-to-pypi:
     name: "Upload Nightly Wheels to PyPI"
     runs-on: ubuntu-latest
-    needs: build_wheels
-    if: success() && github.ref == 'refs/heads/main'
+    needs: [init, build_wheels]
+    # Publish any passing wheels and pinned SDK sdists even if one Python
+    # version flakes (the workflow run still reports failure).
+    if: always() && !cancelled() && needs.init.result == 'success' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: "3.12"
 
       - name: Install twine
-        run: python -m pip install twine
+        run: python -m pip install --upgrade twine
 
       - name: Download all wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           pattern: lite-rt-artifacts-*
           path: dist
           merge-multiple: true
 
       - name: List downloaded wheels
-        run: ls -R dist
+        shell: bash
+        run: |
+          if [[ ! -d dist ]] || [[ -z "$(ls -A dist)" ]]; then
+            echo "::error::No wheel or sdist artifacts were produced by build_wheels."
+            exit 1
+          fi
+          ls -laR dist
 
-      - name: Upload to PyPI
+      - name: Refuse unpinned SDK sdists
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for sdist in dist/ai_edge_litert_sdk_*.tar.gz; do
+            if ! tar -xzOf "${sdist}" --wildcards '*/setup.py' | grep -q '^_LITERT_PREBUILTS_PIN = {'; then
+              echo "::error::${sdist} has no pinned LiteRT prebuilts; not publishing it."
+              rm -f "${sdist}"
+            fi
+          done
+
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+
+      - name: Stage distributions to OSS Exit Gate and upload manifest
         env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_UPLOAD_TOKEN }}
-        run: twine upload --skip-existing --non-interactive --verbose dist/*.whl dist/*.tar.gz
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          python3 - <<'PY'
+          import email
+          import glob
+          import json
+          import re
+          import subprocess
+          import tarfile
+          import zipfile
+
+          files = sorted(glob.glob("dist/*.whl") + glob.glob("dist/*.tar.gz"))
+          assert files, "No distributions found in dist/"
+
+          seen = sorted({
+              (
+                  re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower(),
+                  msg["Version"].strip(),
+              )
+              for p in files
+              for msg in [
+                  email.message_from_bytes(
+                      zipfile.ZipFile(p).read(
+                          next(n for n in zipfile.ZipFile(p).namelist() if n.endswith(".dist-info/METADATA"))
+                      )
+                      if p.endswith(".whl")
+                      else tarfile.open(p).extractfile(
+                          next(m for m in tarfile.open(p).getmembers() if m.name.endswith("/PKG-INFO") or m.name == "PKG-INFO")
+                      ).read()
+                  )
+              ]
+          })
+
+          for pkg_name, pkg_ver in seen:
+              desc = subprocess.run(
+                  [
+                      "gcloud", "artifacts", "versions", "describe", pkg_ver,
+                      f"--package={pkg_name}",
+                      "--project=oss-exit-gate-prod",
+                      "--location=us",
+                      "--repository=litert--pypi",
+                      "--format=value(name)",
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              if desc.returncode == 0:
+                  subprocess.run(
+                      [
+                          "gcloud", "artifacts", "versions", "delete", pkg_ver,
+                          f"--package={pkg_name}",
+                          "--project=oss-exit-gate-prod",
+                          "--location=us",
+                          "--repository=litert--pypi",
+                          "--quiet",
+                      ],
+                      check=True,
+                  )
+              elif not re.search(r"NOT_FOUND|not.found|404", desc.stderr, re.I):
+                  raise RuntimeError(desc.stderr)
+
+          manifest = {
+              "publish_all": False,
+              "publishing_groups": [
+                  {
+                      "packages": [
+                          {"name": name, "version": ver}
+                          for name, ver in seen
+                      ]
+                  }
+              ],
+          }
+          with open("manifest.json", "w") as fh:
+              json.dump(manifest, fh, indent=2)
+          PY
+
+          TWINE_PASSWORD="$(gcloud auth print-access-token)"
+          python -m twine upload \
+            --repository-url "https://us-python.pkg.dev/oss-exit-gate-prod/litert--pypi/" \
+            -u oauth2accesstoken \
+            -p "${TWINE_PASSWORD}" \
+            --non-interactive \
+            --verbose \
+            dist/*.whl dist/*.tar.gz
+
+          gcloud storage cp manifest.json \
+            "gs://oss-exit-gate-prod-projects-bucket/litert/pypi/manifests/manifest-nightly-${RUN_ID}-${RUN_ATTEMPT}.json"

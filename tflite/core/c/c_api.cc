@@ -30,7 +30,6 @@ limitations under the License.
 #include "tflite/core/api/error_reporter.h"
 #include "tflite/core/api/op_resolver.h"
 #include "tflite/core/c/c_api_types.h"
-#include "tflite/core/create_op_resolver.h"
 #include "tflite/core/interpreter.h"
 #include "tflite/core/interpreter_builder.h"
 #include "tflite/core/model_builder.h"
@@ -165,15 +164,6 @@ static void InitTfLiteRegistration(TfLiteRegistration* registration,
   registration->registration_external = registration_external;
 }
 
-TfLiteInterpreter* TfLiteInterpreterCreate(
-    const TfLiteModel* model,
-    const TfLiteInterpreterOptions* optional_options) {
-  std::unique_ptr<tflite::MutableOpResolver> resolver =
-      tflite::CreateOpResolver();
-  return tflite::internal::InterpreterCreateWithOpResolver(
-      model, optional_options, resolver.get());
-}
-
 void TfLiteInterpreterDelete(TfLiteInterpreter* interpreter) {
   delete interpreter;
 }
@@ -287,7 +277,6 @@ TfLiteStatus TfLiteTensorCopyToBuffer(const TfLiteTensor* tensor,
   return kTfLiteOk;
 }
 
-// LINT.ThenChange(//tflite/experimental/examples/unity/TensorFlowLitePlugin/Assets/TensorFlowLite/SDK/Scripts/Interpreter.cs)
 
 int32_t TfLiteInterpreterGetSignatureCount(
     const TfLiteInterpreter* interpreter) {

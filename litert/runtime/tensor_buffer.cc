@@ -20,12 +20,12 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "litert/c/litert_event_type.h"
 #include "litert/c/litert_opencl_types.h"
 
 #ifndef LITERT_DISABLE_CPU
@@ -33,13 +33,12 @@
 #else
 #define XNN_EXTRA_BYTES 16
 #endif
-#include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/base/attributes.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
-#include "litert/c/internal/litert_tensor_buffer_registry.h"
-#include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
-#include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/c/litert_webgpu_types.h"
@@ -50,12 +49,7 @@
 #include "litert/core/util/tensor_type_util.h"
 #include "litert/runtime/custom_buffer.h"
 #include "litert/runtime/event.h"
-#include "litert/runtime/tensor_buffer_registry.h"
 
-#if LITERT_HAS_OPENCL_SUPPORT
-#include "litert/runtime/open_cl_memory.h"
-#include <CL/cl.h>
-#endif  // LITERT_HAS_OPENCL_SUPPORT
 
 #if LITERT_HAS_OPENGL_SUPPORT
 #include "litert/c/litert_gl_types.h"
@@ -94,6 +88,20 @@ void Copy(size_t array_size, const T* array, std::vector<T>& vec) {
 // in another function.
 void FreeHostMemory(void* ptr) { litert_aligned_free(ptr); }
 
+// Returns the packed byte size of a tensor.
+//
+// Preserve the legacy temporary scalar/reduction placeholder (rank 1,
+// dimension 0), including its element-type validation bypass. Ordinary empty
+// tensors are handled by the common size utility.
+Expected<size_t> GetNumPackedBytesAllowEmptyScalar(
+    const LiteRtRankedTensorType& tensor_type) {
+  // Bypass for special temporary scalar buffer (rank 1, dim 0).
+  if (tensor_type.layout.rank == 1 && tensor_type.layout.dimensions[0] == 0) {
+    return 0;
+  }
+  return litert::internal::GetNumPackedBytes(tensor_type);
+}
+
 }  // namespace
 
 // C API defined in environment.cc to workaround Windows build issue.
@@ -126,12 +134,16 @@ LiteRtTensorBufferT::LiteRtTensorBufferT(
   if (tensor_type_.layout.has_strides) {
     Copy(tensor_type_.layout.rank, tensor_type_.layout.strides, strides_);
   }
-  auto packed_size = litert::internal::GetNumPackedBytes(tensor_type_);
-  if (!packed_size) {
-    packed_buffer_size_ = 0;
-    LITERT_LOG(LITERT_ERROR, "Failed to get num packed bytes");
+  if (tensor_type_.element_type == kLiteRtElementTypeTfString) {
+    packed_buffer_size_ = buffer_size;
   } else {
-    packed_buffer_size_ = *packed_size;
+    auto packed_size = GetNumPackedBytesAllowEmptyScalar(tensor_type_);
+    if (!packed_size) {
+      packed_buffer_size_ = 0;
+      LITERT_LOG(LITERT_ERROR, "Failed to get num packed bytes");
+    } else {
+      packed_buffer_size_ = *packed_size;
+    }
   }
 // Our Emscripten builds process this as an error rather than a debug log, so
 // disabling for web platform temporarily to avoid breakages.
@@ -141,7 +153,7 @@ LiteRtTensorBufferT::LiteRtTensorBufferT(
 #endif  // __EMSCRIPTEN__
 }
 
-LiteRtTensorBufferT::~LiteRtTensorBufferT() {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI LiteRtTensorBufferT::~LiteRtTensorBufferT() {
 #ifndef __EMSCRIPTEN__
   LITERT_LOG(LITERT_DEBUG, "Destroying tensor buffer %p of type %s", this,
              BufferTypeToString(buffer_type_).data());
@@ -264,8 +276,7 @@ LiteRtTensorBufferT::CreateManagedOnHostMemory(
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "Failed to allocate aligned memory");
   }
-  std::memset(static_cast<uint8_t*>(host_memory_ptr) + buffer_size, 0,
-              XNN_EXTRA_BYTES);
+  std::memset(host_memory_ptr, 0, buffer_size + XNN_EXTRA_BYTES);
 
   LiteRtHostMemoryDeallocator deallocator = FreeHostMemory;
   LITERT_ASSIGN_OR_RETURN(
@@ -284,6 +295,10 @@ Expected<LiteRtTensorBufferT::Ptr> LiteRtTensorBufferT::CreateFromAhwb(
     LiteRtAhwbDeallocator deallocator) {
   LITERT_ASSIGN_OR_RETURN(size_t buffer_size,
                           litert::internal::AhwbBuffer::GetSize(ahwb));
+  if (deallocator == nullptr) {
+    litert::internal::AndroidHardwareBufferWrapper::Instance().Acquire(ahwb);
+    deallocator = litert::internal::AhwbBuffer::Free;
+  }
 
   Ptr tensor_buffer(new LiteRtTensorBufferT(
       env, tensor_type, kLiteRtTensorBufferTypeAhwb, buffer_size, ahwb_offset));
@@ -438,13 +453,31 @@ LiteRtTensorBufferT::CreateManagedFastRpcBuffer(
 }
 #endif  // LITERT_HAS_FASTRPC_SUPPORT
 
+Expected<LiteRtTensorBufferT::Ptr> LiteRtTensorBufferT::CreateFromCustomHandle(
+    LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
+    LiteRtTensorBufferType buffer_type, HwMemoryHandle handle,
+    size_t buffer_size) {
+  LITERT_ASSIGN_OR_RETURN(size_t packed_size,
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
+  LITERT_ASSIGN_OR_RETURN(
+      auto custom_buffer,
+      litert::internal::CustomBuffer::Wrap(env, tensor_type, buffer_type,
+                                           handle, buffer_size, packed_size));
+
+  Ptr tensor_buffer(
+      new LiteRtTensorBufferT(env, tensor_type, buffer_type, buffer_size));
+  tensor_buffer->buffer_.emplace<litert::internal::CustomBuffer>(
+      std::move(custom_buffer));
+  return tensor_buffer;
+}
+
 #if LITERT_HAS_OPENCL_SUPPORT
 Expected<LiteRtTensorBufferT::Ptr> LiteRtTensorBufferT::CreateFromOpenClMemory(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     LiteRtTensorBufferType buffer_type, LiteRtClMem buffer,
     size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   LITERT_ASSIGN_OR_RETURN(
       auto custom_buffer,
       litert::internal::CustomBuffer::Wrap(env, tensor_type, buffer_type,
@@ -462,7 +495,7 @@ LiteRtTensorBufferT::CreateManagedOpenClMemory(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     LiteRtTensorBufferType buffer_type, size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   auto buffer = litert::internal::CustomBuffer::Alloc(
       env, tensor_type, buffer_type, buffer_size, packed_size);
   if (!buffer) {
@@ -483,7 +516,7 @@ Expected<LiteRtTensorBufferT::Ptr> LiteRtTensorBufferT::CreateFromWebGpuBuffer(
     LiteRtTensorBufferType buffer_type, LiteRtWGPUBuffer buffer,
     size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   LITERT_ASSIGN_OR_RETURN(
       litert::internal::CustomBuffer custom_buffer,
       litert::internal::CustomBuffer::Wrap(env, tensor_type, buffer_type,
@@ -501,7 +534,7 @@ Expected<LiteRtTensorBufferT::Ptr> LiteRtTensorBufferT::CreateFromWebGpuTexture(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     void* texture, size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   LITERT_ASSIGN_OR_RETURN(
       litert::internal::CustomBuffer custom_buffer,
       litert::internal::CustomBuffer::Wrap(env, tensor_type,
@@ -522,7 +555,7 @@ LiteRtTensorBufferT::CreateManagedWebGpuBuffer(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     LiteRtTensorBufferType buffer_type, size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   auto buffer = litert::internal::CustomBuffer::Alloc(
       env, tensor_type, buffer_type, buffer_size, packed_size);
   if (!buffer) {
@@ -543,7 +576,7 @@ LiteRtTensorBufferT::CreateManagedMetalMemory(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     LiteRtTensorBufferType buffer_type, size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   auto buffer = litert::internal::CustomBuffer::Alloc(
       env, tensor_type, buffer_type, buffer_size, packed_size);
   if (!buffer) {
@@ -563,7 +596,7 @@ LiteRtTensorBufferT::CreateManagedVulkanMemory(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     LiteRtTensorBufferType buffer_type, size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(auto packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   auto buffer = litert::internal::CustomBuffer::Alloc(
       env, tensor_type, buffer_type, buffer_size, packed_size);
   if (!buffer) {
@@ -625,7 +658,7 @@ Expected<LiteRtTensorBufferT::Ptr> LiteRtTensorBufferT::CreateFromMetalMemory(
     LiteRtTensorBufferType buffer_type, void* metal_buffer,
     size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   // Use CustomBuffer::Wrap to create a non-owning wrapper
   LITERT_ASSIGN_OR_RETURN(litert::internal::CustomBuffer custom_buffer,
                           litert::internal::CustomBuffer::Wrap(
@@ -646,7 +679,7 @@ LiteRtTensorBufferT::CreateManagedCustomTensorBuffer(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     LiteRtTensorBufferType buffer_type, size_t buffer_size) {
   LITERT_ASSIGN_OR_RETURN(size_t packed_size,
-                          litert::internal::GetNumPackedBytes(tensor_type));
+                          GetNumPackedBytesAllowEmptyScalar(tensor_type));
   auto buffer = litert::internal::CustomBuffer::Alloc(
       env, tensor_type, buffer_type, buffer_size, packed_size);
   if (!buffer) {
@@ -777,27 +810,43 @@ Expected<void> LiteRtTensorBufferT::IsValid() {
 
   // Check for static dimensions.
   for (auto i = 0; i < tensor_type_.layout.rank; ++i) {
-    if (tensor_type_.layout.dimensions[i] <= 0) {
+    if (tensor_type_.layout.dimensions[i] < 0) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                         "TensorBuffer must have all static dimensions");
     }
   }
 
   // Check for valid offset.
-  if (buffer_offset() >= buffer_size()) {
+  if (buffer_offset() > buffer_size()) {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "Invalid buffer offset");
   }
 
   // Check for sufficient size.
-  if (auto num_bytes = litert::internal::GetNumPackedBytes(tensor_type_);
-      !num_bytes) {
-    return Unexpected(num_bytes.Error());
-  } else if (*num_bytes > buffer_size() - buffer_offset()) {
-    const std::string error_message = absl::StrFormat(
-        "Insufficient buffer size: Required %d bytes, actual size %d bytes",
-        *num_bytes, buffer_size() - buffer_offset());
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure, error_message);
+  if (tensor_type_.element_type == kLiteRtElementTypeTfString) {
+    auto num_elements = litert::internal::GetNumElements(tensor_type_);
+    if (!num_elements) {
+      return Unexpected(num_elements.Error());
+    }
+    size_t min_required_bytes =
+        sizeof(int32_t) + sizeof(int32_t) * (*num_elements + 1);
+    if (min_required_bytes > buffer_size() - buffer_offset()) {
+      const std::string error_message = absl::StrCat(
+          "Insufficient buffer size for TfString: Required at least ",
+          min_required_bytes, " bytes, actual size ",
+          buffer_size() - buffer_offset(), " bytes");
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure, error_message);
+    }
+  } else {
+    if (auto num_bytes = litert::internal::GetNumPackedBytes(tensor_type_);
+        !num_bytes) {
+      return Unexpected(num_bytes.Error());
+    } else if (*num_bytes > buffer_size() - buffer_offset()) {
+      const std::string error_message = absl::StrCat(
+          "Insufficient buffer size: Required ", *num_bytes,
+          " bytes, actual size ", buffer_size() - buffer_offset(), " bytes");
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure, error_message);
+    }
   }
 
   // Check for proper alignment.
@@ -822,9 +871,9 @@ Expected<void*> LiteRtTensorBufferT::GetHostBuffer() {
   }
   return Unexpected(
       kLiteRtStatusErrorRuntimeFailure,
-      absl::StrFormat("Cannot get %s buffer from %s tensor buffer",
-                      BufferTypeToString(kLiteRtTensorBufferTypeHostMemory),
-                      BufferTypeToString(buffer_type_)));
+      absl::StrCat(
+          "Cannot get ", BufferTypeToString(kLiteRtTensorBufferTypeHostMemory),
+          " buffer from ", BufferTypeToString(buffer_type_), " tensor buffer"));
 }
 
 Expected<AHardwareBuffer*> LiteRtTensorBufferT::GetAhwbBuffer() {
@@ -833,9 +882,9 @@ Expected<AHardwareBuffer*> LiteRtTensorBufferT::GetAhwbBuffer() {
   }
   return Unexpected(
       kLiteRtStatusErrorRuntimeFailure,
-      absl::StrFormat("Cannot get %s buffer from %s tensor buffer",
-                      BufferTypeToString(kLiteRtTensorBufferTypeAhwb),
-                      BufferTypeToString(buffer_type_)));
+      absl::StrCat(
+          "Cannot get ", BufferTypeToString(kLiteRtTensorBufferTypeAhwb),
+          " buffer from ", BufferTypeToString(buffer_type_), " tensor buffer"));
 }
 
 Expected<std::pair<void*, int>> LiteRtTensorBufferT::GetIonBuffer() {
@@ -845,9 +894,9 @@ Expected<std::pair<void*, int>> LiteRtTensorBufferT::GetIonBuffer() {
   }
   return Unexpected(
       kLiteRtStatusErrorRuntimeFailure,
-      absl::StrFormat("Cannot get %s buffer from %s tensor buffer",
-                      BufferTypeToString(kLiteRtTensorBufferTypeIon),
-                      BufferTypeToString(buffer_type_)));
+      absl::StrCat(
+          "Cannot get ", BufferTypeToString(kLiteRtTensorBufferTypeIon),
+          " buffer from ", BufferTypeToString(buffer_type_), " tensor buffer"));
 }
 
 Expected<std::pair<void*, int>> LiteRtTensorBufferT::GetDmaBufBuffer() {
@@ -857,9 +906,9 @@ Expected<std::pair<void*, int>> LiteRtTensorBufferT::GetDmaBufBuffer() {
   }
   return Unexpected(
       kLiteRtStatusErrorRuntimeFailure,
-      absl::StrFormat("Cannot get %s buffer from %s tensor buffer",
-                      BufferTypeToString(kLiteRtTensorBufferTypeDmaBuf),
-                      BufferTypeToString(buffer_type_)));
+      absl::StrCat(
+          "Cannot get ", BufferTypeToString(kLiteRtTensorBufferTypeDmaBuf),
+          " buffer from ", BufferTypeToString(buffer_type_), " tensor buffer"));
 }
 
 Expected<std::pair<void*, int>> LiteRtTensorBufferT::GetFastRpcBuffer() {
@@ -870,9 +919,9 @@ Expected<std::pair<void*, int>> LiteRtTensorBufferT::GetFastRpcBuffer() {
 
   return Unexpected(
       kLiteRtStatusErrorRuntimeFailure,
-      absl::StrFormat("Cannot get %s buffer from %s tensor buffer",
-                      BufferTypeToString(kLiteRtTensorBufferTypeFastRpc),
-                      BufferTypeToString(buffer_type_)));
+      absl::StrCat(
+          "Cannot get ", BufferTypeToString(kLiteRtTensorBufferTypeFastRpc),
+          " buffer from ", BufferTypeToString(buffer_type_), " tensor buffer"));
 }
 
 #if LITERT_HAS_OPENCL_SUPPORT
@@ -919,9 +968,9 @@ Expected<litert::internal::GlBuffer*> LiteRtTensorBufferT::GetGlBuffer() {
 
   return Unexpected(
       kLiteRtStatusErrorRuntimeFailure,
-      absl::StrFormat("Cannot get %s buffer from %s tensor buffer",
-                      BufferTypeToString(kLiteRtTensorBufferTypeGlBuffer),
-                      BufferTypeToString(buffer_type_)));
+      absl::StrCat(
+          "Cannot get ", BufferTypeToString(kLiteRtTensorBufferTypeGlBuffer),
+          " buffer from ", BufferTypeToString(buffer_type_), " tensor buffer"));
 }
 #endif  // LITERT_HAS_OPENGL_SUPPORT
 
@@ -1016,10 +1065,13 @@ Expected<void*> LiteRtTensorBufferT::Lock(LiteRtTensorBufferLockMode mode) {
                          Unexpected(kLiteRtStatusErrorRuntimeFailure,
                                     "Tensor buffer is already locked."));
   is_locked_ = true;
+  lock_mode_ = mode;
   if (event_ != nullptr) {
     // Only AHWB supports waiting on an input sync fence when locking the
-    // buffer. For all other buffer types we wait here.
-    if (buffer_type() != kLiteRtTensorBufferTypeAhwb) {
+    // buffer. For all other buffer types and non-sync-fence events we wait
+    // here.
+    if (buffer_type() != kLiteRtTensorBufferTypeAhwb ||
+        event_->type != LiteRtEventTypeSyncFenceFd) {
       LITERT_RETURN_IF_ERROR(event_->Wait(/*timeout_in_ms=*/-1));
     }
   }
@@ -1033,10 +1085,13 @@ Expected<void*> LiteRtTensorBufferT::Lock(LiteRtTensorBufferLockMode mode) {
 #if LITERT_HAS_AHWB_SUPPORT
       LITERT_ASSIGN_OR_ABORT(auto ahwb_buffer, GetAhwbBuffer());
       return litert::internal::AhwbBuffer::Lock(
-          ahwb_buffer, event_ != nullptr ? event_.get() : nullptr);
+          ahwb_buffer, (event_ != nullptr &&
+                        event_->type == LiteRtEventTypeSyncFenceFd)
+                           ? event_.get()
+                           : nullptr);
 #else
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                        "AHardwareBuffer is not supported");
+                         "AHardwareBuffer is not supported");
 #endif
     }
     case kLiteRtTensorBufferTypeIon: {
@@ -1045,6 +1100,10 @@ Expected<void*> LiteRtTensorBufferT::Lock(LiteRtTensorBufferLockMode mode) {
     }
     case kLiteRtTensorBufferTypeDmaBuf: {
       LITERT_ASSIGN_OR_ABORT(auto dma_buffer, GetDmaBufBuffer());
+#if LITERT_HAS_DMABUF_SUPPORT
+      LITERT_RETURN_IF_ERROR(
+          ::litert::internal::DmaBufBuffer::Lock(dma_buffer.second, mode));
+#endif
       return dma_buffer.first;
     }
     case kLiteRtTensorBufferTypeFastRpc: {
@@ -1055,7 +1114,7 @@ Expected<void*> LiteRtTensorBufferT::Lock(LiteRtTensorBufferLockMode mode) {
 #if LITERT_HAS_OPENGL_SUPPORT
       LITERT_ASSIGN_OR_RETURN(auto gl_buffer, GetGlBuffer());
       LITERT_ASSIGN_OR_RETURN(float* const host_memory_ptr,
-                              gl_buffer->Lock<float>());
+                              gl_buffer->Lock<float>(mode));
       return host_memory_ptr;
 #else
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
@@ -1160,9 +1219,17 @@ Expected<void> LiteRtTensorBufferT::Unlock() {
       LITERT_ASSIGN_OR_RETURN(auto custom_buffer, GetCustomBuffer());
       return custom_buffer->Unlock();
     }
+    case kLiteRtTensorBufferTypeDmaBuf: {
+#if LITERT_HAS_DMABUF_SUPPORT
+      LITERT_ASSIGN_OR_ABORT(auto dma_buffer, GetDmaBufBuffer());
+      return ::litert::internal::DmaBufBuffer::Unlock(dma_buffer.second,
+                                                      lock_mode_);
+#else
+      return {};
+#endif
+    }
     case kLiteRtTensorBufferTypeHostMemory:
     case kLiteRtTensorBufferTypeIon:
-    case kLiteRtTensorBufferTypeDmaBuf:
     case kLiteRtTensorBufferTypeFastRpc:
     case kLiteRtTensorBufferTypeGlTexture:
     case kLiteRtTensorBufferTypeUnknown:
@@ -1208,7 +1275,12 @@ Expected<void> LiteRtTensorBufferT::Clear() {
       LITERT_ASSIGN_OR_RETURN(auto custom_buffer, GetCustomBuffer());
       return custom_buffer->Clear();
     }
-    case kLiteRtTensorBufferTypeHostMemory:
+    case kLiteRtTensorBufferTypeHostMemory: {
+      LITERT_ASSIGN_OR_RETURN(void* host_mem_addr,
+                              Lock(kLiteRtTensorBufferLockModeWrite));
+      std::memset(host_mem_addr, 0, packed_buffer_size());
+      return Unlock();
+    }
     case kLiteRtTensorBufferTypeAhwb:
     case kLiteRtTensorBufferTypeIon:
     case kLiteRtTensorBufferTypeDmaBuf:
@@ -1217,6 +1289,10 @@ Expected<void> LiteRtTensorBufferT::Clear() {
     case kLiteRtTensorBufferTypeGlTexture:
     case kLiteRtTensorBufferTypeUnknown:
     default: {
+      if (IsUserCustomBuffer(buffer_type())) {
+        LITERT_ASSIGN_OR_RETURN(auto custom_buffer, GetCustomBuffer());
+        return custom_buffer->Clear();
+      }
       return Unexpected(kLiteRtStatusErrorUnsupported,
                         "Buffer type does not support clearing");
     }

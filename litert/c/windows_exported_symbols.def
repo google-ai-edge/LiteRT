@@ -15,15 +15,17 @@
 ; Exports symbols from C API DLL or executables when C API is statically linked.
 ; The list of symbols here doesn't cover all symbols of C API, but added as
 ; needed when linker fails to find symbols. Currently, they are used by
-; litert_lm_main.exe when --define=litert_link_capi_so=true and by
+; litert_lm_main.exe when --define=litert_runtime_link_mode=dynamic and by
 ; libLiteRtWebGpuAccelerator.dll when --define=resolve_symbols_from_exec=true.
 
 EXPORTS
+  kLiteRtRuntimeBuiltin DATA
   LiteRtAddCustomOpKernelOption
   LiteRtAddEnvironmentOptions
   LiteRtAddExternalTensorBinding
   LiteRtAddModelMetadata
   LiteRtAddOpaqueOptions
+  LiteRtAppendMetric
   LiteRtAppendOpaqueOptions
   LiteRtBuilderBuildAddOpOption
   LiteRtBuilderBuildAveragePool2dOpOption
@@ -31,6 +33,7 @@ EXPORTS
   LiteRtBuilderBuildConcatenationOpOption
   LiteRtBuilderBuildConv2dOpOption
   LiteRtBuilderBuildConv3dOpOption
+  LiteRtBuilderBuildConv3dTransposeOpOption
   LiteRtBuilderBuildCumsumOpOption
   LiteRtBuilderBuildDepthToSpaceOpOption
   LiteRtBuilderBuildDepthwiseConv2dOpOption
@@ -45,6 +48,7 @@ EXPORTS
   LiteRtBuilderBuildMirrorPadOpOption
   LiteRtBuilderBuildMulOpOption
   LiteRtBuilderBuildOp
+  LiteRtBuilderBuildOneHotOpOption
   LiteRtBuilderBuildPackOpOption
   LiteRtBuilderBuildReduceAllOpOption
   LiteRtBuilderBuildReduceAnyOpOption
@@ -56,6 +60,7 @@ EXPORTS
   LiteRtBuilderBuildSoftmaxOpOption
   LiteRtBuilderBuildSpaceToDepthOpOption
   LiteRtBuilderBuildSplitOpOption
+  LiteRtBuilderBuildSplitVOpOption
   LiteRtBuilderBuildSqueezeOpOption
   LiteRtBuilderBuildStridedSliceOpOption
   LiteRtBuilderBuildSubOpOption
@@ -65,13 +70,18 @@ EXPORTS
   LiteRtBuilderBuildUnpackOpOption
   LiteRtBuilderBuildWeights
   LiteRtBuilderEraseOp
+  LiteRtBuilderIsSubgraphOutput
+  LiteRtBuilderSetOpInput
   LiteRtClearTensorBuffer
   LiteRtClearTensorBufferEvent
   LiteRtCompiledModelClearErrors
+  LiteRtCompiledModelGetDelegationMetrics
   LiteRtCompiledModelGetDispatchAnnotation
   LiteRtCompiledModelGetErrorMessages
   LiteRtCompiledModelGetProfiler
   LiteRtCompiledModelIsFullyAccelerated
+  LiteRtCompiledModelIsNonCpuFullyAccelerated
+  LiteRtCompiledModelRegisterTensorBuffer
   LiteRtCompiledModelRemoveDispatchAnnotation
   LiteRtCompiledModelReportError
   LiteRtCompiledModelResizeInputTensor
@@ -80,6 +90,7 @@ EXPORTS
   LiteRtCompiledModelSetSchedulingInfo
   LiteRtCompiledModelStartMetricsCollection
   LiteRtCompiledModelStopMetricsCollection
+  LiteRtCompiledModelUnregisterTensorBuffer
   LiteRtCreateAccelerator
   LiteRtCreateCompiledModel
   LiteRtCreateEnvironment
@@ -95,7 +106,9 @@ EXPORTS
   LiteRtCreateModelFromFile
   LiteRtCreateOpaqueOptions
   LiteRtCreateOptions
+  LiteRtCreateProfiler
   LiteRtCreateTensorBufferFromAhwb
+  LiteRtCreateTensorBufferFromCustomHandle
   LiteRtCreateTensorBufferFromDmaBufBuffer
   LiteRtCreateTensorBufferFromFastRpcBuffer
   LiteRtCreateTensorBufferFromGlBuffer
@@ -116,6 +129,7 @@ EXPORTS
   LiteRtDestroyModel
   LiteRtDestroyOpaqueOptions
   LiteRtDestroyOptions
+  LiteRtDestroyProfiler
   LiteRtDestroyTensorBuffer
   LiteRtDestroyTensorBufferRequirements
   LiteRtDupFdEvent
@@ -133,6 +147,10 @@ EXPORTS
   LiteRtExternalLiteRtBufferContextUnregisterTensorBuffer
   LiteRtFindOpaqueOptionsData
   LiteRtFullyConnectedGetQuantizedBiasTypeOption
+  LiteRtGetAcceleratorDelegationMetricsDelegatedNodeCount
+  LiteRtGetAcceleratorDelegationMetricsHardwareType
+  LiteRtGetAcceleratorDelegationMetricsName
+  LiteRtGetAcceleratorDelegationMetricsPartitionCount
   LiteRtGetAcceleratorEnvironment
   LiteRtGetAddFusedActivationOption
   LiteRtGetAveragePool2dFilterHeightOption
@@ -145,8 +163,10 @@ EXPORTS
   LiteRtGetBatchMatmulAdjYOption
   LiteRtGetBatchMatmulAsymmetricQuantizeInputOption
   LiteRtGetBlockWiseQuantization
+  LiteRtGetCompiledModelEnvironment
   LiteRtGetCompiledModelInputBufferRequirements
   LiteRtGetCompiledModelInputTensorLayout
+  LiteRtGetCompiledModelLastInferenceDuration
   LiteRtGetCompiledModelOutputBufferRequirements
   LiteRtGetCompiledModelOutputTensorLayouts
   LiteRtGetConcatenationAxisOption
@@ -165,8 +185,18 @@ EXPORTS
   LiteRtGetConv3dStrideDOption
   LiteRtGetConv3dStrideHOption
   LiteRtGetConv3dStrideWOption
+  LiteRtGetConv3dTransposeDilationDOption
+  LiteRtGetConv3dTransposeDilationHOption
+  LiteRtGetConv3dTransposeDilationWOption
+  LiteRtGetConv3dTransposeFusedActivationOption
+  LiteRtGetConv3dTransposePaddingOption
+  LiteRtGetConv3dTransposeStrideDOption
+  LiteRtGetConv3dTransposeStrideHOption
+  LiteRtGetConv3dTransposeStrideWOption
   LiteRtGetCumsumExclusiveOption
   LiteRtGetCumsumReverseOption
+  LiteRtGetDelegationMetricsAccelerator
+  LiteRtGetDelegationMetricsTotalNodeCount
   LiteRtGetDepthToSpaceBlockSizeOption
   LiteRtGetDepthwiseConv2dDepthMultiplierOption
   LiteRtGetDepthwiseConv2dDilationHOption
@@ -198,6 +228,10 @@ EXPORTS
   LiteRtGetL2Pool2dStrideHOption
   LiteRtGetL2Pool2dStrideWOption
   LiteRtGetLeakyReluAlphaOption
+  LiteRtGetLocalResponseNormalizationAlphaOption
+  LiteRtGetLocalResponseNormalizationBetaOption
+  LiteRtGetLocalResponseNormalizationBiasOption
+  LiteRtGetLocalResponseNormalizationRadiusOption
   LiteRtGetMainModelSubgraphIndex
   LiteRtGetMaxPool2dFilterHeightOption
   LiteRtGetMaxPool2dFilterWidthOption
@@ -213,11 +247,13 @@ EXPORTS
   LiteRtGetModelSubgraph
   LiteRtGetMulFusedActivationOption
   LiteRtGetNextOpaqueOptions
+  LiteRtGetNumDelegationMetricsAccelerators
   LiteRtGetNumMetrics
   LiteRtGetNumModelSignatures
   LiteRtGetNumModelSubgraphs
   LiteRtGetNumOpInputs
   LiteRtGetNumOpOutputs
+  LiteRtGetNumProfilerEvents
   LiteRtGetNumSignatureInputs
   LiteRtGetNumSignatureOutputs
   LiteRtGetNumSubgraphInputs
@@ -238,6 +274,8 @@ EXPORTS
   LiteRtGetPackValuesCountOption
   LiteRtGetPerChannelQuantization
   LiteRtGetPerTensorQuantization
+  LiteRtGetProfileSummary
+  LiteRtGetProfilerEvents
   LiteRtGetQuantizationTypeId
   LiteRtGetRankedTensorType
   LiteRtGetReduceAllKeepDimsOption
@@ -249,6 +287,7 @@ EXPORTS
   LiteRtGetResizeBilinearHalfPixelCenterOption
   LiteRtGetResizeNearestNeighborAlignCornersOption
   LiteRtGetResizeNearestNeighborHalfPixelCenterOption
+  LiteRtGetRuntimeAbiVersion
   LiteRtGetSHLOCompositeOpAttributes
   LiteRtGetSHLOCompositeOpDecompositionSubgraphIndex
   LiteRtGetSHLOCompositeOpName
@@ -264,6 +303,7 @@ EXPORTS
   LiteRtGetSoftmaxBetaOption
   LiteRtGetSpaceToDepthBlockSizeOption
   LiteRtGetSplitNumSplitsOption
+  LiteRtGetSplitVNumSplitsOption
   LiteRtGetSqueezeDimsOption
   LiteRtGetStridedSliceBeginMaskOption
   LiteRtGetStridedSliceEllipsisMaskOption
@@ -303,6 +343,7 @@ EXPORTS
   LiteRtGetTensorDefiningOp
   LiteRtGetTensorIndex
   LiteRtGetTensorName
+  LiteRtGetTensorSubgraph
   LiteRtGetTensorTypeId
   LiteRtGetTensorUse
   LiteRtGetTensorWeights
@@ -324,6 +365,7 @@ EXPORTS
   LiteRtPushOp
   LiteRtRegisterAccelerator
   LiteRtRegisterTensorBufferHandlers
+  LiteRtResetProfiler
   LiteRtRunCompiledModel
   LiteRtRunCompiledModelAsync
   LiteRtRunCompiledModelAsyncWithOptions
@@ -340,9 +382,13 @@ EXPORTS
   LiteRtSetDelegateFunction
   LiteRtSetIsAcceleratorDelegateResponsibleForJitCompilation
   LiteRtSetOpaqueOptionsHash
+  LiteRtSetOpResolverOption
   LiteRtSetOptionsHardwareAccelerators
+  LiteRtSetProfilerCurrentEventSource
   LiteRtSetTensorBufferEvent
   LiteRtSignalEvent
+  LiteRtStartProfiler
+  LiteRtStopProfiler
   LiteRtUnlockTensorBuffer
   LiteRtUnwrapDelegate
   LiteRtWaitEvent

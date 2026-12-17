@@ -14,13 +14,17 @@
 #include "litert/vendors/qualcomm/core/transformation/mask.h"
 #include "litert/vendors/qualcomm/core/transformation/matmul_convert.h"
 #include "litert/vendors/qualcomm/core/transformation/mha_to_sha.h"
+#include "litert/vendors/qualcomm/core/transformation/relu_min_max.h"
+#include "litert/vendors/qualcomm/core/transformation/rotation_quant.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
 
 namespace qnn {
 
 namespace {
 
-constexpr size_t kQnnOpCodeSize = static_cast<size_t>(QnnOpCode::kUnknown);
+// We add 1 to include `kUnknown` in the table size, as custom ops are mapped to
+// `kUnknown` and will look up the table during pattern matching.
+constexpr size_t kQnnOpCodeSize = static_cast<size_t>(QnnOpCode::kUnknown) + 1;
 
 std::vector<size_t> CreateBadMatchTable(
     const std::vector<QnnOpCode>& pattern_ops) {
@@ -48,10 +52,9 @@ int GetPatternStartIndex(size_t start_index, const std::vector<OpWrapper>& ops,
     }
     if (found_pattern) {
       return end_index - (pattern_ops.size() - 1);
-    } else {
-      end_index +=
-          bad_match_table[static_cast<size_t>(ops[end_index].GetOpCode())];
     }
+    end_index +=
+        bad_match_table[static_cast<size_t>(ops[end_index].GetOpCode())];
   }
   return -1;
 }
@@ -114,19 +117,19 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
   // MHA Optimization
   if (g2g_option == G2GConfig::kMHAOpt) {
     const std::vector<QnnOpCode> gemma3_mha_decode = {
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseMultiply,
         QnnOpCode::kMatMul,
         QnnOpCode::kMatMul,
         QnnOpCode::kConcat,
         QnnOpCode::kReshape,
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseAdd,
         QnnOpCode::kReshape,
         QnnOpCode::kSoftmax,
         QnnOpCode::kStridedSlice,
         QnnOpCode::kStridedSlice,
         QnnOpCode::kMatMul,
         QnnOpCode::kMatMul,
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseAdd,
         QnnOpCode::kReshape,
     };
     Transform(validate_op_config, ops, tensor_pool, gemma3_mha_decode,
@@ -135,21 +138,21 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
   if (g2g_option == G2GConfig::kMHAOptPrefill ||
       g2g_option == G2GConfig::kMHAOpt) {
     const std::vector<QnnOpCode> gemma3_mha_prefill = {
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseMultiply,
         QnnOpCode::kTranspose,
         QnnOpCode::kReshape,
         QnnOpCode::kMatMul,
         QnnOpCode::kMatMul,
         QnnOpCode::kConcat,
         QnnOpCode::kReshape,
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseAdd,
         QnnOpCode::kReshape,
         QnnOpCode::kSoftmax,
         QnnOpCode::kStridedSlice,
         QnnOpCode::kStridedSlice,
         QnnOpCode::kMatMul,
         QnnOpCode::kMatMul,
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseAdd,
         QnnOpCode::kReshape,
         QnnOpCode::kTranspose,
         QnnOpCode::kReshape,
@@ -159,7 +162,7 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
 
     const std::vector<QnnOpCode>
         tiny_gemma_mha_prefill_pattern_with_global_mask = {
-            QnnOpCode::kElementWiseBinary,
+            QnnOpCode::kElementWiseMultiply,
             QnnOpCode::kTranspose,
             QnnOpCode::kReshape,
             QnnOpCode::kMatMul,
@@ -167,13 +170,13 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
             QnnOpCode::kConcat,
             QnnOpCode::kConcat,   // concat mask
             QnnOpCode::kReshape,  // reshape mask
-            QnnOpCode::kElementWiseBinary,
+            QnnOpCode::kElementWiseAdd,
             QnnOpCode::kSoftmax,
             QnnOpCode::kStridedSlice,
             QnnOpCode::kStridedSlice,
             QnnOpCode::kMatMul,
             QnnOpCode::kMatMul,
-            QnnOpCode::kElementWiseBinary,
+            QnnOpCode::kElementWiseAdd,
             QnnOpCode::kReshape,
             QnnOpCode::kTranspose,
             QnnOpCode::kReshape,
@@ -183,19 +186,19 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
               OptimizeMHATinyGemmaPrefillPatternWithGlobalMask);
 
     const std::vector<QnnOpCode> tiny_gemma_mha_prefill_pattern = {
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseMultiply,
         QnnOpCode::kTranspose,
         QnnOpCode::kReshape,
         QnnOpCode::kMatMul,
         QnnOpCode::kMatMul,
         QnnOpCode::kConcat,
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseAdd,
         QnnOpCode::kSoftmax,
         QnnOpCode::kStridedSlice,
         QnnOpCode::kStridedSlice,
         QnnOpCode::kMatMul,
         QnnOpCode::kMatMul,
-        QnnOpCode::kElementWiseBinary,
+        QnnOpCode::kElementWiseAdd,
         QnnOpCode::kReshape,
         QnnOpCode::kTranspose,
         QnnOpCode::kReshape,
@@ -207,17 +210,17 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
 
   // Mask Gemma Optimization
   const std::vector<QnnOpCode> gemma3_mask = {
-      QnnOpCode::kElementWiseUnary,  // Not
+      QnnOpCode::kElementWiseNot,
       QnnOpCode::kCast,
       QnnOpCode::kQuantize,
-      QnnOpCode::kElementWiseBinary,  // Mul
+      QnnOpCode::kElementWiseMultiply,
   };
   Transform(validate_op_config, ops, tensor_pool, gemma3_mask,
             TransformQuantizeInMask);
   const std::vector<QnnOpCode> gemma4_mask = {
-      QnnOpCode::kElementWiseUnary,  // Not
+      QnnOpCode::kElementWiseNot,
       QnnOpCode::kCast,
-      QnnOpCode::kElementWiseBinary,  // Mul
+      QnnOpCode::kElementWiseMultiply,
       QnnOpCode::kQuantize,
   };
   Transform(validate_op_config, ops, tensor_pool, gemma4_mask,
@@ -225,11 +228,11 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
 
   // Embedding Gemma Optimization
   const std::vector<QnnOpCode> embedding_gemma = {
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseMultiply,
       QnnOpCode::kTranspose,
       QnnOpCode::kReshape,
       QnnOpCode::kMatMul,
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseAdd,
       QnnOpCode::kSoftmax,
       QnnOpCode::kMatMul,
       QnnOpCode::kReshape,
@@ -239,22 +242,77 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
   Transform(validate_op_config, ops, tensor_pool, embedding_gemma,
             TransformEmbeddingGemma);
 
+  // Gemma 4 Optimization
+  // Base: perm=[0,2,1,3] transpose bookends, one far-away Convert before QK,
+  // two QK matmuls, concat, mask-add, softmax, two strided-slices, two V
+  // matmuls, add, output-quantize Convert, reshape+transpose.
+  // Optional inserts:
+  //   has_k_slice_attn_update_convert : kConvert between the two QK matmuls
+  //   has_v_slice_attn_update_convert  : kConvert between the two V  matmuls
+  //   has_global_mask : kConcat + kReshape after the first kConcat
+  auto build_gqa_gemma4b_prefill_pattern =
+      [](bool has_k_slice_attn_update_convert,
+         bool has_v_slice_attn_update_convert, bool has_global_mask) {
+        std::vector<QnnOpCode> p = {
+            QnnOpCode::kTranspose,
+            QnnOpCode::kReshape,
+            QnnOpCode::kConvert,  // far-away input quantize
+            QnnOpCode::kMatMul,   // Q x K cache
+        };
+        if (has_k_slice_attn_update_convert) {
+          p.push_back(QnnOpCode::kConvert);
+        }
+        p.push_back(QnnOpCode::kMatMul);  // Q x K slice
+        p.push_back(QnnOpCode::kConcat);
+        if (has_global_mask) {
+          p.push_back(QnnOpCode::kConcat);   // concat local/global mask
+          p.push_back(QnnOpCode::kReshape);  // reshape mask
+        }
+        p.insert(p.end(), {
+                              QnnOpCode::kElementWiseAdd,  // mask add
+                              QnnOpCode::kSoftmax,
+                              QnnOpCode::kStridedSlice,
+                              QnnOpCode::kStridedSlice,
+                              QnnOpCode::kMatMul,  // QK x V cache
+                          });
+        if (has_v_slice_attn_update_convert) p.push_back(QnnOpCode::kConvert);
+        p.insert(p.end(), {
+                              QnnOpCode::kMatMul,          // QK x V slice
+                              QnnOpCode::kElementWiseAdd,  // qkv add
+                              QnnOpCode::kConvert,         // output quantize
+                              QnnOpCode::kReshape,
+                              QnnOpCode::kTranspose,
+                          });
+        return p;
+      };
+  for (auto has_k_slice_convert : {false, true}) {
+    for (auto has_v_slice_convert : {false, true}) {
+      Transform(validate_op_config, ops, tensor_pool,
+                build_gqa_gemma4b_prefill_pattern(has_k_slice_convert,
+                                                  has_v_slice_convert, false),
+                OptimizeGQAGemma4BPrefill);
+    }
+  }
+  Transform(validate_op_config, ops, tensor_pool,
+            build_gqa_gemma4b_prefill_pattern(false, false, true),
+            OptimizeGQAGemma4BPrefill);
+
   // Fast Vlm Optimization
   const std::vector<QnnOpCode> fast_vlm_mha_prefill = {
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseMultiply,
       QnnOpCode::kReshape,
       QnnOpCode::kMatMul,
       QnnOpCode::kMatMul,
       QnnOpCode::kConcat,
       QnnOpCode::kReshape,
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseAdd,
       QnnOpCode::kReshape,
       QnnOpCode::kSoftmax,
       QnnOpCode::kStridedSlice,
       QnnOpCode::kStridedSlice,
       QnnOpCode::kMatMul,
       QnnOpCode::kMatMul,
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseAdd,
       QnnOpCode::kReshape,
       QnnOpCode::kTranspose,
       QnnOpCode::kReshape};
@@ -263,20 +321,20 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
 
   // Kv-swapped Fast Vlm Optimization
   const std::vector<QnnOpCode> kv_swapped_fastvlm_prefill = {
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseMultiply,
       QnnOpCode::kReshape,
       QnnOpCode::kMatMul,
       QnnOpCode::kMatMul,
       QnnOpCode::kConcat,
       QnnOpCode::kReshape,
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseAdd,
       QnnOpCode::kReshape,
       QnnOpCode::kSoftmax,
       QnnOpCode::kStridedSlice,
       QnnOpCode::kStridedSlice,
       QnnOpCode::kMatMul,
       QnnOpCode::kMatMul,
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseAdd,
       QnnOpCode::kReshape,
       QnnOpCode::kTranspose,
       QnnOpCode::kReshape};
@@ -285,33 +343,33 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
 
   // This optimization can be applied on FastVlm decode and Kanana decode.
   const std::vector<QnnOpCode> fast_vlm_mha_decode = {
-      QnnOpCode::kElementWiseBinary,  // mul
+      QnnOpCode::kElementWiseMultiply,
       QnnOpCode::kReshape,
       QnnOpCode::kMatMul,
       QnnOpCode::kMatMul,
       QnnOpCode::kConcat,
       QnnOpCode::kReshape,
-      QnnOpCode::kElementWiseBinary,  // add
+      QnnOpCode::kElementWiseAdd,
       QnnOpCode::kReshape,
       QnnOpCode::kSoftmax,
       QnnOpCode::kStridedSlice,
       QnnOpCode::kStridedSlice,
       QnnOpCode::kMatMul,
       QnnOpCode::kMatMul,
-      QnnOpCode::kElementWiseBinary,  // add
+      QnnOpCode::kElementWiseAdd,
       QnnOpCode::kReshape};
   Transform(validate_op_config, ops, tensor_pool, fast_vlm_mha_decode,
             OptimizeMHAFastVlmDecode);
 
   // Attention Optimization
   const std::vector<QnnOpCode> attn = {
-      QnnOpCode::kElementWiseBinary,
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseMultiply,
+      QnnOpCode::kElementWiseMultiply,
       QnnOpCode::kTranspose,
       QnnOpCode::kTranspose,
       QnnOpCode::kMatMul,
       QnnOpCode::kReshape,
-      QnnOpCode::kElementWiseBinary,
+      QnnOpCode::kElementWiseNotEqual,
       QnnOpCode::kElementWiseSelect,
       QnnOpCode::kSoftmax,
       QnnOpCode::kTranspose,
@@ -319,5 +377,30 @@ void GraphToGraphTransform(G2GConfig g2g_option, std::vector<OpWrapper>& ops,
       QnnOpCode::kTranspose,
   };
   Transform(validate_op_config, ops, tensor_pool, attn, OptimizeMHAAttn);
+
+  // Max + Min -> ReLUMinMax
+  // TODO: Support Min + Max -> ReLUMinMax
+  const std::vector<QnnOpCode> max_min = {
+      QnnOpCode::kElementWiseMaximum,
+      QnnOpCode::kElementWiseMinimum,
+  };
+  Transform(validate_op_config, ops, tensor_pool, max_min,
+            FuseMinMaxOpsToReLUMinMax);
+
+  // FC -> Hadamard Transform
+  const std::vector<QnnOpCode> fc = {
+      QnnOpCode::kFullyConnected,
+  };
+  Transform(validate_op_config, ops, tensor_pool, fc,
+            ConvertFcToHadamardTransform);
+
+  // Non-power-of-two Hadamard Transform
+  const std::vector<QnnOpCode> hadamard_transform = {
+      QnnOpCode::kReshape,
+      QnnOpCode::kHadamardTransform,
+      QnnOpCode::kReshape,
+  };
+  Transform(validate_op_config, ops, tensor_pool, hadamard_transform,
+            ParallelizeHadamardTransform);
 }
 }  // namespace qnn

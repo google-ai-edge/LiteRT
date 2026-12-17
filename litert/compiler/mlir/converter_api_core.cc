@@ -33,7 +33,6 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/Conversion/Passes.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/Extensions/AllExtensions.h"
@@ -49,15 +48,12 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/InitAllDialects.h"
-#include "mlir/InitAllExtensions.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Support/FileUtilities.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
-#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Transforms/Passes.h"
 #include "litert/compiler/mlir/flatbuffer_export.h"
 #include "litert/compiler/mlir/status_scoped_diagnostic_handler.h"
@@ -170,6 +166,7 @@ GetTFLConverterFlagsAndPassConfig(mlir::ModuleOp module_op,
     converter_flags.set_canonicalizing_inf_as_min_max_float(
         config.canonicalizing_inf_as_min_max_float);
     converter_flags.set_qdq_conversion_mode(config.qdq_conversion_mode);
+    converter_flags.set_strict_qdq_mode(config.strict_qdq_mode);
     converter_flags.set_unsafe_fuse_dynamic_shaped_broadcast(
         config.unsafe_fuse_dynamic_shaped_broadcast);
     converter_flags.set_enable_x64(config.enable_x64);
@@ -185,8 +182,9 @@ GetTFLConverterFlagsAndPassConfig(mlir::ModuleOp module_op,
       return absl::InvalidArgumentError(absl::StrCat(
           "Unknown model origin framework: ", config.model_origin_framework));
     }
-    converter_flags.set_unsafe_single_batch_rank_reduction(
-        config.unsafe_single_batch_rank_reduction);
+    converter_flags.set_rank_reduction(config.rank_reduction);
+    converter_flags.set_unsafe_gpu_compatibility(
+        config.unsafe_gpu_compatibility);
   }
 
   mlir::TFL::QuantizationSpecs quant_specs;
@@ -240,8 +238,9 @@ GetTFLConverterFlagsAndPassConfig(mlir::ModuleOp module_op,
         converter_flags.canonicalizing_inf_as_min_max_float();
     pass_config.unsafe_fuse_dynamic_shaped_broadcast =
         converter_flags.unsafe_fuse_dynamic_shaped_broadcast();
-    pass_config.unsafe_single_batch_rank_reduction =
-        converter_flags.unsafe_single_batch_rank_reduction();
+    pass_config.rank_reduction = converter_flags.rank_reduction();
+    pass_config.unsafe_gpu_compatibility =
+        converter_flags.unsafe_gpu_compatibility();
 
     pass_config.enable_hlo_to_tf_conversion = true;
 
@@ -255,7 +254,8 @@ GetTFLConverterFlagsAndPassConfig(mlir::ModuleOp module_op,
       pass_config.quant_specs.qdq_conversion_mode =
           mlir::TFL::QDQConversionMode::kQDQDynamic;
       // Need to set this or else the ops will still use floating point kernels
-      pass_config.quant_specs.inference_type = tensorflow::DT_QINT8;
+      pass_config.quant_specs.inference_type =
+          mlir::TFL::InferenceDataType::kQInt8;
     } else if (converter_flags.qdq_conversion_mode() == "NONE") {
       pass_config.quant_specs.qdq_conversion_mode =
           mlir::TFL::QDQConversionMode::kQDQNone;
@@ -291,7 +291,8 @@ absl::StatusOr<mlir::ModuleOp> GetModuleOp(mlir::Operation* op) {
 
 void RegisterPasses() {
   mlir::registerTransformsPasses();
-  mlir::registerReconcileUnrealizedCastsPass();
+  mlir::PassRegistration<mlir::Pass>(
+      []() { return mlir::createReconcileUnrealizedCastsPass(); });
   mlir::func::registerFuncPasses();
   mlir::stablehlo::registerPassPipelines();
   mlir::stablehlo::registerPasses();
@@ -303,7 +304,7 @@ void RegisterPasses() {
   mlir::PassRegistration<mlir::OperationPass<mlir::func::FuncOp>>(
       []() { return mlir::TFL::CreatePrepareQuantizePass(); });
   mlir::PassRegistration<mlir::OperationPass<mlir::ModuleOp>>(
-      []() { return mlir::TFL::CreatePropagateQsvPass(); });
+      []() { return mlir::TFL::CreatePropagateQParamsPass(); });
   mlir::PassRegistration<mlir::OperationPass<mlir::ModuleOp>>(
       []() { return mlir::TFL::CreatePostQuantizePass(true); });
   mlir::PassRegistration<mlir::OperationPass<mlir::ModuleOp>>(
@@ -315,12 +316,10 @@ void PrepareMlirContext(mlir::MLIRContext* context) {
   context->disableMultithreading();
   context->allowUnregisteredDialects();
 
-  // Register all available dialects.
+  // Register required dialects.
   mlir::DialectRegistry registry;
   mlir::stablehlo::registerAllDialects(registry);
   mlir::func::registerAllExtensions(registry);
-  mlir::registerAllDialects(registry);
-  mlir::registerAllExtensions(registry);
   registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect,
                   mlir::quant::QuantDialect,
                   mlir::quantfork::QuantizationForkDialect,

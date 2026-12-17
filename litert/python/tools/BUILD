@@ -1,5 +1,3 @@
-load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-
 # Copyright 2025 Google LLC.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,21 +11,23 @@ load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "flatbuffer_utils",
     srcs = ["flatbuffer_utils.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":mmap_utils",
         # Dependency placeholder: gfile,
         # copybara:uncomment "//third_party/py/flatbuffers",
-        "@org_tensorflow//third_party/py/numpy:headers",
+        "//third_party/py/numpy",
         "//tflite/python:schema_py",
     ],
 )
@@ -36,6 +36,7 @@ py_test(
     name = "flatbuffer_utils_test",
     srcs = ["flatbuffer_utils_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":flatbuffer_utils",
         "@absl_py//absl/testing:absltest",
@@ -44,7 +45,7 @@ py_test(
     ],
 )
 
-py_strict_test(
+py_test(
     name = "flatbuffer_utils_overflow_test",
     srcs = ["flatbuffer_utils_overflow_test.py"],
     deps = [
@@ -52,9 +53,10 @@ py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mmap_utils",
     srcs = ["mmap_utils.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         # Dependency placeholder: gfile,
     ],
@@ -67,6 +69,7 @@ py_test(
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = False,
     deps = [
         ":mmap_utils",
         # Dependency placeholder: gfile,
@@ -74,24 +77,26 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "benchmark_litert_model",
     srcs = ["benchmark_litert_model.py"],
     imports = ["."],
+    # copybara:uncomment type_checking = True,
     deps = [
         # Dependency placeholder: gfile,
-        # copybara:uncomment "@org_tensorflow//third_party/py/numpy:headers",
-        "@org_tensorflow//third_party/py/numpy",  # copybara:comment
+        "@ml_dtypes_py//ml_dtypes",
+        "//third_party/py/numpy",
     ],
 )
 
 py_test(
     name = "benchmark_litert_model_test",
     srcs = ["benchmark_litert_model_test.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":benchmark_litert_model",
         "//litert/python/litert_wrapper/compiled_model_wrapper:options",
-        # copybara:uncomment "@org_tensorflow//third_party/py/numpy:headers",
-        "@org_tensorflow//third_party/py/numpy",  # copybara:comment
+        "//third_party/py/numpy",
+        "@ml_dtypes_py//ml_dtypes",
     ],
 )

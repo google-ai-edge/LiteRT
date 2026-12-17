@@ -20,14 +20,23 @@
 #include "litert/c/litert_environment.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_event.h"
+#include "litert/c/litert_metrics.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
 
-
 LiteRtRuntimeContext* LrtGetRuntimeContext() {
   static LiteRtRuntimeContext context = {
+      .abi_header =
+          {
+              .struct_size = sizeof(LiteRtRuntimeContext),
+              // LINT.IfChange(runtime_context_version)
+              .major_version = 1,
+              .minor_version = 3,
+              // LINT.ThenChange(./litert_runtime_context.h:runtime_context_table)
+              .reserved = 0,
+          },
       .create_tensor_buffer_requirements = LiteRtCreateTensorBufferRequirements,
       .get_external_litert_buffer_context_tensor_buffer =
           LiteRtGetExternalLiteRtBufferContextTensorBuffer,
@@ -90,6 +99,12 @@ LiteRtRuntimeContext* LrtGetRuntimeContext() {
       .set_custom_event = LiteRtSetCustomEvent,
       .get_custom_event = LiteRtGetCustomEvent,
       .wait_event = LiteRtWaitEvent,
+      .external_litert_buffer_context_get_run_options =
+          LiteRtExternalLiteRtBufferContextGetRunOptions,
+      .get_options_hardware_accelerators = LiteRtGetOptionsHardwareAccelerators,
+      .append_metric = LiteRtAppendMetric,
+      .create_tensor_buffer_requirements_with_alignment =
+          LiteRtCreateTensorBufferRequirementsWithAlignment,
   };
   return &context;
 }

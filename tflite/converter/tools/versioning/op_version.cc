@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "tflite/converter/tools/versioning/op_version.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -47,31 +48,68 @@ int GetInputMaxDims(const OpSignature& op_sig) {
   return max_dims;
 }
 
+bool IsFloat8Type(TfLiteType type) {
+  return type == kTfLiteFloat8E4M3FN || type == kTfLiteFloat8E5M2;
+}
+
+// Returns whether a 16x8 node (int16 activations, int8 weights) needs the
+// version that introduced `quantized_bias_type`. The option parsers turn the
+// schema default of the option (FLOAT32) into kTfLiteFloat32, which the kernels
+// read as "not set", so only an explicit bias type counts. An int32 bias tensor
+// counts as well: the 16x8 kernels took only an int64 bias until TF 2.10, and
+// earlier runtimes rejected an int32 bias or, for FULLY_CONNECTED, read it as
+// int64. No version marked that change; the option's version documents it.
+bool Needs16x8BiasTypeVersion(const OpSignature& op_sig,
+                              TfLiteType quantized_bias_type,
+                              size_t bias_index) {
+  if (quantized_bias_type != kTfLiteNoType &&
+      quantized_bias_type != kTfLiteFloat32) {
+    return true;
+  }
+  return op_sig.inputs.size() > bias_index &&
+         op_sig.inputs.at(bias_index).type == kTfLiteInt32;
+}
+
 }  // namespace
 
+// A node can use several versioned features at once, and it needs the highest
+// version among them. Each case returns at its first matching rule, so a rule
+// must come before every rule with a lower version that can match the same
+// node; otherwise the lower version hides the higher one.
 int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
   switch (op_sig.op) {
     case BuiltinOperator_CONV_2D: {
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
           op_sig.inputs.at(1).type == kTfLiteInt8 &&
           op_sig.outputs.at(0).type == kTfLiteInt16) {
-        // `quantized_bias_type` is supported at version 8.
+        // `quantized_bias_type` is supported at version 8. A caller that
+        // passes no options (no `builtin_data`) leaves it unset.
         auto conv_params =
             reinterpret_cast<TfLiteConvParams*>(op_sig.builtin_data);
-        TFLITE_DCHECK(conv_params != nullptr);
-        if (conv_params->quantized_bias_type) {
+        const TfLiteType quantized_bias_type =
+            conv_params != nullptr ? conv_params->quantized_bias_type
+                                   : kTfLiteNoType;
+        if (Needs16x8BiasTypeVersion(op_sig, quantized_bias_type,
+                                     /*bias_index=*/2)) {
           return 8;
         }
       }
 
+      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
+      // its version 7. A grouped convolution with int4 weights needs it too.
+      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
+          op_sig.inputs.at(1).type == kTfLiteInt4 &&
+          op_sig.outputs.at(0).type == kTfLiteInt8) {
+        return 7;
+      }
       if (op_sig.ext_options.conv_2d.is_grouped_convolution) {
         return 6;
       }
-      // If the op has signed int16 op_sig.inputs and op_sig.outputs, its
-      // version 4.
+      // If the op has signed int16 activations and signed int8 weights (16x8
+      // quantization), its version 4.
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt16 &&
-          op_sig.outputs.at(1).type == kTfLiteInt16) {
+          op_sig.inputs.at(1).type == kTfLiteInt8 &&
+          op_sig.outputs.at(0).type == kTfLiteInt16) {
         return 4;
       }
 
@@ -81,13 +119,6 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
           op_sig.inputs.at(1).type == kTfLiteInt8 &&
           op_sig.outputs.at(0).type == kTfLiteInt8) {
         return 3;
-      }
-      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
-      // its version 7.
-      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
-          op_sig.inputs.at(1).type == kTfLiteInt4 &&
-          op_sig.outputs.at(0).type == kTfLiteInt8) {
-        return 7;
       }
       // If the op is a signed int8 hybrid operation, we need to return
       // version 2 or 5 if per channel.
@@ -102,10 +133,11 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
     }
     case BuiltinOperator_DEPTHWISE_CONV_2D: {
-      // If the op accepts int16, we return version 5.
+      // If the op has signed int16 activations and signed int8 weights (16x8
+      // quantization), we return version 5.
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt16 &&
-          op_sig.outputs.at(1).type == kTfLiteInt16) {
+          op_sig.inputs.at(1).type == kTfLiteInt8 &&
+          op_sig.outputs.at(0).type == kTfLiteInt16) {
         return 5;
       }
 
@@ -146,11 +178,19 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     }
 
     case BuiltinOperator_EMBEDDING_LOOKUP: {
+      // A table with N-D blockwise quantization is only understood by
+      // runtimes at version 6 or above, whatever the table's storage type.
+      if (op_sig.ext_options.embedding_lookup.is_blockwise_quantized) {
+        return 6;
+      }
+      // Int2 is checked before per-channel: a per-channel int2 table needs
+      // version 5.
+      if (op_sig.inputs.at(1).type == kTfLiteInt2) {
+        return 5;
+      }
       if (op_sig.inputs.at(1).type == kTfLiteInt4 ||
           op_sig.ext_options.embedding_lookup.is_per_channel_quantized) {
         return 4;
-      } else if (op_sig.inputs.at(1).type == kTfLiteInt2) {
-        return 5;
       }
       return 1;
     }
@@ -175,9 +215,44 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       // | Quantized Int8  |                  4 |                        4 |
       // +-----------------+--------------------+--------------------------+
 
-      auto fully_connected_params =
-          reinterpret_cast<TfLiteFullyConnectedParams*>(op_sig.builtin_data);
-      TFLITE_DCHECK(fully_connected_params != nullptr);
+      // A caller that passes no options (no `builtin_data`) leaves all of
+      // them unset.
+      const TfLiteFullyConnectedParams unset_params = {};
+      const auto* fully_connected_params =
+          op_sig.builtin_data != nullptr
+              ? reinterpret_cast<const TfLiteFullyConnectedParams*>(
+                    op_sig.builtin_data)
+              : &unset_params;
+
+      // Static range quantized int8 input with float32 or float16 output
+      // requires version 18 (including blockwise weights).
+      if (!op_sig.inputs.empty() && !op_sig.outputs.empty() &&
+          op_sig.inputs.at(0).type == kTfLiteInt8 &&
+          (op_sig.outputs.at(0).type == kTfLiteFloat32 ||
+           op_sig.outputs.at(0).type == kTfLiteFloat16)) {
+        return 18;
+      }
+
+      // A weight with N-D blockwise quantization is only understood by
+      // runtimes at version 16 or above, whatever the weight's storage type.
+      // The dynamic range (float32 or float16 input) variant needs version 17.
+      if (op_sig.ext_options.fully_connected.is_weight_blockwise_quantized) {
+        if (!op_sig.inputs.empty() &&
+            (op_sig.inputs.at(0).type == kTfLiteFloat32 ||
+             op_sig.inputs.at(0).type == kTfLiteFloat16)) {
+          return 17;
+        }
+        return 16;
+      }
+
+      // A non-empty `quant_spec` describes numerics that a runtime without
+      // explicit support for that spec cannot reproduce. It must be checked
+      // before the cases below, because an op carrying a `quant_spec` also
+      // matches them (an a4w2 op has int2 weights) and would otherwise be
+      // reported as a version that older runtimes accept.
+      if (fully_connected_params->quant_spec_size > 0) {
+        return 15;
+      }
 
       if (op_sig.inputs.at(1).type == kTfLiteInt2) {
         return 14;
@@ -200,9 +275,28 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
           op_sig.inputs.at(1).type == kTfLiteInt8 &&
           op_sig.outputs.at(0).type == kTfLiteInt16) {
         // `quantized_bias_type` is supported at version 11.
-        if (fully_connected_params->quantized_bias_type) {
+        if (Needs16x8BiasTypeVersion(
+                op_sig, fully_connected_params->quantized_bias_type,
+                /*bias_index=*/2)) {
           return 11;
         }
+      }
+
+      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
+      // its version 10.
+      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
+          op_sig.inputs.at(1).type == kTfLiteInt4 &&
+          op_sig.outputs.at(0).type == kTfLiteInt8) {
+        return 10;
+      }
+
+      // A signed int8 hybrid operation is version 3, or 9 with the updated
+      // quantization scheme.
+      const bool is_hybrid = op_sig.inputs.at(0).type == kTfLiteFloat32 &&
+                             op_sig.inputs.at(1).type == kTfLiteInt8 &&
+                             op_sig.outputs.at(0).type == kTfLiteFloat32;
+      if (is_hybrid && fully_connected_params->asymmetric_quantize_inputs) {
+        return 9;
       }
 
       // FullyConnected with sparse weight is supported at version 8.
@@ -210,9 +304,12 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
         return 8;
       }
 
-      // Int16 fully fixed point kernel is at version 7.
+      // Int16 fully fixed point kernel is at version 7: int16 activations
+      // with int8 weights (16x8 quantization). Int16 weights also report
+      // version 7, although the kernel only runs them since March 2026.
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt16 &&
+          (op_sig.inputs.at(1).type == kTfLiteInt8 ||
+           op_sig.inputs.at(1).type == kTfLiteInt16) &&
           op_sig.outputs.at(0).type == kTfLiteInt16) {
         return 7;
       }
@@ -233,23 +330,7 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
         return 4;
       }
 
-      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
-      // its version 7.
-      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
-          op_sig.inputs.at(1).type == kTfLiteInt4 &&
-          op_sig.outputs.at(0).type == kTfLiteInt8) {
-        return 10;
-      }
-
-      // If the op is a signed int8 hybrid operation, we need to return
-      // version 3.
-      if (op_sig.inputs.at(0).type == kTfLiteFloat32 &&
-          op_sig.inputs.at(1).type == kTfLiteInt8 &&
-          op_sig.outputs.at(0).type == kTfLiteFloat32) {
-        if (fully_connected_params->asymmetric_quantize_inputs) {
-          // This is to use the updated quantization scheme.
-          return 9;
-        }
+      if (is_hybrid) {
         return 3;
       }
       // For float and uint8 fixed point kernels, if the weight is
@@ -263,6 +344,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     }
 
     case BuiltinOperator_GATHER: {
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 8;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteInt4) {
         return 7;
       }
@@ -411,12 +495,22 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     case BuiltinOperator_TRANSPOSE_CONV: {
       auto transpose_conv_params =
           reinterpret_cast<TfLiteTransposeConvParams*>(op_sig.builtin_data);
-      if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt8 &&
-          op_sig.outputs.at(0).type == kTfLiteInt16) {
-        // `quantized_bias_type` is supported at version 5.
-        TFLITE_DCHECK(transpose_conv_params != nullptr);
-        if (transpose_conv_params->quantized_bias_type) {
+      // The inputs are the output shape, the weights, the activations and an
+      // optional bias, in that order.
+      const bool is_16x8 = op_sig.inputs.size() > 2 &&
+                           op_sig.inputs.at(2).type == kTfLiteInt16 &&
+                           op_sig.inputs.at(1).type == kTfLiteInt8 &&
+                           !op_sig.outputs.empty() &&
+                           op_sig.outputs.at(0).type == kTfLiteInt16;
+      if (is_16x8) {
+        // `quantized_bias_type` is supported at version 5. A caller that
+        // passes no options (no `builtin_data`) leaves it unset.
+        const TfLiteType quantized_bias_type =
+            transpose_conv_params != nullptr
+                ? transpose_conv_params->quantized_bias_type
+                : kTfLiteNoType;
+        if (Needs16x8BiasTypeVersion(op_sig, quantized_bias_type,
+                                     /*bias_index=*/3)) {
           return 5;
         }
       }
@@ -429,6 +523,11 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
 
       if (op_sig.inputs.size() == 4 &&
           op_sig.inputs.at(3).type != kTfLiteNoType) {
+        return 3;
+      }
+      // Int16 activations with int8 weights (16x8 quantization) first ran in
+      // the release that registered version 3.
+      if (is_16x8) {
         return 3;
       }
       // If the op takes int8 input, it is version 2.
@@ -469,6 +568,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     }
 
     case BuiltinOperator_SPLIT:
+      if (IsFloat8Type(op_sig.inputs.at(1).type)) {
+        return 5;
+      }
       // If the op take in16 input, it is version 4.
       if (op_sig.inputs.at(1).type == kTfLiteInt16) {
         return 4;
@@ -521,6 +623,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
 
     case BuiltinOperator_UNPACK:
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 6;
+      }
       // If the op take int8/uint8 input, it is version 2.
       if (op_sig.inputs.at(0).type == kTfLiteInt8 ||
           op_sig.inputs.at(0).type == kTfLiteUInt8) {
@@ -541,6 +646,12 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
 
     case BuiltinOperator_DEQUANTIZE:
+      if (op_sig.ext_options.dequantize.is_blockwise_quantized) {
+        return 10;
+      }
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 9;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteUInt4) {
         return 8;
       }
@@ -564,6 +675,12 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
 
     case BuiltinOperator_QUANTIZE:
+      // Requantizing int8 or uint8 to int16 is version 6.
+      if ((op_sig.inputs.at(0).type == kTfLiteInt8 ||
+           op_sig.inputs.at(0).type == kTfLiteUInt8) &&
+          op_sig.outputs.at(0).type == kTfLiteInt16) {
+        return 6;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteUInt4 ||
           op_sig.outputs.at(0).type == kTfLiteUInt4) {
         return 5;
@@ -656,6 +773,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
     }
     case BuiltinOperator_REVERSE_V2:
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 4;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteInt8) {
         return 3;
       }
@@ -709,6 +829,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
 
     case BuiltinOperator_PACK:
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 5;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteInt8) {
         return 2;
       }
@@ -797,6 +920,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     }
 
     case BuiltinOperator_GATHER_ND:
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 6;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteBool) {
         return 5;
       }
@@ -831,6 +957,7 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
 
     case BuiltinOperator_FILL:
       if (op_sig.inputs.size() >= 2) {
+        if (IsFloat8Type(op_sig.inputs.at(1).type)) return 5;
         if (op_sig.inputs.at(1).type == kTfLiteFloat16) return 4;
         if (op_sig.inputs.at(1).type == kTfLiteInt8 ||
             op_sig.inputs.at(1).type == kTfLiteInt16) {
@@ -882,6 +1009,21 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
 
     case BuiltinOperator_BATCH_MATMUL: {
+      // Static range quantized int8 LHS with float32 or float16 output
+      // requires version 6 (including blockwise RHS).
+      if (!op_sig.inputs.empty() && !op_sig.outputs.empty() &&
+          op_sig.inputs.at(0).type == kTfLiteInt8 &&
+          (op_sig.outputs.at(0).type == kTfLiteFloat32 ||
+           op_sig.outputs.at(0).type == kTfLiteFloat16)) {
+        return 6;
+      }
+      if (op_sig.ext_options.batch_matmul.is_rhs_blockwise_quantized ||
+          (op_sig.inputs.size() >= 2 &&
+           (op_sig.inputs.at(1).type == kTfLiteInt4 ||
+            op_sig.inputs.at(1).type == kTfLiteUInt4 ||
+            op_sig.inputs.at(1).type == kTfLiteInt2))) {
+        return 5;
+      }
       // In case of int16 inputs, the version is 3.
       if (op_sig.inputs.at(0).type == kTfLiteInt16) {
         return 3;
@@ -905,6 +1047,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
 
     case BuiltinOperator_PAD:
     case BuiltinOperator_PADV2:
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 6;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteBool) {
         return 5;
       }
@@ -920,6 +1065,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
 
     case BuiltinOperator_CONCATENATION:
+      if (!op_sig.inputs.empty() && IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 7;
+      }
       if (!op_sig.inputs.empty() &&
           op_sig.inputs.at(0).type == kTfLiteFloat16) {
         return 6;
@@ -1097,11 +1245,27 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       }
       return 1;
     }
-    case BuiltinOperator_SPACE_TO_DEPTH:
     case BuiltinOperator_SPLIT_V:
-    case BuiltinOperator_SUM:
-    case BuiltinOperator_LOG_SOFTMAX:
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 3;
+      }
+      if (op_sig.inputs.at(0).type == kTfLiteInt8) {
+        return 2;
+      }
+      return 1;
     case BuiltinOperator_GREATER:
+    case BuiltinOperator_SUM:
+      // Note: GREATER and SUM v3 are float16, unlike LESS/GREATER_EQUAL where
+      // v3 is int16.
+      if (op_sig.inputs.at(0).type == kTfLiteFloat16) {
+        return 3;
+      }
+      if (op_sig.inputs.at(0).type == kTfLiteInt8) {
+        return 2;
+      }
+      return 1;
+    case BuiltinOperator_SPACE_TO_DEPTH:
+    case BuiltinOperator_LOG_SOFTMAX:
     case BuiltinOperator_LESS_EQUAL:
     case BuiltinOperator_SQUARED_DIFFERENCE:
     case BuiltinOperator_DEPTH_TO_SPACE:
@@ -1147,16 +1311,35 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     // changed because of builtin op code shortage problem.
     // Quantized broadcast_to is version 3
     case BuiltinOperator_BROADCAST_TO:
+      if (op_sig.inputs.at(0).type == kTfLiteFloat16) {
+        return 5;
+      }
+      if (IsFloat8Type(op_sig.inputs.at(0).type)) {
+        return 4;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteInt8 ||
           op_sig.inputs.at(0).type == kTfLiteInt16) {
         return 3;
       }
       return 2;
     case BuiltinOperator_CAST:
-      if (op_sig.inputs.at(0).type == kTfLiteInt2 ||
-          op_sig.outputs.at(0).type == kTfLiteInt2 ||
-          op_sig.inputs.at(0).type == kTfLiteUInt4 ||
-          op_sig.outputs.at(0).type == kTfLiteUInt4) {
+      if (IsFloat8Type(op_sig.inputs.at(0).type) ||
+          IsFloat8Type(op_sig.outputs.at(0).type)) {
+        return 9;
+      } else if ((op_sig.inputs.at(0).type == kTfLiteInt2 ||
+                  op_sig.inputs.at(0).type == kTfLiteInt4 ||
+                  op_sig.inputs.at(0).type == kTfLiteUInt4) &&
+                 op_sig.outputs.at(0).type != kTfLiteFloat32 &&
+                 op_sig.outputs.at(0).type != kTfLiteInt2 &&
+                 op_sig.outputs.at(0).type != kTfLiteInt4 &&
+                 op_sig.outputs.at(0).type != kTfLiteUInt4) {
+        // Packed sub-byte int input to any non-packed output other than
+        // FLOAT32 (packed->FLOAT32 is v6/v8, packed->Float8 is v9 above).
+        return 10;
+      } else if (op_sig.inputs.at(0).type == kTfLiteInt2 ||
+                 op_sig.outputs.at(0).type == kTfLiteInt2 ||
+                 op_sig.inputs.at(0).type == kTfLiteUInt4 ||
+                 op_sig.outputs.at(0).type == kTfLiteUInt4) {
         return 8;
       } else if (op_sig.inputs.at(0).type == kTfLiteBFloat16 ||
                  op_sig.outputs.at(0).type == kTfLiteBFloat16) {

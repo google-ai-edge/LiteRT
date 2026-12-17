@@ -14,26 +14,34 @@
  * limitations under the License.
  */
 
+import {createDefaultWebGpuDevice} from '@litertjs/utils';
+
 import {getGlobalLiteRt} from './global_litert';
-import {Deletable, LiteRtEnvironment} from './wasm_binding_types';
+import type {LiteRt} from './litert_web';
+import {Deletable, LiteRtEnvironment, unwrapWasmResult} from './wasm_binding_types';
 
 /**
  * Options for creating a LiteRT.js Environment.
  *
  * If a property is omitted, it may be set to a default value. If a property is
  * explicitly set to `null`, no default value will be used.
+ *
+ * @property webGpuDevice A custom WebGPU device to use, or null to disable
+ *     WebGPU.
+ * @property cpuOnly If true, disables WebGPU and initializes a CPU-only
+ *     environment without querying WebGPU adapters.
+ * @property identifyGpuWithWebGl Whether to briefly create a WebGL context to
+ *     identify the GPU when the default WebGPU device's adapter info is too
+ *     generic to pick the right kernels (for example on Apple Silicon Macs in
+ *     Chrome). Defaults to true. Only applies to the default device; the probe
+ *     runs at most once per page, but takes one of the page's limited WebGL
+ *     context slots while it runs.
  */
 export interface EnvironmentOptions {
   webGpuDevice?: GPUDevice|null;
+  cpuOnly?: boolean;
+  identifyGpuWithWebGl?: boolean;
 }
-
-/**
- * WebGPU features that LiteRT.js can use for improved performance.
- */
-const DESIRED_WEBGPU_FEATURES = [
-  'shader-f16',
-  'subgroups' as GPUFeatureName,
-] satisfies GPUFeatureName[];
 
 /**
  * A type that has an environment property.
@@ -47,16 +55,33 @@ export interface WithEnvironment {
  */
 export class Environment implements Deletable, EnvironmentOptions {
   readonly liteRtEnvironment: LiteRtEnvironment;
+  readonly options: EnvironmentOptions;
 
-  constructor(readonly options: Required<EnvironmentOptions>) {
+  constructor(
+      options: EnvironmentOptions = {},
+      liteRt?: LiteRt) {
+    const wasm = (liteRt ?? getGlobalLiteRt()).liteRtWasm;
+    const hasWebGpuSupport = wasm.hasWebGpuSupport?.() ?? true;
+    const webGpuDevice =
+        hasWebGpuSupport ? (options.webGpuDevice ?? null) : null;
+    this.options = {
+      ...options,
+      webGpuDevice,
+    };
     this.liteRtEnvironment =
-        getGlobalLiteRt().liteRtWasm.LiteRtEnvironment.create(
-            options.webGpuDevice);
+        unwrapWasmResult(wasm.LiteRtEnvironment.create(webGpuDevice));
   }
 
-  static async create(options: EnvironmentOptions = {}): Promise<Environment> {
+  static async create(
+      options: EnvironmentOptions = {},
+      liteRt?: LiteRt): Promise<Environment> {
+    const rt = liteRt ?? getGlobalLiteRt();
+    const hasWebGpuSupport = rt.liteRtWasm.hasWebGpuSupport?.() ?? true;
+
     let webGpuDevice: GPUDevice|null = null;
-    if ('webGpuDevice' in options) {
+    if (options.cpuOnly || options.webGpuDevice === null || !hasWebGpuSupport) {
+      webGpuDevice = null;
+    } else if (options.webGpuDevice !== undefined) {
       // Create a default webgpu device only if `webGpuDevice` is not a key in
       // the options. This allows the caller to pass in a custom webgpu device
       // and allows them to disable WebGPU entirely if they wish (e.g. not
@@ -68,7 +93,8 @@ export class Environment implements Deletable, EnvironmentOptions {
       // User did not specify a webgpu device or disable WebGPU, so create a
       // default one.
       try {
-        webGpuDevice = await createDefaultWebGpuDevice();
+        webGpuDevice = await createDefaultWebGpuDevice(
+            {identifyGpuWithWebGl: options.identifyGpuWithWebGl});
       } catch (e) {
         console.warn('Failed to create default WebGPU device:', e);
       }
@@ -77,44 +103,27 @@ export class Environment implements Deletable, EnvironmentOptions {
     return new Environment({
       ...options,
       webGpuDevice,
-    });
+      cpuOnly: webGpuDevice === null,
+    }, rt);
+  }
+
+  /**
+   * Helper to create a CPU-only environment without attempting to query or
+   * initialize WebGPU.
+   */
+  static createCpuOnly(liteRt?: LiteRt): Promise<Environment> {
+    return Environment.create({cpuOnly: true, webGpuDevice: null}, liteRt);
   }
 
   get webGpuDevice(): GPUDevice|null {
-    return this.options.webGpuDevice;
+    return this.options.webGpuDevice ?? null;
+  }
+
+  get cpuOnly(): boolean {
+    return this.webGpuDevice === null;
   }
 
   delete() {
     this.liteRtEnvironment.delete();
   }
-}
-
-async function createDefaultWebGpuDevice(): Promise<GPUDevice> {
-  const adapterDescriptor: GPURequestAdapterOptions = {
-    powerPreference: 'high-performance',
-  };
-  const adapter = await navigator.gpu.requestAdapter(adapterDescriptor);
-  if (!adapter) {
-    throw new Error('No GPU adapter found.');
-  }
-
-  const requiredLimits = {
-    maxBufferSize: adapter.limits.maxBufferSize,
-    maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
-    maxStorageBuffersPerShaderStage:
-        adapter.limits.maxStorageBuffersPerShaderStage,
-    maxTextureDimension2D: adapter.limits.maxTextureDimension2D,
-  };
-
-  const requiredFeatures: GPUFeatureName[] = [];
-  for (const feature of DESIRED_WEBGPU_FEATURES) {
-    if (adapter.features.has(feature)) {
-      requiredFeatures.push(feature);
-    }
-  }
-
-  return await adapter.requestDevice({
-    requiredFeatures,
-    requiredLimits,
-  });
 }

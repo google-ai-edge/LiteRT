@@ -17,17 +17,23 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
+#include <filesystem>  // NOLINT
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>  // NOLINT
 #include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "neuron/api/NeuronAdapter.h"
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_compiler_context.h"
@@ -38,14 +44,24 @@
 #include "litert/cc/internal/litert_handle.h"
 #include "litert/cc/internal/litert_opaque_options_wrapper.h"
 #include "litert/cc/internal/litert_options_wrapper.h"
+#include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/compiler/cc/litert_model.h"
-#include "litert/vendors/c/litert_compiler_plugin.h"
+#include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/mediatek/compiler/compile_model.h"
 #include "litert/vendors/mediatek/compiler/create_model.h"
 #include "litert/vendors/mediatek/compiler/legalizations/common_op_legalization.h"
 #include "litert/vendors/mediatek/compiler/legalizations/operand_map.h"
+#include "litert/vendors/mediatek/compiler/transformations/attention_chunk_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/attention_mask_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/bool_mask_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/entry_embedding_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/index_arith_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/mlp_quant_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/orphan_cleanup_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/rms_norm_quant_transformation.h"
+#include "litert/vendors/mediatek/compiler/transformations/rope_transformation.h"
 #include "litert/vendors/mediatek/neuron_adapter_api.h"
 #include "litert/vendors/mediatek/schema/neuron_schema_generated.h"
 #include "litert/vendors/mediatek/schema/schema_resolver.h"
@@ -57,8 +73,6 @@
 using litert::Error;
 using litert::Expected;
 using litert::mediatek::NeuronAdapterApi;
-using litert::mediatek::NeuronCompilationPtr;
-using litert::mediatek::NeuronModelPtr;
 using litert::mediatek::OperandMap;
 
 namespace {
@@ -77,6 +91,7 @@ constexpr std::pair<const char*, const char*> kPluginSocModels[] = {
     {"mt6893", "mt6893"},
     {"mt6895", "mt6895"},
     {"mt6897", "mt6897"},
+    {"mt6899", "mt6899"},
     {"mt6983", "mt6983"},
     {"mt6985", "mt6985"},
     {"mt6989", "mt6989"},
@@ -131,6 +146,10 @@ constexpr LiteRtOpCode kSupportedOps[] = {
     kLiteRtOpCodeTflAbs,
     kLiteRtOpCodeTflGreater,
     kLiteRtOpCodeTflMinimum,
+    kLiteRtOpCodeTflTile,
+    kLiteRtOpCodeTflUnpack,
+    kLiteRtOpCodeTflLess,
+    kLiteRtOpCodeTflNotEqual,
     kLiteRtOpCodeShloComposite,
     kLiteRtOpCodeTflL2Normalization,
 };
@@ -143,7 +162,7 @@ constexpr auto kNumPluginSocModels =
 std::optional<const char*> FindSocModel(absl::string_view soc_model_name) {
   std::optional<const char*> soc_model;
   for (auto i = 0; i < kNumPluginSocModels; ++i) {
-    if (soc_model_name == kPluginSocModels[i].first) {
+    if (absl::EqualsIgnoreCase(soc_model_name, kPluginSocModels[i].first)) {
       soc_model = kPluginSocModels[i].second;
       break;
     }
@@ -212,17 +231,6 @@ LiteRtStatus LiteRtGetCompilerPluginSupportedSocModel(
     return kLiteRtStatusErrorInvalidArgument;
   }
   *soc_model_name = kPluginSocModels[soc_model_idx].first;
-  return kLiteRtStatusOk;
-}
-
-LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
-    LiteRtCompilerPlugin compiler_plugin, const char** sdk_version) {
-  if (!compiler_plugin || !sdk_version) {
-    return kLiteRtStatusErrorInvalidArgument;
-  }
-  // No-op implementation for MediaTek plugin.
-  // TODO: Add the SDK version to the plugin.
-  *sdk_version = "";
   return kLiteRtStatusOk;
 }
 
@@ -338,6 +346,17 @@ class LiteRtCompilerPluginT {
   int GetSubgraphIndex() const { return subgraph_index_; }
   const LiteRtCompilerContext* ctx() const { return ctx_; }
 
+  const std::string* CachedSdkVersion() const {
+    return sdk_version_.has_value() ? &*sdk_version_ : nullptr;
+  }
+  void SetSdkVersion(std::string sdk_version) {
+    sdk_version_ = std::move(sdk_version);
+  }
+
+  std::vector<LiteRtTransformation>& Transformations() {
+    return transformations_;
+  }
+
  private:
   const LiteRtCompilerContext* ctx_;
   litert::Expected<litert::internal::OptionsWrapper> opts_ =
@@ -346,6 +365,8 @@ class LiteRtCompilerPluginT {
       litert::Error(kLiteRtStatusErrorInvalidArgument, "Null opaque options");
   LrtMediatekOptions* mediatek_opts_ = nullptr;
   int subgraph_index_ = 0;
+  std::optional<std::string> sdk_version_;
+  std::vector<LiteRtTransformation> transformations_;
 };
 
 LiteRtStatus LiteRtCreateCompilerPlugin(
@@ -362,6 +383,32 @@ void LiteRtDestroyCompilerPlugin(LiteRtCompilerPlugin compiler_plugin) {
   delete compiler_plugin;
 }
 
+LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
+    LiteRtCompilerPlugin compiler_plugin, const char** sdk_version) {
+  if (!compiler_plugin || !sdk_version) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (const std::string* cached = compiler_plugin->CachedSdkVersion()) {
+    *sdk_version = cached->c_str();
+    return kLiteRtStatusOk;
+  }
+
+  // Load NeuronAdapter once to read the runtime version (e.g. "np8.2.24").
+  auto api = NeuronAdapterApi::Create(
+      /*shared_library_dir=*/std::nullopt,
+      compiler_plugin->GetMediatekOptions());
+  if (!api) {
+    LITERT_LOG(LITERT_ERROR, "Failed to load NeuronAdapter for SDK version: %s",
+               api.Error().Message().c_str());
+    return api.Error().Status();
+  }
+  const auto& v = (*api)->RuntimeVersion();
+  compiler_plugin->SetSdkVersion(
+      absl::StrFormat("np%u.%u.%u", v.major, v.minor, v.patch));
+  *sdk_version = compiler_plugin->CachedSdkVersion()->c_str();
+  return kLiteRtStatusOk;
+}
+
 namespace {
 
 LiteRtStatus SetNeuronEnvironment(const char* soc_model) {
@@ -369,9 +416,9 @@ LiteRtStatus SetNeuronEnvironment(const char* soc_model) {
   // debugging.
 #ifndef __ANDROID__
   char* dla_directory_name = std::getenv("MTKNN_ADAPTER_DLA_DIR");
+  char dla_directory_template[] = "/tmp/tempdir_dla.XXXXXXX";
 
   if (dla_directory_name == nullptr) {
-    char dla_directory_template[] = "/tmp/tempdir_dla.XXXXXXX";
     dla_directory_name = mkdtemp(dla_directory_template);
     if (dla_directory_name == nullptr) {
       int error_code = errno;
@@ -381,6 +428,9 @@ LiteRtStatus SetNeuronEnvironment(const char* soc_model) {
       return kLiteRtStatusErrorFileIO;
     }
     setenv("MTKNN_ADAPTER_DLA_DIR", dla_directory_name, /*overwrite=*/1);
+  } else {
+    std::error_code ec;
+    fs::create_directories(dla_directory_name, ec);
   }
 
   LITERT_LOG(LITERT_INFO, "DLA dump directory path: %s", dla_directory_name);
@@ -416,16 +466,104 @@ CreateNeuronAdapterApi(const char* soc_model,
 }
 
 // TODO update this function to match the new legalizations.
-bool IsOpSupported(const litert::compiler::Op& op) {
+bool IsOpSupported(const litert::compiler::Op& op,
+                   const NeuronAdapterApi& neuron_adapter_api) {
   // NOTE: Currently we are demoing by just mapping simple f32 mul ops.  Use a
   // very loose guard for now -- only checking if op code is supported.
   for (auto supported_op : kSupportedOps) {
     if (op.Code() == supported_op &&
-        litert::mediatek::VerifyCommonOp(op, op.Code())) {
+        litert::mediatek::VerifyCommonOp(op, op.Code(), neuron_adapter_api)) {
       return true;
     }
   }
   return false;
+}
+
+bool IsDataMovementOp(LiteRtOpCode code) {
+  switch (code) {
+    case kLiteRtOpCodeTflReshape:
+    case kLiteRtOpCodeTflSlice:
+    case kLiteRtOpCodeTflStridedSlice:
+    case kLiteRtOpCodeTflCast:
+    case kLiteRtOpCodeTflTranspose:
+    case kLiteRtOpCodeTflConcatenation:
+    case kLiteRtOpCodeTflSqueeze:
+    case kLiteRtOpCodeTflExpandDims:
+    case kLiteRtOpCodeTflSplit:
+    case kLiteRtOpCodeTflUnpack:
+    case kLiteRtOpCodeTflPack:
+    case kLiteRtOpCodeTflTile:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsFloatOrQuantized(const litert::compiler::Tensor& t) {
+  if (t.Get() == nullptr || t.IsConstant()) return false;
+  const auto type = t.ElementType();
+  return t.HasQuantization() || type == litert::ElementType::Float32 ||
+         type == litert::ElementType::Float16 ||
+         type == litert::ElementType::BFloat16;
+}
+
+// Unselects connected components of selected ops that are not worth a
+// separate NPU dispatch: components consisting solely of data movement
+// operations, or containing no floating-point/quantized compute tensors.
+void DropTrivialComponents(const std::vector<litert::compiler::Op>& ops,
+                           std::vector<bool>& selected) {
+  const char* keep = std::getenv("LITERT_MEDIATEK_KEEP_TRIVIAL_PARTITIONS");
+  if (keep != nullptr && keep[0] != '\0' && keep[0] != '0') return;
+  const int n = static_cast<int>(ops.size());
+  absl::flat_hash_map<LiteRtOp, int> index;
+  for (int i = 0; i < n; ++i) index[ops[i].Get()] = i;
+  std::vector<int> parent(n);
+  for (int i = 0; i < n; ++i) parent[i] = i;
+  auto find = [&](int x) {
+    while (parent[x] != x) x = parent[x] = parent[parent[x]];
+    return x;
+  };
+  for (int i = 0; i < n; ++i) {
+    if (!selected[i]) continue;
+    for (const auto& out : ops[i].Outputs()) {
+      for (const auto& use : out.Uses()) {
+        auto it = index.find(use.user.Get());
+        if (it != index.end() && selected[it->second]) {
+          parent[find(i)] = find(it->second);
+        }
+      }
+    }
+  }
+  absl::flat_hash_map<int, bool> all_data_movement;
+  absl::flat_hash_map<int, bool> has_float;
+  for (int i = 0; i < n; ++i) {
+    if (!selected[i]) continue;
+    const int root = find(i);
+    auto dm = all_data_movement.emplace(root, true).first;
+    dm->second = dm->second && IsDataMovementOp(ops[i].Code());
+    auto fl = has_float.emplace(root, false).first;
+    for (const auto& t : ops[i].Inputs()) {
+      fl->second = fl->second || IsFloatOrQuantized(t);
+    }
+    for (const auto& t : ops[i].Outputs()) {
+      fl->second = fl->second || IsFloatOrQuantized(t);
+    }
+  }
+  bool has_non_trivial_component = false;
+  for (const auto& [root, is_dm] : all_data_movement) {
+    if (!is_dm && has_float[root]) {
+      has_non_trivial_component = true;
+      break;
+    }
+  }
+  if (!has_non_trivial_component) return;
+  for (int i = 0; i < n; ++i) {
+    if (!selected[i]) continue;
+    const int root = find(i);
+    if (all_data_movement[root] || !has_float[root]) {
+      selected[i] = false;
+    }
+  }
 }
 
 }  // namespace
@@ -445,14 +583,14 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   bool disable_dla_dir_removal = false;
   LrtGetMediatekOptionsDisableDlaDirRemoval(mtk_options,
                                             &disable_dla_dir_removal);
-  if (!disable_dla_dir_removal) {
-    absl::Cleanup dla_directory_cleanup = [] {
+  absl::Cleanup dla_directory_cleanup = [disable_dla_dir_removal] {
+    if (!disable_dla_dir_removal) {
       const char* dla_directory_name = std::getenv("MTKNN_ADAPTER_DLA_DIR");
       if (dla_directory_name) {
         remove_directory(dla_directory_name);
       }
-    };
-  }
+    }
+  };
 
   auto& [opt_soc_model, neuron_adapter_api] = soc_and_api.Value();
 
@@ -460,16 +598,27 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   auto num_ops = graph.Ops().size();
   const auto& ops = graph.Ops();
 
-  // If an unknown operation is not supported in the SDK, use the supported list
-  // directly to determine whether the operations are supported. If they are,
-  // try to get the supported status of the whole model from the compiler.
-  if (!neuron_adapter_api->IsFeatureEnabled(
+  bool use_get_supported_operations = true;
+  LrtGetMediatekOptionsUseGetSupportedOperations(mtk_options,
+                                                 &use_get_supported_operations);
+
+  // Use the static IsOpSupported list when either the SDK can't handle
+  // NEURON_UNKNOWN ops or the user opted out of the get_supported_operations
+  // path. Otherwise let the Neuron compiler decide which ops it can run.
+  if (!use_get_supported_operations ||
+      !neuron_adapter_api->IsFeatureEnabled(
           litert::mediatek::NeuronFeatureType::NEURON_FEATURE_UNKNOWN_OP)) {
-    for (const auto& op : ops) {
-      if (!IsOpSupported(op)) {
+    std::vector<bool> selected(num_ops);
+    for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
+      selected[op_idx] = IsOpSupported(ops[op_idx], *neuron_adapter_api);
+    }
+    DropTrivialComponents(ops, selected);
+    for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
+      if (!selected[op_idx]) {
         continue;
       }
-      LITERT_RETURN_IF_ERROR(op.ctx()->push_op(selected_ops, op.Get(), 0));
+      LITERT_RETURN_IF_ERROR(
+          ops[op_idx].ctx()->push_op(selected_ops, ops[op_idx].Get(), 0));
     }
     return kLiteRtStatusOk;
   }
@@ -477,10 +626,11 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
 
   Expected<void> status;
   // Mark un-legalized ops as unknown ops.
-  std::unordered_set<int> unknown_op_indices;
+  absl::flat_hash_set<int> unknown_op_indices;
   for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
     const auto& op = ops[op_idx];
-    if (!IsOpSupported(op)) {
+    if (!IsOpSupported(op, *neuron_adapter_api)) {
+      LITERT_LOG(LITERT_ERROR, "Unlegalized op: %d", op.Code());
       unknown_op_indices.insert(op_idx);
     }
   }
@@ -507,8 +657,13 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
     LITERT_LOG(LITERT_ERROR, "%s", status.Error().Message().c_str());
     return status.Error().Status();
   }
+  std::vector<bool> selected(num_ops);
   for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
-    if (support_flags[op_idx]) {
+    selected[op_idx] = support_flags[op_idx];
+  }
+  DropTrivialComponents(ops, selected);
+  for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
+    if (selected[op_idx]) {
       LITERT_RETURN_IF_ERROR(
           ops[op_idx].ctx()->push_op(selected_ops, ops[op_idx].Get(), 0));
     }
@@ -568,14 +723,14 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   bool disable_dla_dir_removal = false;
   LrtGetMediatekOptionsDisableDlaDirRemoval(mtk_options,
                                             &disable_dla_dir_removal);
-  if (!disable_dla_dir_removal) {
-    absl::Cleanup dla_directory_cleanup = [] {
+  absl::Cleanup dla_directory_cleanup = [disable_dla_dir_removal] {
+    if (!disable_dla_dir_removal) {
       const char* dla_directory_name = std::getenv("MTKNN_ADAPTER_DLA_DIR");
       if (dla_directory_name) {
         remove_directory(dla_directory_name);
       }
-    };
-  }
+    }
+  };
 
   litert::compiler::Model model(compiler_plugin->ctx(), partitions);
   const auto num_partitions = model.NumSubgraphs();
@@ -623,10 +778,133 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   return kLiteRtStatusOk;
 }
 
+namespace {
+
+// Opt-out filter for graph transformations, optionally configured via the
+// LITERT_MEDIATEK_GRAPH_TRANSFORM environment variable as a comma-separated
+// list of tokens, e.g. "no_rope,no_mlp_quant" or "no_transforms".
+struct GraphTransformFilter {
+  bool rms_norm_quant = true;
+  bool attention_mask = true;
+  bool entry_embedding = true;
+  bool rope = true;
+  bool mlp_quant = true;
+  bool attention_chunk = true;
+  bool floor_div = true;
+  bool one_hot_arith = true;
+  bool bool_mask = true;
+  bool output_bool_cast_not_equal = true;
+
+  static GraphTransformFilter FromEnv() {
+    GraphTransformFilter f;
+    const char* env = std::getenv("LITERT_MEDIATEK_GRAPH_TRANSFORM");
+    if (env == nullptr) {
+      return f;
+    }
+    for (absl::string_view token :
+         absl::StrSplit(env, ',', absl::SkipWhitespace())) {
+      token = absl::StripAsciiWhitespace(token);
+      if (token == "no_transforms") {
+        f = {false, false, false, false, false,
+             false, false, false, false, false};
+      } else if (token == "no_rms_norm_quant") {
+        f.rms_norm_quant = false;
+      } else if (token == "no_attention_mask") {
+        f.attention_mask = false;
+      } else if (token == "no_entry_embedding") {
+        f.entry_embedding = false;
+      } else if (token == "no_rope") {
+        f.rope = false;
+      } else if (token == "no_mlp_quant") {
+        f.mlp_quant = false;
+      } else if (token == "no_attention_chunk") {
+        f.attention_chunk = false;
+      } else if (token == "no_floor_div") {
+        f.floor_div = false;
+      } else if (token == "no_one_hot_arith") {
+        f.one_hot_arith = false;
+      } else if (token == "no_bool_mask") {
+        f.bool_mask = false;
+        f.output_bool_cast_not_equal = false;
+      } else if (token == "no_output_not_equal") {
+        f.output_bool_cast_not_equal = false;
+      }
+    }
+    return f;
+  }
+};
+
+}  // namespace
+
 LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
     LiteRtCompilerPlugin compiler_plugin,
     LiteRtTransformation** transformations, LiteRtParamIndex* num_patterns) {
-  *num_patterns = 0;
+  if (!compiler_plugin || !transformations || !num_patterns) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  ResetOrphanRegistry();
+  ResetRopeTransformationState();
+  ResetAttentionChunkTransformationState();
+  ResetEntryEmbeddingTransformationState();
+  const auto filter = GraphTransformFilter::FromEnv();
+  auto& list = compiler_plugin->Transformations();
+  list.clear();
+  if (filter.rms_norm_quant) {
+    list.push_back(
+        {&RmsNormQuantTransformation, "RmsNormQuantTransformation", 100});
+  }
+  if (filter.attention_mask) {
+    list.push_back(
+        {&AttentionMaskTransformation, "AttentionMaskTransformation", 100});
+  }
+  if (filter.entry_embedding) {
+    list.push_back(
+        {&EntryEmbeddingTransformation, "EntryEmbeddingTransformation", 100});
+    // Only fires on trig chains registered by EntryEmbeddingTransformation.
+    list.push_back({&EntryEmbeddingTrigFoldTransformation,
+                    "EntryEmbeddingTrigFoldTransformation", 95});
+  }
+  if (filter.mlp_quant) {
+    list.push_back(
+        {&MLPInt8QuantTransformation, "MLPInt8QuantTransformation", 100});
+  }
+  if (filter.attention_chunk) {
+    list.push_back(
+        {&AttentionChunkTransformation, "AttentionChunkTransformation", 100});
+  }
+  if (filter.rope) {
+    list.push_back({&RopeTransformation, "RopeTransformation", 90});
+  }
+  if (filter.floor_div) {
+    list.push_back({&FloorDivTransformation, "FloorDivTransformation", 90});
+  }
+  if (filter.one_hot_arith) {
+    list.push_back(
+        {&OneHotArithTransformation, "OneHotArithTransformation", 90});
+  }
+  if (filter.entry_embedding || filter.rope || filter.attention_chunk ||
+      filter.one_hot_arith) {
+    list.push_back(
+        {&OrphanCleanupTransformation, "OrphanCleanupTransformation", 80});
+  }
+  if (filter.bool_mask) {
+    list.push_back({&BoolMaskBypassCastTransformation,
+                    "BoolMaskBypassCastTransformation", 75});
+    list.push_back({&BoolMaskCleanupCastTransformation,
+                    "BoolMaskCleanupCastTransformation", 74});
+    list.push_back({&BoolMaskNotEqualTransformation,
+                    "BoolMaskNotEqualTransformation", 72});
+    list.push_back({&BoolMaskTileWrapTransformation,
+                    "BoolMaskTileWrapTransformation", 71});
+    list.push_back({&BoolMaskOpToFloatTransformation,
+                    "BoolMaskOpToFloatTransformation", 70});
+    if (filter.output_bool_cast_not_equal) {
+      list.push_back({&BoolMaskOutputNotEqualTransformation,
+                      "BoolMaskOutputNotEqualTransformation", 55});
+    }
+  }
+  *num_patterns = list.size();
+  *transformations = list.data();
   return kLiteRtStatusOk;
 }
 
@@ -661,4 +939,59 @@ LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
   }
 
   return kLiteRtStatusOk;
+}
+
+namespace {
+
+static const LiteRtCompilerPluginInterface_V1 MediatekCompilerPluginInterface =
+    {
+        .abi_header =
+            {
+                .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
+                .major_version = 1,
+                .minor_version = 0,
+                .reserved = 0,
+            },
+        .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
+        .get_compiler_plugin_soc_manufacturer =
+            LiteRtGetCompilerPluginSocManufacturer,
+        .create_compiler_plugin = LiteRtCreateCompilerPlugin,
+        .destroy_compiler_plugin = LiteRtDestroyCompilerPlugin,
+        .get_compiler_plugin_supported_hardware =
+            LiteRtGetCompilerPluginSupportedHardware,
+        .get_num_compiler_plugin_supported_models =
+            LiteRtGetNumCompilerPluginSupportedSocModels,
+        .get_compiler_plugin_supported_soc_model =
+            LiteRtGetCompilerPluginSupportedSocModel,
+        .compiler_plugin_partition = LiteRtCompilerPluginPartition,
+        .compiler_plugin_compile = LiteRtCompilerPluginCompile,
+        .destroy_compiled_result = LiteRtDestroyCompiledResult,
+        .get_compiled_result_byte_code = LiteRtGetCompiledResultByteCode,
+        .get_compiled_result_num_byte_code =
+            LiteRtCompiledResultNumByteCodeModules,
+        .get_compiled_result_call_info = LiteRtGetCompiledResultCallInfo,
+        .get_num_compiled_result_calls = LiteRtGetNumCompiledResultCalls,
+        .register_all_transformations =
+            LiteRtCompilerPluginRegisterAllTransformations,
+        .get_compiler_plugin_sdk_version = LiteRtGetCompilerPluginSDKVersion,
+        .get_compiled_result_handle = nullptr,
+        .check_compiler_compatibility =
+            LiteRtCompilerPluginCheckCompilerCompatibility,
+    };
+
+}  // namespace
+
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtCompilerPluginQueryInterface(
+    LiteRtCompilerPluginInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtCompilerPluginInterfaceBasic) {
+      *out_interface = &MediatekCompilerPluginInterface;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
 }

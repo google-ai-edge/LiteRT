@@ -19,11 +19,12 @@
 #include <optional>
 #include <string>
 
-#include "neuron/api/NeuronAdapter.h"
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/options/litert_mediatek_options.h"
 #include "litert/cc/internal/litert_shared_library.h"
 #include "litert/cc/litert_expected.h"
+#include "neuron/api/NeuronAdapter.h"
 
 #if LITERT_HAS_AHWB_SUPPORT
 #include <android/hardware_buffer.h>
@@ -33,10 +34,35 @@ struct AHardwareBuffer {};
 
 namespace litert::mediatek {
 
-/** Workaround for the adapter header without definition */
-/* Extended data type -A tensor of 32 bit signed integers that represent real
- * numbers. */
-#define NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL 9014
+// Workarounds for adapter headers that pre-date these operand codes.
+enum {
+  /* A tensor of 32 bit signed integers that represent real numbers. */
+  NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL = 9014,
+  /* A tensor of 2 bit signed integers, per-tensor asymmetric quant. */
+  NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED = 9015,
+  /* A tensor of 2 bit signed integers, per-tensor symmetric quant. */
+  NEURON_EXT_TENSOR_QUANT2_SYMM = 9016,
+  /* A tensor of 2 bit signed integers, per-channel symmetric quant. */
+  NEURON_EXT_TENSOR_QUANT2_SYMM_PER_CHANNEL = 9017,
+  /* A tensor of 2 bit signed integers, per-channel asymmetric quant. */
+  NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED_PER_CHANNEL = 9018,
+};
+
+// Workaround for adapter headers that pre-date NeuronExecutionConfigType
+// (Available since 10.0.0).
+#ifndef NEURON_EXECUTION_CONFIG_UID
+typedef enum {
+  NEURON_EXECUTION_CONFIG_ORIGINAL_UID = 1,
+  NEURON_EXECUTION_CONFIG_JOB_PRIORITY = 2,
+} NeuronExecutionConfigType;
+#endif
+
+// Workaround for adapter headers that pre-date CompiledNetworkType
+// (Available since 10.0.0).
+typedef enum {
+  COMPILED_NETWORK_TYPE_MODEL_CACHE = 0,
+  COMPILED_NETWORK_TYPE_DLA = 1,
+} CompiledNetworkType;
 
 /** Workaround for the adapter header without definition */
 /* NeuronOperationType */
@@ -45,11 +71,12 @@ namespace litert::mediatek {
 static constexpr const char* kExtensionGeneralOpration =
     "com.mediatek.general_operation";
 static constexpr int32_t kMinMagicNumberForNeuronService = 300;
+static constexpr int32_t kMinMagicNumberForNP10 = 400;
 
 /** Option `import_forever` has been recommended by MediaTek to reduce memory */
 /* footprint when using the same I/O buffers across multiple invocations. */
 static constexpr char kDefaultAotCompilationOptions[] =
-    "--apusys-config \"{ \\\"import_forever\\\": true }\"";
+    "--opt-accuracy --opt 3";
 
 // Extension operand
 enum {
@@ -59,18 +86,36 @@ enum {
 
 typedef enum {
   NEURON_FEATURE_UNKNOWN_OP,
+  // Gates NEURON_EXT_TENSOR_QUANT4_SYMM_PER_CHANNEL (9011),
+  // NEURON_TENSOR_QUANT4_ASYMM_SIGNED_PER_CHANNEL (9013), and
+  // NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL (9014).
+  NEURON_FEATURE_EXT_QUANT4_INT32_PER_CHANNEL,
   NEURON_FEATURE_COUNT,
 } NeuronFeatureType;
 
 const NeuronRuntimeVersion kNeuronFeatureMinVersion[NEURON_FEATURE_COUNT] = {
     {8, 2, 24},  // NEURON_FEATURE_UNKNOWN_OP
+    {8, 2, 28},   // NEURON_FEATURE_EXT_QUANT4_INT32_PER_CHANNEL
 };
 
-using NeuronModelPtr = std::unique_ptr<NeuronModel, void (*)(NeuronModel*)>;
+template <typename T>
+struct NeuronDeleter {
+  using FreeFn = void (*)(T*);
+  FreeFn free_fn = nullptr;
+  NeuronDeleter() = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  NeuronDeleter(FreeFn fn) : free_fn(fn) {}
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(T* ptr) const {
+    if (free_fn != nullptr) free_fn(ptr);
+  }
+};
+
+using NeuronModelPtr =
+    std::unique_ptr<NeuronModel, NeuronDeleter<NeuronModel>>;
 using NeuronCompilationPtr =
-    std::unique_ptr<NeuronCompilation, void (*)(NeuronCompilation*)>;
+    std::unique_ptr<NeuronCompilation, NeuronDeleter<NeuronCompilation>>;
 using NeuronExecutionPtr =
-    std::unique_ptr<NeuronExecution, void (*)(NeuronExecution*)>;
+    std::unique_ptr<NeuronExecution, NeuronDeleter<NeuronExecution>>;
 
 class NeuronAdapterApi {
  public:
@@ -91,7 +136,9 @@ class NeuronAdapterApi {
     return aot_compilation_options_;
   }
 
-  absl::string_view JitCompileOptions() const { return ""; }
+  absl::string_view JitCompileOptions() const {
+    return " --opt-accuracy --opt 3";
+  }
 
   Expected<NeuronModelPtr> CreateModel() const;
 
@@ -131,10 +178,23 @@ class NeuronAdapterApi {
   std::string aot_compilation_options_;
 };
 
-// This is not part of the provided NeuronAdapter header for some reason.
+// These functions may be absent from older NeuronAdapter headers.
 int NeuronCompilation_createWithOptions(NeuronModel* model,
                                         NeuronCompilation** compilation,
                                         const char* options);
+int NeuronExecution_setConfig(NeuronExecution* execution, int32_t type,
+                              const void* buffer, size_t length);
+int NeuronExecution_setPreference(NeuronExecution* execution,
+                                  int32_t preference);
+int NeuronExecution_getPreference(NeuronExecution* execution,
+                                  int32_t* preference);
+// Available since NeuronAdapter 10.0.0.
+int NeuronModel_restoreFromCompiledNetworkV3(NeuronModel** model,
+                                             NeuronCompilation** compilation,
+                                             const char* options,
+                                             const void* buffer, size_t size,
+                                             uint8_t needCopyBuffer,
+                                             int32_t networkType, int32_t type);
 
 // A convenient struct for holding function pointers to NeuronAdapter API
 // symbols. These function pointers will be loaded to the shared library on
@@ -166,6 +226,9 @@ struct NeuronAdapterApi::Api {
   decltype(&NeuronExecution_create) execution_create = nullptr;
   decltype(&NeuronExecution_free) execution_free = nullptr;
   decltype(&NeuronExecution_setBoostHint) execution_set_boost_hint = nullptr;
+  decltype(&NeuronExecution_setConfig) execution_set_config = nullptr;
+  decltype(&NeuronExecution_setPreference) execution_set_preference = nullptr;
+  decltype(&NeuronExecution_getPreference) execution_get_preference = nullptr;
   decltype(&NeuronExecution_setInputFromMemory)
       execution_set_input_from_memory = nullptr;
   decltype(&NeuronExecution_setOutputFromMemory)
@@ -187,10 +250,14 @@ struct NeuronAdapterApi::Api {
       model_identify_inputs_and_outputs = nullptr;
   decltype(&NeuronModel_restoreFromCompiledNetwork)
       model_restore_from_compiled_network = nullptr;
+  decltype(&NeuronModel_restoreFromCompiledNetworkV3)
+      model_restore_from_compiled_network_v3 = nullptr;
   decltype(&NeuronModel_setName) model_set_name = nullptr;
   decltype(&NeuronModel_setOperandValue) model_set_operand_value = nullptr;
   decltype(&NeuronModel_setOperandSymmPerChannelQuantParams)
       model_set_symm_per_channel_quant_params = nullptr;
+  decltype(&NeuronModel_setOperandPerChannelQuantParams)
+      model_set_per_channel_quant_params = nullptr;
   decltype(&Neuron_getVersion) get_version = nullptr;
   decltype(&NeuronModel_relaxComputationFloat32toFloat16) relax_fp32_to_fp16 =
       nullptr;

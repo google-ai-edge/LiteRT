@@ -13,7 +13,7 @@
 # limitations under the License.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-# copybara:uncomment load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
+# copybara:uncomment load("@rules_python//python:py_test.bzl", "py_test")
 # copybara:uncomment load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension")
 
 package(
@@ -28,9 +28,12 @@ cc_library(
     hdrs = ["litert_wrapper_utils.h"],
     deps = [
         "//litert/c:litert_common",
-        "//litert/cc:litert_api_with_dynamic_runtime",
+        "//litert/c:litert_tensor_buffer",
+        "//litert/cc:litert_element_type",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_tensor_buffer",
+        "//third_party/py/python_runtime:headers",
         "@com_google_absl//absl/strings:string_view",
-        "@xla//third_party/python_runtime:headers",
     ],
 )
 
@@ -41,15 +44,17 @@ cc_library(
 #     srcs = ["litert_wrapper_utils_test_helper.cc"],
 #     deps = [
 #         ":litert_wrapper_utils",
-#         "//litert/cc:litert_api_with_dynamic_runtime",
+#         "//litert/cc:litert_ranked_tensor_type",
+#         "//litert/cc:litert_tensor_buffer",
 #         "@pybind11",
-#         "@xla//third_party/python_runtime:headers",
+#         "//third_party/py/python_runtime:headers",
 #     ],
 # )
 #
 # py_test(
 #     name = "litert_wrapper_utils_test",
 #     srcs = ["litert_wrapper_utils_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":_litert_wrapper_utils_test_helper",
 #         "@com_google_protobuf//:protobuf_python:use_fast_cpp_protos",  # Automatically added go/proto_python_upb_flip

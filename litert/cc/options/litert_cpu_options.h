@@ -23,13 +23,14 @@
 #include "litert/cc/litert_api_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/cc/options/litert_concrete_options_base.h"
 
 struct LrtCpuOptions;
 
 namespace litert {
 
 /// @brief Defines the C++ wrapper for LiteRT CPU options.
-class CpuOptions {
+class CpuOptions : public ConcreteOptionsBase {
  public:
   /// @brief Creates a new CPU options instance.
   static Expected<CpuOptions> Create() {
@@ -67,10 +68,30 @@ class CpuOptions {
     LiteRtCpuKernelMode mode;
     auto s = LrtGetCpuOptionsKernelMode(options_.get(), &mode);
     if (s == kLiteRtStatusErrorNotFound) {
-      return kLiteRtCpuKernelModeXnnpack;
+      return kLiteRtCpuKernelModeDelegate;
     }
     LITERT_RETURN_IF_ERROR(s);
     return mode;
+  }
+
+  /// @brief Enables YNNPACK to delegate supported ops before XNNPACK.
+  /// Requires a build with `--define litert_enable_ynnpack=true`; otherwise
+  /// XNNPACK is used.
+  Expected<void> SetEnableYNNPack(bool enabled) {
+    LITERT_RETURN_IF_ERROR(
+        LrtSetCpuOptionsEnableYNNPack(options_.get(), enabled));
+    return {};
+  }
+
+  /// @brief Gets whether YNNPACK delegation is enabled.
+  Expected<bool> GetEnableYNNPack() const {
+    bool enabled;
+    auto s = LrtGetCpuOptionsEnableYNNPack(options_.get(), &enabled);
+    if (s == kLiteRtStatusErrorNotFound) {
+      return false;
+    }
+    LITERT_RETURN_IF_ERROR(s);
+    return enabled;
   }
 
   /// @brief Sets the XNNPack flags.
@@ -142,6 +163,15 @@ class CpuOptions {
 
   LrtCpuOptions* Get() { return options_.get(); }
   const LrtCpuOptions* Get() const { return options_.get(); }
+
+  static const char* Discriminator() { return LrtGetCpuOptionsIdentifier(); }
+
+  LiteRtStatus GetOpaqueOptionsData(
+      const char** identifier, void** payload,
+      void (**payload_deleter)(void*)) const override {
+    return LrtGetOpaqueCpuOptionsData(Get(), identifier, payload,
+                                      payload_deleter);
+  }
 
  private:
   explicit CpuOptions(LrtCpuOptions* options) : options_(options) {}

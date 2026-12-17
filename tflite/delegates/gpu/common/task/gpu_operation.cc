@@ -16,14 +16,21 @@ limitations under the License.
 #include "tflite/delegates/gpu/common/task/gpu_operation.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "tflite/delegates/gpu/common/access_type.h"
 #include "tflite/delegates/gpu/common/task/util.h"
@@ -181,7 +188,6 @@ absl::Status ResolveLinking(const GpuInfo& gpu_info,
 // Example: 'args.dst_tensor::type' can be replaced with 'float4'
 absl::Status ResolveConstExprPass(const GpuInfo& gpu_info,
                                   const Arguments& args, std::string* code) {
-  std::string result;
   size_t position = 0;
   constexpr char kArgsPrefix[] = "args.";
   size_t next_position = code->find(kArgsPrefix);
@@ -220,7 +226,6 @@ absl::Status ResolveSelectorsPass(
     const GpuInfo& gpu_info,
     const std::map<std::string, LinkableContext>& linkables,
     const Arguments& args, std::string* code) {
-  std::string result;
   size_t position = 0;
   constexpr char kArgsPrefix[] = "args.";
   size_t next_position = code->find(kArgsPrefix);

@@ -15,8 +15,6 @@ target_sources(litert_test_common
 target_include_directories(litert_test_common PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../../test
     ${CMAKE_CURRENT_SOURCE_DIR}/../../
-    ${TENSORFLOW_SOURCE_DIR}
-    ${TENSORFLOW_SOURCE_DIR}/third_party/xla/third_party/tsl
 )
 
 target_link_libraries(litert_test_common PUBLIC
@@ -24,6 +22,35 @@ target_link_libraries(litert_test_common PUBLIC
     tensorflow-lite
     absl::string_view
     flatbuffers::flatbuffers
+)
+
+add_library(litert_test_load_test_model STATIC)
+
+target_sources(litert_test_load_test_model
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../test/load_test_model.cc
+)
+
+target_link_libraries(litert_test_load_test_model PUBLIC
+    litert_test_common
+    litert_cc_internal
+    absl::string_view
+)
+
+# Context graph registry test
+add_executable(context_graph_registry_test)
+
+target_sources(context_graph_registry_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../dispatch/context_graph_registry_test.cc
+)
+
+target_link_libraries(context_graph_registry_test
+    PRIVATE
+        qnn_context_graph_registry
+        litert_runtime_c_api_static
+        GTest::gmock
+        GTest::gtest_main
 )
 
 # Compiler plugin test
@@ -38,7 +65,25 @@ target_link_libraries(qnn_compiler_plugin_test
     PRIVATE
         qnn_compiler_plugin
         litert_test_common
+        litert_test_load_test_model
         litert_runtime_c_api_shared_lib 
+        GTest::gtest_main
+)
+
+# QNN compose graph test
+add_executable(qnn_compose_graph_test)
+
+target_sources(qnn_compose_graph_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../compiler/qnn_compose_graph_test.cc
+)
+
+target_link_libraries(qnn_compose_graph_test
+    PRIVATE
+        qnn_compiler_plugin
+        qnn_tensor_pool
+        qnn_wrappers
+        flatbuffers::flatbuffers
         GTest::gtest_main
 )
 
@@ -70,6 +115,7 @@ target_sources(qnn_model_test
 
 target_link_libraries(qnn_model_test
     PRIVATE
+        qnn_model_test_instantiation
         qnn_test_utils
         GTest::gmock
         GTest::gtest_main
@@ -80,17 +126,37 @@ add_executable(builder_test)
 
 target_sources(builder_test
     PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/addn_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/broadcast_to_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/conv2d_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/detection_postprocess_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/depthwise_conv2d_test.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/elementwise_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/embedding_lookup_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/fully_connected_test.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/fully_connected_int2_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/hadamard_transform_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/local_response_norm_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/onehot_test.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/pack_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/pad_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/quantize_test.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/relu_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/spatial_transform_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/spatial_transform_nd_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/splitv_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/squeeze_test.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/topk_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/transpose_conv_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qnn_backend_test/builder_test/transpose_conv3d_test.cc
 )
 
 target_link_libraries(builder_test
     PRIVATE
+        qnn_model_test_instantiation
         qnn_test_utils
         qnn_builders
+        flatbuffers::flatbuffers
         GTest::gmock
         GTest::gtest_main
 )
@@ -197,6 +263,21 @@ target_link_libraries(quantize_params_wrapper_test
         GTest::gtest_main
 )
 
+# Flexbuffer helpers test
+add_executable(flexbuffer_helpers_test)
+
+target_sources(flexbuffer_helpers_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/utils/flexbuffer_helpers_test.cc
+)
+
+target_link_libraries(flexbuffer_helpers_test
+    PRIVATE
+        qnn_flexbuffer_helpers
+        flatbuffers::flatbuffers
+        GTest::gtest_main
+)
+
 # Utils test
 add_executable(utils_test)
 
@@ -227,6 +308,7 @@ target_link_libraries(ir_backend_test
     PRIVATE
         qnn_backends
         qnn_common
+        qnn_soc_table
         qnn_miscs
         GTest::gtest_main
 )
@@ -260,6 +342,55 @@ target_link_libraries(dsp_backend_test
     PRIVATE
         qnn_backends
         qnn_common
+        qnn_soc_table
+        qnn_miscs
+        GTest::gtest_main
+)
+
+# Backend factory test
+add_executable(backend_factory_test)
+
+target_sources(backend_factory_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/backends/backend_factory_test.cc
+)
+
+target_link_libraries(backend_factory_test
+    PRIVATE
+        qnn_backends
+        qnn_common
+        qnn_soc_table
+        qnn_miscs
+        GTest::gtest_main
+)
+
+# Graph config builder test
+add_executable(graph_config_builder_test)
+
+target_sources(graph_config_builder_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/backends/graph_config_builder_test.cc
+)
+
+target_link_libraries(graph_config_builder_test
+    PRIVATE
+        qnn_backends
+        GTest::gtest_main
+)
+
+# LPAI backend test
+add_executable(lpai_backend_test)
+
+target_sources(lpai_backend_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/backends/lpai_backend_test.cc
+)
+
+target_link_libraries(lpai_backend_test
+    PRIVATE
+        qnn_backends
+        qnn_common
+        qnn_soc_table
         qnn_miscs
         GTest::gtest_main
 )

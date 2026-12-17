@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/cc/internal/litert_compiled_model_next.h"
+#include "litert/cc/litert_common.h"
 #include "litert/cc/litert_compiled_model.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_environment.h"
@@ -60,11 +61,16 @@ class BenchmarkLoggingListener : public ::tflite::benchmark::BenchmarkListener {
  private:
   std::string result_file_path_ = "";
   std::function<std::string()> summary_provider_;
+  std::string benchmark_subgraph_ = "";
 
  public:
   explicit BenchmarkLoggingListener(
       std::function<std::string()> summary_provider)
       : summary_provider_(summary_provider) {}
+
+  void SetBenchmarkSubgraph(std::string name) {
+    benchmark_subgraph_ = std::move(name);
+  }
 
   void OnBenchmarkStart(
       const ::tflite::benchmark::BenchmarkParams& params) override {
@@ -81,6 +87,10 @@ class BenchmarkLoggingListener : public ::tflite::benchmark::BenchmarkListener {
     auto warmup_us = results.warmup_time_us();
 
     LITERT_LOG(LITERT_INFO, "\n========== BENCHMARK RESULTS ==========");
+    if (!benchmark_subgraph_.empty()) {
+      LITERT_LOG(LITERT_INFO, "Signature name:       %s",
+                 benchmark_subgraph_.c_str());
+    }
     LITERT_LOG(LITERT_INFO, "Model initialization: %.2f ms", init_us / 1000.0);
     LITERT_LOG(LITERT_INFO, "Warmup (first):       %.2f ms",
                warmup_us.first() / 1000.0);
@@ -245,6 +255,8 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
                             BenchmarkParam::Create<bool>(false));
     default_params.AddParam("use_profiler",
                             BenchmarkParam::Create<bool>(false));
+    default_params.AddParam("print_partition_report",
+                            BenchmarkParam::Create<bool>(false));
     default_params.AddParam("enable_perfetto",
                             BenchmarkParam::Create<bool>(false));
     default_params.AddParam("gpu_backend",
@@ -257,6 +269,24 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
                             BenchmarkParam::Create<bool>(false));
     default_params.AddParam("convert_weights_on_gpu",
                             BenchmarkParam::Create<bool>(false));
+    default_params.AddParam("gpu_serialization_dir",
+                            BenchmarkParam::Create<std::string>(""));
+    default_params.AddParam("gpu_model_cache_key",
+                            BenchmarkParam::Create<std::string>(""));
+    default_params.AddParam("gpu_serialize_external_tensors",
+                            BenchmarkParam::Create<bool>(false));
+    default_params.AddParam("gpu_prefer_texture_weights",
+                            BenchmarkParam::Create<bool>(false));
+    default_params.AddParam("gpu_wait_for_weights_conversion_complete",
+                            BenchmarkParam::Create<bool>(false));
+    default_params.AddParam("gpu_cache_compiled_programs_only",
+                            BenchmarkParam::Create<bool>(false));
+    default_params.AddParam("gpu_madvise_original_shared_tensors",
+                            BenchmarkParam::Create<bool>(true));
+    default_params.AddParam("gpu_use_ir_model",
+                            BenchmarkParam::Create<std::string>(""));
+    default_params.AddParam("xnnpack_weight_cache_file_path",
+                            BenchmarkParam::Create<std::string>(""));
     default_params.AddParam("result_file_path",
                             BenchmarkParam::Create<std::string>(""));
     default_params.AddParam("model_runtime_info_output_file",
@@ -291,7 +321,7 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
     return in_file.tellg();
   }
 
-  bool isFullyAccelerated() {
+  bool IsFullyAccelerated() {
     auto is_fully_accelerated = compiled_model_->IsFullyAccelerated();
     if (!is_fully_accelerated.HasValue()) {
       LITERT_LOG(LITERT_ERROR,
@@ -300,6 +330,14 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
     }
     return *is_fully_accelerated;
   }
+
+  int TotalNodeCount() const;
+  int NpuDelegatedNodeCount() const;
+  int NpuPartitionCount() const;
+  int GpuDelegatedNodeCount() const;
+  int GpuPartitionCount() const;
+  int CpuDelegatedNodeCount() const;
+  int CpuPartitionCount() const;
 
   TfLiteStatus RunImpl() override {
     if (!compiled_model_) {
@@ -323,6 +361,23 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
       total_bytes += buffer_bytes;
     }
     return total_bytes;
+  }
+
+  Expected<std::string> GetCurrentSignatureKey() const {
+    std::string signature = params_.Get<std::string>("signature_to_run_for");
+    if (!compiled_model_) {
+      return Unexpected(Status::kErrorNotFound, "Compiled model is null");
+    }
+    // Performs a roundtrip key -> idx -> key lookup because `signature`
+    // defaults to an empty string. CompiledModel::GetSignatureIndex actually
+    // falls back to returning the first signature key in that case.
+    LITERT_ASSIGN_OR_RETURN(auto sigkeys, compiled_model_->GetSignatureKeys());
+    LITERT_ASSIGN_OR_RETURN(size_t index,
+                            compiled_model_->GetSignatureIndex(signature));
+    if (index >= sigkeys.size()) {
+      return Unexpected(Status::kErrorNotFound, "Signature not found");
+    }
+    return std::string(sigkeys[index]);
   }
 
   InputTensorData CreateRandomTensorData(const litert::TensorBuffer& t,
@@ -351,7 +406,7 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
   TfLiteStatus ResetInputsAndOutputs() override {
     if (profiler_) {
       profiler_.StopProfiling();
-      profiler_.GetProfileSummary(compiled_model_->Get());
+      profiler_.GetProfileSummary();
       profiler_.Reset();
       profiler_.StartProfiling();
     }
@@ -383,6 +438,13 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
     flags.push_back(tflite::benchmark::CreateFlag<bool>(
         "use_profiler", &params_, "Whether to use profiler."));
     flags.push_back(tflite::benchmark::CreateFlag<bool>(
+        "print_partition_report", &params_,
+        "Print how the primary subgraph is split between accelerator "
+        "partitions and CPU fallback nodes after compilation: one line per "
+        "execution-plan entry, fallback islands with an opcode histogram, "
+        "bytes crossing each CPU<->accelerator boundary, and a single "
+        "PARTITION_REPORT summary line."));
+    flags.push_back(tflite::benchmark::CreateFlag<bool>(
         "enable_perfetto", &params_, "Whether to enable perfetto tracing."));
     flags.push_back(tflite::benchmark::CreateFlag<std::string>(
         "gpu_backend", &params_,
@@ -408,9 +470,40 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
         "consists of input layer name and range values (both low and high are "
         "inclusive) separated by ',', e.g. input1,1.0,2.0:input2,0,254"));
     flags.push_back(tflite::benchmark::CreateFlag<bool>(
-        "enable_weight_sharing", &params_, "Whether to enable weight (constant tensor) sharing."));
+        "enable_weight_sharing", &params_,
+        "Whether to enable weight (constant tensor) sharing."));
     flags.push_back(tflite::benchmark::CreateFlag<bool>(
-        "convert_weights_on_gpu", &params_, "Whether to convert weights on the GPU."));
+        "convert_weights_on_gpu", &params_,
+        "Whether to convert weights on the GPU."));
+    flags.push_back(tflite::benchmark::CreateFlag<std::string>(
+        "gpu_serialization_dir", &params_,
+        "Path to the GPU shader serialization directory."));
+    flags.push_back(tflite::benchmark::CreateFlag<std::string>(
+        "gpu_model_cache_key", &params_,
+        "Model cache key for GPU shader serialization."));
+    flags.push_back(tflite::benchmark::CreateFlag<bool>(
+        "gpu_serialize_external_tensors", &params_,
+        "Whether to serialize external constant tensors in weight cache."));
+    flags.push_back(tflite::benchmark::CreateFlag<bool>(
+        "gpu_prefer_texture_weights", &params_,
+        "Whether to prefer texture weights for GPU."));
+    flags.push_back(tflite::benchmark::CreateFlag<bool>(
+        "gpu_wait_for_weights_conversion_complete", &params_,
+        "Whether to block and wait for weights conversion on GPU complete."));
+    flags.push_back(tflite::benchmark::CreateFlag<bool>(
+        "gpu_cache_compiled_programs_only", &params_,
+        "Whether to cache only the compiled programs."));
+    flags.push_back(tflite::benchmark::CreateFlag<bool>(
+        "gpu_madvise_original_shared_tensors", &params_,
+        "Whether to madvise original shared tensors after use."));
+    flags.push_back(tflite::benchmark::CreateFlag<std::string>(
+        "gpu_use_ir_model", &params_,
+        "Whether to use IrModel instead of legacy GraphFloat32 for GPU. "
+        "Values: 'true', 'false', or empty for system default."));
+    flags.push_back(tflite::benchmark::CreateFlag<std::string>(
+        "xnnpack_weight_cache_file_path", &params_,
+        "Path to an XNNPACK packed-weight cache file. Use ':memory' for an "
+        "in-memory cache on supported builds."));
     return flags;
   }
 
@@ -428,6 +521,8 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
   std::unique_ptr<Model> model_;
 
  private:
+  static Options CreateCompiledModelOptions(const BenchmarkParams& params);
+
   std::unique_ptr<litert::Environment> environment_;
   std::unique_ptr<litert::CompiledModelNext> compiled_model_;
   std::unique_ptr<std::vector<litert::TensorBuffer>> input_buffers_;
@@ -441,6 +536,20 @@ class BenchmarkLiteRtModel : public BenchmarkModel {
 
   friend class BenchmarkLiteRtModelTest;
 };
+
+// Replaces the values of selected NPU vendor flags (e.g.
+// `--qualcomm_htp_performance_mode`) with benchmark-specific defaults such as
+// burst performance mode and vendor logging turned off.
+//
+// NPU vendor options are always built from the vendor flags through
+// `OptionsParserRegistry`, the same way as in `run_model`. To keep explicitly
+// passed flags in control, call this function *before* the command line is
+// parsed: values given on the command line (including values that equal the
+// library defaults) then override these defaults.
+//
+// Vendor flags are process-global state. Call this only from a binary's `main`
+// or from tests that restore the flags (e.g. with `absl::FlagSaver`).
+void SetBenchmarkNpuFlagDefaults();
 
 }  // namespace benchmark
 }  // namespace litert

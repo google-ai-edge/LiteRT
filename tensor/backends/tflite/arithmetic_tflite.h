@@ -36,15 +36,21 @@ struct TfLiteMixinTag {};
 template <>
 struct ApiType<tflite::half> : internal::StorageImpl<Type::kFP16, fp16_t> {};
 
+absl::StatusOr<::tflite::TensorType> ToTfLite(Type type);
+
 namespace graph {
 
 struct TfLiteOpBuildInfo {
   ::tflite::BuiltinOperator builtin_code;
   std::optional<::tflite::BuiltinOptionsUnion> builtin_options = std::nullopt;
+  std::optional<::tflite::BuiltinOptions2Union> builtin_options_2 =
+      std::nullopt;
 
   // Present only when builtin_code is BuiltinOperator_CUSTOM.
   const std::string* custom_code = nullptr;
   const std::vector<uint8_t>* custom_options = nullptr;
+
+  std::vector<graph::Tensor> inputs;
 
   template <typename OpCodeT>
   explicit TfLiteOpBuildInfo(OpCodeT code)
@@ -352,6 +358,13 @@ class OpMixin<LessOperation, TfLiteMixinTag> : public TfLiteOperation {
 };
 
 template <>
+class OpMixin<LessEqualOperation, TfLiteMixinTag> : public TfLiteOperation {
+ public:
+  absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
+      const graph::Operation& op) const override;
+};
+
+template <>
 class OpMixin<GreaterOperation, TfLiteMixinTag> : public TfLiteOperation {
  public:
   absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
@@ -527,6 +540,14 @@ class OpMixin<CustomOperation, TfLiteMixinTag> : public TfLiteOperation {
 };
 
 template <>
+class OpMixin<StableHLOCompositeOperation, TfLiteMixinTag>
+    : public TfLiteOperation {
+ public:
+  absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
+      const graph::Operation& op) const override;
+};
+
+template <>
 class OpMixin<AveragePool2DOperation, TfLiteMixinTag> : public TfLiteOperation {
  public:
   absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
@@ -662,6 +683,13 @@ class OpMixin<MeanOperation, TfLiteMixinTag> : public TfLiteOperation {
 
 template <>
 class OpMixin<ProbeOperation, TfLiteMixinTag> : public TfLiteOperation {
+ public:
+  absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
+      const graph::Operation& op) const override;
+};
+
+template <>
+class OpMixin<IdentityOperation, TfLiteMixinTag> : public TfLiteOperation {
  public:
   absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
       const graph::Operation& op) const override;

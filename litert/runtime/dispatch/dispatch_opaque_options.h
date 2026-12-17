@@ -16,6 +16,9 @@
 #define ODML_LITERT_LITERT_RUNTIME_DISPATCH_DISPATCH_OPAQUE_OPTIONS_H_
 
 #include <cstddef>
+#include <string>
+#include <vector>
+
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
@@ -28,6 +31,20 @@ namespace litert::internal {
 //
 // Note: Since they're alway build together, this structure doesn't need to be
 // ABI stable.
+//
+// This is an internal typed wrapper for a `LiteRtOpaqueOptions` node used to
+// pass runtime-generated model metadata from `CompiledModel` to the dispatch
+// delegate while delegates are created and applied.
+//
+// Unlike user-facing option builders such as `CpuOptions`, this object is
+// itself an opaque transport node. `CompiledModel` creates it after model
+// allocation and JIT metadata are available, temporarily appends it to
+// `LiteRtOptionsT::options`, and the dispatch delegate retrieves it using
+// `Discriminator()`.
+//
+// The producer and consumer are built together and the payload remains within
+// the same runtime, so it may contain in-process pointers and handles and does
+// not require a serialized or ABI-stable representation.
 class DispatchDelegateOptions : public OpaqueOptions {
  public:
   using OpaqueOptions::OpaqueOptions;
@@ -89,6 +106,16 @@ class DispatchDelegateOptions : public OpaqueOptions {
 
   // Returns whether the file region metadata (offset or size) is populated.
   Expected<bool> HasAllocBaseFileRegion();
+
+  // expected_function_names ---------------------------------------------------
+
+  // Function names of the dispatch ops in the selected signatures. Empty when
+  // all signatures are active. The dispatch delegate forwards them to the
+  // Dispatch API via LiteRtDispatchDeviceContextSetExpectedFunctions().
+  Expected<void> SetExpectedFunctionNames(std::vector<std::string> names);
+
+  // Get the expected function names.
+  Expected<std::vector<std::string>> GetExpectedFunctionNames();
 };
 
 }  // namespace litert::internal

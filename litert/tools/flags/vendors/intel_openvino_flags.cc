@@ -11,13 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-//
-// Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/tools/flags/vendors/intel_openvino_flags.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/flags/flag.h"  // from @com_google_absl
@@ -46,6 +44,17 @@ ABSL_FLAG(std::string, intel_openvino_configs_map, "",
           "Configuration options for Intel OpenVINO as comma-separated "
           "key=value pairs "
           "(e.g., 'INFERENCE_PRECISION_HINT=f16,CACHE_DIR=/tmp/cache').");
+
+ABSL_FLAG(bool, intel_openvino_enable_weight_sharing, true,
+          "Whether to enable cross-partition weight sharing for Intel "
+          "OpenVINO. Disable this to emit standalone per-partition bytecode "
+          "instead of a shared GlobalGraph container.");
+
+ABSL_FLAG(std::string, intel_openvino_dump_ovir_dir, "",
+          "Debug: if set, the Intel OpenVINO compiler plugin dumps each "
+          "partition's OpenVINO IR with weights (Partition_<idx>.xml/.bin) "
+          "into this directory. Compilation fails if the dump cannot be "
+          "written.");
 
 ABSL_FLAG(std::string, intel_openvino_graph_backends, "",
           "Per-graph (per-partition) OpenVINO target device.  Accepts either "
@@ -137,6 +146,13 @@ Expected<void> UpdateIntelOpenVinoOptionsFromFlags(
     IntelOpenVinoOptions& options) {
   options.SetPerformanceMode(
       absl::GetFlag(FLAGS_intel_openvino_performance_mode));
+  options.SetEnableWeightSharing(
+      absl::GetFlag(FLAGS_intel_openvino_enable_weight_sharing));
+  const std::string dump_ovir_dir =
+      absl::GetFlag(FLAGS_intel_openvino_dump_ovir_dir);
+  if (!dump_ovir_dir.empty()) {
+    options.SetDumpOvirDir(dump_ovir_dir);
+  }
 
   // Parse configs map options from the flag (comma-separated key=value pairs)
   const std::string configs_map_str =
@@ -145,9 +161,13 @@ Expected<void> UpdateIntelOpenVinoOptionsFromFlags(
     std::vector<std::string> config_pairs =
         absl::StrSplit(configs_map_str, ',');
     for (const auto& pair : config_pairs) {
-      std::vector<std::string> key_value = absl::StrSplit(pair, '=');
-      if (key_value.size() == 2) {
-        options.SetConfigsMapOption(key_value[0].c_str(), key_value[1].c_str());
+      // Split on the first '=' only so values may themselves contain '='
+      // (e.g. NPU_COMPILATION_MODE_PARAMS=enable-flash-sdpa-conversion=true).
+      const std::pair<std::string, std::string> key_value =
+          absl::StrSplit(pair, absl::MaxSplits('=', 1));
+      if (!key_value.first.empty() && absl::StrContains(pair, '=')) {
+        options.SetConfigsMapOption(key_value.first.c_str(),
+                                    key_value.second.c_str());
       } else {
         LITERT_LOG(
             LITERT_WARNING,
@@ -259,7 +279,7 @@ namespace litert::intel_openvino {
 
 LITERT_REGISTER_OPTIONS_PARSER([](Options& options) -> Expected<void> {
   LITERT_ASSIGN_OR_RETURN(auto& intel_openvino_opts,
-                          options.GetIntelOpenVinoOptions());
+                          options.GetOptions<IntelOpenVinoOptions>());
   return UpdateIntelOpenVinoOptionsFromFlags(intel_openvino_opts);
 });
 

@@ -18,20 +18,14 @@ The Dispatch API is intended to replace the existing TFLite Delegate. It enables
 
 They’re all C APIs for ABI compatibility.
 
-Here is a snippet of Dispatch API. Full APIs are defined in [vendors/c/litert_dispatch.h](./vendors/c/litert_dispatch.h).
+Here is a snippet of the Dispatch API entry point. Full APIs are defined in [vendors/c/litert_dispatch_api.h](./vendors/c/litert_dispatch_api.h) and [vendors/c/litert_dispatch.h](./vendors/c/litert_dispatch.h).
 
 ```c
-// Initialize the Dispatch API runtime.
-LITERT_CAPI_EXPORT LiteRtStatus
-LiteRtDispatchInitialize(const LiteRtRuntimeContext* runtime_context, LiteRtEnvironment environment, LiteRtOptions options);
-
-// Return the version of the Dispatch API runtime.
-LITERT_CAPI_EXPORT LiteRtStatus
-LiteRtDispatchGetApiVersion(LiteRtApiVersion* api_version);
-
-// Return the vendor id of the Dispatch API runtime.
-LITERT_CAPI_EXPORT LiteRtStatus
-LiteRtDispatchGetVendorId(const char** vendor_id);
+// Query the Dispatch API interface for a given interface ID and caller runtime version.
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version,
+    LiteRtInterface* out_interface);
 ```
 
 ## How is it used?
@@ -71,6 +65,9 @@ sequenceDiagram
     Delegate->>Dispatch: LiteRtDispatchGetCapabilities()
     Delegate->>Dispatch: LiteRtDispatchDeviceContextCreate()
     Dispatch-->>Delegate: LiteRtDispatchDeviceContext
+    opt Selected signatures specified
+        Delegate->>Dispatch: LiteRtDispatchDeviceContextSetExpectedFunctions()
+    end
     Delegate->>Dispatch: LiteRtDispatchInvocationContextCreate(device_context)
     Dispatch-->>Delegate: LiteRtDispatchInvocationContext
     Delegate->>Dispatch: LiteRtDispatchGetInputRequirements()
@@ -133,11 +130,64 @@ The following repo has C and C++ API implementation:
   - `litert/c/options/`
   - `litert/cc/options/`
 
-Check [LiteRT OpaqueOptions with TOML](https://github.com/google-ai-edge/LiteRT/blob/main/g3doc/apis/opaque_options_toml.md) for details.
+Check [LiteRT OpaqueOptions with TOML](https://github.com/google-ai-edge/LiteRT/blob/main/docs/apis/opaque_options_toml.md) for details.
 
 ### LiteRtDispatchDeviceContextCreate
 
 This is a function that creates an opaque `LiteRtDispatchDeviceContext` object. Each NPU vendor will use their own SDK to create a mapped object that is used for inference of each model. That object type is `LiteRtDispatchDeviceContextT` which is a concrete type inside of the vendor's Dispatch API implementation. And returned as an opaque object `LiteRtDispatchDeviceContext`.
+
+### LiteRtDispatchDeviceContextSetExpectedFunctions (optional)
+
+```c
+LITERT_CAPI_EXPORT LiteRtStatus
+LiteRtDispatchDeviceContextSetExpectedFunctions(
+    LiteRtDispatchDeviceContext device_context,
+    const char* const* function_names, int num_function_names);
+```
+
+Informs the Dispatch API runtime that only the given functions (corresponding to
+`function_name` in `LiteRtDispatchInvocationContextCreate()`) will be used with
+`device_context`, for example when only a subset of the model signatures is
+selected via `RuntimeOptions::SetSelectedSignatures()`.
+
+If used, this function must be called after
+`LiteRtDispatchDeviceContextCreate()` and before any
+`LiteRtDispatchInvocationContextCreate()` call on `device_context`. This is only
+a hint: vendor runtimes may use it to avoid deserializing or loading unused
+functions from an executable that holds multiple functions, and must still
+accept invocation contexts for other functions. Runtimes that do not implement
+`device_context_set_expected_functions` in `LiteRtDispatchInterface_V1` ignore
+the call.
+
+### LiteRtDispatchDeviceContextSetModelFile (optional)
+
+```c
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file);
+```
+
+Tells the Dispatch API runtime which file backs the model, for vendor runtimes
+that read or map the model file themselves. `LiteRtDispatchModelFile` carries
+the Windows OS file `HANDLE` of the model file, the offset of the model buffer
+in that file, and its size. On Windows a C runtime file descriptor is only valid
+in the modules that share the C runtime that issued it, so the descriptor in
+`LiteRtMemBuffer::fd` cannot be used across the Dispatch library boundary; the
+`HANDLE` can.
+
+If used, this function must be called after
+`LiteRtDispatchDeviceContextCreate()` and before any
+`LiteRtDispatchInvocationContextCreate()` call on `device_context`. The struct
+and the handle it holds are only valid during the call: a vendor runtime that
+keeps using the file must reopen or duplicate the handle before it returns, and
+must never close it. Runtimes that do not implement
+`device_context_set_model_file` in `LiteRtDispatchInterface_V1` (added in
+Dispatch ABI 1.1) ignore the call.
+
+`LiteRtDispatchModelFile` starts with `LiteRtAbiHeader`, and new fields are only
+appended. Check `LITERT_ABI_HAS_MEMBER(model_file, 1, field)` before reading a
+field, and do not copy more than `model_file->abi_header.struct_size` bytes.
+`LiteRtMemBuffer` has no such header, so its layout is frozen.
 
 ### LiteRtDispatchInvocationContextCreate
 
@@ -218,14 +268,17 @@ API should provide custom hardware buffer handlers for creating, destroying,
 locking, and unlocking custom tensor buffers.
 
 This information is passed to LiteRT Runtime with the
-`LiteRtCustomTensorBufferHandlersDef` struct in the `LiteRtDispatchApi`
-returned by `LiteRtDispatchGetApi`. Then, the LiteRT runtime will automatically
-register these handlers when the Dispatch API is initialized.
+`LiteRtCustomTensorBufferHandlersDef_V1` struct returned by
+`LiteRtDispatchQueryInterface` when queried with
+`kLiteRtInterfaceCustomTensorBufferHandlers`. Then, the LiteRT runtime will
+automatically register these handlers when the Dispatch API is initialized.
 
-Here is the definition of `LiteRtCustomTensorBufferHandlersDef`:
+Here is the definition of `LiteRtCustomTensorBufferHandlersDef_V1`:
 
 ```c
-typedef struct LiteRtCustomTensorBufferHandlersDef {
+typedef struct LiteRtCustomTensorBufferHandlersDef_V1 {
+  LiteRtAbiHeader abi_header;
+
   CreateCustomTensorBuffer create_func;
   DestroyCustomTensorBuffer destroy_func;
   LockCustomTensorBuffer lock_func;
@@ -239,21 +292,12 @@ typedef struct LiteRtCustomTensorBufferHandlersDef {
   size_t num_supported_buffer_types;
   LiteRtTensorBufferType
       supported_buffer_types[LITERT_CUSTOM_BUFFER_HANDLERS_DEF_MAX_SUPPORTED_BUFFER_TYPES];
-} LiteRtCustomTensorBufferHandlersDef;
+} LiteRtCustomTensorBufferHandlersDef_V1;
 ```
 
-Vendors should initialize this struct and set the `tensor_buffer_handlers_def`
-field in `LiteRtDispatchApi`.
-
-```c
-typedef struct LiteRtDispatchApi {
-  LiteRtApiVersion version;
-  LiteRtDispatchInterface* interface;
-  LiteRtDispatchAsyncInterface* async_interface;
-  LiteRtDispatchGraphInterface* graph_interface;
-  LiteRtCustomTensorBufferHandlersDef* tensor_buffer_handlers_def; // Set this field
-} LiteRtDispatchApi;
-```
+Vendors supporting custom tensor buffers should implement
+`LiteRtDispatchQueryInterface` to return this struct when
+`interface_id == kLiteRtInterfaceCustomTensorBufferHandlers`.
 
 #### Buffer Requirement Handshaking
 
@@ -313,8 +357,12 @@ LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchUnregisterTensorBuffer(
 
 ## Resources
 
-
-
+-   [Build Your Own NPU Backend](./BUILD_YOUR_OWN_BACKEND.md)
+-   [Compiler Plugins](./COMPILER_PLUGIN.md)
+-   [JIT Compilation in LiteRT](./JIT_COMPILATION.md)
+-   [LiteRT Runtime Decoupling with RuntimeContext](https://github.com/google-ai-edge/LiteRT/blob/main/docs/apis/runtime_context.md)
+-   [Tensor Registration API](https://github.com/google-ai-edge/LiteRT/blob/main/docs/apis/tensor_buffer_registry.md)
+-   [Reference Implementation (`vendors/examples/`)](./vendors/examples/)
 
 ## An example NPU inference with Dispatch API
 
@@ -570,4 +618,71 @@ illustrate how it operates.
             kLiteRtStatusOk);
   EXPECT_EQ(LiteRtDispatchDeviceContextDestroy(device_context),
             kLiteRtStatusOk);
+```
+
+## API Versioning and Extension
+
+LiteRT Dispatch API uses a versioned interface query mechanism with
+`LiteRtAbiHeader` at offset 0 for ABI stability and bidirectional version
+negotiation across shared library boundaries.
+
+### How it works
+
+1.  **Single Entry Point:** The dispatch shared library exports a single C
+    symbol: `LiteRtDispatchQueryInterface`.
+2.  **Bidirectional Negotiation:** The runtime calls this function, passing a
+    specific interface ID (e.g., `kLiteRtInterfaceBasic`,
+    `kLiteRtInterfaceAsync`, `kLiteRtInterfaceGraph`, or
+    `kLiteRtInterfaceCustomTensorBufferHandlers`) and its own
+    `LiteRtApiVersion litert_runtime_version`.
+3.  **Major Tables + Header at Offset 0:** Every interface table
+    (`LiteRtDispatchInterface_V1`, `LiteRtDispatchAsyncInterface_V1`,
+    `LiteRtDispatchGraphInterface_V1`, `LiteRtCustomTensorBufferHandlersDef_V1`)
+    starts with `LiteRtAbiHeader abi_header` (`struct_size`, `major_version`,
+    `minor_version`) at offset 0. New functions within a major version are
+    appended to the end of the struct, and `struct_size` grows automatically
+    via `sizeof(...)`. Data structs that may grow, such as
+    `LiteRtDispatchModelFile`, start with the same header. `LiteRtMemBuffer`
+    has no header and is frozen.
+4.  **Bounds-Checked Invocation:** The runtime inspects
+    `abi_header.major_version` and uses
+    `LITERT_ABI_HAS_API(api, /*req_major=*/1, member)` to verify struct bounds
+    (`offset + sizeof <= struct_size`) and pointer non-nullness before invoking
+    any function pointer.
+
+### Example: Implementing `LiteRtDispatchQueryInterface`
+
+```cpp
+static const LiteRtDispatchInterface_V1 MyDispatchInterface = {
+    .abi_header = {
+        .struct_size = sizeof(LiteRtDispatchInterface_V1),
+        .major_version = 1,
+        .minor_version = 0,
+        .reserved = 0,
+    },
+    .initialize = MyDispatchInitialize,
+    // ... other V1 function pointers ...
+};
+
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus
+LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version,
+    LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &MyDispatchInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlers) {
+      *out_interface = &MyTensorBufferHandlers;
+      return kLiteRtStatusOk;
+    }
+  }
+
+  return kLiteRtStatusErrorUnsupported;
+}
 ```

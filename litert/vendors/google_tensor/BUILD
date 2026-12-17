@@ -30,17 +30,23 @@ litert_lib(
         "adapter_aot.h",
     ],
     hdrs = ["adapter.h"],
-    data = [
-        # copybara:uncomment_begin(google-only)
-        # "//platforms/darwinn/compiler/external:litert_plugin_compiler",
-        # copybara:uncomment_end
-    ],
-    linkopts = [
-        # TODO(abhirs): Make this work for OS.
-        #copybara:comment_begin(google-only)
-        make_rpaths(["platforms/darwinn/compiler/external"]),
-        # copybara:uncomment_end
-    ],
+    data = select({
+        "//litert:build_for_3p": [],
+        "//conditions:default": [
+            # copybara:uncomment_begin(google-only)
+            # "//platforms/darwinn/compiler/external:litert_plugin_compiler",
+            # copybara:uncomment_end
+        ],
+    }),
+    linkopts = select({
+        "//litert:build_for_3p": [],
+        "//conditions:default": [
+            # TODO(abhirs): Make this work for OS.
+            #copybara:comment_begin(google-only)
+            make_rpaths(["platforms/darwinn/compiler/external"]),
+            # copybara:uncomment_end
+        ],
+    }),
     tags = [
         # Don't build/test in OS until liblitert_plugin_compiler.so is available.
         "nobuilder",
@@ -49,14 +55,15 @@ litert_lib(
     ungrte = False,
     deps = [
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
         "//litert/core:dynamic_loading",
         "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/debugging:leak_check",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -95,25 +102,47 @@ litert_lib(
     ],
     hdrs = ["adapter.h"],
     defines = ["LITERT_GOOGLE_TENSOR_ODC=1"],
+    local_defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":edgetpu_compiler_api",
         ":edgetpu_compiler_options_cc_proto",
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc/internal:litert_shared_library",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings",
-    ],
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ] + select({
+        # copybara:uncomment_begin(google-only)
+        # "//litert:build_for_3p": [
+        # "//litert/vendors/google_tensor/compiler:google_tensor_options_3p_cc_proto",
+        # ],
+        # copybara:uncomment_end
+        "//conditions:default": [
+            "//litert/vendors/google_tensor/compiler:google_tensor_options_cc_proto",
+        ],
+    }),
 )
 
 litert_lib(
     name = "adapter",
     hdrs = ["adapter.h"],
+    visibility = [
+        "//litert:__subpackages__",
+        "//litert:litert_friends",
+    ],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/cc:litert_expected",
+        "@com_google_absl//absl/types:span",
     ] + select({
         "//litert:android": [":adapter_odc"],
         "//conditions:default": [":adapter_aot"],
@@ -128,6 +157,10 @@ cc_test(
         "//litert/test:tflite_test_data",
     ],
     linkstatic = 1,
+    local_defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     tags = [
         # Tests with ungrte deps do not currently work on forge.
         "no-remote-exec",
@@ -138,6 +171,7 @@ cc_test(
         # Sanitizer runtime doesn't work with anything that uses dlopen.
         "nosan",
         "manual",
+        "noheapcheck",
     ],
     # This test can only be run on Android and Linux.
     target_compatible_with = select({
@@ -147,14 +181,27 @@ cc_test(
     }),
     deps = [
         ":adapter",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/c:litert_runtime_c_api_shared_lib",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_buffer_ref",
+        "//litert/core/model:model_serialize",
         "//litert/test:common",
+        "//litert/test:load_test_model",
         "//litert/test:matchers",
-        "//litert/vendors/google_tensor/compiler:google_tensor_options_cc_proto",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest_main",
-    ],
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main_no_heapcheck",
+    ] + select({
+        # copybara:uncomment_begin(google-only)
+        # "//litert:build_for_3p": [
+        # "//litert/vendors/google_tensor/compiler:google_tensor_options_3p_cc_proto",
+        # ],
+        # copybara:uncomment_end
+        "//conditions:default": [
+            "//litert/vendors/google_tensor/compiler:google_tensor_options_cc_proto",
+        ],
+    }),
 )

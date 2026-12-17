@@ -349,18 +349,82 @@ def LowerQuantAnnotationsPass : Pass<"tfl-lower-quant-annotations", "mlir::Modul
   let dependentDialects = [
     "TFL::TensorFlowLiteDialect",
     "mlir::quant::QuantDialect",
-    "TF::TensorFlowDialect",
     "stablehlo::StablehloDialect"
   ];
 }
 
-def PropagateQsvPass : Pass<"tfl-propagate-qsv", "mlir::ModuleOp"> {
-  let summary = "Propagates Quantization Scale/Value (QSV) information through the graph.";
+def FoldStablehloConstantTransformsPass : Pass<"tfl-fold-stablehlo-constant-transforms", "mlir::ModuleOp"> {
+  let summary = "Folds stablehlo.transpose and stablehlo.reshape operations on constants.";
   let description = [{
-      This transformation pass propagates the QSV data across operations in the
-      TensorFlow Lite dialect.
+      Unlike the upstream folders, this handles `DenseResourceElementsAttr`
+      operands, which is what large weights are stored as by the time they
+      reach this point in the pipeline. Reshapes reuse the input blob, and a
+      blob shared by several constants is transposed once, in place when all
+      of its users are folded the same way.
   }];
-  let constructor = "CreatePropagateQsvPass()";
+  let constructor = "CreateFoldStablehloConstantTransformsPass()";
+  let dependentDialects = [
+    "TFL::TensorFlowLiteDialect",
+    "mlir::arith::ArithDialect",
+    "stablehlo::StablehloDialect"
+  ];
+}
+
+def FuseA4W2DRQFullyConnectedPass : Pass<"tfl-fuse-a4w2-drq-fully-connected", "mlir::func::FuncOp"> {
+  let summary = "Collapses a blockwise a4w2 dynamic range quantized pattern into a single fully_connected.";
+  let description = [{
+      Matches a `blockwise_quantize` / `blockwise_dequantize` pair feeding the
+      activations of a `tfl.fully_connected` whose filter is a
+      `blockwise_dequantize` of an i2 constant, and rewrites it into one
+      `tfl.fully_connected` with per-axis i2 weights and a `tfl.quant_spec`
+      naming the contract the weight zero point selects:
+      `cint2_fp32_int4_e8m0_drq` for the centered grid (zero point -0.5), or
+      `int2_fp32_int4_e8m0_drq` for the plain grid (zero point 0 or absent).
+  }];
+  let constructor = "CreateFuseA4W2DRQFullyConnectedPass()";
+  let dependentDialects = [
+    "TFL::TensorFlowLiteDialect",
+    "mlir::quant::QuantDialect"
+  ];
+}
+
+def LowerBlockwiseDequantizePass : Pass<"tfl-lower-blockwise-dequantize", "mlir::func::FuncOp"> {
+  let summary = "Lowers constant blockwise dequantizes to dequantizes of blockwise quantized constants.";
+  let description = [{
+      Rewrites a `tfl.blockwise_dequantize` whose input, scales and zero points
+      are all constants into a `tfl.pseudo_qconst` with a
+      `!tfl.blockwise_quant` element type feeding a `tfl.dequantize`. Unlike
+      `tfl.blockwise_dequantize`, the result can be exported: the parameters
+      are serialized as `BlockwiseQuantization` with a `block_shape`.
+  }];
+  let constructor = "CreateLowerBlockwiseDequantizePass()";
+  let dependentDialects = [
+    "TFL::TensorFlowLiteDialect"
+  ];
+}
+
+def FoldFp16CastsIntoFullyConnectedPass : Pass<"tfl-fold-fp16-casts-into-fully-connected", "mlir::func::FuncOp"> {
+  let summary = "Folds f16 <-> f32 casts around a float fully_connected into it.";
+  let description = [{
+      Rewrites `cast(f32 -> f16)(fully_connected(cast(f16 -> f32)(x), w, b))`
+      into `fully_connected(x, w, b)` with an f16 result. The filter and bias
+      keep their types, so the result is a mixed precision fully_connected
+      (f16 activations, f32 or quantized weights) that only runtimes supporting
+      that combination can execute.
+  }];
+  let constructor = "CreateFoldFp16CastsIntoFullyConnectedPass()";
+  let dependentDialects = [
+    "TFL::TensorFlowLiteDialect"
+  ];
+}
+
+def PropagateQParamsPass : Pass<"tfl-propagate-qparams", "mlir::ModuleOp"> {
+  let summary = "Propagates Quantization Parameters (scale and zero point) information through the graph.";
+  let description = [{
+      This transformation pass propagates the quantization parameters across
+      operations in the TensorFlow Lite dialect.
+  }];
+  let constructor = "CreatePropagateQParamsPass()";
   let dependentDialects = [
     "TFL::TensorFlowLiteDialect",
     "mlir::quant::QuantDialect"

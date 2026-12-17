@@ -20,7 +20,7 @@ def litert_friends():
     Return the package group declaration for internal code locations that need
     visibility to all LiteRT APIs"""
 
-    return []
+    return ["public"]
 
 def friends_of_litert_runtime_builtin_static():
     """Targets with access to litert_runtime_builtin_static target.
@@ -28,6 +28,13 @@ def friends_of_litert_runtime_builtin_static():
     Return the targets outside of the LiteRT code location that nevertheless have
     visibility into the internal `litert_runtime_builtin_static` target."""
     return []
+
+def friends_of_google_tensor_compiler_plugin():
+    """Targets with access to the google_tensor compiler_plugin target.
+
+    Return the targets outside of the LiteRT code location that nevertheless have
+    visibility into the internal `compiler_plugin` target."""
+    return ["//ci/tools/python/wheel:__subpackages__"]
 
 def gl_native_deps():
     """This is a no-op outside of Google."""
@@ -57,6 +64,68 @@ def litert_android_linkopts():
         "//conditions:default": [],
     })
 
+def litert_platform_defines():
+    """This is a no-op outside of Google."""
+    return []
+
+def litert_linkopts_unstripped():
+    """Defines linker flags to reduce size of LiteRT binary without stripping symbols."""
+    return select({
+        "//litert:android": [
+            "-latomic",
+            "-Wl,--gc-sections",
+            "-Wl,--as-needed",
+            "-Wl,-z,max-page-size=16384",
+        ],
+        "//litert:macos": [],
+        "//litert:ios": [],
+        "//litert:windows": [],
+        "//conditions:default": [
+            "-Wl,--gc-sections",
+            "-Wl,--as-needed",
+        ],
+    })
+
+def litert_linkopts():
+    """Defines linker flags to reduce size of LiteRT binary."""
+    return select({
+        "//litert:android": [
+            "-Wl,-s",
+            "-latomic",
+            "-Wl,--gc-sections",
+            "-Wl,--as-needed",
+            "-Wl,-z,max-page-size=16384",
+        ],
+        "//litert:macos": [],
+        "//litert:ios": [],
+        "//litert:windows": [],
+        "//conditions:default": [
+            "-Wl,-s",
+            "-Wl,--gc-sections",
+            "-Wl,--as-needed",
+        ],
+    })
+
+def litert_jni_linkopts():
+    return select({
+        "//litert:android": [
+            "-Wl,-s",
+            "-latomic",
+            "-Wl,--gc-sections",
+            "-Wl,--as-needed",
+            "-Wl,-z,max-page-size=16384",
+        ],
+        "//conditions:default": [
+            "-Wl,-s",
+        ],
+    })
+
+def litert_linkopts_no_undefined():
+    return select({
+        "//litert:macos": ["-Wl,-undefined,error"],
+        "//conditions:default": ["-Wl,--no-undefined"],
+    })
+
 def litert_metal_opts():
     return select({
         "//litert:ios": ["-ObjC++", "-fobjc-arc"],
@@ -65,15 +134,14 @@ def litert_metal_opts():
     })
 
 def litert_metal_linkopts():
-    """This is a no-op outside of Google."""
-    return []
-
-def litert_metal_deps_without_gpu_environment():
     return select({
-        "//litert:ios": ["//tflite/delegates/gpu/metal:metal_device"],
-        "//litert:macos": ["//tflite/delegates/gpu/metal:metal_device"],
+        "//litert:ios": ["-framework Metal"],
+        "//litert:macos": ["-framework Metal"],
         "//conditions:default": [],
     })
+
+def litert_metal_deps_without_gpu_environment():
+    return []
 
 def litert_metal_deps():
     return litert_metal_deps_without_gpu_environment() + select({
@@ -84,7 +152,12 @@ def litert_metal_deps():
 
 # Dependencies for GPU accelerators for each platform.
 def litert_gpu_accelerator_deps():
-    return []
+    return select({
+        "//litert/build_common:android_gpu_enabled": [
+            "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator",
+        ],
+        "//conditions:default": [],
+    })
 
 # Prebuilt dependencies for GPU accelerators for each platform.
 def litert_gpu_accelerator_prebuilts():
@@ -103,6 +176,12 @@ def litert_gpu_accelerator_prebuilts():
         ],
         "//litert:ios_sim_arm64": [
             "@litert_prebuilts//:ios_sim_arm64/libLiteRtMetalAccelerator.dylib",  # copybara:comment
+        ],
+        # `:windows_arm64` is a specialization of `:windows`, so it wins on ARM64.
+        # Windows ARM64 builds the accelerator from source (with the same MSVC
+        # toolchain as the rest of the build) instead of using a prebuilt.
+        "//litert:windows_arm64": [
+            "//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator_dll",
         ],
         "//litert:windows": [
             "@litert_prebuilts//:windows_x86_64/libLiteRtWebGpuAccelerator.dll",  # copybara:comment
@@ -131,10 +210,28 @@ def exclude_windows_target_compatible_with():
         "//conditions:default": [],
     })
 
+def exclude_wasm_target_compatible_with():
+    """Target compatibility to mark shared libraries as incompatible with Emscripten/wasm.
+
+    The Emscripten toolchain links through a wrapper that only knows how to emit
+    `.js`/`.wasm` bundles, so it cannot produce a shared library. Wasm clients
+    link the LiteRT runtime statically instead.
+
+    Return the target_compatible_with select block that excludes Emscripten."""
+    return select({
+        "//litert:emscripten": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    })
+
 def litert_jni_friends():
     """Internal visibility for direct clients of LiteRT JNI libraries.
 
     Return the package group declaration for internal code locations that use
     "litert/kotlin:litert_api_no_jni" and "litert/kotlin:litert_api_jni" libraries directly."""
 
-    return ["//visibility:private"]
+    return []
+
+def litert_sdk_friends():
+    """Internal visibility for direct clients of LiteRT SDK files."""
+
+    return []

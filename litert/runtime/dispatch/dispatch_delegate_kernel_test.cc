@@ -54,7 +54,13 @@ TEST(DispatchDelegateKernelTest, BuildExecutableBytecodeBufferWithFd) {
                                     /*alloc_base_size=*/8192,
                                     /*has_alloc_base_file_region=*/true);
   ASSERT_TRUE(bytecode_buffer);
+#if defined(_WIN32)
+  // Never passed on Windows; the model file goes through
+  // LiteRtDispatchDeviceContextSetModelFile.
+  EXPECT_EQ(bytecode_buffer->fd, -1);
+#else
   EXPECT_EQ(bytecode_buffer->fd, 17);
+#endif  // defined(_WIN32)
   EXPECT_EQ(bytecode_buffer->offset, dispatch_options.bytecode_offset);
   EXPECT_EQ(bytecode_buffer->alloc_base_file_offset, 4096u);
   EXPECT_EQ(bytecode_buffer->alloc_base_file_offset + bytecode_buffer->offset,

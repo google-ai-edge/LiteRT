@@ -46,12 +46,12 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "tflite/converter/quantization/common/quantization_lib/quantization_traits.h"
+#include "tflite/converter/quantization/ir/FakeQuantSupport.h"
 #include "tflite/converter/quantization/ir/QuantOps.h"
 #include "tflite/converter/quantization/ir/QuantizeUtils.h"
+#include "tflite/converter/quantization/ir/UniformSupport.h"
 #include "tflite/converter/quantization/lite/toco_legacy/portable_tensor_utils.h"
-#include "tensorflow/compiler/mlir/quantization/common/ir/FakeQuantSupport.h"
-#include "tensorflow/compiler/mlir/quantization/common/ir/UniformSupport.h"
-#include "tensorflow/compiler/mlir/tools/optimize/quantization_utils.h"
+#include "tflite/converter/tools/optimize/quantization_utils.h"
 
 namespace mlir {
 
@@ -278,8 +278,7 @@ Type GetQuantizedType(Builder builder, const Type input_type,
                       const bool narrow_range, const bool is_signed,
                       const bool legacy_float_scale,
                       const bool use_fake_quant_num_bits) {
-  auto converter =
-      mlir::quant::ir::ExpressedToQuantizedConverter::forInputType(input_type);
+  auto converter = TFL::ExpressedToQuantizedConverter::forInputType(input_type);
 
   // Expand the range to prevent extremely small scales and large quantized
   // integers which can cause overflow. This leads to scale
@@ -289,7 +288,7 @@ Type GetQuantizedType(Builder builder, const Type input_type,
 
   quant::QuantizedType quantized_element_type;
   if (min.size() == 1 && max.size() == 1 && quant_dim == -1) {
-    quantized_element_type = quantfork::fakeQuantAttrsToType(
+    quantized_element_type = TFL::fakeQuantAttrsToType(
         builder.getUnknownLoc(), storage_type_width, effective_mins[0],
         effective_maxs[0], narrow_range, converter.expressed_type, is_signed);
     if (legacy_float_scale) {
@@ -304,7 +303,7 @@ Type GetQuantizedType(Builder builder, const Type input_type,
       return {};
     }
     // The quantization dim is set to the last dimension.
-    quantized_element_type = quantfork::fakeQuantAttrsToType(
+    quantized_element_type = TFL::fakeQuantAttrsToType(
         builder.getUnknownLoc(), storage_type_width, quant_dim, effective_mins,
         effective_maxs, narrow_range, converter.expressed_type, is_signed);
     if (legacy_float_scale) {
@@ -334,18 +333,27 @@ TypeAttr RescaleQuantizedType(const Type input, const Attribute factor) {
   const auto element_type =
       quant::QuantizedType::getQuantizedElementType(input);
   if (!element_type) return {};
-  if (auto qtype = dyn_cast<quant::UniformQuantizedPerAxisType>(element_type)) {
+  if (const auto qtype =
+          dyn_cast<quant::UniformQuantizedPerAxisType>(element_type)) {
     const ArrayRef<double> scales = qtype.getScales();
-    // Broadcasting hasn't been implemented yet.
-    if (static_cast<int64_t>(scales.size()) != factor_values.getNumElements())
+    const int64_t num_factors = factor_values.getNumElements();
+    if (static_cast<int64_t>(scales.size()) != num_factors && num_factors != 1)
       return {};
     SmallVector<double, 4> new_scales;
     new_scales.reserve(scales.size());
-    auto scales_iter = scales.begin();
-    for (const auto& f : factor_values) {
-      new_scales.push_back(*scales_iter *
-                           std::fabs(FloatAttr::getValueAsDouble(f)));
-      ++scales_iter;
+    if (num_factors == 1) {
+      const double factor_val =
+          std::fabs(FloatAttr::getValueAsDouble(*factor_values.begin()));
+      for (const double scale : scales) {
+        new_scales.push_back(scale * factor_val);
+      }
+    } else {
+      auto scales_iter = scales.begin();
+      for (const auto& f : factor_values) {
+        new_scales.push_back(*scales_iter *
+                             std::fabs(FloatAttr::getValueAsDouble(f)));
+        ++scales_iter;
+      }
     }
     // We are assuming symmetric quantization.
     auto new_ele_type = quant::UniformQuantizedPerAxisType::get(
@@ -356,8 +364,21 @@ TypeAttr RescaleQuantizedType(const Type input, const Attribute factor) {
             quant::QuantizedType::castToExpressedType(input))) {
       return TypeAttr::get(new_type);
     }
+  } else if (const auto qtype =
+                 dyn_cast<quant::UniformQuantizedType>(element_type)) {
+    if (factor_values.getNumElements() != 1) return {};
+    const double factor_val =
+        std::fabs(FloatAttr::getValueAsDouble(*factor_values.begin()));
+    const double new_scale = qtype.getScale() * factor_val;
+    auto new_ele_type = quant::UniformQuantizedType::get(
+        qtype.getFlags(), qtype.getStorageType(), qtype.getExpressedType(),
+        new_scale, qtype.getZeroPoint(), qtype.getStorageTypeMin(),
+        qtype.getStorageTypeMax());
+    if (const auto new_type = new_ele_type.castFromExpressedType(
+            quant::QuantizedType::castToExpressedType(input))) {
+      return TypeAttr::get(new_type);
+    }
   }
-  // Currently, we only support per-axis quantized type.
   return {};
 }
 
@@ -511,8 +532,8 @@ Type GetUniformQuantizedPerAxisTypeForWeight(
 
   const int dim_size = shape[quant_dim];
   const int slice_size =
-      std::accumulate(std::next(shape.begin(), quant_dim + 1), shape.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(std::next(shape.begin(), quant_dim + 1), shape.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   SmallVector<double, 4> mins(dim_size, std::numeric_limits<double>::max());
   SmallVector<double, 4> maxs(dim_size, std::numeric_limits<double>::min());
   const auto fp = dyn_cast<DenseFPElementsAttr>(attr);
@@ -651,7 +672,7 @@ ElementsAttr QuantizeLegacy(const Attribute real_value,
                      std::back_inserter(scales_inv),
                      [](float scale) { return 1.0 / scale; });
 
-      tflite_migration::optimize::utils::SymmetricPerChannelQuantizeValues(
+      TFL::SymmetricPerChannelQuantizeValues(
           real_values.data(), scales_inv, dimension,
           uniform_type.getQuantizedDimension(), &quantized_values);
     } else {
@@ -671,9 +692,8 @@ ElementsAttr QuantizeLegacy(const Attribute real_value,
     return Quantize(real_value, tensor_type);
   } else if (width == 16) {
     if (const auto uniform_type = dyn_cast<UniformQuantizedType>(q_type)) {
-      const auto quantized_values =
-          tflite_migration::optimize::utils::SymmetricQuantizeFloatsToInt16(
-              real_values.data(), real_values.size(), uniform_type.getScale());
+      const auto quantized_values = TFL::SymmetricQuantizeFloatsToInt16(
+          real_values.data(), real_values.size(), uniform_type.getScale());
       std::transform(quantized_values.begin(), quantized_values.end(),
                      std::back_inserter(quantized_attr),
                      [&](int16_t value) -> APInt {
@@ -692,9 +712,8 @@ ElementsAttr QuantizeLegacy(const Attribute real_value,
     } else {
       return {};
     }
-    const auto quantized_bias =
-        tflite_migration::optimize::utils::SymmetricBiasQuantize<std::int32_t>(
-            real_values.data(), real_values.size(), scales);
+    const auto quantized_bias = TFL::SymmetricBiasQuantize<std::int32_t>(
+        real_values.data(), real_values.size(), scales);
     std::transform(quantized_bias.begin(), quantized_bias.end(),
                    std::back_inserter(quantized_attr),
                    [&](int32_t value) -> APInt {
@@ -732,7 +751,7 @@ quant::QuantizedType DownCastScale(QuantizedType type,
   SmallVector<double, 4> scales(mins.size());
   SmallVector<int64_t, 4> zero_points(mins.size());
   if (auto q_type = dyn_cast<UniformQuantizedType>(type)) {
-    zero_points.push_back(q_type.getZeroPoint());
+    zero_points.assign(mins.size(), q_type.getZeroPoint());
   } else if (auto q_type = dyn_cast<quant::UniformQuantizedPerAxisType>(type)) {
     zero_points = {q_type.getZeroPoints().begin(),
                    q_type.getZeroPoints().end()};
@@ -959,6 +978,23 @@ LogicalResult VerifySameScales(Operation* op) {
                       compared_per_axis_qtype.getScales()) &&
           llvm::equal(expected_per_axis_qtype.getZeroPoints(),
                       compared_per_axis_qtype.getZeroPoints()) &&
+          expected_params.getStorageType() ==
+              compared_params.getStorageType() &&
+          expected_params.getExpressedType() ==
+              compared_params.getExpressedType()) {
+        continue;
+      }
+      const auto expected_sub_channel_qtype =
+          dyn_cast<quant::UniformQuantizedSubChannelType>(expected_params);
+      const auto compared_sub_channel_qtype =
+          dyn_cast<quant::UniformQuantizedSubChannelType>(compared_params);
+      if (expected_sub_channel_qtype && compared_sub_channel_qtype &&
+          expected_sub_channel_qtype.getScales() ==
+              compared_sub_channel_qtype.getScales() &&
+          expected_sub_channel_qtype.getZeroPoints() ==
+              compared_sub_channel_qtype.getZeroPoints() &&
+          expected_sub_channel_qtype.getBlockSizes() ==
+              compared_sub_channel_qtype.getBlockSizes() &&
           expected_params.getStorageType() ==
               compared_params.getStorageType() &&
           expected_params.getExpressedType() ==

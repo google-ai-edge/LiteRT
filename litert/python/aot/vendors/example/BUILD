@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//litert/python:pytype.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "example_backend",
     srcs = ["example_backend.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/core:aot_types",
         "//litert/python/aot/core:components",
@@ -29,13 +31,14 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "example_backend_test",
     srcs = ["example_backend_test.py"],
     target_compatible_with = select({
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = True,
     deps = [
         ":example_backend",
         "//litert/python/aot/core:aot_types",

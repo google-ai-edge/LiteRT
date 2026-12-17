@@ -34,12 +34,12 @@ cc_library(
         ":datatypes",
         "//tensor/internal:graph",
         "//tensor/utils:macros",
-        "//tensor/utils:source_location",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:source_location",
     ],
 )
 
@@ -49,7 +49,7 @@ cc_library(
     hdrs = ["buffer.h"],
     includes = ["utils"],  # copybara:comment
     deps = [
-        "//tensor:datatypes",
+        ":datatypes",
         "//tensor/internal:type_id",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -62,11 +62,12 @@ cc_test(
     srcs = ["buffer_test.cc"],
     deps = [
         ":buffer",
-        "//tensor:datatypes",
+        ":datatypes",
         "//tensor/internal:matchers",
         "//tensor/internal:type_id",
         "//tensor/utils:matchers",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -76,6 +77,7 @@ cc_library(
     hdrs = ["datatypes.h"],
     deps = [
         "//tensor/internal:fp16",
+        "@com_google_absl//absl/status",
     ],
 )
 
@@ -84,6 +86,7 @@ cc_test(
     srcs = ["datatypes_test.cc"],
     deps = [
         ":datatypes",
+        "//tensor/utils:matchers",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -109,13 +112,13 @@ cc_library(
         "//tensor/internal:arithmetic_helpers",
         "//tensor/internal:graph",
         "//tensor/utils:macros",
-        "//tensor/utils:source_location",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:optional",
+        "@com_google_absl//absl/types:source_location",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -128,8 +131,13 @@ cc_test(
         ":buffer",
         ":datatypes",
         ":tensor",
+        "//tensor/internal:arithmetic_helpers",
         "//tensor/internal:graph",
+        "//tensor/utils:macros",
         "//tensor/utils:matchers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],

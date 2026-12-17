@@ -153,7 +153,9 @@ bool IsNodeSupportedByDelegate(const TfLiteRegistration* registration, const TfL
   return false;
 }
 
-class CoreMlDelegate : public TfLiteDelegate {
+TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate);
+
+class CoreMlDelegate {
  public:
   explicit CoreMlDelegate(const TfLiteCoreMlDelegateOptions* params)
       : params_(params != nullptr ? *params : TfLiteCoreMlDelegateOptions()) {
@@ -188,9 +190,17 @@ class CoreMlDelegate : public TfLiteDelegate {
 
   TfLiteCoreMlDelegateOptions* params() { return &params_; }
 
+  TfLiteDelegate* tflite_delegate() { return &delegate_; }
+
   bool VerifyDelegate() { return true; }
 
  private:
+  TfLiteDelegate delegate_ = {
+      .data_ = this,
+      .Prepare = &DelegatePrepare,
+      .flags = kTfLiteDelegateFlagsNone,
+  };
+
   TfLiteCoreMlDelegateOptions params_;
 };
 
@@ -212,7 +222,7 @@ TfLiteRegistration GetCoreMlKernelRegistration() {
   kernel_registration.init = [](TfLiteContext* context, const char* buffer,
                                 size_t length) -> void* {
     const auto* params = reinterpret_cast<const TfLiteDelegateParams*>(buffer);
-    const auto* coreml_options = (reinterpret_cast<CoreMlDelegate*>(params->delegate))->params();
+    const auto* coreml_options = static_cast<CoreMlDelegate*>(params->delegate->data_)->params();
     CoreMlDelegateKernel* coreml_kernel = new CoreMlDelegateKernel(coreml_options->coreml_version);
     if (coreml_kernel->Init(context, params) != kTfLiteOk) {
       delete coreml_kernel;
@@ -241,7 +251,7 @@ TfLiteRegistration GetCoreMlKernelRegistration() {
 }
 
 TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
-  const auto* params = reinterpret_cast<TfLiteCoreMlDelegateOptions*>(delegate->data_);
+  const auto* params = static_cast<CoreMlDelegate*>(delegate->data_)->params();
 
   delegates::IsNodeSupportedFn node_supported_fn = [=](TfLiteContext* context, TfLiteNode* node,
                                                        TfLiteRegistration* registration,
@@ -269,41 +279,58 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
 }
 
 TfLiteDelegate* CreateCoreMlDelegate(const TfLiteCoreMlDelegateOptions* options) {
-  TfLiteDelegate* delegate = new CoreMlDelegate(options);
-  if (!static_cast<CoreMlDelegate*>(delegate)->VerifyDelegate()) {
+  CoreMlDelegate* delegate = new CoreMlDelegate(options);
+  if (!delegate->VerifyDelegate()) {
     delete delegate;
     return nullptr;
   }
 
-  delegate->data_ = static_cast<tflite::CoreMlDelegate*>(delegate)->params();
-  delegate->flags = kTfLiteDelegateFlagsNone;
-  delegate->Prepare = &DelegatePrepare;
-  delegate->CopyFromBufferHandle = nullptr;
-  delegate->CopyToBufferHandle = nullptr;
-  delegate->FreeBufferHandle = nullptr;
-
-  return delegate;
+  return delegate->tflite_delegate();
 }
 }  // namespace
 }  // namespace tflite
 
 namespace {
-// utsname.machine has device identifier. For example, identifier for iPhone Xs is "iPhone11,2".
-// Since Neural Engine is only available for use on A12 and later, major device version in the
-// identifier is checked for these models:
-// A12: iPhone XS (11,2), iPad Mini - 5th Gen (11,1)
-// A12X: iPad Pro - 3rd Gen (8,1)
-// For more information, see https://www.theiphonewiki.com/wiki/Models
-bool IsNeuralEngineAvailable() {
-  struct utsname system_info;
-  uname(&system_info);
 
-  if (strncmp("iPad", system_info.machine, 4) == 0) {
-    const int major_version = atoi(system_info.machine + 4);
-    return major_version >= 8;  // There are no device between iPad 8 and 11.
-  } else if (strncmp("iPhone", system_info.machine, 6) == 0) {
-    const int major_version = atoi(system_info.machine + 6);
-    return major_version >= 11;
+bool IsNeuralEngineAvailable() {
+  if (@available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)) {
+    // This is a safe way to check if Neural Engine is available.
+    NSArray<id<MLComputeDeviceProtocol>>* devices = MLAllComputeDevices();
+    Class cls = [MLNeuralEngineComputeDevice class];
+    for (id<MLComputeDeviceProtocol> device in devices) {
+      if ([device isKindOfClass:cls]) {
+        return true;
+      }
+    }
+    return false;
+  } else {
+#if TARGET_OS_IPHONE
+    // utsname.machine has device identifier. ex: the identifier for iPhone Xs is "iPhone11,2".
+    // Since Neural Engine is only available for use on A12 and later, major device version in the
+    // identifier is checked for these models:
+    // A12: iPhone XS (11,2), iPad Mini - 5th Gen (11,1)
+    // A12X: iPad Pro - 3rd Gen (8,1)
+    // For more information, see https://www.theiphonewiki.com/wiki/Models
+    struct utsname system_info;
+    uname(&system_info);
+    if (strncmp("iPad", system_info.machine, 4) == 0) {
+      const int major_version = atoi(system_info.machine + 4);
+      return major_version >= 8;  // There are no device between iPad 8 and 11.
+    } else if (strncmp("iPhone", system_info.machine, 6) == 0) {
+      const int major_version = atoi(system_info.machine + 6);
+      return major_version >= 11;
+    }
+#elif TARGET_OS_OSX
+#if defined(__aarch64__)
+    // All Apple Silicon based Macs have Neural Engine.`
+    return true;
+#else
+    // Intel based Macs do not have Neural Engine.
+    return false;
+#endif  // defined(__arm__)
+#else
+#error "Unsupported platform. Not recognized as iPhone or Mac."
+#endif  // TARGET_OS_IPHONE
   }
   return false;
 }
@@ -311,7 +338,7 @@ bool IsNeuralEngineAvailable() {
 }  // namespace
 
 TfLiteDelegate* TfLiteCoreMlDelegateCreate(const TfLiteCoreMlDelegateOptions* options) {
-  if (@available(iOS 12.0, *)) {
+  if (@available(iOS 12.0, macOS 10.13, *)) {
     if (options->enabled_devices == TfLiteCoreMlDelegateDevicesWithNeuralEngine &&
         !IsNeuralEngineAvailable()) {
       NSLog(@"This device does not have Neural Engine, so Core ML delegate will not be enabled. "
@@ -322,9 +349,12 @@ TfLiteDelegate* TfLiteCoreMlDelegateCreate(const TfLiteCoreMlDelegateOptions* op
     return tflite::CreateCoreMlDelegate(options);
   } else {
     NSLog(@"Core ML delegate is not supported in this iOS version. "
-           "Minimum required iOS version is 12.0.");
+           "Minimum required iOS/macOS version is 12.0/10.13.");
     return nullptr;
   }
 }
 
-void TfLiteCoreMlDelegateDelete(TfLiteDelegate* delegate) { delete delegate; }
+void TfLiteCoreMlDelegateDelete(TfLiteDelegate* delegate) {
+  if (delegate == nullptr) return;
+  delete static_cast<tflite::CoreMlDelegate*>(delegate->data_);
+}

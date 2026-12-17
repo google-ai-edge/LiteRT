@@ -14,11 +14,15 @@
 
 #include "litert/c/litert_environment_options.h"
 
+#include <string>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment.h"
+#include "litert/cc/litert_common.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/core/environment_options.h"
 #include "litert/test/matchers.h"
 
@@ -26,6 +30,7 @@ namespace {
 
 using testing::AnyOf;
 using testing::Eq;
+using testing::IsEmpty;
 using testing::Not;
 using testing::StrEq;
 using testing::litert::IsError;
@@ -103,6 +108,26 @@ TEST_F(LiteRtEnvironmentOptionsTest, LiteRtGetEnvironmentOptionsValueWorks) {
   EXPECT_THAT(LiteRtGetEnvironmentOptionsValue(
                   Options(), NotInsertedOptionTag(), &option_value),
               IsError(kLiteRtStatusErrorNotFound));
+}
+
+TEST_F(LiteRtEnvironmentOptionsTest,
+       LiteRtGetEnvironmentOptionsValueMissDoesNotLogOrPolluteLastError) {
+  litert::internal::expected_detail::ClearLastError();
+  testing::internal::CaptureStderr();
+
+  LiteRtAny option_value;
+  for (LiteRtEnvOptionTag tag :
+       {NotInsertedOptionTag(), kLiteRtEnvOptionTagOpenClContext,
+        kLiteRtEnvOptionTagOpenClCommandQueue}) {
+    EXPECT_THAT(LiteRtGetEnvironmentOptionsValue(Options(), tag, &option_value),
+                IsError(kLiteRtStatusErrorNotFound));
+  }
+
+  const std::string stderr_output = testing::internal::GetCapturedStderr();
+  EXPECT_THAT(stderr_output, IsEmpty());
+  EXPECT_THAT(
+      litert::Error(litert::Status::kErrorNotFound, "unrelated").Message(),
+      StrEq("unrelated"));
 }
 
 TEST_F(LiteRtEnvironmentOptionsTest, AddInvalidEnvironmentOption) {
@@ -233,6 +258,49 @@ TEST_F(LiteRtEnvironmentOptionsTest, OverwriteTrue) {
       options, DispatchOption().tag, &option_value));
   EXPECT_THAT(option_value.str_value, StrEq(kNewValue));
 
+  LiteRtDestroyEnvironment(environment);
+}
+
+TEST_F(LiteRtEnvironmentOptionsTest,
+       CreateEnvironmentPopulatesRuntimeAbiVersion) {
+  const char* expected_abi_version = nullptr;
+  LITERT_ASSERT_OK(LiteRtGetRuntimeAbiVersion(&expected_abi_version));
+  ASSERT_NE(expected_abi_version, nullptr);
+
+  LiteRtEnvironment environment = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateEnvironment(/*num_options=*/0,
+                                           /*options=*/nullptr, &environment));
+  LiteRtEnvironmentOptions options = nullptr;
+  LITERT_ASSERT_OK(LiteRtGetEnvironmentOptions(environment, &options));
+  LiteRtAny option_value{};
+  LITERT_ASSERT_OK(LiteRtGetEnvironmentOptionsValue(
+      options, kLiteRtEnvOptionTagRuntimeAbiVersion, &option_value));
+  EXPECT_THAT(option_value.type, Eq(kLiteRtAnyTypeString));
+  EXPECT_THAT(option_value.str_value, StrEq(expected_abi_version));
+  LiteRtDestroyEnvironment(environment);
+}
+
+TEST_F(LiteRtEnvironmentOptionsTest,
+       CreateEnvironmentOverwritesCallerRuntimeAbiVersion) {
+  const char* expected_abi_version = nullptr;
+  LITERT_ASSERT_OK(LiteRtGetRuntimeAbiVersion(&expected_abi_version));
+  ASSERT_NE(expected_abi_version, nullptr);
+
+  LiteRtEnvOption spoofed_option{};
+  spoofed_option.tag = kLiteRtEnvOptionTagRuntimeAbiVersion;
+  spoofed_option.value.type = kLiteRtAnyTypeString;
+  spoofed_option.value.str_value = "99.99.99";
+  const LiteRtEnvOption initial_options[] = {spoofed_option};
+
+  LiteRtEnvironment environment = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateEnvironment(1, initial_options, &environment));
+  LiteRtEnvironmentOptions options = nullptr;
+  LITERT_ASSERT_OK(LiteRtGetEnvironmentOptions(environment, &options));
+  LiteRtAny option_value{};
+  LITERT_ASSERT_OK(LiteRtGetEnvironmentOptionsValue(
+      options, kLiteRtEnvOptionTagRuntimeAbiVersion, &option_value));
+  EXPECT_THAT(option_value.type, Eq(kLiteRtAnyTypeString));
+  EXPECT_THAT(option_value.str_value, StrEq(expected_abi_version));
   LiteRtDestroyEnvironment(environment);
 }
 

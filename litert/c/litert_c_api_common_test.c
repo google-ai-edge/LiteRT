@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 // This file exists to verify that the below header files can build, link,
 // and run as C code.
@@ -24,6 +28,7 @@
 #include "litert/c/internal/litert_dispatch_delegate.h"  // NOLINT
 #include "litert/c/internal/litert_external_litert_buffer_context.h"  // NOLINT
 #include "litert/c/internal/litert_logging.h"  // NOLINT
+#include "litert/c/internal/litert_runtime_builtin.h"  // NOLINT
 #include "litert/c/internal/litert_runtime_context.h"  // NOLINT
 #include "litert/c/internal/litert_tensor_buffer_registry.h"  // NOLINT
 #include "litert/c/litert_any.h"             // NOLINT
@@ -43,6 +48,7 @@
 #include "litert/c/litert_profiler_event.h"  // NOLINT
 #include "litert/c/litert_tensor_buffer.h"   // NOLINT
 #include "litert/c/litert_tensor_buffer_requirements.h"  // NOLINT
+#include "litert/c/options/litert_arm_vulkan_ml_options.h"  // NOLINT
 #include "litert/c/options/litert_compiler_options.h"  // NOLINT
 #include "litert/c/options/litert_cpu_options.h"  // NOLINT
 #include "litert/c/options/litert_google_tensor_options.h"  // NOLINT

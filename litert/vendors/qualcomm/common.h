@@ -128,30 +128,67 @@ inline LiteRtStatus InitQnnOptions(
       static_cast<::qnn::BackendType>(qualcomm_options.GetBackend()));
   qnn_options.SetEnableWeightSharing(qualcomm_options.GetEnableWeightSharing());
   qnn_options.SetEnableJustInTime(qualcomm_options.GetEnableJustInTime());
+  qnn_options.SetOpNameFormat(static_cast<::qnn::OpNameFormat>(
+      qualcomm_options.GetOpNameFormat()));
   qnn_options.SetUseConvHMX(qualcomm_options.GetUseConvHMX());
   qnn_options.SetUseFoldReLU(qualcomm_options.GetUseFoldReLU());
+  qnn_options.SetHtpDlbc(qualcomm_options.GetHtpDlbc());
+  qnn_options.SetHtpDlbcWeights(qualcomm_options.GetHtpDlbcWeights());
   qnn_options.SetHtpPPoint(qualcomm_options.GetHtpPPoint());
+  qnn_options.SetHtpWeightSharingChannelTileSize(
+      qualcomm_options.GetHtpWeightSharingChannelTileSize());
   qnn_options.SetHtpPerformanceMode(static_cast<::qnn::HtpPerformanceMode>(
       qualcomm_options.GetHtpPerformanceMode()));
   qnn_options.SetDspPerformanceMode(static_cast<::qnn::DspPerformanceMode>(
       qualcomm_options.GetDspPerformanceMode()));
+  qnn_options.SetHtpPerfCtrlMode(static_cast<::qnn::HtpPerfCtrlMode>(
+      qualcomm_options.GetHtpPerfCtrlMode()));
+  qnn_options.SetHtpPdSession(
+      static_cast<::qnn::HtpPdSession>(qualcomm_options.GetHtpPdSession()));
+  qnn_options.SetDspPerfCtrlMode(static_cast<::qnn::DspPerfCtrlMode>(
+      qualcomm_options.GetDspPerfCtrlMode()));
+  qnn_options.SetDspPdSession(
+      static_cast<::qnn::DspPdSession>(qualcomm_options.GetDspPdSession()));
+  qnn_options.SetDspEncoding(
+      static_cast<::qnn::DspEncoding>(qualcomm_options.GetDspEncoding()));
   qnn_options.SetIrJsonDir(qualcomm_options.GetIrJsonDir());
   qnn_options.SetDlcDir(qualcomm_options.GetDlcDir());
+  qnn_options.SetGraphTransform(qualcomm_options.GetGraphTransform());
   qnn_options.SetVtcmSize(qualcomm_options.GetVtcmSize());
+  qnn_options.SetHtpDeviceId(qualcomm_options.GetHtpDeviceId());
+  qnn_options.SetHtpContextInitAcceleration(
+      qualcomm_options.GetHtpContextInitAcceleration());
   qnn_options.SetNumHvxThreads(qualcomm_options.GetNumHvxThreads());
+  qnn_options.SetHtpFileReadMemoryBudgetMB(
+      qualcomm_options.GetHtpFileReadMemoryBudgetMB());
   qnn_options.SetOptimizationLevel(static_cast<::qnn::OptimizationLevel>(
       qualcomm_options.GetOptimizationLevel()));
   qnn_options.SetGraphPriority(
       static_cast<::qnn::GraphPriority>(qualcomm_options.GetGraphPriority()));
   qnn_options.SetDumpTensorIds(qualcomm_options.GetDumpTensorIds());
+  qnn_options.SetTensorDumpDir(qualcomm_options.GetTensorDumpDir());
   qnn_options.SetSaverOutputDir(qualcomm_options.GetSaverOutputDir());
   qnn_options.SetGraphIOTensorMemType(static_cast<::qnn::GraphIOTensorMemType>(
       qualcomm_options.GetGraphIOTensorMemType()));
+  qnn_options.SetSchematicDir(qualcomm_options.GetSchematicDir());
   const auto custom_op_package = qualcomm_options.GetCustomOpPackage();
   qnn_options.SetCustomOpPackage(
       custom_op_package.name, custom_op_package.interface_provider,
       custom_op_package.compile_package_path,
       custom_op_package.dispatch_package_path, custom_op_package.target);
+  qnn_options.SetLpaiTarget(
+      static_cast<::qnn::LpaiTarget>(qualcomm_options.GetLpaiTarget()));
+  qnn_options.SetLpaiFps(qualcomm_options.GetLpaiFps());
+  qnn_options.SetLpaiFtrtRatio(qualcomm_options.GetLpaiFtrtRatio());
+  qnn_options.SetLpaiClientPerfType(static_cast<::qnn::LpaiClientPerfType>(
+      qualcomm_options.GetLpaiClientPerfType()));
+  qnn_options.SetLpaiCoreAffinityType(static_cast<::qnn::LpaiCoreAffinityType>(
+      qualcomm_options.GetLpaiCoreAffinityType()));
+  qnn_options.SetLpaiCoreSelection(qualcomm_options.GetLpaiCoreSelection());
+  qnn_options.SetLpaiPrepareConfig(qualcomm_options.GetLpaiPrepareConfig());
+  qnn_options.SetQnnLibDir(qualcomm_options.GetQnnLibDir());
+  qnn_options.SetDspSkelDir(qualcomm_options.GetDspSkelDir());
+
   LITERT_LOG(LITERT_INFO, "\n%s", qnn_options.Dump().data());
   return kLiteRtStatusOk;
 }
@@ -162,7 +199,10 @@ namespace qnn {
 // Struct used as the JIT Handle, passing necessary context and tensor
 // metadata from the compiler plugin to the runtime dispatcher.
 struct QnnJitGraph {
-  Qnn_ContextHandle_t context_handle;
+  // Borrowed from the compiled result, which outlives JIT execution.
+  Qnn_ContextHandle_t context_handle = nullptr;
+  Qnn_ProfileHandle_t profile_handle = nullptr;
+
   std::string graph_name;
   std::vector<::qnn::TensorWrapper> inputs;
   std::vector<::qnn::TensorWrapper> outputs;

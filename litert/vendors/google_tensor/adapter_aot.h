@@ -16,10 +16,13 @@
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_GOOGLE_TENSOR_ADAPTER_AOT_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/google_tensor/adapter.h"
@@ -57,11 +60,86 @@ typedef void (*CompilerFreeCompiledCode)(char** compiled_code_data,
                                          size_t num_bytecodes);
 typedef void (*CompilerFreeErrorMessage)(char* error_message);
 
+// Struct matching the C-ABI definition in litert_plugin_compiler.h.
+struct GoogleTensorUnsupportedOp {
+  int32_t op_index;
+  char* reason;
+};
+
+// Type definition for a function pointer to an ABI stable function
+// used to check which operations in the TFLite flatbuffer are unsupported.
+//
+// Functions of this type are expected to:
+// @param tfl_buffer_data Pointer to the serialized TFLite model flatbuffer.
+// @param tfl_buffer_size Size of the flatbuffer.
+// @param options Pointer to the serialized GoogleTensorOptions proto.
+// @param options_size Size of the serialized GoogleTensorOptions proto.
+// @param unsupported_ops On success, will be set to point to a newly
+//        allocated array containing the unsupported operations and reasons.
+//        The caller takes ownership of this array and is responsible for
+//        freeing it (e.g., using a companion *FreeUnsupportedOps() function).
+// @param num_unsupported_ops On success, will be set to the number of elements
+//        in the array pointed to by *unsupported_ops.
+// @param out_error_message On failure, may be set to point to a newly allocated
+//        NULL-terminated string containing an error message. The caller
+//        takes ownership of this string and is responsible for freeing it
+//        (e.g., using a companion *FreeErrorMessage() function).
+// @return bool indicating whether the validation was successful or not.
+typedef bool (*CompilerGetUnsupportedOps)(
+    const char* tfl_buffer_data, size_t tfl_buffer_size, const char* options,
+    size_t options_size, GoogleTensorUnsupportedOp** unsupported_ops,
+    size_t* num_unsupported_ops, char** out_error_message);
+
+typedef void (*CompilerFreeUnsupportedOps)(
+    GoogleTensorUnsupportedOp* unsupported_ops, size_t num_unsupported_ops);
+
+// Types and function pointers below mirror the C ABI exposed by
+// `liblitert_plugin_compiler.so` (declared in
+// `platforms/darwinn/compiler/external/litert_plugin_compiler.h`) for dynamic
+// loading via `dlsym`.
+
+enum GoogleTensorCompositeValidationCategory {
+  GOOGLE_TENSOR_COMPOSITE_VALIDATION_OK = 0,
+  GOOGLE_TENSOR_COMPOSITE_VALIDATION_UNSUPPORTED_COMPOSITE = 1,
+  GOOGLE_TENSOR_COMPOSITE_VALIDATION_INTERNAL_ERROR = 2,
+};
+
+struct GoogleTensorCompositeOpDescriptor {
+  const char* composite_name;
+  const int32_t* operand_types;
+  size_t num_operands;
+  const int32_t* result_types;
+  size_t num_results;
+  const int32_t* operand_quantization_types;
+  const int32_t* result_quantization_types;
+};
+
+struct GoogleTensorCompositeOpValidationResult {
+  bool is_supported;
+  GoogleTensorCompositeValidationCategory category;
+  char* failure_reason;
+};
+
+// Function pointer type for `GoogleTensorValidateCompositeOps`.
+// Validates a batch of `num_ops` composite operations described by
+// `op_descriptors` and populates `out_results`.
+typedef bool (*CompilerValidateCompositeOps)(
+    const GoogleTensorCompositeOpDescriptor* op_descriptors,
+    size_t descriptor_struct_size, size_t num_ops,
+    GoogleTensorCompositeOpValidationResult* out_results,
+    size_t result_struct_size);
+
+// Function pointer type for `GoogleTensorFreeCompositeOpValidationResults`.
+// Frees dynamically allocated fields in `results`.
+typedef void (*CompilerFreeCompositeOpValidationResults)(
+    GoogleTensorCompositeOpValidationResult* results, size_t num_results);
+
 // This class adapts the google tensor compiler API for dynamic loading.
 class AdapterAot : public Adapter {
  public:
   // A smart pointer for managing TensorAdapter objects.
   using Ptr = std::unique_ptr<AdapterAot>;
+  using Adapter::AreCompositesSupported;
 
   AdapterAot();
   ~AdapterAot() override;
@@ -76,6 +154,14 @@ class AdapterAot : public Adapter {
                          size_t** compiled_code_sizes,
                          size_t* num_bytecodes) override;
 
+  Expected<std::vector<UnsupportedOp>> GetUnsupportedOps(
+      const char* tfl_buffer_data, size_t tfl_buffer_size, const char* options,
+      size_t options_size) override;
+
+  Expected<std::vector<bool>> AreCompositesSupported(
+      absl::Span<const CompositeOpDescriptor> composite_ops,
+      const char* options_data, size_t options_size) override;
+
   bool IsAot() const override { return true; }
 
   void FreeCompiledCode(char** compiled_code_data, size_t* compiled_code_sizes,
@@ -87,6 +173,11 @@ class AdapterAot : public Adapter {
     ::litert::google_tensor::Compile compile = nullptr;
     CompilerFreeCompiledCode free_compiled_code = nullptr;
     CompilerFreeErrorMessage free_error_message = nullptr;
+    CompilerGetUnsupportedOps get_unsupported_ops = nullptr;
+    CompilerFreeUnsupportedOps free_unsupported_ops = nullptr;
+    CompilerValidateCompositeOps validate_composite_ops = nullptr;
+    CompilerFreeCompositeOpValidationResults
+        free_composite_op_validation_results = nullptr;
   };
 
   void* dlib_handle_ = nullptr;

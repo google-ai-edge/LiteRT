@@ -24,6 +24,7 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
+#include "litert/cc/internal/litert_extended_model.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_expected.h"
@@ -98,7 +99,8 @@ TEST(OpOptionsTest, GetUnsupportedOptions) {
 TEST(OpOptionsTest, CompositeOptionsGetNameVersionAndAttributes) {
   auto model = testing::LoadTestFileModel("simple_shlo_composite.tflite");
   auto subgraph = model.MainSubgraph();
-  auto stablehlo_add_n_op = subgraph->Ops().front().Get();
+  std::vector<Op> ops = subgraph->Ops();
+  LiteRtOp stablehlo_add_n_op = ops.front().Get();
   auto info = GetOptionsAs<CompositeOptions>(stablehlo_add_n_op);
   ASSERT_TRUE(info);
 
@@ -113,7 +115,8 @@ TEST(OpOptionsTest, CompositeOptionsGetNameVersionAndAttributes) {
 TEST(OpOptionsTest, GetRmsNormEpsilon) {
   auto model = testing::LoadTestFileModel("rms_norm_composite.tflite");
   auto subgraph = model.MainSubgraph();
-  auto rms_norm_composite_op = subgraph->Ops().front().Get();
+  std::vector<Op> ops = subgraph->Ops();
+  LiteRtOp rms_norm_composite_op = ops.front().Get();
   auto info = GetOptionsAs<RmsNormOpts>(rms_norm_composite_op);
 
   ASSERT_TRUE(info);
@@ -125,7 +128,8 @@ TEST(OpOptionsTest, GetRmsNormEpsilon) {
 TEST(OpOptionsTest, GetRmsNormEpsilonFromSimpleComposite) {
   auto model = testing::LoadTestFileModel("simple_shlo_composite.tflite");
   auto subgraph = model.MainSubgraph();
-  auto rms_norm_composite_op = subgraph->Ops().front().Get();
+  std::vector<Op> ops = subgraph->Ops();
+  LiteRtOp rms_norm_composite_op = ops.front().Get();
   litert::Expected<RmsNormOpts> info =
       GetOptionsAs<RmsNormOpts>(rms_norm_composite_op);
 
@@ -1480,6 +1484,34 @@ TEST(OpOptionsTest, TestSetSqueezeOpOptionsSuccess) {
   auto res_get = GetOptionsAs<SqueezeOptions>(&op);
   ASSERT_TRUE(res_get);
   EXPECT_THAT(res_get->squeeze_dims, ElementsAre(0, 2));
+}
+
+TEST(OpOptionsTest, TestSetOneHotOpOptionsSuccess) {
+  LiteRtBuilderT builder;
+  auto& op = builder.BuildOp(kLiteRtOpCodeTflOneHot, {}, {});
+  OneHotOptions options = {};
+  options.op = &op;
+  options.axis = 2;
+  auto res = options.SetOpOptions(&builder);
+  ASSERT_TRUE(res);
+
+  auto res_get = GetOptionsAs<OneHotOptions>(&op);
+  ASSERT_TRUE(res_get);
+  EXPECT_EQ(res_get->axis, 2);
+}
+
+TEST(OpOptionsTest, TestSetSplitVOpOptionsSuccess) {
+  LiteRtBuilderT builder;
+  auto& op = builder.BuildOp(kLiteRtOpCodeTflSplitV, {}, {});
+  SplitVOptions options = {};
+  options.op = &op;
+  options.num_splits = 3;
+  auto res = options.SetOpOptions(&builder);
+  ASSERT_TRUE(res);
+
+  auto res_get = GetOptionsAs<SplitVOptions>(&op);
+  ASSERT_TRUE(res_get);
+  EXPECT_EQ(res_get->num_splits, 3);
 }
 
 }  // namespace

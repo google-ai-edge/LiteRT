@@ -17,17 +17,16 @@
 #include <jni.h>
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/log/absl_check.h"  // from @com_google_absl
-#include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
-#include "litert/c/internal/litert_accelerator.h"
 #include "litert/c/internal/litert_logging.h"
-#include "litert/c/litert_common.h"
 #include "litert/cc/litert_any.h"
+#include "litert/cc/litert_api_types.h"
+#include "litert/cc/litert_common.h"
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_environment_options.h"
 #include "litert/kotlin/src/main/jni/litert_jni_common.h"
@@ -37,18 +36,28 @@ namespace {
 using ::litert::Environment;
 using ::litert::jni::ThrowLiteRtException;
 
-// Converts a LiteRtHwAccelerators to the value used in the Kotlin enum.
-int ToJniAccelerator(LiteRtHwAcceleratorSet accelerator) {
+struct JniEnvironmentOptionsBuilder {
+  // LiteRtVariant stores string options as non-owning `const char*`, and
+  // EnvironmentOptions only copies them in Environment::Create. Own the bytes
+  // here until then. std::deque keeps element addresses (and thus c_str())
+  // stable across emplace_back, unlike std::vector with SSO strings.
+  std::deque<std::string> strings;
+  std::vector<litert::EnvironmentOptions::Option> options;
+};
+
+// Converts a litert::HwAccelerators to the value used in the Kotlin enum.
+int ToJniAccelerator(litert::HwAccelerators accelerator) {
   switch (accelerator) {
-    case kLiteRtHwAcceleratorCpu:
+    case litert::HwAccelerators::kCpu:
       return litert::jni::kAccelatorCpu;
-    case kLiteRtHwAcceleratorGpu:
+    case litert::HwAccelerators::kGpu:
       return litert::jni::kAccelatorGpu;
-    case kLiteRtHwAcceleratorNpu:
+    case litert::HwAccelerators::kNpu:
       return litert::jni::kAccelatorNpu;
     default:
-      if (accelerator != kLiteRtHwAcceleratorNone) {
-        LITERT_LOG(LITERT_ERROR, "Unknown accelerator: %d.", accelerator);
+      if (accelerator != litert::HwAccelerators::kNone) {
+        LITERT_LOG(LITERT_ERROR, "Unknown accelerator: %d.",
+                   static_cast<int>(accelerator));
       }
       return litert::jni::kAccelatorNone;
   }
@@ -60,41 +69,56 @@ int ToJniAccelerator(LiteRtHwAcceleratorSet accelerator) {
 extern "C" {
 #endif  // __cplusplus
 
+JNIEXPORT jlong JNICALL
+Java_com_google_ai_edge_litert_Environment_nativeCreateOptions(JNIEnv* env,
+                                                               jclass clazz) {
+  return reinterpret_cast<jlong>(new JniEnvironmentOptionsBuilder());
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_Environment_nativeDestroyOptions(JNIEnv* env,
+                                                                jclass clazz,
+                                                                jlong handle) {
+  delete reinterpret_cast<JniEnvironmentOptionsBuilder*>(handle);
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_Environment_nativeAddStringOption(
+    JNIEnv* env, jclass clazz, jlong handle, jint tag, jstring value) {
+  auto* builder = reinterpret_cast<JniEnvironmentOptionsBuilder*>(handle);
+  LITERT_INTERNAL_CHECK(builder != nullptr);
+  AUTO_CLEANUP_JNI_STRING(env, value);
+  const std::string& stored =
+      builder->strings.emplace_back(value_str != nullptr ? value_str : "");
+  builder->options.push_back(litert::EnvironmentOptions::Option{
+      static_cast<litert::EnvironmentOptions::Tag>(tag),
+      litert::LiteRtVariant(stored.c_str())});
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_Environment_nativeAddPointerOption(
+    JNIEnv* env, jclass clazz, jlong handle, jint tag, jlong pointer) {
+  auto* builder = reinterpret_cast<JniEnvironmentOptionsBuilder*>(handle);
+  LITERT_INTERNAL_CHECK(builder != nullptr);
+  // An intermediate static_cast to std::uintptr_t is used before the
+  // reinterpret_cast to const void* to avoid size-mismatch compilation
+  // warnings/errors on 32-bit platforms (where pointers are 32-bit but jlong
+  // is 64-bit).
+  const void* ptr =
+      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(pointer));
+  builder->options.push_back(litert::EnvironmentOptions::Option{
+      static_cast<litert::EnvironmentOptions::Tag>(tag),
+      litert::LiteRtVariant(ptr)});
+}
+
 JNIEXPORT jlong JNICALL Java_com_google_ai_edge_litert_Environment_nativeCreate(
-    JNIEnv* env, jclass clazz, jintArray tags, jobjectArray values) {
-  ABSL_CHECK_EQ(env->GetArrayLength(tags), env->GetArrayLength(values))
-      << "Number of tags and values do not match.";
-
-  auto num_tags = env->GetArrayLength(tags);
-  AUTO_CLEANUP_JNI_STRING_ARRAY(env, values);
-  std::vector<litert::EnvironmentOptions::Option> options;
-  if (num_tags > 0) {
-    options.reserve(num_tags);
-
-    AUTO_CLEANUP_JNI_INT_ARRAY(env, tags);
-    for (int i = 0; i < num_tags; ++i) {
-      auto value = values_vector[i];
-      auto tag = static_cast<litert::EnvironmentOptions::Tag>(tags_array[i]);
-      if (tag == litert::EnvironmentOptions::Tag::kSystemRuntimeHandle) {
-        int64_t handle;
-        ABSL_CHECK(absl::SimpleAtoi(value, &handle))
-            << "Failed to parse system runtime handle: " << value;
-        options.push_back(litert::EnvironmentOptions::Option{
-            // An intermediate static_cast to std::uintptr_t is used before the
-            // reinterpret_cast to const void* to avoid size-mismatch
-            // compilation warnings/errors on 32-bit platforms (where pointers
-            // are 32-bit but int64_t is 64-bit).
-            tag, litert::LiteRtVariant(reinterpret_cast<const void*>(
-                     static_cast<std::uintptr_t>(handle)))});
-      } else {
-        options.push_back(litert::EnvironmentOptions::Option{
-            tag, litert::LiteRtVariant(value)});
-      }
-    }
-  }
+    JNIEnv* env, jclass clazz, jlong options_handle) {
+  const auto* builder =
+      reinterpret_cast<const JniEnvironmentOptionsBuilder*>(options_handle);
+  LITERT_INTERNAL_CHECK(builder != nullptr);
 
   auto litert_env = Environment::Create(
-      litert::EnvironmentOptions(absl::MakeConstSpan(options)));
+      litert::EnvironmentOptions(absl::MakeConstSpan(builder->options)));
   if (!litert_env) {
     LITERT_LOG(LITERT_ERROR, "Failed to create environment: %s.",
                litert_env.Error().Message().c_str());
@@ -111,37 +135,30 @@ JNIEXPORT jintArray JNICALL
 Java_com_google_ai_edge_litert_Environment_nativeGetAvailableAccelerators(
     JNIEnv* env, jclass clazz, jlong handle) {
   auto litert_env = reinterpret_cast<Environment*>(handle);
-  ABSL_CHECK(litert_env != nullptr);
+  LITERT_INTERNAL_CHECK(litert_env != nullptr);
 
-  LiteRtParamIndex size;
-  auto status = LiteRtGetNumAccelerators(litert_env->GetHolder().handle, &size);
-  if (status != kLiteRtStatusOk) {
-    LITERT_LOG(LITERT_ERROR, "Failed to get number of accelerators.");
-    ThrowLiteRtException(env, status, "Failed to get number of accelerators.");
+  auto accelerators_res = litert_env->GetAvailableAccelerators();
+  if (!accelerators_res) {
+    LITERT_LOG(LITERT_ERROR, "Failed to get available accelerators: %s.",
+               accelerators_res.Error().Message().c_str());
+    ThrowLiteRtException(env, accelerators_res.Error().Status(),
+                         accelerators_res.Error().Message());
     return nullptr;
   }
 
-  std::vector<jint> accelerators;
-  accelerators.reserve(size);
-  for (LiteRtParamIndex i = 0; i < size; ++i) {
-    LiteRtAccelerator accelerator;
-    status =
-        LiteRtGetAccelerator(litert_env->GetHolder().handle, i, &accelerator);
-    if (status != kLiteRtStatusOk) {
-      LITERT_LOG(LITERT_ERROR, "Failed to get accelerator.");
-      continue;
-    }
-    LiteRtHwAcceleratorSet hardware;
-    status = LiteRtGetAcceleratorHardwareSupport(accelerator, &hardware);
-    if (status != kLiteRtStatusOk) {
-      LITERT_LOG(LITERT_ERROR, "Failed to get accelerator supported hardware.");
-      continue;
-    }
-    accelerators.push_back(ToJniAccelerator(hardware));
+  const auto& accelerators = *accelerators_res;
+  std::vector<jint> jni_accelerators;
+  jni_accelerators.reserve(accelerators.size());
+  for (const auto& accelerator : accelerators) {
+    jni_accelerators.push_back(ToJniAccelerator(accelerator));
   }
 
-  jintArray result = env->NewIntArray(accelerators.size());
-  env->SetIntArrayRegion(result, 0, accelerators.size(), accelerators.data());
+  jsize num_accelerators = static_cast<jsize>(jni_accelerators.size());
+  jintArray result = env->NewIntArray(num_accelerators);
+  if (result != nullptr) {
+    env->SetIntArrayRegion(result, 0, num_accelerators,
+                           jni_accelerators.data());
+  }
   return result;
 }
 

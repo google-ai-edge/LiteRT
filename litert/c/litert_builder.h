@@ -65,14 +65,38 @@ LiteRtStatus LiteRtBuilderBuildOp(LiteRtBuilder builder, LiteRtOpCode op_code,
                                   LiteRtTensor* outputs, LiteRtOp* new_op);
 
 // Removes an existing OP from the graph being rewritten.
-// This function is performed transactionally within the builder context.
+// This function is performed transactionally within the builder context: the
+// op stays connected and its options stay readable until the builder's changes
+// are applied, which the pattern driver does only when the transformation
+// returns kLiteRtStatusOk.
 LiteRtStatus LiteRtBuilderEraseOp(LiteRtBuilder builder, LiteRtOp op_to_erase);
 
+// Replaces the tensor at input_index of op with new_tensor, updating
+// the use-def chains on both the old and new tensors. The update is staged
+// in the builder and only applied when the builder's changes are applied, so
+// a pattern that fails after calling this leaves the graph untouched.
+// op->Inputs() does not reflect the update until then.
+LiteRtStatus LiteRtBuilderSetOpInput(LiteRtBuilder builder, LiteRtOp op,
+                                     LiteRtParamIndex input_index,
+                                     LiteRtTensor new_tensor);
+
+// Queries whether `tensor` is an output of the subgraph the builder is
+// rewriting. Returns kLiteRtStatusErrorNotFound if the builder has no target
+// subgraph.
+LiteRtStatus LiteRtBuilderIsSubgraphOutput(LiteRtBuilder builder,
+                                           LiteRtTensor tensor,
+                                           bool* is_subgraph_output);
+
+struct LiteRtCompilerContext;
+
 // Function pointer type for a rewrite pattern (also known as a transformation).
-// A LiteRtPatternFn takes an LiteRtOp and an LiteRtBuilder
-// instance. It can analyze the OP and use the builder to modify the graph,
-// for example, by replacing the OP with a sequence of other operations.
-typedef LiteRtStatus (*LiteRtPatternFn)(LiteRtBuilder builder, LiteRtOp op);
+// A LiteRtPatternFn takes a LiteRtCompilerContext, an LiteRtBuilder and an
+// LiteRtOp instance. It can analyze the OP and use the builder to modify
+// the graph, for example, by replacing the OP with a sequence of other
+// operations.
+typedef LiteRtStatus (*LiteRtPatternFn)(
+    const struct LiteRtCompilerContext* context, LiteRtBuilder builder,
+    LiteRtOp op);
 
 #ifdef __cplusplus
 }

@@ -26,7 +26,7 @@ from setuptools.command.build_py import build_py as _build_py  # pylint: disable
 
 PACKAGE_NAME = os.environ['PROJECT_NAME']
 PACKAGE_VERSION = os.environ['PACKAGE_VERSION']
-DOCLINES = __doc__.split('\n')
+DOCLINES = (__doc__ or '').split('\n')
 
 
 # This extension does the following:
@@ -91,10 +91,11 @@ setuptools.setup(
     description=DOCLINES[0],
     long_description='\n'.join(DOCLINES[2:]),
     long_description_content_type='text/plain',
-    url='https://www.tensorflow.org/lite/',
+    url='https://developers.google.com/edge/litert',
     author='Google AI Edge Authors',
-    author_email='packages@tensorflow.org',
-    license='Apache 2.0',
+    license_files=(
+        'LICENSE',
+    ),
     include_package_data=True,
     has_ext_modules=lambda: True,
     keywords='litert tflite tensorflow tensor machine learning',
@@ -105,10 +106,10 @@ setuptools.setup(
         'Intended Audience :: Science/Research',
         'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
         'Topic :: Scientific/Engineering',
         'Topic :: Scientific/Engineering :: Mathematics',
         'Topic :: Scientific/Engineering :: Artificial Intelligence',
@@ -116,6 +117,7 @@ setuptools.setup(
         'Topic :: Software Development :: Libraries',
         'Topic :: Software Development :: Libraries :: Python Modules',
     ],
+    python_requires='>=3.11',
     packages=setuptools.find_packages(exclude=[]),
     package_dir={'': '.'},
     package_data={
@@ -141,7 +143,8 @@ setuptools.setup(
         'protobuf',
         'lark',
         'ml_dtypes',
-        'xdsl==0.28.0',
+        # xdsl 0.37.0 and later reject names that model_utils defines.
+        'xdsl>=0.28.0,<0.37.0',
     ],
     # Use the custom command for the build_py step
     cmdclass={

@@ -14,21 +14,22 @@
 
 #include "litert/c/options/litert_runtime_options.h"
 
-#include <string.h>  // NOLINT: To use strdup in some environments.
-
-#include <cstdlib>
 #include <optional>
-#include <sstream>
 #include <string>
+#include <vector>
 
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
+#include "litert/cc/litert_macros.h"
+#include "litert/core/litert_options_encoder.h"
 
 struct LrtRuntimeOptions {
   std::optional<bool> enable_profiling;
   std::optional<LiteRtErrorReporterMode> error_reporter_mode;
   std::optional<bool> compress_quantization_zero_points;
   std::optional<bool> disable_delegate_clustering;
+  std::vector<std::string> selected_signature_keys;
 };
 
 LiteRtStatus LrtCreateRuntimeOptions(LrtRuntimeOptions** options) {
@@ -56,30 +57,33 @@ LiteRtStatus LrtGetOpaqueRuntimeOptionsData(const LrtRuntimeOptions* options,
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  std::stringstream ss;
+  litert::internal::OptionsEncoder encoder;
   if (options->enable_profiling.has_value()) {
-    ss << "enable_profiling = "
-       << (options->enable_profiling.value() ? "true" : "false") << "\n";
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool(
+        "enable_profiling", options->enable_profiling.value()));
   }
   if (options->error_reporter_mode.has_value()) {
-    ss << "error_reporter_mode = "
-       << static_cast<int>(options->error_reporter_mode.value()) << "\n";
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "error_reporter_mode",
+        static_cast<int>(options->error_reporter_mode.value())));
   }
   if (options->compress_quantization_zero_points.has_value()) {
-    ss << "compress_quantization_zero_points = "
-       << (options->compress_quantization_zero_points.value() ? "true"
-                                                              : "false")
-       << "\n";
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("compress_quantization_zero_points",
+                           options->compress_quantization_zero_points.value()));
   }
   if (options->disable_delegate_clustering.has_value()) {
-    ss << "disable_delegate_clustering = "
-       << (options->disable_delegate_clustering.value() ? "true" : "false")
-       << "\n";
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("disable_delegate_clustering",
+                           options->disable_delegate_clustering.value()));
+  }
+  if (!options->selected_signature_keys.empty()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
+        "selected_signature_keys", options->selected_signature_keys));
   }
 
   *identifier = LrtGetRuntimeOptionsIdentifier();
-  std::string toml_str = ss.str();
-  litert::internal::MakeCStringPayload(toml_str, payload, payload_deleter);
+  litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
 
   return kLiteRtStatusOk;
 }
@@ -157,5 +161,30 @@ LiteRtStatus LrtGetRuntimeOptionsDisableDelegateClustering(
     return kLiteRtStatusErrorNotFound;
   }
   *disable_delegate_clustering = options->disable_delegate_clustering.value();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetRuntimeOptionsSelectedSignatures(
+    LrtRuntimeOptions* options, const std::vector<std::string>& keys) {
+  if (!options) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (keys.empty()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  // Validate each key is non-empty and unique.
+  absl::flat_hash_set<std::string> seen;
+  seen.reserve(keys.size());
+  for (const std::string& key : keys) {
+    if (key.empty()) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    if (!seen.insert(key).second) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+  }
+
+  options->selected_signature_keys = keys;
   return kLiteRtStatusOk;
 }

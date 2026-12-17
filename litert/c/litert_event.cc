@@ -27,7 +27,7 @@
 #include "litert/runtime/event.h"
 
 #if LITERT_HAS_OPENCL_SUPPORT
-#include "tflite/delegates/gpu/cl/opencl_wrapper.h"
+#include "ml_drift/cl/opencl_wrapper.h"  // from @ml_drift
 #endif  // LITERT_HAS_OPENCL_SUPPORT
 
 #ifdef __cplusplus
@@ -51,14 +51,13 @@ LiteRtStatus LiteRtCreateEventFromSyncFenceFd(LiteRtEnvironment env,
 #endif
 }
 
-LiteRtStatus LiteRtCreateEventFromOpenClEvent(LiteRtEnvironment env,
-                                              LiteRtClEvent cl_event,
-                                              LiteRtEvent* event) {
+LITERT_NO_CFI_CHECK LiteRtStatus LiteRtCreateEventFromOpenClEvent(
+    LiteRtEnvironment env, LiteRtClEvent cl_event, LiteRtEvent* event) {
   if (!event) {
     return kLiteRtStatusErrorInvalidArgument;
   }
 #if LITERT_HAS_OPENCL_SUPPORT
-  LiteRtClInt res = tflite::gpu::cl::clRetainEvent(cl_event);
+  LiteRtClInt res = ::ml_drift::cl::clRetainEvent(cl_event);
   if (res != LITE_RT_CL_SUCCESS) {
     LITERT_LOG(LITERT_ERROR, "Failed to retain OpenCL event: %d", res);
     return kLiteRtStatusErrorRuntimeFailure;
@@ -156,8 +155,8 @@ LiteRtStatus LiteRtCreateManagedEvent(LiteRtEnvironment env,
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus LiteRtSetCustomEvent(LiteRtEvent event,
-                                  LiteRtCustomEvent custom_event) {
+LITERT_NO_CFI_CHECK LiteRtStatus
+LiteRtSetCustomEvent(LiteRtEvent event, LiteRtCustomEvent custom_event) {
   if (!event) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -191,7 +190,8 @@ LiteRtStatus LiteRtGetCustomEvent(LiteRtEvent event,
   return kLiteRtStatusErrorUnsupported;
 }
 
-LiteRtStatus LiteRtGetEventCustomNativeEvent(LiteRtEvent event, void** native) {
+LITERT_NO_CFI_CHECK LiteRtStatus
+LiteRtGetEventCustomNativeEvent(LiteRtEvent event, void** native) {
   if (!event || !native) {
     return kLiteRtStatusErrorInvalidArgument;
   }

@@ -1,11 +1,27 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@flatbuffers//:build_defs.bzl", "flatbuffer_py_library")
-load("@org_tensorflow//tensorflow:pytype.default.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
-load("@org_tensorflow//tensorflow:tensorflow.bzl", "if_oss", "py_test")
+load("@org_tensorflow//tensorflow:tensorflow.bzl", "py_test")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable", "pywrap_binaries", "pywrap_library")
 load("@org_tensorflow//tensorflow/core/platform:build_config_root.bzl", "if_pywrap")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
+load("//tflite:api_visibility.bzl", "TFLITE_PYTHON_CLIENTS_VISIBILITY")
+load("//tflite:build_def.bzl", "tflite_exec_properties")
 load("//tflite:special_rules.bzl", "internal_visibility_allowlist")
 
 package(
@@ -15,7 +31,6 @@ package(
         "@org_tensorflow//tensorflow:internal",
         "@org_tensorflow//third_party/odml/infra/genai/conversion:__subpackages__",
         "@org_tensorflow//third_party/odml/litert:__subpackages__",
-        "@org_tensorflow//third_party/odml/model_customization/quantization:__subpackages__",
         "@org_tensorflow//third_party/py/ai_edge_torch:__subpackages__",
         "@org_tensorflow//third_party/py/litert_torch:__subpackages__",
         "@org_tensorflow//third_party/py/tensorflow_federated:__subpackages__",
@@ -25,7 +40,6 @@ package(
 )
 
 exports_files([
-    "tflite_convert.py",
     "pywrap_tflite_common.json",
     "pywrap_tflite_common.lds",
     "pywrap_tflite_common_darwin.lds",
@@ -49,7 +63,7 @@ py_library(
     ],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
-    visibility = ["//visibility:public"],
+    visibility = TFLITE_PYTHON_CLIENTS_VISIBILITY,
     deps = [
         "//tflite/python/interpreter_wrapper:_pywrap_litert_interpreter_wrapper",
         "//tflite/python/metrics",
@@ -66,6 +80,7 @@ py_test(
         "//tflite/python/testdata:interpreter_test_data",
         "//tflite/python/testdata:test_delegate.so",
     ],
+    exec_properties = tflite_exec_properties(),
     # Static linking is required because this loads a cc_binary as a shared
     # library, which would otherwise create ODR violations.
     # copybara:uncomment linking_mode = "static",
@@ -84,37 +99,6 @@ py_test(
         "@org_tensorflow//tensorflow/python/framework:test_lib",
         "@org_tensorflow//tensorflow/python/platform:client_testlib",
         "@org_tensorflow//tensorflow/python/platform:resource_loader",
-    ],
-)
-
-py_binary(
-    name = "tflite_convert",
-    srcs = ["tflite_convert.py"],
-    strict_deps = True,
-    visibility = ["//visibility:public"],
-    deps = [
-        ":tflite_convert_main_lib",
-        "//tflite/python:lite",
-        "@absl_py//absl:app",
-        "@org_tensorflow//tensorflow:tensorflow_py",
-    ],
-)
-
-py_library(
-    name = "tflite_convert_main_lib",
-    srcs = ["tflite_convert.py"],
-    strict_deps = True,
-    visibility = ["//visibility:public"],
-    deps = [
-        ":convert",
-        "//tflite/toco:toco_flags_proto_py",
-        "//tflite/toco/logging:gen_html",
-        "@absl_py//absl:app",
-        "@org_tensorflow//tensorflow:tensorflow_py",
-        "@org_tensorflow//tensorflow/python:tf2",
-        "@org_tensorflow//tensorflow/python/framework:dtypes",
-        "@org_tensorflow//tensorflow/python/platform:gfile",
-        "@org_tensorflow//tensorflow/python/util:keras_deps",
     ],
 )
 
@@ -149,49 +133,6 @@ py_test(
     ],
 )
 
-py_test(
-    name = "tflite_convert_test",
-    srcs = ["tflite_convert_test.py"],
-    data = [
-        ":tflite_convert.par",
-        "@tflite_mobilenet_ssd_quant_protobuf//:tflite_graph.pb",
-    ],
-    # Increased thread count for reducing timeout failures.
-    shard_count = 10,
-    strict_deps = True,
-    tags = [
-        "no_oss",
-        "no_windows",
-    ],
-    deps = [
-        ":convert",
-        ":test_util",
-        ":tflite_convert_main_lib",
-        #internal proto upb dep
-        "@org_tensorflow//third_party/py/numpy",
-        "@org_tensorflow//tensorflow:tensorflow_py",
-        "@org_tensorflow//tensorflow/core:protos_all_py",
-        "@org_tensorflow//tensorflow/python:tf2",
-        "@org_tensorflow//tensorflow/python/client:session",
-        "@org_tensorflow//tensorflow/python/eager:def_function",
-        "@org_tensorflow//tensorflow/python/framework:constant_op",
-        "@org_tensorflow//tensorflow/python/framework:dtypes",
-        "@org_tensorflow//tensorflow/python/framework:importer",
-        "@org_tensorflow//tensorflow/python/framework:ops",
-        "@org_tensorflow//tensorflow/python/framework:test_lib",
-        "@org_tensorflow//tensorflow/python/ops:array_ops",
-        "@org_tensorflow//tensorflow/python/ops:random_ops",
-        "@org_tensorflow//tensorflow/python/platform:client_testlib",
-        "@org_tensorflow//tensorflow/python/platform:gfile",
-        "@org_tensorflow//tensorflow/python/platform:resource_loader",
-        "@org_tensorflow//tensorflow/python/saved_model",
-        "@org_tensorflow//tensorflow/python/saved_model:save",
-        "@org_tensorflow//tensorflow/python/trackable:autotrackable",
-        "@org_tensorflow//tensorflow/python/training:training_util",
-        "@absl_py//absl/testing:parameterized",
-    ],
-)
-
 py_library(
     name = "lite",
     srcs = ["lite.py"],
@@ -219,7 +160,7 @@ py_library(
         "@absl_py//absl/logging",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/stablehlo:quantization_config_proto_py",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/tensorflow/python:representative_dataset",
-        "@org_tensorflow//tensorflow/core:protos_all_py",
+        "@org_tensorflow//tensorflow/core/framework:graph_proto_py_proto",
         "@org_tensorflow//tensorflow/python/client:session",
         "@org_tensorflow//tensorflow/python/eager:context",
         "@org_tensorflow//tensorflow/python/eager:def_function",
@@ -268,7 +209,7 @@ py_test(
         ":util",
         #internal proto upb dep
         "@org_tensorflow//third_party/py/numpy",
-        "@org_tensorflow//tensorflow:tensorflow_py",
+        "@org_tensorflow//tensorflow:tensorflow_py_no_contrib",
         "@org_tensorflow//tensorflow/python/client:session",
         "@org_tensorflow//tensorflow/python/eager:context",
         "@org_tensorflow//tensorflow/python/eager:def_function",
@@ -301,13 +242,7 @@ py_test(
         "//tflite/python/testdata:test_delegate.so",
         "//tflite/python/testdata/control_flow_v1_saved_model:saved_model.pb",
     ],
-    exec_properties = if_oss(
-        None,
-        select({
-            "//tools/cpp:asan_build": {"cpp_link.mem": "20g"},
-            "//conditions:default": None,
-        }),
-    ),
+    exec_properties = tflite_exec_properties(),
     shard_count = 18,
     strict_deps = True,
     tags = [
@@ -486,9 +421,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "convert",
     srcs = ["convert.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":convert_phase",
@@ -531,9 +467,13 @@ py_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "convert_test",
     srcs = ["convert_test.py"],
+    data = [
+        "//tflite/converter:flatbuffer_translate",
+    ],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":convert",
         ":interpreter",
@@ -550,6 +490,7 @@ pytype_strict_contrib_test(
         "@org_tensorflow//tensorflow/python/ops:array_ops_stack",
         "@org_tensorflow//tensorflow/python/ops:math_ops",
         "@org_tensorflow//tensorflow/python/platform:client_testlib",
+        "@org_tensorflow//tensorflow/python/platform:resource_loader",
         "@org_tensorflow//third_party/py/numpy",
     ] + if_pywrap(
         if_true = [":pywrap_tflite"],
@@ -672,6 +613,7 @@ py_test(
         "//tflite:testdata/conv_huge_im2col.bin",
         "//tflite:testdata/multi_add_flex.bin",
     ],
+    exec_properties = tflite_exec_properties(),
     strict_deps = True,
     deps = [
         ":analyzer",

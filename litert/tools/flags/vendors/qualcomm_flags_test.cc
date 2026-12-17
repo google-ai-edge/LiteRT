@@ -17,8 +17,8 @@
 #include <string>
 
 #include <gtest/gtest.h>
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "litert/c/options/litert_qualcomm_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/options/litert_qualcomm_options.h"
 
@@ -286,6 +286,130 @@ TEST(DspPerformanceModeTest, Parse) {
   }
 }
 
+TEST(HtpPerfCtrlModeTest, Malformed) {
+  std::string error;
+  QualcommOptions::HtpPerfCtrlMode value;
+
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(HtpPerfCtrlModeTest, Parse) {
+  std::string error;
+  QualcommOptions::HtpPerfCtrlMode value;
+
+  {
+    static constexpr absl::string_view kMode = "manual";
+    EXPECT_TRUE(AbslParseFlag(kMode, &value, &error));
+    EXPECT_EQ(value, QualcommOptions::HtpPerfCtrlMode::kManual);
+    EXPECT_EQ(kMode, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kMode = "auto";
+    EXPECT_TRUE(AbslParseFlag(kMode, &value, &error));
+    EXPECT_EQ(value, QualcommOptions::HtpPerfCtrlMode::kAuto);
+    EXPECT_EQ(kMode, AbslUnparseFlag(value));
+  }
+}
+
+TEST(HtpPdSessionTest, Malformed) {
+  std::string error;
+  QualcommOptions::HtpPdSession value;
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(HtpPdSessionTest, Parse) {
+  std::string error;
+  QualcommOptions::HtpPdSession value;
+
+  EXPECT_TRUE(AbslParseFlag("unsigned", &value, &error));
+  EXPECT_EQ(value, QualcommOptions::HtpPdSession::kUnsigned);
+  EXPECT_EQ("unsigned", AbslUnparseFlag(value));
+
+  EXPECT_TRUE(AbslParseFlag("signed", &value, &error));
+  EXPECT_EQ(value, QualcommOptions::HtpPdSession::kSigned);
+  EXPECT_EQ("signed", AbslUnparseFlag(value));
+
+  EXPECT_TRUE(AbslParseFlag("adaptive", &value, &error));
+  EXPECT_EQ(value, QualcommOptions::HtpPdSession::kAdaptive);
+  EXPECT_EQ("adaptive", AbslUnparseFlag(value));
+}
+
+TEST(DspPerfCtrlModeTest, Malformed) {
+  std::string error;
+  QualcommOptions::DspPerfCtrlMode value;
+
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(DspPerfCtrlModeTest, Parse) {
+  std::string error;
+  QualcommOptions::DspPerfCtrlMode value;
+
+  {
+    static constexpr absl::string_view kMode = "manual";
+    EXPECT_TRUE(AbslParseFlag(kMode, &value, &error));
+    EXPECT_EQ(value, QualcommOptions::DspPerfCtrlMode::kManual);
+    EXPECT_EQ(kMode, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kMode = "auto";
+    EXPECT_TRUE(AbslParseFlag(kMode, &value, &error));
+    EXPECT_EQ(value, QualcommOptions::DspPerfCtrlMode::kAuto);
+    EXPECT_EQ(kMode, AbslUnparseFlag(value));
+  }
+}
+
+TEST(DspPdSessionTest, Malformed) {
+  std::string error;
+  QualcommOptions::DspPdSession value;
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(DspPdSessionTest, Parse) {
+  std::string error;
+  QualcommOptions::DspPdSession value;
+
+  EXPECT_TRUE(AbslParseFlag("unsigned", &value, &error));
+  EXPECT_EQ(value, QualcommOptions::DspPdSession::kUnsigned);
+  EXPECT_EQ("unsigned", AbslUnparseFlag(value));
+
+  EXPECT_TRUE(AbslParseFlag("signed", &value, &error));
+  EXPECT_EQ(value, QualcommOptions::DspPdSession::kSigned);
+  EXPECT_EQ("signed", AbslUnparseFlag(value));
+
+  EXPECT_TRUE(AbslParseFlag("adaptive", &value, &error));
+  EXPECT_EQ(value, QualcommOptions::DspPdSession::kAdaptive);
+  EXPECT_EQ("adaptive", AbslUnparseFlag(value));
+}
+
+TEST(DspEncodingTest, Malformed) {
+  std::string error;
+  QualcommOptions::DspEncoding value;
+
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(DspEncodingTest, Parse) {
+  std::string error;
+  QualcommOptions::DspEncoding value;
+
+  {
+    static constexpr absl::string_view kEncoding = "static";
+    EXPECT_TRUE(AbslParseFlag(kEncoding, &value, &error));
+    EXPECT_EQ(value, QualcommOptions::DspEncoding::kStatic);
+    EXPECT_EQ(kEncoding, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kEncoding = "dynamic";
+    EXPECT_TRUE(AbslParseFlag(kEncoding, &value, &error));
+    EXPECT_EQ(value, QualcommOptions::DspEncoding::kDynamic);
+    EXPECT_EQ(kEncoding, AbslUnparseFlag(value));
+  }
+}
+
 TEST(ProfilingTest, Malformed) {
   std::string error;
   QualcommOptions::Profiling value;
@@ -340,6 +464,36 @@ TEST(ProfilingTest, Parse) {
     EXPECT_TRUE(AbslParseFlag(kProfiling, &value, &error));
     EXPECT_EQ(value, kProfilingEnum);
     EXPECT_EQ(kProfiling, AbslUnparseFlag(value));
+  }
+}
+
+TEST(OpNameFormatTest, Malformed) {
+  std::string error;
+  QualcommOptions::OpNameFormat value;
+
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(OpNameFormatTest, Parse) {
+  std::string error;
+  QualcommOptions::OpNameFormat value;
+
+  {
+    static constexpr absl::string_view kFormat = "detailed";
+    static constexpr QualcommOptions::OpNameFormat kEnum =
+        QualcommOptions::OpNameFormat::kDetailed;
+    EXPECT_TRUE(AbslParseFlag(kFormat, &value, &error));
+    EXPECT_EQ(value, kEnum);
+    EXPECT_EQ(kFormat, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kFormat = "basic";
+    static constexpr QualcommOptions::OpNameFormat kEnum =
+        QualcommOptions::OpNameFormat::kBasic;
+    EXPECT_TRUE(AbslParseFlag(kFormat, &value, &error));
+    EXPECT_EQ(value, kEnum);
+    EXPECT_EQ(kFormat, AbslUnparseFlag(value));
   }
 }
 
@@ -489,6 +643,132 @@ TEST(GraphIOTensorMemTypeTest, Parse) {
   }
 }
 
+TEST(LpaiTargetTest, Malformed) {
+  std::string error;
+  QualcommOptions::LpaiTarget value;
+
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(LpaiTargetTest, Parse) {
+  std::string error;
+  QualcommOptions::LpaiTarget value;
+
+  {
+    static constexpr absl::string_view kEnv = "x86";
+    static constexpr QualcommOptions::LpaiTarget kEnvEnum =
+        QualcommOptions::LpaiTarget::kX86;
+    EXPECT_TRUE(AbslParseFlag(kEnv, &value, &error));
+    EXPECT_EQ(value, kEnvEnum);
+    EXPECT_EQ(kEnv, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kEnv = "arm";
+    static constexpr QualcommOptions::LpaiTarget kEnvEnum =
+        QualcommOptions::LpaiTarget::kArm;
+    EXPECT_TRUE(AbslParseFlag(kEnv, &value, &error));
+    EXPECT_EQ(value, kEnvEnum);
+    EXPECT_EQ(kEnv, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kEnv = "adsp";
+    static constexpr QualcommOptions::LpaiTarget kEnvEnum =
+        QualcommOptions::LpaiTarget::kAdsp;
+    EXPECT_TRUE(AbslParseFlag(kEnv, &value, &error));
+    EXPECT_EQ(value, kEnvEnum);
+    EXPECT_EQ(kEnv, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kEnv = "tensilica";
+    static constexpr QualcommOptions::LpaiTarget kEnvEnum =
+        QualcommOptions::LpaiTarget::kTensilica;
+    EXPECT_TRUE(AbslParseFlag(kEnv, &value, &error));
+    EXPECT_EQ(value, kEnvEnum);
+    EXPECT_EQ(kEnv, AbslUnparseFlag(value));
+  }
+}
+
+TEST(LpaiClientPerfTypeTest, Malformed) {
+  std::string error;
+  QualcommOptions::LpaiClientPerfType value;
+
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(LpaiClientPerfTypeTest, Parse) {
+  std::string error;
+  QualcommOptions::LpaiClientPerfType value;
+
+  {
+    static constexpr absl::string_view kType = "default";
+    static constexpr QualcommOptions::LpaiClientPerfType kTypeEnum =
+        QualcommOptions::LpaiClientPerfType::kDefault;
+    EXPECT_TRUE(AbslParseFlag(kType, &value, &error));
+    EXPECT_EQ(value, kTypeEnum);
+    EXPECT_EQ(kType, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kType = "real_time";
+    static constexpr QualcommOptions::LpaiClientPerfType kTypeEnum =
+        QualcommOptions::LpaiClientPerfType::kRealTime;
+    EXPECT_TRUE(AbslParseFlag(kType, &value, &error));
+    EXPECT_EQ(value, kTypeEnum);
+    EXPECT_EQ(kType, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kType = "non_real_time";
+    static constexpr QualcommOptions::LpaiClientPerfType kTypeEnum =
+        QualcommOptions::LpaiClientPerfType::kNonRealTime;
+    EXPECT_TRUE(AbslParseFlag(kType, &value, &error));
+    EXPECT_EQ(value, kTypeEnum);
+    EXPECT_EQ(kType, AbslUnparseFlag(value));
+  }
+}
+
+TEST(LpaiCoreAffinityTypeTest, Malformed) {
+  std::string error;
+  QualcommOptions::LpaiCoreAffinityType value;
+
+  EXPECT_FALSE(AbslParseFlag("boogabooga", &value, &error));
+}
+
+TEST(LpaiCoreAffinityTypeTest, Parse) {
+  std::string error;
+  QualcommOptions::LpaiCoreAffinityType value;
+
+  {
+    static constexpr absl::string_view kAffinity = "default";
+    static constexpr QualcommOptions::LpaiCoreAffinityType kAffinityEnum =
+        QualcommOptions::LpaiCoreAffinityType::kDefault;
+    EXPECT_TRUE(AbslParseFlag(kAffinity, &value, &error));
+    EXPECT_EQ(value, kAffinityEnum);
+    EXPECT_EQ(kAffinity, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kAffinity = "soft";
+    static constexpr QualcommOptions::LpaiCoreAffinityType kAffinityEnum =
+        QualcommOptions::LpaiCoreAffinityType::kSoft;
+    EXPECT_TRUE(AbslParseFlag(kAffinity, &value, &error));
+    EXPECT_EQ(value, kAffinityEnum);
+    EXPECT_EQ(kAffinity, AbslUnparseFlag(value));
+  }
+
+  {
+    static constexpr absl::string_view kAffinity = "hard";
+    static constexpr QualcommOptions::LpaiCoreAffinityType kAffinityEnum =
+        QualcommOptions::LpaiCoreAffinityType::kHard;
+    EXPECT_TRUE(AbslParseFlag(kAffinity, &value, &error));
+    EXPECT_EQ(value, kAffinityEnum);
+    EXPECT_EQ(kAffinity, AbslUnparseFlag(value));
+  }
+}
+
 TEST(CustomOpPackageFlagTest, ParseUnparse) {
   std::string error;
   QualcommOptions::CustomOpPackage value;
@@ -513,14 +793,32 @@ TEST(QualcommOptionsFromFlagsTest, DefaultValue) {
   EXPECT_FALSE(options.Value().GetEnableWeightSharing());
   EXPECT_TRUE(options.Value().GetUseConvHMX());
   EXPECT_TRUE(options.Value().GetUseFoldReLU());
+  EXPECT_EQ(options.Value().GetOpNameFormat(),
+            QualcommOptions::OpNameFormat::kBasic);
+  EXPECT_FALSE(options.Value().GetHtpDlbc());
+  EXPECT_FALSE(options.Value().GetHtpDlbcWeights());
   EXPECT_EQ(options.Value().GetHtpPPoint(), 0);
+  EXPECT_EQ(options.Value().GetHtpWeightSharingChannelTileSize(), 0);
   EXPECT_EQ(options.Value().GetHtpPerformanceMode(),
             QualcommOptions::HtpPerformanceMode::kDefault);
   EXPECT_EQ(options.Value().GetDspPerformanceMode(),
             QualcommOptions::DspPerformanceMode::kDefault);
+  EXPECT_EQ(options.Value().GetHtpPerfCtrlMode(),
+            QualcommOptions::HtpPerfCtrlMode::kManual);
+  EXPECT_EQ(options.Value().GetHtpPdSession(),
+            QualcommOptions::HtpPdSession::kUnsigned);
+  EXPECT_EQ(options.Value().GetDspPerfCtrlMode(),
+            QualcommOptions::DspPerfCtrlMode::kManual);
+  EXPECT_EQ(options.Value().GetDspPdSession(),
+            QualcommOptions::DspPdSession::kUnsigned);
+  EXPECT_EQ(options.Value().GetDspEncoding(),
+            QualcommOptions::DspEncoding::kStatic);
   EXPECT_TRUE(options.Value().GetDumpTensorIds().empty());
   EXPECT_EQ(options.Value().GetVtcmSize(), 0);
+  EXPECT_EQ(options.Value().GetHtpDeviceId(), 0);
+  EXPECT_FALSE(options.Value().GetHtpContextInitAcceleration());
   EXPECT_EQ(options.Value().GetNumHvxThreads(), 0);
+  EXPECT_EQ(options.Value().GetHtpFileReadMemoryBudgetMB(), 0);
   EXPECT_EQ(options.Value().GetOptimizationLevel(),
             QualcommOptions::OptimizationLevel::kOptimizeForInferenceO3);
   EXPECT_EQ(options.Value().GetGraphPriority(),
@@ -528,6 +826,97 @@ TEST(QualcommOptionsFromFlagsTest, DefaultValue) {
   EXPECT_EQ(options.Value().GetBackend(), QualcommOptions::Backend::kHtp);
   EXPECT_EQ(options.Value().GetGraphIOTensorMemType(),
             QualcommOptions::GraphIOTensorMemType::kMemHandle);
+  EXPECT_EQ(options.Value().GetLpaiTarget(),
+            QualcommOptions::LpaiTarget::kAdsp);
+  EXPECT_EQ(options.Value().GetLpaiFps(), 1);
+  EXPECT_EQ(options.Value().GetLpaiFtrtRatio(), 10);
+  EXPECT_EQ(options.Value().GetLpaiClientPerfType(),
+            QualcommOptions::LpaiClientPerfType::kDefault);
+  EXPECT_EQ(options.Value().GetLpaiCoreAffinityType(),
+            QualcommOptions::LpaiCoreAffinityType::kDefault);
+  EXPECT_EQ(options.Value().GetLpaiCoreSelection(), 0);
+  EXPECT_EQ(options.Value().GetLpaiPrepareConfig(), "");
+  EXPECT_EQ(options.Value().GetQnnLibDir(), "");
+  EXPECT_EQ(options.Value().GetDspSkelDir(), "");
+}
+
+TEST(QualcommOptionsFromFlagsTest, TensorDumpDir) {
+  absl::SetFlag(&FLAGS_qualcomm_tensor_dump_dir, "/custom/tensor_dumps");
+
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetTensorDumpDir(), "/custom/tensor_dumps");
+
+  absl::SetFlag(&FLAGS_qualcomm_tensor_dump_dir, "");
+}
+
+TEST(QualcommOptionsFromFlagsTest, CustomQnnLibAndDspSkelDirs) {
+  absl::SetFlag(&FLAGS_qualcomm_qnn_lib_dir, "/custom/qnn/lib");
+  absl::SetFlag(&FLAGS_qualcomm_dsp_skel_dir, "/custom/dsp/skel");
+
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetQnnLibDir(), "/custom/qnn/lib");
+  EXPECT_EQ(options.Value().GetDspSkelDir(), "/custom/dsp/skel");
+
+  absl::SetFlag(&FLAGS_qualcomm_qnn_lib_dir, "");
+  absl::SetFlag(&FLAGS_qualcomm_dsp_skel_dir, "");
+}
+
+TEST(QualcommOptionsFromFlagsTest, CustomLpaiPrepareConfig) {
+  absl::SetFlag(&FLAGS_qualcomm_lpai_prepare_config,
+                "/tmp/lpai_prepare.json");
+
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetLpaiPrepareConfig(),
+            "/tmp/lpai_prepare.json");
+
+  absl::SetFlag(&FLAGS_qualcomm_lpai_prepare_config, "");
+}
+
+TEST(QualcommOptionsFromFlagsTest, HtpDeviceId) {
+  absl::SetFlag(&FLAGS_qualcomm_htp_device_id, 2);
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetHtpDeviceId(), 2);
+  absl::SetFlag(&FLAGS_qualcomm_htp_device_id, 0);
+}
+
+TEST(QualcommOptionsFromFlagsTest, HtpWeightSharingChannelTileSize) {
+  absl::SetFlag(&FLAGS_qualcomm_htp_weight_sharing_channel_tile_size, 64);
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetHtpWeightSharingChannelTileSize(), 64);
+  absl::SetFlag(&FLAGS_qualcomm_htp_weight_sharing_channel_tile_size, 0);
+}
+
+TEST(QualcommOptionsFromFlagsTest, DlbcFlags) {
+  absl::SetFlag(&FLAGS_qualcomm_htp_dlbc, true);
+  absl::SetFlag(&FLAGS_qualcomm_htp_dlbc_weights, true);
+
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_TRUE(options.Value().GetHtpDlbc());
+  EXPECT_TRUE(options.Value().GetHtpDlbcWeights());
+
+  absl::SetFlag(&FLAGS_qualcomm_htp_dlbc, false);
+  absl::SetFlag(&FLAGS_qualcomm_htp_dlbc_weights, false);
+}
+
+TEST(QualcommOptionsFromFlagsTest, HtpContextInitAcceleration) {
+  absl::SetFlag(&FLAGS_qualcomm_htp_context_init_acceleration, true);
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_TRUE(options.Value().GetHtpContextInitAcceleration());
+  absl::SetFlag(&FLAGS_qualcomm_htp_context_init_acceleration, false);
 }
 
 }  // namespace

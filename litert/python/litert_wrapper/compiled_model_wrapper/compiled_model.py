@@ -15,7 +15,7 @@
 """Python wrapper for LiteRT compiled models."""
 
 import os
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, TypedDict
 
 # pylint: disable=g-import-not-at-top
 if not os.path.splitext(__file__)[0].endswith(
@@ -41,6 +41,7 @@ if not os.path.splitext(__file__)[0].endswith(
   GpuOptions = options_lib.GpuOptions
   QualcommOptions = options_lib.QualcommOptions
   IntelOpenVinoOptions = options_lib.IntelOpenVinoOptions
+  AppleCoreAiOptions = options_lib.AppleCoreAiOptions
   Options = options_lib.Options
   HardwareAccelerator = hardware_accelerator.HardwareAccelerator
   Environment = environment_wrapper.Environment
@@ -53,6 +54,7 @@ else:
   from ai_edge_litert.environment import Environment
   from ai_edge_litert.environment import EnvironmentOptions
   from ai_edge_litert.hardware_accelerator import HardwareAccelerator
+  from ai_edge_litert.options import AppleCoreAiOptions  # pylint: disable=unused-import
   from ai_edge_litert.options import CpuOptions
   from ai_edge_litert.options import GpuOptions
   from ai_edge_litert.options import IntelOpenVinoOptions
@@ -86,6 +88,76 @@ def _create_default_environment() -> Environment:
           runtime_path=os.path.dirname(os.path.abspath(__file__))
       )
   )
+
+
+_QUALCOMM_DIR_KEYS = ("qualcomm_qnn_lib_dir", "qualcomm_dsp_skel_dir")
+
+
+def _apply_qualcomm_sdk_defaults(kwargs: dict[str, Any]) -> None:
+  """Fills unset Qualcomm library dirs from ai_edge_litert_sdk_qualcomm.
+
+  The QNN libraries are not part of this package. On a Qualcomm device, the
+  optional SDK package provides them; elsewhere it returns no defaults.
+
+  Args:
+    kwargs: Flat pybind kwargs; updated in place.
+  """
+  if all(kwargs.get(key) for key in _QUALCOMM_DIR_KEYS):
+    return
+  try:
+    # pylint: disable=g-import-not-at-top
+    import ai_edge_litert_sdk_qualcomm as qnn_sdk  # pyrefly: ignore[missing-import]
+    # pylint: enable=g-import-not-at-top
+  except ImportError:
+    return
+  # Older SDK releases predate on-device (Linux aarch64) support.
+  default_paths = getattr(qnn_sdk, "default_qualcomm_paths", None)
+  if default_paths is None:
+    return
+  for key, path in zip(_QUALCOMM_DIR_KEYS, default_paths() or ()):
+    kwargs[key] = kwargs.get(key) or str(path)
+
+
+def _compiled_model_kwargs(
+    options: Optional[Options],
+    hardware_accel: Optional[HardwareAccelerator],
+) -> dict[str, Any]:
+  """Returns the flat pybind kwargs for creating a compiled model."""
+  model_options = _resolve_options(options, hardware_accel)
+  kwargs = model_options._as_flat_kwargs()  # pylint: disable=protected-access
+  _apply_qualcomm_sdk_defaults(kwargs)
+  return kwargs
+
+
+class AcceleratorDelegationMetrics(TypedDict):
+  """Per-accelerator delegation metrics for a compiled model.
+
+  Attributes:
+    accelerator_name: Name of the registered hardware accelerator.
+    hardware_type: Bitfield of hardware accelerator types supported.
+    delegated_node_count: Number of original model operations delegated to this
+      accelerator.
+    partition_count: Number of contiguous delegated subgraphs created for this
+      accelerator.
+  """
+
+  accelerator_name: str
+  hardware_type: int
+  delegated_node_count: int
+  partition_count: int
+
+
+class DelegationMetrics(TypedDict):
+  """Delegation metrics for a compiled model.
+
+  Attributes:
+    total_node_count: Total number of operations across active subgraphs before
+      delegation.
+    accelerators: Per-accelerator delegation metrics.
+  """
+
+  total_node_count: int
+  accelerators: list[AcceleratorDelegationMetrics]
 
 
 class CompiledModel:
@@ -146,11 +218,10 @@ class CompiledModel:
       A new CompiledModel instance.
     """
     env = environment or _create_default_environment()
-    model_options = _resolve_options(options, hardware_accel)
     ptr = _cm.CreateCompiledModelFromFile(
         env.capsule,
         model_path,
-        **model_options._as_flat_kwargs(),
+        **_compiled_model_kwargs(options, hardware_accel),
     )
     return cls(ptr, env)
 
@@ -177,11 +248,10 @@ class CompiledModel:
       A new CompiledModel instance.
     """
     env = environment or _create_default_environment()
-    model_options = _resolve_options(options, hardware_accel)
     ptr = _cm.CreateCompiledModelFromBuffer(
         env.capsule,
         model_data,
-        **model_options._as_flat_kwargs(),
+        **_compiled_model_kwargs(options, hardware_accel),
     )
     return cls(ptr, env)
 
@@ -285,6 +355,20 @@ class CompiledModel:
   def is_fully_accelerated(self) -> bool:
     """Returns whether the compiled model is fully accelerated."""
     return bool(self._model.IsFullyAccelerated())
+
+  def is_non_cpu_fully_accelerated(self) -> bool:
+    """Returns whether the model is 100% delegated to non-CPU hardware."""
+    return bool(self._model.IsNonCpuFullyAccelerated())
+
+  def get_delegation_metrics(self) -> DelegationMetrics:
+    """Returns delegation metrics for the compiled model.
+
+    Returns:
+      DelegationMetrics containing 'total_node_count' and 'accelerators' (a list
+      of AcceleratorDelegationMetrics dictionaries with 'accelerator_name',
+      'hardware_type', 'delegated_node_count', and 'partition_count').
+    """
+    return self._model.GetDelegationMetrics()
 
   def create_input_buffer_by_name(
       self, signature_key: str, input_name: str
@@ -393,6 +477,10 @@ class CompiledModel:
   ) -> None:
     """Runs inference using the named signature and tensor maps.
 
+    The GIL is released while the model runs, so other Python threads can run.
+    Do not use this model or the given buffers from another thread until the
+    call returns.
+
     Args:
       signature_key: Name of the signature to execute.
       input_map: Dictionary mapping input names to TensorBuffer objects.
@@ -410,6 +498,10 @@ class CompiledModel:
       output_buffers: List[TensorBuffer],
   ) -> None:
     """Runs inference using the indexed signature and tensor lists.
+
+    The GIL is released while the model runs, so other Python threads can run.
+    Do not use this model or the given buffers from another thread until the
+    call returns.
 
     Args:
       signature_index: Index of the signature to execute.

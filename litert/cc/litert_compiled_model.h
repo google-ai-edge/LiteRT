@@ -18,11 +18,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -62,6 +62,8 @@ class InferenceRunnerLiteRt;
 
 namespace litert {
 
+class Model;
+
 namespace benchmark {
 class BenchmarkLiteRtModel;
 }  // namespace benchmark
@@ -81,6 +83,10 @@ class LlmLiteRtCompiledModelExecutorDynamic;
 class LlmLiteRtCompiledModelExecutorStatic;
 class LlmLiteRtCompiledModelExecutorBase;
 class LlmLiteRtMtpDrafter;
+// copybara:uncomment_begin(internal)
+// class DiffusionLlmLiteRtCompiledModelExecutor;
+// class SelfConditioningHandler;
+// copybara:uncomment_end
 }  // namespace lm
 
 namespace internal::compiled_model_detail {
@@ -174,45 +180,45 @@ FetchTensorType(const internal::EnvironmentHolder& env, LiteRtTensor tensor,
   }
 }
 
-inline LiteRtQuantizationTypeId FetchTensorQuantizationTypeId(
+inline QuantizationTypeId FetchTensorQuantizationTypeId(
     const internal::EnvironmentHolder& env, LiteRtTensor tensor) {
   LiteRtQuantizationTypeId quantization_type_id;
   LITERT_ABORT_IF_ERROR(
       env.runtime->GetQuantizationTypeId(tensor, &quantization_type_id));
-  return quantization_type_id;
+  return static_cast<QuantizationTypeId>(quantization_type_id);
 }
 
-inline LiteRtQuantizationPerTensor FetchTensorQuantizationPerTensor(
+inline QuantizationPerTensor FetchTensorQuantizationPerTensor(
     const internal::EnvironmentHolder& env, LiteRtTensor tensor) {
   if (FetchTensorQuantizationTypeId(env, tensor) !=
-      kLiteRtQuantizationPerTensor) {
+      QuantizationTypeId::PerTensor) {
     return {};
   }
-  LiteRtQuantizationPerTensor per_tensor_quantization;
+  QuantizationPerTensor per_tensor_quantization;
   LITERT_ABORT_IF_ERROR(
       env.runtime->GetPerTensorQuantization(tensor, &per_tensor_quantization));
   return per_tensor_quantization;
 }
 
-inline LiteRtQuantizationPerChannel FetchTensorQuantizationPerChannel(
+inline QuantizationPerChannel FetchTensorQuantizationPerChannel(
     const internal::EnvironmentHolder& env, LiteRtTensor tensor) {
   if (FetchTensorQuantizationTypeId(env, tensor) !=
-      kLiteRtQuantizationPerChannel) {
+      QuantizationTypeId::PerChannel) {
     return {};
   }
-  LiteRtQuantizationPerChannel per_channel_quantization;
+  QuantizationPerChannel per_channel_quantization;
   LITERT_ABORT_IF_ERROR(env.runtime->GetPerChannelQuantization(
       tensor, &per_channel_quantization));
   return per_channel_quantization;
 }
 
-inline LiteRtQuantizationBlockWise FetchTensorQuantizationBlockWise(
+inline QuantizationBlockWise FetchTensorQuantizationBlockWise(
     const internal::EnvironmentHolder& env, LiteRtTensor tensor) {
   if (FetchTensorQuantizationTypeId(env, tensor) !=
-      kLiteRtQuantizationBlockWise) {
+      QuantizationTypeId::BlockWise) {
     return {};
   }
-  LiteRtQuantizationBlockWise block_wise_quantization;
+  QuantizationBlockWise block_wise_quantization;
   LITERT_ABORT_IF_ERROR(
       env.runtime->GetBlockWiseQuantization(tensor, &block_wise_quantization));
   return block_wise_quantization;
@@ -303,6 +309,42 @@ inline std::vector<std::unique_ptr<SimpleTensor>> FetchSignatureOutputTensors(
   return output_tensors;
 }
 
+inline Expected<RankedTensorType> FetchSignatureInputTensorTypeByIndex(
+    const internal::EnvironmentHolder& env, LiteRtSignature signature,
+    LiteRtParamIndex input_index) {
+  LiteRtTensor tensor;
+  LITERT_RETURN_IF_ERROR(env.runtime->GetSignatureInputTensorByIndex(
+      signature, input_index, &tensor));
+  LiteRtTensorTypeId type_id;
+  LITERT_RETURN_IF_ERROR(env.runtime->GetTensorTypeId(tensor, &type_id));
+  if (type_id != kLiteRtRankedTensorType) {
+    return Error(Status::kErrorInvalidArgument,
+                 "Expected a ranked input tensor");
+  }
+  LiteRtRankedTensorType tensor_type;
+  LITERT_RETURN_IF_ERROR(
+      env.runtime->GetRankedTensorType(tensor, &tensor_type));
+  return RankedTensorType(tensor_type);
+}
+
+inline Expected<RankedTensorType> FetchSignatureOutputTensorTypeByIndex(
+    const internal::EnvironmentHolder& env, LiteRtSignature signature,
+    LiteRtParamIndex output_index) {
+  LiteRtTensor tensor;
+  LITERT_RETURN_IF_ERROR(env.runtime->GetSignatureOutputTensorByIndex(
+      signature, output_index, &tensor));
+  LiteRtTensorTypeId type_id;
+  LITERT_RETURN_IF_ERROR(env.runtime->GetTensorTypeId(tensor, &type_id));
+  if (type_id != kLiteRtRankedTensorType) {
+    return Error(Status::kErrorInvalidArgument,
+                 "Expected a ranked output tensor");
+  }
+  LiteRtRankedTensorType tensor_type;
+  LITERT_RETURN_IF_ERROR(
+      env.runtime->GetRankedTensorType(tensor, &tensor_type));
+  return RankedTensorType(tensor_type);
+}
+
 }  // namespace internal::compiled_model_detail
 
 /// @brief A high-level inference API for LiteRT.
@@ -334,8 +376,30 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   friend class lm::LlmLiteRtNpuCompiledModelExecutor;
   friend class lm::VisionLiteRtCompiledModelExecutor;
   friend class lm::LlmLiteRtMtpDrafter;
+  // copybara:uncomment_begin(internal)
+  // friend class lm::DiffusionLlmLiteRtCompiledModelExecutor;
+  // friend class lm::SelfConditioningHandler;
+  // copybara:uncomment_end
 
+  // TODO(b/478306820): Remove the default constructor.
+  [[deprecated("Do NOT use the default constructor.")]]
   CompiledModel() = default;
+  CompiledModel(const CompiledModel&) = delete;
+  CompiledModel& operator=(const CompiledModel&) = delete;
+  CompiledModel(CompiledModel&&) noexcept = default;
+  CompiledModel& operator=(CompiledModel&&) noexcept = default;
+
+  ~CompiledModel() {
+    // The compiled runtime handle may retain references into its source model.
+    // Destroy it in the destructor body so model_ remains alive until after the
+    // runtime releases those references. Member destruction runs after this
+    // body; the BaseHandle destructor then sees a released null handle.
+    if (IsOwned() && Get() != nullptr) {
+      auto deleter = GetDeleter();
+      LiteRtCompiledModel compiled_model = Release();
+      deleter(compiled_model);
+    }
+  }
 
   /// @brief Creates a `CompiledModel` from a TFLite file.
   ///
@@ -351,7 +415,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// @note Even if the model is fully AOT-compiled for an NPU, you must
   /// specify the NPU accelerator in `hardware_accelerators` to use it
   /// properly.
-  static Expected<CompiledModel> Create(litert::Environment& env,
+  static Expected<CompiledModel> Create(const litert::Environment& env,
                                         const std::string& model_filename,
                                         Options& compilation_options) {
     auto env_holder = env.GetHolder();
@@ -378,7 +442,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
 
   /// @brief An overload of `Create` that takes a buffer reference to the model
   /// instead of a filename.
-  static Expected<CompiledModel> Create(litert::Environment& env,
+  static Expected<CompiledModel> Create(const litert::Environment& env,
                                         BufferRef<uint8_t> model_buffer,
                                         Options& compilation_options) {
     auto env_holder = env.GetHolder();
@@ -412,7 +476,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// accelerator.
   /// @note This should be specified for both JIT and AOT compiled models.
   static Expected<CompiledModel> Create(
-      litert::Environment& env, const std::string& model_filename,
+      const litert::Environment& env, const std::string& model_filename,
       litert::HwAccelerators hardware_accelerators) {
     LITERT_ASSIGN_OR_RETURN(auto compilation_options, Options::Create());
     compilation_options.SetHardwareAccelerators(hardware_accelerators);
@@ -422,7 +486,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// @brief An overload of `Create` that takes a buffer reference to the model
   /// instead of a filename.
   static Expected<CompiledModel> Create(
-      litert::Environment& env, BufferRef<uint8_t> model_buffer,
+      const litert::Environment& env, BufferRef<uint8_t> model_buffer,
       litert::HwAccelerators hardware_accelerators) {
     LITERT_ASSIGN_OR_RETURN(auto compilation_options, Options::Create());
     compilation_options.SetHardwareAccelerators(
@@ -433,7 +497,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// @brief Gets input buffer requirements for the given signature and input
   /// name.
   Expected<TensorBufferRequirements> GetInputBufferRequirements(
-      StringView signature_name, StringView input_name) {
+      StringView signature_name, StringView input_name) const {
     LITERT_ASSIGN_OR_RETURN(size_t signature_index,
                             GetSignatureIndex(signature_name));
     return GetInputBufferRequirements(signature_index, input_name);
@@ -479,7 +543,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// @brief Gets output buffer requirements for the given signature and output
   /// name.
   Expected<TensorBufferRequirements> GetOutputBufferRequirements(
-      StringView signature_name, StringView output_name) {
+      StringView signature_name, StringView output_name) const {
     LITERT_ASSIGN_OR_RETURN(size_t signature_index,
                             GetSignatureIndex(signature_name));
     return GetOutputBufferRequirements(signature_index, output_name);
@@ -1031,6 +1095,125 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
     return fully_accelerated;
   }
 
+  /// @brief Returns `true` if the compiled model is fully accelerated on
+  /// non-CPU hardware accelerators (e.g. 100% on GPU or NPU).
+  Expected<bool> IsNonCpuFullyAccelerated() {
+    bool non_cpu_fully_accelerated = false;
+    LITERT_RETURN_IF_ERROR(env_.runtime->CompiledModelIsNonCpuFullyAccelerated(
+        Get(), &non_cpu_fully_accelerated));
+    return non_cpu_fully_accelerated;
+  }
+
+  struct AcceleratorDelegationMetrics {
+    // Name of the registered hardware accelerator (e.g. "NpuAccelerator",
+    // "LiteRT GPU", "CpuAccelerator").
+    std::string accelerator_name;
+
+    // Bitfield of hardware accelerator types supported by this accelerator.
+    LiteRtHwAcceleratorSet hardware_type = kLiteRtHwAcceleratorNone;
+
+    // Number of original model operations absorbed/delegated to this
+    // accelerator.
+    int delegated_node_count = 0;
+
+    // Number of contiguous delegated subgraphs (delegate kernel nodes in the
+    // execution plan) created for this accelerator. Multiple original model
+    // operations may be fused into a single partition.
+    int partition_count = 0;
+  };
+
+  struct DelegationMetrics {
+    // Total number of operations in the graph across active subgraphs before
+    // delegation.
+    int total_node_count = 0;
+
+    // Per-accelerator delegation metrics.
+    std::vector<AcceleratorDelegationMetrics> accelerators;
+  };
+
+  /// @brief Returns delegation metrics (total node count and per-accelerator
+  /// delegated node counts and partition counts) for the compiled model.
+  Expected<DelegationMetrics> GetDelegationMetrics() const {
+    LiteRtDelegationMetricsConst c_metrics = nullptr;
+    LITERT_RETURN_IF_ERROR(env_.runtime->CompiledModelGetDelegationMetrics(
+        Get(), &c_metrics));
+    DelegationMetrics metrics;
+    LITERT_RETURN_IF_ERROR(env_.runtime->GetDelegationMetricsTotalNodeCount(
+        c_metrics, &metrics.total_node_count));
+    LiteRtParamIndex num_accelerators = 0;
+    LITERT_RETURN_IF_ERROR(env_.runtime->GetNumDelegationMetricsAccelerators(
+        c_metrics, &num_accelerators));
+    metrics.accelerators.reserve(num_accelerators);
+    for (LiteRtParamIndex i = 0; i < num_accelerators; ++i) {
+      LiteRtAcceleratorDelegationMetricsConst c_acc = nullptr;
+      LITERT_RETURN_IF_ERROR(
+          env_.runtime->GetDelegationMetricsAccelerator(c_metrics, i, &c_acc));
+      const char* name = nullptr;
+      LITERT_RETURN_IF_ERROR(
+          env_.runtime->GetAcceleratorDelegationMetricsName(c_acc, &name));
+      LiteRtHwAcceleratorSet hardware_type = kLiteRtHwAcceleratorNone;
+      LITERT_RETURN_IF_ERROR(
+          env_.runtime->GetAcceleratorDelegationMetricsHardwareType(
+              c_acc, &hardware_type));
+      int delegated_node_count = 0;
+      LITERT_RETURN_IF_ERROR(
+          env_.runtime->GetAcceleratorDelegationMetricsDelegatedNodeCount(
+              c_acc, &delegated_node_count));
+      int partition_count = 0;
+      LITERT_RETURN_IF_ERROR(
+          env_.runtime->GetAcceleratorDelegationMetricsPartitionCount(
+              c_acc, &partition_count));
+      metrics.accelerators.push_back(AcceleratorDelegationMetrics{
+          .accelerator_name = name ? name : "",
+          .hardware_type = hardware_type,
+          .delegated_node_count = delegated_node_count,
+          .partition_count = partition_count,
+      });
+    }
+    return metrics;
+  }
+
+  /// @brief Registers `buffer` with the NPU of this compiled model, so that
+  /// runs reuse the registration whichever tensors the buffer is bound to.
+  ///
+  /// Registrations are counted: the buffer stays registered until
+  /// `UnregisterBuffer()` is called as many times, or this compiled model is
+  /// destroyed. See `LiteRtCompiledModelRegisterTensorBuffer()` for details.
+  /// @note Thread safety: this method must not be called concurrently with
+  /// other methods on this compiled model (such as `Run()` or `RunAsync()`).
+  Expected<void> RegisterBuffer(const TensorBuffer& buffer) const {
+    LITERT_RETURN_IF_ERROR(
+        env_.runtime->CompiledModelRegisterTensorBuffer(Get(), buffer.Get()));
+    return {};
+  }
+
+  /// @brief Releases a registration of `buffer` made by `RegisterBuffer()`.
+  ///
+  /// Once the buffer has been unregistered as many times as it was registered,
+  /// it is unregistered from the NPU right away, or once it is no longer bound
+  /// to an I/O tensor (from the latest run, until a subsequent run binds a
+  /// different buffer to that tensor) nor in use by an in-flight asynchronous
+  /// run started by `RunAsync()`. Does nothing if the buffer is not registered.
+  /// @note Thread safety: this method must not be called concurrently with
+  /// other methods on this compiled model (such as `Run()` or `RunAsync()`).
+  Expected<void> UnregisterBuffer(const TensorBuffer& buffer) const {
+    LITERT_RETURN_IF_ERROR(
+        env_.runtime->CompiledModelUnregisterTensorBuffer(Get(), buffer.Get()));
+    return {};
+  }
+
+  /// @brief Returns the duration of the last native inference in nanoseconds.
+  /// Returns -1 if no inference has been executed yet or if the last inference
+  /// failed.
+  /// @note When running asynchronously (`async == true`), output buffer
+  /// synchronization is bypassed, so the recorded duration reflects the host
+  /// dispatch latency rather than the full accelerator completion time.
+  Expected<int64_t> LastInferenceDurationNanoseconds() const {
+    int64_t duration = -1;
+    LITERT_RETURN_IF_ERROR(
+        env_.runtime->GetCompiledModelLastInferenceDuration(Get(), &duration));
+    return duration;
+  }
   /// @brief Sets a callback function that will be called after every node/op
   /// during model execution to check if the execution should be cancelled.
   ///
@@ -1346,7 +1529,8 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
         return i;
       }
     }
-    return Unexpected(Status::kErrorNotFound, "Signature not found");
+    return Unexpected(Status::kErrorNotFound,
+                      "Signature not found: " + std::string(signature_key));
   }
 
   Expected<SimpleSignature> FindSignature(StringView signature_key) const {
@@ -1368,11 +1552,9 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// @brief Returns the list of input names defined in the signature.
   Expected<std::vector<StringView>> GetSignatureInputNames(
       StringView signature_key) const {
-    auto signature = FindSignature(signature_key);
-    if (!signature) {
-      return Unexpected(Status::kErrorNotFound, "Signature not found");
-    }
-    return signature->InputNames();
+    LITERT_ASSIGN_OR_RETURN(auto signature_index,
+                            GetSignatureIndex(signature_key));
+    return GetSignatureInputNames(signature_index);
   }
 
   /// @brief Returns the list of output names defined in the signature.
@@ -1389,78 +1571,496 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// @brief Returns the list of output names defined in the signature.
   Expected<std::vector<StringView>> GetSignatureOutputNames(
       StringView signature_key) const {
-    auto signature = FindSignature(signature_key);
-    if (!signature) {
-      return Unexpected(Status::kErrorNotFound, "Signature not found");
-    }
-    return signature->OutputNames();
+    LITERT_ASSIGN_OR_RETURN(auto signature_index,
+                            GetSignatureIndex(signature_key));
+    return GetSignatureOutputNames(signature_index);
   }
 
   /// @brief Returns the tensor type for the n-th input tensor.
   Expected<RankedTensorType> GetInputTensorType(size_t signature_index,
                                                 size_t input_index) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.InputTensorType(input_index);
+    LiteRtSignature lite_rt_signature;
+    LITERT_RETURN_IF_ERROR(env_.runtime->GetModelSignature(
+        model_.Get(), signature_index, &lite_rt_signature));
+    LiteRtParamIndex num_inputs;
+    LITERT_RETURN_IF_ERROR(
+        env_.runtime->GetNumSignatureInputs(lite_rt_signature, &num_inputs));
+    if (input_index >= static_cast<size_t>(num_inputs)) {
+      return Error(Status::kErrorInvalidArgument, "Input index out of bounds");
+    }
+    return internal::compiled_model_detail::
+        FetchSignatureInputTensorTypeByIndex(
+            env_, lite_rt_signature,
+            static_cast<LiteRtParamIndex>(input_index));
   }
 
   /// @brief Returns the tensor type for a given input tensor name.
   Expected<RankedTensorType> GetInputTensorType(size_t signature_index,
                                                 StringView input_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.InputTensorType(input_name);
+    LiteRtSignature lite_rt_signature;
+    LITERT_RETURN_IF_ERROR(env_.runtime->GetModelSignature(
+        model_.Get(), signature_index, &lite_rt_signature));
+    // Resolve by signature input name first: signature keys are what the rest
+    // of the API (e.g. GetSignatureInputNames) hands out, and they can differ
+    // from the underlying graph tensor names.
+    LiteRtParamIndex num_inputs;
+    if (env_.runtime->GetNumSignatureInputs(lite_rt_signature, &num_inputs) ==
+        kLiteRtStatusOk) {
+      for (LiteRtParamIndex i = 0; i < num_inputs; ++i) {
+        const char* name;
+        if (env_.runtime->GetSignatureInputName(lite_rt_signature, i, &name) !=
+            kLiteRtStatusOk) {
+          continue;
+        }
+        if (StringView(name) == input_name) {
+          return GetInputTensorType(signature_index, static_cast<size_t>(i));
+        }
+      }
+    }
+    // Fall back to matching the graph tensor names.
+    auto input_tensors =
+        internal::compiled_model_detail::FetchSignatureInputTensors(
+            env_, lite_rt_signature);
+    for (const auto& input_tensor : input_tensors) {
+      if (input_tensor->Name() == input_name) {
+        return input_tensor->RankedTensorType();
+      }
+    }
+    return Error(Status::kErrorNotFound,
+                 "Input tensor not found: " + std::string(input_name));
   }
 
   /// @brief Returns the tensor type for a given input tensor name.
   Expected<RankedTensorType> GetInputTensorType(StringView signature_key,
                                                 StringView input_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            FindSignature(signature_key));
-    return signature.InputTensorType(input_name);
+    LITERT_ASSIGN_OR_RETURN(auto index, GetSignatureIndex(signature_key));
+    return GetInputTensorType(index, input_name);
   }
 
   /// @brief Gets the input tensor type of the default signature for a given
   /// input name.
   Expected<RankedTensorType> GetInputTensorType(StringView input_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(/*signature_index=*/0));
-    return signature.InputTensorType(input_name);
+    return GetInputTensorType(/*signature_index=*/0, input_name);
   }
 
   /// @brief Returns the tensor type for the n-th output tensor.
   Expected<RankedTensorType> GetOutputTensorType(size_t signature_index,
                                                  size_t output_index) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.OutputTensorType(output_index);
+    LiteRtSignature lite_rt_signature;
+    LITERT_RETURN_IF_ERROR(env_.runtime->GetModelSignature(
+        model_.Get(), signature_index, &lite_rt_signature));
+    LiteRtParamIndex num_outputs;
+    LITERT_RETURN_IF_ERROR(
+        env_.runtime->GetNumSignatureOutputs(lite_rt_signature, &num_outputs));
+    if (output_index >= static_cast<size_t>(num_outputs)) {
+      return Error(Status::kErrorInvalidArgument, "Output index out of bounds");
+    }
+    return internal::compiled_model_detail::
+        FetchSignatureOutputTensorTypeByIndex(
+            env_, lite_rt_signature,
+            static_cast<LiteRtParamIndex>(output_index));
   }
 
   /// @brief Returns the tensor type for a given output tensor name.
   Expected<RankedTensorType> GetOutputTensorType(size_t signature_index,
                                                  StringView output_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.OutputTensorType(output_name);
+    LiteRtSignature lite_rt_signature;
+    LITERT_RETURN_IF_ERROR(env_.runtime->GetModelSignature(
+        model_.Get(), signature_index, &lite_rt_signature));
+    LiteRtParamIndex num_outputs;
+    LITERT_RETURN_IF_ERROR(
+        env_.runtime->GetNumSignatureOutputs(lite_rt_signature, &num_outputs));
+    for (int i = 0; i < num_outputs; ++i) {
+      const char* name;
+      LITERT_RETURN_IF_ERROR(
+          env_.runtime->GetSignatureOutputName(lite_rt_signature, i, &name));
+      if (StringView(name) == output_name) {
+        return internal::compiled_model_detail::
+            FetchSignatureOutputTensorTypeByIndex(env_, lite_rt_signature, i);
+      }
+    }
+    return Error(Status::kErrorNotFound,
+                 "Output tensor not found: " + std::string(output_name));
   }
 
   /// @brief Returns the tensor type for a given output tensor name.
   Expected<RankedTensorType> GetOutputTensorType(StringView signature_key,
                                                  StringView output_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            FindSignature(signature_key));
-    return signature.OutputTensorType(output_name);
+    LITERT_ASSIGN_OR_RETURN(auto index, GetSignatureIndex(signature_key));
+    return GetOutputTensorType(index, output_name);
   }
 
   /// @brief Gets the output tensor type of the default signature for a given
   /// output name.
   Expected<RankedTensorType> GetOutputTensorType(StringView output_name) const {
+    return GetOutputTensorType(/*signature_index=*/0, output_name);
+  }
+
+  //----------------------------------------------------------------------------
+  // Quantization parameter accessors (Legacy Approach)
+  //----------------------------------------------------------------------------
+
+  /// @brief Returns the quantization type ID for the n-th input tensor.
+  Expected<QuantizationTypeId> GetInputTensorQTypeId(size_t signature_index,
+                                                     size_t input_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_index));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Returns the quantization type ID for a given input tensor name.
+  Expected<QuantizationTypeId> GetInputTensorQTypeId(
+      size_t signature_index, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Returns the quantization type ID for a given input tensor name.
+  Expected<QuantizationTypeId> GetInputTensorQTypeId(
+      StringView signature_key, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Gets the input tensor quantization type ID of the default signature
+  /// for a given input name.
+  Expected<QuantizationTypeId> GetInputTensorQTypeId(
+      StringView input_name) const {
     LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
                             GetSignature(/*signature_index=*/0));
-    return signature.OutputTensorType(output_name);
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Returns the per-tensor quantization for the n-th input tensor.
+  Expected<QuantizationPerTensor> GetInputTensorPerTensorQuantization(
+      size_t signature_index, size_t input_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_index));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Returns the per-tensor quantization for a given input tensor name.
+  Expected<QuantizationPerTensor> GetInputTensorPerTensorQuantization(
+      size_t signature_index, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Returns the per-tensor quantization for a given input tensor name.
+  Expected<QuantizationPerTensor> GetInputTensorPerTensorQuantization(
+      StringView signature_key, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Gets the input tensor per-tensor quantization of the default
+  /// signature for a given input name.
+  Expected<QuantizationPerTensor> GetInputTensorPerTensorQuantization(
+      StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(/*signature_index=*/0));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Returns the per-channel quantization for the n-th input tensor.
+  Expected<QuantizationPerChannel> GetInputTensorPerChannelQuantization(
+      size_t signature_index, size_t input_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_index));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Returns the per-channel quantization for a given input tensor name.
+  Expected<QuantizationPerChannel> GetInputTensorPerChannelQuantization(
+      size_t signature_index, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Returns the per-channel quantization for a given input tensor name.
+  Expected<QuantizationPerChannel> GetInputTensorPerChannelQuantization(
+      StringView signature_key, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Gets the input tensor per-channel quantization of the default
+  /// signature for a given input name.
+  Expected<QuantizationPerChannel> GetInputTensorPerChannelQuantization(
+      StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(/*signature_index=*/0));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Returns the block-wise quantization for the n-th input tensor.
+  Expected<QuantizationBlockWise> GetInputTensorBlockWiseQuantization(
+      size_t signature_index, size_t input_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_index));
+    return tensor.BlockWiseQuantization();
+  }
+
+  /// @brief Returns the block-wise quantization for a given input tensor name.
+  Expected<QuantizationBlockWise> GetInputTensorBlockWiseQuantization(
+      size_t signature_index, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.BlockWiseQuantization();
+  }
+
+  /// @brief Returns the block-wise quantization for a given input tensor name.
+  Expected<QuantizationBlockWise> GetInputTensorBlockWiseQuantization(
+      StringView signature_key, StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.BlockWiseQuantization();
+  }
+
+  /// @brief Gets the input tensor block-wise quantization of the default
+  /// signature for a given input name.
+  Expected<QuantizationBlockWise> GetInputTensorBlockWiseQuantization(
+      StringView input_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(/*signature_index=*/0));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.InputTensor(input_name));
+    return tensor.BlockWiseQuantization();
+  }
+
+  /// @brief Returns the quantization type ID for the n-th output tensor.
+  Expected<QuantizationTypeId> GetOutputTensorQTypeId(
+      size_t signature_index, size_t output_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_index));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Returns the quantization type ID for a given output tensor name.
+  Expected<QuantizationTypeId> GetOutputTensorQTypeId(
+      size_t signature_index, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Returns the quantization type ID for a given output tensor name.
+  Expected<QuantizationTypeId> GetOutputTensorQTypeId(
+      StringView signature_key, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Gets the output tensor quantization type ID of the default
+  /// signature for a given output name.
+  Expected<QuantizationTypeId> GetOutputTensorQTypeId(
+      StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(/*signature_index=*/0));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.QTypeId();
+  }
+
+  /// @brief Returns the per-tensor quantization for the n-th output tensor.
+  Expected<QuantizationPerTensor> GetOutputTensorPerTensorQuantization(
+      size_t signature_index, size_t output_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_index));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Returns the per-tensor quantization for a given output tensor name.
+  Expected<QuantizationPerTensor> GetOutputTensorPerTensorQuantization(
+      size_t signature_index, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Returns the per-tensor quantization for a given output tensor name.
+  Expected<QuantizationPerTensor> GetOutputTensorPerTensorQuantization(
+      StringView signature_key, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Gets the output tensor per-tensor quantization of the default
+  /// signature for a given output name.
+  Expected<QuantizationPerTensor> GetOutputTensorPerTensorQuantization(
+      StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(/*signature_index=*/0));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.PerTensorQuantization();
+  }
+
+  /// @brief Returns the per-channel quantization for the n-th output tensor.
+  Expected<QuantizationPerChannel> GetOutputTensorPerChannelQuantization(
+      size_t signature_index, size_t output_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_index));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Returns the per-channel quantization for a given output tensor
+  /// name.
+  Expected<QuantizationPerChannel> GetOutputTensorPerChannelQuantization(
+      size_t signature_index, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Returns the per-channel quantization for a given output tensor
+  /// name.
+  Expected<QuantizationPerChannel> GetOutputTensorPerChannelQuantization(
+      StringView signature_key, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Gets the output tensor per-channel quantization of the default
+  /// signature for a given output name.
+  Expected<QuantizationPerChannel> GetOutputTensorPerChannelQuantization(
+      StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(/*signature_index=*/0));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.PerChannelQuantization();
+  }
+
+  /// @brief Returns the block-wise quantization for the n-th output tensor.
+  Expected<QuantizationBlockWise> GetOutputTensorBlockWiseQuantization(
+      size_t signature_index, size_t output_index) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_index));
+    return tensor.BlockWiseQuantization();
+  }
+
+  /// @brief Returns the block-wise quantization for a given output tensor name.
+  Expected<QuantizationBlockWise> GetOutputTensorBlockWiseQuantization(
+      size_t signature_index, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(signature_index));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.BlockWiseQuantization();
+  }
+
+  /// @brief Returns the block-wise quantization for a given output tensor name.
+  Expected<QuantizationBlockWise> GetOutputTensorBlockWiseQuantization(
+      StringView signature_key, StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            FindSignature(signature_key));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.BlockWiseQuantization();
+  }
+
+  /// @brief Gets the output tensor block-wise quantization of the default
+  /// signature for a given output name.
+  Expected<QuantizationBlockWise> GetOutputTensorBlockWiseQuantization(
+      StringView output_name) const {
+    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
+                            GetSignature(/*signature_index=*/0));
+    LITERT_ASSIGN_OR_RETURN(const SimpleTensor& tensor,
+                            signature.OutputTensor(output_name));
+    return tensor.BlockWiseQuantization();
   }
 
  protected:
+  /// @internal
+  /// @brief Creates a `CompiledModel` and takes ownership of `model`.
+  ///
+  /// This overload is intended for callers that must inspect a mutable model
+  /// before compilation without keeping a second model instance alive. The
+  /// model is consumed on success and remains locally owned until every error
+  /// path has completed.
+  template <typename ModelT,
+            std::enable_if_t<std::is_same_v<std::decay_t<ModelT>, Model> &&
+                                 std::is_rvalue_reference_v<ModelT&&>,
+                             int> = 0>
+  static Expected<CompiledModel> Create(const litert::Environment& env,
+                                        ModelT&& model,
+                                        Options& compilation_options) {
+    if (!model || !model.IsOwned()) {
+      return Error(Status::kErrorInvalidArgument,
+                   "CompiledModel::Create requires an owned Model");
+    }
+    auto env_holder = env.GetHolder();
+    LITERT_ASSIGN_OR_RETURN(
+        auto owned_options,
+        BuildOptions(std::move(compilation_options), env_holder));
+    LiteRtCompiledModel compiled_model;
+    LITERT_RETURN_IF_ERROR(env_holder.runtime->CreateCompiledModel(
+        env_holder.handle, model.Get(), owned_options.get(), &compiled_model));
+    return CompiledModel(env_holder, model.Release(),
+                         /*model_owned=*/OwnHandle::kYes, compiled_model,
+                         /*owned=*/OwnHandle::kYes, std::move(owned_options));
+  }
+
   /// @internal
   /// @brief Creates a `CompiledModel` from a provided `LiteRtModel`.
   ///
@@ -1475,7 +2075,10 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// @note Even if the model is fully AOT-compiled for an NPU, you must
   /// specify the NPU accelerator in `hardware_accelerators` to use it
   /// properly.
-  static Expected<CompiledModel> Create(litert::Environment& env,
+  /// @note Signature selection structurally prunes the provided model in place.
+  /// Treat the model handle as consumed once compilation starts, including
+  /// when compilation returns an error.
+  static Expected<CompiledModel> Create(const litert::Environment& env,
                                         const LiteRtModel litert_model,
                                         Options& compilation_options) {
     auto env_holder = env.GetHolder();
@@ -1498,7 +2101,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// accelerator.
   /// @note This should be specified for both JIT and AOT compiled models.
   static Expected<CompiledModel> Create(
-      litert::Environment& env, const LiteRtModel litert_model,
+      const litert::Environment& env, const LiteRtModel litert_model,
       litert::HwAccelerators hardware_accelerators) {
     Options compilation_options;
     compilation_options.SetHardwareAccelerators(hardware_accelerators);
@@ -1521,7 +2124,7 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
   /// owned by the `CompiledModel`.
   /// @param owned If `true`, the created object takes ownership of the
   /// `compiled_model` handle.
-  explicit CompiledModel(internal::EnvironmentHolder& env,
+  explicit CompiledModel(const internal::EnvironmentHolder& env,
                          LiteRtModel litert_model, OwnHandle model_owned,
                          LiteRtCompiledModel compiled_model, OwnHandle owned,
                          internal::LiteRtOptionsPtr options = {})
@@ -1558,11 +2161,13 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
                                   StringView input_name) const {
     LITERT_ASSIGN_OR_RETURN(const auto input_names,
                             GetSignatureInputNames(signature_index));
-    auto it = std::find(input_names.begin(), input_names.end(), input_name);
-    if (it != input_names.end()) {
-      return std::distance(input_names.begin(), it);
+    for (size_t i = 0; i < input_names.size(); ++i) {
+      if (input_names[i] == input_name) {
+        return i;
+      }
     }
-    return Unexpected(Status::kErrorNotFound, "Failed to find input");
+    return Unexpected(Status::kErrorNotFound,
+                      "Failed to find input: " + std::string(input_name));
   }
 
   /// @brief Returns the signature output index for a given output tensor
@@ -1571,11 +2176,13 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
                                    StringView output_name) const {
     LITERT_ASSIGN_OR_RETURN(const auto output_names,
                             GetSignatureOutputNames(signature_index));
-    auto it = std::find(output_names.begin(), output_names.end(), output_name);
-    if (it != output_names.end()) {
-      return std::distance(output_names.begin(), it);
+    for (size_t i = 0; i < output_names.size(); ++i) {
+      if (output_names[i] == output_name) {
+        return i;
+      }
     }
-    return Unexpected(Status::kErrorNotFound, "Failed to find output");
+    return Unexpected(Status::kErrorNotFound,
+                      "Failed to find output: " + std::string(output_name));
   }
 
   /// @brief Creates a `TensorBuffer` with the given buffer requirements and
@@ -1616,12 +2223,17 @@ class CompiledModel : public internal::BaseHandle<LiteRtCompiledModel> {
     } else {
       LITERT_ASSIGN_OR_RETURN(size_t tensor_index,
                               FindOutputIndex(signature_index, tensor_name));
+      // Rank-0 outputs in the flatbuffer can carry no static shape until an
+      // op's Prepare() runs during AllocateTensors().
+      const bool needs_allocation_update =
+          tensor_type.Layout().Rank() == 0 ||
+          internal::compiled_model_detail::HasDynamicDimensions(
+              tensor_type.Layout());
       LITERT_ASSIGN_OR_RETURN(
           std::vector<Layout> runtime_layouts,
           GetOutputTensorLayouts(
               signature_index,
-              /*update_allocation=*/internal::compiled_model_detail::
-                  HasDynamicDimensions(tensor_type.Layout())));
+              /*update_allocation=*/needs_allocation_update));
       tensor_type = RankedTensorType(tensor_type.ElementType(),
                                      std::move(runtime_layouts[tensor_index]));
       LITERT_ASSIGN_OR_RETURN(

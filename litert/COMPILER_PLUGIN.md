@@ -48,8 +48,9 @@ The framework replaces the original subgraphs with custom operations that invoke
 the hardware driver, passing along the compiled bytecode created by the plugin.
 
 **LiteRt Dispatch** is the runtime analog for compiler plugin. They provide the
-means of calling into the HAL given compiler output. See the dispatch
-documentation here #TODO.
+means of calling into the HAL given compiler output. See
+[Dispatch API](./DISPATCH_API.md) and
+[Build Your Own NPU Backend](./BUILD_YOUR_OWN_BACKEND.md).
 
 ### AOT vs On-Device
 
@@ -170,9 +171,11 @@ LITERT_CAPI_EXPORT LiteRtStatus LiteRtCompilerPluginCompile(
 input `partitions` represents a model where **all** the selected subgraphs have
 been isolated. The plugin processes these partitions, invoking it's specific
 toolchain to generate the **bytecode** for the target hardware. It is expected
-that the plugin's output provides an entry point for each subgraph passed for
-compilation. In most cases this is either individual byte code modules for each
-input subgraph, or a single byte code module with multiple entry points.
+that the plugin's output provides an entry point for each *entry* subgraph
+passed for compilation (see
+[Region ops, composites, and helper subgraphs](#3-region-ops-composites-and-helper-subgraphs)). In most
+cases this is either individual byte code modules for each entry subgraph, or a
+single byte code module with multiple entry points.
 
 **Type of the data returned by `compile`:** The `LiteRtCompilerPluginCompile`
 function returns its output via the out-parameter **`LiteRtCompiledResult`**.
@@ -186,6 +189,68 @@ and contains two main pieces of information:
 2.  **Call Information:** Metadata for each partition. This provides the mapping
     from `i`th input subgraph to a result byte code module and entry point
     identifier into that module.
+
+### 3\. Region ops, composites, and helper subgraphs
+
+Some ops reference other subgraphs by index stored in their options: control
+flow (`WHILE`, `IF`, `CALL_ONCE`, `STABLEHLO_WHILE`, `STABLEHLO_CASE`), ops
+with computation regions (`STABLEHLO_REDUCE`, `STABLEHLO_REDUCE_WINDOW`,
+`STABLEHLO_SCATTER`, `STABLEHLO_SORT`, `STABLEHLO_CUSTOM_CALL`), and
+`STABLEHLO_COMPOSITE` decompositions. Compiler plugin API minor version 1 adds
+two optional entry points on `LiteRtCompilerPluginInterface_V1`, backed by two
+op-reference getters on `LiteRtCompilerContext` (minor version 9):
+
+*   **Reading an op's subgraph references:**
+    `LiteRtCompilerContext::get_num_op_subgraph_refs` and `get_op_subgraph_ref`
+    return the subgraph indices referenced by an op in ABI-stable slot order
+    (`WHILE`: `cond`, `body`; `IF`: `then`, `else`; `CALL_ONCE`: `init`;
+    `CASE`: `branch_subgraph_indices[i]`; `REDUCE`/`REDUCE_WINDOW`: `body`;
+    `SCATTER`: `update_computation`; `SORT`: `comparator`; `CUSTOM_CALL`:
+    `called_computations[i]`; `COMPOSITE`: `decomposition`, absent when `-1`).
+    `get_op_subgraph_ref` returns `kLiteRtStatusErrorIndexOOB` for out-of-range
+    `ref_index`, `kLiteRtStatusErrorInvalidGraphInvariant` if a non-nullable
+    slot stores a negative index, and `kLiteRtStatusErrorInvalidArgument` for
+    null pointers. Resolve returned indices via `get_model_subgraph` in the
+    `LiteRtModel` passed to the current call.
+*   **Model-aware partitioning (`compiler_plugin_partition_v2`):**
+
+    ```c
+    LiteRtStatus (*)(LiteRtCompilerPlugin, const char* soc_model,
+                     LiteRtModel model, LiteRtParamIndex subgraph_index,
+                     LiteRtOpList selected_ops)
+    ```
+
+    When implemented, LiteRT calls it instead of `compiler_plugin_partition` so
+    the plugin can inspect referenced subgraphs before selecting ops. Treat
+    `model` as read-only, select only ops of `subgraph_index`, and tolerate
+    repeated calls on the same subgraph (e.g., after composite inlining).
+*   **Helper-aware compilation (`compiler_plugin_compile_v2`):**
+
+    ```c
+    LiteRtStatus (*)(LiteRtCompilerPlugin, const char* soc_model,
+                     LiteRtModel partitions,
+                     LiteRtParamIndex num_entry_subgraphs,
+                     LiteRtCompiledResult* compiled_result)
+    ```
+
+    When implemented, LiteRT calls it instead of `compiler_plugin_compile`. The
+    partitions model is laid out as `[entry subgraphs..., helper subgraphs...]`
+    with `num_entry_subgraphs` leading entries. Helpers are private subgraphs
+    referenced transitively by ops in the entries (including decompositions of
+    selected standard composites). Every helper subgraph has a non-empty name,
+    and all non-empty subgraph names in `partitions` are unique. The plugin must
+    emit exactly one call per entry (`[0, num_entry_subgraphs)`) and none for
+    helpers. Use `num_entry_subgraphs`, not `NumSubgraphs()`, wherever the
+    plugin counts partitions. When calling `serialize_model_with_signatures` on
+    a partitions model containing helpers, pass `NumSubgraphs()` signature slots
+    padded with `nullptr` for the helper subgraphs.
+
+The two entry points are independent. For plugins that do not implement
+`compiler_plugin_compile_v2`, every subgraph of the partitions model passed to
+`compiler_plugin_compile` is an entry, standard composites and nested
+`odml.npu_call`s in it have their decompositions cleared to `-1`, region-op
+selections are kept on CPU (with a warning, splitting surrounding partitions),
+and an `odml.npu_call` whose body contains a region op is rejected up front.
 
 -----
 
@@ -327,5 +392,130 @@ LiteRtStatus LiteRtGetCompiledResultByteCode(
 ## Usage and Validation
 
 LiteRt provides various toolings for applying compiler plugins to model files,
-executing the result, and validating/benchmarking. Please refer to the
-documentation for the LiteRt's tooling: #TODO.
+executing the result, and validating/benchmarking. See
+[LiteRT Tools Overview](./tools/README.md),
+[Accelerator Test Suite (`ats`)](./TESTING.md), and
+[Build Your Own NPU Backend](./BUILD_YOUR_OWN_BACKEND.md).
+
+-----
+
+## API Versioning and Extension
+
+LiteRt Compiler Plugin API uses a versioned interface negotiation pattern with
+an embedded `LiteRtAbiHeader` at offset 0 of every interface struct to ensure
+bidirectional ABI compatibility. This allows newer LiteRt runtimes to safely
+load older compiler plugins (and vice versa) without risk of out-of-bounds
+memory access or Control Flow Integrity (CFI) traps.
+
+### How it works
+
+1.  **Single Entry Point:** The plugin shared library exports a single C symbol:
+    `LiteRtCompilerPluginQueryInterface`.
+2.  **Bidirectional Negotiation:** The host runtime calls
+    `LiteRtCompilerPluginQueryInterface`, passing the requested interface ID
+    (e.g., `kLiteRtCompilerPluginInterfaceBasic`) and its own
+    `LiteRtApiVersion litert_runtime_version`. The plugin inspects
+    `litert_runtime_version.major` and returns a pointer to the corresponding
+    major interface table (e.g., `LiteRtCompilerPluginInterface_V1`) via
+    `LiteRtInterface* out_interface`.
+3.  **Major Tables + Header at Offset 0:** Every interface struct begins with
+    `LiteRtAbiHeader abi_header` at byte offset 0 (`struct_size`,
+    `major_version`, `minor_version`). Within a major version (`_V1`), new
+    functions for minor updates are strictly **appended to the end** of
+    `LiteRtCompilerPluginInterface_V1`.
+4.  **Bounds-Checked Invocation:** Before invoking any function pointer on the
+    returned table, the runtime uses `LITERT_ABI_HAS_API(api, 1, member_name)`
+    to verify both that
+    `offsetof(..., member_name) + sizeof(...) <= api->abi_header.struct_size`
+    and that the function pointer is non-null.
+
+### Example: Implementing and Extending the Interface
+
+#### 1. Interface definition in `litert_compiler_plugin_api.h`
+
+```c
+typedef struct LiteRtCompilerPluginInterface_V1 {
+  LiteRtAbiHeader abi_header;  // Must be at byte offset 0
+
+  LiteRtGetCompilerPluginVersionT get_compiler_plugin_version;
+  LiteRtGetCompilerPluginSocManufacturerT get_compiler_plugin_soc_manufacturer;
+  LiteRtCreateCompilerPluginT create_compiler_plugin;
+  LiteRtDestroyCompilerPluginT destroy_compiler_plugin;
+  // ... existing V1 methods ...
+
+  // New functions added in minor updates (e.g., V1.1) are appended at the end:
+  LiteRtCompilerPluginNewFunctionT new_function;
+} LiteRtCompilerPluginInterface_V1;
+```
+
+#### 2. Implementing the interface in the plugin (`example_plugin.cc`)
+
+```cpp
+static const LiteRtCompilerPluginInterface_V1 ExamplePluginInterface = {
+    .abi_header = {
+        .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
+        .major_version = 1,
+        .minor_version = 1,
+        .reserved = 0,
+    },
+    .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
+    .get_compiler_plugin_soc_manufacturer = LiteRtGetCompilerPluginSocManufacturer,
+    .create_compiler_plugin = LiteRtCreateCompilerPlugin,
+    .destroy_compiler_plugin = LiteRtDestroyCompilerPlugin,
+    // ...
+    .new_function = LiteRtCompilerPluginNewFunction,
+};
+
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus
+LiteRtCompilerPluginQueryInterface(
+    LiteRtCompilerPluginInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version,
+    LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (interface_id == kLiteRtCompilerPluginInterfaceBasic) {
+    if (litert_runtime_version.major >= 1) {
+      *out_interface = &ExamplePluginInterface;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
+}
+```
+
+#### 3. How Runtime negotiates and uses it
+
+The runtime queries the interface once and checks `LITERT_ABI_HAS_API` before
+calling optional or newly added members:
+
+```cpp
+LiteRtInterface raw_api = nullptr;
+LiteRtApiVersion negotiated = {0, 0, 0};
+if (NegotiateInterface(query_fn, kLiteRtCompilerPluginInterfaceBasic,
+                       /*runtime_version=*/{1, 1, 0}, /*expected_abi_major=*/1,
+                       &raw_api, &negotiated) == kLiteRtStatusOk) {
+  const auto* api =
+      reinterpret_cast<const LiteRtCompilerPluginInterface_V1*>(raw_api);
+  if (LITERT_ABI_HAS_API(api, /*req_major=*/1, new_function)) {
+    api->new_function(plugin);
+  }
+}
+```
+
+### Extending and Calling `LiteRtCompilerContext`
+
+In the reverse direction (plugin calling back into the LiteRT compiler host),
+`LiteRtCreateCompilerPlugin` receives a `const LiteRtCompilerContext*`
+([`c/internal/litert_compiler_context.h`](c/internal/litert_compiler_context.h)),
+which also begins with `LiteRtAbiHeader abi_header` at byte offset `0`. When
+extending `LiteRtCompilerContext`, append new function pointers at the end,
+update the layout `static_assert`s and `abi_header.minor_version` (via
+`LINT.ThenChange`), get review from the LiteRT ABI compatibility team, and guard
+call sites in plugins and `compiler/cc/` with
+`LITERT_ABI_HAS_API(ctx, /*req_major=*/1, <member_name>)` (never check
+`ctx-><member_name> != nullptr` directly).
+
+See the full checklist, `LITERT_ABI_HAS_API` examples, and
+backward-compatibility testing requirements in
+[RuntimeContext ABI Stability](https://github.com/google-ai-edge/LiteRT/blob/main/docs/apis/runtime_context.md#abi-stability-and-extending-context-tables).

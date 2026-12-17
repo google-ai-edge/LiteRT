@@ -1,0 +1,130 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Manifest of an LCAI (LiteRT CoreAI) container, version 1.
+//
+// An LCAI container packs the files of a compiled CoreAI `.aimodel` bundle
+// into one contiguous byte range so that it can be embedded in a `.tflite`
+// model as the bytecode of a LiteRT dispatch op. The container is laid out as:
+//
+//   [0, 4)                     little-endian uint32 size prefix N: the number
+//                              of manifest bytes that follow the prefix.
+//   [4, 4 + N)                 this FlatBuffer (file identifier "LCAI" at
+//                              bytes [8, 12) of the container).
+//   [4 + N, data_offset)       zero padding up to an 8-byte boundary.
+//   [data_offset, end)         raw, uncompressed file contents; every file
+//                              starts at an 8-byte-aligned offset and the
+//                              padding between files is zero.
+//
+// Only the manifest is a FlatBuffer. File contents are addressed with 64-bit
+// offsets outside of it, so the container is not limited by the 2 GiB
+// FlatBuffer size limit. All offsets are relative to the start of the
+// container, never to the enclosing `.tflite` file.
+//
+// See README.md in this directory for the normative format description and
+// the compatibility rules.
+
+namespace litert.apple_coreai.schema;
+
+file_identifier "LCAI";
+
+file_extension "lcai";
+
+// One regular file of the `.aimodel` bundle.
+table LcaiFileEntry {
+  // Relative POSIX path of the file inside the bundle, UTF-8 encoded and
+  // normalized: components are separated by a single '/', are non-empty, are
+  // never "." or "..", and contain no '\\' or NUL byte. Entries are sorted by
+  // the bytes of this field.
+  path:string (required);
+
+  // Byte offset of the file contents relative to `LcaiManifest.data_offset`.
+  // Must be a multiple of 8.
+  offset:ulong;
+
+  // Size of the file contents in bytes. Zero for empty files.
+  size:ulong;
+}
+
+// Element type of a function port. The numeric values are those of the TFLite
+// schema's `tflite.TensorType` enumeration, restricted to the types the AOT
+// compiler can expose as ports; readers reject any other value.
+enum LcaiElementType:int {
+  FLOAT32 = 0,
+  FLOAT16 = 1,
+  INT32 = 2,
+  UINT8 = 3,
+  INT64 = 4,
+  BOOL = 6,
+  INT16 = 7,
+  INT8 = 9,
+  UINT64 = 12,
+  UINT32 = 15,
+  UINT16 = 16,
+  INT4 = 17,
+  INT2 = 19,
+}
+
+// One argument or result of a compiled function, as the dispatch runtime
+// must bind it.
+table LcaiPort {
+  // Port name as the compiled function declares it. Non-empty UTF-8 without
+  // NUL bytes, at most 255 bytes, unique among the inputs (respectively the
+  // outputs) of its function.
+  name:string (required);
+
+  // Static shape of the port; every dimension is non-negative. A scalar has
+  // an empty shape.
+  shape:[long] (required);
+
+  // Element type of the port.
+  element_type:LcaiElementType;
+}
+
+// One function of the `.aimodel` bundle together with its port contract.
+// The i-th input (output) port binds the i-th input (output) tensor of the
+// LiteRT dispatch op whose `name` custom option names this function.
+table LcaiFunction {
+  // Entry point name, identical to the dispatch op's `name`. Non-empty UTF-8
+  // without NUL bytes, at most 255 bytes, unique within the container.
+  name:string (required);
+
+  // Arguments, in dispatch op input order. May be empty.
+  inputs:[LcaiPort] (required);
+
+  // Results, in dispatch op output order. May be empty.
+  outputs:[LcaiPort] (required);
+}
+
+// Root table. The buffer is finished size-prefixed with identifier "LCAI".
+table LcaiManifest {
+  // Container format version. Readers reject any value other than 1.
+  version:uint = 1;
+
+  // Byte offset of the raw data region relative to the start of the container
+  // (that is, including the 4-byte size prefix). Must be a multiple of 8 and
+  // must not point inside the manifest.
+  data_offset:ulong;
+
+  // Packed files. Paths are unique and no path is a directory prefix of
+  // another path.
+  files:[LcaiFileEntry] (required);
+
+  // Port contract of the bundle's functions. Added after the first version-1
+  // writers shipped: containers written without it parse as having no
+  // functions, and readers that predate the field ignore it.
+  functions:[LcaiFunction];
+}
+
+root_type LcaiManifest;

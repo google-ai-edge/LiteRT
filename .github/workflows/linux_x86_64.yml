@@ -6,32 +6,61 @@ on:
   pull_request:
     branches:
     - main
-  schedule:
-    - cron: "0 10 * * *"  # Run at 2am PST (10am UTC) every day to refresh the cache.
+
   workflow_dispatch:
-    inputs:
-      REFRESH_CACHE:
-        description: 'Refresh cache to remove unused files'
-        type: boolean
-        default: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  check:
+    name: Check Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run_build: ${{ steps.check.outputs.run_build }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            src:
+              - '**'
+              - '!*.md'
+              - '!**/*.md'
+              - '!docs/**'
+              - '!g3doc/**'
+              - '!site/**'
+              - '!LICENSE'
+              - '!litert_quantizer/**'
+      - name: Determine if build should run
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SRC_CHANGED: ${{ steps.filter.outputs.src }}
+        run: |
+          if [[ "${EVENT_NAME}" != "pull_request" || "${SRC_CHANGED}" == "true" ]]; then
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
   presubmit:
     name: "Presubmit-Linux"
-    runs-on: linux-x86-n2-16
+    needs: check
+    if: needs.check.outputs.run_build == 'true'
+    runs-on: linux-x86-n4-16
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
-    permissions:
-      actions: write
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REFRESH_CACHE: ${{ github.event_name == 'schedule' ||
-                         (github.event_name == 'workflow_dispatch' && inputs.REFRESH_CACHE) }}
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     steps:
       - name: Install Git LFS
         run: |
@@ -40,68 +69,56 @@ jobs:
           git lfs install
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           lfs: true
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
       - name: Install System Dependencies
+        # Install build toolchains and dependencies matching the internal CI image
+        # (ci/tflite-py3.Dockerfile: libc++-18-dev, llvm-18, clang-18) to ensure environment consistency.
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libc++-18-dev libc++abi-18-dev llvm-18 clang-18
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libc++-18-dev libc++abi-18-dev llvm-18 clang-18 \
+            libssl-dev build-essential libbz2-dev libncurses5-dev libncursesw5-dev \
+            libffi-dev libreadline-dev libsqlite3-dev liblzma-dev zlib1g-dev git curl
 
-      - name: Configure tensorflow & python path
+      - name: Setup Pyenv Python 3.12
+        # Keep compiler and Python configuration consistent with internal CI
+        # (run_bazel_test_with_docker.sh & tflite-py3.Dockerfile) to ensure Bazel remote cache hits.
+        shell: bash
+        run: |
+          git clone https://github.com/pyenv/pyenv.git /pyenv
+          export PYENV_ROOT=/pyenv
+          export PATH="$PYENV_ROOT/shims:$PYENV_ROOT/bin:$PATH"
+          pyenv install -s 3.12
+          pyenv global 3.12
+          echo "PYENV_ROOT=/pyenv" >> "$GITHUB_ENV"
+          # In GHA, each echo to GITHUB_PATH prepends to PATH.
+          # To achieve PATH=/pyenv/shims:/pyenv/bin:... matching internal CI:
+          echo "/pyenv/bin" >> "$GITHUB_PATH"
+          echo "/pyenv/shims" >> "$GITHUB_PATH"
+          # Ensure HOME is /root so Bazelisk downloads to /root/.cache/bazelisk
+          # matching internal CI container environment:
+          echo "HOME=/root" >> "$GITHUB_ENV"
+          echo "BAZELISK_HOME=/root/.cache/bazelisk" >> "$GITHUB_ENV"
+
+      - name: Configure Bazel
+        shell: bash
         run: |
           chmod +x configure.py
-          export PYTHON_BIN_PATH=$(which python3)
-          export PYTHON_LIB_PATH=$(python3 -c 'import site; print(site.getsitepackages()[0])')
+          sudo ln -sf "$(which python3)" /usr/local/bin/python3
+          sudo mkdir -p /usr/local/lib/python3.12
+          sudo ln -sfn "$(python3 -c 'import site; print(site.getsitepackages()[0])')" /usr/local/lib/python3.12/site-packages
+          export PYTHON_BIN_PATH="/usr/local/bin/python3"
+          export PYTHON_LIB_PATH="/usr/local/lib/python3.12/site-packages"
+          export HERMETIC_PYTHON_VERSION=3.12
           export TF_NEED_ROCM=0
+          export TF_NEED_CLANG=0
           export TF_NEED_CUDA=0
           export TF_SET_ANDROID_WORKSPACE=0
           export CC_OPT_FLAGS='-Wno-sign-compare'
-          yes "" | python3 configure.py
-
-      - name: Set up cache keys
-        id: cache-keys
-        run: |
-          CACHE_RESTORE_KEY_2="${{ github.workflow }}"
-          CACHE_RESTORE_KEY_1="$CACHE_RESTORE_KEY_2-${{ hashFiles('**/WORKSPACE', '**/.bazelrc') }}"
-          CACHE_RESTORE_KEY_0="$CACHE_RESTORE_KEY_1-${{ hashFiles('**/BUILD*') }}"
-          CACHE_RESTORE_KEY_HEAD="$CACHE_RESTORE_KEY_0-${{ github.event.pull_request.base.sha }}"
-          CACHE_KEY="$CACHE_RESTORE_KEY_0-${{ github.sha }}"
-          echo "CACHE_RESTORE_KEY_2=$CACHE_RESTORE_KEY_2" >> "$GITHUB_OUTPUT"
-          echo "CACHE_RESTORE_KEY_1=$CACHE_RESTORE_KEY_1" >> "$GITHUB_OUTPUT"
-          echo "CACHE_RESTORE_KEY_0=$CACHE_RESTORE_KEY_0" >> "$GITHUB_OUTPUT"
-          echo "CACHE_RESTORE_KEY_HEAD=$CACHE_RESTORE_KEY_HEAD" >> "$GITHUB_OUTPUT"
-          echo "CACHE_KEY=$CACHE_KEY" >> "$GITHUB_OUTPUT"
-
-      - name: Clean build outputs if cache is being refreshed.
-        if: env.REFRESH_CACHE == 'true'
-        run: bazel clean --expunge
-
-      - name: Restore bazel cache if cache is not being refreshed.
-        id: bazel-cache
-        if: env.REFRESH_CACHE != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/bazel-linux
-            ~/.cache/bazel-android
-          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
-          restore-keys: |
-            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_HEAD }}
-            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_0 }}-
-            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_1 }}-
-            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_2 }}-
-
-      - name: Check cache hit
-        run: |
-          echo "Cache Hit: ${{ steps.bazel-cache.outputs.cache-hit }}"
-          echo "Cache Primary Key: ${{ steps.bazel-cache.outputs.cache-primary-key }}"
-          echo "Cache Matched Key: ${{ steps.bazel-cache.outputs.cache-matched-key }}"
+          python3 configure.py < <(yes "")
 
       - name: Run bazel build on Linux
         env:
@@ -109,10 +126,13 @@ jobs:
         shell: bash
         run: |
           BUILD_FLAGS=(
+            "--config=public_cache"
             "--config=bulk_test_cpu"
             "--test_lang_filters=${TEST_LANG_FILTERS}"
+            "--test_output=errors"
             "--keep_going"
             "--repo_env=USE_PYWRAP_RULES=True"
+            "--repo_env=HERMETIC_PYTHON_VERSION=3.12"
           )
 
           LITERT_EXCLUDED_TARGETS=(
@@ -120,34 +140,119 @@ jobs:
             "-//litert/c:litert_compiled_model_test"
             "-//litert/cc:litert_compiled_model_test"
             "-//litert/cc:litert_environment_test"
+            "-//litert/kotlin/src/tests/..."
             "-//litert/python/tools/model_utils/test/..."
             "-//litert/runtime:compiled_model_test"
+            "-//litert/runtime/accelerators/gpu/..."
             "-//litert/tools:tool_display_test"
             "-//litert/tools:dump_test"
             "-//litert/tools:apply_plugin_test"
             "-//litert/vendors/intel_openvino/compiler:decoder_test"
             "-//litert/vendors/intel_openvino/dispatch:dispatch_api_openvino_test"
             "-//litert/vendors/intel_openvino/compiler:openvino_compiler_plugin_test"
+            # Apple CoreAI: these tests import Apple's coreai-core SDK, which only the
+            # Python 3.14 lock file has; the Python 3.14 step below runs them. The
+            # other CoreAI tests run; the ones that need macOS 27+ are tagged manual or
+            # are incompatible with Linux.
+            "-//litert/python/aot/vendors/apple_coreai:apple_coreai_backend_test"
+            "-//litert/python/aot/vendors/apple_coreai:apple_coreai_opt_in_test"
+            "-//litert/python/aot/vendors/apple_coreai:specialize_tflite_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:compiler_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:composites_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:coreai_adapter_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:dtypes_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:fused_activation_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:lowering_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:quantization_test"
+            "-//litert/python/aot/vendors/apple_coreai/core/ops/..."
+            "-//litert/python/aot/vendors/apple_coreai/core/testing/..."
+            "-//litert/python/aot/vendors/apple_coreai/core/transforms/..."
+            "-//litert/vendors/apple_coreai/tools:aimodel_manifest_test"
+            "-//litert/vendors/apple_coreai/tools:aimodel_to_tflite_test"
+            # Require TensorFlow. Only Internal CI 'cpu_full' tests them, on Linux
+            # with LITERT_WITH_TENSORFLOW=1. macOS and Windows CI do not test them.
+            "-//litert/compiler/..."
+            "-//litert/python/mlir/..."
+            "-//litert/python/tools/model_utils/..."
+            "-//litert/integration_test/models:single_op"
+            "-//litert/integration_test/models:single_op_files"
+            "-//litert/python:_pywrap_litert_with_converter_0_pywrap"
+            "-//litert/python:_pywrap_litert_with_converter_0_shared_object"
+            "-//litert/python:_pywrap_litert_with_converter_1_pywrap"
+            "-//litert/python:_pywrap_litert_with_converter_1_shared_object"
+            "-//litert/python:_pywrap_litert_with_converter_2_pywrap"
+            "-//litert/python:_pywrap_litert_with_converter_2_shared_object"
+            "-//litert/python:_pywrap_litert_with_converter_3_pywrap"
+            "-//litert/python:_pywrap_litert_with_converter_3_shared_object"
+            "-//litert/python:_pywrap_litert_with_converter_common_split"
+            "-//litert/python:_pywrap_litert_with_converter_info_collector"
+            "-//litert/python:_pywrap_litert_with_converter_linker_input_filters"
+            "-//litert/python:libpywrap_litert_with_converter_common.dylib"
+            "-//litert/python:libpywrap_litert_with_converter_common.so"
+            "-//litert/python:pywrap_litert_with_converter"
+            "-//litert/python:pywrap_litert_with_converter_all_binaries"
+            "-//litert/python:pywrap_litert_with_converter_binaries"
+            "-//litert/python:pywrap_litert_with_converter_binaries.json"
+            "-//litert/python:pywrap_litert_with_converter_common"
+            "-//litert/python:pywrap_litert_with_converter_common.dll"
+            "-//litert/python:pywrap_litert_with_converter_common_binaries"
+            "-//litert/python:pywrap_litert_with_converter_common_cc_library"
+            "-//litert/python:pywrap_litert_with_converter_common_if_lib"
+            "-//litert/python:pywrap_litert_with_converter_common_import"
           )
 
-          bazel test --disk_cache=~/.cache/bazel-linux "${BUILD_FLAGS[@]}" -- //tensor/... //litert/... //weight_loader/... "${LITERT_EXCLUDED_TARGETS[@]}"
+          bazel test "${BUILD_FLAGS[@]}" -- //tensor/... //litert/... //weight_loader/... "${LITERT_EXCLUDED_TARGETS[@]}"
 
       - name: Build Intel OpenVINO plugin for Linux
         run: |
-          bazel build --disk_cache=~/.cache/bazel-linux \
+          bazel build \
+            --config=public_cache \
+            --repo_env=USE_PYWRAP_RULES=True \
+            --repo_env=HERMETIC_PYTHON_VERSION=3.12 \
             //litert/vendors/intel_openvino/compiler:libLiteRtCompilerPlugin_IntelOpenvino.so \
             //litert/vendors/intel_openvino/dispatch:libLiteRtDispatch_IntelOpenvino.so
 
-      - name: Remove cache if cache is being refreshed.
-        if: env.REFRESH_CACHE == 'true'
-        continue-on-error: true
-        run: gh cache delete ${{ steps.cache-keys.outputs.CACHE_KEY }}
+      - name: Run Apple CoreAI tests with the coreai-core SDK
+        # coreai-core is only in the Python 3.14 lock file, so the Python 3.12
+        # run above excludes the tests that import it. The other CoreAI tests
+        # run again here, mostly from the cache.
+        run: |
+          bazel test \
+            --config=public_cache \
+            --config=bulk_test_cpu \
+            --test_output=errors \
+            --keep_going \
+            --repo_env=USE_PYWRAP_RULES=True \
+            --repo_env=HERMETIC_PYTHON_VERSION=3.14 \
+            -- \
+            //litert/vendors/apple_coreai/... \
+            //litert/python/aot/vendors/apple_coreai/...
 
-      - name: Save bazel cache if it's new or being refreshed.
-        uses: actions/cache/save@v4
-        if: env.REFRESH_CACHE == 'true' || steps.bazel-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cache/bazel-linux
-            ~/.cache/bazel-android
-          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+  # A PR is accepted only if this check concludes "success" ("skipped" doesn't
+  # count). So this job always runs, and passes if Presubmit-Linux passed or was
+  # skipped because the PR has no relevant changes. This check is required by
+  # name, so keep the name unique across workflows.
+  gate:
+    name: "Presubmit-Linux-Gate"
+    needs: [check, presubmit]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check results
+        shell: bash
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          RUN_BUILD: ${{ needs.check.outputs.run_build }}
+          BUILD_RESULT: ${{ needs.presubmit.result }}
+        run: |
+          echo "check=${CHECK_RESULT} run_build=${RUN_BUILD} build=${BUILD_RESULT}"
+          if [[ "${CHECK_RESULT}" == "success" ]]; then
+            if [[ "${BUILD_RESULT}" == "success" ]]; then
+              exit 0
+            fi
+            if [[ "${BUILD_RESULT}" == "skipped" && "${RUN_BUILD}" == "false" ]]; then
+              exit 0
+            fi
+          fi
+          exit 1

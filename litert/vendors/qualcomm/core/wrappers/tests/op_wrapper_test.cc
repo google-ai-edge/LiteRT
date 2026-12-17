@@ -9,15 +9,16 @@
 #include <functional>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "QnnOpDef.h"  // from @qairt
+#include "QnnTypes.h"  // from @qairt
 #include <gtest/gtest.h>
 #include "litert/vendors/qualcomm/core/op_code.h"
 #include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/tensor_wrapper.h"
-#include "QnnOpDef.h"  // from @qairt
-#include "QnnTypes.h"  // from @qairt
 
 namespace qnn {
 namespace {
@@ -475,29 +476,42 @@ TEST(OpWrapperTest, GetScalarParam) {
   ASSERT_TRUE(res.has_value());
 }
 
-TEST(OpWrapperTest, IsElementWiseTest) {
-  // TODO: Use the op builders after we refactor them into less-dependency
-  // version.
-  OpWrapper add_op("name", QNN_OP_ELEMENT_WISE_BINARY,
-                   QnnOpCode::kElementWiseBinary);
-  add_op.AddScalarParam<std::uint32_t>(
-      QNN_OP_ELEMENT_WISE_BINARY_PARAM_OPERATION,
-      QNN_OP_ELEMENT_WISE_BINARY_OPERATION_ADD);
-  EXPECT_TRUE(IsElementWiseAdd(add_op));
+TEST(OpWrapperTest, ToString) {
+  std::vector<uint32_t> dims = {1, 1, 3};
+  auto input = CreateTensor(dims, QNN_TENSOR_TYPE_NATIVE);
+  auto output = CreateTensor(dims, QNN_TENSOR_TYPE_APP_READ);
+  OpWrapper op{"my_op", "OP_TYPE", QnnOpCode::kUnknown};
+  op.AddInputTensor(input);
+  op.AddOutputTensor(output);
 
-  OpWrapper mul_op("name", QNN_OP_ELEMENT_WISE_BINARY,
-                   QnnOpCode::kElementWiseBinary);
-  mul_op.AddScalarParam<std::uint32_t>(
-      QNN_OP_ELEMENT_WISE_BINARY_PARAM_OPERATION,
-      QNN_OP_ELEMENT_WISE_BINARY_OPERATION_MULTIPLY);
-  EXPECT_TRUE(IsElementWiseMultiply(mul_op));
+  const std::string str = op.ToString();
+  EXPECT_EQ(
+      str,
+      "'my_op' (type=OP_TYPE)"
+      "\n  Inputs:"
+      "\n    [0] name=\"\" dtype=QNN_DATATYPE_UFIXED_POINT_8 dims=[1,1,3] "
+      "(no quantization)"
+      "\n  Outputs:"
+      "\n    [0] name=\"\" dtype=QNN_DATATYPE_UFIXED_POINT_8 dims=[1,1,3] "
+      "(no quantization)");
+}
 
-  OpWrapper not_op("name", QNN_OP_ELEMENT_WISE_UNARY,
-                   QnnOpCode::kElementWiseUnary);
-  not_op.AddScalarParam<std::uint32_t>(
-      QNN_OP_ELEMENT_WISE_UNARY_PARAM_OPERATION,
-      QNN_OP_ELEMENT_WISE_UNARY_OPERATION_NOT);
-  EXPECT_TRUE(IsElementWiseNot(not_op));
+TEST(OpWrapperTest, ToStringNoOperationSuffix) {
+  // Non-elementwise ops get no "operation=" suffix.
+  OpWrapper other{"reshape", QNN_OP_RESHAPE, QnnOpCode::kReshape};
+  EXPECT_EQ(other.ToString().find("operation="), std::string::npos);
+
+  // An elementwise op with an unknown operation value also omits the suffix
+  OpWrapper unknown{"weird", QNN_OP_ELEMENT_WISE_BINARY,
+                    QnnOpCode::kElementWiseBinary};
+  unknown.AddScalarParam<std::uint32_t>(
+      QNN_OP_ELEMENT_WISE_BINARY_PARAM_OPERATION, 9999);
+  EXPECT_EQ(unknown.ToString().find("operation="), std::string::npos);
+
+  // An elementwise op missing its scalar param also omits the suffix.
+  OpWrapper no_param{"missing", QNN_OP_ELEMENT_WISE_UNARY,
+                     QnnOpCode::kElementWiseUnary};
+  EXPECT_EQ(no_param.ToString().find("operation="), std::string::npos);
 }
 
 }  // namespace

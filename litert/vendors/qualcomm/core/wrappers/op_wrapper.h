@@ -63,6 +63,8 @@ class OpWrapper final {
 
   const TensorWrapper& GetInputTensor(size_t i) const;
 
+  size_t GetInputCount() const;
+
   const TensorWrapper& GetOutputTensor(size_t i) const;
 
   const TensorParamWrapper& GetTensorParam(size_t i) const;
@@ -76,6 +78,10 @@ class OpWrapper final {
   void AddPrefixToName(absl::string_view prefix);
 
   void AddSuffixToName(absl::string_view suffix);
+
+  // Multi-line description (name, type, and every input/output tensor), for
+  // logging.
+  std::string ToString() const;
 
  private:
   // Borrowed pointer. Must point to a string that outlives this OpWrapper --
@@ -93,12 +99,6 @@ class OpWrapper final {
   std::vector<Qnn_Param_t> qnn_params_{};
   QnnOpCode op_code_{QnnOpCode::kUnknown};
 };
-
-bool IsElementWiseMultiply(const OpWrapper& op);
-
-bool IsElementWiseAdd(const OpWrapper& op);
-
-bool IsElementWiseNot(const OpWrapper& op);
 
 }  // namespace qnn
 

@@ -14,6 +14,8 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 
+#include <stdint.h>
+
 #include "litert/c/litert_common.h"
 
 #ifdef __cplusplus
@@ -50,6 +52,7 @@ typedef enum LiteRtMediatekOptionsNeronSDKVersionType {
   kLiteRtMediatekOptionsNeronSDKVersionTypeVersion7 = 0,
   kLiteRtMediatekOptionsNeronSDKVersionTypeVersion8 = 1,
   kLiteRtMediatekOptionsNeronSDKVersionTypeVersion9 = 2,
+  kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10 = 3,
 } LiteRtMediatekOptionsNeronSDKVersion;
 
 LiteRtStatus LrtSetMediatekOptionsNeronSDKVersionType(
@@ -66,6 +69,58 @@ LiteRtStatus LrtSetMediatekOptionsGemmaCompilerOptimizations(
 
 LiteRtStatus LrtGetMediatekOptionsGemmaCompilerOptimizations(
     const LrtMediatekOptions* options, bool* gemma_compiler_optimizations);
+
+// option_bundle -------------------------------------------------------------
+
+// The Neuron compiler `--option-bundle=` value used when
+// `gemma_compiler_optimizations` is enabled. These have no effect unless that
+// flag is set.
+//
+// The bundle is selected per subgraph: the decode partition uses
+// `option_bundle_decode` and the prefill partition uses
+// `option_bundle_prefill`. Any other subgraph falls back to
+// `option_bundle_decode`.
+//
+// `option_bundle` is an override that applies to every subgraph. It is unset
+// by default (empty string); when non-empty it takes precedence over both the
+// decode and prefill bundles. Use it for models that have more than the two
+// decode/prefill signatures.
+//
+// Leaving all three unset preserves the historical behavior of hardcoding
+// "gemma-decode-accuracy" and "gemma-prefill-accuracy".
+
+// Overrides the bundle for every subgraph. Empty means unset.
+LiteRtStatus LrtSetMediatekOptionsOptionBundle(LrtMediatekOptions* options,
+                                               const char* option_bundle);
+
+// Returns the override bundle for every subgraph.
+// Note: The returned string pointer is owned by `options` (or points to static
+// storage) and remains valid as long as `options` is alive and has not been
+// modified. It must not be freed or modified by the caller.
+LiteRtStatus LrtGetMediatekOptionsOptionBundle(
+    const LrtMediatekOptions* options, const char** option_bundle);
+
+// Bundle for the decode partition. Defaults to "gemma-decode-accuracy".
+LiteRtStatus LrtSetMediatekOptionsOptionBundleDecode(
+    LrtMediatekOptions* options, const char* option_bundle_decode);
+
+// Returns the bundle for the decode partition.
+// Note: The returned string pointer is owned by `options` (or points to static
+// storage) and remains valid as long as `options` is alive and has not been
+// modified. It must not be freed or modified by the caller.
+LiteRtStatus LrtGetMediatekOptionsOptionBundleDecode(
+    const LrtMediatekOptions* options, const char** option_bundle_decode);
+
+// Bundle for the prefill partition. Defaults to "gemma-prefill-accuracy".
+LiteRtStatus LrtSetMediatekOptionsOptionBundlePrefill(
+    LrtMediatekOptions* options, const char* option_bundle_prefill);
+
+// Returns the bundle for the prefill partition.
+// Note: The returned string pointer is owned by `options` (or points to static
+// storage) and remains valid as long as `options` is alive and has not been
+// modified. It must not be freed or modified by the caller.
+LiteRtStatus LrtGetMediatekOptionsOptionBundlePrefill(
+    const LrtMediatekOptions* options, const char** option_bundle_prefill);
 
 // neuron_adapter_peformance_mode --------------------------------------------
 
@@ -91,6 +146,11 @@ LiteRtStatus LrtSetMediatekOptionsPerformanceMode(
 LiteRtStatus LrtGetMediatekOptionsPerformanceMode(
     const LrtMediatekOptions* options,
     LiteRtMediatekNeuronAdapterPerformanceMode* performance_mode);
+
+// Sets `*has_performance_mode` to true if `performance_mode` was explicitly
+// configured on `options`, or false if it is unset (using the default).
+LiteRtStatus LrtHasMediatekOptionsPerformanceMode(
+    const LrtMediatekOptions* options, bool* has_performance_mode);
 
 // l1_cache_optimizations ----------------------------------------------------
 LiteRtStatus LrtSetMediatekOptionsL1CacheOptimizations(
@@ -131,6 +191,16 @@ LiteRtStatus LrtSetMediatekOptionsDisableDlaDirRemoval(
 LiteRtStatus LrtGetMediatekOptionsDisableDlaDirRemoval(
     const LrtMediatekOptions* options, bool* disable_dla_dir_removal);
 
+// use_get_supported_operations ----------------------------------------------
+// Controls whether partitioning queries the Neuron compiler via
+// get_supported_operations (richer view of what the SDK can run) or just
+// uses the plugin's static IsOpSupported list. Defaults to true.
+LiteRtStatus LrtSetMediatekOptionsUseGetSupportedOperations(
+    LrtMediatekOptions* options, bool use_get_supported_operations);
+
+LiteRtStatus LrtGetMediatekOptionsUseGetSupportedOperations(
+    const LrtMediatekOptions* options, bool* use_get_supported_operations);
+
 // mediatek_dla_dir ----------------------------------------------------------
 
 LiteRtStatus LrtSetMediatekOptionsMediatekDlaDir(LrtMediatekOptions* options,
@@ -145,6 +215,24 @@ LiteRtStatus LrtSetMediatekOptionsAotCompilationOptions(
 
 LiteRtStatus LrtGetMediatekOptionsAotCompilationOptions(
     const LrtMediatekOptions* options, const char** aot_compilation_options);
+
+// DISPATCH OPTIONS ////////////////////////////////////////////////////////////
+
+// boost_hint ------------------------------------------------------------------
+// Per-invocation NPU execution boost hint in [0, 100] passed to
+// `NeuronExecution_setBoostHint`. 0 requests the lowest frequency (power
+// saving) and 100 requests the highest frequency. When unset, the dispatch
+// leaves the boost hint at its default (100).
+// Note: models compiled with `turbo_boost` or `fast_single_answer` clamp
+// `boost_hint` to 100 in NeuronAdapter unless `performance_mode` is also
+// overridden (e.g. to `sustained_speed` or `low_power`) at runtime on an
+// adapter that exports `NeuronExecution_setPreference`.
+LiteRtStatus LrtSetMediatekOptionsBoostHint(LrtMediatekOptions* options,
+                                            int32_t boost_hint);
+
+// Returns `kLiteRtStatusErrorNotFound` if `boost_hint` was not explicitly set.
+LiteRtStatus LrtGetMediatekOptionsBoostHint(const LrtMediatekOptions* options,
+                                            int32_t* boost_hint);
 
 #ifdef __cplusplus
 

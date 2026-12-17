@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,7 @@ struct CompilationOptions {
   bool gpu_enforce_f32 = false;
   bool gpu_share_constant_tensors = false;
   int cpu_kernel_mode = -1;
+  bool cpu_enable_ynnpack = false;
   int xnnpack_flags = -1;
   std::string xnnpack_weight_cache_path;
   bool enable_constant_tensor_sharing = false;
@@ -47,6 +49,7 @@ struct CompilationOptions {
   int qualcomm_dsp_performance_mode = -1;
   int qualcomm_use_int64_bias_as_int32 = -1;
   int qualcomm_enable_weight_sharing = -1;
+  int qualcomm_enable_just_in_time = -1;
   int qualcomm_use_conv_hmx = -1;
   int qualcomm_use_fold_relu = -1;
   int qualcomm_profiling = -1;
@@ -61,10 +64,19 @@ struct CompilationOptions {
   int qualcomm_backend = -1;
   std::string qualcomm_saver_output_dir;
   int qualcomm_graph_io_tensor_mem_type = -1;
+  std::string qualcomm_qnn_lib_dir;
+  std::string qualcomm_dsp_skel_dir;
 
   int intel_openvino_graph_backend = -1;
   int intel_openvino_performance_mode = -1;
   std::map<std::string, std::string> intel_openvino_configs_map;
+  int intel_openvino_enable_weight_sharing = -1;
+
+  // Sentinels: a negative compute unit or keep_model_cache and an empty
+  // directory mean "unset".
+  int apple_coreai_compute_unit = -1;
+  std::string apple_coreai_model_cache_directory;
+  int apple_coreai_keep_model_cache = -1;
 };
 
 /**
@@ -123,7 +135,8 @@ class CompiledModelWrapper {
       const CompilationOptions& compilation_options, std::string* out_error);
 
   CompiledModelWrapper(litert::ExtendedModel model,
-                       litert::CompiledModel compiled);
+                       litert::CompiledModel compiled,
+                       PyObject* environment_capsule);
 
   ~CompiledModelWrapper();
 
@@ -188,6 +201,12 @@ class CompiledModelWrapper {
   // Returns whether the model is fully accelerated with selected accelerators.
   PyObject* IsFullyAccelerated();
 
+  // Returns whether the model is fully accelerated on non-CPU hardware.
+  PyObject* IsNonCpuFullyAccelerated();
+
+  // Returns delegation metrics (total node count and per-accelerator metrics).
+  PyObject* GetDelegationMetrics();
+
   // Resizes an input tensor by signature and input index.
   PyObject* ResizeInputTensor(int signature_index, int input_index,
                               const std::vector<int>& dims, bool strict);
@@ -204,10 +223,12 @@ class CompiledModelWrapper {
 
   // Member variables holding the LiteRT C++ objects.
   ExtendedModel model_;
-  litert::CompiledModel compiled_model_;
+  std::optional<litert::CompiledModel> compiled_model_;
 
   // Python buffer object to keep it alive for models created from buffer
   PyObject* model_buffer_ = nullptr;
+  // Python environment capsule to keep it alive
+  PyObject* environment_ = nullptr;
 };
 
 }  // namespace compiled_model_wrapper

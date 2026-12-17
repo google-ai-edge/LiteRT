@@ -19,27 +19,29 @@
 
 #include <stdlib.h>
 
-#include <cstring>
 #include <iterator>
 #include <map>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/numbers.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/core/litert_options_encoder.h"
 #include "litert/core/litert_toml_parser.h"
 
 struct LrtIntelOpenVinoOptionsT {
   std::optional<LiteRtIntelOpenVinoPerformanceMode> performance_mode;
+  std::optional<bool> enable_weight_sharing;
+  std::string dump_ovir_dir;
   // Store custom configuration options as key-value pairs
   std::vector<std::pair<std::string, std::string>> configs_map_options;
 
@@ -78,27 +80,39 @@ LiteRtStatus LrtGetOpaqueIntelOpenVinoOptionsData(
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  std::stringstream ss;
+  litert::internal::OptionsEncoder encoder;
   if (options->performance_mode.has_value()) {
-    ss << "performance_mode = " << options->performance_mode.value() << "\n";
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeInt("performance_mode",
+                          static_cast<int>(options->performance_mode.value())));
+  }
+  if (options->enable_weight_sharing.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool("enable_weight_sharing",
+                                              *options->enable_weight_sharing));
+  }
+  if (!options->dump_ovir_dir.empty()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeString("dump_ovir_dir", options->dump_ovir_dir));
   }
   for (const auto& pair : options->configs_map_options) {
-    ss << "configs_map." << pair.first << " = \"" << pair.second << "\"\n";
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        absl::StrCat("configs_map.", pair.first), pair.second));
   }
   for (const auto& [graph_index, override] : options->graph_overrides) {
     if (override.graph_backend.has_value()) {
-      ss << "graph." << graph_index
-         << ".graph_backend = " << override.graph_backend.value() << "\n";
+      LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+          absl::StrCat("graph.", graph_index, ".graph_backend"),
+          static_cast<int>(override.graph_backend.value())));
     }
     for (const auto& pair : override.configs_map_options) {
-      ss << "graph." << graph_index << ".configs_map." << pair.first << " = \""
-         << pair.second << "\"\n";
+      LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+          absl::StrCat("graph.", graph_index, ".configs_map.", pair.first),
+          pair.second));
     }
   }
 
   *identifier = LrtGetIntelOpenVinoOptionsIdentifier();
-  std::string toml_str = ss.str();
-  litert::internal::MakeCStringPayload(toml_str, payload, payload_deleter);
+  litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
 
   return kLiteRtStatusOk;
 }
@@ -128,6 +142,17 @@ LiteRtStatus LrtCreateIntelOpenVinoOptionsFromToml(
           return LrtIntelOpenVinoOptionsSetPerformanceMode(
               local_options,
               static_cast<LiteRtIntelOpenVinoPerformanceMode>(*parsed_int));
+        } else if (key == "enable_weight_sharing") {
+          auto parsed_bool = litert::internal::ParseTomlBool(value);
+          if (!parsed_bool.HasValue()) {
+            return litert::ToLiteRtStatus(parsed_bool.Error().StatusCC());
+          }
+          return LrtIntelOpenVinoOptionsSetEnableWeightSharing(local_options,
+                                                               *parsed_bool);
+        } else if (key == "dump_ovir_dir") {
+          std::string dir(value);
+          return LrtIntelOpenVinoOptionsSetDumpOvirDir(local_options,
+                                                       dir.c_str());
         } else if (absl::StartsWith(key, "configs_map.")) {
           std::string config_key(key.substr(12));
           std::string config_value(value);
@@ -199,6 +224,43 @@ LiteRtStatus LrtIntelOpenVinoOptionsGetPerformanceMode(
   } else {
     *performance_mode = options->performance_mode.value();
   }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtIntelOpenVinoOptionsSetEnableWeightSharing(
+    LrtIntelOpenVinoOptions options, bool enable_weight_sharing) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->enable_weight_sharing = enable_weight_sharing;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtIntelOpenVinoOptionsGetEnableWeightSharing(
+    LrtIntelOpenVinoOptions options, bool* enable_weight_sharing) {
+  if (options == nullptr || enable_weight_sharing == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *enable_weight_sharing = options->enable_weight_sharing.value_or(true);
+  return kLiteRtStatusOk;
+}
+
+// dump_ovir_dir --------------------------------------------------------------
+LiteRtStatus LrtIntelOpenVinoOptionsSetDumpOvirDir(
+    LrtIntelOpenVinoOptions options, const char* dump_ovir_dir) {
+  if (options == nullptr || dump_ovir_dir == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->dump_ovir_dir = dump_ovir_dir;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtIntelOpenVinoOptionsGetDumpOvirDir(
+    LrtIntelOpenVinoOptions options, const char** dump_ovir_dir) {
+  if (options == nullptr || dump_ovir_dir == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *dump_ovir_dir = options->dump_ovir_dir.c_str();
   return kLiteRtStatusOk;
 }
 

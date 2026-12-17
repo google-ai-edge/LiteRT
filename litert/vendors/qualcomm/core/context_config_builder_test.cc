@@ -1,0 +1,190 @@
+// Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "litert/vendors/qualcomm/core/context_config_builder.h"
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include "QnnContext.h"  // from @qairt
+#include "QnnTypes.h"  // from @qairt
+#include "GPU/QnnGpuContext.h"  // from @qairt
+#include "HTP/QnnHtpContext.h"  // from @qairt
+#include "litert/vendors/qualcomm/core/common.h"
+
+namespace qnn {
+namespace {
+
+const QnnGpuContext_CustomConfig_t* AsGpuConfig(const QnnContext_Config_t* c) {
+  return static_cast<const QnnGpuContext_CustomConfig_t*>(c->customConfig);
+}
+
+const QnnHtpContext_CustomConfig_t* AsHtpConfig(const QnnContext_Config_t* c) {
+  return static_cast<const QnnHtpContext_CustomConfig_t*>(c->customConfig);
+}
+
+TEST(ContextConfigBuilderTest, EmptyBuilderHasOnlyTerminator) {
+  const auto configs = ContextConfigsBuilder().Build();
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 1);
+  EXPECT_EQ(span[0], nullptr);
+}
+
+TEST(ContextConfigBuilderTest, PriorityConfig) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<PriorityConfig>(QNN_PRIORITY_HIGH);
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 2);
+  EXPECT_EQ(span[1], nullptr);
+  EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_OPTION_PRIORITY);
+  EXPECT_EQ(span[0]->priority, QNN_PRIORITY_HIGH);
+}
+
+TEST(ContextConfigBuilderTest, EnableGraphsConfig) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<EnableGraphsConfig>(
+      std::vector<std::string>{"prefill", "decode"});
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 2);
+  EXPECT_EQ(span[1], nullptr);
+  EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_ENABLE_GRAPHS);
+  const char* const* graphs = span[0]->enableGraphs;
+  ASSERT_NE(graphs, nullptr);
+  EXPECT_STREQ(graphs[0], "prefill");
+  EXPECT_STREQ(graphs[1], "decode");
+  EXPECT_EQ(graphs[2], nullptr);
+}
+
+TEST(ContextConfigBuilderTest, EnableGraphsConfigSingleGraph) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<EnableGraphsConfig>(std::vector<std::string>{"only"});
+  const auto configs = std::move(builder).Build();
+
+  const char* const* graphs = configs.NullTerminatedConfigs()[0]->enableGraphs;
+  ASSERT_NE(graphs, nullptr);
+  EXPECT_STREQ(graphs[0], "only");
+  EXPECT_EQ(graphs[1], nullptr);
+}
+
+struct GpuModeCase {
+  GpuPerformanceMode mode;
+  QnnGpuContext_PerfHint_t expected;
+};
+
+class GpuPerformanceConfigTest : public ::testing::TestWithParam<GpuModeCase> {
+};
+
+TEST_P(GpuPerformanceConfigTest, MapsModeToPerfHint) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<GpuPerformanceConfig>(GetParam().mode);
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 2);
+  EXPECT_EQ(span[1], nullptr);
+  EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_OPTION_CUSTOM);
+  const auto* gpu = AsGpuConfig(span[0]);
+  ASSERT_NE(gpu, nullptr);
+  EXPECT_EQ(gpu->option, QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT);
+  EXPECT_EQ(gpu->perfHint, GetParam().expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllModes, GpuPerformanceConfigTest,
+    ::testing::Values(
+        GpuModeCase{GpuPerformanceMode::kHigh, QNN_GPU_CONTEXT_PERF_HINT_HIGH},
+        GpuModeCase{GpuPerformanceMode::kNormal,
+                    QNN_GPU_CONTEXT_PERF_HINT_NORMAL},
+        GpuModeCase{GpuPerformanceMode::kLow, QNN_GPU_CONTEXT_PERF_HINT_LOW},
+        // kDefault follows the QNN default, which is HIGH.
+        GpuModeCase{GpuPerformanceMode::kDefault,
+                    QNN_GPU_CONTEXT_PERF_HINT_HIGH}));
+
+class HtpWeightSharingConfigTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(HtpWeightSharingConfigTest, SetsEnabledFlag) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<HtpWeightSharingConfig>(GetParam());
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 2);
+  EXPECT_EQ(span[1], nullptr);
+  EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_OPTION_CUSTOM);
+  const auto* htp = AsHtpConfig(span[0]);
+  ASSERT_NE(htp, nullptr);
+  EXPECT_EQ(htp->option, QNN_HTP_CONTEXT_CONFIG_OPTION_WEIGHT_SHARING_ENABLED);
+  EXPECT_EQ(htp->weightSharingEnabled, GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(EnabledAndDisabled, HtpWeightSharingConfigTest,
+                         ::testing::Bool());
+
+TEST(ContextConfigBuilderTest, HtpFileReadMemoryBudgetConfig) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<HtpFileReadMemoryBudgetConfig>(16);
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 2);
+  EXPECT_EQ(span[1], nullptr);
+  EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_OPTION_CUSTOM);
+  const auto* htp = AsHtpConfig(span[0]);
+  ASSERT_NE(htp, nullptr);
+  EXPECT_EQ(htp->option, QNN_HTP_CONTEXT_CONFIG_OPTION_FILE_READ_MEMORY_BUDGET);
+  EXPECT_EQ(htp->fileReadMemoryBudgetInMb, 16);
+}
+
+class HtpInitAccelerationConfigTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(HtpInitAccelerationConfigTest, SetsEnabledFlag) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<HtpInitAccelerationConfig>(GetParam());
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 2);
+  EXPECT_EQ(span[1], nullptr);
+  EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_OPTION_CUSTOM);
+  const auto* htp = AsHtpConfig(span[0]);
+  ASSERT_NE(htp, nullptr);
+  EXPECT_EQ(htp->option, QNN_HTP_CONTEXT_CONFIG_OPTION_INIT_ACCELERATION);
+  EXPECT_EQ(htp->initAcceleration, GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(EnabledAndDisabled, HtpInitAccelerationConfigTest,
+                         ::testing::Bool());
+
+// Many entries make the builder's vector grow and the entries move. The
+// pointers handed to QNN must still reference the final storage.
+TEST(ContextConfigBuilderTest, PointersStayValidAfterBuilderGrows) {
+  ContextConfigsBuilder builder;
+  for (int i = 0; i < 32; ++i) {
+    builder.Emplace<HtpFileReadMemoryBudgetConfig>(i);
+  }
+  builder.Emplace<EnableGraphsConfig>(std::vector<std::string>{"a", "b"});
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 34);
+  EXPECT_EQ(span[33], nullptr);
+  for (int i = 0; i < 32; ++i) {
+    EXPECT_EQ(AsHtpConfig(span[i])->fileReadMemoryBudgetInMb,
+              static_cast<uint32_t>(i));
+  }
+  const char* const* graphs = span[32]->enableGraphs;
+  ASSERT_NE(graphs, nullptr);
+  EXPECT_STREQ(graphs[0], "a");
+  EXPECT_STREQ(graphs[1], "b");
+  EXPECT_EQ(graphs[2], nullptr);
+}
+
+}  // namespace
+}  // namespace qnn

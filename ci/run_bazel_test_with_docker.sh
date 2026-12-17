@@ -15,7 +15,7 @@
 # ==============================================================================
 set -ex
 
-DOCKER_PYTHON_VERSION="${DOCKER_PYTHON_VERSION:-3.11}"
+DOCKER_PYTHON_VERSION="${DOCKER_PYTHON_VERSION:-3.12}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${SCRIPT_DIR}/.."
 
@@ -25,12 +25,12 @@ if [ ! -d /root_dir ]; then
   docker build . -t tflite-builder -f tflite-py3.Dockerfile
 
   docker run \
-    -v ${SCRIPT_DIR}/../third_party/tensorflow:/third_party_tensorflow \
     -v ${ROOT_DIR}:/root_dir \
     -v ${SCRIPT_DIR}:/script_dir \
     -e DOCKER_PYTHON_VERSION=${DOCKER_PYTHON_VERSION} \
     -e EXPERIMENTAL_TARGETS_ONLY=${EXPERIMENTAL_TARGETS_ONLY:-false} \
     -e LITERT_TARGETS_ONLY=${LITERT_TARGETS_ONLY:-false} \
+    -e LITERT_WITH_TENSORFLOW=${LITERT_WITH_TENSORFLOW:-0} \
     -e IS_PRESUBMIT_GITHUB=${IS_PRESUBMIT_GITHUB:-false} \
     -e BAZEL_CONFIG_FLAGS=${BAZEL_CONFIG_FLAGS} \
     --entrypoint /script_dir/run_bazel_test_with_docker.sh \
@@ -40,32 +40,31 @@ else
   # Running inside docker container
   if [[ "${IS_PRESUBMIT_GITHUB}" == "true" ]]; then
     cd /root_dir
-    # Add safe directory to avoid git submodule update error.
+    # Add safe directory to avoid git error.
     # Main repo
     git config --global --add safe.directory /root_dir
-    # Submodule
-    git config --global --add safe.directory /root_dir/third_party/tensorflow
-    git submodule update --init --recursive
-    git submodule update --remote
   fi
 
   cd /root_dir
 
   # Run configure.
-  configs=(
-    '/usr/bin/python3'
-    '/usr/lib/python3/dist-packages'
-    'N'
-    'N'
-    'Y'
-    '/usr/lib/llvm-18/bin/clang'
-    '-Wno-sign-compare -Wno-c++20-designator -Wno-gnu-inline-cpp-without-extern'
-    'N'
-  )
-  printf '%s\n' "${configs[@]}" | ./configure
+  # LINT.IfChange(configure_tflite_build_flags)
+  # Keep compiler and Python configuration consistent with LiteRT GitHub Actions CI
+  # (tflite_bazel_cmake.yml) to ensure Bazel remote cache hits.
+  ln -sf "$(which python3)" /usr/local/bin/python3
+  mkdir -p /usr/local/lib/python3.12
+  ln -sfn "$(python3 -c 'import site; print(site.getsitepackages()[0])')" /usr/local/lib/python3.12/site-packages
+  export PYTHON_BIN_PATH="/usr/local/bin/python3"
+  export PYTHON_LIB_PATH="/usr/local/lib/python3.12/site-packages"
+  export TF_NEED_ROCM=0
+  export TF_NEED_CLANG=0
+  export TF_NEED_CUDA=0
+  export TF_SET_ANDROID_WORKSPACE=0
+  export CC_OPT_FLAGS='-Wno-sign-compare'
+  python3 configure.py < <(yes "")
+  # LINT.ThenChange(../workflows/tflite_bazel_cmake.yml:configure_tflite_build_flags)
 
   export HERMETIC_PYTHON_VERSION=${DOCKER_PYTHON_VERSION}
-  export TF_LOCAL_SOURCE_PATH="/root_dir/third_party/tensorflow"
 
   cd /root_dir
   bash /script_dir/run_bazel_test.sh

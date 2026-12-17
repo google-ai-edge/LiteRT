@@ -15,14 +15,21 @@
 #include "litert/c/litert_compiled_model.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <thread>  // NOLINT(build/c++11)
+#include <type_traits>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/barrier.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -30,9 +37,11 @@
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_layout.h"
 #include "litert/c/litert_model.h"
+#include "litert/c/litert_op_resolver.h"
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
 #include "litert/test/testdata/simple_model_test_vectors.h"
@@ -66,6 +75,105 @@ TEST(CompiledModelTest, Basic) {
       environment, model, jit_compilation_options, &compiled_model));
 
   LiteRtDestroyOptions(jit_compilation_options);
+
+  LiteRtDelegationMetricsConst delegation_metrics = nullptr;
+  EXPECT_EQ(
+      LiteRtCompiledModelGetDelegationMetrics(nullptr, &delegation_metrics),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtCompiledModelGetDelegationMetrics(compiled_model, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  LITERT_ASSERT_OK(LiteRtCompiledModelGetDelegationMetrics(
+      compiled_model, &delegation_metrics));
+  ASSERT_NE(delegation_metrics, nullptr);
+
+  int total_node_count = 0;
+  EXPECT_EQ(
+      LiteRtGetDelegationMetricsTotalNodeCount(nullptr, &total_node_count),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(
+      LiteRtGetDelegationMetricsTotalNodeCount(delegation_metrics, nullptr),
+      kLiteRtStatusErrorInvalidArgument);
+  LITERT_ASSERT_OK(LiteRtGetDelegationMetricsTotalNodeCount(delegation_metrics,
+                                                            &total_node_count));
+  EXPECT_GT(total_node_count, 0);
+
+  LiteRtParamIndex num_accelerators = 0;
+  EXPECT_EQ(
+      LiteRtGetNumDelegationMetricsAccelerators(nullptr, &num_accelerators),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(
+      LiteRtGetNumDelegationMetricsAccelerators(delegation_metrics, nullptr),
+      kLiteRtStatusErrorInvalidArgument);
+  LITERT_ASSERT_OK(LiteRtGetNumDelegationMetricsAccelerators(
+      delegation_metrics, &num_accelerators));
+  ASSERT_GT(num_accelerators, 0);
+
+  LiteRtAcceleratorDelegationMetricsConst oob_acc = nullptr;
+  EXPECT_EQ(LiteRtGetDelegationMetricsAccelerator(nullptr, 0, &oob_acc),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(
+      LiteRtGetDelegationMetricsAccelerator(delegation_metrics, 0, nullptr),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtGetDelegationMetricsAccelerator(delegation_metrics,
+                                                  num_accelerators, &oob_acc),
+            kLiteRtStatusErrorIndexOOB);
+
+  int cpu_delegated_nodes = 0;
+  int cpu_partitions = 0;
+  for (LiteRtParamIndex i = 0; i < num_accelerators; ++i) {
+    LiteRtAcceleratorDelegationMetricsConst acc = nullptr;
+    LITERT_ASSERT_OK(
+        LiteRtGetDelegationMetricsAccelerator(delegation_metrics, i, &acc));
+    ASSERT_NE(acc, nullptr);
+
+    const char* accelerator_name = nullptr;
+    EXPECT_EQ(
+        LiteRtGetAcceleratorDelegationMetricsName(nullptr, &accelerator_name),
+        kLiteRtStatusErrorInvalidArgument);
+    EXPECT_EQ(LiteRtGetAcceleratorDelegationMetricsName(acc, nullptr),
+              kLiteRtStatusErrorInvalidArgument);
+    LITERT_ASSERT_OK(
+        LiteRtGetAcceleratorDelegationMetricsName(acc, &accelerator_name));
+    EXPECT_NE(accelerator_name, nullptr);
+
+    LiteRtHwAcceleratorSet hardware_type = kLiteRtHwAcceleratorNone;
+    EXPECT_EQ(LiteRtGetAcceleratorDelegationMetricsHardwareType(nullptr,
+                                                                &hardware_type),
+              kLiteRtStatusErrorInvalidArgument);
+    EXPECT_EQ(LiteRtGetAcceleratorDelegationMetricsHardwareType(acc, nullptr),
+              kLiteRtStatusErrorInvalidArgument);
+    LITERT_ASSERT_OK(
+        LiteRtGetAcceleratorDelegationMetricsHardwareType(acc, &hardware_type));
+
+    int delegated_node_count = 0;
+    EXPECT_EQ(LiteRtGetAcceleratorDelegationMetricsDelegatedNodeCount(
+                  nullptr, &delegated_node_count),
+              kLiteRtStatusErrorInvalidArgument);
+    EXPECT_EQ(
+        LiteRtGetAcceleratorDelegationMetricsDelegatedNodeCount(acc, nullptr),
+        kLiteRtStatusErrorInvalidArgument);
+    LITERT_ASSERT_OK(LiteRtGetAcceleratorDelegationMetricsDelegatedNodeCount(
+        acc, &delegated_node_count));
+
+    int partition_count = 0;
+    EXPECT_EQ(LiteRtGetAcceleratorDelegationMetricsPartitionCount(
+                  nullptr, &partition_count),
+              kLiteRtStatusErrorInvalidArgument);
+    EXPECT_EQ(LiteRtGetAcceleratorDelegationMetricsPartitionCount(acc, nullptr),
+              kLiteRtStatusErrorInvalidArgument);
+    LITERT_ASSERT_OK(LiteRtGetAcceleratorDelegationMetricsPartitionCount(
+        acc, &partition_count));
+
+    if (hardware_type & kLiteRtHwAcceleratorCpu) {
+      cpu_delegated_nodes += delegated_node_count;
+      cpu_partitions += partition_count;
+    } else {
+      EXPECT_EQ(delegated_node_count, 0);
+      EXPECT_EQ(partition_count, 0);
+    }
+  }
+  EXPECT_GT(cpu_delegated_nodes, 0);
+  EXPECT_GT(cpu_partitions, 0);
 
   LiteRtSubgraph subgraph;
   LITERT_ASSERT_OK(LiteRtGetModelSubgraph(model, 0, &subgraph));
@@ -131,10 +239,20 @@ TEST(CompiledModelTest, Basic) {
     LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(input_tensor_buffers[1]));
   }
 
+  int64_t duration = 0;
+  LiteRtCompiledModelConst const_compiled_model = compiled_model;
+  LITERT_ASSERT_OK(LiteRtGetCompiledModelLastInferenceDuration(
+      const_compiled_model, &duration));
+  EXPECT_EQ(duration, -1);
+
   LITERT_ASSERT_OK(LiteRtRunCompiledModel(
       compiled_model, /*signature_index=*/0, input_tensor_buffers.size(),
       input_tensor_buffers.data(), output_tensor_buffers.size(),
       output_tensor_buffers.data()));
+
+  LITERT_ASSERT_OK(LiteRtGetCompiledModelLastInferenceDuration(
+      const_compiled_model, &duration));
+  EXPECT_GT(duration, 0);
 
   {
     ABSL_LOG(INFO) << "Checking output...";
@@ -150,6 +268,16 @@ TEST(CompiledModelTest, Basic) {
     EXPECT_THAT(output, Pointwise(FloatNear(1e-3), kTestOutputTensor));
     LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(output_tensor_buffers[0]));
   }
+
+  // Verify that a failed run resets the duration to -1.
+  EXPECT_NE(LiteRtRunCompiledModel(
+                compiled_model, /*signature_index=*/0, /*num_input_buffers=*/0,
+                /*input_buffers=*/nullptr, output_tensor_buffers.size(),
+                output_tensor_buffers.data()),
+            kLiteRtStatusOk);
+  LITERT_ASSERT_OK(LiteRtGetCompiledModelLastInferenceDuration(
+      const_compiled_model, &duration));
+  EXPECT_EQ(duration, -1);
 
   LiteRtDestroyCompiledModel(compiled_model);
   LiteRtDestroyModel(model);
@@ -357,6 +485,127 @@ TEST(CompiledModelTest, GetOutputTensorLayoutsWithDynamicModel) {
   LiteRtDestroyCompiledModel(compiled_model);
   LiteRtDestroyModel(model);
   LiteRtDestroyEnvironment(environment);
+}
+
+struct ScopedCpuModelTestInputs {
+  LiteRtEnvironment environment = nullptr;
+  bool owns_environment = false;
+  LiteRtModel model = nullptr;
+  LiteRtOptions options = nullptr;
+
+  static void Create(const std::string& path, ScopedCpuModelTestInputs* out,
+                     LiteRtEnvironment shared_environment = nullptr) {
+    if (shared_environment != nullptr) {
+      out->environment = shared_environment;
+      out->owns_environment = false;
+    } else {
+      LITERT_ASSERT_OK(LiteRtCreateEnvironment(
+          /*num_options=*/0, /*options=*/nullptr, &out->environment));
+      out->owns_environment = true;
+    }
+    LITERT_ASSERT_OK(
+        LiteRtCreateModelFromFile(out->environment, path.c_str(), &out->model));
+    LITERT_ASSERT_OK(LiteRtCreateOptions(&out->options));
+    LITERT_ASSERT_OK(LiteRtSetOptionsHardwareAccelerators(
+        out->options, kLiteRtHwAcceleratorCpu));
+  }
+
+  ~ScopedCpuModelTestInputs() {
+    LiteRtDestroyOptions(options);
+    LiteRtDestroyModel(model);
+    if (owns_environment) {
+      LiteRtDestroyEnvironment(environment);
+    }
+  }
+};
+
+TEST(CompiledModelTest, ConcurrentCpuModelCreation) {
+  constexpr int kNumThreads = 4;
+  const std::string path = testing::GetTestFilePath(kModelFileName);
+  LiteRtEnvironment environment = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateEnvironment(
+      /*num_options=*/0, /*options=*/nullptr, &environment));
+  absl::Barrier start_barrier(kNumThreads);
+
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([&]() {
+      ScopedCpuModelTestInputs inputs;
+      ScopedCpuModelTestInputs::Create(path, &inputs, environment);
+      start_barrier.Block();
+
+      LiteRtCompiledModel compiled_model = nullptr;
+      LITERT_ASSERT_OK(LiteRtCreateCompiledModel(
+          inputs.environment, inputs.model, inputs.options, &compiled_model));
+      bool fully_accelerated = false;
+      LITERT_ASSERT_OK(LiteRtCompiledModelIsFullyAccelerated(
+          compiled_model, &fully_accelerated));
+      EXPECT_TRUE(fully_accelerated);
+      LiteRtDestroyCompiledModel(compiled_model);
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  LiteRtDestroyEnvironment(environment);
+}
+
+TEST(CompiledModelTest, CpuModelCreationExecutesInParallelWithoutGlobalLock) {
+  struct Rendezvous {
+    absl::Mutex mutex;
+    int entered = 0;
+    bool timed_out = false;
+  } rendezvous;
+
+  using FindBuiltinOpResult =
+      std::invoke_result_t<LiteRtFindBuiltinOpFunc, void*, int, int>;
+  LiteRtFindBuiltinOpFunc find_builtin_op =
+      [](void* user_data, int, int) -> FindBuiltinOpResult {
+    thread_local bool arrived = false;
+    if (!arrived) {
+      arrived = true;
+      auto* state = static_cast<Rendezvous*>(user_data);
+      absl::MutexLock lock(state->mutex);
+      ++state->entered;
+      auto both_entered = [state]() { return state->entered >= 2; };
+      if (!state->mutex.AwaitWithTimeout(absl::Condition(&both_entered),
+                                         absl::Seconds(5))) {
+        state->timed_out = true;
+      }
+    }
+    return nullptr;
+  };
+
+  const std::string path = testing::GetTestFilePath(kModelFileName);
+  std::vector<std::thread> threads;
+  threads.reserve(2);
+  for (int i = 0; i < 2; ++i) {
+    threads.emplace_back([&]() {
+      ScopedCpuModelTestInputs inputs;
+      ScopedCpuModelTestInputs::Create(path, &inputs);
+      LITERT_ASSERT_OK(LiteRtSetOpResolverOption(
+          inputs.options, find_builtin_op, /*find_custom_op=*/nullptr,
+          &rendezvous));
+
+      // The callback never resolves an op. Creation still succeeds when the
+      // runtime falls back to its own builtin ops, and fails otherwise; this
+      // test only checks that both creations reach the callback in parallel.
+      LiteRtCompiledModel compiled_model = nullptr;
+      if (LiteRtCreateCompiledModel(inputs.environment, inputs.model,
+                                    inputs.options,
+                                    &compiled_model) == kLiteRtStatusOk) {
+        LiteRtDestroyCompiledModel(compiled_model);
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+
+  absl::MutexLock lock(rendezvous.mutex);
+  EXPECT_EQ(rendezvous.entered, 2);
+  EXPECT_FALSE(rendezvous.timed_out);
 }
 
 }  // namespace

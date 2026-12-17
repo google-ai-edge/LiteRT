@@ -241,6 +241,9 @@ cc_library(
     deps = [
         ":file_util",
         ":flexbuffers_util",
+        ":mmap_handle",
+        ":moe_delegate_kernel",
+        ":qsa_delegate_kernel",
         ":quantization_util",
         ":tflite_with_xnnpack_dynamic_fully_connected",  # buildcleaner: keep
         ":tflite_with_xnnpack_logging",  # buildcleaner: keep
@@ -292,6 +295,9 @@ cc_library(
     deps = [
         ":file_util",
         ":flexbuffers_util",
+        ":mmap_handle",
+        ":moe_delegate_kernel",
+        ":qsa_delegate_kernel",
         ":quantization_util",
         ":weight_cache",
         "//tflite:array",
@@ -387,7 +393,7 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     deps = [
         ":file_util",
-        "//tflite:minimal_logging",
+        ":mmap_handle",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -435,10 +441,7 @@ cc_library(
     srcs = ["file_util.cc"],
     hdrs = ["file_util.h"],
     compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":macros",
-        "//tflite:minimal_logging",
-    ],
+    deps = [":macros"],
 )
 
 cc_library(
@@ -460,9 +463,12 @@ cc_library(
     srcs = ["test_util.cc"],
     hdrs = ["test_util.h"],
     deps = [
+        "//tflite/core/api",
         "//tflite/kernels/internal:cppmath",
         "//tflite/kernels/internal:types",
+        "//tflite/profiling:profiler",
         "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -477,8 +483,10 @@ cc_library(
         "//tflite:schema_fbs_version",
         "//tflite/converter/schema:schema_conversion_utils",
         "//tflite/core:framework",
+        "//tflite/core/api",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/profiling:profiler",
         "//tflite/schema:schema_fbs",
         "@FP16",
         "@com_google_googletest//:gtest",
@@ -537,8 +545,10 @@ cc_library(
         "//tflite:schema_fbs_version",
         "//tflite/converter/schema:schema_conversion_utils",
         "//tflite/core:framework",
+        "//tflite/core/api",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/profiling:profiler",
         "//tflite/schema:schema_fbs",
         "@FP16",
         "@com_google_googletest//:gtest",
@@ -620,6 +630,7 @@ cc_library(
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
         "//tflite/schema:schema_fbs",
+        "@FP16",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
     ],
@@ -679,8 +690,10 @@ cc_library(
         "//tflite:schema_fbs_version",
         "//tflite/converter/schema:schema_conversion_utils",
         "//tflite/core:framework",
+        "//tflite/core/api",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/profiling:profiler",
         "//tflite/schema:schema_fbs",
         "@FP16",
         "@com_google_googletest//:gtest",
@@ -741,6 +754,7 @@ cc_library(
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
         "//tflite/schema:schema_fbs",
+        "@FP16",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
     ],
@@ -752,12 +766,15 @@ cc_library(
     srcs = ["pool_2d_tester.cc"],
     hdrs = ["pool_2d_tester.h"],
     deps = [
+        ":test_util",
         "//tflite:framework",
         "//tflite:schema_fbs_version",
         "//tflite/converter/schema:schema_conversion_utils",
         "//tflite/core:framework",
+        "//tflite/core/api",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/profiling:profiler",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -1179,11 +1196,14 @@ cc_library(
     srcs = ["unary_elementwise_tester.cc"],
     hdrs = ["unary_elementwise_tester.h"],
     deps = [
+        ":test_util",
         "//tflite:framework",
         "//tflite:schema_fbs_version",
         "//tflite/core:framework",
+        "//tflite/core/api",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/profiling:profiler",
         "//tflite/schema:schema_conversion_utils",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
@@ -1259,9 +1279,9 @@ cc_library(
         ":xnnpack_delegate_test_mode",
         "//tflite:framework",
         "//tflite:schema_fbs_version",
+        "//tflite/converter/schema:schema_conversion_utils",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
-        "//tflite/schema:schema_conversion_utils",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -1281,9 +1301,9 @@ cc_library(
         ":xnnpack_delegate",
         "//tflite:framework",
         "//tflite:schema_fbs_version",
+        "//tflite/converter/schema:schema_conversion_utils",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
-        "//tflite/schema:schema_conversion_utils",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -1301,6 +1321,124 @@ cc_library(
     }),
     deps = [
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "moe_block_scale",
+    hdrs = ["moe_block_scale.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts(),
+    deps = [
+        "@FP16",
+    ],
+)
+
+# moe_block_scale.h asks clang to vectorize its dot-product loops. Clang reports
+# a hint it could not honor (e.g. under instrumentation it does not expect) as
+# -Wpass-failed, attributed to a post-inlining location that source pragmas
+# cannot reliably cover, so the warning is disabled for the translation units
+# that compile those loops.
+MOE_VECTORIZE_HINT_COPTS = select({
+    "@org_tensorflow//tensorflow:windows": [],
+    "//conditions:default": ["-Wno-pass-failed"],
+})
+
+cc_test(
+    name = "moe_block_scale_test",
+    srcs = ["moe_block_scale_test.cc"],
+    copts = MOE_VECTORIZE_HINT_COPTS,
+    linkopts = select({
+        "@org_tensorflow//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":moe_block_scale",
+        ":test_main",
+        "@FP16",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+cc_library(
+    name = "moe_delegate_kernel",
+    srcs = ["moe_delegate_kernel.cc"],
+    hdrs = ["moe_delegate_kernel.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"] + MOE_VECTORIZE_HINT_COPTS,
+    deps = [
+        ":moe_block_scale",
+        "//tflite:builtin_ops",
+        "//tflite/c:common",
+        "//tflite/core/c:common",
+        "//tflite/kernels:kernel_util",
+        "//tflite/kernels/internal:tensor_ctypes",
+        "@XNNPACK",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/synchronization",
+        "@flatbuffers//:runtime_cc",
+        "@pthreadpool",
+    ],
+)
+
+cc_library(
+    name = "qsa_delegate_kernel",
+    srcs = ["qsa_delegate_kernel.cc"],
+    hdrs = ["qsa_delegate_kernel.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"],
+    deps = [
+        "//tflite:builtin_ops",
+        "//tflite/core/c:common",
+        "//tflite/kernels:kernel_util",
+        "//tflite/kernels/internal:tensor_ctypes",
+        "@FP16",
+        "@XNNPACK",
+        "@flatbuffers//:runtime_cc",
+        "@pthreadpool",
+    ],
+)
+
+cc_test(
+    name = "qsa_delegate_kernel_test",
+    srcs = ["qsa_delegate_kernel_test.cc"],
+    linkopts = select({
+        "@org_tensorflow//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":test_main",
+        ":xnnpack_delegate",
+        "//tflite:builtin_ops",
+        "//tflite:framework",
+        "//tflite:util",
+        "//tflite/core/c:common",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_googletest//:gtest",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_test(
+    name = "moe_delegate_kernel_test",
+    srcs = ["moe_delegate_kernel_test.cc"],
+    linkopts = select({
+        "@org_tensorflow//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":moe_delegate_kernel",
+        ":test_main",
+        ":xnnpack_delegate",
+        "//tflite:builtin_ops",
+        "//tflite:framework",
+        "//tflite/core:framework",
+        "//tflite/core/c:common",
+        "@FP16",
+        "@XNNPACK",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_googletest//:gtest",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
@@ -1332,8 +1470,15 @@ cc_test(
         ":batch_matrix_multiply_tester",
         ":test_main",
         ":xnnpack_delegate_test_mode",
+        "//tflite:framework_stable",
+        "//tflite:version",
         "//tflite/c:c_api_types",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:cc_api_stable",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
@@ -1435,8 +1580,14 @@ cc_test(
     deps = [
         ":test_main",
         ":xnnpack_delegate_test_mode",
+        "//tflite:framework",
+        "//tflite:schema_fbs_version",
         "//tflite/c:c_api_types",
+        "//tflite/core:framework",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
+        "@flatbuffers//:runtime_cc",
         "@pthreadpool",
     ],
 )
@@ -1491,6 +1642,7 @@ cc_test(
         ":test_main",
         ":xnnpack_delegate_test_mode",
         "//tflite/c:c_api_types",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -1597,6 +1749,77 @@ cc_test(
         "//tflite/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "odml_rms_norm_test",
+    srcs = ["odml_rms_norm_test.cc"],
+    linkopts = select({
+        "@org_tensorflow//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":test_main",
+        ":xnnpack_delegate_test_mode",
+        "//tflite:framework",
+        "//tflite:version",
+        "//tflite/c:c_api_types",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:framework",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/kernels:kernel_util",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "cast_test",
+    srcs = ["cast_test.cc"],
+    linkopts = select({
+        "@org_tensorflow//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":test_main",
+        ":xnnpack_delegate",
+        "//tflite:framework",
+        "//tflite:version",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:framework",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "odml_swiglu_test",
+    srcs = ["odml_swiglu_test.cc"],
+    linkopts = select({
+        "@org_tensorflow//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":test_main",
+        ":xnnpack_delegate_test_mode",
+        "//tflite:framework",
+        "//tflite:version",
+        "//tflite/c:c_api_types",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:framework",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/kernels:kernel_util",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
+        "@flatbuffers",
     ],
 )
 
@@ -2784,4 +3007,44 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "force_fp16_test",
+    srcs = ["force_fp16_test.cc"],
+    deps = [
+        ":binary_elementwise_tester",
+        ":conv_2d_tester",
+        ":fully_connected_tester",
+        ":pool_2d_tester",
+        ":test_util",
+        ":unary_elementwise_tester",
+        ":xnnpack_delegate",
+        "//tflite:framework_stable",
+        "//tflite:version",
+        "//tflite/c:common",
+        "//tflite/core:cc_api_stable",
+        "//tflite/core/api",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/profiling:profiler",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
 tflite_portable_test_suite_combined(combine_conditions = {"deps": [":test_main"]})
+
+cc_test(
+    name = "sparse_fully_connected_test",
+    srcs = ["sparse_fully_connected_test.cc"],
+    deps = [
+        ":xnnpack_delegate",
+        "//tflite:framework",
+        "//tflite:version",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:framework",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)

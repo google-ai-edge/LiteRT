@@ -36,6 +36,22 @@ ABSL_FLAG(litert::mediatek::MediatekOptions::NeronSDKVersion,
 ABSL_FLAG(bool, mediatek_enable_gemma_compiler_optimizations, false,
           "Whether to enable Gemma Mediatek compiler optimizations.");
 
+ABSL_FLAG(std::string, mediatek_option_bundle, "",
+          "Neuron compiler `--option-bundle` value applied to every subgraph. "
+          "Overrides --mediatek_option_bundle_decode and "
+          "--mediatek_option_bundle_prefill when non-empty. Only has an effect "
+          "with --mediatek_enable_gemma_compiler_optimizations.");
+
+ABSL_FLAG(std::string, mediatek_option_bundle_decode, "gemma-decode-accuracy",
+          "Neuron compiler `--option-bundle` value for the decode partition, "
+          "and for any partition that is neither decode nor prefill. Only has "
+          "an effect with --mediatek_enable_gemma_compiler_optimizations.");
+
+ABSL_FLAG(std::string, mediatek_option_bundle_prefill, "gemma-prefill-accuracy",
+          "Neuron compiler `--option-bundle` value for the prefill partition. "
+          "Only has an effect with "
+          "--mediatek_enable_gemma_compiler_optimizations.");
+
 ABSL_FLAG(bool, mediatek_enable_l1_cache_optimizations, false,
           "Whether to enable L1 cache optimizations.");
 
@@ -51,6 +67,11 @@ ABSL_FLAG(litert::mediatek::MediatekOptions::OptimizationHint,
 
 ABSL_FLAG(bool, mediatek_disable_dla_dir_removal, false,
           "Disable DLA directory removal for Mediatek Compilation.");
+
+ABSL_FLAG(bool, mediatek_use_get_supported_operations, true,
+          "Whether partitioning queries the Neuron compiler via "
+          "get_supported_operations. When false, fall back to the plugin's "
+          "static IsOpSupported list.");
 
 ABSL_FLAG(
     std::string, mediatek_dla_dir, "",
@@ -82,6 +103,11 @@ bool AbslParseFlag(absl::string_view text,
     return true;
   }
 
+  if (text == "version10") {
+    *options = MediatekOptions::NeronSDKVersion::kVersion10;
+    return true;
+  }
+
   *error = "Unknown sdk version type";
   return false;
 }
@@ -94,6 +120,8 @@ std::string AbslUnparseFlag(MediatekOptions::NeronSDKVersion options) {
       return "version8";
     case MediatekOptions::NeronSDKVersion::kVersion9:
       return "version9";
+    case MediatekOptions::NeronSDKVersion::kVersion10:
+      return "version10";
   }
 }
 
@@ -182,6 +210,11 @@ Expected<void> UpdateMediatekOptionsFromFlags(MediatekOptions& options) {
       absl::GetFlag(FLAGS_mediatek_sdk_version_type));
   options.SetEnableGemmaCompilerOptimizations(
       absl::GetFlag(FLAGS_mediatek_enable_gemma_compiler_optimizations));
+  options.SetOptionBundle(absl::GetFlag(FLAGS_mediatek_option_bundle));
+  options.SetOptionBundleDecode(
+      absl::GetFlag(FLAGS_mediatek_option_bundle_decode));
+  options.SetOptionBundlePrefill(
+      absl::GetFlag(FLAGS_mediatek_option_bundle_prefill));
   options.SetPerformanceMode(
       absl::GetFlag(FLAGS_mediatek_performance_mode_type));
   options.SetEnableL1CacheOptimizations(
@@ -189,6 +222,8 @@ Expected<void> UpdateMediatekOptionsFromFlags(MediatekOptions& options) {
   options.SetOptimizationHint(absl::GetFlag(FLAGS_mediatek_optimization_hint));
   options.SetDisableDlaDirRemoval(
       absl::GetFlag(FLAGS_mediatek_disable_dla_dir_removal));
+  options.SetUseGetSupportedOperations(
+      absl::GetFlag(FLAGS_mediatek_use_get_supported_operations));
   options.SetMediatekDlaDir(absl::GetFlag(FLAGS_mediatek_dla_dir));
   options.SetAotCompilationOptions(
       absl::GetFlag(FLAGS_mediatek_aot_compilation_options));
@@ -200,7 +235,8 @@ Expected<void> UpdateMediatekOptionsFromFlags(MediatekOptions& options) {
 namespace litert::mediatek {
 
 LITERT_REGISTER_OPTIONS_PARSER([](Options& options) -> Expected<void> {
-  LITERT_ASSIGN_OR_RETURN(auto& mediatek_opts, options.GetMediatekOptions());
+  LITERT_ASSIGN_OR_RETURN(auto& mediatek_opts,
+                          options.GetOptions<MediatekOptions>());
   return UpdateMediatekOptionsFromFlags(mediatek_opts);
 });
 

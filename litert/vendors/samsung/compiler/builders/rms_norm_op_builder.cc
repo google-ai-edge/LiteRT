@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "litert/c/internal/litert_compiler_context.h"
@@ -43,7 +44,9 @@ Expected<OpWrapper> BuildRmsNormOp(const LiteRtCompilerContext* ctx,
 
   auto input_dimensions = GetDimensions(op.Inputs()[kInputIndex]);
 
-  op_wrapper.AddParam("axis", input_dimensions.size() - 1);
+  // Normalize over the last axis. The backend only accepts int32 params.
+  int32_t axis = static_cast<int32_t>(input_dimensions.size()) - 1;
+  op_wrapper.AddParam("axis", std::vector<int32_t>{axis});
 
   const uint8_t* impl_attributes = nullptr;
   int32_t impl_attributes_size = 0;

@@ -27,7 +27,13 @@ TensorWrapper& TensorPool::CreateInputTensorWithName(
     std::string_view name, Qnn_DataType_t data_type,
     const QuantizeParamsWrapperVariant& quant_params,
     const std::vector<std::uint32_t>& dimensions) {
-  return tensor_wrappers_.emplace_back(std::string{name},
+  std::string tensor_name{name};
+  if (tensor_name.empty()) {
+    tensor_name = std::to_string(tensor_wrappers_.size()) + kQnnSuffix;
+    QNN_LOG_WARNING("Replaced empty QNN graph input tensor name with '%s'.",
+                    tensor_name.c_str());
+  }
+  return tensor_wrappers_.emplace_back(std::move(tensor_name),
                                        QNN_TENSOR_TYPE_APP_WRITE, data_type,
                                        quant_params, dimensions);
 }
@@ -36,7 +42,13 @@ TensorWrapper& TensorPool::CreateOutputTensorWithName(
     std::string_view name, Qnn_DataType_t data_type,
     const QuantizeParamsWrapperVariant& quant_params,
     const std::vector<std::uint32_t>& dimensions) {
-  return tensor_wrappers_.emplace_back(std::string{name},
+  std::string tensor_name{name};
+  if (tensor_name.empty()) {
+    tensor_name = std::to_string(tensor_wrappers_.size()) + kQnnSuffix;
+    QNN_LOG_WARNING("Replaced empty QNN graph output tensor name with '%s'.",
+                    tensor_name.c_str());
+  }
+  return tensor_wrappers_.emplace_back(std::move(tensor_name),
                                        QNN_TENSOR_TYPE_APP_READ, data_type,
                                        quant_params, dimensions);
 }
@@ -237,6 +249,16 @@ TensorWrapper& TensorPool::CloneNativeTensorFrom(
   return tensor_wrappers_.emplace_back(
       std::move(tensor_name), QNN_TENSOR_TYPE_NATIVE, src.GetDataType(), quant,
       src.dimensions_);
+}
+
+TensorWrapper& TensorPool::CloneNativeTensorFrom(
+    const TensorWrapper& src, const QuantizeParamsWrapperVariant& quant,
+    const std::vector<std::uint32_t>& dimensions) {
+  const auto id = tensor_wrappers_.size();
+  auto tensor_name = std::to_string(id) + kQnnSuffix;
+  return tensor_wrappers_.emplace_back(
+      std::move(tensor_name), QNN_TENSOR_TYPE_NATIVE, src.GetDataType(), quant,
+      dimensions);
 }
 
 TensorWrapper& TensorPool::CloneStaticTensorFrom(const TensorWrapper& src,

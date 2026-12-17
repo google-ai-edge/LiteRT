@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensor/tensor.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -28,19 +29,30 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/source_location.h"  // from @com_google_absl
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
-#include "tensor/utils/source_location.h"
+#include "tensor/utils/macros.h"
 
 namespace litert::tensor {
 
-TensorHandle::TensorHandle(source_location loc)
+namespace internal {
+
+template <class T>
+struct IsVector : std::false_type {};
+
+template <class T>
+struct IsVector<std::vector<T>> : std::true_type {};
+
+}  // namespace internal
+
+TensorHandle::TensorHandle(absl::SourceLocation loc)
     : impl_(graph::NewTensor(std::move(loc))) {}
 
 TensorHandle::TensorHandle(graph::Tensor impl) : impl_(impl) {}
 
-TensorHandle::TensorHandle(TensorInit init, source_location loc)
+TensorHandle::TensorHandle(TensorInit init, absl::SourceLocation loc)
     : TensorHandle(std::move(loc)) {
   Set(std::move(init));
 }
@@ -52,14 +64,19 @@ TensorHandle TensorHandle::ShallowClone() const {
 }
 
 void TensorHandle::ShallowCloneTo(TensorHandle& other) const {
-  *GetInfo(other.impl_) = *GetInfo(impl_);
+  LRT_TENSOR_ASSIGN_OR_ABORT(graph::TensorInformation & other_info,
+                             GetInfo(other.impl_));
+  LRT_TENSOR_ASSIGN_OR_ABORT(other_info, GetInfo(impl_));
 }
 
-TensorHandle& TensorHandle::Set(TensorInit init, source_location loc) & {
+TensorHandle& TensorHandle::Set(TensorInit init, absl::SourceLocation loc) & {
   if (!graph::GetStatus(impl_).ok()) {
     impl_ = graph::NewTensor(loc);
   }
-  graph::TensorInformation& info = *GetInfo(impl_);
+  // We just checked that the tensor exists so we access it directly to avoid
+  // triggering the absl::StatusOr linter that would force us to do a redundant
+  // check.
+  graph::TensorInformation& info = impl_.group->tensor_infos[impl_.index];
   info.name = std::move(init.name);
   info.type = init.type;
   info.shape = std::move(init.shape);
@@ -68,14 +85,24 @@ TensorHandle& TensorHandle::Set(TensorInit init, source_location loc) & {
         using T = std::decay_t<decltype(arg)>;
         if constexpr (std::is_same_v<T, std::shared_ptr<Buffer>>) {
           info.buffer = std::forward<decltype(arg)>(arg);
-        } else if constexpr (std::is_same_v<T, std::vector<float>>) {
-          info.buffer = OwningCpuBuffer::Copy<Type::kFP32>(arg);
-        } else if constexpr (std::is_same_v<T, std::vector<int32_t>>) {
-          info.buffer = OwningCpuBuffer::Copy<Type::kI32>(arg);
-        } else if constexpr (std::is_same_v<T, std::vector<int8_t>>) {
-          info.buffer = OwningCpuBuffer::Copy<Type::kI8>(arg);
-        } else if constexpr (std::is_same_v<T, std::vector<int4_t>>) {
-          info.buffer = OwningCpuBuffer::Copy<Type::kI4>(arg);
+        } else if constexpr (internal::IsVector<T>::value) {
+          info.type = info.type == Type::kUnknown
+                          ? ApiType<typename T::value_type>::value
+                          : info.type;
+          info.buffer = OwningCpuBuffer::CopyAs(info.type, arg);
+        } else if constexpr (std::is_arithmetic_v<T>) {
+          if (info.type == Type::kUnknown) {
+            info.type = ApiType<T>::value;
+          }
+          if (const size_t size = info.GetSize(); size != 1) {
+            info.buffer =
+                OwningCpuBuffer::CopyAs(info.type, std::vector<T>(size, arg));
+          } else {
+            info.buffer = OwningCpuBuffer::CopyAs(info.type, {arg});
+            if (info.shape.empty()) {
+              info.shape = {1};
+            }
+          }
         } else {
           ABSL_LOG(ERROR) << "Failed to create buffer from typed vector: "
                              "unsupported datatype.";
@@ -179,6 +206,16 @@ absl::StatusOr<Buffer&> TensorHandle::GetBuffer() const {
   // temporarily remove the const qualifier. The underlying graph::GetBuffer
   // should ideally be updated to accept const graph::Tensor&.
   return graph::GetBuffer(const_cast<graph::Tensor&>(GetRaw()));
+}
+
+std::shared_ptr<Buffer> TensorHandle::GetBufferPtr() const {
+  absl::StatusOr<const graph::TensorInformation&> info =
+      graph::GetInfo(GetRaw());
+  if (!info.ok()) {
+    ABSL_LOG(ERROR) << "Error when getting tensor info: " << info.status();
+    return nullptr;
+  }
+  return info->buffer;
 }
 
 TensorHandle& TensorHandle::SetShape(Shape shape) & {

@@ -64,6 +64,18 @@ class EnvironmentOptions {
     kMetalCommandQueue = kLiteRtEnvOptionTagMetalCommandQueue,
     /// Vulkan environment (experimental).
     kVulkanEnvironment = kLiteRtEnvOptionTagVulkanEnvironment,
+    /// Vulkan instance (experimental).
+    kVulkanInstance = kLiteRtEnvOptionTagVulkanInstance,
+    /// Vulkan physical device (experimental).
+    kVulkanPhysicalDevice = kLiteRtEnvOptionTagVulkanPhysicalDevice,
+    /// Vulkan logical device (experimental).
+    kVulkanDevice = kLiteRtEnvOptionTagVulkanDevice,
+    /// Vulkan queue (experimental).
+    kVulkanQueue = kLiteRtEnvOptionTagVulkanQueue,
+    /// Vulkan compute queue family index (experimental).
+    kVulkanQueueFamilyIndex = kLiteRtEnvOptionTagVulkanQueueFamilyIndex,
+    /// Pointer to a `litert::ml_drift::MlDriftCustomOpRegistry` (experimental).
+    kMlDriftCustomOpRegistry = kLiteRtEnvOptionTagMlDriftCustomOpRegistry,
     /// Callback to be invoked on GPU environment destruction.
     kCallbackOnGpuEnvDestroy = kLiteRtEnvOptionTagCallbackOnGpuEnvDestroy,
     /// User data for the GPU environment destruction callback.
@@ -78,11 +90,15 @@ class EnvironmentOptions {
     /// Singleton ML Drift WebGPU/Dawn instance. Required for shared libraries
     /// to prevent them from creating their own instances.
     kWebGpuInstance = kLiteRtEnvOptionTagWebGpuInstance,
-    // TODO(b/515525631): Remove kWebGpuProcs once downstream dependencies are
-    // updated.
     /// Dawn procedure table pointer. This allows shared libraries to use the
     /// shared procedures instead of their own.
-    kWebGpuProcs = kLiteRtEnvOptionTagWebGpuProcs,  // Deprecated.
+    /// Note: WebGpuProcs should only be set if you are using Dawn Wire
+    /// handler and need to dynamically loading WebGPU accelerator.
+    kWebGpuProcs = kLiteRtEnvOptionTagWebGpuProcs,
+    /// An optional custom callback (`void (*)()`) invoked during synchronous
+    /// WebGPU buffer readback (e.g., with Dawn Wire handler) to flush outbound
+    /// wire commands and pump inbound events on the thread message loop.
+    kWebGpuFlushCallback = kLiteRtEnvOptionTagWebGpuFlushCallback,
     /// Directory for the runtime library.
     kRuntimeLibraryDir = kLiteRtEnvOptionTagRuntimeLibraryDir,
     /// \internal This is for internal use only.
@@ -98,6 +114,11 @@ class EnvironmentOptions {
     kAutoRegisterAccelerators = kLiteRtEnvOptionTagAutoRegisterAccelerators,
     /// Minimum logger severity for the environment.
     kMinLoggerSeverity = kLiteRtEnvOptionTagMinLoggerSeverity,
+    /// \internal This is for internal use only. Reserved for use by LiteRT in
+    /// Play services.
+    kContext = kLiteRtEnvOptionTagContext,
+    /// \internal This is for internal use only.
+    kSystemGpuAcceleratorHandle = kLiteRtEnvOptionTagSystemGpuAcceleratorHandle,
   };
 
   struct Option {
@@ -184,8 +205,8 @@ class EnvironmentOptions {
         return option.value;
       }
     }
-    return Error(Status::kErrorNotFound,
-                 "Option was not set for this environment.");
+    return Error::FromExistingMessage(
+        Status::kErrorNotFound, "Option was not set for this environment.");
   }
 
   /// @deprecated Use `GetOption(Tag)` instead.

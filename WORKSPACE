@@ -1,3 +1,8 @@
+#
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+
 # buildifier: disable=load-on-top
 
 workspace(name = "litert")
@@ -5,6 +10,29 @@ workspace(name = "litert")
 # buildifier: disable=load-on-top
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+# By default, `@org_tensorflow` and `@xla` provide only the Starlark macros and
+# the few header-only targets that the exported tflite/ BUILD files use. They
+# do not contain the TensorFlow or XLA sources.
+#
+# The converter and the tflite/testing tests need the real TensorFlow. Set
+# LITERT_WITH_TENSORFLOW=1 (or use `--config=with_tensorflow`) to fetch it and
+# run TensorFlow's `tf_workspace*()` macros below. Otherwise those macros are
+# no-ops.
+load(
+    "//third_party:tensorflow_shim.bzl",
+    "litert_tf_config",
+    "tensorflow_shim_dependencies",
+    "tensorflow_shim_repositories",
+)
+
+litert_tf_config(name = "litert_tf_config")
+
+load("@litert_tf_config//:config.bzl", "WITH_TENSORFLOW")
+
+tensorflow_shim_repositories(with_tensorflow = WITH_TENSORFLOW)
+
+tensorflow_shim_dependencies(with_tensorflow = WITH_TENSORFLOW)
 
 # Darts Clone. Declare this before TensorFlow's workspace macros so they do not
 # install their own incompatible BUILD overlay.
@@ -14,6 +42,24 @@ http_archive(
     sha256 = "4a562824ec2fbb0ef7bd0058d9f73300173d20757b33bb69baa7e50349f65820",
     strip_prefix = "darts-clone-e40ce4627526985a7767444b6ed6893ab6ff8983",
     url = "https://github.com/s-yata/darts-clone/archive/e40ce4627526985a7767444b6ed6893ab6ff8983.tar.gz",
+)
+
+http_archive(
+    name = "FP16",
+    build_file = "@//third_party/FP16:FP16.BUILD",
+    sha256 = "d973501a40c55126b31accc2d9f08d931ec3cc190c0430309a5e341d3c0ce32a",
+    strip_prefix = "FP16-4dfe081cf6bcd15db339cf2680b9281b8451eeb3",
+    url = "https://github.com/Maratyszcza/FP16/archive/4dfe081cf6bcd15db339cf2680b9281b8451eeb3.zip",
+)
+
+# Declared before `rules_shell_dependencies()` and `apple_rules_dependencies()`
+# because both declare an older `bazel_skylib` with `maybe()`. `@rules_cc`
+# needs 1.9.0 for the `scope` attribute on `bool_flag`. A `load()` freezes the
+# repositories declared before it, so a later redeclaration would be ignored.
+http_archive(
+    name = "bazel_skylib",
+    sha256 = "3b5b49006181f5f8ff626ef8ddceaa95e9bb8ad294f7b5d7b11ea9f7ddaf8c59",
+    urls = ["https://github.com/bazelbuild/bazel-skylib/releases/download/1.9.0/bazel-skylib-1.9.0.tar.gz"],
 )
 
 http_archive(
@@ -45,6 +91,10 @@ http_archive(
     ],
 )
 
+load("//:rbe_platform.bzl", "ml_build_rbe_platform")
+
+ml_build_rbe_platform()
+
 # Use 3.22.0 (from 3.5.1 of tensorflow) to fix binary signing issue on MacOS Tahoe.
 http_archive(
     name = "build_bazel_rules_apple",
@@ -75,9 +125,9 @@ http_archive(
 
 http_archive(
     name = "bazel_features",
-    sha256 = "c26b4e69cf02fea24511a108d158188b9d8174426311aac59ce803a78d107648",
-    strip_prefix = "bazel_features-1.43.0",
-    url = "https://github.com/bazel-contrib/bazel_features/releases/download/v1.43.0/bazel_features-v1.43.0.tar.gz",
+    sha256 = "094367e732ece23f334eaf84089a720b861d053beeba6a6a68356d3aee1dc32b",
+    strip_prefix = "bazel_features-1.50.0",
+    url = "https://github.com/bazel-contrib/bazel_features/releases/download/v1.50.0/bazel_features-v1.50.0.tar.gz",
 )
 
 # Download coremltools of the same version of tensorflow, but with a custom patchcmd until
@@ -94,30 +144,35 @@ http_archive(
     url = "https://github.com/apple/coremltools/archive/8.0.tar.gz",
 )
 
-# Load the custom repository rule to select either a local TensorFlow source or a remote http_archive.
-load("//litert:tensorflow_source_rules.bzl", "tensorflow_source_repo")
+# Declare LiteRT-owned external repositories.
+load("//:litert_workspace.bzl", "litert_workspace")
 
-tensorflow_source_repo(
-    name = "org_tensorflow",
-    patches = ["//:PATCH.flatbuffers_windows_no_bash"],
-    protobuf_patches = ["//:PATCH.protobuf_port_msvc_compat"],
-    sha256 = "2817c642c748821744ccdee20ffe5866949a1c567f06a4523c45793c3fe59452",
-    strip_prefix = "tensorflow-f8440bf0b8bc1132e5791a55edd2c4c7c510a79c",
-    urls = ["https://github.com/tensorflow/tensorflow/archive/f8440bf0b8bc1132e5791a55edd2c4c7c510a79c.tar.gz"],
-)
+litert_workspace()
 
-# Initialize the TensorFlow repository and all dependencies.
-#
-# The cascade of load() statements and tf_workspace?() calls works around the
-# restriction that load() statements need to be at the top of .bzl files.
-# E.g. we can not retrieve a new repository with http_archive and then load()
-# a macro from that repository in the same file.
+# No-op unless LITERT_WITH_TENSORFLOW=1.
 load("@org_tensorflow//tensorflow:workspace3.bzl", "tf_workspace3")
 
 tf_workspace3()
 
+load("@bazel_features//:deps.bzl", "bazel_features_deps")
+
+bazel_features_deps()
+
+load("@rules_cc//cc:extensions.bzl", "compatibility_proxy_repo")
+
+compatibility_proxy_repo()
+
+load("@rules_java//java:rules_java_deps.bzl", java_compatibility_proxy_repo = "compatibility_proxy_repo")
+
+java_compatibility_proxy_repo()
+
+# buildifier: disable=bzl-visibility
+load("@com_google_protobuf//bazel/private:proto_bazel_features.bzl", "proto_bazel_features")
+
+proto_bazel_features(name = "proto_bazel_features")
+
 # Initialize hermetic Python
-load("@xla//third_party/py:python_init_rules.bzl", "python_init_rules")
+load("//third_party/py:python_init_rules.bzl", "python_init_rules")
 
 python_init_rules()
 
@@ -130,13 +185,13 @@ python_init_repositories(
         "tensorflow*",
         "tf_nightly*",
     ],
-    local_wheel_workspaces = ["@org_tensorflow//:WORKSPACE"],
+    local_wheel_workspaces = ["@//:WORKSPACE"],
     requirements = {
-        "3.10": "@org_tensorflow//:requirements_lock_3_10.txt",
-        "3.11": "@org_tensorflow//:requirements_lock_3_11.txt",
-        "3.12": "@org_tensorflow//:requirements_lock_3_12.txt",
-        "3.13": "@org_tensorflow//:requirements_lock_3_13.txt",
-        "3.14": "@org_tensorflow//:requirements_lock_3_14.txt",
+        "3.11": "@//:requirements_lock_3_11.txt",
+        "3.12": "@//:requirements_lock_3_12.txt",
+        "3.13": "@//:requirements_lock_3_13.txt",
+        "3.14": "@//:requirements_lock_3_14.txt",
+        "3.14-freethreaded": "@//:requirements_lock_3_14_freethreaded.txt",
     },
 )
 
@@ -151,8 +206,9 @@ python_init_pip()
 load("@pypi//:requirements.bzl", "install_deps")
 
 install_deps()
-# End hermetic Python initialization
 
+# No-ops unless LITERT_WITH_TENSORFLOW=1. With TensorFlow, the repositories
+# these declare take precedence over the ones declared below.
 load("@org_tensorflow//tensorflow:workspace2.bzl", "tf_workspace2")
 
 tf_workspace2()
@@ -165,8 +221,38 @@ load("@org_tensorflow//tensorflow:workspace0.bzl", "tf_workspace0")
 
 tf_workspace0()
 
+load("@rules_ml_toolchain//py:python_configure.bzl", "python_configure")
+
+python_configure(name = "local_config_python")
+
+load("@com_google_protobuf//python/dist:system_python.bzl", "system_python")
+
+system_python(
+    name = "system_python",
+    minimum_python_version = "3.9",
+)
+# End hermetic Python initialization
+
+# Android SDK and NDK repositories from the ANDROID_* environment variables.
+load("//third_party/android:android_configure.bzl", "android_configure")
+
+android_configure(name = "local_config_android")
+
+load("@local_config_android//:android.bzl", "android_workspace")
+
+android_workspace()
+
+# Apple and Swift toolchains, including `@local_config_apple_cc`.
+load("@build_bazel_rules_swift//swift:repositories.bzl", "swift_rules_dependencies")
+
+swift_rules_dependencies()
+
+load("@build_bazel_apple_support//lib:repositories.bzl", "apple_support_dependencies")
+
+apple_support_dependencies()
+
 load(
-    "@xla//third_party/py:python_wheel.bzl",
+    "//third_party/py:python_wheel.bzl",
     "python_wheel_version_suffix_repository",
 )
 
@@ -217,6 +303,16 @@ load(
 cuda_configure(name = "local_config_cuda")
 
 load(
+    "//third_party/nvidia_sdk:repositories.bzl",
+    "local_cuda_repository",
+    "local_tensorrt_rtx_repository",
+)
+
+local_cuda_repository(name = "local_cuda")
+
+local_tensorrt_rtx_repository(name = "local_tensorrt_rtx")
+
+load(
     "@rules_ml_toolchain//gpu/nccl:nccl_redist_init_repository.bzl",
     "nccl_redist_init_repository",
 )
@@ -234,6 +330,14 @@ load("//third_party/tqdm:workspace.bzl", tqdm = "repo")
 
 tqdm()
 
+load("//third_party/markupsafe:workspace.bzl", markupsafe = "repo")
+
+markupsafe()
+
+load("//third_party/jinja2:workspace.bzl", jinja2 = "repo")
+
+jinja2()
+
 load("//third_party/dawn:workspace.bzl", dawn = "repo")
 
 dawn()
@@ -246,14 +350,21 @@ load("//third_party/xdsl:workspace.bzl", xdsl = "repo")
 
 xdsl()
 
+load("//third_party/perfetto:workspace.bzl", perfetto = "repo")
+
+perfetto()
+
 load("@rules_jvm_external//:defs.bzl", "maven_install")
 
 maven_install(
     name = "litert_maven",
     artifacts = [
         "androidx.lifecycle:lifecycle-common:2.8.7",
+        "com.google.android.odml:image:aar:1.0.0-beta1",
         "com.google.android.play:ai-delivery:0.1.1-alpha01",
+        "com.google.errorprone:error_prone_annotations:2.50.0",
         "com.google.guava:guava:33.4.6-android",
+        "org.jetbrains.kotlin:kotlin-stdlib:2.0.21",
         "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0",
         "org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.8.0",
         "org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.0",
@@ -267,11 +378,22 @@ maven_install(
     version_conflict_policy = "pinned",
 )
 
-# Kotlin rules
+maven_install(
+    name = "maven",
+    artifacts = ["androidx.annotation:annotation:aar:1.1.0"],
+    repositories = [
+        "https://maven.google.com",
+        "https://repo1.maven.org/maven2",
+    ],
+)
+
+# Kotlin rules. Same version that `protobuf_deps()` declared first when
+# TensorFlow's workspace macros ran. v2.x pulls in rules_android 0.7.0, which
+# needs rules_android's Android SDK toolchains to be registered.
 http_archive(
     name = "rules_kotlin",
-    sha256 = "e1448a56b2462407b2688dea86df5c375b36a0991bd478c2ddd94c97168125e2",
-    url = "https://github.com/bazelbuild/rules_kotlin/releases/download/v2.1.3/rules_kotlin-v2.1.3.tar.gz",
+    sha256 = "3b772976fec7bdcda1d84b9d39b176589424c047eb2175bed09aac630e50af43",
+    url = "https://github.com/bazelbuild/rules_kotlin/releases/download/v1.9.6/rules_kotlin-v1.9.6.tar.gz",
 )
 
 # Sentencepiece
@@ -305,14 +427,25 @@ http_archive(
     url = "https://github.com/marzer/tomlplusplus/archive/refs/tags/v3.4.0.tar.gz",
 )
 
-# RE2
+# SafeInt
+http_archive(
+    name = "SafeInt",
+    build_file = "@//:BUILD.SafeInt",
+    sha256 = "4bd737e5885112e796742b7b6ba7181ff346855dc22d29ed2b258de567a1de8d",
+    strip_prefix = "SafeInt-72f0745e26091af6d1186fd91426377f16688ba7",
+    url = "https://github.com/dcleblanc/SafeInt/archive/72f0745e26091af6d1186fd91426377f16688ba7.tar.gz",
+)
+
+# RE2. Same revision as TensorFlow's `tensorflow/workspace2.bzl`, which used to
+# declare it first. The 2024-03-01 release does not build with recent clang.
 http_archive(
     name = "com_googlesource_code_re2",
-    sha256 = "7b2b3aa8241eac25f674e5b5b2e23d4ac4f0a8891418a2661869f736f03f57f4",
-    strip_prefix = "re2-2024-03-01",
+    repo_mapping = {"@abseil-cpp": "@com_google_absl"},
+    sha256 = "8635bc46ac8d73974b4198229805287c8d620245f2081af155d7d96d4988a3a5",
+    strip_prefix = "re2-927f5d53caf8111721e734cf24724686bb745f55",
     urls = [
-        "https://github.com/google/re2/archive/refs/tags/2024-03-01.tar.gz",
-        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/re2/archive/refs/tags/2024-03-01.tar.gz",
+        "https://github.com/google/re2/archive/927f5d53caf8111721e734cf24724686bb745f55.tar.gz",
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/re2/archive/927f5d53caf8111721e734cf24724686bb745f55.tar.gz",
     ],
 )
 
@@ -336,6 +469,11 @@ models()
 
 # VENDOR SDKS ######################################################################################
 
+# Arm ML extensions for Vulkan Backend -----------------------------------------------------------
+load("//third_party/arm_vulkan_ml:workspace.bzl", "arm_vulkan_ml_deps")
+
+arm_vulkan_ml_deps()
+
 # QUALCOMM ---------------------------------------------------------------------------------------
 
 # The actual macro call will be set during configure for now.
@@ -355,6 +493,48 @@ load("//third_party/google_tensor:workspace.bzl", "google_tensor")
 
 google_tensor()
 
+# ML Drift ----------------------------------------------------------------------------------
+ML_DRIFT_COMMIT = "22c0ba79714537e735efaa5cbb79589f066d5c95"
+
+ML_DRIFT_SHA256 = "6782a316f061d34240ae9226e77b6bfe7066fb13eda723f0109e43a9e85bd1c1"
+
+http_archive(
+    name = "ml_drift",
+    repo_mapping = {
+        "@fp16": "@FP16",
+        "@com_github_google_re2": "@com_googlesource_code_re2",
+    },
+    sha256 = ML_DRIFT_SHA256,
+    strip_prefix = "ml-drift-" + ML_DRIFT_COMMIT,
+    urls = [
+        "https://github.com/google-ai-edge/ml-drift/archive/" + ML_DRIFT_COMMIT + ".tar.gz",
+    ],
+)
+
+EGL_HEADERS_COMMIT = "db3425b8246136faccb5e2782b5694960bd6edf1"
+
+http_archive(
+    name = "egl_headers",
+    build_file = "@ml_drift//third_party/egl_headers:egl_headers.BUILD",
+    sha256 = "3d6b42b23da8030f5b29ade07d7384c5f885e713f17f04650f6cd4b8329b88e8",
+    strip_prefix = "EGL-Registry-" + EGL_HEADERS_COMMIT + "/api",
+    urls = [
+        "https://github.com/KhronosGroup/EGL-Registry/archive/" + EGL_HEADERS_COMMIT + ".tar.gz",
+    ],
+)
+
+OPENGL_HEADERS_COMMIT = "1cdd228e34966dd6b95bd203e9f84faba0f371a1"
+
+http_archive(
+    name = "opengl_headers",
+    build_file = "@ml_drift//third_party/opengl_headers:opengl_headers.BUILD",
+    sha256 = "d8ac2e70b4a8173d4e30ceb726eb8b3137883d459e4666983eb1d2444483c62c",
+    strip_prefix = "OpenGL-Registry-" + OPENGL_HEADERS_COMMIT + "/api",
+    urls = [
+        "https://github.com/KhronosGroup/OpenGL-Registry/archive/" + OPENGL_HEADERS_COMMIT + ".tar.gz",
+    ],
+)
+
 # LiteRT GPU ----------------------------------------------------------------------------------
 load("//third_party/litert_gpu:workspace.bzl", "litert_gpu")
 
@@ -370,7 +550,36 @@ load("//third_party/intel_openvino:openvino.bzl", "openvino_configure")
 
 openvino_configure()
 
+# WINDOWS CROSS-COMPILE TOOLCHAINS (LINUX HOST) ---------------------------------------------------
+load("//third_party/windows_msvc_toolchain:workspace.bzl", "windows_msvc_toolchain_configure")
+
+windows_msvc_toolchain_configure()
+
 # SAMSUNG EXYNOS ----------------------------------------------------------------------------------
 load("//third_party/exynos_ai_litecore:workspace.bzl", "exynos_ai_litecore")
 
 exynos_ai_litecore()
+
+# Android rules. Need latest rules_android_ndk to use NDK 26+.
+load("@rules_android_ndk//:rules.bzl", "android_ndk_repository")
+
+android_ndk_repository(
+    name = "androidndk",
+    api_level = 26,
+)
+
+load("//:android_ndk_env.bzl", "check_android_ndk_env")
+
+check_android_ndk_env(name = "android_ndk_env")
+
+load("@android_ndk_env//:current_android_ndk_env.bzl", "ANDROID_NDK_HOME_IS_SET")
+
+register_toolchains("@androidndk//:all" if ANDROID_NDK_HOME_IS_SET else "@android_ndk_env//:all")
+
+# Conditionally declare Android SDK repository at the bottom using built-in maybe.
+load("@bazel_tools//tools/build_defs/repo:utils.bzl", "maybe")
+
+maybe(
+    android_sdk_repository,
+    name = "androidsdk",
+)

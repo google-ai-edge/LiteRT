@@ -15,18 +15,46 @@
 #include "litert/c/options/litert_compiler_options.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
-#include <sstream>
 #include <string>
+#include <vector>
 
+#include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
+#include "litert/cc/litert_macros.h"
+#include "litert/core/litert_options_encoder.h"
 
 struct LrtCompilerOptions {
   std::optional<LiteRtCompilerOptionsPartitionStrategy> partition_strategy;
   std::optional<bool> dummy_option;
   std::optional<size_t> max_partitions;
+  std::optional<bool> reject_partial_compilation;
+  std::vector<std::string> positional_input_shapes;
+  std::vector<std::string> tensor_input_shapes;
+  std::vector<std::string> signature_input_shapes;
+  std::vector<std::string> shape_specializations;
 };
+
+namespace {
+
+std::string FormatDims(const int32_t* dims, size_t rank) {
+  std::string out;
+  for (size_t i = 0; i < rank; ++i) {
+    if (i > 0) absl::StrAppend(&out, ":");
+    absl::StrAppend(&out, dims[i]);
+  }
+  return out;
+}
+
+bool HasInvalidTomlChars(absl::string_view s) {
+  return s.find_first_of("\"\'\\\n\r") != absl::string_view::npos;
+}
+
+}  // namespace
 
 LiteRtStatus LrtCreateCompilerOptions(LrtCompilerOptions** options) {
   if (!options) {
@@ -53,22 +81,44 @@ LiteRtStatus LrtGetOpaqueCompilerOptionsData(const LrtCompilerOptions* options,
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  std::stringstream ss;
+  litert::internal::OptionsEncoder encoder;
   if (options->partition_strategy.has_value()) {
-    ss << "partition_strategy = "
-       << static_cast<int>(options->partition_strategy.value()) << "\n";
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "partition_strategy",
+        static_cast<int>(options->partition_strategy.value())));
   }
   if (options->dummy_option.has_value()) {
-    ss << "dummy_option = "
-       << (options->dummy_option.value() ? "true" : "false") << "\n";
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("dummy_option", options->dummy_option.value()));
   }
   if (options->max_partitions.has_value()) {
-    ss << "max_partitions = " << options->max_partitions.value() << "\n";
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "max_partitions", static_cast<int64_t>(*options->max_partitions)));
+  }
+  if (options->reject_partial_compilation.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("reject_partial_compilation",
+                           options->reject_partial_compilation.value()));
+  }
+  if (!options->positional_input_shapes.empty()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
+        "positional_input_shapes", options->positional_input_shapes));
+  }
+  if (!options->tensor_input_shapes.empty()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
+        "tensor_input_shapes", options->tensor_input_shapes));
+  }
+  if (!options->signature_input_shapes.empty()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
+        "signature_input_shapes", options->signature_input_shapes));
+  }
+  if (!options->shape_specializations.empty()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
+        "shape_specializations", options->shape_specializations));
   }
 
   *identifier = LrtGetCompilerOptionsIdentifier();
-  std::string toml_str = ss.str();
-  litert::internal::MakeCStringPayload(toml_str, payload, payload_deleter);
+  litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
 
   return kLiteRtStatusOk;
 }
@@ -81,8 +131,14 @@ LiteRtStatus LrtSetCompilerOptionsPartitionStrategy(
     LrtCompilerOptions* options,
     LiteRtCompilerOptionsPartitionStrategy partition_strategy) {
   if (!options) return kLiteRtStatusErrorInvalidArgument;
-  options->partition_strategy = partition_strategy;
-  return kLiteRtStatusOk;
+  switch (partition_strategy) {
+    case kLiteRtCompilerOptionsPartitionStrategyDefault:
+    case kLiteRtCompilerOptionsPartitionStrategyWeaklyConnected:
+    case kLiteRtCompilerOptionsPartitionStrategyAcyclic:
+      options->partition_strategy = partition_strategy;
+      return kLiteRtStatusOk;
+  }
+  return kLiteRtStatusErrorInvalidArgument;
 }
 
 LiteRtStatus LrtGetCompilerOptionsPartitionStrategy(
@@ -129,5 +185,101 @@ LiteRtStatus LrtGetCompilerOptionsMaxPartitions(
     return kLiteRtStatusErrorNotFound;
   }
   *max_partitions = options->max_partitions.value();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetCompilerOptionsRejectPartialCompilation(
+    LrtCompilerOptions* options, bool reject_partial_compilation) {
+  if (!options) return kLiteRtStatusErrorInvalidArgument;
+  options->reject_partial_compilation = reject_partial_compilation;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetCompilerOptionsRejectPartialCompilation(
+    const LrtCompilerOptions* options, bool* reject_partial_compilation) {
+  if (!options || !reject_partial_compilation) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (!options->reject_partial_compilation.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *reject_partial_compilation = options->reject_partial_compilation.value();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtAddCompilerOptionsPositionalInputShape(
+    LrtCompilerOptions* options, const char* signature_key, const int32_t* dims,
+    size_t rank) {
+  if (!options || (rank > 0 && !dims)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const absl::string_view sig = signature_key ? signature_key : "";
+  if (HasInvalidTomlChars(sig) || absl::StrContains(sig, '@')) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->positional_input_shapes.push_back(
+      absl::StrCat(sig, "@", FormatDims(dims, rank)));
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtAddCompilerOptionsTensorInputShape(LrtCompilerOptions* options,
+                                                   const char* signature_key,
+                                                   const char* tensor_name,
+                                                   const int32_t* dims,
+                                                   size_t rank) {
+  if (!options || !tensor_name || tensor_name[0] == '\0' ||
+      (rank > 0 && !dims)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const absl::string_view sig = signature_key ? signature_key : "";
+  const absl::string_view name(tensor_name);
+  if (HasInvalidTomlChars(sig) || absl::StrContains(sig, '@') ||
+      HasInvalidTomlChars(name)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->tensor_input_shapes.push_back(
+      absl::StrCat(sig, "@", name, "@", FormatDims(dims, rank)));
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtAddCompilerOptionsSignatureInputShape(
+    LrtCompilerOptions* options, const char* signature_key,
+    const char* input_name, const int32_t* dims, size_t rank) {
+  if (!options || !input_name || input_name[0] == '\0' || (rank > 0 && !dims)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const absl::string_view sig = signature_key ? signature_key : "";
+  const absl::string_view name(input_name);
+  if (HasInvalidTomlChars(sig) || absl::StrContains(sig, '@') ||
+      HasInvalidTomlChars(name)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->signature_input_shapes.push_back(
+      absl::StrCat(sig, "@", name, "@", FormatDims(dims, rank)));
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtAddCompilerOptionsShapeSpecializationInputShape(
+    LrtCompilerOptions* options, const char* source_signature_key,
+    const char* new_signature_key, const char* input_name, const int32_t* dims,
+    size_t rank) {
+  if (!options || !new_signature_key || new_signature_key[0] == '\0' ||
+      !input_name || input_name[0] == '\0' || (rank > 0 && !dims)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const absl::string_view src =
+      source_signature_key ? source_signature_key : "";
+  const absl::string_view dst(new_signature_key);
+  const absl::string_view name(input_name);
+  if (HasInvalidTomlChars(src) || absl::StrContains(src, '@') ||
+      HasInvalidTomlChars(dst) || absl::StrContains(dst, '@') ||
+      HasInvalidTomlChars(name)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (size_t i = 0; i < rank; ++i) {
+    if (dims[i] <= 0) return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->shape_specializations.push_back(
+      absl::StrCat(src, "@", dst, "@", name, "@", FormatDims(dims, rank)));
   return kLiteRtStatusOk;
 }

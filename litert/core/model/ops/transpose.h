@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -35,7 +36,9 @@ inline LiteRtStatus InferTranspose(const LiteRtOpT& op,
   constexpr int kInputArgIndex = 0;
   constexpr int kPermArgIndex = 1;
 
-  if (input_shapes.size() < kTransposeMinArgs) {
+  if (input_shapes.size() < kTransposeMinArgs ||
+      op.Inputs().size() < kTransposeMinArgs ||
+      op.Inputs()[kPermArgIndex] == nullptr) {
     return kLiteRtStatusErrorShapeInferenceFailed;
   }
   const auto& input_shape = input_shapes[kInputArgIndex];
@@ -47,18 +50,24 @@ inline LiteRtStatus InferTranspose(const LiteRtOpT& op,
 
   if (perm_tensor.Weights().Buffer().Size() > 0) {
     auto buf = perm_tensor.Weights().Buffer();
-    const int32_t* perm = reinterpret_cast<const int32_t*>(buf.Data());
-    size_t rank = buf.Size() / sizeof(int32_t);
-    if (rank != input_shape.size()) {
+    const size_t rank = input_shape.size();
+    if (buf.Size() != rank * sizeof(int32_t)) {
       return kLiteRtStatusErrorShapeInferenceFailed;
     }
+    const int32_t* perm = reinterpret_cast<const int32_t*>(buf.Data());
 
     Dims out_shape(rank);
+    const int64_t signed_rank = static_cast<int64_t>(rank);
     for (int i = 0; i < rank; ++i) {
-      if (perm[i] < 0 || perm[i] >= rank) {
+      // Like TFLite's Transpose ResizeOutputTensor (kernels/transpose.cc),
+      // permutation entries may be negative: values in [-rank, rank) are
+      // accepted and negative ones are offset by the rank.
+      int64_t axis = perm[i];
+      if (axis < -signed_rank || axis >= signed_rank) {
         return kLiteRtStatusErrorShapeInferenceFailed;
       }
-      out_shape[i] = input_shape[perm[i]];
+      if (axis < 0) axis += signed_rank;
+      out_shape[i] = input_shape[axis];
     }
     output_shapes[0] = std::move(out_shape);
     return kLiteRtStatusOk;
@@ -67,6 +76,22 @@ inline LiteRtStatus InferTranspose(const LiteRtOpT& op,
   output_shapes[0] = Dims(input_shape.size(), -1);
   return kLiteRtStatusOk;
 }
+
+template <typename T, typename = void>
+struct HasSubByte4 : std::false_type {};
+
+template <typename T>
+struct HasSubByte4<T, std::void_t<decltype(std::declval<T>().c),
+                                  decltype(std::declval<T>().d)>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct HasSubByte2 : std::false_type {};
+
+template <typename T>
+struct HasSubByte2<T, std::void_t<decltype(std::declval<T>().a),
+                                  decltype(std::declval<T>().b)>>
+    : std::true_type {};
 
 constexpr int kMaxRank = 8;
 
@@ -77,6 +102,15 @@ inline void ReferenceTranspose(const T* input_data, const int32_t* input_dims,
   ABSL_CHECK_LE(rank, kMaxRank);
   int64_t in_strides[kMaxRank];
   int64_t out_strides[kMaxRank];
+
+  // Like TFLite's Transpose Eval (kernels/transpose.cc), negative permutation
+  // entries are offset by the rank before use.
+  int32_t norm_perm[kMaxRank];
+  for (int i = 0; i < rank; ++i) {
+    ABSL_CHECK(perm[i] >= -rank && perm[i] < rank);
+    norm_perm[i] = perm[i] < 0 ? perm[i] + rank : perm[i];
+  }
+  perm = norm_perm;
 
   in_strides[rank - 1] = 1;
   for (int i = rank - 2; i >= 0; --i) {
@@ -90,7 +124,7 @@ inline void ReferenceTranspose(const T* input_data, const int32_t* input_dims,
 
   int64_t num_elements = in_strides[0] * input_dims[0];
 
-  for (int64_t o = 0; o < num_elements; ++o) {
+  auto get_in_idx = [&](int64_t o) {
     int64_t temp = o;
     int64_t in_idx = 0;
     for (int i = 0; i < rank; ++i) {
@@ -98,7 +132,41 @@ inline void ReferenceTranspose(const T* input_data, const int32_t* input_dims,
       temp %= out_strides[i];
       in_idx += coord * in_strides[perm[i]];
     }
-    output_data[o] = input_data[in_idx];
+    return in_idx;
+  };
+
+  if constexpr (HasSubByte4<T>::value) {
+    auto get_elem = [&](int64_t in_idx) {
+      switch (in_idx & 3) {
+        case 0:
+          return input_data[in_idx >> 2].a;
+        case 1:
+          return input_data[in_idx >> 2].b;
+        case 2:
+          return input_data[in_idx >> 2].c;
+        default:
+          return input_data[in_idx >> 2].d;
+      }
+    };
+    for (int64_t o = 0; o < num_elements >> 2; ++o) {
+      output_data[o].a = get_elem(get_in_idx(o << 2));
+      output_data[o].b = get_elem(get_in_idx((o << 2) + 1));
+      output_data[o].c = get_elem(get_in_idx((o << 2) + 2));
+      output_data[o].d = get_elem(get_in_idx((o << 2) + 3));
+    }
+  } else if constexpr (HasSubByte2<T>::value) {
+    auto get_elem = [&](int64_t in_idx) {
+      return (in_idx & 1) == 0 ? input_data[in_idx >> 1].a
+                               : input_data[in_idx >> 1].b;
+    };
+    for (int64_t o = 0; o < num_elements >> 1; ++o) {
+      output_data[o].a = get_elem(get_in_idx(o << 1));
+      output_data[o].b = get_elem(get_in_idx((o << 1) + 1));
+    }
+  } else {
+    for (int64_t o = 0; o < num_elements; ++o) {
+      output_data[o] = input_data[get_in_idx(o)];
+    }
   }
 }
 

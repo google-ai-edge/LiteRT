@@ -17,7 +17,9 @@
 package com.google.ai.edge.litert
 
 /** Exception for various LiteRT API errors. */
+@UsedByNative("litert_jni_common.h")
 class LiteRtException(private val status: Status, message: String) : Exception(message) {
+  @UsedByNative("litert_jni_common.h")
   constructor(code: Int, message: String) : this(Status.fromCode(code), message)
 }
 
@@ -37,7 +39,8 @@ enum class Status(val code: Int) {
   ErrorWrongVersion(8),
   ErrorUnknown(9),
   ErrorAlreadyExists(10),
-  ErrorCancelled(11),
+  ErrorFailedPrecondition(11),
+  ErrorCancelled(100),
 
   // File and loading related errors.
   ErrorFileIO(500),

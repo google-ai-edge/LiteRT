@@ -31,10 +31,10 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "mlir/Transforms/DialectConversion.h"  // from @llvm-project
+#include "stablehlo/dialect/StablehloOps.h"  // from @stablehlo
 #include "tflite/converter/ir/tfl_ops.h"  // IWYU pragma: keep
 #include "tflite/converter/stablehlo/transforms/legalize_hlo_conversions/conv_util.h"
 #include "tflite/converter/stablehlo/transforms/legalize_hlo_conversions/op_util_common.h"
-#include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 
 namespace mlir::odml {
 
@@ -46,25 +46,6 @@ using ::llvm::ArrayRef;
 // support/legality checking
 //===----------------------------------------------------------------------===//
 
-bool IsShapeFullyStatic(ArrayRef<int64_t> shape) {
-  return llvm::all_of(shape, [](int64_t d) { return d >= 0; });
-}
-
-bool NonBatchDimsFullyStatic(ArrayRef<int64_t> shape) {
-  return IsShapeFullyStatic(shape.drop_front());
-}
-
-bool AreShapesFullyStatic(const ConvView& data) {
-  return IsShapeFullyStatic(data.InputShape()) &&
-         IsShapeFullyStatic(data.KernelShape()) &&
-         IsShapeFullyStatic(data.OutputShape());
-}
-
-bool InputOutputNonBatchDimsFullyStatic(const ConvView& data) {
-  return NonBatchDimsFullyStatic(data.InputShape()) &&
-         IsShapeFullyStatic(data.KernelShape()) &&
-         NonBatchDimsFullyStatic(data.OutputShape());
-}
 
 bool IsPaddingSupported(const ConvView& data) {
   return llvm::all_of(data.Padding(), [](const DimPadding& p) {
@@ -84,10 +65,10 @@ bool IsWindowReversalSupported(const ConvView& data) {
   return llvm::all_of(data.WindowReversal(), [](bool b) { return !b; });
 }
 
-// Determines if it is OK to leave given mhlo.convolution in the mhlo dialect.
-// Used externally to setup a ConversionTarget with dynamically legal
-// mhlo.convolution. Doubles as matching predicate during legalization.
-bool IsConvLegal(mhlo::ConvolutionOp op) {
+// Determines if it is OK to leave given stablehlo.convolution in the stablehlo
+// dialect. Used externally to setup a ConversionTarget with dynamically legal
+// stablehlo.convolution. Doubles as matching predicate during legalization.
+bool IsConvLegal(stablehlo::ConvolutionOp op) {
   const ConvView data(op);
 
   const bool supported_conv_type = IsStandardConv(data) ||
@@ -104,7 +85,7 @@ bool IsConvLegal(mhlo::ConvolutionOp op) {
 }
 
 //===----------------------------------------------------------------------===//
-// mhlo.convolution -> tfl
+// stablehlo.convolution -> tfl
 //===----------------------------------------------------------------------===//
 
 // Bias is a zero tensor of shape [output_channels].
@@ -117,18 +98,18 @@ arith::ConstantOp BuildEmptyBias(OpBuilder& b, Location loc,
   return arith::ConstantOp::create(b, loc, bias_const_data);
 }
 
-class LegalizeConv2D : public OpConversionPattern<mhlo::ConvolutionOp> {
+class LegalizeConv2D : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(
-      mhlo::ConvolutionOp op, OpAdaptor adaptor,
+      stablehlo::ConvolutionOp op, OpAdaptor adaptor,
       ConversionPatternRewriter& rewriter) const final;
 };
 
 LogicalResult LegalizeConv2D::matchAndRewrite(
-    mhlo::ConvolutionOp op, OpAdaptor adaptor,
+    stablehlo::ConvolutionOp op, OpAdaptor adaptor,
     ConversionPatternRewriter& rewriter) const {
-  // Parse mhlo.convolution attrs into cc types.
+  // Parse stablehlo.convolution attrs into cc types.
   const ConvView data(op);
 
   if (IsConvLegal(op) || !IsStandardConv(data) ||
@@ -156,7 +137,7 @@ LogicalResult LegalizeConv2D::matchAndRewrite(
   // padding
   //===-----
 
-  // Explicit and same padding should be handeled in upstream "prepare" phase.
+  // Explicit and same padding should be handled in upstream "prepare" phase.
   // Same padding will be fused in downstream "optimize" phase on tfl dialect.
   auto tfl_padding = rewriter.getStringAttr("VALID");
 
@@ -176,18 +157,19 @@ LogicalResult LegalizeConv2D::matchAndRewrite(
   return success();
 }
 
-class LegalizeConvDepthwise : public OpConversionPattern<mhlo::ConvolutionOp> {
+class LegalizeConvDepthwise
+    : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(
-      mhlo::ConvolutionOp op, OpAdaptor adaptor,
+      stablehlo::ConvolutionOp op, OpAdaptor adaptor,
       ConversionPatternRewriter& rewriter) const final;
 };
 
 LogicalResult LegalizeConvDepthwise::matchAndRewrite(
-    mhlo::ConvolutionOp op, OpAdaptor adaptor,
+    stablehlo::ConvolutionOp op, OpAdaptor adaptor,
     ConversionPatternRewriter& rewriter) const {
-  // Parse mhlo.convolution attrs into cc types.
+  // Parse stablehlo.convolution attrs into cc types.
   const ConvView data(op);
 
   if (IsConvLegal(op) || !IsDepthwiseConv(data)) {
@@ -244,18 +226,18 @@ LogicalResult LegalizeConvDepthwise::matchAndRewrite(
   return success();
 }
 
-class LegalizeConv3D : public OpConversionPattern<mhlo::ConvolutionOp> {
+class LegalizeConv3D : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(
-      mhlo::ConvolutionOp op, OpAdaptor adaptor,
+      stablehlo::ConvolutionOp op, OpAdaptor adaptor,
       ConversionPatternRewriter& rewriter) const final;
 };
 
 LogicalResult LegalizeConv3D::matchAndRewrite(
-    mhlo::ConvolutionOp op, OpAdaptor adaptor,
+    stablehlo::ConvolutionOp op, OpAdaptor adaptor,
     ConversionPatternRewriter& rewriter) const {
-  // Parse mhlo.convolution attrs into cc types.
+  // Parse stablehlo.convolution attrs into cc types.
   const ConvView data(op);
 
   if (IsConvLegal(op) || !IsStandardConv(data) ||
@@ -306,21 +288,21 @@ LogicalResult LegalizeConv3D::matchAndRewrite(
 }
 
 //===----------------------------------------------------------------------===//
-// mhlo.convolution -> TFL::ResizeBilinearOp
+// stablehlo.convolution -> TFL::ResizeBilinearOp
 //===----------------------------------------------------------------------===//
 
-// Convert a 2d mhlo.convolution op to a tfl.resize_bilinear
+// Convert a 2d stablehlo.convolution op to a tfl.resize_bilinear
 class ConvertNonTrivialConvToResizeBilinearOp
-    : public OpConversionPattern<mhlo::ConvolutionOp> {
+    : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(
-      mhlo::ConvolutionOp op, OpAdaptor adaptor,
+      stablehlo::ConvolutionOp op, OpAdaptor adaptor,
       ConversionPatternRewriter& rewriter) const final;
 };
 
 LogicalResult ConvertNonTrivialConvToResizeBilinearOp::matchAndRewrite(
-    mhlo::ConvolutionOp conv_op, OpAdaptor adaptor,
+    stablehlo::ConvolutionOp conv_op, OpAdaptor adaptor,
     ConversionPatternRewriter& rewriter) const {
   const ConvView data(conv_op);
   bool align_corners;
@@ -349,21 +331,21 @@ LogicalResult ConvertNonTrivialConvToResizeBilinearOp::matchAndRewrite(
 }
 
 //===----------------------------------------------------------------------===//
-// mhlo.convolution -> TFL::TransposeConv2dOp
+// stablehlo.convolution -> TFL::TransposeConv2dOp
 //===----------------------------------------------------------------------===//
 
-// Convert a 2d mhlo.convolution op to a tfl.transpose_conv2d
+// Convert a 2d stablehlo.convolution op to a tfl.transpose_conv2d
 class ConvertNonTrivialConvToTransposeConvOp
-    : public OpConversionPattern<mhlo::ConvolutionOp> {
+    : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(
-      mhlo::ConvolutionOp op, OpAdaptor adaptor,
+      stablehlo::ConvolutionOp op, OpAdaptor adaptor,
       ConversionPatternRewriter& rewriter) const final;
 };
 
 LogicalResult ConvertNonTrivialConvToTransposeConvOp::matchAndRewrite(
-    mhlo::ConvolutionOp op, OpAdaptor adaptor,
+    stablehlo::ConvolutionOp op, OpAdaptor adaptor,
     ConversionPatternRewriter& rewriter) const {
   const ConvView data(op);
 
@@ -386,7 +368,7 @@ LogicalResult ConvertNonTrivialConvToTransposeConvOp::matchAndRewrite(
   // strides
   //===-----
 
-  // TFL::TravsposeConv2D applies strides on LHS. strides == lhs_dilation
+  // TFL::TransposeConv2D applies strides on LHS. strides == lhs_dilation
   auto strides = data.InputDilations();
   auto tfl_h_stride = rewriter.getI32IntegerAttr(strides[0]);
   auto tfl_w_stride = rewriter.getI32IntegerAttr(strides[1]);
@@ -453,21 +435,21 @@ LogicalResult ConvertNonTrivialConvToTransposeConvOp::matchAndRewrite(
 
 //===----------------------------------------------------------------------===//
 
-class SliceDepthwiseTransposedConvolution
-    : public OpRewritePattern<mhlo::ConvolutionOp> {
+class SliceGroupedTransposedConvolution
+    : public OpRewritePattern<stablehlo::ConvolutionOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(mhlo::ConvolutionOp op,
+  LogicalResult matchAndRewrite(stablehlo::ConvolutionOp op,
                                 PatternRewriter& rewriter) const final;
 };
 
-// Pattern rewriter to match a depthwise transposed convolution and rewrite it
-// to depth-times slices of input and filter to perform the transposed
-// convolution on individual slices of tensors and concatenate the results of.
-// the convolutions. This is a. workaround because the TFLite runtime doesn't
-// support depthwise-transposed-conv op natively.
-LogicalResult SliceDepthwiseTransposedConvolution::matchAndRewrite(
-    mhlo::ConvolutionOp conv_op, PatternRewriter& rewriter) const {
+// Pattern rewriter to match a grouped (or depthwise) transposed convolution and
+// rewrite it to group-times slices of input and filter to perform the
+// transposed convolution on individual slices of tensors and concatenate the
+// results of the convolutions. This is a workaround because the TFLite runtime
+// doesn't support grouped or depthwise-transposed-conv op natively.
+LogicalResult SliceGroupedTransposedConvolution::matchAndRewrite(
+    stablehlo::ConvolutionOp conv_op, PatternRewriter& rewriter) const {
   const ConvView data(conv_op);
 
   //
@@ -478,8 +460,14 @@ LogicalResult SliceDepthwiseTransposedConvolution::matchAndRewrite(
                                        "Not a non-trivial convolution.");
   }
 
-  // These checks narrow down the support to depthwise transpose conv2d.
-  mhlo::ConvDimensionNumbersAttr dnums = conv_op.getDimensionNumbers();
+  if (!mlir::cast<ShapedType>(conv_op.getLhs().getType()).hasStaticShape() ||
+      !mlir::cast<ShapedType>(conv_op.getRhs().getType()).hasStaticShape() ||
+      !mlir::cast<ShapedType>(conv_op.getType()).hasStaticShape()) {
+    return rewriter.notifyMatchFailure(conv_op, "Requires static shapes.");
+  }
+
+  // These checks narrow down the support to grouped transpose conv2d.
+  stablehlo::ConvDimensionNumbersAttr dnums = conv_op.getDimensionNumbers();
   const int64_t input_feature_dimension = dnums.getInputFeatureDimension();
   const int64_t input_channels =
       mlir::cast<ShapedType>(conv_op.getLhs().getType())
@@ -496,64 +484,54 @@ LogicalResult SliceDepthwiseTransposedConvolution::matchAndRewrite(
       mlir::cast<ShapedType>(conv_op.getRhs().getType())
           .getDimSize(kernel_output_feature_dimension);
 
-  // To support a depthwise convolution, we need-
-  // 1. feature_group_count != 1 (except when input_channels==1)
-  // 2. feature_group_count == input_channels
-  // 3. kernel_input_channels == 1
-  // 4. kernel_output_channels % kernel_input_channels == 0
-  if (feature_group_count == 1) {
-    return rewriter.notifyMatchFailure(conv_op, "Not a depthwise convolution");
+  if (feature_group_count <= 1) {
+    return rewriter.notifyMatchFailure(conv_op,
+                                       "Not a grouped transposed convolution");
   }
 
-  if (input_channels != feature_group_count) {
+  if (input_channels % feature_group_count != 0) {
     return rewriter.notifyMatchFailure(
-        conv_op, "Not a detphwise transposed convolution");
+        conv_op, "Input channels not divisible by feature group count");
   }
+
+  const int64_t in_channels_per_group = input_channels / feature_group_count;
+  if (kernel_input_channels != in_channels_per_group) {
+    return rewriter.notifyMatchFailure(
+        conv_op,
+        "Kernel input channels does not match input channels per group");
+  }
+
+  if (kernel_output_channels % feature_group_count != 0) {
+    return rewriter.notifyMatchFailure(
+        conv_op, "Kernel output channels not divisible by feature group count");
+  }
+
+  const int64_t out_channels_per_group =
+      kernel_output_channels / feature_group_count;
 
   if (MatchWithResizeBilinearOp(data)) {
     return rewriter.notifyMatchFailure(
         conv_op, "Op will be legalized to ResizeBilinearOp");
   }
 
-  if ((kernel_output_channels % feature_group_count != 0) ||
-      (kernel_input_channels != 1)) {
-    return rewriter.notifyMatchFailure(
-        conv_op, "Not a supported detphwise transposed convolution");
-  }
-
-  // This needs to be checked because the TFLite runtime generated incorrect
-  // results for depthwise transpose convolutions with non-1 channel
-  // multiplier.
-  if ((kernel_output_channels / feature_group_count) != 1) {
-    return rewriter.notifyMatchFailure(
-        conv_op,
-        "Unsupported detphwise transpose convolution with non-1 channel "
-        "multiplier");
-  }
-
   // Slicing with dynamic offsets (helper method advised)
-  auto create_slice = [&](mlir::Value tensor, int64_t depth_idx,
+  auto create_slice = [&](mlir::Value tensor, int64_t group_idx,
                           int64_t channel_idx,
-                          bool is_kernel = false) -> mlir::Value {
+                          int64_t channels_per_group) -> mlir::Value {
     auto tensor_shape =
         mlir::cast<ShapedType>(tensor.getType()).getShape().vec();
 
-    // Calculate offsets based on depth_idx, channel_idx and tensor_shape
+    // Calculate offsets based on group_idx, channel_idx and tensor_shape
     llvm::SmallVector<int64_t> start_indices(tensor_shape.size(), 0);
     auto limit_indices = tensor_shape;
     const llvm::SmallVector<int64_t> strides(tensor_shape.size(), 1);
-    start_indices[channel_idx] = depth_idx;
-    if (is_kernel) {
-      // kernel can have a channel_multiplier that needs to be accounted for
-      limit_indices[channel_idx] =
-          depth_idx + (kernel_output_channels / feature_group_count);
-    } else {
-      limit_indices[channel_idx] = depth_idx + 1;
-    }
-    return mhlo::SliceOp::create(rewriter, conv_op.getLoc(), tensor,
-                                 rewriter.getI64TensorAttr(start_indices),
-                                 rewriter.getI64TensorAttr(limit_indices),
-                                 rewriter.getI64TensorAttr(strides));
+    start_indices[channel_idx] = group_idx * channels_per_group;
+    limit_indices[channel_idx] = (group_idx + 1) * channels_per_group;
+    return stablehlo::SliceOp::create(
+        rewriter, conv_op.getLoc(), tensor,
+        rewriter.getDenseI64ArrayAttr(start_indices),
+        rewriter.getDenseI64ArrayAttr(limit_indices),
+        rewriter.getDenseI64ArrayAttr(strides));
   };
 
   // Storage for smaller convolution results
@@ -561,21 +539,23 @@ LogicalResult SliceDepthwiseTransposedConvolution::matchAndRewrite(
 
   // Iterative Slicing and Convolutions
   for (int i = 0; i < feature_group_count; ++i) {
-    auto sliced_input =
-        create_slice(conv_op.getLhs(), i, input_feature_dimension);
-    auto sliced_kernel = create_slice(conv_op.getRhs(), i,
-                                      kernel_output_feature_dimension, true);
+    auto sliced_input = create_slice(
+        conv_op.getLhs(), i, input_feature_dimension, in_channels_per_group);
+    auto sliced_kernel =
+        create_slice(conv_op.getRhs(), i, kernel_output_feature_dimension,
+                     out_channels_per_group);
 
     // Calculate convolution output_type based on sliced_input and
     // sliced_kernel
     auto output_type = mlir::cast<ShapedType>(conv_op->getResult(0).getType());
     auto new_output_shape = output_type.getShape().vec();
-    new_output_shape[dnums.getOutputFeatureDimension()] /= feature_group_count;
+    new_output_shape[dnums.getOutputFeatureDimension()] =
+        out_channels_per_group;
     auto new_output_type =
         RankedTensorType::get(new_output_shape, output_type.getElementType());
 
     // Create a Smaller Convolution (Ensure compatibility)
-    auto conv_result = mhlo::ConvolutionOp::create(
+    auto conv_result = stablehlo::ConvolutionOp::create(
         rewriter, conv_op.getLoc(), new_output_type, sliced_input,
         sliced_kernel, conv_op.getWindowStridesAttr(), conv_op.getPaddingAttr(),
         conv_op.getLhsDilationAttr(), conv_op.getRhsDilationAttr(),
@@ -586,9 +566,9 @@ LogicalResult SliceDepthwiseTransposedConvolution::matchAndRewrite(
     conv_results.push_back(conv_result);
   }
 
-  auto final_output = mhlo::ConcatenateOp::create(
-      rewriter, conv_op.getLoc(), conv_results,
-      rewriter.getI64IntegerAttr(dnums.getOutputFeatureDimension()));
+  auto final_output =
+      stablehlo::ConcatenateOp::create(rewriter, conv_op.getLoc(), conv_results,
+                                       dnums.getOutputFeatureDimension());
   rewriter.replaceOp(conv_op, final_output.getResult());
   return success();
 }
@@ -597,10 +577,10 @@ LogicalResult SliceDepthwiseTransposedConvolution::matchAndRewrite(
 
 // Convert a 1-D convolution into a 2-D convolution (which TFL supports) so that
 // it can be rewritten by the pattern `Convert2DConvOp`.
-class Conv1DToConv2D : public OpRewritePattern<mhlo::ConvolutionOp> {
+class Conv1DToConv2D : public OpRewritePattern<stablehlo::ConvolutionOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(mhlo::ConvolutionOp op,
+  LogicalResult matchAndRewrite(stablehlo::ConvolutionOp op,
                                 PatternRewriter& rewriter) const final;
 };
 
@@ -645,7 +625,7 @@ std::tuple<llvm::SmallVector<int64_t>, int64_t, Layout> InsertTrivialSpatialDim(
                     Layout(new_dim1, new_dim2, new_spatials));
 }
 
-LogicalResult Conv1DToConv2D::matchAndRewrite(mhlo::ConvolutionOp op,
+LogicalResult Conv1DToConv2D::matchAndRewrite(stablehlo::ConvolutionOp op,
                                               PatternRewriter& rewriter) const {
   const ConvView view(op);
 
@@ -697,8 +677,7 @@ LogicalResult Conv1DToConv2D::matchAndRewrite(mhlo::ConvolutionOp op,
   llvm::SmallVector<int64_t, 2> strides_2d;
   strides_2d.push_back(view.Strides()[0]);
   strides_2d.push_back(1);
-  auto strides_2d_attr = DenseIntElementsAttr::get(
-      RankedTensorType::get({2}, rewriter.getI64Type()), strides_2d);
+  auto strides_2d_attr = rewriter.getDenseI64ArrayAttr(strides_2d);
 
   // Padding
   SmallVector<int64_t, 4> padding_2d;
@@ -714,22 +693,18 @@ LogicalResult Conv1DToConv2D::matchAndRewrite(mhlo::ConvolutionOp op,
   SmallVector<int64_t, 2> lhs_dilation_2d;
   lhs_dilation_2d.push_back(view.InputDilations()[0]);
   lhs_dilation_2d.push_back(1);
-  auto lhs_dilation_2d_attr = DenseIntElementsAttr::get(
-      RankedTensorType::get({2}, rewriter.getI64Type()), lhs_dilation_2d);
+  auto lhs_dilation_2d_attr = rewriter.getDenseI64ArrayAttr(lhs_dilation_2d);
 
   // RHS dilation
   SmallVector<int64_t, 2> rhs_dilation_2d;
   rhs_dilation_2d.push_back(view.KernelDilations()[0]);
   rhs_dilation_2d.push_back(1);
-  auto rhs_dilation_2d_attr = DenseIntElementsAttr::get(
-      RankedTensorType::get({2}, rewriter.getI64Type()), rhs_dilation_2d);
+  auto rhs_dilation_2d_attr = rewriter.getDenseI64ArrayAttr(rhs_dilation_2d);
 
-  auto window_reversal_2d_attr = DenseIntElementsAttr::get(
-      RankedTensorType::get({2}, rewriter.getIntegerType(1)),
-      SmallVector<bool>({false, false}));
+  auto window_reversal_2d_attr = rewriter.getDenseBoolArrayAttr({false, false});
 
   // New dnums.
-  auto dnums_2d = mhlo::ConvDimensionNumbersAttr::get(
+  auto dnums_2d = stablehlo::ConvDimensionNumbersAttr::get(
       rewriter.getContext(), lhs_new_layout.SpecialDim1(),
       lhs_new_layout.SpecialDim2(), lhs_new_layout.Spatials(),
       rhs_new_layout.SpecialDim1(), rhs_new_layout.SpecialDim2(),
@@ -740,7 +715,7 @@ LogicalResult Conv1DToConv2D::matchAndRewrite(mhlo::ConvolutionOp op,
   // Build 2-D convolution with reshaped output.
   //=-----
 
-  auto conv2d_op = mhlo::ConvolutionOp::create(
+  auto conv2d_op = stablehlo::ConvolutionOp::create(
       rewriter, op.getLoc(), out_new_type, new_lhs, new_rhs, strides_2d_attr,
       padding_2d_attr, lhs_dilation_2d_attr, rhs_dilation_2d_attr,
       window_reversal_2d_attr, dnums_2d, op.getFeatureGroupCount(),
@@ -761,11 +736,11 @@ void PopulateLegalizeConvPatterns(MLIRContext* ctx, RewritePatternSet& patterns,
   patterns.add<LegalizeConv2D, LegalizeConv3D, LegalizeConvDepthwise,
                ConvertNonTrivialConvToResizeBilinearOp,
                ConvertNonTrivialConvToTransposeConvOp>(ctx);
-  target.addDynamicallyLegalOp<mhlo::ConvolutionOp>(IsConvLegal);
+  target.addDynamicallyLegalOp<stablehlo::ConvolutionOp>(IsConvLegal);
 }
 
 void PopulatePrepareConvPatterns(MLIRContext* ctx,
                                  RewritePatternSet& patterns) {
-  patterns.add<Conv1DToConv2D, SliceDepthwiseTransposedConvolution>(ctx);
+  patterns.add<Conv1DToConv2D, SliceGroupedTransposedConvolution>(ctx);
 }
 }  // namespace mlir::odml

@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: Apache-2.0
+#
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
@@ -27,6 +31,34 @@ package(
 )
 
 cc_library(
+    name = "litert_arm_vulkan_ml_options",
+    srcs = ["litert_arm_vulkan_ml_options.cc"],
+    hdrs = ["litert_arm_vulkan_ml_options.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_helper",
+        "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
+        "//litert/core:litert_toml_parser",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "litert_arm_vulkan_ml_options_test",
+    srcs = ["litert_arm_vulkan_ml_options_test.cc"],
+    deps = [
+        ":litert_arm_vulkan_ml_options",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/cc/options:litert_arm_vulkan_ml_options",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "litert_cpu_options",
     srcs = ["litert_cpu_options.cc"],
     hdrs = ["litert_cpu_options.h"],
@@ -34,8 +66,7 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
+        "//litert/core:litert_options_encoder",
     ],
 )
 
@@ -46,7 +77,6 @@ cc_test(
         ":litert_cpu_options",
         "//litert/c:litert_common",
         "//litert/c:litert_opaque_options",
-        "//litert/cc:litert_macros",
         "//litert/test:matchers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings:string_view",
@@ -61,6 +91,10 @@ cc_library(
     deps = [
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
+        "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -87,11 +121,12 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_common",
+        "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
         "//litert/core:litert_toml_parser",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
-    # Keep the symbols in libLiteRt.dylib.
-    alwayslink = 1,
 )
 
 cc_test(
@@ -101,7 +136,6 @@ cc_test(
         ":litert_qualcomm_options",
         "//litert/c:litert_common",
         "//litert/c:litert_opaque_options",
-        "//litert/cc:litert_opaque_options",
         "//litert/cc/options:litert_qualcomm_options",
         "//litert/test:matchers",
         "@com_google_absl//absl/strings:string_view",
@@ -115,14 +149,20 @@ cc_library(
     name = "litert_google_tensor_options",
     srcs = ["litert_google_tensor_options.cc"],
     hdrs = ["litert_google_tensor_options.h"],
+    defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":litert_google_tensor_options_type",
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
         "//litert/core:litert_toml_parser",
+        "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -150,8 +190,8 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
         "//litert/core:litert_toml_parser",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -168,6 +208,7 @@ cc_library(
         "//litert/cc:litert_common",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
         "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -195,11 +236,10 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
         "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
-    # Keep the symbols in libLiteRtRuntimeCApi.dylib.
-    alwayslink = 1,
 )
 
 cc_test(
@@ -207,27 +247,70 @@ cc_test(
     srcs = ["litert_samsung_options_test.cc"],
     deps = [
         ":litert_samsung_options",
-        "//litert/c:litert_common",
         "//litert/test:matchers",
-        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
+)
+
+# APPLE COREAI #################################################################################
+
+cc_library(
+    name = "litert_apple_coreai_options",
+    srcs = ["litert_apple_coreai_options.cc"],
+    hdrs = ["litert_apple_coreai_options.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_helper",
+        "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
+        "//litert/core:litert_toml_parser",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "litert_apple_coreai_options_test",
+    srcs = ["litert_apple_coreai_options_test.cc"],
+    deps = [
+        ":litert_apple_coreai_options",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/test:matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+config_setting(
+    name = "litert_gpu_use_ir_model_true",
+    define_values = {"litert_gpu_use_ir_model": "true"},
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "litert_gpu_use_ir_model_false",
+    define_values = {"litert_gpu_use_ir_model": "false"},
+    visibility = ["//visibility:private"],
 )
 
 cc_library(
     name = "litert_gpu_options",
     srcs = ["litert_gpu_options.cc"],
     hdrs = ["litert_gpu_options.h"],
+    defines = select({
+        ":litert_gpu_use_ir_model_true": ["LITERT_GPU_USE_IR_MODEL=true"],
+        ":litert_gpu_use_ir_model_false": ["LITERT_GPU_USE_IR_MODEL=false"],
+        "//conditions:default": [],
+    }),
     deps = [
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
         "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
-    # Keep the symbols in libLiteRt.dylib.
-    alwayslink = 1,
 )
 
 cc_library(
@@ -238,11 +321,10 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
         "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
-    # Keep the symbols in libLiteRt.dylib.
-    alwayslink = 1,
 )
 
 cc_test(
@@ -252,7 +334,6 @@ cc_test(
         ":litert_webnn_options",
         "//litert/c:litert_common",
         "//litert/test:matchers",
-        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -264,9 +345,10 @@ cc_library(
     deps = [
         "//litert/c:litert_common",
         "//litert/c/internal:litert_options_helper",
+        "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
+        "@com_google_absl//absl/container:flat_hash_set",
     ],
-    # Keep the symbols in libLiteRt.dylib.
-    alwayslink = 1,
 )
 
 # copybara:uncomment_begin(google-only)
@@ -296,10 +378,8 @@ cc_test(
         ":litert_runtime_options",
         "//litert/c:litert_common",
         "//litert/c:litert_opaque_options",
-        "//litert/cc:litert_macros",
         "//litert/runtime:litert_runtime_options",
         "//litert/test:matchers",
-        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@tomlplusplus",
@@ -336,8 +416,41 @@ cc_test(
 filegroup(
     name = "options_headers",
     srcs = glob(["litert_*.h"]),
-    visibility = [
-        "//litert/c:__pkg__",
-        "//litert/cc:__pkg__",
-    ],
+    visibility = ["//litert/c:__pkg__"],
 )
+
+exports_files(glob(["litert_*.h"]))
+
+# Files that make up the LiteRT C++ SDK.
+#
+# lint IfChange(litert_cc_sdk_files)
+filegroup(
+    name = "litert_cc_sdk_files",
+    srcs = [
+        "litert_arm_vulkan_ml_options.cc",
+        "litert_arm_vulkan_ml_options.h",
+        "litert_compiler_options.cc",
+        "litert_compiler_options.h",
+        "litert_cpu_options.cc",
+        "litert_cpu_options.h",
+        "litert_google_tensor_options.cc",
+        "litert_google_tensor_options.h",
+        "litert_google_tensor_options_type.h",
+        "litert_gpu_options.cc",
+        "litert_gpu_options.h",
+        "litert_intel_openvino_options.cc",
+        "litert_intel_openvino_options.h",
+        "litert_mediatek_options.cc",
+        "litert_mediatek_options.h",
+        "litert_qualcomm_options.cc",
+        "litert_qualcomm_options.h",
+        "litert_runtime_options.cc",
+        "litert_runtime_options.h",
+        "litert_samsung_options.cc",
+        "litert_samsung_options.h",
+        "litert_webnn_options.cc",
+        "litert_webnn_options.h",
+    ],
+    visibility = ["//litert/cc_sdk:__pkg__"],
+)
+# lint ThenChange(litert/cc_sdk/litert_cc_sdk_hdrs.txt, litert/cc_sdk/litert_cc_sdk_srcs.txt)

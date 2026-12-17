@@ -64,10 +64,11 @@ target_link_libraries(qnn_manager
         absl::statusor
         absl::strings
         absl::str_format
+        qnn_backends
+        qnn_context_config_builder
+        qnn_wrappers
     PRIVATE
         qnn_saver_utils
-        qnn_backends
-        qnn_wrappers
 )
 
 # Context Binary Info library

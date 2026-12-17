@@ -17,28 +17,27 @@
 #include <optional>
 #include <string>
 
+#include "QnnTypes.h"  // from @qairt
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "litert/c/litert_common.h"
+#include "litert/cc/options/litert_qualcomm_options.h"
+#include "litert/vendors/qualcomm/common.h"
 #include "litert/vendors/qualcomm/core/common.h"
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
 #include "litert/vendors/qualcomm/core/utils/test_utils.h"
 #include "litert/vendors/qualcomm/tools/dump.h"
 
 namespace {
 
 using ::litert::qnn::QnnManager;
-using ::litert::qnn::SdkVersion;
 using ::litert::qnn::internal::Dump;
+using ::qnn::SdkVersion;
 using ::testing::HasSubstr;
 
 // NOTE: This tests that all of the dynamic loading works properly and
 // the QNN SDK instance can be properly initialized and destroyed.
 auto CreateQnnManager(const ::qnn::Options& options) {
-#if defined(__x86_64__) || defined(_M_X64)
-  return QnnManager::Create(options, {}, ::qnn::kSocInfos[8]);
-#else
   return QnnManager::Create(options);
-#endif
 }
 
 // Helper to get options based on target
@@ -54,6 +53,10 @@ std::optional<::qnn::Options> GetOptionsForTarget() {
   }
   if (::qnn::IsTestGpuBackend()) {
     options.SetBackendType(::qnn::BackendType::kGpuBackend);
+    return options;
+  }
+  if (::qnn::IsTestLpaiBackend()) {
+    options.SetBackendType(::qnn::BackendType::kLpaiBackend);
     return options;
   }
   return std::nullopt;
@@ -120,61 +123,6 @@ TEST(QnnManagerTest, GetSdkVersion) {
   EXPECT_NE(sdk_version, kInitSdkVersion);
 }
 
-struct SdkVersionTest : public ::testing::Test {
-  const SdkVersion v1_0_0{1, 0, 0};
-  const SdkVersion v1_0_1{1, 0, 1};
-  const SdkVersion v1_1_0{1, 1, 0};
-  const SdkVersion v2_0_0{2, 0, 0};
-};
-
-TEST_F(SdkVersionTest, HandlesEquality) {
-  SdkVersion v1_0_0_copy = v1_0_0;
-  EXPECT_EQ(v1_0_0, v1_0_0_copy);
-  EXPECT_NE(v1_0_0, v1_0_1);
-  EXPECT_NE(v1_0_0, v1_1_0);
-  EXPECT_NE(v1_0_0, v2_0_0);
-
-  EXPECT_TRUE(v1_0_0 == v1_0_0_copy);
-  EXPECT_FALSE(v1_0_0 == v1_0_1);
-
-  EXPECT_TRUE(v1_0_0 != v1_0_1);
-  EXPECT_FALSE(v1_0_0 != v1_0_0_copy);
-}
-
-TEST_F(SdkVersionTest, HandlesLessThan) {
-  EXPECT_LT(v1_0_0, v1_0_1);
-  EXPECT_LT(v1_0_1, v1_1_0);
-  EXPECT_LT(v1_1_0, v2_0_0);
-  EXPECT_FALSE(v1_0_0 < v1_0_0);
-  EXPECT_FALSE(v1_0_1 < v1_0_0);
-}
-
-TEST_F(SdkVersionTest, HandlesGreaterThan) {
-  EXPECT_GT(v1_0_1, v1_0_0);
-  EXPECT_GT(v1_1_0, v1_0_1);
-  EXPECT_GT(v2_0_0, v1_1_0);
-  EXPECT_FALSE(v1_0_0 > v1_0_0);
-  EXPECT_FALSE(v1_0_0 > v1_0_1);
-}
-
-TEST_F(SdkVersionTest, HandlesLessThanOrEqual) {
-  SdkVersion v1_0_0_copy = v1_0_0;
-  EXPECT_LE(v1_0_0, v1_0_0_copy);
-  EXPECT_LE(v1_0_0, v1_0_1);
-  EXPECT_LE(v1_0_1, v1_1_0);
-  EXPECT_LE(v1_1_0, v2_0_0);
-  EXPECT_FALSE(v1_0_1 <= v1_0_0);
-}
-
-TEST_F(SdkVersionTest, HandlesGreaterThanOrEqual) {
-  SdkVersion v1_0_0_copy = v1_0_0;
-  EXPECT_GE(v1_0_0, v1_0_0_copy);
-  EXPECT_GE(v1_0_1, v1_0_0);
-  EXPECT_GE(v1_1_0, v1_0_1);
-  EXPECT_GE(v2_0_0, v1_1_0);
-  EXPECT_FALSE(v1_0_0 >= v1_0_1);
-}
-
 TEST(QnnManagerTest, AdspLibraryPathNoDuplicate) {
   static constexpr char kAdsp[] = "ADSP_LIBRARY_PATH";
   const char* original_adsp_ptr = getenv(kAdsp);
@@ -199,6 +147,191 @@ TEST(QnnManagerTest, AdspLibraryPathNoDuplicate) {
   auto qnn2 = QnnManager::Create(options, "/another/path");
   new_adsp = getenv(kAdsp);
   EXPECT_STREQ(new_adsp, "/another/path;/my/path");
+
+  // Restore original value
+  if (original_adsp) {
+    setenv(kAdsp, original_adsp->c_str(), /*overwrite=*/1);
+  } else {
+    unsetenv(kAdsp);
+  }
+}
+
+TEST(InitQnnOptionsDlbcTest, HtpDlbcWeightsAlonePropagates) {
+  ::qnn::Options qnn_options;
+  qnn_options.SetEnableWeightSharing(false);
+  qnn_options.SetHtpDlbcWeights(true);
+  EXPECT_TRUE(qnn_options.GetHtpDlbcWeights());
+}
+
+TEST(InitQnnOptionsDlbcTest, WeightSharingAloneLeavesHtpDlbcDefault) {
+  ::qnn::Options qnn_options;
+  qnn_options.SetEnableWeightSharing(true);
+  EXPECT_TRUE(qnn_options.GetEnableWeightSharing());
+  EXPECT_FALSE(qnn_options.GetHtpDlbcWeights());
+}
+
+TEST(InitQnnOptionsDlbcTest,
+     WeightSharingDoesNotChangeDlbcOptionsRegardlessOfOrder) {
+  ::qnn::Options dlbc_first;
+  dlbc_first.SetHtpDlbc(true);
+  dlbc_first.SetHtpDlbcWeights(true);
+  dlbc_first.SetEnableWeightSharing(true);
+  EXPECT_TRUE(dlbc_first.GetHtpDlbc());
+  EXPECT_TRUE(dlbc_first.GetHtpDlbcWeights());
+
+  ::qnn::Options weight_sharing_first;
+  weight_sharing_first.SetEnableWeightSharing(true);
+  weight_sharing_first.SetHtpDlbc(true);
+  weight_sharing_first.SetHtpDlbcWeights(true);
+  EXPECT_TRUE(weight_sharing_first.GetHtpDlbc());
+  EXPECT_TRUE(weight_sharing_first.GetHtpDlbcWeights());
+}
+
+TEST(InitQnnOptionsDlbcTest, PublicHtpDlbcPropagates) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetHtpDlbc(true);
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+
+  EXPECT_TRUE(qnn_options.GetHtpDlbc());
+}
+
+TEST(InitQnnOptionsDlbcTest, PublicHtpDlbcWeightsPropagates) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetHtpDlbcWeights(true);
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+
+  EXPECT_TRUE(qnn_options.GetHtpDlbcWeights());
+}
+
+TEST(InitQnnOptionsDlbcTest, PublicWeightSharingPreservesHtpDlbcWeights) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetEnableWeightSharing(true);
+  qualcomm_options->SetHtpDlbcWeights(true);
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+
+  EXPECT_TRUE(qnn_options.GetEnableWeightSharing());
+  EXPECT_TRUE(qnn_options.GetHtpDlbcWeights());
+}
+
+TEST(InitQnnOptionsDlbcTest, PublicWeightSharingPreservesHtpDlbc) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetEnableWeightSharing(true);
+  qualcomm_options->SetHtpDlbc(true);
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+
+  EXPECT_TRUE(qnn_options.GetEnableWeightSharing());
+  EXPECT_TRUE(qnn_options.GetHtpDlbc());
+}
+
+TEST(InitQnnOptionsTest, PropagatesTensorDumpDir) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+  EXPECT_TRUE(qnn_options.GetTensorDumpDir().empty());
+
+  qualcomm_options->SetTensorDumpDir("/custom/tensors");
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+  EXPECT_EQ(qnn_options.GetTensorDumpDir(), "/custom/tensors");
+
+  qualcomm_options->SetTensorDumpDir("");
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+  EXPECT_TRUE(qnn_options.GetTensorDumpDir().empty());
+}
+
+TEST(InitQnnOptionsTest, PropagatesQnnLibDirAndDspSkelDir) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetQnnLibDir("/custom/qnn/lib/dir");
+  qualcomm_options->SetDspSkelDir("/custom/dsp/skel/dir");
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+
+  EXPECT_EQ(qnn_options.GetQnnLibDir(), "/custom/qnn/lib/dir");
+  EXPECT_EQ(qnn_options.GetDspSkelDir(), "/custom/dsp/skel/dir");
+}
+
+TEST(InitQnnOptionsTest, PropagatesWeightSharingChannelTileSize) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetHtpWeightSharingChannelTileSize(64);
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+
+  EXPECT_EQ(qnn_options.GetHtpWeightSharingChannelTileSize(), 64);
+}
+
+TEST(InitQnnOptionsTest, PropagatesHtpContextInitAcceleration) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetHtpContextInitAcceleration(true);
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+  EXPECT_TRUE(qnn_options.GetHtpContextInitAcceleration());
+}
+
+TEST(QnnManagerTest, AdspLibraryPathPrecedence) {
+  static constexpr char kAdsp[] = "ADSP_LIBRARY_PATH";
+  const char* original_adsp_ptr = getenv(kAdsp);
+  std::optional<std::string> original_adsp;
+  if (original_adsp_ptr) {
+    original_adsp = original_adsp_ptr;
+  }
+
+  // 1. When only shared_library_dir is passed, it sets ADSP_LIBRARY_PATH
+  unsetenv(kAdsp);
+  ::qnn::Options options1;
+  QnnManager::Create(options1, "/plugin/lib/dir");
+  EXPECT_STREQ(getenv(kAdsp), "/plugin/lib/dir");
+
+  // 2. When qnn_lib_dir is set, it overrides shared_library_dir for
+  // ADSP_LIBRARY_PATH
+  unsetenv(kAdsp);
+  ::qnn::Options options2;
+  options2.SetQnnLibDir("/qnn/host/lib");
+  QnnManager::Create(options2, "/plugin/lib/dir");
+  EXPECT_STREQ(getenv(kAdsp), "/qnn/host/lib");
+
+  // 3. When dsp_skel_dir is set, it overrides both qnn_lib_dir and
+  // shared_library_dir
+  unsetenv(kAdsp);
+  ::qnn::Options options3;
+  options3.SetQnnLibDir("/qnn/host/lib");
+  options3.SetDspSkelDir("/qnn/dsp/skel");
+  QnnManager::Create(options3, "/plugin/lib/dir");
+  EXPECT_STREQ(getenv(kAdsp), "/qnn/dsp/skel");
+
+  // 4. Non-destructive prepend when ADSP_LIBRARY_PATH already has paths
+  setenv(kAdsp, "/system/vendor/dsp", /*overwrite=*/1);
+  ::qnn::Options options4;
+  options4.SetDspSkelDir("/qnn/dsp/skel");
+  QnnManager::Create(options4);
+  EXPECT_STREQ(getenv(kAdsp), "/qnn/dsp/skel;/system/vendor/dsp");
 
   // Restore original value
   if (original_adsp) {

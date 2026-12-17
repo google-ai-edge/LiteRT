@@ -20,10 +20,10 @@ load("//litert/sdk_util:repo.bzl", "configurable_repo")
 def qairt():
     configurable_repo(
         name = "qairt",
-        build_file = "@//third_party/qairt:qairt.BUILD",
+        build_file = Label("//third_party/qairt:qairt.BUILD"),
         local_path_env = "LITERT_QAIRT_SDK",
-        strip_prefix = "qairt/2.47.0.260601",
-        url = "https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.47.0.260601/v2.47.0.260601.zip",
+        strip_prefix = "qairt/2.53.0.261127",
+        url = "https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.53.0.261127/v2.53.0.261127.zip",
         file_extension = "zip",
     )
 

@@ -19,6 +19,8 @@ and embedded devices. It enables on-device machine learning inference with low
 latency and a small binary size on Android, iOS, and other operating systems.
 """
 
+from __future__ import annotations
+
 import os
 import platform
 import sys
@@ -181,6 +183,20 @@ def _download_and_extract(
       raise SystemExit('Install SDK failed. Aborting installation.') from e
 
 
+def _download_litert_prebuilts(*unused_args):  # {{ LITERT_PREBUILTS_HELPER }}
+  raise NotImplementedError
+
+
+def _prebuilt_members() -> dict[str, str]:
+  if IS_LINUX and platform.machine() in ('x86_64', 'AMD64'):
+    return {
+        'linux_x86_64/libLiteRtCompilerPlugin_MediaTek.so': (
+            'ai_edge_litert_sdk_mediatek/vendors/mediatek/compiler/libLiteRtCompilerPlugin_MediaTek.so'
+        ),
+    }
+  return {}
+
+
 class CustomBuildPy(_build_py):
   """Command to replace import statements."""
 
@@ -193,6 +209,9 @@ class CustomBuildPy(_build_py):
       _download_and_extract(
           NEUROPILOT_URL, NEUROPILOT_CONTENT_DIR, NEUROPILOT_TARGET_DIR
       )
+    # LiteRT's own plugin/dispatch libraries are fetched even with
+    # SKIP_SDK_DOWNLOAD (which only skips the vendor SDK).
+    _download_litert_prebuilts(PACKAGE_VERSION, _prebuilt_members())
 
     super().run()
 
@@ -203,7 +222,7 @@ setuptools.setup(
     description='MediaTek NeuroPilot SDK for AI Edge LiteRT',
     long_description='MediaTek NeuroPilot SDK for AI Edge LiteRT.',
     long_description_content_type='text/markdown',
-    url='https://www.tensorflow.org/lite/',
+    url='https://developers.google.com/edge/litert',
     author='Google AI Edge Authors',
     author_email='packages@tensorflow.org',
     license='Apache 2.0',
@@ -217,10 +236,10 @@ setuptools.setup(
         'Intended Audience :: Science/Research',
         'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
         'Topic :: Scientific/Engineering',
         'Topic :: Scientific/Engineering :: Mathematics',
         'Topic :: Scientific/Engineering :: Artificial Intelligence',
@@ -230,6 +249,7 @@ setuptools.setup(
     ],
     packages=['ai_edge_litert_sdk_mediatek'],
     package_dir={'ai_edge_litert_sdk_mediatek': 'ai_edge_litert_sdk_mediatek'},
+    python_requires='>=3.11',
     # Use the custom command for the build_py step
     cmdclass={
         'build_py': CustomBuildPy,

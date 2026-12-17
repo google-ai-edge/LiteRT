@@ -411,6 +411,7 @@ class Interpreter:
       experimental_default_delegate_latest_features=False,
       experimental_compress_quantization_zero_points=False,
       experimental_disable_delegate_node_fusion=False,
+      experimental_force_delegate_node_profiling=False,
   ):
     """Constructor.
 
@@ -456,6 +457,9 @@ class Interpreter:
       experimental_disable_delegate_node_fusion: If true, node fusion
         (clustering) when partitioning delegated graphs is disabled, forcing
         single-operator delegated subsets. Default is False.
+      experimental_force_delegate_node_profiling: If true, force TFLite to
+        profile delegated nodes even if the delegate supports per-operator
+        internal profiling. Default is False.
 
     Raises:
       ValueError: If the interpreter was unable to create.
@@ -509,6 +513,7 @@ class Interpreter:
           experimental_default_delegate_latest_features,
           experimental_compress_quantization_zero_points,
           experimental_disable_delegate_node_fusion,
+          experimental_force_delegate_node_profiling,
       )
       if not self._interpreter:
         raise ValueError('Failed to open {}'.format(model_path))
@@ -534,6 +539,7 @@ class Interpreter:
           experimental_default_delegate_latest_features,
           experimental_compress_quantization_zero_points,
           experimental_disable_delegate_node_fusion,
+          experimental_force_delegate_node_profiling,
       )
     elif not model_content and not model_path:
       raise ValueError('`model_path` or `model_content` must be specified.')
@@ -733,6 +739,10 @@ class Interpreter:
   def get_input_details(self):
     """Gets model input tensor details.
 
+    The list order may differ from the argument order of the original
+    TensorFlow function. For models with signatures, use
+    `get_signature_runner()` to provide inputs by name.
+
     Returns:
       A list in which each item is a dictionary with details about
       an input tensor. Each dictionary contains the following fields
@@ -810,6 +820,10 @@ class Interpreter:
 
   def get_output_details(self):
     """Gets model output tensor details.
+
+    The list order may differ from the return order of the original TensorFlow
+    function or the output order in a model signature. For models with
+    signatures, use `get_signature_runner()` to access outputs by name.
 
     Returns:
       A list in which each item is a dictionary with details about

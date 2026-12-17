@@ -15,18 +15,26 @@
 #ifndef ODML_LITERT_LITERT_CC_LITERT_MACROS_H_
 #define ODML_LITERT_LITERT_CC_LITERT_MACROS_H_
 
+#if defined(_WIN32)
+#include <malloc.h>
+#ifndef alloca
+#define alloca _alloca
+#endif
+#endif  // defined(_WIN32)
+
 #include <cstdlib>
-#include <iostream>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 #ifndef LITERT_NO_ABSL
-#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#else
+#include <string_view>
 #endif  // LITERT_NO_ABSL
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -58,6 +66,13 @@
 /// @code
 /// LITERT_RETURN_IF_ERROR(expr) << "Failed while trying to ...";
 /// @endcode
+///
+/// The returned status can be replaced with `SetStatus()`.
+///
+/// @code
+/// LITERT_RETURN_IF_ERROR(expr).SetStatus(litert::Status::kErrorNotFound)
+///     << "Failed while trying to ...";
+/// @endcode
 #define LITERT_RETURN_IF_ERROR(...)                                       \
   LITERT_RETURN_IF_ERROR_SELECT_OVERLOAD(                                 \
       (__VA_ARGS__, LITERT_RETURN_IF_ERROR_2, LITERT_RETURN_IF_ERROR_1))( \
@@ -79,6 +94,28 @@
 ///
 /// @code
 /// LITERT_ASSIGN_OR_RETURN(decl, expr, _ << "Failed while trying to ...");
+/// @endcode
+///
+/// The builder can also replace the status that is returned with
+/// `SetStatus()`.
+///
+/// @code
+/// LITERT_ASSIGN_OR_RETURN(
+///     decl, expr,
+///     _.SetStatus(litert::Status::kErrorInvalidArgument)
+///         << "Failed while trying to ...");
+/// @endcode
+///
+/// To remap only specific errors, check the error being returned with
+/// `StatusValue()` (or `Message()`).
+///
+/// @code
+/// LITERT_ASSIGN_OR_RETURN(
+///     decl, expr,
+///     _.StatusValue() == litert::Status::kErrorCompilation
+///         ? _.SetStatus(litert::Status::kErrorInvalidArgument)
+///               << "The model can't be compiled."
+///         : _);
 /// @endcode
 #define LITERT_ASSIGN_OR_RETURN(DECL, ...)                                     \
   LITERT_ASSIGN_OR_RETURN_SELECT_OVERLOAD((DECL, __VA_ARGS__,                  \
@@ -191,13 +228,42 @@ class ErrorStatusBuilder {
 #endif
   }
 
+  /// @brief Returns the status of the error held by this builder.
+  ///
+  /// Together with `SetStatus()`, this lets the custom return value of
+  /// `LITERT_RETURN_IF_ERROR` and `LITERT_ASSIGN_OR_RETURN` remap specific
+  /// errors.
+  litert::Status StatusValue() const noexcept { return error_.StatusValue(); }
+
+  /// @brief Returns the message of the error held by this builder.
+  ///
+  /// The message doesn't include the data appended with the `<<` operator.
+  ///
+  /// @note The returned reference is invalidated by `SetStatus()`.
+  const std::string& Message() const noexcept { return error_.Message(); }
+
+  /// @brief Replaces the status of the error held by this builder.
+  ///
+  /// The error message and the data appended with the `<<` operator are kept.
+  ///
+  /// @note `litert::Status::kOk` should not be passed.
+  ErrorStatusBuilder& SetStatus(litert::Status status) {
+    LITERT_INTERNAL_DCHECK(status != litert::Status::kOk);
+    error_ = litert::Error::FromExistingMessage(status, error_.Message());
+    return *this;
+  }
+
   /// @brief Appends data to the error message.
   template <class T>
   ErrorStatusBuilder& operator<<(T&& val) {
     if (!extra_log_) {
-      extra_log_ = std::make_unique<std::stringstream>();
+      extra_log_ = std::make_unique<std::string>();
     }
-    *extra_log_ << static_cast<T&&>(val);
+#ifndef LITERT_NO_ABSL
+    absl::StrAppend(extra_log_.get(), std::forward<T>(val));
+#else  // LITERT_NO_ABSL
+    AppendToLog(*extra_log_, std::forward<T>(val));
+#endif  // LITERT_NO_ABSL
     return *this;
   }
 
@@ -263,9 +329,29 @@ class ErrorStatusBuilder {
 #endif  // LITERT_NO_ABSL
   std::string LogMessage() const;
 
+#ifdef LITERT_NO_ABSL
+  static void AppendToLog(std::string& dst, std::string_view val) {
+    dst.append(val.data(), val.size());
+  }
+  static void AppendToLog(std::string& dst, const char* val) {
+    if (val != nullptr) {
+      dst.append(val);
+    }
+  }
+  static void AppendToLog(std::string& dst, char val) { dst.push_back(val); }
+  template <
+      class T,
+      std::enable_if_t<std::is_arithmetic_v<std::decay_t<T>> &&
+                           !std::is_same_v<std::decay_t<T>, char>,
+                       int> = 0>
+  static void AppendToLog(std::string& dst, T val) {
+    dst += std::to_string(val);
+  }
+#endif  // LITERT_NO_ABSL
+
   litert::Error error_;
   litert::SourceLocation loc_;
-  std::unique_ptr<std::stringstream> extra_log_;
+  std::unique_ptr<std::string> extra_log_;
   LiteRtLogSeverity log_level_ = kLiteRtLogSeverityError;
 };
 
@@ -289,8 +375,12 @@ struct ErrorStatusBuilder::ErrorConversion<
 
 template <>
 struct ErrorStatusBuilder::ErrorConversion<LiteRtStatus> {
-  static constexpr bool IsError(const LiteRtStatus& value) {
-    return value != kLiteRtStatusOk;
+  static bool IsError(const LiteRtStatus& value) {
+    if (value == kLiteRtStatusOk) {
+      internal::expected_detail::ClearLastError();
+      return false;
+    }
+    return true;
   };
   static litert::Error AsError(LiteRtStatus value) {
     return litert::Error(ToStatus(value));
@@ -535,12 +625,13 @@ namespace litert {
 
 inline litert::Error ErrorStatusBuilder::ErrorConversion<absl::Status>::AsError(
     const absl::Status& value) {
-  return litert::Error(internal::macros_detail::ToLiteRtStatus(value.code()),
-                       std::string(value.message()));
+  return litert::Error::FromExistingMessage(
+      internal::macros_detail::ToLiteRtStatus(value.code()),
+      std::string(value.message()));
 }
 
 inline absl::Status ErrorStatusBuilder::ToAbslStatus() const noexcept {
-  switch (error_.StatusCC()) {
+  switch (error_.StatusValue()) {
     case Status::kOk:
       return absl::OkStatus();
     case Status::kErrorInvalidArgument:
@@ -565,6 +656,8 @@ inline absl::Status ErrorStatusBuilder::ToAbslStatus() const noexcept {
       return absl::UnknownError(LogMessage());
     case Status::kErrorAlreadyExists:
       return absl::AlreadyExistsError(LogMessage());
+    case Status::kErrorFailedPrecondition:
+      return absl::FailedPreconditionError(LogMessage());
     case Status::kErrorFileIO:
       return absl::UnavailableError(LogMessage());
     case Status::kErrorInvalidFlatbuffer:
@@ -619,16 +712,29 @@ inline std::string ErrorStatusBuilder::LogMessage() const {
     min_severity = kLiteRtLogSeverityVerbose;
   }
   if (log_level_ >= min_severity) {
-    std::stringstream sstr;
-    sstr << LiteRtGetLogSeverityName(log_level_) << ": [" << loc_.file_name()
-         << ':' << loc_.line() << ']';
+#ifndef LITERT_NO_ABSL
+    return absl::StrCat(
+        LiteRtGetLogSeverityName(log_level_), ": [", loc_.file_name(), ":",
+        loc_.line(), "]", extra_log_ ? " " : "",
+        extra_log_ ? absl::string_view(*extra_log_) : absl::string_view(),
+        error_.Message().empty() ? "" : "\n└ ", error_.Message());
+#else  // LITERT_NO_ABSL
+    std::string sstr = LiteRtGetLogSeverityName(log_level_);
+    sstr += ": [";
+    sstr += loc_.file_name();
+    sstr += ':';
+    sstr += std::to_string(loc_.line());
+    sstr += ']';
     if (extra_log_) {
-      sstr << ' ' << extra_log_->str();
+      sstr += ' ';
+      sstr += *extra_log_;
     }
     if (!error_.Message().empty()) {
-      sstr << "\n└ " << error_.Message();
+      sstr += "\n└ ";
+      sstr += error_.Message();
     }
-    return sstr.str();
+    return sstr;
+#endif  // LITERT_NO_ABSL
   }
   return "";
 }

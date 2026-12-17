@@ -25,19 +25,19 @@
 #include "litert/cc/litert_buffer_ref.h"
 #endif  // __ANDROID__
 
-#include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
-#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
-#include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
+#include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
-#include "litert/cc/internal/litert_handle.h"
+#include "litert/cc/litert_api_types.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_compiled_model.h"
 #include "litert/cc/litert_element_type.h"
@@ -49,156 +49,54 @@
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/litert_tensor_buffer_requirements.h"
-#include "litert/cc/options/litert_cpu_options.h"
-#include "litert/cc/options/litert_gpu_options.h"
-#include "litert/cc/options/litert_qualcomm_options.h"
+#include "litert/cc/options/litert_concrete_options_base.h"
+#include "litert/core/litert_options_encoder.h"
 #include "litert/kotlin/src/main/jni/litert_jni_common.h"
 #include "litert/kotlin/src/main/jni/litert_model_wrapper.h"
 
 namespace {
 
 using ::litert::CompiledModel;
-using ::litert::CpuOptions;
 using ::litert::ElementType;
 using ::litert::Environment;
 using ::litert::Expected;
-using ::litert::GpuOptions;
 using ::litert::Layout;
 using ::litert::Options;
-using ::litert::OwnHandle;
 using ::litert::RankedTensorType;
 using ::litert::TensorBuffer;
-using ::litert::Unexpected;
 using ::litert::jni::CompiledModelWrapper;
+using ::litert::jni::JniOptionsBuilder;
 using ::litert::jni::ThrowLiteRtException;
-using ::litert::qualcomm::QualcommOptions;
 
-// Keys for CPU options, the values should match the ones in Kotlin.
-enum CpuOptionsKey {
-  kNumThreads = 0,
-  kXnnPackFlags = 1,
-  kXnnPackWeightCachePath = 2,
-};
+class JniEncodedOpaqueOptions : public litert::ConcreteOptionsBase {
+ public:
+  JniEncodedOpaqueOptions(std::string identifier, std::string encoded_payload)
+      : identifier_(std::move(identifier)),
+        encoded_payload_(std::move(encoded_payload)) {}
 
-// Keys for GPU options, the values should match the ones in Kotlin.
-enum GpuOptionsKey {
-  kConstantTensorSharing = 0,
-  kInfiniteFloatCapping = 1,
-  kAllowSrcQuantizedFcConvOps = 2,
-  kPrecision = 3,
-  kBufferStorageType = 4,
-  kPreferTextureWeights = 5,
-  kSerializationDir = 6,
-  kModelCacheKey = 7,
-  kSerializeProgramCache = 8,
-  kSerializeExternalTensors = 9,
-  kExternalTensorsMode = 10,
-  kExternalTensorPattern = 11,
-  kBackend = 12,
-  kPriority = 13,
-  kNumStepsOfCommandBufferPreparations = 14,
-};
-
-// Keys for Qualcomm options, the values should match the ones in Kotlin.
-enum QualcommOptionsKey {
-  kLogLevel = 0,
-  kEnableWeightSharing = 3,
-  kDumpTensorIds = 4,
-  kUseConvHmx = 5,
-  kUseFoldRelu = 6,
-  kHtpPerformanceMode = 7,
-  kProfiling = 8,
-  kIrJsonDir = 9,
-  kDlcDir = 10,
-  kVtcmSize = 11,
-  kNumHvxThreads = 12,
-  kOptimizationLevel = 13,
-};
-
-// Precision for GPU options, the values should match the ones in Kotlin.
-enum Precision {
-  kPrecisionDefault = 0,
-  kPrecisionFp16 = 1,
-  kPrecisionFp32 = 2,
-};
-
-// Converts the precision string to LiteRtDelegatePrecision.
-GpuOptions::Precision ToGpuOptionsPrecision(const char* precision_str) {
-  auto precision = std::stoi(precision_str);
-  switch (precision) {
-    case kPrecisionFp16:
-      return GpuOptions::Precision::kFp16;
-    case kPrecisionFp32:
-      return GpuOptions::Precision::kFp32;
-    default:
-      return GpuOptions::Precision::kDefault;
+  LiteRtStatus GetOpaqueOptionsData(
+      const char** identifier, void** payload,
+      void (**payload_deleter)(void*)) const override {
+    if (identifier == nullptr || payload == nullptr ||
+        payload_deleter == nullptr) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    *identifier = identifier_.c_str();
+    litert::internal::MakeCStringPayload(encoded_payload_, payload,
+                                         payload_deleter);
+    return kLiteRtStatusOk;
   }
-}
 
-// Buffer storage type for GPU options, the values should match the ones in
-// Kotlin.
-enum BufferStorageType {
-  kBufferStorageTypeDefault = 0,
-  kBufferStorageTypeBuffer = 1,
-  kBufferStorageTypeTexture2D = 2,
+ private:
+  std::string identifier_;
+  std::string encoded_payload_;
 };
 
-// Converts the buffer storage type string to LiteRtDelegateBufferStorageType.
-GpuOptions::BufferStorageType ToGpuOptionsBufferStorageType(
-    const char* buffer_storage_type_str) {
-  auto type = std::stoi(buffer_storage_type_str);
-  switch (type) {
-    case kBufferStorageTypeBuffer:
-      return GpuOptions::BufferStorageType::kBuffer;
-    case kBufferStorageTypeTexture2D:
-      return GpuOptions::BufferStorageType::kTexture2D;
-    default:
-      return GpuOptions::BufferStorageType::kDefault;
-  }
-}
-
-// Backend for GPU options, the values should match the ones in Kotlin.
-enum Backend {
-  kBackendAutomatic = 0,
-  kBackendOpenCl = 1,
-  kBackendWebGpu = 2,  // No longer supported.
-  kBackendOpenGl = 3,
-};
-
-// Converts the backend string to GpuOptions::Backend.
-GpuOptions::Backend ToGpuOptionsBackend(const char* backend_str) {
-  auto backend = std::stoi(backend_str);
-  switch (backend) {
-    case kBackendOpenCl:
-      return GpuOptions::Backend::kOpenCl;
-    case kBackendOpenGl:
-      return GpuOptions::Backend::kOpenGl;
-    default:
-      return GpuOptions::Backend::kAutomatic;
-  }
-}
-
-// Priority for GPU options, the values should match the ones in Kotlin.
-enum Priority {
-  kPriorityDefault = 0,
-  kPriorityLow = 1,
-  kPriorityNormal = 2,
-  kPriorityHigh = 3,
-};
-
-// Converts the priority string to GpuOptions::Priority.
-GpuOptions::Priority ToGpuOptionsPriority(const char* priority_str) {
-  auto priority = std::stoi(priority_str);
-  switch (priority) {
-    case kPriorityLow:
-      return GpuOptions::Priority::kLow;
-    case kPriorityNormal:
-      return GpuOptions::Priority::kNormal;
-    case kPriorityHigh:
-      return GpuOptions::Priority::kHigh;
-    default:
-      return GpuOptions::Priority::kDefault;
-  }
+// Gets a JniOptionsBuilder from the given handle.
+JniOptionsBuilder& GetOptionsBuilder(jlong options_handle) {
+  auto* builder = reinterpret_cast<JniOptionsBuilder*>(options_handle);
+  LITERT_INTERNAL_CHECK(builder != nullptr);
+  return *builder;
 }
 
 // Gets a CompiledModel from the given handles.
@@ -206,247 +104,40 @@ CompiledModel& GetCompiledModel(jlong compiled_model_handle) {
   // Extract the actual compiled model from the wrapper
   auto* wrapper =
       reinterpret_cast<CompiledModelWrapper*>(compiled_model_handle);
-  ABSL_CHECK(wrapper != nullptr);
+  LITERT_INTERNAL_CHECK(wrapper != nullptr);
   return wrapper->compiled_model;
 }
 
-// Populates a CpuOptions from the given cpu options.
-// The number of given options must be greater than 0.
-Expected<void> PopulateCpuOptions(JNIEnv* env, CpuOptions& cpu_options,
-                                  jintArray cpu_options_keys,
-                                  jobjectArray cpu_options_values) {
-  AUTO_CLEANUP_JNI_INT_ARRAY(env, cpu_options_keys);
-  AUTO_CLEANUP_JNI_STRING_ARRAY(env, cpu_options_values);
-  auto cpu_options_keys_size = env->GetArrayLength(cpu_options_keys);
-  ABSL_CHECK(cpu_options_keys_size == cpu_options_values_size);
+enum class ResizeInputTensorMode { kStrict, kNonStrict };
 
-  for (int i = 0; i < cpu_options_keys_size; ++i) {
-    if (cpu_options_keys_array[i] == CpuOptionsKey::kNumThreads) {
-      LITERT_RETURN_IF_ERROR(
-          cpu_options.SetNumThreads(std::stoi(cpu_options_values_vector[i])));
-    } else if (cpu_options_keys_array[i] == CpuOptionsKey::kXnnPackFlags) {
-      LITERT_RETURN_IF_ERROR(
-          cpu_options.SetXNNPackFlags(std::stoi(cpu_options_values_vector[i])));
-    } else if (cpu_options_keys_array[i] ==
-               CpuOptionsKey::kXnnPackWeightCachePath) {
-      LITERT_RETURN_IF_ERROR(
-          cpu_options.SetXNNPackWeightCachePath(cpu_options_values_vector[i]));
-    } else {
-      LITERT_LOG(LITERT_ERROR, "Unknown CPU options key: %d.",
-                 cpu_options_keys_array[i]);
-    }
+void ResizeInputTensor(JNIEnv* env, jlong compiled_model_handle,
+                       jstring signature, jstring input_name,
+                       jintArray dimensions, ResizeInputTensorMode mode) {
+  auto& compiled_model = GetCompiledModel(compiled_model_handle);
+
+  AUTO_CLEANUP_JNI_STRING(env, signature);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
+  AUTO_CLEANUP_JNI_STRING(env, input_name);
+  LITERT_INTERNAL_CHECK(input_name_str != nullptr);
+  const auto dimensions_size = env->GetArrayLength(dimensions);
+  AUTO_CLEANUP_JNI_INT_ARRAY(env, dimensions);
+  auto dimensions_span = absl::MakeConstSpan(
+      reinterpret_cast<const int*>(dimensions_array), dimensions_size);
+
+  auto result = mode == ResizeInputTensorMode::kStrict
+                    ? compiled_model.ResizeInputTensor(
+                          signature_str, input_name_str, dimensions_span)
+                    : compiled_model.ResizeInputTensorNonStrict(
+                          signature_str, input_name_str, dimensions_span);
+  if (!result) {
+    LITERT_LOG(LITERT_ERROR, "Failed to resize input tensor: %s",
+               result.Error().Message().c_str());
+    ThrowLiteRtException(env, result.Error().Status(),
+                         result.Error().Message());
   }
-  return {};
 }
 
-// Populates a GpuOptions from the given gpu options.
-// The number of given options must be greater than 0.
-Expected<void> PopulateGpuOptions(JNIEnv* env, GpuOptions& gpu_options,
-                                  jintArray gpu_options_keys,
-                                  jobjectArray gpu_options_values) {
-  AUTO_CLEANUP_JNI_INT_ARRAY(env, gpu_options_keys);
-  AUTO_CLEANUP_JNI_STRING_ARRAY(env, gpu_options_values);
-  auto gpu_options_keys_size = env->GetArrayLength(gpu_options_keys);
-  ABSL_CHECK(gpu_options_keys_size == gpu_options_values_size);
-
-  LiteRtStatus status = kLiteRtStatusOk;
-  for (int i = 0; i < gpu_options_keys_size; ++i) {
-    switch (gpu_options_keys_array[i]) {
-      case GpuOptionsKey::kConstantTensorSharing:
-        status = gpu_options.EnableConstantTensorSharing(
-            strcmp(gpu_options_values_vector[i], "true") == 0);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options constantTensorSharing.");
-        }
-        break;
-      case GpuOptionsKey::kInfiniteFloatCapping:
-        status = gpu_options.EnableInfiniteFloatCapping(
-            strcmp(gpu_options_values_vector[i], "true") == 0);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options infiniteFloatCapping.");
-        }
-        break;
-      case GpuOptionsKey::kAllowSrcQuantizedFcConvOps:
-        status = gpu_options.EnableAllowSrcQuantizedFcConvOps(
-            strcmp(gpu_options_values_vector[i], "true") == 0);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(
-              status, "Failed to set GPU options allowSrcQuantizedFcConvOps.");
-        }
-        break;
-      case GpuOptionsKey::kPrecision:
-        LITERT_RETURN_IF_ERROR(gpu_options.SetPrecision(
-            ToGpuOptionsPrecision(gpu_options_values_vector[i])));
-        break;
-      case GpuOptionsKey::kBufferStorageType:
-        LITERT_RETURN_IF_ERROR(gpu_options.SetBufferStorageType(
-            ToGpuOptionsBufferStorageType(gpu_options_values_vector[i])));
-        break;
-      case GpuOptionsKey::kPreferTextureWeights:
-        status = gpu_options.SetPreferTextureWeights(
-            strcmp(gpu_options_values_vector[i], "true") == 0);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options preferTextureWeights.");
-        }
-        break;
-      case GpuOptionsKey::kSerializationDir:
-        status = gpu_options.SetSerializationDir(gpu_options_values_vector[i]);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options serializationDir.");
-        }
-        break;
-      case GpuOptionsKey::kModelCacheKey:
-        status = gpu_options.SetModelCacheKey(gpu_options_values_vector[i]);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status, "Failed to set GPU options modelCacheKey.");
-        }
-        break;
-      case GpuOptionsKey::kSerializeProgramCache:
-        status = gpu_options.SetSerializeProgramCache(
-            strcmp(gpu_options_values_vector[i], "true") == 0);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options serializeProgramCache.");
-        }
-        break;
-      case GpuOptionsKey::kSerializeExternalTensors:
-        status = gpu_options.SetSerializeExternalTensors(
-            strcmp(gpu_options_values_vector[i], "true") == 0);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(
-              status, "Failed to set GPU options serializeExternalTensors.");
-        }
-        break;
-      case GpuOptionsKey::kExternalTensorsMode:
-        status = gpu_options.EnableExternalTensorsMode(
-            strcmp(gpu_options_values_vector[i], "true") == 0);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options externalTensorsMode.");
-        }
-        break;
-      case GpuOptionsKey::kExternalTensorPattern:
-        status =
-            gpu_options.AddExternalTensorPattern(gpu_options_values_vector[i]);
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options externalTensorPattern.");
-        }
-        break;
-      case GpuOptionsKey::kBackend:
-        LITERT_RETURN_IF_ERROR(gpu_options.SetBackend(
-            ToGpuOptionsBackend(gpu_options_values_vector[i])));
-        break;
-      case GpuOptionsKey::kPriority:
-        LITERT_RETURN_IF_ERROR(gpu_options.SetPriority(
-            ToGpuOptionsPriority(gpu_options_values_vector[i])));
-        break;
-      case GpuOptionsKey::kNumStepsOfCommandBufferPreparations:
-        status = gpu_options.SetNumStepsOfCommandBufferPreparations(
-            std::stoi(gpu_options_values_vector[i]));
-        if (status != kLiteRtStatusOk) {
-          return Unexpected(status,
-                            "Failed to set GPU options "
-                            "numStepsOfCommandBufferPreparations.");
-        }
-        break;
-      default:
-        return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                          absl::StrCat("Unknown GPU options key: ",
-                                       gpu_options_keys_array[i]));
-    }
-  }
-  return {};
-}
-
-// Populates a QualcommOptions from the given qualcomm options.
-// The number of given options must be greater than 0.
-Expected<void> PopulateQualcommOptions(JNIEnv* env,
-                                       QualcommOptions& qualcomm_options,
-                                       jintArray qualcomm_options_keys,
-                                       jobjectArray qualcomm_options_values) {
-  AUTO_CLEANUP_JNI_INT_ARRAY(env, qualcomm_options_keys);
-  AUTO_CLEANUP_JNI_STRING_ARRAY(env, qualcomm_options_values);
-  auto qualcomm_options_keys_size = env->GetArrayLength(qualcomm_options_keys);
-  ABSL_CHECK(qualcomm_options_keys_size == qualcomm_options_values_size);
-
-  for (int i = 0; i < qualcomm_options_keys_size; ++i) {
-    switch (qualcomm_options_keys_array[i]) {
-      case QualcommOptionsKey::kLogLevel:
-        qualcomm_options.SetLogLevel(static_cast<QualcommOptions::LogLevel>(
-            std::stoi(qualcomm_options_values_vector[i])));
-        break;
-      case QualcommOptionsKey::kEnableWeightSharing:
-        qualcomm_options.SetEnableWeightSharing(
-            strcmp(qualcomm_options_values_vector[i], "true") == 0);
-        break;
-      case QualcommOptionsKey::kDumpTensorIds: {
-        std::vector<std::string> ids_str =
-            absl::StrSplit(qualcomm_options_values_vector[i], ',');
-        std::vector<std::int32_t> ids;
-        ids.reserve(ids_str.size());
-        for (const auto& id_str : ids_str) {
-          ids.push_back(std::stoi(id_str));
-        }
-        qualcomm_options.SetDumpTensorIds(ids);
-        break;
-      }
-      case QualcommOptionsKey::kUseConvHmx:
-        (qualcomm_options.SetUseConvHMX(
-            strcmp(qualcomm_options_values_vector[i], "true") == 0));
-        break;
-      case QualcommOptionsKey::kUseFoldRelu:
-        (qualcomm_options.SetUseFoldReLU(
-            strcmp(qualcomm_options_values_vector[i], "true") == 0));
-        break;
-      case QualcommOptionsKey::kHtpPerformanceMode:
-        qualcomm_options.SetHtpPerformanceMode(
-            static_cast<QualcommOptions::HtpPerformanceMode>(
-                std::stoi(qualcomm_options_values_vector[i])));
-        break;
-      case QualcommOptionsKey::kProfiling:
-        qualcomm_options.SetProfiling(static_cast<QualcommOptions::Profiling>(
-            std::stoi(qualcomm_options_values_vector[i])));
-        break;
-      case QualcommOptionsKey::kIrJsonDir:
-        qualcomm_options.SetIrJsonDir(qualcomm_options_values_vector[i]);
-        break;
-      case QualcommOptionsKey::kDlcDir:
-        qualcomm_options.SetDlcDir(qualcomm_options_values_vector[i]);
-        break;
-      case QualcommOptionsKey::kVtcmSize:
-        qualcomm_options.SetVtcmSize(
-            std::stoi(qualcomm_options_values_vector[i]));
-        break;
-      case QualcommOptionsKey::kNumHvxThreads:
-        qualcomm_options.SetNumHvxThreads(
-            std::stoi(qualcomm_options_values_vector[i]));
-        break;
-      case QualcommOptionsKey::kOptimizationLevel:
-        qualcomm_options.SetOptimizationLevel(
-            static_cast<QualcommOptions::OptimizationLevel>(
-                std::stoi(qualcomm_options_values_vector[i])));
-        break;
-      default:
-        return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                          absl::StrCat("Unknown Qualcomm options key: ",
-                                       qualcomm_options_keys_array[i]));
-    }
-  }
-  return {};
-}
-
-Expected<Options> CreateOptions(JNIEnv* env, jintArray accelerators,
-                                jintArray cpu_options_keys,
-                                jobjectArray cpu_options_values,
-                                jintArray gpu_options_keys,
-                                jobjectArray gpu_options_values,
-                                jintArray qualcomm_options_keys,
-                                jobjectArray qualcomm_options_values) {
+Expected<Options> CreateOptions(JNIEnv* env, jintArray accelerators) {
   int accelerators_size = env->GetArrayLength(accelerators);
   AUTO_CLEANUP_JNI_INT_ARRAY(env, accelerators);
   litert::HwAcceleratorSet acceleratorSet =
@@ -473,27 +164,6 @@ Expected<Options> CreateOptions(JNIEnv* env, jintArray accelerators,
   LITERT_ASSIGN_OR_RETURN(auto compilation_options, Options::Create());
   LITERT_RETURN_IF_ERROR(
       compilation_options.SetHardwareAccelerators(acceleratorSet));
-
-  if (env->GetArrayLength(cpu_options_keys) > 0) {
-    LITERT_ASSIGN_OR_RETURN(auto& cpu_options,
-                            compilation_options.GetCpuOptions());
-    LITERT_RETURN_IF_ERROR(PopulateCpuOptions(
-        env, cpu_options, cpu_options_keys, cpu_options_values));
-  }
-
-  if (env->GetArrayLength(gpu_options_keys) > 0) {
-    LITERT_ASSIGN_OR_RETURN(auto& gpu_options,
-                            compilation_options.GetGpuOptions());
-    LITERT_RETURN_IF_ERROR(PopulateGpuOptions(
-        env, gpu_options, gpu_options_keys, gpu_options_values));
-  }
-
-  if (env->GetArrayLength(qualcomm_options_keys) > 0) {
-    LITERT_ASSIGN_OR_RETURN(auto& qualcomm_options,
-                            compilation_options.GetQualcommOptions());
-    LITERT_RETURN_IF_ERROR(PopulateQualcommOptions(
-        env, qualcomm_options, qualcomm_options_keys, qualcomm_options_values));
-  }
   return std::move(compilation_options);
 }
 
@@ -584,13 +254,17 @@ jobject CreateJavaTensorBufferRequirements(
 jobject ToJavaElementType(JNIEnv* env, ElementType element_type) {
   jclass element_type_class =
       env->FindClass("com/google/ai/edge/litert/TensorType$ElementType");
-  ABSL_CHECK(element_type_class != nullptr)
-      << "Failed to find ElementType class.";
+  if (element_type_class == nullptr) {
+    LITERT_FATAL("Failed to find ElementType class.");
+  }
 
   std::string element_type_name;
   switch (element_type) {
     case ElementType::Int32:
       element_type_name = "INT";
+      break;
+    case ElementType::Int16:
+      element_type_name = "INT16";
       break;
     case ElementType::Float32:
       element_type_name = "FLOAT";
@@ -614,13 +288,15 @@ jobject ToJavaElementType(JNIEnv* env, ElementType element_type) {
   auto field_id = env->GetStaticFieldID(
       element_type_class, element_type_name.c_str(),
       "Lcom/google/ai/edge/litert/TensorType$ElementType;");
-  ABSL_CHECK(field_id != nullptr)
-      << "Failed to get field: " << element_type_name;
+  if (field_id == nullptr) {
+    LITERT_FATAL("Failed to get field: %s", element_type_name.c_str());
+  }
 
   auto java_element_type =
       env->GetStaticObjectField(element_type_class, field_id);
-  ABSL_CHECK(java_element_type != nullptr)
-      << "Failed to get element type: " << element_type_name;
+  if (java_element_type == nullptr) {
+    LITERT_FATAL("Failed to get element type: %s", element_type_name.c_str());
+  }
   return java_element_type;
 }
 
@@ -628,7 +304,9 @@ jobject ToJavaElementType(JNIEnv* env, ElementType element_type) {
 jobject ToJavaLayout(JNIEnv* env, const Layout& layout) {
   jclass layout_class =
       env->FindClass("com/google/ai/edge/litert/TensorType$Layout");
-  ABSL_CHECK(layout_class != nullptr) << "Failed to find Layout class.";
+  if (layout_class == nullptr) {
+    LITERT_FATAL("Failed to find Layout class.");
+  }
 
   auto dimensions = env->NewIntArray(layout.Dimensions().size());
   if (dimensions == nullptr) {
@@ -656,11 +334,15 @@ jobject ToJavaLayout(JNIEnv* env, const Layout& layout) {
                            strides_vector.data());
 
     auto constructor = env->GetMethodID(layout_class, "<init>", "([I[I)V");
-    ABSL_CHECK(constructor != nullptr) << "Failed to get constructor.";
+    if (constructor == nullptr) {
+      LITERT_FATAL("Failed to get constructor.");
+    }
     layout_obj = env->NewObject(layout_class, constructor, dimensions, strides);
   } else {
     auto constructor = env->GetMethodID(layout_class, "<init>", "([I)V");
-    ABSL_CHECK(constructor != nullptr) << "Failed to get constructor.";
+    if (constructor == nullptr) {
+      LITERT_FATAL("Failed to get constructor.");
+    }
     layout_obj = env->NewObject(layout_class, constructor, dimensions);
   }
   if (layout_obj == nullptr) {
@@ -678,8 +360,9 @@ jobject ToJavaTensorType(JNIEnv* env, const RankedTensorType& tensor_type) {
   auto layout = tensor_type.Layout();
   jclass tensor_type_class =
       env->FindClass("com/google/ai/edge/litert/TensorType");
-  ABSL_CHECK(tensor_type_class != nullptr)
-      << "Failed to find TensorType class.";
+  if (tensor_type_class == nullptr) {
+    LITERT_FATAL("Failed to find TensorType class.");
+  }
 
   auto java_element_type = ToJavaElementType(env, element_type);
   if (java_element_type == nullptr) {
@@ -696,7 +379,9 @@ jobject ToJavaTensorType(JNIEnv* env, const RankedTensorType& tensor_type) {
       tensor_type_class, "<init>",
       "(Lcom/google/ai/edge/litert/TensorType$ElementType;Lcom/google/ai/"
       "edge/litert/TensorType$Layout;)V");
-  ABSL_CHECK(constructor != nullptr) << "Failed to get constructor.";
+  if (constructor == nullptr) {
+    LITERT_FATAL("Failed to get constructor.");
+  }
   java_tensor_type = env->NewObject(tensor_type_class, constructor,
                                     java_element_type, java_layout);
   env->DeleteLocalRef(java_layout);
@@ -720,13 +405,10 @@ extern "C" {
 JNIEXPORT jlong JNICALL
 Java_com_google_ai_edge_litert_CompiledModel_nativeCreateFromAsset(
     JNIEnv* env, jclass clazz, jlong env_handle, jobject asset_manager,
-    jstring asset_name, jintArray accelerators, jintArray cpu_options_keys,
-    jobjectArray cpu_options_values, jintArray gpu_options_keys,
-    jobjectArray gpu_options_values, jintArray qualcomm_options_keys,
-    jobjectArray qualcomm_options_values) {
+    jstring asset_name, jlong options_handle) {
   auto am = AAssetManager_fromJava(env, asset_manager);
   AUTO_CLEANUP_JNI_STRING(env, asset_name);
-  ABSL_CHECK(asset_name_str != nullptr);
+  LITERT_INTERNAL_CHECK(asset_name_str != nullptr);
   auto model_asset = AAssetManager_open(am, asset_name_str, AASSET_MODE_BUFFER);
   if (model_asset == nullptr) {
     LITERT_LOG(LITERT_ERROR, "Failed to open asset: %s", asset_name_str);
@@ -735,27 +417,32 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeCreateFromAsset(
     return 0;
   }
 
-  auto buffer = litert::OwningBufferRef<uint8_t>(
-      reinterpret_cast<const uint8_t*>(AAsset_getBuffer(model_asset)),
-      AAsset_getLength(model_asset));
-  AAsset_close(model_asset);
-
-  auto litert_env = reinterpret_cast<Environment*>(env_handle);
-  ABSL_CHECK(litert_env != nullptr);
-
-  auto compilation_options = CreateOptions(
-      env, accelerators, cpu_options_keys, cpu_options_values, gpu_options_keys,
-      gpu_options_values, qualcomm_options_keys, qualcomm_options_values);
-  if (!compilation_options) {
-    LITERT_LOG(LITERT_ERROR, "Failed to create compilation options: %s",
-               compilation_options.Error().Message().c_str());
-    ThrowLiteRtException(env, compilation_options.Error().Status(),
-                         compilation_options.Error().Message());
+  const off_t asset_length = AAsset_getLength(model_asset);
+  if (asset_length <= 0) {
+    LITERT_LOG(LITERT_ERROR, "Asset '%s' is empty or invalid size: %ld",
+               asset_name_str, static_cast<long>(asset_length));
+    AAsset_close(model_asset);
+    ThrowLiteRtException(env, kLiteRtStatusErrorNotFound,
+                         "Empty or invalid asset.");
     return 0;
   }
 
+  litert::OwningBufferRef<uint8_t> buffer(static_cast<size_t>(asset_length));
+  int bytes_read = AAsset_read(model_asset, buffer.Data(), asset_length);
+  AAsset_close(model_asset);
+  if (bytes_read != asset_length) {
+    LITERT_LOG(LITERT_ERROR, "Failed to read full asset '%s'", asset_name_str);
+    ThrowLiteRtException(env, kLiteRtStatusErrorFileIO,
+                         "Failed to read asset data.");
+    return 0;
+  }
+
+  auto litert_env = reinterpret_cast<Environment*>(env_handle);
+  LITERT_INTERNAL_CHECK(litert_env != nullptr);
+  auto& builder = GetOptionsBuilder(options_handle);
+
   auto compiled_model =
-      CompiledModel::Create(*litert_env, buffer, *compilation_options);
+      CompiledModel::Create(*litert_env, buffer, builder.options);
   if (!compiled_model) {
     LITERT_LOG(LITERT_ERROR, "Failed to create compiled model: %s",
                compiled_model.Error().Message().c_str());
@@ -772,28 +459,17 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeCreateFromAsset(
 JNIEXPORT jlong JNICALL
 Java_com_google_ai_edge_litert_CompiledModel_nativeCreateFromFile(
     JNIEnv* env, jclass clazz, jlong env_handle, jstring file_path,
-    jintArray accelerators, jintArray cpu_options_keys,
-    jobjectArray cpu_options_values, jintArray gpu_options_keys,
-    jobjectArray gpu_options_values, jintArray qualcomm_options_keys,
-    jobjectArray qualcomm_options_values) {
+    jlong options_handle) {
   auto litert_env = reinterpret_cast<Environment*>(env_handle);
-  ABSL_CHECK(litert_env != nullptr);
-
-  auto compilation_options = CreateOptions(
-      env, accelerators, cpu_options_keys, cpu_options_values, gpu_options_keys,
-      gpu_options_values, qualcomm_options_keys, qualcomm_options_values);
-  if (!compilation_options) {
-    LITERT_LOG(LITERT_ERROR, "Failed to create compilation options: %s",
-               compilation_options.Error().Message().c_str());
-    ThrowLiteRtException(env, compilation_options.Error().Status(),
-                         compilation_options.Error().Message());
-    return 0;
-  }
+  LITERT_INTERNAL_CHECK(litert_env != nullptr);
+  auto& builder = GetOptionsBuilder(options_handle);
 
   AUTO_CLEANUP_JNI_STRING(env, file_path);
-  ABSL_CHECK(file_path_str != nullptr);
+  if (file_path_str == nullptr) {
+    LITERT_FATAL("Model file path is null.");
+  }
   auto compiled_model =
-      CompiledModel::Create(*litert_env, file_path_str, *compilation_options);
+      CompiledModel::Create(*litert_env, file_path_str, builder.options);
   if (!compiled_model) {
     LITERT_LOG(LITERT_ERROR, "Failed to create compiled model: %s",
                compiled_model.Error().Message().c_str());
@@ -807,15 +483,147 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeCreateFromFile(
 }
 
 JNIEXPORT jlong JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeCreateOptions(
+    JNIEnv* env, jclass clazz, jintArray accelerators) {
+  auto compilation_options = CreateOptions(env, accelerators);
+  if (!compilation_options) {
+    LITERT_LOG(LITERT_ERROR, "Failed to create compilation options: %s",
+               compilation_options.Error().Message().c_str());
+    ThrowLiteRtException(env, compilation_options.Error().Status(),
+                         compilation_options.Error().Message());
+    return 0;
+  }
+  auto* builder = new JniOptionsBuilder(std::move(*compilation_options));
+  return reinterpret_cast<jlong>(builder);
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeDestroyOptions(
+    JNIEnv* env, jclass clazz, jlong options_handle) {
+  delete reinterpret_cast<JniOptionsBuilder*>(options_handle);
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeWriteBoolOption(
+    JNIEnv* env, jclass clazz, jlong options_handle, jstring key,
+    jboolean value) {
+  auto& builder = GetOptionsBuilder(options_handle);
+  AUTO_CLEANUP_JNI_STRING(env, key);
+  if (key_str == nullptr) {
+    LITERT_FATAL("Option key is null.");
+  }
+  auto result = builder.encoder.EncodeBool(key_str, value == JNI_TRUE);
+  if (!result) {
+    ThrowLiteRtException(
+        env, result.Error().Status(),
+        absl::StrCat("Failed to write boolean option: ", key_str));
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeWriteIntOption(
+    JNIEnv* env, jclass clazz, jlong options_handle, jstring key, jlong value) {
+  auto& builder = GetOptionsBuilder(options_handle);
+  AUTO_CLEANUP_JNI_STRING(env, key);
+  if (key_str == nullptr) {
+    LITERT_FATAL("Option key is null.");
+  }
+  auto result = builder.encoder.EncodeInt(key_str, static_cast<int64_t>(value));
+  if (!result) {
+    ThrowLiteRtException(
+        env, result.Error().Status(),
+        absl::StrCat("Failed to write integer option: ", key_str));
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeWriteStringOption(
+    JNIEnv* env, jclass clazz, jlong options_handle, jstring key,
+    jstring value) {
+  auto& builder = GetOptionsBuilder(options_handle);
+  AUTO_CLEANUP_JNI_STRING(env, key);
+  if (key_str == nullptr) {
+    LITERT_FATAL("Option key is null.");
+  }
+  AUTO_CLEANUP_JNI_STRING(env, value);
+  if (value_str == nullptr) {
+    LITERT_FATAL("Option value is null.");
+  }
+  auto result = builder.encoder.EncodeString(key_str, value_str);
+  if (!result) {
+    ThrowLiteRtException(
+        env, result.Error().Status(),
+        absl::StrCat("Failed to write string option: ", key_str));
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeWriteStringArrayOption(
+    JNIEnv* env, jclass clazz, jlong options_handle, jstring key,
+    jobjectArray values) {
+  auto& builder = GetOptionsBuilder(options_handle);
+  AUTO_CLEANUP_JNI_STRING(env, key);
+  if (key_str == nullptr) {
+    LITERT_FATAL("Option key is null.");
+  }
+  AUTO_CLEANUP_JNI_STRING_ARRAY(env, values);
+  std::vector<absl::string_view> value_views;
+  value_views.reserve(values_size);
+  for (const char* item : values_vector) {
+    if (item == nullptr) {
+      LITERT_FATAL("Option array element is null.");
+    }
+    value_views.emplace_back(item);
+  }
+  auto result =
+      builder.encoder.EncodeStringArray(key_str, absl::MakeSpan(value_views));
+  if (!result) {
+    ThrowLiteRtException(
+        env, result.Error().Status(),
+        absl::StrCat("Failed to write string array option: ", key_str));
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeFlushOpaqueOptions(
+    JNIEnv* env, jclass clazz, jlong options_handle, jstring identifier) {
+  auto& builder = GetOptionsBuilder(options_handle);
+  if (builder.encoder.Empty()) {
+    return;
+  }
+  AUTO_CLEANUP_JNI_STRING(env, identifier);
+  if (identifier_str == nullptr) {
+    LITERT_FATAL("Opaque options identifier is null.");
+  }
+  std::string ident(identifier_str);
+  std::string encoded_payload = builder.encoder.Release();
+  auto result = builder.options.AddOpaqueOptions(
+      std::make_unique<JniEncodedOpaqueOptions>(std::move(ident),
+                                                std::move(encoded_payload)));
+  if (!result) {
+    ThrowLiteRtException(env, result.Error().Status(),
+                         result.Error().Message());
+  }
+}
+
+JNIEXPORT jlong JNICALL
 Java_com_google_ai_edge_litert_CompiledModel_nativeCreateInputBuffer(
     JNIEnv* env, jclass clazz, jlong compiled_model_handle, jstring signature,
     jstring input_name) {
   auto& compiled_model = GetCompiledModel(compiled_model_handle);
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  if (signature_str == nullptr) {
+    ThrowLiteRtException(env, kLiteRtStatusErrorInvalidArgument,
+                         "Signature is null.");
+    return 0;
+  }
   AUTO_CLEANUP_JNI_STRING(env, input_name);
-  ABSL_CHECK(input_name_str != nullptr);
+  if (input_name_str == nullptr) {
+    ThrowLiteRtException(env, kLiteRtStatusErrorInvalidArgument,
+                         "Input name is null.");
+    return 0;
+  }
   auto tensor_buffer =
       compiled_model.CreateInputBuffer(signature_str, input_name_str);
   if (!tensor_buffer) {
@@ -836,9 +644,9 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeGetInputBufferRequirements(
   auto& compiled_model = GetCompiledModel(compiled_model_handle);
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
   AUTO_CLEANUP_JNI_STRING(env, input_name);
-  ABSL_CHECK(input_name_str != nullptr);
+  LITERT_INTERNAL_CHECK(input_name_str != nullptr);
   auto requirements =
       compiled_model.GetInputBufferRequirements(signature_str, input_name_str);
   if (!requirements) {
@@ -858,9 +666,9 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeCreateOutputBuffer(
   auto& compiled_model = GetCompiledModel(compiled_model_handle);
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
   AUTO_CLEANUP_JNI_STRING(env, output_name);
-  ABSL_CHECK(output_name_str != nullptr);
+  LITERT_INTERNAL_CHECK(output_name_str != nullptr);
   auto tensor_buffer =
       compiled_model.CreateOutputBuffer(signature_str, output_name_str);
   if (!tensor_buffer) {
@@ -881,9 +689,9 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeGetOutputBufferRequirements(
   auto& compiled_model = GetCompiledModel(compiled_model_handle);
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
   AUTO_CLEANUP_JNI_STRING(env, output_name);
-  ABSL_CHECK(output_name_str != nullptr);
+  LITERT_INTERNAL_CHECK(output_name_str != nullptr);
   auto requirements = compiled_model.GetOutputBufferRequirements(
       signature_str, output_name_str);
   if (!requirements) {
@@ -894,6 +702,22 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeGetOutputBufferRequirements(
     return nullptr;
   }
   return CreateJavaTensorBufferRequirements(env, *requirements);
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeResizeInputTensor(
+    JNIEnv* env, jclass clazz, jlong compiled_model_handle, jstring signature,
+    jstring input_name, jintArray dimensions) {
+  ResizeInputTensor(env, compiled_model_handle, signature, input_name,
+                    dimensions, ResizeInputTensorMode::kStrict);
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeResizeInputTensorNonStrict(
+    JNIEnv* env, jclass clazz, jlong compiled_model_handle, jstring signature,
+    jstring input_name, jintArray dimensions) {
+  ResizeInputTensor(env, compiled_model_handle, signature, input_name,
+                    dimensions, ResizeInputTensorMode::kNonStrict);
 }
 
 JNIEXPORT jlongArray JNICALL
@@ -929,7 +753,7 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeCreateInputBuffersBySignature
   auto& compiled_model = GetCompiledModel(compiled_model_handle);
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
   auto tensor_buffers = compiled_model.CreateInputBuffers(signature_str);
   if (!tensor_buffers) {
     LITERT_LOG(LITERT_ERROR, "Failed to create input buffers: %s",
@@ -984,7 +808,7 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeCreateOutputBuffersBySignatur
   auto& compiled_model = GetCompiledModel(compiled_model_handle);
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
   auto tensor_buffers = compiled_model.CreateOutputBuffers(signature_str);
   if (!tensor_buffers) {
     LITERT_LOG(LITERT_ERROR, "Failed to create output buffers: %s",
@@ -1099,7 +923,7 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeRunBySignature(
   }
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
   auto result = compiled_model.Run(signature_str, input_buffer_vector,
                                    output_buffer_vector);
   if (!result) {
@@ -1115,12 +939,12 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeRunBySignatureWithMap(
     JNIEnv* env, jclass clazz, jlong compiled_model_handle, jstring signature,
     jobjectArray input_keys, jlongArray input_buffers, jobjectArray output_keys,
     jlongArray output_buffers) {
-  ABSL_CHECK_EQ(env->GetArrayLength(input_keys),
-                env->GetArrayLength(input_buffers))
-      << "Number of input keys and buffers do not match.";
-  ABSL_CHECK_EQ(env->GetArrayLength(output_keys),
-                env->GetArrayLength(output_buffers))
-      << "Number of output keys and buffers do not match.";
+  if (env->GetArrayLength(input_keys) != env->GetArrayLength(input_buffers)) {
+    LITERT_FATAL("Number of input keys and buffers do not match.");
+  }
+  if (env->GetArrayLength(output_keys) != env->GetArrayLength(output_buffers)) {
+    LITERT_FATAL("Number of output keys and buffers do not match.");
+  }
 
   AUTO_CLEANUP_JNI_STRING_ARRAY(env, input_keys);
   absl::flat_hash_map<absl::string_view, litert::TensorBuffer> input_buffer_map;
@@ -1137,7 +961,7 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeRunBySignatureWithMap(
                            input_buffer.Error().Message());
       return;
     }
-    input_buffer_map[key] = std::move(*input_buffer);
+    input_buffer_map.try_emplace(key, std::move(*input_buffer));
   }
 
   AUTO_CLEANUP_JNI_STRING_ARRAY(env, output_keys);
@@ -1156,11 +980,11 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeRunBySignatureWithMap(
                            output_buffer.Error().Message());
       return;
     }
-    output_buffer_map[key] = std::move(*output_buffer);
+    output_buffer_map.try_emplace(key, std::move(*output_buffer));
   }
 
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature_str != nullptr);
+  LITERT_INTERNAL_CHECK(signature_str != nullptr);
   auto& compiled_model = GetCompiledModel(compiled_model_handle);
   auto result =
       compiled_model.Run(signature_str, input_buffer_map, output_buffer_map);
@@ -1178,9 +1002,9 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeGetInputTensorType(
     jstring signature) {
   auto& compiled_model = GetCompiledModel(handle);
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature != nullptr);
+  LITERT_INTERNAL_CHECK(signature != nullptr);
   AUTO_CLEANUP_JNI_STRING(env, input_name);
-  ABSL_CHECK(input_name != nullptr);
+  LITERT_INTERNAL_CHECK(input_name != nullptr);
   auto tensor_type =
       compiled_model.GetInputTensorType(signature_str, input_name_str);
   if (!tensor_type) {
@@ -1199,9 +1023,9 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeGetOutputTensorType(
     jstring signature) {
   auto& compiled_model = GetCompiledModel(handle);
   AUTO_CLEANUP_JNI_STRING(env, signature);
-  ABSL_CHECK(signature != nullptr);
+  LITERT_INTERNAL_CHECK(signature != nullptr);
   AUTO_CLEANUP_JNI_STRING(env, output_name);
-  ABSL_CHECK(output_name != nullptr);
+  LITERT_INTERNAL_CHECK(output_name != nullptr);
   auto tensor_type =
       compiled_model.GetOutputTensorType(signature_str, output_name_str);
   if (!tensor_type) {
@@ -1212,6 +1036,45 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeGetOutputTensorType(
     return nullptr;
   }
   return ToJavaTensorType(env, *tensor_type);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeGetLastInferenceDurationNanoseconds(
+    JNIEnv* env, jclass clazz, jlong compiled_model_handle) {
+  auto& compiled_model = GetCompiledModel(compiled_model_handle);
+  auto duration = compiled_model.LastInferenceDurationNanoseconds();
+  if (!duration) {
+    LITERT_LOG(LITERT_ERROR, "Failed to get last inference duration: %s",
+               duration.Error().Message().c_str());
+    return -1;
+  }
+  return *duration;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeIsFullyAccelerated(
+    JNIEnv* env, jclass clazz, jlong compiled_model_handle) {
+  auto& compiled_model = GetCompiledModel(compiled_model_handle);
+  auto fully_accelerated = compiled_model.IsFullyAccelerated();
+  if (!fully_accelerated) {
+    ThrowLiteRtException(env, fully_accelerated.Error().Status(),
+                         fully_accelerated.Error().Message());
+    return JNI_FALSE;
+  }
+  return *fully_accelerated ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeIsNonCpuFullyAccelerated(
+    JNIEnv* env, jclass clazz, jlong compiled_model_handle) {
+  auto& compiled_model = GetCompiledModel(compiled_model_handle);
+  auto fully_accelerated = compiled_model.IsNonCpuFullyAccelerated();
+  if (!fully_accelerated) {
+    ThrowLiteRtException(env, fully_accelerated.Error().Status(),
+                         fully_accelerated.Error().Message());
+    return JNI_FALSE;
+  }
+  return *fully_accelerated ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

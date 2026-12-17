@@ -28,6 +28,7 @@
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_gl_types.h"
 #include "litert/c/litert_layout.h"
 #include "litert/c/litert_model_types.h"
@@ -112,6 +113,13 @@ class LiteRtTensorBufferT {
       const LiteRtRankedTensorType& tensor_type, size_t buffer_size,
       size_t alignment);
 
+  // Wraps an existing handle as a custom tensor buffer of `buffer_type`, via
+  // that type's registered import_func. The buffer does not own the handle.
+  static litert::Expected<Ptr> CreateFromCustomHandle(
+      LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
+      LiteRtTensorBufferType buffer_type, HwMemoryHandle handle,
+      size_t buffer_size);
+
 #if LITERT_HAS_OPENCL_SUPPORT
   static litert::Expected<Ptr> CreateFromOpenClMemory(
       LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
@@ -191,10 +199,7 @@ class LiteRtTensorBufferT {
   // positive, returns false.  When the count reaches zero, returns
   // true.
   bool Unref() const {
-    if (ref_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      return true;
-    }
-    return false;
+    return ref_.fetch_sub(1, std::memory_order_acq_rel) == 1;
   }
 
   // Gets the current reference count.
@@ -312,6 +317,7 @@ class LiteRtTensorBufferT {
   absl::flat_hash_map<LiteRtTensorBufferType, BufferVariant>
       memory_backed_buffers_;
   bool is_locked_ = false;
+  LiteRtTensorBufferLockMode lock_mode_;
 };
 
 #endif  // ODML_LITERT_LITERT_RUNTIME_TENSOR_BUFFER_H_

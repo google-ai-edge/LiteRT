@@ -13,6 +13,7 @@
 # limitations under the License.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -55,7 +56,11 @@ cc_library(
     srcs = ["registration_helper.cc"],
     hdrs = ["registration_helper.h"],
     deps = [
+        ":accelerator_implementation_helper",
         "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_accelerator_def",
         "//litert/c/internal:litert_accelerator_registration",
         "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
@@ -68,6 +73,28 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "registration_helper_test",
+    srcs = ["registration_helper_test.cc"],
+    deps = [
+        ":registration_helper",
+        "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
+        "//litert/c:litert_environment_options",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_accelerator_def",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_tensor_buffer_registry",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_expected",
+        "//litert/core:environment",
+        "//litert/runtime:tensor_buffer",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "cpu_registry",
     srcs = ["cpu_registry.cc"],
@@ -77,17 +104,27 @@ cc_library(
         "//conditions:default": [
             "-DLITERT_USE_XNNPACK",
         ],
+    }) + select({
+        "//litert/build_common:litert_enable_ynnpack": [
+            "-DLITERT_HAS_YNNPACK",
+        ],
+        "//conditions:default": [],
     }),
     deps = [
+        ":registration_helper",
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_accelerator_def",
         "//litert/c/internal:litert_logging",
     ] + select({
         "//litert/build_common:litert_disable_cpu": [],
         "//conditions:default": [
-            ":registration_helper",
-            "//litert/c/internal:litert_accelerator_def",
             "//litert/runtime/accelerators/xnnpack:xnnpack_accelerator",
         ],
+    }) + select({
+        "//litert/build_common:litert_enable_ynnpack": [
+            "//litert/runtime/accelerators/ynnpack:ynnpack_accelerator",
+        ],
+        "//conditions:default": [],
     }),
 )
 
@@ -124,8 +161,12 @@ cc_library(
     deps = [
         "//litert/c:litert_common",
         "//litert/c/internal:litert_logging",
-        "//litert/runtime/accelerators/dispatch:dispatch_accelerator",
-    ],
+    ] + select({
+        "//litert/build_common:build_include_npu_enabled": [
+            "//litert/runtime/accelerators/dispatch:dispatch_accelerator",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_library(

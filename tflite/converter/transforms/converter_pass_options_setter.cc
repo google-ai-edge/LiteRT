@@ -15,13 +15,13 @@ limitations under the License.
 
 #include "tflite/converter/transforms/converter_pass_options_setter.h"
 
+#include "tflite/converter/transforms/large_constant_fold_pass_options.h"
 #include "tflite/converter/transforms/optimize_broadcast_like_pass_options.h"
 #include "tflite/converter/transforms/optimize_pass_options.h"
 #include "tflite/converter/transforms/pass_options.h"
 #include "tflite/converter/transforms/variable_freezing_pipeline_options.h"
 
-namespace mlir {
-namespace TFL {
+namespace mlir::TFL {
 
 void ConverterPassOptionsSetter::SetOptions(
     OptimizePassOptions& options) const {
@@ -42,5 +42,9 @@ void ConverterPassOptionsSetter::SetOptions(
 
 void ConverterPassOptionsSetter::SetOptions(EmptyPassOptions& options) const {}
 
-}  // namespace TFL
-}  // namespace mlir
+void ConverterPassOptionsSetter::SetOptions(
+    LargeConstantFoldPassOptions& options) const {
+  options.fold_fp16_resource_casts = pass_config_.fold_fp16_resource_casts;
+}
+
+}  // namespace mlir::TFL

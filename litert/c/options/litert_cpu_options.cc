@@ -15,20 +15,18 @@
 #include "litert/c/options/litert_cpu_options.h"
 
 #include <stdint.h>
-#include <string.h>  // NOLINT: To use strdup in some environments.
 
-#include <cstdlib>
 #include <optional>
 #include <string>
 
-#include "absl/strings/str_cat.h"  // from @com_google_absl
-#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/core/litert_options_encoder.h"
 
 struct LrtCpuOptions {
   std::optional<LiteRtCpuKernelMode> kernel_mode;
+  std::optional<bool> enable_ynnpack;
   std::optional<int32_t> num_threads;
   std::optional<uint32_t> flags;
   std::optional<std::string> weight_cache_file_path;
@@ -40,7 +38,7 @@ namespace {
 
 bool IsValidCpuKernelMode(LiteRtCpuKernelMode mode) {
   switch (mode) {
-    case kLiteRtCpuKernelModeXnnpack:
+    case kLiteRtCpuKernelModeDelegate:
     case kLiteRtCpuKernelModeBuiltin:
     case kLiteRtCpuKernelModeReference:
       return true;
@@ -50,8 +48,8 @@ bool IsValidCpuKernelMode(LiteRtCpuKernelMode mode) {
 
 const char* CpuKernelModeToString(LiteRtCpuKernelMode mode) {
   switch (mode) {
-    case kLiteRtCpuKernelModeXnnpack:
-      return "xnnpack";
+    case kLiteRtCpuKernelModeDelegate:
+      return "delegate";
     case kLiteRtCpuKernelModeBuiltin:
       return "builtin";
     case kLiteRtCpuKernelModeReference:
@@ -83,46 +81,46 @@ LiteRtStatus LrtGetOpaqueCpuOptionsData(const LrtCpuOptions* options,
   LITERT_ENSURE(payload_deleter != nullptr, kLiteRtStatusErrorInvalidArgument,
                 "payload_deleter is null.");
 
-  std::string toml_data;
+  litert::internal::OptionsEncoder encoder;
   if (options->kernel_mode.has_value()) {
-    absl::StrAppend(
-        &toml_data,
-        absl::StrFormat("kernel_mode = \"%s\"\n",
-                        CpuKernelModeToString(*options->kernel_mode)));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "kernel_mode", CpuKernelModeToString(*options->kernel_mode)));
+  }
+  if (options->enable_ynnpack.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("enable_ynnpack", *options->enable_ynnpack));
   }
   if (options->num_threads.has_value()) {
-    absl::StrAppend(&toml_data, absl::StrFormat("num_threads = %d\n",
-                                                *options->num_threads));
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeInt("num_threads", *options->num_threads));
   }
   if (options->flags.has_value()) {
-    absl::StrAppend(&toml_data,
-                    absl::StrFormat("flags = %u\n", *options->flags));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt("flags", *options->flags));
   }
   if (options->hint_fully_delegated_to_single_delegate.has_value()) {
-    absl::StrAppend(
-        &toml_data,
-        absl::StrFormat("hint_fully_delegated_to_single_delegate = %s\n",
-                        *options->hint_fully_delegated_to_single_delegate
-                            ? "true"
-                            : "false"));
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("hint_fully_delegated_to_single_delegate",
+                           *options->hint_fully_delegated_to_single_delegate));
   }
   if (options->weight_cache_file_path.has_value()) {
-    absl::StrAppend(&toml_data,
-                    absl::StrFormat("weight_cache_file_path = \"%s\"\n",
-                                    *options->weight_cache_file_path));
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "weight_cache_file_path", *options->weight_cache_file_path));
   }
   if (options->weight_cache_file_descriptor.has_value()) {
-    absl::StrAppend(&toml_data,
-                    absl::StrFormat("weight_cache_file_descriptor = %d\n",
-                                    *options->weight_cache_file_descriptor));
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeInt("weight_cache_file_descriptor",
+                          *options->weight_cache_file_descriptor));
   }
 
   *identifier = LrtGetCpuOptionsIdentifier();
-  litert::internal::MakeCStringPayload(toml_data, payload, payload_deleter);
+  litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
 
   return kLiteRtStatusOk;
 }
 
+// The identifier is shared with LiteRT runtimes built from other versions and
+// must stay "xnnpack" (historical name), even though the options also cover
+// other CPU backends.
 const char* LrtGetCpuOptionsIdentifier() { return "xnnpack"; }
 
 LiteRtStatus LrtSetCpuOptionsKernelMode(LrtCpuOptions* options,
@@ -145,6 +143,27 @@ LiteRtStatus LrtGetCpuOptionsKernelMode(const LrtCpuOptions* options,
     return kLiteRtStatusErrorNotFound;
   }
   *mode = *options->kernel_mode;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetCpuOptionsEnableYNNPack(LrtCpuOptions* options,
+                                           bool enable_ynnpack) {
+  LITERT_ENSURE(options != nullptr, kLiteRtStatusErrorInvalidArgument,
+                "options is null.");
+  options->enable_ynnpack = enable_ynnpack;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetCpuOptionsEnableYNNPack(const LrtCpuOptions* options,
+                                           bool* const enable_ynnpack) {
+  LITERT_ENSURE(options != nullptr, kLiteRtStatusErrorInvalidArgument,
+                "options is null.");
+  LITERT_ENSURE(enable_ynnpack != nullptr, kLiteRtStatusErrorInvalidArgument,
+                "enable_ynnpack is null.");
+  if (!options->enable_ynnpack.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *enable_ynnpack = *options->enable_ynnpack;
   return kLiteRtStatusOk;
 }
 
@@ -203,6 +222,8 @@ LiteRtStatus LrtSetCpuOptionsXnnPackWeightCachePath(LrtCpuOptions* options,
                                                     const char* path) {
   LITERT_ENSURE(options != nullptr, kLiteRtStatusErrorInvalidArgument,
                 "options is null.");
+  LITERT_ENSURE(path != nullptr, kLiteRtStatusErrorInvalidArgument,
+                "path is null.");
   if (options->weight_cache_file_descriptor.has_value()) {
     return kLiteRtStatusErrorInvalidArgument;
   }

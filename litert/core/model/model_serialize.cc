@@ -33,7 +33,10 @@
 #include "tflite/schema/mutable/schema_generated.h"
 #endif
 
+#include "absl/container/btree_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_op_code.h"
@@ -50,6 +53,11 @@
 namespace litert::internal {
 namespace {
 
+// Extra trailing bytes to pad after constant tensor buffers to prevent
+// out-of-bounds reads by SIMD kernels (e.g. XNNPACK microkernels require up to
+// 128 bytes on Qualcomm Hexagon DSP).
+constexpr size_t kFbTailPadding = 128;
+
 using TensorMap = absl::flat_hash_map<LiteRtTensor, int32_t>;
 
 // This is expected to be used to serialize the dispatch op custom code.
@@ -64,13 +72,14 @@ TflOpCodePtr MakeCustomOpCode(std::string custom_code_name) {
 // Utility for accessing flatbuffer state and other relevant state.
 class SerializationContext {
  public:
-  // Subgraph and op index pair.
+  // Subgraph and op index pair. Ordered maps ensure appended buffers are laid
+  // out deterministically in (subgraph, op) and buffer-index order.
   using TflOpInd = std::pair<size_t, size_t>;
   using TflOpAssetMap =
-      absl::flat_hash_map<TflOpInd, LiteRtModelT::OpAssetReference>;
+      absl::btree_map<TflOpInd, LiteRtModelT::OpAssetReference>;
   using TflBufferInd = uint32_t;
   using TflOffsetTensorMap =
-      absl::flat_hash_map<TflBufferInd, LiteRtModelT::BufferId>;
+      absl::btree_map<TflBufferInd, LiteRtModelT::BufferId>;
   using TflBufferIdMap =
       absl::flat_hash_map<LiteRtModelT::BufferId, TflBufferInd>;
 
@@ -108,6 +117,24 @@ class SerializationContext {
     if (!litert_buf) {
       LITERT_LOG(LITERT_ERROR, "Failed to get buffer");
       return litert_buf.Error().Status();
+    }
+
+    if (const auto& external = litert_buf_ctx->get().external;
+        external.has_value()) {
+      // An external constant keeps its reference; its bytes, resolved or not,
+      // live outside the flatbuffer.
+      tfl_tensor.buffer = 0;
+      tfl_tensor.external_buffer = external->id;
+      if (emitted_external_buffer_ids_.insert(external->id).second) {
+        auto& tfl_external = *tfl_model_->external_buffers.emplace_back(
+            std::make_unique<::tflite::ExternalBufferT>());
+        tfl_external.id = external->id;
+        tfl_external.group = external->group;
+        tfl_external.offset = external->offset;
+        tfl_external.length = external->length;
+        tfl_external.packing = external->packing;
+      }
+      return kLiteRtStatusOk;
     }
 
     TflBufferInd tfl_buffer_ind;
@@ -175,6 +202,7 @@ class SerializationContext {
   TflOpAssetMap op_asset_map_;
   TflOffsetTensorMap offset_tensor_map_;
   TflBufferIdMap buffer_id_map_;
+  absl::flat_hash_set<uint32_t> emitted_external_buffer_ids_;
   size_t bytecode_alignment_ = 0;
 };
 
@@ -221,7 +249,17 @@ LiteRtStatus PackTensor(SerializationContext& builder,
   tfl_tensor.shape_signature.assign(tfl_shape.shape_signature.begin(),
                                     tfl_shape.shape_signature.end());
 
-  auto tfl_quantization = MapQuantization(litert_tensor.Qparams(), tensor_map);
+  // A block shape has one entry per dimension of its tensor. The one a tensor
+  // was loaded with does not fit a tensor whose type got another rank since,
+  // and is then not written.
+  auto block_shape = litert_tensor.BlockShape();
+  if (const auto ranked = litert_tensor.Ranked();
+      ranked && ranked->layout.rank != 0 &&
+      ranked->layout.rank != block_shape.size()) {
+    block_shape = {};
+  }
+  auto tfl_quantization =
+      MapQuantization(litert_tensor.Qparams(), tensor_map, block_shape);
   if (!tfl_quantization) {
     return tfl_quantization.Error().Status();
   }
@@ -355,6 +393,16 @@ Expected<TflModelPtr> PackAsTflite(SerializationContext& builder) {
     builder.PushMetadata(key, *buf);
   }
 
+  // The external buffer groups, kept whole so the group indices of the
+  // external buffers emitted above stay valid.
+  if (!builder.Model().external_buffers.empty()) {
+    for (const auto& name : litert_model.ExternalBufferGroups()) {
+      auto& group = *builder.Model().external_buffer_groups.emplace_back(
+          std::make_unique<::tflite::ExternalBufferGroupT>());
+      group.name = name;
+    }
+  }
+
   builder.Model().version = 3;
 
   return std::move(builder).Release();
@@ -485,12 +533,24 @@ Expected<OwningBufferRef<uint8_t>> SerializeWithAppendedBuffers(
       return Error(kLiteRtStatusErrorInvalidFlatbuffer);
     }
   }
-  // Allocate buffer enough for original model and appended buffers and copy.
-  OwningBufferRef<uint8_t> final_model(cur_offset);
+  // Allocate buffer enough for original model, appended buffers, and trailing
+  // padding for SIMD kernels, zeroing any alignment padding between regions.
+  OwningBufferRef<uint8_t> final_model(cur_offset + kFbTailPadding);
+  uint8_t* const start = final_model.Data();
+  size_t written = 0;
+  auto write_at = [start, &written](size_t offset, BufferRef<uint8_t> buf) {
+    ABSL_DCHECK_GE(offset, written);
+    if (offset > written) {
+      std::memset(start + written, 0, offset - written);
+    }
+    if (buf.Size() > 0) {
+      std::memcpy(start + offset, buf.Data(), buf.Size());
+    }
+    written = offset + buf.Size();
+  };
 
   // Copy serialized tflite model.
-  uint8_t* const start = final_model.Data();
-  std::memcpy(start, serialized_tfl.Data(), serialized_tfl.Size());
+  write_at(0, serialized_tfl);
 
   // Copy asset buffers (aligned).
   for (auto it = asset_buffer_offsets.Begin(); it != asset_buffer_offsets.End();
@@ -502,8 +562,7 @@ Expected<OwningBufferRef<uint8_t>> SerializeWithAppendedBuffers(
       LITERT_LOG(LITERT_ERROR, "Failed to find asset buffer");
       return asset_buf.Error();
     }
-    uint8_t* const offset = start + it->second.first;
-    std::memcpy(offset, asset_buf->Data(), asset_buf->Size());
+    write_at(it->second.first, *asset_buf);
   }
 
   // Copy offset tensor buffers.
@@ -520,11 +579,69 @@ Expected<OwningBufferRef<uint8_t>> SerializeWithAppendedBuffers(
       return litert_buf.Error();
     }
 
-    uint8_t* const offset = start + it->second.first;
-    std::memcpy(offset, litert_buf->Data(), litert_buf->Size());
+    write_at(it->second.first, *litert_buf);
   }
+  write_at(final_model.Size(), {});
 
   return final_model;
+}
+
+int32_t FindOrAppendOpCode(
+    LiteRtOpT& op, std::vector<litert::internal::TflOpCodePtr>& op_codes) {
+  std::string custom_code;
+  if (op.OpCode() == kLiteRtOpCodeTflCustom) {
+    if (auto code = op.CustomCode(); code.HasValue()) {
+      custom_code = *code;
+    }
+  }
+
+  for (size_t i = 0; i < op_codes.size(); ++i) {
+    const auto& code = op_codes[i];
+    const auto builtin_code = static_cast<LiteRtOpCode>(
+        std::max<int32_t>(code->builtin_code, code->deprecated_builtin_code));
+    if (builtin_code == op.OpCode() && code->custom_code == custom_code) {
+      return i;
+    }
+  }
+
+  auto code = std::make_unique<TflOpCode>();
+  code->builtin_code = static_cast<tflite::BuiltinOperator>(op.OpCode());
+  code->deprecated_builtin_code = static_cast<int8_t>(std::min<int32_t>(
+      code->builtin_code,
+      tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES));
+  code->custom_code = std::move(custom_code);
+  // TODO: Carry the required version from Builder-created ops; TFLite's
+  // UpdateOpVersion cannot safely process LiteRT external-buffer models.
+  code->version = 1;
+  op_codes.emplace_back(std::move(code));
+  return op_codes.size() - 1;
+}
+
+void ResolveUnassignedOpCodes(
+    LiteRtModelT& model,
+    std::vector<litert::internal::TflOpCodePtr>& op_codes) {
+  for (auto* subgraph : model.Subgraphs()) {
+    for (auto* op : subgraph->Ops()) {
+      // A -1 index is shared by genuine dispatch ops and ordinary ops created
+      // by transformations. Compiled dispatch ops have an attached asset, and
+      // uncompiled partition dispatch ops are custom ops with an empty or
+      // DISPATCH_OP custom code; only resolve the remaining ops to an entry in
+      // the TFLite operator-code table.
+      if (litert::internal::GetTflOpCodeInd(*op) !=
+              litert::internal::kDispatchOpCodeTflInd ||
+          model.FindOpAsset(op).HasValue()) {
+        continue;
+      }
+      if (op->OpCode() == kLiteRtOpCodeTflCustom) {
+        if (auto code = op->CustomCode();
+            code.HasValue() &&
+            (code->empty() || *code == kLiteRtDispatchOpCustomName)) {
+          continue;
+        }
+      }
+      litert::internal::SetTflOpCodeInd(*op, FindOrAppendOpCode(*op, op_codes));
+    }
+  }
 }
 
 }  // namespace
@@ -534,6 +651,7 @@ Expected<OwningBufferRef<uint8_t>> SerializeModel(LiteRtModelT&& model,
   // Pass the op code list through that was saved during loading. Add one more
   // op code for the dispatch ops
   auto tfl_op_codes = litert::internal::TakeTflOpCodes(model);
+  ResolveUnassignedOpCodes(model, tfl_op_codes);
   // don't push dispatch op code if it already exists
   int32_t dispatch_op_code_index = -1;
   for (size_t i = 0; i < tfl_op_codes.size(); ++i) {
@@ -559,7 +677,10 @@ Expected<OwningBufferRef<uint8_t>> SerializeModel(LiteRtModelT&& model,
     return tfl_model.Error();
   }
 
-  auto serialized_tfl = SerializeFlatbuffer(**tfl_model);
+  const bool has_appended_buffers =
+      !builder.OpAssetMap().empty() || !builder.OffsetTensorMap().empty();
+  auto serialized_tfl = SerializeFlatbuffer(
+      **tfl_model, /*tail_padding=*/has_appended_buffers ? 0 : kFbTailPadding);
   auto serialized_with_buffers =
       SerializeWithAppendedBuffers(builder, std::move(serialized_tfl), model);
   if (!serialized_with_buffers) {

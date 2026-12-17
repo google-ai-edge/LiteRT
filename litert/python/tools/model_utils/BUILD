@@ -1,6 +1,3 @@
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//litert/build_common:litert_build_defs.bzl", "if_google")
-
 # Copyright 2025 Google LLC.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,7 +11,8 @@ load("//litert/build_common:litert_build_defs.bzl", "if_google")
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//litert/build_common:litert_build_defs.bzl", "if_google")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -36,13 +34,14 @@ py_library(
         ],
     ),
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     deps = [
         # Dependency placeholder: gfile,
         "//litert/python/mlir/_mlir_libs:converter_api_ext",
         "//litert/python/mlir/_mlir_libs:model_utils_ext",
         "@lark",
         "@ml_dtypes_py//ml_dtypes",
-        "@org_tensorflow//third_party/py/numpy:headers",
+        "//third_party/py/numpy",
         "@xdsl",
     ] + if_google(
         [
@@ -63,9 +62,10 @@ py_library(
     ),
 )
 
-pytype_strict_library(
+py_library(
     name = "testing",
     srcs = ["testing.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":model_utils",
         "@absl_py//absl/testing:absltest",

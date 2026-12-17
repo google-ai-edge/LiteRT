@@ -15,15 +15,43 @@
 # Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//litert/build_common:litert_build_defs.bzl", "litert_bin", "litert_dispatch_api")
 load("//litert/build_common:special_rule.bzl", "litert_android_linkopts")
 load("//litert/integration_test:litert_device.bzl", "litert_device_test")
+load("//litert/integration_test:litert_device_common.bzl", "device_rlocation")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = ["//visibility:private"],
     features = ["-layering_check"],  # buildifier: disable=no-layering-check
+)
+
+cc_library(
+    name = "context_graph_registry",
+    hdrs = ["context_graph_registry.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "context_graph_registry_test",
+    srcs = ["context_graph_registry_test.cc"],
+    deps = [
+        ":context_graph_registry",
+        "//litert/c:litert_common",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 litert_dispatch_api(
@@ -50,49 +78,50 @@ litert_dispatch_api(
     features = ["-layering_check"],  # buildifier: disable=no-layering-check
     linkopts = litert_android_linkopts() + [
         "-Wl,-soname=libLiteRtDispatch_Qualcomm.so",
-        "-Wl,-lc++abi",
+        "-Wl,-lc++abi",  # copybara:comment
     ],
     shared_lib_name = "dispatch_api_so",
     so_name = "libLiteRtDispatch_Qualcomm.so",
     visibility = ["//litert:litert_public"],
     deps = [
-        "//litert/cc/internal:litert_context_wrapper",
-        "//litert/cc/internal:litert_options_wrapper",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-        "//litert/c/internal:litert_logging",
-        "//litert/c/internal:litert_logging_helper_with_runtime_context",
-        "//litert/c:litert_environment_options_header",
-        "//litert/c:litert_opaque_options_header",
-        "//litert/c:litert_options_header",
-        "//litert/c/options:litert_qualcomm_options",
+        ":context_graph_registry",
         "//litert/c:litert_any",
         "//litert/c:litert_common",
-        "//litert/c:litert_environment_header",
+        "//litert/c:litert_environment_options_header",
         "//litert/c:litert_event_header",
         "//litert/c:litert_event_type",
         "//litert/c:litert_model_types",
-        "//litert/c:litert_tensor_buffer_header",
         "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_logging_helper_with_runtime_context",
         "//litert/c/internal:litert_runtime_context_header",
-        "//litert/cc:litert_expected",
-        "//litert/cc/options:litert_qualcomm_options",
-        "//litert/cc:litert_macros",
+        "//litert/c/internal:litert_scheduling_info",
+        "//litert/c/options:litert_qualcomm_options",
         "//litert/cc:litert_element_type",
-        # TODO: Remove this dependency.
-        "//litert/core/util:tensor_type_util",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc:litert_ranked_tensor_type",
+        "//litert/cc/internal:litert_context_wrapper",
+        "//litert/cc/internal:litert_options_wrapper",
+        "//litert/cc/options:litert_qualcomm_options",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/qualcomm:common",
-        "//litert/vendors/qualcomm/core:common",
         "//litert/vendors/qualcomm:context_binary_info",
         "//litert/vendors/qualcomm:qnn_manager",
+        "//litert/vendors/qualcomm/core:common",
+        "//litert/vendors/qualcomm/core/backends:backend_factory",
+        "//litert/vendors/qualcomm/core/backends:qnn_backend",
         "//litert/vendors/qualcomm/core/utils:miscs",
-        "//litert/c/internal:litert_scheduling_info",
         "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@qairt//:qnn_lib_headers",
     ],
 )
@@ -108,9 +137,13 @@ litert_bin(
         "registry.h",
     ],
     copts = select({
-        "//litert:windows": [
+        "//litert/runtime/dispatch:windows_msvc": [
             "/DLITERT_COMPILE_LIBRARY",
             "/wd4018",  # -Wno-sign-compare
+        ],
+        "//litert/runtime/dispatch:windows_lexan": [
+            "-DLITERT_COMPILE_LIBRARY",
+            "-Wno-sign-compare",
         ],
         "//conditions:default": [],
     }),
@@ -125,18 +158,15 @@ litert_bin(
         "//litert:windows": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    visibility = ["//litert:litert_public"],
+    visibility = ["//visibility:public"],
     deps = [
+        ":context_graph_registry",
         "//litert/c:litert_any",
         "//litert/c:litert_common",
-        "//litert/c:litert_environment_header",
         "//litert/c:litert_environment_options_header",
         "//litert/c:litert_event_header",
         "//litert/c:litert_event_type",
         "//litert/c:litert_model_types",
-        "//litert/c:litert_opaque_options_header",
-        "//litert/c:litert_options_header",
-        "//litert/c:litert_tensor_buffer_header",
         "//litert/c:litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_runtime_context",
@@ -146,20 +176,25 @@ litert_bin(
         "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
+        "//litert/cc:litert_ranked_tensor_type",
         "//litert/cc/internal:litert_context_wrapper",
         "//litert/cc/internal:litert_options_wrapper",
         "//litert/cc/options:litert_qualcomm_options",
-        "//litert/core/util:tensor_type_util",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/qualcomm:common",
         "//litert/vendors/qualcomm:context_binary_info",
         "//litert/vendors/qualcomm:qnn_manager",
         "//litert/vendors/qualcomm/core:common",
+        "//litert/vendors/qualcomm/core/backends:backend_factory",
+        "//litert/vendors/qualcomm/core/backends:qnn_backend",
         "//litert/vendors/qualcomm/core/utils:miscs",
         "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",
         "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -172,8 +207,8 @@ sh_test(
     name = "qualcomm_dispatch_so_symbol_test",
     srcs = ["//litert/test:litert_c_api_dependency_test.sh"],
     args = [
-        "LiteRtDispatchGetApi",
-        "$(location :dispatch_api_so)",
+        "LiteRtDispatchQueryInterface",
+        "$(rootpath :dispatch_api_so)",
     ],
     data = [
         ":dispatch_api_so",
@@ -188,17 +223,25 @@ litert_device_test(
     backend_id = "qualcomm",
     data = [
         "//litert/test:testdata/simple_add_uint16_qualcomm.bin",
+        "//litert/test:testdata/simple_model.tflite",
         "//litert/test:testdata/simple_model_npu.tflite",
         "//litert/test:testdata/simple_model_qualcomm.bin",
+    ],
+    exec_args = [
+        "--dispatch_library_dir={}".format(device_rlocation("//litert/vendors/qualcomm/dispatch:libLiteRtDispatch_Qualcomm.so", True)),
     ],
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_runtime_c_api_shared_lib",
         "//litert/c/internal:litert_runtime_context_testonly",
         "//litert/cc:litert_any",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
         "//litert/cc:litert_environment_options",
-        "//litert/cc/dynamic_runtime:litert_environment",
-        "//litert/cc/dynamic_runtime:litert_options",
+        "//litert/cc:litert_options",
+        "//litert/cc:litert_tensor_buffer",
+        "//litert/cc/options:litert_qualcomm_options",
         "//litert/core:filesystem_testonly",
         "//litert/test:common",
         "//litert/test:matchers_oss",

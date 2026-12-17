@@ -20,12 +20,16 @@ limitations under the License.
 
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/meta/type_traits.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Quant/IR/QuantTypes.h"  // from @llvm-project
 #include "mlir/IR/AffineMap.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
@@ -48,11 +52,67 @@ absl::StatusOr<mlir::quant::QuantizedType> GetQuantizedType(
 absl::StatusOr<mlir::quant::QuantizedType> GetCalibratedQuantizedType(
     const tflite::TensorT& tensor, mlir::Builder builder);
 
+// Returns the MLIR `TensorType` corresponding to `tensor`. If `tensor.shape` is
+// empty and either `is_constant` or `tensor.has_rank` is true, returns a rank-0
+// scalar tensor; otherwise prefers non-empty `tensor.shape_signature` over
+// `tensor.shape`, mapping `-1` to `mlir::ShapedType::kDynamic` (or returns an
+// unranked tensor if both are empty).
+//
+// Returns `InvalidArgumentError` if `HasBlockwiseQuantization(tensor)` is true
+// and `get_storage` is false (callers must resolve `!tfl.blockwise_quant` with
+// subgraph context via `GetBlockwiseQuantizedType`), or if
+// `tensor.variant_tensors` has more than one entry.
 absl::StatusOr<mlir::TensorType> GetTensorType(const tflite::TensorT& tensor,
                                                mlir::Builder builder,
                                                bool is_constant = false,
                                                bool is_intermediate = false,
                                                bool get_storage = false);
+
+// Returns true if `tensor` is quantized with `BlockwiseQuantization` with a
+// non-empty `block_shape`. Such tensors are imported with a
+// `!tfl.blockwise_quant` element type. Blockwise quantized tensors that only
+// set the legacy `block_size` are not covered.
+bool IsBlockwiseQuantizedWithBlockShape(const tflite::TensorT& tensor);
+
+// Returns true if `tensor` has `BlockwiseQuantization` details (either with an
+// explicit `block_shape` or with legacy `block_size`). Such tensors must be
+// imported with a `!tfl.blockwise_quant` element type via
+// `GetBlockwiseQuantizedType`.
+bool HasBlockwiseQuantization(const tflite::TensorT& tensor);
+
+// Resolves the N-D `block_shape` for a blockwise-quantized `tensor` given its
+// resolved MLIR shape `tensor_shape` (using `mlir::ShapedType::kDynamic` for
+// dynamic dimensions) and the static shape `scales_shape` of its scales tensor.
+//
+// If `BlockwiseQuantization.block_shape` is non-empty, validates that its rank
+// matches both `tensor_shape` and `scales_shape` and that every entry is
+// positive, then returns it. Otherwise derives `block_shape` from legacy
+// `block_size`, `tensor_shape`, `scales_shape`, and
+// `tensor.quantization->quantized_dimension`. For `tensor_shape.size() > 1`,
+// accepts either a 1D flattened last-axis `scales_shape` matching
+// `prod(tensor_shape[0..rank-2]) * ceil(tensor_shape[rank-1] / block_size)`
+// (yielding `[1, ..., 1, block_size]`) or a rank-matched N-D `scales_shape`.
+// Returns `InvalidArgumentError` if `block_shape` cannot be validly resolved.
+absl::StatusOr<llvm::SmallVector<int64_t>> ResolveBlockwiseShape(
+    const tflite::TensorT& tensor, llvm::ArrayRef<int64_t> tensor_shape,
+    llvm::ArrayRef<int64_t> scales_shape);
+
+// Returns the data of the tensor at the given index of the subgraph.
+using TensorBufferResolver =
+    absl::FunctionRef<absl::StatusOr<llvm::ArrayRef<uint8_t>>(int32_t)>;
+
+// Returns the `!tfl.blockwise_quant` element type of `tensor`, which must
+// satisfy `HasBlockwiseQuantization`, validated against its resolved MLIR shape
+// `tensor_shape` (using `mlir::ShapedType::kDynamic` for dynamic dimensions).
+// Its scales and zero points are read from `subgraph_tensors` via
+// `get_tensor_buffer`. For legacy `block_size` quantization with rank > 1 and
+// 1D flattened `scales`, reshapes `scales` (and matching full-grid or
+// single-element 1D `zero_points`) to the inferred N-D block grid shape.
+absl::StatusOr<mlir::Type> GetBlockwiseQuantizedType(
+    const tflite::TensorT& tensor, llvm::ArrayRef<int64_t> tensor_shape,
+    mlir::Builder builder, mlir::Type storage_type,
+    const std::vector<std::unique_ptr<tflite::TensorT>>& subgraph_tensors,
+    TensorBufferResolver get_tensor_buffer);
 
 // Gets a constant splat for the given value of type. Requires value to be of
 // type static shaped RankedTensorType. `unique_index` is used to get the unique
@@ -72,16 +132,12 @@ tensorflow::TensorProto ConvertTfliteConstTensor(
 
 // Get the size of the type in bits. The type can be ComplexType, FloatType,
 // IntegerType, QuantizedType, or ShapeType of other supported types.
-//
-// Sub-byte types, e.g. qu4 and i2, are treated as a full i8.
 int64_t GetSizeInBits(mlir::ShapedType shaped_type);
 int64_t GetSizeInBits(mlir::Type type);
 int64_t GetSizeInBits(mlir::quant::QuantizedType quant_type);
 
-// Get the size of the type in bytes.
-//
-// Sub-byte element types, e.g. qu4 and i2, are treated as a full i8.
-// e.g. GetSizeInBytes(tensor<4xi2>) == 4, instead of 1.
+// Get the size of the type in bytes (rounded up for sub-byte types).
+// e.g. GetSizeInBytes(tensor<4xi2>) == 1.
 int64_t GetSizeInBytes(mlir::Type type);
 
 // Performs an integer divide and checks that the remainder is zero.

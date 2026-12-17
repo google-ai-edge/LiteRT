@@ -291,7 +291,9 @@ class FlatbufferWrapper {
   }
 
   // Packed schema object.
-  const TflPackedModel* PackedModel() const { return fb_model_->GetModel(); }
+  const TflPackedModel* PackedModel() const {
+    return fb_model_ ? fb_model_->GetModel() : nullptr;
+  }
 
   // Unpack the contained flatbuffer.
   TflModelPtr Unpack() const {
@@ -314,8 +316,9 @@ class FlatbufferWrapper {
 
 // Re-serialize the unpacked model from flatbuffer wrapper.
 OwningBufferRef<uint8_t> SerializeFlatbuffer(
-    const FlatbufferWrapper& flatbuffer);
-OwningBufferRef<uint8_t> SerializeFlatbuffer(const TflModel& tfl_model);
+    const FlatbufferWrapper& flatbuffer, size_t tail_padding = 0);
+OwningBufferRef<uint8_t> SerializeFlatbuffer(const TflModel& tfl_model,
+                                             size_t tail_padding = 0);
 
 }  // namespace litert::internal
 

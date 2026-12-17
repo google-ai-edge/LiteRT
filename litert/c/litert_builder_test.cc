@@ -30,6 +30,7 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/core/model/buffer_manager.h"
 #include "litert/core/model/model.h"
+#include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/matchers.h"
 #include "tflite/converter/schema/schema_generated.h"
 
@@ -42,6 +43,7 @@ using ::litert::OwningBufferRef;
 using ::litert::internal::BufferManager;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::UnorderedElementsAre;
 
 TEST(LiteRtBuilderTest, CanEraseOp) {
   LiteRtBuilderT builder;
@@ -59,6 +61,198 @@ TEST(LiteRtBuilderTest, EraseOpNullOpReturnsError) {
 TEST(LiteRtBuilderTest, EraseOpNullBuilderReturnsError) {
   EXPECT_EQ(LiteRtBuilderEraseOp(nullptr, nullptr),
             kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(LiteRtBuilderTest, SetOpInputIsStagedUntilApplyChanges) {
+  LiteRtSubgraphT subgraph;
+  auto& old_tensor = subgraph.EmplaceTensor();
+  auto& other_tensor = subgraph.EmplaceTensor();
+  auto& output_tensor = subgraph.EmplaceTensor();
+  auto& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflAdd);
+  litert::internal::AttachInput(&old_tensor, op);
+  litert::internal::AttachInput(&other_tensor, op);
+  litert::internal::AttachOutput(&output_tensor, op);
+
+  LiteRtBuilderT builder;
+  LiteRtTensorT& new_tensor = builder.BuildTensor(old_tensor);
+  LITERT_ASSERT_OK(LiteRtBuilderSetOpInput(&builder, &op, 0, &new_tensor));
+
+  EXPECT_THAT(op.Inputs(), ElementsAre(&old_tensor, &other_tensor));
+  EXPECT_EQ(old_tensor.NumUses(), 1);
+  EXPECT_EQ(new_tensor.NumUses(), 0);
+
+  builder.ApplyChanges(&subgraph);
+
+  EXPECT_THAT(op.Inputs(), ElementsAre(&new_tensor, &other_tensor));
+  ASSERT_EQ(new_tensor.NumUses(), 1);
+  auto [user, arg_ind] = new_tensor.GetUse(0);
+  EXPECT_EQ(user, &op);
+  EXPECT_EQ(arg_ind, 0);
+}
+
+TEST(LiteRtBuilderTest, SetOpInputDiscardedWithoutApplyChanges) {
+  LiteRtSubgraphT subgraph;
+  auto& old_tensor = subgraph.EmplaceTensor();
+  auto& output_tensor = subgraph.EmplaceTensor();
+  auto& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflRelu);
+  litert::internal::AttachInput(&old_tensor, op);
+  litert::internal::AttachOutput(&output_tensor, op);
+
+  {
+    LiteRtBuilderT builder;
+    LiteRtTensorT& new_tensor = builder.BuildTensor(old_tensor);
+    LITERT_ASSERT_OK(LiteRtBuilderSetOpInput(&builder, &op, 0, &new_tensor));
+  }
+
+  EXPECT_THAT(op.Inputs(), ElementsAre(&old_tensor));
+  EXPECT_EQ(old_tensor.NumUses(), 1);
+}
+
+TEST(LiteRtBuilderTest, SetOpInputLastUpdateWins) {
+  LiteRtSubgraphT subgraph;
+  auto& old_tensor = subgraph.EmplaceTensor();
+  auto& output_tensor = subgraph.EmplaceTensor();
+  auto& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflRelu);
+  litert::internal::AttachInput(&old_tensor, op);
+  litert::internal::AttachOutput(&output_tensor, op);
+
+  LiteRtBuilderT builder;
+  LiteRtTensorT& first = builder.BuildTensor(old_tensor);
+  LiteRtTensorT& second = builder.BuildTensor(old_tensor);
+  LITERT_ASSERT_OK(LiteRtBuilderSetOpInput(&builder, &op, 0, &first));
+  LITERT_ASSERT_OK(LiteRtBuilderSetOpInput(&builder, &op, 0, &second));
+  builder.ApplyChanges(&subgraph);
+
+  EXPECT_THAT(op.Inputs(), ElementsAre(&second));
+  // `first` has no remaining uses after the second update unwinds it, so
+  // ApplyChanges() DCE removes it (along with `old_tensor`).
+  EXPECT_THAT(subgraph.Tensors(),
+              UnorderedElementsAre(&output_tensor, &second));
+  EXPECT_EQ(second.NumUses(), 1);
+}
+
+TEST(LiteRtBuilderTest, SetOpInputHandlesNullOldTensor) {
+  LiteRtSubgraphT subgraph;
+  auto& output_tensor = subgraph.EmplaceTensor();
+  auto& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflRelu);
+  litert::internal::AttachOutput(&output_tensor, op);
+  op.Inputs().push_back(nullptr);
+
+  LiteRtBuilderT builder;
+  LiteRtTensorT& new_tensor = builder.BuildTensor(output_tensor);
+  LITERT_ASSERT_OK(LiteRtBuilderSetOpInput(&builder, &op, 0, &new_tensor));
+  builder.ApplyChanges(&subgraph);
+
+  EXPECT_THAT(op.Inputs(), ElementsAre(&new_tensor));
+  ASSERT_EQ(new_tensor.NumUses(), 1);
+}
+
+TEST(LiteRtBuilderTest, SetOpInputNullArgumentsReturnError) {
+  LiteRtBuilderT builder;
+  LiteRtOpT op;
+  LiteRtTensorT tensor;
+  EXPECT_EQ(LiteRtBuilderSetOpInput(nullptr, &op, 0, &tensor),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtBuilderSetOpInput(&builder, nullptr, 0, &tensor),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtBuilderSetOpInput(&builder, &op, 0, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(LiteRtBuilderTest, SetOpInputOutOfRangeIndexReturnsError) {
+  LiteRtBuilderT builder;
+  LiteRtOpT op;
+  LiteRtTensorT input_tensor;
+  LiteRtTensorT new_tensor;
+  op.Inputs().push_back(&input_tensor);
+  EXPECT_EQ(LiteRtBuilderSetOpInput(&builder, &op, 1, &new_tensor),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_THAT(op.Inputs(), ElementsAre(&input_tensor));
+  EXPECT_EQ(new_tensor.NumUses(), 0);
+}
+
+TEST(LiteRtBuilderTest, IsSubgraphOutput) {
+  LiteRtSubgraphT subgraph;
+  auto& out = subgraph.EmplaceTensor();
+  auto& other = subgraph.EmplaceTensor();
+  subgraph.Outputs().push_back(&out);
+  LiteRtBuilderT builder;
+  bool is_output = false;
+
+  EXPECT_EQ(LiteRtBuilderIsSubgraphOutput(&builder, &out, &is_output),
+            kLiteRtStatusErrorNotFound);
+
+  builder.SetTargetSubgraph(&subgraph);
+  LITERT_ASSERT_OK(LiteRtBuilderIsSubgraphOutput(&builder, &out, &is_output));
+  EXPECT_TRUE(is_output);
+  LITERT_ASSERT_OK(LiteRtBuilderIsSubgraphOutput(&builder, &other, &is_output));
+  EXPECT_FALSE(is_output);
+
+  EXPECT_EQ(LiteRtBuilderIsSubgraphOutput(nullptr, &out, &is_output),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtBuilderIsSubgraphOutput(&builder, nullptr, &is_output),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtBuilderIsSubgraphOutput(&builder, &out, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(LiteRtBuilderTest, EraseOpIsDeferredUntilApplyChanges) {
+  LiteRtModelT model;
+  LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+  LiteRtOpT& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflAdd);
+  LiteRtTensorT& input = subgraph.EmplaceTensor();
+  LiteRtTensorT& output = subgraph.EmplaceTensor();
+  litert::internal::AttachInput(&input, op);
+  litert::internal::AttachOutput(&output, op);
+  litert::internal::TflOptions add_options;
+  add_options.Set(tflite::AddOptionsT());
+  litert::internal::SetTflOptions(op, std::move(add_options));
+
+  LiteRtBuilderT builder;
+  LITERT_ASSERT_OK(LiteRtBuilderEraseOp(&builder, &op));
+
+  // Nothing changes until the builder's changes are applied.
+  EXPECT_THAT(op.Inputs(), ElementsAre(&input));
+  EXPECT_THAT(op.Outputs(), ElementsAre(&output));
+  EXPECT_THAT(input.Users(), ElementsAre(&op));
+  EXPECT_EQ(output.DefiningOp(), &op);
+  EXPECT_EQ(litert::internal::GetTflOptions(op).type,
+            tflite::BuiltinOptions_AddOptions);
+  EXPECT_EQ(subgraph.Ops().size(), 1);
+
+  builder.ApplyChanges(&subgraph);
+  EXPECT_TRUE(subgraph.Ops().empty());
+}
+
+TEST(LiteRtBuilderTest, ErasedOpIsReplacedByOpBuiltOnTheSameTensors) {
+  LiteRtModelT model;
+  LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+  LiteRtOpT& old_op = subgraph.EmplaceOp();
+  old_op.SetOpCode(kLiteRtOpCodeTflAdd);
+  LiteRtTensorT& input = subgraph.EmplaceTensor();
+  LiteRtTensorT& output = subgraph.EmplaceTensor();
+  litert::internal::AttachInput(&input, old_op);
+  litert::internal::AttachOutput(&output, old_op);
+
+  LiteRtBuilderT builder;
+  LiteRtTensor inputs[] = {&input};
+  LiteRtTensor outputs[] = {&output};
+  LiteRtOp new_op;
+  LITERT_ASSERT_OK(LiteRtBuilderBuildOp(&builder, kLiteRtOpCodeTflMul,
+                                        /*num_inputs=*/1, inputs,
+                                        /*num_outputs=*/1, outputs, &new_op));
+  LITERT_ASSERT_OK(LiteRtBuilderEraseOp(&builder, &old_op));
+
+  builder.ApplyChanges(&subgraph);
+
+  EXPECT_THAT(subgraph.Ops(), ElementsAre(new_op));
+  EXPECT_EQ(output.DefiningOp(), new_op);
+  EXPECT_THAT(input.Users(), ElementsAre(new_op));
 }
 
 TEST(LiteRtBuilderTest, CanBuildUnrankedTensor) {
@@ -692,6 +886,34 @@ TEST(LiteRtBuilderTest, BuildConv3dOpOption) {
             tflite::ActivationFunctionType_RELU);
 }
 
+TEST(LiteRtBuilderTest, BuildConv3dTransposeOpOption) {
+  LiteRtBuilderT builder;
+
+  auto& op = builder.BuildOp(kLiteRtOpCodeTflConv3dTranspose, {}, {});
+  uint32_t padding = 1;
+  int32_t stride_w = 2;
+  int32_t stride_h = 3;
+  int32_t stride_d = 4;
+  int32_t dilation_w_factor = 5;
+  int32_t dilation_h_factor = 6;
+  int32_t dilation_d_factor = 7;
+  uint32_t fused_activation_function = 1;
+  LITERT_ASSERT_OK(LiteRtBuilderBuildConv3dTransposeOpOption(
+      &builder, &op, &padding, &stride_w, &stride_h, &stride_d,
+      &dilation_w_factor, &dilation_h_factor, &dilation_d_factor,
+      &fused_activation_function));
+  auto* opts = litert::internal::GetTflOptions(op).AsConv3DOptions();
+  EXPECT_EQ(opts->padding, tflite::Padding_VALID);
+  EXPECT_EQ(opts->stride_w, 2);
+  EXPECT_EQ(opts->stride_h, 3);
+  EXPECT_EQ(opts->stride_d, 4);
+  EXPECT_EQ(opts->dilation_w_factor, 5);
+  EXPECT_EQ(opts->dilation_h_factor, 6);
+  EXPECT_EQ(opts->dilation_d_factor, 7);
+  EXPECT_EQ(opts->fused_activation_function,
+            tflite::ActivationFunctionType_RELU);
+}
+
 TEST(LiteRtBuilderTest, BuildDepthwiseConv2dOpOption) {
   LiteRtBuilderT builder;
 
@@ -927,6 +1149,45 @@ TEST(LiteRtBuilderTest, BuildSqueezeOpOptionRejectsInvalidDimsArray) {
       &builder, &op, /*squeeze_dims=*/nullptr, /*num_squeeze_dims=*/0));
   auto* opts = litert::internal::GetTflOptions(op).AsSqueezeOptions();
   EXPECT_TRUE(opts->squeeze_dims.empty());
+}
+
+TEST(LiteRtBuilderTest, BuildOneHotOpOption) {
+  LiteRtBuilderT builder;
+
+  auto& op = builder.BuildOp(kLiteRtOpCodeTflOneHot, {}, {});
+  int32_t axis = 2;
+  LITERT_ASSERT_OK(LiteRtBuilderBuildOneHotOpOption(&builder, &op, &axis));
+  auto* opts = litert::internal::GetTflOptions(op).AsOneHotOptions();
+  EXPECT_EQ(opts->axis, 2);
+}
+
+TEST(LiteRtBuilderTest, BuildSplitVOpOption) {
+  LiteRtBuilderT builder;
+
+  auto& op = builder.BuildOp(kLiteRtOpCodeTflSplitV, {}, {});
+  int32_t num_splits = 3;
+  LITERT_ASSERT_OK(
+      LiteRtBuilderBuildSplitVOpOption(&builder, &op, &num_splits));
+  auto* opts = litert::internal::GetTflOptions(op).AsSplitVOptions();
+  EXPECT_EQ(opts->num_splits, 3);
+}
+
+TEST(LiteRtBuilderTest, BuildShloCompositeOpOption) {
+  LiteRtBuilderT builder;
+
+  auto& op = builder.BuildOp(kLiteRtOpCodeShloComposite, {}, {});
+  const char* name = "custom_composite";
+  int32_t subgraph_index = 1;
+  int32_t version = 2;
+  std::vector<uint8_t> attr = {0x01, 0x02};
+  LITERT_ASSERT_OK(LiteRtBuilderBuildShloCompositeOpOption(
+      &builder, &op, name, &subgraph_index, &version, attr.data(),
+      attr.size()));
+  auto* opts =
+      litert::internal::GetTflOptions2(op).AsStableHLOCompositeOptions();
+  EXPECT_EQ(opts->name, name);
+  EXPECT_EQ(opts->decomposition_subgraph_index, 1);
+  EXPECT_EQ(opts->version, 2);
 }
 
 }  // namespace

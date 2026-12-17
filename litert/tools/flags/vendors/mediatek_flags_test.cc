@@ -66,6 +66,15 @@ TEST(NeronSDKVersionTypeFlagTest, Parse) {
     EXPECT_EQ(value, kLevelEnum);
     EXPECT_EQ(kVersion, absl::UnparseFlag(value));
   }
+
+  {
+    static constexpr absl::string_view kVersion = "version10";
+    static constexpr MediatekOptions::NeronSDKVersion kLevelEnum =
+        MediatekOptions::NeronSDKVersion::kVersion10;
+    EXPECT_TRUE(absl::ParseFlag(kVersion, &value, &error));
+    EXPECT_EQ(value, kLevelEnum);
+    EXPECT_EQ(kVersion, absl::UnparseFlag(value));
+  }
 }
 
 TEST(UpdateMediatekOptionsFromFlagsTest, DefaultValue) {
@@ -168,6 +177,24 @@ TEST(UpdateMediatekOptionsFromFlagsTest, SetDisableDlaDirRemovalToFalse) {
   ASSERT_TRUE(options.HasValue());
   ASSERT_TRUE(UpdateMediatekOptionsFromFlags(options.Value()).HasValue());
   EXPECT_FALSE(options.Value().GetDisableDlaDirRemoval());
+}
+
+TEST(UpdateMediatekOptionsFromFlagsTest, SetUseGetSupportedOperationsToFalse) {
+  absl::SetFlag(&FLAGS_mediatek_use_get_supported_operations, false);
+  Expected<MediatekOptions> options = MediatekOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateMediatekOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_FALSE(options.Value().GetUseGetSupportedOperations());
+  // Reset to default.
+  absl::SetFlag(&FLAGS_mediatek_use_get_supported_operations, true);
+}
+
+TEST(UpdateMediatekOptionsFromFlagsTest, SetUseGetSupportedOperationsToTrue) {
+  absl::SetFlag(&FLAGS_mediatek_use_get_supported_operations, true);
+  Expected<MediatekOptions> options = MediatekOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateMediatekOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_TRUE(options.Value().GetUseGetSupportedOperations());
 }
 
 TEST(UpdateMediatekOptionsFromFlagsTest, SetOptimizationHint) {

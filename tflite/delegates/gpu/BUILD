@@ -1,5 +1,20 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@bazel_skylib//lib:selects.bzl", "selects")
-load("@build_bazel_rules_apple//apple:ios.bzl", "ios_static_framework")
+load("@build_bazel_rules_apple//apple:ios.bzl", "ios_static_framework", "ios_unit_test")
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_dylib")
 load(
     "@org_tensorflow//tensorflow/core/platform:build_config_root.bzl",
@@ -10,8 +25,17 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("//tflite:build_def.bzl", "CXX17_BAZEL_ONLY_COPTS", "tflite_pagesize_linkopts")
-load("//tflite:special_rules.bzl", "tflite_extra_gles_deps", "tflite_portable_test_suite")
-load("//tflite/delegates/gpu:build_defs.bzl", "gpu_delegate_linkopts")
+load(
+    "//tflite:special_rules.bzl",
+    "tflite_extra_gles_deps",
+    "tflite_ios_lab_runner",
+    "tflite_portable_test_suite",
+)
+load(
+    "//tflite/delegates/gpu:build_defs.bzl",
+    "gpu_delegate_linkopts",
+    "gtest_main_no_heapcheck_deps",
+)
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -46,15 +70,14 @@ _DELEGATE_NO_GL_DEPS = select({
     ":tflite_profile",
     #"@org_tensorflow//third_party/GL:EGL_headers",
     #"@org_tensorflow//third_party/GL:GLES3_headers",
-    # go/keep-sorted start
-    "@com_google_absl//absl/container:flat_hash_map",
-    "@com_google_absl//absl/container:flat_hash_set",
-    "@com_google_absl//absl/memory",
-    "@com_google_absl//absl/strings",
-    "@com_google_absl//absl/types:span",
+] + [
+    # keep sorted
+    "//tflite:kernel_api",
+    "//tflite:minimal_logging",
     "//tflite/async:backend_async_kernel_interface",
     "//tflite/core/async/interop/c:types",
     "//tflite/core/c:common",
+    "//tflite/delegates:serialization",
     "//tflite/delegates/gpu/cl:util",
     "//tflite/delegates/gpu/common:data_type",
     "//tflite/delegates/gpu/common:model",
@@ -62,15 +85,16 @@ _DELEGATE_NO_GL_DEPS = select({
     "//tflite/delegates/gpu/common:model_builder_helper",
     "//tflite/delegates/gpu/common:quantization_util",
     "//tflite/delegates/gpu/common:status",
-    "//tflite/delegates:serialization",
     "//tflite/kernels:kernel_util",
     "//tflite/profiling/telemetry",
+    "//tflite/profiling/telemetry:telemetry_status",
     "//tflite/profiling/telemetry/c:telemetry_setting",
     "//tflite/profiling/telemetry/c:telemetry_setting_internal",
-    "//tflite/profiling/telemetry:telemetry_status",
-    "//tflite:kernel_api",
-    "//tflite:minimal_logging",
-    # go/keep-sorted end
+    "@com_google_absl//absl/container:flat_hash_map",
+    "@com_google_absl//absl/container:flat_hash_set",
+    "@com_google_absl//absl/memory",
+    "@com_google_absl//absl/strings",
+    "@com_google_absl//absl/types:span",
 ]
 
 config_setting(
@@ -79,14 +103,33 @@ config_setting(
 )
 
 config_setting(
-    name = "tflite_gpu_extra_gles_deps",
+    name = "tflite_gpu_extra_gles_deps_x86_64",
     constraint_values = [
-        "@org_tensorflow//third_party/bazel_platforms/cpu:x86_64",
-        "@org_tensorflow//third_party/bazel_platforms/os:linux",
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
     ],
     values = {
         "copt": "-DTFLITE_GPU_EXTRA_GLES_DEPS",
     },
+)
+
+config_setting(
+    name = "tflite_gpu_extra_gles_deps_aarch64",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+    values = {
+        "copt": "-DTFLITE_GPU_EXTRA_GLES_DEPS",
+    },
+)
+
+selects.config_setting_group(
+    name = "tflite_gpu_extra_gles_deps",
+    match_any = [
+        ":tflite_gpu_extra_gles_deps_x86_64",
+        ":tflite_gpu_extra_gles_deps_aarch64",
+    ],
 )
 
 cc_library(
@@ -165,6 +208,27 @@ objc_library(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/types:span",
     ],
+)
+
+objc_library(
+    name = "metal_delegate_test_lib",
+    testonly = 1,
+    srcs = ["metal_delegate_test.mm"],
+    copts = CXX17_BAZEL_ONLY_COPTS,
+    sdk_frameworks = ["XCTest"],
+    deps = [":metal_delegate"],
+)
+
+ios_unit_test(
+    name = "metal_delegate_test",
+    testonly = 1,
+    minimum_os_version = "12.0",
+    runner = tflite_ios_lab_runner("IOS_LATEST"),
+    tags = tf_gpu_tests_tags() + [
+        "notap",
+        "tflite_not_portable_android",
+    ],
+    deps = [":metal_delegate_test_lib"],
 )
 
 objc_library(
@@ -324,6 +388,43 @@ cc_library(
             "//tflite/delegates/gpu/gl:api2",
         ],
     }) + _DELEGATE_NO_GL_DEPS + ["//tflite/delegates/gpu/cl:api"],
+)
+
+cc_test(
+    name = "delegate_test",
+    srcs = ["delegate_test.cc"],
+    tags = tf_gpu_tests_tags() + [
+        "notap",
+        "tflite_not_portable_ios",
+    ],
+    deps = [
+        ":delegate",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "output_layout_test",
+    srcs = ["output_layout_test.cc"],
+    tags = tf_gpu_tests_tags() + [
+        "notap",
+        "tflite_not_portable_ios",
+    ],
+    deps = [
+        ":delegate",
+        ":delegate_options",
+        "//tflite/c:common",
+        "//tflite/core/c:common",
+        "//tflite/kernels:test_util",
+        "//tflite/schema:schema_fbs",
+    ] + gtest_main_no_heapcheck_deps() + select({
+        "@org_tensorflow//tensorflow:android": [],
+        "//conditions:default": [
+            # Host Linux needs GL/EGL stubs to satisfy unresolved references from :delegate.
+            "@org_tensorflow//third_party/GL/stub:EGL",
+            "@org_tensorflow//third_party/GL/stub:GLESv2",
+        ],
+    }),
 )
 
 cc_library(

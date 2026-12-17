@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -29,6 +30,7 @@
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/c/litert_op_options.h"
+#include "litert/cc/internal/litert_tfl_types.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
@@ -38,162 +40,10 @@
 
 namespace litert {
 
-enum TfliteTensorType : uint32_t {
-  TensorType_FLOAT32 = 0,
-  TensorType_FLOAT16 = 1,
-  TensorType_INT32 = 2,
-  TensorType_UINT8 = 3,
-  TensorType_INT64 = 4,
-  TensorType_STRING = 5,
-  TensorType_BOOL = 6,
-  TensorType_INT16 = 7,
-  TensorType_COMPLEX64 = 8,
-  TensorType_INT8 = 9,
-  TensorType_FLOAT64 = 10,
-  TensorType_COMPLEX128 = 11,
-  TensorType_UINT64 = 12,
-  TensorType_RESOURCE = 13,
-  TensorType_VARIANT = 14,
-  TensorType_UINT32 = 15,
-  TensorType_UINT16 = 16,
-  TensorType_INT4 = 17,
-  TensorType_BFLOAT16 = 18,
-  TensorType_MIN = TensorType_FLOAT32,
-  TensorType_MAX = TensorType_BFLOAT16
-};
-
-inline LiteRtElementType GetElementType(uint32_t tflite_element_type) {
-  switch (tflite_element_type) {
-    case TensorType_FLOAT32:
-      return kLiteRtElementTypeFloat32;
-    case TensorType_FLOAT16:
-      return kLiteRtElementTypeFloat16;
-    case TensorType_INT32:
-      return kLiteRtElementTypeInt32;
-    case TensorType_UINT8:
-      return kLiteRtElementTypeUInt8;
-    case TensorType_INT64:
-      return kLiteRtElementTypeInt64;
-    case TensorType_STRING:
-      return kLiteRtElementTypeTfString;
-    case TensorType_BOOL:
-      return kLiteRtElementTypeBool;
-    case TensorType_INT16:
-      return kLiteRtElementTypeInt16;
-    case TensorType_COMPLEX64:
-      return kLiteRtElementTypeComplex64;
-    case TensorType_INT8:
-      return kLiteRtElementTypeInt8;
-    case TensorType_FLOAT64:
-      return kLiteRtElementTypeFloat64;
-    case TensorType_COMPLEX128:
-      return kLiteRtElementTypeComplex128;
-    case TensorType_UINT64:
-      return kLiteRtElementTypeUInt64;
-    case TensorType_RESOURCE:
-      return kLiteRtElementTypeTfResource;
-    case TensorType_VARIANT:
-      return kLiteRtElementTypeTfVariant;
-    case TensorType_UINT32:
-      return kLiteRtElementTypeUInt32;
-    case TensorType_UINT16:
-      return kLiteRtElementTypeUInt16;
-    case TensorType_INT4:
-      return kLiteRtElementTypeInt4;
-    case TensorType_BFLOAT16:
-      return kLiteRtElementTypeBFloat16;
-    default:
-      return kLiteRtElementTypeNone;
-  }
-};
-
-inline uint32_t GetTfliteTensorType(LiteRtElementType element_type) {
-  switch (element_type) {
-    case kLiteRtElementTypeFloat32:
-      return TensorType_FLOAT32;
-    case kLiteRtElementTypeFloat16:
-      return TensorType_FLOAT16;
-    case kLiteRtElementTypeInt32:
-      return TensorType_INT32;
-    case kLiteRtElementTypeUInt8:
-      return TensorType_UINT8;
-    case kLiteRtElementTypeInt64:
-      return TensorType_INT64;
-    case kLiteRtElementTypeTfString:
-      return TensorType_STRING;
-    case kLiteRtElementTypeBool:
-      return TensorType_BOOL;
-    case kLiteRtElementTypeInt16:
-      return TensorType_INT16;
-    case kLiteRtElementTypeComplex64:
-      return TensorType_COMPLEX64;
-    case kLiteRtElementTypeInt8:
-      return TensorType_INT8;
-    case kLiteRtElementTypeFloat64:
-      return TensorType_FLOAT64;
-    case kLiteRtElementTypeComplex128:
-      return TensorType_COMPLEX128;
-    case kLiteRtElementTypeUInt64:
-      return TensorType_UINT64;
-    case kLiteRtElementTypeTfResource:
-      return TensorType_RESOURCE;
-    case kLiteRtElementTypeTfVariant:
-      return TensorType_VARIANT;
-    case kLiteRtElementTypeUInt32:
-      return TensorType_UINT32;
-    case kLiteRtElementTypeUInt16:
-      return TensorType_UINT16;
-    case kLiteRtElementTypeInt4:
-      return TensorType_INT4;
-    case kLiteRtElementTypeBFloat16:
-      return TensorType_BFLOAT16;
-    default:
-      return TensorType_FLOAT32;
-  }
-};
-
 /// @brief Base struct for operator options.
 struct OpOptions {
   virtual LiteRtStatus InitFromOp(LiteRtOp op) = 0;
   virtual ~OpOptions() = default;
-};
-
-using ActivationFunction = uint32_t;
-enum ActivationFunctionType : uint32_t {
-  kActivationFunctionTypeNone = 0,
-  kActivationFunctionTypeRelu = 1,
-  kActivationFunctionTypeReluN1To1 = 2,
-  kActivationFunctionTypeRelu6 = 3,
-  kActivationFunctionTypeTanh = 4,
-  kActivationFunctionTypeSignBit = 5,
-  kActivationFunctionTypeMin = kActivationFunctionTypeNone,
-  kActivationFunctionTypeMax = kActivationFunctionTypeSignBit,
-};
-
-using FullyConnectedOptionsWeightsFormat = uint32_t;
-enum FullyConnectedOptionsWeightsFormatType : uint32_t {
-  kFullyConnectedOptionsWeightsFormatDefault = 0,
-  kFullyConnectedOptionsWeightsFormatShuffled4x16Int8 = 1,
-  kFullyConnectedOptionsWeightsFormatMin =
-      kFullyConnectedOptionsWeightsFormatDefault,
-  kFullyConnectedOptionsWeightsFormatMax =
-      kFullyConnectedOptionsWeightsFormatShuffled4x16Int8
-};
-
-using Padding = uint32_t;
-enum PaddingType : uint32_t {
-  kPaddingSame = 0,
-  kPaddingValid = 1,
-  kPaddingMin = kPaddingSame,
-  kPaddingMax = kPaddingValid,
-};
-
-using MirrorPadMode = uint32_t;
-enum MirrorPadModeType : uint32_t {
-  kMirrorPadModeReflect = 0,
-  kMirrorPadModeSymmetric = 1,
-  kMirrorPadModeMin = kMirrorPadModeReflect,
-  kMirrorPadModeMax = kMirrorPadModeSymmetric,
 };
 
 /// @brief Struct to hold options for LiteRT composite ops.
@@ -215,6 +65,9 @@ struct CompositeOptions : public OpOptions {
   int32_t version;
   /// The attributes of the composite op.
   std::optional<flexbuffers::Map> attributes_map;
+  /// Raw attributes buffer.
+  const uint8_t* attributes_data = nullptr;
+  int32_t attributes_size = 0;
 
   LiteRtStatus InitFromOp(LiteRtOp op) override {
     LiteRtOpCode opcode;
@@ -239,6 +92,8 @@ struct CompositeOptions : public OpOptions {
     if (impl_attributes_size < 0) {
       return kLiteRtStatusErrorInvalidArgument;
     }
+    attributes_data = impl_attributes;
+    attributes_size = impl_attributes_size;
     if (impl_attributes_size > 0) {
       if (impl_attributes == nullptr ||
           !flexbuffers::VerifyBuffer(
@@ -256,7 +111,11 @@ struct CompositeOptions : public OpOptions {
     return kLiteRtStatusOk;
   }
   Expected<void> SetOpOptions(LiteRtBuilder builder) {
-    return Unexpected(Status::kErrorUnsupported);
+    std::string name_str(name);
+    LITERT_RETURN_IF_ERROR(LiteRtBuilderBuildShloCompositeOpOption(
+        builder, op, name_str.c_str(), &subgraph, &version, attributes_data,
+        attributes_size));
+    return Expected<void>();
   }
 };
 
@@ -276,9 +135,6 @@ struct RmsNormOpts : public CompositeOptions {
     }
     epsilon = raw_epsilon.AsFloat();
     return kLiteRtStatusOk;
-  }
-  Expected<void> SetOpOptions(LiteRtBuilder builder) {
-    return Unexpected(Status::kErrorUnsupported);
   }
 };
 
@@ -794,6 +650,28 @@ struct SplitOptions : public OpOptions {
   }
 };
 
+/// @brief Struct to hold options for the LiteRT SplitV op.
+struct SplitVOptions : public OpOptions {
+  LiteRtOp op;
+  int32_t num_splits;
+  LiteRtStatus InitFromOp(LiteRtOp op) override {
+    LiteRtOpCode opcode;
+    LITERT_RETURN_IF_ERROR(LiteRtGetOpCode(op, &opcode));
+    if (opcode != kLiteRtOpCodeTflSplitV) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    LITERT_RETURN_IF_ERROR(LiteRtGetSplitVNumSplitsOption(op, &num_splits));
+    this->op = op;
+
+    return kLiteRtStatusOk;
+  }
+  Expected<void> SetOpOptions(LiteRtBuilder builder) {
+    LITERT_RETURN_IF_ERROR(
+        LiteRtBuilderBuildSplitVOpOption(builder, op, &num_splits));
+    return Expected<void>();
+  }
+};
+
 /// @brief Struct to hold options for the LiteRT Conv2d op.
 struct Conv2dOptions : public OpOptions {
   LiteRtOp op;
@@ -1267,6 +1145,28 @@ struct SqueezeOptions : public OpOptions {
   }
 };
 
+/// @brief Struct to hold options for the LiteRT OneHot op.
+struct OneHotOptions : public OpOptions {
+  LiteRtOp op;
+  int32_t axis;
+  LiteRtStatus InitFromOp(LiteRtOp op) override {
+    LiteRtOpCode opcode;
+    LITERT_RETURN_IF_ERROR(LiteRtGetOpCode(op, &opcode));
+    if (opcode != kLiteRtOpCodeTflOneHot) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    LITERT_RETURN_IF_ERROR(LiteRtGetOneHotAxisOption(op, &axis));
+    this->op = op;
+
+    return kLiteRtStatusOk;
+  }
+  Expected<void> SetOpOptions(LiteRtBuilder builder) {
+    LITERT_RETURN_IF_ERROR(
+        LiteRtBuilderBuildOneHotOpOption(builder, op, &axis));
+    return Expected<void>();
+  }
+};
+
 /// @brief Returns the composite info for the given op if it is a composite op.
 template <typename OptionsT>
 Expected<OptionsT> GetOptionsAs(LiteRtOp op) {
@@ -1420,6 +1320,14 @@ Expected<OptionsT> GetOptionsAs(LiteRtOp op) {
     return options;
   } else if constexpr (std::is_same_v<OptionsT, SqueezeOptions>) {
     SqueezeOptions options;
+    LITERT_RETURN_IF_ERROR(options.InitFromOp(op));
+    return options;
+  } else if constexpr (std::is_same_v<OptionsT, OneHotOptions>) {
+    OneHotOptions options;
+    LITERT_RETURN_IF_ERROR(options.InitFromOp(op));
+    return options;
+  } else if constexpr (std::is_same_v<OptionsT, SplitVOptions>) {
+    SplitVOptions options;
     LITERT_RETURN_IF_ERROR(options.InitFromOp(op));
     return options;
   } else {

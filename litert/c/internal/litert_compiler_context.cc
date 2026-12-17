@@ -14,14 +14,60 @@
 
 #include "litert/c/internal/litert_compiler_context.h"
 
+#include <cstdint>
+
+#include "litert/c/litert_builder.h"
+#include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_model.h"
 #include "litert/c/litert_op_options.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
+#include "litert/core/model/subgraph_refs.h"
+
+namespace {
+
+// Kept internal to LiteRtCompilerContext (not exported in libLiteRt.so) so
+// compiler-plugin subgraph-ref inspection does not expand the public runtime
+// shared library symbol surface.
+LiteRtStatus GetNumOpSubgraphRefs(LiteRtOp op, LiteRtParamIndex* num_refs) {
+  if (op == nullptr || num_refs == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *num_refs = litert::internal::SubgraphRefs(*op).size();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus GetOpSubgraphRef(LiteRtOp op, LiteRtParamIndex ref_index,
+                              LiteRtParamIndex* subgraph_index) {
+  if (op == nullptr || subgraph_index == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const auto refs = litert::internal::SubgraphRefs(*op);
+  if (ref_index >= refs.size()) {
+    return kLiteRtStatusErrorIndexOOB;
+  }
+  const int32_t ref = refs[ref_index];
+  if (ref < 0) {
+    return kLiteRtStatusErrorInvalidGraphInvariant;
+  }
+  *subgraph_index = static_cast<LiteRtParamIndex>(ref);
+  return kLiteRtStatusOk;
+}
+
+}  // namespace
 
 LiteRtCompilerContext* LrtGetCompilerContext() {
   static LiteRtCompilerContext ctx = {
+      .abi_header =
+          {
+              .struct_size = sizeof(LiteRtCompilerContext),
+              // LINT.IfChange(compiler_context_version)
+              .major_version = 1,
+              .minor_version = 9,
+              .reserved = 0,
+              // LINT.ThenChange(./litert_compiler_context.h:compiler_context_table)
+          },
       .get_num_model_subgraphs = LiteRtGetNumModelSubgraphs,
       .get_model_subgraph = LiteRtGetModelSubgraph,
       .get_num_subgraph_ops = LiteRtGetNumSubgraphOps,
@@ -227,6 +273,90 @@ LiteRtCompilerContext* LrtGetCompilerContext() {
       .get_squeeze_dims_option = LiteRtGetSqueezeDimsOption,
 
       .get_custom_options = LiteRtGetCustomOptions,
+      .serialize_model_with_signatures = LiteRtSerializeModelWithSignatures,
+
+      .build_tensor = LiteRtBuilderBuildTensor,
+      .build_weights = LiteRtBuilderBuildWeights,
+      .build_op = LiteRtBuilderBuildOp,
+      .erase_op = LiteRtBuilderEraseOp,
+      .build_add_op_option = LiteRtBuilderBuildAddOpOption,
+      .build_batch_matmul_op_option = LiteRtBuilderBuildBatchMatmulOpOption,
+      .get_block_wise_quantization = LiteRtGetBlockWiseQuantization,
+      .build_shlo_composite_op_option = LiteRtBuilderBuildShloCompositeOpOption,
+      .build_average_pool_2d_op_option =
+          LiteRtBuilderBuildAveragePool2dOpOption,
+      .build_concatenation_op_option = LiteRtBuilderBuildConcatenationOpOption,
+      .build_conv_2d_op_option = LiteRtBuilderBuildConv2dOpOption,
+      .build_conv_3d_op_option = LiteRtBuilderBuildConv3dOpOption,
+      .build_cumsum_op_option = LiteRtBuilderBuildCumsumOpOption,
+      .build_depth_to_space_op_option = LiteRtBuilderBuildDepthToSpaceOpOption,
+      .build_depthwise_conv_2d_op_option =
+          LiteRtBuilderBuildDepthwiseConv2dOpOption,
+      .build_div_op_option = LiteRtBuilderBuildDivOpOption,
+      .build_fully_connected_op_option =
+          LiteRtBuilderBuildFullyConnectedOpOption,
+      .build_gather_op_option = LiteRtBuilderBuildGatherOpOption,
+      .build_gelu_op_option = LiteRtBuilderBuildGeluOpOption,
+      .build_l2_pool_2d_op_option = LiteRtBuilderBuildL2Pool2dOpOption,
+      .build_leaky_relu_op_option = LiteRtBuilderBuildLeakyReluOpOption,
+      .build_max_pool_2d_op_option = LiteRtBuilderBuildMaxPool2dOpOption,
+      .build_mean_op_option = LiteRtBuilderBuildMeanOpOption,
+      .build_mirror_pad_op_option = LiteRtBuilderBuildMirrorPadOpOption,
+      .build_mul_op_option = LiteRtBuilderBuildMulOpOption,
+      .build_one_hot_op_option = LiteRtBuilderBuildOneHotOpOption,
+      .build_pack_op_option = LiteRtBuilderBuildPackOpOption,
+      .build_reduce_all_op_option = LiteRtBuilderBuildReduceAllOpOption,
+      .build_reduce_any_op_option = LiteRtBuilderBuildReduceAnyOpOption,
+      .build_reduce_max_op_option = LiteRtBuilderBuildReduceMaxOpOption,
+      .build_reduce_min_op_option = LiteRtBuilderBuildReduceMinOpOption,
+      .build_reshape_op_option = LiteRtBuilderBuildReshapeOpOption,
+      .build_resize_bilinear_op_option =
+          LiteRtBuilderBuildResizeBilinearOpOption,
+      .build_resize_nearest_neighbor_op_option =
+          LiteRtBuilderBuildResizeNearestNeighborOpOption,
+      .build_softmax_op_option = LiteRtBuilderBuildSoftmaxOpOption,
+      .build_space_to_depth_op_option = LiteRtBuilderBuildSpaceToDepthOpOption,
+      .build_split_op_option = LiteRtBuilderBuildSplitOpOption,
+      .build_split_v_op_option = LiteRtBuilderBuildSplitVOpOption,
+      .build_squeeze_op_option = LiteRtBuilderBuildSqueezeOpOption,
+      .build_strided_slice_op_option = LiteRtBuilderBuildStridedSliceOpOption,
+      .build_sub_op_option = LiteRtBuilderBuildSubOpOption,
+      .build_sum_op_option = LiteRtBuilderBuildSumOpOption,
+      .build_transpose_conv_op_option = LiteRtBuilderBuildTransposeConvOpOption,
+      .build_unpack_op_option = LiteRtBuilderBuildUnpackOpOption,
+      .get_split_v_num_splits_option = LiteRtGetSplitVNumSplitsOption,
+      .get_local_response_normalization_radius_option =
+          LiteRtGetLocalResponseNormalizationRadiusOption,
+      .get_local_response_normalization_bias_option =
+          LiteRtGetLocalResponseNormalizationBiasOption,
+      .get_local_response_normalization_alpha_option =
+          LiteRtGetLocalResponseNormalizationAlphaOption,
+      .get_local_response_normalization_beta_option =
+          LiteRtGetLocalResponseNormalizationBetaOption,
+      .get_conv_3d_transpose_padding_option =
+          LiteRtGetConv3dTransposePaddingOption,
+      .get_conv_3d_transpose_stride_d_option =
+          LiteRtGetConv3dTransposeStrideDOption,
+      .get_conv_3d_transpose_stride_w_option =
+          LiteRtGetConv3dTransposeStrideWOption,
+      .get_conv_3d_transpose_stride_h_option =
+          LiteRtGetConv3dTransposeStrideHOption,
+      .get_conv_3d_transpose_fused_activation_option =
+          LiteRtGetConv3dTransposeFusedActivationOption,
+      .get_conv_3d_transpose_dilation_d_option =
+          LiteRtGetConv3dTransposeDilationDOption,
+      .get_conv_3d_transpose_dilation_w_option =
+          LiteRtGetConv3dTransposeDilationWOption,
+      .get_conv_3d_transpose_dilation_h_option =
+          LiteRtGetConv3dTransposeDilationHOption,
+      .build_conv_3d_transpose_op_option =
+          LiteRtBuilderBuildConv3dTransposeOpOption,
+      .set_op_input = LiteRtBuilderSetOpInput,
+      .is_subgraph_output = LiteRtBuilderIsSubgraphOutput,
+      .get_subgraph_name = LiteRtGetSubgraphName,
+      .get_tensor_subgraph = LiteRtGetTensorSubgraph,
+      .get_num_op_subgraph_refs = GetNumOpSubgraphRefs,
+      .get_op_subgraph_ref = GetOpSubgraphRef,
   };
   return &ctx;
 }

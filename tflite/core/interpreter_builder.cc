@@ -34,6 +34,7 @@ limitations under the License.
 #include "tflite/core/api/flatbuffer_conversions.h"
 #include "tflite/core/api/op_resolver.h"
 #include "tflite/core/c/c_api_types.h"
+#include "tflite/core/c/common.h"
 #include "tflite/core/interpreter.h"
 #include "tflite/core/macros.h"
 #include "tflite/core/model_builder.h"
@@ -374,20 +375,23 @@ TfLiteStatus InterpreterBuilder::ParseNodes(
       if (op->custom_options()) {
         init_data = reinterpret_cast<const char*>(op->custom_options()->data());
         init_data_size = op->custom_options()->size();
-      } else if (op->large_custom_options_offset() > 1 && allocation_) {
-        if (op->large_custom_options_offset() +
-                op->large_custom_options_size() >
-            allocation_->bytes()) {
-          TF_LITE_REPORT_ERROR(
-              error_reporter_,
-              "Custom Option Offset for opcode_index %d is out of bound\n",
-              index);
-          return kTfLiteError;
+      } else if (allocation_) {
+        const uint64_t offset = op->large_custom_options_offset();
+        if (offset > 1) {
+          const size_t alloc_bytes = allocation_->bytes();
+          const uint64_t size = op->large_custom_options_size();
+          if (offset > alloc_bytes || size > alloc_bytes - offset) {
+            TF_LITE_REPORT_ERROR(
+                error_reporter_,
+                "Custom Option Offset for opcode_index %d is out of bound\n",
+                index);
+            return kTfLiteError;
+          }
+          // If the custom op is storing payloads outside of flatbuffers
+          init_data =
+              reinterpret_cast<const char*>(allocation_->base()) + offset;
+          init_data_size = size;
         }
-        // If the custom op is storing payloads outside of flatbuffers
-        init_data = reinterpret_cast<const char*>(allocation_->base()) +
-                    op->large_custom_options_offset();
-        init_data_size = op->large_custom_options_size();
       }
     } else {
       MallocDataAllocator malloc_allocator;
@@ -406,27 +410,170 @@ TfLiteStatus InterpreterBuilder::ParseNodes(
 
 TfLiteStatus InterpreterBuilder::ParseQuantization(
     const QuantizationParameters* src_quantization,
-    TfLiteQuantization* quantization, const std::vector<int>& dims) {
-  // Blockwise quantization.
-  if (src_quantization && src_quantization->details_type() ==
-                              QuantizationDetails_BlockwiseQuantization) {
-    auto* src_quant = src_quantization->details_as_BlockwiseQuantization();
-    quantization->type = kTfLiteBlockwiseQuantization;
-    auto* blockwise_quantization =
-        reinterpret_cast<TfLiteBlockwiseQuantization*>(
-            malloc(sizeof(TfLiteBlockwiseQuantization)));
-    blockwise_quantization->scale = src_quant->scales();
-    blockwise_quantization->zero_point = src_quant->zero_points();
-    blockwise_quantization->quantized_dimension =
-        src_quantization->quantized_dimension();
-    blockwise_quantization->blocksize = src_quant->block_size();
-    quantization->params = reinterpret_cast<void*>(blockwise_quantization);
-    return kTfLiteOk;
-  }
+    TfLiteQuantization* quantization, const std::vector<int>& dims,
+    size_t num_tensors) {
   quantization->type = kTfLiteNoQuantization;
   quantization->params = nullptr;
-  if (!src_quantization || !src_quantization->scale() ||
-      src_quantization->scale()->size() == 0) {
+  if (!src_quantization) {
+    return kTfLiteOk;
+  }
+
+  auto validate_tensor_index = [&](int32_t tensor_index, const char* name,
+                                   bool optional) {
+    if (optional && tensor_index == -1) {
+      return kTfLiteOk;
+    }
+    if (tensor_index < 0 || static_cast<size_t>(tensor_index) >= num_tensors) {
+      TF_LITE_REPORT_ERROR(
+          error_reporter_,
+          "MultiAxisQuantization %s tensor index must be in range [0, %d)%s. "
+          "Was %d.",
+          name, static_cast<int>(num_tensors),
+          optional ? ", or -1 if optional" : "", tensor_index);
+      return kTfLiteError;
+    }
+    return kTfLiteOk;
+  };
+
+  // Multi-axis quantization.
+  if (src_quantization->details_type() ==
+      QuantizationDetails_MultiAxisQuantization) {
+    auto* src_quant = src_quantization->details_as_MultiAxisQuantization();
+    if (!src_quant || !src_quant->quantized_dimensions()) {
+      TF_LITE_REPORT_ERROR(error_reporter_,
+                           "Invalid MultiAxisQuantization parameters.");
+      return kTfLiteError;
+    }
+    TF_LITE_ENSURE_STATUS(
+        validate_tensor_index(src_quant->scales(), "scales", false));
+    TF_LITE_ENSURE_STATUS(
+        validate_tensor_index(src_quant->zero_points(), "zero_points", true));
+    if (src_quant->block_size() < 0) {
+      TF_LITE_REPORT_ERROR(
+          error_reporter_,
+          "MultiAxisQuantization block_size must be non-negative. Was %d.",
+          src_quant->block_size());
+      return kTfLiteError;
+    }
+
+    const auto* quantized_dimensions = src_quant->quantized_dimensions();
+    if (quantized_dimensions->empty()) {
+      TF_LITE_REPORT_ERROR(
+          error_reporter_,
+          "MultiAxisQuantization must have at least one quantized dimension.");
+      return kTfLiteError;
+    }
+    for (int i = 0; i < quantized_dimensions->size(); ++i) {
+      const int32_t quantized_dimension = quantized_dimensions->Get(i);
+      if (quantized_dimension < 0 ||
+          (!dims.empty() &&
+           static_cast<size_t>(quantized_dimension) >= dims.size())) {
+        TF_LITE_REPORT_ERROR(
+            error_reporter_,
+            "MultiAxisQuantization quantized_dimensions must be in range [0, "
+            "%d). Value %d at index %d is invalid.",
+            static_cast<int>(dims.size()), quantized_dimension, i);
+        return kTfLiteError;
+      }
+    }
+
+    auto* multi_axis_quantization =
+        reinterpret_cast<TfLiteMultiAxisQuantization*>(
+            malloc(sizeof(TfLiteMultiAxisQuantization)));
+    if (!multi_axis_quantization) {
+      return kTfLiteError;
+    }
+    multi_axis_quantization->scales = src_quant->scales();
+    multi_axis_quantization->zero_points = src_quant->zero_points();
+    multi_axis_quantization->blocksize = src_quant->block_size();
+    multi_axis_quantization->quantized_dimensions =
+        TfLiteIntArrayCreate(static_cast<int>(quantized_dimensions->size()));
+    if (!multi_axis_quantization->quantized_dimensions) {
+      free(multi_axis_quantization);
+      return kTfLiteError;
+    }
+    for (int i = 0; i < quantized_dimensions->size(); ++i) {
+      multi_axis_quantization->quantized_dimensions->data[i] =
+          quantized_dimensions->Get(i);
+    }
+    quantization->type = kTfLiteMultiAxisQuantization;
+    quantization->params = reinterpret_cast<void*>(multi_axis_quantization);
+    return kTfLiteOk;
+  }
+
+  // Blockwise quantization.
+  if (src_quantization->details_type() ==
+      QuantizationDetails_BlockwiseQuantization) {
+    auto* src_quant = src_quantization->details_as_BlockwiseQuantization();
+    if (!src_quant) {
+      TF_LITE_REPORT_ERROR(error_reporter_,
+                           "Blockwise quantization details are missing.");
+      return kTfLiteError;
+    }
+    // `block_shape` supersedes `block_size`. It is only meaningful if it has
+    // exactly one entry per dimension of the tensor, so reject anything else
+    // rather than silently falling back to `block_size`, which would produce
+    // wrong values.
+    const auto* block_shape = src_quant->block_shape();
+    if (block_shape && !block_shape->empty()) {
+      if (!dims.empty() &&
+          static_cast<size_t>(block_shape->size()) != dims.size()) {
+        TF_LITE_REPORT_ERROR(
+            error_reporter_,
+            "BlockwiseQuantization block_shape must have one entry per "
+            "dimension. Expected %d entries, got %d.",
+            static_cast<int>(dims.size()), block_shape->size());
+        return kTfLiteError;
+      }
+      for (int i = 0; i < block_shape->size(); ++i) {
+        if (block_shape->Get(i) <= 0) {
+          TF_LITE_REPORT_ERROR(error_reporter_,
+                               "BlockwiseQuantization block_shape entries must "
+                               "be positive. Value %d at index %d is invalid.",
+                               block_shape->Get(i), i);
+          return kTfLiteError;
+        }
+      }
+      auto* blockwise_quantization_v2 =
+          reinterpret_cast<TfLiteBlockwiseQuantizationV2*>(
+              malloc(sizeof(TfLiteBlockwiseQuantizationV2)));
+      if (!blockwise_quantization_v2) {
+        return kTfLiteError;
+      }
+      blockwise_quantization_v2->scale = src_quant->scales();
+      blockwise_quantization_v2->zero_point = src_quant->zero_points();
+      blockwise_quantization_v2->quantized_dimension =
+          src_quantization->quantized_dimension();
+      blockwise_quantization_v2->blocksize = src_quant->block_size();
+      blockwise_quantization_v2->block_shape =
+          TfLiteIntArrayCreate(static_cast<int>(block_shape->size()));
+      if (!blockwise_quantization_v2->block_shape) {
+        free(blockwise_quantization_v2);
+        return kTfLiteError;
+      }
+      for (int i = 0; i < block_shape->size(); ++i) {
+        blockwise_quantization_v2->block_shape->data[i] = block_shape->Get(i);
+      }
+      quantization->type = kTfLiteBlockwiseQuantizationV2;
+      quantization->params = reinterpret_cast<void*>(blockwise_quantization_v2);
+      return kTfLiteOk;
+    }
+    auto* blockwise_quantization_v1 =
+        reinterpret_cast<TfLiteBlockwiseQuantization*>(
+            malloc(sizeof(TfLiteBlockwiseQuantization)));
+    if (!blockwise_quantization_v1) {
+      return kTfLiteError;
+    }
+    blockwise_quantization_v1->scale = src_quant->scales();
+    blockwise_quantization_v1->zero_point = src_quant->zero_points();
+    blockwise_quantization_v1->quantized_dimension =
+        src_quantization->quantized_dimension();
+    blockwise_quantization_v1->blocksize = src_quant->block_size();
+    quantization->type = kTfLiteBlockwiseQuantization;
+    quantization->params = reinterpret_cast<void*>(blockwise_quantization_v1);
+    return kTfLiteOk;
+  }
+  if (!src_quantization->scale() || src_quantization->scale()->empty()) {
     return kTfLiteOk;
   }
   if (!src_quantization->zero_point()) {
@@ -586,7 +733,7 @@ TfLiteStatus InterpreterBuilder::ParseSignatureDefs(
     const flatbuffers::Vector<flatbuffers::Offset<SignatureDef>>*
         signature_def_list,
     Interpreter* interpreter) {
-  if (signature_def_list == nullptr || signature_def_list->size() == 0) {
+  if (signature_def_list == nullptr || signature_def_list->empty()) {
     return kTfLiteOk;
   }
   std::vector<internal::SignatureDef> signature_defs;
@@ -668,14 +815,16 @@ TfLiteStatus InterpreterBuilder::ParseTensors(
           *buffer_data = reinterpret_cast<const char*>(array->data());
           return kTfLiteOk;
         } else if (offset > 1 && allocation_) {
-          if (offset + buffer->size() > allocation_->bytes()) {
+          const size_t alloc_bytes = allocation_->bytes();
+          const uint64_t size = buffer->size();
+          if (offset > alloc_bytes || size > alloc_bytes - offset) {
             TF_LITE_REPORT_ERROR(
                 error_reporter_,
                 "Constant buffer %d specified an out of range offset.\n",
                 tensor->buffer());
             return kTfLiteError;
           }
-          *buffer_size = buffer->size();
+          *buffer_size = size;
           *buffer_data =
               reinterpret_cast<const char*>(allocation_->base()) + offset;
           return kTfLiteOk;
@@ -684,12 +833,13 @@ TfLiteStatus InterpreterBuilder::ParseTensors(
       return kTfLiteOk;
     };
     size_t buffer_size = 0;
-    const char* buffer_ptr;
+    const char* buffer_ptr = nullptr;
     TF_LITE_ENSURE_STATUS(get_readonly_data(&buffer_ptr, &buffer_size));
 
     const auto* src_quantization = tensor->quantization();
     TfLiteQuantization quantization{};
-    if (ParseQuantization(src_quantization, &quantization, dims) != kTfLiteOk) {
+    if (ParseQuantization(src_quantization, &quantization, dims,
+                          tensors->size()) != kTfLiteOk) {
       TF_LITE_REPORT_ERROR(error_reporter_,
                            "Tensor %d has invalid quantization parameters.", i);
       status = kTfLiteError;
@@ -823,7 +973,7 @@ TfLiteStatus InterpreterBuilder::operator()(
   auto* subgraphs = model_->subgraphs();
   auto* buffers = model_->buffers();
 
-  if (subgraphs->size() == 0) {
+  if (!subgraphs || subgraphs->empty()) {
     TF_LITE_REPORT_ERROR(error_reporter_, "No subgraph in the model.\n");
     return kTfLiteError;
   }
@@ -833,9 +983,13 @@ TfLiteStatus InterpreterBuilder::operator()(
     return kTfLiteError;
   }
 
+  const int num_add_specializations =
+      subgraph_specializer_ ? subgraph_specializer_->CountAddSubgraphs() : 0;
+
   auto tmp_interpreter = std::make_unique<Interpreter>(error_reporter_);
-  if (subgraphs->size() > 1) {
-    tmp_interpreter->AddSubgraphs(subgraphs->size() - 1);
+  if (subgraphs->size() + num_add_specializations > 1) {
+    tmp_interpreter->AddSubgraphs(subgraphs->size() + num_add_specializations -
+                                  1);
   }
 
   // Set num threads after all the subgraphs are added.
@@ -857,50 +1011,14 @@ TfLiteStatus InterpreterBuilder::operator()(
 
   for (int subgraph_index = 0; subgraph_index < subgraphs->size();
        ++subgraph_index) {
-    const tflite::SubGraph* subgraph = (*subgraphs)[subgraph_index];
-    tflite::Subgraph* modified_subgraph =
-        tmp_interpreter->subgraph(subgraph_index);
-    modified_subgraph->allocation_ = allocation_;
     auto* subgraph_info =
         telemetry_registered
             ? &telemetry_settings->subgraph_infos[subgraph_index]
             : nullptr;
-    auto operators = subgraph->operators();
-    auto tensors = subgraph->tensors();
-    if (!tensors) {
-      TF_LITE_REPORT_ERROR(error_reporter_,
-                           "Did not get tensors in subgraph %d.\n",
-                           subgraph_index);
+    if (BuildSubgraph((*subgraphs)[subgraph_index], buffers,
+                      tmp_interpreter->subgraph(subgraph_index), subgraph_info,
+                      subgraph_index) != kTfLiteOk) {
       return kTfLiteError;
-    }
-    if (modified_subgraph->AddTensors(tensors->size()) != kTfLiteOk) {
-      return kTfLiteError;
-    }
-    // Parse inputs/outputs
-    modified_subgraph->SetInputs(
-        FlatBufferIntArrayToVector(subgraph->inputs()));
-    modified_subgraph->SetOutputs(
-        FlatBufferIntArrayToVector(subgraph->outputs()));
-
-    // Finally setup nodes and tensors
-    // Parse tensors before nodes as ParseNodes checks input tensors for the
-    // nodes.
-    if (ParseTensors(buffers, tensors, modified_subgraph, subgraph_info) !=
-        kTfLiteOk)
-      return kTfLiteError;
-    if (operators && ParseNodes(operators, modified_subgraph) != kTfLiteOk)
-      return kTfLiteError;
-
-    std::vector<int> variables;
-    for (int i = 0; i < modified_subgraph->tensors_size(); ++i) {
-      auto* tensor = modified_subgraph->tensor(i);
-      if (tensor->is_variable) {
-        variables.push_back(i);
-      }
-    }
-    modified_subgraph->SetVariables(std::move(variables));
-    if (subgraph->name()) {
-      modified_subgraph->SetName(subgraph->name()->c_str());
     }
   }
 
@@ -909,16 +1027,30 @@ TfLiteStatus InterpreterBuilder::operator()(
     return kTfLiteError;
   }
 
+  if (subgraph_specializer_ &&
+      subgraph_specializer_->Apply(this, tmp_interpreter.get(),
+                                   subgraphs->size()) != kTfLiteOk) {
+    return kTfLiteError;
+  }
+
   if (options_.GetUseSignatureTensorNames()) {
-    for (auto& signature_def : tmp_interpreter->signature_defs_) {
-      auto* subgraph = tmp_interpreter->subgraph(signature_def.subgraph_index);
-      for (auto& [name, tensor_index] : signature_def.inputs) {
-        auto tensor = subgraph->tensor(tensor_index);
-        tensor->name = name.c_str();
+    for (const auto& signature_def : tmp_interpreter->signature_defs_) {
+      Subgraph* subgraph =
+          tmp_interpreter->subgraph(signature_def.subgraph_index);
+      if (subgraph == nullptr) {
+        continue;
       }
-      for (auto& [name, tensor_index] : signature_def.outputs) {
-        auto tensor = subgraph->tensor(tensor_index);
-        tensor->name = name.c_str();
+      for (const auto& [name, tensor_index] : signature_def.inputs) {
+        TfLiteTensor* tensor = subgraph->tensor(tensor_index);
+        if (tensor != nullptr) {
+          tensor->name = name.c_str();
+        }
+      }
+      for (const auto& [name, tensor_index] : signature_def.outputs) {
+        TfLiteTensor* tensor = subgraph->tensor(tensor_index);
+        if (tensor != nullptr) {
+          tensor->name = name.c_str();
+        }
       }
     }
   }
@@ -951,6 +1083,330 @@ TfLiteStatus InterpreterBuilder::operator()(
   }
 
   *interpreter = std::move(tmp_interpreter);
+  return kTfLiteOk;
+}
+
+TfLiteStatus InterpreterBuilder::BuildSubgraph(
+    const ::tflite::SubGraph* subgraph,
+    const flatbuffers::Vector<flatbuffers::Offset<Buffer>>* buffers,
+    Subgraph* modified_subgraph, TfLiteTelemetrySubgraphInfo* subgraph_info,
+    int subgraph_index) {
+  modified_subgraph->allocation_ = allocation_;
+  auto operators = subgraph->operators();
+  auto tensors = subgraph->tensors();
+  if (!tensors) {
+    TF_LITE_REPORT_ERROR(error_reporter_,
+                         "Did not get tensors in subgraph %d.\n",
+                         subgraph_index);
+    return kTfLiteError;
+  }
+  if (modified_subgraph->AddTensors(tensors->size()) != kTfLiteOk) {
+    return kTfLiteError;
+  }
+  // Parse inputs/outputs
+  modified_subgraph->SetInputs(FlatBufferIntArrayToVector(subgraph->inputs()));
+  modified_subgraph->SetOutputs(
+      FlatBufferIntArrayToVector(subgraph->outputs()));
+
+  // Finally setup nodes and tensors
+  // Parse tensors before nodes as ParseNodes checks input tensors for the
+  // nodes.
+  if (ParseTensors(buffers, tensors, modified_subgraph, subgraph_info) !=
+      kTfLiteOk)
+    return kTfLiteError;
+  if (operators && ParseNodes(operators, modified_subgraph) != kTfLiteOk)
+    return kTfLiteError;
+
+  std::vector<int> variables;
+  for (int i = 0; i < modified_subgraph->tensors_size(); ++i) {
+    auto* tensor = modified_subgraph->tensor(i);
+    if (tensor->is_variable) {
+      variables.push_back(i);
+    }
+  }
+  modified_subgraph->SetVariables(std::move(variables));
+  if (subgraph->name()) {
+    modified_subgraph->SetName(subgraph->name()->c_str());
+  }
+  return kTfLiteOk;
+}
+
+class InterpreterBuilder::SubgraphSpecializerImpl final
+    : public InterpreterBuilder::SubgraphSpecializer {
+ public:
+  explicit SubgraphSpecializerImpl(
+      std::vector<SubgraphSpecialization> specializations)
+      : specializations_(std::move(specializations)) {}
+
+  int CountAddSubgraphs() const override {
+    int count = 0;
+    for (const auto& spec : specializations_) {
+      if (!spec.signature_key.empty()) ++count;
+    }
+    return count;
+  }
+
+  TfLiteStatus Apply(InterpreterBuilder* builder, Interpreter* interpreter,
+                     int num_model_subgraphs) const override {
+    return builder->ApplySubgraphSpecializations(
+        interpreter, num_model_subgraphs, specializations_);
+  }
+
+ private:
+  std::vector<SubgraphSpecialization> specializations_;
+};
+
+void InterpreterBuilder::SetSubgraphSpecializations(
+    std::vector<SubgraphSpecialization> specializations) {
+  if (specializations.empty()) {
+    subgraph_specializer_.reset();
+    return;
+  }
+  subgraph_specializer_ =
+      std::make_unique<SubgraphSpecializerImpl>(std::move(specializations));
+}
+
+TfLiteStatus InterpreterBuilder::ApplySubgraphSpecializations(
+    Interpreter* interpreter, int num_model_subgraphs,
+    const std::vector<SubgraphSpecialization>& specializations) {
+  auto* subgraphs = model_->subgraphs();
+  auto* buffers = model_->buffers();
+  int next_subgraph_index = num_model_subgraphs;
+
+  // Keys must not collide with each other or with the model's own signatures.
+  for (size_t i = 0; i < specializations.size(); ++i) {
+    const auto& key = specializations[i].signature_key;
+    if (key.empty()) continue;
+    for (const auto& existing : interpreter->signature_defs_) {
+      if (existing.signature_key == key) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization key '%s' collides with "
+                             "an existing signature.\n",
+                             key.c_str());
+        return kTfLiteError;
+      }
+    }
+    for (size_t j = 0; j < i; ++j) {
+      if (specializations[j].signature_key == key) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization key '%s' is used more "
+                             "than once.\n",
+                             key.c_str());
+        return kTfLiteError;
+      }
+    }
+  }
+
+  for (const auto& spec : specializations) {
+    const int source_index = spec.source_subgraph_index;
+    if (source_index < 0 || source_index >= num_model_subgraphs) {
+      TF_LITE_REPORT_ERROR(error_reporter_,
+                           "Subgraph specialization source index %d is out "
+                           "of range [0, %d).\n",
+                           source_index, num_model_subgraphs);
+      return kTfLiteError;
+    }
+    const ::tflite::SubGraph* fb_subgraph = (*subgraphs)[source_index];
+    const bool is_add = !spec.signature_key.empty();
+
+    Subgraph* target = nullptr;
+    int target_index = source_index;
+    if (is_add) {
+      target_index = next_subgraph_index++;
+      target = interpreter->subgraph(target_index);
+      if (BuildSubgraph(fb_subgraph, buffers, target, /*subgraph_info=*/nullptr,
+                        source_index) != kTfLiteOk) {
+        return kTfLiteError;
+      }
+    } else {
+      target = interpreter->subgraph(source_index);
+    }
+
+    const int num_tensors = static_cast<int>(target->tensors_size());
+
+    // Constant contents first: an entry may also change the tensor's dims
+    // (taken from `tensor_dims`), which resizing a read-only tensor cannot do.
+    for (const auto& [tensor_index, bytes] : spec.constant_overrides) {
+      if (tensor_index < 0 || tensor_index >= num_tensors) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization tensor index %d is out "
+                             "of range for subgraph %d.\n",
+                             tensor_index, source_index);
+        return kTfLiteError;
+      }
+      TfLiteTensor* tensor = target->tensor(tensor_index);
+      // A constant stored in an external buffer has no data yet and is not
+      // read-only at this point; it is only known by its external buffer id.
+      const bool is_external_constant =
+          target->tensor_external_buffer_ids_.count(tensor_index) > 0;
+      if ((tensor->allocation_type != kTfLiteMmapRo && !is_external_constant) ||
+          tensor->is_variable || tensor->sparsity != nullptr ||
+          tensor->type == kTfLiteString || tensor->type == kTfLiteResource ||
+          tensor->type == kTfLiteVariant) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization cannot override tensor "
+                             "%d of subgraph %d: not a dense constant.\n",
+                             tensor_index, source_index);
+        return kTfLiteError;
+      }
+      std::vector<int> dims;
+      if (tensor->dims != nullptr) {
+        dims.assign(tensor->dims->data,
+                    tensor->dims->data + tensor->dims->size);
+      }
+      for (const auto& [dims_index, new_dims] : spec.tensor_dims) {
+        if (dims_index == tensor_index) dims = new_dims;
+      }
+      // The copy is owned by the subgraph. The padding matches what
+      // SetTensorParametersReadOnly reserves for its own aligned copies.
+      constexpr size_t kExtraAllocationBytes = 16;
+      std::unique_ptr<char, Subgraph::FreeDeleter> buffer(
+          static_cast<char*>(malloc(bytes.size() + kExtraAllocationBytes)));
+      if (buffer == nullptr) return kTfLiteError;
+      if (!bytes.empty()) {
+        memcpy(buffer.get(), bytes.data(), bytes.size());
+      }
+      memset(buffer.get() + bytes.size(), 0, kExtraAllocationBytes);
+      const char* data = buffer.get();
+      target->aligned_ro_buffers_.push_back(std::move(buffer));
+      if (target->SetTensorParametersReadOnly(
+              tensor_index, tensor->type, tensor->name, dims,
+              TfLiteQuantizationClone(tensor->quantization), data,
+              bytes.size()) != kTfLiteOk) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization failed to override "
+                             "constant tensor %d of subgraph %d.\n",
+                             tensor_index, source_index);
+        return kTfLiteError;
+      }
+      // SetTensorParametersReadOnly keeps the previous size when the type and
+      // dims are unchanged, which can be larger than the new buffer (e.g. a
+      // padded model buffer).
+      tensor->bytes = bytes.size();
+      // The tensor no longer aliases the model buffer, so delegates must not
+      // share it with other tensors that do, and its contents must not be
+      // loaded from the external buffer later.
+      target->tensor_buffer_identifiers_.erase(tensor_index);
+      target->tensor_external_buffer_ids_.erase(tensor_index);
+    }
+
+    for (const auto& [tensor_index, dims] : spec.tensor_dims) {
+      if (tensor_index < 0 || tensor_index >= num_tensors) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization tensor index %d is out "
+                             "of range for subgraph %d.\n",
+                             tensor_index, source_index);
+        return kTfLiteError;
+      }
+      const TfLiteTensor* tensor = target->tensor(tensor_index);
+      // A constant whose contents were not overridden above, including one
+      // that is still to be loaded from an external buffer of a fixed size.
+      if (tensor->allocation_type == kTfLiteMmapRo ||
+          target->tensor_external_buffer_ids_.count(tensor_index) > 0) {
+        if (!EqualArrayAndTfLiteIntArray(tensor->dims, dims.size(),
+                                         dims.data())) {
+          TF_LITE_REPORT_ERROR(error_reporter_,
+                               "Subgraph specialization cannot reshape "
+                               "constant tensor %d of subgraph %d without new "
+                               "contents.\n",
+                               tensor_index, source_index);
+          return kTfLiteError;
+        }
+        continue;
+      }
+      // Despite its name, ResizeInputTensor only records the new dims of this
+      // one tensor; it does not propagate them. Propagation is what the
+      // kernels' Prepare does, and `tensor_dims` exists for the case where that
+      // pass does not run, so every listed tensor is set individually.
+      if (target->ResizeInputTensor(tensor_index, dims) != kTfLiteOk) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization failed to resize tensor "
+                             "%d of subgraph %d.\n",
+                             tensor_index, source_index);
+        return kTfLiteError;
+      }
+    }
+
+    const std::vector<int>& input_tensors = target->inputs();
+    for (const auto& [input_position, dims] : spec.input_dims) {
+      if (input_position < 0 ||
+          input_position >= static_cast<int>(input_tensors.size())) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization input position %d is "
+                             "out of range for subgraph %d with %zu inputs.\n",
+                             input_position, source_index,
+                             input_tensors.size());
+        return kTfLiteError;
+      }
+      if (target->ResizeInputTensor(input_tensors[input_position], dims) !=
+          kTfLiteOk) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization failed to resize input "
+                             "%d of subgraph %d.\n",
+                             input_position, source_index);
+        return kTfLiteError;
+      }
+    }
+
+    if (!is_add) continue;
+
+    // Mirror the source signature's aliases. Tensor indices are identical in
+    // the clone because it was parsed from the same flatbuffer subgraph.
+    internal::SignatureDef new_def;
+    new_def.signature_key = spec.signature_key;
+    new_def.subgraph_index = target_index;
+    const internal::SignatureDef* source_def = nullptr;
+    for (const auto& existing : interpreter->signature_defs_) {
+      if (!spec.source_signature_key.empty()) {
+        if (existing.signature_key == spec.source_signature_key) {
+          source_def = &existing;
+          break;
+        }
+      } else if (static_cast<int>(existing.subgraph_index) == source_index) {
+        source_def = &existing;
+        break;
+      }
+    }
+    if (!spec.source_signature_key.empty() && source_def == nullptr) {
+      TF_LITE_REPORT_ERROR(error_reporter_,
+                           "Subgraph specialization source signature '%s' "
+                           "not found.\n",
+                           spec.source_signature_key.c_str());
+      return kTfLiteError;
+    }
+    if (source_def != nullptr) {
+      if (static_cast<int>(source_def->subgraph_index) != source_index) {
+        TF_LITE_REPORT_ERROR(error_reporter_,
+                             "Subgraph specialization source signature '%s' "
+                             "does not refer to subgraph %d.\n",
+                             source_def->signature_key.c_str(), source_index);
+        return kTfLiteError;
+      }
+      new_def.inputs = source_def->inputs;
+      new_def.outputs = source_def->outputs;
+    } else {
+      // No SignatureDef to mirror: name the aliases like
+      // Interpreter::CreatePlaceholderSignatureDef does, so a model without
+      // signatures exposes the same names on the clone as on its default
+      // runner. ParseTensors stores "" (not nullptr) for unnamed tensors, and
+      // optional (-1) I/O entries have no tensor at all.
+      auto add_aliases = [target](const std::vector<int>& tensor_indices,
+                                  const char* prefix,
+                                  std::map<std::string, uint32_t>* aliases) {
+        for (size_t i = 0; i < tensor_indices.size(); ++i) {
+          const int tensor_index = tensor_indices[i];
+          const TfLiteTensor* tensor = target->tensor(tensor_index);
+          if (tensor == nullptr) continue;
+          const bool named = tensor->name != nullptr && *tensor->name != '\0';
+          (*aliases)[named ? std::string(tensor->name)
+                           : prefix + std::to_string(i)] = tensor_index;
+        }
+      };
+      add_aliases(target->inputs(), "input", &new_def.inputs);
+      add_aliases(target->outputs(), "output", &new_def.outputs);
+    }
+    interpreter->signature_defs_.push_back(std::move(new_def));
+  }
   return kTfLiteOk;
 }
 

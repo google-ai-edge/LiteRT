@@ -55,6 +55,7 @@
 #include "flatbuffers/vector.h"  // from @flatbuffers
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -63,6 +64,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/SwapByteOrder.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Quant/IR/QuantTypes.h"
@@ -106,13 +108,13 @@
 #include "tflite/converter/tools/versioning/runtime_version.h"
 #include "tflite/converter/utils/const_tensor_utils.h"
 #include "tflite/converter/utils/control_edges.h"
-#include "tflite/converter/utils/convert_type.h"
 #include "tflite/converter/utils/low_bit_utils.h"
 #include "tflite/converter/utils/metadata_utils.h"
 #include "tflite/converter/utils/mlir_module_utils.h"
 #include "tflite/converter/utils/region_isolation.h"
 #include "tflite/converter/utils/stateful_ops_utils.h"
 #include "tflite/converter/utils/string_utils.h"
+#include "tflite/converter/utils/tf_convert_type.h"
 #include "tflite/converter/version.h"
 #include "tensorflow/compiler/mlir/op_or_arg_name_mapper.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_dialect.h"
@@ -179,6 +181,11 @@ constexpr size_t kInitialBufferSize = 10240;
 
 // Flatbuffer fields to be padded to 16 bytes aligned.
 constexpr size_t kFbAlignment = 16;
+
+// Extra trailing bytes to pad after constant tensor buffers to prevent
+// out-of-bounds reads by SIMD kernels (e.g. XNNPACK microkernels require up to
+// 128 bytes on Qualcomm Hexagon DSP).
+constexpr size_t kFbTailPadding = 128;
 
 // Set `isSigned` to false if the `type` is an 8-bit unsigned integer type.
 // Since tflite doesn't support unsigned for other types, returns error if
@@ -554,10 +561,10 @@ struct SignatureDefData {
   // Note, we are using maps here to make order deterministic
   // for easily testing only.
 
-  // Inputs defined in the signature def mapped to tensor names.
-  std::map<std::string, std::string> inputs;
-  // Outputs defined in the signature def mapped to tensor names.
-  std::map<std::string, std::string> outputs;
+  // Inputs defined in the signature def mapped to tensor index.
+  std::map<std::string, uint32_t> inputs;
+  // Outputs defined in the signature def mapped to tensor index.
+  std::map<std::string, uint32_t> outputs;
   // Signature key.
   std::string signature_key;
   // Subgraph index.
@@ -819,10 +826,10 @@ class Translator {
 
   // Returns list of offsets for the passed 'items' in TensorMap structure
   // inside the flatbuffer.
-  // 'items' is a map from tensor name in signatureDef to tensor name in
-  // the subgraph, specified by the 'subgraph_index' argument.
+  // 'items' is a map from tensor name in signatureDef to tensor index in
+  // the subgraph.
   std::vector<BufferOffset<tflite::TensorMap>> GetList(
-      int subgraph_index, const std::map<std::string, std::string>& items);
+      const std::map<std::string, uint32_t>& items);
 
   // Uses the tf.entry_function attribute (if set) to initialize the op to name
   // mapping.
@@ -883,8 +890,10 @@ class Translator {
       mlir::stablehlo::PadOp pad_op, const std::vector<int32_t>& operands,
       const std::vector<int32_t>& results);
 
-  std::optional<BufferOffset<tflite::Operator>> BuildVhloGatherV1Op(
-      mlir::vhlo::GatherOpV1 gather_op, const std::vector<int32_t>& operands,
+  // Builds STABLEHLO_GATHER from a VHLO GatherOpV1 or GatherOpV2.
+  template <typename GatherOpT>
+  std::optional<BufferOffset<tflite::Operator>> BuildVhloGatherOp(
+      GatherOpT gather_op, const std::vector<int32_t>& operands,
       const std::vector<int32_t>& results,
       mlir::VhloToStablehloTypeConverter& vhlo_type_converter);
 
@@ -893,8 +902,10 @@ class Translator {
       const std::vector<int32_t>& operands, const std::vector<int32_t>& results,
       std::string op_name);
 
-  std::optional<BufferOffset<tflite::Operator>> BuildVhloScatterV1Op(
-      mlir::vhlo::ScatterOpV1 scatter_op, const std::vector<int32_t>& operands,
+  // Builds STABLEHLO_SCATTER from a VHLO ScatterOpV1 or ScatterOpV2.
+  template <typename ScatterOpT>
+  std::optional<BufferOffset<tflite::Operator>> BuildVhloScatterOp(
+      ScatterOpT scatter_op, const std::vector<int32_t>& operands,
       const std::vector<int32_t>& results,
       mlir::VhloToStablehloTypeConverter& vhlo_type_converter);
 
@@ -945,6 +956,10 @@ class Translator {
   absl::flat_hash_map<int, absl::flat_hash_map<std::string, int>>
       tensor_index_map_;
 
+  // Stores input and output tensor indices for each subgraph.
+  std::vector<std::vector<int32_t>> subgraph_inputs_;
+  std::vector<std::vector<int32_t>> subgraph_outputs_;
+
   // Maps op name to index of the corresponding OperatorCode in opcodes_ vector.
   absl::flat_hash_map<std::string, uint32_t> opcode_index_map_;
   std::vector<BufferOffset<tflite::OperatorCode>> opcodes_;
@@ -960,15 +975,12 @@ class Translator {
   ExportBufferStorage<int, std::pair<mlir::Attribute, mlir::Operation*>>
       const_buffer_storage_;
 
-  // Maps custom options data to corresponding node
-  // Key is set to be the list of input tensor indices and list of output tensor
-  // indices
-  // in the idx map, the value is a pair of offset and size
-  absl::flat_hash_map<std::pair<std::vector<int32_t>, std::vector<int32_t>>,
-                      std::pair<uint64_t, uint64_t>>
+  // Maps custom options data to corresponding node.
+  // Keyed by the MLIR custom op; value is the (offset, size) of its large
+  // custom options in the exported buffer.
+  absl::flat_hash_map<mlir::Operation*, std::pair<uint64_t, uint64_t>>
       custom_op_idx_map_;
-  ExportBufferStorage<std::pair<std::vector<int32_t>, std::vector<int32_t>>,
-                      mlir::TFL::ConstBytesAttr>
+  ExportBufferStorage<mlir::Operation*, mlir::TFL::ConstBytesAttr>
       custom_op_buffer_storage_;
 
   // Points to TensorFlow and TFLite dialects, respectively. nullptr if the
@@ -1102,6 +1114,93 @@ Translator::BuildExternalBuffer(mlir::Value value,
   return external_buffer;
 }
 
+static mlir::AsmResourceBlob* GetBlob(
+    mlir::DenseResourceElementsAttr resource_attr) {
+  mlir::AsmResourceBlob* blob = resource_attr.getRawHandle().getBlob();
+  if (!blob && resource_attr.getRawHandle().getResource()) {
+    blob = resource_attr.getRawHandle().getResource()->getBlob();
+  }
+  return blob;
+}
+
+static uint64_t GetPhysicalBufferHash(mlir::ElementsAttr attr) {
+  if (auto resource_attr =
+          mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+    mlir::AsmResourceBlob* blob = GetBlob(resource_attr);
+    uint64_t h = 0;
+    if (blob && !blob->getData().empty()) {
+      h = llvm::xxh3_64bits(
+          reinterpret_cast<const uint8_t*>(blob->getData().data()),
+          blob->getData().size());
+    } else {
+      h = llvm::hash_value(resource_attr.getRawHandle().getKey().str());
+    }
+    return llvm::hash_combine(h, mlir::hash_value(resource_attr.getType()));
+  }
+  return mlir::hash_value(attr);
+}
+
+static int GetLowBitWidth(tflite::TensorType type) {
+  switch (type) {
+    case tflite::TensorType_INT4:
+    case tflite::TensorType_UINT4:
+      return 4;
+    case tflite::TensorType_INT2:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+static absl::Status PackLowBitElementsAttr(
+    mlir::Attribute attr, int bit_width,
+    absl::FunctionRef<absl::Status(absl::string_view)> apply) {
+  std::optional<absl::string_view> raw_data;
+  size_t num_elements = 0;
+
+  if (auto res_attr = mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+    if (auto* blob = GetBlob(res_attr); blob && !blob->getData().empty()) {
+      raw_data = absl::string_view(
+          reinterpret_cast<const char*>(blob->getData().data()),
+          blob->getData().size());
+      num_elements = res_attr.getNumElements();
+    }
+  } else if (auto dense_attr = mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+    if (!dense_attr.isSplat() && !dense_attr.getRawData().empty()) {
+      raw_data = absl::string_view(dense_attr.getRawData().data(),
+                                   dense_attr.getRawData().size());
+      num_elements = dense_attr.getNumElements();
+    }
+  }
+
+  // 1. Raw byte buffer path (Resource blobs or DenseElementsAttr)
+  if (raw_data.has_value()) {
+    if (raw_data->size() == num_elements) {
+      if (bit_width == 4) {
+        return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/4>(*raw_data,
+                                                                   apply);
+      } else if (bit_width == 2) {
+        return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/2>(*raw_data,
+                                                                   apply);
+      }
+    }
+    return apply(*raw_data);
+  }
+
+  // 2. Fallback for splat DenseElementsAttr (e.g., dense<3> : tensor<128xi4>)
+  if (auto dense_attr = mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+    if (bit_width == 4) {
+      return tflite::StreamPackLowBitValues</*kBitWidth=*/4>(
+          dense_attr.getValues<mlir::APInt>(), apply);
+    } else if (bit_width == 2) {
+      return tflite::StreamPackLowBitValues</*kBitWidth=*/2>(
+          dense_attr.getValues<mlir::APInt>(), apply);
+    }
+  }
+
+  return apply(absl::string_view());
+}
+
 std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
     mlir::Value value, bool can_be_deduplicated, int& index) {
   can_be_deduplicated = can_be_deduplicated && !disable_buffer_deduping_;
@@ -1154,37 +1253,14 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
       GetTFLiteType(type.getElementType()).value();
 
   // Default appliers
-  if (tflite_element_type == tflite::TensorType_INT4 ||
-      tflite_element_type == tflite::TensorType_UINT4 ||
-      tflite_element_type == tflite::TensorType_INT2) {
+  int low_bit_width = GetLowBitWidth(tflite_element_type);
+  if (low_bit_width > 0) {
     applier =
-        [tflite_element_type](
+        [low_bit_width](
             const std::pair<mlir::Attribute, mlir::Operation*>& attr_and_inst,
             auto apply) {
-          auto attr = mlir::cast<mlir::DenseElementsAttr>(attr_and_inst.first);
-          bool is_8bit_raw_data =
-              !attr.isSplat() &&
-              attr.getNumElements() == attr.getRawData().size();
-          bool is_4bit_data = tflite_element_type == tflite::TensorType_INT4 ||
-                              tflite_element_type == tflite::TensorType_UINT4;
-
-          if (is_8bit_raw_data) {
-            if (is_4bit_data) {
-              return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/4>(
-                  attr.getRawData(), apply);
-            } else {
-              return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/2>(
-                  attr.getRawData(), apply);
-            }
-          } else {
-            if (is_4bit_data) {
-              return tflite::StreamPackLowBitValues</*kBitWidth=*/4>(
-                  attr.getValues<mlir::APInt>(), apply);
-            } else {
-              return tflite::StreamPackLowBitValues</*kBitWidth=*/2>(
-                  attr.getValues<mlir::APInt>(), apply);
-            }
-          }
+          return PackLowBitElementsAttr(attr_and_inst.first, low_bit_width,
+                                        apply);
         };
   } else {
     applier =
@@ -1199,7 +1275,9 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
           // is big endian, rely on the TensorFlow path below to reverse the
           // byte order.
           if (llvm::sys::IsLittleEndianHost && shaped_type &&
-              shaped_type.getElementType().isIntOrFloat()) {
+              (shaped_type.getElementType().isIntOrFloat() ||
+               mlir::isa<mlir::quant::QuantizedType>(
+                   shaped_type.getElementType()))) {
             int64_t expected_size = mlir::TFL::GetSizeInBytes(shaped_type);
 
             // DenseElementsAttr
@@ -1217,13 +1295,11 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
             // DenseResourceElementsAttr
             if (auto res_attr =
                     mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
-              if (auto blob =
-                      res_attr.getRawHandle().getResource()->getBlob()) {
-                auto data = blob->getData();
-                if (data.size() == expected_size) {
-                  return apply(absl::string_view(
-                      reinterpret_cast<const char*>(data.data()), data.size()));
-                }
+              mlir::AsmResourceBlob* blob = GetBlob(res_attr);
+              if (blob && blob->getData().size() == expected_size) {
+                return apply(absl::string_view(
+                    reinterpret_cast<const char*>(blob->getData().data()),
+                    blob->getData().size()));
               }
             }
           }
@@ -1286,9 +1362,10 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
     // string and computing the hash of the string, but can be reliable in some
     // cases where the MLIR attributes are not deduped properly (e.g. when two
     // consts of the same value are held in different attribute types).
+    uint64_t h = GetPhysicalBufferHash(attr);
     const_buffer_storage_.Insert(
         index, std::make_pair(attr, inst), std::move(applier),
-        /*hash=*/mlir::hash_value(attr),
+        /*hash=*/h,
         /*byte_size_hint=*/mlir::TFL::GetSizeInBytes(type));
     return tflite::CreateBuffer(builder_, 0, 1, 1);
   } else {
@@ -1298,10 +1375,9 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
                             /*hash=*/0);
 
     std::string buffer_data = buffer.GetData();
-    if (custom_option_alignment_.has_value()) {
-      builder_.ForceVectorAlignment(buffer_data.size(), sizeof(uint8_t),
-                                    custom_option_alignment_.value());
-    }
+    builder_.ForceVectorAlignment(
+        buffer_data.size(), sizeof(uint8_t),
+        custom_option_alignment_.value_or(kFbAlignment));
     return tflite::CreateBuffer(
         builder_, builder_.CreateVector(
                       reinterpret_cast<const uint8_t*>(buffer_data.data()),
@@ -1732,8 +1808,7 @@ BufferOffset<tflite::Operator> Translator::BuildNumericVerifyOperator(
 BufferOffset<tflite::Operator> Translator::BuildCustomOperator(
     Operation* inst, mlir::TFL::CustomOp op,
     const std::vector<int32_t>& operands, const std::vector<int32_t>& results) {
-  ExportBufferStorage<std::pair<std::vector<int32_t>, std::vector<int32_t>>,
-                      mlir::TFL::ConstBytesAttr>::ExportBuffer
+  ExportBufferStorage<mlir::Operation*, mlir::TFL::ConstBytesAttr>::ExportBuffer
       export_buffer(
           op.getCustomOption(),
           [](const mlir::TFL::ConstBytesAttr& attr, auto apply) {
@@ -1746,7 +1821,7 @@ BufferOffset<tflite::Operator> Translator::BuildCustomOperator(
       GetOpcodeIndex(op.getCustomCode().str(), tflite::BuiltinOperator_CUSTOM);
   if (use_buffer_offset_) {
     custom_op_buffer_storage_.Insert(
-        std::make_pair(operands, results),
+        inst,
         std::make_unique<decltype(export_buffer)>(std::move(export_buffer)));
     return tflite::CreateOperator(
         builder_, opcode_index, builder_.CreateVector(operands),
@@ -1899,39 +1974,35 @@ uint32_t Translator::GetOpcodeIndex(const std::string& op_name,
 
 void CreateFlexbufferVector(
     const std::unique_ptr<flexbuffers::Builder>& flex_builder,
-    std::string& name, const mlir::Attribute& attr) {
-  auto start = flex_builder->StartVector(name.c_str());
+    std::optional<absl::string_view> key, const mlir::Attribute& attr) {
+  auto start = key.has_value()
+                   ? flex_builder->StartVector(std::string(*key).c_str())
+                   : flex_builder->StartVector();
   auto array = mlir::cast<mlir::vhlo::ArrayV1Attr>(attr).getValue();
 
   for (int i = 0; i < array.size(); i++) {
     if (llvm::isa<mlir::BoolAttr>(array[i])) {
-      flex_builder->Bool(name.c_str(),
-                         mlir::cast<mlir::BoolAttr>(array[i]).getValue());
-    } else if (llvm::isa<mlir::StringAttr>(attr)) {
+      flex_builder->Bool(mlir::cast<mlir::BoolAttr>(array[i]).getValue());
+    } else if (llvm::isa<mlir::StringAttr>(array[i])) {
       flex_builder->String(
-          name.c_str(),
           mlir::cast<mlir::StringAttr>(array[i]).getValue().str());
     } else if (llvm::isa<mlir::vhlo::BooleanV1Attr>(array[i])) {
       flex_builder->Bool(
-          name.c_str(),
           mlir::cast<mlir::vhlo::BooleanV1Attr>(array[i]).getValue());
     } else if (llvm::isa<mlir::vhlo::StringV1Attr>(array[i])) {
       flex_builder->String(
-          name.c_str(),
           mlir::cast<mlir::vhlo::StringV1Attr>(array[i]).getValue().str());
     } else if (llvm::isa<mlir::vhlo::IntegerV1Attr>(array[i])) {
-      flex_builder->Int(name.c_str(),
-                        mlir::cast<mlir::vhlo::IntegerV1Attr>(array[i])
+      flex_builder->Int(mlir::cast<mlir::vhlo::IntegerV1Attr>(array[i])
                             .getValue()
                             .getSExtValue());
     } else if (llvm::isa<mlir::vhlo::FloatV1Attr>(array[i])) {
-      flex_builder->Float(name.c_str(),
-                          mlir::cast<mlir::vhlo::FloatV1Attr>(array[i])
+      flex_builder->Float(mlir::cast<mlir::vhlo::FloatV1Attr>(array[i])
                               .getValue()
                               .convertToFloat());
 
     } else if (llvm::isa<mlir::vhlo::ArrayV1Attr>(array[i])) {
-      CreateFlexbufferVector(flex_builder, name, array[i]);
+      CreateFlexbufferVector(flex_builder, std::nullopt, array[i]);
     }
   }
 
@@ -2303,10 +2374,31 @@ std::optional<BufferOffset<tflite::Operator>> Translator::BuildStablehloPadOp(
       tflite::BuiltinOptions2_StablehloPadOptions, pad_option.Union());
 }
 
-std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloGatherV1Op(
-    mlir::vhlo::GatherOpV1 gather_op, const std::vector<int32_t>& operands,
+// Returns true if `attr` is a VHLO tensor attribute with no elements, e.g. the
+// unused batching dims of a VHLO GatherOpV2 / ScatterOpV2.
+static bool IsEmptyVhloTensorAttr(
+    mlir::Attribute attr,
+    mlir::VhloToStablehloTypeConverter& vhlo_type_converter) {
+  return mlir::GetVector<int64_t>(mlir::cast<mlir::vhlo::TensorV1Attr>(attr),
+                                  vhlo_type_converter)
+      .empty();
+}
+
+template <typename GatherOpT>
+std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloGatherOp(
+    GatherOpT gather_op, const std::vector<int32_t>& operands,
     const std::vector<int32_t>& results,
     mlir::VhloToStablehloTypeConverter& vhlo_type_converter) {
+  if constexpr (std::is_same_v<GatherOpT, mlir::vhlo::GatherOpV2>) {
+    if (!IsEmptyVhloTensorAttr(gather_op.getOperandBatchingDims(),
+                               vhlo_type_converter) ||
+        !IsEmptyVhloTensorAttr(gather_op.getStartIndicesBatchingDims(),
+                               vhlo_type_converter)) {
+      gather_op.emitError(
+          "stablehlo.gather with batching dims is not supported");
+      return std::nullopt;
+    }
+  }
   std::string op_name =
       gather_op.getOperation()->getName().getStringRef().str();
   uint32_t opcode_index =
@@ -2346,10 +2438,21 @@ std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloGatherV1Op(
       GetOperatorDebugMetadataIndex(gather_op.getOperation()));
 }
 
-std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloScatterV1Op(
-    mlir::vhlo::ScatterOpV1 scatter_op, const std::vector<int32_t>& operands,
+template <typename ScatterOpT>
+std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloScatterOp(
+    ScatterOpT scatter_op, const std::vector<int32_t>& operands,
     const std::vector<int32_t>& results,
     mlir::VhloToStablehloTypeConverter& vhlo_type_converter) {
+  if constexpr (std::is_same_v<ScatterOpT, mlir::vhlo::ScatterOpV2>) {
+    if (!IsEmptyVhloTensorAttr(scatter_op.getInputBatchingDims(),
+                               vhlo_type_converter) ||
+        !IsEmptyVhloTensorAttr(scatter_op.getScatterIndicesBatchingDims(),
+                               vhlo_type_converter)) {
+      scatter_op.emitError(
+          "stablehlo.scatter with batching dims is not supported");
+      return std::nullopt;
+    }
+  }
   std::string op_name =
       scatter_op.getOperation()->getName().getStringRef().str();
   uint32_t opcode_index =
@@ -2657,16 +2760,22 @@ std::optional<BufferOffset<tflite::Operator>> Translator::BuildOperator(
     }
 
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::ScatterOpV1>(inst)) {
-      return BuildVhloScatterV1Op(vhlo_op, operands, results,
-                                  vhlo_type_converter);
+      return BuildVhloScatterOp(vhlo_op, operands, results,
+                                vhlo_type_converter);
+    }
+    if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::ScatterOpV2>(inst)) {
+      return BuildVhloScatterOp(vhlo_op, operands, results,
+                                vhlo_type_converter);
     }
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::RngBitGeneratorOpV1>(inst)) {
       return BuildVhloRngBitGeneratorV1Op(vhlo_op, operands, results,
                                           vhlo_type_converter);
     }
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::GatherOpV1>(inst)) {
-      return BuildVhloGatherV1Op(vhlo_op, operands, results,
-                                 vhlo_type_converter);
+      return BuildVhloGatherOp(vhlo_op, operands, results, vhlo_type_converter);
+    }
+    if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::GatherOpV2>(inst)) {
+      return BuildVhloGatherOp(vhlo_op, operands, results, vhlo_type_converter);
     }
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::AddOpV1>(inst)) {
       return BuildStablehloOperatorwithoutOptions(
@@ -3639,6 +3748,12 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
   for (auto result : bb.getTerminator()->getOperands()) {
     outputs.push_back(tensor_index_map[result]);
   }
+  if (index >= subgraph_inputs_.size()) {
+    subgraph_inputs_.resize(index + 1);
+    subgraph_outputs_.resize(index + 1);
+  }
+  subgraph_inputs_[index] = inputs;
+  subgraph_outputs_[index] = outputs;
   for (const auto& [from, to] : control_edges) {
     for (int what : {from, to}) {
       if (operation_index_to_operator_index.count(what) == 0) {
@@ -3667,6 +3782,7 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
 BufferOffset<tflite::Metadata> Translator::BuildMetadata(StringRef name,
                                                          StringRef content) {
   auto buffer_index = buffers_.size();
+  builder_.ForceVectorAlignment(content.size(), sizeof(uint8_t), kFbAlignment);
   auto buffer_data = builder_.CreateVector(
       reinterpret_cast<const uint8_t*>(content.data()), content.size());
   buffers_.push_back(tflite::CreateBuffer(builder_, buffer_data));
@@ -3986,7 +4102,9 @@ std::vector<std::string> GetStringsFromDictionaryAttr(
 
 std::vector<SignatureDefData> BuildSignaturedef(
     FuncOp main_op, const std::string& saved_model_tag,
-    const uint32_t subgraph_index, tensorflow::OpOrArgNameMapper& name_mapper) {
+    const uint32_t subgraph_index,
+    const std::vector<int32_t>& input_tensor_indices,
+    const std::vector<int32_t>& output_tensor_indices) {
   static const char kEntryFunctionAttributes[] = "tf.entry_function";
 
   // Fetch inputs and outputs from the signature.
@@ -4049,14 +4167,10 @@ std::vector<SignatureDefData> BuildSignaturedef(
   // We create vector of size 1 as TFLite now supports only 1 signatureDef.
   std::vector<SignatureDefData> result(1);
   for (int i = 0; i < input_names.size(); ++i) {
-    result[0].inputs[sig_def_inputs[i]] = input_names[i].str();
+    result[0].inputs[sig_def_inputs[i]] = input_tensor_indices[i];
   }
   for (int i = 0; i < output_names.size(); ++i) {
-    // Fetch the name from the actual operand and not rely on names from
-    // outputs as deduping can make them invalid after conversion.
-    auto& operand = term->getOpOperand(i);
-    auto unique_name = std::string(name_mapper.GetUniqueName(operand.get()));
-    result[0].outputs[sig_def_outputs[i]] = unique_name;
+    result[0].outputs[sig_def_outputs[i]] = output_tensor_indices[i];
   }
   if (auto name_attr = mlir::dyn_cast_or_null<StringAttr>(exported_name[0]))
     result[0].signature_key = name_attr.getValue().str();
@@ -4065,14 +4179,13 @@ std::vector<SignatureDefData> BuildSignaturedef(
 }
 
 std::vector<BufferOffset<tflite::TensorMap>> Translator::GetList(
-    const int subgraph_index, const std::map<std::string, std::string>& items) {
+    const std::map<std::string, uint32_t>& items) {
   std::vector<BufferOffset<tflite::TensorMap>> result;
   for (const auto& item : items) {
     auto name_buf = builder_.CreateString(item.first);
     tflite::TensorMapBuilder tensor_map_builder(builder_);
     tensor_map_builder.add_name(name_buf);
-    tensor_map_builder.add_tensor_index(
-        tensor_index_map_[subgraph_index][item.second]);
+    tensor_map_builder.add_tensor_index(item.second);
     result.push_back(tensor_map_builder.Finish());
   }
   return result;
@@ -4082,14 +4195,9 @@ std::optional<VectorBufferOffset<BufferOffset<tflite::SignatureDef>>>
 Translator::CreateSignatureDefs(
     const std::vector<SignatureDefData>& signature_defs) {
   std::vector<BufferOffset<tflite::SignatureDef>> signature_defs_buffer;
-  // When we export each function in the module op, intentionally, we export
-  // the entry functions at the beginning of the subgraph list and the
-  // subgraph_index is the index in entry functions and at the same, is the
-  // index in the subgraph list.
-  int subgraph_index = 0;
   for (const auto& signature_def_data : signature_defs) {
-    auto inputs = GetList(subgraph_index, signature_def_data.inputs);
-    auto outputs = GetList(subgraph_index, signature_def_data.outputs);
+    auto inputs = GetList(signature_def_data.inputs);
+    auto outputs = GetList(signature_def_data.outputs);
     auto inputs_buf = builder_.CreateVector(inputs);
     auto outputs_buf = builder_.CreateVector(outputs);
     auto signature_key_buf =
@@ -4100,7 +4208,6 @@ Translator::CreateSignatureDefs(
     sig_def_builder.add_signature_key(signature_key_buf);
     sig_def_builder.add_subgraph_index(signature_def_data.subgraph_index);
     signature_defs_buffer.push_back(sig_def_builder.Finish());
-    ++subgraph_index;
   }
 
   return builder_.CreateVector(signature_defs_buffer);
@@ -4280,10 +4387,11 @@ absl::Status Translator::TranslateInternal() {
         GetOpsSummary(flex_ops_, /*summary_title=*/"Flex");
     LOG(WARNING) << "TFLite interpreter needs to link Flex delegate in order "
                     "to run the model since it contains the following Select TF"
-                    "op(s):\n"
+                    " op(s):\n"
                  << flex_ops_summary
                  << "\nSee instructions: "
-                    "https://www.tensorflow.org/lite/guide/ops_select";
+                    "https://developers.google.com/edge/litert/conversion/"
+                    "tensorflow/ops_select";
   }
 
   if (!custom_ops_.empty()) {
@@ -4293,7 +4401,8 @@ absl::Status Translator::TranslateInternal() {
                     "implementation(s):\n"
                  << custom_ops_summary
                  << "\nSee instructions: "
-                    "https://www.tensorflow.org/lite/guide/ops_custom";
+                    "https://developers.google.com/edge/litert/conversion/"
+                    "tensorflow/ops_custom";
   }
 
   if (first_failed_func != -1) {
@@ -4307,13 +4416,15 @@ absl::Status Translator::TranslateInternal() {
           "\nSome ops are not supported by the native TFLite runtime, you "
           "can "
           "enable TF kernels fallback using TF Select. See instructions: "
-          "https://www.tensorflow.org/lite/guide/ops_select \n" +
+          "https://developers.google.com/edge/litert/conversion/"
+          "tensorflow/ops_select \n" +
           failed_flex_ops_summary + "\n";
     if (!failed_custom_ops_.empty())
       err +=
           "\nSome ops in the model are custom ops, "
           "See instructions to implement "
-          "custom ops: https://www.tensorflow.org/lite/guide/ops_custom \n" +
+          "custom ops: https://developers.google.com/edge/litert/conversion/"
+          "tensorflow/ops_custom \n" +
           failed_custom_ops_summary + "\n";
 
     auto& failed_region = named_regions[first_failed_func];
@@ -4368,7 +4479,8 @@ absl::Status Translator::TranslateInternal() {
   for (auto fn : entry_functions) {
     auto signature_defs = BuildSignaturedef(
         fn, saved_model_tags_.empty() ? "" : *saved_model_tags_.begin(),
-        subgraph_index, name_mapper_);
+        subgraph_index, subgraph_inputs_[subgraph_index],
+        subgraph_outputs_[subgraph_index]);
     for (const auto& signature_def : signature_defs) {
       signature_defs_vec.push_back(signature_def);
     }
@@ -4419,9 +4531,18 @@ absl::Status Translator::TranslateInternal() {
         reinterpret_cast<const char*>(builder_.GetBufferPointer()),
         builder_.GetSize(), /*offset=*/0);
   } else {
+    // When use_buffer_offset_ is false (the default for models under 2GB,
+    // whereas large models like LLMs enable `--use_buffer_offset` to append
+    // buffers at the end), all tensor buffers are stored inline inside the
+    // FlatBuffer builder. In this mode, buffers near the end of the FlatBuffer
+    // may lack trailing bytes before the file boundary. We write the
+    // FlatBuffer directly to the stream and append trailing zeros to ensure
+    // that the last tensor buffer has sufficient trailing padding for SIMD
+    // kernels (e.g. XNNPACK) when memory-mapped.
     export_stream_.get().write(
         reinterpret_cast<const char*>(builder_.GetBufferPointer()),
         builder_.GetSize());
+    export_stream_.get().write_zeros(kFbTailPadding);
   }
   return absl::OkStatus();
 }
@@ -4446,6 +4567,7 @@ absl::Status Translator::AppendBufferData() {
   for (const auto& [index, buffer] : const_buffer_storage_.buffers()) {
     uint64_t hash = buffer->hash();
     if (hashcode_to_pos.find(hash) == hashcode_to_pos.end()) {
+      export_stream_.get().write_zeros(kFbAlignment - offset() % kFbAlignment);
       int64_t size = 0;
       int64_t buffer_offset = offset();
       auto status = buffer->ApplyData([this, &size](absl::string_view data) {
@@ -4463,8 +4585,6 @@ absl::Status Translator::AppendBufferData() {
       buffer_idx_map_[index] = hashcode_to_pos[hash];
     }
   }
-  // pad 16 bytes for the last buffer for XNNPack
-  export_stream_.get().write_zeros(16);
 
   // pad to be 16 bytes aligned
   export_stream_.get().write_zeros(kFbAlignment - offset() % kFbAlignment);
@@ -4490,6 +4610,9 @@ absl::Status Translator::AppendBufferData() {
     custom_op_idx_map_[key] = std::make_pair(buffer_offset, size);
   }
 
+  // Pad trailing bytes for the last tensor buffer for SIMD/XNNPack kernels
+  export_stream_.get().write_zeros(kFbTailPadding);
+
   // pad to be 16 bytes aligned
   export_stream_.get().write_zeros(kFbAlignment - offset() % kFbAlignment);
 
@@ -4511,35 +4634,37 @@ bool Translator::UpdateBufferOffsets(tflite::Model* mutable_model) {
     return ret;
   }
 
+  size_t updated_custom_ops = 0;
   auto mutable_subgraphs = mutable_model->mutable_subgraphs();
-  for (auto msubgraph : *mutable_subgraphs) {
+  for (uint32_t sg_idx = 0; sg_idx < mutable_subgraphs->size(); ++sg_idx) {
+    if (sg_idx >= subgraph_op_inst_map_.size()) {
+      ret = false;
+      break;
+    }
+    auto msubgraph = mutable_subgraphs->GetMutableObject(sg_idx);
     auto operators = msubgraph->mutable_operators();
-    for (auto op : *operators) {
+    for (uint32_t op_idx = 0; op_idx < operators->size(); ++op_idx) {
+      if (op_idx >= subgraph_op_inst_map_[sg_idx].size()) {
+        ret = false;
+        break;
+      }
+      auto op = operators->GetMutableObject(op_idx);
       auto opcode_idx = op->opcode_index();
       auto opcodes = mutable_model->operator_codes();
       auto opcode = (*opcodes)[opcode_idx]->builtin_code();
       if (opcode == tflite::BuiltinOperator_CUSTOM) {
-        std::vector<int32_t> inputs(op->inputs()->begin(), op->inputs()->end());
-        std::vector<int32_t> outputs(op->outputs()->begin(),
-                                     op->outputs()->end());
-        for (auto& custom_op : custom_op_idx_map_) {
-          std::vector<int32_t> key_inputs = custom_op.first.first;
-          std::vector<int32_t> key_outputs = custom_op.first.second;
-          // TODO(b/287306548): we need more rigorous check to make sure the
-          // node we're updating is the right one for now we're just ensuring
-          // they have the same number of input, output and first output is
-          // the same
-          if (key_inputs.size() == inputs.size() &&
-              key_outputs.size() == outputs.size() &&
-              key_outputs[0] == outputs[0]) {
-            ret &=
-                op->mutate_large_custom_options_offset(custom_op.second.first);
-            ret &=
-                op->mutate_large_custom_options_size(custom_op.second.second);
-          }
+        if (auto it =
+                custom_op_idx_map_.find(subgraph_op_inst_map_[sg_idx][op_idx]);
+            it != custom_op_idx_map_.end()) {
+          ret &= op->mutate_large_custom_options_offset(it->second.first);
+          ret &= op->mutate_large_custom_options_size(it->second.second);
+          ++updated_custom_ops;
         }
       }
     }
+  }
+  if (updated_custom_ops < custom_op_idx_map_.size()) {
+    ret = false;
   }
   if (!ret) LOG(ERROR) << "failed to update custom op offsets\n";
 

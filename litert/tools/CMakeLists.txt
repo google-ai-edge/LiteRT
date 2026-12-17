@@ -23,7 +23,6 @@ target_include_directories(litert_tool_display
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -48,7 +47,6 @@ target_include_directories(litert_tensor_utils
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -72,7 +70,6 @@ target_include_directories(litert_dump
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -96,7 +93,6 @@ target_include_directories(litert_apply_plugin
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -150,7 +146,6 @@ target_include_directories(litert_npu_numerics_check
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -160,6 +155,7 @@ if(ANDROID)
         PRIVATE
             litert_tool_display
             "-Wl,--whole-archive"
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
@@ -176,6 +172,7 @@ elseif(APPLE)
     target_link_libraries(litert_npu_numerics_check
         PRIVATE
             litert_tool_display
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
@@ -187,11 +184,40 @@ elseif(APPLE)
             Threads::Threads
             litert_tensor_utils
     )
+elseif(WIN32)
+    target_link_libraries(litert_npu_numerics_check
+        PRIVATE
+            litert_tool_display
+            litert_tool_flags_arm_vulkan_ml
+            litert_tool_flags_google_tensor
+            litert_tool_flags_intel_openvino
+            litert_tool_flags_mediatek
+            litert_tool_flags_qualcomm
+            litert_tool_flags_samsung
+            ${LITERT_TOOL_COMMON_LIBS}
+            tensorflow-lite
+            ${ABSEIL_TOOL_LIBS}
+            Threads::Threads
+            litert_tensor_utils
+    )
+    if(MSVC)
+        foreach(_litert_tool_flag_lib
+                litert_tool_flags_arm_vulkan_ml
+                litert_tool_flags_google_tensor
+                litert_tool_flags_intel_openvino
+                litert_tool_flags_mediatek
+                litert_tool_flags_qualcomm
+                litert_tool_flags_samsung)
+            target_link_options(litert_npu_numerics_check PRIVATE
+                "/WHOLEARCHIVE:$<TARGET_FILE:${_litert_tool_flag_lib}>")
+        endforeach()
+    endif()
 else()
     target_link_libraries(litert_npu_numerics_check
         PRIVATE
             litert_tool_display
             "-Wl,--whole-archive"
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
@@ -218,7 +244,6 @@ target_include_directories(run_model
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../..
-        ${TENSORFLOW_SOURCE_DIR}
 )
 
 # absl strips flag names/registration on Android by default (ABSL_FLAGS_STRIP_NAMES=1).
@@ -233,6 +258,7 @@ if(ANDROID)
         PRIVATE
             litert_tool_display
             "-Wl,--whole-archive"
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
@@ -249,6 +275,7 @@ elseif(APPLE)
     target_link_libraries(run_model
         PRIVATE
             litert_tool_display
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
@@ -260,11 +287,40 @@ elseif(APPLE)
             Threads::Threads
             litert_tensor_utils
     )
+elseif(WIN32)
+    target_link_libraries(run_model
+        PRIVATE
+            litert_tool_display
+            litert_tool_flags_arm_vulkan_ml
+            litert_tool_flags_google_tensor
+            litert_tool_flags_intel_openvino
+            litert_tool_flags_mediatek
+            litert_tool_flags_qualcomm
+            litert_tool_flags_samsung
+            ${LITERT_TOOL_COMMON_LIBS}
+            tensorflow-lite
+            ${ABSEIL_TOOL_LIBS}
+            Threads::Threads
+            litert_tensor_utils
+    )
+    if(MSVC)
+        foreach(_litert_tool_flag_lib
+                litert_tool_flags_arm_vulkan_ml
+                litert_tool_flags_google_tensor
+                litert_tool_flags_intel_openvino
+                litert_tool_flags_mediatek
+                litert_tool_flags_qualcomm
+                litert_tool_flags_samsung)
+            target_link_options(run_model PRIVATE
+                "/WHOLEARCHIVE:$<TARGET_FILE:${_litert_tool_flag_lib}>")
+        endforeach()
+    endif()
 else()
     target_link_libraries(run_model
         PRIVATE
             litert_tool_display
             "-Wl,--whole-archive"
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
@@ -291,11 +347,10 @@ target_include_directories(analyze_model
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../..
-        ${TENSORFLOW_SOURCE_DIR}
 )
 
 # Platform-aware linking for analyze_model
-if(ANDROID OR APPLE)
+if(ANDROID OR APPLE OR WIN32)
     target_link_libraries(analyze_model
         PRIVATE
             litert_dump
@@ -333,7 +388,6 @@ target_include_directories(apply_plugin_main
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../..
-        ${TENSORFLOW_SOURCE_DIR}
 )
 
 # Platform-aware linking
@@ -375,6 +429,37 @@ elseif(APPLE)
             ${ABSEIL_TOOL_LIBS}
             Threads::Threads
         )
+elseif(WIN32)
+    target_link_libraries(apply_plugin_main
+        PRIVATE
+            litert_tool_display
+            litert_apply_plugin
+            litert_dump
+            litert_tool_flags_apply_plugin
+            litert_tool_flags_common
+            litert_tool_flags_google_tensor
+            litert_tool_flags_intel_openvino
+            litert_tool_flags_mediatek
+            litert_tool_flags_qualcomm
+            litert_tool_flags_samsung
+            ${LITERT_TOOL_COMMON_LIBS}
+            tensorflow-lite
+            ${ABSEIL_TOOL_LIBS}
+            Threads::Threads
+        )
+    if(MSVC)
+        foreach(_litert_tool_flag_lib
+                litert_tool_flags_apply_plugin
+                litert_tool_flags_common
+                litert_tool_flags_google_tensor
+                litert_tool_flags_intel_openvino
+                litert_tool_flags_mediatek
+                litert_tool_flags_qualcomm
+                litert_tool_flags_samsung)
+            target_link_options(apply_plugin_main PRIVATE
+                "/WHOLEARCHIVE:$<TARGET_FILE:${_litert_tool_flag_lib}>")
+        endforeach()
+    endif()
 else()
     target_link_libraries(apply_plugin_main
         PRIVATE
@@ -409,10 +494,9 @@ target_include_directories(extract_bytecode
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../..
-        ${TENSORFLOW_SOURCE_DIR}
 )
 
-if(ANDROID OR APPLE)
+if(ANDROID OR APPLE OR WIN32)
     target_link_libraries(extract_bytecode
         PRIVATE
             litert_tool_display
@@ -428,9 +512,7 @@ else()
             Threads::Threads
             "-Wl,--start-group"
             litert_tool_display
-            litert_cc_internal
-            litert_core
-            litert_core_model
+            ${LITERT_TOOL_COMMON_LIBS}
             ${ABSEIL_TOOL_LIBS}
             "-Wl,--end-group"
             ${CMAKE_DL_LIBS}
@@ -446,13 +528,13 @@ target_include_directories(npu_numerics_check
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../..
-        ${TENSORFLOW_SOURCE_DIR}
 )
 
 # Platform-aware linking
-if(ANDROID OR APPLE)
+if(ANDROID OR APPLE OR WIN32)
     target_link_libraries(npu_numerics_check
         PRIVATE
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_qualcomm
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
@@ -463,9 +545,21 @@ if(ANDROID OR APPLE)
             Threads::Threads
             litert_tensor_utils
     )
+    if(MSVC)
+        foreach(_litert_tool_flag_lib
+                litert_tool_flags_arm_vulkan_ml
+                litert_tool_flags_qualcomm
+                litert_tool_flags_google_tensor
+                litert_tool_flags_intel_openvino
+                litert_tool_flags_mediatek)
+            target_link_options(npu_numerics_check PRIVATE
+                "/WHOLEARCHIVE:$<TARGET_FILE:${_litert_tool_flag_lib}>")
+        endforeach()
+    endif()
 else()
     target_link_libraries(npu_numerics_check
         PRIVATE
+            litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_qualcomm
             litert_tool_flags_google_tensor
             litert_tool_flags_intel_openvino
@@ -487,14 +581,14 @@ if(LITERT_PLATFORM_ANDROID)
     target_link_libraries(apply_plugin_main PRIVATE ${LOG_LIB})
     target_link_libraries(extract_bytecode PRIVATE ${LOG_LIB})
     target_link_libraries(run_model PRIVATE ${LOG_LIB})
-    # Statically link TFLite GPU/GL core objects for tool executables on Android.
-    if(TARGET litert_tflite_gpu_gl_core)
-        target_link_libraries(analyze_model PRIVATE litert_tflite_gpu_gl_core)
-        target_link_libraries(apply_plugin_main PRIVATE litert_tflite_gpu_gl_core)
-        target_link_libraries(extract_bytecode PRIVATE litert_tflite_gpu_gl_core)
-        target_link_libraries(litert_npu_numerics_check PRIVATE litert_tflite_gpu_gl_core)
-        target_link_libraries(npu_numerics_check PRIVATE litert_tflite_gpu_gl_core)
-        target_link_libraries(run_model PRIVATE litert_tflite_gpu_gl_core)
+    # Statically link ML Drift GPU/GL core objects for tool executables on Android.
+    if(TARGET litert_mldrift_gpu_gl_core)
+        target_link_libraries(analyze_model PRIVATE litert_mldrift_gpu_gl_core)
+        target_link_libraries(apply_plugin_main PRIVATE litert_mldrift_gpu_gl_core)
+        target_link_libraries(extract_bytecode PRIVATE litert_mldrift_gpu_gl_core)
+        target_link_libraries(litert_npu_numerics_check PRIVATE litert_mldrift_gpu_gl_core)
+        target_link_libraries(npu_numerics_check PRIVATE litert_mldrift_gpu_gl_core)
+        target_link_libraries(run_model PRIVATE litert_mldrift_gpu_gl_core)
     endif()
 endif()
 

@@ -174,8 +174,10 @@ cc_library(
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
@@ -183,7 +185,6 @@ cc_library(
         "@com_google_googletest//:gtest",
         "@eigen_archive//:eigen3",
         "@flatbuffers",
-        "@tsl//tsl/platform:logging",
     ],
 )
 
@@ -200,6 +201,7 @@ cc_library(
         "//tflite/tools/delegates:hexagon_delegate_provider",
         "//tflite/tools/delegates:nnapi_delegate_provider",
         "//tflite/tools/delegates:xnnpack_delegate_provider",
+        "//tflite/tools/delegates:ynnpack_delegate_provider",
         "//tflite/tools/delegates/experimental/stable_delegate:delegate_provider",
     ] + select({
         # Metal GPU delegate for iOS has its own setups for kernel tests, so
@@ -533,7 +535,6 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
     deps = [
-        ":op_macros",
         "//tflite:array",
         "//tflite:kernel_api",
         "//tflite:util",
@@ -780,6 +781,9 @@ BUILTIN_KERNEL_DEPS = [
     ":control_flow_common",
     "@eigen_archive//:eigen3",
     "@flatbuffers",
+    "@com_google_absl//absl/algorithm:container",
+    "@com_google_absl//absl/base:nullability",
+    "@com_google_absl//absl/container:inlined_vector",
     "@com_google_absl//absl/types:span",
     "//tflite:framework_stable",
     "//tflite:minimal_logging",
@@ -796,7 +800,9 @@ BUILTIN_KERNEL_DEPS = [
     "//tflite/kernels/internal:optimized_base",
     "//tflite/kernels/internal:portable_tensor_utils",
     "//tflite/kernels/internal:quantization_util",
+    "//tflite/kernels/internal:reduce_utils",
     "//tflite/kernels/internal:reference_base",
+    "//tflite/kernels/internal:reshape_utils",
     "//tflite/kernels/internal:strided_slice_logic",
     "//tflite/kernels/internal:tensor",
     "//tflite/kernels/internal:tensor_utils",
@@ -881,9 +887,12 @@ cc_test(
         ":test_main",
         ":variable_op_kernels",  # buildcleaner: keep
         "//tflite:framework_stable",
+        "//tflite/core:cc_api_experimental",
         "//tflite/core:framework_stable",
         "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/experimental/resource",
+        "//tflite/experimental/resource:mock_resource",
         "//tflite/kernels/internal:tensor",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -1183,6 +1192,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/core/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -1426,6 +1436,24 @@ cc_test(
 )
 
 cc_test(
+    name = "batch_matmul_blockwise_test",
+    size = "small",
+    srcs = ["batch_matmul_blockwise_test.cc"],
+    deps = [
+        ":kernel_util",
+        ":test_delegate_providers_lib",
+        ":test_main",
+        "//tflite/core:framework_stable",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
     name = "batch_matmul_test",
     size = "small",
     srcs = ["batch_matmul_test.cc"],
@@ -1436,6 +1464,7 @@ cc_test(
         "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -1464,6 +1493,8 @@ cc_test(
         "//tflite:framework_stable",
         "//tflite/core:framework_stable",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -1508,13 +1539,13 @@ cc_test(
         ":test_util",
         "//tflite/c:common",
         "//tflite/core/c:c_api_types",
+        "//tflite/kernels/internal:float8",
         "//tflite/kernels/internal:tensor_utils_no_eigen",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
         "@com_google_absl//absl/random",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
-        "@eigen_archive//:eigen3",
     ],
 )
 
@@ -1543,8 +1574,11 @@ cc_test(
         ":kernel_util",
         ":test_main",
         ":test_util",
+        "//tflite:array",
         "//tflite:framework_stable",
         "//tflite:string",
+        "//tflite:util",
+        "//tflite/c:common",
         "//tflite/core:framework_stable",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/memory",
@@ -1582,6 +1616,7 @@ cc_test(
         ":kernel_util",
         ":test_main",
         ":test_util",
+        "//tflite:array",
         "//tflite:framework_stable",
         "//tflite/c:common",
         "//tflite/schema:schema_fbs",
@@ -1641,6 +1676,25 @@ cc_test(
 )
 
 cc_test(
+    name = "dequantize_blockwise_test",
+    size = "small",
+    srcs = ["dequantize_blockwise_test.cc"],
+    deps = [
+        ":kernel_util",
+        ":test_delegate_providers_lib",
+        ":test_main",
+        ":test_util",
+        "//tflite/core:framework_stable",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
     name = "dequantize_test",
     size = "small",
     srcs = ["dequantize_test.cc"],
@@ -1651,6 +1705,7 @@ cc_test(
         "//tflite:framework_stable",
         "//tflite/core:framework_stable",
         "//tflite/core/api",
+        "//tflite/kernels/internal:float8",
         "//tflite/kernels/internal:types",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/memory",
@@ -1703,9 +1758,9 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/core/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
-        "@flatbuffers",
     ],
 )
 
@@ -1893,7 +1948,10 @@ cc_test(
         ":reduce_test_common",
         ":test_main",
         ":test_util",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
         "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
     ],
@@ -1983,11 +2041,13 @@ cc_test(
         ":test_main",
         ":test_util",
         "//tflite:framework_stable",
+        "//tflite/c:c_api_types",
         "//tflite/core:framework_stable",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
-        "@flatbuffers",
+        "@eigen_archive//:eigen3",
     ],
 )
 
@@ -2081,9 +2141,13 @@ cc_test(
     deps = [
         ":reshape_test_common",
         ":test_main",
+        ":test_util",
+        "//tflite:array",
         "//tflite:framework_stable",
         "//tflite:string",
-        "//tflite/core:framework_stable",
+        "//tflite/core/c:common",
+        "//tflite/kernels/internal:reshape_utils",
+        "//tflite/kernels/internal:runtime_shape",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -2115,6 +2179,7 @@ cc_test(
         ":test_main",
         ":test_util",
         "//tflite:string",
+        "//tflite/core/c:c_api_types",
         "//tflite/core/c:common",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
@@ -2147,6 +2212,7 @@ cc_test(
         ":test_main",
         ":test_util",
         "//tflite/core/c:common",
+        "//tflite/kernels/internal:float8",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
     ],
@@ -2203,12 +2269,33 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite:array",
         "//tflite:framework_stable",
         "//tflite/core:framework_stable",
         "//tflite/kernels/internal:tensor",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
         "@com_google_googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "embedding_lookup_blockwise_test",
+    size = "small",
+    srcs = ["embedding_lookup_blockwise_test.cc"],
+    deps = [
+        ":kernel_util",
+        ":reference_ops",
+        ":test_main",
+        ":test_util",
+        "//tflite/core:framework_stable",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers",
     ],
 )
 
@@ -2242,8 +2329,29 @@ cc_test(
         "//tflite:string",
         "//tflite/core:framework_stable",
         "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_googletest//:gtest",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "fully_connected_blockwise_test",
+    size = "small",
+    srcs = ["fully_connected_blockwise_test.cc"],
+    deps = [
+        ":kernel_util",
+        ":reference_ops",
+        ":test_delegate_providers_lib",
+        ":test_main",
+        "//tflite/core:framework_stable",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers",
     ],
 )
 
@@ -2285,6 +2393,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -2366,6 +2475,7 @@ cc_test(
         "//tflite:string",
         "//tflite:string_util",
         "//tflite/core:framework_stable",
+        "//tflite/core/c:common",
         "//tflite/kernels/internal:tensor",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
@@ -2454,6 +2564,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -2467,6 +2578,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -2499,10 +2611,17 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite:string_util",
+        "//tflite/core/c:common",
+        "//tflite/kernels/internal:reference_base",
+        "//tflite/kernels/internal:tensor",
+        "//tflite/kernels/internal:types",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
+        "@com_google_benchmark//:benchmark",
         "@com_google_googletest//:gtest",
         "@eigen_archive//:eigen3",
+        "@ruy//ruy/profiler:instrumentation",
     ],
 )
 
@@ -2705,6 +2824,7 @@ cc_test(
         ":test_main",
         ":test_util",
         "//tflite/core/c:common",
+        "//tflite/kernels/internal:float8",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
     ],
@@ -2746,6 +2866,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
         "@com_google_googletest//:gtest",
@@ -2882,6 +3003,7 @@ cc_test(
     srcs = ["while_test.cc"],
     tags = ["tflite_not_portable_ios"],
     deps = [
+        ":control_flow_common",
         ":subgraph_test_util",
         ":test_main",
         "//tflite:framework_stable",
@@ -2927,6 +3049,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/core/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
         "@com_google_googletest//:gtest",
@@ -2981,6 +3104,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite/c:c_api_types",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
     ],
@@ -3060,6 +3184,7 @@ cc_test(
         "//tflite/kernels/internal:tensor_utils",
         "//tflite/kernels/internal:types",
         "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
     ],
@@ -3149,12 +3274,13 @@ cc_test(
         "hashtable_ops_test.cc",
     ],
     deps = [
+        ":test_main",
+        ":test_util",
         "//tflite:framework_stable",
         "//tflite/core:framework_stable",
         "//tflite/core/api",
         "//tflite/experimental/resource",
-        "//tflite/kernels:test_main",
-        "//tflite/kernels:test_util",
+        "//tflite/experimental/resource:mock_resource",
         "//tflite/kernels/internal:tensor",
         "//tflite/testing:util",
         "@com_google_absl//absl/memory",
@@ -3184,6 +3310,7 @@ cc_test(
     deps = [
         ":test_main",
         ":test_util",
+        "//tflite:array",
         "//tflite:framework_stable",
         "//tflite/c:common",
         "//tflite/core/kernels:builtin_ops",
@@ -3204,6 +3331,7 @@ cc_test(
         "//tflite/core:framework_stable",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
+        "@com_google_benchmark//:benchmark",
         "@com_google_googletest//:gtest",
         "@eigen_archive//:eigen3",
         "@flatbuffers",
@@ -3230,13 +3358,14 @@ cc_test(
     srcs = ["stablehlo_add_test.cc"],
     deps = [
         ":subgraph_test_util",
+        ":test_main",
         ":test_util",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/core:subgraph",
         "//tflite/core/c:common",
         "//tflite/schema:schema_fbs",
-        "@com_google_googletest//:gtest_main",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -3246,13 +3375,14 @@ cc_test(
     srcs = ["stablehlo_multiply_test.cc"],
     deps = [
         ":subgraph_test_util",
+        ":test_main",
         ":test_util",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/core:subgraph",
         "//tflite/core/c:common",
         "//tflite/schema:schema_fbs",
-        "@com_google_googletest//:gtest_main",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -3276,6 +3406,7 @@ cc_test(
     size = "small",
     srcs = ["stablehlo_min_max_test.cc"],
     deps = [
+        ":test_main",
         ":test_util",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
@@ -3283,7 +3414,7 @@ cc_test(
         "//tflite/core/c:common",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/log:absl_log",
-        "@com_google_googletest//:gtest_main",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -3316,7 +3447,7 @@ cc_test(
     ],
 )
 
-# TODO(b/249321616) pull unsorted_segment_test* into seperate `cc_library`.
+# TODO(b/249321616) pull unsorted_segment_test* into separate `cc_library`.
 cc_test(
     name = "unsorted_segment_prod_test",
     size = "small",
@@ -3372,7 +3503,7 @@ cc_test(
     name = "unsorted_segment_min_test",
     size = "small",
     srcs = [
-        "unsorted_segment_sum_test.cc",
+        "unsorted_segment_min_test.cc",
         "unsorted_segment_test.cc",
         "unsorted_segment_test.h",
     ],
@@ -3447,7 +3578,13 @@ cc_test(
 )
 
 tflite_portable_test_suite_combined(
-    combine_conditions = {"deps": [":test_main"]},
+    combine_conditions = {"deps": [
+        ":test_main",
+        "//tflite:array",
+        "//tflite:util",
+        "//tflite/kernels/internal:float8",
+        "//tflite/kernels/internal:reshape_utils",
+    ]},
     # TODO(b/229985981) : Remove `nnapi_args` after adding Relu0To1 is completed.
     nnapi_args = ["--gunit_filter=*Reshape*"],
     #nnapi_args = ["--gunit_filter=-*QuantizedActivationsOpTest.Relu0To1*"],
@@ -3493,4 +3630,30 @@ tflite_combine_cc_tests(
     shard_count = 50,
 )
 
+# Test the YNNPACK delegate
+tflite_combine_cc_tests(
+    name = "combined_all_kernel_with_ynnpack_tests",
+    args = [
+        "--use_ynnpack=true",
+        "--ynnpack_enable_blockwise_quantization=true",
+    ],
+    deps_conditions = [":test_main"],
+    shard_count = 50,
+    tags = ["nochromiumos_arm"],  # b/436979680
+    deps = [
+        "//tflite/delegates/ynnpack:ynnpack_delegate",
+    ],
+)
+
 tflite_self_contained_libs_test_suite(name = "self_contained_libs_tests")
+
+cc_test(
+    name = "register_ref_test",
+    srcs = ["register_ref_test.cc"],
+    deps = [
+        ":reference_ops",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

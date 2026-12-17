@@ -37,6 +37,9 @@ if not os.path.splitext(__file__)[0].endswith(
   from litert.python.litert_wrapper.compiled_model_wrapper import (
       qualcomm_options as qualcomm_options_lib,
   )
+  from litert.python.litert_wrapper.compiled_model_wrapper import (
+      apple_coreai_options as apple_coreai_options_lib,
+  )
 
   HardwareAccelerator = hardware_accelerator.HardwareAccelerator
 else:
@@ -45,6 +48,7 @@ else:
   from ai_edge_litert import gpu_options as gpu_options_lib
   from ai_edge_litert import intel_openvino_options as intel_openvino_options_lib
   from ai_edge_litert import qualcomm_options as qualcomm_options_lib
+  from ai_edge_litert import apple_coreai_options as apple_coreai_options_lib
 # pylint: enable=g-import-not-at-top
 
 CpuOptions = cpu_options_lib.CpuOptions
@@ -64,6 +68,8 @@ IntelOpenVinoGraphBackend = intel_openvino_options_lib.IntelOpenVinoGraphBackend
 IntelOpenVinoPerformanceMode = (
     intel_openvino_options_lib.IntelOpenVinoPerformanceMode
 )
+AppleCoreAiOptions = apple_coreai_options_lib.AppleCoreAiOptions
+AppleCoreAiComputeUnit = apple_coreai_options_lib.AppleCoreAiComputeUnit
 
 
 @dataclasses.dataclass
@@ -75,6 +81,7 @@ class Options:
   _gpu_options: Optional[GpuOptions] = None
   _qualcomm_options: Optional[QualcommOptions] = None
   _intel_openvino_options: Optional[IntelOpenVinoOptions] = None
+  _apple_coreai_options: Optional[AppleCoreAiOptions] = None
 
   def __init__(
       self,
@@ -83,12 +90,14 @@ class Options:
       gpu_options: Optional[GpuOptions] = None,
       qualcomm_options: Optional[QualcommOptions] = None,
       intel_openvino_options: Optional[IntelOpenVinoOptions] = None,
+      apple_coreai_options: Optional[AppleCoreAiOptions] = None,
   ):
     self.hardware_accelerators = hardware_accelerators
     self._cpu_options = cpu_options
     self._gpu_options = gpu_options
     self._qualcomm_options = qualcomm_options
     self._intel_openvino_options = intel_openvino_options
+    self._apple_coreai_options = apple_coreai_options
 
   @classmethod
   def create(cls) -> "Options":
@@ -123,12 +132,20 @@ class Options:
       self._intel_openvino_options = IntelOpenVinoOptions()
     return self._intel_openvino_options
 
+  @property
+  def apple_coreai_options(self) -> AppleCoreAiOptions:
+    """Returns mutable Apple CoreAI options, creating them if needed."""
+    if self._apple_coreai_options is None:
+      self._apple_coreai_options = AppleCoreAiOptions()
+    return self._apple_coreai_options
+
   def _as_flat_kwargs(self) -> dict[str, Any]:
     """Returns kwargs for the internal pybind wrapper."""
     kwargs = {
         "hardware_accel": int(self.hardware_accelerators),
         "cpu_num_threads": 0,
         "cpu_kernel_mode": -1,
+        "cpu_enable_ynnpack": False,
         "xnnpack_flags": -1,
         "xnnpack_weight_cache_path": "",
         "gpu_enforce_f32": False,
@@ -143,6 +160,7 @@ class Options:
         "qualcomm_dsp_performance_mode": -1,
         "qualcomm_use_int64_bias_as_int32": -1,
         "qualcomm_enable_weight_sharing": -1,
+        "qualcomm_enable_just_in_time": -1,
         "qualcomm_use_conv_hmx": -1,
         "qualcomm_use_fold_relu": -1,
         "qualcomm_profiling": -1,
@@ -157,9 +175,12 @@ class Options:
         "qualcomm_backend": -1,
         "qualcomm_saver_output_dir": "",
         "qualcomm_graph_io_tensor_mem_type": -1,
+        "qualcomm_qnn_lib_dir": "",
+        "qualcomm_dsp_skel_dir": "",
         "intel_openvino_graph_backend": -1,
         "intel_openvino_performance_mode": -1,
         "intel_openvino_configs_map": {},
+        "intel_openvino_enable_weight_sharing": -1,
     }
     if self._cpu_options is not None:
       kwargs.update(self._cpu_options._as_flat_kwargs())
@@ -169,4 +190,9 @@ class Options:
       kwargs.update(self._qualcomm_options._as_flat_kwargs())
     if self._intel_openvino_options is not None:
       kwargs.update(self._intel_openvino_options._as_flat_kwargs())
+    # Only passed when set: the wrapper defaults leave them unset.
+    if self._apple_coreai_options is not None:
+      kwargs.update(
+          self._apple_coreai_options._as_flat_kwargs()  # pylint: disable=protected-access
+      )
     return kwargs

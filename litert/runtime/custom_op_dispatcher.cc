@@ -14,17 +14,21 @@
 
 #include "litert/runtime/custom_op_dispatcher.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
-#include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_layout.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_tensor_buffer.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/core/options.h"
@@ -117,6 +121,14 @@ TfLiteStatus CustomOpDispatcher::Prepare(void* user_data,
 Expected<void> CustomOpDispatcher::PrepareHelper(void* user_data,
                                                  TfLiteOpaqueContext* context,
                                                  TfLiteOpaqueNode* node) {
+  auto& self = *static_cast<CustomOpDispatcher*>(user_data);
+  if (!self.buffer_context_) {
+    if (auto buffer_context =
+            LiteRtExternalLiteRtBufferContextT::GetInstance(context);
+        buffer_context) {
+      self.buffer_context_ = *buffer_context;
+    }
+  }
   auto num_inputs = TfLiteOpaqueNodeNumberOfInputs(node);
   std::vector<LiteRtLayout> input_layouts(num_inputs);
   for (auto i = 0; i < num_inputs; ++i) {
@@ -126,8 +138,8 @@ Expected<void> CustomOpDispatcher::PrepareHelper(void* user_data,
     if (layout.has_strides) {
       return Unexpected(
           kLiteRtStatusErrorInvalidArgument,
-          absl::StrFormat("Unexpected layout with strides for tensor %s",
-                          TfLiteOpaqueTensorName(tfl_opaque_tensor)));
+          absl::StrCat("Unexpected layout with strides for tensor ",
+                       TfLiteOpaqueTensorName(tfl_opaque_tensor)));
     }
     input_layouts[i] = static_cast<LiteRtLayout>(layout);
   }
@@ -136,7 +148,6 @@ Expected<void> CustomOpDispatcher::PrepareHelper(void* user_data,
   std::vector<LiteRtLayout> output_layouts;
   output_layouts.resize(num_outputs);
 
-  auto& self = *static_cast<CustomOpDispatcher*>(user_data);
   self.op_kernel_.GetOutputLayouts(self.user_data_, input_layouts.size(),
                                    input_layouts.data(), output_layouts.size(),
                                    output_layouts.data());
@@ -164,6 +175,13 @@ Expected<void> CustomOpDispatcher::InvokeHelper(void* user_data,
                                                 TfLiteOpaqueContext* context,
                                                 TfLiteOpaqueNode* node) {
   auto& self = *static_cast<CustomOpDispatcher*>(user_data);
+  if (!self.buffer_context_) {
+    if (auto buffer_context =
+            LiteRtExternalLiteRtBufferContextT::GetInstance(context);
+        buffer_context) {
+      self.buffer_context_ = *buffer_context;
+    }
+  }
 
   auto num_inputs = TfLiteOpaqueNodeNumberOfInputs(node);
   std::vector<LiteRtTensorBuffer> inputs;
@@ -180,15 +198,17 @@ Expected<void> CustomOpDispatcher::InvokeHelper(void* user_data,
 
   for (auto i = 0; i < num_inputs; ++i) {
     auto* tfl_opaque_tensor = TfLiteOpaqueNodeGetInput(context, node, i);
-    LITERT_ASSIGN_OR_RETURN(auto tensor_buffer,
-                            self.GetTensorBuffer(context, tfl_opaque_tensor));
+    LITERT_ASSIGN_OR_RETURN(
+        auto tensor_buffer,
+        self.GetTensorBuffer(context, tfl_opaque_tensor, /*is_input=*/true));
     inputs.push_back(tensor_buffer.release());
   }
 
   for (auto i = 0; i < num_outputs; ++i) {
     auto* tfl_opaque_tensor = TfLiteOpaqueNodeGetOutput(context, node, i);
-    LITERT_ASSIGN_OR_RETURN(auto tensor_buffer,
-                            self.GetTensorBuffer(context, tfl_opaque_tensor));
+    LITERT_ASSIGN_OR_RETURN(
+        auto tensor_buffer,
+        self.GetTensorBuffer(context, tfl_opaque_tensor, /*is_input=*/false));
     outputs.push_back(tensor_buffer.release());
   }
 
@@ -199,7 +219,8 @@ Expected<void> CustomOpDispatcher::InvokeHelper(void* user_data,
 }
 
 Expected<LiteRtTensorBufferPtr> CustomOpDispatcher::GetTensorBuffer(
-    TfLiteOpaqueContext* context, const TfLiteOpaqueTensor* tfl_opaque_tensor) {
+    TfLiteOpaqueContext* context, const TfLiteOpaqueTensor* tfl_opaque_tensor,
+    bool is_input) {
   // If there is already a tensor buffer associated with the TFL tensor, then
   // return a duplicate. Otherwise create a new one attached to the TFL tensor's
   // data.
@@ -215,6 +236,51 @@ Expected<LiteRtTensorBufferPtr> CustomOpDispatcher::GetTensorBuffer(
       return LiteRtTensorBufferPtr(buffer);
     }
   }
+
+  // For dynamic string output tensors where TfLiteOpaqueTensorByteSize is 0,
+  // allocate a managed temporary TensorBuffer so the custom op kernel can write
+  // to it.
+  LITERT_ASSIGN_OR_RETURN(auto tensor_type,
+                          ConvertTensorType(tfl_opaque_tensor));
+  size_t buffer_size = TfLiteOpaqueTensorByteSize(tfl_opaque_tensor);
+  if (tensor_type.element_type == kLiteRtElementTypeTfString &&
+      buffer_size == 0) {
+    constexpr size_t kDefaultStringBufferSize = 4096;
+    LiteRtRankedTensorType litert_tensor_type =
+        static_cast<LiteRtRankedTensorType>(tensor_type);
+    LiteRtEnvironment env =
+        buffer_context_ ? buffer_context_->GetEnvironment() : nullptr;
+    LITERT_ASSIGN_OR_RETURN(
+        auto managed_buffer,
+        LiteRtTensorBufferT::CreateManaged(
+            env, kLiteRtTensorBufferTypeHostMemory, litert_tensor_type,
+            kDefaultStringBufferSize));
+    return LiteRtTensorBufferPtr(managed_buffer.release());
+  }
+
+  // Constant tensors embedded in FlatBuffers (kTfLiteMmapRo) are 16-byte
+  // aligned rather than LITERT_HOST_MEMORY_BUFFER_ALIGNMENT (64-byte) aligned.
+  // Copy unaligned input tensors into an aligned managed host buffer.
+  void* host_mem_addr = TfLiteOpaqueTensorData(tfl_opaque_tensor);
+  if (is_input && host_mem_addr != nullptr &&
+      reinterpret_cast<uintptr_t>(host_mem_addr) %
+              LITERT_HOST_MEMORY_BUFFER_ALIGNMENT !=
+          0) {
+    LiteRtRankedTensorType litert_tensor_type =
+        static_cast<LiteRtRankedTensorType>(tensor_type);
+    LiteRtEnvironment env =
+        buffer_context_ ? buffer_context_->GetEnvironment() : nullptr;
+    LITERT_ASSIGN_OR_RETURN(auto managed_buffer,
+                            LiteRtTensorBufferT::CreateManaged(
+                                env, kLiteRtTensorBufferTypeHostMemory,
+                                litert_tensor_type, buffer_size));
+    if (buffer_size > 0) {
+      LITERT_ASSIGN_OR_RETURN(void* dst_addr, managed_buffer->GetHostBuffer());
+      std::memcpy(dst_addr, host_mem_addr, buffer_size);
+    }
+    return LiteRtTensorBufferPtr(managed_buffer.release());
+  }
+
   return CreateHostTensorBufferFromTflTensor(context, tfl_opaque_tensor);
 }
 

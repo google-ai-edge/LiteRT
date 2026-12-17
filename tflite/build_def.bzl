@@ -1,7 +1,22 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 """Build macros for TF Lite."""
 
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("@org_tensorflow//tensorflow:tensorflow.bzl", "if_oss", "tf_binary_additional_srcs", "tf_cc_shared_object")
+load("@org_tensorflow//tensorflow:tensorflow.bzl", "if_oss", "tf_cc_shared_object")
 load("//tflite:special_rules.bzl", "tflite_copts_extra")
 load("//tflite/java:aar_with_jni.bzl", "aar_with_jni")
 load("@build_bazel_rules_android//android:rules.bzl", "android_library")
@@ -13,6 +28,17 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 # buildifier: disable=out-of-order-load
 def register_extension_info(**kwargs):
     pass
+
+# Root of the repository that contains the TFLite sources, relative to the
+# execution root: "." when LiteRT is the main repository and "external/<repo>"
+# when LiteRT is an external repository. Pass it as `-I` to flatc so that `.fbs`
+# schema includes are resolved relative to this repository rather than to
+# TensorFlow's.
+# copybara:comment_begin(oss-only)
+workspace_root = Label("//:WORKSPACE").workspace_root or "."
+# copybara:comment_end_and_uncomment_begin
+# workspace_root = "."
+# copybara:uncomment_end
 
 def clean_dep(target):
     """Returns string to 'target' in @litert repository.
@@ -212,6 +238,16 @@ def tflite_jni_linkopts():
     """Defines linker flags for linking TFLite binary with JNI."""
     return tflite_jni_linkopts_unstripped() + tflite_symbol_opts() + tflite_pagesize_linkopts()
 
+def tflite_exec_properties(memory = "20g"):
+    """Defines exec_properties for TFLite targets."""
+    return if_oss(
+        None,
+        select({
+            "//tools/cpp:asan_build": {"cpp_link.mem": memory},
+            "//conditions:default": None,
+        }),
+    )
+
 def tflite_jni_binary(
         name,
         copts = tflite_copts(),
@@ -237,9 +273,7 @@ def tflite_jni_binary(
         clean_dep("@org_tensorflow//tensorflow:windows"): [],
         "//conditions:default": [
             "-Wl,--version-script,$(location {})".format(linkscript),
-            # copybara:uncomment_begin(google-only)
-            # "-Wl,--undefined-version",
-            # copybara:uncomment_end
+            "-Wl,--undefined-version",
             "-Wl,-soname," + name,
         ],
     })
@@ -275,58 +309,6 @@ def tflite_cc_shared_object(
         framework_so = [],
         per_os_targets = per_os_targets,
         **kwargs
-    )
-
-def tf_to_tflite(name, src, options, out):
-    """Convert a frozen tensorflow graphdef to TF Lite's flatbuffer.
-
-    Args:
-      name: Name of rule.
-      src: name of the input graphdef file.
-      options: options passed to TFLite Converter.
-      out: name of the output flatbuffer file.
-    """
-
-    toco_cmdline = " ".join([
-        "$(location //tflite/python:tflite_convert)",
-        "--enable_v1_converter",
-        ("--graph_def_file=$(location %s)" % src),
-        ("--output_file=$(location %s)" % out),
-    ] + options)
-    native.genrule(
-        name = name,
-        srcs = [src],
-        outs = [out],
-        cmd = toco_cmdline,
-        tools = ["//tflite/python:tflite_convert"] + tf_binary_additional_srcs(),
-    )
-
-def DEPRECATED_tf_to_tflite(name, src, options, out):
-    """DEPRECATED Convert a frozen tensorflow graphdef to TF Lite's flatbuffer, using toco.
-
-    Please use tf_to_tflite instead.
-    TODO(b/138396996): Migrate away from this deprecated rule.
-
-    Args:
-      name: Name of rule.
-      src: name of the input graphdef file.
-      options: options passed to TOCO.
-      out: name of the output flatbuffer file.
-    """
-
-    toco_cmdline = " ".join([
-        "$(location //tflite/toco:toco)",
-        "--input_format=TENSORFLOW_GRAPHDEF",
-        "--output_format=TFLITE",
-        ("--input_file=$(location %s)" % src),
-        ("--output_file=$(location %s)" % out),
-    ] + options)
-    native.genrule(
-        name = name,
-        srcs = [src],
-        outs = [out],
-        cmd = toco_cmdline,
-        tools = ["//tflite/toco:toco"] + tf_binary_additional_srcs(),
     )
 
 def tflite_to_json(name, src, out):
@@ -506,6 +488,7 @@ def gen_model_coverage_test(
                 "notsan",
             ] + tags + coverage_tags,
             deps = full_deps,
+            type_checking = False,
         )
 
 def tflite_custom_cc_library(
@@ -779,6 +762,10 @@ def tflite_combine_cc_tests(
           can plugin their own test driver and entry point.
       **kwargs: kwargs to pass to the cc_test rule of the test suite.
     """
+    cc_test_args = dict(kwargs)
+    size = cc_test_args.pop("size", "large")
+    extra_deps = cc_test_args.pop("deps", [])
+
     combined_test_srcs = {}
     combined_test_deps = {}
     for r in native.existing_rules().values():
@@ -814,12 +801,16 @@ def tflite_combine_cc_tests(
         else:
             combined_test_deps.pop("@@rules_cc" + "//:link_extra_lib", None)
 
+        # Merge explicitly provided extra dependencies
+        for d in extra_deps:
+            combined_test_deps[d] = True
+
         cc_test(
             name = name,
-            size = "large",
+            size = size,
             srcs = list(combined_test_srcs),
             deps = list(combined_test_deps),
-            **kwargs
+            **cc_test_args
         )
         build_test(
             name = "%s_build_test" % name,

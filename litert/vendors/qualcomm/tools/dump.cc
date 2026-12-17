@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "litert/vendors/qualcomm/tools/dump.h"  // Include the header with the new signature
+#include "litert/vendors/qualcomm/tools/dump.h"
 
-#include <string>  // Include for std::string
+#include <string>
 
-#include "absl/strings/str_cat.h"  // from @com_google_absl  // For concatenating strings efficiently
-#include "absl/strings/str_format.h"  // from @com_google_absl  // Use StrFormat to return strings
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "litert/vendors/qualcomm/qnn_manager.h"  // For QnnManager definition
+#include "litert/vendors/qualcomm/qnn_manager.h"
 #include "QnnInterface.h"  // from @qairt
 #include "System/QnnSystemInterface.h"  // from @qairt
 
@@ -28,7 +28,6 @@ namespace {
 
 static constexpr absl::string_view kNullDumpTpl = "%s : nullptr\n";
 
-// Changed signature: Returns std::string
 std::string Dump(const QnnInterface_t* interface) {
   static constexpr absl::string_view kQnnInterfaceHeader = "< QnnInterface_t >";
   // NOLINTBEGIN
@@ -42,14 +41,12 @@ std::string Dump(const QnnInterface_t* interface) {
   // NOLINTEND
 
   if (interface == nullptr) {
-    // Return the formatted string directly
     return absl::StrFormat(kNullDumpTpl, kQnnInterfaceHeader);
   }
 
   const auto core_version = interface->apiVersion.coreApiVersion;
   const auto backend_version = interface->apiVersion.backendApiVersion;
 
-  // Return the formatted string directly
   return absl::StrFormat(kQnnInterfaceDumpTpl, kQnnInterfaceHeader,
                          interface->providerName, interface->backendId,
                          core_version.major, core_version.minor,
@@ -57,7 +54,6 @@ std::string Dump(const QnnInterface_t* interface) {
                          backend_version.minor, backend_version.patch);
 }
 
-// Changed signature: Returns std::string
 std::string Dump(const QnnSystemInterface_t* interface) {
   static constexpr absl::string_view kQnnSystemInterfaceHeader =
       "< QnnSystemInterface_t >";
@@ -71,13 +67,11 @@ std::string Dump(const QnnSystemInterface_t* interface) {
   // NOLINTEND
 
   if (interface == nullptr) {
-    // Return the formatted string directly
     return absl::StrFormat(kNullDumpTpl, kQnnSystemInterfaceHeader);
   }
 
   const auto system_version = interface->systemApiVersion;
 
-  // Return the formatted string directly
   return absl::StrFormat(kQnnSystemInterfaceDumpTpl, kQnnSystemInterfaceHeader,
                          interface->providerName, interface->backendId,
                          system_version.major, system_version.minor,
@@ -86,10 +80,7 @@ std::string Dump(const QnnSystemInterface_t* interface) {
 
 }  // namespace
 
-// Changed signature: Returns std::string
 std::string Dump(const QnnManager& qnn) {
-  // Call the internal Dump functions, get their strings, and concatenate them.
-  // absl::StrCat is generally preferred over repeated string operator+=
   return absl::StrCat(Dump(qnn.interface_), Dump(qnn.system_interface_));
 }
 }  // namespace litert::qnn::internal

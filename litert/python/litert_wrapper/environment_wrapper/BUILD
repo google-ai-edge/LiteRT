@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# copybara:uncomment load("@rules_python//python:py_test.bzl", "py_test")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 
 WINDOWS_PYBIND_UNDEFS = select({
     "//litert:windows": [
@@ -35,17 +36,12 @@ cc_library(
     srcs = ["environment_wrapper.cc"],
     hdrs = ["environment_wrapper.h"],
     deps = [
+        "//litert/cc:litert_environment",
         "//litert/cc:litert_environment_options",
-        "//litert/cc/dynamic_runtime:litert_environment",
         "//litert/python/litert_wrapper/common:litert_wrapper_utils",
+        "//third_party/py/python_runtime:headers",  # buildcleaner: keep
         "@com_google_absl//absl/types:span",
-        "@xla//third_party/python_runtime:headers",  # buildcleaner: keep
-    ] + select({
-        "//litert:windows": [
-            "//litert/c:litert_runtime_c_api_import",
-        ],
-        "//conditions:default": [],
-    }),
+    ],
 )
 
 pybind_extension(
@@ -66,8 +62,8 @@ pybind_extension(
     wrap_py_init = True,
     deps = [
         ":environment_wrapper_lib",
+        "//third_party/py/python_runtime:headers",
         "@pybind11",
-        "@xla//third_party/python_runtime:headers",
     ],
 )
 
@@ -75,8 +71,24 @@ py_library(
     name = "environment",
     srcs = ["environment.py"],
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_litert_environment_wrapper",
     ],
 )
+
+# copybara:uncomment_begin(google-only)
+# py_test(
+#     name = "environment_test",
+#     srcs = ["environment_test.py"],
+#     tags = [
+#         "no_oss",
+#     ],
+#     # copybara:uncomment type_checking = False,
+#     deps = [
+#         ":_pywrap_litert_environment_wrapper",
+#         ":environment",
+#     ],
+# )
+# copybara:uncomment_end

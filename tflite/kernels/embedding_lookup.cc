@@ -29,22 +29,42 @@ limitations under the License.
 //   When indices are out of bound, the ops will not succeed.
 //
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
-#include <utility>
+#include <vector>
 
 #include "tflite/c/c_api_types.h"
 #include "tflite/core/c/common.h"
+#include "tflite/kernels/dequantize.h"
+#include "tflite/kernels/internal/kernel_utils.h"
 #include "tflite/kernels/internal/tensor_ctypes.h"
 #include "tflite/kernels/kernel_util.h"
 #include "tflite/types/half.h"
 #include "tflite/util.h"
+
 namespace tflite {
 namespace ops {
 namespace builtin {
 namespace embedding_lookup {
+
+namespace {
+
+TfLiteStatus ValidateLookupIndex(TfLiteContext* context, int32_t idx,
+                                 int row_size) {
+  if (idx >= row_size || idx < 0) {
+    TF_LITE_KERNEL_LOG(context,
+                       "Embedding Lookup: index out of bounds. "
+                       "Got %" PRId32 ", and bounds are [0, %d]",
+                       idx, row_size - 1);
+    return kTfLiteError;
+  }
+  return kTfLiteOk;
+}
+
+}  // namespace
 
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, NumInputs(node), 2);
@@ -59,7 +79,22 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 1, &value));
   TF_LITE_ENSURE(context, NumDimensions(value) >= 2);
 
-  if (value->quantization.type == kTfLiteAffineQuantization) {
+  if (const TfLiteBlockwiseQuantizationV2* params =
+          dequantize::GetBlockwiseQuantizationV2(value)) {
+    // N-D blockwise quantized tables are dequantized row by row into float
+    // outputs (see EvalBlockwiseV2).
+    TF_LITE_ENSURE_OK(context, dequantize::ValidateBlockwiseQuantizationV2(
+                                   context, value, params));
+    TF_LITE_ENSURE(
+        context,
+        value->type == kTfLiteInt2 || value->type == kTfLiteInt4 ||
+            value->type == kTfLiteUInt4 || value->type == kTfLiteInt8 ||
+            value->type == kTfLiteUInt8 || value->type == kTfLiteInt16);
+    TfLiteTensor* output;
+    TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 0, &output));
+    TF_LITE_ENSURE(context, output->type == kTfLiteFloat32 ||
+                                output->type == kTfLiteFloat16);
+  } else if (value->quantization.type == kTfLiteAffineQuantization) {
     const auto qparams = static_cast<const TfLiteAffineQuantization*>(
         value->quantization.params);
     TF_LITE_ENSURE(context, qparams->scale != nullptr);
@@ -92,46 +127,31 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 
   TfLiteTensor* output;
   TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 0, &output));
-  TfLiteIntArray* output_size = TfLiteIntArrayCreate(NumDimensions(value));
-
-  output_size->data[0] = SizeOfDimension(lookup, 0);
-  output_size->data[1] = SizeOfDimension(value, 1);
-  for (int i = 2; i < NumDimensions(value); i++) {
-    output_size->data[i] = SizeOfDimension(value, i);
-  }
-  return context->ResizeTensor(context, output, output_size);
+  return kernel_utils::ResizeLookupOutputTensor(context, *lookup, *value,
+                                                output);
 }
 
 TfLiteStatus EvalSimple(TfLiteContext* context, TfLiteNode* node,
                         const TfLiteTensor* lookup, const TfLiteTensor* value,
                         TfLiteTensor* output) {
-  const int row_size = SizeOfDimension(value, 0);
-  if (row_size == 0) {
-    // Propagate empty tensor if input is empty
+  const int lookup_size = SizeOfDimension(lookup, 0);
+  if (lookup_size == 0) {
+    // Propagate empty output tensor if lookup has zero elements.
     return kTfLiteOk;
   }
+  const int row_size = SizeOfDimension(value, 0);
+  TF_LITE_ENSURE(context, row_size > 0);
   const size_t row_bytes = value->bytes / row_size;
 
   char* output_raw = GetTensorData<char>(output);
   const char* value_raw = GetTensorData<char>(value);
   const int32_t* lookup_data = GetTensorData<int32_t>(lookup);
-  for (int i = 0; i < SizeOfDimension(lookup, 0); i++) {
+  for (int i = 0; i < lookup_size; i++) {
     const int32_t idx = lookup_data[i];
-    if (idx >= row_size || idx < 0) {
-      TF_LITE_KERNEL_LOG(context,
-                         "Embedding Lookup: index out of bounds. "
-                         "Got %" PRId32 ", and bounds are [0, %d]",
-                         idx, row_size - 1);
-      return kTfLiteError;
-    } else {
-      CheckedInt<size_t> offset_output = CheckedInt<size_t>(i) * row_bytes;
-      CheckedInt<size_t> offset_value = CheckedInt<size_t>(idx) * row_bytes;
-      if (offset_output.Overflow() || offset_value.Overflow()) {
-        TF_LITE_KERNEL_LOG(context, "Embedding Lookup: offset overflow.");
-        return kTfLiteError;
-      }
-      std::memcpy(output_raw + offset_output.Value(),
-                  value_raw + offset_value.Value(), row_bytes);
+    TF_LITE_ENSURE_OK(context, ValidateLookupIndex(context, idx, row_size));
+    if (row_bytes > 0) {
+      std::memcpy(output_raw + static_cast<size_t>(i) * row_bytes,
+                  value_raw + static_cast<size_t>(idx) * row_bytes, row_bytes);
     }
   }
   return kTfLiteOk;
@@ -144,16 +164,16 @@ void Unpack4Bit(float scaling_factor, size_t col_size, const int8_t* value_ptr,
   size_t j = 0;
   size_t i4_idx = 0;
   for (; j + 1 < col_size; j += 2, ++i4_idx) {
-    int8_t i4_val = value_ptr[i4_idx];
-    int8_t i8_val0 = i4_val << 4;
-    int8_t i8_val1 = i4_val & 0xF0;
+    uint8_t i4_val = static_cast<uint8_t>(value_ptr[i4_idx]);
+    int8_t i8_val0 = static_cast<int8_t>(i4_val << 4);
+    int8_t i8_val1 = static_cast<int8_t>(i4_val & 0xF0);
 
     output_ptr[j] = i8_val0 * scaling_factor0;
     output_ptr[j + 1] = i8_val1 * scaling_factor0;
   }
   if (col_size & 1) {
-    int8_t i4_val = value_ptr[i4_idx];
-    int8_t i8_val0 = i4_val << 4;
+    uint8_t i4_val = static_cast<uint8_t>(value_ptr[i4_idx]);
+    int8_t i8_val0 = static_cast<int8_t>(i4_val << 4);
     output_ptr[j] = i8_val0 * scaling_factor0;
   }
 }
@@ -165,11 +185,11 @@ void Unpack2Bit(float scaling_factor, size_t col_size, const int8_t* value_ptr,
   size_t j = 0;
   size_t i2_idx = 0;
   for (; j + 3 < col_size; j += 4, ++i2_idx) {
-    int8_t i2_val = value_ptr[i2_idx];
+    uint8_t i2_val = static_cast<uint8_t>(value_ptr[i2_idx]);
     int8_t i8_val0 = static_cast<int8_t>(i2_val << 6);
-    int8_t i8_val1 = static_cast<int8_t>(i2_val << 4) & 0xC0;
-    int8_t i8_val2 = static_cast<int8_t>(i2_val << 2) & 0xC0;
-    int8_t i8_val3 = i2_val & 0xC0;
+    int8_t i8_val1 = static_cast<int8_t>((i2_val << 4) & 0xC0);
+    int8_t i8_val2 = static_cast<int8_t>((i2_val << 2) & 0xC0);
+    int8_t i8_val3 = static_cast<int8_t>(i2_val & 0xC0);
 
     output_ptr[j] = i8_val0 * scaling_factor0;
     output_ptr[j + 1] = i8_val1 * scaling_factor0;
@@ -178,17 +198,30 @@ void Unpack2Bit(float scaling_factor, size_t col_size, const int8_t* value_ptr,
   }
   size_t rem = col_size - j;
   if (rem) {
-    int8_t i2_val = value_ptr[i2_idx];
+    uint8_t i2_val = static_cast<uint8_t>(value_ptr[i2_idx]);
     int8_t i8_val0 = static_cast<int8_t>(i2_val << 6);
     output_ptr[j] = i8_val0 * scaling_factor0;
     if (rem & 2) {
-      int8_t i8_val1 = static_cast<int8_t>(i2_val << 4) & 0xC0;
+      int8_t i8_val1 = static_cast<int8_t>((i2_val << 4) & 0xC0);
       output_ptr[j + 1] = i8_val1 * scaling_factor0;
       if (rem & 1) {
-        int8_t i8_val2 = static_cast<int8_t>(i2_val << 2) & 0xC0;
+        int8_t i8_val2 = static_cast<int8_t>((i2_val << 2) & 0xC0);
         output_ptr[j + 2] = i8_val2 * scaling_factor0;
       }
     }
+  }
+}
+
+template <typename T>
+void UnpackSubByteElements(TfLiteType type, float scaling_factor,
+                           size_t num_elements, size_t elem_offset,
+                           const int8_t* value_ptr, T* output_ptr) {
+  if (type == kTfLiteInt2) {
+    Unpack2Bit(scaling_factor, num_elements, &value_ptr[elem_offset >> 2],
+               output_ptr);
+  } else {
+    Unpack4Bit(scaling_factor, num_elements, &value_ptr[elem_offset >> 1],
+               output_ptr);
   }
 }
 
@@ -214,16 +247,11 @@ TfLiteStatus EvalBlockwise(TfLiteContext* context, TfLiteNode* node,
     return kTfLiteError;
   }
   const int row_size = SizeOfDimension(value, 0);
+  size_t col_size = 0;
+  TF_LITE_ENSURE_OK(context,
+                    kernel_utils::CheckedDimensionProduct(
+                        context, *value, 1, NumDimensions(value), col_size));
 
-  // col_size after we flatten tensor into 2D.
-  CheckedInt<size_t> col_size = 1;
-  for (int i = 1; i < NumDimensions(value); i++) {
-    col_size = col_size * CheckedInt<size_t>(SizeOfDimension(value, i));
-    if (col_size.Overflow()) {
-      TF_LITE_KERNEL_LOG(context, "Embedding Lookup: col_size overflow.");
-      return kTfLiteError;
-    }
-  }
   const auto quantization_params =
       reinterpret_cast<const TfLiteBlockwiseQuantization*>(
           value->quantization.params);
@@ -233,52 +261,20 @@ TfLiteStatus EvalBlockwise(TfLiteContext* context, TfLiteNode* node,
 
   float* output_fp32_ptr = GetTensorData<float>(output);
   half* output_fp16_ptr = GetTensorData<half>(output);
-
   const int8_t* value_ptr = GetTensorData<int8_t>(value);
   const int32_t* lookup_data = GetTensorData<int32_t>(lookup);
 
-  // Wrap the correct 2/4-bit float32/float16 unpacking function.
-  auto [unpack_to_fp32, unpack_to_fp16] =
-      value->type == kTfLiteInt2
-          ? std::make_pair(Unpack2Bit<float>, Unpack2Bit<half>)
-          : std::make_pair(Unpack4Bit<float>, Unpack4Bit<half>);
-  const int values_per_byte = value->type == kTfLiteInt2 ? 4 : 2;
-  std::function<void(float, size_t, size_t)> unpack;
-  if (output->type == kTfLiteFloat32) {
-    unpack = [&, unpack = unpack_to_fp32](float scaling_factor,
-                                          size_t value_offset,
-                                          size_t output_offset) {
-      unpack(scaling_factor, blocksize,
-             &value_ptr[value_offset / values_per_byte],
-             &output_fp32_ptr[output_offset]);
-    };
-  } else {
-    unpack = [&, unpack = unpack_to_fp16](float scaling_factor,
-                                          size_t value_offset,
-                                          size_t output_offset) {
-      unpack(scaling_factor, blocksize,
-             &value_ptr[value_offset / values_per_byte],
-             &output_fp16_ptr[output_offset]);
-    };
-  }
-
-  if (col_size.Value() % blocksize != 0) {
+  if (col_size % blocksize != 0) {
     TF_LITE_KERNEL_LOG(context,
                        "Embedding Lookup: lookup dimension %zu must be "
                        "divisible by blocksize %d",
-                       col_size.Value(), blocksize);
+                       col_size, blocksize);
     return kTfLiteError;
   }
-  size_t num_blocks = col_size.Value() / blocksize;
+  const size_t num_blocks = col_size / blocksize;
   for (int i = 0; i < dimension_size; i++) {
-    int idx = lookup_data[i];
-    if (idx >= row_size || idx < 0) {
-      TF_LITE_KERNEL_LOG(context,
-                         "Embedding Lookup: index out of bounds. "
-                         "Got %d, and bounds are [0, %d]",
-                         idx, row_size - 1);
-      return kTfLiteError;
-    }
+    const int32_t idx = lookup_data[i];
+    TF_LITE_ENSURE_OK(context, ValidateLookupIndex(context, idx, row_size));
     CheckedInt<size_t> output_row_offset = CheckedInt<size_t>(i) * col_size;
     CheckedInt<size_t> scale_offset = CheckedInt<size_t>(idx) * num_blocks;
     CheckedInt<size_t> value_offset = CheckedInt<size_t>(idx) * col_size;
@@ -298,41 +294,238 @@ TfLiteStatus EvalBlockwise(TfLiteContext* context, TfLiteNode* node,
         TF_LITE_KERNEL_LOG(context, "Embedding Lookup: offset overflow.");
         return kTfLiteError;
       }
-      unpack(scaling_factor, val_off.Value(), out_off.Value());
+      if (output->type == kTfLiteFloat32) {
+        UnpackSubByteElements(value->type, scaling_factor, blocksize,
+                              val_off.Value(), value_ptr,
+                              &output_fp32_ptr[out_off.Value()]);
+      } else {
+        UnpackSubByteElements(value->type, scaling_factor, blocksize,
+                              val_off.Value(), value_ptr,
+                              &output_fp16_ptr[out_off.Value()]);
+      }
     }
   }
   return kTfLiteOk;
+}
+
+// One line of a looked up row of a table quantized with N-D blockwise
+// quantization (`kTfLiteBlockwiseQuantizationV2`): the elements along the last
+// dimension, and the block parameters of the first block of the line.
+struct BlockwiseLine {
+  const uint8_t* value_data;
+  // Index of the first element of the line in `value_data`.
+  int64_t value_line_offset;
+  int64_t line_size;
+  int64_t line_block_size;
+  const TfLiteTensor* scale_tensor;
+  int64_t scale_index;
+  int64_t scale_stride;
+  // Null if there is no zero point tensor, which means a zero point of 0.
+  const TfLiteTensor* zero_point_tensor;
+  int64_t zero_point_index;
+  int64_t zero_point_stride;
+};
+
+// Dequantizes `line` into `output_line`, which points to `line.line_size`
+// elements of type T. The block parameters are read once per block.
+//
+// This is the only part of the blockwise lookup that depends on the element
+// type of the table (kType) and of the output (T).
+template <TfLiteType kType, typename T>
+void DequantizeBlockwiseLine(const BlockwiseLine& line, void* output_line) {
+  const uint8_t* const value_data = line.value_data;
+  const int64_t value_line_offset = line.value_line_offset;
+  const int64_t line_size = line.line_size;
+  const int64_t line_block_size = line.line_block_size;
+  const TfLiteTensor* const scale_tensor = line.scale_tensor;
+  const TfLiteTensor* const zero_point_tensor = line.zero_point_tensor;
+  const int64_t scale_stride = line.scale_stride;
+  const int64_t zero_point_stride = line.zero_point_stride;
+  int64_t scale_index = line.scale_index;
+  int64_t zero_point_index = line.zero_point_index;
+  T* const output = static_cast<T*>(output_line);
+  for (int64_t start = 0; start < line_size; start += line_block_size) {
+    const float scale =
+        dequantize::GetBlockwiseParamAsFloat(scale_tensor, scale_index);
+    const float zero_point = zero_point_tensor == nullptr
+                                 ? 0.0f
+                                 : dequantize::GetBlockwiseParamAsFloat(
+                                       zero_point_tensor, zero_point_index);
+    const int64_t end = std::min(line_size, start + line_block_size);
+    for (int64_t k = start; k < end; ++k) {
+      const float q =
+          static_cast<float>(dequantize::GetBlockwiseQuantizedValue<kType>(
+              value_data, value_line_offset + k));
+      output[k] = static_cast<T>(scale * (q - zero_point));
+    }
+    scale_index += scale_stride;
+    zero_point_index += zero_point_stride;
+  }
+}
+
+using DequantizeBlockwiseLineFn = void (*)(const BlockwiseLine& line,
+                                           void* output_line);
+
+// Looks up rows of a table quantized with N-D blockwise quantization
+// (`kTfLiteBlockwiseQuantizationV2`) and dequantizes them:
+//
+//   output[i, ...] = scale[b] * (value[lookup[i], ...] - zero_point[b]),
+//   b = floor([lookup[i], ...] / block_shape)
+//
+// where a scale or zero point tensor of extent 1 along a dimension broadcasts
+// along it, and a missing zero point tensor means a zero point of 0. Only the
+// looked up rows are read, so the table is never unpacked as a whole. Each row
+// is walked as lines along the last dimension, and the block parameters are
+// read once per block of a line.
+//
+// Everything here is independent of the element types of the table and of the
+// output, so there is a single copy of it. `dequantize_line` does the part that
+// depends on them and is called once per line; `output_element_size` is the
+// size of an output element in bytes.
+TfLiteStatus EvalBlockwiseV2Impl(TfLiteContext* context,
+                                 const TfLiteTensor* lookup,
+                                 const TfLiteTensor* value,
+                                 const TfLiteBlockwiseQuantizationV2* params,
+                                 void* output_data, size_t output_element_size,
+                                 DequantizeBlockwiseLineFn dequantize_line) {
+  const int lookup_size = SizeOfDimension(lookup, 0);
+  if (lookup_size == 0) {
+    return kTfLiteOk;
+  }
+  TF_LITE_ENSURE_OK(context, dequantize::ValidateBlockwiseQuantizationV2Buffers(
+                                 context, value, params));
+  TF_LITE_ENSURE(context, output_data != nullptr);
+
+  const int rank = NumDimensions(value);
+  const int row_size = SizeOfDimension(value, 0);
+  size_t col_size = 0;
+  TF_LITE_ENSURE_OK(context, kernel_utils::CheckedDimensionProduct(
+                                 context, *value, 1, rank, col_size));
+
+  const TfLiteTensor* scale_tensor = &context->tensors[params->scale];
+  const TfLiteTensor* zero_point_tensor =
+      params->zero_point == kTfLiteOptionalTensor
+          ? nullptr
+          : &context->tensors[params->zero_point];
+  const std::vector<int64_t> scale_strides =
+      dequantize::GetBlockwiseParamsStrides(scale_tensor, rank);
+  const std::vector<int64_t> zero_point_strides =
+      dequantize::GetBlockwiseParamsStrides(zero_point_tensor, rank);
+  const int row_block_size = params->block_shape->data[0];
+  // `rank` >= 2, so the last dimension is not the row dimension.
+  const int last_dim = rank - 1;
+  const int64_t line_size = SizeOfDimension(value, last_dim);
+  const int64_t line_block_size = params->block_shape->data[last_dim];
+  const size_t num_lines = line_size == 0 ? 0 : col_size / line_size;
+
+  const uint8_t* value_data = GetTensorData<uint8_t>(value);
+  const int32_t* lookup_data = GetTensorData<int32_t>(lookup);
+  // Coordinates of the current line within a row, along dimensions 1 to
+  // rank - 2.
+  std::vector<int> line_coords(rank, 0);
+  for (int i = 0; i < lookup_size; ++i) {
+    const int32_t idx = lookup_data[i];
+    TF_LITE_ENSURE_OK(context, ValidateLookupIndex(context, idx, row_size));
+    CheckedInt<size_t> value_offset = CheckedInt<size_t>(idx) * col_size;
+    CheckedInt<size_t> output_offset = CheckedInt<size_t>(i) * col_size;
+    if (value_offset.Overflow() || output_offset.Overflow()) {
+      TF_LITE_KERNEL_LOG(context, "Embedding Lookup: offset overflow.");
+      return kTfLiteError;
+    }
+    const int64_t row_block = idx / row_block_size;
+    std::fill(line_coords.begin(), line_coords.end(), 0);
+    for (size_t line = 0; line < num_lines; ++line) {
+      int64_t scale_index = row_block * scale_strides[0];
+      int64_t zero_point_index = row_block * zero_point_strides[0];
+      for (int d = 1; d < last_dim; ++d) {
+        const int64_t block_coord =
+            line_coords[d] / params->block_shape->data[d];
+        scale_index += block_coord * scale_strides[d];
+        zero_point_index += block_coord * zero_point_strides[d];
+      }
+      const int64_t line_offset = static_cast<int64_t>(line) * line_size;
+      BlockwiseLine blockwise_line;
+      blockwise_line.value_data = value_data;
+      blockwise_line.value_line_offset = value_offset.Value() + line_offset;
+      blockwise_line.line_size = line_size;
+      blockwise_line.line_block_size = line_block_size;
+      blockwise_line.scale_tensor = scale_tensor;
+      blockwise_line.scale_index = scale_index;
+      blockwise_line.scale_stride = scale_strides[last_dim];
+      blockwise_line.zero_point_tensor = zero_point_tensor;
+      blockwise_line.zero_point_index = zero_point_index;
+      blockwise_line.zero_point_stride = zero_point_strides[last_dim];
+      dequantize_line(
+          blockwise_line,
+          static_cast<char*>(output_data) +
+              (output_offset.Value() + line_offset) * output_element_size);
+      // Move to the next line in row-major order.
+      for (int d = last_dim - 1; d >= 1; --d) {
+        if (++line_coords[d] < SizeOfDimension(value, d)) break;
+        line_coords[d] = 0;
+      }
+    }
+  }
+  return kTfLiteOk;
+}
+
+template <typename T>
+TfLiteStatus EvalBlockwiseV2(TfLiteContext* context, const TfLiteTensor* lookup,
+                             const TfLiteTensor* value,
+                             const TfLiteBlockwiseQuantizationV2* params,
+                             T* output_data) {
+  DequantizeBlockwiseLineFn dequantize_line = nullptr;
+  switch (value->type) {
+    case kTfLiteInt2:
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt2, T>;
+      break;
+    case kTfLiteInt4:
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt4, T>;
+      break;
+    case kTfLiteUInt4:
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteUInt4, T>;
+      break;
+    case kTfLiteInt8:
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt8, T>;
+      break;
+    case kTfLiteUInt8:
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteUInt8, T>;
+      break;
+    case kTfLiteInt16:
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt16, T>;
+      break;
+    default:
+      TF_LITE_KERNEL_LOG(context,
+                         "Embedding Lookup: type %s is not supported for "
+                         "blockwise quantized tables.",
+                         TfLiteTypeGetName(value->type));
+      return kTfLiteError;
+  }
+  return EvalBlockwiseV2Impl(context, lookup, value, params, output_data,
+                             sizeof(T), dequantize_line);
 }
 
 TfLiteStatus EvalHybrid(TfLiteContext* context, TfLiteNode* node,
                         const TfLiteTensor* lookup, const TfLiteTensor* value,
                         TfLiteTensor* output) {
   const int row_size = SizeOfDimension(value, 0);
+  size_t col_size = 0;
+  TF_LITE_ENSURE_OK(context,
+                    kernel_utils::CheckedDimensionProduct(
+                        context, *value, 1, NumDimensions(value), col_size));
 
-  // col_size after we flatten tensor into 2D.
-  CheckedInt<size_t> col_size = 1;
-  for (int i = 1; i < NumDimensions(value); i++) {
-    col_size = col_size * CheckedInt<size_t>(SizeOfDimension(value, i));
-    if (col_size.Overflow()) {
-      TF_LITE_KERNEL_LOG(context, "Embedding Lookup: col_size overflow.");
-      return kTfLiteError;
-    }
-  }
   auto copy_row = [&](float scaling_factor, auto output_ptr, auto value_ptr,
                       int idx, size_t out_off) -> TfLiteStatus {
-    CheckedInt<size_t> offset = col_size * CheckedInt<size_t>(idx);
+    CheckedInt<size_t> offset = CheckedInt<size_t>(col_size) * idx;
     if (offset.Overflow()) {
       TF_LITE_KERNEL_LOG(context, "Embedding Lookup: offset overflow.");
       return kTfLiteError;
     }
-    if (value->type == kTfLiteInt4) {
-      Unpack4Bit(scaling_factor, col_size.Value(),
-                 &value_ptr[offset.Value() >> 1], &output_ptr[out_off]);
-    } else if (value->type == kTfLiteInt2) {
-      Unpack2Bit(scaling_factor, col_size.Value(),
-                 &value_ptr[offset.Value() >> 2], &output_ptr[out_off]);
+    if (value->type == kTfLiteInt4 || value->type == kTfLiteInt2) {
+      UnpackSubByteElements(value->type, scaling_factor, col_size,
+                            offset.Value(), value_ptr, &output_ptr[out_off]);
     } else {
-      for (size_t j = 0; j < col_size.Value(); j++) {
+      for (size_t j = 0; j < col_size; j++) {
         CheckedInt<size_t> output_idx = CheckedInt<size_t>(j) + out_off;
         CheckedInt<size_t> value_idx = offset + CheckedInt<size_t>(j);
         if (output_idx.Overflow() || value_idx.Overflow()) {
@@ -355,38 +548,31 @@ TfLiteStatus EvalHybrid(TfLiteContext* context, TfLiteNode* node,
 
   for (int i = 0; i < SizeOfDimension(lookup, 0); i++) {
     const int32_t idx = lookup_data[i];
-    if (idx >= row_size || idx < 0) {
-      TF_LITE_KERNEL_LOG(context,
-                         "Embedding Lookup: index out of bounds. "
-                         "Got %" PRId32 ", and bounds are [0, %d]",
-                         idx, row_size - 1);
+    TF_LITE_ENSURE_OK(context, ValidateLookupIndex(context, idx, row_size));
+    CheckedInt<size_t> out_off = CheckedInt<size_t>(i) * col_size;
+    if (out_off.Overflow()) {
+      TF_LITE_KERNEL_LOG(context, "Embedding Lookup: offset overflow.");
       return kTfLiteError;
-    } else {
-      CheckedInt<size_t> out_off = CheckedInt<size_t>(i) * col_size.Value();
-      if (out_off.Overflow()) {
-        TF_LITE_KERNEL_LOG(context, "Embedding Lookup: offset overflow.");
-        return kTfLiteError;
+    }
+    // Dequantize embedding values.
+    // TODO(alanchiao): refactor scalar multiply into separate function
+    // for ease of adding a neon equivalent if ever necessary.
+    float scaling_factor = value->params.scale;
+    if (value->quantization.type == kTfLiteAffineQuantization) {
+      const auto qparams = static_cast<const TfLiteAffineQuantization*>(
+          value->quantization.params);
+      if (qparams->scale->size > 1) {
+        // get this row's scale for per-axis quantization
+        scaling_factor = qparams->scale->data[idx];
       }
-      // Dequantize embedding values.
-      // TODO(alanchiao): refactor scalar multiply into separate function
-      // for ease of adding a neon equivalent if ever necessary.
-      float scaling_factor = value->params.scale;
-      if (value->quantization.type == kTfLiteAffineQuantization) {
-        const auto qparams = static_cast<const TfLiteAffineQuantization*>(
-            value->quantization.params);
-        if (qparams->scale->size > 1) {
-          // get this row's scale for per-axis quantization
-          scaling_factor = qparams->scale->data[idx];
-        }
-      }
+    }
 
-      if (output_fp32_ptr) {
-        TF_LITE_ENSURE_OK(context, copy_row(scaling_factor, output_fp32_ptr,
-                                            value_ptr, idx, out_off.Value()));
-      } else {
-        TF_LITE_ENSURE_OK(context, copy_row(scaling_factor, output_fp16_ptr,
-                                            value_ptr, idx, out_off.Value()));
-      }
+    if (output_fp32_ptr) {
+      TF_LITE_ENSURE_OK(context, copy_row(scaling_factor, output_fp32_ptr,
+                                          value_ptr, idx, out_off.Value()));
+    } else {
+      TF_LITE_ENSURE_OK(context, copy_row(scaling_factor, output_fp16_ptr,
+                                          value_ptr, idx, out_off.Value()));
     }
   }
 
@@ -400,7 +586,15 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 1, &value));
   TfLiteTensor* output;
   TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 0, &output));
-  if (value->quantization.type == kTfLiteBlockwiseQuantization) {
+  if (const TfLiteBlockwiseQuantizationV2* params =
+          dequantize::GetBlockwiseQuantizationV2(value)) {
+    if (output->type == kTfLiteFloat16) {
+      return EvalBlockwiseV2(context, lookup, value, params,
+                             GetTensorData<half>(output));
+    }
+    return EvalBlockwiseV2(context, lookup, value, params,
+                           GetTensorData<float>(output));
+  } else if (value->quantization.type == kTfLiteBlockwiseQuantization) {
     return EvalBlockwise(context, node, lookup, value, output);
   } else if (value->type != output->type && (output->type == kTfLiteFloat32 ||
                                              output->type == kTfLiteFloat16)) {

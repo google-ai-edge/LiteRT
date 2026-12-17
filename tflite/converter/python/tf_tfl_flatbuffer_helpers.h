@@ -15,6 +15,7 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_MLIR_LITE_PYTHON_TF_TFL_FLATBUFFER_HELPERS_H_
 #define TENSORFLOW_COMPILER_MLIR_LITE_PYTHON_TF_TFL_FLATBUFFER_HELPERS_H_
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -31,11 +32,8 @@ limitations under the License.
 #include "tflite/converter/transforms/passes.h"
 #include "tflite/converter/types.pb.h"
 #include "tensorflow/compiler/mlir/quantization/tensorflow/python/py_function_lib.h"
-#include "tensorflow/core/platform/status.h"
-#include "tensorflow/core/platform/types.h"
 
-namespace tensorflow {
-namespace internal {
+namespace tensorflow::internal {
 
 // Register all custom ops including user specified custom ops.
 absl::Status RegisterAllCustomOps(
@@ -67,7 +65,7 @@ absl::Status ConvertMLIRToTFLiteFlatBuffer(
 // Give a warning for any unused flags that have been specified.
 void WarningUnusedFlags(const tflite::ModelFlags& model_flags,
                         const tflite::ConverterFlags& converter_flags);
-}  // namespace internal
-}  // namespace tensorflow
+
+}  // namespace tensorflow::internal
 
 #endif  // TENSORFLOW_COMPILER_MLIR_LITE_PYTHON_TF_TFL_FLATBUFFER_HELPERS_H_

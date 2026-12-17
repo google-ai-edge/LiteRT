@@ -14,8 +14,8 @@
 
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension", "pywrap_binaries", "pywrap_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 WINDOWS_PYBIND_UNDEFS = select({
     "//litert:windows": [
@@ -38,9 +38,9 @@ cc_library(
     deps = [
         "//tflite/converter:converter_flags_proto_cc",
         "//tflite/converter:model_flags_proto_cc",
+        "//third_party/py/python_runtime:headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
-        "@xla//third_party/python_runtime:headers",
     ],
 )
 
@@ -67,10 +67,12 @@ pybind_extension(
 
 py_library(
     name = "litert_pywrap_deps",
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_litert_converter",
         "//ci/tools/python/wheel:tflite_converter_protos",
+        "//litert/python/litert_model:_pywrap_litert_model",
         "//litert/python/litert_wrapper/compiled_model_wrapper:_pywrap_litert_compiled_model_wrapper",
         "//litert/python/litert_wrapper/environment_wrapper:_pywrap_litert_environment_wrapper",
         "//litert/python/litert_wrapper/tensor_buffer_wrapper:_pywrap_litert_tensor_buffer_wrapper",
@@ -103,7 +105,7 @@ pywrap_library(
     common_lib_version_scripts = {
         "litert/python/pywrap_litert_common": PYWRAP_LITERT_COMMON_LIB_VERSION_SCRIPTS,
     },
-    pywrap_count = 13,
+    pywrap_count = 14,
     visibility = ["//visibility:public"],
     deps = [
         ":litert_pywrap_deps",
@@ -148,6 +150,7 @@ py_test(
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = False,
     deps = [
         ":pywrap_litert",
         "//ci/tools/python/wheel:tflite_converter_protos",

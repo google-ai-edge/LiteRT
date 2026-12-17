@@ -14,20 +14,24 @@
 
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@build_bazel_rules_android//android:rules.bzl", "android_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_kotlin//kotlin:android.bzl", "kt_android_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load(
     "//litert/build_common:special_rule.bzl",
     "litert_android_linkopts",
     "litert_jni_friends",
+    "litert_jni_linkopts",
+    "litert_linkopts_no_undefined",
 )
-load(
-    "//tflite:build_def.bzl",
-    "tflite_jni_binary",
-    "tflite_jni_linkopts",
-    "tflite_linkopts_no_undefined",
-)
-load("//tflite/java:aar_with_jni.bzl", "aar_with_jni")
+load("//tflite:build_def.bzl", "tflite_jni_binary")
+
+# copybara:uncomment_begin(google-only)
+# load("//litert/kotlin/google:dackka.bzl", "dackka")
+#
+# copybara:uncomment_end
+load("//tflite/java:aar_with_jni.bzl", "aar_with_jni", "aar_without_jni")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -48,9 +52,9 @@ cc_library(
     hdrs = ["src/main/jni/litert_jni_common.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_logging",
         "//tflite/java/jni",
         "@com_google_absl//absl/cleanup",  # buildcleaner: keep
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -61,15 +65,13 @@ cc_library(
     hdrs = ["src/main/jni/litert_environment_jni.h"],
     deps = [
         ":litert_jni_common",
-        "//litert/c:litert_common",
-        "//litert/c/internal:litert_accelerator",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_any",
-        "//litert/cc:litert_environment",
+        "//litert/cc:litert_api_types",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_environment_api",
         "//litert/cc:litert_environment_options",
         "//tflite/java/jni",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -80,6 +82,8 @@ cc_library(
     deps = [
         "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_options",
+        "//litert/core:litert_options_encoder",
     ],
 )
 
@@ -92,27 +96,27 @@ cc_library(
         ":litert_model_wrapper",
         "//litert/c:litert_common",
         "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_options_helper",
+        "//litert/cc:litert_api_types",
         "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_common",
         "//litert/cc:litert_compiled_model",
         "//litert/cc:litert_element_type",
-        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_api",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_layout",
         "//litert/cc:litert_macros",
         "//litert/cc:litert_options",
         "//litert/cc:litert_ranked_tensor_type",
-        "//litert/cc:litert_tensor_buffer",
         "//litert/cc:litert_tensor_buffer_requirements",
-        "//litert/cc/internal:litert_handle",
-        "//litert/cc/options:litert_cpu_options",
-        "//litert/cc/options:litert_gpu_options",
-        "//litert/cc/options:litert_qualcomm_options",
+        "//litert/cc/internal:litert_tensor_buffer_without_registry",
+        "//litert/cc/options:litert_concrete_options_base",
+        "//litert/core:litert_options_encoder",
         "//tflite/java/jni",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -124,7 +128,7 @@ cc_library(
         ":litert_jni_common",
         "//litert/c:litert_common",
         "//litert/c/internal:litert_logging",
-        "//litert/cc:litert_tensor_buffer",
+        "//litert/cc/internal:litert_tensor_buffer_without_registry",
         "//tflite/java/jni",
         "@com_google_absl//absl/types:span",
     ],
@@ -138,15 +142,25 @@ cc_library(
 # android_jni_library(
 #     name = "litert_api_jni_lib",
 #     binary_name = "liblitert_jni.so",
-#     force_android = True,
 #     lds = ":litert_api_version_script.lds",
-#     linkopts = tflite_jni_linkopts() + tflite_linkopts_no_undefined() + litert_android_linkopts(),
-#     visibility = litert_jni_friends(),
+#     linkopts = litert_jni_linkopts() + litert_linkopts_no_undefined() + litert_android_linkopts(),
+#     visibility = litert_jni_friends() + [
+#         "//litert/kotlin/src/tests:__pkg__",
+#     ],
 #     deps = [
 #         ":litert_compiled_model_jni",
 #         ":litert_environment_jni",
 #         ":litert_tensor_buffer_jni",
-#     ],
+#     ] + select({
+#         # "litert_runtime_builtin_none" doens't work well with Roboelectric tests, so use the
+#         # static runtime instead.
+#         "//litert:linux": [
+#             "//litert/c/internal:litert_runtime_builtin_static",
+#         ],
+#         "//conditions:default": [
+#             "//litert/c/internal:litert_runtime_builtin_none",
+#         ],
+#     }),
 # )
 #
 # # The native library that will be part of the "litert" package. It includes:
@@ -155,9 +169,8 @@ cc_library(
 # android_jni_library(
 #     name = "litert_impl_jni_lib",
 #     binary_name = "libLiteRt.so",
-#     force_android = True,
 #     lds = ":litert_version_script.lds",
-#     linkopts = tflite_jni_linkopts() + tflite_linkopts_no_undefined() + litert_android_linkopts(),
+#     linkopts = litert_jni_linkopts() + litert_linkopts_no_undefined() + litert_android_linkopts(),
 #     deps = [
 #         "//litert/c:litert_tflite_runtime_c_api_so_shim",  # runtime
 #         "//tflite/java/src/main/native",  # TFLite JNI
@@ -168,15 +181,27 @@ cc_library(
 # copybara:comment_begin(oss-only)
 tflite_jni_binary(
     name = "litert_jni",
-    linkopts = tflite_jni_linkopts() + tflite_linkopts_no_undefined() + litert_android_linkopts(),
+    linkopts = litert_jni_linkopts() + litert_linkopts_no_undefined() + litert_android_linkopts(),
     linkscript = ":litert_api_version_script.lds",
     # Set stamp = 0 to avoid including internal info to the binary for the public release.
     stamp = 0,
+    visibility = [
+        "//litert/kotlin/src/tests:__pkg__",
+        "//third_party/odml/litert:__subpackages__",
+    ],
     deps = [
         ":litert_compiled_model_jni",
         ":litert_environment_jni",
         ":litert_tensor_buffer_jni",
-    ],
+    ] + select({
+        # The host JVM test needs the runtime linked into liblitert_jni.so.
+        "//litert:android": [
+            "//litert/c/internal:litert_runtime_builtin_none",
+        ],
+        "//conditions:default": [
+            "//litert/c/internal:litert_runtime_builtin_static",
+        ],
+    }),
 )
 
 cc_library(
@@ -186,7 +211,7 @@ cc_library(
 
 tflite_jni_binary(
     name = "LiteRt",
-    linkopts = tflite_jni_linkopts() + tflite_linkopts_no_undefined() + litert_android_linkopts(),
+    linkopts = litert_jni_linkopts() + litert_linkopts_no_undefined() + litert_android_linkopts(),
     linkscript = ":litert_version_script.lds",
     # Set stamp = 0 to avoid including internal info to the binary for the public release.
     stamp = 0,
@@ -201,6 +226,50 @@ cc_library(
     srcs = [":LiteRt"],
 )
 # copybara:comment_end
+
+# Unstripped variant of liblitert_jni.so with dynamic runtime linkage (matching
+# Android release builds) used for symbol leak testing.
+cc_binary(
+    name = "liblitert_jni_for_symbol_test.so",
+    testonly = True,
+    features = ["-legacy_whole_archive"],
+    linkopts = select({
+        "//litert:macos": [],
+        "//litert:ios": [],
+        "//litert:windows": [],
+        "//conditions:default": [
+            "-Wl,--gc-sections",
+            "-Wl,--as-needed",
+            "-Wl,--undefined-glob=Java_*",
+            "-Wl,--version-script,$(execpath :litert_api_version_script.lds)",
+        ],
+    }) + litert_linkopts_no_undefined() + litert_android_linkopts(),
+    linkshared = 1,
+    linkstatic = 1,
+    deps = [
+        ":litert_api_version_script.lds",
+        ":litert_compiled_model_jni",
+        ":litert_environment_jni",
+        ":litert_tensor_buffer_jni",
+        "//litert/c/internal:litert_runtime_builtin_none",
+    ],
+)
+
+sh_test(
+    name = "litert_jni_symbol_test",
+    srcs = ["//litert/test:litert_jni_symbol_test.sh"],
+    args = [
+        "$(rootpath :liblitert_jni_for_symbol_test.so)",
+    ],
+    data = [
+        ":liblitert_jni_for_symbol_test.so",
+    ],
+    tags = [
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+)
 
 # Bazel kt_android_library does not support cc_library as a dependency, so android_library is used
 # as a workaround.
@@ -283,7 +352,15 @@ TFLITE_JAVA_SRCS_API = [
 # TFLite Java sources belonging to the impl package.
 TFLITE_JAVA_SRCS_IMPL = [f for f in TFLITE_JAVA_SRCS_ALL if f not in TFLITE_JAVA_SRCS_API]
 
-LITERT_KOTLIN_SRCS_ALL = [
+TFLITE_JAVA_EXPERIMENTAL_SRCS = [
+    "src/copied_from_tflite/java/org/tensorflow/lite/NativeInterpreterWrapperExperimental.java",
+    "src/copied_from_tflite/java/org/tensorflow/lite/package-info.java",
+    "src/copied_from_tflite/java/org/tensorflow/lite/Interpreter.java",
+]
+
+TFLITE_JAVA_STABLE_SRCS = [f for f in TFLITE_JAVA_SRCS_IMPL if f not in TFLITE_JAVA_EXPERIMENTAL_SRCS]
+
+LITERT_KOTLIN_SRCS_NO_AIPACK = [
     "src/main/kotlin/com/google/ai/edge/litert/AcceleratorProvider.kt",
     "src/main/kotlin/com/google/ai/edge/litert/Common.kt",
     "src/main/kotlin/com/google/ai/edge/litert/Environment.kt",
@@ -291,141 +368,280 @@ LITERT_KOTLIN_SRCS_ALL = [
     "src/main/kotlin/com/google/ai/edge/litert/Model.kt",
     "src/main/kotlin/com/google/ai/edge/litert/ModelProvider.kt",
     "src/main/kotlin/com/google/ai/edge/litert/TensorBuffer.kt",
+    "src/main/kotlin/com/google/ai/edge/litert/UsedByNative.kt",
+]
+
+# Sources that depend on the Google Play AI Delivery client. Keep these out of
+# LITERT_API_SRCS_NO_AIPACK.
+LITERT_AI_PACK_SRCS = [
     "src/main/kotlin/com/google/ai/edge/litert/deployment/AiPackModelProvider.kt",
 ]
 
-LITERT_KOTLIN_DEPS = [
-    "@litert_maven//:com_google_android_play_ai_delivery",
+TFLITE_JAVA_DEPS = [
     "@litert_maven//:com_google_guava_guava",
     "@litert_maven//:androidx_lifecycle_lifecycle_common",
     "@org_checkerframework_qual",
+]
+
+LITERT_KOTLIN_DEPS_NO_AIPACK = TFLITE_JAVA_DEPS + [
     "@litert_maven//:org_jetbrains_kotlinx_kotlinx_coroutines_android",
     "@litert_maven//:org_jetbrains_kotlinx_kotlinx_coroutines_guava",
+]
+
+LITERT_KOTLIN_AI_PACK_DEPS = [
+    "@litert_maven//:com_google_android_play_ai_delivery",
     "@litert_maven//:org_jetbrains_kotlinx_kotlinx_coroutines_play_services",
 ]
 
-LITERT_API_SRCS_ALL = LITERT_KOTLIN_SRCS_ALL + TFLITE_JAVA_SRCS_API
+LITERT_API_SRCS_NO_AIPACK = LITERT_KOTLIN_SRCS_NO_AIPACK + TFLITE_JAVA_SRCS_API
 
-# Pure Java/Kotlin API library (no native deps)
-kt_android_library(
-    name = "litert_api_no_jni",
-    srcs = LITERT_API_SRCS_ALL,
+JAVACOPTS = select({
+    ":public_maven_build": ["-source 17 -target 17"],
+    "//conditions:default": [],
+})
+
+# Shared manifest target so that Bazel deduplicates the manifest when multiple LiteRT API
+# targets are in the same dependency graph.
+android_library(
+    name = "litert_manifest",
     exports_manifest = 1,
-    javacopts = select({
-        ":public_maven_build": ["--release 17"],
-        "//conditions:default": [],
-    }),
     manifest = "src/main/AndroidManifest.xml",
-    proguard_specs = ["//tflite/java:proguard.flags"],
-    visibility = litert_jni_friends(),
-    deps = LITERT_KOTLIN_DEPS,
+    # Keep this dependency even though it provides manifest entries only.
+    tags = ["keep_dep"],
+    visibility = ["//visibility:private"],
 )
 
-# Android library for the litert package, including:
+# The targets below are aligned with the Maven packages: the API libraries have no support for
+# Google Play AI Pack, which is provided by ":litert_deployment" separately, so that they don't
+# depend on the Google Play AI Delivery client.
+
+# Same as ":litert_compiled_model_api_no_jni_no_aipack".
+alias(
+    name = "litert_compiled_model_api_no_jni",
+    actual = ":litert_compiled_model_api_no_jni_no_aipack",
+    visibility = litert_jni_friends() + [
+        "//litert/kotlin/src/tests:__pkg__",
+    ],
+)
+
+# Pure Java/Kotlin API library (no native deps at build time, ":litert_api_jni" is needed at
+# runtime), Compiled Model API only, without support for Google Play AI Pack.
+kt_android_library(
+    name = "litert_compiled_model_api_no_jni_no_aipack",
+    srcs = LITERT_KOTLIN_SRCS_NO_AIPACK,
+    javacopts = JAVACOPTS,
+    proguard_specs = [
+        "proguard.flags",
+        "//tflite/java:proguard.flags",
+    ],
+    visibility = litert_jni_friends() + [
+        "//litert/kotlin/src/tests:__pkg__",
+    ],
+    deps = LITERT_KOTLIN_DEPS_NO_AIPACK + [
+        ":litert_manifest",
+    ],
+)
+
+# Android library for the litert package, CompiledModel API only.
+# This includes:
+# - LiteRT Kotlin sources
+# - LiteRT JNI
+android_library(
+    name = "litert_compiled_model_api",
+    visibility = ["//visibility:public"],
+    exports = [
+        ":litert_api_jni",  # liblitert_jni.so
+        ":litert_compiled_model_api_no_jni_no_aipack",
+    ],
+)
+
+filegroup(
+    name = "litert_interpreter_stable_runtime_srcs",
+    srcs = TFLITE_JAVA_STABLE_SRCS,
+    visibility = litert_jni_friends(),
+)
+
+# Java API library (no native deps at build time, ":litert_api_jni" is needed at
+# runtime), Interpreter API only.
+android_library(
+    name = "litert_interpreter_api_no_jni",
+    srcs = TFLITE_JAVA_SRCS_API,
+    javacopts = JAVACOPTS,
+    proguard_specs = ["//tflite/java:proguard.flags"],
+    visibility = litert_jni_friends(),
+    deps = TFLITE_JAVA_DEPS + [
+        ":litert_manifest",
+    ],
+)
+
+# Android library for the litert package, with both the CompiledModel API and
+# also the older TFLite Interpreter API.  This includes:
 # - TFLite Java sources for the API
 # - LiteRT Kotlin sources
 # - LiteRT JNI
-kt_android_library(
+# It has no support for Google Play AI Pack, which is provided by ":litert_deployment".
+android_library(
     name = "litert_api",
-    srcs = LITERT_API_SRCS_ALL,
-    exports_manifest = 1,
-    javacopts = select({
-        ":public_maven_build": ["--release 17"],
-        "//conditions:default": [],
-    }),
-    manifest = "src/main/AndroidManifest.xml",
-    proguard_specs = ["//tflite/java:proguard.flags"],
     visibility = ["//visibility:public"],
-    deps = LITERT_KOTLIN_DEPS + [
+    exports = [
+        ":litert_api_jni",  # liblitert_jni.so
+        ":litert_api_no_jni_no_aipack",
+    ],
+)
+
+# Same as ":litert_api_no_jni_no_aipack".
+alias(
+    name = "litert_api_no_jni",
+    actual = ":litert_api_no_jni_no_aipack",
+    visibility = litert_jni_friends(),
+)
+
+# Pure Java/Kotlin API library (no native deps at build time, ":litert_api_jni" is needed at
+# runtime), with both the Compiled Model API and also the older TFLite Interpreter API, but
+# without support for Google Play AI Pack.
+android_library(
+    name = "litert_api_no_jni_no_aipack",
+    visibility = litert_jni_friends(),
+    exports = [
+        ":litert_compiled_model_api_no_jni_no_aipack",
+        ":litert_interpreter_api_no_jni",
+    ],
+)
+
+# This library is for building the "litert-api" Maven artifact only. It has no support for Google
+# Play AI Pack, so that the artifact doesn't depend on the Google Play AI Delivery client. The
+# "litert-deployment" Maven artifact provides that support.
+kt_android_library(
+    name = "litert_api_for_maven",
+    srcs = LITERT_API_SRCS_NO_AIPACK,
+    exports_manifest = 1,
+    javacopts = JAVACOPTS,
+    manifest = "src/main/AndroidManifest.xml",
+    proguard_specs = [
+        "proguard.flags",
+        "//tflite/java:proguard.flags",
+    ],
+    visibility = ["//visibility:private"],
+    deps = LITERT_KOTLIN_DEPS_NO_AIPACK + [
         ":litert_api_jni",  # unuseddeps: keep
     ],
 )
 
-# TODO(niuchl): Remove this alias once the internal references are updated to the new target.
-alias(
-    name = "litert_kotlin_api",
-    actual = ":litert_api",
-    visibility = ["//visibility:private"],
+# Android library for the model deployment support. For now it's the support for Google Play AI
+# Pack, i.e. AiPackModelProvider, which depends on the Google Play AI Delivery client. Use it
+# together with ":litert_api" or ":litert". It's also used for building the "litert-deployment"
+# Maven artifact.
+kt_android_library(
+    name = "litert_deployment",
+    srcs = LITERT_AI_PACK_SRCS,
+    exports_manifest = 1,
+    javacopts = JAVACOPTS,
+    manifest = "src/main/AndroidManifestDeployment.xml",
+    visibility = ["//visibility:public"],
+    deps = LITERT_KOTLIN_AI_PACK_DEPS + [
+        ":litert_api_no_jni_no_aipack",
+    ],
 )
 
 # Android library for the litert package, including:
 # - TFLite Java sources for the implementation
 # - TFLite JNI
 # - LiteRT runtime
-
-# This library is for building the Maven artifact, which doesn't depend on "litert_api_jni".
-kt_android_library(
-    name = "litert_for_maven",
-    srcs = TFLITE_JAVA_SRCS_IMPL,
-    exports_manifest = 1,
-    javacopts = select({
-        ":public_maven_build": ["--release 17"],
-        "//conditions:default": [],
-    }),
-    manifest = "src/main/AndroidManifest.xml",
-    proguard_specs = ["//tflite/java:proguard.flags"],
-    visibility = ["//visibility:private"],
-    deps = [
-        ":litert_api_no_jni",
-        ":litert_impl_jni",  # native implementation needed for the target
-        "@org_checkerframework_qual",
-    ] + select({
-        # GPU accelerator is not supported on armv7.
-        "@platforms//cpu:armv7": [],
-        "//conditions:default": [
-            # copybara:uncomment "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator_shared_lib",
-        ],
-    }),
-)
-
-# This library is for Bazel clients who want to depend on the "litert_api" and "litert" targets at
-# the same time.
-kt_android_library(
+android_library(
     name = "litert",
     srcs = TFLITE_JAVA_SRCS_IMPL,
     exports_manifest = 1,
-    javacopts = select({
-        ":public_maven_build": ["--release 17"],
-        "//conditions:default": [],
-    }),
-    manifest = "src/main/AndroidManifest.xml",
+    javacopts = JAVACOPTS,
+    manifest = "src/main/AndroidManifestImpl.xml",
     proguard_specs = ["//tflite/java:proguard.flags"],
     visibility = ["//visibility:public"],
+    exports = [
+        ":litert_api",
+    ],
     deps = [
         ":litert_api",
-        ":litert_impl_jni",  # native implementation needed for the target
+        ":litert_impl_jni",  # libLiteRt.so
         "@org_checkerframework_qual",
-    ] + select({
-        # GPU accelerator is not supported on armv7.
-        "@platforms//cpu:armv7": [],
-        "//conditions:default": [
-            # copybara:uncomment "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator_shared_lib",
-        ],
-    }),
+    ],
 )
 
-# bazel build --config=android_arm64 --android_ndk_min_sdk_version=23 \
+# This library is for building the Maven artifact only, which doesn't depend on "litert_api_jni".
+android_library(
+    name = "litert_for_maven",
+    srcs = TFLITE_JAVA_SRCS_IMPL,
+    exports_manifest = 1,
+    javacopts = JAVACOPTS,
+    manifest = "src/main/AndroidManifestImpl.xml",
+    proguard_specs = ["//tflite/java:proguard.flags"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":litert_api_no_jni_no_aipack",
+        ":litert_impl_jni",  # native implementation needed for the target
+        "@org_checkerframework_qual",
+    ],
+)
+
+# bazel build --config=android_arm64 --android_ndk_min_sdk_version=24 \
 #   --define=extra_kt_jvm_opts='-jvm-target 17' --define=public_maven_build=true \
 #   --define=litert_runtime_link_mode=dynamic \
 #   //litert/kotlin:litert-api-aar
 aar_with_jni(
     name = "litert-api-aar",
-    android_library = ":litert_api",
+    android_library = ":litert_api_for_maven",
     # copybara:uncomment third_party_notice = "//litert/kotlin/google/third_party_licenses:res/raw/third_party_licenses",
 )
 
-# bazel build --config=android_arm64 --android_ndk_min_sdk_version=23 \
+# bazel build --config=android_arm64 --android_ndk_min_sdk_version=24 \
 #   --define=public_maven_build=true \
 #   //litert/kotlin:litert-aar
+#
+# Add --define=litert_enable_ynnpack=true to build YNNPACK into libLiteRt.so.
+# That AAR is the "litert-ynnpack" Maven artifact, which apps use in place of
+# "litert".
 aar_with_jni(
     name = "litert-aar",
     android_library = ":litert_for_maven",
     # copybara:uncomment third_party_notice = "//litert/kotlin/google/third_party_licenses:res/raw/third_party_licenses",
 )
 
-exports_files(
-    srcs = [
-        "litert_version_script.lds",
-        "src/main/AndroidManifest.xml",
-    ] + glob(["src/main/kotlin/**/*.kt"]),
+# bazel build --config=android_arm64 --android_ndk_min_sdk_version=24 \
+#   --define=extra_kt_jvm_opts='-jvm-target 17' --define=public_maven_build=true \
+#   //litert/kotlin:litert-deployment-aar
+aar_without_jni(
+    name = "litert-deployment-aar",
+    android_library = ":litert_deployment",
 )
+
+# copybara:uncomment_begin(google-only)
+# # This library is for building the GPU Maven artifact only.
+# android_library(
+#     name = "litert_gpu_for_maven",
+#     exports_manifest = 1,
+#     manifest = "src/main/AndroidManifestGpu.xml",
+#     visibility = ["//visibility:private"],
+#     exports = [
+#         "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator_shared_lib",
+#     ],
+# )
+#
+# # bazel build --config=android_arm64 --android_ndk_min_sdk_version=24 \
+# #   --define=public_maven_build=true \
+# #   //litert/kotlin:litert-gpu-aar
+# aar_with_jni(
+#     name = "litert-gpu-aar",
+#     android_library = ":litert_gpu_for_maven",
+#     # TODO (b/558736793): Update the third party notice.
+#     third_party_notice = "//litert/kotlin/google/third_party_licenses:res/raw/third_party_licenses",
+# )
+#
+# dackka(
+#     name = "litert_kotlin_docs",
+#     doc_root_path = "edge/api/litert/kotlin",
+#     java_docs_path = "java",
+#     runtime_dep = ":litert_deployment",
+#     src_jars = [
+#         ":liblitert_api_for_maven-src.jar",
+#         ":liblitert_deployment-src.jar",
+#     ],
+# )
+# copybara:uncomment_end

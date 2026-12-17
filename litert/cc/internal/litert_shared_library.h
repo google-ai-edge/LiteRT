@@ -158,6 +158,9 @@ inline void* DlOpen(const char* filename, int flags) {
 }
 
 inline void DlClose(void* handle) {
+  if (handle == nullptr) {
+    return;
+  }
 #if LITERT_WINDOWS_OS
   shared_library_windows::DlClose(handle);
 #else
@@ -345,7 +348,7 @@ inline std::ostream& operator<<(std::ostream& os, const SharedLibrary& lib) {
   os << "Cannot retrieve namespace index on this platform.\n";
 #endif
 
-#ifdef RTLD_DI_LINKMAP
+#if defined(RTLD_DI_LINKMAP) && !defined(__OHOS__)
   if (link_map* lm; dlinfo(lib.handle_, RTLD_DI_LINKMAP, &lm) != 0) {
     os << "Error getting linked objects: "
        << internal::shared_library_detail::DlError() << ".\n";

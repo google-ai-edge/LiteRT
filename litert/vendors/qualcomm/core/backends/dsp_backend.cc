@@ -9,19 +9,26 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
-#include "absl/types/span.h"  // from @com_google_absl
-#include "litert/vendors/qualcomm/core/backends/backend_utils.h"
-#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
-#include "litert/vendors/qualcomm/core/common.h"
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
-#include "litert/vendors/qualcomm/core/utils/log.h"
+#include "DSP/QnnDspBackend.h"  // from @qairt
 #include "DSP/QnnDspDevice.h"  // from @qairt
+#include "DSP/QnnDspGraph.h"  // from @qairt
 #include "DSP/QnnDspPerfInfrastructure.h"  // from @qairt
+#include "DSP/QnnDspProperty.h"  // from @qairt
 #include "QnnBackend.h"  // from @qairt
 #include "QnnCommon.h"  // from @qairt
 #include "QnnDevice.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
+#include "QnnProperty.h"  // from @qairt
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
+#include "litert/vendors/qualcomm/core/backends/backend_utils.h"
+#include "litert/vendors/qualcomm/core/backends/graph_config_builder.h"
+#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
+#include "litert/vendors/qualcomm/core/common.h"
+#include "litert/vendors/qualcomm/core/schema/soc_table.h"
+#include "litert/vendors/qualcomm/core/utils/log.h"
 
 namespace qnn {
 
@@ -40,27 +47,32 @@ class DspBackend::DspPerfControl {
   bool Init(DspPerformanceMode performance_mode) {
     Qnn_ErrorHandle_t error = QNN_SUCCESS;
 
-    if (error = api_->deviceGetInfrastructure(&dsp_perf_infra_);
-        error != QNN_SUCCESS) {
-      QNN_LOG_ERROR(
-          "DSP backend unable to create device infrastructure. Error %d",
-          QNN_GET_ERROR_CODE(error));
-      return false;
+    // Acquire infra & power-config id once, then reuse across mode changes.
+    if (dsp_perf_infra_ == nullptr) {
+      if (error = api_->deviceGetInfrastructure(&dsp_perf_infra_);
+          error != QNN_SUCCESS) {
+        QNN_LOG_ERROR(
+            "DSP backend unable to create device infrastructure. Error %d",
+            QNN_GET_ERROR_CODE(error));
+        return false;
+      }
     }
 
-    if (error = dsp_perf_infra_->createPowerConfigId(&power_config_id_);
-        error != QNN_SUCCESS) {
-      QNN_LOG_ERROR("DSP backend unable to create power config. Error %d",
-                    QNN_GET_ERROR_CODE(error));
-      return false;
+    if (power_config_id_ == 0) {
+      if (error = dsp_perf_infra_->createPowerConfigId(&power_config_id_);
+          error != QNN_SUCCESS) {
+        QNN_LOG_ERROR("DSP backend unable to create power config. Error %d",
+                      QNN_GET_ERROR_CODE(error));
+        return false;
+      }
     }
 
-    // Initialize power configurations.
-    // We need to prepare both:
+    // Rebuild the power configurations for the requested mode. Both are needed:
     // 1. UpVote config: for entering performance mode.
     // 2. DownVote config: for resetting/cleanup.
     InitUpVotePowerConfigs(performance_mode);
     InitDownVotePowerConfigs();
+    current_mode_ = performance_mode;
 
     return true;
   }
@@ -79,7 +91,60 @@ class DspBackend::DspPerfControl {
     }
   }
 
+  void ScheduleUpVote() {
+    EnsureVotingThread();
+    voting_thread_->Enqueue(VotingThread::VoteType::kUpVote);
+  }
+
+  // Debounce the downvote only for burst/sustained modes to avoid thrashing
+  // the high-perf vote between back-to-back inferences.
+  void ScheduleDownVote() {
+    EnsureVotingThread();
+    const bool debounce =
+        current_mode_ == DspPerformanceMode::kBurst ||
+        current_mode_ == DspPerformanceMode::kSustainedHighPerformance;
+    voting_thread_->Enqueue(VotingThread::VoteType::kDownVote, debounce);
+  }
+
+  bool SetPerfModeAndApplyIfManual(const Options& options) {
+    const auto new_mode = options.GetDspPerformanceMode();
+    const bool mode_changed = new_mode != current_mode_;
+    if (!mode_changed) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Perf mode doesn't change.");
+      return true;
+    }
+    if (new_mode == DspPerformanceMode::kDefault) {
+      if (dsp_perf_infra_ != nullptr) {
+        if (options.GetDspPerfCtrlMode() == DspPerfCtrlMode::kManual) {
+          DownVote();
+        } else {
+          ScheduleDownVote();
+        }
+      }
+      current_mode_ = DspPerformanceMode::kDefault;
+      return true;
+    }
+    QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Init new mode.");
+    if (!Init(new_mode)) return false;
+    if (options.GetDspPerfCtrlMode() == DspPerfCtrlMode::kManual) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Work for kManual.");
+      UpVote();
+    } else {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Ignore due to kAuto.");
+    }
+    return true;
+  }
+
  private:
+  void EnsureVotingThread() {
+    if (!voting_thread_) {
+      voting_thread_ =
+          std::make_unique<VotingThread>([this](VotingThread::VoteType v) {
+            v == VotingThread::VoteType::kUpVote ? UpVote() : DownVote();
+          });
+    }
+  }
+
   static constexpr size_t kNumPowerConfigs = 6;
   void SetPowerConfigs(std::array<QnnDspPerfInfrastructure_PowerConfig_t,
                                   kNumPowerConfigs>& power_configs,
@@ -195,6 +260,8 @@ class DspBackend::DspPerfControl {
   const QNN_INTERFACE_VER_TYPE* api_{nullptr};
   std::uint32_t power_config_id_{0};
   QnnDevice_Infrastructure_t dsp_perf_infra_{nullptr};
+  DspPerformanceMode current_mode_{DspPerformanceMode::kDefault};
+  std::unique_ptr<VotingThread> voting_thread_;
   std::array<QnnDspPerfInfrastructure_PowerConfig_t, kNumPowerConfigs>
       up_vote_power_configs_;
   std::array<QnnDspPerfInfrastructure_PowerConfig_t, kNumPowerConfigs>
@@ -213,6 +280,56 @@ DspBackend::DspBackend(const QNN_INTERFACE_VER_TYPE* qnn_api)
 
 DspBackend::~DspBackend() = default;
 
+GraphConfigBuilder DspBackend::BuildGraphConfigs(
+    const Options& options, absl::string_view /*qnn_graph_name*/) {
+  GraphConfigBuilder config_builder;
+
+  QnnDspGraph_CustomConfig_t encoding_config = QNN_DSP_GRAPH_CUSTOM_CONFIG_INIT;
+  encoding_config.option = QNN_DSP_GRAPH_CONFIG_OPTION_ENCODING;
+  encoding_config.encoding =
+      options.GetDspEncoding() == DspEncoding::kDynamic
+          ? QNN_DSP_GRAPH_ENCODING_DYNAMIC
+          : QNN_DSP_GRAPH_ENCODING_STATIC;
+  config_builder.AddCustomConfig(encoding_config);
+
+  return config_builder;
+}
+
+std::vector<const QnnBackend_Config_t*> DspBackend::CreateBackendConfigs(
+    const Options& options) {
+  bool use_signed_pd = false;
+  switch (options.GetDspPdSession()) {
+    case DspPdSession::kUnsigned:
+      break;
+    case DspPdSession::kSigned:
+      use_signed_pd = true;
+      break;
+    case DspPdSession::kAdaptive: {
+      const bool unsigned_pd_supported =
+          QnnApi()->propertyHasCapability != nullptr &&
+          QnnApi()->propertyHasCapability(
+              QNN_PROPERTY_CUSTOM_DSP_UNSIGNED_PD_SUPPORT) ==
+              QNN_PROPERTY_SUPPORTED;
+      use_signed_pd = !unsigned_pd_supported;
+      QNN_LOG_INFO("DSP adaptive PD selected %s PD.",
+                   use_signed_pd ? "signed" : "unsigned");
+      break;
+    }
+  }
+
+  if (use_signed_pd) {
+    auto& signed_pd_custom_config = AllocateDspBackendCustomConfig();
+    signed_pd_custom_config.option =
+        QNN_DSP_BACKEND_CONFIG_OPTION_USE_SIGNED_PROCESS_DOMAIN;
+    signed_pd_custom_config.useSignedProcessDomain = true;
+    auto& signed_pd_backend_config = AllocateBackendConfig();
+    signed_pd_backend_config.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+    signed_pd_backend_config.customConfig = &signed_pd_custom_config;
+    return {&signed_pd_backend_config, nullptr};
+  }
+  return {};
+}
+
 bool DspBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
   // Log Handle
   auto local_log_handle = CreateLogHandle(options.GetLogLevel());
@@ -222,13 +339,17 @@ bool DspBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
   }
 
   // Backend Handle
-  std::array<const QnnBackend_Config_t*, 1> backend_configs = {nullptr};
-
+  std::vector<const QnnBackend_Config_t*> backend_configs =
+      CreateBackendConfigs(options);
   auto local_backend_handle = CreateBackendHandle(
       local_log_handle.get(), absl::MakeSpan(backend_configs));
   if (!local_backend_handle) {
     QNN_LOG_ERROR("Failed to create backend handle.");
     return false;
+  }
+
+  if (soc_info) {
+    soc_info_ = *soc_info;
   }
 
   // DSP Performance Settings
@@ -239,7 +360,10 @@ bool DspBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
       QNN_LOG_ERROR("Failed to initialize DSP performance Control.");
       return false;
     }
-    dsp_perf_control_->UpVote();
+    // Manual mode upvotes at init. Auto defers the upvote to Execute().
+    if (options.GetDspPerfCtrlMode() == DspPerfCtrlMode::kManual) {
+      dsp_perf_control_->UpVote();
+    }
   }
 
   // Follow RAII pattern to manage handles.
@@ -247,6 +371,41 @@ bool DspBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
   backend_handle_ = std::move(local_backend_handle);
 
   return true;
+}
+
+bool DspBackend::SetPerformanceMode(const Options& options) {
+  const auto perf_mode = options.GetDspPerformanceMode();
+  if (perf_mode != DspPerformanceMode::kDefault) {
+    if (!dsp_perf_control_) {
+      dsp_perf_control_ = std::make_unique<DspPerfControl>(QnnApi());
+    }
+  }
+  if (dsp_perf_control_ &&
+      !dsp_perf_control_->SetPerfModeAndApplyIfManual(options)) {
+    QNN_LOG_ERROR("Failed to set DSP performance mode in SetPerformanceMode");
+    return false;
+  }
+  return true;
+}
+
+void DspBackend::ScheduleUpVote() {
+  if (dsp_perf_control_) {
+    dsp_perf_control_->ScheduleUpVote();
+  } else {
+    QNN_LOG_WARNING(
+        "ScheduleUpVote called but DSP performance control is not "
+        "initialized.");
+  }
+}
+
+void DspBackend::ScheduleDownVote() {
+  if (dsp_perf_control_) {
+    dsp_perf_control_->ScheduleDownVote();
+  } else {
+    QNN_LOG_WARNING(
+        "ScheduleDownVote called but DSP performance control is not "
+        "initialized.");
+  }
 }
 
 }  // namespace qnn

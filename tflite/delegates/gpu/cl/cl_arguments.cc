@@ -19,6 +19,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -477,8 +478,6 @@ absl::Status CLArguments::SetGPUResources(
 std::string CLArguments::GetListOfArgs() {
   std::string result;
   for (auto& t : buffers_) {
-    const std::string type_name =
-        t.second.desc.data_type == DataType::FLOAT32 ? "float" : "half";
     std::string attributes;
     for (const auto& attr : t.second.desc.attributes) {
       attributes += absl::StrCat("  __attribute__((", attr, "))");
@@ -530,7 +529,8 @@ std::string CLArguments::GetListOfArgs() {
   return result;
 }
 
-absl::Status CLArguments::Bind(cl_kernel kernel, int offset) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status CLArguments::Bind(cl_kernel kernel,
+                                                              int offset) {
   for (auto& t : buffers_) {
     const int error_code =
         clSetKernelArg(kernel, offset, sizeof(cl_mem), &t.second.memory);

@@ -15,6 +15,7 @@
 """Python wrapper for LiteRT tensor buffer."""
 
 import os
+import ml_dtypes
 import numpy as np
 
 # pylint: disable=g-import-not-at-top
@@ -41,17 +42,29 @@ class TensorBuffer:
   buffers in Python.
   """
 
+  _HOST_MEMORY_BUFFER_ALIGNMENT = 64
+
   _DTYPE_STRINGS = {
+      ml_dtypes.bfloat16: "bfloat16",
+      np.dtype(ml_dtypes.bfloat16): "bfloat16",
+      ml_dtypes.float8_e4m3fn: "float8_e4m3fn",
+      np.dtype(ml_dtypes.float8_e4m3fn): "float8_e4m3fn",
+      ml_dtypes.float8_e5m2: "float8_e5m2",
+      np.dtype(ml_dtypes.float8_e5m2): "float8_e5m2",
       np.float32: "float32",
       np.dtype(np.float32): "float32",
       np.float16: "float16",
       np.dtype(np.float16): "float16",
+      np.int64: "int64",
+      np.dtype(np.int64): "int64",
       np.int32: "int32",
       np.dtype(np.int32): "int32",
       np.int8: "int8",
       np.dtype(np.int8): "int8",
       np.uint8: "uint8",
       np.dtype(np.uint8): "uint8",
+      np.bool_: "bool",
+      np.dtype(np.bool_): "bool",
   }
 
   def __init__(self, capsule, environment=None):
@@ -117,13 +130,38 @@ class TensorBuffer:
     return np.ascontiguousarray(data_array), dtype_str
 
   @classmethod
+  def _align_numpy_array(
+      cls, array: np.ndarray, alignment: int = _HOST_MEMORY_BUFFER_ALIGNMENT
+  ) -> np.ndarray:
+    """Returns a NumPy array whose memory address is aligned to `alignment` bytes."""
+    if (array.ctypes.data % alignment) == 0:
+      return array
+
+    size = array.size
+    itemsize = array.dtype.itemsize
+    n_extra = alignment // itemsize
+
+    raw = np.zeros(size + n_extra + alignment, dtype=array.dtype)
+    start_index = 0
+    while (raw[start_index:].ctypes.data % alignment) != 0:
+      start_index += 1
+
+    aligned = raw[start_index : start_index + size].reshape(array.shape)
+    aligned[:] = array
+    return aligned
+
+  @classmethod
   def create_from_host_memory(cls, data_array: np.ndarray):
     """Creates a new TensorBuffer referencing existing host memory.
 
     Args:
       data_array: A C-contiguous NumPy array (e.g., np.array([[1.0, 2.0, 3.0,
-        4.0]], dtype=np.float32)). The dtype of the array is used. Inputs that
-        cannot be exposed zero-copy are rejected.
+        4.0]], dtype=np.float32)). The dtype and the shape of the array are
+        used, so the shape must be the shape of the model tensor. Inputs that
+        are not C-contiguous are rejected. If the array memory address is not
+        aligned to 64 bytes as required by the native runtime, an aligned copy
+        is created automatically. The TensorBuffer then refers to the copy, and
+        later changes to `data_array` do not reach it.
 
     Returns:
       A new TensorBuffer instance.
@@ -133,6 +171,7 @@ class TensorBuffer:
         an unsupported dtype.
     """
     array, dtype_str = cls._normalize_numpy_array(data_array, zero_copy=True)
+    array = cls._align_numpy_array(array)
     num_elements = array.size
 
     cap = _tb.CreateTensorBufferFromHostMemory(

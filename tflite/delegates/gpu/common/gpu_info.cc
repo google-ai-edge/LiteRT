@@ -16,6 +16,7 @@ limitations under the License.
 #include "tflite/delegates/gpu/common/gpu_info.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <utility>
@@ -53,6 +54,8 @@ GpuVendor GetGpuVendor(const std::string& gpu_description) {
 
 AdrenoGpu GetAdrenoGpuVersion(const std::string& gpu_description) {
   const std::map<std::string, AdrenoGpu> kMapping = {
+      // Adreno 8xx series
+      {"831", AdrenoGpu::kAdreno831},
       // Adreno 7xx series
       {"750", AdrenoGpu::kAdreno750},
       {"740", AdrenoGpu::kAdreno740},
@@ -230,6 +233,10 @@ bool AdrenoInfo::IsAdreno6xx() const {
          adreno_gpu == AdrenoGpu::kAdreno685;
 }
 
+bool AdrenoInfo::IsAdreno8xx() const {
+  return adreno_gpu == AdrenoGpu::kAdreno831;
+}
+
 bool AdrenoInfo::IsAdreno7xx() const {
   return adreno_gpu == AdrenoGpu::kAdreno730 ||
          adreno_gpu == AdrenoGpu::kAdreno740 ||
@@ -242,11 +249,12 @@ bool AdrenoInfo::IsBetterThan(AdrenoGpu gpu) const {
 }
 
 bool AdrenoInfo::IsAdreno6xxOrHigher() const {
-  return (!compiler_bugs_in_a6xx && IsAdreno6xx()) || IsAdreno7xx();
+  return (!compiler_bugs_in_a6xx && IsAdreno6xx()) || IsAdreno7xx() ||
+         IsAdreno8xx();
 }
 
 int AdrenoInfo::GetMaximumWavesCount() const {
-  if (IsAdreno7xx()) {
+  if (IsAdreno8xx() || IsAdreno7xx()) {
     return 16;
   } else if (IsAdreno6xx()) {
     if (adreno_gpu == AdrenoGpu::kAdreno640) {
@@ -261,7 +269,7 @@ int AdrenoInfo::GetMaximumWavesCount() const {
 }
 
 int AdrenoInfo::GetRegisterMemorySizePerComputeUnit() const {
-  if (IsAdreno7xx()) {
+  if (IsAdreno8xx() || IsAdreno7xx()) {
     return 128 * 96 * 16;
   } else if (IsAdreno6xx()) {
     if (adreno_gpu == AdrenoGpu::kAdreno640) {
@@ -289,7 +297,7 @@ int AdrenoInfo::GetMaximumWavesCount(int register_footprint_per_tread,
 }
 
 int AdrenoInfo::GetWaveSize(bool full_wave) const {
-  if (IsAdreno7xx()) {
+  if (IsAdreno8xx() || IsAdreno7xx()) {
     return full_wave ? 128 : 64;
   } else if (IsAdreno6xx()) {
     return full_wave ? 128 : 64;
@@ -303,6 +311,9 @@ int AdrenoInfo::GetWaveSize(bool full_wave) const {
 int AdrenoInfo::GetComputeUnitsCount() const {
   // can provide not correct numbers.
   switch (adreno_gpu) {
+    // Adreno 8xx series
+    case AdrenoGpu::kAdreno831:
+      return 12;
     // Adreno 7xx series
     case AdrenoGpu::kAdreno750:
       return 6;
@@ -407,6 +418,7 @@ AppleInfo::AppleInfo(const std::string& gpu_description) {
       {"apple a18 pro", AppleGpu::kA18Pro},
       {"apple a19", AppleGpu::kA19},
       {"apple a19 pro", AppleGpu::kA19Pro},
+      {"apple a20 pro", AppleGpu::kA20Pro},
       {"apple m1", AppleGpu::kM1},
       {"apple m1 pro", AppleGpu::kM1Pro},
       {"apple m1 max", AppleGpu::kM1Max},
@@ -455,7 +467,8 @@ AppleInfo::Family AppleInfo::GetGpuFamily() const {
   } else if (gpu_type == AppleGpu::kA17Pro || gpu_type == AppleGpu::kA18 ||
              gpu_type == AppleGpu::kA18Pro || IsM3Series() || IsM4Series()) {
     return AppleInfo::Family::kApple9;
-  } else if (gpu_type == AppleGpu::kA19 || gpu_type == AppleGpu::kA19Pro) {
+  } else if (gpu_type == AppleGpu::kA19 || gpu_type == AppleGpu::kA19Pro ||
+             gpu_type == AppleGpu::kA20Pro) {
     return AppleInfo::Family::kApple10;
   }
   return AppleInfo::Family::kApple1;
@@ -587,6 +600,8 @@ int AppleInfo::GetComputeUnitsCount() const {
       return 5;
     case AppleGpu::kA19Pro:
       return 6;
+    case AppleGpu::kA20Pro:
+      return 7;
     case AppleGpu::kM1:
       // approximate, can be 7 or 8
       return 8;
@@ -878,11 +893,13 @@ bool MetalInfo::IsMslVersionEqualOrHigher(int major, int minor) const {
       {MetalLanguageVersion::kMetal2_2, {2, 2}},
       {MetalLanguageVersion::kMetal2_3, {2, 3}},
       {MetalLanguageVersion::kMetal2_4, {2, 4}},
-      {MetalLanguageVersion::kMetal3_0, {3, 0}}};
+      {MetalLanguageVersion::kMetal3_0, {3, 0}},
+      {MetalLanguageVersion::kMetal3_1, {3, 1}},
+      {MetalLanguageVersion::kMetal3_2, {3, 2}}};
   auto version = kMapping.at(language_version);
-  if (major > version.first) {
+  if (version.first > major) {
     return true;
-  } else if (major == version.first && minor >= version.second) {
+  } else if (version.first == major && version.second >= minor) {
     return true;
   } else {
     return false;
@@ -1049,6 +1066,13 @@ bool GpuInfo::SupportsFloatImage2D(DataType data_type, int channels) const {
 }
 
 int GpuInfo::GetComputeUnitsCount() const {
+  if (IsAdreno() && adreno_info.GetComputeUnitsCount() > 0) {
+    if (IsApiOpenCl() && opencl_info.compute_units_count > 0) {
+      return std::max(opencl_info.compute_units_count,
+                      adreno_info.GetComputeUnitsCount());
+    }
+    return adreno_info.GetComputeUnitsCount();
+  }
   if (IsApiOpenCl()) {
     return opencl_info.compute_units_count;
   }
@@ -1062,9 +1086,6 @@ int GpuInfo::GetComputeUnitsCount() const {
       // approximate number
       return 16;
     }
-  }
-  if (IsAdreno()) {
-    return adreno_info.GetComputeUnitsCount();
   }
   if (IsMali()) {
     return mali_info.GetApproximateComputeUnitsCount();

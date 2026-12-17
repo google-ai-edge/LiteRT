@@ -39,6 +39,7 @@ void SerializeAndParse(LrtIntelOpenVinoOptions payload,
 }
 
 using ::testing::Eq;
+using ::testing::IsNull;
 using ::testing::NotNull;
 using ::testing::StrEq;
 using ::testing::litert::IsError;
@@ -111,6 +112,66 @@ TEST(IntelOpenVinoOptions, SetAndGetPerformanceMode) {
   LrtDestroyIntelOpenVinoOptions(payload);
 }
 
+TEST(IntelOpenVinoOptions, SetAndGetEnableWeightSharing) {
+  LrtIntelOpenVinoOptions payload = nullptr;
+  LITERT_ASSERT_OK(LrtIntelOpenVinoOptionsCreate(&payload));
+
+  bool enabled = false;
+  LITERT_EXPECT_OK(
+      LrtIntelOpenVinoOptionsGetEnableWeightSharing(payload, &enabled));
+  EXPECT_THAT(enabled, Eq(true));
+
+  LITERT_EXPECT_OK(
+      LrtIntelOpenVinoOptionsSetEnableWeightSharing(payload, false));
+  LITERT_EXPECT_OK(
+      LrtIntelOpenVinoOptionsGetEnableWeightSharing(payload, &enabled));
+  EXPECT_THAT(enabled, Eq(false));
+
+  LrtIntelOpenVinoOptions payload_from_toml = nullptr;
+  SerializeAndParse(payload, &payload_from_toml);
+
+  bool enabled_from_toml = true;
+  LITERT_EXPECT_OK(LrtIntelOpenVinoOptionsGetEnableWeightSharing(
+      payload_from_toml, &enabled_from_toml));
+  EXPECT_THAT(enabled_from_toml, Eq(false));
+
+  LrtDestroyIntelOpenVinoOptions(payload_from_toml);
+  LrtDestroyIntelOpenVinoOptions(payload);
+}
+
+TEST(IntelOpenVinoOptions, SetAndGetDumpOvirDir) {
+  LrtIntelOpenVinoOptions payload = nullptr;
+  LITERT_ASSERT_OK(LrtIntelOpenVinoOptionsCreate(&payload));
+
+  const char* dir = nullptr;
+  EXPECT_THAT(LrtIntelOpenVinoOptionsSetDumpOvirDir(nullptr, "/tmp"),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(LrtIntelOpenVinoOptionsSetDumpOvirDir(payload, nullptr),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(LrtIntelOpenVinoOptionsGetDumpOvirDir(nullptr, &dir),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(LrtIntelOpenVinoOptionsGetDumpOvirDir(payload, nullptr),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  LITERT_EXPECT_OK(LrtIntelOpenVinoOptionsGetDumpOvirDir(payload, &dir));
+  EXPECT_STREQ(dir, "");
+
+  LITERT_EXPECT_OK(
+      LrtIntelOpenVinoOptionsSetDumpOvirDir(payload, "/tmp/ov_dump"));
+  LITERT_EXPECT_OK(LrtIntelOpenVinoOptionsGetDumpOvirDir(payload, &dir));
+  EXPECT_STREQ(dir, "/tmp/ov_dump");
+
+  LrtIntelOpenVinoOptions payload_from_toml = nullptr;
+  SerializeAndParse(payload, &payload_from_toml);
+  const char* dir_from_toml = nullptr;
+  LITERT_EXPECT_OK(
+      LrtIntelOpenVinoOptionsGetDumpOvirDir(payload_from_toml, &dir_from_toml));
+  EXPECT_STREQ(dir_from_toml, "/tmp/ov_dump");
+
+  LrtDestroyIntelOpenVinoOptions(payload_from_toml);
+  LrtDestroyIntelOpenVinoOptions(payload);
+}
+
 TEST(IntelOpenVinoOptions, TomlSerializationWithConfigsMap) {
   LrtIntelOpenVinoOptions payload = nullptr;
   LITERT_ASSERT_OK(LrtIntelOpenVinoOptionsCreate(&payload));
@@ -155,6 +216,48 @@ TEST(IntelOpenVinoOptions, TomlSerializationWithConfigsMap) {
   payload_deleter(opaque_payload);
   LrtDestroyIntelOpenVinoOptions(payload);
   LrtDestroyIntelOpenVinoOptions(payload_from_toml);
+}
+
+TEST(IntelOpenVinoOptions, OpaqueDataRejectsUnencodableConfigsMapKey) {
+  LrtIntelOpenVinoOptions payload = nullptr;
+  LITERT_ASSERT_OK(LrtIntelOpenVinoOptionsCreate(&payload));
+
+  LITERT_EXPECT_OK(LrtIntelOpenVinoOptionsSetConfigsMapOption(
+      payload, "INVALID KEY", "f16"));
+
+  const char* identifier = nullptr;
+  void* opaque_payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+
+  EXPECT_EQ(LrtGetOpaqueIntelOpenVinoOptionsData(
+                payload, &identifier, &opaque_payload, &payload_deleter),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_THAT(identifier, IsNull());
+  EXPECT_THAT(opaque_payload, IsNull());
+  EXPECT_THAT(payload_deleter, IsNull());
+
+  LrtDestroyIntelOpenVinoOptions(payload);
+}
+
+TEST(IntelOpenVinoOptions, OpaqueDataRejectsUnencodableConfigsMapValue) {
+  LrtIntelOpenVinoOptions payload = nullptr;
+  LITERT_ASSERT_OK(LrtIntelOpenVinoOptionsCreate(&payload));
+
+  LITERT_EXPECT_OK(LrtIntelOpenVinoOptionsSetConfigsMapOption(
+      payload, "CACHE_DIR", "/tmp/\"ov_cache\""));
+
+  const char* identifier = nullptr;
+  void* opaque_payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+
+  EXPECT_EQ(LrtGetOpaqueIntelOpenVinoOptionsData(
+                payload, &identifier, &opaque_payload, &payload_deleter),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_THAT(identifier, IsNull());
+  EXPECT_THAT(opaque_payload, IsNull());
+  EXPECT_THAT(payload_deleter, IsNull());
+
+  LrtDestroyIntelOpenVinoOptions(payload);
 }
 
 }  // namespace

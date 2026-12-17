@@ -15,10 +15,13 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_CC_INTERNAL_LITERT_RUNTIME_PROXY_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_CC_INTERNAL_LITERT_RUNTIME_PROXY_H_
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
+#include "litert/c/internal/litert_runtime_builtin.h"
 #include "litert/c/internal/litert_runtime_c_api.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
@@ -31,19 +34,123 @@
 #include "litert/c/litert_layout.h"
 #include "litert/c/litert_metrics.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_resolver.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_opencl_types.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/c/litert_webgpu_types.h"
-#include "litert/cc/internal/litert_runtime_builtin.h"
 #include "litert/cc/litert_api_types.h"
 
+namespace tflite {
+class MutableOpResolver;
+}  // namespace tflite
+
 namespace litert {
+template <typename T>
+class Expected;
+class Environment;
 class Options;
+
+namespace tflite_support {
+Expected<void> SetOpResolver(Options& options,
+                             const tflite::MutableOpResolver* resolver);
+}  // namespace tflite_support
+
 namespace internal {
+
+// Encapsulates a version number of the LiteRT Runtime C API following a subset
+// of the Semantic Versioning spec (https://semver.org). Specifically,
+// pre-release and build metadata suffixes are not supported, i.e. all versions
+// must be of the form X.Y.Z.
+struct RuntimeAbiVersion {
+  int major = 0;
+  int minor = 0;
+  int patch = 0;
+
+  constexpr RuntimeAbiVersion() = default;
+  constexpr RuntimeAbiVersion(int major_ver, int minor_ver, int patch_ver)
+      : major{major_ver}, minor{minor_ver}, patch{patch_ver} {}
+
+  // Parses a semantic version string of the form "X.Y.Z", where X, Y, and Z
+  // are non-negative integers without leading zeros.
+  static constexpr std::optional<RuntimeAbiVersion> Parse(
+      StringView version_str) {
+    int components[3] = {0, 0, 0};
+    std::size_t pos = 0;
+    for (int i = 0; i < 3; ++i) {
+      if (pos >= version_str.size()) {
+        return std::nullopt;
+      }
+      std::size_t start = pos;
+      int value = 0;
+      while (pos < version_str.size() && version_str[pos] >= '0' &&
+             version_str[pos] <= '9') {
+        if (pos > start && version_str[start] == '0') {
+          return std::nullopt;
+        }
+        int digit = version_str[pos] - '0';
+        if (value > (INT_MAX - digit) / 10) {
+          return std::nullopt;
+        }
+        value = value * 10 + digit;
+        ++pos;
+      }
+      if (pos == start) {
+        return std::nullopt;
+      }
+      components[i] = value;
+      if (i < 2) {
+        if (pos >= version_str.size() || version_str[pos] != '.') {
+          return std::nullopt;
+        }
+        ++pos;
+      }
+    }
+    if (pos != version_str.size()) {
+      return std::nullopt;
+    }
+    return RuntimeAbiVersion(components[0], components[1], components[2]);
+  }
+
+  constexpr bool IsCompatibleWithClient() const {
+    return major == 1 && minor >= 0 && patch >= 0;
+  }
+
+  constexpr bool operator==(const RuntimeAbiVersion& other) const {
+    return major == other.major && minor == other.minor && patch == other.patch;
+  }
+  constexpr bool operator!=(const RuntimeAbiVersion& other) const {
+    return !(*this == other);
+  }
+  constexpr bool operator<(const RuntimeAbiVersion& other) const {
+    if (major != other.major) return major < other.major;
+    if (minor != other.minor) return minor < other.minor;
+    return patch < other.patch;
+  }
+  constexpr bool operator>(const RuntimeAbiVersion& other) const {
+    return other < *this;
+  }
+  constexpr bool operator<=(const RuntimeAbiVersion& other) const {
+    return !(other < *this);
+  }
+  constexpr bool operator>=(const RuntimeAbiVersion& other) const {
+    return !(*this < other);
+  }
+};
+
+inline constexpr RuntimeAbiVersion kBuiltinRuntimeAbiVersion =
+    *RuntimeAbiVersion::Parse(LITERT_RUNTIME_ABI_VERSION);
 
 #define LITERT_PROXY_METHOD_STATUS(method, ...)  \
   LITERT_INTERNAL_CHECK(runtime_c_api_->method); \
+  return runtime_c_api_->method(__VA_ARGS__);
+
+#define LITERT_PROXY_METHOD_STATUS_MIN_VERSION(major, minor, patch, method, \
+                                               ...)                         \
+  if (abi_version_ < RuntimeAbiVersion(major, minor, patch)) {              \
+    return kLiteRtStatusErrorUnsupported;                                   \
+  }                                                                         \
+  LITERT_INTERNAL_CHECK(runtime_c_api_->method);                            \
   return runtime_c_api_->method(__VA_ARGS__);
 
 #define LITERT_PROXY_METHOD_VOID(method, ...)    \
@@ -56,18 +163,41 @@ namespace internal {
 // different runtime implementations (e.g. real runtime, mock runtime).
 class RuntimeProxy {
  public:
+  friend class litert::Environment;
   friend class litert::Options;
+  friend Expected<void> litert::tflite_support::SetOpResolver(
+      Options& options, const tflite::MutableOpResolver* resolver);
+
   /// @brief Creates a runtime proxy with the externally provided system runtime
   /// handle.
   ///
   /// If the system runtime handle is not provided, the builtin runtime will be
   /// used.
   explicit RuntimeProxy(const LiteRtRuntimeCApiStruct* runtime_c_api)
-      : runtime_c_api_(LITERT_INTERNAL_DIE_IF_NULL(runtime_c_api == nullptr
-                                                       ? kLiteRtRuntimeBuiltin
-                                                       : runtime_c_api)) {};
+      : runtime_c_api_(LITERT_INTERNAL_DIE_IF_NULL(
+            runtime_c_api == nullptr ? GetLiteRtRuntimeBuiltin()
+                                     : runtime_c_api)),
+        abi_version_(DefaultRuntimeAbiVersion(runtime_c_api)),
+        abi_version_resolved_(runtime_c_api == nullptr) {}
+
+  /// @brief Creates a runtime proxy with the externally provided system runtime
+  /// handle and an explicit ABI version.
+  RuntimeProxy(const LiteRtRuntimeCApiStruct* runtime_c_api,
+               RuntimeAbiVersion abi_version)
+      : runtime_c_api_(LITERT_INTERNAL_DIE_IF_NULL(
+            runtime_c_api == nullptr ? GetLiteRtRuntimeBuiltin()
+                                     : runtime_c_api)),
+        abi_version_(abi_version),
+        abi_version_resolved_(true) {}
 
   ~RuntimeProxy() = default;
+
+  RuntimeAbiVersion GetAbiVersion() const noexcept { return abi_version_; }
+
+  LiteRtStatus GetRuntimeAbiVersion(const char** abi_version) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 4, 0, litert_get_runtime_abi_version, abi_version);
+  }
 
   //
   // LiteRtEnvironment
@@ -527,6 +657,13 @@ class RuntimeProxy {
         output_buffers, async, scheduling_info);
   }
 
+  LiteRtStatus GetCompiledModelLastInferenceDuration(
+      LiteRtCompiledModelConst compiled_model, int64_t* duration_nanoseconds) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 6, 0, litert_get_compiled_model_last_inference_duration,
+        compiled_model, duration_nanoseconds);
+  }
+
   LiteRtStatus SetCompiledModelCancellationFunction(
       LiteRtCompiledModel compiled_model, void* data,
       bool (*check_cancelled_func)(void*)) {
@@ -556,6 +693,86 @@ class RuntimeProxy {
                                compiled_model, fully_accelerated);
   }
 
+  LiteRtStatus CompiledModelIsNonCpuFullyAccelerated(
+      LiteRtCompiledModel compiled_model, bool* non_cpu_fully_accelerated) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_compiled_model_is_non_cpu_fully_accelerated,
+        compiled_model, non_cpu_fully_accelerated);
+  }
+
+  LiteRtStatus CompiledModelGetDelegationMetrics(
+      LiteRtCompiledModelConst compiled_model,
+      LiteRtDelegationMetricsConst* delegation_metrics) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_compiled_model_get_delegation_metrics, compiled_model,
+        delegation_metrics);
+  }
+
+  LiteRtStatus GetDelegationMetricsTotalNodeCount(
+      LiteRtDelegationMetricsConst metrics, int* total_node_count) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_get_delegation_metrics_total_node_count, metrics,
+        total_node_count);
+  }
+
+  LiteRtStatus GetNumDelegationMetricsAccelerators(
+      LiteRtDelegationMetricsConst metrics,
+      LiteRtParamIndex* num_accelerators) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_get_num_delegation_metrics_accelerators, metrics,
+        num_accelerators);
+  }
+
+  LiteRtStatus GetDelegationMetricsAccelerator(
+      LiteRtDelegationMetricsConst metrics, LiteRtParamIndex index,
+      LiteRtAcceleratorDelegationMetricsConst* accelerator_metrics) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_get_delegation_metrics_accelerator, metrics, index,
+        accelerator_metrics);
+  }
+
+  LiteRtStatus GetAcceleratorDelegationMetricsName(
+      LiteRtAcceleratorDelegationMetricsConst metrics, const char** name) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_get_accelerator_delegation_metrics_name, metrics, name);
+  }
+
+  LiteRtStatus GetAcceleratorDelegationMetricsHardwareType(
+      LiteRtAcceleratorDelegationMetricsConst metrics,
+      LiteRtHwAcceleratorSet* hardware_type) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_get_accelerator_delegation_metrics_hardware_type,
+        metrics, hardware_type);
+  }
+
+  LiteRtStatus GetAcceleratorDelegationMetricsDelegatedNodeCount(
+      LiteRtAcceleratorDelegationMetricsConst metrics,
+      int* delegated_node_count) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_get_accelerator_delegation_metrics_delegated_node_count,
+        metrics, delegated_node_count);
+  }
+
+  LiteRtStatus GetAcceleratorDelegationMetricsPartitionCount(
+      LiteRtAcceleratorDelegationMetricsConst metrics, int* partition_count) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 2, 0, litert_get_accelerator_delegation_metrics_partition_count,
+        metrics, partition_count);
+  }
+
+  LiteRtStatus CompiledModelRegisterTensorBuffer(
+      LiteRtCompiledModel compiled_model, LiteRtTensorBuffer tensor_buffer) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 5, 0, litert_compiled_model_register_tensor_buffer, compiled_model,
+        tensor_buffer);
+  }
+
+  LiteRtStatus CompiledModelUnregisterTensorBuffer(
+      LiteRtCompiledModel compiled_model, LiteRtTensorBuffer tensor_buffer) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 5, 0, litert_compiled_model_unregister_tensor_buffer, compiled_model,
+        tensor_buffer);
+  }
   LiteRtStatus CompiledModelGetProfiler(LiteRtCompiledModel compiled_model,
                                         LiteRtProfiler* profiler) {
     LITERT_PROXY_METHOD_STATUS(litert_compiled_model_get_profiler,
@@ -808,6 +1025,15 @@ class RuntimeProxy {
     LITERT_PROXY_METHOD_STATUS(litert_create_tensor_buffer_from_opencl_memory,
                                env, tensor_type, buffer_type, cl_mem_addr,
                                opencl_buffer_size, deallocator, buffer);
+  }
+
+  LiteRtStatus CreateTensorBufferFromCustomHandle(
+      LiteRtEnvironment env, const LiteRtRankedTensorType* tensor_type,
+      LiteRtTensorBufferType buffer_type, HwMemoryHandle handle,
+      size_t buffer_size, LiteRtTensorBuffer* buffer) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 3, 0, litert_create_tensor_buffer_from_custom_handle, env,
+        tensor_type, buffer_type, handle, buffer_size, buffer);
   }
 
   LiteRtStatus GetTensorBufferOpenClMemory(LiteRtTensorBuffer tensor_buffer,
@@ -1205,6 +1431,15 @@ class RuntimeProxy {
                                signature_name, tensor_name, data, size_bytes);
   }
 
+  LiteRtStatus SetOpResolverOption(LiteRtOptions options,
+                                   LiteRtFindBuiltinOpFunc find_builtin_op,
+                                   LiteRtFindCustomOpFunc find_custom_op,
+                                   void* user_data) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 7, 0, litert_set_op_resolver_option, options, find_builtin_op,
+        find_custom_op, user_data);
+  }
+
   LiteRtStatus EnvironmentSupportsFP16(LiteRtEnvironment environment,
                                        bool* is_supported) {
     LITERT_PROXY_METHOD_STATUS(litert_environment_supports_fp16, environment,
@@ -1218,11 +1453,88 @@ class RuntimeProxy {
                                block_wise_quantization);
   }
 
+  LiteRtStatus GetNumAccelerators(LiteRtEnvironment environment,
+                                  LiteRtParamIndex* num_accelerators) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(1, 1, 0, litert_get_num_accelerators,
+                                           environment, num_accelerators);
+  }
+
+  LiteRtStatus GetAccelerator(LiteRtEnvironment environment,
+                              LiteRtParamIndex index,
+                              LiteRtAccelerator* accelerator) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(1, 1, 0, litert_get_accelerator,
+                                           environment, index, accelerator);
+  }
+
+  LiteRtStatus GetAcceleratorHardwareSupport(
+      LiteRtAcceleratorConst accelerator,
+      LiteRtHwAcceleratorSet* supported_hardware) {
+    LITERT_PROXY_METHOD_STATUS_MIN_VERSION(
+        1, 1, 0, litert_get_accelerator_hardware_support, accelerator,
+        supported_hardware);
+  }
+
  protected:
+  static constexpr RuntimeAbiVersion DefaultRuntimeAbiVersion(
+      const LiteRtRuntimeCApiStruct* runtime_c_api) {
+    // External system runtimes may predate post-1.0.0 LiteRtRuntimeCApiStruct
+    // fields, so start at 1.0.0 until ResolveAbiVersionFromEnvironment()
+    // inspects the created environment's 1.0.0 options API.
+    return runtime_c_api == nullptr ? kBuiltinRuntimeAbiVersion
+                                    : RuntimeAbiVersion(1, 0, 0);
+  }
+
+  void ResolveAbiVersionFromEnvironment(LiteRtEnvironment environment) {
+    if (abi_version_resolved_ || environment == nullptr) {
+      return;
+    }
+    abi_version_resolved_ = true;
+    LiteRtEnvironmentOptions options = nullptr;
+    if (GetEnvironmentOptions(environment, &options) != kLiteRtStatusOk ||
+        options == nullptr) {
+      return;
+    }
+    LiteRtAny value{};
+    if (GetEnvironmentOptionsValue(
+            options, kLiteRtEnvOptionTagRuntimeAbiVersion, &value) !=
+        kLiteRtStatusOk) {
+      return;
+    }
+    if (value.type != kLiteRtAnyTypeString || value.str_value == nullptr) {
+      abi_version_ = RuntimeAbiVersion(1, 0, 0);
+      return;
+    }
+    std::optional<RuntimeAbiVersion> parsed =
+        RuntimeAbiVersion::Parse(StringView(value.str_value));
+    abi_version_ = (parsed.has_value() && parsed->IsCompatibleWithClient())
+                       ? *parsed
+                       : RuntimeAbiVersion(1, 0, 0);
+  }
+
+ private:
+  // Returns true if the runtime is the in-process builtin runtime.
+  // It is a class invariant that `runtime_c_api_` is non-null.
+  bool IsBuiltinRuntime() const noexcept {
+    return runtime_c_api_ == GetLiteRtRuntimeBuiltin();
+  }
+
+ protected:
+  // Non-null pointer to the underlying runtime C API vtable (defaults to
+  // GetLiteRtRuntimeBuiltin() when no external system runtime is provided).
   const LiteRtRuntimeCApiStruct* runtime_c_api_;
+  // Resolved ABI version of `runtime_c_api_`. Starts at
+  // `kBuiltinRuntimeAbiVersion` for the builtin runtime, or `1.0.0` for an
+  // external runtime until ResolveAbiVersionFromEnvironment() inspects the
+  // created environment's options.
+  RuntimeAbiVersion abi_version_;
+  // Whether `abi_version_` has been finalized (already `true` for the builtin
+  // runtime or when an explicit RuntimeAbiVersion is passed to the
+  // constructor; set to `true` once ResolveAbiVersionFromEnvironment() runs).
+  bool abi_version_resolved_ = false;
 };
 
 #undef LITERT_PROXY_METHOD_STATUS
+#undef LITERT_PROXY_METHOD_STATUS_MIN_VERSION
 #undef LITERT_PROXY_METHOD_VOID
 
 }  // namespace internal

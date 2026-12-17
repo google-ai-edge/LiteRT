@@ -22,7 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
+#include <filesystem>  // NOLINT
 #include <fstream>
 #include <ios>
 #include <iterator>
@@ -30,34 +30,40 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "HTP/QnnHtpProfile.h"  // from @qairt
+#include "QnnCommon.h"  // from @qairt
+#include "QnnProfile.h"  // from @qairt
+#include "QnnTypes.h"  // from @qairt
 #include "absl/base/no_destructor.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
-#include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/c/litert_tensor_buffer_types.h"
+#include "litert/c/options/litert_qualcomm_options.h"
+#include "litert/cc/internal/litert_context_wrapper.h"
+#include "litert/cc/internal/litert_options_wrapper.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/util/tensor_type_util.h"
+#include "litert/cc/litert_ranked_tensor_type.h"
+#include "litert/cc/options/litert_qualcomm_options.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/qualcomm/common.h"
 #include "litert/vendors/qualcomm/context_binary_info.h"
+#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/core/utils/miscs.h"
 #include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/tensor_wrapper.h"
 #include "litert/vendors/qualcomm/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
-#include "HTP/QnnHtpProfile.h"  // from @qairt
-#include "QnnCommon.h"  // from @qairt
-#include "QnnProfile.h"  // from @qairt
-#include "QnnTypes.h"  // from @qairt
 
 using litert::Expected;
 using litert::Unexpected;
@@ -78,14 +84,53 @@ std::string_view inline GetEventUnit(QnnProfile_EventUnit_t unit) {
       return "";
   }
 }
+
+namespace {
+std::filesystem::path GetTensorDumpFolder(const ::qnn::Options& options) {
+  auto dump_dir = options.GetTensorDumpDir();
+  if (dump_dir.empty()) {
+    dump_dir = "dumped_tensors";
+  }
+  return std::filesystem::path(std::string(dump_dir));
+}
+
+bool IsPerformanceModeSet(const ::qnn::Options& options,
+                          ::qnn::BackendType backend_type) {
+  switch (backend_type) {
+    case ::qnn::BackendType::kHtpBackend:
+      return options.GetHtpPerformanceMode() !=
+             ::qnn::HtpPerformanceMode::kDefault;
+    case ::qnn::BackendType::kDspBackend:
+      return options.GetDspPerformanceMode() !=
+             ::qnn::DspPerformanceMode::kDefault;
+    default:
+      return false;
+  }
+}
+
+bool IsAutoPerfCtrlMode(const ::qnn::Options& options,
+                        ::qnn::BackendType backend_type) {
+  if (!IsPerformanceModeSet(options, backend_type)) return false;
+  switch (backend_type) {
+    case ::qnn::BackendType::kHtpBackend:
+      return options.GetHtpPerfCtrlMode() == ::qnn::HtpPerfCtrlMode::kAuto;
+    case ::qnn::BackendType::kDspBackend:
+      return options.GetDspPerfCtrlMode() == ::qnn::DspPerfCtrlMode::kAuto;
+    default:
+      return false;
+  }
+}
+}  // namespace
+
 LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
-    litert::qnn::QnnManager& qnn_manager,
+    litert::qnn::QnnManager& qnn_manager, ::qnn::QnnBackend& qnn_backend,
     const litert::qnn::ContextBinaryInfo& context_binary_info,
     LiteRtDispatchDeviceContext device_context,
     const litert::qnn::QnnManager::ContextHandle* context_handle,
     Qnn_ProfileHandle_t profile_handle, int graph_index,
     Qnn_GraphHandle_t graph_handle)
     : qnn_manager_(qnn_manager),
+      qnn_backend_(qnn_backend),
       device_context_(device_context),
       context_handle_(*context_handle),
       raw_context_handle_(context_handle_.Get()),
@@ -107,16 +152,18 @@ LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
       });
 
   output_buffer_handles_.resize(real_outputs.size());
+  have_dump_tensors_ = !dumped_outputs.empty();
 
   outputs_.clear();
   std::move(real_outputs.begin(), real_outputs.end(),
             std::back_inserter(outputs_));
   std::move(dumped_outputs.begin(), dumped_outputs.end(),
             std::back_inserter(outputs_));
+  dump_folder_ = GetTensorDumpFolder(qnn_manager_.GetOptions());
 }
 
 LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
-    litert::qnn::QnnManager& qnn_manager,
+    litert::qnn::QnnManager& qnn_manager, ::qnn::QnnBackend& qnn_backend,
     LiteRtDispatchDeviceContext device_context,
     const litert::qnn::QnnManager::ContextHandle* context_handle,
     Qnn_ContextHandle_t raw_context_handle, Qnn_ProfileHandle_t profile_handle,
@@ -124,6 +171,7 @@ LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
     std::vector<::qnn::TensorWrapper> inputs,
     std::vector<::qnn::TensorWrapper> outputs)
     : qnn_manager_(qnn_manager),
+      qnn_backend_(qnn_backend),
       device_context_(device_context),
       context_handle_(*context_handle),
       raw_context_handle_(raw_context_handle),
@@ -145,17 +193,28 @@ LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
       });
 
   output_buffer_handles_.resize(real_outputs.size());
+  have_dump_tensors_ = !dumped_outputs.empty();
 
   outputs_.clear();
   std::move(real_outputs.begin(), real_outputs.end(),
             std::back_inserter(outputs_));
   std::move(dumped_outputs.begin(), dumped_outputs.end(),
             std::back_inserter(outputs_));
+  dump_folder_ = GetTensorDumpFolder(qnn_manager_.GetOptions());
+}
+
+LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
+  const ::qnn::Options& options =
+      run_options_.has_value() ? *run_options_ : qnn_manager_.GetOptions();
+  if (IsAutoPerfCtrlMode(options, qnn_manager_.GetOptions().GetBackendType())) {
+    qnn_backend_.ScheduleDownVote();
+  }
 }
 
 Expected<LiteRtDispatchInvocationContextT::Ptr>
 LiteRtDispatchInvocationContextT::Create(
-    QnnManager& qnn, LiteRtDispatchDeviceContextT& device_context,
+    QnnManager& qnn, ::qnn::QnnBackend& qnn_backend,
+    LiteRtDispatchDeviceContextT& device_context,
     LiteRtDispatchExecutableType exec_type,
     const LiteRtMemBuffer* exec_bytecode_buffer, const char* function_name) {
   if (exec_type == kLiteRtDispatchExecutableTypeJitHandle) {
@@ -181,9 +240,9 @@ LiteRtDispatchInvocationContextT::Create(
     // lifecycle.
     static absl::NoDestructor<QnnManager::ContextHandle> empty_context_handle;
     return Ptr(new LiteRtDispatchInvocationContextT(
-        qnn, &device_context, empty_context_handle.get(),
-        jit_graph->context_handle, nullptr, 0, graph_handle, jit_graph->inputs,
-        jit_graph->outputs));
+        qnn, qnn_backend, &device_context, empty_context_handle.get(),
+        jit_graph->context_handle, jit_graph->profile_handle, 0, graph_handle,
+        jit_graph->inputs, jit_graph->outputs));
   }
 
   auto exec_bytecode_ptr =
@@ -225,7 +284,7 @@ LiteRtDispatchInvocationContextT::Create(
   Qnn_ProfileHandle_t profile_handle = nullptr;
   if (profiling_level != ::qnn::Profiling::kOff) {
     if (auto status = qnn.Api()->profileCreate(
-            qnn.BackendHandle(),
+            qnn_backend.GetBackendHandle(),
             static_cast<QnnProfile_Level_t>(profiling_level), &profile_handle);
         status != QNN_SUCCESS) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
@@ -233,10 +292,16 @@ LiteRtDispatchInvocationContextT::Create(
     }
   }
 
+  absl::flat_hash_set<std::string> graph_names;
+  graph_names.reserve(graphs.size());
+  for (const auto& graph : graphs) {
+    graph_names.emplace(graph.Name());
+  }
   LITERT_ASSIGN_OR_RETURN(
       const auto& context_handle,
       device_context.GetOrCreateContext(
-          exec_bytecode_ptr, exec_bytecode_buffer->size, profile_handle));
+          exec_bytecode_ptr, exec_bytecode_buffer->size, std::move(graph_names),
+          function_name, profile_handle));
 
   Qnn_GraphHandle_t graph_handle;
   if (auto status = qnn.Api()->graphRetrieve(context_handle.Get(),
@@ -246,9 +311,15 @@ LiteRtDispatchInvocationContextT::Create(
                       "Failed to retrieve graph");
   }
 
+  if (!qnn_backend.ConfigureGraphAfterRetrieve(
+          {graph_handle, function_name, profile_handle}, qnn.GetOptions())) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Failed to configure graph after retrieve");
+  }
+
   return Ptr(new LiteRtDispatchInvocationContextT(
-      qnn, std::move(*context_binary_info), &device_context, &context_handle,
-      profile_handle, graph_index, graph_handle));
+      qnn, qnn_backend, std::move(*context_binary_info), &device_context,
+      &context_handle, profile_handle, graph_index, graph_handle));
 }
 
 Expected<LiteRtTensorBufferRequirements>
@@ -287,7 +358,7 @@ LiteRtDispatchInvocationContextT::GetTensorBufferRequirements(
     num_supported_tensor_buffer_types = kRawTensorBufferTypes.size();
   }
 
-  auto buffer_size = litert::internal::GetNumPackedBytes(tensor_type);
+  auto buffer_size = litert::RankedTensorType(tensor_type).Bytes();
   if (!buffer_size) {
     return Unexpected(buffer_size.Error());
   }
@@ -343,19 +414,17 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
 }
 
 Expected<void> LiteRtDispatchInvocationContextT::DetachInput(
-    int graph_input_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
+    int graph_input_index, LiteRtTensorBufferHandle /*tensor_buffer_handle*/) {
   auto& tensor = inputs_[graph_input_index];
-  LITERT_RETURN_IF_ERROR(
-      DetachBuffer(tensor.GetQnnTensor(), tensor_buffer_handle));
+  LITERT_RETURN_IF_ERROR(DetachBuffer(tensor.GetQnnTensor()));
   input_buffer_handles_[graph_input_index] = -1;
   return {};
 }
 
 Expected<void> LiteRtDispatchInvocationContextT::DetachOutput(
-    int graph_output_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
+    int graph_output_index, LiteRtTensorBufferHandle /*tensor_buffer_handle*/) {
   auto& tensor = outputs_[graph_output_index];
-  LITERT_RETURN_IF_ERROR(
-      DetachBuffer(tensor.GetQnnTensor(), tensor_buffer_handle));
+  LITERT_RETURN_IF_ERROR(DetachBuffer(tensor.GetQnnTensor()));
   output_buffer_handles_[graph_output_index] = -1;
   return {};
 }
@@ -391,9 +460,8 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachBuffer(
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                         "Host tensor buffer is too large for QNN");
     }
-    void* data =
-        static_cast<void*>(static_cast<uint8_t*>(host_memory_addr) +
-                           tensor_buffer_offset);
+    void* data = static_cast<void*>(static_cast<uint8_t*>(host_memory_addr) +
+                                    tensor_buffer_offset);
     if (tensor.version == QNN_TENSOR_VERSION_1) {
       tensor.v1.memType = QNN_TENSORMEMTYPE_RAW;
       tensor.v1.clientBuf.data = data;
@@ -413,7 +481,8 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachBuffer(
     return {};
   }
 
-  auto mem_handle = device_context_->GetMemHandle(tensor_buffer_handle, tensor);
+  auto mem_handle = device_context_->GetMemHandle(tensor_buffer_handle, tensor,
+                                                  GetContextHandle());
   if (!mem_handle) {
     return Unexpected(mem_handle.Error());
   }
@@ -438,15 +507,19 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachBuffer(
 }
 
 Expected<void> LiteRtDispatchInvocationContextT::DetachBuffer(
-    Qnn_Tensor_t& tensor, LiteRtTensorBufferHandle tensor_buffer_handle) {
-  const auto mem_type = tensor.version == QNN_TENSOR_VERSION_1
-                            ? tensor.v1.memType
-                            : tensor.v2.memType;
-  if (mem_type == QNN_TENSORMEMTYPE_RAW) {
-    return device_context_->UnregisterTensorBuffer(tensor_buffer_handle);
+    Qnn_Tensor_t& tensor) {
+  // The buffer stays registered, since it may still be attached to other
+  // tensors: its QNN memory handle is released when it is unregistered.
+  if (tensor.version == QNN_TENSOR_VERSION_1) {
+    tensor.v1.memType = QNN_TENSORMEMTYPE_UNDEFINED;
+    tensor.v1.clientBuf = QNN_CLIENT_BUFFER_INIT;
+  } else if (tensor.version == QNN_TENSOR_VERSION_2) {
+    tensor.v2.memType = QNN_TENSORMEMTYPE_UNDEFINED;
+    tensor.v2.clientBuf = QNN_CLIENT_BUFFER_INIT;
+  } else {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Unsupported QNN tensor version");
   }
-  LITERT_RETURN_IF_ERROR(
-      device_context_->UnregisterTensorBuffer(tensor_buffer_handle, tensor));
   return {};
 }
 
@@ -467,24 +540,34 @@ Expected<void> LiteRtDispatchInvocationContextT::Execute() {
     }
     *(outputs + i) = outputs_.at(i).GetQnnTensor();
   }
+  const ::qnn::Options& options =
+      run_options_.has_value() ? *run_options_ : qnn_manager_.GetOptions();
 
-  if (auto status = qnn_manager_.Api()->graphExecute(
-          graph_handle_, inputs, num_ins, outputs, num_outs, profile_handle_,
-          /*signalHandle=*/nullptr);
-      status != QNN_SUCCESS) {
+  // Auto mode does per-inference upvote + debounced downvote. Manual mode
+  // upvotes when its options are applied in SetOptions().
+  const bool auto_mode =
+      IsAutoPerfCtrlMode(options, qnn_manager_.GetOptions().GetBackendType());
+  if (auto_mode) {
+    qnn_backend_.ScheduleUpVote();
+  }
+  const auto status = qnn_manager_.Api()->graphExecute(
+      graph_handle_, inputs, num_ins, outputs, num_outs, profile_handle_,
+      /*signalHandle=*/nullptr);
+  if (auto_mode) {
+    qnn_backend_.ScheduleDownVote();
+  }
+  if (status != QNN_SUCCESS) {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "Failed to execute graph");
   }
-
   if (profile_handle_ != nullptr) {
     LITERT_RETURN_IF_ERROR(Profile());
   }
 
-  // TODO (chunhsue-qti): pass folder as option
-  std::string dump_folder = "/data/local/tmp/dumped_tensors/";
+  if (!have_dump_tensors_) return {};
   for (int i = 0; i < outputs_.size(); ++i) {
     if (outputs_.at(i).IsMarkedDump()) {
-      auto status = WriteTensorTo(dump_folder, outputs_[i]);
+      auto status = WriteTensorTo(dump_folder_, outputs_[i]);
       if (!status) {
         LITERT_LOG(LITERT_ERROR, "Failed to dump tensor id: %d", i);
       }
@@ -512,41 +595,46 @@ Expected<void> LiteRtDispatchInvocationContextT::Profile() {
   }
 
   QnnProfile_EventData_t event_data;
-  for (std::uint32_t i = 0; i < num_events; ++i) {
-    if (auto status =
-            qnn_manager_.Api()->profileGetEventData(events_ptr[i], &event_data);
-        status != QNN_SUCCESS) {
-      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                        "Failed to get the event data from profiling result");
-    }
-    data_ss << "    " << event_data.identifier << ": " << event_data.value
-            << " " << GetEventUnit(event_data.unit) << std::endl;
-
-    // Check the sub events only related to graph execution time
-    if (event_data.type ==
-        QNN_HTP_PROFILE_EVENTTYPE_GRAPH_EXECUTE_ACCEL_TIME_CYCLE) {
-      if (auto status = qnn_manager_.Api()->profileGetSubEvents(
-              events_ptr[i], &sub_events_ptr, &num_sub_events);
+  if (events_ptr != nullptr) {
+    for (std::uint32_t i = 0; i < num_events; ++i) {
+      if (auto status = qnn_manager_.Api()->profileGetEventData(events_ptr[i],
+                                                                &event_data);
           status != QNN_SUCCESS) {
         return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                           "Failed to get the event data from profiling result");
       }
+      data_ss << "    " << event_data.identifier << ": " << event_data.value
+              << " " << GetEventUnit(event_data.unit) << std::endl;
 
-      QnnProfile_EventData_t sub_event_data;
-      for (std::uint32_t j = 0; j < num_sub_events; ++j) {
-        if (auto status = qnn_manager_.Api()->profileGetEventData(
-                sub_events_ptr[j], &sub_event_data);
+      // Check the sub events only related to graph execution time
+      if (event_data.type ==
+          QNN_HTP_PROFILE_EVENTTYPE_GRAPH_EXECUTE_ACCEL_TIME_CYCLE) {
+        if (auto status = qnn_manager_.Api()->profileGetSubEvents(
+                events_ptr[i], &sub_events_ptr, &num_sub_events);
             status != QNN_SUCCESS) {
           return Unexpected(
               kLiteRtStatusErrorRuntimeFailure,
-              "Failed to get the sub event data from profiling result");
+              "Failed to get the event data from profiling result");
         }
-        if (sub_event_data.type == QNN_PROFILE_EVENTTYPE_NODE &&
-            (sub_event_data.unit == QNN_PROFILE_EVENTUNIT_MICROSEC ||
-             sub_event_data.unit == QNN_PROFILE_EVENTUNIT_CYCLES)) {
-          data_ss << "        " << sub_event_data.identifier << ": "
-                  << sub_event_data.value << " "
-                  << GetEventUnit(sub_event_data.unit) << std::endl;
+
+        QnnProfile_EventData_t sub_event_data;
+        if (sub_events_ptr != nullptr) {
+          for (std::uint32_t j = 0; j < num_sub_events; ++j) {
+            if (auto status = qnn_manager_.Api()->profileGetEventData(
+                    sub_events_ptr[j], &sub_event_data);
+                status != QNN_SUCCESS) {
+              return Unexpected(
+                  kLiteRtStatusErrorRuntimeFailure,
+                  "Failed to get the sub event data from profiling result");
+            }
+            if (sub_event_data.type == QNN_PROFILE_EVENTTYPE_NODE &&
+                (sub_event_data.unit == QNN_PROFILE_EVENTUNIT_MICROSEC ||
+                 sub_event_data.unit == QNN_PROFILE_EVENTUNIT_CYCLES)) {
+              data_ss << "        " << sub_event_data.identifier << ": "
+                      << sub_event_data.value << " "
+                      << GetEventUnit(sub_event_data.unit) << std::endl;
+            }
+          }
         }
       }
     }
@@ -586,5 +674,52 @@ Expected<void> LiteRtDispatchInvocationContextT::WriteTensorTo(
   quant_ss << scale << "," << zero_point << "\n";
   quant_file << quant_ss.str();
   quant_file.close();
+  return {};
+}
+
+Expected<void> LiteRtDispatchInvocationContextT::SetOptions(
+    LiteRtOptions options) {
+  if (options == nullptr) {
+    run_options_ = std::nullopt;
+    if (!qnn_backend_.SetPerformanceMode(qnn_manager_.GetOptions())) {
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "Failed to reset performance mode.");
+    }
+    return {};
+  }
+  // Parse LiteRtOptions into qnn::Options (same path as dispatch_api.cc).
+  auto* runtime_context = device_context_->runtime_context();
+  litert::internal::OptionsWrapper internal_options(
+      litert::internal::ContextWrapper(runtime_context), options);
+
+  auto opaque_options = internal_options.GetOpaqueOptions();
+  if (!opaque_options) {
+    return Unexpected(opaque_options.Error().Status(),
+                      "Failed to get opaque options");
+  }
+
+  auto payload =
+      opaque_options->FindOpaqueOptions(LrtQualcommOptionsGetIdentifier());
+  if (!payload || payload.Value() == nullptr) {
+    return Unexpected(kLiteRtStatusErrorNotFound,
+                      "Failed to find Qualcomm options in LiteRtOptions");
+  }
+
+  LrtQualcommOptions options_handle = nullptr;
+  if (LrtCreateQualcommOptionsFromToml(
+          reinterpret_cast<const char*>(payload.Value()), &options_handle) !=
+      kLiteRtStatusOk) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Failed to parse Qualcomm options from TOML payload");
+  }
+
+  ::qnn::Options qnn_options;
+  litert::qualcomm::QualcommOptions qualcomm_options(options_handle);
+  LITERT_RETURN_IF_ERROR(InitQnnOptions(qnn_options, qualcomm_options));
+  if (!qnn_backend_.SetPerformanceMode(qnn_options)) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Failed to set performance mode.");
+  }
+  run_options_ = std::move(qnn_options);
   return {};
 }

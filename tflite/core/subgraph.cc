@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -40,9 +41,11 @@ limitations under the License.
 #include "tflite/core/api/op_resolver.h"
 #include "tflite/core/api/profiler.h"
 #include "tflite/core/api/tensor_utils.h"
+#include "tflite/core/c/allocator_internal.h"
 #include "tflite/core/c/builtin_op_data.h"
 #include "tflite/core/c/c_api_types.h"
 #include "tflite/core/c/common.h"
+#include "tflite/core/macros.h"
 #include "tflite/experimental/resource/initialization_status.h"
 #include "tflite/experimental/resource/resource_base.h"
 #include "tflite/graph_info.h"
@@ -67,6 +70,52 @@ namespace {
 
 constexpr size_t kExtraNodeCapacity = 10;
 constexpr float kTensorCapacityInc = 1.1f;
+
+size_t GetTypeAlignment(TfLiteType type) {
+  switch (type) {
+    case kTfLiteInt64:
+      return alignof(int64_t);
+    case kTfLiteUInt64:
+      return alignof(uint64_t);
+    case kTfLiteFloat64:
+      return alignof(double);
+    case kTfLiteComplex128:
+      return alignof(TfLiteComplex128);
+    case kTfLiteFloat32:
+      return alignof(float);
+    case kTfLiteInt32:
+      return alignof(int32_t);
+    case kTfLiteUInt32:
+      return alignof(uint32_t);
+    case kTfLiteComplex64:
+      return alignof(TfLiteComplex64);
+    case kTfLiteInt16:
+      return alignof(int16_t);
+    case kTfLiteUInt16:
+      return alignof(uint16_t);
+    case kTfLiteFloat16:
+      return alignof(TfLiteFloat16);
+    case kTfLiteBFloat16:
+      return alignof(TfLiteBFloat16);
+    case kTfLiteInt8:
+      return alignof(int8_t);
+    case kTfLiteUInt8:
+      return alignof(uint8_t);
+    case kTfLiteBool:
+      return alignof(bool);
+    case kTfLiteInt4:
+    case kTfLiteUInt4:
+    case kTfLiteInt2:
+    case kTfLiteFloat8E4M3FN:
+    case kTfLiteFloat8E5M2:
+    case kTfLiteNoType:
+    case kTfLiteString:
+    case kTfLiteResource:
+    case kTfLiteVariant:
+      return 1;
+  }
+  return 1;
+}
 
 struct TfLiteQuantizationDeleter {
   void operator()(TfLiteQuantization* q) {
@@ -300,6 +349,7 @@ Subgraph::Subgraph(ErrorReporter* error_reporter,
 }
 
 Subgraph::~Subgraph() {
+  tflite::internal::ScopedTfLiteAllocator scoped_allocator(allocator_);
   for (int node_index = 0; node_index < nodes_and_registration_.size();
        ++node_index) {
     CleanupNode(node_index);
@@ -346,6 +396,11 @@ namespace {
 void CopyVectorToTfLiteIntArray(const std::vector<int>& vec,
                                 TfLiteIntArray* arr) {
   arr->size = vec.size();
+  // An empty vector may return a null data(); passing null to memcpy is
+  // undefined behavior even when the size is zero.
+  if (arr->size == 0) {
+    return;
+  }
   memcpy(arr->data, vec.data(), sizeof(int) * arr->size);
 }
 
@@ -504,6 +559,146 @@ const char* GetDelegateKernalName(const TfLiteRegistration& registration) {
   return "unknown";
 }
 
+void CollectNodeCalleeSubgraphs(const TfLiteNode& node,
+                                const TfLiteRegistration& reg,
+                                std::vector<int>& callees) {
+  if (node.builtin_data == nullptr) {
+    return;
+  }
+  switch (reg.builtin_code) {
+    case kTfLiteBuiltinStablehloComposite: {
+      const auto* params =
+          static_cast<const TfLiteStablehloCompositeParams*>(node.builtin_data);
+      callees.push_back(params->subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinWhile: {
+      const auto* params =
+          static_cast<const TfLiteWhileParams*>(node.builtin_data);
+      callees.push_back(params->cond_subgraph_index);
+      callees.push_back(params->body_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinIf: {
+      const auto* params =
+          static_cast<const TfLiteIfParams*>(node.builtin_data);
+      callees.push_back(params->then_subgraph_index);
+      callees.push_back(params->else_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinCallOnce: {
+      const auto* params =
+          static_cast<const TfLiteCallOnceParams*>(node.builtin_data);
+      callees.push_back(params->init_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinStablehloCase: {
+      const auto* params =
+          static_cast<const TfLiteStablehloCaseParams*>(node.builtin_data);
+      const uint32_t num_branches =
+          std::min<uint32_t>(params->num_branches,
+                             TFLITE_STABLEHLO_CASE_PARAMS_MAX_BRANCHES_COUNT);
+      for (uint32_t i = 0; i < num_branches; ++i) {
+        callees.push_back(params->branch_subgraph_indices[i]);
+      }
+      break;
+    }
+    case kTfLiteBuiltinStablehloReduceWindow: {
+      const auto* params =
+          static_cast<const TfLiteStablehloReduceWindowParams*>(
+              node.builtin_data);
+      callees.push_back(params->body_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinStablehloScatter: {
+      const auto* params =
+          static_cast<const TfLiteStablehloScatterParams*>(node.builtin_data);
+      callees.push_back(params->update_computation_subgraph_index);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void MarkDeadSubgraphsSkippable(Subgraph* this_subgraph,
+                                const std::vector<int>& dead_roots) {
+  if (dead_roots.empty()) {
+    return;
+  }
+  const auto* subgraphs = this_subgraph->GetSubgraphs();
+  if (subgraphs == nullptr || subgraphs->size() <= 1) {
+    return;
+  }
+  const size_t num_subgraphs = subgraphs->size();
+  const int this_idx = this_subgraph->GetSubgraphIndex();
+
+  auto collect_subgraph_callees = [&](int sg_idx, bool prefer_pre_delegation,
+                                      std::vector<int>& worklist) {
+    const Subgraph* sg = (*subgraphs)[sg_idx].get();
+    if (sg == nullptr) {
+      return;
+    }
+    const auto& plan =
+        (prefer_pre_delegation && !sg->pre_delegation_execution_plan().empty())
+            ? sg->pre_delegation_execution_plan()
+            : sg->execution_plan();
+    for (int node_index : plan) {
+      const auto* node_and_reg = sg->node_and_registration(node_index);
+      if (node_and_reg == nullptr) {
+        continue;
+      }
+      CollectNodeCalleeSubgraphs(node_and_reg->first, node_and_reg->second,
+                                 worklist);
+    }
+  };
+
+  std::vector<bool> candidates(num_subgraphs, false);
+  std::vector<int> worklist = dead_roots;
+  while (!worklist.empty()) {
+    const int idx = worklist.back();
+    worklist.pop_back();
+    if (idx <= 0 || idx == this_idx ||
+        static_cast<size_t>(idx) >= num_subgraphs || candidates[idx]) {
+      continue;
+    }
+    candidates[idx] = true;
+    collect_subgraph_callees(idx, /*prefer_pre_delegation=*/true, worklist);
+  }
+
+  // Keep any candidate subgraph still referenced by a non-candidate active
+  // subgraph (for example, a shared decomposition subgraph whose other caller
+  // was not replaced or inlined, or a nested callee shared with control flow).
+  std::vector<bool> live(num_subgraphs, false);
+  for (size_t i = 0; i < num_subgraphs; ++i) {
+    if (candidates[i] || (*subgraphs)[i] == nullptr ||
+        (*subgraphs)[i]->IsDelegationSkippable()) {
+      continue;
+    }
+    collect_subgraph_callees(static_cast<int>(i),
+                             /*prefer_pre_delegation=*/false, worklist);
+  }
+  while (!worklist.empty()) {
+    const int idx = worklist.back();
+    worklist.pop_back();
+    if (idx <= 0 || static_cast<size_t>(idx) >= num_subgraphs || live[idx]) {
+      continue;
+    }
+    live[idx] = true;
+    if (candidates[idx]) {
+      collect_subgraph_callees(idx, /*prefer_pre_delegation=*/false, worklist);
+    }
+  }
+
+  for (size_t i = 1; i < num_subgraphs; ++i) {
+    if (candidates[i] && !live[i] && (*subgraphs)[i] != nullptr &&
+        !(*subgraphs)[i]->IsDelegationSkippable()) {
+      (void)this_subgraph->MarkSubgraphAsDelegationSkippable(
+          static_cast<int>(i));
+    }
+  }
+}
+
 }  // namespace
 
 TfLiteStatus Subgraph::PartitionGraph(const TfLiteIntArray* nodes_to_replace,
@@ -578,13 +773,14 @@ TfLiteStatus Subgraph::ReplaceNodeSubsetsWithDelegateKernels(
   TFLITE_LOG_PROD(tflite::TFLITE_LOG_VERBOSE,
                   "Replacing %d out of %d node(s) with delegate (%s) node, "
                   "yielding %zu partitions "
-                  "for subgraph %d.",
+                  "for subgraph %d (%s).",
                   nodes_to_replace->size, execution_plan_.size(),
                   GetDelegateKernalName(registration), node_subsets.size(),
-                  subgraph_index_);
+                  subgraph_index_, name_.c_str());
 
   execution_plan_.clear();
 
+  std::vector<int> replaced_composite_roots;
   for (auto& node_subset : node_subsets) {
     // Subsets claimed by the delegate should have a "macro" op created, the
     // other node_subsets (kTfNonPartition) just have their nodes added back to
@@ -597,6 +793,19 @@ TfLiteStatus Subgraph::ReplaceNodeSubsetsWithDelegateKernels(
         }
         break;
       case NodeSubset::kTfPartition: {
+        for (int replaced_node_index : node_subset.nodes) {
+          const auto& [replaced_node, replaced_reg] =
+              nodes_and_registration_[replaced_node_index];
+          if (replaced_reg.builtin_code == kTfLiteBuiltinStablehloComposite &&
+              replaced_node.builtin_data != nullptr) {
+            const auto* params =
+                static_cast<const TfLiteStablehloCompositeParams*>(
+                    replaced_node.builtin_data);
+            if (params->subgraph_index > 0) {
+              replaced_composite_roots.push_back(params->subgraph_index);
+            }
+          }
+        }
         int node_index;
 
         void* delegate_params = nullptr;
@@ -630,6 +839,7 @@ TfLiteStatus Subgraph::ReplaceNodeSubsetsWithDelegateKernels(
         break;
     }
   }
+  MarkDeadSubgraphsSkippable(this, replaced_composite_roots);
   return kTfLiteOk;
 }
 
@@ -872,6 +1082,11 @@ void Subgraph::SetCancellationFunction(void* data,
 }
 
 TfLiteStatus Subgraph::EnsureTensorDataIsReadable(int tensor_index) {
+  // Callers such as Interpreter::Invoke pass indices that come from the model,
+  // for example kTfLiteOptionalTensor in the list of subgraph outputs.
+  TF_LITE_ENSURE(
+      &context_,
+      tensor_index >= 0 && static_cast<size_t>(tensor_index) < tensors_.size());
   TfLiteTensor* t = &tensors_[tensor_index];
   TF_LITE_ENSURE(&context_, t != nullptr);
   TfLiteStatus status = kTfLiteOk;
@@ -902,6 +1117,9 @@ TfLiteStatus Subgraph::Cancel() {
   return kTfLiteError;
 }
 
+#if TFLITE_HAS_ATTRIBUTE(no_sanitize)
+__attribute__((no_sanitize("cfi", "kcfi")))
+#endif
 bool Subgraph::IsCancelled() {
   return (check_cancelled_func_ != nullptr) &&
          (*check_cancelled_func_)(cancellation_data_);
@@ -988,6 +1206,7 @@ TfLiteStatus Subgraph::AllocateTensors() {
 }
 
 TfLiteStatus Subgraph::AllocateTensors(InliningStrategy auto_inline) {
+  tflite::internal::ScopedTfLiteAllocator scoped_allocator(allocator_);
   if (!consistent_) {
     ReportError("AllocateTensors() called on inconsistent model.");
     return kTfLiteError;
@@ -1067,7 +1286,7 @@ TfLiteStatus Subgraph::AllocateTensors(InliningStrategy auto_inline) {
       // Free all temporary tensors allocated by delegated nodes.
       for (int i = 0; i < node.temporaries->size; ++i) {
         TfLiteTensor* temporary_tensor = tensor(node.temporaries->data[i]);
-        TfLiteTensorDataFree(temporary_tensor);
+        TfLiteTensorDataFreeWithAllocator(temporary_tensor, allocator_);
         temporary_tensor->bytes = 0;
       }
     }
@@ -1289,6 +1508,7 @@ TfLiteStatus Subgraph::ReleaseNonPersistentMemory() {
 }
 
 TfLiteStatus Subgraph::ReleaseMemory() {
+  tflite::internal::ScopedTfLiteAllocator scoped_allocator(allocator_);
   state_ = kStateUninvokable;
   ReleaseNonPersistentMemory();
 
@@ -1299,7 +1519,7 @@ TfLiteStatus Subgraph::ReleaseMemory() {
     if (!input_tensor || input_tensor->allocation_type != kTfLiteDynamic)
       continue;
     if (input_tensor->data.raw) {
-      TfLiteTensorDataFree(input_tensor);
+      TfLiteTensorDataFreeWithAllocator(input_tensor, allocator_);
     }
   }
   // Free dynamic output tensors.
@@ -1309,7 +1529,7 @@ TfLiteStatus Subgraph::ReleaseMemory() {
     if (!output_tensor || output_tensor->allocation_type != kTfLiteDynamic)
       continue;
     if (output_tensor->data.raw) {
-      TfLiteTensorDataFree(output_tensor);
+      TfLiteTensorDataFreeWithAllocator(output_tensor, allocator_);
     }
   }
 
@@ -1600,7 +1820,7 @@ TfLiteStatus Subgraph::PrepareOpsAndTensors() {
 #else
     memory_planner_ = std::make_unique<ArenaPlanner>(
         &context_, CreateGraphInfo(), ShouldPreserveAllTensors(),
-        kDefaultTensorAlignment, subgraph_index_);
+        kDefaultTensorAlignment, subgraph_index_, allocator_);
 #endif
     memory_planner_->PlanAllocations();
   }
@@ -1613,9 +1833,10 @@ TfLiteStatus Subgraph::PrepareOpsAndTensors() {
   if (!custom_allocations_.empty()) {
     // Verify custom allocations for output tensors from the ops that have just
     // been prepared. Other output tensors might be resized later.
-    if (!nodes_and_registration_.empty()) {
-      for (int node_idx = next_execution_plan_index_to_plan_allocation_;
-           node_idx <= last_exec_plan_index_prepared; ++node_idx) {
+    if (!execution_plan_.empty()) {
+      for (int exec_plan_idx = next_execution_plan_index_to_plan_allocation_;
+           exec_plan_idx <= last_exec_plan_index_prepared; ++exec_plan_idx) {
+        const int node_idx = execution_plan_[exec_plan_idx];
         TfLiteNode& node = nodes_and_registration_[node_idx].first;
         for (int i = 0; i < node.outputs->size; ++i) {
           const int output_tensor_idx = node.outputs->data[i];
@@ -1660,6 +1881,7 @@ TfLiteStatus Subgraph::Invoke() {
   return status;
 }
 TfLiteStatus Subgraph::InvokeImpl() {
+  tflite::internal::ScopedTfLiteAllocator scoped_allocator(allocator_);
   if (!consistent_) {
     ReportError("Invoke called on model that is not consistent.");
     return kTfLiteError;
@@ -1706,10 +1928,14 @@ TfLiteStatus Subgraph::InvokeImpl() {
 #endif  // TF_LITE_TENSORFLOW_PROFILER
 
     // If per operator profiling flag is set in the delegate, this macro op
-    // should not be profiled, thus a nullptr is passed to the ScopedProfile
-    bool profile_op =
-        !(node.delegate != nullptr &&
-          (node.delegate->flags & kTfLiteDelegateFlagsPerOperatorProfiling));
+    // should not be profiled, thus a nullptr is passed to the ScopedProfile.
+    // However, if ForceDelegateNodeProfiling() is true, we bypass this
+    // suppression (useful for calibration).
+    bool profile_op = true;
+    if (node.delegate != nullptr && !ForceDelegateNodeProfiling()) {
+      profile_op =
+          !(node.delegate->flags & kTfLiteDelegateFlagsPerOperatorProfiling);
+    }
     TFLITE_SCOPED_TAGGED_OPERATOR_PROFILE(
         profile_op ? profiler_.get() : nullptr, op_name, node_index);
 
@@ -1749,8 +1975,7 @@ TfLiteStatus Subgraph::InvokeImpl() {
     // before executing the node.
     MayAllocateOpOutput(&node);
 
-    if (check_cancelled_func_ != nullptr &&
-        check_cancelled_func_(cancellation_data_)) {
+    if (IsCancelled()) {
       ReportError("Client requested cancel during Invoke()");
       return kTfLiteError;
     }
@@ -1956,11 +2181,38 @@ TfLiteStatus Subgraph::SetTensorParametersReadOnly(
     TF_LITE_ENSURE(&context_, required_bytes <= bytes);
   }
 
+  if (buffer != nullptr && bytes > 0 &&
+      reinterpret_cast<uintptr_t>(buffer) % GetTypeAlignment(type) != 0) {
+    TFLITE_LOG_PROD_ONCE(
+        tflite::TFLITE_LOG_WARNING,
+        "Read-only tensor #%d (%s) has an unaligned buffer (%p, required "
+        "alignment %zu); copying to an aligned heap buffer. Re-export the "
+        "model to align buffers in the FlatBuffer and enable zero-copy mmap.",
+        tensor_index, name ? name : "<unnamed>", buffer,
+        GetTypeAlignment(type));
+    // The extra bytes are required by XNNPack to avoid out-of-bounds
+    // SIMD reads (matching TfLiteTensorAllocationSize in common.cc).
+    constexpr size_t kExtraAllocationBytes = 16;
+    if (bytes > std::numeric_limits<size_t>::max() - kExtraAllocationBytes) {
+      return kTfLiteError;
+    }
+    std::unique_ptr<char, FreeDeleter> aligned_buffer(
+        static_cast<char*>(malloc(bytes + kExtraAllocationBytes)));
+    TF_LITE_ENSURE(&context_, aligned_buffer != nullptr);
+    memcpy(aligned_buffer.get(), buffer, bytes);
+    memset(aligned_buffer.get() + bytes, 0, kExtraAllocationBytes);
+    buffer = aligned_buffer.get();
+    // Clear `allocation` since `buffer` now resides on the heap rather than
+    // inside the original `MMAPAllocation` region.
+    allocation = nullptr;
+    aligned_ro_buffers_.push_back(std::move(aligned_buffer));
+  }
+
   TfLiteTensor& tensor = context_.tensors[tensor_index];
   if (type == tensor.type &&
       EqualArrayAndTfLiteIntArray(tensor.dims, ndims, dims)) {
     // Fast path which does not invalidate the invokable property.
-    TfLiteTensorDataFree(&tensor);
+    TfLiteTensorDataFreeWithAllocator(&tensor, allocator_);
     TfLiteQuantizationFree(&tensor.quantization);
     tensor.data.raw = const_cast<char*>(buffer);
     if (!tensor.dims) tensor.dims = ConvertArrayToTfLiteIntArray(ndims, dims);
@@ -2079,7 +2331,12 @@ TfLiteStatus Subgraph::ResizeTensorImpl(TfLiteTensor* tensor,
       }
 
       // Realloc space for heap-allocated tensors.
-      TfLiteTensorResizeMaybeCopy(bytes_required, tensor, false);
+      status = TfLiteTensorResizeMaybeCopyWithAllocator(bytes_required, tensor,
+                                                        false, allocator_);
+      if (status != kTfLiteOk) {
+        TfLiteIntArrayFree(new_size);
+        return status;
+      }
       tensor->bytes = bytes_required;
     }
     if (tensor->dims && tensor->dims != new_size) {
@@ -2298,10 +2555,14 @@ TfLiteStatus Subgraph::ReplaceNodeWithSubgraph(
   // NOLINTNEXTLINE: absl not allowed.
   std::unordered_map<int, int> input_map, output_map;
   for (int i = 0; i < subgraph->inputs_.size(); ++i) {
-    input_map[subgraph->inputs_[i]] = node.inputs->data[i];
+    if (subgraph->inputs_[i] != kTfLiteOptionalTensor) {
+      input_map[subgraph->inputs_[i]] = node.inputs->data[i];
+    }
   }
   for (int i = 0; i < subgraph->outputs_.size(); ++i) {
-    output_map[subgraph->outputs_[i]] = node.outputs->data[i];
+    if (subgraph->outputs_[i] != kTfLiteOptionalTensor) {
+      output_map[subgraph->outputs_[i]] = node.outputs->data[i];
+    }
   }
 
   // Clone all inserted subgraph tensors and add them to this subgraph
@@ -2346,6 +2607,9 @@ TfLiteStatus Subgraph::ReplaceNodeWithSubgraph(
     auto ReMapTensorIndex = [tensor_offset](
                                 const std::unordered_map<int, int>& map,
                                 const int tensor_index) {
+      if (tensor_index == kTfLiteOptionalTensor) {
+        return kTfLiteOptionalTensor;
+      }
       auto it = map.find(tensor_index);
       if (it != map.end()) {
         return it->second;
@@ -2364,7 +2628,9 @@ TfLiteStatus Subgraph::ReplaceNodeWithSubgraph(
     std::vector<int> node_intermediates(decomp_node.intermediates->size);
     for (int i = 0; i < node_intermediates.size(); ++i) {
       node_intermediates[i] =
-          decomp_node.intermediates->data[i] + tensor_offset;
+          decomp_node.intermediates->data[i] == kTfLiteOptionalTensor
+              ? kTfLiteOptionalTensor
+              : decomp_node.intermediates->data[i] + tensor_offset;
     }
 
     // Add new op to subgraph.
@@ -2396,7 +2662,7 @@ TfLiteStatus Subgraph::ReplaceNodeWithSubgraph(
   return kTfLiteOk;
 }
 
-TfLiteStatus Subgraph::InlineCompositeNodes() {
+TfLiteStatus Subgraph::InlineCompositeNodes(CompositeFilter filter) {
   // Checks if there are composite nodes in the current execution plan.
   // NOLINTNEXTLINE: absl not allowed.
   std::unordered_set<int> composite_nodes_execution_indices;
@@ -2405,13 +2671,27 @@ TfLiteStatus Subgraph::InlineCompositeNodes() {
     for (const int i : execution_plan_) {
       auto& [node, reg] = nodes_and_registration_[i];
       if (reg.builtin_code == kTfLiteBuiltinStablehloComposite) {
-        composite_nodes_execution_indices.insert(i);
+        if (!filter || filter(&node, &reg)) {
+          composite_nodes_execution_indices.insert(i);
+        }
       }
     }
     return !composite_nodes_execution_indices.empty();
   };
 
   while (UpdateRemainingStableHLOCompositeNodeSet()) {
+    // UndoAllDelegates() resets is_delegation_skippable_ across all subgraphs;
+    // collect previously skippable subgraphs alongside newly inlined ones so
+    // still-dead subgraphs stay skippable after RedoAllDelegates().
+    std::vector<int> dead_roots;
+    if (subgraphs_ != nullptr) {
+      for (size_t i = 1; i < subgraphs_->size(); ++i) {
+        if ((*subgraphs_)[i] != nullptr &&
+            (*subgraphs_)[i]->IsDelegationSkippable()) {
+          dead_roots.push_back(static_cast<int>(i));
+        }
+      }
+    }
     TF_LITE_ENSURE_STATUS(UndoAllDelegates());
 
     for (int execution_index = 0; execution_index < execution_plan_.size();
@@ -2430,12 +2710,17 @@ TfLiteStatus Subgraph::InlineCompositeNodes() {
       TFLITE_LOG(TFLITE_LOG_VERBOSE, "  subgraph index: %d",
                  params.subgraph_index);
 
+      const int inlined_subgraph_index = params.subgraph_index;
       TF_LITE_ENSURE_STATUS(ReplaceNodeWithSubgraph(
-          execution_index, node, params.subgraph_index,
+          execution_index, node, inlined_subgraph_index,
           /*last_inserted_execution_index=*/execution_index));
+      if (inlined_subgraph_index > 0) {
+        dead_roots.push_back(inlined_subgraph_index);
+      }
     }
 
     TF_LITE_ENSURE_STATUS(RedoAllDelegates());
+    MarkDeadSubgraphsSkippable(this, dead_roots);
   }
 
   return kTfLiteOk;
@@ -2633,6 +2918,24 @@ TfLiteStatus Subgraph::SetCustomAllocationForTensor(
   return kTfLiteOk;
 }
 
+TfLiteStatus Subgraph::SetAllocator(TfLiteAllocator* allocator) {
+  if (memory_planner_ != nullptr) {
+    ReportError("SetAllocator must be called before AllocateTensors().");
+    return kTfLiteError;
+  }
+  for (size_t i = 0; i < context_.tensors_size; ++i) {
+    const TfLiteTensor& tensor = context_.tensors[i];
+    if ((tensor.allocation_type == kTfLiteDynamic ||
+         tensor.allocation_type == kTfLitePersistentRo) &&
+        tensor.data.raw != nullptr) {
+      ReportError("SetAllocator must be called before tensor allocation.");
+      return kTfLiteError;
+    }
+  }
+  allocator_ = allocator;
+  return kTfLiteOk;
+}
+
 void Subgraph::SetName(const char* name) {
   if (name) {
     name_ = name;
@@ -2721,7 +3024,7 @@ void Subgraph::MaybeReleaseDynamicTensors(const TfLiteNode& node,
     auto it = tensor_to_last_op_index_.find(input_tensor_index);
     if (it != tensor_to_last_op_index_.end() && it->second == node_index) {
       if (input_tensor->data.raw) {
-        TfLiteTensorDataFree(input_tensor);
+        TfLiteTensorDataFreeWithAllocator(input_tensor, allocator_);
       }
     }
   }
@@ -2741,7 +3044,7 @@ void Subgraph::MaybeReleaseDynamicTensors(const TfLiteNode& node,
     auto it = tensor_to_last_op_index_.find(output_tensor_index);
     if (it != tensor_to_last_op_index_.end() && it->second == node_index) {
       if (output_tensor->data.raw) {
-        TfLiteTensorDataFree(output_tensor);
+        TfLiteTensorDataFreeWithAllocator(output_tensor, allocator_);
       }
     }
   }

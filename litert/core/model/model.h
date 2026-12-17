@@ -34,7 +34,8 @@
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/container/inlined_vector.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
-#include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
@@ -222,6 +223,22 @@ inline Quantization MakeBlockWiseQuantization(LiteRtTensor scales,
   return res;
 }
 
+// The `LiteRtQuantizationBlockWise::block_size` that the N-D `block_shape` of
+// block-wise quantization is equivalent to: B for [1, ..., 1, B], which blocks
+// only the last dimension. Returns 0 if `block_shape` is empty or blocks any
+// other dimension, which a block size cannot express.
+inline int32_t BlockSizeFromBlockShape(absl::Span<const int32_t> block_shape) {
+  if (block_shape.empty() || block_shape.back() <= 0) {
+    return 0;
+  }
+  for (size_t i = 0; i + 1 < block_shape.size(); ++i) {
+    if (block_shape[i] != 1) {
+      return 0;
+    }
+  }
+  return block_shape.back();
+}
+
 //
 // Tensor
 //
@@ -356,6 +373,13 @@ class LiteRtTensorT {
     defining_op_out_ind_ = 0;
   }
 
+  // Get the subgraph that owns this tensor, null if unattached or uncommitted
+  // inside LiteRtBuilderT.
+  LiteRtSubgraph Subgraph() const { return subgraph_; }
+
+  // Update the subgraph that owns this tensor.
+  void SetSubgraph(LiteRtSubgraph subgraph) { subgraph_ = subgraph; }
+
   // Any constant data associated with this tensor.
   const LiteRtWeightsT& Weights() const { return weights_; }
   LiteRtWeightsT& Weights() { return weights_; }
@@ -385,6 +409,18 @@ class LiteRtTensorT {
   // Helper to set quantization type id.
   void SetQTypeId(LiteRtQuantizationTypeId type_id) {
     quantization_.first = type_id;
+  }
+
+  // The N-D block shape of block-wise quantization, one entry per dimension of
+  // this tensor, or empty if the quantization has none. The ABI stable
+  // `LiteRtQuantizationBlockWise` only has a block size along the last
+  // dimension (see `BlockSizeFromBlockShape`), so the block shape a model was
+  // loaded with is kept here to serialize it back.
+  absl::Span<const int32_t> BlockShape() const { return block_shape_; }
+
+  // Update the N-D block shape of block-wise quantization.
+  void SetBlockShape(absl::Span<const int32_t> block_shape) {
+    block_shape_.assign(block_shape.begin(), block_shape.end());
   }
 
   // Get the tensor type of this tensor.
@@ -451,9 +487,11 @@ class LiteRtTensorT {
 
   LiteRtOp defining_op_ = nullptr;
   LiteRtParamIndex defining_op_out_ind_ = 0;
+  LiteRtSubgraph subgraph_ = nullptr;
 
   LiteRtWeightsT weights_;
   Quantization quantization_;
+  std::vector<int32_t> block_shape_;
   TensorType tensor_type_;
 
   std::string name_;
@@ -674,12 +712,13 @@ class LiteRtSubgraphT {
   // reference to it.
   template <class... Args>
   LiteRtTensorT& EmplaceTensor(Args&&... args) {
-    if (buffer_manager_ == nullptr) {
-      return tensors_.EmplaceBack(std::forward<Args>(args)...);
-    } else {
-      // std::cerr << "Emplacing tensor with buffer manager \n";
-      return tensors_.EmplaceBack(buffer_manager_, std::forward<Args>(args)...);
-    }
+    LiteRtTensorT& tensor =
+        (buffer_manager_ == nullptr)
+            ? tensors_.EmplaceBack(std::forward<Args>(args)...)
+            : tensors_.EmplaceBack(buffer_manager_,
+                                   std::forward<Args>(args)...);
+    tensor.SetSubgraph(this);
+    return tensor;
   }
 
   // Construct a new op which will be owned by this subgraph and get a
@@ -716,6 +755,14 @@ class LiteRtSubgraphT {
   // subgraph. Tensors are appended in order.
   void TransferTensorsFrom(LiteRtTensorT::Alloc& other) {
     tensors_.TransferFrom(other);
+    for (LiteRtTensor tensor : Tensors()) {
+      tensor->SetSubgraph(this);
+    }
+  }
+
+  // Reorders the ops in this subgraph to match the given order.
+  void ReorderOps(absl::Span<LiteRtOp const> new_order) {
+    ops_.Reorder(new_order);
   }
 
   LiteRtOpT::Alloc& OpsAllocation() { return ops_; }
@@ -726,9 +773,40 @@ class LiteRtSubgraphT {
   explicit LiteRtSubgraphT(::litert::internal::BufferManager* buffer_manager)
       : buffer_manager_(buffer_manager) {};
   LiteRtSubgraphT(const LiteRtSubgraphT&) = delete;
-  LiteRtSubgraphT(LiteRtSubgraphT&&) = default;
+  LiteRtSubgraphT(LiteRtSubgraphT&& other) noexcept
+      : buffer_manager_(other.buffer_manager_),
+        tensors_(std::move(other.tensors_)),
+        ops_(std::move(other.ops_)),
+        inputs_(std::move(other.inputs_)),
+        outputs_(std::move(other.outputs_)),
+        name_(std::move(other.name_)) {
+    if (tensors_.Size() > 0) {
+      for (LiteRtTensor tensor : tensors_.Elements()) {
+        if (tensor->Subgraph() == &other) {
+          tensor->SetSubgraph(this);
+        }
+      }
+    }
+  }
   LiteRtSubgraphT& operator=(const LiteRtSubgraphT&) = delete;
-  LiteRtSubgraphT& operator=(LiteRtSubgraphT&&) = default;
+  LiteRtSubgraphT& operator=(LiteRtSubgraphT&& other) noexcept {
+    if (this != &other) {
+      buffer_manager_ = other.buffer_manager_;
+      tensors_ = std::move(other.tensors_);
+      ops_ = std::move(other.ops_);
+      inputs_ = std::move(other.inputs_);
+      outputs_ = std::move(other.outputs_);
+      name_ = std::move(other.name_);
+      if (tensors_.Size() > 0) {
+        for (LiteRtTensor tensor : tensors_.Elements()) {
+          if (tensor->Subgraph() == &other) {
+            tensor->SetSubgraph(this);
+          }
+        }
+      }
+    }
+    return *this;
+  }
 
   // Get the buffer manager for this subgraph.
   ::litert::internal::BufferManager* GetBufferManager() const {
@@ -801,6 +879,17 @@ class LiteRtSignatureT {
   // Get the output tensor at the given index.
   LiteRtTensor GetOutputTensor(size_t index) const {
     return output_tensors_.at(index);
+  }
+
+  // Keep positional and named aliases valid when a graph rewrite replaces an
+  // output tensor. The caller must remap references before deleting the tensor.
+  void RemapOutputTensor(LiteRtTensor from, LiteRtTensor to) {
+    for (size_t i = 0; i < output_tensors_.size(); ++i) {
+      if (output_tensors_[i] == from) {
+        output_tensors_[i] = to;
+        output_name_to_tensor_.at(output_names_[i]) = to;
+      }
+    }
   }
 
   // Find the input tensor with the given name.
@@ -887,6 +976,14 @@ class LiteRtBuilderT {
   // Get the subgraph that is being rewritten.
   LiteRtSubgraphT& Subgraph() { return subgraph_; }
 
+  // Sets the subgraph that this builder's changes will be applied to. Used to
+  // answer queries about the target graph (e.g. whether a tensor is one of its
+  // outputs). Not owned.
+  void SetTargetSubgraph(const LiteRtSubgraphT* target) {
+    target_subgraph_ = target;
+  }
+  const LiteRtSubgraphT* TargetSubgraph() const { return target_subgraph_; }
+
   // Returns the set of ops that are marked for erases.
   absl::flat_hash_set<LiteRtOp> Erases() const { return erases_; }
 
@@ -922,6 +1019,13 @@ class LiteRtBuilderT {
   // is called.
   void EraseOp(LiteRtOp opToErase);
 
+  // Transactionally replaces the tensor at `input_index` of `op` with
+  // `new_tensor`. The update is staged and only takes effect, in call order,
+  // when ApplyChanges is called. `op` and `new_tensor` must outlive the
+  // builder's ApplyChanges call; `new_tensor` may be owned by the builder.
+  void SetOpInput(LiteRtOp op, LiteRtParamIndex input_index,
+                  LiteRtTensor new_tensor);
+
   // Applies all changes to the given subgraph, that was recorded by the
   // builder.
   //
@@ -933,9 +1037,16 @@ class LiteRtBuilderT {
   // Subgraph to hold the IR.
   litert::internal::BufferManager buffer_manager_;
   LiteRtSubgraphT subgraph_ = LiteRtSubgraphT(&buffer_manager_);
+  const LiteRtSubgraphT* target_subgraph_ = nullptr;
 
   // Records of transactions.
   absl::flat_hash_set<LiteRtOp> erases_;
+  struct InputUpdate {
+    LiteRtOp op;
+    LiteRtParamIndex input_index;
+    LiteRtTensor new_tensor;
+  };
+  std::vector<InputUpdate> input_updates_;
   absl::flat_hash_set<LiteRtTensor> allocated_tensors_;
   absl::flat_hash_set<LiteRtOp> allocated_ops_;
 };
@@ -997,7 +1108,9 @@ class LiteRtModelT {
         return std::ref(*sig);
       }
     }
-    return ::litert::Error(kLiteRtStatusErrorNotFound, "Signature not found");
+    return ::litert::Error(
+        kLiteRtStatusErrorNotFound,
+        "Signature not found: " + std::string(signature_key));
   }
 
   // Build a new subgraph and get a stable reference to it.
@@ -1016,26 +1129,54 @@ class LiteRtModelT {
   // greater or equal to current.
   void ResizeSubgraphsDown(size_t size) { subgraphs_.ResizeDown(size); }
 
-  // Transfers the subgraph at the given index to the back of the given
-  // allocator. Also updates any IR owned by the model that refers to subgraphs
-  // by index (e.g. composites). Does not update any IR in the subgraphs being
-  // transferred.
-  void TransferSubgraphTo(LiteRtSubgraphT::Alloc& dest,
-                          std::vector<size_t> indices);
+  // The mutations below move subgraphs and keep every subgraph index held by
+  // op options valid (see subgraph_refs.h). Each validates before mutating and
+  // leaves the model unchanged on failure.
 
   // Splits a model along the given subgraph indices. Returns a new model with
-  // the specified subgraphs that were moved from the model. Similar to
-  // TransferSubgraphTo but also handles op codes and buffer manager.
+  // the specified subgraphs, in the given order, that were moved from this
+  // model. Subgraph references inside the moved subgraphs are remapped to
+  // their positions in the new model, and references in the remaining
+  // subgraphs are remapped to their new positions here. Fails with
+  // kLiteRtStatusErrorInvalidGraphInvariant if any reference would cross
+  // between the two models.
   //
   // NOTE: This only copies enough IR to build a valid model. It does not handle
   // signatures, metadata etc.
-  LiteRtModelT Yank(std::vector<size_t> indices);
+  litert::Expected<LiteRtModelT> Yank(std::vector<size_t> ordered_indices);
+
+  // Destroys the subgraphs at the given indices and remaps references in the
+  // remaining subgraphs. References from destroyed subgraphs are ignored; a
+  // remaining subgraph that references a destroyed one is an error
+  // (kLiteRtStatusErrorInvalidGraphInvariant). Also fails with
+  // kLiteRtStatusErrorIndexOOB if an index is out of range and with
+  // kLiteRtStatusErrorUnsupported if a remaining subgraph holds an invalid
+  // reference. Returns the old-to-new index map, with -1 for destroyed
+  // subgraphs. Signatures are not updated: the caller must not destroy a
+  // signature's subgraph, or must remove that signature itself.
+  litert::Expected<std::vector<int32_t>> DiscardSubgraphs(
+      std::vector<size_t> indices);
+
+  // Moves the subgraphs of `other` at the given indices to the end of this
+  // model, in the given order, offsetting references inside them by the
+  // current number of subgraphs here. `other` must have been produced by `Yank`
+  // on this model (same buffer manager, identical op code table); only the
+  // buffer manager is checked.
+  litert::Expected<void> AbsorbSubgraphsFrom(
+      LiteRtModelT& other, std::vector<size_t> ordered_indices);
 
   // SIGNATURES
 
   // All signatures registered with this model.
   absl::Span<LiteRtSignature> Signatures() const {
     return signatures_.Elements();
+  }
+
+  // Removes signatures matching `predicate`. Any subgraphs referenced only by
+  // removed signatures remain owned by the model until explicitly pruned.
+  size_t RemoveSignaturesIf(
+      std::function<bool(const LiteRtSignatureT&)> predicate) {
+    return signatures_.RemoveIf(std::move(predicate));
   }
 
   // Construct a new signature for this model.
@@ -1073,6 +1214,27 @@ class LiteRtModelT {
     return kLiteRtStatusOk;
   }
 
+  // Adds a metadata buffer to the model, replacing any existing buffer for
+  // `key`. Like `PushMetadata`, the new buffer is owned by the model. When
+  // `key` already exists, its `BufferManager` slot is replaced in place, so
+  // existing `FindMetadata` / `GetBuildStamp` views of `key` are invalidated.
+  // When `key` is new, a buffer is registered as in `PushMetadata`, which may
+  // reallocate `BufferManager` storage and invalidate views of other owned
+  // buffers.
+  template <class... Args>
+  void SetMetadata(absl::string_view key, Args&&... args) {
+    ::litert::OwningBufferRef<uint8_t> buffer(std::forward<Args>(args)...);
+    auto [it, inserted] =
+        metadata_.try_emplace(std::string(key), BufferManager::kEmptyBufferId);
+    if (!inserted && it->second != BufferManager::kEmptyBufferId &&
+        it->second < Buffers()->NumBuffers()) {
+      // Cannot fail: the id is a registered, non-empty buffer id.
+      (void)Buffers()->SetOwnedBuffer(it->second, std::move(buffer));
+      return;
+    }
+    it->second = Buffers()->RegisterOwnedBuffer(std::move(buffer));
+  }
+
   // BUFFERS
 
   // Get stable pointer to buffer manager object.
@@ -1088,6 +1250,23 @@ class LiteRtModelT {
   void SetSourcePath(std::string path) { source_path_ = path; }
 
   const std::optional<std::string>& SourcePath() const { return source_path_; }
+
+  // Records that the FlatBuffer of the model may have been written to in
+  // memory, so that its bytes may no longer match its source file.
+  void MarkFlatbufferModified() { flatbuffer_modified_ = true; }
+  bool FlatbufferModified() const { return flatbuffer_modified_; }
+
+  // EXTERNAL BUFFER GROUPS
+
+  // The names of the external buffer groups (tflite ExternalBufferGroup) that
+  // the external constants of this model refer to by index, in model order.
+  const std::vector<std::string>& ExternalBufferGroups() const {
+    return external_buffer_groups_;
+  }
+
+  void SetExternalBufferGroups(std::vector<std::string> groups) {
+    external_buffer_groups_ = std::move(groups);
+  }
 
   // Attach an asset to the given op. An asset is a non-tensor buffer
   // that is used by the op. Assets may be referenced by multiple ops.
@@ -1108,6 +1287,13 @@ class LiteRtModelT {
       return it->second;
     }
     return ::litert::Error(kLiteRtStatusErrorNotFound);
+  }
+
+  // Removes an asset reference associated with an op that is about to be
+  // destroyed. The underlying buffer remains owned by the model's buffer
+  // manager and may still be referenced elsewhere.
+  bool RemoveAssetFromOp(LiteRtOp op) {
+    return external_buffer_map_.erase(op) != 0;
   }
 
   // Contains details about the compiler used if this model was compiled.
@@ -1146,6 +1332,16 @@ class LiteRtModelT {
       : tfl_flatbuffer_(std::move(tfl_flatbuffer)) {}
 
  private:
+  // Moves the subgraphs at `ordered_indices` to the end of `dest` in the given
+  // order and remaps references in the remaining subgraphs. If
+  // `remap_moved` is true, references inside the moved subgraphs must resolve
+  // to moved subgraphs and are remapped to their positions in `dest`;
+  // otherwise they are left untouched. Returns the old-to-new index map of the
+  // remaining subgraphs.
+  litert::Expected<std::vector<int32_t>> MoveSubgraphsTo(
+      LiteRtSubgraphT::Alloc& dest, std::vector<size_t> ordered_indices,
+      bool remap_moved);
+
   LiteRtSubgraphT::Alloc subgraphs_;
   LiteRtSignatureT::Alloc signatures_;
 
@@ -1159,6 +1355,8 @@ class LiteRtModelT {
   TflOpCodes tfl_operator_codes_;
   TflFlatbuffer tfl_flatbuffer_;
   std::optional<std::string> source_path_;
+  bool flatbuffer_modified_ = false;
+  std::vector<std::string> external_buffer_groups_;
 };
 
 // Get the build stamp from the model if it exists.
@@ -1177,6 +1375,25 @@ std::optional<std::string> GetCustomOpCode(const LiteRtModelT& model,
 // Lookup subgraph by signature name.
 ::litert::Expected<LiteRtSubgraph> LookupSubgraph(
     const LiteRtModelT& model, absl::string_view signature_key);
+
+// Retains only the named entry-point signatures and the subgraphs transitively
+// referenced from them (region bodies, control-flow branches and composite
+// decompositions). This mutates the model while preserving pointer stability
+// for all retained IR objects. Fails with kLiteRtStatusErrorUnsupported,
+// without mutating the model, if the subgraph references anywhere in the model
+// (including in subgraphs that would be removed) are invalid or cyclic.
+::litert::Expected<void> PruneModelToSignatures(
+    LiteRtModelT& model,
+    absl::Span<const absl::string_view> signature_keys);
+
+// Destroys every subgraph that is not one of `roots` and is not transitively
+// referenced from them. Each root must be owned by `model`. Fails with
+// kLiteRtStatusErrorUnsupported if the subgraph references anywhere in the
+// model (including in subgraphs that would be destroyed) are invalid or cyclic.
+// Signatures are not updated: every signature subgraph must be a root, or the
+// caller must remove the signatures whose subgraphs are destroyed.
+::litert::Expected<void> PruneUnreachableSubgraphs(
+    LiteRtModelT& model, absl::Span<const LiteRtSubgraph> roots);
 
 namespace litert::internal {
 
@@ -1214,10 +1431,21 @@ void CloneTo(const LiteRtTensorT& src, LiteRtTensorT& dest);
 void CloneTo(const LiteRtOpT& src, LiteRtOpT& dest);
 
 // Same as clone to, but allocates a the dest tensor into given subgraph.
-LiteRtTensorT& MakeClone(LiteRtSubgraphT& parent, const LiteRtTensorT& src);
+// If src has block-wise quantization, its scales and optional zero_points
+// tensors are also cloned into parent and remapped.
+litert::Expected<LiteRtTensorT*> MakeClone(LiteRtSubgraphT& parent,
+                                           const LiteRtTensorT& src);
 
 // Same as clone to, but allocates a the dest op into given subgraph.
 LiteRtOpT& MakeClone(LiteRtSubgraphT& parent, const LiteRtOpT& src);
+
+// Deep-copies `src` (tensors, ops and subgraph IO) into a new subgraph named
+// `name` appended to `model`. Weights are shared by buffer id rather than
+// copied. Subgraph references held by the cloned ops are copied unchanged, so
+// the clone references the same subgraphs as `src`.
+litert::Expected<LiteRtSubgraph> CloneSubgraph(LiteRtModelT& model,
+                                               const LiteRtSubgraphT& src,
+                                               std::string name);
 
 // OBSERVERS
 
@@ -1254,6 +1482,9 @@ bool IsConstant(const LiteRtTensorT& tensor);
 // Is this tensor a subgraph input tensor?
 bool IsSubgraphInput(const LiteRtTensorT& tensor);
 
+// Is this tensor a subgraph output tensor?
+bool IsSubgraphOutput(const LiteRtTensorT& tensor);
+
 // MUTATORS
 
 // Attaches the pre-allocated tensor to be an input of given op.
@@ -1269,12 +1500,19 @@ LiteRtTensor DisconnectInput(LiteRtOpT& op, LiteRtParamIndex input_ind);
 LiteRtTensor DisconnectOutput(LiteRtOpT& op, LiteRtParamIndex output_ind);
 
 // Remove all incoming and outgoing edges from this op. This can prep nodes
-// for removal in DCE.
+// for removal in DCE. The op keeps its options, so they can still be read.
 void Drop(LiteRtOpT& litert_op);
 
+// Drops the op and clears its options, including any subgraph references, so
+// that DCE removes it. A dead op may only be reused through `MakeDispatchOp`,
+// which reinitializes it.
+void MarkDead(LiteRtOpT& litert_op);
+
 // Run very naive dead code elimination. Removes only ops/tensors that have no
-// in/out edges. Ops are handled first. Ignores subgraph IO. Not recursive and
-// does only one pass. Returns if the graph was modified.
+// in/out edges. Ops without edges that still reference subgraphs (such as
+// CALL_ONCE) are kept; use `MarkDead` to remove those. Ops are handled first.
+// Ignores subgraph IO. Not recursive and does only one pass. Returns if the
+// graph was modified.
 // NOTE: This de-allocates removed objects, only use when references to these
 // objects will not be used.
 // TODO: Update this with complete work-list based approach.
@@ -1380,9 +1618,9 @@ template <class Sink>
 void AbslStringify(Sink& sink, const TensorType& type) {
   const auto& [id, detail] = type;
   if (id == kLiteRtRankedTensorType) {
-    absl::Format(&sink, "%v", detail.ranked_tensor_type);
+    sink.Append(absl::StrCat(detail.ranked_tensor_type));
   } else {
-    absl::Format(&sink, "%s", ::litert::kNoPrinterTag);
+    sink.Append(::litert::kNoPrinterTag);
   }
 }
 
@@ -1391,40 +1629,49 @@ void AbslStringify(Sink& sink, const LiteRtTensorT& tensor) {
   auto weights = tensor.Weights().Buffer();
   std::string weights_str = "";
   if (weights.Size() > 0) {
-    weights_str = absl::StrFormat("_cst[%s]",
-                                  ::litert::HumanReadableSize(weights.Size()));
+    weights_str = absl::StrCat("_cst[",
+                               ::litert::HumanReadableSize(weights.Size()),
+                               "]");
   }
-  absl::Format(&sink, "%v%s", tensor.Type(), weights_str);
+  sink.Append(absl::StrCat(tensor.Type(), weights_str));
 }
 
 template <class Sink>
 void AbslStringify(Sink& sink, const std::vector<LiteRtTensor>& tensors) {
   sink.Append("(");
-  for (auto it = tensors.begin(); it < tensors.end() - 1; ++it) {
-    sink.Append(absl::StrFormat("%v", **it));
-    sink.Append(",");
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    if (i > 0) {
+      sink.Append(",");
+    }
+    sink.Append(absl::StrCat(*tensors[i]));
   }
-  sink.Append(absl::StrFormat("%v", *tensors.back()));
   sink.Append(")");
 }
+
+namespace tflite {
+template <class Sink>
+void AbslStringify(Sink& sink, const ::litert::internal::TflOptions& opts);
+template <class Sink>
+void AbslStringify(Sink& sink, const ::litert::internal::TflOptions2& opts);
+}  // namespace tflite
 
 // OP PRINTING
 
 template <class Sink>
 void AbslStringify(Sink& sink, const LiteRtOpT& op) {
-  static constexpr auto kFmt = "%v%v%v->%v";
+  sink.Append(absl::StrCat(op.OpCode()));
   const auto& opts = ::litert::internal::GetTflOptions(op);
   if (opts.type != ::tflite::BuiltinOptions_NONE) {
-    absl::Format(&sink, kFmt, op.OpCode(), opts, op.Inputs(), op.Outputs());
-    return;
+    AbslStringify(sink, opts);
+  } else {
+    AbslStringify(sink, ::litert::internal::GetTflOptions2(op));
   }
-  absl::Format(&sink, kFmt, op.OpCode(), ::litert::internal::GetTflOptions2(op),
-               op.Inputs(), op.Outputs());
+  sink.Append(absl::StrCat(op.Inputs(), "->", op.Outputs()));
 }
 
 template <class Sink>
 void AbslStringify(Sink& sink, const LiteRtOpT* op) {
-  absl::Format(&sink, "null");
+  sink.Append("null");
 }
 
 namespace absl {
@@ -1432,10 +1679,10 @@ namespace absl {
 template <class Sink>
 void StringifyLiteRtOpImpl(Sink& sink, const absl::Span<const LiteRtOp> ops) {
   for (auto it = ops.begin(); it < ops.end() - 1; ++it) {
-    sink.Append(absl::StrFormat("%v", **it));
+    sink.Append(absl::StrCat(**it));
     sink.Append("/");
   }
-  sink.Append(absl::StrFormat("%v", *ops.back()));
+  sink.Append(absl::StrCat(*ops.back()));
 }
 
 template <class Sink>
@@ -1461,14 +1708,18 @@ struct OptionStrBuilder {
   explicit OptionStrBuilder(Sink& sink) : sink(sink) { sink.Append("{"); }
 
   template <typename Val>
-  void operator()(const std::string& key, const Val& value) {
+  void operator()(absl::string_view key, const Val& value) {
     if (num_opts++ > 0) {
       sink.Append(",");
     }
-    if constexpr (std::is_convertible_v<Val, absl::string_view>) {
-      absl::Format(&sink, "%s=%s", key, value);
+    sink.Append(key);
+    sink.Append("=");
+    if constexpr (std::is_same_v<std::decay_t<Val>, bool>) {
+      sink.Append(value ? "true" : "false");
+    } else if constexpr (std::is_convertible_v<Val, absl::string_view>) {
+      sink.Append(value);
     } else {
-      absl::Format(&sink, "%s=%v", key, value);
+      sink.Append(absl::AlphaNum(value).Piece());
     }
   }
 
@@ -1484,10 +1735,10 @@ OptionStrBuilder(Sink& sink) -> OptionStrBuilder<Sink>;
 template <typename Sink, typename Options>
 void PrintNullableOpts(Sink& sink, const Options* opts) {
   if (!opts) {
-    absl::Format(&sink, "{null}");
+    sink.Append("{null}");
     return;
   }
-  absl::Format(&sink, "%v", *opts);
+  AbslStringify(sink, *opts);
 }
 
 }  // namespace litert::internal
@@ -1500,81 +1751,163 @@ void AbslStringify(Sink& sink, const ::litert::internal::TflOptions& opts) {
   const auto type = opts.type;
   switch (static_cast<tflite::BuiltinOptions>(type)) {
     case tflite::BuiltinOptions_AddOptions: {
-      const auto* add_opts = opts.AsAddOptions();
-      absl::Format(&sink, "%v", add_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsAddOptions());
       break;
     }
     case tflite::BuiltinOptions_SubOptions: {
-      const auto* sub_opts = opts.AsSubOptions();
-      absl::Format(&sink, "%v", sub_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsSubOptions());
       break;
     }
     case tflite::BuiltinOptions_Conv2DOptions: {
-      const auto* conv_opts = opts.AsConv2DOptions();
-      absl::Format(&sink, "%v", conv_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsConv2DOptions());
       break;
     }
     case tflite::BuiltinOptions_DepthwiseConv2DOptions: {
-      const auto* dw_opts = opts.AsDepthwiseConv2DOptions();
-      absl::Format(&sink, "%v", dw_opts);
+      ::litert::internal::PrintNullableOpts(sink,
+                                            opts.AsDepthwiseConv2DOptions());
       break;
     }
     case tflite::BuiltinOptions_ReducerOptions: {
-      const auto* reducer_opts = opts.AsReducerOptions();
-      absl::Format(&sink, "%v", reducer_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsReducerOptions());
       break;
     }
     case tflite::BuiltinOptions_MulOptions: {
-      const auto* mul_opts = opts.AsMulOptions();
-      absl::Format(&sink, "%v", mul_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsMulOptions());
       break;
     }
     case tflite::BuiltinOptions_DivOptions: {
-      const auto* div_opts = opts.AsDivOptions();
-      absl::Format(&sink, "%v", div_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsDivOptions());
       break;
     }
     case tflite::BuiltinOptions_Pool2DOptions: {
-      const auto* pool_opts = opts.AsPool2DOptions();
-      absl::Format(&sink, "%v", pool_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsPool2DOptions());
       break;
     }
     case tflite::BuiltinOptions_GeluOptions: {
-      const auto* gelu_opts = opts.AsGeluOptions();
-      absl::Format(&sink, "%v", gelu_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsGeluOptions());
       break;
     }
     case tflite::BuiltinOptions_ReshapeOptions: {
-      const auto* reshape_opts = opts.AsReshapeOptions();
-      absl::Format(&sink, "%v", reshape_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsReshapeOptions());
       break;
     }
     case tflite::BuiltinOptions_OneHotOptions: {
-      const auto* one_hot_opts = opts.AsOneHotOptions();
-      absl::Format(&sink, "%v", one_hot_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsOneHotOptions());
       break;
     }
     case tflite::BuiltinOptions_FullyConnectedOptions: {
-      const auto* fc_opts = opts.AsFullyConnectedOptions();
-      absl::Format(&sink, "%v", fc_opts);
+      ::litert::internal::PrintNullableOpts(sink,
+                                            opts.AsFullyConnectedOptions());
       break;
     }
     case tflite::BuiltinOptions_BatchMatMulOptions: {
-      const auto* bmm_opts = opts.AsBatchMatMulOptions();
-      absl::Format(&sink, "%v", bmm_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsBatchMatMulOptions());
       break;
     }
     case tflite::BuiltinOptions_SoftmaxOptions: {
-      const auto* softmax_opts = opts.AsSoftmaxOptions();
-      absl::Format(&sink, "%v", softmax_opts);
+      ::litert::internal::PrintNullableOpts(sink, opts.AsSoftmaxOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_ConcatenationOptions: {
+      ::litert::internal::PrintNullableOpts(sink,
+                                            opts.AsConcatenationOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_PadOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsPadOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_PadV2Options: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsPadV2Options());
+      break;
+    }
+    case tflite::BuiltinOptions_MirrorPadOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsMirrorPadOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_TransposeOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsTransposeOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_SliceOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsSliceOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_SelectV2Options: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsSelectV2Options());
+      break;
+    }
+    case tflite::BuiltinOptions_SqueezeOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsSqueezeOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_PackOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsPackOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_UnpackOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsUnpackOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_SplitOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsSplitOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_StridedSliceOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsStridedSliceOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_SpaceToDepthOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsSpaceToDepthOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_DepthToSpaceOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsDepthToSpaceOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_GatherOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsGatherOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_GatherNdOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsGatherNdOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_CumsumOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsCumsumOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_ResizeBilinearOptions: {
+      ::litert::internal::PrintNullableOpts(sink,
+                                            opts.AsResizeBilinearOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_ResizeNearestNeighborOptions: {
+      ::litert::internal::PrintNullableOpts(
+          sink, opts.AsResizeNearestNeighborOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_TransposeConvOptions: {
+      ::litert::internal::PrintNullableOpts(sink,
+                                            opts.AsTransposeConvOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_LeakyReluOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsLeakyReluOptions());
+      break;
+    }
+    case tflite::BuiltinOptions_L2NormOptions: {
+      ::litert::internal::PrintNullableOpts(sink, opts.AsL2NormOptions());
       break;
     }
     case tflite::BuiltinOptions_NONE: {
-      absl::Format(&sink, "{}");
+      sink.Append("{}");
       break;
     }
     default:
-      absl::Format(&sink, "{%s}", ::litert::kNoPrinterTag);
+      sink.Append("{");
+      sink.Append(::litert::kNoPrinterTag);
+      sink.Append("}");
       break;
   }
 }
@@ -1583,13 +1916,26 @@ template <class Sink>
 void AbslStringify(Sink& sink, const ::litert::internal::TflOptions2& opts) {
   // NOTE: Printers for specific options will be added on an as needed basis.
   const auto type = opts.type;
-  switch (static_cast<tflite::BuiltinOptions>(type)) {
-    case tflite::BuiltinOptions_NONE: {
-      absl::Format(&sink, "{}");
+  switch (static_cast<tflite::BuiltinOptions2>(type)) {
+    case tflite::BuiltinOptions2_NONE: {
+      sink.Append("{}");
+      break;
+    }
+    case tflite::BuiltinOptions2_StableHLOCompositeOptions: {
+      const auto* comp_opts = opts.AsStableHLOCompositeOptions();
+      if (comp_opts && !comp_opts->name.empty()) {
+        sink.Append("{name=");
+        sink.Append(comp_opts->name);
+        sink.Append("}");
+      } else {
+        sink.Append("{}");
+      }
       break;
     }
     default:
-      absl::Format(&sink, "{%s}", ::litert::kNoPrinterTag);
+      sink.Append("{");
+      sink.Append(::litert::kNoPrinterTag);
+      sink.Append("}");
       break;
   }
 }
@@ -1754,15 +2100,7 @@ void AbslStringify(Sink& sink, const DivOptionsT* opts) {
 template <class Sink>
 void AbslStringify(Sink& sink, const ReshapeOptionsT& opts) {
   ::litert::internal::OptionStrBuilder b(sink);
-  std::string shape_str = "[";
-  for (auto it = opts.new_shape.begin(); it != opts.new_shape.end(); ++it) {
-    if (it != opts.new_shape.begin()) {
-      shape_str += ",";
-    }
-    shape_str += std::to_string(*it);
-  }
-  shape_str += "]";
-  b("new_shape", shape_str);
+  b("new_shape", absl::StrCat("[", absl::StrJoin(opts.new_shape, ","), "]"));
 }
 
 template <class Sink>
@@ -1801,6 +2139,9 @@ template <class Sink>
 void AbslStringify(Sink& sink, const FullyConnectedOptionsT& opts) {
   ::litert::internal::OptionStrBuilder b(sink);
   b("fa", opts.fused_activation_function);
+  if (opts.weights_format != FullyConnectedOptionsWeightsFormat_DEFAULT) {
+    b("wf", EnumNameFullyConnectedOptionsWeightsFormat(opts.weights_format));
+  }
 }
 
 template <class Sink>
@@ -1828,6 +2169,273 @@ void AbslStringify(Sink& sink, const SoftmaxOptionsT& opts) {
 
 template <class Sink>
 void AbslStringify(Sink& sink, const SoftmaxOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const ConcatenationOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("fa", opts.fused_activation_function);
+  b("axis", opts.axis);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const ConcatenationOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const PadOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const PadOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const PadV2OptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const PadV2OptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <typename Sink>
+void AbslStringify(Sink& sink, const MirrorPadMode& mode) {
+  switch (mode) {
+    case MirrorPadMode_REFLECT:
+      sink.Append("REFLECT");
+      break;
+    case MirrorPadMode_SYMMETRIC:
+      sink.Append("SYMMETRIC");
+      break;
+    default:
+      sink.Append(::litert::kNoPrinterTag);
+      break;
+  }
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const MirrorPadOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("mode", opts.mode);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const MirrorPadOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const TransposeOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const TransposeOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SliceOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SliceOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SelectV2OptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SelectV2OptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SqueezeOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("squeeze_dims",
+    absl::StrCat("[", absl::StrJoin(opts.squeeze_dims, ","), "]"));
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SqueezeOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const PackOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("values_count", opts.values_count);
+  b("axis", opts.axis);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const PackOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const UnpackOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("num", opts.num);
+  b("axis", opts.axis);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const UnpackOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SplitOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("num_splits", opts.num_splits);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SplitOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const StridedSliceOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("begin_mask", opts.begin_mask);
+  b("end_mask", opts.end_mask);
+  b("ellipsis_mask", opts.ellipsis_mask);
+  b("new_axis_mask", opts.new_axis_mask);
+  b("shrink_axis_mask", opts.shrink_axis_mask);
+  b("offset", opts.offset);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const StridedSliceOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SpaceToDepthOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("block_size", opts.block_size);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const SpaceToDepthOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const DepthToSpaceOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("block_size", opts.block_size);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const DepthToSpaceOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const GatherOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("axis", opts.axis);
+  b("batch_dims", opts.batch_dims);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const GatherOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const GatherNdOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const GatherNdOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const CumsumOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("exclusive", opts.exclusive);
+  b("reverse", opts.reverse);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const CumsumOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const ResizeBilinearOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("align_corners", opts.align_corners);
+  b("half_pixel_centers", opts.half_pixel_centers);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const ResizeBilinearOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const ResizeNearestNeighborOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("align_corners", opts.align_corners);
+  b("half_pixel_centers", opts.half_pixel_centers);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const ResizeNearestNeighborOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const TransposeConvOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("fa", opts.fused_activation_function);
+  b("padding", opts.padding);
+  b("stride_w", opts.stride_w);
+  b("stride_h", opts.stride_h);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const TransposeConvOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const LeakyReluOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("alpha", opts.alpha);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const LeakyReluOptionsT* opts) {
+  ::litert::internal::PrintNullableOpts(sink, opts);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const L2NormOptionsT& opts) {
+  ::litert::internal::OptionStrBuilder b(sink);
+  b("fa", opts.fused_activation_function);
+}
+
+template <class Sink>
+void AbslStringify(Sink& sink, const L2NormOptionsT* opts) {
   ::litert::internal::PrintNullableOpts(sink, opts);
 }
 

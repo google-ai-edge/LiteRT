@@ -84,42 +84,41 @@ FetchTensorType(LiteRtTensor tensor, LiteRtTensorTypeId type_id) {
   }
 }
 
-inline LiteRtQuantizationTypeId FetchTensorQuantizationTypeId(
-    LiteRtTensor tensor) {
+inline QuantizationTypeId FetchTensorQuantizationTypeId(LiteRtTensor tensor) {
   LiteRtQuantizationTypeId quantization_type_id;
   internal::AssertOk(LiteRtGetQuantizationTypeId, tensor,
                      &quantization_type_id);
-  return quantization_type_id;
+  return static_cast<QuantizationTypeId>(quantization_type_id);
 }
 
-inline LiteRtQuantizationPerTensor FetchTensorQuantizationPerTensor(
+inline QuantizationPerTensor FetchTensorQuantizationPerTensor(
     LiteRtTensor tensor) {
-  if (FetchTensorQuantizationTypeId(tensor) != kLiteRtQuantizationPerTensor) {
+  if (FetchTensorQuantizationTypeId(tensor) != QuantizationTypeId::PerTensor) {
     return {};
   }
-  LiteRtQuantizationPerTensor per_tensor_quantization;
+  QuantizationPerTensor per_tensor_quantization;
   internal::AssertOk(LiteRtGetPerTensorQuantization, tensor,
                      &per_tensor_quantization);
   return per_tensor_quantization;
 }
 
-inline LiteRtQuantizationPerChannel FetchTensorQuantizationPerChannel(
+inline QuantizationPerChannel FetchTensorQuantizationPerChannel(
     LiteRtTensor tensor) {
-  if (FetchTensorQuantizationTypeId(tensor) != kLiteRtQuantizationPerChannel) {
+  if (FetchTensorQuantizationTypeId(tensor) != QuantizationTypeId::PerChannel) {
     return {};
   }
-  LiteRtQuantizationPerChannel per_channel_quantization;
+  QuantizationPerChannel per_channel_quantization;
   internal::AssertOk(LiteRtGetPerChannelQuantization, tensor,
                      &per_channel_quantization);
   return per_channel_quantization;
 }
 
-inline LiteRtQuantizationBlockWise FetchTensorQuantizationBlockWise(
+inline QuantizationBlockWise FetchTensorQuantizationBlockWise(
     LiteRtTensor tensor) {
-  if (FetchTensorQuantizationTypeId(tensor) != kLiteRtQuantizationBlockWise) {
+  if (FetchTensorQuantizationTypeId(tensor) != QuantizationTypeId::BlockWise) {
     return {};
   }
-  LiteRtQuantizationBlockWise block_wise_quantization;
+  QuantizationBlockWise block_wise_quantization;
   internal::AssertOk(LiteRtGetBlockWiseQuantization, tensor,
                      &block_wise_quantization);
   return block_wise_quantization;
@@ -201,6 +200,21 @@ inline std::vector<std::unique_ptr<SimpleTensor>> FetchSignatureOutputTensors(
         FetchTensorQuantizationBlockWise(tensor)));
   }
   return output_tensors;
+}
+
+inline std::unique_ptr<SimpleTensor> FetchSignatureOutputTensorByIndex(
+    LiteRtSignature signature, LiteRtParamIndex output_index) {
+  LiteRtTensor tensor;
+  internal::AssertOk(LiteRtGetSignatureOutputTensorByIndex, signature,
+                     output_index, &tensor);
+  return std::make_unique<SimpleTensor>(
+      FetchTensorIndex(tensor), FetchTensorName(tensor),
+      FetchTensorTypeId(tensor),
+      FetchTensorType(tensor, FetchTensorTypeId(tensor)),
+      FetchTensorQuantizationTypeId(tensor),
+      FetchTensorQuantizationPerTensor(tensor),
+      FetchTensorQuantizationPerChannel(tensor),
+      FetchTensorQuantizationBlockWise(tensor));
 }
 
 }  // namespace internal::model_detail
@@ -395,11 +409,8 @@ class Model : public internal::BaseHandle<LiteRtModel> {
   /// @brief Returns the list of input names defined in the signature.
   Expected<std::vector<StringView>> GetSignatureInputNames(
       StringView signature_key) const {
-    auto signature = FindSignature(signature_key);
-    if (!signature) {
-      return Unexpected(Status::kErrorNotFound, "Signature not found");
-    }
-    return signature->InputNames();
+    LITERT_ASSIGN_OR_RETURN(auto signature, FindSignature(signature_key));
+    return signature.InputNames();
   }
 
   /// @brief Returns the list of output names defined in the signature.
@@ -416,11 +427,8 @@ class Model : public internal::BaseHandle<LiteRtModel> {
   /// @brief Returns the list of output names defined in the signature.
   Expected<std::vector<StringView>> GetSignatureOutputNames(
       StringView signature_key) const {
-    auto signature = FindSignature(signature_key);
-    if (!signature) {
-      return Unexpected(Status::kErrorNotFound, "Signature not found");
-    }
-    return signature->OutputNames();
+    LITERT_ASSIGN_OR_RETURN(auto signature, FindSignature(signature_key));
+    return signature.OutputNames();
   }
 
   /// @brief Returns the signature at the given index.
@@ -452,7 +460,8 @@ class Model : public internal::BaseHandle<LiteRtModel> {
         return i;
       }
     }
-    return Unexpected(Status::kErrorNotFound, "Signature not found");
+    return Unexpected(Status::kErrorNotFound,
+                      "Signature not found: " + std::string(signature_key));
   }
 
   /// @brief Returns the `SimpleSignature` object for the given signature key.
@@ -469,25 +478,51 @@ class Model : public internal::BaseHandle<LiteRtModel> {
   /// @brief Returns the tensor type for the n-th input tensor.
   Expected<RankedTensorType> GetInputTensorType(size_t signature_index,
                                                 size_t input_index) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.InputTensorType(input_index);
+    LiteRtSignature lite_rt_signature;
+    internal::AssertOk(LiteRtGetModelSignature, Get(), signature_index,
+                       &lite_rt_signature);
+    auto input_tensors =
+        internal::model_detail::FetchSignatureInputTensors(lite_rt_signature);
+    if (input_index >= input_tensors.size()) {
+      return Error(Status::kErrorInvalidArgument, "Input index out of bounds");
+    }
+    return input_tensors[input_index]->RankedTensorType();
   }
 
   /// @brief Returns the tensor type for the given input tensor name.
   Expected<RankedTensorType> GetInputTensorType(size_t signature_index,
                                                 StringView input_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.InputTensorType(input_name);
+    LiteRtSignature lite_rt_signature;
+    internal::AssertOk(LiteRtGetModelSignature, Get(), signature_index,
+                       &lite_rt_signature);
+    auto input_tensors =
+        internal::model_detail::FetchSignatureInputTensors(lite_rt_signature);
+    LiteRtParamIndex num_inputs;
+    internal::AssertOk(LiteRtGetNumSignatureInputs, lite_rt_signature,
+                       &num_inputs);
+    for (LiteRtParamIndex i = 0; i < num_inputs; ++i) {
+      const char* name;
+      internal::AssertOk(LiteRtGetSignatureInputName, lite_rt_signature, i,
+                         &name);
+      if (StringView(name) == input_name) {
+        return input_tensors[i]->RankedTensorType();
+      }
+    }
+    // Keep accepting graph tensor names for callers that used that behavior.
+    for (const auto& input_tensor : input_tensors) {
+      if (input_tensor->Name() == input_name) {
+        return input_tensor->RankedTensorType();
+      }
+    }
+    return Error(Status::kErrorNotFound,
+                 "Input tensor not found: " + std::string(input_name));
   }
 
   /// @brief Returns the tensor type for the given input tensor name.
   Expected<RankedTensorType> GetInputTensorType(StringView signature_key,
                                                 StringView input_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            FindSignature(signature_key));
-    return signature.InputTensorType(input_name);
+    LITERT_ASSIGN_OR_RETURN(auto index, GetSignatureIndex(signature_key));
+    return GetInputTensorType(index, input_name);
   }
 
   /// @brief Gets the input tensor type of the default signature for a given
@@ -499,25 +534,48 @@ class Model : public internal::BaseHandle<LiteRtModel> {
   /// @brief Returns the tensor type for the n-th output tensor.
   Expected<RankedTensorType> GetOutputTensorType(size_t signature_index,
                                                  size_t output_index) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.OutputTensorType(output_index);
+    LiteRtSignature lite_rt_signature;
+    internal::AssertOk(LiteRtGetModelSignature, Get(), signature_index,
+                       &lite_rt_signature);
+    LiteRtParamIndex num_outputs;
+    internal::AssertOk(LiteRtGetNumSignatureOutputs, lite_rt_signature,
+                       &num_outputs);
+    if (output_index >= static_cast<size_t>(num_outputs)) {
+      return Error(Status::kErrorInvalidArgument, "Output index out of bounds");
+    }
+    return internal::model_detail::FetchSignatureOutputTensorByIndex(
+               lite_rt_signature, static_cast<LiteRtParamIndex>(output_index))
+        ->RankedTensorType();
   }
 
   /// @brief Returns the tensor type for the given output tensor name.
   Expected<RankedTensorType> GetOutputTensorType(size_t signature_index,
                                                  StringView output_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            GetSignature(signature_index));
-    return signature.OutputTensorType(output_name);
+    LiteRtSignature lite_rt_signature;
+    internal::AssertOk(LiteRtGetModelSignature, Get(), signature_index,
+                       &lite_rt_signature);
+    LiteRtParamIndex num_outputs;
+    internal::AssertOk(LiteRtGetNumSignatureOutputs, lite_rt_signature,
+                       &num_outputs);
+    for (int i = 0; i < num_outputs; ++i) {
+      const char* name;
+      internal::AssertOk(LiteRtGetSignatureOutputName, lite_rt_signature, i,
+                         &name);
+      if (StringView(name) == output_name) {
+        return internal::model_detail::FetchSignatureOutputTensorByIndex(
+                   lite_rt_signature, i)
+            ->RankedTensorType();
+      }
+    }
+    return Error(Status::kErrorNotFound,
+                 "Output tensor not found: " + std::string(output_name));
   }
 
   /// @brief Returns the tensor type for the given output tensor name.
   Expected<RankedTensorType> GetOutputTensorType(StringView signature_key,
                                                  StringView output_name) const {
-    LITERT_ASSIGN_OR_RETURN(const SimpleSignature& signature,
-                            FindSignature(signature_key));
-    return signature.OutputTensorType(output_name);
+    LITERT_ASSIGN_OR_RETURN(auto index, GetSignatureIndex(signature_key));
+    return GetOutputTensorType(index, output_name);
   }
 
   /// @brief Gets the output tensor type of the default signature for a given

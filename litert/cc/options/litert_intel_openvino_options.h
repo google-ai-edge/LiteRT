@@ -23,11 +23,12 @@
 #include "litert/c/options/litert_intel_openvino_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/cc/options/litert_concrete_options_base.h"
 
 namespace litert::intel_openvino {
 
 /// @brief Defines the C++ wrapper for Intel OpenVINO-specific LiteRT options.
-class IntelOpenVinoOptions {
+class IntelOpenVinoOptions : public ConcreteOptionsBase {
  public:
   IntelOpenVinoOptions() = delete;
 
@@ -58,6 +59,30 @@ class IntelOpenVinoOptions {
     LITERT_ABORT_IF_ERROR(
         LrtIntelOpenVinoOptionsGetPerformanceMode(Get(), &performance_mode));
     return performance_mode;
+  }
+
+  void SetEnableWeightSharing(bool enable_weight_sharing) {
+    LITERT_ABORT_IF_ERROR(LrtIntelOpenVinoOptionsSetEnableWeightSharing(
+        Get(), enable_weight_sharing));
+  }
+
+  bool GetEnableWeightSharing() const {
+    bool enable_weight_sharing = true;
+    LITERT_ABORT_IF_ERROR(LrtIntelOpenVinoOptionsGetEnableWeightSharing(
+        Get(), &enable_weight_sharing));
+    return enable_weight_sharing;
+  }
+
+  void SetDumpOvirDir(const std::string& dump_ovir_dir) {
+    LITERT_ABORT_IF_ERROR(
+        LrtIntelOpenVinoOptionsSetDumpOvirDir(Get(), dump_ovir_dir.c_str()));
+  }
+
+  std::string GetDumpOvirDir() const {
+    const char* dump_ovir_dir = nullptr;
+    LITERT_ABORT_IF_ERROR(
+        LrtIntelOpenVinoOptionsGetDumpOvirDir(Get(), &dump_ovir_dir));
+    return dump_ovir_dir;
   }
 
   void SetConfigsMapOption(const char* key, const char* value) {
@@ -150,6 +175,17 @@ class IntelOpenVinoOptions {
   }
 
   LrtIntelOpenVinoOptions Get() const { return options_.get(); }
+
+  static const char* Discriminator() {
+    return LrtGetIntelOpenVinoOptionsIdentifier();
+  }
+
+  LiteRtStatus GetOpaqueOptionsData(
+      const char** identifier, void** payload,
+      void (**payload_deleter)(void*)) const override {
+    return LrtGetOpaqueIntelOpenVinoOptionsData(Get(), identifier, payload,
+                                                payload_deleter);
+  }
 
  private:
   explicit IntelOpenVinoOptions(LrtIntelOpenVinoOptions options)

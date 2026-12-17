@@ -17,10 +17,11 @@
 #include <stddef.h>
 
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
+#include <optional>
 #include <string>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
@@ -31,6 +32,7 @@
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_layout.h"
+#include "litert/c/litert_options.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/core/util/perfetto_profiling.h"
@@ -52,14 +54,35 @@ LiteRtStatus LiteRtCreateCompiledModel(LiteRtEnvironment environment,
       absl::kConstInit);
   // TODO b/491180241 - Experimental multi-threading support for CompiledModel
   // creation.
-  // Note: The entire CompiledModel APIs are not verified to support
-  // multi-threading.
-  absl::MutexLock lock(compiled_model_create_mutex);
+  // Serialize GPU CompiledModel creation with an exclusive lock to avoid GPU
+  // resource management collisions and races with concurrent environment/logger
+  // mutations. Non-GPU creation acquires a shared reader lock so CPU creations
+  // run concurrently with each other while staying mutually exclusive with GPU
+  // creation (callers must pass distinct LiteRtModel and LiteRtOptions per
+  // call). Concurrent NPU creation is not verified; callers must serialize it
+  // themselves.
+  LiteRtHwAcceleratorSet hw = kLiteRtHwAcceleratorNone;
+  if (jit_compilation_options) {
+    LiteRtGetOptionsHardwareAccelerators(jit_compilation_options, &hw);
+  }
+  std::optional<absl::MutexLock> exclusive_lock;
+  std::optional<absl::ReaderMutexLock> shared_lock;
+  if (hw & kLiteRtHwAcceleratorGpu) {
+    exclusive_lock.emplace(compiled_model_create_mutex);
+  } else {
+    shared_lock.emplace(compiled_model_create_mutex);
+  }
 
-  LITERT_ASSIGN_OR_RETURN(auto created_compiled_model,
-                          LiteRtCompiledModelT::Create(
-                              environment, model, jit_compilation_options));
-  *compiled_model = created_compiled_model.release();
+  auto created_compiled_model = LiteRtCompiledModelT::Create(
+      environment, model, jit_compilation_options);
+  if (!created_compiled_model) {
+    // The error message does not cross the C API. Log it here so that the
+    // reason for the failure is also visible in optimized builds.
+    LITERT_LOG(LITERT_ERROR, "Failed to create compiled model: %s",
+               created_compiled_model.Error().Message().c_str());
+    return litert::ToLiteRtStatus(created_compiled_model.Error().StatusCC());
+  }
+  *compiled_model = created_compiled_model->release();
   return kLiteRtStatusOk;
 }
 
@@ -109,6 +132,14 @@ LiteRtStatus LiteRtGetCompiledModelInputTensorLayout(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtGetCompiledModelEnvironment(
+    LiteRtCompiledModel compiled_model, LiteRtEnvironment* environment) {
+  if (!compiled_model || !environment) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  LITERT_ASSIGN_OR_RETURN(*environment, compiled_model->GetEnvironment());
+  return kLiteRtStatusOk;
+}
 
 LiteRtStatus LiteRtGetCompiledModelOutputTensorLayouts(
     LiteRtCompiledModel compiled_model, LiteRtParamIndex signature_index,
@@ -259,6 +290,15 @@ LiteRtStatus LiteRtRunCompiledModelAsyncWithSchedulingInfo(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtGetCompiledModelLastInferenceDuration(
+    LiteRtCompiledModelConst compiled_model, int64_t* duration_nanoseconds) {
+  if (!compiled_model || !duration_nanoseconds) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *duration_nanoseconds = compiled_model->GetLastInferenceDurationNanoseconds();
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus LiteRtSetCompiledModelCancellationFunction(
     LiteRtCompiledModel compiled_model, void* data,
     bool (*check_cancelled_func)(void*)) {
@@ -299,12 +339,113 @@ LiteRtStatus LiteRtCompiledModelIsFullyAccelerated(
       compiled_model != nullptr && fully_accelerated != nullptr,
       kLiteRtStatusErrorInvalidArgument);
 
-  LITERT_ASSIGN_OR_RETURN(bool has_non_delegated_ops,
-                          compiled_model->HasNonDelegatedOps());
-  *fully_accelerated = !has_non_delegated_ops;
+  *fully_accelerated = !compiled_model->HasNonDelegatedOps();
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtCompiledModelIsNonCpuFullyAccelerated(
+    LiteRtCompiledModel compiled_model, bool* non_cpu_fully_accelerated) {
+  LITERT_RETURN_IF_ERROR(
+      compiled_model != nullptr && non_cpu_fully_accelerated != nullptr,
+      kLiteRtStatusErrorInvalidArgument);
+
+  *non_cpu_fully_accelerated = compiled_model->IsNonCpuFullyDelegated();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtCompiledModelGetDelegationMetrics(
+    LiteRtCompiledModelConst compiled_model,
+    LiteRtDelegationMetricsConst* delegation_metrics) {
+  LITERT_RETURN_IF_ERROR(
+      compiled_model != nullptr && delegation_metrics != nullptr,
+      kLiteRtStatusErrorInvalidArgument);
+
+  *delegation_metrics = &compiled_model->GetDelegationMetrics();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtGetDelegationMetricsTotalNodeCount(
+    LiteRtDelegationMetricsConst metrics, int* total_node_count) {
+  LITERT_RETURN_IF_ERROR(metrics != nullptr && total_node_count != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  *total_node_count = metrics->total_node_count;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtGetNumDelegationMetricsAccelerators(
+    LiteRtDelegationMetricsConst metrics, LiteRtParamIndex* num_accelerators) {
+  LITERT_RETURN_IF_ERROR(metrics != nullptr && num_accelerators != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  *num_accelerators = metrics->accelerators.size();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtGetDelegationMetricsAccelerator(
+    LiteRtDelegationMetricsConst metrics, LiteRtParamIndex index,
+    LiteRtAcceleratorDelegationMetricsConst* accelerator_metrics) {
+  LITERT_RETURN_IF_ERROR(metrics != nullptr && accelerator_metrics != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  LITERT_RETURN_IF_ERROR(index < metrics->accelerators.size(),
+                         kLiteRtStatusErrorIndexOOB);
+  *accelerator_metrics = &metrics->accelerators[index];
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtGetAcceleratorDelegationMetricsName(
+    LiteRtAcceleratorDelegationMetricsConst metrics, const char** name) {
+  LITERT_RETURN_IF_ERROR(metrics != nullptr && name != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  *name = metrics->accelerator_name;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtGetAcceleratorDelegationMetricsHardwareType(
+    LiteRtAcceleratorDelegationMetricsConst metrics,
+    LiteRtHwAcceleratorSet* hardware_type) {
+  LITERT_RETURN_IF_ERROR(metrics != nullptr && hardware_type != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  *hardware_type = metrics->hardware_type;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtGetAcceleratorDelegationMetricsDelegatedNodeCount(
+    LiteRtAcceleratorDelegationMetricsConst metrics,
+    int* delegated_node_count) {
+  LITERT_RETURN_IF_ERROR(metrics != nullptr && delegated_node_count != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  *delegated_node_count = metrics->delegated_node_count;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtGetAcceleratorDelegationMetricsPartitionCount(
+    LiteRtAcceleratorDelegationMetricsConst metrics, int* partition_count) {
+  LITERT_RETURN_IF_ERROR(metrics != nullptr && partition_count != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  *partition_count = metrics->partition_count;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtCompiledModelRegisterTensorBuffer(
+    LiteRtCompiledModel compiled_model, LiteRtTensorBuffer tensor_buffer) {
+  LITERT_RETURN_IF_ERROR(compiled_model != nullptr && tensor_buffer != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  auto* buffer_context = compiled_model->GetBufferContext();
+  LITERT_RETURN_IF_ERROR(buffer_context != nullptr,
+                         kLiteRtStatusErrorRuntimeFailure);
+  buffer_context->RegisterBuffer(tensor_buffer);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtCompiledModelUnregisterTensorBuffer(
+    LiteRtCompiledModel compiled_model, LiteRtTensorBuffer tensor_buffer) {
+  LITERT_RETURN_IF_ERROR(compiled_model != nullptr && tensor_buffer != nullptr,
+                         kLiteRtStatusErrorInvalidArgument);
+  auto* buffer_context = compiled_model->GetBufferContext();
+  LITERT_RETURN_IF_ERROR(buffer_context != nullptr,
+                         kLiteRtStatusErrorRuntimeFailure);
+  buffer_context->UnregisterBuffer(tensor_buffer);
+  return kLiteRtStatusOk;
+}
 LiteRtStatus LiteRtCompiledModelGetProfiler(LiteRtCompiledModel compiled_model,
                                             LiteRtProfiler* profiler) {
   LITERT_RETURN_IF_ERROR(compiled_model != nullptr && profiler != nullptr,

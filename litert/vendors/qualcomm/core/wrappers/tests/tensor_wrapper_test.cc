@@ -3,6 +3,7 @@
 
 #include "litert/vendors/qualcomm/core/wrappers/tensor_wrapper.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -76,6 +77,17 @@ TEST(TensorWrapperTest, CopyTensorTest) {
   for (size_t i = 0; i < data.size(); i++) {
     EXPECT_EQ((*tensor_data)[i], data[i]);
   }
+}
+
+TEST(TensorWrapperTest, SetBoolTensorData) {
+  TensorWrapper tensor_wrapper{
+      "", QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_BOOL_8, {}, {3}};
+  static constexpr std::array<bool, 3> kData{true, false, true};
+
+  ASSERT_TRUE(tensor_wrapper.SetTensorData<bool>(absl::MakeConstSpan(kData)));
+  const auto tensor_data = tensor_wrapper.GetTensorData<bool>();
+  ASSERT_TRUE(tensor_data);
+  EXPECT_THAT(tensor_data.value(), testing::ElementsAreArray(kData));
 }
 
 TEST(TensorWrapperTest, MoveTensorTest) {
@@ -206,6 +218,55 @@ TEST(TensorWrapperTest, IsPerTensorQuantWithOffsetDiff16BitTest) {
   EXPECT_TRUE(tensor_wrapper0.IsPerTensorQuantWithOffsetDiff(tensor_wrapper1));
 }
 
+TEST(TensorWrapperTest, SetQuantParams) {
+  static constexpr float kInitialScale = 0.5f;
+  static constexpr int kInitialZeroPoint = 3;
+  static constexpr int kQuantizationAxis = 0;
+  static constexpr std::uint32_t kNumScaleOffsets = 2;
+  static constexpr float kScale = 0.25f;
+  static constexpr int kZeroPoint = -1;
+  static constexpr int kQnnOffset = -kZeroPoint;
+
+  TensorWrapper tensor_wrapper{
+      "",
+      QNN_TENSOR_TYPE_STATIC,
+      QNN_DATATYPE_SFIXED_POINT_8,
+      ScaleOffsetQuantizeParamsWrapper(kInitialScale, kInitialZeroPoint),
+      {kNumScaleOffsets, kNumScaleOffsets}};
+
+  tensor_wrapper.SetQuantParams(AxisScaleOffsetQuantizeParamsWrapper(
+      kQuantizationAxis, kNumScaleOffsets, kScale, kZeroPoint));
+
+  EXPECT_TRUE(tensor_wrapper.IsPerChannelQuant());
+  const auto& quant_params = std::get<AxisScaleOffsetQuantizeParamsWrapper>(
+      tensor_wrapper.GetQuantParams());
+  EXPECT_EQ(quant_params.GetAxis(), kQuantizationAxis);
+  const auto scales = quant_params.GetScales();
+  ASSERT_EQ(scales.size(), kNumScaleOffsets);
+  EXPECT_FLOAT_EQ(scales[0], kScale);
+  EXPECT_FLOAT_EQ(scales[1], kScale);
+  EXPECT_THAT(quant_params.GetZeroPoints(),
+              testing::ElementsAre(kZeroPoint, kZeroPoint));
+
+  const Qnn_QuantizeParams_t& qnn_quant_params =
+      tensor_wrapper.GetQnnTensor().v2.quantizeParams;
+  EXPECT_EQ(qnn_quant_params.encodingDefinition, QNN_DEFINITION_DEFINED);
+  EXPECT_EQ(qnn_quant_params.quantizationEncoding,
+            QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET);
+  EXPECT_EQ(qnn_quant_params.axisScaleOffsetEncoding.axis, kQuantizationAxis);
+  EXPECT_EQ(qnn_quant_params.axisScaleOffsetEncoding.numScaleOffsets,
+            kNumScaleOffsets);
+  ASSERT_NE(qnn_quant_params.axisScaleOffsetEncoding.scaleOffset, nullptr);
+  EXPECT_FLOAT_EQ(qnn_quant_params.axisScaleOffsetEncoding.scaleOffset[0].scale,
+                  kScale);
+  EXPECT_EQ(qnn_quant_params.axisScaleOffsetEncoding.scaleOffset[0].offset,
+            kQnnOffset);
+  EXPECT_FLOAT_EQ(qnn_quant_params.axisScaleOffsetEncoding.scaleOffset[1].scale,
+                  kScale);
+  EXPECT_EQ(qnn_quant_params.axisScaleOffsetEncoding.scaleOffset[1].offset,
+            kQnnOffset);
+}
+
 TEST(TensorWrapperTest, StaticTensorTest) {
   TensorWrapper tensor_wrapper{"",
                                QNN_TENSOR_TYPE_STATIC,
@@ -315,6 +376,47 @@ TEST(TensorWrapperTest, UpdateBitWidthOnUnsupportedQuantTypeTest) {
   EXPECT_FALSE(tensor_wrapper.IsQuantBitwidth(4));
 }
 
+TEST(TensorWrapperTest, ConvertFromQuantI16ToQuantU16Test) {
+  static constexpr float kScale = 0.0001f;
+  static constexpr std::int32_t kZeroPoint = -100;
+  TensorWrapper tensor_wrapper{
+      "",
+      QNN_TENSOR_TYPE_APP_WRITE,
+      QNN_DATATYPE_SFIXED_POINT_16,
+      ScaleOffsetQuantizeParamsWrapper{kScale, kZeroPoint},
+      {1, 1, 4}};
+  ASSERT_TRUE(tensor_wrapper.IsQuantI16());
+
+  tensor_wrapper.ConvertFromQuantI16ToQuantU16();
+
+  EXPECT_TRUE(tensor_wrapper.IsQuantU16());
+  EXPECT_FALSE(tensor_wrapper.IsQuantI16());
+  const auto& converted = std::get<ScaleOffsetQuantizeParamsWrapper>(
+      tensor_wrapper.GetQuantParams());
+  EXPECT_FLOAT_EQ(converted.GetScale(), kScale);
+  static constexpr std::int32_t kSUFixed16OffsetDiff = 32768;
+  EXPECT_EQ(converted.GetZeroPoint(), kZeroPoint + kSUFixed16OffsetDiff);
+}
+
+TEST(TensorWrapperTest, ConvertFromQuantI16ToQuantU16OnNonI16IsNoOp) {
+  static constexpr float kScale = 0.0001f;
+  static constexpr std::int32_t kZeroPoint = 0;
+  TensorWrapper tensor_wrapper{
+      "",
+      QNN_TENSOR_TYPE_APP_WRITE,
+      QNN_DATATYPE_SFIXED_POINT_8,
+      ScaleOffsetQuantizeParamsWrapper{kScale, kZeroPoint},
+      {1, 1, 4}};
+
+  tensor_wrapper.ConvertFromQuantI16ToQuantU16();
+
+  EXPECT_TRUE(tensor_wrapper.IsQuantI8());
+  EXPECT_FALSE(tensor_wrapper.IsQuantU16());
+  const auto& unchanged = std::get<ScaleOffsetQuantizeParamsWrapper>(
+      tensor_wrapper.GetQuantParams());
+  EXPECT_EQ(unchanged.GetZeroPoint(), 0);
+}
+
 TEST(TensorWrapperTest, QnnTensorPerTensorQuantConstructTest) {
   ScaleOffsetQuantizeParamsWrapper q_param(1, 0);
   TensorWrapper tensor_wrapper{"",
@@ -404,6 +506,47 @@ TEST(TensorWrapperTest, SameTensorWrapperTest) {
   EXPECT_EQ(tensor_wrapper_1, tensor_wrapper_1);
   TensorWrapper& tensor_wrapper_ref = tensor_wrapper_1;
   EXPECT_EQ(tensor_wrapper_1, tensor_wrapper_ref);
+}
+
+TEST(TensorWrapperTest, ToStringNoQuant) {
+  TensorWrapper tensor_wrapper{"my_tensor",
+                               QNN_TENSOR_TYPE_NATIVE,
+                               QNN_DATATYPE_FLOAT_32,
+                               QuantizeParamsWrapperVariant(),
+                               {1, 2, 3}};
+  const std::string str = tensor_wrapper.ToString();
+  EXPECT_EQ(str,
+            "name=\"my_tensor\" dtype=QNN_DATATYPE_FLOAT_32 dims=[1,2,3] "
+            "(no quantization)");
+}
+
+TEST(TensorWrapperTest, ToStringPerTensorQuant) {
+  ScaleOffsetQuantizeParamsWrapper q_param(1, 0);
+  TensorWrapper tensor_wrapper{"q_tensor",
+                               QNN_TENSOR_TYPE_STATIC,
+                               QNN_DATATYPE_UFIXED_POINT_8,
+                               q_param,
+                               {1, 1, 3}};
+  const std::string str = tensor_wrapper.ToString();
+  EXPECT_EQ(str,
+            "name=\"q_tensor\" dtype=QNN_DATATYPE_UFIXED_POINT_8 dims=[1,1,3] "
+            "per-tensor-quant");
+}
+
+TEST(TensorWrapperTest, ToStringPerChannelQuant) {
+  std::vector<float> scales = {1.0, 1.0};
+  std::vector<std::int32_t> zero_points = {0, 0};
+  AxisScaleOffsetQuantizeParamsWrapper q_param(
+      0, absl::Span<float>(scales.data(), scales.size()),
+      absl::Span<std::int32_t>(zero_points.data(), zero_points.size()));
+  TensorWrapper tensor_wrapper{"pc_tensor",
+                               QNN_TENSOR_TYPE_STATIC,
+                               QNN_DATATYPE_UFIXED_POINT_8,
+                               q_param,
+                               {1, 1, 3}};
+  EXPECT_EQ(tensor_wrapper.ToString(),
+            "name=\"pc_tensor\" dtype=QNN_DATATYPE_UFIXED_POINT_8 dims=[1,1,3] "
+            "per-channel-quant");
 }
 
 TEST(TensorWrapperTest, QnnTensorIdAndName) {

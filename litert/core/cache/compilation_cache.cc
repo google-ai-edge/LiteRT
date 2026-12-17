@@ -16,9 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
+#include <ctime>
 #include <functional>
-#include <ios>
 #include <optional>
 #include <string>
 #include <utility>
@@ -27,6 +27,10 @@
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif  // __ANDROID__
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif  // !defined(_WIN32)
 
 #include <algorithm>
 
@@ -47,6 +51,7 @@
 #include "litert/core/model/model_load.h"
 #include "litert/core/options.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "tflite/converter/allocation.h"
 
 namespace litert::internal {
 
@@ -89,14 +94,27 @@ uint64_t GetHash(const LiteRtOptionsT& options) {
       seed, options.hardware_accelerators,
       options.version.major  // Minor updates should not invalid the cache.
   );
+  HashCombine(seed, options.selected_signature_keys.size());
+  for (const std::string& signature_key :
+       options.selected_signature_keys) {
+    HashCombine(seed, signature_key);
+  }
 
+  std::vector<std::pair<std::string_view, uint64_t>> opaque_option_hashes;
   for (LiteRtOpaqueOptions it = options.options; it;) {
     uint64_t opaque_hash = 0;
+    const char* identifier = nullptr;
     // It's fine if an opaque option doesn't implement hashing; we skip it.
-    if (LiteRtGetOpaqueOptionsHash(it, &opaque_hash) == kLiteRtStatusOk) {
-      HashCombine(seed, opaque_hash);
+    if (LiteRtGetOpaqueOptionsHash(it, &opaque_hash) == kLiteRtStatusOk &&
+        LiteRtGetOpaqueOptionsIdentifier(it, &identifier) == kLiteRtStatusOk) {
+      opaque_option_hashes.emplace_back(identifier, opaque_hash);
     }
     if (LiteRtGetNextOpaqueOptions(&it) != kLiteRtStatusOk) break;
+  }
+
+  std::sort(opaque_option_hashes.begin(), opaque_option_hashes.end());
+  for (const auto& [identifier, opaque_hash] : opaque_option_hashes) {
+    HashCombine(seed, identifier, opaque_hash);
   }
 
   return seed;
@@ -118,7 +136,55 @@ uint64_t GetHash(
   return ans;
 }
 
+// Returns the hash of the identity of the file that the FlatBuffer of `model`
+// is mapped from, or nullopt if it is not mapped from a file. The bytes are not
+// read, so the file metadata stands in for them: the device and inode identify
+// the file, the mapped range identifies the model within it (e.g. an asset of
+// an APK), and the size and times change when the file is rewritten. Replacing
+// the file changes its inode, and writing it in place changes its status change
+// time, which (unlike the modification time) cannot be set back.
+std::optional<uint64_t> GetMappedFileHash(const LiteRtModelT& model) {
+#if defined(_WIN32)
+  // TODO(b/593140181): Identify the file on Windows too, e.g. with
+  // GetFileInformationByHandleEx().
+  return std::nullopt;
+#else
+  const tflite::Allocation* allocation =
+      litert::internal::GetTflFlatbuffer(model).FlatbufferModel().allocation();
+  if (allocation == nullptr ||
+      allocation->type() != tflite::Allocation::Type::kMMap) {
+    return std::nullopt;
+  }
+  const auto& mapping = static_cast<const tflite::MMAPAllocation&>(*allocation);
+  struct stat file_stat;
+  if (mapping.fd() < 0 || fstat(mapping.fd(), &file_stat) != 0) {
+    return std::nullopt;
+  }
+#if defined(__APPLE__)
+  const timespec& mtime = file_stat.st_mtimespec;
+  const timespec& ctime = file_stat.st_ctimespec;
+#else
+  const timespec& mtime = file_stat.st_mtim;
+  const timespec& ctime = file_stat.st_ctim;
+#endif  // defined(__APPLE__)
+  const size_t offset_in_file =
+      mapping.mmapped_buffer_offset_in_file() +
+      (static_cast<const char*>(mapping.base()) -
+       static_cast<const char*>(mapping.mmapped_buffer()));
+  uint64_t hash = 0;
+  HashCombine(hash, file_stat.st_dev, file_stat.st_ino, file_stat.st_size,
+              mtime.tv_sec, mtime.tv_nsec, ctime.tv_sec, ctime.tv_nsec,
+              offset_in_file, mapping.bytes());
+  return hash;
+#endif  // defined(_WIN32)
+}
+
 Expected<uint64_t> GetHash(const LiteRtModelT& model) {
+  if (!model.FlatbufferModified()) {
+    if (std::optional<uint64_t> file_hash = GetMappedFileHash(model)) {
+      return *file_hash;
+    }
+  }
   const ::litert::internal::FlatbufferWrapper& tfl_wrapper =
       litert::internal::GetTflFlatbuffer(model);
   const litert::BufferRef<uint8_t>& tfl_buf = tfl_wrapper.Buf();
@@ -206,9 +272,8 @@ Expected<void> CompilationCache::SaveModel(
   LITERT_RETURN_IF_ERROR(MkDir(parent_dir));
 
   {
-    std::ofstream output_file(cached_model_file_path,
-                              std::ios::out | std::ios::binary);
-    if (!output_file.is_open()) {
+    std::FILE* output_file = std::fopen(cached_model_file_path.c_str(), "wb");
+    if (output_file == nullptr) {
       LITERT_LOG(LITERT_ERROR, "Failed to open cache file for writing: %s",
                  cached_model_file_path.c_str());
       return Unexpected(kLiteRtStatusErrorFileIO,
@@ -217,9 +282,10 @@ Expected<void> CompilationCache::SaveModel(
 
     size_t data_size = model_buffer.Size();
     const char* data = reinterpret_cast<const char*>(model_buffer.Data());
-    output_file.write(data, data_size);
+    const size_t bytes_written = std::fwrite(data, 1, data_size, output_file);
+    const int close_status = std::fclose(output_file);
 
-    if (!output_file.good()) {
+    if (bytes_written != data_size || close_status != 0) {
       LITERT_LOG(LITERT_ERROR, "Failed to write all data to cache file: %s",
                  cached_model_file_path.c_str());
       return Unexpected(kLiteRtStatusErrorFileIO,

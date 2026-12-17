@@ -17,7 +17,7 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
-    default_visibility = ["//litert:litert_internal_users"],
+    default_visibility = ["//visibility:public"],
 )
 
 cc_library(
@@ -34,12 +34,15 @@ cc_library(
     hdrs = ["apply_plugin_flags.h"],
     deps = [
         ":flag_types",
+        "//litert/c:litert_common",
         "//litert/c/options:litert_compiler_options",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc/options:litert_compiler_options",
         "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
     alwayslink = 1,
 )
@@ -49,10 +52,12 @@ cc_test(
     srcs = ["apply_plugin_flags_test.cc"],
     deps = [
         ":apply_plugin_flags",
+        "//litert/c:litert_common",
         "//litert/c/options:litert_compiler_options",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc/options:litert_compiler_options",
+        "//litert/test:matchers",
         "@com_google_absl//absl/flags:flag",
         "@com_google_googletest//:gtest_main",
     ],
@@ -86,16 +91,5 @@ cc_library(
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc:litert_options",
-    ],
-)
-
-cc_library(
-    name = "options_parser_registry_dynamic_runtime",
-    srcs = ["options_parser_registry.cc"],
-    hdrs = ["options_parser_registry.h"],
-    deps = [
-        "//litert/cc:litert_api_with_dynamic_runtime",
-        "//litert/cc:litert_expected",
-        "//litert/cc:litert_macros",
     ],
 )

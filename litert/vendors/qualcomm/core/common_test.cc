@@ -3,6 +3,7 @@
 
 #include "litert/vendors/qualcomm/core/common.h"
 
+#include "LPAI/QnnLpaiGraph.h"  // from @qairt
 #include <gtest/gtest.h>
 
 namespace qnn {
@@ -56,6 +57,19 @@ TEST(QnnOptionTest, BackendType) {
   static constexpr BackendType kGpu = BackendType::kGpuBackend;
   options.SetBackendType(kGpu);
   EXPECT_EQ(options.GetBackendType(), kGpu);
+
+  static constexpr BackendType kLpai = BackendType::kLpaiBackend;
+  options.SetBackendType(kLpai);
+  EXPECT_EQ(options.GetBackendType(), kLpai);
+}
+
+TEST(BackendTypeToIrNameTest, MapsAllEnumerators) {
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kGpuBackend), "GPU");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kDspBackend), "DSP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kLpaiBackend), "LPAI");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kHtpBackend), "HTP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kIrBackend), "HTP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kUndefinedBackend), "HTP");
 }
 
 TEST(QnnOptionTest, HtpPerformanceMode) {
@@ -155,6 +169,57 @@ TEST(QnnOptionTest, DspPerformanceMode) {
   EXPECT_EQ(options.GetDspPerformanceMode(), kBalanced);
 }
 
+TEST(QnnOptionTest, HtpPerfCtrlMode) {
+  Options options;
+
+  EXPECT_EQ(options.GetHtpPerfCtrlMode(), HtpPerfCtrlMode::kManual);
+
+  options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kAuto);
+  EXPECT_EQ(options.GetHtpPerfCtrlMode(), HtpPerfCtrlMode::kAuto);
+}
+
+TEST(QnnOptionTest, HtpPdSession) {
+  Options options;
+
+  EXPECT_EQ(options.GetHtpPdSession(), HtpPdSession::kUnsigned);
+
+  options.SetHtpPdSession(HtpPdSession::kSigned);
+  EXPECT_EQ(options.GetHtpPdSession(), HtpPdSession::kSigned);
+
+  options.SetHtpPdSession(HtpPdSession::kAdaptive);
+  EXPECT_EQ(options.GetHtpPdSession(), HtpPdSession::kAdaptive);
+}
+
+TEST(QnnOptionTest, DspPerfCtrlMode) {
+  Options options;
+
+  EXPECT_EQ(options.GetDspPerfCtrlMode(), DspPerfCtrlMode::kManual);
+
+  options.SetDspPerfCtrlMode(DspPerfCtrlMode::kAuto);
+  EXPECT_EQ(options.GetDspPerfCtrlMode(), DspPerfCtrlMode::kAuto);
+}
+
+TEST(QnnOptionTest, DspPdSession) {
+  Options options;
+
+  EXPECT_EQ(options.GetDspPdSession(), DspPdSession::kUnsigned);
+
+  options.SetDspPdSession(DspPdSession::kSigned);
+  EXPECT_EQ(options.GetDspPdSession(), DspPdSession::kSigned);
+
+  options.SetDspPdSession(DspPdSession::kAdaptive);
+  EXPECT_EQ(options.GetDspPdSession(), DspPdSession::kAdaptive);
+}
+
+TEST(QnnOptionTest, DspEncoding) {
+  Options options;
+
+  EXPECT_EQ(options.GetDspEncoding(), DspEncoding::kStatic);
+
+  options.SetDspEncoding(DspEncoding::kDynamic);
+  EXPECT_EQ(options.GetDspEncoding(), DspEncoding::kDynamic);
+}
+
 TEST(QnnOptionTest, UseInt64BiasAsInt32) {
   Options options;
   options.SetUseInt64BiasAsInt32(true);
@@ -187,6 +252,15 @@ TEST(QnnOptionTest, UseFoldReLU) {
   EXPECT_EQ(options.GetUseFoldReLU(), false);
 }
 
+TEST(QnnOptionTest, OpNameFormat) {
+  Options options;
+  EXPECT_EQ(options.GetOpNameFormat(), OpNameFormat::kBasic);
+  options.SetOpNameFormat(OpNameFormat::kDetailed);
+  EXPECT_EQ(options.GetOpNameFormat(), OpNameFormat::kDetailed);
+  options.SetOpNameFormat(OpNameFormat::kBasic);
+  EXPECT_EQ(options.GetOpNameFormat(), OpNameFormat::kBasic);
+}
+
 TEST(QnnOptionTest, HtpPPoint) {
   Options options;
   EXPECT_EQ(options.GetHtpPPoint(), 0);
@@ -194,6 +268,33 @@ TEST(QnnOptionTest, HtpPPoint) {
   EXPECT_EQ(options.GetHtpPPoint(), 2);
   options.SetHtpPPoint(0);
   EXPECT_EQ(options.GetHtpPPoint(), 0);
+}
+
+TEST(QnnOptionTest, HtpWeightSharingChannelTileSize) {
+  Options options;
+  EXPECT_EQ(options.GetHtpWeightSharingChannelTileSize(), 0);
+  options.SetHtpWeightSharingChannelTileSize(64);
+  EXPECT_EQ(options.GetHtpWeightSharingChannelTileSize(), 64);
+  options.SetHtpWeightSharingChannelTileSize(0);
+  EXPECT_EQ(options.GetHtpWeightSharingChannelTileSize(), 0);
+}
+
+TEST(QnnOptionTest, HtpDlbc) {
+  Options options;
+  EXPECT_FALSE(options.GetHtpDlbc());
+  options.SetHtpDlbc(true);
+  EXPECT_TRUE(options.GetHtpDlbc());
+  options.SetHtpDlbc(false);
+  EXPECT_FALSE(options.GetHtpDlbc());
+}
+
+TEST(QnnOptionTest, HtpDlbcWeights) {
+  Options options;
+  EXPECT_FALSE(options.GetHtpDlbcWeights());
+  options.SetHtpDlbcWeights(true);
+  EXPECT_TRUE(options.GetHtpDlbcWeights());
+  options.SetHtpDlbcWeights(false);
+  EXPECT_FALSE(options.GetHtpDlbcWeights());
 }
 
 TEST(QnnOptionTest, SetIrJsonDir) {
@@ -214,6 +315,15 @@ TEST(QnnOptionTest, SetDlcDir) {
   EXPECT_TRUE(options.GetDlcDir().empty());
 }
 
+TEST(QnnOptionTest, SetGraphTransform) {
+  Options options;
+  options.SetGraphTransform("option1,option2");
+  EXPECT_FALSE(options.GetGraphTransform().empty());
+  EXPECT_EQ(options.GetGraphTransform(), "option1,option2");
+  options.SetGraphTransform("");
+  EXPECT_TRUE(options.GetGraphTransform().empty());
+}
+
 TEST(QnnOptionTest, SetVtcmSize) {
   Options options;
   options.SetVtcmSize(4);
@@ -221,6 +331,31 @@ TEST(QnnOptionTest, SetVtcmSize) {
   EXPECT_EQ(options.GetVtcmSize(), 4);
   options.SetVtcmSize(0);
   EXPECT_EQ(options.GetVtcmSize(), 0);
+}
+
+TEST(QnnOptionTest, SetHtpDeviceId) {
+  Options options;
+  EXPECT_EQ(options.GetHtpDeviceId(), 0);
+  options.SetHtpDeviceId(1);
+  EXPECT_EQ(options.GetHtpDeviceId(), 1);
+  options.SetHtpDeviceId(0);
+  EXPECT_EQ(options.GetHtpDeviceId(), 0);
+}
+
+TEST(QnnOptionTest, SetHtpFileReadMemoryBudgetMB) {
+  Options options;
+  EXPECT_EQ(options.GetHtpFileReadMemoryBudgetMB(), 0);
+  options.SetHtpFileReadMemoryBudgetMB(16);
+  EXPECT_EQ(options.GetHtpFileReadMemoryBudgetMB(), 16);
+  options.SetHtpFileReadMemoryBudgetMB(0);
+  EXPECT_EQ(options.GetHtpFileReadMemoryBudgetMB(), 0);
+}
+
+TEST(QnnOptionTest, HtpContextInitAcceleration) {
+  Options options;
+  EXPECT_FALSE(options.GetHtpContextInitAcceleration());
+  options.SetHtpContextInitAcceleration(true);
+  EXPECT_TRUE(options.GetHtpContextInitAcceleration());
 }
 
 TEST(QnnOptionTest, SetHvxThread) {
@@ -303,6 +438,16 @@ TEST(QnnOptionTest, SetGraphIOTensorMemType) {
             GraphIOTensorMemType::kMemHandle);
 }
 
+TEST(QnnOptionTest, TensorDumpDir) {
+  Options options;
+  EXPECT_TRUE(options.GetTensorDumpDir().empty());
+  options.SetTensorDumpDir("/tmp/tensor_dumps");
+  EXPECT_EQ(options.GetTensorDumpDir(), "/tmp/tensor_dumps");
+  EXPECT_NE(options.Dump().find("/tmp/tensor_dumps"), std::string::npos);
+  options.SetTensorDumpDir("");
+  EXPECT_TRUE(options.GetTensorDumpDir().empty());
+}
+
 TEST(QnnOptionTest, Default) {
   Options options;
   EXPECT_EQ(options.GetLogLevel(), LogLevel::kInfo);
@@ -312,13 +457,27 @@ TEST(QnnOptionTest, Default) {
   EXPECT_FALSE(options.GetEnableWeightSharing());
   EXPECT_TRUE(options.GetUseConvHMX());
   EXPECT_TRUE(options.GetUseFoldReLU());
+  EXPECT_EQ(options.GetOpNameFormat(), OpNameFormat::kBasic);
   EXPECT_EQ(options.GetHtpPPoint(), 0);
+  EXPECT_EQ(options.GetHtpWeightSharingChannelTileSize(), 0);
+  EXPECT_FALSE(options.GetHtpDlbc());
+  EXPECT_FALSE(options.GetHtpDlbcWeights());
   EXPECT_EQ(options.GetHtpPerformanceMode(), HtpPerformanceMode::kDefault);
   EXPECT_EQ(options.GetDspPerformanceMode(), DspPerformanceMode::kDefault);
+  EXPECT_EQ(options.GetHtpPerfCtrlMode(), HtpPerfCtrlMode::kManual);
+  EXPECT_EQ(options.GetHtpPdSession(), HtpPdSession::kUnsigned);
+  EXPECT_EQ(options.GetDspPerfCtrlMode(), DspPerfCtrlMode::kManual);
+  EXPECT_EQ(options.GetDspPdSession(), DspPdSession::kUnsigned);
+  EXPECT_EQ(options.GetDspEncoding(), DspEncoding::kStatic);
   EXPECT_TRUE(options.GetIrJsonDir().empty());
   EXPECT_TRUE(options.GetDlcDir().empty());
+  EXPECT_TRUE(options.GetLpaiPrepareConfig().empty());
+  EXPECT_TRUE(options.GetGraphTransform().empty());
   EXPECT_EQ(options.GetVtcmSize(), 0);
+  EXPECT_EQ(options.GetHtpDeviceId(), 0);
+  EXPECT_FALSE(options.GetHtpContextInitAcceleration());
   EXPECT_EQ(options.GetNumHvxThreads(), 0);
+  EXPECT_EQ(options.GetHtpFileReadMemoryBudgetMB(), 0);
   EXPECT_EQ(options.GetOptimizationLevel(),
             OptimizationLevel::kHtpOptimizeForInferenceO3);
   EXPECT_EQ(options.GetGraphPriority(), GraphPriority::kDefault);
@@ -332,6 +491,106 @@ TEST(QnnOptionTest, Default) {
   EXPECT_TRUE(custom_op_package.target.empty());
   EXPECT_EQ(options.GetGpuPrecision(), GpuPrecision::kFp16);
   EXPECT_EQ(options.GetGpuPerformanceMode(), GpuPerformanceMode::kHigh);
+  EXPECT_EQ(options.GetLpaiTarget(), LpaiTarget::kAdsp);
+  EXPECT_EQ(options.GetLpaiFps(), QNN_LPAI_GRAPH_DEFAULT_FPS);
+  EXPECT_EQ(options.GetLpaiFtrtRatio(), QNN_LPAI_GRAPH_DEFAULT_FTRT_RATIO);
+  EXPECT_EQ(options.GetLpaiClientPerfType(), LpaiClientPerfType::kDefault);
+  EXPECT_EQ(options.GetLpaiCoreAffinityType(), LpaiCoreAffinityType::kDefault);
+  EXPECT_EQ(options.GetLpaiCoreSelection(), 0);
+}
+
+TEST(QnnOptionTest, LpaiOptions) {
+  Options options;
+
+  options.SetLpaiTarget(LpaiTarget::kX86);
+  EXPECT_EQ(options.GetLpaiTarget(), LpaiTarget::kX86);
+
+  options.SetLpaiFps(30);
+  EXPECT_EQ(options.GetLpaiFps(), 30);
+
+  options.SetLpaiFtrtRatio(10);
+  EXPECT_EQ(options.GetLpaiFtrtRatio(), 10);
+
+  options.SetLpaiClientPerfType(LpaiClientPerfType::kRealTime);
+  EXPECT_EQ(options.GetLpaiClientPerfType(), LpaiClientPerfType::kRealTime);
+
+  options.SetLpaiCoreAffinityType(LpaiCoreAffinityType::kHard);
+  EXPECT_EQ(options.GetLpaiCoreAffinityType(), LpaiCoreAffinityType::kHard);
+
+  options.SetLpaiCoreSelection(0x01);
+  EXPECT_EQ(options.GetLpaiCoreSelection(), 0x01u);
+
+  options.SetLpaiPrepareConfig("/tmp/lpai_prepare.json");
+  EXPECT_EQ(options.GetLpaiPrepareConfig(), "/tmp/lpai_prepare.json");
+}
+
+struct SdkVersionTest : public ::testing::Test {
+  const SdkVersion v1_0_0{1, 0, 0};
+  const SdkVersion v1_0_1{1, 0, 1};
+  const SdkVersion v1_1_0{1, 1, 0};
+  const SdkVersion v2_0_0{2, 0, 0};
+};
+
+TEST_F(SdkVersionTest, HandlesEquality) {
+  SdkVersion v1_0_0_copy = v1_0_0;
+  EXPECT_EQ(v1_0_0, v1_0_0_copy);
+  EXPECT_NE(v1_0_0, v1_0_1);
+  EXPECT_NE(v1_0_0, v1_1_0);
+  EXPECT_NE(v1_0_0, v2_0_0);
+
+  EXPECT_TRUE(v1_0_0 == v1_0_0_copy);
+  EXPECT_FALSE(v1_0_0 == v1_0_1);
+
+  EXPECT_TRUE(v1_0_0 != v1_0_1);
+  EXPECT_FALSE(v1_0_0 != v1_0_0_copy);
+}
+
+TEST_F(SdkVersionTest, HandlesLessThan) {
+  EXPECT_LT(v1_0_0, v1_0_1);
+  EXPECT_LT(v1_0_1, v1_1_0);
+  EXPECT_LT(v1_1_0, v2_0_0);
+  EXPECT_FALSE(v1_0_0 < v1_0_0);
+  EXPECT_FALSE(v1_0_1 < v1_0_0);
+}
+
+TEST_F(SdkVersionTest, HandlesGreaterThan) {
+  EXPECT_GT(v1_0_1, v1_0_0);
+  EXPECT_GT(v1_1_0, v1_0_1);
+  EXPECT_GT(v2_0_0, v1_1_0);
+  EXPECT_FALSE(v1_0_0 > v1_0_0);
+  EXPECT_FALSE(v1_0_0 > v1_0_1);
+}
+
+TEST_F(SdkVersionTest, HandlesLessThanOrEqual) {
+  SdkVersion v1_0_0_copy = v1_0_0;
+  EXPECT_LE(v1_0_0, v1_0_0_copy);
+  EXPECT_LE(v1_0_0, v1_0_1);
+  EXPECT_LE(v1_0_1, v1_1_0);
+  EXPECT_LE(v1_1_0, v2_0_0);
+  EXPECT_FALSE(v1_0_1 <= v1_0_0);
+}
+
+TEST_F(SdkVersionTest, HandlesGreaterThanOrEqual) {
+  SdkVersion v1_0_0_copy = v1_0_0;
+  EXPECT_GE(v1_0_0, v1_0_0_copy);
+  EXPECT_GE(v1_0_1, v1_0_0);
+  EXPECT_GE(v1_1_0, v1_0_1);
+  EXPECT_GE(v2_0_0, v1_1_0);
+  EXPECT_FALSE(v1_0_0 >= v1_0_1);
+}
+
+TEST(QnnOptionTest, QnnLibDir) {
+  Options options;
+  EXPECT_EQ(options.GetQnnLibDir(), "");
+  options.SetQnnLibDir("/path/to/qnn/lib");
+  EXPECT_EQ(options.GetQnnLibDir(), "/path/to/qnn/lib");
+}
+
+TEST(QnnOptionTest, DspSkelDir) {
+  Options options;
+  EXPECT_EQ(options.GetDspSkelDir(), "");
+  options.SetDspSkelDir("/path/to/dsp/skel");
+  EXPECT_EQ(options.GetDspSkelDir(), "/path/to/dsp/skel");
 }
 
 }  // namespace

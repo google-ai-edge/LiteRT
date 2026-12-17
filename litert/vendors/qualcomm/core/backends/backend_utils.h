@@ -6,14 +6,38 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>              // NOLINT
+#include <condition_variable>  // NOLINT
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <thread>  // NOLINT
+#include <utility>
 
+#include "QnnTypes.h"  // from @qairt
 #include "absl/types/span.h"  // from @com_google_absl
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
+#include "litert/vendors/qualcomm/core/common.h"
 
 namespace qnn {
+
+inline Qnn_Priority_t GetGraphPriorityValue(GraphPriority graph_priority) {
+  switch (graph_priority) {
+    case GraphPriority::kDefault:
+      return QNN_PRIORITY_DEFAULT;
+    case GraphPriority::kLow:
+      return QNN_PRIORITY_LOW;
+    case GraphPriority::kNormal:
+      return QNN_PRIORITY_NORMAL;
+    case GraphPriority::kNormalHigh:
+      return QNN_PRIORITY_NORMAL_HIGH;
+    case GraphPriority::kHigh:
+      return QNN_PRIORITY_HIGH;
+    default:
+      return QNN_PRIORITY_UNDEFINED;
+  }
+}
 
 struct PowerConfig {
   static constexpr uint32_t kSleepMinLatency = 40;
@@ -39,14 +63,78 @@ void SetNullTermPtrArray(absl::Span<const T> src,
   dst[min_size] = nullptr;
 }
 
-inline std::optional<SocInfo> FindSocInfo(const SnapdragonModel& soc_model) {
-  for (auto i = 0; i < kNumSocInfos; ++i) {
-    if (soc_model == kSocInfos[i].soc_model) {
-      return kSocInfos[i];
+// Serialises async upvote/downvote on a background thread, so Execute() never
+// blocks on the slow FastRPC setPowerConfig() call.
+inline constexpr std::chrono::milliseconds kDownVoteDelayMs{300};
+
+class VotingThread {
+ public:
+  enum class VoteType { kUpVote, kDownVote };
+
+  explicit VotingThread(std::function<void(VoteType)> apply_vote)
+      : apply_vote_(std::move(apply_vote)),
+        thread_(&VotingThread::WorkerLoop, this) {}
+
+  ~VotingThread() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);  // NOLINT
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  VotingThread(const VotingThread&) = delete;
+  VotingThread& operator=(const VotingThread&) = delete;
+  VotingThread(VotingThread&&) = delete;
+  VotingThread& operator=(VotingThread&&) = delete;
+
+  void Enqueue(VoteType vote, bool debounce = false) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);  // NOLINT
+      queue_.push({vote, debounce});
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  struct VoteInfo {
+    VoteType vote;
+    bool debounce;
+  };
+
+  void WorkerLoop() {
+    while (true) {
+      VoteType vote;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);  // NOLINT
+        cv_.wait(lock, [this] { return !queue_.empty() || stop_; });
+        if (stop_ && queue_.empty()) break;
+
+        auto [v, debounce] = queue_.front();
+        queue_.pop();
+
+        // Debounce a downvote: if a new message arrives within the window,
+        // drop this downvote and restart the loop.
+        if (v == VoteType::kDownVote && debounce) {
+          if (cv_.wait_for(lock, kDownVoteDelayMs,
+                           [this] { return !queue_.empty() || stop_; })) {
+            continue;
+          }
+        }
+        vote = v;
+      }  // release lock before the slow apply_vote_ (FastRPC) call
+      apply_vote_(vote);
     }
   }
-  return std::nullopt;
-}
+
+  std::function<void(VoteType)> apply_vote_;
+  std::mutex mutex_;  // NOLINT
+  std::condition_variable cv_;
+  std::queue<VoteInfo> queue_;
+  bool stop_{false};
+  std::thread thread_;
+};
 
 }  // namespace qnn
 

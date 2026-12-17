@@ -26,10 +26,33 @@ limitations under the License.
 namespace litert {
 namespace tensor {
 
-// Performs a reverse topological sort on the graph reachable from the given
+// Order in which `GetExecutionPlan` traverses an operation's inputs.
+enum class ExecutionPlanInputOrder {
+  // Visits `op->inputs` from index `0` to `size - 1`.
+  kForward,
+  // Visits secondary inputs (`op->inputs[1..]`) before `op->inputs[0]` so
+  // backends whose epilogue fusion requires secondary inputs to already be
+  // ready when visiting `inputs[0]`'s producer can link multi-input ops.
+  kReverse,
+};
+
+// Ordering of independent operations in the execution plan.
+enum class ExecutionPlanOrder {
+  kPostOrderDfs,   // Output-driven post-order DFS (default).
+  kCreationOrder,  // Topological sort prioritizing Operation::id().
+};
+
+// Performs a topological sort on the graph reachable from the given
 // output tensors to produce a deterministic execution plan.
 absl::StatusOr<std::vector<const graph::Operation*>> GetExecutionPlan(
-    absl::Span<const TensorHandle> outputs);
+    absl::Span<const TensorHandle> outputs,
+    ExecutionPlanInputOrder input_order = ExecutionPlanInputOrder::kForward,
+    ExecutionPlanOrder order = ExecutionPlanOrder::kPostOrderDfs);
+
+inline absl::StatusOr<std::vector<const graph::Operation*>> GetExecutionPlan(
+    absl::Span<const TensorHandle> outputs, ExecutionPlanOrder order) {
+  return GetExecutionPlan(outputs, ExecutionPlanInputOrder::kForward, order);
+}
 
 }  // namespace tensor
 }  // namespace litert

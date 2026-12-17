@@ -54,16 +54,21 @@ limitations under the License.
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "flatbuffers/vector.h"  // from @flatbuffers
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SwapByteOrder.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"  // from @llvm-project
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/Dialect/Quant/IR/QuantTypes.h"  // from @llvm-project
@@ -78,6 +83,7 @@ limitations under the License.
 #include "mlir/IR/DialectResourceBlobManager.h"  // from @llvm-project  // IWYU pragma: keep
 #include "mlir/IR/Location.h"  // from @llvm-project
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
+#include "mlir/IR/Matchers.h"  // from @llvm-project
 #include "mlir/IR/OpDefinition.h"  // from @llvm-project
 #include "mlir/IR/Operation.h"  // from @llvm-project
 #include "mlir/IR/PatternMatch.h"  // from @llvm-project
@@ -96,6 +102,7 @@ limitations under the License.
 #include "tflite/converter/experimental/remat/metadata_util.h"
 #include "tflite/converter/flatbuffer_operator.h"
 #include "tflite/converter/ir/tfl_ops.h"
+#include "tflite/converter/ir/tfl_types.h"
 #include "tflite/converter/metrics/converter_error_data.pb.h"
 #include "tflite/converter/metrics/error_collector_inst.h"
 #include "tflite/converter/quantization/ir/QuantOps.h"
@@ -107,13 +114,13 @@ limitations under the License.
 #include "tflite/converter/tools/versioning/runtime_version.h"
 #include "tflite/converter/utils/const_tensor_utils.h"
 #include "tflite/converter/utils/control_edges.h"
-#include "tflite/converter/utils/convert_type.h"
 #include "tflite/converter/utils/low_bit_utils.h"
 #include "tflite/converter/utils/metadata_utils.h"
 #include "tflite/converter/utils/mlir_module_utils.h"
 #include "tflite/converter/utils/region_isolation.h"
 #include "tflite/converter/utils/stateful_ops_utils.h"
 #include "tflite/converter/utils/string_utils.h"
+#include "tflite/converter/utils/tf_convert_type.h"
 #include "tflite/converter/version.h"
 #include "tensorflow/compiler/mlir/op_or_arg_name_mapper.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_dialect.h"
@@ -129,6 +136,7 @@ limitations under the License.
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.pb.h"
+#include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/tstring.h"
 #include "tsl/platform/tstring.h"
 
@@ -181,6 +189,11 @@ constexpr size_t kInitialBufferSize = 10240;
 // Flatbuffer fields to be padded to 16 bytes aligned.
 constexpr size_t kFbAlignment = 16;
 
+// Extra trailing bytes to pad after constant tensor buffers to prevent
+// out-of-bounds reads by SIMD kernels (e.g. XNNPACK microkernels require up to
+// 128 bytes on Qualcomm Hexagon DSP).
+constexpr size_t kFbTailPadding = 128;
+
 // Set `isSigned` to false if the `type` is an 8-bit unsigned integer type.
 // Since tflite doesn't support unsigned for other types, returns error if
 // `isSigned` is set to false for other types.
@@ -207,9 +220,13 @@ static StatusOr<tflite::TensorType> GetTFLiteType(Type type,
     return tflite::TensorType_BFLOAT16;
   } else if (type.isF64()) {
     return tflite::TensorType_FLOAT64;
-  } else if (mlir::isa<mlir::TF::StringType>(type)) {
+  } else if (mlir::isa<mlir::Float8E4M3FNType>(type)) {
+    return tflite::TensorType_FLOAT8_E4M3FN;
+  } else if (mlir::isa<mlir::Float8E5M2Type>(type)) {
+    return tflite::TensorType_FLOAT8_E5M2;
+  } else if (mlir::isa<mlir::TF::StringType, mlir::TFL::StringType>(type)) {
     return tflite::TensorType_STRING;
-  } else if (mlir::isa<mlir::TF::Quint8Type>(type)) {
+  } else if (mlir::isa<mlir::TF::Quint8Type, mlir::TFL::Quint8Type>(type)) {
     return tflite::TensorType_UINT8;
   } else if (auto complex_type = mlir::dyn_cast<mlir::ComplexType>(type)) {
     auto ftype = complex_type.getElementType();
@@ -259,9 +276,12 @@ static StatusOr<tflite::TensorType> GetTFLiteType(Type type,
   } else if (auto q_calibrated_type =
                  mlir::dyn_cast<mlir::quant::CalibratedQuantizedType>(type)) {
     return GetTFLiteType(q_calibrated_type.getExpressedType());
-  } else if (mlir::isa<mlir::TF::ResourceType>(type)) {
+  } else if (auto blockwise_type =
+                 mlir::dyn_cast<mlir::TFL::BlockwiseQuantType>(type)) {
+    return GetTFLiteType(blockwise_type.getStorageType());
+  } else if (mlir::isa<mlir::TF::ResourceType, mlir::TFL::ResourceType>(type)) {
     return tflite::TensorType_RESOURCE;
-  } else if (mlir::isa<mlir::TF::VariantType>(type)) {
+  } else if (mlir::isa<mlir::TF::VariantType, mlir::TFL::VariantType>(type)) {
     return tflite::TensorType_VARIANT;
   }
   // TFLite export fills FLOAT32 for unknown data types. Returning an error
@@ -276,16 +296,202 @@ static bool IsConst(Operation* op) {
              mlir::stablehlo::ConstantOp, mlir::vhlo::ConstantOpV1>(op);
 }
 
+static mlir::AsmResourceBlob* GetBlob(
+    mlir::DenseResourceElementsAttr resource_attr) {
+  mlir::AsmResourceBlob* blob = resource_attr.getRawHandle().getBlob();
+  if (!blob && resource_attr.getRawHandle().getResource()) {
+    blob = resource_attr.getRawHandle().getResource()->getBlob();
+  }
+  return blob;
+}
+
+// A blockwise quantization parameter tensor (scales or zero points) serialized
+// for the flatbuffer.
+struct SerializedBlockwiseParams {
+  tflite::TensorType type;
+  std::vector<int32_t> shape;
+  std::string data;
+};
+
+// Reads the elements of `attr` as `APInt`s of the element bit width, expanding
+// splats. Like `DenseElementsAttr`, this expects every element to be stored in
+// a whole number of bytes, e.g. one byte per element for sub-byte types.
+static std::optional<std::vector<llvm::APInt>> ReadElementsAsAPInts(
+    ElementsAttr attr) {
+  auto type = attr.getShapedType();
+  const unsigned bit_width = type.getElementTypeBitWidth();
+  const int64_t num_elements = type.getNumElements();
+  const size_t stride = llvm::divideCeil(bit_width, 8);
+
+  llvm::ArrayRef<char> raw;
+  bool is_splat = false;
+  if (auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+    if (bit_width == 1) return std::nullopt;
+    raw = dense.getRawData();
+    is_splat = dense.isSplat();
+  } else if (auto resource =
+                 mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+    mlir::AsmResourceBlob* blob = GetBlob(resource);
+    if (blob == nullptr) return std::nullopt;
+    raw = blob->getData();
+  } else {
+    return std::nullopt;
+  }
+  const size_t expected_size = is_splat ? stride : stride * num_elements;
+  if (raw.size() < expected_size) return std::nullopt;
+
+  std::vector<llvm::APInt> values;
+  values.reserve(num_elements);
+  for (int64_t i = 0; i < num_elements; ++i) {
+    const char* element = raw.data() + (is_splat ? 0 : i * stride);
+    uint64_t bits = 0;
+    std::memcpy(&bits, element, std::min<size_t>(stride, sizeof(bits)));
+    values.emplace_back(bit_width, bits, /*isSigned=*/false,
+                        /*implicitTrunc=*/true);
+  }
+  return values;
+}
+
+// Serializes the scales of a blockwise quantized tensor. f32, f16 and bf16
+// scales are written as is. Other floating point types, which the TFLite
+// schema has no tensor type for (e.g. f8E8M0FNU), are widened to f32; this is
+// exact since f32 represents all of their values.
+static std::optional<SerializedBlockwiseParams> SerializeBlockwiseScales(
+    ElementsAttr scales) {
+  auto float_type = mlir::dyn_cast<mlir::FloatType>(scales.getElementType());
+  if (!float_type) return std::nullopt;
+  std::optional<std::vector<llvm::APInt>> bits = ReadElementsAsAPInts(scales);
+  if (!bits.has_value()) return std::nullopt;
+
+  SerializedBlockwiseParams params;
+  for (int64_t dim : scales.getShapedType().getShape()) {
+    params.shape.push_back(static_cast<int32_t>(dim));
+  }
+  if (float_type.isF16() || float_type.isBF16()) {
+    params.type = float_type.isF16() ? tflite::TensorType_FLOAT16
+                                     : tflite::TensorType_BFLOAT16;
+    for (const llvm::APInt& value : *bits) {
+      const uint16_t half = static_cast<uint16_t>(value.getZExtValue());
+      params.data.append(reinterpret_cast<const char*>(&half), sizeof(half));
+    }
+    return params;
+  }
+  params.type = tflite::TensorType_FLOAT32;
+  for (const llvm::APInt& value : *bits) {
+    llvm::APFloat scale(float_type.getFloatSemantics(), value);
+    bool loses_info = false;
+    scale.convert(llvm::APFloat::IEEEsingle(),
+                  llvm::APFloat::rmNearestTiesToEven, &loses_info);
+    const float f = scale.convertToFloat();
+    params.data.append(reinterpret_cast<const char*>(&f), sizeof(f));
+  }
+  return params;
+}
+
+// Serializes the zero points of a blockwise quantized tensor: integer zero
+// points as int32 and floating point zero points (e.g. the -0.5 of a grid
+// centered between the integers) as f32.
+static std::optional<SerializedBlockwiseParams> SerializeBlockwiseZeroPoints(
+    ElementsAttr zero_points) {
+  Type element_type = zero_points.getElementType();
+  std::optional<std::vector<llvm::APInt>> bits =
+      ReadElementsAsAPInts(zero_points);
+  if (!bits.has_value()) return std::nullopt;
+
+  SerializedBlockwiseParams params;
+  for (int64_t dim : zero_points.getShapedType().getShape()) {
+    params.shape.push_back(static_cast<int32_t>(dim));
+  }
+  if (auto float_type = mlir::dyn_cast<mlir::FloatType>(element_type)) {
+    params.type = tflite::TensorType_FLOAT32;
+    for (const llvm::APInt& value : *bits) {
+      llvm::APFloat zero_point(float_type.getFloatSemantics(), value);
+      bool loses_info = false;
+      zero_point.convert(llvm::APFloat::IEEEsingle(),
+                         llvm::APFloat::rmNearestTiesToEven, &loses_info);
+      const float f = zero_point.convertToFloat();
+      params.data.append(reinterpret_cast<const char*>(&f), sizeof(f));
+    }
+    return params;
+  }
+  auto int_type = mlir::dyn_cast<mlir::IntegerType>(element_type);
+  if (!int_type) return std::nullopt;
+  params.type = tflite::TensorType_INT32;
+  for (const llvm::APInt& value : *bits) {
+    const int64_t wide =
+        int_type.isUnsigned() ? value.getZExtValue() : value.getSExtValue();
+    if (wide < std::numeric_limits<int32_t>::min() ||
+        wide > std::numeric_limits<int32_t>::max()) {
+      return std::nullopt;
+    }
+    const int32_t zero_point = static_cast<int32_t>(wide);
+    params.data.append(reinterpret_cast<const char*>(&zero_point),
+                       sizeof(zero_point));
+  }
+  return params;
+}
+
+static bool IsBf16ToF32CastOnConstant(Operation* op,
+                                      ElementsAttr* const_attr = nullptr,
+                                      Operation** const_op = nullptr) {
+  auto cast_op = dyn_cast_or_null<mlir::TFL::CastOp>(op);
+  if (!cast_op) return false;
+  Value input = cast_op.getInput();
+  auto in_type = mlir::dyn_cast<mlir::ShapedType>(input.getType());
+  auto out_type = mlir::dyn_cast<mlir::ShapedType>(cast_op.getType());
+  if (!in_type || !out_type || !in_type.hasStaticShape() ||
+      !out_type.hasStaticShape()) {
+    return false;
+  }
+  Type in_elem = in_type.getElementType();
+  Type out_elem = out_type.getElementType();
+  if (!(in_elem.isBF16() || in_elem.isF16()) || !out_elem.isF32()) {
+    return false;
+  }
+  Operation* op_def = input.getDefiningOp();
+  if (!op_def) return false;
+
+  ElementsAttr attr;
+  if (!matchPattern(input, m_Constant(&attr))) {
+    if (auto cst = dyn_cast<tfl::ConstOp>(op_def)) {
+      attr = cst.getValue();
+    } else if (auto cst = dyn_cast<mlir::arith::ConstantOp>(op_def)) {
+      attr = mlir::cast<ElementsAttr>(cst.getValue());
+    } else {
+      return false;
+    }
+  }
+  if (!attr) return false;
+  if (const_attr) *const_attr = attr;
+  if (const_op) *const_op = op_def;
+  return true;
+}
+
+static bool AllUsersAreStreamingCasts(Operation* op) {
+  if (!op || op->use_empty()) return false;
+  for (Value result : op->getResults()) {
+    if (result.use_empty()) return false;
+    for (Operation* user : result.getUsers()) {
+      if (!IsBf16ToF32CastOnConstant(user)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 static bool IsTFResourceOp(Operation* op) {
   for (const auto& operand : op->getOperands()) {
     auto elementType = getElementTypeOrSelf(operand.getType());
-    if (mlir::isa<mlir::TF::ResourceType>(elementType)) {
+    if (mlir::isa<mlir::TF::ResourceType, mlir::TFL::ResourceType>(
+            elementType)) {
       return true;
     }
   }
   for (const auto& result : op->getResults()) {
     auto elementType = getElementTypeOrSelf(result.getType());
-    if (mlir::isa<mlir::TF::ResourceType>(elementType)) {
+    if (mlir::isa<mlir::TF::ResourceType, mlir::TFL::ResourceType>(
+            elementType)) {
       return true;
     }
   }
@@ -446,7 +652,8 @@ static bool IsValidTFLiteMlirModule(ModuleOp module) {
     for (auto arg : bb.getArguments()) {
       if (!HasValidTFLiteType(arg, fn)) {
         auto elementType = getElementTypeOrSelf(arg.getType());
-        if (mlir::isa<mlir::TF::VariantType>(elementType)) {
+        if (mlir::isa<mlir::TF::VariantType, mlir::TFL::VariantType>(
+                elementType)) {
           return fn.emitError(
                      "function argument uses variant type. Currently, the "
                      "variant type is not natively supported in TFLite. Please "
@@ -468,7 +675,8 @@ static bool IsValidTFLiteMlirModule(ModuleOp module) {
         if (mlir::isa<mlir::TFL::ControlType>(result.getType())) continue;
         if (!HasValidTFLiteType(result, inst)) {
           auto elementType = getElementTypeOrSelf(result.getType());
-          if (mlir::isa<mlir::TF::VariantType>(elementType)) {
+          if (mlir::isa<mlir::TF::VariantType, mlir::TFL::VariantType>(
+                  elementType)) {
             return inst.emitError(
                        "operand result uses variant type. Currently, the "
                        "variant type is not natively supported in TFLite. "
@@ -555,10 +763,10 @@ struct SignatureDefData {
   // Note, we are using maps here to make order deterministic
   // for easily testing only.
 
-  // Inputs defined in the signature def mapped to tensor names.
-  std::map<std::string, std::string> inputs;
-  // Outputs defined in the signature def mapped to tensor names.
-  std::map<std::string, std::string> outputs;
+  // Inputs defined in the signature def mapped to tensor index.
+  std::map<std::string, uint32_t> inputs;
+  // Outputs defined in the signature def mapped to tensor index.
+  std::map<std::string, uint32_t> outputs;
   // Signature key.
   std::string signature_key;
   // Subgraph index.
@@ -599,8 +807,22 @@ class ExportBufferStorage {
       return data;
     }
 
+    inline void ReleaseData() {
+      using ResItemT = std::pair<mlir::Attribute, mlir::Operation*>;
+      if constexpr (std::is_same_v<ItemT, ResItemT>) {
+        if (auto res_attr =
+                mlir::dyn_cast_or_null<mlir::DenseResourceElementsAttr>(
+                    item_.first)) {
+          if (auto* blob = GetBlob(res_attr)) {
+            *blob = mlir::AsmResourceBlob();
+          }
+        }
+      }
+    }
+
     uint64_t hash() const { return hash_; }
     uint64_t byte_size_hint() const { return byte_size_hint_; }
+    const ItemT& item() const { return item_; }
 
     ExportBuffer(const ExportBuffer&) = delete;
     ExportBuffer& operator=(const ExportBuffer&) = delete;
@@ -637,6 +859,282 @@ class ExportBufferStorage {
  private:
   // Store pointers to the base class
   absl::flat_hash_map<KeyT, std::unique_ptr<ExportBuffer>> buffers_;
+};
+
+absl::string_view ToAbslStringView(llvm::StringRef ref) {
+  return absl::string_view(ref.data(), ref.size());
+}
+
+// Returns true if `loc` represents a Python traceback frame NameLoc, i.e., a
+// NameLoc whose name is a non-hierarchical function/node identifier (no `/`)
+// and whose immediate child is a FileLineColLoc (as emitted by JAX's
+// traceback_to_location).
+bool IsFrameNameLoc(mlir::Location loc) {
+  auto name_loc = mlir::dyn_cast<mlir::NameLoc>(loc);
+  return name_loc && mlir::isa<mlir::FileLineColLoc>(name_loc.getChildLoc()) &&
+         !name_loc.getName().strref().contains('/');
+}
+
+// Unwraps leading JAX op-type NameLoc wrappers (whose name ends with ':', e.g.
+// "composite:", "pjit:", "dot_general:") so the underlying scope NameLoc is
+// visible.
+mlir::Location StripOpTypeWrappers(mlir::Location loc) {
+  while (auto name_loc = mlir::dyn_cast<mlir::NameLoc>(loc)) {
+    if (IsFrameNameLoc(name_loc)) {
+      break;
+    }
+    llvm::StringRef name = name_loc.getName().strref().split('@').first;
+    if (!name.ends_with(":")) {
+      break;
+    }
+    loc = name_loc.getChildLoc();
+  }
+  return loc;
+}
+
+// Strips JAX's internal `@api.jit def _where` wrapper (`jit(_where)`) when the
+// callee already carries an op name (such as `select_n`), so multiple
+// `jnp.where` calls in the same module scope stay distinct leaf ops rather
+// than grouping into a shared `jit(_where)` sub-scope.
+llvm::StringRef StripInternalJitWrapper(llvm::StringRef caller_scope,
+                                        llvm::StringRef callee_scope) {
+  if (callee_scope.empty()) {
+    return caller_scope;
+  }
+  constexpr llvm::StringLiteral kJitWhere = "jit(_where)";
+  constexpr llvm::StringLiteral kSlashJitWhere = "/jit(_where)";
+  if (caller_scope == kJitWhere) {
+    return llvm::StringRef();
+  }
+  if (caller_scope.ends_with(kSlashJitWhere)) {
+    return caller_scope.drop_back(kSlashJitWhere.size());
+  }
+  return caller_scope;
+}
+
+std::string CombineCallerAndCalleeScopes(llvm::StringRef caller_scope,
+                                         llvm::StringRef callee_scope) {
+  caller_scope = StripInternalJitWrapper(caller_scope, callee_scope);
+  if (caller_scope.empty()) {
+    return std::string(callee_scope);
+  }
+  if (callee_scope.empty() || caller_scope.ends_with(";")) {
+    return std::string(caller_scope);
+  }
+  return absl::StrCat(ToAbslStringView(caller_scope), "/",
+                      ToAbslStringView(callee_scope));
+}
+
+std::string ExtractCallerScope(mlir::Location loc) {
+  loc = StripOpTypeWrappers(loc);
+  if (auto name_loc = mlir::dyn_cast<mlir::NameLoc>(loc)) {
+    if (IsFrameNameLoc(name_loc)) {
+      return "";
+    }
+    return std::string(name_loc.getName().strref().split('@').first);
+  }
+  if (auto call_loc = mlir::dyn_cast<mlir::CallSiteLoc>(loc)) {
+    std::string caller_scope = ExtractCallerScope(call_loc.getCaller());
+    std::string callee_scope = ExtractCallerScope(call_loc.getCallee());
+    return CombineCallerAndCalleeScopes(caller_scope, callee_scope);
+  }
+  return "";
+}
+
+llvm::StringRef GetCompositeReplacementName(mlir::Operation* op) {
+  if (op == nullptr) {
+    return llvm::StringRef();
+  }
+  if (auto vhlo_comp = mlir::dyn_cast<mlir::vhlo::CompositeOpV1>(op)) {
+    if (auto name_attr = mlir::dyn_cast_or_null<mlir::vhlo::StringV1Attr>(
+            vhlo_comp.getName())) {
+      return name_attr.getValue();
+    }
+  }
+  if (auto stablehlo_comp = mlir::dyn_cast<mlir::stablehlo::CompositeOp>(op)) {
+    return stablehlo_comp.getName();
+  }
+  if (auto custom_op = mlir::dyn_cast<mlir::TFL::CustomOp>(op)) {
+    return custom_op.getCustomCode();
+  }
+  return op->getName().stripDialect();
+}
+
+std::string EnrichCompositeScope(llvm::StringRef scope,
+                                 llvm::StringRef composite_name) {
+  if (composite_name.empty()) {
+    return std::string(scope);
+  }
+  constexpr llvm::StringLiteral kComposite = "composite";
+  constexpr llvm::StringLiteral kSlashComposite = "/composite";
+  if (scope == kComposite) {
+    return std::string(composite_name);
+  }
+  if (scope.ends_with(kSlashComposite)) {
+    llvm::StringRef prefix = scope.drop_back(kComposite.size());
+    return absl::StrCat(ToAbslStringView(prefix),
+                        ToAbslStringView(composite_name));
+  }
+  return std::string(scope);
+}
+
+void CollectLeafLocNames(mlir::Location loc,
+                         llvm::StringRef inherited_caller_scope,
+                         llvm::StringRef composite_replacement_name,
+                         llvm::SmallVectorImpl<std::string>& out) {
+  mlir::Location unwrapped = StripOpTypeWrappers(loc);
+  if (auto fused_loc = mlir::dyn_cast<mlir::FusedLoc>(unwrapped)) {
+    for (mlir::Location sub_loc : fused_loc.getLocations()) {
+      CollectLeafLocNames(sub_loc, inherited_caller_scope,
+                          composite_replacement_name, out);
+    }
+    return;
+  }
+  if (auto call_loc = mlir::dyn_cast<mlir::CallSiteLoc>(unwrapped)) {
+    std::string local_caller = ExtractCallerScope(call_loc.getCaller());
+    std::string combined_caller =
+        CombineCallerAndCalleeScopes(inherited_caller_scope, local_caller);
+    CollectLeafLocNames(call_loc.getCallee(), combined_caller,
+                        composite_replacement_name, out);
+    return;
+  }
+  llvm::StringRef leaf_name;
+  if (auto name_loc = mlir::dyn_cast<mlir::NameLoc>(unwrapped)) {
+    leaf_name = name_loc.getName().strref().split('@').first;
+  }
+  std::string combined =
+      CombineCallerAndCalleeScopes(inherited_caller_scope, leaf_name);
+  out.push_back(EnrichCompositeScope(combined, composite_replacement_name));
+}
+
+// Returns true if any `NameLoc` in `loc` contains `;` (the PyTorch
+// hierarchy-delimiter convention emitted by `litert_torch`), so JAX-specific
+// location cleanup leaves PyTorch locations untouched.
+bool HasSemicolonNameLoc(mlir::Location loc) {
+  if (auto name_loc = mlir::dyn_cast<mlir::NameLoc>(loc)) {
+    if (name_loc.getName().strref().contains(';')) {
+      return true;
+    }
+    return HasSemicolonNameLoc(name_loc.getChildLoc());
+  }
+  if (auto call_loc = mlir::dyn_cast<mlir::CallSiteLoc>(loc)) {
+    return HasSemicolonNameLoc(call_loc.getCallee()) ||
+           HasSemicolonNameLoc(call_loc.getCaller());
+  }
+  if (auto fused_loc = mlir::dyn_cast<mlir::FusedLoc>(loc)) {
+    for (mlir::Location sub_loc : fused_loc.getLocations()) {
+      if (HasSemicolonNameLoc(sub_loc)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+llvm::StringRef ExtractDirectoryPrefix(llvm::StringRef name) {
+  size_t last_slash = name.rfind('/');
+  if (last_slash == llvm::StringRef::npos || last_slash == 0) {
+    return llvm::StringRef();
+  }
+  return name.substr(0, last_slash);
+}
+
+// Formats an op or value's `mlir::Location` into a FlatBuffer tensor name
+// without mutating any IR `Location` attributes:
+// - Unwraps JAX op-type `NameLoc` wrappers (e.g. `"composite:"`, `"pjit:"`).
+// - Combines caller and callee scopes across inlined `CallSiteLoc`s (stripping
+//   internal `jit(_where)` wrappers).
+// - Enriches trailing `"composite"` leaf scopes with the op's composite name.
+// - Filters cross-scope CSE outlier locations from `FusedLoc`s.
+std::string GetHierarchicalNameFromLoc(mlir::Location loc,
+                                       mlir::Operation* op) {
+  llvm::SmallVector<std::string, 8> leaf_names;
+  CollectLeafLocNames(loc, /*inherited_caller_scope=*/llvm::StringRef(),
+                      GetCompositeReplacementName(op), leaf_names);
+  bool has_nonempty = llvm::any_of(
+      leaf_names, [](const std::string& name) { return !name.empty(); });
+  if (!has_nonempty) {
+    return "";
+  }
+  if (leaf_names.size() > 1 && !HasSemicolonNameLoc(loc)) {
+    llvm::SmallVector<std::pair<llvm::StringRef, int>, 4> dir_counts;
+    llvm::SmallVector<llvm::StringRef, 8> elem_dirs;
+    elem_dirs.reserve(leaf_names.size());
+    for (const std::string& name : leaf_names) {
+      llvm::StringRef dir = ExtractDirectoryPrefix(name);
+      elem_dirs.push_back(dir);
+      if (dir.empty()) {
+        continue;
+      }
+      auto it = llvm::find_if(
+          dir_counts, [&](const auto& entry) { return entry.first == dir; });
+      if (it != dir_counts.end()) {
+        ++it->second;
+      } else {
+        dir_counts.emplace_back(dir, 1);
+      }
+    }
+    if (dir_counts.size() > 1) {
+      llvm::StringRef primary_dir = dir_counts[0].first;
+      int best_count = dir_counts[0].second;
+      for (size_t i = 1; i < dir_counts.size(); ++i) {
+        if (dir_counts[i].second > best_count) {
+          primary_dir = dir_counts[i].first;
+          best_count = dir_counts[i].second;
+        }
+      }
+      llvm::SmallVector<absl::string_view, 8> kept;
+      for (size_t i = 0; i < leaf_names.size(); ++i) {
+        if (elem_dirs[i] == primary_dir) {
+          kept.push_back(leaf_names[i]);
+        }
+      }
+      if (!kept.empty()) {
+        std::string joined = absl::StrJoin(kept, ";");
+        absl::c_replace(joined, ',', '_');
+        return joined;
+      }
+    }
+  }
+  std::string joined = absl::StrJoin(leaf_names, ";");
+  if (!HasSemicolonNameLoc(loc)) {
+    absl::c_replace(joined, ',', '_');
+  }
+  return joined;
+}
+
+bool ShouldPreserveHierarchicalOutputName(mlir::Value operand,
+                                          llvm::StringRef output_name) {
+  if (output_name.contains('/')) {
+    return false;
+  }
+  mlir::Operation* def_op = operand.getDefiningOp();
+  if (def_op == nullptr || HasSemicolonNameLoc(def_op->getLoc())) {
+    return false;
+  }
+  std::string loc_name = GetHierarchicalNameFromLoc(def_op->getLoc(), def_op);
+  return llvm::StringRef(loc_name).trim().contains('/');
+}
+
+class TfliteOpOrArgLocNameMapper : public tensorflow::OpOrArgLocNameMapper {
+ protected:
+  std::string GetName(tensorflow::OpOrVal op_or_val) override {
+    if (auto* op = llvm::dyn_cast_if_present<mlir::Operation*>(op_or_val)) {
+      std::string name = GetHierarchicalNameFromLoc(op->getLoc(), op);
+      if (!name.empty()) {
+        return name;
+      }
+      return tensorflow::OpOrArgLocNameMapper::GetName(op_or_val);
+    }
+    if (auto val = llvm::dyn_cast_if_present<mlir::Value>(op_or_val)) {
+      std::string name =
+          GetHierarchicalNameFromLoc(val.getLoc(), val.getDefiningOp());
+      if (!name.empty()) {
+        return name;
+      }
+    }
+    return tensorflow::OpOrArgLocNameMapper::GetName(op_or_val);
+  }
 };
 
 // Translates an MLIR module in TFLite dialect to TFLite FlatBuffer.
@@ -710,6 +1208,23 @@ class Translator {
   std::optional<BufferOffset<tflite::Buffer>> BuildBuffer(
       Value value, bool can_be_deduplicated, int& index);
 
+  // Returns a TFLite buffer holding `data`, honoring `use_buffer_offset_`.
+  // `index` is the index the buffer will have in `buffers_`.
+  BufferOffset<tflite::Buffer> BuildBufferFromBytes(std::string data,
+                                                    int index);
+
+  // Builds the tensors holding the scales and zero points of `blockwise_type`
+  // into `side_tensors`, and returns the `QuantizationParameters` referring to
+  // them. The tensor quantized with `blockwise_type` is expected at index
+  // `tensor_index` of the subgraph, and the caller has to append
+  // `side_tensors` right after it. Emits an error at `loc` and returns
+  // std::nullopt if the parameters cannot be serialized.
+  std::optional<BufferOffset<tflite::QuantizationParameters>>
+  BuildBlockwiseQuantizationParameters(
+      mlir::TFL::BlockwiseQuantType blockwise_type, mlir::Location loc,
+      const std::string& tensor_name, int tensor_index,
+      std::vector<BufferOffset<tflite::Tensor>>& side_tensors);
+
   // Builds external buffer and external buffer group from the given value. If
   // the value is not defined by a constant op with external buffer attributes,
   // returns std::nullopt.
@@ -721,9 +1236,11 @@ class Translator {
   std::optional<BufferOffset<tflite::Tensor>> BuildTensorFromType(
       mlir::Type type, const std::string& name);
 
-  // Builds TF::VariantType from the given element type. Returns std::nullopt if
-  // failure. Returns empty vector if the element type is not TF::VariantType or
-  // there is empty TensorType in the TF::VariantType.
+  // Builds the variant subtypes of a TF or TFLite variant element type.
+  // Returns std::nullopt on failure (more than one subtype, an unsupported
+  // subtype element type, or a `!tfl.variant` subtype dimension outside the
+  // int32 range). Returns an empty vector if the element type is not a variant
+  // type or has no subtypes.
   std::optional<std::vector<BufferOffset<tflite::VariantSubType>>>
   BuildTFVariantType(mlir::Type element_type);
 
@@ -820,10 +1337,10 @@ class Translator {
 
   // Returns list of offsets for the passed 'items' in TensorMap structure
   // inside the flatbuffer.
-  // 'items' is a map from tensor name in signatureDef to tensor name in
-  // the subgraph, specified by the 'subgraph_index' argument.
+  // 'items' is a map from tensor name in signatureDef to tensor index in
+  // the subgraph.
   std::vector<BufferOffset<tflite::TensorMap>> GetList(
-      int subgraph_index, const std::map<std::string, std::string>& items);
+      const std::map<std::string, uint32_t>& items);
 
   // Uses the tf.entry_function attribute (if set) to initialize the op to name
   // mapping.
@@ -844,6 +1361,10 @@ class Translator {
   // Append constant and custom op buffers at the end of the flatbuffer and
   // calculate the offsets
   absl::Status AppendBufferData();
+
+  void ReleaseBufferData(
+      ExportBufferStorage<int, std::pair<mlir::Attribute, mlir::Operation*>>::
+          ExportBuffer& buffer);
 
   // Update constant & custom op buffer offsets
   // Return false if fail to update offset
@@ -884,8 +1405,10 @@ class Translator {
       mlir::stablehlo::PadOp pad_op, const std::vector<int32_t>& operands,
       const std::vector<int32_t>& results);
 
-  std::optional<BufferOffset<tflite::Operator>> BuildVhloGatherV1Op(
-      mlir::vhlo::GatherOpV1 gather_op, const std::vector<int32_t>& operands,
+  // Builds STABLEHLO_GATHER from a VHLO GatherOpV1 or GatherOpV2.
+  template <typename GatherOpT>
+  std::optional<BufferOffset<tflite::Operator>> BuildVhloGatherOp(
+      GatherOpT gather_op, const std::vector<int32_t>& operands,
       const std::vector<int32_t>& results,
       mlir::VhloToStablehloTypeConverter& vhlo_type_converter);
 
@@ -894,8 +1417,10 @@ class Translator {
       const std::vector<int32_t>& operands, const std::vector<int32_t>& results,
       std::string op_name);
 
-  std::optional<BufferOffset<tflite::Operator>> BuildVhloScatterV1Op(
-      mlir::vhlo::ScatterOpV1 scatter_op, const std::vector<int32_t>& operands,
+  // Builds STABLEHLO_SCATTER from a VHLO ScatterOpV1 or ScatterOpV2.
+  template <typename ScatterOpT>
+  std::optional<BufferOffset<tflite::Operator>> BuildVhloScatterOp(
+      ScatterOpT scatter_op, const std::vector<int32_t>& operands,
       const std::vector<int32_t>& results,
       mlir::VhloToStablehloTypeConverter& vhlo_type_converter);
 
@@ -946,6 +1471,10 @@ class Translator {
   absl::flat_hash_map<int, absl::flat_hash_map<std::string, int>>
       tensor_index_map_;
 
+  // Stores input and output tensor indices for each subgraph.
+  std::vector<std::vector<int32_t>> subgraph_inputs_;
+  std::vector<std::vector<int32_t>> subgraph_outputs_;
+
   // Maps op name to index of the corresponding OperatorCode in opcodes_ vector.
   absl::flat_hash_map<std::string, uint32_t> opcode_index_map_;
   std::vector<BufferOffset<tflite::OperatorCode>> opcodes_;
@@ -960,16 +1489,14 @@ class Translator {
   absl::flat_hash_map<int, std::pair<uint64_t, uint64_t>> buffer_idx_map_;
   ExportBufferStorage<int, std::pair<mlir::Attribute, mlir::Operation*>>
       const_buffer_storage_;
+  absl::flat_hash_map<mlir::AsmResourceBlob*, int> resource_ref_counts_;
 
-  // Maps custom options data to corresponding node
-  // Key is set to be the list of input tensor indices and list of output tensor
-  // indices
-  // in the idx map, the value is a pair of offset and size
-  absl::flat_hash_map<std::pair<std::vector<int32_t>, std::vector<int32_t>>,
-                      std::pair<uint64_t, uint64_t>>
+  // Maps custom options data to corresponding node.
+  // Keyed by the MLIR custom op; value is the (offset, size) of its large
+  // custom options in the exported buffer.
+  absl::flat_hash_map<mlir::Operation*, std::pair<uint64_t, uint64_t>>
       custom_op_idx_map_;
-  ExportBufferStorage<std::pair<std::vector<int32_t>, std::vector<int32_t>>,
-                      mlir::TFL::ConstBytesAttr>
+  ExportBufferStorage<mlir::Operation*, mlir::TFL::ConstBytesAttr>
       custom_op_buffer_storage_;
 
   // Points to TensorFlow and TFLite dialects, respectively. nullptr if the
@@ -1013,6 +1540,11 @@ class Translator {
   // Decide if we convert stablehlo ops in flatbuffer
   bool convert_stablehlo_ = true;
 
+  // Decide if hierarchical defining-op location names should be preserved on
+  // entry-function output tensors instead of flat `tf.entry_function` output
+  // placeholders.
+  bool preserve_hierarchical_output_names_ = false;
+
   // Decide if the debug metadata is serialized.
   bool serialize_debug_metadata_ = false;
 
@@ -1025,6 +1557,11 @@ class Translator {
   // Map from mlir constant attribute to the buffer index. This is used to
   // deduplicate the buffers in the flatbuffer.
   llvm::DenseMap<mlir::ElementsAttr, int> const_attribute_to_buffer_map_;
+  llvm::DenseMap<mlir::ElementsAttr, int> cast_attribute_to_buffer_map_;
+  // With `use_buffer_offset_`, maps the physical fingerprint of a constant's
+  // data and type to its buffer index, to dedupe distinct attributes holding
+  // identical data.
+  absl::flat_hash_map<uint64_t, int> physical_hash_to_buffer_map_;
 
   // Map subgraph name to its debug metadata index and all of its operations'
   // debug metadata indexes. It is built during debug metadata creation, and is
@@ -1103,12 +1640,93 @@ Translator::BuildExternalBuffer(mlir::Value value,
   return external_buffer;
 }
 
+static uint64_t GetPhysicalBufferHash(mlir::ElementsAttr attr) {
+  if (auto resource_attr =
+          mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+    mlir::AsmResourceBlob* blob = GetBlob(resource_attr);
+    uint64_t h = 0;
+    if (blob && !blob->getData().empty()) {
+      h = llvm::xxh3_64bits(
+          reinterpret_cast<const uint8_t*>(blob->getData().data()),
+          blob->getData().size());
+    } else {
+      h = llvm::hash_value(resource_attr.getRawHandle().getKey().str());
+    }
+    return llvm::hash_combine(h, mlir::hash_value(resource_attr.getType()));
+  }
+  return mlir::hash_value(attr);
+}
+
+static int GetLowBitWidth(tflite::TensorType type) {
+  switch (type) {
+    case tflite::TensorType_INT4:
+    case tflite::TensorType_UINT4:
+      return 4;
+    case tflite::TensorType_INT2:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+static absl::Status PackLowBitElementsAttr(
+    mlir::Attribute attr, int bit_width,
+    absl::FunctionRef<absl::Status(absl::string_view)> apply) {
+  std::optional<absl::string_view> raw_data;
+  size_t num_elements = 0;
+
+  if (auto res_attr = mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+    if (auto* blob = GetBlob(res_attr); blob && !blob->getData().empty()) {
+      raw_data = absl::string_view(
+          reinterpret_cast<const char*>(blob->getData().data()),
+          blob->getData().size());
+      num_elements = res_attr.getNumElements();
+    }
+  } else if (auto dense_attr = mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+    if (!dense_attr.isSplat() && !dense_attr.getRawData().empty()) {
+      raw_data = absl::string_view(dense_attr.getRawData().data(),
+                                   dense_attr.getRawData().size());
+      num_elements = dense_attr.getNumElements();
+    }
+  }
+
+  // 1. Raw byte buffer path (Resource blobs or DenseElementsAttr)
+  if (raw_data.has_value()) {
+    if (raw_data->size() == num_elements) {
+      if (bit_width == 4) {
+        return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/4>(*raw_data,
+                                                                   apply);
+      } else if (bit_width == 2) {
+        return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/2>(*raw_data,
+                                                                   apply);
+      }
+    }
+    return apply(*raw_data);
+  }
+
+  // 2. Fallback for splat DenseElementsAttr (e.g., dense<3> : tensor<128xi4>)
+  if (auto dense_attr = mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+    if (bit_width == 4) {
+      return tflite::StreamPackLowBitValues</*kBitWidth=*/4>(
+          dense_attr.getValues<mlir::APInt>(), apply);
+    } else if (bit_width == 2) {
+      return tflite::StreamPackLowBitValues</*kBitWidth=*/2>(
+          dense_attr.getValues<mlir::APInt>(), apply);
+    }
+  }
+
+  return apply(absl::string_view());
+}
+
 std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
     mlir::Value value, bool can_be_deduplicated, int& index) {
   can_be_deduplicated = can_be_deduplicated && !disable_buffer_deduping_;
   auto inst = value.getDefiningOp();
   ElementsAttr attr;
-  if (auto cst = dyn_cast<mlir::arith::ConstantOp>(inst)) {
+  bool is_streaming_cast = false;
+  if (IsBf16ToF32CastOnConstant(inst, &attr)) {
+    is_streaming_cast = true;
+  } else if (auto cst = dyn_cast<mlir::arith::ConstantOp>(inst)) {
     // arith::ConstantOp have ElementAttr at this point due to validation of the
     // TFLite module.
     attr = mlir::cast<ElementsAttr>(cst.getValue());
@@ -1135,13 +1753,59 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
     return empty_buffer_;
   }
 
+  // Buffer fingerprint used to dedupe payloads written at buffer offsets. See
+  // the comment at its use below.
+  std::optional<uint64_t> physical_hash;
+  if (use_buffer_offset_) {
+    physical_hash = GetPhysicalBufferHash(attr);
+    if (is_streaming_cast) {
+      physical_hash = llvm::hash_combine(*physical_hash, 0xbf16f32);
+    }
+  }
+
+  auto type = mlir::cast<TensorType>(value.getType());
+
+  // Constants of the TFLite element types are serialized by the default
+  // applier below. Reject unsupported storage here, since errors returned by
+  // the applier don't fail the export in all modes.
+  if (mlir::isa<mlir::TFL::StringType>(type.getElementType()) &&
+      !mlir::isa<mlir::DenseStringElementsAttr>(attr)) {
+    inst->emitError("unsupported storage for a !tfl.string constant");
+    return std::nullopt;
+  }
+  if (mlir::isa<mlir::TFL::Quint8Type>(type.getElementType())) {
+    auto res_attr = mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr);
+    mlir::AsmResourceBlob* blob = res_attr ? GetBlob(res_attr) : nullptr;
+    if (!blob ||
+        blob->getData().size() != static_cast<size_t>(type.getNumElements())) {
+      inst->emitError("unsupported storage for a !tfl.quint8 constant");
+      return std::nullopt;
+    }
+  }
+
   if (can_be_deduplicated) {
-    if (const_attribute_to_buffer_map_.find(attr) !=
-        const_attribute_to_buffer_map_.end()) {
-      index = const_attribute_to_buffer_map_[attr];
+    auto& dedup_map = is_streaming_cast ? cast_attribute_to_buffer_map_
+                                        : const_attribute_to_buffer_map_;
+    if (dedup_map.find(attr) != dedup_map.end()) {
+      index = dedup_map[attr];
       return empty_buffer_;
     }
-    const_attribute_to_buffer_map_[attr] = index;
+    if (physical_hash.has_value()) {
+      // Distinct attributes can hold identical data, e.g. the same weight
+      // materialized separately in each signature. Their payloads are written
+      // once at a shared offset (see AppendBufferData); also share the buffer
+      // index so that consumers keying on it (e.g. quantizers) see one weight
+      // rather than aliased copies.
+      uint64_t key = llvm::hash_combine(*physical_hash, mlir::hash_value(type));
+      auto [it, inserted] =
+          physical_hash_to_buffer_map_.try_emplace(key, index);
+      if (!inserted) {
+        index = it->second;
+        dedup_map[attr] = index;
+        return empty_buffer_;
+      }
+    }
+    dedup_map[attr] = index;
   }
 
   tflite::FlatbufferExportAttributeBufferApplier applier = nullptr;
@@ -1150,132 +1814,262 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
   // trouble calling ConvertToTensor(). For now, extract the tensor data from
   // ElementsAttr directly in this and read type from tflite::TensorType instead
   // of tensorflow::DataType.
-  auto type = mlir::cast<TensorType>(value.getType());
   tflite::TensorType tflite_element_type =
       GetTFLiteType(type.getElementType()).value();
 
-  // Default appliers
-  if (tflite_element_type == tflite::TensorType_INT4 ||
-      tflite_element_type == tflite::TensorType_UINT4 ||
-      tflite_element_type == tflite::TensorType_INT2) {
+  if (is_streaming_cast) {
+    auto cast_in_type = mlir::cast<mlir::ShapedType>(attr.getType());
+    Type cast_in_elem = cast_in_type.getElementType();
+    size_t num_elements = cast_in_type.getNumElements();
+
     applier =
-        [tflite_element_type](
+        [cast_in_elem, num_elements](
             const std::pair<mlir::Attribute, mlir::Operation*>& attr_and_inst,
-            auto apply) {
-          auto attr = mlir::cast<mlir::DenseElementsAttr>(attr_and_inst.first);
-          bool is_8bit_raw_data =
-              !attr.isSplat() &&
-              attr.getNumElements() == attr.getRawData().size();
-          bool is_4bit_data = tflite_element_type == tflite::TensorType_INT4 ||
-                              tflite_element_type == tflite::TensorType_UINT4;
+            auto apply) -> absl::Status {
+      auto [attr_, inst_] = attr_and_inst;
+      auto attr = mlir::cast<ElementsAttr>(attr_);
 
-          if (is_8bit_raw_data) {
-            if (is_4bit_data) {
-              return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/4>(
-                  attr.getRawData(), apply);
-            } else {
-              return tflite::StreamPackLowBitValues8Bit</*kBitWidth=*/2>(
-                  attr.getRawData(), apply);
-            }
-          } else {
-            if (is_4bit_data) {
-              return tflite::StreamPackLowBitValues</*kBitWidth=*/4>(
-                  attr.getValues<mlir::APInt>(), apply);
-            } else {
-              return tflite::StreamPackLowBitValues</*kBitWidth=*/2>(
-                  attr.getValues<mlir::APInt>(), apply);
-            }
+      if (num_elements == 0) {
+        return absl::OkStatus();
+      }
+
+      const char* raw_src = nullptr;
+      bool is_splat = false;
+      if (auto res_attr =
+              mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+        mlir::AsmResourceBlob* blob = GetBlob(res_attr);
+        if (blob) {
+          raw_src = reinterpret_cast<const char*>(blob->getData().data());
+          if (blob->getData().size() < num_elements * 2) {
+            return absl::InternalError(
+                "Blob data size smaller than expected elements");
           }
-        };
+        }
+      } else if (auto dense_attr =
+                     mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+        raw_src = dense_attr.getRawData().data();
+        is_splat = dense_attr.isSplat();
+        if (!is_splat && dense_attr.getRawData().size() < num_elements * 2) {
+          return absl::InternalError(
+              "Dense data size smaller than expected elements");
+        }
+      }
+
+      if (!raw_src) {
+        return absl::InternalError("Failed to get raw data for streaming cast");
+      }
+
+      constexpr size_t kChunkSize = 65536;
+
+      if (is_splat) {
+        uint16_t b = *reinterpret_cast<const uint16_t*>(raw_src);
+        float val;
+        if (cast_in_elem.isBF16()) {
+          uint32_t u32 = static_cast<uint32_t>(b) << 16;
+          std::memcpy(&val, &u32, sizeof(float));
+        } else {
+          val = llvm::APFloat(llvm::APFloat::IEEEhalf(), llvm::APInt(16, b))
+                    .convertToFloat();
+        }
+        std::vector<float> chunk(kChunkSize, val);
+        for (size_t offset = 0; offset < num_elements; offset += kChunkSize) {
+          size_t current_chunk = std::min(kChunkSize, num_elements - offset);
+          auto status = apply(
+              absl::string_view(reinterpret_cast<const char*>(chunk.data()),
+                                current_chunk * sizeof(float)));
+          if (!status.ok()) return status;
+        }
+        return absl::OkStatus();
+      }
+
+      std::vector<float> chunk(kChunkSize);
+      const uint16_t* in = reinterpret_cast<const uint16_t*>(raw_src);
+
+      if (cast_in_elem.isBF16()) {
+        for (size_t offset = 0; offset < num_elements; offset += kChunkSize) {
+          size_t current_chunk = std::min(kChunkSize, num_elements - offset);
+          for (size_t i = 0; i < current_chunk; ++i) {
+            uint16_t b = in[offset + i];
+            uint32_t u32 = static_cast<uint32_t>(b) << 16;
+            std::memcpy(&chunk[i], &u32, sizeof(float));
+          }
+          auto status = apply(
+              absl::string_view(reinterpret_cast<const char*>(chunk.data()),
+                                current_chunk * sizeof(float)));
+          if (!status.ok()) return status;
+        }
+      } else if (cast_in_elem.isF16()) {
+        for (size_t offset = 0; offset < num_elements; offset += kChunkSize) {
+          size_t current_chunk = std::min(kChunkSize, num_elements - offset);
+          for (size_t i = 0; i < current_chunk; ++i) {
+            chunk[i] = llvm::APFloat(llvm::APFloat::IEEEhalf(),
+                                     llvm::APInt(16, in[offset + i]))
+                           .convertToFloat();
+          }
+          auto status = apply(
+              absl::string_view(reinterpret_cast<const char*>(chunk.data()),
+                                current_chunk * sizeof(float)));
+          if (!status.ok()) return status;
+        }
+      } else {
+        return absl::InvalidArgumentError(
+            "Unsupported streaming cast input type");
+      }
+
+      return absl::OkStatus();
+    };
   } else {
-    applier =
-        [](const std::pair<mlir::Attribute, mlir::Operation*>& attr_and_inst,
-           auto apply) {
-          auto [attr_, inst] = attr_and_inst;
-          auto attr = mlir::cast<ElementsAttr>(attr_);
-          auto shaped_type = mlir::dyn_cast<mlir::ShapedType>(attr.getType());
+    // Default appliers
+    int low_bit_width = GetLowBitWidth(tflite_element_type);
+    if (low_bit_width > 0) {
+      applier =
+          [low_bit_width](
+              const std::pair<mlir::Attribute, mlir::Operation*>& attr_and_inst,
+              auto apply) {
+            return PackLowBitElementsAttr(attr_and_inst.first, low_bit_width,
+                                          apply);
+          };
+    } else {
+      applier =
+          [](const std::pair<mlir::Attribute, mlir::Operation*>& attr_and_inst,
+             auto apply) {
+            auto [attr_, inst] = attr_and_inst;
+            auto attr = mlir::cast<ElementsAttr>(attr_);
+            auto shaped_type = mlir::dyn_cast<mlir::ShapedType>(attr.getType());
 
-          // Optimization Path for Numeric Dtypes (f32, i32, etc.)
-          // Flatbuffer requires little endian for numeric types. If the host
-          // is big endian, rely on the TensorFlow path below to reverse the
-          // byte order.
-          if (llvm::sys::IsLittleEndianHost && shaped_type &&
-              shaped_type.getElementType().isIntOrFloat()) {
-            int64_t expected_size = mlir::TFL::GetSizeInBytes(shaped_type);
+            // Optimization Path for Numeric Dtypes (f32, i32, etc.)
+            // Flatbuffer requires little endian for numeric types. If the host
+            // is big endian, rely on the TensorFlow path below to reverse the
+            // byte order.
+            if (llvm::sys::IsLittleEndianHost && shaped_type &&
+                (shaped_type.getElementType().isIntOrFloat() ||
+                 mlir::isa<mlir::quant::QuantizedType>(
+                     shaped_type.getElementType()))) {
+              int64_t expected_size = mlir::TFL::GetSizeInBytes(shaped_type);
 
-            // DenseElementsAttr
-            if (auto dense_attr =
-                    mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
-              // Only use the optimization if it's not a single-value (Splat)
-              // and the raw memory matches the logical dimensions exactly.
-              if (!dense_attr.isSplat() &&
-                  dense_attr.getRawData().size() == expected_size) {
-                return apply(absl::string_view(dense_attr.getRawData().data(),
-                                               dense_attr.getRawData().size()));
+              // DenseElementsAttr
+              if (auto dense_attr =
+                      mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+                // Only use the optimization if it's not a single-value (Splat)
+                // and the raw memory matches the logical dimensions exactly.
+                if (!dense_attr.isSplat() &&
+                    dense_attr.getRawData().size() == expected_size) {
+                  return apply(
+                      absl::string_view(dense_attr.getRawData().data(),
+                                        dense_attr.getRawData().size()));
+                }
               }
-            }
 
-            // DenseResourceElementsAttr
-            if (auto res_attr =
-                    mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
-              if (auto blob =
-                      res_attr.getRawHandle().getResource()->getBlob()) {
-                auto data = blob->getData();
-                if (data.size() == expected_size) {
+              // DenseResourceElementsAttr
+              if (auto res_attr =
+                      mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+                mlir::AsmResourceBlob* blob = GetBlob(res_attr);
+                if (blob && blob->getData().size() == expected_size) {
                   return apply(absl::string_view(
-                      reinterpret_cast<const char*>(data.data()), data.size()));
+                      reinterpret_cast<const char*>(blob->getData().data()),
+                      blob->getData().size()));
                 }
               }
             }
-          }
 
-          // Fallback Path: use TensorFlow's conversion for compatibility.
-          auto tensor = std::make_unique<tensorflow::Tensor>();
-          auto status = tensorflow::ConvertToTensor(attr, tensor.get());
-
-          if (!status.ok()) {
-            std::string error_message =
-                "failed to convert value attribute to tensor with error: " +
-                status.ToString();
-            inst->emitError(Twine(error_message));
-            return absl::InvalidArgumentError(error_message);
-          }
-
-          // TensorFlow and TensorFlow Lite use different string encoding
-          // formats. Convert to TensorFlow Lite format is it's a constant
-          // string tensor.
-          if (tensor->dtype() == tensorflow::DT_STRING) {
-            ::mlir::TFL::SimpleDynamicBuffer dynamic_buffer;
-            auto flat = tensor->flat<::tensorflow::tstring>();
-            for (int i = 0; i < flat.size(); ++i) {
-              const auto& str = flat(i);
-              if (!dynamic_buffer.AddString(str.c_str(), str.length())) {
+            // The TFLite element types aren't known to TensorFlow's
+            // conversion below, so serialize their constants directly.
+            if (shaped_type && mlir::isa<mlir::TFL::StringType>(
+                                   shaped_type.getElementType())) {
+              auto string_attr =
+                  mlir::dyn_cast<mlir::DenseStringElementsAttr>(attr);
+              if (!string_attr) {
                 std::string error_message =
-                    "failed to add string to dynamic buffer with error: " +
-                    status.ToString();
+                    "unsupported storage for a !tfl.string constant";
                 inst->emitError(Twine(error_message));
                 return absl::InvalidArgumentError(error_message);
               }
+              ::mlir::TFL::SimpleDynamicBuffer dynamic_buffer;
+              for (llvm::StringRef str :
+                   string_attr.getValues<llvm::StringRef>()) {
+                if (!dynamic_buffer.AddString(str.data(), str.size())) {
+                  std::string error_message =
+                      "failed to add string to dynamic buffer";
+                  inst->emitError(Twine(error_message));
+                  return absl::InvalidArgumentError(error_message);
+                }
+              }
+              char* tensor_buffer;
+              int bytes = dynamic_buffer.WriteToBuffer(&tensor_buffer);
+              auto apply_result =
+                  apply(absl::string_view(tensor_buffer, bytes));
+              free(tensor_buffer);
+              return apply_result;
+            }
+            if (shaped_type && mlir::isa<mlir::TFL::Quint8Type>(
+                                   shaped_type.getElementType())) {
+              // quint8 is stored like uint8: one byte per element.
+              if (auto res_attr =
+                      mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+                mlir::AsmResourceBlob* blob = GetBlob(res_attr);
+                if (blob &&
+                    blob->getData().size() ==
+                        static_cast<size_t>(shaped_type.getNumElements())) {
+                  return apply(absl::string_view(
+                      reinterpret_cast<const char*>(blob->getData().data()),
+                      blob->getData().size()));
+                }
+              }
+              std::string error_message =
+                  "unsupported storage for a !tfl.quint8 constant";
+              inst->emitError(Twine(error_message));
+              return absl::InvalidArgumentError(error_message);
             }
 
-            char* tensor_buffer;
-            int bytes = dynamic_buffer.WriteToBuffer(&tensor_buffer);
-            auto apply_result = apply(absl::string_view(tensor_buffer, bytes));
-            free(tensor_buffer);
+            // Fallback Path: use TensorFlow's conversion for compatibility.
+            auto tensor = std::make_unique<tensorflow::Tensor>();
+            auto status = tensorflow::ConvertToTensor(attr, tensor.get());
 
-            return apply_result;
-          } else {
-            return apply(tensor->tensor_data());
-          }
-        };
-  }
+            if (!status.ok()) {
+              std::string error_message =
+                  "failed to convert value attribute to tensor with error: " +
+                  status.ToString();
+              inst->emitError(Twine(error_message));
+              return absl::InvalidArgumentError(error_message);
+            }
 
-  // Try to get custom appliers
-  for (auto& factory : attribute_buffer_applier_factories_) {
-    auto applier_or = factory(attr, inst);
-    if (applier_or.has_value()) {
-      applier = std::move(applier_or.value());
-      break;
+            // TensorFlow and TensorFlow Lite use different string encoding
+            // formats. Convert to TensorFlow Lite format is it's a constant
+            // string tensor.
+            if (tensor->dtype() == tensorflow::DT_STRING) {
+              ::mlir::TFL::SimpleDynamicBuffer dynamic_buffer;
+              auto flat = tensor->flat<::tensorflow::tstring>();
+              for (int i = 0; i < flat.size(); ++i) {
+                const auto& str = flat(i);
+                if (!dynamic_buffer.AddString(str.c_str(), str.length())) {
+                  std::string error_message =
+                      "failed to add string to dynamic buffer with error: " +
+                      status.ToString();
+                  inst->emitError(Twine(error_message));
+                  return absl::InvalidArgumentError(error_message);
+                }
+              }
+
+              char* tensor_buffer;
+              int bytes = dynamic_buffer.WriteToBuffer(&tensor_buffer);
+              auto apply_result =
+                  apply(absl::string_view(tensor_buffer, bytes));
+              free(tensor_buffer);
+
+              return apply_result;
+            } else {
+              return apply(tensor->tensor_data());
+            }
+          };
+    }
+
+    // Try to get custom appliers
+    for (auto& factory : attribute_buffer_applier_factories_) {
+      auto applier_or = factory(attr, inst);
+      if (applier_or.has_value()) {
+        applier = std::move(applier_or.value());
+        break;
+      }
     }
   }
 
@@ -1289,7 +2083,7 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
     // consts of the same value are held in different attribute types).
     const_buffer_storage_.Insert(
         index, std::make_pair(attr, inst), std::move(applier),
-        /*hash=*/mlir::hash_value(attr),
+        /*hash=*/*physical_hash,
         /*byte_size_hint=*/mlir::TFL::GetSizeInBytes(type));
     return tflite::CreateBuffer(builder_, 0, 1, 1);
   } else {
@@ -1299,15 +2093,95 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
                             /*hash=*/0);
 
     std::string buffer_data = buffer.GetData();
-    if (custom_option_alignment_.has_value()) {
-      builder_.ForceVectorAlignment(buffer_data.size(), sizeof(uint8_t),
-                                    custom_option_alignment_.value());
-    }
+    builder_.ForceVectorAlignment(
+        buffer_data.size(), sizeof(uint8_t),
+        custom_option_alignment_.value_or(kFbAlignment));
+    ReleaseBufferData(buffer);
     return tflite::CreateBuffer(
         builder_, builder_.CreateVector(
                       reinterpret_cast<const uint8_t*>(buffer_data.data()),
                       buffer_data.size()));
   }
+}
+
+BufferOffset<tflite::Buffer> Translator::BuildBufferFromBytes(std::string data,
+                                                              int index) {
+  if (use_buffer_offset_) {
+    auto shared_data = std::make_shared<const std::string>(std::move(data));
+    const uint64_t hash = llvm::hash_value(
+        llvm::StringRef(shared_data->data(), shared_data->size()));
+    const uint64_t size = shared_data->size();
+    const_buffer_storage_.Insert(
+        index, std::make_pair(mlir::Attribute(), nullptr),
+        [shared_data](const std::pair<mlir::Attribute, mlir::Operation*>&,
+                      auto apply) { return apply(*shared_data); },
+        hash, size);
+    return tflite::CreateBuffer(builder_, 0, 1, 1);
+  }
+  builder_.ForceVectorAlignment(
+      data.size(), sizeof(uint8_t),
+      custom_option_alignment_.value_or(kFbAlignment));
+  return tflite::CreateBuffer(
+      builder_,
+      builder_.CreateVector(reinterpret_cast<const uint8_t*>(data.data()),
+                            data.size()));
+}
+
+std::optional<BufferOffset<tflite::QuantizationParameters>>
+Translator::BuildBlockwiseQuantizationParameters(
+    mlir::TFL::BlockwiseQuantType blockwise_type, mlir::Location loc,
+    const std::string& tensor_name, int tensor_index,
+    std::vector<BufferOffset<tflite::Tensor>>& side_tensors) {
+  // Builds a constant tensor (and its buffer) holding `params`, and returns its
+  // index in the subgraph.
+  auto add_params_tensor = [&](const SerializedBlockwiseParams& params,
+                               absl::string_view suffix) -> int32_t {
+    const int32_t index =
+        tensor_index + 1 + static_cast<int32_t>(side_tensors.size());
+    const int buffer_index = buffers_.size();
+    buffers_.push_back(BuildBufferFromBytes(params.data, buffer_index));
+    side_tensors.push_back(tflite::CreateTensor(
+        builder_, builder_.CreateVector(params.shape), params.type,
+        buffer_index, builder_.CreateString(absl::StrCat(tensor_name, suffix)),
+        /*quantization=*/0, /*is_variable=*/false, /*sparsity=*/0,
+        /*shape_signature=*/0, /*has_rank=*/true));
+    return index;
+  };
+
+  std::optional<SerializedBlockwiseParams> scales =
+      SerializeBlockwiseScales(blockwise_type.getScales());
+  if (!scales.has_value()) {
+    mlir::emitError(loc,
+                    "failed to serialize the scales of blockwise quantized "
+                    "type ")
+        << blockwise_type;
+    return std::nullopt;
+  }
+  const int32_t scales_index = add_params_tensor(*scales, "_scales");
+
+  // -1 marks an absent zero point tensor, meaning a zero point of 0.
+  int32_t zero_points_index = -1;
+  if (ElementsAttr zero_points_attr = blockwise_type.getZeroPoints()) {
+    std::optional<SerializedBlockwiseParams> zero_points =
+        SerializeBlockwiseZeroPoints(zero_points_attr);
+    if (!zero_points.has_value()) {
+      mlir::emitError(loc,
+                      "failed to serialize the zero points of blockwise "
+                      "quantized type ")
+          << blockwise_type;
+      return std::nullopt;
+    }
+    zero_points_index = add_params_tensor(*zero_points, "_zero_points");
+  }
+
+  std::vector<int32_t> block_shape(blockwise_type.getBlockShape().begin(),
+                                   blockwise_type.getBlockShape().end());
+  auto details = tflite::CreateBlockwiseQuantization(
+      builder_, scales_index, zero_points_index, /*block_size=*/0,
+      builder_.CreateVector(block_shape));
+  return tflite::CreateQuantizationParameters(
+      builder_, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
+      tflite::QuantizationDetails_BlockwiseQuantization, details.Union());
 }
 
 int32_t Translator::UnnamedRegionToSubgraph(
@@ -1343,30 +2217,49 @@ int Translator::GetOperatorDebugMetadataIndex(Operation* inst) {
 std::optional<std::vector<BufferOffset<tflite::VariantSubType>>>
 Translator::BuildTFVariantType(mlir::Type element_type) {
   std::vector<BufferOffset<tflite::VariantSubType>> variant_params;
-  auto variant_type = mlir::dyn_cast<mlir::TF::VariantType>(element_type);
-  if (!variant_type) {
+  llvm::ArrayRef<mlir::TensorType> subtypes;
+  if (auto variant_type = mlir::dyn_cast<mlir::TF::VariantType>(element_type)) {
+    subtypes = variant_type.getSubtypes();
+  } else if (auto tfl_variant_type =
+                 mlir::dyn_cast<mlir::TFL::VariantType>(element_type)) {
+    subtypes = tfl_variant_type.getSubtypes();
+  } else {
     return variant_params;
   }
 
-  // We only support up to one nested type in tf_type.variant_type.
-  if (variant_type.getSubtypes().size() > 1) {
+  // We only support up to one nested type in the variant type.
+  if (subtypes.size() > 1) {
     return std::nullopt;
   }
-  if (variant_type.getSubtypes().empty()) {
+  if (subtypes.empty()) {
     return variant_params;
   }
-  mlir::TensorType tensor_type = variant_type.getSubtypes().front();
-  tflite::TensorType tflite_element_type =
-      GetTFLiteType(tensor_type.getElementType()).value();
+  mlir::TensorType tensor_type = subtypes.front();
+  absl::StatusOr<tflite::TensorType> tflite_element_type =
+      GetTFLiteType(tensor_type.getElementType());
+  if (!tflite_element_type.ok()) {
+    return std::nullopt;
+  }
   std::vector<int32_t> shape;
   if (tensor_type.hasRank()) {
     llvm::ArrayRef<int64_t> shape_ref = tensor_type.getShape();
-    shape = std::vector<int32_t>(shape_ref.begin(), shape_ref.end());
+    if (mlir::isa<mlir::TFL::VariantType>(element_type)) {
+      // Dynamic dimensions are written as -1.
+      for (int64_t dim : shape_ref) {
+        if (dim > std::numeric_limits<int32_t>::max()) return std::nullopt;
+        shape.push_back(
+            mlir::ShapedType::isDynamic(dim) ? -1 : static_cast<int32_t>(dim));
+      }
+    } else {
+      // Kept as is for the TF variant type so that the TF converter output is
+      // unchanged (a dynamic dimension, kDynamic, truncates to 0 here).
+      shape = std::vector<int32_t>(shape_ref.begin(), shape_ref.end());
+    }
   }
 
-  variant_params.push_back(
-      tflite::CreateVariantSubType(builder_, builder_.CreateVector(shape),
-                                   tflite_element_type, tensor_type.hasRank()));
+  variant_params.push_back(tflite::CreateVariantSubType(
+      builder_, builder_.CreateVector(shape), *tflite_element_type,
+      tensor_type.hasRank()));
   return variant_params;
 }
 
@@ -1491,6 +2384,8 @@ std::optional<BufferOffset<tflite::Tensor>> Translator::BuildTensor(
   std::optional<std::vector<BufferOffset<tflite::VariantSubType>>>
       variant_params = BuildTFVariantType(element_type);
   if (!variant_params.has_value()) {
+    emitError(value.getLoc(), "unsupported variant subtypes in ")
+        << element_type;
     return std::nullopt;
   }
 
@@ -1733,8 +2628,7 @@ BufferOffset<tflite::Operator> Translator::BuildNumericVerifyOperator(
 BufferOffset<tflite::Operator> Translator::BuildCustomOperator(
     Operation* inst, mlir::TFL::CustomOp op,
     const std::vector<int32_t>& operands, const std::vector<int32_t>& results) {
-  ExportBufferStorage<std::pair<std::vector<int32_t>, std::vector<int32_t>>,
-                      mlir::TFL::ConstBytesAttr>::ExportBuffer
+  ExportBufferStorage<mlir::Operation*, mlir::TFL::ConstBytesAttr>::ExportBuffer
       export_buffer(
           op.getCustomOption(),
           [](const mlir::TFL::ConstBytesAttr& attr, auto apply) {
@@ -1747,7 +2641,7 @@ BufferOffset<tflite::Operator> Translator::BuildCustomOperator(
       GetOpcodeIndex(op.getCustomCode().str(), tflite::BuiltinOperator_CUSTOM);
   if (use_buffer_offset_) {
     custom_op_buffer_storage_.Insert(
-        std::make_pair(operands, results),
+        inst,
         std::make_unique<decltype(export_buffer)>(std::move(export_buffer)));
     return tflite::CreateOperator(
         builder_, opcode_index, builder_.CreateVector(operands),
@@ -1900,39 +2794,35 @@ uint32_t Translator::GetOpcodeIndex(const std::string& op_name,
 
 void CreateFlexbufferVector(
     const std::unique_ptr<flexbuffers::Builder>& flex_builder,
-    std::string& name, const mlir::Attribute& attr) {
-  auto start = flex_builder->StartVector(name.c_str());
+    std::optional<absl::string_view> key, const mlir::Attribute& attr) {
+  auto start = key.has_value()
+                   ? flex_builder->StartVector(std::string(*key).c_str())
+                   : flex_builder->StartVector();
   auto array = mlir::cast<mlir::vhlo::ArrayV1Attr>(attr).getValue();
 
   for (int i = 0; i < array.size(); i++) {
     if (llvm::isa<mlir::BoolAttr>(array[i])) {
-      flex_builder->Bool(name.c_str(),
-                         mlir::cast<mlir::BoolAttr>(array[i]).getValue());
-    } else if (llvm::isa<mlir::StringAttr>(attr)) {
+      flex_builder->Bool(mlir::cast<mlir::BoolAttr>(array[i]).getValue());
+    } else if (llvm::isa<mlir::StringAttr>(array[i])) {
       flex_builder->String(
-          name.c_str(),
           mlir::cast<mlir::StringAttr>(array[i]).getValue().str());
     } else if (llvm::isa<mlir::vhlo::BooleanV1Attr>(array[i])) {
       flex_builder->Bool(
-          name.c_str(),
           mlir::cast<mlir::vhlo::BooleanV1Attr>(array[i]).getValue());
     } else if (llvm::isa<mlir::vhlo::StringV1Attr>(array[i])) {
       flex_builder->String(
-          name.c_str(),
           mlir::cast<mlir::vhlo::StringV1Attr>(array[i]).getValue().str());
     } else if (llvm::isa<mlir::vhlo::IntegerV1Attr>(array[i])) {
-      flex_builder->Int(name.c_str(),
-                        mlir::cast<mlir::vhlo::IntegerV1Attr>(array[i])
+      flex_builder->Int(mlir::cast<mlir::vhlo::IntegerV1Attr>(array[i])
                             .getValue()
                             .getSExtValue());
     } else if (llvm::isa<mlir::vhlo::FloatV1Attr>(array[i])) {
-      flex_builder->Float(name.c_str(),
-                          mlir::cast<mlir::vhlo::FloatV1Attr>(array[i])
+      flex_builder->Float(mlir::cast<mlir::vhlo::FloatV1Attr>(array[i])
                               .getValue()
                               .convertToFloat());
 
     } else if (llvm::isa<mlir::vhlo::ArrayV1Attr>(array[i])) {
-      CreateFlexbufferVector(flex_builder, name, array[i]);
+      CreateFlexbufferVector(flex_builder, std::nullopt, array[i]);
     }
   }
 
@@ -2304,10 +3194,31 @@ std::optional<BufferOffset<tflite::Operator>> Translator::BuildStablehloPadOp(
       tflite::BuiltinOptions2_StablehloPadOptions, pad_option.Union());
 }
 
-std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloGatherV1Op(
-    mlir::vhlo::GatherOpV1 gather_op, const std::vector<int32_t>& operands,
+// Returns true if `attr` is a VHLO tensor attribute with no elements, e.g. the
+// unused batching dims of a VHLO GatherOpV2 / ScatterOpV2.
+static bool IsEmptyVhloTensorAttr(
+    mlir::Attribute attr,
+    mlir::VhloToStablehloTypeConverter& vhlo_type_converter) {
+  return mlir::GetVector<int64_t>(mlir::cast<mlir::vhlo::TensorV1Attr>(attr),
+                                  vhlo_type_converter)
+      .empty();
+}
+
+template <typename GatherOpT>
+std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloGatherOp(
+    GatherOpT gather_op, const std::vector<int32_t>& operands,
     const std::vector<int32_t>& results,
     mlir::VhloToStablehloTypeConverter& vhlo_type_converter) {
+  if constexpr (std::is_same_v<GatherOpT, mlir::vhlo::GatherOpV2>) {
+    if (!IsEmptyVhloTensorAttr(gather_op.getOperandBatchingDims(),
+                               vhlo_type_converter) ||
+        !IsEmptyVhloTensorAttr(gather_op.getStartIndicesBatchingDims(),
+                               vhlo_type_converter)) {
+      gather_op.emitError(
+          "stablehlo.gather with batching dims is not supported");
+      return std::nullopt;
+    }
+  }
   std::string op_name =
       gather_op.getOperation()->getName().getStringRef().str();
   uint32_t opcode_index =
@@ -2347,10 +3258,21 @@ std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloGatherV1Op(
       GetOperatorDebugMetadataIndex(gather_op.getOperation()));
 }
 
-std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloScatterV1Op(
-    mlir::vhlo::ScatterOpV1 scatter_op, const std::vector<int32_t>& operands,
+template <typename ScatterOpT>
+std::optional<BufferOffset<tflite::Operator>> Translator::BuildVhloScatterOp(
+    ScatterOpT scatter_op, const std::vector<int32_t>& operands,
     const std::vector<int32_t>& results,
     mlir::VhloToStablehloTypeConverter& vhlo_type_converter) {
+  if constexpr (std::is_same_v<ScatterOpT, mlir::vhlo::ScatterOpV2>) {
+    if (!IsEmptyVhloTensorAttr(scatter_op.getInputBatchingDims(),
+                               vhlo_type_converter) ||
+        !IsEmptyVhloTensorAttr(scatter_op.getScatterIndicesBatchingDims(),
+                               vhlo_type_converter)) {
+      scatter_op.emitError(
+          "stablehlo.scatter with batching dims is not supported");
+      return std::nullopt;
+    }
+  }
   std::string op_name =
       scatter_op.getOperation()->getName().getStringRef().str();
   uint32_t opcode_index =
@@ -2658,16 +3580,22 @@ std::optional<BufferOffset<tflite::Operator>> Translator::BuildOperator(
     }
 
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::ScatterOpV1>(inst)) {
-      return BuildVhloScatterV1Op(vhlo_op, operands, results,
-                                  vhlo_type_converter);
+      return BuildVhloScatterOp(vhlo_op, operands, results,
+                                vhlo_type_converter);
+    }
+    if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::ScatterOpV2>(inst)) {
+      return BuildVhloScatterOp(vhlo_op, operands, results,
+                                vhlo_type_converter);
     }
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::RngBitGeneratorOpV1>(inst)) {
       return BuildVhloRngBitGeneratorV1Op(vhlo_op, operands, results,
                                           vhlo_type_converter);
     }
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::GatherOpV1>(inst)) {
-      return BuildVhloGatherV1Op(vhlo_op, operands, results,
-                                 vhlo_type_converter);
+      return BuildVhloGatherOp(vhlo_op, operands, results, vhlo_type_converter);
+    }
+    if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::GatherOpV2>(inst)) {
+      return BuildVhloGatherOp(vhlo_op, operands, results, vhlo_type_converter);
     }
     if (auto vhlo_op = llvm::dyn_cast<mlir::vhlo::AddOpV1>(inst)) {
       return BuildStablehloOperatorwithoutOptions(
@@ -3388,7 +4316,12 @@ void Translator::InitializeNamesFromAttribute(FuncOp fn, bool* has_input_attr) {
       return;
     }
     for (const auto& it : llvm::enumerate(term->getOperands())) {
-      name_mapper_.InitOpName(it.value(), output_names[it.index()].trim());
+      llvm::StringRef output_name = output_names[it.index()].trim();
+      if (preserve_hierarchical_output_names_ &&
+          ShouldPreserveHierarchicalOutputName(it.value(), output_name)) {
+        continue;
+      }
+      name_mapper_.InitOpName(it.value(), output_name);
     }
   }
 }
@@ -3494,10 +4427,23 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
       buffers_.push_back(empty_buffer_);
     }
 
+    // Blockwise quantization parameters live in tensors of their own, placed
+    // right after the tensor they quantize.
+    std::vector<BufferOffset<tflite::Tensor>> blockwise_param_tensors;
+    if (auto blockwise_type = mlir::dyn_cast<mlir::TFL::BlockwiseQuantType>(
+            getElementTypeOrSelf(value.getType()))) {
+      quant_parameters = BuildBlockwiseQuantizationParameters(
+          blockwise_type, value.getLoc(), tensor_name, tensors.size(),
+          blockwise_param_tensors);
+      if (!quant_parameters.has_value()) return false;
+    }
+
     auto tensor_or = BuildTensor(value, tensor_name, buffer_index,
                                  external_buffer_id, quant_parameters);
     if (!tensor_or) return false;
     tensors.push_back(*tensor_or);
+    tensors.insert(tensors.end(), blockwise_param_tensors.begin(),
+                   blockwise_param_tensors.end());
 
     return true;
   };
@@ -3538,6 +4484,11 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
             llvm::dyn_cast<mlir::quantfork::StatisticsOp>(inst)) {
       continue;
     }
+
+    // Skip constant ops whose only uses are streaming casts to f32. Their data
+    // will be converted directly into f32 during the export of the cast ops.
+    if (IsConst(&inst) && AllUsersAreStreamingCasts(&inst)) continue;
+
     std::vector<int32_t> intermediates;
     // Build intermediate tensors for tfl.lstm and insert these tensors into
     // flatbuffer.
@@ -3565,7 +4516,15 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
     }
 
     for (auto val : inst.getResults()) {
-      std::string tensor_name = UniqueName(val);
+      std::string tensor_name;
+      Operation* const_op = nullptr;
+      if (IsBf16ToF32CastOnConstant(&inst, nullptr, &const_op) && const_op &&
+          const_op->getNumResults() > 0) {
+        tensor_name = UniqueName(const_op->getResult(0));
+      }
+      if (tensor_name.empty()) {
+        tensor_name = UniqueName(val);
+      }
       // For "tfl.numeric_verify" op, the name is used to find out the
       // original activation tensor rather than its own unique name in the
       // visualization or debugging tools.
@@ -3582,7 +4541,7 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
     }
 
     // Skip constant ops as they don't represent a TFLite operator.
-    if (IsConst(&inst)) continue;
+    if (IsConst(&inst) || IsBf16ToF32CastOnConstant(&inst)) continue;
 
     // Fetch operand and result tensor indices.
     std::vector<int32_t> results;
@@ -3640,6 +4599,12 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
   for (auto result : bb.getTerminator()->getOperands()) {
     outputs.push_back(tensor_index_map[result]);
   }
+  if (index >= subgraph_inputs_.size()) {
+    subgraph_inputs_.resize(index + 1);
+    subgraph_outputs_.resize(index + 1);
+  }
+  subgraph_inputs_[index] = inputs;
+  subgraph_outputs_[index] = outputs;
   for (const auto& [from, to] : control_edges) {
     for (int what : {from, to}) {
       if (operation_index_to_operator_index.count(what) == 0) {
@@ -3668,6 +4633,7 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
 BufferOffset<tflite::Metadata> Translator::BuildMetadata(StringRef name,
                                                          StringRef content) {
   auto buffer_index = buffers_.size();
+  builder_.ForceVectorAlignment(content.size(), sizeof(uint8_t), kFbAlignment);
   auto buffer_data = builder_.CreateVector(
       reinterpret_cast<const uint8_t*>(content.data()), content.size());
   buffers_.push_back(tflite::CreateBuffer(builder_, buffer_data));
@@ -3987,7 +4953,9 @@ std::vector<std::string> GetStringsFromDictionaryAttr(
 
 std::vector<SignatureDefData> BuildSignaturedef(
     FuncOp main_op, const std::string& saved_model_tag,
-    const uint32_t subgraph_index, tensorflow::OpOrArgNameMapper& name_mapper) {
+    const uint32_t subgraph_index,
+    const std::vector<int32_t>& input_tensor_indices,
+    const std::vector<int32_t>& output_tensor_indices) {
   static const char kEntryFunctionAttributes[] = "tf.entry_function";
 
   // Fetch inputs and outputs from the signature.
@@ -4050,14 +5018,10 @@ std::vector<SignatureDefData> BuildSignaturedef(
   // We create vector of size 1 as TFLite now supports only 1 signatureDef.
   std::vector<SignatureDefData> result(1);
   for (int i = 0; i < input_names.size(); ++i) {
-    result[0].inputs[sig_def_inputs[i]] = input_names[i].str();
+    result[0].inputs[sig_def_inputs[i]] = input_tensor_indices[i];
   }
   for (int i = 0; i < output_names.size(); ++i) {
-    // Fetch the name from the actual operand and not rely on names from
-    // outputs as deduping can make them invalid after conversion.
-    auto& operand = term->getOpOperand(i);
-    auto unique_name = std::string(name_mapper.GetUniqueName(operand.get()));
-    result[0].outputs[sig_def_outputs[i]] = unique_name;
+    result[0].outputs[sig_def_outputs[i]] = output_tensor_indices[i];
   }
   if (auto name_attr = mlir::dyn_cast_or_null<StringAttr>(exported_name[0]))
     result[0].signature_key = name_attr.getValue().str();
@@ -4066,14 +5030,13 @@ std::vector<SignatureDefData> BuildSignaturedef(
 }
 
 std::vector<BufferOffset<tflite::TensorMap>> Translator::GetList(
-    const int subgraph_index, const std::map<std::string, std::string>& items) {
+    const std::map<std::string, uint32_t>& items) {
   std::vector<BufferOffset<tflite::TensorMap>> result;
   for (const auto& item : items) {
     auto name_buf = builder_.CreateString(item.first);
     tflite::TensorMapBuilder tensor_map_builder(builder_);
     tensor_map_builder.add_name(name_buf);
-    tensor_map_builder.add_tensor_index(
-        tensor_index_map_[subgraph_index][item.second]);
+    tensor_map_builder.add_tensor_index(item.second);
     result.push_back(tensor_map_builder.Finish());
   }
   return result;
@@ -4083,14 +5046,9 @@ std::optional<VectorBufferOffset<BufferOffset<tflite::SignatureDef>>>
 Translator::CreateSignatureDefs(
     const std::vector<SignatureDefData>& signature_defs) {
   std::vector<BufferOffset<tflite::SignatureDef>> signature_defs_buffer;
-  // When we export each function in the module op, intentionally, we export
-  // the entry functions at the beginning of the subgraph list and the
-  // subgraph_index is the index in entry functions and at the same, is the
-  // index in the subgraph list.
-  int subgraph_index = 0;
   for (const auto& signature_def_data : signature_defs) {
-    auto inputs = GetList(subgraph_index, signature_def_data.inputs);
-    auto outputs = GetList(subgraph_index, signature_def_data.outputs);
+    auto inputs = GetList(signature_def_data.inputs);
+    auto outputs = GetList(signature_def_data.outputs);
     auto inputs_buf = builder_.CreateVector(inputs);
     auto outputs_buf = builder_.CreateVector(outputs);
     auto signature_key_buf =
@@ -4101,7 +5059,6 @@ Translator::CreateSignatureDefs(
     sig_def_builder.add_signature_key(signature_key_buf);
     sig_def_builder.add_subgraph_index(signature_def_data.subgraph_index);
     signature_defs_buffer.push_back(sig_def_builder.Finish());
-    ++subgraph_index;
   }
 
   return builder_.CreateVector(signature_defs_buffer);
@@ -4138,15 +5095,12 @@ constexpr absl::string_view kFlatbufferSizeLimitExceededError =
 absl::Status Translator::Translate(
     ModuleOp module, const tflite::FlatbufferExportOptions& options,
     llvm::raw_pwrite_stream& export_stream) {
-  OpOrArgNameMapper* op_or_arg_name_mapper = options.op_or_arg_name_mapper;
-  OpOrArgLocNameMapper default_op_or_arg_name_mapper;
-  if (!op_or_arg_name_mapper) {
-    op_or_arg_name_mapper = &default_op_or_arg_name_mapper;
-  }
   if (!UpdateEntryFunction(module)) {
+    LOG(ERROR) << "No entry function found in the module.";
     return absl::InvalidArgumentError("No entry function found.");
   }
   if (!IsValidTFLiteMlirModule(module)) {
+    LOG(ERROR) << "Invalid TFLite MLIR module.";
     return absl::InvalidArgumentError("Invalid TFLite MLIR module.");
   }
 
@@ -4164,12 +5118,18 @@ absl::Status Translator::Translate(
   }
 
   auto translate = [&]() {
+    TfliteOpOrArgLocNameMapper default_op_or_arg_name_mapper;
+    OpOrArgNameMapper* op_or_arg_name_mapper =
+        options.op_or_arg_name_mapper ? options.op_or_arg_name_mapper
+                                      : &default_op_or_arg_name_mapper;
     Translator translator(module, export_stream, converter_flags,
                           options.saved_model_tags, op_or_arg_name_mapper,
                           options.metadata, options.custom_option_alignment,
                           options.disable_buffer_deduping,
                           options.attribute_buffer_applier_factories);
     translator.convert_stablehlo_ = options.serialize_stablehlo_ops;
+    translator.preserve_hierarchical_output_names_ =
+        (options.op_or_arg_name_mapper == nullptr);
     return translator.TranslateInternal();
   };
 
@@ -4281,10 +5241,11 @@ absl::Status Translator::TranslateInternal() {
         GetOpsSummary(flex_ops_, /*summary_title=*/"Flex");
     LOG(WARNING) << "TFLite interpreter needs to link Flex delegate in order "
                     "to run the model since it contains the following Select TF"
-                    "op(s):\n"
+                    " op(s):\n"
                  << flex_ops_summary
                  << "\nSee instructions: "
-                    "https://www.tensorflow.org/lite/guide/ops_select";
+                    "https://developers.google.com/edge/litert/conversion/"
+                    "tensorflow/ops_select";
   }
 
   if (!custom_ops_.empty()) {
@@ -4294,7 +5255,8 @@ absl::Status Translator::TranslateInternal() {
                     "implementation(s):\n"
                  << custom_ops_summary
                  << "\nSee instructions: "
-                    "https://www.tensorflow.org/lite/guide/ops_custom";
+                    "https://developers.google.com/edge/litert/conversion/"
+                    "tensorflow/ops_custom";
   }
 
   if (first_failed_func != -1) {
@@ -4308,13 +5270,15 @@ absl::Status Translator::TranslateInternal() {
           "\nSome ops are not supported by the native TFLite runtime, you "
           "can "
           "enable TF kernels fallback using TF Select. See instructions: "
-          "https://www.tensorflow.org/lite/guide/ops_select \n" +
+          "https://developers.google.com/edge/litert/conversion/"
+          "tensorflow/ops_select \n" +
           failed_flex_ops_summary + "\n";
     if (!failed_custom_ops_.empty())
       err +=
           "\nSome ops in the model are custom ops, "
           "See instructions to implement "
-          "custom ops: https://www.tensorflow.org/lite/guide/ops_custom \n" +
+          "custom ops: https://developers.google.com/edge/litert/conversion/"
+          "tensorflow/ops_custom \n" +
           failed_custom_ops_summary + "\n";
 
     auto& failed_region = named_regions[first_failed_func];
@@ -4369,7 +5333,8 @@ absl::Status Translator::TranslateInternal() {
   for (auto fn : entry_functions) {
     auto signature_defs = BuildSignaturedef(
         fn, saved_model_tags_.empty() ? "" : *saved_model_tags_.begin(),
-        subgraph_index, name_mapper_);
+        subgraph_index, subgraph_inputs_[subgraph_index],
+        subgraph_outputs_[subgraph_index]);
     for (const auto& signature_def : signature_defs) {
       signature_defs_vec.push_back(signature_def);
     }
@@ -4420,11 +5385,39 @@ absl::Status Translator::TranslateInternal() {
         reinterpret_cast<const char*>(builder_.GetBufferPointer()),
         builder_.GetSize(), /*offset=*/0);
   } else {
+    // When use_buffer_offset_ is false (the default for models under 2GB,
+    // whereas large models like LLMs enable `--use_buffer_offset` to append
+    // buffers at the end), all tensor buffers are stored inline inside the
+    // FlatBuffer builder. In this mode, buffers near the end of the FlatBuffer
+    // may lack trailing bytes before the file boundary. We write the
+    // FlatBuffer directly to the stream and append trailing zeros to ensure
+    // that the last tensor buffer has sufficient trailing padding for SIMD
+    // kernels (e.g. XNNPACK) when memory-mapped.
     export_stream_.get().write(
         reinterpret_cast<const char*>(builder_.GetBufferPointer()),
         builder_.GetSize());
+    export_stream_.get().write_zeros(kFbTailPadding);
   }
   return absl::OkStatus();
+}
+
+void Translator::ReleaseBufferData(
+    ExportBufferStorage<int, std::pair<mlir::Attribute, mlir::Operation*>>::
+        ExportBuffer& buffer) {
+  if (auto res_attr = mlir::dyn_cast_or_null<mlir::DenseResourceElementsAttr>(
+          buffer.item().first)) {
+    if (auto* blob = GetBlob(res_attr)) {
+      auto it = resource_ref_counts_.find(blob);
+      if (it != resource_ref_counts_.end()) {
+        if (--it->second <= 0) {
+          *blob = mlir::AsmResourceBlob();
+          resource_ref_counts_.erase(it);
+        }
+        return;
+      }
+    }
+  }
+  buffer.ReleaseData();
 }
 
 absl::Status Translator::AppendBufferData() {
@@ -4433,9 +5426,16 @@ absl::Status Translator::AppendBufferData() {
   // Reserve extra space for the buffer data. The pessimistic estimation is to
   // account for the worst-case padding of 32 bytes for each buffer.
   uint64_t estimated_buffer_size = 0;
+  resource_ref_counts_.clear();
   for (const auto& [_, buffer] : const_buffer_storage_.buffers()) {
     estimated_buffer_size += buffer->byte_size_hint();
     estimated_buffer_size += 32;  // worst case padding
+    if (auto res_attr = mlir::dyn_cast_or_null<mlir::DenseResourceElementsAttr>(
+            buffer->item().first)) {
+      if (auto* blob = GetBlob(res_attr)) {
+        resource_ref_counts_[blob]++;
+      }
+    }
   }
   for (const auto& [_, buffer] : custom_op_buffer_storage_.buffers()) {
     estimated_buffer_size += buffer->byte_size_hint();
@@ -4447,6 +5447,7 @@ absl::Status Translator::AppendBufferData() {
   for (const auto& [index, buffer] : const_buffer_storage_.buffers()) {
     uint64_t hash = buffer->hash();
     if (hashcode_to_pos.find(hash) == hashcode_to_pos.end()) {
+      export_stream_.get().write_zeros(kFbAlignment - offset() % kFbAlignment);
       int64_t size = 0;
       int64_t buffer_offset = offset();
       auto status = buffer->ApplyData([this, &size](absl::string_view data) {
@@ -4459,13 +5460,13 @@ absl::Status Translator::AppendBufferData() {
       }
       hashcode_to_pos[hash] = std::make_pair(buffer_offset, size);
       buffer_idx_map_[index] = std::make_pair(buffer_offset, size);
+      ReleaseBufferData(*buffer);
     } else {
       // only update offset/index.
       buffer_idx_map_[index] = hashcode_to_pos[hash];
+      ReleaseBufferData(*buffer);
     }
   }
-  // pad 16 bytes for the last buffer for XNNPack
-  export_stream_.get().write_zeros(16);
 
   // pad to be 16 bytes aligned
   export_stream_.get().write_zeros(kFbAlignment - offset() % kFbAlignment);
@@ -4491,6 +5492,9 @@ absl::Status Translator::AppendBufferData() {
     custom_op_idx_map_[key] = std::make_pair(buffer_offset, size);
   }
 
+  // Pad trailing bytes for the last tensor buffer for SIMD/XNNPack kernels
+  export_stream_.get().write_zeros(kFbTailPadding);
+
   // pad to be 16 bytes aligned
   export_stream_.get().write_zeros(kFbAlignment - offset() % kFbAlignment);
 
@@ -4512,35 +5516,37 @@ bool Translator::UpdateBufferOffsets(tflite::Model* mutable_model) {
     return ret;
   }
 
+  size_t updated_custom_ops = 0;
   auto mutable_subgraphs = mutable_model->mutable_subgraphs();
-  for (auto msubgraph : *mutable_subgraphs) {
+  for (uint32_t sg_idx = 0; sg_idx < mutable_subgraphs->size(); ++sg_idx) {
+    if (sg_idx >= subgraph_op_inst_map_.size()) {
+      ret = false;
+      break;
+    }
+    auto msubgraph = mutable_subgraphs->GetMutableObject(sg_idx);
     auto operators = msubgraph->mutable_operators();
-    for (auto op : *operators) {
+    for (uint32_t op_idx = 0; op_idx < operators->size(); ++op_idx) {
+      if (op_idx >= subgraph_op_inst_map_[sg_idx].size()) {
+        ret = false;
+        break;
+      }
+      auto op = operators->GetMutableObject(op_idx);
       auto opcode_idx = op->opcode_index();
       auto opcodes = mutable_model->operator_codes();
       auto opcode = (*opcodes)[opcode_idx]->builtin_code();
       if (opcode == tflite::BuiltinOperator_CUSTOM) {
-        std::vector<int32_t> inputs(op->inputs()->begin(), op->inputs()->end());
-        std::vector<int32_t> outputs(op->outputs()->begin(),
-                                     op->outputs()->end());
-        for (auto& custom_op : custom_op_idx_map_) {
-          std::vector<int32_t> key_inputs = custom_op.first.first;
-          std::vector<int32_t> key_outputs = custom_op.first.second;
-          // TODO(b/287306548): we need more rigorous check to make sure the
-          // node we're updating is the right one for now we're just ensuring
-          // they have the same number of input, output and first output is
-          // the same
-          if (key_inputs.size() == inputs.size() &&
-              key_outputs.size() == outputs.size() &&
-              key_outputs[0] == outputs[0]) {
-            ret &=
-                op->mutate_large_custom_options_offset(custom_op.second.first);
-            ret &=
-                op->mutate_large_custom_options_size(custom_op.second.second);
-          }
+        if (auto it =
+                custom_op_idx_map_.find(subgraph_op_inst_map_[sg_idx][op_idx]);
+            it != custom_op_idx_map_.end()) {
+          ret &= op->mutate_large_custom_options_offset(it->second.first);
+          ret &= op->mutate_large_custom_options_size(it->second.second);
+          ++updated_custom_ops;
         }
       }
     }
+  }
+  if (updated_custom_ops < custom_op_idx_map_.size()) {
+    ret = false;
   }
   if (!ret) LOG(ERROR) << "failed to update custom op offsets\n";
 
@@ -4721,6 +5727,7 @@ bool MlirToFlatBufferTranslateFunction(mlir::ModuleOp module,
   }
 
   if (!status.ok()) {
+    LOG(ERROR) << "Flatbuffer export failed: " << status.message();
     return false;
   }
   serialized_flatbuffer->assign(buffer.data(), buffer.size());

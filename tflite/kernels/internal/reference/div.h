@@ -16,6 +16,8 @@ limitations under the License.
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_DIV_H_
 
 #include <algorithm>
+#include <limits>
+#include <type_traits>
 
 #include "tflite/kernels/internal/common.h"
 #include "tflite/kernels/internal/reference/broadcast_loop.h"
@@ -61,14 +63,17 @@ inline void DivElementwise(int size, const ArithmeticParams& params,
     int recip_shift;
     const int32_t input2_inv = GetReciprocal(input2_val, 31, &recip_shift);
     const int headroom = CountLeadingSignBits(input1_val);
-    const int32_t unscaled_quotient =
-        MultiplyByQuantizedMultiplierGreaterThanOne(input1_val, input2_inv,
-                                                    headroom);
     const int total_shift = params.output_shift - recip_shift - headroom;
-    const int32_t unclamped_result =
-        params.output_offset +
-        MultiplyByQuantizedMultiplierSmallerThanOneExp(
-            unscaled_quotient, params.output_multiplier, total_shift);
+    int32_t scaled_quotient = 0;
+    // For shifts below -31, the scaled quotient rounds to zero.
+    if (total_shift >= -31) {
+      const int32_t unscaled_quotient =
+          MultiplyByQuantizedMultiplierGreaterThanOne(input1_val, input2_inv,
+                                                      headroom);
+      scaled_quotient = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          unscaled_quotient, params.output_multiplier, total_shift);
+    }
+    const int32_t unclamped_result = params.output_offset + scaled_quotient;
     const int32_t clamped_output =
         std::min(params.quantized_activation_max,
                  std::max(params.quantized_activation_min, unclamped_result));
@@ -120,35 +125,37 @@ inline void BroadcastDivSlowQuantized(
     T* output_data) {
   DivCheckArithmeticParams<T>(params);
 
-  ForEachBroadcastedElement(
-      unextended_input1_shape, unextended_input2_shape, unextended_output_shape,
-      [&](int output_index, int input1_index, int input2_index) {
-        int32_t input1_val = params.input1_offset + input1_data[input1_index];
-        int32_t input2_val = params.input2_offset + input2_data[input2_index];
-        TFLITE_DCHECK_NE(input2_val, 0);
-        if (input2_val < 0) {
-          // Invert signs to avoid a negative input2_val as input2_inv needs to
-          // be positive to be used as multiplier of
-          // MultiplyByQuantizedMultiplier.
-          input1_val = -input1_val;
-          input2_val = -input2_val;
-        }
-        int recip_shift;
-        const int32_t input2_inv = GetReciprocal(input2_val, 31, &recip_shift);
-        const int headroom = CountLeadingSignBits(input1_val);
-        const int32_t unscaled_quotient =
-            MultiplyByQuantizedMultiplierGreaterThanOne(input1_val, input2_inv,
-                                                        headroom);
-        const int total_shift = params.output_shift - recip_shift - headroom;
-        const int32_t unclamped_result =
-            params.output_offset +
-            MultiplyByQuantizedMultiplierSmallerThanOneExp(
-                unscaled_quotient, params.output_multiplier, total_shift);
-        const int32_t clamped_output = std::min(
-            params.quantized_activation_max,
-            std::max(params.quantized_activation_min, unclamped_result));
-        output_data[output_index] = static_cast<T>(clamped_output);
-      });
+  auto op = [&params](T a, T b) {
+    int32_t input1_val = params.input1_offset + a;
+    int32_t input2_val = params.input2_offset + b;
+    TFLITE_DCHECK_NE(input2_val, 0);
+    if (input2_val < 0) {
+      input1_val = -input1_val;
+      input2_val = -input2_val;
+    }
+    int recip_shift;
+    const int32_t input2_inv = GetReciprocal(input2_val, 31, &recip_shift);
+    const int headroom = CountLeadingSignBits(input1_val);
+    const int total_shift = params.output_shift - recip_shift - headroom;
+    int32_t scaled_quotient = 0;
+    // For shifts below -31, the scaled quotient rounds to zero.
+    if (total_shift >= -31) {
+      const int32_t unscaled_quotient =
+          MultiplyByQuantizedMultiplierGreaterThanOne(input1_val, input2_inv,
+                                                      headroom);
+      scaled_quotient = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          unscaled_quotient, params.output_multiplier, total_shift);
+    }
+    const int32_t unclamped_result = params.output_offset + scaled_quotient;
+    const int32_t clamped_output =
+        std::min(params.quantized_activation_max,
+                 std::max(params.quantized_activation_min, unclamped_result));
+    return static_cast<T>(clamped_output);
+  };
+
+  BroadcastBinaryOpSimple(unextended_input1_shape, input1_data,
+                          unextended_input2_shape, input2_data,
+                          unextended_output_shape, output_data, op);
 }
 
 template <int N = 5>
@@ -202,13 +209,22 @@ void BroadcastDivSlow(const ArithmeticParams& params,
   T output_activation_max;
   GetActivationParams(params, &output_activation_min, &output_activation_max);
 
-  ForEachBroadcastedElement(
-      unextended_input1_shape, unextended_input2_shape, unextended_output_shape,
-      [&](int output_index, int input1_index, int input2_index) {
-        output_data[output_index] = ActivationFunctionWithMinMax(
-            input1_data[input1_index] / input2_data[input2_index],
-            output_activation_min, output_activation_max);
-      });
+  auto op = [output_activation_min, output_activation_max](T a, T b) {
+    T div_result;
+    // Guard against signed integer overflow: INT_MIN / -1 is undefined
+    // behavior in C++. Saturate to T::max() instead.
+    if (std::is_integral<T>::value && std::is_signed<T>::value &&
+        b == static_cast<T>(-1) && a == std::numeric_limits<T>::min()) {
+      div_result = std::numeric_limits<T>::max();
+    } else {
+      div_result = a / b;
+    }
+    return ActivationFunctionWithMinMax(div_result, output_activation_min,
+                                        output_activation_max);
+  };
+  BroadcastBinaryOpSimple(unextended_input1_shape, input1_data,
+                          unextended_input2_shape, input2_data,
+                          unextended_output_shape, output_data, op);
 }
 
 template <typename T>
@@ -223,9 +239,18 @@ inline void Div(const ArithmeticParams& params,
   const int flat_size =
       MatchingElementsSize(input1_shape, input2_shape, output_shape);
   for (int i = 0; i < flat_size; ++i) {
+    T div_result;
+    // Guard against signed integer overflow: INT_MIN / -1 is undefined
+    // behavior in C++. Saturate to T::max() instead.
+    if (std::is_integral<T>::value && std::is_signed<T>::value &&
+        input2_data[i] == static_cast<T>(-1) &&
+        input1_data[i] == std::numeric_limits<T>::min()) {
+      div_result = std::numeric_limits<T>::max();
+    } else {
+      div_result = input1_data[i] / input2_data[i];
+    }
     output_data[i] = ActivationFunctionWithMinMax(
-        input1_data[i] / input2_data[i], output_activation_min,
-        output_activation_max);
+        div_result, output_activation_min, output_activation_max);
   }
 }
 

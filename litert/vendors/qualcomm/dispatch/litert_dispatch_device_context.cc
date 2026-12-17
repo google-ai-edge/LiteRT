@@ -18,37 +18,84 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "HTP/QnnHtpMem.h"  // from @qairt
+#include "QnnCommon.h"  // from @qairt
+#include "QnnContext.h"  // from @qairt
+#include "QnnMem.h"  // from @qairt
+#include "QnnTypes.h"  // from @qairt
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
-#include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/qualcomm/common.h"
+#include "litert/vendors/qualcomm/core/backends/backend_utils.h"
+#include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
-#include "litert/vendors/qualcomm/dispatch/litert_dispatch_invocation_context.h"
+#include "litert/vendors/qualcomm/core/context_config_builder.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
-#include "HTP/QnnHtpMem.h"  // from @qairt
-#include "QnnCommon.h"  // from @qairt
-#include "QnnMem.h"  // from @qairt
-#include "QnnTypes.h"  // from @qairt
 
 using litert::Expected;
 using litert::Unexpected;
 using litert::qnn::QnnManager;
 
+namespace {
+
+::qnn::ContextConfigs BuildDispatchContextConfigs(
+    const ::qnn::Options& options, std::vector<std::string> enable_graphs) {
+  ::qnn::ContextConfigsBuilder builder;
+  if (!enable_graphs.empty()) {
+    builder.Emplace<::qnn::EnableGraphsConfig>(std::move(enable_graphs));
+  }
+  if (options.GetBackendType() != ::qnn::BackendType::kHtpBackend) {
+    return std::move(builder).Build();
+  }
+  if (options.GetGraphPriority() != ::qnn::GraphPriority::kDefault) {
+    builder.Emplace<::qnn::PriorityConfig>(
+        ::qnn::GetGraphPriorityValue(options.GetGraphPriority()));
+  }
+  if (const uint32_t budget_mb = options.GetHtpFileReadMemoryBudgetMB();
+      budget_mb > 0) {
+    builder.Emplace<::qnn::HtpFileReadMemoryBudgetConfig>(budget_mb);
+  }
+  if (options.GetHtpContextInitAcceleration()) {
+    builder.Emplace<::qnn::HtpInitAccelerationConfig>(true);
+  }
+  return std::move(builder).Build();
+}
+
+}  // namespace
+
 Expected<LiteRtDispatchDeviceContextT::Ptr>
 LiteRtDispatchDeviceContextT::Create(
-    const LiteRtRuntimeContext* runtime_context, QnnManager& qnn) {
-  return Ptr(new LiteRtDispatchDeviceContextT(runtime_context, qnn));
+    const LiteRtRuntimeContext* runtime_context, QnnManager& qnn,
+    ::qnn::QnnBackend& qnn_backend) {
+  return Ptr(
+      new LiteRtDispatchDeviceContextT(runtime_context, qnn, qnn_backend));
+}
+
+Expected<void> LiteRtDispatchDeviceContextT::SetExpectedFunctions(
+    absl::flat_hash_set<std::string> expected_functions) {
+  if (!context_registries_.empty()) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Expected functions must be set before any QNN context "
+                      "is created");
+  }
+  expected_functions_ = std::move(expected_functions);
+  return {};
 }
 
 Expected<LiteRtTensorBuffer> LiteRtDispatchDeviceContextT::GetTensorBuffer(
@@ -62,27 +109,40 @@ Expected<LiteRtTensorBuffer> LiteRtDispatchDeviceContextT::GetTensorBuffer(
 }
 
 Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::GetMemHandle(
-    LiteRtTensorBufferHandle tensor_buffer_handle, const Qnn_Tensor_t& tensor) {
+    LiteRtTensorBufferHandle tensor_buffer_handle, const Qnn_Tensor_t& tensor,
+    Qnn_ContextHandle_t context_handle) {
   auto registry_entry = tensor_buffer_registry_.Get(tensor_buffer_handle);
   if (!registry_entry) {
     return Unexpected(registry_entry.Error());
   }
 
-  if (!(*registry_entry)->qnn_mem_handle) {
-    auto qnn_mem_handle =
-        RegisterTensorBuffer((*registry_entry)->tensor_buffer, tensor);
-    if (!qnn_mem_handle) {
-      return Unexpected(qnn_mem_handle.Error());
-    }
-    (*registry_entry)->qnn_mem_handle = *qnn_mem_handle;
+  if (context_handle == nullptr) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Missing QNN context handle");
   }
 
-  return (*registry_entry)->qnn_mem_handle;
+  auto& handles = (*registry_entry)->qnn_mem_handles;
+  if (auto it = handles.find(context_handle); it != handles.end()) {
+    return it->second;
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      auto qnn_mem_handle,
+      RegisterTensorBuffer((*registry_entry)->tensor_buffer, tensor,
+                           context_handle));
+  handles.emplace(context_handle, qnn_mem_handle);
+  return qnn_mem_handle;
 }
 
 Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
-    LiteRtTensorBuffer tensor_buffer, const Qnn_Tensor_t& tensor) {
+    LiteRtTensorBuffer tensor_buffer, const Qnn_Tensor_t& tensor,
+    Qnn_ContextHandle_t context_handle) {
   LITERT_LOG(LITERT_DEBUG, "Registering tensor buffer %p", tensor_buffer);
+  if (context_handle == nullptr) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Missing QNN context handle");
+  }
+
   LiteRtTensorBufferType tensor_buffer_type;
   if (auto status = runtime_context_->get_tensor_buffer_type(
           tensor_buffer, &tensor_buffer_type);
@@ -148,6 +208,20 @@ Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
                         "Unsupported tensor buffer type");
   }
 
+  size_t tensor_buffer_offset;
+  if (auto status = runtime_context_->get_tensor_buffer_offset(
+          tensor_buffer, &tensor_buffer_offset);
+      status != kLiteRtStatusOk) {
+    return Unexpected(status, "Failed to get tensor buffer offset");
+  }
+
+  MemHandleCacheKey cache_key{context_handle, buffer_fd, tensor_buffer_offset};
+  if (auto cache_it = mem_handle_cache_.find(cache_key);
+      cache_it != mem_handle_cache_.end()) {
+    ++cache_it->second.ref_count;
+    return cache_it->second.handle;
+  }
+
   Qnn_MemDescriptor_t mem_descriptor = {};
   // QNN does not support 0-dimensional tensors.
   std::array<uint32_t, 1> dim{1};
@@ -187,13 +261,6 @@ Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
         return Unexpected(status, "Failed to get tensor buffer size");
       }
 
-      size_t tensor_buffer_offset;
-      if (auto status = runtime_context_->get_tensor_buffer_offset(
-              tensor_buffer, &tensor_buffer_offset);
-          status != kLiteRtStatusOk) {
-        return Unexpected(status, "Failed to get tensor buffer offset");
-      }
-
       mem_htp_descriptor.type = QNN_HTP_MEM_SHARED_BUFFER;
       mem_htp_descriptor.size = tensor_buffer_size;
       mem_htp_descriptor.sharedBufferConfig =
@@ -203,13 +270,6 @@ Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
 
       break;
   }
-
-  if (invocation_context_ == nullptr) {
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      "Missing invocation context");
-  }
-
-  Qnn_ContextHandle_t context_handle = invocation_context_->GetContextHandle();
 
   Qnn_MemHandle_t mem_handle = nullptr;
   if (auto status = qnn_manager_.Api()->memRegister(
@@ -226,53 +286,106 @@ Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
                       "Failed to register buffer: null mem_handle");
   }
 
+  mem_handle_cache_.emplace(cache_key, CachedMemHandle{mem_handle, 1});
   return mem_handle;
 }
 
 Expected<const litert::qnn::QnnManager::ContextHandle&>
 LiteRtDispatchDeviceContextT::GetOrCreateContext(
     const void* bytecode_ptr, size_t bytecode_size,
-    Qnn_ProfileHandle_t profile_handle) {
+    absl::flat_hash_set<std::string> available_graphs,
+    absl::string_view required_graph, Qnn_ProfileHandle_t profile_handle) {
+  const size_t available_graph_count = available_graphs.size();
   ContextCacheKey key{bytecode_ptr, bytecode_size};
-  auto it = context_cache_.find(key);
-  if (it != context_cache_.end()) {
+  auto registry_it =
+      context_registries_
+          .try_emplace(key, std::move(available_graphs), expected_functions_)
+          .first;
+  auto& registry = registry_it->second;
+  if (auto* context = registry.FindContext(required_graph)) {
     LITERT_LOG(LITERT_INFO,
                "Reusing cached QNN context for bytecode %p (size %zu)",
                bytecode_ptr, bytecode_size);
-    return *(it->second);
+    return *context;
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      std::vector<std::string> graphs_to_enable,
+      registry.PlanAdditionalGraphsToEnable(required_graph));
+
+  const auto bytecode =
+      absl::MakeSpan(static_cast<const uint8_t*>(bytecode_ptr), bytecode_size);
+  if (!graphs_to_enable.empty() &&
+      graphs_to_enable.size() < available_graph_count) {
+    LITERT_LOG(LITERT_INFO,
+               "Creating new QNN context for bytecode %p (size %zu) with %zu "
+               "of %zu graphs enabled: %s",
+               bytecode_ptr, bytecode_size, graphs_to_enable.size(),
+               available_graph_count,
+               absl::StrJoin(graphs_to_enable, ", ").c_str());
+    const auto context_configs = BuildDispatchContextConfigs(
+        qnn_manager_.GetOptions(), graphs_to_enable);
+    if (auto handle = qnn_manager_.CreateContextHandle(
+            qnn_backend_,
+            context_configs.NullTerminatedConfigs(), bytecode, profile_handle);
+        handle) {
+      return registry.RegisterContext(
+          std::make_unique<QnnManager::ContextHandle>(std::move(*handle)),
+          graphs_to_enable);
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "Failed to create QNN context with selected graphs, "
+                 "falling back to enabling all graphs: %s",
+                 handle.Error().Message().c_str());
+    }
   }
 
   LITERT_LOG(LITERT_INFO, "Creating new QNN context for bytecode %p (size %zu)",
              bytecode_ptr, bytecode_size);
-  auto context_handle_expected = qnn_manager_.CreateContextHandle(
-      QnnManager::DefaultContextConfigs(),
-      absl::MakeSpan(static_cast<const uint8_t*>(bytecode_ptr), bytecode_size),
-      profile_handle);
-
-  if (!context_handle_expected) {
-    return Unexpected(context_handle_expected.Error());
-  }
-
-  context_cache_[key] = std::make_unique<QnnManager::ContextHandle>(
-      std::move(*context_handle_expected));
-  return *(context_cache_[key]);
+  const auto context_configs = BuildDispatchContextConfigs(
+      qnn_manager_.GetOptions(), /*enable_graphs=*/{});
+  LITERT_ASSIGN_OR_RETURN(
+      auto handle,
+      qnn_manager_.CreateContextHandle(
+          qnn_backend_,
+          context_configs.NullTerminatedConfigs(), bytecode, profile_handle));
+  return registry.RegisterContextWithAllAvailableGraphs(
+      std::make_unique<QnnManager::ContextHandle>(std::move(handle)));
 }
 
 litert::Expected<void> LiteRtDispatchDeviceContextT::UnregisterTensorBuffer(
-    LiteRtTensorBufferHandle tensor_buffer_handle, const Qnn_Tensor_t& tensor) {
-  LITERT_ASSIGN_OR_RETURN(auto tensor_buffer,
-                          GetTensorBuffer(tensor_buffer_handle));
-  LITERT_LOG(LITERT_DEBUG, "Unregistering tensor buffer %p", tensor_buffer);
+    LiteRtTensorBufferHandle tensor_buffer_handle) {
+  LITERT_ASSIGN_OR_RETURN(auto* registry_entry,
+                          tensor_buffer_registry_.Get(tensor_buffer_handle));
+  LITERT_LOG(LITERT_DEBUG, "Unregistering tensor buffer %p",
+             registry_entry->tensor_buffer);
+  auto handles = std::move(registry_entry->qnn_mem_handles);
+  registry_entry->qnn_mem_handles.clear();
   LITERT_RETURN_IF_ERROR(
       tensor_buffer_registry_.Unregister(tensor_buffer_handle));
-  LITERT_ASSIGN_OR_RETURN(auto mem_handle,
-                          GetMemHandle(tensor_buffer_handle, tensor));
-  if (auto status = qnn_manager_.Api()->memDeRegister(&mem_handle, 1UL);
-      status != QNN_SUCCESS) {
-    return Unexpected(
-        kLiteRtStatusErrorRuntimeFailure,
-        absl::StrFormat(
-            "Failed to unregister tensor buffer, QNN error code: %d", status));
+  litert::Expected<void> result;
+  for (auto& [ctx, mem_handle] : handles) {
+    bool should_deregister = false;
+    for (auto it = mem_handle_cache_.begin(); it != mem_handle_cache_.end();
+         ++it) {
+      if (it->first.context_handle == ctx && it->second.handle == mem_handle) {
+        if (--it->second.ref_count == 0) {
+          mem_handle_cache_.erase(it);
+          should_deregister = true;
+        }
+        break;
+      }
+    }
+    if (should_deregister) {
+      if (auto status = qnn_manager_.Api()->memDeRegister(&mem_handle, 1UL);
+          status != QNN_SUCCESS && result) {
+        result = Unexpected(
+            kLiteRtStatusErrorRuntimeFailure,
+            absl::StrFormat(
+                "Failed to unregister tensor buffer, QNN error code: %d",
+                status));
+      }
+    }
   }
-  return {};
+  return result;
 }

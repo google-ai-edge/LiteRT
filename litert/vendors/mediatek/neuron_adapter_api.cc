@@ -15,6 +15,9 @@
 #include "litert/vendors/mediatek/neuron_adapter_api.h"
 
 #include <dlfcn.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #include <cstdint>
 #include <memory>
@@ -23,14 +26,36 @@
 #include <utility>
 #include <vector>
 
-#include "neuron/api/NeuronAdapter.h"
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#if defined(__ANDROID__)
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#endif
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_mediatek_options.h"
 #include "litert/cc/internal/litert_shared_library.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+
+#ifndef LITERT_NEURO_PILOT_V7_HOST_LIB_DIR
+#define LITERT_NEURO_PILOT_V7_HOST_LIB_DIR \
+  "third_party/neuro_pilot/v7_latest/host/lib"
+#endif
+
+#ifndef LITERT_NEURO_PILOT_V8_HOST_LIB_DIR
+#define LITERT_NEURO_PILOT_V8_HOST_LIB_DIR \
+  "third_party/neuro_pilot/v8_latest/host/lib"
+#endif
+
+#ifndef LITERT_NEURO_PILOT_V9_HOST_LIB_DIR
+#define LITERT_NEURO_PILOT_V9_HOST_LIB_DIR \
+  "third_party/neuro_pilot/v9_latest/host/lib"
+#endif
+
+#ifndef LITERT_NEURO_PILOT_V10_HOST_LIB_DIR
+#define LITERT_NEURO_PILOT_V10_HOST_LIB_DIR \
+  "third_party/neuro_pilot/v10_latest/host/lib"
+#endif
 
 #define LOAD_SYMB(S, H)                                                   \
   if (auto maybe_H = dlib_.LookupSymbol<void*>(#S); maybe_H.HasValue()) { \
@@ -43,6 +68,25 @@
 
 namespace litert {
 namespace mediatek {
+namespace {
+
+#if defined(__ANDROID__)
+// TODO(b/587166891): Remove this temporary workaround once callers
+// explicitly select NeuroPilot 9 via `MediatekOptions::NeronSDKVersion`.
+// Returns true if `ro.soc.model` identifies a MediaTek SoC that
+// ships NeuroPilot 9 on the platform even when
+// `NeuronService_getNeuroPilotMagicNumber` returns `< 0` (e.g. MT8196/MT8196P).
+bool IsCurrentDeviceNeuroPilot9Platform() {
+  char raw_soc[PROP_VALUE_MAX] = {};
+  if (__system_property_get("ro.soc.model", raw_soc) > 0) {
+    absl::string_view soc(raw_soc);
+    return soc == "Dimensity CX C10 Max";
+  }
+  return false;
+}
+#endif
+
+}  // namespace
 
 NeuronAdapterApi::NeuronAdapterApi() : api_(new Api) {}
 
@@ -77,8 +121,7 @@ litert::Expected<NeuronAdapterApi::Ptr> NeuronAdapterApi::Create(
   }
 
   if (aot_compilation_options && aot_compilation_options[0] != '\0') {
-    neuron_adapter_api->aot_compilation_options_ =
-        std::string(aot_compilation_options);
+    neuron_adapter_api->aot_compilation_options_ = aot_compilation_options;
   } else {
     neuron_adapter_api->aot_compilation_options_ =
         kDefaultAotCompilationOptions;
@@ -95,18 +138,6 @@ litert::Expected<void> NeuronAdapterApi::LoadSymbols(
   constexpr auto kLibNeuronAdapterLib = "libneuron_adapter.so";
   std::vector<std::string> so_paths;
 
-  // Add preinstalled libraries for system partition applications.
-  so_paths.push_back("libneuronusdk_adapter.mtk.so");
-  // Check if the device need to use higher version of usdk.
-  auto magic_number = GetNeuroPilotMagicNumber();
-  if (magic_number && magic_number.Value() >= kMinMagicNumberForNeuronService) {
-    so_paths.push_back("libneuronusdk_adapter.9.mtk.so");
-    so_paths.push_back("libneuronusdk_adapter.so");
-  }
-  so_paths.push_back("libneuron_adapter_mgvi.so");
-  // Some platforms have non-usdk non-mgvi build.
-  so_paths.push_back(kLibNeuronAdapterLib);
-
   // Add the library from the provided shared lib directory if available.
   if (shared_library_dir.has_value()) {
     so_paths.push_back(
@@ -118,19 +149,53 @@ litert::Expected<void> NeuronAdapterApi::LoadSymbols(
   std::string sdk_path;
   switch (sdk_version) {
     case kLiteRtMediatekOptionsNeronSDKVersionTypeVersion7:
-      sdk_path = "third_party/neuro_pilot/v7_latest/host/lib";
+      sdk_path = LITERT_NEURO_PILOT_V7_HOST_LIB_DIR;
       break;
     case kLiteRtMediatekOptionsNeronSDKVersionTypeVersion8:
-      sdk_path = "third_party/neuro_pilot/v8_latest/host/lib";
+      sdk_path = LITERT_NEURO_PILOT_V8_HOST_LIB_DIR;
       break;
     case kLiteRtMediatekOptionsNeronSDKVersionTypeVersion9:
-      sdk_path = "third_party/neuro_pilot/v9_latest/host/lib";
+      sdk_path = LITERT_NEURO_PILOT_V9_HOST_LIB_DIR;
+      break;
+    case kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10:
+      sdk_path = LITERT_NEURO_PILOT_V10_HOST_LIB_DIR;
       break;
     default:
       return litert::Error(kLiteRtStatusErrorInvalidArgument,
                            "Invalid sdk_version");
   }
   so_paths.push_back(absl::StrCat(sdk_path, "/", kLibNeuronAdapterLib));
+#else
+  // Check if user options request a specific version of usdk.
+  if (sdk_version == kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10) {
+    so_paths.push_back("libneuronusdk_adapter.10.mtk.so");
+  } else if (sdk_version == kLiteRtMediatekOptionsNeronSDKVersionTypeVersion9) {
+    so_paths.push_back("libneuronusdk_adapter.9.mtk.so");
+  }
+
+  // User-installed usdk.
+  so_paths.push_back("libneuronusdk_adapter.so");
+
+  // Add preinstalled libraries for system partition applications.
+  // Check if the device needs to use higher version of usdk.
+  auto magic_number = GetNeuroPilotMagicNumber();
+  if (magic_number && magic_number.Value() >= kMinMagicNumberForNP10) {
+    so_paths.push_back("libneuronusdk_adapter.10.mtk.so");
+  } else if (magic_number &&
+             magic_number.Value() >= kMinMagicNumberForNeuronService) {
+    so_paths.push_back("libneuronusdk_adapter.9.mtk.so");
+  } else if (IsCurrentDeviceNeuroPilot9Platform()) {
+    so_paths.push_back("libneuronusdk_adapter.9.mtk.so");
+    so_paths.push_back("libneuronusdk_adapter.mtk.so");
+  } else {
+    so_paths.push_back("libneuronusdk_adapter.8.mtk.so");
+    so_paths.push_back("libneuronusdk_adapter.mtk.so");
+  }
+
+  so_paths.push_back("libneuron_adapter_mgvi.so");
+
+  // Some platforms have non-usdk non-mgvi build
+  so_paths.push_back(kLibNeuronAdapterLib);
 #endif
 
   for (auto& so_path : so_paths) {
@@ -139,6 +204,7 @@ litert::Expected<void> NeuronAdapterApi::LoadSymbols(
       LITERT_LOG(LITERT_INFO, "Loading MediaTek NeuronAdapter .so from: %s",
                  so_path.c_str());
       dlib_ = std::move(maybe_dlib.Value());
+      break;
     }
   }
 
@@ -175,7 +241,10 @@ litert::Expected<void> NeuronAdapterApi::LoadSymbols(
             api_->compilation_get_compiled_network_size);
   LOAD_SYMB(NeuronCompilation_storeCompiledNetwork,
             api_->compilation_store_compiled_network);
+  LOAD_SYMB(NeuronExecution_setConfig, api_->execution_set_config);
   LOAD_SYMB(NeuronExecution_setBoostHint, api_->execution_set_boost_hint);
+  LOAD_SYMB(NeuronExecution_setPreference, api_->execution_set_preference);
+  LOAD_SYMB(NeuronExecution_getPreference, api_->execution_get_preference);
   LOAD_SYMB(NeuronExecution_setInputFromMemory,
             api_->execution_set_input_from_memory);
   LOAD_SYMB(NeuronExecution_setOutputFromMemory,
@@ -197,10 +266,14 @@ litert::Expected<void> NeuronAdapterApi::LoadSymbols(
             api_->model_identify_inputs_and_outputs);
   LOAD_SYMB(NeuronModel_restoreFromCompiledNetwork,
             api_->model_restore_from_compiled_network);
+  LOAD_SYMB(NeuronModel_restoreFromCompiledNetworkV3,
+            api_->model_restore_from_compiled_network_v3);
   LOAD_SYMB(NeuronModel_setName, api_->model_set_name);
   LOAD_SYMB(NeuronModel_setOperandValue, api_->model_set_operand_value);
   LOAD_SYMB(NeuronModel_setOperandSymmPerChannelQuantParams,
             api_->model_set_symm_per_channel_quant_params);
+  LOAD_SYMB(NeuronModel_setOperandPerChannelQuantParams,
+            api_->model_set_per_channel_quant_params);
   LOAD_SYMB(Neuron_getVersion, api_->get_version);
   LOAD_SYMB(NeuronModel_relaxComputationFloat32toFloat16,
             api_->relax_fp32_to_fp16);

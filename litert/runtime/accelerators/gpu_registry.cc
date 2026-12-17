@@ -29,7 +29,7 @@
 #include "litert/runtime/accelerators/registration_helper.h"
 
 extern "C" {
-LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorGpuDef = nullptr;
+const LiteRtAcceleratorDef* LiteRtStaticLinkedAcceleratorGpuDef = nullptr;
 }
 
 namespace litert::internal {
@@ -57,6 +57,10 @@ LiteRtStatus RegisterGpuAccelerator(LiteRtEnvironment environment) {
 #elif TARGET_OS_IPHONE
 #if LITERT_HAS_METAL_SUPPORT
       "libLiteRtMetalAccelerator" SO_EXT,
+      // Inside an Apple framework bundle the executable is named after the
+      // bundle, so the accelerator ships as
+      // LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator.
+      "LiteRtMetalAccelerator",
 #endif  // LITERT_HAS_METAL_SUPPORT
 #if LITERT_HAS_WEBGPU_SUPPORT
       "libLiteRtWebGpuAccelerator" SO_EXT,
@@ -71,6 +75,9 @@ LiteRtStatus RegisterGpuAccelerator(LiteRtEnvironment environment) {
 #endif  // LITERT_HAS_OPENCL_SUPPORT
 #if LITERT_HAS_METAL_SUPPORT
       "libLiteRtMetalAccelerator" SO_EXT,
+      // As on iOS, the macOS framework bundle ships the accelerator as
+      // LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator.
+      "LiteRtMetalAccelerator",
 #endif  // LITERT_HAS_METAL_SUPPORT
 #endif  // !__ANDROID__ && !TARGET_OS_IPHONE
 
@@ -80,12 +87,42 @@ LiteRtStatus RegisterGpuAccelerator(LiteRtEnvironment environment) {
   };
 
   bool gpu_accelerator_registered = false;
-  if (LiteRtStaticLinkedAcceleratorGpuDef != nullptr &&
-      RegisterAcceleratorFromDef(environment,
-                                 LiteRtStaticLinkedAcceleratorGpuDef) ==
-          kLiteRtStatusOk) {
-    LITERT_LOG(LITERT_INFO, "Statically linked GPU accelerator registered.");
-    gpu_accelerator_registered = true;
+  auto gpu_handle_option =
+      environment->GetOption(kLiteRtEnvOptionTagSystemGpuAcceleratorHandle);
+  if (gpu_handle_option.has_value()) {
+    const LiteRtAcceleratorDef* accelerator_def = nullptr;
+    if (gpu_handle_option->type == kLiteRtAnyTypeVoidPtr) {
+      accelerator_def = static_cast<const LiteRtAcceleratorDef*>(
+          gpu_handle_option->ptr_value);
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "Unsupported type for system GPU accelerator handle: %d",
+                 gpu_handle_option->type);
+    }
+
+    if (accelerator_def != nullptr) {
+      LiteRtStatus status =
+          RegisterAcceleratorFromDef(environment, accelerator_def);
+      if (status == kLiteRtStatusOk) {
+        LITERT_LOG(LITERT_INFO,
+                   "GPU accelerator registered from handle option.");
+        gpu_accelerator_registered = true;
+      } else if (status == kLiteRtStatusErrorUnsupported) {
+        return kLiteRtStatusErrorUnsupported;
+      }
+    }
+  }
+
+  if (!gpu_accelerator_registered &&
+      LiteRtStaticLinkedAcceleratorGpuDef != nullptr) {
+    LiteRtStatus status = RegisterAcceleratorFromDef(
+        environment, LiteRtStaticLinkedAcceleratorGpuDef);
+    if (status == kLiteRtStatusOk) {
+      LITERT_LOG(LITERT_INFO, "Statically linked GPU accelerator registered.");
+      gpu_accelerator_registered = true;
+    } else if (status == kLiteRtStatusErrorUnsupported) {
+      return kLiteRtStatusErrorUnsupported;
+    }
   }
 
   if (!gpu_accelerator_registered) {
@@ -97,8 +134,10 @@ LiteRtStatus RegisterGpuAccelerator(LiteRtEnvironment environment) {
     for (auto plugin_path : kGpuAcceleratorLibs) {
       std::filesystem::path full_plugin_path =
           std::filesystem::path(runtime_lib_path) / std::string(plugin_path);
+      // path::c_str() is wchar_t* on Windows, which %s would print as a single
+      // character; log the narrow string instead.
       LITERT_LOG(LITERT_INFO, "Attempting to load GPU accelerator(%s).",
-                 full_plugin_path.c_str());
+                 full_plugin_path.string().c_str());
       // Try to load a GPU accelerator using `LiteRtAcceleratorImpl` symbol.
       auto registration = RegisterSharedObjectAcceleratorViaAcceleratorDef(
           *environment, full_plugin_path.string(), "LiteRtAcceleratorImpl",
@@ -109,6 +148,9 @@ LiteRtStatus RegisterGpuAccelerator(LiteRtEnvironment environment) {
                    plugin_path.data());
         gpu_accelerator_registered = true;
         break;
+      }
+      if (registration.Error().Status() == kLiteRtStatusErrorUnsupported) {
+        return kLiteRtStatusErrorUnsupported;
       }
       // Try to load a GPU accelerator using `LiteRtRegisterGpuAccelerator`
       // symbol.

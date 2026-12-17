@@ -22,11 +22,16 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "QnnCommon.h"  // from @qairt
+#include "QnnContext.h"  // from @qairt
+#include "QnnInterface.h"  // from @qairt
+#include "QnnTypes.h"  // from @qairt
+#include "System/QnnSystemContext.h"  // from @qairt
+#include "System/QnnSystemInterface.h"  // from @qairt
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
@@ -37,14 +42,7 @@
 #include "litert/vendors/qualcomm/common.h"
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
-#include "QnnCommon.h"  // from @qairt
-#include "QnnContext.h"  // from @qairt
-#include "QnnInterface.h"  // from @qairt
-#include "QnnTypes.h"  // from @qairt
-#include "System/QnnSystemContext.h"  // from @qairt
-#include "System/QnnSystemInterface.h"  // from @qairt
 
 //===----------------------------------------------------------------------===//
 //
@@ -75,58 +73,20 @@ std::string Dump(const QnnManager& qnn);
 
 }  // namespace internal
 
-struct SdkVersion {
-  int major, minor, patch;
-
-  friend constexpr bool operator==(const SdkVersion& lhs,
-                                   const SdkVersion& rhs) noexcept {
-    return std::tie(lhs.major, lhs.minor, lhs.patch) ==
-           std::tie(rhs.major, rhs.minor, rhs.patch);
-  }
-  friend constexpr bool operator!=(const SdkVersion& lhs,
-                                   const SdkVersion& rhs) noexcept {
-    return !(lhs == rhs);
-  }
-  friend constexpr bool operator<(const SdkVersion& lhs,
-                                  const SdkVersion& rhs) noexcept {
-    return std::tie(lhs.major, lhs.minor, lhs.patch) <
-           std::tie(rhs.major, rhs.minor, rhs.patch);
-  }
-  friend constexpr bool operator>(const SdkVersion& lhs,
-                                  const SdkVersion& rhs) noexcept {
-    return rhs < lhs;
-  }
-  friend constexpr bool operator<=(const SdkVersion& lhs,
-                                   const SdkVersion& rhs) noexcept {
-    return !(rhs < lhs);
-  }
-  friend constexpr bool operator>=(const SdkVersion& lhs,
-                                   const SdkVersion& rhs) noexcept {
-    return !(lhs < rhs);
-  }
-};
-
 class QnnManager {
   friend std::string internal::Dump(const QnnManager& qnn);
 
  public:
   using Ptr = std::unique_ptr<QnnManager>;
   using SystemContextHandle =
-      std::unique_ptr<std::remove_pointer<QnnSystemContext_Handle_t>::type,
-                      QnnSystemContext_FreeFn_t>;
+      std::unique_ptr<std::remove_pointer_t<QnnSystemContext_Handle_t>,
+                      ::qnn::QnnHandleDeleter<QnnSystemContext_FreeFn_t>>;
   class ContextHandle;
-
-  ~QnnManager();
 
   static Expected<Ptr> Create(
       const ::qnn::Options& options,
-      std::optional<std::string> shared_library_dir = std::nullopt,
-      std::optional<::qnn::SocInfo> soc_info = std::nullopt);
+      std::optional<std::string> shared_library_dir = std::nullopt);
 
-  static absl::Span<const QnnContext_Config_t*> DefaultContextConfigs();
-  static absl::Span<const QnnContext_Config_t*> WeightSharingContextConfigs();
-  static absl::Span<const QnnContext_Config_t*> GpuPerformanceContextConfigs(
-      ::qnn::GpuPerformanceMode performance_mode);
   // Get resolved function pointers for qnn sdk calls. Nullptr if functions
   // have not been resolved yet.
   const QnnApi* Api() const;
@@ -144,12 +104,14 @@ class QnnManager {
 
   // Create a context handle for compilation.
   Expected<ContextHandle> CreateContextHandle(
-      absl::Span<const QnnContext_Config_t*> configs,
+      ::qnn::QnnBackend& qnn_backend,
+      absl::Span<const QnnContext_Config_t* const> configs,
       ::qnn::Profiling profiling_level);
 
   // Create a context handle for inference, from a given bytecode.
   Expected<ContextHandle> CreateContextHandle(
-      absl::Span<const QnnContext_Config_t*> configs,
+      ::qnn::QnnBackend& qnn_backend,
+      absl::Span<const QnnContext_Config_t* const> configs,
       absl::Span<const uint8_t> bytecode, Qnn_ProfileHandle_t profile_handle);
 
   //
@@ -161,37 +123,16 @@ class QnnManager {
   LiteRtStatus GenerateContextBinary(Qnn_ContextHandle_t context_handle,
                                      std::vector<char>& buffer);
 
-  LiteRtStatus ValidateOp(::qnn::OpWrapper& op);
-
-  LiteRtStatus RegisterOpPackage(const std::string& package_path,
-                                 const std::string& interface_provider,
-                                 const std::string& target);
-
-  bool IsFp16Supported() {
-    // TODO(jiunkaiy): Remove this function after upgrading to stricter SDK
-    // restrictions.
-    return soc_info_.dsp_arch != ::qnn::DspArch::V68 &&
-           soc_info_.soc_model != ::qnn::SnapdragonModel::SAR2230P;
-  }
-
-  // Get qnn backend handle. Nullptr if backendCreate has not been successfully
-  // called.
-  Qnn_BackendHandle_t BackendHandle() { return backend_->GetBackendHandle(); }
+  LiteRtStatus ValidateOp(::qnn::QnnBackend& qnn_backend, ::qnn::OpWrapper& op);
 
   const ::qnn::Options& GetOptions() const { return options_; }
 
-  // Gets SDK version from build ID.
-  static Expected<SdkVersion> ParseSdkVersion(const char* build_id);
-
-  SdkVersion GetSdkVersion() const { return sdk_version_; }
-
-  const ::qnn::SocInfo& GetSocInfo() const { return soc_info_; }
+  ::qnn::SdkVersion GetSdkVersion() const { return sdk_version_; }
 
  private:
   QnnManager() = default;
 
   LiteRtStatus Init(std::optional<std::string> shared_library_dir,
-                    std::optional<::qnn::SocInfo> soc_info,
                     const ::qnn::Options& options);
 
   //
@@ -203,6 +144,12 @@ class QnnManager {
 
   // Loads the libQnnSystem.so at given path.
   LiteRtStatus LoadSystemLib(absl::string_view path);
+
+  // Helper to load shared library searching qnn_lib_dir, shared_library_dir,
+  // and plain path.
+  LiteRtStatus LoadSharedLibHelper(absl::string_view path,
+                                   bool needs_global_symbols,
+                                   SharedLibrary& out_lib);
 
   //
   // Resolve and Access QNN SDK Functions
@@ -218,10 +165,6 @@ class QnnManager {
   // version. Fails if none can be found.
   LiteRtStatus ResolveSystemApi();
 
-  // Get qnn device handle. Nullptr if deviceCreate has not been successfully
-  // called.
-  Qnn_DeviceHandle_t DeviceHandle() { return backend_->GetDeviceHandle(); }
-
   // Handle to the shared library that implements the API. The library is
   // released when the manager is destroyed.
   SharedLibrary lib_;
@@ -233,11 +176,9 @@ class QnnManager {
   const QnnInterface_t* interface_ = nullptr;
   const QnnSystemInterface_t* system_interface_ = nullptr;
 
-  std::unique_ptr<::qnn::QnnBackend> backend_ = nullptr;
-  ::qnn::SocInfo soc_info_ = ::qnn::kSocInfos[0];
   ::qnn::Options options_;
   std::optional<std::string> shared_library_dir_;
-  SdkVersion sdk_version_{};
+  ::qnn::SdkVersion sdk_version_{};
 };
 
 // Unfortunately we can't use std::unique_ptr with a deleter because

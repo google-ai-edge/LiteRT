@@ -26,14 +26,16 @@ add_library(litert_core_model STATIC
     model_load.cc
     model_serialize.cc
     shape_inference.cc
+    subgraph_call_graph.cc
+    subgraph_refs.cc
 )
 
 target_include_directories(litert_core_model
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
         $<BUILD_INTERFACE:${TFLITE_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/safeint>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -64,13 +66,18 @@ endif()
 
 set(FLATC_EXECUTABLE "")
 
-if(TFLITE_HOST_TOOLS_DIR AND EXISTS "${TFLITE_HOST_TOOLS_DIR}/flatc")
-  set(FLATC_EXECUTABLE "${TFLITE_HOST_TOOLS_DIR}/flatc")
-elseif(TFLITE_BUILD_DIR AND EXISTS "${TFLITE_BUILD_DIR}/host_flatc/_deps/flatbuffers-build/flatc")
-  set(FLATC_EXECUTABLE "${TFLITE_BUILD_DIR}/host_flatc/_deps/flatbuffers-build/flatc")
+if(TFLITE_HOST_TOOLS_DIR AND EXISTS "${TFLITE_HOST_TOOLS_DIR}/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+  set(FLATC_EXECUTABLE "${TFLITE_HOST_TOOLS_DIR}/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+elseif(TFLITE_HOST_TOOLS_DIR AND EXISTS "${TFLITE_HOST_TOOLS_DIR}/Release/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+  set(FLATC_EXECUTABLE "${TFLITE_HOST_TOOLS_DIR}/Release/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+elseif(TFLITE_HOST_TOOLS_DIR AND EXISTS "${TFLITE_HOST_TOOLS_DIR}/bin/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+  set(FLATC_EXECUTABLE "${TFLITE_HOST_TOOLS_DIR}/bin/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+elseif(TFLITE_BUILD_DIR AND EXISTS "${TFLITE_BUILD_DIR}/host_flatc/_deps/flatbuffers-build/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+  set(FLATC_EXECUTABLE "${TFLITE_BUILD_DIR}/host_flatc/_deps/flatbuffers-build/flatc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
 endif()
 
 if(NOT FLATC_EXECUTABLE)
+  unset(FLATC_EXECUTABLE)
   find_program(FLATC_EXECUTABLE NAMES flatc)
 endif()
 if(NOT FLATC_EXECUTABLE)

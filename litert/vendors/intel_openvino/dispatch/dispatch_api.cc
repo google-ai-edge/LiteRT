@@ -14,11 +14,15 @@
 // limitations under the License.
 
 #include <cstddef>
+#include <memory>
 #include <string>
-#include <vector>
+#include <utility>
+#include <vector>  // NOLINT
 
 #include "openvino/core/except.hpp"
-#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/core.hpp"  // NOLINT
+#include "openvino/runtime/tensor.hpp"
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_runtime_context.h"
@@ -37,7 +41,9 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/intel_openvino/dispatch/device_context.h"
 #include "litert/vendors/intel_openvino/dispatch/invocation_context.h"
+#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "litert/vendors/intel_openvino/dispatch/openvino_tensor_buffer.h"
+#include "litert/vendors/intel_openvino/openvino_version_info.h"
 
 namespace litert {
 namespace openvino {
@@ -45,8 +51,27 @@ namespace openvino {
 using IntelOpenVinoOptions = ::litert::intel_openvino::IntelOpenVinoOptions;
 namespace {
 
-// Optional intel openvino specific options provided by the application.
-IntelOpenVinoOptions* intel_openvino_opts = nullptr;
+std::unique_ptr<IntelOpenVinoOptions> ParseIntelOpenVinoOptions(
+    const LiteRtRuntimeContext* runtime_context, LiteRtOptions options) {
+  if (!options) return nullptr;
+  litert::internal::OptionsWrapper internal_options(
+      litert::internal::ContextWrapper(runtime_context), options);
+  auto opaque_options_result = internal_options.GetOpaqueOptions();
+  if (opaque_options_result) {
+    auto payload_data_result = opaque_options_result->FindOpaqueOptions(
+        LrtGetIntelOpenVinoOptionsIdentifier());
+    if (payload_data_result && payload_data_result.Value() != nullptr) {
+      LrtIntelOpenVinoOptions raw_options = nullptr;
+      if (LrtCreateIntelOpenVinoOptionsFromToml(
+              static_cast<const char*>(payload_data_result.Value()),
+              &raw_options) == kLiteRtStatusOk) {
+        return std::make_unique<IntelOpenVinoOptions>(
+            IntelOpenVinoOptions::CreateFromOwnedHandle(raw_options));
+      }
+    }
+  }
+  return nullptr;
+}
 
 }  // namespace
 
@@ -55,8 +80,8 @@ LiteRtStatus CreateOpenVinoTensorBuffer(
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferType buffer_type, size_t bytes, size_t packed_bytes,
     HwMemoryInfoPtr* hw_memory_info) {
-  auto memory_info = new HwMemoryInfo();
-  OpenVinoTensorBuffer* custom_tensor_buffer = new OpenVinoTensorBuffer();
+  auto memory_info = std::make_unique<HwMemoryInfo>();
+  auto custom_tensor_buffer = std::make_unique<OpenVinoTensorBuffer>();
   litert::Expected<void> result =
       custom_tensor_buffer->Alloc(*tensor_type, bytes);
   if (!result) {
@@ -64,22 +89,77 @@ LiteRtStatus CreateOpenVinoTensorBuffer(
                bytes);
     return kLiteRtStatusErrorMemoryAllocationFailure;
   }
-  memory_info->memory_handle = custom_tensor_buffer;
-  *hw_memory_info = memory_info;
+  memory_info->memory_handle = custom_tensor_buffer.release();
+  *hw_memory_info = memory_info.release();
+  return kLiteRtStatusOk;
+}
+
+// import_func: `hw_buffer_handle` is the custom handle of an existing OpenVINO
+// tensor buffer, i.e. the `OpenVinoTensorBuffer*` returned by
+// LiteRtGetTensorBufferCustomTensorBufferHandle (for the NPU and GPU devices,
+// a host tensor allocated by the device's remote context). The result is a
+// non-owning ov::Tensor view of `tensor_type` onto the source's memory; the
+// source must outlive it.
+LiteRtStatus ImportOpenVinoTensorBuffer(
+    LiteRtGpuDeviceId device_id, LiteRtGpuQueueId queue_id,
+    const LiteRtRankedTensorType* tensor_type,
+    LiteRtTensorBufferType buffer_type, HwMemoryHandle hw_buffer_handle,
+    size_t bytes, size_t packed_bytes, HwMemoryInfoPtr* hw_memory_info) {
+  if (hw_buffer_handle == nullptr) {
+    LITERT_LOG(LITERT_ERROR, "Cannot import a null OpenVino tensor buffer.");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* source = static_cast<OpenVinoTensorBuffer*>(hw_buffer_handle);
+  litert::Expected<ov::Tensor> source_tensor = source->GetOVTensor();
+  if (!source_tensor) {
+    LITERT_LOG(LITERT_ERROR, "Source OpenVino tensor buffer has no data: %s",
+               source_tensor.Error().Message().c_str());
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  // The view must stay within the source's memory; Wrap() only checks that
+  // the view's tensor fits in `bytes`.
+  if (bytes > source_tensor->get_byte_size()) {
+    LITERT_LOG(LITERT_ERROR,
+               "Cannot import %zu bytes from an OpenVino tensor buffer of %zu "
+               "bytes.",
+               bytes, source_tensor->get_byte_size());
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto memory_info = std::make_unique<HwMemoryInfo>();
+  auto custom_tensor_buffer = std::make_unique<OpenVinoTensorBuffer>();
+  litert::Expected<void> result =
+      custom_tensor_buffer->Wrap(*tensor_type, source_tensor->data(), bytes);
+  if (!result) {
+    LITERT_LOG(LITERT_ERROR, "Failed to wrap OpenVino tensor buffer: %s",
+               result.Error().Message().c_str());
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  memory_info->memory_handle = custom_tensor_buffer.release();
+  *hw_memory_info = memory_info.release();
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus DestroyOpenVinoTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
-  OpenVinoTensorBuffer* custom_tensor_buffer =
-      reinterpret_cast<OpenVinoTensorBuffer*>(hw_memory_info->memory_handle);
-  if (custom_tensor_buffer->GetTensorData()) {
-    delete custom_tensor_buffer;
-  }
+  // Always delete: the buffer may never have been touched (see
+  // OpenVinoTensorBuffer), and asking for its data here would create it.
+  delete reinterpret_cast<OpenVinoTensorBuffer*>(hw_memory_info->memory_handle);
   delete hw_memory_info;
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus UnlockOpenVinoTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus ClearOpenVinoTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
+  auto result = reinterpret_cast<OpenVinoTensorBuffer*>(
+                    hw_memory_info->memory_handle)
+                    ->Clear();
+  if (!result) {
+    LITERT_LOG(LITERT_ERROR, "Failed to clear tensor buffer: %s",
+               result.Error().Message().c_str());
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
   return kLiteRtStatusOk;
 }
 
@@ -103,39 +183,15 @@ LiteRtStatus LockOpenVinoTensorBuffer(HwMemoryInfoPtr hw_memory_info,
 // functions.
 LiteRtStatus DispatchInitialize(const LiteRtRuntimeContext* runtime_context,
                                 LiteRtEnvironment env, LiteRtOptions options) {
+  LITERT_LOG(LITERT_INFO,
+             "DispatchInitialize called; options argument is %s.",
+             options ? "present" : "null");
   LiteRtEnvironmentOptions environment_options;
   if (runtime_context->get_environment_options(env, &environment_options) ==
       kLiteRtStatusOk) {
     LiteRtPropagateMinLoggerSeverityWithRuntimeContext(runtime_context,
                                                        environment_options);
   }
-
-  ov::Core core;
-  std::vector<std::string> availableDevices = core.get_available_devices();
-  for (auto&& device : availableDevices)
-    LITERT_LOG(LITERT_INFO, "[Openvino]Found device plugin for: %s",
-               device.c_str());
-
-  if (options) {
-    litert::internal::OptionsWrapper internal_options(
-        litert::internal::ContextWrapper(runtime_context), options);
-    auto opaque_options_result = internal_options.GetOpaqueOptions();
-    if (opaque_options_result) {
-      auto payload_data_result = opaque_options_result->FindOpaqueOptions(
-          LrtGetIntelOpenVinoOptionsIdentifier());
-      if (payload_data_result && payload_data_result.Value() != nullptr) {
-        LrtIntelOpenVinoOptions raw_options = nullptr;
-        if (LrtCreateIntelOpenVinoOptionsFromToml(
-                static_cast<const char*>(payload_data_result.Value()),
-                &raw_options) == kLiteRtStatusOk) {
-          delete intel_openvino_opts;
-          intel_openvino_opts = new IntelOpenVinoOptions(
-              IntelOpenVinoOptions::CreateFromOwnedHandle(raw_options));
-        }
-      }
-    }
-  }
-
   return kLiteRtStatusOk;
 }
 
@@ -151,7 +207,17 @@ LiteRtStatus DispatchGetVendorId(const char** vendor_id) {
 // This function returns a pointer to a statically allocated string that is the
 // ID of the Dispatch API runtime build.
 LiteRtStatus DispatchGetBuildId(const char** build_id) {
-  *build_id = "1.0";
+  if (build_id == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  static const auto* const build_id_str = new std::string([] {
+    const std::string openvino_ver_str =
+        litert::openvino::GetOpenVINOVersionString();
+    return absl::StrFormat("Intel OpenVINO Dispatch API version %d.%d.%d, %s",
+                           LITERT_API_VERSION_MAJOR, LITERT_API_VERSION_MINOR,
+                           LITERT_API_VERSION_PATCH, openvino_ver_str);
+  }());
+  *build_id = build_id_str->c_str();
   return kLiteRtStatusOk;
 }
 
@@ -171,8 +237,15 @@ LiteRtStatus DispatchGetCapabilities(int* capabilities) {
 LiteRtStatus DispatchDeviceContextCreate(
     const LiteRtRuntimeContext* runtime_context, LiteRtOptions options,
     LiteRtDispatchDeviceContext* device_context) {
+  LITERT_LOG(LITERT_INFO,
+             "DispatchDeviceContextCreate called; parsing per-context "
+             "options (argument is %s).",
+             options ? "present" : "null");
   try {
-    if (auto context = LiteRtDispatchDeviceContextT::Create(runtime_context);
+    auto intel_openvino_options =
+        ParseIntelOpenVinoOptions(runtime_context, options);
+    if (auto context = LiteRtDispatchDeviceContextT::Create(
+            runtime_context, std::move(intel_openvino_options));
         context) {
       *device_context = context->release();
       return kLiteRtStatusOk;
@@ -297,7 +370,7 @@ LiteRtStatus DispatchInvocationContextCreate(
   try {
     auto context = LiteRtDispatchInvocationContextT::Create(
         *device_context, exec_type, exec_bytecode_buffer, function_name,
-        num_inputs, num_outputs, intel_openvino_opts);
+        num_inputs, num_outputs, device_context->intel_openvino_options());
     if (!context) {
       LITERT_LOG(LITERT_ERROR,
                  "Failed to create context from context binary: %s",
@@ -408,6 +481,21 @@ LiteRtStatus DispatchInvoke(
   }
 }
 
+LiteRtStatus DispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file) {
+  if (device_context == nullptr || model_file == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  // Only read what the caller's struct actually has.
+  if (!LITERT_ABI_HAS_MEMBER(model_file, /*req_major=*/1, file_offset)) {
+    return kLiteRtStatusOk;
+  }
+  device_context->NpuBank().SetModelFile(model_file->os_file_handle,
+                                         model_file->file_offset);
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
                                        LiteRtEnvironmentOptions env,
                                        LiteRtOptions options) {
@@ -419,7 +507,14 @@ LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
 
 namespace {
 
-LiteRtDispatchInterface TheInterface = {
+static const LiteRtDispatchInterface_V1 TheInterface = {
+    .abi_header =
+        {
+            .struct_size = sizeof(LiteRtDispatchInterface_V1),
+            .major_version = 1,
+            .minor_version = 1,
+            .reserved = 0,
+        },
     .initialize = litert::openvino::DispatchInitialize,
     .get_vendor_id = litert::openvino::DispatchGetVendorId,
     .get_build_id = litert::openvino::DispatchGetBuildId,
@@ -448,34 +543,47 @@ LiteRtDispatchInterface TheInterface = {
     .get_metric = nullptr,
     .destroy_metrics = nullptr,
     .check_runtime_compatibility = litert::openvino::CheckRuntimeCompatibility,
+    .device_context_set_expected_functions = nullptr,
+    .device_context_set_model_file =
+        litert::openvino::DispatchDeviceContextSetModelFile,
 };
 
-LiteRtCustomTensorBufferHandlersDef TheTensorBufferHandlers = {
+static const LiteRtCustomTensorBufferHandlersDef_V1 TheTensorBufferHandlers = {
+    .abi_header =
+        {
+            .struct_size = sizeof(LiteRtCustomTensorBufferHandlersDef_V1),
+            .major_version = 1,
+            .minor_version = 0,
+            .reserved = 0,
+        },
     .create_func = litert::openvino::CreateOpenVinoTensorBuffer,
     .destroy_func = litert::openvino::DestroyOpenVinoTensorBuffer,
     .lock_func = litert::openvino::LockOpenVinoTensorBuffer,
     .unlock_func = litert::openvino::UnlockOpenVinoTensorBuffer,
-    .clear_func = nullptr,
-    .import_func = nullptr,
+    .clear_func = litert::openvino::ClearOpenVinoTensorBuffer,
+    .import_func = litert::openvino::ImportOpenVinoTensorBuffer,
     .device_tag = kLiteRtEnvOptionTagNull,
     .queue_tag = kLiteRtEnvOptionTagNull,
     .num_supported_buffer_types = 1,
     .supported_buffer_types = {kLiteRtTensorBufferTypeOpenVINOTensorBuffer},
 };
 
-LiteRtDispatchApi TheApi = {
-    .version = {.major = LITERT_API_VERSION_MAJOR,
-                .minor = LITERT_API_VERSION_MINOR,
-                .patch = LITERT_API_VERSION_PATCH},
-    .interface = &TheInterface,
-    .async_interface = nullptr,
-    .graph_interface = nullptr,
-    .tensor_buffer_handlers_def = &TheTensorBufferHandlers,
-};
-
 }  // namespace
 
-LiteRtStatus LiteRtDispatchGetApi(LiteRtDispatchApi* api) {
-  *api = TheApi;
-  return kLiteRtStatusOk;
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &TheInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlers) {
+      *out_interface = &TheTensorBufferHandlers;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
 }

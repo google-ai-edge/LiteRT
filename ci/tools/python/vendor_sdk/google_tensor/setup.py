@@ -19,6 +19,8 @@ and embedded devices. It enables on-device machine learning inference with low
 latency and a small binary size on Android, iOS, and other operating systems.
 """
 
+from __future__ import annotations
+
 import os
 import platform
 import sys
@@ -43,15 +45,15 @@ IS_X86_ARCHITECTURE = platform.machine() in ('x86_64')
 
 # --- Configuration for Google Tensor ML SDK Download ---
 # Google Tensor ML SDK version doesn't necessarily match the SDK version though.
-# TODO: b/475410468 - Remove this environment variable once the SDK is publicly
-# available without ACLs. Remove the entire flow of using environment variables
-# for the SDK download, and use the URL directly.
+# TODO(b/475410468): Remove this environment variable when we want to deprecate
+# the beta version. Currently the BETA version will still be supported for
+# existing users.
 GOOGLE_TENSOR_SDK_BETA = os.environ.get('GOOGLE_TENSOR_SDK_BETA', None)
-# TODO: b/475410468 - Update the URL once the SDK is finalized.
-# Currently, an environment variable is used here instead of the true URL. This
-# is because the SDK is not yet publicly available. The URL environment variable
-# is used only for testing purposes, by providing a way to override the URL.
-GOOGLE_TENSOR_ML_SDK_URL = os.environ.get('GOOGLE_TENSOR_ML_SDK_URL', None)
+_GOOGLE_TENSOR_SDK_ARTIFACT_VERSION = '6.1.0'
+_STORAGE_PROJECT = 'tensor-ml-sdk'
+_BASE_FOLDER_PATH = 'sdk/releases'
+_TAR_FILE_NAME = 'litert_plugin_compiler.tar.gz'
+GOOGLE_TENSOR_ML_SDK_URL = f'https://redirector.gvt1.com/edgedl/{_STORAGE_PROJECT}/{_BASE_FOLDER_PATH}/{_GOOGLE_TENSOR_SDK_ARTIFACT_VERSION}/{_TAR_FILE_NAME}'
 GOOGLE_TENSOR_ML_SDK_CONTENT_DIR = 'google_tensor_ml_sdk'
 GOOGLE_TENSOR_ML_SDK_TARGET_DIR = 'ai_edge_litert_sdk_google_tensor/data'
 # ---
@@ -115,12 +117,14 @@ def _download_and_extract(
         archive_type = 'tar.gz'
       else:
         print(
-            f'ERROR: Unsupported archive type for URL: {tarball_url}',
+            f'ERROR: Unsupported archive type for URL/file: {tarball_url} .'
+            ' Expected a .tar.gz file. Please modify the'
+            ' GOOGLE_TENSOR_SDK_BETA environment variable.',
             file=sys.stderr,
         )
-        return
+        raise SystemExit('Install SDK failed. Aborting installation.')
 
-      # TODO: b/475410468 - Revisit whether zip files support is required.
+      # TODO(b/475410468): Revisit whether zip files support is required.
       if archive_type == 'zip':
         with zipfile.ZipFile(archive_name_local, 'r') as zipf:
           content_dir_found = False
@@ -229,6 +233,20 @@ def _download_and_extract(
       raise SystemExit('Install SDK failed. Aborting installation.') from e
 
 
+def _download_litert_prebuilts(*unused_args):  # {{ LITERT_PREBUILTS_HELPER }}
+  raise NotImplementedError
+
+
+def _prebuilt_members() -> dict[str, str]:
+  if IS_LINUX and IS_X86_ARCHITECTURE:
+    return {
+        'linux_x86_64/libLiteRtCompilerPlugin_google_tensor.so': (
+            'ai_edge_litert_sdk_google_tensor/vendors/google_tensor/compiler/libLiteRtCompilerPlugin_google_tensor.so'
+        ),
+    }
+  return {}
+
+
 class CustomBuildPy(_build_py):
   """Command to replace import statements."""
 
@@ -242,6 +260,15 @@ class CustomBuildPy(_build_py):
       if GOOGLE_TENSOR_SDK_BETA is not None:
         if os.path.isfile(GOOGLE_TENSOR_SDK_BETA):
           tarball_is_local_file = True
+        elif os.path.isdir(GOOGLE_TENSOR_SDK_BETA):
+          print(
+              'ERROR: Google Tensor SDK beta path is a directory, expected a'
+              ' file. Please provide the path to the tarball file itself, not'
+              ' its parent directory. Current value of environment variable'
+              f' GOOGLE_TENSOR_SDK_BETA: "{GOOGLE_TENSOR_SDK_BETA}".',
+              file=sys.stderr,
+          )
+          raise SystemExit('Install SDK failed. Aborting installation.')
         else:
           print(
               'ERROR: Google Tensor SDK beta file not found:'
@@ -267,6 +294,9 @@ class CustomBuildPy(_build_py):
           GOOGLE_TENSOR_ML_SDK_TARGET_DIR,
           tarball_is_local_file,
       )
+    # LiteRT's own plugin/dispatch libraries are fetched even with
+    # SKIP_SDK_DOWNLOAD (which only skips the vendor SDK).
+    _download_litert_prebuilts(PACKAGE_VERSION, _prebuilt_members())
 
     super().run()
 
@@ -277,14 +307,13 @@ setuptools.setup(
     description='Google Tensor ML SDK for AI Edge LiteRT',
     long_description='Google Tensor ML SDK for AI Edge LiteRT.',
     long_description_content_type='text/markdown',
-    url='https://www.tensorflow.org/lite/',
+    url='https://developers.google.com/edge/litert',
     author='Google AI Edge Authors',
     author_email='packages@tensorflow.org',
     license='Apache 2.0',
     include_package_data=True,
     has_ext_modules=lambda: True,
     keywords='litert tflite tensorflow tensor machine learning',
-    # TODO: b/475410468 - Revisit Python version support: 3.8, 3.9, 3.10, 3.12.
     classifiers=[
         'Development Status :: 5 - Production/Stable',
         'Intended Audience :: Developers',
@@ -292,10 +321,10 @@ setuptools.setup(
         'Intended Audience :: Science/Research',
         'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
         'Topic :: Scientific/Engineering',
         'Topic :: Scientific/Engineering :: Mathematics',
         'Topic :: Scientific/Engineering :: Artificial Intelligence',
@@ -307,6 +336,7 @@ setuptools.setup(
     package_dir={
         'ai_edge_litert_sdk_google_tensor': 'ai_edge_litert_sdk_google_tensor'
     },
+    python_requires='>=3.11',
     # Use the custom command for the build_py step
     cmdclass={
         'build_py': CustomBuildPy,

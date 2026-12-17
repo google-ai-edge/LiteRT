@@ -1,11 +1,27 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@flatbuffers//:build_defs.bzl", "flatbuffer_cc_library")
-load("@org_tensorflow//tensorflow:tensorflow.bzl", "if_google", "workspace_root")
+load("@org_tensorflow//tensorflow:tensorflow.bzl", "if_google")
 load(
     "@org_tensorflow//tensorflow/core/platform:build_config_root.bzl",
     "tf_gpu_tests_tags",
 )
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//tflite:build_def.bzl", "workspace_root")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -91,6 +107,7 @@ cc_library(
         "//tflite/delegates/gpu/common:data_type",
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common/task:buffer_desc",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
@@ -139,6 +156,7 @@ cc_library(
         "//tflite/delegates/gpu/common:util",
         "//tflite/delegates/gpu/common/task:arguments",
         "//tflite/delegates/gpu/common/task:util",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -172,6 +190,7 @@ cc_library(
         ":opencl_wrapper",
         ":util",
         "//tflite/delegates/gpu/common:status",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -190,6 +209,7 @@ cc_library(
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common:types",
         "//tflite/delegates/gpu/common/task:profiling_info",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -205,6 +225,7 @@ cc_library(
         ":util",
         "//tflite/delegates/gpu/common:data_type",
         "//tflite/delegates/gpu/common:status",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -214,14 +235,29 @@ cc_library(
     srcs = ["cl_device.cc"],
     hdrs = ["cl_device.h"],
     deps = [
+        ":cooperative_matrix",
         ":opencl_wrapper",
         ":util",
         "//tflite/delegates/gpu/common:gpu_info",
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common:types",
         "//tflite/experimental/acceleration/compatibility:android_info",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/debugging:leak_check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+    ],
+)
+
+cc_library(
+    name = "cooperative_matrix",
+    srcs = ["cooperative_matrix.cc"],
+    hdrs = ["cooperative_matrix.h"],
+    deps = [
+        ":opencl_wrapper",
+        "//tflite/delegates/gpu/common:data_type",
+        "//tflite/delegates/gpu/common:gpu_info",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 
@@ -249,6 +285,7 @@ cc_library(
     hdrs = ["cl_event.h"],
     deps = [
         ":opencl_wrapper",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 
@@ -274,6 +311,7 @@ cc_library(
         ":util",
         "//tflite/delegates/gpu/common:kernel_info",
         "//tflite/delegates/gpu/common:status",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -286,6 +324,7 @@ cc_library(
         ":opencl_wrapper",
         "//tflite/delegates/gpu/common:access_type",
         "//tflite/delegates/gpu/common:status",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 
@@ -303,6 +342,7 @@ cc_library(
         ":tensor",
         "//tflite/delegates/gpu/common/task:compiler_options",
         "//tflite/delegates/gpu/common/task:gpu_operation",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -318,6 +358,7 @@ cc_library(
         ":util",
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common/task:compiler_options",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
     ],
@@ -341,6 +382,7 @@ cc_library(
     deps = [
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/gl:gl_call",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 
@@ -382,6 +424,7 @@ cc_library(
         "//tflite/delegates/gpu/gl:gl_call",
         "//tflite/delegates/gpu/gl:gl_sync",
         "//tflite/delegates/gpu/gl:portable",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -406,7 +449,6 @@ cc_library(
 # cc_test(
 #     name = "gl_interop_no_gl_test",
 #     srcs = ["gl_interop_no_gl_test.cc"],
-#     tags = ["requires-gpu-nvidia"],
 #     deps = [
 #         ":gl_interop_no_gl",
 #         "@com_google_googletest//:gtest_main",
@@ -501,6 +543,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:serialization_base",
         "//tflite/delegates/gpu/common/task:tensor_desc",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
     ],
@@ -523,6 +566,7 @@ cc_library(
     }),
     deps = [
         "//tflite/delegates/gpu/common:status",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@opencl_headers",
         "//tflite/delegates/gpu/cl/" + if_google("google", "default") + ":qcom_wrapper",
@@ -560,6 +604,7 @@ cc_library(
         ":gpu_object",
         ":util",
         "//tflite/delegates/gpu/common/task:qcom_thin_filter_desc",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 
@@ -621,6 +666,7 @@ cc_library(
         "//tflite/delegates/gpu/common:types",
         "//tflite/delegates/gpu/common/task:gpu_tensor",
         "//tflite/delegates/gpu/common/task:tensor_desc",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -663,6 +709,7 @@ cc_library(
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common:tensor",
         "//tflite/delegates/gpu/common:util",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",

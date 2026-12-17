@@ -1,5 +1,21 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load(
     "//tflite:build_def.bzl",
@@ -15,11 +31,7 @@ load(
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
-    default_visibility = [
-        # "//litert:__subpackages__",  # copybara:uncomment
-        # copybara:uncomment "@org_tensorflow//third_party/odml/litert:__subpackages__",
-        "//tflite:__subpackages__",
-    ],
+    default_visibility = ["//tflite:__subpackages__"],
     licenses = ["notice"],
 )
 
@@ -34,7 +46,12 @@ exports_files(
         "operator.h",
     ],
     visibility = [
-        "//tflite:__subpackages__",
+        # copybara:uncomment_begin(google-only)
+        # "@org_tensorflow//third_party/odml/litert/litert/swift:__subpackages__",
+        # "//tflite:__subpackages__",
+        # copybara:uncomment_end_and_comment_begin
+        "//visibility:public",
+        # copybara:comment_end
     ],
 )
 
@@ -49,6 +66,7 @@ filegroup(
     srcs = [
         "builtin_op_data.h",
         "c_api.h",
+        "c_api_opaque.h",
         "c_api_types.h",
         "common.h",
         "operator.h",
@@ -64,6 +82,7 @@ filegroup(
 filegroup(
     name = "tflite_internal_cc_3p_api_deps_src",
     srcs = [
+        "allocator_internal.h",
         "common.cc",
         "common.h",
     ],
@@ -72,11 +91,12 @@ filegroup(
     ],
 )
 
+# This target provides c_api.h and pulls in the builtin CreateOpResolver().
+# The definitions are provided by :c_api_without_op_resolver and
+# //third_party/tensorflow/lite:create_op_resolver_with_builtin_ops.
 tflite_cc_library_with_c_headers_test(
     name = "c_api",
-    hdrs = [
-        "c_api.h",
-    ],
+    hdrs = ["c_api.h"],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
     visibility = [
@@ -93,9 +113,13 @@ tflite_cc_library_with_c_headers_test(
     ],
 )
 
+# This private target provides c_api.h but leaves CreateOpResolver() undefined.
+# Binaries that depend on this will need to also depend on another target
+# that defines CreateOpResolver().
+# The definitions are provided by c_api_create.cc and :c_api_nocreate.
 tflite_cc_library_with_c_headers_test(
     name = "c_api_without_op_resolver",
-    srcs = ["c_api.cc"],
+    srcs = ["c_api_create.cc"],
     hdrs = ["c_api.h"],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
@@ -104,29 +128,22 @@ tflite_cc_library_with_c_headers_test(
         "//tflite:__subpackages__",
     ],
     deps = [
+        ":c_api_nocreate",
         ":c_api_types",
         ":operator",
         "//tflite:builtin_ops",
         "//tflite:mutable_op_resolver",
-        "//tflite:stderr_reporter",
-        "//tflite:version",
         "//tflite/c:c_api_internal",
-        "//tflite/c:common_internal",
-        "//tflite/converter:allocation",
         "//tflite/core:create_op_resolver_header",
-        "//tflite/core:framework_stable",
-        "//tflite/core:signature_runner",
-        "//tflite/core/api",
         "//tflite/core/async/c:types",
-        "//tflite/delegates:interpreter_utils",
-        "//tflite/delegates/nnapi:nnapi_delegate",
-        "//tflite/kernels/internal:compatibility",
-        "//tflite/profiling/telemetry:profiler",
-        "//tflite/schema:schema_fbs",
     ],
     alwayslink = 1,  # Why?? TODO(b/161243354): eliminate this.
 )
 
+# This is a private target, its visibility is set to public only to be
+# used by "tflite_custom_c_library".
+# Do not use this target directly and don't consider it as a part of the public API.
+# This is effectively an alias for c_api_without_op_resolver.
 tflite_cc_library_with_c_headers_test(
     name = "private_c_api_without_op_resolver",
     hdrs = ["c_api.h"],
@@ -146,14 +163,54 @@ tflite_cc_library_with_c_headers_test(
     ],
 )
 
-# Same as ":c_api_without_op_resolver", but without alwayslink=1.
+# This target provides c_api.h but does not define `TfLiteInterpreterCreate`.
+# Targets that call `TfLiteInterpreterCreate` should depend on
+# :c_api or :c_api_without_op_resolver rather than on this target.
+# The definitions for this target are provided in c_api.cc.
 tflite_cc_library_with_c_headers_test(
-    name = "c_api_without_op_resolver_without_alwayslink",
+    name = "c_api_nocreate",
     srcs = ["c_api.cc"],
     hdrs = ["c_api.h"],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
-    tags = ["allow_undefined_symbols"],  # For tflite::CreateOpResolver().
+    visibility = [
+        "//tflite:__subpackages__",
+    ] + c_api_visibility_allowlist(),
+    deps = [
+        ":c_api_types",
+        ":operator",
+        "//tflite:builtin_ops",
+        "//tflite:mutable_op_resolver",
+        "//tflite:stderr_reporter",
+        "//tflite:version",
+        "//tflite/c:c_api_internal",
+        "//tflite/c:common_internal",
+        "//tflite/core:framework_stable",
+        "//tflite/core:signature_runner",
+        "//tflite/core/api",
+        "//tflite/core/async/c:types",
+        "//tflite/delegates:interpreter_utils",
+        "//tflite/delegates/nnapi:nnapi_delegate",
+        "//tflite/kernels/internal:compatibility",
+        "//tflite/profiling/telemetry:profiler",
+        "//tflite/schema:schema_fbs",
+    ],
+    alwayslink = 1,  # Why?? TODO(b/161243354): eliminate this.
+)
+
+# This is the same as :c_api_nocreate, but without the alwayslink declaration.
+# This target provides c_api.h but does not define `TfLiteInterpreterCreate`.
+# Targets that call `TfLiteInterpreterCreate` should depend on
+# :c_api or :c_api_without_op_resolver_without_alwayslink rather than on this target.
+tflite_cc_library_with_c_headers_test(
+    name = "c_api_nocreate_without_alwayslink",
+    srcs = ["c_api.cc"],
+    hdrs = ["c_api.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts(),
+    visibility = [
+        "//tflite:__subpackages__",
+    ],
     deps = [
         ":c_api_types",
         ":operator_without_alwayslink",
@@ -163,17 +220,35 @@ tflite_cc_library_with_c_headers_test(
         "//tflite:version",
         "//tflite/c:c_api_internal",
         "//tflite/c:common_internal",
-        "//tflite/core:create_op_resolver_header",
         "//tflite/core:framework_stable",
         "//tflite/core:signature_runner",
         "//tflite/core/api",
         "//tflite/core/async/c:types",
         "//tflite/delegates:interpreter_utils",
         "//tflite/delegates/nnapi:nnapi_delegate",
-        "//tflite/kernels:kernel_util",
         "//tflite/kernels/internal:compatibility",
         "//tflite/profiling/telemetry:profiler",
         "//tflite/schema:schema_fbs",
+    ],
+)
+
+# Same as ":c_api_without_op_resolver", but without alwayslink=1.
+tflite_cc_library_with_c_headers_test(
+    name = "c_api_without_op_resolver_without_alwayslink",
+    srcs = ["c_api_create.cc"],
+    hdrs = ["c_api.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts(),
+    tags = ["allow_undefined_symbols"],  # For tflite::CreateOpResolver().
+    deps = [
+        ":c_api_nocreate_without_alwayslink",
+        ":c_api_types",
+        ":operator_without_alwayslink",
+        "//tflite:builtin_ops",
+        "//tflite:mutable_op_resolver",
+        "//tflite/c:c_api_internal",
+        "//tflite/core:create_op_resolver_header",
+        "//tflite/core/async/c:types",
     ],
 )
 
@@ -301,9 +376,8 @@ tflite_cc_library_with_c_headers_test(
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
     visibility = [
-        # "//litert/litert:__subpackages__",  # copybara:uncomment
+        # "//litert:__subpackages__",  # copybara:uncomment
         # copybara:uncomment "@org_tensorflow//third_party/odml/litert/litert:__subpackages__",
-        "//tflite/converter/experimental/lrt:__subpackages__",
         "//tflite:__subpackages__",
     ] + c_api_visibility_allowlist(),
     deps = [
@@ -356,15 +430,29 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "allocator_internal",
+    hdrs = ["allocator_internal.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts(),
+    visibility = ["//tflite:__subpackages__"],
+    deps = [":common"],
+)
+
 tflite_cc_library_with_c_headers_test(
     name = "common",
-    srcs = ["common.cc"],
+    srcs = [
+        "common.cc",
+    ],
     hdrs = [
         "builtin_op_data.h",
         "common.h",
     ],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
+    textual_hdrs = [
+        "allocator_internal.h",
+    ],
     visibility = ["//tflite:__subpackages__"] + common_header_visibility_allowlist(),
     deps = [
         ":c_api_types",
@@ -515,8 +603,15 @@ alias(
     ],
 )
 
+# Note: This target depends on ":c_api_nocreate" and does not provide
+# TfLiteInterpreterCreate() or link in the default CreateOpResolver()
+# implementation. Targets that call TfLiteInterpreterCreate() should also
+# depend on ":c_api" (or ":c_api_without_op_resolver").
 tflite_cc_library_with_c_headers_test(
     name = "c_api_opaque",
+    srcs = [
+        "c_api_opaque.cc",
+    ],
     hdrs = [
         "c_api_opaque.h",
     ],
@@ -526,29 +621,8 @@ tflite_cc_library_with_c_headers_test(
         "//tflite:__subpackages__",
     ] + c_api_experimental_visibility_allowlist(),
     deps = [
-        ":c_api",
-        ":c_api_opaque_without_op_resolver",
+        ":c_api_nocreate",
         ":c_api_types",
-        ":common",
-        ":operator",
-        "//tflite/core:framework",
-    ],
-)
-
-tflite_cc_library_with_c_headers_test(
-    name = "c_api_opaque_without_op_resolver",
-    srcs = [
-        "c_api_opaque.cc",
-    ],
-    hdrs = [
-        "c_api_opaque.h",
-    ],
-    compatible_with = get_compatible_with_portable(),
-    copts = tflite_copts(),
-    tags = ["allow_undefined_symbols"],  # For tflite::CreateOpResolver().
-    deps = [
-        ":c_api_types",
-        ":c_api_without_op_resolver",
         ":common",
         ":operator",
         "//tflite:string_util",
@@ -557,6 +631,18 @@ tflite_cc_library_with_c_headers_test(
         "//tflite/core:framework",
         "//tflite/kernels:kernel_util",
     ],
+)
+
+# DEPRECATED: use ":c_api_opaque" instead.
+# ":c_api_opaque" depends on ":c_api_nocreate", so it never takes any
+# dependency on CreateOpResolver(); a separate "_without_op_resolver" variant
+# is therefore unnecessary. Unlike before, this target no longer provides
+# TfLiteInterpreterCreate(); depend on ":c_api_without_op_resolver" directly
+# if you need it.
+alias(
+    name = "c_api_opaque_without_op_resolver",
+    actual = ":c_api_opaque",
+    compatible_with = get_compatible_with_portable(),
 )
 
 # This is a private target, its visibility is set to public only to be
@@ -582,10 +668,9 @@ tflite_cc_library_with_c_headers_test(
     ],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
-    tags = ["allow_undefined_symbols"],  # For tflite::CreateOpResolver().
     deps = [
+        ":c_api_nocreate_without_alwayslink",
         ":c_api_types",
-        ":c_api_without_op_resolver_without_alwayslink",
         ":common",
         ":operator_without_alwayslink",
         "//tflite:string_util",

@@ -137,7 +137,7 @@ public interface InterpreterApi extends AutoCloseable {
      * Advanced: Set if the interpreter is able to be cancelled.
      *
      * <p>Interpreters may have an experimental API <a
-     * href="https://www.tensorflow.org/lite/api_docs/java/org/tensorflow/lite/Interpreter#setCancelled(boolean)">setCancelled(boolean)</a>.
+     * href="https://developers.google.com/edge/api/tflite/java/org/tensorflow/lite/Interpreter#setCancelled(boolean)">setCancelled(boolean)</a>.
      * If this interpreter is cancellable and such a method is invoked, a cancellation flag will be
      * set to true. The interpreter will check the flag between Op invocations, and if it's {@code
      * true}, the interpreter will stop execution. The interpreter will remain a cancelled state
@@ -152,7 +152,7 @@ public interface InterpreterApi extends AutoCloseable {
      * Advanced: Returns whether the interpreter is able to be cancelled.
      *
      * <p>Interpreters may have an experimental API <a
-     * href="https://www.tensorflow.org/lite/api_docs/java/org/tensorflow/lite/Interpreter#setCancelled(boolean)">setCancelled(boolean)</a>.
+     * href="https://developers.google.com/edge/api/tflite/java/org/tensorflow/lite/Interpreter#setCancelled(boolean)">setCancelled(boolean)</a>.
      * If this interpreter is cancellable and such a method is invoked, a cancellation flag will be
      * set to true. The interpreter will check the flag between Op invocations, and if it's {@code
      * true}, the interpreter will stop execution. The interpreter will remain a cancelled state
@@ -184,7 +184,7 @@ public interface InterpreterApi extends AutoCloseable {
 
       /**
        * Use a TF Lite runtime implementation provided by the OS or system services. This will be
-       * obtained from a system library / shared object / service, such as Google Play Services. It
+       * obtained from a system library / shared object / service, such as Google Play services. It
        * may be newer than the version linked into the application (if any). If there is no suitable
        * TF Lite runtime implementation provided by the system, then attempting to create an
        * InterpreterApi instance with this TfLiteRuntime setting will throw an IllegalStateException
@@ -316,7 +316,7 @@ public interface InterpreterApi extends AutoCloseable {
    *     that it is set the appropriate write position. A null value is allowed, and is useful for
    *     certain cases, e.g., if the caller is using a {@link Delegate} that allows buffer handle
    *     interop, and such a buffer has been bound to the output {@link Tensor} (see also <a
-   *     href="https://www.tensorflow.org/lite/api_docs/java/org/tensorflow/lite/Interpreter.Options#setAllowBufferHandleOutput(boolean)">Interpreter.Options#setAllowBufferHandleOutput(boolean)</a>),
+   *     href="https://developers.google.com/edge/api/tflite/java/org/tensorflow/lite/Interpreter.Options#setAllowBufferHandleOutput(boolean)">Interpreter.Options#setAllowBufferHandleOutput(boolean)</a>),
    *     or if the graph has dynamically shaped outputs and the caller must query the output {@link
    *     Tensor} shape after inference has been invoked, fetching the data directly from the output
    *     tensor (via {@link Tensor#asReadOnlyBuffer()}).
@@ -397,24 +397,27 @@ public interface InterpreterApi extends AutoCloseable {
   void allocateTensors();
 
   /**
-   * Resizes idx-th input of the native model to the given dims.
+   * Resizes the input at the given index of the native model to the given dims.
    *
-   * @throws IllegalArgumentException if {@code idx} is negative or is not smaller than the number
-   *     of model inputs; or if error occurs when resizing the idx-th input.
+   * @throws IllegalArgumentException if {@code index} is negative or is not smaller than the number
+   *     of model inputs; or if error occurs when resizing the input at the given index.
    */
-  void resizeInput(int idx, int @NonNull [] dims);
+  @SuppressWarnings("NonApiType")
+  void resizeInput(int index, int @NonNull [] dims);
 
   /**
-   * Resizes idx-th input of the native model to the given dims.
+   * Resizes the input at the given index of the native model to the given dims.
    *
    * <p>When `strict` is True, only unknown dimensions can be resized. Unknown dimensions are
    * indicated as `-1` in the array returned by `Tensor.shapeSignature()`.
    *
-   * @throws IllegalArgumentException if {@code idx} is negative or is not smaller than the number
-   *     of model inputs; or if error occurs when resizing the idx-th input. Additionally, the error
-   *     occurs when attempting to resize a tensor with fixed dimensions when `strict` is True.
+   * @throws IllegalArgumentException if {@code index} is negative or is not smaller than the number
+   *     of model inputs; or if error occurs when resizing the input at the given index.
+   *     Additionally, the error occurs when attempting to resize a tensor with fixed dimensions
+   *     when `strict` is True.
    */
-  void resizeInput(int idx, int @NonNull [] dims, boolean strict);
+  @SuppressWarnings("NonApiType")
+  void resizeInput(int index, int @NonNull [] dims, boolean strict);
 
   /** Gets the number of input tensors. */
   int getInputTensorCount();

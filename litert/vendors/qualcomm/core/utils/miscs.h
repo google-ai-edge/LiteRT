@@ -12,15 +12,11 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <limits>
 #include <memory>
-#include <optional>
-#include <string_view>
 #include <type_traits>
 #include <vector>
 
 #include "absl/types/span.h"  // from @com_google_absl
-#include "litert/vendors/qualcomm/core/schema/soc_table.h"
 #include "QnnInterface.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
 namespace qnn {
@@ -34,6 +30,10 @@ inline bool IsStrEq(const char* input, const char* golden) {
 }
 
 }  // namespace miscs
+
+// Returns the enum name for a Qnn_DataType_t (e.g. "QNN_DATATYPE_FLOAT_32"),
+// or "QNN_DATATYPE_UNKNOWN" for unrecognized values. For logging.
+const char* QnnDataTypeName(Qnn_DataType_t data_type);
 
 constexpr uint32_t kQuantBitWidth4 = 4;
 constexpr uint32_t kQuantBitWidth2 = 2;
@@ -94,6 +94,5 @@ inline const QNN_INTERFACE_VER_TYPE* ResolveQnnApi(
 }
 #endif  // !defined(_WIN32)
 
-std::optional<::qnn::SocInfo> FindSocModel(std::string_view soc_model_name);
 }  // namespace qnn
 #endif  // ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_UTILS_MISCS_H_

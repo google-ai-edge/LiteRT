@@ -35,6 +35,10 @@ class LinkedFlatHashMap {
 
   template <bool Const>
   class Iterator {
+    using MapType = std::conditional_t<Const, const Map, Map>;
+    using ListIteratorType =
+        std::conditional_t<Const, typename List::const_iterator,
+                           typename List::iterator>;
     using ValueType = std::conditional_t<Const, const value_type, value_type>;
 
    public:
@@ -72,11 +76,11 @@ class LinkedFlatHashMap {
    private:
     friend class LinkedFlatHashMap;
 
-    Iterator(Map* map, typename List::iterator list_it)
+    Iterator(MapType* map, ListIteratorType list_it)
         : map_(map), list_it_(list_it) {}
 
-    Map* map_;
-    typename List::iterator list_it_;
+    MapType* map_;
+    ListIteratorType list_it_;
   };
 
   using iterator = Iterator<false>;
@@ -87,12 +91,33 @@ class LinkedFlatHashMap {
     list_.clear();
   }
 
+  void swap(LinkedFlatHashMap& other) {
+    map_.swap(other.map_);
+    list_.swap(other.list_);
+  }
+
   std::pair<iterator, bool> insert(std::pair<K, V> key_value) {
     auto [it, inserted] = map_.emplace(key_value.first, list_.end());
     if (inserted) {
       it->second = list_.insert(list_.end(), std::move(key_value));
     }
     return {{&map_, it->second}, inserted};
+  }
+
+  bool contains(const K& key) const { return map_.contains(key); }
+
+  // Returns an iterator to the element with the given key, or `end()` if the
+  // key is not present. Does not insert.
+  iterator find(const K& key) {
+    auto map_it = map_.find(key);
+    if (map_it == map_.end()) return end();
+    return {&map_, map_it->second};
+  }
+
+  const_iterator find(const K& key) const {
+    auto map_it = map_.find(key);
+    if (map_it == map_.end()) return cend();
+    return {&map_, map_it->second};
   }
 
   V& operator[](const K& key) {

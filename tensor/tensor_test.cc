@@ -16,27 +16,39 @@ limitations under the License.
 #include "tensor/tensor.h"
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <type_traits>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
+#include "tensor/internal/arithmetic_helpers.h"
 #include "tensor/internal/graph.h"
+#include "tensor/utils/macros.h"
 #include "tensor/utils/matchers.h"
 
 namespace litert::tensor {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::litert::tensor::IsOk;
 using ::litert::tensor::IsOkAndHolds;
 using ::testing::Address;
+using ::testing::AllOf;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::Not;
+using ::testing::SizeIs;
 using ::testing::StrEq;
 
 MATCHER(IsValidTensor, "") {
@@ -100,6 +112,36 @@ TEST(TensorTest, SetBufferOnRValueWorks) {
   Tensor a = TensorHandle().SetBuffer(expected_buffer);
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & buffer, a.GetBuffer());
   EXPECT_THAT(buffer.Lock(), ElementsAreArray(expected_buffer->Lock()));
+}
+
+TEST(TensorTest, BuildWithIntegerScalarWorks) {
+  Tensor a =
+      TensorHandle(TensorInit{.type = Type::kI32, .shape = {1}, .buffer = 3});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & buffer, a.GetBuffer());
+  EXPECT_THAT(buffer.Lock().As<const int>(), ElementsAre(3));
+}
+
+TEST(TensorTest, BuildWithFloatingScalarWorks) {
+  Tensor a = TensorHandle(
+      TensorInit{.type = Type::kFP32, .shape = {1}, .buffer = 3.14});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & buffer, a.GetBuffer());
+  EXPECT_THAT(buffer.Lock().As<const float>(), ElementsAre(3.14));
+}
+
+TEST(TensorTest, BuildWithScalarInfersTypeAndShape) {
+  Tensor a = TensorHandle(TensorInit{.buffer = 3.14});
+  EXPECT_THAT(a.GetType(), Type::kFP64);
+  EXPECT_THAT(a.GetShape(), ElementsAre(1));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & buffer, a.GetBuffer());
+  EXPECT_THAT(buffer.Lock().As<const double>(), ElementsAre(3.14));
+}
+
+TEST(TensorTest, BuildWithScalarBroadcastsShape) {
+  Tensor a = TensorHandle(TensorInit{.shape = {2, 3}, .buffer = 3.14f});
+  EXPECT_THAT(a.GetType(), Type::kFP32);
+  EXPECT_THAT(a.GetShape(), ElementsAre(2, 3));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & buffer, a.GetBuffer());
+  EXPECT_THAT(buffer.Lock().As<const float>(), AllOf(SizeIs(6), Each(3.14)));
 }
 
 TEST(TensorTest, DefaultConstructedTensorDontHaveAProducer) {
@@ -185,7 +227,7 @@ TEST(TensorTest, SetQuantizationWorks) {
   Tensor a;
   auto quantization = std::make_shared<PerChannelAffineQuantization>();
   quantization->scales = {0.5f};
-  quantization->zero_points = {128};
+  quantization->zero_points = ZeroPoints::Int({128});
   quantization->quantized_dimension = 1;
 
   a.SetQuantization(quantization);
@@ -225,6 +267,58 @@ TEST(TensorTest, ShallowCloneTo) {
   EXPECT_THAT(clone.GetType(), Eq(model.GetType()));
   EXPECT_THAT(clone.GetShape(), Eq(model.GetShape()));
   EXPECT_THAT(clone.GetBuffer(), IsOkAndHolds(Address(Eq(buffer.get()))));
+}
+
+TEST(TensorTest, MacroErrorTensorRecordsCallerLocation) {
+  const int line = __LINE__ + 2;
+  auto make_tensor = []() -> TensorHandle {
+    LRT_TENSOR_RETURN_IF_ERROR(absl::InternalError("Internal."));
+    return TensorHandle();
+  };
+  const TensorHandle t = make_tensor();
+  const absl::Status status = t.GetStatus();
+
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kInternal, "Internal."));
+  EXPECT_EQ(graph::GetLocation(t.GetRaw()).line(), line);
+  ASSERT_THAT(status.GetSourceLocations(), Not(IsEmpty()));
+  EXPECT_EQ(status.GetSourceLocations().back().line(), line);
+}
+
+TEST(TensorTest, AnnotatedMacroErrorReturnsTensor) {
+  absl::StatusOr<int> error = absl::InternalError("a");
+  const int line = __LINE__ + 2;
+  auto make_tensor = [&]() -> Tensor<> {
+    LRT_TENSOR_ASSIGN_OR_RETURN([[maybe_unused]] int value, error, _ << "b");
+    return Tensor<>();
+  };
+  const Tensor<> t = make_tensor();
+
+  EXPECT_THAT(t.GetStatus(), StatusIs(absl::StatusCode::kInternal, "a; b"));
+  EXPECT_EQ(graph::GetLocation(t.GetRaw()).line(), line);
+}
+
+TEST(TensorTest, MacroErrorTensorSupportsStatusBuilderFunctions) {
+  const int line = __LINE__ + 2;
+  auto make_tensor = []() -> TensorHandle {
+    LRT_TENSOR_RETURN_IF_ERROR(absl::InternalError("a")).SetPrepend() << "b: ";
+    return TensorHandle();
+  };
+  const TensorHandle t = make_tensor();
+
+  EXPECT_THAT(t.GetStatus(), StatusIs(absl::StatusCode::kInternal, "b: a"));
+  EXPECT_EQ(graph::GetLocation(t.GetRaw()).line(), line);
+}
+
+TEST(TensorTest, CheckTensorsSupportsOptionals) {
+  Tensor<> valid({.type = Type::kFP32, .shape = {1}});
+  Tensor<> invalid(absl::InternalError("bad tensor"));
+  std::optional<Tensor<>> empty_opt = std::nullopt;
+  std::optional<Tensor<>> valid_opt = valid;
+  std::optional<Tensor<>> invalid_opt = invalid;
+
+  EXPECT_THAT(CheckTensors(valid, empty_opt, valid_opt), IsOk());
+  EXPECT_THAT(CheckTensors(valid, empty_opt, invalid_opt),
+              StatusIs(absl::StatusCode::kInternal, "bad tensor"));
 }
 
 }  // namespace

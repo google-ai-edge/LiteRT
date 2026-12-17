@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 # Description:
 # TensorFlow Lite Java API.
 
@@ -6,6 +21,7 @@ load("@build_bazel_rules_android//android:rules.bzl", "android_library")
 load("@org_tensorflow//tensorflow/java:build_defs.bzl", "JAVACOPTS")
 load("@rules_java//java:defs.bzl", "java_library", "java_test")
 load("//tflite:build_def.bzl", "tflite_cc_library_with_c_headers_test", "tflite_jni_linkopts", "tflite_linkopts_no_undefined")
+load("//tflite:special_rules.bzl", "tflite_android_jni_library")
 load("//tflite/core/shims:cc_library_with_tflite.bzl", "android_library_with_tflite", "cc_library_with_tflite", "java_library_with_tflite", "java_test_with_tflite", "jni_binary_with_tflite")
 load("//tflite/delegates/flex:build_def.bzl", "tflite_flex_android_library")
 load("//tflite/java:aar_with_jni.bzl", "aar_with_jni", "aar_without_jni")
@@ -836,6 +852,8 @@ java_test(
         "no_cuda_on_cpu_tap",  # CUDA + flex is not officially supported.
         "no_gpu",  # GPU + flex is not officially supported.
         "no_oss",  # Currently requires --config=monolithic, b/118895218.
+        "noasan",  # b/494579957: JVM shutdown rseq crash under ASAN.
+        "notsan",  # b/494579957: JVM shutdown rseq crash under TSAN.
     ],
     test_class = "org.tensorflow.lite.InterpreterFlexTest",
     visibility = ["//visibility:private"],
@@ -1004,6 +1022,7 @@ alias(
 
 cc_library_with_tflite(
     name = "tensorflowlite_native",
+    android_jni_library = tflite_android_jni_library(),
     tflite_jni_binaries = ["libtensorflowlite_jni.so"],
 )
 

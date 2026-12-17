@@ -17,7 +17,7 @@
 import {Environment} from './environment';
 import {getGlobalLiteRt} from './global_litert';
 import {Tensor} from './tensor';
-import {LiteRtTensorBuffer, TensorBufferType} from './wasm_binding_types';
+import {LiteRtTensorHandle, TensorBufferType, unwrapWasmResult} from './wasm_binding_types';
 
 /**
  * Copies a tensor from host memory to host memory.
@@ -36,43 +36,44 @@ export async function copyHostMemoryToHostMemory(
     ): Promise<Tensor> {
   const environment = options.environment ?? cpuTensor.environment;
   const liteRtWasm = getGlobalLiteRt().liteRtWasm;
-  const srcTensorBuffer = cpuTensor.liteRtTensorBuffer;
-  const bufferType = srcTensorBuffer.bufferType();
+  const srcTensorHandle = cpuTensor.liteRtTensorHandle;
+  const bufferType = unwrapWasmResult(srcTensorHandle.bufferType());
   if (bufferType.value !== TensorBufferType.HOST_MEMORY) {
     throw new Error(
         'Source tensor is not in host memory. Cannot copy to host memory.');
   }
 
-  const srcTensorMemoryPtr = srcTensorBuffer.lock(
+  const srcTensorMemoryPtr = unwrapWasmResult(srcTensorHandle.lock(
       liteRtWasm.LiteRtTensorBufferLockMode.READ,
-  );
-  let destTensorBuffer: LiteRtTensorBuffer|undefined;
+      ));
+  let destTensorHandle: LiteRtTensorHandle|undefined;
   try {
-    destTensorBuffer = liteRtWasm.LiteRtTensorBuffer.createManaged(
-        environment.liteRtEnvironment,
-        liteRtWasm.LiteRtTensorBufferType.HOST_MEMORY,
-        srcTensorBuffer.tensorType(),
-        srcTensorBuffer.size(),
-    );
+    destTensorHandle =
+        unwrapWasmResult(liteRtWasm.LiteRtTensorHandle.createManaged(
+            environment.liteRtEnvironment,
+            liteRtWasm.LiteRtTensorBufferType.HOST_MEMORY,
+            unwrapWasmResult(srcTensorHandle.tensorType()),
+            unwrapWasmResult(srcTensorHandle.size()),
+            ));
 
-    const destMemoryPointer = destTensorBuffer.lock(
+    const destMemoryPointer = unwrapWasmResult(destTensorHandle.lock(
         liteRtWasm.LiteRtTensorBufferLockMode.WRITE,
-    );
+        ));
     try {
       const srcTensorMemoryView = new Uint8Array(
           liteRtWasm.HEAPU8.buffer,
           srcTensorMemoryPtr,
-          srcTensorBuffer.size(),
+          unwrapWasmResult(srcTensorHandle.size()),
       );
       liteRtWasm.HEAPU8.set(srcTensorMemoryView, destMemoryPointer);
     } finally {
-      destTensorBuffer.unlock();
+      unwrapWasmResult(destTensorHandle.unlock());
     }
   } finally {
-    srcTensorBuffer.unlock();
+    unwrapWasmResult(srcTensorHandle.unlock());
   }
-  if (!destTensorBuffer) {
-    throw new Error('Failed to create destination tensor buffer.');
+  if (!destTensorHandle) {
+    throw new Error('Failed to create destination tensor handle.');
   }
-  return new Tensor(destTensorBuffer, environment);
+  return new Tensor(destTensorHandle, environment);
 }

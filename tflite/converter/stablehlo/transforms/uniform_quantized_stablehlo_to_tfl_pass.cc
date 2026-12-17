@@ -47,8 +47,8 @@ limitations under the License.
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"  // from @llvm-project
 #include "stablehlo/dialect/StablehloOps.h"  // from @stablehlo
 #include "tflite/converter/ir/tfl_ops.h"
-#include "tensorflow/compiler/mlir/quantization/common/attrs_and_constraints.h"
-#include "tensorflow/compiler/mlir/quantization/common/uniform_quantized_types.h"
+#include "tflite/converter/quantization/common/uniform_quantized_types.h"
+#include "tflite/converter/stablehlo/transforms/quant_attrs_and_constraints.h"
 
 #define DEBUG_TYPE "uniform-quantized-stablehlo-to-tfl"
 
@@ -56,26 +56,21 @@ namespace mlir {
 namespace odml {
 namespace {
 
-using ::mlir::quant::CastI64ArrayToI32;
-using ::mlir::quant::CastI64ToI32;
-using ::mlir::quant::CreateI32F32UniformQuantizedPerAxisType;
-using ::mlir::quant::CreateI32F32UniformQuantizedType;
-using ::mlir::quant::CreateI8F32UniformQuantizedPerAxisType;
-using ::mlir::quant::CreateI8F32UniformQuantizedType;
-using ::mlir::quant::FindOperandOfType;
-using ::mlir::quant::FindUserOfType;
-using ::mlir::quant::GetElementType;
-using ::mlir::quant::IsDotGeneralFullyConnected;
-using ::mlir::quant::IsI32F32UniformQuantizedPerAxisType;
-using ::mlir::quant::IsI32F32UniformQuantizedType;
-using ::mlir::quant::IsI8F32UniformQuantizedPerAxisType;
-using ::mlir::quant::IsI8F32UniformQuantizedType;
-using ::mlir::quant::IsOpFullyQuantized;
-using ::mlir::quant::IsQuantizedTensorType;
-using ::mlir::quant::IsSupportedByTfliteQuantizeOrDequantizeOps;
 using ::mlir::quant::QuantizedType;
 using ::mlir::quant::UniformQuantizedPerAxisType;
 using ::mlir::quant::UniformQuantizedType;
+using ::mlir::TFL::CreateI32F32UniformQuantizedPerAxisType;
+using ::mlir::TFL::CreateI32F32UniformQuantizedType;
+using ::mlir::TFL::CreateI8F32UniformQuantizedPerAxisType;
+using ::mlir::TFL::CreateI8F32UniformQuantizedType;
+using ::mlir::TFL::GetElementType;
+using ::mlir::TFL::IsI32F32UniformQuantizedPerAxisType;
+using ::mlir::TFL::IsI32F32UniformQuantizedType;
+using ::mlir::TFL::IsI8F32UniformQuantizedPerAxisType;
+using ::mlir::TFL::IsI8F32UniformQuantizedType;
+using ::mlir::TFL::IsOpFullyQuantized;
+using ::mlir::TFL::IsQuantizedTensorType;
+using ::mlir::TFL::IsSupportedByTfliteQuantizeOrDequantizeOps;
 
 const char* kPaddingSame = "SAME";
 const char* kPaddingValid = "VALID";
@@ -122,6 +117,21 @@ Operation* GetBiasConstOp(Operation* op) {
     bias_const_op = FindOperandOfType<stablehlo::ConstantOp>(op);
   }
   return isa<stablehlo::ConstantOp>(bias_const_op) ? bias_const_op : nullptr;
+}
+
+// Reshapes the value of a bias constant to `bias_shape`, the 1D shape of the
+// bias type. The original constant can have extra unit dimensions (e.g. `1x3`),
+// which would not match the per-axis quantization parameters of the bias type.
+// Returns the value unchanged if it cannot be reshaped.
+ElementsAttr ReshapeBiasValue(const ElementsAttr bias_value,
+                              const ArrayRef<int64_t> bias_shape) {
+  auto dense_bias_value = dyn_cast<DenseElementsAttr>(bias_value);
+  if (!dense_bias_value || dense_bias_value.getNumElements() !=
+                               ShapedType::getNumElements(bias_shape)) {
+    return bias_value;
+  }
+  return dense_bias_value.reshape(
+      RankedTensorType::get(bias_shape, dense_bias_value.getElementType()));
 }
 
 // Creates a new `tfl.qconst` op for the quantized filter. Transposes the
@@ -943,8 +953,9 @@ class RewriteQuantizedDotGeneralOpToTflFullyConnectedOrBatchMatmulOp
         if (bias_const_op != nullptr) {
           const auto bias_type = RankedTensorType::getChecked(
               op->getLoc(), bias_shape, bias_quantized_type);
-          const auto bias_value = cast<DenseIntElementsAttr>(
-              cast<stablehlo::ConstantOp>(bias_const_op).getValue());
+          const ElementsAttr bias_value = ReshapeBiasValue(
+              cast<stablehlo::ConstantOp>(bias_const_op).getValue(),
+              bias_shape);
 
           *bias_tfl_op = TFL::QConstOp::create(
               rewriter, op->getLoc(),
@@ -1468,8 +1479,8 @@ class RewriteQuantizedConvolutionOp
     if (fuse_bias_constant && has_i32_output) {
       Operation* add_op = FindUserOfType<stablehlo::AddOp>(op);
       Operation* bias_const_op = GetBiasConstOp(add_op);
-      const ElementsAttr bias_constant_value =
-          cast<stablehlo::ConstantOp>(bias_const_op).getValue();
+      const ElementsAttr bias_constant_value = ReshapeBiasValue(
+          cast<stablehlo::ConstantOp>(bias_const_op).getValue(), bias_shape);
       bias = TFL::QConstOp::create(rewriter, op.getLoc(),
                                    /*output=*/TypeAttr::get(bias_type),
                                    /*value=*/bias_constant_value);
@@ -2044,7 +2055,7 @@ class RewriteQuantizedDynamicSliceOp
                                 PatternRewriter& rewriter) const override {
     if (!IsQuantizedTensorType(op.getOperand().getType()) ||
         !IsQuantizedTensorType(op.getResult().getType()) ||
-        !quant::HasStaticShape(op.getOperand())) {
+        !HasStaticShape(op.getOperand())) {
       return failure();
     }
 
@@ -2186,7 +2197,7 @@ class RewriteHybridQuantizedDotGeneralOp
     Type lhs_element_type =
         llvm::cast<TensorType>(op.getLhs().getType()).getElementType();
     Type dequantized_rhs_type =
-        quant::CloneTypeWithNewElementType(rhs.getType(), lhs_element_type);
+        CloneTypeWithNewElementType(rhs.getType(), lhs_element_type);
     auto dq = TFL::DequantizeOp::create(rewriter, op->getLoc(),
                                         /*output=*/dequantized_rhs_type,
                                         /*input=*/rhs);
@@ -2242,8 +2253,8 @@ class RewriteHybridQuantizedConvolutionOp
 
     Type lhs_element_type =
         llvm::cast<TensorType>(op.getOperand(0).getType()).getElementType();
-    Type dequantized_rhs_type = quant::CloneTypeWithNewElementType(
-        new_filter.getType(), lhs_element_type);
+    Type dequantized_rhs_type =
+        CloneTypeWithNewElementType(new_filter.getType(), lhs_element_type);
     auto dq = TFL::DequantizeOp::create(rewriter, op->getLoc(),
                                         /*output=*/dequantized_rhs_type,
                                         /*input=*/new_filter);

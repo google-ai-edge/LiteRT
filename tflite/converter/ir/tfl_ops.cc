@@ -32,13 +32,11 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/const_init.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/escaping.h"  // from @com_google_absl
-#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "Eigen/Core"  // from @eigen_archive
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -54,6 +52,7 @@ limitations under the License.
 #include "llvm/ADT/TypeSwitch.h"  // IWYU pragma: keep
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Threading.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"  // from @llvm-project
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
@@ -85,18 +84,14 @@ limitations under the License.
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "mlir/Transforms/FoldUtils.h"  // from @llvm-project
 #include "mlir/Transforms/InliningUtils.h"  // from @llvm-project
+#include "tflite/converter/ir/tfl_traits.h"
+#include "tflite/converter/ir/tfl_types.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_traits.h"
+#include "tflite/converter/quantization/common/quantization_lib/quantization_utils.h"
 #include "tflite/converter/utils/arithmetic_count_util.h"
 #include "tflite/converter/utils/attribute_utils.h"
 #include "tflite/converter/utils/shape_and_size_utils.h"
 #include "tflite/converter/utils/utils.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_op_interfaces.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops_a_m.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
-#include "tensorflow/compiler/mlir/tensorflow/utils/dynamic_shape_utils.h"
-#include "tensorflow/core/framework/kernel_shape_util.h"
-#include "tensorflow/core/util/padding.h"
 
 // TODO(b/493282789): Enable DenseResourceElementsAttr constant folding with
 // more peformant folder implementations.
@@ -110,14 +105,14 @@ namespace mlir {
 namespace TFL {
 
 // go/keep-sorted start
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CeilOp);
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CosOp);
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(FloorOp);
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(LocalResponseNormalizationOp);
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(NegOp);
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(RoundOp);
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(SinOp);
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(SquareOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CeilOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CosOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(FloorOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(LocalResponseNormalizationOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(NegOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(RoundOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(SinOp);
+TFL_INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(SquareOp);
 // go/keep-sorted end
 
 namespace {
@@ -158,9 +153,15 @@ void printOneResultOp(Operation* op, OpAsmPrinter& p) {
   p << " : " << resultType;
 }
 
+// Returns true if `op` is the TF dialect op named `op_name`. TF ops are matched
+// by name so that the TFL dialect does not depend on the TF dialect.
+static bool IsTFOpNamed(Operation* op, StringRef op_name) {
+  return op != nullptr && op->getName().getStringRef() == op_name;
+}
+
 Operation* getDefiningBroadcastArgsOp(Value operand) {
   auto* defining_op = operand.getDefiningOp();
-  if (!llvm::dyn_cast_or_null<TF::BroadcastToOp>(defining_op) &&
+  if (!IsTFOpNamed(defining_op, "tf.BroadcastTo") &&
       !llvm::dyn_cast_or_null<TFL::BroadcastToOp>(defining_op)) {
     return nullptr;
   }
@@ -168,7 +169,7 @@ Operation* getDefiningBroadcastArgsOp(Value operand) {
   Value broadcast_shape = defining_op->getOperand(
       1);  // Broadcasted shape operand of BroadcastTo op.
   Operation* parent_of_defining_op = broadcast_shape.getDefiningOp();
-  if (!llvm::dyn_cast_or_null<TF::BroadcastArgsOp>(parent_of_defining_op) &&
+  if (!IsTFOpNamed(parent_of_defining_op, "tf.BroadcastArgs") &&
       !llvm::dyn_cast_or_null<TFL::BroadcastArgsOp>(parent_of_defining_op)) {
     return nullptr;
   }
@@ -259,7 +260,9 @@ bool HasDenseResourceOperand(mlir::Operation* op) {
 // TODO(b/394905516): Remove this once we have a way to configure the threshold.
 bool ShouldFoldOperation(Operation* inst) {
   if (!(ENABLE_DENSE_RESOURCE_ATTR_FOLD) && HasDenseResourceOperand(inst)) {
-    return false;
+    if (!llvm::isa<TransposeOp, ReshapeOp>(inst)) {
+      return false;
+    }
   }
 
   auto get_size = [&](TypeRange types) {
@@ -565,7 +568,7 @@ bool VerifySubOpShapeConstraints(SubOp op) {
 
   // Allows F32, QUI8, and QI16 outputs when the operands have valid shapes,
   // which are broadcastable shapes up to five dimension or have same shapes.
-  if (element_type.isF32() || IsI32Type(element_type) ||
+  if (element_type.isF32() || element_type.isF16() || IsI32Type(element_type) ||
       IsI64Type(element_type) || IsQUI8Type(element_type) ||
       IsQI16Type(element_type)) {
     return VerifyOperandsHaveSameShapesOrBroadcastableShape(
@@ -737,11 +740,154 @@ struct TensorFlowLiteDialectFoldInterface : public DialectFoldInterface {
   }
 };
 
+//===----------------------------------------------------------------------===//
+// BlockwiseQuantType
+//===----------------------------------------------------------------------===//
+
+LogicalResult BlockwiseQuantType::verifyInvariants(
+    function_ref<InFlightDiagnostic()> emit_error, Type storage_type,
+    Type expressed_type, ArrayRef<int64_t> block_shape, ElementsAttr scales,
+    ElementsAttr zero_points) {
+  auto storage_int = mlir::dyn_cast_or_null<IntegerType>(storage_type);
+  if (!storage_int || storage_int.getWidth() < 2 ||
+      storage_int.getWidth() > 32) {
+    return emit_error() << "expects an integer storage type of 2 to 32 bits, "
+                           "got "
+                        << storage_type;
+  }
+  if (!mlir::isa_and_nonnull<FloatType>(expressed_type)) {
+    return emit_error() << "expects a floating point expressed type, got "
+                        << expressed_type;
+  }
+  for (int64_t block_size : block_shape) {
+    if (block_size <= 0) {
+      return emit_error() << "expects a positive block_shape, got ["
+                          << block_shape << "]";
+    }
+  }
+
+  auto verify_params = [&](ElementsAttr params,
+                           StringRef name) -> LogicalResult {
+    auto type = mlir::dyn_cast<RankedTensorType>(params.getType());
+    if (!type || !type.hasStaticShape()) {
+      return emit_error() << "expects statically shaped " << name << ", got "
+                          << params.getType();
+    }
+    if (type.getRank() != static_cast<int64_t>(block_shape.size())) {
+      return emit_error() << "expects " << name << " of rank "
+                          << block_shape.size() << " to match block_shape, got "
+                          << type;
+    }
+    return success();
+  };
+
+  if (!scales) return emit_error() << "expects scales";
+  if (failed(verify_params(scales, "scales"))) return failure();
+  if (!mlir::isa<FloatType>(scales.getElementType())) {
+    return emit_error() << "expects floating point scales, got "
+                        << scales.getType();
+  }
+  if (zero_points) {
+    if (failed(verify_params(zero_points, "zero_points"))) return failure();
+    if (!mlir::isa<IntegerType, FloatType>(zero_points.getElementType())) {
+      return emit_error() << "expects integer or floating point zero_points, "
+                             "got "
+                          << zero_points.getType();
+    }
+  }
+  return success();
+}
+
+LogicalResult BlockwiseQuantType::verifyForShape(
+    function_ref<InFlightDiagnostic()> emit_error,
+    ArrayRef<int64_t> shape) const {
+  ArrayRef<int64_t> block_shape = getBlockShape();
+  if (shape.size() != block_shape.size()) {
+    return emit_error() << "expects one block_shape entry per dimension of a "
+                           "tensor of rank "
+                        << shape.size() << ", got [" << block_shape << "]";
+  }
+  auto verify_grid = [&](ElementsAttr params, StringRef name) -> LogicalResult {
+    if (!params) return success();
+    ArrayRef<int64_t> params_shape = params.getShapedType().getShape();
+    for (auto [dim, dim_size] : llvm::enumerate(shape)) {
+      if (ShapedType::isDynamic(dim_size)) continue;
+      const int64_t num_blocks = llvm::divideCeil(dim_size, block_shape[dim]);
+      if (params_shape[dim] != 1 && params_shape[dim] != num_blocks) {
+        return emit_error()
+               << "expects " << name << " dimension " << dim << " to be 1 or "
+               << num_blocks << " (the number of blocks), got "
+               << params.getType();
+      }
+    }
+    return success();
+  };
+  if (failed(verify_grid(getScales(), "scales")) ||
+      failed(verify_grid(getZeroPoints(), "zero_points"))) {
+    return failure();
+  }
+  return success();
+}
+
+namespace {
+
+void PrintBlockwiseQuantType(BlockwiseQuantType type, DialectAsmPrinter& os) {
+  os << "blockwise_quant<" << type.getStorageType() << " -> "
+     << type.getExpressedType() << ", block_shape = [";
+  llvm::interleaveComma(type.getBlockShape(), os);
+  os << "], scales = " << type.getScales();
+  if (type.getZeroPoints()) {
+    os << ", zero_points = " << type.getZeroPoints();
+  }
+  os << ">";
+}
+
+Type ParseBlockwiseQuantType(MLIRContext* context, DialectAsmParser& parser) {
+  const llvm::SMLoc loc = parser.getCurrentLocation();
+  Type storage_type, expressed_type;
+  SmallVector<int64_t> block_shape;
+  ElementsAttr scales, zero_points;
+
+  auto parse_block_size = [&]() -> ParseResult {
+    int64_t block_size;
+    if (parser.parseInteger(block_size)) return failure();
+    block_shape.push_back(block_size);
+    return success();
+  };
+  if (parser.parseLess() || parser.parseType(storage_type) ||
+      parser.parseArrow() || parser.parseType(expressed_type) ||
+      parser.parseComma() || parser.parseKeyword("block_shape") ||
+      parser.parseEqual() ||
+      parser.parseCommaSeparatedList(AsmParser::Delimiter::Square,
+                                     parse_block_size) ||
+      parser.parseComma() || parser.parseKeyword("scales") ||
+      parser.parseEqual() || parser.parseAttribute(scales)) {
+    return nullptr;
+  }
+  if (succeeded(parser.parseOptionalComma())) {
+    if (parser.parseKeyword("zero_points") || parser.parseEqual() ||
+        parser.parseAttribute(zero_points)) {
+      return nullptr;
+    }
+  }
+  if (parser.parseGreater()) return nullptr;
+  return BlockwiseQuantType::getChecked([&] { return parser.emitError(loc); },
+                                        context, storage_type, expressed_type,
+                                        block_shape, scales, zero_points);
+}
+
+}  // namespace
+
 void TFLDialect::printType(Type type, DialectAsmPrinter& os) const {
   if (mlir::isa<ControlType>(type)) {
     os << "control";
     return;
   }
+  if (auto blockwise_type = mlir::dyn_cast<BlockwiseQuantType>(type)) {
+    PrintBlockwiseQuantType(blockwise_type, os);
+    return;
+  }
+  if (PrintTflType(type, os)) return;
   os << "<unknown TFL type>";
 }
 
@@ -749,6 +895,13 @@ Type TFLDialect::parseType(DialectAsmParser& parser) const {
   StringRef data_type;
   if (parser.parseKeyword(&data_type)) return Type();
   if (data_type == "control") return ControlType::get(getContext());
+  if (data_type == "blockwise_quant") {
+    return ParseBlockwiseQuantType(getContext(), parser);
+  }
+  if (std::optional<Type> type =
+          ParseTflType(getContext(), data_type, parser)) {
+    return *type;
+  }
   parser.emitError(parser.getNameLoc()) << "unknown TFL type: " << data_type;
   return nullptr;
 }
@@ -764,7 +917,8 @@ void TFLDialect::initialize() {
       >();
   addInterfaces<TensorFlowLiteInlinerInterface,
                 TensorFlowLiteDialectFoldInterface>();
-  addTypes<ControlType>();
+  addTypes<ControlType, BlockwiseQuantType, StringType, Quint8Type,
+           ResourceType, VariantType>();
 }
 
 //===----------------------------------------------------------------------===//
@@ -1213,8 +1367,8 @@ void buildComparisonBinOp(Builder* builder, OperationState& result, Value lhs,
   // Comparison binary ops always return i1 tensor.
   if (auto shaped_type = mlir::dyn_cast<RankedTensorType>(result_type)) {
     auto result_shape = shaped_type.getShape();
-    result.types.push_back(tensorflow::GetTypeFromTFTensorShape(
-        result_shape, builder->getI1Type()));
+    result.types.push_back(
+        mlir::TFL::GetTypeFromTFLiteShape(result_shape, builder->getI1Type()));
   } else {
     result.types.push_back(UnrankedTensorType::get(builder->getI1Type()));
   }
@@ -1624,8 +1778,9 @@ LogicalResult CustomTfOp::inferReturnTypes(
 
   if (op.getRegions().empty()) return success();
   auto* real_op = &op.getBody().front().front();
-  if (llvm::isa<TF::FakeQuantWithMinMaxArgsOp, TF::FakeQuantWithMinMaxVarsOp,
-                TF::FakeQuantWithMinMaxVarsPerChannelOp>(real_op)) {
+  if (IsTFOpNamed(real_op, "tf.FakeQuantWithMinMaxArgs") ||
+      IsTFOpNamed(real_op, "tf.FakeQuantWithMinMaxVars") ||
+      IsTFOpNamed(real_op, "tf.FakeQuantWithMinMaxVarsPerChannel")) {
     Value input = *operands.begin();
     inferredReturnTypes.assign({input.getType()});
   }
@@ -1647,7 +1802,7 @@ LogicalResult GatherOp::verify() {
   GatherOp op = *this;
   ShapedType params_type = mlir::cast<ShapedType>(op.getParams().getType());
   // TFLite gather kernel supports 1D string input only.
-  if (isa<mlir::TF::StringType>(params_type.getElementType())) {
+  if (IsStringType(params_type.getElementType())) {
     if (params_type.hasRank() && params_type.getRank() != 1) {
       return op.emitOpError(
                  "expect 1d input when the given type is string, got ")
@@ -1782,10 +1937,53 @@ OpFoldResult GatherOp::fold(GatherOp::FoldAdaptor adaptor) {
 // GatherNd op
 //===----------------------------------------------------------------------===//
 
+// Returns true if `indices`, read in order, list every coordinate of the
+// leading `indices.shape[-1]` dimensions of `params_type` exactly once in
+// row-major order, and `result_type` equals `params_type`. Such a gather copies
+// `params` unchanged.
+static bool IsIdentityGatherNd(DenseIntElementsAttr indices,
+                               ShapedType params_type, Type result_type) {
+  if (!params_type.hasStaticShape() || result_type != params_type) {
+    return false;
+  }
+  auto indices_shape = indices.getType().getShape();
+  if (indices_shape.empty()) return false;
+  const int64_t depth = indices_shape.back();
+  auto params_shape = params_type.getShape();
+  if (depth <= 0 || depth > static_cast<int64_t>(params_shape.size())) {
+    return false;
+  }
+  // indices.shape[:-1] must equal params.shape[:depth] for the result shape to
+  // match params; the type equality above already guarantees the element type.
+  if (!llvm::equal(indices_shape.drop_back(), params_shape.take_front(depth))) {
+    return false;
+  }
+  llvm::SmallVector<int64_t> coord(depth, 0);
+  auto it = indices.getValues<APInt>().begin();
+  const int64_t num_indices = indices.getNumElements() / depth;
+  for (int64_t i = 0; i < num_indices; ++i) {
+    for (int64_t j = 0; j < depth; ++j, ++it) {
+      if ((*it).getSExtValue() != coord[j]) return false;
+    }
+    // Advance the expected row-major coordinate.
+    for (int64_t j = depth - 1; j >= 0; --j) {
+      if (++coord[j] < params_shape[j]) break;
+      coord[j] = 0;
+    }
+  }
+  return true;
+}
+
 OpFoldResult GatherNdOp::fold(GatherNdOp::FoldAdaptor adaptor) {
   auto params = mlir::dyn_cast_or_null<DenseElementsAttr>(adaptor.getParams());
   auto indices =
       mlir::dyn_cast_or_null<DenseIntElementsAttr>(adaptor.getIndices());
+
+  if (indices &&
+      IsIdentityGatherNd(indices, mlir::cast<ShapedType>(getParams().getType()),
+                         getType())) {
+    return getParams();
+  }
 
   if (!params || !indices) {
     return nullptr;
@@ -1873,7 +2071,7 @@ struct ConvertBroadcastToReshape : public OpRewritePattern<BroadcastToOp> {
     }
     // Reshape op supports only new shape as I32. Add a cast op to I32 always
     // to make sure the introduced Reshape Op is a valid one.
-    auto result_type = tensorflow::GetTypeFromTFTensorShape(
+    auto result_type = mlir::TFL::GetTypeFromTFLiteShape(
         mlir::cast<RankedTensorType>(op.getShape().getType()).getShape(),
         rewriter.getI32Type());
     auto cast_op =
@@ -1970,6 +2168,301 @@ LogicalResult BatchMatMulOp::verify() {
   return success();
 }
 
+// Folds a BATCH_MATMUL whose operands are both f32 constants. Left unfolded,
+// such an op survives into the flatbuffer and is recomputed on every
+// inference; delegates that require a runtime input also reject it (e.g. ML
+// Drift), splitting the graph. This shows up in DETR-style decoders, where
+// step-0 self-attention runs on constant query embeddings.
+OpFoldResult BatchMatMulOp::fold(FoldAdaptor adaptor) {
+  auto x = mlir::dyn_cast_or_null<DenseElementsAttr>(adaptor.getX());
+  auto y = mlir::dyn_cast_or_null<DenseElementsAttr>(adaptor.getY());
+  if (!x || !y) return {};
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+
+  auto out_type = mlir::dyn_cast<RankedTensorType>(getType());
+  auto x_type = mlir::dyn_cast<RankedTensorType>(x.getType());
+  auto y_type = mlir::dyn_cast<RankedTensorType>(y.getType());
+  if (!out_type || !x_type || !y_type || !out_type.hasStaticShape() ||
+      !x_type.hasStaticShape() || !y_type.hasStaticShape() ||
+      !out_type.getElementType().isF32() || !x_type.getElementType().isF32() ||
+      !y_type.getElementType().isF32() || x_type.getRank() < 2 ||
+      y_type.getRank() < 2 || out_type.getRank() < 2) {
+    return {};
+  }
+
+  const ArrayRef<int64_t> x_shape = x_type.getShape();
+  const ArrayRef<int64_t> y_shape = y_type.getShape();
+  const ArrayRef<int64_t> out_shape = out_type.getShape();
+  const bool adj_x = getAdjX();
+  const bool adj_y = getAdjY();
+  const int64_t m = adj_x ? x_shape.back() : x_shape[x_shape.size() - 2];
+  const int64_t k = adj_x ? x_shape[x_shape.size() - 2] : x_shape.back();
+  const int64_t k_y = adj_y ? y_shape.back() : y_shape[y_shape.size() - 2];
+  const int64_t n = adj_y ? y_shape[y_shape.size() - 2] : y_shape.back();
+  if (k != k_y || out_shape[out_shape.size() - 2] != m ||
+      out_shape.back() != n) {
+    return {};
+  }
+
+  // Batch dims broadcast right-aligned; the verifier guarantees compatibility.
+  const ArrayRef<int64_t> out_batch = out_shape.drop_back(2);
+  const ArrayRef<int64_t> x_batch = x_shape.drop_back(2);
+  const ArrayRef<int64_t> y_batch = y_shape.drop_back(2);
+  // Computed from the batch dims directly (rather than dividing the element
+  // count by m * n) so zero-sized m or n cannot divide by zero.
+  const int64_t num_batches = ShapedType::getNumElements(out_batch);
+
+  // ShouldFoldOperation bounds tensor sizes but not compute; cap the
+  // multiply-accumulate count so canonicalization stays fast.
+  constexpr int64_t kMaxFoldMacs = int64_t{1} << 30;
+  if (num_batches * m * n * k > kMaxFoldMacs) return {};
+
+  // Maps a flat output batch index to the flat batch index of an operand.
+  auto operand_batch = [&](int64_t out_flat, ArrayRef<int64_t> batch) {
+    int64_t flat = 0;
+    int64_t out_stride = num_batches;
+    int64_t offset = out_batch.size() - batch.size();
+    for (int64_t i = 0; i < static_cast<int64_t>(out_batch.size()); ++i) {
+      out_stride /= out_batch[i];
+      const int64_t idx = (out_flat / out_stride) % out_batch[i];
+      const int64_t j = i - offset;
+      if (j >= 0) flat = flat * batch[j] + (batch[j] == 1 ? 0 : idx);
+    }
+    return flat;
+  };
+
+  const std::vector<float> x_vals(x.getValues<float>().begin(),
+                                  x.getValues<float>().end());
+  const std::vector<float> y_vals(y.getValues<float>().begin(),
+                                  y.getValues<float>().end());
+  std::vector<float> result(out_type.getNumElements(), 0.0f);
+  for (int64_t b = 0; b < num_batches; ++b) {
+    const float* xb = x_vals.data() + operand_batch(b, x_batch) * m * k;
+    const float* yb = y_vals.data() + operand_batch(b, y_batch) * k * n;
+    float* ob = result.data() + b * m * n;
+    for (int64_t i = 0; i < m; ++i) {
+      for (int64_t j = 0; j < n; ++j) {
+        // Accumulate in double to limit rounding error for large k.
+        double acc = 0.0;
+        for (int64_t p = 0; p < k; ++p) {
+          const double xv = adj_x ? xb[p * m + i] : xb[i * k + p];
+          const double yv = adj_y ? yb[j * k + p] : yb[p * n + j];
+          acc += xv * yv;
+        }
+        ob[i * n + j] = static_cast<float>(acc);
+      }
+    }
+  }
+  return DenseElementsAttr::get(out_type, llvm::ArrayRef<float>(result));
+}
+
+//===----------------------------------------------------------------------===//
+// BlockwiseQuantizeOp / BlockwiseDequantizeOp
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+// Returns the shape of the scale/zero-point grid implied by tiling `type` with
+// `block_shape`, or failure (after emitting a diagnostic on `op`) if the two
+// are not compatible.
+FailureOr<SmallVector<int64_t>> GetBlockGridShape(Operation* op,
+                                                  ShapedType type,
+                                                  ArrayAttr block_shape) {
+  if (!type.hasStaticShape()) {
+    return op->emitOpError("expects a statically shaped tensor, got ") << type;
+  }
+  ArrayRef<int64_t> shape = type.getShape();
+  if (block_shape.size() != shape.size()) {
+    return op->emitOpError("expects block_shape of rank ")
+           << shape.size() << ", got " << block_shape;
+  }
+
+  SmallVector<int64_t> grid_shape;
+  grid_shape.reserve(shape.size());
+  for (auto [dim, dim_size] : llvm::enumerate(shape)) {
+    auto block_attr = mlir::dyn_cast<IntegerAttr>(block_shape[dim]);
+    if (!block_attr) {
+      return op->emitOpError("expects an integer block_shape, got ")
+             << block_shape;
+    }
+    const int64_t block_size = block_attr.getInt();
+    if (block_size <= 0) {
+      return op->emitOpError("expects a positive block_shape, got ")
+             << block_shape;
+    }
+    if (dim_size % block_size != 0) {
+      return op->emitOpError("expects dimension ")
+             << dim << " (" << dim_size << ") to be divisible by block_shape["
+             << dim << "] (" << block_size << ")";
+    }
+    grid_shape.push_back(dim_size / block_size);
+  }
+  return grid_shape;
+}
+
+// Verifies that `value`, if present, is shaped like the block grid. A
+// dimension of size 1 is accepted anywhere as a broadcast.
+LogicalResult VerifyBlockGridOperand(Operation* op, Value value,
+                                     ArrayRef<int64_t> grid_shape,
+                                     StringRef name) {
+  if (!value || mlir::isa<NoneType>(value.getType())) return success();
+  auto type = mlir::dyn_cast<RankedTensorType>(value.getType());
+  if (!type) return success();
+
+  if (type.getRank() != static_cast<int64_t>(grid_shape.size())) {
+    return op->emitOpError("expects ")
+           << name << " of rank " << grid_shape.size() << ", got " << type;
+  }
+  for (auto [dim, dim_size] : llvm::enumerate(type.getShape())) {
+    if (dim_size != 1 && dim_size != grid_shape[dim]) {
+      return op->emitOpError("expects ")
+             << name << " dimension " << dim << " to be 1 or "
+             << grid_shape[dim] << ", got " << type;
+    }
+  }
+  return success();
+}
+
+}  // namespace
+
+LogicalResult BlockwiseQuantizeOp::verify() {
+  auto grid_shape = GetBlockGridShape(
+      *this, mlir::cast<ShapedType>(getInput().getType()), getBlockShape());
+  if (failed(grid_shape)) return failure();
+
+  if (failed(VerifyBlockGridOperand(*this, getScale(), *grid_shape, "scale")) ||
+      failed(VerifyBlockGridOperand(*this, getZeroPoint(), *grid_shape,
+                                    "zero_point"))) {
+    return failure();
+  }
+
+  if (getScaleType() !=
+      mlir::cast<ShapedType>(getScale().getType()).getElementType()) {
+    return emitOpError("expects the scale element type to match scale_type (")
+           << getScaleType() << ")";
+  }
+  return success();
+}
+
+LogicalResult BlockwiseDequantizeOp::verify() {
+  auto grid_shape = GetBlockGridShape(
+      *this, mlir::cast<ShapedType>(getInput().getType()), getBlockShape());
+  if (failed(grid_shape)) return failure();
+
+  if (failed(
+          VerifyBlockGridOperand(*this, getScales(), *grid_shape, "scales")) ||
+      failed(VerifyBlockGridOperand(*this, getZeroPoints(), *grid_shape,
+                                    "zero_points"))) {
+    return failure();
+  }
+
+  if (getSymmetric() && getZeroPoints() &&
+      !mlir::isa<NoneType>(getZeroPoints().getType())) {
+    auto zero_points = mlir::dyn_cast_or_null<DenseElementsAttr>(
+        getZeroPoints().getDefiningOp()
+            ? getZeroPoints().getDefiningOp()->getAttrOfType<ElementsAttr>(
+                  "value")
+            : nullptr);
+    if (zero_points && !zero_points.isSplat()) {
+      return emitOpError(
+          "expects a per-tensor zero_point when symmetric is set");
+    }
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// DequantizeOp / QConstOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult DequantizeOp::verify() {
+  auto input_type = mlir::dyn_cast<RankedTensorType>(getInput().getType());
+  if (!input_type) return success();
+  auto blockwise_type =
+      mlir::dyn_cast<BlockwiseQuantType>(input_type.getElementType());
+  if (!blockwise_type) return success();
+  return blockwise_type.verifyForShape([&] { return emitOpError(); },
+                                       input_type.getShape());
+}
+
+// Checks that a per-axis quantized `type` has one scale and one zero point for
+// each element along the quantized dimension of the op's value. We compare
+// against the value since its shape is always static, and then make sure the
+// shape of `type` itself agrees with the value where it is known.
+template <typename QConstOpT>
+static LogicalResult VerifyPerAxisQuantParams(QConstOpT op, Type type) {
+  auto shaped_type = mlir::cast<ShapedType>(type);
+  auto per_axis_type = mlir::dyn_cast<quant::UniformQuantizedPerAxisType>(
+      shaped_type.getElementType());
+  if (!per_axis_type) return success();
+  ShapedType value_type = op.getValue().getShapedType();
+  const int64_t value_rank = value_type.hasRank() ? value_type.getRank() : 0;
+  const int64_t quantized_dimension = per_axis_type.getQuantizedDimension();
+  if (quantized_dimension < 0 || quantized_dimension >= value_rank) {
+    return op.emitOpError("expects the quantized dimension ")
+           << quantized_dimension << " to be in the range [0, " << value_rank
+           << ") of value " << value_type;
+  }
+  const int64_t num_scales =
+      static_cast<int64_t>(per_axis_type.getScales().size());
+  const int64_t num_zero_points =
+      static_cast<int64_t>(per_axis_type.getZeroPoints().size());
+  if (value_type.getDimSize(quantized_dimension) != num_scales ||
+      value_type.getDimSize(quantized_dimension) != num_zero_points) {
+    return op.emitOpError("expects ")
+           << value_type.getDimSize(quantized_dimension)
+           << " scales and zero points to match dimension "
+           << quantized_dimension << " of value, got " << num_scales
+           << " scales and " << num_zero_points << " zero points";
+  }
+  if (shaped_type.hasRank() &&
+      (quantized_dimension < 0 ||
+       quantized_dimension >= shaped_type.getRank() ||
+       (!shaped_type.isDynamicDim(quantized_dimension) &&
+        shaped_type.getDimSize(quantized_dimension) != num_scales))) {
+    return op.emitOpError("expects ")
+           << type << " to match value " << value_type
+           << " along the quantized dimension " << quantized_dimension;
+  }
+  return success();
+}
+
+LogicalResult SparseQConstOp::verify() {
+  if (failed(VerifyPerAxisQuantParams(*this, getQtype()))) return failure();
+  return VerifyPerAxisQuantParams(*this, getOutput().getType());
+}
+
+LogicalResult QConstOp::verify() {
+  if (failed(VerifyPerAxisQuantParams(*this, getQtype()))) return failure();
+  if (failed(VerifyPerAxisQuantParams(*this, getOutput().getType()))) {
+    return failure();
+  }
+
+  auto output_type = mlir::dyn_cast<RankedTensorType>(getOutput().getType());
+  if (!output_type || !output_type.hasRank()) return success();
+  auto blockwise_type =
+      mlir::dyn_cast<BlockwiseQuantType>(output_type.getElementType());
+  if (!blockwise_type) return success();
+
+  ShapedType value_type = getValue().getShapedType();
+  if (value_type.getShape() != output_type.getShape()) {
+    return emitOpError("expects the value to have the shape of qtype, got ")
+           << value_type << " and " << output_type;
+  }
+  auto value_int_type =
+      mlir::dyn_cast<IntegerType>(value_type.getElementType());
+  if (!value_int_type || value_int_type.getWidth() !=
+                             blockwise_type.getStorageTypeIntegralWidth()) {
+    return emitOpError(
+               "expects the value element type to match the storage "
+               "type of qtype (")
+           << blockwise_type.getStorageType() << "), got "
+           << value_type.getElementType();
+  }
+  return blockwise_type.verifyForShape([&] { return emitOpError(); },
+                                       output_type.getShape());
+}
+
 //===----------------------------------------------------------------------===//
 // FullyConnectedOp
 //===----------------------------------------------------------------------===//
@@ -2021,6 +2514,289 @@ LogicalResult FullyConnectedOp::verify() {
   return mlir::success();
 }
 
+namespace {
+
+bool ExtractDequantizedWeightsFromQConst(QConstOp qconst_op,
+                                         ShapedType weights_type,
+                                         std::vector<float>& weights_values) {
+  if (!qconst_op || !weights_type.hasStaticShape() ||
+      weights_type.getRank() < 1) {
+    return false;
+  }
+  auto quant_type =
+      mlir::dyn_cast<quant::QuantizedType>(weights_type.getElementType());
+  if (!quant_type || !quant_type.getExpressedType().isF32()) {
+    return false;
+  }
+
+  const unsigned bit_width = quant_type.getStorageTypeIntegralWidth();
+  if (bit_width != 8 && bit_width != 4) {
+    return false;
+  }
+  const bool is_signed = quant_type.isSigned();
+
+  const int64_t num_elements = weights_type.getNumElements();
+
+  int32_t quant_dim = -1;
+  ArrayRef<double> scales;
+  ArrayRef<int64_t> zero_points;
+  double single_scale = 0.0;
+  int64_t single_zp = 0;
+
+  if (auto uq_type = mlir::dyn_cast<quant::UniformQuantizedType>(quant_type)) {
+    single_scale = uq_type.getScale();
+    single_zp = uq_type.getZeroPoint();
+    scales = ArrayRef<double>(&single_scale, 1);
+    zero_points = ArrayRef<int64_t>(&single_zp, 1);
+  } else if (auto per_axis_type =
+                 mlir::dyn_cast<quant::UniformQuantizedPerAxisType>(
+                     quant_type)) {
+    quant_dim = per_axis_type.getQuantizedDimension();
+    if (quant_dim < 0 || quant_dim >= weights_type.getRank()) {
+      return false;
+    }
+    scales = per_axis_type.getScales();
+    zero_points = per_axis_type.getZeroPoints();
+    const int64_t expected_channels = weights_type.getDimSize(quant_dim);
+    if (static_cast<int64_t>(scales.size()) != expected_channels ||
+        static_cast<int64_t>(zero_points.size()) != expected_channels) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+
+  int64_t dim_size = 1;
+  int64_t stride = 1;
+  if (quant_dim >= 0) {
+    dim_size = weights_type.getDimSize(quant_dim);
+    if (dim_size <= 0) return false;
+    for (int i = quant_dim + 1; i < weights_type.getRank(); ++i) {
+      const int64_t d = weights_type.getDimSize(i);
+      if (d <= 0) return false;
+      stride *= d;
+    }
+  }
+
+  auto dequantize_at = [&](int64_t flat_idx, int64_t q) -> float {
+    const int64_t channel =
+        (quant_dim >= 0) ? ((flat_idx / stride) % dim_size) : 0;
+    return static_cast<float>(q - zero_points[channel]) *
+           static_cast<float>(scales[channel]);
+  };
+
+  ElementsAttr value_attr = qconst_op.getValue();
+  if (!value_attr) return false;
+  auto value_shaped_type = mlir::dyn_cast<ShapedType>(value_attr.getType());
+  if (!value_shaped_type || !value_shaped_type.hasStaticShape() ||
+      value_shaped_type.getNumElements() != num_elements ||
+      !value_shaped_type.getElementType().isInteger(bit_width)) {
+    return false;
+  }
+
+  weights_values.resize(num_elements);
+  if (auto dense_attr = mlir::dyn_cast<DenseElementsAttr>(value_attr)) {
+    int64_t idx = 0;
+    for (const APInt& val : dense_attr.getValues<APInt>()) {
+      const int64_t q = is_signed ? val.getSExtValue() : val.getZExtValue();
+      weights_values[idx] = dequantize_at(idx, q);
+      ++idx;
+    }
+    return idx == num_elements;
+  }
+
+  if (auto res_attr = mlir::dyn_cast<DenseResourceElementsAttr>(value_attr)) {
+    AsmResourceBlob* blob = res_attr.getRawHandle().getBlob();
+    if (!blob) return false;
+    ArrayRef<char> raw_data = blob->getData();
+    if (bit_width == 8) {
+      if (static_cast<int64_t>(raw_data.size()) != num_elements) {
+        return false;
+      }
+      for (int64_t idx = 0; idx < num_elements; ++idx) {
+        const int64_t q =
+            is_signed
+                ? static_cast<int64_t>(static_cast<int8_t>(raw_data[idx]))
+                : static_cast<int64_t>(static_cast<uint8_t>(raw_data[idx]));
+        weights_values[idx] = dequantize_at(idx, q);
+      }
+      return true;
+    }
+    if (bit_width == 4) {
+      const int64_t packed_size = (num_elements + 1) / 2;
+      if (static_cast<int64_t>(raw_data.size()) == num_elements) {
+        for (int64_t idx = 0; idx < num_elements; ++idx) {
+          const uint8_t byte = static_cast<uint8_t>(raw_data[idx]) & 0x0F;
+          const int64_t q =
+              is_signed
+                  ? static_cast<int64_t>(static_cast<int8_t>(byte << 4) >> 4)
+                  : static_cast<int64_t>(byte);
+          weights_values[idx] = dequantize_at(idx, q);
+        }
+        return true;
+      }
+      if (static_cast<int64_t>(raw_data.size()) == packed_size) {
+        for (int64_t idx = 0; idx < num_elements; ++idx) {
+          const uint8_t byte = static_cast<uint8_t>(raw_data[idx / 2]);
+          const uint8_t nibble = (byte >> ((idx % 2) * 4)) & 0x0F;
+          const int64_t q =
+              is_signed
+                  ? static_cast<int64_t>(static_cast<int8_t>(nibble << 4) >> 4)
+                  : static_cast<int64_t>(nibble);
+          weights_values[idx] = dequantize_at(idx, q);
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+class FloatElementsAccessor {
+ public:
+  static std::optional<FloatElementsAccessor> Create(ElementsAttr attr) {
+    if (!attr) return std::nullopt;
+    auto shaped_type = mlir::dyn_cast<ShapedType>(attr.getType());
+    if (!shaped_type || !shaped_type.hasStaticShape() ||
+        !shaped_type.getElementType().isF32()) {
+      return std::nullopt;
+    }
+    FloatElementsAccessor accessor;
+    if (auto dense_attr = mlir::dyn_cast<DenseElementsAttr>(attr)) {
+      accessor.dense_values_ = dense_attr.getValues<float>();
+      return accessor;
+    }
+    if (auto res_attr = mlir::dyn_cast<DenseResourceElementsAttr>(attr)) {
+      ArrayRef<float> data = GetValues<float>(res_attr);
+      if (static_cast<int64_t>(data.size()) != shaped_type.getNumElements()) {
+        return std::nullopt;
+      }
+      accessor.resource_values_ = data;
+      return accessor;
+    }
+    return std::nullopt;
+  }
+
+  static std::optional<FloatElementsAccessor> CreateFromQConst(
+      QConstOp qconst_op, ShapedType weights_type) {
+    FloatElementsAccessor accessor;
+    if (!ExtractDequantizedWeightsFromQConst(qconst_op, weights_type,
+                                             accessor.owned_values_)) {
+      return std::nullopt;
+    }
+    return accessor;
+  }
+
+  float operator[](int64_t index) const {
+    if (dense_values_.has_value()) {
+      return (*dense_values_)[index];
+    }
+    if (!owned_values_.empty()) {
+      return owned_values_[index];
+    }
+    return resource_values_[index];
+  }
+
+ private:
+  std::optional<mlir::detail::ElementsAttrRange<
+      DenseElementsAttr::ElementIterator<float>>>
+      dense_values_;
+  ArrayRef<float> resource_values_;
+  std::vector<float> owned_values_;
+};
+
+QConstOp GetWeightsQConstOp(Value weights) {
+  if (auto qconst_op = weights.getDefiningOp<QConstOp>()) {
+    return qconst_op;
+  }
+  if (auto dequant_op = weights.getDefiningOp<DequantizeOp>()) {
+    return dequant_op.getInput().getDefiningOp<QConstOp>();
+  }
+  return nullptr;
+}
+
+ShapedType GetWeightsType(ElementsAttr weights_tensor,
+                          QConstOp weights_qconst_op) {
+  if (weights_tensor) {
+    return mlir::dyn_cast<ShapedType>(weights_tensor.getType());
+  }
+  if (weights_qconst_op) {
+    auto qtype =
+        mlir::dyn_cast<ShapedType>(weights_qconst_op.getOutput().getType());
+    if (qtype && !qtype.hasStaticShape() && weights_qconst_op.getValue()) {
+      auto value_type =
+          mlir::dyn_cast<ShapedType>(weights_qconst_op.getValue().getType());
+      if (value_type && value_type.hasStaticShape()) {
+        return RankedTensorType::get(value_type.getShape(),
+                                     qtype.getElementType());
+      }
+    }
+    return qtype;
+  }
+  return {};
+}
+
+std::optional<FloatElementsAccessor> CreateWeightsAccessor(
+    ElementsAttr weights_tensor, QConstOp weights_qconst_op,
+    ShapedType weights_type) {
+  if (weights_tensor && weights_type.getElementType().isF32()) {
+    return FloatElementsAccessor::Create(weights_tensor);
+  }
+  if (weights_qconst_op &&
+      mlir::isa<quant::QuantizedType>(weights_type.getElementType())) {
+    return FloatElementsAccessor::CreateFromQConst(weights_qconst_op,
+                                                   weights_type);
+  }
+  return std::nullopt;
+}
+
+void NeumaierAdd(float addend, float& sum, float& compensation) {
+  const float new_sum = sum + addend;
+  // DO NOT enable -funsafe-math-optimizations here.
+  // There is a test detecting unsafe optimizations.
+  // Unsafe math optimizations can reorder float formulas, and set the
+  // compensation to constant 0. The formula must be evaluated as written
+  // for the algorithm to work.
+  // (Note: -ffast-math is a superset of -funsafe-math-optimizations.)
+  if (std::abs(sum) >= std::abs(addend)) {
+    compensation += (sum - new_sum) + addend;
+  } else {
+    compensation += (addend - new_sum) + sum;
+  }
+  sum = new_sum;
+}
+
+// Maximum number of multiply-accumulate operations allowed during constant
+// folding of quantized FullyConnected and Conv ops, to avoid excessive compile
+// times.
+constexpr int64_t kMaxFoldMultiplyAdds = 100'000'000;
+
+// Maximum net increase in element count allowed when folding constants, to
+// avoid excessively inflating model size (e.g. expanding large quantized
+// weights into a much larger f32 constant) while still folding small and
+// medium constant subgraphs.
+constexpr int64_t kMaxFoldSizeIncreaseElements = 1'000'000;
+
+bool IsWithinFoldLimits(llvm::ArrayRef<int64_t> loop_bounds,
+                        ShapedType input_type, ShapedType weights_type,
+                        ShapedType output_type) {
+  int64_t total_macs = 1;
+  for (int64_t bound : loop_bounds) {
+    if (bound <= 0 || total_macs > kMaxFoldMultiplyAdds / bound) {
+      return false;
+    }
+    total_macs *= bound;
+  }
+  if (output_type.getNumElements() > input_type.getNumElements() +
+                                         weights_type.getNumElements() +
+                                         kMaxFoldSizeIncreaseElements) {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 LogicalResult FullyConnectedOp::fold(FoldAdaptor adaptor,
                                      SmallVectorImpl<OpFoldResult>& results) {
   assert(adaptor.getOperands().size() == 3);
@@ -2029,6 +2805,7 @@ LogicalResult FullyConnectedOp::fold(FoldAdaptor adaptor,
   // besides the default.
   if (getFusedActivationFunction() != "NONE") return failure();
   if (getWeightsFormat() != "DEFAULT") return failure();
+  if (getNumResults() != 1) return failure();
 
   // Bias tensor is optional.
   const bool has_bias =
@@ -2036,32 +2813,31 @@ LogicalResult FullyConnectedOp::fold(FoldAdaptor adaptor,
 
   // Get the tensors.
   auto operands = adaptor.getOperands();
-  DenseElementsAttr input_tensor =
-      dyn_cast_or_null<DenseElementsAttr>(operands[0]);
-  DenseElementsAttr weights_tensor =
-      dyn_cast_or_null<DenseElementsAttr>(operands[1]);
-  DenseElementsAttr bias_tensor;
+  ElementsAttr input_tensor = dyn_cast_or_null<ElementsAttr>(operands[0]);
+  ElementsAttr weights_tensor = dyn_cast_or_null<ElementsAttr>(operands[1]);
+  QConstOp weights_qconst_op = GetWeightsQConstOp(getFilter());
+  ElementsAttr bias_tensor;
 
-  if (!input_tensor || !weights_tensor) {
+  if (!input_tensor || (!weights_tensor && !weights_qconst_op)) {
     return failure();
   }
 
   if (has_bias) {
-    bias_tensor = dyn_cast_or_null<DenseElementsAttr>(operands[2]);
+    bias_tensor = dyn_cast_or_null<ElementsAttr>(operands[2]);
     if (!bias_tensor) return failure();
   }
 
   // Get the tensor types.
   const auto input_type = mlir::cast<ShapedType>(input_tensor.getType());
-  const auto weights_type = mlir::cast<ShapedType>(weights_tensor.getType());
+  const auto weights_type = GetWeightsType(weights_tensor, weights_qconst_op);
   const auto bias_type =
       has_bias ? mlir::cast<ShapedType>(bias_tensor.getType()) : ShapedType{};
 
   const auto output_type = mlir::cast<ShapedType>(getType(0));
+  if (!weights_type) return failure();
 
-  // Folding only implemented for float tensors.
+  // Folding only implemented for float input/bias/output tensors.
   if (!input_type.getElementType().isF32() ||
-      !weights_type.getElementType().isF32() ||
       !output_type.getElementType().isF32() ||
       (has_bias && !bias_type.getElementType().isF32())) {
     return failure();
@@ -2069,6 +2845,7 @@ LogicalResult FullyConnectedOp::fold(FoldAdaptor adaptor,
 
   // Folding only implemented for static shapes
   if (!input_type.hasStaticShape() || !weights_type.hasStaticShape() ||
+      !output_type.hasStaticShape() ||
       (has_bias && !bias_type.hasStaticShape())) {
     return failure();
   }
@@ -2079,6 +2856,10 @@ LogicalResult FullyConnectedOp::fold(FoldAdaptor adaptor,
 
   const int64_t in_dim = weights_type.getDimSize(1);
   const int64_t out_dim = weights_type.getDimSize(0);
+  if (in_dim <= 0 || out_dim <= 0 ||
+      input_type.getNumElements() % in_dim != 0) {
+    return failure();
+  }
 
   if (has_bias) {
     if (bias_type.getRank() > 2 ||
@@ -2094,36 +2875,45 @@ LogicalResult FullyConnectedOp::fold(FoldAdaptor adaptor,
     return failure();
   }
 
-  auto input_values_range = input_tensor.getValues<float>();
-  auto weights_values_range = weights_tensor.getValues<float>();
-  std::optional<decltype(input_values_range)> bias_values_range;
-  if (has_bias) bias_values_range = bias_tensor.getValues<float>();
+  // Plain f32 FC folding had no limits at HEAD. Keep that behaviour for plain
+  // f32 FC to avoid breaking downstream tools (such as DarwiNN legalization)
+  // that rely on FC filters folding into 2D constants, and apply fold limits
+  // only to the newly supported quantized paths.
+  const bool is_quantized =
+      weights_qconst_op ||
+      mlir::isa<quant::QuantizedType>(weights_type.getElementType());
+  if (is_quantized &&
+      !IsWithinFoldLimits({batch_size, out_dim, in_dim}, input_type,
+                          weights_type, output_type)) {
+    return failure();
+  }
+
+  auto input_values_range = FloatElementsAccessor::Create(input_tensor);
+  if (!input_values_range.has_value()) return failure();
+
+  auto weights_values_range =
+      CreateWeightsAccessor(weights_tensor, weights_qconst_op, weights_type);
+  if (!weights_values_range.has_value()) return failure();
+
+  std::optional<FloatElementsAccessor> bias_values_range;
+  if (has_bias) {
+    bias_values_range = FloatElementsAccessor::Create(bias_tensor);
+    if (!bias_values_range.has_value()) return failure();
+  }
 
   // Do the actual folding, one output at a time.
   std::vector<float> result_values;
   result_values.reserve(batch_size * out_dim);
 
-  for (int b = 0; b < batch_size; ++b) {
-    for (int o = 0; o < out_dim; ++o) {
+  for (int64_t b = 0; b < batch_size; ++b) {
+    for (int64_t o = 0; o < out_dim; ++o) {
       // Dot product with Kahan/Neumaier summation to minimize numeric errors.
       float sum = has_bias ? (*bias_values_range)[o] : 0.0f;
       float compensation = 0.0f;
-      for (int i = 0; i < in_dim; ++i) {
-        const float addend = input_values_range[b * in_dim + i] *
-                             weights_values_range[o * in_dim + i];
-        const float new_sum = sum + addend;
-        // DO NOT enable -funsafe-math-optimizations here.
-        // There is a test detecting unsafe optimizations.
-        // Unsafe math optimizations can reorder float formulas, and set the
-        // compensation to constant 0. The formula must be evaluated as written
-        // for the algorithm to work.
-        // (Note: -ffast-math is a superset of -funsafe-math-optimizations.)
-        if (std::abs(sum) >= std::abs(addend)) {
-          compensation += (sum - new_sum) + addend;
-        } else {
-          compensation += (addend - new_sum) + sum;
-        }
-        sum = new_sum;
+      for (int64_t i = 0; i < in_dim; ++i) {
+        const float addend = (*input_values_range)[b * in_dim + i] *
+                             (*weights_values_range)[o * in_dim + i];
+        NeumaierAdd(addend, sum, compensation);
       }
       result_values.push_back(sum + compensation);
     }
@@ -2164,13 +2954,13 @@ void Conv2DOp::getCanonicalizationPatterns(RewritePatternSet& results,
 
 static LogicalResult ComputeConvWindowedOutputSize(
     int64_t input_size, int64_t filter_size, int64_t dilation_rate,
-    int64_t stride, tensorflow::Padding padding, int64_t* output_size) {
+    int64_t stride, WindowPadding padding, int64_t* output_size) {
   int64_t pad_low;
   int64_t pad_high;
 
-  absl::Status status = tensorflow::GetWindowedOutputSizeVerbose(
-      input_size, filter_size, dilation_rate, stride, padding, output_size,
-      &pad_low, &pad_high);
+  absl::Status status =
+      GetWindowedOutputSize(input_size, filter_size, dilation_rate, stride,
+                            padding, output_size, &pad_low, &pad_high);
   // Return failure if expected_output_size could not be calculated.
   if (!status.ok()) return failure();
   return success();
@@ -2212,12 +3002,12 @@ LogicalResult Conv2DOp::inferReturnTypes(
   auto dilation_w = op.getDilationWFactorAttr().getInt();
 
   // We don't have EXPLICIT PADDING in TfLite.
-  auto paddings = op.getPadding();
-  tensorflow::Padding padding;
-  auto padding_is_valid = GetPaddingFromString(paddings.str(), &padding);
-  if (!padding_is_valid.ok()) {
+  absl::StatusOr<WindowPadding> padding_or =
+      ParseWindowPadding(op.getPadding());
+  if (!padding_or.ok()) {
     return emitOptionalError(location, "invalid padding format provided");
   }
+  const WindowPadding padding = *padding_or;
 
   // Output always have rank 4. All dimensions are initialized to
   // dynamic size and can be partially inferred.
@@ -2251,7 +3041,7 @@ LogicalResult Conv2DOp::inferReturnTypes(
     return_shape[2] = output_width;
   }
 
-  auto result_type = tensorflow::GetTypeFromTFTensorShape(
+  auto result_type = mlir::TFL::GetTypeFromTFLiteShape(
       return_shape, input_ty.getElementType());
 
   inferredReturnTypes.assign({result_type});
@@ -2273,6 +3063,180 @@ int64_t Conv2DOp::GetArithmeticCount(Operation* op) {
   return -1;
 }
 
+OpFoldResult Conv2DOp::fold(FoldAdaptor adaptor) {
+  assert(adaptor.getOperands().size() >= 3);
+
+  if (getFusedActivationFunction() != "NONE") return {};
+
+  const bool has_bias =
+      !(!getBias() || mlir::isa<NoneType>(getBias().getType()));
+
+  auto operands = adaptor.getOperands();
+  ElementsAttr input_tensor = dyn_cast_or_null<ElementsAttr>(operands[0]);
+  ElementsAttr weights_tensor = dyn_cast_or_null<ElementsAttr>(operands[1]);
+  QConstOp weights_qconst_op = GetWeightsQConstOp(getFilter());
+
+  if (!input_tensor || (!weights_tensor && !weights_qconst_op)) {
+    return {};
+  }
+
+  ElementsAttr bias_tensor;
+  if (has_bias) {
+    bias_tensor = dyn_cast_or_null<ElementsAttr>(operands[2]);
+    if (!bias_tensor) return {};
+  }
+
+  const auto input_type = mlir::dyn_cast<ShapedType>(input_tensor.getType());
+  const auto weights_type = GetWeightsType(weights_tensor, weights_qconst_op);
+  const auto bias_type = has_bias
+                             ? mlir::dyn_cast<ShapedType>(bias_tensor.getType())
+                             : ShapedType{};
+  const auto output_type = mlir::dyn_cast<ShapedType>(getType());
+
+  if (!input_type || !weights_type || !output_type ||
+      (has_bias && !bias_type)) {
+    return {};
+  }
+
+  if (!input_type.getElementType().isF32() ||
+      !output_type.getElementType().isF32() ||
+      (has_bias && !bias_type.getElementType().isF32())) {
+    return {};
+  }
+
+  if (!input_type.hasStaticShape() || !weights_type.hasStaticShape() ||
+      !output_type.hasStaticShape() ||
+      (has_bias && !bias_type.hasStaticShape())) {
+    return {};
+  }
+
+  if (input_type.getRank() != 4 || weights_type.getRank() != 4 ||
+      output_type.getRank() != 4) {
+    return {};
+  }
+
+  const int64_t batches = input_type.getDimSize(0);
+  const int64_t input_h = input_type.getDimSize(1);
+  const int64_t input_w = input_type.getDimSize(2);
+  const int64_t input_c = input_type.getDimSize(3);
+
+  const int64_t output_depth = weights_type.getDimSize(0);
+  const int64_t filter_h = weights_type.getDimSize(1);
+  const int64_t filter_w = weights_type.getDimSize(2);
+  const int64_t filter_input_c = weights_type.getDimSize(3);
+
+  if (batches <= 0 || input_h <= 0 || input_w <= 0 || input_c <= 0 ||
+      output_depth <= 0 || filter_h <= 0 || filter_w <= 0 ||
+      filter_input_c <= 0) {
+    return {};
+  }
+
+  if (input_c % filter_input_c != 0) return {};
+  const int64_t groups = input_c / filter_input_c;
+  if (output_depth % groups != 0) return {};
+  const int64_t filters_per_group = output_depth / groups;
+
+  const int64_t stride_h = getStrideH();
+  const int64_t stride_w = getStrideW();
+  const int64_t dilation_h = getDilationHFactor();
+  const int64_t dilation_w = getDilationWFactor();
+  if (stride_h <= 0 || stride_w <= 0 || dilation_h <= 0 || dilation_w <= 0) {
+    return {};
+  }
+
+  absl::StatusOr<WindowPadding> padding_or = ParseWindowPadding(getPadding());
+  if (!padding_or.ok()) {
+    return {};
+  }
+  const WindowPadding padding_enum = *padding_or;
+
+  int64_t out_h = 0, pad_top = 0, pad_bottom = 0;
+  if (!GetWindowedOutputSize(input_h, filter_h, dilation_h, stride_h,
+                             padding_enum, &out_h, &pad_top, &pad_bottom)
+           .ok()) {
+    return {};
+  }
+
+  int64_t out_w = 0, pad_left = 0, pad_right = 0;
+  if (!GetWindowedOutputSize(input_w, filter_w, dilation_w, stride_w,
+                             padding_enum, &out_w, &pad_left, &pad_right)
+           .ok()) {
+    return {};
+  }
+
+  if (output_type.getDimSize(0) != batches ||
+      output_type.getDimSize(1) != out_h ||
+      output_type.getDimSize(2) != out_w ||
+      output_type.getDimSize(3) != output_depth) {
+    return {};
+  }
+
+  if (has_bias) {
+    if (bias_type.getNumElements() != output_depth) {
+      return {};
+    }
+  }
+
+  if (!IsWithinFoldLimits({batches, out_h, out_w, output_depth, filter_h,
+                           filter_w, filter_input_c},
+                          input_type, weights_type, output_type)) {
+    return {};
+  }
+
+  auto input_values_range = FloatElementsAccessor::Create(input_tensor);
+  if (!input_values_range.has_value()) return {};
+
+  auto weights_values_range =
+      CreateWeightsAccessor(weights_tensor, weights_qconst_op, weights_type);
+  if (!weights_values_range.has_value()) return {};
+
+  std::optional<FloatElementsAccessor> bias_values_range;
+  if (has_bias) {
+    bias_values_range = FloatElementsAccessor::Create(bias_tensor);
+    if (!bias_values_range.has_value()) return {};
+  }
+
+  const int64_t total_outputs = batches * out_h * out_w * output_depth;
+  std::vector<float> result_values;
+  result_values.reserve(total_outputs);
+
+  for (int64_t b = 0; b < batches; ++b) {
+    for (int64_t out_y = 0; out_y < out_h; ++out_y) {
+      const int64_t in_y_origin = out_y * stride_h - pad_top;
+      for (int64_t out_x = 0; out_x < out_w; ++out_x) {
+        const int64_t in_x_origin = out_x * stride_w - pad_left;
+        for (int64_t oc = 0; oc < output_depth; ++oc) {
+          const int64_t group = oc / filters_per_group;
+          float sum = has_bias ? (*bias_values_range)[oc] : 0.0f;
+          float compensation = 0.0f;
+          for (int64_t fy = 0; fy < filter_h; ++fy) {
+            const int64_t in_y = in_y_origin + dilation_h * fy;
+            if (in_y < 0 || in_y >= input_h) continue;
+            for (int64_t fx = 0; fx < filter_w; ++fx) {
+              const int64_t in_x = in_x_origin + dilation_w * fx;
+              if (in_x < 0 || in_x >= input_w) continue;
+              for (int64_t in_c = 0; in_c < filter_input_c; ++in_c) {
+                const int64_t ic = in_c + group * filter_input_c;
+                const int64_t in_idx =
+                    ((b * input_h + in_y) * input_w + in_x) * input_c + ic;
+                const int64_t filter_idx =
+                    ((oc * filter_h + fy) * filter_w + fx) * filter_input_c +
+                    in_c;
+                const float addend = (*input_values_range)[in_idx] *
+                                     (*weights_values_range)[filter_idx];
+                NeumaierAdd(addend, sum, compensation);
+              }
+            }
+          }
+          result_values.push_back(sum + compensation);
+        }
+      }
+    }
+  }
+
+  return DenseElementsAttr::get(output_type, ArrayRef<float>(result_values));
+}
+
 //===----------------------------------------------------------------------===//
 // DepthwiseConv2DOp
 //===----------------------------------------------------------------------===//
@@ -2291,6 +3255,179 @@ int64_t DepthwiseConv2DOp::GetArithmeticCount(Operation* op) {
     return count;
 
   return -1;
+}
+
+OpFoldResult DepthwiseConv2DOp::fold(FoldAdaptor adaptor) {
+  assert(adaptor.getOperands().size() >= 3);
+
+  if (getFusedActivationFunction() != "NONE") return {};
+
+  const bool has_bias =
+      !(!getBias() || mlir::isa<NoneType>(getBias().getType()));
+
+  auto operands = adaptor.getOperands();
+  ElementsAttr input_tensor = dyn_cast_or_null<ElementsAttr>(operands[0]);
+  ElementsAttr weights_tensor = dyn_cast_or_null<ElementsAttr>(operands[1]);
+  QConstOp weights_qconst_op = GetWeightsQConstOp(getFilter());
+
+  if (!input_tensor || (!weights_tensor && !weights_qconst_op)) {
+    return {};
+  }
+
+  ElementsAttr bias_tensor;
+  if (has_bias) {
+    bias_tensor = dyn_cast_or_null<ElementsAttr>(operands[2]);
+    if (!bias_tensor) return {};
+  }
+
+  const auto input_type = mlir::dyn_cast<ShapedType>(input_tensor.getType());
+  const auto weights_type = GetWeightsType(weights_tensor, weights_qconst_op);
+  const auto bias_type = has_bias
+                             ? mlir::dyn_cast<ShapedType>(bias_tensor.getType())
+                             : ShapedType{};
+  const auto output_type = mlir::dyn_cast<ShapedType>(getType());
+
+  if (!input_type || !weights_type || !output_type ||
+      (has_bias && !bias_type)) {
+    return {};
+  }
+
+  if (!input_type.getElementType().isF32() ||
+      !output_type.getElementType().isF32() ||
+      (has_bias && !bias_type.getElementType().isF32())) {
+    return {};
+  }
+
+  if (!input_type.hasStaticShape() || !weights_type.hasStaticShape() ||
+      !output_type.hasStaticShape() ||
+      (has_bias && !bias_type.hasStaticShape())) {
+    return {};
+  }
+
+  if (input_type.getRank() != 4 || weights_type.getRank() != 4 ||
+      output_type.getRank() != 4) {
+    return {};
+  }
+
+  if (weights_type.getDimSize(0) != 1) {
+    return {};
+  }
+
+  const int64_t batches = input_type.getDimSize(0);
+  const int64_t input_h = input_type.getDimSize(1);
+  const int64_t input_w = input_type.getDimSize(2);
+  const int64_t input_c = input_type.getDimSize(3);
+
+  const int64_t filter_h = weights_type.getDimSize(1);
+  const int64_t filter_w = weights_type.getDimSize(2);
+  const int64_t output_depth = weights_type.getDimSize(3);
+  const int64_t depth_multiplier = getDepthMultiplier();
+
+  if (batches <= 0 || input_h <= 0 || input_w <= 0 || input_c <= 0 ||
+      filter_h <= 0 || filter_w <= 0 || output_depth <= 0 ||
+      depth_multiplier <= 0) {
+    return {};
+  }
+
+  if (output_depth != input_c * depth_multiplier) {
+    return {};
+  }
+
+  const int64_t stride_h = getStrideH();
+  const int64_t stride_w = getStrideW();
+  const int64_t dilation_h = getDilationHFactor();
+  const int64_t dilation_w = getDilationWFactor();
+  if (stride_h <= 0 || stride_w <= 0 || dilation_h <= 0 || dilation_w <= 0) {
+    return {};
+  }
+
+  absl::StatusOr<WindowPadding> padding_or = ParseWindowPadding(getPadding());
+  if (!padding_or.ok()) {
+    return {};
+  }
+  const WindowPadding padding_enum = *padding_or;
+
+  int64_t out_h = 0, pad_top = 0, pad_bottom = 0;
+  if (!GetWindowedOutputSize(input_h, filter_h, dilation_h, stride_h,
+                             padding_enum, &out_h, &pad_top, &pad_bottom)
+           .ok()) {
+    return {};
+  }
+
+  int64_t out_w = 0, pad_left = 0, pad_right = 0;
+  if (!GetWindowedOutputSize(input_w, filter_w, dilation_w, stride_w,
+                             padding_enum, &out_w, &pad_left, &pad_right)
+           .ok()) {
+    return {};
+  }
+
+  if (output_type.getDimSize(0) != batches ||
+      output_type.getDimSize(1) != out_h ||
+      output_type.getDimSize(2) != out_w ||
+      output_type.getDimSize(3) != output_depth) {
+    return {};
+  }
+
+  if (has_bias) {
+    if (bias_type.getNumElements() != output_depth) {
+      return {};
+    }
+  }
+
+  if (!IsWithinFoldLimits(
+          {batches, out_h, out_w, output_depth, filter_h, filter_w}, input_type,
+          weights_type, output_type)) {
+    return {};
+  }
+
+  auto input_values_range = FloatElementsAccessor::Create(input_tensor);
+  if (!input_values_range.has_value()) return {};
+
+  auto weights_values_range =
+      CreateWeightsAccessor(weights_tensor, weights_qconst_op, weights_type);
+  if (!weights_values_range.has_value()) return {};
+
+  std::optional<FloatElementsAccessor> bias_values_range;
+  if (has_bias) {
+    bias_values_range = FloatElementsAccessor::Create(bias_tensor);
+    if (!bias_values_range.has_value()) return {};
+  }
+
+  const int64_t total_outputs = batches * out_h * out_w * output_depth;
+  std::vector<float> result_values;
+  result_values.reserve(total_outputs);
+
+  for (int64_t b = 0; b < batches; ++b) {
+    for (int64_t out_y = 0; out_y < out_h; ++out_y) {
+      const int64_t in_y_origin = out_y * stride_h - pad_top;
+      for (int64_t out_x = 0; out_x < out_w; ++out_x) {
+        const int64_t in_x_origin = out_x * stride_w - pad_left;
+        for (int64_t oc = 0; oc < output_depth; ++oc) {
+          const int64_t ic = oc / depth_multiplier;
+          float sum = has_bias ? (*bias_values_range)[oc] : 0.0f;
+          float compensation = 0.0f;
+          for (int64_t fy = 0; fy < filter_h; ++fy) {
+            const int64_t in_y = in_y_origin + dilation_h * fy;
+            if (in_y < 0 || in_y >= input_h) continue;
+            for (int64_t fx = 0; fx < filter_w; ++fx) {
+              const int64_t in_x = in_x_origin + dilation_w * fx;
+              if (in_x < 0 || in_x >= input_w) continue;
+              const int64_t in_idx =
+                  ((b * input_h + in_y) * input_w + in_x) * input_c + ic;
+              const int64_t filter_idx =
+                  (fy * filter_w + fx) * output_depth + oc;
+              const float addend = (*input_values_range)[in_idx] *
+                                   (*weights_values_range)[filter_idx];
+              NeumaierAdd(addend, sum, compensation);
+            }
+          }
+          result_values.push_back(sum + compensation);
+        }
+      }
+    }
+  }
+
+  return DenseElementsAttr::get(output_type, ArrayRef<float>(result_values));
 }
 
 //===----------------------------------------------------------------------===//
@@ -2374,7 +3511,7 @@ static void BuildGatherOp(OpBuilder* builder, OperationState& result,
 
   TFL::GatherOp::build(
       *builder, result,
-      tensorflow::GetTypeFromTFTensorShape(shape, params_type.getElementType()),
+      mlir::TFL::GetTypeFromTFLiteShape(shape, params_type.getElementType()),
       params, indices, axis, batch_dims);
 }
 
@@ -2618,6 +3755,55 @@ int64_t DivOp::GetArithmeticCount(Operation* op) {
 }
 
 //===----------------------------------------------------------------------===//
+// FloorDivOp
+//===----------------------------------------------------------------------===//
+
+OpFoldResult FloorDivOp::fold(FoldAdaptor adaptor) {
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+
+  if (llvm::isa<quant::QuantizedType>(getType().getElementType())) {
+    return {};
+  }
+
+  auto lhs = llvm::dyn_cast_or_null<ElementsAttr>(adaptor.getLhs());
+  auto rhs = llvm::dyn_cast_or_null<ElementsAttr>(adaptor.getRhs());
+  if (!lhs || !rhs) return {};
+
+  // The TFLite kernel fails on a zero divisor for every element type; leave
+  // such ops to the runtime instead of folding them to a value (or inf/NaN).
+  const Type element_type = getType().getElementType();
+  if (element_type.isSignlessInteger()) {
+    auto int_rhs = llvm::dyn_cast<DenseIntElementsAttr>(rhs);
+    if (!int_rhs) return {};
+    for (const APInt& v : int_rhs.getValues<APInt>()) {
+      if (v.isZero()) return {};
+    }
+  } else if (element_type.isF32()) {
+    auto float_rhs = llvm::dyn_cast<DenseFPElementsAttr>(rhs);
+    if (!float_rhs) return {};
+    for (const APFloat& v : float_rhs.getValues<APFloat>()) {
+      if (v.isZero()) return {};
+    }
+  } else {
+    return {};
+  }
+
+  // Matches the TFLite kernel: floats are divided and floored in double (see
+  // reference_ops::FloorDiv), and integer division rounds toward negative
+  // infinity.
+  return ConstFoldBinaryOp(
+      getType(), getOperands(),
+      [](APFloat a, APFloat b) {
+        const double q = std::floor(static_cast<double>(a.convertToFloat()) /
+                                    static_cast<double>(b.convertToFloat()));
+        return APFloat(static_cast<float>(q));
+      },
+      [](APInt a, APInt b) {
+        return llvm::APIntOps::RoundingSDiv(a, b, APInt::Rounding::DOWN);
+      });
+}
+
+//===----------------------------------------------------------------------===//
 // PackOp
 //===----------------------------------------------------------------------===//
 
@@ -2759,7 +3945,7 @@ struct ConvertShapeTo1D : public OpRewritePattern<ReshapeOp> {
         return failure();
       }
     }
-    auto new_shape = shape.reshape(tensorflow::GetTypeFromTFTensorShape(
+    auto new_shape = shape.reshape(mlir::TFL::GetTypeFromTFLiteShape(
         {*old_shape.rbegin()}, shape.getShapedType().getElementType()));
     rewriter.replaceOpWithNewOp<TFL::ConstOp>(
         reshape.getShape().getDefiningOp(), new_shape);
@@ -2797,7 +3983,7 @@ OpFoldResult ReshapeOp::fold(FoldAdaptor adaptor) {
     for (const auto& it : shape_elements.getValues<APInt>()) {
       shape_data.push_back(it.getSExtValue());
     }
-    result_type = tensorflow::GetTypeFromTFTensorShape(
+    result_type = mlir::TFL::GetTypeFromTFLiteShape(
         shape_data, input_type.getElementType());
   }
 
@@ -2808,20 +3994,8 @@ OpFoldResult ReshapeOp::fold(FoldAdaptor adaptor) {
   } else if (auto dense_resource_elements =
                  mlir::dyn_cast_or_null<DenseResourceElementsAttr>(
                      operands[0])) {
-    if (AsmResourceBlob* blob =
-            dense_resource_elements.getRawHandle().getBlob()) {
-      auto key = dense_resource_elements.getRawHandle().getKey();
-      if (getInput().hasOneUse()) {
-        return DenseResourceElementsAttr::get(result_type, key,
-                                              std::move(*blob));
-      }
-      auto new_blob = mlir::HeapAsmResourceBlob::allocate(
-          blob->getData().size(), /*align=*/64, true);
-      memcpy(const_cast<char*>(new_blob.getData().data()),
-             blob->getData().data(), blob->getData().size());
-      return DenseResourceElementsAttr::get(result_type, key,
-                                            std::move(new_blob));
-    }
+    return DenseResourceElementsAttr::get(
+        result_type, dense_resource_elements.getRawHandle());
   }
 
   return nullptr;
@@ -2855,8 +4029,7 @@ LogicalResult GetReshapeOutputType(Value input, Value shape,
     if (shape_ty.hasStaticShape()) {
       llvm::SmallVector<int64_t, 8> dynamic_shape(shape_ty.getDimSize(0),
                                                   ShapedType::kDynamic);
-      output_ty =
-          tensorflow::GetTypeFromTFTensorShape(dynamic_shape, element_ty);
+      output_ty = mlir::TFL::GetTypeFromTFLiteShape(dynamic_shape, element_ty);
     }
     return success();
   }
@@ -2870,8 +4043,8 @@ LogicalResult GetReshapeOutputType(Value input, Value shape,
   output_ty_shape.reserve(shape_attr.getNumElements());
   for (const auto& dim : llvm::enumerate(shape_attr.getValues<APInt>())) {
     const int64_t size = dim.value().getSExtValue();
-    if (size == tensorflow::kTFDynamicSize ||  // NOLINT
-        size == ShapedType::kDynamic) {        // NOLINT
+    if (size == mlir::TFL::kTFLiteDynamicSize ||  // NOLINT
+        size == ShapedType::kDynamic) {           // NOLINT
       if (unknown_index != -1)
         return error_handler(llvm::formatv(
             "requires 'shape' to have at most one dynamic dimension, but got "
@@ -2896,8 +4069,7 @@ LogicalResult GetReshapeOutputType(Value input, Value shape,
   }
 
   if (!input_ty.hasStaticShape()) {
-    output_ty =
-        tensorflow::GetTypeFromTFTensorShape(output_ty_shape, element_ty);
+    output_ty = mlir::TFL::GetTypeFromTFLiteShape(output_ty_shape, element_ty);
     return success();
   }
 
@@ -2952,7 +4124,38 @@ LogicalResult GetReshapeOutputType(Value input, Value shape,
       return success();
     }
   }
-  output_ty = tensorflow::GetTypeFromTFTensorShape(output_ty_shape, element_ty);
+  if (quant::UniformQuantizedSubChannelType sub_channel_quant =
+          dyn_cast_or_null<quant::UniformQuantizedSubChannelType>(element_ty)) {
+    if (!sub_channel_quant.getQuantizedDimensions().empty()) {
+      int32_t input_quant_dim = sub_channel_quant.getQuantizedDimensions()[0];
+      auto input_shape = mlir::cast<ShapedType>(input.getType()).getShape();
+      absl::StatusOr<int32_t> new_quant_dim = GetQuantDimensionAfterReshape(
+          input_shape, output_ty_shape, input_quant_dim);
+      if (!new_quant_dim.ok()) return failure();
+      if (*new_quant_dim != input_quant_dim) {
+        llvm::SmallVector<int32_t> new_quant_dims(
+            sub_channel_quant.getQuantizedDimensions().begin(),
+            sub_channel_quant.getQuantizedDimensions().end());
+        new_quant_dims[0] = *new_quant_dim;
+        quant::UniformQuantizedSubChannelType new_element_type =
+            mlir::quant::UniformQuantizedSubChannelType::getChecked(
+                [&]() { return mlir::emitError(input.getLoc()); },
+                sub_channel_quant.getFlags(),
+                sub_channel_quant.getStorageType(),
+                sub_channel_quant.getExpressedType(),
+                sub_channel_quant.getScales(),
+                sub_channel_quant.getZeroPoints(), new_quant_dims,
+                sub_channel_quant.getBlockSizes(),
+                sub_channel_quant.getStorageTypeMin(),
+                sub_channel_quant.getStorageTypeMax());
+
+        output_ty = RankedTensorType::getChecked(
+            input.getLoc(), output_ty_shape, new_element_type);
+        return success();
+      }
+    }
+  }
+  output_ty = mlir::TFL::GetTypeFromTFLiteShape(output_ty_shape, element_ty);
 
   return success();
 }
@@ -2979,7 +4182,7 @@ mlir::LogicalResult ReshapeOp::verify() {
                               << output_ty_size << " and " << input_ty_size;
   }
 
-  if (!TF::AreCastCompatible({output_ty, expected_ty}))
+  if (!TFL::AreCastCompatible({output_ty, expected_ty}))
     return op.emitOpError()
            << "requires 'output' type " << output_ty
            << " to be cast compatible with expected type " << expected_ty;
@@ -3099,7 +4302,7 @@ struct ReplacePackWithReshape : public RewritePattern {
     auto new_shape = TFL::ConstOp::create(
         rewriter, loc,
         DenseIntElementsAttr::get(
-            tensorflow::GetTypeFromTFTensorShape(
+            mlir::TFL::GetTypeFromTFLiteShape(
                 {static_cast<int64_t>(new_shape_array.size())},
                 rewriter.getIntegerType(32)),
             new_shape_array));
@@ -3303,7 +4506,7 @@ TFL::ConstOp NarrowDownInt64InputValuesForOp(Operation* input_op,
     return nullptr;
   }
 
-  auto value_shape_type = tensorflow::GetTypeFromTFTensorShape(
+  auto value_shape_type = mlir::TFL::GetTypeFromTFLiteShape(
       value_type.getShape(), builder->getIntegerType(32));
 
   SmallVector<int32_t, 4> value_i32;
@@ -3420,6 +4623,34 @@ int64_t SubOp::GetArithmeticCount(Operation* op) {
 }
 
 //===----------------------------------------------------------------------===//
+// SquaredDifferenceOp
+//===----------------------------------------------------------------------===//
+
+OpFoldResult SquaredDifferenceOp::fold(FoldAdaptor adaptor) {
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+
+  if (llvm::isa<quant::QuantizedType>(getType().getElementType())) {
+    // Quant types not supported for the following.
+    return {};
+  }
+
+  auto lhs = llvm::dyn_cast_or_null<ElementsAttr>(adaptor.getLhs());
+  auto rhs = llvm::dyn_cast_or_null<ElementsAttr>(adaptor.getRhs());
+  if (!lhs || !rhs) return {};
+
+  return ConstFoldBinaryOp(
+      getType(), getOperands(),
+      [](APFloat a, APFloat b) {
+        const APFloat diff = a - b;
+        return diff * diff;
+      },
+      [](APInt a, APInt b) {
+        const APInt diff = a - b;
+        return diff * diff;
+      });
+}
+
+//===----------------------------------------------------------------------===//
 // TopKOp
 //===----------------------------------------------------------------------===//
 
@@ -3446,8 +4677,8 @@ static void BuildTopKOp(OpBuilder* builder, OperationState& result, Value input,
   shape[shape.size() - 1] = const_k;
   TFL::TopKV2Op::build(
       *builder, result,
-      tensorflow::GetTypeFromTFTensorShape(shape, val_type.getElementType()),
-      tensorflow::GetTypeFromTFTensorShape(shape, k.getType()), input, k);
+      mlir::TFL::GetTypeFromTFLiteShape(shape, val_type.getElementType()),
+      mlir::TFL::GetTypeFromTFLiteShape(shape, k.getType()), input, k);
 }
 
 //===----------------------------------------------------------------------===//
@@ -3547,7 +4778,7 @@ LogicalResult UnpackOp::inferReturnTypes(
   auto output_shape = llvm::to_vector<4>(input_type.getShape());
   output_shape.erase(output_shape.begin() + axis_value);
 
-  auto output_type = tensorflow::GetTypeFromTFTensorShape(
+  auto output_type = mlir::TFL::GetTypeFromTFLiteShape(
       output_shape, input_type.getElementType());
   inferredReturnTypes.assign(num_value, output_type);
 
@@ -3586,8 +4817,7 @@ static RankedTensorType SubstituteRankedTensorTypeDimSize(
     RankedTensorType input_type, int64_t dim, int64_t dim_size) {
   auto shape = input_type.getShape().vec();
   shape[dim] = dim_size;
-  return tensorflow::GetTypeFromTFTensorShape(shape,
-                                              input_type.getElementType());
+  return mlir::TFL::GetTypeFromTFLiteShape(shape, input_type.getElementType());
 }
 
 // Verifies the output tensor types of SplitOp or SplitVOp.
@@ -3678,8 +4908,8 @@ mlir::LogicalResult SplitVOp::verify() {
     auto size_splits_type =
         mlir::cast<RankedTensorType>(op.getSizeSplits().getType());
     RankedTensorType expected_size_splits_type =
-        tensorflow::GetTypeFromTFTensorShape({num_splits},
-                                             size_splits_type.getElementType());
+        mlir::TFL::GetTypeFromTFLiteShape({num_splits},
+                                          size_splits_type.getElementType());
     return op.emitOpError("'size_splits' should be ")
            << expected_size_splits_type;
   }
@@ -3911,7 +5141,7 @@ LogicalResult UnidirectionalSequenceLSTMOp::inferReturnTypes(
   } else {
     output_shape = {batch, time, n_output};
   }
-  auto result_type = tensorflow::GetTypeFromTFTensorShape(
+  auto result_type = mlir::TFL::GetTypeFromTFLiteShape(
       output_shape, input_type.getElementType());
 
   inferredReturnTypes.assign({result_type});
@@ -3992,8 +5222,10 @@ OpFoldResult NegOp::fold(FoldAdaptor adaptor) {
 
   auto operands = adaptor.getOperands();
   Type result_type = getType();
-  // Only constant fold for tensor of f32 is implemented.
-  if (!IsF32ShapedType(result_type)) return nullptr;
+  // Only constant fold for tensor of f32/f16/bf16 is implemented.
+  if (!IsF32ShapedType(result_type) && !IsF16ShapedType(result_type) &&
+      !IsBF16ShapedType(result_type))
+    return nullptr;
 
   auto compute = [](APFloat value) -> APFloat { return llvm::neg(value); };
   return ConstFoldUnaryOp(result_type, operands[0], compute);
@@ -4517,6 +5749,18 @@ static size_t GetOutputFlatIndex(size_t input_flat_ind,
   return output_flat_ind_helper.GetFlatInd(output_shaped_ind);
 }
 
+// Collects the reduction `axes` into `axes_set`, mapping negative axes (which
+// count from the back, as in the TFLite kernels) to non-negative ones. Returns
+// false if any axis is out of range for `rank`.
+static bool NormalizeReductionAxes(DenseIntElementsAttr axes, int64_t rank,
+                                   absl::flat_hash_set<int32_t>& axes_set) {
+  for (int32_t axis : axes.getValues<int32_t>()) {
+    if (axis < -rank || axis >= rank) return false;
+    axes_set.insert(axis < 0 ? axis + rank : axis);
+  }
+  return true;
+}
+
 OpFoldResult SumOp::fold(FoldAdaptor adaptor) {
   if (!ShouldFoldOperation(this->getOperation())) return {};
 
@@ -4528,14 +5772,17 @@ OpFoldResult SumOp::fold(FoldAdaptor adaptor) {
   }
 
   auto input_type = getInput().getType();
-  if (!input_type.getElementType().isF32()) {
+  const bool is_f32 = input_type.getElementType().isF32();
+  if (!is_f32 && !input_type.getElementType().isSignlessInteger(32)) {
     return {};
   }
 
   const auto input_rank = input_type.getRank();
-  auto axes_data = llvm::cast<DenseIntElementsAttr>(axes);
-  absl::flat_hash_set<int32_t> axes_set(axes_data.getValues<int32_t>().begin(),
-                                        axes_data.getValues<int32_t>().end());
+  absl::flat_hash_set<int32_t> axes_set;
+  if (!NormalizeReductionAxes(llvm::cast<DenseIntElementsAttr>(axes),
+                              input_rank, axes_set)) {
+    return {};
+  }
 
   llvm::SmallVector<int64_t> out_shape;
   for (int input_dim = 0; input_dim < input_rank; ++input_dim) {
@@ -4552,10 +5799,26 @@ OpFoldResult SumOp::fold(FoldAdaptor adaptor) {
   int64_t output_size = std::accumulate(out_shape.begin(), out_shape.end(), 1,
                                         std::multiplies<int64_t>());
 
-  std::vector<float> out_data(output_size, 0.0);
   FlatIndHelper input_flat_ind_helper(input_type);
   FlatIndHelper output_flat_ind_helper(out_type);
 
+  if (!is_f32) {
+    // int32 SUM wraps around on overflow, as in the TFLite kernel. Accumulate
+    // in uint32 so the wraparound is well defined, then convert back.
+    auto in_data = mlir::dyn_cast<DenseIntElementsAttr>(input);
+    if (!in_data) return {};
+    std::vector<uint32_t> acc(output_size, 0);
+    size_t input_flat_ind = 0;
+    for (int32_t v : in_data.getValues<int32_t>()) {
+      acc[GetOutputFlatIndex(
+          input_flat_ind++, input_flat_ind_helper, output_flat_ind_helper,
+          axes_set, adaptor.getKeepDims())] += static_cast<uint32_t>(v);
+    }
+    std::vector<int32_t> out_data(acc.begin(), acc.end());
+    return DenseIntElementsAttr::get(out_type, out_data);
+  }
+
+  std::vector<float> out_data(output_size, 0.0);
   auto in_data = llvm::cast<DenseFPElementsAttr>(input);
 
   size_t input_flat_ind = 0;
@@ -4571,6 +5834,50 @@ OpFoldResult SumOp::fold(FoldAdaptor adaptor) {
   }
 
   return DenseFPElementsAttr::get(out_type, out_data);
+}
+
+// Folds an f32 MEAN of a constant: the SUM over the reduced axes divided by the
+// number of reduced elements. Like SUM, a MEAN of a constant would otherwise
+// survive as a runtime op that GPU delegates reject for its constant input.
+OpFoldResult MeanOp::fold(FoldAdaptor adaptor) {
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+  auto input = mlir::dyn_cast_or_null<DenseFPElementsAttr>(adaptor.getInput());
+  auto axes = mlir::dyn_cast_or_null<DenseIntElementsAttr>(adaptor.getAxis());
+  auto out_type = mlir::dyn_cast<RankedTensorType>(getType());
+  if (!input || !axes || !out_type || !out_type.hasStaticShape()) return {};
+  auto input_type = mlir::cast<ShapedType>(input.getType());
+  if (!input_type.getElementType().isF32() ||
+      !out_type.getElementType().isF32()) {
+    return {};
+  }
+  const int64_t input_rank = input_type.getRank();
+  absl::flat_hash_set<int32_t> axes_set;
+  if (!NormalizeReductionAxes(axes, input_rank, axes_set)) return {};
+  int64_t reduced = 1;
+  llvm::SmallVector<int64_t> out_shape;
+  for (int64_t d = 0; d < input_rank; ++d) {
+    if (axes_set.contains(d)) {
+      reduced *= input_type.getDimSize(d);
+      if (getKeepDims()) out_shape.push_back(1);
+    } else {
+      out_shape.push_back(input_type.getDimSize(d));
+    }
+  }
+  if (reduced == 0 ||
+      llvm::ArrayRef<int64_t>(out_shape) != out_type.getShape()) {
+    return {};
+  }
+  FlatIndHelper input_flat_ind_helper(input_type);
+  FlatIndHelper output_flat_ind_helper(out_type);
+  std::vector<float> out_data(out_type.getNumElements(), 0.0f);
+  size_t input_flat_ind = 0;
+  for (float v : input.getValues<float>()) {
+    out_data[GetOutputFlatIndex(input_flat_ind++, input_flat_ind_helper,
+                                output_flat_ind_helper, axes_set,
+                                getKeepDims())] += v;
+  }
+  for (float& v : out_data) v /= static_cast<float>(reduced);
+  return DenseFPElementsAttr::get(out_type, llvm::ArrayRef<float>(out_data));
 }
 
 void SumOp::build(OpBuilder& builder, OperationState& result, Value input,
@@ -4848,7 +6155,7 @@ static void BuildSelectV2Op(Builder* builder, OperationState& result,
   auto elementType = mlir::dyn_cast<ShapedType>(x.getType()).getElementType();
   if (has_static_cond_shape && has_static_operand_shape) {
     result.types.push_back(
-        tensorflow::GetTypeFromTFTensorShape(broadcastedShape, elementType));
+        mlir::TFL::GetTypeFromTFLiteShape(broadcastedShape, elementType));
   } else {
     result.types.push_back(UnrankedTensorType::get(elementType));
   }
@@ -4893,7 +6200,7 @@ DenseElementsAttr BuildConstRangeTensor(Type result_elem_type, int num_elements,
   }
   // Result is always a 1-D tensor.
   auto new_result_type =
-      tensorflow::GetTypeFromTFTensorShape({num_elements}, result_elem_type);
+      mlir::TFL::GetTypeFromTFLiteShape({num_elements}, result_elem_type);
   return DenseElementsAttr::get(new_result_type, new_values);
 }
 }  // namespace
@@ -4963,7 +6270,7 @@ mlir::LogicalResult TransposeConvOp::verify() {
     output_shape.push_back(dim);
   }
 
-  auto expected_output_type = tensorflow::GetTypeFromTFTensorShape(
+  auto expected_output_type = mlir::TFL::GetTypeFromTFLiteShape(
       output_shape, output_type.getElementType());
   if (failed(mlir::verifyCompatibleShape(output_type, expected_output_type))) {
     return op.emitOpError(llvm::formatv("expect output type {0}, got {1}",
@@ -4989,6 +6296,189 @@ int64_t TransposeConvOp::GetArithmeticCount(Operation* op) {
   }
 
   return count;
+}
+
+OpFoldResult TransposeConvOp::fold(FoldAdaptor adaptor) {
+  assert(adaptor.getOperands().size() >= 3);
+
+  if (getFusedActivationFunction() != "NONE") return {};
+
+  const bool has_bias =
+      !(!getBias() || mlir::isa<NoneType>(getBias().getType()));
+
+  auto operands = adaptor.getOperands();
+  ElementsAttr weights_tensor = dyn_cast_or_null<ElementsAttr>(operands[1]);
+  ElementsAttr input_tensor = dyn_cast_or_null<ElementsAttr>(operands[2]);
+  QConstOp weights_qconst_op = GetWeightsQConstOp(getWeights());
+
+  if (!input_tensor || (!weights_tensor && !weights_qconst_op)) {
+    return {};
+  }
+
+  ElementsAttr bias_tensor;
+  if (has_bias) {
+    if (operands.size() < 4) return {};
+    bias_tensor = dyn_cast_or_null<ElementsAttr>(operands[3]);
+    if (!bias_tensor) return {};
+  }
+
+  const auto input_type = mlir::dyn_cast<ShapedType>(input_tensor.getType());
+  const auto weights_type = GetWeightsType(weights_tensor, weights_qconst_op);
+  const auto bias_type = has_bias
+                             ? mlir::dyn_cast<ShapedType>(bias_tensor.getType())
+                             : ShapedType{};
+  const auto output_type = mlir::dyn_cast<ShapedType>(getType());
+
+  if (!input_type || !weights_type || !output_type ||
+      (has_bias && !bias_type)) {
+    return {};
+  }
+
+  if (!input_type.getElementType().isF32() ||
+      !output_type.getElementType().isF32() ||
+      (has_bias && !bias_type.getElementType().isF32())) {
+    return {};
+  }
+
+  if (!input_type.hasStaticShape() || !weights_type.hasStaticShape() ||
+      !output_type.hasStaticShape() ||
+      (has_bias && !bias_type.hasStaticShape())) {
+    return {};
+  }
+
+  if (input_type.getRank() != 4 || weights_type.getRank() != 4 ||
+      output_type.getRank() != 4) {
+    return {};
+  }
+
+  const int64_t batches = input_type.getDimSize(0);
+  const int64_t input_h = input_type.getDimSize(1);
+  const int64_t input_w = input_type.getDimSize(2);
+  const int64_t input_c = input_type.getDimSize(3);
+
+  const int64_t output_depth = weights_type.getDimSize(0);
+  const int64_t filter_h = weights_type.getDimSize(1);
+  const int64_t filter_w = weights_type.getDimSize(2);
+  const int64_t filter_input_c = weights_type.getDimSize(3);
+
+  const int64_t out_batches = output_type.getDimSize(0);
+  const int64_t out_h = output_type.getDimSize(1);
+  const int64_t out_w = output_type.getDimSize(2);
+  const int64_t out_c = output_type.getDimSize(3);
+
+  if (batches <= 0 || input_h <= 0 || input_w <= 0 || input_c <= 0 ||
+      output_depth <= 0 || filter_h <= 0 || filter_w <= 0 ||
+      filter_input_c <= 0 || out_batches <= 0 || out_h <= 0 || out_w <= 0 ||
+      out_c <= 0) {
+    return {};
+  }
+
+  if (batches != out_batches || output_depth != out_c ||
+      input_c != filter_input_c) {
+    return {};
+  }
+
+  const int64_t stride_h = getStrideH();
+  const int64_t stride_w = getStrideW();
+  if (stride_h <= 0 || stride_w <= 0) {
+    return {};
+  }
+
+  absl::StatusOr<WindowPadding> padding_or = ParseWindowPadding(getPadding());
+  if (!padding_or.ok()) {
+    return {};
+  }
+  const WindowPadding padding_enum = *padding_or;
+
+  int64_t computed_in_h = 0, pad_top = 0, pad_bottom = 0;
+  if (!GetWindowedOutputSize(out_h, filter_h, /*dilation_rate=*/1, stride_h,
+                             padding_enum, &computed_in_h, &pad_top,
+                             &pad_bottom)
+           .ok()) {
+    return {};
+  }
+  if (computed_in_h != input_h) return {};
+
+  int64_t computed_in_w = 0, pad_left = 0, pad_right = 0;
+  if (!GetWindowedOutputSize(out_w, filter_w, /*dilation_rate=*/1, stride_w,
+                             padding_enum, &computed_in_w, &pad_left,
+                             &pad_right)
+           .ok()) {
+    return {};
+  }
+  if (computed_in_w != input_w) return {};
+
+  if (has_bias) {
+    if (bias_type.getNumElements() != output_depth) {
+      return {};
+    }
+  }
+
+  if (!IsWithinFoldLimits({batches, input_h, input_w, input_c, filter_h,
+                           filter_w, output_depth},
+                          input_type, weights_type, output_type)) {
+    return {};
+  }
+
+  auto input_values_range = FloatElementsAccessor::Create(input_tensor);
+  if (!input_values_range.has_value()) return {};
+
+  auto weights_values_range =
+      CreateWeightsAccessor(weights_tensor, weights_qconst_op, weights_type);
+  if (!weights_values_range.has_value()) return {};
+
+  std::optional<FloatElementsAccessor> bias_values_range;
+  if (has_bias) {
+    bias_values_range = FloatElementsAccessor::Create(bias_tensor);
+    if (!bias_values_range.has_value()) return {};
+  }
+
+  const int64_t total_outputs = batches * out_h * out_w * output_depth;
+  std::vector<float> result_values(total_outputs, 0.0f);
+  std::vector<float> compensations(total_outputs, 0.0f);
+  if (has_bias) {
+    for (int64_t i = 0; i < total_outputs; ++i) {
+      result_values[i] = (*bias_values_range)[i % output_depth];
+    }
+  }
+
+  for (int64_t b = 0; b < batches; ++b) {
+    for (int64_t in_y = 0; in_y < input_h; ++in_y) {
+      const int64_t out_y_origin = in_y * stride_h - pad_top;
+      for (int64_t in_x = 0; in_x < input_w; ++in_x) {
+        const int64_t out_x_origin = in_x * stride_w - pad_left;
+        for (int64_t in_c = 0; in_c < input_c; ++in_c) {
+          const int64_t in_idx =
+              ((b * input_h + in_y) * input_w + in_x) * input_c + in_c;
+          const float in_val = (*input_values_range)[in_idx];
+          for (int64_t fy = 0; fy < filter_h; ++fy) {
+            const int64_t out_y = out_y_origin + fy;
+            if (out_y < 0 || out_y >= out_h) continue;
+            for (int64_t fx = 0; fx < filter_w; ++fx) {
+              const int64_t out_x = out_x_origin + fx;
+              if (out_x < 0 || out_x >= out_w) continue;
+              for (int64_t oc = 0; oc < output_depth; ++oc) {
+                const int64_t filter_idx =
+                    ((oc * filter_h + fy) * filter_w + fx) * input_c + in_c;
+                const int64_t out_idx =
+                    ((b * out_h + out_y) * out_w + out_x) * output_depth + oc;
+                const float addend =
+                    in_val * (*weights_values_range)[filter_idx];
+                NeumaierAdd(addend, result_values[out_idx],
+                            compensations[out_idx]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (int64_t i = 0; i < total_outputs; ++i) {
+    result_values[i] += compensations[i];
+  }
+
+  return DenseElementsAttr::get(output_type, ArrayRef<float>(result_values));
 }
 
 //===----------------------------------------------------------------------===//
@@ -5143,7 +6633,6 @@ void ComputePermutation(ArrayRef<int64_t> perms, ArrayRef<int64_t> output_shape,
     }
   }
 }
-
 }  // namespace
 
 void TransposeOp::getCanonicalizationPatterns(RewritePatternSet& results,
@@ -5186,6 +6675,8 @@ OpFoldResult TransposeOp::fold(FoldAdaptor adaptor) {
     output_shape.push_back(input_shape[perms[i]]);
   }
 
+  const int bit_width = input_tensor.getElementType().getIntOrFloatBitWidth();
+
   if (auto dense_elements =
           mlir::dyn_cast_or_null<DenseElementsAttr>(operands[0])) {
     // If the input tensor values are splat, then it has exactly one value.
@@ -5196,10 +6687,9 @@ OpFoldResult TransposeOp::fold(FoldAdaptor adaptor) {
     }
 
     // MLIR implementation pads elements < 8 bits to 8 bits and pads non byte
-    // aligned to the nearest byte. So this is allowed.
+    // aligned to the nearest byte.
     const char* raw_input = dense_elements.getRawData().data();
-    const int element_byte_size =
-        dense_elements.getElementType().getIntOrFloatBitWidth() / 8;
+    const int element_byte_size = std::max(1, bit_width / 8);
 
     // Hold current ND index in input tensor when computing
     // permutation.
@@ -5224,43 +6714,8 @@ OpFoldResult TransposeOp::fold(FoldAdaptor adaptor) {
         RankedTensorType::get(output_shape, input_tensor.getElementType());
     return DenseElementsAttr::getFromRawBuffer(result_type, raw_output_arr);
 
-  } else if (auto dense_resource_elements =
-                 mlir::dyn_cast_or_null<DenseResourceElementsAttr>(
-                     operands[0])) {
-    if (AsmResourceBlob* blob =
-            dense_resource_elements.getRawHandle().getBlob()) {
-      const int element_byte_size =
-          input_tensor.getElementType().getIntOrFloatBitWidth() / 8;
-
-      // Hold current ND index in input tensor when computing
-      // permutation.
-      llvm::SmallVector<uint64_t> current_input_index(input_type.getRank());
-
-      // Allocate raw data and retrieve address of the first char in its raw
-      // buffer.
-      auto result_type =
-          RankedTensorType::get(output_shape, input_tensor.getElementType());
-      auto raw_output_blob =
-          mlir::HeapAsmResourceBlob::allocate(GetSizeInBytes(result_type),
-                                              /*align=*/64,
-                                              /*dataIsMutable=*/true);
-      ArrayRef<char> data = raw_output_blob.getDataAs<char>();
-      llvm::MutableArrayRef<char> raw_output_arr = mlir::MutableArrayRef<char>(
-          const_cast<char*>(data.data()), data.size());
-      char* raw_output = (char*)raw_output_arr.data();
-      const char* raw_input = blob->getData().data();
-      if (raw_input != nullptr) {
-        static absl::Mutex compute_permutation_mutex(absl::kConstInit);
-        absl::MutexLock lock(compute_permutation_mutex);
-        // Compute the result and write to `raw_output`.
-        ComputePermutation(perms, output_shape, raw_input, element_byte_size,
-                           /*current_axis=*/0, raw_output, current_input_index,
-                           input_type);
-        return DenseResourceElementsAttr::get(result_type,
-                                              "tfl_transpose_op_fold_result",
-                                              std::move(raw_output_blob));
-      }
-    }
+  } else if (mlir::isa<DenseResourceElementsAttr>(operands[0])) {
+    return nullptr;
   }
 
   return nullptr;
@@ -5307,7 +6762,7 @@ mlir::LogicalResult TransposeOp::verify() {
     for (int64_t axis : axes) {
       transposed_shape.push_back(input_type.getDimSize(axis));
     }
-    auto expected_output_type = tensorflow::GetTypeFromTFTensorShape(
+    auto expected_output_type = mlir::TFL::GetTypeFromTFLiteShape(
         transposed_shape, input_type.getElementType());
     if (failed(
             mlir::verifyCompatibleShape(output_type, expected_output_type))) {
@@ -5385,7 +6840,7 @@ static void BuildTransposeOp(OpBuilder* builder, OperationState& result,
 
   TFL::TransposeOp::build(
       *builder, result,
-      tensorflow::GetTypeFromTFTensorShape(output_shape, element_type), input,
+      mlir::TFL::GetTypeFromTFLiteShape(output_shape, element_type), input,
       perm);
 }
 
@@ -5522,7 +6977,7 @@ struct WhileResultOperandsMatchAndImplicitCapture
     for (auto ba : body_block.getArguments()) {
       int arg_no = ba.getArgNumber();
       // Skip removing resources that are not read-only variables.
-      if (mlir::isa<TF::ResourceType>(getElementTypeOrSelf(ba.getType()))) {
+      if (IsResourceType(getElementTypeOrSelf(ba.getType()))) {
         bool has_read_only_variables = true;
         for (auto user : ba.getUsers()) {
           // Terminator ops, for example, tfl::yield op, should be ignored since
@@ -5530,7 +6985,7 @@ struct WhileResultOperandsMatchAndImplicitCapture
           // and that does not give any meaningful points to the decision
           // whether the given argument is a read-only variable or not.
           if (user->hasTrait<OpTrait::IsTerminator>()) continue;
-          if (!llvm::isa<mlir::TF::ReadVariableOp>(user)) {
+          if (!IsTFOpNamed(user, "tf.ReadVariableOp")) {
             has_read_only_variables = false;
             break;
           }
@@ -5722,6 +7177,148 @@ int64_t LogSoftmaxOp::GetArithmeticCount(Operation* op) {
 }
 
 //===----------------------------------------------------------------------===//
+// ResizeBilinearOp / ResizeNearestNeighborOp
+//===----------------------------------------------------------------------===//
+
+// Constant operands of a RESIZE_* op that can be folded: an f32 NHWC input and
+// a static output of shape [N, size[0], size[1], C]. Left unfolded, a resize of
+// a constant survives as a runtime op that GPU delegates reject for its
+// constant input; ViTs build interpolated relative-position tables this way,
+// and DETR resizes its constant pixel mask.
+struct ResizeFoldOperands {
+  DenseFPElementsAttr input;
+  int64_t batch, in_h, in_w, depth, out_h, out_w;
+};
+
+static std::optional<ResizeFoldOperands> GetResizeFoldOperands(
+    Operation* op, Attribute input_attr, Attribute size_attr, Type result) {
+  auto input = mlir::dyn_cast_or_null<DenseFPElementsAttr>(input_attr);
+  auto size = mlir::dyn_cast_or_null<DenseIntElementsAttr>(size_attr);
+  auto out_type = mlir::dyn_cast<RankedTensorType>(result);
+  if (!input || !size || !out_type || !out_type.hasStaticShape() ||
+      !out_type.getElementType().isF32() || size.getNumElements() != 2) {
+    return std::nullopt;
+  }
+  auto in_type = mlir::cast<ShapedType>(input.getType());
+  if (in_type.getRank() != 4 || out_type.getRank() != 4 ||
+      !in_type.getElementType().isF32()) {
+    return std::nullopt;
+  }
+  if (!ShouldFoldOperation(op)) return std::nullopt;
+  const auto sizes = llvm::to_vector(size.getValues<int32_t>());
+  const ArrayRef<int64_t> in_shape = in_type.getShape();
+  const ArrayRef<int64_t> out_shape = out_type.getShape();
+  if (sizes[0] <= 0 || sizes[1] <= 0 || out_shape[0] != in_shape[0] ||
+      out_shape[1] != sizes[0] || out_shape[2] != sizes[1] ||
+      out_shape[3] != in_shape[3]) {
+    return std::nullopt;
+  }
+  return ResizeFoldOperands{input,       in_shape[0], in_shape[1], in_shape[2],
+                            in_shape[3], sizes[0],    sizes[1]};
+}
+
+// Matches GetNearestNeighbor in the TFLite reference kernel.
+static int64_t ResizeNearestSourceIndex(int64_t out_index, int64_t in_size,
+                                        int64_t out_size, bool align_corners,
+                                        bool half_pixel_centers) {
+  const float scale =
+      (align_corners && out_size > 1)
+          ? static_cast<float>(in_size - 1) / static_cast<float>(out_size - 1)
+          : static_cast<float>(in_size) / static_cast<float>(out_size);
+  const float offset = half_pixel_centers ? 0.5f : 0.0f;
+  const float scaled = (static_cast<float>(out_index) + offset) * scale;
+  int64_t src = align_corners ? static_cast<int64_t>(std::round(scaled))
+                              : static_cast<int64_t>(std::floor(scaled));
+  src = std::min(src, in_size - 1);
+  if (half_pixel_centers) src = std::max<int64_t>(0, src);
+  return src;
+}
+
+OpFoldResult ResizeNearestNeighborOp::fold(FoldAdaptor adaptor) {
+  auto operands = GetResizeFoldOperands(getOperation(), adaptor.getInput(),
+                                        adaptor.getSize(), getType());
+  if (!operands) return {};
+  const auto& o = *operands;
+  const auto in = llvm::to_vector(o.input.getValues<float>());
+  std::vector<float> out(o.batch * o.out_h * o.out_w * o.depth);
+  float* dst = out.data();
+  for (int64_t b = 0; b < o.batch; ++b) {
+    for (int64_t y = 0; y < o.out_h; ++y) {
+      const int64_t in_y = ResizeNearestSourceIndex(
+          y, o.in_h, o.out_h, getAlignCorners(), getHalfPixelCenters());
+      for (int64_t x = 0; x < o.out_w; ++x) {
+        const int64_t in_x = ResizeNearestSourceIndex(
+            x, o.in_w, o.out_w, getAlignCorners(), getHalfPixelCenters());
+        const float* src =
+            in.data() + ((b * o.in_h + in_y) * o.in_w + in_x) * o.depth;
+        dst = std::copy(src, src + o.depth, dst);
+      }
+    }
+  }
+  return DenseFPElementsAttr::get(mlir::cast<ShapedType>(getType()),
+                                  llvm::ArrayRef<float>(out));
+}
+
+// Matches ComputeInterpolationValues in the TFLite reference kernel.
+static void ResizeBilinearSource(int64_t out_index, float scale,
+                                 bool half_pixel_centers, int64_t in_size,
+                                 float* source, int64_t* lower,
+                                 int64_t* upper) {
+  *source = half_pixel_centers
+                ? (static_cast<float>(out_index) + 0.5f) * scale - 0.5f
+                : static_cast<float>(out_index) * scale;
+  *lower = std::max<int64_t>(static_cast<int64_t>(std::floor(*source)), 0);
+  *upper =
+      std::min<int64_t>(static_cast<int64_t>(std::ceil(*source)), in_size - 1);
+}
+
+OpFoldResult ResizeBilinearOp::fold(FoldAdaptor adaptor) {
+  // The kernel requires align_corners and half_pixel_centers to be exclusive.
+  if (getAlignCorners() && getHalfPixelCenters()) return {};
+  auto operands = GetResizeFoldOperands(getOperation(), adaptor.getInput(),
+                                        adaptor.getSize(), getType());
+  if (!operands) return {};
+  const auto& o = *operands;
+  float h_scale = static_cast<float>(o.in_h) / static_cast<float>(o.out_h);
+  float w_scale = static_cast<float>(o.in_w) / static_cast<float>(o.out_w);
+  if (getAlignCorners() && o.out_h > 1) {
+    h_scale = static_cast<float>(o.in_h - 1) / static_cast<float>(o.out_h - 1);
+  }
+  if (getAlignCorners() && o.out_w > 1) {
+    w_scale = static_cast<float>(o.in_w - 1) / static_cast<float>(o.out_w - 1);
+  }
+  const auto in = llvm::to_vector(o.input.getValues<float>());
+  auto at = [&](int64_t b, int64_t y, int64_t x, int64_t c) {
+    return in[((b * o.in_h + y) * o.in_w + x) * o.depth + c];
+  };
+  std::vector<float> out(o.batch * o.out_h * o.out_w * o.depth);
+  int64_t i = 0;
+  for (int64_t b = 0; b < o.batch; ++b) {
+    for (int64_t y = 0; y < o.out_h; ++y) {
+      float in_y;
+      int64_t y0, y1;
+      ResizeBilinearSource(y, h_scale, getHalfPixelCenters(), o.in_h, &in_y,
+                           &y0, &y1);
+      for (int64_t x = 0; x < o.out_w; ++x) {
+        float in_x;
+        int64_t x0, x1;
+        ResizeBilinearSource(x, w_scale, getHalfPixelCenters(), o.in_w, &in_x,
+                             &x0, &x1);
+        const float dy = in_y - y0, dx = in_x - x0;
+        for (int64_t c = 0; c < o.depth; ++c) {
+          out[i++] = at(b, y0, x0, c) * (1 - dy) * (1 - dx) +
+                     at(b, y1, x0, c) * dy * (1 - dx) +
+                     at(b, y0, x1, c) * (1 - dy) * dx +
+                     at(b, y1, x1, c) * dy * dx;
+        }
+      }
+    }
+  }
+  return DenseFPElementsAttr::get(mlir::cast<ShapedType>(getType()),
+                                  llvm::ArrayRef<float>(out));
+}
+
+//===----------------------------------------------------------------------===//
 // SoftmaxOp
 //===----------------------------------------------------------------------===//
 
@@ -5735,6 +7332,68 @@ int64_t SoftmaxOp::GetArithmeticCount(Operation* op) {
     return 64 * count;
 
   return -1;
+}
+
+// Folds an f32 SOFTMAX of a constant along the last axis, as the TFLite kernel
+// computes it: exp(beta * (x - max)) / sum. Attention over constant queries and
+// keys (DETR's first decoder step, learned probe tokens) otherwise leaves a
+// SOFTMAX on a constant that GPU delegates reject for its constant input.
+OpFoldResult SoftmaxOp::fold(FoldAdaptor adaptor) {
+  auto input = mlir::dyn_cast_or_null<DenseFPElementsAttr>(adaptor.getInput());
+  auto out_type = mlir::dyn_cast<RankedTensorType>(getType());
+  if (!input || !out_type || !out_type.hasStaticShape() ||
+      !out_type.getElementType().isF32() ||
+      !mlir::cast<ShapedType>(input.getType()).getElementType().isF32() ||
+      out_type.getRank() == 0) {
+    return {};
+  }
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+  const int64_t depth = out_type.getShape().back();
+  if (depth == 0) return {};
+  const float beta = getBeta().convertToFloat();
+  auto values = llvm::to_vector(input.getValues<float>());
+  for (size_t row = 0; row < values.size(); row += depth) {
+    float* x = values.data() + row;
+    const float max = *std::max_element(x, x + depth);
+    float sum = 0.0f;
+    for (int64_t i = 0; i < depth; ++i) {
+      x[i] = std::exp((x[i] - max) * beta);
+      sum += x[i];
+    }
+    for (int64_t i = 0; i < depth; ++i) x[i] /= sum;
+  }
+  return DenseFPElementsAttr::get(out_type, llvm::ArrayRef<float>(values));
+}
+
+//===----------------------------------------------------------------------===//
+// GeluOp
+//===----------------------------------------------------------------------===//
+
+// Folds an f32 GELU of a constant, as the TFLite kernel computes it: the tanh
+// approximation when `approximate` is set, otherwise the erf form. A GELU on a
+// constant path (for example, a step-time embedding precomputed for a static
+// sampling schedule) otherwise stops the folding of everything after it.
+OpFoldResult GeluOp::fold(FoldAdaptor adaptor) {
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+  Type result_type = getType();
+  if (!IsF32ShapedType(result_type)) return {};
+  const bool approximate = getApproximate();
+  auto compute = [approximate](APFloat value) -> APFloat {
+    const float x = value.convertToFloat();
+    float result;
+    if (approximate) {
+      constexpr float kSqrt2OverPi = 0.7978845608028654f;
+      result = 0.5f * x *
+               (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+    } else {
+      // Same as 0.5 * x * (1 + erf(x / sqrt(2))), but erfc avoids catastrophic
+      // cancellation for large negative x, like the kernel.
+      constexpr float kInvSqrt2 = 0.7071067811865476f;
+      result = 0.5f * x * std::erfc(-x * kInvSqrt2);
+    }
+    return APFloat(result);
+  };
+  return ConstFoldUnaryOp(result_type, adaptor.getInput(), compute);
 }
 
 //===----------------------------------------------------------------------===//
@@ -5873,11 +7532,55 @@ int64_t L2NormalizationOp::GetArithmeticCount(Operation* op) {
 // PadOp
 //===----------------------------------------------------------------------===//
 
-OpFoldResult PadOp::fold(FoldAdaptor) {
+OpFoldResult PadOp::fold(FoldAdaptor adaptor) {
   if (InputOutputHasSameShape(getInput().getType(), getOutput().getType()))
     return getInput();
 
-  return {};
+  // Fold a constant input padded by constant amounts. Left unfolded, a
+  // constant-input PAD survives into the flatbuffer, and delegates that
+  // require a runtime input (e.g. ML Drift) reject it.
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+
+  auto input = dyn_cast_or_null<DenseElementsAttr>(adaptor.getInput());
+  if (!input) return {};
+  auto output_type = mlir::dyn_cast<RankedTensorType>(getOutput().getType());
+  if (!output_type || !output_type.hasStaticShape()) return {};
+  // DenseElementsAttr does not support quantized element types.
+  Type element_type = output_type.getElementType();
+  if (!element_type.isSignlessIntOrFloat()) return {};
+
+  auto input_type = mlir::cast<ShapedType>(input.getType());
+  const int64_t rank = input_type.getRank();
+  const llvm::SmallVector<int64_t> paddings =
+      UnpackIndexOperand(adaptor.getPadding());
+  if (paddings.size() != 2 * rank) return {};
+  for (int64_t d = 0; d < rank; ++d) {
+    const int64_t before = paddings[2 * d], after = paddings[2 * d + 1];
+    if (before < 0 || after < 0 ||
+        input_type.getDimSize(d) + before + after !=
+            output_type.getDimSize(d)) {
+      return {};
+    }
+  }
+
+  // TFL PAD fills with zero (PADV2 takes an explicit value).
+  Attribute zero = mlir::isa<FloatType>(element_type)
+                       ? Attribute(FloatAttr::get(element_type, 0.0))
+                       : Attribute(IntegerAttr::get(element_type, 0));
+  std::vector<Attribute> result(output_type.getNumElements(), zero);
+
+  const FlatIndHelper read_inds(input_type);
+  const FlatIndHelper write_inds(output_type);
+  llvm::SmallVector<int64_t> offset(rank);
+  for (int64_t d = 0; d < rank; ++d) offset[d] = paddings[2 * d];
+
+  int64_t read_flat_ind = 0;
+  for (Attribute value : input.getValues<Attribute>()) {
+    llvm::SmallVector<int64_t> ind = read_inds.GetShapedInd(read_flat_ind++);
+    FlatIndHelper::AddOffset(ind, offset);
+    result[write_inds.GetFlatInd(ind)] = value;
+  }
+  return DenseElementsAttr::get(output_type, result);
 }
 
 // When padding amounts are constants, cast them to i32. XNN can only
@@ -6206,7 +7909,16 @@ OpFoldResult BitcastOp::fold(FoldAdaptor adaptor) {
 //===----------------------------------------------------------------------===//
 
 OpFoldResult DynamicUpdateSliceOp::fold(FoldAdaptor) {
-  // Check if update replaces the whole tensor, meaning operand and update has
+  // Do not fold if operand 0 is from graph input and return value is to graph
+  // output.
+  if (llvm::isa<mlir::BlockArgument>(getOperand()) &&
+      llvm::any_of(getResult().getUsers(), [](Operation* user) {
+        return llvm::isa<mlir::func::ReturnOp>(user);
+      })) {
+    return {};
+  }
+
+  // Checkg if update replaces the whole tensor, meaning operand and update has
   // the same shape and all start indices are zero.
   DenseIntElementsAttr indices_attr;
   if (matchPattern(getStartIndices(), m_Constant(&indices_attr)) &&

@@ -37,7 +37,10 @@
 
 namespace litert::internal::shared_library_windows {
 
-inline thread_local std::string g_last_error;
+inline std::string& GetThreadLastError() {
+  thread_local std::string last_error;
+  return last_error;
+}
 
 inline std::string GetWindowsErrorString(DWORD error_code) {
   if (error_code == 0) {
@@ -62,7 +65,8 @@ inline std::string GetWindowsErrorString(DWORD error_code) {
 }
 
 inline const char* DlError() {
-  return g_last_error.empty() ? nullptr : g_last_error.c_str();
+  const auto& last_error = GetThreadLastError();
+  return last_error.empty() ? nullptr : last_error.c_str();
 }
 
 inline bool IsAbsolutePath(const std::string& path) {
@@ -70,7 +74,8 @@ inline bool IsAbsolutePath(const std::string& path) {
 }
 
 inline void* DlOpen(const char* filename, int flags) {
-  g_last_error.clear();
+  auto& last_error = GetThreadLastError();
+  last_error.clear();
 
   if (!filename) {
     return GetModuleHandle(NULL);
@@ -85,7 +90,15 @@ inline void* DlOpen(const char* filename, int flags) {
     fallback_name.replace(pos, 3, ".dll");
   }
 
-  const auto load_with_search_path = [](const std::string& path) {
+  const auto load_with_search_path = [flags](const std::string& path) {
+    if (flags & RTLD_NOLOAD) {
+      // Match dlopen(RTLD_NOLOAD): acquire a reference only if this exact
+      // library is already loaded. DlClose releases the reference as usual.
+      HMODULE module = nullptr;
+      if (!GetModuleHandleExA(0, path.c_str(), &module))
+        return HMODULE(nullptr);
+      return module;
+    }
     if (IsAbsolutePath(path)) {
       return LoadLibraryExA(path.c_str(), nullptr,
                             LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -99,11 +112,24 @@ inline void* DlOpen(const char* filename, int flags) {
   }
   if (!handle) {
     DWORD error = GetLastError();
-    g_last_error = "Failed to load library '" + requested_name + "'";
+    last_error = "Failed to load library '" + requested_name + "'";
     if (fallback_name != requested_name) {
-      g_last_error += " or fallback '" + fallback_name + "'";
+      last_error += " or fallback '" + fallback_name + "'";
     }
-    g_last_error += ": " + GetWindowsErrorString(error);
+    last_error += ": " + GetWindowsErrorString(error);
+  } else if (flags & RTLD_NODELETE) {
+    // Pin the module so subsequent DlClose/FreeLibrary calls keep it mapped,
+    // matching POSIX RTLD_NODELETE semantics.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCSTR>(handle), &pinned)) {
+      DWORD error = GetLastError();
+      FreeLibrary(handle);
+      handle = nullptr;
+      last_error = "Failed to pin library '" + requested_name +
+                   "': " + GetWindowsErrorString(error);
+    }
   }
 
   return handle;
@@ -116,10 +142,11 @@ inline void DlClose(void* handle) {
 }
 
 inline void* DlSym(void* handle, const char* symbol) {
-  g_last_error.clear();
+  auto& last_error = GetThreadLastError();
+  last_error.clear();
 
   if (!handle || !symbol) {
-    g_last_error = "Invalid handle or symbol name";
+    last_error = "Invalid handle or symbol name";
     return nullptr;
   }
 
@@ -130,8 +157,8 @@ inline void* DlSym(void* handle, const char* symbol) {
   void* address = GetProcAddress(static_cast<HMODULE>(handle), symbol);
   if (!address) {
     DWORD error = GetLastError();
-    g_last_error = "Failed to find symbol '" + std::string(symbol) +
-                   "': " + GetWindowsErrorString(error);
+    last_error = "Failed to find symbol '" + std::string(symbol) +
+                 "': " + GetWindowsErrorString(error);
   }
 
   return address;

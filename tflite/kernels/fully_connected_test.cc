@@ -20,10 +20,12 @@ limitations under the License.
 #include <stdint.h>
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -31,10 +33,12 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/absl_check.h"
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "tflite/core/interpreter.h"
 #include "tflite/kernels/test_util.h"
 #include "tflite/schema/schema_generated.h"
 #include "tflite/string_type.h"
+#include "tflite/types/half.h"
 
 namespace tflite {
 namespace ops {
@@ -151,7 +155,8 @@ class BaseFullyConnectedOpModel : public SingleOpModel {
           FullyConnectedOptionsWeightsFormat_DEFAULT,
       int input_size = -1, bool weights_per_channel_quantized = false,
       std::vector<float> per_channel_quantization_scales = {},
-      const TensorType& filter_type = TensorType_FLOAT32, int channel_index = 0)
+      const TensorType& filter_type = TensorType_FLOAT32, int channel_index = 0,
+      std::optional<TensorType> quantized_bias_type = std::nullopt)
       : batches_(batches),
         units_(units),
         input_size_(input_size),
@@ -240,7 +245,8 @@ class BaseFullyConnectedOpModel : public SingleOpModel {
                  BuiltinOptions_FullyConnectedOptions,
                  CreateFullyConnectedOptions(
                      builder_, activation_func, weights_format, keep_num_dims,
-                     /*asymmetric_quantize_inputs=*/true, bias_type)
+                     /*asymmetric_quantize_inputs=*/true,
+                     quantized_bias_type.value_or(bias_type))
                      .Union());
     resolver_ = std::make_unique<SingleOpResolver>(
         BuiltinOperator_FULLY_CONNECTED, registration);
@@ -252,6 +258,7 @@ class BaseFullyConnectedOpModel : public SingleOpModel {
   int input_size() { return input_size_; }
   int num_units() { return units_; }
   int num_batches() { return batches_; }
+  TfLiteTensor* weight_tensor() { return interpreter_->tensor(weights_); }
 
  protected:
   int input_;
@@ -295,11 +302,13 @@ class QuantizedFullyConnectedOpModel : public BaseFullyConnectedOpModel {
       ActivationFunctionType activation_func = ActivationFunctionType_RELU,
       FullyConnectedOptionsWeightsFormat weights_format =
           FullyConnectedOptionsWeightsFormat_DEFAULT,
-      int input_size = -1, const TensorType& filter_type = TensorType_INT8)
+      int input_size = -1, const TensorType& filter_type = TensorType_INT8,
+      std::optional<TensorType> quantized_bias_type = std::nullopt)
       : BaseFullyConnectedOpModel(
             registration, units, batches, input, output, bias_type,
             keep_num_dims, bias_tensor_optional, activation_func,
-            weights_format, input_size, false, {}, filter_type) {}
+            weights_format, input_size, false, {}, filter_type,
+            /*channel_index=*/0, quantized_bias_type) {}
 
   void SetBias(const std::vector<float>& data) {
     if (bias_type_ == TensorType_INT32) {
@@ -384,12 +393,13 @@ class PerChannelQuantizedFullyConnectedOpModel
       FullyConnectedOptionsWeightsFormat weights_format =
           FullyConnectedOptionsWeightsFormat_DEFAULT,
       int input_size = -1, const TensorType& filter_type = TensorType_INT8,
-      int channel_index = 0)
+      int channel_index = 0,
+      std::optional<TensorType> quantized_bias_type = std::nullopt)
       : BaseFullyConnectedOpModel(
             registration, units, batches, input, output, bias_type,
             keep_num_dims, bias_tensor_optional, activation_func,
             weights_format, input_size, true, per_channel_quantization_scales,
-            filter_type, channel_index) {}
+            filter_type, channel_index, quantized_bias_type) {}
 
   void SetBias(const std::vector<float>& data) {
     PerChannelQuantizeBias(bias_, data);
@@ -462,7 +472,7 @@ class HybridFullyConnectedOpModel : public SingleOpModel {
                  BuiltinOptions_FullyConnectedOptions, options);
     resolver_ = std::make_unique<SingleOpResolver>(
         BuiltinOperator_FULLY_CONNECTED,
-        ops::builtin::Register_FULLY_CONNECTED_PIE());
+        ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT());
     BuildInterpreter({GetShape(input_), GetShape(weights_), GetShape(bias_)},
                      num_threads, /*allow_fp32_relax_to_fp16=*/false,
                      /*apply_delegate=*/true);
@@ -487,6 +497,7 @@ class HybridFullyConnectedOpModel : public SingleOpModel {
   int input_size() { return input_size_; }
   int num_units() { return units_; }
   int num_batches() { return batches_; }
+  TfLiteTensor* weight_tensor() { return interpreter_->tensor(weights_); }
 
  protected:
   int input_;
@@ -502,7 +513,6 @@ class HybridFullyConnectedOpModel : public SingleOpModel {
 const auto kKernelMap = new std::map<string, TfLiteRegistration*>({
     {"Reference", ops::builtin::Register_FULLY_CONNECTED_REF()},
     {"GenericOptimized", ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT()},
-    {"Pie", ops::builtin::Register_FULLY_CONNECTED_PIE()},
 });
 
 class FloatFullyConnectedOpTest : public SingleOpTest {
@@ -512,26 +522,17 @@ class FloatFullyConnectedOpTest : public SingleOpTest {
   }
 };
 
-const auto kKernelMapNoPie = new std::map<string, TfLiteRegistration*>({
-    {"Reference", ops::builtin::Register_FULLY_CONNECTED_REF()},
-    {"GenericOptimized", ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT()},
-});
-
 class QuantizedFullyConnectedOpTest : public SingleOpTest {
  protected:
   const std::map<string, TfLiteRegistration*>& GetKernelMap() override {
-    return *kKernelMapNoPie;
+    return *kKernelMap;
   }
 };
 
 const auto kKernelMapHybrid = new std::map<string, TfLiteRegistration*>({
-    {"Pie", ops::builtin::Register_FULLY_CONNECTED_PIE()},
-    // Only Pie supports the hybrid path, so the optimized kernel should fall
-    // back to the Pie path in such cases.
     {"GenericOptimized", ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT()},
 });
 
-// Hybrid mode is used by the Pie quantized kernel.
 class HybridFullyConnectedOpTest : public SingleOpTest {
  protected:
   const std::map<string, TfLiteRegistration*>& GetKernelMap() override {
@@ -584,6 +585,23 @@ TEST_P(FloatFullyConnectedOpTest, SimpleTest2) {
   EXPECT_THAT(m.GetOutput(), ElementsAre(11, 9));
 }
 
+TEST_P(FloatFullyConnectedOpTest, ScalarInputWithKeepNumDimsFalse) {
+  FloatFullyConnectedOpModel m(GetRegistration(), /*units=*/2, /*batches=*/1,
+                               /*input=*/{TensorType_FLOAT32, {}},
+                               /*output=*/{TensorType_FLOAT32},
+                               /*bias_type=*/TensorType_FLOAT32,
+                               /*keep_num_dims=*/false,
+                               /*bias_tensor_optional=*/true,
+                               /*activation_func=*/ActivationFunctionType_NONE);
+  m.SetWeights({2, 5});
+  m.SetInput({3});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(1, 2));
+  EXPECT_THAT(m.GetOutput(), ElementsAre(6, 15));
+}
+
 TEST_P(FloatFullyConnectedOpTest, FilterWithZeroSecondDimension1) {
   if (SingleOpModel::GetForceUseNnapi()) {
     return;
@@ -628,13 +646,14 @@ TEST_P(FloatFullyConnectedOpTest, FilterWithZeroSecondDimension3) {
 
 TEST(FloatFullyConnectedOpTest, SimpleTestNoBias) {
   // The optimized kernel assumes that the bias is specified.
-  FloatFullyConnectedOpModel m(ops::builtin::Register_FULLY_CONNECTED_PIE(),
-                               /*units=*/1, /*batches=*/2,
-                               /*input=*/{TensorType_FLOAT32, {2, 2}},
-                               /*output=*/{TensorType_FLOAT32},
-                               /*bias_type=*/TensorType_FLOAT32,
-                               /*keep_num_dims=*/false,
-                               /*bias_tensor_optional=*/true);
+  FloatFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      /*units=*/1, /*batches=*/2,
+      /*input=*/{TensorType_FLOAT32, {2, 2}},
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_type=*/TensorType_FLOAT32,
+      /*keep_num_dims=*/false,
+      /*bias_tensor_optional=*/true);
   m.SetWeights({
       2,
       4,  // u = 0
@@ -658,17 +677,18 @@ TEST(FloatFullyConnectedOpTest, SimpleTestEmptyOutput) {
     return;
   }
 
-  FloatFullyConnectedOpModel m(ops::builtin::Register_FULLY_CONNECTED_PIE(),
-                               /*units=*/1, /*batches=*/2,
-                               /*input=*/{TensorType_FLOAT32, {0, 2}},
-                               /*output=*/{TensorType_FLOAT32},
-                               /*bias_type=*/TensorType_FLOAT32,
-                               /*keep_num_dims=*/false,
-                               /*bias_tensor_optional=*/true,
-                               /*activation_func=*/ActivationFunctionType_RELU,
-                               /*weights_format=*/
-                               FullyConnectedOptionsWeightsFormat_DEFAULT,
-                               /*input_size=*/2);
+  FloatFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      /*units=*/1, /*batches=*/2,
+      /*input=*/{TensorType_FLOAT32, {0, 2}},
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_type=*/TensorType_FLOAT32,
+      /*keep_num_dims=*/false,
+      /*bias_tensor_optional=*/true,
+      /*activation_func=*/ActivationFunctionType_RELU,
+      /*weights_format=*/
+      FullyConnectedOptionsWeightsFormat_DEFAULT,
+      /*input_size=*/2);
   m.SetWeights({
       2,
       4,  // u = 0
@@ -1043,33 +1063,44 @@ TEST_P(QuantizedFullyConnectedOpTest, SimpleTestQuantizedInt16NoBias) {
               ElementsAre(11776, 11776, 11776, 29184, 29184, 29184));
 }
 
+// The int32 bias selects the int32 path whether `quantized_bias_type` says so
+// or keeps its FLOAT32 default, as in models written before the option existed.
 TEST_P(QuantizedFullyConnectedOpTest, SimpleTestQuantizedInt16Bias32) {
-  const float scale = 128.0 / 65536;
-  QuantizedFullyConnectedOpModel m(
-      GetRegistration(), /*units=*/3, /*batches*/ 2,
-      /*input=*/{TensorType_INT16, {2, 10}, 0, 0, scale, 0},
-      /*output=*/{TensorType_INT16, {}, 0, 0, scale, 0},
-      /*bias_type=*/TensorType_INT32);
+  for (TensorType quantized_bias_type :
+       {TensorType_INT32, TensorType_FLOAT32}) {
+    SCOPED_TRACE(EnumNameTensorType(quantized_bias_type));
+    const float scale = 128.0 / 65536;
+    QuantizedFullyConnectedOpModel m(
+        GetRegistration(), /*units=*/3, /*batches*/ 2,
+        /*input=*/{TensorType_INT16, {2, 10}, 0, 0, scale, 0},
+        /*output=*/{TensorType_INT16, {}, 0, 0, scale, 0},
+        /*bias_type=*/TensorType_INT32, /*keep_num_dims=*/false,
+        /*bias_tensor_optional=*/false,
+        /*activation_func=*/ActivationFunctionType_RELU,
+        /*weights_format=*/FullyConnectedOptionsWeightsFormat_DEFAULT,
+        /*input_size=*/-1, /*filter_type=*/TensorType_INT8,
+        quantized_bias_type);
 
-  // input_product_scale < output_scale was not true.
-  m.SetWeights<int8_t>({
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 0
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 1
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 2
-  });
-  m.SetBias({1, 2, 3});
+    // input_product_scale < output_scale was not true.
+    m.SetWeights<int8_t>({
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 0
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 1
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 2
+    });
+    m.SetBias({1, 2, 3});
 
-  m.SetInput<int16_t>({
-      1, 2, 3, 4, 5, 6, 7, 8,  -9, -10,  // b = 0
-      1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
-  });
+    m.SetInput<int16_t>({
+        1, 2, 3, 4, 5, 6, 7, 8,  -9, -10,  // b = 0
+        1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
+    });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
 
-  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
-              ElementsAreArray(ArrayFloatNear({24, 25, 26, 58, 59, 60})));
-  EXPECT_THAT(m.GetOutput<int16_t>(),
-              ElementsAre(12288, 12800, 13312, 29696, 30208, 30720));
+    EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+                ElementsAreArray(ArrayFloatNear({24, 25, 26, 58, 59, 60})));
+    EXPECT_THAT(m.GetOutput<int16_t>(),
+                ElementsAre(12288, 12800, 13312, 29696, 30208, 30720));
+  }
 }
 
 TEST_P(QuantizedFullyConnectedOpTest, SimpleTestQuantizedInt16Bias32Weight16) {
@@ -1136,35 +1167,46 @@ TEST_P(QuantizedFullyConnectedOpTest, SimpleTestQuantizedInt16Bias32Weight4) {
               ElementsAre(1536, 2048, 2560, 11776, 12288, 12800));
 }
 
+// The int32 bias selects the int32 path whether `quantized_bias_type` says so
+// or keeps its FLOAT32 default.
 TEST_P(QuantizedFullyConnectedOpTest,
        SimpleTestPerChannelQuantizedInt16Bias32) {
-  const float scale = 128.0 / 65536;
-  PerChannelQuantizedFullyConnectedOpModel m(
-      GetRegistration(), /*units=*/3, /*batches*/ 2,
-      /*input=*/{TensorType_INT16, {2, 10}, 0, 0, scale, 0},
-      /*per_channel_quantization_scales=*/{0.2, 0.25, 0.5},
-      /*output=*/{TensorType_INT16, {}, 0, 0, scale, 0},
-      /*bias_type=*/TensorType_INT32);
+  for (TensorType quantized_bias_type :
+       {TensorType_INT32, TensorType_FLOAT32}) {
+    SCOPED_TRACE(EnumNameTensorType(quantized_bias_type));
+    const float scale = 128.0 / 65536;
+    PerChannelQuantizedFullyConnectedOpModel m(
+        GetRegistration(), /*units=*/3, /*batches*/ 2,
+        /*input=*/{TensorType_INT16, {2, 10}, 0, 0, scale, 0},
+        /*per_channel_quantization_scales=*/{0.2, 0.25, 0.5},
+        /*output=*/{TensorType_INT16, {}, 0, 0, scale, 0},
+        /*bias_type=*/TensorType_INT32, /*keep_num_dims=*/false,
+        /*bias_tensor_optional=*/false,
+        /*activation_func=*/ActivationFunctionType_RELU,
+        /*weights_format=*/FullyConnectedOptionsWeightsFormat_DEFAULT,
+        /*input_size=*/-1, /*filter_type=*/TensorType_INT8,
+        /*channel_index=*/0, quantized_bias_type);
 
-  // input_product_scale < output_scale was not true.
-  m.SetWeights<int8_t>({
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 0
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 1
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 2
-  });
-  m.SetBias({1, 2, 3});
+    // input_product_scale < output_scale was not true.
+    m.SetWeights<int8_t>({
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 0
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 1
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 2
+    });
+    m.SetBias({1, 2, 3});
 
-  m.SetInput<int16_t>({
-      1, 2, 3, 4, 5, 6, 7, 8,  -9, -10,  // b = 0
-      1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
-  });
+    m.SetInput<int16_t>({
+        1, 2, 3, 4, 5, 6, 7, 8,  -9, -10,  // b = 0
+        1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
+    });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
 
-  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
-              ElementsAreArray(ArrayFloatNear({24, 25, 26, 58, 59, 60})));
-  EXPECT_THAT(m.GetOutput<int16_t>(),
-              ElementsAre(12288, 12800, 13312, 29696, 30208, 30720));
+    EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+                ElementsAreArray(ArrayFloatNear({24, 25, 26, 58, 59, 60})));
+    EXPECT_THAT(m.GetOutput<int16_t>(),
+                ElementsAre(12288, 12800, 13312, 29696, 30208, 30720));
+  }
 }
 
 TEST_P(QuantizedFullyConnectedOpTest,
@@ -1292,36 +1334,43 @@ TEST_P(QuantizedFullyConnectedOpTest, SimpleTestQuantizedInt16Bias64) {
               ElementsAre(12288, 12800, 13312, 29696, 30208, 30720));
 }
 
+// The int64 bias selects the int64 path whether `quantized_bias_type` says so
+// or keeps its FLOAT32 default.
 TEST_P(QuantizedFullyConnectedOpTest, SimpleTestQuantizedInt16Bias64Weight16) {
-  const float scale = 128.0 / 65536;
-  QuantizedFullyConnectedOpModel m(
-      GetRegistration(), /*units=*/3, /*batches*/ 2,
-      /*input=*/{TensorType_INT16, {2, 10}, 0, 0, scale, 0},
-      /*output=*/{TensorType_INT16, {}, 0, 0, scale, 0},
-      /*bias_type=*/TensorType_INT64, /*keep_num_dims=*/false,
-      /*bias_tensor_optional=*/false,
-      /*activation_func=*/ActivationFunctionType_RELU,
-      /*weights_format=*/FullyConnectedOptionsWeightsFormat_DEFAULT,
-      /*input_size=*/-1, /*filter_type=*/TensorType_INT16);
+  for (TensorType quantized_bias_type :
+       {TensorType_INT64, TensorType_FLOAT32}) {
+    SCOPED_TRACE(EnumNameTensorType(quantized_bias_type));
+    const float scale = 128.0 / 65536;
+    QuantizedFullyConnectedOpModel m(
+        GetRegistration(), /*units=*/3, /*batches*/ 2,
+        /*input=*/{TensorType_INT16, {2, 10}, 0, 0, scale, 0},
+        /*output=*/{TensorType_INT16, {}, 0, 0, scale, 0},
+        /*bias_type=*/TensorType_INT64, /*keep_num_dims=*/false,
+        /*bias_tensor_optional=*/false,
+        /*activation_func=*/ActivationFunctionType_RELU,
+        /*weights_format=*/FullyConnectedOptionsWeightsFormat_DEFAULT,
+        /*input_size=*/-1, /*filter_type=*/TensorType_INT16,
+        quantized_bias_type);
 
-  m.SetWeights<int16_t>({
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 0
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 1
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 2
-  });
-  m.SetBias({1, 2, 3});
+    m.SetWeights<int16_t>({
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 0
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 1
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // u = 2
+    });
+    m.SetBias({1, 2, 3});
 
-  m.SetInput<int16_t>({
-      1, 2, 3, 4, 5, 6, 7, 8,  -9, -10,  // b = 0
-      1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
-  });
+    m.SetInput<int16_t>({
+        1, 2, 3, 4, 5, 6, 7, 8,  -9, -10,  // b = 0
+        1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
+    });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
 
-  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
-              ElementsAreArray(ArrayFloatNear({24, 25, 26, 58, 59, 60})));
-  EXPECT_THAT(m.GetOutput<int16_t>(),
-              ElementsAre(12288, 12800, 13312, 29696, 30208, 30720));
+    EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+                ElementsAreArray(ArrayFloatNear({24, 25, 26, 58, 59, 60})));
+    EXPECT_THAT(m.GetOutput<int16_t>(),
+                ElementsAre(12288, 12800, 13312, 29696, 30208, 30720));
+  }
 }
 
 TEST_P(QuantizedFullyConnectedOpTest, SimpleTestQuantizedInt8NoBias) {
@@ -2165,13 +2214,291 @@ TEST_P(QuantizedFullyConnectedOpTest,
               ElementsAre(175, 177, 179, 243, 245, 247));
 }
 
+// A hybrid fully connected op (float input and output) whose quantized weights
+// are defined directly, so that tests control their scales and zero points.
+class HybridRawWeightsFullyConnectedOpModel : public SingleOpModel {
+ public:
+  HybridRawWeightsFullyConnectedOpModel(TfLiteRegistration* registration,
+                                        int units, int batches, int input_size,
+                                        const TensorData& weights) {
+    AddInput({TensorType_FLOAT32, {batches, input_size}});
+    AddInput(weights);
+    AddInput({TensorType_FLOAT32, {units}});
+    AddOutput({TensorType_FLOAT32});
+    SetBuiltinOp(
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOptions_FullyConnectedOptions,
+        CreateFullyConnectedOptions(builder_, ActivationFunctionType_NONE)
+            .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({{batches, input_size}, weights.shape, {units}},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  using SingleOpModel::AllocateTensors;
+};
+
+TEST_P(QuantizedFullyConnectedOpTest, RejectsHybridInt8WeightsWithZeroPoint) {
+  // The hybrid kernels don't apply filter zero points.
+  HybridRawWeightsFullyConnectedOpModel m(
+      GetRegistration(), /*units=*/3, /*batches=*/1, /*input_size=*/4,
+      /*weights=*/
+      {TensorType_INT8, {3, 4}, 0, 0, /*scale=*/0.1f, /*zero_point=*/-7});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST_P(QuantizedFullyConnectedOpTest,
+       RejectsHybridInt8WeightsWithPerChannelZeroPoints) {
+  // The hybrid kernels don't apply filter zero points.
+  TensorData weights(TensorType_INT8, {3, 4});
+  weights.per_channel_quantization = true;
+  weights.per_channel_quantization_scales = {0.1f, 0.2f, 0.05f};
+  weights.per_channel_quantization_offsets = {5, 0, -12};
+  weights.channel_index = 0;
+  HybridRawWeightsFullyConnectedOpModel m(GetRegistration(), /*units=*/3,
+                                          /*batches=*/1, /*input_size=*/4,
+                                          weights);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, RejectsHybridUint8WeightsWithZeroPoint) {
+  // The hybrid kernels don't apply filter zero points, and read uint8 weights
+  // as int8 values.
+  HybridRawWeightsFullyConnectedOpModel m(
+      GetRegistration(), /*units=*/3, /*batches=*/1, /*input_size=*/4,
+      /*weights=*/
+      {TensorType_UINT8, {3, 4}, 0, 0, /*scale=*/0.1f, /*zero_point=*/3});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+// A hybrid fully connected op (float input and output) with blockwise quantized
+// weights. The weights are constant if `packed_weights` isn't empty.
+class BlockwiseFullyConnectedOpModel : public SingleOpModel {
+ public:
+  BlockwiseFullyConnectedOpModel(
+      TfLiteRegistration* registration, int units, int batches, int input_size,
+      int block_size, TensorType weights_type, const std::vector<float>& scales,
+      const std::vector<int64_t>& zero_points,
+      const std::vector<uint8_t>& packed_weights,
+      ActivationFunctionType activation = ActivationFunctionType_NONE) {
+    input_ = AddInput({TensorType_FLOAT32, {batches, input_size}});
+    TensorData weights(weights_type, {units, input_size});
+    weights.per_channel_quantization_scales = scales;
+    weights.per_channel_quantization_offsets = zero_points;
+    weights.per_block_quantization = block_size;
+    if (packed_weights.empty()) {
+      weights_ = AddInput(weights);
+    } else {
+      weights_ =
+          AddConstInput(weights, packed_weights.data(), packed_weights.size());
+    }
+    bias_ = AddInput({TensorType_FLOAT32, {units}});
+    output_ = AddOutput({TensorType_FLOAT32});
+    SetBuiltinOp(BuiltinOperator_FULLY_CONNECTED,
+                 BuiltinOptions_FullyConnectedOptions,
+                 CreateFullyConnectedOptions(builder_, activation).Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({GetShape(input_), GetShape(weights_), GetShape(bias_)},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  using SingleOpModel::AllocateTensors;
+
+  void SetInput(const std::vector<float>& data) {
+    PopulateTensor(input_, data);
+  }
+  void SetBias(const std::vector<float>& data) { PopulateTensor(bias_, data); }
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+
+ private:
+  int input_;
+  int weights_;
+  int bias_;
+  int output_;
+};
+
+// Packs int4 values two per byte, the first in the low nibble.
+std::vector<uint8_t> PackInt4(const std::vector<int8_t>& values) {
+  std::vector<uint8_t> packed((values.size() + 1) / 2, 0);
+  for (size_t i = 0; i < values.size(); ++i) {
+    const uint8_t nibble = static_cast<uint8_t>(values[i]) & 0x0F;
+    packed[i / 2] |= (i % 2 == 0) ? nibble : static_cast<uint8_t>(nibble << 4);
+  }
+  return packed;
+}
+
+constexpr int kBlockwiseTestUnits = 4;
+constexpr int kBlockwiseTestInputSize = 64;
+constexpr int kBlockwiseTestBlockSize = 32;
+
+// Int4 weights in [-8, 7], one row per output channel.
+std::vector<int8_t> BlockwiseTestWeights() {
+  std::vector<int8_t> weights(kBlockwiseTestUnits * kBlockwiseTestInputSize);
+  for (size_t i = 0; i < weights.size(); ++i) {
+    weights[i] = static_cast<int8_t>((i * 7 + i / 5) % 16) - 8;
+  }
+  return weights;
+}
+
+// One scale per block of 32 weights, exactly representable in fp16.
+const std::vector<float>& BlockwiseTestScales() {
+  static const auto* const scales = new std::vector<float>(
+      {0.5f, 0.25f, 0.125f, 1.0f, 0.75f, 0.5f, 0.25f, 0.375f});
+  return *scales;
+}
+
+// The float reference of the fused activations.
+float ApplyReferenceActivation(ActivationFunctionType activation, float x) {
+  switch (activation) {
+    case ActivationFunctionType_NONE:
+      return x;
+    case ActivationFunctionType_RELU:
+      return std::max(x, 0.0f);
+    case ActivationFunctionType_RELU_N1_TO_1:
+      return std::clamp(x, -1.0f, 1.0f);
+    case ActivationFunctionType_RELU6:
+      return std::clamp(x, 0.0f, 6.0f);
+    case ActivationFunctionType_TANH:
+      return std::tanh(x);
+    case ActivationFunctionType_SIGN_BIT:
+      return std::signbit(x);
+  }
+  ADD_FAILURE() << "Unknown activation " << activation;
+  return x;
+}
+
+class BlockwiseFullyConnectedActivationTest
+    : public ::testing::TestWithParam<ActivationFunctionType> {};
+
+// Checks the blockwise kernel against a float reference that dequantizes the
+// weights block by block.
+TEST_P(BlockwiseFullyConnectedActivationTest, MatchesFloatWithZeroZeroPoints) {
+  const ActivationFunctionType activation = GetParam();
+  const std::vector<int8_t> weights = BlockwiseTestWeights();
+  const std::vector<float>& scales = BlockwiseTestScales();
+  BlockwiseFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), kBlockwiseTestUnits,
+      /*batches=*/1, kBlockwiseTestInputSize, kBlockwiseTestBlockSize,
+      TensorType_INT4, scales,
+      /*zero_points=*/std::vector<int64_t>(scales.size(), 0), PackInt4(weights),
+      activation);
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+
+  std::vector<float> input(kBlockwiseTestInputSize);
+  for (int k = 0; k < kBlockwiseTestInputSize; ++k) {
+    input[k] = 0.1f * (k % 9) - 0.3f;
+  }
+  const std::vector<float> bias = {1.0f, -2.0f, 0.5f, 0.0f};
+  m.SetInput(input);
+  m.SetBias(bias);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  // The kernel quantizes the input to int8 with a step of at most
+  // max(|x|) / 127.
+  float max_abs_input = 0.0f;
+  for (float x : input) {
+    max_abs_input = std::max(max_abs_input, std::abs(x));
+  }
+  const int blocks_per_row = kBlockwiseTestInputSize / kBlockwiseTestBlockSize;
+  const std::vector<float> output = m.GetOutput();
+  ASSERT_EQ(output.size(), static_cast<size_t>(kBlockwiseTestUnits));
+  for (int n = 0; n < kBlockwiseTestUnits; ++n) {
+    float expected = bias[n];
+    float sum_abs_weights = 0.0f;
+    for (int k = 0; k < kBlockwiseTestInputSize; ++k) {
+      const float scale =
+          scales[n * blocks_per_row + k / kBlockwiseTestBlockSize];
+      const float w = scale * weights[n * kBlockwiseTestInputSize + k];
+      expected += w * input[k];
+      sum_abs_weights += std::abs(w);
+    }
+    EXPECT_NEAR(output[n], ApplyReferenceActivation(activation, expected),
+                sum_abs_weights * max_abs_input / 127.0f + 1e-4f)
+        << "output " << n;
+  }
+}
+
+// The outputs before the activation are about 8.25, 1.1, -6.05 and -4.575, so
+// every activation changes some of them.
+INSTANTIATE_TEST_SUITE_P(
+    BlockwiseFullyConnectedActivationTest,
+    BlockwiseFullyConnectedActivationTest,
+    ::testing::Values(ActivationFunctionType_NONE, ActivationFunctionType_RELU,
+                      ActivationFunctionType_RELU_N1_TO_1,
+                      ActivationFunctionType_RELU6, ActivationFunctionType_TANH,
+                      ActivationFunctionType_SIGN_BIT),
+    [](const ::testing::TestParamInfo<ActivationFunctionType>& info) {
+      return std::string(EnumNameActivationFunctionType(info.param));
+    });
+
+TEST(BlockwiseFullyConnectedOpTest, RejectsNonZeroZeroPoints) {
+  // The blockwise kernel doesn't apply zero points, so it would silently
+  // ignore them.
+  const std::vector<float>& scales = BlockwiseTestScales();
+  std::vector<int64_t> zero_points(scales.size(), 0);
+  zero_points[1] = 3;
+  BlockwiseFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), kBlockwiseTestUnits,
+      /*batches=*/1, kBlockwiseTestInputSize, kBlockwiseTestBlockSize,
+      TensorType_INT4, scales, zero_points, PackInt4(BlockwiseTestWeights()));
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(BlockwiseFullyConnectedOpTest, RejectsInt8Weights) {
+  // Only int4 blockwise weights are implemented. The other paths would use the
+  // per-tensor scale, which is 0 for blockwise quantization.
+  BlockwiseFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), kBlockwiseTestUnits,
+      /*batches=*/1, kBlockwiseTestInputSize, kBlockwiseTestBlockSize,
+      TensorType_INT8, BlockwiseTestScales(), /*zero_points=*/{},
+      /*packed_weights=*/{});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(BlockwiseFullyConnectedOpTest, RejectsNonConstantWeights) {
+  // The blockwise kernel only runs constant weights.
+  BlockwiseFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), kBlockwiseTestUnits,
+      /*batches=*/1, kBlockwiseTestInputSize, kBlockwiseTestBlockSize,
+      TensorType_INT4, BlockwiseTestScales(), /*zero_points=*/{},
+      /*packed_weights=*/{});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(BlockwiseFullyConnectedOpTest, RejectsReferenceKernel) {
+  // The blockwise kernel only runs in the optimized kernel.
+  BlockwiseFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_REF(), kBlockwiseTestUnits,
+      /*batches=*/1, kBlockwiseTestInputSize, kBlockwiseTestBlockSize,
+      TensorType_INT4, BlockwiseTestScales(), /*zero_points=*/{},
+      PackInt4(BlockwiseTestWeights()));
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(BlockwiseFullyConnectedOpTest,
+     RejectsBlockSizeThatDoesNotDivideInputSize) {
+  // The blockwise kernel would ignore the input channels after the last whole
+  // block.
+  BlockwiseFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), kBlockwiseTestUnits,
+      /*batches=*/1, kBlockwiseTestInputSize, /*block_size=*/24,
+      TensorType_INT4, BlockwiseTestScales(), /*zero_points=*/{},
+      PackInt4(BlockwiseTestWeights()));
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     FloatFullyConnectedOpTest, FloatFullyConnectedOpTest,
     ::testing::ValuesIn(SingleOpTest::GetKernelTags(*kKernelMap)));
 
 INSTANTIATE_TEST_SUITE_P(
     QuantizedFullyConnectedOpTest, QuantizedFullyConnectedOpTest,
-    ::testing::ValuesIn(SingleOpTest::GetKernelTags(*kKernelMapNoPie)));
+    ::testing::ValuesIn(SingleOpTest::GetKernelTags(*kKernelMap)));
 
 // TODO(ahentz): Reconsider this test. Having arbitrary weights makes it hard
 // to debug errors and doesn't necessarily test all the important details.
@@ -2239,7 +2566,8 @@ class SparseFullyConnectedOpModel : public SingleOpModel {
                               bool bias_tensor_optional = false,
                               int num_threads = 1,
                               bool symmetric_quantize_weights = false,
-                              bool asymmetric_quantize_inputs = false)
+                              bool asymmetric_quantize_inputs = false,
+                              bool allocate_and_delegate = true)
       : batches_(batches), units_(units) {
     int total_input_size = 1;
     for (size_t i = 0; i < input.shape.size(); ++i) {
@@ -2285,8 +2613,11 @@ class SparseFullyConnectedOpModel : public SingleOpModel {
     inputs.push_back((bias_ == kTfLiteOptionalTensor) ? std::vector<int>()
                                                       : GetShape(bias_));
     BuildInterpreter(inputs, num_threads, /*allow_fp32_relax_to_fp16=*/false,
-                     /*apply_delegate=*/false);
+                     /*apply_delegate=*/false, allocate_and_delegate);
   }
+
+  using SingleOpModel::AllocateTensors;
+
   void SetBias(const std::vector<T>& data) { PopulateTensor(bias_, data); }
   void SetInput(const std::vector<T>& data) { PopulateTensor(input_, data); }
   std::vector<T> GetOutput() { return ExtractVector<T>(output_); }
@@ -2295,6 +2626,7 @@ class SparseFullyConnectedOpModel : public SingleOpModel {
   int input_size() { return input_size_; }
   int num_units() { return units_; }
   int num_batches() { return batches_; }
+  TfLiteTensor* weight_tensor() { return interpreter_->tensor(weights_); }
 
  protected:
   int input_;
@@ -2310,7 +2642,7 @@ class SparseFullyConnectedOpModel : public SingleOpModel {
 class SparseFullyConnectedOpTest : public SingleOpTest {
  protected:
   const std::map<string, TfLiteRegistration*>& GetKernelMap() override {
-    return *kKernelMapNoPie;
+    return *kKernelMap;
   }
 };
 
@@ -2334,7 +2666,7 @@ class SparseHybridFullyConnectedOpTest
 
  protected:
   const std::map<string, TfLiteRegistration*>& GetKernelMap() {
-    return *kKernelMapNoPie;
+    return *kKernelMap;
   }
   TfLiteRegistration* GetRegistration() {
     return GetKernelMap().at(GetParam().kernel_tag);
@@ -2559,6 +2891,71 @@ TEST_P(SparseFullyConnectedOpTest, Simple1x4TestMultiThreadedMoreBatches) {
   }
 }
 
+TEST(SparseFullyConnectedReferenceTest, Supports2x2BlockSparseWeights) {
+  std::initializer_list<float> weight_data = {
+      1, 0, 2, 3,  // u = 0
+      0, 4, 0, 0,  // u = 1
+      0, 0, 5, 0,  // u = 2
+      0, 0, 0, 6,  // u = 3
+  };
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {4, 4};
+  weight.traversal_order = {0, 1, 2, 3};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {0, 1};
+  weight.block_size = {2, 2};
+  SparseFullyConnectedOpModel<float> m(
+      ops::builtin::Register_FULLY_CONNECTED_REF(),
+      /*units=*/4, /*batches=*/2,
+      /*input=*/{TensorType_FLOAT32, {2, 4}}, weight, weight_data);
+  m.SetBias({1, 2, 3, 4});
+  m.SetInput({
+      1,
+      2,
+      3,
+      4,  // b = 0
+      4,
+      3,
+      2,
+      1,  // b = 1
+  });
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(2, 4));
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20, 10, 18, 28, 12, 14, 13, 10));
+}
+
+TEST_P(SparseFullyConnectedOpTest,
+       RejectsMismatchedDimMetadataAndTraversalOrderSize) {
+  std::initializer_list<float> weight_data = {
+      1, 2, 3, 4,  // u = 0
+      5, 6, 7, 8,  // u = 1
+  };
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {2, 4};
+  weight.traversal_order = {0, 1};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(), /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 4}}, weight, weight_data);
+  m.SetBias({1, 2});
+  m.SetInput({1, 2, 3, 4});
+
+  // Truncate dim_metadata_size so it does not match traversal_order->size.
+  TfLiteTensor* filter_tensor = m.weight_tensor();
+  ASSERT_NE(filter_tensor, nullptr);
+  ASSERT_NE(filter_tensor->sparsity, nullptr);
+  const int original_dim_metadata_size =
+      filter_tensor->sparsity->dim_metadata_size;
+  filter_tensor->sparsity->dim_metadata_size = 1;
+
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+  filter_tensor->sparsity->dim_metadata_size = original_dim_metadata_size;
+}
+
 TEST_P(SparseHybridFullyConnectedOpTest, SparseHybrid1x16Test) {
   std::initializer_list<float> weight_data = {
       /* 1st row */
@@ -2737,12 +3134,143 @@ TEST_P(SparseHybridFullyConnectedOpTest, SparseHybrid1x16PerChannelTest) {
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
                                  {10.9061, 2, 25.0938, 0, 2, 20.9691}, 1e-3)));
 }
+
+TEST_P(SparseHybridFullyConnectedOpTest, RejectsWeightsWithZeroPoints) {
+  // The hybrid kernels don't apply filter zero points.
+  TensorData weight = {TensorType_INT8,
+                       {3, 16},
+                       0.0,
+                       0.0,
+                       0.0,
+                       0,
+                       true,
+                       {4.0 / 127.0, 1.0 / 127.0, 4.0 / 127.0},
+                       {0, 1, 0}};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {16};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(),
+      /*units=*/3, /*batches=*/2,
+      /*input=*/{TensorType_FLOAT32, {2, 16}, 0, 0, 1}, weight,
+      /*weights_data=*/std::vector<float>(3 * 16, 1.0f),
+      /*output=*/{TensorType_FLOAT32, {}, 0, 0, 1},
+      /*bias_tensor_optional=*/false, /*num_threads=*/1,
+      /*symmetric_quantize_weights=*/false,
+      /*asymmetric_quantize_inputs=*/GetParam().asymmetric_quantize_input,
+      /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(SparseFullyConnectedOptimizedTest, RejectsBlockIndexOutsideInput) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {2, 16};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {4};
+  SparseFullyConnectedOpModel<float> m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), /*units=*/2,
+      /*batches=*/1, /*input=*/{TensorType_FLOAT32, {1, 16}}, weight,
+      /*weights_data=*/std::vector<float>(2 * 16, 1.0f));
+  m.SetBias({0, 0});
+  m.SetInput(std::vector<float>(16, 1.0f));
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* indices = filter->sparsity->dim_metadata[1].array_indices;
+  ASSERT_EQ(indices->size, 8);
+  const int original_index = indices->data[1];
+  // An index names a block of 4 input elements, so 16 input elements only
+  // allow the indices 0 to 3.
+  for (int invalid_index : {4, 12, -1}) {
+    SCOPED_TRACE(invalid_index);
+    indices->data[1] = invalid_index;
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  indices->data[1] = original_index;
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+}
+
+TEST(SparseFullyConnectedOptimizedTest, RejectsMalformedSegments) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {2, 4};
+  weight.traversal_order = {0, 1};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  SparseFullyConnectedOpModel<float> m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), /*units=*/2,
+      /*batches=*/1, /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weights_data=*/{1, 2, 3, 4, 5, 6, 7, 8});
+  m.SetBias({1, 2});
+  m.SetInput({1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* segments = filter->sparsity->dim_metadata[1].array_segments;
+  ASSERT_EQ(segments->size, 3);
+  ASSERT_THAT(std::vector<int>(segments->data, segments->data + 3),
+              ElementsAre(0, 4, 8));
+
+  // The segments must start at 0, never decrease and end at the number of
+  // indices.
+  const std::vector<std::vector<int>> malformed_segments = {
+      {0, 4, 3}, {1, 4, 8}, {0, 4, 7}};
+  for (const std::vector<int>& malformed : malformed_segments) {
+    SCOPED_TRACE(::testing::PrintToString(malformed));
+    std::copy(malformed.begin(), malformed.end(), segments->data);
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  const std::vector<int> original_segments = {0, 4, 8};
+  std::copy(original_segments.begin(), original_segments.end(), segments->data);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+}
+
+TEST_P(SparseHybridFullyConnectedOpTest, RejectsMalformedSegments) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {4, 16};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {16};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(),
+      /*units=*/4, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 16}}, weight,
+      /*weights_data=*/std::vector<float>(4 * 16, 1.0f),
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_tensor_optional=*/false, /*num_threads=*/1,
+      /*symmetric_quantize_weights=*/true,
+      /*asymmetric_quantize_inputs=*/GetParam().asymmetric_quantize_input,
+      /*allocate_and_delegate=*/false);
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* segments = filter->sparsity->dim_metadata[1].array_segments;
+  ASSERT_EQ(segments->size, 5);
+  ASSERT_EQ(filter->sparsity->dim_metadata[1].array_indices->size, 4);
+
+  // The ledger holds one count for each row and one entry for each index.
+  // These segments would describe 8 indices where the model has 4.
+  const std::vector<int> malformed = {0, 4, 0, 4, 4};
+  std::copy(malformed.begin(), malformed.end(), segments->data);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
 // TODO(b/148391360): Add tests for unsupported sparsity format.
 // TEST_P(SparseFullyConnectedOpTest, TestUnsupportedSparsityFormat)
 
 INSTANTIATE_TEST_SUITE_P(
     SparseFullyConnectedOpTest, SparseFullyConnectedOpTest,
-    ::testing::ValuesIn(SingleOpTest::GetKernelTags(*kKernelMapNoPie)));
+    ::testing::ValuesIn(SingleOpTest::GetKernelTags(*kKernelMap)));
 
 std::vector<SparseTestParam> GenerateSparseTestParam(
     std::vector<std::string> kernel_tags) {
@@ -2757,7 +3285,7 @@ std::vector<SparseTestParam> GenerateSparseTestParam(
 INSTANTIATE_TEST_SUITE_P(SparseHybridFullyConnectedOpTest,
                          SparseHybridFullyConnectedOpTest,
                          ::testing::ValuesIn(GenerateSparseTestParam(
-                             SingleOpTest::GetKernelTags(*kKernelMapNoPie))));
+                             SingleOpTest::GetKernelTags(*kKernelMap))));
 
 class SparseQuantizedFullyConnectedOpModel
     : public SparseFullyConnectedOpModel<float> {
@@ -2775,7 +3303,7 @@ class SparseQuantizedFullyConnectedOpModel
 class SparseQuantizedFullyConnectedOpTest : public SingleOpTest {
  protected:
   const std::map<string, TfLiteRegistration*>& GetKernelMap() override {
-    return *kKernelMapNoPie;
+    return *kKernelMap;
   }
 };
 
@@ -2954,9 +3482,1246 @@ TEST(FullyConnectedInt16FilterInt16IndexingTest, RejectsShapeProductOverflow) {
             kTfLiteError);
 }
 
+// Builds a FullyConnected carrying an opaque `quant_spec`.
+//
+// The a4w2 DRQ contracts (`cint2_fp32_int4_e8m0_drq` and
+// `int2_fp32_int4_e8m0_drq`) are selected by that string alone: nothing in the
+// tensor types distinguishes them from a standard hybrid FullyConnected, or
+// from each other, so these tests drive the op through the flatbuffer rather
+// than through the higher level helpers above.
+class QuantSpecFullyConnectedOpModel : public SingleOpModel {
+ public:
+  QuantSpecFullyConnectedOpModel(int units, int batches,
+                                 const TensorData& input,
+                                 const TensorData& weights,
+                                 const std::string& spec_name,
+                                 float act_dilation,
+                                 bool corrupt_quant_spec = false)
+      : batches_(batches), units_(units) {
+    input_ = AddInput(input);
+    weights_ = AddInput(weights);
+    bias_ = AddInput({TensorType_FLOAT32, {units_}});
+    output_ = AddOutput({TensorType_FLOAT32});
+
+    flexbuffers::Builder fbb;
+    const size_t map_start = fbb.StartMap();
+    fbb.String("spec", spec_name);
+    fbb.Double("act_dilation", act_dilation);
+    fbb.EndMap(map_start);
+    fbb.Finish();
+    std::vector<uint8_t> payload = fbb.GetBuffer();
+    if (corrupt_quant_spec) {
+      // Truncating the payload leaves the trailing byte-width/type bytes that
+      // the flexbuffer root is located from pointing outside the buffer.
+      payload.resize(payload.size() / 2);
+    }
+
+    const auto quant_spec = builder_.CreateVector(payload);
+    const auto options =
+        CreateFullyConnectedOptions(builder_, ActivationFunctionType_NONE,
+                                    FullyConnectedOptionsWeightsFormat_DEFAULT,
+                                    /*keep_num_dims=*/false,
+                                    /*asymmetric_quantize_inputs=*/false,
+                                    TensorType_FLOAT32, quant_spec)
+            .Union();
+    SetBuiltinOp(BuiltinOperator_FULLY_CONNECTED,
+                 BuiltinOptions_FullyConnectedOptions, options);
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED,
+        ops::builtin::Register_FULLY_CONNECTED_REF());
+    // The reference kernel is the point of these tests, so no delegate.
+    BuildInterpreter({GetShape(input_), GetShape(weights_), GetShape(bias_)},
+                     /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
+  }
+
+  using SingleOpModel::AllocateTensors;
+
+  void SetBias(const std::vector<float>& f) { PopulateTensor(bias_, f); }
+  void SetInput(const std::vector<float>& f) { PopulateTensor(input_, f); }
+
+  // Writes raw 2 bit codes. The grid they map to is defined by the spec, which
+  // the symmetric quantize-and-populate helpers know nothing about.
+  void SetRawWeights(const std::vector<int8_t>& codes) {
+    PopulateTensor2bit(weights_, /*offset=*/0, codes.data(),
+                       codes.data() + codes.size());
+  }
+  void SetRawInt8Weights(const std::vector<int8_t>& codes) {
+    PopulateTensor(weights_, codes);
+  }
+
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+
+ protected:
+  int input_;
+  int weights_;
+  int bias_;
+  int output_;
+  int batches_;
+  int units_;
+};
+
+constexpr int kA4W2TestBlockSize = 32;
+
+TEST(A4W2DrqFullyConnectedTest, MatchesHandComputedResult) {
+  // One block of 32, two output channels.
+  const std::vector<float> per_channel_scales = {0.5f, 0.25f};
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+      /*weights=*/
+      {TensorType_INT2,
+       {2, kA4W2TestBlockSize},
+       /*min=*/0.0f,
+       /*max=*/0.0f,
+       /*scale=*/0.0f,
+       /*zero_point=*/0,
+       /*per_channel_quantization=*/true,
+       per_channel_scales,
+       /*per_channel_quantization_offsets=*/{0, 0},
+       /*channel_index=*/0},
+      /*spec_name=*/"cint2_fp32_int4_e8m0_drq", /*act_dilation=*/1.5f);
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+
+  // max_abs is 8, so raw_scale = 8 / (7 + 1.5) = 0.941..., which rounds up to
+  // the power of two 2^0 = 1. Every input is then an exact 4 bit code.
+  std::vector<float> input(kA4W2TestBlockSize, 1.0f);
+  input[0] = -8.0f;
+  m.SetInput(input);
+
+  // Channel 0 is all code 1, channel 1 is all code -2. The kernel reconstructs
+  // them as (code + 0.5) * per_channel_scale.
+  std::vector<int8_t> weights(kA4W2TestBlockSize, 1);
+  weights.insert(weights.end(), kA4W2TestBlockSize, -2);
+  m.SetRawWeights(weights);
+
+  m.SetBias({1.0f, 2.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  // Channel 0: sum(q_a * 1.5) = (-8 * 1.5) + (31 * 1.5) = 34.5
+  //            out = 1.0 * 0.5 * 34.5 + 1.0 = 18.25
+  // Channel 1: sum(q_a * -1.5) = (-8 * -1.5) + (31 * -1.5) = -34.5
+  //            out = 1.0 * 0.25 * -34.5 + 2.0 = -6.625
+  EXPECT_THAT(m.GetOutput(), ElementsAre(18.25f, -6.625f));
+}
+
+TEST(A4W2DrqFullyConnectedTest, NonCenteredMatchesHandComputedResult) {
+  // Same activations as above, but under the plain int2 contract the weight
+  // codes dequantize to code * per_channel_scale, with no half step offset.
+  const std::vector<float> per_channel_scales = {0.5f, 0.25f};
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+      /*weights=*/
+      {TensorType_INT2,
+       {2, kA4W2TestBlockSize},
+       /*min=*/0.0f,
+       /*max=*/0.0f,
+       /*scale=*/0.0f,
+       /*zero_point=*/0,
+       /*per_channel_quantization=*/true,
+       per_channel_scales,
+       /*per_channel_quantization_offsets=*/{0, 0},
+       /*channel_index=*/0},
+      /*spec_name=*/"int2_fp32_int4_e8m0_drq", /*act_dilation=*/1.5f);
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+
+  // max_abs is 8, so the activation scale is 1 and the codes are exact.
+  std::vector<float> input(kA4W2TestBlockSize, 1.0f);
+  input[0] = -8.0f;
+  m.SetInput(input);
+
+  // Channel 0 is all code 1. Channel 1 uses the most negative code, -2, which
+  // the full int2 range admits, against the -8 activation and -1 elsewhere.
+  std::vector<int8_t> weights(kA4W2TestBlockSize, 1);
+  weights.push_back(-2);
+  weights.insert(weights.end(), kA4W2TestBlockSize - 1, -1);
+  m.SetRawWeights(weights);
+
+  m.SetBias({1.0f, 2.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  // Channel 0: sum(q_a * 1) = -8 + 31 = 23
+  //            out = 1.0 * 0.5 * 23 + 1.0 = 12.5
+  // Channel 1: sum(q_a * w) = (-8 * -2) + (31 * -1) = -15
+  //            out = 1.0 * 0.25 * -15 + 2.0 = -1.75
+  EXPECT_THAT(m.GetOutput(), ElementsAre(12.5f, -1.75f));
+}
+
+TEST(A4W2DrqFullyConnectedTest, RejectsNonZeroStoredZeroPoint) {
+  // The weight offset is defined by the contract. A per-channel zero point
+  // cannot hold the -0.5 of the centered grid, so the stored one must be 0 for
+  // every contract; anything else means the producer and the contract
+  // disagree about the grid.
+  for (const char* spec_name :
+       {"cint2_fp32_int4_e8m0_drq", "int2_fp32_int4_e8m0_drq"}) {
+    SCOPED_TRACE(spec_name);
+    QuantSpecFullyConnectedOpModel m(
+        /*units=*/2, /*batches=*/1,
+        /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+        /*weights=*/
+        {TensorType_INT2,
+         {2, kA4W2TestBlockSize},
+         0.0f,
+         0.0f,
+         0.0f,
+         0,
+         /*per_channel_quantization=*/true,
+         {0.5f, 0.25f},
+         /*per_channel_quantization_offsets=*/{0, -1},
+         0},
+        spec_name, /*act_dilation=*/1.5f);
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(A4W2DrqFullyConnectedTest, RejectsUnimplementedSpec) {
+  // schema.fbs requires a runtime that does not implement the named contract
+  // to reject the op rather than silently fall back to standard hybrid
+  // quantization, which would produce plausible but wrong numbers.
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+      /*weights=*/
+      {TensorType_INT2,
+       {2, kA4W2TestBlockSize},
+       0.0f,
+       0.0f,
+       0.0f,
+       0,
+       /*per_channel_quantization=*/true,
+       {0.5f, 0.25f},
+       {0, 0},
+       0},
+      /*spec_name=*/"a4w2_drq_v99", /*act_dilation=*/1.5f);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(A4W2DrqFullyConnectedTest, RejectsMalformedQuantSpec) {
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+      /*weights=*/
+      {TensorType_INT2,
+       {2, kA4W2TestBlockSize},
+       0.0f,
+       0.0f,
+       0.0f,
+       0,
+       /*per_channel_quantization=*/true,
+       {0.5f, 0.25f},
+       {0, 0},
+       0},
+      /*spec_name=*/"cint2_fp32_int4_e8m0_drq", /*act_dilation=*/1.5f,
+      /*corrupt_quant_spec=*/true);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(A4W2DrqFullyConnectedTest, RejectsInt8Filter) {
+  // The kernel unpacks the filter as 2 bit values, so an int8 filter would
+  // make it read four times past the end of the buffer. `is_hybrid` alone does
+  // not exclude it, so `Prepare` has to.
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+      /*weights=*/
+      {TensorType_INT8,
+       {2, kA4W2TestBlockSize},
+       0.0f,
+       0.0f,
+       0.0f,
+       0,
+       /*per_channel_quantization=*/true,
+       {0.5f, 0.25f},
+       {0, 0},
+       0},
+      /*spec_name=*/"cint2_fp32_int4_e8m0_drq", /*act_dilation=*/1.5f);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(A4W2DrqFullyConnectedTest, RejectsInputSizeThatIsNotAWholeNumberOfBlocks) {
+  // 48 is not a multiple of the 32 element block size; without this check the
+  // kernel would silently drop the trailing 16 elements of every row.
+  constexpr int kInputSize = 48;
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kInputSize}},
+      /*weights=*/
+      {TensorType_INT2,
+       {2, kInputSize},
+       0.0f,
+       0.0f,
+       0.0f,
+       0,
+       /*per_channel_quantization=*/true,
+       {0.5f, 0.25f},
+       {0, 0},
+       0},
+      /*spec_name=*/"cint2_fp32_int4_e8m0_drq", /*act_dilation=*/1.5f);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+// `act_dilation` comes out of the model buffer and lands in the denominator of
+// the activation scale, so values that make that denominator non-positive, or
+// that are not finite, have to be rejected rather than producing inf/NaN
+// scales and silently poisoning every output.
+TEST(A4W2DrqFullyConnectedTest, RejectsActDilationThatCollapsesTheScale) {
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+      /*weights=*/
+      {TensorType_INT2,
+       {2, kA4W2TestBlockSize},
+       0.0f,
+       0.0f,
+       0.0f,
+       0,
+       /*per_channel_quantization=*/true,
+       {0.5f, 0.25f},
+       {0, 0},
+       0},
+      /*spec_name=*/"cint2_fp32_int4_e8m0_drq", /*act_dilation=*/-7.0f);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(A4W2DrqFullyConnectedTest, RejectsNonFiniteActDilation) {
+  QuantSpecFullyConnectedOpModel m(
+      /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, kA4W2TestBlockSize}},
+      /*weights=*/
+      {TensorType_INT2,
+       {2, kA4W2TestBlockSize},
+       0.0f,
+       0.0f,
+       0.0f,
+       0,
+       /*per_channel_quantization=*/true,
+       {0.5f, 0.25f},
+       {0, 0},
+       0},
+      /*spec_name=*/"cint2_fp32_int4_e8m0_drq",
+      /*act_dilation=*/std::numeric_limits<float>::quiet_NaN());
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+class MultiAxisFullyConnectedOpModel : public SingleOpModel {
+ public:
+  MultiAxisFullyConnectedOpModel(int batches, int in_channels, int out_channels,
+                                 int block_size,
+                                 const std::vector<float>& scales,
+                                 const std::vector<int8_t>& weights_data)
+      : batches_(batches),
+        in_channels_(in_channels),
+        out_channels_(out_channels),
+        block_size_(block_size) {
+    input_ = AddInput({TensorType_FLOAT32, {batches, in_channels}});
+
+    TensorData weights_tensor;
+    weights_tensor.type = TensorType_INT8;
+    weights_tensor.shape = {out_channels, in_channels};
+    weights_tensor.per_channel_quantization_scales = scales;
+    weights_tensor.per_block_quantization = block_size;
+    weights_tensor.multi_axis_quantization = true;
+    weights_tensor.quantized_dimensions = {0};
+    if (block_size > 0) {
+      weights_tensor.scale_shape = {out_channels, in_channels / block_size};
+    } else {
+      weights_tensor.scale_shape = {out_channels};
+    }
+
+    weights_ = AddConstInput(weights_tensor, weights_data);
+    bias_ = AddNullInput();
+    output_ = AddOutput({TensorType_FLOAT32, {batches, out_channels}});
+
+    SetBuiltinOp(
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOptions_FullyConnectedOptions,
+        CreateFullyConnectedOptions(builder_, ActivationFunctionType_NONE)
+            .Union());
+
+    // The CPU kernel rejects multi-axis quantization, so the tests apply the
+    // delegates and allocate the tensors themselves.
+    BuildInterpreter({{batches, in_channels}, {out_channels, in_channels}},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
+  }
+
+  void SetInput(const std::vector<float>& data) {
+    PopulateTensor(input_, data);
+  }
+
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+
+ protected:
+  int batches_;
+  int in_channels_;
+  int out_channels_;
+  int block_size_;
+  int input_;
+  int weights_;
+  int bias_;
+  int output_;
+};
+
+TEST(MultiAxisFullyConnectedTest, MatchesHandComputedResultBlockwise) {
+  // 2 batches, in_channels=32, out_channels=2, block_size=16.
+  // 2 blocks per channel, 4 scales total.
+  const std::vector<float> scales = {0.1f, 0.2f, 0.3f, 0.4f};
+  std::vector<int8_t> weights;
+  // Channel 0: 16 of value 1, 16 of value 2.
+  weights.insert(weights.end(), 16, 1);
+  weights.insert(weights.end(), 16, 2);
+  // Channel 1: 16 of value -1, 16 of value 3.
+  weights.insert(weights.end(), 16, -1);
+  weights.insert(weights.end(), 16, 3);
+
+  MultiAxisFullyConnectedOpModel m(
+      /*batches=*/2, /*in_channels=*/32, /*out_channels=*/2,
+      /*block_size=*/16, scales, weights);
+
+  // Applying a delegate that doesn't support dynamic tensors prepares the graph
+  // with the CPU kernel first, which rejects multi-axis quantization. Report
+  // that as an incompatibility between the model and the delegate.
+  if (m.ApplyDelegate() != kTfLiteOk) {
+    m.SetDelegateApplicationStatus(kTfLiteApplicationError);
+    GTEST_SKIP() << "The delegate can't be applied to the multi-axis quantized "
+                    "graph.";
+  }
+  if (m.CountOpsExecutedByCpuKernel() > 0) {
+    GTEST_SKIP() << "No delegate runs the multi-axis quantized op, which the "
+                    "CPU kernel rejects.";
+  }
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+
+  // Batch 0: all 1.0f.
+  // Batch 1: all 0.5f.
+  std::vector<float> input(32, 1.0f);
+  input.insert(input.end(), 32, 0.5f);
+  m.SetInput(input);
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  // Channel 0:
+  //   Batch 0: 16 * 1.0 * 1 * 0.1 + 16 * 1.0 * 2 * 0.2 = 1.6 + 6.4 = 8.0
+  //   Batch 1: 16 * 0.5 * 1 * 0.1 + 16 * 0.5 * 2 * 0.2 = 0.8 + 3.2 = 4.0
+  // Channel 1:
+  //   Batch 0: 16 * 1.0 * -1 * 0.3 + 16 * 1.0 * 3 * 0.4 = -4.8 + 19.2 = 14.4
+  //   Batch 1: 16 * 0.5 * -1 * 0.3 + 16 * 0.5 * 3 * 0.4 = -2.4 + 9.6 = 7.2
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
+                                 {8.0f, 14.4f, 4.0f, 7.2f}, 1e-4f)));
+}
+
+TEST(MultiAxisFullyConnectedTest, MatchesHandComputedResultPerChannel) {
+  // 2 batches, in_channels=16, out_channels=2, block_size=0 (per-channel).
+  const std::vector<float> scales = {0.25f, 0.5f};
+  std::vector<int8_t> weights;
+  // Channel 0: 16 of value 1.
+  weights.insert(weights.end(), 16, 1);
+  // Channel 1: 16 of value -2.
+  weights.insert(weights.end(), 16, -2);
+
+  MultiAxisFullyConnectedOpModel m(
+      /*batches=*/2, /*in_channels=*/16, /*out_channels=*/2,
+      /*block_size=*/0, scales, weights);
+
+  // Applying a delegate that doesn't support dynamic tensors prepares the graph
+  // with the CPU kernel first, which rejects multi-axis quantization. Report
+  // that as an incompatibility between the model and the delegate.
+  if (m.ApplyDelegate() != kTfLiteOk) {
+    m.SetDelegateApplicationStatus(kTfLiteApplicationError);
+    GTEST_SKIP() << "The delegate can't be applied to the multi-axis quantized "
+                    "graph.";
+  }
+  if (m.CountOpsExecutedByCpuKernel() > 0) {
+    GTEST_SKIP() << "No delegate runs the multi-axis quantized op, which the "
+                    "CPU kernel rejects.";
+  }
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+
+  // Batch 0: all 1.0f.
+  // Batch 1: all 2.0f.
+  std::vector<float> input(16, 1.0f);
+  input.insert(input.end(), 16, 2.0f);
+  m.SetInput(input);
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  // Channel 0:
+  //   Batch 0: 16 * 1.0 * 1 * 0.25 = 4.0
+  //   Batch 1: 16 * 2.0 * 1 * 0.25 = 8.0
+  // Channel 1:
+  //   Batch 0: 16 * 1.0 * -2 * 0.5 = -16.0
+  //   Batch 1: 16 * 2.0 * -2 * 0.5 = -32.0
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
+                                 {4.0f, -16.0f, 8.0f, -32.0f}, 1e-4f)));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     SparseQuantizedFullyConnectedOpTest, SparseQuantizedFullyConnectedOpTest,
-    ::testing::ValuesIn(SingleOpTest::GetKernelTags(*kKernelMapNoPie)));
+    ::testing::ValuesIn(SingleOpTest::GetKernelTags(*kKernelMap)));
+
+class UnallocatedFullyConnectedOpModel : public SingleOpModel {
+ public:
+  UnallocatedFullyConnectedOpModel(
+      TfLiteRegistration* registration, const TensorData& input,
+      const TensorData& weights, const TensorData& output,
+      bool keep_num_dims = false, const std::vector<int8_t>& raw_weights = {}) {
+    input_ = AddInput(input);
+    const int weights_id = raw_weights.empty()
+                               ? AddInput(weights)
+                               : AddConstInput(weights, raw_weights);
+    AddNullInput();
+    output_ = AddOutput(output);
+    SetBuiltinOp(
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOptions_FullyConnectedOptions,
+        CreateFullyConnectedOptions(builder_, ActivationFunctionType_NONE,
+                                    FullyConnectedOptionsWeightsFormat_DEFAULT,
+                                    keep_num_dims)
+            .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({GetShape(input_), GetShape(weights_id)},
+                     /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
+  }
+
+  using SingleOpModel::AllocateTensors;
+  void ResizeInput(const std::vector<int>& dims) {
+    interpreter_->ResizeInputTensor(input_, dims);
+  }
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+ private:
+  int input_;
+  int output_;
+};
+
+TEST(FullyConnectedSecurityTest, RejectsRank0InputWithKeepNumDimsInPrepare) {
+  UnallocatedFullyConnectedOpModel keep_dims_model(
+      ops::builtin::Register_FULLY_CONNECTED_REF(),
+      /*input=*/{TensorType_FLOAT32, {}},
+      /*weights=*/{TensorType_FLOAT32, {2, 1}},
+      /*output=*/{TensorType_FLOAT32},
+      /*keep_num_dims=*/true);
+  EXPECT_EQ(keep_dims_model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(FullyConnectedSecurityTest,
+     RejectsRank0InputWithZeroColumnFilterInPrepare) {
+  UnallocatedFullyConnectedOpModel zero_col_filter_model(
+      ops::builtin::Register_FULLY_CONNECTED_REF(),
+      /*input=*/{TensorType_FLOAT32, {}},
+      /*weights=*/{TensorType_FLOAT32, {2, 0}},
+      /*output=*/{TensorType_FLOAT32},
+      /*keep_num_dims=*/true);
+  EXPECT_EQ(zero_col_filter_model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(FullyConnectedSecurityTest,
+     RejectsHybridPerChannelInvalidQuantizedDimensionInPrepare) {
+  // 4 output units and 32 input columns, with per-channel quantization along
+  // dimension 1 (32 scales) instead of dimension 0 (4 scales).
+  std::vector<float> scales(32, 0.5f);
+  std::vector<int64_t> offsets(32, 0);
+  TensorData weights = {TensorType_INT4,
+                        /*shape=*/{4, 32},
+                        /*min=*/0.0f,
+                        /*max=*/0.0f,
+                        /*scale=*/0.0f,
+                        /*zero_point=*/0,
+                        /*per_channel_quantization=*/true,
+                        /*per_channel_quantization_scales=*/scales,
+                        /*per_channel_quantization_offsets=*/offsets,
+                        /*channel_index=*/1};
+  std::vector<int8_t> packed_weights(4 * 32 / 2, 0);
+  UnallocatedFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      /*input=*/{TensorType_FLOAT32, {1, 32}}, weights,
+      /*output=*/{TensorType_FLOAT32},
+      /*keep_num_dims=*/false, packed_weights);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(FullyConnectedSecurityTest,
+     Int4HybridResizesOutputWhenBatchShapeChangesWithSameTotalBatchSize) {
+  TensorData weights = {TensorType_INT4,
+                        /*shape=*/{4, 32},
+                        /*min=*/-7.0f,
+                        /*max=*/7.0f,
+                        /*scale=*/1.0f,
+                        /*zero_point=*/0};
+  std::vector<int8_t> packed_weights(4 * 32 / 2, 0);
+  UnallocatedFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      /*input=*/{TensorType_FLOAT32, {2, 3, 32}}, weights,
+      /*output=*/{TensorType_FLOAT32},
+      /*keep_num_dims=*/true, packed_weights);
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(2, 3, 4));
+
+  // Resize input to [3, 2, 32] (same total batch_size = 6, different shape).
+  m.ResizeInput({3, 2, 32});
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(3, 2, 4));
+}
+
+TEST(FullyConnectedSecurityTest,
+     Int4HybridResizesOutputWhenBatchSizeBecomesZero) {
+  TensorData weights = {TensorType_INT4,
+                        /*shape=*/{4, 32},
+                        /*min=*/-7.0f,
+                        /*max=*/7.0f,
+                        /*scale=*/1.0f,
+                        /*zero_point=*/0};
+  std::vector<int8_t> packed_weights(4 * 32 / 2, 0);
+  UnallocatedFullyConnectedOpModel m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      /*input=*/{TensorType_FLOAT32, {2, 32}}, weights,
+      /*output=*/{TensorType_FLOAT32},
+      /*keep_num_dims=*/true, packed_weights);
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(2, 4));
+
+  // Resize input to [0, 32] (batch_size = 0) and invoke.
+  m.ResizeInput({0, 32});
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(0, 4));
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+}
+
+// Reference implementation for int8 SRQ input -> float32/float16 output:
+// y[b, c] = act(sx * sw[c] * sum_k (xq[b, k] - zx) * (wq[c, k] - zw) + bias[c])
+std::vector<float> ReferenceInt8ToFloatFullyConnected(
+    const std::vector<int8_t>& input_q, float input_scale,
+    int32_t input_zero_point, const std::vector<int8_t>& weights_q,
+    const std::vector<float>& filter_scales, int32_t filter_zero_point,
+    const std::vector<float>& bias, int batches, int units, int depth,
+    ActivationFunctionType activation, bool round_to_half) {
+  std::vector<float> out(batches * units);
+  const bool per_channel = filter_scales.size() > 1;
+  for (int b = 0; b < batches; ++b) {
+    for (int c = 0; c < units; ++c) {
+      int64_t acc = 0;
+      for (int k = 0; k < depth; ++k) {
+        const int32_t x =
+            static_cast<int32_t>(input_q[b * depth + k]) - input_zero_point;
+        const int32_t w =
+            static_cast<int32_t>(weights_q[c * depth + k]) - filter_zero_point;
+        acc += static_cast<int64_t>(x) * w;
+      }
+      const double sw = static_cast<double>(per_channel ? filter_scales[c]
+                                                        : filter_scales[0]);
+      double val =
+          static_cast<double>(acc) * static_cast<double>(input_scale) * sw;
+      if (!bias.empty()) {
+        val += static_cast<double>(bias[c]);
+      }
+      float res = static_cast<float>(val);
+      switch (activation) {
+        case ActivationFunctionType_RELU:
+          res = std::max(0.0f, res);
+          break;
+        case ActivationFunctionType_RELU6:
+          res = std::clamp(res, 0.0f, 6.0f);
+          break;
+        case ActivationFunctionType_RELU_N1_TO_1:
+          res = std::clamp(res, -1.0f, 1.0f);
+          break;
+        default:
+          break;
+      }
+      if (round_to_half) {
+        res = static_cast<float>(half(res));
+      }
+      out[b * units + c] = res;
+    }
+  }
+  return out;
+}
+
+class Int8ToFloatFullyConnectedOpModel : public SingleOpModel {
+ public:
+  Int8ToFloatFullyConnectedOpModel(
+      TfLiteRegistration* registration, const TensorData& input,
+      const TensorData& weights, const TensorData& output,
+      std::optional<TensorType> bias_type,
+      ActivationFunctionType activation = ActivationFunctionType_NONE,
+      bool keep_num_dims = false, bool allocate = true) {
+    input_ = AddInput(input);
+    weights_ = AddInput(weights);
+    if (bias_type.has_value()) {
+      const int units = weights.shape[0];
+      if (*bias_type == TensorType_INT32) {
+        bias_ = AddInput({TensorType_INT32, {units}, 0, 0, 0.01f, 0});
+      } else {
+        bias_ = AddInput({*bias_type, {units}});
+      }
+    } else {
+      bias_ = AddNullInput();
+    }
+    output_ = AddOutput(output);
+    SetBuiltinOp(
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOptions_FullyConnectedOptions,
+        CreateFullyConnectedOptions(builder_, activation,
+                                    FullyConnectedOptionsWeightsFormat_DEFAULT,
+                                    keep_num_dims)
+            .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({GetShape(input_), GetShape(weights_)}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/allocate);
+  }
+
+  void SetInt8Input(const std::vector<int8_t>& data) {
+    PopulateTensor(input_, data);
+  }
+
+  void SetInt8Weights(const std::vector<int8_t>& data) {
+    PopulateTensor(weights_, data);
+  }
+
+  void SetInt4Weights(const std::vector<int8_t>& data) {
+    PopulateTensor4bit(weights_, /*offset=*/0, data.data(),
+                       data.data() + data.size());
+  }
+
+  void SetInt2Weights(const std::vector<int8_t>& data) {
+    PopulateTensor2bit(weights_, /*offset=*/0, data.data(),
+                       data.data() + data.size());
+  }
+
+  void SetFloat32Bias(const std::vector<float>& data) {
+    PopulateTensor(bias_, data);
+  }
+
+  void SetFloat16Bias(const std::vector<float>& data) {
+    std::vector<half> halves;
+    halves.reserve(data.size());
+    for (float v : data) halves.push_back(half(v));
+    PopulateTensor(bias_, halves);
+  }
+
+  std::vector<float> GetFloat32Output() {
+    return ExtractVector<float>(output_);
+  }
+
+  std::vector<float> GetFloat16OutputAsFloat() {
+    std::vector<half> halves = ExtractVector<half>(output_);
+    std::vector<float> out;
+    out.reserve(halves.size());
+    for (half h : halves) out.push_back(static_cast<float>(h));
+    return out;
+  }
+
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+ private:
+  int input_;
+  int weights_;
+  int bias_;
+  int output_;
+};
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloat32PerTensorWithFilterZp) {
+  constexpr int kBatches = 2;
+  constexpr int kDepth = 4;
+  constexpr int kUnits = 3;
+  constexpr float kInputScale = 0.25f;
+  constexpr int32_t kInputZp = -13;
+  constexpr float kFilterScale = 0.5f;
+  constexpr int32_t kFilterZp = 5;
+
+  const std::vector<int8_t> input_q = {-20, -13, 0, 15, 10, -5, 25, -30};
+  const std::vector<int8_t> weights_q = {
+      1,   5, 10, -3,  // unit 0
+      8,   2, -4, 7,   // unit 1
+      -10, 5, 12, 0,   // unit 2
+  };
+  const std::vector<float> bias = {0.75f, -1.5f, 2.25f};
+
+  for (bool with_bias : {false, true}) {
+    for (ActivationFunctionType act :
+         {ActivationFunctionType_NONE, ActivationFunctionType_RELU,
+          ActivationFunctionType_RELU6, ActivationFunctionType_RELU_N1_TO_1}) {
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/
+          {TensorType_INT8, {kBatches, kDepth}, 0, 0, kInputScale, kInputZp},
+          /*weights=*/
+          {TensorType_INT8, {kUnits, kDepth}, 0, 0, kFilterScale, kFilterZp},
+          /*output=*/{TensorType_FLOAT32},
+          with_bias ? std::optional<TensorType>(TensorType_FLOAT32)
+                    : std::nullopt,
+          act);
+      m.SetInt8Input(input_q);
+      m.SetInt8Weights(weights_q);
+      if (with_bias) m.SetFloat32Bias(bias);
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+      const std::vector<float> expected = ReferenceInt8ToFloatFullyConnected(
+          input_q, kInputScale, kInputZp, weights_q, {kFilterScale}, kFilterZp,
+          with_bias ? bias : std::vector<float>{}, kBatches, kUnits, kDepth,
+          act, /*round_to_half=*/false);
+      EXPECT_THAT(m.GetOutputShape(), ElementsAre(kBatches, kUnits));
+      EXPECT_THAT(m.GetFloat32Output(),
+                  ::testing::Pointwise(::testing::FloatNear(1e-5f), expected));
+    }
+  }
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloatPerChannelInt8Int4Int2) {
+  constexpr int kBatches = 2;
+  constexpr int kDepth = 8;
+  constexpr int kUnits = 3;
+  constexpr float kInputScale = 0.125f;
+  constexpr int32_t kInputZp = 17;
+  const std::vector<float> filter_scales = {0.25f, 0.5f, 0.125f};
+  const std::vector<int64_t> filter_zps(kUnits, 0);
+  const std::vector<int8_t> input_q = {
+      10,  20, -5, 30, 17, 0, -12, 40,   // batch 0
+      -30, 17, 5,  -1, 22, 8, 15,  -20,  // batch 1
+  };
+  const std::vector<float> bias = {0.5f, -1.25f, 2.0f};
+
+  struct Case {
+    TensorType filter_type;
+    std::vector<int8_t> weights_q;
+  };
+  const std::vector<Case> cases = {
+      {TensorType_INT8, {12, -7,  3, 0, -15, 8,  4,  -2, -9, 11, 5,  -6,
+                         2,  -14, 7, 1, 6,   -3, 10, -8, 4,  9,  -5, 13}},
+      {TensorType_INT4, {7, -8, 3, 0, -5, 4,  2, -1, -7, 6, 5,  -4,
+                         1, -6, 3, 2, 4,  -3, 7, -8, 2,  5, -2, 6}},
+      {TensorType_INT2, {1,  -2, 0, -1, 1, 1, -2, 0, -1, 0, 1, -2,
+                         -1, 1,  0, -2, 0, 1, -1, 1, -2, 0, 1, -1}},
+  };
+
+  for (const auto& tc : cases) {
+    for (TensorType out_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+      const bool is_half = out_type == TensorType_FLOAT16;
+      std::vector<float> used_bias = bias;
+      if (is_half) {
+        for (float& v : used_bias) v = static_cast<float>(half(v));
+      }
+      TensorData weights_td = {tc.filter_type,
+                               {kUnits, kDepth},
+                               /*min=*/0,
+                               /*max=*/0,
+                               /*scale=*/0,
+                               /*zero_point=*/0,
+                               /*per_channel_quantization=*/true,
+                               filter_scales,
+                               filter_zps,
+                               /*channel_index=*/0};
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/
+          {TensorType_INT8, {kBatches, kDepth}, 0, 0, kInputScale, kInputZp},
+          weights_td,
+          /*output=*/{out_type},
+          /*bias_type=*/out_type, ActivationFunctionType_RELU6);
+      m.SetInt8Input(input_q);
+      if (tc.filter_type == TensorType_INT8) {
+        m.SetInt8Weights(tc.weights_q);
+      } else if (tc.filter_type == TensorType_INT4) {
+        m.SetInt4Weights(tc.weights_q);
+      } else {
+        m.SetInt2Weights(tc.weights_q);
+      }
+      if (is_half) {
+        m.SetFloat16Bias(used_bias);
+      } else {
+        m.SetFloat32Bias(used_bias);
+      }
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+      const std::vector<float> expected = ReferenceInt8ToFloatFullyConnected(
+          input_q, kInputScale, kInputZp, tc.weights_q, filter_scales,
+          /*filter_zero_point=*/0, used_bias, kBatches, kUnits, kDepth,
+          ActivationFunctionType_RELU6, is_half);
+      EXPECT_THAT(m.GetOutputShape(), ElementsAre(kBatches, kUnits));
+      if (is_half) {
+        EXPECT_THAT(m.GetFloat16OutputAsFloat(),
+                    ::testing::Pointwise(::testing::FloatEq(), expected));
+      } else {
+        EXPECT_THAT(
+            m.GetFloat32Output(),
+            ::testing::Pointwise(::testing::FloatNear(1e-5f), expected));
+      }
+    }
+  }
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloat16KeepNumDimsAndFloat32Bias) {
+  constexpr float kInputScale = 0.25f;
+  constexpr int32_t kInputZp = -7;
+  constexpr float kFilterScale = 0.5f;
+  constexpr int32_t kFilterZp = 3;
+  const std::vector<int8_t> input_q = {-10, 0, 5,  12, -3, 7,  1, -8,
+                                       4,   9, -2, 6,  11, -5, 2, 0};
+  const std::vector<int8_t> weights_q = {2, -4, 6, 1, -3, 5, 0, 4};
+  const std::vector<float> bias = {0.5f, -0.75f};
+
+  Int8ToFloatFullyConnectedOpModel m(
+      GetRegistration(),
+      /*input=*/{TensorType_INT8, {2, 2, 4}, 0, 0, kInputScale, kInputZp},
+      /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, kFilterScale, kFilterZp},
+      /*output=*/{TensorType_FLOAT16},
+      /*bias_type=*/TensorType_FLOAT32, ActivationFunctionType_NONE,
+      /*keep_num_dims=*/true);
+  m.SetInt8Input(input_q);
+  m.SetInt8Weights(weights_q);
+  m.SetFloat32Bias(bias);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  const std::vector<float> expected = ReferenceInt8ToFloatFullyConnected(
+      input_q, kInputScale, kInputZp, weights_q, {kFilterScale}, kFilterZp,
+      bias, /*batches=*/4, /*units=*/2, /*depth=*/4,
+      ActivationFunctionType_NONE, /*round_to_half=*/true);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(2, 2, 2));
+  EXPECT_THAT(m.GetFloat16OutputAsFloat(),
+              ::testing::Pointwise(::testing::FloatEq(), expected));
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloatRejectsInt32Bias) {
+  Int8ToFloatFullyConnectedOpModel m(
+      GetRegistration(),
+      /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+      /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_type=*/TensorType_INT32, ActivationFunctionType_NONE,
+      /*keep_num_dims=*/false, /*allocate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloat32RejectsFloat16Bias) {
+  Int8ToFloatFullyConnectedOpModel m(
+      GetRegistration(),
+      /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+      /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_type=*/TensorType_FLOAT16, ActivationFunctionType_NONE,
+      /*keep_num_dims=*/false, /*allocate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST_P(QuantizedFullyConnectedOpTest,
+       Int8ToFloatRejectsMalformedQuantizationParams) {
+  const TensorData valid_input = {TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0};
+  const TensorData valid_weights = {TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0};
+
+  // Empty filter scale array (must fail Prepare cleanly with no OOB read).
+  {
+    SCOPED_TRACE("empty_filter_scale");
+    Int8ToFloatFullyConnectedOpModel m(
+        GetRegistration(), valid_input, valid_weights,
+        /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+        ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+        /*allocate=*/false);
+    TfLiteTensor* filter = m.GetInputTensor(1);
+    ASSERT_NE(filter, nullptr);
+    ASSERT_EQ(filter->quantization.type, kTfLiteAffineQuantization);
+    auto* affine = reinterpret_cast<TfLiteAffineQuantization*>(
+        filter->quantization.params);
+    ASSERT_NE(affine, nullptr);
+    TfLiteFloatArrayFree(affine->scale);
+    affine->scale = TfLiteFloatArrayCreate(0);
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+
+  // Zero, negative, and non-finite filter scales (per-tensor and per-channel).
+  const std::vector<float> bad_scales = {
+      0.0f,
+      -0.5f,
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN(),
+  };
+  for (float bad_scale : bad_scales) {
+    {
+      SCOPED_TRACE(::testing::Message()
+                   << "per_tensor_bad_filter_scale=" << bad_scale);
+      TensorData weights_td = {TensorType_INT8,
+                               {2, 4},
+                               /*min=*/0,
+                               /*max=*/0,
+                               /*scale=*/0,
+                               /*zero_point=*/0,
+                               /*per_channel_quantization=*/true,
+                               /*per_channel_quantization_scales=*/{bad_scale},
+                               /*per_channel_quantization_offsets=*/{0},
+                               /*channel_index=*/0};
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(), valid_input, weights_td,
+          /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+          ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+          /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+    }
+    {
+      SCOPED_TRACE(::testing::Message()
+                   << "per_channel_bad_filter_scale=" << bad_scale);
+      TensorData weights_td = {
+          TensorType_INT8,
+          {2, 4},
+          /*min=*/0,
+          /*max=*/0,
+          /*scale=*/0,
+          /*zero_point=*/0,
+          /*per_channel_quantization=*/true,
+          /*per_channel_quantization_scales=*/{0.5f, bad_scale},
+          /*per_channel_quantization_offsets=*/{0, 0},
+          /*channel_index=*/0};
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(), valid_input, weights_td,
+          /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+          ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+          /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+    }
+  }
+
+  // Per-tensor filter zero_point array with >1 entries.
+  {
+    SCOPED_TRACE("per_tensor_filter_extra_zero_points");
+    Int8ToFloatFullyConnectedOpModel m(
+        GetRegistration(), valid_input, valid_weights,
+        /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+        ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+        /*allocate=*/false);
+    TfLiteTensor* filter = m.GetInputTensor(1);
+    ASSERT_NE(filter, nullptr);
+    ASSERT_EQ(filter->quantization.type, kTfLiteAffineQuantization);
+    auto* affine = reinterpret_cast<TfLiteAffineQuantization*>(
+        filter->quantization.params);
+    ASSERT_NE(affine, nullptr);
+    TfLiteIntArrayFree(affine->zero_point);
+    affine->zero_point = TfLiteIntArrayCreate(2);
+    affine->zero_point->data[0] = 0;
+    affine->zero_point->data[1] = 0;
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+
+  // Input zero_point array with >1 entries.
+  {
+    SCOPED_TRACE("input_extra_zero_points");
+    Int8ToFloatFullyConnectedOpModel m(
+        GetRegistration(), valid_input, valid_weights,
+        /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+        ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+        /*allocate=*/false);
+    TfLiteTensor* input = m.GetInputTensor(0);
+    ASSERT_NE(input, nullptr);
+    ASSERT_EQ(input->quantization.type, kTfLiteAffineQuantization);
+    auto* affine =
+        reinterpret_cast<TfLiteAffineQuantization*>(input->quantization.params);
+    ASSERT_NE(affine, nullptr);
+    TfLiteIntArrayFree(affine->zero_point);
+    affine->zero_point = TfLiteIntArrayCreate(2);
+    affine->zero_point->data[0] = 0;
+    affine->zero_point->data[1] = 0;
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloatActivationValidation) {
+  for (TensorType out_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+    for (ActivationFunctionType act :
+         {ActivationFunctionType_NONE, ActivationFunctionType_RELU,
+          ActivationFunctionType_RELU_N1_TO_1, ActivationFunctionType_RELU6}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "supported_act=" << act << " out_type=" << out_type);
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+          /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+          /*output=*/{out_type}, /*bias_type=*/std::nullopt, act,
+          /*keep_num_dims=*/false, /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
+    }
+
+    for (ActivationFunctionType act :
+         {ActivationFunctionType_TANH, ActivationFunctionType_SIGN_BIT}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "unsupported_act=" << act << " out_type=" << out_type);
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+          /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+          /*output=*/{out_type}, /*bias_type=*/std::nullopt, act,
+          /*keep_num_dims=*/false, /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+    }
+  }
+}
+
+// A FULLY_CONNECTED model with quantized tensors of the given types: 4 units
+// of 16 inputs, a shape the shuffled weights format takes as well. The scales
+// are consistent with each other. The model is built without allocating its
+// tensors, so that a test can read what Prepare returns for the types.
+class QuantizedTypesFullyConnectedOpModel : public SingleOpModel {
+ public:
+  QuantizedTypesFullyConnectedOpModel(
+      TfLiteRegistration* registration, TensorType input_type,
+      TensorType filter_type, std::optional<TensorType> bias_type,
+      TensorType output_type,
+      FullyConnectedOptionsWeightsFormat weights_format) {
+    constexpr float kInputScale = 0.5f;
+    constexpr float kFilterScale = 0.25f;
+    const int input = AddInput({input_type, {4, 16}, 0, 0, kInputScale, 0});
+    const int filter = AddInput({filter_type, {4, 16}, 0, 0, kFilterScale, 0});
+    if (bias_type.has_value()) {
+      AddInput({*bias_type, {4}, 0, 0, kInputScale * kFilterScale, 0});
+    } else {
+      AddNullInput();
+    }
+    AddOutput({output_type, {}, 0, 0, /*scale=*/1.0f, 0});
+    if (weights_format != FullyConnectedOptionsWeightsFormat_DEFAULT) {
+      // The workspace of the shuffled kernel.
+      AddOutput({TensorType_UINT8, {4, 16}});
+    }
+    SetBuiltinOp(BuiltinOperator_FULLY_CONNECTED,
+                 BuiltinOptions_FullyConnectedOptions,
+                 CreateFullyConnectedOptions(
+                     builder_, ActivationFunctionType_NONE, weights_format)
+                     .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({GetShape(input), GetShape(filter)}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+};
+
+// What Prepare returns for a FULLY_CONNECTED with tensors of these types.
+TfLiteStatus PrepareWithTypes(
+    TfLiteRegistration* registration, TensorType input_type,
+    TensorType filter_type, std::optional<TensorType> bias_type,
+    TensorType output_type,
+    FullyConnectedOptionsWeightsFormat weights_format =
+        FullyConnectedOptionsWeightsFormat_DEFAULT) {
+  QuantizedTypesFullyConnectedOpModel m(registration, input_type, filter_type,
+                                        bias_type, output_type, weights_format);
+  return m.AllocateTensors();
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, PreparesTheTypesOfItsQuantizedKernels) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  // uint8 input and filter, into a uint8 or an int16 output.
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(
+      PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                       TensorType_INT32, TensorType_INT16,
+                       FullyConnectedOptionsWeightsFormat_SHUFFLED4x16INT8),
+      kTfLiteOk);
+  // int8 input and output, with an int8, int4 or int2 filter.
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT4,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT2,
+                             std::nullopt, TensorType_INT8),
+            kTfLiteOk);
+  // int16 input and output, with an int32 or an int64 bias.
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT4,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT16,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteOk);
+}
+
+// The output type selects the quantized kernel, and each kernel reads the
+// input as one type.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsInputTypeOfAnotherKernel) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteError);
+}
+
+// The uint8 kernels read a uint8 filter; the int8 and int16 kernels read an
+// int8, int4 or int2 filter.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsFilterTypeOfAnotherKernel) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_INT4,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteError);
+}
+
+// The quantized kernels write a uint8, int8 or int16 output.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsOutputTypeOfNoQuantizedKernel) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT32),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_FLOAT32),
+            kTfLiteError);
+}
+
+// Only the kernels for int16 input and output read an int64 bias.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsInt64BiasWithoutInt16Input) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT64, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT64, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteError);
+  EXPECT_EQ(
+      PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                       TensorType_INT64, TensorType_INT16,
+                       FullyConnectedOptionsWeightsFormat_SHUFFLED4x16INT8),
+      kTfLiteError);
+}
 
 }  // namespace
 }  // namespace tflite

@@ -16,6 +16,8 @@
 
 #include <jni.h>
 
+#include <cstdint>
+
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -75,6 +77,21 @@ JArray ReadImp(JNIEnv* env, jlong handle, JArray (JNIEnv::*new_array)(jsize),
   return result;
 }
 
+// Returns the `num_bytes` bytes of the direct `java.nio.ByteBuffer` `data` that
+// start at `position`. Throws and returns an empty span on failure.
+absl::Span<uint8_t> GetDirectByteBufferSpan(JNIEnv* env, jobject data,
+                                            jint position, jint num_bytes) {
+  auto* address = static_cast<uint8_t*>(env->GetDirectBufferAddress(data));
+  if (address == nullptr || position < 0 || num_bytes < 0 ||
+      static_cast<jlong>(position) + num_bytes >
+          env->GetDirectBufferCapacity(data)) {
+    ThrowLiteRtException(env, kLiteRtStatusErrorInvalidArgument,
+                         "Invalid direct ByteBuffer.");
+    return {};
+  }
+  return absl::MakeSpan(address + position, num_bytes);
+}
+
 }  // namespace
 
 #ifdef __cplusplus
@@ -91,6 +108,15 @@ Java_com_google_ai_edge_litert_TensorBuffer_nativeWriteInt(JNIEnv* env,
   auto num_elements = env->GetArrayLength(input);
   auto input_span = absl::MakeConstSpan(input_array, num_elements);
   WriteImp<int>(env, handle, input_span);
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_TensorBuffer_nativeWriteInt16(
+    JNIEnv* env, jclass clazz, jlong handle, jshortArray input) {
+  AUTO_CLEANUP_JNI_SHORT_ARRAY(env, input);
+  auto num_elements = env->GetArrayLength(input);
+  auto input_span = absl::MakeConstSpan(input_array, num_elements);
+  WriteImp<jshort>(env, handle, input_span);
 }
 
 JNIEXPORT void JNICALL
@@ -133,12 +159,49 @@ Java_com_google_ai_edge_litert_TensorBuffer_nativeWriteLong(JNIEnv* env,
   WriteImp<jlong>(env, handle, input_span);
 }
 
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_TensorBuffer_nativeWriteByteBuffer(
+    JNIEnv* env, jclass clazz, jlong handle, jobject data, jint position,
+    jint num_bytes) {
+  auto bytes = GetDirectByteBufferSpan(env, data, position, num_bytes);
+  if (env->ExceptionCheck()) {
+    return;
+  }
+  WriteImp<uint8_t>(env, handle, bytes);
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_ai_edge_litert_TensorBuffer_nativeReadByteBuffer(
+    JNIEnv* env, jclass clazz, jlong handle, jobject data, jint position,
+    jint num_bytes) {
+  auto bytes = GetDirectByteBufferSpan(env, data, position, num_bytes);
+  if (env->ExceptionCheck()) {
+    return;
+  }
+  auto* tensor_buffer = reinterpret_cast<TensorBuffer*>(handle);
+  auto read_result = tensor_buffer->Read<uint8_t>(bytes);
+  if (!read_result) {
+    LITERT_LOG(LITERT_ERROR, "Failed to read tensor buffer: %s",
+               read_result.Error().Message().c_str());
+    ThrowLiteRtException(env, read_result.Error().Status(),
+                         read_result.Error().Message());
+  }
+}
+
 JNIEXPORT jintArray JNICALL
 Java_com_google_ai_edge_litert_TensorBuffer_nativeReadInt(JNIEnv* env,
                                                           jclass clazz,
                                                           jlong handle) {
   return ReadImp<jint, jintArray>(env, handle, &JNIEnv::NewIntArray,
                                   &JNIEnv::SetIntArrayRegion);
+}
+
+JNIEXPORT jshortArray JNICALL
+Java_com_google_ai_edge_litert_TensorBuffer_nativeReadInt16(JNIEnv* env,
+                                                            jclass clazz,
+                                                            jlong handle) {
+  return ReadImp<jshort, jshortArray>(env, handle, &JNIEnv::NewShortArray,
+                                      &JNIEnv::SetShortArrayRegion);
 }
 
 JNIEXPORT jfloatArray JNICALL

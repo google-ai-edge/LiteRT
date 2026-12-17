@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 package(
@@ -136,6 +151,27 @@ cc_library(
         "//tflite/delegates/gpu/common:util",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:weights_layout",
+    ],
+)
+
+cc_library(
+    name = "conv_coop_mat",
+    srcs = ["conv_coop_mat.cc"],
+    hdrs = ["conv_coop_mat.h"],
+    deps = [
+        "//tflite/delegates/gpu/common:data_type",
+        "//tflite/delegates/gpu/common:gpu_info",
+        "//tflite/delegates/gpu/common:operations",
+        "//tflite/delegates/gpu/common:precision",
+        "//tflite/delegates/gpu/common:shape",
+        "//tflite/delegates/gpu/common:status",
+        "//tflite/delegates/gpu/common:types",
+        "//tflite/delegates/gpu/common:util",
+        "//tflite/delegates/gpu/common/task:arguments",
+        "//tflite/delegates/gpu/common/task:buffer_desc",
+        "//tflite/delegates/gpu/common/task:gpu_object_desc",
+        "//tflite/delegates/gpu/common/task:gpu_operation",
+        "//tflite/delegates/gpu/common/task:gpu_tensor",
     ],
 )
 
@@ -952,6 +988,8 @@ cc_library(
         "//tflite/delegates/gpu/common:types",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -991,6 +1029,7 @@ cc_library(
         "//tflite/delegates/gpu/common:operations",
         "//tflite/delegates/gpu/common/task:testing_util",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -1095,6 +1134,8 @@ cc_library(
         "//tflite/delegates/gpu/common:types",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
     ],
 )
 
@@ -1145,7 +1186,6 @@ cc_library(
         "//tflite/delegates/gpu/common:types",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:work_group_picking",
-        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -1175,7 +1215,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:tensor_desc",
         "//tflite/delegates/gpu/common/task:work_group_picking",
-        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/status",
     ],
 )
 
@@ -1190,5 +1230,23 @@ cc_library(
         "//tflite/delegates/gpu/common:status",
         "//tflite/delegates/gpu/common:winograd_util",
         "//tflite/delegates/gpu/common/task:testing_util",
+    ],
+)
+
+cc_library(
+    name = "conv_coop_mat_test_util",
+    testonly = 1,
+    srcs = ["conv_coop_mat_test_util.cc"],
+    hdrs = ["conv_coop_mat_test_util.h"],
+    deps = [
+        ":conv_coop_mat",
+        "//tflite/delegates/gpu/common:operations",
+        "//tflite/delegates/gpu/common:precision",
+        "//tflite/delegates/gpu/common:shape",
+        "//tflite/delegates/gpu/common:status",
+        "//tflite/delegates/gpu/common:tensor",
+        "//tflite/delegates/gpu/common/task:gpu_operation",
+        "//tflite/delegates/gpu/common/task:testing_util",
+        "@com_google_absl//absl/strings",
     ],
 )

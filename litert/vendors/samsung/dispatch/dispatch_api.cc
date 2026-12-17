@@ -27,12 +27,12 @@
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
-#include "litert/c/litert_environment.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/samsung/dispatch/enn_manager.h"
@@ -78,6 +78,7 @@ LiteRtStatus LiteRtSamsungInitialize(
 
   if (auto enn_manager = ::litert::samsung::EnnManager::Create(); enn_manager) {
     static_enn_manager.reset(enn_manager->release());
+    SetGenAiPerfConfigFromSoc(static_enn_manager->Api());
   } else {
     LITERT_LOG(LITERT_INFO, "Failed to initialize: %s",
                enn_manager.Error().Message().c_str());
@@ -228,16 +229,6 @@ LiteRtStatus LiteRtSamsungInvocationContextDestroy(
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus LiteRtSamsungInvocationContextSetSchedulingInfo(
-    LiteRtDispatchInvocationContext invocation_context,
-    const LiteRtSchedulingInfo* scheduling_info) {
-  if (invocation_context == nullptr) {
-    return kLiteRtStatusErrorInvalidArgument;
-  }
-  invocation_context->SetSchedulingInfo(scheduling_info);
-  return kLiteRtStatusOk;
-}
-
 LiteRtStatus LiteRtSamsungAttachInput(
     LiteRtDispatchInvocationContext invocation_context, int graph_input_index,
     LiteRtTensorBufferHandle tensor_buffer_handle) {
@@ -296,9 +287,15 @@ LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
   return kLiteRtStatusOk;
 }
 
-// /////////////////////////////////////////////////////////////////////////////
+namespace {
 
-LiteRtDispatchInterface TheInterface = {
+static const LiteRtDispatchInterface_V1 TheInterface = {
+    /*.abi_header=*/{
+        .struct_size = sizeof(LiteRtDispatchInterface_V1),
+        .major_version = 1,
+        .minor_version = 0,
+        .reserved = 0,
+    },
     /*.initialize=*/LiteRtSamsungInitialize,
     /*.get_vendor_id=*/LiteRtSamsungGetVendorId,
     /*.get_build_id=*/LiteRtSamsungGetBuildId,
@@ -311,8 +308,7 @@ LiteRtDispatchInterface TheInterface = {
     /*.unregister_tensor_buffer=*/LiteRtSamsungUnregisterTensorBuffer,
     /*.invocation_context_create=*/LiteRtSamsungInvocationContextCreate,
     /*.invocation_context_destroy=*/LiteRtSamsungInvocationContextDestroy,
-    /*.invocation_context_set_scheduling_info=*/
-    LiteRtSamsungInvocationContextSetSchedulingInfo,
+    /*.invocation_context_set_scheduling_info=*/nullptr,
     /*.attach_input=*/LiteRtSamsungAttachInput,
     /*.attach_output=*/LiteRtSamsungAttachOutput,
     /*.detach_input=*/LiteRtSamsungDetachInput,
@@ -326,16 +322,19 @@ LiteRtDispatchInterface TheInterface = {
     /*.check_runtime_compatibility=*/CheckRuntimeCompatibility,
 };
 
-LiteRtDispatchApi TheApi = {
-    /*.version=*/{/*.major=*/LITERT_API_VERSION_MAJOR,
-                  /*.minor=*/LITERT_API_VERSION_MINOR,
-                  /*.patch=*/LITERT_API_VERSION_PATCH},
-    /*.interface=*/&TheInterface,
-    /*.async_interface=*/nullptr,
-    /*.graph_interface=*/nullptr,
-};
+}  // namespace
 
-LiteRtStatus LiteRtDispatchGetApi(LiteRtDispatchApi* api) {
-  *api = TheApi;
-  return kLiteRtStatusOk;
+extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &TheInterface;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
 }

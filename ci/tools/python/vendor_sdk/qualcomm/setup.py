@@ -19,6 +19,8 @@ and embedded devices. It enables on-device machine learning inference with low
 latency and a small binary size on Android, iOS, and other operating systems.
 """
 
+from __future__ import annotations
+
 import os
 import platform
 import sys
@@ -38,14 +40,20 @@ SKIP_SDK_DOWNLOAD = os.environ.get('SKIP_SDK_DOWNLOAD', False)
 
 # Platform information
 IS_LINUX = sys.platform == 'linux'
-IS_X86_ARCHITECTURE = platform.machine() in ('x86_64', 'i386', 'i686')
+IS_SUPPORTED_ARCHITECTURE = platform.machine() in (
+    'x86_64', 'i386', 'i686', 'aarch64', 'arm64'
+)
+IS_WINDOWS_ARM64 = sys.platform == 'win32' and platform.machine().lower() in (
+    'arm64',
+    'aarch64',
+)
 
 
 # --- Configuration for Qualcomm SDK Download ---
 # Qairt version doesn't not necessarily match the SDK version though.
 # LINT.IfChange(wheel_qairt_sdk_version)
-QAIRT_URL = 'https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.47.0.260601/v2.47.0.260601.zip'
-QAIRT_CONTENT_DIR = 'qairt/2.47.0.260601'
+QAIRT_URL = 'https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.53.0.261127/v2.53.0.261127.zip'
+QAIRT_CONTENT_DIR = 'qairt/2.53.0.261127'
 # LINT.ThenChange(
 # ../../../../../../opensource_only/third_party/qairt/workspace.bzl:bazel_qairt_sdk_version,
 # ../../../../../../litert/google/npu_runtime_libraries/fetch_qualcomm_library.sh:fetch_qairt_sdk_version,
@@ -53,17 +61,47 @@ QAIRT_CONTENT_DIR = 'qairt/2.47.0.260601'
 # ../../../../../../litert/vendors/CMakeLists.txt:qairt_headers_dir,
 # )
 QAIRT_TARGET_DIR = 'ai_edge_litert_sdk_qualcomm/data'
+_QAIRT_PREFIX = 'qairt/'
+QAIRT_VERSION = (
+    QAIRT_CONTENT_DIR[len(_QAIRT_PREFIX) :]
+    if QAIRT_CONTENT_DIR.startswith(_QAIRT_PREFIX)
+    else QAIRT_CONTENT_DIR
+)
+QAIRT_SHORT_VERSION = '.'.join(QAIRT_VERSION.split('.')[:3])
 # ---
+
+# On Windows ARM64 only the on-device QNN runtime, the Hexagon skeletons and the
+# top-level SDK files (license and notices) are extracted. The full QAIRT
+# archive is several GB and contains paths deeper than the default Windows
+# MAX_PATH limit.
+_WINDOWS_ARM64_LIB_PREFIX = 'lib/aarch64-windows-msvc/'
+_HEXAGON_LIB_PREFIX = 'lib/hexagon-v'
+
+
+def _should_extract(path_inside_subdir: str) -> bool:
+  """Returns whether an archive member (relative to the SDK root) is needed."""
+  if not IS_WINDOWS_ARM64:
+    return True
+  posix_path = path_inside_subdir.replace('\\', '/')
+  if not posix_path:
+    return False
+  if '/' not in posix_path:
+    return True
+  posix_path = posix_path.rstrip('/')
+  if posix_path.startswith(_HEXAGON_LIB_PREFIX):
+    # Only the unsigned skeletons are used at runtime on Windows.
+    return '/unsigned' in posix_path
+  return (posix_path + '/').startswith(_WINDOWS_ARM64_LIB_PREFIX)
 
 
 def _download_and_extract(
     tarball_url: str, prefix_to_strip: str, target_dir: str
 ):
   """Download archive, extracts and copy."""
-  if not (IS_LINUX and IS_X86_ARCHITECTURE):
+  if not ((IS_LINUX and IS_SUPPORTED_ARCHITECTURE) or IS_WINDOWS_ARM64):
     print(
-        'IGNORED: Currently LiteRT NPU AOT for Qualcomm is only supported on'
-        ' Linux x86 architecture.'
+        'IGNORED: Currently LiteRT NPU for Qualcomm is only supported on'
+        ' Linux x86_64, Linux aarch64 and Windows ARM64.'
     )
     return
 
@@ -121,6 +159,9 @@ def _download_and_extract(
                 )
                 continue
 
+              if not _should_extract(path_inside_subdir):
+                continue
+
               target_path_for_member = os.path.join(target_dir, normalized_path)
 
               if member_info.is_dir():
@@ -158,6 +199,9 @@ def _download_and_extract(
                 )
                 continue
 
+              if not _should_extract(path_inside_subdir):
+                continue
+
               member_copy = tar.getmember(member.name)
               member_copy.name = normalized_path
               members_to_extract.append(member_copy)
@@ -184,6 +228,40 @@ def _download_and_extract(
       raise SystemExit('Install SDK failed. Aborting installation.') from e
 
 
+def _download_litert_prebuilts(*unused_args):  # {{ LITERT_PREBUILTS_HELPER }}
+  raise NotImplementedError
+
+
+def _prebuilt_members() -> dict[str, str]:
+  """Returns the LiteRT Qualcomm prebuilt files needed for the current host."""
+  machine = platform.machine().lower()
+  if IS_LINUX and machine in ('x86_64', 'amd64'):
+    return {
+        'linux_x86_64/libLiteRtCompilerPlugin_Qualcomm.so': (
+            'ai_edge_litert_sdk_qualcomm/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so'
+        ),
+    }
+  if IS_LINUX and machine in ('aarch64', 'arm64'):
+    return {
+        'linux_arm64/libLiteRtCompilerPlugin_Qualcomm.so': (
+            'ai_edge_litert_sdk_qualcomm/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so'
+        ),
+        'linux_arm64/libLiteRtDispatch_Qualcomm.so': (
+            'ai_edge_litert_sdk_qualcomm/vendors/qualcomm/dispatch/libLiteRtDispatch_Qualcomm.so'
+        ),
+    }
+  if IS_WINDOWS_ARM64:
+    return {
+        'windows_arm64/LiteRtCompilerPlugin_Qualcomm.dll': (
+            'ai_edge_litert_sdk_qualcomm/vendors/qualcomm/compiler/LiteRtCompilerPlugin_Qualcomm.dll'
+        ),
+        'windows_arm64/LiteRtDispatch_Qualcomm.dll': (
+            'ai_edge_litert_sdk_qualcomm/vendors/qualcomm/dispatch/LiteRtDispatch_Qualcomm.dll'
+        ),
+    }
+  return {}
+
+
 class CustomBuildPy(_build_py):
   """Command to replace import statements."""
 
@@ -194,6 +272,9 @@ class CustomBuildPy(_build_py):
       print('Skipping SDK download...')
     else:
       _download_and_extract(QAIRT_URL, QAIRT_CONTENT_DIR, QAIRT_TARGET_DIR)
+    # LiteRT's own plugin/dispatch libraries are fetched even with
+    # SKIP_SDK_DOWNLOAD (which only skips the vendor SDK).
+    _download_litert_prebuilts(PACKAGE_VERSION, _prebuilt_members())
 
     super().run()
 
@@ -201,10 +282,16 @@ class CustomBuildPy(_build_py):
 setuptools.setup(
     name=PACKAGE_NAME.replace('_', '-'),
     version=PACKAGE_VERSION,
-    description='Qualcomm SDK for AI Edge LiteRT',
-    long_description='Qualcomm SDK for AI Edge LiteRT.',
+    description=(
+        'Qualcomm SDK for AI Edge LiteRT (includes'
+        f' QAIRT-{QAIRT_SHORT_VERSION} ({QAIRT_VERSION}))'
+    ),
+    long_description=(
+        'Qualcomm SDK for AI Edge LiteRT.\n\nThis package includes'
+        f' QAIRT-{QAIRT_SHORT_VERSION} (`{QAIRT_VERSION}`).'
+    ),
     long_description_content_type='text/markdown',
-    url='https://www.tensorflow.org/lite/',
+    url='https://developers.google.com/edge/litert',
     author='Google AI Edge Authors',
     author_email='packages@tensorflow.org',
     license='Apache 2.0',
@@ -218,10 +305,12 @@ setuptools.setup(
         'Intended Audience :: Science/Research',
         'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
+        'Operating System :: POSIX :: Linux',
+        'Operating System :: Microsoft :: Windows',
         'Topic :: Scientific/Engineering',
         'Topic :: Scientific/Engineering :: Mathematics',
         'Topic :: Scientific/Engineering :: Artificial Intelligence',
@@ -231,6 +320,7 @@ setuptools.setup(
     ],
     packages=['ai_edge_litert_sdk_qualcomm'],
     package_dir={'ai_edge_litert_sdk_qualcomm': 'ai_edge_litert_sdk_qualcomm'},
+    python_requires='>=3.11',
     # Use the custom command for the build_py step
     cmdclass={
         'build_py': CustomBuildPy,

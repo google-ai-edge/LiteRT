@@ -343,6 +343,76 @@ TEST(BasicInterpreter, CheckAlignment) {
   }
 }
 
+struct DummyAllocationPtr {
+  const void* ptr;
+  template <typename T>
+  operator const T*() const {  // NOLINT(google-explicit-constructor)
+    return reinterpret_cast<const T*>(ptr);
+  }
+};
+
+TEST(BasicInterpreter, CheckReadOnlyAlignment) {
+  struct {
+    TfLiteType type;
+    size_t alignment;
+  } cases[] = {
+      {kTfLiteFloat32, alignof(float)},
+      {kTfLiteInt32, alignof(int32_t)},
+      {kTfLiteUInt32, alignof(uint32_t)},
+      {kTfLiteInt64, alignof(int64_t)},
+      {kTfLiteUInt64, alignof(uint64_t)},
+      {kTfLiteFloat64, alignof(double)},
+      {kTfLiteInt16, alignof(int16_t)},
+      {kTfLiteFloat16, alignof(TfLiteFloat16)},
+  };
+
+  alignas(16) char raw_buffer[64] = {};
+  const int64_t expected_i64[2] = {6, -7};
+  // Place expected_i64 at non-overlapping misaligned offsets: an odd offset
+  // (raw_buffer + 1) and a 4-byte-aligned but not 8-byte-aligned offset
+  // (raw_buffer + 20).
+  memcpy(raw_buffer + 1, expected_i64, sizeof(expected_i64));
+  memcpy(raw_buffer + 20, expected_i64, sizeof(expected_i64));
+
+  const DummyAllocationPtr dummy_alloc{raw_buffer};
+
+  for (const auto& test : cases) {
+    Interpreter interpreter;
+    ASSERT_EQ(interpreter.AddTensors(2), kTfLiteOk);
+    TfLiteQuantizationParams quant = {};
+    ASSERT_EQ(
+        interpreter.SetTensorParametersReadOnly(
+            0, test.type, "", {2}, quant, raw_buffer + 1, 2 * 8, dummy_alloc),
+        kTfLiteOk);
+    ASSERT_EQ(
+        interpreter.SetTensorParametersReadOnly(
+            1, test.type, "", {2}, quant, raw_buffer + 20, 2 * 8, dummy_alloc),
+        kTfLiteOk);
+
+    for (int i = 0; i < 2; ++i) {
+      const TfLiteTensor& tensor = *interpreter.tensor(i);
+      EXPECT_EQ(tensor.allocation_type, kTfLiteMmapRo);
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(tensor.data.raw) % test.alignment,
+                0u);
+      if (test.type == kTfLiteInt64) {
+        EXPECT_EQ(tensor.data.i64[0], expected_i64[0]);
+        EXPECT_EQ(tensor.data.i64[1], expected_i64[1]);
+      }
+    }
+    // Tensor 0 (at odd offset +1) is always realigned for align >= 2, so its
+    // `allocation` pointer must be cleared.
+    EXPECT_EQ(interpreter.tensor(0)->allocation, nullptr);
+    // Tensor 1 (at offset +20, i.e. 4 mod 8) is realigned only when
+    // test.alignment > 4; otherwise it stays zero-copy with `dummy_alloc`.
+    if (test.alignment > 4) {
+      EXPECT_EQ(interpreter.tensor(1)->allocation, nullptr);
+    } else {
+      EXPECT_EQ(interpreter.tensor(1)->data.raw, raw_buffer + 20);
+      EXPECT_EQ(interpreter.tensor(1)->allocation, dummy_alloc.ptr);
+    }
+  }
+}
+
 TEST(BasicInterpreter, CheckArenaAllocation) {
   Interpreter interpreter;
   ASSERT_EQ(interpreter.AddTensors(10), kTfLiteOk);
@@ -413,6 +483,25 @@ TEST(BasicInterpreter, NoOpInterpreter) {
             kTfLiteOk);
   ASSERT_EQ(interpreter.AllocateTensors(), kTfLiteOk);
   ASSERT_EQ(interpreter.Invoke(), kTfLiteOk);
+}
+
+TEST(BasicInterpreter, EnsureTensorDataIsReadableRejectsInvalidIndex) {
+  Interpreter interpreter;
+  ASSERT_EQ(interpreter.AddTensors(1), kTfLiteOk);
+  ASSERT_EQ(interpreter.SetInputs({0}), kTfLiteOk);
+  // kTfLiteOptionalTensor is accepted in the list of outputs but it does not
+  // name a tensor.
+  ASSERT_EQ(interpreter.SetOutputs({0, kTfLiteOptionalTensor}), kTfLiteOk);
+
+  ASSERT_EQ(interpreter.SetTensorParametersReadWrite(
+                0, kTfLiteFloat32, "", {3}, TfLiteQuantizationParams()),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter.AllocateTensors(), kTfLiteOk);
+
+  EXPECT_EQ(interpreter.EnsureTensorDataIsReadable(kTfLiteOptionalTensor),
+            kTfLiteError);
+  EXPECT_EQ(interpreter.EnsureTensorDataIsReadable(1), kTfLiteError);
+  EXPECT_EQ(interpreter.Invoke(), kTfLiteError);
 }
 
 TEST(BasicInterpreter, RedundantAllocateTensors) {
@@ -1181,6 +1270,67 @@ TEST_F(InterpreterTest, SubgraphNumbering) {
     subgraph_indices.push_back(interpreter_->subgraph(i)->GetSubgraphIndex());
   }
   EXPECT_THAT(subgraph_indices, ElementsAre(0, 1, 2, 3, 4, 5));
+}
+
+TEST_F(InterpreterTest, ModifyGraphWithDelegateUsesActiveSubgraphs) {
+  AddSubgraphs(2);
+
+  std::vector<int> prepared_subgraphs;
+  TfLiteDelegate delegate = TfLiteDelegateCreate();
+  delegate.data_ = &prepared_subgraphs;
+  delegate.Prepare = [](TfLiteContext* context,
+                        TfLiteDelegate* delegate) -> TfLiteStatus {
+    auto* prepared_subgraphs = static_cast<std::vector<int>*>(delegate->data_);
+    prepared_subgraphs->push_back(
+        reinterpret_cast<Subgraph*>(context->impl_)->GetSubgraphIndex());
+    return kTfLiteOk;
+  };
+
+  EXPECT_EQ(interpreter_->ModifyGraphWithDelegate(
+                &delegate, /*active_subgraph_indices=*/{2, 0, 2}),
+            kTfLiteOk);
+  EXPECT_THAT(prepared_subgraphs, ElementsAre(0, 2));
+}
+
+TEST_F(InterpreterTest, ModifyGraphWithDelegateCanSkipMainSubgraph) {
+  AddSubgraphs(2);
+
+  std::vector<int> prepared_subgraphs;
+  TfLiteDelegate delegate = TfLiteDelegateCreate();
+  delegate.data_ = &prepared_subgraphs;
+  delegate.Prepare = [](TfLiteContext* context,
+                        TfLiteDelegate* delegate) -> TfLiteStatus {
+    auto* prepared_subgraphs = static_cast<std::vector<int>*>(delegate->data_);
+    prepared_subgraphs->push_back(
+        reinterpret_cast<Subgraph*>(context->impl_)->GetSubgraphIndex());
+    return kTfLiteOk;
+  };
+
+  EXPECT_EQ(interpreter_->ModifyGraphWithDelegate(
+                &delegate, /*active_subgraph_indices=*/{2}),
+            kTfLiteOk);
+  EXPECT_THAT(prepared_subgraphs, ElementsAre(2));
+}
+
+TEST_F(InterpreterTest,
+       ModifyGraphWithDelegateValidatesActiveSubgraphsBeforeDelegation) {
+  AddSubgraphs(2);
+
+  std::vector<int> prepared_subgraphs;
+  TfLiteDelegate delegate = TfLiteDelegateCreate();
+  delegate.data_ = &prepared_subgraphs;
+  delegate.Prepare = [](TfLiteContext* context,
+                        TfLiteDelegate* delegate) -> TfLiteStatus {
+    auto* prepared_subgraphs = static_cast<std::vector<int>*>(delegate->data_);
+    prepared_subgraphs->push_back(
+        reinterpret_cast<Subgraph*>(context->impl_)->GetSubgraphIndex());
+    return kTfLiteOk;
+  };
+
+  EXPECT_NE(interpreter_->ModifyGraphWithDelegate(
+                &delegate, /*active_subgraph_indices=*/{0, 3}),
+            kTfLiteOk);
+  EXPECT_THAT(prepared_subgraphs, IsEmpty());
 }
 
 struct TestExternalContext : public TfLiteExternalContext {

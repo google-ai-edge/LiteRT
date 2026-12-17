@@ -22,12 +22,12 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
-#include "litert/c/options/litert_mediatek_options.h"
 #include "litert/cc/internal/litert_compiled_model_next.h"
 #include "litert/cc/internal/litert_tflite_error_status_builder.h"
 #include "litert/cc/litert_common.h"
@@ -49,6 +49,10 @@ limitations under the License.
 #include "litert/core/util/perfetto_profiling.h"
 #include "litert/runtime/compiled_model.h"
 #include "litert/tools/flags/options_parser_registry.h"
+#include "litert/tools/flags/vendors/google_tensor_flags.h"
+#include "litert/tools/flags/vendors/mediatek_flags.h"
+#include "litert/tools/flags/vendors/qualcomm_flags.h"
+#include "litert/tools/partition_report.h"
 #include "tflite/c/c_api_types.h"
 #include "tflite/c/common.h"
 #include "tflite/interpreter.h"
@@ -57,8 +61,8 @@ namespace litert::benchmark {
 namespace {
 using ::litert::CompiledModelNext;
 using ::litert::Options;
-using ::litert::RuntimeOptions;
 using ::litert::TensorBuffer;
+using ::litert::tools::GeneratePartitionReport;
 
 HwAcceleratorSet GetRequestedHardwareAccelerators(
     const BenchmarkParams& params) {
@@ -76,7 +80,32 @@ HwAcceleratorSet GetRequestedHardwareAccelerators(
   return hardware_accelerators;
 }
 
-Options CreateCompiledModelOptions(const BenchmarkParams& params) {
+}  // namespace
+
+void SetBenchmarkNpuFlagDefaults() {
+  // Qualcomm.
+  absl::SetFlag(&FLAGS_qualcomm_log_level,
+                qualcomm::QualcommOptions::LogLevel::kOff);
+  absl::SetFlag(&FLAGS_qualcomm_htp_performance_mode,
+                qualcomm::QualcommOptions::HtpPerformanceMode::kBurst);
+  absl::SetFlag(&FLAGS_qualcomm_use_fold_relu, false);
+  absl::SetFlag(&FLAGS_qualcomm_use_conv_hmx, true);
+  absl::SetFlag(
+      &FLAGS_qualcomm_optimization_level,
+      qualcomm::QualcommOptions::OptimizationLevel::kOptimizeForInferenceO3);
+
+  // MediaTek.
+  absl::SetFlag(&FLAGS_mediatek_performance_mode_type,
+                mediatek::MediatekOptions::PerformanceMode::kTurboBoost);
+  absl::SetFlag(&FLAGS_mediatek_enable_l1_cache_optimizations, true);
+
+  // Google Tensor.
+  absl::SetFlag(&FLAGS_google_tensor_performance_mode,
+                google_tensor::GoogleTensorOptions::PerformanceMode::kBurst);
+}
+
+Options BenchmarkLiteRtModel::CreateCompiledModelOptions(
+    const BenchmarkParams& params) {
   auto use_gpu = params.Get<bool>("use_gpu");
   auto use_npu = params.Get<bool>("use_npu");
   auto use_cpu = params.Get<bool>("use_cpu");
@@ -88,6 +117,23 @@ Options CreateCompiledModelOptions(const BenchmarkParams& params) {
   auto num_threads = params.Get<int>("num_threads");
   auto enable_weight_sharing = params.Get<bool>("enable_weight_sharing");
   auto convert_weights_on_gpu = params.Get<bool>("convert_weights_on_gpu");
+  auto gpu_serialization_dir =
+      params.Get<std::string>("gpu_serialization_dir");
+  auto gpu_model_cache_key =
+      params.Get<std::string>("gpu_model_cache_key");
+  auto gpu_serialize_external_tensors =
+      params.Get<bool>("gpu_serialize_external_tensors");
+  auto gpu_prefer_texture_weights =
+      params.Get<bool>("gpu_prefer_texture_weights");
+  auto gpu_wait_for_weights_conversion_complete =
+      params.Get<bool>("gpu_wait_for_weights_conversion_complete");
+  auto gpu_cache_compiled_programs_only =
+      params.Get<bool>("gpu_cache_compiled_programs_only");
+  auto gpu_madvise_original_shared_tensors =
+      params.Get<bool>("gpu_madvise_original_shared_tensors");
+  auto gpu_use_ir_model = params.Get<std::string>("gpu_use_ir_model");
+  auto xnnpack_weight_cache_file_path =
+      params.Get<std::string>("xnnpack_weight_cache_file_path");
   auto mediatek_nerun_pilot_version =
       params.Get<std::string>("mediatek_nerun_pilot_version");
   LITERT_ASSIGN_OR_ABORT(Options compilation_options,
@@ -104,42 +150,33 @@ Options CreateCompiledModelOptions(const BenchmarkParams& params) {
       GetRequestedHardwareAccelerators(params);
 
   if (use_npu) {
-    // Set default QNN options
-    LITERT_ASSIGN_OR_ABORT(auto& qnn_opts,
-                           compilation_options.GetQualcommOptions());
-    qnn_opts.SetLogLevel(litert::qualcomm::QualcommOptions::LogLevel::kOff);
-    qnn_opts.SetHtpPerformanceMode(
-        litert::qualcomm::QualcommOptions::HtpPerformanceMode::kBurst);
-    qnn_opts.SetUseFoldReLU(false);
-    qnn_opts.SetUseConvHMX(true);
-    qnn_opts.SetOptimizationLevel(
-        litert::qualcomm::QualcommOptions::OptimizationLevel::
-            kOptimizeForInferenceO3);
-
-    // Set default MTK options
-    LITERT_ASSIGN_OR_ABORT(auto& mtk_opts,
-                           compilation_options.GetMediatekOptions());
-    if (mediatek_nerun_pilot_version == "version9") {
-      mtk_opts.SetNeronSDKVersionType(
-          litert::mediatek::MediatekOptions::NeronSDKVersion::kVersion9);
-    }
-    mtk_opts.SetPerformanceMode(
-        litert::mediatek::MediatekOptions::PerformanceMode::kTurboBoost);
-    mtk_opts.SetEnableL1CacheOptimizations(true);
-
-    // Google Tensor options
-    LITERT_ASSIGN_OR_ABORT(auto& google_tensor_opts,
-                           compilation_options.GetGoogleTensorOptions());
-    google_tensor_opts.SetPerformanceMode(
-        google_tensor::GoogleTensorOptions::PerformanceMode::kBurst);
-
-    // Parser user provided NPU options
+    // NPU vendor options are built from the vendor flags only, as in
+    // run_model. Benchmark-specific defaults (burst mode, logging off, ...) are
+    // applied to the flags themselves by SetBenchmarkNpuFlagDefaults() before
+    // the command line is parsed, so explicitly passed flags always win.
     auto status = tools::OptionsParserRegistry::GetInstance().RunAllParsers(
         compilation_options);
     if (!status) {
       LITERT_LOG(LITERT_ERROR, "Failed to run options parsers: %s",
                  status.Error().Message().c_str());
       std::abort();
+    }
+
+    // Legacy `--mediatek_nerun_pilot_version` benchmark flag. It is applied
+    // after the vendor flags so that it keeps working, and therefore takes
+    // precedence over `--mediatek_sdk_version_type`, which should be preferred.
+    if (mediatek_nerun_pilot_version == "version9") {
+      LITERT_ASSIGN_OR_ABORT(
+          auto& mtk_opts,
+          compilation_options.GetOptions<litert::mediatek::MediatekOptions>());
+      mtk_opts.SetNeronSDKVersionType(
+          litert::mediatek::MediatekOptions::NeronSDKVersion::kVersion9);
+    } else if (mediatek_nerun_pilot_version == "version10") {
+      LITERT_ASSIGN_OR_ABORT(
+          auto& mtk_opts,
+          compilation_options.GetOptions<litert::mediatek::MediatekOptions>());
+      mtk_opts.SetNeronSDKVersionType(
+          litert::mediatek::MediatekOptions::NeronSDKVersion::kVersion10);
     }
   }
 
@@ -152,6 +189,8 @@ Options CreateCompiledModelOptions(const BenchmarkParams& params) {
       gpu_options.SetBackend(GpuOptions::Backend::kWebGpu);
     } else if (gpu_backend == "opengl" || gpu_backend == "gl") {
       gpu_options.SetBackend(GpuOptions::Backend::kOpenGl);
+    } else if (gpu_backend == "opencl" || gpu_backend == "cl") {
+      gpu_options.SetBackend(GpuOptions::Backend::kOpenCl);
     }
     if (gpu_precision == "fp32") {
       gpu_options.SetPrecision(GpuOptions::Precision::kFp32);
@@ -173,6 +212,37 @@ Options CreateCompiledModelOptions(const BenchmarkParams& params) {
     if (convert_weights_on_gpu) {
       gpu_options.SetConvertWeightsOnGpu(true);
     }
+    if (!gpu_serialization_dir.empty()) {
+      gpu_options.SetSerializationDir(gpu_serialization_dir.c_str());
+    }
+    if (!gpu_model_cache_key.empty()) {
+      gpu_options.SetModelCacheKey(gpu_model_cache_key.c_str());
+    }
+    if (!gpu_serialization_dir.empty() && !gpu_model_cache_key.empty()) {
+      gpu_options.SetSerializeProgramCache(true);
+    }
+    if (gpu_serialize_external_tensors) {
+      gpu_options.SetSerializeExternalTensors(true);
+    }
+    if (gpu_prefer_texture_weights) {
+      gpu_options.SetPreferTextureWeights(true);
+    }
+    if (gpu_wait_for_weights_conversion_complete) {
+      gpu_options.WaitForWeightsConversionComplete(true);
+    }
+    if (gpu_cache_compiled_programs_only) {
+      gpu_options.CacheCompiledProgramsOnly(true);
+    }
+    if (gpu_use_ir_model == "true" || gpu_use_ir_model == "1") {
+      gpu_options.SetUseIrModel(true);
+    } else if (gpu_use_ir_model == "false" || gpu_use_ir_model == "0") {
+      gpu_options.SetUseIrModel(false);
+    } else if (!gpu_use_ir_model.empty() && gpu_use_ir_model != "default") {
+      LITERT_LOG(LITERT_ERROR, "Invalid gpu_use_ir_model: %s",
+                 gpu_use_ir_model.c_str());
+    }
+    gpu_options.SetMadviseOriginalSharedTensors(
+        gpu_madvise_original_shared_tensors);
 
     auto use_profiler = params.Get<bool>("use_profiler");
     if (use_profiler) {
@@ -181,10 +251,26 @@ Options CreateCompiledModelOptions(const BenchmarkParams& params) {
   }
 
   if (hardware_accelerators & HwAccelerators::kCpu) {
-    if (num_threads > 0) {
+    const bool has_xnnpack_weight_cache_file_path =
+        !xnnpack_weight_cache_file_path.empty();
+    if (num_threads > 0 || has_xnnpack_weight_cache_file_path) {
+      auto abort_on_error = [](Expected<void> result, const char* option_name) {
+        if (!result.HasValue()) {
+          LITERT_LOG(LITERT_ERROR, "Failed to set %s: %s", option_name,
+                     result.Error().Message().c_str());
+          std::abort();
+        }
+      };
       LITERT_ASSIGN_OR_ABORT(auto& cpu_options,
                              compilation_options.GetCpuOptions());
-      cpu_options.SetNumThreads(num_threads);
+      if (num_threads > 0) {
+        abort_on_error(cpu_options.SetNumThreads(num_threads), "num_threads");
+      }
+      if (has_xnnpack_weight_cache_file_path) {
+        abort_on_error(cpu_options.SetXNNPackWeightCachePath(
+                           xnnpack_weight_cache_file_path.c_str()),
+                       "xnnpack_weight_cache_file_path");
+      }
     }
   }
 
@@ -198,6 +284,8 @@ Options CreateCompiledModelOptions(const BenchmarkParams& params) {
 
   return compilation_options;
 }
+
+namespace {
 
 litert::Expected<Environment> CreateDefaultEnvironment(
     const BenchmarkParams& params) {
@@ -326,6 +414,11 @@ TfLiteStatus BenchmarkLiteRtModel::Init() {
   LITERT_ASSIGN_OR_RETURN(interpreter_, GetInterpreter(compiled_model_ptr),
                           AsTfLiteStatus(_ << "Failed to get interpreter."));
 
+  if (params_.Get<bool>("print_partition_report")) {
+    const std::string report = GeneratePartitionReport(*interpreter_);
+    LITERT_LOG(LITERT_INFO, "\n%s", report.c_str());
+  }
+
   if (!params_.Get<std::string>("model_runtime_info_output_file").empty()) {
     model_runtime_info_listener_ =
         std::make_unique<ModelRuntimeInfoListener>(interpreter_);
@@ -337,18 +430,21 @@ TfLiteStatus BenchmarkLiteRtModel::Init() {
     LITERT_ASSIGN_OR_ABORT(profiler_, compiled_model_->GetProfiler());
     profiler_.StartProfiling();
   }
+  LITERT_ASSIGN_OR_RETURN(
+      std::string signature, GetCurrentSignatureKey(),
+      AsTfLiteStatus(_ << "Failed to get current signature key."));
+
   log_output_ = std::make_unique<BenchmarkLoggingListener>([this]() {
     if (profiler_) {
-      auto res = profiler_.GetProfileSummary(compiled_model_->Get());
+      auto res = profiler_.GetProfileSummary();
       if (res.HasValue()) {
         return res.Value();
       }
     }
     return std::string("");
   });
+  log_output_->SetBenchmarkSubgraph(signature);
   AddListener(log_output_.get());
-
-  auto signature = params_.Get<std::string>("signature_to_run_for");
   LITERT_ASSIGN_OR_RETURN(
       auto input_buffers_result, compiled_model_->CreateInputBuffers(signature),
       AsTfLiteStatus(_ << "Failed to create input buffer."));
@@ -402,4 +498,93 @@ TfLiteStatus BenchmarkLiteRtModel::PrepareInputData() {
   }
   return kTfLiteOk;
 }
+
+namespace {
+
+// Assumes each registered accelerator sets a single hardware bit in
+// LiteRtHwAcceleratorSet (as all current accelerators do). If a multi-backend
+// accelerator sets multiple bits in the future, logs a warning and skips it
+// until per-backend attribution is supported.
+bool MatchesHardwareCategory(
+    const CompiledModel::AcceleratorDelegationMetrics& acc,
+    LiteRtHwAccelerators category) {
+  const LiteRtHwAcceleratorSet hw = acc.hardware_type;
+  if (hw > 0 && (hw & (hw - 1)) != 0) {
+    LITERT_LOG(
+        LITERT_WARNING,
+        "Accelerator '%s' reports multiple hardware types (0x%x); "
+        "per-backend delegation metrics are not supported for multi-backend "
+        "accelerators.",
+        acc.accelerator_name.c_str(), hw);
+    return false;
+  }
+  return hw == category;
+}
+
+int SumDelegatedNodeCount(const CompiledModel::DelegationMetrics& metrics,
+                          LiteRtHwAccelerators hardware_type) {
+  int count = 0;
+  for (const auto& acc : metrics.accelerators) {
+    if (MatchesHardwareCategory(acc, hardware_type)) {
+      count += acc.delegated_node_count;
+    }
+  }
+  return count;
+}
+
+int SumPartitionCount(const CompiledModel::DelegationMetrics& metrics,
+                      LiteRtHwAccelerators hardware_type) {
+  int count = 0;
+  for (const auto& acc : metrics.accelerators) {
+    if (MatchesHardwareCategory(acc, hardware_type)) {
+      count += acc.partition_count;
+    }
+  }
+  return count;
+}
+
+}  // namespace
+
+int BenchmarkLiteRtModel::TotalNodeCount() const {
+  if (!compiled_model_) return 0;
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  return metrics ? metrics->total_node_count : 0;
+}
+
+int BenchmarkLiteRtModel::NpuDelegatedNodeCount() const {
+  if (!compiled_model_) return 0;
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  return metrics ? SumDelegatedNodeCount(*metrics, kLiteRtHwAcceleratorNpu) : 0;
+}
+
+int BenchmarkLiteRtModel::NpuPartitionCount() const {
+  if (!compiled_model_) return 0;
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  return metrics ? SumPartitionCount(*metrics, kLiteRtHwAcceleratorNpu) : 0;
+}
+
+int BenchmarkLiteRtModel::GpuDelegatedNodeCount() const {
+  if (!compiled_model_) return 0;
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  return metrics ? SumDelegatedNodeCount(*metrics, kLiteRtHwAcceleratorGpu) : 0;
+}
+
+int BenchmarkLiteRtModel::GpuPartitionCount() const {
+  if (!compiled_model_) return 0;
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  return metrics ? SumPartitionCount(*metrics, kLiteRtHwAcceleratorGpu) : 0;
+}
+
+int BenchmarkLiteRtModel::CpuDelegatedNodeCount() const {
+  if (!compiled_model_) return 0;
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  return metrics ? SumDelegatedNodeCount(*metrics, kLiteRtHwAcceleratorCpu) : 0;
+}
+
+int BenchmarkLiteRtModel::CpuPartitionCount() const {
+  if (!compiled_model_) return 0;
+  auto metrics = compiled_model_->GetDelegationMetrics();
+  return metrics ? SumPartitionCount(*metrics, kLiteRtHwAcceleratorCpu) : 0;
+}
+
 }  // namespace litert::benchmark

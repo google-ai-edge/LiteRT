@@ -16,17 +16,16 @@
 cmake_minimum_required(VERSION 3.20)
 
 set(LITERT_CC_INTERNAL_HEADERS
-    litert_builder.h
     litert_c_types_printing.h
     litert_context_wrapper.h
     litert_compiled_model_next.h
     litert_consts.h
     litert_detail.h
     litert_dispatch_delegate.h
+    litert_dispatch_delegate_vendor_options.h
     litert_extended_model.h
     litert_handle.h
     litert_logging.h
-    litert_matchers.h
     litert_model_predicates.h
     litert_numerics.h
     litert_op_options.h
@@ -34,12 +33,12 @@ set(LITERT_CC_INTERNAL_HEADERS
     litert_options_wrapper.h
     litert_platform_support.h
     litert_rng.h
-    litert_runtime_builtin.h
     litert_runtime_proxy.h
     litert_shared_library.h
     litert_shared_library_windows.h
     litert_source_location.h
     litert_tensor_buffer_utils.h
+    litert_tfl_types.h
     litert_tflite_error_status_builder.h
     scoped_file.h
     scoped_file_posix.h
@@ -85,7 +84,6 @@ target_include_directories(litert_cc_internal
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
         $<BUILD_INTERFACE:${TFLITE_SOURCE_DIR}>
 )
 
@@ -111,7 +109,6 @@ target_include_directories(litert_cc_internal_extra
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../..>
-        $<BUILD_INTERFACE:${TENSORFLOW_SOURCE_DIR}>
         $<BUILD_INTERFACE:${TFLITE_SOURCE_DIR}>
 )
 

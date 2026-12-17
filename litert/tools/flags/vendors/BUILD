@@ -46,27 +46,6 @@ cc_library(
     alwayslink = 1,
 )
 
-cc_library(
-    name = "qualcomm_flags_with_dynamic_runtime",
-    srcs = ["qualcomm_flags.cc"],
-    hdrs = ["qualcomm_flags.h"],
-    copts = [
-        "-DINCLUDE_QUALCOMM_COMPILE_FLAGS",
-        "-DINCLUDE_QUALCOMM_RUNTIME_FLAGS",
-    ],
-    deps = [
-        "//litert/cc:litert_api_with_dynamic_runtime",
-        "//litert/cc:litert_expected",
-        "//litert/cc:litert_macros",
-        "//litert/tools/flags:flag_types",
-        "//litert/tools/flags:options_parser_registry_dynamic_runtime",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-    alwayslink = 1,
-)
-
 cc_test(
     name = "qualcomm_flags_test",
     srcs = ["qualcomm_flags_test.cc"],
@@ -77,8 +56,10 @@ cc_test(
     deps = [
         ":qualcomm_flags",
         "//litert/c/options:litert_qualcomm_options",
+        "//litert/cc:litert_environment",
         "//litert/cc:litert_expected",
         "//litert/cc/options:litert_qualcomm_options",
+        "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
@@ -90,7 +71,7 @@ cc_library(
     name = "google_tensor_flags",
     srcs = ["google_tensor_flags.cc"],
     hdrs = ["google_tensor_flags.h"],
-    copts = [
+    copts = commandline_flag_copts() + [
         "-DINCLUDE_GOOGLE_TENSOR_COMPILE_FLAGS",
         "-DINCLUDE_GOOGLE_TENSOR_RUNTIME_FLAGS",
     ],
@@ -107,29 +88,10 @@ cc_library(
     alwayslink = 1,
 )
 
-cc_library(
-    name = "google_tensor_flags_with_dynamic_runtime",
-    srcs = ["google_tensor_flags.cc"],
-    hdrs = ["google_tensor_flags.h"],
-    copts = [
-        "-DINCLUDE_GOOGLE_TENSOR_COMPILE_FLAGS",
-        "-DINCLUDE_GOOGLE_TENSOR_RUNTIME_FLAGS",
-    ],
-    deps = [
-        "//litert/cc:litert_api_with_dynamic_runtime",
-        "//litert/cc:litert_expected",
-        "//litert/cc:litert_macros",
-        "//litert/tools/flags:options_parser_registry_dynamic_runtime",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-    alwayslink = 1,
-)
-
 cc_test(
     name = "google_tensor_flags_test",
     srcs = ["google_tensor_flags_test.cc"],
-    copts = [
+    copts = commandline_flag_copts() + [
         "-DINCLUDE_GOOGLE_TENSOR_COMPILE_FLAGS",
         "-DINCLUDE_GOOGLE_TENSOR_RUNTIME_FLAGS",
     ],
@@ -137,6 +99,7 @@ cc_test(
         ":google_tensor_flags",
         "//litert/c/options:litert_google_tensor_options",
         "//litert/c/options:litert_google_tensor_options_type",
+        "//litert/cc:litert_environment",
         "//litert/cc:litert_expected",
         "//litert/cc/options:litert_google_tensor_options",
         "@com_google_absl//absl/flags:flag",
@@ -168,25 +131,6 @@ cc_library(
     alwayslink = 1,
 )
 
-cc_library(
-    name = "mediatek_flags_with_dynamic_runtime",
-    srcs = ["mediatek_flags.cc"],
-    hdrs = ["mediatek_flags.h"],
-    copts = [
-        "-DINCLUDE_MEDIATEK_COMPILE_FLAGS",
-        "-DINCLUDE_MEDIATEK_RUNTIME_FLAGS",
-    ],
-    deps = [
-        "//litert/cc:litert_api_with_dynamic_runtime",
-        "//litert/cc:litert_expected",
-        "//litert/cc:litert_macros",
-        "//litert/tools/flags:options_parser_registry_dynamic_runtime",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-    alwayslink = 1,
-)
-
 cc_test(
     name = "mediatek_flags_test",
     srcs = ["mediatek_flags_test.cc"],
@@ -197,6 +141,7 @@ cc_test(
     deps = [
         ":mediatek_flags",
         "//litert/c/options:litert_mediatek_options",
+        "//litert/cc:litert_environment",
         "//litert/cc:litert_expected",
         "//litert/cc/options:litert_mediatek_options",
         "@com_google_absl//absl/flags:flag",
@@ -231,28 +176,6 @@ cc_library(
     alwayslink = 1,
 )
 
-cc_library(
-    name = "intel_openvino_flags_with_dynamic_runtime",
-    srcs = ["intel_openvino_flags.cc"],
-    hdrs = ["intel_openvino_flags.h"],
-    copts = [
-        "-DINCLUDE_INTEL_OPENVINO_COMPILE_FLAGS",
-        "-DINCLUDE_INTEL_OPENVINO_RUNTIME_FLAGS",
-    ],
-    deps = [
-        "//litert/c/internal:litert_logging",
-        "//litert/cc:litert_api_with_dynamic_runtime",
-        "//litert/cc:litert_expected",
-        "//litert/cc:litert_macros",
-        "//litert/cc/options:litert_intel_openvino_options",
-        "//litert/tools/flags:options_parser_registry_dynamic_runtime",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-    alwayslink = 1,
-)
-
 cc_test(
     name = "intel_openvino_flags_test",
     srcs = ["intel_openvino_flags_test.cc"],
@@ -263,6 +186,7 @@ cc_test(
     deps = [
         ":intel_openvino_flags",
         "//litert/c/options:litert_intel_openvino_options",
+        "//litert/cc:litert_environment",
         "//litert/cc:litert_expected",
         "//litert/cc/options:litert_intel_openvino_options",
         "//litert/test:matchers",
@@ -278,7 +202,7 @@ cc_library(
     name = "samsung_flags",
     srcs = ["samsung_flags.cc"],
     hdrs = ["samsung_flags.h"],
-    copts = [
+    copts = commandline_flag_copts() + [
         "-DINCLUDE_SAMSUNG_COMPILE_FLAGS",
         "-DINCLUDE_SAMSUNG_RUNTIME_FLAGS",
     ],
@@ -295,21 +219,79 @@ cc_library(
     alwayslink = 1,
 )
 
+# ARM VULKAN ML ###############################################################################
+
 cc_library(
-    name = "samsung_flags_with_dynamic_runtime",
-    srcs = ["samsung_flags.cc"],
-    hdrs = ["samsung_flags.h"],
-    copts = [
-        "-DINCLUDE_SAMSUNG_COMPILE_FLAGS",
-        "-DINCLUDE_SAMSUNG_RUNTIME_FLAGS",
-    ],
+    name = "arm_vulkan_ml_flags",
+    srcs = ["arm_vulkan_ml_flags.cc"],
+    hdrs = ["arm_vulkan_ml_flags.h"],
+    copts = commandline_flag_copts(),
     deps = [
-        "//litert/cc:litert_api_with_dynamic_runtime",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
-        "//litert/tools/flags:options_parser_registry_dynamic_runtime",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_arm_vulkan_ml_options",
+        "//litert/tools/flags:options_parser_registry",
         "@com_google_absl//absl/flags:flag",
+    ],
+    alwayslink = 1,
+)
+
+cc_test(
+    name = "arm_vulkan_ml_flags_test",
+    srcs = ["arm_vulkan_ml_flags_test.cc"],
+    deps = [
+        ":arm_vulkan_ml_flags",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_arm_vulkan_ml_options",
+        "//litert/test:matchers",
+        "//litert/tools/flags:options_parser_registry",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:reflection",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# APPLE COREAI ################################################################################
+
+cc_library(
+    name = "apple_coreai_flags",
+    srcs = ["apple_coreai_flags.cc"],
+    hdrs = ["apple_coreai_flags.h"],
+    copts = commandline_flag_copts(),
+    visibility = [
+        # copybara:uncomment_begin(oss litert_lm)
+        # "//litert:litert_internal_users",
+        # copybara:uncomment_end_and_comment_begin
+        # LiteRT-LM, a separate repository in open source, depends on it.
+        "//visibility:public",
+        # copybara:comment_end
+    ],
+    deps = [
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_apple_coreai_options",
+        "//litert/tools/flags:options_parser_registry",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
     alwayslink = 1,
+)
+
+cc_test(
+    name = "apple_coreai_flags_test",
+    srcs = ["apple_coreai_flags_test.cc"],
+    deps = [
+        ":apple_coreai_flags",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_apple_coreai_options",
+        "//litert/test:matchers",
+        "//litert/tools/flags:options_parser_registry",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:marshalling",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
 )

@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load(
     "@org_tensorflow//tensorflow:tensorflow.bzl",
     "tf_custom_op_library",
@@ -8,7 +23,7 @@ load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension", "
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tflite:build_def.bzl", "tf_to_tflite", "tflite_copts")
+load("//tflite:build_def.bzl", "tflite_copts")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -21,60 +36,11 @@ exports_files(glob([
     "*.pbtxt",
 ]))
 
-tf_to_tflite(
-    name = "permute_float",
-    src = "permute.pbtxt",
-    out = "permute_float.tflite",
-    options = [
-        "--input_arrays=input",
-        "--output_arrays=output",
-    ],
-)
-
-tf_to_tflite(
-    name = "permute_uint8",
-    src = "permute.pbtxt",
-    out = "permute_uint8.tflite",
-    options = [
-        "--input_arrays=input",
-        "--output_arrays=output",
-        "--inference_type=QUANTIZED_UINT8",
-        "--std_dev_values=1",
-        "--mean_values=0",
-        "--default_ranges_min=0",
-        "--default_ranges_max=255",
-    ],
-)
-
-tf_to_tflite(
-    name = "gather_string",
-    src = "gather.pbtxt",
-    out = "gather_string.tflite",
-    options = [
-        "--input_arrays=input,indices",
-        "--output_arrays=output",
-    ],
-)
-
-tf_to_tflite(
-    name = "gather_string_0d",
-    src = "gather_0d.pbtxt",
-    out = "gather_string_0d.tflite",
-    options = [
-        "--input_arrays=input,indices",
-        "--output_arrays=output",
-    ],
-)
-
 filegroup(
     name = "interpreter_test_data",
     srcs = [
         "pc_conv.bin",
         "two_signatures.tflite",
-        ":gather_string",
-        ":gather_string_0d",
-        ":permute_float",
-        ":permute_uint8",
     ],
     visibility = ["@org_tensorflow//tensorflow:__subpackages__"],
 )
@@ -86,6 +52,7 @@ cc_library(
     visibility = ["//visibility:private"],
     deps = [
         "//tflite/core/c:common",
+        "@com_google_absl//absl/base:core_headers",
     ],
     alwayslink = 1,
 )

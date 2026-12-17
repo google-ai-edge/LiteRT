@@ -28,7 +28,14 @@ from setuptools.command.build_py import build_py as _build_py  # pylint: disable
 
 PACKAGE_NAME = os.environ['PROJECT_NAME']
 PACKAGE_VERSION = os.environ['PACKAGE_VERSION']
-DOCLINES = __doc__.split('\n')
+DOCLINES = (__doc__ or '').split('\n')
+_SDK_SUFFIX = '-nightly' if PACKAGE_NAME.endswith('_nightly') else ''
+
+
+def _sdk_req(vendor: str, marker: str = '') -> str:
+  req = f'ai-edge-litert-sdk-{vendor}{_SDK_SUFFIX}=={PACKAGE_VERSION}'
+  return f'{req}; {marker}' if marker else req
+
 
 EXECUTABLE_FILENAMES = [
     'tools/apply_plugin_main.exe'
@@ -37,10 +44,26 @@ EXECUTABLE_FILENAMES = [
 ]
 
 
+# Import prefixes of the exported sources and their replacements in the package.
+_IMPORT_REPLACEMENTS = (
+    ('from litert.python', 'from ai_edge_litert'),
+    # The Apple CoreAI AOT compiler's modules outside litert/python/ (see
+    # wheel_builder.py).
+    ('from litert.vendors.', 'from ai_edge_litert.vendors.'),
+    # In OSS Bazel, the Apple CoreAI sources get the TFLite schema from
+    # //tflite/python:schema_py.
+    (
+        'from tflite.python import schema_py_generated',
+        'from ai_edge_litert import schema_py_generated',
+    ),
+)
+
+
 # This extension does the following:
-# 1. Update import statements in .py files to replace 'from litert.python' with
-# 'from ai_edge_litert'.
-# 2. Set execute permission for executable files.
+# 1. Add the py.typed marker file to the package.
+# 2. Update import statements in .py files to replace 'from litert.python' with
+# 'from ai_edge_litert' (see _IMPORT_REPLACEMENTS).
+# 3. Set execute permission for executable files.
 class CustomBuildPy(_build_py):
   """Command to replace import statements."""
 
@@ -52,9 +75,15 @@ class CustomBuildPy(_build_py):
       return
 
     target_dir = self.build_lib
+
+    # Mark the package as typed (PEP 561) so that type checkers use its type
+    # hints.
+    with open(os.path.join(target_dir, 'ai_edge_litert', 'py.typed'), 'w'):
+      pass
+
     self.announce(
-        f"Scanning for .py files in {target_dir} to replace 'from"
-        " litert.python' with 'from ai_edge_litert'.",
+        f'Scanning for .py files in {target_dir} to replace the import'
+        ' prefixes in _IMPORT_REPLACEMENTS.',
         level=1,
     )
 
@@ -67,15 +96,14 @@ class CustomBuildPy(_build_py):
             with open(filepath, 'r', encoding='utf-8') as f:
               content = f.read()
 
-            if 'from litert.python' in content:
-              new_content = content.replace(
-                  'from litert.python', 'from ai_edge_litert'
-              )
-              if content != new_content:
-                with open(filepath, 'w', encoding='utf-8') as f:
-                  f.write(new_content)
-                self.announce(f'Replaced imports in: {filepath}', level=1)
-                modified_count += 1
+            new_content = content
+            for old, new in _IMPORT_REPLACEMENTS:
+              new_content = new_content.replace(old, new)
+            if content != new_content:
+              with open(filepath, 'w', encoding='utf-8') as f:
+                f.write(new_content)
+              self.announce(f'Replaced imports in: {filepath}', level=1)
+              modified_count += 1
 
           except Exception as e:  # pylint: disable=broad-exception-caught
             self.warn(
@@ -88,8 +116,8 @@ class CustomBuildPy(_build_py):
       )
     else:
       self.announce(
-          "No files were modified as 'from litert.python' was not found or"
-          ' files were already compliant.',
+          'No files were modified: no import prefixes in'
+          ' _IMPORT_REPLACEMENTS were found.',
           level=1,
       )
 
@@ -148,10 +176,9 @@ setuptools.setup(
     description=DOCLINES[0],
     long_description='\n'.join(DOCLINES[2:]),
     long_description_content_type='text/plain',
-    url='https://www.tensorflow.org/lite/',
+    url='https://developers.google.com/edge/litert',
     author='Google AI Edge Authors',
-    author_email='packages@tensorflow.org',
-    license='Apache 2.0',
+    license_files=('LICENSE',),
     include_package_data=True,
     has_ext_modules=lambda: True,
     keywords='litert tflite tensorflow tensor machine learning',
@@ -162,10 +189,10 @@ setuptools.setup(
         'Intended Audience :: Science/Research',
         'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
         'Topic :: Scientific/Engineering',
         'Topic :: Scientific/Engineering :: Mathematics',
         'Topic :: Scientific/Engineering :: Artificial Intelligence',
@@ -173,6 +200,7 @@ setuptools.setup(
         'Topic :: Software Development :: Libraries',
         'Topic :: Software Development :: Libraries :: Python Modules',
     ],
+    python_requires='>=3.11',
     packages=setuptools.find_packages(exclude=[]),
     package_dir={'': '.'},
     package_data={
@@ -195,26 +223,50 @@ setuptools.setup(
         # and OpenCV-Python requirement.
         'tqdm',
         'typing-extensions',
-        # TODO(b/445163709): remove this once litert_lm has a pypi package.
         'protobuf',
+        'ml_dtypes',
     ],
     extras_require={
-        'npu-intel': [
-            # TODO(weiyiw): Update to non-nightly
-            # (ai-edge-litert-sdk-intel~=0.2.0) once it is released.
-            'ai-edge-litert-sdk-intel-nightly',
+        'npu-intel': [_sdk_req('intel')],
+        'npu-qualcomm': [_sdk_req('qualcomm')],
+        'npu-mediatek': [_sdk_req('mediatek')],
+        'npu-google-tensor': [_sdk_req('google-tensor')],
+        # The hosts and Python versions with `coreai-core` wheels.
+        'npu-apple-coreai': [
+            _sdk_req(
+                'apple-coreai',
+                '((sys_platform == "darwin" and platform_machine == "arm64") or'
+                ' (sys_platform == "linux" and platform_machine == "x86_64"))'
+                ' and python_version >= "3.11"',
+            )
         ],
         'npu-sdk': [
-            # TODO(weiyiw): Update to non-nightly
-            # (ai-edge-litert-sdk-intel~=0.2.0) once it is released.
-            'ai-edge-litert-sdk-intel-nightly',
-            'ai-edge-litert-sdk-qualcomm~=0.2.0',
-            'ai-edge-litert-sdk-mediatek~=0.2.0',
+            _sdk_req(
+                'intel',
+                '(sys_platform == "linux" or sys_platform == "win32") and'
+                ' (platform_machine == "x86_64" or platform_machine =='
+                ' "AMD64")',
+            ),
+            _sdk_req(
+                'qualcomm',
+                '(sys_platform == "linux" and (platform_machine == "x86_64"'
+                ' or platform_machine == "aarch64" or platform_machine =='
+                ' "arm64")) or (sys_platform == "win32" and platform_machine'
+                ' == "ARM64")',
+            ),
+            _sdk_req(
+                'mediatek',
+                'sys_platform == "linux" and platform_machine == "x86_64"',
+            ),
+            _sdk_req(
+                'google-tensor',
+                'sys_platform == "linux" and platform_machine == "x86_64"',
+            ),
         ],
         'model-utils': [
             'lark',
-            'ml_dtypes',
-            'xdsl==0.28.0',
+            # xdsl 0.37.0 and later reject names that model_utils defines.
+            'xdsl>=0.28.0,<0.37.0',
         ],
     },
     entry_points={

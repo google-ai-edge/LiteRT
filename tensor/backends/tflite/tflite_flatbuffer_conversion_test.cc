@@ -15,30 +15,43 @@ limitations under the License.
 
 #include "tensor/backends/tflite/tflite_flatbuffer_conversion.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
+#include "tensor/backends/testing/numerical_test_bridge.h"
+#include "tensor/backends/testing/numerical_test_suite.h"
 #include "tensor/backends/tflite/arithmetic_tflite.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
+#include "tensor/internal/graph_traversal.h"
 #include "tensor/internal/matchers.h"
+#include "tensor/internal/type_id.h"
 #include "tensor/tensor.h"
+#include "tensor/utils/macros.h"
 #include "tensor/utils/matchers.h"
 #include "tflite/c/builtin_op_data.h"
 #include "tflite/core/interpreter_builder.h"
 #include "tflite/core/kernels/register.h"
+#include "tflite/core/subgraph.h"
 #include "tflite/interpreter.h"
 #include "tflite/model_builder.h"
 #include "tflite/schema/mutable/schema_generated.h"
@@ -51,6 +64,7 @@ using ::litert::tensor::IsOk;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::IsNull;
 using ::testing::Lt;
 using ::testing::Not;
@@ -94,6 +108,276 @@ absl::StatusOr<TfLiteTensor&> GetOutputTensor(
     const absl::string_view name, tflite::Interpreter& interpreter) {
   return GetTensor(name, interpreter, interpreter.outputs());
 }
+
+// Limits of TFLite's builtin kernels. The converter writes valid flatbuffers
+// for these graphs, which other TFLite runtimes (e.g. delegates) may run, but
+// the builtin interpreter used by these tests rejects them when it prepares
+// the ops. Each check returns Unimplemented for its limit, so that the tests
+// skip these cases and still fail on any other interpreter error.
+
+// Returns the information of the `index`-th input of `op`.
+absl::StatusOr<const graph::TensorInformation&> GetInputInfo(
+    const graph::Operation& op, size_t index) {
+  if (op.inputs.size() <= index) {
+    return absl::InvalidArgumentError("Missing operation input.");
+  }
+  return graph::GetInfo(op.inputs[index]);
+}
+
+bool IsBlockwise(const graph::TensorInformation& info) {
+  return info.quantization != nullptr &&
+         info.quantization->As<const graph::BlockwiseQuantization>().ok();
+}
+
+template <class Operation>
+bool Is(const graph::Operation& op) {
+  return op.GetTypeId() == internal::TypeId::Get<Operation>();
+}
+
+absl::Status CheckBatchMatMulRhsIsNotSubByte(const graph::Operation& op) {
+  if (!Is<graph::BatchMatMulOperation>(op)) {
+    return absl::OkStatus();
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& rhs,
+                              GetInputInfo(op, 1));
+  if (BitSize(rhs.type) < 8) {
+    return absl::UnimplementedError(
+        "TFLite's builtin BatchMatMul kernel doesn't support int4 and int2 "
+        "right-hand sides.");
+  }
+  return absl::OkStatus();
+}
+
+// The builtin FullyConnected kernel only runs blockwise int4 weights.
+absl::Status CheckFullyConnectedBlockwiseWeightsAreInt4(
+    const graph::Operation& op) {
+  if (!Is<graph::FullyConnectedOperation>(op)) {
+    return absl::OkStatus();
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& weights,
+                              GetInputInfo(op, 1));
+  if (IsBlockwise(weights) && weights.type != Type::kI4) {
+    return absl::UnimplementedError(
+        "TFLite's builtin FullyConnected kernel only supports blockwise int4 "
+        "weights.");
+  }
+  return absl::OkStatus();
+}
+
+// The builtin BatchMatMul kernel doesn't support blockwise quantization.
+absl::Status CheckBatchMatMulRhsIsNotBlockwise(const graph::Operation& op) {
+  if (!Is<graph::BatchMatMulOperation>(op)) {
+    return absl::OkStatus();
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& rhs,
+                              GetInputInfo(op, 1));
+  if (IsBlockwise(rhs)) {
+    return absl::UnimplementedError(
+        "TFLite's builtin BatchMatMul kernel doesn't support blockwise "
+        "quantization.");
+  }
+  return absl::OkStatus();
+}
+
+// Returns whether `info` has zero points that aren't 0.
+bool HasNonZeroZeroPoints(const graph::TensorInformation& info) {
+  if (info.quantization == nullptr) {
+    return false;
+  }
+  if (auto pcq =
+          info.quantization->As<const graph::PerChannelAffineQuantization>();
+      pcq.ok()) {
+    return !pcq->zero_points.IsSymmetric();
+  }
+  if (auto bwq = info.quantization->As<const graph::BlockwiseQuantization>();
+      bwq.ok()) {
+    return !bwq->zero_points.IsSymmetric();
+  }
+  return false;
+}
+
+// The builtin FullyConnected kernels don't support non-zero zero points of
+// blockwise weights.
+absl::Status CheckFullyConnectedBlockwiseWeightsAreSymmetric(
+    const graph::Operation& op) {
+  if (!Is<graph::FullyConnectedOperation>(op)) {
+    return absl::OkStatus();
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& weights,
+                              GetInputInfo(op, 1));
+  if (IsBlockwise(weights) && HasNonZeroZeroPoints(weights)) {
+    return absl::UnimplementedError(
+        "TFLite's builtin FullyConnected kernels don't support non-zero zero "
+        "points of blockwise weights.");
+  }
+  return absl::OkStatus();
+}
+
+// The builtin hybrid FullyConnected kernels (float input, int8, uint8, int4 or
+// int2 weights) and the int4 and int2 kernels don't apply the zero points of
+// the weights.
+absl::Status CheckFullyConnectedZeroPointsAreApplied(
+    const graph::Operation& op) {
+  if (!Is<graph::FullyConnectedOperation>(op)) {
+    return absl::OkStatus();
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& input,
+                              GetInputInfo(op, 0));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& weights,
+                              GetInputInfo(op, 1));
+  const bool is_sub_byte = BitSize(weights.type) < 8;
+  const bool is_hybrid =
+      input.type == Type::kFP32 &&
+      (weights.type == Type::kI8 || weights.type == Type::kU8 || is_sub_byte);
+  if ((is_hybrid || is_sub_byte) && HasNonZeroZeroPoints(weights)) {
+    return absl::UnimplementedError(
+        "TFLite's builtin hybrid, int4 and int2 FullyConnected kernels don't "
+        "support non-zero zero points of the weights.");
+  }
+  return absl::OkStatus();
+}
+
+// The builtin hybrid BatchMatMul kernel (float left-hand side, int8 right-hand
+// side) doesn't support non-zero zero points.
+absl::Status CheckHybridBatchMatMulRhsIsSymmetric(const graph::Operation& op) {
+  if (!Is<graph::BatchMatMulOperation>(op)) {
+    return absl::OkStatus();
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& lhs,
+                              GetInputInfo(op, 0));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& rhs,
+                              GetInputInfo(op, 1));
+  if (lhs.type == Type::kFP32 && rhs.type == Type::kI8 &&
+      HasNonZeroZeroPoints(rhs)) {
+    return absl::UnimplementedError(
+        "TFLite's builtin hybrid BatchMatMul kernel doesn't support non-zero "
+        "zero points.");
+  }
+  return absl::OkStatus();
+}
+
+// The builtin Dequantize kernel doesn't support blockwise quantization.
+absl::Status CheckDequantizeInputIsNotBlockwise(const graph::Operation& op) {
+  if (!Is<graph::DequantizeOperation>(op)) {
+    return absl::OkStatus();
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& input,
+                              GetInputInfo(op, 0));
+  if (IsBlockwise(input)) {
+    return absl::UnimplementedError(
+        "TFLite's builtin Dequantize kernel doesn't support blockwise "
+        "quantization.");
+  }
+  return absl::OkStatus();
+}
+
+// Returns Unimplemented if the builtin interpreter can't run `op`.
+absl::Status CheckBuiltinInterpreterLimits(const graph::Operation& op) {
+  LRT_TENSOR_RETURN_IF_ERROR(CheckFullyConnectedBlockwiseWeightsAreInt4(op));
+  LRT_TENSOR_RETURN_IF_ERROR(
+      CheckFullyConnectedBlockwiseWeightsAreSymmetric(op));
+  LRT_TENSOR_RETURN_IF_ERROR(CheckFullyConnectedZeroPointsAreApplied(op));
+  LRT_TENSOR_RETURN_IF_ERROR(CheckBatchMatMulRhsIsNotSubByte(op));
+  LRT_TENSOR_RETURN_IF_ERROR(CheckBatchMatMulRhsIsNotBlockwise(op));
+  LRT_TENSOR_RETURN_IF_ERROR(CheckHybridBatchMatMulRhsIsSymmetric(op));
+  LRT_TENSOR_RETURN_IF_ERROR(CheckDequantizeInputIsNotBlockwise(op));
+  return absl::OkStatus();
+}
+
+class TfLiteTestBackendBridge : public TestBackendBridge {
+ public:
+  ~TfLiteTestBackendBridge() override = default;
+
+  absl::Status Initialize() override { return absl::OkStatus(); }
+
+  absl::Status BuildGraph(absl::Span<const TensorHandle> inputs,
+                          absl::Span<const TensorHandle> outputs) override {
+    LRT_TENSOR_ASSIGN_OR_RETURN(auto execution_plan, GetExecutionPlan(outputs));
+    for (const auto* op : execution_plan) {
+      LRT_TENSOR_RETURN_IF_ERROR(CheckBuiltinInterpreterLimits(*op));
+    }
+
+    std::vector<TensorHandle> output_handles(outputs.begin(), outputs.end());
+    if (auto subgraph = model_builder_.AddSubgraph(output_handles);
+        !subgraph.ok()) {
+      const absl::Status& s = subgraph.status();
+      if (s.code() == absl::StatusCode::kInvalidArgument &&
+          absl::StrContains(s.message(), "does not implement")) {
+        return absl::UnimplementedError(s.message());
+      }
+      return s;
+    }
+    LRT_TENSOR_ASSIGN_OR_RETURN(model_data_, model_builder_.CreateFlatbuffer());
+    model_ = tflite::FlatBufferModel::BuildFromBuffer(model_data_.data(),
+                                                      model_data_.size());
+    if (model_ == nullptr) {
+      return absl::InternalError("Failed to build TfLite model from buffer");
+    }
+    tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+    auto builder_status =
+        tflite::InterpreterBuilder(*model_, resolver)(&interpreter_);
+    if (builder_status == kTfLiteUnresolvedOps) {
+      return absl::UnimplementedError(
+          "Failed to build TfLite interpreter due to unresolved ops");
+    } else if (builder_status != kTfLiteOk) {
+      return absl::InternalError("Failed to build TfLite interpreter");
+    }
+    auto allocate_status = interpreter_->AllocateTensors();
+    if (allocate_status == kTfLiteUnresolvedOps) {
+      return absl::UnimplementedError(
+          "Failed to allocate TfLite interpreter tensors due to unresolved "
+          "ops");
+    } else if (allocate_status != kTfLiteOk) {
+      return absl::InternalError(
+          "Failed to allocate TfLite interpreter tensors");
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status SetInput(const TensorHandle& tensor,
+                        absl::Span<const std::byte> data) override {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        TfLiteTensor & t, GetInputTensor(tensor.GetName(), *interpreter_));
+    if (t.bytes != data.size()) {
+      return absl::InvalidArgumentError("Input size mismatch");
+    }
+    std::memcpy(t.data.data, data.data(), data.size());
+    return absl::OkStatus();
+  }
+
+  absl::Status Execute() override {
+    if (interpreter_->Invoke() != kTfLiteOk) {
+      return absl::InternalError("Failed to execute TfLite interpreter");
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status GetOutput(const TensorHandle& tensor,
+                         absl::Span<std::byte> data) override {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        TfLiteTensor & t, GetOutputTensor(tensor.GetName(), *interpreter_));
+    if (t.bytes != data.size()) {
+      return absl::InvalidArgumentError("Output size mismatch");
+    }
+    std::memcpy(data.data(), t.data.data, data.size());
+    return absl::OkStatus();
+  }
+
+ private:
+  ModelFactory model_builder_;
+  std::vector<char> model_data_;
+  std::unique_ptr<tflite::FlatBufferModel> model_;
+  std::unique_ptr<tflite::Interpreter> interpreter_;
+};
+
+struct TfLiteTraits {
+  using Tag = TfLiteMixinTag;
+  static std::unique_ptr<TestBackendBridge> CreateBridge() {
+    return std::make_unique<TfLiteTestBackendBridge>();
+  }
+};
+
+INSTANTIATE_TYPED_TEST_SUITE_P(TfLite, NumericalTestSuite, TfLiteTraits);
 
 TEST(SerializationTest, BuildOneSubgraphAndRunIt) {
   {
@@ -274,9 +558,190 @@ TEST(SerializationTest, BuildTwoSignatures) {
               Not(nullptr));
 }
 
+TEST(SerializationTest, SignatureRetainsDisconnectedExplicitInput) {
+  const std::string model_path =
+      testing::TempDir() + "/" +
+      testing::UnitTest::GetInstance()->current_test_info()->name() + ".tflite";
+  ModelFactory model_builder;
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {1}});
+  TensorTf control({.name = "control", .type = Type::kI32, .shape = {1}});
+  TensorTf y = Add(x, 1.0f).SetName("y");
+  ASSERT_THAT(model_builder.AddSignature({x, control}, {y}, "main"), IsOk());
+  ASSERT_THAT(model_builder.Save(model_path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+  ASSERT_NE(model, nullptr);
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  EXPECT_THAT(interpreter->signature_inputs("main"), SizeIs(2));
+  EXPECT_THAT(interpreter->signature_outputs("main"), SizeIs(1));
+  EXPECT_THAT(interpreter->input_tensor_by_signature("control", "main"),
+              Not(nullptr));
+  EXPECT_THAT(interpreter->input_tensor_by_signature("x", "main"),
+              Not(nullptr));
+  EXPECT_THAT(interpreter->output_tensor_by_signature("y", "main"),
+              Not(nullptr));
+}
+
+TEST(SerializationTest, ExplicitSignatureOmitsUnusedMultiOutputSiblings) {
+  ModelFactory model_builder;
+  TensorTf scores({.name = "scores", .type = Type::kFP32, .shape = {4}});
+  TensorTf control({.name = "control", .type = Type::kI32, .shape = {1}});
+  std::vector<TensorTf> topk = TopK(scores, 2);
+  // Leave `topk[0]` (values) unused and expose only a consumer of `topk[1]`.
+  TensorTf one({.type = Type::kI32,
+                .shape = {1},
+                .buffer = OwningCpuBuffer::Copy<Type::kI32>({1})});
+  TensorTf out = Add(topk[1], one).SetName("out");
+  ASSERT_THAT(model_builder.AddSignature({scores, control}, {out}, "decode"),
+              IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  ASSERT_THAT(model->GetModel()->subgraphs(), Pointee(SizeIs(1)));
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  ASSERT_THAT(subgraph->outputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(model->GetModel()->signature_defs(), Pointee(SizeIs(1)));
+  const auto* sig = model->GetModel()->signature_defs()->Get(0);
+  std::vector<std::string> sig_inputs;
+  for (const auto* entry : *sig->inputs()) {
+    sig_inputs.push_back(entry->name()->str());
+  }
+  std::vector<std::string> sig_outputs;
+  for (const auto* entry : *sig->outputs()) {
+    sig_outputs.push_back(entry->name()->str());
+  }
+  EXPECT_THAT(sig_inputs, ElementsAre("scores", "control"));
+  EXPECT_THAT(sig_outputs, ElementsAre("out"));
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  TfLiteTensor* scores_tensor =
+      interpreter->input_tensor_by_signature("scores", "decode");
+  ASSERT_NE(scores_tensor, nullptr);
+  const float input_values[] = {1.0f, 5.0f, 3.0f, 4.0f};
+  std::memcpy(scores_tensor->data.f, input_values, sizeof(input_values));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+  const TfLiteTensor* out_tensor =
+      interpreter->output_tensor_by_signature("out", "decode");
+  ASSERT_NE(out_tensor, nullptr);
+  EXPECT_THAT(absl::MakeConstSpan(out_tensor->data.i32, 2), ElementsAre(2, 4));
+}
+
+TEST(SerializationTest, ExplicitSignaturePreservesRequestedOutputsInOrder) {
+  ModelFactory model_builder;
+  TensorTf scores({.name = "scores", .type = Type::kFP32, .shape = {4}});
+  std::vector<TensorTf> topk = TopK(scores, 2);
+  topk[0].SetName("values");
+  topk[1].SetName("indices");
+  ASSERT_THAT(
+      model_builder.AddSignature({scores}, {topk[1], scores, topk[0]}, "main"),
+      IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  ASSERT_THAT(subgraph->outputs(), Pointee(SizeIs(3)));
+  const auto* sig = model->GetModel()->signature_defs()->Get(0);
+  std::vector<std::string> sig_outputs;
+  for (const auto* entry : *sig->outputs()) {
+    sig_outputs.push_back(entry->name()->str());
+  }
+  EXPECT_THAT(sig_outputs, ElementsAre("indices", "scores", "values"));
+}
+
 TEST(SerializationTest, AddingAnEmptySubgraphFails) {
   ModelFactory model_builder;
   EXPECT_THAT(model_builder.AddSubgraph({}), Not(IsOk()));
+}
+
+TEST(SerializationTest, ShapeSignaturePreservesConcreteShapeAndStrictResize) {
+  const auto path = testing::TempDir() + "/explicit_shape_signature.tflite";
+  TensorTf input({.name = "input", .type = Type::kFP32, .shape = {1, 3, 4}});
+  auto output = Add(input, 1.0f);
+  ModelFactory factory;
+  ASSERT_THAT(factory.SetShapeSignature(input, {1, -1, 4}), IsOk());
+  ASSERT_THAT(factory.SetShapeSignature(output, {1, -1, 4}), IsOk());
+  ASSERT_THAT(factory.AddSignature({output}, "main"), IsOk());
+  ASSERT_THAT(factory.Save(path), IsOk());
+  // Export annotations don't mutate the authoring graph's concrete shapes.
+  EXPECT_THAT(input.GetShape(), ElementsAre(1, 3, 4));
+  EXPECT_THAT(output.GetShape(), ElementsAre(1, 3, 4));
+  auto model = tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  const auto* serialized_input =
+      subgraph->tensors()->Get(subgraph->inputs()->Get(0));
+  EXPECT_THAT(*serialized_input->shape(), ElementsAre(1, 3, 4));
+  ASSERT_NE(serialized_input->shape_signature(), nullptr);
+  EXPECT_THAT(*serialized_input->shape_signature(), ElementsAre(1, -1, 4));
+  const auto* serialized_output =
+      subgraph->tensors()->Get(subgraph->outputs()->Get(0));
+  EXPECT_THAT(*serialized_output->shape(), ElementsAre(1, 3, 4));
+  ASSERT_NE(serialized_output->shape_signature(), nullptr);
+  EXPECT_THAT(*serialized_output->shape_signature(), ElementsAre(1, -1, 4));
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  const int input_index = interpreter->inputs()[0];
+  for (int rows : {3, 1, 7, 2, 0, 5}) {
+    ASSERT_EQ(interpreter->ResizeInputTensorStrict(input_index, {1, rows, 4}),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+    for (int i = 0; i < rows * 4; ++i)
+      interpreter->typed_input_tensor<float>(0)[i] =
+          static_cast<float>(i + rows);
+    ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+    const auto* result = interpreter->output_tensor(0);
+    EXPECT_EQ(result->dims->data[1], rows);
+    for (int i = 0; i < rows * 4; ++i)
+      EXPECT_EQ(result->data.f[i], static_cast<float>(i + rows + 1));
+  }
+  EXPECT_EQ(interpreter->ResizeInputTensorStrict(input_index, {2, 5, 4}),
+            kTfLiteError);
+  EXPECT_EQ(interpreter->ResizeInputTensorStrict(input_index, {1, 5, 8}),
+            kTfLiteError);
+}
+
+TEST(SerializationTest, ShapeSignatureRejectsInvalidAnnotations) {
+  TensorTf input({.name = "input", .type = Type::kFP32, .shape = {1, 3, 4}});
+  TensorTf constant({.name = "constant",
+                     .shape = {2},
+                     .buffer = std::vector<float>{1.0f, 2.0f}});
+  ModelFactory factory;
+  EXPECT_THAT(factory.SetShapeSignature(input, {-1, 4}), Not(IsOk()));
+  EXPECT_THAT(factory.SetShapeSignature(input, {1, -2, 4}), Not(IsOk()));
+  EXPECT_THAT(factory.SetShapeSignature(input, {1, -1, 8}), Not(IsOk()));
+  EXPECT_THAT(factory.SetShapeSignature(constant, {-1}), Not(IsOk()));
+  EXPECT_THAT(factory.SetShapeSignature(TensorHandle::Invalid(), {-1}),
+              Not(IsOk()));
+}
+
+TEST(SerializationTest, ShapeSignatureDoesNotLeakIntoOtherFactories) {
+  TensorTf input({.name = "input", .type = Type::kFP32, .shape = {2}});
+  auto output = Add(input, 1.0f);
+  ModelFactory annotated, original;
+  ASSERT_THAT(annotated.SetShapeSignature(input, {-1}), IsOk());
+  ASSERT_THAT(annotated.AddSignature({output}, "main"), IsOk());
+  ASSERT_THAT(original.AddSignature({output}, "main"), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto bytes, original.CreateFlatbuffer());
+  const auto* subgraph = tflite::GetModel(bytes.data())->subgraphs()->Get(0);
+  const auto* tensor = subgraph->tensors()->Get(subgraph->inputs()->Get(0));
+  EXPECT_EQ(tensor->shape_signature(), nullptr);
 }
 
 TEST(SerializationTest, AddingAnEmptySignatureFails) {
@@ -432,6 +897,236 @@ TEST(SerializationTest, CreateFlatbufferWorks) {
               Eq(tflite::BuiltinOperator_MUL));
 }
 
+TEST(SerializationTest, CanSerializeStableHLOComposite) {
+  const std::vector<int32_t> constant_data = {1, 2, 3, 4};
+  std::vector<char> model_data;
+  {
+    TensorTf constant({.name = "constant",
+                       .type = Type::kI32,
+                       .shape = {2, 2},
+                       .buffer = constant_data});
+    TensorTf input({.name = "input", .type = Type::kI32, .shape = {2, 2}});
+    TensorTf output = StableHLOComposite(
+                          StableHLOCompositeOptions{
+                              .name = "stablehlo.add",
+                              .composite_attributes = {1, 2, 3},
+                              .version = 7,
+                          },
+                          [](TensorTf x, TensorTf y) {
+                            return Add(x, y).SetName("decomposition_sum");
+                          },
+                          constant, input)
+                          .SetName("composite_sum");
+
+    ModelFactory model_builder;
+    ASSERT_THAT(model_builder.AddSubgraph({output}), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data,
+                                    model_builder.CreateFlatbuffer());
+  }
+
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_THAT(model_fb->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* parent = model_fb->subgraphs()->Get(0);
+  const tflite::SubGraph* decomposition = model_fb->subgraphs()->Get(1);
+
+  ASSERT_THAT(parent->operators(), Pointee(SizeIs(1)));
+  const tflite::Operator* composite_op = parent->operators()->Get(0);
+  ASSERT_THAT(model_fb->operator_codes(), Pointee(SizeIs(2)));
+  EXPECT_EQ(model_fb->operator_codes()
+                ->Get(composite_op->opcode_index())
+                ->builtin_code(),
+            tflite::BuiltinOperator_STABLEHLO_COMPOSITE);
+
+  const tflite::StableHLOCompositeOptions* composite_options =
+      composite_op->builtin_options_2_as_StableHLOCompositeOptions();
+  ASSERT_NE(composite_options, nullptr);
+  ASSERT_NE(composite_options->name(), nullptr);
+  EXPECT_EQ(composite_options->name()->str(), "stablehlo.add");
+  EXPECT_EQ(composite_options->decomposition_subgraph_index(), 1);
+  EXPECT_EQ(composite_options->version(), 7);
+  ASSERT_NE(composite_options->composite_attributes(), nullptr);
+  ASSERT_EQ(composite_options->composite_attributes()->size(), 3);
+  EXPECT_EQ(composite_options->composite_attributes()->Get(0), 1);
+  EXPECT_EQ(composite_options->composite_attributes()->Get(1), 2);
+  EXPECT_EQ(composite_options->composite_attributes()->Get(2), 3);
+  EXPECT_EQ(composite_options->composite_attributes_format(),
+            tflite::CustomOptionsFormat_FLEXBUFFERS);
+
+  ASSERT_THAT(parent->inputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(parent->outputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(composite_op->inputs(), Pointee(SizeIs(2)));
+  ASSERT_THAT(composite_op->outputs(), Pointee(SizeIs(1)));
+  const tflite::Tensor* parent_constant =
+      parent->tensors()->Get(composite_op->inputs()->Get(0));
+  const tflite::Tensor* parent_output =
+      parent->tensors()->Get(parent->outputs()->Get(0));
+  EXPECT_NE(parent_constant->buffer(), 0);
+  ASSERT_NE(parent_output->name(), nullptr);
+  EXPECT_EQ(parent_output->name()->str(), "composite_sum");
+
+  ASSERT_THAT(decomposition->inputs(), Pointee(SizeIs(2)));
+  ASSERT_THAT(decomposition->outputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(decomposition->operators(), Pointee(SizeIs(1)));
+  EXPECT_EQ(model_fb->operator_codes()
+                ->Get(decomposition->operators()->Get(0)->opcode_index())
+                ->builtin_code(),
+            tflite::BuiltinOperator_ADD);
+  for (int i = 0; i < decomposition->inputs()->size(); ++i) {
+    const tflite::Tensor* decomposition_input =
+        decomposition->tensors()->Get(decomposition->inputs()->Get(i));
+    EXPECT_EQ(decomposition_input->buffer(), 0);
+  }
+  const tflite::Tensor* decomposition_output =
+      decomposition->tensors()->Get(decomposition->outputs()->Get(0));
+  ASSERT_NE(decomposition_output->name(), nullptr);
+  EXPECT_EQ(decomposition_output->name()->str(), "decomposition_sum");
+}
+
+TEST(SerializationTest, StableHLOCompositeRetainsDisconnectedInput) {
+  std::vector<char> model_data;
+  {
+    TensorTf input({.name = "input", .type = Type::kFP32, .shape = {1}});
+    TensorTf runtime_params(
+        {.name = "runtime_params", .type = Type::kI32, .shape = {7}});
+    TensorTf output = StableHLOComposite(
+        "test.disconnected_input",
+        [](TensorTf value, TensorTf) { return Add(value, value); }, input,
+        runtime_params);
+
+    ModelFactory model_builder;
+    ASSERT_THAT(model_builder.AddSubgraph({output}), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data,
+                                    model_builder.CreateFlatbuffer());
+  }
+
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_THAT(model_fb->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* decomposition = model_fb->subgraphs()->Get(1);
+  ASSERT_THAT(decomposition->inputs(), Pointee(SizeIs(2)));
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->inputs()->Get(0))
+                ->name()
+                ->str(),
+            "test.disconnected_input/decomposition_input_0");
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->inputs()->Get(1))
+                ->name()
+                ->str(),
+            "test.disconnected_input/decomposition_input_1");
+}
+
+TEST(SerializationTest,
+     StableHLOCompositePreservesOutputOrderUnderCreationOrder) {
+  std::vector<char> model_data;
+  {
+    TensorTf a({.name = "a", .type = Type::kFP32, .shape = {2, 2}});
+    TensorTf b({.name = "b", .type = Type::kFP32, .shape = {2, 4}});
+    auto [out_small, out_large] = StableHLOComposite(
+        "test.multi_output",
+        [](TensorTf x, TensorTf y) {
+          // Create the second output first so kCreationOrder visits it before
+          // the first.
+          TensorTf second = Add(y, y).SetName("decomp_second");
+          TensorTf first = Add(x, x).SetName("decomp_first");
+          return std::make_tuple(first, second);
+        },
+        a, b);
+    out_small.SetName("out_small");
+    out_large.SetName("out_large");
+
+    ModelFactory model_builder;
+    model_builder.SetExecutionPlanOrder(ExecutionPlanOrder::kCreationOrder);
+    ASSERT_THAT(model_builder.AddSubgraph({out_small, out_large}), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data,
+                                    model_builder.CreateFlatbuffer());
+  }
+
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_THAT(model_fb->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* parent = model_fb->subgraphs()->Get(0);
+  const tflite::SubGraph* decomposition = model_fb->subgraphs()->Get(1);
+
+  ASSERT_THAT(parent->outputs(), Pointee(SizeIs(2)));
+  EXPECT_EQ(parent->tensors()->Get(parent->outputs()->Get(0))->name()->str(),
+            "out_small");
+  EXPECT_EQ(parent->tensors()->Get(parent->outputs()->Get(1))->name()->str(),
+            "out_large");
+
+  // Operators follow creation order (decomp_second before decomp_first), while
+  // outputs preserve the caller-requested order (decomp_first, decomp_second).
+  ASSERT_THAT(decomposition->operators(), Pointee(SizeIs(2)));
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->operators()->Get(0)->outputs()->Get(0))
+                ->name()
+                ->str(),
+            "decomp_second");
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->operators()->Get(1)->outputs()->Get(0))
+                ->name()
+                ->str(),
+            "decomp_first");
+
+  ASSERT_THAT(decomposition->outputs(), Pointee(SizeIs(2)));
+  const tflite::Tensor* decomp_out0 =
+      decomposition->tensors()->Get(decomposition->outputs()->Get(0));
+  const tflite::Tensor* decomp_out1 =
+      decomposition->tensors()->Get(decomposition->outputs()->Get(1));
+  EXPECT_EQ(decomp_out0->name()->str(), "decomp_first");
+  EXPECT_THAT(*decomp_out0->shape(), ElementsAre(2, 2));
+  EXPECT_EQ(decomp_out1->name()->str(), "decomp_second");
+  EXPECT_THAT(*decomp_out1->shape(), ElementsAre(2, 4));
+}
+
+TEST(SerializationTest,
+     StableHLOCompositeDecompositionDoesNotEmitImplicitSinkOutputs) {
+  std::vector<char> model_data;
+  {
+    TensorTf a({.name = "a", .type = Type::kFP32, .shape = {2, 4}});
+    TensorTf out = StableHLOComposite(
+        "test.split_first_half",
+        [](TensorTf x) {
+          // Split produces two outputs; only the first is returned. The unused
+          // second output must not be appended as an implicit decomposition
+          // subgraph output (which would violate STABLEHLO_COMPOSITE arity).
+          std::vector<TensorTf> halves = Split(x, /*axis=*/1, /*num_splits=*/2);
+          return Add(halves[0], halves[0]).SetName("decomp_only_output");
+        },
+        a);
+    out.SetName("out");
+
+    ModelFactory model_builder;
+    ASSERT_THAT(model_builder.AddSubgraph({out}), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data,
+                                    model_builder.CreateFlatbuffer());
+  }
+
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_THAT(model_fb->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* decomposition = model_fb->subgraphs()->Get(1);
+  ASSERT_NE(decomposition->name(), nullptr);
+  EXPECT_EQ(decomposition->name()->str(), "test.split_first_half.impl_1");
+  ASSERT_THAT(decomposition->outputs(), Pointee(SizeIs(1)));
+  EXPECT_EQ(decomposition->tensors()
+                ->Get(decomposition->outputs()->Get(0))
+                ->name()
+                ->str(),
+            "decomp_only_output");
+}
+
 TEST(SerializationTest, UnnamedInputsAndOutputsAreGivenAName) {
   std::vector<char> model_data;
   {
@@ -478,6 +1173,108 @@ TEST(SerializationTest, UnnamedInputsAndOutputsAreGivenAName) {
   ASSERT_THAT(GetInputName(1), StrEq("unnamed_input_1"));
   ASSERT_THAT(GetOutputName(0), StrEq("unnamed_output_0"));
   ASSERT_THAT(GetOutputName(1), StrEq("unnamed_output_1"));
+}
+
+TEST(SerializationTest, RetainsScopesAcrossIndependentSignatures) {
+  std::weak_ptr<graph::Scope> first_scope;
+  std::vector<char> model_data;
+  {
+    ModelFactory factory;
+    {
+      TensorTf input(
+          {.name = "first_input", .type = Type::kFP32, .shape = {4}});
+      graph::ScopeGuard scope("layer", "first_layer");
+      first_scope = scope.scope();
+      scope.Bind("input", input);
+      TensorTf intermediate = Abs(input);
+      scope.Bind("intermediate", intermediate);
+      TensorTf output = Neg(intermediate).SetName("first_output");
+      ASSERT_THAT(factory.AddSignature({output}, "first"), IsOk());
+    }
+    // No graph roots remain. Raw scope pointers used to dangle here, before
+    // Build() walked all previously registered scopes for the next signature.
+    ASSERT_FALSE(first_scope.expired());
+    {
+      TensorTf input(
+          {.name = "second_input", .type = Type::kFP32, .shape = {4}});
+      graph::ScopeGuard scope("layer", "second_layer");
+      scope.Bind("input", input);
+      TensorTf intermediate = Abs(input);
+      scope.Bind("intermediate", intermediate);
+      TensorTf output = Neg(intermediate).SetName("second_output");
+      ASSERT_THAT(factory.AddSignature({output}, "second"), IsOk());
+    }
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data, factory.CreateFlatbuffer());
+  }
+  EXPECT_TRUE(first_scope.expired());
+  const tflite::Model* model = tflite::GetModel(model_data.data());
+  ASSERT_EQ(model->subgraphs()->size(), 2);
+  for (int i = 0; i < 2; ++i) {
+    const std::string expected =
+        i == 0 ? "first_layer/intermediate" : "second_layer/intermediate";
+    bool found = false;
+    for (const auto* tensor : *model->subgraphs()->Get(i)->tensors()) {
+      found |= tensor->name()->str() == expected;
+    }
+    EXPECT_TRUE(found) << expected;
+  }
+}
+
+TEST(SerializationTest, ScopedGraphPersistsHierarchicalTensorNamesAndMetadata) {
+  std::vector<char> model_data;
+  {
+    TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2, 4}});
+    TensorTf w({.name = "w",
+                .type = Type::kFP32,
+                .shape = {4, 4},
+                .buffer = std::vector<float>(16, 0.25f)});
+    TensorTf out;
+    {
+      graph::ScopeGuard layer_scope("transformer_layer", "layer_0");
+      layer_scope.Attr("layer_idx", 0).Bind("input", x);
+      {
+        graph::ScopeGuard swish_scope("swish");
+        swish_scope.Bind("input", x);
+        TensorTf sig = Logistic(x);
+        TensorTf swish_out = Mul(x, sig);
+        swish_scope.Bind("output", swish_out);
+        out = FullyConnected(swish_out, w).SetName("out");
+      }
+      layer_scope.Bind("output", out);
+    }
+
+    ModelFactory model_builder;
+    ASSERT_THAT(model_builder.AddSubgraph({out}), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(model_data,
+                                    model_builder.CreateFlatbuffer());
+  }
+
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_NE(model_fb->metadata(), nullptr);
+  bool found_scopes_meta = false;
+  for (int i = 0; i < model_fb->metadata()->size(); ++i) {
+    const tflite::Metadata* m = model_fb->metadata()->Get(i);
+    if (m && m->name() &&
+        m->name()->string_view() == kLiteRtGraphScopesMetadataKey) {
+      found_scopes_meta = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_scopes_meta);
+
+  const tflite::SubGraph* sg = model_fb->subgraphs()->Get(0);
+  std::vector<std::string> tensor_names;
+  for (int i = 0; i < sg->tensors()->size(); ++i) {
+    const tflite::Tensor* t = sg->tensors()->Get(i);
+    if (t && t->name()) {
+      tensor_names.push_back(t->name()->str());
+    }
+  }
+  EXPECT_THAT(tensor_names, Contains(StrEq("layer_0/swish/Logistic_0:0")));
+  EXPECT_THAT(tensor_names, Contains(StrEq("layer_0/swish/output")));
 }
 
 TEST(SerializationTest, CanSerializeAdd) {
@@ -1314,6 +2111,28 @@ TEST(SerializationTest, CanSerializeLess) {
   EXPECT_EQ(node_and_reg->second.builtin_code, tflite::BuiltinOperator_LESS);
 }
 
+TEST(SerializationTest, CanSerializeLessEqual) {
+  const std::string model_path = testing::TempDir() + "/less_equal.tflite";
+  TensorTf a({.type = Type::kFP32, .shape = {2, 5}});
+  TensorTf b({.type = Type::kFP32, .shape = {2, 5}});
+  TensorTf c = LessEqual(a, b);
+  ASSERT_THAT(Save({c}, model_path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+  ASSERT_NE(model, nullptr);
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+
+  ASSERT_EQ(interpreter->nodes_size(), 1);
+  const auto* node_and_reg = interpreter->node_and_registration(0);
+  ASSERT_NE(node_and_reg, nullptr);
+  EXPECT_EQ(node_and_reg->second.builtin_code,
+            tflite::BuiltinOperator_LESS_EQUAL);
+}
+
 TEST(SerializationTest, CanSerializeGreater) {
   const std::string model_path = testing::TempDir() + "/greater.tflite";
   TensorTf a({.type = Type::kFP32, .shape = {2, 5}});
@@ -1456,6 +2275,132 @@ TEST(SerializationTest, CanSerializeCast) {
   EXPECT_EQ(node_and_reg->second.builtin_code, tflite::BuiltinOperator_CAST);
 }
 
+TEST(SerializationTest, ExpandsSharedZeroPointWithoutMutatingGraph) {
+  const std::string path = testing::TempDir() + "/shared_zero_point.tflite";
+  auto quantization = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f, 0.25f}, ZeroPoints::Int({5}), 0);
+  TensorTf input({.name = "input",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .quantization = quantization});
+  TensorTf output = Dequantize(input);
+
+  ASSERT_THAT(Save({output}, path), IsOk());
+  EXPECT_EQ(quantization->zero_points, ZeroPoints::Int({5}));
+
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+
+  const std::vector<int8_t> codes{7, 9, 13, 17};
+  absl::c_copy(codes, interpreter->typed_input_tensor<int8_t>(0));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(absl::MakeSpan(interpreter->typed_output_tensor<float>(0), 4),
+              ElementsAre(1.0f, 2.0f, 2.0f, 3.0f));
+}
+
+TEST(SerializationTest, ExplicitQuantizeRoundTripUsesScalesAndZeroPoints) {
+  const std::string path = testing::TempDir() + "/quantize_round_trip.tflite";
+  TensorTf input({.name = "input", .type = Type::kFP32, .shape = {4}});
+  TensorTf codes = Quantize(input, Type::kI8, {0.5f}, {3});
+  TensorTf output = Dequantize(codes);
+  ASSERT_THAT(Save({output}, path), IsOk());
+  auto model = tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  const std::vector<float> values{-1.0f, 0.0f, 0.5f, 2.5f};
+  absl::c_copy(values, interpreter->typed_input_tensor<float>(0));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+  EXPECT_THAT(
+      absl::MakeConstSpan(interpreter->typed_output_tensor<float>(0), 4),
+      ElementsAre(-1.0f, 0.0f, 0.5f, 2.5f));
+  ASSERT_EQ(interpreter->nodes_size(), 2);
+  EXPECT_EQ(interpreter->node_and_registration(0)->second.builtin_code,
+            tflite::BuiltinOperator_QUANTIZE);
+  EXPECT_EQ(interpreter->node_and_registration(1)->second.builtin_code,
+            tflite::BuiltinOperator_DEQUANTIZE);
+  const int codes_index =
+      interpreter->node_and_registration(0)->first.outputs->data[0];
+  EXPECT_THAT(
+      absl::MakeConstSpan(interpreter->typed_tensor<int8_t>(codes_index),
+                          values.size()),
+      ElementsAre(1, 3, 4, 8));
+}
+
+TEST(SerializationTest, CastWithQuantizationMetadataRemainsNumeric) {
+  const std::string path = testing::TempDir() + "/numeric_cast.tflite";
+  TensorTf input({.name = "input", .type = Type::kFP32, .shape = {4}});
+  TensorTf codes = Cast(input, Type::kI8);
+  codes.SetQuantization(std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f}, std::vector<int64_t>{3}));
+  TensorTf output = Cast(codes, Type::kFP32);
+  ASSERT_THAT(Save({output}, path), IsOk());
+  auto model = tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  const std::vector<float> values{-1.0f, 0.0f, 0.5f, 2.5f};
+  absl::c_copy(values, interpreter->typed_input_tensor<float>(0));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+  EXPECT_THAT(
+      absl::MakeConstSpan(interpreter->typed_output_tensor<float>(0), 4),
+      ElementsAre(-1.0f, 0.0f, 0.0f, 2.0f));
+  ASSERT_EQ(interpreter->nodes_size(), 2);
+  EXPECT_EQ(interpreter->node_and_registration(0)->second.builtin_code,
+            tflite::BuiltinOperator_CAST);
+  EXPECT_EQ(interpreter->node_and_registration(1)->second.builtin_code,
+            tflite::BuiltinOperator_CAST);
+}
+
+TEST(SerializationTest, PreservesExplicitPerChannelZeroPoints) {
+  const std::string path =
+      testing::TempDir() + "/explicit_per_channel_quantization.tflite";
+  auto quantization = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f, 0.25f}, std::vector<int64_t>{3, -2}, 0);
+  TensorTf input({.name = "input",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .quantization = quantization});
+  TensorTf output = Dequantize(input);
+  ASSERT_THAT(Save({output}, path), IsOk());
+  EXPECT_EQ(quantization->zero_points, ZeroPoints::Int({3, -2}));
+  auto model = tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  const auto* serialized_quantization =
+      subgraph->tensors()->Get(subgraph->inputs()->Get(0))->quantization();
+  ASSERT_NE(serialized_quantization, nullptr);
+  ASSERT_NE(serialized_quantization->scale(), nullptr);
+  ASSERT_NE(serialized_quantization->zero_point(), nullptr);
+  EXPECT_THAT(*serialized_quantization->scale(), ElementsAre(0.5f, 0.25f));
+  EXPECT_THAT(*serialized_quantization->zero_point(), ElementsAre(3, -2));
+  EXPECT_EQ(serialized_quantization->quantized_dimension(), 0);
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  const std::vector<int8_t> codes{2, 4, 8, 12};
+  absl::c_copy(codes, interpreter->typed_input_tensor<int8_t>(0));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+  EXPECT_THAT(
+      absl::MakeConstSpan(interpreter->typed_output_tensor<float>(0), 4),
+      ElementsAre(-0.5f, 0.5f, 2.5f, 3.5f));
+}
+
 TEST(SerializationTest, CanSerializeReshape) {
   const std::string model_path = testing::TempDir() + "/reshape.tflite";
   TensorTf a({.type = Type::kFP32, .shape = {1, 5, 1}});
@@ -1479,6 +2424,61 @@ TEST(SerializationTest, CanSerializeReshape) {
   EXPECT_THAT(
       absl::MakeSpan(reshape_options->shape, reshape_options->num_dimensions),
       ElementsAre(5));
+
+  const tflite::Model* flatbuffer_model = model->GetModel();
+  ASSERT_NE(flatbuffer_model, nullptr);
+  const tflite::Operator* reshape_op =
+      flatbuffer_model->subgraphs()->Get(0)->operators()->Get(0);
+  ASSERT_EQ(reshape_op->inputs()->size(), 2);
+  const tflite::Tensor* shape_tensor =
+      flatbuffer_model->subgraphs()->Get(0)->tensors()->Get(
+          reshape_op->inputs()->Get(1));
+  const tflite::Buffer* shape_buffer =
+      flatbuffer_model->buffers()->Get(shape_tensor->buffer());
+  ASSERT_NE(shape_buffer->data(), nullptr);
+  ASSERT_EQ(shape_buffer->data()->size(), sizeof(int32_t));
+  int32_t serialized_shape = 0;
+  std::memcpy(&serialized_shape, shape_buffer->data()->data(), sizeof(int32_t));
+  EXPECT_EQ(serialized_shape, 5);
+}
+
+TEST(SerializationTest, InferredReshapeSurvivesSerializationAndResize) {
+  const std::string path = testing::TempDir() + "/inferred_reshape.tflite";
+  TensorTf input({.name = "input", .type = Type::kFP32, .shape = {1, 3, 4}});
+  TensorTf output = Reshape(input, {1, kInferredDim, 2});
+  ASSERT_THAT(Save({output}, path), IsOk());
+  EXPECT_THAT(output.GetShape(), ElementsAre(1, 6, 2));
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  for (int rows : {3, 1, 7, 2, 0, 5}) {
+    ASSERT_EQ(
+        interpreter->ResizeInputTensor(interpreter->inputs()[0], {1, rows, 4}),
+        kTfLiteOk);
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+    const std::pair<TfLiteNode, TfLiteRegistration>* reshape =
+        interpreter->node_and_registration(0);
+    const auto* options = reinterpret_cast<const TfLiteReshapeParams*>(
+        reshape->first.builtin_data);
+    EXPECT_EQ(options->shape[1], -1);
+    const TfLiteTensor* shape =
+        interpreter->tensor(reshape->first.inputs->data[1]);
+    EXPECT_EQ(shape->data.i32[1], -1);
+    for (int i = 0; i < rows * 4; ++i) {
+      interpreter->typed_input_tensor<float>(0)[i] =
+          static_cast<float>(i + rows);
+    }
+    ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+    const TfLiteTensor* result = interpreter->output_tensor(0);
+    EXPECT_EQ(result->dims->data[1], rows * 2);
+    for (int i = 0; i < rows * 4; ++i) {
+      EXPECT_EQ(result->data.f[i], static_cast<float>(i + rows));
+    }
+  }
 }
 
 TEST(SerializationTest, CanSerializeExpandDims) {
@@ -1639,6 +2639,54 @@ TEST(SerializationTest, CanSerializeCustom) {
   const size_t custom_size = node_and_reg->first.custom_initial_data_size;
   EXPECT_THAT(absl::MakeSpan((const uint8_t*)custom_options, custom_size),
               ElementsAre(1, 2, 3));
+}
+
+TEST(SerializationTest, CanSerializeMultipleDistinctCustomOps) {
+  const std::string model_path =
+      testing::TempDir() + "/multi_custom_ops.tflite";
+  TensorTf a({.type = Type::kFP32, .shape = {2, 5}});
+  std::vector<TensorTf> mid =
+      Custom({a}, "FirstCustomOp", {1, 2}, {{2, 5}}, {Type::kFP32});
+  std::vector<TensorTf> mid2 =
+      Custom({mid[0]}, "SecondCustomOp", {3, 4, 5}, {{2, 5}}, {Type::kFP32});
+  std::vector<TensorTf> out =
+      Custom({mid2[0]}, "FirstCustomOp", {6, 7}, {{2, 5}}, {Type::kFP32});
+  ASSERT_THAT(Save(out, model_path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+  ASSERT_NE(model, nullptr);
+  ASSERT_NE(model->GetModel(), nullptr);
+  ASSERT_NE(model->GetModel()->operator_codes(), nullptr);
+  EXPECT_EQ(model->GetModel()->operator_codes()->size(), 2);
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteUnresolvedOps);
+
+  ASSERT_EQ(interpreter->nodes_size(), 3);
+  const auto* first = interpreter->node_and_registration(0);
+  const auto* second = interpreter->node_and_registration(1);
+  const auto* third = interpreter->node_and_registration(2);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(third, nullptr);
+  EXPECT_EQ(first->second.builtin_code, tflite::BuiltinOperator_CUSTOM);
+  EXPECT_THAT(first->second.custom_name, StrEq("FirstCustomOp"));
+  EXPECT_THAT(absl::MakeSpan((const uint8_t*)first->first.custom_initial_data,
+                             first->first.custom_initial_data_size),
+              ElementsAre(1, 2));
+  EXPECT_EQ(second->second.builtin_code, tflite::BuiltinOperator_CUSTOM);
+  EXPECT_THAT(second->second.custom_name, StrEq("SecondCustomOp"));
+  EXPECT_THAT(absl::MakeSpan((const uint8_t*)second->first.custom_initial_data,
+                             second->first.custom_initial_data_size),
+              ElementsAre(3, 4, 5));
+  EXPECT_EQ(third->second.builtin_code, tflite::BuiltinOperator_CUSTOM);
+  EXPECT_THAT(third->second.custom_name, StrEq("FirstCustomOp"));
+  EXPECT_THAT(absl::MakeSpan((const uint8_t*)third->first.custom_initial_data,
+                             third->first.custom_initial_data_size),
+              ElementsAre(6, 7));
 }
 
 TEST(SerializationTest, CanSerializeTile) {
@@ -1914,10 +2962,7 @@ TEST(SerializationTest, CanSerializeBlockwiseQuantization) {
               .buffer = buffer_data,
               .quantization = quantization});
 
-  TensorTf c = Dequantize(a);
-  c.SetName("dequantized_output");
-
-  ASSERT_THAT(Save({c}, model_path), IsOk());
+  ASSERT_THAT(Save({a}, model_path), IsOk());
 
   auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
   ASSERT_NE(model, nullptr);
@@ -1926,10 +2971,12 @@ TEST(SerializationTest, CanSerializeBlockwiseQuantization) {
   ASSERT_EQ(model_fb->subgraphs()->size(), 1);
   const tflite::SubGraph* subgraph = model_fb->subgraphs()->Get(0);
 
+  int weight_tensor_idx = -1;
   const tflite::Tensor* weight_tensor = nullptr;
   for (int i = 0; i < subgraph->tensors()->size(); ++i) {
     auto t = subgraph->tensors()->Get(i);
     if (t->name() && t->name()->str() == "quantized_weights") {
+      weight_tensor_idx = i;
       weight_tensor = t;
       break;
     }
@@ -1969,6 +3016,19 @@ TEST(SerializationTest, CanSerializeBlockwiseQuantization) {
             kTfLiteOk);
   ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
 
+  const TfLiteTensor* weight_tensor_tflite =
+      interpreter->tensor(weight_tensor_idx);
+  ASSERT_NE(weight_tensor_tflite, nullptr);
+  EXPECT_EQ(weight_tensor_tflite->quantization.type,
+            kTfLiteBlockwiseQuantization);
+  const auto* bwq_tflite = reinterpret_cast<const TfLiteBlockwiseQuantization*>(
+      weight_tensor_tflite->quantization.params);
+  ASSERT_NE(bwq_tflite, nullptr);
+  EXPECT_EQ(bwq_tflite->scale, scale_tensor_idx);
+  EXPECT_EQ(bwq_tflite->zero_point, zero_point_tensor_idx);
+  EXPECT_EQ(bwq_tflite->blocksize, block_size);
+  EXPECT_EQ(bwq_tflite->quantized_dimension, quantized_dimension);
+
   const TfLiteTensor* scale_tensor_tflite =
       interpreter->tensor(scale_tensor_idx);
   ASSERT_NE(scale_tensor_tflite, nullptr);
@@ -1986,6 +3046,323 @@ TEST(SerializationTest, CanSerializeBlockwiseQuantization) {
       reinterpret_cast<const int64_t*>(zp_tensor_tflite->data.raw);
   EXPECT_EQ(zp_data[0], 12);
   EXPECT_EQ(zp_data[1], 34);
+}
+
+TEST(SerializationTest, CanSerializeBlockwiseQuantizationWithFloatZeroPoints) {
+  const std::string model_path =
+      testing::TempDir() + "/blockwise_quant_float_zero_points.tflite";
+  const std::vector<float> scales = {0.5f, 1.5f};
+  const std::vector<float> zero_points = {0.25f, -1.75f};
+  auto quantization = std::make_shared<BlockwiseQuantization>(
+      scales, ZeroPoints::Float(zero_points), /*block_size=*/16,
+      /*quantized_dimension=*/0);
+  TensorTf weights({.name = "quantized_weights",
+                    .type = Type::kI8,
+                    .shape = {2, 2},
+                    .buffer = std::vector<int8_t>{1, 2, 3, 4},
+                    .quantization = quantization});
+
+  ASSERT_THAT(Save({weights}, model_path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_THAT(model_fb->subgraphs(), Pointee(SizeIs(1)));
+  const tflite::SubGraph* subgraph = model_fb->subgraphs()->Get(0);
+  ASSERT_THAT(subgraph->outputs(), Pointee(SizeIs(1)));
+  const int weight_tensor_idx = subgraph->outputs()->Get(0);
+  ASSERT_GE(weight_tensor_idx, 0);
+  ASSERT_LT(weight_tensor_idx, subgraph->tensors()->size());
+  const tflite::QuantizationParameters* q_params =
+      subgraph->tensors()->Get(weight_tensor_idx)->quantization();
+  ASSERT_NE(q_params, nullptr);
+  const tflite::BlockwiseQuantization* bwq_fb =
+      q_params->details_as_BlockwiseQuantization();
+  ASSERT_NE(bwq_fb, nullptr);
+
+  const int zero_point_tensor_idx = bwq_fb->zero_points();
+  ASSERT_GE(zero_point_tensor_idx, 0);
+  ASSERT_LT(zero_point_tensor_idx, subgraph->tensors()->size());
+  const tflite::Tensor* zp_tensor =
+      subgraph->tensors()->Get(zero_point_tensor_idx);
+  ASSERT_EQ(zp_tensor->type(), tflite::TensorType_FLOAT32);
+  ASSERT_THAT(zp_tensor->shape(), Pointee(SizeIs(1)));
+  EXPECT_EQ(zp_tensor->shape()->Get(0), 2);
+  ASSERT_NE(zp_tensor->name(), nullptr);
+  EXPECT_EQ(zp_tensor->name()->str(), "quantized_weights_zero_points");
+
+  ASSERT_GT(zp_tensor->buffer(), 0);
+  ASSERT_LT(zp_tensor->buffer(), model_fb->buffers()->size());
+  const tflite::Buffer* zp_buffer =
+      model_fb->buffers()->Get(zp_tensor->buffer());
+  ASSERT_EQ(zp_buffer->size(), zero_points.size() * sizeof(float));
+  const auto* allocation = model->allocation();
+  ASSERT_GT(zp_buffer->offset(), 1);
+  ASSERT_LE(zp_buffer->offset(), allocation->bytes());
+  ASSERT_LE(zp_buffer->size(), allocation->bytes() - zp_buffer->offset());
+  const char* model_data = static_cast<const char*>(allocation->base());
+  std::vector<float> serialized_zero_points(zero_points.size());
+  std::memcpy(serialized_zero_points.data(), model_data + zp_buffer->offset(),
+              zp_buffer->size());
+  EXPECT_THAT(serialized_zero_points, ElementsAreArray(zero_points));
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+
+  const TfLiteTensor* weight_tensor_tflite =
+      interpreter->tensor(weight_tensor_idx);
+  ASSERT_NE(weight_tensor_tflite, nullptr);
+  ASSERT_EQ(weight_tensor_tflite->quantization.type,
+            kTfLiteBlockwiseQuantization);
+  const auto* bwq_tflite = static_cast<const TfLiteBlockwiseQuantization*>(
+      weight_tensor_tflite->quantization.params);
+  ASSERT_NE(bwq_tflite, nullptr);
+  ASSERT_EQ(bwq_tflite->zero_point, zero_point_tensor_idx);
+  const TfLiteTensor* zp_tensor_tflite =
+      interpreter->tensor(bwq_tflite->zero_point);
+  ASSERT_NE(zp_tensor_tflite, nullptr);
+  ASSERT_EQ(zp_tensor_tflite->type, kTfLiteFloat32);
+  ASSERT_EQ(zp_tensor_tflite->bytes, zero_points.size() * sizeof(float));
+  ASSERT_NE(zp_tensor_tflite->data.f, nullptr);
+  EXPECT_THAT(absl::MakeConstSpan(zp_tensor_tflite->data.f, zero_points.size()),
+              ElementsAreArray(zero_points));
+}
+
+TEST(SerializationTest, CanSerializeBlockwiseQuantizationWithNamedScales) {
+  const std::string model_path =
+      testing::TempDir() + "/blockwise_quant_named_scales.tflite";
+  // Expert weights laid out [out, experts, 1, in] with one float32 scale per
+  // (output row, expert, block of 4 inputs). The scales are a tensor of the
+  // graph, e.g. the scale input of a custom op that consumes the weights.
+  const std::vector<float> scale_data = {0.5f, 1.0f, 1.5f, 2.0f,
+                                         2.5f, 3.0f, 3.5f, 4.0f};
+  TensorTf scales({.name = "expert_scales",
+                   .type = Type::kFP32,
+                   .shape = {2, 2, 1, 2},
+                   .buffer = scale_data});
+
+  auto quantization = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{}, std::vector<int64_t>{}, /*block_size=*/4,
+      /*quantized_dimension=*/0);
+  quantization->block_shape = {1, 1, 1, 4};
+  quantization->scales_tensor_name = "expert_scales";
+  TensorTf weights({.name = "expert_weights",
+                    .type = Type::kI8,
+                    .shape = {2, 2, 1, 8},
+                    .buffer = std::vector<int8_t>(32, 1),
+                    .quantization = quantization});
+
+  ASSERT_THAT(Save({weights, scales}, model_path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_NE(model_fb, nullptr);
+  ASSERT_EQ(model_fb->subgraphs()->size(), 1);
+  const tflite::SubGraph* subgraph = model_fb->subgraphs()->Get(0);
+
+  // No scale tensor is added: the subgraph holds the weights and the scales.
+  ASSERT_EQ(subgraph->tensors()->size(), 2);
+  int weight_tensor_idx = -1;
+  int scale_tensor_idx = -1;
+  for (int i = 0; i < subgraph->tensors()->size(); ++i) {
+    const tflite::Tensor* t = subgraph->tensors()->Get(i);
+    if (t->name() && t->name()->str() == "expert_weights") {
+      weight_tensor_idx = i;
+    } else if (t->name() && t->name()->str() == "expert_scales") {
+      scale_tensor_idx = i;
+    }
+  }
+  ASSERT_GE(weight_tensor_idx, 0);
+  ASSERT_GE(scale_tensor_idx, 0);
+  EXPECT_EQ(subgraph->tensors()->Get(scale_tensor_idx)->type(),
+            tflite::TensorType_FLOAT32);
+
+  const tflite::QuantizationParameters* q_params =
+      subgraph->tensors()->Get(weight_tensor_idx)->quantization();
+  ASSERT_NE(q_params, nullptr);
+  EXPECT_EQ(q_params->quantized_dimension(), 0);
+  ASSERT_EQ(q_params->details_type(),
+            tflite::QuantizationDetails_BlockwiseQuantization);
+  const tflite::BlockwiseQuantization* bwq_fb =
+      q_params->details_as_BlockwiseQuantization();
+  ASSERT_NE(bwq_fb, nullptr);
+  EXPECT_EQ(bwq_fb->scales(), scale_tensor_idx);
+  EXPECT_EQ(bwq_fb->zero_points(), -1);
+  EXPECT_EQ(bwq_fb->block_size(), 4);
+  ASSERT_NE(bwq_fb->block_shape(), nullptr);
+  EXPECT_THAT(std::vector<int32_t>(bwq_fb->block_shape()->begin(),
+                                   bwq_fb->block_shape()->end()),
+              ElementsAre(1, 1, 1, 4));
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+
+  const TfLiteTensor* weight_tensor_tflite =
+      interpreter->tensor(weight_tensor_idx);
+  ASSERT_NE(weight_tensor_tflite, nullptr);
+  ASSERT_EQ(weight_tensor_tflite->quantization.type,
+            kTfLiteBlockwiseQuantizationV2);
+  const auto* bwq_tflite = static_cast<const TfLiteBlockwiseQuantizationV2*>(
+      weight_tensor_tflite->quantization.params);
+  ASSERT_NE(bwq_tflite, nullptr);
+  EXPECT_EQ(bwq_tflite->scale, scale_tensor_idx);
+  EXPECT_EQ(bwq_tflite->zero_point, -1);
+  EXPECT_THAT(bwq_tflite->block_shape, TfLiteArrayIs({1, 1, 1, 4}));
+
+  const TfLiteTensor* scale_tensor_tflite =
+      interpreter->tensor(scale_tensor_idx);
+  ASSERT_NE(scale_tensor_tflite, nullptr);
+  EXPECT_EQ(scale_tensor_tflite->type, kTfLiteFloat32);
+  const float* scale_values = scale_tensor_tflite->data.f;
+  EXPECT_THAT(absl::MakeConstSpan(scale_values, scale_data.size()),
+              ElementsAreArray(scale_data));
+}
+
+TEST(SerializationTest, BlockwiseQuantizationWithUnknownScalesTensorFails) {
+  auto quantization = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{}, std::vector<int64_t>{}, /*block_size=*/4,
+      /*quantized_dimension=*/0);
+  quantization->block_shape = {1, 4};
+  quantization->scales_tensor_name = "missing_scales";
+  TensorTf weights({.name = "weights",
+                    .type = Type::kI8,
+                    .shape = {2, 8},
+                    .buffer = std::vector<int8_t>(16, 1),
+                    .quantization = quantization});
+
+  std::vector<char> flatbuffer;
+  const absl::Status status = Save({weights}, flatbuffer);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), HasSubstr("missing_scales"));
+}
+
+TEST(SerializationTest,
+     BlockwiseQuantizationFailedScalesLookupLeavesIndexUnset) {
+  auto quantization = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{}, std::vector<int64_t>{}, /*block_size=*/4,
+      /*quantized_dimension=*/0);
+  quantization->block_shape = {1, 4};
+  quantization->scales_tensor_name = "missing_scales";
+  TensorTf weights({.name = "weights",
+                    .type = Type::kI8,
+                    .shape = {2, 8},
+                    .quantization = quantization});
+
+  ModelFactory factory;
+  const auto result = factory.AddSubgraph({weights});
+  ASSERT_EQ(result.status().code(), absl::StatusCode::kInvalidArgument);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto bytes, factory.CreateFlatbuffer());
+  const tflite::Model* model = tflite::GetModel(bytes.data());
+  ASSERT_THAT(model->subgraphs(), Pointee(SizeIs(1)));
+  const tflite::SubGraph* subgraph = model->subgraphs()->Get(0);
+  ASSERT_THAT(subgraph->tensors(), Pointee(SizeIs(1)));
+  const tflite::QuantizationParameters* q_params =
+      subgraph->tensors()->Get(0)->quantization();
+  ASSERT_NE(q_params, nullptr);
+  const tflite::BlockwiseQuantization* bwq_fb =
+      q_params->details_as_BlockwiseQuantization();
+  ASSERT_NE(bwq_fb, nullptr);
+  EXPECT_EQ(bwq_fb->scales(), -1);
+}
+
+TEST(SerializationTest, BlockwiseQuantizationBlockShapeWithInlineScalesFails) {
+  auto quantization = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{0.5f, 1.5f}, std::vector<int64_t>{}, /*block_size=*/4,
+      /*quantized_dimension=*/0);
+  quantization->block_shape = {1, 4};
+  TensorTf weights({.name = "weights",
+                    .type = Type::kI8,
+                    .shape = {2, 4},
+                    .buffer = std::vector<int8_t>(8, 1),
+                    .quantization = quantization});
+
+  std::vector<char> flatbuffer;
+  const absl::Status status = Save({weights}, flatbuffer);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), HasSubstr("scales_tensor_name"));
+}
+
+TEST(SerializationTest, BlockwiseQuantizationNamedScalesWithZeroPointsFails) {
+  auto int_zero_points = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{}, ZeroPoints::Int({1, 1}), /*block_size=*/4,
+      /*quantized_dimension=*/0);
+  auto float_zero_points = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{}, ZeroPoints::Float({-0.5f, -0.5f}), /*block_size=*/4,
+      /*quantized_dimension=*/0);
+  for (const auto& quantization : {int_zero_points, float_zero_points}) {
+    quantization->block_shape = {1, 4};
+    quantization->scales_tensor_name = "expert_scales";
+    TensorTf scales({.name = "expert_scales",
+                     .type = Type::kFP32,
+                     .shape = {2, 1},
+                     .buffer = std::vector<float>{0.5f, 1.0f}});
+    TensorTf weights({.name = "expert_weights",
+                      .type = Type::kI8,
+                      .shape = {2, 4},
+                      .buffer = std::vector<int8_t>(8, 1),
+                      .quantization = quantization});
+
+    std::vector<char> flatbuffer;
+    const absl::Status status = Save({weights, scales}, flatbuffer);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), HasSubstr("zero points"));
+  }
+}
+
+TEST(SerializationTest, BlockwiseQuantizationNamedScalesUseFirstTensorOfName) {
+  const std::string model_path =
+      testing::TempDir() + "/blockwise_quant_duplicate_scales_name.tflite";
+  TensorTf first_scales({.name = "expert_scales",
+                         .type = Type::kFP32,
+                         .shape = {2, 1},
+                         .buffer = std::vector<float>{0.5f, 1.0f}});
+  TensorTf second_scales({.name = "expert_scales",
+                          .type = Type::kFP32,
+                          .shape = {2, 1},
+                          .buffer = std::vector<float>{2.0f, 4.0f}});
+  auto quantization = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{}, std::vector<int64_t>{}, /*block_size=*/4,
+      /*quantized_dimension=*/0);
+  quantization->block_shape = {1, 4};
+  quantization->scales_tensor_name = "expert_scales";
+  TensorTf weights({.name = "expert_weights",
+                    .type = Type::kI8,
+                    .shape = {2, 4},
+                    .buffer = std::vector<int8_t>(8, 1),
+                    .quantization = quantization});
+
+  ASSERT_THAT(Save({weights, first_scales, second_scales}, model_path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* subgraph = model->GetModel()->subgraphs()->Get(0);
+  int weight_tensor_idx = -1;
+  std::vector<int> scale_tensor_indices;
+  for (int i = 0; i < subgraph->tensors()->size(); ++i) {
+    const tflite::Tensor* t = subgraph->tensors()->Get(i);
+    if (t->name() && t->name()->str() == "expert_weights") {
+      weight_tensor_idx = i;
+    } else if (t->name() && t->name()->str() == "expert_scales") {
+      scale_tensor_indices.push_back(i);
+    }
+  }
+  ASSERT_GE(weight_tensor_idx, 0);
+  ASSERT_EQ(scale_tensor_indices.size(), 2);
+  const tflite::BlockwiseQuantization* bwq_fb =
+      subgraph->tensors()
+          ->Get(weight_tensor_idx)
+          ->quantization()
+          ->details_as_BlockwiseQuantization();
+  ASSERT_NE(bwq_fb, nullptr);
+  EXPECT_EQ(bwq_fb->scales(), scale_tensor_indices.front());
 }
 
 TEST(SerializationTest, CanSerializeCumsum) {
@@ -2402,8 +3779,7 @@ TEST(SerializationTest, CanSerializeArgMax) {
   ASSERT_EQ(interpreter->nodes_size(), 1);
   const auto* node_and_reg = interpreter->node_and_registration(0);
   ASSERT_NE(node_and_reg, nullptr);
-  EXPECT_EQ(node_and_reg->second.builtin_code,
-            tflite::BuiltinOperator_ARG_MAX);
+  EXPECT_EQ(node_and_reg->second.builtin_code, tflite::BuiltinOperator_ARG_MAX);
   const auto* argmax_options = reinterpret_cast<const TfLiteArgMaxParams*>(
       node_and_reg->first.builtin_data);
   ASSERT_NE(argmax_options, nullptr);
@@ -2507,6 +3883,263 @@ TEST(SerializationTest, TensorsShareBufferAcrossSignatures) {
 
   // Verify that they share the same data pointer!
   EXPECT_EQ(t1->data.raw, t2->data.raw);
+}
+
+TEST(SerializationTest, IdentityPreservesQuantization) {
+  const std::string path =
+      testing::TempDir() + "/identity_preserves_quantization.tflite";
+  auto quantization = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f, 0.25f}, std::vector<int64_t>{3, -2},
+      /*quantized_dimension=*/0);
+  TensorTf input({.name = "input",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .quantization = quantization});
+  TensorTf output = Identity(input);
+  ASSERT_THAT(Save({output}, path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  ASSERT_EQ(subgraph->outputs()->size(), 1);
+  const auto* out_quantization =
+      subgraph->tensors()->Get(subgraph->outputs()->Get(0))->quantization();
+  ASSERT_NE(out_quantization, nullptr);
+  ASSERT_NE(out_quantization->scale(), nullptr);
+  ASSERT_NE(out_quantization->zero_point(), nullptr);
+  EXPECT_THAT(*out_quantization->scale(), ElementsAre(0.5f, 0.25f));
+  EXPECT_THAT(*out_quantization->zero_point(), ElementsAre(3, -2));
+  EXPECT_EQ(out_quantization->quantized_dimension(), 0);
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  ASSERT_EQ(interpreter->nodes_size(), 1);
+  EXPECT_EQ(interpreter->node_and_registration(0)->second.builtin_code,
+            tflite::BuiltinOperator_RESHAPE);
+
+  const std::vector<int8_t> codes{2, 4, 8, 12};
+  absl::c_copy(codes, interpreter->typed_input_tensor<int8_t>(0));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+  EXPECT_THAT(
+      absl::MakeConstSpan(interpreter->typed_output_tensor<int8_t>(0), 4),
+      ElementsAre(2, 4, 8, 12));
+}
+
+TEST(SerializationTest, BlockwiseScaleDedupByQuantizationIdAcrossSubgraphs) {
+  constexpr int kNumSigs = 8;
+  ModelFactory model_builder;
+  std::vector<int8_t> weight_data = {1, 2, 3, 4};
+
+  // Create and release a distinct BlockwiseQuantization per signature so the
+  // heap allocator is free to reuse addresses; verify ModelFactory neither
+  // pins the released Quantization nor collides on reused addresses.
+  for (int i = 0; i < kNumSigs; ++i) {
+    std::weak_ptr<BlockwiseQuantization> weak_q;
+    {
+      auto q = std::make_shared<BlockwiseQuantization>(
+          std::vector<float>{static_cast<float>(i + 1) * 0.25f,
+                             static_cast<float>(i + 1) * 0.5f},
+          std::vector<int64_t>{0, 0}, /*block_size=*/2,
+          /*quantized_dimension=*/0);
+      weak_q = q;
+      TensorTf w({.name = absl::StrCat("w_", i),
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .buffer = weight_data,
+                  .quantization = std::move(q)});
+      ASSERT_THAT(model_builder.AddSignature({w}, absl::StrCat("sig_", i)),
+                  IsOk());
+    }
+    EXPECT_TRUE(weak_q.expired());
+  }
+
+  // Also verify that two signatures sharing the same Quantization instance
+  // still deduplicate their serialized FP16 scale buffer.
+  auto shared_q = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{3.0f, 4.0f}, std::vector<int64_t>{0, 0},
+      /*block_size=*/2, /*quantized_dimension=*/0);
+  {
+    TensorTf w_a({.name = "w_shared_a",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .buffer = weight_data,
+                  .quantization = shared_q});
+    ASSERT_THAT(model_builder.AddSignature({w_a}, "sig_shared_a"), IsOk());
+  }
+  {
+    TensorTf w_b({.name = "w_shared_b",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .buffer = weight_data,
+                  .quantization = shared_q});
+    ASSERT_THAT(model_builder.AddSignature({w_b}, "sig_shared_b"), IsOk());
+  }
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_EQ(model_fb->subgraphs()->size(), kNumSigs + 2);
+
+  auto get_scale_buffer_idx = [&](int sg_idx) -> int {
+    const tflite::SubGraph* sg = model_fb->subgraphs()->Get(sg_idx);
+    const tflite::Tensor* wt = sg->tensors()->Get(sg->outputs()->Get(0));
+    const auto* bwq = wt->quantization()->details_as_BlockwiseQuantization();
+    return sg->tensors()->Get(bwq->scales())->buffer();
+  };
+
+  absl::flat_hash_set<int> distinct_scale_buffers;
+  for (int i = 0; i < kNumSigs; ++i) {
+    distinct_scale_buffers.insert(get_scale_buffer_idx(i));
+  }
+  EXPECT_EQ(distinct_scale_buffers.size(), kNumSigs);
+  EXPECT_EQ(get_scale_buffer_idx(kNumSigs), get_scale_buffer_idx(kNumSigs + 1));
+}
+
+template <typename IndexRange>
+std::vector<std::string> TensorNames(const tflite::SubGraph& subgraph,
+                                     const IndexRange& indices) {
+  std::vector<std::string> names;
+  names.reserve(indices.size());
+  for (int32_t idx : indices) {
+    names.push_back(subgraph.tensors()->Get(idx)->name()->str());
+  }
+  return names;
+}
+
+TEST(SerializationTest, EmitsOutputsInCallerRequestedOrder) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  // `e` depends on `d`, so DFS visits and inserts `d` into `tensors_` before
+  // `e`. Requesting `{e, d}` proves outputs follow caller order rather than
+  // `tensors_` visitation order.
+  TensorTf d = Add(x, y);
+  d.SetName("d");
+  TensorTf e = Mul(d, x);
+  e.SetName("e");
+
+  ModelFactory model_builder;
+  ASSERT_THAT(model_builder.AddSignature({e, d}, "main"), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg = model->GetModel()->subgraphs()->Get(0);
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()), ElementsAre("e", "d"));
+}
+
+TEST(SerializationTest, AppendsUnusedMultiOutputSinksAfterRequestedOutputs) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2, 4}});
+  std::vector<TensorTf> halves = Split(x, 1, 2);
+  halves[0].SetName("kept");
+  halves[1].SetName("unused_sink");
+
+  ModelFactory model_builder;
+  ASSERT_THAT(model_builder.AddSignature({halves[0]}, "main"), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg = model->GetModel()->subgraphs()->Get(0);
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()),
+              ElementsAre("kept", "unused_sink"));
+}
+
+TEST(SerializationTest, PreservesPassThroughInputInRequestedOutputPosition) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  TensorTf sum = Add(x, y);
+  sum.SetName("sum");
+
+  // `x` is visited before `sum` as an input to Add; requesting `{sum, x}`
+  // verifies pass-through inputs keep their caller-requested output slot.
+  ModelFactory model_builder;
+  ASSERT_THAT(model_builder.AddSignature({sum, x}, "main"), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg = model->GetModel()->subgraphs()->Get(0);
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()), ElementsAre("sum", "x"));
+}
+
+TEST(SerializationTest,
+     AddSubgraphPreservesPassThroughInputInRequestedOutputPosition) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  TensorTf z({.name = "z", .type = Type::kFP32, .shape = {2}});
+  TensorTf sum = Add(x, y);
+  sum.SetName("sum");
+
+  // Two-argument AddSubgraph appends explicit inputs as temporary exploration
+  // roots so unused inputs (`z`) are retained, then strips those appended
+  // roots without erasing pass-through inputs (`x`) from explicit output slots.
+  ModelFactory model_builder;
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const int subgraph_idx, model_builder.AddSubgraph({x, y, z}, {sum, x}));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg =
+      model->GetModel()->subgraphs()->Get(subgraph_idx);
+  EXPECT_THAT(TensorNames(*sg, *sg->inputs()), ElementsAre("x", "y", "z"));
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()), ElementsAre("sum", "x"));
+}
+
+TEST(SerializationTest, AddSubgraphRestoresParentRequestedOutputs) {
+  class TestModelFactory : public ModelFactory {
+   public:
+    using ModelFactory::Build;
+    using ModelFactory::Explore;
+  };
+
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  TensorTf d = Add(x, y);
+  d.SetName("d");
+  TensorTf e = Mul(d, x);
+  e.SetName("e");
+
+  TensorTf nested_in({.name = "nested_in", .type = Type::kFP32, .shape = {2}});
+  TensorTf nested_out = Add(nested_in, nested_in);
+  nested_out.SetName("nested_out");
+
+  // Calling AddSubgraph between Explore and Build must save and restore the
+  // parent subgraph's requested output order.
+  TestModelFactory model_builder;
+  ASSERT_THAT(model_builder.Explore({e, d}), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const int nested_idx,
+                                  model_builder.AddSubgraph({nested_out}));
+  ASSERT_EQ(nested_idx, 0);
+  ASSERT_THAT(model_builder.Build(), IsOk());
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  ASSERT_THAT(model->GetModel()->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* nested_sg = model->GetModel()->subgraphs()->Get(0);
+  const tflite::SubGraph* outer_sg = model->GetModel()->subgraphs()->Get(1);
+  EXPECT_THAT(TensorNames(*nested_sg, *nested_sg->outputs()),
+              ElementsAre("nested_out"));
+  EXPECT_THAT(TensorNames(*outer_sg, *outer_sg->outputs()),
+              ElementsAre("e", "d"));
 }
 
 }  // namespace

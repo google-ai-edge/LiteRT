@@ -42,6 +42,9 @@ litert_dynamic_lib(
     linkstatic = 1,
     shared_lib_name = "compiler_plugin_so",
     so_name = "libLiteRtCompilerPlugin_Samsung.so",
+    # Temporarily excluded from OSS bulk builds while the external Exynos AI
+    # LiteCore download URL returns HTTP 403 Forbidden (b/595988330).
+    tags = ["no_oss"],
     ungrte = True,
     visibility = [
         "//ci/tools/python/wheel:__subpackages__",
@@ -52,9 +55,8 @@ litert_dynamic_lib(
         ":create_model",
         "//litert/c:litert_builder_header",
         "//litert/c:litert_common",
-        "//litert/c:litert_environment_options",
         "//litert/c/internal:litert_logging",
-        "//litert/c/internal:litert_logging_helper",
+        "//litert/c/internal:litert_logging_helper_with_compiler_context",
         "//litert/c/options:litert_samsung_options",
         "//litert/cc:litert_common",
         "//litert/cc:litert_expected",
@@ -65,6 +67,7 @@ litert_dynamic_lib(
         "//litert/cc/internal:litert_options_wrapper",
         "//litert/cc/options:litert_samsung_options",
         "//litert/compiler/cc:litert_model",
+        "//litert/vendors/c:litert_compiler_plugin_api",
         "//litert/vendors/samsung:ai_litecore_api",
         "//litert/vendors/samsung:soc_model",
     ],
@@ -74,6 +77,7 @@ cc_library(
     name = "create_model",
     srcs = ["create_model.cc"],
     hdrs = ["create_model.h"],
+    tags = ["no_oss"],
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
@@ -95,6 +99,7 @@ cc_library(
         "//litert/vendors/samsung/compiler/builders:conv2d_op_builder",
         "//litert/vendors/samsung/compiler/builders:conv3d_op_builder",
         "//litert/vendors/samsung/compiler/builders:cumsum_op_builder",
+        "//litert/vendors/samsung/compiler/builders:depth_to_space_op_builder",
         "//litert/vendors/samsung/compiler/builders:dequantize_op_builder",
         "//litert/vendors/samsung/compiler/builders:elementwise_op_builder",
         "//litert/vendors/samsung/compiler/builders:fully_connected_op_builder",
@@ -129,8 +134,8 @@ cc_library(
         "//litert/vendors/samsung/compiler/builders:tanh_op_builder",
         "//litert/vendors/samsung/compiler/builders:transpose_conv_op_builder",
         "//litert/vendors/samsung/compiler/builders:transpose_op_builder",
+        "//litert/vendors/samsung/compiler/builders:unpack_op_builder",
         "//litert/vendors/samsung/compiler/builders:utils",
-        "//litert/vendors/samsung/schema:samsung_byte_code",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:inlined_vector",
@@ -143,6 +148,7 @@ cc_library(
     name = "compile_model",
     srcs = ["compile_model.cc"],
     hdrs = ["compile_model.h"],
+    tags = ["no_oss"],
     deps = [
         "//litert/c:litert_common",
         "//litert/cc:litert_common",
@@ -156,9 +162,10 @@ sh_test(
     name = "samsung_compiler_plugin_so_symbol_test",
     srcs = ["//litert/test:litert_compiler_plugin_symbol_test.sh"],
     args = [
-        "$(location :compiler_plugin_so)",
+        "$(rootpath :compiler_plugin_so)",
     ],
     data = [
         ":compiler_plugin_so",
     ],
+    tags = ["no_oss"],
 )

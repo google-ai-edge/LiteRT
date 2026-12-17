@@ -21,11 +21,13 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
-#include <memory>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <utility>
@@ -42,12 +44,15 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/Arith.h"  // from @llvm-project
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/Dialect/Quant/IR/QuantTypes.h"  // from @llvm-project
+#include "mlir/Dialect/Traits.h"  // from @llvm-project
+#include "mlir/IR/AsmState.h"  // from @llvm-project
 #include "mlir/IR/Attributes.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
+#include "mlir/IR/Location.h"  // from @llvm-project
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
 #include "mlir/IR/Matchers.h"  // from @llvm-project
 #include "mlir/IR/PatternMatch.h"  // from @llvm-project
@@ -59,16 +64,14 @@ limitations under the License.
 #include "tflite/converter/ir/tfl_ops.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_utils.h"
 #include "tflite/converter/transforms/optimize_pass_options.h"
+#include "tflite/converter/transforms/resource_constant_fold_utils.h"
 #include "tflite/converter/utils/attribute_utils.h"
-#include "tflite/converter/utils/constant_utils.h"
 #include "tflite/converter/utils/convert_type.h"
+#include "tflite/converter/utils/shape_and_size_utils.h"
 #include "tflite/converter/utils/utils.h"
 #include "tflite/converter/utils/validators.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
-#include "tensorflow/compiler/mlir/tensorflow/utils/dynamic_shape_utils.h"
 
-namespace mlir {
-namespace TFL {
+namespace mlir::TFL {
 
 //===----------------------------------------------------------------------===//
 // The actual Optimize Pass.
@@ -79,45 +82,79 @@ constexpr char kRelu6[] = "RELU6";
 constexpr char kRelu1[] = "RELU_N1_TO_1";
 
 ElementsAttr FlattenTo1D(Attribute a) {
-  auto elements = mlir::cast<DenseElementsAttr>(a);
-  const std::array<int64_t, 1> flattened_shape = {elements.getNumElements()};
-  auto new_type = RankedTensorType::get(flattened_shape,
-                                        elements.getType().getElementType());
-  return elements.reshape(new_type);
+  if (auto elements = mlir::dyn_cast_or_null<DenseElementsAttr>(a)) {
+    const std::array<int64_t, 1> flattened_shape = {elements.getNumElements()};
+    auto new_type =
+        RankedTensorType::get(flattened_shape, elements.getElementType());
+    return elements.reshape(new_type);
+  }
+  if (auto resource_attr =
+          mlir::dyn_cast_or_null<DenseResourceElementsAttr>(a)) {
+    const std::array<int64_t, 1> flattened_shape = {
+        resource_attr.getNumElements()};
+    auto new_type =
+        RankedTensorType::get(flattened_shape, resource_attr.getElementType());
+    return DenseResourceElementsAttr::get(new_type,
+                                          resource_attr.getRawHandle());
+  }
+  return {};
 }
 
 // This assumes that the bias is of shape NxCx1x1 and doesn't require transpose
 // Its corresponding constraint is optimize_patterns.td:IsBiasShape()
 ElementsAttr ReshapeNCHWBiasToNHWC(Value v, Attribute a) {
-  auto elements = mlir::cast<DenseElementsAttr>(a);
+  auto attr = mlir::dyn_cast_or_null<ElementsAttr>(a);
+  if (!attr) return {};
   auto shape = mlir::cast<ShapedType>(v.getType()).getShape();
-  if (shape.size() != 4 || shape[2] != 1 || shape[3] != 1) return elements;
+  if (shape.size() != 4 || shape[2] != 1 || shape[3] != 1) return attr;
   const std::array<int64_t, 4> new_shape = {shape[0], shape[2], shape[3],
                                             shape[1]};
-  auto new_type =
-      RankedTensorType::get(new_shape, elements.getType().getElementType());
-  return elements.reshape(new_type);
+  auto new_type = RankedTensorType::get(new_shape, attr.getElementType());
+  if (auto elements = mlir::dyn_cast<DenseElementsAttr>(attr)) {
+    return elements.reshape(new_type);
+  }
+  if (auto resource_attr = mlir::dyn_cast<DenseResourceElementsAttr>(attr)) {
+    return DenseResourceElementsAttr::get(new_type,
+                                          resource_attr.getRawHandle());
+  }
+  return {};
 }
 
 bool L2NormalizeReduceAxis(Value sq_op, DenseElementsAttr axis) {
   if (axis.getNumElements() == 0) {
     return false;
   }
-  if (mlir::cast<ShapedType>(sq_op.getType()).getRank() - 1 ==
-          *axis.getValues<int>().begin() ||
-      *axis.getValues<int>().begin() == -1) {
-    return true;
-  }
-  if (mlir::cast<ShapedType>(sq_op.getType()).getRank() !=
-      axis.getNumElements()) {
+
+  auto shape = mlir::dyn_cast<ShapedType>(sq_op.getType());
+  if (!shape || !shape.hasRank() || shape.getRank() < 1) {
     return false;
   }
-  auto shape = mlir::cast<ShapedType>(sq_op.getType());
-  SmallVector<int, 4> elems{axis.getValues<int>().begin(),
-                            axis.getValues<int>().end()};
-  for (int i = 0; i < shape.getRank(); ++i) {
-    if (i != elems[i]) return false;
+
+  const int64_t rank = shape.getRank();
+  if (axis.getNumElements() == 1) {
+    const int reduce_axis = *axis.getValues<int>().begin();
+    return reduce_axis == rank - 1 || reduce_axis == -1;
   }
+
+  if (!shape.hasStaticShape() || shape.getNumElements() == 0) {
+    return false;
+  }
+  if (axis.getNumElements() != rank) {
+    return false;
+  }
+
+  int expected_axis = 0;
+  for (int reduce_axis : axis.getValues<int>()) {
+    if (reduce_axis != expected_axis++) return false;
+  }
+
+  // Reducing across all dimensions is only equivalent to TFL L2 normalization
+  // (which reduces along the trailing dimension) if all leading dimensions
+  // have size 1.
+  for (int i = 0; i < rank - 1; ++i) {
+    if (shape.getDimSize(i) != 1) return false;
+  }
+
   return true;
 }
 
@@ -393,11 +430,11 @@ bool CanFuseConvOrDepthwiseConvShapes(const ArrayRef<int64_t> filter_shape,
 
 bool CanFuseConvOrDepthwiseConv(Value filter, Attribute val,
                                 bool is_depthwise) {
-  const auto elements = mlir::dyn_cast<DenseElementsAttr>(val);
+  const auto elements = mlir::dyn_cast_or_null<ElementsAttr>(val);
   if (!elements) {
     return false;
   }
-  const auto elements_shape = elements.getType().getShape();
+  const auto elements_shape = elements.getShapedType().getShape();
   const auto filter_shape = mlir::cast<ShapedType>(filter.getType()).getShape();
   return CanFuseConvOrDepthwiseConvShapes(filter_shape, elements_shape,
                                           is_depthwise);
@@ -405,12 +442,12 @@ bool CanFuseConvOrDepthwiseConv(Value filter, Attribute val,
 
 bool CanFuseConvOrDepthwiseConv(Attribute filter, Attribute val,
                                 bool is_depthwise) {
-  if (const auto elements = mlir::dyn_cast<DenseElementsAttr>(val)) {
+  if (const auto elements = mlir::dyn_cast_or_null<ElementsAttr>(val)) {
     if (const auto filter_elements =
-            mlir::dyn_cast<DenseElementsAttr>(filter)) {
+            mlir::dyn_cast_or_null<ElementsAttr>(filter)) {
       return CanFuseConvOrDepthwiseConvShapes(
-          filter_elements.getType().getShape(), elements.getType().getShape(),
-          is_depthwise);
+          filter_elements.getShapedType().getShape(),
+          elements.getShapedType().getShape(), is_depthwise);
     }
   }
   return false;
@@ -509,11 +546,11 @@ Value GetBiasMultiplier(OpBuilder& builder, Value binary_op,
 }
 
 bool HasOneTailUnitDimension(Attribute attr) {
-  auto elements = mlir::dyn_cast<DenseElementsAttr>(attr);
+  auto elements = mlir::dyn_cast_or_null<ElementsAttr>(attr);
   if (!elements) {
     return false;
   }
-  auto shape = elements.getType().getShape();
+  auto shape = elements.getShapedType().getShape();
   if (shape.empty()) {
     return true;
   }
@@ -524,29 +561,74 @@ bool HasOneTailUnitDimension(Attribute attr) {
 // Expand a given attribute to 4D with all 1s except 1 dimension.
 // The position of the non-1 dimension is specified by `output_channel_dim`.
 // Example: [1, 1, 5], 2 -> [1, 1, 5, 1]
-DenseElementsAttr ExpandTo4DForConvImpl(Attribute attr,
-                                        int output_channel_dim) {
+ElementsAttr ExpandTo4DForConvImpl(Attribute attr, int output_channel_dim) {
   assert(HasOneTailUnitDimension(attr));
-  auto elements = mlir::dyn_cast<DenseElementsAttr>(attr);
+  auto elements = mlir::dyn_cast_or_null<ElementsAttr>(attr);
+  if (!elements) return {};
   std::vector<int64_t> shape_data = {1, 1, 1, 1};
   const int vector_length = elements.getNumElements();
   shape_data[output_channel_dim] = vector_length;
-  auto new_shape =
-      RankedTensorType::get(shape_data, elements.getType().getElementType());
-  return elements.reshape(new_shape);
+  auto new_shape = RankedTensorType::get(shape_data, elements.getElementType());
+  if (auto dense_elements = mlir::dyn_cast<DenseElementsAttr>(elements)) {
+    return dense_elements.reshape(new_shape);
+  }
+  if (auto resource_attr =
+          mlir::dyn_cast<DenseResourceElementsAttr>(elements)) {
+    return DenseResourceElementsAttr::get(new_shape,
+                                          resource_attr.getRawHandle());
+  }
+  return {};
 }
 
-DenseElementsAttr ExpandTo4DForConv(Attribute attr,
-                                    int output_channel_dim = 0) {
+ElementsAttr ExpandTo4DForConv(Attribute attr, int output_channel_dim = 0) {
   return ExpandTo4DForConvImpl(attr, output_channel_dim);
 }
 
-DenseElementsAttr ExpandTo4DForDepthwiseConv(Attribute a) {
+ElementsAttr ExpandTo4DForDepthwiseConv(Attribute a) {
   return ExpandTo4DForConvImpl(a, 3);
 }
 
 TypeAttr RescaleQtype(Type input, Attribute factor) {
   return RescaleQuantizedType(input, factor);
+}
+
+// Returns true if the multiplication by factor (1/N) following a sum reduction
+// along axes can be fused into TFL::MeanOp.
+static bool CanFuseSumMulToMean(Value input, Attribute axes, Attribute factor) {
+  RankedTensorType input_type =
+      mlir::dyn_cast_or_null<RankedTensorType>(input.getType());
+  if (!input_type || !input_type.hasStaticShape()) return false;
+
+  auto dense_factor = mlir::dyn_cast_or_null<DenseElementsAttr>(factor);
+  if (!dense_factor || dense_factor.getNumElements() != 1) return false;
+  if (!mlir::isa<FloatType>(dense_factor.getElementType())) return false;
+
+  float factor_val =
+      (*dense_factor.getValues<APFloat>().begin()).convertToFloat();
+  if (factor_val <= 0.0f) return false;
+
+  auto dense_axes = mlir::dyn_cast_or_null<DenseIntElementsAttr>(axes);
+  if (!dense_axes || dense_axes.empty()) return false;
+
+  int64_t rank = input_type.getRank();
+  auto shape = input_type.getShape();
+  int64_t reduction_elements = 1;
+
+  llvm::SmallSet<int64_t, 4> unique_axes;
+  for (const APInt& val : dense_axes.getValues<APInt>()) {
+    int64_t axis = val.getSExtValue();
+    if (axis < 0) axis += rank;
+    if (axis < 0 || axis >= rank) return false;
+    if (unique_axes.insert(axis).second) {
+      reduction_elements *= shape[axis];
+    }
+  }
+
+  if (reduction_elements <= 0) return false;
+
+  float expected_factor = 1.0f / static_cast<float>(reduction_elements);
+  float diff = std::abs(factor_val - expected_factor);
+  return diff <= 1e-4f * expected_factor;
 }
 
 // Returns `true` if reducing `axes` in `input` with `keep_dims=true` results
@@ -758,18 +840,102 @@ Value Get1DShapeValue(OpBuilder& builder, Value value) {
                          DenseIntElementsAttr::get(output_type, num_elements));
 }
 
-Type GetEmbeddingLookupShape(Value lookup, Value value) {
-  auto lookup_type = mlir::cast<ShapedType>(lookup.getType());
-  if (!lookup_type.hasStaticShape()) {
-    return nullptr;
+// Builds the replacement for
+//   FullyConnected(OneHot(indices, depth, on=1, off=0, axis=-1), filter)
+// as an EmbeddingLookup into the transposed `filter`.
+//
+// OneHot yields an all-zero row for indices outside `[0, depth)`, so the FC
+// result for such an index is zero, whereas EmbeddingLookup rejects
+// out-of-range indices at runtime. To preserve the OneHot semantics, the
+// indices are clamped into range for the lookup, and the rows whose original
+// index was out of range are replaced with zeros:
+//   clamped = min(max(indices, 0), depth - 1)
+//   result = select(clamped == indices, lookup(clamped, filter^T), 0)
+// The filter itself is not modified, so no copy of the table is created.
+Value BuildOneHotLookup(OpBuilder& builder, Value fc_output, Value indices,
+                        Value filter) {
+  const Location loc = fc_output.getLoc();
+  auto filter_type = mlir::cast<RankedTensorType>(filter.getType());
+  const int64_t units = filter_type.getDimSize(0);
+  const int64_t depth = filter_type.getDimSize(1);
+  const Type element_type = filter_type.getElementType();
+  const Type i32 = builder.getI32Type();
+  const auto scalar_i32_type = RankedTensorType::get({}, i32);
+
+  // Flatten the indices to 1D.
+  auto indices_type = mlir::cast<ShapedType>(indices.getType());
+  Value flat_indices = indices;
+  if (indices_type.getRank() != 1) {
+    flat_indices = ReshapeOp::create(
+        builder, loc,
+        RankedTensorType::get({indices_type.getNumElements()}, i32), indices,
+        Get1DShapeValue(builder, indices));
   }
-  auto value_type = mlir::cast<ShapedType>(value.getType());
-  if (!value_type.hasStaticShape() || value_type.getRank() != 2) {
-    return nullptr;
+  auto flat_type = mlir::cast<RankedTensorType>(flat_indices.getType());
+  const int64_t num_indices = flat_type.getDimSize(0);
+
+  // Clamp the indices into `[0, depth)` and record which ones were in range.
+  Value zero_index = arith::ConstantOp::create(
+      builder, loc, DenseIntElementsAttr::get(scalar_i32_type, 0));
+  Value max_index = arith::ConstantOp::create(
+      builder, loc,
+      DenseIntElementsAttr::get(scalar_i32_type,
+                                static_cast<int32_t>(depth - 1)));
+  Value clamped = MinimumOp::create(
+      builder, loc, flat_type,
+      MaximumOp::create(builder, loc, flat_type, flat_indices, zero_index),
+      max_index);
+  Value in_range =
+      EqualOp::create(builder, loc, flat_type.clone(builder.getI1Type()),
+                      clamped, flat_indices);
+
+  // Look up the clamped indices in the transposed filter.
+  Value perm = arith::ConstantOp::create(
+      builder, loc,
+      DenseIntElementsAttr::get(RankedTensorType::get({2}, i32),
+                                llvm::ArrayRef<int32_t>{1, 0}));
+  Value table = TransposeOp::create(
+      builder, loc, RankedTensorType::get({depth, units}, element_type), filter,
+      perm);
+  auto lookup_type = RankedTensorType::get({num_indices, units}, element_type);
+  Value lookup =
+      EmbeddingLookupOp::create(builder, loc, lookup_type, clamped, table);
+
+  // Zero the rows of out-of-range indices.
+  auto mask_shape_type = RankedTensorType::get({2}, i32);
+  Value mask_shape = arith::ConstantOp::create(
+      builder, loc,
+      DenseIntElementsAttr::get(
+          mask_shape_type,
+          llvm::ArrayRef<int32_t>{ShapedType::isDynamic(num_indices)
+                                      ? -1
+                                      : static_cast<int32_t>(num_indices),
+                                  1}));
+  Value mask = ReshapeOp::create(
+      builder, loc,
+      RankedTensorType::get({num_indices, 1}, builder.getI1Type()), in_range,
+      mask_shape);
+  Value zero_value = arith::ConstantOp::create(
+      builder, loc,
+      builder.getZeroAttr(RankedTensorType::get({}, element_type)));
+  Value result =
+      SelectV2Op::create(builder, loc, lookup_type, mask, lookup, zero_value);
+
+  if (result.getType() == fc_output.getType()) return result;
+  auto output_type = mlir::cast<ShapedType>(fc_output.getType());
+  SmallVector<int32_t> output_shape;
+  for (int64_t dim : output_type.getShape()) {
+    output_shape.push_back(
+        ShapedType::isDynamic(dim) ? -1 : static_cast<int32_t>(dim));
   }
-  SmallVector<int64_t> new_shape = {lookup_type.getNumElements(),
-                                    value_type.getDimSize(0)};
-  return value_type.clone(new_shape);
+  Value output_shape_value = arith::ConstantOp::create(
+      builder, loc,
+      DenseIntElementsAttr::get(
+          RankedTensorType::get({static_cast<int64_t>(output_shape.size())},
+                                i32),
+          llvm::ArrayRef<int32_t>(output_shape)));
+  return ReshapeOp::create(builder, loc, output_type, result,
+                           output_shape_value);
 }
 
 // Creates FullyConnected op from params and returns the output.
@@ -849,6 +1015,127 @@ bool IsPermutationNCHW(Value perm) {
 }
 
 #include "tflite/converter/transforms/generated_optimize.inc"
+
+// The patterns below handle TF ops left in the IR by the TensorFlow lowering.
+// They match the TF ops by name so that this pass does not depend on the TF
+// dialect, which the StableHLO conversion path does not use.
+
+// sqrt(1/2). Compared against f32 constants after rounding to f32.
+constexpr double kSqrtHalf = 0.707106769;
+
+// Returns true if `value` is defined by an `arith.constant` of f32 elements
+// that are all equal to `expected`.
+bool IsF32ConstantEqualTo(Value value, double expected) {
+  auto cst = value.getDefiningOp<arith::ConstantOp>();
+  if (!cst) return false;
+  auto attr = mlir::dyn_cast<ElementsAttr>(cst.getValue());
+  if (!attr || !attr.getShapedType().getElementType().isF32()) return false;
+  return FloatValueEquals(attr, expected);
+}
+
+// Returns the single operand of `value`'s defining op if the op is named
+// `op_name` and has one operand and one result, and nullptr otherwise.
+Value GetUnaryOperandIfOpNamed(Value value, llvm::StringRef op_name) {
+  Operation* op = value.getDefiningOp();
+  if (!op || op->getName().getStringRef() != op_name ||
+      op->getNumOperands() != 1 || op->getNumResults() != 1) {
+    return nullptr;
+  }
+  return op->getOperand(0);
+}
+
+template <typename BinaryOp>
+BinaryOp GetDefiningOpWithoutActivation(Value value) {
+  auto op = value.getDefiningOp<BinaryOp>();
+  if (!op || op.getFusedActivationFunction() != "NONE") return nullptr;
+  return op;
+}
+
+// The constant folding in this pass might produce constants in the TF dialect.
+// Legalizes `tf.Const` to `tfl.pseudo_const`.
+struct LegalizeTFConstOp : public RewritePattern {
+  explicit LegalizeTFConstOp(MLIRContext* context)
+      : RewritePattern("tf.Const", /*benefit=*/1, context) {}
+
+  LogicalResult matchAndRewrite(Operation* op,
+                                PatternRewriter& rewriter) const override {
+    auto value = op->getAttrOfType<ElementsAttr>("value");
+    if (!value || op->getNumResults() != 1) return failure();
+    rewriter.replaceOp(op, TFL::ConstOp::create(rewriter, op->getLoc(), value));
+    return success();
+  }
+};
+
+// Replaces
+//   0.5 * x * (1 + tf.Erf(x * sqrt_1_2))
+// with tfl.gelu(x, approximate = false).
+struct MatchGeluWithTFErf : public OpRewritePattern<TFL::MulOp> {
+  explicit MatchGeluWithTFErf(MLIRContext* context)
+      : OpRewritePattern<TFL::MulOp>(context, /*benefit=*/8) {}
+
+  LogicalResult matchAndRewrite(TFL::MulOp mul,
+                                PatternRewriter& rewriter) const override {
+    if (mul.getFusedActivationFunction() != "NONE") return failure();
+    auto mul_half = GetDefiningOpWithoutActivation<TFL::MulOp>(mul.getLhs());
+    auto add_one = GetDefiningOpWithoutActivation<TFL::AddOp>(mul.getRhs());
+    if (!mul_half || !add_one) return failure();
+    Value input = mul_half.getLhs();
+    Value erf_input = GetUnaryOperandIfOpNamed(add_one.getLhs(), "tf.Erf");
+    if (!erf_input) return failure();
+    auto mul_sqrt = GetDefiningOpWithoutActivation<TFL::MulOp>(erf_input);
+    if (!mul_sqrt || mul_sqrt.getLhs() != input) return failure();
+    if (!IsF32ConstantEqualTo(mul_half.getRhs(), 0.5) ||
+        !IsF32ConstantEqualTo(add_one.getRhs(), 1) ||
+        !IsF32ConstantEqualTo(mul_sqrt.getRhs(), kSqrtHalf)) {
+      return failure();
+    }
+    if (!mul_half->hasOneUse() || !add_one->hasOneUse() ||
+        !add_one.getLhs().hasOneUse() || !mul_sqrt->hasOneUse()) {
+      return failure();
+    }
+    rewriter.replaceOpWithNewOp<TFL::GeluOp>(mul, mul.getType(), input,
+                                             rewriter.getBoolAttr(false));
+    return success();
+  }
+};
+
+// Replaces
+//   0.5 * x * tf.Erfc(-x * sqrt_1_2)
+// with tfl.gelu(x, approximate = false).
+struct MatchGeluWithTFErfc : public OpRewritePattern<TFL::MulOp> {
+  explicit MatchGeluWithTFErfc(MLIRContext* context)
+      : OpRewritePattern<TFL::MulOp>(context, /*benefit=*/7) {}
+
+  LogicalResult matchAndRewrite(TFL::MulOp mul,
+                                PatternRewriter& rewriter) const override {
+    if (mul.getFusedActivationFunction() != "NONE") return failure();
+    auto mul_half = GetDefiningOpWithoutActivation<TFL::MulOp>(mul.getLhs());
+    if (!mul_half) return failure();
+    Value input = mul_half.getLhs();
+    Value erfc_input = GetUnaryOperandIfOpNamed(mul.getRhs(), "tf.Erfc");
+    if (!erfc_input) return failure();
+    auto mul_sqrt = GetDefiningOpWithoutActivation<TFL::MulOp>(erfc_input);
+    if (!mul_sqrt) return failure();
+    auto neg = mul_sqrt.getLhs().getDefiningOp<TFL::NegOp>();
+    if (!neg || neg.getX() != input) return failure();
+    if (!IsF32ConstantEqualTo(mul_half.getRhs(), 0.5) ||
+        !IsF32ConstantEqualTo(mul_sqrt.getRhs(), kSqrtHalf)) {
+      return failure();
+    }
+    if (!mul_half->hasOneUse() || !mul.getRhs().hasOneUse() ||
+        !mul_sqrt->hasOneUse()) {
+      return failure();
+    }
+    rewriter.replaceOpWithNewOp<TFL::GeluOp>(mul, mul.getType(), input,
+                                             rewriter.getBoolAttr(false));
+    return success();
+  }
+};
+
+void AddTFOpPatterns(MLIRContext* context, RewritePatternSet& patterns) {
+  patterns.add<LegalizeTFConstOp, MatchGeluWithTFErf, MatchGeluWithTFErfc>(
+      context);
+}
 
 // Get the number of leading 1s in the shape of the given input.
 // Ex. input_shape = [1 x 1 x 1 x 1 x 2 x 1] => 4
@@ -1352,8 +1639,8 @@ struct Convert2DUpscalingToResizeNearestNeighor
 
     auto reshape_op = TFL::ReshapeOp::create(
         rewriter, gather_nd_first->getLoc(),
-        tensorflow::GetTypeFromTFTensorShape(reshape_shape_in_int64,
-                                             result_type.getElementType()),
+        mlir::TFL::GetTypeFromTFLiteShape(reshape_shape_in_int64,
+                                          result_type.getElementType()),
         params_value, reshape_shape_const_op.getResult());
 
     // Add TFL::resize_nearest_neighor op for 2x upscaling.
@@ -1690,6 +1977,17 @@ struct FuseMulAndFullyConnected
       if (multiplier_shape.getShape().size() != 1) return failure();
     }
 
+    // FC(Mul(x, s), W) -> FC(x, Mul(W, s)) is only valid when Mul does not
+    // change the shape of x. Expanding broadcasts (e.g. [..., 1] * [K] ->
+    // [..., K]) change the FC input feature size; folding the scale into W
+    // while feeding the original x produces an invalid graph
+    // (tensorflow/tensorflow#124103).
+    if (mul_op.getLhs().getType() != mul_op.getType()) {
+      return rewriter.notifyMatchFailure(
+          fc_op,
+          "Mul changes LHS shape; cannot fold into FullyConnected filter");
+    }
+
     // We rely on constant folding, implemented only for F32. Check types.
     if (!IsF32Value(mul_op.getRhs()) || !IsF32Value(fc_op.getFilter())) {
       return failure();
@@ -1855,12 +2153,24 @@ struct FuseFullyConnectedAndMul : public OpRewritePattern<TFL::MulOp> {
                            /*fusedActivationFunction=*/
                            rewriter.getStringAttr("NONE"))
             .getOutput();
-    // If bias isn't None, it needs to be multiplied as well.
+    // If bias isn't None, it needs to be multiplied as well. Use the
+    // multiplier flattened to 1-D: `cst` may have leading unit dims (e.g.
+    // [1, 1, 1, C]), and multiplying the 1-D bias by it directly would
+    // broadcast the bias to that rank.
     if (!mlir::isa<NoneType>(bias.getType())) {
-      bias = TFL::MulOp::create(rewriter, mul_op.getLoc(), bias, constant_val,
-                                /*fusedActivationFunction=*/
-                                rewriter.getStringAttr("NONE"))
-                 .getOutput();
+      Value bias_multiplier = constant_val;
+      auto bias_type = mlir::dyn_cast<RankedTensorType>(bias.getType());
+      if (bias_type && bias_type.getRank() == 1 && shape.size() != 1) {
+        auto flat_cst = cst.reshape(RankedTensorType::get(
+            {element_size}, cst.getType().getElementType()));
+        bias_multiplier = arith::ConstantOp::create(
+            rewriter, mul_op.getLoc(), flat_cst.getType(), flat_cst);
+      }
+      bias =
+          TFL::MulOp::create(rewriter, mul_op.getLoc(), bias, bias_multiplier,
+                             /*fusedActivationFunction=*/
+                             rewriter.getStringAttr("NONE"))
+              .getOutput();
     }
 
     auto fc = TFL::FullyConnectedOp::create(
@@ -2015,7 +2325,7 @@ struct FuseAffinOpAndMulWithQDQs : public OpRewritePattern<TFL::MulOp> {
     rewriter.setInsertionPoint(q_op);
     Location loc = affine_op.getLoc();
 
-    DenseElementsAttr broadcasted_gamma_attr =
+    ElementsAttr broadcasted_gamma_attr =
         ExpandTo4DForConv(gamma_cst, filter_output_dim);
     auto broadcasted_gamma =
         ConstOp::create(rewriter, loc, broadcasted_gamma_attr);
@@ -2082,20 +2392,20 @@ struct FuseBinaryOpToFollowingAffineOp : public OpRewritePattern<AffineOpType> {
     // Affine op.
     Value filter = fc_op.getFilter();
     Value bias = fc_op.getBias();
-    DenseFPElementsAttr filter_cst, bias_cst;
-    if (!matchPattern(filter, m_Constant(&filter_cst))) {
+    ElementsAttr filter_attr, bias_attr;
+    if (!matchPattern(filter, m_Constant(&filter_attr))) {
       // The filter maybe quantized, then we should set it to the real constant.
       auto dq = llvm::dyn_cast_or_null<DequantizeOp>(filter.getDefiningOp());
       if (!dq) return failure();
       auto q =
           llvm::dyn_cast_or_null<QuantizeOp>(dq.getInput().getDefiningOp());
-      if (!q || !matchPattern(q.getInput(), m_Constant(&filter_cst))) {
+      if (!q || !matchPattern(q.getInput(), m_Constant(&filter_attr))) {
         return failure();
       }
       filter = q.getInput();
     }
     if (!mlir::isa<NoneType>(bias.getType()) &&
-        !matchPattern(bias, m_Constant(&bias_cst)))
+        !matchPattern(bias, m_Constant(&bias_attr)))
       return failure();
     auto binary_op_activation_func =
         binary_op->template getAttrOfType<StringAttr>(
@@ -2103,6 +2413,15 @@ struct FuseBinaryOpToFollowingAffineOp : public OpRewritePattern<AffineOpType> {
     if (!binary_op_activation_func ||
         binary_op_activation_func.getValue() != "NONE")
       return failure();
+
+    auto filter_cst = mlir::dyn_cast<DenseFPElementsAttr>(filter_attr);
+    auto bias_cst = mlir::dyn_cast_or_null<DenseFPElementsAttr>(bias_attr);
+    if (!filter_cst || (bias_attr && !bias_cst)) {
+      // Not all-dense weights: try the DenseResourceElementsAttr path, which
+      // requires a resource filter (the bias may be none, dense or resource).
+      return RewriteWithResourceFilter(fc_op, binary_op, cst_value, filter,
+                                       filter_attr, bias, bias_attr, rewriter);
+    }
     ShapedType filter_type = filter_cst.getType();
 
     if (llvm::isa<AddOp, SubOp>(binary_op)) {
@@ -2183,6 +2502,139 @@ struct FuseBinaryOpToFollowingAffineOp : public OpRewritePattern<AffineOpType> {
   }
 
  private:
+  // Returns the f32 values of `attr`, read directly from its blob, or nullopt
+  // if it is not an f32 resource with a well-formed blob.
+  static std::optional<ArrayRef<float>> GetF32ResourceValues(
+      DenseResourceElementsAttr attr) {
+    ShapedType type = attr.getType();
+    if (!type.getElementType().isF32() || !type.hasStaticShape()) {
+      return std::nullopt;
+    }
+    AsmResourceBlob* blob = GetResourceBlob(attr);
+    if (!blob) return std::nullopt;
+    ArrayRef<char> data = blob->getData();
+    const size_t num_elements = type.getNumElements();
+    if (data.size() != num_elements * sizeof(float) ||
+        reinterpret_cast<uintptr_t>(data.data()) % alignof(float) != 0) {
+      return std::nullopt;
+    }
+    return ArrayRef<float>(reinterpret_cast<const float*>(data.data()),
+                           num_elements);
+  }
+
+  // The rewrite of `matchAndRewrite` for an f32 filter held in a
+  // DenseResourceElementsAttr. The filter is read from its blob and a scaled
+  // filter is written to a new blob, so large weights are never materialized
+  // as DenseElementsAttr. The arithmetic uses APFloat, element by element in
+  // the same order as the dense path, so both paths give the same values.
+  static LogicalResult RewriteWithResourceFilter(
+      AffineOpType fc_op, Operation* binary_op, APFloat cst_value, Value filter,
+      ElementsAttr filter_attr, Value bias, ElementsAttr bias_attr,
+      PatternRewriter& rewriter) {
+    auto filter_res = mlir::dyn_cast<DenseResourceElementsAttr>(filter_attr);
+    if (!filter_res) return failure();
+    if (&cst_value.getSemantics() != &APFloat::IEEEsingle()) return failure();
+    std::optional<ArrayRef<float>> filter_values =
+        GetF32ResourceValues(filter_res);
+    if (!filter_values) return failure();
+    ShapedType filter_type = filter_res.getType();
+    constexpr auto kRounding = APFloat::rmNearestTiesToEven;
+
+    if (llvm::isa<AddOp, SubOp>(binary_op)) {
+      auto padding = fc_op->template getAttrOfType<StringAttr>("padding");
+      if (padding && padding.getValue() != "VALID") return failure();
+
+      // w * (x + c) + b => w * x + (w * c + b)
+      if (llvm::isa<SubOp>(binary_op)) cst_value.changeSign();
+
+      auto [bias_size, slice_size] =
+          GetBiasDimAndSliceSize(filter_type.getShape(), fc_op);
+
+      SmallVector<float> new_bias;
+      if (!bias_attr) {  // none bias, a list of zeros
+        new_bias.assign(bias_size, 0.0f);
+      } else if (!bias_attr.getElementType().isF32()) {
+        return failure();
+      } else if (auto dense = mlir::dyn_cast<DenseFPElementsAttr>(bias_attr)) {
+        new_bias.assign(dense.value_begin<float>(), dense.value_end<float>());
+      } else if (auto res =
+                     mlir::dyn_cast<DenseResourceElementsAttr>(bias_attr)) {
+        std::optional<ArrayRef<float>> values = GetF32ResourceValues(res);
+        if (!values) return failure();
+        new_bias.assign(values->begin(), values->end());
+      } else {
+        return failure();
+      }
+      if (new_bias.size() == 1) {  // scalar bias, broadcast it
+        new_bias.assign(bias_size, new_bias.front());
+      } else if (static_cast<int64_t>(new_bias.size()) != bias_size) {
+        return failure();
+      }
+
+      SmallVector<APFloat> acc;
+      acc.reserve(bias_size);
+      for (float value : new_bias) acc.emplace_back(value);
+      const int64_t num_filter_elements = filter_values->size();
+      for (int64_t i = 0; i < num_filter_elements; ++i) {
+        const int64_t bias_index = (i / slice_size) % bias_size;
+        APFloat product((*filter_values)[i]);
+        product.multiply(cst_value, kRounding);
+        acc[bias_index].add(product, kRounding);
+      }
+      for (int64_t i = 0; i < bias_size; ++i) {
+        new_bias[i] = acc[i].convertToFloat();
+      }
+
+      auto new_bias_type =
+          RankedTensorType::get({bias_size}, filter_type.getElementType());
+      auto new_bias_op = ConstOp::create(
+          rewriter, fc_op.getLoc(), new_bias_type,
+          DenseFPElementsAttr::get(new_bias_type, ArrayRef<float>(new_bias)));
+      rewriter.modifyOpInPlace(fc_op, [&] {
+        fc_op.setOperand(0, binary_op->getOperand(0));
+        fc_op.setOperand(2, new_bias_op);
+      });
+      return success();
+    }
+
+    if (llvm::isa<MulOp, DivOp>(binary_op)) {
+      // A quantized filter (through quantize and dequantize ops) would also
+      // need its quantization parameters rescaled, which is not done here.
+      if (fc_op.getFilter() != filter) return failure();
+      // w * (x ' c) + b => (w ' c) x + b
+      const bool is_mul = llvm::isa<MulOp>(binary_op);
+      // The source blob is not released here: other constants, possibly in
+      // other functions, may still reference it.
+      AsmResourceBlob blob = HeapAsmResourceBlob::allocate(
+          filter_values->size() * sizeof(float), /*align=*/64,
+          /*dataIsMutable=*/true);
+      float* out = reinterpret_cast<float*>(blob.getMutableData().data());
+      for (size_t i = 0; i < filter_values->size(); ++i) {
+        APFloat value((*filter_values)[i]);
+        if (is_mul) {
+          value.multiply(cst_value, kRounding);
+        } else {
+          value.divide(cst_value, kRounding);
+        }
+        out[i] = value.convertToFloat();
+      }
+      auto new_filter = DenseResourceElementsAttr::get(
+          filter_type,
+          (filter_res.getRawHandle().getKey() + (is_mul ? "_mul" : "_div"))
+              .str(),
+          std::move(blob));
+      // A new constant, in case the original one is shared by other ops.
+      auto new_filter_op = ConstOp::create(rewriter, fc_op.getLoc(),
+                                           filter.getType(), new_filter);
+      rewriter.modifyOpInPlace(fc_op, [&] {
+        fc_op.setOperand(0, binary_op->getOperand(0));
+        fc_op.setOperand(1, new_filter_op);
+      });
+      return success();
+    }
+    return failure();
+  }
+
   // Returns the dimension length of the channel dimension and also the slide
   // size by each position in the channel dimension accordingly. tfl.conv2d and
   // tfl.fully_connected has heading channel dimension, but tfl.depthwise_conv2d
@@ -2349,6 +2801,18 @@ struct FuseUnpackAndConcatToReshape
     auto output_type = mlir::cast<ShapedType>(concat_op.getType());
     if (!output_type.hasStaticShape()) {
       return failure();
+    }
+
+    // The fusion is only valid when concat_axis == unpack_axis (normalized).
+    if (unpack_op.getNum() > 1) {
+      int64_t output_rank = output_type.getRank();
+      int64_t unpack_input_rank =
+          mlir::cast<ShapedType>(unpack_op.getInput().getType()).getRank();
+      int64_t unpack_axis = static_cast<int32_t>(unpack_op.getAxis());
+      if (unpack_axis < 0) unpack_axis += unpack_input_rank;
+      int64_t concat_axis = static_cast<int32_t>(concat_op.getAxis());
+      if (concat_axis < 0) concat_axis += output_rank;
+      if (concat_axis != unpack_axis) return failure();
     }
 
     auto new_shape_array = output_type.getShape();
@@ -3231,8 +3695,31 @@ struct FullyConnectedSwapOperandsWhenLHSIsConst
     auto input = fc.getInput();
     auto filter = fc.getFilter();
 
-    if (!matchPattern(input, m_Constant()) ||
-        matchPattern(filter, m_Constant()))
+    auto is_const_or_qconst = [](Value v) {
+      return matchPattern(v, m_Constant()) ||
+             llvm::isa_and_nonnull<TFL::QConstOp, TFL::SparseConstOp,
+                                   TFL::SparseQConstOp>(v.getDefiningOp());
+    };
+    // Guard against swapping operands if the filter is already a constant or
+    // a dequantize of a 4- or 8-bit quantized constant that the constant folder
+    // will fold. Dequantized constants that the folder cannot fold (such as f16
+    // or i16 weights) are left to swap so the filter slot receives a real
+    // constant for downstream legalization (e.g. DarwiNN).
+    auto is_foldable_dequant_qconst = [](Value v) {
+      auto dequant = v.getDefiningOp<TFL::DequantizeOp>();
+      if (!dequant) return false;
+      auto qconst = dequant.getInput().getDefiningOp<TFL::QConstOp>();
+      if (!qconst) return false;
+      auto shaped_type = mlir::dyn_cast<ShapedType>(qconst.getType());
+      if (!shaped_type) return false;
+      auto quant_type =
+          mlir::dyn_cast<quant::QuantizedType>(shaped_type.getElementType());
+      if (!quant_type) return false;
+      unsigned bit_width = quant_type.getStorageTypeIntegralWidth();
+      return bit_width == 4 || bit_width == 8;
+    };
+    if (!matchPattern(input, m_Constant()) || is_const_or_qconst(filter) ||
+        is_foldable_dequant_qconst(filter))
       return failure();
 
     auto input_type = mlir::dyn_cast<RankedTensorType>(input.getType());
@@ -3286,6 +3773,70 @@ struct FullyConnectedSwapOperandsWhenLHSIsConst
   }
 };
 
+// Replaces a non-constant shape operand of `tfl.reshape` with a constant shape
+// tensor when both the input and output tensor types are ranked with exactly
+// one dynamic dimension (e.g., `tensor<?x64x64x32xf32>` ->
+// `tensor<?x64x32x64xf32>` gets shape `dense<[-1, 64, 32, 64]>`).
+//
+// This eliminates redundant dynamic shape computation chains such as
+// `tfl.shape -> tfl.strided_slice -> tfl.pack` (commonly emitted by
+// `tf.keras.layers.Reshape` when the batch dimension is dynamic) while
+// preserving dynamic batching in the exported TFLite model.
+struct ReplaceDynamicReshapeShapeWithConst
+    : public OpRewritePattern<TFL::ReshapeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(TFL::ReshapeOp reshape_op,
+                                PatternRewriter& rewriter) const override {
+    Value shape = reshape_op.getShape();
+    // Skip constants and block arguments (e.g., explicit runtime shape inputs).
+    if (!shape.getDefiningOp() || matchPattern(shape, m_Constant())) {
+      return failure();
+    }
+
+    // Skip constant inputs (e.g., `tfl.pseudo_const` with a dynamic result
+    // type) so `ReshapeOp::fold()` is not invoked on a dynamic `result_type`.
+    if (matchPattern(reshape_op.getInput(), m_Constant())) {
+      return failure();
+    }
+
+    auto input_type =
+        mlir::dyn_cast<RankedTensorType>(reshape_op.getInput().getType());
+    auto output_type = mlir::dyn_cast<RankedTensorType>(reshape_op.getType());
+    if (!input_type || !output_type || input_type.getNumDynamicDims() != 1 ||
+        output_type.getNumDynamicDims() != 1) {
+      return failure();
+    }
+
+    // All static output dimensions must be > 0 so `-1` inference is
+    // well-defined, and their product must not overflow `int64_t` (checked by
+    // `GetReshapeOutputType()` during verification).
+    int64_t static_output_elems = 1;
+    SmallVector<int32_t, 4> new_shape;
+    new_shape.reserve(output_type.getRank());
+    for (int64_t dim : output_type.getShape()) {
+      if (ShapedType::isDynamic(dim)) {
+        new_shape.push_back(-1);
+      } else {
+        if (dim <= 0 || dim > std::numeric_limits<int32_t>::max() ||
+            dim > std::numeric_limits<int64_t>::max() / static_output_elems) {
+          return failure();
+        }
+        static_output_elems *= dim;
+        new_shape.push_back(static_cast<int32_t>(dim));
+      }
+    }
+
+    auto shape_const =
+        arith::ConstantOp::create(rewriter, reshape_op.getLoc(),
+                                  GetI32ElementsAttr(new_shape, &rewriter));
+    rewriter.modifyOpInPlace(reshape_op, [&]() {
+      reshape_op.getShapeMutable().assign(shape_const);
+    });
+    return success();
+  }
+};
+
 // Adds canonicalization patterns to the list of patterns.
 void AddCanonicalizationPatterns(MLIRContext* context,
                                  RewritePatternSet* patterns) {
@@ -3316,6 +3867,7 @@ void OptimizePass::runOnOperation() {
   // we explore these potentially first and then fuse the binary ops with the
   // following ops in a second pattern match.
   TFL::populateWithGenerated(patterns);
+  AddTFOpPatterns(ctx, patterns);
   patterns
       .add<OptimizeGatherNdToSlice, OptimizeGatherNdSlidingWindow,
            Convert2DUpscalingToResizeNearestNeighor, FuseFullyConnectedAndAdd,
@@ -3334,6 +3886,7 @@ void OptimizePass::runOnOperation() {
   // Fuse the binary ops with the following ops.
   RewritePatternSet phase_2_patterns(&getContext());
   TFL::populateWithGenerated(phase_2_patterns);
+  AddTFOpPatterns(ctx, phase_2_patterns);
   phase_2_patterns.add<
       FuseLogSoftmax, FuseFullyConnectedAndAdd, FuseAddAndFullyConnected,
       FuseFullyConnectedAndMul, FuseFullyConnectedAndReluX<TFL::ReluOp, kRelu>,
@@ -3361,5 +3914,10 @@ void OptimizePass::runOnOperation() {
   (void)applyPatternsGreedily(func, std::move(phase_2_patterns));
 }
 
-}  // namespace TFL
-}  // namespace mlir
+void SimplifyDynamicReshapePass::runOnOperation() {
+  RewritePatternSet patterns(&getContext());
+  patterns.add<ReplaceDynamicReshapeShapeWithConst>(&getContext());
+  (void)applyPatternsGreedily(getOperation(), std::move(patterns));
+}
+
+}  // namespace mlir::TFL

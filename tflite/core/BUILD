@@ -1,3 +1,18 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
@@ -336,6 +351,29 @@ cc_library(
 
 # Test signature runner.
 cc_test(
+    name = "interpreter_builder_specialization_test",
+    size = "small",
+    srcs = ["interpreter_builder_specialization_test.cc"],
+    data = [
+        "//tflite:testdata/multi_signatures.bin",
+        "//tflite:testdata/no_signatures.bin",
+        "//tflite:testdata/no_signatures_no_tensor_names.bin",
+    ],
+    deps = [
+        ":framework",
+        ":signature_runner",
+        "//tflite:model_builder",
+        "//tflite:version",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "//tflite/testing:util",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_test(
     name = "signature_runner_test",
     size = "small",
     srcs = ["signature_runner_test.cc"],
@@ -348,11 +386,14 @@ cc_test(
     deps = [
         ":framework",
         ":signature_runner",
+        "//tflite:interpreter_options_header",
         "//tflite:model_builder",
         "//tflite/converter/core:model_builder_base",
         "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
         "//tflite/testing:util",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
@@ -387,6 +428,7 @@ cc_test(
         ":framework",
         "//tflite:framework",
         "//tflite:string_util",
+        "//tflite:version",
         "//tflite/converter:allocation",
         "//tflite/core/api",
         "//tflite/core/api:verifier",
@@ -491,6 +533,7 @@ cc_library(
         "//tflite/c:common_internal",
         "//tflite/converter/experimental/remat:metadata_util",
         "//tflite/core/api",
+        "//tflite/core/c:allocator_internal",
         "//tflite/core/c:c_api_types",
         "//tflite/core/c:common",
         "//tflite/experimental/resource",
@@ -525,6 +568,7 @@ cc_test(
         "//tflite:framework",
         "//tflite:util",
         "//tflite/c:c_api_types",
+        "//tflite/core/c:common",
         "//tflite/kernels:builtin_ops",  # build_cleaner: keep
         "@com_google_absl//absl/log:check",
         "@com_google_googletest//:gtest_main",

@@ -14,7 +14,13 @@
 
 #include "litert/cc/litert_compiled_model.h"
 
+#include <array>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <ios>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,39 +32,78 @@
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/detached_buffer.h"  // from @flatbuffers
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_scheduling_info.h"
+#include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_model.h"
+#include "litert/c/litert_opaque_options.h"
+#include "litert/c/litert_options.h"
+#include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/c/litert_tensor_buffer_types.h"
+#include "litert/c/options/litert_runtime_options.h"
+#include "litert/cc/internal/litert_consts.h"
+#include "litert/cc/litert_api_types.h"
+#include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_environment.h"
+#include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_layout.h"
+#include "litert/cc/litert_model.h"
+#include "litert/cc/litert_model_types.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/litert_ranked_tensor_type.h"
+#include "litert/cc/litert_string_util.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/litert_tensor_buffer_requirements.h"
 #include "litert/cc/litert_tensor_buffer_types.h"
 #include "litert/cc/options/litert_runtime_options.h"
-// copybara:uncomment_begin(google internal)
-// #include "litert/runtime/compiled_model.h"
-// copybara:uncomment_end
+#include "litert/compiler/plugin/compiler_plugin.h"
+#include "litert/core/cache/compilation_cache.h"
+#include "litert/core/environment.h"
+#include "litert/core/filesystem.h"
+#include "litert/core/model/model.h"
+#include "litert/core/options.h"
+#include "litert/runtime/compiled_model.h"
+#include "litert/runtime/external_litert_buffer_context.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
 #include "litert/test/testdata/simple_model_test_vectors.h"
 // copybara:uncomment_begin(google internal)
 // #include "tflite/core/subgraph.h"
-// #include "tflite/interpreter.h"
 // copybara:uncomment_end
+#include "tflite/interpreter.h"
+#include "tflite/schema/schema_generated.h"
 
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+// #include "litert/abi/litert_test_init.h"
+// #endif
+// copybara:uncomment_end(google internal)
+
+using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using ::testing::FloatNear;
+using ::testing::HasSubstr;
 using ::testing::Pointwise;
 using ::testing::SizeIs;
+using ::testing::litert::IsError;
 using ::testing::litert::IsOkAndHolds;
 
 namespace litert {
 namespace {
+
+class CompiledModelTestPeer : public CompiledModel {
+ public:
+  using CompiledModel::Create;
+};
 
 #if defined(_WIN32)
 constexpr bool kSupportsErrorReporterApi = false;
@@ -67,28 +112,240 @@ constexpr bool kSupportsErrorReporterApi = true;
 #endif
 
 // copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+// // White-box tests that rely on accessing tflite::Interpreter
+// // don't work with LiteRT in Play services, in general, since there may be
+// // a version mismatch between the version of tflite::Interpreter
+// // in the runtime and the version in the client.
+// // Hence we disable such tests when testing LiteRT in Play services.
 // tflite::Subgraph::SubgraphAllocInfo GetPrimarySubgraphAllocInfo(
 //     tflite::Interpreter& interpreter) {
 //   tflite::Subgraph::SubgraphAllocInfo alloc_info{};
 //   interpreter.primary_subgraph().GetMemoryAllocInfo(&alloc_info);
 //   return alloc_info;
 // }
+// #endif
 // copybara:uncomment_end
 
-TEST(CompiledModelTest, Basic) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+// A test fixture that creates a default LiteRT Environment.  This is the
+// parameterization point for alternate (e.g. Play-services) environments.
+//
+// [Formatting disabled because clang-format mishandles copybara comments.]
+// clang-format off
+class CompiledModelWithDefaultEnvironmentTest : public ::testing::Test {
+ protected:
+// copybara:uncomment_begin(google internal)
+// #if TEST_LITERT_IN_PLAY_SERVICES
+//   Expected<Environment> env_ = GmsLiteRtInitializeEnvironmentForTesting();
+// 
+//   void SetUp() override {
+//     ABSL_LOG(INFO) << "LiteRT environment set to use Play services native code";
+//     LITERT_ASSERT_OK(env_);
+//   }
+// #else
+// copybara:uncomment_end
+  Expected<Environment> env_ = Environment::Create({});
 
+  void SetUp() override { LITERT_ASSERT_OK(env_); }
+// copybara:uncomment_begin(google internal)
+// #endif
+// copybara:uncomment_end
+};
+// clang-format on
+
+TEST(CompiledModelTest, NpuSignatureSelectionPrunesMetadataOnCacheHit) {
+  const std::string cache_dir =
+      ::testing::TempDir() + "/signature_selection_cache";
+  LITERT_ASSERT_OK(internal::MkDir(cache_dir));
+  const std::string plugin_dir = testing::GetLiteRtPath("vendors/examples/");
+  const LiteRtEnvOption env_options[] = {
+      {kLiteRtEnvOptionTagCompilerPluginLibraryDir,
+       LiteRtAny{.type = kLiteRtAnyTypeString,
+                 .str_value = plugin_dir.c_str()}},
+      {kLiteRtEnvOptionTagCompilerCacheDir,
+       LiteRtAny{.type = kLiteRtAnyTypeString, .str_value = cache_dir.c_str()}},
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, LiteRtEnvironmentT::CreateWithOptions(env_options));
+  LiteRtModel raw_model = nullptr;
+  ASSERT_EQ(LiteRtCreateModelFromFile(
+                env.get(), testing::GetTestFilePath(kModelFileName).c_str(),
+                &raw_model),
+            kLiteRtStatusOk);
+  std::unique_ptr<LiteRtModelT> model(raw_model);
+  auto* original = model->Signatures().front();
+  std::vector<LiteRtTensor> inputs;
+  std::vector<LiteRtTensor> outputs;
+  for (size_t i = 0; i < original->InputNames().size(); ++i) {
+    inputs.push_back(original->GetInputTensor(i));
+  }
+  for (size_t i = 0; i < original->OutputNames().size(); ++i) {
+    outputs.push_back(original->GetOutputTensor(i));
+  }
+  // The cached FlatBuffer contains only the original signature; the incoming
+  // model also exposes an inactive alias of the same graph.
+  model->EmplaceSignature(&original->GetSubgraph(), original->InputNames(),
+                          inputs, original->OutputNames(), outputs, "unused");
+  ASSERT_EQ(model->Signatures().size(), 2);
+
+  LiteRtOptions raw_options = nullptr;
+  ASSERT_EQ(LiteRtCreateOptions(&raw_options), kLiteRtStatusOk);
+  std::unique_ptr<LiteRtOptionsT, decltype(&LiteRtDestroyOptions)> options(
+      raw_options, LiteRtDestroyOptions);
+  ASSERT_EQ(
+      LiteRtSetOptionsHardwareAccelerators(
+          options.get(), kLiteRtHwAcceleratorCpu | kLiteRtHwAcceleratorNpu),
+      kLiteRtStatusOk);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto runtime_options, RuntimeOptions::Create());
+  const StringView selected[] = {kDefaultSignatureKey};
+  LITERT_ASSERT_OK(runtime_options.SetSelectedSignatures(selected));
+  const char* identifier = nullptr;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  ASSERT_EQ(LrtGetOpaqueRuntimeOptionsData(runtime_options.Get(), &identifier,
+                                           &payload, &payload_deleter),
+            kLiteRtStatusOk);
+  LiteRtOpaqueOptions opaque_options = nullptr;
+  ASSERT_EQ(LiteRtCreateOpaqueOptions(identifier, payload, payload_deleter,
+                                      &opaque_options),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtAddOpaqueOptions(options.get(), opaque_options),
+            kLiteRtStatusOk);
+  // Seed a cache hit without requiring an NPU to execute a compiled graph.
+  options->selected_signature_keys = {kDefaultSignatureKey};
+  auto plugins = internal::CompilerPlugin::LoadPlugins(
+      {plugin_dir}, &env->GetOptions(), options.get());
+  LITERT_ASSERT_OK(plugins);
+  ASSERT_FALSE(plugins->empty());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto cache_key,
+                              internal::CompilationCache::TryGetModelHash(
+                                  *model, options.get(), plugins));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto cache,
+                              internal::CompilationCache::Create(cache_dir));
+  LITERT_ASSERT_OK(
+      cache.SaveModel(*model, cache_key, internal::Stem(kModelFileName)));
+  // Create must decode the public runtime option before computing its cache
+  // key.
+  options->selected_signature_keys.clear();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled,
+      LiteRtCompiledModelT::Create(env.get(), model.get(), options.get()));
+  ASSERT_EQ(model->Signatures().size(), 1);
+  EXPECT_EQ(model->Signatures().front()->Key(), kDefaultSignatureKey);
+  EXPECT_TRUE(compiled->GetInputBufferRequirements(kDefaultSignatureKey, 0));
+  EXPECT_FALSE(compiled->GetInputBufferRequirements("unused", 0));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto cache_files,
+                              internal::RecursiveListDir(cache_dir));
+  // The seeded model was found, so nothing was compiled or cached again.
+  EXPECT_THAT(cache_files,
+              ElementsAre(internal::Join(
+                  {cache_dir, internal::Stem(kModelFileName),
+                   std::to_string(cache_key.content_hash),
+                   std::to_string(cache_key.config_hash) + ".tflite"})));
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CpuHostBufferRemainsMappedWithBackendRequirements) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled,
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
+                            HwAccelerators::kCpu));
+#if !TEST_LITERT_IN_PLAY_SERVICES
+  // We disable white-box tests that rely on accessing tflite::Interpreter
+  // when testing LiteRT in Play services -- see the comments on
+  // GetPrimarySubgraphAllocInfo (above).
+  LITERT_ASSERT_OK_AND_ASSIGN(auto interp, GetInterpreter(compiled.Get()));
+  LiteRtTensorBufferType host_type = kLiteRtTensorBufferTypeHostMemory;
+  LiteRtTensorBufferRequirements raw_requirements = nullptr;
+  ASSERT_EQ(LiteRtCreateTensorBufferRequirements(1, &host_type,
+                                                 sizeof(kTestInput0Tensor), 0,
+                                                 nullptr, &raw_requirements),
+            kLiteRtStatusOk);
+  ASSERT_EQ(compiled.Get()->GetBufferContext()->RegisterBufferRequirements(
+                interp->input_tensor(0),
+                LiteRtTensorBufferRequirementsPtr(raw_requirements)),
+            kLiteRtStatusOk);
+#endif
+  LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, compiled.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto outputs, compiled.CreateOutputBuffers());
+  LITERT_ASSERT_OK(
+      inputs[0].Write<float>(absl::MakeConstSpan(kTestInput0Tensor)));
+  LITERT_ASSERT_OK(
+      inputs[1].Write<float>(absl::MakeConstSpan(kTestInput1Tensor)));
+  LITERT_ASSERT_OK(compiled.Run(inputs, outputs));
+#if !TEST_LITERT_IN_PLAY_SERVICES
+  EXPECT_NE(interp->input_tensor(0)->data.raw, nullptr);
+  EXPECT_NE(interp->input_tensor(0)->allocation_type, kTfLiteNonCpu);
+#endif
+  LITERT_ASSERT_OK_AND_ASSIGN(auto locked,
+                              TensorBufferScopedLock::Create<const float>(
+                                  outputs[0], TensorBuffer::LockMode::kRead));
+  EXPECT_THAT(absl::MakeConstSpan(locked.second, kTestOutputSize),
+              Pointwise(FloatNear(1e-5), kTestOutputTensor));
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CpuRuntimeSignatureSelectionStillExecutes) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model,
+      Model::CreateFromFile(*env_, testing::GetTestFilePath(kModelFileName)));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto signature, model.GetSignature(0));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+  options.SetHardwareAccelerators(HwAccelerators::kCpu);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto& runtime_options,
+                              options.GetRuntimeOptions());
+  const StringView selected[] = {signature.Key()};
+  LITERT_ASSERT_OK(runtime_options.SetSelectedSignatures(selected));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto compiled, CompiledModelTestPeer::Create(
+                                                 *env_, model.Get(), options));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, compiled.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto outputs, compiled.CreateOutputBuffers());
+  LITERT_ASSERT_OK(
+      inputs[0].Write<float>(absl::MakeConstSpan(kTestInput0Tensor)));
+  LITERT_ASSERT_OK(
+      inputs[1].Write<float>(absl::MakeConstSpan(kTestInput1Tensor)));
+  LITERT_ASSERT_OK(compiled.Run(inputs, outputs));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto locked,
+                              TensorBufferScopedLock::Create<const float>(
+                                  outputs[0], TensorBuffer::LockMode::kRead));
+  EXPECT_THAT(absl::MakeConstSpan(locked.second, kTestOutputSize),
+              Pointwise(FloatNear(1e-5), kTestOutputTensor));
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest, Basic) {
   // Create CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // Check fully accelerated.
   LITERT_ASSERT_OK_AND_ASSIGN(auto fullyAccelerated,
                               compiled_model.IsFullyAccelerated());
   ASSERT_TRUE(fullyAccelerated);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto nonCpuFullyAccelerated,
+                              compiled_model.IsNonCpuFullyAccelerated());
+  ASSERT_FALSE(nonCpuFullyAccelerated);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto delegation_metrics,
+                              compiled_model.GetDelegationMetrics());
+  EXPECT_GT(delegation_metrics.total_node_count, 0);
+  EXPECT_FALSE(delegation_metrics.accelerators.empty());
+  int cpu_delegated_nodes = 0;
+  int cpu_partitions = 0;
+  for (const auto& acc : delegation_metrics.accelerators) {
+    EXPECT_FALSE(acc.accelerator_name.empty());
+    if (acc.hardware_type & kLiteRtHwAcceleratorCpu) {
+      cpu_delegated_nodes += acc.delegated_node_count;
+      cpu_partitions += acc.partition_count;
+    } else {
+      EXPECT_EQ(acc.delegated_node_count, 0);
+      EXPECT_EQ(acc.partition_count, 0);
+    }
+  }
+  EXPECT_GT(cpu_delegated_nodes, 0);
+  EXPECT_GT(cpu_partitions, 0);
 
   // Check CompiledModel buffer requirements.
   // input and output expect host memory.
@@ -130,7 +387,15 @@ TEST(CompiledModelTest, Basic) {
       absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
 
   // Execute model with input and output buffers.
+  auto duration_before = compiled_model.LastInferenceDurationNanoseconds();
+  ASSERT_TRUE(duration_before);
+  EXPECT_EQ(*duration_before, -1);
+
   compiled_model.Run(input_buffers, output_buffers);
+
+  auto duration_after = compiled_model.LastInferenceDurationNanoseconds();
+  ASSERT_TRUE(duration_after);
+  EXPECT_GT(*duration_after, 0);
 
   // Check model output.
   {
@@ -144,59 +409,168 @@ TEST(CompiledModelTest, Basic) {
     }
     EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kTestOutputTensor));
   }
+
+  // Verify that a failed run resets the duration to -1.
+  EXPECT_FALSE(compiled_model.Run(std::vector<TensorBuffer>{}, output_buffers));
+  auto duration_after_failed =
+      compiled_model.LastInferenceDurationNanoseconds();
+  ASSERT_TRUE(duration_after_failed);
+  EXPECT_EQ(*duration_after_failed, -1);
 }
 
+// The reason for a compilation failure does not cross the C API, so the C API
+// must log it.
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CompilationFailureReasonIsLogged) {
+  LITERT_ASSERT_OK(LiteRtUseSinkLogger());
+  LITERT_ASSERT_OK(LiteRtClearSinkLogger(LiteRtGetDefaultLogger()));
+  // No accelerator can run the model on the GPU in this test, and the CPU is
+  // not requested.
+  auto compiled_model = CompiledModel::Create(
+      *env_, testing::GetTestFilePath(kModelFileName), HwAccelerators::kGpu);
+  std::vector<std::string> logs;
+  size_t num_logs = 0;
+  LITERT_EXPECT_OK(
+      LiteRtGetSinkLoggerSize(LiteRtGetDefaultLogger(), &num_logs));
+  for (size_t i = 0; i < num_logs; ++i) {
+    const char* message = nullptr;
+    LITERT_EXPECT_OK(
+        LiteRtGetSinkLoggerMessage(LiteRtGetDefaultLogger(), i, &message));
+    logs.push_back(message);
+  }
+  LITERT_ASSERT_OK(LiteRtUseStandardLogger());
+
+  EXPECT_THAT(compiled_model, IsError(kLiteRtStatusErrorCompilation));
+  EXPECT_THAT(
+      logs, Contains(AllOf(HasSubstr("Failed to create compiled model: "),
+                           HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       OwningCreateRejectsNonOwnedModel) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model owned_model,
+      Model::CreateFromFile(*env_, testing::GetTestFilePath(kModelFileName)));
+  Model non_owned_model = Model::CreateFromNonOwnedHandle(owned_model.Get());
+  Options options;
+  options.SetHardwareAccelerators(HwAccelerators::kCpu);
+
+  auto compiled_model =
+      CompiledModelTestPeer::Create(*env_, std::move(non_owned_model), options);
+
+  ASSERT_FALSE(compiled_model.HasValue());
+  EXPECT_EQ(compiled_model.Error().Status(), kLiteRtStatusErrorInvalidArgument);
+  EXPECT_TRUE(owned_model);
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       OwningCreateRunsAfterModelMove) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromFile(*env_, testing::GetTestFilePath(kModelFileName)));
+  Options options;
+  options.SetHardwareAccelerators(HwAccelerators::kCpu);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModelTestPeer::Create(*env_, std::move(model), options));
+  EXPECT_FALSE(model);  // NOLINT(bugprone-use-after-move)
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
+                              compiled_model.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+  ASSERT_TRUE(input_buffers[0].Write<float>(
+      absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+  ASSERT_TRUE(input_buffers[1].Write<float>(
+      absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+
+  LITERT_ASSERT_OK(compiled_model.Run(input_buffers, output_buffers));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto lock_and_addr,
+      TensorBufferScopedLock::Create<const float>(
+          output_buffers[0], TensorBuffer::LockMode::kRead));
+  auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
+  EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kTestOutputTensor));
+}
+
+// [Formatting disabled because clang format mishandles copybara comments.]
+// clang-format off
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CreateOutputBuffersDoesNotAllocateKnownOutputLayouts) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
+                            HwAccelerators::kCpu));
 // copybara:uncomment_begin(google internal)
-// TEST(CompiledModelTest, CreateOutputBuffersDoesNotAllocateKnownOutputLayouts) {
-//   LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-//   LITERT_ASSERT_OK_AND_ASSIGN(
-//       CompiledModel compiled_model,
-//       CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
-//                             HwAccelerators::kCpu));
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+//   // We disable white-box tests that rely on accessing tflite::Interpreter
+//   // when testing LiteRT in Play services -- see the comments on
+//   // GetPrimarySubgraphAllocInfo (above).
 //   LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
 //                               GetInterpreter(compiled_model.Get()));
 // 
 //   const auto before = GetPrimarySubgraphAllocInfo(*interpreter);
-//   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
-//                               compiled_model.CreateOutputBuffers());
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+// copybara:uncomment_end
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
 //   const auto after = GetPrimarySubgraphAllocInfo(*interpreter);
 // 
 //   EXPECT_EQ(after.arena_size, before.arena_size);
 //   EXPECT_EQ(after.arena_persist_size, before.arena_persist_size);
 //   EXPECT_EQ(after.dynamic_size, before.dynamic_size);
 //   EXPECT_EQ(after.resource_size, before.resource_size);
-// }
-// 
-// TEST(CompiledModelTest,
-//      CreateOutputBuffersDoesNotAllocateUnknownOutputLayouts) {
-//   LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-//   LITERT_ASSERT_OK_AND_ASSIGN(
-//       CompiledModel compiled_model,
-//       CompiledModel::Create(env,
-//                             testing::GetTestFilePath(kDynamicModelFileName),
-//                             HwAccelerators::kCpu));
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+// copybara:uncomment_end
+  EXPECT_EQ(output_buffers.size(), 1);
+}
+// clang-format on
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CreateOutputBuffersDoesNotAllocateUnknownOutputLayouts) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_,
+                            testing::GetTestFilePath(kDynamicModelFileName),
+                            HwAccelerators::kCpu));
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+//   // We disable white-box tests that rely on accessing tflite::Interpreter
+//   // when testing LiteRT in Play services -- see the comments on
+//   // GetPrimarySubgraphAllocInfo (above).
 //   LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
 //                               GetInterpreter(compiled_model.Get()));
 // 
 //   const auto before = GetPrimarySubgraphAllocInfo(*interpreter);
-//   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
-//                               compiled_model.CreateOutputBuffers());
+// #endif
+  // copybara:uncomment_end
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      [[maybe_unused]] std::vector<TensorBuffer> output_buffers,
+      compiled_model.CreateOutputBuffers());
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
 //   const auto after = GetPrimarySubgraphAllocInfo(*interpreter);
 // 
-//   EXPECT_NE(after.arena_size, before.arena_size);
+//   // Output tensors are marked kTfLiteNonCpu during CompiledModel
+//   // initialization, so TFLite's ArenaPlanner does not allocate host arena
+//   // memory for them even when AllocateTensors is invoked to resolve dynamic
+//   // output dimensions.
+//   EXPECT_EQ(after.arena_size, before.arena_size);
 //   EXPECT_EQ(after.arena_persist_size, before.arena_persist_size);
 //   EXPECT_EQ(after.dynamic_size, before.dynamic_size);
 //   EXPECT_EQ(after.resource_size, before.resource_size);
-// }
-// copybara:uncomment_end
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
+}
 
-TEST(CompiledModelTest,
-     ResizeInputTensorReflectsInCreatedInputBufferForSignature) {
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       ResizeInputTensorReflectsInCreatedInputBufferForSignature) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env,
+      CompiledModel::Create(*env_,
                             testing::GetTestFilePath(kDynamicModelFileName),
                             HwAccelerators::kCpu));
 
@@ -217,7 +591,7 @@ TEST(CompiledModelTest,
                                 input_buffer.TensorType());
     EXPECT_THAT(buffer_type.Layout().Dimensions(),
                 ElementsAre(resized_dims[0], resized_dims[1], resized_dims[2]));
-    input_map[input_name] = std::move(input_buffer);
+    input_map.emplace(input_name, std::move(input_buffer));
   }
 
   LITERT_ASSERT_OK_AND_ASSIGN(
@@ -228,19 +602,16 @@ TEST(CompiledModelTest,
   EXPECT_THAT(buffer_type.Layout().Dimensions(),
               ElementsAre(resized_dims[0], resized_dims[1], resized_dims[2]));
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
-  output_map["tfl.add"] = std::move(output_buffer);
+  output_map.emplace("tfl.add", std::move(output_buffer));
 
   LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map));
 }
 
-TEST(CompiledModelTest, BasicSignatureIndex) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest, BasicSignatureIndex) {
   // Create CompiledModel and check signatures.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   EXPECT_EQ(compiled_model.GetNumSignatures(), 1);
@@ -316,14 +687,11 @@ TEST(CompiledModelTest, BasicSignatureIndex) {
   }
 }
 
-TEST(CompiledModelTest, RunWithInputOutputMap) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest, RunWithInputOutputMap) {
   // Create CompiledModel and check signatures.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   EXPECT_EQ(compiled_model.GetNumSignatures(), 1);
@@ -381,11 +749,11 @@ TEST(CompiledModelTest, RunWithInputOutputMap) {
 
   // Create input and output map.
   absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
-  input_map["arg0"] = std::move(input_buffer0);
-  input_map["arg1"] = std::move(input_buffer1);
+  input_map.emplace("arg0", std::move(input_buffer0));
+  input_map.emplace("arg1", std::move(input_buffer1));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
-  output_map["tfl.add"] = std::move(output_buffer0);
+  output_map.emplace("tfl.add", std::move(output_buffer0));
 
   // Execute model with input and output maps instead of buffers.
   compiled_model.Run(input_map, output_map);
@@ -395,7 +763,7 @@ TEST(CompiledModelTest, RunWithInputOutputMap) {
     LITERT_ASSERT_OK_AND_ASSIGN(
         auto lock_and_addr,
         litert::TensorBufferScopedLock::Create<const float>(
-            output_map["tfl.add"], TensorBuffer::LockMode::kRead));
+            output_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
     auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
     for (auto i = 0; i < kTestOutputSize; ++i) {
       ABSL_LOG(INFO) << "Result: " << output[i] << "\t" << kTestOutputTensor[i];
@@ -404,7 +772,8 @@ TEST(CompiledModelTest, RunWithInputOutputMap) {
   }
 }
 
-TEST(CompiledModelTest, RunTwoModelsPipelineWithSharedTensorBuffers) {
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       RunTwoModelsPipelineWithSharedTensorBuffers) {
   // In this test, we create two CompiledModels and the second model uses the
   // output of the first model as its first input and the second input is shared
   // with the first model.
@@ -427,19 +796,16 @@ TEST(CompiledModelTest, RunTwoModelsPipelineWithSharedTensorBuffers) {
   //           v
   //         output2
 
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
   // Create the first CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel model1,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // Create the second CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel model2,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // Create and fill input and output buffers for the first model.
@@ -467,17 +833,17 @@ TEST(CompiledModelTest, RunTwoModelsPipelineWithSharedTensorBuffers) {
 
   // Create input and output map for the first model.
   absl::flat_hash_map<absl::string_view, TensorBuffer> input1_map;
-  input1_map["arg0"] = std::move(input1_buffer0);
-  input1_map["arg1"] = std::move(input1_buffer1);
+  input1_map.emplace("arg0", std::move(input1_buffer0));
+  input1_map.emplace("arg1", std::move(input1_buffer1));
   absl::flat_hash_map<absl::string_view, TensorBuffer> output1_map;
-  output1_map["tfl.add"] = std::move(output1_buffer0);
+  output1_map.emplace("tfl.add", std::move(output1_buffer0));
 
   // Create input and output map for the second model.
   absl::flat_hash_map<absl::string_view, TensorBuffer> input2_map;
-  input2_map["arg0"] = std::move(input2_buffer0);
-  input2_map["arg1"] = std::move(input2_buffer1);
+  input2_map.emplace("arg0", std::move(input2_buffer0));
+  input2_map.emplace("arg1", std::move(input2_buffer1));
   absl::flat_hash_map<absl::string_view, TensorBuffer> output2_map;
-  output2_map["tfl.add"] = std::move(output2_buffer0);
+  output2_map.emplace("tfl.add", std::move(output2_buffer0));
 
   // Execute models sequentially.
   LITERT_ASSERT_OK(model1.Run(input1_map, output1_map));
@@ -490,7 +856,7 @@ TEST(CompiledModelTest, RunTwoModelsPipelineWithSharedTensorBuffers) {
     LITERT_ASSERT_OK_AND_ASSIGN(
         auto lock_and_addr,
         litert::TensorBufferScopedLock::Create<const float>(
-            output1_map["tfl.add"], TensorBuffer::LockMode::kRead));
+            output1_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
     auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
     for (auto i = 0; i < kTestOutputSize; ++i) {
       ABSL_LOG(INFO) << "Result: " << output[i] << "\t" << kTestOutputTensor[i];
@@ -503,7 +869,7 @@ TEST(CompiledModelTest, RunTwoModelsPipelineWithSharedTensorBuffers) {
     LITERT_ASSERT_OK_AND_ASSIGN(
         auto lock_and_addr,
         litert::TensorBufferScopedLock::Create<const float>(
-            output2_map["tfl.add"], TensorBuffer::LockMode::kRead));
+            output2_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
     auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
     constexpr const float kTestOutputTensor2[] = {21, 42};  // 11 + 10, 22 + 20
     for (auto i = 0; i < kTestOutputSize; ++i) {
@@ -515,14 +881,11 @@ TEST(CompiledModelTest, RunTwoModelsPipelineWithSharedTensorBuffers) {
 }
 
 // Tests Compiled Model signature accessors.
-TEST(CompiledModelTest, SignatureAccessors) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest, SignatureAccessors) {
   // Create CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // Check signature keys.
@@ -555,40 +918,99 @@ TEST(CompiledModelTest, SignatureAccessors) {
   EXPECT_THAT(output_names, ElementsAre("tfl.add"));
 }
 
-TEST(CompiledModelTest, SignatureAccessorsInvalidContext) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       SignatureAccessorsInvalidContext) {
   // Create CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // Check GetSignature with invalid index.
   EXPECT_FALSE(compiled_model.GetSignature(100).HasValue());
 
   // Check GetSignatureIndex with invalid key.
-  EXPECT_FALSE(compiled_model.GetSignatureIndex("invalid_key").HasValue());
+  auto sig_index = compiled_model.GetSignatureIndex("invalid_key_sig_index");
+  ASSERT_FALSE(sig_index.HasValue());
+  EXPECT_THAT(
+      sig_index.Error().Message(),
+      ::testing::HasSubstr("Signature not found: invalid_key_sig_index"));
 
   // Check GetSignatureInputNames with invalid key.
-  EXPECT_FALSE(compiled_model.GetSignatureInputNames("invalid_key").HasValue());
+  auto input_names =
+      compiled_model.GetSignatureInputNames("invalid_key_input_names");
+  ASSERT_FALSE(input_names.HasValue());
+  EXPECT_THAT(
+      input_names.Error().Message(),
+      ::testing::HasSubstr("Signature not found: invalid_key_input_names"));
 
   // Check GetSignatureOutputNames with invalid key.
-  EXPECT_FALSE(
-      compiled_model.GetSignatureOutputNames("invalid_key").HasValue());
+  auto output_names =
+      compiled_model.GetSignatureOutputNames("invalid_key_output_names");
+  ASSERT_FALSE(output_names.HasValue());
+  EXPECT_THAT(
+      output_names.Error().Message(),
+      ::testing::HasSubstr("Signature not found: invalid_key_output_names"));
+
+  // Check buffer requirements with invalid signature / tensor names.
+  auto input_buf_req_bad_sig = compiled_model.GetInputBufferRequirements(
+      "invalid_key_sig", "invalid_input_req");
+  ASSERT_FALSE(input_buf_req_bad_sig.HasValue());
+  EXPECT_THAT(input_buf_req_bad_sig.Error().Message(),
+              ::testing::HasSubstr("Signature not found: invalid_key_sig"));
+
+  auto input_buf_req =
+      compiled_model.GetInputBufferRequirements("invalid_input_req");
+  ASSERT_FALSE(input_buf_req.HasValue());
+  EXPECT_THAT(input_buf_req.Error().Message(),
+              ::testing::HasSubstr("Failed to find input: invalid_input_req"));
+
+  auto output_buf_req_bad_sig = compiled_model.GetOutputBufferRequirements(
+      "invalid_key_sig", "invalid_output_req");
+  ASSERT_FALSE(output_buf_req_bad_sig.HasValue());
+  EXPECT_THAT(output_buf_req_bad_sig.Error().Message(),
+              ::testing::HasSubstr("Signature not found: invalid_key_sig"));
+
+  auto output_buf_req =
+      compiled_model.GetOutputBufferRequirements("invalid_output_req");
+  ASSERT_FALSE(output_buf_req.HasValue());
+  EXPECT_THAT(
+      output_buf_req.Error().Message(),
+      ::testing::HasSubstr("Failed to find output: invalid_output_req"));
+
+  // Check tensor types with invalid tensor names.
+  auto input_type_bad_sig = compiled_model.GetInputTensorType(
+      "invalid_key_sig", "invalid_input_type");
+  ASSERT_FALSE(input_type_bad_sig.HasValue());
+  EXPECT_THAT(input_type_bad_sig.Error().Message(),
+              ::testing::HasSubstr("Signature not found: invalid_key_sig"));
+
+  auto input_type = compiled_model.GetInputTensorType("invalid_input_type");
+  ASSERT_FALSE(input_type.HasValue());
+  EXPECT_THAT(
+      input_type.Error().Message(),
+      ::testing::HasSubstr("Input tensor not found: invalid_input_type"));
+
+  auto output_type_bad_sig = compiled_model.GetOutputTensorType(
+      "invalid_key_sig", "invalid_output_type");
+  ASSERT_FALSE(output_type_bad_sig.HasValue());
+  EXPECT_THAT(output_type_bad_sig.Error().Message(),
+              ::testing::HasSubstr("Signature not found: invalid_key_sig"));
+
+  auto output_type = compiled_model.GetOutputTensorType("invalid_output_type");
+  ASSERT_FALSE(output_type.HasValue());
+  EXPECT_THAT(
+      output_type.Error().Message(),
+      ::testing::HasSubstr("Output tensor not found: invalid_output_type"));
 }
 
 // Tests Compiled Model async API on CPU. In the CPU case, the async API should
 // always return false.
-TEST(CompiledModelTest, RunAsyncReturnsFalse) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest, RunAsyncReturnsFalse) {
   // Create CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // Create input and output buffers.
@@ -636,12 +1058,11 @@ TEST(CompiledModelTest, RunAsyncReturnsFalse) {
   }
 }
 
-TEST(CompiledModelTest, RunWithOptionsAndSchedulingInfoOverloads) {
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       RunWithOptionsAndSchedulingInfoOverloads) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
@@ -692,11 +1113,11 @@ TEST(CompiledModelTest, RunWithOptionsAndSchedulingInfoOverloads) {
       absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
-  input_map["arg0"] = std::move(input_buffer0);
-  input_map["arg1"] = std::move(input_buffer1);
+  input_map.emplace("arg0", std::move(input_buffer0));
+  input_map.emplace("arg1", std::move(input_buffer1));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
-  output_map["tfl.add"] = std::move(output_buffer);
+  output_map.emplace("tfl.add", std::move(output_buffer));
 
   LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map, &run_options));
   LITERT_ASSERT_OK(compiled_model.Run(compiled_model.DefaultSignatureKey(),
@@ -711,17 +1132,15 @@ TEST(CompiledModelTest, RunWithOptionsAndSchedulingInfoOverloads) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto lock_and_addr,
       litert::TensorBufferScopedLock::Create<const float>(
-          output_map["tfl.add"], TensorBuffer::LockMode::kRead));
+          output_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
   auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
   EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kTestOutputTensor));
 }
 
-TEST(CompiledModelTest, DispatchAnnotations) {
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest, DispatchAnnotations) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   LITERT_ASSERT_OK(compiled_model.SetDispatchAnnotation(0, "priority", "high"));
@@ -762,12 +1181,11 @@ TEST(CompiledModelTest, DispatchAnnotations) {
   LITERT_ASSERT_OK(compiled_model.RemoveDispatchAnnotation("never_existed"));
 }
 
-TEST(CompiledModelTest, DispatchAnnotationsInvalidSignature) {
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       DispatchAnnotationsInvalidSignature) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   EXPECT_FALSE(
@@ -787,14 +1205,12 @@ TEST(CompiledModelTest, DispatchAnnotationsInvalidSignature) {
           .HasValue());
 }
 
-TEST(CompiledModelTest, ResizeInputTensorWithDynamicModel) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       ResizeInputTensorWithDynamicModel) {
   // Create CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env,
+      CompiledModel::Create(*env_,
                             testing::GetTestFilePath(kDynamicModelFileName),
                             HwAccelerators::kCpu));
 
@@ -890,11 +1306,11 @@ TEST(CompiledModelTest, ResizeInputTensorWithDynamicModel) {
 
     LITERT_ASSERT_OK_AND_ASSIGN(
         TensorBuffer input_buffer0,
-        TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+        TensorBuffer::CreateManaged(*env_, TensorBufferType::kHostMemory,
                                     new_type0, size0));
     LITERT_ASSERT_OK_AND_ASSIGN(
         TensorBuffer input_buffer1,
-        TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+        TensorBuffer::CreateManaged(*env_, TensorBufferType::kHostMemory,
                                     new_type1, size1));
     std::vector<TensorBuffer> input_buffers;
     input_buffers.push_back(std::move(input_buffer0));
@@ -921,7 +1337,7 @@ TEST(CompiledModelTest, ResizeInputTensorWithDynamicModel) {
 
     LITERT_ASSERT_OK_AND_ASSIGN(
         TensorBuffer output_buffer,
-        TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+        TensorBuffer::CreateManaged(*env_, TensorBufferType::kHostMemory,
                                     new_out_type, out_size));
 
     std::vector<TensorBuffer> output_buffers;
@@ -947,13 +1363,10 @@ TEST(CompiledModelTest, ResizeInputTensorWithDynamicModel) {
   }
 }
 // Test error reporter with BufferErrorReporter mode
-TEST(CompiledModelTest, ErrorReporterBufferMode) {
+TEST_F(CompiledModelWithDefaultEnvironmentTest, ErrorReporterBufferMode) {
   if constexpr (!kSupportsErrorReporterApi) {
     GTEST_SKIP() << "ReportError is not implemented on Windows.";
   }
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
   // Create compilation options with BufferErrorReporter
   LITERT_ASSERT_OK_AND_ASSIGN(Options compilation_options, Options::Create());
   compilation_options.SetHardwareAccelerators(HwAccelerators::kCpu);
@@ -967,7 +1380,7 @@ TEST(CompiledModelTest, ErrorReporterBufferMode) {
   // Create CompiledModel with BufferErrorReporter
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             compilation_options));
 
   // Test 1: Basic ReportError functionality
@@ -1013,17 +1426,14 @@ TEST(CompiledModelTest, ErrorReporterBufferMode) {
 }
 
 // Test error reporter with default StderrReporter mode
-TEST(CompiledModelTest, ErrorReporterStderrMode) {
+TEST_F(CompiledModelWithDefaultEnvironmentTest, ErrorReporterStderrMode) {
   if constexpr (!kSupportsErrorReporterApi) {
     GTEST_SKIP() << "ReportError is not implemented on Windows.";
   }
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
   // Create CompiledModel with default StderrReporter
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // ReportError should work with StderrReporter (prints to stderr)
@@ -1039,13 +1449,10 @@ TEST(CompiledModelTest, ErrorReporterStderrMode) {
 }
 
 // Test error reporter with edge cases
-TEST(CompiledModelTest, ErrorReporterEdgeCases) {
+TEST_F(CompiledModelWithDefaultEnvironmentTest, ErrorReporterEdgeCases) {
   if constexpr (!kSupportsErrorReporterApi) {
     GTEST_SKIP() << "ReportError is not implemented on Windows.";
   }
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
   // Create compilation options with BufferErrorReporter
   LITERT_ASSERT_OK_AND_ASSIGN(Options compilation_options, Options::Create());
   compilation_options.SetHardwareAccelerators(HwAccelerators::kCpu);
@@ -1057,7 +1464,7 @@ TEST(CompiledModelTest, ErrorReporterEdgeCases) {
 
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             compilation_options));
 
   // Test 1: Empty error message
@@ -1095,13 +1502,10 @@ TEST(CompiledModelTest, ErrorReporterEdgeCases) {
 }
 
 // Test error reporter with None mode (no error reporting)
-TEST(CompiledModelTest, ErrorReporterNoneMode) {
+TEST_F(CompiledModelWithDefaultEnvironmentTest, ErrorReporterNoneMode) {
   if constexpr (!kSupportsErrorReporterApi) {
     GTEST_SKIP() << "ReportError is not implemented on Windows.";
   }
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
   // Create compilation options with no error reporter
   LITERT_ASSERT_OK_AND_ASSIGN(Options compilation_options, Options::Create());
   compilation_options.SetHardwareAccelerators(HwAccelerators::kCpu);
@@ -1113,7 +1517,7 @@ TEST(CompiledModelTest, ErrorReporterNoneMode) {
 
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             compilation_options));
 
   // ReportError should work but do nothing
@@ -1130,15 +1534,12 @@ TEST(CompiledModelTest, ErrorReporterNoneMode) {
 }
 
 // Test for constant output tensor support
-TEST(CompiledModelTest, ConstantOutputTensor) {
-  // Environment setup
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest, ConstantOutputTensor) {
   // Create CompiledModel with constant output tensor.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
       CompiledModel::Create(
-          env, testing::GetTestFilePath(kConstantOutputTensorModelFileName),
+          *env_, testing::GetTestFilePath(kConstantOutputTensorModelFileName),
           HwAccelerators::kCpu));
 
   EXPECT_EQ(compiled_model.GetNumSignatures(), 1);
@@ -1241,10 +1642,7 @@ TEST(CompiledModelTest, ConstantOutputTensor) {
   }
 }
 
-TEST(CompiledModelTest, ExternalTensorBinding) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
-
+TEST_F(CompiledModelWithDefaultEnvironmentTest, ExternalTensorBinding) {
   // Create weight tensor buffer.
   alignas(LITERT_HOST_MEMORY_BUFFER_ALIGNMENT) float kWeightTensor[] = {1.0f,
                                                                         2.0f};
@@ -1260,7 +1658,7 @@ TEST(CompiledModelTest, ExternalTensorBinding) {
   // Create CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             compilation_options));
 
   // Create and fill input and output buffers.
@@ -1268,19 +1666,19 @@ TEST(CompiledModelTest, ExternalTensorBinding) {
                               compiled_model.CreateOutputBuffers());
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
   ASSERT_THAT(output_buffers, SizeIs(1));
-  output_map["tfl.add"] = std::move(output_buffers[0]);
+  output_map.emplace("tfl.add", std::move(output_buffers[0]));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
   float kInputTensor[] = {1.0f, 1.0f};
   LITERT_ASSERT_OK_AND_ASSIGN(
       TensorBuffer arg0_buffer,
       TensorBuffer::CreateManaged(
-          env, TensorBufferType::kHostMemory,
+          *env_, TensorBufferType::kHostMemory,
           RankedTensorType(ElementType::Float32, Layout(Dimensions({2}))),
           sizeof(kInputTensor)));
   LITERT_ASSERT_OK(
       arg0_buffer.Write<float>(absl::MakeConstSpan(kInputTensor, 2)));
-  input_map["arg0"] = std::move(arg0_buffer);
+  input_map.emplace("arg0", std::move(arg0_buffer));
 
   // Execute model with input and output buffers.
   LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map));
@@ -1289,19 +1687,19 @@ TEST(CompiledModelTest, ExternalTensorBinding) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto lock_and_addr,
       litert::TensorBufferScopedLock::Create<const float>(
-          output_map["tfl.add"], TensorBuffer::LockMode::kRead));
+          output_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
   auto output = absl::MakeSpan(lock_and_addr.second, 2);
   constexpr float kExpectedOutput[] = {2.0f, 3.0f};
   EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kExpectedOutput));
 }
 
-TEST(CompiledModelTest, ResizeInputTensorNonStrictAllowsStaticShapes) {
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, Environment::Create({}));
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       ResizeInputTensorNonStrictAllowsStaticShapes) {
   LITERT_ASSERT_OK_AND_ASSIGN(Options compilation_options, Options::Create());
   compilation_options.SetHardwareAccelerators(HwAccelerators::kCpu);
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             compilation_options));
 
   const std::vector<int> new_dims = {4545};
@@ -1311,14 +1709,102 @@ TEST(CompiledModelTest, ResizeInputTensorNonStrictAllowsStaticShapes) {
       /*input_index=*/size_t(0), absl::MakeConstSpan(new_dims)));
 }
 
-TEST(CompiledModelTest, GetBufferRequirementsDetailed) {
-  // Environment setup.
-  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       EmptyInputResizeAndRunTransitions) {
+  for (bool strict : {true, false}) {
+    SCOPED_TRACE(strict);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        CompiledModel model,
+        CompiledModel::Create(*env_,
+                              testing::GetTestFilePath(kDynamicModelFileName),
+                              HwAccelerators::kCpu));
+    for (int rows : {0, 3, 0, 1}) {
+      SCOPED_TRACE(rows);
+      const std::vector<int> dims = {rows, 2, 3};
+      for (size_t input = 0; input < 2; ++input) {
+        if (strict) {
+          LITERT_ASSERT_OK(model.ResizeInputTensor(input, dims));
+        } else {
+          LITERT_ASSERT_OK(model.ResizeInputTensorNonStrict(input, dims));
+        }
+        LITERT_ASSERT_OK_AND_ASSIGN(auto requirements,
+                                    model.GetInputBufferRequirements(input));
+        LITERT_ASSERT_OK_AND_ASSIGN(size_t bytes, requirements.BufferSize());
+        EXPECT_EQ(bytes, rows * 6 * sizeof(float));
+      }
+      LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, model.CreateInputBuffers());
+      LITERT_ASSERT_OK_AND_ASSIGN(auto outputs, model.CreateOutputBuffers());
+      std::vector<float> values(rows * 6, 2.0f);
+      if (!values.empty()) {
+        for (auto& input : inputs) {
+          LITERT_ASSERT_OK(input.Write<float>(values));
+        }
+      }
+      LITERT_ASSERT_OK(model.Run(inputs, outputs));
+      LITERT_ASSERT_OK_AND_ASSIGN(auto layouts,
+                                  model.GetOutputTensorLayouts(size_t(0)));
+      ASSERT_EQ(layouts.size(), 1);
+      EXPECT_THAT(layouts[0].Dimensions(), ElementsAre(rows, 2, 3));
+      if (!values.empty()) {
+        LITERT_ASSERT_OK(outputs[0].Read<float>(absl::MakeSpan(values)));
+        EXPECT_THAT(values, ::testing::Each(4.0f));
+      }
+    }
+    const std::vector<int> invalid_dims = {-1, 2, 3};
+    LITERT_ASSERT_ERROR(model.ResizeInputTensor(size_t(0), invalid_dims));
+    LITERT_ASSERT_ERROR(
+        model.ResizeInputTensorNonStrict(size_t(0), invalid_dims));
+  }
+}
 
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       EmptyInputAutomaticResizeTransitions) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel model,
+      CompiledModel::Create(*env_,
+                            testing::GetTestFilePath(kDynamicModelFileName),
+                            HwAccelerators::kCpu));
+  for (int rows : {0, 3, 0, 1}) {
+    SCOPED_TRACE(rows);
+    const RankedTensorType type(ElementType::Float32,
+                                Layout(Dimensions({rows, 2, 3})));
+    const size_t bytes = rows * 6 * sizeof(float);
+    std::vector<TensorBuffer> inputs;
+    for (size_t input = 0; input < 2; ++input) {
+      LITERT_ASSERT_OK_AND_ASSIGN(
+          auto buffer, TensorBuffer::CreateManaged(
+                           *env_, TensorBufferType::kHostMemory, type, bytes));
+      if (rows != 0) {
+        const std::vector<float> values(rows * 6, 2.0f);
+        LITERT_ASSERT_OK(buffer.Write<float>(values));
+      }
+      inputs.push_back(std::move(buffer));
+    }
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto output, TensorBuffer::CreateManaged(
+                         *env_, TensorBufferType::kHostMemory, type, bytes));
+    std::vector<TensorBuffer> outputs;
+    outputs.push_back(std::move(output));
+    // Run must detect the empty/nonempty input layouts without an explicit
+    // ResizeInputTensor call, and keep the supplied output allocation valid.
+    LITERT_ASSERT_OK(model.Run(inputs, outputs));
+    LITERT_ASSERT_OK_AND_ASSIGN(auto layouts,
+                                model.GetOutputTensorLayouts(size_t(0)));
+    ASSERT_EQ(layouts.size(), 1);
+    EXPECT_THAT(layouts[0].Dimensions(), ElementsAre(rows, 2, 3));
+    if (rows != 0) {
+      std::vector<float> values(rows * 6);
+      LITERT_ASSERT_OK(outputs[0].Read<float>(absl::MakeSpan(values)));
+      EXPECT_THAT(values, ::testing::Each(4.0f));
+    }
+  }
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest, GetBufferRequirementsDetailed) {
   // Create CompiledModel.
   LITERT_ASSERT_OK_AND_ASSIGN(
       CompiledModel compiled_model,
-      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
                             HwAccelerators::kCpu));
 
   // Check input buffer requirements.
@@ -1362,6 +1848,278 @@ TEST(CompiledModelTest, GetBufferRequirementsDetailed) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto output_strides,
                               output_requirements.Strides());
   EXPECT_EQ(output_strides.size(), 0);
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest, StringInput) {
+  // Load the gather_string model.
+  std::string model_path = testing::GetTestFilePath("gather_string.tflite");
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_, model_path, HwAccelerators::kCpu));
+
+  // Check signatures.
+  LITERT_ASSERT_OK_AND_ASSIGN(auto input_names,
+                              compiled_model.GetSignatureInputNames());
+  EXPECT_THAT(input_names, ElementsAre("input", "indices"));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto output_names,
+                              compiled_model.GetSignatureOutputNames());
+  EXPECT_THAT(output_names, ElementsAre("output"));
+
+  // Prepare inputs.
+  // 1. indices: [1, 2, 3] (int64)
+  std::vector<int64_t> indices_data = {3, 9, 5};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer indices_buffer,
+      TensorBuffer::CreateManaged(
+          *env_,
+          // We're using CPU Accelerator and the model only supports CPU.
+          TensorBufferType::kHostMemory,
+          RankedTensorType(ElementType::Int64, Layout(Dimensions({3}))),
+          indices_data.size() * sizeof(int64_t)));
+  LITERT_ASSERT_OK(
+      indices_buffer.Write<int64_t>(absl::MakeConstSpan(indices_data)));
+
+  // 2. input: 10 words (string)
+  std::vector<std::string> input_strings = {
+      "clean",  "efficient", "fast",   "Hello",  "intelligence",
+      "LiteRT", "on-device", "robust", "simple", "world",
+  };
+
+  // Use the new utility to create and populate the input TensorBuffer
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer input_buffer,
+      litert::util::CreateTensorBufferFromStrings(*env_, input_strings));
+
+  // Prepare output buffer.
+  // We expect 3 strings.
+  std::vector<std::string> expected_outputs = {"Hello", "world", "LiteRT"};
+
+  // Allocate a larger buffer to be safe, e.g. 200 bytes.
+  size_t kOutputBufferSize = 200;
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer output_buffer,
+      TensorBuffer::CreateManaged(
+          *env_, TensorBufferType::kHostMemory,
+          RankedTensorType(ElementType::TfString,
+                           Layout(Dimensions({static_cast<int32_t>(
+                               expected_outputs.size())}))),
+          kOutputBufferSize));
+
+  // Run the model.
+  absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
+  input_map.emplace("indices", std::move(indices_buffer));
+  input_map.emplace("input", std::move(input_buffer));
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
+  output_map.emplace("output", std::move(output_buffer));
+
+  LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map));
+
+  // Verify output using the new utility
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<std::string> actual_outputs,
+      litert::util::GetStringsFromTensorBuffer(output_map.at("output")));
+
+  EXPECT_THAT(actual_outputs, ElementsAreArray(expected_outputs));
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest, QuantizationAccessors) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(
+          *env_, testing::GetTestFilePath("simple_quantized_ops.tflite"),
+          HwAccelerators::kCpu));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(QuantizationTypeId input_q_type,
+                              compiled_model.GetInputTensorQTypeId(
+                                  /*signature_index=*/0, /*input_index=*/0));
+  EXPECT_EQ(input_q_type, QuantizationTypeId::PerTensor);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      QuantizationPerTensor input_per_tensor_q,
+      compiled_model.GetInputTensorPerTensorQuantization(/*signature_index=*/0,
+                                                         /*input_index=*/0));
+  EXPECT_GT(input_per_tensor_q.scale, 0.0f);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto input_names,
+                              compiled_model.GetSignatureInputNames());
+  ASSERT_FALSE(input_names.empty());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      QuantizationTypeId input_q_type_by_name,
+      compiled_model.GetInputTensorQTypeId(input_names[0]));
+  EXPECT_EQ(input_q_type_by_name, QuantizationTypeId::PerTensor);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(QuantizationTypeId output_q_type,
+                              compiled_model.GetOutputTensorQTypeId(
+                                  /*signature_index=*/0, /*output_index=*/0));
+  EXPECT_EQ(output_q_type, QuantizationTypeId::PerTensor);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      QuantizationPerTensor output_per_tensor_q,
+      compiled_model.GetOutputTensorPerTensorQuantization(/*signature_index=*/0,
+                                                          /*output_index=*/0));
+  EXPECT_GT(output_per_tensor_q.scale, 0.0f);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto output_names,
+                              compiled_model.GetSignatureOutputNames());
+  ASSERT_FALSE(output_names.empty());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      QuantizationTypeId output_q_type_by_name,
+      compiled_model.GetOutputTensorQTypeId(output_names[0]));
+  EXPECT_EQ(output_q_type_by_name, QuantizationTypeId::PerTensor);
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       ModelWithoutNpuOpsSkipsNpuAccelerator) {
+  // Test scenario: An environment with auto-registered accelerators (which
+  // includes NPU by default) compiles a standard model without NPU ops, while
+  // requesting both CPU and NPU hardware accelerators.
+  //
+  // Expected behavior: CompiledModel detects that the model has no NPU ops
+  // (no LiteRtDispatchOp) and skips applying NpuAccelerator. It should not
+  // attempt to initialize the Dispatch API (which would fail with "no dispatch
+  // library found" errors if NPU libraries are absent), and should execute
+  // successfully on CPU.
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+  LITERT_ASSERT_OK(options.SetHardwareAccelerators(HwAccelerators::kCpu |
+                                                   HwAccelerators::kNpu));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(*env_, testing::GetTestFilePath(kModelFileName),
+                            options));
+
+  // The model has no NPU ops and runs on CPU, so non-CPU fully accelerated
+  // must be false.
+  LITERT_ASSERT_OK_AND_ASSIGN(auto non_cpu_fully_accelerated,
+                              compiled_model.IsNonCpuFullyAccelerated());
+  EXPECT_FALSE(non_cpu_fully_accelerated);
+
+  // Verify the model executes successfully on CPU.
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
+                              compiled_model.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+  ASSERT_TRUE(input_buffers[0].Write<float>(
+      absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+  ASSERT_TRUE(input_buffers[1].Write<float>(
+      absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+  LITERT_ASSERT_OK(compiled_model.Run(input_buffers, output_buffers));
+}
+
+TEST_F(CompiledModelWithDefaultEnvironmentTest, CreateWithConstEnvironment) {
+  const Environment& const_env = *env_;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(const_env, testing::GetTestFilePath(kModelFileName),
+                            HwAccelerators::kCpu));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
+                              compiled_model.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+  ASSERT_TRUE(input_buffers[0].Write<float>(
+      absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+  ASSERT_TRUE(input_buffers[1].Write<float>(
+      absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+  LITERT_ASSERT_OK(compiled_model.Run(input_buffers, output_buffers));
+}
+
+TEST(CompiledModelTest, InvalidInputShapesFailCreateEvenWithCpuFallback) {
+  const std::string plugin_dir = testing::GetLiteRtPath("vendors/examples/");
+  const std::array environment_options = {
+      EnvironmentOptions::Option{
+          EnvironmentOptions::Tag::kCompilerPluginLibraryDir,
+          plugin_dir.c_str(),
+      },
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Environment env,
+      Environment::Create(EnvironmentOptions(environment_options)));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+  LITERT_ASSERT_OK(options.SetHardwareAccelerators(HwAccelerators::kCpu |
+                                                   HwAccelerators::kNpu));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto& compiler_options,
+                              options.GetCompilerOptions());
+  const int32_t dims[] = {1, 8};
+  LITERT_ASSERT_OK(
+      compiler_options.AddTensorInputShape("nonexistent_tensor", dims));
+
+  auto compiled_model = CompiledModel::Create(
+      env, testing::GetTestFilePath(kModelFileName), options);
+  ASSERT_FALSE(compiled_model.HasValue());
+  EXPECT_EQ(compiled_model.Error().Status(), kLiteRtStatusErrorNotFound);
+}
+
+// Returns a copy of `simple_model.tflite` whose output tensor is serialized
+// with `shape=[]` (rank 0) so only AllocateTensors() / op Prepare() populates
+// its runtime [2] shape.
+Expected<flatbuffers::DetachedBuffer> BuildSimpleModelWithShapelessOutput() {
+  std::ifstream input_file(testing::GetTestFilePath(kModelFileName),
+                           std::ios::binary);
+  if (!input_file.is_open()) {
+    return Unexpected(kLiteRtStatusErrorNotFound,
+                      "Failed to open simple_model.tflite");
+  }
+  const std::string original_model((std::istreambuf_iterator<char>(input_file)),
+                                   std::istreambuf_iterator<char>());
+  std::unique_ptr<tflite::ModelT> tfl_model =
+      tflite::UnPackModel(original_model.data());
+  if (tfl_model == nullptr || tfl_model->subgraphs.size() != 1 ||
+      tfl_model->subgraphs[0]->outputs.size() != 1) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Expected one subgraph with one output");
+  }
+  tflite::SubGraphT& subgraph = *tfl_model->subgraphs[0];
+  tflite::TensorT& output_tensor = *subgraph.tensors[subgraph.outputs[0]];
+  output_tensor.shape.clear();
+  output_tensor.shape_signature.clear();
+
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, tfl_model.get()));
+  return builder.Release();
+}
+
+// Tests that CreateOutputBuffers() resolves runtime layouts for rank-0
+// (shapeless) outputs before the first Run().
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CreateOutputBufferResolvesShapelessOutputLayout) {
+  LITERT_ASSERT_OK_AND_ASSIGN(flatbuffers::DetachedBuffer model_buffer,
+                              BuildSimpleModelWithShapelessOutput());
+  LITERT_ASSERT_OK_AND_ASSIGN(Options options, Options::Create());
+  LITERT_ASSERT_OK(options.SetHardwareAccelerators(HwAccelerators::kCpu));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(
+          *env_, BufferRef<uint8_t>(model_buffer.data(), model_buffer.size()),
+          options));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
+                              compiled_model.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+  ASSERT_THAT(output_buffers, SizeIs(1));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(RankedTensorType output_type,
+                              output_buffers[0].TensorType());
+  EXPECT_THAT(output_type.Layout().Dimensions(), ElementsAre(2));
+  EXPECT_THAT(output_buffers[0].Size(), IsOkAndHolds(2 * sizeof(float)));
+
+  ASSERT_TRUE(input_buffers[0].Write<float>(
+      absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+  ASSERT_TRUE(input_buffers[1].Write<float>(
+      absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+  LITERT_ASSERT_OK(compiled_model.Run(input_buffers, output_buffers));
+
+  std::vector<float> output_data(kTestOutputSize);
+  ASSERT_TRUE(output_buffers[0].Read<float>(absl::MakeSpan(output_data)));
+  EXPECT_THAT(output_data, Pointwise(FloatNear(1e-5), kTestOutputTensor));
 }
 
 }  // namespace

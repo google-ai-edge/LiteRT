@@ -82,9 +82,21 @@ ABSL_DECLARE_FLAG(std::string, qualcomm_ir_json_dir);
 
 ABSL_DECLARE_FLAG(std::string, qualcomm_dlc_dir);
 
+ABSL_DECLARE_FLAG(std::string, qualcomm_graph_transform);
+
 ABSL_DECLARE_FLAG(std::string, qualcomm_saver_output_dir);
 
+ABSL_DECLARE_FLAG(std::string, qualcomm_schematic_dir);
+
+ABSL_DECLARE_FLAG(std::string, qualcomm_qnn_lib_dir);
+
+ABSL_DECLARE_FLAG(std::string, qualcomm_dsp_skel_dir);
+
 ABSL_DECLARE_FLAG(uint32_t, qualcomm_vtcm_size);
+ABSL_DECLARE_FLAG(uint32_t, qualcomm_htp_device_id);
+ABSL_DECLARE_FLAG(bool, qualcomm_htp_context_init_acceleration);
+
+ABSL_DECLARE_FLAG(uint32_t, qualcomm_htp_file_read_memory_budget_mb);
 
 ABSL_DECLARE_FLAG(uint32_t, qualcomm_num_hvx_thread);
 
@@ -122,9 +134,29 @@ ABSL_DECLARE_FLAG(bool, qualcomm_use_conv_hmx);
 
 ABSL_DECLARE_FLAG(bool, qualcomm_use_fold_relu);
 
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::OpNameFormat,
+                  qualcomm_op_name_format);
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::OpNameFormat* out,
+                   std::string* error);
+
+std::string AbslUnparseFlag(QualcommOptions::OpNameFormat v);
+
+}  // namespace litert::qualcomm
+
+ABSL_DECLARE_FLAG(bool, qualcomm_htp_dlbc);
+
+ABSL_DECLARE_FLAG(bool, qualcomm_htp_dlbc_weights);
+
 ABSL_DECLARE_FLAG(int32_t, qualcomm_htp_p_point);
 
+ABSL_DECLARE_FLAG(int32_t, qualcomm_htp_weight_sharing_channel_tile_size);
+
 // DISPATCH OPTIONS ////////////////////////////////////////////////////////////
+
+ABSL_DECLARE_FLAG(std::string, qualcomm_tensor_dump_dir);
 
 ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::HtpPerformanceMode,
                   qualcomm_htp_performance_mode);
@@ -152,6 +184,67 @@ std::string AbslUnparseFlag(QualcommOptions::DspPerformanceMode options);
 
 }  // namespace litert::qualcomm
 
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::HtpPerfCtrlMode,
+                  qualcomm_htp_perf_ctrl_mode);
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::HtpPerfCtrlMode* options,
+                   std::string* error);
+
+std::string AbslUnparseFlag(QualcommOptions::HtpPerfCtrlMode options);
+
+}  // namespace litert::qualcomm
+
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::HtpPdSession,
+                  qualcomm_htp_pd_session);
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::HtpPdSession* out,
+                   std::string* error);
+std::string AbslUnparseFlag(QualcommOptions::HtpPdSession value);
+
+}  // namespace litert::qualcomm
+
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::DspPerfCtrlMode,
+                  qualcomm_dsp_perf_ctrl_mode);
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::DspPerfCtrlMode* options,
+                   std::string* error);
+
+std::string AbslUnparseFlag(QualcommOptions::DspPerfCtrlMode options);
+
+}  // namespace litert::qualcomm
+
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::DspPdSession,
+                  qualcomm_dsp_pd_session);
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::DspPdSession* out,
+                   std::string* error);
+std::string AbslUnparseFlag(QualcommOptions::DspPdSession value);
+
+}  // namespace litert::qualcomm
+
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::DspEncoding,
+                  qualcomm_dsp_encoding);
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::DspEncoding* dsp_encoding,
+                   std::string* error);
+
+std::string AbslUnparseFlag(QualcommOptions::DspEncoding dsp_encoding);
+
+}  // namespace litert::qualcomm
+
 ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::Profiling,
                   qualcomm_profiling);
 
@@ -161,6 +254,37 @@ bool AbslParseFlag(absl::string_view text, QualcommOptions::Profiling* options,
                    std::string* error);
 
 std::string AbslUnparseFlag(QualcommOptions::Profiling options);
+
+}  // namespace litert::qualcomm
+
+// LPAI OPTIONS ////////////////////////////////////////////////////////////////
+
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::LpaiTarget,
+                  qualcomm_lpai_target);
+ABSL_DECLARE_FLAG(uint32_t, qualcomm_lpai_fps);
+ABSL_DECLARE_FLAG(uint32_t, qualcomm_lpai_ftrt_ratio);
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::LpaiClientPerfType,
+                  qualcomm_lpai_client_perf_type);
+ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::LpaiCoreAffinityType,
+                  qualcomm_lpai_core_affinity_type);
+ABSL_DECLARE_FLAG(uint32_t, qualcomm_lpai_core_selection);
+ABSL_DECLARE_FLAG(std::string, qualcomm_lpai_prepare_config);
+
+namespace litert::qualcomm {
+
+bool AbslParseFlag(absl::string_view text, QualcommOptions::LpaiTarget* options,
+                   std::string* error);
+std::string AbslUnparseFlag(QualcommOptions::LpaiTarget options);
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::LpaiClientPerfType* options,
+                   std::string* error);
+std::string AbslUnparseFlag(QualcommOptions::LpaiClientPerfType options);
+
+bool AbslParseFlag(absl::string_view text,
+                   QualcommOptions::LpaiCoreAffinityType* options,
+                   std::string* error);
+std::string AbslUnparseFlag(QualcommOptions::LpaiCoreAffinityType options);
 
 }  // namespace litert::qualcomm
 

@@ -48,8 +48,8 @@ LITERT_NO_CFI_CHECK void AcceleratorRegistry::DestroyAccelerator(
   delete accelerator;
 }
 
-LITERT_NO_CFI_CHECK Expected<LiteRtAcceleratorT*>
-AcceleratorRegistry::RegisterAccelerator(Ptr accelerator) {
+Expected<LiteRtAcceleratorT*> AcceleratorRegistry::RegisterAccelerator(
+    Ptr accelerator) {
   LITERT_LOG(LITERT_INFO, "RegisterAccelerator: ptr=%p, name=%s",
              accelerator.get(), GetAcceleratorName(accelerator.get()));
   if (!accelerator) {
@@ -68,7 +68,7 @@ Expected<LiteRtAcceleratorT*> AcceleratorRegistry::Get(LiteRtParamIndex idx) {
 }
 
 Expected<LiteRtParamIndex> AcceleratorRegistry::FindAcceleratorIndex(
-    LiteRtAcceleratorT* accelerator) {
+    const LiteRtAcceleratorT* accelerator) const {
   for (size_t idx = 0; idx < accelerators_.size(); ++idx) {
     if (accelerator == accelerators_[idx].get()) {
       return static_cast<LiteRtParamIndex>(idx);
