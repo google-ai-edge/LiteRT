@@ -393,6 +393,8 @@ class CompileModelTest(CompilerTestBase):
 
   @parameterized.named_parameters(
       ("bytes", "bytes"),
+      ("bytearray", "bytearray"),
+      ("memoryview", "memoryview"),
       ("str_path", "str"),
       ("pathlib_path", "path"),
       ("ir_model", "ir"),
@@ -401,6 +403,8 @@ class CompileModelTest(CompilerTestBase):
     path = self.get_model_path("add_simple.tflite")
     model: Any = {
         "bytes": path.read_bytes,
+        "bytearray": lambda: bytearray(path.read_bytes()),
+        "memoryview": lambda: memoryview(path.read_bytes()),
         "str": lambda: str(path),
         "path": lambda: pathlib.Path(path),
         "ir": lambda: ir.Model.load_from_file(path),
