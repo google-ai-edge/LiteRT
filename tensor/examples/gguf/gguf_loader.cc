@@ -1987,6 +1987,23 @@ absl::Status MaybeFlattenStackedExperts(absl::string_view name, Shape* shape) {
   return absl::OkStatus();
 }
 
+bool UsesSubblock16OrInt2Format(uint32_t ggml_type) {
+  return ggml_type == kGgmlTypeQ2_K || ggml_type == kGgmlTypeQ3_K ||
+         ggml_type == kGgmlTypeQ6_K;
+}
+
+bool EffectiveNativeSubblockForTensor(absl::string_view name,
+                                      uint32_t ggml_type,
+                                      bool native_subblock_quantization,
+                                      bool native_subblock_stacked_experts) {
+  if (!native_subblock_quantization) return false;
+  if (!native_subblock_stacked_experts && IsStackedExpertsName(name) &&
+      UsesSubblock16OrInt2Format(ggml_type)) {
+    return false;
+  }
+  return true;
+}
+
 struct LazyMatrixParams {
   Type unpacked_type = Type::kUnknown;
   int block_size = kBlockSize32;
@@ -3167,9 +3184,11 @@ absl::StatusOr<TensorHandle> GgufLoader::LoadTensorMetadataOnly(
   if (shape.size() == 2 && shape[0] > 0 && shape[1] > 0 &&
       shape[1] % kBlockSize32 == 0) {
     const int rows = shape[0];
+    const bool use_native_subblock = EffectiveNativeSubblockForTensor(
+        name, info.type, native_subblock_quantization_,
+        native_subblock_stacked_experts_);
     if (std::optional<LazyMatrixParams> params = SupportsLazyBlockwiseMatrix(
-            info.type, shape, native_subblock_quantization_,
-            low_bit_block_size_);
+            info.type, shape, use_native_subblock, low_bit_block_size_);
         params.has_value()) {
       // Leave `scales` empty on bufferless stubs so warm-cache graph builds do
       // not allocate hundreds of MB of dummy block-32 scale vectors; consumers
@@ -3230,10 +3249,12 @@ absl::StatusOr<TensorHandle> GgufLoader::LoadTensor(
     return res;
   }
   if (shape.size() == 2 && shape[1] % kBlockSize32 == 0) {
+    const bool use_native_subblock = EffectiveNativeSubblockForTensor(
+        name, info.type, native_subblock_quantization_,
+        native_subblock_stacked_experts_);
     if (lazy_quantized_matrices_) {
       if (std::optional<LazyMatrixParams> params = SupportsLazyBlockwiseMatrix(
-              info.type, shape, native_subblock_quantization_,
-              low_bit_block_size_);
+              info.type, shape, use_native_subblock, low_bit_block_size_);
           params.has_value()) {
         if (name == "token_embd.weight" ||
             absl::EndsWith(name, ".embed_tokens.weight")) {
@@ -3241,11 +3262,10 @@ absl::StatusOr<TensorHandle> GgufLoader::LoadTensor(
         }
         return BuildLazyBlockwiseMatrix(
             name, shard_parser, info, data, shape, params->unpacked_type,
-            params->block_size, params->may_have_fzp,
-            native_subblock_quantization_);
+            params->block_size, params->may_have_fzp, use_native_subblock);
       }
     }
-    if (native_subblock_quantization_) {
+    if (use_native_subblock) {
       if (info.type == kGgmlTypeQ2_K && shape[1] % 256 == 0) {
         absl::StatusOr<TensorHandle> res =
             UnpackQ2_KMatrix(name, shape, data.data());

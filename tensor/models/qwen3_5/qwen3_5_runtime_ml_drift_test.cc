@@ -21,7 +21,9 @@ limitations under the License.
 // a full prefill (prefill(T) + decode == prefill(T + 1)), also after a chunked
 // prefill and in FP16.
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <ios>
@@ -32,18 +34,24 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "tensor/buffer.h"
+#include "tensor/datatypes.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/models/common/ml_drift_runtime_backend.h"
 #include "tensor/models/common/testing/logit_matchers.h"
+#include "tensor/models/common/weight_hooks.h"
 #include "tensor/models/common/xnnpack_runtime_backend.h"
 #include "tensor/models/qwen3_5/qwen3_5_forward_pass.h"
 #include "tensor/models/qwen3_5/qwen3_5_ops_ml_drift.h"  // IWYU pragma: keep
 #include "tensor/models/qwen3_5/qwen3_5_runtime.h"
+#include "tensor/models/qwen3_5/qwen3_5_weights.h"
 #include "tensor/models/qwen3_5/test_model.h"
+#include "tensor/tensor.h"
 #include "tensor/utils/matchers.h"  // IWYU pragma: keep
 
 namespace litert::tensor::models::qwen3_5 {
@@ -292,6 +300,149 @@ TEST(Qwen3_5MlDriftProgramCacheTest, SavesAndReloadsProgramCacheFromDisk) {
                        gpu2->Prefill({1, 3, 5, 2}));
   ExpectAllClose(logits2, logits1, 1e-6f, 1e-6f);
   std::remove(cache_path.c_str());
+}
+
+TEST(Qwen3_5MlDriftSubblockTest,
+     MlDriftSupportsNativeSubblockInt2AndInt8HybridWeights) {
+  if (absl::Status s = MlDriftRuntimeBackend::CheckAvailable(); !s.ok()) {
+    GTEST_SKIP() << s.message();
+  }
+  TestModel model = TinyHybridModel();
+  model.config.hidden_size = 32;
+  model.config.intermediate_size = 64;
+  model.config.head_dim = 16;
+  model.config.linear_key_head_dim = 16;
+  model.config.linear_value_head_dim = 16;
+  const int vocab = model.config.vocab_size;
+
+  auto quant_map = ToGraphConvention(CreateWeights(model));
+  auto ref_map = quant_map;
+  std::vector<std::string> sorted_names;
+  sorted_names.reserve(quant_map.size());
+  for (const auto& [name, _] : quant_map) {
+    sorted_names.push_back(name);
+  }
+  std::sort(sorted_names.begin(), sorted_names.end());
+  int linear_idx = 0;
+  for (const std::string& name : sorted_names) {
+    TensorHandle& tensor = quant_map.at(name);
+    if (name == weights::kEmbedTokens || tensor.GetShape().size() != 2 ||
+        tensor.GetType() != Type::kFP32) {
+      continue;
+    }
+    const int rows = tensor.GetShape()[0];
+    const int cols = tensor.GetShape()[1];
+    if (cols % 16 != 0) continue;
+    if (linear_idx % 2 == 0) {
+      constexpr int kBlockSize = 16;
+      const int blocks_per_row = cols / kBlockSize;
+      std::vector<int8_t> q_vals(rows * cols);
+      for (int i = 0; i < rows * cols; ++i) {
+        q_vals[i] = static_cast<int8_t>(((i * 5 + linear_idx * 3) % 4) - 2);
+      }
+      std::vector<int2_t> packed((q_vals.size() + 3) / 4);
+      for (size_t i = 0; i < q_vals.size(); ++i) {
+        switch (i & 3) {
+          case 0:
+            packed[i >> 2].a = q_vals[i];
+            break;
+          case 1:
+            packed[i >> 2].b = q_vals[i];
+            break;
+          case 2:
+            packed[i >> 2].c = q_vals[i];
+            break;
+          case 3:
+            packed[i >> 2].d = q_vals[i];
+            break;
+        }
+      }
+      std::vector<float> scales(rows * blocks_per_row);
+      std::vector<float> float_zps(rows * blocks_per_row);
+      for (int b = 0; b < rows * blocks_per_row; ++b) {
+        scales[b] = 0.01f * static_cast<float>((b % 5) + 1);
+        float_zps[b] = -0.5f + 0.25f * static_cast<float>(b % 4);
+      }
+      std::vector<float> deq(rows * cols);
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          const int blk = r * blocks_per_row + (c / kBlockSize);
+          deq[r * cols + c] =
+              scales[blk] *
+              (static_cast<float>(q_vals[r * cols + c]) - float_zps[blk]);
+        }
+      }
+      tensor = TensorHandle(TensorInit{
+          .name = name,
+          .type = Type::kI2,
+          .shape = {rows, cols},
+          .buffer = OwningCpuBuffer::Copy<Type::kI2>(packed),
+          .quantization = std::make_shared<BlockwiseQuantization>(
+              std::move(scales), ZeroPoints::Float(std::move(float_zps)),
+              kBlockSize, /*quantized_dimension=*/0)});
+      ref_map[name] = TensorHandle(TensorInit{.name = name,
+                                              .type = Type::kFP32,
+                                              .shape = {rows, cols},
+                                              .buffer = std::move(deq)});
+    } else {
+      ASSERT_OK_AND_ASSIGN(TensorHandle i8,
+                           common::QuantizeTensorToInt8Channel(name, tensor));
+      ASSERT_OK_AND_ASSIGN(
+          const PerChannelAffineQuantization& pcq,
+          i8.GetQuantization()->As<PerChannelAffineQuantization>());
+      ASSERT_OK_AND_ASSIGN(Buffer & buf, i8.GetBuffer());
+      auto locked = buf.Lock();
+      const auto src = locked.As<const int8_t>();
+      std::vector<float> deq(rows * cols);
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          deq[r * cols + c] =
+              pcq.scales[r] * static_cast<float>(src.data()[r * cols + c]);
+        }
+      }
+      tensor = std::move(i8);
+      ref_map[name] = TensorHandle(TensorInit{.name = name,
+                                              .type = Type::kFP32,
+                                              .shape = {rows, cols},
+                                              .buffer = std::move(deq)});
+    }
+    ++linear_idx;
+  }
+  EXPECT_GT(linear_idx, 4);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto ref_rt,
+      Qwen3_5Runtime::CreateFromWeights(
+          model.config, LazyTensorMapping(std::move(ref_map)),
+          RuntimeOptions{.max_seq_len = 8},
+          std::make_unique<XnnpackRuntimeBackend>()));
+  const std::vector<int> tokens = {1, 3, 5, 2};
+  ASSERT_OK_AND_ASSIGN(const std::vector<float> ref_full,
+                       ref_rt->Prefill(tokens));
+
+  for (bool use_fp16 : {false, true}) {
+    SCOPED_TRACE(use_fp16 ? "fp16" : "fp32");
+    ASSERT_OK_AND_ASSIGN(
+        auto quant_rt,
+        Qwen3_5Runtime::CreateFromWeights(
+            model.config, LazyTensorMapping(quant_map),
+            RuntimeOptions{.max_seq_len = 8}, MlDrift(use_fp16)));
+    EXPECT_TRUE(quant_rt->backend().SupportsNativeSubblockQuantization());
+    EXPECT_FALSE(quant_rt->backend().SupportsNativeSubblockStackedExperts());
+
+    ASSERT_OK_AND_ASSIGN(const std::vector<float> quant_full,
+                         quant_rt->Prefill(tokens));
+    const float tol = use_fp16 ? 5e-2f : 1e-3f;
+    ExpectAllClose(quant_full, ref_full, tol, tol);
+
+    ASSERT_OK_AND_ASSIGN(std::vector<float> prefix_logits,
+                         quant_rt->Prefill({1, 3, 5}));
+    (void)prefix_logits;
+    ASSERT_OK_AND_ASSIGN(const std::vector<float> quant_dec,
+                         quant_rt->Decode(tokens.back()));
+    ExpectAllClose(quant_dec, absl::MakeConstSpan(quant_full).last(vocab),
+                   tol, tol);
+  }
 }
 
 // FP16 tolerances: FP16 storage and accumulation through the 1024- and
