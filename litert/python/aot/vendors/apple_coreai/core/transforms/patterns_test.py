@@ -1003,13 +1003,235 @@ class PatternsTest(op_test_harness.OpTestCase, parameterized.TestCase):
     model = builder.build()
     patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
     model.validate()
-    comp = [
-        op
-        for op in model.subgraph(0).ops
-        if op.code == OpCode.STABLEHLO_COMPOSITE
-    ][0]
+    self.assertEqual(
+        test_util.op_names(model.subgraph(0)),
+        ["STABLEHLO_COMPOSITE:odml.rms_norm"],
+    )
+    comp = model.subgraph(0).ops[0]
     self.assertEqual(comp.inputs[1].shape, (1, 1, 1, 8))
     self.assertEqual(model.subgraph(1).inputs[1].shape, (1, 1, 1, 8))
+
+  @parameterized.product(
+      variant=[
+          "sum_mul_keepdims",
+          "sum_mul_lhs_keepdims",
+          "sum_mul_nokeepdims_reshape_after_sum",
+          "sum_mul_nokeepdims_reshape_after_mul",
+          "sum_mul_nokeepdims_reshape_after_add",
+          "sum_mul_nokeepdims_reshape_after_rsqrt",
+          "sum_div_keepdims",
+          "sum_div_nokeepdims_reshape_after_sum",
+      ],
+      precision=[options_lib.Precision.PRESERVE, options_lib.Precision.FP16],
+  )
+  def test_p8_sum_based_rms_norm_folds_to_composite_and_matches_numpy(
+      self, variant, precision
+  ):
+    rng = np.random.default_rng(48)
+    shape = (1, 3, 4, 8)
+    channels = shape[-1]
+    var_shape = (1, 3, 4, 1)
+    reduced_shape = shape[:-1]
+    reshape_pos = (
+        variant.rsplit("_after_", maxsplit=1)[1]
+        if "_after_" in variant
+        else None
+    )
+    nokeepdims = reshape_pos is not None
+
+    builder = ModelBuilder()
+    x_in = builder.add_input("x", shape)
+    sq = builder.add_tensor("sq", shape)
+    builder.add_operator("MUL", [x_in, x_in], [sq], schema_fb.MulOptionsT())
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = not nokeepdims
+    axis_c = builder.add_constant("axis", np.array([3], np.int32))
+    cur_shape = reduced_shape if nokeepdims else var_shape
+    cur = builder.add_tensor("summed", cur_shape)
+    builder.add_operator("SUM", [sq, axis_c], [cur], reducer)
+
+    def _add_unit_reshape(src: int, name: str) -> int:
+      dst = builder.add_tensor(name, var_shape)
+      shape_c = builder.add_constant(
+          f"{name}_shape", np.array(var_shape, np.int32)
+      )
+      builder.add_operator("RESHAPE", [src, shape_c], [dst])
+      return dst
+
+    if reshape_pos == "sum":
+      cur = _add_unit_reshape(cur, "summed_4d")
+      cur_shape = var_shape
+
+    var = builder.add_tensor("var", cur_shape)
+    if variant.startswith("sum_div_"):
+      dim_c = builder.add_constant("dim", np.array(float(channels), np.float32))
+      builder.add_operator("DIV", [cur, dim_c], [var], schema_fb.DivOptionsT())
+    else:
+      inv_d = builder.add_constant(
+          "inv_d", np.array(1.0 / channels, np.float32)
+      )
+      mul_inputs = (
+          [inv_d, cur] if variant == "sum_mul_lhs_keepdims" else [cur, inv_d]
+      )
+      builder.add_operator("MUL", mul_inputs, [var], schema_fb.MulOptionsT())
+    cur = var
+    if reshape_pos == "mul":
+      cur = _add_unit_reshape(cur, "var_4d")
+      cur_shape = var_shape
+
+    eps_c = builder.add_constant("eps", np.array(1e-6, np.float32))
+    var_eps = builder.add_tensor("var_eps", cur_shape)
+    builder.add_operator(
+        "ADD", [cur, eps_c], [var_eps], schema_fb.AddOptionsT()
+    )
+    cur = var_eps
+    if reshape_pos == "add":
+      cur = _add_unit_reshape(cur, "var_eps_4d")
+      cur_shape = var_shape
+
+    inv = builder.add_tensor("inv", cur_shape)
+    builder.add_operator("RSQRT", [cur], [inv])
+    if reshape_pos == "rsqrt":
+      inv = _add_unit_reshape(inv, "inv_4d")
+
+    normed = builder.add_tensor("normed", shape)
+    gamma_val = rng.uniform(0.5, 1.5, size=(channels,)).astype(np.float32)
+    gamma_c = builder.add_constant("gamma", gamma_val)
+    y = builder.add_output("y", shape)
+    builder.add_operator("MUL", [x_in, inv], [normed], schema_fb.MulOptionsT())
+    builder.add_operator("MUL", [normed, gamma_c], [y], schema_fb.MulOptionsT())
+
+    x_val = rng.standard_normal(shape, dtype=np.float32)
+    opts = CompilerOptions(precision=precision)
+    model, outputs = self._compile_and_run(builder, {"x": x_val}, options=opts)
+    subgraph = model.subgraph(0)
+    expected_ops = (
+        ["CAST", "STABLEHLO_COMPOSITE:odml.rms_norm", "CAST"]
+        if precision == options_lib.Precision.FP16
+        else ["STABLEHLO_COMPOSITE:odml.rms_norm"]
+    )
+    self.assertEqual(test_util.op_names(subgraph), expected_ops)
+    expected = (
+        x_val
+        / np.sqrt(np.mean(x_val * x_val, axis=-1, keepdims=True) + 1e-6)
+        * gamma_val
+    )
+    tol = 5e-3 if precision == options_lib.Precision.FP16 else 1e-5
+    np.testing.assert_allclose(outputs["y"], expected, rtol=tol, atol=tol)
+
+  @parameterized.parameters((ElementType.BFLOAT16, 2), (ElementType.FLOAT64, 8))
+  def test_p8_sum_skips_unreadable_float_scale_without_crashing(
+      self, element_type, itemsize
+  ):
+    shape = (2, 8)
+    var_shape = (2, 1)
+    builder = ModelBuilder()
+    x = builder.add_input("x", shape)
+    sq = builder.add_tensor("sq", shape)
+    summed = builder.add_tensor("summed", var_shape)
+    var = builder.add_tensor("var", var_shape)
+    var_eps = builder.add_tensor("var_eps", var_shape)
+    inv = builder.add_tensor("inv", var_shape)
+    y = builder.add_output("y", shape)
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = True
+    builder.add_operator("MUL", [x, x], [sq], schema_fb.MulOptionsT())
+    builder.add_operator(
+        "SUM",
+        [sq, builder.add_constant("axis", np.array([-1], np.int32))],
+        [summed],
+        reducer,
+    )
+    factor = builder.add_constant("factor", np.array(1.0 / 8.0, np.float32))
+    builder.add_operator(
+        "MUL", [summed, factor], [var], schema_fb.MulOptionsT()
+    )
+    builder.add_operator(
+        "ADD",
+        [var, builder.add_constant("eps", np.array(1e-6, np.float32))],
+        [var_eps],
+        schema_fb.AddOptionsT(),
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv])
+    builder.add_operator("MUL", [x, inv], [y], schema_fb.MulOptionsT())
+
+    model = builder.build()
+    subgraph = model.subgraph(0)
+    scale_mul = [op for op in subgraph.ops if op.code == OpCode.MUL][1]
+    bad_scale = subgraph.add_tensor(
+        shape=(), element_type=element_type, weights=bytes(itemsize)
+    )
+    scale_mul.set_input(1, bad_scale)
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    self.assertEqual(test_util.count_ops(subgraph, OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(subgraph, OpCode.STABLEHLO_COMPOSITE), 0
+    )
+
+  @parameterized.parameters(
+      "wrong_mul_scale",
+      "wrong_divisor",
+      "div_reversed",
+      "nokeepdims_no_reshape",
+  )
+  def test_p8_sum_with_non_reciprocal_scale_is_not_folded(self, variant):
+    nokeepdims = variant == "nokeepdims_no_reshape"
+    shape = (4, 4) if nokeepdims else (2, 8)
+    channels = shape[-1]
+    var_shape = (4,) if nokeepdims else (2, 1)
+    builder = ModelBuilder()
+    x = builder.add_input("x", shape)
+    sq = builder.add_tensor("sq", shape)
+    summed = builder.add_tensor("summed", var_shape)
+    var = builder.add_tensor("var", var_shape)
+    var_eps = builder.add_tensor("var_eps", var_shape)
+    inv = builder.add_tensor("inv", var_shape)
+    y = builder.add_output("y", shape)
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = not nokeepdims
+    builder.add_operator("MUL", [x, x], [sq], schema_fb.MulOptionsT())
+    builder.add_operator(
+        "SUM",
+        [sq, builder.add_constant("axis", np.array([-1], np.int32))],
+        [summed],
+        reducer,
+    )
+    if variant in ("wrong_mul_scale", "nokeepdims_no_reshape"):
+      factor_val = 1.0 / channels if nokeepdims else 2.0 / channels
+      factor = builder.add_constant("factor", np.array(factor_val, np.float32))
+      builder.add_operator(
+          "MUL", [summed, factor], [var], schema_fb.MulOptionsT()
+      )
+    elif variant == "wrong_divisor":
+      divisor = builder.add_constant(
+          "divisor", np.array(float(channels - 1), np.float32)
+      )
+      builder.add_operator(
+          "DIV", [summed, divisor], [var], schema_fb.DivOptionsT()
+      )
+    else:
+      divisor = builder.add_constant(
+          "divisor", np.array(float(channels), np.float32)
+      )
+      builder.add_operator(
+          "DIV", [divisor, summed], [var], schema_fb.DivOptionsT()
+      )
+    builder.add_operator(
+        "ADD",
+        [var, builder.add_constant("eps", np.array(1e-6, np.float32))],
+        [var_eps],
+        schema_fb.AddOptionsT(),
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv])
+    builder.add_operator("MUL", [x, inv], [y], schema_fb.MulOptionsT())
+
+    model = builder.build()
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 0
+    )
 
   @parameterized.named_parameters(
       ("unused_trailing_pad_fp32", 6, 4, False, False, 2),

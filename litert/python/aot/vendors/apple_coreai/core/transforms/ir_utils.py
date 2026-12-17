@@ -25,6 +25,7 @@ Everything here works on `litert_model` handles. Conventions:
 """
 
 from collections.abc import Sequence
+import math
 from typing import Any
 
 import numpy as np
@@ -42,6 +43,11 @@ FLOAT_TYPES = frozenset({
     ElementType.BFLOAT16,
 })
 """Floating element types."""
+
+_SCALAR_FLOAT_TYPES = frozenset({
+    ElementType.FLOAT16,
+    ElementType.FLOAT32,
+})
 
 INTEGER_TYPES = frozenset({
     ElementType.INT2,
@@ -149,6 +155,30 @@ def add_tensor_like(
 def constant_array(tensor: ir.Tensor) -> np.ndarray:
   """A writable host copy of a constant (sub-byte types unpacked to int8)."""
   return dtypes.constant_array(tensor)
+
+
+def is_scalar_float_close(tensor: ir.Tensor, expected: float) -> bool:
+  """Whether `tensor` is a 1-element f16/f32 constant close to `expected`."""
+  if (
+      not tensor.is_constant
+      or is_quantized(tensor)
+      or tensor.shape is None
+      or any(dim != 1 for dim in tensor.shape)
+      or tensor.element_type not in _SCALAR_FLOAT_TYPES
+  ):
+    return False
+  val = float(constant_array(tensor).item())
+  if not math.isfinite(val):
+    return False
+  if tensor.element_type == ElementType.FLOAT16:
+    with np.errstate(over="ignore"):
+      expected_f16 = float(np.float16(expected))
+    if not math.isfinite(expected_f16) or (
+        expected != 0.0 and expected_f16 == 0.0
+    ):
+      return False
+    return val == expected_f16
+  return math.isclose(val, expected, rel_tol=1e-5, abs_tol=0.0)
 
 
 def encode_array(array: np.ndarray, element_type: ElementType) -> np.ndarray:

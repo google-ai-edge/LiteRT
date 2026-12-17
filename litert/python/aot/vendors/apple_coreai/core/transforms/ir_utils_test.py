@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 import numpy as np
 
 from absl.testing import absltest as googletest
@@ -53,6 +55,61 @@ class IrUtilsTest(googletest.TestCase):
     self.assertFalse(ir_utils.is_float(q))
     self.assertEqual(ir_utils.rank(f), 2)
     self.assertEqual(ir_utils.shape(f), (2, 3))
+
+  def test_is_scalar_float_close(self):
+    graph = _Graph()
+    f32_ok = graph.constant("f32_ok", np.array(0.125, np.float32))
+    f32_1x1 = graph.constant("f32_1x1", np.array([[0.125]], np.float32))
+    f32_bad = graph.constant("f32_bad", np.array(0.25, np.float32))
+    f16_ok = graph.constant("f16_ok", np.array(1.0 / 3.0, np.float16))
+    f16_bad = graph.constant("f16_bad", np.array(0.5, np.float16))
+    vec = graph.constant("vec", np.array([0.125, 0.125], np.float32))
+    nan_c = graph.constant("nan_c", np.array(np.nan, np.float32))
+    inf_c = graph.constant("inf_c", np.array(np.inf, np.float32))
+    i32_c = graph.constant("i32_c", np.array(1, np.int32))
+    non_const = graph.tensor("non_const", shape=())
+    q_c = graph.constant(
+        "q_c",
+        np.array(1, np.int8),
+        quantization=ir.PerTensorQuantization(0.125, 0),
+    )
+    bf16_c = graph.subgraph.add_tensor(
+        shape=(), element_type=ElementType.BFLOAT16, weights=bytes(2)
+    )
+    f64_c = graph.subgraph.add_tensor(
+        shape=(), element_type=ElementType.FLOAT64, weights=bytes(8)
+    )
+    unranked_c = mock.create_autospec(ir.Tensor, instance=True)
+    unranked_c.is_constant = True
+    unranked_c.element_type = ElementType.FLOAT32
+    unranked_c.quantization = None
+    unranked_c.shape = None
+    dynamic_c = mock.create_autospec(ir.Tensor, instance=True)
+    dynamic_c.is_constant = True
+    dynamic_c.element_type = ElementType.FLOAT32
+    dynamic_c.quantization = None
+    dynamic_c.shape = (-1,)
+    f16_zero = graph.constant("f16_zero", np.array(0.0, np.float16))
+    f16_max = graph.constant("f16_max", np.array(65504.0, np.float16))
+
+    self.assertTrue(ir_utils.is_scalar_float_close(f32_ok, 0.125))
+    self.assertTrue(ir_utils.is_scalar_float_close(f32_1x1, 0.125))
+    self.assertFalse(ir_utils.is_scalar_float_close(f32_bad, 0.125))
+    self.assertTrue(ir_utils.is_scalar_float_close(f16_ok, 1.0 / 3.0))
+    self.assertFalse(ir_utils.is_scalar_float_close(f16_bad, 1.0 / 3.0))
+    self.assertTrue(ir_utils.is_scalar_float_close(f16_zero, 0.0))
+    self.assertFalse(ir_utils.is_scalar_float_close(f16_zero, 1e-10))
+    self.assertFalse(ir_utils.is_scalar_float_close(f16_max, 1e6))
+    self.assertFalse(ir_utils.is_scalar_float_close(vec, 0.125))
+    self.assertFalse(ir_utils.is_scalar_float_close(nan_c, 0.125))
+    self.assertFalse(ir_utils.is_scalar_float_close(inf_c, 0.125))
+    self.assertFalse(ir_utils.is_scalar_float_close(i32_c, 1.0))
+    self.assertFalse(ir_utils.is_scalar_float_close(non_const, 0.125))
+    self.assertFalse(ir_utils.is_scalar_float_close(q_c, 0.125))
+    self.assertFalse(ir_utils.is_scalar_float_close(bf16_c, 0.0))
+    self.assertFalse(ir_utils.is_scalar_float_close(f64_c, 0.0))
+    self.assertFalse(ir_utils.is_scalar_float_close(unranked_c, 0.125))
+    self.assertFalse(ir_utils.is_scalar_float_close(dynamic_c, 0.125))
 
   def test_add_constant_packs_sub_byte_types(self):
     graph = _Graph()

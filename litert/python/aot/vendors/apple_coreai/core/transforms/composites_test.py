@@ -84,16 +84,22 @@ def _add_rms_norm_variant(
 
   Args:
     builder: The model builder.
-    variant: One of "cast_x", "reshape_scale", "scale_first",
-      "inv_times_scale", "ones_factor" (supported), "gemma_offset",
-      "bias_output", "extra_factor", "relu_output", "mean_of_x" (not).
+    variant: One of "cast_x", "reshape_scale", "scale_first", "inv_times_scale",
+      "ones_factor", "sum_mul_inv_d", "sum_mul_inv_d_lhs",
+      "sum_mul_inv_d_nokeepdims", "sum_div_d" (supported), "gemma_offset",
+      "bias_output", "extra_factor", "relu_output", "mean_of_x",
+      "sum_wrong_scale", "sum_wrong_divisor", "sum_unscaled",
+      "sum_div_reversed", "sum_nokeepdims_no_reshape" (not).
     shape: Shape of `x`.
 
   Returns:
     The decomposition subgraph builder.
   """
+  if variant in ("sum_nokeepdims_no_reshape", "sum_nokeepdims_dead_reshape"):
+    shape = (4, 4)
   channels = shape[-1]
   var_shape = (*shape[:-1], 1)
+  reduced_shape = shape[:-1]
   decomp = builder.add_subgraph(f"rms_norm_{builder.num_subgraphs}")
   dx = decomp.add_input("dx", shape)
   dscale = decomp.add_input("dscale", (channels,))
@@ -109,16 +115,103 @@ def _add_rms_norm_variant(
     x = decomp.add_tensor("x_f32", shape)
     decomp.add_operator("CAST", [dx], [x])
   sq = x if variant == "mean_of_x" else mul(x, x, "sq")
+  nokeepdims = variant in (
+      "sum_mul_inv_d_nokeepdims",
+      "sum_nokeepdims_cast_reshape_after_rsqrt",
+      "sum_nokeepdims_no_reshape",
+      "sum_nokeepdims_dead_reshape",
+  )
+  stat_shape = reduced_shape if nokeepdims else var_shape
   reducer = schema_fb.ReducerOptionsT()
-  reducer.keepDims = True
+  reducer.keepDims = not nokeepdims
   axis = decomp.add_constant("axis", np.array([-1], np.int32))
-  var = decomp.add_tensor("var", var_shape)
-  decomp.add_operator("MEAN", [sq, axis], [var], reducer)
+  if variant.startswith("sum_"):
+    summed = decomp.add_tensor("summed", stat_shape)
+    decomp.add_operator("SUM", [sq, axis], [summed], reducer)
+    if variant == "sum_unscaled":
+      var = summed
+    elif variant in (
+        "sum_mul_inv_d",
+        "sum_mul_inv_d_lhs",
+        "sum_mul_inv_d_fp16",
+        "sum_mul_inv_d_nokeepdims",
+        "sum_nokeepdims_cast_reshape_after_rsqrt",
+        "sum_nokeepdims_no_reshape",
+        "sum_nokeepdims_dead_reshape",
+        "sum_wrong_scale",
+        "sum_wrong_scale_lhs",
+    ):
+      factor_val = (
+          2.0 / channels
+          if variant in ("sum_wrong_scale", "sum_wrong_scale_lhs")
+          else 1.0 / channels
+      )
+      factor_dtype = (
+          np.float16 if variant == "sum_mul_inv_d_fp16" else np.float32
+      )
+      factor = decomp.add_constant("inv_d", np.array(factor_val, factor_dtype))
+      if variant == "sum_mul_inv_d_fp16":
+        factor_f32 = decomp.add_tensor("inv_d_f32", ())
+        decomp.add_operator("CAST", [factor], [factor_f32])
+        factor = factor_f32
+      var = decomp.add_tensor("var", stat_shape)
+      mul_inputs = (
+          [factor, summed]
+          if variant in ("sum_mul_inv_d_lhs", "sum_wrong_scale_lhs")
+          else [summed, factor]
+      )
+      decomp.add_operator("MUL", mul_inputs, [var], schema_fb.MulOptionsT())
+    else:
+      divisor_val = (
+          float(channels - 1)
+          if variant == "sum_wrong_divisor"
+          else float(channels)
+      )
+      divisor = decomp.add_constant("dim", np.array(divisor_val, np.float32))
+      var = decomp.add_tensor("var", stat_shape)
+      div_inputs = (
+          [divisor, summed]
+          if variant == "sum_div_reversed"
+          else [summed, divisor]
+      )
+      decomp.add_operator("DIV", div_inputs, [var], schema_fb.DivOptionsT())
+  else:
+    var = decomp.add_tensor("var", var_shape)
+    decomp.add_operator("MEAN", [sq, axis], [var], reducer)
   eps = decomp.add_constant("eps", np.array(1e-6, np.float32))
-  var_eps = decomp.add_tensor("var_eps", var_shape)
+  var_eps = decomp.add_tensor("var_eps", stat_shape)
   decomp.add_operator("ADD", [var, eps], [var_eps], schema_fb.AddOptionsT())
-  inv = decomp.add_tensor("inv", var_shape)
-  decomp.add_operator("RSQRT", [var_eps], [inv])
+  rsqrt_in = var_eps
+  inv_shape = stat_shape
+  if variant == "sum_mul_inv_d_nokeepdims":
+    rsqrt_in = decomp.add_tensor("var_eps_reshaped", var_shape)
+    rsqrt_shape = decomp.add_constant(
+        "var_eps_shape", np.array(var_shape, np.int32)
+    )
+    decomp.add_operator("RESHAPE", [var_eps, rsqrt_shape], [rsqrt_in])
+    inv_shape = var_shape
+  inv = decomp.add_tensor("inv", inv_shape)
+  decomp.add_operator("RSQRT", [rsqrt_in], [inv])
+  if variant == "sum_nokeepdims_cast_reshape_after_rsqrt":
+    inv_f16 = decomp.add_tensor("inv_f16", inv_shape, ElementType.FLOAT16)
+    decomp.add_operator("CAST", [inv], [inv_f16])
+    inv_reshaped = decomp.add_tensor(
+        "inv_reshaped", var_shape, ElementType.FLOAT16
+    )
+    inv_shape_c = decomp.add_constant(
+        "inv_shape", np.array(var_shape, np.int32)
+    )
+    decomp.add_operator("RESHAPE", [inv_f16, inv_shape_c], [inv_reshaped])
+    inv_f32 = decomp.add_tensor("inv_f32", var_shape)
+    decomp.add_operator("CAST", [inv_reshaped], [inv_f32])
+    inv = inv_f32
+  elif variant == "sum_nokeepdims_dead_reshape":
+    # A trailing-unit RESHAPE of rsqrt that does NOT feed the output MUL.
+    dead_reshaped = decomp.add_tensor("dead_reshaped", var_shape)
+    dead_shape_c = decomp.add_constant(
+        "dead_shape", np.array(var_shape, np.int32)
+    )
+    decomp.add_operator("RESHAPE", [inv, dead_shape_c], [dead_reshaped])
 
   scale = dscale
   if variant == "reshape_scale":
@@ -166,6 +259,8 @@ def _rms_norm_model(
     variant: str, shape: tuple[int, ...] = (1, 4, 8)
 ) -> ir.Model:
   """A model whose main subgraph is one `odml.rms_norm` composite."""
+  if variant in ("sum_nokeepdims_no_reshape", "sum_nokeepdims_dead_reshape"):
+    shape = (4, 4)
   builder = ModelBuilder()
   x = builder.add_input("x", shape)
   scale = builder.add_constant(
@@ -301,6 +396,12 @@ class CompositesTest(parameterized.TestCase):
       "scale_first",
       "inv_times_scale",
       "ones_factor",
+      "sum_mul_inv_d",
+      "sum_mul_inv_d_lhs",
+      "sum_mul_inv_d_fp16",
+      "sum_mul_inv_d_nokeepdims",
+      "sum_nokeepdims_cast_reshape_after_rsqrt",
+      "sum_div_d",
   )
   def test_equivalent_rms_norm_decompositions_are_kept(self, variant):
     model = _rms_norm_model(variant)
@@ -323,6 +424,31 @@ class CompositesTest(parameterized.TestCase):
       ("extra_factor", ["MUL", "MEAN", "ADD", "RSQRT", "MUL", "MUL", "MUL"]),
       ("relu_output", ["MUL", "MEAN", "ADD", "RSQRT", "MUL", "MUL"]),
       ("mean_of_x", ["MEAN", "ADD", "RSQRT", "MUL", "MUL"]),
+      # SUM with wrong scale factor (2 / D instead of 1 / D).
+      ("sum_wrong_scale", ["MUL", "SUM", "MUL", "ADD", "RSQRT", "MUL", "MUL"]),
+      (
+          "sum_wrong_scale_lhs",
+          ["MUL", "SUM", "MUL", "ADD", "RSQRT", "MUL", "MUL"],
+      ),
+      # SUM with wrong divisor (D - 1 instead of D).
+      (
+          "sum_wrong_divisor",
+          ["MUL", "SUM", "DIV", "ADD", "RSQRT", "MUL", "MUL"],
+      ),
+      # Unscaled SUM (no 1 / D normalization).
+      ("sum_unscaled", ["MUL", "SUM", "ADD", "RSQRT", "MUL", "MUL"]),
+      # Non-commutative DIV (D / SUM instead of SUM / D).
+      ("sum_div_reversed", ["MUL", "SUM", "DIV", "ADD", "RSQRT", "MUL", "MUL"]),
+      # Rank-reducing SUM on (4, 4) without reshaping back to (4, 1).
+      (
+          "sum_nokeepdims_no_reshape",
+          ["MUL", "SUM", "MUL", "ADD", "RSQRT", "MUL", "MUL"],
+      ),
+      # Rank-reducing SUM with a dead RESHAPE not on the MUL path.
+      (
+          "sum_nokeepdims_dead_reshape",
+          ["MUL", "SUM", "MUL", "ADD", "RSQRT", "RESHAPE", "MUL", "MUL"],
+      ),
   )
   def test_other_rms_norm_computations_warn_and_inline(
       self, variant, expected_ops
@@ -340,6 +466,108 @@ class CompositesTest(parameterized.TestCase):
         )
     )
     self.assertEqual(test_util.op_names(model.subgraph(0)), expected_ops)
+
+  @parameterized.parameters((ElementType.BFLOAT16, 2), (ElementType.FLOAT64, 8))
+  def test_sum_rms_norm_with_unreadable_scale_dtype_inlines_without_crashing(
+      self, element_type, itemsize
+  ):
+    model = _rms_norm_model("sum_mul_inv_d")
+    decomp = model.subgraph(1)
+    scale_mul = [op for op in decomp.ops if op.code == OpCode.MUL][1]
+    bad_const = decomp.add_tensor(
+        shape=(), element_type=element_type, weights=bytes(itemsize)
+    )
+    scale_mul.set_input(1, bad_const)
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      composites.composite_pass(model, CompilerOptions(), REGISTRY)
+    self.assertTrue(
+        any(issubclass(w.category, lowering.LoweringWarning) for w in caught)
+    )
+    self.assertIn("SUM", test_util.op_names(model.subgraph(0)))
+
+  def test_sum_rms_norm_mul_with_non_sum_rhs_and_valid_lhs_inlines(self):
+    # MUL(1 / D, x_sq_mean_bypass): LHS is 1/D, RHS is NOT the SUM output.
+    model = _rms_norm_model("sum_mul_inv_d_lhs")
+    decomp = model.subgraph(1)
+    dx = decomp.inputs[0]
+    scale_mul = [op for op in decomp.ops if op.code == OpCode.MUL][1]
+    scale_mul.set_input(1, dx)
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      composites.composite_pass(model, CompilerOptions(), REGISTRY)
+    self.assertTrue(
+        any(issubclass(w.category, lowering.LoweringWarning) for w in caught)
+    )
+    self.assertIn("SUM", test_util.op_names(model.subgraph(0)))
+
+  def test_sum_rms_norm_reshaped_before_sum_warns_and_inlines(self):
+    # Flattening (4, 4) -> (16,) before SUM(-1, keepDims=False) normalizes
+    # across all elements instead of x's trailing axis and must not be kept.
+    builder = ModelBuilder()
+    x = builder.add_input("x", (4, 4))
+    scale = builder.add_constant("scale", np.ones((4,), np.float32))
+    y = builder.add_output("y", (4, 4))
+
+    decomp = builder.add_subgraph("rms_norm_flat_sum")
+    dx = decomp.add_input("dx", (4, 4))
+    dscale = decomp.add_input("dscale", (4,))
+    dy = decomp.add_output("dy", (4, 4))
+    sq = decomp.add_tensor("sq", (4, 4))
+    decomp.add_operator("MUL", [dx, dx], [sq], schema_fb.MulOptionsT())
+    flat = decomp.add_tensor("flat", (16,))
+    flat_shape = decomp.add_constant("flat_shape", np.array([16], np.int32))
+    decomp.add_operator("RESHAPE", [sq, flat_shape], [flat])
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = False
+    summed = decomp.add_tensor("summed", ())
+    decomp.add_operator(
+        "SUM",
+        [flat, decomp.add_constant("axis", np.array([-1], np.int32))],
+        [summed],
+        reducer,
+    )
+    var = decomp.add_tensor("var", ())
+    decomp.add_operator(
+        "MUL",
+        [summed, decomp.add_constant("inv_16", np.array(1.0 / 16, np.float32))],
+        [var],
+        schema_fb.MulOptionsT(),
+    )
+    var_eps = decomp.add_tensor("var_eps", ())
+    decomp.add_operator(
+        "ADD",
+        [var, decomp.add_constant("eps", np.array(1e-6, np.float32))],
+        [var_eps],
+        schema_fb.AddOptionsT(),
+    )
+    inv = decomp.add_tensor("inv", ())
+    decomp.add_operator("RSQRT", [var_eps], [inv])
+    normed = decomp.add_tensor("normed", (4, 4))
+    decomp.add_operator("MUL", [dx, inv], [normed], schema_fb.MulOptionsT())
+    decomp.add_operator("MUL", [normed, dscale], [dy], schema_fb.MulOptionsT())
+
+    builder.add_operator(
+        "STABLEHLO_COMPOSITE",
+        [x, scale],
+        [y],
+        options2=tflite_model_builder.stablehlo_composite_options(
+            "odml.rms_norm", decomp.index, {"epsilon": 1e-6}
+        ),
+    )
+    model = builder.build()
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      composites.composite_pass(model, CompilerOptions(), REGISTRY)
+    model.validate()
+    self.assertTrue(
+        any(
+            issubclass(w.category, lowering.LoweringWarning)
+            and "non-standard decomposition" in str(w.message)
+            for w in caught
+        )
+    )
+    self.assertIn("SUM", test_util.op_names(model.subgraph(0)))
 
   def test_exhausted_inline_depth_warns(self):
     # Composites nested one level deeper than `MAX_INLINE_DEPTH`: subgraph
