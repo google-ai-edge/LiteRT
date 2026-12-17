@@ -27,14 +27,17 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "xnnpack.h"  // from @XNNPACK
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
 #include "tensor/backends/xnnpack/arithmetic.h"
 #include "tensor/backends/xnnpack/conversion.h"
 #include "tensor/backends/xnnpack/graph.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
+#include "tensor/internal/graph.h"
 #include "tensor/runners/common_nnpack/runner_test_suite.h"
 #include "tensor/tensor.h"
+#include "tensor/utils/matchers.h"
 #include "pthreadpool.h"  // from @pthreadpool
 
 namespace litert::tensor {
@@ -462,4 +465,377 @@ TEST(XnnpackRunnerTest, RejectsU4WeightsWithoutZeroPoint8) {
             absl::StatusCode::kUnimplemented);
 }
 
+TEST(XnnpackRunnerTest, PrepareRuntimeEvictsPackedWeightsAndDeletesSubgraph) {
+  std::weak_ptr<Buffer> weak_w;
+  std::weak_ptr<Buffer> weak_b;
+  std::weak_ptr<Buffer> weak_add;
+
+  Tensor<XnnpackMixinTag> x({.name = "x", .type = Type::kFP32, .shape = {2, 3}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    std::shared_ptr<Buffer> w_buf = OwningCpuBuffer::Copy<Type::kFP32>(
+        std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+    std::shared_ptr<Buffer> b_buf =
+        OwningCpuBuffer::Copy<Type::kFP32>(std::vector<float>{0.5f, -0.5f});
+    std::shared_ptr<Buffer> add_buf =
+        OwningCpuBuffer::Copy<Type::kFP32>(std::vector<float>{10.0f, 20.0f});
+    weak_w = w_buf;
+    weak_b = b_buf;
+    weak_add = add_buf;
+
+    Tensor<XnnpackMixinTag> w(
+        {.name = "w", .type = Type::kFP32, .shape = {2, 3}, .buffer = w_buf});
+    Tensor<XnnpackMixinTag> b(
+        {.name = "b", .type = Type::kFP32, .shape = {2}, .buffer = b_buf});
+    Tensor<XnnpackMixinTag> add_const({.name = "add_const",
+                                       .type = Type::kFP32,
+                                       .shape = {2},
+                                       .buffer = add_buf});
+    y = Add(FullyConnected(x, w, b), add_const);
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  // Detach the output handle's IR DAG so only the runner can keep buffers
+  // alive.
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_EQ(static_cast<const XnnpackGraph&>(runner.graph()).GetSubgraph(),
+            nullptr);
+  EXPECT_TRUE(weak_w.expired());
+  EXPECT_TRUE(weak_b.expired());
+  // `add_const` is read directly during `xnn_invoke_runtime` and stays pinned.
+  EXPECT_FALSE(weak_add.expired());
+
+  const std::vector<float> in1 = {1.0f, 0.0f, 2.0f, 0.5f, 1.0f, -1.0f};
+  ASSERT_THAT(runner.SetInput(x, in1), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(y),
+      absl_testing::IsOkAndHolds(testing::Pointwise(
+          testing::FloatEq(), {17.5f, 35.5f, 10.0f, 20.5f})));
+
+  // Reshape to a larger batch and run again to ensure `xnn_reshape_runtime`
+  // (including memory replanning) and `xnn_setup_runtime_v2` never touch
+  // evicted weight pointers.
+  const std::vector<float> in2 = {0.5f, 1.0f, -1.0f, 1.0f, 0.0f, 2.0f,
+                                  0.0f, 1.0f, 0.0f};
+  ASSERT_THAT(runner.ReshapeInput(x, {3, 3}), IsOk());
+  ASSERT_THAT(runner.SetInput(x, in2), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(testing::Pointwise(
+                  testing::FloatEq(),
+                  {10.0f, 20.5f, 17.5f, 35.5f, 12.5f, 24.5f})));
+}
+
+TEST(XnnpackRunnerTest, PrepareRuntimeKeepsWeightSharedWithNonPackingOp) {
+  std::weak_ptr<Buffer> weak_w;
+
+  Tensor<XnnpackMixinTag> x({.name = "x", .type = Type::kFP32, .shape = {2, 2}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    std::shared_ptr<Buffer> w_buf = OwningCpuBuffer::Copy<Type::kFP32>(
+        std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f});
+    weak_w = w_buf;
+    Tensor<XnnpackMixinTag> w(
+        {.name = "w", .type = Type::kFP32, .shape = {2, 2}, .buffer = w_buf});
+    y = Add(FullyConnected(x, w), w);
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_FALSE(weak_w.expired());
+
+  const std::vector<float> in = {1.0f, 0.0f, 0.0f, 1.0f};
+  ASSERT_THAT(runner.SetInput(x, in), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(testing::Pointwise(
+                  testing::FloatEq(), {2.0f, 5.0f, 5.0f, 8.0f})));
+}
+
+TEST(XnnpackRunnerTest, PrepareRuntimeKeepsStaticWeightsWithDynamicBias) {
+  std::weak_ptr<Buffer> weak_w;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  Tensor<XnnpackMixinTag> b({.name = "b", .type = Type::kFP32, .shape = {2}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    std::shared_ptr<Buffer> w_buf = OwningCpuBuffer::Copy<Type::kFP32>(
+        std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+    weak_w = w_buf;
+    Tensor<XnnpackMixinTag> w(
+        {.name = "w", .type = Type::kFP32, .shape = {2, 3}, .buffer = w_buf});
+    y = FullyConnected(x, w, b);
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  // XNNPACK reads the weights at setup time when the bias is dynamic.
+  EXPECT_FALSE(weak_w.expired());
+
+  const std::vector<float> x_data = {1.0f, 0.0f, 2.0f};
+  ASSERT_THAT(runner.SetInput(x, x_data), IsOk());
+  const std::vector<float> b_data = {0.5f, -0.5f};
+  ASSERT_THAT(runner.SetInput(b, b_data), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(
+                  testing::Pointwise(testing::FloatEq(), {7.5f, 15.5f})));
+}
+
+TEST(XnnpackRunnerTest, PrepareRuntimeKeepsWeightsWithExternalOutputBias) {
+  std::weak_ptr<Buffer> weak_w;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  Tensor<XnnpackMixinTag> b = TensorHandle::Invalid();
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    std::shared_ptr<Buffer> w_buf = OwningCpuBuffer::Copy<Type::kFP32>(
+        std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+    weak_w = w_buf;
+    Tensor<XnnpackMixinTag> w(
+        {.name = "w", .type = Type::kFP32, .shape = {2, 3}, .buffer = w_buf});
+    b = Tensor<XnnpackMixinTag>({.name = "b",
+                                 .type = Type::kFP32,
+                                 .shape = {2},
+                                 .buffer = std::vector<float>{0.5f, -0.5f}});
+    y = FullyConnected(x, w, b);
+    // An external output is defined without data, so XNNPACK sees a dynamic
+    // bias and reads the weights at setup time.
+    return XnnpackRunner::Create({y, b});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_FALSE(weak_w.expired());
+}
+
+TEST(XnnpackRunnerTest, PrepareRuntimeEvictsConv2DFilterAndBias) {
+  std::weak_ptr<Buffer> weak_filter;
+  std::weak_ptr<Buffer> weak_bias;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 2, 2, 1}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    std::shared_ptr<Buffer> filter_buf =
+        OwningCpuBuffer::Copy<Type::kFP32>(std::vector<float>{2.0f, 3.0f});
+    std::shared_ptr<Buffer> bias_buf =
+        OwningCpuBuffer::Copy<Type::kFP32>(std::vector<float>{1.0f, -1.0f});
+    weak_filter = filter_buf;
+    weak_bias = bias_buf;
+    Tensor<XnnpackMixinTag> filter({.name = "filter",
+                                    .type = Type::kFP32,
+                                    .shape = {2, 1, 1, 1},
+                                    .buffer = filter_buf});
+    Tensor<XnnpackMixinTag> bias({.name = "bias",
+                                  .type = Type::kFP32,
+                                  .shape = {2},
+                                  .buffer = bias_buf});
+    y = Conv2D(x, filter, bias, /*stride_h=*/1, /*stride_w=*/1,
+               /*padding=*/kPaddingValid);
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_TRUE(weak_filter.expired());
+  EXPECT_TRUE(weak_bias.expired());
+
+  const std::vector<float> x_data = {1.0f, 2.0f, 3.0f, 4.0f};
+  ASSERT_THAT(runner.SetInput(x, x_data), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(testing::Pointwise(
+                  testing::FloatEq(),
+                  {3.0f, 2.0f, 5.0f, 5.0f, 7.0f, 8.0f, 9.0f, 11.0f})));
+}
+
+TEST(XnnpackRunnerTest,
+     PrepareRuntimeEvictsBatchMatMulLoweredToFullyConnected) {
+  std::weak_ptr<Buffer> weak_w;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 4}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    // Channelwise int8 weights with scales 0.5 and 0.25, i.e. all ones.
+    std::shared_ptr<Buffer> w_buf = OwningCpuBuffer::Copy<Type::kI8>(
+        std::vector<int8_t>{2, 2, 2, 2, 4, 4, 4, 4});
+    weak_w = w_buf;
+    Tensor<XnnpackMixinTag> w(
+        {.name = "w",
+         .type = Type::kI8,
+         .shape = {2, 4},
+         .buffer = w_buf,
+         .quantization = std::make_shared<PerChannelAffineQuantization>(
+             std::vector<float>{0.5f, 0.25f}, ZeroPoints::Int({0, 0}),
+             /*quantized_dimension=*/0)});
+    y = BatchMatMul(x, w, /*adj_x=*/false, /*adj_y=*/true);
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_TRUE(weak_w.expired());
+
+  const std::vector<float> x_data = {1.0f, 2.0f, 3.0f, 4.0f};
+  ASSERT_THAT(runner.SetInput(x, x_data), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  // The input is dynamically quantized to int8, hence the loose tolerance.
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(testing::Pointwise(
+                  testing::FloatNear(0.1f), {10.0f, 10.0f})));
+}
+
+TEST(XnnpackRunnerTest, PrepareRuntimeEvictsDequantizedBuffersOfPackedWeights) {
+  std::weak_ptr<Buffer> weak_w;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    // Per-tensor int8 weights, defined with a scale vector in
+    // `dequantized_buffers()`.
+    std::shared_ptr<Buffer> w_buf = OwningCpuBuffer::Copy<Type::kI8>(
+        std::vector<int8_t>{2, 4, 6, -2, -4, -6});
+    weak_w = w_buf;
+    Tensor<XnnpackMixinTag> w(
+        {.name = "w",
+         .type = Type::kI8,
+         .shape = {2, 3},
+         .buffer = w_buf,
+         .quantization = std::make_shared<PerChannelAffineQuantization>(
+             std::vector<float>{0.5f}, ZeroPoints::Int({0}),
+             /*quantized_dimension=*/0)});
+    y = FullyConnected(x, w);
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_TRUE(weak_w.expired());
+  EXPECT_THAT(runner.graph().dequantized_buffers(), testing::IsEmpty());
+
+  const std::vector<float> x_data = {1.0f, 0.0f, 2.0f};
+  ASSERT_THAT(runner.SetInput(x, x_data), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  // The input is dynamically quantized to int8, hence the loose tolerance.
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(
+                  testing::Pointwise(testing::FloatNear(0.1f), {7.0f, -7.0f})));
+}
+
+TEST(XnnpackRunnerTest, PrepareRuntimeKeepsDequantizedBuffersReadAtRuntime) {
+  std::weak_ptr<Buffer> weak_packed_w;
+  std::weak_ptr<Buffer> weak_read_w;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  Tensor<XnnpackMixinTag> b({.name = "b", .type = Type::kFP32, .shape = {2}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    // Per-tensor weights, packed: their scale vector is released.
+    std::shared_ptr<Buffer> packed_w_buf = OwningCpuBuffer::Copy<Type::kI8>(
+        std::vector<int8_t>{2, 4, 6, -2, -4, -6});
+    // Per-channel zero points: dequantized to {1, 2, 3, 1, 2, 3} into
+    // `dequantized_buffers()` and read at setup time because of the dynamic
+    // bias.
+    std::shared_ptr<Buffer> read_w_buf = OwningCpuBuffer::Copy<Type::kI8>(
+        std::vector<int8_t>{3, 5, 7, 6, 10, 14});
+    weak_packed_w = packed_w_buf;
+    weak_read_w = read_w_buf;
+    Tensor<XnnpackMixinTag> packed_w(
+        {.name = "packed_w",
+         .type = Type::kI8,
+         .shape = {2, 3},
+         .buffer = packed_w_buf,
+         .quantization = std::make_shared<PerChannelAffineQuantization>(
+             std::vector<float>{0.5f}, ZeroPoints::Int({0}),
+             /*quantized_dimension=*/0)});
+    Tensor<XnnpackMixinTag> read_w(
+        {.name = "read_w",
+         .type = Type::kI8,
+         .shape = {2, 3},
+         .buffer = read_w_buf,
+         .quantization = std::make_shared<PerChannelAffineQuantization>(
+             std::vector<float>{0.5f, 0.25f}, ZeroPoints::Int({1, 2}),
+             /*quantized_dimension=*/0)});
+    y = Add(FullyConnected(x, packed_w), FullyConnected(x, read_w, b));
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_TRUE(weak_packed_w.expired());
+  EXPECT_FALSE(weak_read_w.expired());
+  EXPECT_THAT(runner.graph().dequantized_buffers(),
+              testing::UnorderedElementsAre(
+                  testing::IsEmpty(),
+                  testing::ElementsAre(1.0f, 2.0f, 3.0f, 1.0f, 2.0f, 3.0f)));
+
+  const std::vector<float> x_data = {1.0f, 0.0f, 2.0f};
+  const std::vector<float> b_data = {0.5f, -0.5f};
+  ASSERT_THAT(runner.SetInput(x, x_data), IsOk());
+  ASSERT_THAT(runner.SetInput(b, b_data), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  // {7, -7} + {7.5, 6.5}. The input of the per-tensor weights is dynamically
+  // quantized to int8, hence the loose tolerance.
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(testing::Pointwise(
+                  testing::FloatNear(0.1f), {14.5f, -0.5f})));
+}
+
+TEST(XnnpackRunnerTest, PrepareRuntimeEvictsBlockwiseWeightsAndQuantization) {
+  std::weak_ptr<Buffer> weak_w;
+  std::weak_ptr<Quantization> weak_q;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 32}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, [&]() {
+    // 2 output channels x 32 input channels of signed int4 values = 1.
+    std::shared_ptr<Buffer> w_buf =
+        OwningCpuBuffer::Copy<Type::kI4>(std::vector<int8_t>(64, 1));
+    auto quant = std::make_shared<BlockwiseQuantization>(
+        std::vector<float>{0.5f, 0.25f}, ZeroPoints::Int({0}),
+        /*block_size=*/32, /*quantized_dimension=*/0);
+    weak_w = w_buf;
+    weak_q = quant;
+    Tensor<XnnpackMixinTag> w({.name = "w",
+                               .type = Type::kI4,
+                               .shape = {2, 32},
+                               .buffer = w_buf,
+                               .quantization = quant});
+    y = FullyConnected(x, w);
+    return XnnpackRunner::Create({y});
+  }());
+
+  ASSERT_THAT(runner.PrepareRuntime(), IsOk());
+  y.GetRaw().group->producer.reset();
+
+  EXPECT_TRUE(runner.graph().fp16_buffers().empty());
+  EXPECT_TRUE(weak_w.expired());
+  EXPECT_TRUE(weak_q.expired());
+
+  const std::vector<float> in(32, 1.0f);
+  ASSERT_THAT(runner.SetInput(x, in), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              absl_testing::IsOkAndHolds(testing::Pointwise(
+                  testing::FloatNear(1e-2f), {16.0f, 8.0f})));
+}
 }  // namespace litert::tensor

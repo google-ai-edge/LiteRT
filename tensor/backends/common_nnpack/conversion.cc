@@ -155,7 +155,9 @@ absl::Status NnpackBuildContext::AliasValue(const graph::Tensor& source,
     tensor_index[source] = it->second;
     return absl::OkStatus();
   }
-  LRT_TENSOR_RETURN_IF_ERROR(DefineValue(target).status());
+  // Not dispatched to the backend override: the consumers of `source` call
+  // `DefineValue` themselves, which lets them choose how its data is read.
+  LRT_TENSOR_RETURN_IF_ERROR(NnpackBuildContext::DefineValue(target).status());
   tensor_index[source] = tensor_index[target];
   return absl::OkStatus();
 }

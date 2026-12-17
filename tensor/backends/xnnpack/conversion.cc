@@ -509,8 +509,17 @@ void XnnpackBuildContext::MarkFcWeightUsageAmbiguous(
 
 absl::StatusOr<uint32_t> XnnpackBuildContext::DefineFullyConnectedWeights(
     const graph::Tensor& weights, const XnnFcWeightContext& fc_ctx) {
+  // XNNPACK only packs the weights, and stops reading their host data, when
+  // the weights and bias are both static.
+  const bool weights_and_bias_static =
+      IsStaticConstant(weights) &&
+      (fc_ctx.bias == nullptr || IsStaticConstant(*fc_ctx.bias));
+  const auto materialize_weights = [&]() -> absl::StatusOr<uint32_t> {
+    return weights_and_bias_static ? DefinePackedWeightValue(weights)
+                                   : DefineValue(weights);
+  };
   if (!IsSentinelEligibleActivation(fc_ctx)) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, DefineValue(weights));
+    LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, materialize_weights());
     MarkFcWeightUsageAmbiguous(weights);
     return id;
   }
@@ -568,7 +577,7 @@ absl::StatusOr<uint32_t> XnnpackBuildContext::DefineFullyConnectedWeights(
     fc_sentinel_ids_.emplace(key, *sentinel_id);
     return *sentinel_id;
   }
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, DefineValue(weights));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, materialize_weights());
   RecordMaterializedFcUsage(weights, fc_ctx);
   return id;
 }
@@ -604,6 +613,7 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
   int32_t fp_zero_point = 0;
   int fp_quantized_dim = 0;
   size_t fp_block_size = 0;
+  bool used_dequantized_buffer = false;
 
   if (!info.quantization) {
     LRT_TENSOR_RETURN_IF_ERROR(xnn_define_tensor_value(
@@ -630,6 +640,7 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
       if (pcq.scales.size() == 1 && channels != 1) {
         graph_->dequantized_buffers().push_back(
             std::vector<float>(channels, pcq.scales[0]));
+        used_dequantized_buffer = true;
         return graph_->dequantized_buffers().back().data();
       }
       if (pcq.scales.size() != channels) {
@@ -647,6 +658,7 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
         LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<float> channelwise_zps,
                                     pcq.zero_points.CopyAs<float>(channels));
         graph_->dequantized_buffers().push_back(std::move(channelwise_zps));
+        used_dequantized_buffer = true;
         channelwise_zp_ptr = graph_->dequantized_buffers().back().data();
       }
       LRT_TENSOR_RETURN_IF_ERROR(
@@ -707,6 +719,7 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
             DequantizeConstantTensor(
                 info, absl::MakeSpan(value.data.data(), value.data.size())));
         graph_->dequantized_buffers().push_back(std::move(f32_data));
+        used_dequantized_buffer = true;
         data_ptr = graph_->dequantized_buffers().back().data();
         defined_dtype = xnn_datatype_fp32;
         LRT_TENSOR_RETURN_IF_ERROR(xnn_define_tensor_value(
@@ -1047,12 +1060,16 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
     fp.block_size = fp_block_size;
     fps.push_back(std::move(fp));
   }
+  if (used_dequantized_buffer) {
+    static_cast<XnnpackGraph&>(*graph_).MarkDequantizedValue(value.id);
+  }
   return absl::OkStatus();
 }
 
 absl::StatusOr<uint32_t>
 XnnpackBuildContext::DefinePerTensorQuantizedWeightsAsChannelwise(
-    const graph::Tensor& weights) {
+    const graph::Tensor& weights, const WeightRetention retention) {
+  const bool packed_only = retention == WeightRetention::kPackedOnly;
   LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& info,
                               graph::GetInfo(weights));
   NnpackValue value;
@@ -1124,9 +1141,14 @@ XnnpackBuildContext::DefinePerTensorQuantizedWeightsAsChannelwise(
         ->constant_fingerprints()
         .push_back(std::move(fp));
   }
+  auto& xnn_graph = static_cast<XnnpackGraph&>(*graph_);
+  xnn_graph.MarkDequantizedValue(value.id);
+  if (!packed_only) {
+    xnn_graph.MarkRuntimeReadValue(value.id);
+  }
   // The value isn't in the tensor index: the other consumers of `weights` get
   // the per-tensor quantized value.
-  value.packed_only = true;
+  value.packed_only = packed_only;
   graph_->mutable_values().push_back(std::move(value));
   return graph_->mutable_values().back().id;
 }

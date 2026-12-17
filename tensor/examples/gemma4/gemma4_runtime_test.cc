@@ -1278,5 +1278,157 @@ TEST(CreateGemma4InputsTest, RejectsInvalidLengths) {
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST(Gemma4XnnpackEvictionTest,
+     ReleasesPackedWeightBuffersAndPrefillRunnerBeforeDecode) {
+  const Config config = TinyConfig();
+  const std::vector<int32_t> prompt = {2, 5, 7, 1, 9};
+  const std::vector<int32_t> decoded = {4, 8, 6};
+  const int prompt_len = static_cast<int>(prompt.size());
+  const int max_cache_len = prompt_len + static_cast<int>(decoded.size());
+
+  // Build a reference model for expected logits and a separate loader-backed
+  // mapping so `ReleaseTensorsNotPinned()` drops cached weights.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TinyModel ref_model, CreateTinyModel(config));
+
+  absl::flat_hash_map<std::string, TensorHandle> source_weights =
+      CreateWeights(config);
+  absl::flat_hash_map<std::string, std::string> name_mapping;
+  for (const auto& [name, _] : source_weights) {
+    name_mapping.emplace(name, name);
+  }
+  std::weak_ptr<Buffer> weak_fc_weight;
+  std::weak_ptr<Buffer> weak_norm_weight;
+
+  // Return fresh buffers on each load so the test's source map does not keep
+  // the loaded buffers alive after eviction.
+  auto loader_fn =
+      [&, source = std::move(source_weights)](
+          absl::string_view name) -> absl::StatusOr<TensorHandle> {
+    auto it = source.find(name);
+    if (it == source.end()) {
+      return absl::NotFoundError(absl::StrCat("Missing weight ", name));
+    }
+    LRT_TENSOR_ASSIGN_OR_RETURN(Buffer & src_buf, it->second.GetBuffer());
+    LockedBufferSpan<const std::byte> locked = src_buf.Lock();
+    std::shared_ptr<Buffer> copy = OwningCpuBuffer::Copy(
+        reinterpret_cast<const char*>(locked.data()), locked.size());
+    if (name == "model.layers.0.mlp.gate_proj.weight") {
+      weak_fc_weight = copy;
+    } else if (name == "model.layers.0.input_layernorm.weight") {
+      weak_norm_weight = copy;
+    }
+    return TensorHandle(TensorInit{.name = std::string(name),
+                                   .type = it->second.GetType(),
+                                   .shape = it->second.GetShape(),
+                                   .buffer = std::move(copy)});
+  };
+
+  LazyTensorMapping weights(name_mapping, std::move(loader_fn));
+  weights.Register<Gemma4WeightHooks>();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle embed_tokens,
+                                  weights.Get("model.embed_tokens.weight"));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GemmaEmbeddingTable> token_embedding,
+      GemmaEmbeddingTable::Create(embed_tokens, config.embed_dim));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle embed_per_layer,
+      weights.Get("model.embed_tokens_per_layer.weight"));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GemmaEmbeddingTable> per_layer_embedding,
+      GemmaEmbeddingTable::Create(
+          embed_per_layer, config.num_layers * config.per_layer_input_dim));
+  embed_tokens = TensorHandle::Invalid();
+  embed_per_layer = TensorHandle::Invalid();
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      BuiltGraphs graphs,
+      BuildModelGraphs<XnnpackMixinTag>(config, prompt_len, weights));
+  // The loader ran for both tracked weights, so the expiry checks below can't
+  // pass vacuously.
+  ASSERT_FALSE(weak_fc_weight.expired());
+  ASSERT_FALSE(weak_norm_weight.expired());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      XnnpackRunner prefill_runner,
+      XnnpackRunner::Create(graphs.prefill_outputs.GetAllHandles()));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      XnnpackRunner decode_runner,
+      XnnpackRunner::Create(graphs.decode_outputs.GetAllHandles()));
+  ASSERT_THAT(prefill_runner.PrepareRuntime(), IsOk());
+  ASSERT_THAT(decode_runner.PrepareRuntime(), IsOk());
+
+  CompiledRunners<XnnpackRunner> runners{std::move(prefill_runner),
+                                         std::move(decode_runner)};
+  DetachOutputHandles(graphs.prefill_outputs);
+  DetachOutputHandles(graphs.decode_outputs);
+  EXPECT_GT(weights.ReleaseTensorsNotPinned(), 0u);
+
+  // Packed linear weights are evicted right after compilation; runtime-read
+  // norm weights stay pinned.
+  EXPECT_TRUE(weak_fc_weight.expired());
+  EXPECT_FALSE(weak_norm_weight.expired());
+
+  PrefillTiming prefill_timing;
+  ASSERT_THAT(ExecutePrefillPass(*runners.prefill_runner, graphs.prefill_inputs,
+                                 graphs.prefill_outputs, config, prompt,
+                                 *token_embedding, per_layer_embedding.get(),
+                                 prefill_timing),
+              IsOk());
+
+  const std::vector<int> sharing_patterns = GetKvCacheSharingPatterns(config);
+  std::vector<std::optional<HostKvCache>> host_key_caches(config.num_layers);
+  std::vector<std::optional<HostKvCache>> host_value_caches(config.num_layers);
+  ASSERT_THAT(InitKvCacheFromPrefill(*runners.prefill_runner,
+                                     graphs.prefill_outputs,
+                                     runners.decode_runner,
+                                     graphs.decode_inputs, config, prompt_len,
+                                     max_cache_len, /*batch_size=*/1,
+                                     sharing_patterns, host_key_caches,
+                                     host_value_caches),
+              IsOk());
+
+  // Release the prefill runner and prefill graphs before decode.
+  runners.prefill_runner.reset();
+  graphs.prefill_inputs = {};
+  graphs.prefill_outputs = {};
+  EXPECT_FALSE(runners.prefill_runner.has_value());
+
+  std::vector<float> tok_emb(config.embed_dim);
+  std::vector<float> ple_emb(config.num_layers * config.per_layer_input_dim);
+  std::vector<float> global_cos(config.global_key_size);
+  std::vector<float> global_sin(config.global_key_size);
+  std::vector<float> local_cos(config.head_dim);
+  std::vector<float> local_sin(config.head_dim);
+  DecodeTiming decode_timing;
+  std::vector<int32_t> sequence = prompt;
+  int cache_len = prompt_len;
+  for (const int32_t token : decoded) {
+    ASSERT_THAT(
+        ExecuteDecodeStep(runners.decode_runner, graphs.decode_inputs,
+                          graphs.decode_outputs, config, token, cache_len,
+                          *token_embedding, per_layer_embedding.get(),
+                          absl::MakeSpan(tok_emb), absl::MakeSpan(ple_emb),
+                          global_cos, global_sin, local_cos, local_sin,
+                          decode_timing),
+        IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        LockedBufferSpan<const float> decode_logits,
+        runners.decode_runner.ReadOutputAs<float>(graphs.decode_outputs.logits));
+    const std::vector<float> actual(decode_logits.begin(), decode_logits.end());
+    sequence.push_back(token);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        std::vector<float> expected,
+        (LastTokenLogits<XnnpackMixinTag, XnnpackRunner>(config, sequence,
+                                                         ref_model)));
+    EXPECT_THAT(actual, Pointwise(FloatNear(1e-4f), expected));
+    ASSERT_THAT(UpdateKvCache(runners.decode_runner, graphs.decode_inputs,
+                              graphs.decode_outputs, config, cache_len,
+                              /*batch_size=*/1, sharing_patterns,
+                              host_key_caches, host_value_caches,
+                              decode_timing),
+                IsOk());
+    ++cache_len;
+  }
+}
+
 }  // namespace
 }  // namespace litert::tensor::examples::gemma4

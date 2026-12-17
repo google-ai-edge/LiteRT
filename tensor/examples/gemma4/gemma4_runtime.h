@@ -24,6 +24,7 @@ limitations under the License.
 // - Runner operations go through the common `NnpackRunner` base class.
 // - Graph inputs/outputs are templated on the backend lowering mixin `Tag`.
 
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -159,9 +160,16 @@ struct BuiltGraphs {
 
 template <class Runner>
 struct CompiledRunners {
-  Runner prefill_runner;
+  // Released after prefill and `InitKvCacheFromPrefill` complete so decode
+  // does not keep the prefill runtime, workspace or output buffers resident.
+  std::optional<Runner> prefill_runner;
   Runner decode_runner;
 };
+
+// Breaks producer links on the output `TensorHandle`s of `outputs` so keeping
+// them as runner output lookup keys does not keep the IR `Operation` DAG and
+// unpacked weight `Buffer`s alive after compilation.
+void DetachOutputHandles(Gemma4Outputs<>& outputs);
 
 // Creates the graph inputs for a sequence of `input_seq_len` tokens and a KV
 // cache holding `kv_cache_len` tokens.
@@ -303,6 +311,8 @@ struct GenerateOptions {
 //
 // - `register_backend_hooks`: registers backend specific weight loading hooks.
 // - `compile_runners`: creates the backend runners for the built graphs.
+//   `Generate` prepares their runtimes (if `compile_runners` didn't) before
+//   detaching the graph outputs and releasing the host weights.
 template <class Tag, class Runner>
 absl::Status Generate(
     const GenerateOptions& options,
@@ -379,13 +389,31 @@ absl::Status Generate(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(CompiledRunners<Runner> runners,
                               compile_runners(graphs));
+  if (!runners.prefill_runner.has_value()) {
+    return absl::InternalError(
+        "compile_runners returned an empty prefill_runner.");
+  }
+
+  // Both runners have lowered the IR graphs and packed weights; release the IR
+  // DAG links and unpinned checkpoint tensor cache so unpacked host weight
+  // buffers are freed before execution. `PrepareRuntime()` is a no-op when
+  // `compile_runners` already prepared the runners.
+  LRT_TENSOR_RETURN_IF_ERROR(runners.prefill_runner->PrepareRuntime());
+  LRT_TENSOR_RETURN_IF_ERROR(runners.decode_runner.PrepareRuntime());
+  DetachOutputHandles(graphs.prefill_outputs);
+  DetachOutputHandles(graphs.decode_outputs);
+  if (const size_t released = loaded_tensors.weights.ReleaseTensorsNotPinned();
+      released > 0) {
+    ABSL_LOG(INFO) << "Released " << released
+                   << " cached host weight tensors after compile";
+  }
 
   ABSL_LOG(INFO) << "Running initial forward pass (prefill)...";
 
   PrefillTiming prefill_timing;
   LRT_TENSOR_ASSIGN_OR_RETURN(
       int32_t current_token,
-      ExecutePrefillPass(runners.prefill_runner, graphs.prefill_inputs,
+      ExecutePrefillPass(*runners.prefill_runner, graphs.prefill_inputs,
                          graphs.prefill_outputs, config, input_tokens,
                          *loaded_tensors.token_embedding,
                          loaded_tensors.emb_per_layer_table.get(),
@@ -425,9 +453,16 @@ absl::Status Generate(
   std::vector<std::optional<HostKvCache>> host_value_caches(config.num_layers);
 
   LRT_TENSOR_RETURN_IF_ERROR(InitKvCacheFromPrefill(
-      runners.prefill_runner, graphs.prefill_outputs, runners.decode_runner,
+      *runners.prefill_runner, graphs.prefill_outputs, runners.decode_runner,
       graphs.decode_inputs, config, cache_len, max_cache_len, batch_size,
       sharing_patterns, host_key_caches, host_value_caches));
+
+  // Prefill is finished and its K/V outputs have been copied to the host KV
+  // caches; destroy the prefill runtime, workspace and graph handles before
+  // decode starts.
+  runners.prefill_runner.reset();
+  graphs.prefill_inputs = {};
+  graphs.prefill_outputs = {};
 
   std::vector<float> token_embedding(config.embed_dim);
   std::vector<float> per_layer_embedding(config.num_layers *

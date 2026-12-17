@@ -60,7 +60,9 @@ class NnpackBuildContext {
 
   absl::Status Init();
   absl::StatusOr<std::unique_ptr<NnpackGraph>> Finalize();
-  absl::StatusOr<uint32_t> DefineValue(const graph::Tensor& tensor);
+  // Defines `tensor` in the backend graph, or returns its id if it's already
+  // defined. Backends override it to track how the value is consumed.
+  virtual absl::StatusOr<uint32_t> DefineValue(const graph::Tensor& tensor);
   absl::Status AliasValue(const graph::Tensor& source,
                           const graph::Tensor& target);
   void RemoveTensor(const graph::Tensor& tensor);

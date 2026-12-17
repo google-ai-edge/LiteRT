@@ -266,6 +266,7 @@ cc_library(
         "//tensor/examples/utils:perfetto_session",
         "//tensor/examples/utils:safetensor_loader",
         "//tensor/examples/utils:tensor_mapping",
+        "//tensor/internal:graph",
         "//tensor/runners/common_nnpack:runner",
         "//tensor/utils:macros",
         "@com_google_absl//absl/algorithm:container",

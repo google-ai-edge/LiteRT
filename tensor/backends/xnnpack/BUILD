@@ -29,6 +29,8 @@ cc_library(
         "//tensor/backends/common_nnpack:graph",
         "//tensor/utils:macros",
         "@XNNPACK",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
     ],
 )

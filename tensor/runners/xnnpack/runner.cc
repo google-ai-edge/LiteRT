@@ -293,10 +293,19 @@ absl::Status XnnpackRunner::CreateRuntime() {
   xnn_graph.cpu_fallback_refs().shrink_to_fit();
   xnn_graph.weight_aliases().clear();
   xnn_graph.weight_aliases().shrink_to_fit();
+  xnn_graph.ReleaseDequantizedBuffersNotReadAtRuntime();
+  // Release the host data of the static values that XNNPACK doesn't read at
+  // `xnn_setup_runtime_v2` / `xnn_invoke_runtime` (see
+  // `XnnpackGraph::MarkRuntimeReadValue()`). Static constants read at runtime
+  // (norm weights, scalars, prefill masks/RoPE, the weights of a fully
+  // connected op with a dynamic bias) stay pinned even if `packed_only`.
+  const uint32_t external_flags = FlagExternalInput() | FlagExternalOutput();
   absl::flat_hash_set<const Buffer*> retained_buffers;
   absl::flat_hash_set<uint32_t> packed_only_ids;
   for (NnpackValue& val : xnn_graph.mutable_values()) {
-    if (val.packed_only) {
+    const bool is_external = (val.flags & external_flags) != 0;
+    if ((val.packed_only || !is_external) &&
+        !xnn_graph.IsRuntimeReadValue(val.id)) {
       packed_only_ids.insert(val.id);
       val.data = LockedBufferSpan<const std::byte>::Empty();
       val.info.buffer.reset();
@@ -332,6 +341,7 @@ absl::Status XnnpackRunner::CreateRuntime() {
     }
   }
   xnn_graph.mutable_external_outputs().clear();
+  xnn_graph.ClearBuildMetadata();
   return absl::OkStatus();
 }
 

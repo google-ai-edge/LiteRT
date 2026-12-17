@@ -59,6 +59,7 @@ limitations under the License.
 #include "tensor/examples/utils/perfetto_session.h"
 #include "tensor/examples/utils/safetensor_loader.h"
 #include "tensor/examples/utils/tensor_mapping.h"
+#include "tensor/internal/graph.h"
 #include "tensor/runners/common_nnpack/runner.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
@@ -69,6 +70,14 @@ namespace litert::tensor::examples::gemma4 {
 bool IsStopToken(const int32_t token) {
   return token == Gemma4Tokenizer::kEosToken || token == kEndOfTurnToken ||
          token == kToolResponseToken;
+}
+
+void DetachOutputHandles(Gemma4Outputs<>& outputs) {
+  for (TensorHandle& handle : outputs.GetAllHandles()) {
+    if (handle.GetRaw().group != nullptr) {
+      handle.GetRaw().group->producer.reset();
+    }
+  }
 }
 
 std::string FormatPrompt(const Gemma4Tokenizer& tokenizer,

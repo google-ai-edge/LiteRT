@@ -591,12 +591,26 @@ absl::Status OpMixin<Conv2DOperation, XnnpackMixinTag>::ToXnnpack(
   const graph::Tensor& filter = op.inputs[1];
   const graph::Tensor* bias = op.inputs.size() == 3 ? &op.inputs[2] : nullptr;
 
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input_info, graph::GetInfo(input));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& filter_info, graph::GetInfo(filter));
+  // XNNPACK only packs the filter and bias, and stops reading their host data,
+  // when both are static.
+  const bool weights_and_bias_static =
+      ctx.IsStaticConstant(filter) &&
+      (bias == nullptr || ctx.IsStaticConstant(*bias));
+
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id,
+                              weights_and_bias_static
+                                  ? ctx.DefinePackedWeightValue(filter)
+                                  : ctx.DefineValue(filter));
   ctx.MarkFcWeightUsageAmbiguous(filter);
   uint32_t bias_id = XNN_INVALID_VALUE_ID;
   if (bias != nullptr) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(*bias));
+    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id,
+                                weights_and_bias_static
+                                    ? ctx.DefinePackedWeightValue(*bias)
+                                    : ctx.DefineValue(*bias));
   }
 
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
@@ -605,9 +619,6 @@ absl::Status OpMixin<Conv2DOperation, XnnpackMixinTag>::ToXnnpack(
   }
   const graph::Tensor& output = outputs.front();
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id, ctx.DefineValue(output));
-
-  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input_info, graph::GetInfo(input));
-  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& filter_info, graph::GetInfo(filter));
 
   if (input_info.shape.size() != 4 || filter_info.shape.size() != 4) {
     return absl::InvalidArgumentError(absl::StrFormat(
@@ -658,12 +669,26 @@ absl::Status OpMixin<DepthwiseConv2DOperation, XnnpackMixinTag>::ToXnnpack(
   const graph::Tensor& filter = op.inputs[1];
   const graph::Tensor* bias = op.inputs.size() == 3 ? &op.inputs[2] : nullptr;
 
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input_info, graph::GetInfo(input));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& filter_info, graph::GetInfo(filter));
+  // XNNPACK only packs the filter and bias, and stops reading their host data,
+  // when both are static.
+  const bool weights_and_bias_static =
+      ctx.IsStaticConstant(filter) &&
+      (bias == nullptr || ctx.IsStaticConstant(*bias));
+
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id,
+                              weights_and_bias_static
+                                  ? ctx.DefinePackedWeightValue(filter)
+                                  : ctx.DefineValue(filter));
   ctx.MarkFcWeightUsageAmbiguous(filter);
   uint32_t bias_id = XNN_INVALID_VALUE_ID;
   if (bias != nullptr) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(*bias));
+    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id,
+                                weights_and_bias_static
+                                    ? ctx.DefinePackedWeightValue(*bias)
+                                    : ctx.DefineValue(*bias));
   }
 
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
@@ -672,9 +697,6 @@ absl::Status OpMixin<DepthwiseConv2DOperation, XnnpackMixinTag>::ToXnnpack(
   }
   const graph::Tensor& output = outputs.front();
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id, ctx.DefineValue(output));
-
-  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input_info, graph::GetInfo(input));
-  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& filter_info, graph::GetInfo(filter));
 
   if (input_info.shape.size() != 4 || filter_info.shape.size() != 4) {
     return absl::InvalidArgumentError(absl::StrFormat(
@@ -772,6 +794,12 @@ absl::Status OpMixin<FullyConnectedOperation, XnnpackMixinTag>::ToXnnpack(
         fc_input_id, DynamicallyQuantizeInput(ctx, input_id, *input_info));
   }
 
+  const bool weights_static = ctx.IsStaticConstant(weights);
+  const bool bias_static = bias == nullptr || ctx.IsStaticConstant(*bias);
+  // XNNPACK only packs the weights and bias, and stops reading their host
+  // data, when both are static.
+  const bool weights_and_bias_static = weights_static && bias_static;
+
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
   if (outputs.empty()) {
     return absl::NotFoundError(absl::StrFormat("%s missing outputs", op_name));
@@ -790,13 +818,20 @@ absl::Status OpMixin<FullyConnectedOperation, XnnpackMixinTag>::ToXnnpack(
                                 graph::GetInfo(*bias));
     has_dynamic_bias =
         (bias_producer != nullptr || bias_info.buffer == nullptr);
-    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(*bias));
+    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id,
+                                weights_and_bias_static
+                                    ? ctx.DefinePackedWeightValue(*bias)
+                                    : ctx.DefineValue(*bias));
   }
 
   uint32_t weights_id = XNN_INVALID_VALUE_ID;
   if (per_tensor_weights) {
     LRT_TENSOR_ASSIGN_OR_RETURN(
-        weights_id, ctx.DefinePerTensorQuantizedWeightsAsChannelwise(weights));
+        weights_id,
+        ctx.DefinePerTensorQuantizedWeightsAsChannelwise(
+            weights, weights_and_bias_static
+                         ? XnnpackBuildContext::WeightRetention::kPackedOnly
+                         : XnnpackBuildContext::WeightRetention::kRuntimeRead));
   } else if (has_dynamic_bias) {
     // XNNPACK's dynamic-bias FC path bypasses `weights_cache->look_up`, so
     // weights must always be materialized rather than defined as a sentinel.
@@ -855,9 +890,13 @@ absl::Status OpMixin<BatchMatMulOperation, XnnpackMixinTag>::ToXnnpack(
   LRT_TENSOR_ASSIGN_OR_RETURN(auto info1, graph::GetInfo(input1));
   LRT_TENSOR_ASSIGN_OR_RETURN(auto info2, graph::GetInfo(input2));
   const bool lower_to_fully_connected =
-      CanLowerBatchMatMulToFullyConnected(info2, op_data);
+      CanLowerBatchMatMulToFullyConnected(info2, op_data) &&
+      ctx.IsStaticConstant(input2);
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input1_id, ctx.DefineValue(input1));
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input2_id, ctx.DefineValue(input2));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input2_id,
+                              lower_to_fully_connected
+                                  ? ctx.DefinePackedWeightValue(input2)
+                                  : ctx.DefineValue(input2));
   // Both lowered `FullyConnected` and native `BatchMatMul` can insert static
   // `input2` into XNNPACK's `weights_cache` (with `bias = nullptr`), so mark
   // `input2` ambiguous to avoid falsely promoting an FC entry sharing `input2`.
@@ -1644,8 +1683,13 @@ absl::Status OpMixin<TransposeConvOperation, XnnpackMixinTag>::ToXnnpack(
   const graph::Tensor& filter = op.inputs[1];
   const graph::Tensor& input = op.inputs[2];
 
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input_info, graph::GetInfo(input));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& filter_info, graph::GetInfo(filter));
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id,
+                              ctx.IsStaticConstant(filter)
+                                  ? ctx.DefinePackedWeightValue(filter)
+                                  : ctx.DefineValue(filter));
   ctx.MarkFcWeightUsageAmbiguous(filter);
 
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
@@ -1655,8 +1699,6 @@ absl::Status OpMixin<TransposeConvOperation, XnnpackMixinTag>::ToXnnpack(
   const graph::Tensor& output = outputs.front();
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id, ctx.DefineValue(output));
 
-  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input_info, graph::GetInfo(input));
-  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& filter_info, graph::GetInfo(filter));
   LRT_TENSOR_ASSIGN_OR_RETURN(const auto& output_info, graph::GetInfo(output));
 
   if (input_info.shape.size() != 4 || filter_info.shape.size() != 4 ||
@@ -1740,16 +1782,13 @@ absl::Status OpMixin<TransposeConv2DOperation, XnnpackMixinTag>::ToXnnpack(
   LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input_info, graph::GetInfo(input));
   LRT_TENSOR_ASSIGN_OR_RETURN(const auto& filter_info, graph::GetInfo(filter));
 
-  if (filter_info.buffer == nullptr) {
+  if (!ctx.IsStaticConstant(filter)) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "%s requires constant weights in XNNPACK backend.", op_name));
   }
-  if (bias != nullptr) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(const auto& bias_info, graph::GetInfo(*bias));
-    if (bias_info.buffer == nullptr) {
-      return absl::InvalidArgumentError(absl::StrFormat(
-          "%s requires constant bias in XNNPACK backend.", op_name));
-    }
+  if (bias != nullptr && !ctx.IsStaticConstant(*bias)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s requires constant bias in XNNPACK backend.", op_name));
   }
 
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
@@ -1773,7 +1812,8 @@ absl::Status OpMixin<TransposeConv2DOperation, XnnpackMixinTag>::ToXnnpack(
   const size_t output_channels = filter_info.shape[0];
   const size_t input_channels = filter_info.shape[3];
 
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id,
+                              ctx.DefinePackedWeightValue(filter));
   ctx.MarkFcWeightUsageAmbiguous(filter);
   uint32_t bias_id = XNN_INVALID_VALUE_ID;
 

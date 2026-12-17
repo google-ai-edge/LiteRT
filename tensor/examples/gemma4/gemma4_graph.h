@@ -78,7 +78,7 @@ template <class... Mixins>
 struct Gemma4Outputs {
   // `[batch, seq_len, vocab_size]`, or `[batch, 1, vocab_size]` when the graph
   // is built with `LogitsMode::kLastTokenOnly`.
-  Tensor<Mixins...> logits;
+  Tensor<Mixins...> logits = TensorHandle::Invalid();
   std::vector<Tensor<Mixins...>> key_caches;
   std::vector<Tensor<Mixins...>> value_caches;
 
