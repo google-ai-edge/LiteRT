@@ -16,11 +16,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include <gtest/gtest.h>
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_event_type.h"
-#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/runtime/ahwb_wrapper.h"
 #include "litert/runtime/event.h"
 
@@ -60,7 +60,8 @@ TEST(AhwbBufferTest, LockKeepsEventFenceFdOpen) {
 
   // The pipe fd is not a real sync fence, so the lock can fail. The fence
   // passed to AHardwareBuffer_lock() is consumed in both cases.
-  auto host_addr = AhwbBuffer::Lock(buffer->ahwb, &event);
+  auto host_addr = AhwbBuffer::Lock(buffer->ahwb, &event,
+                                    kLiteRtTensorBufferLockModeReadWrite);
   if (host_addr.HasValue()) {
     EXPECT_TRUE(AhwbBuffer::Unlock(buffer->ahwb).HasValue());
   }
@@ -83,10 +84,59 @@ TEST(AhwbBufferTest, LockWithNoFenceEventSucceeds) {
 
   LiteRtEventT event = {.type = LiteRtEventTypeSyncFenceFd};
 
-  auto host_addr = AhwbBuffer::Lock(buffer->ahwb, &event);
+  auto host_addr = AhwbBuffer::Lock(buffer->ahwb, &event,
+                                    kLiteRtTensorBufferLockModeReadWrite);
   ASSERT_TRUE(host_addr.HasValue()) << host_addr.Error().Message();
   EXPECT_NE(*host_addr, nullptr);
   EXPECT_TRUE(AhwbBuffer::Unlock(buffer->ahwb).HasValue());
+
+  AhwbBuffer::Free(buffer->ahwb);
+}
+
+TEST(AhwbBufferTest, LockModesWriteReadAndReadWrite) {
+  if (!AhwbBuffer::IsSupported()) {
+    GTEST_SKIP() << "AHardwareBuffers are not supported on this platform";
+  }
+  auto buffer = AhwbBuffer::Alloc(kBufferSize);
+  ASSERT_TRUE(buffer.HasValue()) << buffer.Error().Message();
+
+  uint8_t expected[kBufferSize];
+  for (size_t i = 0; i < kBufferSize; ++i) {
+    expected[i] = static_cast<uint8_t>(i + 1);
+  }
+
+  auto write_addr = AhwbBuffer::Lock(buffer->ahwb, /*event=*/nullptr,
+                                     kLiteRtTensorBufferLockModeWrite);
+  ASSERT_TRUE(write_addr.HasValue()) << write_addr.Error().Message();
+  ASSERT_NE(*write_addr, nullptr);
+  std::memcpy(*write_addr, expected, kBufferSize);
+  ASSERT_TRUE(AhwbBuffer::Unlock(buffer->ahwb).HasValue());
+
+  auto read_addr = AhwbBuffer::Lock(buffer->ahwb, /*event=*/nullptr,
+                                    kLiteRtTensorBufferLockModeRead);
+  ASSERT_TRUE(read_addr.HasValue()) << read_addr.Error().Message();
+  ASSERT_NE(*read_addr, nullptr);
+  EXPECT_EQ(std::memcmp(*read_addr, expected, kBufferSize), 0);
+  ASSERT_TRUE(AhwbBuffer::Unlock(buffer->ahwb).HasValue());
+
+  auto rw_addr = AhwbBuffer::Lock(buffer->ahwb, /*event=*/nullptr,
+                                  kLiteRtTensorBufferLockModeReadWrite);
+  ASSERT_TRUE(rw_addr.HasValue()) << rw_addr.Error().Message();
+  ASSERT_NE(*rw_addr, nullptr);
+  EXPECT_EQ(std::memcmp(*rw_addr, expected, kBufferSize), 0);
+  auto* rw_bytes = static_cast<uint8_t*>(*rw_addr);
+  for (size_t i = 0; i < kBufferSize; ++i) {
+    rw_bytes[i] ^= 0x5A;
+    expected[i] ^= 0x5A;
+  }
+  ASSERT_TRUE(AhwbBuffer::Unlock(buffer->ahwb).HasValue());
+
+  auto verify_addr = AhwbBuffer::Lock(buffer->ahwb, /*event=*/nullptr,
+                                      kLiteRtTensorBufferLockModeRead);
+  ASSERT_TRUE(verify_addr.HasValue()) << verify_addr.Error().Message();
+  ASSERT_NE(*verify_addr, nullptr);
+  EXPECT_EQ(std::memcmp(*verify_addr, expected, kBufferSize), 0);
+  ASSERT_TRUE(AhwbBuffer::Unlock(buffer->ahwb).HasValue());
 
   AhwbBuffer::Free(buffer->ahwb);
 }
@@ -132,6 +182,48 @@ TEST(AhwbBufferTest, ResolveLockUsagePreservesRarelyUsageAndFallsBack) {
   EXPECT_EQ(AhwbBuffer::ResolveLockUsage(gpu_only,
                                          kLiteRtTensorBufferLockModeReadWrite),
             static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                                  AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
+}
+
+TEST(AhwbBufferTest, ResolveLockUsageResolvesEachDirectionIndependently) {
+  const uint64_t read_often_only = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                                   AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(read_often_only,
+                                         kLiteRtTensorBufferLockModeRead),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(read_often_only,
+                                         kLiteRtTensorBufferLockModeWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(read_often_only,
+                                         kLiteRtTensorBufferLockModeReadWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                                  AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
+
+  const uint64_t write_often_only = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                                    AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(write_often_only,
+                                         kLiteRtTensorBufferLockModeRead),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_RARELY));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(write_often_only,
+                                         kLiteRtTensorBufferLockModeWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(write_often_only,
+                                         kLiteRtTensorBufferLockModeReadWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                                  AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN));
+
+  const uint64_t mixed_rw = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                            AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY |
+                            AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(mixed_rw, kLiteRtTensorBufferLockModeRead),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN));
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(mixed_rw, kLiteRtTensorBufferLockModeWrite),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(mixed_rw,
+                                         kLiteRtTensorBufferLockModeReadWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
                                   AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
 }
 

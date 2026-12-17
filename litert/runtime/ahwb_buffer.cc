@@ -20,7 +20,6 @@
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_event_type.h"
-#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/runtime/ahwb_wrapper.h"
@@ -112,27 +111,23 @@ Expected<size_t> AhwbBuffer::GetSize(AHardwareBuffer* ahwb) {
 
 uint64_t AhwbBuffer::ResolveLockUsage(uint64_t alloc_usage,
                                       LiteRtTensorBufferLockMode mode) {
-  constexpr uint64_t kCpuUsageMask =
-      AHARDWAREBUFFER_USAGE_CPU_READ_MASK | AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK;
-  const uint64_t alloc_cpu = alloc_usage & kCpuUsageMask;
-  uint64_t mode_mask = kCpuUsageMask;
-  if (mode == kLiteRtTensorBufferLockModeRead) {
-    mode_mask = AHARDWAREBUFFER_USAGE_CPU_READ_MASK;
-  } else if (mode == kLiteRtTensorBufferLockModeWrite) {
-    mode_mask = AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK;
+  const uint64_t alloc_read = alloc_usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK;
+  const uint64_t alloc_write =
+      alloc_usage & AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK;
+  const uint64_t read_usage =
+      alloc_read != 0 ? alloc_read : AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
+  const uint64_t write_usage =
+      alloc_write != 0 ? alloc_write : AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
+
+  switch (mode) {
+    case kLiteRtTensorBufferLockModeRead:
+      return read_usage;
+    case kLiteRtTensorBufferLockModeWrite:
+      return write_usage;
+    case kLiteRtTensorBufferLockModeReadWrite:
+    default:
+      return read_usage | write_usage;
   }
-  const uint64_t lock_usage = alloc_cpu & mode_mask;
-  if (lock_usage != 0) {
-    return lock_usage;
-  }
-  if (mode == kLiteRtTensorBufferLockModeRead) {
-    return AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
-  }
-  if (mode == kLiteRtTensorBufferLockModeWrite) {
-    return AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
-  }
-  return AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
-         AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
 }
 
 Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event,

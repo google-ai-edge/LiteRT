@@ -19,7 +19,6 @@
 #include <cstdint>
 
 #include "litert/c/litert_common.h"
-#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/runtime/ahwb_wrapper.h"
 #include "litert/runtime/event.h"
@@ -37,9 +36,8 @@ struct AhwbBuffer {
   // allocation usage and the requested lock mode.
   static uint64_t ResolveLockUsage(uint64_t alloc_usage,
                                    LiteRtTensorBufferLockMode mode);
-  static Expected<void*> Lock(
-      AHardwareBuffer* ahwb, LiteRtEventT* event = nullptr,
-      LiteRtTensorBufferLockMode mode = kLiteRtTensorBufferLockModeReadWrite);
+  static Expected<void*> Lock(AHardwareBuffer* ahwb, LiteRtEventT* event,
+                              LiteRtTensorBufferLockMode mode);
   static Expected<void> Unlock(AHardwareBuffer* ahwb);
 };
 
