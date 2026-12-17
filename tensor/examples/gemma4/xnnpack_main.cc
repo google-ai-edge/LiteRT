@@ -51,7 +51,9 @@ constexpr absl::string_view kAutoWeightCacheFlag = ":auto";
 ABSL_FLAG(std::string, weights, "",
           "Path to safetensor weights file or directory.");
 ABSL_FLAG(std::string, tokenizer, "",
-          "Path to SentencePiece tokenizer model file.");
+          "Path to the tokenizer: a SentencePiece tokenizer.model, a Hugging "
+          "Face tokenizer.json or a directory holding one of them. Defaults to "
+          "the tokenizer next to --weights.");
 ABSL_FLAG(std::string, prompt, "Write a short poem about coding.",
           "Prompt to run.");
 ABSL_FLAG(int, max_tokens, 100, "Maximum number of tokens to generate.");

@@ -43,10 +43,10 @@ limitations under the License.
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
-#include "tensor/examples/gemma3/tokenizer.h"
 #include "tensor/examples/gemma3/util.h"
 #include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/gemma4/gemma4_graph.h"
+#include "tensor/examples/gemma4/gemma4_tokenizer.h"
 #include "tensor/examples/gemma4/gemma4_weights.h"
 #include "tensor/examples/gemma4/helpers/quantized_embedding.h"
 #include "tensor/examples/gemma4/helpers/rope.h"
@@ -62,11 +62,11 @@ limitations under the License.
 namespace litert::tensor::examples::gemma4 {
 
 bool IsStopToken(const int32_t token) {
-  return token == GemmaTokenizerSP::kEosToken || token == kEndOfTurnToken ||
+  return token == Gemma4Tokenizer::kEosToken || token == kEndOfTurnToken ||
          token == kStartOfTurnToken;
 }
 
-std::string FormatPrompt(const GemmaTokenizerSP& tokenizer,
+std::string FormatPrompt(const Gemma4Tokenizer& tokenizer,
                          const absl::string_view raw_prompt,
                          const bool instruction_tuned) {
   const std::string start_of_turn = tokenizer.DecodeToken(kStartOfTurnToken);

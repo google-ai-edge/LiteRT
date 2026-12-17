@@ -170,18 +170,52 @@ cc_test(
 )
 
 cc_library(
+    name = "gemma4_tokenizer",
+    srcs = ["gemma4_tokenizer.cc"],
+    hdrs = ["gemma4_tokenizer.h"],
+    # copybara:uncomment defines = ["LITERT_GEMMA4_WITH_TOKENIZERS_CPP"],
+    deps = [
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        # copybara:uncomment "@com_github_nlohmann_json//:json",
+        "//tensor/examples/gemma3:tokenizer",
+        "//tensor/utils:macros",
+        # copybara:uncomment "@tokenizers_cpp//:huggingface_tokenizer",
+    ],
+)
+
+cc_test(
+    name = "gemma4_tokenizer_test",
+    srcs = ["gemma4_tokenizer_test.cc"],
+    deps = [
+        ":gemma4_tokenizer",
+        "//tensor/utils:matchers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@sentencepiece//:sentencepiece_model_cc_proto",
+    ],
+)
+
+cc_library(
     name = "gemma4_runtime",
     srcs = ["gemma4_runtime.cc"],
     hdrs = ["gemma4_runtime.h"],
     deps = [
         ":gemma4_config",
         ":gemma4_graph",
+        ":gemma4_tokenizer",
         ":gemma4_weights",
         ":host_kv_cache",
         "//tensor",
         "//tensor:buffer",
         "//tensor:datatypes",
-        "//tensor/examples/gemma3:tokenizer",
         "//tensor/examples/gemma3:util",
         "//tensor/examples/gemma4/helpers:quantized_embedding",
         "//tensor/examples/gemma4/helpers:rope",
