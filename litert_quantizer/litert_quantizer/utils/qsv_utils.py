@@ -73,10 +73,17 @@ def _gptq_merge_hessian(
     qsv: qtyping.QSV, new_qsv: qtyping.QSV
 ) -> tuple[Any, int]:
   """Merges hessian and num_samples from qsv and new_qsv for GPTQ."""
-  curr_avg_hessian = qsv["hessian"]
-  new_avg_hessian = new_qsv["hessian"]
-  curr_samples = qsv["num_samples"]
-  new_samples = new_qsv["num_samples"]
+  curr_avg_hessian = qsv.get("hessian")
+  new_avg_hessian = new_qsv.get("hessian")
+  if curr_avg_hessian is None and new_avg_hessian is None:
+    return None, 0
+  if curr_avg_hessian is None:
+    return new_avg_hessian, new_qsv.get("num_samples", 0)
+  if new_avg_hessian is None:
+    return curr_avg_hessian, qsv.get("num_samples", 0)
+
+  curr_samples = qsv.get("num_samples", 0)
+  new_samples = new_qsv.get("num_samples", 0)
   total_samples = curr_samples + new_samples
 
   if total_samples == 0:
@@ -98,8 +105,9 @@ def gptq_and_moving_average_update(
   updated_qsv = moving_average_update(qsv, new_qsv)
 
   merged_hessian, total_samples = _gptq_merge_hessian(qsv, new_qsv)
-  updated_qsv["hessian"] = merged_hessian
-  updated_qsv["num_samples"] = total_samples
+  if merged_hessian is not None:
+    updated_qsv["hessian"] = merged_hessian
+    updated_qsv["num_samples"] = total_samples
   return updated_qsv
 
 
@@ -169,6 +177,104 @@ def oscar_and_moving_average_update(
   merged_mu2, total_samples = _oscar_merge_mu2(qsv, new_qsv)
   updated_qsv["mu2"] = merged_mu2
   updated_qsv["num_samples"] = total_samples
+  return updated_qsv
+
+
+def _get_awq_num_samples(qsv: qtyping.QSV) -> int:
+  """Returns the AWQ sample count from `qsv`, defaulting missing/None to 0."""
+  num_samples = qsv.get("awq_num_samples")
+  return 0 if num_samples is None else int(num_samples)
+
+
+def _awq_merge_stat(
+    qsv1: qtyping.QSV, qsv2: qtyping.QSV, key: str
+) -> tuple[Any, int]:
+  """Merges a sample-weighted AWQ statistic (`act_scale` or `gram`).
+
+  Uses the dedicated `awq_num_samples` row count so AWQ statistics do not
+  collide with batch-size `num_samples` used by GPTQ/OSCAR on hybrid recipes.
+
+  Args:
+    qsv1: Existing QSV dict.
+    qsv2: Incoming QSV dict from the next calibration step.
+    key: Statistic key to merge (e.g., `"act_scale"` or `"gram"`).
+
+  Returns:
+    A tuple `(merged_value, total_samples)` where `merged_value` is None if
+    neither QSV contains `key`.
+  """
+  val_1 = qsv1.get(key)
+  val_2 = qsv2.get(key)
+  if val_1 is None:
+    return val_2, _get_awq_num_samples(qsv2)
+  if val_2 is None:
+    return val_1, _get_awq_num_samples(qsv1)
+
+  curr_samples = _get_awq_num_samples(qsv1)
+  new_samples = _get_awq_num_samples(qsv2)
+  total_samples = curr_samples + new_samples
+  if total_samples == 0:
+    return val_2, 0
+
+  merged = (
+      np.asarray(val_1, dtype=np.float64) * curr_samples
+      + np.asarray(val_2, dtype=np.float64) * new_samples
+  ) / total_samples
+  return merged.astype(np.float32), total_samples
+
+
+def awq_and_moving_average_update(
+    qsv: qtyping.QSV, new_qsv: qtyping.QSV, **_kwargs: Any
+) -> qtyping.QSV:
+  """Updates the QSV with AWQ sample-weighted statistics and moving average.
+
+  Merges `min`/`max` via moving average and `act_scale`/`gram` via row-weighted
+  averaging using `awq_num_samples`.
+
+  Gram invalidation contract:
+    - If neither input contains `"gram"` (`fast_mode=True`), `"gram"` is omitted
+      from the returned QSV.
+    - If either input explicitly invalidated `"gram"` (`"gram": None`, e.g.
+      after float32 overflow), or if one input carries `"gram"` while an active
+      AWQ step (`act_scale` present) lacks `"gram"`, the returned QSV sets
+      `"gram": None` so callers preserving omitted keys never pair a partial
+      Gram matrix with an updated `awq_num_samples`.
+
+  Args:
+    qsv: Existing QSV dict of the tensor.
+    new_qsv: Incoming QSV dict from the next calibration step.
+    **_kwargs: Unused keyword arguments for `UpdateQSVFunc` protocol
+      compatibility.
+
+  Returns:
+    Updated QSV dict containing merged `min`/`max` and AWQ statistics.
+  """
+  if not qsv:
+    return new_qsv
+  updated_qsv = moving_average_update(qsv, new_qsv)
+
+  merged_act_scale, total_samples = _awq_merge_stat(qsv, new_qsv, "act_scale")
+  if merged_act_scale is not None:
+    updated_qsv["act_scale"] = merged_act_scale
+    updated_qsv["awq_num_samples"] = np.array(total_samples)
+
+  # Fast mode: neither input carries Gram, so omit it from the merged QSV.
+  if "gram" not in qsv and "gram" not in new_qsv:
+    return updated_qsv
+
+  # Propagate explicit invalidation (`gram: None`) or invalidate when an active
+  # AWQ step lacks Gram so callers never keep a partial Gram matrix.
+  gram_invalidated = ("gram" in qsv and qsv["gram"] is None) or (
+      "gram" in new_qsv and new_qsv["gram"] is None
+  )
+  gram_missing_for_active_step = (
+      qsv.get("act_scale") is not None and qsv.get("gram") is None
+  ) or (new_qsv.get("act_scale") is not None and new_qsv.get("gram") is None)
+  if gram_invalidated or gram_missing_for_active_step:
+    updated_qsv["gram"] = None
+  elif merged_act_scale is not None:
+    updated_qsv["gram"], _ = _awq_merge_stat(qsv, new_qsv, "gram")
+
   return updated_qsv
 
 
