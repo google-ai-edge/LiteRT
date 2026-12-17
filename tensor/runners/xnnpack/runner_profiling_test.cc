@@ -16,7 +16,8 @@ limitations under the License.
 // Covers the `LRT_XNN_PROFILE=1` path of `XnnpackRunner`. The BUILD targets set
 // the variables in the test environment because the runner reads them once per
 // process: `runner_profiling_test` leaves `LRT_XNN_PROFILE_STEP` unset (only
-// invocation 1 is logged) and `runner_profiling_step_test` sets it to `2-3`.
+// invocation 1 is logged), `runner_profiling_step_test` sets it to `2-3`, and
+// `runner_profiling_top_nodes_test` sets `LRT_XNN_PROFILE_TOP_NODES=2`.
 
 #include <cstdlib>
 #include <string>
@@ -39,6 +40,7 @@ namespace litert::tensor {
 namespace {
 
 using ::testing::_;
+using ::testing::AllOf;
 using ::testing::AnyNumber;
 using ::testing::HasSubstr;
 
@@ -53,6 +55,13 @@ std::vector<int> ExpectedProfiledInvocations() {
   ADD_FAILURE() << "Unexpected LRT_XNN_PROFILE_STEP='" << step
                 << "'; update ExpectedProfiledInvocations()";
   return {};
+}
+
+// Whether the BUILD target enables the per-operator listing, in which case each
+// profiled invocation also logs a "slowest" breakdown.
+bool ExpectTopNodesListing() {
+  const char* top_nodes = std::getenv("LRT_XNN_PROFILE_TOP_NODES");
+  return top_nodes != nullptr && top_nodes[0] != '\0';
 }
 
 TEST(XnnpackRunnerProfilingTest, LogsProfileSummaryForSelectedInvocations) {
@@ -83,6 +92,12 @@ TEST(XnnpackRunnerProfilingTest, LogsProfileSummaryForSelectedInvocations) {
                          HasSubstr(absl::StrCat("XNNPACK profile (invocation ",
                                                 invocation, ","))))
         .Times(1);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _,
+                         AllOf(HasSubstr(absl::StrCat(
+                                   "XNNPACK profile top nodes (invocation ",
+                                   invocation, ",")),
+                               HasSubstr("slowest"))))
+        .Times(ExpectTopNodesListing() ? 1 : 0);
   }
   log.StartCapturingLogs();
 
