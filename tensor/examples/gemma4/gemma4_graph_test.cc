@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "tensor/backends/xnnpack/arithmetic.h"
 #include "tensor/buffer.h"
@@ -270,6 +271,91 @@ TYPED_TEST(Gemma4GraphTest, ModelTest) {
 
   EXPECT_THAT(runner.template ReadOutputAs<float>(model_outputs.logits),
               IsOkAndHolds(Pointwise(FloatNear(1e-4f), expected_data)));
+}
+
+// With `attention_k_eq_v`, the global layers have no V projection and use the
+// K projection as V: the graph computes what it would with a V projection equal
+// to the K projection.
+TYPED_TEST(Gemma4GraphTest, KEqVGlobalLayersUseTheKProjectionAsV) {
+  using Tag = typename TypeParam::Tag;
+  using Runner = typename TypeParam::Runner;
+
+  Config config = Config::E4B();
+  config.num_layers = 2;  // Layer 1 is global.
+  config.vocab_size = 10;
+  config.embed_dim = 4;
+  config.hidden_dim = 6;
+  config.head_dim = 4;
+  config.num_heads = 2;
+  config.num_kv_heads = 1;
+  config.per_layer_input_dim = 0;
+  config.frac_shared_layers = 0.0f;
+
+  auto run = [&](const Config& run_config,
+                 absl::flat_hash_map<std::string, TensorHandle> weight_map)
+      -> absl::StatusOr<std::vector<float>> {
+    Config graph_config = run_config;
+    Gemma4Inputs<Tag> inputs;
+    inputs.embedded_input.Set(
+        {.name = "embedded_input", .type = Type::kFP32, .shape = {1, 2, 4}});
+    inputs.sliding_attention_mask.Set({.name = "sliding_attention_mask",
+                                       .type = Type::kFP32,
+                                       .shape = {1, 1, 2, 2}});
+    inputs.rope_local_cos.Set(
+        {.name = "rope_local_cos", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+    inputs.rope_local_sin.Set(
+        {.name = "rope_local_sin", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+    UseLocalInputsInGlobalLayers(graph_config, inputs);
+    LazyTensorMapping weights =
+        LazyTensorMapping(std::move(weight_map)).Register<Gemma4WeightHooks>();
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        Gemma4Outputs<Tag> outputs,
+        BuildGemma4Graph(inputs, weights, graph_config));
+    LRT_TENSOR_ASSIGN_OR_RETURN(Runner runner,
+                                Runner::Create({outputs.logits}));
+    const std::array<float, 8> input_data = {1.0f, 2.0f, 3.0f, 4.0f,
+                                             5.0f, 6.0f, 7.0f, 8.0f};
+    LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(inputs.embedded_input,
+                                               input_data));
+    const std::array<float, 4> mask_data = {0.0f, -1e9f, 0.0f, 0.0f};
+    LRT_TENSOR_RETURN_IF_ERROR(
+        runner.SetInput(inputs.sliding_attention_mask, mask_data));
+    const std::array<float, 8> cos_data = {0.8660254f, 0.5f, 0.8660254f, 0.5f,
+                                           0.7071068f, 0.0f, 0.7071068f, 0.0f};
+    LRT_TENSOR_RETURN_IF_ERROR(
+        runner.SetInput(inputs.rope_local_cos, cos_data));
+    const std::array<float, 8> sin_data = {
+        0.5f, 0.8660254f, 0.5f, 0.8660254f, 0.7071068f, 1.0f, 0.7071068f, 1.0f};
+    LRT_TENSOR_RETURN_IF_ERROR(
+        runner.SetInput(inputs.rope_local_sin, sin_data));
+    LRT_TENSOR_RETURN_IF_ERROR(runner.Run());
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        LockedBufferSpan<const float> logits,
+        runner.template ReadOutputAs<float>(outputs.logits));
+    return std::vector<float>(logits.begin(), logits.end());
+  };
+
+  absl::flat_hash_map<std::string, TensorHandle> k_eq_v_weights =
+      CreateGemma4GraphTestWeights(2);
+  const TensorHandle k_proj =
+      k_eq_v_weights.at("model.layers.1.self_attn.k_proj.weight");
+  k_eq_v_weights.erase("model.layers.1.self_attn.v_proj.weight");
+  Config k_eq_v_config = config;
+  k_eq_v_config.attention_k_eq_v = true;
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const std::vector<float> k_eq_v_logits,
+      run(k_eq_v_config, std::move(k_eq_v_weights)));
+
+  absl::flat_hash_map<std::string, TensorHandle> v_proj_weights =
+      CreateGemma4GraphTestWeights(2);
+  v_proj_weights.insert_or_assign("model.layers.1.self_attn.v_proj.weight",
+                                  k_proj);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> v_proj_logits,
+                                  run(config, std::move(v_proj_weights)));
+
+  // The V projection differs from the K projection in the test weights, so the
+  // comparison would fail if the V projection were used.
+  EXPECT_THAT(k_eq_v_logits, Pointwise(FloatNear(1e-6f), v_proj_logits));
 }
 
 TYPED_TEST(Gemma4GraphTest, LastTokenLogitsOnlyGraphTest) {

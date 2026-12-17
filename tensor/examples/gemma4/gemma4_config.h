@@ -19,14 +19,16 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 
 namespace litert::tensor::examples::gemma4 {
 
-enum class ModelVariant { kE2B, kE4B };
+enum class ModelVariant { kE2B, kE4B, k31B };
 
 inline bool AbslParseFlag(absl::string_view text, ModelVariant* model_variant,
                           std::string* error) {
@@ -38,7 +40,11 @@ inline bool AbslParseFlag(absl::string_view text, ModelVariant* model_variant,
     *model_variant = ModelVariant::kE4B;
     return true;
   }
-  *error = "unknown value for ModelVariant enum (expected e2b or e4b)";
+  if (text == "31b" || text == "31B") {
+    *model_variant = ModelVariant::k31B;
+    return true;
+  }
+  *error = "unknown value for ModelVariant enum (expected e2b, e4b or 31b)";
   return false;
 }
 
@@ -48,6 +54,8 @@ inline std::string AbslUnparseFlag(ModelVariant model_variant) {
       return "E2B";
     case ModelVariant::kE4B:
       return "E4B";
+    case ModelVariant::k31B:
+      return "31B";
   }
   return "<unknown model variant>";
 }
@@ -88,6 +96,22 @@ struct Config {
   // (`2 * hidden_dim`), see `LayerHiddenDim`.
   bool use_double_wide_mlp = false;
 
+  // Number of KV heads of the global layers, or 0 when they have
+  // `num_kv_heads` like the local layers. See `LayerNumKvHeads`.
+  int num_global_kv_heads = 0;
+
+  // Whether the global layers reuse their K projection as V (they have no V
+  // projection). See `LayerUsesKAsV`.
+  bool attention_k_eq_v = false;
+
+  // Number of tokens that have per-layer embeddings, or 0 for all of them.
+  // See `PerLayerInputToken`.
+  int vocab_size_per_layer_input = 0;
+
+  // Whether the chat template opens the model turn with an empty thought
+  // channel, like the ones of the 26B-A4B and 31B models.
+  bool empty_thought_channel = false;
+
   enum class LayerType { kGlobal, kLocalSliding };
 
   // Every `attention_pattern_size`-th layer is global and the others are
@@ -125,6 +149,36 @@ struct Config {
         layer_idx >= static_cast<size_t>(num_layers - num_shared);
     return use_double_wide_mlp && is_kv_shared_layer ? 2 * hidden_dim
                                                      : hidden_dim;
+  }
+
+  // Returns the head size of layer `layer_idx`.
+  int LayerHeadDim(size_t layer_idx) const {
+    return GetLayerType(layer_idx) == LayerType::kGlobal ? global_key_size
+                                                         : head_dim;
+  }
+
+  // Returns the number of KV heads of layer `layer_idx`.
+  int LayerNumKvHeads(size_t layer_idx) const {
+    return GetLayerType(layer_idx) == LayerType::kGlobal &&
+                   num_global_kv_heads > 0
+               ? num_global_kv_heads
+               : num_kv_heads;
+  }
+
+  // Returns true if layer `layer_idx` uses its K projection as V: V is then the
+  // K projection before the K norm and RoPE.
+  bool LayerUsesKAsV(size_t layer_idx) const {
+    return attention_k_eq_v &&
+           GetLayerType(layer_idx) == LayerType::kGlobal;
+  }
+
+  // Returns the token whose per-layer embeddings `token` uses: the tokens past
+  // `vocab_size_per_layer_input` use the ones of token 0.
+  int32_t PerLayerInputToken(int32_t token) const {
+    return vocab_size_per_layer_input > 0 &&
+                   token >= vocab_size_per_layer_input
+               ? 0
+               : token;
   }
 
   // Returns the maximum number of past tokens that layer `layer_idx` attends
@@ -214,15 +268,60 @@ struct Config {
     return c;
   }
 
+  // Gemma 4 31B (dense).
+  static Config Dense31B() {
+    Config c;
+    c.vocab_size = 262144;
+    c.embed_dim = 5376;
+    c.hidden_dim = 21504;
+    c.head_dim = 256;
+    c.num_heads = 32;
+    c.num_kv_heads = 16;
+    c.num_layers = 60;
+    c.final_logit_softcap = 30.0f;
+    c.rms_norm_eps = 1e-6f;
+    c.attn_logits_soft_cap = std::nullopt;
+    c.sliding_window_size = 1024;
+    c.global_key_size = 512;
+    c.use_post_attn_norm = true;
+    c.use_post_ffw_norm = true;
+    c.per_layer_input_dim = 0;
+    c.local_base_frequency = 10000.0f;
+    c.global_base_frequency = 1000000.0f;
+    c.global_rope_proportion = 0.25f;
+    c.local_rope_proportion = 1.0f;
+    c.frac_shared_layers = 0.0f;
+    c.share_global = true;
+    c.share_local = true;
+    c.attention_pattern_size = 6;  // 5 local, 1 global for 31B
+    c.num_global_kv_heads = 4;
+    c.attention_k_eq_v = true;
+    c.empty_thought_channel = true;
+    return c;
+  }
+
   static Config From(ModelVariant variant) {
     switch (variant) {
       case ModelVariant::kE2B:
         return E2B();
       case ModelVariant::kE4B:
         return E4B();
+      case ModelVariant::k31B:
+        return Dense31B();
     }
     return {};
   }
+
+  // Parses a HuggingFace Gemma 4 `config.json`: either a text config or a
+  // multimodal config that nests it under "text_config".
+  //
+  // The local/global layer schedule must be periodic (`attention_pattern_size`)
+  // apart from the last layer, which is always global.
+  static absl::StatusOr<Config> FromHfConfigJson(absl::string_view json);
+
+  // Reads and parses the HuggingFace `config.json` at `path`. Returns a
+  // `NotFoundError` if there is no such file.
+  static absl::StatusOr<Config> FromHfConfigFile(const std::string& path);
 };
 
 template <class Sink>

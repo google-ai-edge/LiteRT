@@ -20,12 +20,14 @@ limitations under the License.
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>  // NOLINT(build/c++17)
 #include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <system_error>  // NOLINT(build/c++11)
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -33,6 +35,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/function_ref.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
@@ -68,14 +71,20 @@ bool IsStopToken(const int32_t token) {
 
 std::string FormatPrompt(const Gemma4Tokenizer& tokenizer,
                          const absl::string_view raw_prompt,
-                         const bool instruction_tuned) {
+                         const bool instruction_tuned,
+                         const bool empty_thought_channel) {
   const std::string start_of_turn = tokenizer.DecodeToken(kStartOfTurnToken);
   if (!instruction_tuned || absl::StrContains(raw_prompt, start_of_turn)) {
     return std::string(raw_prompt);
   }
-  return absl::StrCat(start_of_turn, "user\n", raw_prompt,
-                      tokenizer.DecodeToken(kEndOfTurnToken), "\n",
-                      start_of_turn, "model\n");
+  std::string prompt = absl::StrCat(
+      start_of_turn, "user\n", raw_prompt,
+      tokenizer.DecodeToken(kEndOfTurnToken), "\n", start_of_turn, "model\n");
+  if (empty_thought_channel) {
+    absl::StrAppend(&prompt, tokenizer.DecodeToken(kStartOfChannelToken),
+                    "thought\n", tokenizer.DecodeToken(kEndOfChannelToken));
+  }
+  return prompt;
 }
 
 absl::Status FillAttentionMask(const Shape& shape, const absl::Span<float> mask,
@@ -144,8 +153,11 @@ absl::StatusOr<TensorHandle> AttentionMask(Shape shape, const bool is_local,
   return mask;
 }
 
-absl::StatusOr<ModelVariant> DeduceModelVariant(
-    const SafetensorLoader& loader) {
+namespace {
+
+// Returns the embedding size of the weights, read from the shape of a norm
+// weight.
+absl::StatusOr<int64_t> EmbedDimOfWeights(const SafetensorLoader& loader) {
   static constexpr absl::string_view kNormKeys[] = {
       "model.norm.weight",
       "model.language_model.norm.weight",
@@ -153,19 +165,73 @@ absl::StatusOr<ModelVariant> DeduceModelVariant(
       "model.language_model.layers.0.input_layernorm.weight",
   };
   for (const absl::string_view key : kNormKeys) {
-    if (auto info_or = loader.GetTensorInfo(key); info_or.ok()) {
-      if (!info_or->shape.empty()) {
-        const int64_t dim = info_or->shape[0];
-        if (dim == 1536) {
-          return ModelVariant::kE2B;
-        } else if (dim == 2560) {
-          return ModelVariant::kE4B;
-        }
-      }
+    if (absl::StatusOr<const SafetensorTensorInfo&> info =
+            loader.GetTensorInfo(key);
+        info.ok() && !info->shape.empty()) {
+      return info->shape[0];
     }
   }
-  return absl::InvalidArgumentError(
-      "Failed to deduce Gemma 4 model variant from safetensor metadata.");
+  return absl::NotFoundError(
+      "No Gemma 4 norm weight tensor found in safetensor metadata.");
+}
+
+}  // namespace
+
+absl::StatusOr<ModelVariant> DeduceModelVariant(
+    const SafetensorLoader& loader) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const int64_t dim, EmbedDimOfWeights(loader));
+  if (dim == 1536) {
+    return ModelVariant::kE2B;
+  } else if (dim == 2560) {
+    return ModelVariant::kE4B;
+  } else if (dim == 5376) {
+    return ModelVariant::k31B;
+  }
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Failed to deduce Gemma 4 model variant from safetensor metadata "
+      "(hidden size ",
+      dim, ")."));
+}
+
+absl::StatusOr<Config> ResolveConfig(const absl::string_view weights_path,
+                                     const std::optional<ModelVariant> variant,
+                                     const SafetensorLoader& loader) {
+  if (variant.has_value()) {
+    ABSL_LOG(INFO) << "Using the Gemma 4 " << AbslUnparseFlag(*variant)
+                   << " config";
+    return Config::From(*variant);
+  }
+  const std::filesystem::path path{std::string(weights_path)};
+  std::error_code error;
+  const std::filesystem::path config_path =
+      (std::filesystem::is_directory(path, error) ? path : path.parent_path()) /
+      "config.json";
+  absl::StatusOr<Config> config =
+      Config::FromHfConfigFile(config_path.string());
+  if (config.ok()) {
+    // Guard against a config.json that belongs to other weights in the same
+    // directory.
+    if (const absl::StatusOr<int64_t> embed_dim = EmbedDimOfWeights(loader);
+        embed_dim.ok() && *embed_dim != config->embed_dim) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          config_path.string(), " describes a hidden size of ",
+          config->embed_dim, " but the weights have ", *embed_dim,
+          ". Pass --variant to pick the config instead."));
+    }
+    ABSL_LOG(INFO) << "Using the Gemma 4 config of " << config_path;
+    return config;
+  }
+  if (!absl::IsNotFound(config.status())) {
+    return absl::Status(
+        config.status().code(),
+        absl::StrCat(config.status().message(),
+                     " Pass --variant to pick the config instead."));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const ModelVariant deduced_variant,
+                              DeduceModelVariant(loader));
+  ABSL_LOG(INFO) << "Using the Gemma 4 " << AbslUnparseFlag(deduced_variant)
+                 << " config deduced from the weights";
+  return Config::From(deduced_variant);
 }
 
 namespace {
@@ -229,15 +295,18 @@ absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
   LRT_TENSOR_ASSIGN_OR_RETURN(
       std::unique_ptr<GemmaEmbeddingTable> token_embedding,
       GemmaEmbeddingTable::Create(embed_tokens, config.embed_dim));
-  LRT_TENSOR_ASSIGN_OR_RETURN(
-      TensorHandle embed_tokens_per_layer,
-      weights.Get("model.embed_tokens_per_layer.weight"));
-  LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
-                              CheckedPerLayerInputsDim(config));
-  LRT_TENSOR_ASSIGN_OR_RETURN(
-      std::unique_ptr<GemmaEmbeddingTable> emb_per_layer_table,
-      GemmaEmbeddingTable::Create(embed_tokens_per_layer,
-                                  per_layer_inputs_dim));
+  std::unique_ptr<GemmaEmbeddingTable> emb_per_layer_table;
+  if (config.per_layer_input_dim > 0) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        TensorHandle embed_tokens_per_layer,
+        weights.Get("model.embed_tokens_per_layer.weight"));
+    LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
+                                CheckedPerLayerInputsDim(config));
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        emb_per_layer_table,
+        GemmaEmbeddingTable::Create(embed_tokens_per_layer,
+                                    per_layer_inputs_dim));
+  }
 
   return LoadedTensors{std::move(weights), std::move(token_embedding),
                        std::move(emb_per_layer_table)};
@@ -326,25 +395,25 @@ absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
   inputs.key_caches.reserve(config.num_layers);
   inputs.value_caches.reserve(config.num_layers);
   for (int i = 0; i < config.num_layers; ++i) {
-    bool is_global = config.GetLayerType(i) == Config::LayerType::kGlobal;
-    int head_dim = is_global ? config.global_key_size : config.head_dim;
+    const int head_dim = config.LayerHeadDim(i);
+    const int num_kv_heads = config.LayerNumKvHeads(i);
     const int layer_kv_cache_len = config.KvCacheLen(i, kv_cache_len);
-    inputs.key_caches.emplace_back(
-        TensorInit{.name = absl::StrCat("key_cache_", i),
-                   .type = Type::kFP32,
-                   .shape = {batch_size, config.num_kv_heads,
-                             layer_kv_cache_len, head_dim}});
-    inputs.value_caches.emplace_back(
-        TensorInit{.name = absl::StrCat("value_cache_", i),
-                   .type = Type::kFP32,
-                   .shape = {batch_size, config.num_kv_heads,
-                             layer_kv_cache_len, head_dim}});
+    inputs.key_caches.emplace_back(TensorInit{
+        .name = absl::StrCat("key_cache_", i),
+        .type = Type::kFP32,
+        .shape = {batch_size, num_kv_heads, layer_kv_cache_len, head_dim}});
+    inputs.value_caches.emplace_back(TensorInit{
+        .name = absl::StrCat("value_cache_", i),
+        .type = Type::kFP32,
+        .shape = {batch_size, num_kv_heads, layer_kv_cache_len, head_dim}});
   }
 
-  inputs.per_layer_token_embeddings.Set(
-      {.name = "per_layer_token_embeddings",
-       .type = Type::kFP32,
-       .shape = {batch_size, input_seq_len, per_layer_inputs_dim}});
+  if (config.per_layer_input_dim > 0) {
+    inputs.per_layer_token_embeddings.Set(
+        {.name = "per_layer_token_embeddings",
+         .type = Type::kFP32,
+         .shape = {batch_size, input_seq_len, per_layer_inputs_dim}});
+  }
 
   return inputs;
 }
@@ -354,11 +423,16 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     NnpackRunner& runner, Gemma4Inputs<>& inputs, Gemma4Outputs<>& outputs,
     const Config& config, const std::vector<int32_t>& input_tokens,
     const GemmaEmbeddingTable& token_embedding,
-    const GemmaEmbeddingTable& emb_per_layer_table,
+    const GemmaEmbeddingTable* emb_per_layer_table,
     PrefillTiming& prefill_timing) {
   TRACE_EVENT(kTensorApiCategory, "Prefill");
   if (input_tokens.empty()) {
     return absl::InvalidArgumentError("The prefill needs at least 1 token.");
+  }
+  const bool has_per_layer_input = config.per_layer_input_dim > 0;
+  if (has_per_layer_input && emb_per_layer_table == nullptr) {
+    return absl::InvalidArgumentError(
+        "The prefill needs the per-layer embedding table.");
   }
   Timer::LapScope lap_scope = prefill_timing.prefill.Lap();
 
@@ -367,12 +441,14 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
   LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
                               CheckedPerLayerInputsDim(config));
   if (token_embedding.EmbeddingDim() != config.embed_dim ||
-      emb_per_layer_table.EmbeddingDim() != per_layer_inputs_dim) {
+      (has_per_layer_input &&
+       emb_per_layer_table->EmbeddingDim() != per_layer_inputs_dim)) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "Expected embedding tables of widths embed_dim=%d and num_layers * "
         "per_layer_input_dim=%d, got %d and %d.",
         config.embed_dim, per_layer_inputs_dim, token_embedding.EmbeddingDim(),
-        emb_per_layer_table.EmbeddingDim()));
+        emb_per_layer_table != nullptr ? emb_per_layer_table->EmbeddingDim()
+                                       : 0));
   }
   const size_t seq_len = input_tokens.size();
   LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -391,8 +467,15 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     LRT_TENSOR_RETURN_IF_ERROR(
         token_embedding.Lookup(input_tokens, absl::MakeSpan(embedded_input)));
 
-    LRT_TENSOR_RETURN_IF_ERROR(emb_per_layer_table.Lookup(
-        input_tokens, absl::MakeSpan(per_layer_tok_embs)));
+    if (has_per_layer_input) {
+      std::vector<int32_t> per_layer_tokens(input_tokens.size());
+      absl::c_transform(input_tokens, per_layer_tokens.begin(),
+                        [&](int32_t token) {
+                          return config.PerLayerInputToken(token);
+                        });
+      LRT_TENSOR_RETURN_IF_ERROR(emb_per_layer_table->Lookup(
+          per_layer_tokens, absl::MakeSpan(per_layer_tok_embs)));
+    }
   }
 
   {
@@ -400,8 +483,10 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     Timer::LapScope uploads_scope = prefill_timing.uploads.Lap();
     LRT_TENSOR_RETURN_IF_ERROR(
         runner.SetInput(inputs.embedded_input, embedded_input));
-    LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(
-        inputs.per_layer_token_embeddings, per_layer_tok_embs));
+    if (has_per_layer_input) {
+      LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput(
+          inputs.per_layer_token_embeddings, per_layer_tok_embs));
+    }
   }
 
   {
@@ -439,12 +524,17 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     Gemma4Outputs<>& decode_outputs, const Config& config,
     int32_t current_token, int cache_len,
     const GemmaEmbeddingTable& token_embedding_table,
-    const GemmaEmbeddingTable& emb_per_layer_table,
+    const GemmaEmbeddingTable* emb_per_layer_table,
     absl::Span<float> token_embedding, absl::Span<float> per_layer_embedding,
     std::vector<float>& global_cos, std::vector<float>& global_sin,
     std::vector<float>& local_cos, std::vector<float>& local_sin,
     DecodeTiming& decode_timing) {
   TRACE_EVENT(kTensorApiCategory, "Decode");
+  const bool has_per_layer_input = config.per_layer_input_dim > 0;
+  if (has_per_layer_input && emb_per_layer_table == nullptr) {
+    return absl::InvalidArgumentError(
+        "The decode step needs the per-layer embedding table.");
+  }
 
   // The local layers only attend to their sliding window and every key bound to
   // them is inside it (see `UpdateKvCache`), so both masks are all zeros.
@@ -459,8 +549,10 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
 
     LRT_TENSOR_RETURN_IF_ERROR(
         token_embedding_table.LookupInto(current_token, token_embedding));
-    LRT_TENSOR_RETURN_IF_ERROR(
-        emb_per_layer_table.LookupInto(current_token, per_layer_embedding));
+    if (has_per_layer_input) {
+      LRT_TENSOR_RETURN_IF_ERROR(emb_per_layer_table->LookupInto(
+          config.PerLayerInputToken(current_token), per_layer_embedding));
+    }
 
     RopeCosSin(/*start=*/cache_len, /*seq_len=*/1, config.global_key_size,
                config.global_base_frequency, config.global_rope_proportion,
@@ -498,10 +590,12 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     LRT_TENSOR_RETURN_IF_ERROR(
         decode_runner.SetInput(decode_inputs.rope_local_sin, local_sin));
 
-    const absl::Span<const float> per_layer_embedding_view =
-        per_layer_embedding.first(emb_per_layer_table.EmbeddingDim());
-    LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
-        decode_inputs.per_layer_token_embeddings, per_layer_embedding_view));
+    if (has_per_layer_input) {
+      const absl::Span<const float> per_layer_embedding_view =
+          per_layer_embedding.first(emb_per_layer_table->EmbeddingDim());
+      LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
+          decode_inputs.per_layer_token_embeddings, per_layer_embedding_view));
+    }
 
     LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
         decode_inputs.sliding_attention_mask, sliding_mask));
@@ -534,13 +628,6 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
 }
 
 namespace {
-
-// Returns the head size of layer `layer_idx`.
-int HeadDim(const Config& config, int layer_idx) {
-  return config.GetLayerType(layer_idx) == Config::LayerType::kGlobal
-             ? config.global_key_size
-             : config.head_dim;
-}
 
 // Checks that the cache of layer `layer_idx` holds the number of tokens that
 // the decode graph inputs and attention masks assume after `cache_len` tokens.
@@ -593,15 +680,16 @@ absl::Status InitKvCacheFromPrefill(
     if (sharing_patterns[i] != i) {
       continue;
     }
-    const int head_dim = HeadDim(config, i);
+    const int head_dim = config.LayerHeadDim(i);
+    const int num_kv_heads = config.LayerNumKvHeads(i);
     const int window_len = config.KvCacheWindow(i);
 
     LRT_TENSOR_ASSIGN_OR_RETURN(
-        host_key_caches[i], HostKvCache::Create(config.num_kv_heads, head_dim,
-                                                max_cache_len, window_len));
+        host_key_caches[i],
+        HostKvCache::Create(num_kv_heads, head_dim, max_cache_len, window_len));
     LRT_TENSOR_ASSIGN_OR_RETURN(
-        host_value_caches[i], HostKvCache::Create(config.num_kv_heads, head_dim,
-                                                  max_cache_len, window_len));
+        host_value_caches[i],
+        HostKvCache::Create(num_kv_heads, head_dim, max_cache_len, window_len));
 
     LRT_TENSOR_ASSIGN_OR_RETURN(
         LockedBufferSpan<const float> key_locked,
@@ -621,10 +709,10 @@ absl::Status InitKvCacheFromPrefill(
 
     LRT_TENSOR_RETURN_IF_ERROR(BindKvCache(
         decode_runner, decode_inputs.key_caches[i], *host_key_caches[i],
-        batch_size, config.num_kv_heads, head_dim));
+        batch_size, num_kv_heads, head_dim));
     LRT_TENSOR_RETURN_IF_ERROR(BindKvCache(
         decode_runner, decode_inputs.value_caches[i], *host_value_caches[i],
-        batch_size, config.num_kv_heads, head_dim));
+        batch_size, num_kv_heads, head_dim));
   }
   return absl::OkStatus();
 }
@@ -645,7 +733,8 @@ absl::Status UpdateKvCache(
       return absl::FailedPreconditionError(
           absl::StrFormat("The KV cache of layer %d isn't initialized.", i));
     }
-    const int head_dim = HeadDim(config, i);
+    const int head_dim = config.LayerHeadDim(i);
+    const int num_kv_heads = config.LayerNumKvHeads(i);
 
     LockedBufferSpan<const float> new_key_locked =
         LockedBufferSpan<const float>::Empty();
@@ -680,10 +769,10 @@ absl::Status UpdateKvCache(
       // are bound again after every step. It's only a pointer update.
       LRT_TENSOR_RETURN_IF_ERROR(BindKvCache(
           decode_runner, decode_inputs.key_caches[i], *host_key_caches[i],
-          batch_size, config.num_kv_heads, head_dim));
+          batch_size, num_kv_heads, head_dim));
       LRT_TENSOR_RETURN_IF_ERROR(BindKvCache(
           decode_runner, decode_inputs.value_caches[i], *host_value_caches[i],
-          batch_size, config.num_kv_heads, head_dim));
+          batch_size, num_kv_heads, head_dim));
     }
   }
   return absl::OkStatus();

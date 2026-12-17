@@ -24,8 +24,14 @@ package(
 
 cc_library(
     name = "gemma4_config",
+    srcs = ["gemma4_config.cc"],
     hdrs = ["gemma4_config.h"],
     deps = [
+        "//tensor/examples/utils:minijson",
+        "//tensor/utils:macros",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -35,6 +41,10 @@ cc_test(
     srcs = ["gemma4_config_test.cc"],
     deps = [
         ":gemma4_config",
+        "//tensor/utils:matchers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -94,6 +104,7 @@ cc_test(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
     ],
@@ -245,6 +256,7 @@ cc_test(
         ":gemma4_config",
         ":gemma4_graph",
         ":gemma4_runtime",
+        ":gemma4_tokenizer",
         ":gemma4_weights",
         ":host_kv_cache",
         ":test_backends",
@@ -268,6 +280,7 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@sentencepiece//:sentencepiece_model_cc_proto",
     ],
 )
 
@@ -275,6 +288,7 @@ cc_binary(
     name = "gemma4_xnnpack_main",
     srcs = ["xnnpack_main.cc"],
     deps = [
+        ":gemma4_config",
         ":gemma4_runtime",
         "//tensor",
         "//tensor:buffer",

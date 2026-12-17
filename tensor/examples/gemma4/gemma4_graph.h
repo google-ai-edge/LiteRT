@@ -137,7 +137,9 @@ namespace internal {
 
 // Resolves the `TransformerBlockWeights` of layer `layer_idx` from `weights`.
 // K/V projection and normalization weights are omitted when `is_shared` is
-// true; per-layer input weights are loaded iff `has_per_layer_input` is true.
+// true and the V projection when the layer uses K as V
+// (`Config::LayerUsesKAsV`); per-layer input weights are loaded iff
+// `has_per_layer_input` is true.
 template <class... Mixins>
 absl::StatusOr<TransformerBlockWeights<Mixins...>> BuildGemma4BlockWeights(
     TensorMapping& weights, int layer_idx, const Config& config,
@@ -165,8 +167,10 @@ absl::StatusOr<TransformerBlockWeights<Mixins...>> BuildGemma4BlockWeights(
   if (!is_shared) {
     LRT_TENSOR_ASSIGN_OR_RETURN(
         k_weight, weights.Get(absl::StrCat(attn_prefix, "k_proj.weight")));
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        v_weight, weights.Get(absl::StrCat(attn_prefix, "v_proj.weight")));
+    if (!config.LayerUsesKAsV(layer_idx)) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          v_weight, weights.Get(absl::StrCat(attn_prefix, "v_proj.weight")));
+    }
     LRT_TENSOR_ASSIGN_OR_RETURN(
         Tensor<Mixins...> k_norm,
         weights.Get(absl::StrCat(attn_prefix, "k_norm.weight")));
@@ -447,7 +451,7 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
     const bool is_shared = (shared_idx != layer_idx);
     const bool is_global =
         config.GetLayerType(layer_idx) == Config::LayerType::kGlobal;
-    const int head_dim = is_global ? config.global_key_size : config.head_dim;
+    const int head_dim = config.LayerHeadDim(layer_idx);
 
     Tensor<Mixins...> attention_mask = is_global
                                            ? inputs.global_attention_mask
@@ -478,11 +482,12 @@ absl::StatusOr<Gemma4Outputs<Mixins...>> BuildGemma4Graph(
         TransformerBlockOutputs<Mixins...> block_out,
         TransformerBlock(hidden_states, block_weights,
                          is_global ? global_rope : local_rope, config.num_heads,
-                         config.num_kv_heads, head_dim, std::move(kv_cache),
-                         attention_mask, config.rms_norm_eps,
-                         FFNActivation::kGeluApproximate, /*scale=*/1.0f,
-                         config.attn_logits_soft_cap, /*v_norm=*/true,
-                         std::move(shared_kv), std::move(per_layer_input)));
+                         config.LayerNumKvHeads(layer_idx), head_dim,
+                         std::move(kv_cache), attention_mask,
+                         config.rms_norm_eps, FFNActivation::kGeluApproximate,
+                         /*scale=*/1.0f, config.attn_logits_soft_cap,
+                         /*v_norm=*/true, std::move(shared_kv),
+                         std::move(per_layer_input)));
 
     hidden_states = block_out.output;
     computed_kv[layer_idx] = SharedKv<Mixins...>{

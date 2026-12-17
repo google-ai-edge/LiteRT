@@ -43,6 +43,8 @@ struct TransformerBlockWeights {
   Tensor<Mixins...> pre_attn_norm_weight;
   Tensor<Mixins...> q_weight;
   Tensor<Mixins...> k_weight = TensorHandle::Invalid();
+  // `TensorHandle::Invalid()` when V reuses the K projection (Gemma 4
+  // `attention_k_eq_v`), see `SelfAttention`.
   Tensor<Mixins...> v_weight = TensorHandle::Invalid();
   Tensor<Mixins...> o_weight;
   Tensor<Mixins...> pre_ffn_norm_weight;
@@ -149,7 +151,10 @@ absl::Status ValidateSelfAttentionInputs(
   LRT_TENSOR_RETURN_IF_ERROR(
       CheckTensors(x, q_weight, o_weight, q_norm_weight));
   if (!shared_kv.has_value()) {
-    LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(k_weight, v_weight, k_norm_weight));
+    LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(k_weight, k_norm_weight));
+    if (v_weight != TensorHandle::Invalid()) {
+      LRT_TENSOR_RETURN_IF_ERROR(v_weight);
+    }
   }
   if constexpr (std::is_same_v<RopeParams, RopeCosSinParams<Mixins...>>) {
     LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(rope.cos, rope.sin));
@@ -211,8 +216,10 @@ absl::Status ValidateSelfAttentionInputs(
   if (!shared_kv.has_value()) {
     LRT_TENSOR_RETURN_IF_ERROR(check_weight_shape(
         k_weight, "k_weight", num_kv_heads * head_dim, hidden_dim));
-    LRT_TENSOR_RETURN_IF_ERROR(check_weight_shape(
-        v_weight, "v_weight", num_kv_heads * head_dim, hidden_dim));
+    if (v_weight != TensorHandle::Invalid()) {
+      LRT_TENSOR_RETURN_IF_ERROR(check_weight_shape(
+          v_weight, "v_weight", num_kv_heads * head_dim, hidden_dim));
+    }
   }
 
   if (kv_cache.has_value() && shared_kv.has_value()) {
@@ -343,10 +350,15 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
       .Attr("head_dim", head_dim)
       .Attr("rms_norm_epsilon", static_cast<double>(rms_norm_epsilon))
       .Attr("v_norm", v_norm);
+  const bool use_k_as_v =
+      !shared_kv.has_value() && v_weight == TensorHandle::Invalid();
   if (!shared_kv.has_value()) {
     scope.Bind("k_weight", k_weight)
-        .Bind("v_weight", v_weight)
-        .Bind("k_norm_weight", k_norm_weight);
+        .Bind("k_norm_weight", k_norm_weight)
+        .Attr("use_k_as_v", use_k_as_v);
+    if (!use_k_as_v) {
+      scope.Bind("v_weight", v_weight);
+    }
   } else {
     scope.Bind("shared_kv_k", shared_kv->k)
         .Bind("shared_kv_v", shared_kv->v)
@@ -409,7 +421,9 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
     adj_v = shared_kv->v_transposed;
   } else {
     TensorType k = FullyConnected(x, k_weight);
-    TensorType v = FullyConnected(x, v_weight);
+    // With `use_k_as_v`, V is the K projection, normalized by the V norm
+    // instead of the K norm and without RoPE.
+    TensorType v = use_k_as_v ? k : FullyConnected(x, v_weight);
     LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(k, v));
     scope.Bind("k_raw", k).Bind("v_raw", v);
 
@@ -519,8 +533,11 @@ absl::Status ValidateTransformerBlockInputs(
       weights.post_attn_norm_weight, weights.post_ffn_norm_weight,
       weights.layer_scalar));
   if (!shared_kv.has_value()) {
-    LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(weights.k_weight, weights.v_weight,
-                                            weights.k_norm_weight));
+    LRT_TENSOR_RETURN_IF_ERROR(
+        CheckTensors(weights.k_weight, weights.k_norm_weight));
+    if (weights.v_weight != TensorHandle::Invalid()) {
+      LRT_TENSOR_RETURN_IF_ERROR(weights.v_weight);
+    }
   }
   if (x.GetType() == Type::kUnknown) {
     return absl::InvalidArgumentError(
@@ -680,8 +697,10 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
                               : "swish");
   if (!shared_kv.has_value()) {
     scope.Bind("k_weight", weights.k_weight)
-        .Bind("v_weight", weights.v_weight)
         .Bind("k_norm_weight", weights.k_norm_weight);
+    if (weights.v_weight != TensorHandle::Invalid()) {
+      scope.Bind("v_weight", weights.v_weight);
+    }
   } else {
     scope.Bind("shared_kv_k", shared_kv->k)
         .Bind("shared_kv_v", shared_kv->v)
@@ -813,6 +832,9 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
 //   bypassed; `shared_kv->k` / `shared_kv->v` are returned as `*_for_attn`,
 //   while `updated_kv_cache_*` are `TensorHandle::Invalid()`. Cannot be
 //   combined with `kv_cache`.
+// v_weight: `TensorHandle::Invalid()` to use the K projection as V (Gemma 4
+//   `attention_k_eq_v`): V is then `x @ k_weight^T` before the K norm and RoPE,
+//   normalized by the V norm when `v_norm` is set.
 // num_heads: must be a positive multiple of `num_kv_heads`.
 // head_dim: must be even and positive.
 // kv_cache:

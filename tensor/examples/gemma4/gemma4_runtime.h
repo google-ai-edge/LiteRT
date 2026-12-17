@@ -61,15 +61,20 @@ inline constexpr int32_t kStartOfTurnToken = 105;
 inline constexpr int32_t kEndOfTurnToken = 106;
 // `<|tool_response>`: the model hands over to the tool it called.
 inline constexpr int32_t kToolResponseToken = 50;
+inline constexpr int32_t kStartOfChannelToken = 100;
+inline constexpr int32_t kEndOfChannelToken = 101;
 
 // Returns true if `token` ends the generation: `<eos>`, `<turn|>` or
 // `<|tool_response>`, the `eos_token_id`s of Gemma 4's generation config.
 bool IsStopToken(int32_t token);
 
 // Wraps `raw_prompt` with the user/model turn markers when `instruction_tuned`
-// is true and the prompt doesn't already contain a turn marker.
+// is true and the prompt doesn't already contain a turn marker. With
+// `empty_thought_channel` (`Config::empty_thought_channel`), the model turn
+// starts with an empty thought channel.
 std::string FormatPrompt(const Gemma4Tokenizer& tokenizer,
-                         absl::string_view raw_prompt, bool instruction_tuned);
+                         absl::string_view raw_prompt, bool instruction_tuned,
+                         bool empty_thought_channel = false);
 
 // Fills `mask` with a causal (and optionally sliding window) attention mask of
 // the given `shape` ([..., S, S]).
@@ -84,9 +89,19 @@ absl::StatusOr<TensorHandle> AttentionMask(Shape shape, bool is_local,
 // Deduces the model variant from the safetensor metadata.
 absl::StatusOr<ModelVariant> DeduceModelVariant(const SafetensorLoader& loader);
 
+// Returns the config of the checkpoint at `weights_path` (a safetensors file or
+// a directory): the preset of `variant` if set, else the one parsed from the
+// HuggingFace `config.json` next to the weights if there is one (it must match
+// the hidden size of the weights), else the preset of the variant deduced from
+// the safetensor metadata.
+absl::StatusOr<Config> ResolveConfig(absl::string_view weights_path,
+                                     std::optional<ModelVariant> variant,
+                                     const SafetensorLoader& loader);
+
 struct LoadedTensors {
   LazyTensorMapping weights;
   std::unique_ptr<GemmaEmbeddingTable> token_embedding;
+  // Null for the models without per-layer inputs.
   std::unique_ptr<GemmaEmbeddingTable> emb_per_layer_table;
 };
 
@@ -188,11 +203,13 @@ absl::StatusOr<BuiltGraphs> BuildModelGraphs(const Config& config, int seq_len,
 }
 
 // Runs the prefill graph and returns the first predicted token.
+//
+// `emb_per_layer_table` may be null if the model has no per-layer inputs.
 absl::StatusOr<int32_t> ExecutePrefillPass(
     NnpackRunner& runner, Gemma4Inputs<>& inputs, Gemma4Outputs<>& outputs,
     const Config& config, const std::vector<int32_t>& input_tokens,
     const GemmaEmbeddingTable& token_embedding,
-    const GemmaEmbeddingTable& emb_per_layer_table,
+    const GemmaEmbeddingTable* emb_per_layer_table,
     PrefillTiming& prefill_timing);
 
 // Runs one decode step for `current_token` and returns the next token.
@@ -203,13 +220,14 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
 // `token_embedding` (`config.embed_dim` values) and `per_layer_embedding`
 // (`config.num_layers * config.per_layer_input_dim` values) receive the
 // embeddings of `current_token`. The caller keeps them between steps, so that
-// the step doesn't allocate them.
+// the step doesn't allocate them. `emb_per_layer_table` may be null if the model
+// has no per-layer inputs.
 absl::StatusOr<int32_t> ExecuteDecodeStep(
     NnpackRunner& decode_runner, Gemma4Inputs<>& decode_inputs,
     Gemma4Outputs<>& decode_outputs, const Config& config,
     int32_t current_token, int cache_len,
     const GemmaEmbeddingTable& token_embedding_table,
-    const GemmaEmbeddingTable& emb_per_layer_table,
+    const GemmaEmbeddingTable* emb_per_layer_table,
     absl::Span<float> token_embedding, absl::Span<float> per_layer_embedding,
     std::vector<float>& global_cos, std::vector<float>& global_sin,
     std::vector<float>& local_cos, std::vector<float>& local_sin,
@@ -245,6 +263,9 @@ absl::Status UpdateKvCache(
 
 struct GenerateOptions {
   std::string weights_path;
+  // Model variant whose preset config to use instead of the `config.json` of
+  // the weights, see `ResolveConfig`.
+  std::optional<ModelVariant> variant;
   // `tokenizer.model`, `tokenizer.json` or a directory holding one of them.
   // If empty, the tokenizer next to `weights_path` (see
   // `ResolveTokenizerPath`).
@@ -291,23 +312,25 @@ absl::Status Generate(
   LRT_TENSOR_ASSIGN_OR_RETURN(SafetensorLoader loader,
                               SafetensorLoader::Load(options.weights_path));
   TRACE_EVENT_END(kTensorApiCategory);
-  LRT_TENSOR_ASSIGN_OR_RETURN(ModelVariant model_variant,
-                              DeduceModelVariant(loader));
-
-  const Config config = Config::From(model_variant);
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const Config config,
+      ResolveConfig(options.weights_path, options.variant, loader));
   LRT_TENSOR_RETURN_IF_ERROR(CheckSlidingWindowSize(config));
 
   const std::string prompt =
-      FormatPrompt(tokenizer, options.prompt, options.instruction_tuned);
+      FormatPrompt(tokenizer, options.prompt, options.instruction_tuned,
+                   config.empty_thought_channel);
 
-  ABSL_LOG(INFO) << "Using Gemma4 " << AbslUnparseFlag(model_variant)
-                 << " config"
+  ABSL_LOG(INFO) << "Gemma4 config:"
                  << " layers=" << config.num_layers
                  << " emb_dim=" << config.embed_dim
                  << " hidden_dim=" << config.hidden_dim
                  << " head_dim=" << config.head_dim
                  << " n_heads=" << config.num_heads
                  << " n_kv_heads=" << config.num_kv_heads
+                 << " n_global_kv_heads=" << config.num_global_kv_heads
+                 << " k_eq_v=" << config.attention_k_eq_v
+                 << " ple_dim=" << config.per_layer_input_dim
                  << " vocab_size=" << config.vocab_size;
 
   LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -349,7 +372,8 @@ absl::Status Generate(
       ExecutePrefillPass(runners.prefill_runner, graphs.prefill_inputs,
                          graphs.prefill_outputs, config, input_tokens,
                          *loaded_tensors.token_embedding,
-                         *loaded_tensors.emb_per_layer_table, prefill_timing));
+                         loaded_tensors.emb_per_layer_table.get(),
+                         prefill_timing));
 
   std::cout << prompt << std::flush;
 
@@ -408,7 +432,7 @@ absl::Status Generate(
           ExecuteDecodeStep(runners.decode_runner, graphs.decode_inputs,
                             graphs.decode_outputs, config, current_token,
                             cache_len, *loaded_tensors.token_embedding,
-                            *loaded_tensors.emb_per_layer_table,
+                            loaded_tensors.emb_per_layer_table.get(),
                             absl::MakeSpan(token_embedding),
                             absl::MakeSpan(per_layer_embedding), global_cos,
                             global_sin, local_cos, local_sin, decode_timing));

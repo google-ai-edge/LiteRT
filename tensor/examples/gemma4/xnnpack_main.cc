@@ -17,6 +17,7 @@ limitations under the License.
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "tensor/backends/xnnpack/arithmetic.h"
 #include "tensor/buffer.h"
 #include "tensor/examples/gemma3/util.h"
+#include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/gemma4/gemma4_runtime.h"
 #include "tensor/examples/ops/transformer/transformer_ops_xnnpack.h"
 #include "tensor/examples/utils/initialization.h"
@@ -50,6 +52,11 @@ constexpr absl::string_view kAutoWeightCacheFlag = ":auto";
 
 ABSL_FLAG(std::string, weights, "",
           "Path to safetensor weights file or directory.");
+ABSL_FLAG(std::optional<litert::tensor::examples::gemma4::ModelVariant>,
+          variant, std::nullopt,
+          "Model variant (e2b, e4b or 31b) whose preset config to use. By "
+          "default, the config.json next to the weights is used, or the "
+          "variant is deduced from the weights.");
 ABSL_FLAG(std::string, tokenizer, "",
           "Path to the tokenizer: a SentencePiece tokenizer.model, a Hugging "
           "Face tokenizer.json or a directory holding one of them. Defaults to "
@@ -172,6 +179,7 @@ absl::Status Run() {
 
   const GenerateOptions options = {
       .weights_path = absl::GetFlag(FLAGS_weights),
+      .variant = absl::GetFlag(FLAGS_variant),
       .tokenizer_path = absl::GetFlag(FLAGS_tokenizer),
       .prompt = absl::GetFlag(FLAGS_prompt),
       .max_tokens = absl::GetFlag(FLAGS_max_tokens),
