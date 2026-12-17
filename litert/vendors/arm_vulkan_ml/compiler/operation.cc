@@ -744,12 +744,27 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
   auto constant_ints = [&](int index) -> bool {
     if (index >= in.size()) return false;
     auto type = in[index].RankedTensorType();
-    if (!type || type->ElementType() != ElementType::Int32 ||
-        type->Layout().HasStrides())
+    if (!type || type->Layout().HasStrides()) return false;
+    if (type->ElementType() == ElementType::Int32) {
+      auto values = in[index].WeightsData<int32_t>();
+      if (!values) return false;
+      p.parameters.assign(values->begin(), values->end());
+      return true;
+    }
+    if (p.code != kLiteRtOpCodeTflPadv2 ||
+        type->ElementType() != ElementType::Int64)
       return false;
-    auto values = in[index].WeightsData<int32_t>();
+    auto values = in[index].WeightsData<int64_t>();
     if (!values) return false;
-    p.parameters.assign(values->begin(), values->end());
+    std::vector<int32_t> converted;
+    converted.reserve(values->size());
+    for (int64_t value : *values) {
+      if (value < std::numeric_limits<int32_t>::min() ||
+          value > std::numeric_limits<int32_t>::max())
+        return false;
+      converted.push_back(static_cast<int32_t>(value));
+    }
+    p.parameters = std::move(converted);
     return true;
   };
   switch (p.code) {
