@@ -179,8 +179,8 @@ composite attributes (`registry.composite_attributes`; default `1e-6`; must
 be finite and positive; other attributes are rejected). `scale` must match
 the last dimension of `x`, with unit leading dimensions. Besides converter
 output, the pattern pass in `core/transforms` folds unfused last-axis RMSNorm
-chains into this composite when it is registered and not configured for
-`decomposition`.
+and expanded LayerNorm chains into this composite when it is registered and not
+configured for `decomposition`.
 
 The default registry holds 77 operators.
 

@@ -1233,6 +1233,402 @@ class PatternsTest(op_test_harness.OpTestCase, parameterized.TestCase):
         test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 0
     )
 
+  @parameterized.product(
+      with_scale=[True, False],
+      neg_mode=["sub_zero", "neg", "mul_neg_one", "sub_direct"],
+      precision=[options_lib.Precision.PRESERVE, options_lib.Precision.FP16],
+  )
+  def test_p8_folds_ai_edge_torch_layer_norm_and_matches_numpy(
+      self, with_scale, neg_mode, precision
+  ):
+    rng = np.random.default_rng(81)
+    shape = (1, 5, 16)
+    var_shape = (1, 5, 1)
+    flat_shape = (5,)
+    builder = ModelBuilder()
+    x_in = builder.add_input("x", shape)
+    axes = builder.add_constant("axes", np.array([0, 2], np.int32))
+    var_shape_c = builder.add_constant(
+        "var_shape", np.array(var_shape, np.int32)
+    )
+    eps_c = builder.add_constant("eps", np.array(1e-5, np.float32))
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = False
+
+    mean_flat = builder.add_tensor("mean_flat", flat_shape)
+    mean_kd = builder.add_tensor("mean_kd", var_shape)
+    sq = builder.add_tensor("sq", shape)
+    var_flat = builder.add_tensor("var_flat", flat_shape)
+    var_eps = builder.add_tensor("var_eps", flat_shape)
+    inv_flat = builder.add_tensor("inv_flat", flat_shape)
+    mean_inv = builder.add_tensor("mean_inv", flat_shape)
+    inv_kd = builder.add_tensor("inv_kd", var_shape)
+    x_scaled = builder.add_tensor("x_scaled", shape)
+    shift_kd = builder.add_tensor("shift_kd", var_shape)
+
+    builder.add_operator("MEAN", [x_in, axes], [mean_flat], reducer)
+    builder.add_operator("RESHAPE", [mean_flat, var_shape_c], [mean_kd])
+    builder.add_operator("SQUARED_DIFFERENCE", [x_in, mean_kd], [sq])
+    builder.add_operator("MEAN", [sq, axes], [var_flat], reducer)
+    builder.add_operator(
+        "ADD", [var_flat, eps_c], [var_eps], schema_fb.AddOptionsT()
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv_flat])
+    builder.add_operator(
+        "MUL", [mean_flat, inv_flat], [mean_inv], schema_fb.MulOptionsT()
+    )
+    match neg_mode:
+      case "sub_zero":
+        zero_c = builder.add_constant("zero", np.array(0.0, np.float32))
+        shift_src = builder.add_tensor("neg_mi", flat_shape)
+        builder.add_operator(
+            "SUB", [zero_c, mean_inv], [shift_src], schema_fb.SubOptionsT()
+        )
+      case "neg":
+        shift_src = builder.add_tensor("neg_mi", flat_shape)
+        builder.add_operator("NEG", [mean_inv], [shift_src])
+      case "mul_neg_one":
+        neg1_c = builder.add_constant("neg1", np.array(-1.0, np.float32))
+        shift_src = builder.add_tensor("neg_mi", flat_shape)
+        builder.add_operator(
+            "MUL", [mean_inv, neg1_c], [shift_src], schema_fb.MulOptionsT()
+        )
+      case _:
+        shift_src = mean_inv
+
+    builder.add_operator("RESHAPE", [inv_flat, var_shape_c], [inv_kd])
+    builder.add_operator(
+        "MUL", [x_in, inv_kd], [x_scaled], schema_fb.MulOptionsT()
+    )
+    builder.add_operator("RESHAPE", [shift_src, var_shape_c], [shift_kd])
+
+    combine_code = "SUB" if neg_mode == "sub_direct" else "ADD"
+    combine_opts = (
+        schema_fb.SubOptionsT()
+        if neg_mode == "sub_direct"
+        else schema_fb.AddOptionsT()
+    )
+    if with_scale:
+      normed = builder.add_tensor("normed", shape)
+      gamma_val = rng.uniform(0.5, 1.5, size=(16,)).astype(np.float32)
+      gamma_c = builder.add_constant("gamma", gamma_val)
+      y = builder.add_output("y", shape)
+      builder.add_operator(
+          combine_code, [x_scaled, shift_kd], [normed], combine_opts
+      )
+      builder.add_operator(
+          "MUL", [normed, gamma_c], [y], schema_fb.MulOptionsT()
+      )
+    else:
+      gamma_val = np.ones((16,), dtype=np.float32)
+      y = builder.add_output("y", shape)
+      builder.add_operator(
+          combine_code, [x_scaled, shift_kd], [y], combine_opts
+      )
+
+    x_val = rng.standard_normal(shape, dtype=np.float32)
+    opts = CompilerOptions(precision=precision)
+    model, outputs = self._compile_and_run(builder, {"x": x_val}, options=opts)
+    subgraph = model.subgraph(0)
+    self.assertEqual(test_util.count_ops(subgraph, OpCode.RSQRT), 0)
+    self.assertEqual(
+        test_util.count_ops(subgraph, OpCode.SQUARED_DIFFERENCE), 0
+    )
+    composites = [
+        op for op in subgraph.ops if op.code == OpCode.STABLEHLO_COMPOSITE
+    ]
+    self.assertLen(composites, 1)
+    self.assertEqual(
+        registry_lib.op_name(composites[0]), "STABLEHLO_COMPOSITE:odml.rms_norm"
+    )
+    if precision == options_lib.Precision.FP16:
+      self.assertEqual(
+          composites[0].outputs[0].element_type, ElementType.FLOAT16
+      )
+
+    mean_np = np.mean(x_val, axis=-1, keepdims=True)
+    d_np = x_val - mean_np
+    var_np = np.mean(d_np * d_np, axis=-1, keepdims=True)
+    expected = d_np / np.sqrt(var_np + 1e-5) * gamma_val
+    tol = 5e-3 if precision == options_lib.Precision.FP16 else 1e-5
+    np.testing.assert_allclose(outputs["y"], expected, rtol=tol, atol=tol)
+
+  @parameterized.named_parameters(
+      ("tf_fused_gamma_fp32", "tf", options_lib.Precision.PRESERVE),
+      ("tf_fused_gamma_fp16", "tf", options_lib.Precision.FP16),
+      ("torch_sqdiff_fp32", "torch_sqdiff", options_lib.Precision.PRESERVE),
+      ("torch_sqdiff_fp16", "torch_sqdiff", options_lib.Precision.FP16),
+  )
+  def test_p8_folds_tf_and_sqdiff_layer_norm_and_matches_numpy(
+      self, variant, precision
+  ):
+    rng = np.random.default_rng(82)
+    shape = (2, 4, 8)
+    var_shape = (2, 4, 1)
+    builder = ModelBuilder()
+    x_in = builder.add_input("x", shape)
+    axis_c = builder.add_constant("axis", np.array([-1], np.int32))
+    eps_c = builder.add_constant("eps", np.array(1e-6, np.float32))
+    gamma_val = rng.uniform(0.5, 1.5, size=(8,)).astype(np.float32)
+    gamma_c = builder.add_constant("gamma", gamma_val)
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = True
+
+    mean = builder.add_tensor("mean", var_shape)
+    sq = builder.add_tensor("sq", shape)
+    var = builder.add_tensor("var", var_shape)
+    var_eps = builder.add_tensor("var_eps", var_shape)
+    inv = builder.add_tensor("inv", var_shape)
+    y = builder.add_output("y", shape)
+
+    builder.add_operator("MEAN", [x_in, axis_c], [mean], reducer)
+    builder.add_operator("SQUARED_DIFFERENCE", [x_in, mean], [sq])
+    builder.add_operator("MEAN", [sq, axis_c], [var], reducer)
+    builder.add_operator(
+        "ADD", [var, eps_c], [var_eps], schema_fb.AddOptionsT()
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv])
+
+    if variant == "tf":
+      s = builder.add_tensor("s", shape)
+      xs = builder.add_tensor("xs", shape)
+      ms = builder.add_tensor("ms", shape)
+      builder.add_operator("MUL", [inv, gamma_c], [s], schema_fb.MulOptionsT())
+      builder.add_operator("MUL", [x_in, s], [xs], schema_fb.MulOptionsT())
+      builder.add_operator("MUL", [mean, s], [ms], schema_fb.MulOptionsT())
+      builder.add_operator("SUB", [xs, ms], [y], schema_fb.SubOptionsT())
+    else:
+      d = builder.add_tensor("d", shape)
+      normed = builder.add_tensor("normed", shape)
+      builder.add_operator("SUB", [x_in, mean], [d], schema_fb.SubOptionsT())
+      builder.add_operator("MUL", [d, inv], [normed], schema_fb.MulOptionsT())
+      builder.add_operator(
+          "MUL", [normed, gamma_c], [y], schema_fb.MulOptionsT()
+      )
+
+    x_val = rng.standard_normal(shape, dtype=np.float32)
+    opts = CompilerOptions(precision=precision)
+    model, outputs = self._compile_and_run(builder, {"x": x_val}, options=opts)
+    subgraph = model.subgraph(0)
+    self.assertEqual(test_util.count_ops(subgraph, OpCode.RSQRT), 0)
+    self.assertEqual(
+        test_util.count_ops(subgraph, OpCode.STABLEHLO_COMPOSITE), 1
+    )
+    # Reuses existing keepDims=True MEAN without duplicating it.
+    self.assertEqual(test_util.count_ops(subgraph, OpCode.MEAN), 1)
+    d_np = x_val - np.mean(x_val, axis=-1, keepdims=True)
+    var_np = np.mean(d_np * d_np, axis=-1, keepdims=True)
+    expected = d_np / np.sqrt(var_np + 1e-6) * gamma_val
+    tol = 5e-3 if precision == options_lib.Precision.FP16 else 1e-5
+    np.testing.assert_allclose(outputs["y"], expected, rtol=tol, atol=tol)
+
+  def test_p8_skips_layer_norm_reducing_non_singleton_extra_axis(self):
+    # Reducing axis 0 when dim 0 == 2 is NOT last-axis LayerNorm.
+    shape = (2, 5, 8)
+    var_shape = (1, 5, 1)
+    flat_shape = (5,)
+    builder = ModelBuilder()
+    x_in = builder.add_input("x", shape)
+    axes = builder.add_constant("axes", np.array([0, 2], np.int32))
+    var_shape_c = builder.add_constant(
+        "var_shape", np.array(var_shape, np.int32)
+    )
+    eps_c = builder.add_constant("eps", np.array(1e-5, np.float32))
+    zero_c = builder.add_constant("zero", np.array(0.0, np.float32))
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = False
+
+    mean_flat = builder.add_tensor("mean_flat", flat_shape)
+    mean_kd = builder.add_tensor("mean_kd", var_shape)
+    sq = builder.add_tensor("sq", shape)
+    var_flat = builder.add_tensor("var_flat", flat_shape)
+    var_eps = builder.add_tensor("var_eps", flat_shape)
+    inv_flat = builder.add_tensor("inv_flat", flat_shape)
+    mean_inv = builder.add_tensor("mean_inv", flat_shape)
+    neg_mi = builder.add_tensor("neg_mi", flat_shape)
+    inv_kd = builder.add_tensor("inv_kd", var_shape)
+    x_scaled = builder.add_tensor("x_scaled", shape)
+    shift_kd = builder.add_tensor("shift_kd", var_shape)
+    y = builder.add_output("y", shape)
+
+    builder.add_operator("MEAN", [x_in, axes], [mean_flat], reducer)
+    builder.add_operator("RESHAPE", [mean_flat, var_shape_c], [mean_kd])
+    builder.add_operator("SQUARED_DIFFERENCE", [x_in, mean_kd], [sq])
+    builder.add_operator("MEAN", [sq, axes], [var_flat], reducer)
+    builder.add_operator(
+        "ADD", [var_flat, eps_c], [var_eps], schema_fb.AddOptionsT()
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv_flat])
+    builder.add_operator(
+        "MUL", [mean_flat, inv_flat], [mean_inv], schema_fb.MulOptionsT()
+    )
+    builder.add_operator(
+        "SUB", [zero_c, mean_inv], [neg_mi], schema_fb.SubOptionsT()
+    )
+    builder.add_operator("RESHAPE", [inv_flat, var_shape_c], [inv_kd])
+    builder.add_operator(
+        "MUL", [x_in, inv_kd], [x_scaled], schema_fb.MulOptionsT()
+    )
+    builder.add_operator("RESHAPE", [neg_mi, var_shape_c], [shift_kd])
+    builder.add_operator(
+        "ADD", [x_scaled, shift_kd], [y], schema_fb.AddOptionsT()
+    )
+
+    model = builder.build()
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 0
+    )
+
+  def test_p8_skips_cross_axis_broadcast_of_unreshaped_inv(self):
+    # On (1, 5, 5), unreshaped MUL(x, inv_flat) broadcasts along axis 2, not 1.
+    shape = (1, 5, 5)
+    var_shape = (1, 5, 1)
+    flat_shape = (5,)
+    builder = ModelBuilder()
+    x_in = builder.add_input("x", shape)
+    axes = builder.add_constant("axes", np.array([0, 2], np.int32))
+    var_shape_c = builder.add_constant(
+        "var_shape", np.array(var_shape, np.int32)
+    )
+    eps_c = builder.add_constant("eps", np.array(1e-5, np.float32))
+    zero_c = builder.add_constant("zero", np.array(0.0, np.float32))
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = False
+
+    mean_flat = builder.add_tensor("mean_flat", flat_shape)
+    mean_kd = builder.add_tensor("mean_kd", var_shape)
+    sq = builder.add_tensor("sq", shape)
+    var_flat = builder.add_tensor("var_flat", flat_shape)
+    var_eps = builder.add_tensor("var_eps", flat_shape)
+    inv_flat = builder.add_tensor("inv_flat", flat_shape)
+    mean_inv = builder.add_tensor("mean_inv", flat_shape)
+    neg_mi = builder.add_tensor("neg_mi", flat_shape)
+    x_scaled = builder.add_tensor("x_scaled", shape)
+    shift_kd = builder.add_tensor("shift_kd", var_shape)
+    y = builder.add_output("y", shape)
+
+    builder.add_operator("MEAN", [x_in, axes], [mean_flat], reducer)
+    builder.add_operator("RESHAPE", [mean_flat, var_shape_c], [mean_kd])
+    builder.add_operator("SQUARED_DIFFERENCE", [x_in, mean_kd], [sq])
+    builder.add_operator("MEAN", [sq, axes], [var_flat], reducer)
+    builder.add_operator(
+        "ADD", [var_flat, eps_c], [var_eps], schema_fb.AddOptionsT()
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv_flat])
+    builder.add_operator(
+        "MUL", [mean_flat, inv_flat], [mean_inv], schema_fb.MulOptionsT()
+    )
+    builder.add_operator(
+        "SUB", [zero_c, mean_inv], [neg_mi], schema_fb.SubOptionsT()
+    )
+    builder.add_operator(
+        "MUL", [x_in, inv_flat], [x_scaled], schema_fb.MulOptionsT()
+    )
+    builder.add_operator("RESHAPE", [neg_mi, var_shape_c], [shift_kd])
+    builder.add_operator(
+        "ADD", [x_scaled, shift_kd], [y], schema_fb.AddOptionsT()
+    )
+
+    model = builder.build()
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 0
+    )
+
+  def test_p8_layer_norm_preserves_mean_when_aliased_as_scale(self):
+    # On (1, 1, 1), mean_kd can legally serve as gamma; must not be deleted.
+    shape = (1, 1, 1)
+    builder = ModelBuilder()
+    x_in = builder.add_input("x", shape)
+    axes = builder.add_constant("axes", np.array([0, 2], np.int32))
+    var_shape_c = builder.add_constant("var_shape", np.array(shape, np.int32))
+    eps_c = builder.add_constant("eps", np.array(1e-5, np.float32))
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = False
+
+    mean_flat = builder.add_tensor("mean_flat", (1,))
+    mean_kd = builder.add_tensor("mean_kd", shape)
+    sq = builder.add_tensor("sq", shape)
+    var_flat = builder.add_tensor("var_flat", (1,))
+    var_eps = builder.add_tensor("var_eps", (1,))
+    inv_flat = builder.add_tensor("inv_flat", (1,))
+    inv_kd = builder.add_tensor("inv_kd", shape)
+    s = builder.add_tensor("s", shape)
+    xs = builder.add_tensor("xs", shape)
+    ms = builder.add_tensor("ms", shape)
+    y = builder.add_output("y", shape)
+
+    builder.add_operator("MEAN", [x_in, axes], [mean_flat], reducer)
+    builder.add_operator("RESHAPE", [mean_flat, var_shape_c], [mean_kd])
+    builder.add_operator("SQUARED_DIFFERENCE", [x_in, mean_kd], [sq])
+    builder.add_operator("MEAN", [sq, axes], [var_flat], reducer)
+    builder.add_operator(
+        "ADD", [var_flat, eps_c], [var_eps], schema_fb.AddOptionsT()
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv_flat])
+    builder.add_operator("RESHAPE", [inv_flat, var_shape_c], [inv_kd])
+    builder.add_operator("MUL", [inv_kd, mean_kd], [s], schema_fb.MulOptionsT())
+    builder.add_operator("MUL", [x_in, s], [xs], schema_fb.MulOptionsT())
+    builder.add_operator("MUL", [mean_kd, s], [ms], schema_fb.MulOptionsT())
+    builder.add_operator("SUB", [xs, ms], [y], schema_fb.SubOptionsT())
+
+    model = builder.build()
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.RSQRT), 0)
+    self.assertEqual(
+        test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 1
+    )
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.MEAN), 1)
+
+  @parameterized.parameters((ElementType.BFLOAT16, 2), (ElementType.FLOAT64, 8))
+  def test_p8_skips_unreadable_float_eps_without_crashing(
+      self, element_type, itemsize
+  ):
+    shape = (1, 3, 4)
+    var_shape = (1, 3, 1)
+    builder = ModelBuilder()
+    x_in = builder.add_input("x", shape)
+    axis_c = builder.add_constant("axis", np.array([-1], np.int32))
+    eps_c = builder.add_constant("eps", np.array(1e-5, np.float32))
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = True
+    mean = builder.add_tensor("mean", var_shape)
+    sq = builder.add_tensor("sq", shape)
+    var = builder.add_tensor("var", var_shape)
+    var_eps = builder.add_tensor("var_eps", var_shape)
+    inv = builder.add_tensor("inv", var_shape)
+    d = builder.add_tensor("d", shape)
+    y = builder.add_output("y", shape)
+    builder.add_operator("MEAN", [x_in, axis_c], [mean], reducer)
+    builder.add_operator("SQUARED_DIFFERENCE", [x_in, mean], [sq])
+    builder.add_operator("MEAN", [sq, axis_c], [var], reducer)
+    builder.add_operator(
+        "ADD", [var, eps_c], [var_eps], schema_fb.AddOptionsT()
+    )
+    builder.add_operator("RSQRT", [var_eps], [inv])
+    builder.add_operator("SUB", [x_in, mean], [d], schema_fb.SubOptionsT())
+    builder.add_operator("MUL", [d, inv], [y], schema_fb.MulOptionsT())
+
+    model = builder.build()
+    subgraph = model.subgraph(0)
+    add_op = [op for op in subgraph.ops if op.code == OpCode.ADD][0]
+    bad_eps = subgraph.add_tensor(
+        shape=(), element_type=element_type, weights=bytes(itemsize)
+    )
+    add_op.set_input(1, bad_eps)
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(subgraph, OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(subgraph, OpCode.STABLEHLO_COMPOSITE), 0
+    )
+
   @parameterized.named_parameters(
       ("unused_trailing_pad_fp32", 6, 4, False, False, 2),
       ("unused_trailing_pad_fp16_qat", 6, 4, True, False, 2),
