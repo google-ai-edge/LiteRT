@@ -18,6 +18,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <io.h>  // _get_osfhandle
+
+#include <cstdint>
+#endif  // defined(_WIN32)
+
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -197,6 +203,38 @@ LiteRtStatus DispatchDelegate::GetHooks(LiteRtHook* hook, void** user_data) {
   return LiteRtDispatchGetHooks(device_context_, hook, user_data);
 }
 
+#if defined(_WIN32)
+// Tells the Dispatch library which file backs the model, as an OS file HANDLE.
+// The model's C runtime file descriptor is only valid in the modules that
+// share this module's C runtime, so it can't be handed to a Dispatch DLL; the
+// HANDLE can. Not file-backed models (no descriptor) are skipped.
+litert::Expected<void> SetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    litert::internal::DispatchDelegateOptions& dispatch_options) {
+  LITERT_ASSIGN_OR_RETURN(const int fd, dispatch_options.GetAllocBaseFd());
+  if (fd < 0) return {};
+  // The descriptor belongs to the model allocation created in this module, so
+  // it is valid in this module's C runtime and _get_osfhandle may use it.
+  const intptr_t handle = _get_osfhandle(fd);
+  // -1: no handle; -2: a standard stream not attached to one.
+  if (handle == -1 || handle == -2) return {};
+  LITERT_ASSIGN_OR_RETURN(const size_t file_offset,
+                          dispatch_options.GetAllocBaseFileOffset());
+  LITERT_ASSIGN_OR_RETURN(const size_t size,
+                          dispatch_options.GetAllocBaseSize());
+  LiteRtDispatchModelFile model_file = {};
+  model_file.abi_header.struct_size = sizeof(model_file);
+  model_file.abi_header.major_version = 1;
+  model_file.abi_header.minor_version = 0;
+  model_file.os_file_handle = reinterpret_cast<void*>(handle);
+  model_file.file_offset = file_offset;
+  model_file.size = size;
+  LITERT_RETURN_IF_ERROR(
+      LiteRtDispatchDeviceContextSetModelFile(device_context, &model_file));
+  return {};
+}
+#endif  // defined(_WIN32)
+
 litert::Expected<void> DispatchDelegate::InitializeDispatchApi() {
   if (device_context_ != nullptr) {
     LITERT_LOG(LITERT_DEBUG, "Dispatch API is already initialized.");
@@ -253,14 +291,24 @@ litert::Expected<void> DispatchDelegate::InitializeDispatchApi() {
       LrtGetRuntimeContext(), options_, &device_context));
   device_context_ = device_context;
 
-  // If CompiledModel selected a subset of signatures, let the Dispatch API
-  // know which functions will be used. This must happen before any invocation
-  // context is created.
+  // Pass the model file (Windows) and, if CompiledModel selected a subset of
+  // signatures, the functions that will be used. Both must happen before any
+  // invocation context is created.
   if (options_) {
     auto opaque_options = litert::OpaqueOptions::WrapCObject(
         options_->options, litert::OwnHandle::kNo);
     if (auto dispatch_options = litert::FindOpaqueOptions<
             litert::internal::DispatchDelegateOptions>(opaque_options)) {
+#if defined(_WIN32)
+      // Optional: a Dispatch library that can't use the file falls back to
+      // the model buffer, so a failure here is not fatal.
+      if (auto status = SetModelFile(device_context_, *dispatch_options);
+          !status) {
+        LITERT_LOG(LITERT_WARNING,
+                   "Failed to pass the model file to the Dispatch API: %s",
+                   status.Error().Message().c_str());
+      }
+#endif  // defined(_WIN32)
       LITERT_ASSIGN_OR_RETURN(auto expected_functions,
                               dispatch_options->GetExpectedFunctionNames());
       if (!expected_functions.empty()) {

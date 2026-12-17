@@ -120,6 +120,14 @@ Expected<LiteRtMemBuffer> BuildExecutableBytecodeBuffer(
     }
   }
 
+#if defined(_WIN32)
+  // A C runtime file descriptor is only valid in the modules that share this
+  // module's C runtime, so it is never handed to a Dispatch library on
+  // Windows. The model file is passed as an OS file HANDLE through
+  // LiteRtDispatchDeviceContextSetModelFile instead.
+  alloc_base_fd = -1;
+#endif  // defined(_WIN32)
+
   return LiteRtMemBuffer{
       /*.fd=*/alloc_base_fd,
       /*.base_addr=*/alloc_base,
