@@ -387,6 +387,234 @@
   XCTAssertEqual(status, kLiteRtStatusOk);
 }
 
+// Commits a command buffer on `_commandQueue` that waits for the returned event
+// and then fills `buffer` with 0x3F bytes. GPU writes to a tracked buffer run in
+// commit order, so a clear of `buffer` committed after it stays pending until
+// the event is signaled.
+- (id<MTLSharedEvent>)holdQueueBeforeFillingBuffer:(id<MTLBuffer>)buffer {
+  id<MTLSharedEvent> gate = [_device newSharedEvent];
+  id<MTLCommandBuffer> held = [_commandQueue commandBuffer];
+  [held encodeWaitForEvent:gate value:1];
+  id<MTLBlitCommandEncoder> fill = [held blitCommandEncoder];
+  [fill fillBuffer:buffer range:NSMakeRange(0, buffer.length) value:0x3F];
+  [fill endEncoding];
+  [held commit];
+  return gate;
+}
+
+// Signals `gate` from another thread after `milliseconds`, so that a call on
+// this thread that waits for the held work returns.
+- (void)signal:(id<MTLSharedEvent>)gate afterMilliseconds:(int64_t)milliseconds {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, milliseconds * (int64_t)NSEC_PER_MSEC),
+                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                   gate.signaledValue = 1;
+                 });
+}
+
+// Creates a float32 Metal buffer of `count` values (a multiple of 4) holding
+// `value`. The shape {1, 1, 1, count} keeps the GPU layout equal to the host
+// layout, so a GPU copy of the buffer can be compared value by value.
+- (HwMemoryInfoPtr)createFloatBufferOfCount:(int)count value:(float)value {
+  LiteRtRankedTensorType tensorType;
+  tensorType.element_type = kLiteRtElementTypeFloat32;
+  tensorType.layout.rank = 4;
+  tensorType.layout.dimensions[0] = 1;
+  tensorType.layout.dimensions[1] = 1;
+  tensorType.layout.dimensions[2] = 1;
+  tensorType.layout.dimensions[3] = count;
+  tensorType.layout.has_strides = false;
+
+  const size_t bytes = count * sizeof(float);
+  HwMemoryInfoPtr memoryInfo = nullptr;
+  LiteRtStatus status =
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                              kLiteRtTensorBufferTypeMetalBuffer, bytes, bytes, &memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  void* hostMemory = nullptr;
+  status = LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  std::fill_n(static_cast<float*>(hostMemory), count, value);
+  status = LiteRtUnlockMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  return memoryInfo;
+}
+
+// LiteRtClearMetalMemory() returns before the GPU runs the clear of a tensor it
+// created, and GPU work committed after it on the same queue sees the zeros.
+- (void)testClearMetalMemoryDoesNotWaitAndOrdersLaterGpuWork {
+  if (!_device) return;
+
+  constexpr int kCount = 1024 * 1024;
+  HwMemoryInfoPtr memoryInfo = [self createFloatBufferOfCount:kCount value:1.0f];
+  id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)memoryInfo->raw_handle;
+  XCTAssertNotNil(buffer);
+
+  id<MTLSharedEvent> gate = [self holdQueueBeforeFillingBuffer:buffer];
+  // The timer releases the held work only if the clear waits for the GPU.
+  [self signal:gate afterMilliseconds:500];
+  LiteRtStatus status = LiteRtClearMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  // The held fill has not run yet, so the clear did not wait for the GPU.
+  XCTAssertEqual(gate.signaledValue, (uint64_t)0);
+  gate.signaledValue = 1;
+
+  id<MTLBuffer> copy = [self gpuCopyOfBuffer:buffer bytes:kCount * sizeof(float)];
+  const float* copied = (const float*)[copy contents];
+  int nonzero = 0;
+  for (int i = 0; i < kCount; ++i) {
+    nonzero += copied[i] != 0.0f;
+  }
+  XCTAssertEqual(nonzero, 0);
+
+  status = LiteRtDestroyMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+}
+
+// LiteRtLockMetalMemory() waits for a clear that is still pending, so the host
+// reads the zeros.
+- (void)testLockMetalMemoryWaitsForPendingClear {
+  if (!_device) return;
+
+  constexpr int kCount = 1024 * 1024;
+  HwMemoryInfoPtr memoryInfo = [self createFloatBufferOfCount:kCount value:1.0f];
+  id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)memoryInfo->raw_handle;
+  XCTAssertNotNil(buffer);
+
+  id<MTLSharedEvent> gate = [self holdQueueBeforeFillingBuffer:buffer];
+  [self signal:gate afterMilliseconds:200];
+  LiteRtStatus status = LiteRtClearMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+
+  void* hostMemory = nullptr;
+  status = LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeRead, &hostMemory);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  const float* floatMemory = (const float*)hostMemory;
+  int nonzero = 0;
+  for (int i = 0; i < kCount; ++i) {
+    nonzero += floatMemory[i] != 0.0f;
+  }
+  XCTAssertEqual(nonzero, 0);
+  status = LiteRtUnlockMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+
+  status = LiteRtDestroyMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+}
+
+// LiteRtUnlockMetalMemory() waits for a clear committed while the memory was
+// write-locked, so the clear does not overwrite the host data written under
+// that lock.
+- (void)testUnlockMetalMemoryWaitsForPendingClear {
+  if (!_device) return;
+
+  constexpr int kCount = 1024 * 1024;
+  HwMemoryInfoPtr memoryInfo = [self createFloatBufferOfCount:kCount value:1.0f];
+  id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)memoryInfo->raw_handle;
+  XCTAssertNotNil(buffer);
+
+  void* hostMemory = nullptr;
+  LiteRtStatus status =
+      LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  std::fill_n(static_cast<float*>(hostMemory), kCount, 2.0f);
+
+  id<MTLSharedEvent> gate = [self holdQueueBeforeFillingBuffer:buffer];
+  [self signal:gate afterMilliseconds:200];
+  status = LiteRtClearMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  status = LiteRtUnlockMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+
+  id<MTLBuffer> copy = [self gpuCopyOfBuffer:buffer bytes:kCount * sizeof(float)];
+  const float* copied = (const float*)[copy contents];
+  int wrong = 0;
+  for (int i = 0; i < kCount; ++i) {
+    wrong += copied[i] != 2.0f;
+  }
+  XCTAssertEqual(wrong, 0);
+
+  status = LiteRtDestroyMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+}
+
+// LiteRtClearMetalMemory() waits while a lock exposes the shared buffer's own
+// memory to the host, so host writes made after the clear returns are kept.
+- (void)testClearMetalMemoryWaitsWhileDirectlyLocked {
+  if (!_device) return;
+
+  constexpr int kCount = 1024 * 1024;
+  LiteRtRankedTensorType tensorType;
+  tensorType.element_type = kLiteRtElementTypeFloat32;
+  tensorType.layout.rank = 4;
+  tensorType.layout.dimensions[0] = 1;
+  tensorType.layout.dimensions[1] = 1;
+  tensorType.layout.dimensions[2] = kCount / 4;
+  tensorType.layout.dimensions[3] = 4;
+  tensorType.layout.has_strides = false;
+
+  const size_t bytes = kCount * sizeof(float);
+  HwMemoryInfoPtr memoryInfo = nullptr;
+  LiteRtStatus status =
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                              kLiteRtTensorBufferTypeMetalBufferPacked, bytes, bytes, &memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)memoryInfo->raw_handle;
+  XCTAssertNotNil(buffer);
+
+  void* hostMemory = nullptr;
+  status = LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  // The lock hands out the buffer's own memory, not a host copy.
+  XCTAssertEqual(hostMemory, [buffer contents]);
+
+  id<MTLSharedEvent> gate = [self holdQueueBeforeFillingBuffer:buffer];
+  [self signal:gate afterMilliseconds:200];
+  status = LiteRtClearMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  std::fill_n(static_cast<float*>(hostMemory), kCount, 2.0f);
+  status = LiteRtUnlockMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+
+  id<MTLBuffer> copy = [self gpuCopyOfBuffer:buffer bytes:bytes];
+  const float* copied = (const float*)[copy contents];
+  int wrong = 0;
+  for (int i = 0; i < kCount; ++i) {
+    wrong += copied[i] != 2.0f;
+  }
+  XCTAssertEqual(wrong, 0);
+
+  status = LiteRtDestroyMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+}
+
+// The memory can be destroyed while its clear may still be running.
+- (void)testDestroyMetalMemoryRightAfterClear {
+  if (!_device) return;
+
+  LiteRtRankedTensorType tensorType;
+  tensorType.element_type = kLiteRtElementTypeFloat32;
+  tensorType.layout.rank = 1;
+  tensorType.layout.dimensions[0] = 1024 * 1024;
+  tensorType.layout.has_strides = false;
+
+  size_t bytes = 1024 * 1024 * sizeof(float);
+  for (int round = 0; round < 8; ++round) {
+    HwMemoryInfoPtr memoryInfo = nullptr;
+    LiteRtStatus status =
+        LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                                kLiteRtTensorBufferTypeMetalBuffer, bytes, bytes, &memoryInfo);
+    XCTAssertEqual(status, kLiteRtStatusOk);
+    status = LiteRtClearMetalMemory(memoryInfo);
+    XCTAssertEqual(status, kLiteRtStatusOk);
+    status = LiteRtDestroyMetalMemory(memoryInfo);
+    XCTAssertEqual(status, kLiteRtStatusOk);
+  }
+  id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
+  [commandBuffer commit];
+  [commandBuffer waitUntilCompleted];
+  XCTAssertEqual(commandBuffer.status, MTLCommandBufferStatusCompleted);
+}
+
 - (void)testClearMetalMemoryTexture {
   if (!_device) return;
 

@@ -68,7 +68,27 @@ struct MetalMemoryInfo : public HwMemoryInfo {
   // to these strong members, ensuring they remain alive as long as this struct is alive.
   id<MTLDevice> metal_device;
   id<MTLCommandQueue> command_queue;
+  // The last clear of a tensor this handler created, committed on
+  // `command_queue` and not yet waited for. GPU work committed later on the same
+  // queue runs after it; LiteRtLockMetalMemory() and LiteRtUnlockMetalMemory()
+  // wait for it in WaitForPendingClear() before the host reads or writes.
+  id<MTLCommandBuffer> pending_clear;
 };
+
+// Waits for the clear that LiteRtClearMetalMemory() committed without waiting,
+// before the host reads or writes the memory.
+absl::Status WaitForPendingClear(MetalMemoryInfo& memory_info) {
+  id<MTLCommandBuffer> pending_clear = memory_info.pending_clear;
+  if (pending_clear == nil) {
+    return absl::OkStatus();
+  }
+  memory_info.pending_clear = nil;
+  [pending_clear waitUntilCompleted];
+  if (pending_clear.status == MTLCommandBufferStatusError) {
+    return absl::InternalError("Clearing the Metal memory failed");
+  }
+  return absl::OkStatus();
+}
 
 
 
@@ -327,7 +347,8 @@ LiteRtStatus LiteRtCreateMetalMemory(LiteRtGpuDeviceId device_id, LiteRtGpuQueue
                                                           .lock_state = LockState::kUnlocked,
                                                           .is_direct_shared_lock = false,
                                                           .metal_device = metal_device,
-                                                          .command_queue = command_queue});
+                                                          .command_queue = command_queue,
+                                                          .pending_clear = nil});
     absl_status =
         ::ml_drift::metal::CreateTensor(metal_device, *tensor_desc, &memory_info->metal_tensor);
     if (absl_status.ok()) {
@@ -373,7 +394,8 @@ LiteRtStatus LiteRtImportMetalMemory(LiteRtGpuDeviceId device_id, LiteRtGpuQueue
                                                           .lock_state = LockState::kUnlocked,
                                                           .is_direct_shared_lock = false,
                                                           .metal_device = metal_device,
-                                                          .command_queue = command_queue});
+                                                          .command_queue = command_queue,
+                                                          .pending_clear = nil});
 
     if (buffer_type == kLiteRtTensorBufferTypeMetalTextureFp16 ||
         buffer_type == kLiteRtTensorBufferTypeMetalTexture) {
@@ -460,6 +482,10 @@ LiteRtStatus LiteRtUnlockMetalMemory(HwMemoryInfoPtr hw_memory_info) {
       return kLiteRtStatusOk;
     }
 
+    // A clear committed while the memory was locked must finish before the host
+    // data is written, or its fill would overwrite the data.
+    LITERT_RETURN_IF_ERROR(WaitForPendingClear(*memory_info));
+
     // `command_queue` is never nil: LiteRtCreateMetalMemory() and
     // LiteRtImportMetalMemory() both reject a null `queue_id`.
     id<MTLCommandQueue> command_queue = memory_info->command_queue;
@@ -523,6 +549,7 @@ LiteRtStatus LiteRtLockMetalMemory(HwMemoryInfoPtr hw_memory_info, LiteRtTensorB
                                << "The Metal memory is already locked.");
 
     LockState new_lock_state = litert::internal::ToLockState(mode);
+    LITERT_RETURN_IF_ERROR(WaitForPendingClear(*memory_info));
 
     // Zero-copy fast path for CPU-visible packed MTLStorageModeShared buffers
     // (coherent on both Apple Silicon and discrete-GPU Macs): host layout
@@ -628,7 +655,8 @@ LiteRtStatus LiteRtClearMetalMemory(HwMemoryInfoPtr hw_memory_info) {
     id<MTLBlitCommandEncoder> blit_encoder = [command_buffer blitCommandEncoder];
 
     ::ml_drift::metal::MetalSpatialTensor& gpu_tensor = memory_info->metal_tensor;
-    // Temporary buffer to clear textures. Need to keep it until the queue is completed.
+    // Temporary buffer to clear textures. The command buffer holds a strong
+    // reference to it, so it may go out of scope before the clear runs.
     ::ml_drift::metal::Buffer temp_buffer;
     if (auto buffer = gpu_tensor.GetBufferHandle(); buffer != nil) {
       [blit_encoder fillBuffer:buffer
@@ -673,7 +701,26 @@ LiteRtStatus LiteRtClearMetalMemory(HwMemoryInfoPtr hw_memory_info) {
     [blit_encoder endEncoding];
     if (absl_status.ok()) {
       [command_buffer commit];
-      [command_buffer waitUntilCompleted];
+      if (memory_info->owns_tensor && !memory_info->is_direct_shared_lock) {
+        // Don't wait for a tensor this handler created: a caller that clears
+        // many buffers in a row (e.g. the state buffers of an LLM when a new
+        // sequence starts) would wait for one GPU round trip per buffer.
+        // ML Drift creates tracked buffers and textures, so GPU work committed
+        // later on this queue sees the zeros, and LiteRtLockMetalMemory() and
+        // LiteRtUnlockMetalMemory() wait for this clear before the host reads
+        // or writes. The command buffer holds strong references to the
+        // resources it uses, `temp_buffer` included.
+        memory_info->pending_clear = command_buffer;
+      } else {
+        // An imported resource belongs to the caller, may be untracked, and may
+        // be used or released by the caller right after this call, so wait.
+        // A direct shared lock has handed the host the buffer's own memory,
+        // which the host may read or write right after this call, so wait too.
+        [command_buffer waitUntilCompleted];
+        if (command_buffer.status == MTLCommandBufferStatusError) {
+          absl_status = absl::InternalError("Clearing the Metal memory failed");
+        }
+      }
     }
   }
   LITERT_RETURN_IF_ERROR(absl_status);
