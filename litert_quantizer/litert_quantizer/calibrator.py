@@ -15,7 +15,7 @@
 
 """Quantization Calibration."""
 
-from collections.abc import Iterable, Mapping, Sized
+from collections.abc import Iterable, Mapping, Sequence, Sized
 import copy
 import enum
 import json
@@ -67,9 +67,9 @@ _SignatureInput = dict[str, Any]  # input_argument_name -> tensor_value.
 _SignatureOutput = dict[
     str, np.ndarray
 ]  # output_argument_name -> tensor_value.
-_MISSING_FUNC = cast(
-    Callable[[qtyping.QSV, qtyping.QSV], qtyping.QSV], object()
-)
+_BASE_QSV_KEYS = frozenset({"min", "max", "histogram", "num_samples"})
+_QSVUpdateFunc = Callable[[qtyping.QSV, qtyping.QSV], qtyping.QSV]
+_MISSING_FUNC = cast(_QSVUpdateFunc, object())
 # Substring of the TFLite interpreter ValueError raised when reading a tensor
 # from a subgraph that was never allocated or executed (e.g. a delegated
 # composite's skipped decomposition subgraph).
@@ -105,9 +105,10 @@ class CalibrationInterpreter:
         preserve all tensors for calibration purposes.
       qsv_update_func: The function to update the QSVs across calibration steps.
       quantization_recipe: The quantization recipe used for calibration. If
-        None, calibration collects min/max statistics only (no histograms or
-        GPTQ statistics). To quantize with a histogram activation `range_method`
-        (or GPTQ), pass the same recipe you will quantize with.
+        None, calibration collects min/max statistics only (no histograms,
+        GPTQ, or AWQ statistics). To quantize with a histogram activation
+        `range_method` (or GPTQ/AWQ), pass the same recipe you will quantize
+        with.
     """
     self._calibrator = Calibrator(
         model_path,
@@ -169,15 +170,15 @@ class CalibrationSignatureRunner:
         update 'calibrator_obj' with new quantization statistics values. If
         INFERENCE, the runner behaves like a standard signature runner.
       quantization_recipe: The quantization recipe to use for calibration. If
-        None, calibration collects min/max statistics only (no histograms or
-        GPTQ statistics).
+        None, calibration collects min/max statistics only (no histograms,
+        GPTQ, or AWQ statistics).
     """
     self._calibrator = calibrator_obj
     self._signature_key = signature_key
     self._mode = mode
     if quantization_recipe is None:
-      # A recipe without histogram range methods or GPTQ, so only min/max
-      # statistics are collected.
+      # A recipe without histogram range methods, GPTQ, or AWQ, so only
+      # min/max statistics are collected.
       quantization_recipe = recipe.static_wi8_ai8()
     self._recipe_manager = recipe_manager.RecipeManager()
     self._recipe_manager.load_quantization_recipe(quantization_recipe)
@@ -330,13 +331,37 @@ class Calibrator:
     """
     raise NotImplementedError("Subclasses must implement _calibrate_step().")
 
+  def _validate_recipe(
+      self, model_recipe_manager: recipe_manager.RecipeManager
+  ) -> None:
+    """Validates that the recipe is compatible with this calibrator mode.
+
+    Args:
+      model_recipe_manager: The recipe manager to validate.
+
+    Raises:
+      ValueError: If the recipe uses an algorithm unsupported by this mode.
+    """
+    del model_recipe_manager
+
   def calibrate(
       self,
       calibration_dataset: Mapping[str, Iterable[_SignatureInput]],
       model_recipe_manager: recipe_manager.RecipeManager,
       cache_output: bool = False,
   ) -> None:
-    """Calibrates the model."""
+    """Calibrates the model.
+
+    Args:
+      calibration_dataset: Mapping from signature key to calibration samples.
+      model_recipe_manager: The recipe manager that contains the quantization
+        recipes.
+      cache_output: Whether to cache the output of the model during calibration.
+
+    Raises:
+      ValueError: If the recipe is incompatible with this calibrator mode.
+    """
+    self._validate_recipe(model_recipe_manager)
     total_ops = self._get_total_operations(calibration_dataset)
     with progress_utils.ProgressBar(
         total_steps=total_ops,
@@ -413,37 +438,76 @@ class Calibrator:
     """Get the signature list of the model."""
     return self._tfl_interpreter.get_signature_list()
 
+  def _merge_op_qsv_into_step(
+      self,
+      op_qsvs: Mapping[str, qtyping.QSV],
+      qsv_update_func: _QSVUpdateFunc,
+      step_tensor_qsvs: dict[str, qtyping.QSV],
+      step_update_funcs: dict[str, list[_QSVUpdateFunc]],
+  ) -> None:
+    """Aggregates one op's QSVs into the per-step tensor QSV maps."""
+    for tensor_name, tensor_qsv in op_qsvs.items():
+      step_qsv = step_tensor_qsvs.setdefault(tensor_name, {})
+      # Skip bare `num_samples` from plain min/max ops so they do not shadow
+      # custom-stat ops (e.g. GPTQ/OSCAR), while keeping raw keys available to
+      # custom `qsv_update_func` callers.
+      has_custom_stats = bool(set(tensor_qsv) - _BASE_QSV_KEYS)
+      for key, value in tensor_qsv.items():
+        if (
+            key == "num_samples"
+            and not self._is_custom_qsv_update_func
+            and not has_custom_stats
+        ):
+          continue
+        if key not in step_qsv:
+          step_qsv[key] = value
+      funcs = step_update_funcs.setdefault(tensor_name, [])
+      if qsv_update_func not in funcs:
+        funcs.append(qsv_update_func)
+
   def _update_qsvs(
       self,
-      op_qsvs: dict[str, qtyping.QSV],
-      ignore_tensor_names: set[str],
-      qsv_update_func: Callable[[qtyping.QSV, qtyping.QSV], qtyping.QSV],
-  ) -> set[str]:
-    """Update the model qsvs with the new values.
+      step_qsvs: Mapping[str, qtyping.QSV],
+      tensor_update_funcs: Mapping[str, Sequence[_QSVUpdateFunc]],
+  ) -> None:
+    """Updates model QSVs from aggregated per-tensor QSVs for one step.
+
+    Applies each tensor's distinct update functions once per calibration step
+    against the pre-step QSV so hybrid recipes and branched consumers never
+    double-update base or derived keys, and algorithm invariants (such as AWQ
+    Gram invalidation) see the complete step statistics.
 
     Args:
-      op_qsvs: A dictionary of tensor name to QSV.
-      ignore_tensor_names: A set of tensor names to ignore.
-      qsv_update_func: The function to update the QSVs across calibration steps.
-
-    Returns:
-      A set of tensor names that are updated.
+      step_qsvs: Mapping of tensor name to its aggregated QSV for the step.
+      tensor_update_funcs: Mapping of tensor name to the deduplicated update
+        functions to apply for that tensor in this step.
     """
-    updated_tensor_names = set()
-    for tensor_name, qsv in op_qsvs.items():
-      if tensor_name in ignore_tensor_names:
-        continue
+    for tensor_name, qsv in step_qsvs.items():
       if tensor_name not in self._model_qsvs:
-        self._model_qsvs[tensor_name] = qsv
+        self._model_qsvs[tensor_name] = dict(qsv)
+        continue
+
+      existing_qsv = self._model_qsvs[tensor_name]
+      funcs = tensor_update_funcs[tensor_name]
+      if self._is_custom_qsv_update_func:
+        updated_qsv = dict(funcs[0](existing_qsv, qsv))
       else:
-        existing_qsv = self._model_qsvs[tensor_name]
-        updated_qsv = qsv_update_func(existing_qsv, qsv)
+        updated_qsv: qtyping.QSV = {}
+        for func in funcs:
+          updated_qsv.update(func(existing_qsv, qsv))
+        # Preserve algorithm-specific statistics from ops inactive in this step
+        # (e.g., cross-signature calibration).
+        existing_has_custom_stats = bool(set(existing_qsv) - _BASE_QSV_KEYS)
+        for key, value in existing_qsv.items():
+          if key not in updated_qsv and key != "histogram":
+            if key == "num_samples" and not existing_has_custom_stats:
+              continue
+            updated_qsv[key] = value
+      if "histogram" not in updated_qsv:
         histogram = qsv_utils.merge_histograms(existing_qsv, qsv)
         if histogram is not None:
           updated_qsv["histogram"] = histogram
-        self._model_qsvs[tensor_name] = updated_qsv
-      updated_tensor_names.add(tensor_name)
-    return updated_tensor_names
+      self._model_qsvs[tensor_name] = updated_qsv
 
   def _get_total_operations(self, calibration_dataset) -> int:
     """Get the total number of OPs to go through while calibrating the model."""
@@ -614,8 +678,11 @@ class _PreserveAllTensorsCalibrator(Calibrator):
     subgraph_idx = tfl_interpreter_utils.get_signature_main_subgraph_index(
         self._tfl_interpreter, signature_key
     )
-    # Initialize tensor names updated in this round of calibration.
-    updated_tensor_names = set()
+    # Aggregate per-op QSVs and update functions across all ops in this step so
+    # each tensor is merged into `self._model_qsvs` once per step.
+    step_tensor_qsvs: dict[str, qtyping.QSV] = {}
+    step_update_funcs: dict[str, list[_QSVUpdateFunc]] = {}
+    histogrammed_tensors: set[str] = set()
 
     # Step1: run tfl interpreter on subgraph to get tensor content.
     signature_output = tfl_interpreter_utils.invoke_interpreter_signature(
@@ -624,8 +691,8 @@ class _PreserveAllTensorsCalibrator(Calibrator):
     if cache_output:
       self._cached_output.append(signature_output)
 
-    # Step2: go through each op in subgraph to update quantization
-    # statistic values. Each entry is `(subgraph_idx, io_contents)`; for a
+    # Step2: go through each op in subgraph to collect quantization statistic
+    # values for this step. Each entry is `(subgraph_idx, io_contents)`; for a
     # composite op's decomposition subgraph, `io_contents` maps the
     # decomposition's input/output tensor names to the composite op's
     # input/output contents in the parent subgraph, which hold the same values.
@@ -682,8 +749,8 @@ class _PreserveAllTensorsCalibrator(Calibrator):
         # Step2.1: query the quantization_recipe to get op quantization
         # settings.
         op_scope = tfl_flatbuffer_utils.get_op_scope(op, subgraph.tensors)
-        algorithm_name, _ = model_recipe_manager.get_quantization_configs(
-            op_key, op_scope
+        algorithm_name, op_quant_config = (
+            model_recipe_manager.get_quantization_configs(op_key, op_scope)
         )
         if algorithm_name == algorithm_manager.AlgorithmName.NO_QUANTIZE:
           continue
@@ -715,38 +782,43 @@ class _PreserveAllTensorsCalibrator(Calibrator):
               outputs=[idx for idx in op.outputs if _has_content(idx)],
               op_key=op.op_key,
           )
-        op_qsvs = calibrate_func(
-            op_to_calibrate, graph_info, tensor_content_map
-        )
+        if algorithm_name == algorithm_manager.AlgorithmName.AWQ:
+          op_qsvs = calibrate_func(
+              op_to_calibrate,
+              graph_info,
+              tensor_content_map,
+              op_quant_config=op_quant_config,
+          )
+        else:
+          op_qsvs = calibrate_func(
+              op_to_calibrate, graph_info, tensor_content_map
+          )
         if collect_histogram:
-          # `_update_qsvs` skips tensors already updated in this step, so only
-          # build histograms for the tensors it will update.
+          # Only build histograms once per tensor in this step.
           for tensor_name, tensor_qsv in op_qsvs.items():
             tensor_content = tensor_content_map.get(tensor_name)
-            if (
-                tensor_name in updated_tensor_names
-                or tensor_content is None
-            ):
+            if tensor_name in histogrammed_tensors or tensor_content is None:
               continue
+            histogrammed_tensors.add(tensor_name)
             histogram = naive_min_max_quantize.compute_activation_histogram(
                 tensor_content
             )
             if histogram is not None:
               tensor_qsv["histogram"] = histogram
-        # Step3: Update tensor qsvs with the new values. Ignore the tensor
-        # names that are already updated in this round of calibration.
         if not self._is_custom_qsv_update_func:
           qsvs_update_func = algorithm_manager.get_update_qsv_func(
               algorithm_name, op_key
           )
         else:
           qsvs_update_func = self._qsv_update_func
-        op_updated_tensor_name = self._update_qsvs(
-            op_qsvs, updated_tensor_names, qsvs_update_func
+        self._merge_op_qsv_into_step(
+            op_qsvs,
+            qsvs_update_func,
+            step_tensor_qsvs,
+            step_update_funcs,
         )
-        updated_tensor_names.update(op_updated_tensor_name)
 
-        # Step4: Invoke any subgraphs invoked as a side effect of the op.
+        # Step3: Invoke any subgraphs invoked as a side effect of the op.
         for side_effect_subgraph_idx in (
             tfl_flatbuffer_utils.get_op_side_effect_subgraphs(op)
         ):
@@ -771,6 +843,9 @@ class _PreserveAllTensorsCalibrator(Calibrator):
                 if parent_name in self._tensor_content_map
             }
           subgraphs_to_visit.append((side_effect_subgraph_idx, io_contents))
+
+    # Step4: Merge aggregated per-tensor step QSVs into model QSVs once.
+    self._update_qsvs(step_tensor_qsvs, step_update_funcs)
 
 
 def _histogram_dict(stats: Any) -> dict[str, Any]:
@@ -819,6 +894,26 @@ class _ProfilerBasedCalibrator(Calibrator):
         disable_delegate_node_fusion=True,
         force_delegate_node_profiling=True,
     )
+
+  @override
+  def _validate_recipe(
+      self, model_recipe_manager: recipe_manager.RecipeManager
+  ) -> None:
+    """Validates that the recipe does not require unsupported custom stats.
+
+    Raises:
+      ValueError: If the recipe uses AWQ, which requires
+        `CALIBRATION_PRESERVE_ALL_TENSORS` mode.
+    """
+    if any(
+        entry["algorithm_key"] == algorithm_manager.AlgorithmName.AWQ
+        for entry in model_recipe_manager.get_quantization_recipe()
+    ):
+      raise ValueError(
+          "AWQ requires CALIBRATION_PRESERVE_ALL_TENSORS mode because"
+          " CALIBRATION_PROFILER_BASED collects min/max and histogram"
+          " statistics only."
+      )
 
   @override
   def _calibrate_step(
@@ -906,7 +1001,10 @@ class _ProfilerBasedCalibrator(Calibrator):
     self._fill_unprofiled_decomposition_qsvs(
         subgraph_index, op_qsvs, collect_histogram
     )
-    self._update_qsvs(op_qsvs, set(), self._qsv_update_func)
+    self._update_qsvs(
+        op_qsvs,
+        {tensor_name: (self._qsv_update_func,) for tensor_name in op_qsvs},
+    )
 
   def _fill_unprofiled_decomposition_qsvs(
       self,

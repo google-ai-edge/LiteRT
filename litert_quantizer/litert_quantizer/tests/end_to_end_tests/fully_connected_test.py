@@ -16,6 +16,7 @@
 """E2E tests for the quantizer for model with fully connected op."""
 
 from collections.abc import Sequence
+import copy
 import logging
 import pathlib
 from typing import cast
@@ -183,6 +184,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
       algorithms=[
           _AlgorithmName.MIN_MAX_UNIFORM_QUANT,
           _AlgorithmName.OCTAV,
+          _AlgorithmName.AWQ,
       ],
       granularity=[
           qtyping.QuantGranularity.BLOCKWISE_32,
@@ -267,6 +269,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
       algorithms=[
           _AlgorithmName.MIN_MAX_UNIFORM_QUANT,
           _AlgorithmName.OCTAV,
+          _AlgorithmName.AWQ,
       ],
       granularity=[
           qtyping.QuantGranularity.BLOCKWISE_32,
@@ -1318,6 +1321,267 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         weight_tolerance,
         output_tolerance,
     )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='drq_int4_default',
+          weight_bit_width=4,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          algorithm_params=None,
+          expected_model_size_reduction=80,
+      ),
+      dict(
+          testcase_name='drq_int8_default',
+          weight_bit_width=8,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          algorithm_params=None,
+          expected_model_size_reduction=65,
+      ),
+      dict(
+          testcase_name='woq_int4_default',
+          weight_bit_width=4,
+          compute_precision=_ComputePrecision.FLOAT,
+          explicit_dequantize=True,
+          algorithm_params=None,
+          expected_model_size_reduction=80,
+      ),
+      dict(
+          testcase_name='drq_int4_exact',
+          weight_bit_width=4,
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          algorithm_params={'fast_mode': False},
+          expected_model_size_reduction=80,
+      ),
+  )
+  def test_awq_accuracy_and_size_within_tolerance(
+      self,
+      weight_bit_width,
+      compute_precision,
+      explicit_dequantize,
+      algorithm_params,
+      expected_model_size_reduction,
+  ):
+    model_path = test_utils.get_path_to_datafile(
+        '../models/conv_fc_mnist.tflite'
+    )
+    weight_config = _TensorQuantConfig(
+        num_bits=weight_bit_width,
+        granularity=qtyping.QuantGranularity.CHANNELWISE,
+        algorithm_params=algorithm_params or {},
+    )
+    op_config = _OpQuantConfig(
+        weight_tensor_config=weight_config,
+        compute_precision=compute_precision,
+        explicit_dequantize=explicit_dequantize,
+    )
+    validation_result = self.quantize_and_validate(
+        model_path=model_path,
+        algorithm_key=_AlgorithmName.AWQ,
+        op_name=self._op_name,
+        op_config=op_config,
+    )
+    self.assert_model_size_reduction_above_min_pct(
+        validation_result, expected_model_size_reduction
+    )
+    self.assert_output_errors_below_tolerance(
+        validation_result, output_tolerance=2e-2
+    )
+
+  def _create_branched_fc_model(self) -> tuple[str, str]:
+    base_model_path = (
+        pathlib.Path(_TEST_MODEL_FOLDER) / 'channel_i4rangedvalues_fc.tflite'
+    )
+    model = tfl_flatbuffer_utils.read_model(base_model_path)
+    # Strip signatures so adding a second subgraph output is exercised directly
+    # through signatureless TFLite execution and validation.
+    model.signatureDefs = None
+    subgraph = model.subgraphs[0]
+    fc_ops = [
+        op
+        for op in subgraph.operators
+        if model.operatorCodes[op.opcodeIndex].builtinCode
+        == qtyping.BuiltinOperator.FULLY_CONNECTED
+    ]
+    self.assertLen(fc_ops, 1)
+    (fc_op1,) = fc_ops
+    input_idx, w1_idx = fc_op1.inputs[:2]
+    (out1_idx,) = fc_op1.outputs
+    input_tensor = subgraph.tensors[input_idx]
+    input_name = tfl_flatbuffer_utils.get_tensor_name(input_tensor)
+    w1_tensor = subgraph.tensors[w1_idx]
+    out1_tensor = subgraph.tensors[out1_idx]
+    weight_shape = tuple(w1_tensor.shape)
+
+    # Use distinct continuous weight distributions across the two branches so
+    # AWQ selects independent, non-identical per-channel activation multipliers.
+    rng = np.random.default_rng(7)
+    w1 = rng.laplace(0.0, 0.05, size=weight_shape).astype(np.float32)
+    w1[:, :4] *= 0.25
+    w2 = rng.laplace(0.0, 0.05, size=weight_shape).astype(np.float32)
+    w2[:, :4] *= 3.0
+    model.buffers[w1_tensor.buffer].data = (
+        np.ascontiguousarray(w1, dtype=np.float32).view(np.uint8).ravel()
+    )
+
+    w2_buf = qtyping.BufferT()
+    w2_buf.data = (
+        np.ascontiguousarray(w2, dtype=np.float32).view(np.uint8).ravel()
+    )
+    w2_buf_idx = len(model.buffers)
+    model.buffers.append(w2_buf)
+
+    w2_tensor = copy.deepcopy(w1_tensor)
+    w2_tensor.name = b'branch2_weight'
+    w2_tensor.buffer = w2_buf_idx
+    w2_idx = len(subgraph.tensors)
+    subgraph.tensors.append(w2_tensor)
+
+    out2_buf_idx = len(model.buffers)
+    model.buffers.append(qtyping.BufferT())
+    out2_tensor = copy.deepcopy(out1_tensor)
+    out2_tensor.name = b'branch2_output'
+    out2_tensor.buffer = out2_buf_idx
+    out2_idx = len(subgraph.tensors)
+    subgraph.tensors.append(out2_tensor)
+    subgraph.outputs.append(out2_idx)
+
+    fc_op2 = copy.deepcopy(fc_op1)
+    fc_op2.inputs = [input_idx, w2_idx]
+    fc_op2.outputs = [out2_idx]
+    subgraph.operators.append(fc_op2)
+
+    branched_model_path = (
+        pathlib.Path(self.create_tempdir().full_path) / 'branched_fc.tflite'
+    )
+    tfl_flatbuffer_utils.write_model(model, branched_model_path)
+    return str(branched_model_path), input_name
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='drq_int4_channelwise',
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          granularity=qtyping.QuantGranularity.CHANNELWISE,
+      ),
+      dict(
+          testcase_name='woq_int4_channelwise',
+          compute_precision=_ComputePrecision.FLOAT,
+          explicit_dequantize=True,
+          granularity=qtyping.QuantGranularity.CHANNELWISE,
+      ),
+      dict(
+          testcase_name='drq_int4_blockwise_32',
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+          granularity=qtyping.QuantGranularity.BLOCKWISE_32,
+      ),
+  )
+  def test_awq_branched_fc_consumers_keep_independent_multipliers(
+      self, compute_precision, explicit_dequantize, granularity
+  ):
+    branched_model_path, input_name = self._create_branched_fc_model()
+    op_config = _OpQuantConfig(
+        weight_tensor_config=_TensorQuantConfig(
+            num_bits=4,
+            granularity=granularity,
+        ),
+        compute_precision=compute_precision,
+        explicit_dequantize=explicit_dequantize,
+    )
+    qt = quantizer.Quantizer(branched_model_path)
+    qt.update_quantization_recipe(
+        algorithm_key=_AlgorithmName.AWQ,
+        regex='.*',
+        operation_name=self._op_name,
+        op_config=op_config,
+    )
+
+    rng = np.random.default_rng(11)
+    def _make_outlier_samples(
+        num_samples: int,
+    ) -> dict[str, list[dict[str, np.ndarray]]]:
+      samples = []
+      for _ in range(num_samples):
+        x = rng.normal(scale=0.05, size=(1, 128)).astype(np.float32)
+        x[:, :4] *= 40.0
+        samples.append({input_name: x})
+      return {'serving_default': samples}
+
+    calibration_result = qt.calibrate(_make_outlier_samples(8))
+    quantization_result = qt.quantize(calibration_result)
+    quantized_model = tfl_flatbuffer_utils.read_model(
+        quantization_result.quantized_model
+    )
+    subgraph = quantized_model.subgraphs[0]
+
+    mul_ops = [
+        op
+        for op in subgraph.operators
+        if quantized_model.operatorCodes[op.opcodeIndex].builtinCode
+        == qtyping.BuiltinOperator.MUL
+    ]
+    self.assertLen(mul_ops, 2)
+    mul1_op, mul2_op = mul_ops
+    mul1_in_idx, mul1_scale_idx = mul1_op.inputs
+    mul2_in_idx, mul2_scale_idx = mul2_op.inputs
+    (mul1_out_idx,) = mul1_op.outputs
+    (mul2_out_idx,) = mul2_op.outputs
+    # Both MUL ops must read from the same shared input rather than chaining.
+    self.assertEqual(mul1_in_idx, mul2_in_idx)
+    mul_outputs = [mul1_out_idx, mul2_out_idx]
+    self.assertLen(set(mul_outputs), 2)
+    fc_ops = [
+        op
+        for op in subgraph.operators
+        if quantized_model.operatorCodes[op.opcodeIndex].builtinCode
+        == qtyping.BuiltinOperator.FULLY_CONNECTED
+    ]
+    self.assertLen(fc_ops, 2)
+    fc1_op, fc2_op = fc_ops
+    fc1_in_idx, *_ = fc1_op.inputs
+    fc2_in_idx, *_ = fc2_op.inputs
+    self.assertCountEqual([fc1_in_idx, fc2_in_idx], mul_outputs)
+
+    mul1_data = tfl_flatbuffer_utils.get_tensor_data(
+        subgraph.tensors[mul1_scale_idx], quantized_model.buffers
+    )
+    mul2_data = tfl_flatbuffer_utils.get_tensor_data(
+        subgraph.tensors[mul2_scale_idx], quantized_model.buffers
+    )
+    self.assertIsNotNone(mul1_data)
+    self.assertIsNotNone(mul2_data)
+    self.assertFalse(np.allclose(mul1_data, np.ones_like(mul1_data)))
+    self.assertFalse(np.allclose(mul2_data, np.ones_like(mul2_data)))
+    self.assertFalse(np.allclose(mul1_data, mul2_data))
+
+    val_samples = _make_outlier_samples(4)
+    validation_result = qt.validate(val_samples)
+    sig_result = validation_result.get_signature_comparison_result()
+    self.assertLen(sig_result.output_tensors, 2)
+    self.assert_output_errors_below_tolerance(
+        validation_result, output_tolerance=2e-2
+    )
+
+    baseline_qt = quantizer.Quantizer(branched_model_path)
+    baseline_qt.update_quantization_recipe(
+        algorithm_key=_AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        regex='.*',
+        operation_name=self._op_name,
+        op_config=op_config,
+    )
+    baseline_qt.quantize()
+    baseline_validation = baseline_qt.validate(val_samples)
+    baseline_sig = baseline_validation.get_signature_comparison_result()
+    awq_total_mse = sum(
+        metrics['mse'] for metrics in sig_result.output_tensors.values()
+    )
+    baseline_total_mse = sum(
+        metrics['mse'] for metrics in baseline_sig.output_tensors.values()
+    )
+    self.assertLess(awq_total_mse, baseline_total_mse)
 
   @parameterized.named_parameters(
       dict(

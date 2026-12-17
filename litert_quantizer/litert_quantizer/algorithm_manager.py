@@ -22,6 +22,7 @@ from litert_quantizer import algorithm_manager_api
 from litert_quantizer import default_policy
 from litert_quantizer import qtyping
 from litert_quantizer.algorithms.nonlinear_quantize import float_casting
+from litert_quantizer.algorithms.uniform_quantize import awq
 from litert_quantizer.algorithms.uniform_quantize import common_quantize
 from litert_quantizer.algorithms.uniform_quantize import dequantized_weight_recovery
 from litert_quantizer.algorithms.uniform_quantize import gptq
@@ -73,6 +74,7 @@ class AlgorithmName(str, enum.Enum):
   MSE = mse.ALGORITHM_KEY
   GPTQ = gptq.ALGORITHM_KEY
   OSCAR = oscar.ALGORITHM_KEY
+  AWQ = awq.ALGORITHM_KEY
 
 
 ### MIN/MAX_UNIFORM_QUANT ###
@@ -484,4 +486,33 @@ for (
       calibration_func=oscar.calibrate,  # pyrefly: ignore[bad-argument-type]
       materialize_func=materialize_func,  # pyrefly: ignore[bad-argument-type]
       update_qsv_func=qsv_utils.oscar_and_moving_average_update,  # pyrefly: ignore[bad-argument-type]
+  )
+
+# Register the AWQ algorithm.
+register_op_quant_config_validation_func(
+    AlgorithmName.AWQ,
+    awq.check_op_quantization_config,
+)
+
+# Register a config check policy for the AWQ algorithm.
+register_config_check_policy_func(
+    AlgorithmName.AWQ,
+    default_policy.DEFAULT_CONFIG_CHECK_POLICY,
+)
+
+# Register specialized AWQ materialize functions.
+_AWQ_OP_NAME_MATERIALIZE_FUNC_DICT = immutabledict({
+    _TFLOpName.FULLY_CONNECTED: awq.materialize_fully_connected,
+})
+for (
+    op_name,
+    materialize_func,
+) in _AWQ_OP_NAME_MATERIALIZE_FUNC_DICT.items():
+  register_quantized_op(
+      AlgorithmName.AWQ,
+      op_name,
+      naive_min_max_quantize.init_qsvs,
+      calibration_func=awq.calibrate,
+      materialize_func=materialize_func,
+      update_qsv_func=qsv_utils.awq_and_moving_average_update,
   )

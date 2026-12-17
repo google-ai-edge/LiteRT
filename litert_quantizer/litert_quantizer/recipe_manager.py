@@ -250,7 +250,7 @@ class RecipeManager:
 
   def need_calibration(self) -> bool:
     """Check if the recipe requires calibration."""
-    # At the moment, only SRQ requires calibration.
+    # SRQ, GPTQ, and AWQ require calibration.
     for op_quant_config in self.get_quantization_recipe():
       if (
           op_quant_config['op_config']['compute_precision']
@@ -258,7 +258,10 @@ class RecipeManager:
           and 'activation_tensor_config' in op_quant_config['op_config']
       ):
         return True
-      if op_quant_config['algorithm_key'] == AlgorithmName.GPTQ:
+      if op_quant_config['algorithm_key'] in (
+          AlgorithmName.GPTQ,
+          AlgorithmName.AWQ,
+      ):
         return True
     return False
 

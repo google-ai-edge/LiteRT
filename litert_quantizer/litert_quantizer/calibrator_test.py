@@ -34,6 +34,7 @@ from litert_quantizer import recipe
 from litert_quantizer import recipe_manager
 from litert_quantizer.utils import histogram_range_utils
 from litert_quantizer.utils import histogram_utils
+from litert_quantizer.utils import qsv_utils
 from litert_quantizer.utils import test_utils
 from litert_quantizer.utils import tfl_flatbuffer_utils
 from litert_quantizer.utils import tfl_interpreter_utils
@@ -1303,6 +1304,473 @@ class CalibrationInterpreterInferenceModeTest(absltest.TestCase):
     ):
       interpreter.get_calibration_results()
     self.assertIsNotNone(output)
+
+
+class CalibratorAwqTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self._single_fc_model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH) / "tests/models/single_fc.tflite"
+    )
+    self._conv_fc_mnist_model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH)
+        / "tests/models/conv_fc_mnist.tflite"
+    )
+
+  def _add_awq_fc_config(
+      self,
+      rm: recipe_manager.RecipeManager,
+      algorithm_params: dict[str, Any] | None = None,
+  ) -> recipe_manager.RecipeManager:
+    weight_cfg = _TENSOR_QUANT_CONFIG(
+        num_bits=4,
+        granularity=qtyping.QuantGranularity.CHANNELWISE,
+        algorithm_params=algorithm_params or {},
+    )
+    rm.add_quantization_config(
+        regex=".*",
+        operation_name=qtyping.TFLOperationName.FULLY_CONNECTED,
+        algorithm_key=_AlgorithmName.AWQ,
+        op_config=qtyping.OpQuantizationConfig(
+            weight_tensor_config=weight_cfg,
+            compute_precision=_ComputePrecision.FLOAT,
+            explicit_dequantize=True,
+        ),
+    )
+    return rm
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_omits_gram",
+          algorithm_params=None,
+          expect_gram=False,
+      ),
+      dict(
+          testcase_name="fast_mode_true_omits_gram",
+          algorithm_params={"fast_mode": True},
+          expect_gram=False,
+      ),
+      dict(
+          testcase_name="exact_mode_collects_gram",
+          algorithm_params={"fast_mode": False},
+          expect_gram=True,
+      ),
+  )
+  def test_awq_forwards_fast_mode_to_calibrate(
+      self, algorithm_params: dict[str, Any] | None, expect_gram: bool
+  ):
+    rm = self._add_awq_fc_config(
+        recipe_manager.RecipeManager(), algorithm_params
+    )
+    calib = calibrator.Calibrator(self._single_fc_model_path)
+    calib_data = tfl_interpreter_utils.create_random_normal_input_data(
+        self._single_fc_model_path, num_samples=3, random_seed=0
+    )
+    calib.calibrate(calib_data, rm)
+    qsvs = calib.get_model_qsvs()
+    input_qsv = qsvs["serving_default_input_1:0"]
+    self.assertIn("act_scale", input_qsv)
+    self.assertEqual(int(input_qsv["awq_num_samples"]), 3)
+    if expect_gram:
+      self.assertIn("gram", input_qsv)
+    else:
+      self.assertNotIn("gram", input_qsv)
+
+  def test_awq_profiler_based_calibration_raises(self):
+    rm = self._add_awq_fc_config(recipe_manager.RecipeManager())
+    calib = calibrator.Calibrator(
+        self._single_fc_model_path,
+        mode=_CalibrationMode.CALIBRATION_PROFILER_BASED,
+    )
+    with self.assertRaisesRegex(
+        ValueError, "CALIBRATION_PRESERVE_ALL_TENSORS"
+    ):
+      calib.calibrate({}, rm)
+
+  def test_awq_preserves_stats_after_upstream_op_in_hybrid_recipe(self):
+    fc_input_names = (
+        "sequential/flatten/Reshape",
+        "sequential/dense/MatMul;sequential/dense/Relu;sequential/dense/BiasAdd",
+    )
+
+    # Upstream ops use MIN_MAX_UNIFORM_QUANT while FULLY_CONNECTED uses AWQ.
+    hybrid_rm = recipe_manager.RecipeManager()
+    _add_default_int8xint8_integer_recipe(hybrid_rm)
+    self._add_awq_fc_config(hybrid_rm, algorithm_params={"fast_mode": False})
+
+    baseline_rm = recipe_manager.RecipeManager()
+    _add_default_int8xint8_integer_recipe(baseline_rm)
+
+    awq_only_rm = self._add_awq_fc_config(
+        recipe_manager.RecipeManager(), algorithm_params={"fast_mode": False}
+    )
+
+    calib_data = tfl_interpreter_utils.create_random_normal_input_data(
+        self._conv_fc_mnist_model_path, num_samples=4, random_seed=0
+    )
+    hybrid_calib = calibrator.Calibrator(self._conv_fc_mnist_model_path)
+    hybrid_calib.calibrate(calib_data, hybrid_rm)
+    hybrid_qsvs = hybrid_calib.get_model_qsvs()
+
+    baseline_calib = calibrator.Calibrator(self._conv_fc_mnist_model_path)
+    baseline_calib.calibrate(calib_data, baseline_rm)
+    baseline_qsvs = baseline_calib.get_model_qsvs()
+
+    awq_only_calib = calibrator.Calibrator(self._conv_fc_mnist_model_path)
+    awq_only_calib.calibrate(calib_data, awq_only_rm)
+    awq_only_qsvs = awq_only_calib.get_model_qsvs()
+
+    for tensor_name in fc_input_names:
+      self.assertIn(tensor_name, hybrid_qsvs)
+      qsv = hybrid_qsvs[tensor_name]
+      self.assertEqual(int(qsv["awq_num_samples"]), 4)
+      np.testing.assert_allclose(
+          qsv["act_scale"],
+          awq_only_qsvs[tensor_name]["act_scale"],
+          rtol=1e-6,
+          atol=1e-6,
+      )
+      np.testing.assert_allclose(
+          qsv["gram"],
+          awq_only_qsvs[tensor_name]["gram"],
+          rtol=1e-6,
+          atol=1e-6,
+      )
+      # Upstream min/max moving averages must not be double-updated by AWQ.
+      np.testing.assert_allclose(
+          qsv["min"], baseline_qsvs[tensor_name]["min"], rtol=1e-6, atol=1e-6
+      )
+      np.testing.assert_allclose(
+          qsv["max"], baseline_qsvs[tensor_name]["max"], rtol=1e-6, atol=1e-6
+      )
+
+  def _apply_ops_as_step(self, calib, ops):
+    step_tensor_qsvs: dict[str, qtyping.QSV] = {}
+    step_update_funcs: dict[str, list[Any]] = {}
+    for op_qsvs, update_func in ops:
+      calib._merge_op_qsv_into_step(
+          op_qsvs, update_func, step_tensor_qsvs, step_update_funcs
+      )
+    calib._update_qsvs(step_tensor_qsvs, step_update_funcs)
+
+  def test_step_aggregation_branched_mixed_fast_mode_merges_gram(self):
+    calib = calibrator.Calibrator(self._single_fc_model_path)
+    # Step 1 (n=10): fast_mode=True consumer followed by fast_mode=False.
+    self._apply_ops_as_step(
+        calib,
+        [
+            (
+                {
+                    "t": {
+                        "min": np.array([-1.0]),
+                        "max": np.array([2.0]),
+                        "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+                        "awq_num_samples": np.array(10),
+                    }
+                },
+                qsv_utils.awq_and_moving_average_update,
+            ),
+            (
+                {
+                    "t": {
+                        "min": np.array([-1.0]),
+                        "max": np.array([2.0]),
+                        "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+                        "gram": np.array(
+                            [[2.0, 0.0], [0.0, 6.0]], dtype=np.float32
+                        ),
+                        "awq_num_samples": np.array(10),
+                    }
+                },
+                qsv_utils.awq_and_moving_average_update,
+            ),
+        ],
+    )
+    # Step 2 (n=30): same two consumers in the same order.
+    self._apply_ops_as_step(
+        calib,
+        [
+            (
+                {
+                    "t": {
+                        "min": np.array([-2.0]),
+                        "max": np.array([3.0]),
+                        "act_scale": np.array([5.0, 7.0], dtype=np.float32),
+                        "awq_num_samples": np.array(30),
+                    }
+                },
+                qsv_utils.awq_and_moving_average_update,
+            ),
+            (
+                {
+                    "t": {
+                        "min": np.array([-2.0]),
+                        "max": np.array([3.0]),
+                        "act_scale": np.array([5.0, 7.0], dtype=np.float32),
+                        "gram": np.array(
+                            [[6.0, 4.0], [4.0, 10.0]], dtype=np.float32
+                        ),
+                        "awq_num_samples": np.array(30),
+                    }
+                },
+                qsv_utils.awq_and_moving_average_update,
+            ),
+        ],
+    )
+    merged = calib.get_model_qsvs()["t"]
+    # Weighted avg (10 * step1 + 30 * step2) / 40 for both act_scale and gram.
+    np.testing.assert_allclose(merged["act_scale"], [4.0, 6.0])
+    np.testing.assert_allclose(merged["gram"], [[5.0, 3.0], [3.0, 9.0]])
+    self.assertEqual(int(merged["awq_num_samples"]), 40)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="exact_then_fast_invalidates_stale_gram",
+          step1_has_gram=True,
+          step2_gram_modes=("omit",),
+      ),
+      dict(
+          testcase_name="fast_then_branched_exact_invalidates_partial_gram",
+          step1_has_gram=False,
+          step2_gram_modes=("omit", "present"),
+      ),
+      dict(
+          testcase_name="exact_then_overflow_none_invalidates_prior_gram",
+          step1_has_gram=True,
+          step2_gram_modes=("none",),
+      ),
+  )
+  def test_step_aggregation_gram_invalidation(
+      self, step1_has_gram: bool, step2_gram_modes: tuple[str, ...]
+  ):
+    calib = calibrator.Calibrator(self._single_fc_model_path)
+    step1_qsv: qtyping.QSV = {
+        "min": np.array([-1.0]),
+        "max": np.array([2.0]),
+        "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+        "awq_num_samples": np.array(10),
+    }
+    if step1_has_gram:
+      step1_qsv["gram"] = np.array([[2.0, 0.0], [0.0, 6.0]], dtype=np.float32)
+    self._apply_ops_as_step(
+        calib, [({"t": step1_qsv}, qsv_utils.awq_and_moving_average_update)]
+    )
+
+    step2_ops = []
+    for gram_mode in step2_gram_modes:
+      qsv: qtyping.QSV = {
+          "min": np.array([-2.0]),
+          "max": np.array([3.0]),
+          "act_scale": np.array([5.0, 7.0], dtype=np.float32),
+          "awq_num_samples": np.array(30),
+      }
+      if gram_mode == "present":
+        qsv["gram"] = np.array([[6.0, 4.0], [4.0, 10.0]], dtype=np.float32)
+      elif gram_mode == "none":
+        qsv["gram"] = None
+      step2_ops.append(({"t": qsv}, qsv_utils.awq_and_moving_average_update))
+    self._apply_ops_as_step(calib, step2_ops)
+
+    merged = calib.get_model_qsvs()["t"]
+    np.testing.assert_allclose(merged["act_scale"], [4.0, 6.0])
+    self.assertEqual(int(merged["awq_num_samples"]), 40)
+    self.assertIn("gram", merged)
+    self.assertIsNone(merged["gram"])
+
+  def test_step_aggregation_hybrid_min_max_and_gptq(self):
+    calib = calibrator.Calibrator(self._single_fc_model_path)
+    self._apply_ops_as_step(
+        calib,
+        [
+            (
+                {
+                    "gptq_t": {
+                        "min": np.array([-1.0]),
+                        "max": np.array([2.0]),
+                        "num_samples": np.array(1),
+                    }
+                },
+                qsv_utils.moving_average_update,
+            ),
+            (
+                {
+                    "gptq_t": {
+                        "min": np.array([-1.0]),
+                        "max": np.array([2.0]),
+                        "hessian": np.array([[2.0, 0.0], [0.0, 4.0]]),
+                        "num_samples": 10,
+                    }
+                },
+                qsv_utils.gptq_and_moving_average_update,
+            ),
+        ],
+    )
+    self._apply_ops_as_step(
+        calib,
+        [
+            (
+                {
+                    "gptq_t": {
+                        "min": np.array([-2.0]),
+                        "max": np.array([3.0]),
+                        "num_samples": np.array(1),
+                    }
+                },
+                qsv_utils.moving_average_update,
+            ),
+            (
+                {
+                    "gptq_t": {
+                        "min": np.array([-2.0]),
+                        "max": np.array([3.0]),
+                        "hessian": np.array([[6.0, 0.0], [0.0, 8.0]]),
+                        "num_samples": 30,
+                    }
+                },
+                qsv_utils.gptq_and_moving_average_update,
+            ),
+        ],
+    )
+    merged = calib.get_model_qsvs()["gptq_t"]
+    # Weighted avg (10 * step1 + 30 * step2) / 40.
+    np.testing.assert_allclose(merged["hessian"], [[5.0, 0.0], [0.0, 7.0]])
+    self.assertEqual(merged["num_samples"], 40)
+    np.testing.assert_allclose(merged["min"], np.array([-1.05]))
+    np.testing.assert_allclose(merged["max"], np.array([2.05]))
+
+  def test_update_qsvs_preserves_inactive_custom_stats_and_drops_bare_samples(
+      self,
+  ):
+    calib = calibrator.Calibrator(self._single_fc_model_path)
+    h1 = histogram_utils.DynamicHistogram(max_tensor_bins=16)
+    h1.add(np.array([-1.0, 1.0], dtype=np.float32))
+    h2 = histogram_utils.DynamicHistogram(max_tensor_bins=16)
+    h2.add(np.array([-2.0, 3.0], dtype=np.float32))
+    # Load pre-existing QSVs: one with OSCAR/AWQ custom stats + histogram, and
+    # one with bare `num_samples` and no custom stats.
+    calib.load_model_qsvs({
+        "custom_t": {
+            "min": np.array([-1.0]),
+            "max": np.array([2.0]),
+            "mu2": np.array([2.0, 4.0]),
+            "num_samples": 10,
+            "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+            "awq_num_samples": np.array(16),
+            "histogram": h1.to_dict(),
+        },
+        "plain_t": {
+            "min": np.array([-1.0]),
+            "max": np.array([2.0]),
+            "num_samples": np.array(1),
+        },
+    })
+    # Step 2 runs only plain `moving_average_update` on both tensors.
+    self._apply_ops_as_step(
+        calib,
+        [(
+            {
+                "custom_t": {
+                    "min": np.array([-2.0]),
+                    "max": np.array([3.0]),
+                    "histogram": h2.to_dict(),
+                },
+                "plain_t": {
+                    "min": np.array([-2.0]),
+                    "max": np.array([3.0]),
+                },
+            },
+            qsv_utils.moving_average_update,
+        )],
+    )
+    custom_qsv = calib.get_model_qsvs()["custom_t"]
+    np.testing.assert_allclose(custom_qsv["min"], np.array([-1.05]))
+    np.testing.assert_allclose(custom_qsv["max"], np.array([2.05]))
+    np.testing.assert_allclose(custom_qsv["mu2"], [2.0, 4.0])
+    self.assertEqual(custom_qsv["num_samples"], 10)
+    np.testing.assert_allclose(custom_qsv["act_scale"], [1.0, 3.0])
+    self.assertEqual(int(custom_qsv["awq_num_samples"]), 16)
+    merged_hist = histogram_utils.DynamicHistogram.from_dict(
+        custom_qsv["histogram"]
+    )
+    self.assertEqual(np.sum(merged_hist.counts), 4)
+
+    plain_qsv = calib.get_model_qsvs()["plain_t"]
+    self.assertNotIn("num_samples", plain_qsv)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="oscar_then_awq", awq_first=False),
+      dict(testcase_name="awq_then_oscar", awq_first=True),
+  )
+  def test_step_aggregation_rank3_oscar_and_awq_do_not_collide_num_samples(
+      self, awq_first: bool
+  ):
+    # Simulates a rank-3 (B=1, T=16, C=2) activation shared between OSCAR
+    # (`num_samples=1`) and AWQ (`awq_num_samples=16`) over 2 equal-sized steps.
+    calib = calibrator.Calibrator(self._single_fc_model_path)
+    for mu2_val, act_scale_val in (
+        ([2.0, 4.0], [1.0, 3.0]),
+        ([6.0, 8.0], [5.0, 7.0]),
+    ):
+      oscar_op = (
+          {
+              "t": {
+                  "min": np.array([-1.0]),
+                  "max": np.array([1.0]),
+                  "mu2": np.array(mu2_val, dtype=np.float64),
+                  "num_samples": np.array(1),
+              }
+          },
+          qsv_utils.oscar_and_moving_average_update,
+      )
+      awq_op = (
+          {
+              "t": {
+                  "min": np.array([-1.0]),
+                  "max": np.array([1.0]),
+                  "act_scale": np.array(act_scale_val, dtype=np.float32),
+                  "awq_num_samples": np.array(16),
+              }
+          },
+          qsv_utils.awq_and_moving_average_update,
+      )
+      ops = [awq_op, oscar_op] if awq_first else [oscar_op, awq_op]
+      self._apply_ops_as_step(calib, ops)
+
+    merged = calib.get_model_qsvs()["t"]
+    # Both algorithms must average 50/50 across the two equal-sized steps.
+    np.testing.assert_allclose(merged["mu2"], [4.0, 6.0])
+    self.assertEqual(int(merged["num_samples"]), 2)
+    np.testing.assert_allclose(merged["act_scale"], [3.0, 5.0])
+    self.assertEqual(int(merged["awq_num_samples"]), 32)
+
+  def test_custom_qsv_update_func_with_derived_keys_called_once_per_step(self):
+    def _accumulate_streaming_qsv(qsv: qtyping.QSV, new_qsv: qtyping.QSV):
+      count = int(qsv.get("sample_count", 1)) + 1
+      sum_min = qsv.get("sum_min", qsv["min"]) + new_qsv["min"]
+      return {
+          "min": sum_min / count,
+          "max": np.maximum(qsv["max"], new_qsv["max"]),
+          "sum_min": sum_min,
+          "sample_count": count,
+      }
+
+    hybrid_rm = recipe_manager.RecipeManager()
+    _add_default_int8xint8_integer_recipe(hybrid_rm)
+    self._add_awq_fc_config(hybrid_rm, algorithm_params={"fast_mode": False})
+
+    calib_data = tfl_interpreter_utils.create_random_normal_input_data(
+        self._conv_fc_mnist_model_path, num_samples=3, random_seed=0
+    )
+    calib = calibrator.Calibrator(
+        self._conv_fc_mnist_model_path,
+        qsv_update_func=_accumulate_streaming_qsv,
+    )
+    calib.calibrate(calib_data, hybrid_rm)
+    qsvs = calib.get_model_qsvs()
+    # Shared FC input tensor touched by both upstream MIN_MAX and downstream AWQ
+    # must be updated exactly once per calibration step (3 steps total).
+    self.assertEqual(qsvs["sequential/flatten/Reshape"]["sample_count"], 3)
 
 
 if __name__ == "__main__":

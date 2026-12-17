@@ -1000,6 +1000,35 @@ class ConfiguratorTest(parameterized.TestCase):
     )
     self.assertTrue(self._recipe_manager.need_calibration())
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='woq',
+          compute_precision=_ComputePrecision.FLOAT,
+          explicit_dequantize=True,
+      ),
+      dict(
+          testcase_name='drq',
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+      ),
+  )
+  def test_need_calibration_awq_true(
+      self, compute_precision, explicit_dequantize
+  ):
+    self._recipe_manager.add_quantization_config(
+        regex='.*/Dense_1/.*',
+        operation_name=_TFLOpName.FULLY_CONNECTED,
+        algorithm_key=_AlgorithmName.AWQ,
+        op_config=qtyping.OpQuantizationConfig(
+            weight_tensor_config=_TensorQuantConfig(
+                num_bits=4, granularity=_QuantGranularity.CHANNELWISE
+            ),
+            compute_precision=compute_precision,
+            explicit_dequantize=explicit_dequantize,
+        ),
+    )
+    self.assertTrue(self._recipe_manager.need_calibration())
+
   def test_need_histogram_false_for_min_max_and_weight_only(self):
     self._recipe_manager.add_static_config(
         regex='.*/Dense_1/.*',
@@ -1058,6 +1087,55 @@ class ConfiguratorTest(parameterized.TestCase):
     self.assertEqual(
         weight_tensor_config.algorithm_params['max_hadamard_size'], 1024
     )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='srq_rejected',
+          op_config=qtyping.OpQuantizationConfig(
+              activation_tensor_config=_TensorQuantConfig(
+                  num_bits=8, symmetric=False
+              ),
+              weight_tensor_config=_TensorQuantConfig(
+                  num_bits=8, granularity=_QuantGranularity.CHANNELWISE
+              ),
+              compute_precision=_ComputePrecision.INTEGER,
+          ),
+          error_regex='Static Range Quantization',
+      ),
+      dict(
+          testcase_name='asymmetric_weights_rejected',
+          op_config=qtyping.OpQuantizationConfig(
+              weight_tensor_config=_TensorQuantConfig(
+                  num_bits=8,
+                  symmetric=False,
+                  granularity=_QuantGranularity.CHANNELWISE,
+              ),
+              compute_precision=_ComputePrecision.FLOAT,
+              explicit_dequantize=True,
+          ),
+          error_regex='symmetric weight quantization',
+      ),
+      dict(
+          testcase_name='non_bool_fast_mode_rejected',
+          op_config=qtyping.OpQuantizationConfig(
+              weight_tensor_config=_TensorQuantConfig(
+                  num_bits=4,
+                  granularity=_QuantGranularity.CHANNELWISE,
+                  algorithm_params={'fast_mode': 'yes'},
+              ),
+              compute_precision=_ComputePrecision.INTEGER,
+          ),
+          error_regex='must be a bool',
+      ),
+  )
+  def test_add_awq_invalid_config_raise_error(self, op_config, error_regex):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      self._recipe_manager.add_quantization_config(
+          regex='.*',
+          operation_name=_TFLOpName.FULLY_CONNECTED,
+          algorithm_key=_AlgorithmName.AWQ,
+          op_config=op_config,
+      )
 
 
 if __name__ == '__main__':
