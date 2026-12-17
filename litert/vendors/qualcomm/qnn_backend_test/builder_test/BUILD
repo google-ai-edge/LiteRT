@@ -348,6 +348,22 @@ litert_test(
     srcs = [
         "pad_test.cc",
     ],
+    data = select({
+        "//litert:linux_x86_64": [
+            # copybara:uncomment_begin(google-only)
+            # "@qairt//:qnn_lpai_x86_64_host_libs",
+            # copybara:uncomment_end
+        ],
+        "//conditions:default": [],
+    }),
+    env = select({
+        "//litert:linux_x86_64": {
+            # copybara:uncomment_begin(google-only)
+            # "LD_LIBRARY_PATH": "third_party/qairt/latest/lib/x86_64-linux-clang",
+            # copybara:uncomment_end
+        },
+        "//conditions:default": {},
+    }),
     linkopts = select({
         "//litert:android": [],
         "//conditions:default": [
@@ -357,6 +373,7 @@ litert_test(
         ],
     }),
     linkstatic = True,
+    no_main = True,
     tags = [
         # Don't build/test in OS until qnn is available.
         "no-remote-exec",
@@ -372,13 +389,22 @@ litert_test(
     ungrte = True,
     use_sys_malloc = True,
     deps = [
+        "//litert/vendors/qualcomm/core:common",
+        "//litert/vendors/qualcomm/core:op_code",
         "//litert/vendors/qualcomm/core:tensor_pool",
         "//litert/vendors/qualcomm/core/builders:pad_op_builder",
+        "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
+        "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",
         "//litert/vendors/qualcomm/qnn_backend_test:test_utils",
         "@qairt//:qnn_lib_headers",
-    ],
+    ] + select({
+        "//litert:linux_x86_64": [
+            "@qairt//:libQnnLpai.so",
+        ],
+        "//conditions:default": [],
+    }) + _QNN_DEPS,
 )
 
 litert_test(
