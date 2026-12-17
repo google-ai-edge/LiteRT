@@ -180,6 +180,50 @@ class QsvUtilsTest(parameterized.TestCase):
     np.testing.assert_array_almost_equal(updated_qsv["hessian"], expected_h)
     self.assertEqual(updated_qsv["num_samples"], expected_ns)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="first_qsv_missing_hessian",
+          qsv1={"min": 1.0, "max": 10.0},
+          qsv2={
+              "min": 0.0,
+              "max": 12.0,
+              "hessian": np.array([[3.0, 0.0], [0.0, 3.0]]),
+              "num_samples": 10,
+          },
+          expected_h=np.array([[3.0, 0.0], [0.0, 3.0]]),
+          expected_ns=10,
+      ),
+      dict(
+          testcase_name="second_qsv_missing_hessian",
+          qsv1={
+              "min": 1.0,
+              "max": 10.0,
+              "hessian": np.array([[1.0, 0.0], [0.0, 1.0]]),
+              "num_samples": 10,
+          },
+          qsv2={"min": 0.0, "max": 12.0},
+          expected_h=np.array([[1.0, 0.0], [0.0, 1.0]]),
+          expected_ns=10,
+      ),
+      dict(
+          testcase_name="both_qsvs_missing_hessian",
+          qsv1={"min": 1.0, "max": 10.0},
+          qsv2={"min": 0.0, "max": 12.0},
+          expected_h=None,
+          expected_ns=None,
+      ),
+  )
+  def test_gptq_and_moving_average_update_missing_hessian(
+      self, qsv1, qsv2, expected_h, expected_ns
+  ):
+    updated_qsv = qsv_utils.gptq_and_moving_average_update(qsv1, qsv2)
+    if expected_h is None:
+      self.assertNotIn("hessian", updated_qsv)
+      self.assertNotIn("num_samples", updated_qsv)
+    else:
+      np.testing.assert_array_equal(updated_qsv["hessian"], expected_h)
+      self.assertEqual(updated_qsv["num_samples"], expected_ns)
+
   def test_oscar_and_moving_average_update(self):
     old_qsv = {
         "min": np.array([-1.0]),
@@ -240,6 +284,325 @@ class QsvUtilsTest(parameterized.TestCase):
     else:
       np.testing.assert_array_equal(updated["mu2"], expected_mu2)
     self.assertEqual(updated["num_samples"], expected_samples)
+
+  def test_awq_and_moving_average_update_with_gram(self):
+    old_qsv = {
+        "min": np.array([-1.0]),
+        "max": np.array([2.0]),
+        "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+        "gram": np.array([[2.0, 0.0], [0.0, 6.0]], dtype=np.float32),
+        "awq_num_samples": np.array(10),
+    }
+    new_qsv = {
+        "min": np.array([-2.0]),
+        "max": np.array([3.0]),
+        "act_scale": np.array([5.0, 7.0], dtype=np.float32),
+        "gram": np.array([[6.0, 4.0], [4.0, 10.0]], dtype=np.float32),
+        "awq_num_samples": np.array(30),
+    }
+    updated = qsv_utils.awq_and_moving_average_update(old_qsv, new_qsv)
+    # Moving average with default smoothing_factor=0.95.
+    np.testing.assert_allclose(updated["min"], np.array([-1.05]))
+    np.testing.assert_allclose(updated["max"], np.array([2.05]))
+    # Weighted avg (10 * old + 30 * new) / 40.
+    self.assertEqual(updated["act_scale"].dtype, np.float32)
+    np.testing.assert_allclose(
+        updated["act_scale"], np.array([4.0, 6.0], dtype=np.float32)
+    )
+    self.assertEqual(updated["gram"].dtype, np.float32)
+    np.testing.assert_allclose(
+        updated["gram"],
+        np.array([[5.0, 3.0], [3.0, 9.0]], dtype=np.float32),
+    )
+    self.assertEqual(int(updated["awq_num_samples"]), 40)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="both_qsvs_omit_gram_fast_mode",
+          qsv1={
+              "min": np.array([-1.0]),
+              "max": np.array([2.0]),
+              "act_scale": np.array([2.0, 4.0], dtype=np.float32),
+              "awq_num_samples": np.array(10),
+          },
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([4.0, 8.0], dtype=np.float32),
+              "awq_num_samples": np.array(10),
+          },
+          expected_act_scale=np.array([3.0, 6.0], dtype=np.float32),
+          expected_gram=None,
+          expected_samples=20,
+      ),
+      dict(
+          testcase_name="first_qsv_missing_awq_stats",
+          qsv1={"min": np.array([-1.0]), "max": np.array([2.0])},
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([4.0, 8.0], dtype=np.float32),
+              "gram": np.array([[2.0, 0.0], [0.0, 4.0]], dtype=np.float32),
+              "awq_num_samples": np.array(10),
+          },
+          expected_act_scale=np.array([4.0, 8.0], dtype=np.float32),
+          expected_gram=np.array([[2.0, 0.0], [0.0, 4.0]], dtype=np.float32),
+          expected_samples=10,
+      ),
+      dict(
+          testcase_name="second_qsv_missing_awq_stats",
+          qsv1={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([4.0, 8.0], dtype=np.float32),
+              "gram": np.array([[2.0, 0.0], [0.0, 4.0]], dtype=np.float32),
+              "awq_num_samples": np.array(10),
+          },
+          qsv2={"min": np.array([-1.0]), "max": np.array([2.0])},
+          expected_act_scale=np.array([4.0, 8.0], dtype=np.float32),
+          expected_gram=np.array([[2.0, 0.0], [0.0, 4.0]], dtype=np.float32),
+          expected_samples=10,
+      ),
+      dict(
+          testcase_name="both_qsvs_missing_awq_stats",
+          qsv1={"min": np.array([-1.0]), "max": np.array([2.0])},
+          qsv2={"min": np.array([-2.0]), "max": np.array([3.0])},
+          expected_act_scale=None,
+          expected_gram=None,
+          expected_samples=None,
+      ),
+      dict(
+          testcase_name="zero_total_samples_returns_new_stats",
+          qsv1={
+              "min": np.array([-1.0]),
+              "max": np.array([2.0]),
+              "act_scale": np.array([1.0, 2.0], dtype=np.float32),
+              "gram": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+              "awq_num_samples": np.array(0),
+          },
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([3.0, 4.0], dtype=np.float32),
+              "gram": np.array([[2.0, 0.0], [0.0, 2.0]], dtype=np.float32),
+              "awq_num_samples": np.array(0),
+          },
+          expected_act_scale=np.array([3.0, 4.0], dtype=np.float32),
+          expected_gram=np.array([[2.0, 0.0], [0.0, 2.0]], dtype=np.float32),
+          expected_samples=0,
+      ),
+      dict(
+          testcase_name="qsv1_none_samples_with_active_qsv2",
+          qsv1={
+              "min": np.array([-1.0]),
+              "max": np.array([2.0]),
+              "act_scale": np.array([1.0, 2.0], dtype=np.float32),
+              "awq_num_samples": None,
+          },
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([3.0, 4.0], dtype=np.float32),
+              "awq_num_samples": np.array(10),
+          },
+          expected_act_scale=np.array([3.0, 4.0], dtype=np.float32),
+          expected_gram=None,
+          expected_samples=10,
+      ),
+      dict(
+          testcase_name="qsv2_none_samples_only_qsv2_active",
+          qsv1={"min": np.array([-1.0]), "max": np.array([2.0])},
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([3.0, 4.0], dtype=np.float32),
+              "awq_num_samples": None,
+          },
+          expected_act_scale=np.array([3.0, 4.0], dtype=np.float32),
+          expected_gram=None,
+          expected_samples=0,
+      ),
+      dict(
+          testcase_name="qsv1_none_samples_only_qsv1_active",
+          qsv1={
+              "min": np.array([-1.0]),
+              "max": np.array([2.0]),
+              "act_scale": np.array([1.0, 2.0], dtype=np.float32),
+              "awq_num_samples": None,
+          },
+          qsv2={"min": np.array([-2.0]), "max": np.array([3.0])},
+          expected_act_scale=np.array([1.0, 2.0], dtype=np.float32),
+          expected_gram=None,
+          expected_samples=0,
+      ),
+      dict(
+          testcase_name="both_qsvs_none_samples",
+          qsv1={
+              "min": np.array([-1.0]),
+              "max": np.array([2.0]),
+              "act_scale": np.array([1.0, 2.0], dtype=np.float32),
+              "gram": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+              "awq_num_samples": None,
+          },
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([3.0, 4.0], dtype=np.float32),
+              "gram": np.array([[2.0, 0.0], [0.0, 2.0]], dtype=np.float32),
+              "awq_num_samples": None,
+          },
+          expected_act_scale=np.array([3.0, 4.0], dtype=np.float32),
+          expected_gram=np.array([[2.0, 0.0], [0.0, 2.0]], dtype=np.float32),
+          expected_samples=0,
+      ),
+  )
+  def test_awq_and_moving_average_update_missing_or_zero_samples(
+      self,
+      qsv1,
+      qsv2,
+      expected_act_scale,
+      expected_gram,
+      expected_samples,
+  ):
+    updated = qsv_utils.awq_and_moving_average_update(qsv1, qsv2)
+    if expected_act_scale is None:
+      self.assertNotIn("act_scale", updated)
+    else:
+      np.testing.assert_allclose(updated["act_scale"], expected_act_scale)
+    if expected_gram is None:
+      self.assertNotIn("gram", updated)
+    else:
+      np.testing.assert_allclose(updated["gram"], expected_gram)
+    if expected_samples is None:
+      self.assertNotIn("awq_num_samples", updated)
+    else:
+      self.assertEqual(int(updated["awq_num_samples"]), expected_samples)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="none_old_qsv", old_qsv=None),
+      dict(testcase_name="empty_old_qsv", old_qsv={}),
+  )
+  def test_awq_and_moving_average_update_no_old_qsv(self, old_qsv):
+    new_qsv = {
+        "min": np.array([-1.0]),
+        "max": np.array([2.0]),
+        "act_scale": np.array([2.0, 4.0], dtype=np.float32),
+        "awq_num_samples": np.array(10),
+    }
+    updated = qsv_utils.awq_and_moving_average_update(old_qsv, new_qsv)
+    self.assertIs(updated, new_qsv)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="incoming_gram_none_invalidates_existing",
+          gram1=np.array([[2.0, 0.0], [0.0, 6.0]], dtype=np.float32),
+          gram2=None,
+      ),
+      dict(
+          testcase_name="existing_gram_none_blocks_later_gram",
+          gram1=None,
+          gram2=np.array([[6.0, 4.0], [4.0, 10.0]], dtype=np.float32),
+      ),
+      dict(
+          testcase_name="incoming_omits_gram_invalidates_existing",
+          gram1=np.array([[2.0, 0.0], [0.0, 6.0]], dtype=np.float32),
+          gram2="omit",
+      ),
+      dict(
+          testcase_name="existing_omits_gram_invalidates_incoming",
+          gram1="omit",
+          gram2=np.array([[6.0, 4.0], [4.0, 10.0]], dtype=np.float32),
+      ),
+  )
+  def test_awq_and_moving_average_update_gram_invalidation(self, gram1, gram2):
+    qsv1 = {
+        "min": np.array([-1.0]),
+        "max": np.array([2.0]),
+        "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+        "awq_num_samples": np.array(10),
+    }
+    if not (isinstance(gram1, str) and gram1 == "omit"):
+      qsv1["gram"] = gram1
+    qsv2 = {
+        "min": np.array([-2.0]),
+        "max": np.array([3.0]),
+        "act_scale": np.array([5.0, 7.0], dtype=np.float32),
+        "awq_num_samples": np.array(30),
+    }
+    if not (isinstance(gram2, str) and gram2 == "omit"):
+      qsv2["gram"] = gram2
+
+    updated = qsv_utils.awq_and_moving_average_update(qsv1, qsv2)
+    np.testing.assert_allclose(
+        updated["act_scale"], np.array([4.0, 6.0], dtype=np.float32)
+    )
+    self.assertIn("gram", updated)
+    self.assertIsNone(updated["gram"])
+    self.assertEqual(int(updated["awq_num_samples"]), 40)
+
+  def test_awq_and_moving_average_update_preserves_gram_none_with_inactive_step(
+      self,
+  ):
+    qsv1 = {
+        "min": np.array([-1.0]),
+        "max": np.array([2.0]),
+        "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+        "gram": None,
+        "awq_num_samples": np.array(10),
+    }
+    qsv2 = {"min": np.array([-2.0]), "max": np.array([3.0])}
+    updated = qsv_utils.awq_and_moving_average_update(qsv1, qsv2)
+    np.testing.assert_allclose(
+        updated["act_scale"], np.array([1.0, 3.0], dtype=np.float32)
+    )
+    self.assertIn("gram", updated)
+    self.assertIsNone(updated["gram"])
+    self.assertEqual(int(updated["awq_num_samples"]), 10)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="existing_inactive_gram_none_blocks_incoming_gram",
+          qsv1={
+              "min": np.array([-1.0]),
+              "max": np.array([2.0]),
+              "gram": None,
+          },
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "act_scale": np.array([5.0, 7.0], dtype=np.float32),
+              "gram": np.array([[6.0, 4.0], [4.0, 10.0]], dtype=np.float32),
+              "awq_num_samples": np.array(30),
+          },
+          expected_act_scale=np.array([5.0, 7.0], dtype=np.float32),
+          expected_samples=30,
+      ),
+      dict(
+          testcase_name="incoming_inactive_gram_none_invalidates_existing_gram",
+          qsv1={
+              "min": np.array([-1.0]),
+              "max": np.array([2.0]),
+              "act_scale": np.array([1.0, 3.0], dtype=np.float32),
+              "gram": np.array([[2.0, 0.0], [0.0, 6.0]], dtype=np.float32),
+              "awq_num_samples": np.array(10),
+          },
+          qsv2={
+              "min": np.array([-2.0]),
+              "max": np.array([3.0]),
+              "gram": None,
+          },
+          expected_act_scale=np.array([1.0, 3.0], dtype=np.float32),
+          expected_samples=10,
+      ),
+  )
+  def test_awq_and_moving_average_update_inactive_gram_none_invalidates(
+      self, qsv1, qsv2, expected_act_scale, expected_samples
+  ):
+    updated = qsv_utils.awq_and_moving_average_update(qsv1, qsv2)
+    np.testing.assert_allclose(updated["act_scale"], expected_act_scale)
+    self.assertIn("gram", updated)
+    self.assertIsNone(updated["gram"])
+    self.assertEqual(int(updated["awq_num_samples"]), expected_samples)
 
   def test_merge_histograms(self):
     h1 = histogram_utils.DynamicHistogram(max_tensor_bins=64)

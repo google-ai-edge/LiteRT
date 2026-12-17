@@ -80,6 +80,12 @@ def load_calibration_results(
       qsv["max"] = np.array(qsv["max"])
     if "num_samples" in qsv:
       qsv["num_samples"] = np.array(qsv["num_samples"])
+    if qsv.get("awq_num_samples") is not None:
+      qsv["awq_num_samples"] = np.array(qsv["awq_num_samples"])
+    if qsv.get("act_scale") is not None:
+      qsv["act_scale"] = np.array(qsv["act_scale"], dtype=np.float32)
+    if qsv.get("gram") is not None:
+      qsv["gram"] = np.array(qsv["gram"], dtype=np.float32)
     if qsv.get("histogram"):
       qsv["histogram"] = histogram_utils.DynamicHistogram.from_dict(
           qsv["histogram"]

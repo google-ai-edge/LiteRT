@@ -116,11 +116,23 @@ A local checkout is compiled as C++20, so on Linux also pass
 `--cxxopt=-std=c++20 --host_cxxopt=-std=c++20`. Dawn is always built in
 Release, so use `-c opt`.
 
+On Windows, `DAWN_USE_BUILT_DXC` is on by default: Dawn is built with its own
+DXC, which its D3D12 backend needs for `shader-f16` and `subgroups`. Building
+DXC makes the Dawn build longer; to opt out, pass
+`--repo_env=LITERT_DAWN_CMAKE_ARGS="-DDAWN_USE_BUILT_DXC=OFF"`.
+`DAWN_USE_AGILITY_SDK` (the D3D12 Agility SDK), needed for subgroup matrix, is
+opt-in: pass
+`--repo_env=LITERT_DAWN_CMAKE_ARGS="-DDAWN_USE_AGILITY_SDK=ON"` with a local
+Dawn checkout from December 2026 or later in `LITERT_DAWN_SRC_DIR`, as the
+pinned Dawn version doesn't support it. Subgroup matrix also needs shader model
+6.10 and, on Intel GPUs, driver version 32.0.101.9261 or later.
+
 The Dawn library is built in the Bazel output base, in
 `<output_base>/external/dawn/_litert_dawn_build/` (see `bazel info
-output_base`); the build prints its path when it builds Dawn. Copy it next to
-the accelerator library and use that directory as the LiteRT runtime library
-directory, so that both are found.
+output_base`); when it builds Dawn, the build prints the files to deploy: the
+library and, on Windows, `dxcompiler.dll` (and `dxil.dll` or the `D3D12\` folder
+if built). Copy them next to the accelerator library and use that directory as
+the LiteRT runtime library directory, so that they are found.
 
 ## Troubleshooting
 

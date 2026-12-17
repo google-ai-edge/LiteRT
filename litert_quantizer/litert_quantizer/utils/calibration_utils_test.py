@@ -299,6 +299,57 @@ class CalibrationQsvAlignmentUtilsTest(parameterized.TestCase):
         self.assertEqual(qsv[tensor_name]["max"], 3.0)
         self.assertNotIn("histogram", qsv[tensor_name])
 
+  def test_load_calibration_results_deserializes_awq_stats(self):
+    payload = {
+        "model_qsvs": {
+            "fc_input": {
+                "min": [-1.0],
+                "max": [1.0],
+                "act_scale": [1.5, 2.5],
+                "gram": [[2.0, 0.5], [0.5, 4.0]],
+                "awq_num_samples": 12,
+            },
+            "other_tensor": {
+                "min": [-2.0],
+                "max": [2.0],
+                "act_scale": None,
+                "awq_num_samples": None,
+            },
+            "overflowed_gram_tensor": {
+                "min": [-1.0],
+                "max": [1.0],
+                "act_scale": [1.0, 2.0],
+                "gram": None,
+                "awq_num_samples": 0,
+            },
+        },
+        "metadata": {},
+    }
+    temp_file = self.create_tempfile()
+    temp_file.write_text(json.dumps(payload))
+    results, _ = calibration_utils.load_calibration_results(temp_file.full_path)
+
+    self.assertIsInstance(results["fc_input"]["act_scale"], np.ndarray)
+    self.assertEqual(results["fc_input"]["act_scale"].dtype, np.float32)
+    np.testing.assert_allclose(results["fc_input"]["act_scale"], [1.5, 2.5])
+    self.assertIsInstance(results["fc_input"]["gram"], np.ndarray)
+    self.assertEqual(results["fc_input"]["gram"].dtype, np.float32)
+    np.testing.assert_allclose(
+        results["fc_input"]["gram"], [[2.0, 0.5], [0.5, 4.0]]
+    )
+    self.assertIsInstance(results["fc_input"]["awq_num_samples"], np.ndarray)
+    self.assertEqual(int(results["fc_input"]["awq_num_samples"]), 12)
+    self.assertIsNone(results["other_tensor"]["act_scale"])
+    self.assertIsNone(results["other_tensor"]["awq_num_samples"])
+    self.assertNotIn("gram", results["other_tensor"])
+    self.assertIsNone(results["overflowed_gram_tensor"]["gram"])
+    self.assertIsInstance(
+        results["overflowed_gram_tensor"]["awq_num_samples"], np.ndarray
+    )
+    self.assertEqual(
+        int(results["overflowed_gram_tensor"]["awq_num_samples"]), 0
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
