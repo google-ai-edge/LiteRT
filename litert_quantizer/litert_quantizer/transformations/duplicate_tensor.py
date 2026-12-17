@@ -43,9 +43,10 @@ def duplicate_tensor(
       model=transformation_input.model,
       force_duplicate_buffer=True,
   )
-  # Update the tensor name to avoid name collision in case when tensor is
-  # duplicated mulitple times.
-  subgraph.tensors[new_tensor_id].name += f'_{new_tensor_id}'
+  # Keep names unique across duplicates and match names read from a FlatBuffer.
+  subgraph.tensors[new_tensor_id].name = (
+      f'{tensor_name}_duplicated_{new_tensor_id}'.encode('utf-8')
+  )
 
   # Update the consumers' input tensor id to the duplicated tensor id.
   # Assuming transformation_input to contain all and only consumers that are
