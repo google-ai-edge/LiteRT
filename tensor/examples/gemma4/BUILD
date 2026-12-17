@@ -318,14 +318,53 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "xnnpack_weight_cache",
+    srcs = ["xnnpack_weight_cache.cc"],
+    hdrs = ["xnnpack_weight_cache.h"],
+    deps = [
+        "//tensor",
+        "//tensor:buffer",
+        "//tensor/examples/utils:tensor_mapping",
+        "//tensor/utils:macros",
+        "//tflite/delegates/xnnpack:file_util",
+        "//tflite/delegates/xnnpack:weight_cache",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "xnnpack_weight_cache_test",
+    srcs = ["xnnpack_weight_cache_test.cc"],
+    deps = [
+        ":xnnpack_weight_cache",
+        "//tensor",
+        "//tensor:buffer",
+        "//tensor:datatypes",
+        "//tensor/utils:matchers",
+        "//tflite/delegates/xnnpack:weight_cache",
+        "@XNNPACK",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_binary(
     name = "gemma4_xnnpack_main",
     srcs = ["xnnpack_main.cc"],
     deps = [
         ":gemma4_config",
         ":gemma4_runtime",
-        "//tensor",
-        "//tensor:buffer",
+        ":xnnpack_weight_cache",
         "//tensor/backends/xnnpack:arithmetic",
         "//tensor/examples/gemma3:util",
         "//tensor/examples/ops/transformer:transformer_ops_xnnpack",
@@ -340,7 +379,6 @@ cc_binary(
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@perfetto//:libperfetto_client_experimental",
     ],
