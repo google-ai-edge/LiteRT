@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +26,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
@@ -33,15 +36,19 @@
 #include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/cc/internal/litert_extended_model.h"
 #include "litert/cc/litert_environment.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/options/litert_google_tensor_options.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
+#include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/common.h"
 #include "litert/test/load_test_model.h"
 #include "litert/test/matchers.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/cc/litert_compiler_plugin.h"
+#include "litert/vendors/google_tensor/adapter.h"
+#include "tflite/converter/schema/schema_generated.h"
 // copybara:uncomment_begin(google-only)
 // #ifdef BUILD_FOR_3P
 // #include "litert/vendors/google_tensor/compiler/google_tensor_options_3p.pb.h"
@@ -58,6 +65,11 @@ FilterOutcome GetFilterOutcome(
     const ::litert::compiler::Op& op,
     const ::third_party::odml::litert::litert::vendors::google_tensor::
         compiler::OpFilters& op_filters);
+void SetAdapterForTest(LiteRtCompilerPlugin compiler_plugin,
+                       ::litert::google_tensor::Adapter::Ptr adapter);
+::litert::Expected<bool> ValidateOpCalleesWithContextForTest(
+    const LiteRtCompilerContext* ctx, LiteRtModel model, LiteRtOp op,
+    std::string* offload_reason);
 }  // namespace google_tensor
 
 namespace litert {
@@ -408,6 +420,45 @@ void AddCompositeOpToSubgraph(LiteRtSubgraphT& subgraph,
 void AddTflOpToSubgraph(LiteRtSubgraphT& subgraph, LiteRtOpCode op_code) {
   LiteRtOpT& op = subgraph.EmplaceOp();
   op.SetOpCode(op_code);
+}
+
+void AddReduceWindowOpToSubgraph(LiteRtSubgraphT& subgraph,
+                                 int32_t body_subgraph_index) {
+  LiteRtOpT& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeShloWindow);
+  ::tflite::StablehloReduceWindowOptionsT opts;
+  opts.body_subgraph_index = body_subgraph_index;
+  litert::internal::TflOptions2 options;
+  options.type = ::tflite::BuiltinOptions2_StablehloReduceWindowOptions;
+  options.Set(std::move(opts));
+  litert::internal::SetTflOptions2(op, std::move(options));
+}
+
+void AddWhileOpToSubgraph(LiteRtSubgraphT& subgraph,
+                          int32_t cond_subgraph_index,
+                          int32_t body_subgraph_index) {
+  LiteRtOpT& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflWhile);
+  ::tflite::WhileOptionsT opts;
+  opts.cond_subgraph_index = cond_subgraph_index;
+  opts.body_subgraph_index = body_subgraph_index;
+  litert::internal::TflOptions options;
+  options.type = ::tflite::BuiltinOptions_WhileOptions;
+  options.Set(std::move(opts));
+  litert::internal::SetTflOptions(op, std::move(options));
+}
+
+void AddIfOpToSubgraph(LiteRtSubgraphT& subgraph, int32_t then_subgraph_index,
+                       int32_t else_subgraph_index) {
+  LiteRtOpT& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflIf);
+  ::tflite::IfOptionsT opts;
+  opts.then_subgraph_index = then_subgraph_index;
+  opts.else_subgraph_index = else_subgraph_index;
+  litert::internal::TflOptions options;
+  options.type = ::tflite::BuiltinOptions_IfOptions;
+  options.Set(std::move(opts));
+  litert::internal::SetTflOptions(op, std::move(options));
 }
 
 TEST(TestCallGoogleTensorPlugin, PartitionMultipleSupportedCompositeOps) {
@@ -897,6 +948,737 @@ TEST(TestCallGoogleTensorPlugin, CompileWithExtraOptions) {
 // }
 // #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
+
+TEST(TestGoogleTensorPlugin, ExposesV2PartitionAndCompileHooks) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  EXPECT_GE(plugin.Api()->abi_header.minor_version, 1);
+  EXPECT_TRUE(LITERT_ABI_HAS_API(plugin.Api(), /*req_major=*/1,
+                                 compiler_plugin_partition_v2));
+  EXPECT_TRUE(LITERT_ABI_HAS_API(plugin.Api(), /*req_major=*/1,
+                                 compiler_plugin_compile_v2));
+}
+
+class FakeOdcAdapter final : public ::litert::google_tensor::Adapter {
+ public:
+  Expected<void> Compile(const char* tfl_buffer_data, size_t tfl_buffer_size,
+                         const char* options, size_t options_size,
+                         char*** compiled_code_data,
+                         size_t** compiled_code_sizes,
+                         size_t* num_bytecodes) override {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "Compile is not implemented in FakeOdcAdapter");
+  }
+
+  bool IsAot() const override { return false; }
+
+  void FreeCompiledCode(char** compiled_code_data, size_t* compiled_code_sizes,
+                        size_t num_bytecodes) override {}
+
+  Expected<std::vector<::litert::google_tensor::UnsupportedOp>>
+  GetUnsupportedOps(const char* tfl_buffer_data, size_t tfl_buffer_size,
+                    const char* options, size_t options_size) override {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "GetUnsupportedOps is not supported in ODC mode");
+  }
+};
+
+class CapturingFakeOdcAdapter final : public ::litert::google_tensor::Adapter {
+ public:
+  explicit CapturingFakeOdcAdapter(std::vector<std::string>* captured_buffers)
+      : captured_buffers_(captured_buffers) {}
+
+  Expected<void> Compile(const char* tfl_buffer_data, size_t tfl_buffer_size,
+                         const char* options, size_t options_size,
+                         char*** compiled_code_data,
+                         size_t** compiled_code_sizes,
+                         size_t* num_bytecodes) override {
+    captured_buffers_->emplace_back(tfl_buffer_data, tfl_buffer_size);
+    auto allocation = std::make_unique<FakeAllocation>();
+    allocation->bytecode = "fake_odc_bytecode";
+    allocation->data_ptr = allocation->bytecode.data();
+    allocation->size = allocation->bytecode.size();
+    *compiled_code_data = &allocation->data_ptr;
+    *compiled_code_sizes = &allocation->size;
+    *num_bytecodes = 1;
+    allocations_.push_back(std::move(allocation));
+    return {};
+  }
+
+  bool IsAot() const override { return false; }
+
+  void FreeCompiledCode(char** compiled_code_data, size_t* compiled_code_sizes,
+                        size_t num_bytecodes) override {
+    for (auto it = allocations_.begin(); it != allocations_.end(); ++it) {
+      if (&(*it)->data_ptr == compiled_code_data) {
+        allocations_.erase(it);
+        return;
+      }
+    }
+  }
+
+  Expected<std::vector<::litert::google_tensor::UnsupportedOp>>
+  GetUnsupportedOps(const char* tfl_buffer_data, size_t tfl_buffer_size,
+                    const char* options, size_t options_size) override {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "GetUnsupportedOps is not supported in ODC mode");
+  }
+
+ private:
+  struct FakeAllocation {
+    std::string bytecode;
+    char* data_ptr = nullptr;
+    size_t size = 0;
+  };
+
+  std::vector<std::string>* captured_buffers_;
+  std::vector<std::unique_ptr<FakeAllocation>> allocations_;
+};
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2SelectsReduceWindowWithSupportedBody) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& body = model.EmplaceSubgraph();
+  AddReduceWindowOpToSubgraph(entry, /*body_subgraph_index=*/1);
+  AddTflOpToSubgraph(body, kLiteRtOpCodeShloMaximum);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeShloWindow);
+}
+
+TEST(TestCallGoogleTensorPlugin, PartitionV2RejectsReduceWindowInOdcMode) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+  ::google_tensor::SetAdapterForTest(plugin.Get(),
+                                     std::make_unique<FakeOdcAdapter>());
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& body = model.EmplaceSubgraph();
+  AddReduceWindowOpToSubgraph(entry, /*body_subgraph_index=*/1);
+  AddTflOpToSubgraph(entry, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(body, kLiteRtOpCodeShloMaximum);
+
+  LiteRtOpListT selected_op_list;
+  ::testing::internal::CaptureStderr();
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/"Tensor_G5", &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::string log_output = ::testing::internal::GetCapturedStderr();
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
+  EXPECT_THAT(log_output,
+              AllOf(HasSubstr("shlo.window"),
+                    HasSubstr("only supported in AOT compilation")));
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2GatesCalleeReduceWindowOnAotVsOdcMode) {
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& cond = model.EmplaceSubgraph();
+  LiteRtSubgraphT& body = model.EmplaceSubgraph();
+  LiteRtSubgraphT& reduce_body = model.EmplaceSubgraph();
+
+  AddWhileOpToSubgraph(entry, /*cond_subgraph_index=*/1,
+                       /*body_subgraph_index=*/2);
+  AddTflOpToSubgraph(entry, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(cond, kLiteRtOpCodeTflAdd);
+  AddReduceWindowOpToSubgraph(body, /*body_subgraph_index=*/3);
+  AddTflOpToSubgraph(reduce_body, kLiteRtOpCodeShloMaximum);
+
+  // AOT mode (default adapter on Linux host): `tfl.while` with a supported
+  // `shlo.reduce_window` callee is selected.
+  {
+    auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+    ASSERT_TRUE(plugin_or.HasValue());
+    auto& plugin = *plugin_or;
+
+    LiteRtOpListT selected_op_list;
+    LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+        plugin.Get(), /*soc_model=*/"Tensor_G5", &model, /*subgraph_index=*/0,
+        &selected_op_list));
+    const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+        selected_op_list.Values();
+
+    ASSERT_EQ(selected_ops.size(), 2);
+    EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflWhile);
+    EXPECT_EQ(selected_ops[1].first->OpCode(), kLiteRtOpCodeTflAdd);
+  }
+
+  // ODC mode (`IsAot() == false`): `tfl.while` referencing
+  // `shlo.reduce_window` is rejected and offloaded to CPU.
+  {
+    auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+    ASSERT_TRUE(plugin_or.HasValue());
+    auto& plugin = *plugin_or;
+    ::google_tensor::SetAdapterForTest(plugin.Get(),
+                                       std::make_unique<FakeOdcAdapter>());
+
+    LiteRtOpListT selected_op_list;
+    LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+        plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+        &selected_op_list));
+    const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+        selected_op_list.Values();
+
+    ASSERT_EQ(selected_ops.size(), 1);
+    EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
+  }
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2RejectsRegionOpWithUnsupportedCalleeOp) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& body = model.EmplaceSubgraph();
+  AddReduceWindowOpToSubgraph(entry, /*body_subgraph_index=*/1);
+  AddTflOpToSubgraph(entry, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(body, kLiteRtOpCodeTflFakeQuant);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
+}
+
+TEST(TestCallGoogleTensorPlugin, PartitionV2RejectsNestedUnsupportedCalleeOp) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& cond = model.EmplaceSubgraph();
+  LiteRtSubgraphT& body = model.EmplaceSubgraph();
+  LiteRtSubgraphT& then_branch = model.EmplaceSubgraph();
+  LiteRtSubgraphT& else_branch = model.EmplaceSubgraph();
+
+  AddWhileOpToSubgraph(entry, /*cond_subgraph_index=*/1,
+                       /*body_subgraph_index=*/2);
+  AddTflOpToSubgraph(cond, kLiteRtOpCodeTflAdd);
+  AddIfOpToSubgraph(body, /*then_subgraph_index=*/3,
+                    /*else_subgraph_index=*/4);
+  AddTflOpToSubgraph(then_branch, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(else_branch, kLiteRtOpCodeTflFakeQuant);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  EXPECT_TRUE(selected_op_list.Values().empty());
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2SelectsSupportedCompositeRegardlessOfDecompositionOps) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& decomp = model.EmplaceSubgraph();
+  LiteRtOpT& composite = entry.EmplaceOp();
+  composite.SetOpCode(kLiteRtOpCodeShloComposite);
+  ::tflite::StableHLOCompositeOptionsT opts;
+  opts.name = "odml.rms_norm";
+  opts.decomposition_subgraph_index = 1;
+  litert::internal::TflOptions2 options;
+  options.type = ::tflite::BuiltinOptions2_StableHLOCompositeOptions;
+  options.Set(std::move(opts));
+  litert::internal::SetTflOptions2(composite, std::move(options));
+  AddTflOpToSubgraph(decomp, kLiteRtOpCodeTflFakeQuant);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeShloComposite);
+}
+
+// copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+// TEST(TestCallGoogleTensorPlugin,
+//      PartitionV2WithInputValidatorFallsBackOnRegionOp) {
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
+//                               options.GetOptions<GoogleTensorOptions>());
+//   google_tensor_options.SetExperimentalEnableInputValidator(true);
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       auto litert_opts,
+//       internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//   auto plugin_or = StaticallyLinkedPlugin::Create(
+//       LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+//   ASSERT_TRUE(plugin_or.HasValue());
+//   auto& plugin = *plugin_or;
+// 
+//   LiteRtModelT model;
+//   LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+//   LiteRtSubgraphT& body = model.EmplaceSubgraph();
+//   AddReduceWindowOpToSubgraph(entry, /*body_subgraph_index=*/1);
+//   AddTflOpToSubgraph(entry, kLiteRtOpCodeTflFakeQuant);
+//   AddTflOpToSubgraph(body, kLiteRtOpCodeShloMaximum);
+// 
+//   LiteRtOpListT selected_op_list;
+//   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+//       plugin.Get(), /*soc_model=*/"Tensor_G5", &model, /*subgraph_index=*/0,
+//       &selected_op_list));
+//   const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+//       selected_op_list.Values();
+// 
+//   ASSERT_EQ(selected_ops.size(), 1);
+//   EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeShloWindow);
+// }
+// #endif  // !BUILD_FOR_3P
+// copybara:uncomment_end
+
+TEST(TestCallGoogleTensorPlugin, PartitionV1RejectsRegionOp) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& body = model.EmplaceSubgraph();
+  AddReduceWindowOpToSubgraph(entry, /*body_subgraph_index=*/1);
+  AddTflOpToSubgraph(entry, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(body, kLiteRtOpCodeShloMaximum);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+      plugin.Get(), /*soc_model=*/nullptr, &entry, &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2WithoutSubgraphRefApiRejectsReduceWindow) {
+  LiteRtCompilerContext legacy_ctx = *LrtGetCompilerContext();
+  legacy_ctx.abi_header.struct_size = static_cast<uint16_t>(
+      offsetof(LiteRtCompilerContext, get_num_op_subgraph_refs));
+
+  auto plugin_or = StaticallyLinkedPlugin::Create(&legacy_ctx);
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  LiteRtSubgraphT& body = model.EmplaceSubgraph();
+  AddReduceWindowOpToSubgraph(entry, /*body_subgraph_index=*/1);
+  AddTflOpToSubgraph(entry, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(body, kLiteRtOpCodeShloMaximum);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     CompileV2EmitsCallsOnlyForLeadingEntrySubgraphs) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  ExtendedModel model = testing::LoadTestFileModel("cst_multi_subgraph.tflite");
+  ASSERT_EQ(model.Get()->NumSubgraphs(), 2);
+
+  LiteRtCompiledResult compiled = nullptr;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile_v2(
+      plugin.Get(), "Tensor_G5", model.Get(), /*num_entry_subgraphs=*/1,
+      &compiled));
+  absl::Cleanup compiled_cleanup = [&plugin, &compiled] {
+    plugin.Api()->destroy_compiled_result(compiled);
+  };
+
+  LiteRtParamIndex num_calls = 0;
+  LITERT_ASSERT_OK(
+      plugin.Api()->get_num_compiled_result_calls(compiled, &num_calls));
+  EXPECT_EQ(num_calls, 1);
+
+  const void* byte_code = nullptr;
+  size_t byte_code_size = 0;
+  LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_byte_code(
+      compiled, /*byte_code_idx=*/0, &byte_code, &byte_code_size));
+  EXPECT_GT(byte_code_size, 0);
+
+  const void* op_data = nullptr;
+  size_t op_data_size = 0;
+  LiteRtParamIndex byte_code_idx = 0;
+  LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_call_info(
+      compiled, /*call_idx=*/0, &op_data, &op_data_size, &byte_code_idx));
+  EXPECT_EQ(absl::string_view(static_cast<const char*>(op_data), op_data_size),
+            "subgraph_0_fn");
+  EXPECT_EQ(plugin.Api()->get_compiled_result_call_info(
+                compiled, /*call_idx=*/1, &op_data, &op_data_size,
+                &byte_code_idx),
+            kLiteRtStatusErrorIndexOOB);
+
+  LiteRtCompiledResult bad_result = nullptr;
+  EXPECT_EQ(plugin.Api()->compiler_plugin_compile_v2(
+                plugin.Get(), "Tensor_G5", model.Get(),
+                /*num_entry_subgraphs=*/0, &bad_result),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(bad_result, nullptr);
+
+  EXPECT_EQ(plugin.Api()->compiler_plugin_compile_v2(
+                plugin.Get(), "Tensor_G5", model.Get(),
+                /*num_entry_subgraphs=*/3, &bad_result),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(bad_result, nullptr);
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2WithoutSubgraphRefApiRejectsAllRegionOps) {
+  LiteRtCompilerContext legacy_ctx = *LrtGetCompilerContext();
+  legacy_ctx.abi_header.struct_size = static_cast<uint16_t>(
+      offsetof(LiteRtCompilerContext, get_num_op_subgraph_refs));
+
+  auto plugin_or = StaticallyLinkedPlugin::Create(&legacy_ctx);
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry = model.EmplaceSubgraph();
+  const std::vector<LiteRtOpCode> region_op_codes = {
+      kLiteRtOpCodeTflIf,      kLiteRtOpCodeTflWhile,
+      kLiteRtOpCodeShloReduce, kLiteRtOpCodeShloWindow,
+      kLiteRtOpCodeShloSort,   kLiteRtOpCodeShloCustomCall,
+      kLiteRtOpCodeShloWhile,  kLiteRtOpCodeShloCase,
+  };
+  for (const LiteRtOpCode op_code : region_op_codes) {
+    AddTflOpToSubgraph(entry, op_code);
+  }
+  AddTflOpToSubgraph(entry, kLiteRtOpCodeTflAdd);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     ValidateOpCalleesFailsClosedWhenContextOrGetOpCodeMissing) {
+  LiteRtSubgraphT subgraph;
+  LiteRtOpT& if_op = subgraph.EmplaceOp();
+  if_op.SetOpCode(kLiteRtOpCodeTflIf);
+
+  std::string offload_reason;
+  auto null_ctx_res = ::google_tensor::ValidateOpCalleesWithContextForTest(
+      /*ctx=*/nullptr, /*model=*/nullptr, &if_op, &offload_reason);
+  ASSERT_TRUE(null_ctx_res.HasValue());
+  EXPECT_FALSE(*null_ctx_res);
+  EXPECT_THAT(offload_reason, HasSubstr("op-code API"));
+
+  LiteRtCompilerContext ctx_without_op_code = *LrtGetCompilerContext();
+  ctx_without_op_code.abi_header.struct_size =
+      static_cast<uint16_t>(offsetof(LiteRtCompilerContext, get_op_code));
+  offload_reason.clear();
+  auto missing_op_code_res =
+      ::google_tensor::ValidateOpCalleesWithContextForTest(
+          &ctx_without_op_code, /*model=*/nullptr, &if_op, &offload_reason);
+  ASSERT_TRUE(missing_op_code_res.HasValue());
+  EXPECT_FALSE(*missing_op_code_res);
+  EXPECT_THAT(offload_reason, HasSubstr("op-code API"));
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2ValidatesDeepNestedSubgraphsWithinDepthLimit) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  // Build an 16-level chain of `tfl.if` subgraphs ending in a supported `add`.
+  constexpr int kChainDepth = 16;
+  LiteRtModelT model;
+  for (int i = 0; i <= kChainDepth + 1; ++i) {
+    model.EmplaceSubgraph();
+  }
+  const int32_t leaf_idx = kChainDepth + 1;
+  AddTflOpToSubgraph(model.Subgraph(leaf_idx), kLiteRtOpCodeTflAdd);
+  for (int i = 0; i < kChainDepth; ++i) {
+    AddIfOpToSubgraph(model.Subgraph(i), /*then_subgraph_index=*/i + 1,
+                      /*else_subgraph_index=*/leaf_idx);
+  }
+  AddTflOpToSubgraph(model.Subgraph(kChainDepth), kLiteRtOpCodeTflAdd);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflIf);
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     PartitionV2RejectsSubgraphExceedingMaxNestingDepth) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  // Entry subgraph 0 -> 1 -> ... -> 65 exceeds `kMaxCalleeNestingDepth` (64).
+  constexpr int kChainDepth = 65;
+  LiteRtModelT model;
+  for (int i = 0; i <= kChainDepth + 1; ++i) {
+    model.EmplaceSubgraph();
+  }
+  const int32_t leaf_idx = kChainDepth + 1;
+  AddTflOpToSubgraph(model.Subgraph(leaf_idx), kLiteRtOpCodeTflAdd);
+  for (int i = 0; i < kChainDepth; ++i) {
+    AddIfOpToSubgraph(model.Subgraph(i), /*then_subgraph_index=*/i + 1,
+                      /*else_subgraph_index=*/leaf_idx);
+  }
+  AddTflOpToSubgraph(model.Subgraph(kChainDepth), kLiteRtOpCodeTflAdd);
+
+  LiteRtOpListT selected_op_list;
+  ::testing::internal::CaptureStderr();
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, &model, /*subgraph_index=*/0,
+      &selected_op_list));
+  const std::string log_output = ::testing::internal::GetCapturedStderr();
+
+  EXPECT_TRUE(selected_op_list.Values().empty());
+  EXPECT_THAT(log_output, HasSubstr("exceeds maximum callee nesting depth"));
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     CompileV2MultiEntryOdcRemapsHelperSubgraphOpCodes) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  std::vector<std::string> captured_buffers;
+  ::google_tensor::SetAdapterForTest(
+      plugin.Get(),
+      std::make_unique<CapturingFakeOdcAdapter>(&captured_buffers));
+
+  LiteRtModelT model;
+  // Subgraph 0 (entry 0): `tfl.while(cond=2, body=3)` + `tfl.add`.
+  LiteRtSubgraphT& entry0 = model.EmplaceSubgraph();
+  // Subgraph 1 (entry 1): `tfl.add`.
+  LiteRtSubgraphT& entry1 = model.EmplaceSubgraph();
+  // Subgraph 2 (helper cond): `tfl.less`.
+  LiteRtSubgraphT& helper_cond = model.EmplaceSubgraph();
+  // Subgraph 3 (helper body): `tfl.mul` + `tfl.sub` (opcodes absent from
+  // `entry0`, with original indices >= `entry0`'s opcode count).
+  LiteRtSubgraphT& helper_body = model.EmplaceSubgraph();
+
+  AddWhileOpToSubgraph(entry0, /*cond_subgraph_index=*/2,
+                       /*body_subgraph_index=*/3);
+  AddTflOpToSubgraph(entry0, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(entry1, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(helper_cond, kLiteRtOpCodeTflLess);
+  AddTflOpToSubgraph(helper_body, kLiteRtOpCodeTflMul);
+  AddTflOpToSubgraph(helper_body, kLiteRtOpCodeTflSub);
+
+  const auto attach_dummy_io = [](LiteRtSubgraphT& sg, LiteRtOpT& op) {
+    LiteRtTensorT& in = sg.EmplaceTensor();
+    in.SetName("in");
+    in.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 4}));
+    LiteRtTensorT& out = sg.EmplaceTensor();
+    out.SetName("out");
+    out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 4}));
+    sg.Inputs().push_back(&in);
+    sg.Outputs().push_back(&out);
+    litert::internal::AttachInput(&in, op);
+    litert::internal::AttachOutput(&out, op);
+  };
+  attach_dummy_io(entry0, *entry0.Ops()[1]);
+  attach_dummy_io(entry1, *entry1.Ops()[0]);
+
+  // Assign source `OperatorCodeT` table and original indices 0..4.
+  std::vector<litert::internal::TflOpCodePtr> src_op_codes;
+  const std::vector<::tflite::BuiltinOperator> builtins = {
+      ::tflite::BuiltinOperator_WHILE, ::tflite::BuiltinOperator_ADD,
+      ::tflite::BuiltinOperator_LESS,  ::tflite::BuiltinOperator_MUL,
+      ::tflite::BuiltinOperator_SUB,
+  };
+  for (const auto builtin : builtins) {
+    auto code = std::make_unique<::tflite::OperatorCodeT>();
+    code->builtin_code = builtin;
+    code->deprecated_builtin_code = static_cast<int8_t>(builtin);
+    code->version = 1;
+    src_op_codes.push_back(std::move(code));
+  }
+  litert::internal::SetTflOpCodes(model, std::move(src_op_codes));
+  litert::internal::SetTflOpCodeInd(*entry0.Ops()[0], 0);       // WHILE
+  litert::internal::SetTflOpCodeInd(*entry0.Ops()[1], 1);       // ADD
+  litert::internal::SetTflOpCodeInd(*entry1.Ops()[0], 1);       // ADD
+  litert::internal::SetTflOpCodeInd(*helper_cond.Ops()[0], 2);  // LESS
+  litert::internal::SetTflOpCodeInd(*helper_body.Ops()[0], 3);  // MUL
+  litert::internal::SetTflOpCodeInd(*helper_body.Ops()[1], 4);  // SUB
+
+  LiteRtCompiledResult compiled = nullptr;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile_v2(
+      plugin.Get(), /*soc_model=*/"Tensor_G5", &model,
+      /*num_entry_subgraphs=*/2, &compiled));
+  absl::Cleanup compiled_cleanup = [&plugin, &compiled] {
+    plugin.Api()->destroy_compiled_result(compiled);
+  };
+
+  ASSERT_EQ(captured_buffers.size(), 2);
+
+  // Entry 0 bundle must contain [entry0, helper_cond, helper_body] with valid
+  // remapped `opcode_index` values across all 3 subgraphs (5 model opcodes + 1
+  // appended DISPATCH_OP opcode from `SerializeModel`).
+  const ::tflite::Model* fb0 = ::tflite::GetModel(captured_buffers[0].data());
+  ASSERT_NE(fb0, nullptr);
+  ASSERT_NE(fb0->subgraphs(), nullptr);
+  ASSERT_EQ(fb0->subgraphs()->size(), 3);
+  ASSERT_NE(fb0->operator_codes(), nullptr);
+  ASSERT_EQ(fb0->operator_codes()->size(), 6);
+
+  const auto get_builtin = [&](const ::tflite::Operator* op) {
+    EXPECT_LT(op->opcode_index(), fb0->operator_codes()->size());
+    return fb0->operator_codes()->Get(op->opcode_index())->builtin_code();
+  };
+  ASSERT_EQ(fb0->subgraphs()->Get(0)->operators()->size(), 2);
+  EXPECT_EQ(get_builtin(fb0->subgraphs()->Get(0)->operators()->Get(0)),
+            ::tflite::BuiltinOperator_WHILE);
+  EXPECT_EQ(get_builtin(fb0->subgraphs()->Get(0)->operators()->Get(1)),
+            ::tflite::BuiltinOperator_ADD);
+  ASSERT_EQ(fb0->subgraphs()->Get(1)->operators()->size(), 1);
+  EXPECT_EQ(get_builtin(fb0->subgraphs()->Get(1)->operators()->Get(0)),
+            ::tflite::BuiltinOperator_LESS);
+  ASSERT_EQ(fb0->subgraphs()->Get(2)->operators()->size(), 2);
+  EXPECT_EQ(get_builtin(fb0->subgraphs()->Get(2)->operators()->Get(0)),
+            ::tflite::BuiltinOperator_MUL);
+  EXPECT_EQ(get_builtin(fb0->subgraphs()->Get(2)->operators()->Get(1)),
+            ::tflite::BuiltinOperator_SUB);
+
+  // Entry 1 bundle contains only `entry1` (`tfl.add` + appended DISPATCH_OP).
+  const ::tflite::Model* fb1 = ::tflite::GetModel(captured_buffers[1].data());
+  ASSERT_NE(fb1, nullptr);
+  ASSERT_EQ(fb1->subgraphs()->size(), 1);
+  ASSERT_EQ(fb1->operator_codes()->size(), 2);
+  EXPECT_EQ(
+      fb1->operator_codes()
+          ->Get(fb1->subgraphs()->Get(0)->operators()->Get(0)->opcode_index())
+          ->builtin_code(),
+      ::tflite::BuiltinOperator_ADD);
+}
+
+TEST(TestCallGoogleTensorPlugin,
+     CompileV2MultiEntryOdcPreservesAndFallbacksHelperSubgraphNames) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  std::vector<std::string> captured_buffers;
+  ::google_tensor::SetAdapterForTest(
+      plugin.Get(),
+      std::make_unique<CapturingFakeOdcAdapter>(&captured_buffers));
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& entry0 = model.EmplaceSubgraph();
+  entry0.SetName("entry_0");
+  LiteRtSubgraphT& entry1 = model.EmplaceSubgraph();
+  entry1.SetName("entry_1");
+  // Leave `helper_cond` unnamed while naming `helper_body` `"region_1"` to
+  // verify both name preservation and collision-free fallback naming.
+  LiteRtSubgraphT& helper_cond = model.EmplaceSubgraph();
+  LiteRtSubgraphT& helper_body = model.EmplaceSubgraph();
+  helper_body.SetName("region_1");
+
+  AddWhileOpToSubgraph(entry0, /*cond_subgraph_index=*/2,
+                       /*body_subgraph_index=*/3);
+  AddTflOpToSubgraph(entry0, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(entry1, kLiteRtOpCodeTflAdd);
+  AddTflOpToSubgraph(helper_cond, kLiteRtOpCodeTflLess);
+  AddTflOpToSubgraph(helper_body, kLiteRtOpCodeTflMul);
+
+  const auto attach_dummy_io = [](LiteRtSubgraphT& sg, LiteRtOpT& op) {
+    LiteRtTensorT& in = sg.EmplaceTensor();
+    in.SetName("in");
+    in.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 4}));
+    LiteRtTensorT& out = sg.EmplaceTensor();
+    out.SetName("out");
+    out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 4}));
+    sg.Inputs().push_back(&in);
+    sg.Outputs().push_back(&out);
+    litert::internal::AttachInput(&in, op);
+    litert::internal::AttachOutput(&out, op);
+  };
+  attach_dummy_io(entry0, *entry0.Ops()[1]);
+  attach_dummy_io(entry1, *entry1.Ops()[0]);
+
+  LiteRtCompiledResult compiled = nullptr;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile_v2(
+      plugin.Get(), /*soc_model=*/"Tensor_G5", &model,
+      /*num_entry_subgraphs=*/2, &compiled));
+  absl::Cleanup compiled_cleanup = [&plugin, &compiled] {
+    plugin.Api()->destroy_compiled_result(compiled);
+  };
+
+  ASSERT_EQ(captured_buffers.size(), 2);
+
+  const ::tflite::Model* fb0 = ::tflite::GetModel(captured_buffers[0].data());
+  ASSERT_NE(fb0, nullptr);
+  ASSERT_NE(fb0->subgraphs(), nullptr);
+  ASSERT_EQ(fb0->subgraphs()->size(), 3);
+  ASSERT_NE(fb0->subgraphs()->Get(0)->name(), nullptr);
+  ASSERT_NE(fb0->subgraphs()->Get(1)->name(), nullptr);
+  ASSERT_NE(fb0->subgraphs()->Get(2)->name(), nullptr);
+  EXPECT_EQ(fb0->subgraphs()->Get(0)->name()->str(), "entry_0");
+  EXPECT_EQ(fb0->subgraphs()->Get(1)->name()->str(), "region_2");
+  EXPECT_EQ(fb0->subgraphs()->Get(2)->name()->str(), "region_1");
+
+  const ::tflite::Model* fb1 = ::tflite::GetModel(captured_buffers[1].data());
+  ASSERT_NE(fb1, nullptr);
+  ASSERT_EQ(fb1->subgraphs()->size(), 1);
+  ASSERT_NE(fb1->subgraphs()->Get(0)->name(), nullptr);
+  EXPECT_EQ(fb1->subgraphs()->Get(0)->name()->str(), "entry_1");
+}
 
 }  // namespace
 }  // namespace litert

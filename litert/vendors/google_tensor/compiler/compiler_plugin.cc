@@ -39,6 +39,7 @@
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_compiler_context.h"
 #include "litert/c/litert_common.h"
@@ -59,6 +60,7 @@
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/model_serialize.h"
+#include "litert/core/model/subgraph_refs.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/google_tensor/adapter.h"
@@ -180,7 +182,6 @@ constexpr LiteRtOpCode kUnSupportedOps[] = {
     kLiteRtOpCodeTflWhere,
     kLiteRtOpCodeTflCustom,
     kLiteRtOpCodeShloScatter,
-    kLiteRtOpCodeShloWindow,
 };
 
 constexpr const char* kSupportedStableHloCompositeOps[] = {
@@ -534,6 +535,10 @@ class LiteRtCompilerPluginT {
     return adapter_or_->get();
   }
 
+  void SetAdapterForTest(litert::google_tensor::Adapter::Ptr adapter) {
+    adapter_or_ = std::move(adapter);
+  }
+
   LiteRtStatus ReadOpFilters(const std::string& path,
                              OpFilters& op_filters) const {
     if (path.empty()) {
@@ -710,7 +715,7 @@ bool IsShloCompositeOpSupported(const litert::compiler::Op& op) {
 }
 
 bool IsOpSupported(const litert::compiler::Op& op, const OpFilters& op_filters,
-                   absl::string_view op_filters_path = "",
+                   bool is_aot, absl::string_view op_filters_path = "",
                    std::string* offload_reason = nullptr) {
   // Check if the composite op is supported.
   if (op.Code() == kLiteRtOpCodeShloComposite) {
@@ -720,6 +725,14 @@ bool IsOpSupported(const litert::compiler::Op& op, const OpFilters& op_filters,
       }
       return false;
     }
+  } else if (op.Code() == kLiteRtOpCodeShloWindow && !is_aot) {
+    // STABLEHLO_REDUCE_WINDOW lowering is only wired in the AOT compiler;
+    // ODC lacks general reduce_window lowering and must offload it to CPU.
+    if (offload_reason != nullptr) {
+      *offload_reason =
+          "STABLEHLO_REDUCE_WINDOW is only supported in AOT compilation.";
+    }
+    return false;
   } else {
     // Check if the op is in the list of unsupported ops.
     for (auto unsupported_op : kUnSupportedOps) {
@@ -745,6 +758,31 @@ bool IsOpSupported(const litert::compiler::Op& op, const OpFilters& op_filters,
     return false;
   }
   return true;
+}
+
+bool IsRegionOrControlFlowOpCode(LiteRtOpCode op_code) {
+  switch (op_code) {
+    case kLiteRtOpCodeTflIf:
+    case kLiteRtOpCodeTflWhile:
+    case kLiteRtOpCodeTflCallOnce:
+    case kLiteRtOpCodeShloReduce:
+    case kLiteRtOpCodeShloWindow:
+    case kLiteRtOpCodeShloScatter:
+    case kLiteRtOpCodeShloSort:
+    case kLiteRtOpCodeShloCustomCall:
+    case kLiteRtOpCodeShloWhile:
+    case kLiteRtOpCodeShloCase:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void SetAdapterForTest(LiteRtCompilerPlugin compiler_plugin,
+                       litert::google_tensor::Adapter::Ptr adapter) {
+  if (compiler_plugin != nullptr && adapter != nullptr) {
+    compiler_plugin->SetAdapterForTest(std::move(adapter));
+  }
 }
 
 }  // namespace google_tensor
@@ -835,9 +873,9 @@ int32_t GetOrInsertOpCode(
   return new_index;
 }
 
-// Scans all operations in the model's main subgraph, rebuilds the global
-// OperatorCode list, and updates each operation's internal opcode index to
-// reference the new list. Preserves original OperatorCodeT metadata when
+// Scans all operations across all subgraphs of `temp_model`, rebuilds the
+// global OperatorCode list, and updates each operation's internal opcode index
+// to reference the new list. Preserves original OperatorCodeT metadata when
 // `src_op_codes` is provided.
 void ReconstructTflOpCodes(
     LiteRtModelT& temp_model,
@@ -846,49 +884,52 @@ void ReconstructTflOpCodes(
   absl::flat_hash_map<int32_t, int32_t> src_ind_to_new_index;
   OpCodeMap op_code_to_index;
 
-  LiteRtSubgraph subgraph = temp_model.MainSubgraph();
-  for (LiteRtOpT* op : subgraph->Ops()) {
-    const int32_t src_ind = litert::internal::GetTflOpCodeInd(*op);
-    if (src_ind >= 0 &&
-        static_cast<size_t>(src_ind) < src_op_codes.size() &&
-        src_op_codes[src_ind] != nullptr) {
-      auto [it, inserted] = src_ind_to_new_index.emplace(
-          src_ind, static_cast<int32_t>(new_op_codes.size()));
-      if (inserted) {
-        new_op_codes.push_back(
-            std::make_unique<tflite::OperatorCodeT>(*src_op_codes[src_ind]));
+  for (LiteRtSubgraph subgraph : temp_model.Subgraphs()) {
+    for (LiteRtOpT* op : subgraph->Ops()) {
+      const int32_t src_ind = litert::internal::GetTflOpCodeInd(*op);
+      if (src_ind >= 0 && static_cast<size_t>(src_ind) < src_op_codes.size() &&
+          src_op_codes[src_ind] != nullptr) {
+        auto [it, inserted] = src_ind_to_new_index.emplace(
+            src_ind, static_cast<int32_t>(new_op_codes.size()));
+        if (inserted) {
+          new_op_codes.push_back(
+              std::make_unique<tflite::OperatorCodeT>(*src_op_codes[src_ind]));
+        }
+        litert::internal::SetTflOpCodeInd(*op, it->second);
+        continue;
       }
-      litert::internal::SetTflOpCodeInd(*op, it->second);
-      continue;
-    }
 
-    std::string custom_code_str = "";
-    if (op->OpCode() == kLiteRtOpCodeTflCustom) {
-      if (litert::Expected<absl::string_view> custom_code = op->CustomCode()) {
-        custom_code_str = std::string(*custom_code);
+      std::string custom_code_str = "";
+      if (op->OpCode() == kLiteRtOpCodeTflCustom) {
+        if (litert::Expected<absl::string_view> custom_code =
+                op->CustomCode()) {
+          custom_code_str = std::string(*custom_code);
+        }
       }
+      int32_t new_index = GetOrInsertOpCode(op->OpCode(), custom_code_str,
+                                            new_op_codes, op_code_to_index);
+      litert::internal::SetTflOpCodeInd(*op, new_index);
     }
-    int32_t new_index = GetOrInsertOpCode(op->OpCode(), custom_code_str,
-                                          new_op_codes, op_code_to_index);
-    litert::internal::SetTflOpCodeInd(*op, new_index);
   }
 
   litert::internal::SetTflOpCodes(temp_model, std::move(new_op_codes));
 }
 
-// Clones the given subgraph's operations, tensors, and connectivity into a
-// temporary model container and serializes it to a FlatBuffer byte stream.
-// Emits a model signature when `signature_key` is non-empty and preserves
-// original operator codes when `src_op_codes` is non-empty.
-litert::Expected<litert::OwningBufferRef<uint8_t>> SerializeSubgraph(
-    LiteRtSubgraph subgraph, absl::string_view signature_key = "",
-    absl::Span<const litert::internal::TflOpCodePtr> src_op_codes = {}) {
-  LiteRtModelT temp_model;
-  LiteRtSubgraphT& dest_subgraph = temp_model.EmplaceSubgraph();
+// Clones `src_subgraph`'s inputs, ops, tensors, and outputs into
+// `dest_subgraph`, clearing `STABLEHLO_COMPOSITE` decomposition indices to -1.
+// When `old_to_new` is empty (single-subgraph dynamic validation), rejects
+// non-composite region ops; otherwise remaps their subgraph refs through
+// `old_to_new`.
+litert::Expected<void> CloneSubgraphInto(const LiteRtSubgraphT& src_subgraph,
+                                         LiteRtSubgraphT& dest_subgraph,
+                                         absl::Span<const int32_t> old_to_new) {
+  if (!src_subgraph.Name().empty()) {
+    dest_subgraph.SetName(std::string(src_subgraph.Name()));
+  }
   absl::flat_hash_map<const LiteRtTensorT*, LiteRtTensorT*> tensor_map;
 
   // Clone all subgraph inputs.
-  for (const LiteRtTensorT* src_input : subgraph->Inputs()) {
+  for (const LiteRtTensorT* src_input : src_subgraph.Inputs()) {
     auto dest_input_expected =
         litert::internal::MakeClone(dest_subgraph, *src_input);
     if (!dest_input_expected.HasValue()) {
@@ -900,7 +941,13 @@ litert::Expected<litert::OwningBufferRef<uint8_t>> SerializeSubgraph(
   }
 
   // Clone all ops.
-  for (const LiteRtOpT* src_op : subgraph->Ops()) {
+  for (const LiteRtOpT* src_op : src_subgraph.Ops()) {
+    if (old_to_new.empty() && litert::internal::IsRegionOp(*src_op)) {
+      return litert::Unexpected(
+          kLiteRtStatusErrorUnsupported,
+          "Single-subgraph dynamic validation does not support ops "
+          "referencing helper subgraphs");
+    }
     LiteRtOpT& dest_op = litert::internal::MakeClone(dest_subgraph, *src_op);
 
     // Attach inputs.
@@ -930,19 +977,15 @@ litert::Expected<litert::OwningBufferRef<uint8_t>> SerializeSubgraph(
     }
 
     if (dest_op.OpCode() == kLiteRtOpCodeShloComposite) {
-      tflite::BuiltinOptions2Union new_opts =
-          litert::internal::GetTflOptions2(dest_op);
-      if (new_opts.type == tflite::BuiltinOptions2_StableHLOCompositeOptions) {
-        tflite::StableHLOCompositeOptionsT* stablehlo_opts =
-            new_opts.AsStableHLOCompositeOptions();
-        stablehlo_opts->decomposition_subgraph_index = -1;
-        litert::internal::SetTflOptions2(dest_op, std::move(new_opts));
-      }
+      litert::internal::ClearCompositeDecomposition(dest_op);
+    } else if (!old_to_new.empty()) {
+      LITERT_RETURN_IF_ERROR(
+          litert::internal::RemapSubgraphRefs(dest_op, old_to_new));
     }
   }
 
   // Populate subgraph outputs.
-  for (const LiteRtTensorT* src_output : subgraph->Outputs()) {
+  for (const LiteRtTensorT* src_output : src_subgraph.Outputs()) {
     absl::flat_hash_map<const LiteRtTensorT*, LiteRtTensorT*>::const_iterator
         it = tensor_map.find(src_output);
     if (it == tensor_map.end()) {
@@ -951,26 +994,69 @@ litert::Expected<litert::OwningBufferRef<uint8_t>> SerializeSubgraph(
     }
     dest_subgraph.Outputs().push_back(it->second);
   }
+  return {};
+}
+
+// Clones `subgraphs` in order (subgraph 0 is the entry) into a temporary model
+// and serializes it to a FlatBuffer byte stream. Emits a model signature for
+// subgraph 0 when `signature_key` is non-empty and preserves original operator
+// codes when `src_op_codes` is non-empty.
+litert::Expected<litert::OwningBufferRef<uint8_t>> SerializeOrderedSubgraphs(
+    absl::Span<const LiteRtSubgraphT* const> subgraphs,
+    absl::Span<const int32_t> old_to_new, absl::string_view signature_key = "",
+    absl::Span<const litert::internal::TflOpCodePtr> src_op_codes = {}) {
+  LiteRtModelT temp_model;
+  for (const LiteRtSubgraphT* src_subgraph : subgraphs) {
+    LiteRtSubgraphT& dest_subgraph = temp_model.EmplaceSubgraph();
+    LITERT_RETURN_IF_ERROR(
+        CloneSubgraphInto(*src_subgraph, dest_subgraph, old_to_new));
+  }
+
+  // Assign unique non-empty fallback names to unnamed helper subgraphs so
+  // FlatBufferToMlir resolves region/control-flow symbol references cleanly.
+  if (temp_model.NumSubgraphs() > 1) {
+    absl::flat_hash_set<std::string> used_names;
+    for (size_t i = 0; i < temp_model.NumSubgraphs(); ++i) {
+      const absl::string_view name = temp_model.Subgraph(i).Name();
+      if (!name.empty()) {
+        used_names.emplace(name);
+      }
+    }
+    for (size_t i = 1; i < temp_model.NumSubgraphs(); ++i) {
+      LiteRtSubgraphT& helper_subgraph = temp_model.Subgraph(i);
+      if (helper_subgraph.Name().empty()) {
+        size_t suffix = i;
+        std::string fallback_name = absl::StrCat("region_", suffix);
+        while (used_names.contains(fallback_name)) {
+          ++suffix;
+          fallback_name = absl::StrCat("region_", suffix);
+        }
+        used_names.insert(fallback_name);
+        helper_subgraph.SetName(std::move(fallback_name));
+      }
+    }
+  }
 
   if (!signature_key.empty()) {
+    LiteRtSubgraphT& entry_subgraph = temp_model.Subgraph(0);
     std::vector<std::string> input_names;
     std::vector<LiteRtTensor> input_tensors;
-    input_names.reserve(dest_subgraph.NumInputs());
-    input_tensors.reserve(dest_subgraph.NumInputs());
-    for (LiteRtTensor tensor : dest_subgraph.Inputs()) {
+    input_names.reserve(entry_subgraph.NumInputs());
+    input_tensors.reserve(entry_subgraph.NumInputs());
+    for (LiteRtTensor tensor : entry_subgraph.Inputs()) {
       input_names.push_back(std::string(tensor->Name()));
       input_tensors.push_back(tensor);
     }
     std::vector<std::string> output_names;
     std::vector<LiteRtTensor> output_tensors;
-    output_names.reserve(dest_subgraph.NumOutputs());
-    output_tensors.reserve(dest_subgraph.NumOutputs());
-    for (LiteRtTensor tensor : dest_subgraph.Outputs()) {
+    output_names.reserve(entry_subgraph.NumOutputs());
+    output_tensors.reserve(entry_subgraph.NumOutputs());
+    for (LiteRtTensor tensor : entry_subgraph.Outputs()) {
       output_names.push_back(std::string(tensor->Name()));
       output_tensors.push_back(tensor);
     }
     temp_model.EmplaceSignature(
-        &dest_subgraph, std::move(input_names), std::move(input_tensors),
+        &entry_subgraph, std::move(input_names), std::move(input_tensors),
         std::move(output_names), std::move(output_tensors),
         std::string(signature_key));
   }
@@ -986,6 +1072,51 @@ litert::Expected<litert::OwningBufferRef<uint8_t>> SerializeSubgraph(
   }
 
   return std::move(*serialized);
+}
+
+litert::Expected<litert::OwningBufferRef<uint8_t>> SerializeSubgraph(
+    LiteRtSubgraph subgraph) {
+  const LiteRtSubgraphT* subgraphs[] = {subgraph};
+  return SerializeOrderedSubgraphs(subgraphs, /*old_to_new=*/{});
+}
+
+// Serializes `entry_index` together with any private helper subgraphs
+// transitively referenced by non-composite ops. Composite decompositions are
+// cleared to -1 during cloning and omitted from the bundle.
+litert::Expected<litert::OwningBufferRef<uint8_t>>
+SerializeEntrySubgraphWithHelpers(
+    const LiteRtModelT& source_model, size_t entry_index,
+    absl::string_view signature_key,
+    absl::Span<const litert::internal::TflOpCodePtr> src_op_codes) {
+  const size_t num_subgraphs = source_model.NumSubgraphs();
+  if (entry_index >= num_subgraphs) {
+    return litert::Unexpected(kLiteRtStatusErrorIndexOOB,
+                              "Entry subgraph index out of range");
+  }
+  std::vector<int32_t> old_to_new(num_subgraphs, -1);
+  std::vector<const LiteRtSubgraphT*> ordered_subgraphs;
+  old_to_new[entry_index] = 0;
+  ordered_subgraphs.push_back(&source_model.Subgraph(entry_index));
+  for (size_t cursor = 0; cursor < ordered_subgraphs.size(); ++cursor) {
+    for (const LiteRtOpT* op : ordered_subgraphs[cursor]->Ops()) {
+      if (op->OpCode() == kLiteRtOpCodeShloComposite) {
+        continue;
+      }
+      for (const int32_t ref : litert::internal::SubgraphRefs(*op)) {
+        if (ref < 0 || static_cast<size_t>(ref) >= num_subgraphs) {
+          return litert::Unexpected(
+              kLiteRtStatusErrorIndexOOB,
+              "Referenced helper subgraph index out of range");
+        }
+        if (old_to_new[ref] == -1) {
+          old_to_new[ref] = static_cast<int32_t>(ordered_subgraphs.size());
+          ordered_subgraphs.push_back(&source_model.Subgraph(ref));
+        }
+      }
+    }
+  }
+  return SerializeOrderedSubgraphs(ordered_subgraphs, old_to_new, signature_key,
+                                   src_op_codes);
 }
 
 // Gets and converts options from the compiler plugin.
@@ -1190,17 +1321,303 @@ void LogPartitioningDiagnostics(
   LITERT_LOG(LITERT_INFO, "%s", table.c_str());
 }
 
-}  // namespace
+// Validates whether all subgraphs transitively referenced by a non-composite
+// op (e.g., `STABLEHLO_REDUCE_WINDOW`, `TFL_WHILE`, `TFL_IF`) contain only
+// supported ops. Supported `STABLEHLO_COMPOSITE` ops are lowered natively by
+// DarwiNN, so their fallback decomposition subgraphs are not traversed.
+class CalleeSubgraphValidator {
+ public:
+  static constexpr size_t kMaxCalleeNestingDepth = 64;
 
-LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
-                                           const char* soc_model,
-                                           LiteRtSubgraph subgraph,
-                                           LiteRtOpList selected_ops) {
-  if (compiler_plugin == nullptr) {
-    LITERT_LOG(LITERT_ERROR, "%s", "compiler_plugin is nullptr");
-    return kLiteRtStatusErrorInvalidArgument;
+  CalleeSubgraphValidator(const LiteRtCompilerContext* ctx, LiteRtModel model,
+                          const OpFilters& op_filters,
+                          absl::string_view op_filters_path,
+                          litert::google_tensor::Adapter* adapter,
+                          absl::string_view serialized_options,
+                          bool enable_input_validation)
+      : ctx_(ctx),
+        model_(model),
+        callee_op_filters_(op_filters.filter_behavior() ==
+                                   OpFilters::MATCHES_NOT_RUN_ON_TPU
+                               ? op_filters
+                               : OpFilters{}),
+        op_filters_path_(op_filters.filter_behavior() ==
+                                 OpFilters::MATCHES_NOT_RUN_ON_TPU
+                             ? op_filters_path
+                             : ""),
+        adapter_(adapter),
+        serialized_options_(serialized_options),
+        enable_input_validation_(enable_input_validation) {}
+
+  litert::Expected<bool> ValidateOpCallees(LiteRtOp op,
+                                           std::string* offload_reason) {
+    if (!LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_num_op_subgraph_refs)) {
+      if (!LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_op_code)) {
+        if (offload_reason != nullptr) {
+          *offload_reason =
+              "Runtime compiler context lacks op-code API to validate region "
+              "ops.";
+        }
+        return false;
+      }
+      LiteRtOpCode op_code = kLiteRtOpCodeTflCustom;
+      LITERT_RETURN_IF_ERROR(ctx_->get_op_code(op, &op_code));
+      if (google_tensor::IsRegionOrControlFlowOpCode(op_code)) {
+        if (offload_reason != nullptr) {
+          *offload_reason = absl::StrCat(
+              "Runtime compiler context lacks subgraph-reference APIs to "
+              "validate region op callees (",
+              litert::GetOpCodeStringView(op_code), ").");
+        }
+        return false;
+      }
+      return true;
+    }
+
+    LiteRtParamIndex num_refs = 0;
+    LITERT_RETURN_IF_ERROR(ctx_->get_num_op_subgraph_refs(op, &num_refs));
+    if (num_refs == 0) {
+      return true;
+    }
+    if (model_ == nullptr ||
+        !LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_op_subgraph_ref) ||
+        !LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_model_subgraph)) {
+      if (offload_reason != nullptr) {
+        *offload_reason =
+            "Parent model or subgraph-reference APIs are unavailable to "
+            "validate referenced helper subgraphs.";
+      }
+      return false;
+    }
+    for (LiteRtParamIndex i = 0; i < num_refs; ++i) {
+      LiteRtParamIndex callee_index = 0;
+      LITERT_RETURN_IF_ERROR(ctx_->get_op_subgraph_ref(op, i, &callee_index));
+      LITERT_ASSIGN_OR_RETURN(
+          const bool callee_supported,
+          ValidateSubgraphIterative(callee_index, offload_reason));
+      if (!callee_supported) {
+        return false;
+      }
+    }
+    return true;
   }
 
+ private:
+  struct CalleeSupportResult {
+    bool supported = true;
+    std::string reason;
+  };
+
+  struct SubgraphFrame {
+    LiteRtParamIndex subgraph_index = 0;
+    std::vector<litert::compiler::Op> ops;
+    absl::flat_hash_map<int, bool> composite_support;
+    size_t op_idx = 0;
+    LiteRtParamIndex ref_idx = 0;
+    LiteRtParamIndex num_refs = 0;
+    bool op_checked = false;
+  };
+
+  // Attempts to push a traversal frame for `subgraph_index`. Returns
+  // `std::nullopt` when a new frame was pushed, or a boolean when validation
+  // resolved immediately via cycle detection, depth bound, or memoized cache.
+  litert::Expected<std::optional<bool>> TryEnterSubgraph(
+      LiteRtParamIndex subgraph_index, std::vector<SubgraphFrame>& stack,
+      absl::flat_hash_set<LiteRtParamIndex>& visiting,
+      std::string* offload_reason, bool& depth_limit_exceeded) {
+    if (visiting.contains(subgraph_index)) {
+      if (offload_reason != nullptr) {
+        *offload_reason = absl::StrCat("Referenced subgraph ", subgraph_index,
+                                       " contains a cycle.");
+      }
+      return std::optional<bool>(false);
+    }
+    if (const auto it = cache_.find(subgraph_index); it != cache_.end()) {
+      if (!it->second.supported && offload_reason != nullptr) {
+        *offload_reason = it->second.reason;
+      }
+      return std::optional<bool>(it->second.supported);
+    }
+    if (stack.size() >= kMaxCalleeNestingDepth) {
+      depth_limit_exceeded = true;
+      if (offload_reason != nullptr) {
+        *offload_reason =
+            absl::StrCat("Referenced subgraph ", subgraph_index,
+                         " exceeds maximum callee nesting depth (",
+                         kMaxCalleeNestingDepth, ").");
+      }
+      return std::optional<bool>(false);
+    }
+
+    LiteRtSubgraph callee_subgraph = nullptr;
+    LITERT_RETURN_IF_ERROR(
+        ctx_->get_model_subgraph(model_, subgraph_index, &callee_subgraph));
+
+    SubgraphFrame frame;
+    frame.subgraph_index = subgraph_index;
+    litert::compiler::Subgraph callee_graph(ctx_, callee_subgraph);
+    frame.ops = callee_graph.Ops();
+    if (enable_input_validation_) {
+      frame.composite_support =
+          ValidateCompositeOpsBatch(frame.ops, adapter_, serialized_options_);
+    }
+    visiting.insert(subgraph_index);
+    stack.push_back(std::move(frame));
+    return std::optional<bool>(std::nullopt);
+  }
+
+  // Checks non-callee support for a single op inside a helper subgraph.
+  bool ValidateCalleeOpSupport(const SubgraphFrame& frame, size_t op_idx,
+                               std::string& failure_reason) const {
+    const litert::compiler::Op& callee_op = frame.ops[op_idx];
+    if (callee_op.Code() == kLiteRtOpCodeShloComposite) {
+      bool is_supported = false;
+      if (enable_input_validation_) {
+        const auto it = frame.composite_support.find(static_cast<int>(op_idx));
+        is_supported = it != frame.composite_support.end() && it->second;
+      } else {
+        is_supported = google_tensor::IsShloCompositeOpSupported(callee_op);
+      }
+      if (!is_supported) {
+        failure_reason =
+            absl::StrCat("Referenced subgraph ", frame.subgraph_index,
+                         " contains unsupported composite op.");
+        return false;
+      }
+      if (google_tensor::GetFilterOutcome(callee_op, callee_op_filters_) !=
+          google_tensor::FilterOutcome::kRunOnTpu) {
+        failure_reason =
+            absl::StrCat("Referenced subgraph ", frame.subgraph_index,
+                         " contains op excluded by op filter.");
+        return false;
+      }
+      return true;
+    }
+
+    std::string op_reason;
+    const bool is_aot = adapter_ != nullptr && adapter_->IsAot();
+    if (!google_tensor::IsOpSupported(callee_op, callee_op_filters_, is_aot,
+                                      op_filters_path_, &op_reason)) {
+      failure_reason = absl::StrCat(
+          "Referenced subgraph ", frame.subgraph_index,
+          " contains unsupported op (",
+          litert::GetOpCodeStringView(callee_op.Code()), "): ", op_reason);
+      return false;
+    }
+    return true;
+  }
+
+  litert::Expected<bool> ValidateSubgraphIterative(
+      LiteRtParamIndex root_subgraph_index, std::string* offload_reason) {
+    std::vector<SubgraphFrame> stack;
+    absl::flat_hash_set<LiteRtParamIndex> visiting;
+    bool depth_limit_exceeded = false;
+
+    const auto fail_and_unwind = [&](std::string reason) {
+      if (!depth_limit_exceeded) {
+        for (const SubgraphFrame& frame : stack) {
+          cache_[frame.subgraph_index] = {/*supported=*/false, reason};
+        }
+      }
+      if (offload_reason != nullptr) {
+        *offload_reason = std::move(reason);
+      }
+      return false;
+    };
+
+    std::string entry_reason;
+    LITERT_ASSIGN_OR_RETURN(
+        std::optional<bool> root_done,
+        TryEnterSubgraph(root_subgraph_index, stack, visiting, &entry_reason,
+                         depth_limit_exceeded));
+    if (root_done.has_value()) {
+      if (!*root_done && offload_reason != nullptr) {
+        *offload_reason = std::move(entry_reason);
+      }
+      return *root_done;
+    }
+
+    while (!stack.empty()) {
+      SubgraphFrame& frame = stack.back();
+      if (frame.op_idx >= frame.ops.size()) {
+        cache_[frame.subgraph_index] = {/*supported=*/true, ""};
+        visiting.erase(frame.subgraph_index);
+        stack.pop_back();
+        continue;
+      }
+
+      const litert::compiler::Op& callee_op = frame.ops[frame.op_idx];
+      if (!frame.op_checked) {
+        frame.op_checked = true;
+        std::string failure_reason;
+        if (!ValidateCalleeOpSupport(frame, frame.op_idx, failure_reason)) {
+          return fail_and_unwind(std::move(failure_reason));
+        }
+        if (callee_op.Code() == kLiteRtOpCodeShloComposite) {
+          ++frame.op_idx;
+          frame.op_checked = false;
+          continue;
+        }
+        LITERT_RETURN_IF_ERROR(
+            ctx_->get_num_op_subgraph_refs(callee_op.Get(), &frame.num_refs));
+        frame.ref_idx = 0;
+      }
+
+      if (frame.ref_idx < frame.num_refs) {
+        LiteRtParamIndex nested_index = 0;
+        LITERT_RETURN_IF_ERROR(ctx_->get_op_subgraph_ref(
+            callee_op.Get(), frame.ref_idx, &nested_index));
+        ++frame.ref_idx;
+
+        std::string nested_reason;
+        LITERT_ASSIGN_OR_RETURN(
+            std::optional<bool> child_done,
+            TryEnterSubgraph(nested_index, stack, visiting, &nested_reason,
+                             depth_limit_exceeded));
+        if (child_done.has_value() && !*child_done) {
+          return fail_and_unwind(std::move(nested_reason));
+        }
+        continue;
+      }
+
+      ++frame.op_idx;
+      frame.op_checked = false;
+    }
+
+    return true;
+  }
+
+  const LiteRtCompilerContext* ctx_;
+  LiteRtModel model_;
+  OpFilters callee_op_filters_;
+  absl::string_view op_filters_path_;
+  litert::google_tensor::Adapter* adapter_;
+  absl::string_view serialized_options_;
+  bool enable_input_validation_;
+  absl::flat_hash_map<LiteRtParamIndex, CalleeSupportResult> cache_;
+};
+
+}  // namespace
+
+namespace google_tensor {
+
+litert::Expected<bool> ValidateOpCalleesWithContextForTest(
+    const LiteRtCompilerContext* ctx, LiteRtModel model, LiteRtOp op,
+    std::string* offload_reason) {
+  CalleeSubgraphValidator validator(ctx, model, OpFilters{}, "",
+                                    /*adapter=*/nullptr, "",
+                                    /*enable_input_validation=*/false);
+  return validator.ValidateOpCallees(op, offload_reason);
+}
+
+}  // namespace google_tensor
+
+namespace {
+
+LiteRtStatus PartitionSubgraphOps(LiteRtCompilerPlugin compiler_plugin,
+                                  const char* soc_model, LiteRtModel model,
+                                  LiteRtSubgraph subgraph,
+                                  LiteRtOpList selected_ops) {
   auto google_tensor_options_expected = GetGoogleTensorOptions(compiler_plugin);
   if (!google_tensor_options_expected) {
     LITERT_LOG(LITERT_ERROR, "Failed to get GoogleTensorOptions: %s",
@@ -1277,6 +1694,11 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
     }
   }
 
+  CalleeSubgraphValidator callee_validator(
+      compiler_plugin->ctx(), model, op_filters,
+      google_tensor_options.op_filters_proto(), adapter, serialized_options,
+      enable_input_validation);
+
   std::vector<OffloadedOpDiagnostic> offloaded_ops;
   for (int i = 0; i < ops.size(); ++i) {
     const litert::compiler::Op& op = ops[i];
@@ -1309,8 +1731,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
     } else if (use_static_fallback) {
       std::string offload_reason;
       if (!google_tensor::IsOpSupported(
-              op, op_filters, google_tensor_options.op_filters_proto(),
-              &offload_reason)) {
+              op, op_filters, adapter->IsAot(),
+              google_tensor_options.op_filters_proto(), &offload_reason)) {
         offloaded_ops.push_back({i, op.Code(), std::move(offload_reason)});
         continue;
       }
@@ -1325,6 +1747,18 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
       }
     }
 
+    if (op.Code() != kLiteRtOpCodeShloComposite) {
+      std::string callee_offload_reason;
+      LITERT_ASSIGN_OR_RETURN(
+          const bool callees_supported,
+          callee_validator.ValidateOpCallees(op.Get(), &callee_offload_reason));
+      if (!callees_supported) {
+        offloaded_ops.push_back(
+            {i, op.Code(), std::move(callee_offload_reason)});
+        continue;
+      }
+    }
+
     LITERT_RETURN_IF_ERROR(
         compiler_plugin->ctx()->push_op(selected_ops, op.Get(), 0));
   }
@@ -1334,10 +1768,42 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   return kLiteRtStatusOk;
 }
 
-void MakeUniqueSignatureKeysPerSubgraph(LiteRtModelT* model,
-                                        size_t num_subgraphs,
+}  // namespace
+
+LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
+                                           const char* soc_model,
+                                           LiteRtSubgraph subgraph,
+                                           LiteRtOpList selected_ops) {
+  if (compiler_plugin == nullptr || subgraph == nullptr ||
+      selected_ops == nullptr) {
+    LITERT_LOG(LITERT_ERROR, "%s",
+               "compiler_plugin, subgraph, or selected_ops is nullptr");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  return PartitionSubgraphOps(compiler_plugin, soc_model, /*model=*/nullptr,
+                              subgraph, selected_ops);
+}
+
+LiteRtStatus LiteRtCompilerPluginPartitionV2(
+    LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
+    LiteRtModel model, LiteRtParamIndex subgraph_index,
+    LiteRtOpList selected_ops) {
+  if (compiler_plugin == nullptr || model == nullptr ||
+      selected_ops == nullptr) {
+    LITERT_LOG(LITERT_ERROR, "%s",
+               "compiler_plugin, model, or selected_ops is nullptr");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  LiteRtSubgraph subgraph = nullptr;
+  LITERT_RETURN_IF_ERROR(compiler_plugin->ctx()->get_model_subgraph(
+      model, subgraph_index, &subgraph));
+  return PartitionSubgraphOps(compiler_plugin, soc_model, model, subgraph,
+                              selected_ops);
+}
+
+void MakeUniqueSignatureKeysPerSubgraph(size_t num_entry_subgraphs,
                                         char** signature_keys) {
-  for (size_t i = 0; i < num_subgraphs; ++i) {
+  for (size_t i = 0; i < num_entry_subgraphs; ++i) {
     signature_keys[i] = strdup(absl::StrCat("subgraph_", i, "_fn").c_str());
   }
 }
@@ -1398,27 +1864,28 @@ litert::Expected<std::string> CompileModelBuffer(
   return std::string(compiled_code_data[0], compiled_code_sizes[0]);
 }
 
-// Compiles each partition subgraph individually for multi-subgraph On-Device
-// Compilation (ODC), populating one standalone compiled module per partition.
+// Compiles each entry partition subgraph (with any reachable non-composite
+// helper subgraphs) individually for multi-subgraph On-Device Compilation
+// (ODC), populating one standalone compiled module per entry partition.
 // TODO(b/462579220): Compile all subgraphs in a single call once the ODC
 // backend supports multi-subgraph models natively.
 LiteRtStatus CompilePartitionsOdc(litert::compiler::Model& model,
+                                  size_t num_entry_subgraphs,
                                   absl::string_view options_str,
                                   litert::google_tensor::Adapter& adapter,
                                   LiteRtCompiledResult* compiled_result) {
-  const size_t num_partitions = model.NumSubgraphs();
   const auto& src_op_codes = litert::internal::GetTflOpCodes(*model.Get());
   auto result = std::make_unique<LiteRtCompiledResultT>();
   result->one_byte_code_per_call = true;
-  result->byte_codes.reserve(num_partitions);
-  result->per_op_data.reserve(num_partitions);
+  result->byte_codes.reserve(num_entry_subgraphs);
+  result->per_op_data.reserve(num_entry_subgraphs);
 
-  for (size_t i = 0; i < num_partitions; ++i) {
-    LITERT_ASSIGN_OR_RETURN(auto subgraph, model.Subgraph(i));
+  for (size_t i = 0; i < num_entry_subgraphs; ++i) {
     std::string signature_key = absl::StrCat("subgraph_", i, "_fn");
     LITERT_ASSIGN_OR_RETURN(
         auto serialized_subgraph,
-        SerializeSubgraph(subgraph.Get(), signature_key, src_op_codes));
+        SerializeEntrySubgraphWithHelpers(*model.Get(), i, signature_key,
+                                          src_op_codes));
     const absl::string_view model_buffer(
         reinterpret_cast<const char*>(serialized_subgraph.Data()),
         serialized_subgraph.Size());
@@ -1435,15 +1902,27 @@ LiteRtStatus CompilePartitionsOdc(litert::compiler::Model& model,
 
 }  // namespace
 
-LiteRtStatus LiteRtCompilerPluginCompile(
+LiteRtStatus LiteRtCompilerPluginCompileV2(
     LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
-    LiteRtModel partitions, LiteRtCompiledResult* compiled_result) {
+    LiteRtModel partitions, LiteRtParamIndex num_entry_subgraphs,
+    LiteRtCompiledResult* compiled_result) {
   if (compiler_plugin == nullptr || partitions == nullptr ||
       compiled_result == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   litert::compiler::Model model(compiler_plugin->ctx(), partitions);
-  const auto num_partitions = model.NumSubgraphs();
+  const size_t num_partitions = model.NumSubgraphs();
+  if (num_partitions == 0) {
+    LITERT_LOG(LITERT_ERROR,
+               "No subgraphs selected for GoogleTensor compilation.");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (num_entry_subgraphs == 0 || num_entry_subgraphs > num_partitions) {
+    LITERT_LOG(LITERT_ERROR,
+               "Invalid num_entry_subgraphs (%zu) for %zu total subgraphs.",
+               num_entry_subgraphs, num_partitions);
+    return kLiteRtStatusErrorInvalidArgument;
+  }
 
   LITERT_ASSIGN_OR_RETURN(auto adapter, compiler_plugin->GetAdapter());
   if (adapter->IsAot()) {
@@ -1460,14 +1939,9 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   }
 
   LITERT_LOG(LITERT_INFO,
-             "Starting GoogleTensor Compilation for %d subgraphs, soc_model=%s",
-             num_partitions, soc_model);
-
-  if (num_partitions == 0) {
-    LITERT_LOG(LITERT_ERROR,
-               "No subgraphs selected for GoogleTensor compilation.");
-    return kLiteRtStatusErrorInvalidArgument;
-  }
+             "Starting GoogleTensor Compilation for %zu entry subgraphs "
+             "(%zu total subgraphs), soc_model=%s",
+             num_entry_subgraphs, num_partitions, soc_model);
 
   LITERT_ASSIGN_OR_RETURN(GoogleTensorOptions google_tensor_options,
                           GetGoogleTensorOptions(compiler_plugin));
@@ -1480,14 +1954,18 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     return kLiteRtStatusErrorRuntimeFailure;
   }
 
-  // Keep single-subgraph ODC on the standard C API serialization path below to
-  // avoid cloning tensors/weights and preserve original FlatBuffer metadata.
-  if (!adapter->IsAot() && num_partitions > 1) {
-    return CompilePartitionsOdc(model, google_tensor_options_str, *adapter,
+  // Keep single-entry-subgraph ODC on the standard C API serialization path
+  // below to avoid cloning tensors/weights and preserve original FlatBuffer
+  // metadata (including any bundled private helper subgraphs).
+  if (!adapter->IsAot() && num_entry_subgraphs > 1) {
+    return CompilePartitionsOdc(model, num_entry_subgraphs,
+                                google_tensor_options_str, *adapter,
                                 compiled_result);
   }
 
-  // Serialize model.
+  // Serialize model. Only entry subgraphs [0, num_entry_subgraphs) receive
+  // SignatureDefs; private helper subgraphs [num_entry_subgraphs,
+  // num_partitions) keep nullptr signature keys.
   LITERT_LOG(LITERT_INFO, "%s", "Serializing model");
   litert::OwningBufferRef buf;
   auto [data, size, offset] = buf.GetWeak();
@@ -1503,7 +1981,7 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     FreeSignatureKeys(num_partitions, signatures);
   };
 
-  MakeUniqueSignatureKeysPerSubgraph(model.Get(), num_partitions, signatures);
+  MakeUniqueSignatureKeysPerSubgraph(num_entry_subgraphs, signatures);
   LITERT_RETURN_IF_ERROR(
       compiler_plugin->ctx()->serialize_model_with_signatures(
           partitions, &data, &size, &offset, false, signatures, num_partitions,
@@ -1526,13 +2004,26 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   // Append the CustomOp TFLite file as the bytecode.
   result->byte_codes.push_back(std::move(compiled_bytecode));
 
-  // Append signature names as per_op_data.
-  for (auto i = 0; i < num_partitions; ++i) {
+  // Append signature names for entry subgraphs only as per_op_data.
+  result->per_op_data.reserve(num_entry_subgraphs);
+  for (size_t i = 0; i < num_entry_subgraphs; ++i) {
     result->per_op_data.push_back(signatures[i]);
   }
 
   *compiled_result = result.release();
   return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtCompilerPluginCompile(
+    LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
+    LiteRtModel partitions, LiteRtCompiledResult* compiled_result) {
+  if (compiler_plugin == nullptr || partitions == nullptr ||
+      compiled_result == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  litert::compiler::Model model(compiler_plugin->ctx(), partitions);
+  return LiteRtCompilerPluginCompileV2(compiler_plugin, soc_model, partitions,
+                                       model.NumSubgraphs(), compiled_result);
 }
 
 LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
@@ -1558,7 +2049,7 @@ static const LiteRtCompilerPluginInterface_V1
             {
                 .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
                 .major_version = 1,
-                .minor_version = 0,
+                .minor_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR,
                 .reserved = 0,
             },
         .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
@@ -1586,6 +2077,8 @@ static const LiteRtCompilerPluginInterface_V1
         .get_compiled_result_handle = nullptr,
         .check_compiler_compatibility =
             LiteRtCompilerPluginCheckCompilerCompatibility,
+        .compiler_plugin_partition_v2 = LiteRtCompilerPluginPartitionV2,
+        .compiler_plugin_compile_v2 = LiteRtCompilerPluginCompileV2,
     };
 
 }  // namespace
