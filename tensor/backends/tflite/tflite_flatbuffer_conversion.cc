@@ -908,12 +908,20 @@ absl::Status ModelFactory::WriteBufferData(std::ofstream& output_file) {
     LockedBufferSpan<const char> data = buffer.get()->Lock().As<const char>();
     output_file.seekp(build_info.serialization_offset);
     output_file.write(data.data(), data.size());
+    if (!output_file) {
+      return absl::InternalError(
+          "Failed to write tensor buffer data to output file.");
+    }
   }
   // Extend the file to make sure that the last tensor buffer has at least
   // `kFbTailPadding` extra bytes.
   output_file.seekp(0, std::ios_base::end);
   const char extra_bytes[kFbTailPadding] = {};
   output_file.write(extra_bytes, kFbTailPadding);
+  if (!output_file) {
+    return absl::InternalError(
+        "Failed to write flatbuffer tail padding to output file.");
+  }
   return absl::OkStatus();
 }
 
@@ -1101,7 +1109,15 @@ absl::Status ModelFactory::Save(absl::string_view path) {
   }
   output_file.write(reinterpret_cast<char*>(fbb.GetBufferPointer()),
                     fbb.GetSize());
+  if (!output_file) {
+    return absl::InternalError("Failed to write flatbuffer header.");
+  }
   LRT_TENSOR_RETURN_IF_ERROR(WriteBufferData(output_file));
+  output_file.flush();
+  output_file.close();
+  if (!output_file) {
+    return absl::InternalError("Failed to finalize output file.");
+  }
   return absl::OkStatus();
 }
 

@@ -18,6 +18,8 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <ios>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -4140,6 +4142,40 @@ TEST(SerializationTest, AddSubgraphRestoresParentRequestedOutputs) {
               ElementsAre("nested_out"));
   EXPECT_THAT(TensorNames(*outer_sg, *outer_sg->outputs()),
               ElementsAre("e", "d"));
+}
+
+TEST(SerializationTest, WriteBufferDataPropagatesStreamFailure) {
+  class TestModelFactory : public ModelFactory {
+   public:
+    using ModelFactory::WriteBufferData;
+  };
+
+  TensorTf a({.name = "a",
+              .type = Type::kFP32,
+              .shape = {2},
+              .buffer = std::vector<float>{1.0f, 2.0f}});
+  TestModelFactory factory;
+  ASSERT_THAT(factory.AddSubgraph({a}), IsOk());
+
+  std::ofstream bad_stream;
+  bad_stream.setstate(std::ios::badbit);
+  const absl::Status status = factory.WriteBufferData(bad_stream);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+}
+
+TEST(SerializationTest, SaveReturnsErrorWhenWriteFails) {
+  // On Linux, /dev/full opens cleanly and fails writes with ENOSPC.
+  if (!std::ofstream("/dev/full", std::ios::binary | std::ios::trunc)
+           .is_open()) {
+    GTEST_SKIP() << "/dev/full is not available in this environment.";
+  }
+
+  TensorTf a({.name = "a",
+              .type = Type::kFP32,
+              .shape = {4},
+              .buffer = std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f}});
+  const absl::Status status = Save({a}, "/dev/full");
+  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
 }
 
 }  // namespace
