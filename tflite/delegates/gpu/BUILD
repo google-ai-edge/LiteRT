@@ -203,6 +203,7 @@ objc_library(
         "//tflite/delegates/gpu/metal:buffer_convert",
         "//tflite/delegates/gpu/metal:common",
         "//tflite/delegates/gpu/metal:inference_context",
+        "//tflite/delegates/gpu/metal:metal_device",
         "//tflite/delegates/gpu/metal:metal_spatial_tensor",
         "//tflite/kernels:kernel_util",
         "@com_google_absl//absl/container:flat_hash_set",
