@@ -246,6 +246,23 @@ absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
 absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
                                                   const int input_seq_len,
                                                   const int kv_cache_len) {
+  if (input_seq_len <= 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "CreateGemma4Inputs needs at least 1 input token, got ", input_seq_len));
+  }
+  if (kv_cache_len < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "CreateGemma4Inputs got a negative KV cache length: ", kv_cache_len));
+  }
+  // The prefill is the pass without past tokens, whatever its length: a
+  // 1-token prompt still needs the constant RoPE tables and masks.
+  const bool is_prefill = kv_cache_len == 0;
+  if (!is_prefill && input_seq_len != 1) {
+    return absl::UnimplementedError(absl::StrCat(
+        "CreateGemma4Inputs only supports decoding 1 token after past tokens, "
+        "got ",
+        input_seq_len, " tokens after ", kv_cache_len));
+  }
   LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
                               CheckedPerLayerInputsDim(config));
   const int batch_size = 1;
@@ -256,7 +273,7 @@ absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
        .type = Type::kFP32,
        .shape = {batch_size, input_seq_len, config.embed_dim}});
 
-  if (input_seq_len > 1) {
+  if (is_prefill) {
     std::tie(inputs.rope_global_cos, inputs.rope_global_sin) =
         RopeCosSin(input_seq_len, config.global_key_size,
                    config.global_base_frequency, config.global_rope_proportion);
@@ -340,6 +357,9 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     const GemmaEmbeddingTable& emb_per_layer_table,
     PrefillTiming& prefill_timing) {
   TRACE_EVENT(kTensorApiCategory, "Prefill");
+  if (input_tokens.empty()) {
+    return absl::InvalidArgumentError("The prefill needs at least 1 token.");
+  }
   Timer::LapScope lap_scope = prefill_timing.prefill.Lap();
 
   // `Lookup` writes the rows with the width of the table: a table narrower than

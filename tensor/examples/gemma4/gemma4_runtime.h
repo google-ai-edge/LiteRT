@@ -141,6 +141,11 @@ struct CompiledRunners {
 // Creates the graph inputs for a sequence of `input_seq_len` tokens and a KV
 // cache holding `kv_cache_len` tokens.
 //
+// `kv_cache_len == 0` is the prefill (including 1-token prompts), whose RoPE
+// tables and attention masks are constants. Otherwise it's a decode step,
+// which only supports `input_seq_len == 1` and whose RoPE tables and masks are
+// set at every step. `input_seq_len` must be positive.
+//
 // The KV caches of the local sliding window layers (and their attention mask)
 // only hold the last `sliding_window_size - 1` of these tokens, see
 // `Config::KvCacheLen`.
@@ -306,6 +311,10 @@ absl::Status Generate(
   std::vector<int32_t> input_tokens =
       tokenizer.Encode(prompt, /*add_bos=*/true);
   TRACE_EVENT_END(kTensorApiCategory);
+  // `Encode` returns no token at all (not even BOS) when it fails.
+  if (input_tokens.empty()) {
+    return absl::InvalidArgumentError("Failed to tokenize the prompt.");
+  }
   int seq_len = static_cast<int>(input_tokens.size());
 
   if (verbose) {
@@ -335,12 +344,10 @@ absl::Status Generate(
 
   std::cout << prompt << std::flush;
 
-  if (seq_len > 0) {
-    prefill_timing.prefill.SetCountPerLap(seq_len);
-    ABSL_LOG(INFO) << "Prefill " << seq_len << " tokens in "
-                   << prefill_timing.prefill.Duration();
-    ABSL_LOG(INFO) << prefill_timing.Stats();
-  }
+  prefill_timing.prefill.SetCountPerLap(seq_len);
+  ABSL_LOG(INFO) << "Prefill " << seq_len << " tokens in "
+                 << prefill_timing.prefill.Duration();
+  ABSL_LOG(INFO) << prefill_timing.Stats();
 
   if (!options.ignore_eos && IsStopToken(current_token)) {
     if (verbose) {
