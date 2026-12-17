@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <tuple>
 #include <variant>
@@ -767,38 +768,48 @@ std::vector<uint8_t> FloatVectorToBytes(const std::vector<float>& values) {
   return std::vector<uint8_t>(begin, begin + values.size() * sizeof(float));
 }
 
-TEST_F(ConvertElementwiseTest, ConstantInput1DOutputUsesBhwcNotLinear) {
-  // 1D tensors map their sole dimension to batch B (with C = 1), so a 1D
-  // constant [4] added to [1] -> [4] must be folded as Tensor<BHWC>(4,1,1,1)
-  // rather than Tensor<Linear>(4) (which indexes C).
-  std::vector<float> const_data = {0.0f, 1.0f, 2.0f, 3.0f};
-  std::vector<uint8_t> const_bytes = FloatVectorToBytes(const_data);
+class BatchBroadcastElementwiseTest : public ConvertElementwiseTest {
+ protected:
+  void ExpectBatchBroadcastConstant(const std::vector<int>& runtime_shape,
+                                    const std::vector<int>& constant_shape,
+                                    const ::ml_drift::BHWDC& expected_shape) {
+    std::vector<float> data(expected_shape.DimensionsProduct());
+    std::iota(data.begin(), data.end(), 0.0f);
+    const auto const_bytes = FloatVectorToBytes(data);
+    SingleOpInterpreterBuilder model(kTfLiteBuiltinAdd);
+    model.AddInput(kTfLiteFloat32, runtime_shape);
+    model.AddConstInput(kTfLiteFloat32, constant_shape, const_bytes);
+    model.AddOutput(kTfLiteFloat32, constant_shape);
+    model.SetParameters(calloc(1, sizeof(TfLiteAddParams)));
 
-  SingleOpInterpreterBuilder model(kTfLiteBuiltinAdd);
-  model.AddInput(kTfLiteFloat32, {1});
-  model.AddConstInput(kTfLiteFloat32, {4}, const_bytes);
-  model.AddOutput(kTfLiteFloat32, {4});
-  model.SetParameters(calloc(1, sizeof(TfLiteAddParams)));
+    const auto* ir_model = GetIrModelFromBuilder(model);
+    ASSERT_TRUE(ir_model);
+    ASSERT_EQ(ir_model->ops().size(), 1);
+    const auto* add = ir_model->op(0);
+    EXPECT_EQ(add->name, "add");
+    const auto* attr =
+        std::any_cast<::ml_drift::ElementwiseAttributes>(&add->attr);
+    ASSERT_TRUE(attr);
+    const auto* tensor = std::get_if<
+        ::ml_drift::Tensor<::ml_drift::BHWDC, ::ml_drift::DataType::kFloat32>>(
+        &attr->param);
+    ASSERT_NE(tensor, nullptr);
+    EXPECT_EQ(tensor->shape, expected_shape);
+    EXPECT_EQ(tensor->data, data);
+  }
+};
 
-  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
-  ASSERT_TRUE(ir_model);
-  ASSERT_EQ(ir_model->ops().size(), 1);
-  const ::ml_drift::ir::IrOp* op = ir_model->op(0);
-  EXPECT_EQ(op->name, "add");
+TEST_F(BatchBroadcastElementwiseTest, ConstantInput1DOutputUsesBatchAxis) {
+  ExpectBatchBroadcastConstant({1}, {4}, ::ml_drift::BHWDC(4, 1, 1, 1, 1));
+}
 
-  const auto* attr =
-      std::any_cast<::ml_drift::ElementwiseAttributes>(&op->attr);
-  ASSERT_TRUE(attr);
-  const bool is_linear = std::holds_alternative<
-      ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
-      attr->param);
-  EXPECT_FALSE(is_linear);
-  const auto* t = std::get_if<
-      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
-      &attr->param);
-  ASSERT_TRUE(t);
-  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 1));
-  EXPECT_EQ(t->data, const_data);
+TEST_F(BatchBroadcastElementwiseTest, RowBroadcastOverConstantBatch) {
+  ExpectBatchBroadcastConstant({1, 16}, {85, 16},
+                               ::ml_drift::BHWDC(85, 1, 1, 1, 16));
+}
+
+TEST_F(BatchBroadcastElementwiseTest, ScalarBroadcastOverConstantBatch) {
+  ExpectBatchBroadcastConstant({}, {4}, ::ml_drift::BHWDC(4, 1, 1, 1, 1));
 }
 
 TEST_F(ConvertElementwiseTest, ConstantInput2DSameRankMatchesOutputLayout) {
