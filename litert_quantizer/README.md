@@ -544,6 +544,7 @@ for ways to deploy a quantized LiteRT model.
 |PACK             |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |PAD              |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |PADV2            |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
+|REDUCE_MAX       |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |REDUCE_MIN       |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |RELU             |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |RESHAPE          |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
