@@ -120,6 +120,7 @@ cc_library(
     deps = [
         ":dump",
         ":outstream",
+        ":strip_quantization",
         ":tool_display",
         "//litert/c:litert_common",
         "//litert/c:litert_environment",
@@ -167,6 +168,7 @@ cc_test(
         ":apply_plugin_runtimecapi",
         ":outstream",
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
         "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_model",
@@ -181,6 +183,48 @@ cc_test(
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/strings:string_view",
     ] + gtest_main_no_heapcheck_deps(),
+)
+
+cc_library(
+    name = "strip_quantization",
+    srcs = ["strip_quantization.cc"],
+    hdrs = ["strip_quantization.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/core/model",
+        "//litert/core/model:buffer_manager",
+        "//litert/core/model:litert_to_flatbuffer",
+        "//litert/core/util:flatbuffer_tools",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "strip_quantization_test",
+    srcs = ["strip_quantization_test.cc"],
+    deps = [
+        ":strip_quantization",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/core/model:model_serialize",
+        "//litert/core/util:flatbuffer_tools",
+        "//litert/test:matchers",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 litert_bin(

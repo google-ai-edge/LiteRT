@@ -88,6 +88,8 @@ ApplyPluginRun::Ptr ParseFlags() {
     res->subgraphs.insert(subgraph_idx);
   }
 
+  res->strip_quantization = absl::GetFlag(FLAGS_strip_quant);
+
   return res;
 }
 
