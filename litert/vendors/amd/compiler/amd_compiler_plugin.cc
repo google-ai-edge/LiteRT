@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -166,6 +167,15 @@ LiteRtStatus AmdPartition(LiteRtCompilerPlugin plugin, const char*, LiteRtSubgra
       if (ctx->push_op(selected_ops, op, /*partition_index=*/0) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
+    } else if (const char* log = amd::GetEnv("AMD_LOG_UNSUPPORTED"); log && *log == '1') {
+      LiteRtOpCode code = kLiteRtOpCodeTflCustom;
+      ctx->get_op_code(op, &code);
+      const char* name = "";
+      if (code == kLiteRtOpCodeShloComposite && LITERT_ABI_HAS_API(ctx, 1, get_shlo_composite_op_name)) {
+        if (ctx->get_shlo_composite_op_name(op, &name) != kLiteRtStatusOk || !name) name = "";
+      }
+      std::fprintf(stderr, "[amd-litert] op %d (code %d %s) is not supported\n", static_cast<int>(i),
+                   static_cast<int>(code), name);
     }
   }
   return kLiteRtStatusOk;
