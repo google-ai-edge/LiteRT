@@ -1111,6 +1111,8 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
     }
     case kLiteRtOpCodeTflPad:
     case kLiteRtOpCodeTflPadv2: {
+      if (p.code == kLiteRtOpCodeTflPadv2 && input->shape.size() > 5)
+        return reject("PADV2 input rank exceeds supported limit");
       if (in.size() != (p.code == kLiteRtOpCodeTflPadv2 ? 3 : 2) ||
           !constant_ints(1) || !SameQuant(*input, *output) ||
           p.parameters.size() != input->shape.size() * 2 ||

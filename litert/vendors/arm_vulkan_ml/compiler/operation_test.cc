@@ -994,6 +994,42 @@ TEST(OperationTest, Padv2RejectsInvalidInt64Paddings) {
   }
 }
 
+TEST(OperationTest, Padv2RejectsRank6Input) {
+  for (auto type : {tflite::TensorType_INT8, tflite::TensorType_INT16,
+                    tflite::TensorType_FLOAT32}) {
+    for (auto padding_type : {tflite::TensorType_INT32,
+                              tflite::TensorType_INT64}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(static_cast<int>(padding_type));
+      OpFixture f(tflite::BuiltinOperator_PADV2);
+      const int input = f.Tensor(type, {1, 1, 1, 1, 2, 3}, .125f, 0);
+      const int paddings = padding_type == tflite::TensorType_INT32
+                               ? f.Constant<int32_t>(
+                                     padding_type, {6, 2},
+                                     {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1})
+                               : f.Constant<int64_t>(
+                                     padding_type, {6, 2},
+                                     {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1});
+      const int fill = type == tflite::TensorType_INT8
+                           ? f.Constant<int8_t>(type, {}, {5}, .125f, 0)
+                       : type == tflite::TensorType_INT16
+                           ? f.Constant<int16_t>(type, {}, {5}, .125f, 0)
+                           : f.Constant<float>(type, {}, {2.5f});
+      const int output = f.Tensor(type, {1, 1, 1, 1, 3, 4}, .125f, 0);
+      f.op->inputs = {input, paddings, fill};
+      f.op->outputs = {output};
+      f.graph->inputs = {input};
+      f.graph->outputs = {output};
+      auto model = f.Load();
+      ASSERT_TRUE(model);
+      auto subgraph = model->Subgraph(0);
+      ASSERT_TRUE(subgraph);
+      std::string reason;
+      EXPECT_FALSE(AnalyzeOperation(subgraph->Ops()[0], reason)) << reason;
+    }
+  }
+}
+
 TEST(OperationTest,
      FloatAndQuantizedConvolutionsAndDepthwiseConvolutionsCompileAndValidate) {
   // FP32 CONV_2D VALID with trailing crop + RELU6.

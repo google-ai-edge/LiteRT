@@ -561,6 +561,7 @@ std::shared_ptr<PortablePlan> AnalyzePortableOperation(const Op& op,
       return reject("SOFTMAX requires finite positive beta");
     }
   } else if (code == kLiteRtOpCodeTflPadv2) {
+    if (rank > 5) return reject("PADV2 input rank exceeds supported limit");
     if (in.size() != 3 || !ints(1, p->parameters) ||
         p->parameters.size() != 2 * rank) {
       return reject("PADV2 requires constant padding");
