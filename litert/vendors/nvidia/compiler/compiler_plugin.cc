@@ -97,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 70;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 71;
 
 enum class PartitionPolicy {
   kDefault,
@@ -907,6 +907,8 @@ std::string BuildCompilerSdkVersion() {
       // =0: decline shared-KV odml.rope sites instead of fusing them into the
       // CUDA qkv_norm_rope plugin.
       "LITERT_NVIDIA_TENSORRT_FUSE_SHARED_KV_HEADS",
+      // =0: keep per-channel INT8 SwiGLU unfused from grouped GEMVs.
+      "LITERT_NVIDIA_TENSORRT_FUSE_INT8_SWIGLU",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

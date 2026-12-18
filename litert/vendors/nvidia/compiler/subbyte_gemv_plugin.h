@@ -82,13 +82,21 @@ namespace litert::nvidia {
 // scale_block == 0): store FP32 output without BF16 rounding and/or read FP32
 // per-channel scales instead of BF16 scales. Each field is serialized only
 // when set so default engines serialize unchanged.
+//
+// `gate_first` and `gate_size` (one-row per-channel INT8 SiLU GEMV only):
+// rows [gate_first, gate_first + gate_size) are the gate and the next
+// gate_size rows the up projection of a SwiGLU. Output 0 is the gated values
+// [..., gate_size] BF16, and when rows > 2 * gate_size output 1 is the plain
+// rows [..., rows - 2 * gate_size] BF16 in their order. Both fields are
+// serialized only when gate_size != 0.
 nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     int32_t bit_width, int32_t rows, int32_t columns, int32_t gate = 0,
     bool gemm = false, int64_t weight_offset = 0, int64_t holder_granule = 0,
     int32_t scale_block = 0, int64_t scale_offset = -1, float norm_eps = -1.0f,
     float norm_multiplier = 1.0f, bool row_positions = false,
     bool int8_blockwise = false, bool slot_rows = false,
-    bool output_fp32 = false, bool scales_fp32 = false) noexcept;
+    bool output_fp32 = false, bool scales_fp32 = false, int32_t gate_first = 0,
+    int32_t gate_size = 0) noexcept;
 
 // The plugin a batched decode engine's merged projection runs for a GEMV
 // plugin of this file, over the rows of every slot with each row's bits the

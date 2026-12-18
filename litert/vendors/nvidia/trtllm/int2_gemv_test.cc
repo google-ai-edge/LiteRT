@@ -3032,6 +3032,203 @@ TEST(Int2GemvTest, PlainPerChannelGemvFp32OutputAndScalesMatchBitForBit) {
   }
 }
 
+TEST(Int2GemvTest, Int8SwigluGemvMatchesPlainBitsAndHostSilu) {
+  struct Case {
+    int input_size;
+    int rows;
+    int gate_first;
+    int gate_size;
+  };
+  const std::vector<Case> kCases = {
+      {2048, 1280, 0, 512},   {2048, 1280, 256, 512}, {2048, 1024, 0, 512},
+      {2048, 1283, 129, 512}, {4096, 1280, 0, 512},   {512, 400, 16, 128},
+  };
+  auto bf16_ulp_diff = [](uint16_t a, uint16_t b) -> int32_t {
+    const auto ord = [](uint16_t bits) -> int32_t {
+      const int32_t s = static_cast<int32_t>(bits);
+      return (bits & 0x8000u) ? (0x8000 - (s & 0x7fff)) : (0x8000 + s);
+    };
+    return std::abs(ord(a) - ord(b));
+  };
+
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "I=" << c.input_size << " rows=" << c.rows
+                 << " gate_first=" << c.gate_first
+                 << " gate_size=" << c.gate_size);
+    ASSERT_TRUE(LiteRtNvidiaInt8SwigluGemvSupports(c.input_size, c.rows,
+                                                   c.gate_first, c.gate_size));
+    const int plain_rows = c.rows - 2 * c.gate_size;
+    const size_t w_bytes = static_cast<size_t>(c.rows) * c.input_size;
+
+    std::vector<uint16_t> h_x(c.input_size);
+    for (int k = 0; k < c.input_size; ++k) {
+      const float v =
+          -1.25f + 0.0625f * static_cast<float>((k * 17 + 5) % 41);
+      h_x[k] = FloatToBf16Bits(v);
+    }
+    std::vector<uint8_t> h_w(w_bytes);
+    for (size_t i = 0; i < w_bytes; ++i) {
+      h_w[i] = static_cast<uint8_t>((i * 61 + 29) & 0xffu);
+    }
+    std::vector<uint16_t> h_s(c.rows);
+    for (int r = 0; r < c.rows; ++r) {
+      const float s = 0.0025f + 0.00037f * static_cast<float>(r % 19);
+      h_s[r] = FloatToBf16Bits(s);
+    }
+
+    auto d_x = AllocateCuda(static_cast<size_t>(c.input_size) * 2);
+    auto d_w = AllocateCuda(w_bytes);
+    auto d_s = AllocateCuda(static_cast<size_t>(c.rows) * 2);
+    auto d_gated = AllocateCuda(static_cast<size_t>(c.gate_size) * 2);
+    auto d_plain = plain_rows > 0
+                       ? AllocateCuda(static_cast<size_t>(plain_rows) * 2)
+                       : AllocateCuda(2);
+    auto d_ref_bf16 = AllocateCuda(static_cast<size_t>(c.rows) * 2);
+    auto d_ref_bf16_opb8 = AllocateCuda(static_cast<size_t>(c.rows) * 2);
+    auto d_ref_f32 = AllocateCuda(static_cast<size_t>(c.rows) * sizeof(float));
+
+    ASSERT_EQ(cudaMemcpy(d_x.get(), h_x.data(), h_x.size() * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_w.get(), h_w.data(), w_bytes, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_s.get(), h_s.data(), h_s.size() * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    void* plain_ptr = plain_rows > 0 ? d_plain.get() : nullptr;
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                  d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  d_gated.get(), plain_ptr, c.input_size, c.rows, c.gate_first,
+                  c.gate_size, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
+                  d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  d_ref_bf16.get(), /*bit_width=*/8, /*rows=*/1, c.input_size,
+                  c.rows, nullptr),
+              cudaSuccess);
+    LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(8);
+    const cudaError_t opb8_status =
+        LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
+            d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+            d_ref_bf16_opb8.get(), /*bit_width=*/8, /*rows=*/1, c.input_size,
+            c.rows, nullptr);
+    LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(0);
+    ASSERT_EQ(opb8_status, cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx(
+                  d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  nullptr, 0.0f, 1.0f, d_ref_f32.get(), /*bit_width=*/8,
+                  /*rows=*/1, c.input_size, c.rows, /*output_fp32=*/1,
+                  /*scales_fp32=*/0, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint16_t> got_gated(c.gate_size);
+    std::vector<uint16_t> got_plain(plain_rows);
+    std::vector<uint16_t> ref_bf16(c.rows);
+    std::vector<uint16_t> ref_bf16_opb8(c.rows);
+    std::vector<float> ref_f32(c.rows);
+    ASSERT_EQ(cudaMemcpy(got_gated.data(), d_gated.get(), got_gated.size() * 2,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    if (plain_rows > 0) {
+      ASSERT_EQ(cudaMemcpy(got_plain.data(), d_plain.get(),
+                           got_plain.size() * 2, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+    ASSERT_EQ(cudaMemcpy(ref_bf16.data(), d_ref_bf16.get(), ref_bf16.size() * 2,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(ref_bf16_opb8.data(), d_ref_bf16_opb8.get(),
+                         ref_bf16_opb8.size() * 2, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(ref_f32.data(), d_ref_f32.get(),
+                         ref_f32.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    int plain_idx = 0;
+    for (int r = 0; r < c.rows; ++r) {
+      if (r >= c.gate_first && r < c.gate_first + 2 * c.gate_size) continue;
+      EXPECT_EQ(got_plain[plain_idx], ref_bf16[r]) << "plain r=" << r;
+      EXPECT_EQ(got_plain[plain_idx], ref_bf16_opb8[r]) << "opb8 r=" << r;
+      ++plain_idx;
+    }
+    EXPECT_EQ(plain_idx, plain_rows);
+
+    int exact = 0;
+    for (int n = 0; n < c.gate_size; ++n) {
+      const float g = ref_f32[c.gate_first + n];
+      const float u = ref_f32[c.gate_first + c.gate_size + n];
+      const float host_val = g / (1.0f + std::exp(-g)) * u;
+      const uint16_t want = FloatToBf16Bits(host_val);
+      EXPECT_LE(bf16_ulp_diff(got_gated[n], want), 1) << "gated n=" << n;
+      if (got_gated[n] == want) ++exact;
+    }
+    EXPECT_GE(exact * 100, c.gate_size * 99);
+
+    // Second launch gives bit-identical results.
+    ASSERT_EQ(cudaMemset(d_gated.get(), 0, got_gated.size() * 2), cudaSuccess);
+    if (plain_rows > 0) {
+      ASSERT_EQ(cudaMemset(d_plain.get(), 0, got_plain.size() * 2),
+                cudaSuccess);
+    }
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                  d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  d_gated.get(), plain_ptr, c.input_size, c.rows, c.gate_first,
+                  c.gate_size, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> got_gated2(c.gate_size);
+    ASSERT_EQ(cudaMemcpy(got_gated2.data(), d_gated.get(),
+                         got_gated2.size() * 2, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(got_gated2, got_gated);
+    if (plain_rows > 0) {
+      std::vector<uint16_t> got_plain2(plain_rows);
+      ASSERT_EQ(cudaMemcpy(got_plain2.data(), d_plain.get(),
+                           got_plain2.size() * 2, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(got_plain2, got_plain);
+    }
+  }
+
+  // Unsupported shapes rejected by Supports and launcher.
+  EXPECT_FALSE(LiteRtNvidiaInt8SwigluGemvSupports(2048, 384, 0, 128));
+  EXPECT_FALSE(LiteRtNvidiaInt8SwigluGemvSupports(2048, 2049, 0, 512));
+  EXPECT_FALSE(LiteRtNvidiaInt8SwigluGemvSupports(2048, 1024, 1, 512));
+  EXPECT_FALSE(LiteRtNvidiaInt8SwigluGemvSupports(2056, 1280, 0, 512));
+  auto d_dummy = AllocateCuda(64);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                d_dummy.get(), static_cast<const uint8_t*>(d_dummy.get()),
+                d_dummy.get(), d_dummy.get(), d_dummy.get(), 2048, 384, 0, 128,
+                nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                d_dummy.get(), static_cast<const uint8_t*>(d_dummy.get()),
+                d_dummy.get(), d_dummy.get(), d_dummy.get(), 2048, 2049, 0, 512,
+                nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                d_dummy.get(), static_cast<const uint8_t*>(d_dummy.get()),
+                d_dummy.get(), d_dummy.get(), d_dummy.get(), 2048, 1024, 1, 512,
+                nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                d_dummy.get(), static_cast<const uint8_t*>(d_dummy.get()),
+                d_dummy.get(), d_dummy.get(), d_dummy.get(), 2056, 1280, 0, 512,
+                nullptr),
+            cudaErrorInvalidValue);
+  // Null plain rejected when rows > 2 * gate_size.
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                d_dummy.get(), static_cast<const uint8_t*>(d_dummy.get()),
+                d_dummy.get(), d_dummy.get(), nullptr, 2048, 1280, 0, 512,
+                nullptr),
+            cudaErrorInvalidValue);
+}
+
 TEST(Int2GemvTest, GroupGemvDynamicInt8Fp32OutputMatchesPreRoundingBitForBit) {
   // Verifies LiteRtNvidiaSubbyteGemvGroupMember::output_fp32 == 1 produces
   // FP32 outputs bitwise equal to EvalGroupGemvDynamicInt8HostFp32 (the exact

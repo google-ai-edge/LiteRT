@@ -1980,6 +1980,278 @@ TEST(SubbyteGemvPluginTest, Fp32OutputAndScalesFieldsAndNumerics) {
   cudaFree(d_ref);
 }
 
+TEST(SubbyteGemvPluginTest, RangedInt8SwigluFieldsValidationAndNumerics) {
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaSubbyteGemv", "1", ""));
+  ASSERT_NE(creator, nullptr);
+  auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  auto build_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneBuild*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  };
+
+  // Unranged plugin serializes no gate_first or gate_size fields.
+  {
+    std::unique_ptr<nvinfer1::IPluginV3> plain(
+        CreateSubbyteGemvPlugin(/*bit_width=*/8, /*rows=*/1280,
+                                /*columns=*/2048));
+    ASSERT_NE(plain, nullptr);
+    const auto* fields = runtime_of(plain.get())->getFieldsToSerialize();
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->nbFields, 13);
+    for (int32_t i = 0; i < fields->nbFields; ++i) {
+      EXPECT_STRNE(fields->fields[i].name, "gate_first");
+      EXPECT_STRNE(fields->fields[i].name, "gate_size");
+    }
+  }
+
+  // Ranged plugin with plain rows: 2 outputs, 15 serialized fields, creator
+  // round-trip, and null SlotRowsTwin.
+  {
+    std::unique_ptr<nvinfer1::IPluginV3> ranged(CreateSubbyteGemvPlugin(
+        /*bit_width=*/8, /*rows=*/1280, /*columns=*/2048,
+        /*gate=*/kLiteRtNvidiaGemmGateSilu, /*gemm=*/false, 0, 0, 0, -1, -1.0f,
+        1.0f, false, false, false, false, false, /*gate_first=*/256,
+        /*gate_size=*/512));
+    ASSERT_NE(ranged, nullptr);
+    EXPECT_EQ(build_of(ranged.get())->getNbOutputs(), 2);
+    EXPECT_EQ(SubbyteGemvSlotRowsPlugin(*ranged), nullptr);
+    const auto* fields = runtime_of(ranged.get())->getFieldsToSerialize();
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->nbFields, 15);
+    bool saw_first = false;
+    bool saw_size = false;
+    for (int32_t i = 0; i < fields->nbFields; ++i) {
+      if (std::strcmp(fields->fields[i].name, "gate_first") == 0) {
+        saw_first = true;
+      }
+      if (std::strcmp(fields->fields[i].name, "gate_size") == 0) {
+        saw_size = true;
+      }
+    }
+    EXPECT_TRUE(saw_first);
+    EXPECT_TRUE(saw_size);
+
+    std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+        "restored_ranged", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(build_of(restored.get())->getNbOutputs(), 2);
+    EXPECT_EQ(runtime_of(restored.get())->getFieldsToSerialize()->nbFields, 15);
+  }
+
+  // Ranged plugin with rows == 2 * gate_size: 1 output.
+  {
+    std::unique_ptr<nvinfer1::IPluginV3> one_out(CreateSubbyteGemvPlugin(
+        /*bit_width=*/8, /*rows=*/1024, /*columns=*/2048,
+        /*gate=*/kLiteRtNvidiaGemmGateSilu, /*gemm=*/false, 0, 0, 0, -1, -1.0f,
+        1.0f, false, false, false, false, false, /*gate_first=*/0,
+        /*gate_size=*/512));
+    ASSERT_NE(one_out, nullptr);
+    EXPECT_EQ(build_of(one_out.get())->getNbOutputs(), 1);
+  }
+
+  // Rejections listed in §3.8.
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/4, 1280, 2048, kLiteRtNvidiaGemmGateSilu, false,
+                0, 0, 0, -1, -1.0f, 1.0f, false, false, false, false, false, 0,
+                512),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, 1280, 2048, kLiteRtNvidiaGemmGateSilu,
+                /*gemm=*/true, 0, 0, 0, -1, -1.0f, 1.0f, false, false, false,
+                false, false, 0, 512),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, 1280, 2048, kLiteRtNvidiaGemmGateSilu, false,
+                0, 0, /*scale_block=*/32, -1, -1.0f, 1.0f, false, false, false,
+                false, false, 0, 512),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, 1280, 2048, kLiteRtNvidiaGemmGateGeluTanh,
+                false, 0, 0, 0, -1, -1.0f, 1.0f, false, false, false, false,
+                false, 0, 512),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, 1280, 2048, kLiteRtNvidiaGemmGateSilu, false,
+                0, 0, 0, -1, /*norm_eps=*/1e-6f, 1.0f, false, false, false,
+                false, false, 0, 512),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, 1024, 2048, kLiteRtNvidiaGemmGateSilu, false,
+                0, 0, 0, -1, -1.0f, 1.0f, false, false, false, false, false,
+                /*gate_first=*/1, /*gate_size=*/512),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, 1280, 2048, 0, false, 0, 0, 0, -1, -1.0f, 1.0f,
+                false, false, false, false, false, /*gate_first=*/16,
+                /*gate_size=*/0),
+            nullptr);
+
+  // Build and execute 2-output and 1-output ranged plugins; outputs match
+  // LiteRtNvidiaLaunchBf16Int8SwigluGemv bit for bit.
+  struct RunCase {
+    int32_t rows;
+    int32_t columns;
+    int32_t gate_first;
+    int32_t gate_size;
+  };
+  for (const RunCase& c : {RunCase{640, 512, 128, 256},
+                           RunCase{512, 512, 0, 256}}) {
+    const int32_t plain_rows = c.rows - 2 * c.gate_size;
+    std::vector<uint16_t> act(c.columns);
+    for (int32_t k = 0; k < c.columns; ++k) {
+      act[k] = FloatToBf16Bits(-0.8f + 0.05f * static_cast<int>(k % 33));
+    }
+    std::vector<uint8_t> weights(static_cast<size_t>(c.rows) * c.columns);
+    for (size_t i = 0; i < weights.size(); ++i) {
+      weights[i] = static_cast<uint8_t>((i * 59 + 13) & 0xffu);
+    }
+    std::vector<uint16_t> scales(c.rows);
+    for (int32_t r = 0; r < c.rows; ++r) {
+      scales[r] = FloatToBf16Bits(0.004f + 0.0005f * static_cast<int>(r % 13));
+    }
+
+    TestLogger logger;
+    std::unique_ptr<nvinfer1::IBuilder> builder(
+        nvinfer1::createInferBuilder(logger));
+    ASSERT_NE(builder, nullptr);
+    std::unique_ptr<nvinfer1::INetworkDefinition> network(
+        builder->createNetworkV2(/*flags=*/0));
+    ASSERT_NE(network, nullptr);
+    auto* act_in = network->addInput("x", nvinfer1::DataType::kBF16,
+                                     nvinfer1::Dims{3, {1, 1, c.columns}});
+    auto* w_layer = network->addConstant(
+        nvinfer1::Dims{1, {static_cast<int32_t>(weights.size())}},
+        nvinfer1::Weights{nvinfer1::DataType::kINT8, weights.data(),
+                          static_cast<int64_t>(weights.size())});
+    auto* s_layer = network->addConstant(
+        nvinfer1::Dims{1, {c.rows}},
+        nvinfer1::Weights{nvinfer1::DataType::kBF16, scales.data(), c.rows});
+    ASSERT_NE(act_in, nullptr);
+    ASSERT_NE(w_layer, nullptr);
+    ASSERT_NE(s_layer, nullptr);
+
+    std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateSubbyteGemvPlugin(
+        /*bit_width=*/8, c.rows, c.columns, kLiteRtNvidiaGemmGateSilu,
+        /*gemm=*/false, 0, 0, 0, -1, -1.0f, 1.0f, false, false, false, false,
+        false, c.gate_first, c.gate_size));
+    ASSERT_NE(plugin, nullptr);
+    nvinfer1::ITensor* inputs[] = {act_in, w_layer->getOutput(0),
+                                   s_layer->getOutput(0)};
+    auto* layer =
+        tensorrt_rtx_1_5_0_99::AddPluginV3(*network, inputs, 3, *plugin);
+    ASSERT_NE(layer, nullptr);
+    ASSERT_EQ(layer->getNbOutputs(), plain_rows > 0 ? 2 : 1);
+    auto* out0 = layer->getOutput(0);
+    ASSERT_NE(out0, nullptr);
+    EXPECT_EQ(out0->getDimensions().d[2], c.gate_size);
+    out0->setName("gated");
+    network->markOutput(*out0);
+    if (plain_rows > 0) {
+      auto* out1 = layer->getOutput(1);
+      ASSERT_NE(out1, nullptr);
+      EXPECT_EQ(out1->getDimensions().d[2], plain_rows);
+      out1->setName("plain");
+      network->markOutput(*out1);
+    }
+
+    std::unique_ptr<nvinfer1::IBuilderConfig> config(
+        builder->createBuilderConfig());
+    std::unique_ptr<nvinfer1::IHostMemory> serialized(
+        builder->buildSerializedNetwork(*network, *config));
+    ASSERT_NE(serialized, nullptr);
+    network.reset();
+    plugin.reset();
+
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(serialized->data(), serialized->size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+
+    void* d_x = nullptr;
+    void* d_w = nullptr;
+    void* d_s = nullptr;
+    void* d_gated = nullptr;
+    void* d_plain = nullptr;
+    void* d_ref_gated = nullptr;
+    void* d_ref_plain = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_x, act.size() * 2), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_w, weights.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_s, scales.size() * 2), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_gated, static_cast<size_t>(c.gate_size) * 2),
+              cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ref_gated, static_cast<size_t>(c.gate_size) * 2),
+              cudaSuccess);
+    if (plain_rows > 0) {
+      ASSERT_EQ(cudaMalloc(&d_plain, static_cast<size_t>(plain_rows) * 2),
+                cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_ref_plain, static_cast<size_t>(plain_rows) * 2),
+                cudaSuccess);
+    }
+    ASSERT_EQ(
+        cudaMemcpy(d_x, act.data(), act.size() * 2, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_w, weights.data(), weights.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_s, scales.data(), scales.size() * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(context->setTensorAddress("x", d_x));
+    ASSERT_TRUE(context->setTensorAddress("gated", d_gated));
+    if (plain_rows > 0) {
+      ASSERT_TRUE(context->setTensorAddress("plain", d_plain));
+    }
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(context->enqueueV3(stream));
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                  d_x, static_cast<const uint8_t*>(d_w), d_s, d_ref_gated,
+                  d_ref_plain, c.columns, c.rows, c.gate_first, c.gate_size,
+                  stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    std::vector<uint16_t> got_g(c.gate_size);
+    std::vector<uint16_t> ref_g(c.gate_size);
+    ASSERT_EQ(cudaMemcpy(got_g.data(), d_gated, got_g.size() * 2,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(ref_g.data(), d_ref_gated, ref_g.size() * 2,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(got_g, ref_g);
+    if (plain_rows > 0) {
+      std::vector<uint16_t> got_p(plain_rows);
+      std::vector<uint16_t> ref_p(plain_rows);
+      ASSERT_EQ(cudaMemcpy(got_p.data(), d_plain, got_p.size() * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(ref_p.data(), d_ref_plain, ref_p.size() * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(got_p, ref_p);
+    }
+
+    cudaStreamDestroy(stream);
+    cudaFree(d_x);
+    cudaFree(d_w);
+    cudaFree(d_s);
+    cudaFree(d_gated);
+    cudaFree(d_ref_gated);
+    if (d_plain != nullptr) cudaFree(d_plain);
+    if (d_ref_plain != nullptr) cudaFree(d_ref_plain);
+  }
+}
+
 TEST(RotatedLinearGroupPluginTest, OutputFp32FieldRoundTripAndValidation) {
   auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
       getPluginRegistry()->getCreator("LiteRtNvidiaRotatedLinearGroup", "1",

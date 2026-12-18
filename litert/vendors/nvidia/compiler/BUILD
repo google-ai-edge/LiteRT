@@ -359,6 +359,40 @@ cc_test(
     ],
 )
 
+# Pure host matcher for per-channel INT8 SwiGLU subgraphs fused into
+# LiteRtNvidiaSubbyteGemv, without TensorRT or CUDA.
+cc_library(
+    name = "int8_swiglu_match",
+    hdrs = ["int8_swiglu_match.h"],
+    deps = [
+        ":hc_inject_norm_match",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+    ],
+)
+
+cc_test(
+    name = "int8_swiglu_match_test",
+    srcs = ["int8_swiglu_match_test.cc"],
+    deps = [
+        ":int8_swiglu_match",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
 [
     cc_test(
         name = "hc_inject_norm_graph" + suffix + "_test",
@@ -1787,6 +1821,7 @@ cc_library(
         ":hc_inject_norm_match",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
+        ":int8_swiglu_match",
         ":kronecker_rotation_plugin",
         ":lut_linear_plugin",
         ":moe_ext_op",

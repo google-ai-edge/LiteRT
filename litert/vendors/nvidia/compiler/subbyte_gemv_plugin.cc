@@ -98,7 +98,12 @@ constexpr char kSlotRowsField[] = "slot_rows";
 // FP32 per-channel scales.
 constexpr char kOutputFp32Field[] = "output_fp32";
 constexpr char kScalesFp32Field[] = "scales_fp32";
-constexpr int kFields = 16;
+// Written only when gate_size != 0 (one-row per-channel INT8 SiLU GEMV):
+// rows [gate_first, gate_first + 2 * gate_size) feed output 0 as SwiGLU and
+// any other rows feed output 1 plain.
+constexpr char kGateFirstField[] = "gate_first";
+constexpr char kGateSizeField[] = "gate_size";
+constexpr int kFields = 18;
 
 // The activation rows [..., columns] of a descriptor, or 0.
 int64_t ActivationRows(const nvinfer1::Dims& dims, int32_t columns) {
@@ -127,7 +132,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                     int64_t scale_offset, float norm_eps, float norm_multiplier,
                     int32_t row_positions, int32_t int8_blockwise,
                     int32_t slot_rows = 0, int32_t output_fp32 = 0,
-                    int32_t scales_fp32 = 0) noexcept
+                    int32_t scales_fp32 = 0, int32_t gate_first = 0,
+                    int32_t gate_size = 0) noexcept
       : bit_width_(bit_width),
         rows_(rows),
         columns_(columns),
@@ -144,6 +150,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         slot_rows_(slot_rows),
         output_fp32_(output_fp32),
         scales_fp32_(scales_fp32),
+        gate_first_(gate_first),
+        gate_size_(gate_size),
         fields_{},
         field_collection_{0, fields_.data()} {
     int32_t n = 0;
@@ -182,6 +190,12 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
       fields_[n++] = {kScalesFp32Field, &scales_fp32_,
                       nvinfer1::PluginFieldType::kINT32, 1};
     }
+    if (gate_size_ != 0) {
+      fields_[n++] = {kGateFirstField, &gate_first_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+      fields_[n++] = {kGateSizeField, &gate_size_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+    }
     field_collection_ = {n, fields_.data()};
   }
 
@@ -199,9 +213,9 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
   }
 
   // This plugin for slot rows (kSlotRowsField), or null when it is not a
-  // blockwise GEMV.
+  // blockwise GEMV or takes one row only.
   nvinfer1::IPluginV3* SlotRowsTwin() const noexcept {
-    if (gemm_ != 0) return nullptr;
+    if (gemm_ != 0 || gate_size_ != 0) return nullptr;
     // The per-channel kernel (int2_gemv.cu) keeps every row's sums in the
     // order of a row alone at any row count: the plugin itself.
     if (scale_block_ == 0) {
@@ -209,13 +223,13 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
           bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
           holder_granule_, scale_block_, scale_offset_, norm_eps_,
           norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_,
-          output_fp32_, scales_fp32_);
+          output_fp32_, scales_fp32_, gate_first_, gate_size_);
     }
     return new (std::nothrow) SubbyteGemvPlugin(
         bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
         holder_granule_, scale_block_, scale_offset_, norm_eps_,
         norm_multiplier_, row_positions_, int8_blockwise_, /*slot_rows=*/1,
-        output_fp32_, scales_fp32_);
+        output_fp32_, scales_fp32_, gate_first_, gate_size_);
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
@@ -223,7 +237,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
         holder_granule_, scale_block_, scale_offset_, norm_eps_,
         norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_,
-        output_fp32_, scales_fp32_);
+        output_fp32_, scales_fp32_, gate_first_, gate_size_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -234,28 +248,31 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     return kPluginNamespace;
   }
 
-  int32_t getNbOutputs() const noexcept override { return 1; }
+  int32_t getNbOutputs() const noexcept override { return OutputCount(); }
 
   int32_t getOutputDataTypes(nvinfer1::DataType* output_types,
                              int32_t num_outputs,
                              const nvinfer1::DataType* input_types,
                              int32_t num_inputs) const noexcept override {
     if (output_types == nullptr || input_types == nullptr ||
-        num_inputs != InputCount() || num_outputs != 1) {
+        num_inputs != InputCount() || num_outputs != OutputCount()) {
       return 1;
     }
     for (int32_t i = 0; i < num_inputs; ++i) {
       if (input_types[i] != InputType(i)) return 1;
     }
-    output_types[0] = OutputType();
+    for (int32_t o = 0; o < num_outputs; ++o) {
+      output_types[o] = OutputType();
+    }
     return 0;
   }
 
   bool supportsFormatCombination(
       int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
       int32_t num_inputs, int32_t num_outputs) noexcept override {
-    if (in_out == nullptr || num_inputs != InputCount() || num_outputs != 1 ||
-        position < 0 || position > num_inputs) {
+    if (in_out == nullptr || num_inputs != InputCount() ||
+        num_outputs != OutputCount() || position < 0 ||
+        position >= num_inputs + num_outputs) {
       return false;
     }
     const nvinfer1::DataType type =
@@ -271,13 +288,17 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
       nvinfer1::IExprBuilder& expr_builder) noexcept override {
     static_cast<void>(shape_inputs);
     if (inputs == nullptr || outputs == nullptr || num_inputs != InputCount() ||
-        num_shape_inputs != 0 || num_outputs != 1 || inputs[0].nbDims < 1) {
+        num_shape_inputs != 0 || num_outputs != OutputCount() ||
+        inputs[0].nbDims < 1) {
       return 1;
     }
-    outputs[0] = inputs[0];
-    outputs[0].d[outputs[0].nbDims - 1] =
-        expr_builder.constant(OutputChannels());
-    return outputs[0].d[outputs[0].nbDims - 1] != nullptr ? 0 : 1;
+    const int last = inputs[0].nbDims - 1;
+    for (int32_t o = 0; o < num_outputs; ++o) {
+      outputs[o] = inputs[0];
+      outputs[o].d[last] = expr_builder.constant(OutputChannels(o));
+      if (outputs[o].d[last] == nullptr) return 1;
+    }
+    return 0;
   }
 
   int32_t configurePlugin(const nvinfer1::DynamicPluginTensorDesc* inputs,
@@ -285,7 +306,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                           const nvinfer1::DynamicPluginTensorDesc* outputs,
                           int32_t num_outputs) noexcept override {
     return inputs != nullptr && outputs != nullptr &&
-                   num_inputs == InputCount() && num_outputs == 1
+                   num_inputs == InputCount() && num_outputs == OutputCount()
                ? 0
                : 1;
   }
@@ -295,7 +316,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                         const nvinfer1::PluginTensorDesc* outputs,
                         int32_t num_outputs) noexcept override {
     return inputs != nullptr && outputs != nullptr &&
-                   num_inputs == InputCount() && num_outputs == 1
+                   num_inputs == InputCount() && num_outputs == OutputCount()
                ? 0
                : 1;
   }
@@ -305,7 +326,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                           const nvinfer1::DynamicPluginTensorDesc* outputs,
                           int32_t num_outputs) const noexcept override {
     static_cast<void>(outputs);
-    if (inputs == nullptr || num_inputs != InputCount() || num_outputs != 1) {
+    if (inputs == nullptr || num_inputs != InputCount() ||
+        num_outputs != OutputCount()) {
       return 0;
     }
     if (gemm_ == 0) {
@@ -350,6 +372,13 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
       // The weights or scales input does not hold this plugin's.
     } else if (gemm_ == 0) {
       if (rows < 1 || rows > kLiteRtNvidiaSubbyteGemvMaxRows) {
+      } else if (gate_size_ != 0) {
+        status = rows == 1
+                     ? LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+                           inputs[0], weights, scales, outputs[0],
+                           OutputCount() == 2 ? outputs[1] : nullptr, columns_,
+                           rows_, gate_first_, gate_size_, stream)
+                     : cudaErrorInvalidValue;
       } else if (scale_block_ != 0 && slot_rows_ != 0) {
         status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
             inputs[0], weights, scales, norm_scale, norm_eps_, norm_multiplier_,
@@ -423,8 +452,18 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
   }
 
  private:
-  // With a gate the weights hold the gate and the up projection.
-  int32_t OutputChannels() const noexcept {
+  int32_t OutputCount() const noexcept {
+    if (gate_size_ == 0) return 1;
+    return rows_ > 2 * gate_size_ ? 2 : 1;
+  }
+
+  // With a ranged gate, output 0 is gate_size_ gated channels and output 1 is
+  // the remaining plain channels; with a whole-weight gate the weights hold
+  // the gate and the up projection.
+  int32_t OutputChannels(int32_t output_index = 0) const noexcept {
+    if (gate_size_ != 0) {
+      return output_index == 0 ? gate_size_ : rows_ - 2 * gate_size_;
+    }
     return gate_ != 0 ? rows_ / 2 : rows_;
   }
 
@@ -600,6 +639,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
   int32_t slot_rows_;       // 1: each row is its own sequence (kSlotRowsField)
   int32_t output_fp32_;     // 1: FP32 output (kOutputFp32Field)
   int32_t scales_fp32_;     // 1: FP32 per-channel scales (kScalesFp32Field)
+  int32_t gate_first_;      // ranged gate's first weight row (kGateFirstField)
+  int32_t gate_size_;       // 0: no ranged gate (kGateSizeField)
   std::array<nvinfer1::PluginField, kFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -628,7 +669,9 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
               1},
              {kSlotRowsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
              {kOutputFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-             {kScalesFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32,
+             {kScalesFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kGateFirstField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kGateSizeField, nullptr, nvinfer1::PluginFieldType::kINT32,
               1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
@@ -657,6 +700,8 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t slot_rows = 0;
     int32_t output_fp32 = 0;
     int32_t scales_fp32 = 0;
+    int32_t gate_first = 0;
+    int32_t gate_size = 0;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
       if (field.name == nullptr || field.data == nullptr ||
@@ -709,6 +754,10 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         output_fp32 = value;
       } else if (std::strcmp(field.name, kScalesFp32Field) == 0) {
         scales_fp32 = value;
+      } else if (std::strcmp(field.name, kGateFirstField) == 0) {
+        gate_first = value;
+      } else if (std::strcmp(field.name, kGateSizeField) == 0) {
+        gate_size = value;
       }
     }
     if ((gemm != 0 && gemm != 1) ||
@@ -723,7 +772,7 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         bit_width, rows, columns, gate, gemm != 0, weight_offset,
         holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
         row_positions != 0, int8_blockwise != 0, slot_rows != 0,
-        output_fp32 != 0, scales_fp32 != 0);
+        output_fp32 != 0, scales_fp32 != 0, gate_first, gate_size);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -2173,7 +2222,18 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     int64_t weight_offset, int64_t holder_granule, int32_t scale_block,
     int64_t scale_offset, float norm_eps, float norm_multiplier,
     bool row_positions, bool int8_blockwise, bool slot_rows, bool output_fp32,
-    bool scales_fp32) noexcept {
+    bool scales_fp32, int32_t gate_first, int32_t gate_size) noexcept {
+  if (gate_size < 0 || gate_first < 0 || (gate_size == 0 && gate_first != 0)) {
+    return nullptr;
+  }
+  if (gate_size > 0 &&
+      (bit_width != 8 || gemm || scale_block != 0 ||
+       gate != kLiteRtNvidiaGemmGateSilu || norm_eps >= 0.0f || row_positions ||
+       slot_rows || output_fp32 || scales_fp32 ||
+       !LiteRtNvidiaInt8SwigluGemvSupports(columns, rows, gate_first,
+                                           gate_size))) {
+    return nullptr;
+  }
   // Slot rows run the blockwise GEMV only (each row's own bits).
   if (slot_rows && (gemm || scale_block == 0)) {
     return nullptr;
@@ -2190,8 +2250,8 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
   if (row_positions && (!gemm || bit_width == 8)) {
     return nullptr;
   }
-  // INT8 weights are per-channel and un-gated.
-  if (bit_width == 8 && (gate != 0 || scale_block != 0)) {
+  // INT8 weights are per-channel and un-gated unless using a ranged SwiGLU.
+  if (bit_width == 8 && (scale_block != 0 || (gate != 0 && gate_size == 0))) {
     return nullptr;
   }
   // A fused norm needs INT4 weights (the blockwise kernels, or the
@@ -2219,11 +2279,12 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
                              weight_offset < 0 || weight_offset % 16 != 0)) {
     return nullptr;
   }
-  // A gate needs the GEMM or the blockwise GEMV, which has a gate mode.
-  if (gate != 0 && ((!gemm && scale_block == 0) || rows % 2 != 0 ||
-                    (gate != kLiteRtNvidiaGemmGateGeluTanh &&
-                     gate != kLiteRtNvidiaGemmGateGeluErf &&
-                     gate != kLiteRtNvidiaGemmGateSilu))) {
+  // A whole-weight gate needs the GEMM or the blockwise GEMV.
+  if (gate != 0 && gate_size == 0 &&
+      ((!gemm && scale_block == 0) || rows % 2 != 0 ||
+       (gate != kLiteRtNvidiaGemmGateGeluTanh &&
+        gate != kLiteRtNvidiaGemmGateGeluErf &&
+        gate != kLiteRtNvidiaGemmGateSilu))) {
     return nullptr;
   }
   if (gemm) {
@@ -2240,7 +2301,8 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
       bit_width, rows, columns, gate, gemm ? 1 : 0, weight_offset,
       holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
       row_positions ? 1 : 0, int8_blockwise && gemm && scale_block != 0 ? 1 : 0,
-      slot_rows ? 1 : 0, output_fp32 ? 1 : 0, scales_fp32 ? 1 : 0);
+      slot_rows ? 1 : 0, output_fp32 ? 1 : 0, scales_fp32 ? 1 : 0, gate_first,
+      gate_size);
 }
 
 nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(

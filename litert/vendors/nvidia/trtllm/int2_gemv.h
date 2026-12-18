@@ -253,4 +253,25 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedGroupInline(
 // variable (default off).
 extern "C" void LiteRtNvidiaSetRotatedGroupInlineForTest(int32_t enabled);
 
+// One BF16 activation row [input_size] times per-channel INT8 weights
+// [rows, input_size] (BF16 scales [rows]) of which rows
+// [gate_first, gate_first + gate_size) are the gate projection and the next
+// gate_size rows the up projection of a SwiGLU:
+//   gated[n] = bf16(silu(y[gate_first + n]) * y[gate_first + gate_size + n])
+//   plain[j] = bf16(y[r_j]) for the other rows r_0 < r_1 < .. in order
+// silu(x) = x / (1 + exp(-x)). y[r] is the FP32 value that
+// LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx gives row r with
+// output_fp32 = 1: the same sums in the same order, so every plain value has
+// the bits the plain launch gives it. `plain` may be null when
+// rows == 2 * gate_size. One launch.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    void* gated, void* plain, int input_size, int rows, int gate_first,
+    int gate_size, cudaStream_t stream);
+
+// Whether LiteRtNvidiaLaunchBf16Int8SwigluGemv takes the shape.
+extern "C" bool LiteRtNvidiaInt8SwigluGemvSupports(int input_size, int rows,
+                                                   int gate_first,
+                                                   int gate_size);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT2_GEMV_H_

@@ -2444,6 +2444,130 @@ GroupMemberDesc MakeGroupMemberDesc(
   return dst;
 }
 
+struct Int8SwigluGemvArgs {
+  const __nv_bfloat16* activation;
+  const uint8_t* packed_weights;
+  const __nv_bfloat16* scales;
+  __nv_bfloat16* gated;
+  __nv_bfloat16* plain;
+  int input_size;
+  int rows;
+  int gate_first;
+  int gate_size;
+  int pre_blocks;
+  int pair_end_block;
+};
+
+// One-row per-channel INT8 GEMV fusing a ranged SiLU SwiGLU
+// [gate_first, gate_first + 2 * gate_size) -> `gated` with the remaining plain
+// rows -> `plain` in one launch. Plain CTAs call the existing 2-output
+// Bf16SubbytePerChannelGemvBody unchanged so plain rows match the plain launch
+// bit for bit; pair CTAs evaluate one gate/up pair with the body's exact FMA
+// and warp-reduction order and apply silu(g) * u in FP32 before BF16 rounding.
+template <int BlockSize>
+__global__ void Bf16Int8SwigluGemvKernel(Int8SwigluGemvArgs args) {
+  constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
+  __shared__ float warp_sums[1][2][kWarpsPerBlock];
+  const int block = static_cast<int>(blockIdx.x);
+  if (block < args.pre_blocks || block >= args.pair_end_block) {
+    const bool is_pre = block < args.pre_blocks;
+    const int first_output_channel =
+        is_pre ? block * 2
+               : args.gate_first + 2 * args.gate_size +
+                     (block - args.pair_end_block) * 2;
+    const int bound_output_size = is_pre ? args.gate_first : args.rows;
+    const int output_offset = is_pre ? 0 : -2 * args.gate_size;
+    Bf16SubbytePerChannelGemvBody<8, 1, BlockSize, false, 2, 2, false, false>(
+        args.activation, /*tile_ranges=*/nullptr, /*num_tiles=*/0,
+        args.packed_weights, args.scales, /*norm_scale=*/nullptr,
+        /*norm_eps=*/0.0f, /*norm_multiplier=*/1.0f, args.plain,
+        args.input_size, bound_output_size,
+        /*output_stride=*/args.rows - 2 * args.gate_size, output_offset,
+        first_output_channel, /*centered=*/0, /*output_fp32=*/0,
+        /*scales_fp32=*/0, warp_sums, /*warp_squares=*/nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr);
+    return;
+  }
+
+  const int pair = block - args.pre_blocks;
+  const int gate_row = args.gate_first + pair;
+  const int up_row = gate_row + args.gate_size;
+  const int lane = threadIdx.x % kWarpSize;
+  const int warp = threadIdx.x / kWarpSize;
+  const int packed_words_per_row = args.input_size / 4;
+  const auto* gate_words = reinterpret_cast<const uint32_t*>(
+      args.packed_weights + static_cast<int64_t>(gate_row) * args.input_size);
+  const auto* up_words = reinterpret_cast<const uint32_t*>(
+      args.packed_weights + static_cast<int64_t>(up_row) * args.input_size);
+
+  float gate_acc = 0.0f;
+  float up_acc = 0.0f;
+  for (int packed_word = threadIdx.x; packed_word < packed_words_per_row;
+       packed_word += BlockSize) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t gw = __ldg(&gate_words[packed_word]);
+    uint32_t uw = __ldg(&up_words[packed_word]);
+#else
+    uint32_t gw = gate_words[packed_word];
+    uint32_t uw = up_words[packed_word];
+#endif
+    const auto* act_pairs = reinterpret_cast<const __nv_bfloat162*>(
+        args.activation + static_cast<int64_t>(packed_word) * 4);
+#pragma unroll
+    for (int pair_index = 0; pair_index < 2; ++pair_index) {
+      const float2 v = __bfloat1622float2(__ldg(act_pairs + pair_index));
+      const float g0 = static_cast<float>(
+          static_cast<int>(((gw & 0xffu) ^ 0x80u) - 0x80u));
+      gw >>= 8;
+      const float g1 = static_cast<float>(
+          static_cast<int>(((gw & 0xffu) ^ 0x80u) - 0x80u));
+      gw >>= 8;
+      gate_acc = fmaf(v.x, g0, gate_acc);
+      gate_acc = fmaf(v.y, g1, gate_acc);
+
+      const float u0 = static_cast<float>(
+          static_cast<int>(((uw & 0xffu) ^ 0x80u) - 0x80u));
+      uw >>= 8;
+      const float u1 = static_cast<float>(
+          static_cast<int>(((uw & 0xffu) ^ 0x80u) - 0x80u));
+      uw >>= 8;
+      up_acc = fmaf(v.x, u0, up_acc);
+      up_acc = fmaf(v.y, u1, up_acc);
+    }
+  }
+
+#pragma unroll
+  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+    gate_acc += __shfl_down_sync(kFullWarpMask, gate_acc, offset);
+    up_acc += __shfl_down_sync(kFullWarpMask, up_acc, offset);
+  }
+  if (lane == 0) {
+    warp_sums[0][0][warp] = gate_acc;
+    warp_sums[0][1][warp] = up_acc;
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    float g_sum = 0.0f;
+    float u_sum = 0.0f;
+#pragma unroll
+    for (int source_warp = 0; source_warp < kWarpsPerBlock; ++source_warp) {
+      g_sum += warp_sums[0][0][source_warp];
+      u_sum += warp_sums[0][1][source_warp];
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float g_scale = __bfloat162float(__ldg(args.scales + gate_row));
+    const float u_scale = __bfloat162float(__ldg(args.scales + up_row));
+#else
+    const float g_scale = __bfloat162float(args.scales[gate_row]);
+    const float u_scale = __bfloat162float(args.scales[up_row]);
+#endif
+    const float g = g_sum * g_scale;
+    const float u = u_sum * u_scale;
+    args.gated[pair] = __float2bfloat16_rn(g / (1.0f + __expf(-g)) * u);
+  }
+}
+
 }  // namespace
 
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int2PerChannelGemv(
@@ -3027,4 +3151,48 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedGroupInline(
     }
   }
   return cudaSuccess;
+}
+
+extern "C" bool LiteRtNvidiaInt8SwigluGemvSupports(int input_size, int rows,
+                                                   int gate_first,
+                                                   int gate_size) {
+  return input_size > 0 && input_size % 16 == 0 && rows > 384 && rows <= 2048 &&
+         gate_size > 0 && gate_size <= rows / 2 && gate_first >= 0 &&
+         gate_first <= rows - 2 * gate_size;
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8SwigluGemv(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    void* gated, void* plain, int input_size, int rows, int gate_first,
+    int gate_size, cudaStream_t stream) {
+  if (!LiteRtNvidiaInt8SwigluGemvSupports(input_size, rows, gate_first,
+                                          gate_size) ||
+      activation == nullptr || packed_weights == nullptr || scales == nullptr ||
+      gated == nullptr || (rows > 2 * gate_size && plain == nullptr)) {
+    return cudaErrorInvalidValue;
+  }
+  const int pre_blocks = (gate_first + 1) / 2;
+  const int pair_end_block = pre_blocks + gate_size;
+  const int post_rows = rows - gate_first - 2 * gate_size;
+  const int total_blocks = pair_end_block + (post_rows + 1) / 2;
+
+  Int8SwigluGemvArgs args = {};
+  args.activation = static_cast<const __nv_bfloat16*>(activation);
+  args.packed_weights = packed_weights;
+  args.scales = static_cast<const __nv_bfloat16*>(scales);
+  args.gated = static_cast<__nv_bfloat16*>(gated);
+  args.plain = static_cast<__nv_bfloat16*>(plain);
+  args.input_size = input_size;
+  args.rows = rows;
+  args.gate_first = gate_first;
+  args.gate_size = gate_size;
+  args.pre_blocks = pre_blocks;
+  args.pair_end_block = pair_end_block;
+
+  if (input_size >= kLongInputThreshold) {
+    Bf16Int8SwigluGemvKernel<256><<<total_blocks, 256, 0, stream>>>(args);
+  } else {
+    Bf16Int8SwigluGemvKernel<128><<<total_blocks, 128, 0, stream>>>(args);
+  }
+  return cudaGetLastError();
 }

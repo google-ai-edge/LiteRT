@@ -67,6 +67,7 @@
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
+#include "litert/vendors/nvidia/compiler/int8_swiglu_match.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_op.h"
@@ -8326,12 +8327,14 @@ class TensorRtGraphBuilder {
       const std::string& output_name, int32_t gate = 0,
       absl::Span<const absl::Span<const uint8_t>> block_scales = {},
       const NormFusion* norm = nullptr, bool output_fp32 = false,
-      bool scales_fp32 = false) {
+      bool scales_fp32 = false, int32_t gate_first = 0, int32_t gate_size = 0,
+      nvinfer1::ITensor** second_output = nullptr) {
     const int64_t activation_rows = GemmRows(activation);
     const bool blockwise = info.scale_block != 0;
-    // The blockwise GEMV has a gate mode; the per-channel one needs the GEMM.
-    const bool gemm =
-        !BatchedGemvTakes(activation_rows) || (gate != 0 && !blockwise);
+    // The blockwise GEMV and ranged INT8 SwiGLU GEMV have a gate mode; a
+    // whole-weight per-channel gate needs the GEMM.
+    const bool gemm = !BatchedGemvTakes(activation_rows) ||
+                      (gate != 0 && !blockwise && gate_size == 0);
     if ((output_fp32 || scales_fp32) && (gemm || blockwise)) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "FP32 output/scales require per-channel GEMV");
@@ -8511,7 +8514,7 @@ class TensorRtGraphBuilder {
         norm != nullptr ? norm->multiplier : 1.0f, row_positions,
         /*int8_blockwise=*/gemm && info.scale_block != 0 &&
             Int8BlockwiseGemmRequested(graph_has_gated_delta_net_),
-        /*slot_rows=*/false, output_fp32, scales_fp32));
+        /*slot_rows=*/false, output_fp32, scales_fp32, gate_first, gate_size));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create CUDA subbyte GEMV plugin");
@@ -8535,6 +8538,18 @@ class TensorRtGraphBuilder {
     }
     layer->setName(KeepName(UniqueName(output_name)));
     layer->getOutput(0)->setName(KeepName(UniqueName(output_name)));
+    if (gate_size != 0 && info.rows > 2 * gate_size) {
+      if (layer->getOutput(1) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "CUDA subbyte GEMV plugin lacks its plain output");
+      }
+      layer->getOutput(1)->setName(
+          KeepName(UniqueName(output_name + "_plain")));
+      plugin_backed_tensors_.insert(layer->getOutput(1));
+      if (second_output != nullptr) {
+        *second_output = layer->getOutput(1);
+      }
+    }
     owned_plugins_.push_back(std::move(plugin));
     uses_cuda_subbyte_gemv_ = true;
     plugin_backed_tensors_.insert(layer->getOutput(0));
@@ -8898,18 +8913,106 @@ class TensorRtGraphBuilder {
       }
       group.push_back(user);
     }
-    if (group.size() <= 1) {
-      return AddCudaSubbyteGemvForSingleOp(op, activation, compute_type, norm);
-    }
-    for (const auto& member : group) {
-      if (auto plan_it = fp32_logits_plans_.find(member.Get());
-          plan_it != fp32_logits_plans_.end()) {
-        LogFp32LogitsKeptBf16(plan_it->second, "grouped in GEMV group");
-      }
-    }
     std::sort(group.begin(), group.end(), [&](const Op& a, const Op& b) {
       return op_order_[a.Get()] < op_order_[b.Get()];
     });
+    std::optional<size_t> gated_member;
+    std::optional<SiluSwigluSite> gated_site;
+    Int8SwigluGroupLayout gated_layout;
+    if (!group.empty() && group.front().Get() == op.Get() &&
+        EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_INT8_SWIGLU",
+                   /*default_value=*/true) &&
+        EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_SWIGLU",
+                   /*default_value=*/true) &&
+        GemmRows(activation) == 1 && DecodeSlotsRequested() < 2 &&
+        norm == nullptr && first.bit_width == 8 && first.scale_block == 0) {
+      size_t qualifying = 0;
+      const char* decline_reason = nullptr;
+      for (size_t i = 0; i < group.size(); ++i) {
+        const char* reason = nullptr;
+        auto site = MatchSiluSwiglu(group[i], graph_outputs_, &reason);
+        if (!site.has_value()) {
+          if (reason != nullptr && decline_reason == nullptr) {
+            decline_reason = reason;
+          }
+          continue;
+        }
+        bool ok = !IsOpClaimedByPriorPass(group[i].Get()) &&
+                  fp32_logits_plans_.count(group[i].Get()) == 0;
+        const size_t fc_order = op_order_.at(group[i].Get());
+        for (LiteRtOp member : site->members) {
+          if (!ok) break;
+          const auto it = op_order_.find(member);
+          ok = it != op_order_.end() && !IsOpClaimedByPriorPass(member) &&
+               it->second > fc_order;
+        }
+        if (!ok) {
+          if (decline_reason == nullptr) {
+            decline_reason = "site ops are claimed, out of order, or FP32";
+          }
+          continue;
+        }
+        ++qualifying;
+        gated_member = i;
+        gated_site = std::move(*site);
+      }
+      if (qualifying == 1) {
+        std::vector<int32_t> probe_rows;
+        probe_rows.reserve(group.size());
+        int64_t probe_total = 0;
+        bool rows_ok = true;
+        for (const auto& member : group) {
+          const auto info = InspectSubbyteGemvWeights(member.Inputs()[1]);
+          if (!info.HasValue()) {
+            rows_ok = false;
+            break;
+          }
+          probe_rows.push_back(info->rows);
+          probe_total += info->rows;
+        }
+        if (rows_ok && probe_total <= std::numeric_limits<int32_t>::max()) {
+          gated_layout = LayoutInt8SwigluGroup(probe_rows, *gated_member);
+          if (!LiteRtNvidiaInt8SwigluGemvSupports(
+                  first.columns, static_cast<int32_t>(probe_total),
+                  gated_layout.gate_first, gated_layout.gate_size)) {
+            LITERT_LOG(LITERT_INFO,
+                       "NVIDIA TensorRT-RTX INT8 SwiGLU GEMV declined: shape "
+                       "not supported (rows=%lld K=%d gate_first=%d "
+                       "gate_size=%d)",
+                       static_cast<long long>(probe_total), first.columns,
+                       gated_layout.gate_first, gated_layout.gate_size);
+            gated_member.reset();
+            gated_site.reset();
+          }
+        } else {
+          gated_member.reset();
+          gated_site.reset();
+        }
+      } else {
+        if (qualifying > 1) {
+          LITERT_LOG(LITERT_INFO,
+                     "NVIDIA TensorRT-RTX INT8 SwiGLU GEMV declined: multiple "
+                     "gated members in group");
+        } else if (decline_reason != nullptr) {
+          LITERT_LOG(LITERT_INFO,
+                     "NVIDIA TensorRT-RTX INT8 SwiGLU GEMV declined: %s",
+                     decline_reason);
+        }
+        gated_member.reset();
+        gated_site.reset();
+      }
+    }
+    if (group.size() <= 1 && !gated_member.has_value()) {
+      return AddCudaSubbyteGemvForSingleOp(op, activation, compute_type, norm);
+    }
+    if (group.size() > 1) {
+      for (const auto& member : group) {
+        if (auto plan_it = fp32_logits_plans_.find(member.Get());
+            plan_it != fp32_logits_plans_.end()) {
+          LogFp32LogitsKeptBf16(plan_it->second, "grouped in GEMV group");
+        }
+      }
+    }
     if (group.front().Get() != op.Get()) {
       return Error(kLiteRtStatusErrorCompilation,
                    "CUDA subbyte GEMV group does not start at the current op");
@@ -8942,6 +9045,89 @@ class TensorRtGraphBuilder {
 
     SubbyteGemvWeights group_info = first;
     group_info.rows = static_cast<int32_t>(total_rows);
+    const int axis = activation_dims.nbDims - 1;
+    if (gated_member.has_value()) {
+      nvinfer1::ITensor* plain_output = nullptr;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* gated_output,
+          AddSubbyteGemvPlugin(
+              activation, group_info, members, absl::MakeConstSpan(scales),
+              suffix, "cuda_subbyte_gemv_group" + suffix,
+              kLiteRtNvidiaGemmGateSilu, absl::MakeConstSpan(block_scales),
+              norm, /*output_fp32=*/false, /*scales_fp32=*/false,
+              gated_layout.gate_first, gated_layout.gate_size, &plain_output));
+      if (gated_layout.plain_rows > 0 && plain_output == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "CUDA INT8 SwiGLU GEMV plugin lacks its plain output");
+      }
+      nvinfer1::ITensor* first_output = nullptr;
+      for (size_t i = 0; i < group.size(); ++i) {
+        if (i == *gated_member) {
+          LITERT_ASSIGN_OR_RETURN(auto out_type,
+                                  gated_site->output->RankedTensorType());
+          LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+          auto* out = gated_output;
+          const auto got_dims = out->getDimensions();
+          bool same_dims = got_dims.nbDims == out_dims.nbDims;
+          for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+            same_dims = got_dims.d[d] == out_dims.d[d];
+          }
+          if (!same_dims) {
+            LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+          }
+          LITERT_RETURN_IF_ERROR(SetOutputTensor(*gated_site->output, out));
+          unlowered_ops_.insert(gated_site->members.begin(),
+                                gated_site->members.end());
+          if (i != 0) {
+            unlowered_ops_.insert(group[i].Get());
+          }
+        } else {
+          LITERT_ASSIGN_OR_RETURN(
+              auto* slice,
+              SliceTensorStatic(
+                  plain_output, axis, gated_layout.plain_offset[i],
+                  row_counts[i],
+                  "cuda_subbyte_gemv_slice_" +
+                      std::to_string(group[i].Inputs()[1].TensorIndex())));
+          LITERT_ASSIGN_OR_RETURN(auto out_type,
+                                  group[i].Outputs()[0].RankedTensorType());
+          LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+          const auto slice_dims = slice->getDimensions();
+          bool same_dims = slice_dims.nbDims == out_dims.nbDims;
+          for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+            same_dims = slice_dims.d[d] == out_dims.d[d];
+          }
+          if (!same_dims) {
+            LITERT_ASSIGN_OR_RETURN(slice, ReshapeTensor(slice, out_dims));
+          }
+          if (i == 0) {
+            first_output = slice;
+          } else {
+            fused_gemv_outputs_[group[i].Get()] = slice;
+          }
+          gemv_group_slices_[group[i].Get()] = {plain_output,
+                                                gated_layout.plain_offset[i],
+                                                row_counts[i],
+                                                gated_layout.plain_rows};
+        }
+      }
+      if (group.size() > 1) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX fused CUDA subbyte GEMV group: ops=%zu "
+                   "bits=%d N=%lld K=%d tensors=%s",
+                   group.size(), first.bit_width,
+                   static_cast<long long>(total_rows), first.columns,
+                   suffix.c_str() + 1);
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused CUDA INT8 SwiGLU GEMV: N=%d K=%d "
+                 "rows=%d tensor=%u spelling=%s",
+                 gated_layout.gate_size, first.columns, group_info.rows,
+                 group[*gated_member].Inputs()[1].TensorIndex(),
+                 gated_site->members.size() == 1 ? "composite" : "ops");
+      return first_output;
+    }
+
     LITERT_ASSIGN_OR_RETURN(
         auto* fused,
         AddSubbyteGemvPlugin(activation, group_info, members,
@@ -8949,7 +9135,6 @@ class TensorRtGraphBuilder {
                              "cuda_subbyte_gemv_group" + suffix, /*gate=*/0,
                              absl::MakeConstSpan(block_scales), norm));
 
-    const int axis = activation_dims.nbDims - 1;
     nvinfer1::ITensor* first_output = nullptr;
     int32_t offset = 0;
     for (size_t i = 0; i < group.size(); ++i) {
@@ -18647,6 +18832,7 @@ class TensorRtGraphBuilder {
       auto fused =
           AddCudaSubbyteGemvGroup(op, gemv_activation, compute_type, norm_ptr);
       if (fused.HasValue()) {
+        if (*fused == nullptr) return {};
         if ((*fused)->getType() == nvinfer1::DataType::kFLOAT) {
           if (auto plan_it = fp32_logits_plans_.find(op.Get());
               plan_it != fp32_logits_plans_.end()) {
