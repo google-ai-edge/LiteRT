@@ -189,7 +189,12 @@ LiteRtStatus MoveSchematic(absl::string_view graph_name,
   if (enable_effective_weight_sharing) {
     builder.Emplace<::qnn::HtpWeightSharingConfig>(true);
     LITERT_LOG(LITERT_INFO, "Enable weight sharing feature");
-  } else if (const auto performance_mode = options.GetGpuPerformanceMode();
+  }
+  if (options.GetUseHtpExtendedUdma()) {
+    builder.Emplace<::qnn::HtpExtendedUdmaConfig>(true);
+    LITERT_LOG(LITERT_INFO, "Enable HTP extended UDMA");
+  }
+  if (const auto performance_mode = options.GetGpuPerformanceMode();
              options.GetBackendType() == ::qnn::BackendType::kGpuBackend &&
              performance_mode != ::qnn::GpuPerformanceMode::kDefault) {
     builder.Emplace<::qnn::GpuPerformanceConfig>(performance_mode);
