@@ -65,7 +65,9 @@ constexpr char kMaxTimescaleField[] = "max_timescale";
 constexpr char kKvFp16Field[] = "kv_fp16";
 // Only in a plugin that writes the caches (a nonzero mode).
 constexpr char kKvWriteField[] = "kv_write";
-constexpr int kFields = 10;
+// Only in a plugin whose keys and values share their projection rows.
+constexpr char kSharedKvField[] = "shared_kv";
+constexpr int kFields = 11;
 // qkv, positions, q_scale, k_scale; a plugin that writes the caches also takes
 // the key cache, the value cache, the update's parameters and its two start
 // index vectors.
@@ -119,7 +121,7 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
   QkvNormRopePlugin(int32_t heads, int32_t kv_heads, int32_t depth,
                     int32_t rotary, int32_t has_v_norm, float epsilon,
                     float min_timescale, float max_timescale, int32_t kv_fp16,
-                    int32_t kv_write) noexcept
+                    int32_t kv_write, int32_t shared_kv) noexcept
       : heads_(heads),
         kv_heads_(kv_heads),
         depth_(depth),
@@ -129,7 +131,8 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
         min_timescale_(min_timescale),
         max_timescale_(max_timescale),
         kv_fp16_(kv_fp16),
-        kv_write_(kv_write) {
+        kv_write_(kv_write),
+        shared_kv_(shared_kv) {
     int32_t n = 0;
     fields_[n++] = {kHeadsField, &heads_, nvinfer1::PluginFieldType::kINT32, 1};
     fields_[n++] = {kKvHeadsField, &kv_heads_,
@@ -153,6 +156,12 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
       fields_[n++] = {kKvWriteField, &kv_write_,
                       nvinfer1::PluginFieldType::kINT32, 1};
     }
+    // Serialized only by a plugin with shared KV: every other plugin serializes
+    // as it did before the mode existed.
+    if (shared_kv_ != 0) {
+      fields_[n++] = {kSharedKvField, &shared_kv_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+    }
     field_collection_ = {n, fields_.data()};
   }
 
@@ -172,7 +181,7 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
   nvinfer1::IPluginV3* clone() noexcept override {
     return new (std::nothrow) QkvNormRopePlugin(
         heads_, kv_heads_, depth_, rotary_, has_v_norm_, epsilon_,
-        min_timescale_, max_timescale_, kv_fp16_, kv_write_);
+        min_timescale_, max_timescale_, kv_fp16_, kv_write_, shared_kv_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -308,7 +317,8 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
                                                   epsilon_,
                                                   min_timescale_,
                                                   max_timescale_,
-                                                  kv_fp16_};
+                                                  kv_fp16_,
+                                                  shared_kv_};
     cudaError_t status = cudaSuccess;
     if (kv_write_ == kQkvKvWriteNone) {
       status = LiteRtNvidiaLaunchQkvNormRope(
@@ -375,7 +385,9 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
   int32_t NumInputs() const noexcept {
     return kv_write_ != kQkvKvWriteNone ? kKvWriteInputs : kBaseInputs;
   }
-  int32_t Width() const noexcept { return (heads_ + 2 * kv_heads_) * depth_; }
+  int32_t Width() const noexcept {
+    return (heads_ + (shared_kv_ != 0 ? 1 : 2) * kv_heads_) * depth_;
+  }
 
   // The shapes of a plugin that writes the caches: both caches
   // [1, kv_heads, rows, depth] with a row for every token, each leaving in
@@ -494,6 +506,7 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
   int32_t kv_fp16_;
   // kQkvKvWriteNone, kQkvKvWriteLinear or kQkvKvWriteRing.
   int32_t kv_write_;
+  int32_t shared_kv_;
   std::array<nvinfer1::PluginField, kFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -513,7 +526,8 @@ class QkvNormRopePluginCreator final : public nvinfer1::IPluginCreatorV3One {
              {kMaxTimescaleField, nullptr, nvinfer1::PluginFieldType::kFLOAT32,
               1},
              {kKvFp16Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-             {kKvWriteField, nullptr, nvinfer1::PluginFieldType::kINT32, 1}}},
+             {kKvWriteField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kSharedKvField, nullptr, nvinfer1::PluginFieldType::kINT32, 1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -523,12 +537,12 @@ class QkvNormRopePluginCreator final : public nvinfer1::IPluginCreatorV3One {
     static_cast<void>(name);
     static_cast<void>(phase);
     if (fields == nullptr || fields->fields == nullptr) return nullptr;
-    // kv_write is absent from a plugin that does not write the caches.
-    int32_t ints[7] = {0, 0, 0, 0, 0, 0, kQkvKvWriteNone};
+    // kv_write and shared_kv are absent from plugins that do not use them.
+    int32_t ints[8] = {0, 0, 0, 0, 0, 0, kQkvKvWriteNone, 0};
     float floats[3] = {0.0f, 0.0f, 0.0f};
-    const char* int_names[7] = {kHeadsField,  kKvHeadsField,  kDepthField,
-                                kRotaryField, kHasVNormField, kKvFp16Field,
-                                kKvWriteField};
+    const char* int_names[8] = {kHeadsField,    kKvHeadsField, kDepthField,
+                                kRotaryField,   kHasVNormField, kKvFp16Field,
+                                kKvWriteField,  kSharedKvField};
     const char* float_names[3] = {kEpsilonField, kMinTimescaleField,
                                   kMaxTimescaleField};
     for (int32_t i = 0; i < fields->nbFields; ++i) {
@@ -537,7 +551,7 @@ class QkvNormRopePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         continue;
       }
       if (field.type == nvinfer1::PluginFieldType::kINT32) {
-        for (int j = 0; j < 7; ++j) {
+        for (int j = 0; j < 8; ++j) {
           if (std::strcmp(field.name, int_names[j]) == 0) {
             std::memcpy(&ints[j], field.data, sizeof(ints[j]));
           }
@@ -550,10 +564,12 @@ class QkvNormRopePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         }
       }
     }
-    if (ints[5] != 0 && ints[5] != 1) return nullptr;
-    return CreateQkvNormRopePlugin(ints[0], ints[1], ints[2], ints[3],
-                                   ints[4] != 0, floats[0], floats[1],
-                                   floats[2], ints[5] != 0, ints[6]);
+    if ((ints[5] != 0 && ints[5] != 1) || (ints[7] != 0 && ints[7] != 1)) {
+      return nullptr;
+    }
+    return CreateQkvNormRopePlugin(
+        ints[0], ints[1], ints[2], ints[3], ints[4] != 0, floats[0], floats[1],
+        floats[2], ints[5] != 0, ints[6], ints[7] != 0);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -579,7 +595,8 @@ nvinfer1::IPluginV3* CreateQkvNormRopePlugin(int32_t heads, int32_t kv_heads,
                                              bool has_v_norm, float epsilon,
                                              float min_timescale,
                                              float max_timescale, bool kv_fp16,
-                                             int32_t kv_write) noexcept {
+                                             int32_t kv_write,
+                                             bool shared_kv) noexcept {
   // The caches are FP16: a plugin that writes them has FP16 keys and values.
   if (kv_write != kQkvKvWriteNone && kv_write != kQkvKvWriteLinear &&
       kv_write != kQkvKvWriteRing) {
@@ -595,11 +612,13 @@ nvinfer1::IPluginV3* CreateQkvNormRopePlugin(int32_t heads, int32_t kv_heads,
                                                 epsilon,
                                                 min_timescale,
                                                 max_timescale,
-                                                kv_fp16 ? 1 : 0};
+                                                kv_fp16 ? 1 : 0,
+                                                shared_kv ? 1 : 0};
   if (!LiteRtNvidiaQkvNormRopeSupports(&params)) return nullptr;
   return new (std::nothrow) QkvNormRopePlugin(
       heads, kv_heads, depth, rotary, has_v_norm ? 1 : 0, epsilon,
-      min_timescale, max_timescale, kv_fp16 ? 1 : 0, kv_write);
+      min_timescale, max_timescale, kv_fp16 ? 1 : 0, kv_write,
+      shared_kv ? 1 : 0);
 }
 
 void EnsureQkvNormRopePluginRegistered() noexcept {}

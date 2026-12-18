@@ -714,10 +714,20 @@ nvinfer1::IPluginV3* QkvTraits::Make(const Values& values) noexcept {
                        : nullptr;
 }
 
+struct QkvForms {
+  int32_t shared_kv = 0;
+};
+constexpr FieldSpec kQkvForms[] = {
+    {"shared_kv", false, offsetof(QkvForms, shared_kv)},
+};
+
 nvinfer1::IPluginV3* QkvNormRopeTwin(nvinfer1::IPluginV3Layer& layer,
                                      int32_t slots) {
   QkvTraits::Values f;
-  if (!ReadValues(FieldsOf(layer.getPlugin()), QkvTraits::kFields, &f) ||
+  QkvForms forms;
+  const nvinfer1::PluginFieldCollection* fields = FieldsOf(layer.getPlugin());
+  if (!ReadValues(fields, QkvTraits::kFields, &f) ||
+      !ReadValues(fields, kQkvForms, &forms) || forms.shared_kv != 0 ||
       layer.getNbInputs() != 4 || layer.getNbOutputs() != 3 ||
       layer.getInput(0) == nullptr) {
     return nullptr;

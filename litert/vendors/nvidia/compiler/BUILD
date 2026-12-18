@@ -325,6 +325,40 @@ cc_test(
     ],
 )
 
+# Pure host matcher for shared-KV attention head subgraphs lowered to
+# LiteRtNvidiaQkvNormRope with shared_kv = 1, without TensorRT or CUDA.
+cc_library(
+    name = "shared_kv_heads_match",
+    hdrs = ["shared_kv_heads_match.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "shared_kv_heads_match_test",
+    srcs = ["shared_kv_heads_match_test.cc"],
+    deps = [
+        ":shared_kv_heads_match",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
 [
     cc_test(
         name = "hc_inject_norm_graph" + suffix + "_test",
@@ -1769,6 +1803,7 @@ cc_library(
         ":rotated_linear_gemm_group_plugin",
         ":rotated_linear_op",
         ":rotated_linear_prologue_plugin",
+        ":shared_kv_heads_match",
         ":slot_plugins",
         ":state_readers",
         ":subbyte_gemv_plugin",
@@ -2199,6 +2234,7 @@ litert_dynamic_lib(
         ":decomposition_source",
         ":diffusion_lowering",
         ":qsa_position_preamble",
+        ":shared_kv_heads_match",
         ":state_readers",
         ":tensorrt_graph_builder",
         ":tracked_ops_log",

@@ -62,6 +62,7 @@
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
+#include "litert/vendors/nvidia/compiler/shared_kv_heads_match.h"
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/compiler/tracked_ops_log.h"
@@ -96,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 69;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 70;
 
 enum class PartitionPolicy {
   kDefault,
@@ -903,6 +904,9 @@ std::string BuildCompilerSdkVersion() {
       // to FLOAT16 constants and take the FP16 product path under the
       // diffusion policy (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS",
+      // =0: decline shared-KV odml.rope sites instead of fusing them into the
+      // CUDA qkv_norm_rope plugin.
+      "LITERT_NVIDIA_TENSORRT_FUSE_SHARED_KV_HEADS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1921,7 +1925,9 @@ std::vector<OpWithPartitionIndex> KeepSharedStatesTogether(
       }
     }
     const auto split = litert::nvidia::SplitSharedStates(graph, island_of);
-    if (split.empty()) {
+    const auto split_shared_kv =
+        litert::nvidia::SplitSharedKvHeadRopes(graph, island_of);
+    if (split.empty() && split_shared_kv.empty()) {
       return selected;
     }
     std::unordered_set<LiteRtOp> leaving;
@@ -1933,6 +1939,13 @@ std::vector<OpWithPartitionIndex> KeepSharedStatesTogether(
                  state.composites.size(),
                  litert::compiler::Tensor(ctx, state.state).TensorIndex());
       leaving.insert(state.composites.begin(), state.composites.end());
+    }
+    if (!split_shared_kv.empty()) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX: dropping %zu shared-KV odml.rope ops "
+                 "whose site is split or has an early value reader",
+                 split_shared_kv.size());
+      leaving.insert(split_shared_kv.begin(), split_shared_kv.end());
     }
     candidate_ops.erase(
         std::remove_if(candidate_ops.begin(), candidate_ops.end(),

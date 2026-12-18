@@ -417,6 +417,78 @@ TEST(SlotPluginsTest, DeclinesLayersWithoutATwin) {
   EXPECT_EQ(CreateSlotsTwin(*tokens->layer, 2), nullptr);
   EXPECT_EQ(CreateCacheWriteSlotsPlugin(0, false), nullptr);
   EXPECT_EQ(CreateCacheWriteSlotsPlugin(17, false), nullptr);
+  // A shared-KV QkvNormRope layer has no slots twin (even if its input width
+  // matches the non-shared width), and its shared_kv field serializes only
+  // when nonzero and round-trips through the creator.
+  const auto has_field = [](nvinfer1::IPluginV3& plugin, const char* name,
+                            int32_t* value = nullptr) {
+    const auto* fields = Runtime(&plugin)->getFieldsToSerialize();
+    if (fields == nullptr || fields->fields == nullptr) return false;
+    for (int32_t i = 0; i < fields->nbFields; ++i) {
+      const auto& f = fields->fields[i];
+      if (f.name != nullptr && std::strcmp(f.name, name) == 0 &&
+          f.type == nvinfer1::PluginFieldType::kINT32 && f.length == 1 &&
+          f.data != nullptr) {
+        if (value != nullptr) {
+          std::memcpy(value, f.data, sizeof(*value));
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+  {
+    std::unique_ptr<nvinfer1::IPluginV3> plain(CreateQkvNormRopePlugin(
+        16, 2, 512, 512, /*has_v_norm=*/true, 1e-6f, 1.0f, 10000.0f));
+    ASSERT_NE(plain, nullptr);
+    EXPECT_FALSE(has_field(*plain, "shared_kv"));
+    EXPECT_FALSE(has_field(*plain, "kv_write"));
+    auto restored_plain = Restored(plain.get());
+    ASSERT_NE(restored_plain, nullptr);
+    EXPECT_FALSE(has_field(*restored_plain, "shared_kv"));
+  }
+  {
+    std::unique_ptr<nvinfer1::IPluginV3> shared_write(CreateQkvNormRopePlugin(
+        16, 2, 512, 512, /*has_v_norm=*/true, 1e-6f, 1.0f, 10000.0f,
+        /*kv_fp16=*/true, kQkvKvWriteLinear, /*shared_kv=*/true));
+    ASSERT_NE(shared_write, nullptr);
+    int32_t shared_val = 0;
+    int32_t kv_write_val = 0;
+    EXPECT_TRUE(has_field(*shared_write, "shared_kv", &shared_val));
+    EXPECT_EQ(shared_val, 1);
+    EXPECT_TRUE(has_field(*shared_write, "kv_write", &kv_write_val));
+    EXPECT_EQ(kv_write_val, kQkvKvWriteLinear);
+    auto restored = Restored(shared_write.get());
+    ASSERT_NE(restored, nullptr);
+    shared_val = 0;
+    kv_write_val = 0;
+    EXPECT_TRUE(has_field(*restored, "shared_kv", &shared_val));
+    EXPECT_EQ(shared_val, 1);
+    EXPECT_TRUE(has_field(*restored, "kv_write", &kv_write_val));
+    EXPECT_EQ(kv_write_val, kQkvKvWriteLinear);
+  }
+  for (int width : {(16 + 2) * 512, (16 + 4) * 512}) {
+    nvinfer1::Dims shared_qkv_dims{};
+    shared_qkv_dims.nbDims = 3;
+    shared_qkv_dims.d[0] = 1;
+    shared_qkv_dims.d[1] = 1;
+    shared_qkv_dims.d[2] = width;
+    const std::vector<Tensor> shared_qkv_inputs = {
+        {shared_qkv_dims, nvinfer1::DataType::kBF16},
+        {Dims1(1), nvinfer1::DataType::kINT32},
+        {Dims1(512), nvinfer1::DataType::kFLOAT},
+        {Dims1(512), nvinfer1::DataType::kFLOAT}};
+    auto shared_qkv = MakeLayer(
+        CreateQkvNormRopePlugin(16, 2, 512, 512, /*has_v_norm=*/true, 1e-6f,
+                                1.0f, 10000.0f, /*kv_fp16=*/false,
+                                kQkvKvWriteNone, /*shared_kv=*/true),
+        shared_qkv_inputs);
+    ASSERT_NE(shared_qkv, nullptr);
+    int32_t shared_val = 0;
+    EXPECT_TRUE(has_field(*shared_qkv->plugin, "shared_kv", &shared_val));
+    EXPECT_EQ(shared_val, 1);
+    EXPECT_EQ(CreateSlotsTwin(*shared_qkv->layer, 2), nullptr);
+  }
 }
 
 // A layer's plugin on each slot alone against its twin on all of them,

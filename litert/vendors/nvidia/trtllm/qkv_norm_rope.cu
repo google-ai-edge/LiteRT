@@ -111,9 +111,16 @@ __global__ void __launch_bounds__(kThreads)
   const int head = blockIdx.x;
   const int token = blockIdx.y;
   const int depth = params.depth;
-  const int total_heads = params.heads + 2 * params.kv_heads;
+  // The projection's heads of a token, and this CTA's among them: with
+  // shared_kv a value head reads its key head's row.
+  const int in_heads =
+      params.heads + (params.shared_kv != 0 ? 1 : 2) * params.kv_heads;
+  const int in_head =
+      params.shared_kv != 0 && head >= params.heads + params.kv_heads
+          ? head - params.kv_heads
+          : head;
   const __nv_bfloat16* row =
-      qkv + (static_cast<size_t>(token) * total_heads + head) * depth;
+      qkv + (static_cast<size_t>(token) * in_heads + in_head) * depth;
   // Which projection, its scale and its output.
   const bool is_q = head < params.heads;
   const bool is_k = !is_q && head < params.heads + params.kv_heads;
@@ -182,9 +189,16 @@ __global__ void __launch_bounds__(kThreads)
   const int head = blockIdx.x;
   const int token = blockIdx.y;
   const int depth = params.depth;
-  const int total_heads = params.heads + 2 * params.kv_heads;
+  // The projection's heads of a token, and this CTA's among them: with
+  // shared_kv a value head reads its key head's row.
+  const int in_heads =
+      params.heads + (params.shared_kv != 0 ? 1 : 2) * params.kv_heads;
+  const int in_head =
+      params.shared_kv != 0 && head >= params.heads + params.kv_heads
+          ? head - params.kv_heads
+          : head;
   const __nv_bfloat16* row =
-      qkv + (static_cast<size_t>(token) * total_heads + head) * depth;
+      qkv + (static_cast<size_t>(token) * in_heads + in_head) * depth;
   const bool is_q = head < params.heads;
   const bool is_k = !is_q && head < params.heads + params.kv_heads;
   const float* scale = is_q ? q_scale : (is_k ? k_scale : nullptr);
@@ -245,7 +259,8 @@ extern "C" bool LiteRtNvidiaQkvNormRopeSupports(
          params->rotary % 2 == 0 && params->epsilon >= 0.0f &&
          params->min_timescale > 0.0f &&
          params->max_timescale >= params->min_timescale &&
-         (params->kv_fp16 == 0 || params->kv_fp16 == 1);
+         (params->kv_fp16 == 0 || params->kv_fp16 == 1) &&
+         (params->shared_kv == 0 || params->shared_kv == 1);
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchQkvNormRope(

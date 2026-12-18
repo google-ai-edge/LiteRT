@@ -131,9 +131,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQkvNormRopeSlots(
     const LiteRtNvidiaQkvNormRopeParams* params,
     const LiteRtNvidiaQkvNormRopeSlot* slots, int32_t num_slots,
     const float* q_scale, const float* k_scale, cudaStream_t stream) {
-  if (!LiteRtNvidiaQkvNormRopeSupports(params) || slots == nullptr ||
-      num_slots < 1 || num_slots > kLiteRtNvidiaQkvNormRopeMaxSlots ||
-      q_scale == nullptr || k_scale == nullptr) {
+  if (!LiteRtNvidiaQkvNormRopeSupports(params) || params->shared_kv != 0 ||
+      slots == nullptr || num_slots < 1 ||
+      num_slots > kLiteRtNvidiaQkvNormRopeMaxSlots || q_scale == nullptr ||
+      k_scale == nullptr) {
     return cudaErrorInvalidValue;
   }
   SlotTable table = {};

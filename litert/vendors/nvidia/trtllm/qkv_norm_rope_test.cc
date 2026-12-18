@@ -857,4 +857,231 @@ TEST(QkvNormRopeKvWriteTest, ACapturedLaunchFollowsTheDevicePositions) {
   }
 }
 
+// shared_kv = 1 on [Q | K] must produce bit-for-bit identical q, k and v to
+// shared_kv = 0 on [Q | K | K] (the same projection with keys repeated for
+// values), for both BF16 and FP16 k/v outputs and for the fused KV-write form.
+std::vector<uint16_t> RepeatKeysForValues(const LiteRtNvidiaQkvNormRopeParams& p,
+                                          const std::vector<uint16_t>& qk) {
+  const size_t q_row = static_cast<size_t>(p.heads) * p.depth;
+  const size_t k_row = static_cast<size_t>(p.kv_heads) * p.depth;
+  const size_t qk_stride = q_row + k_row;
+  const size_t qkv_stride = q_row + 2 * k_row;
+  std::vector<uint16_t> qkv(static_cast<size_t>(p.tokens) * qkv_stride);
+  for (int t = 0; t < p.tokens; ++t) {
+    const uint16_t* src = qk.data() + static_cast<size_t>(t) * qk_stride;
+    uint16_t* dst = qkv.data() + static_cast<size_t>(t) * qkv_stride;
+    std::memcpy(dst, src, q_row * sizeof(uint16_t));
+    std::memcpy(dst + q_row, src + q_row, k_row * sizeof(uint16_t));
+    std::memcpy(dst + q_row + k_row, src + q_row, k_row * sizeof(uint16_t));
+  }
+  return qkv;
+}
+
+std::vector<uint16_t> MakeSharedQkInput(const LiteRtNvidiaQkvNormRopeParams& p,
+                                        uint32_t seed) {
+  const size_t count =
+      static_cast<size_t>(p.tokens) * (p.heads + p.kv_heads) * p.depth;
+  std::vector<uint16_t> qk(count);
+  uint32_t state = seed * 2654435761u + 97u;
+  for (uint16_t& value : qk) {
+    state = state * 1664525u + 1013904223u;
+    value = FloatToBf16Bits(
+        static_cast<float>(static_cast<int>(state >> 8) % 4001 - 2000) /
+        317.0f);
+  }
+  return qk;
+}
+
+TEST(QkvNormRopeTest, SharedKvMatchesRepeatedKeysBitForBit) {
+  struct Shape {
+    int heads, kv_heads, depth, rotary, has_v_norm;
+  };
+  const Shape shapes[] = {
+      {16, 2, 512, 512, 1},
+      {16, 2, 512, 128, 1},
+      {4, 2, 64, 64, 1},
+      {4, 2, 64, 32, 0},
+  };
+  uint32_t seed = 301;
+  for (int tokens : {1, 4}) {
+    for (int kv_fp16 : {0, 1}) {
+      for (const Shape& shape : shapes) {
+        LiteRtNvidiaQkvNormRopeParams shared = {
+            tokens,        shape.heads,    shape.kv_heads, shape.depth,
+            shape.rotary,  shape.has_v_norm, 1e-6f,         1.0f,
+            10000.0f,      kv_fp16,        /*shared_kv=*/1};
+        LiteRtNvidiaQkvNormRopeParams repeated = shared;
+        repeated.shared_kv = 0;
+        SCOPED_TRACE(::testing::Message()
+                     << "tokens=" << tokens << " kv_fp16=" << kv_fp16
+                     << " heads=" << shape.heads << " kv=" << shape.kv_heads
+                     << " depth=" << shape.depth << " rotary=" << shape.rotary);
+        ASSERT_TRUE(LiteRtNvidiaQkvNormRopeSupports(&shared));
+        ASSERT_TRUE(LiteRtNvidiaQkvNormRopeSupports(&repeated));
+
+        const std::vector<uint16_t> qk = MakeSharedQkInput(shared, seed);
+        const std::vector<uint16_t> qkv = RepeatKeysForValues(shared, qk);
+        std::vector<int32_t> positions(tokens);
+        for (int t = 0; t < tokens; ++t) {
+          positions[t] = static_cast<int32_t>(seed % 4096) + 5 * t;
+        }
+        std::vector<float> q_scale(shape.depth), k_scale(shape.depth);
+        for (int i = 0; i < shape.depth; ++i) {
+          q_scale[i] = 0.5f + 0.01f * static_cast<float>((i + seed) % 17);
+          k_scale[i] = 1.5f - 0.02f * static_cast<float>((i + seed) % 13);
+        }
+        ++seed;
+
+        const size_t q_count =
+            static_cast<size_t>(shape.heads) * tokens * shape.depth;
+        const size_t kv_count =
+            static_cast<size_t>(shape.kv_heads) * tokens * shape.depth;
+        auto d_qk = Upload(qk.data(), qk.size() * 2);
+        auto d_qkv = Upload(qkv.data(), qkv.size() * 2);
+        auto d_pos = Upload(positions.data(), positions.size() * 4);
+        auto d_qs = Upload(q_scale.data(), q_scale.size() * 4);
+        auto d_ks = Upload(k_scale.data(), k_scale.size() * 4);
+        auto d_q0 = Upload(nullptr, q_count * 2);
+        auto d_k0 = Upload(nullptr, kv_count * 2);
+        auto d_v0 = Upload(nullptr, kv_count * 2);
+        auto d_q1 = Upload(nullptr, q_count * 2);
+        auto d_k1 = Upload(nullptr, kv_count * 2);
+        auto d_v1 = Upload(nullptr, kv_count * 2);
+
+        ASSERT_EQ(LiteRtNvidiaLaunchQkvNormRope(
+                      &repeated, d_qkv.get(),
+                      static_cast<const int32_t*>(d_pos.get()),
+                      static_cast<const float*>(d_qs.get()),
+                      static_cast<const float*>(d_ks.get()), d_q0.get(),
+                      d_k0.get(), d_v0.get(), nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(LiteRtNvidiaLaunchQkvNormRope(
+                      &shared, d_qk.get(),
+                      static_cast<const int32_t*>(d_pos.get()),
+                      static_cast<const float*>(d_qs.get()),
+                      static_cast<const float*>(d_ks.get()), d_q1.get(),
+                      d_k1.get(), d_v1.get(), nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        EXPECT_EQ(Download(d_q1.get(), q_count), Download(d_q0.get(), q_count));
+        EXPECT_EQ(Download(d_k1.get(), kv_count),
+                  Download(d_k0.get(), kv_count));
+        EXPECT_EQ(Download(d_v1.get(), kv_count),
+                  Download(d_v0.get(), kv_count));
+      }
+    }
+  }
+}
+
+TEST(QkvNormRopeKvWriteTest, SharedKvLinearWriteMatchesRepeatedKeysBitForBit) {
+  struct Shape {
+    int heads, kv_heads, depth, rotary;
+  };
+  const Shape shapes[] = {
+      {16, 2, 512, 512},
+      {16, 2, 512, 128},
+      {4, 2, 64, 64},
+  };
+  constexpr int kCacheRows = 64;
+  uint32_t seed = 501;
+  for (int tokens : {1, 4}) {
+    for (const Shape& shape : shapes) {
+      LiteRtNvidiaQkvNormRopeParams shared = {
+          tokens,   shape.heads, shape.kv_heads, shape.depth, shape.rotary,
+          1,        1e-6f,       1.0f,           10000.0f,    /*kv_fp16=*/1,
+          /*shared_kv=*/1};
+      LiteRtNvidiaQkvNormRopeParams repeated = shared;
+      repeated.shared_kv = 0;
+      SCOPED_TRACE(::testing::Message()
+                   << "tokens=" << tokens << " heads=" << shape.heads
+                   << " kv=" << shape.kv_heads << " depth=" << shape.depth
+                   << " rotary=" << shape.rotary);
+      ASSERT_TRUE(LiteRtNvidiaQkvNormRopeSupports(&shared));
+
+      const std::vector<uint16_t> qk = MakeSharedQkInput(shared, seed);
+      const std::vector<uint16_t> qkv = RepeatKeysForValues(shared, qk);
+      std::vector<int32_t> positions(tokens);
+      for (int t = 0; t < tokens; ++t) positions[t] = 17 + 3 * t;
+      std::vector<float> q_scale(shape.depth), k_scale(shape.depth);
+      for (int i = 0; i < shape.depth; ++i) {
+        q_scale[i] = 0.6f + 0.01f * static_cast<float>((i + seed) % 19);
+        k_scale[i] = 1.4f - 0.02f * static_cast<float>((i + seed) % 11);
+      }
+      const size_t q_count =
+          static_cast<size_t>(shape.heads) * tokens * shape.depth;
+      const size_t cache_count =
+          static_cast<size_t>(shape.kv_heads) * kCacheRows * shape.depth;
+      const std::vector<uint16_t> noise_k = CacheNoise(cache_count, seed + 1);
+      const std::vector<uint16_t> noise_v = CacheNoise(cache_count, seed + 2);
+      const int32_t start_k[4] = {0, 0, 11, 0};
+      const int32_t start_v[4] = {0, 0, 0, 23};
+      ++seed;
+
+      auto d_qk = Upload(qk.data(), qk.size() * 2);
+      auto d_qkv = Upload(qkv.data(), qkv.size() * 2);
+      auto d_pos = Upload(positions.data(), positions.size() * 4);
+      auto d_qs = Upload(q_scale.data(), q_scale.size() * 4);
+      auto d_ks = Upload(k_scale.data(), k_scale.size() * 4);
+      auto d_start_k = Upload(start_k, sizeof(start_k));
+      auto d_start_v = Upload(start_v, sizeof(start_v));
+      auto d_q0 = Upload(nullptr, q_count * 2);
+      auto d_q1 = Upload(nullptr, q_count * 2);
+      auto d_ck0 = Upload(noise_k.data(), cache_count * 2);
+      auto d_cv0 = Upload(noise_v.data(), cache_count * 2);
+      auto d_ck1 = Upload(noise_k.data(), cache_count * 2);
+      auto d_cv1 = Upload(noise_v.data(), cache_count * 2);
+
+      const LiteRtNvidiaQkvKvWrite write0 = {
+          d_ck0.get(),
+          d_cv0.get(),
+          kCacheRows,
+          /*ring=*/0,
+          nullptr,
+          static_cast<const int32_t*>(d_start_k.get()),
+          static_cast<const int32_t*>(d_start_v.get())};
+      const LiteRtNvidiaQkvKvWrite write1 = {
+          d_ck1.get(),
+          d_cv1.get(),
+          kCacheRows,
+          /*ring=*/0,
+          nullptr,
+          static_cast<const int32_t*>(d_start_k.get()),
+          static_cast<const int32_t*>(d_start_v.get())};
+
+      ASSERT_EQ(LiteRtNvidiaLaunchQkvNormRopeKvWrite(
+                    &repeated, &write0, d_qkv.get(),
+                    static_cast<const int32_t*>(d_pos.get()),
+                    static_cast<const float*>(d_qs.get()),
+                    static_cast<const float*>(d_ks.get()), d_q0.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchQkvNormRopeKvWrite(
+                    &shared, &write1, d_qk.get(),
+                    static_cast<const int32_t*>(d_pos.get()),
+                    static_cast<const float*>(d_qs.get()),
+                    static_cast<const float*>(d_ks.get()), d_q1.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      EXPECT_EQ(Download(d_q1.get(), q_count), Download(d_q0.get(), q_count));
+      EXPECT_EQ(Download(d_ck1.get(), cache_count),
+                Download(d_ck0.get(), cache_count));
+      EXPECT_EQ(Download(d_cv1.get(), cache_count),
+                Download(d_cv0.get(), cache_count));
+    }
+  }
+}
+
+TEST(QkvNormRopeTest, SupportsRejectsInvalidSharedKv) {
+  LiteRtNvidiaQkvNormRopeParams p = {1, 16,    2,    512,      512, 1,
+                                     1e-6f, 1.0f, 10000.0f, 0,   0};
+  EXPECT_TRUE(LiteRtNvidiaQkvNormRopeSupports(&p));
+  p.shared_kv = 1;
+  EXPECT_TRUE(LiteRtNvidiaQkvNormRopeSupports(&p));
+  p.shared_kv = 2;
+  EXPECT_FALSE(LiteRtNvidiaQkvNormRopeSupports(&p));
+  p.shared_kv = -1;
+  EXPECT_FALSE(LiteRtNvidiaQkvNormRopeSupports(&p));
+}
+
 }  // namespace

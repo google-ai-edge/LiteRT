@@ -41,6 +41,10 @@ struct LiteRtNvidiaQkvNormRopeParams {
   float min_timescale;
   float max_timescale;
   int32_t kv_fp16 = 0;  // 0: BF16 k/v outputs, 1: FP16 k/v outputs
+  // 1: the projection has no value heads, [tokens, (heads + kv_heads) * depth];
+  // a value head is its key head's row, normalized as has_v_norm says and not
+  // rotated (Gemma 4 26B-A4B's global layers).
+  int32_t shared_kv = 0;
 };
 
 extern "C" bool LiteRtNvidiaQkvNormRopeSupports(

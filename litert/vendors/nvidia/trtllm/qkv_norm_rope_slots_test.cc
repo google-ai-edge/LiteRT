@@ -187,6 +187,11 @@ TEST(QkvNormRopeSlotsTest, RejectsInvalidArguments) {
   EXPECT_EQ(LiteRtNvidiaLaunchQkvNormRopeSlots(&odd, table.data(), 2, q_scale,
                                                k_scale, nullptr),
             cudaErrorInvalidValue);
+  LiteRtNvidiaQkvNormRopeParams shared = params;
+  shared.shared_kv = 1;
+  EXPECT_EQ(LiteRtNvidiaLaunchQkvNormRopeSlots(&shared, table.data(), 2,
+                                               q_scale, k_scale, nullptr),
+            cudaErrorInvalidValue);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
