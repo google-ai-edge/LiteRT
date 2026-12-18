@@ -163,6 +163,7 @@ jobs:
             "-//litert/python/aot/vendors/apple_coreai/core:dtypes_test"
             "-//litert/python/aot/vendors/apple_coreai/core:fused_activation_test"
             "-//litert/python/aot/vendors/apple_coreai/core:lowering_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:partition_test"
             "-//litert/python/aot/vendors/apple_coreai/core:quantization_test"
             "-//litert/python/aot/vendors/apple_coreai/core/ops/..."
             "-//litert/python/aot/vendors/apple_coreai/core/testing/..."
