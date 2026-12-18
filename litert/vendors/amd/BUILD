@@ -118,6 +118,8 @@ litert_dynamic_lib(
         "//litert/c/internal:litert_compiler_context_header",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_compiler_context",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
         "//litert/vendors/c:litert_compiler_plugin_api",
         "@com_google_absl//absl/strings:string_view",
     ],

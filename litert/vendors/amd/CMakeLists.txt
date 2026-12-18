@@ -88,6 +88,9 @@ _amd_vendor_dso(dispatch_api_AMD_so LiteRtDispatch_AMD)
 add_library(compiler_plugin_AMD_so SHARED
   compiler/compiler_plugin.cc compiler/amd_lowering.cc)
 _amd_vendor_dso(compiler_plugin_AMD_so LiteRtCompilerPlugin_AMD)
+# The plugin uses LITERT_RETURN_IF_ERROR / LITERT_ASSIGN_OR_RETURN; the Abseil-free flavour of
+# those headers keeps this target free of Abseil's status libraries.
+target_compile_definitions(compiler_plugin_AMD_so PRIVATE LITERT_NO_ABSL)
 
 if(AMD_BUILD_TESTS)
   if(AMD_STANDALONE)

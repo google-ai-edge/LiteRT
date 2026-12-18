@@ -32,7 +32,9 @@ void TestIdentity(const LiteRtCompilerPluginInterface_V1* p,
   CHECK(std::string(p->get_compiler_plugin_soc_manufacturer()) == "AMD");
   LiteRtApiVersion version{};
   REQUIRE_OK(p->get_compiler_plugin_version(&version));
-  CHECK(version.major == 1);
+  CHECK(version.major == LITERT_API_VERSION_MAJOR &&
+        version.minor == LITERT_API_VERSION_MINOR &&
+        version.patch == LITERT_API_VERSION_PATCH);
 
   LiteRtHwAccelerators hw = kLiteRtHwAcceleratorNone;
   REQUIRE_OK(p->get_compiler_plugin_supported_hardware(plugin, &hw));

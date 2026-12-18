@@ -16,6 +16,13 @@
 #include "litert/c/internal/litert_logging_helper_with_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_op_code.h"
+// litert_macros.h has two unused parameters, which -Wextra reports in the
+// standalone build.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_macros.h"
+#pragma GCC diagnostic pop
 #include "litert/vendors/amd/amd_bytecode.h"
 #include "litert/vendors/amd/amd_common.h"
 #include "litert/vendors/amd/compiler/amd_lowering.h"
@@ -104,9 +111,29 @@ bool ReadJitOption(const LiteRtCompilerContext* ctx, LiteRtOptions options) {
   return TomlBool(static_cast<const char*>(payload), "jit");
 }
 
+// MIGraphX's C API, or why it cannot be used.
+litert::Expected<const amd::mgx::Api*> GetMigraphxApi() {
+  const amd::mgx::Api* api = amd::mgx::GetApi();
+  if (!api) {
+    AMD_LOG("MIGraphX unavailable: %s", amd::mgx::ApiError().c_str());
+    return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure);
+  }
+  return api;
+}
+
+// The MIGraphX target of a SoC model; an empty name selects the default.
+litert::Expected<const char*> GetMigraphxTarget(const char* soc_model) {
+  const char* target = soc_model && *soc_model ? amd::MigraphxTarget(soc_model)
+                                               : amd::DefaultMigraphxTarget();
+  if (!target) return litert::Unexpected(kLiteRtStatusErrorUnsupported);
+  return target;
+}
+
 LiteRtStatus LiteRtGetCompilerPluginVersion(LiteRtApiVersion* api_version) {
   if (!api_version) return kLiteRtStatusErrorInvalidArgument;
-  *api_version = {1, 0, 0};
+  api_version->major = LITERT_API_VERSION_MAJOR;
+  api_version->minor = LITERT_API_VERSION_MINOR;
+  api_version->patch = LITERT_API_VERSION_PATCH;
   return kLiteRtStatusOk;
 }
 
@@ -182,8 +209,8 @@ LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
       !amd::MigraphxTarget(soc_model_name)) {
     return kLiteRtStatusErrorUnsupported;
   }
-  return amd::mgx::GetApi() ? kLiteRtStatusOk
-                            : kLiteRtStatusErrorRuntimeFailure;
+  LITERT_RETURN_IF_ERROR(GetMigraphxApi());
+  return kLiteRtStatusOk;
 }
 
 LiteRtStatus LiteRtCompilerPluginPartition(
@@ -194,19 +221,13 @@ LiteRtStatus LiteRtCompilerPluginPartition(
     return kLiteRtStatusErrorInvalidArgument;
   const LiteRtCompilerContext* ctx = compiler_plugin->ctx;
   LiteRtParamIndex num_ops = 0;
-  if (ctx->get_num_subgraph_ops(subgraph, &num_ops) != kLiteRtStatusOk) {
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
+  LITERT_RETURN_IF_ERROR(ctx->get_num_subgraph_ops(subgraph, &num_ops));
   for (LiteRtParamIndex i = 0; i < num_ops; ++i) {
     LiteRtOp op = nullptr;
-    if (ctx->get_subgraph_op(subgraph, i, &op) != kLiteRtStatusOk) {
-      return kLiteRtStatusErrorRuntimeFailure;
-    }
+    LITERT_RETURN_IF_ERROR(ctx->get_subgraph_op(subgraph, i, &op));
     if (amd::IsOpSupported(ctx, op)) {
-      if (ctx->push_op(selected_ops, op, /*partition_index=*/0) !=
-          kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
+      LITERT_RETURN_IF_ERROR(
+          ctx->push_op(selected_ops, op, /*partition_index=*/0));
     } else if (const char* log = amd::GetEnv("LITERT_AMD_LOG_UNSUPPORTED_OPS");
                log && *log == '1') {
       LiteRtOpCode code = kLiteRtOpCodeTflCustom;
@@ -259,32 +280,23 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     LiteRtModel partitions, LiteRtCompiledResult* compiled_result) {
   if (!compiler_plugin || !partitions || !compiled_result)
     return kLiteRtStatusErrorInvalidArgument;
-  const char* target = soc_model && *soc_model ? amd::MigraphxTarget(soc_model)
-                                               : amd::DefaultMigraphxTarget();
-  if (!target) return kLiteRtStatusErrorUnsupported;
-  const amd::mgx::Api* api = amd::mgx::GetApi();
-  if (!api) {
-    AMD_LOG("MIGraphX unavailable: %s", amd::mgx::ApiError().c_str());
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
+  LITERT_ASSIGN_OR_RETURN(const char* target, GetMigraphxTarget(soc_model));
+  LITERT_ASSIGN_OR_RETURN(const amd::mgx::Api* api, GetMigraphxApi());
   const LiteRtCompilerContext* ctx = compiler_plugin->ctx;
 
   return Guard([&]() -> LiteRtStatus {
     LiteRtParamIndex num_subgraphs = 0;
-    if (ctx->get_num_model_subgraphs(partitions, &num_subgraphs) !=
-        kLiteRtStatusOk) {
-      return kLiteRtStatusErrorRuntimeFailure;
-    }
+    LITERT_RETURN_IF_ERROR(
+        ctx->get_num_model_subgraphs(partitions, &num_subgraphs));
     auto result = std::make_unique<LiteRtCompiledResultT>();
     result->api = api;
     amd::ModuleBuilder module;
     ModuleSink sink(&module);
     for (LiteRtParamIndex i = 0; i < num_subgraphs; ++i) {
       LiteRtSubgraph subgraph = nullptr;
+      LITERT_RETURN_IF_ERROR(ctx->get_model_subgraph(partitions, i, &subgraph));
       amd::LoweredProgram lowered;
-      if (ctx->get_model_subgraph(partitions, i, &subgraph) !=
-              kLiteRtStatusOk ||
-          !amd::LowerSubgraph(ctx, *api, subgraph, &lowered, &sink)) {
+      if (!amd::LowerSubgraph(ctx, *api, subgraph, &lowered, &sink)) {
         AMD_LOG("failed to lower partition %zu", static_cast<size_t>(i));
         return kLiteRtStatusErrorCompilation;
       }
