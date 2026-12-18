@@ -1347,6 +1347,7 @@ cc_test(
         "//tensor/backends/ml_drift:ml_drift_helpers",
         "//tensor/internal:arithmetic_helpers",
         "//tensor/internal:graph",
+        "//tensor/runners/ml_drift:ml_drift_dummy_weight_creator",
         "//tensor/utils:macros",
         "//tensor/utils:matchers",
         "@com_google_absl//absl/container:flat_hash_map",

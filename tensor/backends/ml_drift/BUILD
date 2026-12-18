@@ -376,6 +376,7 @@ cc_library(
     hdrs = ["ml_drift_helpers.h"],
     deps = [
         ":ml_drift_buffer",
+        "//tensor:buffer",
         "//tensor:datatypes",
         "//tensor/internal:graph",
         "//tensor/utils:macros",

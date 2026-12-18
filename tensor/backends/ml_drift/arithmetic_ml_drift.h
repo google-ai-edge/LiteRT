@@ -17,6 +17,8 @@ limitations under the License.
 #define THIRD_PARTY_ODML_LITERT_TENSOR_BACKENDS_ML_DRIFT_ARITHMETIC_ML_DRIFT_H_
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
 #include "tensor/arithmetic_graph.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/internal/graph.h"
@@ -34,6 +36,14 @@ class MlDriftOperation : public graph::BackendExtension {
   virtual absl::Status ToMlDrift(const graph::Operation& op,
                                  MlDriftBuildContext& ctx) const = 0;
 };
+
+// Returns true when `op` (a FullyConnected) lowers to Convolution with host
+// weights instead of FullyConnectedExternalWeights, avoiding per-run
+// `weights_convert` nodes for large-spatial FP32 FCs.
+bool ShouldLowerFcAsConstConv(const graph::Operation& op,
+                              const MlDriftBuildContext& ctx,
+                              const ml_drift::BHWC& input_shape,
+                              ml_drift::DataType input_float_type);
 
 namespace graph {
 

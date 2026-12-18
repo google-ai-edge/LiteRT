@@ -785,6 +785,14 @@ class CompiledMlDriftModelRunner {
   // and decode `CompiledMlDriftModelRunner` instances sharing an `Environment`
   // avoids re-packing weights on the CPU and avoids allocating duplicate
   // constant weight buffers/textures on the GPU.
+  //
+  // Note: Large-spatial constant FP32 `FullyConnected` weights whose consumers
+  // all lower to `Convolution` are embedded directly by ML Drift when not
+  // already present in `descriptors`, avoiding per-run `weights_convert` at the
+  // cost of per-runner GPU copies if multiple large-spatial runners share the
+  // same FP32 weight. If an earlier pass (e.g. decode or `EmbeddingLookup`)
+  // already cached the weight in `descriptors`, subsequent runners reuse that
+  // cached GPU handle instead of duplicating it in `Convolution`.
   struct SharedWeightsCache {
     // Guards concurrent `BuildModel()` lookups and uploads when a backend
     // finalizes multiple passes in parallel (e.g. Metal `Warmup()`).
@@ -2643,9 +2651,10 @@ class CompiledMlDriftModelRunner {
         const bool is_fused_weight = absl::StrContains(info.name, '+');
         const bool is_leaf_weight = weights_tensor.group != nullptr &&
                                     weights_tensor.group->producer == nullptr;
-        // Reuse a packed descriptor of the shared cache before looking at the
-        // host buffer, so that recompiling a graph whose host weights were
-        // released or replaced by bufferless stubs still finds them.
+        // Reuse a packed descriptor of the shared cache before checking the
+        // const-conv skip or host buffer, so already-cached weights are reused
+        // across passes instead of duplicated in `Convolution` or
+        // re-materialized after `ReleaseMaterializedData()`.
         if (is_leaf_weight && !info.name.empty() &&
             conversion_ctx_.shared_weight_descriptors != nullptr) {
           auto shared_it =
@@ -2665,6 +2674,63 @@ class CompiledMlDriftModelRunner {
             }
             continue;
           }
+        }
+        // Large-spatial FP32 FullyConnected ops lower directly to Convolution
+        // with host weights. Skip FC-layout pre-packing (and fused buffer
+        // eviction) when every consumer of `weights_tensor` in this graph takes
+        // that path, avoiding unused FC-packed GPU weight uploads. Check both
+        // `kFloat16` and `kFloat32` (the two precision buckets of
+        // `GetConvPrecision`) and both `b == 1` and `b > 1` spatial shapes in
+        // case an upstream op (such as batched `EmbeddingLookup`) emits a
+        // different BHWC batch split than `ShapeToBHWC(in_info->shape)`.
+        if (op->GetName() == "FullyConnected" && info.type == Type::kFP32) {
+          bool all_consumers_const_conv = true;
+          for (const graph::Operation* consumer : execution_plan) {
+            bool uses_weight = false;
+            for (const graph::Tensor& inp : consumer->inputs) {
+              if (inp == weights_tensor) {
+                uses_weight = true;
+                break;
+              }
+            }
+            if (!uses_weight) continue;
+            if (consumer->GetName() != "FullyConnected" ||
+                consumer->inputs.size() < 2 ||
+                consumer->inputs[1] != weights_tensor) {
+              all_consumers_const_conv = false;
+              break;
+            }
+            auto in_info = graph::GetInfo(consumer->inputs[0]);
+            if (!in_info.ok()) {
+              all_consumers_const_conv = false;
+              break;
+            }
+            auto in_bhwc = ShapeToBHWC(in_info->shape);
+            if (!in_bhwc.ok()) {
+              all_consumers_const_conv = false;
+              break;
+            }
+            const int spatial = in_bhwc->b * in_bhwc->h * in_bhwc->w;
+            if (spatial <= 0) {
+              all_consumers_const_conv = false;
+              break;
+            }
+            const auto check_shape = [&](const ml_drift::BHWC& shape) {
+              return ShouldLowerFcAsConstConv(*consumer, conversion_ctx_, shape,
+                                              ml_drift::DataType::kFloat16) &&
+                     ShouldLowerFcAsConstConv(*consumer, conversion_ctx_, shape,
+                                              ml_drift::DataType::kFloat32);
+            };
+            if (!check_shape(*in_bhwc) ||
+                (spatial > 1 &&
+                 !check_shape(ml_drift::BHWC(spatial, 1, 1, in_bhwc->c))) ||
+                (in_bhwc->b > 1 &&
+                 !check_shape(ml_drift::BHWC(1, 1, spatial, in_bhwc->c)))) {
+              all_consumers_const_conv = false;
+              break;
+            }
+          }
+          if (all_consumers_const_conv) continue;
         }
         if (info.buffer == nullptr) {
           if (is_fused_weight) {
