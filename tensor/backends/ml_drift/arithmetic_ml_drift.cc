@@ -1448,6 +1448,13 @@ absl::Status CheckIsNotQuantizedConstant(const graph::Tensor& tensor,
   return absl::OkStatus();
 }
 
+// Experimental: lower float FCs that ML Drift would run as convolutions to
+// `Convolution` with host weights (see FullyConnected below).
+bool FcAsConstConvEnabled() {
+  const char* env = std::getenv("LRT_FC_CONST_CONV");
+  return env != nullptr && std::string(env) == "1";
+}
+
 }  // namespace
 
 namespace graph {
@@ -2111,7 +2118,69 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
     return has_key(float_type);
   };
   ml_drift::GpuModelBuilder::TensorHandle out;
-  if (weights_info.type == Type::kFP32) {
+  // Experimental (LRT_FC_CONST_CONV=1): when ML Drift would not run this as a
+  // fully connected kernel (large spatial size), `FullyConnectedExternalWeights`
+  // runs a convolution whose weights layout differs from the FC layout the
+  // weights were packed in, and re-lays out the constant weights on every run
+  // (`weights_convert_*` nodes). Lowering to `Convolution` with host weights
+  // instead lets ML Drift pack the weights once for the selected kernel, as the
+  // LiteRT GPU delegate does for .tflite models.
+  bool lowered_as_const_conv = false;
+  if (weights_info.type == Type::kFP32 && weights_info.buffer != nullptr &&
+      weights_info.shape.size() == 2 && weights_ohwi.o > 0 &&
+      weights_ohwi.i > 0 &&
+      input.tensor_desc.GetBHWCShape().c == weights_ohwi.i &&
+      !ctx.external_weight_names.contains(weights_info.name) &&
+      FcAsConstConvEnabled()) {
+    const graph::TensorInformation* bias_info = nullptr;
+    bool bias_ok = true;
+    if (op.inputs.size() >= 3) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(const auto& bi, graph::GetInfo(op.inputs[2]));
+      bias_info = &bi;
+      // Only a constant rank 1 bias with one value per output channel.
+      bias_ok = bi.buffer != nullptr && bi.type == Type::kFP32 &&
+                bi.shape.size() == 1 && bi.shape[0] == weights_ohwi.o &&
+                !ctx.external_weight_names.contains(bi.name);
+    }
+    ml_drift::BHWC dst_shape = input.tensor_desc.GetBHWCShape();
+    dst_shape.c = weights_ohwi.o;
+    const ml_drift::GpuInfo& gpu_info = ctx.gpu_model_builder->gpu_info();
+    if (bias_ok &&
+        !ml_drift::IsFullyConnectedRecommended(
+            gpu_info, ctx.gpu_model_builder->GetConvPrecision(float_type),
+            weights_ohwi, dst_shape)) {
+      ml_drift::Convolution2DAttributes attr;
+      attr.padding.prepended = ml_drift::HW(0, 0);
+      attr.padding.appended = ml_drift::HW(0, 0);
+      auto& w = attr.weights.emplace<
+          ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32>>();
+      w.shape = weights_ohwi;
+      {
+        auto locked = weights_info.buffer->Lock();
+        auto floats = std::move(locked).As<const float>();
+        const size_t n = static_cast<size_t>(weights_ohwi.DimensionsProduct());
+        if (floats.size() < n) {
+          return absl::InvalidArgumentError("FC weight buffer too small");
+        }
+        w.data.assign(floats.data(), floats.data() + n);
+      }
+      if (bias_info != nullptr) {
+        auto locked = bias_info->buffer->Lock();
+        auto floats = std::move(locked).As<const float>();
+        const size_t bias_n = static_cast<size_t>(weights_ohwi.o);
+        if (floats.size() < bias_n) {
+          return absl::InvalidArgumentError("FC bias buffer too small");
+        }
+        attr.bias.shape = ml_drift::Linear(weights_ohwi.o);
+        attr.bias.data.assign(floats.data(), floats.data() + bias_n);
+      }
+      out = ctx.gpu_model_builder->Convolution(input, attr);
+      lowered_as_const_conv = true;
+    }
+  }
+  if (lowered_as_const_conv) {
+    // Lowered above.
+  } else if (weights_info.type == Type::kFP32) {
     auto actual_input = input;
     auto actual_float_type = float_type;
     bool needs_cast_back = false;
@@ -2436,6 +2505,22 @@ absl::Status OpMixin<BatchMatMulOperation, MlDriftMixinTag>::ToMlDrift(
   ml_drift::BatchedMatMulAttributes attr;
   attr.transpose_left = data.adj_x;
   attr.transpose_right = data.adj_y;
+  // ML Drift's BatchedMatMul multiplies the (W, C) matrices of a [1, H, W, C]
+  // tensor: the BHWC batch must be 1 (a rank 4 [B, H, M, K] operand with B > 1
+  // is silently mis-computed, e.g. every batch gets the same result). Fold the
+  // batch into H on both sides and restore the output shape afterwards.
+  bool folded_batch = false;
+  if (!rank2_rhs) {
+    const ml_drift::BHWC ls = lhs.tensor_desc.GetBHWCShape();
+    const ml_drift::BHWC rs = rhs.tensor_desc.GetBHWCShape();
+    if (ls.b > 1 && rs.b == ls.b && rs.h == ls.h) {
+      lhs = ctx.gpu_model_builder->Reshape(
+          lhs, ml_drift::BHWC(1, ls.b * ls.h, ls.w, ls.c));
+      rhs = ctx.gpu_model_builder->Reshape(
+          rhs, ml_drift::BHWC(1, rs.b * rs.h, rs.w, rs.c));
+      folded_batch = true;
+    }
+  }
   if (attr.transpose_right) {
     const int k = rhs_info.shape.back();
     if (k % 4 != 0) {
@@ -2447,8 +2532,9 @@ absl::Status OpMixin<BatchMatMulOperation, MlDriftMixinTag>::ToMlDrift(
   }
   LRT_TENSOR_ASSIGN_OR_RETURN(
       auto out, ctx.gpu_model_builder->BatchedMatMul(lhs, rhs, attr));
-  if (rank2_rhs) {
-    // The result is a single (1, 1, rows, N) matrix.
+  if (rank2_rhs || folded_batch) {
+    // The result is a single (1, 1, rows, N) matrix (rank 2 rhs) or a
+    // batch-folded (1, B * H, M, N) tensor.
     LRT_TENSOR_ASSIGN_OR_RETURN(const auto& out_info,
                                 graph::GetInfo(outputs[0]));
     LRT_TENSOR_ASSIGN_OR_RETURN(auto out_shape, ShapeToBHWC(out_info.shape));

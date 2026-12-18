@@ -2430,5 +2430,118 @@ TEST(MetalDecodeQuantizedFcNumericalTest,
   }
 }
 
+// ML Drift's BatchedMatMul multiplies the (W, C) matrices of a [1, H, W, C]
+// tensor. A rank 4 [B, H, M, K] operand with B > 1 used to give every batch the
+// same result; the lowering folds B into H.
+TEST(MlDriftBatchMatMulNumericalTest, BatchGreaterThanOneMatchesReference) {
+  constexpr int kB = 2, kH = 3, kM = 4, kK = 8, kN = 4;
+  MlDriftTestBackendBridge bridge(ml_drift::CalculationsPrecision::kF32);
+  ASSERT_THAT(bridge.Initialize(), IsOk());
+  Tensor<MlDriftMixinTag> lhs(
+      {.name = "lhs", .type = Type::kFP32, .shape = {kB, kH, kM, kK}});
+  Tensor<MlDriftMixinTag> rhs(
+      {.name = "rhs", .type = Type::kFP32, .shape = {kB, kH, kK, kN}});
+  Tensor<MlDriftMixinTag> out = BatchMatMul(lhs, rhs);
+  ASSERT_THAT(bridge.BuildGraph({TensorHandle(lhs), TensorHandle(rhs)},
+                                {TensorHandle(out)}),
+              IsOk());
+
+  std::vector<float> lhs_data(kB * kH * kM * kK);
+  std::vector<float> rhs_data(kB * kH * kK * kN);
+  for (size_t i = 0; i < lhs_data.size(); ++i) {
+    lhs_data[i] = 0.1f * static_cast<float>((i * 7 + 3) % 11) - 0.5f;
+  }
+  for (size_t i = 0; i < rhs_data.size(); ++i) {
+    rhs_data[i] = 0.1f * static_cast<float>((i * 5 + 1) % 13) - 0.6f;
+  }
+  for (auto [t, data] : {std::pair{&lhs, &lhs_data}, std::pair{&rhs, &rhs_data}}) {
+    ASSERT_THAT(bridge.SetInput(TensorHandle(*t),
+                                absl::MakeConstSpan(
+                                    reinterpret_cast<const std::byte*>(data->data()),
+                                    data->size() * sizeof(float))),
+                IsOk());
+  }
+  ASSERT_THAT(bridge.Execute(), IsOk());
+  std::vector<float> actual(kB * kH * kM * kN, 0.0f);
+  ASSERT_THAT(
+      bridge.GetOutput(TensorHandle(out),
+                       absl::MakeSpan(reinterpret_cast<std::byte*>(actual.data()),
+                                      actual.size() * sizeof(float))),
+      IsOk());
+
+  std::vector<float> expected(actual.size(), 0.0f);
+  for (int bh = 0; bh < kB * kH; ++bh) {
+    for (int m = 0; m < kM; ++m) {
+      for (int n = 0; n < kN; ++n) {
+        float acc = 0.0f;
+        for (int k = 0; k < kK; ++k) {
+          acc += lhs_data[(bh * kM + m) * kK + k] * rhs_data[(bh * kK + k) * kN + n];
+        }
+        expected[(bh * kM + m) * kN + n] = acc;
+      }
+    }
+  }
+  EXPECT_THAT(actual, Pointwise(FloatNear(1e-4), expected));
+}
+
+// With LRT_FC_CONST_CONV=1, a float FullyConnected that ML Drift runs as a
+// convolution (more rows than the FC kernel handles) is lowered to Convolution
+// with host weights, so the constant weights are packed once at build time
+// instead of being re-laid out by a weights_convert node on every run.
+TEST(MlDriftFcConstConvTest, LargeSpatialFcPacksConstantWeightsOnce) {
+  constexpr int kRows = 1024, kIn = 64, kOut = 32;
+  std::vector<float> w_data(kOut * kIn), b_data(kOut), x_data(kRows * kIn);
+  for (size_t i = 0; i < w_data.size(); ++i) {
+    w_data[i] = 0.02f * static_cast<float>((i * 7 + 3) % 17) - 0.15f;
+  }
+  for (int o = 0; o < kOut; ++o) b_data[o] = 0.05f * static_cast<float>(o % 9 - 4);
+  for (size_t i = 0; i < x_data.size(); ++i) {
+    x_data[i] = 0.1f * static_cast<float>((i * 5 + 1) % 13) - 0.6f;
+  }
+  std::vector<float> expected(kRows * kOut);
+  for (int r = 0; r < kRows; ++r) {
+    for (int o = 0; o < kOut; ++o) {
+      float acc = b_data[o];
+      for (int i = 0; i < kIn; ++i) acc += x_data[r * kIn + i] * w_data[o * kIn + i];
+      expected[r * kOut + o] = acc;
+    }
+  }
+
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled ? "LRT_FC_CONST_CONV=1" : "default");
+    std::optional<ScopedEnvOverride> env;
+    if (enabled) env.emplace("LRT_FC_CONST_CONV", "1");
+    MlDriftTestBackendBridge bridge(ml_drift::CalculationsPrecision::kF32);
+    ASSERT_THAT(bridge.Initialize(), IsOk());
+    Tensor<MlDriftMixinTag> x(
+        {.name = "x", .type = Type::kFP32, .shape = {1, kRows, kIn}});
+    Tensor<MlDriftMixinTag> w(
+        {.name = "w", .type = Type::kFP32, .shape = {kOut, kIn}, .buffer = w_data});
+    Tensor<MlDriftMixinTag> b(
+        {.name = "b", .type = Type::kFP32, .shape = {kOut}, .buffer = b_data});
+    Tensor<MlDriftMixinTag> out = FullyConnected(x, w, b);
+    ASSERT_THAT(bridge.BuildGraph({TensorHandle(x)}, {TensorHandle(out)}), IsOk());
+    // By default the convolution re-lays out the FC-packed weights every run.
+    EXPECT_EQ(absl::c_any_of(bridge.last_node_names(),
+                             [](const std::string& name) {
+                               return absl::StartsWith(name, "weights_convert");
+                             }),
+              !enabled);
+    ASSERT_THAT(
+        bridge.SetInput(TensorHandle(x),
+                        absl::MakeConstSpan(reinterpret_cast<const std::byte*>(x_data.data()),
+                                            x_data.size() * sizeof(float))),
+        IsOk());
+    ASSERT_THAT(bridge.Execute(), IsOk());
+    std::vector<float> actual(expected.size(), 0.0f);
+    ASSERT_THAT(
+        bridge.GetOutput(TensorHandle(out),
+                         absl::MakeSpan(reinterpret_cast<std::byte*>(actual.data()),
+                                        actual.size() * sizeof(float))),
+        IsOk());
+    EXPECT_THAT(actual, Pointwise(FloatNear(1e-4), expected));
+  }
+}
+
 }  // namespace
 }  // namespace litert::tensor
