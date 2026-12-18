@@ -277,6 +277,19 @@ class ModuleSink final : public amd::WeightSink {
 // off), so the weights can stay resident and be shared.
 bool CompileProgram(const amd::mgx::Api& api, amd::mgx::Handle program,
                     const char* target) {
+  // Experimental: LITERT_AMD_FP16=1 runs the program's float ops in FP16
+  // (MIGraphX quantize_fp16, as ORT's migraphx_fp16_enable does).
+  if (const char* fp16 = amd::GetEnv("LITERT_AMD_FP16");
+      fp16 && fp16[0] == '1') {
+    if (!api.quantize_fp16) {
+      AMD_LOG("LITERT_AMD_FP16=1 but libmigraphx lacks migraphx_quantize_fp16");
+      return false;
+    }
+    if (api.quantize_fp16(program) != kSuccess) {
+      AMD_LOG("migraphx_quantize_fp16 failed");
+      return false;
+    }
+  }
   Owned mgx_target(api.target_destroy);
   Owned options(api.compile_options_destroy);
   if (api.target_create(mgx_target.out(), target) != kSuccess ||

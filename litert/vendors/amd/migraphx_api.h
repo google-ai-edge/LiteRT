@@ -78,8 +78,9 @@ struct TypeMap {
   X(load, (Handle*, const char*, Handle))
 
 // Entry points the library may lack; their members stay nullptr when it does.
-#define AMD_MGX_OPTIONAL_API(X) \
-  X(program_run_async, (Handle*, Handle, Handle, void*, const char*))
+#define AMD_MGX_OPTIONAL_API(X)                                      \
+  X(program_run_async, (Handle*, Handle, Handle, void*, const char*)) \
+  X(quantize_fp16, (Handle))  // program -> FP16 compute, all float ops
 
 // Each member `name` is the C function `migraphx_<name>`; all return
 // migraphx_status.
