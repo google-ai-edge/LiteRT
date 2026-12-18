@@ -3057,6 +3057,69 @@ Bytes GdnOptions(int mode, const std::string& dtype) {
   return b;
 }
 
+// A width-1 FlexBuffer map. kind 0 is an int (indirect when it does not fit in a byte), 1 a bool,
+// 2 a float32. Keys are stored in sorted order, which is how FlexBuffers writes a map.
+struct FlexField {
+  std::string key;
+  int kind = 0;
+  int64_t i = 0;
+  float f = 0;
+};
+Bytes FlexAttrs(std::vector<FlexField> fields) {
+  std::sort(fields.begin(), fields.end(), [](const FlexField& a, const FlexField& b) { return a.key < b.key; });
+  Bytes b;
+  std::vector<size_t> key_at, val_at(fields.size(), 0);
+  std::vector<char> indirect(fields.size(), 0);
+  for (const FlexField& f : fields) {
+    key_at.push_back(b.size());
+    b.insert(b.end(), f.key.begin(), f.key.end());
+    b.push_back(0);
+  }
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const bool big = fields[i].kind == 0 && (fields[i].i < 0 || fields[i].i > 255);
+    if (fields[i].kind != 2 && !big) continue;
+    indirect[i] = 1;
+    val_at[i] = b.size();
+    uint32_t bits = 0;
+    if (fields[i].kind == 2) {
+      std::memcpy(&bits, &fields[i].f, 4);
+    } else {
+      bits = static_cast<uint32_t>(static_cast<int32_t>(fields[i].i));
+    }
+    for (int k = 0; k < 4; ++k) b.push_back(static_cast<uint8_t>((bits >> (8 * k)) & 0xff));
+  }
+  const size_t keys = b.size();
+  for (size_t i = 0; i < fields.size(); ++i) b.push_back(static_cast<uint8_t>((keys + i) - key_at[i]));
+  const size_t map = b.size() + 3;
+  b.push_back(static_cast<uint8_t>(map - 3 - keys));
+  b.push_back(1);
+  b.push_back(static_cast<uint8_t>(fields.size()));
+  for (size_t i = 0; i < fields.size(); ++i) {
+    b.push_back(indirect[i] ? static_cast<uint8_t>((map + i) - val_at[i]) : static_cast<uint8_t>(fields[i].i));
+  }
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (fields[i].kind == 1) b.push_back(static_cast<uint8_t>(26 << 2));
+    else if (!indirect[i]) b.push_back(static_cast<uint8_t>(1 << 2));
+    else b.push_back(static_cast<uint8_t>(fields[i].kind == 2 ? ((8 << 2) | 2) : ((6 << 2) | 2)));
+  }
+  const size_t end = b.size();
+  b.push_back(static_cast<uint8_t>(end - map));
+  b.push_back(static_cast<uint8_t>(9 << 2));
+  b.push_back(1);
+  return b;
+}
+FlexField FInt(const char* key, int64_t v) { return {key, 0, v, 0}; }
+FlexField FBool(const char* key, bool v) { return {key, 1, v ? 1 : 0, 0}; }
+FlexField FReal(const char* key, float v) { return {key, 2, 0, v}; }
+
+void AddComposite(LiteRtSubgraphT& g, const std::string& name, const Bytes& attrs,
+                  const std::vector<LiteRtTensor>& ins, const std::vector<LiteRtTensor>& outs) {
+  fake::OpOptions o;
+  o.composite_name = name;
+  o.composite_attributes = attrs;
+  fake::AddMultiOutputOp(g, kLiteRtOpCodeShloComposite, ins, outs, o);
+}
+
 // The reference kernel's recurrent form, per head: S *= exp(min(g, 0)); delta = (v - S^T k) *
 // max(beta, 0); S += k delta^T; out = S^T q. Steps at or beyond valid_len leave S alone and
 // output 0. Key head h / (H / Hk) serves head h.
@@ -3335,7 +3398,180 @@ void CaseNms(const Backend& b, const char* name, bool v5, int n, int m, float io
   ExpectAll(name, b, g, {boxes, scores, {iou_thr}}, want);
 }
 
+// The odml composites a Qwen3.5 export emits. Each case is one composite, so a pass means the
+// plugin selected it and the lowering matches the export's formula.
+void CaseComposites(const Backend& b) {
+  auto silu = [](float x) { return x / (1.f + std::exp(-x)); };
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {1, 1, 4}), w = Input(g, {4}), y = fake::AddTensor(g, {1, 1, 4});
+    AddComposite(g, "odml.rms_norm", FlexAttrs({FReal("epsilon", 0.01f)}), {x, w}, {y});
+    g.outputs = {y};
+    const Floats xv = {1, 2, 3, 4}, wv = {1, 1, 1, 2};
+    float mean = 0;
+    for (float v : xv) mean += v * v;
+    mean /= 4.f;
+    const float inv = 1.f / std::sqrt(mean + 0.01f);
+    Floats want(4);
+    for (int i = 0; i < 4; ++i) want[i] = xv[i] * inv * wv[i];
+    Expect("composite rms_norm", b, g, {xv, wv}, want, 1e-5f);
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {1, 1, 4}), y = fake::AddTensor(g, {1, 1, 2});
+    AddComposite(g, "odml.swiglu", FlexAttrs({FInt("gate_size", 2)}), {x}, {y});
+    g.outputs = {y};
+    const Floats xv = {0.5f, -1.f, 2.f, 3.f};
+    Expect("composite swiglu", b, g, {xv}, {silu(xv[0]) * xv[2], silu(xv[1]) * xv[3]}, 1e-5f);
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {1, 1, 2}), st = Input(g, {1, 2, 2}), w = Input(g, {1, 3, 2});
+    LiteRtTensor y = fake::AddTensor(g, {1, 1, 2}), ns = fake::AddTensor(g, {1, 2, 2});
+    AddComposite(g, "odml.short_conv_step",
+                 FlexAttrs({FInt("conv_L_cache", 3), FBool("is_gated", false), FBool("use_silu", true)}), {x, st, w},
+                 {y, ns});
+    g.outputs = {y, ns};
+    const Floats xv = {0.5f, -0.25f}, sv = {0.1f, 0.2f, 0.3f, 0.4f}, wv = {1.f, 0.5f, -1.f, 0.25f, 0.5f, -0.5f};
+    Floats conv(2);
+    for (int c = 0; c < 2; ++c) {
+      conv[c] = sv[c] * wv[c] + sv[2 + c] * wv[2 + c] + xv[c] * wv[4 + c];
+    }
+    ExpectAll("composite short_conv_step", b, g, {xv, sv, wv},
+              {{silu(conv[0]), silu(conv[1])}, {sv[2], sv[3], xv[0], xv[1]}}, 1e-5f, 2e-4f);
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor ku = Input(g, {1, 1, 1, 2}), vu = Input(g, {1, 1, 1, 2}), rt = TypedInput(g, kI32, {1, 1, 1, 2});
+    LiteRtTensor kc = Input(g, {1, 1, 4, 2}), vc = Input(g, {1, 1, 2, 4});
+    LiteRtTensor ki = TypedInput(g, kI32, {4}), vi = TypedInput(g, kI32, {4});
+    LiteRtTensor ko = fake::AddTensor(g, {1, 1, 4, 2}), vo = fake::AddTensor(g, {1, 1, 2, 4});
+    AddComposite(g, "odml.cache_update", FlexAttrs({FInt("cache_size", 4), FInt("head_size", 2), FBool("is_ring_buffer", false)}),
+                 {ku, vu, rt, kc, vc, ki, vi}, {ko, vo});
+    g.outputs = {ko, vo};
+    const Floats kuv = {3.f, 4.f}, vuv = {5.f, 6.f}, kcv = Random(8, 7), vcv = Random(8, 8);
+    Floats kw = kcv, vw = vcv;
+    kw[2 * 2] = kuv[0];
+    kw[2 * 2 + 1] = kuv[1];  // time axis 2, position 2
+    vw[2] = vuv[0];
+    vw[6] = vuv[1];  // cache [1,1,2,4], value time on axis 3 at position 2, one row per channel
+    ExpectAll("composite cache_update", b, g,
+              {kuv, vuv, Wire(kI32, {0, 0}), kcv, vcv, Wire(kI32, {0, 0, 2, 0}), Wire(kI32, {0, 0, 0, 2})},
+              {kw, vw});
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor q = Input(g, {1, 2, 1, 4}), k = Input(g, {1, 1, 3, 4}), v = Input(g, {1, 1, 4, 3});
+    LiteRtTensor mask = TypedInput(g, kBool, {1, 1, 1, 3}), param = TypedInput(g, kI32, {2});
+    LiteRtTensor y = fake::AddTensor(g, {1, 2, 1, 4});
+    AddComposite(g, "odml.sdpa_transposed", FlexAttrs({FInt("k_ts_idx", 2), FInt("v_ts_idx", 3), FBool("is_causal", true)}),
+                 {q, k, v, mask, param}, {y});
+    g.outputs = {y};
+    const Floats qv = {1, 0, 0, 0, 0, 1, 0, 0}, kv = Random(12, 9, -0.5f, 0.5f), vv = Random(12, 10, -0.5f, 0.5f);
+    const float maskv[3] = {1, 1, 0};
+    Floats want(8);
+    for (int h = 0; h < 2; ++h) {
+      float row[3];
+      float mx = -1e30f;
+      for (int s = 0; s < 3; ++s) {
+        float dot = 0;
+        for (int d = 0; d < 4; ++d) dot += qv[h * 4 + d] * kv[s * 4 + d];
+        row[s] = maskv[s] ? dot : -10000.f;
+        mx = std::max(mx, row[s]);
+      }
+      float sum = 0;
+      for (float& r : row) {
+        r = std::exp(r - mx);
+        sum += r;
+      }
+      for (float& r : row) r /= sum;
+      for (int d = 0; d < 4; ++d) {
+        float acc = 0;
+        for (int s = 0; s < 3; ++s) acc += row[s] * vv[d * 3 + s];  // v is [1,1,4,3]
+        want[h * 4 + d] = acc;
+      }
+    }
+    Expect("composite sdpa_transposed", b, g, {qv, kv, vv, Wire(kBool, {1, 1, 0}), Wire(kI32, {0, 1})}, want, 1e-4f, 1e-4f);
+  }
+  {
+    LiteRtSubgraphT g;
+    const int d = 4;
+    LiteRtTensor x = Input(g, {1, 1, 16}), pos = TypedInput(g, kI32, {1, 1});
+    LiteRtTensor qw = Input(g, {d}), kw = Input(g, {d});
+    LiteRtTensor qo = fake::AddTensor(g, {1, 2, 1, d}), ko = fake::AddTensor(g, {1, 1, 1, d}), vo = fake::AddTensor(g, {1, 1, 1, d});
+    AddComposite(g, "odml.qkv_norm_rope",
+                 FlexAttrs({FInt("num_heads", 2), FInt("num_kv_heads", 1), FInt("head_dim", d), FReal("epsilon", 1e-4f),
+                            FReal("min_timescale", 1.f), FReal("max_timescale", 100.f), FReal("proportion", 0.5f),
+                            FBool("has_v_norm", false)}),
+                 {x, pos, qw, kw}, {qo, ko, vo});
+    g.outputs = {qo, ko, vo};
+    const Floats xv = Random(16, 11, 0.2f, 1.2f), qwv = {1, 1, 1, 1}, kwv = {1, 0.5f, 1, 2};
+    auto norm = [](Floats h, const Floats& w, float eps) {
+      float mean = 0;
+      for (float v : h) mean += v * v;
+      mean /= static_cast<float>(h.size());
+      const float inv = 1.f / std::sqrt(mean + eps);
+      for (size_t i = 0; i < h.size(); ++i) h[i] *= inv * w[i];
+      return h;
+    };
+    Floats q0 = norm({xv.begin(), xv.begin() + 4}, qwv, 1e-4f);
+    Floats q1 = norm({xv.begin() + 4, xv.begin() + 8}, qwv, 1e-4f);
+    Floats kk = norm({xv.begin() + 8, xv.begin() + 12}, kwv, 1e-4f);
+    Floats vv(xv.begin() + 12, xv.end());
+    const float c0 = std::cos(1.f), s0 = std::sin(1.f), c1 = 1.f, s1 = 0.f;
+    auto rotate = [&](Floats h) {
+      const float l0 = h[0], l1 = h[1], r0 = h[2], r1 = h[3];
+      h[0] = l0 * c0 - r0 * s0;
+      h[1] = l1 * c1 - r1 * s1;
+      h[2] = r0 * c0 + l0 * s0;
+      h[3] = r1 * c1 + l1 * s1;
+      return h;
+    };
+    q0 = rotate(q0);
+    q1 = rotate(q1);
+    kk = rotate(kk);
+    Floats qw_out, kw_out;
+    qw_out.insert(qw_out.end(), q0.begin(), q0.end());
+    qw_out.insert(qw_out.end(), q1.begin(), q1.end());
+    ExpectAll("composite qkv_norm_rope", b, g, {xv, Wire(kI32, {1}), qwv, kwv}, {qw_out, kk, vv}, 2e-5f, 2e-4f);
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor conv = Input(g, {1, 1, 6}), zba = Input(g, {1, 1, 4}), al = Input(g, {1}), dt = Input(g, {1});
+    LiteRtTensor nw = Input(g, {2}), st = Input(g, {1, 1, 2, 2});
+    LiteRtTensor y = fake::AddTensor(g, {1, 1, 2}), ns = fake::AddTensor(g, {1, 1, 2, 2});
+    AddComposite(g, "odml.gated_delta_block",
+                 FlexAttrs({FReal("eps", 1e-5f), FReal("norm_eps", 1e-5f), FInt("mode", 0)}), {conv, zba, al, dt, nw, st},
+                 {y, ns});
+    g.outputs = {y, ns};
+    const Floats cv = {0.2f, -0.3f, 0.4f, 0.1f, 0.5f, -0.2f}, zv = {0.3f, -0.4f, 0.5f, -0.6f};
+    const Floats av = {0.1f}, dv = {0.2f}, wv = {1.f, 0.5f}, sv = {0.1f, -0.2f, 0.3f, 0.4f};
+    auto l2 = [](Floats h, float eps, float scale) {
+      float mean = 0;
+      for (float v : h) mean += v * v;
+      const float inv = 1.f / std::sqrt(mean / static_cast<float>(h.size()) + eps / static_cast<float>(h.size()));
+      const float mul = scale / std::sqrt(static_cast<float>(h.size()));
+      for (float& v : h) v *= inv * mul;
+      return h;
+    };
+    Floats q = l2({cv[0], cv[1]}, 1e-5f, 1.f / std::sqrt(2.f));
+    Floats k = l2({cv[2], cv[3]}, 1e-5f, 1.f);
+    const Floats v = {cv[4], cv[5]};
+    const float a = zv[3] + dv[0];
+    const float soft = std::max(a, 0.f) + std::log(1.f + std::exp(-std::fabs(a)));
+    const float beta = 1.f / (1.f + std::exp(-zv[2]));
+    const float gate = -std::exp(av[0]) * soft;
+    Floats core, state;
+    RefGatedDelta(q, k, v, {beta}, {gate}, sv, {}, {1, 1, 1, 1, 2, 2}, &core, &state);
+    float mean = core[0] * core[0] + core[1] * core[1];
+    const float inv = 1.f / std::sqrt(mean / 2.f + 1e-5f);
+    const Floats out = {core[0] * inv * wv[0] * silu(zv[0]), core[1] * inv * wv[1] * silu(zv[1])};
+    ExpectAll("composite gated_delta_block", b, g, {cv, zv, av, dv, wv, sv}, {out, state}, 2e-4f, 2e-4f);
+  }
+}
+
 void CaseCoverage(const Backend& b) {
+  CaseComposites(b);
   CaseNms(b, "nms v4", false, 12, 5, 0.3f, 0.2f, 60);
   CaseNms(b, "nms v5 padded", true, 8, 10, 0.5f, 0.3f, 61);
   CaseNms(b, "nms v4 single result", false, 6, 1, 0.5f, 0.f, 62);
@@ -3682,8 +3918,27 @@ void CaseCoverageRejections(const Backend& b) {
     CHECK(one(kLiteRtOpCodeShloDynamicUpdateSlice, {Input(g, {4, 5}), Input(g, {2, 2}), s0, s1},
               fake::AddTensor(g, {4, 5}), g) == 0);
   }
+  {
+    LiteRtSubgraphT g;  // an unknown composite stays unselected, so LiteRT can inline it
+    fake::OpOptions o;
+    o.composite_name = "odml.not_a_real_op";
+    fake::AddOp(g, kLiteRtOpCodeShloComposite, {Input(g, {2, 3})}, fake::AddTensor(g, {2, 3}), o);
+    CHECK(selected(g) == 0);
+  }
+  {
+    LiteRtSubgraphT g;  // a ring-buffer cache and a gated short conv are not the formulas lowered here
+    fake::OpOptions o;
+    o.composite_name = "odml.cache_update";
+    o.composite_attributes = FlexAttrs({FBool("is_ring_buffer", true)});
+    std::vector<LiteRtTensor> ins = {Input(g, {1, 1, 1, 2}), Input(g, {1, 1, 1, 2}), TypedInput(g, kI32, {4}),
+                                     Input(g, {1, 1, 4, 2}), Input(g, {1, 1, 2, 4}), TypedInput(g, kI32, {4}),
+                                     TypedInput(g, kI32, {4})};
+    fake::AddMultiOutputOp(g, kLiteRtOpCodeShloComposite, ins, {fake::AddTensor(g, {1, 1, 4, 2}), fake::AddTensor(g, {1, 1, 2, 4})}, o);
+    CHECK(selected(g) == 0);
+  }
   // Options, attributes or subgraphs the compiler context does not expose; stateful, random or
-  // complex ops. Inlined composites reach the plugin as their decomposition.
+  // complex ops. A composite with no name (and any name this plugin does not implement) stays
+  // unselected, so LiteRT inlines its decomposition.
   for (LiteRtOpCode code : {kLiteRtOpCodeTflLstm, kLiteRtOpCodeTflUnidirectionalSequenceLstm, kLiteRtOpCodeTflRnn,
                             kLiteRtOpCodeTflSvdf, kLiteRtOpCodeTflReverseSequence, kLiteRtOpCodeTflBucketize,
                             kLiteRtOpCodeTflWhile, kLiteRtOpCodeTflIf, kLiteRtOpCodeTflCallOnce,

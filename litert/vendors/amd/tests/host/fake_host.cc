@@ -272,6 +272,26 @@ LiteRtStatus CustomOptions(LiteRtOp op, const uint8_t** data, int32_t* size) {
   *size = static_cast<int32_t>(op->options.custom_options.size());
   return Ok();
 }
+LiteRtStatus CompositeName(LiteRtOp op, const char** name) {
+  if (op->options.composite_name.empty()) return kLiteRtStatusErrorNotFound;
+  *name = op->options.composite_name.c_str();
+  return Ok();
+}
+LiteRtStatus CompositeIndex(LiteRtOp op, int32_t* index) {
+  (void)op;
+  *index = 0;
+  return Ok();
+}
+LiteRtStatus CompositeAttributes(LiteRtOp op, const uint8_t** data, int32_t* size) {
+  *data = op->options.composite_attributes.data();
+  *size = static_cast<int32_t>(op->options.composite_attributes.size());
+  return Ok();
+}
+LiteRtStatus CompositeVersion(LiteRtOp op, int32_t* version) {
+  (void)op;
+  *version = 1;
+  return Ok();
+}
 
 }  // namespace
 
@@ -400,6 +420,10 @@ const LiteRtCompilerContext* CompilerContext() {
     c.get_depth_to_space_block_size_option = BlockSize;
     c.get_custom_code = CustomCode;
     c.get_custom_options = CustomOptions;
+    c.get_shlo_composite_op_name = CompositeName;
+    c.get_shlo_composite_op_decomposition_subgraph_index = CompositeIndex;
+    c.get_shlo_composite_op_attributes = CompositeAttributes;
+    c.get_shlo_composite_op_version = CompositeVersion;
     c.get_local_response_normalization_radius_option = Radius;
     c.get_local_response_normalization_bias_option = Bias;
     c.get_local_response_normalization_alpha_option = Alpha;

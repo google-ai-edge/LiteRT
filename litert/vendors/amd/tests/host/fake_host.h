@@ -42,6 +42,8 @@ struct OpOptions {
   float bias = 0.f;
   std::string custom_code;  // CUSTOM; empty: get_custom_code fails
   std::vector<uint8_t> custom_options;  // CUSTOM (a FlexBuffer)
+  std::string composite_name;  // STABLEHLO_COMPOSITE; empty: the name getter fails
+  std::vector<uint8_t> composite_attributes;  // FlexBuffer map of the composite's attributes
 };
 }  // namespace fake
 

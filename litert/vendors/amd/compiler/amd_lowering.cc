@@ -48,7 +48,7 @@ enum class Kind {
   kTile, kReverse, kMirrorPad, kGather, kOneHot, kScatterNd, kSegment, kTransposeConv, kResize,
   kSpaceDepth, kSpaceBatch,
   kGatedDelta, kTrilInv, kBroadcastArgs, kAtan2, kIntBits, kBitcast, kMatrixDiag, kLrn, kDilate,
-  kConv3d, kConv3dTranspose, kSparseToDense, kLiterals, kShlo, kNms
+  kConv3d, kConv3dTranspose, kSparseToDense, kLiterals, kShlo, kNms, kComposite
 };
 
 // The quantization of a tensor: real = (q - zero_point) * scale. Per-tensor has one scale;
@@ -103,6 +103,11 @@ struct Plan {
   bool align_corners = false, half_pixel = false, nearest = false;  // kResize
   int64_t mode = 0;  // kGatedDelta: 0 recurrent, 1 chunked
   bool has_valid_len = false;  // kGatedDelta
+  // kComposite (odml.*). `attrs` is the composite name. `groups` is a gate width or a conv length,
+  // `l2` is use_silu, `approximate` is has_v_norm, `exclusive` selects a sigmoid output gate.
+  double proportion = 1;
+  int64_t heads = 0, kv_heads = 0, head_dim = 0;
+  int64_t ts[4] = {2, 3, 2, 2};  // cache k/v time axes, then the update's k/v time axes
   double scale = 0, exponent = 0;  // kLrn: alpha and beta (value is the bias)
   std::vector<std::string> blobs;  // kLiterals: the data of each result
   // Element type and quantization of each data input and of each output (filled by AddDataInput,
@@ -1785,6 +1790,19 @@ struct FlexBuffer {
     *v = static_cast<int64_t>(u);
     return true;
   }
+  bool Float(size_t at, size_t width, double* v) const {
+    if (width == 4 && at <= size && 4 <= size - at) {
+      float f = 0;
+      std::memcpy(&f, data + at, 4);
+      *v = f;
+      return true;
+    }
+    if (width == 8 && at <= size && 8 <= size - at) {
+      std::memcpy(v, data + at, 8);
+      return true;
+    }
+    return false;
+  }
   bool Deref(size_t at, size_t width, size_t* target) const {
     uint64_t offset = 0;
     if (!UInt(at, width, &offset) || offset > at) return false;
@@ -1794,9 +1812,11 @@ struct FlexBuffer {
 };
 
 // The value of `key` in the FlexBuffer map that custom options are: an integer (or bool) into
-// `num`, a string into `str`. False if the key is missing or has another type.
-bool FlexLookup(const uint8_t* data, size_t size, const char* key, int64_t* num, std::string* str) {
-  constexpr int kInt = 1, kUInt = 2, kString = 5, kIndirectInt = 6, kIndirectUInt = 7, kMap = 9, kBool = 26;
+// `num`, a float into `real`, a string into `str`. False if the key is missing or has another type.
+bool FlexLookup(const uint8_t* data, size_t size, const char* key, int64_t* num, std::string* str,
+                double* real = nullptr) {
+  constexpr int kInt = 1, kUInt = 2, kFloat = 3, kString = 5, kIndirectInt = 6, kIndirectUInt = 7,
+                kIndirectFloat = 8, kMap = 9, kBool = 26;
   const FlexBuffer f{data, size};
   if (!data || size < 3) return false;
   const size_t root_width = data[size - 1];
@@ -1820,18 +1840,40 @@ bool FlexLookup(const uint8_t* data, size_t size, const char* key, int64_t* num,
     const size_t child_width = size_t{1} << (data[type_at] & 3);
     size_t target = 0;
     uint64_t u = 0;
+    auto set_int = [&](int64_t i) {
+      if (num) *num = i;
+      if (real) *real = static_cast<double>(i);
+      return num || real;
+    };
+    auto set_real = [&](double r) {
+      if (real) *real = r;
+      if (num) *num = static_cast<int64_t>(r);
+      return num || real;
+    };
     switch (type) {
-      case kInt: return num && f.Int(at, width, num);
+      case kInt: {
+        int64_t i = 0;
+        return f.Int(at, width, &i) && set_int(i);
+      }
       case kUInt:
       case kBool:
-        if (!num || !f.UInt(at, width, &u)) return false;
-        *num = static_cast<int64_t>(u);
-        return true;
-      case kIndirectInt: return num && f.Deref(at, width, &target) && f.Int(target, child_width, num);
+        if (!f.UInt(at, width, &u)) return false;
+        return set_int(static_cast<int64_t>(u));
+      case kFloat: {
+        double r = 0;
+        return f.Float(at, width, &r) && set_real(r);
+      }
+      case kIndirectInt: {
+        int64_t i = 0;
+        return f.Deref(at, width, &target) && f.Int(target, child_width, &i) && set_int(i);
+      }
       case kIndirectUInt:
-        if (!num || !f.Deref(at, width, &target) || !f.UInt(target, child_width, &u)) return false;
-        *num = static_cast<int64_t>(u);
-        return true;
+        if (!f.Deref(at, width, &target) || !f.UInt(target, child_width, &u)) return false;
+        return set_int(static_cast<int64_t>(u));
+      case kIndirectFloat: {
+        double r = 0;
+        return f.Deref(at, width, &target) && f.Float(target, child_width, &r) && set_real(r);
+      }
       case kString:
         if (!str || !f.Deref(at, width, &target) || target < child_width ||
             !f.UInt(target - child_width, child_width, &u) || u > size - target) {
@@ -2363,6 +2405,262 @@ bool PlanShlo(const LiteRtCompilerContext* ctx, LiteRtOp op, LiteRtOpCode code, 
   }
 }
 
+// odml.* composites from a Qwen3.5 export. Selecting one drops its decomposition, so only names
+// whose formula is implemented here are accepted; anything else stays unselected and LiteRT inlines
+// it. Attributes that this lowering does not implement (a ring-buffer cache, a gated short conv,
+// a soft-capped attention) are rejected the same way.
+bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kComposite;
+  constexpr LiteRtElementType f32 = kLiteRtElementTypeFloat32;
+  const char* name = nullptr;
+  if (!LITERT_ABI_HAS_API(ctx, 1, get_shlo_composite_op_name) ||
+      ctx->get_shlo_composite_op_name(op, &name) != kLiteRtStatusOk || !name || !name[0]) {
+    return false;
+  }
+  p->attrs = name;
+  const uint8_t* attr = nullptr;
+  int32_t attr_n = 0;
+  if (LITERT_ABI_HAS_API(ctx, 1, get_shlo_composite_op_attributes)) {
+    ctx->get_shlo_composite_op_attributes(op, &attr, &attr_n);
+  }
+  const bool has_attr = attr && attr_n > 0;
+  auto ival = [&](const char* key, int64_t* v) {
+    return has_attr && FlexLookup(attr, static_cast<size_t>(attr_n), key, v, nullptr);
+  };
+  auto rval = [&](const char* key, double* v) {
+    return has_attr && FlexLookup(attr, static_cast<size_t>(attr_n), key, nullptr, nullptr, v);
+  };
+  auto flag = [&](const char* key, bool* present, bool* v) {
+    int64_t i = 0;
+    *present = ival(key, &i);
+    if (*present) *v = i != 0;
+    return *present;
+  };
+  auto fp32_in = [&](size_t i) {
+    LiteRtElementType t;
+    return AddDataInput(ctx, op, i, false, kTypeFloat, p, &t) && t == f32 && !p->in_q.back().present();
+  };
+  const std::string& n = p->attrs;
+  if (n == "odml.rms_norm") {
+    double eps = 1e-6;
+    rval("epsilon", &eps);
+    if (!(eps > 0) || !LoadOutputs(ctx, op, 2, 2, false, p) || p->outputs.size() != 1 || !fp32_in(0) ||
+        !fp32_in(1) || p->out_types[0] != f32 || p->in[0] != p->out || p->in[0].empty() ||
+        p->in[1].empty() || p->in[1].back() != p->in[0].back() || !Broadcastable(p->in[1], p->out)) {
+      return false;
+    }
+    p->value = eps;
+    return AddOtherInputs(ctx, op, p);
+  }
+  if (n == "odml.swiglu") {
+    int64_t gate = 0;
+    if (!ival("gate_size", &gate) || gate < 1 || !LoadOutputs(ctx, op, 1, 1, false, p) ||
+        p->outputs.size() != 1 || !fp32_in(0) || p->out_types[0] != f32 || p->in[0].size() != p->out.size()) {
+      return false;
+    }
+    for (size_t i = 0; i + 1 < p->out.size(); ++i) {
+      if (p->in[0][i] != p->out[i]) return false;
+    }
+    if (p->in[0].back() != gate * 2 || p->out.back() != gate) return false;
+    p->groups = gate;
+    return AddOtherInputs(ctx, op, p);
+  }
+  if (n == "odml.short_conv_step") {
+    bool seen = false, gated = true, silu = false;
+    flag("is_gated", &seen, &gated);
+    flag("use_silu", &seen, &silu);
+    int64_t taps = 0;
+    const bool have_taps = ival("conv_L_cache", &taps);
+    // The gated form and a bias / valid-token input are a different formula; leave them inlined.
+    if (gated || !LoadOutputs(ctx, op, 3, 3, false, p) || p->outputs.size() != 2 || !fp32_in(0) ||
+        !fp32_in(1) || !fp32_in(2)) {
+      return false;
+    }
+    const Dims &x = p->in[0], &state = p->in[1], &w = p->in[2];
+    if (x.size() != 3 || state.size() != 3 || w.size() != 3 || x[1] != 1 || x[0] != state[0] ||
+        x[2] != state[2] || x[2] != w[2] || (w[0] != x[0] && w[0] != 1) || w[1] < 2 || w[1] > 8 ||
+        state[1] != w[1] - 1 || (have_taps && taps != w[1]) || p->out_types[0] != f32 ||
+        p->out_types[1] != f32 || p->outs[0] != x || p->outs[1] != state) {
+      return false;
+    }
+    p->groups = w[1];
+    p->l2 = silu;
+    return AddOtherInputs(ctx, op, p);
+  }
+  if (n == "odml.cache_update") {
+    bool seen = false, ring = false;
+    flag("is_ring_buffer", &seen, &ring);
+    if (ring || !LoadOutputs(ctx, op, 7, 7, false, p) || p->outputs.size() != 2) return false;
+    LiteRtElementType rt, ik, iv;
+    if (!fp32_in(0) || !fp32_in(1) ||
+        !AddDataInput(ctx, op, 2, true, kTypeInt32, p, &rt) || rt != kLiteRtElementTypeInt32 ||
+        !fp32_in(3) || !fp32_in(4) ||
+        !AddDataInput(ctx, op, 5, false, kTypeInt32, p, &ik) || ik != kLiteRtElementTypeInt32 ||
+        !AddDataInput(ctx, op, 6, false, kTypeInt32, p, &iv) || iv != kLiteRtElementTypeInt32) {
+      return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+      int64_t v = p->ts[i];
+      const char* keys[] = {"k_cache_ts_idx", "v_cache_ts_idx", "k_update_ts_idx", "v_update_ts_idx"};
+      // Absent means the historical layout: key time on axis 2, value time on axis 3, both
+      // updates carrying time on axis 2 (the value update is transposed onto the cache).
+      if (ival(keys[i], &v) && v != 2 && v != 3) return false;
+      p->ts[i] = v;
+    }
+    const Dims &ku = p->in[0], &vu = p->in[1], &kc = p->in[3], &vc = p->in[4];
+    auto matches = [](const Dims& cache, int64_t cache_ts, Dims upd, int64_t upd_ts) {
+      if (cache.size() != 4 || upd.size() != 4 || cache_ts > 3 || upd_ts > 3) return false;
+      if (upd_ts != cache_ts) std::swap(upd[2], upd[3]);
+      int axis = -1;
+      for (size_t i = 0; i < 4; ++i) {
+        if (upd[i] > cache[i]) return false;
+        if (upd[i] == cache[i]) continue;
+        if (axis >= 0) return false;
+        axis = static_cast<int>(i);
+      }
+      return axis < 0 || axis == cache_ts;
+    };
+    int64_t cache_size = 0, head = 0;
+    const bool have_cache = ival("cache_size", &cache_size), have_head = ival("head_size", &head);
+    if (!matches(kc, p->ts[0], ku, p->ts[2]) || !matches(vc, p->ts[1], vu, p->ts[3]) ||
+        p->in[5] != Dims{4} || p->in[6] != Dims{4} || p->out_types[0] != f32 || p->out_types[1] != f32 ||
+        p->outs[0] != kc || p->outs[1] != vc || (have_cache && (cache_size != kc[p->ts[0]] || cache_size != vc[p->ts[1]])) ||
+        (have_head && (head != kc[p->ts[0] == 2 ? 3 : 2] || head != vc[p->ts[1] == 3 ? 2 : 3]))) {
+      return false;
+    }
+    return AddOtherInputs(ctx, op, p);
+  }
+  if (n == "odml.sdpa_transposed") {
+    double softcap = 0;
+    if (rval("softcap", &softcap) || !LoadOutputs(ctx, op, 4, 5, false, p) || p->outputs.size() != 1) {
+      return false;
+    }
+    LiteRtElementType mask_t, param_t;
+    if (!fp32_in(0) || !fp32_in(1) || !fp32_in(2) ||
+        !AddDataInput(ctx, op, 3, false, kTypeBool | kTypeFloat, p, &mask_t)) {
+      return false;
+    }
+    LiteRtParamIndex n_in = 0;
+    if (ctx->get_num_op_inputs(op, &n_in) != kLiteRtStatusOk) return false;
+    if (n_in == 5 && !AddDataInput(ctx, op, 4, true, kTypeInt32 | kTypeFloat, p, &param_t)) return false;
+    int64_t k_ts = 2, v_ts = 3;
+    if ((ival("k_ts_idx", &k_ts) && k_ts != 2) || (ival("v_ts_idx", &v_ts) && v_ts != 3)) return false;
+    const Dims &q = p->in[0], &k = p->in[1], &v = p->in[2], &mask = p->in[3];
+    if (q.size() != 4 || k.size() != 4 || v.size() != 4 || q[0] != k[0] || k[0] != v[0] || q[3] != k[3] ||
+        k[1] < 1 || q[1] % k[1] != 0 || k[2] != v[3] || v[2] != q[3] || v[1] != k[1] ||
+        p->out_types[0] != f32 || p->out != q) {
+      return false;
+    }
+    const int64_t groups = q[1] / k[1], packed = groups * q[2];
+    const Dims logits = {q[0], k[1], packed, k[2]};
+    if (mask.size() != 4 || !Broadcastable(mask, logits)) return false;
+    p->heads = q[1];
+    p->kv_heads = k[1];
+    p->head_dim = q[3];
+    return AddOtherInputs(ctx, op, p);
+  }
+  if (n == "odml.gated_delta_block") {
+    double eps = 1e-6, norm_eps = 1e-6;
+    int64_t mode = 0;
+    rval("eps", &eps);
+    rval("norm_eps", &norm_eps);
+    ival("mode", &mode);
+    std::string gate = "silu";
+    if (has_attr) FlexLookup(attr, static_cast<size_t>(attr_n), "output_gate_type", nullptr, &gate);
+    if ((mode != 0 && mode != 1) || !(eps > 0) || !(norm_eps > 0) || (gate != "silu" && gate != "sigmoid") ||
+        !LoadOutputs(ctx, op, 6, 7, false, p) || p->outputs.size() != 2) {
+      return false;
+    }
+    for (size_t i = 0; i < 6; ++i) {
+      if (!fp32_in(i)) return false;
+    }
+    LiteRtParamIndex n_in = 0;
+    LiteRtElementType mask_t;
+    if (ctx->get_num_op_inputs(op, &n_in) != kLiteRtStatusOk) return false;
+    p->has_valid_len = n_in == 7;
+    if (p->has_valid_len && !AddDataInput(ctx, op, 6, false, kTypeBool | kTypeFloat, p, &mask_t)) return false;
+    const Dims &conv = p->in[0], &zba = p->in[1], &state = p->in[5];
+    if (conv.size() != 3 || zba.size() != 3 || state.size() != 4 || conv[0] != zba[0] || conv[1] != zba[1] ||
+        conv[0] != state[0] || state[1] < 1 || state[2] < 1 || state[3] < 1) {
+      return false;
+    }
+    const int64_t b = conv[0], nseq = conv[1], h = state[1], dk = state[2], dv = state[3];
+    const int64_t value_dim = h * dv;
+    if ((mode == 0 && nseq > kGdnMaxRecurrent) || value_dim >= conv[2] || (conv[2] - value_dim) % 2 != 0) {
+      return false;
+    }
+    const int64_t key_dim = (conv[2] - value_dim) / 2;
+    if (key_dim % dk != 0 || zba[2] != value_dim + 2 * h) return false;
+    const int64_t hk = key_dim / dk;
+    if (hk < 1 || h % hk != 0) return false;
+    auto vec = [&](const Dims& d) {
+      return d == Dims{h} || (d.size() == 1 && d[0] == h) || Broadcastable(d, Dims{b, nseq, h});
+    };
+    if (!vec(p->in[2]) || !vec(p->in[3]) || !Broadcastable(p->in[4], Dims{dv}) ||
+        p->out_types[0] != f32 || p->out_types[1] != f32 || p->outs[0] != Dims{b, nseq, value_dim} ||
+        p->outs[1] != state) {
+      return false;
+    }
+    if (p->has_valid_len) {
+      const Dims& m = p->in[6];
+      const bool ok = (m.size() == 2 && Broadcastable(m, Dims{b, nseq})) ||
+                      (m.size() == 1 && (m[0] == nseq || m[0] == b));
+      if (!ok) return false;
+    }
+    p->value = eps;
+    p->exponent = norm_eps;
+    p->mode = mode;
+    p->heads = h;
+    p->kv_heads = hk;
+    p->head_dim = dk;
+    p->groups = dv;
+    p->exclusive = gate == "sigmoid";
+    return AddOtherInputs(ctx, op, p);
+  }
+  if (n == "odml.qkv_norm_rope") {
+    double eps = 1e-6, min_t = 1, max_t = 1e6, prop = 1;
+    int64_t heads = 0, kv = 0, dim = 0;
+    bool seen = false, vnorm = false;
+    rval("epsilon", &eps);
+    rval("min_timescale", &min_t);
+    rval("max_timescale", &max_t);
+    rval("proportion", &prop);
+    flag("has_v_norm", &seen, &vnorm);
+    if (!ival("num_heads", &heads) || !ival("num_kv_heads", &kv) || !ival("head_dim", &dim) || heads < 1 ||
+        kv < 1 || dim < 2 || dim % 2 != 0 || !(eps > 0) || !(min_t > 0) || max_t < min_t || prop < 0 || prop > 1 ||
+        std::fabs(prop * static_cast<double>(dim / 2) - std::round(prop * static_cast<double>(dim / 2))) > 1e-4 ||
+        !LoadOutputs(ctx, op, 4, 4, false, p) || p->outputs.size() != 3) {
+      return false;
+    }
+    LiteRtElementType pos_t;
+    if (!fp32_in(0) || !AddDataInput(ctx, op, 1, false, kTypeInt32 | kTypeFloat, p, &pos_t) || !fp32_in(2) ||
+        !fp32_in(3) || p->out_types[0] != f32 || p->out_types[1] != f32 || p->out_types[2] != f32) {
+      return false;
+    }
+    const Dims& x = p->in[0];
+    if (x.size() != 3 || x[2] != (heads + 2 * kv) * dim) return false;
+    const int64_t b = x[0], seq = x[1];
+    const Dims& pos = p->in[1];
+    const bool pos_ok = (pos.size() == 1 && (pos[0] == seq || pos[0] == 1)) ||
+                        (pos.size() == 2 && Broadcastable(pos, Dims{b, seq}));
+    if (!pos_ok || !Broadcastable(p->in[2], Dims{dim}) || !Broadcastable(p->in[3], Dims{dim}) ||
+        p->outs[0] != Dims{b, heads, seq, dim} || p->outs[1] != Dims{b, kv, seq, dim} ||
+        p->outs[2] != Dims{b, kv, seq, dim}) {
+      return false;
+    }
+    p->value = eps;
+    p->scale = min_t;
+    p->exponent = max_t;
+    p->proportion = prop;
+    p->heads = heads;
+    p->kv_heads = kv;
+    p->head_dim = dim;
+    p->approximate = vnorm;
+    return AddOtherInputs(ctx, op, p);
+  }
+  return false;
+}
+
 bool MakePlan(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
   LiteRtOpCode code = kLiteRtOpCodeTflCustom;
   if (ctx->get_op_code(op, &code) != kLiteRtStatusOk) return false;
@@ -2521,6 +2819,7 @@ bool MakePlan(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
     case kLiteRtOpCodeShloAnd:
     case kLiteRtOpCodeShloOr:
     case kLiteRtOpCodeShloClamp: return PlanShlo(ctx, op, code, p);
+    case kLiteRtOpCodeShloComposite: return PlanComposite(ctx, op, p);
     default: return false;
   }
 }
@@ -2802,6 +3101,206 @@ class Builder {
            api_.module_add_return(ret.out(), module_, arg_list.get()) == kSuccess;
   }
 
+  // Keeps `extra` live (a composite input the formula does not otherwise read) without changing
+  // `y`: the comparison against a huge constant is true for every value a model actually stores.
+  CHandle Anchor(CHandle y, const Dims& dims, CHandle extra, const Dims& extra_dims) {
+    constexpr LiteRtElementType f32 = kLiteRtElementTypeFloat32;
+    CHandle flat = Reshape(Convert(extra, f32), {static_cast<int64_t>(Elements(extra_dims))});
+    CHandle sum = Emit("reduce_sum", "{axes: [0]}", {flat});
+    CHandle cond = AsBool(Emit("less", "", {Broadcast(sum, {1}, dims), Constant(1e30, f32, dims)}));
+    return Emit("where", "", {cond, y, Broadcast(sum, {1}, dims)});
+  }
+
+  // TFLite dynamic_update_slice along one axis: start[axis] is clamped so the update fits.
+  CHandle ScatterAxis(CHandle cache, const Dims& cache_dims, CHandle upd, const Dims& upd_dims, CHandle start_vec,
+                      int64_t axis) {
+    if (axis < 0) return upd;
+    const int64_t dim = cache_dims[static_cast<size_t>(axis)], n = upd_dims[static_cast<size_t>(axis)];
+    const Dims ones(cache_dims.size(), 1);
+    const std::string at = std::to_string(axis);
+    CHandle start = Emit("contiguous", "",
+                         {Emit("slice", "{axes: [0], starts: [" + at + "], ends: [" + std::to_string(axis + 1) + "]}",
+                               {start_vec})});
+    start = Emit("min", "", {Emit("max", "", {start, IntLiteral({0}, {1})}),
+                             IntLiteral({static_cast<int32_t>(dim - n)}, {1})});
+    CHandle index = Broadcast(Reshape(start, ones), ones, upd_dims);
+    if (n > 1) {
+      std::vector<int32_t> offsets(static_cast<size_t>(n));
+      for (size_t i = 0; i < offsets.size(); ++i) offsets[i] = static_cast<int32_t>(i);
+      Dims along = ones;
+      along[static_cast<size_t>(axis)] = n;
+      index = Emit("add", "", {index, Broadcast(IntLiteral(offsets, along), along, upd_dims)});
+    }
+    return Emit("scatter_none", "{axis: " + at + "}", {cache, Emit("contiguous", "", {index}), upd});
+  }
+
+  // odml.rms_norm, odml.swiglu, odml.short_conv_step, odml.cache_update, odml.sdpa_transposed,
+  // odml.gated_delta_block and odml.qkv_norm_rope. See PlanComposite for the shapes each accepts.
+  std::vector<CHandle> Composite(const Plan& p, const std::vector<CHandle>& in) {
+    constexpr LiteRtElementType f32 = kLiteRtElementTypeFloat32;
+    auto rms = [&](CHandle x, CHandle w, const Dims& xdims, const Dims& wdims, double eps) {
+      Dims red = xdims;
+      red.back() = 1;
+      CHandle mean = Emit("reduce_mean", "{axes: [" + std::to_string(xdims.size() - 1) + "]}",
+                          {Emit("mul", "", {x, x})});
+      CHandle inv = Emit("rsqrt", "", {Emit("add", "", {mean, Constant(eps, f32, red)})});
+      return Emit("mul", "", {Emit("mul", "", {x, Broadcast(inv, red, xdims)}), Broadcast(w, wdims, xdims)});
+    };
+    auto silu = [&](CHandle x) { return Emit("mul", "", {x, Emit("sigmoid", "", {x})}); };
+    const std::string& n = p.attrs;
+    if (n == "odml.rms_norm") return std::vector<CHandle>{rms(in[0], in[1], p.in[0], p.in[1], p.value)};
+    if (n == "odml.swiglu") {
+      const int64_t axis = static_cast<int64_t>(p.in[0].size()) - 1;
+      return std::vector<CHandle>{
+          Emit("mul", "", {silu(Cut(in[0], axis, 0, p.groups)), Cut(in[0], axis, p.groups, p.groups * 2)})};
+    }
+    if (n == "odml.short_conv_step") {
+      const int64_t b = p.in[0][0], c = p.in[0][2], k = p.groups;
+      const Dims one = {b, 1, c}, tap = {p.in[2][0], 1, c};
+      CHandle acc = nullptr;
+      for (int64_t i = 0; i < k; ++i) {
+        CHandle src = i + 1 == k ? in[0] : Cut(in[1], 1, i, i + 1);
+        const Dims src_dims = i + 1 == k ? p.in[0] : one;
+        CHandle term = Emit("mul", "", {Broadcast(src, src_dims, one), Broadcast(Cut(in[2], 1, i, i + 1), tap, one)});
+        acc = acc ? Emit("add", "", {acc, term}) : term;
+      }
+      CHandle nxt = k == 2 ? in[0] : Emit("concat", "{axis: 1}", {Cut(in[1], 1, 1, k - 1), in[0]});
+      return {p.l2 ? silu(acc) : acc, nxt};
+    }
+    if (n == "odml.cache_update") {
+      auto laid = [&](bool key, CHandle upd, Dims dims, int64_t from, int64_t to) {
+        if (from != to) {
+          std::swap(dims[2], dims[3]);
+          upd = Transpose(upd, {0, 1, 3, 2});
+        }
+        const Dims& cache = key ? p.in[3] : p.in[4];
+        int64_t axis = -1;
+        for (size_t i = 0; i < dims.size(); ++i) {
+          if (dims[i] != cache[i]) axis = static_cast<int64_t>(i);
+        }
+        return ScatterAxis(key ? in[3] : in[4], cache, upd, dims, key ? in[5] : in[6], axis);
+      };
+      CHandle k = laid(true, in[0], p.in[0], p.ts[2], p.ts[0]);
+      CHandle v = laid(false, in[1], p.in[1], p.ts[3], p.ts[1]);
+      return {Anchor(k, p.outs[0], in[2], p.in[2]), v};
+    }
+    if (n == "odml.sdpa_transposed") {
+      const int64_t b = p.in[0][0], hq = p.heads, hkv = p.kv_heads, t = p.in[0][2], d = p.head_dim, s = p.in[1][2];
+      const int64_t packed = (hq / hkv) * t;
+      const Dims qdims = {b, hkv, packed, d}, logits = {b, hkv, packed, s};
+      CHandle scores = Emit("dot", "", {Reshape(in[0], qdims), Transpose(in[1], {0, 1, 3, 2})});
+      CHandle mask = Broadcast(in[3], p.in[3], logits);
+      CHandle filled = p.in_types[3] == kLiteRtElementTypeBool
+                           ? Emit("where", "", {mask, scores, Constant(-10000.0, f32, logits)})
+                           : Emit("add", "", {scores, mask});
+      CHandle probs = Emit("softmax", "{axis: 3}", {filled});
+      CHandle y = Reshape(Emit("dot", "", {probs, Transpose(in[2], {0, 1, 3, 2})}), p.out);
+      if (in.size() >= 5) y = Anchor(y, p.out, in[4], p.in[4]);
+      return {y};
+    }
+    if (n == "odml.qkv_norm_rope") {
+      const int64_t b = p.in[0][0], t = p.in[0][1], d = p.head_dim, hq = p.heads, hkv = p.kv_heads, half = d / 2;
+      const int64_t rotary = static_cast<int64_t>(std::llround(p.proportion * static_cast<double>(half)));
+      const int64_t qn = hq * d, kv = hkv * d;
+      CHandle q = rms(Reshape(Cut(in[0], 2, 0, qn), {b, t, hq, d}), in[2], {b, t, hq, d}, p.in[2], p.value);
+      CHandle k = rms(Reshape(Cut(in[0], 2, qn, qn + kv), {b, t, hkv, d}), in[3], {b, t, hkv, d}, p.in[3], p.value);
+      CHandle v = Reshape(Cut(in[0], 2, qn + kv, qn + 2 * kv), {b, t, hkv, d});
+      if (p.approximate) {
+        const Dims red = {b, t, hkv, 1}, full = {b, t, hkv, d};
+        CHandle mean = Emit("reduce_mean", "{axes: [3]}", {Emit("mul", "", {v, v})});
+        v = Emit("mul", "", {v, Broadcast(Emit("rsqrt", "", {Emit("add", "", {mean, Constant(p.value, f32, red)})}), red, full)});
+      }
+      CHandle pos = p.in_types[1] == f32 ? in[1] : Convert(in[1], f32);
+      Dims pd = p.in[1].size() == 1 ? Dims{1, p.in[1][0]} : p.in[1];
+      if (p.in[1].size() == 1) pos = Reshape(pos, pd);
+      pos = Reshape(Broadcast(pos, pd, {b, t}), {b, t, 1});
+      std::vector<double> freq(static_cast<size_t>(half)), use(static_cast<size_t>(half), 0.0), ones(static_cast<size_t>(half), 1.0);
+      for (int64_t i = 0; i < half; ++i) {
+        freq[static_cast<size_t>(i)] =
+            p.scale * std::pow(p.exponent / p.scale, (2.0 * static_cast<double>(i)) / static_cast<double>(d));
+        if (i < rotary) use[static_cast<size_t>(i)] = 1.0;
+      }
+      const Dims bh = {b, t, half};
+      CHandle rad = Emit("div", "", {Broadcast(pos, {b, t, 1}, bh), Broadcast(Values(f32, {half}, freq), {half}, bh)});
+      CHandle gate = Broadcast(Values(f32, {half}, use), {half}, bh);
+      CHandle one = Broadcast(Values(f32, {half}, ones), {half}, bh);
+      CHandle c = Emit("add", "", {Emit("mul", "", {Emit("cos", "", {rad}), gate}),
+                                  Emit("mul", "", {one, Emit("sub", "", {one, gate})})});
+      CHandle s = Emit("mul", "", {Emit("sin", "", {rad}), gate});
+      auto rope = [&](CHandle x, int64_t heads_n) {
+        const Dims hd = {b, t, heads_n, half}, wide = {b, t, 1, half};
+        CHandle cb = Broadcast(Reshape(c, wide), wide, hd), sb = Broadcast(Reshape(s, wide), wide, hd);
+        CHandle left = Cut(x, 3, 0, half), right = Cut(x, 3, half, d);
+        CHandle lo = Emit("sub", "", {Emit("mul", "", {left, cb}), Emit("mul", "", {right, sb})});
+        CHandle hi = Emit("add", "", {Emit("mul", "", {right, cb}), Emit("mul", "", {left, sb})});
+        return Transpose(Emit("concat", "{axis: 3}", {lo, hi}), {0, 2, 1, 3});
+      };
+      return {rope(q, hq), rope(k, hkv), Transpose(v, {0, 2, 1, 3})};
+    }
+    // odml.gated_delta_block. q/k are L2-normalized (q also scaled by 1/sqrt(Dk)); beta is sigmoid
+    // and g is -exp(a_log) * softplus(a + dt_bias). The recurrence is gated_delta_update.
+    const int64_t b = p.in[0][0], seq = p.in[0][1], h = p.heads, hk = p.kv_heads, dk = p.head_dim, dv = p.groups;
+    const int64_t key_dim = hk * dk, value_dim = h * dv;
+    const Dims qdims = {b, seq, hk, dk}, vdims = {b, seq, h, dv}, bnh = {b, seq, h};
+    CHandle q = Reshape(Cut(in[0], 2, 0, key_dim), qdims);
+    CHandle k = Reshape(Cut(in[0], 2, key_dim, 2 * key_dim), qdims);
+    CHandle v = Reshape(Cut(in[0], 2, 2 * key_dim, 2 * key_dim + value_dim), vdims);
+    CHandle z = Cut(in[1], 2, 0, value_dim);
+    CHandle beta = Emit("sigmoid", "", {Cut(in[1], 2, value_dim, value_dim + h)});
+    CHandle a = Emit("add", "", {Cut(in[1], 2, value_dim + h, value_dim + 2 * h), Broadcast(in[3], p.in[3], bnh)});
+    CHandle soft = Emit("add", "", {Emit("relu", "", {a}), Emit("log", "", {Emit("add", "", {Constant(1, f32, bnh),
+        Emit("exp", "", {Emit("neg", "", {Emit("abs", "", {a})})})})})});
+    CHandle g = Emit("mul", "", {Emit("neg", "", {Emit("exp", "", {Broadcast(in[2], p.in[2], bnh)})}), soft});
+    CHandle mask = nullptr;
+    if (p.has_valid_len) {
+      Dims md = p.in[6].size() == 1 ? (p.in[6][0] == seq ? Dims{1, seq} : Dims{b, 1}) : p.in[6];
+      mask = Broadcast(p.in_types[6] == f32 ? in[6] : Convert(in[6], f32), md, {b, seq});
+      const Dims m4 = {b, seq, 1, 1}, m3 = {b, seq, 1};
+      q = Emit("mul", "", {q, Broadcast(Reshape(mask, m4), m4, qdims)});
+      beta = Emit("mul", "", {beta, Broadcast(Reshape(mask, m3), m3, bnh)});
+      g = Emit("mul", "", {g, Broadcast(Reshape(mask, m3), m3, bnh)});
+    }
+    auto l2 = [&](CHandle x, const Dims& dims, double scale) {
+      const double inv_dim = 1.0 / static_cast<double>(dims.back());
+      Dims red = dims;
+      red.back() = 1;
+      CHandle mean = Emit("reduce_mean", "{axes: [" + std::to_string(dims.size() - 1) + "]}", {Emit("mul", "", {x, x})});
+      CHandle inv = Emit("rsqrt", "", {Emit("add", "", {mean, Constant(p.value * inv_dim, f32, red)})});
+      return Emit("mul", "", {Emit("mul", "", {x, Broadcast(inv, red, dims)}),
+                              Constant(scale * std::sqrt(inv_dim), f32, dims)});
+    };
+    q = l2(q, qdims, 1.0 / std::sqrt(static_cast<double>(dk)));
+    k = l2(k, qdims, 1.0);
+    Plan rec = p;
+    rec.axes = {b, h, hk, seq, dk, dv};
+    rec.mode = p.mode;
+    rec.in_type = f32;
+    rec.has_valid_len = p.has_valid_len && seq > 1;
+    rec.outs = {{b, h, seq, dv}, {b, h, dk, dv}};
+    std::vector<CHandle> args = {Transpose(q, {0, 2, 1, 3}), Transpose(k, {0, 2, 1, 3}), Transpose(v, {0, 2, 1, 3}),
+                                 Transpose(beta, {0, 2, 1}), Transpose(g, {0, 2, 1}), in[5]};
+    if (rec.has_valid_len) {
+      std::vector<double> pos(static_cast<size_t>(seq));
+      for (int64_t i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = static_cast<double>(i + 1);
+      CHandle weighted = Emit("mul", "", {mask, Broadcast(Values(f32, {1, seq}, pos), {1, seq}, {b, seq})});
+      CHandle mx = Cut(weighted, 1, 0, 1);
+      for (int64_t t = 1; t < seq; ++t) mx = Emit("max", "", {mx, Cut(weighted, 1, t, t + 1)});
+      args.push_back(Reshape(mx, {b}));
+    }
+    const std::vector<CHandle> core = GatedDelta(rec, args);
+    const Dims nh = {b, seq, h, dv};
+    CHandle out = Transpose(core.empty() ? nullptr : core[0], {0, 2, 1, 3});
+    CHandle zw = Reshape(z, nh);
+    CHandle gate = p.exclusive ? Emit("sigmoid", "", {zw}) : silu(zw);
+    out = Emit("mul", "", {rms(out, in[4], nh, p.in[4], p.exponent), gate});
+    if (mask) {
+      CHandle nz = Convert(AsBool(Emit("not", "", {AsBool(Emit("equal", "", {mask, Constant(0, f32, {b, seq})}))})), f32);
+      const Dims m4 = {b, seq, 1, 1};
+      out = Emit("mul", "", {out, Broadcast(Reshape(nz, m4), m4, nh)});
+    }
+    return {Reshape(out, {b, seq, value_dim}), core.size() < 2 ? nullptr : core[1]};
+  }
+
   bool Lower(const Plan& p) {
     std::vector<CHandle> in(p.inputs.size(), nullptr);
     for (size_t i = 0; i < p.in.size(); ++i) {
@@ -3027,6 +3526,7 @@ class Builder {
       }
       case Kind::kSpaceBatch: y = SpaceBatch(p, in[0]); break;
       case Kind::kGatedDelta: ys = GatedDelta(p, in); break;
+      case Kind::kComposite: ys = Composite(p, in); break;
       case Kind::kTrilInv: y = TrilInv(p, in[0]); break;
       case Kind::kBroadcastArgs: y = BroadcastArgs(p, in); break;
       case Kind::kAtan2: y = Atan2(p, in); break;

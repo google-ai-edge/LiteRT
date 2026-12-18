@@ -93,6 +93,12 @@ rules above); anything else, or any op that fails these checks, stays on the CPU
   beta, g, state `[B, H, Dk, Dv]`, optional valid_len; FlexBuffer options `mode` (0 recurrent, unrolled
   for N <= 256; 1 chunked: 64-token chunks through a triangular inverse plus a recurrent tail) and
   `state_dtype` (`float32` only). `gdn_tril_inv`: `(I - strictly_lower(x))^-1 + upper(x)` (fp32).
+- StableHLO composite, when the name is one of `odml.rms_norm`, `odml.swiglu`, `odml.short_conv_step`
+  (ungated, one token, 2 to 8 taps), `odml.cache_update` (not a ring buffer; key time on axis 2 and
+  value time on axis 3, or the same axes named in the attributes), `odml.sdpa_transposed` (key time
+  on axis 2, value time on axis 3, no softcap), `odml.gated_delta_block` (fp32, silu or sigmoid
+  output gate) and `odml.qkv_norm_rope` (fp32, at least one KV head). Any other composite is left
+  unselected, so LiteRT inlines its decomposition and partitions that instead.
 - StableHLO (only the ops whose semantics need no attributes): abs, add, and, cbrt, clamp,
   concatenate (axis inferred from the shapes), convert, cosine, divide, dynamic_slice,
   dynamic_update_slice (one partial axis), exponential, floor, iota (rank 1), log, logistic, maximum,
@@ -114,7 +120,7 @@ Intentionally unsupported:
 | unique, where with a runtime input | The output shape depends on the data. |
 | non_max_suppression_v5 with soft_nms_sigma > 0, or a runtime max_output_size | Soft NMS rescoring is not lowered; a runtime max_output_size gives a dynamic shape. |
 | stablehlo compare, slice, pad, transpose, broadcast_in_dim, gather, scatter, convolution, dot_general, reduce, reduce_window, sort, while, case, custom_call | Their attributes (direction, indices, dimension numbers, regions) have no getters. |
-| stablehlo composite | Not claimed: LiteRT inlines a composite the plugin does not select, so its decomposition is partitioned instead. |
+| stablehlo composite, other names | Not claimed: LiteRT inlines a composite the plugin does not select, so its decomposition is partitioned instead. The `odml.*` names listed above are selected and lowered directly. |
 
 ## Run-time configuration
 

@@ -140,7 +140,7 @@ std::string OutputParamName(size_t j, size_t count) {
 
 bool IsUnary(const std::string& n) {
   return n == "relu" || n == "sigmoid" || n == "tanh" || n == "exp" || n == "log" || n == "sqrt" ||
-         n == "rsqrt" || n == "neg" || n == "abs";
+         n == "rsqrt" || n == "neg" || n == "abs" || n == "sin";
 }
 bool IsBinary(const std::string& n) {
   return n == "add" || n == "sub" || n == "mul" || n == "div" || n == "max" || n == "min";
@@ -168,6 +168,7 @@ float Apply(const std::string& op, float a, float b) {
   if (op == "rsqrt") return 1.f / std::sqrt(a);
   if (op == "neg") return -a;
   if (op == "abs") return std::fabs(a);
+  if (op == "sin") return std::sin(a);
   return std::tanh(a);
 }
 
