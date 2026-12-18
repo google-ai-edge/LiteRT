@@ -24,6 +24,8 @@
 
 #include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
+#include "litert/c/internal/litert_logging.h"
+#include "litert/c/internal/litert_logging_helper_with_runtime_context.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_custom_tensor_buffer.h"
@@ -621,8 +623,18 @@ const LiteRtCustomTensorBufferHandlersDef_V1 kHipBufferHandlers = {
 
 // ---- Dispatch interface ----
 
-LiteRtStatus AmdInitialize(const LiteRtRuntimeContext*, LiteRtEnvironment,
-                           LiteRtOptions) {
+LiteRtStatus AmdInitialize(const LiteRtRuntimeContext* runtime_context,
+                           LiteRtEnvironment environment, LiteRtOptions) {
+  // Take the host's minimum log severity; a host without the option keeps the
+  // default.
+  LiteRtEnvironmentOptions env_options = nullptr;
+  if (LITERT_ABI_HAS_API(runtime_context, 1, get_environment_options) &&
+      LITERT_ABI_HAS_API(runtime_context, 1, get_environment_options_value) &&
+      runtime_context->get_environment_options(environment, &env_options) ==
+          kLiteRtStatusOk) {
+    LiteRtPropagateMinLoggerSeverityWithRuntimeContext(runtime_context,
+                                                       env_options);
+  }
   if (!amd::mgx::GetApi()) {
     AMD_LOG("MIGraphX unavailable: %s", amd::mgx::ApiError().c_str());
     return kLiteRtStatusErrorRuntimeFailure;
@@ -1270,13 +1282,13 @@ LiteRtStatus RunProgram(LiteRtDispatchInvocationContextT& inv) {
   }
   locks.Release();
   if (ProfileEnabled()) {
-    std::fprintf(stderr,
-                 "[amd-prof] ctx=%d in_us=%lld launch_us=%lld sync_us=%lld "
-                 "out_us=%lld in_bytes=%zu out_bytes=%zu "
-                 "direct_in=%d direct_out=%d async=%d\n",
-                 inv.prof_id, Us(t0, t1), Us(t1, t2), Us(t2, t3),
-                 Us(t3, Clock::now()), in_bytes, out_bytes, direct_in,
-                 direct_out, stream ? 1 : 0);
+    LITERT_LOG(LITERT_INFO,
+               "[amd-prof] ctx=%d in_us=%lld launch_us=%lld sync_us=%lld "
+               "out_us=%lld in_bytes=%zu out_bytes=%zu "
+               "direct_in=%d direct_out=%d async=%d",
+               inv.prof_id, Us(t0, t1), Us(t1, t2), Us(t2, t3),
+               Us(t3, Clock::now()), in_bytes, out_bytes, direct_in, direct_out,
+               stream ? 1 : 0);
   }
   return kLiteRtStatusOk;
 }

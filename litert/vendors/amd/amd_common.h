@@ -11,14 +11,13 @@
 #include <string_view>
 #include <vector>
 
+#include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/vendors/amd/amd_bytecode.h"
 
-#define AMD_LOG(...)                                   \
-  do {                                                 \
-    std::fprintf(stderr, "[amd-litert] " __VA_ARGS__); \
-    std::fputc('\n', stderr);                          \
-  } while (0)
+// Errors go through the LiteRT logger, so they follow the host's minimum log
+// severity (and logcat on Android), as in the other vendors.
+#define AMD_LOG(...) LITERT_LOG(LITERT_ERROR, "[amd-litert] " __VA_ARGS__)
 
 namespace amd {
 

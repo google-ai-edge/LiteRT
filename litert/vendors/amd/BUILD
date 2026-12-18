@@ -16,7 +16,10 @@ _LINUX_OR_ANDROID = select({
 cc_library(
     name = "amd_common",
     hdrs = ["amd_common.h"],
-    deps = ["//litert/c:litert_model_types"],
+    deps = [
+        "//litert/c:litert_model_types",
+        "//litert/c/internal:litert_logging",
+    ],
 )
 
 cc_library(
@@ -83,6 +86,8 @@ litert_dynamic_lib(
         "//litert/c:litert_profiler_types",
         "//litert/c:litert_tensor_buffer_types",
         "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_logging_helper_with_runtime_context",
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/c/internal:litert_scheduling_info",
         "//litert/vendors/c:litert_dispatch_c_api",
@@ -111,6 +116,8 @@ litert_dynamic_lib(
         "//litert/c:litert_op_code",
         "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_compiler_context_header",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_logging_helper_with_compiler_context",
         "//litert/vendors/c:litert_compiler_plugin_api",
         "@com_google_absl//absl/strings:string_view",
     ],

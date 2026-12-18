@@ -4,7 +4,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -13,6 +12,8 @@
 
 #include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_compiler_context.h"
+#include "litert/c/internal/litert_logging.h"
+#include "litert/c/internal/litert_logging_helper_with_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/vendors/amd/amd_bytecode.h"
@@ -120,8 +121,12 @@ LiteRtStatus AmdGetSdkVersion(LiteRtCompilerPlugin plugin,
 
 LiteRtStatus AmdCreatePlugin(const LiteRtCompilerContext* ctx,
                              LiteRtCompilerPlugin* out,
-                             LiteRtEnvironmentOptions, LiteRtOptions options) {
+                             LiteRtEnvironmentOptions env,
+                             LiteRtOptions options) {
   if (!ctx || !out) return kLiteRtStatusErrorInvalidArgument;
+  // Take the host's minimum log severity; a host without the option keeps the
+  // default.
+  LiteRtPropagateMinLoggerSeverityWithCompilerContext(ctx, env);
   auto* plugin = new (std::nothrow) LiteRtCompilerPluginT();
   if (!plugin) return kLiteRtStatusErrorMemoryAllocationFailure;
   plugin->ctx = ctx;
@@ -201,8 +206,9 @@ LiteRtStatus AmdPartition(LiteRtCompilerPlugin plugin, const char*,
             !name)
           name = "";
       }
-      std::fprintf(stderr, "[amd-litert] op %d (code %d %s) is not supported\n",
-                   static_cast<int>(i), static_cast<int>(code), name);
+      LITERT_LOG(LITERT_INFO,
+                 "AMD MIGraphX leaves op %d on the CPU: code %d %s",
+                 static_cast<int>(i), static_cast<int>(code), name);
     }
   }
   return kLiteRtStatusOk;

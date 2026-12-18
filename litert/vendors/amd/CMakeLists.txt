@@ -48,8 +48,22 @@ target_compile_options(litert_amd_hal PRIVATE ${AMD_WARNINGS})
 set_target_properties(litert_amd_hal PROPERTIES
   POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
+# LiteRT's logger and the helpers that take the host's minimum log severity. As in the other
+# vendors, each library carries its own copy; the export script below keeps the symbols private.
+add_library(litert_amd_logging STATIC
+  "${AMD_LITERT_ROOT}/litert/c/internal/litert_logging.cc"
+  "${AMD_LITERT_ROOT}/litert/c/internal/litert_logging_helper_with_compiler_context.cc"
+  "${AMD_LITERT_ROOT}/litert/c/internal/litert_logging_helper_with_runtime_context.cc")
+target_include_directories(litert_amd_logging PUBLIC ${AMD_INCLUDES})
+target_link_libraries(litert_amd_logging PUBLIC ${AMD_ABSL_LIBS})
+if(ANDROID)
+  target_link_libraries(litert_amd_logging PUBLIC log)
+endif()
+set_target_properties(litert_amd_logging PROPERTIES
+  POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
 function(_amd_vendor_dso target output_name)
-  target_link_libraries(${target} PRIVATE litert_amd_hal)
+  target_link_libraries(${target} PRIVATE litert_amd_hal litert_amd_logging)
   target_compile_options(${target} PRIVATE ${AMD_WARNINGS})
   set_target_properties(${target} PROPERTIES
     OUTPUT_NAME ${output_name}
