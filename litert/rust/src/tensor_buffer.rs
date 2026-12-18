@@ -130,8 +130,7 @@ impl<'a> TensorBufferRequirements<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if querying the count or values of supported buffer types fails, or if an
-    /// unrecognized buffer type enum value is returned.
+    /// Returns [`Error`] if querying the supported buffer types fails.
     pub fn supported_types(&self) -> Result<Vec<TensorBufferType>, Error> {
         Ok(self.supported_types.clone())
     }
@@ -287,11 +286,22 @@ pub enum TensorBufferType {
     OpenClTextureFp16,
     /// Packed `OpenCL` buffer object.
     OpenClBufferPacked,
+    /// Any other buffer type (for example, `WebGPU`, Metal, Vulkan, or custom vendor buffers),
+    /// carrying the raw unrecognized non-negative C enum value.
+    ///
+    /// Note that [`PartialEq`] compares enum variants structurally (for example,
+    /// `TensorBufferType::Other(1) != TensorBufferType::HostMemory` even though both map to the
+    /// same raw C enum value).
+    Other(u32),
 }
 
 impl TensorBufferType {
     /// Converts the tensor buffer type variant into its corresponding `LiteRtTensorBufferType` C
     /// enum constant.
+    ///
+    /// C++ `LiteRtTensorBufferType` values passed into the runtime (for example, via
+    /// `TensorBuffer::new`) are expected to come from the runtime (such as
+    /// [`TensorBufferRequirements`]) or from one of the named variants.
     ///
     /// # Returns
     ///
@@ -319,10 +329,14 @@ impl TensorBufferType {
             Self::OpenClBufferPacked => {
                 LiteRtTensorBufferType_kLiteRtTensorBufferTypeOpenClBufferPacked
             }
+            Self::Other(raw_value) => *raw_value as LiteRtTensorBufferType,
         }
     }
 
     /// Converts a `LiteRtTensorBufferType` C enum value into a [`TensorBufferType`].
+    ///
+    /// Any non-negative C enum value without a dedicated variant is preserved as
+    /// [`TensorBufferType::Other`].
     ///
     /// # Arguments
     ///
@@ -330,12 +344,13 @@ impl TensorBufferType {
     ///
     /// # Returns
     ///
-    /// The matching [`TensorBufferType`] variant.
+    /// The matching [`TensorBufferType`] variant, or [`TensorBufferType::Other`] for any other
+    /// non-negative raw C enum value.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] (`ErrorCause::InvalidTensorBufferTypeEnumValue`) if `enum_value` is not
-    /// recognized.
+    /// Returns [`Error`] (`ErrorCause::InvalidTensorBufferTypeEnumValue`) if `enum_value` is
+    /// negative on platforms where `LiteRtTensorBufferType` is a signed C `int`.
     pub fn from_c_enum(enum_value: LiteRtTensorBufferType) -> Result<TensorBufferType, Error> {
         match enum_value {
             LiteRtTensorBufferType_kLiteRtTensorBufferTypeUnknown => Ok(Self::Unknown),
@@ -357,10 +372,12 @@ impl TensorBufferType {
             LiteRtTensorBufferType_kLiteRtTensorBufferTypeOpenClBufferPacked => {
                 Ok(Self::OpenClBufferPacked)
             }
-            _ => Err(Error::new(
-                ErrorCause::InvalidTensorBufferTypeEnumValue,
-                LiteRtStatus_kLiteRtStatusErrorInvalidArgument,
-            )),
+            other => u32::try_from(i64::from(other)).map(Self::Other).map_err(|_| {
+                Error::new(
+                    ErrorCause::InvalidTensorBufferTypeEnumValue,
+                    LiteRtStatus_kLiteRtStatusErrorInvalidArgument,
+                )
+            }),
         }
     }
 }
@@ -436,6 +453,11 @@ impl<'a> TensorBuffer<'a> {
     }
 
     /// Allocates and zero-initializes a new managed [`TensorBuffer`] in the given [`Environment`].
+    ///
+    /// Note: This constructor is `pub(crate)` and only receives `buffer_type` values coming from
+    /// the runtime (via [`TensorBufferRequirements`]) or known enum variants. If a public
+    /// constructor ever accepts [`TensorBufferType`], validate [`TensorBufferType::Other`] values
+    /// against C++ `LiteRtTensorBufferType`'s valid enum range before passing them across FFI.
     pub(crate) fn new(
         environment: &Environment,
         tensor_type: &LiteRtRankedTensorType,
@@ -599,8 +621,8 @@ impl<'a> TensorBuffer<'a> {
         Ok(TensorBufferReadLock { buffer: self, ptr, len })
     }
 
-    /// Locks the tensor buffer in write mode and returns a zero-copy RAII guard implementing
-    /// `DerefMut<Target = [T]>`.
+    /// Locks the tensor buffer in read-write mode and returns a zero-copy RAII guard implementing
+    /// `Deref<Target = [T]>` and `DerefMut<Target = [T]>`.
     ///
     /// Note that the underlying `LiteRT` runtime enforces exclusive lock semantics on a
     /// `LiteRtTensorBuffer`: attempting to call `lock_read` or `lock_write` while a lock guard on
@@ -642,13 +664,18 @@ impl<'a> TensorBuffer<'a> {
                 // - `state` serializes `LiteRtLockTensorBuffer` / `LiteRtUnlockTensorBuffer` and
                 //   `CompiledModel::run` calls on this buffer across threads, and `*state == Idle`
                 //   guarantees no other lock guard or inference run is accessing the buffer.
-                // - `&mut data` is a valid stack out-pointer populated with the mapped host memory
-                //   address when `LiteRtLockTensorBuffer` returns `kLiteRtStatusOk`.
+                // - Passing `kLiteRtTensorBufferLockModeReadWrite` ensures non-host buffer
+                //   handlers (WebGPU, Vulkan, OpenCL, OpenGL) populate any lazily allocated host
+                //   staging buffer from initialized device memory before `TensorBufferWriteLock`
+                //   exposes `&[T]` / `&mut [T]`, while still uploading modifications on unlock.
+                // - `&mut data` is a valid, aligned, non-null, non-retained stack out-pointer
+                //   populated with the mapped host memory address when `LiteRtLockTensorBuffer`
+                //   returns `kLiteRtStatusOk`.
                 unsafe {
                     LiteRtLockTensorBuffer(
                         self.raw_tensor_buffer,
                         &mut data,
-                        LiteRtTensorBufferLockMode_kLiteRtTensorBufferLockModeWrite,
+                        LiteRtTensorBufferLockMode_kLiteRtTensorBufferLockModeReadWrite,
                     )
                 },
                 ErrorCause::LockTensorBufferWrite
@@ -1091,6 +1118,35 @@ mod tests {
             |_| {},                                       // wake_by_ref
             |_| {},                                       // drop
         );
+    }
+
+    #[test]
+    fn test_tensor_buffer_type_round_trip() {
+        assert_eq!(
+            TensorBufferType::from_c_enum(LiteRtTensorBufferType_kLiteRtTensorBufferTypeHostMemory)
+                .unwrap(),
+            TensorBufferType::HostMemory
+        );
+        assert_eq!(
+            TensorBufferType::HostMemory.to_c_enum(),
+            LiteRtTensorBufferType_kLiteRtTensorBufferTypeHostMemory
+        );
+
+        let webgpu = LiteRtTensorBufferType_kLiteRtTensorBufferTypeWebGpuBuffer;
+        let webgpu_u32 = u32::try_from(i64::from(webgpu)).unwrap();
+        assert_eq!(
+            TensorBufferType::from_c_enum(webgpu).unwrap(),
+            TensorBufferType::Other(webgpu_u32)
+        );
+        assert_eq!(TensorBufferType::Other(webgpu_u32).to_c_enum(), webgpu);
+
+        let custom_u32: u32 = 150;
+        let custom = custom_u32 as LiteRtTensorBufferType;
+        assert_eq!(
+            TensorBufferType::from_c_enum(custom).unwrap(),
+            TensorBufferType::Other(custom_u32)
+        );
+        assert_eq!(TensorBufferType::Other(custom_u32).to_c_enum(), custom);
     }
 
     #[test]

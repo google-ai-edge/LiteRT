@@ -1713,6 +1713,378 @@ TEST(CompiledModelTest, NonExternalModelKeepsWeightLoaderNull) {
   LiteRtDestroyEnvironment(env_ptr);
 }
 
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+// Returns a copy of `simple_model.tflite` whose second input (`arg1`) is
+// converted into a constant tensor backed by external buffer 1 in group 1
+// (`external_weight_path`).
+//
+// The returned buffer must outlive any LiteRtModel created from it.
+Expected<flatbuffers::DetachedBuffer> BuildSimpleModelWithExternalWeight(
+    absl::string_view external_weight_path) {
+  std::ifstream input_file(testing::GetTestFilePath(kModelFileName),
+                           std::ios::binary);
+  if (!input_file.is_open()) {
+    return Unexpected(kLiteRtStatusErrorNotFound,
+                      "Failed to open simple_model.tflite");
+  }
+  const std::string original_model((std::istreambuf_iterator<char>(input_file)),
+                                   std::istreambuf_iterator<char>());
+
+  std::unique_ptr<tflite::ModelT> tfl_model =
+      tflite::UnPackModel(original_model.data());
+  if (tfl_model == nullptr || tfl_model->subgraphs.size() != 1 ||
+      tfl_model->subgraphs[0]->inputs.size() != 2) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Expected one subgraph with two inputs");
+  }
+  tflite::SubGraphT& subgraph = *tfl_model->subgraphs[0];
+  const int32_t weight_tensor_idx = subgraph.inputs[1];
+  if (weight_tensor_idx < 0 ||
+      static_cast<size_t>(weight_tensor_idx) >= subgraph.tensors.size() ||
+      subgraph.tensors[weight_tensor_idx] == nullptr) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Invalid weight tensor index");
+  }
+  subgraph.inputs.pop_back();
+  for (auto& sig : tfl_model->signature_defs) {
+    if (sig == nullptr) {
+      continue;
+    }
+    auto& sig_inputs = sig->inputs;
+    for (auto it = sig_inputs.begin(); it != sig_inputs.end();) {
+      if (*it != nullptr &&
+          (*it)->tensor_index == static_cast<uint32_t>(weight_tensor_idx)) {
+        it = sig_inputs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  tflite::TensorT& weight_tensor = *subgraph.tensors[weight_tensor_idx];
+  weight_tensor.buffer = 0;
+  weight_tensor.external_buffer = 1;
+
+  auto group0 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group0->name = "";
+  auto group1 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group1->name = std::string(external_weight_path);
+  tfl_model->external_buffer_groups.push_back(std::move(group0));
+  tfl_model->external_buffer_groups.push_back(std::move(group1));
+
+  auto ext_buf = std::make_unique<tflite::ExternalBufferT>();
+  ext_buf->id = 1;
+  ext_buf->group = 1;
+  ext_buf->offset = 0;
+  ext_buf->length = 2 * sizeof(float);
+  tfl_model->external_buffers.push_back(std::move(ext_buf));
+
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, tfl_model.get()));
+  return builder.Release();
+}
+
+Expected<std::string> WriteExternalWeightFile(
+    const testing::UniqueTestDirectory& temp_dir,
+    absl::Span<const float> weights) {
+  std::string weights_path =
+      absl::StrCat(temp_dir.Str(), "/external_weights.bin");
+  const size_t weights_bytes = weights.size() * sizeof(float);
+  std::ofstream weights_file(weights_path, std::ios::binary | std::ios::trunc);
+  if (!weights_file.is_open()) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Failed to open external weights file for writing");
+  }
+  weights_file.write(reinterpret_cast<const char*>(weights.data()),
+                     static_cast<std::streamsize>(weights_bytes));
+  if (weights_bytes < LITERT_HOST_MEMORY_BUFFER_ALIGNMENT) {
+    const std::vector<char> padding(
+        LITERT_HOST_MEMORY_BUFFER_ALIGNMENT - weights_bytes, 0);
+    weights_file.write(padding.data(),
+                       static_cast<std::streamsize>(padding.size()));
+  }
+  if (!weights_file.good()) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Failed to write external weights file");
+  }
+  return weights_path;
+}
+
+struct WeightLoaderCapture {
+  bool delegate_created = false;
+  weight_loader::WeightLoader* observed_weight_loader = nullptr;
+  LiteRtStatus create_delegate_status = kLiteRtStatusOk;
+
+  static LiteRtStatus GetName(LiteRtAcceleratorConst accelerator,
+                              const char** name) {
+    *name = "WeightLoaderCaptureAccelerator";
+    return kLiteRtStatusOk;
+  }
+
+  static LiteRtStatus GetVersion(LiteRtAcceleratorConst accelerator,
+                                 LiteRtApiVersion* version) {
+    *version = {1, 0, 0};
+    return kLiteRtStatusOk;
+  }
+
+  static LiteRtStatus GetHardwareSupport(
+      LiteRtAcceleratorConst accelerator,
+      LiteRtHwAcceleratorSet* supported_hardware) {
+    *supported_hardware = kLiteRtHwAcceleratorCpu;
+    return kLiteRtStatusOk;
+  }
+
+  static LiteRtStatus CreateDelegate(LiteRtRuntimeContext* runtime_context,
+                                     LiteRtEnvironment env,
+                                     LiteRtAcceleratorConst accelerator,
+                                     LiteRtOptions options,
+                                     LiteRtDelegateWrapper* delegate) {
+    auto* capture = static_cast<WeightLoaderCapture*>(accelerator->data);
+    capture->delegate_created = true;
+    capture->observed_weight_loader = options->weight_loader;
+    *delegate = nullptr;
+    return capture->create_delegate_status;
+  }
+};
+
+void RegisterWeightLoaderCaptureAccelerator(LiteRtEnvironment env,
+                                            WeightLoaderCapture* capture) {
+  LiteRtAccelerator accelerator = nullptr;
+  ASSERT_EQ(LiteRtCreateAccelerator(&accelerator), kLiteRtStatusOk);
+  ASSERT_EQ(
+      LiteRtSetAcceleratorGetName(accelerator, WeightLoaderCapture::GetName),
+      kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtSetAcceleratorGetVersion(accelerator,
+                                           WeightLoaderCapture::GetVersion),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtSetAcceleratorGetHardwareSupport(
+                accelerator, WeightLoaderCapture::GetHardwareSupport),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtSetDelegateFunction(accelerator,
+                                      WeightLoaderCapture::CreateDelegate),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtRegisterAccelerator(env, accelerator, capture,
+                                      /*ReleaseData=*/nullptr),
+            kLiteRtStatusOk);
+}
+
+TEST(CompiledModelTest, ExternalWeightModelRestoresWeightLoaderOnOptionsReuse) {
+  LITERT_ASSERT_OK_AND_ASSIGN(testing::UniqueTestDirectory temp_dir,
+                              testing::UniqueTestDirectory::Create());
+  const std::array<float, 2> kExternalWeights = {10.0f, 20.0f};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::string weights_path,
+      WriteExternalWeightFile(temp_dir, absl::MakeConstSpan(kExternalWeights)));
+  LITERT_ASSERT_OK_AND_ASSIGN(flatbuffers::DetachedBuffer model_buffer,
+                              BuildSimpleModelWithExternalWeight(weights_path));
+
+  WeightLoaderCapture capture;
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+  LiteRtEnvironmentT* env_ptr = env.release();
+  RegisterWeightLoaderCaptureAccelerator(env_ptr, &capture);
+
+  LiteRtModel model = nullptr;
+  ASSERT_EQ(LiteRtCreateModelFromBuffer(env_ptr, model_buffer.data(),
+                                        model_buffer.size(), &model),
+            kLiteRtStatusOk);
+
+  LiteRtOptions options = nullptr;
+  ASSERT_EQ(LiteRtCreateOptions(&options), kLiteRtStatusOk);
+  ASSERT_EQ(
+      LiteRtSetOptionsHardwareAccelerators(options, kLiteRtHwAcceleratorCpu),
+      kLiteRtStatusOk);
+  auto* options_impl = reinterpret_cast<LiteRtOptionsT*>(options);
+  ASSERT_NE(options_impl, nullptr);
+  ASSERT_EQ(options_impl->weight_loader, nullptr);
+
+  // First compilation creates an owned WeightLoader, exposes it to delegates,
+  // and must restore `options->weight_loader` to nullptr before returning.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtCompiledModelT::Ptr compiled_model_1,
+      LiteRtCompiledModelT::Create(env_ptr, model, options));
+  EXPECT_TRUE(capture.delegate_created);
+  EXPECT_NE(capture.observed_weight_loader, nullptr);
+  EXPECT_EQ(options_impl->weight_loader, nullptr);
+
+  // Destroy the first compiled model (freeing its owned WeightLoader), then
+  // reuse the same `options` to compile a second model.
+  compiled_model_1.reset();
+  capture.delegate_created = false;
+  capture.observed_weight_loader = nullptr;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtCompiledModelT::Ptr compiled_model_2,
+      LiteRtCompiledModelT::Create(env_ptr, model, options));
+  EXPECT_TRUE(capture.delegate_created);
+  EXPECT_NE(capture.observed_weight_loader, nullptr);
+  EXPECT_EQ(options_impl->weight_loader, nullptr);
+
+  // Execute the second compiled model to confirm external weights loaded
+  // cleanly after options reuse.
+  const std::string signature_key(model->Signatures()[0]->Key());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<LiteRtTensorBuffer> input_buffers,
+      CreateInputBuffersFromRequirements(env_ptr, *model, signature_key,
+                                         *compiled_model_2));
+  ASSERT_EQ(input_buffers.size(), 1);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<LiteRtTensorBuffer> output_buffers,
+      CreateOutputBuffersFromRequirements(env_ptr, *model, signature_key,
+                                          *compiled_model_2));
+  ASSERT_EQ(output_buffers.size(), 1);
+
+  {
+    TensorBuffer input_buffer =
+        TensorBuffer::WrapCObject(input_buffers[0], OwnHandle::kNo);
+    const std::array<float, 2> kInputData = {1.0f, 2.0f};
+    LITERT_ASSERT_OK(
+        input_buffer.Write<float>(absl::MakeConstSpan(kInputData)));
+  }
+
+  bool async = false;
+  LITERT_ASSERT_OK(compiled_model_2->Run(signature_key, input_buffers,
+                                         output_buffers, async));
+
+  {
+    void* host_mem_addr = nullptr;
+    ASSERT_EQ(LiteRtLockTensorBuffer(output_buffers[0], &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeRead),
+              kLiteRtStatusOk);
+    absl::Span<const float> output =
+        absl::MakeSpan(static_cast<const float*>(host_mem_addr), 2);
+    const std::array<float, 2> kExpectedOutput = {11.0f, 22.0f};
+    EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kExpectedOutput));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(output_buffers[0]), kLiteRtStatusOk);
+  }
+
+  for (auto& input_buffer : input_buffers) {
+    LiteRtDestroyTensorBuffer(input_buffer);
+  }
+  for (auto& output_buffer : output_buffers) {
+    LiteRtDestroyTensorBuffer(output_buffer);
+  }
+  compiled_model_2.reset();
+  LiteRtDestroyOptions(options);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+}
+
+TEST(CompiledModelTest, ExternalWeightModelRestoresWeightLoaderOnCreateError) {
+  LITERT_ASSERT_OK_AND_ASSIGN(testing::UniqueTestDirectory temp_dir,
+                              testing::UniqueTestDirectory::Create());
+  const std::array<float, 2> kExternalWeights = {10.0f, 20.0f};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::string weights_path,
+      WriteExternalWeightFile(temp_dir, absl::MakeConstSpan(kExternalWeights)));
+  LITERT_ASSERT_OK_AND_ASSIGN(flatbuffers::DetachedBuffer model_buffer,
+                              BuildSimpleModelWithExternalWeight(weights_path));
+
+  WeightLoaderCapture capture;
+  capture.create_delegate_status = kLiteRtStatusErrorRuntimeFailure;
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+  LiteRtEnvironmentT* env_ptr = env.release();
+  RegisterWeightLoaderCaptureAccelerator(env_ptr, &capture);
+
+  LiteRtModel model = nullptr;
+  ASSERT_EQ(LiteRtCreateModelFromBuffer(env_ptr, model_buffer.data(),
+                                        model_buffer.size(), &model),
+            kLiteRtStatusOk);
+
+  LiteRtOptions options = nullptr;
+  ASSERT_EQ(LiteRtCreateOptions(&options), kLiteRtStatusOk);
+  ASSERT_EQ(
+      LiteRtSetOptionsHardwareAccelerators(options, kLiteRtHwAcceleratorCpu),
+      kLiteRtStatusOk);
+  auto* options_impl = reinterpret_cast<LiteRtOptionsT*>(options);
+  ASSERT_NE(options_impl, nullptr);
+  ASSERT_EQ(options_impl->weight_loader, nullptr);
+
+  EXPECT_THAT(LiteRtCompiledModelT::Create(env_ptr, model, options),
+              IsError(kLiteRtStatusErrorRuntimeFailure));
+  EXPECT_TRUE(capture.delegate_created);
+  EXPECT_NE(capture.observed_weight_loader, nullptr);
+  EXPECT_EQ(options_impl->weight_loader, nullptr);
+
+  LiteRtDestroyOptions(options);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+}
+
+TEST(CompiledModelTest, ExternalWeightModelPreservesCallerWeightLoader) {
+  LITERT_ASSERT_OK_AND_ASSIGN(testing::UniqueTestDirectory temp_dir,
+                              testing::UniqueTestDirectory::Create());
+  const std::array<float, 2> kExternalWeights = {10.0f, 20.0f};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::string weights_path,
+      WriteExternalWeightFile(temp_dir, absl::MakeConstSpan(kExternalWeights)));
+  LITERT_ASSERT_OK_AND_ASSIGN(flatbuffers::DetachedBuffer model_buffer,
+                              BuildSimpleModelWithExternalWeight(weights_path));
+
+  WeightLoaderCapture capture;
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+  LiteRtEnvironmentT* env_ptr = env.release();
+  RegisterWeightLoaderCaptureAccelerator(env_ptr, &capture);
+
+  LiteRtModel model = nullptr;
+  ASSERT_EQ(LiteRtCreateModelFromBuffer(env_ptr, model_buffer.data(),
+                                        model_buffer.size(), &model),
+            kLiteRtStatusOk);
+
+  LiteRtOptions options = nullptr;
+  ASSERT_EQ(LiteRtCreateOptions(&options), kLiteRtStatusOk);
+  ASSERT_EQ(
+      LiteRtSetOptionsHardwareAccelerators(options, kLiteRtHwAcceleratorCpu),
+      kLiteRtStatusOk);
+  auto* options_impl = reinterpret_cast<LiteRtOptionsT*>(options);
+  ASSERT_NE(options_impl, nullptr);
+
+  // Create a first compiled model solely to obtain a live WeightLoader whose
+  // lifetime we control for the subsequent compilations.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtCompiledModelT::Ptr weight_loader_owner,
+      LiteRtCompiledModelT::Create(env_ptr, model, options));
+  ASSERT_TRUE(capture.delegate_created);
+  weight_loader::WeightLoader* const caller_weight_loader =
+      capture.observed_weight_loader;
+  ASSERT_NE(caller_weight_loader, nullptr);
+  ASSERT_EQ(options_impl->weight_loader, nullptr);
+
+  // Provide the caller-supplied WeightLoader on `options` and verify Create()
+  // uses it and preserves it upon returning.
+  options_impl->weight_loader = caller_weight_loader;
+  capture.delegate_created = false;
+  capture.observed_weight_loader = nullptr;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtCompiledModelT::Ptr compiled_model,
+      LiteRtCompiledModelT::Create(env_ptr, model, options));
+  EXPECT_TRUE(capture.delegate_created);
+  EXPECT_EQ(capture.observed_weight_loader, caller_weight_loader);
+  EXPECT_EQ(options_impl->weight_loader, caller_weight_loader);
+
+  // Verify the caller-supplied WeightLoader is also preserved on error exit.
+  capture.delegate_created = false;
+  capture.observed_weight_loader = nullptr;
+  capture.create_delegate_status = kLiteRtStatusErrorRuntimeFailure;
+  EXPECT_THAT(LiteRtCompiledModelT::Create(env_ptr, model, options),
+              IsError(kLiteRtStatusErrorRuntimeFailure));
+  EXPECT_TRUE(capture.delegate_created);
+  EXPECT_EQ(capture.observed_weight_loader, caller_weight_loader);
+  EXPECT_EQ(options_impl->weight_loader, caller_weight_loader);
+
+  compiled_model.reset();
+  options_impl->weight_loader = nullptr;
+  weight_loader_owner.reset();
+  LiteRtDestroyOptions(options);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+}
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+
 TEST(CompiledModelTest, GetInterpreter) {
   // Environment setup.
   LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,

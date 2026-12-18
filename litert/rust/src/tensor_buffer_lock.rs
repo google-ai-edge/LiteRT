@@ -149,9 +149,14 @@ impl<T> Deref for TensorBufferWriteLock<'_, T> {
     fn deref(&self) -> &[T] {
         // SAFETY:
         // - `self.ptr` is guaranteed non-null and aligned to `align_of::<T>()` by
-        //   `TensorBuffer::lock_write` (using `NonNull::dangling()` when `self.len == 0`).
-        // - The underlying buffer is locked in write mode for `self.len` initialized elements of
-        //   `T` and cannot be locked again while `self` is alive.
+        //   `TensorBuffer::lock_write` (using `NonNull::dangling()` when `self.len == 0`) and
+        //   covers `self.len * size_of::<T>()` bytes within the single live mapped allocation.
+        // - `TensorBuffer::lock_write` locks the underlying buffer in
+        //   `kLiteRtTensorBufferLockModeReadWrite` mode so non-host handlers (WebGPU, Vulkan,
+        //   OpenCL, OpenGL) populate lazily allocated host staging buffers from initialized device
+        //   memory, and `TensorElement` ensures every bit-pattern of `T` is valid.
+        // - The buffer remains exclusively host-locked (`BufferAccessState::HostLocked`) with no
+        //   concurrent locks or inference runs while `self` is alive.
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 }
@@ -160,9 +165,15 @@ impl<T> DerefMut for TensorBufferWriteLock<'_, T> {
     fn deref_mut(&mut self) -> &mut [T] {
         // SAFETY:
         // - `self.ptr` is guaranteed non-null and aligned to `align_of::<T>()` by
-        //   `TensorBuffer::lock_write` (using `NonNull::dangling()` when `self.len == 0`).
-        // - `&mut self` guarantees exclusive access to the write-locked buffer mapping of
-        //   `self.len` initialized elements of `T` for the duration of the borrow.
+        //   `TensorBuffer::lock_write` (using `NonNull::dangling()` when `self.len == 0`) and
+        //   covers `self.len * size_of::<T>()` bytes within the single live mapped allocation.
+        // - `TensorBuffer::lock_write` locks the underlying buffer in
+        //   `kLiteRtTensorBufferLockModeReadWrite` mode so non-host handlers (WebGPU, Vulkan,
+        //   OpenCL, OpenGL) populate lazily allocated host staging buffers from initialized device
+        //   memory, and `TensorElement` ensures every bit-pattern of `T` is valid.
+        // - `&mut self` together with `BufferAccessState::HostLocked` guarantees exclusive
+        //   read-write access to `self.len` initialized elements of `T` for the duration of the
+        //   borrow.
         unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }

@@ -30,5 +30,6 @@
 #include "../c/litert_options.h"                     // IWYU pragma: keep
 #include "../c/litert_tensor_buffer.h"               // IWYU pragma: keep
 #include "../c/litert_tensor_buffer_requirements.h"  // IWYU pragma: keep
+#include "../c/options/litert_cpu_options.h"         // IWYU pragma: keep
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_RUST_WRAPPER_H_

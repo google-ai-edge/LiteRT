@@ -44,6 +44,19 @@ pub struct LiteRtOptionsT {
 }
 pub type LiteRtOptions = *mut LiteRtOptionsT;
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LiteRtOpaqueOptionsT {
+    _unused: [u8; 0],
+}
+pub type LiteRtOpaqueOptions = *mut LiteRtOpaqueOptionsT;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LrtCpuOptions {
+    _unused: [u8; 0],
+}
+
 pub type LiteRtOption = *mut ::std::ffi::c_void;
 
 pub type LiteRtProfiler = *mut ::std::ffi::c_void;
@@ -789,6 +802,80 @@ pub fn LiteRtSetOptionsHardwareAccelerators(
     options: LiteRtOptions,
     hardware_accelerators: LiteRtHwAcceleratorSet,
 ) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LiteRtGetOptionsHardwareAccelerators(
+    options: LiteRtOptions,
+    hardware_accelerators: *mut LiteRtHwAcceleratorSet,
+) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LiteRtAddOpaqueOptions(
+    options: LiteRtOptions,
+    opaque_options: LiteRtOpaqueOptions,
+) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LiteRtGetOpaqueOptions(
+    options: LiteRtOptions,
+    opaque_options: *mut LiteRtOpaqueOptions,
+) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LiteRtCreateOpaqueOptions(
+    payload_identifier: *const ::std::os::raw::c_char,
+    payload_data: *mut ::std::os::raw::c_void,
+    payload_destructor: ::std::option::Option<
+        unsafe extern "C" fn(payload_data: *mut ::std::os::raw::c_void),
+    >,
+    options: *mut LiteRtOpaqueOptions,
+) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LiteRtDestroyOpaqueOptions(options: LiteRtOpaqueOptions) {
+    unimplemented!()
+}
+
+pub fn LiteRtFindOpaqueOptionsData(
+    options: LiteRtOpaqueOptions,
+    payload_identifier: *const ::std::os::raw::c_char,
+    payload_data: *mut *mut ::std::os::raw::c_void,
+) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LrtCreateCpuOptions(options: *mut *mut LrtCpuOptions) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LrtDestroyCpuOptions(options: *mut LrtCpuOptions) {
+    unimplemented!()
+}
+
+pub fn LrtSetCpuOptionsNumThread(
+    options: *mut LrtCpuOptions,
+    num_threads: ::std::os::raw::c_int,
+) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LrtGetOpaqueCpuOptionsData(
+    options: *const LrtCpuOptions,
+    identifier: *mut *const ::std::os::raw::c_char,
+    payload: *mut *mut ::std::os::raw::c_void,
+    payload_deleter: *mut ::std::option::Option<
+        unsafe extern "C" fn(arg1: *mut ::std::os::raw::c_void),
+    >,
+) -> LiteRtStatus {
+    unimplemented!()
+}
+
+pub fn LrtGetCpuOptionsIdentifier() -> *const ::std::os::raw::c_char {
     unimplemented!()
 }
 

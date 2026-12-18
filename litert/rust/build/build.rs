@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use build_print::info;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, copy};
@@ -34,7 +35,7 @@ const CARGO_DOCS_RS: &str = "DOCS_RS";
 // It's defined as a macro, so it can be used inside concat! macros below.
 macro_rules! litert_sdk_version {
     () => {
-        "2.4.1"
+        "2.5.0"
     };
 }
 
@@ -197,6 +198,29 @@ impl TargetPlatform {
 
     fn runtime_link_name(&self) -> String {
         "LiteRt".to_string()
+    }
+
+    fn accelerator_runtime_link_name(&self) -> Option<String> {
+        // On Windows, `download_accelerator_runtime` only downloads the `.dll` (no `.lib` import
+        // library exists, and CMake does not generate one), and LiteRT loads accelerator DLLs
+        // dynamically at runtime.
+        if self.platform == Platform::WindowsX86 {
+            return None;
+        }
+        let name = self.accelerator_runtime_name()?;
+        let stripped = name.strip_prefix("lib").unwrap_or(&name);
+        let stem = stripped.split('.').next().unwrap_or(stripped);
+        Some(stem.to_string())
+    }
+
+    fn cpp_stdlib_link_name(&self) -> Option<&'static str> {
+        match self.platform {
+            Platform::LinuxArm64 | Platform::LinuxX86 => Some("stdc++"),
+            Platform::MacosArm64 => Some("c++"),
+            Platform::AndroidArm64 | Platform::AndroidX86 => Some("c++_shared"),
+            // Windows MSVC embeds C++ runtime directives in `.lib` objects automatically.
+            Platform::WindowsX86 => None,
+        }
     }
 
     fn runtime_directory(&self) -> String {
@@ -391,7 +415,13 @@ fn download_and_build_cpp_sdk(
         return Err(format!("CMake configure failed with status: {}", status).into());
     }
 
-    let status = Command::new("cmake").arg("--build").arg(&build_dir).arg("-j").status()?;
+    let mut cmake_build = Command::new("cmake");
+    cmake_build.arg("--build").arg(&build_dir);
+    if target_platform.platform == Platform::WindowsX86 {
+        // Multi-config generators (Visual Studio) default to Debug unless `--config` is passed.
+        cmake_build.arg("--config").arg("Release");
+    }
+    let status = cmake_build.arg("-j").status()?;
 
     if !status.success() {
         return Err(format!("CMake build failed with status: {}", status).into());
@@ -409,6 +439,154 @@ fn copy_wrapper_h(out_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>>
     let mut infile = File::open(wrapper_h)?;
     copy(&mut infile, &mut outfile)?;
     Ok(wrapper_h_path)
+}
+
+// Extracts the linkable library name (e.g. `absl_strings`) from an Abseil static archive filename
+// (`libabsl_*.a` on Unix, `absl_*.lib` on Windows).
+fn absl_lib_name(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    if let Some(stem) = name.strip_prefix("lib").and_then(|s| s.strip_suffix(".a")) {
+        if stem.starts_with("absl_") {
+            return Some(stem);
+        }
+    }
+    if let Some(stem) = name.strip_suffix(".lib") {
+        if stem.starts_with("absl_") {
+            return Some(stem);
+        }
+    }
+    None
+}
+
+// Preference rank for deduplicating multi-config CMake outputs (lower is preferred).
+fn archive_config_rank(path: &Path) -> u8 {
+    match path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        Some("Release") => 0,
+        Some("RelWithDebInfo") => 1,
+        Some("MinSizeRel") => 2,
+        Some("Debug") => 4,
+        _ => 3,
+    }
+}
+
+// Topological dependency layer for Abseil static archives (lower numbers are emitted earlier so
+// higher-level consumers precede foundational dependencies under single-pass linkers like GNU
+// `ld`). Verified against all compiled targets in Abseil's `CMakeLists.txt` files; unknown or
+// future `absl_*` libraries default to layer 0 (before foundational libraries).
+fn absl_link_priority(lib_name: &str) -> u8 {
+    match lib_name {
+        "absl_flags_parse" => 1,
+        "absl_flags_usage" => 2,
+        "absl_flags_usage_internal" | "absl_hashtable_profiler" | "absl_log_flags" => 3,
+        "absl_die_if_null"
+        | "absl_flags_internal"
+        | "absl_flags_reflection"
+        | "absl_log_internal_check_op"
+        | "absl_profile_builder"
+        | "absl_status_builder"
+        | "absl_statusor" => 4,
+        "absl_btree" | "absl_log_internal_message" | "absl_raw_hash_set" | "absl_status" => 5,
+        "absl_cord"
+        | "absl_cordz_sample_token"
+        | "absl_log_initialize"
+        | "absl_log_internal_log_sink_set" => 6,
+        "absl_cordz_info"
+        | "absl_flags_config"
+        | "absl_log_globals"
+        | "absl_random_seed_sequences" => 7,
+        "absl_clock_interface"
+        | "absl_cord_internal"
+        | "absl_cordz_handle"
+        | "absl_failure_signal_handler"
+        | "absl_flags_program_name"
+        | "absl_hashtablez_sampler"
+        | "absl_random_internal_entropy_pool"
+        | "absl_random_internal_pool_urbg"
+        | "absl_vlog_config_internal" => 8,
+        "absl_crc_cord_state"
+        | "absl_examine_stack"
+        | "absl_log_internal_format"
+        | "absl_log_sink"
+        | "absl_synchronization" => 9,
+        "absl_crc32c"
+        | "absl_generic_printer_internal"
+        | "absl_kernel_timeout_internal"
+        | "absl_log_entry"
+        | "absl_log_internal_globals"
+        | "absl_symbolize" => 10,
+        "absl_demangle_internal"
+        | "absl_flags_marshalling"
+        | "absl_random_distributions"
+        | "absl_random_internal_randen"
+        | "absl_random_internal_seed_material"
+        | "absl_str_format_internal"
+        | "absl_time" => 11,
+        "absl_demangle_rust"
+        | "absl_graphcycles_internal"
+        | "absl_hash"
+        | "absl_log_internal_structured_proto"
+        | "absl_poison"
+        | "absl_random_internal_randen_hwaes"
+        | "absl_stacktrace"
+        | "absl_strings" => 12,
+        "absl_low_level_hash" | "absl_random_internal_randen_hwaes_impl" => 13,
+        "absl_city"
+        | "absl_crc_internal"
+        | "absl_decode_rust_punycode"
+        | "absl_int128"
+        | "absl_log_internal_conditions"
+        | "absl_log_internal_proto"
+        | "absl_malloc_internal"
+        | "absl_random_internal_chacha_impl"
+        | "absl_strings_internal"
+        | "absl_tracing_internal" => 14,
+        "absl_bad_any_cast_impl"
+        | "absl_bad_optional_access"
+        | "absl_bad_variant_access"
+        | "absl_base"
+        | "absl_cordz_functions"
+        | "absl_debugging_internal"
+        | "absl_flags_private_handle_accessor"
+        | "absl_random_seed_gen_exception"
+        | "absl_scoped_set_env"
+        | "absl_throw_delegate" => 15,
+        "absl_flags_commandlineflag"
+        | "absl_periodic_sampler"
+        | "absl_random_internal_randen_slow"
+        | "absl_raw_logging_internal" => 16,
+        "absl_base_cpu_detect"
+        | "absl_civil_time"
+        | "absl_crc_cpu_detect"
+        | "absl_exponential_biased"
+        | "absl_flags_commandlineflag_internal"
+        | "absl_leak_check"
+        | "absl_log_internal_fnmatch"
+        | "absl_log_internal_nullguard"
+        | "absl_log_severity"
+        | "absl_random_internal_platform"
+        | "absl_source_location"
+        | "absl_spinlock_wait"
+        | "absl_strerror"
+        | "absl_time_zone"
+        | "absl_utf8_for_code_point" => 17,
+        _ => 0,
+    }
+}
+
+// Recursively collects Abseil static archives built alongside the C++ SDK.
+// Uses `entry.file_type()` (which does not follow symlinks) to avoid symlink cycles.
+fn find_absl_archives(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            find_absl_archives(&path, out);
+        } else if absl_lib_name(&path).is_some() {
+            out.push(path);
+        }
+    }
 }
 
 fn dump_all_env_vars() {
@@ -455,11 +633,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("cargo::rustc-link-search=native={}", litert_sdk.sdk_root_dir.display());
     println!("cargo::rustc-link-lib=dylib={}", target_platform.runtime_link_name());
+    let release_build_dir = litert_sdk.sdk_build_dir.join("Release");
+    if release_build_dir.is_dir() {
+        println!("cargo::rustc-link-search=native={}", release_build_dir.display());
+    }
     println!("cargo::rustc-link-search=native={}", litert_sdk.sdk_build_dir.display());
     println!("cargo::rustc-link-lib=static=litert_cc_api");
 
-    if let Some(accel_runtime_name) = target_platform.accelerator_runtime_name() {
-        println!("cargo::rustc-link-lib=dylib={}", accel_runtime_name);
+    // Link Abseil archives built alongside the SDK (needed by the CPU options encoder).
+    // Emit `rustc-link-lib=static=` directives in topological dependency order rather than using
+    // linker group flags via `rustc-link-arg`, because `rustc-link-lib` directives propagate
+    // in-order through `rlib` metadata to downstream crates (unlike `rustc-link-arg`) while
+    // allowing single-pass linkers such as Linux GNU `ld` to resolve all symbols cleanly.
+    let absl_deps_dir = litert_sdk.sdk_build_dir.join("_deps");
+    let mut absl_archives = Vec::new();
+    if !absl_deps_dir.is_dir() {
+        println!(
+            "cargo::warning=Abseil build directory '{}' not found; skipping Abseil static archives",
+            absl_deps_dir.display()
+        );
+    } else {
+        find_absl_archives(&absl_deps_dir, &mut absl_archives);
+        if absl_archives.is_empty() {
+            println!(
+                "cargo::warning=No Abseil static archives found under '{}'; linking may fail",
+                absl_deps_dir.display()
+            );
+        }
+    }
+
+    // Deduplicate archives by library name, preferring `Release` over `Debug` outputs on
+    // multi-config CMake generators (for example, Visual Studio on Windows).
+    let mut deduped_archives: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for archive_path in absl_archives {
+        let Some(lib_name) = absl_lib_name(&archive_path).map(str::to_owned) else {
+            continue;
+        };
+        match deduped_archives.get_mut(&lib_name) {
+            Some(existing) => {
+                if (archive_config_rank(&archive_path), archive_path.as_os_str())
+                    < (archive_config_rank(existing), existing.as_os_str())
+                {
+                    *existing = archive_path;
+                }
+            }
+            None => {
+                deduped_archives.insert(lib_name, archive_path);
+            }
+        }
+    }
+
+    let mut ordered_archives: Vec<(String, PathBuf)> = deduped_archives.into_iter().collect();
+    ordered_archives.sort_by(|(a_name, _), (b_name, _)| {
+        absl_link_priority(a_name).cmp(&absl_link_priority(b_name)).then_with(|| a_name.cmp(b_name))
+    });
+
+    let mut search_dirs = BTreeSet::new();
+    for (lib_name, archive_path) in &ordered_archives {
+        if let Some(parent) = archive_path.parent() {
+            if search_dirs.insert(parent.to_path_buf()) {
+                println!("cargo::rustc-link-search=native={}", parent.display());
+            }
+        }
+        println!("cargo::rustc-link-lib=static={}", lib_name);
+    }
+
+    if let Some(accel_link_name) = target_platform.accelerator_runtime_link_name() {
+        println!("cargo::rustc-link-lib=dylib={}", accel_link_name);
+    }
+
+    // Link the C++ standard library after `litert_cc_api` and all `absl_*` static archives so C++
+    // runtime symbols (`std::string`, `operator new`/`delete`, EH) resolve under single-pass
+    // linkers when Cargo invokes the C linker driver.
+    if let Some(cpp_stdlib) = target_platform.cpp_stdlib_link_name() {
+        println!("cargo::rustc-link-lib=dylib={}", cpp_stdlib);
     }
 
     let wrapper_h_path = copy_wrapper_h(&out_dir)?;

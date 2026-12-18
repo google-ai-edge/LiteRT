@@ -20,10 +20,15 @@ use crate::environment::Environment;
 use crate::error::{Error, ErrorCause};
 use crate::model::{InputOutputIndex, Model, SignatureIndex, Tensor};
 use crate::tensor_buffer::{ElementType, TensorBuffer, TensorBufferRequirements};
+use std::ffi::{c_char, c_void};
 use std::sync::{Mutex, MutexGuard};
 
 /// Options for compiling a model.
 pub struct Options {
+    // Safety invariant: `raw_options` is a valid, non-null `LiteRtOptions` handle owned by this
+    // struct and destroyed only in `Drop`. `Options` is `!Sync` (due to the raw pointer) and
+    // exposes no interior references, so `&self` methods such as `set_cpu_num_threads` cannot
+    // race or alias.
     /// Underlying C `LiteRtOptions` handle owned by this struct.
     raw_options: LiteRtOptions,
 }
@@ -74,8 +79,10 @@ impl Options {
     pub fn default() -> Result<Self, Error> {
         let mut raw_options_ptr: *mut LiteRtOptionsT = std::ptr::null_mut();
         call_check_status!(
-            // SAFETY: The raw_options_ptr is initialized to null_mut before and points to a valid
-            // object after the function call, if it's successful.
+            // SAFETY: `&mut raw_options_ptr` is a valid, aligned, non-null, non-retained stack
+            // out-pointer. On `kLiteRtStatusOk`, `LiteRtCreateOptions` writes a valid, non-null,
+            // caller-owned `LiteRtOptions` handle (allocated via infallible C++ `new`),
+            // establishing `Options::raw_options`'s safety invariant.
             unsafe { LiteRtCreateOptions(&mut raw_options_ptr) },
             ErrorCause::CreateOptions
         );
@@ -97,24 +104,173 @@ impl Options {
     ///
     /// Returns [`Error`] if creating the options or setting the hardware accelerator fails.
     pub fn create_with_accelerator(accelerator: LiteRtHwAccelerator) -> Result<Self, Error> {
-        let accelerator_c_enum = accelerator.to_c_enum();
+        Self::create_with_accelerator_set(&[accelerator])
+    }
+
+    /// Creates a new set of compilation options configured with a set of hardware accelerators
+    /// (for example, GPU with CPU fallback).
+    ///
+    /// # Arguments
+    ///
+    /// * `accelerators` - Slice of [`LiteRtHwAccelerator`]s to enable in the hardware accelerator
+    ///   bitmask.
+    ///
+    /// # Returns
+    ///
+    /// A newly initialized [`Options`] instance configured with the bitwise OR of `accelerators`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if creating the options or setting the hardware accelerators fails.
+    pub fn create_with_accelerator_set(accelerators: &[LiteRtHwAccelerator]) -> Result<Self, Error> {
+        let mut set: LiteRtHwAcceleratorSet = 0;
+        for accelerator in accelerators {
+            set |= accelerator.to_c_enum() as LiteRtHwAcceleratorSet;
+        }
         let options = Self::default()?;
         call_check_status!(
-            // SAFETY: options.raw_options is valid because it's created by calling the default()
-            // function. accelerator_c_enum is valid because it's created by calling
-            // the to_c_enum() function.
-            unsafe {
-                LiteRtSetOptionsHardwareAccelerators(options.raw_options, accelerator_c_enum)
-            },
+            // SAFETY:
+            // - `options.raw_options` is a valid, non-null `LiteRtOptions` handle owned by
+            //   `options` (created by `Self::default()`).
+            // - `set` is a bitwise OR of valid `LiteRtHwAccelerators` bitmask constants produced
+            //   by `LiteRtHwAccelerator::to_c_enum()`.
+            unsafe { LiteRtSetOptionsHardwareAccelerators(options.raw_options, set) },
             ErrorCause::SetOptionsHardwareAccelerators
         );
         Ok(options)
+    }
+
+    /// Sets the number of CPU (XNNPACK) threads via opaque CPU options.
+    ///
+    /// Each call appends a CPU opaque options entry to this [`Options`] instance; because the
+    /// `LiteRT` runtime reads the first matching CPU entry, call this method only once per
+    /// [`Options`].
+    ///
+    /// # Arguments
+    ///
+    /// * `num_threads` - Number of threads for the CPU accelerator (`-1` or `0` selects the
+    ///   runtime default; XNNPACK/YNNPACK skip threadpool creation for `<= 1`, and values
+    ///   `< -1` are ignored by the `TFLite` interpreter).
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` if the CPU thread count option was attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] (`ErrorCause::CreateOptions`) if creating, serializing, or attaching the
+    /// underlying `LiteRT` opaque CPU options fails.
+    pub fn set_cpu_num_threads(&self, num_threads: i32) -> Result<(), Error> {
+        struct CpuOptionsGuard {
+            // Safety invariant: `raw` is a valid, non-null `LrtCpuOptions` handle allocated by
+            // `LrtCreateCpuOptions` and uniquely owned by this guard until dropped.
+            raw: *mut LrtCpuOptions,
+        }
+
+        impl Drop for CpuOptionsGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.raw` is a valid, non-null `LrtCpuOptions` pointer uniquely owned
+                // by this guard and not destroyed elsewhere.
+                unsafe {
+                    LrtDestroyCpuOptions(self.raw);
+                }
+            }
+        }
+
+        let mut raw_cpu: *mut LrtCpuOptions = std::ptr::null_mut();
+        call_check_status!(
+            // SAFETY: `&mut raw_cpu` is a valid, aligned, non-null, non-retained stack
+            // out-pointer. On `kLiteRtStatusOk`, `LrtCreateCpuOptions` writes a valid, non-null,
+            // caller-owned `LrtCpuOptions` handle (allocated via infallible C++ `new`),
+            // establishing `CpuOptionsGuard::raw`'s safety invariant.
+            unsafe { LrtCreateCpuOptions(&mut raw_cpu) },
+            ErrorCause::CreateOptions
+        );
+        let cpu = CpuOptionsGuard { raw: raw_cpu };
+
+        call_check_status!(
+            // SAFETY: `cpu.raw` is a valid, non-null `LrtCpuOptions` handle owned by `cpu`.
+            unsafe { LrtSetCpuOptionsNumThread(cpu.raw, num_threads) },
+            ErrorCause::CreateOptions
+        );
+
+        let mut identifier: *const c_char = std::ptr::null();
+        let mut payload: *mut c_void = std::ptr::null_mut();
+        let mut payload_deleter: Option<unsafe extern "C" fn(*mut c_void)> = None;
+        call_check_status!(
+            // SAFETY:
+            // - `cpu.raw` is a valid, non-null `LrtCpuOptions` handle owned by `cpu`.
+            // - `&mut identifier`, `&mut payload`, and `&mut payload_deleter` are valid, aligned,
+            //   non-null stack out-pointers. On `Ok`, `payload` is owned by the caller and must be
+            //   freed via `payload_deleter` unless ownership transfers to
+            //   `LiteRtCreateOpaqueOptions`.
+            unsafe {
+                LrtGetOpaqueCpuOptionsData(
+                    cpu.raw,
+                    &mut identifier,
+                    &mut payload,
+                    &mut payload_deleter,
+                )
+            },
+            ErrorCause::CreateOptions
+        );
+
+        let mut opaque: LiteRtOpaqueOptions = std::ptr::null_mut();
+        // SAFETY:
+        // - `identifier`, `payload`, and `payload_deleter` were produced by a successful
+        //   `LrtGetOpaqueCpuOptionsData` call while `cpu` is alive; `identifier` is a valid
+        //   NUL-terminated C string copied into an owned `std::string` (not retained, so dropping
+        //   `cpu` afterwards is safe).
+        // - `&mut opaque` is a valid, aligned, non-null, non-retained stack out-pointer.
+        // - Postcondition: on `kLiteRtStatusOk`, `opaque` is a valid, non-null, caller-owned
+        //   `LiteRtOpaqueOptions` (allocated via infallible C++ `new`) that takes ownership of
+        //   `payload` and `payload_deleter`; on error, the caller retains ownership of `payload`
+        //   and must free it via `payload_deleter`.
+        let create_status =
+            unsafe { LiteRtCreateOpaqueOptions(identifier, payload, payload_deleter, &mut opaque) };
+        if create_status != LiteRtStatus_kLiteRtStatusOk {
+            if !payload.is_null() {
+                if let Some(deleter) = payload_deleter {
+                    // SAFETY: `LiteRtCreateOpaqueOptions` failed so ownership of `payload` was not
+                    // transferred; `payload` is non-null and `deleter` is the matching deallocator
+                    // returned by `LrtGetOpaqueCpuOptionsData`, invoked once before returning
+                    // `Err`.
+                    unsafe {
+                        deleter(payload);
+                    }
+                }
+            }
+            return Err(Error::new(ErrorCause::CreateOptions, create_status));
+        }
+
+        // Destroy `cpu` now that its serialized payload has been handed off to `opaque`.
+        drop(cpu);
+
+        // SAFETY:
+        // - `self.raw_options` is a valid, non-null `LiteRtOptions` handle owned by `self` (see
+        //   `Options::raw_options` safety invariant: `Options` is `!Sync` and exposes no interior
+        //   references, so no aliasing or concurrent access can occur).
+        // - `opaque` is a valid, non-null `LiteRtOpaqueOptions` handle created above; on `Ok`,
+        //   ownership transfers to `self.raw_options`.
+        let add_status = unsafe { LiteRtAddOpaqueOptions(self.raw_options, opaque) };
+        if add_status != LiteRtStatus_kLiteRtStatusOk {
+            // SAFETY: `LiteRtAddOpaqueOptions` failed so ownership of `opaque` was not transferred
+            // to `self.raw_options`; destroy it to avoid leaking `opaque` and its payload.
+            unsafe {
+                LiteRtDestroyOpaqueOptions(opaque);
+            }
+            return Err(Error::new(ErrorCause::CreateOptions, add_status));
+        }
+
+        Ok(())
     }
 }
 
 impl Drop for Options {
     fn drop(&mut self) {
-        // SAFETY: self.raw_options is valid because it's created by calling the default() function.
+        // SAFETY: By `Options::raw_options`'s safety invariant, `self.raw_options` is a valid,
+        // non-null, uniquely owned `LiteRtOptions` handle destroyed exactly once here in `Drop`
+        // with exclusive `&mut self` access.
         unsafe {
             LiteRtDestroyOptions(self.raw_options);
         }
@@ -175,7 +331,15 @@ impl CompiledModel {
             //   `model: &mut Model<'_>` guarantees exclusive access to `model.raw_model` during
             //   compilation, while `LiteRtCreateCompiledModel` in C++ also holds a process-wide
             //   `compiled_model_create_mutex`.
-            // - `&mut raw_compiled_model_ptr` is a valid, aligned, non-null stack out-pointer.
+            // - By `Options::raw_options`'s safety invariant, `Options` is `!Sync` and exposes no
+            //   interior references, so C++'s transient in-place mutation of `options.raw_options`
+            //   during compilation (under a shared `absl::ReaderMutexLock` for non-GPU
+            //   compilation) cannot race or alias. `LiteRtCompiledModelT::Create` restores
+            //   `options->options` and `options->weight_loader` before returning and never retains
+            //   `options.raw_options`.
+            // - `&mut raw_compiled_model_ptr` is a valid, aligned, non-null, non-retained stack
+            //   out-pointer. On `kLiteRtStatusOk`, `LiteRtCreateCompiledModel` writes a valid,
+            //   non-null, caller-owned `LiteRtCompiledModel` handle.
             unsafe {
                 LiteRtCreateCompiledModel(
                     environment.raw_environment,
@@ -1022,6 +1186,104 @@ mod tests {
     fn test_options_default() {
         let options = Options::default();
         assert!(options.is_ok());
+    }
+
+    #[test]
+    fn test_options_create_with_accelerator_set() {
+        let empty = Options::create_with_accelerator_set(&[]).unwrap();
+        let mut accel_set: LiteRtHwAcceleratorSet = -1;
+        // SAFETY: `empty.raw_options` is valid and `&mut accel_set` is a valid out-pointer.
+        assert_eq!(
+            unsafe { LiteRtGetOptionsHardwareAccelerators(empty.raw_options, &mut accel_set) },
+            LiteRtStatus_kLiteRtStatusOk
+        );
+        assert_eq!(accel_set, LiteRtHwAccelerators_kLiteRtHwAcceleratorNone);
+
+        let multi = Options::create_with_accelerator_set(&[
+            LiteRtHwAccelerator::Gpu,
+            LiteRtHwAccelerator::Cpu,
+        ])
+        .unwrap();
+        // SAFETY: `multi.raw_options` is valid and `&mut accel_set` is a valid out-pointer.
+        assert_eq!(
+            unsafe { LiteRtGetOptionsHardwareAccelerators(multi.raw_options, &mut accel_set) },
+            LiteRtStatus_kLiteRtStatusOk
+        );
+        assert_eq!(
+            accel_set,
+            LiteRtHwAccelerators_kLiteRtHwAcceleratorGpu
+                | LiteRtHwAccelerators_kLiteRtHwAcceleratorCpu
+        );
+    }
+
+    #[test]
+    fn test_options_set_cpu_num_threads() {
+        let options = Options::create_with_accelerator(LiteRtHwAccelerator::Cpu).unwrap();
+        options.set_cpu_num_threads(2).unwrap();
+
+        let mut opaque: LiteRtOpaqueOptions = std::ptr::null_mut();
+        // SAFETY: `options.raw_options` is valid and `&mut opaque` is a valid out-pointer.
+        assert_eq!(
+            unsafe { LiteRtGetOpaqueOptions(options.raw_options, &mut opaque) },
+            LiteRtStatus_kLiteRtStatusOk
+        );
+        assert!(!opaque.is_null());
+
+        let mut payload: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `opaque` is non-null and owned by `options`; `LrtGetCpuOptionsIdentifier()`
+        // returns a static NUL-terminated string; `&mut payload` is a valid out-pointer.
+        assert_eq!(
+            unsafe {
+                LiteRtFindOpaqueOptionsData(opaque, LrtGetCpuOptionsIdentifier(), &mut payload)
+            },
+            LiteRtStatus_kLiteRtStatusOk
+        );
+        assert!(!payload.is_null());
+
+        // SAFETY: `LrtGetOpaqueCpuOptionsData` serializes CPU options as a NUL-terminated UTF-8
+        // TOML C string owned by `options` while `options` is alive.
+        let payload_str = unsafe { std::ffi::CStr::from_ptr(payload as *const c_char) }
+            .to_str()
+            .expect("CPU options payload should be valid UTF-8");
+        assert!(payload_str.contains("num_threads = 2"), "unexpected payload: {payload_str}");
+    }
+
+    #[test]
+    fn test_compiled_model_with_cpu_num_threads() {
+        let test_paths = [
+            "third_party/odml/litert/litert/test/testdata/simple_model.tflite",
+            "../test/testdata/simple_model.tflite",
+        ];
+        let Some(&model_path) = test_paths.iter().find(|p| std::path::Path::new(p).exists()) else {
+            return;
+        };
+
+        let env = crate::environment::EnvironmentBuilder::build_default()
+            .expect("Failed to create environment");
+        let mut model =
+            Model::create_model_from_file(&env, model_path).expect("Failed to load test model");
+        let options = Options::create_with_accelerator_set(&[LiteRtHwAccelerator::Cpu])
+            .expect("Failed to create options");
+        options.set_cpu_num_threads(2).expect("Failed to set CPU thread count");
+
+        let compiled_model =
+            CompiledModel::create(&env, &mut model, &options).expect("Failed to compile model");
+        let sig_index = SignatureIndex::DEFAULT;
+        let inputs = compiled_model
+            .create_input_tensor_buffers(&env, &model, sig_index)
+            .expect("Failed to create input buffers");
+        let outputs = compiled_model
+            .create_output_tensor_buffers(&env, &model, sig_index)
+            .expect("Failed to create output buffers");
+
+        inputs[0].write(&[3.0f32, 4.0f32]).expect("Failed to write input 0");
+        inputs[1].write(&[5.0f32, 6.0f32]).expect("Failed to write input 1");
+        compiled_model.run(sig_index, &inputs, &outputs).expect("Failed to run compiled model");
+
+        let mut output_data = [0.0f32; 2];
+        outputs[0].read(&mut output_data).expect("Failed to read output 0");
+        assert!((output_data[0] - 8.0).abs() < 1e-4);
+        assert!((output_data[1] - 10.0).abs() < 1e-4);
     }
 
     #[test]

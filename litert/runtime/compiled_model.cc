@@ -1370,6 +1370,20 @@ Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
            << "No compilation options passed.";
   }
 
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  // `InitializeModel()` and `InitializeRuntime()` may temporarily publish the
+  // compiled model's owned `WeightLoader` on `jit_compilation_options` so
+  // delegates can read it during creation. Restore the caller's original
+  // pointer on exit so reusing `jit_compilation_options` never observes a
+  // dangling pointer once the compiled model is destroyed (or on error).
+  weight_loader::WeightLoader* const original_weight_loader =
+      jit_compilation_options->weight_loader;
+  auto restore_weight_loader =
+      absl::MakeCleanup([jit_compilation_options, original_weight_loader] {
+        jit_compilation_options->weight_loader = original_weight_loader;
+      });
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+
   auto compiled_model = std::make_unique<LiteRtCompiledModelT>(env);
 
   LiteRtHwAcceleratorSet hardware_accelerators = kLiteRtHwAcceleratorNone;
