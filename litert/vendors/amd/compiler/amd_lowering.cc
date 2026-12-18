@@ -997,7 +997,11 @@ class Builder {
                                Broadcast(in[2], p.in[2], p.out)});
         break;
       case Kind::kReduceAll:
-        y = AsBool(Emit("reduce_all", "{axes: " + List(p.axes) + "}", {in[0]}));
+        // A bool reduce over a pointwise bool (the Cast-to-bool of an int tensor) makes MIGraphX
+        // fuse them into a fused_reduce that fails to compile on the Qwen graph. The input is 0/1,
+        // so reduce_min over float gives the same mask, and the convert back to bool is exact.
+        y = AsBool(Emit("reduce_min", "{axes: " + List(p.axes) + "}",
+                        {Convert(in[0], kLiteRtElementTypeFloat32)}));
         if (y && !p.keep_dims) y = Reshape(y, p.out);
         break;
       case Kind::kGatherNd: y = Emit("gathernd", "{batch_dims: 0}", {in[0], in[1]}); break;
