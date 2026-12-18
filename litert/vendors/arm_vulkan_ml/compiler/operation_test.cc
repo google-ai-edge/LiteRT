@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 
@@ -32,7 +37,12 @@
 #include "litert/vendors/arm_vulkan_ml/common/arm_vulkan_ml_jit_executable.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/graph_ir.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/partition.h"
+#include "litert/vendors/arm_vulkan_ml/compiler/quantization.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/softmax.h"
+#include "tflite/interpreter.h"
+#include "tflite/interpreter_builder.h"
+#include "tflite/kernels/register.h"
+#include "tflite/model_builder.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::arm_vulkan_ml {
@@ -804,6 +814,76 @@ TEST(OperationTest, Int16LutActivationsSoftmaxLayoutPoolAndSumCompile) {
       ASSERT_TRUE(compiled) << reason;
       EXPECT_EQ(compiled->extensions, (std::vector<std::string>{"EXT-INT16"}));
     }
+  }
+}
+
+TEST(OperationTest, Int16RsqrtMatchesCpuForNonnegativeInputs) {
+  constexpr int kSize = 32768;
+  const auto bytes = AddModel({kSize}, {kSize}, {kSize});
+  auto object = tflite::UnPackModel(bytes.data());
+  object->operator_codes[0]->builtin_code = tflite::BuiltinOperator_RSQRT;
+  auto &graph = *object->subgraphs[0];
+  graph.inputs = {0};
+  graph.operators[0]->inputs = {0};
+  graph.operators[0]->builtin_options.Reset();
+  for (auto &tensor : graph.tensors) {
+    tensor->type = tflite::TensorType_INT16;
+    tensor->quantization->scale = {0.01f};
+    tensor->quantization->zero_point = {0};
+  }
+  graph.tensors[2]->quantization->scale = {1.0f / 32768.0f};
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, object.get()));
+  auto model = ExtendedModel::CreateFromBuffer(
+      BufferRef<uint8_t>(builder.GetBufferPointer(), builder.GetSize()));
+  ASSERT_TRUE(model);
+  auto subgraph = model->Subgraph(0);
+  ASSERT_TRUE(subgraph);
+  std::string reason;
+  const auto compiled = CompilePartition(*subgraph, reason);
+
+  auto cpu_model = tflite::FlatBufferModel::BuildFromBuffer(
+      reinterpret_cast<const char *>(builder.GetBufferPointer()),
+      builder.GetSize());
+  ASSERT_NE(cpu_model, nullptr);
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  std::unique_ptr<tflite::Interpreter> cpu;
+  ASSERT_EQ(tflite::InterpreterBuilder(*cpu_model, resolver)(&cpu), kTfLiteOk);
+  ASSERT_EQ(cpu->AllocateTensors(), kTfLiteOk);
+  auto *cpu_input = cpu->typed_input_tensor<int16_t>(0);
+  ASSERT_NE(cpu_input, nullptr);
+  for (int i = 0; i < kSize; ++i)
+    cpu_input[i] = i;
+  ASSERT_TRUE(compiled) << reason;
+  ASSERT_EQ(cpu->Invoke(), kTfLiteOk);
+  const auto *cpu_output = cpu->typed_output_tensor<int16_t>(0);
+  ASSERT_NE(cpu_output, nullptr);
+
+  using O = tfsc::tosa::OperatorEnum;
+  EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Table)), 1);
+  EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Rescale)),
+            1);
+  // Evaluate the emitted TABLE and RESCALE payloads.
+  int16_t table[513];
+  Scale32 scale{};
+  ASSERT_EQ(compiled->constants.size(), 3);
+  ASSERT_EQ(compiled->constants[0].bytes.size(), sizeof(table));
+  ASSERT_EQ(compiled->constants[1].bytes.size(), sizeof(scale.multiplier));
+  ASSERT_EQ(compiled->constants[2].bytes.size(), sizeof(scale.shift));
+  std::memcpy(table, compiled->constants[0].bytes.data(), sizeof(table));
+  std::memcpy(&scale.multiplier, compiled->constants[1].bytes.data(),
+              sizeof(scale.multiplier));
+  std::memcpy(&scale.shift, compiled->constants[2].bytes.data(),
+              sizeof(scale.shift));
+  for (int i = 0; i < kSize; ++i) {
+    const int code = cpu_input[i];
+    const int index = 256 + (code >> 7);
+    const int32_t raw =
+        128 * table[index] + (table[index + 1] - table[index]) * (code & 127);
+    const auto actual = ApplyScale32(raw, scale);
+    ASSERT_TRUE(actual) << "input code " << code;
+    EXPECT_EQ(*actual, cpu_output[i]) << "input code " << code;
   }
 }
 
