@@ -72,10 +72,15 @@ struct TypeMap {
   X(save, (Handle, const char*, Handle))                                                   \
   X(load, (Handle*, const char*, Handle))
 
+// Entry points the library may lack; their members stay nullptr when it does.
+#define AMD_MGX_OPTIONAL_API(X)                                                            \
+  X(program_run_async, (Handle*, Handle, Handle, void*, const char*))
+
 // Each member `name` is the C function `migraphx_<name>`; all return migraphx_status.
 struct Api {
 #define AMD_MGX_DECLARE(name, args) int(*name) args = nullptr;
   AMD_MGX_API(AMD_MGX_DECLARE)
+  AMD_MGX_OPTIONAL_API(AMD_MGX_DECLARE)
 #undef AMD_MGX_DECLARE
   TypeMap types;
   void* handle = nullptr;  // the loaded libmigraphx_c, for symbol lookups (HIP)

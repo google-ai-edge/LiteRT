@@ -4,6 +4,8 @@
 // kv_cache_v_* in and out, logits out) it runs one prefill, then greedy decode, and prints the timings as JSON.
 // --accelerator=cpu uses LiteRT's CPU path; --accelerator=amd requests NPU|CPU so the AMD plugin and dispatch
 // libraries in --lib_dir take the partitions they support and the CPU keeps the rest.
+// --device_kv=1 (the default when the dispatch offers AMD HIP device buffers) keeps the KV caches in GPU memory;
+// --device_kv=0 uses host buffers, which the dispatch copies to and from the GPU on every step.
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -32,6 +34,7 @@
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
+#include "litert/vendors/amd/amd_buffer_type.h"
 
 namespace {
 
@@ -56,6 +59,7 @@ struct Config {
   std::vector<int32_t> ids;
   int prompt_len = 64, decode_tokens = 32, runs = 1;
   int pp = 0, tg = 0, depth = 0;  // llama-bench style mode when pp or tg is set
+  int device_kv = -1;             // -1: when the dispatch offers HIP device buffers
 };
 
 std::string ExeDir() {
@@ -88,6 +92,7 @@ Config ParseArgs(int argc, char** argv) {
     else if (const char* v = value("--pp=")) c.pp = std::atoi(v);
     else if (const char* v = value("--tg=")) c.tg = std::atoi(v);
     else if (const char* v = value("--depth=")) c.depth = std::atoi(v);
+    else if (const char* v = value("--device_kv=")) c.device_kv = std::atoi(v);
     else if (const char* v = value("--ids=")) {
       std::stringstream ss(v);
       std::string tok;
@@ -96,6 +101,7 @@ Config ParseArgs(int argc, char** argv) {
       std::fprintf(stderr,
                    "unknown flag %s\nflags: --model= --accelerator=cpu|amd --lib_dir= --migraphx_lib=<path>|system "
                    "--ids=1,2,3 --prompt_len= --decode_tokens= --prefill_key= --decode_key= --runs= --json=\n"
+                   "--device_kv=0|1 (KV caches in GPU memory; default 1 when the dispatch supports it)\n"
                    "llama-bench style: --pp=<tokens> --tg=<tokens> --depth=<cached tokens> (multiples of the prefill chunk)\n",
                    a.c_str());
       std::exit(2);
@@ -256,61 +262,106 @@ int main(int argc, char** argv) {
   std::fprintf(stderr, "compiled in %.0f ms; non-CPU accelerator: %d nodes in %d partition(s) of %d total\n", compile_ms,
                npu_nodes, npu_parts, total_nodes);
 
-  // One buffer per kv cache tensor, shared by prefill and decode and used in place as input and output.
-  std::map<std::string, LiteRtTensorBuffer> kv;
-  auto make = [&](const Sig& s, bool input, size_t idx) {
-    const Port& p = input ? s.in[idx] : s.out[idx];
+  auto requirements = [&](const Sig& s, bool input, size_t idx) {
     LiteRtTensorBufferRequirements req = nullptr;
     if (input) REQUIRE_OK(LiteRtGetCompiledModelInputBufferRequirements(cm, s.index, idx, &req));
     else REQUIRE_OK(LiteRtGetCompiledModelOutputBufferRequirements(cm, s.index, idx, &req));
+    return req;
+  };
+  auto make = [&](const Sig& s, bool input, size_t idx, LiteRtTensorBufferType type) {
+    const Port& p = input ? s.in[idx] : s.out[idx];
+    size_t bytes = 0;
+    REQUIRE_OK(LiteRtGetTensorBufferRequirementsBufferSize(requirements(s, input, idx), &bytes));
     LiteRtTensorBuffer b = nullptr;
-    REQUIRE_OK(LiteRtCreateManagedTensorBufferFromRequirements(env, &p.type, req, &b));
+    REQUIRE_OK(LiteRtCreateManagedTensorBuffer(env, type, &p.type, bytes, &b));
     return b;
   };
+
+  // The kv caches are shared by prefill and decode. In host memory there is one buffer per tensor, used in place
+  // as input and output. As HIP device buffers they stay in GPU memory, in two sets that swap roles after every
+  // run (the inputs read one set, the outputs write the other), so no program reads and writes the same buffer.
+  bool device_kv = false;
+  for (size_t i = 0; i < decode->in.size() && cfg.device_kv != 0; ++i) {
+    if (decode->in[i].name.rfind("kv_cache", 0) != 0) continue;
+    LiteRtTensorBufferRequirements req = requirements(*decode, true, i);
+    int n = 0;
+    REQUIRE_OK(LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes(req, &n));
+    for (int t = 0; t < n; ++t) {
+      LiteRtTensorBufferType type = kLiteRtTensorBufferTypeUnknown;
+      REQUIRE_OK(LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(req, t, &type));
+      device_kv = device_kv || type == amd::kHipTensorBufferType;
+    }
+    break;
+  }
+  if (cfg.device_kv == 1 && !device_kv) {
+    std::fprintf(stderr, "--device_kv=1: the kv cache inputs do not accept AMD HIP device buffers\n");
+    return 2;
+  }
+  std::fprintf(stderr, "kv cache: %s\n", device_kv ? "HIP device buffers, two sets swapped every run" : "host memory, in place");
+  const LiteRtTensorBufferType kv_type = device_kv ? amd::kHipTensorBufferType : kLiteRtTensorBufferTypeHostMemory;
+  std::map<std::string, LiteRtTensorBuffer> kv[2];
+  auto kv_buffer = [&](int set, const Sig& s, bool input, size_t idx) {
+    const Port& p = input ? s.in[idx] : s.out[idx];
+    auto& m = kv[device_kv ? set : 0];
+    auto it = m.find(p.name);
+    if (it != m.end()) return it->second;
+    LiteRtTensorBuffer buf = make(s, input, idx, kv_type);
+    size_t bytes = 0;
+    REQUIRE_OK(LiteRtGetTensorBufferPackedSize(buf, &bytes));
+    Fill(buf, nullptr, bytes);
+    m[p.name] = buf;
+    return buf;
+  };
+
+  // Buffers of one signature for the run with kv set `cur` as input (in[cur], out[cur]).
   struct Bound {
-    std::vector<LiteRtTensorBuffer> in, out;
+    std::vector<LiteRtTensorBuffer> in[2], out[2];
     LiteRtTensorBuffer tokens = nullptr, pos = nullptr, logits = nullptr;
     size_t logits_n = 0;
   };
   auto bind = [&](const Sig& s) {
     Bound b;
+    std::vector<LiteRtTensorBuffer> other_in(s.in.size()), other_out(s.out.size());
     for (size_t i = 0; i < s.in.size(); ++i) {
-      const std::string& n = s.in[i].name;
-      LiteRtTensorBuffer buf;
-      if (n.rfind("kv_cache", 0) == 0) {
-        auto it = kv.find(n);
-        if (it == kv.end()) {
-          buf = make(s, true, i);
-          Fill(buf, nullptr, Elements(s.in[i].type) * sizeof(float));
-          kv[n] = buf;
-        } else {
-          buf = it->second;
-        }
-      } else {
-        buf = make(s, true, i);
-        if (n == "tokens") b.tokens = buf;
-        if (n == "input_pos") b.pos = buf;
-      }
-      b.in.push_back(buf);
+      if (s.in[i].name.rfind("kv_cache", 0) == 0) continue;
+      other_in[i] = make(s, true, i, kLiteRtTensorBufferTypeHostMemory);
+      if (s.in[i].name == "tokens") b.tokens = other_in[i];
+      if (s.in[i].name == "input_pos") b.pos = other_in[i];
     }
     for (size_t j = 0; j < s.out.size(); ++j) {
-      const std::string& n = s.out[j].name;
-      LiteRtTensorBuffer buf;
-      if (n.rfind("kv_cache", 0) == 0) {
-        buf = kv.at(n);
-      } else {
-        buf = make(s, false, j);
-        if (n == "logits") {
-          b.logits = buf;
-          b.logits_n = Elements(s.out[j].type);
-        }
+      if (s.out[j].name.rfind("kv_cache", 0) == 0) continue;
+      other_out[j] = make(s, false, j, kLiteRtTensorBufferTypeHostMemory);
+      if (s.out[j].name == "logits") {
+        b.logits = other_out[j];
+        b.logits_n = Elements(s.out[j].type);
       }
-      b.out.push_back(buf);
+    }
+    for (int cur = 0; cur < 2; ++cur) {
+      for (size_t i = 0; i < s.in.size(); ++i) b.in[cur].push_back(other_in[i] ? other_in[i] : kv_buffer(cur, s, true, i));
+      for (size_t j = 0; j < s.out.size(); ++j) {
+        b.out[cur].push_back(other_out[j] ? other_out[j] : kv_buffer(1 - cur, s, false, j));
+      }
     }
     return b;
   };
   Bound pf = bind(*prefill);
   Bound dc = bind(*decode);
+  int cur = 0;  // the kv set the next run reads
+  auto invoke = [&](const Sig& s, Bound& b) {
+    REQUIRE_OK(LiteRtRunCompiledModel(cm, static_cast<LiteRtParamIndex>(s.index), b.in[cur].size(), b.in[cur].data(),
+                                      b.out[cur].size(), b.out[cur].data()));
+    if (device_kv) cur ^= 1;
+  };
+  auto reset_kv = [&] {
+    for (auto& set : kv) {
+      for (auto& e : set) {
+        size_t bytes = 0;
+        REQUIRE_OK(LiteRtGetTensorBufferPackedSize(e.second, &bytes));
+        Fill(e.second, nullptr, bytes);
+      }
+    }
+    cur = 0;
+  };
   if (!dc.logits) {
     std::fprintf(stderr, "the decode signature has no 'logits' output\n");
     return 2;
@@ -329,13 +380,6 @@ int main(int argc, char** argv) {
                    capacity);
       return 2;
     }
-    auto reset = [&] {
-      for (auto& e : kv) {
-        size_t bytes = 0;
-        REQUIRE_OK(LiteRtGetTensorBufferPackedSize(e.second, &bytes));
-        Fill(e.second, nullptr, bytes);
-      }
-    };
     auto token_at = [](int position) { return static_cast<int32_t>(1000 + (position * 37) % 20000); };
     auto prefill_chunk = [&](int start) {
       std::vector<int32_t> tokens(static_cast<size_t>(chunk)), pos(static_cast<size_t>(chunk));
@@ -345,14 +389,12 @@ int main(int argc, char** argv) {
       }
       Fill(pf.tokens, tokens.data(), tokens.size() * sizeof(int32_t));
       Fill(pf.pos, pos.data(), pos.size() * sizeof(int32_t));
-      REQUIRE_OK(LiteRtRunCompiledModel(cm, static_cast<LiteRtParamIndex>(prefill->index), pf.in.size(), pf.in.data(),
-                                        pf.out.size(), pf.out.data()));
+      invoke(*prefill, pf);
     };
     auto decode_step = [&](int32_t token, int position) {
       Fill(dc.tokens, &token, sizeof(token));
       Fill(dc.pos, &position, sizeof(position));
-      REQUIRE_OK(LiteRtRunCompiledModel(cm, static_cast<LiteRtParamIndex>(decode->index), dc.in.size(), dc.in.data(),
-                                        dc.out.size(), dc.out.data()));
+      invoke(*decode, dc);
       void* addr = nullptr;
       REQUIRE_OK(LiteRtLockTensorBuffer(dc.logits, &addr, kLiteRtTensorBufferLockModeRead));
       const float* l = static_cast<const float*>(addr);
@@ -363,7 +405,7 @@ int main(int argc, char** argv) {
     std::vector<double> pp_runs, tg_runs;
     for (int run = 0; run <= cfg.runs; ++run) {
       if (cfg.pp > 0) {
-        reset();
+        reset_kv();
         for (int s = 0; s < cfg.depth; s += chunk) prefill_chunk(s);
         const auto t0 = Clock::now();
         for (int s = 0; s < cfg.pp; s += chunk) prefill_chunk(cfg.depth + s);
@@ -373,7 +415,7 @@ int main(int argc, char** argv) {
                      cfg.pp * 1000.0 / ms, ms);
       }
       if (cfg.tg > 0) {
-        reset();
+        reset_kv();
         for (int s = 0; s < cfg.depth; s += chunk) prefill_chunk(s);
         int32_t next = token_at(cfg.depth);
         const auto t0 = Clock::now();
@@ -413,11 +455,7 @@ int main(int argc, char** argv) {
   std::vector<int32_t> generated;
   for (int run = 0; run < cfg.runs; ++run) {
     // Reset the caches so each run starts from an empty context.
-    for (auto& e : kv) {
-      size_t bytes = 0;
-      REQUIRE_OK(LiteRtGetTensorBufferPackedSize(e.second, &bytes));
-      Fill(e.second, nullptr, bytes);
-    }
+    reset_kv();
     std::vector<int32_t> tokens(static_cast<size_t>(chunk), 0), pos(static_cast<size_t>(chunk));
     for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = i;
     for (int i = 0; i < n_prompt - 1; ++i) tokens[static_cast<size_t>(i)] = cfg.ids[static_cast<size_t>(i)];
@@ -425,8 +463,7 @@ int main(int argc, char** argv) {
     Fill(pf.pos, pos.data(), pos.size() * sizeof(int32_t));
 
     const auto t0 = Clock::now();
-    REQUIRE_OK(LiteRtRunCompiledModel(cm, static_cast<LiteRtParamIndex>(prefill->index), pf.in.size(), pf.in.data(),
-                                      pf.out.size(), pf.out.data()));
+    invoke(*prefill, pf);
     const double prefill_ms = Ms(t0, Clock::now());
 
     generated.clear();
@@ -438,8 +475,7 @@ int main(int argc, char** argv) {
       const auto s0 = Clock::now();
       Fill(dc.tokens, &next, sizeof(next));
       Fill(dc.pos, &position, sizeof(position));
-      REQUIRE_OK(LiteRtRunCompiledModel(cm, static_cast<LiteRtParamIndex>(decode->index), dc.in.size(), dc.in.data(),
-                                        dc.out.size(), dc.out.data()));
+      invoke(*decode, dc);
       void* addr = nullptr;
       REQUIRE_OK(LiteRtLockTensorBuffer(dc.logits, &addr, kLiteRtTensorBufferLockModeRead));
       const float* l = static_cast<const float*>(addr);

@@ -46,6 +46,7 @@ constexpr auto Kinds(R (*)(A..., ...)) {  // trailing -1 marks a variadic functi
   static_assert(Kinds(&migraphx_##name) == Kinds(static_cast<int (*) args>(nullptr)), \
                 "signature mismatch: migraphx_" #name);
 AMD_MGX_API(AMD_MGX_CHECK)
+AMD_MGX_OPTIONAL_API(AMD_MGX_CHECK)
 #undef AMD_MGX_CHECK
 
 // The data-type enum shifts between releases; the loader probes for one of these two layouts.

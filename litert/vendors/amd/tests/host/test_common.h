@@ -308,7 +308,7 @@ inline LiteRtStatus RunDispatch(const LiteRtDispatchInterface_V1* d,
 //
 //   t0 = add(x0, x1)         \  partition A (AMD)
 //   t1 = mul(t0, c)          /
-//   t2 = square(t1)             not supported -> stays on the host (CPU fallback)
+//   t2 = square(t1)             a custom op: not supported -> stays on the host (CPU fallback)
 //   t3 = sub(t2, x1)         \  partition B (AMD)
 //   t4 = relu(t3)            /
 
@@ -338,7 +338,7 @@ inline std::unique_ptr<TestModel> BuildTestModel() {
   LiteRtTensor t4 = fake::AddTensor(g, dims);
   m->add = fake::AddOp(g, kLiteRtOpCodeTflAdd, {m->x0, m->x1}, t0);
   m->mul = fake::AddOp(g, kLiteRtOpCodeTflMul, {t0, c}, t1);
-  m->cpu_op = fake::AddOp(g, kLiteRtOpCodeTflSquare, {t1}, t2);
+  m->cpu_op = fake::AddOp(g, kLiteRtOpCodeTflCustom, {t1}, t2);
   m->sub = fake::AddOp(g, kLiteRtOpCodeTflSub, {t2, m->x1}, t3);
   m->relu = fake::AddOp(g, kLiteRtOpCodeTflRelu, {t3}, t4);
   g.inputs = {m->x0, m->x1};

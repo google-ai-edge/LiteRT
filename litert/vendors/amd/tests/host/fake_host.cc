@@ -58,8 +58,29 @@ LiteRtStatus GetPackedSize(LiteRtTensorBuffer b, size_t* size) {
 
 LiteRtStatus LockBuffer(LiteRtTensorBuffer b, void** addr, LiteRtTensorBufferLockMode) {
   if (!b || !addr) return kLiteRtStatusErrorInvalidArgument;
-  ++b->lock_depth;
+  b->max_lock_depth = std::max(b->max_lock_depth, ++b->lock_depth);
   *addr = b->data.data();
+  return Ok();
+}
+
+LiteRtStatus GetSize(LiteRtTensorBuffer b, size_t* size) {
+  if (!b || !size) return kLiteRtStatusErrorInvalidArgument;
+  *size = b->data.size();
+  return Ok();
+}
+
+LiteRtStatus GetOffset(LiteRtTensorBuffer b, size_t* offset) {
+  if (!b || !offset) return kLiteRtStatusErrorInvalidArgument;
+  *offset = 0;
+  return Ok();
+}
+
+LiteRtStatus GetCustomHandle(LiteRtTensorBuffer b, HwMemoryHandle* handle) {
+  if (!b || !handle || b->type < kLiteRtTensorBufferTypeUserCustomBuffer ||
+      b->type > kLiteRtTensorBufferTypeUserCustomBufferEnd) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *handle = b->data.data();
   return Ok();
 }
 
@@ -193,6 +214,25 @@ LiteRtStatus PackValuesCount(LiteRtOp op, int32_t* v) {
 LiteRtStatus Beta(LiteRtOp op, float* v) { *v = op->options.beta; return Ok(); }
 LiteRtStatus AdjX(LiteRtOp op, bool* v) { *v = op->options.adj_x; return Ok(); }
 LiteRtStatus AdjY(LiteRtOp op, bool* v) { *v = op->options.adj_y; return Ok(); }
+LiteRtStatus Alpha(LiteRtOp op, float* v) { *v = op->options.alpha; return Ok(); }
+LiteRtStatus Num(LiteRtOp op, int32_t* v) {
+  *v = op->options.num ? op->options.num : static_cast<int32_t>(op->outputs.size());
+  return Ok();
+}
+LiteRtStatus BatchDims(LiteRtOp op, int32_t* v) { *v = op->options.batch_dims; return Ok(); }
+LiteRtStatus BeginMask(LiteRtOp op, int32_t* v) { *v = op->options.begin_mask; return Ok(); }
+LiteRtStatus EndMask(LiteRtOp op, int32_t* v) { *v = op->options.end_mask; return Ok(); }
+LiteRtStatus ShrinkAxisMask(LiteRtOp op, int32_t* v) { *v = op->options.shrink_axis_mask; return Ok(); }
+LiteRtStatus EllipsisMask(LiteRtOp op, int32_t* v) { *v = op->options.ellipsis_mask; return Ok(); }
+LiteRtStatus NewAxisMask(LiteRtOp op, int32_t* v) { *v = op->options.new_axis_mask; return Ok(); }
+LiteRtStatus Offset(LiteRtOp op, bool* v) { *v = op->options.offset; return Ok(); }
+LiteRtStatus Exclusive(LiteRtOp op, bool* v) { *v = op->options.exclusive; return Ok(); }
+LiteRtStatus Reverse(LiteRtOp op, bool* v) { *v = op->options.reverse; return Ok(); }
+LiteRtStatus Approximate(LiteRtOp op, bool* v) { *v = op->options.approximate; return Ok(); }
+LiteRtStatus MirrorMode(LiteRtOp op, uint32_t* v) { *v = op->options.mirror_mode; return Ok(); }
+LiteRtStatus AlignCorners(LiteRtOp op, bool* v) { *v = op->options.align_corners; return Ok(); }
+LiteRtStatus HalfPixel(LiteRtOp op, bool* v) { *v = op->options.half_pixel_centers; return Ok(); }
+LiteRtStatus BlockSize(LiteRtOp op, int32_t* v) { *v = op->options.block_size; return Ok(); }
 
 }  // namespace
 
@@ -206,6 +246,9 @@ const LiteRtRuntimeContext* RuntimeContext() {
     c.get_tensor_buffer_packed_size = GetPackedSize;
     c.lock_tensor_buffer = LockBuffer;
     c.unlock_tensor_buffer = UnlockBuffer;
+    c.get_tensor_buffer_size = GetSize;
+    c.get_tensor_buffer_offset = GetOffset;
+    c.get_tensor_buffer_custom_tensor_buffer_handle = GetCustomHandle;
     return c;
   }();
   return &ctx;
@@ -275,6 +318,43 @@ const LiteRtCompilerContext* CompilerContext() {
     c.get_batch_matmul_adj_x_option = AdjX;
     c.get_batch_matmul_adj_y_option = AdjY;
     c.get_softmax_beta_option = Beta;
+    c.get_l2_pool_2d_fused_activation_option = FusedActivation;
+    c.get_l2_pool_2d_padding_option = Padding;
+    c.get_l2_pool_2d_stride_w_option = StrideW;
+    c.get_l2_pool_2d_stride_h_option = StrideH;
+    c.get_l2_pool_2d_filter_width_option = FilterW;
+    c.get_l2_pool_2d_filter_height_option = FilterH;
+    c.get_transpose_conv_fused_activation_option = FusedActivation;
+    c.get_transpose_conv_padding_option = Padding;
+    c.get_transpose_conv_stride_w_option = StrideW;
+    c.get_transpose_conv_stride_h_option = StrideH;
+    c.get_leaky_relu_alpha_option = Alpha;
+    c.get_reduce_max_keep_dims_option = KeepDims;
+    c.get_reduce_min_keep_dims_option = KeepDims;
+    c.get_reduce_any_keep_dims_option = KeepDims;
+    c.get_split_num_splits_option = Num;
+    c.get_split_v_num_splits_option = Num;
+    c.get_unpack_num_option = Num;
+    c.get_unpack_axis_option = Axis;
+    c.get_gather_axis_option = Axis;
+    c.get_gather_batch_dims_option = BatchDims;
+    c.get_one_hot_axis_option = Axis;
+    c.get_strided_slice_begin_mask_option = BeginMask;
+    c.get_strided_slice_end_mask_option = EndMask;
+    c.get_strided_slice_shrink_axis_mask_option = ShrinkAxisMask;
+    c.get_strided_slice_ellipsis_mask_option = EllipsisMask;
+    c.get_strided_slice_new_axis_mask_option = NewAxisMask;
+    c.get_strided_slice_offset_option = Offset;
+    c.get_cumsum_exclusive_option = Exclusive;
+    c.get_cumsum_reverse_option = Reverse;
+    c.get_gelu_approximate_option = Approximate;
+    c.get_mirror_pad_mode_option = MirrorMode;
+    c.get_resize_bilinear_align_corners_option = AlignCorners;
+    c.get_resize_bilinear_half_pixel_center_option = HalfPixel;
+    c.get_resize_nearest_neighbor_align_corners_option = AlignCorners;
+    c.get_resize_nearest_neighbor_half_pixel_center_option = HalfPixel;
+    c.get_space_to_depth_block_size_option = BlockSize;
+    c.get_depth_to_space_block_size_option = BlockSize;
     c.get_opaque_options = GetOpaqueOptions;
     c.find_opaque_options_data = FindOpaqueOptionsData;
     return c;
@@ -299,6 +379,7 @@ LiteRtTensorBuffer NewBuffer(size_t bytes, LiteRtTensorBufferType type) {
 }
 void* BufferData(LiteRtTensorBuffer b) { return b->data.data(); }
 int OutstandingLocks(LiteRtTensorBuffer b) { return b->lock_depth; }
+int MaxLockDepth(LiteRtTensorBuffer b) { return b->max_lock_depth; }
 void FreeBuffer(LiteRtTensorBuffer b) { delete b; }
 const LiteRtTensorBufferRequirementsT& Requirements(LiteRtTensorBufferRequirements req) {
   return *req;
@@ -359,6 +440,13 @@ LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTe
   return &op;
 }
 
+LiteRtOp AddMultiOutputOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
+                          const std::vector<LiteRtTensor>& outputs, const OpOptions& options) {
+  LiteRtOp op = AddOp(g, code, inputs, outputs.front(), options);
+  op->outputs = outputs;
+  return op;
+}
+
 LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
                LiteRtTensor output, uint32_t fused_activation) {
   OpOptions options;
@@ -415,20 +503,22 @@ std::unique_ptr<LiteRtModelT> ExtractPartitions(const LiteRtSubgraphT& graph,
         }
         new_inputs.push_back(mapped[in]);
       }
-      LiteRtTensor out = copy_tensor(m->outputs[0]);
+      std::vector<LiteRtTensor> new_outputs;
+      for (LiteRtTensor out : m->outputs) new_outputs.push_back(copy_tensor(out));
       sg->ops.push_back(std::make_unique<LiteRtOpT>(*m));
       sg->ops.back()->inputs = new_inputs;
-      sg->ops.back()->outputs = {out};
+      sg->ops.back()->outputs = new_outputs;
     }
     // A produced tensor is a partition output if anything outside the partition reads it.
     for (LiteRtOp m : members) {
-      LiteRtTensor t = m->outputs[0];
-      bool external = std::count(graph.outputs.begin(), graph.outputs.end(), t) > 0;
-      for (const auto& o : graph.ops) {
-        if (std::find(members.begin(), members.end(), o.get()) != members.end()) continue;
-        external |= std::count(o->inputs.begin(), o->inputs.end(), t) > 0;
+      for (LiteRtTensor t : m->outputs) {
+        bool external = std::count(graph.outputs.begin(), graph.outputs.end(), t) > 0;
+        for (const auto& o : graph.ops) {
+          if (std::find(members.begin(), members.end(), o.get()) != members.end()) continue;
+          external |= std::count(o->inputs.begin(), o->inputs.end(), t) > 0;
+        }
+        if (external) sg->outputs.push_back(mapped[t]);
       }
-      if (external) sg->outputs.push_back(mapped[t]);
     }
     model->subgraphs.push_back(std::move(sg));
   }

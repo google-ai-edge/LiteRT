@@ -18,8 +18,38 @@ mode) and runs it. It plays the role `vendors/nvidia` plays with TensorRT. MIGra
   for add, sub, mul, maximum and minimum (no fused activation), and reshape, squeeze, expand_dims and
   slice accept int32, int64 and bool tensors. A rank-0 tensor is a `[1]` tensor in MIGraphX. Unsupported
   ops stay on the CPU.
-- Weights become MIGraphX literals when the program is built and are stored in the bytecode. Inputs and
-  outputs are host-memory tensor buffers handed to MIGraphX with `offload_copy`.
+- More element-wise ops: square (also int32), squared_difference, pow, floor, ceil, round (half to
+  even), sign, floor_div and floor_mod (also int32; an integer division by zero gives 0 where TFLite
+  fails), add_n (also int32), logical_not, logical_or, gelu (exact and tanh approximation),
+  hard_swish, elu, leaky_relu, prelu (alpha broadcast to the input), relu_0_to_1, log_softmax,
+  l2_normalization (last axis).
+- Constant results: zeros_like and fill (any type; fill's value may be a runtime scalar), shape
+  (int32 or int64) and range (constant start, limit and delta).
+- Reductions and scans over constant axes: reduce_max, reduce_min, reduce_prod (also int32),
+  reduce_any, arg_max and arg_min (int32 or int64 result), cumsum (exclusive and reverse, also int32),
+  topk_v2 (last axis, constant k).
+- Data movement with constant operands (fp, int32 and int64 data unless noted; strided_slice, split,
+  split_v, unpack, tile, gather and one_hot also bool): strided_slice
+  (begin, end and shrink-axis masks; no ellipsis or new-axis masks), split, split_v, unpack, tile,
+  reverse_v2, padv2 (fp or int32, constant value), mirror_pad, gather (batch_dims 0; runtime
+  indices), one_hot, scatter_nd (fp or int32; out-of-range index tuples are dropped), segment_sum and
+  unsorted_segment_sum/max/min/prod (fp32; rows with an out-of-range id are dropped).
+- Spatial (NHWC): transpose_conv, l2_pool_2d, resize_bilinear and resize_nearest_neighbor (align
+  corners or half-pixel centers; lowered as gathers), space_to_depth, depth_to_space,
+  space_to_batch_nd and batch_to_space_nd.
+- Weights are stored in the bytecode and uploaded once per module; programs are compiled without
+  `offload_copy`, so they read and write device memory.
+- Tensor buffers: for the `gpu` target the dispatch asks for an AMD HIP device buffer first
+  (`amd::kHipTensorBufferType` = `kLiteRtTensorBufferTypeUserCustomBuffer + 2`, in `amd_buffer_type.h`)
+  and host memory second. LiteRT creates, locks and frees HIP buffers through the custom tensor buffer
+  handlers the dispatch library exports (`kLiteRtInterfaceCustomTensorBufferHandlers`); a lock copies
+  through a host cache. A HIP buffer is bound to the program without a copy (an output that overlaps an
+  input of the same invoke is written through staging memory instead). Host buffers are staged
+  through device memory. The `ref` target uses host memory only.
+- Invoke queues the host-to-device copies, `migraphx_program_run_async` and the device-to-host copies on
+  a non-blocking HIP stream of the invocation context and synchronizes once; without
+  `migraphx_program_run_async` or HIP streams it runs synchronously (copy, `migraphx_program_run`,
+  `hipDeviceSynchronize`, copy).
 
 ## Run-time configuration
 
@@ -27,6 +57,9 @@ mode) and runs it. It plays the role `vendors/nvidia` plays with TensorRT. MIGra
 |---|---|
 | `AMD_MIGRAPHX_LIB` | Path of `libmigraphx_c.so`. Default: `libmigraphx_c.so.3`, then `/opt/rocm/lib`. |
 | `AMD_MIGRAPHX_TARGET` | `gpu` (default) or `ref`; used when the host passes no SoC model (JIT). |
+| `AMD_DISPATCH_ASYNC` | `0` forces the synchronous invoke path. |
+| `AMD_DISPATCH_HIP_BUFFERS` | `0` offers host memory only in the buffer requirements. |
+| `AMD_DISPATCH_PROFILE` | `1` prints one `[amd-prof]` line per invoke with the CPU time of each phase (see `amd_dispatch.cc`). |
 | `TMPDIR` | Directory for the temporary `.mxr` files MIGraphX needs. Android has no `/tmp`: set it to a writable directory (`/data/local/tmp` is tried when it is unset). |
 
 ## Build and test on Linux

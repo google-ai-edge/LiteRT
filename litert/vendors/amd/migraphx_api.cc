@@ -76,6 +76,10 @@ Loaded Load() {
   }
   AMD_MGX_API(AMD_MGX_RESOLVE)
 #undef AMD_MGX_RESOLVE
+#define AMD_MGX_RESOLVE_OPTIONAL(name, args)                                               \
+  r.api.name = reinterpret_cast<decltype(r.api.name)>(dlsym(dl, "migraphx_" #name));
+  AMD_MGX_OPTIONAL_API(AMD_MGX_RESOLVE_OPTIONAL)
+#undef AMD_MGX_RESOLVE_OPTIONAL
   r.api.handle = dl;
   if (!ResolveTypes(r.api)) {
     r.error = "migraphx_shape_datatype_t layout not recognised";

@@ -37,6 +37,7 @@ size_t TypeSize(int t) {
 
 std::atomic<int> g_live{0};  // handles the caller still has to destroy
 std::atomic<int> g_runs{0};  // successful migraphx_program_run calls
+std::atomic<int> g_async_runs{0};  // of which through migraphx_program_run_async
 
 template <class T, class... A>
 T* New(A&&... a) {
@@ -704,6 +705,28 @@ MOCK_EXPORT int hipMemcpy(void* dst, const void* src, size_t n, int) {
   return 0;
 }
 MOCK_EXPORT int hipDeviceSynchronize() { return 0; }
+// The stream entry points exist unless MIGRAPHX_MOCK_NO_STREAMS is set (Dispatch then takes its
+// synchronous path); work runs at once, so a stream is only a token.
+MOCK_EXPORT int hipStreamCreateWithFlags(void** s, unsigned) {
+  if (std::getenv("MIGRAPHX_MOCK_NO_STREAMS")) return 1;
+  *s = std::malloc(1);
+  return *s ? 0 : 2;
+}
+MOCK_EXPORT int hipStreamDestroy(void* s) {
+  std::free(s);
+  return 0;
+}
+MOCK_EXPORT int hipStreamSynchronize(void*) { return 0; }
+MOCK_EXPORT int hipMemcpyAsync(void* dst, const void* src, size_t n, int, void*) {
+  std::memcpy(dst, src, n);
+  return 0;
+}
+MOCK_EXPORT int hipMemset(void* p, int v, size_t n) {
+  std::memset(p, v, n);
+  return 0;
+}
+MOCK_EXPORT int hipHostMalloc(void** p, size_t n, unsigned) { return hipMalloc(p, n); }
+MOCK_EXPORT int hipHostFree(void* p) { return hipFree(p); }
 
 MOCK_EXPORT int mock_migraphx_live_handles() { return g_live.load(); }
 MOCK_EXPORT int mock_migraphx_run_count() { return g_runs.load(); }
@@ -941,6 +964,14 @@ MOCK_EXPORT int migraphx_program_run(ArgList** out, Program* p, ParamMap* params
   *out = result;
   return kOk;
 }
+MOCK_EXPORT int migraphx_program_run_async(ArgList** out, Program* p, ParamMap* params, void* s,
+                                           const char* name) {
+  if (!s || !name || std::strcmp(name, "ihipStream_t") != 0) return kBadParam;
+  const int status = migraphx_program_run(out, p, params);
+  if (status == kOk) ++g_async_runs;
+  return status;
+}
+MOCK_EXPORT int mock_migraphx_async_run_count() { return g_async_runs.load(); }
 MOCK_EXPORT int migraphx_arguments_size(size_t* out, ArgList* l) {
   if (!out || !l) return kBadParam;
   *out = l->args.size();

@@ -4,9 +4,13 @@
 // only libLiteRtDispatch_AMD.so is exercised, the way `build_custom_npu_model_main` + `run_model`
 // would. Runs on Linux with the bundled mock MIGraphX or, with --migraphx_lib=system, real ROCm.
 
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
+#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
+#include "litert/vendors/amd/amd_buffer_type.h"
 #include "litert/vendors/amd/amd_bytecode.h"
 #include "litert/vendors/amd/amd_common.h"
 #include "litert/vendors/amd/migraphx_api.h"
@@ -18,6 +22,12 @@ namespace mgx = amd::mgx;
 namespace {
 
 constexpr int kM = 2, kN = 3;  // stage-1 tensor is {kM, kN}
+
+// AMD_DISPATCH_* switches that are on unless set to 0.
+bool EnvOff(const char* name) {
+  const char* v = std::getenv(name);
+  return v && std::strcmp(v, "0") == 0;
+}
 
 // Offline compile: out = relu(in0 * in1) on a {2, 3} fp32 tensor, packaged as AMD bytecode.
 std::string CompileOfflineBinary(const std::string& target) {
@@ -81,6 +91,7 @@ void TestEntryPoint(void* lib) {
   CHECK_STATUS(query(kLiteRtInterfaceAsync, {1, 0, 0}, &iface), kLiteRtStatusErrorUnsupported);
   CHECK_STATUS(query(static_cast<LiteRtDispatchInterfaceId>(99), {1, 0, 0}, &iface),
                kLiteRtStatusErrorUnsupported);
+  CHECK_STATUS(query(kLiteRtInterfaceCustomTensorBufferHandlers, {1, 0, 0}, &iface), kLiteRtStatusOk);
   // A newer host must still get the V1 table.
   CHECK_STATUS(query(kLiteRtInterfaceBasic, {1, 99, 0}, &iface), kLiteRtStatusOk);
 
@@ -216,6 +227,146 @@ void TestBadBytecode(const LiteRtDispatchInterface_V1* d, const std::string& goo
   d->device_context_destroy(dev);
 }
 
+// The HIP buffer handlers of the second interface. The mock's HIP memory is host memory, so the
+// device side can be read directly.
+void TestHipBufferHandlers(void* lib) {
+  auto query = Symbol<LiteRtDispatchQueryInterfaceT>(lib, "LiteRtDispatchQueryInterface");
+  LiteRtInterface iface = nullptr;
+  REQUIRE_OK(query(kLiteRtInterfaceCustomTensorBufferHandlers, {1, 0, 0}, &iface));
+  const auto* h = static_cast<const LiteRtCustomTensorBufferHandlersDef_V1*>(iface);
+  CHECK(h->abi_header.major_version == 1 && h->abi_header.struct_size == sizeof(*h));
+  CHECK(h->num_supported_buffer_types == 1 && h->supported_buffer_types[0] == amd::kHipTensorBufferType);
+  CHECK(h->create_func && h->destroy_func && h->lock_func && h->unlock_func && h->clear_func && h->import_func);
+
+  const float data[6] = {1, -2, 3, -4, 5, -6};
+  HwMemoryInfoPtr info = nullptr;
+  CHECK_STATUS(h->create_func(nullptr, nullptr, nullptr, kLiteRtTensorBufferTypeHostMemory, 24, 24, &info),
+               kLiteRtStatusErrorInvalidArgument);
+  REQUIRE_OK(h->create_func(nullptr, nullptr, nullptr, amd::kHipTensorBufferType, 32, 24, &info));
+  CHECK(info->memory_handle != nullptr && info->memory_handle == info->raw_handle);
+  void* host = nullptr;
+  REQUIRE_OK(h->lock_func(info, kLiteRtTensorBufferLockModeWrite, &host));
+  CHECK_STATUS(h->lock_func(info, kLiteRtTensorBufferLockModeRead, &host), kLiteRtStatusErrorRuntimeFailure);
+  std::memcpy(host, data, sizeof(data));
+  REQUIRE_OK(h->unlock_func(info));
+  CHECK(std::memcmp(info->memory_handle, data, sizeof(data)) == 0);  // written back on unlock
+  REQUIRE_OK(h->lock_func(info, kLiteRtTensorBufferLockModeRead, &host));
+  CHECK(std::memcmp(host, data, sizeof(data)) == 0);
+  REQUIRE_OK(h->unlock_func(info));
+  CHECK_STATUS(h->unlock_func(info), kLiteRtStatusErrorInvalidArgument);  // not locked
+  REQUIRE_OK(h->clear_func(info));
+  const std::vector<char> zeros(32, 0);
+  CHECK(std::memcmp(info->memory_handle, zeros.data(), zeros.size()) == 0);
+  REQUIRE_OK(h->destroy_func(info));
+
+  // Imported memory stays the application's.
+  std::vector<char> memory(24, 7);
+  REQUIRE_OK(h->import_func(nullptr, nullptr, nullptr, amd::kHipTensorBufferType, memory.data(), 24, 24, &info));
+  CHECK(info->memory_handle == memory.data());
+  REQUIRE_OK(h->destroy_func(info));
+  CHECK(memory[0] == 7);
+}
+
+// The "gpu" target on the mock: requirements, HIP device buffers bound without a copy, buffers
+// used in place, and both the stream (asynchronous) and the synchronous run paths.
+void TestGpuTarget(const LiteRtDispatchInterface_V1* d, const Config& cfg) {
+  setenv("MIGRAPHX_MOCK_GPU", "1", 1);
+  const std::string bytecode = CompileOfflineBinary("gpu");
+  void* mock = dlopen(cfg.migraphx_lib.c_str(), RTLD_NOW | RTLD_NOLOAD);
+  REQUIRE(mock != nullptr);
+  auto async_runs = Symbol<int (*)()>(mock, "mock_migraphx_async_run_count");
+  const LiteRtRuntimeContext* rc = fake::RuntimeContext();
+  const LiteRtMemBuffer mem = MemOf(bytecode);
+  const std::vector<float> a = {-1, 2, -3, 4, 5, -6}, b = {2, 2, 2, -1, 1, 1};
+  const std::vector<float> ab = {0, 4, 0, 0, 5, 0}, abb = {0, 8, 0, 0, 5, 0};  // relu(a*b), relu(ab*b)
+
+  for (const bool streams : {true, false}) {
+    if (!streams) setenv("MIGRAPHX_MOCK_NO_STREAMS", "1", 1);
+    LiteRtDispatchDeviceContext dev = nullptr;
+    REQUIRE_OK(d->device_context_create(rc, nullptr, &dev));
+    LiteRtDispatchInvocationContext inv = nullptr;
+    REQUIRE_OK(d->invocation_context_create(rc, dev, kLiteRtDispatchExecutableTypeMlModel, &mem, "partition_0",
+                                            2, 1, &inv));
+    LiteRtRankedTensorType type = fake::FloatType({kM, kN});
+    LiteRtTensorBufferRequirements req = nullptr;
+    REQUIRE_OK(d->get_output_requirements(inv, 0, &type, &req));
+    const auto& r = fake::Requirements(req);
+    if (EnvOff("AMD_DISPATCH_HIP_BUFFERS")) {
+      CHECK(r.types.size() == 1 && r.types[0] == kLiteRtTensorBufferTypeHostMemory);
+    } else {
+      CHECK(r.types.size() == 2 && r.types[0] == amd::kHipTensorBufferType &&
+            r.types[1] == kLiteRtTensorBufferTypeHostMemory);
+    }
+
+    struct Io {
+      LiteRtTensorBuffer buffer;
+      LiteRtTensorBufferHandle handle;
+    };
+    std::vector<LiteRtTensorBuffer> all;
+    auto make = [&](LiteRtTensorBufferType t, const std::vector<float>& v) {
+      Io io{fake::NewBuffer(24, t), 0};
+      if (!v.empty()) std::memcpy(fake::BufferData(io.buffer), v.data(), 24);
+      REQUIRE_OK(d->register_tensor_buffer(dev, io.buffer, &io.handle));
+      all.push_back(io.buffer);
+      return io;
+    };
+    auto run = [&](const Io& x, const Io& y, const Io& out) {
+      REQUIRE_OK(d->attach_input(inv, 0, x.handle));
+      REQUIRE_OK(d->attach_input(inv, 1, y.handle));
+      REQUIRE_OK(d->attach_output(inv, 0, out.handle));
+      return d->invoke(inv);
+    };
+    auto read = [](const Io& io) {
+      std::vector<float> v(6);
+      std::memcpy(v.data(), fake::BufferData(io.buffer), 24);
+      return v;
+    };
+    constexpr auto kHost = kLiteRtTensorBufferTypeHostMemory;
+    constexpr auto kHip = amd::kHipTensorBufferType;
+    const int async_before = async_runs();
+
+    const Io ha = make(kHost, a), hb = make(kHost, b), hout = make(kHost, {});
+    REQUIRE_OK(run(ha, hb, hout));
+    CHECK(AllClose(read(hout), ab));
+    // The first device run learns which parameter the output is written to and copies; the
+    // second binds the output buffer itself.
+    const Io da = make(kHip, a), db = make(kHip, b), dout = make(kHip, {});
+    for (int k = 0; k < 2; ++k) {
+      std::memset(fake::BufferData(dout.buffer), 0, 24);
+      REQUIRE_OK(run(da, db, dout));
+      CHECK(AllClose(read(dout), ab));
+    }
+    const Io hout2 = make(kHost, {});
+    REQUIRE_OK(run(da, hb, hout2));
+    CHECK(AllClose(read(hout2), ab));
+    const Io dout2 = make(kHip, {});
+    REQUIRE_OK(run(ha, db, dout2));
+    CHECK(AllClose(read(dout2), ab));
+
+    // In place: the output buffer is also input 0. A host buffer is locked once (read-write).
+    const Io host_place = make(kHost, a);
+    REQUIRE_OK(run(host_place, hb, host_place));
+    CHECK(AllClose(read(host_place), ab));
+    CHECK(fake::MaxLockDepth(host_place.buffer) == 1);
+    REQUIRE_OK(run(host_place, hb, host_place));
+    CHECK(AllClose(read(host_place), abb));
+    // A device buffer is not bound as both: the output goes through staging.
+    const Io dev_place = make(kHip, a);
+    REQUIRE_OK(run(dev_place, db, dev_place));
+    CHECK(AllClose(read(dev_place), ab));
+    REQUIRE_OK(run(dev_place, db, dev_place));
+    CHECK(AllClose(read(dev_place), abb));
+
+    CHECK(async_runs() - async_before == (streams && !EnvOff("AMD_DISPATCH_ASYNC") ? 9 : 0));
+    for (LiteRtTensorBuffer buf : all) CHECK(fake::OutstandingLocks(buf) == 0);
+    d->invocation_context_destroy(inv);
+    for (LiteRtTensorBuffer buf : all) fake::FreeBuffer(buf);
+    d->device_context_destroy(dev);
+    unsetenv("MIGRAPHX_MOCK_NO_STREAMS");
+  }
+  unsetenv("MIGRAPHX_MOCK_GPU");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -232,6 +383,10 @@ int main(int argc, char** argv) {
   TestRun(d, bytecode);
   TestBufferHandshake(d, bytecode);
   TestBadBytecode(d, bytecode);
+  if (cfg.using_mock) {
+    TestHipBufferHandlers(lib);
+    TestGpuTarget(d, cfg);
+  }
 
   if (cfg.using_mock) CHECK(MockLiveHandles(cfg) == 0);  // no MIGraphX handle leaked
   return Finish("stage1_dispatch");

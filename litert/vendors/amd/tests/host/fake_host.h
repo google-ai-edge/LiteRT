@@ -27,6 +27,16 @@ struct OpOptions {
   uint32_t weights_format = 0;
   bool keep_dims = false, adj_x = false, adj_y = false;
   float beta = 1.f;
+  float alpha = 0.f;  // LEAKY_RELU
+  int32_t num = 0;  // SPLIT, SPLIT_V num_splits and UNPACK num; 0 reports the number of outputs
+  int32_t batch_dims = 0;  // GATHER
+  int32_t begin_mask = 0, end_mask = 0, shrink_axis_mask = 0, ellipsis_mask = 0, new_axis_mask = 0;
+  bool offset = false;  // STRIDED_SLICE
+  bool exclusive = false, reverse = false;  // CUMSUM
+  bool approximate = false;  // GELU
+  uint32_t mirror_mode = 0;  // MIRROR_PAD: 0 = REFLECT, 1 = SYMMETRIC
+  bool align_corners = false, half_pixel_centers = false;  // RESIZE_*
+  int32_t block_size = 1;  // SPACE_TO_DEPTH, DEPTH_TO_SPACE
 };
 }  // namespace fake
 
@@ -69,8 +79,9 @@ class LiteRtOpaqueOptionsT {
 class LiteRtTensorBufferT {
  public:
   LiteRtTensorBufferType type = kLiteRtTensorBufferTypeHostMemory;
-  std::vector<char> data;
+  std::vector<char> data;  // also the "device memory" of a custom buffer type (the mock's HIP is host memory)
   int lock_depth = 0;
+  int max_lock_depth = 0;  // LiteRT itself refuses a second lock
 };
 class LiteRtTensorBufferRequirementsT {
  public:
@@ -90,6 +101,7 @@ LiteRtTensorBuffer NewBuffer(size_t bytes,
                              LiteRtTensorBufferType type = kLiteRtTensorBufferTypeHostMemory);
 void* BufferData(LiteRtTensorBuffer buffer);
 int OutstandingLocks(LiteRtTensorBuffer buffer);
+int MaxLockDepth(LiteRtTensorBuffer buffer);
 void FreeBuffer(LiteRtTensorBuffer buffer);
 const LiteRtTensorBufferRequirementsT& Requirements(LiteRtTensorBufferRequirements req);
 
@@ -111,6 +123,9 @@ LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTe
                LiteRtTensor output, uint32_t fused_activation = 0);
 LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
                LiteRtTensor output, const OpOptions& options);
+// An op with several results (TOPK_V2, SPLIT, UNPACK, ...).
+LiteRtOp AddMultiOutputOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
+                          const std::vector<LiteRtTensor>& outputs, const OpOptions& options = {});
 
 // Mimics the host's partition outlining: groups the selected ops into connected components and
 // returns one subgraph per component (new inputs/outputs, constants copied in).
