@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
-// <open-source-office@arm.com> SPDX-License-Identifier: Apache-2.0
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
@@ -18,13 +23,20 @@
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/options/litert_arm_vulkan_ml_options.h"
+#include "litert/compiler/plugin/compiler_plugin.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/model_serialize.h"
+#include "litert/test/common.h"
 #include "litert/test/load_test_model.h"
 #include "litert/test/matchers.h"
 #include "litert/vendors/arm_vulkan_ml/common/arm_vulkan_ml_jit_executable.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/cc/litert_compiler_plugin.h"
+#include "tflite/interpreter.h"
+#include "tflite/interpreter_builder.h"
+#include "tflite/kernels/register_ref.h"
+#include "tflite/model_builder.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert {
@@ -54,6 +66,173 @@ JitPlugin CreateJitPlugin(bool enable_float_fallback = false) {
                                                c_options->get());
   EXPECT_TRUE(plugin);
   return {std::move(*env), std::move(*plugin), std::move(*c_options)};
+}
+
+struct ShapeFoldFixture {
+  ShapeFoldFixture() {
+    model.version = 3;
+    model.buffers.push_back(std::make_unique<tflite::BufferT>());
+  }
+
+  tflite::SubGraphT& AddGraph() {
+    model.subgraphs.push_back(std::make_unique<tflite::SubGraphT>());
+    return *model.subgraphs.back();
+  }
+
+  int32_t AddTensor(tflite::SubGraphT& graph, tflite::TensorType type,
+                    std::vector<int32_t> shape,
+                    std::optional<int32_t> value = std::nullopt) {
+    auto tensor = std::make_unique<tflite::TensorT>();
+    tensor->type = type;
+    tensor->shape = std::move(shape);
+    tensor->has_rank = true;
+    tensor->name = "tensor_" + std::to_string(graph.tensors.size());
+    if (type == tflite::TensorType_INT8) {
+      tensor->quantization =
+          std::make_unique<tflite::QuantizationParametersT>();
+      tensor->quantization->scale = {0.25f};
+      tensor->quantization->zero_point = {0};
+    }
+    if (value) {
+      auto buffer = std::make_unique<tflite::BufferT>();
+      buffer->data.resize(sizeof(*value));
+      std::memcpy(buffer->data.data(), &*value, sizeof(*value));
+      tensor->buffer = model.buffers.size();
+      model.buffers.push_back(std::move(buffer));
+    }
+    graph.tensors.push_back(std::move(tensor));
+    return static_cast<int32_t>(graph.tensors.size() - 1);
+  }
+
+  template <typename Options>
+  void AddOp(tflite::SubGraphT& graph, tflite::BuiltinOperator code,
+             std::vector<int32_t> inputs, int32_t output, Options options) {
+    auto opcode = std::make_unique<tflite::OperatorCodeT>();
+    opcode->builtin_code = code;
+    opcode->deprecated_builtin_code = code;
+    auto op = std::make_unique<tflite::OperatorT>();
+    op->opcode_index = model.operator_codes.size();
+    op->inputs = std::move(inputs);
+    op->outputs = {output};
+    op->builtin_options.Set(std::move(options));
+    model.operator_codes.push_back(std::move(opcode));
+    graph.operators.push_back(std::move(op));
+  }
+
+  Expected<ExtendedModel> Load() {
+    tflite::FinishModelBuffer(buffer, tflite::Model::Pack(buffer, &model));
+    return ExtendedModel::CreateFromBuffer(
+        BufferRef<uint8_t>(buffer.GetBufferPointer(), buffer.GetSize()));
+  }
+
+  tflite::ModelT model;
+  flatbuffers::FlatBufferBuilder buffer;
+};
+
+Expected<internal::CompilerPlugin> LoadShapeTestPlugin(LiteRtOptions options) {
+  const auto path =
+      testing::GetLiteRtPath("vendors/arm_vulkan_ml/compiler");
+  return internal::CompilerPlugin::FindPlugin("ArmVulkanML", {path}, nullptr,
+                                               options);
+}
+
+TEST(ArmVulkanMLCompilerPluginPartitionTest, InfersBatchForSpatialReduction) {
+  ShapeFoldFixture fixture;
+  auto& graph = fixture.AddGraph();
+  const auto input =
+      fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1, 2, 2, 1});
+  const auto filter =
+      fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1, 1, 1, 1}, 0);
+  const auto bias = fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1}, 0);
+  const auto depthwise =
+      fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1, 2, 2, 1});
+  const auto activation =
+      fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1, 2, 2, 1});
+  const auto scaled =
+      fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1, 2, 2, 1});
+  const auto axes = fixture.AddTensor(graph, tflite::TensorType_INT32, {2}, 0);
+  const std::array<int32_t, 2> spatial_axes{1, 2};
+  auto& axes_data = fixture.model.buffers[graph.tensors[axes]->buffer]->data;
+  axes_data.resize(sizeof(spatial_axes));
+  std::memcpy(axes_data.data(), spatial_axes.data(), axes_data.size());
+  const auto reduced = fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1, 1});
+  const auto shape = fixture.AddTensor(graph, tflite::TensorType_INT32, {2});
+  const auto begin = fixture.AddTensor(graph, tflite::TensorType_INT32, {1}, 0);
+  const auto one = fixture.AddTensor(graph, tflite::TensorType_INT32, {1}, 1);
+  const auto batch = fixture.AddTensor(graph, tflite::TensorType_INT32, {});
+  const auto scalar = fixture.AddTensor(graph, tflite::TensorType_INT32, {}, 1);
+  const auto packed = fixture.AddTensor(graph, tflite::TensorType_INT32, {4});
+  const auto output =
+      fixture.AddTensor(graph, tflite::TensorType_FLOAT32, {1, 1, 1, 1});
+
+  tflite::DepthwiseConv2DOptionsT conv_options;
+  conv_options.stride_h = conv_options.stride_w = conv_options.depth_multiplier =
+      1;
+  fixture.AddOp(graph, tflite::BuiltinOperator_DEPTHWISE_CONV_2D,
+                {input, filter, bias}, depthwise, conv_options);
+  fixture.AddOp(graph, tflite::BuiltinOperator_LOGISTIC, {depthwise}, activation,
+                tflite::BuiltinOptionsUnion{});
+  fixture.AddOp(graph, tflite::BuiltinOperator_MUL, {depthwise, activation},
+                scaled, tflite::MulOptionsT{});
+  fixture.AddOp(graph, tflite::BuiltinOperator_MEAN, {scaled, axes}, reduced,
+                tflite::ReducerOptionsT{});
+  tflite::ShapeOptionsT shape_options;
+  shape_options.out_type = tflite::TensorType_INT32;
+  fixture.AddOp(graph, tflite::BuiltinOperator_SHAPE, {reduced}, shape,
+                shape_options);
+  tflite::StridedSliceOptionsT slice_options;
+  slice_options.shrink_axis_mask = 1;
+  fixture.AddOp(graph, tflite::BuiltinOperator_STRIDED_SLICE,
+                {shape, begin, one, one}, batch, slice_options);
+  tflite::PackOptionsT pack_options;
+  pack_options.values_count = 4;
+  fixture.AddOp(graph, tflite::BuiltinOperator_PACK,
+                {batch, scalar, scalar, scalar}, packed, pack_options);
+  fixture.AddOp(graph, tflite::BuiltinOperator_RESHAPE, {reduced, packed},
+                output, tflite::ReshapeOptionsT{});
+  graph.inputs = {input};
+  graph.outputs = {output};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto model, fixture.Load());
+  auto options = CreateJitPlugin(/*enable_float_fallback=*/true);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto plugin,
+                              LoadShapeTestPlugin(options.options.get()));
+  auto& subgraph = model.Get()->Subgraph(0);
+  LITERT_ASSERT_OK(internal::TransformModel(plugin, *model.Get()));
+  ASSERT_EQ(subgraph.Ops().size(), 5);
+  const Op reshape(subgraph.Ops().back());
+  ASSERT_EQ(reshape.Code(), kLiteRtOpCodeTflReshape);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto dims,
+                              reshape.Inputs()[1].WeightsData<int32_t>());
+  EXPECT_EQ((std::vector<int32_t>(dims.begin(), dims.end())),
+            (std::vector<int32_t>{-1, 1, 1, 1}));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto selected, plugin.Partition(&subgraph, ""));
+  EXPECT_TRUE(std::any_of(selected.begin(), selected.end(), [&](const auto& op) {
+    return op.first == reshape.Get();
+  }));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto bytes, internal::SerializeModel(std::move(*model.Get())));
+  auto tflite_model = tflite::FlatBufferModel::BuildFromBuffer(
+      reinterpret_cast<const char*>(bytes.Data()), bytes.Size());
+  ASSERT_NE(tflite_model, nullptr);
+  tflite::ops::builtin::BuiltinRefOpResolver resolver;
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  ASSERT_EQ(tflite::InterpreterBuilder(*tflite_model, resolver)(&interpreter),
+            kTfLiteOk);
+  for (int batch_size : {1, 2}) {
+    ASSERT_EQ(interpreter->ResizeInputTensor(0, {batch_size, 2, 2, 1}),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+    std::fill_n(interpreter->typed_input_tensor<float>(0), batch_size * 4, 1.f);
+    ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+    EXPECT_EQ(interpreter->output_tensor(0)->dims->data[0], batch_size);
+  }
+  graph.outputs.push_back(shape);
+  fixture.buffer.Clear();
+  LITERT_ASSERT_OK_AND_ASSIGN(auto exposed_shape, fixture.Load());
+  LITERT_ASSERT_OK(internal::TransformModel(plugin, *exposed_shape.Get()));
+  EXPECT_EQ(exposed_shape.Get()->Subgraph(0).Ops().size(), 8);
 }
 
 TEST(ArmVulkanMLCompilerPluginPartitionTest, SelectsSupportedOperations) {
@@ -335,8 +514,9 @@ TEST(ArmVulkanMLCompilerPluginApiTest,
       kLiteRtStatusErrorInvalidArgument);
   LITERT_ASSERT_OK(api->register_all_transformations(handle, &transformations,
                                                      &num_patterns));
-  EXPECT_EQ(transformations, nullptr);
-  EXPECT_EQ(num_patterns, 0);
+  ASSERT_EQ(num_patterns, 1);
+  ASSERT_NE(transformations, nullptr);
+  EXPECT_STREQ(transformations[0].name, "FoldReshapeShape");
 
   LITERT_EXPECT_OK(api->check_compiler_compatibility(
       {LITERT_API_VERSION_MAJOR, 0, 0}, handle, nullptr, nullptr, "Generic"));
