@@ -65,6 +65,12 @@ struct Config {
   int prompt_len = 64, decode_tokens = 32, runs = 1;
   int pp = 0, tg = 0, depth = 0;  // llama-bench style mode when pp or tg is set
   int device_kv = -1;     // -1: when the dispatch offers HIP device buffers
+  // Right padding of the single prefill chunk (--ids mode). Defaults keep the old behaviour (token
+  // 0, padding rows repeat the last prompt position). A model whose linear-attention state is gated
+  // by `tokens != pad_token_id` needs --pad_id=<pad token> and, as the exporter's reference driver
+  // does, --pad_pos=zero (padding rows get position 0).
+  int pad_id = 0;
+  bool pad_pos_zero = false;
   std::string cache_dir;  // LiteRT compiled model cache; empty: no cache
 };
 
@@ -115,6 +121,10 @@ Config ParseArgs(int argc, char** argv) {
       c.device_kv = std::atoi(v);
     else if (const char* v = value("--cache_dir="))
       c.cache_dir = v;
+    else if (const char* v = value("--pad_id="))
+      c.pad_id = std::atoi(v);
+    else if (const char* v = value("--pad_pos="))
+      c.pad_pos_zero = std::string(v) == "zero";
     else if (const char* v = value("--ids=")) {
       std::stringstream ss(v);
       std::string tok;
@@ -125,7 +135,7 @@ Config ParseArgs(int argc, char** argv) {
                    "unknown flag %s\nflags: --model= --accelerator=cpu|amd "
                    "--lib_dir= --migraphx_lib=<path>|system "
                    "--ids=1,2,3 --prompt_len= --decode_tokens= --prefill_key= "
-                   "--decode_key= --runs= --json=\n"
+                   "--decode_key= --runs= --json= --pad_id= --pad_pos=last|zero\n"
                    "--device_kv=0|1 (KV caches in GPU memory; default 1 when "
                    "the dispatch supports it)\n"
                    "--cache_dir=<dir> (LiteRT compiled model cache: the first "
@@ -599,7 +609,7 @@ int main(int argc, char** argv) {
   for (int run = 0; run < cfg.runs; ++run) {
     // Reset the caches so each run starts from an empty context.
     reset_kv();
-    std::vector<int32_t> tokens(static_cast<size_t>(chunk), 0),
+    std::vector<int32_t> tokens(static_cast<size_t>(chunk), cfg.pad_id),
         pos(static_cast<size_t>(chunk));
     for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = i;
     // A model with a mask marks padding by a position that does not increase
@@ -607,7 +617,7 @@ int main(int argc, char** argv) {
     // the last prompt position.
     if (pf.mask) {
       for (int i = n_prompt - 1; i < chunk; ++i)
-        pos[static_cast<size_t>(i)] = n_prompt - 2;
+        pos[static_cast<size_t>(i)] = cfg.pad_pos_zero ? 0 : n_prompt - 2;
     }
     for (int i = 0; i < n_prompt - 1; ++i)
       tokens[static_cast<size_t>(i)] = cfg.ids[static_cast<size_t>(i)];
