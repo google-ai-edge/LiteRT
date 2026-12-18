@@ -10,15 +10,19 @@
 
 namespace amd {
 
-// Bytecode module shared by the compiler plugin and Dispatch (little endian). One module holds the
-// compiled MIGraphX program of every partition plus the weights they share, so a weight used by
-// several partitions or signatures is stored, and uploaded, once:
-//   "AMDMGX02" | u64 id[2] | u32 num_weights | u32 num_programs | u64 weights_offset | u64 weights_size
-//   | num_weights x { u64 offset (in the weight area), u64 size }
-//   | num_programs x { u32 name_len, target_len, num_inputs, num_outputs, num_weight_params, reserved;
-//                      u64 program_offset, program_size; name; target; u32 weight_index[num_weight_params] }
+// Bytecode module shared by the compiler plugin and Dispatch (little endian).
+// One module holds the compiled MIGraphX program of every partition plus the
+// weights they share, so a weight used by several partitions or signatures is
+// stored, and uploaded, once:
+//   "AMDMGX02" | u64 id[2] | u32 num_weights | u32 num_programs | u64
+//   weights_offset | u64 weights_size | num_weights x { u64 offset (in the
+//   weight area), u64 size } | num_programs x { u32 name_len, target_len,
+//   num_inputs, num_outputs, num_weight_params, reserved;
+//                      u64 program_offset, program_size; name; target; u32
+//                      weight_index[num_weight_params] }
 //   | program bytes | padding | weight area (64-byte aligned)
-// A program reads weight `i` through its parameter "w<i>"; `id` is a content hash of the weights.
+// A program reads weight `i` through its parameter "w<i>"; `id` is a content
+// hash of the weights.
 struct ModuleEntry {
   std::string_view name;
   std::string_view target;
@@ -41,11 +45,12 @@ bool DecodeModule(const void* data, size_t size, DecodedModule* out);
 
 class ModuleBuilder {
  public:
-  // Records a weight once per distinct content and returns its index. The bytes must stay valid
-  // until Build().
+  // Records a weight once per distinct content and returns its index. The bytes
+  // must stay valid until Build().
   uint32_t AddWeight(const void* data, size_t size);
-  void AddProgram(std::string name, std::string target, uint32_t num_inputs, uint32_t num_outputs,
-                  std::vector<uint32_t> weights, std::string program);
+  void AddProgram(std::string name, std::string target, uint32_t num_inputs,
+                  uint32_t num_outputs, std::vector<uint32_t> weights,
+                  std::string program);
   std::string Build() const;
 
  private:

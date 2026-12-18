@@ -12,13 +12,15 @@ namespace {
 LiteRtStatus Ok() { return kLiteRtStatusOk; }
 
 // Requirements objects handed to the vendor library live until process exit.
-std::vector<std::unique_ptr<LiteRtTensorBufferRequirementsT>>& RequirementsArena() {
+std::vector<std::unique_ptr<LiteRtTensorBufferRequirementsT>>&
+RequirementsArena() {
   static std::vector<std::unique_ptr<LiteRtTensorBufferRequirementsT>> arena;
   return arena;
 }
 
-LiteRtStatus MakeRequirements(int n, const LiteRtTensorBufferType* types, size_t size,
-                              size_t alignment, LiteRtTensorBufferRequirements* out) {
+LiteRtStatus MakeRequirements(int n, const LiteRtTensorBufferType* types,
+                              size_t size, size_t alignment,
+                              LiteRtTensorBufferRequirements* out) {
   if (!types || !out || n < 1) return kLiteRtStatusErrorInvalidArgument;
   auto req = std::make_unique<LiteRtTensorBufferRequirementsT>();
   req->types.assign(types, types + n);
@@ -33,14 +35,15 @@ LiteRtStatus MakeRequirements(int n, const LiteRtTensorBufferType* types, size_t
 
 // ---- Runtime context (Dispatch side) ----
 
-LiteRtStatus CreateRequirements(int n, const LiteRtTensorBufferType* types, size_t size, int,
-                                const uint32_t*, LiteRtTensorBufferRequirements* out) {
+LiteRtStatus CreateRequirements(int n, const LiteRtTensorBufferType* types,
+                                size_t size, int, const uint32_t*,
+                                LiteRtTensorBufferRequirements* out) {
   return MakeRequirements(n, types, size, 1, out);
 }
 
-LiteRtStatus CreateRequirementsWithAlignment(int n, const LiteRtTensorBufferType* types,
-                                             size_t size, int, const uint32_t*, size_t alignment,
-                                             LiteRtTensorBufferRequirements* out) {
+LiteRtStatus CreateRequirementsWithAlignment(
+    int n, const LiteRtTensorBufferType* types, size_t size, int,
+    const uint32_t*, size_t alignment, LiteRtTensorBufferRequirements* out) {
   return MakeRequirements(n, types, size, alignment, out);
 }
 
@@ -56,7 +59,8 @@ LiteRtStatus GetPackedSize(LiteRtTensorBuffer b, size_t* size) {
   return Ok();
 }
 
-LiteRtStatus LockBuffer(LiteRtTensorBuffer b, void** addr, LiteRtTensorBufferLockMode) {
+LiteRtStatus LockBuffer(LiteRtTensorBuffer b, void** addr,
+                        LiteRtTensorBufferLockMode) {
   if (!b || !addr) return kLiteRtStatusErrorInvalidArgument;
   b->max_lock_depth = std::max(b->max_lock_depth, ++b->lock_depth);
   *addr = b->data.data();
@@ -90,7 +94,8 @@ LiteRtStatus UnlockBuffer(LiteRtTensorBuffer b) {
   return Ok();
 }
 
-LiteRtStatus GetOpaqueOptions(LiteRtOptions options, LiteRtOpaqueOptions* head) {
+LiteRtStatus GetOpaqueOptions(LiteRtOptions options,
+                              LiteRtOpaqueOptions* head) {
   if (!options || !head) return kLiteRtStatusErrorInvalidArgument;
   static thread_local LiteRtOpaqueOptionsT node;
   node.id = "amd_options";
@@ -99,7 +104,8 @@ LiteRtStatus GetOpaqueOptions(LiteRtOptions options, LiteRtOpaqueOptions* head) 
   return Ok();
 }
 
-LiteRtStatus FindOpaqueOptionsData(LiteRtOpaqueOptions head, const char* id, void** payload) {
+LiteRtStatus FindOpaqueOptionsData(LiteRtOpaqueOptions head, const char* id,
+                                   void** payload) {
   if (!head || !id || !payload) return kLiteRtStatusErrorInvalidArgument;
   if (head->id != id) return kLiteRtStatusErrorNotFound;
   *payload = const_cast<char*>(head->payload.c_str());
@@ -112,7 +118,8 @@ LiteRtStatus NumModelSubgraphs(LiteRtModel m, LiteRtParamIndex* n) {
   *n = m->subgraphs.size();
   return Ok();
 }
-LiteRtStatus ModelSubgraph(LiteRtModel m, LiteRtParamIndex i, LiteRtSubgraph* g) {
+LiteRtStatus ModelSubgraph(LiteRtModel m, LiteRtParamIndex i,
+                           LiteRtSubgraph* g) {
   if (i >= m->subgraphs.size()) return kLiteRtStatusErrorIndexOOB;
   *g = m->subgraphs[i].get();
   return Ok();
@@ -130,7 +137,8 @@ LiteRtStatus NumSubgraphInputs(LiteRtSubgraph g, LiteRtParamIndex* n) {
   *n = g->inputs.size();
   return Ok();
 }
-LiteRtStatus SubgraphInput(LiteRtSubgraph g, LiteRtParamIndex i, LiteRtTensor* t) {
+LiteRtStatus SubgraphInput(LiteRtSubgraph g, LiteRtParamIndex i,
+                           LiteRtTensor* t) {
   if (i >= g->inputs.size()) return kLiteRtStatusErrorIndexOOB;
   *t = g->inputs[i];
   return Ok();
@@ -139,7 +147,8 @@ LiteRtStatus NumSubgraphOutputs(LiteRtSubgraph g, LiteRtParamIndex* n) {
   *n = g->outputs.size();
   return Ok();
 }
-LiteRtStatus SubgraphOutput(LiteRtSubgraph g, LiteRtParamIndex i, LiteRtTensor* t) {
+LiteRtStatus SubgraphOutput(LiteRtSubgraph g, LiteRtParamIndex i,
+                            LiteRtTensor* t) {
   if (i >= g->outputs.size()) return kLiteRtStatusErrorIndexOOB;
   *t = g->outputs[i];
   return Ok();
@@ -174,7 +183,8 @@ LiteRtStatus RankedTensorType(LiteRtTensor t, LiteRtRankedTensorType* type) {
   *type = t->type;
   return Ok();
 }
-// Weights are addressed through their tensor; the fake never hands out separate objects.
+// Weights are addressed through their tensor; the fake never hands out separate
+// objects.
 LiteRtStatus TensorWeights(LiteRtTensor t, LiteRtWeights* w) {
   *w = reinterpret_cast<LiteRtWeights>(t);
   return Ok();
@@ -189,22 +199,28 @@ LiteRtStatus QuantizationTypeId(LiteRtTensor t, LiteRtQuantizationTypeId* id) {
   *id = t->quantization;
   return Ok();
 }
-LiteRtStatus PerTensorQuantization(LiteRtTensor t, LiteRtQuantizationPerTensor* q) {
-  if (t->quantization != kLiteRtQuantizationPerTensor || t->scales.empty()) return kLiteRtStatusErrorInvalidArgument;
+LiteRtStatus PerTensorQuantization(LiteRtTensor t,
+                                   LiteRtQuantizationPerTensor* q) {
+  if (t->quantization != kLiteRtQuantizationPerTensor || t->scales.empty())
+    return kLiteRtStatusErrorInvalidArgument;
   q->scale = t->scales[0];
   q->zero_point = t->zero_points.empty() ? 0 : t->zero_points[0];
   return Ok();
 }
-LiteRtStatus PerChannelQuantization(LiteRtTensor t, LiteRtQuantizationPerChannel* q) {
-  if (t->quantization != kLiteRtQuantizationPerChannel) return kLiteRtStatusErrorInvalidArgument;
+LiteRtStatus PerChannelQuantization(LiteRtTensor t,
+                                    LiteRtQuantizationPerChannel* q) {
+  if (t->quantization != kLiteRtQuantizationPerChannel)
+    return kLiteRtStatusErrorInvalidArgument;
   q->quantized_dimension = t->quantized_dimension;
   q->num_channels = t->scales.size();
   q->scales = t->scales.data();
   q->zero_points = t->zero_points.data();
   return Ok();
 }
-LiteRtStatus BlockWiseQuantization(LiteRtTensor t, LiteRtQuantizationBlockWise* q) {
-  if (t->quantization != kLiteRtQuantizationBlockWise) return kLiteRtStatusErrorInvalidArgument;
+LiteRtStatus BlockWiseQuantization(LiteRtTensor t,
+                                   LiteRtQuantizationBlockWise* q) {
+  if (t->quantization != kLiteRtQuantizationBlockWise)
+    return kLiteRtStatusErrorInvalidArgument;
   q->scales = t->block_scales;
   q->zero_points = t->block_zero_points;
   q->block_size = t->block_size;
@@ -218,50 +234,147 @@ LiteRtStatus FusedActivation(LiteRtOp op, uint32_t* act) {
   *act = op->options.fused_activation;
   return Ok();
 }
-LiteRtStatus Padding(LiteRtOp op, uint32_t* v) { *v = op->options.padding; return Ok(); }
-LiteRtStatus StrideW(LiteRtOp op, int32_t* v) { *v = op->options.stride_w; return Ok(); }
-LiteRtStatus StrideH(LiteRtOp op, int32_t* v) { *v = op->options.stride_h; return Ok(); }
-LiteRtStatus DilationW(LiteRtOp op, int32_t* v) { *v = op->options.dilation_w; return Ok(); }
-LiteRtStatus DilationH(LiteRtOp op, int32_t* v) { *v = op->options.dilation_h; return Ok(); }
-LiteRtStatus FilterW(LiteRtOp op, int32_t* v) { *v = op->options.filter_w; return Ok(); }
-LiteRtStatus FilterH(LiteRtOp op, int32_t* v) { *v = op->options.filter_h; return Ok(); }
+LiteRtStatus Padding(LiteRtOp op, uint32_t* v) {
+  *v = op->options.padding;
+  return Ok();
+}
+LiteRtStatus StrideW(LiteRtOp op, int32_t* v) {
+  *v = op->options.stride_w;
+  return Ok();
+}
+LiteRtStatus StrideH(LiteRtOp op, int32_t* v) {
+  *v = op->options.stride_h;
+  return Ok();
+}
+LiteRtStatus DilationW(LiteRtOp op, int32_t* v) {
+  *v = op->options.dilation_w;
+  return Ok();
+}
+LiteRtStatus DilationH(LiteRtOp op, int32_t* v) {
+  *v = op->options.dilation_h;
+  return Ok();
+}
+LiteRtStatus FilterW(LiteRtOp op, int32_t* v) {
+  *v = op->options.filter_w;
+  return Ok();
+}
+LiteRtStatus FilterH(LiteRtOp op, int32_t* v) {
+  *v = op->options.filter_h;
+  return Ok();
+}
 LiteRtStatus DepthMultiplier(LiteRtOp op, int32_t* v) {
   *v = op->options.depth_multiplier;
   return Ok();
 }
-LiteRtStatus Axis(LiteRtOp op, int32_t* v) { *v = op->options.axis; return Ok(); }
-LiteRtStatus WeightsFormat(LiteRtOp op, uint32_t* v) { *v = op->options.weights_format; return Ok(); }
-LiteRtStatus KeepDims(LiteRtOp op, bool* v) { *v = op->options.keep_dims; return Ok(); }
+LiteRtStatus Axis(LiteRtOp op, int32_t* v) {
+  *v = op->options.axis;
+  return Ok();
+}
+LiteRtStatus WeightsFormat(LiteRtOp op, uint32_t* v) {
+  *v = op->options.weights_format;
+  return Ok();
+}
+LiteRtStatus KeepDims(LiteRtOp op, bool* v) {
+  *v = op->options.keep_dims;
+  return Ok();
+}
 LiteRtStatus PackValuesCount(LiteRtOp op, int32_t* v) {
   *v = static_cast<int32_t>(op->inputs.size());
   return Ok();
 }
-LiteRtStatus Beta(LiteRtOp op, float* v) { *v = op->options.beta; return Ok(); }
-LiteRtStatus AdjX(LiteRtOp op, bool* v) { *v = op->options.adj_x; return Ok(); }
-LiteRtStatus AdjY(LiteRtOp op, bool* v) { *v = op->options.adj_y; return Ok(); }
-LiteRtStatus Alpha(LiteRtOp op, float* v) { *v = op->options.alpha; return Ok(); }
-LiteRtStatus Num(LiteRtOp op, int32_t* v) {
-  *v = op->options.num ? op->options.num : static_cast<int32_t>(op->outputs.size());
+LiteRtStatus Beta(LiteRtOp op, float* v) {
+  *v = op->options.beta;
   return Ok();
 }
-LiteRtStatus BatchDims(LiteRtOp op, int32_t* v) { *v = op->options.batch_dims; return Ok(); }
-LiteRtStatus BeginMask(LiteRtOp op, int32_t* v) { *v = op->options.begin_mask; return Ok(); }
-LiteRtStatus EndMask(LiteRtOp op, int32_t* v) { *v = op->options.end_mask; return Ok(); }
-LiteRtStatus ShrinkAxisMask(LiteRtOp op, int32_t* v) { *v = op->options.shrink_axis_mask; return Ok(); }
-LiteRtStatus EllipsisMask(LiteRtOp op, int32_t* v) { *v = op->options.ellipsis_mask; return Ok(); }
-LiteRtStatus NewAxisMask(LiteRtOp op, int32_t* v) { *v = op->options.new_axis_mask; return Ok(); }
-LiteRtStatus Offset(LiteRtOp op, bool* v) { *v = op->options.offset; return Ok(); }
-LiteRtStatus Exclusive(LiteRtOp op, bool* v) { *v = op->options.exclusive; return Ok(); }
-LiteRtStatus Reverse(LiteRtOp op, bool* v) { *v = op->options.reverse; return Ok(); }
-LiteRtStatus Approximate(LiteRtOp op, bool* v) { *v = op->options.approximate; return Ok(); }
-LiteRtStatus MirrorMode(LiteRtOp op, uint32_t* v) { *v = op->options.mirror_mode; return Ok(); }
-LiteRtStatus AlignCorners(LiteRtOp op, bool* v) { *v = op->options.align_corners; return Ok(); }
-LiteRtStatus HalfPixel(LiteRtOp op, bool* v) { *v = op->options.half_pixel_centers; return Ok(); }
-LiteRtStatus BlockSize(LiteRtOp op, int32_t* v) { *v = op->options.block_size; return Ok(); }
-LiteRtStatus StrideD(LiteRtOp op, int32_t* v) { *v = op->options.stride_d; return Ok(); }
-LiteRtStatus DilationD(LiteRtOp op, int32_t* v) { *v = op->options.dilation_d; return Ok(); }
-LiteRtStatus Radius(LiteRtOp op, int32_t* v) { *v = op->options.radius; return Ok(); }
-LiteRtStatus Bias(LiteRtOp op, float* v) { *v = op->options.bias; return Ok(); }
+LiteRtStatus AdjX(LiteRtOp op, bool* v) {
+  *v = op->options.adj_x;
+  return Ok();
+}
+LiteRtStatus AdjY(LiteRtOp op, bool* v) {
+  *v = op->options.adj_y;
+  return Ok();
+}
+LiteRtStatus Alpha(LiteRtOp op, float* v) {
+  *v = op->options.alpha;
+  return Ok();
+}
+LiteRtStatus Num(LiteRtOp op, int32_t* v) {
+  *v = op->options.num ? op->options.num
+                       : static_cast<int32_t>(op->outputs.size());
+  return Ok();
+}
+LiteRtStatus BatchDims(LiteRtOp op, int32_t* v) {
+  *v = op->options.batch_dims;
+  return Ok();
+}
+LiteRtStatus BeginMask(LiteRtOp op, int32_t* v) {
+  *v = op->options.begin_mask;
+  return Ok();
+}
+LiteRtStatus EndMask(LiteRtOp op, int32_t* v) {
+  *v = op->options.end_mask;
+  return Ok();
+}
+LiteRtStatus ShrinkAxisMask(LiteRtOp op, int32_t* v) {
+  *v = op->options.shrink_axis_mask;
+  return Ok();
+}
+LiteRtStatus EllipsisMask(LiteRtOp op, int32_t* v) {
+  *v = op->options.ellipsis_mask;
+  return Ok();
+}
+LiteRtStatus NewAxisMask(LiteRtOp op, int32_t* v) {
+  *v = op->options.new_axis_mask;
+  return Ok();
+}
+LiteRtStatus Offset(LiteRtOp op, bool* v) {
+  *v = op->options.offset;
+  return Ok();
+}
+LiteRtStatus Exclusive(LiteRtOp op, bool* v) {
+  *v = op->options.exclusive;
+  return Ok();
+}
+LiteRtStatus Reverse(LiteRtOp op, bool* v) {
+  *v = op->options.reverse;
+  return Ok();
+}
+LiteRtStatus Approximate(LiteRtOp op, bool* v) {
+  *v = op->options.approximate;
+  return Ok();
+}
+LiteRtStatus MirrorMode(LiteRtOp op, uint32_t* v) {
+  *v = op->options.mirror_mode;
+  return Ok();
+}
+LiteRtStatus AlignCorners(LiteRtOp op, bool* v) {
+  *v = op->options.align_corners;
+  return Ok();
+}
+LiteRtStatus HalfPixel(LiteRtOp op, bool* v) {
+  *v = op->options.half_pixel_centers;
+  return Ok();
+}
+LiteRtStatus BlockSize(LiteRtOp op, int32_t* v) {
+  *v = op->options.block_size;
+  return Ok();
+}
+LiteRtStatus StrideD(LiteRtOp op, int32_t* v) {
+  *v = op->options.stride_d;
+  return Ok();
+}
+LiteRtStatus DilationD(LiteRtOp op, int32_t* v) {
+  *v = op->options.dilation_d;
+  return Ok();
+}
+LiteRtStatus Radius(LiteRtOp op, int32_t* v) {
+  *v = op->options.radius;
+  return Ok();
+}
+LiteRtStatus Bias(LiteRtOp op, float* v) {
+  *v = op->options.bias;
+  return Ok();
+}
 LiteRtStatus CustomCode(LiteRtOp op, const char** code) {
   if (op->options.custom_code.empty()) return kLiteRtStatusErrorNotFound;
   *code = op->options.custom_code.c_str();
@@ -282,7 +395,8 @@ LiteRtStatus CompositeIndex(LiteRtOp op, int32_t* index) {
   *index = 0;
   return Ok();
 }
-LiteRtStatus CompositeAttributes(LiteRtOp op, const uint8_t** data, int32_t* size) {
+LiteRtStatus CompositeAttributes(LiteRtOp op, const uint8_t** data,
+                                 int32_t* size) {
   *data = op->options.composite_attributes.data();
   *size = static_cast<int32_t>(op->options.composite_attributes.size());
   return Ok();
@@ -298,9 +412,11 @@ LiteRtStatus CompositeVersion(LiteRtOp op, int32_t* version) {
 const LiteRtRuntimeContext* RuntimeContext() {
   static const LiteRtRuntimeContext ctx = [] {
     LiteRtRuntimeContext c{};
-    c.abi_header = {static_cast<uint16_t>(sizeof(LiteRtRuntimeContext)), 1, 3, 0};
+    c.abi_header = {static_cast<uint16_t>(sizeof(LiteRtRuntimeContext)), 1, 3,
+                    0};
     c.create_tensor_buffer_requirements = CreateRequirements;
-    c.create_tensor_buffer_requirements_with_alignment = CreateRequirementsWithAlignment;
+    c.create_tensor_buffer_requirements_with_alignment =
+        CreateRequirementsWithAlignment;
     c.get_tensor_buffer_type = GetBufferType;
     c.get_tensor_buffer_packed_size = GetPackedSize;
     c.lock_tensor_buffer = LockBuffer;
@@ -316,7 +432,8 @@ const LiteRtRuntimeContext* RuntimeContext() {
 const LiteRtCompilerContext* CompilerContext() {
   static const LiteRtCompilerContext ctx = [] {
     LiteRtCompilerContext c{};
-    c.abi_header = {static_cast<uint16_t>(sizeof(LiteRtCompilerContext)), 1, 6, 0};
+    c.abi_header = {static_cast<uint16_t>(sizeof(LiteRtCompilerContext)), 1, 6,
+                    0};
     c.get_num_model_subgraphs = NumModelSubgraphs;
     c.get_model_subgraph = ModelSubgraph;
     c.get_num_subgraph_ops = NumSubgraphOps;
@@ -470,11 +587,13 @@ void* BufferData(LiteRtTensorBuffer b) { return b->data.data(); }
 int OutstandingLocks(LiteRtTensorBuffer b) { return b->lock_depth; }
 int MaxLockDepth(LiteRtTensorBuffer b) { return b->max_lock_depth; }
 void FreeBuffer(LiteRtTensorBuffer b) { delete b; }
-const LiteRtTensorBufferRequirementsT& Requirements(LiteRtTensorBufferRequirements req) {
+const LiteRtTensorBufferRequirementsT& Requirements(
+    LiteRtTensorBufferRequirements req) {
   return *req;
 }
 
-std::unique_ptr<LiteRtOptionsT> MakeOptions(const std::string& amd_options_toml) {
+std::unique_ptr<LiteRtOptionsT> MakeOptions(
+    const std::string& amd_options_toml) {
   auto o = std::make_unique<LiteRtOptionsT>();
   o->amd_options_toml = amd_options_toml;
   return o;
@@ -511,31 +630,35 @@ LiteRtTensor AddTypedTensor(LiteRtSubgraphT& g, LiteRtElementType type,
 }
 
 LiteRtTensor AddTypedConstant(LiteRtSubgraphT& g, LiteRtElementType type,
-                              const std::vector<int>& dims, const void* data, size_t bytes) {
+                              const std::vector<int>& dims, const void* data,
+                              size_t bytes) {
   LiteRtTensor t = AddTypedTensor(g, type, dims);
   t->weights.resize(bytes);
   std::memcpy(t->weights.data(), data, bytes);
   return t;
 }
 
-void Quantize(LiteRtTensor t, const std::vector<float>& scales, const std::vector<int64_t>& zero_points,
-              int32_t axis) {
-  t->quantization = scales.size() == 1 ? kLiteRtQuantizationPerTensor : kLiteRtQuantizationPerChannel;
+void Quantize(LiteRtTensor t, const std::vector<float>& scales,
+              const std::vector<int64_t>& zero_points, int32_t axis) {
+  t->quantization = scales.size() == 1 ? kLiteRtQuantizationPerTensor
+                                       : kLiteRtQuantizationPerChannel;
   t->scales = scales;
   t->zero_points = zero_points;
   t->zero_points.resize(scales.size(), 0);
   t->quantized_dimension = axis;
 }
 
-void QuantizeBlockWise(LiteRtTensor t, LiteRtTensor scales, LiteRtTensor zero_points, int32_t block_size) {
+void QuantizeBlockWise(LiteRtTensor t, LiteRtTensor scales,
+                       LiteRtTensor zero_points, int32_t block_size) {
   t->quantization = kLiteRtQuantizationBlockWise;
   t->block_scales = scales;
   t->block_zero_points = zero_points;
   t->block_size = block_size;
 }
 
-LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
-               LiteRtTensor output, const OpOptions& options) {
+LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code,
+               const std::vector<LiteRtTensor>& inputs, LiteRtTensor output,
+               const OpOptions& options) {
   g.ops.push_back(std::make_unique<LiteRtOpT>());
   LiteRtOpT& op = *g.ops.back();
   op.code = code;
@@ -545,22 +668,25 @@ LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTe
   return &op;
 }
 
-LiteRtOp AddMultiOutputOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
-                          const std::vector<LiteRtTensor>& outputs, const OpOptions& options) {
+LiteRtOp AddMultiOutputOp(LiteRtSubgraphT& g, LiteRtOpCode code,
+                          const std::vector<LiteRtTensor>& inputs,
+                          const std::vector<LiteRtTensor>& outputs,
+                          const OpOptions& options) {
   LiteRtOp op = AddOp(g, code, inputs, outputs.front(), options);
   op->outputs = outputs;
   return op;
 }
 
-LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
-               LiteRtTensor output, uint32_t fused_activation) {
+LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code,
+               const std::vector<LiteRtTensor>& inputs, LiteRtTensor output,
+               uint32_t fused_activation) {
   OpOptions options;
   options.fused_activation = fused_activation;
   return AddOp(g, code, inputs, output, options);
 }
 
-std::unique_ptr<LiteRtModelT> ExtractPartitions(const LiteRtSubgraphT& graph,
-                                                const std::vector<LiteRtOp>& selected) {
+std::unique_ptr<LiteRtModelT> ExtractPartitions(
+    const LiteRtSubgraphT& graph, const std::vector<LiteRtOp>& selected) {
   const std::set<LiteRtOp> selected_set(selected.begin(), selected.end());
 
   // Union-find over selected ops connected through a tensor.
@@ -576,7 +702,8 @@ std::unique_ptr<LiteRtModelT> ExtractPartitions(const LiteRtSubgraphT& graph,
   }
   for (LiteRtOp op : selected) {
     for (LiteRtTensor t : op->inputs) {
-      if (auto it = producer.find(t); it != producer.end()) parent[find(op)] = find(it->second);
+      if (auto it = producer.find(t); it != producer.end())
+        parent[find(op)] = find(it->second);
     }
   }
 
@@ -587,14 +714,16 @@ std::unique_ptr<LiteRtModelT> ExtractPartitions(const LiteRtSubgraphT& graph,
     if (!selected_set.count(first) || done.count(first)) continue;
     std::vector<LiteRtOp> members;
     for (const auto& o : graph.ops) {
-      if (selected_set.count(o.get()) && find(o.get()) == find(first)) members.push_back(o.get());
+      if (selected_set.count(o.get()) && find(o.get()) == find(first))
+        members.push_back(o.get());
     }
     for (LiteRtOp m : members) done.insert(m);
 
     auto sg = std::make_unique<LiteRtSubgraphT>();
     std::map<LiteRtTensor, LiteRtTensor> mapped;
     std::set<LiteRtTensor> produced;
-    for (LiteRtOp m : members) produced.insert(m->outputs.begin(), m->outputs.end());
+    for (LiteRtOp m : members)
+      produced.insert(m->outputs.begin(), m->outputs.end());
     auto copy_tensor = [&](LiteRtTensor src) {
       sg->tensors.push_back(std::make_unique<LiteRtTensorT>(*src));
       return mapped[src] = sg->tensors.back().get();
@@ -604,22 +733,28 @@ std::unique_ptr<LiteRtModelT> ExtractPartitions(const LiteRtSubgraphT& graph,
       for (LiteRtTensor in : m->inputs) {
         if (!mapped.count(in)) {
           LiteRtTensor copy = copy_tensor(in);
-          if (!produced.count(in) && in->weights.empty()) sg->inputs.push_back(copy);
+          if (!produced.count(in) && in->weights.empty())
+            sg->inputs.push_back(copy);
         }
         new_inputs.push_back(mapped[in]);
       }
       std::vector<LiteRtTensor> new_outputs;
-      for (LiteRtTensor out : m->outputs) new_outputs.push_back(copy_tensor(out));
+      for (LiteRtTensor out : m->outputs)
+        new_outputs.push_back(copy_tensor(out));
       sg->ops.push_back(std::make_unique<LiteRtOpT>(*m));
       sg->ops.back()->inputs = new_inputs;
       sg->ops.back()->outputs = new_outputs;
     }
-    // A produced tensor is a partition output if anything outside the partition reads it.
+    // A produced tensor is a partition output if anything outside the partition
+    // reads it.
     for (LiteRtOp m : members) {
       for (LiteRtTensor t : m->outputs) {
-        bool external = std::count(graph.outputs.begin(), graph.outputs.end(), t) > 0;
+        bool external =
+            std::count(graph.outputs.begin(), graph.outputs.end(), t) > 0;
         for (const auto& o : graph.ops) {
-          if (std::find(members.begin(), members.end(), o.get()) != members.end()) continue;
+          if (std::find(members.begin(), members.end(), o.get()) !=
+              members.end())
+            continue;
           external |= std::count(o->inputs.begin(), o->inputs.end(), t) > 0;
         }
         if (external) sg->outputs.push_back(mapped[t]);

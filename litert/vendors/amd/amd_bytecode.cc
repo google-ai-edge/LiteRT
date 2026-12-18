@@ -6,7 +6,8 @@
 namespace amd {
 namespace {
 
-static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "bytecode container is little endian");
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+              "bytecode container is little endian");
 
 constexpr char kMagic[8] = {'A', 'M', 'D', 'M', 'G', 'X', '0', '2'};
 constexpr size_t kHeaderSize = 8 + 16 + 4 + 4 + 8 + 8;
@@ -37,7 +38,8 @@ size_t AlignUp(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
 uint64_t Rotl(uint64_t v, int r) { return (v << r) | (v >> (64 - r)); }
 
-// Not cryptographic: it only identifies weights, and equal hashes are confirmed with memcmp.
+// Not cryptographic: it only identifies weights, and equal hashes are confirmed
+// with memcmp.
 void Hash128(const void* data, size_t n, uint64_t out[2]) {
   const char* p = static_cast<const char*>(data);
   uint64_t a = 0x9E3779B97F4A7C15ull ^ n, b = 0xC2B2AE3D27D4EB4Full + n;
@@ -72,17 +74,22 @@ bool DecodeModule(const void* data, size_t size, DecodedModule* out) {
   DecodedModule m;
   m.id[0] = Get<uint64_t>(base + 8);
   m.id[1] = Get<uint64_t>(base + 16);
-  const uint32_t num_weights = Get<uint32_t>(base + 24), num_programs = Get<uint32_t>(base + 28);
-  const uint64_t weights_offset = Get<uint64_t>(base + 32), weights_size = Get<uint64_t>(base + 40);
-  if (num_weights > kMaxCount || num_programs == 0 || num_programs > kMaxCount ||
+  const uint32_t num_weights = Get<uint32_t>(base + 24),
+                 num_programs = Get<uint32_t>(base + 28);
+  const uint64_t weights_offset = Get<uint64_t>(base + 32),
+                 weights_size = Get<uint64_t>(base + 40);
+  if (num_weights > kMaxCount || num_programs == 0 ||
+      num_programs > kMaxCount ||
       !InRange(weights_offset, weights_size, size)) {
     return false;
   }
   size_t pos = kHeaderSize;
-  if (static_cast<uint64_t>(num_weights) * kWeightEntrySize > size - pos) return false;
+  if (static_cast<uint64_t>(num_weights) * kWeightEntrySize > size - pos)
+    return false;
   m.weights.reserve(num_weights);
   for (uint32_t i = 0; i < num_weights; ++i, pos += kWeightEntrySize) {
-    const uint64_t offset = Get<uint64_t>(base + pos), length = Get<uint64_t>(base + pos + 8);
+    const uint64_t offset = Get<uint64_t>(base + pos),
+                   length = Get<uint64_t>(base + pos + 8);
     if (!InRange(offset, length, weights_size)) return false;
     m.weights.emplace_back(base + weights_offset + offset, length);
   }
@@ -90,14 +97,19 @@ bool DecodeModule(const void* data, size_t size, DecodedModule* out) {
   for (uint32_t i = 0; i < num_programs; ++i) {
     if (size - pos < kProgramEntrySize) return false;
     const char* e = base + pos;
-    const uint32_t name_len = Get<uint32_t>(e), target_len = Get<uint32_t>(e + 4);
-    const uint32_t num_inputs = Get<uint32_t>(e + 8), num_outputs = Get<uint32_t>(e + 12);
+    const uint32_t name_len = Get<uint32_t>(e),
+                   target_len = Get<uint32_t>(e + 4);
+    const uint32_t num_inputs = Get<uint32_t>(e + 8),
+                   num_outputs = Get<uint32_t>(e + 12);
     const uint32_t num_params = Get<uint32_t>(e + 16);
-    const uint64_t program_offset = Get<uint64_t>(e + 24), program_size = Get<uint64_t>(e + 32);
+    const uint64_t program_offset = Get<uint64_t>(e + 24),
+                   program_size = Get<uint64_t>(e + 32);
     pos += kProgramEntrySize;
-    if (name_len > kMaxNameLen || target_len == 0 || target_len > kMaxTargetLen ||
-        num_params > num_weights || !InRange(program_offset, program_size, size) ||
-        static_cast<uint64_t>(name_len) + target_len + 4ull * num_params > size - pos) {
+    if (name_len > kMaxNameLen || target_len == 0 ||
+        target_len > kMaxTargetLen || num_params > num_weights ||
+        !InRange(program_offset, program_size, size) ||
+        static_cast<uint64_t>(name_len) + target_len + 4ull * num_params >
+            size - pos) {
       return false;
     }
     ModuleEntry entry;
@@ -135,29 +147,34 @@ uint32_t ModuleBuilder::AddWeight(const void* data, size_t size) {
   return static_cast<uint32_t>(weights_.size() - 1);
 }
 
-void ModuleBuilder::AddProgram(std::string name, std::string target, uint32_t num_inputs,
-                               uint32_t num_outputs, std::vector<uint32_t> weights,
+void ModuleBuilder::AddProgram(std::string name, std::string target,
+                               uint32_t num_inputs, uint32_t num_outputs,
+                               std::vector<uint32_t> weights,
                                std::string program) {
-  programs_.push_back(
-      {std::move(name), std::move(target), std::move(program), num_inputs, num_outputs, std::move(weights)});
+  programs_.push_back({std::move(name), std::move(target), std::move(program),
+                       num_inputs, num_outputs, std::move(weights)});
 }
 
 std::string ModuleBuilder::Build() const {
-  // The id folds every weight's size and hashes, so it is cheap and does not re-read the data.
+  // The id folds every weight's size and hashes, so it is cheap and does not
+  // re-read the data.
   std::vector<uint64_t> digest;
-  for (const Weight& w : weights_) digest.insert(digest.end(), {w.size, w.hash[0], w.hash[1]});
+  for (const Weight& w : weights_)
+    digest.insert(digest.end(), {w.size, w.hash[0], w.hash[1]});
   uint64_t id[2];
   Hash128(digest.data(), digest.size() * sizeof(uint64_t), id);
 
   size_t table = kHeaderSize + weights_.size() * kWeightEntrySize;
   for (const Program& p : programs_) {
-    table += kProgramEntrySize + p.name.size() + p.target.size() + 4 * p.weights.size();
+    table += kProgramEntrySize + p.name.size() + p.target.size() +
+             4 * p.weights.size();
   }
   size_t programs_end = table;
   for (const Program& p : programs_) programs_end += p.program.size();
   const size_t weights_offset = AlignUp(programs_end, kWeightAlign);
   size_t weights_size = 0;
-  for (const Weight& w : weights_) weights_size += AlignUp(w.size, kWeightAlign);
+  for (const Weight& w : weights_)
+    weights_size += AlignUp(w.size, kWeightAlign);
 
   std::string out;
   out.reserve(weights_offset + weights_size);
@@ -193,7 +210,9 @@ std::string ModuleBuilder::Build() const {
   out.resize(weights_offset, '\0');
   for (const Weight& w : weights_) {
     out.append(w.data, w.size);
-    out.resize(AlignUp(out.size() - weights_offset, kWeightAlign) + weights_offset, '\0');
+    out.resize(
+        AlignUp(out.size() - weights_offset, kWeightAlign) + weights_offset,
+        '\0');
   }
   return out;
 }

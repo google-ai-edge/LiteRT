@@ -1,5 +1,6 @@
-// libLiteRtCompilerPlugin_AMD.so: partitions a LiteRT model and compiles each partition into a
-// MIGraphX program (the AMD counterpart of the TensorRT engine built by vendors/nvidia).
+// libLiteRtCompilerPlugin_AMD.so: partitions a LiteRT model and compiles each
+// partition into a MIGraphX program (the AMD counterpart of the TensorRT engine
+// built by vendors/nvidia).
 
 #include <cstddef>
 #include <cstdint>
@@ -10,16 +11,16 @@
 #include <string_view>
 #include <vector>
 
-#include "litert/vendors/amd/amd_bytecode.h"
-#include "litert/vendors/amd/amd_common.h"
-#include "litert/vendors/amd/migraphx_api.h"
 #include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_op_code.h"
+#include "litert/vendors/amd/amd_bytecode.h"
+#include "litert/vendors/amd/amd_common.h"
+#include "litert/vendors/amd/compiler/amd_lowering.h"
+#include "litert/vendors/amd/migraphx_api.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
-#include "litert/vendors/amd/compiler/amd_lowering.h"
 
 struct LiteRtCompilerPluginT {
   const LiteRtCompilerContext* ctx = nullptr;
@@ -28,8 +29,10 @@ struct LiteRtCompilerPluginT {
 
 struct LiteRtCompiledResultT {
   const amd::mgx::Api* api = nullptr;
-  std::string module_bytes;    // every partition's program plus the shared weights
-  amd::DecodedModule module;   // views into module_bytes; JIT programs read their weights from it
+  std::string
+      module_bytes;  // every partition's program plus the shared weights
+  amd::DecodedModule module;  // views into module_bytes; JIT programs read
+                              // their weights from it
   std::vector<std::string> entry_points;
   std::vector<std::unique_ptr<amd::JitProgram>> jit;  // empty for AOT
 
@@ -42,8 +45,8 @@ struct LiteRtCompiledResultT {
 
 namespace {
 
-using amd::mgx::Owned;
 using amd::mgx::kSuccess;
+using amd::mgx::Owned;
 
 constexpr const char* kSocModels[] = {amd::kSocModelGpu, amd::kSocModelRef};
 constexpr char kSdkVersion[] = "migraphx-c";
@@ -57,24 +60,29 @@ LiteRtStatus Guard(F&& f) {
   }
 }
 
-// Minimal `key = true` scan; the payload is a TOML string (see BUILD_YOUR_OWN_BACKEND.md, sec. 6).
+// Minimal `key = true` scan; the payload is a TOML string (see
+// BUILD_YOUR_OWN_BACKEND.md, sec. 6).
 bool TomlBool(std::string_view toml, std::string_view key) {
   while (!toml.empty()) {
     const size_t eol = toml.find('\n');
     std::string_view line = toml.substr(0, eol);
-    toml = eol == std::string_view::npos ? std::string_view() : toml.substr(eol + 1);
+    toml = eol == std::string_view::npos ? std::string_view()
+                                         : toml.substr(eol + 1);
     auto trim = [](std::string_view s) {
-      while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) {
+      while (!s.empty() &&
+             (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) {
         s.remove_prefix(1);
       }
-      while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
+      while (!s.empty() &&
+             (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
         s.remove_suffix(1);
       }
       return s;
     };
     const size_t eq = line.find('=');
     if (eq == std::string_view::npos) continue;
-    if (trim(line.substr(0, eq)) == key && trim(line.substr(eq + 1)) == "true") return true;
+    if (trim(line.substr(0, eq)) == key && trim(line.substr(eq + 1)) == "true")
+      return true;
   }
   return false;
 }
@@ -87,7 +95,8 @@ bool ReadJitOption(const LiteRtCompilerContext* ctx, LiteRtOptions options) {
   LiteRtOpaqueOptions head = nullptr;
   void* payload = nullptr;
   if (ctx->get_opaque_options(options, &head) != kLiteRtStatusOk || !head ||
-      ctx->find_opaque_options_data(head, amd::kOptionsPayloadId, &payload) != kLiteRtStatusOk ||
+      ctx->find_opaque_options_data(head, amd::kOptionsPayloadId, &payload) !=
+          kLiteRtStatusOk ||
       !payload) {
     return false;
   }
@@ -102,13 +111,15 @@ LiteRtStatus AmdGetPluginVersion(LiteRtApiVersion* version) {
 
 const char* AmdGetSocManufacturer() { return amd::kVendorId; }
 
-LiteRtStatus AmdGetSdkVersion(LiteRtCompilerPlugin plugin, const char** sdk_version) {
+LiteRtStatus AmdGetSdkVersion(LiteRtCompilerPlugin plugin,
+                              const char** sdk_version) {
   if (!plugin || !sdk_version) return kLiteRtStatusErrorInvalidArgument;
   *sdk_version = kSdkVersion;
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus AmdCreatePlugin(const LiteRtCompilerContext* ctx, LiteRtCompilerPlugin* out,
+LiteRtStatus AmdCreatePlugin(const LiteRtCompilerContext* ctx,
+                             LiteRtCompilerPlugin* out,
                              LiteRtEnvironmentOptions, LiteRtOptions options) {
   if (!ctx || !out) return kLiteRtStatusErrorInvalidArgument;
   auto* plugin = new (std::nothrow) LiteRtCompilerPluginT();
@@ -121,38 +132,49 @@ LiteRtStatus AmdCreatePlugin(const LiteRtCompilerContext* ctx, LiteRtCompilerPlu
 
 void AmdDestroyPlugin(LiteRtCompilerPlugin plugin) { delete plugin; }
 
-LiteRtStatus AmdGetSupportedHardware(LiteRtCompilerPlugin plugin, LiteRtHwAccelerators* hw) {
+LiteRtStatus AmdGetSupportedHardware(LiteRtCompilerPlugin plugin,
+                                     LiteRtHwAccelerators* hw) {
   if (!plugin || !hw) return kLiteRtStatusErrorInvalidArgument;
-  // Same as vendors/nvidia: a GPU engine surfaced through the generic NPU accelerator path.
-  *hw = static_cast<LiteRtHwAccelerators>(kLiteRtHwAcceleratorGpu | kLiteRtHwAcceleratorNpu);
+  // Same as vendors/nvidia: a GPU engine surfaced through the generic NPU
+  // accelerator path.
+  *hw = static_cast<LiteRtHwAccelerators>(kLiteRtHwAcceleratorGpu |
+                                          kLiteRtHwAcceleratorNpu);
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus AmdGetNumSocModels(LiteRtCompilerPlugin plugin, LiteRtParamIndex* num) {
+LiteRtStatus AmdGetNumSocModels(LiteRtCompilerPlugin plugin,
+                                LiteRtParamIndex* num) {
   if (!plugin || !num) return kLiteRtStatusErrorInvalidArgument;
   *num = sizeof(kSocModels) / sizeof(kSocModels[0]);
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus AmdGetSocModel(LiteRtCompilerPlugin plugin, LiteRtParamIndex idx, const char** name) {
+LiteRtStatus AmdGetSocModel(LiteRtCompilerPlugin plugin, LiteRtParamIndex idx,
+                            const char** name) {
   if (!plugin || !name) return kLiteRtStatusErrorInvalidArgument;
-  if (idx >= sizeof(kSocModels) / sizeof(kSocModels[0])) return kLiteRtStatusErrorIndexOOB;
+  if (idx >= sizeof(kSocModels) / sizeof(kSocModels[0]))
+    return kLiteRtStatusErrorIndexOOB;
   *name = kSocModels[idx];
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus AmdCheckCompilerCompatibility(LiteRtApiVersion, LiteRtCompilerPlugin,
-                                           LiteRtEnvironmentOptions, LiteRtOptions,
+LiteRtStatus AmdCheckCompilerCompatibility(LiteRtApiVersion,
+                                           LiteRtCompilerPlugin,
+                                           LiteRtEnvironmentOptions,
+                                           LiteRtOptions,
                                            const char* soc_model_name) {
-  if (soc_model_name && *soc_model_name && !amd::MigraphxTarget(soc_model_name)) {
+  if (soc_model_name && *soc_model_name &&
+      !amd::MigraphxTarget(soc_model_name)) {
     return kLiteRtStatusErrorUnsupported;
   }
-  return amd::mgx::GetApi() ? kLiteRtStatusOk : kLiteRtStatusErrorRuntimeFailure;
+  return amd::mgx::GetApi() ? kLiteRtStatusOk
+                            : kLiteRtStatusErrorRuntimeFailure;
 }
 
-LiteRtStatus AmdPartition(LiteRtCompilerPlugin plugin, const char*, LiteRtSubgraph subgraph,
-                          LiteRtOpList selected_ops) {
-  if (!plugin || !subgraph || !selected_ops) return kLiteRtStatusErrorInvalidArgument;
+LiteRtStatus AmdPartition(LiteRtCompilerPlugin plugin, const char*,
+                          LiteRtSubgraph subgraph, LiteRtOpList selected_ops) {
+  if (!plugin || !subgraph || !selected_ops)
+    return kLiteRtStatusErrorInvalidArgument;
   const LiteRtCompilerContext* ctx = plugin->ctx;
   LiteRtParamIndex num_ops = 0;
   if (ctx->get_num_subgraph_ops(subgraph, &num_ops) != kLiteRtStatusOk) {
@@ -164,18 +186,23 @@ LiteRtStatus AmdPartition(LiteRtCompilerPlugin plugin, const char*, LiteRtSubgra
       return kLiteRtStatusErrorRuntimeFailure;
     }
     if (amd::IsOpSupported(ctx, op)) {
-      if (ctx->push_op(selected_ops, op, /*partition_index=*/0) != kLiteRtStatusOk) {
+      if (ctx->push_op(selected_ops, op, /*partition_index=*/0) !=
+          kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-    } else if (const char* log = amd::GetEnv("AMD_LOG_UNSUPPORTED"); log && *log == '1') {
+    } else if (const char* log = amd::GetEnv("AMD_LOG_UNSUPPORTED");
+               log && *log == '1') {
       LiteRtOpCode code = kLiteRtOpCodeTflCustom;
       ctx->get_op_code(op, &code);
       const char* name = "";
-      if (code == kLiteRtOpCodeShloComposite && LITERT_ABI_HAS_API(ctx, 1, get_shlo_composite_op_name)) {
-        if (ctx->get_shlo_composite_op_name(op, &name) != kLiteRtStatusOk || !name) name = "";
+      if (code == kLiteRtOpCodeShloComposite &&
+          LITERT_ABI_HAS_API(ctx, 1, get_shlo_composite_op_name)) {
+        if (ctx->get_shlo_composite_op_name(op, &name) != kLiteRtStatusOk ||
+            !name)
+          name = "";
       }
-      std::fprintf(stderr, "[amd-litert] op %d (code %d %s) is not supported\n", static_cast<int>(i),
-                   static_cast<int>(code), name);
+      std::fprintf(stderr, "[amd-litert] op %d (code %d %s) is not supported\n",
+                   static_cast<int>(i), static_cast<int>(code), name);
     }
   }
   return kLiteRtStatusOk;
@@ -194,9 +221,10 @@ class ModuleSink final : public amd::WeightSink {
   amd::ModuleBuilder* module_;
 };
 
-// The programs read and write device buffers that Dispatch owns (offload_copy off), so the weights
-// can stay resident and be shared.
-bool CompileProgram(const amd::mgx::Api& api, amd::mgx::Handle program, const char* target) {
+// The programs read and write device buffers that Dispatch owns (offload_copy
+// off), so the weights can stay resident and be shared.
+bool CompileProgram(const amd::mgx::Api& api, amd::mgx::Handle program,
+                    const char* target) {
   Owned mgx_target(api.target_destroy);
   Owned options(api.compile_options_destroy);
   if (api.target_create(mgx_target.out(), target) != kSuccess ||
@@ -204,14 +232,17 @@ bool CompileProgram(const amd::mgx::Api& api, amd::mgx::Handle program, const ch
       api.compile_options_set_offload_copy(options.get(), false) != kSuccess) {
     return false;
   }
-  return api.program_compile(program, mgx_target.get(), options.get()) == kSuccess;
+  return api.program_compile(program, mgx_target.get(), options.get()) ==
+         kSuccess;
 }
 
-LiteRtStatus AmdCompile(LiteRtCompilerPlugin plugin, const char* soc_model, LiteRtModel partitions,
+LiteRtStatus AmdCompile(LiteRtCompilerPlugin plugin, const char* soc_model,
+                        LiteRtModel partitions,
                         LiteRtCompiledResult* compiled_result) {
-  if (!plugin || !partitions || !compiled_result) return kLiteRtStatusErrorInvalidArgument;
-  const char* target =
-      soc_model && *soc_model ? amd::MigraphxTarget(soc_model) : amd::DefaultMigraphxTarget();
+  if (!plugin || !partitions || !compiled_result)
+    return kLiteRtStatusErrorInvalidArgument;
+  const char* target = soc_model && *soc_model ? amd::MigraphxTarget(soc_model)
+                                               : amd::DefaultMigraphxTarget();
   if (!target) return kLiteRtStatusErrorUnsupported;
   const amd::mgx::Api* api = amd::mgx::GetApi();
   if (!api) {
@@ -222,7 +253,8 @@ LiteRtStatus AmdCompile(LiteRtCompilerPlugin plugin, const char* soc_model, Lite
 
   return Guard([&]() -> LiteRtStatus {
     LiteRtParamIndex num_subgraphs = 0;
-    if (ctx->get_num_model_subgraphs(partitions, &num_subgraphs) != kLiteRtStatusOk) {
+    if (ctx->get_num_model_subgraphs(partitions, &num_subgraphs) !=
+        kLiteRtStatusOk) {
       return kLiteRtStatusErrorRuntimeFailure;
     }
     auto result = std::make_unique<LiteRtCompiledResultT>();
@@ -232,7 +264,8 @@ LiteRtStatus AmdCompile(LiteRtCompilerPlugin plugin, const char* soc_model, Lite
     for (LiteRtParamIndex i = 0; i < num_subgraphs; ++i) {
       LiteRtSubgraph subgraph = nullptr;
       amd::LoweredProgram lowered;
-      if (ctx->get_model_subgraph(partitions, i, &subgraph) != kLiteRtStatusOk ||
+      if (ctx->get_model_subgraph(partitions, i, &subgraph) !=
+              kLiteRtStatusOk ||
           !amd::LowerSubgraph(ctx, *api, subgraph, &lowered, &sink)) {
         AMD_LOG("failed to lower partition %zu", static_cast<size_t>(i));
         return kLiteRtStatusErrorCompilation;
@@ -246,8 +279,8 @@ LiteRtStatus AmdCompile(LiteRtCompilerPlugin plugin, const char* soc_model, Lite
         return kLiteRtStatusErrorSerialization;
       }
       std::string name = "partition_" + std::to_string(i);
-      module.AddProgram(name, target, lowered.num_inputs, lowered.num_outputs, lowered.weights,
-                        std::move(blob));
+      module.AddProgram(name, target, lowered.num_inputs, lowered.num_outputs,
+                        lowered.weights, std::move(blob));
       result->entry_points.push_back(std::move(name));
       if (plugin->jit) {
         auto jit = std::make_unique<amd::JitProgram>();
@@ -255,12 +288,14 @@ LiteRtStatus AmdCompile(LiteRtCompilerPlugin plugin, const char* soc_model, Lite
         jit->num_outputs = lowered.num_outputs;
         jit->target = target;
         jit->weights = lowered.weights;
-        jit->program = lowered.program.Release();  // freed by LiteRtCompiledResultT
+        jit->program =
+            lowered.program.Release();  // freed by LiteRtCompiledResultT
         result->jit.push_back(std::move(jit));
       }
     }
     result->module_bytes = module.Build();
-    if (!amd::DecodeModule(result->module_bytes.data(), result->module_bytes.size(), &result->module)) {
+    if (!amd::DecodeModule(result->module_bytes.data(),
+                           result->module_bytes.size(), &result->module)) {
       return kLiteRtStatusErrorSerialization;
     }
     for (auto& j : result->jit) j->module = &result->module;
@@ -271,41 +306,50 @@ LiteRtStatus AmdCompile(LiteRtCompilerPlugin plugin, const char* soc_model, Lite
 
 void AmdDestroyCompiledResult(LiteRtCompiledResult result) { delete result; }
 
-LiteRtStatus AmdGetNumByteCodeModules(LiteRtCompiledResult result, LiteRtParamIndex* num) {
+LiteRtStatus AmdGetNumByteCodeModules(LiteRtCompiledResult result,
+                                      LiteRtParamIndex* num) {
   if (!result || !num) return kLiteRtStatusErrorInvalidArgument;
-  *num = result->jit.empty() ? 1 : result->entry_points.size();  // JIT handles are per call
+  *num = result->jit.empty()
+             ? 1
+             : result->entry_points.size();  // JIT handles are per call
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus AmdGetByteCode(LiteRtCompiledResult result, LiteRtParamIndex idx,
                             const void** byte_code, size_t* size) {
   if (!result || !byte_code || !size) return kLiteRtStatusErrorInvalidArgument;
-  if (idx >= (result->jit.empty() ? 1 : result->entry_points.size())) return kLiteRtStatusErrorIndexOOB;
+  if (idx >= (result->jit.empty() ? 1 : result->entry_points.size()))
+    return kLiteRtStatusErrorIndexOOB;
   *byte_code = result->module_bytes.data();
   *size = result->module_bytes.size();
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus AmdGetNumCalls(LiteRtCompiledResult result, LiteRtParamIndex* num) {
+LiteRtStatus AmdGetNumCalls(LiteRtCompiledResult result,
+                            LiteRtParamIndex* num) {
   if (!result || !num) return kLiteRtStatusErrorInvalidArgument;
   *num = result->entry_points.size();
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus AmdGetCallInfo(LiteRtCompiledResult result, LiteRtParamIndex call_idx,
-                            const void** call_info, size_t* call_info_size,
+LiteRtStatus AmdGetCallInfo(LiteRtCompiledResult result,
+                            LiteRtParamIndex call_idx, const void** call_info,
+                            size_t* call_info_size,
                             LiteRtParamIndex* byte_code_idx) {
   if (!result || !call_info || !call_info_size || !byte_code_idx) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  if (call_idx >= result->entry_points.size()) return kLiteRtStatusErrorIndexOOB;
+  if (call_idx >= result->entry_points.size())
+    return kLiteRtStatusErrorIndexOOB;
   *call_info = result->entry_points[call_idx].data();
   *call_info_size = result->entry_points[call_idx].size();
-  *byte_code_idx = result->jit.empty() ? 0 : call_idx;  // AOT calls share one module
+  *byte_code_idx =
+      result->jit.empty() ? 0 : call_idx;  // AOT calls share one module
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus AmdGetCompiledResultHandle(LiteRtCompiledResult result, LiteRtParamIndex idx,
+LiteRtStatus AmdGetCompiledResultHandle(LiteRtCompiledResult result,
+                                        LiteRtParamIndex idx,
                                         LiteRtJitExecutable* handle) {
   if (!result || !handle) return kLiteRtStatusErrorInvalidArgument;
   if (result->jit.empty()) {
@@ -348,10 +392,11 @@ const LiteRtCompilerPluginInterface_V1 kAmdCompilerPluginInterfaceV1 = {
 }  // namespace
 
 extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtCompilerPluginQueryInterface(
-    LiteRtCompilerPluginInterfaceId interface_id, LiteRtApiVersion litert_runtime_version,
-    LiteRtInterface* out_interface) {
+    LiteRtCompilerPluginInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
   if (!out_interface) return kLiteRtStatusErrorInvalidArgument;
-  if (litert_runtime_version.major >= 1 && interface_id == kLiteRtCompilerPluginInterfaceBasic) {
+  if (litert_runtime_version.major >= 1 &&
+      interface_id == kLiteRtCompilerPluginInterfaceBasic) {
     *out_interface = &kAmdCompilerPluginInterfaceV1;
     return kLiteRtStatusOk;
   }

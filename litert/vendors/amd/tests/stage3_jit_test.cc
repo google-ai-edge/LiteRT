@@ -1,9 +1,11 @@
-// Stage 3 - On-device JIT (BUILD_YOUR_OWN_BACKEND.md sec. 1, 6 and 8, step 3; JIT_COMPILATION.md).
+// Stage 3 - On-device JIT (BUILD_YOUR_OWN_BACKEND.md sec. 1, 6 and 8, step 3;
+// JIT_COMPILATION.md).
 //
-// The plugin is configured through an "amd_options" opaque TOML payload (`jit = true`) and keeps
-// the compiled MIGraphX programs in memory. Dispatch receives them as
-// kLiteRtDispatchExecutableTypeJitHandle with no serialization step. Runs on Linux with the
-// bundled mock MIGraphX or, with --migraphx_lib=system, real ROCm.
+// The plugin is configured through an "amd_options" opaque TOML payload (`jit =
+// true`) and keeps the compiled MIGraphX programs in memory. Dispatch receives
+// them as kLiteRtDispatchExecutableTypeJitHandle with no serialization step.
+// Runs on Linux with the bundled mock MIGraphX or, with --migraphx_lib=system,
+// real ROCm.
 
 #include <atomic>
 #include <string>
@@ -24,18 +26,21 @@ struct Compiled {
   std::unique_ptr<LiteRtOptionsT> options;
 };
 
-// Runs partition + outline + compile with `toml` as the "amd_options" payload ("" = no options).
-Compiled Compile(const LiteRtCompilerPluginInterface_V1* p, const Config& cfg, TestModel& model,
-                 const std::string& toml) {
+// Runs partition + outline + compile with `toml` as the "amd_options" payload
+// ("" = no options).
+Compiled Compile(const LiteRtCompilerPluginInterface_V1* p, const Config& cfg,
+                 TestModel& model, const std::string& toml) {
   Compiled c;
   if (!toml.empty()) c.options = fake::MakeOptions(toml);
-  REQUIRE_OK(p->create_compiler_plugin(fake::CompilerContext(), &c.plugin, nullptr, c.options.get()));
+  REQUIRE_OK(p->create_compiler_plugin(fake::CompilerContext(), &c.plugin,
+                                       nullptr, c.options.get()));
   LiteRtOpListT list;
-  REQUIRE_OK(p->compiler_plugin_partition(c.plugin, cfg.soc_model.c_str(), &model.graph, &list));
+  REQUIRE_OK(p->compiler_plugin_partition(c.plugin, cfg.soc_model.c_str(),
+                                          &model.graph, &list));
   c.partitions = fake::ExtractPartitions(model.graph, list.ops);
   REQUIRE(c.partitions->subgraphs.size() == 2);
-  REQUIRE_OK(p->compiler_plugin_compile(c.plugin, cfg.soc_model.c_str(), c.partitions.get(),
-                                        &c.result));
+  REQUIRE_OK(p->compiler_plugin_compile(c.plugin, cfg.soc_model.c_str(),
+                                        c.partitions.get(), &c.result));
   return c;
 }
 
@@ -45,7 +50,8 @@ void Destroy(const LiteRtCompilerPluginInterface_V1* p, Compiled& c) {
   c = Compiled{};
 }
 
-LiteRtJitExecutable Handle(const LiteRtCompilerPluginInterface_V1* p, const Compiled& c, int i) {
+LiteRtJitExecutable Handle(const LiteRtCompilerPluginInterface_V1* p,
+                           const Compiled& c, int i) {
   LiteRtJitExecutable h = nullptr;
   REQUIRE_OK(p->get_compiled_result_handle(c.result, i, &h));
   return h;
@@ -84,16 +90,21 @@ int main(int argc, char** argv) {
   LiteRtParamIndex num_calls = 0, num_modules = 0;
   REQUIRE_OK(p->get_num_compiled_result_calls(jit.result, &num_calls));
   REQUIRE_OK(p->get_compiled_result_num_byte_code(jit.result, &num_modules));
-  CHECK(num_calls == 2 && num_modules == 2);  // bytecode is still produced, like the example plugin
+  CHECK(num_calls == 2 &&
+        num_modules ==
+            2);  // bytecode is still produced, like the example plugin
   LiteRtJitExecutable oob = nullptr;
-  CHECK_STATUS(p->get_compiled_result_handle(jit.result, 2, &oob), kLiteRtStatusErrorIndexOOB);
+  CHECK_STATUS(p->get_compiled_result_handle(jit.result, 2, &oob),
+               kLiteRtStatusErrorIndexOOB);
 
   // Dispatch runs the live programs directly.
   std::vector<float> got;
-  REQUIRE_OK(RunPipeline(d, kJit, JitMem(h0), JitMem(h1), x0, x1, &got, /*runs=*/3));
+  REQUIRE_OK(
+      RunPipeline(d, kJit, JitMem(h0), JitMem(h1), x0, x1, &got, /*runs=*/3));
   CHECK(AllClose(got, expected));
 
-  // Several invocation contexts share one JIT program; runs must be serialized and correct.
+  // Several invocation contexts share one JIT program; runs must be serialized
+  // and correct.
   std::atomic<int> bad{0};
   std::vector<std::thread> workers;
   for (int t = 0; t < 4; ++t) {
@@ -103,7 +114,8 @@ int main(int argc, char** argv) {
       const std::vector<float> want = ReferenceModel(a, b);
       for (int i = 0; i < 25; ++i) {
         std::vector<float> out;
-        if (RunPipeline(d, kJit, JitMem(h0), JitMem(h1), a, b, &out) != kLiteRtStatusOk ||
+        if (RunPipeline(d, kJit, JitMem(h0), JitMem(h1), a, b, &out) !=
+                kLiteRtStatusOk ||
             !AllClose(out, want)) {
           bad.fetch_add(1);
         }
@@ -113,24 +125,31 @@ int main(int argc, char** argv) {
   for (std::thread& w : workers) w.join();
   CHECK(bad.load() == 0);
 
-  // Invalid handles and arities must be rejected without touching the memory behind them.
+  // Invalid handles and arities must be rejected without touching the memory
+  // behind them.
   alignas(8) static const unsigned char kZeros[256] = {};
-  const std::vector<LiteRtRankedTensorType> ty = {fake::FloatType({kRows, kCols}),
-                                                  fake::FloatType({kRows, kCols})};
-  const std::vector<LiteRtRankedTensorType> ty_out = {fake::FloatType({kRows, kCols})};
-  CHECK_STATUS(RunDispatch(d, kJit, LiteRtMemBuffer{-1, kZeros, 0, 0, 0}, ty, ty_out, {x0, x1},
-                           nullptr),
+  const std::vector<LiteRtRankedTensorType> ty = {
+      fake::FloatType({kRows, kCols}), fake::FloatType({kRows, kCols})};
+  const std::vector<LiteRtRankedTensorType> ty_out = {
+      fake::FloatType({kRows, kCols})};
+  CHECK_STATUS(RunDispatch(d, kJit, LiteRtMemBuffer{-1, kZeros, 0, 0, 0}, ty,
+                           ty_out, {x0, x1}, nullptr),
                kLiteRtStatusErrorInvalidArgument);  // bad magic
-  CHECK_STATUS(RunDispatch(d, kJit, LiteRtMemBuffer{-1, nullptr, 0, 0, 0}, ty, ty_out, {x0, x1},
-                           nullptr),
+  CHECK_STATUS(RunDispatch(d, kJit, LiteRtMemBuffer{-1, nullptr, 0, 0, 0}, ty,
+                           ty_out, {x0, x1}, nullptr),
                kLiteRtStatusErrorInvalidArgument);  // null handle
-  CHECK_STATUS(RunDispatch(d, kJit, JitMem(h0), {ty[0]}, ty_out, {x0}, nullptr),
-               kLiteRtStatusErrorInvalidArgument);  // handle has 2 inputs, caller says 1
-  CHECK_STATUS(RunDispatch(d, kJit, JitMem(h0), ty, {ty_out[0], ty_out[0]}, {x0, x1}, nullptr),
-               kLiteRtStatusErrorInvalidArgument);  // handle has 1 output, caller says 2
+  CHECK_STATUS(
+      RunDispatch(d, kJit, JitMem(h0), {ty[0]}, ty_out, {x0}, nullptr),
+      kLiteRtStatusErrorInvalidArgument);  // handle has 2 inputs, caller says 1
+  CHECK_STATUS(
+      RunDispatch(d, kJit, JitMem(h0), ty, {ty_out[0], ty_out[0]}, {x0, x1},
+                  nullptr),
+      kLiteRtStatusErrorInvalidArgument);  // handle has 1 output, caller says 2
 
-  // The compiled result owns the programs and may only be released after all users are gone.
+  // The compiled result owns the programs and may only be released after all
+  // users are gone.
   Destroy(p, jit);
-  if (cfg.using_mock) CHECK(MockLiveHandles(cfg) == 0);  // no MIGraphX handle leaked
+  if (cfg.using_mock)
+    CHECK(MockLiveHandles(cfg) == 0);  // no MIGraphX handle leaked
   return Finish("stage3_jit");
 }

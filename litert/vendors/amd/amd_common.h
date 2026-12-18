@@ -14,17 +14,19 @@
 #include "litert/c/litert_model_types.h"
 #include "litert/vendors/amd/amd_bytecode.h"
 
-#define AMD_LOG(...)                            \
-  do {                                          \
+#define AMD_LOG(...)                                   \
+  do {                                                 \
     std::fprintf(stderr, "[amd-litert] " __VA_ARGS__); \
-    std::fputc('\n', stderr);                   \
+    std::fputc('\n', stderr);                          \
   } while (0)
 
 namespace amd {
 
 inline constexpr char kVendorId[] = "AMD";
-inline constexpr char kSocModelGpu[] = "AmdGpu";  // MIGraphX "gpu" target (ROCm)
-inline constexpr char kSocModelRef[] = "AmdRef";  // MIGraphX "ref" target (CPU reference)
+inline constexpr char kSocModelGpu[] =
+    "AmdGpu";  // MIGraphX "gpu" target (ROCm)
+inline constexpr char kSocModelRef[] =
+    "AmdRef";  // MIGraphX "ref" target (CPU reference)
 inline constexpr char kOptionsPayloadId[] = "amd_options";
 
 // bionic has no secure_getenv.
@@ -36,21 +38,24 @@ inline const char* GetEnv(const char* name) {
 #endif
 }
 
-// Target used when the host passes no SoC model (a JIT compile): $AMD_MIGRAPHX_TARGET = "gpu" or
-// "ref" (CPU reference, for machines without a GPU), default "gpu".
+// Target used when the host passes no SoC model (a JIT compile):
+// $AMD_MIGRAPHX_TARGET = "gpu" or "ref" (CPU reference, for machines without a
+// GPU), default "gpu".
 inline const char* DefaultMigraphxTarget() {
   const char* env = GetEnv("AMD_MIGRAPHX_TARGET");
   return env && std::strcmp(env, "ref") == 0 ? "ref" : "gpu";
 }
 
-// Returns the MIGraphX target name for a LiteRT SoC model, or nullptr if unknown.
+// Returns the MIGraphX target name for a LiteRT SoC model, or nullptr if
+// unknown.
 inline const char* MigraphxTarget(std::string_view soc_model) {
   if (soc_model == kSocModelGpu) return "gpu";
   if (soc_model == kSocModelRef) return "ref";
   return nullptr;
 }
 
-// Returns 0 for element types this backend does not support, and for the sub-byte types.
+// Returns 0 for element types this backend does not support, and for the
+// sub-byte types.
 inline size_t ElementByteSize(LiteRtElementType type) {
   switch (type) {
     case kLiteRtElementTypeBool:
@@ -77,13 +82,14 @@ inline size_t ElementByteSize(LiteRtElementType type) {
   }
 }
 
-// int4 and uint4 are packed two to a byte, the first element in the low nibble (TFLite's layout,
-// and what MIGraphX's unpack_int4 reads).
+// int4 and uint4 are packed two to a byte, the first element in the low nibble
+// (TFLite's layout, and what MIGraphX's unpack_int4 reads).
 inline bool IsSubByteType(LiteRtElementType type) {
   return type == kLiteRtElementTypeInt4 || type == kLiteRtElementTypeUInt4;
 }
 
-// Number of elements of a statically shaped tensor; false if rank is dynamic or too large.
+// Number of elements of a statically shaped tensor; false if rank is dynamic or
+// too large.
 inline bool NumElements(const LiteRtRankedTensorType& type, size_t* out) {
   const int rank = static_cast<int>(type.layout.rank);
   if (rank > LITERT_TENSOR_MAX_RANK) return false;
@@ -109,8 +115,9 @@ inline bool PackedByteSize(const LiteRtRankedTensorType& type, size_t* out) {
   return true;
 }
 
-// Handle passed from the compiler plugin to Dispatch for kLiteRtDispatchExecutableTypeJitHandle.
-// Both libraries are built from this tree, so they share this layout. The plugin owns it.
+// Handle passed from the compiler plugin to Dispatch for
+// kLiteRtDispatchExecutableTypeJitHandle. Both libraries are built from this
+// tree, so they share this layout. The plugin owns it.
 inline constexpr uint32_t kJitMagic = 0x314A4D41;  // "AMJ1"
 struct JitProgram {
   uint32_t magic = kJitMagic;
@@ -118,9 +125,11 @@ struct JitProgram {
   uint32_t num_outputs = 0;
   void* program = nullptr;  // compiled migraphx_program_t
   std::string target;
-  std::vector<uint32_t> weights;          // module weight indices bound to parameters "w<i>"
-  const DecodedModule* module = nullptr;  // owned by the compiled result; holds the weight bytes
-  std::mutex run_mutex;                   // a MIGraphX program is not safe to run concurrently
+  std::vector<uint32_t>
+      weights;  // module weight indices bound to parameters "w<i>"
+  const DecodedModule* module =
+      nullptr;           // owned by the compiled result; holds the weight bytes
+  std::mutex run_mutex;  // a MIGraphX program is not safe to run concurrently
 };
 
 }  // namespace amd

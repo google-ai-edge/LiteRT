@@ -2,10 +2,10 @@
 
 #include "litert/vendors/amd/amd_bytecode.h"
 
+#include <gtest/gtest.h>
+
 #include <cstring>
 #include <string>
-
-#include <gtest/gtest.h>
 
 namespace amd {
 namespace {
@@ -28,13 +28,15 @@ TEST(AmdBytecodeTest, RoundTripsAProgramWithoutWeights) {
 }
 
 TEST(AmdBytecodeTest, EqualWeightsAreStoredOnce) {
-  const std::string a(1000, 'a'), a_copy(1000, 'a'), b(1000, 'b'), shorter(999, 'a');
+  const std::string a(1000, 'a'), a_copy(1000, 'a'), b(1000, 'b'),
+      shorter(999, 'a');
   ModuleBuilder builder;
   const uint32_t ia = builder.AddWeight(a.data(), a.size());
   const uint32_t ib = builder.AddWeight(b.data(), b.size());
   EXPECT_EQ(builder.AddWeight(a_copy.data(), a_copy.size()), ia);
   EXPECT_NE(ib, ia);
-  EXPECT_NE(builder.AddWeight(shorter.data(), shorter.size()), ia);  // same bytes, other size
+  EXPECT_NE(builder.AddWeight(shorter.data(), shorter.size()),
+            ia);  // same bytes, other size
   builder.AddProgram("decode", "ref", 1, 1, {ia, ib}, "p0");
   builder.AddProgram("prefill", "ref", 1, 1, {ia}, "p1");
   const std::string bytes = builder.Build();
