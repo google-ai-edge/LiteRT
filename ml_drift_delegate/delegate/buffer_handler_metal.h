@@ -46,6 +46,8 @@ LiteRtStatus LiteRtLockMetalMemory(HwMemoryInfoPtr hw_memory_info,
                                    void** host_memory_ptr);
 LiteRtStatus LiteRtUnlockMetalMemory(HwMemoryInfoPtr hw_memory_info);
 LiteRtStatus LiteRtClearMetalMemory(HwMemoryInfoPtr hw_memory_info);
+LiteRtStatus LiteRtCopyMetalMemory(HwMemoryInfoPtr dst_memory_info,
+                                   HwMemoryInfoPtr src_memory_info);
 
 // Import an existing Metal memory buffer. This function creates the
 // HwMemoryInfo wrapper but does NOT take ownership or destroy the handle. The

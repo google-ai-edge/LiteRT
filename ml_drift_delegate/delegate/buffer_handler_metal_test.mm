@@ -1629,4 +1629,233 @@
     XCTAssertEqual(LiteRtDestroyMetalMemory(memoryInfo), kLiteRtStatusOk);
   }
 }
+
+- (void)testCopyMetalMemoryBufferPackedAndTexture {
+  if (!_device) return;
+
+  auto verifyCopy = ^(LiteRtTensorBufferType bufferType, const LiteRtRankedTensorType& tensorType,
+                      const std::vector<float>& values) {
+    const size_t bytes = values.size() * sizeof(float);
+    HwMemoryInfoPtr src = nullptr;
+    HwMemoryInfoPtr dst = nullptr;
+    XCTAssertEqual(LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue,
+                                           &tensorType, bufferType, bytes, bytes, &src),
+                   kLiteRtStatusOk);
+    XCTAssertEqual(LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue,
+                                           &tensorType, bufferType, bytes, bytes, &dst),
+                   kLiteRtStatusOk);
+
+    void* mapped = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(src, kLiteRtTensorBufferLockModeWrite, &mapped),
+                   kLiteRtStatusOk);
+    std::memcpy(mapped, values.data(), bytes);
+    XCTAssertEqual(LiteRtUnlockMetalMemory(src), kLiteRtStatusOk);
+
+    XCTAssertEqual(LiteRtCopyMetalMemory(dst, src), kLiteRtStatusOk);
+
+    mapped = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(dst, kLiteRtTensorBufferLockModeRead, &mapped),
+                   kLiteRtStatusOk);
+    XCTAssertEqual(std::memcmp(mapped, values.data(), bytes), 0);
+    XCTAssertEqual(LiteRtUnlockMetalMemory(dst), kLiteRtStatusOk);
+
+    XCTAssertEqual(LiteRtDestroyMetalMemory(src), kLiteRtStatusOk);
+    XCTAssertEqual(LiteRtDestroyMetalMemory(dst), kLiteRtStatusOk);
+  };
+
+  LiteRtRankedTensorType tensorType1D = {};
+  tensorType1D.element_type = kLiteRtElementTypeFloat32;
+  tensorType1D.layout.rank = 1;
+  tensorType1D.layout.dimensions[0] = 4;
+  tensorType1D.layout.has_strides = false;
+  const std::vector<float> vals4 = {1.25f, -2.5f, 3.75f, 42.0f};
+  verifyCopy(kLiteRtTensorBufferTypeMetalBuffer, tensorType1D, vals4);
+  verifyCopy(kLiteRtTensorBufferTypeMetalBufferFp16, tensorType1D, vals4);
+  verifyCopy(kLiteRtTensorBufferTypeMetalBufferPacked, tensorType1D, vals4);
+
+  LiteRtRankedTensorType tensorType4D = {};
+  tensorType4D.element_type = kLiteRtElementTypeFloat32;
+  tensorType4D.layout.rank = 4;
+  tensorType4D.layout.dimensions[0] = 1;
+  tensorType4D.layout.dimensions[1] = 2;
+  tensorType4D.layout.dimensions[2] = 2;
+  tensorType4D.layout.dimensions[3] = 4;
+  tensorType4D.layout.has_strides = false;
+  std::vector<float> vals16(16);
+  for (int i = 0; i < 16; ++i) {
+    vals16[i] = static_cast<float>(i + 1) * 0.5f;
+  }
+  verifyCopy(kLiteRtTensorBufferTypeMetalTexture, tensorType4D, vals16);
+  verifyCopy(kLiteRtTensorBufferTypeMetalTextureFp16, tensorType4D, vals16);
+}
+
+- (void)testCopyMetalMemoryValidationAndDistinctSourceQueue {
+  if (!_device) return;
+
+  LiteRtRankedTensorType tensorType = {};
+  tensorType.element_type = kLiteRtElementTypeFloat32;
+  tensorType.layout.rank = 1;
+  tensorType.layout.dimensions[0] = 4;
+  tensorType.layout.has_strides = false;
+  const size_t bytes = 4 * sizeof(float);
+
+  // Strided tensors must be rejected as Unsupported.
+  LiteRtRankedTensorType stridedType = tensorType;
+  stridedType.layout.has_strides = true;
+  stridedType.layout.strides[0] = 1;
+  HwMemoryInfoPtr stridedSrc = nullptr;
+  HwMemoryInfoPtr stridedDst = nullptr;
+  XCTAssertEqual(
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &stridedType,
+                              kLiteRtTensorBufferTypeMetalBuffer, bytes, bytes, &stridedSrc),
+      kLiteRtStatusOk);
+  XCTAssertEqual(
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &stridedType,
+                              kLiteRtTensorBufferTypeMetalBuffer, bytes, bytes, &stridedDst),
+      kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtCopyMetalMemory(stridedDst, stridedSrc), kLiteRtStatusErrorUnsupported);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(stridedSrc), kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(stridedDst), kLiteRtStatusOk);
+
+  // Buffer-type mismatch returns Unsupported.
+  HwMemoryInfoPtr bufMem = nullptr;
+  HwMemoryInfoPtr packedMem = nullptr;
+  XCTAssertEqual(
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                              kLiteRtTensorBufferTypeMetalBuffer, bytes, bytes, &bufMem),
+      kLiteRtStatusOk);
+  XCTAssertEqual(
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                              kLiteRtTensorBufferTypeMetalBufferPacked, bytes, bytes, &packedMem),
+      kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtCopyMetalMemory(packedMem, bufMem), kLiteRtStatusErrorUnsupported);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(bufMem), kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(packedMem), kLiteRtStatusOk);
+
+  // Element-type mismatch on equal-byte packed buffers returns InvalidArgument.
+  LiteRtRankedTensorType int32Type = tensorType;
+  int32Type.element_type = kLiteRtElementTypeInt32;
+  HwMemoryInfoPtr f32Packed = nullptr;
+  HwMemoryInfoPtr i32Packed = nullptr;
+  XCTAssertEqual(
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                              kLiteRtTensorBufferTypeMetalBufferPacked, bytes, bytes, &f32Packed),
+      kLiteRtStatusOk);
+  XCTAssertEqual(
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &int32Type,
+                              kLiteRtTensorBufferTypeMetalBufferPacked, bytes, bytes, &i32Packed),
+      kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtCopyMetalMemory(i32Packed, f32Packed), kLiteRtStatusErrorInvalidArgument);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(f32Packed), kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(i32Packed), kLiteRtStatusOk);
+
+  // Distinct source command queue is drained before blitting to destination.
+  id<MTLCommandQueue> srcQueue = [_device newCommandQueue];
+  XCTAssertNotNil(srcQueue);
+  constexpr NSUInteger kLargeCount = 1024 * 1024;
+  const size_t largeBytes = kLargeCount * sizeof(uint32_t);
+  LiteRtRankedTensorType largeType = {};
+  largeType.element_type = kLiteRtElementTypeInt32;
+  largeType.layout.rank = 1;
+  largeType.layout.dimensions[0] = static_cast<int32_t>(kLargeCount);
+  largeType.layout.has_strides = false;
+
+  id<MTLBuffer> rawSrc = [_device newBufferWithLength:largeBytes
+                                              options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> rawDst = [_device newBufferWithLength:largeBytes
+                                              options:MTLResourceStorageModeShared];
+  XCTAssertNotNil(rawSrc);
+  XCTAssertNotNil(rawDst);
+  std::memset([rawDst contents], 0, largeBytes);
+
+  HwMemoryInfoPtr crossQueueSrc = nullptr;
+  HwMemoryInfoPtr crossQueueDst = nullptr;
+  XCTAssertEqual(
+      LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)srcQueue, &largeType,
+                              kLiteRtTensorBufferTypeMetalBufferPacked, (__bridge void*)rawSrc,
+                              largeBytes, largeBytes, &crossQueueSrc),
+      kLiteRtStatusOk);
+  XCTAssertEqual(
+      LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &largeType,
+                              kLiteRtTensorBufferTypeMetalBufferPacked, (__bridge void*)rawDst,
+                              largeBytes, largeBytes, &crossQueueDst),
+      kLiteRtStatusOk);
+
+  id<MTLCommandBuffer> fillCmd = [srcQueue commandBuffer];
+  id<MTLBlitCommandEncoder> fillEnc = [fillCmd blitCommandEncoder];
+  [fillEnc fillBuffer:rawSrc range:NSMakeRange(0, largeBytes) value:0x5A];
+  [fillEnc endEncoding];
+  [fillCmd commit];
+
+  XCTAssertEqual(LiteRtCopyMetalMemory(crossQueueDst, crossQueueSrc), kLiteRtStatusOk);
+  const uint8_t* dstBytes = static_cast<const uint8_t*>([rawDst contents]);
+  XCTAssertEqual(dstBytes[0], 0x5A);
+  XCTAssertEqual(dstBytes[largeBytes / 2], 0x5A);
+  XCTAssertEqual(dstBytes[largeBytes - 1], 0x5A);
+
+  XCTAssertEqual(LiteRtDestroyMetalMemory(crossQueueSrc), kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(crossQueueDst), kLiteRtStatusOk);
+
+  // Imported textures violating blit preconditions (mipmapLevelCount != 1,
+  // MTLTextureTypeCube) are rejected as Unsupported.
+  LiteRtRankedTensorType texType = {};
+  texType.element_type = kLiteRtElementTypeFloat32;
+  texType.layout.rank = 4;
+  texType.layout.dimensions[0] = 1;
+  texType.layout.dimensions[1] = 2;
+  texType.layout.dimensions[2] = 2;
+  texType.layout.dimensions[3] = 4;
+  texType.layout.has_strides = false;
+  const size_t texBytes = 16 * sizeof(float);
+
+  MTLTextureDescriptor* mipDesc = [[MTLTextureDescriptor alloc] init];
+  mipDesc.textureType = MTLTextureType2D;
+  mipDesc.pixelFormat = MTLPixelFormatRGBA32Float;
+  mipDesc.width = 2;
+  mipDesc.height = 2;
+  mipDesc.mipmapLevelCount = 2;
+  mipDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  mipDesc.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> mipSrcTex = [_device newTextureWithDescriptor:mipDesc];
+  id<MTLTexture> mipDstTex = [_device newTextureWithDescriptor:mipDesc];
+  XCTAssertNotNil(mipSrcTex);
+  XCTAssertNotNil(mipDstTex);
+  HwMemoryInfoPtr mipSrc = nullptr;
+  HwMemoryInfoPtr mipDst = nullptr;
+  XCTAssertEqual(LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue,
+                                         &texType, kLiteRtTensorBufferTypeMetalTexture,
+                                         (__bridge void*)mipSrcTex, texBytes, texBytes, &mipSrc),
+                 kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue,
+                                         &texType, kLiteRtTensorBufferTypeMetalTexture,
+                                         (__bridge void*)mipDstTex, texBytes, texBytes, &mipDst),
+                 kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtCopyMetalMemory(mipDst, mipSrc), kLiteRtStatusErrorUnsupported);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(mipSrc), kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(mipDst), kLiteRtStatusOk);
+
+  MTLTextureDescriptor* cubeDesc =
+      [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                            size:2
+                                                       mipmapped:NO];
+  cubeDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  cubeDesc.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> cubeSrcTex = [_device newTextureWithDescriptor:cubeDesc];
+  id<MTLTexture> cubeDstTex = [_device newTextureWithDescriptor:cubeDesc];
+  XCTAssertNotNil(cubeSrcTex);
+  XCTAssertNotNil(cubeDstTex);
+  HwMemoryInfoPtr cubeSrc = nullptr;
+  HwMemoryInfoPtr cubeDst = nullptr;
+  XCTAssertEqual(LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue,
+                                         &texType, kLiteRtTensorBufferTypeMetalTexture,
+                                         (__bridge void*)cubeSrcTex, texBytes, texBytes, &cubeSrc),
+                 kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue,
+                                         &texType, kLiteRtTensorBufferTypeMetalTexture,
+                                         (__bridge void*)cubeDstTex, texBytes, texBytes, &cubeDst),
+                 kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtCopyMetalMemory(cubeDst, cubeSrc), kLiteRtStatusErrorUnsupported);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(cubeSrc), kLiteRtStatusOk);
+  XCTAssertEqual(LiteRtDestroyMetalMemory(cubeDst), kLiteRtStatusOk);
+}
 @end
