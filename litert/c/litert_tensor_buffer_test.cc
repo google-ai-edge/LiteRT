@@ -40,6 +40,7 @@
 
 #if LITERT_HAS_WEBGPU_SUPPORT
 #include "ml_drift/webgpu/environment.h"  // from @ml_drift
+#include "ml_drift/webgpu/webgpu_headers.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/buffer_handler_webgpu.h"
 #endif  // LITERT_HAS_WEBGPU_SUPPORT
 
@@ -777,6 +778,136 @@ TEST(TensorBuffer, WebGpu) {
 
   LiteRtDestroyTensorBuffer(tensor_buffer);
   LiteRtDestroyEnvironment(env);
+}
+
+TEST(TensorBuffer, WebGpuCopyMemory) {
+#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+  GTEST_SKIP() << "GPU tests are not supported In msan or tsan";
+#endif
+
+  ml_drift::webgpu::Environment wgpu_env;
+  LITERT_ASSERT_OK(wgpu_env.Initialize());
+  void* device = wgpu_env.device().Get();
+  void* queue = wgpu_env.queue().Get();
+
+  struct ScopedWebGpuMem {
+    HwMemoryInfoPtr ptr = nullptr;
+    ~ScopedWebGpuMem() {
+      if (ptr != nullptr) {
+        EXPECT_EQ(LiteRtDestroyWebGpuMemory(ptr), kLiteRtStatusOk);
+      }
+    }
+  };
+
+  auto verify_copy = [&](LiteRtTensorBufferType buf_type,
+                         const LiteRtRankedTensorType& type,
+                         const std::vector<float>& values) {
+    const size_t bytes = values.size() * sizeof(float);
+    ScopedWebGpuMem src;
+    ScopedWebGpuMem dst;
+    ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &type, buf_type, bytes,
+                                       bytes, &src.ptr),
+              kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &type, buf_type, bytes,
+                                       bytes, &dst.ptr),
+              kLiteRtStatusOk);
+
+    void* mapped = nullptr;
+    ASSERT_EQ(LiteRtLockWebGpuMemory(src.ptr, kLiteRtTensorBufferLockModeWrite,
+                                     &mapped),
+              kLiteRtStatusOk);
+    std::memcpy(mapped, values.data(), bytes);
+    ASSERT_EQ(LiteRtUnlockWebGpuMemory(src.ptr), kLiteRtStatusOk);
+
+    ASSERT_EQ(LiteRtCopyWebGpuMemory(dst.ptr, src.ptr), kLiteRtStatusOk);
+
+    mapped = nullptr;
+    ASSERT_EQ(LiteRtLockWebGpuMemory(dst.ptr, kLiteRtTensorBufferLockModeRead,
+                                     &mapped),
+              kLiteRtStatusOk);
+    EXPECT_EQ(std::memcmp(mapped, values.data(), bytes), 0);
+    ASSERT_EQ(LiteRtUnlockWebGpuMemory(dst.ptr), kLiteRtStatusOk);
+  };
+
+  const std::vector<float> vals4 = {10.0f, 20.0f, 30.0f, 40.0f};
+  verify_copy(kLiteRtTensorBufferTypeWebGpuBuffer, kTensorType, vals4);
+  verify_copy(kLiteRtTensorBufferTypeWebGpuBufferFp16, kTensorType, vals4);
+  verify_copy(kLiteRtTensorBufferTypeWebGpuBufferPacked, kTensorType, vals4);
+
+  constexpr int32_t kTexDims[] = {1, 2, 2, 4};
+  const LiteRtRankedTensorType tex_type = {kLiteRtElementTypeFloat32,
+                                           litert::BuildLayout(kTexDims)};
+  std::vector<float> vals16(16);
+  for (int i = 0; i < 16; ++i) {
+    vals16[i] = static_cast<float>(i + 1) * 0.5f;
+  }
+  verify_copy(kLiteRtTensorBufferTypeWebGpuTexture, tex_type, vals16);
+  verify_copy(kLiteRtTensorBufferTypeWebGpuTextureFp16, tex_type, vals16);
+
+  // Strided tensor rejected as Unsupported.
+  LiteRtRankedTensorType strided_type = kTensorType;
+  strided_type.layout.has_strides = true;
+  strided_type.layout.strides[0] = 1;
+  ScopedWebGpuMem strided_src;
+  ScopedWebGpuMem strided_dst;
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &strided_type,
+                                     kLiteRtTensorBufferTypeWebGpuBuffer,
+                                     sizeof(kTensorData), sizeof(kTensorData),
+                                     &strided_src.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &strided_type,
+                                     kLiteRtTensorBufferTypeWebGpuBuffer,
+                                     sizeof(kTensorData), sizeof(kTensorData),
+                                     &strided_dst.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyWebGpuMemory(strided_dst.ptr, strided_src.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Missing CopySrc/CopyDst usage on imported buffers returns Unsupported.
+  wgpu::BufferDescriptor no_copy_src_desc = {};
+  no_copy_src_desc.size = 64;
+  no_copy_src_desc.usage =
+      wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+  wgpu::Buffer raw_no_copy_src =
+      wgpu_env.device().CreateBuffer(&no_copy_src_desc);
+  wgpu::BufferDescriptor no_copy_dst_desc = {};
+  no_copy_dst_desc.size = 64;
+  no_copy_dst_desc.usage =
+      wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
+  wgpu::Buffer raw_no_copy_dst =
+      wgpu_env.device().CreateBuffer(&no_copy_dst_desc);
+  ScopedWebGpuMem imp_src;
+  ScopedWebGpuMem imp_dst;
+  ASSERT_EQ(LiteRtImportWebGpuMemory(device, queue, &kTensorType,
+                                     kLiteRtTensorBufferTypeWebGpuBufferPacked,
+                                     raw_no_copy_src.Get(), 64,
+                                     sizeof(kTensorData), &imp_src.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtImportWebGpuMemory(device, queue, &kTensorType,
+                                     kLiteRtTensorBufferTypeWebGpuBufferPacked,
+                                     raw_no_copy_dst.Get(), 64,
+                                     sizeof(kTensorData), &imp_dst.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyWebGpuMemory(imp_dst.ptr, imp_src.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Cross-device copy returns Unsupported.
+  ml_drift::webgpu::Environment other_wgpu_env;
+  LITERT_ASSERT_OK(other_wgpu_env.Initialize());
+  ScopedWebGpuMem dev1_buf;
+  ScopedWebGpuMem dev2_buf;
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &kTensorType,
+                                     kLiteRtTensorBufferTypeWebGpuBuffer,
+                                     sizeof(kTensorData), sizeof(kTensorData),
+                                     &dev1_buf.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(
+                other_wgpu_env.device().Get(), other_wgpu_env.queue().Get(),
+                &kTensorType, kLiteRtTensorBufferTypeWebGpuBuffer,
+                sizeof(kTensorData), sizeof(kTensorData), &dev2_buf.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyWebGpuMemory(dev2_buf.ptr, dev1_buf.ptr),
+            kLiteRtStatusErrorUnsupported);
 }
 #endif  // LITERT_HAS_WEBGPU_SUPPORT
 
