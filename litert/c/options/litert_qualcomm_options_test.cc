@@ -657,6 +657,24 @@ TEST(LiteRtQualcommOptionsTest, CustomOpPackageRoundTrip) {
   LrtDestroyQualcommOptions(qualcomm_options);
 }
 
+TEST(LiteRtQualcommOptionsTest, CustomOpOverrideOps) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetCustomOpOverrideOps(
+      qualcomm_options, "Softmax,Conv2d"));
+
+  const char* op_types = nullptr;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetCustomOpOverrideOps(qualcomm_options, &op_types));
+  EXPECT_STREQ(op_types, "Softmax,Conv2d");
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetCustomOpOverrideOps(), "Softmax,Conv2d");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
 TEST(QualcommOptionsTest, CppWrapper) {
   auto options = QualcommOptions::Create();
   ASSERT_TRUE(options);

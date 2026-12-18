@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "absl/strings/str_split.h"  // from @com_google_absl
+
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_element_type.h"
@@ -175,8 +177,18 @@ inline LiteRtStatus InitQnnOptions(
   qnn_options.SetCustomOpPackage(
       custom_op_package.name, custom_op_package.interface_provider,
       custom_op_package.compile_package_path,
-      custom_op_package.dispatch_package_path, custom_op_package.target,
-      custom_op_package.op_type);
+      custom_op_package.dispatch_package_path, custom_op_package.target);
+  {
+    const auto override_ops_str = qualcomm_options.GetCustomOpOverrideOps();
+    if (!override_ops_str.empty()) {
+      absl::flat_hash_set<std::string> op_types;
+      for (absl::string_view name :
+           absl::StrSplit(override_ops_str, ',', absl::SkipEmpty())) {
+        op_types.insert(std::string(name));
+      }
+      qnn_options.SetCustomOpOverrideOpTypes(std::move(op_types));
+    }
+  }
   qnn_options.SetLpaiTarget(
       static_cast<::qnn::LpaiTarget>(qualcomm_options.GetLpaiTarget()));
   qnn_options.SetLpaiFps(qualcomm_options.GetLpaiFps());

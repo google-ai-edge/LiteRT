@@ -740,18 +740,26 @@ void Options::SetCustomOpPackage(absl::string_view name,
                                  absl::string_view interface_provider,
                                  absl::string_view compile_package_path,
                                  absl::string_view dispatch_package_path,
-                                 absl::string_view target,
-                                 absl::string_view op_type) {
+                                 absl::string_view target) {
   custom_op_package_.name = name;
   custom_op_package_.interface_provider = interface_provider;
   custom_op_package_.compile_package_path = compile_package_path;
   custom_op_package_.dispatch_package_path = dispatch_package_path;
   custom_op_package_.target = target;
-  custom_op_package_.op_type = op_type;
 }
 
 const CustomOpPackage& Options::GetCustomOpPackage() const {
   return custom_op_package_;
+}
+
+void Options::SetCustomOpOverrideOpTypes(
+    absl::flat_hash_set<std::string> op_types) {
+  custom_op_override_op_types_ = std::move(op_types);
+}
+
+const absl::flat_hash_set<std::string>&
+Options::GetCustomOpOverrideOpTypes() const {
+  return custom_op_override_op_types_;
 }
 
 void Options::SetLpaiTarget(LpaiTarget lpai_target) {
@@ -852,7 +860,8 @@ std::string Options::Dump() const {
   field(4, "compile_package_path", custom_op_package_.compile_package_path);
   field(4, "dispatch_package_path", custom_op_package_.dispatch_package_path);
   field(4, "target", custom_op_package_.target);
-  field(4, "op_type", custom_op_package_.op_type);
+  field(2, "CustomOpOverrideOpTypes",
+        absl::StrJoin(custom_op_override_op_types_, ","));
   field(4, "GraphTransform", graph_transform_);
 
   // --- HTP ---

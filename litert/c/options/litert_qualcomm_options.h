@@ -502,17 +502,19 @@ LiteRtStatus LrtQualcommOptionsGetSchematicDir(LrtQualcommOptions options,
 LiteRtStatus LrtQualcommOptionsSetCustomOpPackage(
     LrtQualcommOptions options, const char* name,
     const char* interface_provider, const char* compile_package_path,
-    const char* dispatch_package_path, const char* target,
-    const char* op_type);
+    const char* dispatch_package_path, const char* target);
 
 LiteRtStatus LrtQualcommOptionsGetCustomOpPackage(
     LrtQualcommOptions options, const char** name,
     const char** interface_provider, const char** compile_package_path,
-    const char** dispatch_package_path, const char** target,
-    const char** op_type);
+    const char** dispatch_package_path, const char** target);
 
-LiteRtStatus LrtQualcommOptionsGetCustomOpPackageOpType(
-    LrtQualcommOptions options, const char** op_type);
+// Comma-separated TFLite op types to redirect through the custom op package.
+LiteRtStatus LrtQualcommOptionsSetCustomOpOverrideOps(
+    LrtQualcommOptions options, const char* op_types);
+
+LiteRtStatus LrtQualcommOptionsGetCustomOpOverrideOps(
+    LrtQualcommOptions options, const char** op_types);
 
 // LPAI OPTIONS ////////////////////////////////////////////////////////////////
 

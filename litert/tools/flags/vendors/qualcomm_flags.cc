@@ -940,8 +940,6 @@ ABSL_FLAG(
     "Custom op package settings as key:value pairs separated by ';'. "
     "Required keys: name, interface_provider, compile_package_path, "
     "dispatch_package_path, target. "
-    "Optional key: op_type — TFLite op name (e.g., 'Softmax') to intercept "
-    "and route through the custom package instead of the built-in builder. "
     "target MUST match the chosen QNN backend (e.g., 'HTP' for the HTP "
     "backend, 'GPU' for the GPU backend). "
     "For compiler plugin, name/interface_provider/compile_package_path are "
@@ -949,10 +947,13 @@ ABSL_FLAG(
     "dispatch_package_path/target are used. Example: "
     "\"name:TestPackage;interface_provider:Provider;compile_package_path:"
     "libQnnTestPackage.so;dispatch_package_path:"
-    "libQnnTestPackage.so;target:HTP;\" "
-    "To override a built-in op: "
-    "\"op_type:Softmax;name:SoftmaxUdoPackage;compile_package_path:"
-    "libSoftmaxUdo.so;\"");
+    "libQnnTestPackage.so;target:HTP;\"");
+
+ABSL_FLAG(std::string, qualcomm_custom_op_override_ops, "",
+          "Comma-separated TFLite op names to redirect through the custom op "
+          "package instead of the built-in Qualcomm compiler builder (e.g. "
+          "'Softmax,Conv2d,Concatenation'). Requires "
+          "--qualcomm_custom_op_package to be set.");
 
 namespace litert::qualcomm {
 
@@ -990,8 +991,6 @@ bool AbslParseFlag(absl::string_view text,
         options->dispatch_package_path = value;
       } else if (key == "target") {
         options->target = value;
-      } else if (key == "op_type") {
-        options->op_type = value;
       } else {
         *error = "Unsupported key in custom op package flag.";
         return false;
@@ -1013,9 +1012,6 @@ std::string AbslUnparseFlag(QualcommOptions::CustomOpPackage options) {
   append_pair("compile_package_path", options.compile_package_path);
   append_pair("dispatch_package_path", options.dispatch_package_path);
   append_pair("target", options.target);
-  if (!options.op_type.empty()) {
-    append_pair("op_type", options.op_type);
-  }
   return value;
 }
 
@@ -1156,6 +1152,12 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
   const auto custom_op_package =
       absl::GetFlag(FLAGS_qualcomm_custom_op_package);
   LITERT_RETURN_IF_ERROR(opts.SetCustomOpPackage(custom_op_package));
+
+  const std::string override_ops =
+      absl::GetFlag(FLAGS_qualcomm_custom_op_override_ops);
+  if (!override_ops.empty()) {
+    LITERT_RETURN_IF_ERROR(opts.SetCustomOpOverrideOps(override_ops));
+  }
 
   const auto lpai_target = absl::GetFlag(FLAGS_qualcomm_lpai_target);
   opts.SetLpaiTarget(lpai_target);
