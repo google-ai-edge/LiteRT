@@ -2443,16 +2443,22 @@ bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
     if (*present) *v = i != 0;
     return *present;
   };
+  // The exports keep bf16 around the composites (casts to bf16 before and after). The lowering
+  // computes in fp32: Lower widens the inputs and narrows the results to their declared types.
   auto fp32_in = [&](size_t i) {
     LiteRtElementType t;
-    return AddDataInput(ctx, op, i, false, kTypeFloat, p, &t) && t == f32 && !p->in_q.back().present();
+    return AddDataInput(ctx, op, i, false, kTypeFloat | kTypeBf16, p, &t) && !p->in_q.back().present();
+  };
+  auto real_out = [&](size_t i) {
+    const LiteRtElementType t = p->out_types[i];
+    return t == f32 || t == kLiteRtElementTypeFloat16 || t == kLiteRtElementTypeBFloat16;
   };
   const std::string& n = p->attrs;
   if (n == "odml.rms_norm") {
     double eps = 1e-6;
     rval("epsilon", &eps);
     if (!(eps > 0) || !LoadOutputs(ctx, op, 2, 2, false, p) || p->outputs.size() != 1 || !fp32_in(0) ||
-        !fp32_in(1) || p->out_types[0] != f32 || p->in[0] != p->out || p->in[0].empty() ||
+        !fp32_in(1) || !real_out(0) || p->in[0] != p->out || p->in[0].empty() ||
         p->in[1].empty() || p->in[1].back() != p->in[0].back() || !Broadcastable(p->in[1], p->out)) {
       return false;
     }
@@ -2462,7 +2468,7 @@ bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
   if (n == "odml.swiglu") {
     int64_t gate = 0;
     if (!ival("gate_size", &gate) || gate < 1 || !LoadOutputs(ctx, op, 1, 1, false, p) ||
-        p->outputs.size() != 1 || !fp32_in(0) || p->out_types[0] != f32 || p->in[0].size() != p->out.size()) {
+        p->outputs.size() != 1 || !fp32_in(0) || !real_out(0) || p->in[0].size() != p->out.size()) {
       return false;
     }
     for (size_t i = 0; i + 1 < p->out.size(); ++i) {
@@ -2478,16 +2484,24 @@ bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
     flag("use_silu", &seen, &silu);
     int64_t taps = 0;
     const bool have_taps = ival("conv_L_cache", &taps);
-    // The gated form and a bias / valid-token input are a different formula; leave them inlined.
-    if (gated || !LoadOutputs(ctx, op, 3, 3, false, p) || p->outputs.size() != 2 || !fp32_in(0) ||
-        !fp32_in(1) || !fp32_in(2)) {
+    // The gated form is a different formula; leave it inlined. A prefill chunk passes x [B, T, C]
+    // and the number of valid tokens (int32 [1]): the new state is then the last taps - 1 values
+    // of the state followed by those valid tokens.
+    LiteRtParamIndex n_in = 0;
+    if (gated || !LoadOutputs(ctx, op, 3, 4, false, p) || p->outputs.size() != 2 || !fp32_in(0) ||
+        !fp32_in(1) || !fp32_in(2) || ctx->get_num_op_inputs(op, &n_in) != kLiteRtStatusOk) {
+      return false;
+    }
+    LiteRtElementType valid_t;
+    p->has_valid_len = n_in == 4;
+    if (p->has_valid_len && (!AddDataInput(ctx, op, 3, false, kTypeInt32, p, &valid_t) || p->in[3] != Dims{1})) {
       return false;
     }
     const Dims &x = p->in[0], &state = p->in[1], &w = p->in[2];
-    if (x.size() != 3 || state.size() != 3 || w.size() != 3 || x[1] != 1 || x[0] != state[0] ||
+    if (x.size() != 3 || state.size() != 3 || w.size() != 3 || x[1] < 1 || x[0] != state[0] ||
         x[2] != state[2] || x[2] != w[2] || (w[0] != x[0] && w[0] != 1) || w[1] < 2 || w[1] > 8 ||
-        state[1] != w[1] - 1 || (have_taps && taps != w[1]) || p->out_types[0] != f32 ||
-        p->out_types[1] != f32 || p->outs[0] != x || p->outs[1] != state) {
+        state[1] != w[1] - 1 || (have_taps && taps != w[1]) || !real_out(0) || !real_out(1) ||
+        p->outs[0] != x || p->outs[1] != state) {
       return false;
     }
     p->groups = w[1];
@@ -2530,7 +2544,7 @@ bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
     int64_t cache_size = 0, head = 0;
     const bool have_cache = ival("cache_size", &cache_size), have_head = ival("head_size", &head);
     if (!matches(kc, p->ts[0], ku, p->ts[2]) || !matches(vc, p->ts[1], vu, p->ts[3]) ||
-        p->in[5] != Dims{4} || p->in[6] != Dims{4} || p->out_types[0] != f32 || p->out_types[1] != f32 ||
+        p->in[5] != Dims{4} || p->in[6] != Dims{4} || !real_out(0) || !real_out(1) ||
         p->outs[0] != kc || p->outs[1] != vc || (have_cache && (cache_size != kc[p->ts[0]] || cache_size != vc[p->ts[1]])) ||
         (have_head && (head != kc[p->ts[0] == 2 ? 3 : 2] || head != vc[p->ts[1] == 3 ? 2 : 3]))) {
       return false;
@@ -2555,12 +2569,18 @@ bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
     const Dims &q = p->in[0], &k = p->in[1], &v = p->in[2], &mask = p->in[3];
     if (q.size() != 4 || k.size() != 4 || v.size() != 4 || q[0] != k[0] || k[0] != v[0] || q[3] != k[3] ||
         k[1] < 1 || q[1] % k[1] != 0 || k[2] != v[3] || v[2] != q[3] || v[1] != k[1] ||
-        p->out_types[0] != f32 || p->out != q) {
+        !real_out(0) || p->out != q) {
       return false;
     }
     const int64_t groups = q[1] / k[1], packed = groups * q[2];
     const Dims logits = {q[0], k[1], packed, k[2]};
-    if (mask.size() != 4 || !Broadcastable(mask, logits)) return false;
+    // A mask over the T query rows ([B, 1, T, S]) is repeated for the query heads of a kv head,
+    // which are stacked on the row axis: row g * T + t is head g of row t.
+    const bool per_row = mask.size() == 4 && groups > 1 && q[2] > 1 && mask[2] == q[2];
+    if (mask.size() != 4 ||
+        !Broadcastable(per_row ? Dims{mask[0], mask[1], packed, mask[3]} : mask, logits)) {
+      return false;
+    }
     p->heads = q[1];
     p->kv_heads = k[1];
     p->head_dim = q[3];
@@ -2604,7 +2624,7 @@ bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
       return d == Dims{h} || (d.size() == 1 && d[0] == h) || Broadcastable(d, Dims{b, nseq, h});
     };
     if (!vec(p->in[2]) || !vec(p->in[3]) || !Broadcastable(p->in[4], Dims{dv}) ||
-        p->out_types[0] != f32 || p->out_types[1] != f32 || p->outs[0] != Dims{b, nseq, value_dim} ||
+        !real_out(0) || !real_out(1) || p->outs[0] != Dims{b, nseq, value_dim} ||
         p->outs[1] != state) {
       return false;
     }
@@ -2641,7 +2661,7 @@ bool PlanComposite(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
     }
     LiteRtElementType pos_t;
     if (!fp32_in(0) || !AddDataInput(ctx, op, 1, false, kTypeInt32 | kTypeFloat, p, &pos_t) || !fp32_in(2) ||
-        !fp32_in(3) || p->out_types[0] != f32 || p->out_types[1] != f32 || p->out_types[2] != f32) {
+        !fp32_in(3) || !real_out(0) || !real_out(1) || !real_out(2)) {
       return false;
     }
     const Dims& x = p->in[0];
@@ -3161,6 +3181,31 @@ class Builder {
       return std::vector<CHandle>{
           Emit("mul", "", {silu(Cut(in[0], axis, 0, p.groups)), Cut(in[0], axis, p.groups, p.groups * 2)})};
     }
+    if (n == "odml.short_conv_step" && (p.in[0][1] > 1 || p.has_valid_len)) {
+      // A chunk of T tokens: y[t] = sum over taps of w[i] * ext[t + i] for ext = [state; x], then
+      // the new state is the taps - 1 values of ext that follow the valid tokens.
+      const int64_t b = p.in[0][0], t = p.in[0][1], c = p.in[0][2], k = p.groups;
+      const Dims full = {b, t, c}, tap = {p.in[2][0], 1, c};
+      CHandle ext = Emit("concat", "{axis: 1}", {in[1], in[0]});
+      CHandle acc = nullptr;
+      for (int64_t i = 0; i < k; ++i) {
+        CHandle term = Emit("mul", "", {Cut(ext, 1, i, i + t), Broadcast(Cut(in[2], 1, i, i + 1), tap, full)});
+        acc = acc ? Emit("add", "", {acc, term}) : term;
+      }
+      CHandle nxt = nullptr;
+      if (p.has_valid_len) {
+        std::vector<int32_t> offsets(static_cast<size_t>(k - 1));
+        std::iota(offsets.begin(), offsets.end(), 0);
+        const Dims taps = {k - 1};
+        CHandle index = Emit("add", "", {Broadcast(in[3], {1}, taps), IntLiteral(offsets, taps)});
+        index = Emit("min", "", {Emit("max", "", {index, IntLiteral(std::vector<int32_t>(offsets.size(), 0), taps)}),
+                                 IntLiteral(std::vector<int32_t>(offsets.size(), static_cast<int32_t>(t + k - 2)), taps)});
+        nxt = Emit("gather", "{axis: 1}", {ext, Emit("contiguous", "", {index})});
+      } else {
+        nxt = Cut(ext, 1, t, t + k - 1);
+      }
+      return {p.l2 ? silu(acc) : acc, nxt};
+    }
     if (n == "odml.short_conv_step") {
       const int64_t b = p.in[0][0], c = p.in[0][2], k = p.groups;
       const Dims one = {b, 1, c}, tap = {p.in[2][0], 1, c};
@@ -3196,7 +3241,14 @@ class Builder {
       const int64_t packed = (hq / hkv) * t;
       const Dims qdims = {b, hkv, packed, d}, logits = {b, hkv, packed, s};
       CHandle scores = Emit("dot", "", {Reshape(in[0], qdims), Transpose(in[1], {0, 1, 3, 2})});
-      CHandle mask = Broadcast(in[3], p.in[3], logits);
+      CHandle mask_in = in[3];
+      Dims md = p.in[3];
+      if (md[2] != 1 && md[2] != packed) {  // [B, 1, T, S]: repeated for the stacked query heads
+        const Dims split = {md[0], md[1], 1, t, md[3]}, tiled = {md[0], md[1], hq / hkv, t, md[3]};
+        md = {md[0], md[1], packed, md[3]};
+        mask_in = Reshape(Emit("contiguous", "", {Broadcast(Reshape(mask_in, split), split, tiled)}), md);
+      }
+      CHandle mask = Broadcast(mask_in, md, logits);
       CHandle filled = p.in_types[3] == kLiteRtElementTypeBool
                            ? Emit("where", "", {mask, scores, Constant(-10000.0, f32, logits)})
                            : Emit("add", "", {scores, mask});
@@ -3533,7 +3585,22 @@ class Builder {
       }
       case Kind::kSpaceBatch: y = SpaceBatch(p, in[0]); break;
       case Kind::kGatedDelta: ys = GatedDelta(p, in); break;
-      case Kind::kComposite: ys = Composite(p, in); break;
+      case Kind::kComposite: {
+        // The formulas run in fp32; bf16 and fp16 operands are widened and the results narrowed.
+        std::vector<CHandle> wide = in;
+        for (size_t i = 0; i < wide.size() && i < p.in_types.size(); ++i) {
+          const LiteRtElementType t = p.in_types[i];
+          if (t == kLiteRtElementTypeBFloat16 || t == kLiteRtElementTypeFloat16) {
+            wide[i] = Convert(in[i], kLiteRtElementTypeFloat32);
+            if (!wide[i]) return false;
+          }
+        }
+        ys = Composite(p, wide);
+        for (size_t i = 0; i < ys.size() && i < p.out_types.size(); ++i) {
+          ys[i] = Cast(ys[i], kLiteRtElementTypeFloat32, p.out_types[i]);
+        }
+        break;
+      }
       case Kind::kTrilInv: y = TrilInv(p, in[0]); break;
       case Kind::kBroadcastArgs: y = BroadcastArgs(p, in); break;
       case Kind::kAtan2: y = Atan2(p, in); break;

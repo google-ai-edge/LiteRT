@@ -3440,6 +3440,79 @@ void CaseComposites(const Backend& b) {
     ExpectAll("composite short_conv_step", b, g, {xv, sv, wv},
               {{silu(conv[0]), silu(conv[1])}, {sv[2], sv[3], xv[0], xv[1]}}, 1e-5f, 2e-4f);
   }
+  {  // bf16 around the composite, as the exports have it: widened in, narrowed out
+    LiteRtSubgraphT g;
+    LiteRtTensor x = TypedInput(g, kLiteRtElementTypeBFloat16, {1, 1, 4});
+    LiteRtTensor y = fake::AddTypedTensor(g, kLiteRtElementTypeBFloat16, {1, 1, 2});
+    AddComposite(g, "odml.swiglu", FlexAttrs({FInt("gate_size", 2)}), {x}, {y});
+    g.outputs = {y};
+    const Floats xv = {0.5f, -1.f, 2.f, 3.f};
+    Expect("composite swiglu bf16", b, g, {Wire(kLiteRtElementTypeBFloat16, xv)},
+           {silu(xv[0]) * xv[2], silu(xv[1]) * xv[3]}, 2e-2f, 2e-2f);
+  }
+  {  // a prefill chunk: T tokens and the number of valid ones (the new state ends at the last valid)
+    LiteRtSubgraphT g;
+    const int t = 3, c = 2, k = 3;
+    LiteRtTensor x = Input(g, {1, t, c}), st = Input(g, {1, k - 1, c}), w = Input(g, {1, k, c});
+    LiteRtTensor n = TypedInput(g, kI32, {1});
+    LiteRtTensor y = fake::AddTensor(g, {1, t, c}), ns = fake::AddTensor(g, {1, k - 1, c});
+    AddComposite(g, "odml.short_conv_step",
+                 FlexAttrs({FInt("conv_L_cache", k), FBool("is_gated", false), FBool("use_silu", true)}),
+                 {x, st, w, n}, {y, ns});
+    g.outputs = {y, ns};
+    const Floats xv = Random(t * c, 21, -1.f, 1.f), sv = Random((k - 1) * c, 22, -1.f, 1.f), wv = Random(k * c, 23, -1.f, 1.f);
+    Floats ext = sv;
+    ext.insert(ext.end(), xv.begin(), xv.end());  // rows: state, then x
+    Floats yw(t * c);
+    for (int r = 0; r < t; ++r)
+      for (int ch = 0; ch < c; ++ch) {
+        float acc = 0;
+        for (int i = 0; i < k; ++i) acc += ext[(r + i) * c + ch] * wv[i * c + ch];
+        yw[r * c + ch] = silu(acc);
+      }
+    for (int valid : {t, 2, 0}) {
+      Floats nsw;
+      for (int i = 0; i < k - 1; ++i)
+        for (int ch = 0; ch < c; ++ch) nsw.push_back(ext[(valid + i) * c + ch]);
+      Floats ywv = yw;  // tokens after the valid ones still produce outputs; only the state stops
+      ExpectAll("composite short_conv_step chunk", b, g, {xv, sv, wv, Wire(kI32, {static_cast<float>(valid)})},
+                {ywv, nsw}, 1e-5f, 2e-4f);
+    }
+  }
+  {  // two query rows over stacked heads: the [1, 1, T, S] mask is repeated for each head
+    LiteRtSubgraphT g;
+    const int t = 2, s = 3, d = 4, heads = 2;
+    LiteRtTensor q = Input(g, {1, heads, t, d}), k = Input(g, {1, 1, s, d}), v = Input(g, {1, 1, d, s});
+    LiteRtTensor mask = TypedInput(g, kBool, {1, 1, t, s}), param = TypedInput(g, kI32, {2});
+    LiteRtTensor y = fake::AddTensor(g, {1, heads, t, d});
+    AddComposite(g, "odml.sdpa_transposed", FlexAttrs({FInt("k_ts_idx", 2), FInt("v_ts_idx", 3), FBool("is_causal", true)}),
+                 {q, k, v, mask, param}, {y});
+    g.outputs = {y};
+    const Floats qv = Random(heads * t * d, 31, -1.f, 1.f), kv = Random(s * d, 32, -0.5f, 0.5f), vv = Random(d * s, 33, -0.5f, 0.5f);
+    const float maskv[t][s] = {{1, 0, 0}, {1, 1, 0}};
+    Floats want(heads * t * d);
+    for (int h = 0; h < heads; ++h)
+      for (int r = 0; r < t; ++r) {
+        float row[s], mx = -1e30f, sum = 0;
+        for (int j = 0; j < s; ++j) {
+          float dot = 0;
+          for (int e = 0; e < d; ++e) dot += qv[(h * t + r) * d + e] * kv[j * d + e];
+          row[j] = maskv[r][j] ? dot : -10000.f;
+          mx = std::max(mx, row[j]);
+        }
+        for (float& x : row) {
+          x = std::exp(x - mx);
+          sum += x;
+        }
+        for (int e = 0; e < d; ++e) {
+          float acc = 0;
+          for (int j = 0; j < s; ++j) acc += row[j] / sum * vv[e * s + j];
+          want[(h * t + r) * d + e] = acc;
+        }
+      }
+    Expect("composite sdpa_transposed rows", b, g, {qv, kv, vv, Wire(kBool, {1, 0, 0, 1, 1, 0}), Wire(kI32, {0, 1})}, want,
+           1e-4f, 1e-4f);
+  }
   {
     LiteRtSubgraphT g;
     LiteRtTensor ku = Input(g, {1, 1, 1, 2}), vu = Input(g, {1, 1, 1, 2}), rt = TypedInput(g, kI32, {1, 1, 1, 2});
