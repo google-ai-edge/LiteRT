@@ -336,7 +336,7 @@ def litert_define_ats(
                 if resolved_models.cns_models:
                     if platform == "macos":
                         fail("mode = 'aot' on macOS does not yet support CNS extra_models.")
-                    aot_models_dir = "/data/local/tmp/runfiles/user/tmp/litert_aot_models"
+                    aot_models_dir = None if platform == "windows" else "/data/local/tmp/runfiles/user/tmp/litert_aot_models"
                     aot_extra_models = _filter_cns_models(resolved_models.cns_models, effective_dont_register)
                     aot_data = resolved_models.data
                     aot_local_suffix = None
@@ -361,9 +361,9 @@ def litert_define_ats(
                         tags = hidden_test_tags() + compile_only_tags,
                     )
                     aot_extra_models = []
-                    aot_local_suffix = ""
+                    aot_local_suffix = None if platform == "windows" else ""
                     runtime_aot_models = False
-                    if platform == "macos":
+                    if platform in ("macos", "windows"):
                         aot_models_dir = None
                         aot_models = ":" + aot_models_target
                         aot_data = resolved_models.data
@@ -371,13 +371,13 @@ def litert_define_ats(
                         aot_models_dir = device_rlocation(":" + aot_models_target)
                         aot_data = resolved_models.data + [":" + aot_models_target]
 
-                if platform == "macos":
-                    init_aot_run_args = []
-                else:
-                    init_aot_run_args = [
+                init_aot_run_args = []
+                if platform != "macos":
+                    init_aot_run_args.append(
                         "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b, platform = platform)),
-                        "--aot_models_dir=\"{}\"".format(aot_models_dir),
-                    ]
+                    )
+                if aot_models_dir != None:
+                    init_aot_run_args.append("--aot_models_dir=\"{}\"".format(aot_models_dir))
                 if platform not in ("macos", "windows") and resolved_models.device_paths:
                     init_aot_run_args.append("--extra_models={}".format(",".join(resolved_models.device_paths)))
 
