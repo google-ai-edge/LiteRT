@@ -53,6 +53,12 @@ namespace tflite {
 class MutableOpResolver;
 }  // namespace tflite
 
+// The layout of this struct is compiled into client SDKs that are already
+// released, so it is part of the client/runtime ABI. Do not reorder, remove or
+// resize existing fields. Add new fields at the end only, and update the
+// expected offsets in options_test.cc in the same change.
+//
+// LINT.IfChange(layout)
 struct LiteRtOptionsT {
   struct CustomOpOption {
     std::string op_name;
@@ -126,5 +132,6 @@ struct LiteRtOptionsT {
   // default builtin op resolver (when available).
   std::optional<OpResolverCallbacks> op_resolver_callbacks;
 };
+// LINT.ThenChange(options_test.cc)
 
 #endif  // ODML_LITERT_LITERT_CORE_COMPILATION_OPTIONS_H_
