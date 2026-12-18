@@ -40,6 +40,8 @@ LiteRtStatus LiteRtLockOpenClMemory(HwMemoryInfoPtr hw_memory_info,
                                     void** host_memory_ptr);
 LiteRtStatus LiteRtUnlockOpenClMemory(HwMemoryInfoPtr hw_memory_info);
 LiteRtStatus LiteRtClearOpenClMemory(HwMemoryInfoPtr hw_memory_info);
+LiteRtStatus LiteRtCopyOpenClMemory(HwMemoryInfoPtr dst_memory_info,
+                                    HwMemoryInfoPtr src_memory_info);
 LiteRtStatus LiteRtImportOpenClMemory(LiteRtGpuDeviceId device_id,
                                       LiteRtGpuQueueId queue_id,
                                       const LiteRtRankedTensorType* tensor_type,

@@ -1125,5 +1125,329 @@ TEST_F(BufferHandlerOpenClTest, TestOpenClBufferPackedMapFlags) {
   EXPECT_EQ(state.call_count, 3);
 }
 
+TEST_F(BufferHandlerOpenClTest, TestCopyOpenClMemory) {
+  LiteRtRankedTensorType tensor_type{};
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+  tensor_type.layout.rank = 1;
+  tensor_type.layout.dimensions[0] = 4;
+  tensor_type.layout.has_strides = false;
+
+  const size_t bytes = 4 * sizeof(float);
+  HwMemoryInfoPtr src_info = nullptr;
+  HwMemoryInfoPtr dst_info = nullptr;
+  absl::Cleanup cleanup = [&] {
+    if (dst_info != nullptr) {
+      EXPECT_EQ(LiteRtDestroyOpenClMemory(dst_info), kLiteRtStatusOk);
+    }
+    if (src_info != nullptr) {
+      EXPECT_EQ(LiteRtDestroyOpenClMemory(src_info), kLiteRtStatusOk);
+    }
+  };
+  ASSERT_EQ(LiteRtCreateOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &tensor_type,
+                kLiteRtTensorBufferTypeOpenClBuffer, bytes, bytes, &src_info),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &tensor_type,
+                kLiteRtTensorBufferTypeOpenClBuffer, bytes, bytes, &dst_info),
+            kLiteRtStatusOk);
+
+  void* host_memory = nullptr;
+  ASSERT_EQ(LiteRtLockOpenClMemory(src_info, kLiteRtTensorBufferLockModeWrite,
+                                   &host_memory),
+            kLiteRtStatusOk);
+  float* src_floats = static_cast<float*>(host_memory);
+  for (int i = 0; i < 4; ++i) {
+    src_floats[i] = static_cast<float>(i) + 1.5f;
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(src_info), kLiteRtStatusOk);
+
+  ASSERT_EQ(LiteRtCopyOpenClMemory(dst_info, src_info), kLiteRtStatusOk);
+
+  host_memory = nullptr;
+  ASSERT_EQ(LiteRtLockOpenClMemory(dst_info, kLiteRtTensorBufferLockModeRead,
+                                   &host_memory),
+            kLiteRtStatusOk);
+  const float* dst_floats = static_cast<const float*>(host_memory);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NEAR(dst_floats[i], static_cast<float>(i) + 1.5f, 0.0001f);
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(dst_info), kLiteRtStatusOk);
+}
+
+TEST_F(BufferHandlerOpenClTest, TestCopyOpenClBufferPackedAndTypeMismatch) {
+  LiteRtRankedTensorType tensor_type{};
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+  tensor_type.layout.rank = 1;
+  tensor_type.layout.dimensions[0] = 4;
+  tensor_type.layout.has_strides = false;
+
+  const size_t bytes = 4 * sizeof(float);
+  HwMemoryInfoPtr src_packed = nullptr;
+  HwMemoryInfoPtr dst_packed = nullptr;
+  HwMemoryInfoPtr regular_buf = nullptr;
+  absl::Cleanup cleanup = [&] {
+    if (regular_buf != nullptr) {
+      EXPECT_EQ(LiteRtDestroyOpenClMemory(regular_buf), kLiteRtStatusOk);
+    }
+    if (dst_packed != nullptr) {
+      EXPECT_EQ(LiteRtDestroyOpenClMemory(dst_packed), kLiteRtStatusOk);
+    }
+    if (src_packed != nullptr) {
+      EXPECT_EQ(LiteRtDestroyOpenClMemory(src_packed), kLiteRtStatusOk);
+    }
+  };
+  ASSERT_EQ(
+      LiteRtCreateOpenClMemory(env_.context().context(), env_.queue()->queue(),
+                               &tensor_type,
+                               kLiteRtTensorBufferTypeOpenClBufferPacked, bytes,
+                               bytes, &src_packed),
+      kLiteRtStatusOk);
+  ASSERT_EQ(
+      LiteRtCreateOpenClMemory(env_.context().context(), env_.queue()->queue(),
+                               &tensor_type,
+                               kLiteRtTensorBufferTypeOpenClBufferPacked, bytes,
+                               bytes, &dst_packed),
+      kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &tensor_type,
+                kLiteRtTensorBufferTypeOpenClBuffer, bytes, bytes,
+                &regular_buf),
+            kLiteRtStatusOk);
+
+  void* host_memory = nullptr;
+  ASSERT_EQ(LiteRtLockOpenClMemory(src_packed, kLiteRtTensorBufferLockModeWrite,
+                                   &host_memory),
+            kLiteRtStatusOk);
+  float* src_floats = static_cast<float*>(host_memory);
+  for (int i = 0; i < 4; ++i) {
+    src_floats[i] = static_cast<float>(10 * (i + 1));
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(src_packed), kLiteRtStatusOk);
+
+  ASSERT_EQ(LiteRtCopyOpenClMemory(dst_packed, src_packed), kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyOpenClMemory(regular_buf, src_packed),
+            kLiteRtStatusErrorUnsupported);
+
+  host_memory = nullptr;
+  ASSERT_EQ(LiteRtLockOpenClMemory(dst_packed, kLiteRtTensorBufferLockModeRead,
+                                   &host_memory),
+            kLiteRtStatusOk);
+  const float* dst_floats = static_cast<const float*>(host_memory);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NEAR(dst_floats[i], static_cast<float>(10 * (i + 1)), 0.0001f);
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(dst_packed), kLiteRtStatusOk);
+}
+
+TEST_F(BufferHandlerOpenClTest, TestCopyOpenClTexture) {
+  LiteRtRankedTensorType tensor_type{};
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+  tensor_type.layout.rank = 4;
+  tensor_type.layout.dimensions[0] = 1;
+  tensor_type.layout.dimensions[1] = 2;
+  tensor_type.layout.dimensions[2] = 2;
+  tensor_type.layout.dimensions[3] = 4;
+  tensor_type.layout.has_strides = false;
+
+  const size_t bytes = 16 * sizeof(float);
+  HwMemoryInfoPtr src_tex = nullptr;
+  HwMemoryInfoPtr dst_tex = nullptr;
+  absl::Cleanup cleanup = [&] {
+    if (dst_tex != nullptr) {
+      EXPECT_EQ(LiteRtDestroyOpenClMemory(dst_tex), kLiteRtStatusOk);
+    }
+    if (src_tex != nullptr) {
+      EXPECT_EQ(LiteRtDestroyOpenClMemory(src_tex), kLiteRtStatusOk);
+    }
+  };
+  if (LiteRtCreateOpenClMemory(
+          env_.context().context(), env_.queue()->queue(), &tensor_type,
+          kLiteRtTensorBufferTypeOpenClTexture, bytes, bytes, &src_tex) !=
+      kLiteRtStatusOk) {
+    GTEST_SKIP() << "OpenCL float32 2D textures not supported on this device.";
+  }
+  ASSERT_EQ(LiteRtCreateOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &tensor_type,
+                kLiteRtTensorBufferTypeOpenClTexture, bytes, bytes, &dst_tex),
+            kLiteRtStatusOk);
+
+  void* host_memory = nullptr;
+  ASSERT_EQ(LiteRtLockOpenClMemory(src_tex, kLiteRtTensorBufferLockModeWrite,
+                                   &host_memory),
+            kLiteRtStatusOk);
+  float* src_floats = static_cast<float*>(host_memory);
+  for (int i = 0; i < 16; ++i) {
+    src_floats[i] = static_cast<float>(i) * 0.5f + 1.0f;
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(src_tex), kLiteRtStatusOk);
+
+  ASSERT_EQ(LiteRtCopyOpenClMemory(dst_tex, src_tex), kLiteRtStatusOk);
+
+  host_memory = nullptr;
+  ASSERT_EQ(LiteRtLockOpenClMemory(dst_tex, kLiteRtTensorBufferLockModeRead,
+                                   &host_memory),
+            kLiteRtStatusOk);
+  const float* dst_floats = static_cast<const float*>(host_memory);
+  for (int i = 0; i < 16; ++i) {
+    EXPECT_NEAR(dst_floats[i], static_cast<float>(i) * 0.5f + 1.0f, 0.0001f);
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(dst_tex), kLiteRtStatusOk);
+}
+
+TEST_F(BufferHandlerOpenClTest,
+       TestCopyOpenClValidationCrossContextQueuesAndImportedPacked) {
+  LiteRtRankedTensorType tensor_type{};
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+  tensor_type.layout.rank = 1;
+  tensor_type.layout.dimensions[0] = 4;
+  tensor_type.layout.has_strides = false;
+  const size_t bytes = 4 * sizeof(float);
+
+  // 1. Strided tensors must return Unsupported.
+  LiteRtRankedTensorType strided_type = tensor_type;
+  strided_type.layout.has_strides = true;
+  strided_type.layout.strides[0] = 1;
+  HwMemoryInfoPtr strided_src = nullptr;
+  HwMemoryInfoPtr strided_dst = nullptr;
+  HwMemoryInfoPtr int32_buf = nullptr;
+  HwMemoryInfoPtr normal_src = nullptr;
+  HwMemoryInfoPtr null_queue_dst = nullptr;
+  HwMemoryInfoPtr distinct_queue_dst = nullptr;
+  HwMemoryInfoPtr other_ctx_buf = nullptr;
+  HwMemoryInfoPtr imported_packed_src = nullptr;
+  HwMemoryInfoPtr imported_packed_dst = nullptr;
+  HwMemoryInfoPtr mismatched_packed_dst = nullptr;
+  absl::Cleanup cleanup = [&] {
+    for (HwMemoryInfoPtr ptr :
+         {mismatched_packed_dst, imported_packed_dst, imported_packed_src,
+          other_ctx_buf, distinct_queue_dst, null_queue_dst, normal_src,
+          int32_buf, strided_dst, strided_src}) {
+      if (ptr != nullptr) {
+        EXPECT_EQ(LiteRtDestroyOpenClMemory(ptr), kLiteRtStatusOk);
+      }
+    }
+  };
+
+  ASSERT_EQ(LiteRtCreateOpenClMemory(env_.context().context(),
+                                     env_.queue()->queue(), &strided_type,
+                                     kLiteRtTensorBufferTypeOpenClBuffer, bytes,
+                                     bytes, &strided_src),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateOpenClMemory(env_.context().context(),
+                                     env_.queue()->queue(), &strided_type,
+                                     kLiteRtTensorBufferTypeOpenClBuffer, bytes,
+                                     bytes, &strided_dst),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyOpenClMemory(strided_dst, strided_src),
+            kLiteRtStatusErrorUnsupported);
+
+  // 2. Logical dtype mismatch with equal padded byte size returns InvalidArg.
+  LiteRtRankedTensorType int32_type = tensor_type;
+  int32_type.element_type = kLiteRtElementTypeInt32;
+  ASSERT_EQ(LiteRtCreateOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &tensor_type,
+                kLiteRtTensorBufferTypeOpenClBuffer, bytes, bytes, &normal_src),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &int32_type,
+                kLiteRtTensorBufferTypeOpenClBuffer, bytes, bytes, &int32_buf),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyOpenClMemory(int32_buf, normal_src),
+            kLiteRtStatusErrorInvalidArgument);
+
+  // Write test values to normal_src for queue-fallback and distinct-queue
+  // tests.
+  void* host_memory = nullptr;
+  ASSERT_EQ(LiteRtLockOpenClMemory(normal_src, kLiteRtTensorBufferLockModeWrite,
+                                   &host_memory),
+            kLiteRtStatusOk);
+  for (int i = 0; i < 4; ++i) {
+    static_cast<float*>(host_memory)[i] = static_cast<float>(i + 1) * 3.0f;
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(normal_src), kLiteRtStatusOk);
+
+  // 3. Null destination queue falls back to source queue.
+  ASSERT_EQ(LiteRtCreateOpenClMemory(env_.context().context(),
+                                     /*queue_id=*/nullptr, &tensor_type,
+                                     kLiteRtTensorBufferTypeOpenClBuffer, bytes,
+                                     bytes, &null_queue_dst),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyOpenClMemory(null_queue_dst, normal_src),
+            kLiteRtStatusOk);
+
+  // 4. Distinct command queue drains source queue and copies cleanly.
+  ml_drift::cl::CLCommandQueue second_queue;
+  ASSERT_OK(ml_drift::cl::CreateCLCommandQueue(env_.device(), env_.context(),
+                                               &second_queue));
+  ASSERT_EQ(LiteRtCreateOpenClMemory(env_.context().context(),
+                                     second_queue.queue(), &tensor_type,
+                                     kLiteRtTensorBufferTypeOpenClBuffer, bytes,
+                                     bytes, &distinct_queue_dst),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCopyOpenClMemory(distinct_queue_dst, normal_src),
+            kLiteRtStatusOk);
+  host_memory = nullptr;
+  ASSERT_EQ(
+      LiteRtLockOpenClMemory(distinct_queue_dst,
+                             kLiteRtTensorBufferLockModeRead, &host_memory),
+      kLiteRtStatusOk);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NEAR(static_cast<const float*>(host_memory)[i],
+                static_cast<float>(i + 1) * 3.0f, 0.0001f);
+  }
+  ASSERT_EQ(LiteRtUnlockOpenClMemory(distinct_queue_dst), kLiteRtStatusOk);
+
+  // 5. Cross-context copy returns Unsupported.
+  ml_drift::cl::Environment other_env;
+  ASSERT_OK(ml_drift::cl::CreateEnvironment(&other_env));
+  ASSERT_EQ(LiteRtCreateOpenClMemory(other_env.context().context(),
+                                     other_env.queue()->queue(), &tensor_type,
+                                     kLiteRtTensorBufferTypeOpenClBuffer, bytes,
+                                     bytes, &other_ctx_buf),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyOpenClMemory(other_ctx_buf, normal_src),
+            kLiteRtStatusErrorUnsupported);
+
+  // 6. Imported packed buffers sized to exact `packed_bytes` (smaller than
+  // 4-channel-padded descriptor) copy `packed_bytes`, and mismatched
+  // `packed_bytes` is rejected.
+  ml_drift::cl::Buffer raw_src_buf;
+  ml_drift::cl::Buffer raw_dst_buf;
+  ASSERT_OK(ml_drift::cl::CreateReadWriteBuffer(bytes, &env_.context(),
+                                                &raw_src_buf));
+  ASSERT_OK(ml_drift::cl::CreateReadWriteBuffer(bytes, &env_.context(),
+                                                &raw_dst_buf));
+  ASSERT_EQ(LiteRtImportOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &tensor_type,
+                kLiteRtTensorBufferTypeOpenClBufferPacked,
+                raw_src_buf.GetMemoryPtr(), bytes, bytes, &imported_packed_src),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtImportOpenClMemory(
+                env_.context().context(), env_.queue()->queue(), &tensor_type,
+                kLiteRtTensorBufferTypeOpenClBufferPacked,
+                raw_dst_buf.GetMemoryPtr(), bytes, bytes, &imported_packed_dst),
+            kLiteRtStatusOk);
+  ASSERT_EQ(
+      LiteRtImportOpenClMemory(
+          env_.context().context(), env_.queue()->queue(), &tensor_type,
+          kLiteRtTensorBufferTypeOpenClBufferPacked, raw_dst_buf.GetMemoryPtr(),
+          bytes, bytes - sizeof(float), &mismatched_packed_dst),
+      kLiteRtStatusOk);
+
+  const std::array<float, 4> packed_vals = {2.0f, 4.0f, 6.0f, 8.0f};
+  ASSERT_OK(env_.queue()->EnqueueWriteBuffer(raw_src_buf.GetMemoryPtr(), bytes,
+                                             packed_vals.data()));
+  ASSERT_EQ(LiteRtCopyOpenClMemory(imported_packed_dst, imported_packed_src),
+            kLiteRtStatusOk);
+  std::array<float, 4> packed_out = {};
+  ASSERT_OK(env_.queue()->EnqueueReadBuffer(raw_dst_buf.GetMemoryPtr(), bytes,
+                                            packed_out.data()));
+  EXPECT_EQ(packed_out, packed_vals);
+
+  EXPECT_EQ(LiteRtCopyOpenClMemory(mismatched_packed_dst, imported_packed_src),
+            kLiteRtStatusErrorInvalidArgument);
+}
+
 }  // namespace
 }  // namespace litert

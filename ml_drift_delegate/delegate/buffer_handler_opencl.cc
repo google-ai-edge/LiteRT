@@ -44,6 +44,7 @@
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_custom_tensor_buffer.h"
+#include "litert/c/litert_layout.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/internal/litert_tensor_buffer_utils.h"
@@ -397,6 +398,191 @@ LiteRtStatus LiteRtClearOpenClMemory(HwMemoryInfoPtr hw_memory_info) {
       gpu_tensor.UploadDescriptorData(desc_with_data, &queue));
 
   return kLiteRtStatusOk;
+}
+
+namespace {
+
+bool HasSameRankedTensorType(const LiteRtRankedTensorType& a,
+                             const LiteRtRankedTensorType& b) {
+  if (a.element_type != b.element_type || a.layout.rank != b.layout.rank ||
+      a.layout.rank > LITERT_TENSOR_MAX_RANK) {
+    return false;
+  }
+  for (uint32_t i = 0; i < a.layout.rank; ++i) {
+    if (a.layout.dimensions[i] != b.layout.dimensions[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+LiteRtStatus LiteRtCopyOpenClMemory(HwMemoryInfoPtr dst_memory_info,
+                                    HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  auto* dst_info = static_cast<OpenClMemoryInfo*>(dst_memory_info);
+  auto* src_info = static_cast<OpenClMemoryInfo*>(src_memory_info);
+
+  if (dst_info->lock_state != LockState::kUnlocked ||
+      src_info->lock_state != LockState::kUnlocked) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+
+  if (dst_info->tensor_type.layout.has_strides ||
+      src_info->tensor_type.layout.has_strides) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  if (dst_info->buffer_type != src_info->buffer_type ||
+      dst_info->context != src_info->context) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  if (dst_info == src_info) {
+    return kLiteRtStatusOk;
+  }
+
+  if (!HasSameRankedTensorType(dst_info->tensor_type, src_info->tensor_type)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  const ::ml_drift::TensorDescriptor dst_desc =
+      dst_info->cl_tensor.GetDescriptor();
+  const ::ml_drift::TensorDescriptor src_desc =
+      src_info->cl_tensor.GetDescriptor();
+  if (dst_desc != src_desc ||
+      dst_desc.GetBHWDCShape() != src_desc.GetBHWDCShape()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  cl_command_queue queue_handle =
+      dst_info->command_queue != nullptr ? dst_info->command_queue
+                                           : src_info->command_queue;
+  if (queue_handle == nullptr || ::ml_drift::cl::clFinish == nullptr) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+
+  auto sync_source_queue = [&]() -> LiteRtStatus {
+    if (src_info->command_queue != nullptr &&
+        src_info->command_queue != queue_handle) {
+      const cl_int src_err =
+          CallOpenCl(::ml_drift::cl::clFinish, src_info->command_queue);
+      if (src_err != CL_SUCCESS) {
+        ABSL_LOG(ERROR) << "clFinish on OpenCL source queue failed with: "
+                        << src_err;
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+    }
+    return kLiteRtStatusOk;
+  };
+
+  auto copy_cl_buffer = [&](cl_mem src_mem, cl_mem dst_mem,
+                            size_t size_bytes) -> LiteRtStatus {
+    if (src_mem == nullptr || dst_mem == nullptr) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    if (size_bytes == 0 || src_mem == dst_mem) {
+      return sync_source_queue();
+    }
+    if (::ml_drift::cl::clEnqueueCopyBuffer == nullptr) {
+      ABSL_LOG(ERROR) << "clEnqueueCopyBuffer function pointer is null.";
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+    LITERT_RETURN_IF_ERROR(sync_source_queue());
+    const cl_int copy_err = CallOpenCl(
+        ::ml_drift::cl::clEnqueueCopyBuffer, queue_handle, src_mem, dst_mem,
+        /*src_offset=*/0, /*dst_offset=*/0, size_bytes, 0, nullptr, nullptr);
+    if (copy_err == CL_MEM_COPY_OVERLAP) {
+      return kLiteRtStatusErrorUnsupported;
+    }
+    if (copy_err != CL_SUCCESS) {
+      ABSL_LOG(ERROR) << "clEnqueueCopyBuffer failed with: " << copy_err;
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+    const cl_int finish_err =
+        CallOpenCl(::ml_drift::cl::clFinish, queue_handle);
+    if (finish_err != CL_SUCCESS) {
+      ABSL_LOG(ERROR) << "clFinish after clEnqueueCopyBuffer failed with: "
+                      << finish_err;
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+    return kLiteRtStatusOk;
+  };
+
+  if (dst_info->buffer_type == kLiteRtTensorBufferTypeOpenClBufferPacked) {
+    if (dst_info->packed_bytes != src_info->packed_bytes) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    return copy_cl_buffer(src_info->cl_tensor.GetMemoryPtr(),
+                          dst_info->cl_tensor.GetMemoryPtr(),
+                          dst_info->packed_bytes);
+  }
+
+  switch (dst_info->cl_tensor.GetStorageType()) {
+    case ::ml_drift::TensorStorageType::kBuffer:
+    case ::ml_drift::TensorStorageType::kImageBuffer: {
+      const uint64_t dst_bytes = dst_info->cl_tensor.GetMemorySizeInBytes();
+      const uint64_t src_bytes = src_info->cl_tensor.GetMemorySizeInBytes();
+      if (dst_bytes != src_bytes ||
+          dst_bytes > std::numeric_limits<size_t>::max()) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      return copy_cl_buffer(src_info->cl_tensor.GetMemoryPtrForWriting(),
+                            dst_info->cl_tensor.GetMemoryPtrForWriting(),
+                            static_cast<size_t>(dst_bytes));
+    }
+    case ::ml_drift::TensorStorageType::kTexture2D:
+    case ::ml_drift::TensorStorageType::kSingleTexture2D:
+    case ::ml_drift::TensorStorageType::kTexture3D:
+    case ::ml_drift::TensorStorageType::kTextureArray: {
+      if (dst_desc.GetStorageDims() != src_desc.GetStorageDims()) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      cl_mem src_mem = src_info->cl_tensor.GetMemoryPtr();
+      cl_mem dst_mem = dst_info->cl_tensor.GetMemoryPtr();
+      if (src_mem == nullptr || dst_mem == nullptr) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      const auto full_region = dst_desc.GetFullTensorRegion();
+      if (full_region.x < 0 || full_region.y < 0 || full_region.z < 0) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      size_t origin[3] = {0, 0, 0};
+      size_t region[3] = {static_cast<size_t>(full_region.x),
+                          static_cast<size_t>(full_region.y),
+                          static_cast<size_t>(full_region.z)};
+      if (src_mem == dst_mem || region[0] == 0 || region[1] == 0 ||
+          region[2] == 0) {
+        return sync_source_queue();
+      }
+      if (::ml_drift::cl::clEnqueueCopyImage == nullptr) {
+        ABSL_LOG(ERROR) << "clEnqueueCopyImage function pointer is null.";
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+      LITERT_RETURN_IF_ERROR(sync_source_queue());
+      const cl_int copy_err =
+          CallOpenCl(::ml_drift::cl::clEnqueueCopyImage, queue_handle, src_mem,
+                     dst_mem, origin, origin, region, 0, nullptr, nullptr);
+      if (copy_err != CL_SUCCESS) {
+        ABSL_LOG(ERROR) << "clEnqueueCopyImage failed with: " << copy_err;
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+      const cl_int finish_err =
+          CallOpenCl(::ml_drift::cl::clFinish, queue_handle);
+      if (finish_err != CL_SUCCESS) {
+        ABSL_LOG(ERROR) << "clFinish after clEnqueueCopyImage failed with: "
+                        << finish_err;
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+      return kLiteRtStatusOk;
+    }
+    default:
+      return kLiteRtStatusErrorUnsupported;
+  }
 }
 
 LiteRtStatus LiteRtCreateOpenClMemory(LiteRtGpuDeviceId device_id,
