@@ -170,9 +170,6 @@ config_setting(
         "@platforms//cpu:x86_64",
         "@platforms//os:macos",
     ],
-    values = {
-        "apple_platform_type": "macos",
-    },
     visibility = ["//visibility:public"],
 )
 
@@ -182,9 +179,6 @@ config_setting(
         "@platforms//cpu:aarch64",
         "@platforms//os:macos",
     ],
-    values = {
-        "apple_platform_type": "macos",
-    },
     visibility = ["//visibility:public"],
 )
 
