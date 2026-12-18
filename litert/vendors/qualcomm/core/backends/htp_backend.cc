@@ -26,7 +26,9 @@
 #include "QnnInterface.h"  // from @qairt
 #include "QnnProperty.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/vendors/qualcomm/core/backends/backend_utils.h"
 #include "litert/vendors/qualcomm/core/backends/graph_config_builder.h"
@@ -63,13 +65,114 @@ class HtpBackend::HtpPerfControl {
       : api_(api), device_id_(device_id) {}
 
   ~HtpPerfControl() {
-    DownVote();
-    if (htp_perf_infra_ != nullptr && power_config_id_ != 0) {
-      htp_perf_infra_->perfInfra.destroyPowerConfigId(power_config_id_);
+    std::unique_ptr<VotingThread> voting_thread;
+    {
+      absl::MutexLock lock(mutex_);
+      voting_thread = std::move(voting_thread_);
+    }
+    // Join and destroy VotingThread outside mutex_ so any in-flight callback
+    // can acquire mutex_ and finish without deadlocking.
+    voting_thread.reset();
+    {
+      absl::MutexLock lock(mutex_);
+      DownVoteLocked();
+      if (htp_perf_infra_ != nullptr && power_config_id_ != 0) {
+        htp_perf_infra_->perfInfra.destroyPowerConfigId(power_config_id_);
+      }
     }
   }
 
-  bool Init(HtpPerformanceMode performance_mode) {
+  bool Init(HtpPerformanceMode performance_mode,
+            HtpPerfCtrlMode perf_ctrl_mode = HtpPerfCtrlMode::kManual) {
+    absl::MutexLock lock(mutex_);
+    return InitLocked(performance_mode, perf_ctrl_mode);
+  }
+
+  bool SetRpcPolling(HtpPerformanceMode performance_mode) {
+    absl::MutexLock lock(mutex_);
+    return SetRpcPollingLocked(performance_mode);
+  }
+
+  void UpVote() {
+    absl::MutexLock lock(mutex_);
+    UpVoteLocked();
+  }
+
+  void DownVote() {
+    absl::MutexLock lock(mutex_);
+    DownVoteLocked();
+  }
+
+  void ScheduleUpVote() {
+    absl::MutexLock lock(mutex_);
+    EnsureVotingThreadLocked();
+    voting_thread_->Enqueue(VotingThread::VoteType::kUpVote);
+  }
+
+  // Debounce the downvote only for burst/sustained modes to avoid thrashing
+  // the high-perf vote between back-to-back inferences.
+  void ScheduleDownVote() {
+    absl::MutexLock lock(mutex_);
+    ScheduleDownVoteLocked();
+  }
+
+  bool SetPerfModeAndApplyIfManual(const Options& options) {
+    absl::MutexLock lock(mutex_);
+    const auto new_mode = options.GetHtpPerformanceMode();
+    const auto new_ctrl_mode = options.GetHtpPerfCtrlMode();
+    if (new_mode == current_mode_ && new_ctrl_mode == current_ctrl_mode_) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Perf mode doesn't change.");
+      return true;
+    }
+    if (new_mode == HtpPerformanceMode::kDefault) {
+      if (htp_perf_infra_ != nullptr) {
+        InitDownVotePowerConfigs(HtpPerformanceMode::kDefault);
+        if (new_ctrl_mode == HtpPerfCtrlMode::kManual) {
+          if (voting_thread_) {
+            voting_thread_->CancelPending();
+          }
+          current_mode_ = HtpPerformanceMode::kDefault;
+          current_ctrl_mode_ = new_ctrl_mode;
+          DownVoteLocked();
+        } else {
+          ScheduleDownVoteLocked();
+          current_mode_ = HtpPerformanceMode::kDefault;
+          current_ctrl_mode_ = new_ctrl_mode;
+        }
+      } else {
+        current_mode_ = HtpPerformanceMode::kDefault;
+        current_ctrl_mode_ = new_ctrl_mode;
+      }
+      return true;
+    }
+    if (new_mode != current_mode_) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Init new mode.");
+      if (!InitLocked(new_mode, current_ctrl_mode_)) return false;
+      // TODO(jiunkaiy): Enable RPC polling only on SoCs v69 and later. For now,
+      // rely on the QAIRT SDK to disable it on unsupported platforms.
+      if (!SetRpcPollingLocked(new_mode)) {
+        QNN_LOG_ERROR(
+            "Failed to set RPC polling in SetPerfModeAndApplyIfManual.");
+        return false;
+      }
+    }
+    current_ctrl_mode_ = new_ctrl_mode;
+    if (new_ctrl_mode == HtpPerfCtrlMode::kManual) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Work for kManual.");
+      if (voting_thread_) {
+        voting_thread_->CancelPending();
+      }
+      UpVoteLocked();
+    } else {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Ignore due to kAuto.");
+    }
+    return true;
+  }
+
+ private:
+  bool InitLocked(HtpPerformanceMode performance_mode,
+                  HtpPerfCtrlMode perf_ctrl_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     Qnn_ErrorHandle_t error = QNN_SUCCESS;
 
     // Acquire infra & power-config id once, then reuse across mode changes.
@@ -113,11 +216,13 @@ class HtpBackend::HtpPerfControl {
     InitUpVotePowerConfigs(performance_mode);
     InitDownVotePowerConfigs(performance_mode);
     current_mode_ = performance_mode;
+    current_ctrl_mode_ = perf_ctrl_mode;
 
     return true;
   }
 
-  bool SetRpcPolling(HtpPerformanceMode performance_mode) {
+  bool SetRpcPollingLocked(HtpPerformanceMode performance_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (!InitRpcPollingPowerConfig(performance_mode)) {
       QNN_LOG_ERROR("Failed to init RPC polling power config.");
       return false;
@@ -131,79 +236,51 @@ class HtpBackend::HtpPerfControl {
     return true;
   }
 
-  void UpVote() {
+  void UpVoteLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (htp_perf_infra_) {
       htp_perf_infra_->perfInfra.setPowerConfig(
           power_config_id_, up_vote_power_configs_ptr_.data());
     }
   }
 
-  void DownVote() {
+  void DownVoteLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (htp_perf_infra_) {
       htp_perf_infra_->perfInfra.setPowerConfig(
           power_config_id_, down_vote_power_configs_ptr_.data());
     }
   }
 
-  void ScheduleUpVote() {
-    EnsureVotingThread();
-    voting_thread_->Enqueue(VotingThread::VoteType::kUpVote);
-  }
-
-  // Debounce the downvote only for burst/sustained modes to avoid thrashing
-  // the high-perf vote between back-to-back inferences.
-  void ScheduleDownVote() {
-    EnsureVotingThread();
+  void ScheduleDownVoteLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    EnsureVotingThreadLocked();
     const bool debounce =
         current_mode_ == HtpPerformanceMode::kBurst ||
         current_mode_ == HtpPerformanceMode::kSustainedHighPerformance;
     voting_thread_->Enqueue(VotingThread::VoteType::kDownVote, debounce);
   }
 
-  bool SetPerfModeAndApplyIfManual(const Options& options) {
-    const auto new_mode = options.GetHtpPerformanceMode();
-    const bool mode_changed = new_mode != current_mode_;
-    if (!mode_changed) {
-      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Perf mode doesn't change.");
-      return true;
+  void ApplyScheduledVote(VotingThread::VoteType vote)
+      ABSL_LOCKS_EXCLUDED(mutex_) {
+    absl::MutexLock lock(mutex_);
+    if (vote == VotingThread::VoteType::kDownVote &&
+        current_mode_ != HtpPerformanceMode::kDefault &&
+        current_ctrl_mode_ == HtpPerfCtrlMode::kManual) {
+      return;
     }
-    if (new_mode == HtpPerformanceMode::kDefault) {
-      if (htp_perf_infra_ != nullptr) {
-        InitDownVotePowerConfigs(HtpPerformanceMode::kDefault);
-        if (options.GetHtpPerfCtrlMode() == HtpPerfCtrlMode::kManual) {
-          DownVote();
-        } else {
-          ScheduleDownVote();
-        }
-      }
-      current_mode_ = HtpPerformanceMode::kDefault;
-      return true;
+    if (vote == VotingThread::VoteType::kUpVote &&
+        current_mode_ == HtpPerformanceMode::kDefault) {
+      return;
     }
-    QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Init new mode.");
-    if (!Init(new_mode)) return false;
-    // TODO(jiunkaiy): Enable RPC polling only on SoCs v69 and later. For now,
-    // rely on the QAIRT SDK to disable it on unsupported platforms.
-    if (!SetRpcPolling(new_mode)) {
-      QNN_LOG_ERROR(
-          "Failed to set RPC polling in SetPerfModeAndApplyIfManual.");
-      return false;
-    }
-    if (options.GetHtpPerfCtrlMode() == HtpPerfCtrlMode::kManual) {
-      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Work for kManual.");
-      UpVote();
+    if (vote == VotingThread::VoteType::kUpVote) {
+      UpVoteLocked();
     } else {
-      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Ignore due to kAuto.");
+      DownVoteLocked();
     }
-    return true;
   }
 
- private:
-  void EnsureVotingThread() {
+  void EnsureVotingThreadLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (!voting_thread_) {
-      voting_thread_ =
-          std::make_unique<VotingThread>([this](VotingThread::VoteType v) {
-            v == VotingThread::VoteType::kUpVote ? UpVote() : DownVote();
-          });
+      voting_thread_ = std::make_unique<VotingThread>(
+          [this](VotingThread::VoteType v) { ApplyScheduledVote(v); });
     }
   }
 
@@ -246,7 +323,8 @@ class HtpBackend::HtpPerfControl {
     dcvs_v3.coreVoltageCornerTarget = core_voltage_corner_target;
     dcvs_v3.coreVoltageCornerMax = core_voltage_corner_max;
   }
-  void InitUpVotePowerConfigs(HtpPerformanceMode performance_mode) {
+  void InitUpVotePowerConfigs(HtpPerformanceMode performance_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     switch (performance_mode) {
       case HtpPerformanceMode::kBurst:
         SetPowerConfigs(up_vote_power_configs_, power_config_id_,
@@ -335,7 +413,8 @@ class HtpBackend::HtpPerfControl {
                         up_vote_power_configs_ptr_);
   }
 
-  void InitDownVotePowerConfigs(HtpPerformanceMode performance_mode) {
+  void InitDownVotePowerConfigs(HtpPerformanceMode performance_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     switch (performance_mode) {
       case HtpPerformanceMode::kBurst:
       case HtpPerformanceMode::kSustainedHighPerformance:
@@ -403,7 +482,8 @@ class HtpBackend::HtpPerfControl {
                         down_vote_power_configs_ptr_);
   }
 
-  bool InitRpcPollingPowerConfig(HtpPerformanceMode performance_mode) {
+  bool InitRpcPollingPowerConfig(HtpPerformanceMode performance_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     rpc_power_configs_ = {
         {{QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_UNKNOWN},
          {QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_UNKNOWN}}};
@@ -452,29 +532,33 @@ class HtpBackend::HtpPerfControl {
   }
 
   // Performance control
+  mutable absl::Mutex mutex_;
   const QNN_INTERFACE_VER_TYPE* api_{nullptr};
   std::uint32_t device_id_{0};
-  std::uint32_t power_config_id_{0};
-  QnnDevice_Infrastructure_t htp_perf_infra_{nullptr};
+  std::uint32_t power_config_id_ ABSL_GUARDED_BY(mutex_){0};
+  QnnDevice_Infrastructure_t htp_perf_infra_ ABSL_GUARDED_BY(mutex_){nullptr};
   // Last successfully-applied mode, used to skip a redundant re-vote.
-  HtpPerformanceMode current_mode_{HtpPerformanceMode::kDefault};
+  HtpPerformanceMode current_mode_ ABSL_GUARDED_BY(mutex_){
+      HtpPerformanceMode::kDefault};
+  HtpPerfCtrlMode current_ctrl_mode_ ABSL_GUARDED_BY(mutex_){
+      HtpPerfCtrlMode::kManual};
   std::array<QnnHtpPerfInfrastructure_PowerConfig_t, kNumPowerConfigs>
-      up_vote_power_configs_;
+      up_vote_power_configs_ ABSL_GUARDED_BY(mutex_);
   std::array<QnnHtpPerfInfrastructure_PowerConfig_t, kNumPowerConfigs>
-      down_vote_power_configs_;
+      down_vote_power_configs_ ABSL_GUARDED_BY(mutex_);
   std::array<QnnHtpPerfInfrastructure_PowerConfig_t, kNumRpcPollingPowerConfigs>
-      rpc_power_configs_;
+      rpc_power_configs_ ABSL_GUARDED_BY(mutex_);
   std::array<const QnnHtpPerfInfrastructure_PowerConfig_t*,
              kNumRpcPollingPowerConfigs + 1>
-      rpc_power_configs_ptr_;
+      rpc_power_configs_ptr_ ABSL_GUARDED_BY(mutex_);
   std::array<const QnnHtpPerfInfrastructure_PowerConfig_t*,
              kNumPowerConfigs + 1>
-      up_vote_power_configs_ptr_;
+      up_vote_power_configs_ptr_ ABSL_GUARDED_BY(mutex_);
   std::array<const QnnHtpPerfInfrastructure_PowerConfig_t*,
              kNumPowerConfigs + 1>
-      down_vote_power_configs_ptr_;
+      down_vote_power_configs_ptr_ ABSL_GUARDED_BY(mutex_);
   // Declared last — destroyed first, before power-config arrays are freed.
-  std::unique_ptr<VotingThread> voting_thread_;
+  std::unique_ptr<VotingThread> voting_thread_ ABSL_GUARDED_BY(mutex_);
 };
 
 // HTP BACKEND /////////////////////////////////////////////////////////
@@ -636,6 +720,7 @@ bool HtpBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
                soc_info_.soc_model);
 #endif
   const std::uint32_t htp_device_id = options.GetHtpDeviceId();
+  htp_device_id_ = htp_device_id;
   std::vector<const QnnDevice_Config_t*> device_configs;
   if (!CreateDeviceConfigs(options, device_configs)) {
     return false;
@@ -652,9 +737,11 @@ bool HtpBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
   if (performance_mode != HtpPerformanceMode::kDefault) {
     QNN_LOG_INFO("Set HTP performance mode: %d", performance_mode);
 
+    absl::MutexLock lock(perf_control_mutex_);
     htp_perf_control_ =
-        std::make_unique<HtpPerfControl>(QnnApi(), htp_device_id);
-    if (!htp_perf_control_->Init(performance_mode)) {
+        std::make_unique<HtpPerfControl>(QnnApi(), htp_device_id_);
+    if (!htp_perf_control_->Init(performance_mode,
+                                 options.GetHtpPerfCtrlMode())) {
       QNN_LOG_ERROR(
           "Failed to initialize HTP performance Control, using default "
           "performance mode.");
@@ -683,11 +770,12 @@ bool HtpBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
 }
 
 bool HtpBackend::SetPerformanceMode(const Options& options) {
+  absl::MutexLock lock(perf_control_mutex_);
   const auto perf_mode = options.GetHtpPerformanceMode();
   if (perf_mode != HtpPerformanceMode::kDefault) {
     if (!htp_perf_control_) {
       htp_perf_control_ =
-          std::make_unique<HtpPerfControl>(QnnApi(), options.GetHtpDeviceId());
+          std::make_unique<HtpPerfControl>(QnnApi(), htp_device_id_);
     }
   }
   if (htp_perf_control_ &&
@@ -699,6 +787,7 @@ bool HtpBackend::SetPerformanceMode(const Options& options) {
 }
 
 void HtpBackend::UpVote() {
+  absl::MutexLock lock(perf_control_mutex_);
   if (htp_perf_control_) {
     htp_perf_control_->UpVote();
   } else {
@@ -708,6 +797,7 @@ void HtpBackend::UpVote() {
 }
 
 void HtpBackend::ScheduleUpVote() {
+  absl::MutexLock lock(perf_control_mutex_);
   if (htp_perf_control_) {
     htp_perf_control_->ScheduleUpVote();
   } else {
@@ -718,6 +808,7 @@ void HtpBackend::ScheduleUpVote() {
 }
 
 void HtpBackend::ScheduleDownVote() {
+  absl::MutexLock lock(perf_control_mutex_);
   if (htp_perf_control_) {
     htp_perf_control_->ScheduleDownVote();
   } else {

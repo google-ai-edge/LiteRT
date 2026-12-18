@@ -13,7 +13,9 @@
 #include "DSP/QnnDspCommon.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/vendors/qualcomm/core/backends/graph_config_builder.h"
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
@@ -71,8 +73,10 @@ class DspBackend : public QnnBackend {
       const Options& options);
 
   std::list<QnnDspBackend_CustomConfig_t> dsp_backend_custom_configs_;
+  mutable absl::Mutex perf_control_mutex_;
   class DspPerfControl;
-  std::unique_ptr<DspPerfControl> dsp_perf_control_{nullptr};
+  std::unique_ptr<DspPerfControl> dsp_perf_control_
+      ABSL_GUARDED_BY(perf_control_mutex_){nullptr};
 };
 
 }  // namespace qnn

@@ -21,7 +21,9 @@
 #include "QnnDevice.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
 #include "QnnProperty.h"  // from @qairt
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/vendors/qualcomm/core/backends/backend_utils.h"
 #include "litert/vendors/qualcomm/core/backends/graph_config_builder.h"
@@ -38,13 +40,101 @@ class DspBackend::DspPerfControl {
   explicit DspPerfControl(const QNN_INTERFACE_VER_TYPE* api) : api_(api) {}
 
   ~DspPerfControl() {
-    DownVote();
-    if (dsp_perf_infra_) {
-      dsp_perf_infra_->destroyPowerConfigId(power_config_id_);
+    std::unique_ptr<VotingThread> voting_thread;
+    {
+      absl::MutexLock lock(mutex_);
+      voting_thread = std::move(voting_thread_);
+    }
+    // Join and destroy VotingThread outside mutex_ so any in-flight callback
+    // can acquire mutex_ and finish without deadlocking.
+    voting_thread.reset();
+    {
+      absl::MutexLock lock(mutex_);
+      DownVoteLocked();
+      if (dsp_perf_infra_ != nullptr && power_config_id_ != 0) {
+        dsp_perf_infra_->destroyPowerConfigId(power_config_id_);
+      }
     }
   }
 
-  bool Init(DspPerformanceMode performance_mode) {
+  bool Init(DspPerformanceMode performance_mode,
+            DspPerfCtrlMode perf_ctrl_mode = DspPerfCtrlMode::kManual) {
+    absl::MutexLock lock(mutex_);
+    return InitLocked(performance_mode, perf_ctrl_mode);
+  }
+
+  void UpVote() {
+    absl::MutexLock lock(mutex_);
+    UpVoteLocked();
+  }
+
+  void DownVote() {
+    absl::MutexLock lock(mutex_);
+    DownVoteLocked();
+  }
+
+  void ScheduleUpVote() {
+    absl::MutexLock lock(mutex_);
+    EnsureVotingThreadLocked();
+    voting_thread_->Enqueue(VotingThread::VoteType::kUpVote);
+  }
+
+  // Debounce the downvote only for burst/sustained modes to avoid thrashing
+  // the high-perf vote between back-to-back inferences.
+  void ScheduleDownVote() {
+    absl::MutexLock lock(mutex_);
+    ScheduleDownVoteLocked();
+  }
+
+  bool SetPerfModeAndApplyIfManual(const Options& options) {
+    absl::MutexLock lock(mutex_);
+    const auto new_mode = options.GetDspPerformanceMode();
+    const auto new_ctrl_mode = options.GetDspPerfCtrlMode();
+    if (new_mode == current_mode_ && new_ctrl_mode == current_ctrl_mode_) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Perf mode doesn't change.");
+      return true;
+    }
+    if (new_mode == DspPerformanceMode::kDefault) {
+      if (dsp_perf_infra_ != nullptr) {
+        if (new_ctrl_mode == DspPerfCtrlMode::kManual) {
+          if (voting_thread_) {
+            voting_thread_->CancelPending();
+          }
+          current_mode_ = DspPerformanceMode::kDefault;
+          current_ctrl_mode_ = new_ctrl_mode;
+          DownVoteLocked();
+        } else {
+          ScheduleDownVoteLocked();
+          current_mode_ = DspPerformanceMode::kDefault;
+          current_ctrl_mode_ = new_ctrl_mode;
+        }
+      } else {
+        current_mode_ = DspPerformanceMode::kDefault;
+        current_ctrl_mode_ = new_ctrl_mode;
+      }
+      return true;
+    }
+    if (new_mode != current_mode_) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Init new mode.");
+      if (!InitLocked(new_mode, current_ctrl_mode_)) return false;
+    }
+    current_ctrl_mode_ = new_ctrl_mode;
+    if (new_ctrl_mode == DspPerfCtrlMode::kManual) {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Work for kManual.");
+      if (voting_thread_) {
+        voting_thread_->CancelPending();
+      }
+      UpVoteLocked();
+    } else {
+      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Ignore due to kAuto.");
+    }
+    return true;
+  }
+
+ private:
+  bool InitLocked(DspPerformanceMode performance_mode,
+                  DspPerfCtrlMode perf_ctrl_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     Qnn_ErrorHandle_t error = QNN_SUCCESS;
 
     // Acquire infra & power-config id once, then reuse across mode changes.
@@ -54,6 +144,12 @@ class DspBackend::DspPerfControl {
         QNN_LOG_ERROR(
             "DSP backend unable to create device infrastructure. Error %d",
             QNN_GET_ERROR_CODE(error));
+        return false;
+      }
+      if (dsp_perf_infra_ == nullptr) {
+        QNN_LOG_ERROR(
+            "DSP backend failed to create device infrastructure but reported "
+            "no error.");
         return false;
       }
     }
@@ -73,75 +169,56 @@ class DspBackend::DspPerfControl {
     InitUpVotePowerConfigs(performance_mode);
     InitDownVotePowerConfigs();
     current_mode_ = performance_mode;
+    current_ctrl_mode_ = perf_ctrl_mode;
 
     return true;
   }
 
-  void UpVote() {
+  void UpVoteLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (dsp_perf_infra_) {
       dsp_perf_infra_->setPowerConfig(power_config_id_,
                                       up_vote_power_configs_ptr_.data());
     }
   }
 
-  void DownVote() {
+  void DownVoteLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (dsp_perf_infra_) {
       dsp_perf_infra_->setPowerConfig(power_config_id_,
                                       down_vote_power_configs_ptr_.data());
     }
   }
 
-  void ScheduleUpVote() {
-    EnsureVotingThread();
-    voting_thread_->Enqueue(VotingThread::VoteType::kUpVote);
-  }
-
-  // Debounce the downvote only for burst/sustained modes to avoid thrashing
-  // the high-perf vote between back-to-back inferences.
-  void ScheduleDownVote() {
-    EnsureVotingThread();
+  void ScheduleDownVoteLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    EnsureVotingThreadLocked();
     const bool debounce =
         current_mode_ == DspPerformanceMode::kBurst ||
         current_mode_ == DspPerformanceMode::kSustainedHighPerformance;
     voting_thread_->Enqueue(VotingThread::VoteType::kDownVote, debounce);
   }
 
-  bool SetPerfModeAndApplyIfManual(const Options& options) {
-    const auto new_mode = options.GetDspPerformanceMode();
-    const bool mode_changed = new_mode != current_mode_;
-    if (!mode_changed) {
-      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Perf mode doesn't change.");
-      return true;
+  void ApplyScheduledVote(VotingThread::VoteType vote)
+      ABSL_LOCKS_EXCLUDED(mutex_) {
+    absl::MutexLock lock(mutex_);
+    if (vote == VotingThread::VoteType::kDownVote &&
+        current_mode_ != DspPerformanceMode::kDefault &&
+        current_ctrl_mode_ == DspPerfCtrlMode::kManual) {
+      return;
     }
-    if (new_mode == DspPerformanceMode::kDefault) {
-      if (dsp_perf_infra_ != nullptr) {
-        if (options.GetDspPerfCtrlMode() == DspPerfCtrlMode::kManual) {
-          DownVote();
-        } else {
-          ScheduleDownVote();
-        }
-      }
-      current_mode_ = DspPerformanceMode::kDefault;
-      return true;
+    if (vote == VotingThread::VoteType::kUpVote &&
+        current_mode_ == DspPerformanceMode::kDefault) {
+      return;
     }
-    QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Init new mode.");
-    if (!Init(new_mode)) return false;
-    if (options.GetDspPerfCtrlMode() == DspPerfCtrlMode::kManual) {
-      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Work for kManual.");
-      UpVote();
+    if (vote == VotingThread::VoteType::kUpVote) {
+      UpVoteLocked();
     } else {
-      QNN_LOG_DEBUG("SetPerfModeAndApplyIfManual: Ignore due to kAuto.");
+      DownVoteLocked();
     }
-    return true;
   }
 
- private:
-  void EnsureVotingThread() {
+  void EnsureVotingThreadLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (!voting_thread_) {
-      voting_thread_ =
-          std::make_unique<VotingThread>([this](VotingThread::VoteType v) {
-            v == VotingThread::VoteType::kUpVote ? UpVote() : DownVote();
-          });
+      voting_thread_ = std::make_unique<VotingThread>(
+          [this](VotingThread::VoteType v) { ApplyScheduledVote(v); });
     }
   }
 
@@ -187,7 +264,8 @@ class DspBackend::DspPerfControl {
     power_configs[kDcvsPowerMode].dcvsPowerModeConfig = power_mode;
   }
 
-  void InitUpVotePowerConfigs(DspPerformanceMode perf_mode) {
+  void InitUpVotePowerConfigs(DspPerformanceMode perf_mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     switch (perf_mode) {
       case DspPerformanceMode::kBurst:
         SetPowerConfigs(up_vote_power_configs_, PowerConfig::kSleepMinLatency,
@@ -248,7 +326,7 @@ class DspBackend::DspPerfControl {
                         up_vote_power_configs_ptr_);
   }
 
-  void InitDownVotePowerConfigs() {
+  void InitDownVotePowerConfigs() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     SetPowerConfigs(down_vote_power_configs_, PowerConfig::kSleepHighLatency,
                     DCVS_VOLTAGE_VCORNER_SVS2, DCVS_VOLTAGE_VCORNER_SVS,
                     DCVS_VOLTAGE_VCORNER_SVS, PowerConfig::kDcvsEnable,
@@ -257,21 +335,26 @@ class DspBackend::DspPerfControl {
                         down_vote_power_configs_ptr_);
   }
 
+  mutable absl::Mutex mutex_;
   const QNN_INTERFACE_VER_TYPE* api_{nullptr};
-  std::uint32_t power_config_id_{0};
-  QnnDevice_Infrastructure_t dsp_perf_infra_{nullptr};
-  DspPerformanceMode current_mode_{DspPerformanceMode::kDefault};
-  std::unique_ptr<VotingThread> voting_thread_;
+  std::uint32_t power_config_id_ ABSL_GUARDED_BY(mutex_){0};
+  QnnDevice_Infrastructure_t dsp_perf_infra_ ABSL_GUARDED_BY(mutex_){nullptr};
+  DspPerformanceMode current_mode_ ABSL_GUARDED_BY(mutex_){
+      DspPerformanceMode::kDefault};
+  DspPerfCtrlMode current_ctrl_mode_ ABSL_GUARDED_BY(mutex_){
+      DspPerfCtrlMode::kManual};
   std::array<QnnDspPerfInfrastructure_PowerConfig_t, kNumPowerConfigs>
-      up_vote_power_configs_;
+      up_vote_power_configs_ ABSL_GUARDED_BY(mutex_);
   std::array<QnnDspPerfInfrastructure_PowerConfig_t, kNumPowerConfigs>
-      down_vote_power_configs_;
+      down_vote_power_configs_ ABSL_GUARDED_BY(mutex_);
   std::array<const QnnDspPerfInfrastructure_PowerConfig_t*,
              kNumPowerConfigs + 1>
-      up_vote_power_configs_ptr_;
+      up_vote_power_configs_ptr_ ABSL_GUARDED_BY(mutex_);
   std::array<const QnnDspPerfInfrastructure_PowerConfig_t*,
              kNumPowerConfigs + 1>
-      down_vote_power_configs_ptr_;
+      down_vote_power_configs_ptr_ ABSL_GUARDED_BY(mutex_);
+  // Declared last — destroyed first, before power-config arrays are freed.
+  std::unique_ptr<VotingThread> voting_thread_ ABSL_GUARDED_BY(mutex_);
 };
 
 // DSP BACKEND /////////////////////////////////////////////////////////
@@ -355,8 +438,10 @@ bool DspBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
   // DSP Performance Settings
   DspPerformanceMode performance_mode = options.GetDspPerformanceMode();
   if (performance_mode != DspPerformanceMode::kDefault) {
+    absl::MutexLock lock(perf_control_mutex_);
     dsp_perf_control_ = std::make_unique<DspPerfControl>(QnnApi());
-    if (!dsp_perf_control_->Init(performance_mode)) {
+    if (!dsp_perf_control_->Init(performance_mode,
+                                 options.GetDspPerfCtrlMode())) {
       QNN_LOG_ERROR("Failed to initialize DSP performance Control.");
       return false;
     }
@@ -374,6 +459,7 @@ bool DspBackend::Init(const Options& options, std::optional<SocInfo> soc_info) {
 }
 
 bool DspBackend::SetPerformanceMode(const Options& options) {
+  absl::MutexLock lock(perf_control_mutex_);
   const auto perf_mode = options.GetDspPerformanceMode();
   if (perf_mode != DspPerformanceMode::kDefault) {
     if (!dsp_perf_control_) {
@@ -389,6 +475,7 @@ bool DspBackend::SetPerformanceMode(const Options& options) {
 }
 
 void DspBackend::ScheduleUpVote() {
+  absl::MutexLock lock(perf_control_mutex_);
   if (dsp_perf_control_) {
     dsp_perf_control_->ScheduleUpVote();
   } else {
@@ -399,6 +486,7 @@ void DspBackend::ScheduleUpVote() {
 }
 
 void DspBackend::ScheduleDownVote() {
+  absl::MutexLock lock(perf_control_mutex_);
   if (dsp_perf_control_) {
     dsp_perf_control_->ScheduleDownVote();
   } else {
