@@ -953,10 +953,10 @@ TEST(OperationTest, Padv2CompilesConstantInt64PaddingsThatFitInt32) {
   }
 }
 
-TEST(OperationTest, Padv2RejectsUnrepresentableOrDynamicInt64Paddings) {
+TEST(OperationTest, Padv2RejectsInvalidInt64Paddings) {
   for (auto type : {tflite::TensorType_INT8, tflite::TensorType_INT16,
                     tflite::TensorType_FLOAT32}) {
-    for (int variant = 0; variant < 3; ++variant) {
+    for (int variant = 0; variant < 5; ++variant) {
       SCOPED_TRACE(static_cast<int>(type));
       SCOPED_TRACE(variant);
       OpFixture f(tflite::BuiltinOperator_PADV2);
@@ -964,11 +964,15 @@ TEST(OperationTest, Padv2RejectsUnrepresentableOrDynamicInt64Paddings) {
       const int64_t invalid =
           variant == 0 ? int64_t{std::numeric_limits<int32_t>::max()} + 1
                        : int64_t{std::numeric_limits<int32_t>::min()} - 1;
+      const std::vector<int32_t> padding_shape =
+          variant == 3 ? std::vector<int32_t>{1, 4}
+          : variant == 4 ? std::vector<int32_t>{2, 1, 2}
+                         : std::vector<int32_t>{2, 2};
       const int paddings = variant == 2
                                ? f.Tensor(tflite::TensorType_INT64, {2, 2})
                                : f.Constant<int64_t>(
-                                     tflite::TensorType_INT64, {2, 2},
-                                     {invalid, 0, 0, 1});
+                                     tflite::TensorType_INT64, padding_shape,
+                                     {variant < 2 ? invalid : 1, 0, 0, 1});
       const int fill = type == tflite::TensorType_INT8
                            ? f.Constant<int8_t>(type, {}, {5}, .125f, 0)
                        : type == tflite::TensorType_INT16

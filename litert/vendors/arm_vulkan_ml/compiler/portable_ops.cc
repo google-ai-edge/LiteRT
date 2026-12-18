@@ -74,7 +74,7 @@ bool ShapeOf(const Tensor& t, Shape& shape, DataType data_type) {
   return !shape.empty() && shape.size() <= 6;
 }
 bool Ints(const Tensor& t, std::vector<int32_t>& values,
-          bool allow_int64 = false) {
+          bool allow_int64, int input_rank) {
   auto type = t.RankedTensorType();
   if (!type || type->Layout().HasStrides()) return false;
   uint64_t count = 1;
@@ -89,6 +89,9 @@ bool Ints(const Tensor& t, std::vector<int32_t>& values,
     return true;
   }
   if (!allow_int64 || type->ElementType() != ElementType::Int64) return false;
+  const auto dims = type->Layout().Dimensions();
+  if (dims.size() != 2 || dims[0] != input_rank || dims[1] != 2)
+    return false;
   auto data = t.WeightsData<int64_t>();
   if (!data || count != data->size()) return false;
   std::vector<int32_t> converted;
@@ -187,7 +190,8 @@ std::shared_ptr<PortablePlan> AnalyzePortableOperation(const Op& op,
     return p->axis >= 0 && p->axis < limit;
   };
   auto ints = [&](int i, std::vector<int32_t>& v) {
-    return i < in.size() && Ints(in[i], v, p->code == kLiteRtOpCodeTflPadv2);
+    return i < in.size() &&
+           Ints(in[i], v, p->code == kLiteRtOpCodeTflPadv2, rank);
   };
   const auto code = p->code;
   if (code == kLiteRtOpCodeTflConv3d) {

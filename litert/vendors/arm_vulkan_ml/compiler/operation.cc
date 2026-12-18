@@ -754,6 +754,10 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
     if (p.code != kLiteRtOpCodeTflPadv2 ||
         type->ElementType() != ElementType::Int64)
       return false;
+    const auto dims = type->Layout().Dimensions();
+    if (dims.size() != 2 ||
+        dims[0] != static_cast<int32_t>(input->shape.size()) || dims[1] != 2)
+      return false;
     auto values = in[index].WeightsData<int64_t>();
     if (!values) return false;
     std::vector<int32_t> converted;
