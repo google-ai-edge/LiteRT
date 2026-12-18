@@ -60,6 +60,7 @@ struct Config {
   int prompt_len = 64, decode_tokens = 32, runs = 1;
   int pp = 0, tg = 0, depth = 0;  // llama-bench style mode when pp or tg is set
   int device_kv = -1;             // -1: when the dispatch offers HIP device buffers
+  std::string cache_dir;          // LiteRT compiled model cache; empty: no cache
 };
 
 std::string ExeDir() {
@@ -93,6 +94,7 @@ Config ParseArgs(int argc, char** argv) {
     else if (const char* v = value("--tg=")) c.tg = std::atoi(v);
     else if (const char* v = value("--depth=")) c.depth = std::atoi(v);
     else if (const char* v = value("--device_kv=")) c.device_kv = std::atoi(v);
+    else if (const char* v = value("--cache_dir=")) c.cache_dir = v;
     else if (const char* v = value("--ids=")) {
       std::stringstream ss(v);
       std::string tok;
@@ -102,6 +104,7 @@ Config ParseArgs(int argc, char** argv) {
                    "unknown flag %s\nflags: --model= --accelerator=cpu|amd --lib_dir= --migraphx_lib=<path>|system "
                    "--ids=1,2,3 --prompt_len= --decode_tokens= --prefill_key= --decode_key= --runs= --json=\n"
                    "--device_kv=0|1 (KV caches in GPU memory; default 1 when the dispatch supports it)\n"
+                   "--cache_dir=<dir> (LiteRT compiled model cache: the first run compiles and saves, later runs load)\n"
                    "llama-bench style: --pp=<tokens> --tg=<tokens> --depth=<cached tokens> (multiples of the prefill chunk)\n",
                    a.c_str());
       std::exit(2);
@@ -198,11 +201,16 @@ int main(int argc, char** argv) {
   const Config cfg = ParseArgs(argc, argv);
   const bool amd = cfg.accelerator == "amd";
 
-  LiteRtEnvOption env_options[2];
-  env_options[0] = {kLiteRtEnvOptionTagCompilerPluginLibraryDir, {kLiteRtAnyTypeString, {.str_value = cfg.lib_dir.c_str()}}};
-  env_options[1] = {kLiteRtEnvOptionTagDispatchLibraryDir, {kLiteRtAnyTypeString, {.str_value = cfg.lib_dir.c_str()}}};
+  LiteRtEnvOption env_options[3];
+  int num_env_options = 0;
+  env_options[num_env_options++] = {kLiteRtEnvOptionTagCompilerPluginLibraryDir, {kLiteRtAnyTypeString, {.str_value = cfg.lib_dir.c_str()}}};
+  env_options[num_env_options++] = {kLiteRtEnvOptionTagDispatchLibraryDir, {kLiteRtAnyTypeString, {.str_value = cfg.lib_dir.c_str()}}};
+  if (!cfg.cache_dir.empty()) {
+    env_options[num_env_options++] = {kLiteRtEnvOptionTagCompilerCacheDir, {kLiteRtAnyTypeString, {.str_value = cfg.cache_dir.c_str()}}};
+    std::fprintf(stderr, "compiled model cache dir: %s\n", cfg.cache_dir.c_str());
+  }
   LiteRtEnvironment env = nullptr;
-  REQUIRE_OK(LiteRtCreateEnvironment(amd ? 2 : 0, amd ? env_options : nullptr, &env));
+  REQUIRE_OK(LiteRtCreateEnvironment(amd ? num_env_options : 0, amd ? env_options : nullptr, &env));
 
   LiteRtModel model = nullptr;
   REQUIRE_OK(LiteRtCreateModelFromFile(env, cfg.model.c_str(), &model));
