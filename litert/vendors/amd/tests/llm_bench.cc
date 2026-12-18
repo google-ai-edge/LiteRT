@@ -141,7 +141,7 @@ Config ParseArgs(int argc, char** argv) {
     std::exit(2);
   }
   if (!c.migraphx_lib.empty() && c.migraphx_lib != "system") {
-    setenv("AMD_MIGRAPHX_LIB", c.migraphx_lib.c_str(), 1);
+    setenv("LITERT_AMD_MIGRAPHX_LIB", c.migraphx_lib.c_str(), 1);
   }
   if (c.ids.empty()) {  // synthetic prompt of ordinary token ids
     for (int i = 0; i < c.prompt_len; ++i)

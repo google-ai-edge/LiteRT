@@ -114,7 +114,7 @@ void* HipSymbol(const mgx::Api& api, const char* name) {
   }
   if (void* s = dlsym(RTLD_DEFAULT, name)) return s;
   static void* lib = [] {
-    if (const char* env = GetEnv("AMD_HIP_LIB"); env && *env)
+    if (const char* env = GetEnv("LITERT_AMD_DISPATCH_HIP_LIB"); env && *env)
       return dlopen(env, RTLD_NOW | RTLD_GLOBAL);
     for (const char* n : {"libamdhip64.so", "libamdhip64.so.7",
                           "libamdhip64.so.6", "/opt/rocm/lib/libamdhip64.so"}) {
@@ -683,8 +683,9 @@ LiteRtStatus CreateRequirements(const LiteRtDispatchInvocationContextT& inv,
     return kLiteRtStatusErrorUnsupported;
   // "gpu" programs read and write device memory: a HIP device buffer is used
   // without a copy, and host memory is copied by invoke.
-  // AMD_DISPATCH_HIP_BUFFERS=0 offers host memory only.
-  static const bool hip_buffers = EnvFlag("AMD_DISPATCH_HIP_BUFFERS", true);
+  // LITERT_AMD_DISPATCH_HIP_BUFFERS=0 offers host memory only.
+  static const bool hip_buffers =
+      EnvFlag("LITERT_AMD_DISPATCH_HIP_BUFFERS", true);
   static constexpr LiteRtTensorBufferType kHipFirst[] = {
       amd::kHipTensorBufferType, kLiteRtTensorBufferTypeHostMemory};
   static constexpr LiteRtTensorBufferType kHostOnly[] = {
@@ -928,8 +929,8 @@ LiteRtStatus BindProgram(LiteRtDispatchInvocationContextT& inv,
   inv.output_param_of.assign(n_outputs, -1);
 
   // The asynchronous path needs a stream and migraphx_program_run_async;
-  // AMD_DISPATCH_ASYNC=0 keeps the synchronous one.
-  static const bool async = EnvFlag("AMD_DISPATCH_ASYNC", true);
+  // LITERT_AMD_DISPATCH_ASYNC=0 keeps the synchronous one.
+  static const bool async = EnvFlag("LITERT_AMD_DISPATCH_ASYNC", true);
   if (async && api.program_run_async) inv.stream = inv.device->CreateStream();
   return kLiteRtStatusOk;
 }
@@ -1067,8 +1068,8 @@ LiteRtStatus LookupBuffer(const LiteRtDispatchInvocationContextT& inv,
   return kLiteRtStatusOk;
 }
 
-// AMD_DISPATCH_PROFILE=1 prints one line per run with the CPU time of each
-// phase:
+// LITERT_AMD_DISPATCH_PROFILE=1 prints one line per run with the CPU time of
+// each phase:
 //   in_us      locking the host buffers and copying (async: queueing) the host
 //   inputs to the device launch_us  the migraphx_program_run(_async) call
 //   sync_us    synchronous path: hipDeviceSynchronize; asynchronous path:
@@ -1083,7 +1084,7 @@ LiteRtStatus LookupBuffer(const LiteRtDispatchInvocationContextT& inv,
 // host and device; direct_in/direct_out the device buffers bound without a
 // copy.
 bool ProfileEnabled() {
-  static const bool on = EnvFlag("AMD_DISPATCH_PROFILE", false);
+  static const bool on = EnvFlag("LITERT_AMD_DISPATCH_PROFILE", false);
   return on;
 }
 using Clock = std::chrono::steady_clock;

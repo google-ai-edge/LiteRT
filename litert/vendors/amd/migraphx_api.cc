@@ -64,7 +64,7 @@ bool ResolveTypes(Api& api) {
 
 void* OpenLibrary(std::string* tried) {
   std::vector<std::string> names;
-  if (const char* env = GetEnv("AMD_MIGRAPHX_LIB"); env && *env) {
+  if (const char* env = GetEnv("LITERT_AMD_MIGRAPHX_LIB"); env && *env) {
     names.push_back(env);
   } else {
     names = {"libmigraphx_c.so.3", "libmigraphx_c.so",

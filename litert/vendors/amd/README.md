@@ -126,11 +126,13 @@ Intentionally unsupported:
 
 | Variable | Meaning |
 |---|---|
-| `AMD_MIGRAPHX_LIB` | Path of `libmigraphx_c.so`. Default: `libmigraphx_c.so.3`, then `/opt/rocm/lib`. |
-| `AMD_MIGRAPHX_TARGET` | `gpu` (default) or `ref`; used when the host passes no SoC model (JIT). |
-| `AMD_DISPATCH_ASYNC` | `0` forces the synchronous invoke path. |
-| `AMD_DISPATCH_HIP_BUFFERS` | `0` offers host memory only in the buffer requirements. |
-| `AMD_DISPATCH_PROFILE` | `1` prints one `[amd-prof]` line per invoke with the CPU time of each phase (see `amd_dispatch.cc`). |
+| `LITERT_AMD_MIGRAPHX_LIB` | Path of `libmigraphx_c.so`. Default: `libmigraphx_c.so.3`, then `/opt/rocm/lib`. |
+| `LITERT_AMD_MIGRAPHX_TARGET` | `gpu` (default) or `ref`; used when the host passes no SoC model (JIT). |
+| `LITERT_AMD_DISPATCH_HIP_LIB` | Path of `libamdhip64.so`, used when HIP cannot be reached through the loaded MIGraphX library. Default: `libamdhip64.so`, `.so.7`, `.so.6`, then `/opt/rocm/lib/libamdhip64.so`. |
+| `LITERT_AMD_LOG_UNSUPPORTED_OPS` | `1` makes the partitioner print one line per op it leaves on the CPU: the op index, its op code and, for a composite, its name. |
+| `LITERT_AMD_DISPATCH_ASYNC` | `0` forces the synchronous invoke path. |
+| `LITERT_AMD_DISPATCH_HIP_BUFFERS` | `0` offers host memory only in the buffer requirements. |
+| `LITERT_AMD_DISPATCH_PROFILE` | `1` prints one `[amd-prof]` line per invoke with the CPU time of each phase (see `amd_dispatch.cc`). |
 | `TMPDIR` | Directory for the temporary `.mxr` files MIGraphX needs. Android has no `/tmp`: set it to a writable directory (`/data/local/tmp` is tried when it is unset). |
 
 ## Build and test on Linux
@@ -147,7 +149,7 @@ compares the AMD result with LiteRT's CPU result. On a machine with ROCm:
 ```bash
 build_amd/out/amd_stage4_ops_test --migraphx_lib=system --soc_model=AmdRef
 build_amd/out/amd_stage5_model_test --model=litert/test/testdata/mobilenet_v2_1.0_224.tflite \
-    --migraphx_lib=system        # AMD_MIGRAPHX_TARGET=ref selects the CPU reference target
+    --migraphx_lib=system        # LITERT_AMD_MIGRAPHX_TARGET=ref selects the CPU reference target
 ```
 
 ## Build and test on Android

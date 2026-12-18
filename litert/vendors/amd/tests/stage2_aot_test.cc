@@ -200,16 +200,16 @@ int main(int argc, char** argv) {
     unsetenv("MIGRAPHX_MOCK_GPU");
 
     // A JIT compile passes no SoC model: the target is "gpu" unless
-    // AMD_MIGRAPHX_TARGET says "ref".
-    unsetenv("AMD_MIGRAPHX_TARGET");
+    // LITERT_AMD_MIGRAPHX_TARGET says "ref".
+    unsetenv("LITERT_AMD_MIGRAPHX_TARGET");
     CHECK_STATUS(
         p->compiler_plugin_compile(plugin, nullptr, partitions.get(), &result),
         kLiteRtStatusErrorCompilation);
-    setenv("AMD_MIGRAPHX_TARGET", "ref", 1);
+    setenv("LITERT_AMD_MIGRAPHX_TARGET", "ref", 1);
     REQUIRE_OK(
         p->compiler_plugin_compile(plugin, nullptr, partitions.get(), &result));
     p->destroy_compiled_result(result);
-    unsetenv("AMD_MIGRAPHX_TARGET");
+    unsetenv("LITERT_AMD_MIGRAPHX_TARGET");
   }
 
   p->destroy_compiler_plugin(plugin);

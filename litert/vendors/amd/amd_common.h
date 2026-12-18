@@ -39,10 +39,10 @@ inline const char* GetEnv(const char* name) {
 }
 
 // Target used when the host passes no SoC model (a JIT compile):
-// $AMD_MIGRAPHX_TARGET = "gpu" or "ref" (CPU reference, for machines without a
-// GPU), default "gpu".
+// $LITERT_AMD_MIGRAPHX_TARGET = "gpu" or "ref" (CPU reference, for machines
+// without a GPU), default "gpu".
 inline const char* DefaultMigraphxTarget() {
-  const char* env = GetEnv("AMD_MIGRAPHX_TARGET");
+  const char* env = GetEnv("LITERT_AMD_MIGRAPHX_TARGET");
   return env && std::strcmp(env, "ref") == 0 ? "ref" : "gpu";
 }
 

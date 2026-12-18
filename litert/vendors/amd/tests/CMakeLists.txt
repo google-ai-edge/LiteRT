@@ -1,6 +1,6 @@
 find_package(Threads REQUIRED)
 
-# Stand-in for libmigraphx_c on hosts without ROCm; the test apps select it via AMD_MIGRAPHX_LIB.
+# Stand-in for libmigraphx_c on hosts without ROCm; the test apps select it via LITERT_AMD_MIGRAPHX_LIB.
 add_library(migraphx_c_mock SHARED mock/mock_migraphx_c.cc)
 set_target_properties(migraphx_c_mock PROPERTIES
   CXX_VISIBILITY_PRESET default OUTPUT_NAME migraphx_c_mock)

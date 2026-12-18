@@ -354,7 +354,7 @@ void TestGpuTarget(const LiteRtDispatchInterface_V1* d, const Config& cfg) {
     LiteRtTensorBufferRequirements req = nullptr;
     REQUIRE_OK(d->get_output_requirements(inv, 0, &type, &req));
     const auto& r = fake::Requirements(req);
-    if (EnvOff("AMD_DISPATCH_HIP_BUFFERS")) {
+    if (EnvOff("LITERT_AMD_DISPATCH_HIP_BUFFERS")) {
       CHECK(r.types.size() == 1 &&
             r.types[0] == kLiteRtTensorBufferTypeHostMemory);
     } else {
@@ -423,7 +423,7 @@ void TestGpuTarget(const LiteRtDispatchInterface_V1* d, const Config& cfg) {
     CHECK(AllClose(read(dev_place), abb));
 
     CHECK(async_runs() - async_before ==
-          (streams && !EnvOff("AMD_DISPATCH_ASYNC") ? 9 : 0));
+          (streams && !EnvOff("LITERT_AMD_DISPATCH_ASYNC") ? 9 : 0));
     for (LiteRtTensorBuffer buf : all) CHECK(fake::OutstandingLocks(buf) == 0);
     d->invocation_context_destroy(inv);
     for (LiteRtTensorBuffer buf : all) fake::FreeBuffer(buf);

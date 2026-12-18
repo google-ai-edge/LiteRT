@@ -6,7 +6,7 @@
 D=${AMD_DIR:-/data/local/tmp/amd_mgx}
 MODE=${1:-ref}
 PHASE=${2:-all}
-MGX=${AMD_MIGRAPHX_LIB:-/data/local/tmp/d01/lib/libmigraphx_c.so.3}
+MGX=${LITERT_AMD_MIGRAPHX_LIB:-/data/local/tmp/d01/lib/libmigraphx_c.so.3}
 MODEL=${AMD_MODEL:-$D/mobilenet_v2_1.0_224.tflite}
 LLM=${AMD_LLM_MODEL:-$D/llm.tflite}
 IDS=${AMD_LLM_IDS:-$D/prompt_ids.txt}
@@ -18,7 +18,7 @@ export LD_LIBRARY_PATH=$D:$(dirname "$MGX"):/data/local/tmp/rocm/lib:/data/local
 export TMPDIR=$D HSA_DISABLE_HMM=1 MIOPEN_FIND_MODE=FAST
 
 case $MODE in
-  ref)  ARGS="--migraphx_lib=$MGX"; SOC=--soc_model=AmdRef; export AMD_MIGRAPHX_TARGET=ref ;;
+  ref)  ARGS="--migraphx_lib=$MGX"; SOC=--soc_model=AmdRef; export LITERT_AMD_MIGRAPHX_TARGET=ref ;;
   gpu)  ARGS="--migraphx_lib=$MGX"; SOC=--soc_model=AmdGpu
         # The guest reaches the GPU through the virtio HIP shim.
         export SHIM_FORCE_COPY=1 SHIM_DEDUP_MODULES=1 ROCM_HIP_LIB=$(dirname "$MGX")/libamdhip64.so

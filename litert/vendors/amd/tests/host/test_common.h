@@ -111,9 +111,9 @@ inline Config ParseArgs(int argc, char** argv) {
   }
   if (c.migraphx_lib == "system") {
     c.migraphx_lib.clear();
-    unsetenv("AMD_MIGRAPHX_LIB");
+    unsetenv("LITERT_AMD_MIGRAPHX_LIB");
   } else {
-    setenv("AMD_MIGRAPHX_LIB", c.migraphx_lib.c_str(), 1);
+    setenv("LITERT_AMD_MIGRAPHX_LIB", c.migraphx_lib.c_str(), 1);
     c.using_mock = c.migraphx_lib.find("migraphx_c_mock") != std::string::npos;
   }
   std::printf("dispatch=%s\nplugin=%s\nmigraphx=%s soc_model=%s\n",

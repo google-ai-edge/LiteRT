@@ -6,8 +6,8 @@
 // libLiteRtCompilerPlugin_AMD.so and runs the partitions through
 // libLiteRtDispatch_AMD.so. Both run on the same random input and the outputs
 // are compared. Runs on the bundled mock MIGraphX or, with
-// --migraphx_lib=system, on real ROCm (set AMD_MIGRAPHX_TARGET=ref to use the
-// CPU reference target on a machine without a GPU).
+// --migraphx_lib=system, on real ROCm (set LITERT_AMD_MIGRAPHX_TARGET=ref to
+// use the CPU reference target on a machine without a GPU).
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -122,9 +122,9 @@ Config ParseArgs(int argc, char** argv) {
   }
   if (c.migraphx_lib == "system") c.migraphx_lib.clear();
   if (c.migraphx_lib.empty()) {
-    unsetenv("AMD_MIGRAPHX_LIB");
+    unsetenv("LITERT_AMD_MIGRAPHX_LIB");
   } else {
-    setenv("AMD_MIGRAPHX_LIB", c.migraphx_lib.c_str(), 1);
+    setenv("LITERT_AMD_MIGRAPHX_LIB", c.migraphx_lib.c_str(), 1);
     c.using_mock = c.migraphx_lib.find("migraphx_c_mock") != std::string::npos;
   }
   // The runtime gives the plugin no SoC model, so the plugin defaults to the

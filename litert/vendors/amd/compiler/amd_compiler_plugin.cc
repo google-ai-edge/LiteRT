@@ -190,7 +190,7 @@ LiteRtStatus AmdPartition(LiteRtCompilerPlugin plugin, const char*,
           kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-    } else if (const char* log = amd::GetEnv("AMD_LOG_UNSUPPORTED");
+    } else if (const char* log = amd::GetEnv("LITERT_AMD_LOG_UNSUPPORTED_OPS");
                log && *log == '1') {
       LiteRtOpCode code = kLiteRtOpCodeTflCustom;
       ctx->get_op_code(op, &code);

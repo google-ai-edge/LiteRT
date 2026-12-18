@@ -92,8 +92,8 @@ struct Api {
   void* handle = nullptr;  // the loaded libmigraphx_c, for symbol lookups (HIP)
 };
 
-// Loads MIGraphX once per process. Search order: $AMD_MIGRAPHX_LIB, then the
-// system loader, then /opt/rocm/lib. Returns nullptr on failure; see
+// Loads MIGraphX once per process. Search order: $LITERT_AMD_MIGRAPHX_LIB, then
+// the system loader, then /opt/rocm/lib. Returns nullptr on failure; see
 // ApiError().
 const Api* GetApi();
 const std::string& ApiError();
