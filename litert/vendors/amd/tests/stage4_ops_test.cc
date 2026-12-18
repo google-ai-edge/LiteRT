@@ -9,7 +9,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "litert/vendors/amd/tests/host/test_common.h"
@@ -1333,6 +1336,1059 @@ void CaseTyped(const Backend& b) {
   CaseQwenSetupChain(b, "qwen setup chain prefill wraps", {6, -1, 2}, 493);
 }
 
+// ---- Ops of the op-coverage port. Most use element types or operators that the mock does not
+// evaluate, so they run on a real MIGraphX like CaseTyped. Cases taken from the original plugin's op
+// tests keep its tolerance: 1e-3 absolute plus 1e-4 relative. ----
+
+using Unary = std::function<float(float)>;
+using Binary = std::function<float(float, float)>;
+
+constexpr float kPortAbs = 1e-3f, kPortRel = 1e-4f;
+constexpr LiteRtElementType kF32 = kLiteRtElementTypeFloat32, kI32 = kLiteRtElementTypeInt32,
+                            kI64 = kLiteRtElementTypeInt64, kBool = kLiteRtElementTypeBool;
+
+Ints Coords(size_t flat, const Ints& d) {
+  Ints c(d.size());
+  for (size_t i = d.size(); i-- > 0;) {
+    c[i] = static_cast<int>(flat % static_cast<size_t>(d[i]));
+    flat /= static_cast<size_t>(d[i]);
+  }
+  return c;
+}
+
+size_t Flat(const Ints& c, const Ints& d) {
+  size_t f = 0;
+  for (size_t i = 0; i < d.size(); ++i) f = f * static_cast<size_t>(d[i]) + static_cast<size_t>(c[i]);
+  return f;
+}
+
+LiteRtTensor Int32Vector(LiteRtSubgraphT& g, const std::vector<int32_t>& v) {
+  return fake::AddInt32Constant(g, {static_cast<int>(v.size())}, v);
+}
+
+// One op on one input; the output has the input's shape and type.
+void CaseMap(const Backend& b, const char* name, LiteRtOpCode code, LiteRtElementType type, const Ints& d,
+             const Floats& x, const Unary& ref, const fake::OpOptions& o = {}, float abs_tol = kPortAbs,
+             float rel_tol = kPortRel) {
+  LiteRtSubgraphT g;
+  LiteRtTensor in = TypedInput(g, type, d), y = fake::AddTypedTensor(g, type, d);
+  fake::AddOp(g, code, {in}, y, o);
+  g.outputs = {y};
+  Floats want(x.size());
+  for (size_t i = 0; i < x.size(); ++i) want[i] = ref(x[i]);
+  Expect(name, b, g, {Wire(type, x)}, want, abs_tol, rel_tol);
+}
+
+// One op on two broadcast operands; the second is a constant when `b_const`.
+void CaseZip(const Backend& b, const char* name, LiteRtOpCode code, LiteRtElementType type, const Ints& ad,
+             const Ints& bd, bool b_const, const Floats& av, const Floats& bv, const Binary& ref,
+             LiteRtElementType out_type, float abs_tol = kPortAbs, float rel_tol = kPortRel) {
+  LiteRtSubgraphT g;
+  const Ints od = BroadcastDims(ad, bd);
+  LiteRtTensor a = TypedInput(g, type, ad);
+  LiteRtTensor c = b_const ? TypedConst(g, type, bd, bv) : TypedInput(g, type, bd);
+  LiteRtTensor y = fake::AddTypedTensor(g, out_type, od);
+  fake::AddOp(g, code, {a, c}, y);
+  g.outputs = {y};
+  Floats want(Count(od));
+  for (size_t i = 0; i < want.size(); ++i) want[i] = ref(At(av, ad, od, i), At(bv, bd, od, i));
+  std::vector<Floats> in = {Wire(type, av)};
+  if (!b_const) in.push_back(Wire(type, bv));
+  Expect(name, b, g, in, want, abs_tol, rel_tol);
+}
+
+float FloorModRef(float x, float y) {
+  const float t = std::fmod(x, y);
+  return (t != 0.f && ((y < 0.f) != (t < 0.f))) ? t + y : t;
+}
+
+// Integer FLOOR_DIV and FLOOR_MOD; a zero divisor gives 0 (TFLite fails the run there).
+float IntFloorRef(bool div, float x, float y) {
+  const long long a = static_cast<long long>(x), c = static_cast<long long>(y);
+  if (c == 0) return 0.f;
+  long long m = a % c;
+  if (m != 0 && ((m < 0) != (c < 0))) m += c;
+  return static_cast<float>(div ? (a - m) / c : m);
+}
+
+void CaseAddN(const Backend& b, const char* name, LiteRtElementType type, const Ints& d, int n, uint32_t seed) {
+  LiteRtSubgraphT g;
+  std::vector<LiteRtTensor> ins;
+  std::vector<Floats> values;
+  Floats want(Count(d), 0.f);
+  for (int k = 0; k < n; ++k) {
+    ins.push_back(TypedInput(g, type, d));
+    const Floats v = type == kI32 ? RandomInts(Count(d), seed + k, 100, -50) : Random(Count(d), seed + k);
+    for (size_t i = 0; i < v.size(); ++i) want[i] += v[i];
+    values.push_back(Wire(type, v));
+  }
+  LiteRtTensor y = fake::AddTypedTensor(g, type, d);
+  fake::AddOp(g, kLiteRtOpCodeTflAddN, ins, y);
+  g.outputs = {y};
+  Expect(name, b, g, values, want, kPortAbs, kPortRel);
+}
+
+void CasePrelu(const Backend& b, const char* name, const Ints& xd, const Ints& ad, bool alpha_const, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats xv = Random(Count(xd), seed, -3.f, 3.f), av = Random(Count(ad), seed + 1, 0.f, 0.5f);
+  LiteRtTensor x = Input(g, xd), a = alpha_const ? fake::AddConstant(g, ad, av) : Input(g, ad);
+  LiteRtTensor y = fake::AddTensor(g, xd);
+  fake::AddOp(g, kLiteRtOpCodeTflPrelu, {x, a}, y);
+  g.outputs = {y};
+  Floats want(xv.size());
+  for (size_t i = 0; i < want.size(); ++i) want[i] = xv[i] >= 0.f ? xv[i] : xv[i] * At(av, ad, xd, i);
+  std::vector<Floats> in = {xv};
+  if (!alpha_const) in.push_back(av);
+  Expect(name, b, g, in, want, kPortAbs, kPortRel);
+}
+
+void CaseLogSoftmax(const Backend& b, const char* name, int rows, int cols, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats x = Random(static_cast<size_t>(rows) * cols, seed, -4.f, 4.f);
+  LiteRtTensor in = Input(g, {rows, cols}), y = fake::AddTensor(g, {rows, cols});
+  fake::AddOp(g, kLiteRtOpCodeTflLogSoftmax, {in}, y);
+  g.outputs = {y};
+  Floats want = RefSoftmax(x, rows, cols);
+  for (float& v : want) v = std::log(v);
+  Expect(name, b, g, {x}, want, kPortAbs, kPortRel);
+}
+
+// out = x / max(|x|, 1e-6) over the last axis. A `scale` below 1 multiplies the input first (as the
+// original's floor case did), so that the floor decides the result.
+void CaseL2Norm(const Backend& b, const char* name, const Ints& d, float scale, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats x = Random(Count(d), seed, -2.f, 2.f);
+  LiteRtTensor in = Input(g, d), y = fake::AddTensor(g, d);
+  if (scale != 1.f) {
+    LiteRtTensor scaled = fake::AddTensor(g, d);
+    fake::AddOp(g, kLiteRtOpCodeTflMul, {in, fake::AddConstant(g, {1}, {scale})}, scaled);
+    in = scaled;
+  }
+  fake::AddOp(g, kLiteRtOpCodeTflL2Normalization, {in}, y);
+  g.outputs = {y};
+  const size_t cols = static_cast<size_t>(d.back());
+  Floats want(x.size());
+  for (size_t r = 0; r < x.size() / cols; ++r) {
+    double sum = 0;
+    for (size_t k = 0; k < cols; ++k) sum += static_cast<double>(x[r * cols + k] * scale) * (x[r * cols + k] * scale);
+    const double norm = std::max(std::sqrt(sum), 1e-6);
+    for (size_t k = 0; k < cols; ++k) want[r * cols + k] = static_cast<float>(x[r * cols + k] * scale / norm);
+  }
+  Expect(name, b, g, {x}, want, 1e-6f, kPortRel);
+}
+
+void CaseZerosLike(const Backend& b, const char* name, LiteRtElementType type, bool then_add, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Ints d = {2, 3};
+  const Floats x = type == kI32 ? RandomInts(6, seed, 10, -5) : Random(6, seed);
+  LiteRtTensor in = TypedInput(g, type, d), z = fake::AddTypedTensor(g, type, d);
+  fake::AddOp(g, kLiteRtOpCodeTflZerosLike, {in}, z);
+  g.outputs = {z};
+  Floats want(6, 0.f);
+  if (then_add) {  // x + zeros must stay a real add
+    LiteRtTensor y = fake::AddTypedTensor(g, type, d);
+    fake::AddOp(g, kLiteRtOpCodeTflAdd, {z, in}, y);
+    g.outputs = {y};
+    want = x;
+  }
+  Expect(name, b, g, {Wire(type, x)}, want);
+}
+
+// FILL of a [3, 4] tensor. With `follow` the result feeds ADD (or MUL) with an input; a runtime
+// value is a scalar input.
+void CaseFill(const Backend& b, const char* name, LiteRtElementType type, float value, bool runtime_value,
+              LiteRtOpCode follow, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Ints d = {3, 4};
+  LiteRtTensor v = runtime_value ? TypedInput(g, type, {}) : TypedConst(g, type, {}, {value});
+  LiteRtTensor f = fake::AddTypedTensor(g, type, d);
+  fake::AddOp(g, kLiteRtOpCodeTflFill, {Int32Vector(g, {3, 4}), v}, f);
+  g.outputs = {f};
+  std::vector<Floats> in;
+  if (runtime_value) in.push_back(Wire(type, {value}));
+  Floats want(12, value);
+  if (follow != kLiteRtOpCodeTflCustom) {
+    if (type != kF32) {
+      LiteRtTensor cast = fake::AddTensor(g, d);
+      fake::AddOp(g, kLiteRtOpCodeTflCast, {f}, cast);
+      f = cast;
+    }
+    const Floats x = Random(12, seed);
+    LiteRtTensor y = fake::AddTensor(g, d);
+    fake::AddOp(g, follow, {f, Input(g, d)}, y);
+    g.outputs = {y};
+    in.push_back(x);
+    for (size_t i = 0; i < 12; ++i) want[i] = follow == kLiteRtOpCodeTflAdd ? value + x[i] : value * x[i];
+  }
+  Expect(name, b, g, in, want);
+}
+
+void CaseShape(const Backend& b, const char* name, LiteRtElementType out_type, bool then_add, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Ints d = {2, 3, 4};
+  LiteRtTensor x = Input(g, d), s = fake::AddTypedTensor(g, out_type, {3});
+  fake::AddOp(g, kLiteRtOpCodeTflShape, {x}, s);
+  g.outputs = {s};
+  std::vector<Floats> in = {Random(24, seed)};
+  Floats want = {2, 3, 4};
+  if (then_add) {
+    LiteRtTensor cast = fake::AddTensor(g, {3}), y = fake::AddTensor(g, {3});
+    fake::AddOp(g, kLiteRtOpCodeTflCast, {s}, cast);
+    fake::AddOp(g, kLiteRtOpCodeTflAdd, {cast, Input(g, {3})}, y);
+    g.outputs = {y};
+    const Floats z = Random(3, seed + 1);
+    in.push_back(z);
+    for (size_t i = 0; i < 3; ++i) want[i] += z[i];
+  }
+  Expect(name, b, g, in, want);
+}
+
+// RANGE of constants, plus an input (cast to float first for int32) when `then_add`.
+void CaseRange(const Backend& b, const char* name, LiteRtElementType type, float start, float limit, float delta,
+               const Floats& values, bool then_add, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const int n = static_cast<int>(values.size());
+  LiteRtTensor r = fake::AddTypedTensor(g, type, {n});
+  fake::AddOp(g, kLiteRtOpCodeTflRange,
+              {TypedConst(g, type, {}, {start}), TypedConst(g, type, {}, {limit}), TypedConst(g, type, {}, {delta})}, r);
+  g.outputs = {r};
+  std::vector<Floats> in;
+  Floats want = values;
+  if (then_add) {
+    if (type != kF32) {
+      LiteRtTensor cast = fake::AddTensor(g, {n});
+      fake::AddOp(g, kLiteRtOpCodeTflCast, {r}, cast);
+      r = cast;
+    }
+    const Floats x = Random(static_cast<size_t>(n), seed);
+    LiteRtTensor y = fake::AddTensor(g, {n});
+    fake::AddOp(g, kLiteRtOpCodeTflAdd, {r, Input(g, {n})}, y);
+    g.outputs = {y};
+    in.push_back(x);
+    for (int i = 0; i < n; ++i) want[i] += x[i];
+  }
+  Expect(name, b, g, in, want);
+}
+
+void CaseReduce(const Backend& b, const char* name, LiteRtOpCode code, LiteRtElementType type, const Ints& d,
+                const std::vector<int32_t>& axes, bool keep, const Floats& x, float init, const Binary& f) {
+  LiteRtSubgraphT g;
+  std::vector<bool> reduced(d.size(), false);
+  for (int32_t a : axes) reduced[a < 0 ? a + static_cast<int>(d.size()) : a] = true;
+  Ints kept = d, od;
+  for (size_t i = 0; i < d.size(); ++i) {
+    if (reduced[i]) kept[i] = 1;
+    if (!reduced[i] || keep) od.push_back(kept[i]);
+  }
+  LiteRtTensor in = TypedInput(g, type, d), y = fake::AddTypedTensor(g, type, od);
+  fake::OpOptions o;
+  o.keep_dims = keep;
+  fake::AddOp(g, code, {in, Int32Vector(g, axes)}, y, o);
+  g.outputs = {y};
+  Floats want(Count(kept), init);
+  for (size_t i = 0; i < x.size(); ++i) {
+    Ints c = Coords(i, d);
+    for (size_t k = 0; k < d.size(); ++k) {
+      if (reduced[k]) c[k] = 0;
+    }
+    float& w = want[Flat(c, kept)];
+    w = f(w, x[i]);
+  }
+  Expect(name, b, g, {Wire(type, x)}, want, kPortAbs, kPortRel);
+}
+
+void CaseArgReduce(const Backend& b, const char* name, LiteRtOpCode code, LiteRtElementType type, const Ints& d,
+                   int axis, LiteRtElementType out_type, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const size_t a = static_cast<size_t>(axis < 0 ? axis + static_cast<int>(d.size()) : axis);
+  const Floats x = type == kI32 ? RandomInts(Count(d), seed, 1000, -500) : Random(Count(d), seed);
+  Ints od = d;
+  od.erase(od.begin() + a);
+  LiteRtTensor in = TypedInput(g, type, d), y = fake::AddTypedTensor(g, out_type, od);
+  fake::AddOp(g, code, {in, Int32Vector(g, {axis})}, y);
+  g.outputs = {y};
+  Floats want(Count(od), 0.f), best(Count(od), 0.f);
+  for (size_t i = 0; i < x.size(); ++i) {
+    Ints c = Coords(i, d);
+    const int k = c[a];
+    c.erase(c.begin() + a);
+    const size_t o = Flat(c, od);
+    const bool better = code == kLiteRtOpCodeTflArgMax ? x[i] > best[o] : x[i] < best[o];
+    if (k == 0 || better) best[o] = x[i], want[o] = static_cast<float>(k);  // ties keep the first
+  }
+  Expect(name, b, g, {Wire(type, x)}, want);
+}
+
+void CaseCumsum(const Backend& b, const char* name, LiteRtElementType type, const Ints& d, int axis, bool exclusive,
+                bool reverse, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats x = type == kI32 ? RandomInts(Count(d), seed, 20, -10) : Random(Count(d), seed);
+  LiteRtTensor in = TypedInput(g, type, d), y = fake::AddTypedTensor(g, type, d);
+  fake::OpOptions o;
+  o.exclusive = exclusive, o.reverse = reverse;
+  fake::AddOp(g, kLiteRtOpCodeTflCumsum, {in, Int32Vector(g, {axis})}, y, o);
+  g.outputs = {y};
+  const size_t a = static_cast<size_t>(axis < 0 ? axis + static_cast<int>(d.size()) : axis);
+  Floats want(x.size(), 0.f);
+  for (size_t i = 0; i < x.size(); ++i) {
+    const Ints c = Coords(i, d);
+    for (int k = 0; k < d[a]; ++k) {
+      const bool take = reverse ? (exclusive ? k > c[a] : k >= c[a]) : (exclusive ? k < c[a] : k <= c[a]);
+      if (!take) continue;
+      Ints s = c;
+      s[a] = k;
+      want[i] += x[Flat(s, d)];
+    }
+  }
+  Expect(name, b, g, {Wire(type, x)}, want, kPortAbs, kPortRel);
+}
+
+void CaseTopK(const Backend& b, const char* name, LiteRtElementType type, const Ints& d, int k,
+              LiteRtElementType index_type) {
+  LiteRtSubgraphT g;
+  const size_t n = Count(d), cols = static_cast<size_t>(d.back());
+  Floats x(n);  // distinct values: 37 is prime to the sizes used
+  for (size_t i = 0; i < n; ++i) x[i] = static_cast<float>((i * 37) % n) - static_cast<float>(n / 2);
+  Ints od = d;
+  od.back() = k;
+  LiteRtTensor in = TypedInput(g, type, d);
+  LiteRtTensor values = fake::AddTypedTensor(g, type, od), indices = fake::AddTypedTensor(g, index_type, od);
+  fake::AddMultiOutputOp(g, kLiteRtOpCodeTflTopkV2, {in, Int32Vector(g, {k})}, {values, indices});
+  g.outputs = {values, indices};
+  Floats want_v, want_i;
+  for (size_t r = 0; r < n / cols; ++r) {
+    std::vector<size_t> order(cols);
+    for (size_t j = 0; j < cols; ++j) order[j] = j;
+    std::stable_sort(order.begin(), order.end(), [&](size_t p, size_t q) { return x[r * cols + p] > x[r * cols + q]; });
+    for (int j = 0; j < k; ++j) {
+      want_v.push_back(x[r * cols + order[j]]);
+      want_i.push_back(static_cast<float>(order[j]));
+    }
+  }
+  ExpectAll(name, b, g, {Wire(type, x)}, {want_v, want_i});
+}
+
+// `start`, `step` and `count` per input axis are the expected selection (count 1 for a shrunk axis).
+void CaseStridedSlice(const Backend& b, const char* name, LiteRtElementType type, const Ints& d,
+                      const std::vector<int32_t>& begin, const std::vector<int32_t>& end,
+                      const std::vector<int32_t>& strides, const fake::OpOptions& o, const Ints& od,
+                      const Ints& start, const Ints& step, const Ints& count, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats x = type == kI32 ? RandomInts(Count(d), seed, 100) : Random(Count(d), seed);
+  LiteRtTensor in = TypedInput(g, type, d), y = fake::AddTypedTensor(g, type, od);
+  fake::AddOp(g, kLiteRtOpCodeTflStridedSlice, {in, Int32Vector(g, begin), Int32Vector(g, end), Int32Vector(g, strides)},
+              y, o);
+  g.outputs = {y};
+  Floats want(Count(count));
+  for (size_t i = 0; i < want.size(); ++i) {
+    Ints c = Coords(i, count);
+    for (size_t k = 0; k < c.size(); ++k) c[k] = start[k] + c[k] * step[k];
+    want[i] = x[Flat(c, d)];
+  }
+  Expect(name, b, g, {Wire(type, x)}, want);
+}
+
+Floats Part(const Floats& x, const Ints& d, size_t axis, int start, int len) {
+  Ints od = d;
+  od[axis] = len;
+  Floats y(Count(od));
+  for (size_t i = 0; i < y.size(); ++i) {
+    Ints c = Coords(i, od);
+    c[axis] += start;
+    y[i] = x[Flat(c, d)];
+  }
+  return y;
+}
+
+// SPLIT (`sizes` all equal) or SPLIT_V (`sizes` as given, one may be -1 and is then `fill`).
+void CaseSplit(const Backend& b, const char* name, bool v, LiteRtElementType type, const Ints& d, int axis,
+               const std::vector<int32_t>& sizes, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const size_t a = static_cast<size_t>(axis < 0 ? axis + static_cast<int>(d.size()) : axis);
+  const Floats x = type == kI32 ? RandomInts(Count(d), seed, 100) : Random(Count(d), seed);
+  int known = 0;
+  for (int32_t s : sizes) known += s > 0 ? s : 0;
+  LiteRtTensor in = TypedInput(g, type, d);
+  std::vector<LiteRtTensor> outs;
+  std::vector<Floats> want;
+  int start = 0;
+  for (int32_t s : sizes) {
+    const int len = s > 0 ? s : d[a] - known;
+    Ints od = d;
+    od[a] = len;
+    outs.push_back(fake::AddTypedTensor(g, type, od));
+    want.push_back(Part(x, d, a, start, len));
+    start += len;
+  }
+  if (v) {
+    fake::AddMultiOutputOp(g, kLiteRtOpCodeTflSplitV, {in, Int32Vector(g, sizes), Int32Vector(g, {axis})}, outs);
+  } else {
+    fake::AddMultiOutputOp(g, kLiteRtOpCodeTflSplit, {Int32Vector(g, {axis}), in}, outs);
+  }
+  g.outputs = outs;
+  ExpectAll(name, b, g, {Wire(type, x)}, want);
+}
+
+void CaseUnpack(const Backend& b, const char* name, LiteRtElementType type, const Ints& d, int axis, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const size_t a = static_cast<size_t>(axis < 0 ? axis + static_cast<int>(d.size()) : axis);
+  const Floats x = type == kI32 ? RandomInts(Count(d), seed, 100) : Random(Count(d), seed);
+  Ints od = d;
+  od.erase(od.begin() + a);
+  LiteRtTensor in = TypedInput(g, type, d);
+  std::vector<LiteRtTensor> outs;
+  std::vector<Floats> want;
+  for (int k = 0; k < d[a]; ++k) {
+    outs.push_back(fake::AddTypedTensor(g, type, od));
+    want.push_back(Part(x, d, a, k, 1));
+  }
+  fake::OpOptions o;
+  o.axis = axis;
+  fake::AddMultiOutputOp(g, kLiteRtOpCodeTflUnpack, {in}, outs, o);
+  g.outputs = outs;
+  ExpectAll(name, b, g, {Wire(type, x)}, want);
+}
+
+// Maps an output coordinate to the input coordinate it copies; false where the output is `fill`.
+using IndexMap = std::function<bool(Ints*)>;
+
+Floats Remap(const Floats& x, const Ints& d, const Ints& od, const IndexMap& map, float fill) {
+  Floats y(Count(od));
+  for (size_t i = 0; i < y.size(); ++i) {
+    Ints c = Coords(i, od);
+    y[i] = map(&c) ? x[Flat(c, d)] : fill;
+  }
+  return y;
+}
+
+// A one-input op with constant int32 operands; the reference maps output coordinates to input ones.
+void CaseIndexOp(const Backend& b, const char* name, LiteRtOpCode code, LiteRtElementType type, const Ints& d,
+                 const std::vector<std::pair<Ints, std::vector<int32_t>>>& operands, const Ints& od,
+                 const IndexMap& map, uint32_t seed, const fake::OpOptions& o = {},
+                 const Floats& extra_value = {}, float fill = 0.f) {
+  LiteRtSubgraphT g;
+  const Floats x = type == kI32 ? RandomInts(Count(d), seed, 100, -50) : Random(Count(d), seed);
+  std::vector<LiteRtTensor> ins = {TypedInput(g, type, d)};
+  for (const auto& [dims, values] : operands) ins.push_back(fake::AddInt32Constant(g, dims, values));
+  if (!extra_value.empty()) ins.push_back(TypedConst(g, type, {}, extra_value));
+  LiteRtTensor y = fake::AddTypedTensor(g, type, od);
+  fake::AddOp(g, code, ins, y, o);
+  g.outputs = {y};
+  Expect(name, b, g, {Wire(type, x)}, Remap(x, d, od, map, fill));
+}
+
+void CaseTile(const Backend& b, const char* name, LiteRtElementType type, const Ints& d,
+              const std::vector<int32_t>& multiples, uint32_t seed) {
+  Ints od = d;
+  for (size_t i = 0; i < d.size(); ++i) od[i] *= multiples[i];
+  CaseIndexOp(b, name, kLiteRtOpCodeTflTile, type, d, {{{static_cast<int>(d.size())}, multiples}}, od,
+              [&](Ints* c) {
+                for (size_t i = 0; i < c->size(); ++i) (*c)[i] %= d[i];
+                return true;
+              },
+              seed);
+}
+
+void CaseReverse(const Backend& b, const char* name, LiteRtElementType type, const Ints& d,
+                 const std::vector<int32_t>& axes, uint32_t seed) {
+  CaseIndexOp(b, name, kLiteRtOpCodeTflReverseV2, type, d, {{{static_cast<int>(axes.size())}, axes}}, d,
+              [&](Ints* c) {
+                for (int32_t a : axes) {
+                  const size_t k = static_cast<size_t>(a < 0 ? a + static_cast<int>(d.size()) : a);
+                  (*c)[k] = d[k] - 1 - (*c)[k];
+                }
+                return true;
+              },
+              seed);
+}
+
+void CasePadV2(const Backend& b, const char* name, LiteRtElementType type, const Ints& d,
+               const std::vector<int32_t>& pads, float value, uint32_t seed) {
+  Ints od = d;
+  for (size_t i = 0; i < d.size(); ++i) od[i] += pads[2 * i] + pads[2 * i + 1];
+  CaseIndexOp(b, name, kLiteRtOpCodeTflPadv2, type, d, {{{static_cast<int>(d.size()), 2}, pads}}, od,
+              [&](Ints* c) {
+                for (size_t i = 0; i < c->size(); ++i) {
+                  (*c)[i] -= pads[2 * i];
+                  if ((*c)[i] < 0 || (*c)[i] >= d[i]) return false;
+                }
+                return true;
+              },
+              seed, {}, {value}, value);
+}
+
+void CaseMirrorPad(const Backend& b, const char* name, LiteRtElementType type, const Ints& d,
+                   const std::vector<int32_t>& pads, bool symmetric, uint32_t seed) {
+  Ints od = d;
+  for (size_t i = 0; i < d.size(); ++i) od[i] += pads[2 * i] + pads[2 * i + 1];
+  fake::OpOptions o;
+  o.mirror_mode = symmetric ? 1 : 0;
+  CaseIndexOp(b, name, kLiteRtOpCodeTflMirrorPad, type, d, {{{static_cast<int>(d.size()), 2}, pads}}, od,
+              [&](Ints* c) {
+                for (size_t i = 0; i < c->size(); ++i) {
+                  int& k = (*c)[i];
+                  k -= pads[2 * i];
+                  if (k < 0) k = symmetric ? -k - 1 : -k;
+                  if (k >= d[i]) k = symmetric ? 2 * d[i] - 1 - k : 2 * d[i] - 2 - k;
+                }
+                return true;
+              },
+              seed, o);
+}
+
+void CaseSpaceDepth(const Backend& b, const char* name, bool to_depth, const Ints& d, int block, uint32_t seed) {
+  const Ints od = to_depth ? Ints{d[0], d[1] / block, d[2] / block, d[3] * block * block}
+                           : Ints{d[0], d[1] * block, d[2] * block, d[3] / (block * block)};
+  fake::OpOptions o;
+  o.block_size = block;
+  CaseIndexOp(b, name, to_depth ? kLiteRtOpCodeTflSpaceToDepth : kLiteRtOpCodeTflDepthToSpace, kF32, d, {}, od,
+              [&](Ints* c) {
+                Ints& v = *c;
+                if (to_depth) {
+                  const int offset = v[3] / d[3];
+                  v = {v[0], v[1] * block + offset / block, v[2] * block + offset % block, v[3] % d[3]};
+                } else {
+                  const int offset = (v[1] % block) * block + v[2] % block;
+                  v = {v[0], v[1] / block, v[2] / block, offset * od[3] + v[3]};
+                }
+                return true;
+              },
+              seed, o);
+}
+
+// SPACE_TO_BATCH_ND and BATCH_TO_SPACE_ND on NHWC with a 2-D block, as TFLite's reference kernels.
+void CaseSpaceBatch(const Backend& b, const char* name, bool to_batch, const Ints& d, const std::vector<int32_t>& block,
+                    const std::vector<int32_t>& pads, const Ints& od, uint32_t seed) {
+  const int bh = block[0], bw = block[1];
+  CaseIndexOp(b, name, to_batch ? kLiteRtOpCodeTflSpaceToBatchNd : kLiteRtOpCodeTflBatchToSpaceNd, kF32, d,
+              {{{2}, block}, {{2, 2}, pads}}, od,
+              [&](Ints* c) {
+                Ints& v = *c;
+                if (to_batch) {
+                  const int n = v[0] % d[0], shift = v[0] / d[0];
+                  const int h = v[1] * bh + shift / bw - pads[0], w = v[2] * bw + shift % bw - pads[2];
+                  if (h < 0 || h >= d[1] || w < 0 || w >= d[2]) return false;
+                  v = {n, h, w, v[3]};
+                } else {  // the input batch whose block offset lands on this output position
+                  const int h = v[1] + pads[0], w = v[2] + pads[2];
+                  v = {((h % bh) * bw + w % bw) * od[0] + v[0], h / bh, w / bw, v[3]};
+                }
+                return true;
+              },
+              seed);
+}
+
+void CaseGather(const Backend& b, const char* name, LiteRtElementType type, const Ints& pd, LiteRtElementType idx_type,
+                const Ints& id, const Floats& indices, bool indices_const, int axis, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const size_t a = static_cast<size_t>(axis < 0 ? axis + static_cast<int>(pd.size()) : axis);
+  const Floats x = type == kI32 ? RandomInts(Count(pd), seed, 100) : Random(Count(pd), seed);
+  Ints od(pd.begin(), pd.begin() + a);
+  od.insert(od.end(), id.begin(), id.end());
+  od.insert(od.end(), pd.begin() + a + 1, pd.end());
+  LiteRtTensor p = TypedInput(g, type, pd);
+  LiteRtTensor idx = indices_const ? TypedConst(g, idx_type, id, indices) : TypedInput(g, idx_type, id);
+  LiteRtTensor y = fake::AddTypedTensor(g, type, od);
+  fake::OpOptions o;
+  o.axis = axis;
+  fake::AddOp(g, kLiteRtOpCodeTflGather, {p, idx}, y, o);
+  g.outputs = {y};
+  Floats want(Count(od));
+  for (size_t i = 0; i < want.size(); ++i) {
+    const Ints c = Coords(i, od);
+    Ints src(c.begin(), c.begin() + a);
+    const Ints ic(c.begin() + a, c.begin() + a + id.size());
+    src.push_back(static_cast<int>(indices[Flat(ic, id)]));
+    src.insert(src.end(), c.begin() + a + id.size(), c.end());
+    want[i] = x[Flat(src, pd)];
+  }
+  std::vector<Floats> in = {Wire(type, x)};
+  if (!indices_const) in.push_back(Wire(idx_type, indices));
+  Expect(name, b, g, in, want);
+}
+
+void CaseOneHot(const Backend& b, const char* name, const Floats& indices, int depth, int axis, float on, float off) {
+  LiteRtSubgraphT g;
+  const int n = static_cast<int>(indices.size());
+  const Ints od = axis == -1 ? Ints{n, depth} : Ints{depth, n};
+  LiteRtTensor idx = TypedInput(g, kI32, {n}), y = fake::AddTensor(g, od);
+  fake::OpOptions o;
+  o.axis = axis;
+  fake::AddOp(g, kLiteRtOpCodeTflOneHot,
+              {idx, TypedConst(g, kI32, {}, {static_cast<float>(depth)}), TypedConst(g, kF32, {}, {on}),
+               TypedConst(g, kF32, {}, {off})},
+              y, o);
+  g.outputs = {y};
+  Floats want(Count(od));
+  for (size_t i = 0; i < want.size(); ++i) {
+    const Ints c = Coords(i, od);
+    const int row = axis == -1 ? c[0] : c[1], pos = axis == -1 ? c[1] : c[0];
+    want[i] = static_cast<int>(indices[row]) == pos ? on : off;
+  }
+  Expect(name, b, g, {Wire(kI32, indices)}, want, kPortAbs, kPortRel);
+}
+
+// Index tuples outside the output are dropped.
+void CaseScatterNd(const Backend& b, const char* name, LiteRtElementType idx_type, const Ints& id, const Floats& indices,
+                   bool indices_const, const Ints& od, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const size_t k = static_cast<size_t>(id.back());
+  Ints ud(id.begin(), id.end() - 1);
+  ud.insert(ud.end(), od.begin() + k, od.end());
+  const Floats u = Random(Count(ud), seed);
+  LiteRtTensor idx = indices_const ? TypedConst(g, idx_type, id, indices) : TypedInput(g, idx_type, id);
+  LiteRtTensor upd = Input(g, ud), y = fake::AddTensor(g, od);
+  std::vector<int32_t> shape(od.begin(), od.end());
+  fake::AddOp(g, kLiteRtOpCodeTflScatterNd, {idx, upd, Int32Vector(g, shape)}, y);
+  g.outputs = {y};
+  Floats want(Count(od), 0.f);
+  const size_t tuples = Count(id) / k, slice = Count(od) / Count(Ints(od.begin(), od.begin() + k));
+  for (size_t t = 0; t < tuples; ++t) {
+    size_t base = 0;
+    bool inside = true;
+    for (size_t j = 0; j < k; ++j) {
+      const int v = static_cast<int>(indices[t * k + j]);
+      inside = inside && v >= 0 && v < od[j];
+      base = base * static_cast<size_t>(od[j]) + static_cast<size_t>(std::max(v, 0));
+    }
+    if (!inside) continue;
+    for (size_t s = 0; s < slice; ++s) want[base * slice + s] += u[t * slice + s];
+  }
+  std::vector<Floats> in;
+  if (!indices_const) in.push_back(Wire(idx_type, indices));
+  in.push_back(u);
+  Expect(name, b, g, in, want, kPortAbs, kPortRel);
+}
+
+// Rows whose id is outside [0, segments) are dropped; empty segments hold the identity.
+void CaseSegment(const Backend& b, const char* name, LiteRtOpCode code, int cols, const std::vector<int32_t>& ids,
+                 int segments, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const int rows = static_cast<int>(ids.size());
+  const Floats x = Random(static_cast<size_t>(rows) * cols, seed, 0.5f, 1.5f);
+  LiteRtTensor in = Input(g, {rows, cols}), y = fake::AddTensor(g, {segments, cols});
+  std::vector<LiteRtTensor> ins = {in, fake::AddInt32Constant(g, {rows}, ids)};
+  if (code != kLiteRtOpCodeTflSegmentSum) ins.push_back(TypedConst(g, kI32, {}, {static_cast<float>(segments)}));
+  fake::AddOp(g, code, ins, y);
+  g.outputs = {y};
+  float identity = 0.f;
+  if (code == kLiteRtOpCodeTflUnsortedSegmentMax) identity = std::numeric_limits<float>::lowest();
+  if (code == kLiteRtOpCodeTflUnsortedSegmentMin) identity = std::numeric_limits<float>::max();
+  if (code == kLiteRtOpCodeTflUnsortedSegmentProd) identity = 1.f;
+  Floats want(static_cast<size_t>(segments) * cols, identity);
+  for (int r = 0; r < rows; ++r) {
+    if (ids[r] < 0 || ids[r] >= segments) continue;
+    for (int j = 0; j < cols; ++j) {
+      float& acc = want[static_cast<size_t>(ids[r]) * cols + j];
+      const float v = x[static_cast<size_t>(r) * cols + j];
+      switch (code) {
+        case kLiteRtOpCodeTflUnsortedSegmentMax: acc = std::max(acc, v); break;
+        case kLiteRtOpCodeTflUnsortedSegmentMin: acc = std::min(acc, v); break;
+        case kLiteRtOpCodeTflUnsortedSegmentProd: acc *= v; break;
+        default: acc += v; break;
+      }
+    }
+  }
+  Expect(name, b, g, {x}, want, kPortAbs, kPortRel);
+}
+
+// TFLite's TRANSPOSE_CONV: every input pixel scatters filter * x into the output, offset by the
+// padding of the forward convolution whose input has the output's size.
+void CaseTransposeConv(const Backend& b, const char* name, const Ints& xd, const Ints& wd, const Ints& od, bool same,
+                       int stride, bool bias, uint32_t act, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats x = Random(Count(xd), seed), w = Random(Count(wd), seed + 1), bv = Random(static_cast<size_t>(wd[0]), seed + 2);
+  LiteRtTensor in = Input(g, xd), y = fake::AddTensor(g, od);
+  std::vector<LiteRtTensor> ins = {Int32Vector(g, {od[0], od[1], od[2], od[3]}), fake::AddConstant(g, wd, w), in};
+  if (bias) ins.push_back(fake::AddConstant(g, {wd[0]}, bv));
+  fake::OpOptions o;
+  o.padding = same ? 0 : 1;
+  o.stride_h = o.stride_w = stride;
+  o.fused_activation = act;
+  fake::AddOp(g, kLiteRtOpCodeTflTransposeConv, ins, y, o);
+  g.outputs = {y};
+  const int oc = wd[0], kh = wd[1], kw = wd[2], ic = wd[3];
+  int pad[2];
+  for (int i = 0; i < 2; ++i) {
+    const int o_size = od[1 + i], k = wd[1 + i];
+    const int conv_out = same ? (o_size + stride - 1) / stride : (o_size - k + stride) / stride;
+    pad[i] = std::max((conv_out - 1) * stride + k - o_size, 0) / 2;
+  }
+  Floats want(Count(od), 0.f);
+  for (int n = 0; n < xd[0]; ++n)
+    for (int iy = 0; iy < xd[1]; ++iy)
+      for (int ix = 0; ix < xd[2]; ++ix)
+        for (int ky = 0; ky < kh; ++ky)
+          for (int kx = 0; kx < kw; ++kx) {
+            const int oy = iy * stride - pad[0] + ky, ox = ix * stride - pad[1] + kx;
+            if (oy < 0 || oy >= od[1] || ox < 0 || ox >= od[2]) continue;
+            for (int co = 0; co < oc; ++co)
+              for (int ci = 0; ci < ic; ++ci) {
+                want[Flat({n, oy, ox, co}, od)] += x[Flat({n, iy, ix, ci}, xd)] * w[Flat({co, ky, kx, ci}, wd)];
+              }
+          }
+  for (size_t i = 0; i < want.size(); ++i) want[i] = Activate(want[i] + (bias ? bv[i % oc] : 0.f), act);
+  Expect(name, b, g, {x}, want, kPortAbs, kPortRel);
+}
+
+void CaseL2Pool(const Backend& b, const char* name, const Ints& xd, int k, const Window& win, uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats x = Random(Count(xd), seed);
+  const int oh = OutSize(win.same, xd[1], k, win.sh, 1), ow = OutSize(win.same, xd[2], k, win.sw, 1);
+  LiteRtTensor in = Input(g, xd), y = fake::AddTensor(g, {xd[0], oh, ow, xd[3]});
+  fake::OpOptions o = Opts(win, 0);
+  o.filter_h = o.filter_w = k;
+  fake::AddOp(g, kLiteRtOpCodeTflL2Pool2d, {in}, y, o);
+  g.outputs = {y};
+  Floats squares = x;
+  for (float& v : squares) v *= v;
+  Floats want = RefPool(squares, xd, k, k, win, true, 0);
+  for (float& v : want) v = std::sqrt(v);
+  Expect(name, b, g, {x}, want, kPortAbs, kPortRel);
+}
+
+// TFLite's reference RESIZE_BILINEAR and RESIZE_NEAREST_NEIGHBOR.
+void CaseResize(const Backend& b, const char* name, bool nearest, const Ints& xd, int oh, int ow, bool align, bool half,
+                uint32_t seed) {
+  LiteRtSubgraphT g;
+  const Floats x = Random(Count(xd), seed);
+  const Ints od = {xd[0], oh, ow, xd[3]};
+  LiteRtTensor in = Input(g, xd), y = fake::AddTensor(g, od);
+  fake::OpOptions o;
+  o.align_corners = align, o.half_pixel_centers = half;
+  fake::AddOp(g, nearest ? kLiteRtOpCodeTflResizeNearestNeighbor : kLiteRtOpCodeTflResizeBilinear,
+              {in, Int32Vector(g, {oh, ow})}, y, o);
+  g.outputs = {y};
+  auto scale = [&](int in_size, int out_size) {
+    return align && out_size > 1 ? static_cast<float>(in_size - 1) / static_cast<float>(out_size - 1)
+                                 : static_cast<float>(in_size) / static_cast<float>(out_size);
+  };
+  const float sh = scale(xd[1], oh), sw = scale(xd[2], ow);
+  auto at = [&](int n, int h, int w, int c) { return x[Flat({n, h, w, c}, xd)]; };
+  Floats want(Count(od));
+  for (size_t i = 0; i < want.size(); ++i) {
+    const Ints c = Coords(i, od);
+    if (nearest) {
+      auto source = [&](int v, float s, int size) {
+        const float f = (static_cast<float>(v) + (half ? 0.5f : 0.f)) * s;
+        int r = std::min(static_cast<int>(align ? std::round(f) : std::floor(f)), size - 1);
+        return half ? std::max(r, 0) : r;
+      };
+      want[i] = at(c[0], source(c[1], sh, xd[1]), source(c[2], sw, xd[2]), c[3]);
+    } else {
+      auto source = [&](int v, float s, int size, float* f, int* lo, int* hi) {
+        *f = half ? (static_cast<float>(v) + 0.5f) * s - 0.5f : static_cast<float>(v) * s;
+        *lo = std::max(static_cast<int>(std::floor(*f)), 0);
+        *hi = std::min(static_cast<int>(std::ceil(*f)), size - 1);
+      };
+      float fy, fx;
+      int y0, y1, x0, x1;
+      source(c[1], sh, xd[1], &fy, &y0, &y1);
+      source(c[2], sw, xd[2], &fx, &x0, &x1);
+      const float dy = fy - static_cast<float>(y0), dx = fx - static_cast<float>(x0);
+      want[i] = at(c[0], y0, x0, c[3]) * (1 - dy) * (1 - dx) + at(c[0], y1, x0, c[3]) * dy * (1 - dx) +
+                at(c[0], y0, x1, c[3]) * (1 - dy) * dx + at(c[0], y1, x1, c[3]) * dy * dx;
+    }
+  }
+  Expect(name, b, g, {x}, want, kPortAbs, kPortRel);
+}
+
+void CasePorted(const Backend& b) {
+  // Element-wise.
+  const Ints d = {2, 3, 4};
+  const size_t n = Count(d);
+  CaseMap(b, "square f32", kLiteRtOpCodeTflSquare, kF32, d, Random(n, 600, -3.f, 3.f), [](float v) { return v * v; });
+  CaseMap(b, "square i32", kLiteRtOpCodeTflSquare, kI32, {2, 4}, RandomInts(8, 601, 200, -100),
+          [](float v) { return v * v; });
+  CaseZip(b, "squared difference broadcast", kLiteRtOpCodeTflSquaredDifference, kF32, d, {4}, true,
+          Random(n, 602), Random(4, 603), [](float x, float y) { return (x - y) * (x - y); }, kF32);
+  CaseZip(b, "pow", kLiteRtOpCodeTflPow, kF32, {2, 4}, {2, 4}, false, Random(8, 604, 0.5f, 2.f),
+          Random(8, 605, -2.f, 2.f), [](float x, float y) { return std::pow(x, y); }, kF32);
+  CaseZip(b, "pow constant exponent", kLiteRtOpCodeTflPow, kF32, d, {}, true, Random(n, 606, -2.f, 2.f), {2.f},
+          [](float x, float y) { return std::pow(x, y); }, kF32);
+  CaseMap(b, "floor", kLiteRtOpCodeTflFloor, kF32, d, Random(n, 607, -9.f, 9.f), [](float v) { return std::floor(v); });
+  CaseMap(b, "ceil", kLiteRtOpCodeTflCeil, kF32, d, Random(n, 608, -9.f, 9.f), [](float v) { return std::ceil(v); });
+  CaseMap(b, "round half to even", kLiteRtOpCodeTflRound, kF32, {2, 4}, {-2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 0.4f, -0.6f},
+          [](float v) { return std::nearbyint(v); });
+  CaseMap(b, "round", kLiteRtOpCodeTflRound, kF32, d, Random(n, 609, -9.f, 9.f), [](float v) { return std::nearbyint(v); });
+  CaseMap(b, "sign", kLiteRtOpCodeTflSign, kF32, {6}, {-3.f, 0.f, 2.5f, -0.1f, 0.f, 7.f},
+          [](float v) { return static_cast<float>((v > 0.f) - (v < 0.f)); });
+  CaseZip(b, "floor div f32", kLiteRtOpCodeTflFloorDiv, kF32, {2, 8}, {2, 8}, false, Random(16, 610, -9.f, 9.f),
+          Random(16, 611, 0.5f, 3.f), [](float x, float y) { return std::floor(x / y); }, kF32);
+  CaseZip(b, "floor div f32 constant divisor", kLiteRtOpCodeTflFloorDiv, kF32, {2, 8}, {}, true,
+          Random(16, 612, -9.f, 9.f), {-2.f}, [](float x, float y) { return std::floor(x / y); }, kF32);
+  CaseZip(b, "floor mod f32", kLiteRtOpCodeTflFloorMod, kF32, {2, 8}, {2, 8}, false, Random(16, 613, -9.f, 9.f),
+          {1.5f, -1.5f, 2.f, -2.f, 3.f, -3.f, 0.7f, -0.7f, 1.5f, -1.5f, 2.f, -2.f, 3.f, -3.f, 0.7f, -0.7f}, FloorModRef, kF32);
+  const Floats signed_a = RandomInts(16, 614, 41, -20);
+  const Floats signed_b = {3, -3, 2, -2, 0, 5, -5, 1, 7, -7, 0, 4, -4, 6, -6, 1};
+  CaseZip(b, "floor div i32 signs and zero divisor", kLiteRtOpCodeTflFloorDiv, kI32, {16}, {16}, false, signed_a, signed_b,
+          [](float x, float y) { return IntFloorRef(true, x, y); }, kI32, 0.f, 0.f);
+  CaseZip(b, "floor mod i32 signs and zero divisor", kLiteRtOpCodeTflFloorMod, kI32, {16}, {16}, false, signed_a, signed_b,
+          [](float x, float y) { return IntFloorRef(false, x, y); }, kI32, 0.f, 0.f);
+  {
+    Floats big_a = RandomInts(64 * 64, 615, 1 << 25, -(1 << 24)), big_b(64 * 64);
+    const Floats small = RandomInts(64 * 64, 616, 2001, -1000), large = RandomInts(64 * 64, 617, 1 << 25, -(1 << 24));
+    for (size_t i = 0; i < big_b.size(); ++i) big_b[i] = i % 3 == 0 ? large[i] : small[i];
+    CaseZip(b, "floor mod i32 large", kLiteRtOpCodeTflFloorMod, kI32, {64, 64}, {64, 64}, false, big_a, big_b,
+            [](float x, float y) { return IntFloorRef(false, x, y); }, kI32, 0.f, 0.f);
+  }
+  CaseAddN(b, "add n 3", kF32, {2, 3}, 3, 618);
+  CaseAddN(b, "add n 4 rank 1", kF32, {5}, 4, 619);
+  CaseAddN(b, "add n i32", kI32, {2, 3}, 2, 620);
+  CaseMap(b, "logical not", kLiteRtOpCodeTflLogicalNot, kBool, {2, 4}, RandomInts(8, 621, 2),
+          [](float v) { return v == 0.f ? 1.f : 0.f; });
+  CaseZip(b, "logical or broadcast", kLiteRtOpCodeTflLogicalOr, kBool, {3, 4}, {4}, true, RandomInts(12, 622, 2),
+          RandomInts(4, 623, 2), [](float x, float y) { return (x != 0.f || y != 0.f) ? 1.f : 0.f; }, kBool);
+  CaseZip(b, "logical or", kLiteRtOpCodeTflLogicalOr, kBool, {6}, {6}, false, RandomInts(6, 624, 2),
+          RandomInts(6, 625, 2), [](float x, float y) { return (x != 0.f || y != 0.f) ? 1.f : 0.f; }, kBool);
+  {
+    fake::OpOptions approx;
+    approx.approximate = true;
+    CaseMap(b, "gelu", kLiteRtOpCodeTflGelu, kF32, d, Random(n, 626, -4.f, 4.f),
+            [](float v) { return 0.5f * v * (1.f + std::erf(v / std::sqrt(2.f))); });
+    CaseMap(b, "gelu approximate", kLiteRtOpCodeTflGelu, kF32, d, Random(n, 627, -4.f, 4.f),
+            [](float v) { return 0.5f * v * (1.f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v))); }, approx);
+  }
+  CaseMap(b, "hard swish", kLiteRtOpCodeTflHardSwish, kF32, d, Random(n, 628, -5.f, 5.f),
+          [](float v) { return v * std::min(std::max(v + 3.f, 0.f), 6.f) / 6.f; });
+  CaseMap(b, "elu", kLiteRtOpCodeTflElu, kF32, d, Random(n, 629, -3.f, 3.f),
+          [](float v) { return v < 0.f ? std::expm1(v) : v; });
+  {
+    fake::OpOptions o;
+    o.alpha = 0.2f;
+    CaseMap(b, "leaky relu", kLiteRtOpCodeTflLeakyRelu, kF32, d, Random(n, 630, -3.f, 3.f),
+            [](float v) { return v < 0.f ? 0.2f * v : v; }, o);
+  }
+  CasePrelu(b, "prelu constant channel alpha", d, {4}, true, 631);
+  CasePrelu(b, "prelu input alpha", {2, 5}, {2, 5}, false, 632);
+  CaseMap(b, "relu 0 to 1", kLiteRtOpCodeTflRelu0To1, kF32, d, Random(n, 633, -2.f, 2.f),
+          [](float v) { return std::min(std::max(v, 0.f), 1.f); });
+  CaseLogSoftmax(b, "log softmax", 3, 6, 634);
+  CaseL2Norm(b, "l2 normalization rank 1", {8}, 1.f, 635);
+  CaseL2Norm(b, "l2 normalization rank 2", {3, 5}, 1.f, 636);
+  CaseL2Norm(b, "l2 normalization rank 4", {2, 3, 4, 5}, 1.f, 637);
+  CaseL2Norm(b, "l2 normalization wide rows", {4, 1024}, 1.f, 638);
+  CaseL2Norm(b, "l2 normalization single column", {6, 1}, 1.f, 639);
+  CaseL2Norm(b, "l2 normalization floor", {3, 5}, 1e-9f, 640);
+
+  // Constant results.
+  CaseZerosLike(b, "zeros like f32", kF32, false, 650);
+  CaseZerosLike(b, "zeros like i32", kI32, false, 651);
+  CaseZerosLike(b, "zeros like then add", kF32, true, 652);
+  CaseFill(b, "fill constant", kF32, 2.5f, false, kLiteRtOpCodeTflCustom, 653);
+  CaseFill(b, "fill constant then add", kF32, 2.5f, false, kLiteRtOpCodeTflAdd, 654);
+  CaseFill(b, "fill zero then add", kF32, 0.f, false, kLiteRtOpCodeTflAdd, 655);
+  CaseFill(b, "fill one then mul", kF32, 1.f, false, kLiteRtOpCodeTflMul, 656);
+  CaseFill(b, "fill zero i32 cast then add", kI32, 0.f, false, kLiteRtOpCodeTflAdd, 657);
+  CaseFill(b, "fill runtime value", kF32, -1.25f, true, kLiteRtOpCodeTflCustom, 658);
+  CaseShape(b, "shape rank 3", kI32, false, 659);
+  CaseShape(b, "shape i64", kI64, false, 660);
+  CaseShape(b, "shape then cast add", kI32, true, 661);
+  CaseRange(b, "range f32 plus input", kF32, 0.5f, 4.5f, 0.5f, {0.5f, 1.f, 1.5f, 2.f, 2.5f, 3.f, 3.5f, 4.f}, true, 662);
+  CaseRange(b, "range i32", kI32, 0, 8, 1, {0, 1, 2, 3, 4, 5, 6, 7}, true, 663);
+  CaseRange(b, "range i32 step 2", kI32, 0, 5, 2, {0, 2, 4}, true, 664);
+  CaseRange(b, "range i32 negative", kI32, 5, -1, -2, {5, 3, 1}, true, 665);
+  CaseRange(b, "range alone", kI32, 2, 6, 1, {2, 3, 4, 5}, false, 666);
+
+  // Reductions, arg reductions, scans.
+  auto max_f = [](float a, float c) { return std::max(a, c); };
+  auto min_f = [](float a, float c) { return std::min(a, c); };
+  const float lowest = std::numeric_limits<float>::lowest(), highest = std::numeric_limits<float>::max();
+  CaseReduce(b, "reduce max", kLiteRtOpCodeTflReduceMax, kF32, d, {1}, false, Random(n, 670), lowest, max_f);
+  CaseReduce(b, "reduce max keep dims", kLiteRtOpCodeTflReduceMax, kF32, d, {0, 2}, true, Random(n, 671), lowest, max_f);
+  CaseReduce(b, "reduce max i32", kLiteRtOpCodeTflReduceMax, kI32, d, {-1}, false, RandomInts(n, 672, 100, -50), lowest,
+             max_f);
+  CaseReduce(b, "reduce min", kLiteRtOpCodeTflReduceMin, kF32, d, {2}, false, Random(n, 673), highest, min_f);
+  CaseReduce(b, "reduce min keep dims i32", kLiteRtOpCodeTflReduceMin, kI32, d, {1}, true, RandomInts(n, 674, 100, -50),
+             highest, min_f);
+  auto mul_f = [](float a, float c) { return a * c; };
+  CaseReduce(b, "reduce prod mid", kLiteRtOpCodeTflReduceProd, kF32, d, {1}, false, Random(n, 675, 0.5f, 1.5f), 1.f, mul_f);
+  CaseReduce(b, "reduce prod last keep", kLiteRtOpCodeTflReduceProd, kF32, d, {2}, true, Random(n, 676, 0.5f, 1.5f), 1.f,
+             mul_f);
+  CaseReduce(b, "reduce prod all keep", kLiteRtOpCodeTflReduceProd, kF32, d, {0, 1, 2}, true, Random(n, 677, 0.8f, 1.2f),
+             1.f, mul_f);
+  auto any_f = [](float a, float c) { return (a != 0.f || c != 0.f) ? 1.f : 0.f; };
+  CaseReduce(b, "reduce any", kLiteRtOpCodeTflReduceAny, kBool, d, {1}, false, RandomInts(n, 678, 4, -2), 0.f, any_f);
+  CaseReduce(b, "reduce any keep dims", kLiteRtOpCodeTflReduceAny, kBool, d, {0, 2}, true, RandomInts(n, 679, 2), 0.f, any_f);
+  CaseArgReduce(b, "arg max last axis", kLiteRtOpCodeTflArgMax, kF32, {3, 7}, -1, kI32, 680);
+  CaseArgReduce(b, "arg max axis 0 i64", kLiteRtOpCodeTflArgMax, kF32, {5, 4}, 0, kI64, 681);
+  CaseArgReduce(b, "arg max i32 input", kLiteRtOpCodeTflArgMax, kI32, d, 1, kI32, 682);
+  CaseArgReduce(b, "arg min", kLiteRtOpCodeTflArgMin, kF32, d, 2, kI32, 683);
+  CaseArgReduce(b, "arg min i64", kLiteRtOpCodeTflArgMin, kF32, {6}, 0, kI64, 684);
+  CaseCumsum(b, "cumsum", kF32, d, 1, false, false, 685);
+  CaseCumsum(b, "cumsum exclusive", kF32, d, -1, true, false, 686);
+  CaseCumsum(b, "cumsum reverse", kF32, d, 0, false, true, 687);
+  CaseCumsum(b, "cumsum exclusive reverse i32", kI32, {3, 5}, 1, true, true, 688);
+  CaseTopK(b, "topk", kF32, {3, 8}, 3, kI32);
+  CaseTopK(b, "topk i64 indices", kF32, {2, 2, 6}, 2, kI64);
+  CaseTopK(b, "topk all", kI32, {5}, 5, kI32);
+
+  // Data movement.
+  fake::OpOptions shrink;
+  shrink.shrink_axis_mask = 5;
+  CaseStridedSlice(b, "strided slice shrink", kF32, {3, 4, 5}, {1, 0, 2}, {2, 4, 3}, {1, 1, 1}, shrink, {4}, {1, 0, 2},
+                   {1, 1, 1}, {1, 4, 1}, 690);
+  fake::OpOptions end_masked;
+  end_masked.end_mask = 2;
+  CaseStridedSlice(b, "strided slice reverse masked", kF32, {4, 6}, {0, 5}, {4, 0}, {1, -1}, end_masked, {4, 6}, {0, 5},
+                   {1, -1}, {4, 6}, 691);
+  CaseStridedSlice(b, "strided slice negative index", kF32, {4, 6}, {-3, 1}, {-1, -1}, {1, 2}, {}, {2, 2}, {1, 1}, {1, 2},
+                   {2, 2}, 692);
+  fake::OpOptions begin_masked;
+  begin_masked.begin_mask = 1;
+  CaseStridedSlice(b, "strided slice step 3 i32", kI32, {10}, {7}, {10}, {3}, begin_masked, {4}, {0}, {3}, {4}, 693);
+  fake::OpOptions shrink_all;
+  shrink_all.shrink_axis_mask = 3;
+  CaseStridedSlice(b, "strided slice to scalar", kF32, {2, 3}, {1, -1}, {2, 3}, {1, 1}, shrink_all, {}, {1, 2}, {1, 1},
+                   {1, 1}, 694);
+  CaseSplit(b, "split axis 1", false, kF32, {4, 6}, 1, {2, 2, 2}, 700);
+  CaseSplit(b, "split negative axis i32", false, kI32, {4, 3}, -2, {2, 2}, 701);
+  CaseSplit(b, "split v", true, kF32, {2, 6}, 1, {1, -1, 2}, 702);
+  CaseSplit(b, "split v axis 0", true, kF32, {5, 2}, 0, {3, 2}, 703);
+  CaseUnpack(b, "unpack axis 1", kF32, {3, 2, 4}, 1, 704);
+  CaseUnpack(b, "unpack to scalars i32", kI32, {3}, 0, 705);
+  CaseTile(b, "tile", kF32, {2, 3}, {2, 1}, 706);
+  CaseTile(b, "tile three axes i32", kI32, {2, 1, 3}, {1, 4, 2}, 707);
+  CaseReverse(b, "reverse axis 1", kF32, d, {1}, 708);
+  CaseReverse(b, "reverse two axes i32", kI32, d, {0, -1}, 709);
+  CasePadV2(b, "pad v2", kF32, {2, 3}, {1, 0, 2, 1}, -1.5f, 710);
+  CasePadV2(b, "pad v2 i32", kI32, {1, 3, 2}, {0, 0, 1, 1, 0, 2}, 7.f, 711);
+  CaseMirrorPad(b, "mirror pad reflect", kF32, {3, 4}, {1, 2, 2, 1}, false, 712);
+  CaseMirrorPad(b, "mirror pad symmetric", kF32, {3, 4}, {3, 0, 1, 4}, true, 713);
+  CaseMirrorPad(b, "mirror pad nhwc i32", kI32, {1, 3, 3, 2}, {0, 0, 1, 1, 2, 2, 0, 0}, false, 714);
+  CaseGather(b, "gather rows", kF32, {5, 4}, kI32, {3}, {4, 0, 2}, false, 0, 720);
+  CaseGather(b, "gather axis 1 rank 2 indices", kF32, {3, 5, 2}, kI32, {2, 2}, {0, 4, 1, 1}, true, 1, 721);
+  CaseGather(b, "gather scalar index", kF32, {4, 3}, kI32, {}, {2}, false, 0, 722);
+  CaseGather(b, "gather i64 indices i32 params", kI32, {6}, kI64, {4}, {5, 0, 3, 3}, false, -1, 723);
+  CaseOneHot(b, "one hot last", {0, 2, 1, 0}, 3, -1, 1.f, 0.f);
+  CaseOneHot(b, "one hot axis 0", {1, 0, 2, 1}, 3, 0, 5.f, -1.f);
+  CaseOneHot(b, "one hot out of range", {0, 1, -1, 3}, 1, -1, 1.f, 0.f);
+  CaseScatterNd(b, "scatter nd", kI32, {4, 1}, {4, 0, 6, 2}, true, {8}, 730);
+  CaseScatterNd(b, "scatter nd slices runtime indices", kI32, {3, 2}, {0, 1, 3, 4, 2, 0}, false, {4, 5, 2}, 731);
+  CaseScatterNd(b, "scatter nd i64 out of range dropped", kI64, {4, 1}, {1, 9, -1, 3}, false, {5, 3}, 732);
+  CaseScatterNd(b, "scatter nd duplicates add", kI32, {256, 1}, Floats(256, 0.f), true, {4}, 733);
+  CaseSegment(b, "segment sum", kLiteRtOpCodeTflSegmentSum, 2, {0, 0, 1, 1}, 2, 740);
+  const LiteRtOpCode segment_codes[] = {kLiteRtOpCodeTflUnsortedSegmentSum, kLiteRtOpCodeTflUnsortedSegmentMax,
+                                        kLiteRtOpCodeTflUnsortedSegmentMin, kLiteRtOpCodeTflUnsortedSegmentProd};
+  const char* segment_names[] = {"unsorted segment sum", "unsorted segment max", "unsorted segment min",
+                                 "unsorted segment prod"};
+  for (size_t i = 0; i < 4; ++i) {
+    CaseSegment(b, segment_names[i], segment_codes[i], 2, {0, 0, -1, 2, 2, 2}, 4, 741 + static_cast<uint32_t>(i));
+  }
+  CaseSegment(b, "unsorted segment sum duplicates", kLiteRtOpCodeTflUnsortedSegmentSum, 2, std::vector<int32_t>(1024, 0),
+              1, 745);
+  CaseSegment(b, "unsorted segment max duplicates", kLiteRtOpCodeTflUnsortedSegmentMax, 2, std::vector<int32_t>(1024, 0),
+              1, 746);
+
+  // Spatial.
+  CaseTransposeConv(b, "transpose conv same stride 2", {1, 4, 4, 3}, {2, 3, 3, 3}, {1, 8, 8, 2}, true, 2, false, 0, 750);
+  CaseTransposeConv(b, "transpose conv valid stride 2", {1, 4, 4, 3}, {2, 3, 3, 3}, {1, 9, 9, 2}, false, 2, false, 0, 751);
+  CaseTransposeConv(b, "transpose conv same bias relu", {2, 5, 5, 2}, {3, 3, 3, 2}, {2, 5, 5, 3}, true, 1, true, 1, 752);
+  CaseTransposeConv(b, "transpose conv 2x2 stride 2", {1, 3, 3, 4}, {4, 2, 2, 4}, {1, 6, 6, 4}, true, 2, true, 0, 753);
+  CaseL2Pool(b, "l2 pool valid", {1, 4, 4, 2}, 2, {false, 2, 2, 1, 1}, 760);
+  CaseL2Pool(b, "l2 pool same", {1, 5, 5, 2}, 3, {true, 2, 2, 1, 1}, 761);
+  CaseResize(b, "resize bilinear", false, {1, 3, 3, 2}, 5, 5, false, false, 762);
+  CaseResize(b, "resize bilinear align corners", false, {1, 3, 3, 2}, 5, 5, true, false, 763);
+  CaseResize(b, "resize bilinear align corners odd", false, {1, 2, 4, 1}, 4, 7, true, false, 764);
+  CaseResize(b, "resize bilinear half pixel", false, {1, 3, 3, 2}, 5, 5, false, true, 765);
+  CaseResize(b, "resize bilinear down", false, {2, 6, 5, 3}, 3, 2, false, false, 766);
+  CaseResize(b, "resize nearest", true, {1, 3, 3, 2}, 5, 5, false, false, 767);
+  CaseResize(b, "resize nearest align corners", true, {1, 3, 3, 2}, 5, 5, true, false, 768);
+  CaseResize(b, "resize nearest half pixel", true, {1, 3, 3, 2}, 5, 5, false, true, 769);
+  CaseResize(b, "resize nearest down", true, {1, 6, 4, 2}, 3, 2, false, false, 770);
+  CaseSpaceDepth(b, "space to depth", true, {1, 4, 6, 2}, 2, 771);
+  CaseSpaceDepth(b, "depth to space", false, {1, 2, 3, 8}, 2, 772);
+  CaseSpaceBatch(b, "space to batch no pad", true, {1, 4, 4, 2}, {2, 2}, {0, 0, 0, 0}, {4, 2, 2, 2}, 773);
+  CaseSpaceBatch(b, "space to batch pad", true, {1, 3, 3, 1}, {2, 2}, {1, 0, 1, 0}, {4, 2, 2, 1}, 774);
+  CaseSpaceBatch(b, "batch to space no crop", false, {4, 2, 2, 2}, {2, 2}, {0, 0, 0, 0}, {1, 4, 4, 2}, 775);
+  CaseSpaceBatch(b, "batch to space crop", false, {4, 2, 2, 1}, {2, 2}, {1, 0, 1, 0}, {1, 3, 3, 1}, 776);
+}
+
+// Ported ops that must stay on the CPU; only the partitioner runs, so these also run on the mock.
+void CasePortedRejections(const Backend& b) {
+  auto selected = [&](LiteRtSubgraphT& g) {
+    LiteRtOpListT list;
+    REQUIRE_OK(b.plugin_api->compiler_plugin_partition(b.plugin, b.soc.c_str(), &g, &list));
+    return list.ops.size();
+  };
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = TypedInput(g, kI32, {4}), c = TypedInput(g, kI32, {4}), y = fake::AddTypedTensor(g, kI32, {4});
+    fake::AddOp(g, kLiteRtOpCodeTflPow, {x, c}, y);
+    CHECK(selected(g) == 0);  // integer pow
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {2, 3}), v = Input(g, {}), y = fake::AddTensor(g, {3, 3});
+    fake::AddOp(g, kLiteRtOpCodeTflPadv2, {x, fake::AddInt32Constant(g, {2, 2}, {1, 0, 0, 0}), v}, y);
+    CHECK(selected(g) == 0);  // the padding value must be a constant
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {3, 4}), y = fake::AddTensor(g, {6, 4});
+    fake::AddOp(g, kLiteRtOpCodeTflMirrorPad, {x, fake::AddInt32Constant(g, {2, 2}, {3, 0, 0, 0})}, y);
+    CHECK(selected(g) == 0);  // REFLECT padding must be smaller than the dim
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {1, 3, 3, 2}), y = fake::AddTensor(g, {1, 5, 5, 2});
+    fake::OpOptions o;
+    o.align_corners = o.half_pixel_centers = true;
+    fake::AddOp(g, kLiteRtOpCodeTflResizeBilinear, {x, Int32Vector(g, {5, 5})}, y, o);
+    CHECK(selected(g) == 0);  // TFLite rejects align_corners with half_pixel_centers
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {4, 6}), y = fake::AddTensor(g, {4, 6});
+    fake::OpOptions o;
+    o.ellipsis_mask = 1;
+    fake::AddOp(g, kLiteRtOpCodeTflStridedSlice, {x, Int32Vector(g, {0, 0}), Int32Vector(g, {4, 6}), Int32Vector(g, {1, 1})},
+                y, o);
+    CHECK(selected(g) == 0);  // ellipsis masks are not lowered
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor p = Input(g, {2, 5}), idx = TypedInput(g, kI32, {2, 3}), y = fake::AddTensor(g, {2, 3});
+    fake::OpOptions o;
+    o.axis = 1, o.batch_dims = 1;
+    fake::AddOp(g, kLiteRtOpCodeTflGather, {p, idx}, y, o);
+    CHECK(selected(g) == 0);  // batched gather
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {3, 8}), k = TypedInput(g, kI32, {});
+    LiteRtTensor v = fake::AddTensor(g, {3, 2}), i = fake::AddTypedTensor(g, kI32, {3, 2});
+    fake::AddMultiOutputOp(g, kLiteRtOpCodeTflTopkV2, {x, k}, {v, i});
+    CHECK(selected(g) == 0);  // k must be a constant
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor s = TypedInput(g, kI32, {}), y = fake::AddTypedTensor(g, kI32, {4});
+    fake::AddOp(g, kLiteRtOpCodeTflRange, {s, TypedConst(g, kI32, {}, {4}), TypedConst(g, kI32, {}, {1})}, y);
+    CHECK(selected(g) == 0);  // a runtime start gives a dynamic shape
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = TypedInput(g, kI32, {4, 2}), y = fake::AddTypedTensor(g, kI32, {2, 2});
+    fake::AddOp(g, kLiteRtOpCodeTflUnsortedSegmentSum,
+                {x, fake::AddInt32Constant(g, {4}, {0, 1, 0, 1}), TypedConst(g, kI32, {}, {2})}, y);
+    CHECK(selected(g) == 0);  // segment reductions are float only
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {2, 3}), a = TypedInput(g, kI32, {1}), y = fake::AddTensor(g, {2, 3});
+    fake::AddOp(g, kLiteRtOpCodeTflCumsum, {x, a}, y);
+    CHECK(selected(g) == 0);  // the axis must be a constant
+  }
+  {
+    LiteRtSubgraphT g;
+    LiteRtTensor x = Input(g, {4, 6});
+    LiteRtTensor y0 = fake::AddTensor(g, {4, 2}), y1 = fake::AddTensor(g, {4, 3});
+    fake::AddMultiOutputOp(g, kLiteRtOpCodeTflSplit, {Int32Vector(g, {1}), x}, {y0, y1});
+    CHECK(selected(g) == 0);  // SPLIT's parts must be equal
+  }
+}
+
 void CaseTypedRejections(const Backend& b) {
   auto selected = [&](LiteRtSubgraphT& g) {
     LiteRtOpListT list;
@@ -1500,8 +2556,10 @@ int main(int argc, char** argv) {
   CaseTinyNetwork(b, 120);
   if (!cfg.using_mock) CaseHalf(b);   // the mock evaluates fp32 only
   if (!cfg.using_mock) CaseTyped(b);  // int32, int64 and bool, likewise
+  if (!cfg.using_mock) CasePorted(b);  // operators the mock does not implement
   CaseRejections(b);
   CaseTypedRejections(b);
+  CasePortedRejections(b);
 
   p->destroy_compiler_plugin(plugin);
   if (cfg.using_mock) CHECK(MockLiveHandles(cfg) == 0);
