@@ -9,7 +9,7 @@ namespace {
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
               "bytecode container is little endian");
 
-constexpr char kMagic[8] = {'A', 'M', 'D', 'M', 'G', 'X', '0', '2'};
+constexpr size_t kMagicSize = sizeof(kBytecodeFormat) - 1;
 constexpr size_t kHeaderSize = 8 + 16 + 4 + 4 + 8 + 8;
 constexpr size_t kWeightEntrySize = 16;
 constexpr size_t kProgramEntrySize = 6 * 4 + 2 * 8;
@@ -70,7 +70,7 @@ const ModuleEntry* DecodedModule::Find(std::string_view name) const {
 bool DecodeModule(const void* data, size_t size, DecodedModule* out) {
   if (!data || !out || size < kHeaderSize) return false;
   const char* base = static_cast<const char*>(data);
-  if (std::memcmp(base, kMagic, sizeof(kMagic)) != 0) return false;
+  if (std::memcmp(base, kBytecodeFormat, kMagicSize) != 0) return false;
   DecodedModule m;
   m.id[0] = Get<uint64_t>(base + 8);
   m.id[1] = Get<uint64_t>(base + 16);
@@ -178,7 +178,7 @@ std::string ModuleBuilder::Build() const {
 
   std::string out;
   out.reserve(weights_offset + weights_size);
-  out.append(kMagic, sizeof(kMagic));
+  out.append(kBytecodeFormat, kMagicSize);
   Put<uint64_t>(out, id[0]);
   Put<uint64_t>(out, id[1]);
   Put<uint32_t>(out, static_cast<uint32_t>(weights_.size()));

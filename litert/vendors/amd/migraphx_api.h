@@ -98,6 +98,12 @@ struct Api {
 const Api* GetApi();
 const std::string& ApiError();
 
+// File name of the MIGraphX core library the loaded libmigraphx_c is linked
+// to, for example "libmigraphx.so.2016000" (MIGraphX 2.16.0). The C API has no
+// version query, but the core library's soname carries the version. Empty if
+// MIGraphX is not loaded.
+std::string LibraryVersion();
+
 // Owns a MIGraphX handle and releases it with the matching *_destroy function.
 class Owned {
  public:

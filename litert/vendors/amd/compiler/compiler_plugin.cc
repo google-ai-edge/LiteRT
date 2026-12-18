@@ -33,6 +33,7 @@
 struct LiteRtCompilerPluginT {
   const LiteRtCompilerContext* ctx = nullptr;
   bool jit = false;  // `jit = true` in the "amd_options" TOML payload
+  std::string sdk_version;  // see BuildCompilerSdkVersion()
 };
 
 struct LiteRtCompiledResultT {
@@ -57,7 +58,6 @@ using amd::mgx::kSuccess;
 using amd::mgx::Owned;
 
 constexpr const char* kSocModels[] = {amd::kSocModelGpu, amd::kSocModelRef};
-constexpr char kSdkVersion[] = "migraphx-c";
 
 template <class F>
 LiteRtStatus Guard(F&& f) {
@@ -129,6 +129,18 @@ litert::Expected<const char*> GetMigraphxTarget(const char* soc_model) {
   return target;
 }
 
+// LiteRT puts this string in the key of its compilation cache, so it names
+// everything that changes the compiled result: the MIGraphX release (the one
+// the program is compiled and serialized by), the bytecode layout, how the
+// plugin compiles (AOT or JIT) and the target used when the host names none.
+std::string BuildCompilerSdkVersion(bool jit) {
+  std::string version = amd::mgx::LibraryVersion();
+  if (version.empty()) version = "unavailable";
+  return "MIGraphX " + version + " bytecode=" + amd::kBytecodeFormat +
+         " mode=" + (jit ? "jit" : "aot") +
+         " default-target=" + amd::DefaultMigraphxTarget();
+}
+
 LiteRtStatus LiteRtGetCompilerPluginVersion(LiteRtApiVersion* api_version) {
   if (!api_version) return kLiteRtStatusErrorInvalidArgument;
   api_version->major = LITERT_API_VERSION_MAJOR;
@@ -143,7 +155,7 @@ LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
     LiteRtCompilerPlugin compiler_plugin, const char** sdk_version) {
   if (!compiler_plugin || !sdk_version)
     return kLiteRtStatusErrorInvalidArgument;
-  *sdk_version = kSdkVersion;
+  *sdk_version = compiler_plugin->sdk_version.c_str();
   return kLiteRtStatusOk;
 }
 
@@ -160,6 +172,7 @@ LiteRtStatus LiteRtCreateCompilerPlugin(
   if (!plugin) return kLiteRtStatusErrorMemoryAllocationFailure;
   plugin->ctx = compiler_context;
   plugin->jit = ReadJitOption(compiler_context, options);
+  plugin->sdk_version = BuildCompilerSdkVersion(plugin->jit);
   *compiler_plugin = plugin;
   return kLiteRtStatusOk;
 }

@@ -10,6 +10,9 @@
 
 namespace amd {
 
+// Magic of the module below; a change of the layout bumps the number.
+inline constexpr char kBytecodeFormat[] = "AMDMGX02";
+
 // Bytecode module shared by the compiler plugin and Dispatch (little endian).
 // One module holds the compiled MIGraphX program of every partition plus the
 // weights they share, so a weight used by several partitions or signatures is

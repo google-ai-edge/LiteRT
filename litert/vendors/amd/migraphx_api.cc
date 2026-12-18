@@ -1,6 +1,7 @@
 #include "litert/vendors/amd/migraphx_api.h"
 
 #include <dlfcn.h>
+#include <link.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -154,6 +155,23 @@ const Api* GetApi() {
 }
 
 const std::string& ApiError() { return Holder().error; }
+
+std::string LibraryVersion() {
+  if (!GetApi()) return "";
+  std::string version;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* data) {
+        std::string_view path = info->dlpi_name ? info->dlpi_name : "";
+        const size_t slash = path.rfind('/');
+        const std::string_view name =
+            slash == std::string_view::npos ? path : path.substr(slash + 1);
+        if (name.rfind("libmigraphx.so", 0) != 0) return 0;
+        *static_cast<std::string*>(data) = std::string(name);
+        return 1;
+      },
+      &version);
+  return version;
+}
 
 bool ToMigraphxType(const Api& api, LiteRtElementType type, int* out) {
   switch (type) {

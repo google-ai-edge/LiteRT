@@ -57,6 +57,10 @@ void TestIdentity(const LiteRtCompilerPluginInterface_V1* p,
   const char* sdk = nullptr;
   REQUIRE_OK(p->get_compiler_plugin_sdk_version(plugin, &sdk));
   CHECK(sdk && *sdk);
+  // The string keys LiteRT's compilation cache, so it must say what was used.
+  CHECK(std::string(sdk).find("MIGraphX ") == 0);
+  CHECK(std::string(sdk).find("bytecode=AMDMGX02") != std::string::npos);
+  std::printf("sdk version: %s\n", sdk);
   CHECK_STATUS(p->check_compiler_compatibility({1, 0, 0}, plugin, nullptr,
                                                nullptr, "AmdRef"),
                kLiteRtStatusOk);
