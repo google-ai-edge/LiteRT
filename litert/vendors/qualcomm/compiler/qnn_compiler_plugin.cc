@@ -97,8 +97,7 @@ LiteRtStatus ResolveTargetSocInfo(const ::qnn::Options& options,
   if (options.GetBackendType() == ::qnn::BackendType::kLpaiBackend) {
     const auto requested_soc_info = ::qnn::FindOrCreateSocInfo(soc_model);
     if (requested_soc_info.has_value() &&
-        requested_soc_info->lpai_hw_version !=
-            ::qnn::LpaiHardwareVersion::kUnknown) {
+        requested_soc_info->lpai_hw_version != 0) {
       soc_info = *requested_soc_info;
       return kLiteRtStatusOk;
     }
@@ -591,8 +590,8 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     LITERT_LOG(LITERT_INFO, "Compiling QNN SoC target: %s", soc_model);
   }
   if (backend_options.GetBackendType() == ::qnn::BackendType::kLpaiBackend) {
-    LITERT_LOG(LITERT_INFO, "LPAI HW version: v%d.",
-               static_cast<int>(opt_soc_model->lpai_hw_version));
+    LITERT_LOG(LITERT_INFO, "LPAI HW version: v%u.",
+               opt_soc_model->lpai_hw_version);
   }
 
   auto result = std::make_unique<LiteRtCompiledResultT>();
