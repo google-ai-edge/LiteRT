@@ -82,11 +82,11 @@ function(_amd_vendor_dso target output_name)
   endif()
 endfunction()
 
-add_library(dispatch_api_AMD_so SHARED dispatch/amd_dispatch.cc)
+add_library(dispatch_api_AMD_so SHARED dispatch/dispatch.cc)
 _amd_vendor_dso(dispatch_api_AMD_so LiteRtDispatch_AMD)
 
 add_library(compiler_plugin_AMD_so SHARED
-  compiler/amd_compiler_plugin.cc compiler/amd_lowering.cc)
+  compiler/compiler_plugin.cc compiler/amd_lowering.cc)
 _amd_vendor_dso(compiler_plugin_AMD_so LiteRtCompilerPlugin_AMD)
 
 if(AMD_BUILD_TESTS)

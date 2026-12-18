@@ -67,7 +67,7 @@ cc_library(
 
 litert_dynamic_lib(
     name = "amd_dispatch_lib",
-    srcs = ["dispatch/amd_dispatch.cc"],
+    srcs = ["dispatch/dispatch.cc"],
     hdrs = ["//litert/vendors/c:litert_dispatch.h"],
     export_litert_only = True,
     linkopts = ["-Wl,-rpath,$$ORIGIN"],
@@ -97,7 +97,7 @@ litert_dynamic_lib(
 
 litert_dynamic_lib(
     name = "amd_compiler_plugin_lib",
-    srcs = ["compiler/amd_compiler_plugin.cc"],
+    srcs = ["compiler/compiler_plugin.cc"],
     hdrs = ["//litert/vendors/c:litert_compiler_plugin.h"],
     export_litert_only = True,
     linkopts = ["-Wl,-rpath,$$ORIGIN"],
