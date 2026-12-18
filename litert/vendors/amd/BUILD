@@ -67,7 +67,7 @@ cc_library(
 
 litert_dynamic_lib(
     name = "amd_dispatch_lib",
-    srcs = ["dispatch/dispatch.cc"],
+    srcs = ["dispatch/dispatch_api.cc"],
     hdrs = ["//litert/vendors/c:litert_dispatch.h"],
     export_litert_only = True,
     linkopts = ["-Wl,-rpath,$$ORIGIN"],

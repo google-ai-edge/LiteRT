@@ -1,7 +1,7 @@
 #!/bin/bash
 # Host side of the Android flow: builds the backend, pushes it with the models and runs the compile
-# and dispatch flows on the device (see amd_flow.sh).
-# usage: android_flow.sh [-s ADB_SERIAL] [-b BUILD_DIR] [-m LLM_MODEL] [-i PROMPT_IDS_FILE]
+# and dispatch flows on the device (see run_tests_on_device.sh).
+# usage: deploy_and_run_android.sh [-s ADB_SERIAL] [-b BUILD_DIR] [-m LLM_MODEL] [-i PROMPT_IDS_FILE]
 #                        {build|push|run|all} [ref|gpu|mock] [compile|dispatch|llm|all]
 set -euo pipefail
 
@@ -43,17 +43,17 @@ push() {
   for f in "$BUILD"/out/*; do $ADB push "$f" "$DEV_DIR/" > /dev/null; done
   $ADB push "$ROOT/litert/prebuilt/$(prebuilt_dir)/libLiteRt.so" "$DEV_DIR/" > /dev/null
   $ADB push "$ROOT/litert/test/testdata/mobilenet_v2_1.0_224.tflite" "$DEV_DIR/" > /dev/null
-  $ADB push "$HERE/amd_flow.sh" "$DEV_DIR/" > /dev/null
+  $ADB push "$HERE/run_tests_on_device.sh" "$DEV_DIR/" > /dev/null
   [ -z "$LLM_MODEL" ] || $ADB push "$LLM_MODEL" "$DEV_DIR/llm.tflite" > /dev/null
   [ -z "$IDS_FILE" ] || $ADB push "$IDS_FILE" "$DEV_DIR/prompt_ids.txt" > /dev/null
   $ADB shell "chmod 755 $DEV_DIR/*"
 }
 
 case $ACTION in
-  build) ABI=$ABI "$HERE/build_android.sh" -a "$ABI" -o "$BUILD" ;;
+  build) ABI=$ABI "$HERE/build_android_libs.sh" -a "$ABI" -o "$BUILD" ;;
   push) push ;;
-  run) $ADB shell "sh $DEV_DIR/amd_flow.sh $MODE $PHASE" ;;
-  all) ABI=$ABI "$HERE/build_android.sh" -a "$ABI" -o "$BUILD"; push
-       $ADB shell "sh $DEV_DIR/amd_flow.sh $MODE $PHASE" ;;
+  run) $ADB shell "sh $DEV_DIR/run_tests_on_device.sh $MODE $PHASE" ;;
+  all) ABI=$ABI "$HERE/build_android_libs.sh" -a "$ABI" -o "$BUILD"; push
+       $ADB shell "sh $DEV_DIR/run_tests_on_device.sh $MODE $PHASE" ;;
   *) sed -n 2,5p "$0"; exit 2 ;;
 esac

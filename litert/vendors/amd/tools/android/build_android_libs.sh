@@ -1,7 +1,7 @@
 #!/bin/bash
 # Cross-compiles the AMD backend for an Android device: the compiler plugin, the dispatch library,
 # the stage 1-5 test apps and the LLM benchmark.
-# usage: build_android.sh [-n NDK_DIR] [-a x86_64|arm64-v8a] [-p API_LEVEL] [-o BUILD_DIR]
+# usage: build_android_libs.sh [-n NDK_DIR] [-a x86_64|arm64-v8a] [-p API_LEVEL] [-o BUILD_DIR]
 set -euo pipefail
 
 NDK=${ANDROID_NDK:-}

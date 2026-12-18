@@ -82,7 +82,7 @@ function(_amd_vendor_dso target output_name)
   endif()
 endfunction()
 
-add_library(dispatch_api_AMD_so SHARED dispatch/dispatch.cc)
+add_library(dispatch_api_AMD_so SHARED dispatch/dispatch_api.cc)
 _amd_vendor_dso(dispatch_api_AMD_so LiteRtDispatch_AMD)
 
 add_library(compiler_plugin_AMD_so SHARED

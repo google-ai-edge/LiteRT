@@ -2,7 +2,7 @@
 # Runs on the Android device. The compile flow exercises the compiler plugin (partition, lowering,
 # MIGraphX compile, bytecode module); the dispatch flow loads that bytecode and executes it; the
 # llm flow measures prefill and decode through the LiteRT delegate.
-# usage: amd_flow.sh ref|gpu|mock [compile|dispatch|llm|all]
+# usage: run_tests_on_device.sh ref|gpu|mock [compile|dispatch|llm|all]
 D=${AMD_DIR:-/data/local/tmp/amd_mgx}
 MODE=${1:-ref}
 PHASE=${2:-all}
@@ -26,7 +26,7 @@ case $MODE in
         export GPU_PINNED_MIN_XFER_SIZE=4194304 MIGRAPHX_GPU_COMPILE_PARALLEL=1
         [ -f /data/local/tmp/mgx-rocm/hipshim_android.so ] && export LD_PRELOAD=/data/local/tmp/mgx-rocm/hipshim_android.so ;;
   mock) ARGS=""; SOC="" ;;
-  *) echo "usage: amd_flow.sh ref|gpu|mock [compile|dispatch|llm|all]"; exit 2 ;;
+  *) echo "usage: run_tests_on_device.sh ref|gpu|mock [compile|dispatch|llm|all]"; exit 2 ;;
 esac
 
 FAILED=0

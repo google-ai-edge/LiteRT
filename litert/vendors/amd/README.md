@@ -132,7 +132,7 @@ Intentionally unsupported:
 | `LITERT_AMD_LOG_UNSUPPORTED_OPS` | `1` makes the partitioner log, at info level, one line per op it leaves on the CPU: the op index, its op code and, for a composite, its name. |
 | `LITERT_AMD_DISPATCH_ASYNC` | `0` forces the synchronous invoke path. |
 | `LITERT_AMD_DISPATCH_HIP_BUFFERS` | `0` offers host memory only in the buffer requirements. |
-| `LITERT_AMD_DISPATCH_PROFILE` | `1` logs, at info level, one `[amd-prof]` line per invoke with the CPU time of each phase (see `dispatch/dispatch.cc`). |
+| `LITERT_AMD_DISPATCH_PROFILE` | `1` logs, at info level, one `[amd-prof]` line per invoke with the CPU time of each phase (see `dispatch/dispatch_api.cc`). |
 | `TMPDIR` | Directory for the temporary `.mxr` files MIGraphX needs. Android has no `/tmp`: set it to a writable directory (`/data/local/tmp` is tried when it is unset). |
 
 The plugin and the dispatch library log through LiteRT's logger (`LITERT_LOG`): errors at error level, the two
