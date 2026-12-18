@@ -88,7 +88,11 @@ class CompilerOptionsTest(parameterized.TestCase):
             "DEPTH_TO_SPACE": ("primitive", "composite"),
             "FULLY_CONNECTED": ("matmul", "conv"),
             "BATCH_MATMUL": ("matmul", "conv"),
-            "DEQUANTIZE": ("dequantize", "blockwise_shift_scale"),
+            "DEQUANTIZE": (
+                "dequantize",
+                "blockwise_shift_scale",
+                "materialize",
+            ),
             "EMBEDDING_LOOKUP": ("auto", "gather", "one_hot"),
             "STABLEHLO_COMPOSITE:odml.rms_norm": (
                 "composite",
@@ -210,6 +214,38 @@ class CompilerOptionsTest(parameterized.TestCase):
   def test_from_mapping_unknown_value(self, name, value):
     with self.assertRaisesRegex(ValueError, f"{name} must be one of"):
       CompilerOptions.from_mapping({name: value})
+
+  def test_partition_cpu_ops_default_and_validation(self):
+    self.assertFalse(CompilerOptions().partition_cpu_ops)
+    opts = CompilerOptions.from_mapping({"partition_cpu_ops": True})
+    self.assertTrue(opts.partition_cpu_ops)
+    with self.assertRaisesRegex(TypeError, "partition_cpu_ops must be a bool"):
+      CompilerOptions(partition_cpu_ops="true")  # type: ignore[arg-type]
+    with self.assertRaisesRegex(
+        ValueError, "partition_cpu_ops=True requires io_dtype=preserve"
+    ):
+      CompilerOptions(
+          precision=options.Precision.FP16,
+          io_dtype=options.IoDType.FP16,
+          partition_cpu_ops=True,
+      )
+    with self.assertRaisesRegex(
+        ValueError, "partition_cpu_ops=True requires io_dtype=preserve"
+    ):
+      CompilerOptions(
+          io_layout=options.LayoutPolicy.NCHW,
+          partition_cpu_ops=True,
+      )
+    self.assertFalse(CompilerOptions().host_cast_fp32_inputs)
+    self.assertTrue(
+        CompilerOptions.from_mapping(
+            {"host_cast_fp32_inputs": True}
+        ).host_cast_fp32_inputs
+    )
+    with self.assertRaisesRegex(
+        TypeError, "host_cast_fp32_inputs must be a bool"
+    ):
+      CompilerOptions(host_cast_fp32_inputs="true")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

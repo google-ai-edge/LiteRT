@@ -1225,6 +1225,97 @@ class Fp32OutputsTest(CompilerTestBase):
     self.assert_dispatch_structure(result, {0: "serving_default"})
 
 
+class HostCastInputsTest(CompilerTestBase):
+  """`host_cast_fp32_inputs` only detaches casts under FP16 + PRESERVE I/O."""
+
+  def _bool_equal_model(self) -> bytes:
+    builder = tflite_model_builder.ModelBuilder()
+    x = builder.add_input("flag", (2,), ElementType.BOOL)
+    y = builder.add_output("out", (2,), ElementType.BOOL)
+    builder.add_operator("EQUAL", [x, x], [y])
+    return builder.to_bytes(signature_key="serving_default")
+
+  @parameterized.named_parameters(
+      (
+          "fp32_precision",
+          CompilerOptions(
+              precision=options_lib.Precision.PRESERVE,
+              host_cast_fp32_inputs=True,
+          ),
+      ),
+      (
+          "fp16_io_dtype",
+          CompilerOptions(
+              precision=options_lib.Precision.FP16,
+              io_dtype=options_lib.IoDType.FP16,
+              host_cast_fp32_inputs=True,
+          ),
+      ),
+  )
+  def test_host_cast_inputs_disabled_without_fp16_preserve_io(self, options):
+    result = self.compile(
+        self._bool_equal_model(),
+        options=options,
+        registry=None,
+    )
+    (function,) = result.report.functions
+    self.assertEqual(
+        function.inputs, (_port("flag", (2,), LcaiElementType.BOOL),)
+    )
+    self.assert_dispatch_structure(result, {0: "serving_default"})
+
+  def test_detach_input_cast_accepts_internal_fp32_to_fp16_cast(self):
+    builder = tflite_model_builder.ModelBuilder()
+    x = builder.add_input("x", (2,), ElementType.FLOAT32)
+    x_f16 = builder.add_tensor("x_f16", (2,), ElementType.FLOAT16)
+    y = builder.add_output("y", (2,), ElementType.FLOAT16)
+    builder.add_operator("CAST", [x], [x_f16], schema_fb.CastOptionsT())
+    builder.add_operator("ADD", [x_f16, x_f16], [y], schema_fb.AddOptionsT())
+    subgraph = builder.build().subgraph(0)
+    cast_op = subgraph.ops[0]
+    inp = subgraph.inputs[0]
+    # pylint: disable=protected-access
+    self.assertTrue(compiler._is_detachable_fp32_to_fp16_cast(cast_op))
+    self.assertEqual(compiler._detach_input_cast(inp), ElementType.FLOAT32)
+    # pylint: enable=protected-access
+    self.assertEqual(inp.element_type, ElementType.FLOAT16)
+    self.assertEqual([op.code for op in subgraph.ops], [ir.OpCode.ADD])
+
+  def test_detach_input_cast_rejects_non_fp16_cast(self):
+    builder = tflite_model_builder.ModelBuilder()
+    x = builder.add_input("x", (2,), ElementType.FLOAT32)
+    x_i32 = builder.add_tensor("x_i32", (2,), ElementType.INT32)
+    y = builder.add_output("y", (2,), ElementType.INT32)
+    builder.add_operator("CAST", [x], [x_i32], schema_fb.CastOptionsT())
+    builder.add_operator("ADD", [x_i32, x_i32], [y], schema_fb.AddOptionsT())
+    subgraph = builder.build().subgraph(0)
+    cast_op = subgraph.ops[0]
+    inp = subgraph.inputs[0]
+    # pylint: disable=protected-access
+    self.assertFalse(compiler._is_detachable_fp32_to_fp16_cast(cast_op))
+    self.assertIsNone(compiler._detach_input_cast(inp))
+    # pylint: enable=protected-access
+    self.assertEqual(inp.element_type, ElementType.FLOAT32)
+    self.assertEqual(
+        [op.code for op in subgraph.ops], [ir.OpCode.CAST, ir.OpCode.ADD]
+    )
+
+  def test_detach_input_cast_rejects_cast_output_that_is_subgraph_output(self):
+    builder = tflite_model_builder.ModelBuilder()
+    x = builder.add_input("x", (2,), ElementType.FLOAT32)
+    y = builder.add_output("y", (2,), ElementType.FLOAT16)
+    builder.add_operator("CAST", [x], [y], schema_fb.CastOptionsT())
+    subgraph = builder.build().subgraph(0)
+    cast_op = subgraph.ops[0]
+    inp = subgraph.inputs[0]
+    # pylint: disable=protected-access
+    self.assertFalse(compiler._is_detachable_fp32_to_fp16_cast(cast_op))
+    self.assertIsNone(compiler._detach_input_cast(inp))
+    # pylint: enable=protected-access
+    self.assertEqual(inp.element_type, ElementType.FLOAT32)
+    self.assertEqual([op.code for op in subgraph.ops], [ir.OpCode.CAST])
+
+
 class DefaultRegistryTest(CompilerTestBase):
 
   def test_default_registry_is_every_operator_family(self):
@@ -1691,6 +1782,42 @@ class DeviceCompilationTest(CompilerTestBase):
           truncated, work_dir=work_dir, soc_model="h19p", compute_unit="auto"
       )
     self.assertFalse(work_dir.exists())
+
+
+class DusStartCompatibilityTest(googletest.TestCase):
+
+  def _make_dus_model(
+      self, element_type: ir.ElementType, *, mark_output: bool
+  ) -> ir.Model:
+    builder = tflite_model_builder.ModelBuilder()
+    cache = builder.add_input("cache", (2, 16, 8), ElementType.FLOAT16)
+    upd = builder.add_input("upd", (2, 1, 8), ElementType.FLOAT16)
+    start = builder.add_input("start", (3,), element_type)
+    if mark_output:
+      builder.mark_output(start)
+    out = builder.add_output("out", (2, 16, 8), ElementType.FLOAT16)
+    builder.add_operator("DYNAMIC_UPDATE_SLICE", [cache, upd, start], [out])
+    return builder.build()
+
+  def test_rejects_int32_dus_start_that_is_also_subgraph_output(self):
+    valid_model = self._make_dus_model(ElementType.INT32, mark_output=False)
+    output_model = self._make_dus_model(ElementType.INT32, mark_output=True)
+    valid_start = valid_model.subgraph(0).inputs[2]
+    output_start = output_model.subgraph(0).inputs[2]
+    self.assertFalse(valid_start.is_subgraph_output)
+    self.assertTrue(output_start.is_subgraph_output)
+    # pylint: disable=protected-access
+    self.assertTrue(compiler._is_fp16_compatible_dus_start(valid_start))
+    self.assertFalse(compiler._is_fp16_compatible_dus_start(output_start))
+    # pylint: enable=protected-access
+
+  def test_rejects_non_int32_dus_start(self):
+    int64_model = self._make_dus_model(ElementType.INT64, mark_output=False)
+    int64_start = int64_model.subgraph(0).inputs[2]
+    self.assertFalse(int64_start.is_subgraph_output)
+    # pylint: disable=protected-access
+    self.assertFalse(compiler._is_fp16_compatible_dus_start(int64_start))
+    # pylint: enable=protected-access
 
 
 if __name__ == "__main__":
