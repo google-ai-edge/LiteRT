@@ -4859,22 +4859,23 @@ class PadOperationParser : public TFLiteOperationParser {
              (registration->builtin_code == kTfLiteBuiltinPadv2 ? 3 : 2),
          .num_outputs = 1,
          .required_runtime_inputs = has_const_input ? 0 : 1,
-         .check_gpu_compatibility = !has_const_input}));
+         // The generic check takes 4x2 and 3x2 paddings only; the checks
+         // below cover the rest of what it checks, for every rank.
+         .check_gpu_compatibility = false}));
 
-    if (has_const_input) {
-      if (mirror_pad_) {
-        const auto* params =
-            reinterpret_cast<const TfLiteMirrorPaddingParams*>(
-                tflite_node->builtin_data);
-        if (params == nullptr) {
-          return absl::InternalError("Missing TfLiteMirrorPaddingParams.");
-        }
-        if (params->mode !=
-            TfLiteMirrorPaddingMode::kTfLiteMirrorPaddingReflect) {
-          return absl::UnimplementedError(
-              "Only Reflective padding is supported for Mirror Pad operation.");
-        }
+    if (mirror_pad_) {
+      const auto* params = reinterpret_cast<const TfLiteMirrorPaddingParams*>(
+          tflite_node->builtin_data);
+      if (params == nullptr) {
+        return absl::InternalError("Missing TfLiteMirrorPaddingParams.");
       }
+      if (params->mode !=
+          TfLiteMirrorPaddingMode::kTfLiteMirrorPaddingReflect) {
+        return absl::UnimplementedError(
+            "Only Reflective padding is supported for Mirror Pad operation.");
+      }
+    }
+    if (has_const_input) {
       ABSL_RETURN_IF_ERROR(PreCheckConstInputForGraph(input, "PAD"));
       TfLiteTensor* output = nullptr;
       ABSL_RETURN_IF_ERROR(
@@ -4900,11 +4901,38 @@ class PadOperationParser : public TFLiteOperationParser {
           PreCheckReadTensor(context, tflite_node, 2, &dummy_const_tensor));
     }
 
-    if (!(paddings.shape.h == 4 && paddings.shape.w == 2) &&
-        !(paddings.shape.h == 3 && paddings.shape.w == 2)) {
-      // It shouldn't fail here since it's checked at IsSupported().
+    // Row i of the paddings pads dimension i of the input (Parse).
+    if (input == nullptr || input->dims->size == 0 || paddings.shape.w != 2 ||
+        paddings.shape.h != input->dims->size) {
       return absl::InvalidArgumentError(
           "Paddings tensor has unexpected shape.");
+    }
+    // The value checks of IsPadSupported of the IrModel path; the output shape
+    // is TFLite's to check.
+    for (int i = 0; i < paddings.shape.h; ++i) {
+      ABSL_RETURN_IF_ERROR(PreCheckAxisFromIndex(*input, i));
+      const int32_t pad_before = paddings.data[2 * i];
+      const int32_t pad_after = paddings.data[2 * i + 1];
+      const int32_t input_dim = input->dims->data[i];
+      if (pad_before < 0 || pad_after < 0) {
+        return absl::InvalidArgumentError(
+            "Padding values must be non-negative.");
+      }
+      if (input_dim <= 0) {
+        return absl::InvalidArgumentError("Input dimensions must be positive.");
+      }
+      if (mirror_pad_ && (pad_before >= input_dim || pad_after >= input_dim)) {
+        return absl::InvalidArgumentError(
+            "MirrorPad padding values must be strictly less than input "
+            "dimensions.");
+      }
+    }
+    // Dimension 0 is the batch, and a tensor of batch 1 has no batch axis on
+    // the GPU, so the kernel cannot pad it.
+    if (input->dims->data[0] == 1 &&
+        (paddings.data[0] > 0 || paddings.data[1] > 0)) {
+      return absl::UnimplementedError(
+          "Padding the batch of a tensor with batch 1 is not supported.");
     }
     return absl::OkStatus();
   }
@@ -4965,18 +4993,14 @@ class PadOperationParser : public TFLiteOperationParser {
       }
     }
 
-    if (paddings.shape.h == 4 && paddings.shape.w == 2) {
-      // 4x2 tensor with paddings.
-      attr.prepended = ::ml_drift::BHWC(paddings.data[0], paddings.data[2],
-                                        paddings.data[4], paddings.data[6]);
-      attr.appended = ::ml_drift::BHWC(paddings.data[1], paddings.data[3],
-                                       paddings.data[5], paddings.data[7]);
-    } else if (paddings.shape.h == 3 && paddings.shape.w == 2) {
-      // 3x2 tensor with paddings.
-      attr.prepended = ::ml_drift::BHWC(1, paddings.data[0], paddings.data[2],
-                                        paddings.data[4]);
-      attr.appended = ::ml_drift::BHWC(1, paddings.data[1], paddings.data[3],
-                                       paddings.data[5]);
+    // Row i of the paddings pads dimension i of the input, which
+    // ExtractTensorShape places on the axis ExtractAxisFromIndex returns
+    // ([N, C] -> BHWC(N, 1, 1, C), [N, W, C] -> BHWC(N, 1, W, C)).
+    for (int i = 0; i < paddings.shape.h; ++i) {
+      const ::ml_drift::Axis axis =
+          ExtractAxisFromIndex(*reader->GetInputTensor(0), i);
+      attr.prepended.set(axis, paddings.data[2 * i]);
+      attr.appended.set(axis, paddings.data[2 * i + 1]);
     }
     node->operation.attributes = attr;
   }
