@@ -52,6 +52,13 @@ ABSL_FLAG(bool, compiler_options_reject_partial_compilation, false,
           "If true, fail compilation when any op in a partitioned subgraph is "
           "not selected by the compiler plugin.");
 
+ABSL_FLAG(
+    LiteRtCompilerOptionsSplitCacheAttention, split_cache_attention,
+    kLiteRtCompilerOptionsSplitCacheAttentionStandard,
+    "Form of split-cache attention handed to the vendor compiler plugin "
+    "(standard, transposed, adaptive). Applied by the LiteRT compiler for "
+    "every vendor before partitioning.");
+
 ABSL_FLAG(std::vector<std::string>, input_shape, {},
           "Positional input shapes in subgraph input index order (0, 1, ...), "
           "must be specified once per subgraph input, e.g. "
@@ -104,6 +111,39 @@ std::string AbslUnparseFlag(
   }
   return absl::StrCat("unknown(", static_cast<int>(partition_strategy), ")");
 }
+
+bool AbslParseFlag(absl::string_view text,
+                   LiteRtCompilerOptionsSplitCacheAttention* mode,
+                   std::string* error) {
+  if (text == "standard") {
+    *mode = kLiteRtCompilerOptionsSplitCacheAttentionStandard;
+    return true;
+  }
+  if (text == "transposed") {
+    *mode = kLiteRtCompilerOptionsSplitCacheAttentionTransposed;
+    return true;
+  }
+  if (text == "adaptive") {
+    *mode = kLiteRtCompilerOptionsSplitCacheAttentionAdaptive;
+    return true;
+  }
+  *error =
+      "Unknown split-cache attention mode (expected standard, transposed, or "
+      "adaptive)";
+  return false;
+}
+
+std::string AbslUnparseFlag(LiteRtCompilerOptionsSplitCacheAttention mode) {
+  switch (mode) {
+    case kLiteRtCompilerOptionsSplitCacheAttentionStandard:
+      return "standard";
+    case kLiteRtCompilerOptionsSplitCacheAttentionTransposed:
+      return "transposed";
+    case kLiteRtCompilerOptionsSplitCacheAttentionAdaptive:
+      return "adaptive";
+  }
+  return absl::StrCat("unknown(", static_cast<int>(mode), ")");
+}
 // NOLINTEND(*alien-types*)
 
 namespace litert {
@@ -152,6 +192,8 @@ Expected<void> UpdateCompilerOptionsFromFlags(CompilerOptions& options) {
       absl::GetFlag(FLAGS_compiler_options_max_partitions))));
   LITERT_RETURN_IF_ERROR(options.SetRejectPartialCompilation(
       absl::GetFlag(FLAGS_compiler_options_reject_partial_compilation)));
+  LITERT_RETURN_IF_ERROR(options.SetSplitCacheAttention(
+      absl::GetFlag(FLAGS_split_cache_attention)));
 
   const std::string signature_key = absl::GetFlag(FLAGS_input_shape_sig_key);
 
