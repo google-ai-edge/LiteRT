@@ -18,7 +18,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -58,8 +57,6 @@
 #include "tflite/model_builder.h"
 
 using TfLiteTensorIdentifier = litert::internal::TfLiteTensorIdentifier;
-using TensorIdentifierHash = litert::internal::TensorIdentifierHash;
-using TensorIdentifierEqual = litert::internal::TensorIdentifierEqual;
 
 class LiteRtAcceleratorDelegationMetricsT {
  public:
@@ -631,8 +628,7 @@ class LiteRtCompiledModelT {
   // Zero-filled host buffers the runtime binds to input tensors for which the
   // caller passed nullptr in Run(). See GetBufferForUnboundInput().
   // Note: These buffers must be destroyed after the Interpreter.
-  absl::flat_hash_map<TfLiteTensorIdentifier, LiteRtTensorBufferPtr,
-                      TensorIdentifierHash, TensorIdentifierEqual>
+  absl::flat_hash_map<TfLiteTensorIdentifier, LiteRtTensorBufferPtr>
       unbound_input_buffers_;
 
   // The TFL interpreter.
@@ -653,8 +649,7 @@ class LiteRtCompiledModelT {
   // buffers, they don't register TensorBufferRequirements. Instead, the
   // CompiledModel creates the TensorBufferRequirements and stores them
   // in this map.
-  absl::flat_hash_map<TfLiteTensorIdentifier, LiteRtTensorBufferRequirementsPtr,
-                      TensorIdentifierHash, TensorIdentifierEqual>
+  absl::flat_hash_map<TfLiteTensorIdentifier, LiteRtTensorBufferRequirementsPtr>
       cpu_buffer_requirements_;
 
   // Map from signature key to SignatureRunner. This is used to lazy calling
@@ -677,15 +672,11 @@ class LiteRtCompiledModelT {
 
   // The set of CPU Tensors. This is used to manage TensorBufferRequirements
   // for shared CPU Tensors.
-  absl::flat_hash_set<TfLiteTensorIdentifier, TensorIdentifierHash,
-                      TensorIdentifierEqual>
-      cpu_tensors_;
+  absl::flat_hash_set<TfLiteTensorIdentifier> cpu_tensors_;
 
   // The set of tensors that currently have a caller-supplied TensorBuffer
   // registered in `buffer_context_` via `RegisterBuffer()`.
-  absl::flat_hash_set<TfLiteTensorIdentifier, TensorIdentifierHash,
-                      TensorIdentifierEqual>
-      user_registered_buffers_;
+  absl::flat_hash_set<TfLiteTensorIdentifier> user_registered_buffers_;
 
   // The profiler used by the compiled model. This is used to forward the
   // profiler events to the TFLite interpreter.

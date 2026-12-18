@@ -574,6 +574,18 @@ cc_library(
 )
 
 cc_test(
+    name = "tensor_identifier_test",
+    srcs = ["tensor_identifier_test.cc"],
+    deps = [
+        ":tensor_identifier",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/hash:hash_testing",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "tfl_utils_test",
     srcs = ["tfl_utils_test.cc"],
     deps = [
@@ -604,13 +616,13 @@ cc_library(
         ":tfl_utils",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
-        "//litert/c:litert_tensor_buffer_header",
         "//litert/c:litert_tensor_buffer_types",
         "//litert/c/internal:litert_scheduling_info",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/strings",
     ] + select({

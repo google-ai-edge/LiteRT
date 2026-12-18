@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
@@ -335,15 +336,11 @@ class LiteRtExternalLiteRtBufferContextT : public TfLiteExternalContext {
 
   LiteRtEnvironment env_;
   GetTensorIdentifierFn get_tensor_identifier_fn_;
-  std::unordered_map<litert::internal::TfLiteTensorIdentifier,
-                     LiteRtTensorBufferRequirementsPtr,
-                     litert::internal::TensorIdentifierHash,
-                     litert::internal::TensorIdentifierEqual>
+  absl::flat_hash_map<litert::internal::TfLiteTensorIdentifier,
+                      LiteRtTensorBufferRequirementsPtr>
       buffer_requirements_;
-  std::unordered_map<litert::internal::TfLiteTensorIdentifier,
-                     LiteRtTensorBufferPtr,
-                     litert::internal::TensorIdentifierHash,
-                     litert::internal::TensorIdentifierEqual>
+  absl::flat_hash_map<litert::internal::TfLiteTensorIdentifier,
+                      LiteRtTensorBufferPtr>
       tensor_buffers_;
 
   LiteRtExternalLiteRtBufferContextT(
