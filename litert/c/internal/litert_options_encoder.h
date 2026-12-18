@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_ODML_LITERT_LITERT_CORE_LITERT_OPTIONS_ENCODER_H_
-#define THIRD_PARTY_ODML_LITERT_LITERT_CORE_LITERT_OPTIONS_ENCODER_H_
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_C_INTERNAL_LITERT_OPTIONS_ENCODER_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_C_INTERNAL_LITERT_OPTIONS_ENCODER_H_
 
 #include <cstdint>
 #include <string>
@@ -72,4 +72,4 @@ class OptionsEncoder {
 }  // namespace internal
 }  // namespace litert
 
-#endif  // THIRD_PARTY_ODML_LITERT_LITERT_CORE_LITERT_OPTIONS_ENCODER_H_
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_C_INTERNAL_LITERT_OPTIONS_ENCODER_H_

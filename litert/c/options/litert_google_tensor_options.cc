@@ -26,12 +26,12 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/strings/strip.h"  // from @com_google_absl
+#include "litert/c/internal/litert_options_encoder.h"
 #include "litert/c/internal/litert_options_helper.h"
+#include "litert/c/internal/litert_toml_parser.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_google_tensor_options_type.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/litert_options_encoder.h"
-#include "litert/core/litert_toml_parser.h"
 
 // copybara:uncomment_begin(google-only)
 // #ifndef BUILD_FOR_3P

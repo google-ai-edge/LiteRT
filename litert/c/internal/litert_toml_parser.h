@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_ODML_LITERT_LITERT_CORE_LITERT_TOML_PARSER_H_
-#define THIRD_PARTY_ODML_LITERT_LITERT_CORE_LITERT_TOML_PARSER_H_
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_C_INTERNAL_LITERT_TOML_PARSER_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_C_INTERNAL_LITERT_TOML_PARSER_H_
 
 #include <cstdint>
 #include <functional>
@@ -64,4 +64,4 @@ LiteRtStatus ParseToml(absl::string_view data, TomlCallback callback);
 }  // namespace internal
 }  // namespace litert
 
-#endif  // THIRD_PARTY_ODML_LITERT_LITERT_CORE_LITERT_TOML_PARSER_H_
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_C_INTERNAL_LITERT_TOML_PARSER_H_

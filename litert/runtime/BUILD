@@ -1161,9 +1161,9 @@ cc_library(
     hdrs = ["litert_runtime_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -1226,9 +1226,9 @@ cc_library(
     hdrs = ["litert_cpu_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/c/options:litert_cpu_options",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_toml_parser",
         "//tflite/delegates/xnnpack:xnnpack_delegate",
         "@com_google_absl//absl/strings:string_view",
     ],

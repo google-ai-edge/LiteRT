@@ -748,11 +748,11 @@ cc_library(
     hdrs = ["litert_dispatch_delegate_vendor_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc:litert_opaque_options",
         "//litert/cc/options:litert_concrete_options_base",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",

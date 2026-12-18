@@ -36,10 +36,10 @@ cc_library(
     hdrs = ["litert_arm_vulkan_ml_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -64,9 +64,9 @@ cc_library(
     hdrs = ["litert_cpu_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
     ],
 )
 
@@ -90,9 +90,9 @@ cc_library(
     hdrs = ["litert_compiler_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -119,11 +119,11 @@ cc_library(
     hdrs = ["litert_qualcomm_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_common",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -156,10 +156,10 @@ cc_library(
     deps = [
         ":litert_google_tensor_options_type",
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -188,10 +188,10 @@ cc_library(
     hdrs = ["litert_mediatek_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -204,12 +204,12 @@ cc_library(
     hdrs = ["litert_intel_openvino_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_common",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -234,10 +234,10 @@ cc_library(
     hdrs = ["litert_samsung_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -260,10 +260,10 @@ cc_library(
     hdrs = ["litert_apple_coreai_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -304,11 +304,11 @@ cc_library(
     }),
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -319,10 +319,10 @@ cc_library(
     hdrs = ["litert_webnn_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -344,9 +344,9 @@ cc_library(
     hdrs = ["litert_runtime_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_options_encoder",
         "@com_google_absl//absl/container:flat_hash_set",
     ],
 )

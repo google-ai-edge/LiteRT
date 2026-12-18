@@ -18,7 +18,7 @@ serialized via **TOML**.
     doesn't require compiling a standalone schema.
 -   **Lightweight Parser**: Instead of compiling a heavy third-party dependency
     into the core library, LiteRT utilizes its own minimal customized TOML
-    parser (`litert/core/litert_toml_parser.cc`).
+    parser (`litert/c/internal/litert_toml_parser.cc`).
 -   **Data Types**: TOML supports all the necessary LiteRT field types natively:
     booleans, integers, strings, arrays, and even pointers (serialized
     dynamically as integers).
@@ -73,7 +73,7 @@ Provide a safe, strictly RAII-style C++ wrapper surrounding the targeted C API.
 -   Client serialization flows rely on extracting the native context through
     `.Get()` and manually applying `LrtCreateOpaque...`.
 
-### 3.3: Utilizing the TOML Parser (`litert/core/`)
+### 3.3: Utilizing the TOML Parser (`litert/c/internal/`)
 
 -   Utilize the basic `litert::internal::ParseToml` parser to hook standard
     key-value conversions targeting callback triggers.

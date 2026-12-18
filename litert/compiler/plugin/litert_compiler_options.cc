@@ -23,10 +23,10 @@
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/internal/litert_toml_parser.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_compiler_options.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/litert_toml_parser.h"
 
 namespace litert {
 namespace internal {

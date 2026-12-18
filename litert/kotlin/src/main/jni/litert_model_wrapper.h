@@ -18,10 +18,10 @@
 #include <cstdint>
 #include <utility>
 
+#include "litert/c/internal/litert_options_encoder.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_compiled_model.h"
 #include "litert/cc/litert_options.h"
-#include "litert/core/litert_options_encoder.h"
 
 namespace litert {
 namespace jni {

@@ -20,12 +20,12 @@
 #include <vector>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/internal/litert_options_encoder.h"
 #include "litert/c/internal/litert_options_helper.h"
+#include "litert/c/internal/litert_toml_parser.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/litert_options_encoder.h"
-#include "litert/core/litert_toml_parser.h"
 
 using ::litert::ErrorStatusBuilder;
 using ::litert::internal::ParseToml;

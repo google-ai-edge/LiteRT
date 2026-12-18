@@ -26,8 +26,9 @@ add_library(litert_core STATIC
     environment.cc
     environment_options.cc
     filesystem.cc
-    litert_options_encoder.cc
-    litert_toml_parser.cc
+    # Shared by the client and the runtime; the files live in litert/c/internal.
+    ../c/internal/litert_options_encoder.cc
+    ../c/internal/litert_toml_parser.cc
     util/flatbuffer_tools.cc
     util/tensor_layout_util.cc
     util/tensor_type_util.cc

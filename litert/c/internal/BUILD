@@ -756,6 +756,76 @@ cc_library(
     alwayslink = True,
 )
 
+# TOML subset parser and encoder for opaque options. Shared by the client
+# (option setters) and the runtime (option readers).
+cc_library(
+    name = "litert_toml_parser",
+    srcs = ["litert_toml_parser.cc"],
+    hdrs = ["litert_toml_parser.h"],
+    visibility = [
+        # copybara:uncomment_begin(oss litert_lm)
+        # "//litert:litert_internal_users",
+        # copybara:uncomment_end_and_comment_begin
+        "//visibility:public",
+        # copybara:comment_end
+    ],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "litert_toml_parser_test",
+    srcs = ["litert_toml_parser_test.cc"],
+    deps = [
+        ":litert_toml_parser",
+        "//litert/c:litert_common",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "litert_options_encoder",
+    srcs = ["litert_options_encoder.cc"],
+    hdrs = ["litert_options_encoder.h"],
+    visibility = [
+        # copybara:uncomment_begin(oss litert_lm)
+        # "//litert:litert_internal_users",
+        # copybara:uncomment_end_and_comment_begin
+        "//visibility:public",
+        # copybara:comment_end
+    ],
+    deps = [
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "litert_options_encoder_test",
+    srcs = ["litert_options_encoder_test.cc"],
+    deps = [
+        ":litert_options_encoder",
+        ":litert_toml_parser",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_common",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Files that make up the LiteRT C++ SDK.
 #
 # lint IfChange(litert_cc_sdk_files)
@@ -765,12 +835,16 @@ filegroup(
         "litert_accelerator.h",
         "litert_logging.cc",
         "litert_logging.h",
+        "litert_options_encoder.cc",
+        "litert_options_encoder.h",
         "litert_options_helper.h",
         "litert_runtime_api_export.h",
         "litert_runtime_builtin.cc",
         "litert_runtime_builtin.h",
         "litert_runtime_c_api.h",
         "litert_scheduling_info.h",
+        "litert_toml_parser.cc",
+        "litert_toml_parser.h",
     ],
     visibility = ["//litert/cc_sdk:__pkg__"],
 )

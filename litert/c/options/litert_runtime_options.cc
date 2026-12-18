@@ -19,10 +19,10 @@
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "litert/c/internal/litert_options_encoder.h"
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/litert_options_encoder.h"
 
 struct LrtRuntimeOptions {
   std::optional<bool> enable_profiling;

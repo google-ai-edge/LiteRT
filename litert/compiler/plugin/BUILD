@@ -282,9 +282,9 @@ cc_library(
     hdrs = ["litert_compiler_options.h"],
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_toml_parser",
         "//litert/c/options:litert_compiler_options",
         "//litert/cc:litert_macros",
-        "//litert/core:litert_toml_parser",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],

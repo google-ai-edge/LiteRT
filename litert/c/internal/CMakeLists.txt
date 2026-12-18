@@ -28,6 +28,7 @@ set(LITERT_C_INTERNAL_HEADERS
     internal/litert_logging_helper.h
     internal/litert_logging_helper_with_compiler_context.h
     internal/litert_logging_helper_with_runtime_context.h
+    internal/litert_options_encoder.h
     internal/litert_options_helper.h
     internal/litert_runtime_api_export.h
     internal/litert_runtime_builtin.h
@@ -35,6 +36,7 @@ set(LITERT_C_INTERNAL_HEADERS
     internal/litert_runtime_context.h
     internal/litert_scheduling_info.h
     internal/litert_tensor_buffer_registry.h
+    internal/litert_toml_parser.h
 )
 
 set(LITERT_C_INTERNAL_SOURCES
@@ -55,6 +57,9 @@ set(LITERT_C_INTERNAL_ALL_SOURCES
     internal/litert_logging_helper.cc
     internal/litert_logging_helper_with_compiler_context.cc
     internal/litert_logging_helper_with_runtime_context.cc
+    # Compiled into litert_core (see litert/core/CMakeLists.txt).
+    internal/litert_options_encoder.cc
+    internal/litert_toml_parser.cc
 )
 
 file(GLOB LITERT_C_INTERNAL_DISCOVERED_HEADERS

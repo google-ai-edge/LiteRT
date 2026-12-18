@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "litert/core/litert_options_encoder.h"
+#include "litert/c/internal/litert_options_encoder.h"
 
 #include <cstdint>
 #include <limits>
@@ -23,9 +23,9 @@
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/internal/litert_toml_parser.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_common.h"
-#include "litert/core/litert_toml_parser.h"
 #include "litert/test/matchers.h"
 
 namespace litert {

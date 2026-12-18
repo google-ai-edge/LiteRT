@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "litert/core/litert_options_encoder.h"
+#include "litert/c/internal/litert_options_encoder.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -80,10 +80,10 @@ cc_library(
     name = "litert_model_wrapper",
     hdrs = ["src/main/jni/litert_model_wrapper.h"],
     deps = [
+        "//litert/c/internal:litert_options_encoder",
         "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_compiled_model",
         "//litert/cc:litert_options",
-        "//litert/core:litert_options_encoder",
     ],
 )
 
@@ -96,6 +96,7 @@ cc_library(
         ":litert_model_wrapper",
         "//litert/c:litert_common",
         "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_options_encoder",
         "//litert/c/internal:litert_options_helper",
         "//litert/cc:litert_api_types",
         "//litert/cc:litert_buffer_ref",
@@ -111,7 +112,6 @@ cc_library(
         "//litert/cc:litert_tensor_buffer_requirements",
         "//litert/cc/internal:litert_tensor_buffer_without_registry",
         "//litert/cc/options:litert_concrete_options_base",
-        "//litert/core:litert_options_encoder",
         "//tflite/java/jni",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",

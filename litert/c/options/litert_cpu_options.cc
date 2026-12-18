@@ -19,10 +19,10 @@
 #include <optional>
 #include <string>
 
+#include "litert/c/internal/litert_options_encoder.h"
 #include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/litert_options_encoder.h"
 
 struct LrtCpuOptions {
   std::optional<LiteRtCpuKernelMode> kernel_mode;
