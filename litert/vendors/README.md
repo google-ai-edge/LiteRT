@@ -24,6 +24,7 @@ and in-tree SoC backends.
 | [`google_tensor/`](./google_tensor/) | Google Tensor compiler plugin and dispatch runtime |
 | [`samsung/`](./samsung/) | Samsung Exynos AI LiteCore compiler plugin and dispatch runtime |
 | [`intel_openvino/`](./intel_openvino/) | Intel OpenVINO compiler plugin and dispatch runtime |
+| [`amd/`](./amd/) | AMD MIGraphX compiler plugin and dispatch runtime (a GPU engine surfaced through the NPU accelerator path) |
 
 ## Related Documentation
 

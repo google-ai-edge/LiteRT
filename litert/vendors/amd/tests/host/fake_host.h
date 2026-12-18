@@ -1,0 +1,117 @@
+#ifndef LITERT_VENDORS_AMD_TESTS_HOST_FAKE_HOST_H_
+#define LITERT_VENDORS_AMD_TESTS_HOST_FAKE_HOST_H_
+
+// A small stand-in for the LiteRT host: it implements the LiteRtRuntimeContext (Dispatch side) and
+// LiteRtCompilerContext (compiler plugin side) callback tables over in-memory objects, so the
+// vendor libraries can be driven exactly as LiteRT drives them, without building LiteRT.
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "litert/c/internal/litert_compiler_context.h"
+#include "litert/c/internal/litert_runtime_context.h"
+#include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_code.h"
+#include "litert/c/litert_tensor_buffer_types.h"
+
+namespace fake {
+// The values the host's option getters report for an op.
+struct OpOptions {
+  uint32_t fused_activation = 0;
+  uint32_t padding = 0;  // 0 = SAME, 1 = VALID
+  int32_t stride_w = 1, stride_h = 1, dilation_w = 1, dilation_h = 1;
+  int32_t filter_w = 1, filter_h = 1, depth_multiplier = 1, axis = 0;
+  uint32_t weights_format = 0;
+  bool keep_dims = false, adj_x = false, adj_y = false;
+  float beta = 1.f;
+};
+}  // namespace fake
+
+// LiteRT handle types are opaque to the vendor libraries; the host defines them.
+class LiteRtTensorT {
+ public:
+  LiteRtRankedTensorType type{};
+  std::vector<char> weights;  // empty unless the tensor is a constant
+};
+class LiteRtOpT {
+ public:
+  LiteRtOpCode code = kLiteRtOpCodeTflCustom;
+  std::vector<LiteRtTensor> inputs;
+  std::vector<LiteRtTensor> outputs;
+  fake::OpOptions options;
+};
+class LiteRtSubgraphT {
+ public:
+  std::vector<std::unique_ptr<LiteRtTensorT>> tensors;
+  std::vector<std::unique_ptr<LiteRtOpT>> ops;
+  std::vector<LiteRtTensor> inputs;
+  std::vector<LiteRtTensor> outputs;
+};
+class LiteRtModelT {
+ public:
+  std::vector<std::unique_ptr<LiteRtSubgraphT>> subgraphs;
+};
+class LiteRtOpListT {
+ public:
+  std::vector<LiteRtOp> ops;
+};
+struct LiteRtOptionsT {
+  std::string amd_options_toml;  // payload of the "amd_options" opaque option; empty if unset
+};
+class LiteRtOpaqueOptionsT {
+ public:
+  std::string id;
+  std::string payload;
+};
+class LiteRtTensorBufferT {
+ public:
+  LiteRtTensorBufferType type = kLiteRtTensorBufferTypeHostMemory;
+  std::vector<char> data;
+  int lock_depth = 0;
+};
+class LiteRtTensorBufferRequirementsT {
+ public:
+  std::vector<LiteRtTensorBufferType> types;
+  size_t size = 0;
+  size_t alignment = 1;
+};
+
+namespace fake {
+
+const LiteRtRuntimeContext* RuntimeContext();
+const LiteRtCompilerContext* CompilerContext();
+
+LiteRtRankedTensorType FloatType(const std::vector<int>& dims);
+
+LiteRtTensorBuffer NewBuffer(size_t bytes,
+                             LiteRtTensorBufferType type = kLiteRtTensorBufferTypeHostMemory);
+void* BufferData(LiteRtTensorBuffer buffer);
+int OutstandingLocks(LiteRtTensorBuffer buffer);
+void FreeBuffer(LiteRtTensorBuffer buffer);
+const LiteRtTensorBufferRequirementsT& Requirements(LiteRtTensorBufferRequirements req);
+
+// Builds a LiteRtOptions carrying `amd_options_toml` as the "amd_options" opaque payload.
+std::unique_ptr<LiteRtOptionsT> MakeOptions(const std::string& amd_options_toml);
+
+// Subgraph construction helpers.
+LiteRtTensor AddTensor(LiteRtSubgraphT& g, const std::vector<int>& dims);
+LiteRtTensor AddConstant(LiteRtSubgraphT& g, const std::vector<int>& dims,
+                         const std::vector<float>& values);
+LiteRtTensor AddInt32Constant(LiteRtSubgraphT& g, const std::vector<int>& dims,
+                              const std::vector<int32_t>& values);
+LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
+               LiteRtTensor output, uint32_t fused_activation = 0);
+LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
+               LiteRtTensor output, const OpOptions& options);
+
+// Mimics the host's partition outlining: groups the selected ops into connected components and
+// returns one subgraph per component (new inputs/outputs, constants copied in).
+std::unique_ptr<LiteRtModelT> ExtractPartitions(const LiteRtSubgraphT& graph,
+                                                const std::vector<LiteRtOp>& selected);
+
+}  // namespace fake
+
+#endif  // LITERT_VENDORS_AMD_TESTS_HOST_FAKE_HOST_H_

@@ -33,6 +33,7 @@ option(LITERT_ENABLE_ARM_VULKAN_ML "Enable Arm ML extensions for Vulkan dispatch
 option(LITERT_ENABLE_QUALCOMM "Enable Qualcomm dispatch build (requires QNN SDK headers/libs)" ${LITERT_ENABLE_ALL_VENDORS})
 option(LITERT_ENABLE_SAMSUNG "Enable Samsung NPU build" ${LITERT_ENABLE_ALL_VENDORS})
 option(LITERT_ENABLE_BROADCOM "Enable Broadcom BNE build" ${LITERT_ENABLE_ALL_VENDORS})
+option(LITERT_ENABLE_AMD "Enable AMD (MIGraphX) dispatch and compiler plugin build" OFF)
 
 if(LITERT_ENABLE_MEDIATEK AND NOT NEUROPILOT_HEADERS_DIR)
   if(NOT NEUROPILOT_HEADERS_URL AND NOT NEUROPILOT_GIT_REPO)
@@ -462,4 +463,11 @@ if(LITERT_ENABLE_BROADCOM)
   else()
     message(STATUS "Skipping Broadcom dispatch: BSTORM core source not found at ${_BSTORM_CORE_CHECK}")
   endif()
+endif()
+
+# AMD: MIGraphX is loaded at run time, so no SDK is needed at build time.
+if(LITERT_ENABLE_AMD)
+  add_subdirectory(amd)
+else()
+  message(STATUS "Skipping AMD dispatch and compiler plugin: LITERT_ENABLE_AMD is OFF")
 endif()

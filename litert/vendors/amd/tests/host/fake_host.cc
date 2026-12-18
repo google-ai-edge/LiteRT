@@ -1,0 +1,416 @@
+#include "litert/vendors/amd/tests/host/fake_host.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+
+namespace fake {
+namespace {
+
+LiteRtStatus Ok() { return kLiteRtStatusOk; }
+
+// Requirements objects handed to the vendor library live until process exit.
+std::vector<std::unique_ptr<LiteRtTensorBufferRequirementsT>>& RequirementsArena() {
+  static std::vector<std::unique_ptr<LiteRtTensorBufferRequirementsT>> arena;
+  return arena;
+}
+
+LiteRtStatus MakeRequirements(int n, const LiteRtTensorBufferType* types, size_t size,
+                              size_t alignment, LiteRtTensorBufferRequirements* out) {
+  if (!types || !out || n < 1) return kLiteRtStatusErrorInvalidArgument;
+  auto req = std::make_unique<LiteRtTensorBufferRequirementsT>();
+  req->types.assign(types, types + n);
+  req->size = size;
+  req->alignment = alignment;
+  *out = req.get();
+  static std::mutex mu;  // Dispatch may be driven from several threads
+  std::lock_guard<std::mutex> lock(mu);
+  RequirementsArena().push_back(std::move(req));
+  return Ok();
+}
+
+// ---- Runtime context (Dispatch side) ----
+
+LiteRtStatus CreateRequirements(int n, const LiteRtTensorBufferType* types, size_t size, int,
+                                const uint32_t*, LiteRtTensorBufferRequirements* out) {
+  return MakeRequirements(n, types, size, 1, out);
+}
+
+LiteRtStatus CreateRequirementsWithAlignment(int n, const LiteRtTensorBufferType* types,
+                                             size_t size, int, const uint32_t*, size_t alignment,
+                                             LiteRtTensorBufferRequirements* out) {
+  return MakeRequirements(n, types, size, alignment, out);
+}
+
+LiteRtStatus GetBufferType(LiteRtTensorBuffer b, LiteRtTensorBufferType* type) {
+  if (!b || !type) return kLiteRtStatusErrorInvalidArgument;
+  *type = b->type;
+  return Ok();
+}
+
+LiteRtStatus GetPackedSize(LiteRtTensorBuffer b, size_t* size) {
+  if (!b || !size) return kLiteRtStatusErrorInvalidArgument;
+  *size = b->data.size();
+  return Ok();
+}
+
+LiteRtStatus LockBuffer(LiteRtTensorBuffer b, void** addr, LiteRtTensorBufferLockMode) {
+  if (!b || !addr) return kLiteRtStatusErrorInvalidArgument;
+  ++b->lock_depth;
+  *addr = b->data.data();
+  return Ok();
+}
+
+LiteRtStatus UnlockBuffer(LiteRtTensorBuffer b) {
+  if (!b || b->lock_depth == 0) return kLiteRtStatusErrorInvalidArgument;
+  --b->lock_depth;
+  return Ok();
+}
+
+LiteRtStatus GetOpaqueOptions(LiteRtOptions options, LiteRtOpaqueOptions* head) {
+  if (!options || !head) return kLiteRtStatusErrorInvalidArgument;
+  static thread_local LiteRtOpaqueOptionsT node;
+  node.id = "amd_options";
+  node.payload = options->amd_options_toml;
+  *head = options->amd_options_toml.empty() ? nullptr : &node;
+  return Ok();
+}
+
+LiteRtStatus FindOpaqueOptionsData(LiteRtOpaqueOptions head, const char* id, void** payload) {
+  if (!head || !id || !payload) return kLiteRtStatusErrorInvalidArgument;
+  if (head->id != id) return kLiteRtStatusErrorNotFound;
+  *payload = const_cast<char*>(head->payload.c_str());
+  return Ok();
+}
+
+// ---- Compiler context (plugin side) ----
+
+LiteRtStatus NumModelSubgraphs(LiteRtModel m, LiteRtParamIndex* n) {
+  *n = m->subgraphs.size();
+  return Ok();
+}
+LiteRtStatus ModelSubgraph(LiteRtModel m, LiteRtParamIndex i, LiteRtSubgraph* g) {
+  if (i >= m->subgraphs.size()) return kLiteRtStatusErrorIndexOOB;
+  *g = m->subgraphs[i].get();
+  return Ok();
+}
+LiteRtStatus NumSubgraphOps(LiteRtSubgraph g, LiteRtParamIndex* n) {
+  *n = g->ops.size();
+  return Ok();
+}
+LiteRtStatus SubgraphOp(LiteRtSubgraph g, LiteRtParamIndex i, LiteRtOp* op) {
+  if (i >= g->ops.size()) return kLiteRtStatusErrorIndexOOB;
+  *op = g->ops[i].get();
+  return Ok();
+}
+LiteRtStatus NumSubgraphInputs(LiteRtSubgraph g, LiteRtParamIndex* n) {
+  *n = g->inputs.size();
+  return Ok();
+}
+LiteRtStatus SubgraphInput(LiteRtSubgraph g, LiteRtParamIndex i, LiteRtTensor* t) {
+  if (i >= g->inputs.size()) return kLiteRtStatusErrorIndexOOB;
+  *t = g->inputs[i];
+  return Ok();
+}
+LiteRtStatus NumSubgraphOutputs(LiteRtSubgraph g, LiteRtParamIndex* n) {
+  *n = g->outputs.size();
+  return Ok();
+}
+LiteRtStatus SubgraphOutput(LiteRtSubgraph g, LiteRtParamIndex i, LiteRtTensor* t) {
+  if (i >= g->outputs.size()) return kLiteRtStatusErrorIndexOOB;
+  *t = g->outputs[i];
+  return Ok();
+}
+LiteRtStatus OpCode(LiteRtOp op, LiteRtOpCode* code) {
+  *code = op->code;
+  return Ok();
+}
+LiteRtStatus NumOpInputs(LiteRtOp op, LiteRtParamIndex* n) {
+  *n = op->inputs.size();
+  return Ok();
+}
+LiteRtStatus OpInput(LiteRtOp op, LiteRtParamIndex i, LiteRtTensor* t) {
+  if (i >= op->inputs.size()) return kLiteRtStatusErrorIndexOOB;
+  *t = op->inputs[i];
+  return Ok();
+}
+LiteRtStatus NumOpOutputs(LiteRtOp op, LiteRtParamIndex* n) {
+  *n = op->outputs.size();
+  return Ok();
+}
+LiteRtStatus OpOutput(LiteRtOp op, LiteRtParamIndex i, LiteRtTensor* t) {
+  if (i >= op->outputs.size()) return kLiteRtStatusErrorIndexOOB;
+  *t = op->outputs[i];
+  return Ok();
+}
+LiteRtStatus TensorTypeId(LiteRtTensor, LiteRtTensorTypeId* id) {
+  *id = kLiteRtRankedTensorType;
+  return Ok();
+}
+LiteRtStatus RankedTensorType(LiteRtTensor t, LiteRtRankedTensorType* type) {
+  *type = t->type;
+  return Ok();
+}
+// Weights are addressed through their tensor; the fake never hands out separate objects.
+LiteRtStatus TensorWeights(LiteRtTensor t, LiteRtWeights* w) {
+  *w = reinterpret_cast<LiteRtWeights>(t);
+  return Ok();
+}
+LiteRtStatus WeightsBytes(LiteRtWeights w, const void** addr, size_t* size) {
+  const auto* t = reinterpret_cast<const LiteRtTensorT*>(w);
+  *addr = t->weights.empty() ? nullptr : t->weights.data();
+  *size = t->weights.size();
+  return Ok();
+}
+LiteRtStatus PushOp(LiteRtOpList list, LiteRtOp op, LiteRtParamIndex) {
+  list->ops.push_back(op);
+  return Ok();
+}
+LiteRtStatus FusedActivation(LiteRtOp op, uint32_t* act) {
+  *act = op->options.fused_activation;
+  return Ok();
+}
+LiteRtStatus Padding(LiteRtOp op, uint32_t* v) { *v = op->options.padding; return Ok(); }
+LiteRtStatus StrideW(LiteRtOp op, int32_t* v) { *v = op->options.stride_w; return Ok(); }
+LiteRtStatus StrideH(LiteRtOp op, int32_t* v) { *v = op->options.stride_h; return Ok(); }
+LiteRtStatus DilationW(LiteRtOp op, int32_t* v) { *v = op->options.dilation_w; return Ok(); }
+LiteRtStatus DilationH(LiteRtOp op, int32_t* v) { *v = op->options.dilation_h; return Ok(); }
+LiteRtStatus FilterW(LiteRtOp op, int32_t* v) { *v = op->options.filter_w; return Ok(); }
+LiteRtStatus FilterH(LiteRtOp op, int32_t* v) { *v = op->options.filter_h; return Ok(); }
+LiteRtStatus DepthMultiplier(LiteRtOp op, int32_t* v) {
+  *v = op->options.depth_multiplier;
+  return Ok();
+}
+LiteRtStatus Axis(LiteRtOp op, int32_t* v) { *v = op->options.axis; return Ok(); }
+LiteRtStatus WeightsFormat(LiteRtOp op, uint32_t* v) { *v = op->options.weights_format; return Ok(); }
+LiteRtStatus KeepDims(LiteRtOp op, bool* v) { *v = op->options.keep_dims; return Ok(); }
+LiteRtStatus Beta(LiteRtOp op, float* v) { *v = op->options.beta; return Ok(); }
+LiteRtStatus AdjX(LiteRtOp op, bool* v) { *v = op->options.adj_x; return Ok(); }
+LiteRtStatus AdjY(LiteRtOp op, bool* v) { *v = op->options.adj_y; return Ok(); }
+
+}  // namespace
+
+const LiteRtRuntimeContext* RuntimeContext() {
+  static const LiteRtRuntimeContext ctx = [] {
+    LiteRtRuntimeContext c{};
+    c.abi_header = {static_cast<uint16_t>(sizeof(LiteRtRuntimeContext)), 1, 3, 0};
+    c.create_tensor_buffer_requirements = CreateRequirements;
+    c.create_tensor_buffer_requirements_with_alignment = CreateRequirementsWithAlignment;
+    c.get_tensor_buffer_type = GetBufferType;
+    c.get_tensor_buffer_packed_size = GetPackedSize;
+    c.lock_tensor_buffer = LockBuffer;
+    c.unlock_tensor_buffer = UnlockBuffer;
+    return c;
+  }();
+  return &ctx;
+}
+
+const LiteRtCompilerContext* CompilerContext() {
+  static const LiteRtCompilerContext ctx = [] {
+    LiteRtCompilerContext c{};
+    c.abi_header = {static_cast<uint16_t>(sizeof(LiteRtCompilerContext)), 1, 6, 0};
+    c.get_num_model_subgraphs = NumModelSubgraphs;
+    c.get_model_subgraph = ModelSubgraph;
+    c.get_num_subgraph_ops = NumSubgraphOps;
+    c.get_subgraph_op = SubgraphOp;
+    c.get_num_subgraph_inputs = NumSubgraphInputs;
+    c.get_subgraph_input = SubgraphInput;
+    c.get_num_subgraph_outputs = NumSubgraphOutputs;
+    c.get_subgraph_output = SubgraphOutput;
+    c.get_op_code = OpCode;
+    c.get_num_op_inputs = NumOpInputs;
+    c.get_op_input = OpInput;
+    c.get_num_op_outputs = NumOpOutputs;
+    c.get_op_output = OpOutput;
+    c.get_tensor_type_id = TensorTypeId;
+    c.get_ranked_tensor_type = RankedTensorType;
+    c.get_tensor_weights = TensorWeights;
+    c.get_weights_bytes = WeightsBytes;
+    c.push_op = PushOp;
+    c.get_add_fused_activation_option = FusedActivation;
+    c.get_sub_fused_activation_option = FusedActivation;
+    c.get_mul_fused_activation_option = FusedActivation;
+    c.get_div_fused_activation_option = FusedActivation;
+    c.get_conv_2d_fused_activation_option = FusedActivation;
+    c.get_depthwise_conv_2d_fused_activation_option = FusedActivation;
+    c.get_fully_connected_fused_activation_option = FusedActivation;
+    c.get_average_pool_2d_fused_activation_option = FusedActivation;
+    c.get_max_pool_2d_fused_activation_option = FusedActivation;
+    c.get_concatenation_fused_activation_option = FusedActivation;
+    c.get_conv_2d_padding_option = Padding;
+    c.get_depthwise_conv_2d_padding_option = Padding;
+    c.get_average_pool_2d_padding_option = Padding;
+    c.get_max_pool_2d_padding_option = Padding;
+    c.get_conv_2d_stride_w_option = StrideW;
+    c.get_depthwise_conv_2d_stride_w_option = StrideW;
+    c.get_average_pool_2d_stride_w_option = StrideW;
+    c.get_max_pool_2d_stride_w_option = StrideW;
+    c.get_conv_2d_stride_h_option = StrideH;
+    c.get_depthwise_conv_2d_stride_h_option = StrideH;
+    c.get_average_pool_2d_stride_h_option = StrideH;
+    c.get_max_pool_2d_stride_h_option = StrideH;
+    c.get_conv_2d_dilation_w_option = DilationW;
+    c.get_depthwise_conv_2d_dilation_w_option = DilationW;
+    c.get_conv_2d_dilation_h_option = DilationH;
+    c.get_depthwise_conv_2d_dilation_h_option = DilationH;
+    c.get_average_pool_2d_filter_width_option = FilterW;
+    c.get_max_pool_2d_filter_width_option = FilterW;
+    c.get_average_pool_2d_filter_height_option = FilterH;
+    c.get_max_pool_2d_filter_height_option = FilterH;
+    c.get_depthwise_conv_2d_depth_multiplier_option = DepthMultiplier;
+    c.get_concatenation_axis_option = Axis;
+    c.get_fully_connected_weights_format_option = WeightsFormat;
+    c.get_fully_connected_keep_num_dims_option = KeepDims;
+    c.get_mean_keep_dims_option = KeepDims;
+    c.get_sum_keep_dims_option = KeepDims;
+    c.get_batch_matmul_adj_x_option = AdjX;
+    c.get_batch_matmul_adj_y_option = AdjY;
+    c.get_softmax_beta_option = Beta;
+    c.get_opaque_options = GetOpaqueOptions;
+    c.find_opaque_options_data = FindOpaqueOptionsData;
+    return c;
+  }();
+  return &ctx;
+}
+
+LiteRtRankedTensorType FloatType(const std::vector<int>& dims) {
+  LiteRtRankedTensorType t{};
+  t.element_type = kLiteRtElementTypeFloat32;
+  t.layout.rank = static_cast<unsigned>(dims.size());
+  t.layout.has_strides = 0;
+  for (size_t i = 0; i < dims.size(); ++i) t.layout.dimensions[i] = dims[i];
+  return t;
+}
+
+LiteRtTensorBuffer NewBuffer(size_t bytes, LiteRtTensorBufferType type) {
+  auto* b = new LiteRtTensorBufferT();
+  b->type = type;
+  b->data.assign(bytes, 0);
+  return b;
+}
+void* BufferData(LiteRtTensorBuffer b) { return b->data.data(); }
+int OutstandingLocks(LiteRtTensorBuffer b) { return b->lock_depth; }
+void FreeBuffer(LiteRtTensorBuffer b) { delete b; }
+const LiteRtTensorBufferRequirementsT& Requirements(LiteRtTensorBufferRequirements req) {
+  return *req;
+}
+
+std::unique_ptr<LiteRtOptionsT> MakeOptions(const std::string& amd_options_toml) {
+  auto o = std::make_unique<LiteRtOptionsT>();
+  o->amd_options_toml = amd_options_toml;
+  return o;
+}
+
+LiteRtTensor AddTensor(LiteRtSubgraphT& g, const std::vector<int>& dims) {
+  g.tensors.push_back(std::make_unique<LiteRtTensorT>());
+  g.tensors.back()->type = FloatType(dims);
+  return g.tensors.back().get();
+}
+
+LiteRtTensor AddConstant(LiteRtSubgraphT& g, const std::vector<int>& dims,
+                         const std::vector<float>& values) {
+  LiteRtTensor t = AddTensor(g, dims);
+  t->weights.resize(values.size() * sizeof(float));
+  std::memcpy(t->weights.data(), values.data(), t->weights.size());
+  return t;
+}
+
+LiteRtTensor AddInt32Constant(LiteRtSubgraphT& g, const std::vector<int>& dims,
+                              const std::vector<int32_t>& values) {
+  LiteRtTensor t = AddTensor(g, dims);
+  t->type.element_type = kLiteRtElementTypeInt32;
+  t->weights.resize(values.size() * sizeof(int32_t));
+  std::memcpy(t->weights.data(), values.data(), t->weights.size());
+  return t;
+}
+
+LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
+               LiteRtTensor output, const OpOptions& options) {
+  g.ops.push_back(std::make_unique<LiteRtOpT>());
+  LiteRtOpT& op = *g.ops.back();
+  op.code = code;
+  op.inputs = inputs;
+  op.outputs = {output};
+  op.options = options;
+  return &op;
+}
+
+LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
+               LiteRtTensor output, uint32_t fused_activation) {
+  OpOptions options;
+  options.fused_activation = fused_activation;
+  return AddOp(g, code, inputs, output, options);
+}
+
+std::unique_ptr<LiteRtModelT> ExtractPartitions(const LiteRtSubgraphT& graph,
+                                                const std::vector<LiteRtOp>& selected) {
+  const std::set<LiteRtOp> selected_set(selected.begin(), selected.end());
+
+  // Union-find over selected ops connected through a tensor.
+  std::map<LiteRtOp, LiteRtOp> parent;
+  for (LiteRtOp op : selected) parent[op] = op;
+  auto find = [&](LiteRtOp x) {
+    while (parent[x] != x) x = parent[x] = parent[parent[x]];
+    return x;
+  };
+  std::map<LiteRtTensor, LiteRtOp> producer;
+  for (LiteRtOp op : selected) {
+    for (LiteRtTensor t : op->outputs) producer[t] = op;
+  }
+  for (LiteRtOp op : selected) {
+    for (LiteRtTensor t : op->inputs) {
+      if (auto it = producer.find(t); it != producer.end()) parent[find(op)] = find(it->second);
+    }
+  }
+
+  auto model = std::make_unique<LiteRtModelT>();
+  std::set<LiteRtOp> done;
+  for (const auto& graph_op : graph.ops) {  // keep original op order
+    LiteRtOp first = graph_op.get();
+    if (!selected_set.count(first) || done.count(first)) continue;
+    std::vector<LiteRtOp> members;
+    for (const auto& o : graph.ops) {
+      if (selected_set.count(o.get()) && find(o.get()) == find(first)) members.push_back(o.get());
+    }
+    for (LiteRtOp m : members) done.insert(m);
+
+    auto sg = std::make_unique<LiteRtSubgraphT>();
+    std::map<LiteRtTensor, LiteRtTensor> mapped;
+    std::set<LiteRtTensor> produced;
+    for (LiteRtOp m : members) produced.insert(m->outputs.begin(), m->outputs.end());
+    auto copy_tensor = [&](LiteRtTensor src) {
+      sg->tensors.push_back(std::make_unique<LiteRtTensorT>(*src));
+      return mapped[src] = sg->tensors.back().get();
+    };
+    for (LiteRtOp m : members) {
+      std::vector<LiteRtTensor> new_inputs;
+      for (LiteRtTensor in : m->inputs) {
+        if (!mapped.count(in)) {
+          LiteRtTensor copy = copy_tensor(in);
+          if (!produced.count(in) && in->weights.empty()) sg->inputs.push_back(copy);
+        }
+        new_inputs.push_back(mapped[in]);
+      }
+      LiteRtTensor out = copy_tensor(m->outputs[0]);
+      sg->ops.push_back(std::make_unique<LiteRtOpT>(*m));
+      sg->ops.back()->inputs = new_inputs;
+      sg->ops.back()->outputs = {out};
+    }
+    // A produced tensor is a partition output if anything outside the partition reads it.
+    for (LiteRtOp m : members) {
+      LiteRtTensor t = m->outputs[0];
+      bool external = std::count(graph.outputs.begin(), graph.outputs.end(), t) > 0;
+      for (const auto& o : graph.ops) {
+        if (std::find(members.begin(), members.end(), o.get()) != members.end()) continue;
+        external |= std::count(o->inputs.begin(), o->inputs.end(), t) > 0;
+      }
+      if (external) sg->outputs.push_back(mapped[t]);
+    }
+    model->subgraphs.push_back(std::move(sg));
+  }
+  return model;
+}
+
+}  // namespace fake

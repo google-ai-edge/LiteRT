@@ -1,0 +1,109 @@
+#ifndef LITERT_VENDORS_AMD_AMD_COMMON_H_
+#define LITERT_VENDORS_AMD_AMD_COMMON_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "litert/c/litert_model_types.h"
+#include "litert/vendors/amd/amd_bytecode.h"
+
+#define AMD_LOG(...)                            \
+  do {                                          \
+    std::fprintf(stderr, "[amd-litert] " __VA_ARGS__); \
+    std::fputc('\n', stderr);                   \
+  } while (0)
+
+namespace amd {
+
+inline constexpr char kVendorId[] = "AMD";
+inline constexpr char kSocModelGpu[] = "AmdGpu";  // MIGraphX "gpu" target (ROCm)
+inline constexpr char kSocModelRef[] = "AmdRef";  // MIGraphX "ref" target (CPU reference)
+inline constexpr char kOptionsPayloadId[] = "amd_options";
+
+// bionic has no secure_getenv.
+inline const char* GetEnv(const char* name) {
+#ifdef __ANDROID__
+  return std::getenv(name);
+#else
+  return secure_getenv(name);
+#endif
+}
+
+// Target used when the host passes no SoC model (a JIT compile): $AMD_MIGRAPHX_TARGET = "gpu" or
+// "ref" (CPU reference, for machines without a GPU), default "gpu".
+inline const char* DefaultMigraphxTarget() {
+  const char* env = GetEnv("AMD_MIGRAPHX_TARGET");
+  return env && std::strcmp(env, "ref") == 0 ? "ref" : "gpu";
+}
+
+// Returns the MIGraphX target name for a LiteRT SoC model, or nullptr if unknown.
+inline const char* MigraphxTarget(std::string_view soc_model) {
+  if (soc_model == kSocModelGpu) return "gpu";
+  if (soc_model == kSocModelRef) return "ref";
+  return nullptr;
+}
+
+// Returns 0 for element types this backend does not support.
+inline size_t ElementByteSize(LiteRtElementType type) {
+  switch (type) {
+    case kLiteRtElementTypeBool:
+    case kLiteRtElementTypeInt8:
+    case kLiteRtElementTypeUInt8:
+      return 1;
+    case kLiteRtElementTypeFloat16:
+      return 2;
+    case kLiteRtElementTypeInt32:
+    case kLiteRtElementTypeFloat32:
+      return 4;
+    case kLiteRtElementTypeInt64:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+// Number of elements of a statically shaped tensor; false if rank is dynamic or too large.
+inline bool NumElements(const LiteRtRankedTensorType& type, size_t* out) {
+  const int rank = static_cast<int>(type.layout.rank);
+  if (rank > LITERT_TENSOR_MAX_RANK) return false;
+  size_t n = 1;
+  for (int i = 0; i < rank; ++i) {
+    if (type.layout.dimensions[i] < 0) return false;
+    n *= static_cast<size_t>(type.layout.dimensions[i]);
+  }
+  *out = n;
+  return true;
+}
+
+inline bool PackedByteSize(const LiteRtRankedTensorType& type, size_t* out) {
+  size_t n = 0;
+  const size_t elem = ElementByteSize(type.element_type);
+  if (elem == 0 || !NumElements(type, &n)) return false;
+  *out = n * elem;
+  return true;
+}
+
+// Handle passed from the compiler plugin to Dispatch for kLiteRtDispatchExecutableTypeJitHandle.
+// Both libraries are built from this tree, so they share this layout. The plugin owns it.
+inline constexpr uint32_t kJitMagic = 0x314A4D41;  // "AMJ1"
+struct JitProgram {
+  uint32_t magic = kJitMagic;
+  uint32_t num_inputs = 0;
+  uint32_t num_outputs = 0;
+  void* program = nullptr;  // compiled migraphx_program_t
+  std::string target;
+  std::vector<uint32_t> weights;          // module weight indices bound to parameters "w<i>"
+  const DecodedModule* module = nullptr;  // owned by the compiled result; holds the weight bytes
+  std::mutex run_mutex;                   // a MIGraphX program is not safe to run concurrently
+};
+
+}  // namespace amd
+
+#endif  // LITERT_VENDORS_AMD_AMD_COMMON_H_

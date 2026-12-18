@@ -1,0 +1,117 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//litert/build_common:litert_build_defs.bzl", "litert_dynamic_lib")
+
+package(
+    default_visibility = ["//litert:__subpackages__"],
+)
+
+# MIGraphX and ROCm only exist on Linux and Android, and the HAL uses dlopen/mkstemps.
+_LINUX_OR_ANDROID = select({
+    "@platforms//os:android": [],
+    "@platforms//os:linux": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+cc_library(
+    name = "amd_common",
+    hdrs = ["amd_common.h"],
+    deps = ["//litert/c:litert_model_types"],
+)
+
+cc_library(
+    name = "amd_bytecode",
+    srcs = ["amd_bytecode.cc"],
+    hdrs = ["amd_bytecode.h"],
+)
+
+cc_test(
+    name = "amd_bytecode_test",
+    srcs = ["amd_bytecode_test.cc"],
+    deps = [
+        ":amd_bytecode",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# MIGraphX is loaded with dlopen, so this does not link ROCm.
+cc_library(
+    name = "migraphx_api",
+    srcs = ["migraphx_api.cc"],
+    hdrs = ["migraphx_api.h"],
+    linkopts = ["-ldl"],
+    target_compatible_with = _LINUX_OR_ANDROID,
+    deps = [
+        ":amd_common",
+        "//litert/c:litert_model_types",
+    ],
+)
+
+cc_library(
+    name = "amd_lowering",
+    srcs = ["compiler/amd_lowering.cc"],
+    hdrs = ["compiler/amd_lowering.h"],
+    target_compatible_with = _LINUX_OR_ANDROID,
+    deps = [
+        ":amd_common",
+        ":migraphx_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context_header",
+    ],
+)
+
+litert_dynamic_lib(
+    name = "amd_dispatch_lib",
+    srcs = ["dispatch/amd_dispatch.cc"],
+    hdrs = ["//litert/vendors/c:litert_dispatch.h"],
+    export_litert_only = True,
+    linkopts = ["-Wl,-rpath,$$ORIGIN"],
+    linkstatic = 1,
+    shared_lib_name = "amd_dispatch_so",
+    so_name = "libLiteRtDispatch_AMD.so",
+    target_compatible_with = _LINUX_OR_ANDROID,
+    visibility = ["//litert:litert_public"],
+    deps = [
+        ":amd_bytecode",
+        ":amd_common",
+        ":migraphx_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_metrics_header",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_profiler_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_scheduling_info",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+litert_dynamic_lib(
+    name = "amd_compiler_plugin_lib",
+    srcs = ["compiler/amd_compiler_plugin.cc"],
+    hdrs = ["//litert/vendors/c:litert_compiler_plugin.h"],
+    export_litert_only = True,
+    linkopts = ["-Wl,-rpath,$$ORIGIN"],
+    linkstatic = 1,
+    shared_lib_name = "amd_compiler_plugin_so",
+    so_name = "libLiteRtCompilerPlugin_AMD.so",
+    target_compatible_with = _LINUX_OR_ANDROID,
+    visibility = ["//litert:litert_public"],
+    deps = [
+        ":amd_bytecode",
+        ":amd_common",
+        ":amd_lowering",
+        ":migraphx_api",
+        "//litert/c:litert_builder_header",
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)

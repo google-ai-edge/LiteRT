@@ -1,0 +1,951 @@
+#include "litert/vendors/amd/compiler/amd_lowering.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "litert/vendors/amd/amd_common.h"
+#include "litert/c/internal/litert_abi_header.h"
+#include "litert/c/litert_op_code.h"
+
+namespace amd {
+namespace {
+
+using mgx::CHandle;
+using mgx::Handle;
+using mgx::Owned;
+using mgx::kSuccess;
+
+// Values the option getters return (cc/internal/litert_tfl_types.h).
+constexpr uint32_t kActNone = 0, kActRelu = 1, kActReluN1To1 = 2, kActRelu6 = 3, kActTanh = 4;
+constexpr uint32_t kPaddingSame = 0, kPaddingValid = 1;
+
+using Dims = std::vector<int64_t>;
+
+constexpr size_t kAllFloat = ~size_t{0};  // LoadTensors: every input is floating point
+
+// Constants at least this large go to the WeightSink; smaller ones stay literals so that MIGraphX
+// can still fold them.
+constexpr size_t kSharedWeightBytes = 16 * 1024;
+
+// Reads an op option through a getter that an older host may not provide.
+#define AMD_OPTION(ctx, getter, op, out) \
+  (LITERT_ABI_HAS_API(ctx, 1, getter) && (ctx)->getter(op, out) == kLiteRtStatusOk)
+
+enum class Kind {
+  kUnary, kBinary, kFullyConnected, kConv, kPool, kSoftmax, kReshape, kConcat, kReduce, kTranspose,
+  kPad, kBatchMatmul, kSlice, kBroadcastTo, kDynUpdateSlice
+};
+
+// Everything the lowering needs about one op, validated once so that the partitioner and the
+// lowerer cannot disagree about what is supported.
+struct Plan {
+  Kind kind = Kind::kUnary;
+  const char* mgx_op = nullptr;  // kUnary (nullptr: activation only) and kBinary
+  uint32_t activation = kActNone;
+  std::vector<LiteRtTensor> inputs;
+  LiteRtTensor output = nullptr;
+  LiteRtElementType type = kLiteRtElementTypeFloat32;
+  Dims out;
+  std::vector<Dims> in;  // dims of the floating point inputs
+  // Window ops work on NHWC tensors. pad is {top, left, bottom, right}.
+  bool depthwise = false, average = false, has_bias = false, keep_dims = false;
+  int64_t groups = 1;
+  int64_t stride[2] = {1, 1}, dilation[2] = {1, 1}, window[2] = {1, 1}, pad[4] = {0, 0, 0, 0};
+  int64_t axis = 0;
+  Dims axes;  // reduce axes, transpose permutation, or pad amounts {begin..., end...}
+  bool adj_x = false, adj_y = false;
+  Dims starts;  // kSlice: begin offset per axis
+};
+
+size_t Elements(const Dims& d) {
+  size_t n = 1;
+  for (int64_t v : d) n *= static_cast<size_t>(v);
+  return n;
+}
+
+std::string List(const Dims& v) {
+  std::string s = "[";
+  for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + std::to_string(v[i]);
+  return s + "]";
+}
+
+// A static fp32 or fp16 tensor. A rank-0 tensor is reported as shape [1] when `scalar_ok`.
+bool FloatTensor(const LiteRtCompilerContext* ctx, LiteRtTensor tensor, bool scalar_ok,
+                 LiteRtRankedTensorType* type) {
+  LiteRtTensorTypeId id = kLiteRtUnrankedTensorType;
+  size_t n = 0;
+  if (ctx->get_tensor_type_id(tensor, &id) != kLiteRtStatusOk || id != kLiteRtRankedTensorType ||
+      ctx->get_ranked_tensor_type(tensor, type) != kLiteRtStatusOk ||
+      (type->element_type != kLiteRtElementTypeFloat32 &&
+       type->element_type != kLiteRtElementTypeFloat16) ||
+      type->layout.has_strides) {
+    return false;
+  }
+  if (type->layout.rank == 0 && scalar_ok) {
+    type->layout.rank = 1;
+    type->layout.dimensions[0] = 1;
+  }
+  return type->layout.rank >= 1 && NumElements(*type, &n) && n > 0;
+}
+
+// A static int32 tensor: an index vector, or a program parameter that carries one.
+bool Int32Tensor(const LiteRtCompilerContext* ctx, LiteRtTensor tensor, LiteRtRankedTensorType* type) {
+  LiteRtTensorTypeId id = kLiteRtUnrankedTensorType;
+  size_t n = 0;
+  return ctx->get_tensor_type_id(tensor, &id) == kLiteRtStatusOk && id == kLiteRtRankedTensorType &&
+         ctx->get_ranked_tensor_type(tensor, type) == kLiteRtStatusOk &&
+         type->element_type == kLiteRtElementTypeInt32 && !type->layout.has_strides &&
+         type->layout.rank >= 1 && NumElements(*type, &n) && n > 0;
+}
+
+// What a program parameter or a constant operand may be: fp32/fp16, or int32 index data.
+bool ValueTensor(const LiteRtCompilerContext* ctx, LiteRtTensor tensor, LiteRtRankedTensorType* type) {
+  return FloatTensor(ctx, tensor, true, type) || Int32Tensor(ctx, tensor, type);
+}
+
+Dims DimsOf(const LiteRtRankedTensorType& t) {
+  return Dims(t.layout.dimensions, t.layout.dimensions + t.layout.rank);
+}
+
+// Loads the output and the first `n_float` inputs, which must all share the output's type.
+bool LoadTensors(const LiteRtCompilerContext* ctx, LiteRtOp op, size_t min_in, size_t max_in,
+                 size_t n_float, bool scalar_ok, Plan* p) {
+  LiteRtParamIndex n_in = 0, n_out = 0;
+  if (ctx->get_num_op_inputs(op, &n_in) != kLiteRtStatusOk ||
+      ctx->get_num_op_outputs(op, &n_out) != kLiteRtStatusOk || n_out != 1 || n_in < min_in ||
+      n_in > max_in) {
+    return false;
+  }
+  if (n_float == kAllFloat) n_float = n_in;
+  if (n_float > n_in) return false;
+  LiteRtRankedTensorType out_type;
+  if (ctx->get_op_output(op, 0, &p->output) != kLiteRtStatusOk ||
+      !FloatTensor(ctx, p->output, false, &out_type)) {
+    return false;
+  }
+  p->type = out_type.element_type;
+  p->out = DimsOf(out_type);
+  for (LiteRtParamIndex i = 0; i < n_in; ++i) {
+    LiteRtTensor t = nullptr;
+    if (ctx->get_op_input(op, i, &t) != kLiteRtStatusOk) return false;
+    p->inputs.push_back(t);
+    if (i >= n_float) continue;
+    LiteRtRankedTensorType in_type;
+    if (!FloatTensor(ctx, t, scalar_ok, &in_type) || in_type.element_type != p->type) return false;
+    p->in.push_back(DimsOf(in_type));
+  }
+  return true;
+}
+
+// True if `in` broadcasts to `out` with numpy rules.
+bool Broadcastable(const Dims& in, const Dims& out) {
+  if (in.size() > out.size()) return false;
+  for (size_t i = 0; i < in.size(); ++i) {
+    const int64_t a = in[in.size() - 1 - i], b = out[out.size() - 1 - i];
+    if (a != b && a != 1) return false;
+  }
+  return true;
+}
+
+bool FusedActivation(const LiteRtCompilerContext* ctx, LiteRtOp op, LiteRtOpCode code,
+                     uint32_t* act) {
+  *act = ~0u;
+  bool ok = false;
+  switch (code) {
+    case kLiteRtOpCodeTflAdd: ok = AMD_OPTION(ctx, get_add_fused_activation_option, op, act); break;
+    case kLiteRtOpCodeTflSub: ok = AMD_OPTION(ctx, get_sub_fused_activation_option, op, act); break;
+    case kLiteRtOpCodeTflMul: ok = AMD_OPTION(ctx, get_mul_fused_activation_option, op, act); break;
+    case kLiteRtOpCodeTflDiv: ok = AMD_OPTION(ctx, get_div_fused_activation_option, op, act); break;
+    case kLiteRtOpCodeTflConv2d:
+      ok = AMD_OPTION(ctx, get_conv_2d_fused_activation_option, op, act);
+      break;
+    case kLiteRtOpCodeTflDepthwiseConv2d:
+      ok = AMD_OPTION(ctx, get_depthwise_conv_2d_fused_activation_option, op, act);
+      break;
+    case kLiteRtOpCodeTflFullyConnected:
+      ok = AMD_OPTION(ctx, get_fully_connected_fused_activation_option, op, act);
+      break;
+    case kLiteRtOpCodeTflAveragePool2d:
+      ok = AMD_OPTION(ctx, get_average_pool_2d_fused_activation_option, op, act);
+      break;
+    case kLiteRtOpCodeTflMaxPool2d:
+      ok = AMD_OPTION(ctx, get_max_pool_2d_fused_activation_option, op, act);
+      break;
+    case kLiteRtOpCodeTflConcatenation:
+      ok = AMD_OPTION(ctx, get_concatenation_fused_activation_option, op, act);
+      break;
+    default: return false;
+  }
+  return ok && (*act == kActNone || *act == kActRelu || *act == kActReluN1To1 ||
+                *act == kActRelu6 || *act == kActTanh);
+}
+
+// Output size and explicit padding of one spatial axis, with TFLite SAME and VALID semantics.
+bool ComputeWindow(uint32_t padding, int64_t in, int64_t kernel, int64_t stride, int64_t dilation,
+                   int64_t expected_out, int64_t* begin, int64_t* end) {
+  if (in < 1 || kernel < 1 || stride < 1 || dilation < 1) return false;
+  const int64_t span = (kernel - 1) * dilation + 1;
+  int64_t out = 0, total = 0;
+  if (padding == kPaddingSame) {
+    out = (in + stride - 1) / stride;
+    total = std::max<int64_t>((out - 1) * stride + span - in, 0);
+  } else if (padding == kPaddingValid) {
+    if (in < span) return false;
+    out = (in - span) / stride + 1;
+  } else {
+    return false;
+  }
+  if (out != expected_out) return false;
+  *begin = total / 2;
+  *end = total - *begin;
+  return true;
+}
+
+// Reads a small constant int32 or int64 tensor, e.g. the axes of a mean or the paddings of a pad.
+bool ReadInts(const LiteRtCompilerContext* ctx, LiteRtTensor tensor, Dims* values) {
+  LiteRtTensorTypeId id = kLiteRtUnrankedTensorType;
+  LiteRtRankedTensorType t;
+  LiteRtWeights weights = nullptr;
+  const void* data = nullptr;
+  size_t size = 0, n = 0;
+  if (ctx->get_tensor_type_id(tensor, &id) != kLiteRtStatusOk || id != kLiteRtRankedTensorType ||
+      ctx->get_ranked_tensor_type(tensor, &t) != kLiteRtStatusOk || t.layout.rank < 1 ||
+      t.layout.rank > 2 || t.layout.has_strides || !NumElements(t, &n) || n < 1 || n > 16 ||
+      (t.element_type != kLiteRtElementTypeInt32 && t.element_type != kLiteRtElementTypeInt64) ||
+      ctx->get_tensor_weights(tensor, &weights) != kLiteRtStatusOk ||
+      ctx->get_weights_bytes(weights, &data, &size) != kLiteRtStatusOk || !data) {
+    return false;
+  }
+  const size_t elem = ElementByteSize(t.element_type);
+  if (size != n * elem) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (elem == 4) {
+      int32_t v;
+      std::memcpy(&v, static_cast<const char*>(data) + i * 4, 4);
+      values->push_back(v);
+    } else {
+      int64_t v;
+      std::memcpy(&v, static_cast<const char*>(data) + i * 8, 8);
+      values->push_back(v);
+    }
+  }
+  return true;
+}
+
+bool PlanUnary(const LiteRtCompilerContext* ctx, LiteRtOp op, LiteRtOpCode code, Plan* p) {
+  p->kind = Kind::kUnary;
+  switch (code) {
+    case kLiteRtOpCodeTflRelu: p->mgx_op = "relu"; break;
+    case kLiteRtOpCodeTflLogistic: p->mgx_op = "sigmoid"; break;
+    case kLiteRtOpCodeTflTanh: p->mgx_op = "tanh"; break;
+    case kLiteRtOpCodeTflExp: p->mgx_op = "exp"; break;
+    case kLiteRtOpCodeTflLog: p->mgx_op = "log"; break;
+    case kLiteRtOpCodeTflSqrt: p->mgx_op = "sqrt"; break;
+    case kLiteRtOpCodeTflRsqrt: p->mgx_op = "rsqrt"; break;
+    case kLiteRtOpCodeTflNeg: p->mgx_op = "neg"; break;
+    case kLiteRtOpCodeTflAbs: p->mgx_op = "abs"; break;
+    case kLiteRtOpCodeTflRelu6: p->activation = kActRelu6; break;
+    case kLiteRtOpCodeTflReluN1To1: p->activation = kActReluN1To1; break;
+    default: return false;
+  }
+  return LoadTensors(ctx, op, 1, 1, 1, false, p) && p->in[0] == p->out;
+}
+
+bool PlanBinary(const LiteRtCompilerContext* ctx, LiteRtOp op, LiteRtOpCode code, Plan* p) {
+  p->kind = Kind::kBinary;
+  bool has_activation = true;
+  switch (code) {
+    case kLiteRtOpCodeTflAdd: p->mgx_op = "add"; break;
+    case kLiteRtOpCodeTflSub: p->mgx_op = "sub"; break;
+    case kLiteRtOpCodeTflMul: p->mgx_op = "mul"; break;
+    case kLiteRtOpCodeTflMaximum: p->mgx_op = "max"; has_activation = false; break;
+    case kLiteRtOpCodeTflMinimum: p->mgx_op = "min"; has_activation = false; break;
+    default: p->mgx_op = "div"; break;
+  }
+  return LoadTensors(ctx, op, 2, 2, 2, true, p) && Broadcastable(p->in[0], p->out) &&
+         Broadcastable(p->in[1], p->out) &&
+         (!has_activation || FusedActivation(ctx, op, code, &p->activation));
+}
+
+bool PlanFullyConnected(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kFullyConnected;
+  uint32_t format = ~0u;
+  bool keep = false;
+  if (!LoadTensors(ctx, op, 2, 3, kAllFloat, false, p) ||
+      !FusedActivation(ctx, op, kLiteRtOpCodeTflFullyConnected, &p->activation) ||
+      !AMD_OPTION(ctx, get_fully_connected_weights_format_option, op, &format) || format != 0 ||
+      !AMD_OPTION(ctx, get_fully_connected_keep_num_dims_option, op, &keep)) {
+    return false;
+  }
+  const Dims &x = p->in[0], &w = p->in[1];
+  if (x.size() < 2 || w.size() != 2 || w[1] != x.back()) return false;
+  const int64_t n = w[0];
+  const int64_t m = static_cast<int64_t>(Elements(x)) / x.back();
+  Dims expected = {m, n};
+  if (keep) {
+    expected = x;
+    expected.back() = n;
+  }
+  p->has_bias = p->inputs.size() == 3;
+  if (p->has_bias && p->in[2] != Dims{n}) return false;
+  p->keep_dims = keep;
+  return p->out == expected;
+}
+
+bool PlanConv(const LiteRtCompilerContext* ctx, LiteRtOp op, bool depthwise, Plan* p) {
+  p->kind = Kind::kConv;
+  p->depthwise = depthwise;
+  uint32_t padding = ~0u;
+  int32_t sw = 0, sh = 0, dw = 0, dh = 0, multiplier = 1;
+  const LiteRtOpCode code = depthwise ? kLiteRtOpCodeTflDepthwiseConv2d : kLiteRtOpCodeTflConv2d;
+  const bool options =
+      depthwise ? (AMD_OPTION(ctx, get_depthwise_conv_2d_padding_option, op, &padding) &&
+                   AMD_OPTION(ctx, get_depthwise_conv_2d_stride_w_option, op, &sw) &&
+                   AMD_OPTION(ctx, get_depthwise_conv_2d_stride_h_option, op, &sh) &&
+                   AMD_OPTION(ctx, get_depthwise_conv_2d_dilation_w_option, op, &dw) &&
+                   AMD_OPTION(ctx, get_depthwise_conv_2d_dilation_h_option, op, &dh) &&
+                   AMD_OPTION(ctx, get_depthwise_conv_2d_depth_multiplier_option, op, &multiplier))
+                : (AMD_OPTION(ctx, get_conv_2d_padding_option, op, &padding) &&
+                   AMD_OPTION(ctx, get_conv_2d_stride_w_option, op, &sw) &&
+                   AMD_OPTION(ctx, get_conv_2d_stride_h_option, op, &sh) &&
+                   AMD_OPTION(ctx, get_conv_2d_dilation_w_option, op, &dw) &&
+                   AMD_OPTION(ctx, get_conv_2d_dilation_h_option, op, &dh));
+  if (!options || !LoadTensors(ctx, op, 2, 3, kAllFloat, false, p) ||
+      !FusedActivation(ctx, op, code, &p->activation)) {
+    return false;
+  }
+  const Dims &x = p->in[0], &w = p->in[1];
+  if (x.size() != 4 || w.size() != 4 || p->out.size() != 4 || p->out[0] != x[0]) return false;
+  if (depthwise) {
+    // TFLite stores the filter as [1, H, W, C * multiplier].
+    if (multiplier < 1 || w[0] != 1 || w[3] != x[3] * multiplier) return false;
+    p->groups = x[3];
+  } else {
+    // Filter [O, H, W, I]; I < C means a grouped convolution.
+    if (w[3] < 1 || x[3] % w[3] != 0) return false;
+    p->groups = x[3] / w[3];
+    if (w[0] % p->groups != 0) return false;
+  }
+  if (p->out[3] != w[depthwise ? 3 : 0]) return false;
+  p->has_bias = p->inputs.size() == 3;
+  if (p->has_bias && p->in[2] != Dims{p->out[3]}) return false;
+  p->stride[0] = sh, p->stride[1] = sw, p->dilation[0] = dh, p->dilation[1] = dw;
+  return ComputeWindow(padding, x[1], w[1], sh, dh, p->out[1], &p->pad[0], &p->pad[2]) &&
+         ComputeWindow(padding, x[2], w[2], sw, dw, p->out[2], &p->pad[1], &p->pad[3]);
+}
+
+bool PlanPool(const LiteRtCompilerContext* ctx, LiteRtOp op, bool average, Plan* p) {
+  p->kind = Kind::kPool;
+  p->average = average;
+  uint32_t padding = ~0u;
+  int32_t sw = 0, sh = 0, fw = 0, fh = 0;
+  const bool options =
+      average ? (AMD_OPTION(ctx, get_average_pool_2d_padding_option, op, &padding) &&
+                 AMD_OPTION(ctx, get_average_pool_2d_stride_w_option, op, &sw) &&
+                 AMD_OPTION(ctx, get_average_pool_2d_stride_h_option, op, &sh) &&
+                 AMD_OPTION(ctx, get_average_pool_2d_filter_width_option, op, &fw) &&
+                 AMD_OPTION(ctx, get_average_pool_2d_filter_height_option, op, &fh))
+              : (AMD_OPTION(ctx, get_max_pool_2d_padding_option, op, &padding) &&
+                 AMD_OPTION(ctx, get_max_pool_2d_stride_w_option, op, &sw) &&
+                 AMD_OPTION(ctx, get_max_pool_2d_stride_h_option, op, &sh) &&
+                 AMD_OPTION(ctx, get_max_pool_2d_filter_width_option, op, &fw) &&
+                 AMD_OPTION(ctx, get_max_pool_2d_filter_height_option, op, &fh));
+  const LiteRtOpCode code = average ? kLiteRtOpCodeTflAveragePool2d : kLiteRtOpCodeTflMaxPool2d;
+  if (!options || !LoadTensors(ctx, op, 1, 1, 1, false, p) ||
+      !FusedActivation(ctx, op, code, &p->activation)) {
+    return false;
+  }
+  const Dims& x = p->in[0];
+  if (x.size() != 4 || p->out.size() != 4 || p->out[0] != x[0] || p->out[3] != x[3]) return false;
+  p->stride[0] = sh, p->stride[1] = sw, p->window[0] = fh, p->window[1] = fw;
+  return ComputeWindow(padding, x[1], fh, sh, 1, p->out[1], &p->pad[0], &p->pad[2]) &&
+         ComputeWindow(padding, x[2], fw, sw, 1, p->out[2], &p->pad[1], &p->pad[3]);
+}
+
+bool PlanSoftmax(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kSoftmax;
+  float beta = 0.f;
+  if (!LoadTensors(ctx, op, 1, 1, 1, false, p) || p->in[0] != p->out ||
+      !AMD_OPTION(ctx, get_softmax_beta_option, op, &beta) || beta != 1.0f) {
+    return false;
+  }
+  p->axis = static_cast<int64_t>(p->out.size()) - 1;  // TFLite normalizes the last axis
+  return true;
+}
+
+bool PlanReshape(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kReshape;
+  return LoadTensors(ctx, op, 1, 2, 1, false, p) && Elements(p->in[0]) == Elements(p->out);
+}
+
+bool PlanConcat(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kConcat;
+  int32_t axis = 0;
+  if (!LoadTensors(ctx, op, 1, 32, kAllFloat, false, p) ||
+      !FusedActivation(ctx, op, kLiteRtOpCodeTflConcatenation, &p->activation) ||
+      !AMD_OPTION(ctx, get_concatenation_axis_option, op, &axis)) {
+    return false;
+  }
+  const int64_t rank = static_cast<int64_t>(p->out.size());
+  p->axis = axis < 0 ? axis + rank : axis;
+  if (p->axis < 0 || p->axis >= rank) return false;
+  int64_t total = 0;
+  for (const Dims& d : p->in) {
+    if (d.size() != p->out.size()) return false;
+    for (int64_t i = 0; i < rank; ++i) {
+      if (i != p->axis && d[i] != p->out[i]) return false;
+    }
+    total += d[p->axis];
+  }
+  return total == p->out[p->axis];
+}
+
+bool PlanReduce(const LiteRtCompilerContext* ctx, LiteRtOp op, bool sum, Plan* p) {
+  p->kind = Kind::kReduce;
+  p->mgx_op = sum ? "reduce_sum" : "reduce_mean";
+  bool keep = false;
+  Dims axes;
+  const bool keep_option = sum ? AMD_OPTION(ctx, get_sum_keep_dims_option, op, &keep)
+                               : AMD_OPTION(ctx, get_mean_keep_dims_option, op, &keep);
+  if (!LoadTensors(ctx, op, 2, 2, 1, false, p) || !ReadInts(ctx, p->inputs[1], &axes) ||
+      !keep_option) {
+    return false;
+  }
+  const int64_t rank = static_cast<int64_t>(p->in[0].size());
+  Dims expected;
+  for (int64_t& a : axes) {
+    if (a < -rank || a >= rank) return false;
+    if (a < 0) a += rank;
+  }
+  std::sort(axes.begin(), axes.end());
+  if (std::adjacent_find(axes.begin(), axes.end()) != axes.end()) return false;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (!std::binary_search(axes.begin(), axes.end(), i)) {
+      expected.push_back(p->in[0][i]);
+    } else if (keep) {
+      expected.push_back(1);
+    }
+  }
+  p->axes = axes;
+  p->keep_dims = keep;
+  return !expected.empty() && p->out == expected;
+}
+
+bool PlanTranspose(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kTranspose;
+  Dims perm;
+  if (!LoadTensors(ctx, op, 2, 2, 1, false, p) || !ReadInts(ctx, p->inputs[1], &perm)) return false;
+  const size_t rank = p->in[0].size();
+  if (rank < 2 || perm.size() != rank || p->out.size() != rank) return false;
+  std::vector<bool> seen(rank, false);
+  for (size_t i = 0; i < rank; ++i) {
+    if (perm[i] < 0 || perm[i] >= static_cast<int64_t>(rank) || seen[perm[i]]) return false;
+    seen[perm[i]] = true;
+    if (p->out[i] != p->in[0][perm[i]]) return false;
+  }
+  p->axes = perm;
+  return true;
+}
+
+// The paddings tensor is [rank, 2] of (begin, end) per axis; MIGraphX wants {begins..., ends...}.
+bool PlanPad(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kPad;
+  Dims pads;
+  if (!LoadTensors(ctx, op, 2, 2, 1, false, p) || !ReadInts(ctx, p->inputs[1], &pads)) return false;
+  const size_t rank = p->in[0].size();
+  if (pads.size() != 2 * rank || p->out.size() != rank) return false;
+  p->axes.assign(2 * rank, 0);
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t begin = pads[2 * i], end = pads[2 * i + 1];
+    if (begin < 0 || end < 0 || p->out[i] != p->in[0][i] + begin + end) return false;
+    p->axes[i] = begin;
+    p->axes[rank + i] = end;
+  }
+  return true;
+}
+
+// MIGraphX's dot has no batch broadcasting, so both operands need the same leading dims.
+bool PlanBatchMatmul(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kBatchMatmul;
+  if (!LoadTensors(ctx, op, 2, 2, kAllFloat, false, p) ||
+      !AMD_OPTION(ctx, get_batch_matmul_adj_x_option, op, &p->adj_x) ||
+      !AMD_OPTION(ctx, get_batch_matmul_adj_y_option, op, &p->adj_y)) {
+    return false;
+  }
+  const Dims &x = p->in[0], &y = p->in[1];
+  const size_t rank = x.size();
+  if (rank < 2 || y.size() != rank || p->out.size() != rank) return false;
+  for (size_t i = 0; i + 2 < rank; ++i) {
+    if (x[i] != y[i] || p->out[i] != x[i]) return false;
+  }
+  const int64_t m = p->adj_x ? x[rank - 1] : x[rank - 2], k = p->adj_x ? x[rank - 2] : x[rank - 1];
+  const int64_t k2 = p->adj_y ? y[rank - 1] : y[rank - 2], n = p->adj_y ? y[rank - 2] : y[rank - 1];
+  return k == k2 && p->out[rank - 2] == m && p->out[rank - 1] == n;
+}
+
+// begin/size are constants; a size of -1 keeps the rest of the axis.
+bool PlanSlice(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kSlice;
+  Dims begin, size;
+  if (!LoadTensors(ctx, op, 3, 3, 1, false, p) || !ReadInts(ctx, p->inputs[1], &begin) ||
+      !ReadInts(ctx, p->inputs[2], &size)) {
+    return false;
+  }
+  const Dims& x = p->in[0];
+  const size_t rank = x.size();
+  if (begin.size() != rank || size.size() != rank || p->out.size() != rank) return false;
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t len = size[i] < 0 ? x[i] - begin[i] : size[i];
+    if (begin[i] < 0 || len < 1 || begin[i] + len > x[i] || len != p->out[i]) return false;
+  }
+  p->starts = begin;
+  return true;
+}
+
+bool PlanBroadcastTo(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kBroadcastTo;
+  Dims shape;
+  return LoadTensors(ctx, op, 2, 2, 1, false, p) && ReadInts(ctx, p->inputs[1], &shape) &&
+         shape == p->out && Broadcastable(p->in[0], p->out);
+}
+
+// The start vector may be a runtime tensor. Only one axis may be partially updated (the KV-cache
+// pattern), so the offsets of the other axes are always 0 and only start[axis] is read.
+bool PlanDynamicUpdateSlice(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  p->kind = Kind::kDynUpdateSlice;
+  if (!LoadTensors(ctx, op, 3, 3, 2, false, p)) return false;
+  const Dims &x = p->in[0], &u = p->in[1];
+  const size_t rank = x.size();
+  LiteRtRankedTensorType start;
+  if (u.size() != rank || p->out != x || !Int32Tensor(ctx, p->inputs[2], &start) ||
+      DimsOf(start) != Dims{static_cast<int64_t>(rank)}) {
+    return false;
+  }
+  p->axis = -1;  // -1: the update replaces the whole operand
+  for (size_t i = 0; i < rank; ++i) {
+    if (u[i] > x[i]) return false;
+    if (u[i] == x[i]) continue;
+    if (p->axis >= 0) return false;
+    p->axis = static_cast<int64_t>(i);
+  }
+  return true;
+}
+
+bool MakePlan(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
+  LiteRtOpCode code = kLiteRtOpCodeTflCustom;
+  if (ctx->get_op_code(op, &code) != kLiteRtStatusOk) return false;
+  switch (code) {
+    case kLiteRtOpCodeTflRelu:
+    case kLiteRtOpCodeTflLogistic:
+    case kLiteRtOpCodeTflTanh:
+    case kLiteRtOpCodeTflRelu6:
+    case kLiteRtOpCodeTflReluN1To1:
+    case kLiteRtOpCodeTflExp:
+    case kLiteRtOpCodeTflLog:
+    case kLiteRtOpCodeTflSqrt:
+    case kLiteRtOpCodeTflRsqrt:
+    case kLiteRtOpCodeTflNeg:
+    case kLiteRtOpCodeTflAbs: return PlanUnary(ctx, op, code, p);
+    case kLiteRtOpCodeTflAdd:
+    case kLiteRtOpCodeTflSub:
+    case kLiteRtOpCodeTflMul:
+    case kLiteRtOpCodeTflDiv:
+    case kLiteRtOpCodeTflMaximum:
+    case kLiteRtOpCodeTflMinimum: return PlanBinary(ctx, op, code, p);
+    case kLiteRtOpCodeTflFullyConnected: return PlanFullyConnected(ctx, op, p);
+    case kLiteRtOpCodeTflConv2d: return PlanConv(ctx, op, false, p);
+    case kLiteRtOpCodeTflDepthwiseConv2d: return PlanConv(ctx, op, true, p);
+    case kLiteRtOpCodeTflAveragePool2d: return PlanPool(ctx, op, true, p);
+    case kLiteRtOpCodeTflMaxPool2d: return PlanPool(ctx, op, false, p);
+    case kLiteRtOpCodeTflSoftmax: return PlanSoftmax(ctx, op, p);
+    case kLiteRtOpCodeTflReshape:
+    case kLiteRtOpCodeTflSqueeze:
+    case kLiteRtOpCodeTflExpandDims: return PlanReshape(ctx, op, p);
+    case kLiteRtOpCodeTflConcatenation: return PlanConcat(ctx, op, p);
+    case kLiteRtOpCodeTflMean: return PlanReduce(ctx, op, false, p);
+    case kLiteRtOpCodeTflSum: return PlanReduce(ctx, op, true, p);
+    case kLiteRtOpCodeTflTranspose: return PlanTranspose(ctx, op, p);
+    case kLiteRtOpCodeTflPad: return PlanPad(ctx, op, p);
+    case kLiteRtOpCodeTflBatchMatmul: return PlanBatchMatmul(ctx, op, p);
+    case kLiteRtOpCodeTflSlice: return PlanSlice(ctx, op, p);
+    case kLiteRtOpCodeTflBroadcastTo: return PlanBroadcastTo(ctx, op, p);
+    case kLiteRtOpCodeTflDynamicUpdateSlice: return PlanDynamicUpdateSlice(ctx, op, p);
+    default: return false;
+  }
+}
+
+// Float16 bit patterns of the clip bounds used by the fused activations.
+uint16_t HalfBits(float v) {
+  if (v == 6.f) return 0x4600;
+  if (v == -1.f) return 0xBC00;
+  if (v == 1.f) return 0x3C00;
+  return 0;
+}
+
+// Instruction handles are owned here and released with the builder.
+class Builder {
+ public:
+  Builder(const LiteRtCompilerContext* ctx, const mgx::Api& api, Handle module, WeightSink* sink,
+          std::vector<uint32_t>* weights)
+      : ctx_(ctx), api_(api), module_(module), sink_(sink), weights_(weights) {}
+
+  bool AddParameter(LiteRtTensor tensor, const std::string& name) {
+    LiteRtRankedTensorType type;
+    Owned shape(api_.shape_destroy);
+    if (!ValueTensor(ctx_, tensor, &type) || !MakeShapeFor(type, &shape)) return false;
+    Owned ins(api_.instruction_destroy);
+    if (api_.module_add_parameter(ins.out(), module_, name.c_str(), shape.get()) != kSuccess) {
+      return false;
+    }
+    values_[tensor] = Remember(std::move(ins));
+    return true;
+  }
+
+  // Resolves an op input: an earlier result, or a constant emitted as a literal.
+  bool Resolve(LiteRtTensor tensor, CHandle* out) {
+    if (auto it = values_.find(tensor); it != values_.end()) {
+      *out = it->second;
+      return true;
+    }
+    LiteRtWeights weights = nullptr;
+    const void* data = nullptr;
+    size_t size = 0, expected = 0;
+    LiteRtRankedTensorType type;
+    Owned shape(api_.shape_destroy);
+    if (!ValueTensor(ctx_, tensor, &type) || !PackedByteSize(type, &expected) ||
+        ctx_->get_tensor_weights(tensor, &weights) != kLiteRtStatusOk ||
+        ctx_->get_weights_bytes(weights, &data, &size) != kLiteRtStatusOk || !data ||
+        size != expected || !MakeShapeFor(type, &shape)) {
+      return false;
+    }
+    if (sink_ && size >= kSharedWeightBytes) {
+      CHandle shared = nullptr;
+      if (SharedWeight(type, data, size, &shared)) {
+        *out = values_[tensor] = shared;
+        return true;
+      }
+    }
+    Owned ins(api_.instruction_destroy);
+    if (api_.module_add_literal(ins.out(), module_, shape.get(), static_cast<const char*>(data)) !=
+        kSuccess) {
+      return false;
+    }
+    *out = values_[tensor] = Remember(std::move(ins));
+    return true;
+  }
+
+  bool AddReturn(const std::vector<LiteRtTensor>& outputs) {
+    std::vector<CHandle> args;
+    for (LiteRtTensor t : outputs) {
+      auto it = values_.find(t);
+      if (it == values_.end()) return false;
+      args.push_back(it->second);
+    }
+    Owned arg_list(api_.instructions_destroy);
+    Owned ret(api_.instruction_destroy);
+    return api_.instructions_create(arg_list.out(), args.data(), args.size()) == kSuccess &&
+           api_.module_add_return(ret.out(), module_, arg_list.get()) == kSuccess;
+  }
+
+  bool Lower(const Plan& p) {
+    std::vector<CHandle> in(p.inputs.size(), nullptr);
+    for (size_t i = 0; i < p.in.size(); ++i) {
+      if (!Resolve(p.inputs[i], &in[i])) return false;
+    }
+    CHandle y = nullptr;
+    switch (p.kind) {
+      case Kind::kUnary:
+        y = p.mgx_op ? Emit(p.mgx_op, "", {in[0]}) : Activate(in[0], p.activation, p.type, p.out);
+        break;
+      case Kind::kBinary:
+        y = Activate(Emit(p.mgx_op, "", {Broadcast(in[0], p.in[0], p.out),
+                                         Broadcast(in[1], p.in[1], p.out)}),
+                     p.activation, p.type, p.out);
+        break;
+      case Kind::kFullyConnected: {
+        const int64_t k = p.in[0].back(), n = p.in[1][0];
+        const Dims flat = {static_cast<int64_t>(Elements(p.in[0])) / k, n};
+        CHandle x = p.in[0].size() == 2 ? in[0] : Reshape(in[0], {flat[0], k});
+        y = Emit("dot", "", {x, Emit("transpose", "{permutation: [1, 0]}", {in[1]})});
+        if (p.has_bias) y = Emit("add", "", {y, Broadcast(in[2], p.in[2], flat)});
+        y = Activate(y, p.activation, p.type, flat);
+        if (p.out != flat) y = Reshape(y, p.out);
+        break;
+      }
+      case Kind::kConv: {
+        const Dims nchw = {p.out[0], p.out[3], p.out[1], p.out[2]};
+        CHandle x = Transpose(in[0], {0, 3, 1, 2});
+        CHandle w = Transpose(in[1], p.depthwise ? Dims{3, 0, 1, 2} : Dims{0, 3, 1, 2});
+        y = Emit("convolution",
+                 "{padding: " + List({p.pad[0], p.pad[1], p.pad[2], p.pad[3]}) +
+                     ", stride: " + List({p.stride[0], p.stride[1]}) +
+                     ", dilation: " + List({p.dilation[0], p.dilation[1]}) +
+                     ", group: " + std::to_string(p.groups) + "}",
+                 {x, w});
+        if (p.has_bias) {
+          y = Emit("add", "", {y, Emit("broadcast", "{axis: 1, out_lens: " + List(nchw) + "}", {in[2]})});
+        }
+        y = Transpose(Activate(y, p.activation, p.type, nchw), {0, 2, 3, 1});
+        break;
+      }
+      case Kind::kPool: {
+        const Dims nchw = {p.out[0], p.out[3], p.out[1], p.out[2]};
+        y = Emit("pooling",
+                 std::string("{mode: ") + (p.average ? "0" : "1") +  // pooling_mode: average, max
+                     ", padding: " + List({p.pad[0], p.pad[1], p.pad[2], p.pad[3]}) +
+                     ", stride: " + List({p.stride[0], p.stride[1]}) +
+                     ", lengths: " + List({p.window[0], p.window[1]}) + "}",
+                 {Transpose(in[0], {0, 3, 1, 2})});
+        y = Transpose(Activate(y, p.activation, p.type, nchw), {0, 2, 3, 1});
+        break;
+      }
+      case Kind::kSoftmax: y = Emit("softmax", "{axis: " + std::to_string(p.axis) + "}", {in[0]}); break;
+      case Kind::kReshape: y = Reshape(in[0], p.out); break;
+      case Kind::kConcat:
+        y = Activate(Emit("concat", "{axis: " + std::to_string(p.axis) + "}", in), p.activation,
+                     p.type, p.out);
+        break;
+      case Kind::kReduce:
+        y = Emit(p.mgx_op, "{axes: " + List(p.axes) + "}", {in[0]});
+        if (y && !p.keep_dims) y = Reshape(y, p.out);
+        break;
+      case Kind::kTranspose: y = Transpose(in[0], p.axes); break;
+      case Kind::kPad: y = Emit("pad", "{pads: " + List(p.axes) + "}", {in[0]}); break;
+      case Kind::kBatchMatmul: {
+        Dims swap(p.in[0].size());
+        for (size_t i = 0; i < swap.size(); ++i) swap[i] = static_cast<int64_t>(i);
+        std::swap(swap[swap.size() - 1], swap[swap.size() - 2]);
+        y = Emit("dot", "", {p.adj_x ? Transpose(in[0], swap) : in[0],
+                             p.adj_y ? Transpose(in[1], swap) : in[1]});
+        break;
+      }
+      case Kind::kSlice: {
+        Dims axes, starts, ends;
+        for (size_t i = 0; i < p.out.size(); ++i) {
+          if (p.out[i] == p.in[0][i]) continue;
+          axes.push_back(static_cast<int64_t>(i));
+          starts.push_back(p.starts[i]);
+          ends.push_back(p.starts[i] + p.out[i]);
+        }
+        y = axes.empty() ? in[0]
+                         : Emit("contiguous", "",
+                                {Emit("slice", "{axes: " + List(axes) + ", starts: " + List(starts) +
+                                                   ", ends: " + List(ends) + "}", {in[0]})});
+        break;
+      }
+      case Kind::kBroadcastTo: y = Emit("contiguous", "", {Broadcast(in[0], p.in[0], p.out)}); break;
+      case Kind::kDynUpdateSlice: y = DynamicUpdateSlice(p, in); break;
+    }
+    if (!y) return false;
+    values_[p.output] = y;
+    return true;
+  }
+
+ private:
+  bool MakeShapeFor(const LiteRtRankedTensorType& type, Owned* shape) {
+    *shape = Owned(api_.shape_destroy);
+    return mgx::MakeShape(api_, type.element_type, type.layout.dimensions,
+                          static_cast<int>(type.layout.rank), shape);
+  }
+
+  CHandle Remember(Owned ins) {
+    CHandle h = ins.get();
+    owned_.push_back(std::move(ins));
+    return h;
+  }
+
+  // One MIGraphX instruction. `attrs` is MIGraphX's relaxed JSON, e.g. "{axis: 1}".
+  CHandle Emit(const char* name, const std::string& attrs, const std::vector<CHandle>& args) {
+    for (CHandle a : args) {
+      if (!a) return nullptr;
+    }
+    Owned op(api_.operation_destroy);
+    Owned arg_list(api_.instructions_destroy);
+    Owned ins(api_.instruction_destroy);
+    if (api_.operation_create(op.out(), name, attrs.empty() ? nullptr : attrs.c_str()) != kSuccess ||
+        api_.instructions_create(arg_list.out(), args.data(), args.size()) != kSuccess ||
+        api_.module_add_instruction(ins.out(), module_, op.get(), arg_list.get()) != kSuccess) {
+      return nullptr;
+    }
+    return Remember(std::move(ins));
+  }
+
+  // Broadcasts a view; element-wise ops accept the stride-0 result directly.
+  CHandle Broadcast(CHandle x, const Dims& from, const Dims& to) {
+    return from == to ? x : Emit("multibroadcast", "{out_lens: " + List(to) + "}", {x});
+  }
+
+  // The result is made dense so that later reshapes and the program outputs are packed.
+  CHandle Transpose(CHandle x, const Dims& perm) {
+    return Emit("contiguous", "", {Emit("transpose", "{permutation: " + List(perm) + "}", {x})});
+  }
+
+  CHandle Reshape(CHandle x, const Dims& dims) {
+    return Emit("reshape", "{dims: " + List(dims) + "}", {x});
+  }
+
+  CHandle Scalar(float v, LiteRtElementType type) {
+    const uint16_t half = HalfBits(v);
+    const char* data = type == kLiteRtElementTypeFloat16 ? reinterpret_cast<const char*>(&half)
+                                                          : reinterpret_cast<const char*>(&v);
+    const int32_t one = 1;
+    Owned shape(api_.shape_destroy);
+    Owned ins(api_.instruction_destroy);
+    if (!mgx::MakeShape(api_, type, &one, 1, &shape) ||
+        api_.module_add_literal(ins.out(), module_, shape.get(), data) != kSuccess) {
+      return nullptr;
+    }
+    return Remember(std::move(ins));
+  }
+
+  // The constant becomes the parameter "w<index>". False (use a literal) if another tensor of this
+  // program already took that index with a different type or shape.
+  bool SharedWeight(const LiteRtRankedTensorType& type, const void* data, size_t size, CHandle* out) {
+    uint32_t index = 0;
+    if (!sink_->Add(data, size, &index)) return false;
+    std::vector<int32_t> key(type.layout.dimensions, type.layout.dimensions + type.layout.rank);
+    key.push_back(static_cast<int32_t>(type.element_type));
+    if (auto it = weight_params_.find(index); it != weight_params_.end()) {
+      if (it->second.key != key) return false;
+      *out = it->second.handle;
+      return true;
+    }
+    Owned shape(api_.shape_destroy), ins(api_.instruction_destroy);
+    if (!MakeShapeFor(type, &shape) ||
+        api_.module_add_parameter(ins.out(), module_, ("w" + std::to_string(index)).c_str(),
+                                  shape.get()) != kSuccess) {
+      return false;
+    }
+    *out = Remember(std::move(ins));
+    weight_params_[index] = {*out, std::move(key)};
+    weights_->push_back(index);
+    return true;
+  }
+
+  CHandle IntLiteral(const std::vector<int32_t>& values, const Dims& dims) {
+    const std::vector<int32_t> d(dims.begin(), dims.end());
+    Owned shape(api_.shape_destroy);
+    Owned ins(api_.instruction_destroy);
+    if (!mgx::MakeShape(api_, kLiteRtElementTypeInt32, d.data(), static_cast<int>(d.size()), &shape) ||
+        api_.module_add_literal(ins.out(), module_, shape.get(),
+                                reinterpret_cast<const char*>(values.data())) != kSuccess) {
+      return nullptr;
+    }
+    return Remember(std::move(ins));
+  }
+
+  // A scatter along `axis` at start[axis] clamped to [0, dim - n] as TFLite does; the indices are
+  // start + 0..n-1 broadcast over the update.
+  CHandle DynamicUpdateSlice(const Plan& p, const std::vector<CHandle>& in) {
+    if (p.axis < 0) return in[1];
+    CHandle start_vec = nullptr;
+    if (!Resolve(p.inputs[2], &start_vec)) return nullptr;
+    const size_t axis = static_cast<size_t>(p.axis);
+    const int64_t dim = p.in[0][axis], n = p.in[1][axis];
+    const Dims ones(p.out.size(), 1);
+    const std::string at = std::to_string(p.axis);
+    CHandle start = Emit("contiguous", "",
+                         {Emit("slice", "{axes: [0], starts: [" + at + "], ends: [" + std::to_string(p.axis + 1) + "]}",
+                               {start_vec})});
+    start = Emit("min", "", {Emit("max", "", {start, IntLiteral({0}, {1})}),
+                             IntLiteral({static_cast<int32_t>(dim - n)}, {1})});
+    CHandle index = Broadcast(Reshape(start, ones), ones, p.in[1]);
+    if (n > 1) {
+      std::vector<int32_t> offsets(static_cast<size_t>(n));
+      for (size_t i = 0; i < offsets.size(); ++i) offsets[i] = static_cast<int32_t>(i);
+      Dims along = ones;
+      along[axis] = n;
+      index = Emit("add", "", {index, Broadcast(IntLiteral(offsets, along), along, p.in[1])});
+    }
+    return Emit("scatter_none", "{axis: " + at + "}", {in[0], Emit("contiguous", "", {index}), in[1]});
+  }
+
+  CHandle Clip(CHandle x, float lo, float hi, LiteRtElementType type, const Dims& dims) {
+    const Dims one = {1};
+    return Emit("clip", "", {x, Broadcast(Scalar(lo, type), one, dims),
+                             Broadcast(Scalar(hi, type), one, dims)});
+  }
+
+  CHandle Activate(CHandle x, uint32_t act, LiteRtElementType type, const Dims& dims) {
+    if (!x) return nullptr;
+    switch (act) {
+      case kActNone: return x;
+      case kActRelu: return Emit("relu", "", {x});
+      case kActTanh: return Emit("tanh", "", {x});
+      case kActRelu6: return Clip(x, 0.f, 6.f, type, dims);
+      case kActReluN1To1: return Clip(x, -1.f, 1.f, type, dims);
+      default: return nullptr;
+    }
+  }
+
+  const LiteRtCompilerContext* ctx_;
+  const mgx::Api& api_;
+  Handle module_;
+  WeightSink* sink_;
+  std::vector<uint32_t>* weights_;
+  struct WeightParam {
+    CHandle handle;
+    std::vector<int32_t> key;  // dims and element type
+  };
+  std::unordered_map<uint32_t, WeightParam> weight_params_;
+  std::unordered_map<LiteRtTensor, CHandle> values_;
+  std::vector<Owned> owned_;
+};
+
+}  // namespace
+
+bool IsOpSupported(const LiteRtCompilerContext* ctx, LiteRtOp op) {
+  Plan plan;
+  return MakePlan(ctx, op, &plan);
+}
+
+bool LowerSubgraph(const LiteRtCompilerContext* ctx, const mgx::Api& api, LiteRtSubgraph subgraph,
+                   LoweredProgram* out, WeightSink* weights) {
+  Owned program(api.program_destroy);
+  Handle module = nullptr;  // borrowed from the program
+  if (api.program_create(program.out()) != kSuccess ||
+      api.program_get_main_module(&module, program.get()) != kSuccess) {
+    return false;
+  }
+  Builder builder(ctx, api, module, weights, &out->weights);
+
+  LiteRtParamIndex n_inputs = 0, n_outputs = 0, n_ops = 0;
+  if (ctx->get_num_subgraph_inputs(subgraph, &n_inputs) != kLiteRtStatusOk ||
+      ctx->get_num_subgraph_outputs(subgraph, &n_outputs) != kLiteRtStatusOk ||
+      ctx->get_num_subgraph_ops(subgraph, &n_ops) != kLiteRtStatusOk || n_outputs == 0) {
+    return false;
+  }
+  for (LiteRtParamIndex i = 0; i < n_inputs; ++i) {
+    LiteRtTensor t = nullptr;
+    if (ctx->get_subgraph_input(subgraph, i, &t) != kLiteRtStatusOk ||
+        !builder.AddParameter(t, "in" + std::to_string(i))) {
+      AMD_LOG("cannot lower subgraph input %zu", static_cast<size_t>(i));
+      return false;
+    }
+  }
+  for (LiteRtParamIndex k = 0; k < n_ops; ++k) {
+    LiteRtOp op = nullptr;
+    Plan plan;
+    if (ctx->get_subgraph_op(subgraph, k, &op) != kLiteRtStatusOk || !MakePlan(ctx, op, &plan) ||
+        !builder.Lower(plan)) {
+      AMD_LOG("cannot lower op %zu", static_cast<size_t>(k));
+      return false;
+    }
+  }
+  std::vector<LiteRtTensor> outputs(n_outputs);
+  for (LiteRtParamIndex j = 0; j < n_outputs; ++j) {
+    if (ctx->get_subgraph_output(subgraph, j, &outputs[j]) != kLiteRtStatusOk) return false;
+  }
+  if (!builder.AddReturn(outputs)) return false;
+
+  out->program = std::move(program);
+  out->num_inputs = static_cast<uint32_t>(n_inputs);
+  out->num_outputs = static_cast<uint32_t>(n_outputs);
+  return true;
+}
+
+}  // namespace amd
