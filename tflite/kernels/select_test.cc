@@ -523,5 +523,81 @@ TEST(SelectOpTest, MixedFlatSizeOneInputsWithScalarInputYTensor) {
   EXPECT_EQ(model.GetOutputShape().size(), 0);
 }
 
+// A SELECT model whose value inputs and output carry their own quantization
+// parameters, and that can stop short of allocation so a Prepare-time
+// rejection is observable.
+class QuantizedSelectOpModel : public SingleOpModel {
+ public:
+  QuantizedSelectOpModel(std::initializer_list<int> condition_shape,
+                         const TensorData& input_x, const TensorData& input_y,
+                         const TensorData& output,
+                         bool allocate_and_delegate = true) {
+    input1_ = AddInput(TensorType_BOOL);
+    input2_ = AddInput(input_x);
+    input3_ = AddInput(input_y);
+    output_ = AddOutput(output);
+    SetBuiltinOp(BuiltinOperator_SELECT, BuiltinOptions_SelectOptions,
+                 CreateSelectOptions(builder_).Union());
+    BuildInterpreter({condition_shape, input_x.shape, input_y.shape},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false, allocate_and_delegate);
+  }
+
+  int condition() { return input1_; }
+  int x() { return input2_; }
+  int y() { return input3_; }
+
+  template <typename T>
+  std::vector<T> GetOutput() {
+    return ExtractVector<T>(output_);
+  }
+
+ private:
+  int input1_;
+  int input2_;
+  int input3_;
+  int output_;
+};
+
+// SELECT copies the stored integer of whichever branch the condition picks,
+// without rescaling it. Without the same-scale check a y holding 10.0 at
+// scale 0.1 was copied across as the stored 100 and read back at the output
+// scale as 100.0. The converter never emits that graph, so reject it in
+// Prepare instead of copying a value that means something else.
+TEST(SelectOpTest, QuantizedMismatchedScalesAreRejected) {
+  QuantizedSelectOpModel m(
+      /*condition_shape=*/{1},
+      /*input_x=*/{TensorType_INT8, {1}, 0, 0, 1.0f, 0},
+      /*input_y=*/{TensorType_INT8, {1}, 0, 0, 0.1f, 0},
+      /*output=*/{TensorType_INT8, {1}, 0, 0, 1.0f, 0},
+      /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(SelectOpTest, QuantizedMismatchedZeroPointsAreRejected) {
+  QuantizedSelectOpModel m(
+      /*condition_shape=*/{1},
+      /*input_x=*/{TensorType_INT8, {1}, 0, 0, 0.5f, 0},
+      /*input_y=*/{TensorType_INT8, {1}, 0, 0, 0.5f, 3},
+      /*output=*/{TensorType_INT8, {1}, 0, 0, 0.5f, 0},
+      /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+// The check must not reject the graphs the converter does emit, where every
+// value tensor shares the one scale and zero point.
+TEST(SelectOpTest, QuantizedMatchingScalesStillWork) {
+  QuantizedSelectOpModel m(
+      /*condition_shape=*/{2},
+      /*input_x=*/{TensorType_INT8, {2}, 0, 0, 0.5f, 0},
+      /*input_y=*/{TensorType_INT8, {2}, 0, 0, 0.5f, 0},
+      /*output=*/{TensorType_INT8, {2}, 0, 0, 0.5f, 0});
+  m.PopulateTensor<bool>(m.condition(), {true, false});
+  m.PopulateTensor<int8_t>(m.x(), {50, 60});
+  m.PopulateTensor<int8_t>(m.y(), {100, 20});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int8_t>(), ElementsAreArray({50, 20}));
+}
+
 }  // namespace
 }  // namespace tflite
