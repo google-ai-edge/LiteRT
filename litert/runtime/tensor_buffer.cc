@@ -1369,6 +1369,25 @@ Expected<void> LiteRtTensorBufferT::CopyFrom(LiteRtTensorBufferT& src) {
       LITERT_RETURN_IF_ERROR(wait_events());
       return dst_custom->CopyFrom(*src_custom);
     }
+    case kLiteRtTensorBufferTypeGlBuffer: {
+#if LITERT_HAS_OPENGL_SUPPORT
+      if (tensor_type_.layout.has_strides) {
+        return Unexpected(kLiteRtStatusErrorUnsupported,
+                          "Direct copy of strided GL buffer is unsupported.");
+      }
+      LITERT_ASSIGN_OR_RETURN(auto* dst_gl, GetGlBuffer());
+      LITERT_ASSIGN_OR_RETURN(auto* src_gl, src.GetGlBuffer());
+      if (!dst_gl->SameGpuEnvironment(*src_gl)) {
+        return Unexpected(kLiteRtStatusErrorUnsupported,
+                          "Cross-environment GL buffer copy is unsupported.");
+      }
+      LITERT_RETURN_IF_ERROR(wait_events());
+      return dst_gl->CopyFrom(*src_gl, packed_buffer_size());
+#else
+      return Unexpected(kLiteRtStatusErrorUnsupported,
+                        "OpenGL buffers are not supported.");
+#endif  // LITERT_HAS_OPENGL_SUPPORT
+    }
     case kLiteRtTensorBufferTypeHostMemory: {
       if (tensor_type_.layout.has_strides) {
         return Unexpected(kLiteRtStatusErrorUnsupported,
@@ -1389,7 +1408,6 @@ Expected<void> LiteRtTensorBufferT::CopyFrom(LiteRtTensorBufferT& src) {
     case kLiteRtTensorBufferTypeIon:
     case kLiteRtTensorBufferTypeDmaBuf:
     case kLiteRtTensorBufferTypeFastRpc:
-    case kLiteRtTensorBufferTypeGlBuffer:
     case kLiteRtTensorBufferTypeGlTexture:
     case kLiteRtTensorBufferTypeUnknown:
     default: {

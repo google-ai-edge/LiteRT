@@ -54,6 +54,11 @@ class GlBuffer {
   template <typename T>
   Expected<void> Unlock();
 
+  bool SameGpuEnvironment(const GlBuffer& other) const {
+    return gpu_env_ == other.gpu_env_;
+  }
+  Expected<void> CopyFrom(GlBuffer& src, size_t size_bytes);
+
   LiteRtGLenum target() const;
   LiteRtGLuint id() const;
   size_t size_bytes() const;
