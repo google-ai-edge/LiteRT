@@ -129,16 +129,16 @@ bool IsBatchMatMulSupported(const TfLiteContext* absl_nonnull context,
   //   input0: [..., M, K]
   //   input1: [..., K, N]
   //   output: [..., M, N]
-  if (!CheckTensorDims(input0, /*min_dims=*/2, /*max_dims=*/5, "inputs[0]",
-                       *error)) {
+  if (!CheckTensorDims(input0, /*min_dims=*/2, /*max_dims=*/kMaxSupportedRank,
+                       "inputs[0]", *error)) {
     return false;
   }
-  if (!CheckTensorDims(input1, /*min_dims=*/2, /*max_dims=*/5, "inputs[1]",
-                       *error)) {
+  if (!CheckTensorDims(input1, /*min_dims=*/2, /*max_dims=*/kMaxSupportedRank,
+                       "inputs[1]", *error)) {
     return false;
   }
-  if (!CheckTensorDims(output, /*min_dims=*/2, /*max_dims=*/5, "outputs[0]",
-                       *error)) {
+  if (!CheckTensorDims(output, /*min_dims=*/2, /*max_dims=*/kMaxSupportedRank,
+                       "outputs[0]", *error)) {
     return false;
   }
   // Attributes.
