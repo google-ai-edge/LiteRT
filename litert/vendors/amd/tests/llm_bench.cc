@@ -41,6 +41,10 @@
 #include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/vendors/amd/amd_buffer_type.h"
 
+#ifdef AMD_BENCH_GDN_CPU_OPS
+extern "C" LiteRtStatus AmdBenchRegisterGdnCpuOps(LiteRtOptions options);
+#endif
+
 namespace {
 
 #define REQUIRE_OK(expr)                                                   \
@@ -300,6 +304,10 @@ int main(int argc, char** argv) {
       options, static_cast<LiteRtHwAcceleratorSet>(
                    amd ? (kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorCpu)
                        : kLiteRtHwAcceleratorCpu)));
+#ifdef AMD_BENCH_GDN_CPU_OPS
+  // CPU reference kernels for gated_delta_update / gdn_tril_inv (see gdn_cpu_ops.cc).
+  REQUIRE_OK(AmdBenchRegisterGdnCpuOps(options));
+#endif
   const auto t_compile = Clock::now();
   LiteRtCompiledModel cm = nullptr;
   REQUIRE_OK(LiteRtCreateCompiledModel(env, model, options, &cm));

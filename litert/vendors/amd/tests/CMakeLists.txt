@@ -77,6 +77,20 @@ if(AMD_LITERT_LIB AND EXISTS "${AMD_LITERT_LIB}" AND EXISTS "${AMD_TEST_MODEL}")
   target_link_libraries(amd_llm_bench PRIVATE "${AMD_LITERT_LIB}" ${CMAKE_DL_LIBS})
   target_compile_options(amd_llm_bench PRIVATE ${AMD_WARNINGS})
   _amd_set_out_dir(amd_llm_bench)
+
+  # Optional CPU reference kernels for the Qwen3.5 custom ops (gated_delta_update, gdn_tril_inv), so
+  # that `amd_llm_bench --accelerator=cpu` can run such a model. Needs Eigen headers only.
+  #   cmake -DAMD_BENCH_GDN_CPU_OPS=ON [-DAMD_EIGEN_INCLUDE_DIR=/usr/include/eigen3] ...
+  option(AMD_BENCH_GDN_CPU_OPS "Link the gated-delta-net CPU reference kernels into amd_llm_bench" OFF)
+  if(AMD_BENCH_GDN_CPU_OPS)
+    set(AMD_EIGEN_INCLUDE_DIR "/usr/include/eigen3" CACHE PATH "Directory containing Eigen/Core")
+    add_library(amd_gdn_cpu_ops STATIC gdn_cpu_ops.cc
+      "${AMD_LITERT_ROOT}/litert/experimental/custom_ops/gated_delta_net/gated_delta_update_impl.cc")
+    target_include_directories(amd_gdn_cpu_ops PRIVATE ${AMD_INCLUDES} "${AMD_EIGEN_INCLUDE_DIR}")
+    target_compile_options(amd_gdn_cpu_ops PRIVATE -O2)
+    target_link_libraries(amd_llm_bench PRIVATE amd_gdn_cpu_ops)
+    target_compile_definitions(amd_llm_bench PRIVATE AMD_BENCH_GDN_CPU_OPS=1)
+  endif()
   add_dependencies(amd_llm_bench dispatch_api_AMD_so compiler_plugin_AMD_so migraphx_c_mock)
   if(NOT ANDROID)
     add_test(NAME amd_stage5_model COMMAND amd_stage5_model_test --model=${AMD_TEST_MODEL})
