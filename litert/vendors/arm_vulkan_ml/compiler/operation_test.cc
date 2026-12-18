@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 
@@ -1659,6 +1664,29 @@ TEST(OperationTest, ExtendedTransposeConvScatterNdReduceAndResizeOperations) {
     std::string reason;
     EXPECT_FALSE(AnalyzeOperation(FirstSubgraph(model).Ops()[0], reason));
   }
+}
+
+TEST(OperationTest, StridedSliceCombinesShrinkAndSingletonStride) {
+  OpFixture f(tflite::BuiltinOperator_STRIDED_SLICE);
+  const int in = f.Tensor(tflite::TensorType_FLOAT32, {3, 3, 5, 4});
+  const int begin = f.Ints({4}, {2, 1, 0, 1});
+  const int end = f.Ints({4}, {3, 2, 3, 3});
+  const int strides = f.Ints({4}, {1, 2, 1, 1});
+  const int out = f.Tensor(tflite::TensorType_FLOAT32, {1, 3, 2});
+  f.op->inputs = {in, begin, end, strides};
+  f.op->outputs = {out};
+  f.graph->inputs = {in};
+  f.graph->outputs = {out};
+  tflite::StridedSliceOptionsT opts;
+  opts.shrink_axis_mask = 1;
+  f.op->builtin_options.Set(opts);
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  std::string reason;
+  auto compiled = CompilePartition(FirstSubgraph(model), reason);
+  ASSERT_TRUE(compiled) << reason;
+  using O = tfsc::tosa::OperatorEnum;
+  EXPECT_EQ(compiled->metrics.operators.at(static_cast<uint32_t>(O::Slice)), 1);
 }
 
 TEST(OperationTest,

@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/portable_ops.h"
 
@@ -353,7 +358,8 @@ std::shared_ptr<PortablePlan> AnalyzePortableOperation(const Op& op,
       if (size <= 0) return reject("Empty slices unsupported");
       p->parameters[i] = b;
       p->sizes[i] = size;
-      p->strides[i] = st;
+      // A singleton uses only the start index and can share the initial slice.
+      p->strides[i] = size == 1 ? 1 : st;
       if (!(shrink & (1 << i))) expected.push_back(size);
     }
   } else if (code == kLiteRtOpCodeTflPow || code == kLiteRtOpCodeTflSub ||
@@ -741,8 +747,6 @@ std::vector<ResId> EmitPortableOperation(tfsc::tosa::Graph& graph,
       break;
     }
     case kLiteRtOpCodeTflStridedSlice: {
-      // TODO(b/586703853): FP32 StridedSlice with shrink_axis_mask=1 produces
-      // incorrect values on the Arm Vulkan ML backend while i8/i16 pass.
       Shape shape = plan.shapes[0];
       // Lower all unit-stride axes together via a single contiguous SLICE first
       // so large unit-stride slices do not fan out into Slice+Concat chains.
