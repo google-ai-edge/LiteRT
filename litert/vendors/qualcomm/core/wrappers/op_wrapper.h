@@ -36,7 +36,7 @@ class OpWrapper final {
   bool operator==(const OpWrapper& other) const;
 
   bool IsCustomPackage() const {
-    return package_name_ != QNN_OP_PACKAGE_NAME_QTI_AISW;
+    return absl::string_view(package_name_) != QNN_OP_PACKAGE_NAME_QTI_AISW;
   }
 
   void SetName(std::string name);

@@ -661,10 +661,14 @@ TEST(LiteRtQualcommOptionsTest, CustomOpOverrideOps) {
   LrtQualcommOptions qualcomm_options;
   LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
 
+  const char* op_types = nullptr;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetCustomOpOverrideOps(qualcomm_options, &op_types));
+  EXPECT_STREQ(op_types, "");
+
   LITERT_ASSERT_OK(LrtQualcommOptionsSetCustomOpOverrideOps(
       qualcomm_options, "Softmax,Conv2d"));
 
-  const char* op_types = nullptr;
   LITERT_ASSERT_OK(
       LrtQualcommOptionsGetCustomOpOverrideOps(qualcomm_options, &op_types));
   EXPECT_STREQ(op_types, "Softmax,Conv2d");
@@ -855,6 +859,10 @@ TEST(QualcommOptionsTest, CppWrapper) {
   EXPECT_EQ(custom_op_package.compile_package_path, "compile.so");
   EXPECT_EQ(custom_op_package.dispatch_package_path, "dispatch.so");
   EXPECT_EQ(custom_op_package.target, "HTP");
+
+  EXPECT_EQ(options->GetCustomOpOverrideOps(), "");
+  EXPECT_EQ(options->SetCustomOpOverrideOps("Softmax,Conv2d"), kLiteRtStatusOk);
+  EXPECT_EQ(options->GetCustomOpOverrideOps(), "Softmax,Conv2d");
 
   EXPECT_EQ(options->GetLpaiTarget(), QualcommOptions::LpaiTarget::kAdsp);
   options->SetLpaiTarget(QualcommOptions::LpaiTarget::kX86);

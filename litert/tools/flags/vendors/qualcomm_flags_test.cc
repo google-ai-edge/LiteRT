@@ -885,23 +885,7 @@ TEST(QualcommOptionsFromFlagsTest, CustomOpOverrideOps) {
   Expected<QualcommOptions> options = QualcommOptions::Create();
   ASSERT_TRUE(options.HasValue());
   ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
-
-  const auto ops = options.Value().GetCustomOpOverrideOps();
-  ASSERT_EQ(ops.size(), 2);
-  EXPECT_TRUE(std::find(ops.begin(), ops.end(), kLiteRtOpCodeTflSoftmax) !=
-              ops.end());
-  EXPECT_TRUE(std::find(ops.begin(), ops.end(), kLiteRtOpCodeTflConv2d) !=
-              ops.end());
-
-  absl::SetFlag(&FLAGS_qualcomm_custom_op_override_ops, "");
-}
-
-TEST(QualcommOptionsFromFlagsTest, CustomOpOverrideOpsInvalidName) {
-  absl::SetFlag(&FLAGS_qualcomm_custom_op_override_ops, "InvalidOpName");
-
-  Expected<QualcommOptions> options = QualcommOptions::Create();
-  ASSERT_TRUE(options.HasValue());
-  EXPECT_FALSE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetCustomOpOverrideOps(), "Softmax,Conv2d");
 
   absl::SetFlag(&FLAGS_qualcomm_custom_op_override_ops, "");
 }

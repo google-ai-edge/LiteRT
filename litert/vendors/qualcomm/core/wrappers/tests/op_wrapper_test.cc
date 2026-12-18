@@ -514,5 +514,14 @@ TEST(OpWrapperTest, ToStringNoOperationSuffix) {
   EXPECT_EQ(no_param.ToString().find("operation="), std::string::npos);
 }
 
+TEST(OpWrapperTest, IsCustomPackage) {
+  OpWrapper builtin{"relu", QNN_OP_RELU, QnnOpCode::kRelu};
+  EXPECT_FALSE(builtin.IsCustomPackage());
+
+  OpWrapper custom{"softmax_udo", "MyUdoPackage", "Softmax",
+                   QnnOpCode::kUnknown};
+  EXPECT_TRUE(custom.IsCustomPackage());
+}
+
 }  // namespace
 }  // namespace qnn

@@ -728,9 +728,8 @@ class QualcommOptions : public ConcreteOptionsBase {
             dispatch_package_path, target};
   }
 
-  LiteRtStatus SetCustomOpOverrideOps(absl::string_view op_types) {
-    return LrtQualcommOptionsSetCustomOpOverrideOps(
-        options_, std::string(op_types).c_str());
+  LiteRtStatus SetCustomOpOverrideOps(const std::string& op_types) {
+    return LrtQualcommOptionsSetCustomOpOverrideOps(options_, op_types.c_str());
   }
 
   absl::string_view GetCustomOpOverrideOps() const {
