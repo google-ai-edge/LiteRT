@@ -326,6 +326,9 @@ int main(int argc, char** argv) {
     std::vector<LiteRtTensorBuffer> in[2], out[2];
     LiteRtTensorBuffer tokens = nullptr, pos = nullptr, logits = nullptr;
     size_t logits_n = 0;
+    // An attention mask input ([.., rows, cols], bool: true where a query row attends a cache slot).
+    LiteRtTensorBuffer mask = nullptr;
+    int mask_rows = 0, mask_cols = 0;
   };
   auto bind = [&](const Sig& s) {
     Bound b;
@@ -333,8 +336,21 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < s.in.size(); ++i) {
       if (s.in[i].name.rfind("kv_cache", 0) == 0) continue;
       other_in[i] = make(s, true, i, kLiteRtTensorBufferTypeHostMemory);
+      size_t bytes = 0;
+      REQUIRE_OK(LiteRtGetTensorBufferPackedSize(other_in[i], &bytes));
+      Fill(other_in[i], nullptr, bytes);  // inputs the benchmark does not set (such as param_tensor) stay zero
       if (s.in[i].name == "tokens") b.tokens = other_in[i];
       if (s.in[i].name == "input_pos") b.pos = other_in[i];
+      if (s.in[i].name == "mask") {
+        const auto& t = s.in[i].type;
+        if (t.element_type != kLiteRtElementTypeBool || t.layout.rank < 2 || bytes != Elements(t)) {
+          std::fprintf(stderr, "the 'mask' input must be a bool tensor [.., rows, cols]\n");
+          std::exit(2);
+        }
+        b.mask = other_in[i];
+        b.mask_rows = static_cast<int>(t.layout.dimensions[t.layout.rank - 2]);
+        b.mask_cols = static_cast<int>(t.layout.dimensions[t.layout.rank - 1]);
+      }
     }
     for (size_t j = 0; j < s.out.size(); ++j) {
       if (s.out[j].name.rfind("kv_cache", 0) == 0) continue;
@@ -370,6 +386,16 @@ int main(int argc, char** argv) {
     }
     cur = 0;
   };
+  // Causal mask for a model with a 'mask' input: query row r attends cache slots 0..row_pos[r].
+  auto set_mask = [&](const Bound& b, const std::vector<int>& row_pos) {
+    if (!b.mask) return;
+    std::vector<uint8_t> m(static_cast<size_t>(b.mask_rows) * static_cast<size_t>(b.mask_cols), 0);
+    for (int r = 0; r < b.mask_rows; ++r) {
+      const int last = std::min(row_pos[static_cast<size_t>(r)], b.mask_cols - 1);
+      std::fill_n(m.begin() + static_cast<long>(r) * b.mask_cols, last + 1, static_cast<uint8_t>(1));
+    }
+    Fill(b.mask, m.data(), m.size());
+  };
   if (!dc.logits) {
     std::fprintf(stderr, "the decode signature has no 'logits' output\n");
     return 2;
@@ -383,6 +409,7 @@ int main(int argc, char** argv) {
     for (const Port& p : decode->in) {
       if (p.name.rfind("kv_cache", 0) == 0) capacity = static_cast<int>(p.type.layout.dimensions[1]);
     }
+    if (dc.mask) capacity = dc.mask_cols;  // the mask has one column per cache slot
     if (cfg.depth % chunk != 0 || cfg.pp % chunk != 0 || cfg.depth + std::max(cfg.pp, cfg.tg) > capacity) {
       std::fprintf(stderr, "--depth and --pp must be multiples of the %d token chunk and fit the %d token cache\n", chunk,
                    capacity);
@@ -397,11 +424,13 @@ int main(int argc, char** argv) {
       }
       Fill(pf.tokens, tokens.data(), tokens.size() * sizeof(int32_t));
       Fill(pf.pos, pos.data(), pos.size() * sizeof(int32_t));
+      set_mask(pf, std::vector<int>(pos.begin(), pos.end()));
       invoke(*prefill, pf);
     };
     auto decode_step = [&](int32_t token, int position) {
       Fill(dc.tokens, &token, sizeof(token));
       Fill(dc.pos, &position, sizeof(position));
+      set_mask(dc, std::vector<int>(static_cast<size_t>(dc.mask_rows), position));
       invoke(*decode, dc);
       void* addr = nullptr;
       REQUIRE_OK(LiteRtLockTensorBuffer(dc.logits, &addr, kLiteRtTensorBufferLockModeRead));
@@ -466,9 +495,15 @@ int main(int argc, char** argv) {
     reset_kv();
     std::vector<int32_t> tokens(static_cast<size_t>(chunk), 0), pos(static_cast<size_t>(chunk));
     for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = i;
+    // A model with a mask marks padding by a position that does not increase (its linear-attention
+    // state skips those tokens), so the padding repeats the last prompt position.
+    if (pf.mask) {
+      for (int i = n_prompt - 1; i < chunk; ++i) pos[static_cast<size_t>(i)] = n_prompt - 2;
+    }
     for (int i = 0; i < n_prompt - 1; ++i) tokens[static_cast<size_t>(i)] = cfg.ids[static_cast<size_t>(i)];
     Fill(pf.tokens, tokens.data(), tokens.size() * sizeof(int32_t));
     Fill(pf.pos, pos.data(), pos.size() * sizeof(int32_t));
+    set_mask(pf, std::vector<int>(pos.begin(), pos.end()));
 
     const auto t0 = Clock::now();
     invoke(*prefill, pf);
@@ -483,6 +518,7 @@ int main(int argc, char** argv) {
       const auto s0 = Clock::now();
       Fill(dc.tokens, &next, sizeof(next));
       Fill(dc.pos, &position, sizeof(position));
+      set_mask(dc, std::vector<int>(static_cast<size_t>(dc.mask_rows), position));
       invoke(*decode, dc);
       void* addr = nullptr;
       REQUIRE_OK(LiteRtLockTensorBuffer(dc.logits, &addr, kLiteRtTensorBufferLockModeRead));
