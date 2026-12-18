@@ -398,6 +398,31 @@ TEST(DecompositionTest, GatherNdProvesEveryIndexAndPreservesQuantization) {
   }
 }
 
+TEST(DecompositionTest, Int16GatherNdElidesOnlyAnOrderedFullGather) {
+  const std::vector<int32_t> identity = {0, 0, 0, 1, 1, 0, 1, 1};
+  const std::vector<int32_t> duplicate = {0, 0, 0, 1, 1, 0, 1, 0};
+  const std::vector<int32_t> prefix = {0, 0, 0, 1};
+  for (const auto& coordinates : {identity, duplicate, prefix}) {
+    SCOPED_TRACE(::testing::PrintToString(coordinates));
+    Fixture f(tflite::BuiltinOperator_GATHER_ND);
+    const int data = f.Tensor(tflite::TensorType_INT16, {2, 2, 3});
+    const int32_t rows = coordinates.size() / 2;
+    const int indices = f.Control({rows, 2}, coordinates);
+    f.op->inputs = {data, indices};
+    f.graph->inputs = {data};
+    f.op->outputs =
+        f.graph->outputs = {f.Tensor(tflite::TensorType_INT16, {rows, 3})};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+    std::string reason;
+    auto compiled = CompilePartition(FirstSubgraph(model), reason);
+    ASSERT_TRUE(compiled) << reason;
+    EXPECT_EQ(compiled->metrics.operators.count(
+                  static_cast<uint32_t>(OperatorEnum::Gather)),
+              coordinates == identity ? 0 : 1);
+  }
+}
+
 TEST(DecompositionTest,
      BinaryArithmeticRejectsComplexOperandsWithMatchingStorage) {
   for (auto code :
