@@ -27,7 +27,10 @@ endforeach()
 
 # The operator cases of stage 4, including the int32/int64/bool ones that the mock cannot evaluate,
 # on a real MIGraphX's CPU reference target when the host has one.
-if(NOT ANDROID)
+# Opt-in only (default OFF): it loads the host's real libmigraphx_c, which must never happen on the
+# shared workstation (ROCm 7.x) or on a board without an explicit request.
+option(AMD_RUN_REAL_MIGRAPHX_TESTS "Run stage 4 against the host's real MIGraphX CPU reference" OFF)
+if(NOT ANDROID AND AMD_RUN_REAL_MIGRAPHX_TESTS)
   find_library(AMD_REAL_MIGRAPHX NAMES migraphx_c PATHS /opt/rocm/lib NO_DEFAULT_PATH)
   if(AMD_REAL_MIGRAPHX)
     add_test(NAME amd_stage4_ops_ref

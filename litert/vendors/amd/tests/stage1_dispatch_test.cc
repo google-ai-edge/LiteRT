@@ -155,7 +155,7 @@ void TestBufferHandshake(const LiteRtDispatchInterface_V1* d, const std::string&
   CHECK(r.types.size() == 1 && r.types[0] == kLiteRtTensorBufferTypeHostMemory);
 
   LiteRtRankedTensorType bad = type;
-  bad.element_type = kLiteRtElementTypeInt16;  // valid LiteRT type this backend does not lower
+  bad.element_type = kLiteRtElementTypeComplex64;  // valid LiteRT type this backend does not lower
   CHECK_STATUS(d->get_output_requirements(inv, 0, &bad, &req), kLiteRtStatusErrorUnsupported);
   CHECK_STATUS(d->get_input_requirements(inv, 0, nullptr, &req), kLiteRtStatusErrorInvalidArgument);
 

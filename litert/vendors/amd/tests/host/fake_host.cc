@@ -185,6 +185,31 @@ LiteRtStatus WeightsBytes(LiteRtWeights w, const void** addr, size_t* size) {
   *size = t->weights.size();
   return Ok();
 }
+LiteRtStatus QuantizationTypeId(LiteRtTensor t, LiteRtQuantizationTypeId* id) {
+  *id = t->quantization;
+  return Ok();
+}
+LiteRtStatus PerTensorQuantization(LiteRtTensor t, LiteRtQuantizationPerTensor* q) {
+  if (t->quantization != kLiteRtQuantizationPerTensor || t->scales.empty()) return kLiteRtStatusErrorInvalidArgument;
+  q->scale = t->scales[0];
+  q->zero_point = t->zero_points.empty() ? 0 : t->zero_points[0];
+  return Ok();
+}
+LiteRtStatus PerChannelQuantization(LiteRtTensor t, LiteRtQuantizationPerChannel* q) {
+  if (t->quantization != kLiteRtQuantizationPerChannel) return kLiteRtStatusErrorInvalidArgument;
+  q->quantized_dimension = t->quantized_dimension;
+  q->num_channels = t->scales.size();
+  q->scales = t->scales.data();
+  q->zero_points = t->zero_points.data();
+  return Ok();
+}
+LiteRtStatus BlockWiseQuantization(LiteRtTensor t, LiteRtQuantizationBlockWise* q) {
+  if (t->quantization != kLiteRtQuantizationBlockWise) return kLiteRtStatusErrorInvalidArgument;
+  q->scales = t->block_scales;
+  q->zero_points = t->block_zero_points;
+  q->block_size = t->block_size;
+  return Ok();
+}
 LiteRtStatus PushOp(LiteRtOpList list, LiteRtOp op, LiteRtParamIndex) {
   list->ops.push_back(op);
   return Ok();
@@ -233,6 +258,20 @@ LiteRtStatus MirrorMode(LiteRtOp op, uint32_t* v) { *v = op->options.mirror_mode
 LiteRtStatus AlignCorners(LiteRtOp op, bool* v) { *v = op->options.align_corners; return Ok(); }
 LiteRtStatus HalfPixel(LiteRtOp op, bool* v) { *v = op->options.half_pixel_centers; return Ok(); }
 LiteRtStatus BlockSize(LiteRtOp op, int32_t* v) { *v = op->options.block_size; return Ok(); }
+LiteRtStatus StrideD(LiteRtOp op, int32_t* v) { *v = op->options.stride_d; return Ok(); }
+LiteRtStatus DilationD(LiteRtOp op, int32_t* v) { *v = op->options.dilation_d; return Ok(); }
+LiteRtStatus Radius(LiteRtOp op, int32_t* v) { *v = op->options.radius; return Ok(); }
+LiteRtStatus Bias(LiteRtOp op, float* v) { *v = op->options.bias; return Ok(); }
+LiteRtStatus CustomCode(LiteRtOp op, const char** code) {
+  if (op->options.custom_code.empty()) return kLiteRtStatusErrorNotFound;
+  *code = op->options.custom_code.c_str();
+  return Ok();
+}
+LiteRtStatus CustomOptions(LiteRtOp op, const uint8_t** data, int32_t* size) {
+  *data = op->options.custom_options.data();
+  *size = static_cast<int32_t>(op->options.custom_options.size());
+  return Ok();
+}
 
 }  // namespace
 
@@ -275,6 +314,10 @@ const LiteRtCompilerContext* CompilerContext() {
     c.get_ranked_tensor_type = RankedTensorType;
     c.get_tensor_weights = TensorWeights;
     c.get_weights_bytes = WeightsBytes;
+    c.get_quantization_type_id = QuantizationTypeId;
+    c.get_per_tensor_quantization = PerTensorQuantization;
+    c.get_per_channel_quantization = PerChannelQuantization;
+    c.get_block_wise_quantization = BlockWiseQuantization;
     c.push_op = PushOp;
     c.get_add_fused_activation_option = FusedActivation;
     c.get_sub_fused_activation_option = FusedActivation;
@@ -355,6 +398,28 @@ const LiteRtCompilerContext* CompilerContext() {
     c.get_resize_nearest_neighbor_half_pixel_center_option = HalfPixel;
     c.get_space_to_depth_block_size_option = BlockSize;
     c.get_depth_to_space_block_size_option = BlockSize;
+    c.get_custom_code = CustomCode;
+    c.get_custom_options = CustomOptions;
+    c.get_local_response_normalization_radius_option = Radius;
+    c.get_local_response_normalization_bias_option = Bias;
+    c.get_local_response_normalization_alpha_option = Alpha;
+    c.get_local_response_normalization_beta_option = Beta;
+    c.get_conv_3d_padding_option = Padding;
+    c.get_conv_3d_stride_d_option = StrideD;
+    c.get_conv_3d_stride_h_option = StrideH;
+    c.get_conv_3d_stride_w_option = StrideW;
+    c.get_conv_3d_dilation_d_option = DilationD;
+    c.get_conv_3d_dilation_h_option = DilationH;
+    c.get_conv_3d_dilation_w_option = DilationW;
+    c.get_conv_3d_fused_activation_option = FusedActivation;
+    c.get_conv_3d_transpose_padding_option = Padding;
+    c.get_conv_3d_transpose_stride_d_option = StrideD;
+    c.get_conv_3d_transpose_stride_h_option = StrideH;
+    c.get_conv_3d_transpose_stride_w_option = StrideW;
+    c.get_conv_3d_transpose_dilation_d_option = DilationD;
+    c.get_conv_3d_transpose_dilation_h_option = DilationH;
+    c.get_conv_3d_transpose_dilation_w_option = DilationW;
+    c.get_conv_3d_transpose_fused_activation_option = FusedActivation;
     c.get_opaque_options = GetOpaqueOptions;
     c.find_opaque_options_data = FindOpaqueOptionsData;
     return c;
@@ -427,6 +492,22 @@ LiteRtTensor AddTypedConstant(LiteRtSubgraphT& g, LiteRtElementType type,
   t->weights.resize(bytes);
   std::memcpy(t->weights.data(), data, bytes);
   return t;
+}
+
+void Quantize(LiteRtTensor t, const std::vector<float>& scales, const std::vector<int64_t>& zero_points,
+              int32_t axis) {
+  t->quantization = scales.size() == 1 ? kLiteRtQuantizationPerTensor : kLiteRtQuantizationPerChannel;
+  t->scales = scales;
+  t->zero_points = zero_points;
+  t->zero_points.resize(scales.size(), 0);
+  t->quantized_dimension = axis;
+}
+
+void QuantizeBlockWise(LiteRtTensor t, LiteRtTensor scales, LiteRtTensor zero_points, int32_t block_size) {
+  t->quantization = kLiteRtQuantizationBlockWise;
+  t->block_scales = scales;
+  t->block_zero_points = zero_points;
+  t->block_size = block_size;
 }
 
 LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,

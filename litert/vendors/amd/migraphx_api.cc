@@ -39,6 +39,17 @@ bool ResolveTypes(Api& api) {
         ProbeBytes(api, l.b) == 1 && ProbeBytes(api, l.u8) == 1 && ProbeBytes(api, l.i8) == 1 &&
         ProbeBytes(api, l.i32) == 4 && ProbeBytes(api, l.i64) == 8) {
       api.types = {l.b, l.h, l.f, l.i8, l.u8, l.i32, l.i64};
+      // The rest of shape::type_t follows int64: uint32, uint64, fp8e4m3fnuz, fp8e4m3fn, fp8e5m2,
+      // bf16. A type the release lacks fails the probe (shape_create rejects it) and stays -1.
+      auto probe = [&](int type, size_t bytes) { return ProbeBytes(api, type) == bytes ? type : -1; };
+      api.types.k_double = l.d;
+      api.types.k_uint16 = probe(l.u8 + 2, 2);
+      api.types.k_int16 = probe(l.u8 + 3, 2);
+      api.types.k_uint32 = probe(l.i64 + 1, 4);
+      api.types.k_uint64 = probe(l.i64 + 2, 8);
+      api.types.k_fp8e4m3fn = probe(l.i64 + 4, 1);
+      api.types.k_fp8e5m2 = probe(l.i64 + 5, 1);
+      api.types.k_bf16 = probe(l.i64 + 6, 2);
       return true;
     }
   }
@@ -143,9 +154,18 @@ bool ToMigraphxType(const Api& api, LiteRtElementType type, int* out) {
     case kLiteRtElementTypeInt8: *out = api.types.k_int8; return true;
     case kLiteRtElementTypeUInt8: *out = api.types.k_uint8; return true;
     case kLiteRtElementTypeInt32: *out = api.types.k_int32; return true;
-    case kLiteRtElementTypeInt64: *out = api.types.k_int64; return true;
-    default: return false;
+    case kLiteRtElementTypeInt64: *out = api.types.k_int64; break;
+    case kLiteRtElementTypeFloat64: *out = api.types.k_double; break;
+    case kLiteRtElementTypeUInt16: *out = api.types.k_uint16; break;
+    case kLiteRtElementTypeInt16: *out = api.types.k_int16; break;
+    case kLiteRtElementTypeUInt32: *out = api.types.k_uint32; break;
+    case kLiteRtElementTypeUInt64: *out = api.types.k_uint64; break;
+    case kLiteRtElementTypeFloat8E4M3FN: *out = api.types.k_fp8e4m3fn; break;
+    case kLiteRtElementTypeFloat8E5M2: *out = api.types.k_fp8e5m2; break;
+    case kLiteRtElementTypeBFloat16: *out = api.types.k_bf16; break;
+    default: return false;  // int4/uint4 have no shape type: they travel packed in int8/uint8
   }
+  return *out >= 0;
 }
 
 bool ToMigraphxTypeIndex(const Api& api, LiteRtElementType type, int* out) {

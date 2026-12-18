@@ -63,5 +63,15 @@ constexpr bool kLayoutWithoutFp4x2 =
 static_assert(kLayoutWithFp4x2 || kLayoutWithoutFp4x2,
               "migraphx_shape_datatype_t is not one of the layouts probed by the HAL");
 static_assert(migraphx_status_success == amd::mgx::kSuccess, "status code mismatch");
+// ResolveTypes probes these at fixed offsets from uint8 and int64.
+static_assert(migraphx_shape_double_type == migraphx_shape_float_type + 1 &&
+                  migraphx_shape_uint16_type == migraphx_shape_uint8_type + 2 &&
+                  migraphx_shape_int16_type == migraphx_shape_uint8_type + 3 &&
+                  migraphx_shape_uint32_type == migraphx_shape_int64_type + 1 &&
+                  migraphx_shape_uint64_type == migraphx_shape_int64_type + 2 &&
+                  migraphx_shape_fp8e4m3fn_type == migraphx_shape_int64_type + 4 &&
+                  migraphx_shape_fp8e5m2_type == migraphx_shape_int64_type + 5 &&
+                  migraphx_shape_bf16_type == migraphx_shape_int64_type + 6,
+              "migraphx_shape_datatype_t order differs from the HAL's probe offsets");
 
 }  // namespace

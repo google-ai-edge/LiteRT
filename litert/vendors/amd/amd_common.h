@@ -50,23 +50,37 @@ inline const char* MigraphxTarget(std::string_view soc_model) {
   return nullptr;
 }
 
-// Returns 0 for element types this backend does not support.
+// Returns 0 for element types this backend does not support, and for the sub-byte types.
 inline size_t ElementByteSize(LiteRtElementType type) {
   switch (type) {
     case kLiteRtElementTypeBool:
     case kLiteRtElementTypeInt8:
     case kLiteRtElementTypeUInt8:
+    case kLiteRtElementTypeFloat8E4M3FN:
+    case kLiteRtElementTypeFloat8E5M2:
       return 1;
     case kLiteRtElementTypeFloat16:
+    case kLiteRtElementTypeBFloat16:
+    case kLiteRtElementTypeInt16:
+    case kLiteRtElementTypeUInt16:
       return 2;
     case kLiteRtElementTypeInt32:
+    case kLiteRtElementTypeUInt32:
     case kLiteRtElementTypeFloat32:
       return 4;
     case kLiteRtElementTypeInt64:
+    case kLiteRtElementTypeUInt64:
+    case kLiteRtElementTypeFloat64:
       return 8;
     default:
       return 0;
   }
+}
+
+// int4 and uint4 are packed two to a byte, the first element in the low nibble (TFLite's layout,
+// and what MIGraphX's unpack_int4 reads).
+inline bool IsSubByteType(LiteRtElementType type) {
+  return type == kLiteRtElementTypeInt4 || type == kLiteRtElementTypeUInt4;
 }
 
 // Number of elements of a statically shaped tensor; false if rank is dynamic or too large.
@@ -84,6 +98,11 @@ inline bool NumElements(const LiteRtRankedTensorType& type, size_t* out) {
 
 inline bool PackedByteSize(const LiteRtRankedTensorType& type, size_t* out) {
   size_t n = 0;
+  if (IsSubByteType(type.element_type)) {
+    if (!NumElements(type, &n)) return false;
+    *out = (n + 1) / 2;
+    return true;
+  }
   const size_t elem = ElementByteSize(type.element_type);
   if (elem == 0 || !NumElements(type, &n)) return false;
   *out = n * elem;

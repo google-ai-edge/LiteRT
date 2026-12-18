@@ -37,6 +37,22 @@ mode) and runs it. It plays the role `vendors/nvidia` plays with TensorRT. MIGra
 - Spatial (NHWC): transpose_conv, l2_pool_2d, resize_bilinear and resize_nearest_neighbor (align
   corners or half-pixel centers; lowered as gathers), space_to_depth, depth_to_space,
   space_to_batch_nd and batch_to_space_nd.
+- Element types (in addition to the above): int8, uint8, int16, uint16, uint32, uint64, bf16 and fp64
+  through cast (any pair), element-wise integer arithmetic, compare, select and
+  the data-movement ops (reshape family, concatenation, transpose, pad, slice, broadcast_to, pack,
+  gather, gather_nd, tile, reverse, space/depth/batch moves, ...). fp16/fp32 rules apply to bf16 and
+  fp64 for floating-point ops; fully_connected, conv, pooling, batch_matmul, transpose_conv and
+  resize run them in fp32. fp8 (e4m3fn, e5m2) is accepted only by cast and data movement.
+- Quantization (read through the compiler context's quantization getters): quantize (fp or
+  requantize to int8, uint8, int16), dequantize (int8, uint8, int16, int4/uint4 constants, or fp16),
+  per-tensor, per-channel and block-wise (last axis) parameters. Quantized weights of fully_connected,
+  conv_2d, depthwise_conv_2d, batch_matmul, transpose_conv and embedding_lookup (int8/uint8, and int4/
+  uint4 packed constants with an even last dim) are dequantized in the program (dequantizelinear of the
+  weight parameter, int4 through unpack_int4); embedding_lookup dequantizes only the gathered rows.
+  Ops with quantized activations run in fp32 between dequantizelinear and quantizelinear, except data
+  movement whose operands share one per-tensor quantization, which moves the stored values. MIGraphX
+  rounds halves to even where TFLite rounds them away from zero. Not supported: fake_quant (no option
+  getters), int4 runtime tensors, quantized padv2 that requantizes.
 - Weights are stored in the bytecode and uploaded once per module; programs are compiled without
   `offload_copy`, so they read and write device memory.
 - Tensor buffers: for the `gpu` target the dispatch asks for an AMD HIP device buffer first
@@ -50,6 +66,55 @@ mode) and runs it. It plays the role `vendors/nvidia` plays with TensorRT. MIGra
   a non-blocking HIP stream of the invocation context and synchronizes once; without
   `migraphx_program_run_async` or HIP streams it runs synchronously (copy, `migraphx_program_run`,
   `hipDeviceSynchronize`, copy).
+
+## Op coverage
+
+Every op code that `MakePlan` in `compiler/amd_lowering.cc` accepts (subject to the type and shape
+rules above); anything else, or any op that fails these checks, stays on the CPU.
+
+- TFLite: abs, add, add_n, arg_max, arg_min, atan2, average_pool_2d, batch_matmul,
+  batch_to_space_nd, bitcast (same element size), bitwise_xor (int32), broadcast_args, broadcast_to,
+  cast, ceil, concatenation, conv_2d, conv_3d, conv_3d_transpose, cos, cumsum, custom
+  (`gated_delta_update` and `gdn_tril_inv`, also with the `custom_call.` prefix), depth_to_space,
+  depthwise_conv_2d, dilate (constant dilations), div, dynamic_update_slice, elu, embedding_lookup,
+  equal, exp, expand_dims, fill, floor, floor_div, floor_mod, fully_connected, gather, gather_nd,
+  gelu, greater, greater_equal, hard_swish, l2_normalization, l2_pool_2d, leaky_relu, less,
+  less_equal, local_response_normalization, log, logical_and, logical_not, logical_or, logistic,
+  log_softmax, matrix_diag, matrix_set_diag, maximum, max_pool_2d, mean, minimum, mirror_pad, mul,
+  neg, non_max_suppression_v4 and _v5 (hard NMS, constant max_output_size, padded results), not_equal,
+  one_hot, pack, pad, padv2, pow, prelu, range, rank, reduce_all, reduce_any, reduce_max, reduce_min,
+  reduce_prod, relu, relu_0_to_1, relu6, relu_n1_to_1, reshape, resize_bilinear,
+  resize_nearest_neighbor, reverse_v2, right_shift (int32), round, rsqrt, scatter_nd, segment_sum,
+  select, select_v2, shape, sign, sin, slice, softmax, space_to_batch_nd, space_to_depth,
+  sparse_to_dense (constant output shape), split, split_v, sqrt, square, squared_difference,
+  squeeze, strided_slice, sub, sum, tanh, tile, topk_v2, transpose, transpose_conv, unique and where
+  (constant input only), unpack, unsorted_segment_max/min/prod/sum, zeros_like.
+- `gated_delta_update` (Qwen3.5 linear attention, fp32): q/k `[B, Hk, N, Dk]`, v `[B, H, N, Dv]`,
+  beta, g, state `[B, H, Dk, Dv]`, optional valid_len; FlexBuffer options `mode` (0 recurrent, unrolled
+  for N <= 256; 1 chunked: 64-token chunks through a triangular inverse plus a recurrent tail) and
+  `state_dtype` (`float32` only). `gdn_tril_inv`: `(I - strictly_lower(x))^-1 + upper(x)` (fp32).
+- StableHLO (only the ops whose semantics need no attributes): abs, add, and, cbrt, clamp,
+  concatenate (axis inferred from the shapes), convert, cosine, divide, dynamic_slice,
+  dynamic_update_slice (one partial axis), exponential, floor, iota (rank 1), log, logistic, maximum,
+  minimum, multiply, negate, or, power, remainder, reshape, rsqrt, select, shift_left (int32),
+  subtract, tanh.
+
+Intentionally unsupported:
+
+| Ops | Reason |
+|---|---|
+| lstm, unidirectional/bidirectional_sequence_lstm and _rnn, rnn, svdf | No option getters in `LiteRtCompilerContext` (activation, clipping, time-major, rank), so the op cannot be reproduced. |
+| reverse_sequence, bucketize, reduce_window | Their options (seq/batch dims, boundaries, reduce function) are not exposed. |
+| if, while, call, call_once, delegate | Subgraph indices are not exposed; a partition is one straight-line program. |
+| random_uniform, random_standard_normal, multinomial, stablehlo rng_bit_generator | Seeds are not exposed, and the results cannot match TFLite's stateful Philox streams. |
+| rfft2d, real, imag, complex_abs | MIGraphX has no complex element type. |
+| var_handle, read_variable, assign_variable, hashtable, hashtable_find/import/size | Resource state that lives across invocations. |
+| hashtable_lookup, skip_gram, lsh_projection, concat_embeddings, embedding_lookup_sparse | String or hash ops, legacy ops without a TFLite kernel, or an output shape taken from runtime values. |
+| densify | The sparsity metadata is not exposed. |
+| unique, where with a runtime input | The output shape depends on the data. |
+| non_max_suppression_v5 with soft_nms_sigma > 0, or a runtime max_output_size | Soft NMS rescoring is not lowered; a runtime max_output_size gives a dynamic shape. |
+| stablehlo compare, slice, pad, transpose, broadcast_in_dim, gather, scatter, convolution, dot_general, reduce, reduce_window, sort, while, case, custom_call | Their attributes (direction, indices, dimension numbers, regions) have no getters. |
+| stablehlo composite | Not claimed: LiteRT inlines a composite the plugin does not select, so its decomposition is partitioned instead. |
 
 ## Run-time configuration
 

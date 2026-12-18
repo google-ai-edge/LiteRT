@@ -277,6 +277,21 @@ inline LiteRtStatus RunDispatch(const LiteRtDispatchInterface_V1* d,
           case kLiteRtElementTypeInt64: convert(static_cast<const int64_t*>(raw)); continue;
           case kLiteRtElementTypeBool:
           case kLiteRtElementTypeUInt8: convert(static_cast<const uint8_t*>(raw)); continue;
+          case kLiteRtElementTypeInt8: convert(static_cast<const int8_t*>(raw)); continue;
+          case kLiteRtElementTypeInt16: convert(static_cast<const int16_t*>(raw)); continue;
+          case kLiteRtElementTypeUInt16: convert(static_cast<const uint16_t*>(raw)); continue;
+          case kLiteRtElementTypeUInt32: convert(static_cast<const uint32_t*>(raw)); continue;
+          case kLiteRtElementTypeUInt64: convert(static_cast<const uint64_t*>(raw)); continue;
+          case kLiteRtElementTypeFloat64: convert(static_cast<const double*>(raw)); continue;
+          case kLiteRtElementTypeBFloat16: {
+            const auto* h = static_cast<const uint16_t*>(raw);
+            outputs->emplace_back(elements);
+            for (size_t k = 0; k < elements; ++k) {
+              const uint32_t bits = static_cast<uint32_t>(h[k]) << 16;
+              std::memcpy(&outputs->back()[k], &bits, 4);
+            }
+            continue;
+          }
           default: break;
         }
         const float* p = static_cast<const float*>(raw);

@@ -25,12 +25,16 @@ constexpr int kOk = 0, kBadParam = 1, kUnknownTarget = 3, kUnknownError = 4;
 // Same numbering as a ROCm release that has fp4x2_type after tuple_type.
 constexpr int kTypeFloat = 4;
 constexpr int kTypeInt32 = 10;  // evaluated as float: exact for the small index values used
+// 2 bool, 3 half, 4 float, 5 double, 6 uint8, 7 int8, 8 uint16, 9 int16, 10 int32, 11 int64,
+// 12 uint32, 13 uint64, 14 fp8e4m3fnuz, 15 fp8e4m3fn, 16 fp8e5m2, 17 bf16. convert's target_type
+// is this value minus 2 (MIGraphX's shape::type_t).
+constexpr int kTypeBool = 2;
 size_t TypeSize(int t) {
   switch (t) {
-    case 2: case 6: case 7: return 1;
-    case 3: case 8: case 9: return 2;
-    case 4: case 10: return 4;
-    case 5: case 11: return 8;
+    case 2: case 6: case 7: case 14: case 15: case 16: return 1;
+    case 3: case 8: case 9: case 17: return 2;
+    case 4: case 10: case 12: return 4;
+    case 5: case 11: case 13: return 8;
     default: return 0;
   }
 }
@@ -257,7 +261,233 @@ bool WindowSizes(int64_t in, int64_t pad_b, int64_t pad_e, int64_t span, int64_t
   return true;
 }
 
+// ---- Operators of the op-coverage pass (custom ops, StableHLO, 3-D convolutions, ...) ----
+
+bool IsCoverageUnary(const std::string& n) { return n == "floor" || n == "cos" || n == "atan" || n == "not"; }
+bool IsCoverageBinary(const std::string& n) {
+  return n == "pow" || n == "fmod" || n == "mod" || n == "bitwise_and" || n == "logical_and" || n == "logical_or";
+}
+bool IsCoverageCompare(const std::string& n) { return n == "equal" || n == "less" || n == "greater"; }
+
+// -1: not one of these operators; otherwise whether the shape could be inferred.
+int InferCoverage(const std::string& op, const Attrs& a, const std::vector<const Shape*>& in, Shape* out) {
+  const size_t n = in.size();
+  const std::vector<size_t>& lens = in[0]->lens;
+  const size_t rank = lens.size();
+  auto same = [&](size_t from) {
+    for (size_t i = from; i < n; ++i) {
+      if (in[i]->lens != in[from]->lens || in[i]->type != in[from]->type) return false;
+    }
+    return true;
+  };
+  *out = *in[0];
+  if (IsCoverageUnary(op)) return n == 1;
+  if (IsCoverageBinary(op)) return n == 2 && same(0);
+  if (IsCoverageCompare(op)) {
+    out->type = kTypeBool;
+    return n == 2 && same(0);
+  }
+  if (op == "where") {
+    *out = *in[1];
+    return n == 3 && same(1) && in[0]->lens == in[1]->lens;
+  }
+  if (op == "bit_cast") {
+    const auto* t = Attr(a, "target_type");
+    if (n != 1 || !t || t->empty()) return 0;
+    out->type = static_cast<int>((*t)[0]) + kTypeBool;
+    return TypeSize(out->type) == TypeSize(in[0]->type) && (in[0]->type == kTypeFloat || in[0]->type == kTypeInt32) &&
+           (out->type == kTypeFloat || out->type == kTypeInt32);
+  }
+  if (op == "prefix_scan_sum") {
+    const auto* ax = Attr(a, "axis");
+    return n == 1 && ax && !ax->empty() && Normalize((*ax)[0], rank) >= 0 &&
+           Normalize((*ax)[0], rank) < static_cast<int64_t>(rank);
+  }
+  if (op == "argmax" || op == "argmin") {  // keeps the axis; int64 result
+    const auto* ax = Attr(a, "axis");
+    const int64_t axis = ax && !ax->empty() ? Normalize((*ax)[0], rank) : -1;
+    if (n != 1 || axis < 0 || axis >= static_cast<int64_t>(rank)) return 0;
+    out->lens[static_cast<size_t>(axis)] = 1;
+    out->type = 11;
+    return 1;
+  }
+  if (op == "reduce_min" || op == "reduce_max") {
+    const auto* ax = Attr(a, "axes");
+    if (n != 1 || !ax || ax->empty()) return 0;
+    for (int64_t v : *ax) {
+      const int64_t axis = Normalize(v, rank);
+      if (axis < 0 || axis >= static_cast<int64_t>(rank)) return 0;
+      out->lens[static_cast<size_t>(axis)] = 1;
+    }
+    return 1;
+  }
+  const bool backwards = op == "convolution_backwards";
+  if ((op == "convolution" && rank == 5) || backwards) {
+    const std::vector<size_t>& w = n == 2 ? in[1]->lens : lens;
+    const size_t sd = rank - 2;
+    const auto *st = Attr(a, "stride"), *di = Attr(a, "dilation"), *g = Attr(a, "group");
+    std::vector<int64_t> pad;
+    if (n != 2 || rank < 3 || w.size() != rank || !st || st->size() != sd || !di || di->size() != sd ||
+        (g && (g->empty() || (*g)[0] != 1)) || !SpatialPadding(a, sd, &pad) ||
+        w[backwards ? 0 : 1] != lens[1] || in[1]->type != in[0]->type) {
+      return 0;
+    }
+    out->lens[1] = w[backwards ? 1 : 0];
+    for (size_t k = 0; k < sd; ++k) {
+      const int64_t span = (*di)[k] * (static_cast<int64_t>(w[2 + k]) - 1) + 1;
+      if (backwards) {
+        const int64_t size = (*st)[k] * (static_cast<int64_t>(lens[2 + k]) - 1) + span - pad[k] - pad[sd + k];
+        if (size < 1) return 0;
+        out->lens[2 + k] = static_cast<size_t>(size);
+      } else if (!WindowSizes(static_cast<int64_t>(lens[2 + k]), pad[k], pad[sd + k], span, (*st)[k], &out->lens[2 + k])) {
+        return 0;
+      }
+    }
+    return 1;
+  }
+  return -1;
+}
+
+// N-D convolution (group 1) and its transpose. Both pair an input position p with an output
+// position q through kernel offset k: the forward input is at q * stride - pad + k * dilation,
+// the transpose's output at p * stride - pad + k * dilation.
+void ConvNd(bool backwards, const Attrs& a, const Shape& xs, const Vec& x, const Shape& ws, const Vec& w,
+            const Shape& os, Vec* out) {
+  const size_t sd = xs.lens.size() - 2;
+  std::vector<int64_t> pad;
+  SpatialPadding(a, sd, &pad);
+  const std::vector<int64_t>& st = *Attr(a, "stride");
+  const std::vector<int64_t>& di = *Attr(a, "dilation");
+  const size_t batch = xs.lens[0], in_ch = xs.lens[1], out_ch = os.lens[1];
+  const std::vector<size_t> xsp(xs.lens.begin() + 2, xs.lens.end()), osp(os.lens.begin() + 2, os.lens.end()),
+      ksp(ws.lens.begin() + 2, ws.lens.end());
+  auto count = [](const std::vector<size_t>& d) {
+    size_t c = 1;
+    for (size_t v : d) c *= v;
+    return c;
+  };
+  const size_t xn = count(xsp), on = count(osp), kn = count(ksp);
+  const std::vector<size_t>& from = backwards ? xsp : osp;
+  const std::vector<size_t>& to = backwards ? osp : xsp;
+  std::vector<size_t> pc(sd), kc(sd);
+  for (size_t ip = 0; ip < count(from); ++ip) {
+    for (size_t d = sd, r = ip; d-- > 0; r /= from[d]) pc[d] = r % from[d];
+    for (size_t ik = 0; ik < kn; ++ik) {
+      for (size_t d = sd, r = ik; d-- > 0; r /= ksp[d]) kc[d] = r % ksp[d];
+      size_t other = 0;
+      bool inside = true;
+      for (size_t d = 0; d < sd; ++d) {
+        const int64_t v = static_cast<int64_t>(pc[d]) * st[d] - pad[d] + static_cast<int64_t>(kc[d]) * di[d];
+        if (v < 0 || v >= static_cast<int64_t>(to[d])) inside = false;
+        other = other * to[d] + static_cast<size_t>(std::max<int64_t>(v, 0));
+      }
+      if (!inside) continue;
+      const size_t xpos = backwards ? ip : other, opos = backwards ? other : ip;
+      for (size_t b = 0; b < batch; ++b)
+        for (size_t o = 0; o < out_ch; ++o)
+          for (size_t c = 0; c < in_ch; ++c) {
+            const size_t wi = (backwards ? c * out_ch + o : o * in_ch + c) * kn + ik;
+            (*out)[(b * out_ch + o) * on + opos] += x[(b * in_ch + c) * xn + xpos] * w[wi];
+          }
+    }
+  }
+}
+
+bool EvalCoverage(const std::string& op, const Attrs& a, const std::vector<const Shape*>& is,
+                  const std::vector<const Vec*>& iv, const Shape& os, Vec* out) {
+  const size_t n_out = os.elements();
+  const Vec& x = *iv[0];
+  const std::vector<size_t>& xl = is[0]->lens;
+  const size_t rank = xl.size();
+  if (IsCoverageUnary(op)) {
+    for (size_t k = 0; k < n_out; ++k) {
+      const float v = x[k];
+      (*out)[k] = op == "floor" ? std::floor(v) : op == "cos" ? std::cos(v) : op == "atan" ? std::atan(v) : v == 0.f;
+    }
+  } else if (IsCoverageBinary(op) || IsCoverageCompare(op)) {
+    const Vec& y = *iv[1];
+    for (size_t k = 0; k < n_out; ++k) {
+      const float u = x[k], v = y[k];
+      float r = 0.f;
+      if (op == "pow") r = std::pow(u, v);
+      else if (op == "fmod") r = std::fmod(u, v);
+      else if (op == "mod") {  // the sign of the divisor; double keeps int64 operands exact
+        double m = std::fmod(static_cast<double>(u), static_cast<double>(v));
+        if (m != 0 && (m < 0) != (v < 0)) m += v;
+        r = static_cast<float>(m);
+      }
+      else if (op == "bitwise_and") r = static_cast<float>(static_cast<int64_t>(u) & static_cast<int64_t>(v));
+      else if (op == "logical_and") r = u != 0.f && v != 0.f;
+      else if (op == "logical_or") r = u != 0.f || v != 0.f;
+      else if (op == "equal") r = u == v;
+      else if (op == "less") r = u < v;
+      else r = u > v;
+      (*out)[k] = r;
+    }
+  } else if (op == "div" && os.type >= 6 && os.type <= 13) {  // integer division truncates
+    for (size_t k = 0; k < n_out; ++k) (*out)[k] = std::trunc(x[k] / (*iv[1])[k]);
+  } else if (op == "where") {
+    for (size_t k = 0; k < n_out; ++k) (*out)[k] = x[k] != 0.f ? (*iv[1])[k] : (*iv[2])[k];
+  } else if (op == "bit_cast") {
+    for (size_t k = 0; k < n_out; ++k) {
+      if (os.type == kTypeInt32) {
+        int32_t bits = 0;
+        std::memcpy(&bits, &x[k], 4);
+        (*out)[k] = static_cast<float>(bits);
+      } else {
+        const int32_t bits = static_cast<int32_t>(x[k]);
+        std::memcpy(&(*out)[k], &bits, 4);
+      }
+    }
+  } else if (op == "prefix_scan_sum") {
+    const size_t axis = static_cast<size_t>(Normalize((*Attr(a, "axis"))[0], rank));
+    const auto* ex = Attr(a, "exclusive");
+    const auto* rev = Attr(a, "reverse");
+    const bool exclusive = ex && !ex->empty() && (*ex)[0], reverse = rev && !rev->empty() && (*rev)[0];
+    const size_t stride = Strides(xl)[axis], dim = xl[axis];
+    for (size_t k = 0; k < n_out; ++k) {
+      if ((k / stride) % dim != 0) continue;  // one scan per line, started at its first element
+      float sum = 0.f;
+      for (size_t i = 0; i < dim; ++i) {
+        const size_t at = k + (reverse ? dim - 1 - i : i) * stride;
+        if (exclusive) (*out)[at] = sum;
+        sum += x[at];
+        if (!exclusive) (*out)[at] = sum;
+      }
+    }
+  } else if (op == "argmax" || op == "argmin") {  // the first extreme index along the axis
+    const size_t axis = static_cast<size_t>(Normalize((*Attr(a, "axis"))[0], rank));
+    const size_t stride = Strides(xl)[axis], dim = xl[axis];
+    for (size_t k = 0; k < n_out; ++k) {
+      const size_t base = (k / stride) * stride * dim + k % stride;
+      size_t best = 0;
+      for (size_t i = 1; i < dim; ++i) {
+        const float v = x[base + i * stride], b = x[base + best * stride];
+        if (op == "argmax" ? v > b : v < b) best = i;
+      }
+      (*out)[k] = static_cast<float>(best);
+    }
+  } else if (op == "reduce_min" || op == "reduce_max") {
+    const bool is_min = op == "reduce_min";
+    out->assign(n_out, is_min ? INFINITY : -INFINITY);
+    const std::vector<size_t> xs = Strides(xl), os_strides = Strides(os.lens);
+    for (size_t k = 0; k < x.size(); ++k) {
+      size_t idx = 0;
+      for (size_t d = 0; d < rank; ++d) {
+        if (os.lens[d] != 1 || xl[d] == 1) idx += ((k / xs[d]) % xl[d]) * os_strides[d];
+      }
+      (*out)[idx] = is_min ? std::fmin((*out)[idx], x[k]) : std::fmax((*out)[idx], x[k]);
+    }
+  } else if ((op == "convolution" && rank == 5) || op == "convolution_backwards") {
+    ConvNd(op == "convolution_backwards", a, *is[0], x, *is[1], *iv[1], os, out);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 bool InferShape(const std::string& op, const Attrs& a, const std::vector<const Shape*>& in, Shape* out) {
+  if (const int known = InferCoverage(op, a, in, out); known >= 0) return known == 1;
   const size_t n = in.size();
   *out = *in[0];
   if ((IsUnary(op) && n == 1) || (op == "contiguous" && n == 1)) return true;
@@ -412,14 +642,50 @@ bool InferShape(const std::string& op, const Attrs& a, const std::vector<const S
     }
     return true;
   }
+  if (op == "convert" && n == 1) {
+    const auto* t = Attr(a, "target_type");
+    if (!t || t->empty() || TypeSize(static_cast<int>((*t)[0]) + kTypeBool) == 0) return false;
+    out->type = static_cast<int>((*t)[0]) + kTypeBool;
+    return true;
+  }
+  if ((op == "quantizelinear" || op == "dequantizelinear") && n == 3) {
+    if (in[1]->lens != lens || in[2]->lens != lens) return false;
+    if (op == "quantizelinear") {
+      if (in[1]->type != in[0]->type) return false;
+      out->type = in[2]->type;
+    } else {
+      if (in[2]->type != in[0]->type) return false;
+      out->type = in[1]->type;
+    }
+    return true;
+  }
+  if (op == "unpack_int4" && n == 1) {
+    const auto* ax = Attr(a, "axis");
+    const int64_t axis = ax && !ax->empty() ? Normalize((*ax)[0], rank) : -1;
+    if (axis < 0 || axis >= static_cast<int64_t>(rank) || (in[0]->type != 6 && in[0]->type != 7)) return false;
+    out->lens[static_cast<size_t>(axis)] *= 2;
+    return true;
+  }
+  if (op == "gather" && n == 2) {
+    const auto* ax = Attr(a, "axis");
+    const int64_t axis = ax && !ax->empty() ? Normalize((*ax)[0], rank) : -1;
+    if (axis < 0 || axis >= static_cast<int64_t>(rank) || (in[1]->type != kTypeInt32 && in[1]->type != 11)) return false;
+    out->lens.assign(lens.begin(), lens.begin() + axis);
+    out->lens.insert(out->lens.end(), in[1]->lens.begin(), in[1]->lens.end());
+    out->lens.insert(out->lens.end(), lens.begin() + axis + 1, lens.end());
+    return true;
+  }
   return false;
 }
+
+float Representable(int type, float v);
 
 // Reference kernels on dense row-major data; `out` has the inferred shape.
 void EvalOp(const std::string& op, const Attrs& a, const std::vector<const Shape*>& is,
             const std::vector<const Vec*>& iv, const Shape& os, Vec* out) {
   const size_t n_out = os.elements();
   out->assign(n_out, 0.f);
+  if (EvalCoverage(op, a, is, iv, os, out)) return;
   const Vec& x = *iv[0];
   const std::vector<size_t>& xl = is[0]->lens;
   const size_t rank = xl.size();
@@ -535,6 +801,9 @@ void EvalOp(const std::string& op, const Attrs& a, const std::vector<const Shape
     }
   } else if (op == "pad") {
     const auto& pads = *Attr(a, "pads");
+    if (const auto* value = Attr(a, "value"); value && !value->empty()) {
+      out->assign(n_out, static_cast<float>((*value)[0]));  // integer padding values only
+    }
     const std::vector<size_t> xs = Strides(xl), os_strides = Strides(os.lens);
     for (size_t k = 0; k < x.size(); ++k) {
       size_t idx = 0;
@@ -587,32 +856,165 @@ void EvalOp(const std::string& op, const Attrs& a, const std::vector<const Shape
     if (op == "reduce_mean") {
       for (float& v : *out) v /= static_cast<float>(count);
     }
+  } else if (op == "convert") {
+    for (size_t k = 0; k < n_out; ++k) (*out)[k] = Representable(os.type, x[k]);
+  } else if (op == "quantizelinear") {
+    // Halves round to even, then saturate to the result type.
+    double lo = 0, hi = 0;
+    switch (os.type) {
+      case 6: lo = 0, hi = 255; break;
+      case 7: lo = -128, hi = 127; break;
+      case 8: lo = 0, hi = 65535; break;
+      case 9: lo = -32768, hi = 32767; break;
+      default: lo = -2147483648.0, hi = 2147483647.0; break;
+    }
+    for (size_t k = 0; k < n_out; ++k) {
+      const double q = std::nearbyint(static_cast<double>(x[k]) / (*iv[1])[k]) + (*iv[2])[k];
+      (*out)[k] = static_cast<float>(std::min(hi, std::max(lo, q)));
+    }
+  } else if (op == "dequantizelinear") {
+    for (size_t k = 0; k < n_out; ++k) {
+      (*out)[k] = Representable(os.type, (x[k] - (*iv[2])[k]) * (*iv[1])[k]);
+    }
+  } else if (op == "unpack_int4") {
+    // Two values per byte along `axis`, the low nibble first; int8 nibbles are sign-extended.
+    const size_t axis = static_cast<size_t>(Normalize((*Attr(a, "axis"))[0], rank));
+    const std::vector<size_t> xs = Strides(xl), os_strides = Strides(os.lens);
+    for (size_t k = 0; k < x.size(); ++k) {
+      const int byte = static_cast<int>(x[k]) & 0xff;
+      int low = byte & 0xf, high = byte >> 4;
+      if (is[0]->type == 7) {
+        low = low >= 8 ? low - 16 : low;
+        high = high >= 8 ? high - 16 : high;
+      }
+      size_t idx = 0;
+      for (size_t d = 0; d < rank; ++d) {
+        const size_t coord = (k / xs[d]) % xl[d];
+        idx += (d == axis ? 2 * coord : coord) * os_strides[d];
+      }
+      (*out)[idx] = static_cast<float>(low);
+      (*out)[idx + os_strides[axis]] = static_cast<float>(high);
+    }
+  } else if (op == "gather") {
+    const size_t axis = static_cast<size_t>(Normalize((*Attr(a, "axis"))[0], rank));
+    const Vec& indices = *iv[1];
+    size_t outer = 1, inner = 1;
+    for (size_t d = 0; d < axis; ++d) outer *= xl[d];
+    for (size_t d = axis + 1; d < rank; ++d) inner *= xl[d];
+    const size_t m = indices.size(), dim = xl[axis];
+    for (size_t o = 0; o < outer; ++o)
+      for (size_t i = 0; i < m; ++i) {
+        int64_t at = static_cast<int64_t>(indices[i]);
+        if (at < 0) at += static_cast<int64_t>(dim);
+        if (at < 0 || at >= static_cast<int64_t>(dim)) continue;
+        for (size_t t = 0; t < inner; ++t) {
+          (*out)[(o * m + i) * inner + t] = x[(o * dim + static_cast<size_t>(at)) * inner + t];
+        }
+      }
   }
 }
 
-// Element data in the program's type <-> the float vectors the reference kernels use.
+// Element data in the program's type <-> the float vectors the reference kernels use. Integers
+// wrap like a C++ conversion; fp16 and bf16 round to nearest even. fp8 is not evaluated.
+bool LoadValue(int type, const char* src, float* v) {
+  auto get = [&](auto x) {
+    std::memcpy(&x, src, sizeof(x));
+    *v = static_cast<float>(x);
+    return true;
+  };
+  switch (type) {
+    case kTypeBool: *v = *src != 0; return true;
+    case 3: {
+      uint16_t h;
+      std::memcpy(&h, src, 2);
+      const int e = (h >> 10) & 0x1f, m = h & 0x3ff;
+      const float a = e == 0 ? std::ldexp(static_cast<float>(m), -24)
+                      : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(static_cast<float>(m | 0x400), e - 25);
+      *v = (h & 0x8000) ? -a : a;
+      return true;
+    }
+    case kTypeFloat: return get(float());
+    case 5: return get(double());
+    case 6: return get(uint8_t());
+    case 7: return get(int8_t());
+    case 8: return get(uint16_t());
+    case 9: return get(int16_t());
+    case kTypeInt32: return get(int32_t());
+    case 11: return get(int64_t());
+    case 12: return get(uint32_t());
+    case 13: return get(uint64_t());
+    case 17: {
+      uint16_t h;
+      std::memcpy(&h, src, 2);
+      const uint32_t bits = static_cast<uint32_t>(h) << 16;
+      std::memcpy(v, &bits, 4);
+      return true;
+    }
+    default: return false;
+  }
+}
+
+bool StoreValue(int type, float v, char* dst) {
+  auto put = [&](auto x) {
+    std::memcpy(dst, &x, sizeof(x));
+    return true;
+  };
+  auto wrap = [&](auto x) { return put(static_cast<decltype(x)>(static_cast<int64_t>(v))); };
+  switch (type) {
+    case kTypeBool: return put(static_cast<uint8_t>(v != 0));
+    case 3: {
+      const uint16_t sign = std::signbit(v) ? 0x8000 : 0;
+      const float a = std::fabs(v);
+      if (std::isnan(a)) return put(static_cast<uint16_t>(sign | 0x7e00));
+      int e = 0;
+      std::frexp(a, &e);
+      const float ulp = std::ldexp(1.f, std::max(e - 11, -24));
+      const float r = std::nearbyint(a / ulp) * ulp;  // exact in fp16 (or a power of two)
+      if (r >= 65520.f) return put(static_cast<uint16_t>(sign | 0x7c00));
+      if (r < std::ldexp(1.f, -14)) return put(static_cast<uint16_t>(sign | static_cast<uint16_t>(r / std::ldexp(1.f, -24))));
+      std::frexp(r, &e);
+      const uint32_t mant = static_cast<uint32_t>(r / std::ldexp(1.f, e - 11)) - 1024;
+      return put(static_cast<uint16_t>(sign | ((e + 14) << 10) | mant));
+    }
+    case kTypeFloat: return put(v);
+    case 5: return put(static_cast<double>(v));
+    case 6: return wrap(uint8_t());
+    case 7: return wrap(int8_t());
+    case 8: return wrap(uint16_t());
+    case 9: return wrap(int16_t());
+    case kTypeInt32: return wrap(int32_t());
+    case 11: return wrap(int64_t());
+    case 12: return wrap(uint32_t());
+    case 13: return put(static_cast<uint64_t>(v));
+    case 17: {
+      uint32_t bits;
+      std::memcpy(&bits, &v, 4);
+      bits += 0x7fff + ((bits >> 16) & 1);
+      return put(static_cast<uint16_t>(bits >> 16));
+    }
+    default: return false;
+  }
+}
+
+// `v` after a round trip through `type`.
+float Representable(int type, float v) {
+  char buf[8];
+  float r = v;
+  return StoreValue(type, v, buf) && LoadValue(type, buf, &r) ? r : v;
+}
+
 bool LoadValues(int type, const void* src, size_t n, Vec* out) {
   out->resize(n);
-  if (type == kTypeFloat) {
-    std::memcpy(out->data(), src, n * sizeof(float));
-  } else if (type == kTypeInt32) {
-    const auto* ints = static_cast<const int32_t*>(src);
-    for (size_t k = 0; k < n; ++k) (*out)[k] = static_cast<float>(ints[k]);
-  } else {
-    return false;
+  const size_t size = TypeSize(type);
+  for (size_t k = 0; k < n; ++k) {
+    if (!LoadValue(type, static_cast<const char*>(src) + k * size, &(*out)[k])) return false;
   }
   return true;
 }
 
 void StoreValues(int type, const Vec& values, char* dst) {
-  if (type == kTypeInt32) {
-    for (size_t k = 0; k < values.size(); ++k) {
-      const int32_t v = static_cast<int32_t>(values[k]);
-      std::memcpy(dst + k * sizeof(v), &v, sizeof(v));
-    }
-  } else {
-    std::memcpy(dst, values.data(), values.size() * sizeof(float));
-  }
+  const size_t size = TypeSize(type);
+  for (size_t k = 0; k < values.size(); ++k) StoreValue(type, values[k], dst + k * size);
 }
 
 int Evaluate(const Program& p, const ParamMap& params, ArgList* out) {

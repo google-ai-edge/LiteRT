@@ -18,10 +18,13 @@ using CHandle = const void*;
 
 constexpr int kSuccess = 0;  // migraphx_status_success
 
-// migraphx_shape_datatype_t values shift between releases, so they are probed at load time.
+// migraphx_shape_datatype_t values shift between releases, so they are probed at load time. -1
+// marks a type the loaded release does not have (the fp8 and bf16 types are newer).
 struct TypeMap {
   int k_bool = -1, k_half = -1, k_float = -1, k_int8 = -1, k_uint8 = -1, k_int32 = -1,
       k_int64 = -1;
+  int k_double = -1, k_uint16 = -1, k_int16 = -1, k_uint32 = -1, k_uint64 = -1,
+      k_fp8e4m3fn = -1, k_fp8e5m2 = -1, k_bf16 = -1;
 };
 
 #define AMD_MGX_API(X)                                                                     \
