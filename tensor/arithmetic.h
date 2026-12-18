@@ -2289,6 +2289,63 @@ auto StableHLOComposite(std::string name, Lambda&& decomposition,
                             remaining_inputs...);
 }
 
+// Runtime-arity overload of `StableHLOComposite`, for callers whose operand
+// count and decomposition are only known at runtime (e.g. Python bindings).
+//
+// `decomposition` is called once with a fresh clone of each input and must
+// return the decomposition outputs built from those clones and constants.
+template <class... Mixins, typename Lambda>
+std::vector<Tensor<Mixins...>> StableHLOComposite(
+    StableHLOCompositeOptions options, Lambda&& decomposition,
+    absl::Span<Tensor<Mixins...>> inputs,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  for (const Tensor<Mixins...>& input : inputs) {
+    if (!input.GetStatus().ok()) {
+      return {Tensor<Mixins...>(graph::ErrorTensor(input.GetStatus()))};
+    }
+  }
+
+  auto op = std::make_shared<graph::StableHLOCompositeOperation>();
+  RegisterMixins<Mixins...>(op);
+  op->name = std::move(options.name);
+  op->composite_attributes = std::move(options.composite_attributes);
+  op->version = options.version;
+
+  std::vector<Tensor<Mixins...>> decomposition_inputs;
+  decomposition_inputs.reserve(inputs.size());
+  op->decomposition_inputs.reserve(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    Tensor<Mixins...> clone = internal::CloneStableHLOCompositeInput(inputs[i]);
+    GetInfo(clone.GetRaw())->name =
+        absl::StrCat(op->name, "/decomposition_input_", i);
+    op->decomposition_inputs.push_back(clone.GetRaw());
+    decomposition_inputs.push_back(std::move(clone));
+  }
+  std::vector<Tensor<Mixins...>> decomposition_outputs =
+      std::forward<Lambda>(decomposition)(decomposition_inputs);
+  for (const Tensor<Mixins...>& output : decomposition_outputs) {
+    if (!output.GetStatus().ok()) {
+      return std::vector<Tensor<Mixins...>>(
+          decomposition_outputs.size(),
+          Tensor<Mixins...>(graph::ErrorTensor(output.GetStatus())));
+    }
+  }
+  op->decomposition_outputs.reserve(decomposition_outputs.size());
+  for (const Tensor<Mixins...>& output : decomposition_outputs) {
+    op->decomposition_outputs.push_back(output.GetRaw());
+  }
+
+  AddInputs(op, inputs);
+  std::vector<Tensor<Mixins...>> outputs;
+  outputs.reserve(decomposition_outputs.size());
+  for (const Tensor<Mixins...>& traced : decomposition_outputs) {
+    outputs.push_back(internal::CreateStableHLOCompositeOutputLike<Mixins...>(
+        traced, op, loc));
+  }
+  graph::OpDebugger::DebugOp(*op);
+  return outputs;
+}
+
 template <class... Mixins>
 std::vector<Tensor<Mixins...>> TopK(
     Tensor<Mixins...> input, Tensor<Mixins...> k,

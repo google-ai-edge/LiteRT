@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensor/arithmetic.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/arithmetic_graph.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
@@ -40,6 +42,7 @@ using ::litert::tensor::IsOk;
 using ::litert::tensor::IsOkAndHolds;
 using ::testing::Contains;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::Not;
 using ::testing::UnorderedElementsAre;
 
@@ -124,6 +127,110 @@ TEST(ArithmeticTest,
       GetInfo(decomposition_output_handle));
   EXPECT_EQ(output_info.type, decomposition_output_info.type);
   EXPECT_EQ(output_info.shape, decomposition_output_info.shape);
+}
+
+TEST(ArithmeticTest, StableHLOCompositeSpanTracesMultiOutputDecomposition) {
+  Tensor a({.name = "a", .type = Type::kFP32, .shape = {2, 4}});
+  Tensor b({.name = "b", .type = Type::kFP32, .shape = {2, 4}});
+  std::vector<Tensor<>> inputs = {a, b};
+  const std::vector<uint8_t> kAttrs = {1, 2, 3};
+
+  std::vector<Tensor<>> outputs = StableHLOComposite(
+      StableHLOCompositeOptions{
+          .name = "test.add_sub",
+          .composite_attributes = kAttrs,
+          .version = 2,
+      },
+      [](const std::vector<Tensor<>>& clones) {
+        return std::vector<Tensor<>>{Add(clones[0], clones[1]),
+                                     Sub(clones[0], clones[1])};
+      },
+      absl::MakeSpan(inputs));
+
+  ASSERT_EQ(outputs.size(), 2);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::shared_ptr composite_op,
+                                  GetProducer(outputs[0]));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::shared_ptr second_op,
+                                  GetProducer(outputs[1]));
+  EXPECT_EQ(composite_op, second_op);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      graph::StableHLOCompositeOperation & composite,
+      composite_op->As<graph::StableHLOCompositeOperation>());
+  EXPECT_EQ(composite.name, "test.add_sub");
+  EXPECT_EQ(composite.composite_attributes, kAttrs);
+  EXPECT_EQ(composite.version, 2);
+  ASSERT_EQ(composite.inputs.size(), 2);
+  EXPECT_TRUE(composite.inputs[0] == a.GetRaw());
+  EXPECT_TRUE(composite.inputs[1] == b.GetRaw());
+  ASSERT_EQ(composite.decomposition_inputs.size(), 2);
+  ASSERT_EQ(composite.decomposition_outputs.size(), 2);
+  EXPECT_FALSE(composite.decomposition_inputs[0] == a.GetRaw());
+  EXPECT_FALSE(composite.decomposition_inputs[1] == b.GetRaw());
+  EXPECT_EQ(composite.decomposition_inputs[0].group->producer, nullptr);
+  EXPECT_EQ(composite.decomposition_inputs[1].group->producer, nullptr);
+  TensorHandle decomp_in0(composite.decomposition_inputs[0]);
+  TensorHandle decomp_in1(composite.decomposition_inputs[1]);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& in0_info,
+                                  GetInfo(decomp_in0));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& in1_info,
+                                  GetInfo(decomp_in1));
+  EXPECT_EQ(in0_info.name, "test.add_sub/decomposition_input_0");
+  EXPECT_EQ(in1_info.name, "test.add_sub/decomposition_input_1");
+
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    TensorHandle decomp_handle(composite.decomposition_outputs[i]);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& out_info,
+                                    GetInfo(outputs[i]));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& decomp_info,
+                                    GetInfo(decomp_handle));
+    EXPECT_EQ(out_info.type, decomp_info.type);
+    EXPECT_EQ(out_info.shape, decomp_info.shape);
+  }
+}
+
+TEST(ArithmeticTest, StableHLOCompositeSpanPropagatesErrorInput) {
+  Tensor<> good({.name = "a", .type = Type::kFP32, .shape = {2, 4}});
+  Tensor<> bad(graph::ErrorTensor(absl::InvalidArgumentError("bad input")));
+  std::vector<Tensor<>> inputs = {good, bad};
+  bool called = false;
+
+  std::vector<Tensor<>> outputs = StableHLOComposite(
+      StableHLOCompositeOptions{.name = "test.err_in"},
+      [&called](const std::vector<Tensor<>>& clones) {
+        called = true;
+        return clones;
+      },
+      absl::MakeSpan(inputs));
+
+  EXPECT_FALSE(called);
+  ASSERT_EQ(outputs.size(), 1);
+  EXPECT_EQ(outputs[0].GetStatus().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(outputs[0].GetStatus().message(), HasSubstr("bad input"));
+}
+
+TEST(ArithmeticTest, StableHLOCompositeSpanPropagatesErrorDecompositionOutput) {
+  Tensor<> a({.name = "a", .type = Type::kFP32, .shape = {2, 4}});
+  std::vector<Tensor<>> inputs = {a};
+
+  std::vector<Tensor<>> outputs = StableHLOComposite(
+      StableHLOCompositeOptions{.name = "test.err_out"},
+      [](const std::vector<Tensor<>>& clones) {
+        return std::vector<Tensor<>>{
+            Add(clones[0], clones[0]),
+            Tensor<>(graph::ErrorTensor(
+                absl::FailedPreconditionError("bad decomp"))),
+        };
+      },
+      absl::MakeSpan(inputs));
+
+  ASSERT_EQ(outputs.size(), 2);
+  for (const Tensor<>& output : outputs) {
+    EXPECT_EQ(output.GetStatus().code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_THAT(output.GetStatus().message(), HasSubstr("bad decomp"));
+  }
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& info,
+                                  graph::GetInfo(a.GetRaw()));
+  EXPECT_TRUE(info.consumers.empty());
 }
 
 void IsAUnaryElementwiseOp(absl::string_view op_name, TensorHandle in,
