@@ -509,7 +509,9 @@ absl::StatusOr<bool> RemoveRedundantQdqs(Adapter& adapter) {
 
     if (IsValuePreservingUnaryLayoutOp(op_type)) {
       if (auto it = known_grid.find(in_id); it != known_grid.end()) {
-        known_grid[out_id] = it->second;
+        // Copy first: inserting `out_id` may rehash and invalidate `it`.
+        const QuantGrid grid = it->second;
+        known_grid[out_id] = grid;
       }
     }
   }
