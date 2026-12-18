@@ -29,6 +29,7 @@ boundaries (`LayoutClass.OPAQUE`).
 """
 
 from collections.abc import Mapping, Sequence
+import math
 
 import numpy as np
 
@@ -179,6 +180,55 @@ def _check_transposed_quantization(
     )
 
 
+def _simplify_high_rank_transpose(
+    shape: tuple[int, ...], perm: list[int]
+) -> tuple[tuple[int, ...], list[int]]:
+  """Reduces a rank>4 transpose by dropping unit axes and merging runs."""
+  kept_axes = [axis for axis, dim in enumerate(shape) if dim != 1]
+  if not kept_axes:
+    return (), []
+  axis_to_kept = {axis: idx for idx, axis in enumerate(kept_axes)}
+  kept_shape = [shape[axis] for axis in kept_axes]
+  kept_perm = [axis_to_kept[axis] for axis in perm if shape[axis] != 1]
+  # Group consecutive axes that stay consecutive in `kept_perm`.
+  runs: list[list[int]] = [[kept_perm[0]]]
+  for axis in kept_perm[1:]:
+    if axis == runs[-1][-1] + 1:
+      runs[-1].append(axis)
+    else:
+      runs.append([axis])
+  sorted_runs = sorted(runs, key=lambda run: run[0])
+  run_id = {run[0]: idx for idx, run in enumerate(sorted_runs)}
+  merged_shape = tuple(
+      math.prod(kept_shape[axis] for axis in run) for run in sorted_runs
+  )
+  merged_perm = [run_id[run[0]] for run in runs]
+  return merged_shape, merged_perm
+
+
+def _simplify_high_rank_slice(
+    shape: tuple[int, ...], begin: np.ndarray, end: np.ndarray
+) -> tuple[tuple[int, ...], list[int], list[int]]:
+  """Reduces a rank>4 slice by dropping unit axes and merging full runs."""
+  merged_shape: list[int] = []
+  merged_begin: list[int] = []
+  merged_end: list[int] = []
+  prev_full = False
+  for dim, begin_idx, end_idx in zip(shape, begin.tolist(), end.tolist()):
+    is_full = begin_idx == 0 and end_idx == dim
+    if dim == 1 and is_full:
+      continue
+    if is_full and prev_full:
+      merged_shape[-1] *= dim
+      merged_end[-1] *= dim
+    else:
+      merged_shape.append(dim)
+      merged_begin.append(begin_idx)
+      merged_end.append(end_idx)
+      prev_full = is_full
+  return tuple(merged_shape), merged_begin, merged_end
+
+
 def translate_transpose(ctx: LoweringContext, op: ir.Op) -> Value:
   """TRANSPOSE by a constant permutation, of any element type.
 
@@ -207,11 +257,27 @@ def translate_transpose(ctx: LoweringContext, op: ir.Op) -> Value:
     raise ValueError(
         f"TRANSPOSE: {perm} is not a permutation of the {rank} input axes."
     )
-  if common.is_quantized_storage(x) or common.is_quantized_storage(out):
+  quantized = common.is_quantized_storage(x) or common.is_quantized_storage(out)
+  if quantized:
     _check_transposed_quantization(x, out, perm)
   value = ctx.value(x)
   if perm == list(range(rank)):
     return value
+  if rank > 4 and not quantized:
+    in_shape = common.shape(x)
+    if all(dim > 0 for dim in in_shape):
+      target_shape = tuple(in_shape[axis] for axis in perm)
+      merged_shape, merged_perm = _simplify_high_rank_transpose(in_shape, perm)
+      if not merged_shape or merged_perm == list(range(len(merged_shape))):
+        return common.reshape(value, target_shape)
+      if (rank > 5 or in_shape[0] != 1 or target_shape[0] != 1) and len(
+          merged_shape
+      ) <= 4:
+        reshaped = common.reshape(value, merged_shape)
+        transposed = ca.transpose(
+            reshaped, np.array(merged_perm, dtype=np.uint32)
+        )
+        return common.reshape(transposed, target_shape)
   return ca.transpose(value, np.array(perm, dtype=np.uint32))
 
 
@@ -236,7 +302,8 @@ def translate_slice(ctx: LoweringContext, op: ir.Op) -> Value:
         f"SLICE: begin and size must have one entry per input axis ({rank}),"
         f" got {begin.size} and {size.size}."
     )
-  shape = np.array(common.shape(x), dtype=np.int64)
+  in_shape = common.shape(x)
+  shape = np.array(in_shape, dtype=np.int64)
   end = np.where(size == -1, shape, begin + size)
   if (
       np.any(begin < 0)
@@ -248,6 +315,35 @@ def translate_slice(ctx: LoweringContext, op: ir.Op) -> Value:
         f"SLICE: begin {begin.tolist()} and size {size.tolist()} are out of"
         f" range for shape {shape.tolist()}."
     )
+  target_shape = tuple(
+      int(end_idx - begin_idx)
+      for begin_idx, end_idx in zip(begin.tolist(), end.tolist())
+  )
+  if (
+      rank > 4
+      and (rank > 5 or in_shape[0] != 1 or target_shape[0] != 1)
+      and all(dim > 0 for dim in in_shape)
+      and bool(np.all(end > begin))
+  ):
+    merged_shape, merged_begin, merged_end = _simplify_high_rank_slice(
+        in_shape, begin, end
+    )
+    if len(merged_shape) <= 4:
+      if not merged_shape or all(
+          begin_idx == 0 and end_idx == dim
+          for dim, begin_idx, end_idx in zip(
+              merged_shape, merged_begin, merged_end
+          )
+      ):
+        return ctx.value(x)
+      reshaped = common.reshape(ctx.value(x), merged_shape)
+      sliced = ca.slice_(
+          reshaped,
+          common.int32_vector(merged_begin),
+          common.int32_vector(merged_end),
+          common.int32_vector(np.ones(len(merged_shape), dtype=np.int64)),
+      )
+      return common.reshape(sliced, target_shape)
   return ca.slice_(
       ctx.value(x),
       common.int32_vector(begin),

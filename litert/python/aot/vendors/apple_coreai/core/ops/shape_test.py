@@ -190,6 +190,46 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
           np.int32,
       ),
       ("identity", (1, 2, 3, 4), [0, 1, 2, 3], ElementType.FLOAT32, np.float32),
+      # Rank-5 with dim 0 permuted (e.g. timm ViT QKV): drops unit axis -> 4D.
+      (
+          "rank5_qkv_dim0_permuted",
+          (1, 5, 3, 2, 4),
+          [2, 0, 3, 1, 4],
+          ElementType.FLOAT32,
+          np.float32,
+      ),
+      # Rank-5 with unit axes reducing to a pure reshape (shape-changing).
+      (
+          "rank5_unit_only_move_reshape",
+          (1, 3, 1, 2, 4),
+          [1, 0, 2, 3, 4],
+          ElementType.FLOAT32,
+          np.float32,
+      ),
+      # Rank-5 with unit axes reducing to an identity no-op.
+      (
+          "rank5_unit_only_move",
+          (1, 3, 1, 2, 4),
+          [2, 1, 0, 3, 4],
+          ElementType.FLOAT32,
+          np.float32,
+      ),
+      # Rank-5 native ANE [1, ...] layout (preserved directly in 5D).
+      (
+          "rank5_native_batch1",
+          (1, 4, 5, 2, 3),
+          [0, 1, 3, 2, 4],
+          ElementType.FLOAT32,
+          np.float32,
+      ),
+      # Rank-6 window transpose with consecutive trailing axes -> 4D.
+      (
+          "rank6_window_coalesced",
+          (1, 2, 3, 2, 3, 4),
+          [0, 1, 3, 2, 4, 5],
+          ElementType.FLOAT32,
+          np.float32,
+      ),
   )
   def test_transpose(self, shape, perm, element_type, dtype):
     x = _values(shape, dtype)
@@ -318,6 +358,98 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
         infer_shapes=False,
     )
 
+  @parameterized.named_parameters(
+      (
+          "rank5_qkv_dim0_permuted",
+          (1, 5, 3, 2, 4),
+          [2, 0, 3, 1, 4],
+          True,
+          True,
+          "tensor<5x6x4xf32>",
+      ),
+      (
+          "rank6_window_coalesced",
+          (1, 2, 3, 2, 3, 4),
+          [0, 1, 3, 2, 4, 5],
+          True,
+          True,
+          "tensor<2x3x2x12xf32>",
+      ),
+      (
+          "rank5_native_batch1",
+          (1, 4, 5, 2, 3),
+          [0, 1, 3, 2, 4],
+          True,
+          False,
+          "tensor<1x4x5x2x3xf32>",
+      ),
+      (
+          "rank5_unit_only_move_noop",
+          (1, 3, 1, 2, 4),
+          [2, 1, 0, 3, 4],
+          False,
+          False,
+          None,
+      ),
+      (
+          "rank5_unit_only_move_reshape",
+          (1, 3, 1, 2, 4),
+          [1, 0, 2, 3, 4],
+          False,
+          True,
+          None,
+      ),
+  )
+  def test_transpose_high_rank_simplification_structure(
+      self,
+      shape,
+      perm,
+      expect_transpose,
+      expect_reshape,
+      expected_transpose_type,
+  ):
+    builder = ModelBuilder()
+    x = builder.add_input("x", shape)
+    perm_c = builder.add_constant("perm", np.array(perm, dtype=np.int32))
+    out_shape = tuple(shape[a] for a in perm)
+    y = builder.add_output("y", out_shape)
+    builder.add_operator("TRANSPOSE", [x, perm_c], [y])
+    compiled = self.compile_model(builder.to_bytes(), _REGISTRY)
+    self.assertEqual(
+        "coreai.transpose" in compiled.module_text, expect_transpose
+    )
+    self.assertEqual("coreai.reshape" in compiled.module_text, expect_reshape)
+    if expected_transpose_type is not None:
+      transpose_lines = [
+          line
+          for line in compiled.module_text.splitlines()
+          if "coreai.transpose" in line
+      ]
+      self.assertLen(transpose_lines, 1)
+      self.assertIn(expected_transpose_type, transpose_lines[0])
+
+  @parameterized.named_parameters(
+      ("scalar", ()),
+      ("wrong_5d", (1, 1, 1, 1, 1)),
+  )
+  def test_transpose_high_rank_rejects_mismatched_output_shape(
+      self, bad_out_shape
+  ):
+    builder = ModelBuilder()
+    x = builder.add_input("x", (1, 5, 3, 2, 4))
+    perm = builder.add_constant(
+        "perm", np.array([2, 0, 3, 1, 4], dtype=np.int32)
+    )
+    y = builder.add_output("y", bad_out_shape)
+    builder.add_operator("TRANSPOSE", [x, perm], [y])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        "shape",
+        infer_shapes=False,
+    )
+
   # ------------------------------------------------------------------- SLICE
 
   @parameterized.named_parameters(
@@ -347,6 +479,26 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
           ElementType.INT32,
           np.int32,
           np.int64,
+      ),
+      # Rank-5 QKV slice with dim 0 != 1 -> simplified to 2D slice.
+      (
+          "rank5_qkv_slice",
+          (3, 1, 2, 5, 4),
+          [1, 0, 0, 0, 0],
+          [1, 1, 2, 5, 4],
+          ElementType.FLOAT32,
+          np.float32,
+          np.int32,
+      ),
+      # Rank-6 slice reducing full unit/contiguous axes -> <=4D slice.
+      (
+          "rank6_slice_coalesced",
+          (1, 2, 4, 3, 2, 5),
+          [0, 0, 1, 0, 0, 0],
+          [1, 2, 2, 3, 2, 5],
+          ElementType.FLOAT32,
+          np.float32,
+          np.int32,
       ),
   )
   def test_slice(self, shape, begin, size, element_type, dtype, index_dtype):
@@ -378,6 +530,97 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
         _REGISTRY,
         ValueError,
         r"\(SLICE\) .* input 1 \(tensor 1 \('begin'\)\) must be a constant",
+        infer_shapes=False,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "rank5_qkv_slice",
+          (3, 1, 2, 5, 4),
+          [1, 0, 0, 0, 0],
+          [1, 1, 2, 5, 4],
+          True,
+          True,
+          "tensor<3x40xf32>",
+      ),
+      (
+          "rank6_slice_coalesced",
+          (1, 2, 4, 3, 2, 5),
+          [0, 0, 1, 0, 0, 0],
+          [1, 2, 2, 3, 2, 5],
+          True,
+          True,
+          "tensor<2x4x30xf32>",
+      ),
+      (
+          "rank5_native_batch1",
+          (1, 4, 5, 2, 3),
+          [0, 1, 0, 0, 0],
+          [1, 2, 5, 2, 3],
+          True,
+          False,
+          "tensor<1x4x5x2x3xf32>",
+      ),
+      (
+          "rank5_full_slice_noop",
+          (3, 1, 2, 5, 4),
+          [0, 0, 0, 0, 0],
+          [-1, -1, -1, -1, -1],
+          False,
+          False,
+          None,
+      ),
+  )
+  def test_slice_high_rank_simplification_structure(
+      self,
+      shape,
+      begin,
+      size,
+      expect_slice,
+      expect_reshape,
+      expected_slice_type,
+  ):
+    builder = ModelBuilder()
+    x = builder.add_input("x", shape)
+    begin_c = builder.add_constant("begin", np.array(begin, dtype=np.int32))
+    size_c = builder.add_constant("size", np.array(size, dtype=np.int32))
+    out_shape = tuple(
+        d - b if s == -1 else s for d, b, s in zip(shape, begin, size)
+    )
+    y = builder.add_output("y", out_shape)
+    builder.add_operator("SLICE", [x, begin_c, size_c], [y])
+    compiled = self.compile_model(builder.to_bytes(), _REGISTRY)
+    self.assertEqual("coreai.slice" in compiled.module_text, expect_slice)
+    self.assertEqual("coreai.reshape" in compiled.module_text, expect_reshape)
+    if expected_slice_type is not None:
+      slice_lines = [
+          line
+          for line in compiled.module_text.splitlines()
+          if "coreai.slice" in line
+      ]
+      self.assertLen(slice_lines, 1)
+      self.assertIn(expected_slice_type, slice_lines[0])
+
+  @parameterized.named_parameters(
+      ("scalar", ()),
+      ("wrong_5d", (1, 1, 1, 1, 1)),
+  )
+  def test_slice_high_rank_rejects_mismatched_output_shape(self, bad_out_shape):
+    builder = ModelBuilder()
+    x = builder.add_input("x", (3, 1, 2, 5, 4))
+    begin = builder.add_constant(
+        "begin", np.array([1, 0, 0, 0, 0], dtype=np.int32)
+    )
+    size = builder.add_constant(
+        "size", np.array([1, 1, 2, 5, 4], dtype=np.int32)
+    )
+    y = builder.add_output("y", bad_out_shape)
+    builder.add_operator("SLICE", [x, begin, size], [y])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        "shape",
         infer_shapes=False,
     )
 
