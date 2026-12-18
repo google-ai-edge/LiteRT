@@ -4044,6 +4044,7 @@ int main(int argc, char** argv) {
   CaseMean(b, "mean last axis", {2, 3, 4}, {-1}, false, 112);
   CaseMean(b, "sum keep dims", {2, 3, 4}, {0, 2}, true, 113, true);
   CaseMean(b, "sum drop dims", {2, 3, 4, 5}, {1}, false, 114, true);
+  CaseMean(b, "sum to a scalar", {6}, {0}, false, 115, true);
   CaseTinyNetwork(b, 120);
   if (!cfg.using_mock) CaseHalf(b);   // the mock evaluates fp32 only
   if (!cfg.using_mock) CaseTyped(b);  // int32, int64 and bool, likewise

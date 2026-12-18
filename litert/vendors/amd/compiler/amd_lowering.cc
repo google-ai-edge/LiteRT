@@ -582,7 +582,12 @@ bool ReadQuant(const LiteRtCompilerContext* ctx, LiteRtTensor tensor, const Lite
   IntRange(type.element_type, &lo, &hi);
   for (size_t i = 0; i < q->scales.size(); ++i) {
     const double zp = static_cast<double>(q->zero_points[i]);
-    if (!std::isfinite(q->scales[i]) || q->scales[i] <= 0.f || zp < lo || zp > hi) return false;
+    // A block-wise weight has a zero scale where a whole block is zero (unused vocabulary rows).
+    const bool zero_ok = q->block > 0;
+    if (!std::isfinite(q->scales[i]) || q->scales[i] < 0.f || (q->scales[i] == 0.f && !zero_ok) || zp < lo ||
+        zp > hi) {
+      return false;
+    }
   }
   return true;
 }
@@ -1083,7 +1088,8 @@ bool PlanReduce(const LiteRtCompilerContext* ctx, LiteRtOp op, LiteRtOpCode code
     default: p->mgx_op = "reduce_prod"; break;
   }
   Dims axes, expected;
-  if (!LoadTensors(ctx, op, 2, 2, 1, false, p, mask) || !ReadInts(ctx, p->inputs[1], &axes) ||
+  // A full reduction without keep_dims gives a scalar, which the lowering holds as shape [1].
+  if (!LoadTensors(ctx, op, 2, 2, 1, true, p, mask) || !ReadInts(ctx, p->inputs[1], &axes) ||
       !keep_option) {
     return false;
   }
@@ -1091,7 +1097,8 @@ bool PlanReduce(const LiteRtCompilerContext* ctx, LiteRtOp op, LiteRtOpCode code
   if (!ReduceDims(p->in[0], keep, &axes, &expected)) return false;
   p->axes = axes;
   p->keep_dims = keep;
-  return !expected.empty() && p->out == expected;
+  if (expected.empty()) return p->out == Dims{1};
+  return p->out == expected;
 }
 
 bool PlanTranspose(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
