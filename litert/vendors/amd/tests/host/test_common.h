@@ -266,7 +266,20 @@ inline LiteRtStatus RunDispatch(const LiteRtDispatchInterface_V1* d,
           for (size_t k = 0; k < elements; ++k) outputs->back()[k] = HalfToFloat(h[k]);
           continue;
         }
-        const float* p = static_cast<const float*>(fake::BufferData(out_io[i].buffer));
+        // Integer and bool outputs are reported by value, so that tests compare them as floats.
+        const void* raw = fake::BufferData(out_io[i].buffer);
+        auto convert = [&](auto* typed) {
+          outputs->emplace_back(elements);
+          for (size_t k = 0; k < elements; ++k) outputs->back()[k] = static_cast<float>(typed[k]);
+        };
+        switch (out_types[i].element_type) {
+          case kLiteRtElementTypeInt32: convert(static_cast<const int32_t*>(raw)); continue;
+          case kLiteRtElementTypeInt64: convert(static_cast<const int64_t*>(raw)); continue;
+          case kLiteRtElementTypeBool:
+          case kLiteRtElementTypeUInt8: convert(static_cast<const uint8_t*>(raw)); continue;
+          default: break;
+        }
+        const float* p = static_cast<const float*>(raw);
         outputs->emplace_back(p, p + elements);
       }
     }
@@ -295,7 +308,7 @@ inline LiteRtStatus RunDispatch(const LiteRtDispatchInterface_V1* d,
 //
 //   t0 = add(x0, x1)         \  partition A (AMD)
 //   t1 = mul(t0, c)          /
-//   t2 = cos(t1)                not supported -> stays on the host (CPU fallback)
+//   t2 = square(t1)             not supported -> stays on the host (CPU fallback)
 //   t3 = sub(t2, x1)         \  partition B (AMD)
 //   t4 = relu(t3)            /
 
@@ -325,7 +338,7 @@ inline std::unique_ptr<TestModel> BuildTestModel() {
   LiteRtTensor t4 = fake::AddTensor(g, dims);
   m->add = fake::AddOp(g, kLiteRtOpCodeTflAdd, {m->x0, m->x1}, t0);
   m->mul = fake::AddOp(g, kLiteRtOpCodeTflMul, {t0, c}, t1);
-  m->cpu_op = fake::AddOp(g, kLiteRtOpCodeTflCos, {t1}, t2);
+  m->cpu_op = fake::AddOp(g, kLiteRtOpCodeTflSquare, {t1}, t2);
   m->sub = fake::AddOp(g, kLiteRtOpCodeTflSub, {t2, m->x1}, t3);
   m->relu = fake::AddOp(g, kLiteRtOpCodeTflRelu, {t3}, t4);
   g.inputs = {m->x0, m->x1};
@@ -333,9 +346,9 @@ inline std::unique_ptr<TestModel> BuildTestModel() {
   return m;
 }
 
-inline std::vector<float> HostCos(const std::vector<float>& x) {
+inline std::vector<float> HostSquare(const std::vector<float>& x) {
   std::vector<float> y(x.size());
-  for (size_t i = 0; i < x.size(); ++i) y[i] = std::cos(x[i]);
+  for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * x[i];
   return y;
 }
 
@@ -344,7 +357,7 @@ inline std::vector<float> ReferenceModel(const std::vector<float>& x0,
   const std::vector<float>& c = ConstantC();
   std::vector<float> t1(x0.size());
   for (size_t i = 0; i < x0.size(); ++i) t1[i] = (x0[i] + x1[i]) * c[i];
-  std::vector<float> t2 = HostCos(t1), t4(x0.size());
+  std::vector<float> t2 = HostSquare(t1), t4(x0.size());
   for (size_t i = 0; i < x0.size(); ++i) t4[i] = std::fmax(t2[i] - x1[i], 0.f);
   return t4;
 }
@@ -352,7 +365,7 @@ inline std::vector<float> ReferenceModel(const std::vector<float>& x0,
 inline std::vector<float> InputX0() { return {0.1f, -0.5f, 1.0f, 2.0f, -1.5f, 0.3f, 0.7f, -2.0f}; }
 inline std::vector<float> InputX1() { return {0.5f, 0.5f, -0.25f, 1.0f, 0.0f, -1.0f, 0.2f, 0.1f}; }
 
-// Runs the whole model: partition A on AMD, cos on the host, partition B on AMD.
+// Runs the whole model: partition A on AMD, square on the host, partition B on AMD.
 inline LiteRtStatus RunPipeline(const LiteRtDispatchInterface_V1* d,
                                 LiteRtDispatchExecutableType type, const LiteRtMemBuffer& mem_a,
                                 const LiteRtMemBuffer& mem_b, const std::vector<float>& x0,
@@ -366,7 +379,7 @@ inline LiteRtStatus RunPipeline(const LiteRtDispatchInterface_V1* d,
       s != kLiteRtStatusOk) {
     return s;
   }
-  const std::vector<float> t2 = HostCos(out_a[0]);
+  const std::vector<float> t2 = HostSquare(out_a[0]);
   if (LiteRtStatus s = RunDispatch(d, type, mem_b, ty2, ty1, {t2, x1}, &out_b, runs, "partition_1");
       s != kLiteRtStatusOk) {
     return s;

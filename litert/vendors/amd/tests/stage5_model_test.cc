@@ -1,4 +1,4 @@
-\// Stage 5 - A whole .tflite model through the real LiteRT runtime (libLiteRt.so, C API).
+// Stage 5 - A whole .tflite model through the real LiteRT runtime (libLiteRt.so, C API).
 //
 // The model is compiled twice with the same runtime: for the CPU, and for NPU|CPU so that the
 // runtime JIT-compiles it with libLiteRtCompilerPlugin_AMD.so and runs the partitions through

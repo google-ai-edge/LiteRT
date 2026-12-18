@@ -144,6 +144,13 @@ bool ToMigraphxType(const Api& api, LiteRtElementType type, int* out) {
   }
 }
 
+bool ToMigraphxTypeIndex(const Api& api, LiteRtElementType type, int* out) {
+  int c_type = 0;
+  if (!ToMigraphxType(api, type, &c_type)) return false;
+  *out = c_type - api.types.k_bool;
+  return true;
+}
+
 bool MakeShape(const Api& api, LiteRtElementType type, const int32_t* dims, int rank,
                Owned* shape) {
   int mgx_type = 0;

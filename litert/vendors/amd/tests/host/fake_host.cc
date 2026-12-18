@@ -186,6 +186,10 @@ LiteRtStatus DepthMultiplier(LiteRtOp op, int32_t* v) {
 LiteRtStatus Axis(LiteRtOp op, int32_t* v) { *v = op->options.axis; return Ok(); }
 LiteRtStatus WeightsFormat(LiteRtOp op, uint32_t* v) { *v = op->options.weights_format; return Ok(); }
 LiteRtStatus KeepDims(LiteRtOp op, bool* v) { *v = op->options.keep_dims; return Ok(); }
+LiteRtStatus PackValuesCount(LiteRtOp op, int32_t* v) {
+  *v = static_cast<int32_t>(op->inputs.size());
+  return Ok();
+}
 LiteRtStatus Beta(LiteRtOp op, float* v) { *v = op->options.beta; return Ok(); }
 LiteRtStatus AdjX(LiteRtOp op, bool* v) { *v = op->options.adj_x; return Ok(); }
 LiteRtStatus AdjY(LiteRtOp op, bool* v) { *v = op->options.adj_y; return Ok(); }
@@ -265,6 +269,9 @@ const LiteRtCompilerContext* CompilerContext() {
     c.get_fully_connected_keep_num_dims_option = KeepDims;
     c.get_mean_keep_dims_option = KeepDims;
     c.get_sum_keep_dims_option = KeepDims;
+    c.get_reduce_all_keep_dims_option = KeepDims;
+    c.get_pack_axis_option = Axis;
+    c.get_pack_values_count_option = PackValuesCount;
     c.get_batch_matmul_adj_x_option = AdjX;
     c.get_batch_matmul_adj_y_option = AdjY;
     c.get_softmax_beta_option = Beta;
@@ -323,6 +330,21 @@ LiteRtTensor AddInt32Constant(LiteRtSubgraphT& g, const std::vector<int>& dims,
   t->type.element_type = kLiteRtElementTypeInt32;
   t->weights.resize(values.size() * sizeof(int32_t));
   std::memcpy(t->weights.data(), values.data(), t->weights.size());
+  return t;
+}
+
+LiteRtTensor AddTypedTensor(LiteRtSubgraphT& g, LiteRtElementType type,
+                            const std::vector<int>& dims) {
+  LiteRtTensor t = AddTensor(g, dims);
+  t->type.element_type = type;
+  return t;
+}
+
+LiteRtTensor AddTypedConstant(LiteRtSubgraphT& g, LiteRtElementType type,
+                              const std::vector<int>& dims, const void* data, size_t bytes) {
+  LiteRtTensor t = AddTypedTensor(g, type, dims);
+  t->weights.resize(bytes);
+  std::memcpy(t->weights.data(), data, bytes);
   return t;
 }
 

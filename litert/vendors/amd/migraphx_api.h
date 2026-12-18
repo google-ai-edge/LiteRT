@@ -128,6 +128,12 @@ class Owned {
 
 bool ToMigraphxType(const Api& api, LiteRtElementType type, int* out);
 
+// The value of MIGraphX's C++ shape::type_t, which operator attributes such as convert's
+// "target_type" use. It is not the C enum value: the C enum has tuple_type (and on newer releases
+// fp4x2_type) in front of bool_type, which is 0 in shape::type_t, and the other types keep the C
+// enum's order.
+bool ToMigraphxTypeIndex(const Api& api, LiteRtElementType type, int* out);
+
 // Packed (standard strides) shape for a statically shaped LiteRT tensor.
 bool MakeShape(const Api& api, LiteRtElementType type, const int32_t* dims, int rank,
                Owned* shape);

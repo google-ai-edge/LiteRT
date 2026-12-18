@@ -1,7 +1,7 @@
 // Stage 2 - Offline AOT (BUILD_YOUR_OWN_BACKEND.md sec. 1 and 8, step 2).
 //
 // libLiteRtCompilerPlugin_AMD.so partitions a model and compiles it; the produced bytecode is then
-// executed through libLiteRtDispatch_AMD.so with the unsupported op (cos) falling back to the
+// executed through libLiteRtDispatch_AMD.so with the unsupported op (square) falling back to the
 // host, i.e. what `apply_plugin` + `run_model` do. Runs on Linux with the bundled mock MIGraphX or,
 // with --migraphx_lib=system, real ROCm.
 
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
   TestIdentity(p, plugin);
   TestPartitionRejections(p, plugin);
 
-  // Partition the model: everything except cos is selected.
+  // Partition the model: everything except square is selected.
   auto model = BuildTestModel();
   std::vector<LiteRtOp> selected;
   CHECK(Partition(p, plugin, model->graph, &selected) == 4);

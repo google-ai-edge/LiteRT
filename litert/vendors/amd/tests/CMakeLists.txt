@@ -25,6 +25,16 @@ foreach(stage IN ITEMS stage1_dispatch stage2_aot stage3_jit stage4_ops)
   endif()
 endforeach()
 
+# The operator cases of stage 4, including the int32/int64/bool ones that the mock cannot evaluate,
+# on a real MIGraphX's CPU reference target when the host has one.
+if(NOT ANDROID)
+  find_library(AMD_REAL_MIGRAPHX NAMES migraphx_c PATHS /opt/rocm/lib NO_DEFAULT_PATH)
+  if(AMD_REAL_MIGRAPHX)
+    add_test(NAME amd_stage4_ops_ref
+      COMMAND amd_stage4_ops_test --migraphx_lib=${AMD_REAL_MIGRAPHX} --soc_model=AmdRef)
+  endif()
+endif()
+
 if(NOT ANDROID)
   add_test(NAME amd_exports
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_exports.sh

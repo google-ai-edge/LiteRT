@@ -102,6 +102,11 @@ LiteRtTensor AddConstant(LiteRtSubgraphT& g, const std::vector<int>& dims,
                          const std::vector<float>& values);
 LiteRtTensor AddInt32Constant(LiteRtSubgraphT& g, const std::vector<int>& dims,
                               const std::vector<int32_t>& values);
+// A tensor of any element type; empty `dims` is a rank-0 tensor.
+LiteRtTensor AddTypedTensor(LiteRtSubgraphT& g, LiteRtElementType type, const std::vector<int>& dims);
+// A constant of any element type, from the raw bytes of its elements.
+LiteRtTensor AddTypedConstant(LiteRtSubgraphT& g, LiteRtElementType type,
+                              const std::vector<int>& dims, const void* data, size_t bytes);
 LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
                LiteRtTensor output, uint32_t fused_activation = 0);
 LiteRtOp AddOp(LiteRtSubgraphT& g, LiteRtOpCode code, const std::vector<LiteRtTensor>& inputs,
