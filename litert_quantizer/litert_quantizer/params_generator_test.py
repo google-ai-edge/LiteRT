@@ -715,7 +715,7 @@ class ParamsGeneratorTest(parameterized.TestCase):
     )
     model = tfl_flatbuffer_utils.read_model(model_path)
     pg = params_generator.ParamsGenerator(model)
-    
+
     sig1_fc1_regex = 'BatchMatMulV3;'
     sig1_fc2_regex = 'PartitionedCall:0;'
     recipe = []
@@ -1175,6 +1175,265 @@ class ParamsGeneratorTest(parameterized.TestCase):
         quant_params['arith.constant'].consumers[0].transformations,
         [_QuantTransformation.NO_QUANTIZE],
     )
+
+
+class ParamsGeneratorCompositeQsvPropagationTest(absltest.TestCase):
+
+  def _make_tensor(self, name: str) -> qtyping.TensorT:
+    tensor = qtyping.TensorT()
+    tensor.name = name.encode('utf-8')
+    tensor.type = qtyping.TensorType.FLOAT32
+    tensor.shape = [1, 4]
+    tensor.buffer = 0
+    return tensor
+
+  def _make_composite_op(
+      self,
+      name: str,
+      decomp_idx: int,
+      inputs: list[int] | None,
+      outputs: list[int] | None,
+  ) -> qtyping.OperatorT:
+    op = qtyping.OperatorT()
+    op.opcodeIndex = 0
+    op.inputs = inputs
+    op.outputs = outputs
+    opts = qtyping.StableHLOCompositeOptionsT()
+    opts.name = name.encode('utf-8')
+    opts.decompositionSubgraphIndex = decomp_idx
+    op.builtinOptions2Type = qtyping.BuiltinOptions2.StableHLOCompositeOptions
+    op.builtinOptions2 = opts
+    return op
+
+  def _make_model(self, subgraphs: list[qtyping.SubGraphT]) -> qtyping.ModelT:
+    model = qtyping.ModelT()
+    op_code = qtyping.OperatorCodeT()
+    op_code.builtinCode = qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+    model.operatorCodes = [op_code]
+    buf = qtyping.BufferT()
+    model.buffers = [buf]
+    model.subgraphs = subgraphs
+    return model
+
+  def _quantizable_composite_recipe(
+      self, regex: str = '.*'
+  ) -> recipe_manager.RecipeManager:
+    rm = recipe_manager.RecipeManager()
+    rm.add_quantization_config(
+        regex=regex,
+        operation_name=qtyping.TFLOperationName.STABLEHLO_COMPOSITE,
+        algorithm_key=_AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        op_config=qtyping.OpQuantizationConfig(
+            activation_tensor_config=_TensorQuantConfig(
+                num_bits=8, symmetric=False
+            ),
+            compute_precision=_ComputePrecision.INTEGER,
+        ),
+    )
+    return rm
+
+  def test_nested_composites_reverse_subgraph_order_and_immutability(self):
+    # Subgraph 0 (middle) calls subgraph 1 (inner); subgraph 2 (outer) calls
+    # subgraph 0. Reverse ordering exercises multi-pass convergence.
+    sg_mid = qtyping.SubGraphT()
+    sg_mid.tensors = [self._make_tensor('mid_in'), self._make_tensor('mid_out')]
+    sg_mid.inputs = [0]
+    sg_mid.outputs = [1]
+    sg_mid.operators = [self._make_composite_op('odml.npu_call', 1, [0], [1])]
+
+    sg_inner = qtyping.SubGraphT()
+    sg_inner.tensors = [
+        self._make_tensor('inner_in'),
+        self._make_tensor('inner_out'),
+    ]
+    sg_inner.inputs = [0]
+    sg_inner.outputs = [1]
+    sg_inner.operators = []
+
+    sg_outer = qtyping.SubGraphT()
+    sg_outer.tensors = [
+        self._make_tensor('outer_in'),
+        self._make_tensor('outer_out'),
+    ]
+    sg_outer.inputs = [0]
+    sg_outer.outputs = [1]
+    sg_outer.operators = [self._make_composite_op('odml.npu_call', 0, [0], [1])]
+
+    pg = params_generator.ParamsGenerator(
+        self._make_model([sg_mid, sg_inner, sg_outer])
+    )
+    model_qsvs = {
+        'outer_in': {'min': -2.0, 'max': 2.0},
+        'outer_out': {'min': -5.0, 'max': 5.0},
+        'mid_in': {'min': -1.0, 'max': 1.0},
+        'mid_out': {'min': -1.0, 'max': 1.0},
+        'inner_in': {'min': -0.5, 'max': 0.5},
+        'inner_out': {'min': -0.5, 'max': 0.5},
+    }
+    effective = pg._propagate_composite_boundary_qsvs(
+        self._quantizable_composite_recipe(), model_qsvs
+    )
+
+    self.assertEqual(effective['mid_in'], {'min': -2.0, 'max': 2.0})
+    self.assertEqual(effective['inner_in'], {'min': -2.0, 'max': 2.0})
+    self.assertEqual(effective['mid_out'], {'min': -5.0, 'max': 5.0})
+    self.assertEqual(effective['inner_out'], {'min': -5.0, 'max': 5.0})
+
+    # Mutating propagated inner dicts must not alias or mutate caller QSVs.
+    effective['inner_out']['min'] = -99.0
+    self.assertEqual(model_qsvs['outer_out']['min'], -5.0)
+    self.assertEqual(effective['outer_out']['min'], -5.0)
+    self.assertEqual(effective['mid_out']['min'], -5.0)
+
+  def test_shared_decomposition_subgraph_is_not_propagated(self):
+    sg_main = qtyping.SubGraphT()
+    sg_main.tensors = [
+        self._make_tensor('a_in'),
+        self._make_tensor('a_out'),
+        self._make_tensor('b_in'),
+        self._make_tensor('b_out'),
+    ]
+    sg_main.inputs = [0, 2]
+    sg_main.outputs = [1, 3]
+    sg_main.operators = [
+        self._make_composite_op('odml.npu_call', 1, [0], [1]),
+        self._make_composite_op('odml.npu_call', 1, [2], [3]),
+    ]
+
+    sg_shared = qtyping.SubGraphT()
+    sg_shared.tensors = [
+        self._make_tensor('dec_in'),
+        self._make_tensor('dec_out'),
+    ]
+    sg_shared.inputs = [0]
+    sg_shared.outputs = [1]
+    sg_shared.operators = []
+
+    pg = params_generator.ParamsGenerator(
+        self._make_model([sg_main, sg_shared])
+    )
+    model_qsvs = {
+        'a_in': {'min': -2.0, 'max': 2.0},
+        'a_out': {'min': -3.0, 'max': 3.0},
+        'b_in': {'min': -4.0, 'max': 4.0},
+        'b_out': {'min': -5.0, 'max': 5.0},
+        'dec_in': {'min': -1.0, 'max': 1.0},
+        'dec_out': {'min': -1.0, 'max': 1.0},
+    }
+    effective = pg._propagate_composite_boundary_qsvs(
+        self._quantizable_composite_recipe(), model_qsvs
+    )
+    self.assertEqual(effective['dec_in'], {'min': -1.0, 'max': 1.0})
+    self.assertEqual(effective['dec_out'], {'min': -1.0, 'max': 1.0})
+
+  def test_shared_with_no_quantize_composite_is_not_propagated(self):
+    sg_main = qtyping.SubGraphT()
+    sg_main.tensors = [
+        self._make_tensor('quant_in'),
+        self._make_tensor('quant_out'),
+        self._make_tensor('noq_in'),
+        self._make_tensor('noq_out'),
+    ]
+    sg_main.inputs = [0, 2]
+    sg_main.outputs = [1, 3]
+    sg_main.operators = [
+        self._make_composite_op('odml.npu_call', 1, [0], [1]),
+        self._make_composite_op('odml.npu_call', 1, [2], [3]),
+    ]
+
+    sg_shared = qtyping.SubGraphT()
+    sg_shared.tensors = [
+        self._make_tensor('dec_in'),
+        self._make_tensor('dec_out'),
+    ]
+    sg_shared.inputs = [0]
+    sg_shared.outputs = [1]
+    sg_shared.operators = []
+
+    pg = params_generator.ParamsGenerator(
+        self._make_model([sg_main, sg_shared])
+    )
+    rm = self._quantizable_composite_recipe(regex='quant_.*')
+    model_qsvs = {
+        'quant_in': {'min': -2.0, 'max': 2.0},
+        'quant_out': {'min': -3.0, 'max': 3.0},
+        'dec_in': {'min': -1.0, 'max': 1.0},
+        'dec_out': {'min': -1.0, 'max': 1.0},
+    }
+    effective = pg._propagate_composite_boundary_qsvs(rm, model_qsvs)
+    self.assertEqual(effective['dec_in'], {'min': -1.0, 'max': 1.0})
+    self.assertEqual(effective['dec_out'], {'min': -1.0, 'max': 1.0})
+
+  def test_non_quantizable_no_quantize_optional_and_none_ids_handled(self):
+    sg_main = qtyping.SubGraphT()
+    sg_main.tensors = [
+        self._make_tensor('sdpa_in'),
+        self._make_tensor('sdpa_out'),
+        self._make_tensor('opt_in'),
+        self._make_tensor('opt_out'),
+    ]
+    sg_main.inputs = [0, 2]
+    sg_main.outputs = [1, 3]
+    sg_main.operators = [
+        self._make_composite_op(
+            'odml.scaled_dot_product_attention', 1, [0], [1]
+        ),
+        self._make_composite_op('odml.npu_call', 2, [-1, 2], [3]),
+        self._make_composite_op('odml.npu_call', 3, None, [3]),
+    ]
+
+    sg_sdpa = qtyping.SubGraphT()
+    sg_sdpa.tensors = [
+        self._make_tensor('sdpa_dec_in'),
+        self._make_tensor('sdpa_dec_out'),
+    ]
+    sg_sdpa.inputs = [0]
+    sg_sdpa.outputs = [1]
+    sg_sdpa.operators = []
+
+    sg_opt = qtyping.SubGraphT()
+    sg_opt.tensors = [
+        self._make_tensor('opt_dec_unused'),
+        self._make_tensor('opt_dec_in'),
+        self._make_tensor('opt_dec_out'),
+    ]
+    sg_opt.inputs = [0, 1]
+    sg_opt.outputs = [2]
+    sg_opt.operators = []
+
+    sg_none = qtyping.SubGraphT()
+    sg_none.tensors = [self._make_tensor('none_dec_out')]
+    sg_none.inputs = None
+    sg_none.outputs = [0]
+    sg_none.operators = []
+
+    pg = params_generator.ParamsGenerator(
+        self._make_model([sg_main, sg_sdpa, sg_opt, sg_none])
+    )
+    model_qsvs = {
+        'sdpa_in': {'min': -9.0, 'max': 9.0},
+        'sdpa_out': {'min': -9.0, 'max': 9.0},
+        'sdpa_dec_in': {'min': -1.0, 'max': 1.0},
+        'sdpa_dec_out': {'min': -1.0, 'max': 1.0},
+        'opt_in': {'min': -4.0, 'max': 4.0},
+        'opt_out': {'min': -6.0, 'max': 6.0},
+        'opt_dec_unused': {'min': -1.0, 'max': 1.0},
+        'opt_dec_in': {'min': -1.0, 'max': 1.0},
+        'opt_dec_out': {'min': -1.0, 'max': 1.0},
+        'none_dec_out': {'min': -1.0, 'max': 1.0},
+    }
+    effective = pg._propagate_composite_boundary_qsvs(
+        self._quantizable_composite_recipe(), model_qsvs
+    )
+    # Non-quantizable composite must not propagate.
+    self.assertEqual(effective['sdpa_dec_in'], {'min': -1.0, 'max': 1.0})
+    self.assertEqual(effective['sdpa_dec_out'], {'min': -1.0, 'max': 1.0})
+    # Optional -1 input is skipped while valid input/output propagate.
+    self.assertEqual(effective['opt_dec_unused'], {'min': -1.0, 'max': 1.0})
+    self.assertEqual(effective['opt_dec_in'], {'min': -4.0, 'max': 4.0})
+    self.assertEqual(effective['opt_dec_out'], {'min': -6.0, 'max': 6.0})
+    # None inputs do not crash and outputs still propagate.
+    self.assertEqual(effective['none_dec_out'], {'min': -6.0, 'max': 6.0})
 
 
 class ParamsGeneratorAlreadyQuantizedModelTest(absltest.TestCase):
