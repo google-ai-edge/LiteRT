@@ -1830,6 +1830,7 @@ cc_library(
         "hc_inject_norm_lowering.inc",
         "moe_ext_lowering.inc",
         "rotated_linear_lowering.inc",
+        "scaled_dot_product_attention_lowering.inc",
     ],
     deps = [
         ":argmax_head",
@@ -1867,6 +1868,7 @@ cc_library(
         ":rotated_linear_gemm_group_plugin",
         ":rotated_linear_op",
         ":rotated_linear_prologue_plugin",
+        ":scaled_dot_product_attention",
         ":shared_kv_heads_match",
         ":slot_plugins",
         ":state_readers",
@@ -2684,6 +2686,23 @@ cc_test(
         ":blockwise_int8_fc",
         ":diffusion_lowering",
         "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure host predicate recognizing unmasked 3-input float
+# odml.scaled_dot_product_attention composites for the tiled general attention
+# CUDA plugin, without TensorRT.
+cc_library(
+    name = "scaled_dot_product_attention",
+    hdrs = ["scaled_dot_product_attention.h"],
+)
+
+cc_test(
+    name = "scaled_dot_product_attention_test",
+    srcs = ["scaled_dot_product_attention_test.cc"],
+    deps = [
+        ":scaled_dot_product_attention",
         "@com_google_googletest//:gtest_main",
     ],
 )

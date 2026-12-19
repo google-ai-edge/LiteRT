@@ -89,6 +89,7 @@
 #include "litert/vendors/nvidia/compiler/rotated_linear_gemm_group_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
+#include "litert/vendors/nvidia/compiler/scaled_dot_product_attention.h"
 #include "litert/vendors/nvidia/compiler/shared_kv_heads_match.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
 #include "litert/vendors/nvidia/compiler/state_readers.h"
@@ -2947,6 +2948,59 @@ std::optional<L2ClipOp> ParseL2Clip(const Op& op) {
   return parsed;
 }
 
+// Unmasked 3-input float `odml.scaled_dot_product_attention` composite
+// lowered via the tiled general attention CUDA plugin
+// (scaled_dot_product_attention.h). Not under the diffusion partition
+// policy.
+std::optional<ScaledDotProductAttentionMatch> ParseScaledDotProductAttention(
+    const Op& op) {
+  if (DiffusionPolicyRequested() || op.Inputs().size() != 3 ||
+      op.Outputs().size() != 1) {
+    return std::nullopt;
+  }
+  CompositeOptions options;
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
+      !options.attributes_map.has_value()) {
+    return std::nullopt;
+  }
+  ScaledDotProductAttentionFacts facts;
+  facts.num_inputs = static_cast<int32_t>(op.Inputs().size());
+  facts.num_outputs = static_cast<int32_t>(op.Outputs().size());
+  const auto& map = options.attributes_map.value();
+  const auto keys = map.Keys();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (std::strcmp(keys[i].AsKey(), "scale") != 0) {
+      facts.has_unsupported_attrs = true;
+      break;
+    }
+  }
+  const auto scale_ref = map["scale"];
+  if (!scale_ref.IsNull() && scale_ref.IsNumeric()) {
+    facts.has_scale = true;
+    facts.scale = scale_ref.AsFloat();
+  }
+  const auto fill_tensor = [](const Tensor& tensor, bool& is_float,
+                              std::vector<int64_t>& dims) {
+    auto ok = IsStaticFloatTensor(tensor);
+    is_float = ok && *ok && tensor.QTypeId() == kLiteRtQuantizationNone;
+    auto type = tensor.RankedTensorType();
+    if (!type) return;
+    for (auto dim : type->Layout().Dimensions()) {
+      dims.push_back(dim);
+    }
+  };
+  fill_tensor(op.Inputs()[0], facts.q_float, facts.q_dims);
+  fill_tensor(op.Inputs()[1], facts.k_float, facts.k_dims);
+  fill_tensor(op.Inputs()[2], facts.v_float, facts.v_dims);
+  fill_tensor(op.Outputs()[0], facts.out_float, facts.out_dims);
+  const ScaledDotProductAttentionMatch match =
+      MatchScaledDotProductAttention(facts);
+  if (!match.matched) {
+    return std::nullopt;
+  }
+  return match;
+}
+
 // The element count of a tensor of static shape, or -1.
 int64_t StaticElementCount(const Tensor& tensor) {
   auto type = tensor.RankedTensorType();
@@ -4087,6 +4141,9 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   }
   if (name == "odml.sparse_sdpa_transposed") {
     return ParseSparseSdpaTransposed(op).has_value();
+  }
+  if (name == "odml.scaled_dot_product_attention") {
+    return ParseScaledDotProductAttention(op).has_value();
   }
   if (name == "odml.runtime_bmm") {
     // (a, cache, positions) -> a @ dequantize(cache)^T over the full
@@ -28300,6 +28357,12 @@ class TensorRtGraphBuilder {
     if (name == "odml.sparse_sdpa_transposed") {
       return LowerCompositeSparseSdpa(op);
     }
+    if (name == "odml.scaled_dot_product_attention") {
+      if (const auto match = ParseScaledDotProductAttention(op);
+          match.has_value()) {
+        return LowerCompositeScaledDotProductAttention(op, *match);
+      }
+    }
     return Error(kLiteRtStatusErrorUnsupported,
                  "Unsupported composite op during lowering");
   }
@@ -29782,6 +29845,7 @@ class TensorRtGraphBuilder {
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_lowering.inc"
 #include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"
 #include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"
+#include "litert/vendors/nvidia/compiler/scaled_dot_product_attention_lowering.inc"
 };
 
 }  // namespace
