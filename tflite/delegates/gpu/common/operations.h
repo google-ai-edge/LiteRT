@@ -640,6 +640,11 @@ struct QuantizeAndDequantizeAttributes {
 struct GatherAttributes {
   Axis axis = Axis::UNKNOWN;
   Tensor<Linear, DataType::INT32> indices;
+  // Constant parameters (embedding table [v, c]), dequantized on read.
+  Tensor<HW, DataType::FLOAT32> weights;
+  bool weights_as_attribute = false;
+  // Non-zero for rank-2 indices [batch, width] (embedding lookup).
+  int indices_width = 0;
 };
 
 struct OneHotAttributes {
