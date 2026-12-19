@@ -1849,6 +1849,7 @@ cc_library(
         ":int8_cache_write_plugin",
         ":int8_swiglu_match",
         ":kronecker_rotation_plugin",
+        ":kv_row_cast",
         ":lut_linear_plugin",
         ":moe_ext_op",
         ":moe_input_rotation",
@@ -2643,6 +2644,22 @@ cc_test(
     srcs = ["float_ring_fused_sdpa_test.cc"],
     deps = [
         ":float_ring_fused_sdpa",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure host predicate recognizing the CAST to FLOAT16 between a layer's
+# FLOAT32 key or value rows and their cache update, without TensorRT.
+cc_library(
+    name = "kv_row_cast",
+    hdrs = ["kv_row_cast.h"],
+)
+
+cc_test(
+    name = "kv_row_cast_test",
+    srcs = ["kv_row_cast_test.cc"],
+    deps = [
+        ":kv_row_cast",
         "@com_google_googletest//:gtest_main",
     ],
 )

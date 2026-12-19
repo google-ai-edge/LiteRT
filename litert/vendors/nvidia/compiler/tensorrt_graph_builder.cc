@@ -72,6 +72,7 @@
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_swiglu_match.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
+#include "litert/vendors/nvidia/compiler/kv_row_cast.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_op.h"
 #include "litert/vendors/nvidia/compiler/moe_input_rotation.h"
@@ -27092,8 +27093,100 @@ class TensorRtGraphBuilder {
            raw_v->second->getType() == nvinfer1::DataType::kHALF;
   }
 
-  bool ShouldEmitFp16Kv(const Op& op) const {
-    return ShouldEmitFp16Kv(op.Outputs()[1], op.Outputs()[2]);
+  // What the graph says of the rows `rows` (the keys or the values of an
+  // odml.qkv_norm_rope) and of their reader, for IsKvRowCast.
+  KvRowCastDesc DescribeKvRowCast(const Tensor& rows) const {
+    const auto value_type = [](const Tensor& tensor) {
+      switch (tensor.ElementType()) {
+        case litert::ElementType::Float32:
+          return KvRowValueType::kFloat32;
+        case litert::ElementType::Float16:
+          return KvRowValueType::kFloat16;
+        default:
+          return KvRowValueType::kOther;
+      }
+    };
+    // Rank-4 dims; another rank leaves the zeros no match takes.
+    const auto dims_of = [](const Tensor& tensor) {
+      std::array<int32_t, 4> dims = {};
+      const auto type = tensor.RankedTensorType();
+      if (type && type->Layout().Rank() == 4) {
+        const auto shape = type->Layout().Dimensions();
+        std::copy(shape.begin(), shape.end(), dims.begin());
+      }
+      return dims;
+    };
+    KvRowCastDesc desc;
+    desc.rows_type = value_type(rows);
+    desc.rows_dims = dims_of(rows);
+    const auto uses = rows.Uses();
+    desc.readers = static_cast<int32_t>(uses.size());
+    desc.rows_are_graph_output = graph_outputs_.count(rows.Get()) != 0;
+    desc.quantized = rows.QTypeId() != kLiteRtQuantizationNone;
+    if (uses.size() != 1) {
+      return desc;
+    }
+    const Op reader = uses[0].user;
+    desc.reader_is_cast = reader.Code() == kLiteRtOpCodeTflCast &&
+                          reader.Inputs().size() == 1 &&
+                          reader.Outputs().size() == 1;
+    if (!desc.reader_is_cast) {
+      return desc;
+    }
+    // An op of the partition that LowerCast lowers and nothing else: no
+    // fused block has claimed it and no second lowering follows it.
+    const LiteRtOp op = reader.Get();
+    desc.reader_is_unclaimed =
+        op_order_.count(op) != 0 && unlowered_ops_.count(op) == 0 &&
+        fused_attention_ops_.count(op) == 0 && gdn_anchor_ops_.count(op) == 0 &&
+        fused_gdb_anchor_ops_.count(op) == 0 &&
+        hc_mix_anchor_ops_.count(op) == 0 &&
+        ple_tail_anchor_ops_.count(op) == 0 && quant_regions_.count(op) == 0 &&
+        moe_input_rot_anchors_.count(op) == 0 &&
+        hc_inject_norm_anchor_ops_.count(op) == 0 &&
+        shared_kv_heads_anchor_ops_.count(op) == 0 &&
+        diffusion_norm_cores_.count(op) == 0 &&
+        half_scores_anchors_.count(op) == 0 && fp32_chain_ops_.count(op) == 0 &&
+        state_windows_.count(op) == 0 && ring_step_selects_.count(op) == 0;
+    const Tensor result = reader.Outputs()[0];
+    desc.cast_type = value_type(result);
+    desc.cast_dims = dims_of(result);
+    desc.cast_is_graph_output = graph_outputs_.count(result.Get()) != 0;
+    desc.quantized =
+        desc.quantized || result.QTypeId() != kLiteRtQuantizationNone;
+    return desc;
+  }
+
+  // The keys and values of an odml.qkv_norm_rope as their cache update reads
+  // them.
+  struct KvRows {
+    Tensor k;
+    Tensor v;
+    // The CASTs to FLOAT16 between the composite's outputs and `k` and `v`,
+    // which the plugin's FP16 rows stand for; null when `k` and `v` are the
+    // composite's outputs themselves.
+    LiteRtOp k_cast = nullptr;
+    LiteRtOp v_cast = nullptr;
+  };
+
+  // The rows of the composite's outputs `k` and `v`. A model with FLOAT16
+  // caches behind FLOAT32 heads casts both to FLOAT16 on their way to the
+  // update (AreKvRowCasts): where the plugin then gives FP16 rows
+  // (ShouldEmitFp16Kv of the CASTs' results), the rows are those results,
+  // which is what the plugin's FP16 rows are, and the CASTs are not lowered
+  // (LowerCompositeQkvNormRope). Anywhere else the rows are `k` and `v`.
+  KvRows KvRowsOf(const Tensor& k, const Tensor& v) const {
+    if (!AreKvRowCasts(DescribeKvRowCast(k), DescribeKvRowCast(v))) {
+      return {k, v};
+    }
+    const Op k_cast = k.Uses()[0].user;
+    const Op v_cast = v.Uses()[0].user;
+    const Tensor cast_k = k_cast.Outputs()[0];
+    const Tensor cast_v = v_cast.Outputs()[0];
+    if (!ShouldEmitFp16Kv(cast_k, cast_v)) {
+      return {k, v};
+    }
+    return {cast_k, cast_v, k_cast.Get(), v_cast.Get()};
   }
 
   // What becomes of the odml.cache_update that an odml.qkv_norm_rope's keys
@@ -27241,12 +27334,6 @@ class TensorRtGraphBuilder {
     return plan;
   }
 
-  FusedKvWritePlan PlanFusedKvWrite(const Op& op,
-                                    const QkvNormRopeOp& parsed) const {
-    return PlanFusedKvWrite(op.Outputs()[1], op.Outputs()[2], {op.Get()},
-                            parsed);
-  }
-
   // INT32 zeros in the shape of an update's parameters ([1, 1, 1, 7]) or of
   // its start indices ([4]): what a plugin that writes the caches takes for
   // them until its update is lowered (FinishFusedKvWrite), whose own tensors
@@ -27318,8 +27405,12 @@ class TensorRtGraphBuilder {
                   std::to_string(op.Inputs()[2 + i].TensorIndex()),
               nvinfer1::DataType::kFLOAT));
     }
-    const bool kv_fp16 = ShouldEmitFp16Kv(op);
-    const FusedKvWritePlan fused = PlanFusedKvWrite(op, *parsed);
+    // The keys and values as their cache update reads them: the composite's
+    // outputs, or the results of the CASTs to FLOAT16 behind them.
+    const KvRows rows = KvRowsOf(op.Outputs()[1], op.Outputs()[2]);
+    const bool kv_fp16 = ShouldEmitFp16Kv(rows.k, rows.v);
+    const FusedKvWritePlan fused =
+        PlanFusedKvWrite(rows.k, rows.v, {op.Get()}, *parsed);
     const bool kv_write = fused.mode != kQkvKvWriteNone;
     if (fused.update.has_value()) {
       ++kv_write_updates_;
@@ -27362,6 +27453,7 @@ class TensorRtGraphBuilder {
         "cuda_qkv_norm_rope_" + std::to_string(op.Inputs()[0].TensorIndex());
     layer->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
+    const Tensor outputs[3] = {op.Outputs()[0], rows.k, rows.v};
     for (int o = 0; o < 3; ++o) {
       layer->getOutput(o)->setName(
           KeepName(UniqueName(name + "_" + std::to_string(o))));
@@ -27369,8 +27461,15 @@ class TensorRtGraphBuilder {
       // the update's results, not this op's keys and values, which have no
       // tensor (their only reader is the update).
       if (o > 0 && kv_write) continue;
-      LITERT_RETURN_IF_ERROR(
-          SetOutputTensor(op.Outputs()[o], layer->getOutput(o)));
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(outputs[o], layer->getOutput(o)));
+    }
+    // The plugin's FP16 rows are the results of the CASTs behind the keys and
+    // values (KvRowsOf): those CASTs add no layer.
+    for (LiteRtOp cast : {rows.k_cast, rows.v_cast}) {
+      if (cast != nullptr) {
+        unlowered_ops_.insert(cast);
+        ++kv_row_casts_;
+      }
     }
     if (kv_write) {
       pending_kv_writes_[fused.update->Get()] = {layer, caches[0], caches[1]};
@@ -27581,6 +27680,12 @@ class TensorRtGraphBuilder {
     if (!pending_kv_writes_.empty()) {
       return Error(kLiteRtStatusErrorCompilation,
                    "A fused KV write was left without its cache update");
+    }
+    if (kv_row_casts_ != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX qkv rows: %d CASTs to FLOAT16 taken by "
+                 "the FP16 rows of the qkv plugins",
+                 kv_row_casts_);
     }
     if (kv_write_updates_ == 0) {
       return {};
@@ -29409,6 +29514,8 @@ class TensorRtGraphBuilder {
   std::unordered_map<LiteRtOp, PendingKvWrite> pending_kv_writes_;
   nvinfer1::ITensor* provisional_kv_write_params_ = nullptr;
   nvinfer1::ITensor* provisional_kv_write_starts_ = nullptr;
+  // CASTs to FLOAT16 that qkv plugins' FP16 rows stand for (KvRowsOf).
+  int kv_row_casts_ = 0;
   int kv_write_updates_ = 0;
   int kv_write_linear_ = 0;
   int kv_write_ring_ = 0;
