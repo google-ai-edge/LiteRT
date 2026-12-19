@@ -660,6 +660,14 @@ class LiteRtCompiledModelT {
   absl::flat_hash_map<const tflite::SignatureRunner*, bool>
       signature_needs_allocation_;
 
+  struct CachedSignatureBindings {
+    std::vector<LiteRtTensorBuffer> input_buffers;
+    std::vector<LiteRtTensorBuffer> output_buffers;
+    uint64_t registration_generation = 0;
+  };
+  absl::flat_hash_map<const tflite::SignatureRunner*, CachedSignatureBindings>
+      cached_signature_bindings_;
+
   // Model-level scheduling info overrides (bitmask in `fields_mask` indicates
   // which fields are set).
   LiteRtSchedulingInfo model_scheduling_info_{};
