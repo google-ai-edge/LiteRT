@@ -55,24 +55,28 @@ namespace litert::nvidia {
 // into its segment. The GEMV is trtllm/int4_block_gemv.h and the GEMM takes
 // the scales per block.
 //
-// `scale_block` may be any multiple of 32 that divides `columns` (the GEMV;
-// the GEMM takes the blocks its kernels support): one FP16 scale per block of
-// that many input dims, the scales [rows, columns / scale_block] in the
-// layout of the model file. `has_zero_points` (blockwise GEMV only) adds an
-// input after the scales, the FP32 zero points [rows * columns /
-// scale_block], one per scale block: a weight is (q - zero_point) * scale,
-// formed in FP32 inside the kernel, so the product is one launch. With
-// `zero_point_offset` >= 0 that input is the holder again and the zero points
-// lie `zero_point_offset` bytes (a multiple of 4) into its segment. The
-// inputs are then, in order: activation, weights, scales, zero points, the
-// fused norm's scale vector, the rows' positions, each of the last three
-// only where its option is set. A gate, a fused norm, slot rows and
-// row-concatenated projections keep their meaning; the rows of a gated
-// plugin's scales and zero points follow the rows of its weights. A wider
-// block or zero points run every row count of the GEMV on the CUDA cores
-// (LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed), while `scale_block` 32
-// without zero points takes the launches it always took and serializes as
-// before: both fields are serialized only when zero points are set.
+// `scale_block` may be any multiple of 32 that divides `columns` (both the
+// GEMV and the GEMM take the blocks their kernels support): one FP16 scale per
+// block of that many input dims, the scales [rows, columns / scale_block] in
+// the layout of the model file. `has_zero_points` (blockwise GEMV and FP16
+// GEMM) adds an input after the scales, the FP32 zero points
+// [rows * columns / scale_block], one per scale block: a weight is
+// (q - zero_point) * scale, formed in FP32 inside the kernel, so the product
+// is one launch. With `zero_point_offset` >= 0 that input is the holder again
+// and the zero points lie `zero_point_offset` bytes (a multiple of 4) into its
+// segment. The inputs are then, in order: activation, weights, scales, zero
+// points, the fused norm's scale vector, the rows' positions, each of the last
+// three only where its option is set. A gate, a fused norm, slot rows (GEMV)
+// and row-concatenated projections keep their meaning; the rows of a gated
+// plugin's scales and zero points follow the rows of its weights. Wide blocks
+// and zero points run the GEMV on the CUDA cores
+// (LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed) and the GEMM on the FP16
+// tensor-core kernel (LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints), never
+// the INT8 GEMM path, so `row_positions` is declined with them and
+// `int8_blockwise` is kept only for `scale_block` 32 without zero points.
+// `scale_block` 32 without zero points takes the launches it always took and
+// serializes as before: both fields are serialized only when zero points are
+// set.
 //
 // `norm_eps` >= 0 fuses an RMS norm of the activation rows in front of the
 // product (blockwise weights only): another input after the scales (and the

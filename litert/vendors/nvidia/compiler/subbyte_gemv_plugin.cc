@@ -356,6 +356,14 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     }
     const LiteRtNvidiaGemmShape shape =
         GemmShape(ActivationRows(inputs[0].max, columns_));
+    // Zero points and wide scale blocks run the fp16 GEMM kernel, never the
+    // int8 one; with zero points the workspace also holds per-row block sums.
+    if (has_zero_points_ != 0) {
+      return LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&shape);
+    }
+    if (scale_block_ > kNarrowScaleBlock) {
+      return LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape);
+    }
     // Whichever kernel runs at enqueue: the fp16 one, or the int8 one on
     // the weights it takes.
     return std::max(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape),
@@ -452,6 +460,12 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
           status = LiteRtNvidiaLaunchBf16Int8GemmNormed(
               &shape, inputs[0], norm_scale, norm_eps_, norm_multiplier_,
               weights, scales, outputs[0], workspace, stream);
+        } else if (has_zero_points_ != 0) {
+          // Zero points always take the fp16 kernel (even at scale_block == 32);
+          // the int8 GEMM path has no zero-point term.
+          status = LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+              &shape, inputs[0], norm_scale, norm_eps_, norm_multiplier_,
+              weights, scales, zero_points, outputs[0], workspace, stream);
         } else if (Int8GemmEnabled() && LiteRtNvidiaInt8GemmSupports(&shape) &&
                    (scale_block_ == 0 ||
                     Int8BlockwiseEnabled(int8_blockwise_))) {
@@ -2343,8 +2357,11 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
       columns <= 0 || columns % 16 != 0) {
     return nullptr;
   }
-  // The rows' positions are the INT4 GEMM's (its int8 path's outlier dims).
-  if (row_positions && (!gemm || bit_width == 8)) {
+  // The rows' positions are the INT4 GEMM's (its int8 path's outlier dims),
+  // which takes neither zero points nor scale blocks wider than 32.
+  if (row_positions &&
+      (!gemm || bit_width == 8 || has_zero_points ||
+       scale_block > kNarrowScaleBlock)) {
     return nullptr;
   }
   // INT8 weights are per-channel and un-gated unless using a ranged SwiGLU.
@@ -2370,10 +2387,9 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
           : scale_offset != -1) {
     return nullptr;
   }
-  // Zero points are the blockwise GEMV's, one FP32 value per scale block
-  // (the GEMM does not take them): in the holder only with a holder, at an
-  // offset the FP32 loads are aligned at.
-  if (has_zero_points && (scale_block == 0 || gemm)) {
+  // Zero points lie beside blockwise scales (GEMV or FP16 GEMM): in the holder
+  // only with a holder, at an offset the FP32 loads are aligned at.
+  if (has_zero_points && scale_block == 0) {
     return nullptr;
   }
   if (zero_point_offset >= 0
@@ -2411,7 +2427,11 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
   return new (std::nothrow) SubbyteGemvPlugin(
       bit_width, rows, columns, gate, gemm ? 1 : 0, weight_offset,
       holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
-      row_positions ? 1 : 0, int8_blockwise && gemm && scale_block != 0 ? 1 : 0,
+      row_positions ? 1 : 0,
+      int8_blockwise && gemm && scale_block == kNarrowScaleBlock &&
+              !has_zero_points
+          ? 1
+          : 0,
       slot_rows ? 1 : 0, output_fp32 ? 1 : 0, scales_fp32 ? 1 : 0, gate_first,
       gate_size, has_zero_points ? 1 : 0, zero_point_offset);
 }

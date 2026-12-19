@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "NvInferRuntime.h"
+#include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
 namespace {
 
@@ -337,17 +338,23 @@ TEST(SubbyteGemvPluginSerializationTest, ZeroPointsAreTheBlockwiseGemvs) {
   unknown_gate.gate = 4;
   EXPECT_EQ(Create(unknown_gate), nullptr);
 
-  // The GEMM takes wide scale blocks without zero points; zero points stay
-  // GEMV-only until the plugin wires the zero-point GEMM launch.
+  // The GEMM takes both wide scale blocks and zero points (at block 32 and
+  // wider), while rejecting row_positions (INT8 GEMM only) with either.
   Form gemm;
   gemm.gemm = true;
   gemm.columns = 256;
   gemm.scale_block = 32;
   EXPECT_NE(Create(gemm), nullptr);
   gemm.has_zero_points = true;
+  EXPECT_NE(Create(gemm), nullptr);
+  gemm.row_positions = true;
   EXPECT_EQ(Create(gemm), nullptr);
   gemm.has_zero_points = false;
   gemm.scale_block = 256;
+  EXPECT_EQ(Create(gemm), nullptr);
+  gemm.row_positions = false;
+  EXPECT_NE(Create(gemm), nullptr);
+  gemm.has_zero_points = true;
   EXPECT_NE(Create(gemm), nullptr);
 
   // FP32 outputs and FP32 per-channel scales stay the per-channel GEMV's,
@@ -640,6 +647,96 @@ TEST(SubbyteGemvPluginSerializationTest,
                              &output_pointer, /*workspace=*/nullptr,
                              /*stream=*/nullptr),
             0);
+}
+
+TEST(SubbyteGemvPluginSerializationTest,
+     GemmZeroPointsAndWideBlocksWorkspaceAndSerialization) {
+  auto* creator = Creator();
+  ASSERT_NE(creator, nullptr);
+  for (const int32_t block : {32, 256}) {
+    for (const bool has_zp : {true, false}) {
+      if (block == 32 && !has_zp) continue;
+      Form form;
+      form.gemm = true;
+      form.rows = 256;
+      form.columns = 512;
+      form.scale_block = block;
+      form.gate = 3;
+      form.norm_eps = 1e-6f;
+      form.int8_blockwise = true;  // Must be cleared for wide/ZP forms.
+      form.has_zero_points = has_zp;
+      form.holder_granule = 2 << 20;
+      form.weight_offset = 4096;
+      form.scale_offset = 4096 + 256 * 512 / 2;
+      if (has_zp) {
+        form.zero_point_offset =
+            form.scale_offset + 256 * (512 / block) * 2;
+      }
+      const PluginPtr plugin = Create(form);
+      ASSERT_NE(plugin, nullptr) << "block=" << block << " has_zp=" << has_zp;
+
+      const auto* fields = RuntimeOf(plugin.get())->getFieldsToSerialize();
+      ASSERT_NE(fields, nullptr);
+      EXPECT_EQ(FieldValue(fields, "gemm"), 1);
+      EXPECT_EQ(FieldValue(fields, "scale_block"), block);
+      EXPECT_EQ(FieldValue(fields, "int8_blockwise"), 0);
+      if (has_zp) {
+        EXPECT_EQ(FieldValue(fields, "has_zero_points"), 1);
+        EXPECT_EQ(FieldValue(fields, "zero_point_offset"),
+                  form.zero_point_offset);
+      } else {
+        EXPECT_EQ(FindField(fields, "has_zero_points"), nullptr);
+        EXPECT_EQ(FindField(fields, "zero_point_offset"), nullptr);
+      }
+
+      const PluginPtr restored(creator->createPlugin(
+          "gemm_wide_zp", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+      ASSERT_NE(restored, nullptr);
+      if (has_zp) {
+        EXPECT_TRUE(
+            TakesInputTypes(restored.get(), {kBf16, kInt64, kInt64, kInt64,
+                                             kFloat}));
+      } else {
+        EXPECT_TRUE(
+            TakesInputTypes(restored.get(), {kBf16, kInt64, kInt64, kFloat}));
+      }
+
+      auto* build = BuildOf(restored.get());
+      ASSERT_NE(build, nullptr);
+      const int32_t num_inputs = has_zp ? 5 : 4;
+      for (const int32_t act_rows : {128, 1024}) {
+        std::vector<nvinfer1::DynamicPluginTensorDesc> in(num_inputs);
+        in[0].desc.type = kBf16;
+        in[0].desc.dims = nvinfer1::Dims3{1, act_rows, form.columns};
+        for (int32_t i = 1; i < num_inputs - 1; ++i) {
+          in[i].desc.type = kInt64;
+          in[i].desc.dims.nbDims = 1;
+          in[i].desc.dims.d[0] = 1 << 20;
+        }
+        in[num_inputs - 1].desc.type = kFloat;
+        in[num_inputs - 1].desc.dims.nbDims = 1;
+        in[num_inputs - 1].desc.dims.d[0] = form.columns;
+        for (auto& d : in) {
+          d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+          d.min = d.opt = d.max = d.desc.dims;
+        }
+        nvinfer1::DynamicPluginTensorDesc out{};
+        out.desc.type = kBf16;
+        out.desc.format = nvinfer1::TensorFormat::kLINEAR;
+        out.desc.dims = nvinfer1::Dims3{1, act_rows, form.rows / 2};
+        out.min = out.opt = out.max = out.desc.dims;
+        const LiteRtNvidiaGemmShape shape = {
+            act_rows, form.columns, form.rows / 2, form.gate, block, 4};
+        const size_t expected =
+            has_zp ? LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&shape)
+                   : LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape);
+        EXPECT_EQ(build->getWorkspaceSize(in.data(), num_inputs, &out, 1),
+                  expected)
+            << "block=" << block << " has_zp=" << has_zp
+            << " act_rows=" << act_rows;
+      }
+    }
+  }
 }
 
 }  // namespace
