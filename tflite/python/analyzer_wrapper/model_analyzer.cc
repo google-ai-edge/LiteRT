@@ -411,7 +411,8 @@ class StreamErrorReporter : public ErrorReporter {
 std::string get_printable_string(const std::string& src) {
   std::stringstream out;
   for (auto it = src.begin(); it != src.end(); ++it) {
-    out << ((*it == '\n' || isprint(*it)) ? *it : '.');
+    const int c = static_cast<unsigned char>(*it);
+    out << ((*it == '\n' || isprint(c)) ? *it : '.');
   }
   return out.str();
 }
