@@ -625,7 +625,12 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
           pos_idx >= 0 ? &inputs[pos_idx].max : nullptr;
       if (IsPrefillBiasMode(q, inputs[3].max, pos_dims, has_rel_bias_ != 0,
                             has_sink_ != 0, has_pos_ != 0, bounds_mask_ != 0)) {
-        return 0;
+        const int32_t mask_rows = static_cast<int32_t>(
+            bounds_mask_ != 0 ? (inputs[3].max.d[0] - 1) : inputs[3].max.d[2]);
+        return LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(
+            static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+            mask_rows, static_cast<int32_t>(k.d[2]),
+            static_cast<int32_t>(q.d[3]));
       }
       return LiteRtNvidiaDecodeAttentionWorkspaceBytes(
           static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
@@ -732,12 +737,12 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
           status = LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
               inputs[0], q_bf16, inputs[1], inputs[2],
               static_cast<const int32_t*>(inputs[3]), mask_rows, heads, rows,
-              seq, depth, fill_, &bias, outputs[0], stream);
+              seq, depth, fill_, &bias, outputs[0], stream, workspace);
         } else {
           status = LiteRtNvidiaLaunchPrefillBiasAttention(
               inputs[0], q_bf16, inputs[1], inputs[2],
               static_cast<const bool*>(inputs[3]), mask_rows, heads, rows, seq,
-              depth, fill_, &bias, outputs[0], stream);
+              depth, fill_, &bias, outputs[0], stream, workspace);
         }
       } else {
         LiteRtNvidiaDecodeAttentionBiasParams bias = {};

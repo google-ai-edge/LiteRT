@@ -26,6 +26,7 @@
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention_tc128.h"
+#include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
 namespace {
 
@@ -677,7 +678,14 @@ TEST(DecodeAttentionPluginSerializationTest,
   EXPECT_FALSE(build->supportsFormatCombination(3, io.data(), 5, 1));
   io[3].desc.type = nvinfer1::DataType::kINT32;
 
-  EXPECT_EQ(build->getWorkspaceSize(io.data(), 5, &io[5], 1), 0u);
+  // Few-row long-context prefill (rows=1024, heads=2, seq=65536) uses 4 splits.
+  constexpr size_t kExpectedBoundsWs =
+      size_t{4} * kHeads * kRows * (128 + 2) * sizeof(float);
+  EXPECT_EQ(build->getWorkspaceSize(io.data(), 5, &io[5], 1),
+            kExpectedBoundsWs);
+  EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(kHeads, kRows,
+                                                           kTokens, kSeq, 128),
+            kExpectedBoundsWs);
 
   // Invalid bounds-mask shapes and types must be rejected.
   inputs[3].type = nvinfer1::DataType::kBOOL;
@@ -700,6 +708,110 @@ TEST(DecodeAttentionPluginSerializationTest,
   inputs[2].dims.d[3] = 256;
   output.dims.d[3] = 256;
   EXPECT_NE(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
+}
+
+TEST(DecodeAttentionPluginSerializationTest,
+     PrefillSplitKWorkspacePolicyAndKillSwitchInvariance) {
+  EnsureDecodeAttentionPluginRegistered();
+
+  // Few-row prefill (tokens=128, group=16, rows=2048, heads=2): 32*2=64 CTAs
+  // -> splits=4 at seq>=8192 -> 8,519,680 B (8.125 MiB); 0 B for seq<8192.
+  constexpr size_t kExpectedSplit4Bytes =
+      size_t{4} * 2 * 2048 * (128 + 2) * sizeof(float);
+  static_assert(kExpectedSplit4Bytes == 8519680u,
+                "Expected 8,519,680 B for 4-split prefill workspace");
+  EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionSplits(2, 2048, 128, 4096, 128), 1);
+  EXPECT_EQ(
+      LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(2, 2048, 128, 4096, 128),
+      0u);
+  for (const int32_t seq : {8192, 65536, 262144, 393216}) {
+    EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionSplits(2, 2048, 128, seq, 128), 4)
+        << "seq=" << seq;
+    EXPECT_EQ(
+        LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(2, 2048, 128, seq, 128),
+        kExpectedSplit4Bytes)
+        << "seq=" << seq;
+  }
+
+  // Wide prefill (tokens=1024, group=16, rows=16384, heads=2): 256*2=512 CTAs
+  // -> splits=1 -> 0 B workspace across all context lengths.
+  for (const int32_t seq : {4096, 8192, 65536, 262144, 393216}) {
+    EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionSplits(2, 16384, 1024, seq, 128),
+              1)
+        << "seq=" << seq;
+    EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(2, 16384, 1024,
+                                                             seq, 128),
+              0u)
+        << "seq=" << seq;
+  }
+
+  // Non-128 depths (depth 256/512) and invalid shapes return splits=1, 0 B.
+  for (const int32_t depth : {64, 256, 512}) {
+    EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionSplits(2, 2048, 128, 65536,
+                                                     depth),
+              1);
+    EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(2, 2048, 128,
+                                                             65536, depth),
+              0u);
+  }
+  EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(0, 2048, 128, 65536,
+                                                           128),
+            0u);
+  EXPECT_EQ(LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(2, 2000, 128, 65536,
+                                                           128),
+            0u);
+
+  // Plugin getWorkspaceSize matches policy for both bool-mask and bounds-mask
+  // prefill plugins and stays invariant across runtime kill-switch toggles.
+  for (const bool bounds_mask : {false, true}) {
+    std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateDecodeAttentionPlugin(
+        -1.0e9f, /*new_keys=*/false, nullptr, /*window=*/65536,
+        /*row_tokens=*/0, /*has_rel_bias=*/false, /*has_sink=*/false,
+        /*has_pos=*/true, bounds_mask));
+    ASSERT_NE(plugin, nullptr);
+    auto* build = BuildOf(plugin.get());
+    ASSERT_NE(build, nullptr);
+
+    auto make_io = [&](int32_t tokens, int32_t rows, int32_t seq) {
+      std::array<nvinfer1::DynamicPluginTensorDesc, 6> io{};
+      io[0].desc.dims = nvinfer1::Dims4{1, 2, rows, 128};
+      io[0].desc.type = nvinfer1::DataType::kBF16;
+      io[1].desc.dims = nvinfer1::Dims4{1, 2, seq, 128};
+      io[1].desc.type = nvinfer1::DataType::kHALF;
+      io[2] = io[1];
+      if (bounds_mask) {
+        io[3].desc.dims = nvinfer1::Dims2{tokens + 1, 2};
+        io[3].desc.type = nvinfer1::DataType::kINT32;
+      } else {
+        io[3].desc.dims = nvinfer1::Dims4{1, 1, tokens, seq};
+        io[3].desc.type = nvinfer1::DataType::kBOOL;
+      }
+      io[4].desc.dims.nbDims = 1;
+      io[4].desc.dims.d[0] = tokens;
+      io[4].desc.type = nvinfer1::DataType::kINT32;
+      io[5] = io[0];
+      for (auto& d : io) {
+        d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+        d.min = d.opt = d.max = d.desc.dims;
+      }
+      return io;
+    };
+
+    auto io_128 = make_io(/*tokens=*/128, /*rows=*/2048, /*seq=*/65536);
+    LiteRtNvidiaSetPrefillBiasAttentionSplitK(1);
+    EXPECT_EQ(build->getWorkspaceSize(io_128.data(), 5, &io_128[5], 1),
+              kExpectedSplit4Bytes)
+        << "bounds_mask=" << bounds_mask;
+    LiteRtNvidiaSetPrefillBiasAttentionSplitK(0);
+    EXPECT_EQ(build->getWorkspaceSize(io_128.data(), 5, &io_128[5], 1),
+              kExpectedSplit4Bytes)
+        << "bounds_mask=" << bounds_mask;
+    LiteRtNvidiaSetPrefillBiasAttentionSplitK(-1);
+
+    auto io_1024 = make_io(/*tokens=*/1024, /*rows=*/16384, /*seq=*/65536);
+    EXPECT_EQ(build->getWorkspaceSize(io_1024.data(), 5, &io_1024[5], 1), 0u)
+        << "bounds_mask=" << bounds_mask;
+  }
 }
 
 }  // namespace

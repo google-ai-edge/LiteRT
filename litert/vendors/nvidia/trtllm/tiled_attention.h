@@ -159,7 +159,8 @@ extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled();
 //   pos      [tokens] int32 device pointer (required when rel_bias != null or
 //            window > 0)
 //   out      [1, heads, group * tokens, 128] in q's type
-// Requires 0 bytes of workspace.
+// Workspace size is given by LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes
+// (0 bytes when Split-K is not used).
 struct LiteRtNvidiaPrefillBiasParams {
   const void* rel_bias;
   int32_t rel_len;
@@ -171,11 +172,31 @@ struct LiteRtNvidiaPrefillBiasParams {
 extern "C" bool LiteRtNvidiaPrefillBiasAttentionSupports(
     int32_t heads, int32_t rows, int32_t mask_rows, int32_t depth, int32_t seq);
 
+// Split-K factor for depth-128 prefill attention: returns
+// clamp(256 / (ceil(rows / 64) * heads), 1, 4) when supported,
+// ceil(rows / 64) * heads < 256, and seq >= 8192; otherwise 1.
+extern "C" int32_t LiteRtNvidiaPrefillBiasAttentionSplits(
+    int32_t heads, int32_t rows, int32_t mask_rows, int32_t seq, int32_t depth);
+
+// Depends only on the shape (invariant across runtime kill switches so one
+// compiled engine supports instant LITERT_NVIDIA_PREFILL_SPLIT_K=0 fallback).
+extern "C" size_t LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(
+    int32_t heads, int32_t rows, int32_t mask_rows, int32_t seq, int32_t depth);
+
+// Overrides LITERT_NVIDIA_PREFILL_SPLIT_K for tests: 0 disables Split-K,
+// > 0 forces enabled, < 0 restores the environment variable (default on).
+extern "C" void LiteRtNvidiaSetPrefillBiasAttentionSplitK(int32_t enabled);
+
+// Overrides LITERT_NVIDIA_PREFILL_128ROW for tests: 0 disables the 128-row
+// wide prefill CTA tile, > 0 forces enabled, < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetPrefillBiasAttention128Row(int32_t enabled);
+
 extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(
     const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,
     int32_t mask_rows, int32_t heads, int32_t rows, int32_t seq, int32_t depth,
     float fill, const LiteRtNvidiaPrefillBiasParams* bias, void* out,
-    cudaStream_t stream);
+    cudaStream_t stream, void* workspace = nullptr);
 
 // Same as LiteRtNvidiaLaunchPrefillBiasAttention, taking a compact INT32
 // [mask_rows + 1, 2] device bounds table instead of a full [mask_rows, seq]
@@ -189,5 +210,6 @@ extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
     const void* q, bool q_bf16, const void* k, const void* v,
     const int32_t* mask_bounds, int32_t mask_rows, int32_t heads, int32_t rows,
     int32_t seq, int32_t depth, float fill,
-    const LiteRtNvidiaPrefillBiasParams* bias, void* out, cudaStream_t stream);
+    const LiteRtNvidiaPrefillBiasParams* bias, void* out, cudaStream_t stream,
+    void* workspace = nullptr);
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_TILED_ATTENTION_H_
