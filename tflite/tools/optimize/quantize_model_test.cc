@@ -35,6 +35,7 @@ limitations under the License.
 #include "tflite/schema/schema_generated.h"
 #include "tflite/schema/schema_utils.h"
 #include "tflite/testing/util.h"
+#include "tflite/version.h"
 
 // Note: More rigorous model tests can be found in subgraph_quantizer_test.cc
 
@@ -2303,6 +2304,94 @@ TEST_P(BiasInputTest, QuantizationSucceeds) {
     EXPECT_EQ(status, kTfLiteError);
   }
 }
+
+// Builds a float SUM model over {1, 2, 3, 4}, which is either a graph input or
+// a constant, with calibration ranges for the input and for the sum.
+ModelT MakeFloatSumModel(bool constant_input) {
+  ModelT model;
+  model.version = TFLITE_SCHEMA_VERSION;
+  auto axis_buffer = std::make_unique<BufferT>();
+  axis_buffer->data = {0, 0, 0, 0};
+  model.buffers.push_back(std::make_unique<BufferT>());
+  model.buffers.push_back(std::move(axis_buffer));
+  if (constant_input) {
+    const float values[] = {1.f, 2.f, 3.f, 4.f};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(values);
+    auto input_buffer = std::make_unique<BufferT>();
+    input_buffer->data.assign(bytes, bytes + sizeof(values));
+    model.buffers.push_back(std::move(input_buffer));
+  }
+
+  auto op_code = std::make_unique<OperatorCodeT>();
+  op_code->builtin_code = BuiltinOperator_SUM;
+  op_code->deprecated_builtin_code = BuiltinOperator_SUM;
+  model.operator_codes.push_back(std::move(op_code));
+
+  auto subgraph = std::make_unique<SubGraphT>();
+  auto add_tensor = [&subgraph](const std::string& name, TensorType type,
+                                std::vector<int32_t> shape, int buffer) {
+    auto tensor = std::make_unique<TensorT>();
+    tensor->name = name;
+    tensor->type = type;
+    tensor->shape = std::move(shape);
+    tensor->buffer = buffer;
+    subgraph->tensors.push_back(std::move(tensor));
+  };
+  add_tensor("input", TensorType_FLOAT32, {4}, constant_input ? 2 : 0);
+  add_tensor("axis", TensorType_INT32, {1}, 1);
+  add_tensor("output", TensorType_FLOAT32, {}, 0);
+  for (const auto& [index, max] : {std::pair{0, 4.f}, std::pair{2, 10.f}}) {
+    auto quantization = std::make_unique<QuantizationParametersT>();
+    quantization->min = {0.f};
+    quantization->max = {max};
+    subgraph->tensors[index]->quantization = std::move(quantization);
+  }
+
+  auto op = std::make_unique<OperatorT>();
+  op->opcode_index = 0;
+  op->inputs = {0, 1};
+  op->outputs = {2};
+  op->builtin_options.Set(ReducerOptionsT());
+  subgraph->operators.push_back(std::move(op));
+  if (!constant_input) subgraph->inputs = {0};
+  subgraph->outputs = {2};
+  model.subgraphs.push_back(std::move(subgraph));
+  return model;
+}
+
+// SUM does not keep the range of its input, so an int16 SUM needs its own
+// output scale. A constant input still has the activation type.
+class QuantizeSumTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(QuantizeSumTest, Int16OutputHasItsOwnScale) {
+  ModelT model = MakeFloatSumModel(/*constant_input=*/GetParam());
+  flatbuffers::FlatBufferBuilder builder;
+  ::mlir::lite::internal::FailOnErrorReporter error_reporter;
+  ASSERT_EQ(QuantizeModelAllOperators(&builder, &model, TensorType_FLOAT32,
+                                      TensorType_FLOAT32,
+                                      /*allow_float=*/false, TensorType_INT16,
+                                      TensorType_INT64, &error_reporter),
+            kTfLiteOk);
+
+  const auto& graph = model.subgraphs[0];
+  int num_sums = 0;
+  for (const auto& node : graph->operators) {
+    if (GetBuiltinCode(model.operator_codes[node->opcode_index].get()) !=
+        BuiltinOperator_SUM) {
+      continue;
+    }
+    ++num_sums;
+    const TensorT* input = graph->tensors[node->inputs[0]].get();
+    const TensorT* output = graph->tensors[node->outputs[0]].get();
+    EXPECT_EQ(input->type, TensorType_INT16);
+    EXPECT_EQ(output->type, TensorType_INT16);
+    EXPECT_FLOAT_EQ(input->quantization->scale[0], 4.f / 32767);
+    EXPECT_FLOAT_EQ(output->quantization->scale[0], 10.f / 32767);
+  }
+  EXPECT_EQ(num_sums, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(QuantizeSumTest, QuantizeSumTest, ::testing::Bool());
 
 }  // namespace
 }  // namespace optimize
