@@ -94,6 +94,7 @@ cc_library(
     hdrs = ["context_config_builder.h"],
     deps = [
         ":common",
+        "//litert/vendors/qualcomm/core/utils:log",
         "@com_google_absl//absl/types:span",
         "@qairt//:qnn_lib_headers",
     ],
