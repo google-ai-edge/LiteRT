@@ -11806,6 +11806,7 @@ class TensorRtGraphBuilder {
       return {};
     }
     size_t found = 0;
+    size_t bounded_prefill = 0;
     for (const auto& op : subgraph.Ops()) {
       if (op.Code() != kLiteRtOpCodeShloComposite ||
           CompositeOpName(op) != "odml.sdpa_transposed") {
@@ -11850,6 +11851,28 @@ class TensorRtGraphBuilder {
           !SdpaTransposedTiledCache(match->heads, match->rows, match->mask_rows,
                                     match->depth, match->seq)) {
         block.zero_pos_prefill = true;
+        const auto k_def = op.Inputs()[1].GetDefiningOp();
+        const auto v_def = op.Inputs()[2].GetDefiningOp();
+        GroupedPrefillKeyBoundDesc bound_desc;
+        bound_desc.has_grouped_prefill_match = true;
+        bound_desc.has_linear_cache_update =
+            in_place_outputs_.count(k) != 0 &&
+            v_in_place != in_place_outputs_.end() && k_def && v_def &&
+            k_def->Get() == v_def->Get() &&
+            k_def->Code() == kLiteRtOpCodeShloComposite &&
+            CompositeOpName(*k_def) == "odml.cache_update" &&
+            !CompositeIsRingBuffer(*k_def);
+        bound_desc.has_int32_params =
+            op.Inputs().size() == 5 && !op.Inputs()[4].HasWeights() &&
+            op.Inputs()[4].ElementType() == litert::ElementType::Int32 &&
+            TensorHasShape(op.Inputs()[4], {1, 1, 1, 7});
+        bound_desc.mask_rows = match->mask_rows;
+        bound_desc.seq = match->seq;
+        if (ShouldBoundGroupedPrefillKeys(bound_desc)) {
+          block.params = op.Inputs()[4].Get();
+          block.pos_window = match->seq;
+          ++bounded_prefill;
+        }
       }
       const size_t index = attention_blocks_.size();
       attention_blocks_.push_back(block);
@@ -11861,6 +11884,12 @@ class TensorRtGraphBuilder {
                  "NVIDIA TensorRT-RTX fusing %zu sdpa_transposed composites "
                  "into the CUDA attention plugin",
                  found);
+    }
+    if (bounded_prefill != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX bounding %zu linear depth-128 prefill "
+                 "attention blocks to active key range",
+                 bounded_prefill);
     }
     return {};
   }
@@ -14829,10 +14858,17 @@ class TensorRtGraphBuilder {
     nvinfer1::ITensor* pos_tensor = nullptr;
     if (has_pos) {
       if (block.zero_pos_prefill) {
-        LITERT_ASSIGN_OR_RETURN(
-            pos_tensor,
-            AddZeroPrefillPositions(
-                static_cast<int32_t>(mask_in->getDimensions().d[2])));
+        const int32_t mask_rows =
+            static_cast<int32_t>(mask_in->getDimensions().d[2]);
+        if (block.pos_window > 0 && block.params != nullptr) {
+          LITERT_ASSIGN_OR_RETURN(
+              pos_tensor,
+              BuildBoundedPrefillPositions(tensor_map_[block.params], mask_rows,
+                                           block.pos_window));
+        } else {
+          LITERT_ASSIGN_OR_RETURN(pos_tensor,
+                                  AddZeroPrefillPositions(mask_rows));
+        }
       } else {
         LITERT_ASSIGN_OR_RETURN(pos_tensor, GetTensor(*block.pos));
         if (pos_tensor->getType() != nvinfer1::DataType::kINT32) {

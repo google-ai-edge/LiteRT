@@ -14,8 +14,11 @@
 
 #include "litert/vendors/nvidia/compiler/grouped_prefill_attention.h"
 
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -200,6 +203,147 @@ TEST(GroupedPrefillAttentionTest, RejectsShapeMismatches) {
     desc.mask_dims[3] = 0;
     EXPECT_FALSE(MatchGroupedPrefillAttention(desc).has_value());
   }
+}
+
+TEST(GroupedPrefillAttentionTest, ShouldBoundKeysAcceptsLinearAndRejectsRing) {
+  GroupedPrefillKeyBoundDesc desc;
+  desc.has_grouped_prefill_match = true;
+  desc.has_linear_cache_update = true;
+  desc.has_int32_params = true;
+  desc.mask_rows = 1024;
+  desc.seq = 65536;
+  EXPECT_TRUE(ShouldBoundGroupedPrefillKeys(desc));
+
+  {
+    auto ring = desc;
+    ring.has_linear_cache_update = false;
+    EXPECT_FALSE(ShouldBoundGroupedPrefillKeys(ring));
+  }
+  {
+    auto no_params = desc;
+    no_params.has_int32_params = false;
+    EXPECT_FALSE(ShouldBoundGroupedPrefillKeys(no_params));
+  }
+  {
+    auto not_grouped = desc;
+    not_grouped.has_grouped_prefill_match = false;
+    EXPECT_FALSE(ShouldBoundGroupedPrefillKeys(not_grouped));
+  }
+  {
+    auto bad_rows = desc;
+    bad_rows.mask_rows = 0;
+    EXPECT_FALSE(ShouldBoundGroupedPrefillKeys(bad_rows));
+  }
+  {
+    auto bad_seq = desc;
+    bad_seq.seq = 0;
+    EXPECT_FALSE(ShouldBoundGroupedPrefillKeys(bad_seq));
+  }
+}
+
+TEST(GroupedPrefillAttentionTest, BoundedPositionsFullAndPartialChunks) {
+  // Full chunk at context start, mid-context, and exact 64k capacity.
+  EXPECT_EQ(ComputeBoundedPrefillPositions({0, 1024, 1024, 1024, 0, 0, 0},
+                                           /*mask_rows=*/1024, /*seq=*/65536),
+            std::vector<int32_t>(1024, 1023));
+  EXPECT_EQ(ComputeBoundedPrefillPositions({32768, 33792, 33792, 1024, 0, 0, 0},
+                                           /*mask_rows=*/1024, /*seq=*/65536),
+            std::vector<int32_t>(1024, 33791));
+  EXPECT_EQ(ComputeBoundedPrefillPositions({64512, 65536, 65536, 1024, 0, 0, 0},
+                                           /*mask_rows=*/1024, /*seq=*/65536),
+            std::vector<int32_t>(1024, 65535));
+
+  // Partial chunk: active rows get active - 1, padded rows get -1.
+  {
+    const auto pos = ComputeBoundedPrefillPositions(
+        {4096, 4296, 4296, 200, 0, 0, 0}, /*mask_rows=*/1024, /*seq=*/65536);
+    ASSERT_EQ(pos.size(), 1024u);
+    for (int32_t t = 0; t < 200; ++t) {
+      EXPECT_EQ(pos[t], 4295) << "t=" << t;
+    }
+    for (int32_t t = 200; t < 1024; ++t) {
+      EXPECT_EQ(pos[t], -1) << "t=" << t;
+    }
+  }
+  // Single valid token in a 128-row chunk.
+  {
+    const auto pos = ComputeBoundedPrefillPositions(
+        {0, 1, 1, 1, 0, 0, 0}, /*mask_rows=*/128, /*seq=*/32768);
+    ASSERT_EQ(pos.size(), 128u);
+    EXPECT_EQ(pos[0], 0);
+    for (int32_t t = 1; t < 128; ++t) {
+      EXPECT_EQ(pos[t], -1) << "t=" << t;
+    }
+  }
+  // Valid count greater than mask_rows leaves every row active.
+  EXPECT_EQ(ComputeBoundedPrefillPositions({0, 2048, 2048, 2048, 0, 0, 0},
+                                           /*mask_rows=*/1024, /*seq=*/8192),
+            std::vector<int32_t>(1024, 2047));
+  // Broadcast mask (mask_rows == 1) always receives bound_pos.
+  EXPECT_EQ(ComputeBoundedPrefillPositions({100, 120, 120, 20, 0, 0, 0},
+                                           /*mask_rows=*/1, /*seq=*/4096),
+            std::vector<int32_t>({119}));
+}
+
+TEST(GroupedPrefillAttentionTest, BoundedPositionsFallbackCases) {
+  constexpr int32_t kRows = 64;
+  constexpr int32_t kSeq = 4096;
+  const std::vector<int32_t> all_seq(kRows, kSeq - 1);
+
+  // Zero / negative / out-of-range active count falls back to full capacity
+  // and disables padding skips.
+  EXPECT_EQ(ComputeBoundedPrefillPositions({0, 0, 0, 0, 0, 0, 0}, kRows, kSeq),
+            all_seq);
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({0, 10, -5, 10, 0, 0, 0}, kRows, kSeq),
+      all_seq);
+  EXPECT_EQ(ComputeBoundedPrefillPositions({4000, kSeq + 1, kSeq + 1, 0, 0, 0,
+                                            0},
+                                           kRows, kSeq),
+            all_seq);
+  EXPECT_EQ(ComputeBoundedPrefillPositions(
+                {std::numeric_limits<int32_t>::min(),
+                 std::numeric_limits<int32_t>::max(),
+                 std::numeric_limits<int32_t>::max(), 0, 0, 0, 0},
+                kRows, kSeq),
+            all_seq);
+
+  // Valid params[2] with missing or inconsistent params[0]/params[1] keeps the
+  // key bound `active - 1` but disables the `-1` padding skip.
+  const std::vector<int32_t> all_499(kRows, 499);
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({0, 0, 500, 0, 0, 0, 0}, kRows, kSeq),
+      all_499);
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({-1, 500, 500, 0, 0, 0, 0}, kRows, kSeq),
+      all_499);
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({-5, 10, 10, 0, 0, 0, 0}, kRows, kSeq),
+      std::vector<int32_t>(kRows, 9));
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({500, 500, 500, 0, 0, 0, 0}, kRows, kSeq),
+      all_499);
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({600, 500, 500, 0, 0, 0, 0}, kRows, kSeq),
+      all_499);
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({100, 120, 500, 0, 0, 0, 0}, kRows, kSeq),
+      all_499);
+  EXPECT_EQ(
+      ComputeBoundedPrefillPositions({100, 200, 500, 0, 0, 0, 0}, kRows, kSeq),
+      all_499);
+  EXPECT_EQ(ComputeBoundedPrefillPositions(
+                {std::numeric_limits<int32_t>::min(), 500, 500, 0, 0, 0, 0},
+                kRows, kSeq),
+            all_499);
+
+  // Non-positive dimensions return empty.
+  EXPECT_TRUE(
+      ComputeBoundedPrefillPositions({0, 10, 10, 10, 0, 0, 0}, 0, kSeq)
+          .empty());
+  EXPECT_TRUE(
+      ComputeBoundedPrefillPositions({0, 10, 10, 10, 0, 0, 0}, kRows, 0)
+          .empty());
 }
 
 }  // namespace

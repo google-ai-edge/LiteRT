@@ -16,9 +16,11 @@
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_GROUPED_PREFILL_ATTENTION_H_
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace litert::nvidia {
 
@@ -144,6 +146,59 @@ inline std::optional<GroupedPrefillAttentionMatch> MatchGroupedPrefillAttention(
 
   return GroupedPrefillAttentionMatch{heads,     group, tokens, rows,
                                       mask_rows, depth, seq};
+}
+
+// Pure host predicate deciding whether a matched depth-128 grouped prefill
+// attention op can bound its key scan to the active prefix of a linear KV
+// cache using `odml.sdpa_transposed`'s int32 [1, 1, 1, 7] params tensor.
+// Ring caches are excluded because slot != position once the ring wraps.
+struct GroupedPrefillKeyBoundDesc {
+  bool has_grouped_prefill_match = false;
+  bool has_linear_cache_update = false;
+  bool has_int32_params = false;
+  int32_t mask_rows = 0;
+  int32_t seq = 0;
+};
+
+inline bool ShouldBoundGroupedPrefillKeys(
+    const GroupedPrefillKeyBoundDesc& desc) {
+  return desc.has_grouped_prefill_match && desc.has_linear_cache_update &&
+         desc.has_int32_params && desc.mask_rows > 0 && desc.seq > 0;
+}
+
+// Computes the per-row INT32 position vector [mask_rows] passed with
+// `window = seq` to tiled depth-128 prefill attention over a linear cache of
+// capacity `seq`. Mirrors the TensorRT layer chain in
+// `BuildBoundedPrefillPositions` (`float_prefill_attention_lowering.inc`):
+//
+// - `active_valid = (params[2] > 0) && (params[2] <= seq)`.
+// - `active = active_valid ? params[2] : seq`, `bound_pos = active - 1`.
+//   Because `window = seq` and `0 <= bound_pos < seq`, the kernel scans only
+//   keys `[0, active)` and keeps every key `j < active` that the bool mask
+//   keeps — valid for causal, bidirectional, and vision-bidirectional masks
+//   alike, since no slot `>= active` holds a populated key.
+// - When `active_valid && params[0] >= 0 && params[1] > params[0] &&
+//   params[1] == params[2]`, rows `t >= params[1] - params[0]` are guaranteed
+//   padding rows of a partial chunk and receive position `-1`, so all-padded
+//   CTAs scan zero key tiles and emit 0.0. Otherwise no row is marked padded.
+inline std::vector<int32_t> ComputeBoundedPrefillPositions(
+    const std::array<int32_t, 7>& params, int32_t mask_rows, int32_t seq) {
+  if (mask_rows <= 0 || seq <= 0) {
+    return {};
+  }
+  const int32_t p0 = params[0];
+  const int32_t p1 = params[1];
+  const int32_t p2 = params[2];
+  const bool active_valid = (p2 > 0) && (p2 <= seq);
+  const int32_t active = active_valid ? p2 : seq;
+  const int32_t bound_pos = active - 1;
+  const bool has_pad_bound = active_valid && p0 >= 0 && p1 > p0 && p1 == p2;
+  const int32_t valid_rows = has_pad_bound ? (p1 - p0) : mask_rows;
+  std::vector<int32_t> positions(static_cast<size_t>(mask_rows), -1);
+  for (int32_t t = 0; t < mask_rows; ++t) {
+    positions[static_cast<size_t>(t)] = t < valid_rows ? bound_pos : -1;
+  }
+  return positions;
 }
 
 }  // namespace litert::nvidia

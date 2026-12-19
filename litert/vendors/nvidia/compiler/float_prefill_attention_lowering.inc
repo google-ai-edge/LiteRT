@@ -16,6 +16,9 @@
 // includes this file inside the class:
 //   - Shared zero-position constant builder for tiled depth-128 prefill
 //     attention (rel_bias=null, sink=null, window=0).
+//   - Shared active-key-bounded position vector builder for linear full-context
+//     depth-128 prefill attention (`window = seq`), derived from
+//     `odml.sdpa_transposed`'s int32 [1, 1, 1, 7] params tensor.
 //   - Lowering of odml.fused_sdpa_cache_update on float (FP16-stored) ring
 //     caches at head depth 128: concat(ring, new) -> tiled depth-128 attention
 //     -> ring write via CacheUpdatePlugin(ring=true, transposed=true,
@@ -23,7 +26,21 @@
 //     KVCacheUpdate.
 
 private:
+struct BoundedPrefillPosKey {
+  nvinfer1::ITensor* params = nullptr;
+  int32_t mask_rows = 0;
+  int32_t seq = 0;
+  bool operator<(const BoundedPrefillPosKey& other) const {
+    if (params != other.params) {
+      return std::less<const nvinfer1::ITensor*>{}(params, other.params);
+    }
+    if (mask_rows != other.mask_rows) return mask_rows < other.mask_rows;
+    return seq < other.seq;
+  }
+};
+
 std::unordered_map<int32_t, nvinfer1::ITensor*> zero_prefill_positions_;
+std::map<BoundedPrefillPosKey, nvinfer1::ITensor*> bounded_prefill_positions_;
 std::map<std::pair<nvinfer1::ITensor*, int32_t>, nvinfer1::ITensor*>
     float_ring_update_params_;
 nvinfer1::ITensor* float_ring_zero_base_ = nullptr;
@@ -42,6 +59,107 @@ Expected<nvinfer1::ITensor*> AddZeroPrefillPositions(int32_t mask_rows) {
   LITERT_ASSIGN_OR_RETURN(
       auto* pos, AddInt32Constant(zeros, dims, "prefill_attention_zero_pos"));
   zero_prefill_positions_[mask_rows] = pos;
+  return pos;
+}
+
+// Builds the shared [mask_rows] INT32 position vector for linear full-context
+// depth-128 prefill attention (`window = seq`), mirroring
+// `ComputeBoundedPrefillPositions` in `grouped_prefill_attention.h`:
+//   active_valid  = (params[2] > 0) xor (seq < params[2])
+//   active        = active_valid ? params[2] : seq
+//   bound_pos     = active - 1
+//   has_pad_bound = active_valid && params[0] > -1 && params[1] > params[0] &&
+//                   params[1] == params[2]
+//   valid_rows    = has_pad_bound ? (params[1] - params[0]) : mask_rows
+//   pos[t]        = (t < valid_rows) ? bound_pos : -1
+Expected<nvinfer1::ITensor*> BuildBoundedPrefillPositions(
+    nvinfer1::ITensor* params, int32_t mask_rows, int32_t seq) {
+  if (params == nullptr || params->getType() != nvinfer1::DataType::kINT32 ||
+      mask_rows <= 0 || seq <= 0) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "Invalid arguments for bounded prefill attention positions");
+  }
+  const BoundedPrefillPosKey key{params, mask_rows, seq};
+  if (const auto it = bounded_prefill_positions_.find(key);
+      it != bounded_prefill_positions_.end()) {
+    return it->second;
+  }
+  const auto binary =
+      [&](nvinfer1::ITensor* a, nvinfer1::ITensor* b,
+          nvinfer1::ElementWiseOperation op) -> nvinfer1::ITensor* {
+    if (a == nullptr || b == nullptr) return nullptr;
+    auto* layer = network_->addElementWise(*a, *b, op);
+    return layer == nullptr ? nullptr : layer->getOutput(0);
+  };
+  const auto select = [&](nvinfer1::ITensor* cond, nvinfer1::ITensor* a,
+                          nvinfer1::ITensor* b) -> nvinfer1::ITensor* {
+    if (cond == nullptr || a == nullptr || b == nullptr) return nullptr;
+    auto* layer = network_->addSelect(*cond, *a, *b);
+    return layer == nullptr ? nullptr : layer->getOutput(0);
+  };
+
+  const auto add_const = [&](const std::vector<int32_t>& values,
+                             nvinfer1::Dims dims,
+                             const char* name) -> nvinfer1::ITensor* {
+    owned_weights_.emplace_back(values.size() * sizeof(int32_t));
+    std::memcpy(owned_weights_.back().data(), values.data(),
+                owned_weights_.back().size());
+    nvinfer1::Weights weights{nvinfer1::DataType::kINT32,
+                              owned_weights_.back().data(),
+                              static_cast<int64_t>(values.size())};
+    auto* layer = network_->addConstant(dims, weights);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) return nullptr;
+    layer->getOutput(0)->setName(KeepName(UniqueName(name)));
+    return layer->getOutput(0);
+  };
+
+  LITERT_ASSIGN_OR_RETURN(auto* flat,
+                          ReshapeTensor(params, nvinfer1::Dims{1, {7}}));
+  LITERT_ASSIGN_OR_RETURN(auto* p0, SliceTensor1d(flat, 0, 1));
+  LITERT_ASSIGN_OR_RETURN(auto* p1, SliceTensor1d(flat, 1, 1));
+  LITERT_ASSIGN_OR_RETURN(auto* p2, SliceTensor1d(flat, 2, 1));
+
+  const nvinfer1::Dims one_dim{1, {1}};
+  nvinfer1::ITensor* zero_1 = add_const({0}, one_dim, "prefill_bound_zero");
+  nvinfer1::ITensor* one_1 = add_const({1}, one_dim, "prefill_bound_one");
+  nvinfer1::ITensor* neg_one_1 =
+      add_const({-1}, one_dim, "prefill_bound_neg_one");
+  nvinfer1::ITensor* seq_1 = add_const({seq}, one_dim, "prefill_bound_seq");
+  nvinfer1::ITensor* mask_rows_1 =
+      add_const({mask_rows}, one_dim, "prefill_bound_mask_rows");
+
+  std::vector<int32_t> iota(static_cast<size_t>(mask_rows));
+  for (int32_t t = 0; t < mask_rows; ++t) {
+    iota[static_cast<size_t>(t)] = t;
+  }
+  nvinfer1::ITensor* row_idx =
+      add_const(iota, nvinfer1::Dims{1, {mask_rows}}, "prefill_bound_row_idx");
+
+  using Op = nvinfer1::ElementWiseOperation;
+  // (p2 > 0) xor (seq < p2): true iff 0 < p2 <= seq (since seq > 0).
+  nvinfer1::ITensor* active_valid = binary(
+      binary(p2, zero_1, Op::kGREATER), binary(seq_1, p2, Op::kLESS), Op::kXOR);
+  nvinfer1::ITensor* active = select(active_valid, p2, seq_1);
+  nvinfer1::ITensor* bound_pos = binary(active, one_1, Op::kSUB);
+
+  // Padding guard: 0 <= p0 < p1 == p2 <= seq.
+  nvinfer1::ITensor* p0_nonneg = binary(p0, neg_one_1, Op::kGREATER);
+  nvinfer1::ITensor* p1_gt_p0 = binary(p1, p0, Op::kGREATER);
+  nvinfer1::ITensor* p1_eq_p2 = binary(p1, p2, Op::kEQUAL);
+  nvinfer1::ITensor* has_pad_bound =
+      binary(binary(active_valid, p0_nonneg, Op::kAND),
+             binary(p1_gt_p0, p1_eq_p2, Op::kAND), Op::kAND);
+  nvinfer1::ITensor* valid_rows =
+      select(has_pad_bound, binary(p1, p0, Op::kSUB), mask_rows_1);
+
+  nvinfer1::ITensor* row_active = binary(row_idx, valid_rows, Op::kLESS);
+  nvinfer1::ITensor* pos = select(row_active, bound_pos, neg_one_1);
+  if (pos == nullptr) {
+    return Error(kLiteRtStatusErrorCompilation,
+                 "Failed to build bounded prefill attention positions");
+  }
+  pos->setName(KeepName(UniqueName("prefill_attention_bounded_pos")));
+  bounded_prefill_positions_[key] = pos;
   return pos;
 }
 
