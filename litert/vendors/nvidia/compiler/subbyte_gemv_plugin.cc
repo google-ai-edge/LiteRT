@@ -103,7 +103,15 @@ constexpr char kScalesFp32Field[] = "scales_fp32";
 // any other rows feed output 1 plain.
 constexpr char kGateFirstField[] = "gate_first";
 constexpr char kGateSizeField[] = "gate_size";
-constexpr int kFields = 18;
+// Written only when set (blockwise weights): an FP32 zero point per scale
+// block is the input after the scales, and with zero_point_offset >= 0 that
+// input is the holder, the zero points that many bytes into its segment.
+constexpr char kHasZeroPointsField[] = "has_zero_points";
+constexpr char kZeroPointOffsetField[] = "zero_point_offset";
+constexpr int kFields = 20;
+// The scale block of the blockwise kernels before wide blocks: the block the
+// launches of existing engines keep.
+constexpr int32_t kNarrowScaleBlock = 32;
 
 // The activation rows [..., columns] of a descriptor, or 0.
 int64_t ActivationRows(const nvinfer1::Dims& dims, int32_t columns) {
@@ -133,7 +141,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                     int32_t row_positions, int32_t int8_blockwise,
                     int32_t slot_rows = 0, int32_t output_fp32 = 0,
                     int32_t scales_fp32 = 0, int32_t gate_first = 0,
-                    int32_t gate_size = 0) noexcept
+                    int32_t gate_size = 0, int32_t has_zero_points = 0,
+                    int64_t zero_point_offset = -1) noexcept
       : bit_width_(bit_width),
         rows_(rows),
         columns_(columns),
@@ -152,6 +161,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         scales_fp32_(scales_fp32),
         gate_first_(gate_first),
         gate_size_(gate_size),
+        has_zero_points_(has_zero_points),
+        zero_point_offset_(zero_point_offset),
         fields_{},
         field_collection_{0, fields_.data()} {
     int32_t n = 0;
@@ -196,6 +207,14 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
       fields_[n++] = {kGateSizeField, &gate_size_,
                       nvinfer1::PluginFieldType::kINT32, 1};
     }
+    if (has_zero_points_ != 0) {
+      fields_[n++] = {kHasZeroPointsField, &has_zero_points_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+      if (zero_point_offset_ >= 0) {
+        fields_[n++] = {kZeroPointOffsetField, &zero_point_offset_,
+                        nvinfer1::PluginFieldType::kINT64, 1};
+      }
+    }
     field_collection_ = {n, fields_.data()};
   }
 
@@ -229,7 +248,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
         holder_granule_, scale_block_, scale_offset_, norm_eps_,
         norm_multiplier_, row_positions_, int8_blockwise_, /*slot_rows=*/1,
-        output_fp32_, scales_fp32_, gate_first_, gate_size_);
+        output_fp32_, scales_fp32_, gate_first_, gate_size_, has_zero_points_,
+        zero_point_offset_);
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
@@ -237,7 +257,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
         holder_granule_, scale_block_, scale_offset_, norm_eps_,
         norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_,
-        output_fp32_, scales_fp32_, gate_first_, gate_size_);
+        output_fp32_, scales_fp32_, gate_first_, gate_size_, has_zero_points_,
+        zero_point_offset_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -357,8 +378,15 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     cudaError_t status = cudaErrorInvalidValue;
     const uint8_t* weights = Weights(input_desc[1].dims, inputs[1]);
     const void* scales = Scales(input_desc[2].dims, inputs[2]);
+    // The zero points, when the weights have them, come after the scales and
+    // before the fused norm's scale vector.
+    const float* zero_points =
+        has_zero_points_ != 0 ? ZeroPoints(input_desc[3].dims, inputs[3])
+                              : nullptr;
     const float* norm_scale =
-        norm_eps_ >= 0.0f ? static_cast<const float*>(inputs[3]) : nullptr;
+        norm_eps_ >= 0.0f
+            ? static_cast<const float*>(inputs[NormScaleInput()])
+            : nullptr;
     // The rows' positions, one per row, tell the chunk's rows from the
     // padding past them (LITERT_NVIDIA_GEMM_INT8_REAL_ROWS=0: every row
     // chooses the int8 path's outlier dims, as before).
@@ -368,8 +396,9 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
       positions = static_cast<const int32_t*>(inputs[InputCount() - 1]);
     }
     if (weights == nullptr || scales == nullptr ||
+        (has_zero_points_ != 0 && zero_points == nullptr) ||
         (norm_eps_ >= 0.0f && norm_scale == nullptr)) {
-      // The weights or scales input does not hold this plugin's.
+      // The weights, scales or zero points input does not hold this plugin's.
     } else if (gemm_ == 0) {
       if (rows < 1 || rows > kLiteRtNvidiaSubbyteGemvMaxRows) {
       } else if (gate_size_ != 0) {
@@ -379,6 +408,13 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                            OutputCount() == 2 ? outputs[1] : nullptr, columns_,
                            rows_, gate_first_, gate_size_, stream)
                      : cudaErrorInvalidValue;
+      } else if (WideBlocks()) {
+        // A scale block wider than 32 input dims or zero points: the
+        // dequantized weight in FP32 inside the kernel, one launch.
+        status = LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+            inputs[0], weights, scales, zero_points, scale_block_, norm_scale,
+            norm_eps_, norm_multiplier_, outputs[0], static_cast<int>(rows),
+            columns_, OutputChannels(), gate_, slot_rows_, stream);
       } else if (scale_block_ != 0 && slot_rows_ != 0) {
         status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
             inputs[0], weights, scales, norm_scale, norm_eps_, norm_multiplier_,
@@ -524,13 +560,33 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                                 : nvinfer1::DataType::kINT8;
   }
 
-  // A fused RMS norm (norm_eps >= 0) adds its FP32 scale vector as a
-  // fourth input; the rows' positions (row_positions) come last, INT32.
+  // A fused RMS norm (norm_eps >= 0) adds its FP32 scale vector as an input
+  // after the scales, or after the zero points when the weights have them
+  // (has_zero_points); the rows' positions (row_positions) come last, INT32.
   int32_t InputCount() const noexcept {
-    return 3 + (norm_eps_ >= 0.0f ? 1 : 0) + (row_positions_ != 0 ? 1 : 0);
+    return 3 + (has_zero_points_ != 0 ? 1 : 0) + (norm_eps_ >= 0.0f ? 1 : 0) +
+           (row_positions_ != 0 ? 1 : 0);
+  }
+
+  // The input of the fused norm's scale vector.
+  int32_t NormScaleInput() const noexcept {
+    return 3 + (has_zero_points_ != 0 ? 1 : 0);
+  }
+
+  // Whether the blockwise weights take the kernels of wide scale blocks and
+  // zero points; a scale per 32 input dims without zero points keeps the
+  // launches it has always had.
+  bool WideBlocks() const noexcept {
+    return scale_block_ != 0 &&
+           (scale_block_ != kNarrowScaleBlock || has_zero_points_ != 0);
   }
 
   nvinfer1::DataType InputType(int32_t index) const noexcept {
+    if (index == 3 && has_zero_points_ != 0) {
+      // FP32 zero points, or the holder they lie in.
+      return zero_point_offset_ >= 0 ? nvinfer1::DataType::kINT64
+                                     : nvinfer1::DataType::kFLOAT;
+    }
     switch (index) {
       case 0:
         return nvinfer1::DataType::kBF16;
@@ -573,6 +629,12 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                      (scales_fp32_ != 0 ? sizeof(float) : sizeof(uint16_t))
                : static_cast<size_t>(rows_) * (columns_ / scale_block_) *
                      sizeof(uint16_t);
+  }
+
+  // The bytes of the zero points: FP32 per scale block.
+  size_t ZeroPointBytes() const noexcept {
+    return static_cast<size_t>(rows_) * (columns_ / scale_block_) *
+           sizeof(float);
   }
 
   // The segment a holder input of `dims` at `input` stands for, if `bytes`
@@ -623,6 +685,27 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     return InHolder(dims, input, scale_offset_, ScaleBytes());
   }
 
+  // The zero points in the zero points input of `dims` at `input`: the input
+  // itself where it holds one per scale block, or their place in the holder;
+  // nullptr otherwise.
+  const float* ZeroPoints(const nvinfer1::Dims& dims,
+                          const void* input) const noexcept {
+    if (input == nullptr) {
+      return nullptr;
+    }
+    if (zero_point_offset_ < 0) {
+      return Elements(dims) ==
+                     static_cast<int64_t>(ZeroPointBytes() / sizeof(float))
+                 ? static_cast<const float*>(input)
+                 : nullptr;
+    }
+    if (dims.nbDims != 1 || dims.d[0] <= 0) {
+      return nullptr;
+    }
+    return reinterpret_cast<const float*>(
+        InHolder(dims, input, zero_point_offset_, ZeroPointBytes()));
+  }
+
   int32_t bit_width_;
   int32_t rows_;
   int32_t columns_;
@@ -641,6 +724,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
   int32_t scales_fp32_;     // 1: FP32 per-channel scales (kScalesFp32Field)
   int32_t gate_first_;      // ranged gate's first weight row (kGateFirstField)
   int32_t gate_size_;       // 0: no ranged gate (kGateSizeField)
+  int32_t has_zero_points_;    // 1: FP32 zero points follow the scales
+  int64_t zero_point_offset_;  // >= 0: the zero points' place in the holder
   std::array<nvinfer1::PluginField, kFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -671,7 +756,10 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
              {kOutputFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
              {kScalesFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
              {kGateFirstField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-             {kGateSizeField, nullptr, nvinfer1::PluginFieldType::kINT32,
+             {kGateSizeField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kHasZeroPointsField, nullptr, nvinfer1::PluginFieldType::kINT32,
+              1},
+             {kZeroPointOffsetField, nullptr, nvinfer1::PluginFieldType::kINT64,
               1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
@@ -702,6 +790,8 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t scales_fp32 = 0;
     int32_t gate_first = 0;
     int32_t gate_size = 0;
+    int32_t has_zero_points = 0;
+    int64_t zero_point_offset = -1;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
       if (field.name == nullptr || field.data == nullptr ||
@@ -725,6 +815,8 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
           holder_granule = wide;
         } else if (std::strcmp(field.name, kScaleOffsetField) == 0) {
           scale_offset = wide;
+        } else if (std::strcmp(field.name, kZeroPointOffsetField) == 0) {
+          zero_point_offset = wide;
         }
         continue;
       }
@@ -758,6 +850,8 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         gate_first = value;
       } else if (std::strcmp(field.name, kGateSizeField) == 0) {
         gate_size = value;
+      } else if (std::strcmp(field.name, kHasZeroPointsField) == 0) {
+        has_zero_points = value;
       }
     }
     if ((gemm != 0 && gemm != 1) ||
@@ -765,14 +859,16 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         (int8_blockwise != 0 && int8_blockwise != 1) ||
         (slot_rows != 0 && slot_rows != 1) ||
         (output_fp32 != 0 && output_fp32 != 1) ||
-        (scales_fp32 != 0 && scales_fp32 != 1)) {
+        (scales_fp32 != 0 && scales_fp32 != 1) ||
+        (has_zero_points != 0 && has_zero_points != 1)) {
       return nullptr;
     }
     return CreateSubbyteGemvPlugin(
         bit_width, rows, columns, gate, gemm != 0, weight_offset,
         holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
         row_positions != 0, int8_blockwise != 0, slot_rows != 0,
-        output_fp32 != 0, scales_fp32 != 0, gate_first, gate_size);
+        output_fp32 != 0, scales_fp32 != 0, gate_first, gate_size,
+        has_zero_points != 0, zero_point_offset);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -2222,7 +2318,8 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     int64_t weight_offset, int64_t holder_granule, int32_t scale_block,
     int64_t scale_offset, float norm_eps, float norm_multiplier,
     bool row_positions, bool int8_blockwise, bool slot_rows, bool output_fp32,
-    bool scales_fp32, int32_t gate_first, int32_t gate_size) noexcept {
+    bool scales_fp32, int32_t gate_first, int32_t gate_size,
+    bool has_zero_points, int64_t zero_point_offset) noexcept {
   if (gate_size < 0 || gate_first < 0 || (gate_size == 0 && gate_first != 0)) {
     return nullptr;
   }
@@ -2260,15 +2357,29 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
       (bit_width != 4 || !(norm_multiplier == norm_multiplier))) {
     return nullptr;
   }
-  // Blockwise scales: INT4 weights, whole blocks, and scales in the holder
-  // only with a holder, at an aligned offset.
+  // Blockwise scales: INT4 weights, whole blocks of a multiple of 32 input
+  // dims, and scales in the holder only with a holder, at an aligned offset.
   if (scale_block != 0 &&
-      (scale_block != 32 || bit_width != 4 || columns % scale_block != 0)) {
+      (scale_block < kNarrowScaleBlock ||
+       scale_block % kNarrowScaleBlock != 0 || bit_width != 4 ||
+       columns % scale_block != 0)) {
     return nullptr;
   }
   if (scale_offset >= 0
           ? (scale_block == 0 || holder_granule == 0 || scale_offset % 16 != 0)
           : scale_offset != -1) {
+    return nullptr;
+  }
+  // Zero points are the blockwise GEMV's, one FP32 value per scale block
+  // (the GEMM does not take them): in the holder only with a holder, at an
+  // offset the FP32 loads are aligned at.
+  if (has_zero_points && (scale_block == 0 || gemm)) {
+    return nullptr;
+  }
+  if (zero_point_offset >= 0
+          ? (!has_zero_points || holder_granule == 0 ||
+             zero_point_offset % 4 != 0)
+          : zero_point_offset != -1) {
     return nullptr;
   }
   // Without a holder the weights input is the packed weights. With one, the
@@ -2302,7 +2413,7 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
       holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
       row_positions ? 1 : 0, int8_blockwise && gemm && scale_block != 0 ? 1 : 0,
       slot_rows ? 1 : 0, output_fp32 ? 1 : 0, scales_fp32 ? 1 : 0, gate_first,
-      gate_size);
+      gate_size, has_zero_points ? 1 : 0, zero_point_offset);
 }
 
 nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(

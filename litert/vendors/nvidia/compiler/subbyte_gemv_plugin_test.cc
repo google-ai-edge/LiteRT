@@ -29,6 +29,7 @@
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
+#include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
@@ -964,6 +965,334 @@ TEST(SubbyteGemvPluginTest, Int8ManyRowsRunAsGemmAndShareHolder) {
                 /*bit_width=*/8, kChannels, /*columns=*/48, /*gate=*/0,
                 /*gemm=*/true),
             nullptr);
+}
+
+// Wide scale blocks and zero points through an engine. The plugin's inputs in
+// their order (activation, weights, scales, zero points, the fused norm's
+// scale vector), as constants of their own and as one holder that the three
+// weight inputs share, give the bits of the kernel's own launch over the same
+// data: one row, a verify step's rows, a SwiGLU gate with the norm fused, and
+// a wide scale block without zero points.
+TEST(SubbyteGemvPluginTest, WideScaleBlocksAndZeroPointsRunInOneLaunch) {
+  constexpr int32_t kColumns = 6144;
+  constexpr int32_t kBlock = 256;
+  constexpr int32_t kBlocks = kColumns / kBlock;
+  constexpr int32_t kPlainRows = 520;
+  constexpr int32_t kGatedChannels = 258;
+  constexpr int32_t kGatedRows = 2 * kGatedChannels;
+  constexpr int32_t kVerifyRows = 3;
+  constexpr float kEps = 1e-6f;
+  constexpr float kMultiplier = 0.75f;
+  // The gated projection's weights, scales and zero points in one segment,
+  // which starts at the holder's first byte with a 16-byte granule.
+  constexpr int64_t kGranule = 16;
+  constexpr int64_t kWeightOffset = 256;
+  constexpr int64_t kGatedWeightBytes =
+      static_cast<int64_t>(kGatedRows) * kColumns / 2;
+  constexpr int64_t kGatedBlocks = static_cast<int64_t>(kGatedRows) * kBlocks;
+  constexpr int64_t kScaleOffset = kWeightOffset + kGatedWeightBytes;
+  constexpr int64_t kZeroPointOffset =
+      kScaleOffset + kGatedBlocks * static_cast<int64_t>(sizeof(uint16_t));
+  constexpr int64_t kSegmentBytes =
+      (kZeroPointOffset + kGatedBlocks * static_cast<int64_t>(sizeof(float)) +
+       127) /
+      128 * 128;
+  ASSERT_EQ(kScaleOffset % 16, 0);
+  ASSERT_EQ(kZeroPointOffset % 4, 0);
+
+  uint32_t state = 4099;
+  const auto next = [&]() {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  // FP16 scales in [2^-7, 2^-6) and FP32 zero points on a grid of 2^-12 in
+  // [-8, 8), most of which FP16 does not hold.
+  const auto next_scale = [&]() {
+    return static_cast<uint16_t>((8u << 10) | (next() & 0x3ffu));
+  };
+  const auto next_zero_point = [&]() {
+    return static_cast<float>(next() % 65536u) / 4096.0f - 8.0f;
+  };
+  const auto scale_value = [](uint16_t bits) {
+    return (1.0 + static_cast<double>(bits & 0x3ffu) / 1024.0) / 128.0;
+  };
+
+  std::vector<uint8_t> plain_weights(static_cast<size_t>(kPlainRows) *
+                                     kColumns / 2);
+  std::vector<uint16_t> plain_scales(static_cast<size_t>(kPlainRows) * kBlocks);
+  std::vector<float> plain_zero_points(plain_scales.size());
+  for (auto& byte : plain_weights) byte = static_cast<uint8_t>(next());
+  for (auto& scale : plain_scales) scale = next_scale();
+  for (auto& zero_point : plain_zero_points) zero_point = next_zero_point();
+
+  std::vector<uint64_t> holder((kSegmentBytes + kGranule) / 8,
+                               0xa5a5a5a5a5a5a5a5ull);
+  auto* holder_bytes = reinterpret_cast<uint8_t*>(holder.data());
+  for (int64_t i = 0; i < kGatedWeightBytes; ++i) {
+    holder_bytes[kWeightOffset + i] = static_cast<uint8_t>(next());
+  }
+  for (int64_t i = 0; i < kGatedBlocks; ++i) {
+    const uint16_t scale = next_scale();
+    const float zero_point = next_zero_point();
+    std::memcpy(holder_bytes + kScaleOffset + i * sizeof(uint16_t), &scale,
+                sizeof(scale));
+    std::memcpy(holder_bytes + kZeroPointOffset + i * sizeof(float),
+                &zero_point, sizeof(zero_point));
+  }
+  std::vector<float> norm_scale(kColumns);
+  for (auto& value : norm_scale) {
+    value = 0.75f + static_cast<float>(next() % 256u) / 512.0f;
+  }
+  std::vector<uint16_t> row(kColumns);
+  std::vector<uint16_t> rows(static_cast<size_t>(kVerifyRows) * kColumns);
+  for (auto& value : row) {
+    value = FloatToBf16Bits(static_cast<float>(next() % 2048u) / 512.0f - 2.0f);
+  }
+  for (auto& value : rows) {
+    value = FloatToBf16Bits(static_cast<float>(next() % 2048u) / 512.0f - 2.0f);
+  }
+
+  const auto create_plain = [&](bool has_zero_points) {
+    return std::unique_ptr<nvinfer1::IPluginV3>(CreateSubbyteGemvPlugin(
+        /*bit_width=*/4, kPlainRows, kColumns, /*gate=*/0, /*gemm=*/false,
+        /*weight_offset=*/0, /*holder_granule=*/0, kBlock,
+        /*scale_offset=*/-1, /*norm_eps=*/-1.0f, /*norm_multiplier=*/1.0f,
+        /*row_positions=*/false, /*int8_blockwise=*/false, /*slot_rows=*/false,
+        /*output_fp32=*/false, /*scales_fp32=*/false, /*gate_first=*/0,
+        /*gate_size=*/0, has_zero_points));
+  };
+  auto plain = create_plain(true);
+  auto verify = create_plain(true);
+  auto scaled = create_plain(false);
+  std::unique_ptr<nvinfer1::IPluginV3> gated(CreateSubbyteGemvPlugin(
+      /*bit_width=*/4, kGatedRows, kColumns, kLiteRtNvidiaGemmGateSilu,
+      /*gemm=*/false, kWeightOffset, kGranule, kBlock, kScaleOffset, kEps,
+      kMultiplier, /*row_positions=*/false, /*int8_blockwise=*/false,
+      /*slot_rows=*/false, /*output_fp32=*/false, /*scales_fp32=*/false,
+      /*gate_first=*/0, /*gate_size=*/0, /*has_zero_points=*/true,
+      kZeroPointOffset));
+  ASSERT_NE(plain, nullptr);
+  ASSERT_NE(verify, nullptr);
+  ASSERT_NE(scaled, nullptr);
+  ASSERT_NE(gated, nullptr);
+  const auto field_count = [](nvinfer1::IPluginV3& plugin) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+               plugin.getCapabilityInterface(
+                   nvinfer1::PluginCapabilityType::kRUNTIME))
+        ->getFieldsToSerialize()
+        ->nbFields;
+  };
+  EXPECT_EQ(field_count(*scaled), 13);
+  EXPECT_EQ(field_count(*plain), 14);
+  EXPECT_EQ(field_count(*gated), 15);
+
+  TestLogger logger;
+  std::unique_ptr<nvinfer1::IBuilder> builder(
+      nvinfer1::createInferBuilder(logger));
+  ASSERT_NE(builder, nullptr);
+  std::unique_ptr<nvinfer1::INetworkDefinition> network(
+      builder->createNetworkV2(/*flags=*/0));
+  ASSERT_NE(network, nullptr);
+  auto* row_input = network->addInput("row", nvinfer1::DataType::kBF16,
+                                      nvinfer1::Dims{2, {1, kColumns}});
+  auto* rows_input =
+      network->addInput("rows", nvinfer1::DataType::kBF16,
+                        nvinfer1::Dims{3, {1, kVerifyRows, kColumns}});
+  ASSERT_NE(row_input, nullptr);
+  ASSERT_NE(rows_input, nullptr);
+  auto* weights_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int64_t>(plain_weights.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kINT8, plain_weights.data(),
+                        static_cast<int64_t>(plain_weights.size())});
+  auto* scales_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int64_t>(plain_scales.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kHALF, plain_scales.data(),
+                        static_cast<int64_t>(plain_scales.size())});
+  auto* zero_points_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int64_t>(plain_zero_points.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kFLOAT, plain_zero_points.data(),
+                        static_cast<int64_t>(plain_zero_points.size())});
+  auto* holder_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int64_t>(holder.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kINT64, holder.data(),
+                        static_cast<int64_t>(holder.size())});
+  auto* norm_layer = network->addConstant(
+      nvinfer1::Dims{1, {kColumns}},
+      nvinfer1::Weights{nvinfer1::DataType::kFLOAT, norm_scale.data(),
+                        kColumns});
+  ASSERT_NE(weights_layer, nullptr);
+  ASSERT_NE(scales_layer, nullptr);
+  ASSERT_NE(zero_points_layer, nullptr);
+  ASSERT_NE(holder_layer, nullptr);
+  ASSERT_NE(norm_layer, nullptr);
+  nvinfer1::ITensor* plain_inputs[] = {
+      row_input, weights_layer->getOutput(0), scales_layer->getOutput(0),
+      zero_points_layer->getOutput(0)};
+  nvinfer1::ITensor* verify_inputs[] = {
+      rows_input, weights_layer->getOutput(0), scales_layer->getOutput(0),
+      zero_points_layer->getOutput(0)};
+  nvinfer1::ITensor* scaled_inputs[] = {
+      row_input, weights_layer->getOutput(0), scales_layer->getOutput(0)};
+  nvinfer1::ITensor* gated_inputs[] = {
+      row_input, holder_layer->getOutput(0), holder_layer->getOutput(0),
+      holder_layer->getOutput(0), norm_layer->getOutput(0)};
+  auto* plain_layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network, plain_inputs, std::size(plain_inputs), *plain);
+  auto* verify_layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network, verify_inputs, std::size(verify_inputs), *verify);
+  auto* scaled_layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network, scaled_inputs, std::size(scaled_inputs), *scaled);
+  auto* gated_layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network, gated_inputs, std::size(gated_inputs), *gated);
+  ASSERT_NE(plain_layer, nullptr);
+  ASSERT_NE(verify_layer, nullptr);
+  ASSERT_NE(scaled_layer, nullptr);
+  ASSERT_NE(gated_layer, nullptr);
+  plain_layer->getOutput(0)->setName("plain_output");
+  verify_layer->getOutput(0)->setName("verify_output");
+  scaled_layer->getOutput(0)->setName("scaled_output");
+  gated_layer->getOutput(0)->setName("gated_output");
+  network->markOutput(*plain_layer->getOutput(0));
+  network->markOutput(*verify_layer->getOutput(0));
+  network->markOutput(*scaled_layer->getOutput(0));
+  network->markOutput(*gated_layer->getOutput(0));
+  std::unique_ptr<nvinfer1::IBuilderConfig> config(
+      builder->createBuilderConfig());
+  ASSERT_NE(config, nullptr);
+  std::unique_ptr<nvinfer1::IHostMemory> serialized(
+      builder->buildSerializedNetwork(*network, *config));
+  ASSERT_NE(serialized, nullptr);
+  network.reset();
+  plain.reset();
+  verify.reset();
+  scaled.reset();
+  gated.reset();
+
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(serialized->data(), serialized->size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  // Device copies of everything: the engine's inputs and outputs, and the
+  // data of the kernel's own launches.
+  std::vector<void*> allocations;
+  const auto upload = [&](const void* host, size_t bytes) -> void* {
+    void* device = nullptr;
+    EXPECT_EQ(cudaMalloc(&device, bytes), cudaSuccess);
+    if (device != nullptr) {
+      allocations.push_back(device);
+      if (host != nullptr) {
+        EXPECT_EQ(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      }
+    }
+    return device;
+  };
+  const size_t verify_count = static_cast<size_t>(kVerifyRows) * kPlainRows;
+  void* d_row = upload(row.data(), row.size() * sizeof(uint16_t));
+  void* d_rows = upload(rows.data(), rows.size() * sizeof(uint16_t));
+  void* d_plain_output = upload(nullptr, kPlainRows * sizeof(uint16_t));
+  void* d_verify_output = upload(nullptr, verify_count * sizeof(uint16_t));
+  void* d_scaled_output = upload(nullptr, kPlainRows * sizeof(uint16_t));
+  void* d_gated_output = upload(nullptr, kGatedChannels * sizeof(uint16_t));
+  void* d_weights = upload(plain_weights.data(), plain_weights.size());
+  void* d_scales =
+      upload(plain_scales.data(), plain_scales.size() * sizeof(uint16_t));
+  void* d_zero_points = upload(plain_zero_points.data(),
+                               plain_zero_points.size() * sizeof(float));
+  void* d_segment = upload(holder_bytes, kSegmentBytes);
+  void* d_norm = upload(norm_scale.data(), norm_scale.size() * sizeof(float));
+  void* d_reference = upload(nullptr, verify_count * sizeof(uint16_t));
+  ASSERT_EQ(allocations.size(), 12u);
+
+  ASSERT_TRUE(context->setTensorAddress("row", d_row));
+  ASSERT_TRUE(context->setTensorAddress("rows", d_rows));
+  ASSERT_TRUE(context->setTensorAddress("plain_output", d_plain_output));
+  ASSERT_TRUE(context->setTensorAddress("verify_output", d_verify_output));
+  ASSERT_TRUE(context->setTensorAddress("scaled_output", d_scaled_output));
+  ASSERT_TRUE(context->setTensorAddress("gated_output", d_gated_output));
+  ASSERT_TRUE(context->enqueueV3(/*stream=*/nullptr));
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const auto download = [&](const void* device, size_t count) {
+    std::vector<uint16_t> host(count);
+    EXPECT_EQ(cudaMemcpy(host.data(), device, count * sizeof(uint16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return host;
+  };
+  const std::vector<uint16_t> plain_output =
+      download(d_plain_output, kPlainRows);
+  const std::vector<uint16_t> verify_output =
+      download(d_verify_output, verify_count);
+  const std::vector<uint16_t> scaled_output =
+      download(d_scaled_output, kPlainRows);
+  const std::vector<uint16_t> gated_output =
+      download(d_gated_output, kGatedChannels);
+
+  // The kernel's own launches over the same data.
+  const auto launch = [&](const void* activation, const void* weights,
+                          const void* scales, const void* zero_points,
+                          const void* norm, int launch_rows, int channels,
+                          int gate) {
+    EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+                  activation, static_cast<const uint8_t*>(weights), scales,
+                  static_cast<const float*>(zero_points), kBlock,
+                  static_cast<const float*>(norm), kEps, kMultiplier,
+                  d_reference, launch_rows, kColumns, channels, gate,
+                  /*slot_rows=*/0, /*stream=*/nullptr),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    return download(d_reference, static_cast<size_t>(launch_rows) * channels);
+  };
+  EXPECT_EQ(plain_output, launch(d_row, d_weights, d_scales, d_zero_points,
+                                 nullptr, 1, kPlainRows, 0));
+  EXPECT_EQ(verify_output, launch(d_rows, d_weights, d_scales, d_zero_points,
+                                  nullptr, kVerifyRows, kPlainRows, 0));
+  EXPECT_EQ(scaled_output,
+            launch(d_row, d_weights, d_scales, nullptr, nullptr, 1, kPlainRows,
+                   0));
+  const auto* segment = static_cast<const uint8_t*>(d_segment);
+  EXPECT_EQ(gated_output,
+            launch(d_row, segment + kWeightOffset, segment + kScaleOffset,
+                   segment + kZeroPointOffset, d_norm, 1, kGatedChannels,
+                   kLiteRtNvidiaGemmGateSilu));
+  for (void* allocation : allocations) cudaFree(allocation);
+
+  // The plain projection against sum s (q - z) x in double: its rows' error
+  // is BF16's rounding. Without the zero points the outputs are others.
+  double error = 0.0;
+  double norm = 0.0;
+  size_t same_without_zero_points = 0;
+  for (int channel = 0; channel < kPlainRows; ++channel) {
+    double sum = 0.0;
+    for (int block = 0; block < kBlocks; ++block) {
+      const size_t at = static_cast<size_t>(channel) * kBlocks + block;
+      double partial = 0.0;
+      for (int column = block * kBlock; column < (block + 1) * kBlock;
+           ++column) {
+        const uint8_t byte =
+            plain_weights[(static_cast<size_t>(channel) * kColumns + column) /
+                          2];
+        const int nibble = (byte >> ((column & 1) * 4)) & 15;
+        partial += (static_cast<double>((nibble ^ 8) - 8) -
+                    plain_zero_points[at]) *
+                   Bf16BitsToFloat(row[column]);
+      }
+      sum += scale_value(plain_scales[at]) * partial;
+    }
+    const double value = Bf16BitsToFloat(plain_output[channel]);
+    error += (value - sum) * (value - sum);
+    norm += sum * sum;
+    same_without_zero_points +=
+        plain_output[channel] == scaled_output[channel] ? 1 : 0;
+  }
+  EXPECT_LE(std::sqrt(error), 3.0e-3 * std::sqrt(norm));
+  EXPECT_LT(same_without_zero_points, static_cast<size_t>(kPlainRows) / 10);
 }
 
 // ============================================================================

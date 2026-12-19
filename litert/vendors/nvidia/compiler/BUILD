@@ -1305,6 +1305,27 @@ cc_test(
     ],
 )
 
+# Creation checks, serialized fields and input descriptors of the subbyte GEMV
+# plugin for wide scale blocks and zero points: needs no GPU or TensorRT-RTX
+# shared library.
+cc_test(
+    name = "subbyte_gemv_plugin_serialization_test",
+    srcs = ["subbyte_gemv_plugin_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
 cc_test(
     name = "rotated_linear_prologue_plugin_test",
     srcs = ["rotated_linear_prologue_plugin_test.cc"],
