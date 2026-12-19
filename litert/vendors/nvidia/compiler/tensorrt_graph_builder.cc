@@ -56,6 +56,7 @@
 #include "litert/vendors/nvidia/compiler/argmax_head.h"
 #include "litert/vendors/nvidia/compiler/argmax_plugin.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
+#include "litert/vendors/nvidia/compiler/blockwise_fc_weights.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
@@ -740,6 +741,15 @@ bool IsTensorRtQuantizedElementType(litert::ElementType type) {
 Expected<bool> HasSymmetricTensorRtQuantization(const Tensor& tensor,
                                                 bool allow_per_channel);
 bool IsBlockwiseInt4Weights(const Tensor& tensor);
+// Blockwise INT4 weights that the CUDA GEMV and GEMM take with derived
+// constants (DerivedBlockwiseInt4Weights).
+struct DerivedBlockwiseInt4 {
+  BlockwiseFcMatch match;
+  // A zero point is not 0: the product needs the zero point term.
+  bool zero_point_term = false;
+};
+std::optional<DerivedBlockwiseInt4> DerivedBlockwiseInt4Weights(
+    const Tensor& tensor);
 bool BlockwiseFcPathEnabled();
 std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
     const Op& op, std::vector<float>* block_scales = nullptr);
@@ -4266,8 +4276,12 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
   LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
                           IsDiffusionDirectFp8FullyConnected(op));
   bool weights_blockwise = native_blockwise;
+  // The kernels' own blockwise form, or one they take with derived constants
+  // (a wider block, zero points).
   if (!native_blockwise && !direct_fp8 && !weights_float &&
-      !weights_quantized && IsBlockwiseInt4Weights(op.Inputs()[1])) {
+      !weights_quantized &&
+      (IsBlockwiseInt4Weights(op.Inputs()[1]) ||
+       DerivedBlockwiseInt4Weights(op.Inputs()[1]).has_value())) {
     if (!BlockwiseFcPathEnabled()) {
       LogFullyConnectedReject(op, "blockwise weights need the CUDA GEMV path");
       return false;
@@ -4922,6 +4936,98 @@ bool IsBlockwiseInt4Weights(const Tensor& tensor) {
   const size_t element_bytes =
       scales.ElementType() == litert::ElementType::Float16 ? 2 : 4;
   return scales.Weights().Bytes().size() == *count * element_bytes;
+}
+
+// Blockwise INT4 weights in the forms IsBlockwiseInt4Weights declines and the
+// same kernels still take (blockwise_fc_weights.h): one scale per block of a
+// multiple of 32 input dims, which the kernels read repeated over their
+// blocks of 32, and FLOAT32 zero points [rows, columns / block], whose term
+// is added to the product in TensorRT layers
+// (LowerDerivedBlockwiseFullyConnected). The scales are finite and positive
+// and the zero points finite. Not under the diffusion partition policy, whose
+// blockwise weights have a lowering of their own.
+std::optional<DerivedBlockwiseInt4> DerivedBlockwiseInt4Weights(
+    const Tensor& tensor) {
+  if (DiffusionPolicyRequested() ||
+      tensor.ElementType() != litert::ElementType::Int4 ||
+      tensor.QTypeId() != kLiteRtQuantizationBlockWise ||
+      !tensor.HasWeights() || IsBlockwiseInt4Weights(tensor)) {
+    return std::nullopt;
+  }
+  const auto q = tensor.BlockWiseQuantization();
+  if (q.scales == nullptr) {
+    return std::nullopt;
+  }
+  const auto param_type = [](const Tensor& param) {
+    switch (param.ElementType()) {
+      case litert::ElementType::Float16:
+        return BlockwiseFcParamType::kFloat16;
+      case litert::ElementType::Float32:
+        return BlockwiseFcParamType::kFloat32;
+      default:
+        return BlockwiseFcParamType::kOther;
+    }
+  };
+  const auto type = tensor.RankedTensorType();
+  const Tensor scales(tensor.Context(), q.scales);
+  const auto scales_type = scales.RankedTensorType();
+  if (!type || !scales_type) {
+    return std::nullopt;
+  }
+  BlockwiseFcFacts facts;
+  facts.int4 = true;
+  facts.constant = true;
+  facts.blockwise = true;
+  for (auto dim : type->Layout().Dimensions()) {
+    facts.dims.push_back(dim);
+  }
+  facts.weight_bytes = tensor.Weights().Bytes().size();
+  facts.block_size = q.block_size;
+  facts.has_scales = true;
+  facts.scales_constant = scales.HasWeights();
+  facts.scales_type = param_type(scales);
+  for (auto dim : scales_type->Layout().Dimensions()) {
+    facts.scales_dims.push_back(dim);
+  }
+  if (facts.scales_constant) {
+    facts.scales_bytes = scales.Weights().Bytes().size();
+  }
+  if (q.zero_points != nullptr) {
+    const Tensor zero_points(tensor.Context(), q.zero_points);
+    const auto zero_points_type = zero_points.RankedTensorType();
+    if (!zero_points_type) {
+      return std::nullopt;
+    }
+    facts.has_zero_points = true;
+    facts.zero_points_constant = zero_points.HasWeights();
+    facts.zero_points_type = param_type(zero_points);
+    for (auto dim : zero_points_type->Layout().Dimensions()) {
+      facts.zero_points_dims.push_back(dim);
+    }
+    if (facts.zero_points_constant) {
+      facts.zero_points_bytes = zero_points.Weights().Bytes().size();
+    }
+  }
+  DerivedBlockwiseInt4 derived;
+  derived.match = MatchBlockwiseFc(facts);
+  if (derived.match.form != BlockwiseFcForm::kDerived ||
+      !BlockwiseFcScalesAreUsable(scales.Weights().Bytes(),
+                                  facts.scales_type)) {
+    return std::nullopt;
+  }
+  if (derived.match.has_zero_points) {
+    const Tensor zero_points(tensor.Context(), q.zero_points);
+    switch (ClassifyBlockwiseFcZeroPoints(zero_points.Weights().Bytes())) {
+      case BlockwiseFcZeroPoints::kInvalid:
+        return std::nullopt;
+      case BlockwiseFcZeroPoints::kAllZero:
+        break;
+      case BlockwiseFcZeroPoints::kNonZero:
+        derived.zero_point_term = true;
+        break;
+    }
+  }
+  return derived;
 }
 
 // Whether blockwise weights have a lowering: the CUDA GEMV and GEMM paths
@@ -7996,6 +8102,14 @@ class TensorRtGraphBuilder {
     // scales tensor [rows, columns / 32] (IsBlockwiseInt4Weights).
     int32_t scale_block = 0;
     std::optional<Tensor> scales;
+    // Blockwise weights of a derived form (DerivedBlockwiseInt4Weights):
+    // `scales` is [rows, columns / (32 * scale_repeat)], and the kernels read
+    // every scale repeated scale_repeat times, from a constant of the plan.
+    // Such scales are not members of the weights' launch in the weight store,
+    // so graphs that state the same weights with scale tensors of their own
+    // share one copy of the weights.
+    int32_t scale_repeat = 1;
+    bool derived_scales = false;
   };
 
   // Validates a constant weight tensor for the CUDA subbyte GEMV plugin.
@@ -8319,7 +8433,9 @@ class TensorRtGraphBuilder {
   // With blockwise weights (info.scale_block 32) `block_scales` are the FP16
   // scales of the members in their order and `scales` is unused; they join
   // the weights in the store when they are views of the model file, and are
-  // an FP16 constant otherwise.
+  // an FP16 constant otherwise. The scales of a derived form
+  // (info.derived_scales) are always that constant, each repeated
+  // info.scale_repeat times.
   Expected<nvinfer1::ITensor*> AddSubbyteGemvPlugin(
       nvinfer1::ITensor* activation, const SubbyteGemvWeights& info,
       absl::Span<const absl::Span<const uint8_t>> members,
@@ -8374,9 +8490,10 @@ class TensorRtGraphBuilder {
     for (const auto& member : block_scales) {
       scale_bytes += member.size();
     }
-    if (blockwise && scale_bytes != static_cast<size_t>(info.rows) *
-                                        (info.columns / info.scale_block) *
-                                        sizeof(uint16_t)) {
+    if (blockwise && scale_bytes * info.scale_repeat !=
+                         static_cast<size_t>(info.rows) *
+                             (info.columns / info.scale_block) *
+                             sizeof(uint16_t)) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Unexpected blockwise scale byte count");
     }
@@ -8388,7 +8505,7 @@ class TensorRtGraphBuilder {
       // Blockwise scales join the weights in the store unless
       // LITERT_NVIDIA_TENSORRT_BLOCK_SCALES_IN_STORE=0 keeps them in the plan.
       const bool scales_to_store =
-          blockwise &&
+          blockwise && !info.derived_scales &&
           EnvEnabled("LITERT_NVIDIA_TENSORRT_BLOCK_SCALES_IN_STORE",
                      /*default_value=*/true);
       if (scales_to_store) {
@@ -8460,14 +8577,20 @@ class TensorRtGraphBuilder {
       scale_offset = static_cast<int64_t>(location->offset + packed_bytes);
     } else if (blockwise) {
       std::vector<uint8_t> halves;
-      halves.reserve(scale_bytes);
+      halves.reserve(scale_bytes * info.scale_repeat);
       for (const auto& member : block_scales) {
-        halves.insert(halves.end(), member.begin(), member.end());
+        if (info.scale_repeat == 1) {
+          halves.insert(halves.end(), member.begin(), member.end());
+        } else if (!ExpandBlockScales(member, info.scale_repeat, halves)) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to repeat the block scales of a wider block");
+        }
       }
       owned_weights_.push_back(std::move(halves));
       nvinfer1::Dims scale_dims{};
       scale_dims.nbDims = 1;
-      scale_dims.d[0] = static_cast<int64_t>(scale_bytes / sizeof(uint16_t));
+      scale_dims.d[0] = static_cast<int64_t>(scale_bytes * info.scale_repeat /
+                                             sizeof(uint16_t));
       nvinfer1::Weights scale_weights{nvinfer1::DataType::kHALF,
                                       owned_weights_.back().data(),
                                       scale_dims.d[0]};
@@ -18656,6 +18779,153 @@ class TensorRtGraphBuilder {
         /*count_as_narrow=*/true);
   }
 
+  // FULLY_CONNECTED over blockwise INT4 weights of a derived form
+  // (DerivedBlockwiseInt4Weights, blockwise_fc_weights.h). The product runs on
+  // the CUDA GEMV or GEMM as the kernels' own form does, with every scale
+  // repeated over the blocks of 32 input dims it covers. Zero points add
+  //   sum_b M[r, b] * xsum[b],  M = -(scale * zero_point),
+  // in FP32 TensorRT layers, xsum[b] being the sum over block b of the
+  // activation the kernel reads: both parts of
+  // w = scale * (q - zero_point) then multiply the same values. The product
+  // takes none of the launches that use a product inside a kernel (a fused
+  // norm, a gate, SwiGLU, a group of projections): those would use it before
+  // the term is added.
+  Expected<void> LowerDerivedBlockwiseFullyConnected(
+      const Op& op, const DerivedBlockwiseInt4& derived,
+      nvinfer1::ITensor* input) {
+    if (!BlockwiseFcPathEnabled()) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Blockwise weights need the CUDA GEMV path (BF16 "
+                   "activations, cuda_gemv predequantization)");
+    }
+    const nvinfer1::DataType compute_type = ModeFloatType();
+    const Tensor weights = op.Inputs()[1];
+    const auto q = weights.BlockWiseQuantization();
+    SubbyteGemvWeights info;
+    info.bit_width = 4;
+    info.rows = static_cast<int32_t>(derived.match.rows);
+    info.columns = static_cast<int32_t>(derived.match.columns);
+    info.scale_block = static_cast<int32_t>(kBlockwiseFcKernelBlock);
+    info.scales = Tensor(weights.Context(), q.scales);
+    info.scale_repeat = static_cast<int32_t>(derived.match.scale_repeat);
+    info.derived_scales = true;
+    LITERT_ASSIGN_OR_RETURN(auto* activation,
+                            AddCastTensor(input, compute_type));
+    LITERT_RETURN_IF_ERROR(
+        ValidateSubbyteGemvActivation(activation, compute_type, info.columns,
+                                      info.bit_width, info.scale_block));
+    std::vector<float> per_channel;
+    std::vector<absl::Span<const uint8_t>> block_scales;
+    LITERT_RETURN_IF_ERROR(
+        AppendGemvScales(weights, info, per_channel, block_scales));
+    // The FP16 scales as the kernels read them, after the conversion of
+    // FLOAT32 ones: DerivedBlockwiseInt4Weights takes only scales that stay
+    // finite and positive through it.
+    if (block_scales.size() != 1 ||
+        !BlockwiseFcScalesAreUsable(block_scales[0],
+                                    BlockwiseFcParamType::kFloat16)) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Blockwise scales are not finite and positive in FP16");
+    }
+    const absl::Span<const uint8_t> members[] = {weights.Weights().Bytes()};
+    const std::string suffix = "_" + std::to_string(weights.TensorIndex());
+    LITERT_ASSIGN_OR_RETURN(
+        auto* product,
+        AddSubbyteGemvPlugin(activation, info, members,
+                             absl::MakeConstSpan(per_channel), suffix,
+                             "cuda_subbyte_gemv" + suffix, /*gate=*/0,
+                             absl::MakeConstSpan(block_scales)));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX CUDA subbyte GEMV: tensor=%u bits=4 "
+               "N=%lld K=%lld scale_block=%lld zero_points=%d",
+               weights.TensorIndex(), static_cast<long long>(info.rows),
+               static_cast<long long>(info.columns),
+               static_cast<long long>(derived.match.block),
+               derived.zero_point_term ? 1 : 0);
+    // SubbyteGemvPlugin keeps the input's leading ranks; when keep_num_dims is
+    // false the op output collapses them into 2D [rows, out_features].
+    LITERT_ASSIGN_OR_RETURN(auto out_type, op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+    const auto got_dims = product->getDimensions();
+    bool same_dims = got_dims.nbDims == out_dims.nbDims;
+    for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+      same_dims = got_dims.d[d] == out_dims.d[d];
+    }
+    if (!same_dims) {
+      LITERT_ASSIGN_OR_RETURN(product, ReshapeTensor(product, out_dims));
+    }
+    const auto plan_it = fp32_logits_plans_.find(op.Get());
+    if (!derived.zero_point_term) {
+      if (plan_it != fp32_logits_plans_.end()) {
+        LogFp32LogitsKeptBf16(plan_it->second, "blockwise scales");
+      }
+      return FinishFullyConnected(op, product, compute_type);
+    }
+    const int64_t blocks = derived.match.columns / derived.match.block;
+    const Tensor zero_points(weights.Context(), q.zero_points);
+    const std::vector<float> term =
+        BuildZeroPointTerm(block_scales[0], zero_points.Weights().Bytes());
+    if (term.size() !=
+        static_cast<size_t>(derived.match.rows) * static_cast<size_t>(blocks)) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "The zero point term of blockwise weights has an "
+                   "unexpected size or is not finite");
+    }
+    nvinfer1::Dims term_dims{};
+    term_dims.nbDims = 2;
+    term_dims.d[0] = derived.match.rows;
+    term_dims.d[1] = blocks;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* term_tensor,
+        AddFloatConstant(absl::MakeConstSpan(term), term_dims,
+                         "blockwise_fc_zero_point_term" + suffix,
+                         nvinfer1::DataType::kFLOAT));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* block_sums,
+        AddCastTensor(activation, nvinfer1::DataType::kFLOAT));
+    nvinfer1::Dims blocked{};
+    blocked.nbDims = 3;
+    blocked.d[0] = GemmRows(activation);
+    blocked.d[1] = blocks;
+    blocked.d[2] = derived.match.block;
+    LITERT_ASSIGN_OR_RETURN(block_sums, ReshapeTensor(block_sums, blocked));
+    auto* reduce = network_->addReduce(*block_sums,
+                                       nvinfer1::ReduceOperation::kSUM, 1U << 2,
+                                       /*keepDimensions=*/false);
+    if (reduce == nullptr || reduce->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the block sums of a blockwise zero point "
+                   "term");
+    }
+    auto* matmul = network_->addMatrixMultiply(
+        *reduce->getOutput(0), nvinfer1::MatrixOperation::kNONE, *term_tensor,
+        nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (matmul == nullptr || matmul->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the matmul of a blockwise zero point term");
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* correction,
+        ReshapeTensor(matmul->getOutput(0), product->getDimensions()));
+    LITERT_ASSIGN_OR_RETURN(auto* product_fp32,
+                            AddCastTensor(product, nvinfer1::DataType::kFLOAT));
+    auto* sum = network_->addElementWise(*product_fp32, *correction,
+                                         nvinfer1::ElementWiseOperation::kSUM);
+    if (sum == nullptr || sum->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add a blockwise zero point term");
+    }
+    nvinfer1::ITensor* out = sum->getOutput(0);
+    out->setName(KeepName(UniqueName("blockwise_fc_zero_points" + suffix)));
+    // The sum is FP32: a head that owns the FP32 logits tail hands it over
+    // as it is.
+    if (plan_it != fp32_logits_plans_.end()) {
+      return FinishFp32FullyConnectedLogits(op, out, plan_it->second);
+    }
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, compute_type));
+    return FinishFullyConnected(op, out, compute_type);
+  }
+
   Expected<void> LowerFullyConnected(const Op& op) {
     {
       // First, ahead of every CUDA plugin branch below.
@@ -18756,6 +19026,12 @@ class TensorRtGraphBuilder {
       }
     }
     const bool blockwise = IsBlockwiseInt4Weights(op.Inputs()[1]);
+    if (!blockwise) {
+      if (const auto derived = DerivedBlockwiseInt4Weights(op.Inputs()[1]);
+          derived.has_value()) {
+        return LowerDerivedBlockwiseFullyConnected(op, *derived, input);
+      }
+    }
     const int cuda_gemm_bits =
         op.Inputs()[1].ElementType() == litert::ElementType::Int4
             ? 4

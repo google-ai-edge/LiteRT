@@ -490,6 +490,28 @@ cc_library(
     ],
 )
 
+# The blockwise INT4 weights of a fully connected op that the CUDA GEMV and
+# GEMM take, and the constants derived from them. Free of TensorRT.
+cc_library(
+    name = "blockwise_fc_weights",
+    hdrs = ["blockwise_fc_weights.h"],
+    deps = [
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "blockwise_fc_weights_test",
+    srcs = ["blockwise_fc_weights_test.cc"],
+    deps = [
+        ":blockwise_fc_weights",
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "moe_scale_blocks",
     hdrs = ["moe_scale_blocks.h"],
@@ -1811,6 +1833,7 @@ cc_library(
         ":argmax_head",
         ":argmax_plugin",
         ":aux_stream_policy",
+        ":blockwise_fc_weights",
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
