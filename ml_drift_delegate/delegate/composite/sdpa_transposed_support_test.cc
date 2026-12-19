@@ -452,5 +452,171 @@ TEST(SdpaTransposedSupportTest,
       ::ml_drift::BHWC(1, 32, 1024, 64)));
 }
 
+// Heads per threadgroup of the Metal 4 MPP prefill kernel for 1024 query rows
+// of 2 K/V heads on a 40-core GPU with 1024 threads per threadgroup, where the
+// GPU stays occupied.
+int LongPrefillHeadsPerThreadgroup(int gqa_ratio, int head_dim) {
+  return Metal4MppFlashPrefillHeadsPerThreadgroup(
+      gqa_ratio, head_dim, /*query_rows=*/1024, /*q_heads=*/2 * gqa_ratio,
+      /*compute_units=*/40, /*max_threads_per_threadgroup=*/1024);
+}
+
+TEST(SdpaTransposedSupportTest,
+     Metal4MppFlashPrefillSharesKvTilesAcrossUpTo16GqaHeadsAtHeadDim128) {
+  // Head dim 128 shares each K/V tile across up to 16 GQA sibling heads.
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/16, /*head_dim=*/128),
+            16);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/32, /*head_dim=*/128),
+            16);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/8, /*head_dim=*/128),
+            8);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/24, /*head_dim=*/128),
+            8);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/12, /*head_dim=*/128),
+            4);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/4, /*head_dim=*/128),
+            4);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/6, /*head_dim=*/128),
+            2);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/1, /*head_dim=*/128),
+            1);
+
+  // Other head dims keep at most 4 heads per threadgroup.
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/16, /*head_dim=*/64),
+            4);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/2, /*head_dim=*/64),
+            2);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/3, /*head_dim=*/64),
+            1);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/16, /*head_dim=*/256),
+            4);
+
+  // Invalid GQA ratios use one head per threadgroup.
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/0, /*head_dim=*/128),
+            1);
+  EXPECT_EQ(LongPrefillHeadsPerThreadgroup(/*gqa_ratio=*/-16, /*head_dim=*/128),
+            1);
+}
+
+TEST(SdpaTransposedSupportTest,
+     Metal4MppFlashPrefillKeepsTwoThreadgroupsPerComputeUnitForShortQueries) {
+  // 32 query heads sharing 2 K/V heads of head dim 128 on a 40-core M5 Max.
+  // 1024 query rows: 64 query tiles x 2 head groups = 128 >= 80 threadgroups.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1024,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            16);
+  // 128 query rows: 16 heads give 8 x 2 = 16 and 8 heads 8 x 4 = 32
+  // threadgroups, both below 80, so 4 heads give 8 x 8 = 64.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/128,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            4);
+  // Never fewer than 4 heads, even for a single query tile.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            4);
+  // Exactly 2 threadgroups per compute unit keeps the larger head count:
+  // 640 query rows give 40 tiles x 2 head groups = 80 threadgroups.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/640,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            16);
+  // Query rows round up to whole tiles: 625 rows also give 40 tiles, while
+  // 624 rows give 39 tiles (78 threadgroups with 16 heads, 156 with 8).
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/625,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            16);
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/624,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            8);
+  // One threadgroup short of 2 per compute unit halves the heads: 16 query
+  // heads sharing one K/V head with 79 tiles (1264 query rows) give 79
+  // threadgroups with 16 heads, and 158 with 8.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1264,
+                /*q_heads=*/16, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            8);
+  // A GQA ratio of 8 (32 query heads, 4 K/V heads) falls back from 8 to 4
+  // heads for 128 query rows: 8 x 4 = 32 < 80 threadgroups.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/8, /*head_dim=*/128, /*query_rows=*/128,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            4);
+  // `compute_units == 0` disables the occupancy rule.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1,
+                /*q_heads=*/32, /*compute_units=*/0,
+                /*max_threads_per_threadgroup=*/1024),
+            16);
+
+  // On a 10-core GPU, 128 query rows keep 8 heads (8 x 4 = 32 >= 20
+  // threadgroups) and 64 query rows drop to 4 heads (4 x 4 = 16 < 20).
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/128,
+                /*q_heads=*/32, /*compute_units=*/10,
+                /*max_threads_per_threadgroup=*/1024),
+            8);
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/64,
+                /*q_heads=*/32, /*compute_units=*/10,
+                /*max_threads_per_threadgroup=*/1024),
+            4);
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1024,
+                /*q_heads=*/32, /*compute_units=*/10,
+                /*max_threads_per_threadgroup=*/1024),
+            16);
+
+  // GQA ratios of at most 4 keep their heads regardless of occupancy.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/4, /*head_dim=*/128, /*query_rows=*/16,
+                /*q_heads=*/16, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            4);
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/2, /*head_dim=*/128, /*query_rows=*/16,
+                /*q_heads=*/16, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/1024),
+            2);
+}
+
+TEST(SdpaTransposedSupportTest,
+     Metal4MppFlashPrefillFitsHeadsIntoTheThreadgroupSizeLimit) {
+  // 16 heads need 512 threads and 8 heads 256: a 256-thread limit allows 8
+  // heads and a 128-thread limit 4. 0 means no limit.
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1024,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/512),
+            16);
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1024,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/256),
+            8);
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1024,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/128),
+            4);
+  EXPECT_EQ(Metal4MppFlashPrefillHeadsPerThreadgroup(
+                /*gqa_ratio=*/16, /*head_dim=*/128, /*query_rows=*/1024,
+                /*q_heads=*/32, /*compute_units=*/40,
+                /*max_threads_per_threadgroup=*/0),
+            16);
+}
+
 }  // namespace
 }  // namespace litert::ml_drift

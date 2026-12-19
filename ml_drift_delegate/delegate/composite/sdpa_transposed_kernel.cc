@@ -1772,21 +1772,30 @@ constexpr int kPrefillKeyBlock = 16;
 class FusedFlashAttentionPrefillOp : public ::ml_drift::GPUOperation {
  public:
   FusedFlashAttentionPrefillOp() = default;
-  FusedFlashAttentionPrefillOp(int q_per_head, int heads_per_tg)
-      : q_per_head_(q_per_head), heads_per_tg_(heads_per_tg) {}
+  FusedFlashAttentionPrefillOp(int q_per_head, int heads_per_tg,
+                               int threads_per_tg = kPrefillThreadsPerTg)
+      : q_per_head_(q_per_head),
+        heads_per_tg_(heads_per_tg),
+        threads_per_tg_(threads_per_tg) {}
 
   ::ml_drift::int3 GetGridSize() const override {
     const int num_q_tiles = (dst_[0]->Width() + q_per_head_ - 1) / q_per_head_;
     const int num_head_groups =
         (dst_[0]->Height() + heads_per_tg_ - 1) / heads_per_tg_;
-    return ::ml_drift::int3(num_q_tiles,
-                            num_head_groups * kPrefillThreadsPerTg, 1);
+    return ::ml_drift::int3(num_q_tiles, num_head_groups * threads_per_tg_, 1);
   }
 
   std::vector<::ml_drift::int3> GetPossibleKernelWorkGroups(
       ::ml_drift::TuningType tuning_type, const ::ml_drift::GpuInfo& gpu_info,
       const ::ml_drift::KernelInfo& kernel_info) const override {
-    return {::ml_drift::int3(1, kPrefillThreadsPerTg, 1)};
+    // The kernel code is generated for this exact work group size, so it
+    // cannot shrink. Report no dispatch, which fails tuning with an error,
+    // rather than launch a work group the compiled pipeline would reject.
+    if (kernel_info.max_work_group_size > 0 &&
+        threads_per_tg_ > kernel_info.max_work_group_size) {
+      return {};
+    }
+    return {::ml_drift::int3(1, threads_per_tg_, 1)};
   }
 
   FusedFlashAttentionPrefillOp(FusedFlashAttentionPrefillOp&&) = default;
@@ -1799,6 +1808,7 @@ class FusedFlashAttentionPrefillOp : public ::ml_drift::GPUOperation {
  private:
   int q_per_head_ = kPrefillTotalRows;
   int heads_per_tg_ = 1;
+  int threads_per_tg_ = kPrefillThreadsPerTg;
 };
 
 struct FlashPrefillSetup {
@@ -1814,6 +1824,7 @@ struct FlashPrefillSetup {
   int mask_width = 1;
   bool has_param;
   bool has_softcap;
+  int threads_per_tg = kPrefillThreadsPerTg;
 };
 
 FlashPrefillSetup InitFlashPrefillOp(
@@ -1823,7 +1834,9 @@ FlashPrefillSetup InitFlashPrefillOp(
     const ::ml_drift::TensorDescriptor* mask_desc,
     const ::ml_drift::TensorDescriptor* param_desc,
     const ::ml_drift::TensorDescriptor& dst_desc,
-    const SdpaTransposedAttributes& attr, int total_rows_per_tg) {
+    const SdpaTransposedAttributes& attr, int total_rows_per_tg,
+    int mpp_rows_per_simd_group = 0, int compute_units = 0,
+    int max_threads_per_tg = 0) {
   FlashPrefillSetup s;
   const ::ml_drift::BHWC q_shape = q_desc.GetBHWCShape();
   const int cache_size = k_desc.GetBHWCShape().w;
@@ -1838,13 +1851,27 @@ FlashPrefillSetup InitFlashPrefillOp(
       (kv_heads > 0 && q_heads >= kv_heads && (q_heads % kv_heads == 0))
           ? (q_heads / kv_heads)
           : 1;
-  s.heads_per_tg =
-      (s.gqa_ratio % 4 == 0) ? 4 : ((s.gqa_ratio % 2 == 0) ? 2 : 1);
+  const bool metal4_mpp = mpp_rows_per_simd_group > 0;
+  if (metal4_mpp) {
+    s.heads_per_tg = Metal4MppFlashPrefillHeadsPerThreadgroup(
+        s.gqa_ratio, dst_desc.GetBHWCShape().c, /*query_rows=*/q_shape.w,
+        q_heads, compute_units, max_threads_per_tg);
+  } else {
+    s.heads_per_tg =
+        (s.gqa_ratio % 4 == 0) ? 4 : ((s.gqa_ratio % 2 == 0) ? 2 : 1);
+  }
   s.q_per_head = total_rows_per_tg / s.heads_per_tg;
+  if (metal4_mpp && s.heads_per_tg >= 4) {
+    // One SIMD group (32 threads) per `mpp_rows_per_simd_group` query rows of
+    // each head.
+    s.q_per_head = mpp_rows_per_simd_group;
+    s.threads_per_tg =
+        s.heads_per_tg * kMetal4MppFlashPrefillThreadsPerSimdGroup;
+  }
 
-  s.op = std::make_unique<FusedFlashAttentionPrefillOp>(s.q_per_head,
-                                                        s.heads_per_tg);
-  s.op->work_group_size_ = ::ml_drift::int3(1, kPrefillThreadsPerTg, 1);
+  s.op = std::make_unique<FusedFlashAttentionPrefillOp>(
+      s.q_per_head, s.heads_per_tg, s.threads_per_tg);
+  s.op->work_group_size_ = ::ml_drift::int3(1, s.threads_per_tg, 1);
   s.op->args_.AddInt("cache_size", cache_size);
   s.op->args_.AddInt("slices", s.slices);
   s.op->AddSrcTensor("q", q_desc);
@@ -2336,14 +2363,22 @@ inline float2 mma_f16_f32_8x8(half2 A, half2 B, float2 C) {
 // Apple10+ Metal 4.0 MPP (`mpp::tensor_ops::matmul2d`, `execution_simdgroup`)
 // Flash-Attention prefill kernel for head_dim 64 and 128.
 //
-// Each 128-thread work group (4 SIMD groups) owns BQ=64 query rows (16 rows per
-// SIMD group, shared across GQA sibling heads) and steps through BK=32 keys:
+// Each SIMD group owns 16 query rows of one query head and the work group
+// processes `Metal4MppFlashPrefillHeadsPerThreadgroup` GQA sibling heads that
+// share each K/V tile load: 4 to 16 heads give 128 to 512 threads with 16 rows
+// per head; 1 or 2 heads give 128 threads with BQ=64 rows in total. Each work
+// group steps through BK=32 keys:
 // - Q stays in register cooperative tensors (zero Q smem).
 // - K and V use separate coalesced half4 threadgroup tiles (8/16 KB) with 2
 //   barriers per 32 keys (4x fewer barriers than the 8x8 simdgroup_matrix op).
 // - Online softmax packs directly into the 16x32 FP16 P cooperative tensor.
 constexpr int kMppPrefillTotalRows = 64;
+constexpr int kMppPrefillRowsPerSimdGroup =
+    kMetal4MppFlashPrefillRowsPerSimdGroup;
 constexpr int kMppPrefillKeyBlock = 32;
+// Threads of each block that loads a V tile (`v_sub` indexes the blocks). The
+// generated code masks the thread index with `tid & 127` accordingly.
+constexpr int kMppPrefillVLoadThreads = 128;
 
 // Emits one BK=32 key-block iteration of the Metal 4 MPP Flash-Attention
 // prefill kernel: coalesced K/V threadgroup loads, MPP Q*K^T, optional
@@ -2354,9 +2389,17 @@ void AppendFlashPrefillMppKeyBlock(const FlashPrefillSetup& s, bool is_causal,
   const int head_dim = s.slices * 4;
   ABSL_CHECK(head_dim == 64 || head_dim == 128);
   const int num_d_blocks = head_dim / 32;  // 2 for head_dim=64, 4 for 128.
-  const int k_load_iters = s.slices / 4;   // 4 for head_dim=64, 8 for 128.
-  const int v_groups = (s.slices == 16) ? 4 : 8;
-  const int v_key_step = kMppPrefillKeyBlock / v_groups;
+  // V is loaded as `v_groups` passes of `v_key_step` keys by
+  // `kMppPrefillVLoadThreads` threads; extra blocks of that many threads
+  // (`v_sub`) split the passes between them.
+  ABSL_CHECK_EQ(s.threads_per_tg % kMppPrefillVLoadThreads, 0);
+  const int num_sg =
+      s.threads_per_tg / kMetal4MppFlashPrefillThreadsPerSimdGroup;
+  ABSL_CHECK_EQ(s.slices % num_sg, 0);
+  const int k_load_iters = s.slices / num_sg;  // 8 for head_dim=128 at 4 SGs.
+  const int v_blocks = s.threads_per_tg / kMppPrefillVLoadThreads;
+  const int v_groups = ((s.slices == 16) ? 4 : 8) / v_blocks;
+  const int v_key_step = kMppPrefillKeyBlock / (v_groups * v_blocks);
   const char* v_k_off = (s.slices == 16) ? "v_blk2 * 4 + v_k_sub" : "v_k_sub";
 
   // 1. Coalesced K load into K_smem[32][head_dim] (half4 per thread).
@@ -2365,7 +2408,8 @@ void AppendFlashPrefillMppKeyBlock(const FlashPrefillSetup& s, bool is_causal,
         op_code, "    bool k_in_bounds = (key_base + k_s < active_tokens);\n");
   }
   absl::StrAppend(op_code, "    #pragma unroll\n    for (int r = 0; r < ",
-                  k_load_iters, "; ++r) {\n      int c_sl = r * 4 + k_cg;\n");
+                  k_load_iters, "; ++r) {\n      int c_sl = r * ", num_sg,
+                  " + k_cg;\n");
   if (is_interior) {
     absl::StrAppend(op_code, "      K_smem_x4[k_s * ", s.slices,
                     " + c_sl] = ucl::Convert<half4>(args.k.Read("
@@ -2381,12 +2425,13 @@ void AppendFlashPrefillMppKeyBlock(const FlashPrefillSetup& s, bool is_causal,
   }
 
   // 2. Coalesced V load into V_smem[32][head_dim] (100% active threads).
-  absl::StrAppend(op_code,
-                  "    {\n      int v_idx = v_head_base + (key_base / 4) * ",
-                  head_dim, " + tid;\n      #pragma unroll\n"
-                  "      for (int g = 0; g < ",
-                  v_groups, "; ++g) {\n        int lk = g * ", v_key_step,
-                  " + ", v_k_off, ";\n");
+  absl::StrAppend(
+      op_code, "    {\n      int v_idx = v_head_base + (key_base / 4) * ",
+      head_dim,
+      " + (tid & 127);\n      #pragma unroll\n"
+      "      for (int g0 = 0; g0 < ",
+      v_groups, "; ++g0) {\n        int g = g0 * ", v_blocks,
+      " + v_sub;\n        int lk = g * ", v_key_step, " + ", v_k_off, ";\n");
   if (is_interior) {
     absl::StrAppend(op_code,
                     "        half4 vv = ucl::Convert<half4>("
@@ -2504,9 +2549,10 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateFusedFlashAttentionPrefillMpp(
     const ::ml_drift::TensorDescriptor* param_desc,
     const ::ml_drift::TensorDescriptor& dst_desc,
     const SdpaTransposedAttributes& attr) {
-  FlashPrefillSetup s =
-      InitFlashPrefillOp(q_desc, k_desc, v_desc, mask_desc, param_desc,
-                         dst_desc, attr, kMppPrefillTotalRows);
+  FlashPrefillSetup s = InitFlashPrefillOp(
+      q_desc, k_desc, v_desc, mask_desc, param_desc, dst_desc, attr,
+      kMppPrefillTotalRows, kMppPrefillRowsPerSimdGroup,
+      gpu_info.GetComputeUnitsCount(), gpu_info.GetMaxWorkGroupTotalSize());
   const int head_dim = dst_desc.GetBHWCShape().c;
   const int num_d_blocks = head_dim / 32;  // 2 for head_dim=64, 4 for 128.
   const bool is_causal = attr.is_causal;
@@ -2557,7 +2603,8 @@ inline void ScaleAcc(thread T& acc, float alp0, float alp1) {
   }
 }
 )");
-  AppendFlashPrefillPrologue(s, is_causal, /*rows_per_warp=*/16, &op_code);
+  AppendFlashPrefillPrologue(s, is_causal, kMppPrefillRowsPerSimdGroup,
+                             &op_code);
 
   // Apple Metal 4 MPP execution_simdgroup cooperative tensor lane mapping:
   // fm in [0..7] is row mod 8; slice_sub_id in [0..3] selects 4 contiguous
@@ -2637,14 +2684,17 @@ inline void ScaleAcc(thread T& acc, float alp0, float alp1) {
                   ";\n  int k_head_base = kv_head * ", s.k_stride_head,
                   ";\n  int v_head_base = kv_head * ", s.v_stride_head,
                   ";\n  int k_s = tid & 31;\n  int k_cg = tid >> 5;\n");
+  absl::StrAppend(&op_code, "  int v_sub = tid >> 7;\n");
   if (s.slices == 16) {
-    absl::StrAppend(&op_code,
-                    "  int v_blk2 = tid >> 6;\n  int v_rem = tid & 63;\n"
-                    "  int v_c_slice = v_rem >> 2;\n"
-                    "  int v_k_sub = v_rem & 3;\n\n");
-  } else {
     absl::StrAppend(
-        &op_code, "  int v_k_sub = tid & 3;\n  int v_c_slice = tid >> 2;\n\n");
+        &op_code,
+        "  int v_blk2 = (tid & 127) >> 6;\n  int v_rem = tid & 63;\n"
+        "  int v_c_slice = v_rem >> 2;\n"
+        "  int v_k_sub = v_rem & 3;\n\n");
+  } else {
+    absl::StrAppend(&op_code,
+                    "  int v_k_sub = tid & 3;\n"
+                    "  int v_c_slice = (tid & 127) >> 2;\n\n");
   }
 
   // Main key loop: fast interior loop (when no external mask) + boundary tail.
