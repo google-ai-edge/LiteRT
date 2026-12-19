@@ -1944,6 +1944,9 @@ TfLiteStatus Subgraph::InvokeImpl() {
       if (tensor_index == kTfLiteOptionalTensor) {
         continue;
       }
+      TF_LITE_ENSURE(&context_,
+                     tensor_index >= 0 &&
+                         tensor_index < static_cast<int>(tensors_.size()));
       TfLiteTensor* tensor = &tensors_[tensor_index];
       if (tensor->delegate && tensor->delegate != node.delegate &&
           tensor->data_is_stale) {

@@ -128,6 +128,69 @@ TEST(MarkSubgraphAsDelegationSkippable, MarkSubgraphAsDelegationSkippable) {
   ASSERT_TRUE(subgraphs[1]->IsDelegationSkippable());
 }
 
+// Builds a two-tensor graph with one no-op node that reads tensor 0, allocates
+// it, then overwrites the node's input with `tensor_index`.
+// AddNodeWithParameters validates node inputs when the node is added, so the
+// input is rewritten afterwards to emulate an index that was rewritten
+// internally (as composite subgraph inlining does).
+void BuildGraphWithNodeInput(Interpreter* interpreter, int tensor_index) {
+  Subgraph& subgraph = interpreter->primary_subgraph();
+  ASSERT_EQ(subgraph.AddTensors(2), kTfLiteOk);
+  ASSERT_EQ(subgraph.SetInputs({0}), kTfLiteOk);
+  ASSERT_EQ(subgraph.SetOutputs({1}), kTfLiteOk);
+  for (int index : {0, 1}) {
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  index, kTfLiteFloat32, "", {2}, TfLiteQuantizationParams()),
+              kTfLiteOk);
+  }
+
+  TfLiteRegistration registration = {};
+  registration.invoke = [](TfLiteContext*, TfLiteNode*) -> TfLiteStatus {
+    return kTfLiteOk;
+  };
+  int node_index = -1;
+  ASSERT_EQ(subgraph.AddNodeWithParameters({0}, {1}, {}, nullptr, 0, nullptr,
+                                           &registration, &node_index),
+            kTfLiteOk);
+  ASSERT_EQ(subgraph.AllocateTensors(), kTfLiteOk);
+
+  const auto* node_and_reg = subgraph.node_and_registration(node_index);
+  ASSERT_NE(node_and_reg, nullptr);
+  ASSERT_NE(node_and_reg->first.inputs, nullptr);
+  ASSERT_EQ(node_and_reg->first.inputs->size, 1);
+  node_and_reg->first.inputs->data[0] = tensor_index;
+}
+
+TEST(SubgraphInvoke, RejectsNodeInputIndexOutsideTensorRange) {
+  // The index is placed far past the array so that, without the check, the
+  // read in InvokeImpl faults deterministically instead of touching whatever
+  // follows the allocation.
+  Interpreter interpreter;
+  ASSERT_NO_FATAL_FAILURE(BuildGraphWithNodeInput(&interpreter, 2 + (1 << 20)));
+  EXPECT_EQ(interpreter.Invoke(), kTfLiteError);
+}
+
+TEST(SubgraphInvoke, RejectsNegativeNodeInputIndex) {
+  // -2 is the first negative index that is not kTfLiteOptionalTensor (-1), so
+  // InvokeImpl does not skip it. Without the check, -2 reads whatever precedes
+  // the tensor array, which does not reliably fault, so an index far before
+  // the array is also used to make the unchecked read fault deterministically.
+  for (int tensor_index : {-2, -(1 << 20)}) {
+    SCOPED_TRACE(tensor_index);
+    Interpreter interpreter;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildGraphWithNodeInput(&interpreter, tensor_index));
+    EXPECT_EQ(interpreter.Invoke(), kTfLiteError);
+  }
+}
+
+TEST(SubgraphInvoke, SkipsOptionalNodeInput) {
+  Interpreter interpreter;
+  ASSERT_NO_FATAL_FAILURE(
+      BuildGraphWithNodeInput(&interpreter, kTfLiteOptionalTensor));
+  EXPECT_EQ(interpreter.Invoke(), kTfLiteOk);
+}
+
 // Helper to get the minimal buffer size to allocate for a buffer of given
 // shape.
 size_t BytesFor(const TfLiteType type, const int* const data,
