@@ -46,6 +46,7 @@ py_binary(
     name = "visualize",
     srcs = ["visualize.py"],
     strict_deps = True,
+    # copybara:uncomment type_checking = False,
     deps = [
         "//tflite/python:schema_py",
         "@org_tensorflow//third_party/py/numpy",
@@ -56,6 +57,7 @@ py_library(
     name = "visualize_lib",
     srcs = ["visualize.py"],
     strict_deps = True,
+    # copybara:uncomment type_checking = False,
     deps = [
         "//tflite/python:schema_py",
         "@org_tensorflow//third_party/py/numpy",
