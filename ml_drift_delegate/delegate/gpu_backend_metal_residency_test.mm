@@ -490,7 +490,7 @@ API_AVAILABLE(macos(15.0), ios(18.0))
     GpuBackendMetalResidencyTestPeer::SetResidencySet(&backend, fakeSet);
 
     constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
-    // 85% of 1 MiB < 1 MiB, so populating a 1 MiB buffer exceeds safe_budget.
+    // 90% of 1 MiB < 1 MiB, so populating a 1 MiB buffer exceeds safe_budget.
     GpuBackendMetalResidencyTestPeer::SetBudgetOverrides(&backend, kOneMiB, kOneMiB);
 
     id<MTLBuffer> weight_buf = nil;
@@ -533,12 +533,76 @@ API_AVAILABLE(macos(15.0), ios(18.0))
     GpuBackendMetalResidencyTestPeer::SetResidencySet(&backend, fakeSet);
 
     constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
-    // Per-set budget (85 MiB) is well above the 1 MiB buffer, but device-wide
+    // Per-set budget (90 MiB) is well above the 1 MiB buffer, but device-wide
     // currentAllocatedSize (101 MiB) exceeds recommendedMaxWorkingSetSize (100 MiB).
     GpuBackendMetalResidencyTestPeer::SetBudgetOverrides(&backend, 100 * kOneMiB, 101 * kOneMiB);
 
     id<MTLBuffer> weight_buf = nil;
     auto weight_tensor = [self makeBufferTensorWithBytes:kOneMiB outBuffer:&weight_buf];
+    ::ml_drift::CreateGpuModelInfo create_info;
+    create_info.external_immutable_tensors[0] = weight_tensor.get();
+    ::ml_drift::metal::InferenceContext metal_ctx;
+
+    GpuBackendMetalResidencyTestPeer::Populate(&backend, create_info, metal_ctx);
+
+    XCTAssertTrue(GpuBackendMetalResidencyTestPeer::IsBudgetExceeded(&backend));
+    XCTAssertFalse(GpuBackendMetalResidencyTestPeer::IsQueueAttached(&backend));
+    XCTAssertEqual(queueProxy.addResidencySetCount, 0);
+    XCTAssertEqual([fakeSet allocationCount], 0u);
+  } else {
+    XCTSkip(@"Requires macOS 15.0+");
+  }
+}
+
+// A model whose weights take between 85% and 90% of the recommended working set, as the weights of
+// a 10 GiB LLM do on a 16 GB Mac, keeps its residency set.
+- (void)testSetUnderNinetyPercentOfRecommendedMaxIsAttached {
+  if (@available(macOS 15.0, *)) {
+    RecordingCommandQueueProxy* queueProxy =
+        [[RecordingCommandQueueProxy alloc] initWithTarget:_commandQueue];
+    GpuBackendMetal backend(_metalDevice.get(), kGpuDelegateWaitTypePassive,
+                            (id<MTLCommandQueue>)queueProxy, /*enable_residency_set=*/false);
+    FakeMTLResidencySet* fakeSet = [[FakeMTLResidencySet alloc] initWithDevice:_device];
+    GpuBackendMetalResidencyTestPeer::SetResidencySet(&backend, fakeSet);
+
+    constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
+    // The set limit is 14.4 MiB, 90% of 16 MiB: the 14 MiB buffer (87.5%) is within it, and the
+    // device-wide 15 MiB are within the 16 MiB.
+    GpuBackendMetalResidencyTestPeer::SetBudgetOverrides(&backend, 16 * kOneMiB, 15 * kOneMiB);
+
+    id<MTLBuffer> weight_buf = nil;
+    auto weight_tensor = [self makeBufferTensorWithBytes:14 * kOneMiB outBuffer:&weight_buf];
+    ::ml_drift::CreateGpuModelInfo create_info;
+    create_info.external_immutable_tensors[0] = weight_tensor.get();
+    ::ml_drift::metal::InferenceContext metal_ctx;
+
+    GpuBackendMetalResidencyTestPeer::Populate(&backend, create_info, metal_ctx);
+
+    XCTAssertFalse(GpuBackendMetalResidencyTestPeer::IsBudgetExceeded(&backend));
+    XCTAssertTrue(GpuBackendMetalResidencyTestPeer::IsQueueAttached(&backend));
+    XCTAssertTrue([queueProxy isAttached:fakeSet]);
+    XCTAssertTrue([fakeSet containsAllocation:weight_buf]);
+  } else {
+    XCTSkip(@"Requires macOS 15.0+");
+  }
+}
+
+- (void)testSetOverNinetyPercentOfRecommendedMaxDisablesResidency {
+  if (@available(macOS 15.0, *)) {
+    RecordingCommandQueueProxy* queueProxy =
+        [[RecordingCommandQueueProxy alloc] initWithTarget:_commandQueue];
+    GpuBackendMetal backend(_metalDevice.get(), kGpuDelegateWaitTypePassive,
+                            (id<MTLCommandQueue>)queueProxy, /*enable_residency_set=*/false);
+    FakeMTLResidencySet* fakeSet = [[FakeMTLResidencySet alloc] initWithDevice:_device];
+    GpuBackendMetalResidencyTestPeer::SetResidencySet(&backend, fakeSet);
+
+    constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
+    // The set limit is 14.4 MiB, 90% of 16 MiB: the 15 MiB buffer is over it, although the
+    // device-wide 15 MiB are within the 16 MiB.
+    GpuBackendMetalResidencyTestPeer::SetBudgetOverrides(&backend, 16 * kOneMiB, 15 * kOneMiB);
+
+    id<MTLBuffer> weight_buf = nil;
+    auto weight_tensor = [self makeBufferTensorWithBytes:15 * kOneMiB outBuffer:&weight_buf];
     ::ml_drift::CreateGpuModelInfo create_info;
     create_info.external_immutable_tensors[0] = weight_tensor.get();
     ::ml_drift::metal::InferenceContext metal_ctx;
@@ -564,8 +628,8 @@ API_AVAILABLE(macos(15.0), ios(18.0))
     GpuBackendMetalResidencyTestPeer::SetResidencySet(&backend, fakeSet);
 
     constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
-    // 85% of 2 MiB is 1.7 MiB: initial 1 MiB populate fits, adding a second 1 MiB
-    // bound buffer pushes projected size to 2 MiB > 1.7 MiB and must reject
+    // 90% of 2 MiB is 1.8 MiB: initial 1 MiB populate fits, adding a second 1 MiB
+    // bound buffer pushes projected size to 2 MiB > 1.8 MiB and must reject
     // before committing the over-budget set.
     GpuBackendMetalResidencyTestPeer::SetBudgetOverrides(&backend, 2 * kOneMiB, kOneMiB);
 
@@ -611,8 +675,8 @@ API_AVAILABLE(macos(15.0), ios(18.0))
     GpuBackendMetalResidencyTestPeer::SetResidencySet(&backend, fakeSet);
 
     constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
-    // 85% of 2 MiB is 1.7 MiB: first 1 MiB subgraph fits, second 1 MiB subgraph
-    // pushes projected size to 2 MiB > 1.7 MiB and disables residency before commit.
+    // 90% of 2 MiB is 1.8 MiB: first 1 MiB subgraph fits, second 1 MiB subgraph
+    // pushes projected size to 2 MiB > 1.8 MiB and disables residency before commit.
     GpuBackendMetalResidencyTestPeer::SetBudgetOverrides(&backend, 2 * kOneMiB, kOneMiB);
 
     id<MTLBuffer> weight_buf1 = nil;
