@@ -2187,13 +2187,25 @@ extern "C" size_t LiteRtNvidiaDecodeAttentionWorkspaceBytes(int32_t heads,
                                                             int32_t rows,
                                                             int32_t seq,
                                                             int32_t depth) {
+  if (heads <= 0 || rows <= 0 || seq <= 0 || depth <= 0) {
+    return 0;
+  }
   const size_t parts =
       static_cast<size_t>(heads) * MaxSplitCount(seq) * rows;
-  const size_t bytes = parts * (static_cast<size_t>(depth) + 2) * sizeof(float);
-  // The quantized attention keeps a score, a weight and a key index per key
-  // of every row.
-  const size_t quant_bytes = QuantWorkspaceBytes(heads, rows, seq);
-  return bytes > quant_bytes ? bytes : quant_bytes;
+  return parts * (static_cast<size_t>(depth) + 2) * sizeof(float);
+}
+
+extern "C" size_t LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(
+    int32_t heads, int32_t rows, int32_t cache_len, int32_t depth) {
+  if (heads <= 0 || rows <= 0 || cache_len <= 0 || depth <= 0) {
+    return 0;
+  }
+  const size_t split_bytes =
+      LiteRtNvidiaDecodeAttentionWorkspaceBytes(heads, rows, cache_len, depth);
+  // The exact quantized attention kernels keep a score, a weight, and a key
+  // index per key of every row.
+  const size_t quant_bytes = QuantWorkspaceBytes(heads, rows, cache_len);
+  return split_bytes > quant_bytes ? split_bytes : quant_bytes;
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchDecodeAttention(

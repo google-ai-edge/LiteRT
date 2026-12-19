@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -20,6 +21,7 @@
 
 #include <gtest/gtest.h>
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 
@@ -393,6 +395,143 @@ TEST(DecodeAttentionPluginSerializationTest,
   EXPECT_EQ(BuildOf(sink_prefill.get())
                 ->getWorkspaceSize(sink_dyn.data(), 5, &sink_dyn[5], 1),
             0u);
+}
+
+TEST(DecodeAttentionPluginSerializationTest,
+     DecodeWorkspaceBoundedAndQuantWorkspacePreservedAtLongContext) {
+  // Non-positive dimensions return 0 for both workspace helpers.
+  EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(0, 16, 4096, 128), 0u);
+  EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(2, 0, 4096, 128), 0u);
+  EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(2, 16, 0, 128), 0u);
+  EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(2, 16, 4096, 0), 0u);
+  EXPECT_EQ(LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(2, 16, -1, 256), 0u);
+
+  // Short sequence scales with ceil(seq / 32) splits (128 / 32 = 4).
+  constexpr size_t kShortExpected =
+      size_t{2} * 4 * 16 * (128 + 2) * sizeof(float);
+  EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(2, 16, 128, 128),
+            kShortExpected);
+
+  // Split-K decode workspace caps at kMaxSplits=168 independent of context
+  // length across 256k..1M for plain FP16, bias-mode FP16, and INT8-cache
+  // DecodeAttentionPlugin configurations.
+  constexpr int32_t kHeads = 2;
+  constexpr int32_t kRows = 16;
+  constexpr int32_t kDepth = 128;
+  constexpr size_t kMaxSplits = 168;
+  constexpr size_t kExpectedCappedBytes =
+      static_cast<size_t>(kHeads) * kMaxSplits * kRows * (kDepth + 2) *
+      sizeof(float);
+
+  const LiteRtNvidiaInt8CacheParams int8_params = {
+      0.05f, 0, 0.05f, 0, /*value_columns=*/true};
+  std::unique_ptr<nvinfer1::IPluginV3> fp16_plugin(
+      CreateDecodeAttentionPlugin(-1.0e9f));
+  std::unique_ptr<nvinfer1::IPluginV3> bias_plugin(CreateDecodeAttentionPlugin(
+      -1.0e4f, /*new_keys=*/false, nullptr, /*window=*/0, /*row_tokens=*/0,
+      /*has_rel_bias=*/false, /*has_sink=*/true, /*has_pos=*/false));
+  std::unique_ptr<nvinfer1::IPluginV3> int8_plugin(
+      CreateDecodeAttentionPlugin(-1.0e9f, /*new_keys=*/false, &int8_params));
+  ASSERT_NE(fp16_plugin, nullptr);
+  ASSERT_NE(bias_plugin, nullptr);
+  ASSERT_NE(int8_plugin, nullptr);
+
+  for (const int32_t seq : {262144, 524288, 1048576}) {
+    EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(kHeads, kRows, seq,
+                                                        kDepth),
+              kExpectedCappedBytes)
+        << "seq=" << seq;
+
+    // Plain FP16 cache decode plugin.
+    std::array<nvinfer1::DynamicPluginTensorDesc, 5> fp16_io{};
+    fp16_io[0].desc.dims = nvinfer1::Dims4{1, kHeads, kRows, kDepth};
+    fp16_io[0].desc.type = nvinfer1::DataType::kBF16;
+    fp16_io[1].desc.dims = nvinfer1::Dims4{1, kHeads, seq, kDepth};
+    fp16_io[1].desc.type = nvinfer1::DataType::kHALF;
+    fp16_io[2] = fp16_io[1];
+    fp16_io[3].desc.dims = nvinfer1::Dims4{1, 1, 1, seq};
+    fp16_io[3].desc.type = nvinfer1::DataType::kBOOL;
+    fp16_io[4] = fp16_io[0];
+    for (auto& d : fp16_io) {
+      d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+      d.min = d.opt = d.max = d.desc.dims;
+    }
+    EXPECT_EQ(BuildOf(fp16_plugin.get())
+                  ->getWorkspaceSize(fp16_io.data(), 4, &fp16_io[4], 1),
+              kExpectedCappedBytes)
+        << "seq=" << seq;
+
+    // Bias-mode FP16 cache decode plugin (with sink).
+    std::array<nvinfer1::DynamicPluginTensorDesc, 6> bias_io{};
+    for (int i = 0; i < 4; ++i) bias_io[i] = fp16_io[i];
+    bias_io[4].desc.dims = nvinfer1::Dims4{1, kHeads, kRows, 1};
+    bias_io[4].desc.type = nvinfer1::DataType::kBF16;
+    bias_io[4].desc.format = nvinfer1::TensorFormat::kLINEAR;
+    bias_io[4].min = bias_io[4].opt = bias_io[4].max = bias_io[4].desc.dims;
+    bias_io[5] = fp16_io[4];
+    EXPECT_EQ(BuildOf(bias_plugin.get())
+                  ->getWorkspaceSize(bias_io.data(), 5, &bias_io[5], 1),
+              kExpectedCappedBytes)
+        << "seq=" << seq;
+
+    // INT8-cache DecodeAttentionPlugin (split-K kernel, not QuantAttention).
+    std::array<nvinfer1::DynamicPluginTensorDesc, 5> int8_io = fp16_io;
+    int8_io[1].desc.type = nvinfer1::DataType::kINT8;
+    int8_io[2].desc.dims = nvinfer1::Dims4{1, kHeads, kDepth, seq};
+    int8_io[2].desc.type = nvinfer1::DataType::kINT8;
+    int8_io[2].min = int8_io[2].opt = int8_io[2].max = int8_io[2].desc.dims;
+    EXPECT_EQ(BuildOf(int8_plugin.get())
+                  ->getWorkspaceSize(int8_io.data(), 4, &int8_io[4], 1),
+              kExpectedCappedBytes)
+        << "seq=" << seq;
+  }
+
+  // QuantAttentionPlugin (quantized Q + quantized KV) still allocates the
+  // score/weight/key workspace needed by LITERT_NVIDIA_QUANT_ATTENTION_EXACT.
+  constexpr int32_t kQuantDepth = 256;
+  for (const int32_t cache_bits : {8, 4}) {
+    QuantAttentionOptions opts;
+    opts.mode = QuantAttentionMode::kAttention;
+    opts.quant = {0.01f, 0.05f, 0.05f, cache_bits};
+    std::unique_ptr<nvinfer1::IPluginV3> quant_plugin(
+        CreateQuantAttentionPlugin(opts));
+    ASSERT_NE(quant_plugin, nullptr);
+
+    for (const int32_t seq : {262144, 524288, 1048576}) {
+      const size_t expected_quant_bytes =
+          static_cast<size_t>(kHeads) * kRows * seq *
+          (2 * sizeof(float) + sizeof(int32_t));
+      const size_t expected_split_bytes =
+          LiteRtNvidiaDecodeAttentionWorkspaceBytes(kHeads, kRows, seq,
+                                                    kQuantDepth);
+      ASSERT_GT(expected_quant_bytes, expected_split_bytes);
+      EXPECT_EQ(LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(
+                    kHeads, kRows, seq, kQuantDepth),
+                expected_quant_bytes)
+          << "bits=" << cache_bits << " seq=" << seq;
+
+      const int32_t stored_depth =
+          cache_bits == 4 ? kQuantDepth / 2 : kQuantDepth;
+      std::array<nvinfer1::DynamicPluginTensorDesc, 5> q_io{};
+      q_io[0].desc.dims = nvinfer1::Dims4{1, kHeads, kRows, kQuantDepth};
+      q_io[0].desc.type = nvinfer1::DataType::kHALF;
+      q_io[1].desc.dims = nvinfer1::Dims4{1, kHeads, seq, stored_depth};
+      q_io[1].desc.type = nvinfer1::DataType::kINT8;
+      q_io[2].desc.dims = nvinfer1::Dims4{1, kHeads, stored_depth, seq};
+      q_io[2].desc.type = nvinfer1::DataType::kINT8;
+      q_io[3].desc.dims = nvinfer1::Dims4{1, 1, 1, seq};
+      q_io[3].desc.type = nvinfer1::DataType::kBOOL;
+      q_io[4] = q_io[0];
+      for (auto& d : q_io) {
+        d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+        d.min = d.opt = d.max = d.desc.dims;
+      }
+      EXPECT_EQ(BuildOf(quant_plugin.get())
+                    ->getWorkspaceSize(q_io.data(), 4, &q_io[4], 1),
+                expected_quant_bytes)
+          << "bits=" << cache_bits << " seq=" << seq;
+    }
+  }
 }
 
 }  // namespace

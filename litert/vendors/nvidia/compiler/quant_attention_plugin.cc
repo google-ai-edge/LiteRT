@@ -489,7 +489,7 @@ class QuantAttentionPlugin final : public nvinfer1::IPluginV3,
       return 0;
     }
     return layout.Decode()
-               ? LiteRtNvidiaDecodeAttentionWorkspaceBytes(
+               ? LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(
                      layout.heads, layout.rows, layout.cache_len, layout.depth)
                : PlanTiledWorkspace(layout).bytes;
   }
