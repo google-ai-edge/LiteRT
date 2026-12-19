@@ -174,7 +174,7 @@ def get_constant_buffer(
 
 
 def add_new_constant_tensor(
-    tensor_name: str,
+    tensor_name: str | bytes,
     data: np.ndarray,
     tensor_type: qtyping.TensorType,
     subgraph: qtyping.SubGraphT,
@@ -239,7 +239,11 @@ def add_new_constant_tensor(
   new_tensor.shape = tensor_shape
   new_tensor.buffer = new_buffer_id
   new_tensor.type = tensor_type
-  new_tensor.name = tensor_name
+  new_tensor.name = (
+      tensor_name.encode('utf-8')
+      if isinstance(tensor_name, str)
+      else tensor_name
+  )
   new_tensor.quantization = quantization
   new_tensor_id = len(subgraph.tensors)
   subgraph.tensors.append(new_tensor)
@@ -255,7 +259,7 @@ def add_new_constant_tensor(
 
 
 def add_new_activation_tensor(
-    tensor_name: str,
+    tensor_name: str | bytes,
     shape: list[int],
     tensor_type: qtyping.TensorType,
     subgraph: qtyping.SubGraphT,
@@ -284,7 +288,11 @@ def add_new_activation_tensor(
   else:
     new_tensor.shape = shape
   new_tensor.type = tensor_type
-  new_tensor.name = tensor_name
+  new_tensor.name = (
+      tensor_name.encode('utf-8')
+      if isinstance(tensor_name, str)
+      else tensor_name
+  )
   new_tensor.quantization = quantization
   new_tensor.buffer = 0
   new_tensor_id = len(subgraph.tensors)

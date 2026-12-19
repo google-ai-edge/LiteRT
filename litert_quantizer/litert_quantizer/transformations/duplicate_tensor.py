@@ -27,15 +27,20 @@ def duplicate_tensor(
   tensor_id = transformation_input.tensor_id
   subgraph = transformation_input.subgraph
   tensor = subgraph.tensors[tensor_id]
-  tensor_name = tfl_flatbuffer_utils.get_tensor_name(tensor)
   buffer_data = transformation_input.model.buffers[tensor.buffer].data
   if buffer_data is None:
+    tensor_name = tfl_flatbuffer_utils.get_tensor_name(tensor)
     raise ValueError(
         'Duplicate Tensor transformation supports only constant tensors.'
         f' Tensor {tensor_name} is not constant.'
     )
+  base_name = (
+      tensor.name.encode('utf-8')
+      if isinstance(tensor.name, str)
+      else (tensor.name or b'')
+  )
   new_tensor_id = transformation_utils.add_new_constant_tensor(
-      tensor_name=f'{tensor_name}_duplicated',
+      tensor_name=base_name + b'_duplicated',
       data=buffer_data,
       tensor_type=tensor.type,
       tensor_shape=tensor.shape,
@@ -44,8 +49,8 @@ def duplicate_tensor(
       force_duplicate_buffer=True,
   )
   # Update the tensor name to avoid name collision in case when tensor is
-  # duplicated mulitple times.
-  subgraph.tensors[new_tensor_id].name += f'_{new_tensor_id}'
+  # duplicated multiple times, keeping it as bytes to match FlatBuffer tensors.
+  subgraph.tensors[new_tensor_id].name += f'_{new_tensor_id}'.encode('utf-8')
 
   # Update the consumers' input tensor id to the duplicated tensor id.
   # Assuming transformation_input to contain all and only consumers that are
