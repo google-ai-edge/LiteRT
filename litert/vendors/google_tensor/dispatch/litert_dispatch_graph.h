@@ -142,6 +142,12 @@ class LiteRtDispatchGraphT {
     return kLiteRtStatusOk;
   }
 
+  bool IsEdgeCoherent(LiteRtDispatchEdgeId edge_id) const;
+
+  LiteRtStatus IsInputCoherent(int input_index, bool& is_coherent) const;
+
+  LiteRtStatus IsOutputCoherent(int output_index, bool& is_coherent) const;
+
   ThrGraph* absl_nonnull thr_graph() { return thr_graph_; }
 
   size_t NumOutputEdges() const { return output_edge_ids_.size(); }
@@ -206,6 +212,11 @@ class LiteRtDispatchGraphT {
     bool synced = true;
   };
 
+  enum class EdgeCachePolicy {
+    kDefault,
+    kCoherent,
+    kDisableCmo,
+  };
   LiteRtDispatchGraphT(LiteRtDispatchDeviceContext device_context,
                        ThrGraph* absl_nonnull thr_graph)
       : device_context_(device_context), thr_graph_(thr_graph) {}
@@ -237,6 +248,10 @@ class LiteRtDispatchGraphT {
   absl::flat_hash_map<int, LiteRtDispatchEdgeId> input_edge_ids_;
   // Associates an output index with its edge ID.
   absl::flat_hash_map<int, LiteRtDispatchEdgeId> output_edge_ids_;
+  // Per-edge cache policy recorded from `AnnotateEdge(..., "cache_policy",
+  // ...)`.
+  absl::flat_hash_map<LiteRtDispatchEdgeId, EdgeCachePolicy>
+      edge_cache_policies_;
   // A graph cannot be destroyed with any registered invocation contexts.
   absl::flat_hash_set<LiteRtDispatchInvocationContext> registered_icontexts_;
 };

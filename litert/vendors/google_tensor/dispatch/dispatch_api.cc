@@ -36,6 +36,7 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 // copybara:uncomment_begin(google-only)
 // #if LITERT_GOOGLE_TENSOR_HAS_HOOKS
 // #include "litert/vendors/google_tensor/dispatch/google_tensor_hook.h"
@@ -60,7 +61,7 @@ constexpr auto Pad(X x, Align align) {
 
 LiteRtStatus CreateTensorBufferRequirements(
     const LiteRtRuntimeContext* runtime_context,
-    const LiteRtRankedTensorType& tensor_type,
+    const LiteRtRankedTensorType& tensor_type, bool prefer_coherent,
     LiteRtTensorBufferRequirements& requirements) {
   if (tensor_type.layout.has_strides) {
     LITERT_LOG(LITERT_ERROR, "Tensor strides are not supported");
@@ -73,9 +74,10 @@ LiteRtStatus CreateTensorBufferRequirements(
   LITERT_ASSIGN_OR_RETURN(size_t size_bytes,
                           litert::RankedTensorType(tensor_type).Bytes());
 
+  const absl::Span<const LiteRtTensorBufferType> supported_types =
+      GetTheSupportedTensorBufferTypes(prefer_coherent);
   return runtime_context->create_tensor_buffer_requirements(
-      GetTheSupportedTensorBufferTypes().size(),
-      GetTheSupportedTensorBufferTypes().data(),
+      supported_types.size(), supported_types.data(),
       Pad(size_bytes, kEdgeTpuPadding), /*num_strides=*/0,
       /*strides=*/nullptr, &requirements);
 }
@@ -142,24 +144,34 @@ LiteRtStatus GetInputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int input_index,
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
+  GT_LOG_RETURN_IF_NULL(invocation_context);
   GT_LOG_RETURN_IF_NULL(tensor_type);
   GT_LOG_RETURN_IF_NULL(tensor_buffer_requirements);
 
+  bool prefer_coherent = false;
+  LITERT_RETURN_IF_ERROR(invocation_context->graph()->IsInputCoherent(
+      input_index, prefer_coherent));
+
   return CreateTensorBufferRequirements(
       invocation_context->device_context()->runtime_context(), *tensor_type,
-      *tensor_buffer_requirements);
+      prefer_coherent, *tensor_buffer_requirements);
 }
 
 LiteRtStatus GetOutputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int output_index,
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
+  GT_LOG_RETURN_IF_NULL(invocation_context);
   GT_LOG_RETURN_IF_NULL(tensor_type);
   GT_LOG_RETURN_IF_NULL(tensor_buffer_requirements);
 
+  bool prefer_coherent = false;
+  LITERT_RETURN_IF_ERROR(invocation_context->graph()->IsOutputCoherent(
+      output_index, prefer_coherent));
+
   return CreateTensorBufferRequirements(
       invocation_context->device_context()->runtime_context(), *tensor_type,
-      *tensor_buffer_requirements);
+      prefer_coherent, *tensor_buffer_requirements);
 }
 
 LiteRtStatus RegisterTensorBuffer(
@@ -578,6 +590,10 @@ extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
       return kLiteRtStatusOk;
     } else if (interface_id == kLiteRtInterfaceGraph) {
       *out_interface = &TheGraphInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlers) {
+      *out_interface =
+          &litert::google_tensor::kGoogleTensorCustomBufferHandlersDef;
       return kLiteRtStatusOk;
     }
   }
