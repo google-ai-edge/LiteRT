@@ -855,6 +855,247 @@ TEST(MlDriftBlockwiseQuantizedNumericalTest,
 }
 
 TEST(MlDriftBlockwiseQuantizedNumericalTest,
+     SubblockQuantizedFullyConnectedAcrossDecodeTiledAndBulkRegimes) {
+  constexpr int kOut = 8;
+  constexpr int kIn = 64;
+
+  struct SubblockCase {
+    const char* name;
+    Type wtype;
+    int block_size;
+    bool affine_zp;
+    float scale_base;
+  };
+  const SubblockCase kCases[] = {
+      {"q2_k_i2_b16_affine", Type::kI2, 16, true, 0.03125f},
+      {"q3_k_i4_b16_sym", Type::kI4, 16, false, 0.03125f},
+      {"q6_k_i8_b16_sym", Type::kI8, 16, false, 0.015625f},
+      {"q5_1_i8_b32_affine", Type::kI8, 32, true, 0.015625f},
+  };
+
+  for (const SubblockCase& c : kCases) {
+    const int num_blocks = kIn / c.block_size;
+    std::vector<float> scales(kOut * num_blocks);
+    std::vector<float> zps(kOut * num_blocks, 0.0f);
+    for (int blk = 0; blk < kOut * num_blocks; ++blk) {
+      scales[blk] = c.scale_base * static_cast<float>((blk % 5) + 1);
+      if (c.affine_zp) {
+        zps[blk] = (blk % 3 == 0) ? -1.25f : ((blk % 3 == 1) ? 0.75f : 0.0f);
+      }
+    }
+
+    std::vector<float> w_ref(kOut * kIn);
+    std::shared_ptr<Buffer> w_buf;
+    if (c.wtype == Type::kI2) {
+      auto buf = OwningCpuBuffer::Allocate<Type::kI2>(kOut * kIn);
+      uint8_t* bytes = reinterpret_cast<uint8_t*>(buf->Span<int2_t>().data());
+      std::memset(bytes, 0, (kOut * kIn + 3) / 4);
+      for (int r = 0; r < kOut; ++r) {
+        for (int col = 0; col < kIn; ++col) {
+          const int idx = r * kIn + col;
+          const int q = ((idx * 5 + 1) % 4) - 2;
+          bytes[idx / 4] |=
+              static_cast<uint8_t>((q & 0x3) << ((idx % 4) * 2));
+          const int blk = r * num_blocks + (col / c.block_size);
+          w_ref[idx] = scales[blk] * (static_cast<float>(q) - zps[blk]);
+        }
+      }
+      w_buf = std::move(buf);
+    } else if (c.wtype == Type::kI4) {
+      auto buf = OwningCpuBuffer::Allocate<Type::kI4>(kOut * kIn);
+      int4_t* packed = buf->Span<int4_t>().data();
+      for (int r = 0; r < kOut; ++r) {
+        for (int col = 0; col < kIn; col += 2) {
+          const int idx = r * kIn + col;
+          const int qa = ((idx * 3 + 2) % 16) - 8;
+          const int qb = (((idx + 1) * 7 + 5) % 16) - 8;
+          packed[idx / 2].a = static_cast<int8_t>(qa);
+          packed[idx / 2].b = static_cast<int8_t>(qb);
+          const int blk0 = r * num_blocks + (col / c.block_size);
+          const int blk1 = r * num_blocks + ((col + 1) / c.block_size);
+          w_ref[idx] = scales[blk0] * (static_cast<float>(qa) - zps[blk0]);
+          w_ref[idx + 1] = scales[blk1] * (static_cast<float>(qb) - zps[blk1]);
+        }
+      }
+      w_buf = std::move(buf);
+    } else {
+      auto buf = OwningCpuBuffer::Allocate<Type::kI8>(kOut * kIn);
+      int8_t* raw = buf->Span<int8_t>().data();
+      for (int r = 0; r < kOut; ++r) {
+        for (int col = 0; col < kIn; ++col) {
+          const int idx = r * kIn + col;
+          const int q = ((idx * 11 + 3) % 63) - 31;
+          raw[idx] = static_cast<int8_t>(q);
+          const int blk = r * num_blocks + (col / c.block_size);
+          w_ref[idx] = scales[blk] * (static_cast<float>(q) - zps[blk]);
+        }
+      }
+      w_buf = std::move(buf);
+    }
+
+    auto quant = std::make_shared<BlockwiseQuantization>(
+        scales, c.affine_zp ? ZeroPoints::Float(zps) : ZeroPoints(),
+        c.block_size, /*quantized_dimension=*/0);
+    for (int seq_len : {1, 8, 128}) {
+      std::vector<float> x_vals(seq_len * kIn);
+      for (int i = 0; i < seq_len * kIn; ++i) {
+        x_vals[i] = 0.05f * static_cast<float>((i * 13 + 7) % 19 - 9);
+      }
+      for (ml_drift::CalculationsPrecision precision :
+           {ml_drift::CalculationsPrecision::kF32,
+            ml_drift::CalculationsPrecision::kF32F16}) {
+        MlDriftTestBackendBridge bridge(precision);
+        ASSERT_THAT(bridge.Initialize(), IsOk());
+
+        Tensor<MlDriftMixinTag> x(
+            {.name = "x", .type = Type::kFP32, .shape = {1, seq_len, kIn}});
+        Tensor<MlDriftMixinTag> w({.name = c.name,
+                                   .type = c.wtype,
+                                   .shape = {kOut, kIn},
+                                   .buffer = w_buf,
+                                   .quantization = quant});
+        Tensor<MlDriftMixinTag> y = FullyConnected(x, w);
+
+        ASSERT_THAT(bridge.BuildGraph({TensorHandle(x)}, {TensorHandle(y)}),
+                    IsOk())
+            << c.name << " seq_len=" << seq_len;
+        ASSERT_THAT(
+            bridge.SetInput(TensorHandle(x),
+                            absl::MakeConstSpan(
+                                reinterpret_cast<const std::byte*>(x_vals.data()),
+                                x_vals.size() * sizeof(float))),
+            IsOk());
+        ASSERT_THAT(bridge.Execute(), IsOk());
+
+        std::vector<float> actual(seq_len * kOut, 0.0f);
+        ASSERT_THAT(
+            bridge.GetOutput(
+                TensorHandle(y),
+                absl::MakeSpan(reinterpret_cast<std::byte*>(actual.data()),
+                               actual.size() * sizeof(float))),
+            IsOk());
+
+        std::vector<float> expected(seq_len * kOut, 0.0f);
+        for (int t = 0; t < seq_len; ++t) {
+          for (int o = 0; o < kOut; ++o) {
+            for (int i = 0; i < kIn; ++i) {
+              expected[t * kOut + o] +=
+                  x_vals[t * kIn + i] * w_ref[o * kIn + i];
+            }
+          }
+        }
+        const float tol =
+            precision == ml_drift::CalculationsPrecision::kF32 ? 2e-3f : 2e-2f;
+        EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(tol),
+                                               expected))
+            << c.name << " seq_len=" << seq_len
+            << " precision=" << static_cast<int>(precision);
+      }
+    }
+  }
+}
+
+TEST(MlDriftBlockwiseQuantizedNumericalTest,
+     SubblockInt2PromotesOverflowZeroPointAndSubnormalScaleInFp16) {
+  constexpr int kOut = 32;
+  constexpr int kIn = 64;
+  constexpr int kBlockSize = 16;
+  constexpr int kBlocksPerRow = kIn / kBlockSize;
+
+  std::vector<float> scales(kOut * kBlocksPerRow);
+  std::vector<float> zps(kOut * kBlocksPerRow);
+  for (int b = 0; b < kOut * kBlocksPerRow; ++b) {
+    // Mix normal scales, FP16 subnormal scales, and large affine zero points
+    // (> 65504 FP16 max) that would overflow to Inf/NaN without F32 promotion.
+    if (b % 3 == 0) {
+      scales[b] = 1e-6f * static_cast<float>((b % 5) + 1);
+      zps[b] = (b % 2 == 0 ? 1.0f : -1.0f) * 70000.0f;
+    } else if (b % 3 == 1) {
+      scales[b] = 1e-5f;
+      zps[b] = 68000.0f + static_cast<float>(b % 17);
+    } else {
+      scales[b] = 0.02f;
+      zps[b] = -0.5f;
+    }
+  }
+
+  auto buf = OwningCpuBuffer::Allocate<Type::kI2>(kOut * kIn);
+  int2_t* raw = buf->Span<int2_t>().data();
+  std::vector<float> w_ref(kOut * kIn, 0.0f);
+  for (int r = 0; r < kOut; ++r) {
+    for (int col = 0; col < kIn; ++col) {
+      const int idx = r * kIn + col;
+      const int q = ((idx * 7 + r * 3) % 4) - 2;
+      switch (idx & 3) {
+        case 0:
+          raw[idx >> 2].a = q;
+          break;
+        case 1:
+          raw[idx >> 2].b = q;
+          break;
+        case 2:
+          raw[idx >> 2].c = q;
+          break;
+        case 3:
+          raw[idx >> 2].d = q;
+          break;
+      }
+      const int blk = r * kBlocksPerRow + (col / kBlockSize);
+      w_ref[idx] = scales[blk] * (static_cast<float>(q) - zps[blk]);
+    }
+  }
+
+  auto quant = std::make_shared<BlockwiseQuantization>(
+      scales, ZeroPoints::Float(zps), kBlockSize, /*quantized_dimension=*/0);
+  for (int seq_len : {1, 8, 128}) {
+    std::vector<float> x_vals(seq_len * kIn);
+    for (int i = 0; i < seq_len * kIn; ++i) {
+      x_vals[i] = 0.05f * static_cast<float>((i * 11 + 5) % 17 - 8);
+    }
+    MlDriftTestBackendBridge bridge(ml_drift::CalculationsPrecision::kF32F16);
+    ASSERT_THAT(bridge.Initialize(), IsOk());
+
+    Tensor<MlDriftMixinTag> x(
+        {.name = "x", .type = Type::kFP32, .shape = {1, seq_len, kIn}});
+    Tensor<MlDriftMixinTag> w({.name = "w_i2_overflow_zp",
+                               .type = Type::kI2,
+                               .shape = {kOut, kIn},
+                               .buffer = buf,
+                               .quantization = quant});
+    Tensor<MlDriftMixinTag> y = FullyConnected(x, w);
+
+    ASSERT_THAT(bridge.BuildGraph({TensorHandle(x)}, {TensorHandle(y)}), IsOk())
+        << "seq_len=" << seq_len;
+    ASSERT_THAT(
+        bridge.SetInput(TensorHandle(x),
+                        absl::MakeConstSpan(
+                            reinterpret_cast<const std::byte*>(x_vals.data()),
+                            x_vals.size() * sizeof(float))),
+        IsOk());
+    ASSERT_THAT(bridge.Execute(), IsOk());
+
+    std::vector<float> actual(seq_len * kOut, 0.0f);
+    ASSERT_THAT(
+        bridge.GetOutput(
+            TensorHandle(y),
+            absl::MakeSpan(reinterpret_cast<std::byte*>(actual.data()),
+                           actual.size() * sizeof(float))),
+        IsOk());
+
+    std::vector<float> expected(seq_len * kOut, 0.0f);
+    for (int t = 0; t < seq_len; ++t) {
+      for (int o = 0; o < kOut; ++o) {
+        for (int i = 0; i < kIn; ++i) {
+          expected[t * kOut + o] += x_vals[t * kIn + i] * w_ref[o * kIn + i];
+        }
+      }
+    }
+    EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(2e-2f), expected))
+        << "seq_len=" << seq_len;
+  }
+}
+
+TEST(MlDriftBlockwiseQuantizedNumericalTest,
      QuantizedEmbeddingLookupAndTiedFullyConnectedShareWeights) {
   constexpr int kVocab = 12;
   constexpr int kDim = 64;

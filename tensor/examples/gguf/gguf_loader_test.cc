@@ -2623,5 +2623,153 @@ TEST(GgufLoaderTest, DownExpertsBlockSizeOverrideAndAdviseHelpers) {
   EXPECT_OK(reader.ReadRow(0, absl::MakeSpan(row)));
 }
 
+TEST(GgufLoaderTest,
+     NativeSubblockStackedExpertsFallbackPreservesDenseAndBlock32Experts) {
+  const std::string path =
+      testing::TempDir() + "/native_subblock_stacked_experts.gguf";
+  const absl::Cleanup cleanup_file = [&] { std::remove(path.c_str()); };
+
+  // 4 rows (= 2 experts x 2 rows) x 256 cols for K/IQ4_XS, and 4 x 32 for Q5_0.
+  std::vector<uint8_t> q2_k;
+  for (int sb = 0; sb < 4; ++sb) {
+    for (int is = 0; is < 16; ++is) {
+      q2_k.push_back(static_cast<uint8_t>(((is + sb) % 15 + 1) |
+                                          (((is * 3 + sb) % 16) << 4)));
+    }
+    for (int i = 0; i < 64; ++i) {
+      q2_k.push_back(static_cast<uint8_t>((i * 19 + sb * 7 + 0x15) & 0xFF));
+    }
+    Append(q2_k, fp16_t(0.03125f));
+    Append(q2_k, fp16_t(0.015625f));
+  }
+
+  std::vector<uint8_t> q3_k(4 * 110, 0x2A);
+  for (int sb = 0; sb < 4; ++sb) {
+    fp16_t d(0.03125f);
+    std::memcpy(&q3_k[sb * 110 + 108], &d, sizeof(d));
+  }
+
+  std::vector<uint8_t> q6_k(4 * 210, 0x33);
+  for (int sb = 0; sb < 4; ++sb) {
+    fp16_t d(0.015625f);
+    std::memcpy(&q6_k[sb * 210 + 208], &d, sizeof(d));
+  }
+
+  std::vector<uint8_t> q5_0(4 * 22, 0x4C);
+  for (int blk = 0; blk < 4; ++blk) {
+    fp16_t d(0.0625f);
+    std::memcpy(&q5_0[blk * 22], &d, sizeof(d));
+  }
+
+  std::vector<uint8_t> iq4_xs(4 * 136, 0x5E);
+  for (int sb = 0; sb < 4; ++sb) {
+    fp16_t d(0.03125f);
+    std::memcpy(&iq4_xs[sb * 136], &d, sizeof(d));
+  }
+
+  WriteTestGguf(path, {
+                          {"blk.0.ffn_gate.weight", {256, 4}, kGgmlTypeQ2_K, q2_k},
+                          {"blk.0.ffn_up.weight", {256, 4}, kGgmlTypeQ3_K, q3_k},
+                          {"blk.0.ffn_down.weight", {256, 4}, kGgmlTypeQ6_K, q6_k},
+                          {"blk.0.ffn_gate_exps.weight",
+                           {256, 2, 2},
+                           kGgmlTypeQ2_K,
+                           q2_k},
+                          {"blk.0.ffn_up_exps.weight",
+                           {256, 2, 2},
+                           kGgmlTypeQ3_K,
+                           q3_k},
+                          {"blk.0.ffn_down_exps.weight",
+                           {256, 2, 2},
+                           kGgmlTypeQ6_K,
+                           q6_k},
+                          {"blk.1.ffn_gate_exps.weight",
+                           {32, 2, 2},
+                           kGgmlTypeQ5_0,
+                           q5_0},
+                          {"blk.1.ffn_up_exps.weight",
+                           {256, 2, 2},
+                           kGgmlTypeIQ4_XS,
+                           iq4_xs},
+                      });
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GgufLoader> loader,
+                                  GgufLoader::Load(path));
+  loader->SetNativeSubblockQuantization(true);
+  loader->SetNativeSubblockStackedExperts(false);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GgufLoader> lazy_loader,
+                                  GgufLoader::Load(path));
+  lazy_loader->SetLazyQuantizedMatrices(true);
+  lazy_loader->SetNativeSubblockQuantization(true);
+  lazy_loader->SetNativeSubblockStackedExperts(false);
+
+  struct Expectation {
+    absl::string_view name;
+    Type expected_type;
+    int expected_block_size;
+  };
+  const Expectation cases[] = {
+      {"blk.0.ffn_gate.weight", Type::kI2, 16},
+      {"blk.0.ffn_up.weight", Type::kI4, 16},
+      {"blk.0.ffn_down.weight", Type::kI8, 16},
+      {"blk.0.ffn_gate_exps.weight", Type::kI4, 32},
+      {"blk.0.ffn_up_exps.weight", Type::kI4, 32},
+      {"blk.0.ffn_down_exps.weight", Type::kI8, 32},
+      {"blk.1.ffn_gate_exps.weight", Type::kI8, 32},
+      {"blk.1.ffn_up_exps.weight", Type::kI8, 32},
+  };
+
+  for (const auto& c : cases) {
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle meta,
+                                    loader->LoadTensorMetadataOnly(c.name));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle eager,
+                                    loader->LoadTensor(c.name));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle lazy,
+                                    lazy_loader->LoadTensor(c.name));
+    EXPECT_EQ(meta.GetType(), c.expected_type) << c.name;
+    EXPECT_EQ(eager.GetType(), c.expected_type) << c.name;
+    EXPECT_EQ(lazy.GetType(), c.expected_type) << c.name;
+    ASSERT_NE(meta.GetQuantization(), nullptr) << c.name;
+    ASSERT_NE(eager.GetQuantization(), nullptr) << c.name;
+    ASSERT_NE(lazy.GetQuantization(), nullptr) << c.name;
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        BlockwiseQuantization meta_bq,
+        meta.GetQuantization()->As<BlockwiseQuantization>());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        BlockwiseQuantization eager_bq,
+        eager.GetQuantization()->As<BlockwiseQuantization>());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        BlockwiseQuantization lazy_bq,
+        lazy.GetQuantization()->As<BlockwiseQuantization>());
+    EXPECT_EQ(meta_bq.block_size, c.expected_block_size) << c.name;
+    EXPECT_EQ(eager_bq.block_size, c.expected_block_size) << c.name;
+    EXPECT_EQ(lazy_bq.block_size, c.expected_block_size) << c.name;
+    EXPECT_EQ(meta_bq.quantized_dimension, eager_bq.quantized_dimension)
+        << c.name;
+    EXPECT_EQ(lazy_bq.quantized_dimension, eager_bq.quantized_dimension)
+        << c.name;
+    EXPECT_EQ(meta_bq.zero_points.IsSymmetric(),
+              eager_bq.zero_points.IsSymmetric())
+        << c.name;
+    EXPECT_EQ(lazy_bq.MayHaveFloatZeroPoints(),
+              !eager_bq.zero_points.IsSymmetric())
+        << c.name;
+    EXPECT_EQ(lazy_bq.NumBlocks(), eager_bq.NumBlocks()) << c.name;
+  }
+
+  // With stacked-expert subblock enabled, all 3-D expert matrices use
+  // native subblock format too.
+  loader->SetNativeSubblockStackedExperts(true);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle q2_exp_native,
+      loader->LoadTensorMetadataOnly("blk.0.ffn_gate_exps.weight"));
+  EXPECT_EQ(q2_exp_native.GetType(), Type::kI2);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      BlockwiseQuantization q2_exp_bq,
+      q2_exp_native.GetQuantization()->As<BlockwiseQuantization>());
+  EXPECT_EQ(q2_exp_bq.block_size, 16);
+}
+
 }  // namespace
 }  // namespace litert::tensor

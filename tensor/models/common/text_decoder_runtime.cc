@@ -1125,7 +1125,8 @@ absl::Status FormatMissingWeightsError(absl::string_view model_name,
 absl::StatusOr<LoadedCheckpoint> LoadCheckpoint(
     absl::string_view model_name, const RuntimeOptions& options,
     ExpectedWeightsFn expected_fn, NameMappingFn safetensor_mapping_fn,
-    NameMappingFn gguf_mapping_fn, bool native_subblock_quantization) {
+    NameMappingFn gguf_mapping_fn, bool native_subblock_quantization,
+    bool native_subblock_stacked_experts) {
   using ::litert::tensor::examples::LazyTensorMapping;
   using ::litert::tensor::examples::SafetensorLoader;
   LoadedCheckpoint loaded;
@@ -1160,6 +1161,8 @@ absl::StatusOr<LoadedCheckpoint> LoadCheckpoint(
                                 GgufLoader::Load(resolved_gguf_path));
     gguf_loader->SetLazyQuantizedMatrices(true);
     gguf_loader->SetNativeSubblockQuantization(native_subblock_quantization);
+    gguf_loader->SetNativeSubblockStackedExperts(
+        native_subblock_stacked_experts);
     const absl::flat_hash_map<std::string, std::string> name_mapping =
         gguf_mapping_fn(gguf_loader->GetTensorNames());
     if (name_mapping.empty()) {
