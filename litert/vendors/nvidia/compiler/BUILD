@@ -2308,6 +2308,7 @@ cc_library(
         ":moe_plugin",
         ":moe_scale_blocks",
         ":ple_tail_plugin",
+        ":prefill_chunk_values",
         ":qkv_norm_rope_plugin",
         ":qsa_attention_plugin",
         ":qsa_position_preamble",
@@ -3308,6 +3309,22 @@ cc_test(
     srcs = ["grouped_prefill_attention_test.cc"],
     deps = [
         ":grouped_prefill_attention",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure host predicate locating the chunk's own values, as rows, in a prefill
+# attention block over a ring cache, without TensorRT.
+cc_library(
+    name = "prefill_chunk_values",
+    hdrs = ["prefill_chunk_values.h"],
+)
+
+cc_test(
+    name = "prefill_chunk_values_test",
+    srcs = ["prefill_chunk_values_test.cc"],
+    deps = [
+        ":prefill_chunk_values",
         "@com_google_googletest//:gtest_main",
     ],
 )
