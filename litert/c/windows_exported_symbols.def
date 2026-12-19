@@ -91,6 +91,7 @@ EXPORTS
   LiteRtCompiledModelStartMetricsCollection
   LiteRtCompiledModelStopMetricsCollection
   LiteRtCompiledModelUnregisterTensorBuffer
+  LiteRtCopyTensorBuffer
   LiteRtCreateAccelerator
   LiteRtCreateCompiledModel
   LiteRtCreateEnvironment
