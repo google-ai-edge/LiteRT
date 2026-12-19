@@ -97,6 +97,32 @@ class GetNumpyDtypeTest(unittest.TestCase):
     self.assertEqual(bm.get_numpy_dtype(''), np.float32)
 
 
+class FillRandomInputTest(unittest.TestCase):
+
+  def test_low_precision_inputs_are_not_zero_filled(self):
+    for dtype in (
+        ml_dtypes.bfloat16, ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e5m2
+    ):
+      with self.subTest(dtype=dtype):
+        buf = mock.Mock()
+        with mock.patch.object(np, 'random', np.random.RandomState(7)):
+          bm.fill_random_input(buf, {'dtype': dtype.__name__, 'shape': [4, 8]})
+        data = buf.write.call_args.args[0]
+        self.assertEqual(data.shape, (4, 8))
+        self.assertEqual(data.dtype, dtype)
+        self.assertLess(data.min(), 0)
+        self.assertGreater(data.max(), 0)
+
+  def test_boolean_inputs_include_true_and_false(self):
+    buf = mock.Mock()
+    with mock.patch.object(np, 'random', np.random.RandomState(7)):
+      bm.fill_random_input(buf, {'dtype': 'bool', 'shape': [32]})
+    data = buf.write.call_args.args[0]
+    self.assertEqual(data.dtype, np.bool_)
+    self.assertTrue(data.any())
+    self.assertFalse(data.all())
+
+
 class FakeHardwareAccelerator(enum.IntFlag):
   CPU = 1
   GPU = 2

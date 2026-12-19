@@ -332,15 +332,16 @@ def fill_random_input(tensor_buffer, details):
   """Fill a tensor buffer with random data appropriate for its dtype."""
   dtype = get_numpy_dtype(details.get('dtype', 'float32'))
   shape = details.get('shape', [1])
-  if np.issubdtype(dtype, np.floating):
-    data = np.random.uniform(-1.0, 1.0, shape).astype(dtype)
+  if dtype == np.bool_:
+    data = np.random.randint(0, 2, shape, dtype=dtype)
   elif np.issubdtype(dtype, np.integer):
     info = np.iinfo(dtype)
     low = max(info.min, -128)
     high = min(info.max, 127)
     data = np.random.randint(low, high + 1, shape, dtype=dtype)
   else:
-    data = np.zeros(shape, dtype=dtype)
+    # ml_dtypes floating types are not NumPy floating subtypes.
+    data = np.random.uniform(-1.0, 1.0, shape).astype(dtype)
   tensor_buffer.write(data)
 
 
