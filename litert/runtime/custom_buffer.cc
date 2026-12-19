@@ -120,14 +120,15 @@ LITERT_NO_CFI_CHECK Expected<void> CustomBuffer::Clear() {
   return {};
 }
 
-Expected<void> CustomBuffer::CanCopyFrom(const CustomBuffer& src) const {
+Expected<CopyCustomTensorBuffer> CustomBuffer::ResolveCopyFunc(
+    const CustomBuffer& src) const {
   if (buffer_type_ != src.buffer_type_ || env_ != src.env_) {
     return Unexpected(
         kLiteRtStatusErrorUnsupported,
         "Cross-device or cross-environment custom buffer copy is unsupported.");
   }
   if (hw_memory_info_ == src.hw_memory_info_) {
-    return {};
+    return nullptr;
   }
   LITERT_ASSIGN_OR_RETURN(auto registry, GetTensorBufferRegistry(env_));
   LITERT_ASSIGN_OR_RETURN(auto custom_buffer_handlers,
@@ -137,19 +138,21 @@ Expected<void> CustomBuffer::CanCopyFrom(const CustomBuffer& src) const {
         kLiteRtStatusErrorUnsupported,
         "This buffer type does not support device-to-device copy.");
   }
+  return custom_buffer_handlers.copy_func;
+}
+
+Expected<void> CustomBuffer::CanCopyFrom(const CustomBuffer& src) const {
+  LITERT_RETURN_IF_ERROR(ResolveCopyFunc(src));
   return {};
 }
 
 LITERT_NO_CFI_CHECK Expected<void> CustomBuffer::CopyFrom(CustomBuffer& src) {
-  LITERT_RETURN_IF_ERROR(CanCopyFrom(src));
-  if (hw_memory_info_ == src.hw_memory_info_) {
+  LITERT_ASSIGN_OR_RETURN(CopyCustomTensorBuffer copy_func,
+                          ResolveCopyFunc(src));
+  if (copy_func == nullptr) {
     return {};
   }
-  LITERT_ASSIGN_OR_RETURN(auto registry, GetTensorBufferRegistry(env_));
-  LITERT_ASSIGN_OR_RETURN(auto custom_buffer_handlers,
-                          registry->GetCustomHandlers(buffer_type_));
-  LiteRtStatus status =
-      custom_buffer_handlers.copy_func(hw_memory_info_, src.hw_memory_info_);
+  LiteRtStatus status = copy_func(hw_memory_info_, src.hw_memory_info_);
   if (status != kLiteRtStatusOk) {
     return Unexpected(status, "Failed to copy custom tensor buffer.");
   }
