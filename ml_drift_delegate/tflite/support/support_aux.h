@@ -32,6 +32,10 @@
 
 namespace litert::ml_drift::ir {
 
+// Maximum tensor rank supported by ML Drift. Nodes with any tensor exceeding it
+// are rejected up front in `GetSupportedNodes`.
+inline constexpr int kMaxSupportedRank = 5;
+
 // Checks if the number of inputs and outputs matches the expected counts.
 bool CheckInputOutputCounts(const TfLiteNode& node, int expected_inputs,
                             int expected_outputs, std::string& error);
