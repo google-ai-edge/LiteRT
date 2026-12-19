@@ -74,11 +74,15 @@ namespace litert::nvidia {
 //   set; with `window != 0`, keys outside
 //   `[max(0, pos[t] - window + 1), min(S, max(0, pos[t] + 1)))` are skipped
 //   before reading the caches or bias table.
+//   With `bounds_mask` (prefill tiled mode only), input 3 is an INT32
+//   `[tokens + 1, 2]` device bounds table (`[lo, hi)` per token row plus a
+//   trailing 64-bit little-endian fallback device pointer to a full bool mask)
+//   instead of a 4D BOOL `[1, 1, tokens, S]` mask.
 nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
     float fill, bool new_keys = false,
     const LiteRtNvidiaInt8CacheParams* int8_cache = nullptr, int32_t window = 0,
     int32_t row_tokens = 0, bool has_rel_bias = false, bool has_sink = false,
-    bool has_pos = false) noexcept;
+    bool has_pos = false, bool bounds_mask = false) noexcept;
 
 // Whether the KV heads of a block that runs the tiled kernel share one launch
 // where they can: 1 yes, 0 no, -1 (the initial state) what
