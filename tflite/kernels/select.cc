@@ -80,6 +80,22 @@ TfLiteStatus SelectPrepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_TYPES_EQ(context, input_x->type, input_y->type);
   output->type = input_x->type;
 
+  // SELECT copies the stored integer of whichever branch the condition picks,
+  // without rescaling it, so a quantized x and y only mean what the output
+  // means if all three share a scale and zero point. The converter guarantees
+  // that: operator_property.cc sets restrict_same_input_output_scale for
+  // SELECT over its two value inputs. Verify it here, the way CONCATENATION
+  // and PACK already do, rather than copy a value that means something else.
+  if (input_x->type == kTfLiteInt8 || input_x->type == kTfLiteUInt8 ||
+      input_x->type == kTfLiteInt16) {
+    TF_LITE_ENSURE_EQ(context, input_x->params.scale, output->params.scale);
+    TF_LITE_ENSURE_EQ(context, input_x->params.zero_point,
+                      output->params.zero_point);
+    TF_LITE_ENSURE_EQ(context, input_y->params.scale, output->params.scale);
+    TF_LITE_ENSURE_EQ(context, input_y->params.zero_point,
+                      output->params.zero_point);
+  }
+
   // Respect the original output shape when there are mixed shapes to represent
   // a scalar data.
   if (GetTensorShape(input_condition).FlatSize() == 1 &&

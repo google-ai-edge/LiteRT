@@ -64,6 +64,25 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
                           op_context.input2->type);
   op_context.output->type = op_context.input1->type;
 
+  // MAXIMUM and MINIMUM compare the stored integers, so a quantized input
+  // only means what the output means if it shares the output's scale and
+  // zero point. The converter guarantees that: operator_property.cc sets
+  // restrict_same_input_output_scale for both ops and ApplyConstraints()
+  // inserts requantize ops to satisfy it. Verify it here rather than return
+  // the element that happens to be larger as a stored value, the way
+  // CONCATENATION and PACK already do.
+  const TfLiteType type = op_context.input1->type;
+  if (type == kTfLiteInt8 || type == kTfLiteUInt8 || type == kTfLiteInt16) {
+    TF_LITE_ENSURE_EQ(context, op_context.input1->params.scale,
+                      op_context.output->params.scale);
+    TF_LITE_ENSURE_EQ(context, op_context.input1->params.zero_point,
+                      op_context.output->params.zero_point);
+    TF_LITE_ENSURE_EQ(context, op_context.input2->params.scale,
+                      op_context.output->params.scale);
+    TF_LITE_ENSURE_EQ(context, op_context.input2->params.zero_point,
+                      op_context.output->params.zero_point);
+  }
+
   bool requires_broadcast =
       !HaveSameShapes(op_context.input1, op_context.input2);
 
