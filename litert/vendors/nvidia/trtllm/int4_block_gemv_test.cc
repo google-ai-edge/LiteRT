@@ -9488,6 +9488,86 @@ TEST(Int4BlockGemvWideTest, RejectsInvalidArguments) {
             cudaErrorInvalidValue);
 }
 
+// Covers power-of-two (shift path) and non-power-of-two (division path) wide
+// scale blocks with factored FP32 zero points, verifying reference bounds,
+// single-row parity, and tile-width invariance.
+TEST(Int4BlockGemvWideTest,
+     PowerOfTwoAndNonPowerOfTwoWideBlocksMatchReference) {
+  struct Case {
+    int n;
+    int k;
+    int block;
+    int gate;
+    bool norm;
+  };
+  const Case cases[] = {
+      {258, 512, 64, 0, false},
+      {514, 1024, 128, 3, true},
+      {518, 960, 96, 0, true},
+      {260, 1600, 160, 3, false},
+      {516, 1408, 352, 0, true},
+      {520, 2048, 512, 3, true},
+  };
+  constexpr float kEps = 1e-6f;
+  constexpr float kMultiplier = 0.8f;
+  uint64_t seed = 811;
+  for (const Case& c : cases) {
+    const int weight_rows = c.gate != 0 ? 2 * c.n : c.n;
+    const WideWeights w = MakeWideWeights(weight_rows, c.k, c.block, ++seed);
+    const WideDevice device = UploadWide(w);
+    std::vector<float> norm_scale(c.k);
+    for (int i = 0; i < c.k; ++i) norm_scale[i] = 0.75f + 0.0029f * (i % 71);
+    auto d_norm = UploadVector(norm_scale);
+    const float* d_ns =
+        c.norm ? static_cast<const float*>(d_norm.get()) : nullptr;
+    const auto* d_zero = static_cast<const float*>(device.zero_points.get());
+    for (const int rows : {1, 3}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "n=" << c.n << " k=" << c.k << " block=" << c.block
+                   << " gate=" << c.gate << " norm=" << c.norm
+                   << " rows=" << rows);
+      const std::vector<uint16_t> activation =
+          MakeWideActivation(rows, c.k, seed * 19 + rows);
+      auto d_activation = UploadVector(activation);
+      ASSERT_TRUE(device.weights && device.scales && device.zero_points &&
+                  d_norm && d_activation);
+      const std::vector<uint16_t> output =
+          LaunchWide(w, device, d_activation.get(), rows, c.n, c.gate, d_zero,
+                     d_ns, kEps, kMultiplier, /*slot_rows=*/0);
+      for (int r = 0; r < rows; ++r) {
+        const WideRow row = MakeWideRow(
+            activation.data() + static_cast<size_t>(r) * c.k, c.k,
+            c.norm ? norm_scale.data() : nullptr, kEps, kMultiplier);
+        EXPECT_EQ(CountOutsideBounds(
+                      w, row, output.data() + static_cast<size_t>(r) * c.n, c.n,
+                      c.gate, w.zero_points.data(), /*report=*/true),
+                  0u)
+            << "r=" << r;
+        if (rows > 1) {
+          const std::vector<uint16_t> alone = LaunchWide(
+              w, device,
+              static_cast<const uint16_t*>(d_activation.get()) +
+                  static_cast<size_t>(r) * c.k,
+              1, c.n, c.gate, d_zero, d_ns, kEps, kMultiplier, /*slot_rows=*/0);
+          EXPECT_EQ(std::memcmp(alone.data(),
+                                output.data() + static_cast<size_t>(r) * c.n,
+                                alone.size() * sizeof(uint16_t)),
+                    0)
+              << "r=" << r;
+        }
+      }
+      for (const int tile_rows : {2, 4, 8}) {
+        LiteRtNvidiaSetInt4WideBlockGemvTileRowsOverrideForTest(tile_rows);
+        const std::vector<uint16_t> tiled =
+            LaunchWide(w, device, d_activation.get(), rows, c.n, c.gate, d_zero,
+                       d_ns, kEps, kMultiplier, /*slot_rows=*/0);
+        LiteRtNvidiaSetInt4WideBlockGemvTileRowsOverrideForTest(-1);
+        EXPECT_EQ(tiled, output) << "tile_rows=" << tile_rows;
+      }
+    }
+  }
+}
+
 // What the wide form costs against the kernels of a scale per 32 input dims
 // at the same shapes, one activation row (INT4_BLOCK_GEMV_TIMING=1).
 TEST(Int4BlockGemvWideTest, TimesDecodeShapes) {

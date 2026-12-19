@@ -33,6 +33,18 @@
 namespace litert::nvidia::int4_block {
 namespace {
 
+// Returns log2(value) when `value` is a positive power of two, or -1.
+constexpr int PowerOfTwoShift(int value) {
+  if (value <= 0 || (value & (value - 1)) != 0) {
+    return -1;
+  }
+  int shift = 0;
+  while ((value >> shift) > 1) {
+    ++shift;
+  }
+  return shift;
+}
+
 // A tile of up to kTileRows consecutive weight rows whose INT4 values carry
 // one FP16 scale and, with `zero_points`, one FP32 zero point per block of
 // `ratio` * kBlock input dims (TFLite blockwise quantization with a block of
@@ -46,17 +58,19 @@ struct WideWeightTile {
   const float* zero_points;  // nullptr: none, every zero point is zero
   size_t scale_stride;       // the scale blocks of a row
   int ratio;                 // blocks of kBlock input dims per scale block
+  int ratio_shift;           // log2(ratio) when power of two, else -1
   int valid_rows;
 };
 
 // AccumulateTile (int4_block_gemv.cuh) over a WideWeightTile: a thread owns
 // the same blocks of kBlock input dims (b = threadIdx.x, threadIdx.x +
 // Threads, ...) and adds the same products in the same order, each weight
-// being (q - zero_point) * scale of the scale block b / ratio: two FP32
-// roundings, then the product with the activation inside the fused
-// multiply-add. Without zero points q - 0.0f is q itself, so a tile of ratio
-// 1 gets AccumulateTile's sums bit for bit.
-template <typename T, int Rows, int Threads, int TileRows>
+// being (q - zero_point) * scale of the scale block b / ratio. When kFactored
+// is true (wide blocks with zero points), scale and -zero_point are factored
+// out of the 32-weight inner loop via a shared activation sum x_sum per block.
+// Without kFactored (scale_block == 32 or no zero points), each weight computes
+// (q - zero_point) * scale per nibble so ratio 1 gets AccumulateTile's bits.
+template <typename T, int Rows, int Threads, int TileRows, bool kFactored>
 __device__ __forceinline__ void AccumulateWideTile(
     const WideWeightTile& tile, const ActivationRows<T>& act, int input_size,
     float acc[Rows][TileRows], const float* norm_scale, float* squares) {
@@ -69,7 +83,10 @@ __device__ __forceinline__ void AccumulateWideTile(
     rows[r] = act.Row(r);
   }
   for (int b = tid; b < blocks; b += Threads) {
-    const size_t scale_block = static_cast<unsigned>(b) / ratio;
+    const size_t scale_block =
+        tile.ratio_shift >= 0
+            ? static_cast<size_t>(static_cast<unsigned>(b) >> tile.ratio_shift)
+            : static_cast<size_t>(static_cast<unsigned>(b) / ratio);
     uint4 words[TileRows];
     float scales[TileRows];
     float zeros[TileRows];
@@ -78,10 +95,11 @@ __device__ __forceinline__ void AccumulateWideTile(
       if (i < tile.valid_rows) {
         words[i] = __ldg(reinterpret_cast<const uint4*>(
             tile.weights + i * tile.weight_stride + b * (kBlock / 2)));
-        scales[i] =
-            __half2float(tile.scales[i * tile.scale_stride + scale_block]);
+        scales[i] = __half2float(
+            __ldg(tile.scales + i * tile.scale_stride + scale_block));
         zeros[i] = tile.zero_points != nullptr
-                       ? tile.zero_points[i * tile.scale_stride + scale_block]
+                       ? __ldg(tile.zero_points + i * tile.scale_stride +
+                               scale_block)
                        : 0.0f;
       } else {
         words[i] = make_uint4(0, 0, 0, 0);
@@ -89,43 +107,105 @@ __device__ __forceinline__ void AccumulateWideTile(
         zeros[i] = 0.0f;
       }
     }
+    if constexpr (kFactored) {
+      float x_sum[Rows] = {};
+      float block_dot[Rows][TileRows] = {};
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      float2 pairs[Rows][4];
+      for (int w = 0; w < 4; ++w) {
+        float2 pairs[Rows][4];
 #pragma unroll
-      for (int r = 0; r < Rows; ++r) {
-        LoadPairs<T>(rows[r] + b * kBlock + w * 8, pairs[r]);
-      }
-      if (norm_scale != nullptr) {
-        float2 scales2[4];
-        LoadPairs<float>(norm_scale + b * kBlock + w * 8, scales2);
+        for (int r = 0; r < Rows; ++r) {
+          LoadPairs<T>(rows[r] + b * kBlock + w * 8, pairs[r]);
+        }
+        if (norm_scale != nullptr) {
+          float2 scales2[4];
+          LoadPairs<float>(norm_scale + b * kBlock + w * 8, scales2);
+#pragma unroll
+          for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+              squares[r] = fmaf(pairs[r][n].x, pairs[r][n].x, squares[r]);
+              squares[r] = fmaf(pairs[r][n].y, pairs[r][n].y, squares[r]);
+              pairs[r][n].x *= scales2[n].x;
+              pairs[r][n].y *= scales2[n].y;
+            }
+          }
+        }
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
 #pragma unroll
           for (int n = 0; n < 4; ++n) {
-            squares[r] = fmaf(pairs[r][n].x, pairs[r][n].x, squares[r]);
-            squares[r] = fmaf(pairs[r][n].y, pairs[r][n].y, squares[r]);
-            pairs[r][n].x *= scales2[n].x;
-            pairs[r][n].y *= scales2[n].y;
+            x_sum[r] += pairs[r][n].x;
+            x_sum[r] += pairs[r][n].y;
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < TileRows; ++i) {
+          const uint32_t word = w == 0   ? words[i].x
+                                : w == 1 ? words[i].y
+                                : w == 2 ? words[i].z
+                                         : words[i].w;
+#pragma unroll
+          for (int n = 0; n < 4; ++n) {
+            const float q0 = Nibble(word, 2 * n);
+            const float q1 = Nibble(word, 2 * n + 1);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+              block_dot[r][i] = fmaf(pairs[r][n].x, q0, block_dot[r][i]);
+              block_dot[r][i] = fmaf(pairs[r][n].y, q1, block_dot[r][i]);
+            }
           }
         }
       }
 #pragma unroll
       for (int i = 0; i < TileRows; ++i) {
-        const uint32_t word = w == 0   ? words[i].x
-                              : w == 1 ? words[i].y
-                              : w == 2 ? words[i].z
-                                       : words[i].w;
         const float scale = scales[i];
         const float zero = zeros[i];
 #pragma unroll
-        for (int n = 0; n < 4; ++n) {
-          const float w0 = (Nibble(word, 2 * n) - zero) * scale;
-          const float w1 = (Nibble(word, 2 * n + 1) - zero) * scale;
+        for (int r = 0; r < Rows; ++r) {
+          acc[r][i] = fmaf(scale, fmaf(-zero, x_sum[r], block_dot[r][i]),
+                           acc[r][i]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        float2 pairs[Rows][4];
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+          LoadPairs<T>(rows[r] + b * kBlock + w * 8, pairs[r]);
+        }
+        if (norm_scale != nullptr) {
+          float2 scales2[4];
+          LoadPairs<float>(norm_scale + b * kBlock + w * 8, scales2);
 #pragma unroll
           for (int r = 0; r < Rows; ++r) {
-            acc[r][i] = fmaf(pairs[r][n].x, w0, acc[r][i]);
-            acc[r][i] = fmaf(pairs[r][n].y, w1, acc[r][i]);
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+              squares[r] = fmaf(pairs[r][n].x, pairs[r][n].x, squares[r]);
+              squares[r] = fmaf(pairs[r][n].y, pairs[r][n].y, squares[r]);
+              pairs[r][n].x *= scales2[n].x;
+              pairs[r][n].y *= scales2[n].y;
+            }
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < TileRows; ++i) {
+          const uint32_t word = w == 0   ? words[i].x
+                                : w == 1 ? words[i].y
+                                : w == 2 ? words[i].z
+                                         : words[i].w;
+          const float scale = scales[i];
+          const float zero = zeros[i];
+#pragma unroll
+          for (int n = 0; n < 4; ++n) {
+            const float w0 = (Nibble(word, 2 * n) - zero) * scale;
+            const float w1 = (Nibble(word, 2 * n + 1) - zero) * scale;
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+              acc[r][i] = fmaf(pairs[r][n].x, w0, acc[r][i]);
+              acc[r][i] = fmaf(pairs[r][n].y, w1, acc[r][i]);
+            }
           }
         }
       }
@@ -141,15 +221,16 @@ __device__ __forceinline__ void AccumulateWideTile(
 // kBlock)] (with a gate, twice the rows). The fused norm, the gate, the
 // threads' blocks, the reductions and the epilogue are that kernel's, so a
 // row's sums have its order; the launch is in plain stream order.
-template <int Rows, int Threads, bool kGated, int TileRows>
+template <int Rows, int Threads, bool kGated, int TileRows, bool kFactored>
 __global__ void __launch_bounds__(Threads)
     DenseWideKernel(const __nv_bfloat16* __restrict__ activation,
                     const uint8_t* __restrict__ weights,
                     const __half* __restrict__ scales,
                     const float* __restrict__ zero_points, int ratio,
-                    const float* __restrict__ norm_scale, float norm_eps,
-                    float norm_multiplier, __nv_bfloat16* __restrict__ output,
-                    int input_size, int output_size, int gate) {
+                    int ratio_shift, const float* __restrict__ norm_scale,
+                    float norm_eps, float norm_multiplier,
+                    __nv_bfloat16* __restrict__ output, int input_size,
+                    int output_size, int gate) {
   constexpr int kWarps = Threads / kWarpSize;
   __shared__ float warp_sums[Rows * TileRows * kWarps];
   const int n0 = blockIdx.x * TileRows;
@@ -172,8 +253,9 @@ __global__ void __launch_bounds__(Threads)
       zero_points != nullptr ? zero_points + first_scale : nullptr,
       scale_blocks,
       ratio,
+      ratio_shift,
       valid};
-  AccumulateWideTile<__nv_bfloat16, Rows, Threads, TileRows>(
+  AccumulateWideTile<__nv_bfloat16, Rows, Threads, TileRows, kFactored>(
       tile, act, input_size, acc, norm_scale, squares);
   ReduceTile<Rows, Threads, TileRows>(acc, warp_sums);
   float up[Rows][TileRows] = {};
@@ -187,12 +269,13 @@ __global__ void __launch_bounds__(Threads)
         zero_points != nullptr ? zero_points + up_scale : nullptr,
         scale_blocks,
         ratio,
+        ratio_shift,
         valid};
     __syncthreads();  // warp_sums is reused
     // The up projection reads the same normalized activations; its sums of
     // squares are the gate's over again and are dropped.
     float up_squares[Rows] = {};
-    AccumulateWideTile<__nv_bfloat16, Rows, Threads, TileRows>(
+    AccumulateWideTile<__nv_bfloat16, Rows, Threads, TileRows, kFactored>(
         up_tile, act, input_size, up, norm_scale, up_squares);
     ReduceTile<Rows, Threads, TileRows>(up, warp_sums);
   }
@@ -234,6 +317,7 @@ struct WideLaunch {
   const __half* scales;
   const float* zero_points;
   int ratio;
+  int ratio_shift;
   const float* norm_scale;
   float norm_eps;
   float norm_multiplier;
@@ -258,16 +342,17 @@ bool NarrowPathsEnabled() {
 // Test-only: the output channels of a CTA (2, 4 or 8), or < 0 for the rule.
 std::atomic<int32_t> g_wide_tile_rows_override{-1};
 
-template <int Rows, int Threads, bool kGated, int TileRows>
+template <int Rows, int Threads, bool kGated, int TileRows, bool kFactored>
 cudaError_t LaunchWideTile(const WideLaunch& a) {
   cudaLaunchConfig_t config{};
   config.gridDim = dim3((a.output_size + TileRows - 1) / TileRows);
   config.blockDim = dim3(Threads);
   config.stream = a.stream;
   return cudaLaunchKernelEx(
-      &config, DenseWideKernel<Rows, Threads, kGated, TileRows>, a.activation,
-      a.weights, a.scales, a.zero_points, a.ratio, a.norm_scale, a.norm_eps,
-      a.norm_multiplier, a.output, a.input_size, a.output_size, a.gate);
+      &config, DenseWideKernel<Rows, Threads, kGated, TileRows, kFactored>,
+      a.activation, a.weights, a.scales, a.zero_points, a.ratio, a.ratio_shift,
+      a.norm_scale, a.norm_eps, a.norm_multiplier, a.output, a.input_size,
+      a.output_size, a.gate);
 }
 
 // The output channels of a CTA: eight for wide projections, fewer for narrow
@@ -275,11 +360,11 @@ cudaError_t LaunchWideTile(const WideLaunch& a) {
 // kernels of a scale per 32 input dims choose them for a language model's
 // projections (their rules for other models' narrow shapes are not followed:
 // the channels of a CTA do not change a channel's sums).
-template <int Rows, int Threads, bool kGated>
+template <int Rows, int Threads, bool kGated, bool kFactored>
 cudaError_t LaunchWide(const WideLaunch& a) {
   if constexpr (Threads >= 512) {
     // Long rows into few outputs: a row a CTA.
-    return LaunchWideTile<Rows, Threads, kGated, 1>(a);
+    return LaunchWideTile<Rows, Threads, kGated, 1, kFactored>(a);
   } else {
     constexpr int kMinCtas = 1024;  // enough to keep the memory system busy
     const int32_t forced = g_wide_tile_rows_override.load(
@@ -293,20 +378,22 @@ cudaError_t LaunchWide(const WideLaunch& a) {
     }
     if (forced == 2 || forced == 4 || forced == kTileRows) tile_rows = forced;
     if (tile_rows == kTileRows) {
-      return LaunchWideTile<Rows, Threads, kGated, kTileRows>(a);
+      return LaunchWideTile<Rows, Threads, kGated, kTileRows, kFactored>(a);
     }
-    if (tile_rows == 4) return LaunchWideTile<Rows, Threads, kGated, 4>(a);
-    return LaunchWideTile<Rows, Threads, kGated, 2>(a);
+    if (tile_rows == 4) {
+      return LaunchWideTile<Rows, Threads, kGated, 4, kFactored>(a);
+    }
+    return LaunchWideTile<Rows, Threads, kGated, 2, kFactored>(a);
   }
 }
 
-template <int Threads>
-cudaError_t LaunchWideRows(const WideLaunch& a, int rows) {
+template <int Threads, bool kFactored>
+cudaError_t LaunchWideRowsFactored(const WideLaunch& a, int rows) {
   switch (rows) {
-#define LITERT_NVIDIA_INT4_WIDE_ROWS_CASE(n)                \
-  case n:                                                   \
-    return a.gate == 0 ? LaunchWide<n, Threads, false>(a)   \
-                       : LaunchWide<n, Threads, true>(a);
+#define LITERT_NVIDIA_INT4_WIDE_ROWS_CASE(n)                             \
+  case n:                                                                \
+    return a.gate == 0 ? LaunchWide<n, Threads, false, kFactored>(a)     \
+                       : LaunchWide<n, Threads, true, kFactored>(a);
     LITERT_NVIDIA_INT4_WIDE_ROWS_CASE(1)
     LITERT_NVIDIA_INT4_WIDE_ROWS_CASE(2)
     LITERT_NVIDIA_INT4_WIDE_ROWS_CASE(3)
@@ -319,6 +406,14 @@ cudaError_t LaunchWideRows(const WideLaunch& a, int rows) {
     default:
       return cudaErrorInvalidValue;
   }
+}
+
+template <int Threads>
+cudaError_t LaunchWideRows(const WideLaunch& a, int rows) {
+  if (a.ratio > 1 && a.zero_points != nullptr) {
+    return LaunchWideRowsFactored<Threads, true>(a, rows);
+  }
+  return LaunchWideRowsFactored<Threads, false>(a, rows);
 }
 static_assert(kLiteRtNvidiaInt4BlockGemvMaxRows == 8,
               "LaunchWideRows instantiates rows 1 to 8");
@@ -344,11 +439,13 @@ cudaError_t LaunchWideChecked(const void* activation,
       reinterpret_cast<uintptr_t>(zero_points) % alignof(float) != 0) {
     return cudaErrorInvalidValue;
   }
+  const int ratio = scale_block / kBlock;
   const WideLaunch a = {static_cast<const __nv_bfloat16*>(activation),
                         packed_weights,
                         static_cast<const __half*>(scales),
                         zero_points,
-                        scale_block / kBlock,
+                        ratio,
+                        PowerOfTwoShift(ratio),
                         norm_scale,
                         norm_eps,
                         norm_multiplier,
