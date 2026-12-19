@@ -2430,5 +2430,59 @@ TEST(MetalDecodeQuantizedFcNumericalTest,
   }
 }
 
+// ML Drift's BatchedMatMul multiplies the (W, C) matrices of a [1, H, W, C]
+// tensor. A rank 4 [B, H, M, K] operand with B > 1 used to give every batch the
+// same result; the lowering folds B into H.
+TEST(MlDriftBatchMatMulNumericalTest, BatchGreaterThanOneMatchesReference) {
+  constexpr int kB = 2, kH = 3, kM = 4, kK = 8, kN = 4;
+  MlDriftTestBackendBridge bridge(ml_drift::CalculationsPrecision::kF32);
+  ASSERT_THAT(bridge.Initialize(), IsOk());
+  Tensor<MlDriftMixinTag> lhs(
+      {.name = "lhs", .type = Type::kFP32, .shape = {kB, kH, kM, kK}});
+  Tensor<MlDriftMixinTag> rhs(
+      {.name = "rhs", .type = Type::kFP32, .shape = {kB, kH, kK, kN}});
+  Tensor<MlDriftMixinTag> out = BatchMatMul(lhs, rhs);
+  ASSERT_THAT(bridge.BuildGraph({TensorHandle(lhs), TensorHandle(rhs)},
+                                {TensorHandle(out)}),
+              IsOk());
+
+  std::vector<float> lhs_data(kB * kH * kM * kK);
+  std::vector<float> rhs_data(kB * kH * kK * kN);
+  for (size_t i = 0; i < lhs_data.size(); ++i) {
+    lhs_data[i] = 0.1f * static_cast<float>((i * 7 + 3) % 11) - 0.5f;
+  }
+  for (size_t i = 0; i < rhs_data.size(); ++i) {
+    rhs_data[i] = 0.1f * static_cast<float>((i * 5 + 1) % 13) - 0.6f;
+  }
+  for (auto [t, data] : {std::pair{&lhs, &lhs_data}, std::pair{&rhs, &rhs_data}}) {
+    ASSERT_THAT(bridge.SetInput(TensorHandle(*t),
+                                absl::MakeConstSpan(
+                                    reinterpret_cast<const std::byte*>(data->data()),
+                                    data->size() * sizeof(float))),
+                IsOk());
+  }
+  ASSERT_THAT(bridge.Execute(), IsOk());
+  std::vector<float> actual(kB * kH * kM * kN, 0.0f);
+  ASSERT_THAT(
+      bridge.GetOutput(TensorHandle(out),
+                       absl::MakeSpan(reinterpret_cast<std::byte*>(actual.data()),
+                                      actual.size() * sizeof(float))),
+      IsOk());
+
+  std::vector<float> expected(actual.size(), 0.0f);
+  for (int bh = 0; bh < kB * kH; ++bh) {
+    for (int m = 0; m < kM; ++m) {
+      for (int n = 0; n < kN; ++n) {
+        float acc = 0.0f;
+        for (int k = 0; k < kK; ++k) {
+          acc += lhs_data[(bh * kM + m) * kK + k] * rhs_data[(bh * kK + k) * kN + n];
+        }
+        expected[(bh * kM + m) * kN + n] = acc;
+      }
+    }
+  }
+  EXPECT_THAT(actual, Pointwise(FloatNear(1e-4), expected));
+}
+
 }  // namespace
 }  // namespace litert::tensor

@@ -2436,6 +2436,22 @@ absl::Status OpMixin<BatchMatMulOperation, MlDriftMixinTag>::ToMlDrift(
   ml_drift::BatchedMatMulAttributes attr;
   attr.transpose_left = data.adj_x;
   attr.transpose_right = data.adj_y;
+  // ML Drift's BatchedMatMul multiplies the (W, C) matrices of a [1, H, W, C]
+  // tensor: the BHWC batch must be 1 (a rank 4 [B, H, M, K] operand with B > 1
+  // is silently mis-computed, e.g. every batch gets the same result). Fold the
+  // batch into H on both sides and restore the output shape afterwards.
+  bool folded_batch = false;
+  if (!rank2_rhs) {
+    const ml_drift::BHWC ls = lhs.tensor_desc.GetBHWCShape();
+    const ml_drift::BHWC rs = rhs.tensor_desc.GetBHWCShape();
+    if (ls.b > 1 && rs.b == ls.b && rs.h == ls.h) {
+      lhs = ctx.gpu_model_builder->Reshape(
+          lhs, ml_drift::BHWC(1, ls.b * ls.h, ls.w, ls.c));
+      rhs = ctx.gpu_model_builder->Reshape(
+          rhs, ml_drift::BHWC(1, rs.b * rs.h, rs.w, rs.c));
+      folded_batch = true;
+    }
+  }
   if (attr.transpose_right) {
     const int k = rhs_info.shape.back();
     if (k % 4 != 0) {
@@ -2447,8 +2463,9 @@ absl::Status OpMixin<BatchMatMulOperation, MlDriftMixinTag>::ToMlDrift(
   }
   LRT_TENSOR_ASSIGN_OR_RETURN(
       auto out, ctx.gpu_model_builder->BatchedMatMul(lhs, rhs, attr));
-  if (rank2_rhs) {
-    // The result is a single (1, 1, rows, N) matrix.
+  if (rank2_rhs || folded_batch) {
+    // The result is a single (1, 1, rows, N) matrix (rank 2 rhs) or a
+    // batch-folded (1, B * H, M, N) tensor.
     LRT_TENSOR_ASSIGN_OR_RETURN(const auto& out_info,
                                 graph::GetInfo(outputs[0]));
     LRT_TENSOR_ASSIGN_OR_RETURN(auto out_shape, ShapeToBHWC(out_info.shape));
