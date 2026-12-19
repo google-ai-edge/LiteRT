@@ -118,13 +118,52 @@ TEST_F(SelectOpTest, RejectsUnsupportedInputDType) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
 }
 
-TEST_F(SelectOpTest, RejectsWrongVersion) {
+TEST_F(SelectOpTest, SupportsVersion2OfSelectV2) {
   StubContextBuilder context_builder;
   const int cond = context_builder.AddTensor(kTfLiteBool, kDefaultCondDims);
   const int in0 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
   const int in1 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
   const int out = context_builder.AddTensor(kTfLiteFloat32, kDefaultOutputDims);
   context_builder.SetOp(kTfLiteBuiltinSelectV2, 2, nullptr, {cond, in0, in1},
+                        {out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
+TEST_F(SelectOpTest, RejectsVersion3OfSelectV2) {
+  StubContextBuilder context_builder;
+  const int cond = context_builder.AddTensor(kTfLiteBool, kDefaultCondDims);
+  const int in0 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int in1 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int out = context_builder.AddTensor(kTfLiteFloat32, kDefaultOutputDims);
+  context_builder.SetOp(kTfLiteBuiltinSelectV2, 3, nullptr, {cond, in0, in1},
+                        {out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST_F(SelectOpTest, SupportsVersion1OfSelect) {
+  StubContextBuilder context_builder;
+  const int cond = context_builder.AddTensor(kTfLiteBool, kDefaultCondDims);
+  const int in0 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int in1 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int out = context_builder.AddTensor(kTfLiteFloat32, kDefaultOutputDims);
+  context_builder.SetOp(kTfLiteBuiltinSelect, 1, nullptr, {cond, in0, in1},
+                        {out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
+TEST_F(SelectOpTest, RejectsVersion2OfSelect) {
+  StubContextBuilder context_builder;
+  const int cond = context_builder.AddTensor(kTfLiteBool, kDefaultCondDims);
+  const int in0 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int in1 = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int out = context_builder.AddTensor(kTfLiteFloat32, kDefaultOutputDims);
+  context_builder.SetOp(kTfLiteBuiltinSelect, 2, nullptr, {cond, in0, in1},
                         {out});
   TfLiteContext* context = context_builder.Build();
   ASSERT_THAT(context, NotNull());

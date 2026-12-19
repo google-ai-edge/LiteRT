@@ -27,11 +27,12 @@ namespace litert::ml_drift::ir {
 bool IsSelectSupported(const TfLiteContext* absl_nonnull context,
                        const TfLiteNode* absl_nonnull node,
                        const TfLiteRegistration* absl_nonnull registration,
+                       int supported_max_version,
                        std::string* absl_nonnull error) {
   // Check version.
-  if (registration->version > 1) {
+  if (registration->version > supported_max_version) {
     *error = absl::StrCat("Unsupported version: ", registration->version,
-                          ", max supported version is 1");
+                          ", max supported version is ", supported_max_version);
     return false;
   }
 
