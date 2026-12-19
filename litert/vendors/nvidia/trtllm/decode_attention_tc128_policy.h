@@ -29,8 +29,8 @@ inline constexpr int32_t kDecodeAttentionTc128Rows = 16;
 inline constexpr int32_t kDecodeAttentionTc128Depth = 128;
 inline constexpr int32_t kDecodeAttentionTc128Tile = 64;
 inline constexpr int32_t kDecodeAttentionTc128MaxSegments = 64;
-inline constexpr int32_t kDecodeAttentionTc128MaxSplits = 256;
-inline constexpr int32_t kDecodeAttentionTc128MaxTotalSplits = 512;
+inline constexpr int32_t kDecodeAttentionTc128MaxSplits = 128;
+inline constexpr int32_t kDecodeAttentionTc128MaxTotalSplits = 256;
 inline constexpr size_t kDecodeAttentionTc128WorkspaceAlign = 256;
 
 inline constexpr size_t DecodeAttentionTc128AlignUp(size_t bytes) {
@@ -73,8 +73,8 @@ inline constexpr size_t DecodeAttentionTc128SummaryBytes(int32_t mask_rows) {
 }
 
 // Split-K count per KV head: bounded both by ceil(seq / 64) tiles and by a
-// global total-split cap (512 blocks across all KV heads, max 256 per head),
-// keeping workspace <= 4.07 MiB regardless of context length or head count.
+// global total-split cap (256 blocks across all KV heads, max 128 per head),
+// keeping workspace <= 2.04 MiB regardless of context length or head count.
 inline constexpr int32_t DecodeAttentionTc128MaxSplits(int32_t heads,
                                                        int32_t seq) {
   if (heads <= 0 || seq <= 0) return 0;

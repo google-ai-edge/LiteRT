@@ -720,7 +720,7 @@ TEST(DecodeAttentionTc128Test, TimingSweep) {
   constexpr int32_t kHeads = 2;
   constexpr int32_t kMaxSeq = 393216;
   const std::vector<int32_t> seqs = {2048, 65536, 262144, 393216};
-  const std::vector<int32_t> split_choices = {128, 192, 256};
+  const std::vector<int32_t> split_choices = {64, 96, 128};
 
   const size_t q_count = static_cast<size_t>(kHeads) * kRows * kDepth;
   const size_t kv_count = static_cast<size_t>(kHeads) * kMaxSeq * kDepth;
@@ -845,7 +845,7 @@ TEST(DecodeAttentionTc128Test, TimingSweep) {
 
     if (seq == 65536 || seq == 393216) {
       LiteRtNvidiaSetDecodeAttentionTc128HighPrecision(0);
-      LiteRtNvidiaSetDecodeAttentionTc128Splits(256);
+      LiteRtNvidiaSetDecodeAttentionTc128Splits(128);
       const double tc_lp_us = measure_graph_us(
           [&]() {
             return LiteRtNvidiaLaunchDecodeAttentionTc128(
@@ -855,7 +855,7 @@ TEST(DecodeAttentionTc128Test, TimingSweep) {
           },
           iters);
       const double tc_lp_gbps = kv_bytes / (tc_lp_us * 1e3);
-      std::printf("%-10d %-18s %10.2f %10.1f %9.2fx\n", seq, "tc128_lp_s256",
+      std::printf("%-10d %-18s %10.2f %10.1f %9.2fx\n", seq, "tc128_lp_s128",
                   tc_lp_us, tc_lp_gbps, scalar_us / tc_lp_us);
     }
   }

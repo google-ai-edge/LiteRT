@@ -62,23 +62,23 @@ TEST(DecodeAttentionTc128PolicyTest, SplitCountBoundsAcrossContextAndHeads) {
   EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 65), 2);
   EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 2048), 32);
   EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 8192), 128);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 16384), 256);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 32768), 256);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 65536), 256);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 262144), 256);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 393216), 256);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 1048576), 256);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 16384), 128);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 32768), 128);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 65536), 128);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 262144), 128);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 393216), 128);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 1048576), 128);
   // No int32 overflow near INT32_MAX.
   EXPECT_EQ(
       DecodeAttentionTc128MaxSplits(2, std::numeric_limits<int32_t>::max()),
-      256);
+      128);
 
-  // Total splits across heads remain bounded at 512.
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(1, 65536), 256);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 65536), 256);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(4, 65536), 128);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(8, 65536), 64);
-  EXPECT_EQ(DecodeAttentionTc128MaxSplits(16, 65536), 32);
+  // Total splits across heads remain bounded at 256.
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(1, 65536), 128);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(2, 65536), 128);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(4, 65536), 64);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(8, 65536), 32);
+  EXPECT_EQ(DecodeAttentionTc128MaxSplits(16, 65536), 16);
   EXPECT_EQ(DecodeAttentionTc128MaxSplits(2048, 65536), 1);
 }
 
@@ -102,11 +102,12 @@ TEST(DecodeAttentionTc128PolicyTest, WorkspaceSizingAndAlignment) {
   EXPECT_EQ(DecodeAttentionTc128WorkspaceBytes(2, 16, 1, 2048, 128),
             512u + 524288u + 2u * 4096u);
 
-  // Long context (16k..1M) caps identically at 4,260,352 B (mask_rows=1) and
-  // 4,260,864 B (mask_rows=16), well under 4.1 MiB.
-  constexpr size_t kExpectedCappedMask1 = 512u + 4194304u + 2u * 32768u;
-  constexpr size_t kExpectedCappedMask16 = 1024u + 4194304u + 2u * 32768u;
-  for (const int32_t seq : {16384, 32768, 65536, 262144, 393216, 1048576}) {
+  // Long context (8k..1M) caps identically at 2,130,432 B (mask_rows=1) and
+  // 2,130,944 B (mask_rows=16), well under 2.1 MiB.
+  constexpr size_t kExpectedCappedMask1 = 512u + 2097152u + 2u * 16384u;
+  constexpr size_t kExpectedCappedMask16 = 1024u + 2097152u + 2u * 16384u;
+  for (const int32_t seq :
+       {8192, 16384, 32768, 65536, 262144, 393216, 1048576}) {
     const size_t bytes1 =
         DecodeAttentionTc128WorkspaceBytes(2, 16, 1, seq, 128);
     const size_t bytes16 =
@@ -117,7 +118,7 @@ TEST(DecodeAttentionTc128PolicyTest, WorkspaceSizingAndAlignment) {
     EXPECT_EQ(bytes16 % kDecodeAttentionTc128WorkspaceAlign, 0u);
   }
 
-  // Many KV heads never exceed the ~4.07 MiB workspace ceiling.
+  // Many KV heads never exceed the ~2.04 MiB workspace ceiling.
   for (const int32_t heads : {1, 2, 4, 8, 16, 32, 2048}) {
     const size_t bytes =
         DecodeAttentionTc128WorkspaceBytes(heads, 16, 16, 1048576, 128);
