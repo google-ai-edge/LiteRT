@@ -337,8 +337,8 @@ TEST(SubbyteGemvPluginSerializationTest, ZeroPointsAreTheBlockwiseGemvs) {
   unknown_gate.gate = 4;
   EXPECT_EQ(Create(unknown_gate), nullptr);
 
-  // The GEMM takes neither zero points nor a wide scale block; without them
-  // it is created as before.
+  // The GEMM takes wide scale blocks without zero points; zero points stay
+  // GEMV-only until the plugin wires the zero-point GEMM launch.
   Form gemm;
   gemm.gemm = true;
   gemm.columns = 256;
@@ -348,7 +348,7 @@ TEST(SubbyteGemvPluginSerializationTest, ZeroPointsAreTheBlockwiseGemvs) {
   EXPECT_EQ(Create(gemm), nullptr);
   gemm.has_zero_points = false;
   gemm.scale_block = 256;
-  EXPECT_EQ(Create(gemm), nullptr);
+  EXPECT_NE(Create(gemm), nullptr);
 
   // FP32 outputs and FP32 per-channel scales stay the per-channel GEMV's,
   // and the ranged INT8 SwiGLU has no zero points.

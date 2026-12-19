@@ -57,7 +57,12 @@ struct LiteRtNvidiaGemmShape {
   int32_t gate;  // LiteRtNvidiaGemmGate
   // 0: one BF16 scale per channel ([channels]). 32: TFLite blockwise
   // quantization, one FP16 scale per block of 32 input dims ([channels,
-  // input_size / 32]), applied to the weights as they are converted.
+  // input_size / 32]), applied to the weights as they are converted. Any
+  // other multiple of 32 that divides input_size (INT4 weights, the dense
+  // GEMM only): one FP16 scale per block of that many input dims ([channels,
+  // input_size / scale_block]), each applied as it is to the block's 32-dim
+  // slices, so the products are those of the same scales repeated per 32
+  // input dims, bit for bit.
   int32_t scale_block;
   // 0 or 4: signed INT4 weights (two nibbles per byte). 8: signed INT8
   // per-channel weights (one byte per element, gate == 0, scale_block == 0).
@@ -65,7 +70,9 @@ struct LiteRtNvidiaGemmShape {
 };
 
 // rows a multiple of 128, input_size a multiple of 64, an even output_size,
-// scale_block 0 or 32.
+// scale_block 0 or, with INT4 weights, a multiple of 32 that divides
+// input_size. The grouped GEMM (LiteRtNvidiaLaunchBf16Int4GroupedGemm) takes
+// scale_block 0 or 32 of these.
 extern "C" bool LiteRtNvidiaSubbyteGemmSupports(
     const LiteRtNvidiaGemmShape* shape);
 

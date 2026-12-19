@@ -159,9 +159,10 @@ void RunCase(const Case& test_case) {
     state = state * 1664525u + 1013904223u;
     byte = static_cast<uint8_t>(state >> 24);
   }
-  // Per-channel BF16 scales, or FP16 scales per block of 32 input dims.
-  const bool blockwise = shape.scale_block == 32;
-  const int blocks = blockwise ? input / 32 : 1;
+  // Per-channel BF16 scales, or FP16 scales per block of scale_block input
+  // dims.
+  const bool blockwise = shape.scale_block != 0;
+  const int blocks = blockwise ? input / shape.scale_block : 1;
   std::vector<uint16_t> scales(static_cast<size_t>(channels) * blocks);
   for (auto& scale : scales) {
     const float value = 0.002f + 0.004f * std::fabs(next());
@@ -211,10 +212,10 @@ void RunCase(const Case& test_case) {
         block_sum += static_cast<double>(Bf16BitsToFloat(
                          activation[static_cast<size_t>(row) * input + k])) *
                      ((nibble ^ 8) - 8);
-        if (blockwise && (k + 1) % 32 == 0) {
+        if (blockwise && (k + 1) % shape.scale_block == 0) {
           sum += block_sum *
-                 HalfBitsToFloat(
-                     scales[static_cast<size_t>(channel) * blocks + k / 32]);
+                 HalfBitsToFloat(scales[static_cast<size_t>(channel) * blocks +
+                                        k / shape.scale_block]);
           block_sum = 0.0;
         }
       }
@@ -3051,6 +3052,149 @@ TEST(SubbyteGemmTest, FixedProductsRepeatBitForBitAndLogChecksums) {
       }
     }
   }
+}
+
+TEST(SubbyteGemmTest, SupportsScaleBlocksOfWholeSegments) {
+  const auto supports = [](LiteRtNvidiaGemmShape shape) {
+    return LiteRtNvidiaSubbyteGemmSupports(&shape);
+  };
+  // Scales per 256 input dims over rows of 6,144, 4,096 and 18,432 dims, at
+  // 128 and 1,024 activation rows; blocks of a segment count that is no
+  // power of two; one block per row.
+  EXPECT_TRUE(supports({128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256}));
+  EXPECT_TRUE(supports({1024, 4096, 6144, kLiteRtNvidiaGemmGateNone, 256}));
+  EXPECT_TRUE(supports({1024, 6144, 36864, kLiteRtNvidiaGemmGateNone, 256}));
+  EXPECT_TRUE(supports({128, 18432, 6144, kLiteRtNvidiaGemmGateSilu, 256}));
+  EXPECT_TRUE(supports({128, 2112, 2816, kLiteRtNvidiaGemmGateNone, 96}));
+  EXPECT_TRUE(supports({128, 2816, 704, kLiteRtNvidiaGemmGateGeluTanh, 2816}));
+  // Part of a segment, a block that does not divide the row, and blocks with
+  // INT8 weights.
+  EXPECT_FALSE(supports({128, 2880, 704, kLiteRtNvidiaGemmGateNone, 48}));
+  EXPECT_FALSE(supports({128, 2112, 2816, kLiteRtNvidiaGemmGateNone, 256}));
+  EXPECT_FALSE(supports({128, 2816, 704, kLiteRtNvidiaGemmGateNone, -32}));
+  EXPECT_FALSE(supports({128, 2816, 704, kLiteRtNvidiaGemmGateNone, 256, 8}));
+  EXPECT_FALSE(supports({128, 2816, 704, kLiteRtNvidiaGemmGateNone, 32, 8}));
+  // The block size changes neither the weights nor the workspace nor the grid.
+  const LiteRtNvidiaGemmShape narrow = {1024, 6144, 7168,
+                                        kLiteRtNvidiaGemmGateNone, 32};
+  const LiteRtNvidiaGemmShape wide = {1024, 6144, 7168,
+                                      kLiteRtNvidiaGemmGateNone, 256};
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmWeightBytes(&wide),
+            LiteRtNvidiaSubbyteGemmWeightBytes(&narrow));
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&wide),
+            LiteRtNvidiaSubbyteGemmWorkspaceBytes(&narrow));
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmBlocks(&wide),
+            LiteRtNvidiaSubbyteGemmBlocks(&narrow));
+  // The grouped GEMM takes blocks of 32 only: it refuses the shape before it
+  // reads any of its arguments.
+  const uint8_t byte = 0;
+  const uint16_t half = 0;
+  const int32_t expert = 0;
+  const float scale = 1.0f;
+  uint16_t out = 0;
+  LiteRtNvidiaGroupedGemmWeights grouped = {};
+  grouped.gate = &byte;
+  grouped.gate_scales = &half;
+  grouped.tile_experts = &expert;
+  const LiteRtNvidiaGemmShape grouped_wide = {128, 2816, 704,
+                                              kLiteRtNvidiaGemmGateNone, 256};
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(&grouped_wide, &grouped,
+                                                  &half, &scale, &out, nullptr),
+            cudaErrorInvalidValue);
+}
+
+// The product with each scale repeated for every 32 input dims of its block:
+// the form with scale blocks of 32, which the launch has always taken.
+FixedProduct RepeatScalesPerSegment(const FixedProduct& product) {
+  FixedProduct repeated = product;
+  const int segments = product.shape.scale_block / 32;
+  repeated.shape.scale_block = 32;
+  repeated.scales.clear();
+  repeated.scales.reserve(product.scales.size() * segments);
+  for (const uint16_t scale : product.scales) {
+    repeated.scales.insert(repeated.scales.end(), segments, scale);
+  }
+  return repeated;
+}
+
+// Scales per block of more than 32 input dims give the bits of the same
+// scales repeated per 32 input dims through the kernels for blocks of 32,
+// which this change leaves as they were: at 128 and 1,024 rows, over rows of
+// 6,144, 4,096 and 18,432 input dims with blocks of 256, with each gate, a
+// fused norm, both pipelines, a partial last column tile, odd chunk counts
+// and block sizes that the kernel finds by a division.
+TEST(SubbyteGemmTest, ScaleBlocksMatchRepeatedScalesOfBlock32BitForBit) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  struct BlockCase {
+    LiteRtNvidiaGemmShape shape;
+    bool every_variant;  // norm and both pipelines, or the default launch
+  };
+  const BlockCase cases[] = {
+      {{128, 64, 128, kLiteRtNvidiaGemmGateNone, 64}, true},
+      {{128, 704, 256, kLiteRtNvidiaGemmGateNone, 352}, true},
+      {{256, 2112, 258, kLiteRtNvidiaGemmGateGeluTanh, 96}, true},
+      {{128, 2816, 704, kLiteRtNvidiaGemmGateGeluErf, 2816}, true},
+      {{128, 6144, 1024, kLiteRtNvidiaGemmGateSilu, 256}, true},
+      {{128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256}, true},
+      {{1024, 4096, 6144, kLiteRtNvidiaGemmGateNone, 256}, true},
+      {{1024, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256}, false},
+      {{128, 18432, 6144, kLiteRtNvidiaGemmGateNone, 256}, false},
+      {{128, 6144, 36864, kLiteRtNvidiaGemmGateNone, 256}, false},
+  };
+  for (const BlockCase& block_case : cases) {
+    const LiteRtNvidiaGemmShape& shape = block_case.shape;
+    ASSERT_TRUE(LiteRtNvidiaSubbyteGemmSupports(&shape));
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/77003311u);
+    const FixedProduct repeated = RepeatScalesPerSegment(product);
+    ASSERT_TRUE(LiteRtNvidiaSubbyteGemmSupports(&repeated.shape));
+    for (const bool normed : {false, true}) {
+      for (const int32_t async_mode : {-1, 0, 1}) {
+        if (!block_case.every_variant && (normed || async_mode >= 0)) continue;
+        if (block_case.every_variant && async_mode < 0) continue;
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << shape.rows << " input_size="
+                     << shape.input_size << " output_size=" << shape.output_size
+                     << " gate=" << shape.gate << " scale_block="
+                     << shape.scale_block << " normed=" << normed
+                     << " async=" << async_mode);
+        ScopedGemmAsyncPipeline async_guard(async_mode);
+        const std::vector<uint16_t> blocks =
+            LaunchFixedProduct(product, normed);
+        const std::vector<uint16_t> segments =
+            LaunchFixedProduct(repeated, normed);
+        ASSERT_FALSE(blocks.empty());
+        ASSERT_EQ(blocks.size(), segments.size());
+        EXPECT_EQ(std::memcmp(blocks.data(), segments.data(),
+                              blocks.size() * sizeof(uint16_t)),
+                  0);
+        // No output is left as the launch found it.
+        EXPECT_EQ(std::count(blocks.begin(), blocks.end(), 0xffff), 0);
+      }
+    }
+  }
+}
+
+TEST(SubbyteGemmTest, ScaleBlocksMatchReference) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  RunCase({{128, 6144, 704, kLiteRtNvidiaGemmGateNone, 256},
+           Rows::kOutliers,
+           1.0f});
+  RunCase({{1024, 4096, 258, kLiteRtNvidiaGemmGateNone, 256},
+           Rows::kUniform,
+           1.0f});
+  RunCase(
+      {{128, 18432, 256, kLiteRtNvidiaGemmGateNone, 256}, Rows::kSparse, 2.0f});
+  RunCase(
+      {{256, 2112, 512, kLiteRtNvidiaGemmGateSilu, 96}, Rows::kOutliers, 1.0f});
+  RunCase({{128, 2816, 704, kLiteRtNvidiaGemmGateGeluTanh, 704},
+           Rows::kUniform,
+           1.0f});
 }
 
 }  // namespace

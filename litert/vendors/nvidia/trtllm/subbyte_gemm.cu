@@ -22,8 +22,18 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
+
+#include "litert/vendors/nvidia/trtllm/subbyte_gemm_scale_blocks.h"
 
 namespace {
+
+using litert::nvidia::subbyte_gemm::kScaleSegment;
+using litert::nvidia::subbyte_gemm::ScaleBlockOfSegment;
+using litert::nvidia::subbyte_gemm::ScaleBlockSegments;
+using litert::nvidia::subbyte_gemm::ScaleBlockShift;
+using litert::nvidia::subbyte_gemm::ScaleBlocks;
+using litert::nvidia::subbyte_gemm::ScaleBlocksFit;
 
 std::atomic<int> gemm_scale_rows_fast{-1};
 std::atomic<int> gemm_async_pipeline{-1};
@@ -517,6 +527,23 @@ struct WeightAddressing {
   float up_softcap;
 };
 
+// The dense GEMM's weights with FP16 scales per block of any multiple of 32
+// input dims (Int4GemmKernel's kAnyBlock): scale_channel_stride then counts
+// the blocks of a weight row, and the scale of a row's 32-dim segment is the
+// one of the block the segment is in.
+struct AnyBlockAddressing : WeightAddressing {
+  // The segments of a scale block, and their log2 when a power of two, -1
+  // otherwise (ScaleBlockOfSegment).
+  uint32_t scale_segments;
+  int32_t scale_shift;
+};
+
+// What the dense GEMM's kernel takes its weights by. The instances without
+// kAnyBlock take what they took before it existed.
+template <bool kAnyBlock>
+using GemmAddressing =
+    std::conditional_t<kAnyBlock, AnyBlockAddressing, WeightAddressing>;
+
 // The dense GEMM. Its grid is (rows / kBlockRows, column tiles): the blocks
 // that read the same weights are adjacent, so the weights come from memory
 // once, and its activations (a prefill chunk's 1,024 rows) stay in the L2
@@ -545,14 +572,23 @@ struct WeightAddressing {
 // GEMM's own kernel (Int4GroupedGemmKernel); a row without a source is a row
 // of zeros, where the rows of a tile past its expert's were multiplied as
 // they happened to be.
+// kAnyBlock (kBlockwise, dense only): the FP16 scales are per block of any
+// multiple of 32 input dims ([channels, input_size / block],
+// AnyBlockAddressing). A thread's 32 weights of a chunk are still times one
+// scale, the one of the block they are in, so the products of a row are those
+// of the same scales repeated per 32 input dims, bit for bit. The instances
+// without it are the kernels they were: every statement of this form is
+// under `if constexpr (kAnyBlock)`.
 template <bool kBlockwise, bool kGrouped, bool kGather = false,
-          bool kAsyncPipeline = false>
+          bool kAsyncPipeline = false, bool kAnyBlock = false>
 __global__ void __launch_bounds__(kThreads, 1)
     Int4GemmKernel(const __half* __restrict__ activation,
-                   const WeightAddressing addressing,
+                   const GemmAddressing<kAnyBlock> addressing,
                    const float* __restrict__ row_scale, int input_size,
                    int output_size, int gate,
                    __nv_bfloat16* __restrict__ output) {
+  static_assert(!kAnyBlock || (kBlockwise && !kGrouped && !kGather),
+                "Scale blocks of any size are the dense blockwise GEMM's");
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* activation_s = smem;
   unsigned char* weight_s = smem + 2 * kActivationBytes;
@@ -627,7 +663,14 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   }
   auto scale_of = [&](int chunk) -> __half2 {
-    if constexpr (kBlockwise) {
+    if constexpr (kAnyBlock) {
+      // The thread's 32 weights of chunk c are segment 2 c + (tid % 2) of its
+      // channel's row, whose scales start (tid % 2) before block_scales.
+      const uint32_t segment =
+          2u * static_cast<uint32_t>(chunk) + static_cast<uint32_t>(tid % 2);
+      return __half2half2((block_scales - (tid % 2))[ScaleBlockOfSegment(
+          segment, addressing.scale_shift, addressing.scale_segments)]);
+    } else if constexpr (kBlockwise) {
       if (addressing.compact_scales != 0) {
         return __half2half2(__float2half_rn(
             row_max * static_cast<float>(block_fractions[2 * chunk])));
@@ -2218,14 +2261,13 @@ int ColumnTiles(const LiteRtNvidiaGemmShape& shape) {
   return (shape.output_size + BlockChannels(shape) - 1) / BlockChannels(shape);
 }
 
-template <bool kBlockwise, bool kGrouped, bool kGather, bool kAsync>
-cudaError_t LaunchDenseInt4GemmKernel(int device, dim3 grid,
-                                     const __half* scaled,
-                                     const WeightAddressing& addressing,
-                                     const float* row_scale, int input_size,
-                                     int output_size, int gate,
-                                     __nv_bfloat16* output,
-                                     cudaStream_t stream) {
+template <bool kBlockwise, bool kGrouped, bool kGather, bool kAsync,
+          bool kAnyBlock = false>
+cudaError_t LaunchDenseInt4GemmKernel(
+    int device, dim3 grid, const __half* scaled,
+    const GemmAddressing<kAnyBlock>& addressing, const float* row_scale,
+    int input_size, int output_size, int gate, __nv_bfloat16* output,
+    cudaStream_t stream) {
   constexpr size_t kSmem = kAsync ? kAsyncSharedBytes : kSharedBytes;
   constexpr int kMaxDevices = 64;
   static std::atomic<int> attribute_set[kMaxDevices]{};
@@ -2236,7 +2278,7 @@ cudaError_t LaunchDenseInt4GemmKernel(int device, dim3 grid,
     const bool swapped =
         cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     const cudaError_t status = cudaFuncSetAttribute(
-        Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync>,
+        Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync, kAnyBlock>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kSmem));
     if (swapped) {
@@ -2247,11 +2289,58 @@ cudaError_t LaunchDenseInt4GemmKernel(int device, dim3 grid,
       attribute_set[device].store(1, std::memory_order_release);
     }
   }
-  Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync>
+  Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync, kAnyBlock>
       <<<grid, kThreads, kSmem, stream>>>(scaled, addressing, row_scale,
                                           input_size, output_size, gate,
                                           output);
   return cudaGetLastError();
+}
+
+// Whether the dense GEMM's launches on the current device take the kernels
+// that keep a third chunk of packed weights in flight (kAsyncPipeline): the
+// switch is on and the device has the shared memory for them, as
+// DispatchDenseInt4Gemm decides it.
+cudaError_t AnyBlockGemmUsesAsyncPipeline(int device, bool* use_async) {
+  *use_async = false;
+  if (!GemmAsyncPipelineEnabled()) return cudaSuccess;
+  constexpr int kMaxDevices = 64;
+  static std::atomic<int> optin_ok[kMaxDevices]{};
+  const bool cacheable = device >= 0 && device < kMaxDevices;
+  int ok = cacheable ? optin_ok[device].load(std::memory_order_acquire) : 0;
+  if (ok == 0) {
+    int shared_memory = 0;
+    const cudaError_t status = cudaDeviceGetAttribute(
+        &shared_memory, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (status != cudaSuccess) return status;
+    ok = static_cast<size_t>(shared_memory) >= kAsyncSharedBytes ? 1 : -1;
+    if (cacheable) {
+      optin_ok[device].store(ok, std::memory_order_release);
+    }
+  }
+  *use_async = ok > 0;
+  return cudaSuccess;
+}
+
+// The dense GEMM over scales per block of any multiple of 32 input dims.
+cudaError_t DispatchAnyBlockInt4Gemm(dim3 grid, const __half* scaled,
+                                     const AnyBlockAddressing& addressing,
+                                     const float* row_scale, int input_size,
+                                     int output_size, int gate,
+                                     __nv_bfloat16* output,
+                                     cudaStream_t stream) {
+  int device = 0;
+  cudaError_t status = cudaGetDevice(&device);
+  if (status != cudaSuccess) return status;
+  bool use_async = false;
+  status = AnyBlockGemmUsesAsyncPipeline(device, &use_async);
+  if (status != cudaSuccess) return status;
+  return use_async
+             ? LaunchDenseInt4GemmKernel<true, false, false, true, true>(
+                   device, grid, scaled, addressing, row_scale, input_size,
+                   output_size, gate, output, stream)
+             : LaunchDenseInt4GemmKernel<true, false, false, false, true>(
+                   device, grid, scaled, addressing, row_scale, input_size,
+                   output_size, gate, output, stream);
 }
 
 template <bool kGrouped, bool kGather = false>
@@ -2315,7 +2404,8 @@ extern "C" bool LiteRtNvidiaSubbyteGemmSupports(
          shape->output_size % 2 == 0 &&
          shape->gate >= kLiteRtNvidiaGemmGateNone &&
          shape->gate <= kLiteRtNvidiaGemmGateSilu &&
-         (shape->scale_block == 0 || shape->scale_block == 32);
+         (shape->scale_block == 0 ||
+          (int4 && ScaleBlocksFit(shape->scale_block, shape->input_size)));
 }
 
 extern "C" bool LiteRtNvidiaSubbyteGemmAvailable() {
@@ -2393,7 +2483,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
       (norm_scale != nullptr && norm_eps < 0.0f)) {
     return cudaErrorInvalidValue;
   }
-  const bool blockwise = shape->scale_block == 32;
+  const bool blockwise = shape->scale_block != 0;
   float* row_scale = static_cast<float*>(workspace);
   __half* scaled = reinterpret_cast<__half*>(static_cast<char*>(workspace) +
                                              ScaleBytes(shape->rows));
@@ -2405,7 +2495,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
   // Dense row-major weights: the up projection's channels follow the gate's.
   const uint64_t channel_bytes = static_cast<uint64_t>(shape->input_size) / 2;
   const uint64_t scale_stride =
-      blockwise ? static_cast<uint64_t>(shape->input_size) / 32 : 1;
+      blockwise ? static_cast<uint64_t>(
+                      ScaleBlocks(shape->scale_block, shape->input_size))
+                : 1;
   const uint64_t up_channels = shape->gate != 0 ? shape->output_size : 0;
   const WeightAddressing addressing = {
       weights,
@@ -2418,6 +2510,20 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
       0,
       nullptr};
   const dim3 grid(shape->rows / kBlockRows, ColumnTiles(*shape));
+  if (shape->scale_block > kScaleSegment) {
+    // Scale blocks of more than 32 input dims: the kernel that finds the
+    // block of each 32. Blocks of 32, and per-channel scales, take the
+    // kernels they always took.
+    AnyBlockAddressing any_block = {};
+    static_cast<WeightAddressing&>(any_block) = addressing;
+    any_block.scale_segments =
+        static_cast<uint32_t>(ScaleBlockSegments(shape->scale_block));
+    any_block.scale_shift = ScaleBlockShift(shape->scale_block);
+    return DispatchAnyBlockInt4Gemm(
+        grid, scaled, any_block, row_scale, shape->input_size,
+        shape->output_size, shape->gate, static_cast<__nv_bfloat16*>(output),
+        stream);
+  }
   return DispatchDenseInt4Gemm<false>(
       blockwise, grid, scaled, addressing, row_scale, shape->input_size,
       shape->output_size, shape->gate, static_cast<__nv_bfloat16*>(output),
@@ -2467,7 +2573,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
     const LiteRtNvidiaGemmShape* shape,
     const LiteRtNvidiaGroupedGemmWeights* weights, const void* scaled,
     const float* row_scale, void* output, cudaStream_t stream) {
+  // The grouped GEMM's kernels take per-channel scales or scales per block of
+  // 32 input dims only: larger blocks are the dense GEMM's.
   if (!LiteRtNvidiaSubbyteGemmSupports(shape) ||
+      (shape->scale_block != 0 && shape->scale_block != kScaleSegment) ||
       (shape->weight_bits != 0 && shape->weight_bits != 4) ||
       weights == nullptr || weights->gate == nullptr ||
       weights->gate_scales == nullptr || weights->tile_experts == nullptr ||

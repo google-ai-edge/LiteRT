@@ -38,6 +38,14 @@ cc_library(
     hdrs = ["rotated_linear_prologue_limits.h"],
 )
 
+# How the dense INT4 GEMM (subbyte_gemm.cu) lays blockwise scales over the
+# input dims of a weight row: host arithmetic that the kernel and its launch
+# share, zero CUDA dependency.
+cc_library(
+    name = "subbyte_gemm_scale_blocks",
+    hdrs = ["subbyte_gemm_scale_blocks.h"],
+)
+
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
@@ -106,6 +114,7 @@ cuda_library(
     tags = ["manual"],
     deps = [
         ":rotated_linear_prologue_limits",
+        ":subbyte_gemm_scale_blocks",
         "@local_cuda//:cuda_runtime",
     ],
 )
@@ -736,6 +745,15 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "subbyte_gemm_scale_blocks_test",
+    srcs = ["subbyte_gemm_scale_blocks_test.cc"],
+    deps = [
+        ":subbyte_gemm_scale_blocks",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
