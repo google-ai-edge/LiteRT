@@ -97,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 78;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 79;
 
 enum class PartitionPolicy {
   kDefault,
@@ -732,6 +732,7 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_VALUE_CACHE_LAYOUT",
       "LITERT_NVIDIA_TENSORRT_WEIGHT_STORE",
       "LITERT_NVIDIA_TENSORRT_WEIGHT_STORE_SEGMENT_MB",
+      "LITERT_NVIDIA_TENSORRT_WEIGHT_STORE_SHARE_CONTENT",
       "LITERT_NVIDIA_TENSORRT_WORKSPACE_MB",
   };
 
@@ -2912,6 +2913,19 @@ LiteRtStatus LiteRtCompilerPluginCompile(
                    static_cast<unsigned long long>(
                        pending.weight_store->weight_data_size),
                    private_bytes);
+        // The members that repeated an earlier one's bytes, over the
+        // partitions so far, and what telling so read and took.
+        const auto& content = plugin_weight_store->content_stats();
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX weight store members by content "
+                   "through partition %d/%d: members=%llu shared_members=%llu "
+                   "shared_bytes=%llu bytes_read=%llu elapsed_ms=%.3f",
+                   static_cast<int>(i + 1), static_cast<int>(num_partitions),
+                   static_cast<unsigned long long>(content.members),
+                   static_cast<unsigned long long>(content.shared_members),
+                   static_cast<unsigned long long>(content.shared_bytes),
+                   static_cast<unsigned long long>(content.bytes_read),
+                   static_cast<double>(content.microseconds) / 1000.0);
       }
       result->call_infos.push_back(function_name);
       if (!aot_cache_dir.empty()) {

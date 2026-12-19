@@ -688,5 +688,58 @@ TEST(BlockwiseFcWeightsTest, KernelBlocksWithExpandedScalesEqualAWiderBlock) {
   }
 }
 
+TEST(BlockwiseFcWeightsTest, RouteDerivedBlockwiseFcRespectsPolicyAndLogits) {
+  // Derived blockwise INT4 without FP32 logits takes the native wide/ZP plugin
+  // when a native kernel supports the activation row count.
+  const BlockwiseFcMatch derived = MatchBlockwiseFc(Fp16Facts(4, 768, 256,
+                                                              true));
+  ASSERT_EQ(derived.form, BlockwiseFcForm::kDerived);
+  EXPECT_EQ(RouteDerivedBlockwiseFc({derived.form, /*diffusion_policy=*/false,
+                                     /*has_fp32_logits_plan=*/false,
+                                     /*native_kernel_supported=*/true}),
+            DerivedBlockwiseFcRoute::kNativePlugin);
+
+  // FP32-logits owners stay on the two-term standalone path so the logits tail
+  // stays FP32.
+  EXPECT_EQ(RouteDerivedBlockwiseFc({derived.form, /*diffusion_policy=*/false,
+                                     /*has_fp32_logits_plan=*/true,
+                                     /*native_kernel_supported=*/true}),
+            DerivedBlockwiseFcRoute::kStandaloneFallback);
+
+  // Shapes or row counts the native kernels decline keep the standalone path.
+  EXPECT_EQ(RouteDerivedBlockwiseFc({derived.form, /*diffusion_policy=*/false,
+                                     /*has_fp32_logits_plan=*/false,
+                                     /*native_kernel_supported=*/false}),
+            DerivedBlockwiseFcRoute::kStandaloneFallback);
+
+  // Diffusion policy declines derived CUDA plugin routing.
+  EXPECT_EQ(RouteDerivedBlockwiseFc({derived.form, /*diffusion_policy=*/true,
+                                     /*has_fp32_logits_plan=*/false,
+                                     /*native_kernel_supported=*/true}),
+            DerivedBlockwiseFcRoute::kNone);
+
+  // Legacy block-32 without zero points keeps its own path (not routed here).
+  const BlockwiseFcMatch legacy =
+      MatchBlockwiseFc(Fp16Facts(4, 96, 32, false));
+  ASSERT_EQ(legacy.form, BlockwiseFcForm::kKernel);
+  EXPECT_EQ(RouteDerivedBlockwiseFc({legacy.form, /*diffusion_policy=*/false,
+                                     /*has_fp32_logits_plan=*/false,
+                                     /*native_kernel_supported=*/true}),
+            DerivedBlockwiseFcRoute::kNone);
+
+  // Symmetric blockwise INT8 weights are not INT4 and are never routed as
+  // derived INT4, so they keep LowerBlockwiseInt8FullyConnected.
+  BlockwiseFcFacts int8_facts = Fp16Facts(4, 768, 256, false);
+  int8_facts.int4 = false;
+  int8_facts.weight_bytes = 4 * 768;
+  const BlockwiseFcMatch int8_match = MatchBlockwiseFc(int8_facts);
+  EXPECT_EQ(int8_match.form, BlockwiseFcForm::kNone);
+  EXPECT_EQ(
+      RouteDerivedBlockwiseFc({int8_match.form, /*diffusion_policy=*/false,
+                               /*has_fp32_logits_plan=*/false,
+                               /*native_kernel_supported=*/true}),
+      DerivedBlockwiseFcRoute::kNone);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

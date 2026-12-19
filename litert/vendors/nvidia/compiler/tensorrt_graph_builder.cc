@@ -4504,12 +4504,17 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
   LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
                           IsDiffusionDirectFp8FullyConnected(op));
   bool weights_blockwise = native_blockwise;
-  // The kernels' own blockwise form, or one they take with derived constants
-  // (a wider block, zero points).
-  if (!native_blockwise && !direct_fp8 && !weights_float &&
-      !weights_quantized &&
-      (IsBlockwiseInt4Weights(op.Inputs()[1]) ||
-       DerivedBlockwiseInt4Weights(op.Inputs()[1]).has_value())) {
+  // The kernels' own blockwise form, or one they take natively with wide
+  // scale blocks / zero points or with derived constants.
+  const bool legacy_blockwise = !native_blockwise && !direct_fp8 &&
+                                !weights_float && !weights_quantized &&
+                                IsBlockwiseInt4Weights(op.Inputs()[1]);
+  const auto derived_int4 =
+      !native_blockwise && !direct_fp8 && !weights_float &&
+              !weights_quantized && !legacy_blockwise
+          ? DerivedBlockwiseInt4Weights(op.Inputs()[1])
+          : std::nullopt;
+  if (legacy_blockwise || derived_int4.has_value()) {
     if (!BlockwiseFcPathEnabled()) {
       LogFullyConnectedReject(op, "blockwise weights need the CUDA GEMV path");
       return false;
@@ -4524,9 +4529,13 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
     for (size_t i = 0; i + 1 < in_dims.size(); ++i) {
       rows *= in_dims[i];
     }
+    const int32_t gemm_block =
+        derived_int4.has_value()
+            ? static_cast<int32_t>(derived_int4->match.block)
+            : 32;
     const LiteRtNvidiaGemmShape shape = {
         static_cast<int32_t>(std::min<int64_t>(rows, INT32_MAX)), w_dims[1], 2,
-        kLiteRtNvidiaGemmGateNone, 32};
+        kLiteRtNvidiaGemmGateNone, gemm_block};
     if (rows < 1 || in_dims.empty() || in_dims.back() != w_dims[1] ||
         (rows > kLiteRtNvidiaInt4BlockGemvMaxRows &&
          (rows > INT32_MAX || !LiteRtNvidiaSubbyteGemmSupports(&shape)))) {
@@ -7530,7 +7539,11 @@ class TensorRtGraphBuilder {
           feed.dim % 4 != 0 || weight_store_ == nullptr) {
         return;
       }
-      auto offset = weight_store_->SourceOffset(weights.Weights().Bytes());
+      // Where the store reads the weights from: the dispatch finds the table
+      // in the engine's weight memory by this offset, which is that of an
+      // earlier member when the head's weights repeat one.
+      auto offset =
+          weight_store_->SharedSourceOffset(weights.Weights().Bytes());
       if (!offset) {
         LITERT_LOG(LITERT_INFO,
                    "NVIDIA TensorRT-RTX step feed: the head's weights are not "
@@ -7574,7 +7587,8 @@ class TensorRtGraphBuilder {
         weight_store_ == nullptr) {
       return;  // without a weight store the table has no place in the file
     }
-    auto offset = weight_store_->SourceOffset(bytes);
+    // As above: the offset the store reads the weights from.
+    auto offset = weight_store_->SharedSourceOffset(bytes);
     if (!offset) {
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA TensorRT-RTX step feed: the head's weights are not a "
@@ -8417,22 +8431,30 @@ class TensorRtGraphBuilder {
     int32_t bit_width = 0;
     int32_t rows = 0;
     int32_t columns = 0;
-    // 0: per-channel scales. 32: blockwise, `scales` the FP16 or FP32
-    // scales tensor [rows, columns / 32] (IsBlockwiseInt4Weights).
+    // 0: per-channel scales. 32 without `zero_points`: legacy blockwise
+    // (IsBlockwiseInt4Weights). Any multiple of 32, or 32 with `zero_points`:
+    // derived blockwise INT4 (DerivedBlockwiseInt4Weights), with `scales`
+    // [rows, columns / scale_block] and optional FP32 `zero_points`.
     int32_t scale_block = 0;
     std::optional<Tensor> scales;
-    // Blockwise weights of a derived form (DerivedBlockwiseInt4Weights):
-    // `scales` is [rows, columns / (32 * scale_repeat)], and the kernels read
-    // every scale repeated scale_repeat times, from a constant of the plan.
-    // Such scales are not members of the weights' launch in the weight store,
-    // so graphs that state the same weights with scale tensors of their own
-    // share one copy of the weights.
+    std::optional<Tensor> zero_points;
+    // Standalone two-term fallback (LowerDerivedBlockwiseFullyConnected):
+    // `scales` is repeated `scale_repeat` times into a plan constant rather
+    // than joining the weight store.
     int32_t scale_repeat = 1;
     bool derived_scales = false;
+
+    bool IsDerivedBlockwise() const {
+      return scale_block > 32 || zero_points.has_value();
+    }
   };
 
   // Validates a constant weight tensor for the CUDA subbyte GEMV plugin.
-  Expected<SubbyteGemvWeights> InspectSubbyteGemvWeights(const Tensor& tensor) {
+  // `allow_derived` stays false by default so non-FC callers (hyper-connection
+  // mix, gated delta, MoE, gated feed-forward pairs) never see wide scale
+  // blocks or zero points.
+  Expected<SubbyteGemvWeights> InspectSubbyteGemvWeights(
+      const Tensor& tensor, bool allow_derived = false) {
     const auto element_type = tensor.ElementType();
     if (element_type != litert::ElementType::Int2 &&
         element_type != litert::ElementType::Int4 &&
@@ -8451,24 +8473,47 @@ class TensorRtGraphBuilder {
                    "CUDA subbyte GEMV requires aligned rank-2 weights");
     }
     if (tensor.QTypeId() == kLiteRtQuantizationBlockWise) {
-      if (!IsBlockwiseInt4Weights(tensor)) {
-        return Error(kLiteRtStatusErrorUnsupported,
-                     "CUDA subbyte GEMV requires blockwise INT4 weights with "
-                     "FP16 or FP32 scales per 32 input dims");
+      if (IsBlockwiseInt4Weights(tensor)) {
+        SubbyteGemvWeights info;
+        info.bit_width = 4;
+        info.rows = dims[0];
+        info.columns = dims[1];
+        info.scale_block = 32;
+        info.scales =
+            Tensor(tensor.Context(), tensor.BlockWiseQuantization().scales);
+        const size_t expected_bytes =
+            static_cast<size_t>(dims[0]) * dims[1] / 2;
+        if (tensor.Weights().Bytes().size() != expected_bytes) {
+          return Error(kLiteRtStatusErrorInvalidArgument,
+                       "Unexpected CUDA subbyte GEMV weight byte count");
+        }
+        return info;
       }
-      SubbyteGemvWeights info;
-      info.bit_width = 4;
-      info.rows = dims[0];
-      info.columns = dims[1];
-      info.scale_block = 32;
-      info.scales =
-          Tensor(tensor.Context(), tensor.BlockWiseQuantization().scales);
-      const size_t expected_bytes = static_cast<size_t>(dims[0]) * dims[1] / 2;
-      if (tensor.Weights().Bytes().size() != expected_bytes) {
-        return Error(kLiteRtStatusErrorInvalidArgument,
-                     "Unexpected CUDA subbyte GEMV weight byte count");
+      if (allow_derived) {
+        if (const auto derived = DerivedBlockwiseInt4Weights(tensor);
+            derived.has_value()) {
+          const auto q = tensor.BlockWiseQuantization();
+          SubbyteGemvWeights info;
+          info.bit_width = 4;
+          info.rows = static_cast<int32_t>(derived->match.rows);
+          info.columns = static_cast<int32_t>(derived->match.columns);
+          info.scale_block = static_cast<int32_t>(derived->match.block);
+          info.scales = Tensor(tensor.Context(), q.scales);
+          if (derived->zero_point_term) {
+            info.zero_points = Tensor(tensor.Context(), q.zero_points);
+          }
+          const size_t expected_bytes =
+              static_cast<size_t>(dims[0]) * dims[1] / 2;
+          if (tensor.Weights().Bytes().size() != expected_bytes) {
+            return Error(kLiteRtStatusErrorInvalidArgument,
+                         "Unexpected CUDA subbyte GEMV weight byte count");
+          }
+          return info;
+        }
       }
-      return info;
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "CUDA subbyte GEMV requires blockwise INT4 weights with "
+                   "FP16 or FP32 scales per 32 input dims");
     }
     if (tensor.QTypeId() != kLiteRtQuantizationPerChannel) {
       return Error(kLiteRtStatusErrorUnsupported,
@@ -8655,11 +8700,21 @@ class TensorRtGraphBuilder {
   }
 
   // The scales of a GEMV member: per-channel floats, or the FP16 bytes of
-  // blockwise scales (FP32 scales are converted into owned storage).
+  // blockwise scales (FP32 scales are converted into owned storage). When
+  // `info.zero_points` is present, its FP32 bytes go to `block_zero_points`;
+  // a caller that omits `block_zero_points` cannot take such weights.
   Expected<void> AppendGemvScales(
       const Tensor& weights, const SubbyteGemvWeights& info,
       std::vector<float>& per_channel,
-      std::vector<absl::Span<const uint8_t>>& block_scales) {
+      std::vector<absl::Span<const uint8_t>>& block_scales,
+      std::vector<absl::Span<const uint8_t>>* block_zero_points = nullptr) {
+    if (info.zero_points.has_value()) {
+      if (block_zero_points == nullptr) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "Blockwise zero points require a caller that passes them");
+      }
+      block_zero_points->push_back(info.zero_points->Weights().Bytes());
+    }
     if (info.scale_block == 0) {
       const auto q = weights.PerChannelQuantization();
       per_channel.insert(per_channel.end(), q.scales,
@@ -8683,6 +8738,13 @@ class TensorRtGraphBuilder {
       float value = 0.0f;
       std::memcpy(&value, bytes.data() + i * sizeof(float), sizeof(float));
       halves[i] = Fp32ToFp16Bits(value);
+    }
+    if (info.IsDerivedBlockwise() &&
+        !BlockwiseFcScalesAreUsable(
+            absl::MakeConstSpan(storage.data(), storage.size()),
+            BlockwiseFcParamType::kFloat16)) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Blockwise scales are not finite and positive in FP16");
     }
     block_scales.push_back(absl::MakeConstSpan(storage.data(), storage.size()));
     return {};
@@ -8755,6 +8817,11 @@ class TensorRtGraphBuilder {
   // an FP16 constant otherwise. The scales of a derived form
   // (info.derived_scales) are always that constant, each repeated
   // info.scale_repeat times.
+  // `block_zero_points` are the FP32 zero points of the members in their
+  // order, one per scale, of blockwise weights that have them: the plugin's
+  // input behind the scales. They join the weights and the scales in the
+  // store when all of them are views of the model file, each kind at the
+  // alignment of its type, and are an FP32 constant otherwise.
   Expected<nvinfer1::ITensor*> AddSubbyteGemvPlugin(
       nvinfer1::ITensor* activation, const SubbyteGemvWeights& info,
       absl::Span<const absl::Span<const uint8_t>> members,
@@ -8763,9 +8830,13 @@ class TensorRtGraphBuilder {
       absl::Span<const absl::Span<const uint8_t>> block_scales = {},
       const NormFusion* norm = nullptr, bool output_fp32 = false,
       bool scales_fp32 = false, int32_t gate_first = 0, int32_t gate_size = 0,
-      nvinfer1::ITensor** second_output = nullptr) {
+      nvinfer1::ITensor** second_output = nullptr,
+      absl::Span<const absl::Span<const uint8_t>> block_zero_points = {}) {
     const int64_t activation_rows = GemmRows(activation);
     const bool blockwise = info.scale_block != 0;
+    const bool has_zero_points = !block_zero_points.empty();
+    const bool derived_blockwise =
+        info.scale_block > 32 || has_zero_points;
     // The blockwise GEMV and ranged INT8 SwiGLU GEMV have a gate mode; a
     // whole-weight per-channel gate needs the GEMM.
     const bool gemm = !BatchedGemvTakes(activation_rows) ||
@@ -8816,8 +8887,25 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Unexpected blockwise scale byte count");
     }
+    size_t zero_point_bytes = 0;
+    for (const auto& member : block_zero_points) {
+      zero_point_bytes += member.size();
+    }
+    if (has_zero_points &&
+        (!blockwise || info.scale_repeat != 1 ||
+         block_zero_points.size() != members.size() ||
+         zero_point_bytes != static_cast<size_t>(info.rows) *
+                                 (info.columns / info.scale_block) *
+                                 sizeof(float))) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Unexpected blockwise zero point byte count");
+    }
     std::optional<TensorRtWeightLocation> location;
     bool scales_in_store = false;
+    // With zero points in the store: where it put the scales and the zero
+    // points of this launch (TensorRtWeightStoreBuilder::AddAligned).
+    int64_t stored_scale_offset = -1;
+    int64_t stored_zero_point_offset = -1;
     if (weight_store_ != nullptr) {
       std::vector<absl::Span<const uint8_t>> all(members.begin(),
                                                  members.end());
@@ -8830,7 +8918,35 @@ class TensorRtGraphBuilder {
       if (scales_to_store) {
         all.insert(all.end(), block_scales.begin(), block_scales.end());
       }
-      auto added = weight_store_->Add(all);
+      // Weights without zero points are the launch they always were. With
+      // zero points the FP16 scales start at an even offset and the FP32
+      // zero points at a multiple of four, which an odd count of scales
+      // would not leave them at.
+      const auto add_all = [&]() -> Expected<TensorRtWeightLocation> {
+        if (!scales_to_store || !has_zero_points) {
+          return weight_store_->Add(all);
+        }
+        std::vector<TensorRtWeightMember> aligned;
+        aligned.reserve(members.size() + block_scales.size() +
+                        block_zero_points.size());
+        for (const auto& member : members) {
+          aligned.push_back({member, 1});
+        }
+        for (const auto& member : block_scales) {
+          aligned.push_back({member, 2});
+        }
+        for (const auto& member : block_zero_points) {
+          aligned.push_back({member, 4});
+        }
+        LITERT_ASSIGN_OR_RETURN(const TensorRtWeightPlacement placed,
+                                weight_store_->AddAligned(aligned));
+        stored_scale_offset =
+            static_cast<int64_t>(placed.offsets[members.size()]);
+        stored_zero_point_offset = static_cast<int64_t>(
+            placed.offsets[members.size() + block_scales.size()]);
+        return TensorRtWeightLocation{placed.segment, placed.offsets[0]};
+      };
+      auto added = add_all();
       if (added.HasValue()) {
         location = *added;
         scales_in_store = scales_to_store;
@@ -8839,6 +8955,12 @@ class TensorRtGraphBuilder {
       } else if (blockwise) {
         // Converted scales are not views of the file: they stay in the plan
         // while the weights go to the store.
+        if (has_zero_points) {
+          LITERT_LOG(LITERT_INFO,
+                     "NVIDIA TensorRT-RTX keeping the block scales and zero "
+                     "points%s in the plan: %s",
+                     suffix.c_str(), added.Error().Message().c_str());
+        }
         auto weights_only = weight_store_->Add(members);
         if (weights_only.HasValue()) {
           location = *weights_only;
@@ -8893,7 +9015,10 @@ class TensorRtGraphBuilder {
       // The scales follow the weights in the segment; the holder serves
       // both inputs (AddWeightHolders).
       scale_tensor = packed_tensor;
-      scale_offset = static_cast<int64_t>(location->offset + packed_bytes);
+      scale_offset =
+          stored_scale_offset >= 0
+              ? stored_scale_offset
+              : static_cast<int64_t>(location->offset + packed_bytes);
     } else if (blockwise) {
       std::vector<uint8_t> halves;
       halves.reserve(scale_bytes * info.scale_repeat);
@@ -8932,6 +9057,40 @@ class TensorRtGraphBuilder {
                            scales_fp32 ? nvinfer1::DataType::kFLOAT
                                        : nvinfer1::DataType::kBF16));
     }
+    // The zero points: in the segment with the weights and the scales, where
+    // the holder serves this input too (AddWeightHolders), or an FP32
+    // constant of the plan.
+    nvinfer1::ITensor* zero_point_tensor = nullptr;
+    const bool zero_points_in_store =
+        scales_in_store && stored_zero_point_offset >= 0;
+    const int64_t zero_point_offset =
+        zero_points_in_store ? stored_zero_point_offset : -1;
+    if (zero_points_in_store) {
+      zero_point_tensor = packed_tensor;
+    } else if (has_zero_points) {
+      std::vector<uint8_t> values;
+      values.reserve(zero_point_bytes);
+      for (const auto& member : block_zero_points) {
+        values.insert(values.end(), member.begin(), member.end());
+      }
+      owned_weights_.push_back(std::move(values));
+      nvinfer1::Dims zero_point_dims{};
+      zero_point_dims.nbDims = 1;
+      zero_point_dims.d[0] =
+          static_cast<int64_t>(zero_point_bytes / sizeof(float));
+      nvinfer1::Weights zero_point_weights{nvinfer1::DataType::kFLOAT,
+                                           owned_weights_.back().data(),
+                                           zero_point_dims.d[0]};
+      auto* constant =
+          network_->addConstant(zero_point_dims, zero_point_weights);
+      if (constant == nullptr || constant->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add CUDA subbyte GEMV block zero points");
+      }
+      LITERT_RETURN_IF_ERROR(RegisterRefitWeight(
+          zero_point_weights, "cuda_subbyte_gemv_block_zero_points" + suffix));
+      zero_point_tensor = constant->getOutput(0);
+    }
     // A GEMM over a prefill chunk's rows reads their token positions when
     // its int8 path can take the product: with them that path chooses the
     // outlier dims over the chunk's rows, not over the padding past them,
@@ -8944,7 +9103,8 @@ class TensorRtGraphBuilder {
         gate,
         info.scale_block,
         info.bit_width};
-    const bool row_positions = gemm && row_positions_ != nullptr &&
+    const bool row_positions = !derived_blockwise && gemm &&
+                               row_positions_ != nullptr &&
                                row_positions_count_ == activation_rows &&
                                LiteRtNvidiaInt8GemmSupports(&int8_shape);
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateSubbyteGemvPlugin(
@@ -8954,15 +9114,20 @@ class TensorRtGraphBuilder {
                              : 0,
         info.scale_block, scale_offset, norm != nullptr ? norm->eps : -1.0f,
         norm != nullptr ? norm->multiplier : 1.0f, row_positions,
-        /*int8_blockwise=*/gemm && info.scale_block != 0 &&
+        /*int8_blockwise=*/!derived_blockwise && gemm &&
+            info.scale_block != 0 &&
             Int8BlockwiseGemmRequested(graph_has_gated_delta_net_),
-        /*slot_rows=*/false, output_fp32, scales_fp32, gate_first, gate_size));
+        /*slot_rows=*/false, output_fp32, scales_fp32, gate_first, gate_size,
+        has_zero_points, zero_point_offset));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create CUDA subbyte GEMV plugin");
     }
     std::vector<nvinfer1::ITensor*> inputs = {activation, packed_tensor,
                                               scale_tensor};
+    if (zero_point_tensor != nullptr) {
+      inputs.push_back(zero_point_tensor);
+    }
     if (norm != nullptr) {
       inputs.push_back(norm->scale);
     }
@@ -8977,6 +9142,10 @@ class TensorRtGraphBuilder {
     }
     if (location.has_value()) {
       holder_readers_.push_back({layer, location->segment, scales_in_store});
+      if (zero_points_in_store) {
+        // The zero points are input 3, behind the scales.
+        holder_readers_.push_back({layer, location->segment, false, 3});
+      }
     }
     layer->setName(KeepName(UniqueName(output_name)));
     layer->getOutput(0)->setName(KeepName(UniqueName(output_name)));
@@ -9170,7 +9339,8 @@ class TensorRtGraphBuilder {
         !HasNoFusedActivation(op)) {
       return std::nullopt;
     }
-    const auto info = InspectSubbyteGemvWeights(op.Inputs()[1]);
+    const auto info =
+        InspectSubbyteGemvWeights(op.Inputs()[1], /*allow_derived=*/true);
     if (!info || info->bit_width != 4 || info->rows % 2 != 0) {
       return std::nullopt;
     }
@@ -9191,8 +9361,9 @@ class TensorRtGraphBuilder {
                                 nvinfer1::ITensor* activation,
                                 nvinfer1::DataType compute_type,
                                 const NormFusion* norm = nullptr) {
-    LITERT_ASSIGN_OR_RETURN(auto info,
-                            InspectSubbyteGemvWeights(op.Inputs()[1]));
+    LITERT_ASSIGN_OR_RETURN(
+        auto info,
+        InspectSubbyteGemvWeights(op.Inputs()[1], /*allow_derived=*/true));
     const auto gate = ParseSwiglu(swiglu);
     if (!gate.has_value()) {
       return Error(kLiteRtStatusErrorUnsupported,
@@ -9205,8 +9376,9 @@ class TensorRtGraphBuilder {
         op.Inputs()[1].Weights().Bytes()};
     std::vector<float> scales;
     std::vector<absl::Span<const uint8_t>> block_scales;
-    LITERT_RETURN_IF_ERROR(
-        AppendGemvScales(op.Inputs()[1], info, scales, block_scales));
+    std::vector<absl::Span<const uint8_t>> block_zero_points;
+    LITERT_RETURN_IF_ERROR(AppendGemvScales(op.Inputs()[1], info, scales,
+                                            block_scales, &block_zero_points));
     const std::string suffix =
         "_" + std::to_string(op.Inputs()[1].TensorIndex());
     LITERT_ASSIGN_OR_RETURN(
@@ -9214,7 +9386,10 @@ class TensorRtGraphBuilder {
         AddSubbyteGemvPlugin(
             activation, info, members, absl::MakeConstSpan(scales), suffix,
             "cuda_subbyte_swiglu_gemm" + suffix, gate->activation,
-            absl::MakeConstSpan(block_scales), norm));
+            absl::MakeConstSpan(block_scales), norm, /*output_fp32=*/false,
+            /*scales_fp32=*/false, /*gate_first=*/0, /*gate_size=*/0,
+            /*second_output=*/nullptr,
+            absl::MakeConstSpan(block_zero_points)));
     LITERT_ASSIGN_OR_RETURN(auto out_type,
                             swiglu.Outputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
@@ -9287,7 +9462,8 @@ class TensorRtGraphBuilder {
     bool scales_fp32 = false;
     if (auto plan_it = fp32_logits_plans_.find(op.Get());
         plan_it != fp32_logits_plans_.end()) {
-      auto info = InspectSubbyteGemvWeights(op.Inputs()[1]);
+      auto info =
+          InspectSubbyteGemvWeights(op.Inputs()[1], /*allow_derived=*/true);
       const int64_t rows = GemmRows(activation);
       if (info.HasValue() && info->scale_block == 0 && BatchedGemvTakes(rows)) {
         output_fp32 = true;
@@ -9298,8 +9474,25 @@ class TensorRtGraphBuilder {
                                                    : "rows > 8");
       }
     }
-    return AddCudaSubbyteGemv(op.Inputs()[1], activation, compute_type, norm,
-                              output_fp32, scales_fp32);
+    LITERT_ASSIGN_OR_RETURN(
+        auto* out,
+        AddCudaSubbyteGemv(op.Inputs()[1], activation, compute_type, norm,
+                           output_fp32, scales_fp32, /*allow_derived=*/true));
+    // SubbyteGemvPlugin preserves the input's leading ranks; when keep_num_dims
+    // is false the op output collapses them into 2D [rows, out_features].
+    if (auto out_type = op.Outputs()[0].RankedTensorType();
+        out_type.HasValue()) {
+      LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(*out_type));
+      const auto got_dims = out->getDimensions();
+      bool same_dims = got_dims.nbDims == out_dims.nbDims;
+      for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+        same_dims = got_dims.d[d] == out_dims.d[d];
+      }
+      if (!same_dims) {
+        LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+      }
+    }
+    return out;
   }
 
   // issues fewer kernels. Later ops of the group take their slice of the
@@ -9310,8 +9503,14 @@ class TensorRtGraphBuilder {
     if (!FuseGemvGroupsEnabled() || HasExternalWeightReader(op.Inputs()[1])) {
       return AddCudaSubbyteGemvForSingleOp(op, activation, compute_type, norm);
     }
-    LITERT_ASSIGN_OR_RETURN(auto first,
-                            InspectSubbyteGemvWeights(op.Inputs()[1]));
+    LITERT_ASSIGN_OR_RETURN(
+        auto first,
+        InspectSubbyteGemvWeights(op.Inputs()[1], /*allow_derived=*/true));
+    // Keep every derived blockwise FC as a single-FC launch [W, S, Z] so
+    // decode and prefill always emit identical weight-store launches.
+    if (first.IsDerivedBlockwise()) {
+      return AddCudaSubbyteGemvForSingleOp(op, activation, compute_type, norm);
+    }
     // Over many activation rows, the projections of a later gated
     // feed-forward pair run as a launch of their own.
     std::unordered_set<LiteRtOp> gated;
@@ -9618,15 +9817,18 @@ class TensorRtGraphBuilder {
   Expected<nvinfer1::ITensor*> AddCudaSubbyteGemv(
       const Tensor& tensor, nvinfer1::ITensor* activation,
       nvinfer1::DataType compute_type, const NormFusion* norm = nullptr,
-      bool output_fp32 = false, bool scales_fp32 = false) {
-    LITERT_ASSIGN_OR_RETURN(auto info, InspectSubbyteGemvWeights(tensor));
+      bool output_fp32 = false, bool scales_fp32 = false,
+      bool allow_derived = false) {
+    LITERT_ASSIGN_OR_RETURN(auto info,
+                            InspectSubbyteGemvWeights(tensor, allow_derived));
     LITERT_RETURN_IF_ERROR(
         ValidateSubbyteGemvActivation(activation, compute_type, info.columns,
                                       info.bit_width, info.scale_block));
     std::vector<float> scales;
     std::vector<absl::Span<const uint8_t>> block_scales;
-    LITERT_RETURN_IF_ERROR(
-        AppendGemvScales(tensor, info, scales, block_scales));
+    std::vector<absl::Span<const uint8_t>> block_zero_points;
+    LITERT_RETURN_IF_ERROR(AppendGemvScales(tensor, info, scales, block_scales,
+                                            &block_zero_points));
     const absl::Span<const uint8_t> members[] = {tensor.Weights().Bytes()};
     const std::string suffix = "_" + std::to_string(tensor.TensorIndex());
     LITERT_ASSIGN_OR_RETURN(
@@ -9634,7 +9836,9 @@ class TensorRtGraphBuilder {
         AddSubbyteGemvPlugin(
             activation, info, members, absl::MakeConstSpan(scales), suffix,
             "cuda_subbyte_gemv" + suffix, /*gate=*/0,
-            absl::MakeConstSpan(block_scales), norm, output_fp32, scales_fp32));
+            absl::MakeConstSpan(block_scales), norm, output_fp32, scales_fp32,
+            /*gate_first=*/0, /*gate_size=*/0, /*second_output=*/nullptr,
+            absl::MakeConstSpan(block_zero_points)));
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX CUDA subbyte GEMV: tensor=%u bits=%d "
                "N=%lld K=%lld",
@@ -19429,12 +19633,27 @@ class TensorRtGraphBuilder {
       }
     }
     const bool blockwise = IsBlockwiseInt4Weights(op.Inputs()[1]);
+    std::optional<DerivedBlockwiseInt4> derived;
+    bool native_derived = false;
     if (!blockwise) {
-      if (const auto derived = DerivedBlockwiseInt4Weights(op.Inputs()[1]);
-          derived.has_value()) {
-        return LowerDerivedBlockwiseFullyConnected(op, *derived, input);
+      derived = DerivedBlockwiseInt4Weights(op.Inputs()[1]);
+      if (derived.has_value()) {
+        const bool kernel_ok =
+            BlockwiseFcPathEnabled() &&
+            (BatchedGemvTakes(rows) ||
+             CudaGemmTakes(rows, derived->match.columns, 4,
+                           static_cast<int32_t>(derived->match.block)));
+        const DerivedBlockwiseFcRoute route = RouteDerivedBlockwiseFc(
+            {derived->match.form, DiffusionPolicyRequested(),
+             /*has_fp32_logits_plan=*/fp32_logits_plans_.count(op.Get()) != 0,
+             kernel_ok});
+        if (route == DerivedBlockwiseFcRoute::kNativePlugin) {
+          native_derived = true;
+        } else if (route == DerivedBlockwiseFcRoute::kStandaloneFallback) {
+          return LowerDerivedBlockwiseFullyConnected(op, *derived, input);
+        }
       }
-      if (IsFloatLike(op.Inputs()[0].ElementType()) &&
+      if (!derived.has_value() && IsFloatLike(op.Inputs()[0].ElementType()) &&
           IsFloatLike(op.Outputs()[0].ElementType())) {
         if (const auto blockwise_int8 = MatchBlockwiseInt8FcOp(
                 op.Inputs()[1], CurrentBlockwiseInt8TargetType());
@@ -19443,6 +19662,10 @@ class TensorRtGraphBuilder {
         }
       }
     }
+    const bool effective_blockwise = blockwise || native_derived;
+    const int32_t effective_scale_block =
+        native_derived ? static_cast<int32_t>(derived->match.block)
+                       : (blockwise ? 32 : 0);
     const int cuda_gemm_bits =
         op.Inputs()[1].ElementType() == litert::ElementType::Int4
             ? 4
@@ -19451,7 +19674,7 @@ class TensorRtGraphBuilder {
         !static_m_is_one &&
         CudaGemmTakes(
             rows, input->getDimensions().d[input->getDimensions().nbDims - 1],
-            cuda_gemm_bits, blockwise ? 32 : 0);
+            cuda_gemm_bits, effective_scale_block);
     // The few rows of a verify step run on the batched GEMV like decode.
     const bool cuda_batched_gemv =
         !static_m_is_one && rows > 1 && BatchedGemvTakes(rows);
@@ -19472,7 +19695,8 @@ class TensorRtGraphBuilder {
     // blockwise GEMV's gate mode over a few.
     if (Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
         predequant_mode == PredequantMode::kCudaGemv && sub_byte_weights &&
-        (cuda_gemm || (blockwise && (static_m_is_one || cuda_batched_gemv)))) {
+        (cuda_gemm ||
+         (effective_blockwise && (static_m_is_one || cuda_batched_gemv)))) {
       if (const auto pair = FindGatedFeedForward(op); pair.has_value()) {
         LITERT_ASSIGN_OR_RETURN(auto* activation,
                                 AddCastTensor(gemv_input, compute_type));
@@ -19503,8 +19727,8 @@ class TensorRtGraphBuilder {
         predequant_mode == PredequantMode::kCudaGemv &&
         ((sub_byte_weights &&
           (static_m_is_one || cuda_batched_gemv ||
-           (cuda_gemm &&
-            (GetCudaGemmMode() == CudaGemmMode::kAll || blockwise)))) ||
+           (cuda_gemm && (GetCudaGemmMode() == CudaGemmMode::kAll ||
+                          effective_blockwise)))) ||
          (byte_weights &&
           (static_m_is_one || cuda_batched_gemv ||
            (cuda_gemm && GetCudaGemmMode() == CudaGemmMode::kAll))))) {
@@ -19528,7 +19752,7 @@ class TensorRtGraphBuilder {
         }
         return FinishFullyConnected(op, *fused, compute_type);
       }
-      if (blockwise) {
+      if (effective_blockwise) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Blockwise weights have no lowering but the CUDA GEMV: " +
                          std::string(fused.Error().Message()));
@@ -19536,7 +19760,7 @@ class TensorRtGraphBuilder {
       LITERT_LOG(LITERT_INFO, "CUDA subbyte GEMV unavailable for tensor %u: %s",
                  op.Inputs()[1].TensorIndex(), fused.Error().Message().c_str());
     }
-    if (blockwise) {
+    if (effective_blockwise) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Blockwise weights need the CUDA GEMV path (BF16 "
                    "activations, cuda_gemv predequantization)");

@@ -305,6 +305,37 @@ inline std::vector<float> BuildZeroPointTerm(
   return term;
 }
 
+// Which lowering handles a blockwise INT4 fully connected op of a derived form
+// (scale block wider than 32 or non-zero FP32 zero points).
+enum class DerivedBlockwiseFcRoute {
+  // Not a derived blockwise INT4 form, or declined by partition policy.
+  kNone,
+  // Native wide-block / zero-point CUDA GEMV or GEMM plugin launch.
+  kNativePlugin,
+  // Two-term standalone lowering (expanded block-32 scales + FP32 zero-point
+  // correction layers), kept for FP32-logits owners and shapes the native
+  // wide kernels decline.
+  kStandaloneFallback,
+};
+
+struct DerivedBlockwiseFcRoutingInputs {
+  BlockwiseFcForm form = BlockwiseFcForm::kNone;
+  bool diffusion_policy = false;
+  bool has_fp32_logits_plan = false;
+  bool native_kernel_supported = false;
+};
+
+inline DerivedBlockwiseFcRoute RouteDerivedBlockwiseFc(
+    const DerivedBlockwiseFcRoutingInputs& in) {
+  if (in.form != BlockwiseFcForm::kDerived || in.diffusion_policy) {
+    return DerivedBlockwiseFcRoute::kNone;
+  }
+  if (in.has_fp32_logits_plan || !in.native_kernel_supported) {
+    return DerivedBlockwiseFcRoute::kStandaloneFallback;
+  }
+  return DerivedBlockwiseFcRoute::kNativePlugin;
+}
+
 }  // namespace litert::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_BLOCKWISE_FC_WEIGHTS_H_
