@@ -16,9 +16,11 @@
 #define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_WEIGHT_STORE_BUILDER_H_
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,12 @@ struct TensorRtWeightLocation {
 // asks: the partitions of one model read the same segments wherever they use
 // the same weights. A partition's segments are final once EndPartition() has
 // closed the one it was filling; later partitions add segments of their own.
+//
+// Members are the same when they hold the same bytes, wherever the file keeps
+// them: the signatures of a model can each carry a copy of a constant (the
+// scales and zero points of blockwise weights), and a member that repeats an
+// earlier one is read from the place of the first. A model without such
+// copies gets the store it gets without this.
 class TensorRtWeightStoreBuilder {
  public:
   struct Segment {
@@ -59,6 +67,22 @@ class TensorRtWeightStoreBuilder {
 
   // The launches of a segment start at multiples of this many bytes.
   static constexpr uint64_t kEntryAlignment = 128;
+
+  // What telling the members of identical content apart took.
+  struct ContentStats {
+    // Members by their place in the file, and those of them that repeat an
+    // earlier one.
+    uint64_t members = 0;
+    uint64_t shared_members = 0;
+    uint64_t shared_bytes = 0;
+    // Bytes of the file read for it, and the time it took.
+    uint64_t bytes_read = 0;
+    uint64_t microseconds = 0;
+  };
+
+  // A 128-bit digest of `size` bytes at `data`.
+  using ContentDigest =
+      std::function<TensorRtArtifactFingerprint(const void* data, size_t size)>;
 
   // `model_path` is the file the model was mapped from, `granule` the CUDA
   // virtual memory granule, and a segment is closed when the next launch
@@ -94,6 +118,25 @@ class TensorRtWeightStoreBuilder {
     return source_identity_;
   }
 
+  // The offset in the model file that the store reads `bytes` from as a
+  // member: SourceOffset(), or that of the first member of the same content.
+  Expected<uint64_t> SharedSourceOffset(absl::Span<const uint8_t> bytes);
+
+  // Whether members of identical content are one. On unless
+  // LITERT_NVIDIA_TENSORRT_WEIGHT_STORE_SHARE_CONTENT=0; set it before the
+  // first member is added.
+  void set_share_identical_content(bool share) {
+    share_identical_content_ = share;
+  }
+  bool share_identical_content() const { return share_identical_content_; }
+  const ContentStats& content_stats() const { return content_stats_; }
+
+  // Replaces the digest that members are told apart by before their bytes
+  // are compared. Tests make digests collide with it.
+  void SetContentDigestForTesting(ContentDigest digest) {
+    content_digest_ = std::move(digest);
+  }
+
  private:
   struct Mapping {
     uintptr_t begin = 0;
@@ -103,9 +146,35 @@ class TensorRtWeightStoreBuilder {
 
   TensorRtWeightStoreBuilder() = default;
 
+  // A member of content that no earlier member has.
+  struct Content {
+    uint64_t offset = 0;  // in the model file
+    // Of all its bytes, once another member has the same size and probe.
+    bool has_digest = false;
+    TensorRtArtifactFingerprint digest;
+  };
+
   // Whether the file holds `bytes` at `offset`.
   bool EqualsSource(absl::Span<const uint8_t> bytes, uint64_t offset) const;
   void CloseOpenSegment();
+
+  // Reads `size` bytes of the model file at `offset`.
+  bool ReadSource(uint64_t offset, uint8_t* out, size_t size);
+  // The digest of a few blocks of the `size` bytes at `offset`, at places
+  // that `size` alone decides, or of all of them when they are few
+  // (`whole`).
+  bool ProbeContent(uint64_t offset, uint64_t size,
+                    TensorRtArtifactFingerprint& probe, bool& whole);
+  // The digest of all of the `size` bytes at `offset`.
+  bool DigestContent(uint64_t offset, uint64_t size,
+                     TensorRtArtifactFingerprint& digest);
+  // Whether the file holds the same `size` bytes at both offsets.
+  bool SameContent(uint64_t first, uint64_t second, uint64_t size);
+  // The offset of the first member that holds the `size` bytes at `offset`:
+  // `offset` itself for content that no earlier member has.
+  uint64_t SharedOffset(uint64_t offset, uint64_t size);
+  // SharedOffset() of a member that is seen for the first time.
+  uint64_t FindSharedOffset(uint64_t offset, uint64_t size);
 
   std::string source_path_;
   int source_fd_ = -1;
@@ -121,6 +190,18 @@ class TensorRtWeightStoreBuilder {
   // Launches by their members' (source offset, size).
   std::map<std::vector<std::pair<uint64_t, uint64_t>>, TensorRtWeightLocation>
       locations_;
+
+  bool share_identical_content_ = true;
+  ContentDigest content_digest_;
+  ContentStats content_stats_;
+  // The members seen, by (source offset, size): the offset of the first
+  // member of the same content.
+  std::map<std::pair<uint64_t, uint64_t>, uint64_t> shared_offsets_;
+  // The members of distinct content, by (size, probe).
+  std::map<std::tuple<uint64_t, uint64_t, uint64_t>, std::vector<Content>>
+      contents_;
+  // What ReadSource() fills for the digests and the comparison.
+  std::vector<uint8_t> content_buffers_[2];
 };
 
 }  // namespace litert::nvidia

@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>  // NOLINT(build/c++11)
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -66,6 +67,23 @@ void AppendKey(std::string& key, T value) {
   key.append(reinterpret_cast<const char*>(&value), sizeof(T));
 }
 
+// A member is probed by this many blocks of this many bytes, spread from its
+// first bytes to its last; a member that is no larger is probed whole.
+constexpr uint64_t kProbeBlocks = 16;
+constexpr uint64_t kProbeBlockBytes = 4096;
+constexpr uint64_t kProbeBytes = kProbeBlocks * kProbeBlockBytes;
+// The most of a member that is read at once to digest or compare it: the
+// host memory this takes does not grow with the members.
+constexpr size_t kContentChunkBytes = 1 << 20;
+// A chunk is digested behind the digest of the chunks before it.
+constexpr size_t kDigestBytes = 2 * sizeof(uint64_t);
+
+bool ShareIdenticalContentRequested() {
+  const char* value =
+      std::getenv("LITERT_NVIDIA_TENSORRT_WEIGHT_STORE_SHARE_CONTENT");
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
 }  // namespace
 
 Expected<std::unique_ptr<TensorRtWeightStoreBuilder>>
@@ -108,6 +126,8 @@ TensorRtWeightStoreBuilder::Create(const std::string& model_path,
       static_cast<int64_t>(stat_buffer.st_ctim.tv_nsec)};
   builder->granule_ = granule;
   builder->segment_bytes_ = RoundUp(segment_bytes, granule);
+  builder->share_identical_content_ = ShareIdenticalContentRequested();
+  builder->content_digest_ = FingerprintTensorRtArtifact;
 
 #ifdef _WIN32
   // LiteRT maps whole model files at offset zero. Require a full-size view;
@@ -228,6 +248,160 @@ bool TensorRtWeightStoreBuilder::EqualsSource(absl::Span<const uint8_t> bytes,
     read += static_cast<size_t>(result);
   }
   return std::memcmp(file.data(), bytes.data(), bytes.size()) == 0;
+}
+
+bool TensorRtWeightStoreBuilder::ReadSource(uint64_t offset, uint8_t* out,
+                                            size_t size) {
+  for (size_t read = 0; read < size;) {
+    const ssize_t result = pread(source_fd_, out + read, size - read,
+                                 static_cast<int64_t>(offset + read));
+    if (result < 0 && errno == EINTR) {
+      continue;
+    }
+    if (result <= 0) {
+      return false;
+    }
+    read += static_cast<size_t>(result);
+  }
+  content_stats_.bytes_read += size;
+  return true;
+}
+
+bool TensorRtWeightStoreBuilder::ProbeContent(
+    uint64_t offset, uint64_t size, TensorRtArtifactFingerprint& probe,
+    bool& whole) {
+  std::vector<uint8_t>& buffer = content_buffers_[0];
+  buffer.resize(kDigestBytes + kContentChunkBytes);
+  whole = size <= kProbeBytes;
+  if (whole) {
+    if (!ReadSource(offset, buffer.data(), static_cast<size_t>(size))) {
+      return false;
+    }
+    probe = content_digest_(buffer.data(), static_cast<size_t>(size));
+    return true;
+  }
+  // Members of one size are probed at the same places, so that members of
+  // the same content get the same probe.
+  const uint64_t stride = (size - kProbeBlockBytes) / (kProbeBlocks - 1);
+  for (uint64_t block = 0; block < kProbeBlocks; ++block) {
+    const uint64_t at =
+        block + 1 == kProbeBlocks ? size - kProbeBlockBytes : block * stride;
+    if (!ReadSource(offset + at, buffer.data() + block * kProbeBlockBytes,
+                    kProbeBlockBytes)) {
+      return false;
+    }
+  }
+  probe = content_digest_(buffer.data(), kProbeBytes);
+  return true;
+}
+
+bool TensorRtWeightStoreBuilder::DigestContent(
+    uint64_t offset, uint64_t size, TensorRtArtifactFingerprint& digest) {
+  std::vector<uint8_t>& buffer = content_buffers_[0];
+  buffer.resize(kDigestBytes + kContentChunkBytes);
+  TensorRtArtifactFingerprint chained;
+  for (uint64_t done = 0; done < size;) {
+    const size_t bytes = static_cast<size_t>(
+        std::min<uint64_t>(size - done, kContentChunkBytes));
+    std::memcpy(buffer.data(), &chained.low, sizeof(uint64_t));
+    std::memcpy(buffer.data() + sizeof(uint64_t), &chained.high,
+                sizeof(uint64_t));
+    if (!ReadSource(offset + done, buffer.data() + kDigestBytes, bytes)) {
+      return false;
+    }
+    chained = content_digest_(buffer.data(), kDigestBytes + bytes);
+    done += bytes;
+  }
+  digest = chained;
+  return true;
+}
+
+bool TensorRtWeightStoreBuilder::SameContent(uint64_t first, uint64_t second,
+                                             uint64_t size) {
+  for (auto& buffer : content_buffers_) {
+    buffer.resize(kDigestBytes + kContentChunkBytes);
+  }
+  for (uint64_t done = 0; done < size;) {
+    const size_t bytes = static_cast<size_t>(
+        std::min<uint64_t>(size - done, kContentChunkBytes));
+    if (!ReadSource(first + done, content_buffers_[0].data(), bytes) ||
+        !ReadSource(second + done, content_buffers_[1].data(), bytes) ||
+        std::memcmp(content_buffers_[0].data(), content_buffers_[1].data(),
+                    bytes) != 0) {
+      return false;
+    }
+    done += bytes;
+  }
+  return true;
+}
+
+uint64_t TensorRtWeightStoreBuilder::SharedOffset(uint64_t offset,
+                                                  uint64_t size) {
+  const auto [seen, inserted] =
+      shared_offsets_.try_emplace({offset, size}, offset);
+  if (!inserted) {
+    return seen->second;
+  }
+  ++content_stats_.members;
+  const auto started = std::chrono::steady_clock::now();
+  const uint64_t shared = FindSharedOffset(offset, size);
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  content_stats_.microseconds += static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+  if (shared != offset) {
+    seen->second = shared;
+    ++content_stats_.shared_members;
+    content_stats_.shared_bytes += size;
+  }
+  return shared;
+}
+
+uint64_t TensorRtWeightStoreBuilder::FindSharedOffset(uint64_t offset,
+                                                      uint64_t size) {
+  // A member can only repeat one of its size. Most members of a size differ
+  // (the weights of the layers of a model), which a probe of a few blocks
+  // tells without reading them. Members with the same probe are told apart
+  // by a digest of all their bytes, computed once per member; and members
+  // with the same digest are one only if their bytes compare equal. A member
+  // that cannot be read is not shared.
+  TensorRtArtifactFingerprint probe;
+  bool whole = false;
+  if (!ProbeContent(offset, size, probe, whole)) {
+    return offset;
+  }
+  // The probe of a member that was probed whole is the digest of its bytes.
+  Content added;
+  added.offset = offset;
+  added.has_digest = whole;
+  added.digest = probe;
+  std::vector<Content>& same_probe = contents_[{size, probe.low, probe.high}];
+  for (Content& earlier : same_probe) {
+    if (!added.has_digest) {
+      if (!DigestContent(offset, size, added.digest)) {
+        return offset;
+      }
+      added.has_digest = true;
+    }
+    if (!earlier.has_digest) {
+      if (!DigestContent(earlier.offset, size, earlier.digest)) {
+        continue;
+      }
+      earlier.has_digest = true;
+    }
+    if (!(earlier.digest == added.digest) ||
+        !SameContent(earlier.offset, offset, size)) {
+      continue;
+    }
+    return earlier.offset;
+  }
+  same_probe.push_back(added);
+  return offset;
+}
+
+Expected<uint64_t> TensorRtWeightStoreBuilder::SharedSourceOffset(
+    absl::Span<const uint8_t> bytes) {
+  LITERT_ASSIGN_OR_RETURN(const uint64_t offset, SourceOffset(bytes));
+  return share_identical_content_ ? SharedOffset(offset, bytes.size()) : offset;
 }
 
 Expected<uint64_t> TensorRtWeightStoreBuilder::SourceOffset(
@@ -384,7 +558,7 @@ Expected<TensorRtWeightLocation> TensorRtWeightStoreBuilder::Add(
   key.reserve(members.size());
   uint64_t bytes = 0;
   for (const auto& member : members) {
-    LITERT_ASSIGN_OR_RETURN(const uint64_t offset, SourceOffset(member));
+    LITERT_ASSIGN_OR_RETURN(const uint64_t offset, SharedSourceOffset(member));
     key.emplace_back(offset, member.size());
     bytes += member.size();
   }

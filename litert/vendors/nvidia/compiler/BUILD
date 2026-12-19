@@ -1425,6 +1425,7 @@ cc_test(
     deps = [
         ":weight_store_builder",
         "//litert/c:litert_common",
+        "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
