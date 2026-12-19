@@ -1229,6 +1229,25 @@ def materialize_reduce_min(
   )
 
 
+def materialize_reduce_max(
+    get_tensor_quant_params_fn: qtyping.GetTensorQuantParamsFuncSignature,
+    op_info: qtyping.OpInfo,
+    graph_info: qtyping.GraphInfo,
+    tensor_name_to_qsv: dict[str, Any],
+    tensor_quant_params_cache: _TensorQuantParamsCache,
+) -> list[_TensorTransformationParams]:
+  """Materialize tensors in tfl.reduce_max."""
+  return common_utils.materialize_standard_op(
+      op_info,
+      graph_info,
+      tensor_name_to_qsv,
+      get_tensor_quant_params_fn,
+      tensor_quant_params_cache=tensor_quant_params_cache,
+      constraint=_OpQuantConstraint.SAME_AS_INPUT_SCALE,
+      inputs_to_ignore=[1],  # Axis index does not need to be quantized.
+  )
+
+
 def materialize_equal(
     get_tensor_quant_params_fn: qtyping.GetTensorQuantParamsFuncSignature,
     op_info: qtyping.OpInfo,
