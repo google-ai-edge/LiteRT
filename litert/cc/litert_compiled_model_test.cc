@@ -86,12 +86,15 @@
 // #endif
 // copybara:uncomment_end(google internal)
 
+#if !TEST_LITERT_IN_PLAY_SERVICES
 using ::testing::AllOf;
-using ::testing::Contains;
+#endif
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatNear;
+#if !TEST_LITERT_IN_PLAY_SERVICES
 using ::testing::HasSubstr;
+#endif
 using ::testing::Pointwise;
 using ::testing::SizeIs;
 using ::testing::litert::IsError;
@@ -449,9 +452,24 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   LITERT_ASSERT_OK(LiteRtUseStandardLogger());
 
   EXPECT_THAT(compiled_model, IsError(kLiteRtStatusErrorCompilation));
-  EXPECT_THAT(
-      logs, Contains(AllOf(HasSubstr("Failed to create compiled model: "),
-                           HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
+  // This assertion is disabled for LiteRT in Play services, because
+  // overriding the default logger with LiteRtUseSinkLogger currently doesn't
+  // work with LiteRT in Play services.  The runtime logs the correct message,
+  // but uses the default logger rather than the sink logger, because it has
+  // its own copy of the LiteRtGetDefaultLogger function from
+  // third_party/odml/litert/litert/c/internal/litert_logging.cc.
+  // TODO(b/578420373): consider exposing logger test hook functionality via
+  // methods in litert::RuntimeProxy, so that these test hooks work correctly
+  // with LiteRT in Play services.
+  EXPECT_THAT(logs, ::testing::Contains(
+                        AllOf(HasSubstr("Failed to create compiled model: "),
+                              HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+// copybara:uncomment_begin(google internal)
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
 }
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
