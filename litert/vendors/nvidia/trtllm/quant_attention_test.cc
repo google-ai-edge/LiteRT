@@ -470,8 +470,9 @@ TEST(QuantDecodeAttentionTest, MatchesTheDecomposition) {
       const auto v = Upload(StoredCache(caches.v, c.bits));
       const auto mask_device = Upload(mask);
       auto out = AllocateCuda(query.bits.size() * 2);
-      auto workspace = AllocateCuda(LiteRtNvidiaDecodeAttentionWorkspaceBytes(
-          kHeads, c.rows, c.cache_len, kDepth));
+      auto workspace = AllocateCuda(
+          LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(
+              kHeads, c.rows, c.cache_len, kDepth));
       ASSERT_TRUE(
           LiteRtNvidiaQuantDecodeAttentionSupports(c.rows, kDepth, c.bits));
       ASSERT_EQ(LiteRtNvidiaLaunchQuantDecodeAttention(
@@ -565,8 +566,9 @@ TEST(QuantDecodeAttentionTest, OneLaunchHasTheTwoLaunchesBits) {
         static_cast<size_t>(kHeads) * c.rows * kDepth * 2;
     auto expected = AllocateCuda(result_bytes);
     auto out = AllocateCuda(result_bytes);
-    const size_t workspace_bytes = LiteRtNvidiaDecodeAttentionWorkspaceBytes(
-        kHeads, c.rows, c.cache_len, kDepth);
+    const size_t workspace_bytes =
+        LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(kHeads, c.rows,
+                                                       c.cache_len, kDepth);
     auto workspace = AllocateCuda(workspace_bytes);
     auto state_workspace = AllocateCuda(workspace_bytes);
     const auto state = AttentionState(c.rows);
@@ -651,8 +653,9 @@ TEST(QuantDecodeAttentionTest,
     const auto v = Upload(StoredCache(caches.v, c.bits));
     const size_t result_elems = static_cast<size_t>(kHeads) * c.rows * kDepth;
     const size_t result_bytes = result_elems * 2;
-    const size_t workspace_bytes = LiteRtNvidiaDecodeAttentionWorkspaceBytes(
-        kHeads, c.rows, c.cache_len, kDepth);
+    const size_t workspace_bytes =
+        LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(kHeads, c.rows,
+                                                       c.cache_len, kDepth);
     auto workspace = AllocateCuda(workspace_bytes);
     auto state_workspace = AllocateCuda(workspace_bytes);
     // Pre-fill the reused workspace with 0xFF (NaN floats) to expose any stale
@@ -770,8 +773,9 @@ TEST(QuantDecodeAttentionTest, WritesTheTokenBeforeItAttends) {
     const auto mask_device = Upload(mask);
     const std::vector<uint8_t> k_stored = StoredCache(caches.k, c.bits);
     const std::vector<uint8_t> v_stored = StoredCache(caches.v, c.bits);
-    const size_t workspace_bytes = LiteRtNvidiaDecodeAttentionWorkspaceBytes(
-        kHeads, c.rows, c.cache_len, kDepth);
+    const size_t workspace_bytes =
+        LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(kHeads, c.rows,
+                                                       c.cache_len, kDepth);
     ASSERT_TRUE(LiteRtNvidiaQuantDecodeAttentionUpdateSupports(
         c.rows, kDepth, c.bits, c.cache_len));
 
@@ -866,8 +870,9 @@ TEST(QuantDecodeAttentionTest, ARowThatSeesNoKeyGetsZero) {
       const auto v = Upload(StoredCache(caches.v, bits));
       const auto mask_device = Upload(mask);
       auto out = AllocateCuda(query.bits.size() * 2);
-      auto workspace = AllocateCuda(LiteRtNvidiaDecodeAttentionWorkspaceBytes(
-          kHeads, kRows, kRing, kDepth));
+      auto workspace = AllocateCuda(
+          LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(kHeads, kRows, kRing,
+                                                         kDepth));
       ASSERT_EQ(
           LiteRtNvidiaLaunchQuantDecodeAttention(
               q.get(), /*q_bf16=*/false, k.get(), v.get(), &params,

@@ -490,6 +490,28 @@ cc_library(
     ],
 )
 
+# The blockwise INT4 weights of a fully connected op that the CUDA GEMV and
+# GEMM take, and the constants derived from them. Free of TensorRT.
+cc_library(
+    name = "blockwise_fc_weights",
+    hdrs = ["blockwise_fc_weights.h"],
+    deps = [
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "blockwise_fc_weights_test",
+    srcs = ["blockwise_fc_weights_test.cc"],
+    deps = [
+        ":blockwise_fc_weights",
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "moe_scale_blocks",
     hdrs = ["moe_scale_blocks.h"],
@@ -1252,6 +1274,25 @@ cc_test(
     }),
     deps = [
         ":decode_attention_plugin",
+        ":quant_attention_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "decode_attention_tc128_serialization_test",
+    srcs = ["decode_attention_tc128_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":decode_attention_plugin",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@com_google_googletest//:gtest_main",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
@@ -1280,6 +1321,27 @@ cc_test(
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Creation checks, serialized fields and input descriptors of the subbyte GEMV
+# plugin for wide scale blocks and zero points: needs no GPU or TensorRT-RTX
+# shared library.
+cc_test(
+    name = "subbyte_gemv_plugin_serialization_test",
+    srcs = ["subbyte_gemv_plugin_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
     ],
 )
 
@@ -1403,9 +1465,40 @@ cc_test(
     deps = [
         ":weight_store_builder",
         "//litert/c:litert_common",
+        "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The segments the builder lays out, filled on the device by the dispatch
+# library's weight memory.
+cc_test(
+    name = "weight_store_builder_gpu_test",
+    srcs = ["weight_store_builder_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "no_oss",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":weight_store_builder",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:cuda_vmm",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/dispatch:weight_store",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
     ],
 )
 
@@ -1803,26 +1896,34 @@ cc_library(
     ],
     tags = ["manual"],
     textual_hdrs = [
+        "blockwise_int8_fc_lowering.inc",
+        "float_prefill_attention_lowering.inc",
         "hc_inject_norm_lowering.inc",
         "moe_ext_lowering.inc",
         "rotated_linear_lowering.inc",
+        "scaled_dot_product_attention_lowering.inc",
     ],
     deps = [
         ":argmax_head",
         ":argmax_plugin",
         ":aux_stream_policy",
+        ":blockwise_fc_weights",
+        ":blockwise_int8_fc",
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
         ":diffusion_lowering",
+        ":float_ring_fused_sdpa",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
         ":gated_delta_row_states",
+        ":grouped_prefill_attention",
         ":hc_inject_norm_match",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
         ":int8_swiglu_match",
         ":kronecker_rotation_plugin",
+        ":kv_row_cast",
         ":lut_linear_plugin",
         ":moe_ext_op",
         ":moe_input_rotation",
@@ -1838,6 +1939,7 @@ cc_library(
         ":rotated_linear_gemm_group_plugin",
         ":rotated_linear_op",
         ":rotated_linear_prologue_plugin",
+        ":scaled_dot_product_attention",
         ":shared_kv_heads_match",
         ":slot_plugins",
         ":state_readers",
@@ -2586,5 +2688,92 @@ cc_test(
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Pure host predicate recognizing grouped-query prefill attention over float
+# (FP16-stored) KV caches at head depth 128, without TensorRT.
+cc_library(
+    name = "grouped_prefill_attention",
+    hdrs = ["grouped_prefill_attention.h"],
+)
+
+cc_test(
+    name = "grouped_prefill_attention_test",
+    srcs = ["grouped_prefill_attention_test.cc"],
+    deps = [
+        ":grouped_prefill_attention",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure host predicate recognizing odml.fused_sdpa_cache_update over float
+# (FP16-stored) ring KV caches at head depth 128, without TensorRT.
+cc_library(
+    name = "float_ring_fused_sdpa",
+    hdrs = ["float_ring_fused_sdpa.h"],
+)
+
+cc_test(
+    name = "float_ring_fused_sdpa_test",
+    srcs = ["float_ring_fused_sdpa_test.cc"],
+    deps = [
+        ":float_ring_fused_sdpa",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure host predicate recognizing the CAST to FLOAT16 between a layer's
+# FLOAT32 key or value rows and their cache update, without TensorRT.
+cc_library(
+    name = "kv_row_cast",
+    hdrs = ["kv_row_cast.h"],
+)
+
+cc_test(
+    name = "kv_row_cast_test",
+    srcs = ["kv_row_cast_test.cc"],
+    deps = [
+        ":kv_row_cast",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Symmetric blockwise INT8 weights of a fully connected op (no zero points),
+# host-folded into float compute constants. Free of TensorRT.
+cc_library(
+    name = "blockwise_int8_fc",
+    hdrs = ["blockwise_int8_fc.h"],
+    deps = [
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "blockwise_int8_fc_test",
+    srcs = ["blockwise_int8_fc_test.cc"],
+    deps = [
+        ":blockwise_int8_fc",
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure host predicate recognizing unmasked 3-input float
+# odml.scaled_dot_product_attention composites for the tiled general attention
+# CUDA plugin, without TensorRT.
+cc_library(
+    name = "scaled_dot_product_attention",
+    hdrs = ["scaled_dot_product_attention.h"],
+)
+
+cc_test(
+    name = "scaled_dot_product_attention_test",
+    srcs = ["scaled_dot_product_attention_test.cc"],
+    deps = [
+        ":scaled_dot_product_attention",
+        "@com_google_googletest//:gtest_main",
     ],
 )

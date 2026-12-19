@@ -519,6 +519,75 @@ TEST(DecodeAttentionTest, LongCache262144) {
       {512, 2, 8, 262144, 1, MaskPattern::kCausal, -INFINITY, false, 4003});
 }
 
+TEST(DecodeAttentionTest, Depth128HighSplitMatchesReference) {
+  // Narrow-head, wide-group depth-128 path (heads <= 4, rows >= 12): covers
+  // 32-key chunks up to seq=8192 and 64-key / 512-split chunks at 32k..64k,
+  // both mask_rows=1 (hoisted single-row load) and mask_rows=rows, BF16/FP16.
+  const RefCase cases[] = {
+      {128, 2, 16, 2048, 1, MaskPattern::kCausal, -1.0e4f, true, 6001},
+      {128, 2, 16, 2048, 16, MaskPattern::kMaskedTail, -1.0e4f, false, 6002},
+      {128, 2, 12, 2051, 1, MaskPattern::kHoles, -INFINITY, true, 6003},
+      {128, 2, 16, 8192, 1, MaskPattern::kCausal, -1.0e4f, true, 6004},
+      {128, 2, 16, 8192, 16, MaskPattern::kNull, -1.0e4f, false, 6005},
+      {128, 2, 16, 32768, 1, MaskPattern::kCausal, -1.0e4f, true, 6006},
+      {128, 2, 16, 32768, 16, MaskPattern::kMaskedTail, -INFINITY, false, 6007},
+      {128, 2, 16, 65536, 1, MaskPattern::kCausal, -1.0e4f, true, 6008},
+      {128, 2, 16, 65536, 16, MaskPattern::kMaskedTail, -1.0e4f, false, 6009},
+      {128, 4, 12, 65536, 1, MaskPattern::kCausal, -1.0e4f, true, 6010},
+  };
+  for (const RefCase& c : cases) {
+    RunRefCase(c);
+  }
+
+  // At seq=2048 both fast-row and legacy paths use chunk=32, splits=64, so
+  // kBatch=2, kQuadBatch=2, and hoisted mask_rows==1 must match legacy bits.
+  constexpr int kDepth = 128;
+  constexpr int kHeads = 2;
+  constexpr int kRows = 16;
+  constexpr int kSeq = 2048;
+  const size_t q_elems = static_cast<size_t>(kHeads) * kRows * kDepth;
+  const size_t kv_elems = static_cast<size_t>(kHeads) * kSeq * kDepth;
+  const size_t out_bytes = q_elems * sizeof(uint16_t);
+  XorShift rng(6099);
+  const float q_scale = 0.5f / std::sqrt(static_cast<float>(kDepth));
+  std::vector<uint16_t> q_bits(q_elems);
+  for (uint16_t& bits : q_bits) {
+    bits = FloatToBf16Bits(q_scale * rng.NextSigned());
+  }
+  std::vector<uint16_t> k_bits(kv_elems), v_bits(kv_elems);
+  for (size_t i = 0; i < kv_elems; ++i) {
+    k_bits[i] = FloatToHalfBits(0.5f * rng.NextSigned());
+    v_bits[i] = FloatToHalfBits(2.0f * rng.NextSigned());
+  }
+  const std::vector<uint8_t> mask = BuildMask(1, kSeq, MaskPattern::kCausal);
+  auto d_q = Upload(q_bits);
+  auto d_k = Upload(k_bits);
+  auto d_v = Upload(v_bits);
+  auto d_mask = Upload(mask);
+  auto d_out = AllocateCuda(out_bytes);
+  auto d_ws = AllocateCuda(
+      LiteRtNvidiaDecodeAttentionWorkspaceBytes(kHeads, kRows, kSeq, kDepth));
+  ASSERT_TRUE(d_q && d_k && d_v && d_mask && d_out && d_ws);
+
+  std::vector<uint16_t> fast_out(q_elems), legacy_out(q_elems);
+  for (const int32_t mode : {1, 0}) {
+    const ScopedFastRow scope(mode);
+    ASSERT_EQ(cudaMemset(d_out.get(), 0xff, out_bytes), cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchDecodeAttention(
+                  d_q.get(), /*q_bf16=*/true, d_k.get(), d_v.get(),
+                  static_cast<const bool*>(d_mask.get()), /*mask_rows=*/1,
+                  kHeads, kRows, kSeq, kDepth, -1.0e4f, d_out.get(), d_ws.get(),
+                  /*stream=*/nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto& dst = mode != 0 ? fast_out : legacy_out;
+    ASSERT_EQ(cudaMemcpy(dst.data(), d_out.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  EXPECT_EQ(std::memcmp(fast_out.data(), legacy_out.data(), out_bytes), 0);
+}
+
 TEST(DecodeAttentionTest, FastRowMatchesLegacyBitForBit) {
   struct BitCase {
     int heads;

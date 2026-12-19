@@ -138,6 +138,13 @@ extern "C" bool LiteRtNvidiaQuantDecodeAttentionSupports(int32_t rows,
                                                          int32_t depth,
                                                          int32_t cache_bits);
 
+// Workspace for LiteRtNvidiaLaunchQuantDecodeAttention and
+// LiteRtNvidiaLaunchQuantDecodeAttentionUpdate: covers both the split-K fast
+// kernels and the exact score/weight/key buffers used when
+// LITERT_NVIDIA_QUANT_ATTENTION_EXACT is enabled.
+extern "C" size_t LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(
+    int32_t heads, int32_t rows, int32_t cache_len, int32_t depth);
+
 // Decode attention over quantized caches: q [heads, rows, depth] (FP16 or
 // BF16) is the query before its QUANTIZE (or its dequantized value), which
 // the kernels quantize to INT8 as XNNPACK converts a FLOAT16 tensor (times
@@ -167,7 +174,7 @@ extern "C" bool LiteRtNvidiaQuantDecodeAttentionSupports(int32_t rows,
 // read. With a `fill` of -inf the keys a mask hides stay out of the softmax
 // and a row that sees no key gets zero; with a finite fill such a row has no
 // defined result. `workspace` needs
-// LiteRtNvidiaDecodeAttentionWorkspaceBytes(heads, rows, cache_len, depth)
+// LiteRtNvidiaQuantDecodeAttentionWorkspaceBytes(heads, rows, cache_len, depth)
 // bytes. Two launches: one over the chunks of the keys and one that combines
 // them, or (exact) the scores and then the softmax and the values of every
 // row (LiteRtNvidiaLaunchQuantDecodeAttentionUpdate can do the fast ones in

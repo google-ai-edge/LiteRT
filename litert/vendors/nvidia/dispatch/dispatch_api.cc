@@ -4998,6 +4998,7 @@ class LiteRtDispatchInvocationContextT {
     DestroyStepFeed();
     DestroyDraftFeed();
     DestroyOwnGraphs();
+    DestroyBoundsMaskSlots();
     DestroyBoolMaskStaging();
     // Tear down TensorRT execution/runtime objects before destroying the CUDA
     // streams they were enqueued or captured on (mirroring
@@ -5325,6 +5326,82 @@ class LiteRtDispatchInvocationContextT {
     for (int i = 0; i < static_cast<int>(input_handles_.size()); ++i) {
       LITERT_ASSIGN_OR_RETURN(auto* record,
                               device_context_->GetRecord(input_handles_[i]));
+      const int32_t bounds_cols =
+          i < static_cast<int>(bytecode_.input_names.size())
+              ? litert::nvidia::MaskBoundsCols(bytecode_.input_names[i])
+              : 0;
+      if (bounds_cols > 0) {
+        const std::string& tensor_name = bytecode_.input_names[i];
+        const nvinfer1::Dims dims =
+            execution_context_->getTensorShape(tensor_name.c_str());
+        if (engine_->getTensorDataType(tensor_name.c_str()) !=
+                nvinfer1::DataType::kINT32 ||
+            dims.nbDims != 2 || dims.d[0] < 2 || dims.d[1] != 2 ||
+            dims.d[0] > std::numeric_limits<int32_t>::max()) {
+          return Error(kLiteRtStatusErrorRuntimeFailure,
+                       "Invalid TensorRT bounds-mask tensor shape for " +
+                           tensor_name);
+        }
+        const int32_t mask_rows = static_cast<int32_t>(dims.d[0] - 1);
+        const size_t bounds_bytes =
+            (static_cast<size_t>(mask_rows) + 1) * 2 * sizeof(int32_t);
+        const size_t logical_bytes =
+            litert::nvidia::MaskBoundsLogicalBytes(tensor_name, bounds_bytes);
+        if (logical_bytes == 0 || record->size < logical_bytes) {
+          return Error(kLiteRtStatusErrorInvalidArgument,
+                       litert::nvidia::FormatUndersizedTensorBufferError(
+                           "Input", tensor_name, record->size, logical_bytes));
+        }
+        LITERT_ASSIGN_OR_RETURN(BoundsMaskSlot* slot,
+                                EnsureBoundsMaskSlot(i, mask_rows));
+        uint64_t fallback_ptr_bits = 0;
+        if (!record->direct_cuda_buffer) {
+          ++profile_metrics.host_inputs;
+          LITERT_ASSIGN_OR_RETURN(
+              auto host, GetReadableHostPointer(record->tensor_buffer));
+          locked.Add(host);
+          if (!DefaultBoolMaskScanPool().Scan(
+                  static_cast<const uint8_t*>(host.host), mask_rows,
+                  bounds_cols, slot->host_bounds)) {
+            LITERT_RETURN_IF_ERROR(device_context_->EnsureDevicePtr(record));
+            transient_device_ptrs.Add(record);
+            profile_metrics.h2d_bytes += logical_bytes;
+            LITERT_RETURN_IF_ERROR(CudaOk(
+                cudaMemcpyAsync(record->device_ptr, host.host, logical_bytes,
+                                cudaMemcpyHostToDevice, stream_),
+                "cudaMemcpyAsync disjoint mask fallback H2D"));
+            fallback_ptr_bits = static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(record->device_ptr));
+          }
+        } else {
+          ++profile_metrics.direct_inputs;
+          LITERT_RETURN_IF_ERROR(device_context_->EnsureDevicePtr(record));
+          transient_device_ptrs.Add(record);
+          size_t uploaded = 0;
+          LITERT_RETURN_IF_ERROR(CudaTensorBufferRegistry::Get().Upload(
+              record->device_ptr, stream_, &uploaded, /*mask_hint=*/nullptr,
+              &mask_staging_, record->size));
+          profile_metrics.h2d_bytes += uploaded;
+          fallback_ptr_bits = static_cast<uint64_t>(
+              reinterpret_cast<uintptr_t>(record->device_ptr));
+        }
+        litert::nvidia::PackMaskBoundsFallbackPtr(
+            fallback_ptr_bits,
+            slot->host_bounds + static_cast<size_t>(mask_rows) * 2);
+        LITERT_RETURN_IF_ERROR(CudaOk(
+            cudaMemcpyAsync(slot->device_bounds, slot->host_bounds,
+                            bounds_bytes, cudaMemcpyHostToDevice, stream_),
+            "cudaMemcpyAsync bounds mask H2D"));
+        profile_metrics.h2d_bytes += bounds_bytes;
+        input_ranges_[i] = {slot->device_bounds, bounds_bytes};
+        LITERT_ASSIGN_OR_RETURN(
+            const bool did_bind,
+            BindTensorAddressIfNeeded(tensor_name, slot->device_bounds,
+                                      &bound_input_ptrs_[i]));
+        did_bind ? ++profile_metrics.set_address_calls
+                 : ++profile_metrics.set_address_skips;
+        continue;
+      }
       LITERT_RETURN_IF_ERROR(device_context_->EnsureDevicePtr(record));
       transient_device_ptrs.Add(record);
       input_ranges_[i] = {record->device_ptr, record->size};
@@ -5468,11 +5545,17 @@ class LiteRtDispatchInvocationContextT {
       for (int i = 0; i < static_cast<int>(input_handles_.size()); ++i) {
         LITERT_ASSIGN_OR_RETURN(auto* record,
                                 device_context_->GetRecord(input_handles_[i]));
-        if (DispatchDumpTopCount() == 0) {
-          DumpDeviceBufferPrefix("in", bytecode_.input_names[i],
-                                 record->device_ptr, record->size);
+        void* dump_ptr = record->device_ptr;
+        size_t dump_size = record->size;
+        if (dump_ptr == nullptr && i < static_cast<int>(input_ranges_.size())) {
+          dump_ptr = input_ranges_[i].first;
+          dump_size = input_ranges_[i].second;
         }
-        DumpDeviceBufferToFile("input", i, record->device_ptr, record->size);
+        if (DispatchDumpTopCount() == 0) {
+          DumpDeviceBufferPrefix("in", bytecode_.input_names[i], dump_ptr,
+                                 dump_size);
+        }
+        DumpDeviceBufferToFile("input", i, dump_ptr, dump_size);
       }
     }
     DispatchCpuTimer enqueue_call_timer(profile);
@@ -5866,6 +5949,7 @@ class LiteRtDispatchInvocationContextT {
     LogOwnGraphUse();
     DestroyStepFeed();
     DestroyOwnGraphs();
+    DestroyBoundsMaskSlots();
     DestroyBoolMaskStaging();
     execution_context_.reset();
     runtime_config_.reset();
@@ -9187,6 +9271,62 @@ class LiteRtDispatchInvocationContextT {
     own_graphs_.clear();
   }
 
+  struct BoundsMaskSlot {
+    int32_t* host_bounds = nullptr;
+    int32_t* device_bounds = nullptr;
+    int32_t capacity_rows = 0;
+  };
+
+  void DestroyBoundsMaskSlots() {
+    RelaxedCaptureScope relaxed_capture(/*always=*/true);
+    for (BoundsMaskSlot& slot : bounds_mask_slots_) {
+      if (slot.host_bounds != nullptr) {
+        cudaFreeHost(slot.host_bounds);
+      }
+      if (slot.device_bounds != nullptr) {
+        cudaFree(slot.device_bounds);
+      }
+      slot = BoundsMaskSlot{};
+    }
+    bounds_mask_slots_.clear();
+  }
+
+  Expected<BoundsMaskSlot*> EnsureBoundsMaskSlot(int index, int32_t rows) {
+    if (bounds_mask_slots_.size() <= static_cast<size_t>(index)) {
+      bounds_mask_slots_.resize(bytecode_.input_names.size());
+    }
+    BoundsMaskSlot& slot = bounds_mask_slots_[index];
+    if (slot.host_bounds != nullptr && slot.device_bounds != nullptr &&
+        slot.capacity_rows >= rows) {
+      return &slot;
+    }
+    RelaxedCaptureScope relaxed_capture(/*always=*/true);
+    if (slot.host_bounds != nullptr) {
+      cudaFreeHost(slot.host_bounds);
+      slot.host_bounds = nullptr;
+    }
+    if (slot.device_bounds != nullptr) {
+      cudaFree(slot.device_bounds);
+      slot.device_bounds = nullptr;
+    }
+    slot.capacity_rows = 0;
+    const size_t bytes =
+        (static_cast<size_t>(rows) + 1) * 2 * sizeof(int32_t);
+    void* host_ptr = nullptr;
+    LITERT_RETURN_IF_ERROR(CudaOk(cudaMallocHost(&host_ptr, bytes),
+                                  "cudaMallocHost bounds mask slot"));
+    void* dev_ptr = nullptr;
+    const cudaError_t dev_status = cudaMalloc(&dev_ptr, bytes);
+    if (dev_status != cudaSuccess) {
+      cudaFreeHost(host_ptr);
+      LITERT_RETURN_IF_ERROR(CudaOk(dev_status, "cudaMalloc bounds mask slot"));
+    }
+    slot.host_bounds = static_cast<int32_t*>(host_ptr);
+    slot.device_bounds = static_cast<int32_t*>(dev_ptr);
+    slot.capacity_rows = rows;
+    return &slot;
+  }
+
   void DestroyBoolMaskStaging() {
     RelaxedCaptureScope relaxed_capture(/*always=*/true);
     for (BoolMaskStagingSlot& slot : mask_staging_.slots) {
@@ -10517,16 +10657,19 @@ class LiteRtDispatchInvocationContextT {
     if (tensor_name.empty()) {
       return 0;
     }
+    size_t raw_bytes = 0;
     if (engine_ != nullptr) {
-      return EngineTensorStaticBytes(*engine_, tensor_name);
-    }
-    if (aot_residency_) {
+      raw_bytes = EngineTensorStaticBytes(*engine_, tensor_name);
+    } else if (aot_residency_) {
       const auto it = tensor_bytes_.find(tensor_name);
       if (it != tensor_bytes_.end()) {
-        return it->second;
+        raw_bytes = it->second;
       }
     }
-    return 0;
+    if (litert::nvidia::IsMaskBoundsInput(tensor_name)) {
+      return litert::nvidia::MaskBoundsLogicalBytes(tensor_name, raw_bytes);
+    }
+    return raw_bytes;
   }
 
   // Whether the engine keeps a float32 boundary tensor as FP16 (a KV cache
@@ -10554,6 +10697,9 @@ class LiteRtDispatchInvocationContextT {
   }
 
   Expected<bool> PrefersCudaTensorBuffer(const std::string& tensor_name) const {
+    if (litert::nvidia::IsMaskBoundsInput(tensor_name)) {
+      return false;
+    }
     if (aot_residency_) {
       const auto location = tensor_locations_.find(tensor_name);
       if (location == tensor_locations_.end()) {
@@ -10734,6 +10880,9 @@ class LiteRtDispatchInvocationContextT {
 
   // The specific buffers copied to their host caches by the step on the stream.
   std::vector<CudaTensorBufferInfo*> prefetched_;
+  // Fixed per-input compact INT32 [rows + 1, 2] bounds slots so engine input
+  // addresses remain constant across invocations (preserving CUDA graphs).
+  std::vector<BoundsMaskSlot> bounds_mask_slots_;
   BoolMaskStaging mask_staging_;
 };
 

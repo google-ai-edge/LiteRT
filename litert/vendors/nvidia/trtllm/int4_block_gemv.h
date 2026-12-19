@@ -72,6 +72,50 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
     void* output, int rows, int input_size, int output_size, int gate,
     cudaStream_t stream);
 
+// The same products over TFLite blockwise quantization with a scale block of
+// any multiple of 32 input dims and a zero point per block:
+//   y[r][n] = sum_k (w[n][k] - zero_points[n][k / scale_block]) *
+//             scales[n][k / scale_block] * activation[r][k]
+// `scales` are FP16 and `zero_points` FP32, both [output_size, input_size /
+// scale_block] (with a gate, 2 * output_size rows) in the layout of the model
+// file; a null `zero_points` is no zero points. input_size is a multiple of
+// scale_block, and zero_points are aligned to 4 bytes. The dequantized weight
+// (w - zero_point) * scale and its product with the activation are FP32, so a
+// zero point keeps every bit FP32 holds. The fused norm, the gate and the
+// row-concatenated weights of several projections mean what they mean above.
+//
+// scale_block 32 without zero points is LiteRtNvidiaLaunchBf16Int4BlockGemv-
+// RowsNormed (slot_rows 0) or -SlotRowsNormed (nonzero) itself: the same
+// kernels, the same bits. Every other form runs 1 to
+// kLiteRtNvidiaInt4BlockGemvMaxRows rows on the CUDA cores, each row with the
+// sums it gets alone whatever slot_rows says (two or more rows do not take
+// the tensor cores), the weights read once for all the rows.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    const float* zero_points, int scale_block, const float* norm_scale,
+    float norm_eps, float norm_multiplier, void* output, int rows,
+    int input_size, int output_size, int gate, int slot_rows,
+    cudaStream_t stream);
+
+// Test-only: the kernels LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed
+// runs for wide scale blocks or zero points, for any scale_block that is a
+// multiple of 32 and with or without zero points: with scale_block 32 and no
+// zero points too, where that launch takes the kernels of
+// LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed, whose one-row and slot-row
+// bits these kernels then reproduce.
+extern "C" cudaError_t LiteRtNvidiaLaunchInt4WideBlockGemvKernelForTest(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    const float* zero_points, int scale_block, const float* norm_scale,
+    float norm_eps, float norm_multiplier, void* output, int rows,
+    int input_size, int output_size, int gate, cudaStream_t stream);
+
+// Test-only override for the output channels a block of those kernels
+// computes: 2, 4 or 8 forces that many (blocks of sixteen warps, which long
+// rows into few outputs take, keep their one), < 0 restores the rule. The
+// output bits do not depend on it.
+extern "C" void LiteRtNvidiaSetInt4WideBlockGemvTileRowsOverrideForTest(
+    int32_t tile_rows);
+
 // Mixture-of-experts feed-forward over blockwise INT4 experts (the "moe"
 // custom op of Gemma 4 26B-A4B): for every activation row r and each of its
 // top_k routed experts e = top_indices[r][j],
