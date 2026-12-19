@@ -491,6 +491,51 @@ void LaunchScaleRows(const void* activation, const int32_t* row_indices,
   }
 }
 
+// One block per activation row: the sums of the row's scaled FP16 activations
+// (the pre-pass's `scaled`) over each scale block of `segments` 32-dim
+// segments, block_sums[row][block], in FP32. The zero points of a row's
+// weights multiply them (Int4GemmKernel, kAnyBlock). Warp w sums the blocks
+// w, w + kWarps, ...: lane l the values at position l of the block's segments
+// in their order, then the lanes in pairs. The order is fixed, so that a host
+// repeats the sums bit for bit (subbyte_gemm_reference.h).
+__global__ void __launch_bounds__(kThreads)
+    BlockSumsKernel(const __half* __restrict__ scaled, int input_size,
+                    int segments, float* __restrict__ block_sums) {
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const size_t tile = blockIdx.x / kBlockRows;
+  const size_t tile_row = blockIdx.x % kBlockRows;
+  // Input dim d of the row is value d % kChunk of the row in chunk d / kChunk
+  // of its tile.
+  const __half* row =
+      scaled + tile * kBlockRows * input_size + tile_row * kChunk;
+  const int blocks = input_size / (segments * kScaleSegment);
+  for (int block = warp; block < blocks; block += kWarps) {
+    float sum = 0.0f;
+    for (int segment = 0; segment < segments; ++segment) {
+      const int dim = (block * segments + segment) * kScaleSegment + lane;
+      sum += __half2float(
+          row[static_cast<size_t>(dim / kChunk) * (kBlockRows * kChunk) +
+              dim % kChunk]);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0) {
+      block_sums[static_cast<size_t>(blockIdx.x) * blocks + block] = sum;
+    }
+  }
+}
+
+void LaunchBlockSums(const void* scaled, int32_t rows, int32_t input_size,
+                     int32_t scale_block, float* block_sums,
+                     cudaStream_t stream) {
+  BlockSumsKernel<<<rows, kThreads, 0, stream>>>(
+      static_cast<const __half*>(scaled), input_size,
+      ScaleBlockSegments(scale_block), block_sums);
+}
+
 // Where a block's weights and scales are: dense row-major weights, or the
 // interleaved experts of a grouped GEMM (LiteRtNvidiaGroupedGemmWeights).
 struct WeightAddressing {
@@ -536,6 +581,15 @@ struct AnyBlockAddressing : WeightAddressing {
   // otherwise (ScaleBlockOfSegment).
   uint32_t scale_segments;
   int32_t scale_shift;
+  // Optional (null: none): an FP32 zero point beside each scale, laid out as
+  // the scales are ([channels, blocks], with a gate the up projection's at
+  // up_zero_points), and the sums of each activation row's scaled values
+  // over each scale block ([rows, blocks], BlockSumsKernel).
+  const float* gate_zero_points;
+  const float* up_zero_points;
+  const float* block_sums;
+  // The scale blocks of a weight row.
+  int32_t scale_blocks;
 };
 
 // What the dense GEMM's kernel takes its weights by. The instances without
@@ -576,9 +630,17 @@ using GemmAddressing =
 // multiple of 32 input dims ([channels, input_size / block],
 // AnyBlockAddressing). A thread's 32 weights of a chunk are still times one
 // scale, the one of the block they are in, so the products of a row are those
-// of the same scales repeated per 32 input dims, bit for bit. The instances
-// without it are the kernels they were: every statement of this form is
-// under `if constexpr (kAnyBlock)`.
+// of the same scales repeated per 32 input dims, bit for bit. With zero
+// points z beside the scales s (addressing.gate_zero_points), a weight is
+// s * (q - z). The block still multiplies q * s as above: s * z is not folded
+// into the FP16 weights, which could not hold it (a zero point need not be an
+// FP16 value, and q * s - s * z cancels). Its part of every sum,
+//   sum_k x[k] * -(s * z)[block(k)] = sum_b blocksum(x)[b] * -(s[b] * z[b]),
+// is added in FP32 to the sums of the row before the gate and the store:
+// from the block sums of the row's scaled activations (BlockSumsKernel), the
+// very FP16 values the block multiplied. The instances without kAnyBlock are
+// the kernels they were: every statement of this form is under
+// `if constexpr (kAnyBlock)`.
 template <bool kBlockwise, bool kGrouped, bool kGather = false,
           bool kAsyncPipeline = false, bool kAnyBlock = false>
 __global__ void __launch_bounds__(kThreads, 1)
@@ -983,9 +1045,89 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
 
   // acc[rg][cg][{0, 1}] are row 16 rg + g, weight rows 8 cg + 2t + {0, 1} of
-  // the warp's tile; acc[rg][cg][{2, 3}] row 16 rg + g + 8. With a gate, the
-  // warps w and w + 2 of a row half hold the gate and the up projection of
-  // the same channels: the gate goes through shared memory.
+  // the warp's tile; acc[rg][cg][{2, 3}] row 16 rg + g + 8.
+  if constexpr (kAnyBlock) {
+    // The zero points' part of the thread's 64 sums, in the units of the
+    // scaled activations as the sums are: for each scale block in order, the
+    // block sum of the row times -(scale * zero point) of the weight row,
+    // fused into a running FP32 sum that starts at zero, and the whole added
+    // to the products' sum once. The order is fixed, so that a host repeats
+    // the term bit for bit (subbyte_gemm_reference.h).
+    if (addressing.gate_zero_points != nullptr) {
+      const int blocks = addressing.scale_blocks;
+      const float* sums = addressing.block_sums +
+                          static_cast<size_t>(m0 + warp_row + g) * blocks;
+      const __half* term_scales[kWarpColGroups][2];
+      const float* term_zero_points[kWarpColGroups][2];
+#pragma unroll
+      for (int cg = 0; cg < kWarpColGroups; ++cg) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          // Weight row r of the block: its channel of the gate (or only)
+          // projection or of the up projection, as the block read it.
+          const int r = warp_col + cg * 8 + 2 * t + i;
+          const bool up = r / block_channels != 0;
+          const uint64_t offset =
+              static_cast<uint64_t>(
+                  min(n0 + r % block_channels, output_size - 1)) *
+              addressing.scale_channel_stride;
+          term_scales[cg][i] =
+              static_cast<const __half*>(up ? addressing.up_scales
+                                            : addressing.gate_scales) +
+              offset;
+          term_zero_points[cg][i] =
+              (up ? addressing.up_zero_points : addressing.gate_zero_points) +
+              offset;
+        }
+      }
+      float term[kWarpRowGroups][kWarpColGroups][4];
+#pragma unroll
+      for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+#pragma unroll
+        for (int cg = 0; cg < kWarpColGroups; ++cg) {
+          term[rg][cg][0] = term[rg][cg][1] = 0.0f;
+          term[rg][cg][2] = term[rg][cg][3] = 0.0f;
+        }
+      }
+      for (int block = 0; block < blocks; ++block) {
+        float factor[kWarpColGroups][2];
+#pragma unroll
+        for (int cg = 0; cg < kWarpColGroups; ++cg) {
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            factor[cg][i] = -(__half2float(term_scales[cg][i][block]) *
+                              term_zero_points[cg][i][block]);
+          }
+        }
+#pragma unroll
+        for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+          const float lo = sums[static_cast<size_t>(rg * 16) * blocks + block];
+          const float hi =
+              sums[static_cast<size_t>(rg * 16 + 8) * blocks + block];
+#pragma unroll
+          for (int cg = 0; cg < kWarpColGroups; ++cg) {
+            term[rg][cg][0] = fmaf(lo, factor[cg][0], term[rg][cg][0]);
+            term[rg][cg][1] = fmaf(lo, factor[cg][1], term[rg][cg][1]);
+            term[rg][cg][2] = fmaf(hi, factor[cg][0], term[rg][cg][2]);
+            term[rg][cg][3] = fmaf(hi, factor[cg][1], term[rg][cg][3]);
+          }
+        }
+      }
+#pragma unroll
+      for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+#pragma unroll
+        for (int cg = 0; cg < kWarpColGroups; ++cg) {
+          acc[rg][cg][0] += term[rg][cg][0];
+          acc[rg][cg][1] += term[rg][cg][1];
+          acc[rg][cg][2] += term[rg][cg][2];
+          acc[rg][cg][3] += term[rg][cg][3];
+        }
+      }
+    }
+  }
+
+  // With a gate, the warps w and w + 2 of a row half hold the gate and the
+  // up projection of the same channels: the gate goes through shared memory.
   float* gate_s = reinterpret_cast<float*>(smem);
   if (gate != 0 && warp_col < block_channels) {
 #pragma unroll
@@ -2308,9 +2450,16 @@ cudaError_t AnyBlockGemmUsesAsyncPipeline(int device, bool* use_async) {
   const bool cacheable = device >= 0 && device < kMaxDevices;
   int ok = cacheable ? optin_ok[device].load(std::memory_order_acquire) : 0;
   if (ok == 0) {
+    // The first launch may be inside a stream capture.
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped =
+        cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     int shared_memory = 0;
     const cudaError_t status = cudaDeviceGetAttribute(
         &shared_memory, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (swapped) {
+      static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+    }
     if (status != cudaSuccess) return status;
     ok = static_cast<size_t>(shared_memory) >= kAsyncSharedBytes ? 1 : -1;
     if (cacheable) {
@@ -2462,6 +2611,21 @@ extern "C" size_t LiteRtNvidiaSubbyteGemmWorkspaceBytes(
          static_cast<size_t>(shape->rows) * shape->input_size * sizeof(__half);
 }
 
+extern "C" size_t LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(
+    const LiteRtNvidiaGemmShape* shape) {
+  // Zero points lie beside blockwise scales. The sums of the scaled rows over
+  // each scale block, a float per row and block, follow the workspace of the
+  // launch without zero points.
+  if (!LiteRtNvidiaSubbyteGemmSupports(shape) || shape->scale_block == 0) {
+    return 0;
+  }
+  const size_t block_sums = static_cast<size_t>(shape->rows) *
+                            ScaleBlocks(shape->scale_block, shape->input_size) *
+                            sizeof(float);
+  return LiteRtNvidiaSubbyteGemmWorkspaceBytes(shape) +
+         (block_sums + 255) / 256 * 256;
+}
+
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4Gemm(
     const LiteRtNvidiaGemmShape* shape, const void* activation,
     const uint8_t* weights, const void* scales, void* output, void* workspace,
@@ -2471,16 +2635,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4Gemm(
                                               workspace, stream);
 }
 
-extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
+namespace {
+
+// The dense launch (LiteRtNvidiaLaunchBf16Int4GemmNormed), with the zero
+// points of blockwise weights when `zero_points` is not null
+// (LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints).
+cudaError_t LaunchDenseInt4GemmNormed(
     const LiteRtNvidiaGemmShape* shape, const void* activation,
     const float* norm_scale, float norm_eps, float norm_multiplier,
-    const uint8_t* weights, const void* scales, void* output, void* workspace,
-    cudaStream_t stream) {
+    const uint8_t* weights, const void* scales, const float* zero_points,
+    void* output, void* workspace, cudaStream_t stream) {
   if (!LiteRtNvidiaSubbyteGemmSupports(shape) ||
       (shape->weight_bits != 0 && shape->weight_bits != 4) ||
       activation == nullptr || weights == nullptr || scales == nullptr ||
       output == nullptr || workspace == nullptr ||
-      (norm_scale != nullptr && norm_eps < 0.0f)) {
+      (norm_scale != nullptr && norm_eps < 0.0f) ||
+      (zero_points != nullptr && shape->scale_block == 0)) {
     return cudaErrorInvalidValue;
   }
   const bool blockwise = shape->scale_block != 0;
@@ -2510,15 +2680,31 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
       0,
       nullptr};
   const dim3 grid(shape->rows / kBlockRows, ColumnTiles(*shape));
-  if (shape->scale_block > kScaleSegment) {
-    // Scale blocks of more than 32 input dims: the kernel that finds the
-    // block of each 32. Blocks of 32, and per-channel scales, take the
-    // kernels they always took.
+  if (shape->scale_block > kScaleSegment || zero_points != nullptr) {
+    // Scale blocks of more than 32 input dims, or zero points: the kernel
+    // that finds the block of each 32 and adds the zero points' term. Blocks
+    // of 32 without zero points, and per-channel scales, take the kernels
+    // they always took.
     AnyBlockAddressing any_block = {};
     static_cast<WeightAddressing&>(any_block) = addressing;
     any_block.scale_segments =
         static_cast<uint32_t>(ScaleBlockSegments(shape->scale_block));
     any_block.scale_shift = ScaleBlockShift(shape->scale_block);
+    any_block.scale_blocks = static_cast<int32_t>(scale_stride);
+    if (zero_points != nullptr) {
+      // The sums of the scaled rows over each scale block follow the rows in
+      // the workspace (LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes).
+      float* block_sums = reinterpret_cast<float*>(
+          static_cast<char*>(workspace) +
+          LiteRtNvidiaSubbyteGemmWorkspaceBytes(shape));
+      LaunchBlockSums(scaled, shape->rows, shape->input_size,
+                      shape->scale_block, block_sums, stream);
+      const cudaError_t sums_status = cudaGetLastError();
+      if (sums_status != cudaSuccess) return sums_status;
+      any_block.gate_zero_points = zero_points;
+      any_block.up_zero_points = zero_points + up_channels * scale_stride;
+      any_block.block_sums = block_sums;
+    }
     return DispatchAnyBlockInt4Gemm(
         grid, scaled, any_block, row_scale, shape->input_size,
         shape->output_size, shape->gate, static_cast<__nv_bfloat16*>(output),
@@ -2528,6 +2714,41 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
       blockwise, grid, scaled, addressing, row_scale, shape->input_size,
       shape->output_size, shape->gate, static_cast<__nv_bfloat16*>(output),
       stream);
+}
+
+}  // namespace
+
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
+    const LiteRtNvidiaGemmShape* shape, const void* activation,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    const uint8_t* weights, const void* scales, void* output, void* workspace,
+    cudaStream_t stream) {
+  return LaunchDenseInt4GemmNormed(shape, activation, norm_scale, norm_eps,
+                                   norm_multiplier, weights, scales,
+                                   /*zero_points=*/nullptr, output, workspace,
+                                   stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+    const LiteRtNvidiaGemmShape* shape, const void* activation,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    const uint8_t* weights, const void* scales, const float* zero_points,
+    void* output, void* workspace, cudaStream_t stream) {
+  return LaunchDenseInt4GemmNormed(shape, activation, norm_scale, norm_eps,
+                                   norm_multiplier, weights, scales,
+                                   zero_points, output, workspace, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGemmBlockSums(
+    const void* scaled, int32_t rows, int32_t input_size, int32_t scale_block,
+    float* block_sums, cudaStream_t stream) {
+  if (scaled == nullptr || rows <= 0 || rows % kBlockRows != 0 ||
+      input_size <= 0 || input_size % kChunk != 0 ||
+      !ScaleBlocksFit(scale_block, input_size) || block_sums == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  LaunchBlockSums(scaled, rows, input_size, scale_block, block_sums, stream);
+  return cudaGetLastError();
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleRows(

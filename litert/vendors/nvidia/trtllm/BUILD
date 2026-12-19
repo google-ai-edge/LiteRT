@@ -46,6 +46,17 @@ cc_library(
     hdrs = ["subbyte_gemm_scale_blocks.h"],
 )
 
+# Host references of the dense INT4 GEMM with scale blocks and zero points,
+# zero CUDA dependency.
+cc_library(
+    name = "subbyte_gemm_reference",
+    testonly = 1,
+    hdrs = ["subbyte_gemm_reference.h"],
+    deps = [
+        ":subbyte_gemm_scale_blocks",
+    ],
+)
+
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
@@ -752,6 +763,7 @@ cc_test(
     name = "subbyte_gemm_scale_blocks_test",
     srcs = ["subbyte_gemm_scale_blocks_test.cc"],
     deps = [
+        ":subbyte_gemm_reference",
         ":subbyte_gemm_scale_blocks",
         "@com_google_googletest//:gtest_main",
     ],
@@ -773,6 +785,7 @@ cc_test(
     }),
     deps = [
         ":gemma4_head_kernels",
+        ":subbyte_gemm_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

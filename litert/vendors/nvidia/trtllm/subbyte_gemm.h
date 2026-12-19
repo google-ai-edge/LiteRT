@@ -83,6 +83,13 @@ extern "C" bool LiteRtNvidiaSubbyteGemmAvailable();
 extern "C" size_t LiteRtNvidiaSubbyteGemmWorkspaceBytes(
     const LiteRtNvidiaGemmShape* shape);
 
+// The workspace of the launch with zero points
+// (LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints): that of the launch
+// without them and a float per activation row and scale block. 0 for a shape
+// with per-channel scales, which have no zero points.
+extern "C" size_t LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(
+    const LiteRtNvidiaGemmShape* shape);
+
 // The bytes of the row-major weights the launch reads: [channels,
 // input_size * weight_bits / 8], with a gate the gate projection followed by
 // the up projection (2 * output_size channels).
@@ -228,6 +235,34 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
     const float* norm_scale, float norm_eps, float norm_multiplier,
     const uint8_t* weights, const void* scales, void* output, void* workspace,
     cudaStream_t stream);
+
+// The same with zero points beside blockwise scales (shape->scale_block a
+// multiple of 32): `zero_points` are FP32, [channels, input_size /
+// scale_block] as the scales are (with a gate the gate projection's followed
+// by the up projection's), and a weight is scale * (q - zero_point):
+//   y[m][n] = sum_k x[m][k] * s[n][block(k)] * (q[n][k] - z[n][block(k)])
+// The launch multiplies x by q * s as without zero points, the same FP16
+// products bit for bit, and adds the zero points' part of each sum in FP32:
+//   sum_b blocksum(x[m])[b] * -(s[n][b] * z[n][b]),
+// blocksum(x[m])[b] the sum of row m's (normed and scaled) activations over
+// scale block b. A zero point is not folded into the FP16 weights: it need
+// not be an FP16 value. `workspace` holds
+// LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes. A null `zero_points` is
+// LiteRtNvidiaLaunchBf16Int4GemmNormed itself, with its workspace.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+    const LiteRtNvidiaGemmShape* shape, const void* activation,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    const uint8_t* weights, const void* scales, const float* zero_points,
+    void* output, void* workspace, cudaStream_t stream);
+
+// The block sums of the launch with zero points on their own: for each of
+// the `rows` rows of `scaled` (the pre-pass's tile layout,
+// LiteRtNvidiaLaunchGemmScaleRows) the FP32 sums of its input_size values
+// over each block of scale_block input dims, block_sums[row][block]. rows a
+// multiple of 128, scale_block a multiple of 32 that divides input_size.
+extern "C" cudaError_t LiteRtNvidiaLaunchGemmBlockSums(
+    const void* scaled, int32_t rows, int32_t input_size, int32_t scale_block,
+    float* block_sums, cudaStream_t stream);
 
 // Whether the current device can run the INT8-weight FP16 tensor-core GEMM
 // (compute capability 8.0 or newer with at least 84 KB of opt-in shared memory

@@ -29,6 +29,7 @@
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/trtllm/subbyte_gemm_reference.h"
 
 namespace {
 
@@ -3195,6 +3196,788 @@ TEST(SubbyteGemmTest, ScaleBlocksMatchReference) {
   RunCase({{128, 2816, 704, kLiteRtNvidiaGemmGateGeluTanh, 704},
            Rows::kUniform,
            1.0f});
+}
+
+// FP32 zero points beside the product's scales, a function of the seed:
+// fractions in [-8, 7.5) that FP16 does not hold, with whole numbers and
+// zeros among them.
+std::vector<float> MakeZeroPoints(const FixedProduct& product, uint32_t seed) {
+  std::vector<float> zero_points(product.scales.size());
+  uint32_t state = seed * 2246822519u + 374761393u;
+  if (state == 0) state = 1;
+  for (size_t i = 0; i < zero_points.size(); ++i) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    const float unit = static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
+    float value = -0.25f + 7.75f * unit;
+    if (i % 13 == 5) value = std::round(value);
+    if (i % 29 == 7) value = 0.0f;
+    zero_points[i] = value;
+  }
+  return zero_points;
+}
+
+// The BF16 bits LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints gives for the
+// product with `zero_points` (null: none), with the fused norm of its rows
+// when `normed`, launched directly or replayed from a captured CUDA graph.
+// Empty after a failure.
+std::vector<uint16_t> LaunchZeroPointProduct(
+    const FixedProduct& product, const std::vector<float>* zero_points,
+    bool normed, bool capture_graph = false) {
+  const LiteRtNvidiaGemmShape& shape = product.shape;
+  std::vector<uint16_t> output;
+  auto activation = Upload(product.activation);
+  auto weights = Upload(product.weights);
+  auto scales = Upload(product.scales);
+  auto norm_scale = Upload(product.norm_scale);
+  CudaAllocation zero_points_device;
+  if (zero_points != nullptr) zero_points_device = Upload(*zero_points);
+  const size_t output_bytes =
+      static_cast<size_t>(shape.rows) * shape.output_size * sizeof(uint16_t);
+  auto output_device = AllocateCuda(output_bytes);
+  const size_t workspace_bytes =
+      zero_points != nullptr
+          ? LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&shape)
+          : LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape);
+  EXPECT_GT(workspace_bytes, 0u);
+  auto workspace = AllocateCuda(workspace_bytes);
+  if (activation == nullptr || weights == nullptr || scales == nullptr ||
+      norm_scale == nullptr || output_device == nullptr ||
+      workspace == nullptr ||
+      (zero_points != nullptr && zero_points_device == nullptr)) {
+    return output;
+  }
+  EXPECT_EQ(cudaMemset(output_device.get(), 0xff, output_bytes), cudaSuccess);
+  const auto launch = [&](cudaStream_t stream) {
+    return LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+        &shape, activation.get(),
+        normed ? static_cast<const float*>(norm_scale.get()) : nullptr,
+        kFixedNormEps, kFixedNormMultiplier,
+        static_cast<const uint8_t*>(weights.get()), scales.get(),
+        static_cast<const float*>(zero_points_device.get()),
+        output_device.get(), workspace.get(), stream);
+  };
+  cudaError_t status = cudaSuccess;
+  if (capture_graph) {
+    cudaStream_t stream = nullptr;
+    EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    EXPECT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    status = launch(stream);
+    cudaGraph_t graph = nullptr;
+    EXPECT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    cudaGraphExec_t exec = nullptr;
+    EXPECT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    // The capture ran nothing: the outputs are those of the replay.
+    EXPECT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+  } else {
+    status = launch(nullptr);
+  }
+  EXPECT_EQ(status, cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  if (status != cudaSuccess) return output;
+  output.resize(static_cast<size_t>(shape.rows) * shape.output_size);
+  EXPECT_EQ(cudaMemcpy(output.data(), output_device.get(), output_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return output;
+}
+
+// The activation pre-pass of the product on the device: the scale of each
+// row and its scaled FP16 bits, in the row's order.
+struct ScaledRows {
+  std::vector<float> row_scale;
+  std::vector<uint16_t> scaled;
+};
+
+ScaledRows DownloadScaledRows(const FixedProduct& product, bool normed) {
+  const int rows = product.shape.rows;
+  const int input = product.shape.input_size;
+  ScaledRows result;
+  auto activation = Upload(product.activation);
+  auto norm_scale = Upload(product.norm_scale);
+  const size_t scaled_bytes =
+      static_cast<size_t>(rows) * input * sizeof(uint16_t);
+  auto row_scale = AllocateCuda(rows * sizeof(float));
+  auto scaled = AllocateCuda(scaled_bytes);
+  if (activation == nullptr || norm_scale == nullptr || row_scale == nullptr ||
+      scaled == nullptr) {
+    return result;
+  }
+  const cudaError_t status = LiteRtNvidiaLaunchGemmScaleRowsNormed(
+      activation.get(), /*row_indices=*/nullptr, rows, input,
+      normed ? static_cast<const float*>(norm_scale.get()) : nullptr,
+      kFixedNormEps, kFixedNormMultiplier, static_cast<float*>(row_scale.get()),
+      scaled.get(), /*stream=*/nullptr);
+  EXPECT_EQ(status, cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  if (status != cudaSuccess) return result;
+  result.row_scale.resize(rows);
+  EXPECT_EQ(cudaMemcpy(result.row_scale.data(), row_scale.get(),
+                       rows * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  // The device lays the rows out as [row tile][64-dim chunk][row][64].
+  std::vector<uint16_t> tiles(static_cast<size_t>(rows) * input);
+  EXPECT_EQ(cudaMemcpy(tiles.data(), scaled.get(), scaled_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  result.scaled.resize(tiles.size());
+  for (int row = 0; row < rows; ++row) {
+    const uint16_t* tile =
+        tiles.data() + static_cast<size_t>(row / 128) * 128 * input;
+    for (int dim = 0; dim < input; ++dim) {
+      result.scaled[static_cast<size_t>(row) * input + dim] =
+          tile[static_cast<size_t>(dim / 64) * (128 * 64) + (row % 128) * 64 +
+               dim % 64];
+    }
+  }
+  return result;
+}
+
+// The spacing of BF16 values at `value`: 8 significant bits.
+double Bf16Ulp(float value) {
+  const float magnitude = std::fabs(value);
+  if (magnitude < std::numeric_limits<float>::min()) {
+    return std::ldexp(1.0, -133);
+  }
+  return std::ldexp(1.0, std::ilogb(magnitude) - 7);
+}
+
+double Bf16RoundingError(double value) {
+  return Bf16BitsToFloat(FloatToBf16Bits(static_cast<float>(value))) - value;
+}
+
+TEST(SubbyteGemmTest, ZeroPointWorkspaceHoldsTheBlockSums) {
+  const LiteRtNvidiaGemmShape shape = {1024, 6144, 7168,
+                                       kLiteRtNvidiaGemmGateNone, 256};
+  // A float per row and scale block follows the workspace of the launch
+  // without zero points.
+  const size_t plain = LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape);
+  const size_t with_sums =
+      LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&shape);
+  EXPECT_GE(with_sums, plain + 1024u * 24u * sizeof(float));
+  EXPECT_LT(with_sums, plain + 1024u * 24u * sizeof(float) + 256u);
+  LiteRtNvidiaGemmShape narrow = shape;
+  narrow.scale_block = 32;
+  EXPECT_GE(LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&narrow),
+            LiteRtNvidiaSubbyteGemmWorkspaceBytes(&narrow) +
+                1024u * 192u * sizeof(float));
+  // Zero points lie beside blockwise scales: none per channel, nor for a
+  // shape the GEMM does not take.
+  LiteRtNvidiaGemmShape per_channel = shape;
+  per_channel.scale_block = 0;
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&per_channel), 0u);
+  LiteRtNvidiaGemmShape odd_rows = shape;
+  odd_rows.rows = 100;
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&odd_rows), 0u);
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(nullptr), 0u);
+}
+
+TEST(SubbyteGemmTest, ZeroPointLaunchRejectsInvalidArguments) {
+  uint16_t sentinel = 0;
+  uint8_t weights = 0;
+  float zero_point = 0.0f;
+  float sums = 0.0f;
+  LiteRtNvidiaGemmShape shape = {128, 256, 128, kLiteRtNvidiaGemmGateNone, 256};
+  // Zero points without blockwise scales.
+  LiteRtNvidiaGemmShape per_channel = shape;
+  per_channel.scale_block = 0;
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+                &per_channel, &sentinel, nullptr, 0.0f, 1.0f, &weights,
+                &sentinel, &zero_point, &sentinel, &sentinel, nullptr),
+            cudaErrorInvalidValue);
+  // Missing arguments, and a shape the GEMM does not take.
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+                nullptr, &sentinel, nullptr, 0.0f, 1.0f, &weights, &sentinel,
+                &zero_point, &sentinel, &sentinel, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+                &shape, nullptr, nullptr, 0.0f, 1.0f, &weights, &sentinel,
+                &zero_point, &sentinel, &sentinel, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+                &shape, &sentinel, nullptr, 0.0f, 1.0f, &weights, &sentinel,
+                &zero_point, &sentinel, nullptr, nullptr),
+            cudaErrorInvalidValue);
+  shape.scale_block = 96;  // does not divide 256 input dims
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+                &shape, &sentinel, nullptr, 0.0f, 1.0f, &weights, &sentinel,
+                &zero_point, &sentinel, &sentinel, nullptr),
+            cudaErrorInvalidValue);
+  // The block sums: rows in tiles of 128, whole blocks, both buffers.
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchGemmBlockSums(nullptr, 128, 256, 256, &sums, nullptr),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchGemmBlockSums(&sentinel, 128, 256, 256, nullptr,
+                                            nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchGemmBlockSums(&sentinel, 100, 256, 256, &sums, nullptr),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchGemmBlockSums(&sentinel, 128, 256, 96, &sums, nullptr),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchGemmBlockSums(&sentinel, 128, 256, 0, &sums, nullptr),
+      cudaErrorInvalidValue);
+}
+
+// Existing models: the launch that takes zero points, given none, is the
+// launch without them, for per-channel scales and scale blocks of 32: the
+// goldens are the bits of the unchanged launch in this binary. And scale
+// blocks of 32 with zero points that are all zero, which take the new kernel
+// and its block sums, give the same bits too: the products of that kernel
+// are those of the kernel for blocks of 32, and a term of zero changes none.
+TEST(SubbyteGemmTest, Block32WithoutZeroPointsIsTheUnchangedLaunchBitForBit) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {128, 64, 128, kLiteRtNvidiaGemmGateNone, 32},
+      {128, 2816, 704, kLiteRtNvidiaGemmGateNone, 32},
+      {256, 832, 200, kLiteRtNvidiaGemmGateGeluErf, 32},
+      {256, 2112, 258, kLiteRtNvidiaGemmGateSilu, 32},
+      {128, 2816, 704, kLiteRtNvidiaGemmGateGeluTanh, 32},
+      {256, 2112, 256, kLiteRtNvidiaGemmGateNone, 0},
+      {128, 1536, 250, kLiteRtNvidiaGemmGateSilu, 0},
+      {128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 32},
+      {1024, 4096, 6144, kLiteRtNvidiaGemmGateNone, 32},
+      {1024, 6144, 1024, kLiteRtNvidiaGemmGateNone, 32},
+      {128, 18432, 512, kLiteRtNvidiaGemmGateNone, 32},
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/20261219u);
+    // +0 and -0.
+    std::vector<float> zeros(product.scales.size(), 0.0f);
+    for (size_t i = 0; i < zeros.size(); i += 3) zeros[i] = -0.0f;
+    for (const bool normed : {false, true}) {
+      for (const int32_t async_mode : {0, 1}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << shape.rows << " input_size="
+                     << shape.input_size << " output_size=" << shape.output_size
+                     << " gate=" << shape.gate
+                     << " scale_block=" << shape.scale_block
+                     << " normed=" << normed << " async=" << async_mode);
+        ScopedGemmAsyncPipeline async_guard(async_mode);
+        const std::vector<uint16_t> golden =
+            LaunchFixedProduct(product, normed);
+        ASSERT_FALSE(golden.empty());
+        const std::vector<uint16_t> without =
+            LaunchZeroPointProduct(product, /*zero_points=*/nullptr, normed);
+        ASSERT_EQ(without.size(), golden.size());
+        EXPECT_EQ(std::memcmp(without.data(), golden.data(),
+                              golden.size() * sizeof(uint16_t)),
+                  0);
+        if (shape.scale_block == 0) continue;
+        const std::vector<uint16_t> with_zeros =
+            LaunchZeroPointProduct(product, &zeros, normed);
+        ASSERT_EQ(with_zeros.size(), golden.size());
+        EXPECT_EQ(std::memcmp(with_zeros.data(), golden.data(),
+                              golden.size() * sizeof(uint16_t)),
+                  0);
+      }
+    }
+  }
+}
+
+// The pre-pass of a row and its block sums are what the host reference
+// computes, bit for bit: the scaled FP16 rows without a norm, and the block
+// sums of the device's scaled rows with and without one, for block sizes of
+// one segment, of a power of two of them and of other counts.
+TEST(SubbyteGemmTest, BlockSumsMatchHostReferenceBitForBit) {
+  struct SumCase {
+    int rows;
+    int input_size;
+    int scale_block;
+  };
+  const SumCase cases[] = {
+      {128, 64, 32},     {128, 704, 352},   {256, 2112, 96},   {128, 6144, 256},
+      {1024, 4096, 256}, {128, 18432, 256}, {128, 6144, 6144}, {256, 2816, 32},
+  };
+  for (const SumCase& sum_case : cases) {
+    const int rows = sum_case.rows;
+    const int input = sum_case.input_size;
+    const int block = sum_case.scale_block;
+    const int blocks = input / block;
+    FixedProduct product = MakeFixedProduct(
+        {rows, input, 2, kLiteRtNvidiaGemmGateNone, block}, /*seed=*/4401u);
+    // A row of zeros and rows with values far below the row's largest, which
+    // FP16 holds as subnormals or not at all.
+    for (int k = 0; k < input; ++k) {
+      product.activation[static_cast<size_t>(rows - 1) * input + k] = 0;
+      if (k % 5 != 0) {
+        product.activation[static_cast<size_t>(rows / 2) * input + k] =
+            FloatToBf16Bits(static_cast<float>(k % 7 - 3) * 3.0e-7f);
+      }
+    }
+    for (const bool normed : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " input_size=" << input
+                   << " scale_block=" << block << " normed=" << normed);
+      const ScaledRows device = DownloadScaledRows(product, normed);
+      ASSERT_EQ(device.scaled.size(), product.activation.size());
+      if (!normed) {
+        std::vector<uint16_t> scaled(input);
+        for (int row = 0; row < rows; ++row) {
+          const float scale = litert::nvidia::subbyte_gemm::ScaleRowReference(
+              product.activation.data() + static_cast<size_t>(row) * input,
+              input, scaled.data());
+          ASSERT_EQ(device.row_scale[row], scale) << "row=" << row;
+          ASSERT_EQ(std::memcmp(
+                        scaled.data(),
+                        device.scaled.data() + static_cast<size_t>(row) * input,
+                        input * sizeof(uint16_t)),
+                    0)
+              << "row=" << row;
+        }
+      }
+      // The block sums of the device's own pre-pass output.
+      auto activation = Upload(product.activation);
+      auto norm_scale = Upload(product.norm_scale);
+      auto row_scale = AllocateCuda(rows * sizeof(float));
+      auto scaled_device =
+          AllocateCuda(static_cast<size_t>(rows) * input * sizeof(uint16_t));
+      const size_t sums_bytes =
+          static_cast<size_t>(rows) * blocks * sizeof(float);
+      auto sums_device = AllocateCuda(sums_bytes);
+      ASSERT_EQ(cudaMemset(sums_device.get(), 0xff, sums_bytes), cudaSuccess);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchGemmScaleRowsNormed(
+              activation.get(), nullptr, rows, input,
+              normed ? static_cast<const float*>(norm_scale.get()) : nullptr,
+              kFixedNormEps, kFixedNormMultiplier,
+              static_cast<float*>(row_scale.get()), scaled_device.get(),
+              nullptr),
+          cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchGemmBlockSums(
+                    scaled_device.get(), rows, input, block,
+                    static_cast<float*>(sums_device.get()), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<float> sums(static_cast<size_t>(rows) * blocks);
+      ASSERT_EQ(cudaMemcpy(sums.data(), sums_device.get(), sums_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      std::vector<float> expected(blocks);
+      for (int row = 0; row < rows; ++row) {
+        litert::nvidia::subbyte_gemm::BlockSumsReference(
+            device.scaled.data() + static_cast<size_t>(row) * input, input,
+            block, expected.data());
+        ASSERT_EQ(std::memcmp(expected.data(),
+                              sums.data() + static_cast<size_t>(row) * blocks,
+                              blocks * sizeof(float)),
+                  0)
+            << "row=" << row;
+      }
+    }
+  }
+}
+
+// What the zero points add to a launch, on every output: the launch with
+// zero points gives the outputs of the same product without them, through
+// the kernels for scale blocks of 32 that this change leaves as they were
+// (the scales repeated per 32 input dims), plus the zero points' term that
+// the host computes in FP32 from the device's scaled rows, bit for bit as
+// the kernel does. Both launches round their FP32 sum to BF16, so an output
+// differs from that sum by at most half a BF16 step of each of the two
+// results, plus the rounding of one FP32 addition (2^-22 of the terms).
+void ExpectZeroPointsAddTheirTerm(const FixedProduct& product,
+                                  const std::vector<float>& zero_points,
+                                  bool normed) {
+  using litert::nvidia::subbyte_gemm::BlockSumsReference;
+  using litert::nvidia::subbyte_gemm::ZeroPointTermReference;
+  const LiteRtNvidiaGemmShape& shape = product.shape;
+  ASSERT_EQ(shape.gate, kLiteRtNvidiaGemmGateNone);
+  const int input = shape.input_size;
+  const int output = shape.output_size;
+  const int blocks = input / shape.scale_block;
+  const std::vector<uint16_t> actual =
+      LaunchZeroPointProduct(product, &zero_points, normed);
+  const std::vector<uint16_t> products = LaunchFixedProduct(
+      shape.scale_block == 32 ? product : RepeatScalesPerSegment(product),
+      normed);
+  const ScaledRows rows = DownloadScaledRows(product, normed);
+  ASSERT_EQ(actual.size(), static_cast<size_t>(shape.rows) * output);
+  ASSERT_EQ(products.size(), actual.size());
+  ASSERT_EQ(rows.scaled.size(), product.activation.size());
+  std::vector<float> sums(blocks);
+  size_t failures = 0;
+  double worst = 0.0;
+  double largest_term = 0.0;
+  for (int row = 0; row < shape.rows; ++row) {
+    BlockSumsReference(rows.scaled.data() + static_cast<size_t>(row) * input,
+                       input, shape.scale_block, sums.data());
+    for (int n = 0; n < output; ++n) {
+      const float term = ZeroPointTermReference(
+          sums.data(), product.scales.data() + static_cast<size_t>(n) * blocks,
+          zero_points.data() + static_cast<size_t>(n) * blocks, blocks);
+      // The kernel multiplies the sum of both terms by the reciprocal of the
+      // row's scale, a power of two.
+      const double added = static_cast<double>(term) / rows.row_scale[row];
+      const size_t index = static_cast<size_t>(row) * output + n;
+      const float base = Bf16BitsToFloat(products[index]);
+      const float value = Bf16BitsToFloat(actual[index]);
+      const double bound = 0.5 * Bf16Ulp(base) + 0.5 * Bf16Ulp(value) +
+                           std::ldexp(std::fabs(base) + std::fabs(added), -22);
+      const double error = std::fabs(value - (base + added));
+      worst = std::max(worst, error / bound);
+      largest_term = std::max(largest_term, std::fabs(added));
+      if (!(error <= bound)) {
+        if (++failures <= 5) {
+          ADD_FAILURE() << "row=" << row << " channel=" << n << " output "
+                        << value << " product " << base << " zero-point term "
+                        << added << " error " << error << " bound " << bound;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(failures, 0u);
+  // The term is no rounding error: it moves outputs.
+  EXPECT_GT(largest_term, 0.0);
+  std::printf(
+      "[gemm-zero-points] rows=%d input=%d output=%d block=%d normed=%d: "
+      "largest |output - (block-32 output + host term)| = %.3f of its bound, "
+      "largest term %.4g\n",
+      shape.rows, input, output, shape.scale_block, normed ? 1 : 0, worst,
+      largest_term);
+}
+
+TEST(SubbyteGemmTest, ZeroPointsAddTheirTermToTheBlock32Outputs) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  struct TermCase {
+    LiteRtNvidiaGemmShape shape;
+    bool every_variant;  // norm and both pipelines, or the default launch
+  };
+  // Scale blocks of 256 with zero points at 128 and 1,024 rows, over rows of
+  // 6,144, 4,096 and 18,432 input dims and up to 36,864 channels; blocks of
+  // 32 and of segment counts that are no power of two; a partial last column
+  // tile; odd chunk counts.
+  const TermCase cases[] = {
+      {{128, 64, 128, kLiteRtNvidiaGemmGateNone, 32}, true},
+      {{128, 704, 258, kLiteRtNvidiaGemmGateNone, 352}, true},
+      {{256, 2112, 130, kLiteRtNvidiaGemmGateNone, 96}, true},
+      {{128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256}, true},
+      {{1024, 4096, 6144, kLiteRtNvidiaGemmGateNone, 256}, true},
+      {{1024, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256}, false},
+      {{128, 18432, 6144, kLiteRtNvidiaGemmGateNone, 256}, false},
+      {{128, 6144, 36864, kLiteRtNvidiaGemmGateNone, 256}, false},
+  };
+  for (const TermCase& term_case : cases) {
+    const LiteRtNvidiaGemmShape& shape = term_case.shape;
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/90210u);
+    const std::vector<float> zero_points =
+        MakeZeroPoints(product, /*seed=*/31337u);
+    for (const bool normed : {false, true}) {
+      for (const int32_t async_mode : {-1, 0, 1}) {
+        if (!term_case.every_variant && (normed || async_mode >= 0)) continue;
+        if (term_case.every_variant && async_mode < 0) continue;
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << shape.rows << " input_size="
+                     << shape.input_size << " output_size=" << shape.output_size
+                     << " scale_block=" << shape.scale_block
+                     << " normed=" << normed << " async=" << async_mode);
+        ScopedGemmAsyncPipeline async_guard(async_mode);
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectZeroPointsAddTheirTerm(product, zero_points, normed));
+      }
+    }
+  }
+}
+
+// The launch with zero points against the product it is, on a sample of
+// rows: y = sum_k x[k] * s[block(k)] * (q[k] - z[block(k)]) in double, and
+// the two terms sum_k x[k] * (q[k] * s) + sum_b blocksum(x)[b] * -(s * z)[b]
+// that the host computes in FP32. The zero points include values that FP16
+// does not hold, the weights -8. Per row, the error (L2 over the channels)
+// is within 1.5 times the BF16 rounding of the result plus what the GEMM's
+// own test (RunCase) grants the product term, 1.5 times its BF16 rounding
+// plus 1e-4 of it: the zero points' term is computed in FP32 and adds none
+// of its own. Gated products, where the terms do not separate, are held to
+// RunCase's bound on the result.
+void ExpectZeroPointsMatchReferences(const FixedProduct& product,
+                                     const std::vector<float>& zero_points,
+                                     int channel_step) {
+  using litert::nvidia::subbyte_gemm::AffineDotReference;
+  using litert::nvidia::subbyte_gemm::TwoTermReference;
+  using litert::nvidia::subbyte_gemm::TwoTerms;
+  const LiteRtNvidiaGemmShape& shape = product.shape;
+  const int input = shape.input_size;
+  const int output = shape.output_size;
+  const int block = shape.scale_block;
+  const int blocks = input / block;
+  const std::vector<uint16_t> actual =
+      LaunchZeroPointProduct(product, &zero_points, /*normed=*/false);
+  ASSERT_EQ(actual.size(), static_cast<size_t>(shape.rows) * output);
+  double worst_of_bound = 0.0;
+  double worst_relative = 0.0;
+  for (int row = 0; row < shape.rows; ++row) {
+    if (row != 0 && row != 127 && row != shape.rows - 128 &&
+        row != shape.rows - 1 && row % 89 != 0) {
+      continue;
+    }
+    const uint16_t* x =
+        product.activation.data() + static_cast<size_t>(row) * input;
+    const auto packed = [&](int channel) {
+      return product.weights.data() + static_cast<size_t>(channel) * input / 2;
+    };
+    const auto scales = [&](int channel) {
+      return product.scales.data() + static_cast<size_t>(channel) * blocks;
+    };
+    const auto zeros = [&](int channel) {
+      return zero_points.data() + static_cast<size_t>(channel) * blocks;
+    };
+    double error = 0.0, two_term_error = 0.0, rounding = 0.0, norm = 0.0;
+    double product_rounding = 0.0, product_norm = 0.0, term_norm = 0.0;
+    for (int n = 0; n < output;
+         n += (n + channel_step < output ? channel_step : 1)) {
+      const double value =
+          Bf16BitsToFloat(actual[static_cast<size_t>(row) * output + n]);
+      ASSERT_TRUE(std::isfinite(value)) << "row=" << row << " channel=" << n;
+      double expected = 0.0;
+      double two_terms = 0.0;
+      if (shape.gate == 0) {
+        expected =
+            AffineDotReference(x, packed(n), scales(n), zeros(n), input, block);
+        const double products =
+            AffineDotReference(x, packed(n), scales(n), nullptr, input, block);
+        const TwoTerms terms =
+            TwoTermReference(x, packed(n), scales(n), zeros(n), input, block);
+        two_terms = static_cast<double>(terms.product + terms.zero_point);
+        product_rounding +=
+            Bf16RoundingError(products) * Bf16RoundingError(products);
+        product_norm += products * products;
+        term_norm += (expected - products) * (expected - products);
+      } else {
+        const double gate =
+            AffineDotReference(x, packed(n), scales(n), zeros(n), input, block);
+        const double up =
+            AffineDotReference(x, packed(output + n), scales(output + n),
+                               zeros(output + n), input, block);
+        expected = Gelu(gate, shape.gate) * up;
+        const TwoTerms gate_terms =
+            TwoTermReference(x, packed(n), scales(n), zeros(n), input, block);
+        const TwoTerms up_terms =
+            TwoTermReference(x, packed(output + n), scales(output + n),
+                             zeros(output + n), input, block);
+        two_terms = Gelu(static_cast<double>(gate_terms.product +
+                                             gate_terms.zero_point),
+                         shape.gate) *
+                    static_cast<double>(up_terms.product + up_terms.zero_point);
+      }
+      error += (value - expected) * (value - expected);
+      two_term_error += (value - two_terms) * (value - two_terms);
+      rounding += Bf16RoundingError(expected) * Bf16RoundingError(expected);
+      norm += expected * expected;
+    }
+    ASSERT_GT(norm, 0.0);
+    const double bound = 1.5 * std::sqrt(rounding) +
+                         (shape.gate == 0 ? 1.5 * std::sqrt(product_rounding) +
+                                                1e-4 * std::sqrt(product_norm)
+                                          : 1e-4 * std::sqrt(norm));
+    EXPECT_LE(std::sqrt(error), bound)
+        << "row=" << row << " relative error " << std::sqrt(error / norm)
+        << ", of rounding " << std::sqrt(rounding / norm);
+    // The FP32 sums of the host's two terms add 1e-5 of the terms at most.
+    EXPECT_LE(std::sqrt(two_term_error),
+              bound + 1e-5 * (std::sqrt(shape.gate == 0 ? product_norm : norm) +
+                              std::sqrt(term_norm)))
+        << "row=" << row << " relative error of the two-term form "
+        << std::sqrt(two_term_error / norm);
+    worst_of_bound = std::max(worst_of_bound, std::sqrt(error) / bound);
+    worst_relative = std::max(worst_relative, std::sqrt(error / norm));
+  }
+  std::printf(
+      "[gemm-zero-points] rows=%d input=%d output=%d gate=%d block=%d: "
+      "largest row error %.3g of the result, %.3f of the bound\n",
+      shape.rows, input, output, shape.gate, block, worst_relative,
+      worst_of_bound);
+}
+
+TEST(SubbyteGemmTest, ZeroPointsMatchReferences) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  struct ReferenceCase {
+    LiteRtNvidiaGemmShape shape;
+    int channel_step;  // every channel, or a sample of them
+  };
+  // Scale blocks of 256 at 128 and 1,024 rows: tall, wide and many-channel
+  // products, with and without a gate; and other block sizes.
+  const ReferenceCase cases[] = {
+      {{128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256}, 5},
+      {{1024, 4096, 6144, kLiteRtNvidiaGemmGateNone, 256}, 13},
+      {{1024, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256}, 17},
+      {{128, 18432, 6144, kLiteRtNvidiaGemmGateNone, 256}, 11},
+      {{128, 6144, 36864, kLiteRtNvidiaGemmGateNone, 256}, 23},
+      {{128, 6144, 1024, kLiteRtNvidiaGemmGateSilu, 256}, 1},
+      {{1024, 4096, 258, kLiteRtNvidiaGemmGateGeluTanh, 256}, 1},
+      {{256, 2112, 130, kLiteRtNvidiaGemmGateNone, 96}, 1},
+      {{128, 704, 256, kLiteRtNvidiaGemmGateGeluErf, 352}, 1},
+      {{128, 2816, 704, kLiteRtNvidiaGemmGateNone, 32}, 1},
+  };
+  for (const ReferenceCase& reference_case : cases) {
+    const LiteRtNvidiaGemmShape& shape = reference_case.shape;
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << shape.rows << " input_size=" << shape.input_size
+                 << " output_size=" << shape.output_size << " gate="
+                 << shape.gate << " scale_block=" << shape.scale_block);
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/5551212u);
+    const std::vector<float> zero_points =
+        MakeZeroPoints(product, /*seed=*/8675309u);
+    // The data holds what the test is about: -8 among the weights, and zero
+    // points that FP16 does not hold.
+    size_t minus_eight = 0;
+    for (const uint8_t byte : product.weights) {
+      minus_eight += (byte & 0x0f) == 0x08;
+      minus_eight += (byte & 0xf0) == 0x80;
+    }
+    EXPECT_GT(minus_eight, product.weights.size() / 16);
+    size_t not_fp16 = 0;
+    for (const float zero_point : zero_points) {
+      not_fp16 += litert::nvidia::subbyte_gemm::HalfValueOf(
+                      litert::nvidia::subbyte_gemm::HalfBitsOf(zero_point)) !=
+                  zero_point;
+    }
+    EXPECT_GT(not_fp16, zero_points.size() / 2);
+    ASSERT_NO_FATAL_FAILURE(ExpectZeroPointsMatchReferences(
+        product, zero_points, reference_case.channel_step));
+  }
+}
+
+// Zero points of zero add nothing, bit for bit, at any block size and with a
+// gate; and a launch with zero points gives the same bits through both
+// pipelines and replayed from a captured CUDA graph.
+TEST(SubbyteGemmTest, ZeroPointLaunchesAgreeBitForBit) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {128, 6144, 1024, kLiteRtNvidiaGemmGateSilu, 256},
+      {256, 2112, 258, kLiteRtNvidiaGemmGateGeluTanh, 96},
+      {128, 704, 256, kLiteRtNvidiaGemmGateGeluErf, 352},
+      {1024, 4096, 1024, kLiteRtNvidiaGemmGateNone, 256},
+      {128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256},
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/1234567u);
+    const std::vector<float> zeros(product.scales.size(), 0.0f);
+    const std::vector<float> zero_points =
+        MakeZeroPoints(product, /*seed=*/7654321u);
+    for (const bool normed : {false, true}) {
+      SCOPED_TRACE(
+          ::testing::Message()
+          << "rows=" << shape.rows << " input_size=" << shape.input_size
+          << " output_size=" << shape.output_size << " gate=" << shape.gate
+          << " scale_block=" << shape.scale_block << " normed=" << normed);
+      std::vector<uint16_t> without, with_zeros, sync, async, graph;
+      {
+        ScopedGemmAsyncPipeline async_guard(0);
+        without = LaunchFixedProduct(product, normed);
+        with_zeros = LaunchZeroPointProduct(product, &zeros, normed);
+        sync = LaunchZeroPointProduct(product, &zero_points, normed);
+      }
+      {
+        ScopedGemmAsyncPipeline async_guard(1);
+        async = LaunchZeroPointProduct(product, &zero_points, normed);
+      }
+      graph = LaunchZeroPointProduct(product, &zero_points, normed,
+                                     /*capture_graph=*/true);
+      ASSERT_FALSE(without.empty());
+      ASSERT_FALSE(sync.empty());
+      EXPECT_EQ(with_zeros, without);
+      EXPECT_EQ(async, sync);
+      EXPECT_EQ(graph, sync);
+      // The zero points change the outputs.
+      EXPECT_NE(sync, without);
+    }
+  }
+}
+
+// Times the launch at prefill shapes with scale blocks of 256 (not a
+// correctness test): SUBBYTE_GEMM_TIMING=1 prints microseconds per launch
+// with the scales repeated per 32 input dims (the launch as it was), with
+// blocks of 256, and with zero points.
+TEST(SubbyteGemmTest, TimesZeroPointShapes) {
+  if (std::getenv("SUBBYTE_GEMM_TIMING") == nullptr ||
+      !LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Set SUBBYTE_GEMM_TIMING=1 on a capable GPU.";
+  }
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {1024, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256},
+      {1024, 4096, 6144, kLiteRtNvidiaGemmGateNone, 256},
+      {1024, 6144, 36864, kLiteRtNvidiaGemmGateNone, 256},
+      {1024, 18432, 6144, kLiteRtNvidiaGemmGateNone, 256},
+      {128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 256},
+      {128, 4096, 6144, kLiteRtNvidiaGemmGateNone, 256},
+      {128, 6144, 36864, kLiteRtNvidiaGemmGateNone, 256},
+      {128, 18432, 6144, kLiteRtNvidiaGemmGateNone, 256},
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/42u);
+    const FixedProduct repeated = RepeatScalesPerSegment(product);
+    const std::vector<float> zero_points =
+        MakeZeroPoints(product, /*seed=*/43u);
+    auto activation = Upload(product.activation);
+    auto weights = Upload(product.weights);
+    auto scales = Upload(product.scales);
+    auto repeated_scales = Upload(repeated.scales);
+    auto zero_points_device = Upload(zero_points);
+    auto output = AllocateCuda(static_cast<size_t>(shape.rows) *
+                               shape.output_size * sizeof(uint16_t));
+    auto workspace =
+        AllocateCuda(LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(&shape));
+    ASSERT_NE(output, nullptr);
+    ASSERT_NE(workspace, nullptr);
+    struct Variant {
+      const char* name;
+      const LiteRtNvidiaGemmShape* shape;
+      const void* scales;
+      const float* zero_points;
+    };
+    const Variant variants[] = {
+        {"block 32 (repeated scales)", &repeated.shape, repeated_scales.get(),
+         nullptr},
+        {"block 256", &shape, scales.get(), nullptr},
+        {"block 256 + zero points", &shape, scales.get(),
+         static_cast<const float*>(zero_points_device.get())},
+    };
+    for (const Variant& variant : variants) {
+      const auto launch = [&]() {
+        return LiteRtNvidiaLaunchBf16Int4GemmNormedZeroPoints(
+            variant.shape, activation.get(), nullptr, 0.0f, 1.0f,
+            static_cast<const uint8_t*>(weights.get()), variant.scales,
+            variant.zero_points, output.get(), workspace.get(), nullptr);
+      };
+      ASSERT_EQ(launch(), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      cudaEvent_t start, stop;
+      cudaEventCreate(&start);
+      cudaEventCreate(&stop);
+      constexpr int kIterations = 10;
+      cudaEventRecord(start);
+      for (int i = 0; i < kIterations; ++i) ASSERT_EQ(launch(), cudaSuccess);
+      cudaEventRecord(stop);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, start, stop);
+      std::printf("[gemm-timing] [%d,%d->%d] %-28s %9.1f us\n", shape.rows,
+                  shape.input_size, shape.output_size, variant.name,
+                  ms * 1000.0f / kIterations);
+      cudaEventDestroy(start);
+      cudaEventDestroy(stop);
+    }
+  }
 }
 
 }  // namespace

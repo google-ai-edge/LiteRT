@@ -14,10 +14,14 @@
 
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm_scale_blocks.h"
 
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "litert/vendors/nvidia/trtllm/subbyte_gemm_reference.h"
 
 namespace litert::nvidia::subbyte_gemm {
 namespace {
@@ -127,6 +131,286 @@ TEST(SubbyteGemmScaleBlocksTest, ReadsWhatRepeatedBlockScalesHold) {
           << "scale_block=" << scale_block << " segment=" << segment;
     }
   }
+}
+
+// A value per FP16 bit pattern survives the conversions, so they agree on
+// every FP16 value: normal, subnormal, zero of either sign and infinite.
+TEST(SubbyteGemmReferenceTest, HalfBitsRoundTripEveryValue) {
+  for (uint32_t bits = 0; bits < 0x10000u; ++bits) {
+    const uint16_t half = static_cast<uint16_t>(bits);
+    const float value = HalfValueOf(half);
+    if (std::isnan(value)) {
+      EXPECT_EQ(half & 0x7c00, 0x7c00);
+      EXPECT_NE(half & 0x03ff, 0);
+      continue;
+    }
+    ASSERT_EQ(HalfBitsOf(value), half) << "bits=" << bits;
+  }
+}
+
+TEST(SubbyteGemmReferenceTest, HalfBitsRoundToNearestEven) {
+  // Halfway between two FP16 values goes to the one with an even mantissa.
+  EXPECT_EQ(HalfBitsOf(1.0f + std::ldexp(1.0f, -11)), 0x3c00);
+  EXPECT_EQ(HalfBitsOf(1.0f + std::ldexp(3.0f, -11)), 0x3c02);
+  EXPECT_EQ(HalfBitsOf(1.0f + std::ldexp(1.0f, -11) + std::ldexp(1.0f, -20)),
+            0x3c01);
+  EXPECT_EQ(HalfBitsOf(-(1.0f + std::ldexp(3.0f, -11))), 0xbc02);
+  // The largest finite value, and from halfway above it infinity.
+  EXPECT_EQ(HalfBitsOf(65504.0f), 0x7bff);
+  EXPECT_EQ(HalfBitsOf(65519.0f), 0x7bff);
+  EXPECT_EQ(HalfBitsOf(65520.0f), 0x7c00);
+  EXPECT_EQ(HalfBitsOf(1.0e6f), 0x7c00);
+  EXPECT_EQ(HalfBitsOf(-1.0e6f), 0xfc00);
+  // Subnormals: steps of 2^-24, half a step and less goes to zero.
+  EXPECT_EQ(HalfBitsOf(std::ldexp(1.0f, -24)), 0x0001);
+  EXPECT_EQ(HalfBitsOf(std::ldexp(1.0f, -25)), 0x0000);
+  EXPECT_EQ(HalfBitsOf(std::ldexp(1.5f, -25)), 0x0001);
+  EXPECT_EQ(HalfBitsOf(std::ldexp(3.0f, -25)), 0x0002);
+  EXPECT_EQ(HalfBitsOf(-std::ldexp(1.0f, -30)), 0x8000);
+  EXPECT_EQ(HalfBitsOf(std::numeric_limits<float>::denorm_min()), 0x0000);
+  // Halfway between the largest subnormal and the smallest normal value.
+  EXPECT_EQ(HalfBitsOf(std::ldexp(1023.5f, -24)), 0x0400);
+  // BF16 keeps the upper half of an FP32 value.
+  EXPECT_EQ(Bf16ValueOf(0x3fc0), 1.5f);
+  EXPECT_EQ(Bf16ValueOf(0xc000), -2.0f);
+}
+
+TEST(SubbyteGemmReferenceTest, ReadsSignedNibblesLowFirst) {
+  const uint8_t packed[] = {0x18, 0xf7, 0x80};
+  EXPECT_EQ(Int4At(packed, 0), -8);
+  EXPECT_EQ(Int4At(packed, 1), 1);
+  EXPECT_EQ(Int4At(packed, 2), 7);
+  EXPECT_EQ(Int4At(packed, 3), -1);
+  EXPECT_EQ(Int4At(packed, 4), 0);
+  EXPECT_EQ(Int4At(packed, 5), -8);
+}
+
+// The BF16 bits of a value, rounded to nearest even.
+uint16_t Bf16BitsOf(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  bits += 0x7fff + ((bits >> 16) & 1);
+  return static_cast<uint16_t>(bits >> 16);
+}
+
+TEST(SubbyteGemmReferenceTest, ScalesARowsLargestValueBelowOne) {
+  std::vector<uint16_t> row = {Bf16BitsOf(0.25f), Bf16BitsOf(-37.5f),
+                               Bf16BitsOf(3.0f), Bf16BitsOf(0.0f)};
+  std::vector<uint16_t> scaled(row.size());
+  // 37.5 = 0.5859375 * 2^6.
+  EXPECT_EQ(ScaleRowReference(row.data(), 4, scaled.data()),
+            std::ldexp(1.0f, -6));
+  EXPECT_EQ(HalfValueOf(scaled[0]), 0.25f / 64);
+  EXPECT_EQ(HalfValueOf(scaled[1]), -0.5859375f);
+  EXPECT_EQ(HalfValueOf(scaled[2]), 3.0f / 64);
+  EXPECT_EQ(HalfValueOf(scaled[3]), 0.0f);
+  // A power of two goes to one half; a row of zeros keeps a scale of one.
+  row = {Bf16BitsOf(0.125f), Bf16BitsOf(-0.0625f)};
+  EXPECT_EQ(ScaleRowReference(row.data(), 2, scaled.data()), 4.0f);
+  EXPECT_EQ(HalfValueOf(scaled[0]), 0.5f);
+  EXPECT_EQ(HalfValueOf(scaled[1]), -0.25f);
+  row = {0, 0};
+  EXPECT_EQ(ScaleRowReference(row.data(), 2, scaled.data()), 1.0f);
+  EXPECT_EQ(scaled[0], 0);
+  // A value 2^-20 of the row's largest is below FP16's normal range: it
+  // keeps the bits above 2^-24.
+  row = {Bf16BitsOf(0.75f), Bf16BitsOf(std::ldexp(0.75f, -20))};
+  EXPECT_EQ(ScaleRowReference(row.data(), 2, scaled.data()), 1.0f);
+  EXPECT_EQ(scaled[1], HalfBitsOf(std::ldexp(0.75f, -20)));
+  EXPECT_EQ(HalfValueOf(scaled[1]), std::ldexp(12.0f, -24));
+}
+
+// Rows and weights for the references, from a seed.
+struct ReferenceRow {
+  std::vector<uint16_t> activation;  // BF16
+  std::vector<uint8_t> packed;
+  std::vector<uint16_t> scales;  // FP16
+  std::vector<float> zero_points;
+};
+
+ReferenceRow MakeReferenceRow(int input_size, int scale_block, uint32_t seed,
+                              float offset) {
+  ReferenceRow row;
+  uint32_t state = seed;
+  const auto next = [&state]() -> float {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;  // [-1, 1)
+  };
+  row.activation.resize(input_size);
+  for (uint16_t& value : row.activation) {
+    value = Bf16BitsOf(offset + 3.0f * next());
+  }
+  row.packed.resize(input_size / 2);
+  for (uint8_t& byte : row.packed) {
+    byte = static_cast<uint8_t>((next() + 1.0f) * 128.0f);
+  }
+  row.packed[1] = 0x88;  // -8 twice
+  const int blocks = ScaleBlocks(scale_block, input_size);
+  row.scales.resize(blocks);
+  row.zero_points.resize(blocks);
+  for (int block = 0; block < blocks; ++block) {
+    row.scales[block] = HalfBitsOf(0.002f + 0.004f * std::fabs(next()));
+    row.zero_points[block] = -0.25f + 7.75f * next();
+  }
+  return row;
+}
+
+TEST(SubbyteGemmReferenceTest, BlockSumsAddTheValuesOfEachBlock) {
+  // Whole numbers of sixteenths add without rounding in any order.
+  for (const int scale_block : {32, 96, 256, 3840}) {
+    const int input_size = 3840;
+    ASSERT_TRUE(ScaleBlocksFit(scale_block, input_size));
+    const int blocks = ScaleBlocks(scale_block, input_size);
+    std::vector<uint16_t> scaled(input_size);
+    std::vector<float> expected(blocks, 0.0f);
+    for (int k = 0; k < input_size; ++k) {
+      const float value = static_cast<float>((k * 37 + 11) % 31 - 15) / 16.0f;
+      scaled[k] = HalfBitsOf(value);
+      expected[k / scale_block] += value;
+    }
+    std::vector<float> sums(blocks, -1.0f);
+    BlockSumsReference(scaled.data(), input_size, scale_block, sums.data());
+    EXPECT_EQ(sums, expected) << "scale_block=" << scale_block;
+  }
+  // Any FP16 values: within the rounding of FP32 sums of the true sum.
+  const ReferenceRow row = MakeReferenceRow(6144, 256, 99u, 0.0f);
+  std::vector<uint16_t> scaled(6144);
+  ScaleRowReference(row.activation.data(), 6144, scaled.data());
+  std::vector<float> sums(24);
+  BlockSumsReference(scaled.data(), 6144, 256, sums.data());
+  for (int block = 0; block < 24; ++block) {
+    double sum = 0.0;
+    double magnitudes = 0.0;
+    for (int k = block * 256; k < (block + 1) * 256; ++k) {
+      sum += HalfValueOf(scaled[k]);
+      magnitudes += std::fabs(HalfValueOf(scaled[k]));
+    }
+    EXPECT_NEAR(sums[block], sum, 1e-6 * magnitudes) << "block=" << block;
+  }
+}
+
+// The two terms the launch computes are the product they stand for:
+//   sum_k x[k] * (q[k] * s) + sum_b blocksum(x)[b] * -(s[b] * z[b])
+//       = sum_k x[k] * s * (q[k] - z),
+// with zero points that FP16 does not hold and -8 among the weights. In FP32
+// the two terms agree with the sum in double to 1e-6 of the magnitudes
+// summed; the zero-point term computed the launch's way (from the block sums
+// of the scaled row, then divided by the row's scale) agrees with it too.
+TEST(SubbyteGemmReferenceTest, TwoTermsAreTheProductWithZeroPoints) {
+  struct Layout {
+    int input_size;
+    int scale_block;
+    float offset;  // the mean of the activations
+  };
+  const Layout layouts[] = {
+      {6144, 256, 0.0f}, {4096, 256, 0.0f}, {18432, 256, 0.0f},
+      {6144, 256, 2.0f}, {2112, 96, -1.0f}, {704, 32, 0.5f},
+      {704, 704, 0.0f},
+  };
+  uint32_t seed = 20261219u;
+  for (const Layout& layout : layouts) {
+    SCOPED_TRACE(::testing::Message() << "input_size=" << layout.input_size
+                                      << " scale_block=" << layout.scale_block
+                                      << " offset=" << layout.offset);
+    const int input_size = layout.input_size;
+    const int scale_block = layout.scale_block;
+    const int blocks = ScaleBlocks(scale_block, input_size);
+    const ReferenceRow row =
+        MakeReferenceRow(input_size, scale_block, ++seed, layout.offset);
+    int not_fp16 = 0;
+    for (const float zero_point : row.zero_points) {
+      not_fp16 += HalfValueOf(HalfBitsOf(zero_point)) != zero_point;
+    }
+    EXPECT_GT(2 * not_fp16, blocks);
+    EXPECT_EQ(Int4At(row.packed.data(), 2), -8);
+
+    const double exact = AffineDotReference(
+        row.activation.data(), row.packed.data(), row.scales.data(),
+        row.zero_points.data(), input_size, scale_block);
+    const double products = AffineDotReference(
+        row.activation.data(), row.packed.data(), row.scales.data(),
+        /*zero_points=*/nullptr, input_size, scale_block);
+    const TwoTerms terms = TwoTermReference(
+        row.activation.data(), row.packed.data(), row.scales.data(),
+        row.zero_points.data(), input_size, scale_block);
+    // The magnitudes each sum adds up.
+    double product_magnitudes = 0.0;
+    double term_magnitudes = 0.0;
+    for (int k = 0; k < input_size; ++k) {
+      const double x = Bf16ValueOf(row.activation[k]);
+      const double scale = HalfValueOf(row.scales[k / scale_block]);
+      product_magnitudes += std::fabs(x * scale * Int4At(row.packed.data(), k));
+      term_magnitudes +=
+          std::fabs(x * scale * row.zero_points[k / scale_block]);
+    }
+    EXPECT_NEAR(terms.product, products, 1e-6 * product_magnitudes);
+    EXPECT_NEAR(terms.zero_point, exact - products, 1e-6 * term_magnitudes);
+    EXPECT_NEAR(static_cast<double>(terms.product) + terms.zero_point, exact,
+                1e-6 * (product_magnitudes + term_magnitudes));
+    // The zero points move the result: the term is no rounding error.
+    EXPECT_GT(std::fabs(exact - products), 1e-3 * std::fabs(products));
+
+    // The launch's way: block sums of the scaled FP16 row, each times
+    // -(s * z), the sum divided by the row's scale.
+    std::vector<uint16_t> scaled(input_size);
+    const float row_scale =
+        ScaleRowReference(row.activation.data(), input_size, scaled.data());
+    std::vector<float> sums(blocks);
+    BlockSumsReference(scaled.data(), input_size, scale_block, sums.data());
+    const float term = ZeroPointTermReference(sums.data(), row.scales.data(),
+                                              row.zero_points.data(), blocks);
+    EXPECT_NEAR(term / row_scale, exact - products, 1e-6 * term_magnitudes);
+
+    // Without zero points the term is nothing, and zero points of zero give
+    // a term of exactly zero.
+    const TwoTerms without = TwoTermReference(
+        row.activation.data(), row.packed.data(), row.scales.data(),
+        /*zero_points=*/nullptr, input_size, scale_block);
+    EXPECT_EQ(without.zero_point, 0.0f);
+    EXPECT_EQ(without.product, terms.product);
+    const std::vector<float> zeros(blocks, 0.0f);
+    EXPECT_EQ(ZeroPointTermReference(sums.data(), row.scales.data(),
+                                     zeros.data(), blocks),
+              0.0f);
+  }
+}
+
+// Why the launch keeps the zero points out of the FP16 weights: s * (q - z)
+// rounded to FP16 per weight is off by up to 2^-11 of each weight, and the
+// errors of a block all have the sign and size its zero point gives them
+// wherever q repeats, so they add up over the block; the term in FP32 does
+// not round per weight at all.
+TEST(SubbyteGemmReferenceTest, FoldedZeroPointsWouldRoundEveryWeight) {
+  const int input_size = 6144;
+  const int scale_block = 256;
+  const ReferenceRow row = MakeReferenceRow(input_size, scale_block, 7u, 1.5f);
+  const double exact = AffineDotReference(
+      row.activation.data(), row.packed.data(), row.scales.data(),
+      row.zero_points.data(), input_size, scale_block);
+  const double products = AffineDotReference(
+      row.activation.data(), row.packed.data(), row.scales.data(),
+      /*zero_points=*/nullptr, input_size, scale_block);
+  // The zero-point term with the weights' part s * z rounded to FP16, as a
+  // fold into the FP16 weights would leave it at best, against the term from
+  // FP32 values.
+  double folded_term = 0.0;
+  double magnitudes = 0.0;
+  for (int k = 0; k < input_size; ++k) {
+    const double x = Bf16ValueOf(row.activation[k]);
+    const float scale = HalfValueOf(row.scales[k / scale_block]);
+    const float zero_point = row.zero_points[k / scale_block];
+    folded_term -= x * HalfValueOf(HalfBitsOf(scale * zero_point));
+    magnitudes += std::fabs(x * scale * zero_point);
+  }
+  const TwoTerms terms = TwoTermReference(
+      row.activation.data(), row.packed.data(), row.scales.data(),
+      row.zero_points.data(), input_size, scale_block);
+  const double term_error = std::fabs(terms.zero_point - (exact - products));
+  const double folded_error = std::fabs(folded_term - (exact - products));
+  EXPECT_LT(term_error, 1e-6 * magnitudes);
+  EXPECT_GT(folded_error, 20 * term_error);
 }
 
 }  // namespace
