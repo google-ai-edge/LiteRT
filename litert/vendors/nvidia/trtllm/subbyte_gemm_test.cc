@@ -3904,6 +3904,57 @@ TEST(SubbyteGemmTest, ZeroPointLaunchesAgreeBitForBit) {
   }
 }
 
+// Exercises the tiled shared-memory zero-point reduction across block-count
+// tile boundaries (1, 15, 16, 17, 32, 33 blocks), both plain and gated.
+TEST(SubbyteGemmTest, ZeroPointsMultiTileBlockBoundariesMatchReference) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {128, 64, 130, kLiteRtNvidiaGemmGateNone, 64},     // 1 block
+      {128, 960, 256, kLiteRtNvidiaGemmGateNone, 64},    // 15 blocks
+      {128, 4096, 258, kLiteRtNvidiaGemmGateNone, 256},  // 16 blocks (1 tile)
+      {128, 1088, 256, kLiteRtNvidiaGemmGateNone, 64},   // 17 blocks (1+1)
+      {128, 8192, 130, kLiteRtNvidiaGemmGateNone, 256},  // 32 blocks (2 tiles)
+      {128, 2112, 258, kLiteRtNvidiaGemmGateNone, 64},   // 33 blocks (2+1)
+      {128, 1088, 256, kLiteRtNvidiaGemmGateSilu, 64},   // 17 blocks gated
+      {128, 2112, 130, kLiteRtNvidiaGemmGateSilu, 64},   // 33 blocks gated
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << shape.rows << " input_size=" << shape.input_size
+                 << " output_size=" << shape.output_size
+                 << " gate=" << shape.gate
+                 << " scale_block=" << shape.scale_block);
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/424242u);
+    const std::vector<float> zero_points =
+        MakeZeroPoints(product, /*seed=*/535353u);
+    const std::vector<float> zeros(product.scales.size(), 0.0f);
+    if (shape.gate == kLiteRtNvidiaGemmGateNone) {
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectZeroPointsAddTheirTerm(product, zero_points, /*normed=*/true));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectZeroPointsMatchReferences(product, zero_points,
+                                          /*channel_step=*/1));
+    }
+    std::vector<uint16_t> without, with_zeros, sync, async;
+    {
+      ScopedGemmAsyncPipeline async_guard(0);
+      without = LaunchFixedProduct(product, /*normed=*/false);
+      with_zeros = LaunchZeroPointProduct(product, &zeros, /*normed=*/false);
+      sync = LaunchZeroPointProduct(product, &zero_points, /*normed=*/false);
+    }
+    {
+      ScopedGemmAsyncPipeline async_guard(1);
+      async = LaunchZeroPointProduct(product, &zero_points, /*normed=*/false);
+    }
+    EXPECT_EQ(with_zeros, without);
+    EXPECT_EQ(async, sync);
+  }
+}
+
 // Times the launch at prefill shapes with scale blocks of 256 (not a
 // correctness test): SUBBYTE_GEMM_TIMING=1 prints microseconds per launch
 // with the scales repeated per 32 input dims (the launch as it was), with

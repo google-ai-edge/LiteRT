@@ -630,19 +630,24 @@ using GemmAddressing =
 // multiple of 32 input dims ([channels, input_size / block],
 // AnyBlockAddressing). A thread's 32 weights of a chunk are still times one
 // scale, the one of the block they are in, so the products of a row are those
-// of the same scales repeated per 32 input dims, bit for bit. With zero
-// points z beside the scales s (addressing.gate_zero_points), a weight is
-// s * (q - z). The block still multiplies q * s as above: s * z is not folded
-// into the FP16 weights, which could not hold it (a zero point need not be an
-// FP16 value, and q * s - s * z cancels). Its part of every sum,
-//   sum_k x[k] * -(s * z)[block(k)] = sum_b blocksum(x)[b] * -(s[b] * z[b]),
-// is added in FP32 to the sums of the row before the gate and the store:
-// from the block sums of the row's scaled activations (BlockSumsKernel), the
-// very FP16 values the block multiplied. The instances without kAnyBlock are
-// the kernels they were: every statement of this form is under
-// `if constexpr (kAnyBlock)`.
+// of the same scales repeated per 32 input dims, bit for bit. With kZeroPoints
+// (addressing.gate_zero_points != nullptr), a weight is s * (q - z): the block
+// multiplies q * s in the K-loop, then stages tiled -(s * z) factors and
+// activation block sums cooperatively through shared memory so the zero-point
+// term is accumulated in the exact block order of ZeroPointTermReference with
+// only four live FP32 registers.
+template <typename T>
+__device__ __forceinline__ T LoadRo(const T* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __ldg(ptr);
+#else
+  return *ptr;
+#endif
+}
+
 template <bool kBlockwise, bool kGrouped, bool kGather = false,
-          bool kAsyncPipeline = false, bool kAnyBlock = false>
+          bool kAsyncPipeline = false, bool kAnyBlock = false,
+          bool kZeroPoints = false>
 __global__ void __launch_bounds__(kThreads, 1)
     Int4GemmKernel(const __half* __restrict__ activation,
                    const GemmAddressing<kAnyBlock> addressing,
@@ -651,6 +656,8 @@ __global__ void __launch_bounds__(kThreads, 1)
                    __nv_bfloat16* __restrict__ output) {
   static_assert(!kAnyBlock || (kBlockwise && !kGrouped && !kGather),
                 "Scale blocks of any size are the dense blockwise GEMM's");
+  static_assert(!kZeroPoints || kAnyBlock,
+                "Zero points require the any-block dense blockwise GEMM");
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* activation_s = smem;
   unsigned char* weight_s = smem + 2 * kActivationBytes;
@@ -1046,83 +1053,101 @@ __global__ void __launch_bounds__(kThreads, 1)
 
   // acc[rg][cg][{0, 1}] are row 16 rg + g, weight rows 8 cg + 2t + {0, 1} of
   // the warp's tile; acc[rg][cg][{2, 3}] row 16 rg + g + 8.
-  if constexpr (kAnyBlock) {
-    // The zero points' part of the thread's 64 sums, in the units of the
-    // scaled activations as the sums are: for each scale block in order, the
-    // block sum of the row times -(scale * zero point) of the weight row,
-    // fused into a running FP32 sum that starts at zero, and the whole added
-    // to the products' sum once. The order is fixed, so that a host repeats
-    // the term bit for bit (subbyte_gemm_reference.h).
-    if (addressing.gate_zero_points != nullptr) {
-      const int blocks = addressing.scale_blocks;
-      const float* sums = addressing.block_sums +
-                          static_cast<size_t>(m0 + warp_row + g) * blocks;
-      const __half* term_scales[kWarpColGroups][2];
-      const float* term_zero_points[kWarpColGroups][2];
+  if constexpr (kZeroPoints) {
+    // Stage tiled -(scale * zero_point) factors and row block sums into the
+    // shared memory freed by the K-loop, reducing each tile in exact
+    // block = 0..blocks-1 order (bit-identical to ZeroPointTermReference) with
+    // four live FP32 registers per thread instead of term[4][4][4].
+    constexpr int kZeroTileBlocks = 16;
+    constexpr int kFactorStride = kBlockCols + 2;
+    constexpr int kSumsStride = kBlockRows + 1;
+    constexpr int kLoadRowStep = kThreads / kZeroTileBlocks;
+    static_assert(kBlockCols == kBlockRows &&
+                      kBlockCols % kLoadRowStep == 0,
+                  "Cooperative zero-point loader requires 128x128 tiles");
+    static_assert((static_cast<size_t>(kBlockRows) * kBlockCols +
+                   static_cast<size_t>(kZeroTileBlocks) * kFactorStride +
+                   static_cast<size_t>(kZeroTileBlocks) * kSumsStride) *
+                          sizeof(float) <=
+                      kSharedBytes,
+                  "Zero-point shared staging must fit in kSharedBytes");
+    float* term_s = reinterpret_cast<float*>(smem);
+    float* factor_s = term_s + kBlockRows * kBlockCols;
+    float* sums_s = factor_s + kZeroTileBlocks * kFactorStride;
+    const int blocks = addressing.scale_blocks;
+    const int load_b = tid & (kZeroTileBlocks - 1);
+    const int load_rc0 = tid / kZeroTileBlocks;
+    __syncthreads();  // K-loop shared buffers are no longer read.
+    for (int b0 = 0; b0 < blocks; b0 += kZeroTileBlocks) {
+      const int tile_blocks = min(kZeroTileBlocks, blocks - b0);
+      const int b = b0 + load_b;
+      if (load_b < tile_blocks) {
 #pragma unroll
-      for (int cg = 0; cg < kWarpColGroups; ++cg) {
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-          // Weight row r of the block: its channel of the gate (or only)
-          // projection or of the up projection, as the block read it.
-          const int r = warp_col + cg * 8 + 2 * t + i;
-          const bool up = r / block_channels != 0;
-          const uint64_t offset =
-              static_cast<uint64_t>(
-                  min(n0 + r % block_channels, output_size - 1)) *
-              addressing.scale_channel_stride;
-          term_scales[cg][i] =
-              static_cast<const __half*>(up ? addressing.up_scales
-                                            : addressing.gate_scales) +
-              offset;
-          term_zero_points[cg][i] =
-              (up ? addressing.up_zero_points : addressing.gate_zero_points) +
-              offset;
+        for (int step = 0; step < kBlockCols / kLoadRowStep; ++step) {
+          const int rc = load_rc0 + step * kLoadRowStep;
+          const bool up = rc >= block_channels;
+          const uint64_t ch = static_cast<uint64_t>(
+              min(n0 + (up ? rc - block_channels : rc), output_size - 1));
+          const uint64_t idx = ch * addressing.scale_channel_stride + b;
+          const __half* s_ptr = static_cast<const __half*>(
+              up ? addressing.up_scales : addressing.gate_scales);
+          const float* z_ptr =
+              up ? addressing.up_zero_points : addressing.gate_zero_points;
+          factor_s[load_b * kFactorStride + rc] =
+              -(__half2float(LoadRo(s_ptr + idx)) * LoadRo(z_ptr + idx));
+          sums_s[load_b * kSumsStride + rc] = LoadRo(
+              addressing.block_sums + static_cast<size_t>(m0 + rc) * blocks +
+              b);
         }
       }
-      float term[kWarpRowGroups][kWarpColGroups][4];
+      __syncthreads();
+      const bool first_tile = b0 == 0;
+      const bool last_tile = b0 + tile_blocks == blocks;
 #pragma unroll
       for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+        const int r_lo = warp_row + rg * 16 + g;
+        const int r_hi = r_lo + 8;
 #pragma unroll
         for (int cg = 0; cg < kWarpColGroups; ++cg) {
-          term[rg][cg][0] = term[rg][cg][1] = 0.0f;
-          term[rg][cg][2] = term[rg][cg][3] = 0.0f;
-        }
-      }
-      for (int block = 0; block < blocks; ++block) {
-        float factor[kWarpColGroups][2];
-#pragma unroll
-        for (int cg = 0; cg < kWarpColGroups; ++cg) {
-#pragma unroll
-          for (int i = 0; i < 2; ++i) {
-            factor[cg][i] = -(__half2float(term_scales[cg][i][block]) *
-                              term_zero_points[cg][i][block]);
+          const int col = warp_col + cg * 8 + 2 * t;
+          float2* term_lo =
+              reinterpret_cast<float2*>(term_s + r_lo * kBlockCols + col);
+          float2* term_hi =
+              reinterpret_cast<float2*>(term_s + r_hi * kBlockCols + col);
+          float t0 = 0.0f;
+          float t1 = 0.0f;
+          float t2 = 0.0f;
+          float t3 = 0.0f;
+          if (!first_tile) {
+            const float2 prev_lo = *term_lo;
+            const float2 prev_hi = *term_hi;
+            t0 = prev_lo.x;
+            t1 = prev_lo.y;
+            t2 = prev_hi.x;
+            t3 = prev_hi.y;
+          }
+          for (int bl = 0; bl < tile_blocks; ++bl) {
+            const float2 f = *reinterpret_cast<const float2*>(
+                factor_s + bl * kFactorStride + col);
+            const float lo = sums_s[bl * kSumsStride + r_lo];
+            const float hi = sums_s[bl * kSumsStride + r_hi];
+            t0 = fmaf(lo, f.x, t0);
+            t1 = fmaf(lo, f.y, t1);
+            t2 = fmaf(hi, f.x, t2);
+            t3 = fmaf(hi, f.y, t3);
+          }
+          if (last_tile) {
+            acc[rg][cg][0] += t0;
+            acc[rg][cg][1] += t1;
+            acc[rg][cg][2] += t2;
+            acc[rg][cg][3] += t3;
+          } else {
+            *term_lo = make_float2(t0, t1);
+            *term_hi = make_float2(t2, t3);
           }
         }
-#pragma unroll
-        for (int rg = 0; rg < kWarpRowGroups; ++rg) {
-          const float lo = sums[static_cast<size_t>(rg * 16) * blocks + block];
-          const float hi =
-              sums[static_cast<size_t>(rg * 16 + 8) * blocks + block];
-#pragma unroll
-          for (int cg = 0; cg < kWarpColGroups; ++cg) {
-            term[rg][cg][0] = fmaf(lo, factor[cg][0], term[rg][cg][0]);
-            term[rg][cg][1] = fmaf(lo, factor[cg][1], term[rg][cg][1]);
-            term[rg][cg][2] = fmaf(hi, factor[cg][0], term[rg][cg][2]);
-            term[rg][cg][3] = fmaf(hi, factor[cg][1], term[rg][cg][3]);
-          }
-        }
       }
-#pragma unroll
-      for (int rg = 0; rg < kWarpRowGroups; ++rg) {
-#pragma unroll
-        for (int cg = 0; cg < kWarpColGroups; ++cg) {
-          acc[rg][cg][0] += term[rg][cg][0];
-          acc[rg][cg][1] += term[rg][cg][1];
-          acc[rg][cg][2] += term[rg][cg][2];
-          acc[rg][cg][3] += term[rg][cg][3];
-        }
-      }
+      __syncthreads();  // Done before next tile or gate_s reuses smem.
     }
   }
 
@@ -2404,7 +2429,7 @@ int ColumnTiles(const LiteRtNvidiaGemmShape& shape) {
 }
 
 template <bool kBlockwise, bool kGrouped, bool kGather, bool kAsync,
-          bool kAnyBlock = false>
+          bool kAnyBlock = false, bool kZeroPoints = false>
 cudaError_t LaunchDenseInt4GemmKernel(
     int device, dim3 grid, const __half* scaled,
     const GemmAddressing<kAnyBlock>& addressing, const float* row_scale,
@@ -2420,7 +2445,8 @@ cudaError_t LaunchDenseInt4GemmKernel(
     const bool swapped =
         cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     const cudaError_t status = cudaFuncSetAttribute(
-        Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync, kAnyBlock>,
+        Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync, kAnyBlock,
+                       kZeroPoints>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kSmem));
     if (swapped) {
@@ -2431,7 +2457,7 @@ cudaError_t LaunchDenseInt4GemmKernel(
       attribute_set[device].store(1, std::memory_order_release);
     }
   }
-  Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync, kAnyBlock>
+  Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync, kAnyBlock, kZeroPoints>
       <<<grid, kThreads, kSmem, stream>>>(scaled, addressing, row_scale,
                                           input_size, output_size, gate,
                                           output);
@@ -2483,11 +2509,23 @@ cudaError_t DispatchAnyBlockInt4Gemm(dim3 grid, const __half* scaled,
   bool use_async = false;
   status = AnyBlockGemmUsesAsyncPipeline(device, &use_async);
   if (status != cudaSuccess) return status;
+  if (addressing.gate_zero_points != nullptr) {
+    return use_async
+               ? LaunchDenseInt4GemmKernel<true, false, false, true, true,
+                                           true>(
+                     device, grid, scaled, addressing, row_scale, input_size,
+                     output_size, gate, output, stream)
+               : LaunchDenseInt4GemmKernel<true, false, false, false, true,
+                                           true>(
+                     device, grid, scaled, addressing, row_scale, input_size,
+                     output_size, gate, output, stream);
+  }
   return use_async
-             ? LaunchDenseInt4GemmKernel<true, false, false, true, true>(
+             ? LaunchDenseInt4GemmKernel<true, false, false, true, true, false>(
                    device, grid, scaled, addressing, row_scale, input_size,
                    output_size, gate, output, stream)
-             : LaunchDenseInt4GemmKernel<true, false, false, false, true>(
+             : LaunchDenseInt4GemmKernel<true, false, false, false, true,
+                                         false>(
                    device, grid, scaled, addressing, row_scale, input_size,
                    output_size, gate, output, stream);
 }
