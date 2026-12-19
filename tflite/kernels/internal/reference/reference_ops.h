@@ -656,33 +656,98 @@ inline TfLiteStatus ScatterNd(const RuntimeShape& indices_shape,
                               UpdatesT zero_point = UpdatesT()) {
   ruy::profiler::ScopeLabel label("ScatterNd");
 
-  int64_t n_slices = 1;
-  int64_t slice_size = 1;
-  const int outer_dims = indices_shape.DimensionsCount() - 1;
-  const int indices_nd = indices_shape.Dims(outer_dims);
+  const int indices_dims = indices_shape.DimensionsCount();
   const int updates_dims = updates_shape.DimensionsCount();
-  for (int i = 0; i < outer_dims; ++i) {
-    n_slices *= indices_shape.Dims(i);
+  const int output_dims = output_shape.DimensionsCount();
+  if (indices_dims < 1) {
+    return kTfLiteError;
   }
-  for (int i = outer_dims; i < updates_dims; ++i) {
-    slice_size *= updates_shape.Dims(i);
+  const int outer_dims = indices_dims - 1;
+  if (updates_dims < outer_dims) {
+    return kTfLiteError;
+  }
+  const int indices_nd = indices_shape.Dims(outer_dims);
+  if (indices_nd < 0 || indices_nd > output_dims) {
+    return kTfLiteError;
   }
 
-  int output_flat_size = output_shape.FlatSize();
-  int remain_flat_size = output_flat_size;
-  std::vector<int> dims_to_count(indices_nd, 0);
+  int64_t n_slices = 1;
+  int64_t slice_size = 1;
+  for (int i = 0; i < outer_dims; ++i) {
+    const int dim = indices_shape.Dims(i);
+    if (dim < 0 || updates_shape.Dims(i) != dim ||
+        (dim != 0 &&
+         n_slices > std::numeric_limits<int64_t>::max() / dim)) {
+      return kTfLiteError;
+    }
+    n_slices *= dim;
+  }
+  for (int i = outer_dims; i < updates_dims; ++i) {
+    const int dim = updates_shape.Dims(i);
+    if (dim < 0 ||
+        (dim != 0 &&
+         slice_size > std::numeric_limits<int>::max() / dim)) {
+      return kTfLiteError;
+    }
+    slice_size *= dim;
+  }
+
+  int64_t output_flat_size = 1;
+  for (int i = 0; i < output_dims; ++i) {
+    const int dim = output_shape.Dims(i);
+    if (dim < 0 ||
+        (dim != 0 &&
+         output_flat_size > (std::numeric_limits<int64_t>::max() / 2) / dim)) {
+      return kTfLiteError;
+    }
+    output_flat_size *= dim;
+  }
+  int64_t remain_flat_size = output_flat_size;
+  std::vector<int64_t> dims_to_count(indices_nd, 0);
   for (int i = 0; i < indices_nd; ++i) {
     const int dim = output_shape.Dims(i);
     dims_to_count[i] = (dim == 0) ? 0 : remain_flat_size / dim;
     remain_flat_size = dims_to_count[i];
   }
 
-  if (static_cast<int64_t>(n_slices) * slice_size > updates_shape.FlatSize()) {
+  int64_t updates_flat_size = 1;
+  for (int i = 0; i < updates_dims; ++i) {
+    const int dim = updates_shape.Dims(i);
+    if (dim < 0 ||
+        (dim != 0 &&
+         updates_flat_size > std::numeric_limits<int64_t>::max() / dim)) {
+      return kTfLiteError;
+    }
+    updates_flat_size *= dim;
+  }
+  if ((n_slices != 0 &&
+       slice_size > std::numeric_limits<int64_t>::max() / n_slices) ||
+      n_slices * slice_size != updates_flat_size) {
     return kTfLiteError;
   }
   // Elements that no update writes hold the real value zero. For quantized
   // tensors that is `zero_point`, which `updates` and `output` share.
-  std::fill_n(output_data, output_flat_size, zero_point);
+  if (output_flat_size > 0) {
+    if (output_data == nullptr ||
+        static_cast<uint64_t>(output_flat_size) >
+            std::numeric_limits<size_t>::max() / sizeof(UpdatesT)) {
+      return kTfLiteError;
+    }
+    std::fill_n(output_data, static_cast<size_t>(output_flat_size), zero_point);
+  }
+  if (n_slices == 0) {
+    return kTfLiteOk;
+  }
+  if ((indices_nd > 0 && indices_data == nullptr) ||
+      (slice_size > 0 && (updates_data == nullptr || output_data == nullptr))) {
+    return kTfLiteError;
+  }
+  if (slice_size > output_flat_size ||
+      slice_size > std::numeric_limits<int>::max() ||
+      (indices_nd > 0 &&
+       n_slices > std::numeric_limits<int64_t>::max() / indices_nd)) {
+    return kTfLiteError;
+  }
   for (int64_t i = 0; i < n_slices; ++i) {
     int64_t to_pos = 0;
     for (int j = 0; j < indices_nd; ++j) {

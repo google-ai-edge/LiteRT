@@ -2197,5 +2197,557 @@ void BM_StridedSlice_BatchedSpeechFeature_Optimized(benchmark::State& state) {
 }
 BENCHMARK(BM_StridedSlice_BatchedSpeechFeature_Optimized)->MinTime(0.01);
 
+#if GTEST_HAS_DEATH_TEST
+TYPED_TEST(StridedSliceOpTest, RejectsMismatchedIndexLengths) {
+  EXPECT_DEATH(
+      {
+        const std::vector<TypeParam> input_data =
+            CastVector<TypeParam>({1, 2, 3, 4});
+        StridedSliceOpModel<TypeParam> m({2, 2}, {2}, {2}, {1}, input_data,
+                                         {0, 0}, {1, 1}, {1}, 0, 0, 0, 0, 0,
+                                         /*constant_tensors=*/false);
+      },
+      "NumElements\\(op_context\\.begin\\) != "
+      "NumElements\\(op_context\\.strides\\)");
+}
+
+TYPED_TEST(StridedSliceOpTest, RejectsTooManyEffectiveDimensions) {
+  EXPECT_DEATH(
+      {
+        const std::vector<TypeParam> input_data = CastVector<TypeParam>({1});
+        StridedSliceOpModel<TypeParam> m(
+            {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            {1}, {1}, {1}, input_data, {0}, {1}, {1}, 0, 0, 0,
+            /*new_axis_mask=*/1, 0, /*constant_tensors=*/false);
+      },
+      "StridedSlice op only supports up to 31 effective dimensions");
+}
+#endif
+
+TEST(StridedSliceReferenceTest, OffsetModeEndForAxisGuardsNegativeAndEndMask) {
+  const RuntimeShape input_shape({4});
+
+  reference_ops::DynamicStridedSliceParams dyn_params;
+  dyn_params.start_indices = {0};
+  dyn_params.stop_indices = {-1};
+  dyn_params.strides = {1};
+  dyn_params.end_mask = 1;
+  dyn_params.offset = true;
+  EXPECT_EQ(reference_ops::EndForAxis(dyn_params, input_shape, /*axis=*/0,
+                                      /*start=*/0),
+            0);
+
+  dyn_params.stop_indices = {std::numeric_limits<int32_t>::max()};
+  dyn_params.end_mask = 0;
+  EXPECT_EQ(reference_ops::EndForAxis(dyn_params, input_shape, /*axis=*/0,
+                                      /*start=*/1),
+            4);
+
+  dyn_params.stop_indices = {2};
+  EXPECT_EQ(reference_ops::EndForAxis(dyn_params, input_shape, /*axis=*/0,
+                                      /*start=*/1),
+            3);
+
+  dyn_params.stop_indices = {-1};
+  dyn_params.end_mask = 1;
+  dyn_params.offset = false;
+  EXPECT_EQ(reference_ops::EndForAxis(dyn_params, input_shape, /*axis=*/0,
+                                      /*start=*/0),
+            4);
+
+  tflite::StridedSliceParams fixed_params{};
+  fixed_params.start_indices_count = 1;
+  fixed_params.start_indices[0] = 0;
+  fixed_params.stop_indices_count = 1;
+  fixed_params.stop_indices[0] = -1;
+  fixed_params.strides_count = 1;
+  fixed_params.strides[0] = 1;
+  fixed_params.end_mask = 1;
+  fixed_params.offset = true;
+  EXPECT_EQ(strided_slice::StridedSliceEndForAxis(fixed_params, input_shape,
+                                                  /*axis=*/0, /*start=*/0),
+            0);
+
+  fixed_params.stop_indices[0] = std::numeric_limits<int32_t>::max();
+  fixed_params.end_mask = 0;
+  EXPECT_EQ(strided_slice::StridedSliceEndForAxis(fixed_params, input_shape,
+                                                  /*axis=*/0, /*start=*/1),
+            4);
+}
+
+TEST(StridedSliceReferenceTest, HandlesZeroSizedInputAxisWithoutWriting) {
+  const RuntimeShape input_shape({0, 4});
+  const RuntimeShape output_shape({0, 4});
+  reference_ops::DynamicStridedSliceParams params;
+  params.start_indices = {0, 0};
+  params.stop_indices = {1, 4};
+  params.strides = {1, 1};
+  int32_t sentinel = 42;
+  SequentialTensorWriter<int32_t> writer(/*input=*/nullptr, &sentinel);
+  reference_ops::StridedSlice<int32_t>(params, input_shape, output_shape,
+                                       &writer);
+  EXPECT_EQ(sentinel, 42);
+}
+
+class DynamicEndOffsetStridedSliceOpModel : public SingleOpModel {
+ public:
+  DynamicEndOffsetStridedSliceOpModel(std::initializer_list<int> input_shape,
+                                      std::initializer_list<int> index_shape,
+                                      const std::vector<int>& strides_data) {
+    input_ = AddInput({TensorType_FLOAT32, input_shape});
+    begin_ = AddInput({TensorType_INT32, index_shape});
+    end_ = AddInput({TensorType_INT32, index_shape});
+    strides_ = AddConstInput(TensorType_INT32, strides_data, index_shape);
+    output_ = AddOutput(TensorType_FLOAT32);
+    SetBuiltinOp(BuiltinOperator_STRIDED_SLICE,
+                 BuiltinOptions_StridedSliceOptions,
+                 CreateStridedSliceOptions(builder_, /*begin_mask=*/0,
+                                           /*end_mask=*/0, /*ellipsis_mask=*/0,
+                                           /*new_axis_mask=*/0,
+                                           /*shrink_axis_mask=*/0,
+                                           /*offset=*/true)
+                     .Union());
+    BuildInterpreter({input_shape, index_shape, index_shape, {}},
+                     /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  void SetInput(const std::vector<float>& data) {
+    PopulateTensor<float>(input_, data);
+  }
+  void SetBegin(const std::vector<int>& data) {
+    PopulateTensor<int>(begin_, data);
+  }
+  void SetEnd(const std::vector<int>& data) {
+    PopulateTensor<int>(end_, data);
+  }
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+ private:
+  int input_;
+  int begin_;
+  int end_;
+  int strides_;
+  int output_;
+};
+
+TEST(StridedSliceReferenceTest, OffsetModeDefersDynamicEndWhenStridesConstant) {
+  DynamicEndOffsetStridedSliceOpModel m({4}, {1}, {1});
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+  m.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+  m.SetBegin({1});
+  m.SetEnd({2});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({2.0f, 3.0f}));
+}
+
+class ConfigurableOffsetStridedSliceOpModel : public SingleOpModel {
+ public:
+  ConfigurableOffsetStridedSliceOpModel(
+      std::initializer_list<int> input_shape,
+      std::initializer_list<int> index_shape,
+      const std::vector<int>& begin_data, const std::vector<int>& end_data,
+      const std::vector<int>& strides_data, int ellipsis_mask,
+      int new_axis_mask, bool offset, bool const_begin, bool const_end,
+      bool const_strides) {
+    input_ = AddInput({TensorType_FLOAT32, input_shape});
+    begin_ = const_begin
+                 ? AddConstInput(TensorType_INT32, begin_data, index_shape)
+                 : AddInput({TensorType_INT32, index_shape});
+    end_ = const_end ? AddConstInput(TensorType_INT32, end_data, index_shape)
+                     : AddInput({TensorType_INT32, index_shape});
+    strides_ = const_strides
+                   ? AddConstInput(TensorType_INT32, strides_data, index_shape)
+                   : AddInput({TensorType_INT32, index_shape});
+    output_ = AddOutput(TensorType_FLOAT32);
+    SetBuiltinOp(BuiltinOperator_STRIDED_SLICE,
+                 BuiltinOptions_StridedSliceOptions,
+                 CreateStridedSliceOptions(builder_, /*begin_mask=*/0,
+                                           /*end_mask=*/0, ellipsis_mask,
+                                           new_axis_mask,
+                                           /*shrink_axis_mask=*/0, offset)
+                     .Union());
+    BuildInterpreter({input_shape, const_begin ? std::vector<int>{}
+                                               : std::vector<int>(index_shape),
+                      const_end ? std::vector<int>{}
+                                : std::vector<int>(index_shape),
+                      const_strides ? std::vector<int>{}
+                                    : std::vector<int>(index_shape)},
+                     /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  void SetInput(const std::vector<float>& data) {
+    PopulateTensor<float>(input_, data);
+  }
+  void SetBegin(const std::vector<int>& data) {
+    PopulateTensor<int>(begin_, data);
+  }
+  void SetEnd(const std::vector<int>& data) {
+    PopulateTensor<int>(end_, data);
+  }
+  void SetStrides(const std::vector<int>& data) {
+    PopulateTensor<int>(strides_, data);
+  }
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+  TfLiteStatus AllocateWithNullBeginData() {
+    return AllocateWithNullTensor(begin_);
+  }
+  TfLiteStatus AllocateWithNullEndData() {
+    return AllocateWithNullTensor(end_);
+  }
+  TfLiteStatus AllocateWithNullStridesData() {
+    return AllocateWithNullTensor(strides_);
+  }
+  TfLiteStatus InvokeWithNullBeginData() {
+    return InvokeWithNullTensor(begin_);
+  }
+  TfLiteStatus InvokeWithNullEndData() { return InvokeWithNullTensor(end_); }
+  TfLiteStatus InvokeWithNullStridesData() {
+    return InvokeWithNullTensor(strides_);
+  }
+
+ private:
+  TfLiteStatus AllocateWithNullTensor(int tensor_idx) {
+    TfLiteTensor* t = interpreter_->tensor(tensor_idx);
+    char* saved_raw = t->data.raw;
+    t->data.raw = nullptr;
+    TfLiteStatus status = AllocateTensors();
+    t->data.raw = saved_raw;
+    return status;
+  }
+
+  TfLiteStatus InvokeWithNullTensor(int tensor_idx) {
+    TfLiteTensor* t = interpreter_->tensor(tensor_idx);
+    char* saved_raw = t->data.raw;
+    size_t saved_bytes = t->bytes;
+    t->data.raw = nullptr;
+    t->bytes = 0;
+    TfLiteStatus status = Invoke();
+    t->data.raw = saved_raw;
+    t->bytes = saved_bytes;
+    return status;
+  }
+
+  int input_;
+  int begin_;
+  int end_;
+  int strides_;
+  int output_;
+};
+
+TEST(StridedSliceReferenceTest,
+     OffsetModeRejectsNewAxisEllipsisAndInsufficientEndElements) {
+  // Effective rank 4 exceeds raw end storage (3 elements) with new_axis_mask.
+  ConfigurableOffsetStridedSliceOpModel const_end_new_axis(
+      {2, 2, 2}, {3}, {0, 0, 0}, {1, 1, 1}, {1, 1, 1}, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/1, /*offset=*/true, /*const_begin=*/false,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(const_end_new_axis.AllocateTensors(), kTfLiteError);
+
+  ConfigurableOffsetStridedSliceOpModel dyn_end_new_axis(
+      {2, 2, 2}, {3}, {0, 0, 0}, {1, 1, 1}, {1, 1, 1}, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/1, /*offset=*/true, /*const_begin=*/false,
+      /*const_end=*/false, /*const_strides=*/true);
+  EXPECT_EQ(dyn_end_new_axis.AllocateTensors(), kTfLiteError);
+
+  // Even when effective_dims == NumElements(end), new_axis_mask with offset=true
+  // would mismatch ResizeOutputTensor and BuildStridedSliceParams.
+  ConfigurableOffsetStridedSliceOpModel same_len_new_axis(
+      {4}, {2}, {0, 0}, {0, 2}, {1, 1}, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/1, /*offset=*/true, /*const_begin=*/false,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(same_len_new_axis.AllocateTensors(), kTfLiteError);
+
+  // Effective rank 3 exceeds raw end storage (2 elements) with ellipsis_mask.
+  ConfigurableOffsetStridedSliceOpModel ellipsis_offset(
+      {2, 2, 2}, {2}, {0, 0}, {1, 1}, {1, 1}, /*ellipsis_mask=*/1,
+      /*new_axis_mask=*/0, /*offset=*/true, /*const_begin=*/false,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(ellipsis_offset.AllocateTensors(), kTfLiteError);
+
+  // Without masks, input rank 3 still exceeds 1-element end tensor.
+  ConfigurableOffsetStridedSliceOpModel short_end_offset(
+      {2, 2, 2}, {1}, {0}, {1}, {1}, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/0, /*offset=*/true, /*const_begin=*/false,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(short_end_offset.AllocateTensors(), kTfLiteError);
+
+  // Benign control: offset=true with matching end elements and zero masks.
+  ConfigurableOffsetStridedSliceOpModel valid_offset(
+      {2, 2, 2}, {3}, {0, 0, 0}, {1, 2, 1}, {1, 1, 1}, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/0, /*offset=*/true, /*const_begin=*/false,
+      /*const_end=*/true, /*const_strides=*/true);
+  ASSERT_EQ(valid_offset.AllocateTensors(), kTfLiteOk);
+  valid_offset.SetInput({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f});
+  valid_offset.SetBegin({0, 0, 0});
+  ASSERT_EQ(valid_offset.Invoke(), kTfLiteOk);
+  EXPECT_THAT(valid_offset.GetOutputShape(), ElementsAreArray({1, 2, 1}));
+  EXPECT_THAT(valid_offset.GetOutput(), ElementsAreArray({1.0f, 3.0f}));
+}
+
+TEST(StridedSliceReferenceTest, RejectsNullIndexTensorData) {
+  ConfigurableOffsetStridedSliceOpModel prep_null_begin(
+      {4}, {1}, {0}, {2}, {1}, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+      /*offset=*/false, /*const_begin=*/true, /*const_end=*/true,
+      /*const_strides=*/true);
+  EXPECT_EQ(prep_null_begin.AllocateWithNullBeginData(), kTfLiteError);
+
+  ConfigurableOffsetStridedSliceOpModel prep_null_end(
+      {4}, {1}, {0}, {2}, {1}, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+      /*offset=*/true, /*const_begin=*/false, /*const_end=*/true,
+      /*const_strides=*/true);
+  EXPECT_EQ(prep_null_end.AllocateWithNullEndData(), kTfLiteError);
+
+  ConfigurableOffsetStridedSliceOpModel prep_null_strides(
+      {4}, {1}, {0}, {2}, {1}, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+      /*offset=*/true, /*const_begin=*/false, /*const_end=*/true,
+      /*const_strides=*/true);
+  EXPECT_EQ(prep_null_strides.AllocateWithNullStridesData(), kTfLiteError);
+
+  ConfigurableOffsetStridedSliceOpModel eval_null(
+      {4}, {1}, {0}, {2}, {1}, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+      /*offset=*/false, /*const_begin=*/false, /*const_end=*/false,
+      /*const_strides=*/false);
+  ASSERT_EQ(eval_null.AllocateTensors(), kTfLiteOk);
+  eval_null.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+  eval_null.SetBegin({0});
+  eval_null.SetEnd({2});
+  eval_null.SetStrides({1});
+  EXPECT_EQ(eval_null.InvokeWithNullBeginData(), kTfLiteError);
+  EXPECT_EQ(eval_null.InvokeWithNullEndData(), kTfLiteError);
+  EXPECT_EQ(eval_null.InvokeWithNullStridesData(), kTfLiteError);
+}
+
+class OptionalInputStridedSliceOpModel : public SingleOpModel {
+ public:
+  OptionalInputStridedSliceOpModel(bool omit_input, bool omit_begin,
+                                   bool omit_end, bool omit_strides) {
+    // Obtain the registered STRIDED_SLICE op via a valid SingleOpModel so
+    // converter-only UpdateOpVersion does not run on kTfLiteOptionalTensor
+    // input slot 0; then build the actual Interpreter graph with
+    // kTfLiteOptionalTensor in the requested slot(s).
+    AddInput({TensorType_FLOAT32, {4}});
+    AddConstInput(TensorType_INT32, {1}, {1});
+    AddConstInput(TensorType_INT32, {3}, {1});
+    AddConstInput(TensorType_INT32, {1}, {1});
+    AddOutput(TensorType_FLOAT32);
+    SetBuiltinOp(BuiltinOperator_STRIDED_SLICE,
+                 BuiltinOptions_StridedSliceOptions,
+                 CreateStridedSliceOptions(builder_, /*begin_mask=*/0,
+                                           /*end_mask=*/0, /*ellipsis_mask=*/0,
+                                           /*new_axis_mask=*/0,
+                                           /*shrink_axis_mask=*/0,
+                                           /*offset=*/false)
+                     .Union());
+    BuildInterpreter({{4}, {}, {}, {}}, /*num_threads=*/1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+    const TfLiteRegistration* reg =
+        resolver_->FindOp(BuiltinOperator_STRIDED_SLICE, /*version=*/1);
+    CHECK(reg != nullptr);
+
+    CHECK_EQ(test_interpreter_.AddTensors(5), kTfLiteOk);
+    CHECK_EQ(test_interpreter_.SetInputs({0}), kTfLiteOk);
+    CHECK_EQ(test_interpreter_.SetOutputs({4}), kTfLiteOk);
+    TfLiteQuantizationParams quant{};
+    CHECK_EQ(test_interpreter_.SetTensorParametersReadWrite(
+                 0, kTfLiteFloat32, "input", {4}, quant),
+             kTfLiteOk);
+    CHECK_EQ(test_interpreter_.SetTensorParametersReadOnly(
+                 1, kTfLiteInt32, "begin", {1}, quant,
+                 reinterpret_cast<const char*>(begin_data_),
+                 sizeof(begin_data_)),
+             kTfLiteOk);
+    CHECK_EQ(test_interpreter_.SetTensorParametersReadOnly(
+                 2, kTfLiteInt32, "end", {1}, quant,
+                 reinterpret_cast<const char*>(end_data_), sizeof(end_data_)),
+             kTfLiteOk);
+    CHECK_EQ(test_interpreter_.SetTensorParametersReadOnly(
+                 3, kTfLiteInt32, "strides", {1}, quant,
+                 reinterpret_cast<const char*>(strides_data_),
+                 sizeof(strides_data_)),
+             kTfLiteOk);
+    CHECK_EQ(test_interpreter_.SetTensorParametersReadWrite(
+                 4, kTfLiteFloat32, "output", {}, quant),
+             kTfLiteOk);
+
+    auto* params = static_cast<TfLiteStridedSliceParams*>(
+        std::calloc(1, sizeof(TfLiteStridedSliceParams)));
+    CHECK(params != nullptr);
+    const std::vector<int> node_inputs = {
+        omit_input ? kTfLiteOptionalTensor : 0,
+        omit_begin ? kTfLiteOptionalTensor : 1,
+        omit_end ? kTfLiteOptionalTensor : 2,
+        omit_strides ? kTfLiteOptionalTensor : 3,
+    };
+    CHECK_EQ(test_interpreter_.AddNodeWithParameters(
+                 node_inputs, {4}, /*init_data=*/nullptr, /*init_data_size=*/0,
+                 params, reg),
+             kTfLiteOk);
+  }
+
+  TfLiteStatus AllocateTensors() { return test_interpreter_.AllocateTensors(); }
+  TfLiteStatus Invoke() { return test_interpreter_.Invoke(); }
+
+  void SetInput(const std::vector<float>& data) {
+    float* ptr = test_interpreter_.typed_tensor<float>(0);
+    CHECK(ptr != nullptr);
+    std::memcpy(ptr, data.data(), data.size() * sizeof(float));
+  }
+
+  std::vector<float> GetOutput() {
+    const TfLiteTensor* out = test_interpreter_.tensor(4);
+    const float* ptr = test_interpreter_.typed_tensor<float>(4);
+    const int64_t n = NumElements(out);
+    return std::vector<float>(ptr, ptr + n);
+  }
+
+  std::vector<int> GetOutputShape() {
+    const TfLiteTensor* out = test_interpreter_.tensor(4);
+    return std::vector<int>(out->dims->data,
+                            out->dims->data + out->dims->size);
+  }
+
+ private:
+  int32_t begin_data_[1] = {1};
+  int32_t end_data_[1] = {3};
+  int32_t strides_data_[1] = {1};
+  Interpreter test_interpreter_;
+};
+
+TEST(StridedSliceReferenceTest, RejectsOptionalRequiredInputTensors) {
+  OptionalInputStridedSliceOpModel missing_input(
+      /*omit_input=*/true, /*omit_begin=*/false, /*omit_end=*/false,
+      /*omit_strides=*/false);
+  EXPECT_EQ(missing_input.AllocateTensors(), kTfLiteError);
+
+  OptionalInputStridedSliceOpModel missing_begin(
+      /*omit_input=*/false, /*omit_begin=*/true, /*omit_end=*/false,
+      /*omit_strides=*/false);
+  EXPECT_EQ(missing_begin.AllocateTensors(), kTfLiteError);
+
+  OptionalInputStridedSliceOpModel missing_end(
+      /*omit_input=*/false, /*omit_begin=*/false, /*omit_end=*/true,
+      /*omit_strides=*/false);
+  EXPECT_EQ(missing_end.AllocateTensors(), kTfLiteError);
+
+  OptionalInputStridedSliceOpModel missing_strides(
+      /*omit_input=*/false, /*omit_begin=*/false, /*omit_end=*/false,
+      /*omit_strides=*/true);
+  EXPECT_EQ(missing_strides.AllocateTensors(), kTfLiteError);
+
+  OptionalInputStridedSliceOpModel valid(
+      /*omit_input=*/false, /*omit_begin=*/false, /*omit_end=*/false,
+      /*omit_strides=*/false);
+  ASSERT_EQ(valid.AllocateTensors(), kTfLiteOk);
+  valid.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+  ASSERT_EQ(valid.Invoke(), kTfLiteOk);
+  EXPECT_THAT(valid.GetOutputShape(), ElementsAreArray({2}));
+  EXPECT_THAT(valid.GetOutput(), ElementsAreArray({2.0f, 3.0f}));
+}
+
+TEST(StridedSliceReferenceTest, RejectsInvalidEllipsisMask) {
+  // Empty 1D index tensors with ellipsis_mask bit beyond begin_count (0).
+  ConfigurableOffsetStridedSliceOpModel empty_idx_ellipsis(
+      {2, 2, 2}, {0}, {}, {}, {}, /*ellipsis_mask=*/2, /*new_axis_mask=*/0,
+      /*offset=*/false, /*const_begin=*/false, /*const_end=*/false,
+      /*const_strides=*/false);
+  const TfLiteStatus empty_status = empty_idx_ellipsis.AllocateTensors();
+  EXPECT_EQ(empty_status, kTfLiteError);
+  if (empty_status == kTfLiteOk) {
+    EXPECT_EQ(empty_idx_ellipsis.Invoke(), kTfLiteError);
+  }
+
+  // Non-empty index tensors with ellipsis_mask bit >= begin_count (< rank).
+  ConfigurableOffsetStridedSliceOpModel oob_ellipsis(
+      {2, 2, 2, 2, 2, 2}, {3}, {0, 0, 0}, {1, 1, 1}, {1, 1, 1},
+      /*ellipsis_mask=*/16, /*new_axis_mask=*/0, /*offset=*/false,
+      /*const_begin=*/true, /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(oob_ellipsis.AllocateTensors(), kTfLiteError);
+
+  // Multiple ellipsis_mask bits set within begin_count.
+  ConfigurableOffsetStridedSliceOpModel multi_ellipsis(
+      {2, 2, 2}, {3}, {0, 0, 0}, {1, 1, 1}, {1, 1, 1},
+      /*ellipsis_mask=*/(1 << 0) | (1 << 2), /*new_axis_mask=*/0,
+      /*offset=*/false, /*const_begin=*/true, /*const_end=*/true,
+      /*const_strides=*/true);
+  EXPECT_EQ(multi_ellipsis.AllocateTensors(), kTfLiteError);
+
+  // Negative ellipsis_mask (bit 31 set).
+  ConfigurableOffsetStridedSliceOpModel neg_ellipsis(
+      {2, 2}, {2}, {0, 0}, {1, 1}, {1, 1}, /*ellipsis_mask=*/-1,
+      /*new_axis_mask=*/0, /*offset=*/false, /*const_begin=*/true,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(neg_ellipsis.AllocateTensors(), kTfLiteError);
+
+  // Benign control: single in-range ellipsis_mask bit.
+  ConfigurableOffsetStridedSliceOpModel valid_ellipsis(
+      {2, 2, 2}, {2}, {0, 0}, {0, 1}, {1, 1}, /*ellipsis_mask=*/1,
+      /*new_axis_mask=*/0, /*offset=*/false, /*const_begin=*/true,
+      /*const_end=*/true, /*const_strides=*/true);
+  ASSERT_EQ(valid_ellipsis.AllocateTensors(), kTfLiteOk);
+  valid_ellipsis.SetInput({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f});
+  ASSERT_EQ(valid_ellipsis.Invoke(), kTfLiteOk);
+  EXPECT_THAT(valid_ellipsis.GetOutputShape(), ElementsAreArray({2, 2, 1}));
+  EXPECT_THAT(valid_ellipsis.GetOutput(),
+              ElementsAreArray({1.0f, 3.0f, 5.0f, 7.0f}));
+}
+
+TEST(StridedSliceReferenceTest, RejectsInvalidNewAxisMaskBeyondEffectiveDims) {
+  // Heap-backed 7D input shape (> RuntimeShape kMaxSmallSize=6) with a
+  // new_axis_mask bit at index 8 >= effective_dims (8).
+  ConfigurableOffsetStridedSliceOpModel high_new_axis(
+      {1, 1, 1, 1, 1, 1, 1}, {9}, {0, 0, 0, 0, 0, 0, 0, 0, 0},
+      {1, 1, 1, 1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1, 1, 1, 1},
+      /*ellipsis_mask=*/0, /*new_axis_mask=*/1 << 8, /*offset=*/false,
+      /*const_begin=*/true, /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(high_new_axis.AllocateTensors(), kTfLiteError);
+
+  // Multi-ellipsis combined with new_axis_mask on 7D input.
+  ConfigurableOffsetStridedSliceOpModel multi_ellipsis_new_axis(
+      {1, 1, 1, 1, 1, 1, 1}, {7}, {0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 1},
+      {1, 1, 1, 1, 1, 1, 1}, /*ellipsis_mask=*/(1 << 0) | (1 << 7),
+      /*new_axis_mask=*/1 << 6, /*offset=*/false, /*const_begin=*/true,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(multi_ellipsis_new_axis.AllocateTensors(), kTfLiteError);
+
+  // 0D scalar input with ellipsis_mask=1 and new_axis_mask=2.
+  ConfigurableOffsetStridedSliceOpModel scalar_ellipsis_new_axis(
+      {}, {2}, {0, 0}, {1, 1}, {1, 1}, /*ellipsis_mask=*/1,
+      /*new_axis_mask=*/2, /*offset=*/false, /*const_begin=*/true,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(scalar_ellipsis_new_axis.AllocateTensors(), kTfLiteError);
+
+  // new_axis_mask bit >= begin_count and < effective_dims.
+  ConfigurableOffsetStridedSliceOpModel oob_new_axis_bit(
+      {2, 2, 2}, {1}, {0}, {1}, {1}, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/1 << 2, /*offset=*/false, /*const_begin=*/true,
+      /*const_end=*/true, /*const_strides=*/true);
+  EXPECT_EQ(oob_new_axis_bit.AllocateTensors(), kTfLiteError);
+
+  // Benign control: ellipsis_mask=1 with in-range new_axis_mask=2.
+  ConfigurableOffsetStridedSliceOpModel valid_ellipsis_new_axis(
+      {2, 2, 2}, {2}, {0, 0}, {0, 0}, {1, 1}, /*ellipsis_mask=*/1,
+      /*new_axis_mask=*/2, /*offset=*/false, /*const_begin=*/true,
+      /*const_end=*/true, /*const_strides=*/true);
+  ASSERT_EQ(valid_ellipsis_new_axis.AllocateTensors(), kTfLiteOk);
+  valid_ellipsis_new_axis.SetInput(
+      {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f});
+  ASSERT_EQ(valid_ellipsis_new_axis.Invoke(), kTfLiteOk);
+  EXPECT_THAT(valid_ellipsis_new_axis.GetOutputShape(),
+              ElementsAreArray({2, 2, 2, 1}));
+  EXPECT_THAT(valid_ellipsis_new_axis.GetOutput(),
+              ElementsAreArray({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f}));
+}
+
 }  // namespace
 }  // namespace tflite

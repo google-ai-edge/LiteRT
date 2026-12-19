@@ -104,6 +104,158 @@ class PrepareOnlySplitVOpModel : public SingleOpModel {
                      /*allocate_and_delegate=*/false);
   }
 
+  PrepareOnlySplitVOpModel(const TensorData& axis_tensor, int num_splits) {
+    input_ = AddInput({TensorType_FLOAT32, {4}});
+    size_splits_ = AddInput({TensorType_INT32, {num_splits}});
+    axis_ = AddInput(axis_tensor);
+    for (int i = 0; i < num_splits; ++i) {
+      AddOutput(TensorType_FLOAT32);
+    }
+    SetBuiltinOp(BuiltinOperator_SPLIT_V, BuiltinOptions_SplitVOptions,
+                 CreateSplitVOptions(builder_, num_splits).Union());
+    BuildInterpreter(
+        {GetShape(input_), GetShape(size_splits_), GetShape(axis_)},
+        /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+        /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
+  }
+
+  PrepareOnlySplitVOpModel(const std::vector<int>& input_shape,
+                           const std::vector<int64_t>& const_int64_splits,
+                           int axis) {
+    const int num_splits = static_cast<int>(const_int64_splits.size());
+    input_ = AddInput({TensorType_FLOAT32, input_shape});
+    size_splits_ =
+        AddConstInput(TensorType_INT64, const_int64_splits, {num_splits});
+    axis_ = AddConstInput(TensorType_INT32, {axis}, {1});
+    for (int i = 0; i < num_splits; ++i) {
+      AddOutput(TensorType_FLOAT32);
+    }
+    SetBuiltinOp(BuiltinOperator_SPLIT_V, BuiltinOptions_SplitVOptions,
+                 CreateSplitVOptions(builder_, num_splits).Union());
+    BuildInterpreter({GetShape(input_), {}, {}}, /*num_threads=*/1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  TfLiteStatus AllocateWithNullAxisData() {
+    return AllocateWithNullTensor(axis_);
+  }
+
+  TfLiteStatus AllocateWithNullSizeSplitsData() {
+    return AllocateWithNullTensor(size_splits_);
+  }
+
+  TfLiteStatus InvokeWithNullAxisData() {
+    return InvokeWithNullTensor(axis_);
+  }
+
+  struct OptionalInputTag {};
+
+  PrepareOnlySplitVOpModel(OptionalInputTag, bool omit_input,
+                           bool omit_size_splits, bool omit_axis) {
+    input_ = omit_input ? AddNullInput() : AddInput({TensorType_FLOAT32, {4}});
+    size_splits_ = omit_size_splits
+                       ? AddNullInput()
+                       : AddConstInput(TensorType_INT32, {2, 2}, {2});
+    axis_ = omit_axis ? AddNullInput()
+                      : AddConstInput(TensorType_INT32, {0}, {1});
+    for (int i = 0; i < 2; ++i) {
+      AddOutput(TensorType_FLOAT32);
+    }
+    SetBuiltinOp(BuiltinOperator_SPLIT_V, BuiltinOptions_SplitVOptions,
+                 CreateSplitVOptions(builder_, /*num_splits=*/2).Union());
+    BuildInterpreter(
+        {omit_input ? std::vector<int>{} : std::vector<int>{4}, {}, {}},
+        /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+        /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
+  }
+
+  TfLiteStatus InvokeWithNullSizeSplitsData() {
+    return InvokeWithNullTensor(size_splits_);
+  }
+
+  TfLiteStatus InvokeWithEmptyAxisShape() {
+    TfLiteTensor* t = interpreter_->tensor(axis_);
+    int saved_dim = t->dims->data[0];
+    t->dims->data[0] = 0;
+    TfLiteStatus status = Invoke();
+    t->dims->data[0] = saved_dim;
+    return status;
+  }
+
+  TfLiteStatus InvokeWithShortSizeSplitsShape() {
+    TfLiteTensor* t = interpreter_->tensor(size_splits_);
+    int saved_dim = t->dims->data[0];
+    t->dims->data[0] = 1;
+    TfLiteStatus status = Invoke();
+    t->dims->data[0] = saved_dim;
+    return status;
+  }
+
+ private:
+  TfLiteStatus AllocateWithNullTensor(int tensor_idx) {
+    TfLiteTensor* t = interpreter_->tensor(tensor_idx);
+    char* saved_raw = t->data.raw;
+    t->data.raw = nullptr;
+    TfLiteStatus status = AllocateTensors();
+    t->data.raw = saved_raw;
+    return status;
+  }
+
+  TfLiteStatus InvokeWithNullTensor(int tensor_idx) {
+    TfLiteTensor* t = interpreter_->tensor(tensor_idx);
+    char* saved_raw = t->data.raw;
+    size_t saved_bytes = t->bytes;
+    t->data.raw = nullptr;
+    t->bytes = 0;
+    TfLiteStatus status = Invoke();
+    t->data.raw = saved_raw;
+    t->bytes = saved_bytes;
+    return status;
+  }
+
+  int input_;
+  int size_splits_;
+  int axis_;
+};
+
+class Int64SplitsSplitVOpModel : public SingleOpModel {
+ public:
+  Int64SplitsSplitVOpModel(std::initializer_list<int> input_shape,
+                           int num_splits) {
+    input_ = AddInput({TensorType_FLOAT32, input_shape});
+    size_splits_ = AddInput({TensorType_INT64, {num_splits}});
+    axis_ = AddInput({TensorType_INT32, {1}});
+    for (int i = 0; i < num_splits; ++i) {
+      AddOutput(TensorType_FLOAT32);
+    }
+    SetBuiltinOp(BuiltinOperator_SPLIT_V, BuiltinOptions_SplitVOptions,
+                 CreateSplitVOptions(builder_, num_splits).Union());
+    BuildInterpreter(
+        {GetShape(input_), GetShape(size_splits_), GetShape(axis_)});
+  }
+
+  void SetInput(std::initializer_list<float> data) {
+    PopulateTensor<float>(input_, data);
+  }
+  void SetSizeSplits(std::initializer_list<int64_t> data) {
+    PopulateTensor<int64_t>(size_splits_, data);
+  }
+  void SetAxis(int axis) { PopulateTensor<int>(axis_, {axis}); }
+
+  TfLiteStatus InvokeWithNullSizeSplitsData() {
+    TfLiteTensor* t = interpreter_->tensor(size_splits_);
+    char* saved_raw = t->data.raw;
+    size_t saved_bytes = t->bytes;
+    t->data.raw = nullptr;
+    t->bytes = 0;
+    TfLiteStatus status = Invoke();
+    t->data.raw = saved_raw;
+    t->bytes = saved_bytes;
+    return status;
+  }
+
  private:
   int input_;
   int size_splits_;
@@ -122,6 +274,107 @@ TEST(SplitVAxisRangeTest, RejectsAxisOutsideInt16Range) {
   dynamic_axis_model.SetSizeSplits({1});
   dynamic_axis_model.SetAxis(/*axis=*/-1);
   EXPECT_EQ(dynamic_axis_model.Invoke(), kTfLiteError);
+}
+
+TEST(SplitVAxisRangeTest, RejectsNegativeSizeSplits) {
+  Int64SplitsSplitVOpModel m({4}, /*num_splits=*/3);
+  m.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+  m.SetSizeSplits({int64_t{1} << 32, -(int64_t{1} << 32), 4});
+  m.SetAxis(/*axis=*/0);
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+}
+
+TEST(SplitVAxisRangeTest, RejectsInt64SizeSplitsOverflow) {
+  Int64SplitsSplitVOpModel m({4}, /*num_splits=*/4);
+  m.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+  m.SetSizeSplits({(int64_t{1} << 62) + 2, int64_t{1} << 62, int64_t{1} << 62,
+                   (int64_t{1} << 62) + 2});
+  m.SetAxis(/*axis=*/0);
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+}
+
+TEST(SplitVAxisRangeTest, RejectsNonInt32OrNonScalarAxisAndZeroSplits) {
+  PrepareOnlySplitVOpModel int8_axis_model(TensorData{TensorType_INT8, {1}},
+                                           /*num_splits=*/2);
+  EXPECT_EQ(int8_axis_model.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel multi_elem_axis_model(
+      TensorData{TensorType_INT32, {2}}, /*num_splits=*/2);
+  EXPECT_EQ(multi_elem_axis_model.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel empty_axis_model(TensorData{TensorType_INT32, {0}},
+                                            /*num_splits=*/2);
+  EXPECT_EQ(empty_axis_model.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel zero_splits_model(TensorData{TensorType_INT32, {1}},
+                                             /*num_splits=*/0);
+  EXPECT_EQ(zero_splits_model.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel scalar_axis_model(TensorData{TensorType_INT32, {}},
+                                             /*num_splits=*/2);
+  EXPECT_EQ(scalar_axis_model.AllocateTensors(), kTfLiteOk);
+}
+
+TEST(SplitVAxisRangeTest, RejectsNullAxisAndSizeSplitsData) {
+  PrepareOnlySplitVOpModel const_prepare_axis_null({1}, /*axis=*/0);
+  EXPECT_EQ(const_prepare_axis_null.AllocateWithNullAxisData(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel const_prepare_int32_splits_null({1}, /*axis=*/0);
+  EXPECT_EQ(const_prepare_int32_splits_null.AllocateWithNullSizeSplitsData(),
+            kTfLiteError);
+
+  PrepareOnlySplitVOpModel const_prepare_int64_splits_null({4}, {2, 2},
+                                                           /*axis=*/0);
+  EXPECT_EQ(const_prepare_int64_splits_null.AllocateWithNullSizeSplitsData(),
+            kTfLiteError);
+
+  PrepareOnlySplitVOpModel dyn_axis_null(TensorData{TensorType_INT32, {1}},
+                                         /*num_splits=*/2);
+  ASSERT_EQ(dyn_axis_null.AllocateTensors(), kTfLiteOk);
+  EXPECT_EQ(dyn_axis_null.InvokeWithNullAxisData(), kTfLiteError);
+
+  Int64SplitsSplitVOpModel dyn_int64_splits_null({4}, /*num_splits=*/2);
+  dyn_int64_splits_null.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+  dyn_int64_splits_null.SetAxis(/*axis=*/0);
+  EXPECT_EQ(dyn_int64_splits_null.InvokeWithNullSizeSplitsData(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel const_eval_axis_null({1}, /*axis=*/0);
+  ASSERT_EQ(const_eval_axis_null.AllocateTensors(), kTfLiteOk);
+  EXPECT_EQ(const_eval_axis_null.InvokeWithNullAxisData(), kTfLiteError);
+}
+
+TEST(SplitVAxisRangeTest,
+     RejectsOptionalRequiredInputsAndDynamicShapeMismatch) {
+  PrepareOnlySplitVOpModel missing_input(
+      PrepareOnlySplitVOpModel::OptionalInputTag{}, /*omit_input=*/true,
+      /*omit_size_splits=*/false, /*omit_axis=*/false);
+  EXPECT_EQ(missing_input.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel missing_splits(
+      PrepareOnlySplitVOpModel::OptionalInputTag{}, /*omit_input=*/false,
+      /*omit_size_splits=*/true, /*omit_axis=*/false);
+  EXPECT_EQ(missing_splits.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel missing_axis(
+      PrepareOnlySplitVOpModel::OptionalInputTag{}, /*omit_input=*/false,
+      /*omit_size_splits=*/false, /*omit_axis=*/true);
+  EXPECT_EQ(missing_axis.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel valid(PrepareOnlySplitVOpModel::OptionalInputTag{},
+                                 /*omit_input=*/false,
+                                 /*omit_size_splits=*/false,
+                                 /*omit_axis=*/false);
+  EXPECT_EQ(valid.AllocateTensors(), kTfLiteOk);
+
+  PrepareOnlySplitVOpModel dyn_empty_axis(TensorData{TensorType_INT32, {1}},
+                                          /*num_splits=*/2);
+  ASSERT_EQ(dyn_empty_axis.AllocateTensors(), kTfLiteOk);
+  EXPECT_EQ(dyn_empty_axis.InvokeWithEmptyAxisShape(), kTfLiteError);
+
+  PrepareOnlySplitVOpModel dyn_short_splits(TensorData{TensorType_INT32, {1}},
+                                            /*num_splits=*/2);
+  ASSERT_EQ(dyn_short_splits.AllocateTensors(), kTfLiteOk);
+  EXPECT_EQ(dyn_short_splits.InvokeWithShortSizeSplitsShape(), kTfLiteError);
 }
 
 template <typename T>
