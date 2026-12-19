@@ -1432,6 +1432,36 @@ cc_test(
     ],
 )
 
+# The segments the builder lays out, filled on the device by the dispatch
+# library's weight memory.
+cc_test(
+    name = "weight_store_builder_gpu_test",
+    srcs = ["weight_store_builder_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "no_oss",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":weight_store_builder",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:cuda_vmm",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/dispatch:weight_store",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
 # The lines of the compile log that count, per signature, the ops of the kinds
 # that share an op code with others (a composite name, a custom code).
 cc_library(
