@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
@@ -32,6 +33,7 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
@@ -66,6 +68,64 @@ constexpr bool kAttachResidencySetByDefault = true;
 #else
 constexpr bool kAttachResidencySetByDefault = false;
 #endif
+
+// Share of `MTLDevice.recommendedMaxWorkingSetSize` that a residency set may take, in percent. The
+// rest is headroom for GPU memory that is allocated after the last budget check. What is allocated
+// outside the set by then (KV caches, activations, other delegates) is covered by the check of the
+// device-wide allocated size.
+//
+// The share is larger on macOS, where the weights and state of an LLM that is made for Macs with
+// 16 GB take up to 88% of the working set of such a Mac. It has only been measured on macOS, so
+// other Apple platforms keep the share that they had.
+#if TARGET_OS_OSX
+constexpr uint64_t kResidencySetBudgetPercent = 90;
+#else
+constexpr uint64_t kResidencySetBudgetPercent = 85;
+#endif
+
+constexpr uint64_t kBytesPerMiB = 1024 * 1024;
+
+// Returns `bytes` in MiB, rounded up.
+uint64_t ToMiBRoundedUp(uint64_t bytes) {
+  return bytes / kBytesPerMiB + (bytes % kBytesPerMiB != 0 ? 1 : 0);
+}
+
+// Returns what to log when a residency set is given up because it is over its budget: which limit
+// was exceeded, what that means for the speed of inference, and what can bring residency back.
+//
+// `set_bytes` is the size that the set would have, `set_budget_bytes` its limit,
+// `device_allocated_bytes` what is allocated on the device, and `recommended_max_bytes` the
+// recommended working set of the device, which is the limit of `device_allocated_bytes`.
+//
+// The message names no size that would be enough. The budget is checked while a model loads and
+// binds its buffers, so the set and the allocation of the device are both still growing.
+std::string ResidencyBudgetExceededMessage(uint64_t set_bytes, uint64_t set_budget_bytes,
+                                           uint64_t device_allocated_bytes,
+                                           uint64_t recommended_max_bytes) {
+#if TARGET_OS_OSX
+  constexpr absl::string_view kLargerWorkingSet =
+      ", or a larger working set (sysctl iogpu.wired_limit_mb)";
+#else
+  constexpr absl::string_view kLargerWorkingSet = "";
+#endif
+  // What exceeds a limit is rounded up and the limit is rounded down, so that the two numbers
+  // differ in the message whenever they differ in bytes.
+  const std::string exceeded =
+      set_bytes > set_budget_bytes
+          ? absl::StrCat("Metal residency set disabled: its ", ToMiBRoundedUp(set_bytes),
+                         " MiB are over the limit of ", set_budget_bytes / kBytesPerMiB, " MiB (",
+                         kResidencySetBudgetPercent, "% of the recommended working set of ",
+                         recommended_max_bytes / kBytesPerMiB, " MiB).")
+          : absl::StrCat("Metal residency set of ", ToMiBRoundedUp(set_bytes),
+                         " MiB disabled: the ", ToMiBRoundedUp(device_allocated_bytes),
+                         " MiB allocated on the GPU are over the recommended working set of ",
+                         recommended_max_bytes / kBytesPerMiB, " MiB.");
+  return absl::StrCat(exceeded,
+                      " The memory of the set is not kept resident: under memory pressure the "
+                      "system pages it out, and inference can become many times slower. Residency "
+                      "needs less GPU memory, for example a smaller context size of an LLM",
+                      kLargerWorkingSet, ".");
+}
 
 API_AVAILABLE(macos(15.0), ios(18.0))
 uint64_t SumResidencyAllocationsSize(id<MTLResidencySet> residency_set) {
@@ -898,30 +958,25 @@ bool GpuBackendMetal::CheckResidencyBudgetLocked(uint64_t candidate_set_bytes,
   if (residency_set_ == nil) return false;
   const uint64_t recommended_max = GetRecommendedMaxWorkingSetSizeLocked();
   const uint64_t device_allocated = GetCurrentAllocatedSizeLocked();
-  // Reserve 15% headroom below Metal's recommendedMaxWorkingSetSize so
-  // residency pinning does not oversubscribe UMA or trigger macOS 15+
-  // IOGPU teardown stalls on 16-24 GB Macs. Also guard total device-wide
-  // allocations so multi-delegate/multimodal pipelines and large intermediate
+  // Keep headroom below Metal's recommendedMaxWorkingSetSize so residency pinning does not
+  // oversubscribe UMA or trigger macOS 15+ IOGPU teardown stalls on 16-24 GB Macs. Also guard
+  // total device-wide allocations so multi-delegate/multimodal pipelines and large intermediate
   // buffers do not oversubscribe the working set.
-  constexpr uint64_t kBudgetNumerator = 85;
-  constexpr uint64_t kBudgetDenominator = 100;
-  const uint64_t safe_budget = (recommended_max / kBudgetDenominator) * kBudgetNumerator;
+  const uint64_t safe_budget = (recommended_max / 100) * kResidencySetBudgetPercent;
   if (recommended_max > 0 &&
       (candidate_set_bytes > safe_budget || device_allocated > recommended_max)) {
-    ABSL_LOG(WARNING) << "Metal Residency Set exceeds safe working-set budget: set="
-                      << candidate_set_bytes / (1024 * 1024) << " MiB (limit "
-                      << safe_budget / (1024 * 1024) << " MiB, 85% of "
-                      << recommended_max / (1024 * 1024) << " MiB), device currentAllocatedSize="
-                      << device_allocated / (1024 * 1024)
-                      << " MiB. Disabling residency pinning to prevent UMA thrashing.";
+    // An error and not a warning, although inference goes on: without residency it can be too
+    // slow to use, and tools that only show errors still have to tell their users why.
+    ABSL_LOG(ERROR) << ResidencyBudgetExceededMessage(candidate_set_bytes, safe_budget,
+                                                      device_allocated, recommended_max);
     DisableResidencyForBudgetLocked();
     return false;
   }
   if (log_when_within_budget && candidate_set_bytes > 0) {
-    ABSL_LOG(INFO) << "Metal Residency Set committed: " << candidate_set_bytes / (1024 * 1024)
-                   << " MiB (budget " << safe_budget / (1024 * 1024)
-                   << " MiB, recommendedMaxWorkingSetSize=" << recommended_max / (1024 * 1024)
-                   << " MiB, currentAllocatedSize=" << device_allocated / (1024 * 1024) << " MiB).";
+    ABSL_LOG(INFO) << "Metal Residency Set committed: " << candidate_set_bytes / kBytesPerMiB
+                   << " MiB (budget " << safe_budget / kBytesPerMiB
+                   << " MiB, recommendedMaxWorkingSetSize=" << recommended_max / kBytesPerMiB
+                   << " MiB, currentAllocatedSize=" << device_allocated / kBytesPerMiB << " MiB).";
   }
   return true;
 }

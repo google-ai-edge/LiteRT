@@ -224,9 +224,10 @@ class GpuBackendMetal : public GpuBackend {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
   uint64_t GetCurrentAllocatedSizeLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
-  // Checks `candidate_set_bytes` against 85% of `recommendedMaxWorkingSetSize`
-  // and total device `currentAllocatedSize` against
-  // `recommendedMaxWorkingSetSize`. If exceeded, calls
+  // Checks `candidate_set_bytes` against the share of
+  // `recommendedMaxWorkingSetSize` that a residency set may take and total
+  // device `currentAllocatedSize` against `recommendedMaxWorkingSetSize`. If
+  // exceeded, logs what was exceeded and what can bring residency back, calls
   // `DisableResidencyForBudgetLocked()` and returns false (caller must call
   // `StopHeartbeat()` after releasing `residency_mutex_`).
   API_AVAILABLE(macos(15.0), ios(18.0))
