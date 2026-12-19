@@ -44,6 +44,7 @@
 #define BSTORM_COMPILER_GRAPH_H_
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "bstm/compiler/bstorm_compiler_bstm_offline.h"
@@ -76,6 +77,8 @@ class bstorm_LiteRt_compiler_graph {
       bool bstm_compress = true);
 
  private:
+  // Returns the graph-local blob id of a tensor, assigning one on first use.
+  int blob_id(LiteRtTensor tensor);
   bstorm_result operation_convert(struct bstorm_Operation& operation,
                                   LiteRtOp op);
 
@@ -89,5 +92,7 @@ class bstorm_LiteRt_compiler_graph {
   LiteRtSubgraph subgraph_ = nullptr;
   struct bstorm_Graph* bstorm_graph_ = nullptr;
   unsigned org_blobs_count_ = 0;
+  std::unordered_map<LiteRtTensor, int> blob_ids_;
+  std::unordered_map<LiteRtTensor, std::vector<uint8_t>> expanded_weights_;
 };
 #endif /* #ifndef BSTORM_COMPILER_GRAPH_H_ */
