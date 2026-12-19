@@ -36,6 +36,22 @@ struct TensorRtWeightLocation {
   uint64_t offset = 0;   // of the weights in the segment
 };
 
+// One constant buffer of a launch and how its reader takes it.
+struct TensorRtWeightMember {
+  absl::Span<const uint8_t> bytes;
+  // The member starts at a multiple of this many bytes in the segment, and
+  // so in device memory: 1 for packed weights, 2 for FP16 scales, 4 for FP32
+  // zero points.
+  uint32_t alignment = 1;
+};
+
+// Where the plugin of one launch reads each of its members.
+struct TensorRtWeightPlacement {
+  uint32_t segment = 0;  // index into TensorRtWeightStoreBuilder::segments()
+  // Of the members in the segment, in their order.
+  std::vector<uint64_t> offsets;
+};
+
 // Lays out the packed plugin weights of the partitions of one model as
 // segments made of pieces of the model file, so that the TensorRT plans can
 // be built without the weights and the engines can share them on the device
@@ -43,7 +59,10 @@ struct TensorRtWeightLocation {
 //
 // The weights of a launch are the concatenation of constant buffers of the
 // model ("members"), which must be views of the memory-mapped model file
-// that still hold what the file holds.
+// that still hold what the file holds. A member that is read as a wider type
+// than bytes can ask for a start at a multiple of that type's size
+// (AddAligned): bytes of padding then precede it where the members before it
+// do not end on one.
 // Launches with the same members get the same location, whichever partition
 // asks: the partitions of one model read the same segments wherever they use
 // the same weights. A partition's segments are final once EndPartition() has
@@ -102,6 +121,17 @@ class TensorRtWeightStoreBuilder {
   // weights in the plan.
   Expected<TensorRtWeightLocation> Add(
       absl::Span<const absl::Span<const uint8_t>> members);
+
+  // Add() for a launch with members that need an alignment, which gets the
+  // offset of each member: the first member starts the launch, and each
+  // later one starts at the first multiple of its alignment behind the
+  // member before it. Members whose sizes are multiples of their alignment,
+  // as arrays of their type are, follow each other without padding when they
+  // have the same alignment. With every alignment 1 this is Add().
+  // kLiteRtStatusErrorInvalidArgument for an alignment that is not a power
+  // of two or is above kEntryAlignment.
+  Expected<TensorRtWeightPlacement> AddAligned(
+      absl::Span<const TensorRtWeightMember> members);
 
   // Closes the segment that is being filled.
   void EndPartition();
@@ -187,8 +217,9 @@ class TensorRtWeightStoreBuilder {
   // The segment being filled and its fill, if any.
   bool has_open_segment_ = false;
   uint64_t fill_ = 0;
-  // Launches by their members' (source offset, size).
-  std::map<std::vector<std::pair<uint64_t, uint64_t>>, TensorRtWeightLocation>
+  // Launches by their members' (source offset, size, offset in the launch).
+  std::map<std::vector<std::tuple<uint64_t, uint64_t, uint64_t>>,
+           TensorRtWeightLocation>
       locations_;
 
   bool share_identical_content_ = true;

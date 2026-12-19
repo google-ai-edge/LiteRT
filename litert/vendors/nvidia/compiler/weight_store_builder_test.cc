@@ -863,7 +863,10 @@ TEST_F(WeightStoreContentTest, LeavesAStoreWithoutRepeatedContentAsItWas) {
       TensorRtWeightStoreBuilder::Create(path_, kGranule, kSegmentBytes);
   auto keeps =
       TensorRtWeightStoreBuilder::Create(path_, kGranule, kSegmentBytes);
-  ASSERT_TRUE(shares.HasValue() && keeps.HasValue());
+  // Through AddAligned(), with members that need no alignment.
+  auto aligns =
+      TensorRtWeightStoreBuilder::Create(path_, kGranule, kSegmentBytes);
+  ASSERT_TRUE(shares.HasValue() && keeps.HasValue() && aligns.HasValue());
   (*keeps)->set_share_identical_content(false);
   StoreByPlace before(**shares, kSegmentBytes);
 
@@ -893,31 +896,44 @@ TEST_F(WeightStoreContentTest, LeavesAStoreWithoutRepeatedContentAsItWas) {
       launches.push_back(std::move(members));
     }
     std::vector<absl::Span<const uint8_t>> views;
+    std::vector<TensorRtWeightMember> unaligned;
     for (const auto& [offset, size] : launches.back()) {
       views.push_back(View(offset, size));
+      unaligned.push_back({View(offset, size), 1});
     }
     const TensorRtWeightLocation expected = before.Add(launches.back());
     auto shared = (*shares)->Add(views);
     auto kept = (*keeps)->Add(views);
-    ASSERT_TRUE(shared.HasValue() && kept.HasValue()) << "launch " << i;
+    auto aligned = (*aligns)->AddAligned(unaligned);
+    ASSERT_TRUE(shared.HasValue() && kept.HasValue() && aligned.HasValue())
+        << "launch " << i;
     ASSERT_EQ(shared->segment, expected.segment) << "launch " << i;
     ASSERT_EQ(shared->offset, expected.offset) << "launch " << i;
     ASSERT_EQ(kept->segment, expected.segment) << "launch " << i;
     ASSERT_EQ(kept->offset, expected.offset) << "launch " << i;
+    ASSERT_EQ(aligned->segment, expected.segment) << "launch " << i;
+    ASSERT_EQ(aligned->offsets.size(), views.size());
+    uint64_t member_offset = expected.offset;
+    for (size_t m = 0; m < views.size(); ++m) {
+      ASSERT_EQ(aligned->offsets[m], member_offset) << "launch " << i;
+      member_offset += views[m].size();
+    }
     if (random(20) == 0) {
       before.EndPartition();
       (*shares)->EndPartition();
       (*keeps)->EndPartition();
+      (*aligns)->EndPartition();
     }
   }
   before.EndPartition();
   (*shares)->EndPartition();
   (*keeps)->EndPartition();
+  (*aligns)->EndPartition();
   EXPECT_EQ((*shares)->content_stats().shared_members, 0u);
   EXPECT_GT((*shares)->content_stats().members, 300u);
 
   ASSERT_GT(before.segments().size(), 10u);
-  for (const auto* store : {shares->get(), keeps->get()}) {
+  for (const auto* store : {shares->get(), keeps->get(), aligns->get()}) {
     ASSERT_EQ(store->segments().size(), before.segments().size());
     for (size_t s = 0; s < before.segments().size(); ++s) {
       SCOPED_TRACE(s);
@@ -936,6 +952,166 @@ TEST_F(WeightStoreContentTest, LeavesAStoreWithoutRepeatedContentAsItWas) {
       }
     }
   }
+}
+
+// Blockwise weights with zero points: packed weights that are read as bytes,
+// and an FP16 scale and an FP32 zero point for each block of each row. Five
+// rows of one block have an odd count of scales, behind which the zero points
+// would not start at a multiple of four bytes.
+TEST_F(WeightStoreContentTest, PlacesMembersAtMultiplesOfTheirAlignment) {
+  constexpr uint64_t kWeights = 100000;
+  constexpr uint64_t kWeightBytes = 640;
+  // Each signature's copy, at odd places in the file: the alignment is of
+  // the place in the segment.
+  constexpr uint64_t kScales[] = {200001, 300003};
+  constexpr uint64_t kScaleBytes = 10;
+  constexpr uint64_t kZeroPoints[] = {400003, 500001};
+  constexpr uint64_t kZeroPointBytes = 20;
+  Repeat(kScales[0], kScales[1], kScaleBytes);
+  Repeat(kZeroPoints[0], kZeroPoints[1], kZeroPointBytes);
+  ASSERT_NO_FATAL_FAILURE(Map());
+  auto builder =
+      TensorRtWeightStoreBuilder::Create(path_, kGranule, 64 * kGranule);
+  ASSERT_TRUE(builder.HasValue()) << builder.Error().Message();
+  auto& store = **builder;
+
+  const TensorRtWeightMember decode[] = {
+      {View(kWeights, kWeightBytes), 1},
+      {View(kScales[0], kScaleBytes), 2},
+      {View(kZeroPoints[0], kZeroPointBytes), 4}};
+  auto first = store.AddAligned(decode);
+  ASSERT_TRUE(first.HasValue()) << first.Error().Message();
+  EXPECT_EQ(first->segment, 0u);
+  ASSERT_EQ(first->offsets.size(), 3u);
+  EXPECT_EQ(first->offsets[0], 0u);
+  EXPECT_EQ(first->offsets[1], 640u);
+  EXPECT_EQ(first->offsets[2], 652u);  // two bytes behind the scales' end
+
+  // Weights of an odd count of bytes: the scales start a byte behind them.
+  const TensorRtWeightMember odd[] = {
+      {View(600000, 3), 1},
+      {View(kScales[0], kScaleBytes), 2},
+      {View(kZeroPoints[0], kZeroPointBytes), 4}};
+  auto second = store.AddAligned(odd);
+  ASSERT_TRUE(second.HasValue()) << second.Error().Message();
+  ASSERT_EQ(second->offsets.size(), 3u);
+  EXPECT_EQ(second->offsets[0], 768u);  // the launch behind 672 bytes
+  EXPECT_EQ(second->offsets[1], 772u);
+  EXPECT_EQ(second->offsets[2], 784u);
+
+  // The other signature's copies are the same launch.
+  const TensorRtWeightMember prefill[] = {
+      {View(kWeights, kWeightBytes), 1},
+      {View(kScales[1], kScaleBytes), 2},
+      {View(kZeroPoints[1], kZeroPointBytes), 4}};
+  auto copy = store.AddAligned(prefill);
+  ASSERT_TRUE(copy.HasValue()) << copy.Error().Message();
+  EXPECT_EQ(copy->segment, first->segment);
+  EXPECT_EQ(copy->offsets, first->offsets);
+
+  // The same members without their alignment follow each other, which is
+  // another launch.
+  const absl::Span<const uint8_t> packed[] = {
+      View(kWeights, kWeightBytes), View(kScales[0], kScaleBytes),
+      View(kZeroPoints[0], kZeroPointBytes)};
+  auto third = store.Add(packed);
+  ASSERT_TRUE(third.HasValue()) << third.Error().Message();
+  EXPECT_EQ(third->offset, 896u);
+
+  store.EndPartition();
+  ASSERT_EQ(store.segments().size(), 1u);
+  const auto& pieces = store.segments()[0].pieces;
+  const TensorRtWeightPiece expected[] = {
+      {kWeights, kWeightBytes, 0},
+      {kScales[0], kScaleBytes, 640},
+      {kZeroPoints[0], kZeroPointBytes, 652},
+      {600000, 3, 768},
+      {kScales[0], kScaleBytes, 772},
+      {kZeroPoints[0], kZeroPointBytes, 784},
+      {kWeights, kWeightBytes, 896},
+      {kScales[0], kScaleBytes, 1536},
+      {kZeroPoints[0], kZeroPointBytes, 1546}};
+  ASSERT_EQ(pieces.size(), 9u);
+  for (size_t i = 0; i < 9; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(pieces[i].source_offset, expected[i].source_offset);
+    EXPECT_EQ(pieces[i].size, expected[i].size);
+    EXPECT_EQ(pieces[i].segment_offset, expected[i].segment_offset);
+  }
+}
+
+// Members that need no padding are the launch that Add() makes of them, and
+// the members of a group of projections follow each other kind by kind.
+TEST_F(WeightStoreContentTest, AlignedMembersWithoutPaddingAreAsAdded) {
+  ASSERT_NO_FATAL_FAILURE(Map());
+  auto builder =
+      TensorRtWeightStoreBuilder::Create(path_, kGranule, 64 * kGranule);
+  ASSERT_TRUE(builder.HasValue()) << builder.Error().Message();
+  auto& store = **builder;
+  // Six rows: twelve bytes of scales, behind which the zero points start at
+  // a multiple of four.
+  const TensorRtWeightMember aligned[] = {
+      {View(100000, 768), 1}, {View(200000, 12), 2}, {View(300000, 24), 4}};
+  auto first = store.AddAligned(aligned);
+  ASSERT_TRUE(first.HasValue()) << first.Error().Message();
+  ASSERT_EQ(first->offsets.size(), 3u);
+  EXPECT_EQ(first->offsets[1], first->offsets[0] + 768);
+  EXPECT_EQ(first->offsets[2], first->offsets[1] + 12);
+  const absl::Span<const uint8_t> packed[] = {
+      View(100000, 768), View(200000, 12), View(300000, 24)};
+  auto same = store.Add(packed);
+  ASSERT_TRUE(same.HasValue()) << same.Error().Message();
+  EXPECT_EQ(same->segment, first->segment);
+  EXPECT_EQ(same->offset, first->offsets[0]);
+
+  // Two projections of five and ten rows that one launch computes: their
+  // weights, then their scales, then their zero points, each kind as one
+  // array.
+  const TensorRtWeightMember group[] = {
+      {View(400000, 640), 1}, {View(500000, 1280), 1}, {View(600000, 10), 2},
+      {View(700000, 20), 2},  {View(800000, 20), 4},   {View(900000, 40), 4}};
+  auto grouped = store.AddAligned(group);
+  ASSERT_TRUE(grouped.HasValue()) << grouped.Error().Message();
+  ASSERT_EQ(grouped->offsets.size(), 6u);
+  const uint64_t start = grouped->offsets[0];
+  EXPECT_EQ(start, 896u);
+  EXPECT_EQ(grouped->offsets[1], start + 640);
+  EXPECT_EQ(grouped->offsets[2], start + 1920);
+  EXPECT_EQ(grouped->offsets[3], start + 1930);
+  EXPECT_EQ(grouped->offsets[4], start + 1952);  // behind 30 bytes of scales
+  EXPECT_EQ(grouped->offsets[5], start + 1972);
+}
+
+TEST_F(WeightStoreContentTest, RejectsAlignmentsThatAreNotPowersOfTwo) {
+  ASSERT_NO_FATAL_FAILURE(Map());
+  auto builder =
+      TensorRtWeightStoreBuilder::Create(path_, kGranule, 64 * kGranule);
+  ASSERT_TRUE(builder.HasValue()) << builder.Error().Message();
+  auto& store = **builder;
+  for (const uint32_t alignment : {0u, 3u, 6u, 256u}) {
+    const TensorRtWeightMember members[] = {{View(100000, 640), 1},
+                                            {View(200000, 16), alignment}};
+    auto added = store.AddAligned(members);
+    ASSERT_FALSE(added.HasValue()) << alignment;
+    EXPECT_EQ(added.Error().Status(), kLiteRtStatusErrorInvalidArgument);
+  }
+  // A member that is not the file's is told as by Add(), whatever the
+  // alignment of the others.
+  const std::vector<uint8_t> heap(16, 1);
+  const TensorRtWeightMember not_mapped[] = {{View(100000, 640), 1}, {heap, 4}};
+  auto added = store.AddAligned(not_mapped);
+  ASSERT_FALSE(added.HasValue());
+  EXPECT_EQ(added.Error().Status(), kLiteRtStatusErrorNotFound);
+  EXPECT_FALSE(store.AddAligned({}).HasValue());
+  EXPECT_TRUE(store.segments().empty());
+  // The largest alignment is that of a launch.
+  const TensorRtWeightMember widest[] = {
+      {View(100000, 640), 1},
+      {View(200000, 16),
+       static_cast<uint32_t>(TensorRtWeightStoreBuilder::kEntryAlignment)}};
+  auto placed = store.AddAligned(widest);
+  ASSERT_TRUE(placed.HasValue()) << placed.Error().Message();
+  EXPECT_EQ(placed->offsets[1], 640u);
 }
 
 }  // namespace
