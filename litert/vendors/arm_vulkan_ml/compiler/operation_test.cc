@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 
@@ -25,7 +30,7 @@
 
 #include <gtest/gtest.h>
 #include "tosa-for-spirv-codegen/tosa/OperatorEnum.hpp"  // from @tosa_for_spirv_codegen
-#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "flatbuffers/flatbuffer_builder.h"              // from @flatbuffers
 #include "litert/cc/internal/litert_extended_model.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_expected.h"
@@ -304,31 +309,54 @@ TEST(OperationTest, ReductionNormalizesAxesAndChecksOutputShape) {
 }
 
 TEST(OperationTest, ResizeChecksCoordinatesSizesAndIntegerBilinear) {
-  for (int variant = 0; variant < 5; ++variant) {
-    auto bytes = AddModel({1, 3, 4, 2}, {2}, {1, 5, 7, 2});
+  for (int variant = 0; variant < 11; ++variant) {
+    SCOPED_TRACE(variant);
+    const bool native_int16 = variant == 9;
+    const bool split_int16 = variant == 10;
+    std::vector<int32_t> input = {1, 3, 4, 2};
+    std::vector<int32_t> output = {1, 5, 7, 2};
+    if (variant == 6) input = {1, 1, 1, 2};
+    if (native_int16 || split_int16) {
+      input = {1, 2, 2, 2};
+      output = {1, 3, native_int16 ? 4 : 5, 2};
+    }
+    auto bytes = AddModel(input, {2}, output);
     auto object = tflite::UnPackModel(bytes.data());
     object->operator_codes[0]->builtin_code =
-        variant >= 3 ? tflite::BuiltinOperator_RESIZE_BILINEAR
-                     : tflite::BuiltinOperator_RESIZE_NEAREST_NEIGHBOR;
+        variant >= 3 && variant != 8
+            ? tflite::BuiltinOperator_RESIZE_BILINEAR
+            : tflite::BuiltinOperator_RESIZE_NEAREST_NEIGHBOR;
     auto& graph = *object->subgraphs[0];
+    if (variant >= 5) {
+      for (int index : {0, 2}) {
+        graph.tensors[index]->type = tflite::TensorType_INT16;
+        graph.tensors[index]->quantization->zero_point = {0};
+      }
+    }
     graph.inputs = {0};
     graph.tensors[1]->type = tflite::TensorType_INT32;
     graph.tensors[1]->quantization.reset();
     graph.tensors[1]->buffer = 1;
-    std::vector<int32_t> sizes = {variant == 2 ? 6 : 5, 7};
+    std::vector<int32_t> sizes = {output[1], output[2]};
+    if (variant == 2) sizes[0] = 6;
     auto buffer = std::make_unique<tflite::BufferT>();
     buffer->data.resize(sizes.size() * sizeof(int32_t));
     std::memcpy(buffer->data.data(), sizes.data(), buffer->data.size());
     object->buffers.push_back(std::move(buffer));
-    if (variant >= 3) {
-      graph.operators[0]->builtin_options.Set(tflite::ResizeBilinearOptionsT());
+    if (object->operator_codes[0]->builtin_code ==
+        tflite::BuiltinOperator_RESIZE_BILINEAR) {
+      tflite::ResizeBilinearOptionsT options;
+      options.half_pixel_centers = variant >= 5;
+      graph.operators[0]->builtin_options.Set(options);
     } else {
       tflite::ResizeNearestNeighborOptionsT options;
       options.align_corners = variant == 1;
       options.half_pixel_centers = true;
       graph.operators[0]->builtin_options.Set(options);
     }
-    if (variant == 4) graph.tensors[2]->quantization->scale = {0.25f};
+    if (variant == 4 || variant == 7) {
+      graph.tensors[2]->quantization->scale = {0.25f};
+    }
     flatbuffers::FlatBufferBuilder builder;
     tflite::FinishModelBuffer(builder,
                               tflite::Model::Pack(builder, object.get()));
@@ -338,9 +366,19 @@ TEST(OperationTest, ResizeChecksCoordinatesSizesAndIntegerBilinear) {
     auto subgraph = model->Subgraph(0);
     ASSERT_TRUE(subgraph);
     std::string reason;
-    EXPECT_EQ(static_cast<bool>(CompilePartition(*subgraph, reason)),
-              (variant == 0 || variant == 3))
+    auto compiled = CompilePartition(*subgraph, reason);
+    EXPECT_EQ(static_cast<bool>(compiled),
+              (variant == 0 || variant == 3 || variant == 5 || variant == 6 ||
+               native_int16 || split_int16))
         << reason;
+    if (native_int16 || split_int16) {
+      ASSERT_TRUE(compiled) << reason;
+      const auto& operators = compiled->metrics.operators;
+      const auto resize = operators.find(
+          static_cast<uint32_t>(tfsc::tosa::OperatorEnum::Resize));
+      ASSERT_NE(resize, operators.end());
+      EXPECT_EQ(resize->second, native_int16 ? 1u : 2u);
+    }
   }
 }
 

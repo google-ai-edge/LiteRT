@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: Apache-2.0
+#
 
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
@@ -35,6 +39,7 @@ cc_test(
     tags = ["manual"],
     deps = [
         "//litert/cc:litert_api_types",
+        "//litert/cc:litert_buffer_ref",
         "//litert/cc:litert_common",
         "//litert/cc:litert_compiled_model",
         "//litert/cc:litert_environment",
@@ -42,6 +47,7 @@ cc_test(
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc:litert_options",
+        "//litert/cc:litert_tensor_buffer",
         "//litert/cc/options:litert_arm_vulkan_ml_options",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/types:span",
