@@ -412,16 +412,23 @@ TEST(DecodeAttentionPluginSerializationTest,
   EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(2, 16, 128, 128),
             kShortExpected);
 
-  // Split-K decode workspace caps at kMaxSplits=168 independent of context
-  // length across 256k..1M for plain FP16, bias-mode FP16, and INT8-cache
-  // DecodeAttentionPlugin configurations.
+  // Guarded narrow-head, wide-group depth-128 decode workspace caps at
+  // kHighMaxSplits=512 (8,519,680 B) across 64k..1M and scales with
+  // ceil(seq / 32) at 8k (256 splits).
   constexpr int32_t kHeads = 2;
   constexpr int32_t kRows = 16;
   constexpr int32_t kDepth = 128;
-  constexpr size_t kMaxSplits = 168;
-  constexpr size_t kExpectedCappedBytes =
-      static_cast<size_t>(kHeads) * kMaxSplits * kRows * (kDepth + 2) *
+  constexpr size_t kLegacyMaxSplits = 168;
+  constexpr size_t kHighMaxSplits = 512;
+  constexpr size_t kExpectedHighSplitBytes =
+      static_cast<size_t>(kHeads) * kHighMaxSplits * kRows * (kDepth + 2) *
       sizeof(float);
+  static_assert(kExpectedHighSplitBytes == 8519680u,
+                "Expected 8,519,680 B for 512-split depth-128 workspace");
+  EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(kHeads, kRows, 8192,
+                                                      kDepth),
+            static_cast<size_t>(kHeads) * 256 * kRows * (kDepth + 2) *
+                sizeof(float));
 
   const LiteRtNvidiaInt8CacheParams int8_params = {
       0.05f, 0, 0.05f, 0, /*value_columns=*/true};
@@ -436,10 +443,10 @@ TEST(DecodeAttentionPluginSerializationTest,
   ASSERT_NE(bias_plugin, nullptr);
   ASSERT_NE(int8_plugin, nullptr);
 
-  for (const int32_t seq : {262144, 524288, 1048576}) {
+  for (const int32_t seq : {65536, 262144, 524288, 1048576}) {
     EXPECT_EQ(LiteRtNvidiaDecodeAttentionWorkspaceBytes(kHeads, kRows, seq,
                                                         kDepth),
-              kExpectedCappedBytes)
+              kExpectedHighSplitBytes)
         << "seq=" << seq;
 
     // Plain FP16 cache decode plugin.
@@ -458,7 +465,7 @@ TEST(DecodeAttentionPluginSerializationTest,
     }
     EXPECT_EQ(BuildOf(fp16_plugin.get())
                   ->getWorkspaceSize(fp16_io.data(), 4, &fp16_io[4], 1),
-              kExpectedCappedBytes)
+              kExpectedHighSplitBytes)
         << "seq=" << seq;
 
     // Bias-mode FP16 cache decode plugin (with sink).
@@ -471,7 +478,7 @@ TEST(DecodeAttentionPluginSerializationTest,
     bias_io[5] = fp16_io[4];
     EXPECT_EQ(BuildOf(bias_plugin.get())
                   ->getWorkspaceSize(bias_io.data(), 5, &bias_io[5], 1),
-              kExpectedCappedBytes)
+              kExpectedHighSplitBytes)
         << "seq=" << seq;
 
     // INT8-cache DecodeAttentionPlugin (split-K kernel, not QuantAttention).
@@ -482,8 +489,55 @@ TEST(DecodeAttentionPluginSerializationTest,
     int8_io[2].min = int8_io[2].opt = int8_io[2].max = int8_io[2].desc.dims;
     EXPECT_EQ(BuildOf(int8_plugin.get())
                   ->getWorkspaceSize(int8_io.data(), 4, &int8_io[4], 1),
-              kExpectedCappedBytes)
+              kExpectedHighSplitBytes)
         << "seq=" << seq;
+  }
+
+  // Non-matching shapes (depth 256/512, heads > 4, or rows < 12) remain pinned
+  // at legacy kMaxSplits=168 so existing models keep identical workspaces.
+  struct LegacyShape {
+    int32_t heads;
+    int32_t rows;
+    int32_t depth;
+    int32_t seq;
+  };
+  const LegacyShape legacy_shapes[] = {
+      {2, 8, 512, 262144},   // depth 512 global
+      {1, 8, 512, 65536},    // depth 512 single-head
+      {8, 2, 256, 65536},    // depth 256 multi-head
+      {2, 4, 256, 65536},    // depth 256 narrow-head
+      {2, 16, 256, 65536},   // depth 256 wide-group
+      {8, 16, 128, 65536},   // depth 128 heads > 4 near-miss
+      {2, 11, 128, 65536},   // depth 128 rows < 12 near-miss
+      {8, 3, 128, 65536},    // depth 128 narrow-group near-miss
+  };
+  for (const LegacyShape& s : legacy_shapes) {
+    const size_t expected = static_cast<size_t>(s.heads) * kLegacyMaxSplits *
+                            s.rows * (static_cast<size_t>(s.depth) + 2) *
+                            sizeof(float);
+    EXPECT_EQ(
+        LiteRtNvidiaDecodeAttentionWorkspaceBytes(s.heads, s.rows, s.seq,
+                                                  s.depth),
+        expected)
+        << "heads=" << s.heads << " rows=" << s.rows << " depth=" << s.depth
+        << " seq=" << s.seq;
+    std::array<nvinfer1::DynamicPluginTensorDesc, 5> io{};
+    io[0].desc.dims = nvinfer1::Dims4{1, s.heads, s.rows, s.depth};
+    io[0].desc.type = nvinfer1::DataType::kBF16;
+    io[1].desc.dims = nvinfer1::Dims4{1, s.heads, s.seq, s.depth};
+    io[1].desc.type = nvinfer1::DataType::kHALF;
+    io[2] = io[1];
+    io[3].desc.dims = nvinfer1::Dims4{1, 1, 1, s.seq};
+    io[3].desc.type = nvinfer1::DataType::kBOOL;
+    io[4] = io[0];
+    for (auto& d : io) {
+      d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+      d.min = d.opt = d.max = d.desc.dims;
+    }
+    EXPECT_EQ(BuildOf(fp16_plugin.get())->getWorkspaceSize(io.data(), 4, &io[4],
+                                                           1),
+              expected)
+        << "heads=" << s.heads << " rows=" << s.rows << " depth=" << s.depth;
   }
 
   // QuantAttentionPlugin (quantized Q + quantized KV) still allocates the

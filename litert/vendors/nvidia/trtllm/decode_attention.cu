@@ -30,9 +30,21 @@ namespace {
 // Blocks per head: one per chunk up to kMaxSplits; beyond that the blocks
 // loop over chunks, which keeps the partial workspace and the combine small
 // (336 measured slower at 30k keys: the blocks are instruction-bound and the
-// combine grows with the splits).
+// combine grows with the splits). Narrow-head, wide-group depth-128 FP16
+// decode attention uses up to kHighMaxSplits (512 = 8 waves on 128-SM GPUs)
+// so long contexts keep the device saturated.
 constexpr int kMaxSplits = 168;
+constexpr int kHighMaxSplits = 512;
 constexpr int kMaxDevices = 64;
+
+constexpr bool HighSplitDepth128Shape(int heads, int rows, int depth) {
+  return heads <= 4 && rows >= 12 && depth == 128;
+}
+
+constexpr int MaxSplitsFor(int heads, int rows, int depth) {
+  return HighSplitDepth128Shape(heads, rows, depth) ? kHighMaxSplits
+                                                    : kMaxSplits;
+}
 
 std::atomic<int> fast_row_override{-1};
 
@@ -52,12 +64,13 @@ bool FastRowEnabled() {
 // Keys per block, 32 or 64. Short sequences have few blocks and each
 // block's serial chain (key loads, scores, softmax, values) is what the
 // kernel waits for, so shorter blocks finish sooner: 32 keys measured best
-// up to 2.7k keys for column caches and for many rows, while a row cache
-// with few rows reads its values a warp per key batch and prefers the longer
-// batch. Beyond kMaxSplits chunks the blocks loop over chunks and 64
-// wins everywhere.
-constexpr int DefaultChunkFor(int seq, bool few_rows_row_cache) {
-  return seq > 16 * kMaxSplits || few_rows_row_cache ? 64 : 32;
+// up to 2.7k keys (8k for high-split depth-128) for column caches and for
+// many rows, while a row cache with few rows reads its values a warp per key
+// batch and prefers the longer batch. Beyond max_splits chunks the blocks
+// loop over chunks and 64 wins everywhere.
+constexpr int DefaultChunkFor(int seq, bool few_rows_row_cache,
+                              int max_splits) {
+  return seq > 16 * max_splits || few_rows_row_cache ? 64 : 32;
 }
 
 // A small non-negative decimal from an environment value, -1 otherwise (no
@@ -74,12 +87,13 @@ inline int EnvDecimal(const char* name) {
 }
 
 // LITERT_NVIDIA_ATTENTION_CHUNK=32|64 pins the chunk (measurements).
-inline int ChunkFor(int seq, bool few_rows_row_cache) {
+inline int ChunkFor(int seq, bool few_rows_row_cache, int max_splits) {
   static const int pinned = [] {
     const int chunk = EnvDecimal("LITERT_NVIDIA_ATTENTION_CHUNK");
     return chunk == 32 || chunk == 64 ? chunk : 0;
   }();
-  return pinned != 0 ? pinned : DefaultChunkFor(seq, few_rows_row_cache);
+  return pinned != 0 ? pinned
+                     : DefaultChunkFor(seq, few_rows_row_cache, max_splits);
 }
 constexpr int kKeyBatch = 4;       // keys loaded together per warp (QK)
 constexpr int kValueBatch = 8;     // keys loaded together per thread (PV)
@@ -293,10 +307,16 @@ __global__ void __launch_bounds__(ThreadsFor<kDepth>(),
   // rows; many rows (8, 16) take a smaller batch and hoist key conversion
   // out of the row loop, keeping live registers low.
   constexpr bool kManyRows = kRowsCap >= 8;
+  // Depth-128 wide-group FP16 row caches hold only 4 key elements per lane
+  // and 1 value element per thread, leaving register headroom to overlap two
+  // key/value loads per step while preserving exact FMA order.
+  constexpr bool kWideGroupDepth128 =
+      kFastRow && kDepth == 128 && kRowsCap >= 12;
   constexpr int kBatch = Cache::kValueColumns && kRowsCap <= 4 ? kChunk / kWarps
-                         : kFastRow                             ? 1
-                         : kManyRows                            ? 2
-                                                                : kKeyBatch;
+                         : kWideGroupDepth128                  ? 2
+                         : kFastRow                            ? 1
+                         : kManyRows                           ? 2
+                                                               : kKeyBatch;
   // Column values: keys per 16-byte vector and vectors per chunk row.
   constexpr int kVecKeys = 16 / static_cast<int>(sizeof(Element));
   constexpr int kValueVecs = kChunk / kVecKeys;
@@ -382,18 +402,55 @@ __global__ void __launch_bounds__(ThreadsFor<kDepth>(),
   // before any key or value is read, so such layers cost the window, not the
   // context.
   bool visible = mask == nullptr;
-  if (tid < kChunk) {
+  if constexpr (kWideGroupDepth128) {
+    if (tid < kChunk) {
+      const int jj = tid;
+      if (mask == nullptr) {
 #pragma unroll
-    for (int r = 0; r < kRowsCap; ++r) {
-      if (r < rows) {
-        const int jj = tid;
-        bool keep = true;
-        if (mask != nullptr && jj < chunk) {
-          keep = mask[static_cast<size_t>(mask_rows == 1 ? 0 : r) * cache_len +
-                      s0 + j0 + jj];
-          visible |= keep;
+        for (int r = 0; r < kRowsCap; ++r) {
+          if (r < rows) {
+            mask_s[r * kChunk + jj] = true;
+          }
         }
-        mask_s[r * kChunk + jj] = keep;
+      } else if (mask_rows == 1) {
+        const bool keep =
+            jj < chunk ? mask[static_cast<size_t>(s0) + j0 + jj] : true;
+        visible = jj < chunk && keep;
+#pragma unroll
+        for (int r = 0; r < kRowsCap; ++r) {
+          if (r < rows) {
+            mask_s[r * kChunk + jj] = keep;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < kRowsCap; ++r) {
+          if (r < rows) {
+            bool keep = true;
+            if (jj < chunk) {
+              keep = mask[static_cast<size_t>(r) * cache_len + s0 + j0 + jj];
+              visible |= keep;
+            }
+            mask_s[r * kChunk + jj] = keep;
+          }
+        }
+      }
+    }
+  } else {
+    if (tid < kChunk) {
+#pragma unroll
+      for (int r = 0; r < kRowsCap; ++r) {
+        if (r < rows) {
+          const int jj = tid;
+          bool keep = true;
+          if (mask != nullptr && jj < chunk) {
+            keep = mask[static_cast<size_t>(mask_rows == 1 ? 0 : r) *
+                            cache_len +
+                        s0 + j0 + jj];
+            visible |= keep;
+          }
+          mask_s[r * kChunk + jj] = keep;
+        }
       }
     }
   }
@@ -706,7 +763,8 @@ __global__ void __launch_bounds__(ThreadsFor<kDepth>(),
         }
       }
     } else {
-      constexpr int kQuadBatch = kRowsCap >= 12 ? 1 : 2;
+      constexpr int kQuadBatch =
+          (kRowsCap >= 12 && !kWideGroupDepth128) ? 1 : 2;
       const int quad = tid >> 2;
       const int sub = tid & 3;
       for (int jb = 0; jb < chunk; jb += 4 * kQuadBatch) {
@@ -1012,16 +1070,17 @@ __global__ void __launch_bounds__(kCombineThreads)
   }
 }
 
-int SplitCount(int seq, int chunk) {
+int SplitCount(int seq, int chunk, int max_splits) {
   const int chunks = (seq + chunk - 1) / chunk;
-  return chunks < kMaxSplits ? chunks : kMaxSplits;
+  return chunks < max_splits ? chunks : max_splits;
 }
 
 // At least SplitCount of every sequence up to `seq` at either chunk:
 // workspaces are sized for the longest sequence and reused for shorter ones.
-int MaxSplitCount(int seq) {
+int MaxSplitCount(int heads, int rows, int seq, int depth) {
   const int chunks = (seq + 31) / 32;
-  return chunks < kMaxSplits ? chunks : kMaxSplits;
+  const int max_splits = MaxSplitsFor(heads, rows, depth);
+  return chunks < max_splits ? chunks : max_splits;
 }
 
 int CarveoutPreference() {
@@ -1092,12 +1151,12 @@ cudaError_t LaunchChunk(const T* q, const typename Cache::Element* k,
                         const typename Cache::Element* v, const Cache& cache,
                         const bool* mask, int mask_rows, int heads, int rows,
                         int seq, int cache_len, const int32_t* window_start,
-                        float fill, T* out, void* workspace,
-                        cudaStream_t stream) {
-  const int splits = SplitCount(seq, kChunk);
+                        float fill, T* out, void* workspace, bool fast_row,
+                        int max_splits, cudaStream_t stream) {
+  const int splits = SplitCount(seq, kChunk, max_splits);
   if constexpr (std::is_same<typename Cache::Element, __half>::value &&
                 !Cache::kValueColumns && kRowsCap >= 8) {
-    if (FastRowEnabled() && (reinterpret_cast<uintptr_t>(v) & 7) == 0) {
+    if (fast_row) {
       return LaunchChunkMode<T, kDepth, kRowsCap, Cache, kChunk,
                              /*kFastRow=*/true>(
           q, k, v, cache, mask, mask_rows, heads, rows, seq, cache_len,
@@ -1116,15 +1175,22 @@ cudaError_t Launch(const T* q, const typename Cache::Element* k,
                    const bool* mask, int mask_rows, int heads, int rows,
                    int seq, int cache_len, const int32_t* window_start,
                    float fill, T* out, void* workspace, cudaStream_t stream) {
-  switch (ChunkFor(seq, !Cache::kValueColumns && kRowsCap <= 4)) {
+  const bool fast_row =
+      std::is_same<typename Cache::Element, __half>::value &&
+      !Cache::kValueColumns && kRowsCap >= 8 && FastRowEnabled() &&
+      (reinterpret_cast<uintptr_t>(v) & 7) == 0;
+  const int max_splits =
+      fast_row && HighSplitDepth128Shape(heads, rows, kDepth) ? kHighMaxSplits
+                                                              : kMaxSplits;
+  switch (ChunkFor(seq, !Cache::kValueColumns && kRowsCap <= 4, max_splits)) {
     case 32:
       return LaunchChunk<T, kDepth, kRowsCap, Cache, 32>(
           q, k, v, cache, mask, mask_rows, heads, rows, seq, cache_len,
-          window_start, fill, out, workspace, stream);
+          window_start, fill, out, workspace, fast_row, max_splits, stream);
     default:
       return LaunchChunk<T, kDepth, kRowsCap, Cache, 64>(
           q, k, v, cache, mask, mask_rows, heads, rows, seq, cache_len,
-          window_start, fill, out, workspace, stream);
+          window_start, fill, out, workspace, fast_row, max_splits, stream);
   }
 }
 
@@ -2089,7 +2155,7 @@ cudaError_t LaunchQuantRows(const T* q, int8_t* k, int8_t* v,
                             void* workspace, unsigned int* blocks_done,
                             cudaStream_t stream) {
   if (!QuantAttentionExact()) {
-    const int splits = SplitCount(cache_len, kQuantChunk);
+    const int splits = SplitCount(cache_len, kQuantChunk, kMaxSplits);
     float* ws_acc = static_cast<float*>(workspace);
     float* ws_m =
         ws_acc + static_cast<size_t>(heads) * splits * rows * kQuantDepth;
@@ -2190,8 +2256,8 @@ extern "C" size_t LiteRtNvidiaDecodeAttentionWorkspaceBytes(int32_t heads,
   if (heads <= 0 || rows <= 0 || seq <= 0 || depth <= 0) {
     return 0;
   }
-  const size_t parts =
-      static_cast<size_t>(heads) * MaxSplitCount(seq) * rows;
+  const size_t parts = static_cast<size_t>(heads) *
+                       MaxSplitCount(heads, rows, seq, depth) * rows;
   return parts * (static_cast<size_t>(depth) + 2) * sizeof(float);
 }
 
