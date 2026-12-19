@@ -186,5 +186,12 @@ TEST_F(ApplyPluginInputShapeFlagsTest, MalformedNamedSpecsFail) {
   }
 }
 
+TEST(ApplyPluginFlagsTest, StripQuantFlagDefaultsFalse) {
+  EXPECT_FALSE(absl::GetFlag(FLAGS_strip_quant));
+  absl::SetFlag(&FLAGS_strip_quant, true);
+  EXPECT_TRUE(absl::GetFlag(FLAGS_strip_quant));
+  absl::SetFlag(&FLAGS_strip_quant, false);
+}
+
 }  // namespace
 }  // namespace litert

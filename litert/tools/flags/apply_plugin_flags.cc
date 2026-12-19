@@ -52,6 +52,14 @@ ABSL_FLAG(bool, compiler_options_reject_partial_compilation, false,
           "If true, fail compilation when any op in a partitioned subgraph is "
           "not selected by the compiler plugin.");
 
+ABSL_FLAG(bool, strip_quant, false,
+          "If true, strip the quantization of the input model before running "
+          "the command: every quantized tensor, including constants and the "
+          "model inputs and outputs, becomes float32 and the "
+          "QUANTIZE/DEQUANTIZE ops that become identities are removed. Use it "
+          "to compile a quantized model as a float model, e.g. to debug its "
+          "accuracy.");
+
 ABSL_FLAG(std::vector<std::string>, input_shape, {},
           "Positional input shapes in subgraph input index order (0, 1, ...), "
           "must be specified once per subgraph input, e.g. "

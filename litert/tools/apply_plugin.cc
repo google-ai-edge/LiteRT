@@ -43,6 +43,7 @@
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/tools/dump.h"
 #include "litert/tools/outstream.h"
+#include "litert/tools/strip_quantization.h"
 #include "litert/tools/tool_display.h"
 
 namespace litert::tools {
@@ -236,6 +237,24 @@ Expected<Model> LoadModel(Context& ctx) {
   ctx.Dump().Labeled();
   Dump(*model_result.Value().Get(), ctx.Dump().Display());
   ctx.Dump().Done();
+
+  if (ctx.Run().strip_quantization) {
+    ctx.Dump().Start("Strip quantization");
+    auto stats = litert::tools::StripQuantization(*model_result->Get());
+    if (!stats) {
+      ctx.Dump().Labeled() << stats.Error().Message() << "\n";
+      ctx.Dump().Fail();
+      return stats.Error();
+    }
+    ctx.Dump().Labeled() << absl::StreamFormat(
+        "%d tensors (%d constants, %d subgraph inputs/outputs) converted to "
+        "float32, %d QUANTIZE/DEQUANTIZE ops removed, %d replaced with "
+        "CAST\n",
+        stats->tensors_dequantized, stats->constants_dequantized,
+        stats->io_tensors_dequantized, stats->qdq_ops_removed,
+        stats->qdq_ops_replaced_with_cast);
+    ctx.Dump().Done();
+  }
 
   return model_result;
 }

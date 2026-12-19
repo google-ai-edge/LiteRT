@@ -87,6 +87,7 @@ target_link_libraries(litert_dump
 # Apply plugin
 add_library(litert_apply_plugin STATIC
     apply_plugin.cc
+    strip_quantization.cc
 )
 
 target_include_directories(litert_apply_plugin

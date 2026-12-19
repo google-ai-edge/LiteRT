@@ -42,6 +42,9 @@ ABSL_DECLARE_FLAG(size_t, compiler_options_max_partitions);
 
 ABSL_DECLARE_FLAG(bool, compiler_options_reject_partial_compilation);
 
+// Strips the quantization of the input model before running the command.
+ABSL_DECLARE_FLAG(bool, strip_quant);
+
 // Input shape overrides for compiler options.
 // The three shape-specification modes are mutually exclusive:
 //   --input_shape: Positional shapes in subgraph input index order (0, 1, ...),
