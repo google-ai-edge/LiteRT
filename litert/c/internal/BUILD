@@ -743,6 +743,7 @@ cc_library(
     local_defines = ["LITERT_CC_RUNTIME_BUILTIN_NONE"],
     visibility = litert_jni_friends() + [
         "//litert:litert_friends",
+        "//litert/cc:__pkg__",
         "//litert/cc/internal:__pkg__",
         "//litert/kotlin:__pkg__",
     ],
