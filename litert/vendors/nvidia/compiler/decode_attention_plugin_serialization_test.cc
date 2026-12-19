@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
+#include "litert/vendors/nvidia/trtllm/decode_attention_tc128.h"
 
 namespace {
 
@@ -463,9 +465,12 @@ TEST(DecodeAttentionPluginSerializationTest,
       d.desc.format = nvinfer1::TensorFormat::kLINEAR;
       d.min = d.opt = d.max = d.desc.dims;
     }
-    EXPECT_EQ(BuildOf(fp16_plugin.get())
-                  ->getWorkspaceSize(fp16_io.data(), 4, &fp16_io[4], 1),
-              kExpectedHighSplitBytes)
+    EXPECT_EQ(
+        BuildOf(fp16_plugin.get())
+            ->getWorkspaceSize(fp16_io.data(), 4, &fp16_io[4], 1),
+        std::max(kExpectedHighSplitBytes,
+                 LiteRtNvidiaDecodeAttentionTc128WorkspaceBytes(
+                     kHeads, kRows, /*mask_rows=*/1, seq, kDepth)))
         << "seq=" << seq;
 
     // Bias-mode FP16 cache decode plugin (with sink).

@@ -57,12 +57,29 @@ cc_library(
     ],
 )
 
+# Pure-host shape predicate and workspace arithmetic for the SM80+ tensor-core
+# depth-128 decode attention kernel, zero CUDA dependency.
+cc_library(
+    name = "decode_attention_tc128_policy",
+    hdrs = ["decode_attention_tc128_policy.h"],
+)
+
+cc_test(
+    name = "decode_attention_tc128_policy_test",
+    srcs = ["decode_attention_tc128_policy_test.cc"],
+    deps = [
+        ":decode_attention_tc128_policy",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
         "bias_attention.cu",
         "concat_last_axis.cu",
         "decode_attention.cu",
+        "decode_attention_tc128.cu",
         "gated_delta.cu",
         "gated_delta_block.cu",
         "gated_delta_net.cu",
@@ -89,6 +106,7 @@ cuda_library(
     hdrs = [
         "concat_last_axis.h",
         "decode_attention.h",
+        "decode_attention_tc128.h",
         "gated_delta.h",
         "gated_delta_block.h",
         "gated_delta_net.h",
@@ -124,6 +142,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":decode_attention_tc128_policy",
         ":rotated_linear_prologue_limits",
         ":subbyte_gemm_scale_blocks",
         "@local_cuda//:cuda_runtime",
@@ -142,6 +161,7 @@ cc_library(
     hdrs = [
         "concat_last_axis.h",
         "decode_attention.h",
+        "decode_attention_tc128.h",
         "gated_delta.h",
         "gated_delta_block.h",
         "gated_delta_net.h",
@@ -164,6 +184,7 @@ cc_library(
     ],
     tags = ["manual"],
     deps = [
+        ":decode_attention_tc128_policy",
         ":gemma4_head_kernels_archive",
         ":rotated_linear_prologue_limits",
         "@local_cuda//:cuda_headers",
@@ -600,6 +621,28 @@ cc_test(
 cc_test(
     name = "decode_attention_test",
     srcs = ["decode_attention_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "decode_attention_tc128_test",
+    srcs = ["decode_attention_tc128_test.cc"],
     tags = [
         "exclusive",
         "manual",

@@ -14,6 +14,7 @@
 
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -29,6 +30,7 @@
 #include "driver_types.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
+#include "litert/vendors/nvidia/trtllm/decode_attention_tc128.h"
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
 #include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
@@ -127,6 +129,15 @@ bool UsesGlobalKernel(const nvinfer1::Dims& q, const nvinfer1::Dims& mask) {
          LiteRtNvidiaGlobalAttentionSupports(static_cast<int32_t>(q.d[2]),
                                              static_cast<int32_t>(mask.d[2]),
                                              static_cast<int32_t>(q.d[3]));
+}
+
+// Wide-GQA depth-128 FP16 decode (rows == 16, depth == 128, mask_rows in
+// {1, 16}) runs on the SM80+ tensor-core streaming kernel when available,
+// falling back cleanly to the scalar decode kernel otherwise.
+bool UsesTc128Kernel(const nvinfer1::Dims& q, const nvinfer1::Dims& mask) {
+  return LiteRtNvidiaDecodeAttentionTc128Supports(
+      static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+      static_cast<int32_t>(mask.d[2]), static_cast<int32_t>(q.d[3]));
 }
 
 // Many query rows of a multi-head cache whose keys already hold the chunk
@@ -626,10 +637,19 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
           CacheOnlyShape(q, k, inputs[3].max);
       return LiteRtNvidiaTiledAttentionInt8WorkspaceBytes(&shape);
     }
-    return LiteRtNvidiaDecodeAttentionWorkspaceBytes(
+    const size_t scalar_bytes = LiteRtNvidiaDecodeAttentionWorkspaceBytes(
         static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
         window_ != 0 ? window_ : static_cast<int32_t>(k.d[2]),
         static_cast<int32_t>(q.d[3]));
+    if (int8_cache_ == 0 && window_ == 0 &&
+        UsesTc128Kernel(q, inputs[3].max)) {
+      const size_t tc128_bytes = LiteRtNvidiaDecodeAttentionTc128WorkspaceBytes(
+          static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+          static_cast<int32_t>(inputs[3].max.d[2]),
+          static_cast<int32_t>(k.d[2]), static_cast<int32_t>(q.d[3]));
+      return std::max(scalar_bytes, tc128_bytes);
+    }
+    return scalar_bytes;
   }
 
   int32_t enqueue(const nvinfer1::PluginTensorDesc* input_desc,
@@ -765,6 +785,12 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
               static_cast<const bool*>(inputs[3]), mask_rows, rows, seq, depth,
               fill_, head_out, workspace, stream);
         }
+      } else if (UsesTc128Kernel(q, mask) &&
+                 LiteRtNvidiaDecodeAttentionTc128Available()) {
+        status = LiteRtNvidiaLaunchDecodeAttentionTc128(
+            inputs[0], q_bf16, inputs[1], inputs[2],
+            static_cast<const bool*>(inputs[3]), mask_rows, heads, rows, seq,
+            depth, fill_, outputs[0], workspace, stream);
       } else {
         status = LiteRtNvidiaLaunchDecodeAttention(
             inputs[0], q_bf16, inputs[1], inputs[2],
