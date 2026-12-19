@@ -124,7 +124,7 @@ constexpr bool kSupportsErrorReporterApi = true;
 //   interpreter.primary_subgraph().GetMemoryAllocInfo(&alloc_info);
 //   return alloc_info;
 // }
-// #endif
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
 // copybara:uncomment_end
 
 // A test fixture that creates a default LiteRT Environment.  This is the
@@ -154,6 +154,14 @@ class CompiledModelWithDefaultEnvironmentTest : public ::testing::Test {
 // clang-format on
 
 TEST(CompiledModelTest, NpuSignatureSelectionPrunesMetadataOnCacheHit) {
+#if TEST_LITERT_IN_PLAY_SERVICES
+  // Disabled for LiteRT in Play services because tests that load plugins
+  // are not working with `android_cc_test`; the `.so` file listed in the
+  // `data` dependencies gets built for the wrong architecture.
+  // TODO(b/578420373): re-enable this for LiteRT in Play services once that
+  // issue is fixed.
+  GTEST_SKIP() << "Plugin tests not yet supported for LiteRT in Play services";
+#endif
   const std::string cache_dir =
       ::testing::TempDir() + "/signature_selection_cache";
   LITERT_ASSERT_OK(internal::MkDir(cache_dir));
@@ -265,7 +273,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
                 interp->input_tensor(0),
                 LiteRtTensorBufferRequirementsPtr(raw_requirements)),
             kLiteRtStatusOk);
-#endif
+#endif  // !TEST_LITERT_IN_PLAY_SERVICES
   LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, compiled.CreateInputBuffers());
   LITERT_ASSERT_OK_AND_ASSIGN(auto outputs, compiled.CreateOutputBuffers());
   LITERT_ASSERT_OK(
@@ -276,7 +284,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 #if !TEST_LITERT_IN_PLAY_SERVICES
   EXPECT_NE(interp->input_tensor(0)->data.raw, nullptr);
   EXPECT_NE(interp->input_tensor(0)->allocation_type, kTfLiteNonCpu);
-#endif
+#endif  // !TEST_LITERT_IN_PLAY_SERVICES
   LITERT_ASSERT_OK_AND_ASSIGN(auto locked,
                               TensorBufferScopedLock::Create<const float>(
                                   outputs[0], TensorBuffer::LockMode::kRead));
@@ -2029,6 +2037,14 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, CreateWithConstEnvironment) {
 }
 
 TEST(CompiledModelTest, InvalidInputShapesFailCreateEvenWithCpuFallback) {
+#if TEST_LITERT_IN_PLAY_SERVICES
+  // Disabled for LiteRT in Play services because tests that load plugins
+  // are not working with `android_cc_test`; the `.so` file listed in the
+  // `data` dependencies gets built for the wrong architecture.
+  // TODO(b/578420373): re-enable this for LiteRT in Play services once that
+  // issue is fixed.
+  GTEST_SKIP() << "Plugin tests not yet supported for LiteRT in Play services";
+#endif
   const std::string plugin_dir = testing::GetLiteRtPath("vendors/examples/");
   const std::array environment_options = {
       EnvironmentOptions::Option{
