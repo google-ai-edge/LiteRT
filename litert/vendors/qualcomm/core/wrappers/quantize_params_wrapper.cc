@@ -352,4 +352,68 @@ void BwAxisScaleOffsetQuantizeParamsWrapper::SetAxis(const std::int32_t axis) {
   qnn_quantize_param_.bwAxisScaleOffsetEncoding.axis = axis;
 }
 
+BwFloatBlockQuantizeParamsWrapper::BwFloatBlockQuantizeParamsWrapper(
+    std::uint32_t bitwidth, std::uint32_t rank, std::uint32_t block_axis,
+    std::uint32_t block_size, absl::Span<const float> scales,
+    absl::Span<const float> zero_points)
+    : bitwidth_(bitwidth),
+      block_axis_(block_axis),
+      block_sizes_(rank, 1),
+      scale_offsets_(scales.size()) {
+  assert(block_axis < rank);
+  assert(scales.size() == zero_points.size());
+  block_sizes_[block_axis] = block_size;
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scale_offsets_[i].scale = scales[i];
+    scale_offsets_[i].offset = -zero_points[i];
+  }
+}
+
+BwFloatBlockQuantizeParamsWrapper::BwFloatBlockQuantizeParamsWrapper(
+    std::uint32_t bitwidth, std::uint32_t rank, std::uint32_t block_axis,
+    std::uint32_t block_size, absl::Span<const float> scales, float zero_point)
+    : bitwidth_(bitwidth),
+      block_axis_(block_axis),
+      block_sizes_(rank, 1),
+      scale_offsets_(scales.size()) {
+  assert(block_axis < rank);
+  block_sizes_[block_axis] = block_size;
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scale_offsets_[i].scale = scales[i];
+    scale_offsets_[i].offset = -zero_point;
+  }
+}
+
+bool BwFloatBlockQuantizeParamsWrapper::operator==(
+    const BwFloatBlockQuantizeParamsWrapper& other) const {
+  if (bitwidth_ != other.bitwidth_ || block_axis_ != other.block_axis_ ||
+      block_sizes_ != other.block_sizes_ ||
+      scale_offsets_.size() != other.scale_offsets_.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < scale_offsets_.size(); ++i) {
+    if (scale_offsets_[i].scale != other.scale_offsets_[i].scale ||
+        scale_offsets_[i].offset != other.scale_offsets_[i].offset) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void BwFloatBlockQuantizeParamsWrapper::SetBlockAxis(
+    const std::uint32_t block_axis) {
+  assert(block_axis < block_sizes_.size());
+  std::swap(block_sizes_[block_axis_], block_sizes_[block_axis]);
+  block_axis_ = block_axis;
+}
+
+void BwFloatBlockQuantizeParamsWrapper::CloneTo(Qnn_QuantizeParams_t& dst) {
+  dst = QNN_QUANTIZE_PARAMS_INIT;
+  dst.encodingDefinition = QNN_DEFINITION_DEFINED;
+  dst.quantizationEncoding = QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK;
+  dst.bwFloatBlockEncoding.bitwidth = bitwidth_;
+  dst.bwFloatBlockEncoding.blockSize = block_sizes_.data();
+  dst.bwFloatBlockEncoding.floatScaleOffset = scale_offsets_.data();
+}
+
 }  // namespace qnn
