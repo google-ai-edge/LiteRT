@@ -1825,6 +1825,7 @@ cc_library(
     ],
     tags = ["manual"],
     textual_hdrs = [
+        "float_prefill_attention_lowering.inc",
         "hc_inject_norm_lowering.inc",
         "moe_ext_lowering.inc",
         "rotated_linear_lowering.inc",
@@ -1841,6 +1842,7 @@ cc_library(
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
         ":gated_delta_row_states",
+        ":grouped_prefill_attention",
         ":hc_inject_norm_match",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
@@ -2609,5 +2611,21 @@ cc_test(
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Pure host predicate recognizing grouped-query prefill attention over float
+# (FP16-stored) KV caches at head depth 128, without TensorRT.
+cc_library(
+    name = "grouped_prefill_attention",
+    hdrs = ["grouped_prefill_attention.h"],
+)
+
+cc_test(
+    name = "grouped_prefill_attention_test",
+    srcs = ["grouped_prefill_attention_test.cc"],
+    deps = [
+        ":grouped_prefill_attention",
+        "@com_google_googletest//:gtest_main",
     ],
 )

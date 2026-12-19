@@ -65,6 +65,7 @@
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/grouped_prefill_attention.h"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
@@ -1477,6 +1478,64 @@ bool CompositeBoolAttribute(const Op& op, const char* name) {
   return value.IsBool() && value.AsBool();
 }
 
+GroupedPrefillValueType ToGroupedPrefillValueType(litert::ElementType type) {
+  switch (type) {
+    case litert::ElementType::Float32:
+      return GroupedPrefillValueType::kFloat32;
+    case litert::ElementType::Float16:
+      return GroupedPrefillValueType::kFloat16;
+    case litert::ElementType::BFloat16:
+      return GroupedPrefillValueType::kBFloat16;
+    case litert::ElementType::Bool:
+      return GroupedPrefillValueType::kBool;
+    default:
+      return GroupedPrefillValueType::kOther;
+  }
+}
+
+std::optional<GroupedPrefillAttentionMatch> SdpaTransposedGroupedPrefill128(
+    const Op& op) {
+  if (op.Inputs().size() != 5 || op.Outputs().size() != 1) {
+    return std::nullopt;
+  }
+  if (op.Inputs()[0].QTypeId() != kLiteRtQuantizationNone ||
+      op.Outputs()[0].QTypeId() != kLiteRtQuantizationNone) {
+    return std::nullopt;
+  }
+  auto rank4 = [](const Tensor& tensor) -> std::optional<std::array<int32_t, 4>> {
+    auto type = tensor.RankedTensorType();
+    if (!type || type->Layout().Rank() != 4) {
+      return std::nullopt;
+    }
+    const auto shape = type->Layout().Dimensions();
+    return std::array<int32_t, 4>{shape[0], shape[1], shape[2], shape[3]};
+  };
+  const auto qd = rank4(op.Inputs()[0]);
+  const auto kd = rank4(op.Inputs()[1]);
+  const auto vd = rank4(op.Inputs()[2]);
+  const auto md = rank4(op.Inputs()[3]);
+  const auto od = rank4(op.Outputs()[0]);
+  if (!qd || !kd || !vd || !md || !od) {
+    return std::nullopt;
+  }
+  GroupedPrefillAttentionDesc desc;
+  desc.q_dims = *qd;
+  desc.k_dims = *kd;
+  desc.v_dims = *vd;
+  desc.mask_dims = *md;
+  desc.out_dims = *od;
+  desc.q_type = ToGroupedPrefillValueType(op.Inputs()[0].ElementType());
+  desc.k_type = ToGroupedPrefillValueType(op.Inputs()[1].ElementType());
+  desc.v_type = ToGroupedPrefillValueType(op.Inputs()[2].ElementType());
+  desc.mask_type = ToGroupedPrefillValueType(op.Inputs()[3].ElementType());
+  desc.out_type = ToGroupedPrefillValueType(op.Outputs()[0].ElementType());
+  desc.caches_quantized =
+      op.Inputs()[1].QTypeId() != kLiteRtQuantizationNone ||
+      op.Inputs()[2].QTypeId() != kLiteRtQuantizationNone;
+  desc.fp16_cache_storage = Fp16CacheStorageEnabled();
+  return MatchGroupedPrefillAttention(desc);
+}
+
 std::optional<int32_t> SdpaTransposedGroup(const Op& op) {
   // q, k, v, then a bool mask and the params tensor, or the params tensor
   // alone (ML Drift's form without a mask: the keys up to the params' active
@@ -1529,7 +1588,8 @@ std::optional<int32_t> SdpaTransposedGroup(const Op& op) {
   // of its tile, padded otherwise: SdpaTransposedPaddedTokens).
   if (rows > 16 && q[2] > 16 &&
       !SdpaTransposedPaddedTokens(group, q[2], depth).has_value() &&
-      !SdpaTransposedTiledCache(k[1], rows, mask[2], depth, k[2])) {
+      !SdpaTransposedTiledCache(k[1], rows, mask[2], depth, k[2]) &&
+      !SdpaTransposedGroupedPrefill128(op).has_value()) {
     return std::nullopt;
   }
   return group;
@@ -11596,6 +11656,9 @@ class TensorRtGraphBuilder {
     std::optional<Tensor> pos;
     int32_t pos_window = 0;
     bool prefill_bias = false;
+    // Grouped prefill attention at depth 128 on the tiled prefill path with a
+    // synthetic zero positions tensor (rel_bias=null, sink=null, window=0).
+    bool zero_pos_prefill = false;
     // Query heads per KV head of an odml.sdpa_transposed block: q
     // [1, Hq, n, D] runs as [1, H, group * n, D].
     int32_t group = 1;
@@ -11646,6 +11709,14 @@ class TensorRtGraphBuilder {
       block.output = op.Outputs()[0];
       block.fill = kSdpaTransposedFill;
       block.group = *group;
+      if (const auto match = SdpaTransposedGroupedPrefill128(op);
+          match.has_value() && match->tokens > 16 &&
+          !SdpaTransposedPaddedTokens(match->group, match->tokens, match->depth)
+               .has_value() &&
+          !SdpaTransposedTiledCache(match->heads, match->rows, match->mask_rows,
+                                    match->depth, match->seq)) {
+        block.zero_pos_prefill = true;
+      }
       const size_t index = attention_blocks_.size();
       attention_blocks_.push_back(block);
       fused_attention_ops_[op.Get()] = index;
@@ -14581,7 +14652,7 @@ class TensorRtGraphBuilder {
     }
     const bool has_rel_bias = block.rel_bias.has_value();
     const bool has_sink = block.sink.has_value();
-    const bool has_pos = block.pos.has_value();
+    const bool has_pos = block.pos.has_value() || block.zero_pos_prefill;
     const bool bias_mode = has_rel_bias || has_sink || has_pos;
     nvinfer1::ITensor* rel_bias_tensor = nullptr;
     if (has_rel_bias) {
@@ -14623,17 +14694,26 @@ class TensorRtGraphBuilder {
     }
     nvinfer1::ITensor* pos_tensor = nullptr;
     if (has_pos) {
-      LITERT_ASSIGN_OR_RETURN(pos_tensor, GetTensor(*block.pos));
-      if (pos_tensor->getType() != nvinfer1::DataType::kINT32) {
+      if (block.zero_pos_prefill) {
         LITERT_ASSIGN_OR_RETURN(
-            pos_tensor, AddCastTensor(pos_tensor, nvinfer1::DataType::kINT32));
-      }
-      const int64_t expected_pos_len =
-          block.prefill_bias ? mask_in->getDimensions().d[2] : 1;
-      const nvinfer1::Dims p_dims = pos_tensor->getDimensions();
-      if (p_dims.nbDims != 1 || p_dims.d[0] != expected_pos_len) {
-        const nvinfer1::Dims target{1, {expected_pos_len}};
-        LITERT_ASSIGN_OR_RETURN(pos_tensor, ReshapeTensor(pos_tensor, target));
+            pos_tensor,
+            AddZeroPrefillPositions(
+                static_cast<int32_t>(mask_in->getDimensions().d[2])));
+      } else {
+        LITERT_ASSIGN_OR_RETURN(pos_tensor, GetTensor(*block.pos));
+        if (pos_tensor->getType() != nvinfer1::DataType::kINT32) {
+          LITERT_ASSIGN_OR_RETURN(
+              pos_tensor,
+              AddCastTensor(pos_tensor, nvinfer1::DataType::kINT32));
+        }
+        const int64_t expected_pos_len =
+            block.prefill_bias ? mask_in->getDimensions().d[2] : 1;
+        const nvinfer1::Dims p_dims = pos_tensor->getDimensions();
+        if (p_dims.nbDims != 1 || p_dims.d[0] != expected_pos_len) {
+          const nvinfer1::Dims target{1, {expected_pos_len}};
+          LITERT_ASSIGN_OR_RETURN(pos_tensor,
+                                  ReshapeTensor(pos_tensor, target));
+        }
       }
     }
     // A windowed block keeps the full caches and mask: the plugin reads
@@ -14714,9 +14794,10 @@ class TensorRtGraphBuilder {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to add CUDA decode attention plugin layer");
       }
-      const char* name = (new_keys || block.prefill_bias)
-                             ? "cuda_prefill_attention"
-                             : "cuda_decode_attention";
+      const char* name =
+          (new_keys || block.prefill_bias || block.zero_pos_prefill)
+              ? "cuda_prefill_attention"
+              : "cuda_decode_attention";
       layer->setName(KeepName(UniqueName(name)));
       auto* out = layer->getOutput(0);
       out->setName(KeepName(UniqueName(name)));
@@ -29314,6 +29395,7 @@ class TensorRtGraphBuilder {
 
   // The lowerings of the odml.rotated_linear composite and of the forms of
   // the "moe" custom op of moe_ext_op.h, as members of this builder.
+#include "litert/vendors/nvidia/compiler/float_prefill_attention_lowering.inc"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_lowering.inc"
 #include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"
 #include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"

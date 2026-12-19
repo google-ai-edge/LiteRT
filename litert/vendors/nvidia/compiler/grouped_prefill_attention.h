@@ -1,0 +1,151 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_GROUPED_PREFILL_ATTENTION_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_GROUPED_PREFILL_ATTENTION_H_
+
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <optional>
+
+namespace litert::nvidia {
+
+// Pure host predicate recognizing grouped-query prefill attention over float
+// (FP16-stored) KV caches at head depth 128, lowered onto the tiled depth-128
+// prefill attention path of DecodeAttentionPlugin with zero-byte workspace.
+inline constexpr int32_t kGroupedPrefillAttentionDepth = 128;
+inline constexpr int32_t kGroupedPrefillMinRowsExclusive = 16;
+
+enum class GroupedPrefillValueType {
+  kFloat32,
+  kFloat16,
+  kBFloat16,
+  kBool,
+  kOther,
+};
+
+struct GroupedPrefillAttentionDesc {
+  // Logical shapes declared in the graph:
+  //   q:    [1, Hq, Q2, D]
+  //   k:    [1, H,  S,  D]
+  //   v:    [1, H,  D,  S] (transposed value cache)
+  //   mask: [1, 1,  M,  S]
+  //   out:  [1, Hq, Q2, D]
+  std::array<int32_t, 4> q_dims = {};
+  std::array<int32_t, 4> k_dims = {};
+  std::array<int32_t, 4> v_dims = {};
+  std::array<int32_t, 4> mask_dims = {};
+  std::array<int32_t, 4> out_dims = {};
+  GroupedPrefillValueType q_type = GroupedPrefillValueType::kOther;
+  GroupedPrefillValueType k_type = GroupedPrefillValueType::kOther;
+  GroupedPrefillValueType v_type = GroupedPrefillValueType::kOther;
+  GroupedPrefillValueType mask_type = GroupedPrefillValueType::kOther;
+  GroupedPrefillValueType out_type = GroupedPrefillValueType::kOther;
+  bool caches_quantized = false;
+  bool fp16_cache_storage = true;
+};
+
+struct GroupedPrefillAttentionMatch {
+  int32_t heads = 0;      // H (KV heads)
+  int32_t group = 0;      // Hq / H
+  int32_t tokens = 0;     // Q2
+  int32_t rows = 0;       // group * Q2 (query rows per KV head)
+  int32_t mask_rows = 0;  // M
+  int32_t depth = 0;      // D (128)
+  int32_t seq = 0;        // S (cache length)
+};
+
+inline bool IsGroupedPrefillFloatLike(GroupedPrefillValueType type) {
+  return type == GroupedPrefillValueType::kFloat32 ||
+         type == GroupedPrefillValueType::kFloat16 ||
+         type == GroupedPrefillValueType::kBFloat16;
+}
+
+inline bool IsGroupedPrefillFp16StoredCache(GroupedPrefillValueType type,
+                                            bool fp16_cache_storage) {
+  return type == GroupedPrefillValueType::kFloat16 ||
+         (type == GroupedPrefillValueType::kFloat32 && fp16_cache_storage);
+}
+
+inline std::optional<GroupedPrefillAttentionMatch> MatchGroupedPrefillAttention(
+    const GroupedPrefillAttentionDesc& desc) {
+  if (desc.caches_quantized || !IsGroupedPrefillFloatLike(desc.q_type) ||
+      !IsGroupedPrefillFloatLike(desc.out_type) ||
+      !IsGroupedPrefillFp16StoredCache(desc.k_type, desc.fp16_cache_storage) ||
+      !IsGroupedPrefillFp16StoredCache(desc.v_type, desc.fp16_cache_storage) ||
+      desc.mask_type != GroupedPrefillValueType::kBool) {
+    return std::nullopt;
+  }
+
+  for (const auto* dims : {&desc.q_dims, &desc.k_dims, &desc.v_dims,
+                           &desc.mask_dims, &desc.out_dims}) {
+    for (int32_t d : *dims) {
+      if (d <= 0) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  const auto& q = desc.q_dims;
+  const auto& k = desc.k_dims;
+  const auto& v = desc.v_dims;
+  const auto& mask = desc.mask_dims;
+  const auto& out = desc.out_dims;
+
+  if (q[0] != 1 || k[0] != 1 || v[0] != 1 || mask[0] != 1 || mask[1] != 1 ||
+      out != q) {
+    return std::nullopt;
+  }
+  if (q[1] % k[1] != 0 || k[3] != q[3] || v[1] != k[1] || v[2] != k[3] ||
+      v[3] != k[2] || mask[3] != k[2]) {
+    return std::nullopt;
+  }
+
+  const int32_t heads = k[1];
+  const int32_t group = q[1] / heads;
+  const int32_t tokens = q[2];
+  const int32_t depth = q[3];
+  const int32_t seq = k[2];
+  const int32_t mask_rows = mask[2];
+
+  if (depth != kGroupedPrefillAttentionDepth) {
+    return std::nullopt;
+  }
+  if (tokens > std::numeric_limits<int32_t>::max() / group) {
+    return std::nullopt;
+  }
+  const int32_t rows = group * tokens;
+  // Decode (<= 16 rows per KV head) keeps its existing decode-kernel path.
+  if (rows <= kGroupedPrefillMinRowsExclusive) {
+    return std::nullopt;
+  }
+  if (rows % mask_rows != 0) {
+    return std::nullopt;
+  }
+  // When q is ungrouped ([1, H * group, T, D]), reshaping to [1, H, group * T,
+  // D] places token t of group g at row g * T + t. The tiled prefill kernel
+  // indexes mask row (row % mask_rows), which aligns across groups only when
+  // mask_rows is 1 (broadcast) or T.
+  if (group > 1 && mask_rows != 1 && mask_rows != tokens) {
+    return std::nullopt;
+  }
+
+  return GroupedPrefillAttentionMatch{heads,     group, tokens, rows,
+                                      mask_rows, depth, seq};
+}
+
+}  // namespace litert::nvidia
+
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_GROUPED_PREFILL_ATTENTION_H_
