@@ -108,11 +108,14 @@ if(LITERT_ENABLE_GPU AND NOT APPLE AND NOT LITERT_PLATFORM_WINDOWS)
 endif()
 add_dependencies(litert_runtime mldrift_serialization_gen)
 
-# Link Apple frameworks for Metal and OpenGL interop
+# Link Apple frameworks for Metal (and OpenGL interop on macOS only)
 if(APPLE)
   set_source_files_properties(metal_info.cc PROPERTIES
     COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
-  target_link_libraries(litert_runtime PRIVATE "-framework Metal" "-framework Foundation" "-framework OpenGL")
+  target_link_libraries(litert_runtime PRIVATE "-framework Metal" "-framework Foundation")
+  if(LITERT_PLATFORM_MACOS)
+    target_link_libraries(litert_runtime PRIVATE "-framework OpenGL")
+  endif()
 endif()
 
 target_compile_options(litert_runtime PRIVATE
