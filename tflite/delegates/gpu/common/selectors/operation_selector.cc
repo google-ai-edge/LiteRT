@@ -44,6 +44,7 @@ limitations under the License.
 #include "tflite/delegates/gpu/common/task/tensor_desc.h"
 #include "tflite/delegates/gpu/common/task/weights_conversion.h"
 #include "tflite/delegates/gpu/common/task/weights_layout.h"
+#include "tflite/delegates/gpu/common/tasks/batched_matmul.h"
 #include "tflite/delegates/gpu/common/tasks/elementwise.h"
 #include "tflite/delegates/gpu/common/tasks/mean_stddev_normalization.h"
 #include "tflite/delegates/gpu/common/tensor.h"
@@ -371,67 +372,22 @@ absl::Status GPUOperationFromNodePart0(
           "No support of ", node.operation.type, " with this parameters"));
     }
     case OperationType::BATCHED_MATMUL: {
-      // Matmul replaced with this sequence:
-      //   1) Transpose second tensor(weights). (D0xD1xHxW)->(WxD0xD1xH)
-      //   2) Run convolution with runtime weights
-      //   if batch != 1, input reshaped to hwc and output reshaped from hwc
-      auto first_shape = inputs[0]->tensor.shape;
-      auto second_shape = inputs[1]->tensor.shape;
-      auto dst_shape = outputs[0]->tensor.shape;
-      gpu_subgraph->operations.clear();
-      int src_id = static_cast<int>(inputs[0]->id);
-      int dst_id = static_cast<int>(outputs[0]->id);
-      const OHWI weights_shape(second_shape.c, second_shape.b, second_shape.h,
-                               second_shape.w);
-      const BHWC weights_shape_bhwc(weights_shape.o, weights_shape.h,
-                                    weights_shape.w, weights_shape.i);
-      if (dst_shape.b != 1) {
-        const BHWC hwc_input_shape(1, first_shape.b * first_shape.h,
-                                   first_shape.w, first_shape.c);
-        const BHWC hwc_output_shape(1, dst_shape.b * dst_shape.h, dst_shape.w,
-                                    dst_shape.c);
-        TensorDescriptor hwc_input_desc = {
-            op_def.src_tensors[0].GetDataType(),
-            op_def.src_tensors[0].GetStorageType(), Layout::BHWC};
-        TensorDescriptor hwc_output_desc = {
-            op_def.dst_tensors[0].GetDataType(),
-            op_def.dst_tensors[0].GetStorageType(), Layout::BHWC};
-        src_id = gpu_subgraph->AddTensor(hwc_input_shape, hwc_input_desc);
-        dst_id = gpu_subgraph->AddTensor(hwc_output_shape, hwc_output_desc);
-
-        OperationDef reshape_input_def;
-        reshape_input_def.precision = op_def.precision;
-        reshape_input_def.src_tensors.push_back(op_def.src_tensors[0]);
-        reshape_input_def.dst_tensors.push_back(hwc_input_desc);
-        gpu_subgraph->operations.push_back({});
-        auto& reshape_input_op = gpu_subgraph->operations.back();
-        SelectReshape(first_shape.c, first_shape.c, reshape_input_def,
-                      &reshape_input_op.operation);
-        reshape_input_op.input_ids = {static_cast<int>(inputs[0]->id)};
-        reshape_input_op.output_ids = {src_id};
-        reshape_input_op.name = "mat_mul_reshape_input";
+      if (inputs.size() != 2) {
+        return absl::UnimplementedError(absl::StrCat(
+            "No support of ", node.operation.type, " with this parameters"));
       }
-      OperationDef conv_def = op_def;
-      RETURN_IF_ERROR(AddDynamicConv(
-          hints, gpu_info, conv_def, op_type, first_shape, weights_shape,
-          dst_shape, src_id, inputs[1]->id, dst_id, gpu_subgraph));
-      if (dst_shape.b != 1) {
-        TensorDescriptor hwc_output_desc = {
-            op_def.dst_tensors[0].GetDataType(),
-            op_def.dst_tensors[0].GetStorageType(), Layout::BHWC};
-
-        OperationDef reshape_output_def;
-        reshape_output_def.precision = op_def.precision;
-        reshape_output_def.src_tensors.push_back(hwc_output_desc);
-        reshape_output_def.dst_tensors.push_back(op_def.dst_tensors[0]);
-        gpu_subgraph->operations.push_back({});
-        auto& reshape_output_op = gpu_subgraph->operations.back();
-        SelectReshape(dst_shape.c, dst_shape.c, reshape_output_def,
-                      &reshape_output_op.operation);
-        reshape_output_op.input_ids = {dst_id};
-        reshape_output_op.output_ids = {static_cast<int>(outputs[0]->id)};
-        reshape_output_op.name = "mat_mul_reshape_output";
+      auto attr =
+          absl::any_cast<BatchedMatMulAttributes>(node.operation.attributes);
+      const auto& first_shape = inputs[0]->tensor.shape;
+      const auto& second_shape = inputs[1]->tensor.shape;
+      if (!IsBatchedMatMulSupported(first_shape, second_shape, attr.adj_x,
+                                    attr.adj_y)) {
+        return absl::UnimplementedError(
+            "Unsupported BATCH_MATMUL shapes or adj_x/adj_y flags");
       }
+      BatchedMatMul operation = CreateBatchedMatMul(
+          op_def, first_shape, second_shape, attr.adj_x, attr.adj_y);
+      *gpu_op = std::make_unique<BatchedMatMul>(std::move(operation));
       return absl::OkStatus();
     }
     case OperationType::CAST:
