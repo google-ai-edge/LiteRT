@@ -57,6 +57,7 @@
 #include "litert/vendors/nvidia/compiler/argmax_plugin.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/blockwise_fc_weights.h"
+#include "litert/vendors/nvidia/compiler/blockwise_int8_fc.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
@@ -753,6 +754,9 @@ struct DerivedBlockwiseInt4 {
 };
 std::optional<DerivedBlockwiseInt4> DerivedBlockwiseInt4Weights(
     const Tensor& tensor);
+BlockwiseInt8TargetType BlockwiseInt8TargetForOp(const Op& op);
+std::optional<BlockwiseInt8FcMatch> MatchBlockwiseInt8FcOp(
+    const Tensor& tensor, BlockwiseInt8TargetType target);
 bool BlockwiseFcPathEnabled();
 std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
     const Op& op, std::vector<float>* block_scales = nullptr);
@@ -4475,6 +4479,22 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
     }
     weights_blockwise = true;
   }
+  if (!native_blockwise && !direct_fp8 && !weights_float &&
+      !weights_quantized && !weights_blockwise && input_float &&
+      output_float) {
+    if (const auto blockwise_int8 = MatchBlockwiseInt8FcOp(
+            op.Inputs()[1], BlockwiseInt8TargetForOp(op));
+        blockwise_int8.has_value()) {
+      LITERT_ASSIGN_OR_RETURN(auto in_type, op.Inputs()[0].RankedTensorType());
+      const auto in_dims = in_type.Layout().Dimensions();
+      if (in_dims.size() < 2 || in_dims.back() != blockwise_int8->columns) {
+        LogFullyConnectedReject(
+            op, "blockwise INT8 weights: input shape does not match weights");
+        return false;
+      }
+      weights_blockwise = true;
+    }
+  }
   if (!weights_float && !weights_quantized && !weights_blockwise &&
       !direct_fp8) {
     LogFullyConnectedReject(
@@ -5195,6 +5215,81 @@ std::optional<DerivedBlockwiseInt4> DerivedBlockwiseInt4Weights(
     }
   }
   return derived;
+}
+
+// Target float type for host-folded symmetric blockwise INT8 FC weights
+// at partition time. When the op's float activations are natively FP16
+// under BF16 mode, conservatively validate against FP16 bounds in case
+// SubgraphComputesFloat16 selects kHALF at build time.
+BlockwiseInt8TargetType BlockwiseInt8TargetForOp(const Op& op) {
+  switch (TensorRtActivationMode()) {
+    case ActivationMode::kFloat32:
+      return BlockwiseInt8TargetType::kFloat32;
+    case ActivationMode::kFp16:
+      return BlockwiseInt8TargetType::kFloat16;
+    case ActivationMode::kBf16:
+      return !op.Inputs().empty() &&
+                     op.Inputs()[0].ElementType() ==
+                         litert::ElementType::Float16
+                 ? BlockwiseInt8TargetType::kFloat16
+                 : BlockwiseInt8TargetType::kBFloat16;
+  }
+  return BlockwiseInt8TargetType::kBFloat16;
+}
+
+// Symmetric blockwise INT8 weights [rows, columns] with FP16 or FP32
+// block scales and no zero points (blockwise_int8_fc.h). Not under the
+// diffusion partition policy.
+std::optional<BlockwiseInt8FcMatch> MatchBlockwiseInt8FcOp(
+    const Tensor& tensor, BlockwiseInt8TargetType target) {
+  if (DiffusionPolicyRequested() ||
+      tensor.ElementType() != litert::ElementType::Int8 ||
+      tensor.QTypeId() != kLiteRtQuantizationBlockWise ||
+      !tensor.HasWeights()) {
+    return std::nullopt;
+  }
+  const auto q = tensor.BlockWiseQuantization();
+  if (q.scales == nullptr || q.zero_points != nullptr) {
+    return std::nullopt;
+  }
+  const auto type = tensor.RankedTensorType();
+  const Tensor scales(tensor.Context(), q.scales);
+  const auto scales_type = scales.RankedTensorType();
+  if (!type || !scales_type) {
+    return std::nullopt;
+  }
+  const BlockwiseInt8ScaleType scale_type =
+      scales.ElementType() == litert::ElementType::Float16
+          ? BlockwiseInt8ScaleType::kFloat16
+      : scales.ElementType() == litert::ElementType::Float32
+          ? BlockwiseInt8ScaleType::kFloat32
+          : BlockwiseInt8ScaleType::kOther;
+  BlockwiseInt8FcFacts facts;
+  facts.int8 = true;
+  facts.constant = true;
+  facts.blockwise = true;
+  for (auto dim : type->Layout().Dimensions()) {
+    facts.dims.push_back(dim);
+  }
+  facts.weight_bytes = tensor.Weights().Bytes().size();
+  facts.block_size = q.block_size;
+  facts.has_scales = true;
+  facts.scales_constant = scales.HasWeights();
+  facts.scales_type = scale_type;
+  for (auto dim : scales_type->Layout().Dimensions()) {
+    facts.scales_dims.push_back(dim);
+  }
+  if (facts.scales_constant) {
+    facts.scales_bytes = scales.Weights().Bytes().size();
+  }
+  facts.has_zero_points = false;
+  const BlockwiseInt8FcMatch match = MatchBlockwiseInt8Fc(facts);
+  if (!match.matched ||
+      !BlockwiseInt8ScalesAreUsable(scales.Weights().Bytes(), scale_type,
+                                    target)) {
+    return std::nullopt;
+  }
+  return match;
 }
 
 // Whether blockwise weights have a lowering: the CUDA GEMV and GEMM paths
@@ -19282,6 +19377,14 @@ class TensorRtGraphBuilder {
           derived.has_value()) {
         return LowerDerivedBlockwiseFullyConnected(op, *derived, input);
       }
+      if (IsFloatLike(op.Inputs()[0].ElementType()) &&
+          IsFloatLike(op.Outputs()[0].ElementType())) {
+        if (const auto blockwise_int8 = MatchBlockwiseInt8FcOp(
+                op.Inputs()[1], CurrentBlockwiseInt8TargetType());
+            blockwise_int8.has_value()) {
+          return LowerBlockwiseInt8FullyConnected(op, *blockwise_int8, input);
+        }
+      }
     }
     const int cuda_gemm_bits =
         op.Inputs()[1].ElementType() == litert::ElementType::Int4
@@ -29674,6 +29777,7 @@ class TensorRtGraphBuilder {
 
   // The lowerings of the odml.rotated_linear composite and of the forms of
   // the "moe" custom op of moe_ext_op.h, as members of this builder.
+#include "litert/vendors/nvidia/compiler/blockwise_int8_fc_lowering.inc"
 #include "litert/vendors/nvidia/compiler/float_prefill_attention_lowering.inc"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_lowering.inc"
 #include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"

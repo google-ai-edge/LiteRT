@@ -1825,6 +1825,7 @@ cc_library(
     ],
     tags = ["manual"],
     textual_hdrs = [
+        "blockwise_int8_fc_lowering.inc",
         "float_prefill_attention_lowering.inc",
         "hc_inject_norm_lowering.inc",
         "moe_ext_lowering.inc",
@@ -1835,6 +1836,7 @@ cc_library(
         ":argmax_plugin",
         ":aux_stream_policy",
         ":blockwise_fc_weights",
+        ":blockwise_int8_fc",
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
@@ -2660,6 +2662,28 @@ cc_test(
     srcs = ["kv_row_cast_test.cc"],
     deps = [
         ":kv_row_cast",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Symmetric blockwise INT8 weights of a fully connected op (no zero points),
+# host-folded into float compute constants. Free of TensorRT.
+cc_library(
+    name = "blockwise_int8_fc",
+    hdrs = ["blockwise_int8_fc.h"],
+    deps = [
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "blockwise_int8_fc_test",
+    srcs = ["blockwise_int8_fc_test.cc"],
+    deps = [
+        ":blockwise_int8_fc",
+        ":diffusion_lowering",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
