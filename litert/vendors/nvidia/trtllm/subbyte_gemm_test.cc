@@ -2889,4 +2889,168 @@ TEST(SubbyteGemmTest, GroupedGemmWideCapturedReplayBitExact) {
   }
 }
 
+// The inputs of a dense product, a function of the shape and a seed alone:
+// BF16 activations with rows of different magnitude, random INT4 weights with
+// -8 in every channel, FP16 scales per block of shape.scale_block input dims
+// (BF16 scales per channel for 0) and the scale vector of a fused norm.
+struct FixedProduct {
+  LiteRtNvidiaGemmShape shape;
+  std::vector<uint16_t> activation;
+  std::vector<uint8_t> weights;
+  std::vector<uint16_t> scales;
+  std::vector<float> norm_scale;
+};
+
+FixedProduct MakeFixedProduct(const LiteRtNvidiaGemmShape& shape,
+                              uint32_t seed) {
+  FixedProduct product;
+  product.shape = shape;
+  const int input = shape.input_size;
+  const int channels =
+      shape.gate != 0 ? 2 * shape.output_size : shape.output_size;
+  uint32_t state = seed + 2654435761u * static_cast<uint32_t>(shape.rows) +
+                   40503u * static_cast<uint32_t>(input) +
+                   static_cast<uint32_t>(channels);
+  if (state == 0) state = 1;
+  const auto next = [&]() -> float {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;  // [-1, 1)
+  };
+  product.activation.resize(static_cast<size_t>(shape.rows) * input);
+  for (size_t i = 0; i < product.activation.size(); ++i) {
+    const size_t row = i / input;
+    float value = next() * (1.0f + static_cast<float>(row % 5) * 2.5f);
+    if (i % 1009 == 0) value *= 24.0f;
+    product.activation[i] = FloatToBf16Bits(value);
+  }
+  product.weights.resize(static_cast<size_t>(channels) * input / 2);
+  for (uint8_t& byte : product.weights) {
+    state = state * 1664525u + 1013904223u;
+    byte = static_cast<uint8_t>(state >> 24);
+  }
+  for (int channel = 0; channel < channels; ++channel) {
+    // -8, the value without a positive counterpart, in both nibbles.
+    uint8_t* row = product.weights.data() +
+                   static_cast<size_t>(channel) * input / 2;
+    row[channel % (input / 2)] = 0x88;
+  }
+  const int blocks = shape.scale_block != 0 ? input / shape.scale_block : 1;
+  product.scales.resize(static_cast<size_t>(channels) * blocks);
+  for (uint16_t& scale : product.scales) {
+    const float value = 0.002f + 0.004f * std::fabs(next());
+    scale = shape.scale_block != 0 ? FloatToHalfBits(value)
+                                   : FloatToBf16Bits(value);
+  }
+  product.norm_scale.resize(input);
+  for (int i = 0; i < input; ++i) {
+    product.norm_scale[i] = 0.75f + 0.5f * std::fabs(next());
+  }
+  return product;
+}
+
+constexpr float kFixedNormEps = 1e-6f;
+constexpr float kFixedNormMultiplier = 1.25f;
+
+// The BF16 bits LiteRtNvidiaLaunchBf16Int4GemmNormed gives for the product,
+// with the fused norm of its rows when `normed`. Empty after a failure.
+std::vector<uint16_t> LaunchFixedProduct(const FixedProduct& product,
+                                         bool normed) {
+  const LiteRtNvidiaGemmShape& shape = product.shape;
+  std::vector<uint16_t> output;
+  auto activation = Upload(product.activation);
+  auto weights = Upload(product.weights);
+  auto scales = Upload(product.scales);
+  auto norm_scale = Upload(product.norm_scale);
+  const size_t output_bytes =
+      static_cast<size_t>(shape.rows) * shape.output_size * sizeof(uint16_t);
+  auto output_device = AllocateCuda(output_bytes);
+  auto workspace = AllocateCuda(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape));
+  if (activation == nullptr || weights == nullptr || scales == nullptr ||
+      norm_scale == nullptr || output_device == nullptr ||
+      workspace == nullptr) {
+    return output;
+  }
+  EXPECT_EQ(cudaMemset(output_device.get(), 0xff, output_bytes), cudaSuccess);
+  const cudaError_t status = LiteRtNvidiaLaunchBf16Int4GemmNormed(
+      &shape, activation.get(),
+      normed ? static_cast<const float*>(norm_scale.get()) : nullptr,
+      kFixedNormEps, kFixedNormMultiplier,
+      static_cast<const uint8_t*>(weights.get()), scales.get(),
+      output_device.get(), workspace.get(), /*stream=*/nullptr);
+  EXPECT_EQ(status, cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  if (status != cudaSuccess) return output;
+  output.resize(static_cast<size_t>(shape.rows) * shape.output_size);
+  EXPECT_EQ(cudaMemcpy(output.data(), output_device.get(), output_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return output;
+}
+
+uint64_t Fnv1a(const std::vector<uint16_t>& values) {
+  uint64_t hash = 14695981039346656037ull;
+  for (const uint16_t value : values) {
+    hash = (hash ^ (value & 0xffu)) * 1099511628211ull;
+    hash = (hash ^ (value >> 8)) * 1099511628211ull;
+  }
+  return hash;
+}
+
+// The products of fixed inputs, launched twice, are the same bits, and their
+// checksums are logged: two builds of this test on one device print the same
+// lines exactly when the launch gives the same bits in both, which is how a
+// change to this file's kernels is held to leaving the products of existing
+// models as they were. (The checksums are not asserted: the FP16 sums of the
+// tensor cores are not specified across GPU architectures.)
+TEST(SubbyteGemmTest, FixedProductsRepeatBitForBitAndLogChecksums) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  // Per-channel and block-32 scales, each gate, odd and even chunk counts,
+  // rows the register-cached pre-pass takes (at most 4,096 dims) and wider
+  // ones, a partial last column tile, and tall and wide prefill products.
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {128, 64, 128, kLiteRtNvidiaGemmGateNone, 32},
+      {128, 2816, 704, kLiteRtNvidiaGemmGateNone, 32},
+      {256, 832, 200, kLiteRtNvidiaGemmGateGeluErf, 32},
+      {256, 2112, 258, kLiteRtNvidiaGemmGateSilu, 32},
+      {128, 2816, 704, kLiteRtNvidiaGemmGateGeluTanh, 32},
+      {256, 2112, 256, kLiteRtNvidiaGemmGateNone, 0},
+      {128, 1536, 250, kLiteRtNvidiaGemmGateSilu, 0},
+      {128, 6144, 7168, kLiteRtNvidiaGemmGateNone, 32},
+      {1024, 4096, 6144, kLiteRtNvidiaGemmGateNone, 32},
+      {1024, 6144, 1024, kLiteRtNvidiaGemmGateNone, 32},
+      {128, 18432, 512, kLiteRtNvidiaGemmGateNone, 32},
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    ASSERT_TRUE(LiteRtNvidiaSubbyteGemmSupports(&shape));
+    const FixedProduct product = MakeFixedProduct(shape, /*seed=*/20261219u);
+    for (const bool normed : {false, true}) {
+      for (const int32_t async_mode : {0, 1}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << shape.rows << " input_size="
+                     << shape.input_size << " output_size=" << shape.output_size
+                     << " gate=" << shape.gate << " scale_block="
+                     << shape.scale_block << " normed=" << normed
+                     << " async=" << async_mode);
+        ScopedGemmAsyncPipeline async_guard(async_mode);
+        const std::vector<uint16_t> first = LaunchFixedProduct(product, normed);
+        const std::vector<uint16_t> second =
+            LaunchFixedProduct(product, normed);
+        ASSERT_FALSE(first.empty());
+        EXPECT_EQ(first, second);
+        std::printf(
+            "[gemm-checksum] rows=%d input=%d output=%d gate=%d block=%d "
+            "normed=%d async=%d fnv1a=%016llx\n",
+            shape.rows, shape.input_size, shape.output_size, shape.gate,
+            shape.scale_block, normed ? 1 : 0, async_mode,
+            static_cast<unsigned long long>(Fnv1a(first)));
+      }
+    }
+  }
+}
+
 }  // namespace
