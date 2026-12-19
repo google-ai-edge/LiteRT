@@ -1472,6 +1472,7 @@ cc_test(
     }),
     deps = [
         ":gemma4_head_kernels",
+        "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia/compiler:grouped_prefill_attention",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",

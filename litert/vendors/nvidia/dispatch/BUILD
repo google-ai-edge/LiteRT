@@ -672,6 +672,49 @@ cc_test(
 )
 
 cc_test(
+    name = "bounds_mask_dispatch_test",
+    srcs = ["bounds_mask_dispatch_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dispatch_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_requirements",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/util:tensor_type_util",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/compiler:quant_attention_test_graph",
+        "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
     name = "aot_engine_residency_test",
     srcs = ["aot_engine_residency_test.cc"],
     tags = [

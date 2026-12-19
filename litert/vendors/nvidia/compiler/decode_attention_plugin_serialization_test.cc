@@ -152,7 +152,7 @@ TEST(DecodeAttentionPluginSerializationTest,
   auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
       getPluginRegistry()->getCreator("LiteRtNvidiaDecodeAttention", "1", ""));
   ASSERT_NE(creator, nullptr);
-  EXPECT_EQ(creator->getFieldNames()->nbFields, 12);
+  EXPECT_EQ(creator->getFieldNames()->nbFields, 13);
 
   // Legacy plugin without bias/sink/pos serializes exact legacy 9 fields.
   std::unique_ptr<nvinfer1::IPluginV3> legacy(
@@ -164,6 +164,7 @@ TEST(DecodeAttentionPluginSerializationTest,
   EXPECT_FALSE(FindInt32Field(legacy_fields, "has_rel_bias", nullptr));
   EXPECT_FALSE(FindInt32Field(legacy_fields, "has_sink", nullptr));
   EXPECT_FALSE(FindInt32Field(legacy_fields, "has_pos", nullptr));
+  EXPECT_FALSE(FindInt32Field(legacy_fields, "bounds_mask", nullptr));
 
   // Legacy 9-field payload deserializes cleanly and accepts 4 inputs.
   std::unique_ptr<nvinfer1::IPluginV3> restored_legacy(creator->createPlugin(
@@ -190,6 +191,9 @@ TEST(DecodeAttentionPluginSerializationTest,
   EXPECT_EQ(has_rel, 1);
   EXPECT_EQ(has_sink, 1);
   EXPECT_EQ(has_pos, 1);
+
+  // Non-bounds bias plugin keeps exact 12-field schema with no bounds_mask.
+  EXPECT_FALSE(FindInt32Field(sliding_fields, "bounds_mask", nullptr));
 
   std::unique_ptr<nvinfer1::IPluginV3> cloned(sliding->clone());
   ASSERT_NE(cloned, nullptr);
@@ -591,6 +595,111 @@ TEST(DecodeAttentionPluginSerializationTest,
           << "bits=" << cache_bits << " seq=" << seq;
     }
   }
+}
+
+TEST(DecodeAttentionPluginSerializationTest,
+     BoundsMaskRoundTripAndDescriptorValidation) {
+  EnsureDecodeAttentionPluginRegistered();
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaDecodeAttention", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  // bounds_mask is only valid in bias/prefill mode.
+  EXPECT_EQ(CreateDecodeAttentionPlugin(
+                -1.0e9f, /*new_keys=*/false, nullptr, /*window=*/0,
+                /*row_tokens=*/0, /*has_rel_bias=*/false, /*has_sink=*/false,
+                /*has_pos=*/false, /*bounds_mask=*/true),
+            nullptr);
+
+  // Prefill plugin with pos + bounds_mask serializes 13 fields and round-trips.
+  std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateDecodeAttentionPlugin(
+      -1.0e9f, /*new_keys=*/false, nullptr, /*window=*/65536, /*row_tokens=*/0,
+      /*has_rel_bias=*/false, /*has_sink=*/false, /*has_pos=*/true,
+      /*bounds_mask=*/true));
+  ASSERT_NE(plugin, nullptr);
+  const auto* fields = RuntimeOf(plugin.get())->getFieldsToSerialize();
+  ASSERT_NE(fields, nullptr);
+  EXPECT_EQ(fields->nbFields, 13);
+  int32_t bounds_flag = 0;
+  EXPECT_TRUE(FindInt32Field(fields, "bounds_mask", &bounds_flag));
+  EXPECT_EQ(bounds_flag, 1);
+
+  std::unique_ptr<nvinfer1::IPluginV3> cloned(plugin->clone());
+  ASSERT_NE(cloned, nullptr);
+  std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+      "bounds_prefill", RuntimeOf(cloned.get())->getFieldsToSerialize(),
+      nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(RuntimeOf(restored.get())->getFieldsToSerialize()->nbFields, 13);
+
+  auto* runtime = RuntimeOf(restored.get());
+  auto* build = BuildOf(restored.get());
+  ASSERT_NE(runtime, nullptr);
+  ASSERT_NE(build, nullptr);
+
+  constexpr int32_t kHeads = 2;
+  constexpr int32_t kGroup = 8;
+  constexpr int32_t kTokens = 128;
+  constexpr int32_t kRows = kGroup * kTokens;
+  constexpr int32_t kSeq = 65536;
+
+  std::array<nvinfer1::PluginTensorDesc, 5> inputs{};
+  inputs[0].dims = nvinfer1::Dims4{1, kHeads, kRows, 128};
+  inputs[0].type = nvinfer1::DataType::kBF16;
+  inputs[1].dims = nvinfer1::Dims4{1, kHeads, kSeq, 128};
+  inputs[1].type = nvinfer1::DataType::kHALF;
+  inputs[2] = inputs[1];
+  inputs[3].dims = nvinfer1::Dims2{kTokens + 1, 2};
+  inputs[3].type = nvinfer1::DataType::kINT32;
+  inputs[4].dims.nbDims = 1;
+  inputs[4].dims.d[0] = kTokens;
+  inputs[4].type = nvinfer1::DataType::kINT32;
+  for (auto& input : inputs) {
+    input.format = nvinfer1::TensorFormat::kLINEAR;
+  }
+  nvinfer1::PluginTensorDesc output = inputs[0];
+
+  EXPECT_EQ(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
+
+  std::array<nvinfer1::DynamicPluginTensorDesc, 6> io{};
+  for (int i = 0; i < 5; ++i) {
+    io[i].desc = inputs[i];
+    io[i].min = io[i].opt = io[i].max = inputs[i].dims;
+  }
+  io[5].desc = output;
+  io[5].min = io[5].opt = io[5].max = output.dims;
+  for (int pos = 0; pos < 6; ++pos) {
+    EXPECT_TRUE(build->supportsFormatCombination(pos, io.data(), 5, 1))
+        << "pos=" << pos;
+  }
+  // Input 3 must be INT32 when bounds_mask is set (BOOL is rejected).
+  io[3].desc.type = nvinfer1::DataType::kBOOL;
+  EXPECT_FALSE(build->supportsFormatCombination(3, io.data(), 5, 1));
+  io[3].desc.type = nvinfer1::DataType::kINT32;
+
+  EXPECT_EQ(build->getWorkspaceSize(io.data(), 5, &io[5], 1), 0u);
+
+  // Invalid bounds-mask shapes and types must be rejected.
+  inputs[3].type = nvinfer1::DataType::kBOOL;
+  EXPECT_NE(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
+  inputs[3].type = nvinfer1::DataType::kINT32;
+
+  inputs[3].dims = nvinfer1::Dims4{1, 1, kTokens, kSeq};
+  EXPECT_NE(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
+  inputs[3].dims = nvinfer1::Dims2{kTokens + 1, 3};
+  EXPECT_NE(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
+  inputs[3].dims = nvinfer1::Dims2{1, 2};
+  EXPECT_NE(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
+  inputs[3].dims = nvinfer1::Dims2{kTokens + 2, 2};
+  EXPECT_NE(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
+  inputs[3].dims = nvinfer1::Dims2{kTokens + 1, 2};
+
+  // Depth != 128 must be rejected.
+  inputs[0].dims.d[3] = 256;
+  inputs[1].dims.d[3] = 256;
+  inputs[2].dims.d[3] = 256;
+  output.dims.d[3] = 256;
+  EXPECT_NE(runtime->onShapeChange(inputs.data(), 5, &output, 1), 0);
 }
 
 }  // namespace

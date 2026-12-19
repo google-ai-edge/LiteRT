@@ -201,6 +201,40 @@ inline std::vector<int32_t> ComputeBoundedPrefillPositions(
   return positions;
 }
 
+// Thresholds for encoding a 4D BOOL attention mask input [1, 1, rows, cols]
+// as a compact INT32 [rows + 1, 2] interval-bounds table when every live
+// consumer in the subgraph is a tiled depth-128 prefill attention block.
+inline constexpr int32_t kBoundsMaskMinRows = 2;
+inline constexpr int32_t kBoundsMaskMinCols = 4096;
+inline constexpr uint64_t kBoundsMaskMinBytes = uint64_t{4} << 20;
+
+struct BoundsMaskInputDesc {
+  bool enabled = true;
+  bool is_bool = false;
+  bool is_excluded = false;
+  int32_t rank = 0;
+  std::array<int64_t, 4> dims = {};
+  size_t live_prefill_bias_consumers = 0;
+  size_t other_live_consumers = 0;
+};
+
+inline bool ShouldUseBoundsMaskInput(const BoundsMaskInputDesc& desc) {
+  if (!desc.enabled || !desc.is_bool || desc.is_excluded || desc.rank != 4 ||
+      desc.live_prefill_bias_consumers == 0 || desc.other_live_consumers != 0) {
+    return false;
+  }
+  if (desc.dims[0] != 1 || desc.dims[1] != 1 ||
+      desc.dims[2] < kBoundsMaskMinRows ||
+      desc.dims[2] >= std::numeric_limits<int32_t>::max() ||
+      desc.dims[3] < kBoundsMaskMinCols ||
+      desc.dims[3] > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  const uint64_t rows = static_cast<uint64_t>(desc.dims[2]);
+  const uint64_t cols = static_cast<uint64_t>(desc.dims[3]);
+  return rows * cols >= kBoundsMaskMinBytes;
+}
+
 }  // namespace litert::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_GROUPED_PREFILL_ATTENTION_H_

@@ -254,5 +254,67 @@ TEST_F(BoundInPlaceTest, ClassifiesSharedOutputAndFormatsStagingWarning) {
   EXPECT_NE(warning.find(std::to_string(size_t{16} << 20)), std::string::npos);
 }
 
+TEST(MaskBoundsNameTest, EncodesParsesAndComputesLogicalBytes) {
+  const std::string tagged = MaskBoundsInputName("input_2_tensor_2", 65536);
+  EXPECT_EQ(tagged, "input_2_tensor_2__litert_mask_bounds_65536");
+  EXPECT_EQ(MaskBoundsCols(tagged), 65536);
+  EXPECT_TRUE(IsMaskBoundsInput(tagged));
+  EXPECT_FALSE(IsTransposedValueCacheTensor(tagged));
+  EXPECT_EQ(InPlaceStateInput(tagged), -1);
+
+  EXPECT_EQ(MaskBoundsCols(MaskBoundsInputName("m", 1)), 1);
+  EXPECT_EQ(
+      MaskBoundsCols(
+          MaskBoundsInputName("m", std::numeric_limits<int32_t>::max())),
+      std::numeric_limits<int32_t>::max());
+
+  for (const char* bad : {
+           "",
+           "input_2_tensor_2",
+           "input_2__litert_mask_bounds_",
+           "input_2__litert_mask_bounds_0",
+           "input_2__litert_mask_bounds_065536",
+           "input_2__litert_mask_bounds_-65536",
+           "input_2__litert_mask_bounds_65536x",
+           "input_2__litert_mask_bounds_65536_extra",
+           "input_2__litert_mask_bounds_2147483648",
+           "input_2__litert_mask_bounds_99999999999",
+       }) {
+    EXPECT_EQ(MaskBoundsCols(bad), 0) << bad;
+    EXPECT_FALSE(IsMaskBoundsInput(bad)) << bad;
+  }
+
+  // Engine tensor is INT32 [rows + 1, 2] -> (rows + 1) * 8 bytes.
+  EXPECT_EQ(MaskBoundsLogicalBytes(tagged, (size_t{1024} + 1) * 8),
+            size_t{1024} * 65536);
+  const std::string long_ctx = MaskBoundsInputName("input_2", 737280);
+  EXPECT_EQ(MaskBoundsLogicalBytes(long_ctx, (size_t{128} + 1) * 8),
+            size_t{128} * 737280);
+
+  // Invalid / untagged / undersized / misaligned engine byte counts return 0.
+  EXPECT_EQ(MaskBoundsLogicalBytes("input_2", (size_t{1024} + 1) * 8), 0u);
+  EXPECT_EQ(MaskBoundsLogicalBytes(tagged, 0), 0u);
+  EXPECT_EQ(MaskBoundsLogicalBytes(tagged, 8), 0u);   // 0 logical rows
+  EXPECT_EQ(MaskBoundsLogicalBytes(tagged, 12), 0u);  // not a multiple of 8
+  EXPECT_EQ(MaskBoundsLogicalBytes(
+                MaskBoundsInputName("m", std::numeric_limits<int32_t>::max()),
+                std::numeric_limits<size_t>::max() - 7),
+            0u);
+}
+
+TEST(MaskBoundsNameTest, PacksAndUnpacksFallbackPointerBits) {
+  for (const uint64_t value : {
+           uint64_t{0},
+           uint64_t{0x12345678ULL},
+           uint64_t{0x7f123456789abcdeULL},
+           uint64_t{0x8000000080000000ULL},
+           uint64_t{0xffffffffffffffffULL},
+       }) {
+    int32_t pair[2] = {0, 0};
+    PackMaskBoundsFallbackPtr(value, pair);
+    EXPECT_EQ(UnpackMaskBoundsFallbackPtr(pair), value);
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

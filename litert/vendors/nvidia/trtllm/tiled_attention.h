@@ -176,4 +176,18 @@ extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(
     int32_t mask_rows, int32_t heads, int32_t rows, int32_t seq, int32_t depth,
     float fill, const LiteRtNvidiaPrefillBiasParams* bias, void* out,
     cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchPrefillBiasAttention, taking a compact INT32
+// [mask_rows + 1, 2] device bounds table instead of a full [mask_rows, seq]
+// bool mask:
+//  - Rows 0..mask_rows - 1 hold per-row half-open [lo, hi) visible key
+//    intervals (empty when lo >= hi).
+//  - Row mask_rows holds a 64-bit little-endian fallback device pointer to a
+//    full [mask_rows, seq] bool mask (0 on the fast path; non-zero when a mask
+//    has disjoint intervals or non-boolean bytes).
+extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+    const void* q, bool q_bf16, const void* k, const void* v,
+    const int32_t* mask_bounds, int32_t mask_rows, int32_t heads, int32_t rows,
+    int32_t seq, int32_t depth, float fill,
+    const LiteRtNvidiaPrefillBiasParams* bias, void* out, cudaStream_t stream);
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_TILED_ATTENTION_H_

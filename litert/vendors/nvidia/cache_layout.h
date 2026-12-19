@@ -47,6 +47,7 @@ typedef struct {
 } LiteRtNvidiaSharedCacheInputs;
 
 #ifdef __cplusplus
+#include <cstddef>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -110,6 +111,87 @@ inline bool IsTransposedValueCacheTensor(std::string_view name) {
   constexpr std::string_view suffix = kTransposedValueCacheSuffix;
   return name.size() >= suffix.size() &&
          name.substr(name.size() - suffix.size()) == suffix;
+}
+
+// An engine input that represents a large 4D BOOL attention mask
+// [1, 1, rows, cols] as a compact INT32 [rows + 1, 2] interval-bounds table:
+// rows 0..rows-1 hold per-row half-open [lo, hi) visible key intervals, and
+// row `rows` holds a 64-bit little-endian fallback device pointer (0 on the
+// fast path, or a transient full BOOL device mask when any row has disjoint
+// intervals or non-boolean bytes). The logical `cols` dimension travels in the
+// engine input name so dispatch validates the caller's BOOL buffer size and
+// keeps the mask in host memory on both JIT and AOT paths without changing
+// bytecode versions.
+inline constexpr char kMaskBoundsSuffix[] = "__litert_mask_bounds_";
+
+inline std::string MaskBoundsInputName(std::string_view name, int32_t cols) {
+  return std::string(name) + kMaskBoundsSuffix + std::to_string(cols);
+}
+
+// Logical key-column count encoded by `kMaskBoundsSuffix`, or 0 if `name` does
+// not carry a valid bounds-mask suffix.
+inline int32_t MaskBoundsCols(std::string_view name) {
+  constexpr std::string_view suffix = kMaskBoundsSuffix;
+  const size_t at = name.rfind(suffix);
+  if (at == std::string_view::npos) {
+    return 0;
+  }
+  const std::string_view digits = name.substr(at + suffix.size());
+  if (digits.empty() || digits.size() > 10 || digits[0] == '0') {
+    return 0;
+  }
+  uint64_t cols = 0;
+  for (const char digit : digits) {
+    if (digit < '0' || digit > '9') {
+      return 0;
+    }
+    cols = cols * 10 + static_cast<uint64_t>(digit - '0');
+    if (cols > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return 0;
+    }
+  }
+  return static_cast<int32_t>(cols);
+}
+
+inline bool IsMaskBoundsInput(std::string_view name) {
+  return MaskBoundsCols(name) > 0;
+}
+
+// Logical BOOL mask byte size (`rows * cols`) corresponding to an engine
+// bounds-mask tensor of `engine_tensor_bytes` = `(rows + 1) * 2 *
+// sizeof(int32_t)`. Returns 0 if `name` is not a bounds-mask input or
+// `engine_tensor_bytes` is invalid / overflows `size_t`.
+inline size_t MaskBoundsLogicalBytes(std::string_view name,
+                                     size_t engine_tensor_bytes) {
+  const int32_t cols = MaskBoundsCols(name);
+  constexpr size_t kRowBytes = 2 * sizeof(int32_t);
+  if (cols <= 0 || engine_tensor_bytes < 2 * kRowBytes ||
+      engine_tensor_bytes % kRowBytes != 0) {
+    return 0;
+  }
+  const size_t rows = engine_tensor_bytes / kRowBytes - 1;
+  const size_t cols_size = static_cast<size_t>(cols);
+  if (rows > std::numeric_limits<size_t>::max() / cols_size) {
+    return 0;
+  }
+  return rows * cols_size;
+}
+
+// Packs/unpacks a 64-bit fallback device pointer into/from the trailing two
+// int32 entries (row `mask_rows`) of a bounds-mask table in explicit
+// little-endian word order.
+inline void PackMaskBoundsFallbackPtr(uint64_t ptr_bits,
+                                      int32_t* trailing_pair) {
+  trailing_pair[0] =
+      static_cast<int32_t>(static_cast<uint32_t>(ptr_bits & 0xffffffffULL));
+  trailing_pair[1] =
+      static_cast<int32_t>(static_cast<uint32_t>(ptr_bits >> 32));
+}
+
+inline uint64_t UnpackMaskBoundsFallbackPtr(const int32_t* trailing_pair) {
+  const uint64_t lo = static_cast<uint32_t>(trailing_pair[0]);
+  const uint64_t hi = static_cast<uint32_t>(trailing_pair[1]);
+  return lo | (hi << 32);
 }
 
 // Strides are in elements and refer to the model's logical [1,H,D,S] shape.

@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/grouped_prefill_attention.h"
 #include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
@@ -144,6 +145,34 @@ std::vector<uint16_t> RunLaunch(int32_t heads, int32_t rows, int32_t tokens,
   EXPECT_EQ(LiteRtNvidiaLaunchPrefillBiasAttention(
                 d_q, q_bf16, d_k, d_v, static_cast<const bool*>(d_mask), tokens,
                 heads, rows, seq, kDepth, kFill, &bias, d_out.get(), stream),
+            cudaSuccess);
+  EXPECT_EQ(stream == nullptr ? cudaDeviceSynchronize()
+                              : cudaStreamSynchronize(stream),
+            cudaSuccess);
+  std::vector<uint16_t> host(out_count);
+  EXPECT_EQ(cudaMemcpy(host.data(), d_out.get(), out_count * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return host;
+}
+
+std::vector<uint16_t> RunBoundsLaunch(int32_t heads, int32_t rows,
+                                      int32_t tokens, int32_t seq, bool q_bf16,
+                                      const void* d_q, const void* d_k,
+                                      const void* d_v, const void* d_bounds,
+                                      const void* d_pos, int32_t window,
+                                      cudaStream_t stream = nullptr) {
+  const size_t out_count = static_cast<size_t>(heads) * rows * kDepth;
+  auto d_out = AllocateCuda(out_count * sizeof(uint16_t));
+  EXPECT_EQ(cudaMemset(d_out.get(), 0x55, out_count * sizeof(uint16_t)),
+            cudaSuccess);
+  LiteRtNvidiaPrefillBiasParams bias = {};
+  bias.pos = static_cast<const int32_t*>(d_pos);
+  bias.window = window;
+  EXPECT_EQ(LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+                d_q, q_bf16, d_k, d_v, static_cast<const int32_t*>(d_bounds),
+                tokens, heads, rows, seq, kDepth, kFill, &bias, d_out.get(),
+                stream),
             cudaSuccess);
   EXPECT_EQ(stream == nullptr ? cudaDeviceSynchronize()
                               : cudaStreamSynchronize(stream),
@@ -448,6 +477,304 @@ TEST(PrefillBoundedAttentionTest, CudaGraphCaptureReplayBitExact) {
                   /*window=*/0);
     EXPECT_EQ(graph_out, eager_unbounded)
         << "start=" << rp.start << " valid=" << rp.valid;
+  }
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(PrefillBoundedAttentionTest, BoundsMaskFastPathMatchesBoolMaskBitExact) {
+  if (!HasCapableGpu()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  constexpr int32_t kHeads = 2;
+  constexpr int32_t kGroup = 8;
+  constexpr int32_t kTokens = 128;
+  constexpr int32_t kRows = kGroup * kTokens;
+  constexpr int32_t kSeq = 4096;
+
+  // Null mask_bounds must be rejected.
+  const auto qkv_check =
+      MakeRandomQkv(kHeads, kRows, kSeq, /*q_bf16=*/false, 0x1111u);
+  auto d_q0 = Upload(qkv_check.q);
+  auto d_k0 = Upload(qkv_check.k);
+  auto d_v0 = Upload(qkv_check.v);
+  auto d_out0 = AllocateCuda(static_cast<size_t>(kHeads) * kRows * kDepth *
+                             sizeof(uint16_t));
+  EXPECT_EQ(LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+                d_q0.get(), /*q_bf16=*/false, d_k0.get(), d_v0.get(),
+                /*mask_bounds=*/nullptr, kTokens, kHeads, kRows, kSeq, kDepth,
+                kFill, /*bias=*/nullptr, d_out0.get(), nullptr),
+            cudaErrorInvalidValue);
+
+  for (const bool q_bf16 : {false, true}) {
+    const auto qkv = MakeRandomQkv(kHeads, kRows, kSeq, q_bf16,
+                                   q_bf16 ? 0x22334455u : 0x55443322u);
+    auto d_q = Upload(qkv.q);
+    auto d_k = Upload(qkv.k);
+    auto d_v = Upload(qkv.v);
+
+    // Mix causal intervals, shifted sliding windows, empty/inverted rows, and
+    // out-of-range clamped bounds in one table.
+    std::vector<uint8_t> bool_mask(static_cast<size_t>(kTokens) * kSeq, 0u);
+    std::vector<int32_t> bounds((static_cast<size_t>(kTokens) + 1) * 2, 0);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      int32_t lo = 0;
+      int32_t hi = 0;
+      if (t < 40) {
+        lo = 0;
+        hi = 512 + t + 1;
+      } else if (t < 80) {
+        lo = 1000 + t;
+        hi = 1500 + t;
+      } else if (t < 96) {
+        lo = 0;
+        hi = 0;  // padded empty row
+      } else if (t < 112) {
+        lo = 100;
+        hi = 50;  // inverted empty interval
+      } else {
+        lo = -8;
+        hi = kSeq + 16;  // out-of-range bounds clamped to [0, seq)
+      }
+      bounds[static_cast<size_t>(t) * 2] = lo;
+      bounds[static_cast<size_t>(t) * 2 + 1] = hi;
+      const int32_t clamped_lo = std::max(0, lo);
+      const int32_t clamped_hi = std::min(kSeq, hi);
+      for (int32_t j = clamped_lo; j < clamped_hi; ++j) {
+        bool_mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    litert::nvidia::PackMaskBoundsFallbackPtr(
+        0, bounds.data() + static_cast<size_t>(kTokens) * 2);
+
+    auto d_mask = Upload(bool_mask);
+    auto d_bounds = Upload(bounds);
+    const std::vector<int32_t> zero_pos(kTokens, 0);
+    auto d_zero_pos = Upload(zero_pos);
+
+    // Unbounded pos (window=0): bounds alone tighten the tile loop.
+    const auto ref_unbounded =
+        RunLaunch(kHeads, kRows, kTokens, kSeq, q_bf16, d_q.get(), d_k.get(),
+                  d_v.get(), d_mask.get(), d_zero_pos.get(), /*window=*/0);
+    const auto got_unbounded =
+        RunBoundsLaunch(kHeads, kRows, kTokens, kSeq, q_bf16, d_q.get(),
+                        d_k.get(), d_v.get(), d_bounds.get(), d_zero_pos.get(),
+                        /*window=*/0);
+    EXPECT_EQ(got_unbounded, ref_unbounded) << "q_bf16=" << q_bf16;
+
+    // Combined with bounded positions (window=seq): intersects both bounds.
+    const std::array<int32_t, 7> params = {1024, 1152, 1600, 128, 0, 0, 0};
+    const auto pos =
+        litert::nvidia::ComputeBoundedPrefillPositions(params, kTokens, kSeq);
+    auto d_pos = Upload(pos);
+    const auto ref_bounded =
+        RunLaunch(kHeads, kRows, kTokens, kSeq, q_bf16, d_q.get(), d_k.get(),
+                  d_v.get(), d_mask.get(), d_pos.get(), /*window=*/kSeq);
+    const auto got_bounded =
+        RunBoundsLaunch(kHeads, kRows, kTokens, kSeq, q_bf16, d_q.get(),
+                        d_k.get(), d_v.get(), d_bounds.get(), d_pos.get(),
+                        /*window=*/kSeq);
+    EXPECT_EQ(got_bounded, ref_bounded) << "q_bf16=" << q_bf16;
+  }
+}
+
+TEST(PrefillBoundedAttentionTest,
+     BoundsMaskDisjointFallbackMatchesBoolMaskBitExact) {
+  if (!HasCapableGpu()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  constexpr int32_t kHeads = 2;
+  constexpr int32_t kGroup = 8;
+  constexpr int32_t kTokens = 128;
+  constexpr int32_t kRows = kGroup * kTokens;
+  constexpr int32_t kSeq = 2048;
+
+  for (const bool q_bf16 : {false, true}) {
+    const auto qkv = MakeRandomQkv(kHeads, kRows, kSeq, q_bf16,
+                                   q_bf16 ? 0xaabbccddu : 0xddccbbaau);
+    auto d_q = Upload(qkv.q);
+    auto d_k = Upload(qkv.k);
+    auto d_v = Upload(qkv.v);
+
+    std::vector<uint8_t> disjoint_mask(static_cast<size_t>(kTokens) * kSeq, 0u);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      if (t % 11 == 0) {
+        continue;  // empty row
+      }
+      for (int32_t j = 0; j < 19; ++j) {
+        disjoint_mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+      for (int32_t j = 256 + t; j < 320 + t; ++j) {
+        disjoint_mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+      for (int32_t j = 1500; j < 1537; ++j) {
+        disjoint_mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    auto d_mask = Upload(disjoint_mask);
+
+    // Fill rows 0..tokens-1 with garbage to prove the fallback path ignores
+    // interval entries when the trailing 64-bit device pointer is non-zero.
+    std::vector<int32_t> bounds((static_cast<size_t>(kTokens) + 1) * 2, 0);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      bounds[static_cast<size_t>(t) * 2] = 999999;
+      bounds[static_cast<size_t>(t) * 2 + 1] = -1;
+    }
+    const uint64_t fb_bits =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_mask.get()));
+    litert::nvidia::PackMaskBoundsFallbackPtr(
+        fb_bits, bounds.data() + static_cast<size_t>(kTokens) * 2);
+    auto d_bounds = Upload(bounds);
+    const std::vector<int32_t> zero_pos(kTokens, 0);
+    auto d_zero_pos = Upload(zero_pos);
+
+    const auto ref =
+        RunLaunch(kHeads, kRows, kTokens, kSeq, q_bf16, d_q.get(), d_k.get(),
+                  d_v.get(), d_mask.get(), d_zero_pos.get(), /*window=*/0);
+    const auto got =
+        RunBoundsLaunch(kHeads, kRows, kTokens, kSeq, q_bf16, d_q.get(),
+                        d_k.get(), d_v.get(), d_bounds.get(), d_zero_pos.get(),
+                        /*window=*/0);
+    EXPECT_EQ(got, ref) << "q_bf16=" << q_bf16;
+  }
+}
+
+TEST(PrefillBoundedAttentionTest,
+     BoundsMaskCudaGraphSwitchesFastAndFallbackBitExact) {
+  if (!HasCapableGpu()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  constexpr int32_t kHeads = 2;
+  constexpr int32_t kGroup = 8;
+  constexpr int32_t kTokens = 128;
+  constexpr int32_t kRows = kGroup * kTokens;
+  constexpr int32_t kSeq = 2048;
+
+  const auto qkv =
+      MakeRandomQkv(kHeads, kRows, kSeq, /*q_bf16=*/false, 0x31415926u);
+  auto d_q = Upload(qkv.q);
+  auto d_k = Upload(qkv.k);
+  auto d_v = Upload(qkv.v);
+  const size_t bounds_elems = (static_cast<size_t>(kTokens) + 1) * 2;
+  auto d_bounds = AllocateCuda(bounds_elems * sizeof(int32_t));
+  const std::vector<int32_t> zero_pos(kTokens, 0);
+  auto d_zero_pos = Upload(zero_pos);
+  const size_t out_count = static_cast<size_t>(kHeads) * kRows * kDepth;
+  auto d_out = AllocateCuda(out_count * sizeof(uint16_t));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  LiteRtNvidiaPrefillBiasParams bias = {};
+  bias.pos = static_cast<const int32_t*>(d_zero_pos.get());
+  bias.window = 0;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  ASSERT_EQ(LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+                d_q.get(), /*q_bf16=*/false, d_k.get(), d_v.get(),
+                static_cast<const int32_t*>(d_bounds.get()), kTokens, kHeads,
+                kRows, kSeq, kDepth, kFill, &bias, d_out.get(), stream),
+            cudaSuccess);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, /*flags=*/0), cudaSuccess);
+
+  std::vector<uint16_t> graph_out(out_count);
+  auto replay_and_check = [&](const std::vector<int32_t>& host_bounds,
+                              const std::vector<uint8_t>& ref_mask,
+                              const char* label) {
+    auto d_ref_mask = Upload(ref_mask);
+    ASSERT_EQ(cudaMemcpy(d_bounds.get(), host_bounds.data(),
+                         host_bounds.size() * sizeof(int32_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out.get(), 0x55, out_count * sizeof(uint16_t)),
+              cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(graph_out.data(), d_out.get(),
+                         out_count * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    const auto expected =
+        RunLaunch(kHeads, kRows, kTokens, kSeq, /*q_bf16=*/false, d_q.get(),
+                  d_k.get(), d_v.get(), d_ref_mask.get(), d_zero_pos.get(),
+                  /*window=*/0);
+    EXPECT_EQ(graph_out, expected) << label;
+  };
+
+  // 1. Contiguous fast path (fallback pointer = 0).
+  {
+    std::vector<uint8_t> mask(static_cast<size_t>(kTokens) * kSeq, 0u);
+    std::vector<int32_t> bounds(bounds_elems, 0);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      bounds[static_cast<size_t>(t) * 2] = 0;
+      bounds[static_cast<size_t>(t) * 2 + 1] = 256 + t + 1;
+      for (int32_t j = 0; j < 256 + t + 1; ++j) {
+        mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    litert::nvidia::PackMaskBoundsFallbackPtr(
+        0, bounds.data() + static_cast<size_t>(kTokens) * 2);
+    replay_and_check(bounds, mask, "fast_causal");
+  }
+
+  // 2. Disjoint fallback path using first transient device allocation.
+  {
+    std::vector<uint8_t> mask(static_cast<size_t>(kTokens) * kSeq, 0u);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      for (int32_t j = 10; j < 25; ++j) {
+        mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+      for (int32_t j = 700; j < 740; ++j) {
+        mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    auto d_fallback = Upload(mask);
+    std::vector<int32_t> bounds(bounds_elems, 0);
+    litert::nvidia::PackMaskBoundsFallbackPtr(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_fallback.get())),
+        bounds.data() + static_cast<size_t>(kTokens) * 2);
+    replay_and_check(bounds, mask, "disjoint_fallback_1");
+  }
+
+  // 3. Back to contiguous fast path with padded tail (fallback pointer = 0).
+  {
+    std::vector<uint8_t> mask(static_cast<size_t>(kTokens) * kSeq, 0u);
+    std::vector<int32_t> bounds(bounds_elems, 0);
+    for (int32_t t = 0; t < 37; ++t) {
+      bounds[static_cast<size_t>(t) * 2] = 100;
+      bounds[static_cast<size_t>(t) * 2 + 1] = 300 + t;
+      for (int32_t j = 100; j < 300 + t; ++j) {
+        mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    litert::nvidia::PackMaskBoundsFallbackPtr(
+        0, bounds.data() + static_cast<size_t>(kTokens) * 2);
+    replay_and_check(bounds, mask, "fast_partial_padded");
+  }
+
+  // 4. Second disjoint fallback at a distinct device pointer address.
+  {
+    std::vector<uint8_t> mask(static_cast<size_t>(kTokens) * kSeq, 0u);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      for (int32_t j = 0; j < 8; ++j) {
+        mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+      for (int32_t j = 1800 + (t % 32); j < 1900; ++j) {
+        mask[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    auto d_spacer = AllocateCuda(4096);
+    auto d_fallback = Upload(mask);
+    std::vector<int32_t> bounds(bounds_elems, 0);
+    litert::nvidia::PackMaskBoundsFallbackPtr(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_fallback.get())),
+        bounds.data() + static_cast<size_t>(kTokens) * 2);
+    replay_and_check(bounds, mask, "disjoint_fallback_2");
+    static_cast<void>(d_spacer);
   }
 
   EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);

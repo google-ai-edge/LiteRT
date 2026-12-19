@@ -440,6 +440,16 @@ bool LocalAttentionPluginEnabled() {
                     /*default_value=*/true);
 }
 
+// Encodes large 4D BOOL attention mask inputs consumed exclusively by tiled
+// depth-128 prefill attention blocks as compact INT32 [rows + 1, 2] interval
+// bounds tables (plus a trailing 64-bit fallback device pointer for disjoint
+// masks), avoiding GPU allocation of the full BOOL mask. Set
+// LITERT_NVIDIA_TENSORRT_BOUNDS_MASK=0 to keep 4D BOOL mask engine inputs.
+bool BoundsMaskEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_BOUNDS_MASK",
+                    /*default_value=*/true);
+}
+
 // With the CUDA subbyte GEMV, fully connected layers over many activation
 // rows (prefill) with INT4 weights run as a tensor-core GEMM in the same
 // plugin (trtllm/subbyte_gemm.h) when they are large enough to keep the
@@ -6326,6 +6336,8 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindInt8CacheAttentionBlocks(subgraph));
     FindPackedInt4Caches(subgraph);
     FindGeneralCaches(subgraph);
+    LITERT_RETURN_IF_ERROR(FindCompositeAttentionBlocks(subgraph));
+    FindBoundsMaskInputs(subgraph);
     LITERT_RETURN_IF_ERROR(AddInputs(subgraph));
     const size_t num_ops_to_lower =
         ops.size() - (trtllm_head.has_value() ? 4 : 0);
@@ -6334,7 +6346,6 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(FindSharedKvHeads(subgraph));
     LITERT_RETURN_IF_ERROR(FindPrefillAttentionBlocks(subgraph));
-    LITERT_RETURN_IF_ERROR(FindCompositeAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeBlocks(subgraph));
     FindRotatedLinearRowSumKeys(subgraph);
     LITERT_RETURN_IF_ERROR(FindGatedDeltaNetBlocks(subgraph));
@@ -7749,8 +7760,16 @@ class TensorRtGraphBuilder {
                                in_place->second.partial_axis == 3;
       const bool value_transposed = transposed_caches_.count(input.Get()) != 0;
       const bool value_view = value_cache && !value_transposed;
+      const auto bounds_mask = bounds_mask_inputs_.find(input.Get());
       nvinfer1::Dims declared_dims = dims;
-      if (value_transposed) {
+      if (bounds_mask != bounds_mask_inputs_.end()) {
+        name = MaskBoundsInputName(name, bounds_mask->second.cols);
+        data_type = nvinfer1::DataType::kINT32;
+        declared_dims.nbDims = 2;
+        declared_dims.d[0] =
+            static_cast<int64_t>(bounds_mask->second.rows) + 1;
+        declared_dims.d[1] = 2;
+      } else if (value_transposed) {
         name += kTransposedValueCacheSuffix;
         declared_dims.d[2] = dims.d[3];
         declared_dims.d[3] = dims.d[2];
@@ -7771,7 +7790,8 @@ class TensorRtGraphBuilder {
       // The token positions of a prefill's rows: the CUDA GEMM's int8 path
       // takes them to tell a chunk's rows from its padding
       // (AddSubbyteGemvPlugin). Two such inputs leave both out.
-      if (type.ElementType() == litert::ElementType::Int32 &&
+      if (bounds_mask == bounds_mask_inputs_.end() &&
+          type.ElementType() == litert::ElementType::Int32 &&
           (HasSignatureKey(std::string(input.Name()), "input_pos") ||
            HasSignatureKey(std::string(input.Name()), "positions"))) {
         int64_t count = 1;
@@ -12250,6 +12270,92 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // Identifies large 4D BOOL subgraph inputs whose live consumers are 100%
+  // tiled depth-128 prefill attention blocks (`prefill_bias` or
+  // `zero_pos_prefill`), so AddInputs can declare them as compact INT32
+  // [rows + 1, 2] interval bounds tables instead of materializing the full
+  // BOOL mask on the GPU.
+  void FindBoundsMaskInputs(const Subgraph& subgraph) {
+    if (!BoundsMaskEnabled()) {
+      return;
+    }
+    for (const auto& input : subgraph.Inputs()) {
+      BoundsMaskInputDesc desc;
+      desc.enabled = true;
+      desc.is_bool = input.ElementType() == litert::ElementType::Bool;
+      desc.is_excluded = graph_outputs_.count(input.Get()) != 0 ||
+                         in_place_caches_.count(input.Get()) != 0 ||
+                         shared_cache_inputs_.count(input.Get()) != 0 ||
+                         transposed_caches_.count(input.Get()) != 0 ||
+                         byte_caches_.count(input.Get()) != 0 ||
+                         packed_int4_caches_.count(input.Get()) != 0;
+      auto type = input.RankedTensorType();
+      if (!desc.is_bool || desc.is_excluded || !type) {
+        continue;
+      }
+      const auto dims = type->Layout().Dimensions();
+      desc.rank = static_cast<int32_t>(dims.size());
+      if (desc.rank != 4) {
+        continue;
+      }
+      for (int d = 0; d < 4; ++d) {
+        desc.dims[d] = dims[d];
+      }
+      for (const auto& use : input.Uses()) {
+        if (unlowered_ops_.count(use.user.Get()) != 0) {
+          continue;
+        }
+        const auto fused = fused_attention_ops_.find(use.user.Get());
+        if (fused == fused_attention_ops_.end()) {
+          ++desc.other_live_consumers;
+          break;
+        }
+        const auto& block = attention_blocks_[fused->second];
+        const bool bias_mode = block.rel_bias.has_value() ||
+                               block.sink.has_value() ||
+                               block.pos.has_value() || block.zero_pos_prefill;
+        bool consumer_ok =
+            block.mask == input.Get() &&
+            (block.prefill_bias || block.zero_pos_prefill) && bias_mode &&
+            block.k_new == nullptr && !block.int8_cache.has_value() &&
+            !block.window.has_value() && block.q != input.Get() &&
+            block.k_out != input.Get() && block.v_out != input.Get() &&
+            block.params != input.Get();
+        if (consumer_ok) {
+          const Tensor q_tensor(subgraph.Context(), block.q);
+          auto q_type = q_tensor.RankedTensorType();
+          if (!q_type || q_type->Layout().Rank() != 4) {
+            consumer_ok = false;
+          } else {
+            const auto q_dims = q_type->Layout().Dimensions();
+            const int64_t grouped_rows = q_dims[2] * block.group;
+            consumer_ok = q_dims[3] == kGroupedPrefillAttentionDepth &&
+                          grouped_rows > kGroupedPrefillMinRowsExclusive &&
+                          desc.dims[2] > 0 && grouped_rows % desc.dims[2] == 0;
+          }
+        }
+        if (consumer_ok) {
+          ++desc.live_prefill_bias_consumers;
+        } else {
+          ++desc.other_live_consumers;
+          break;
+        }
+      }
+      if (ShouldUseBoundsMaskInput(desc)) {
+        bounds_mask_inputs_[input.Get()] = BoundsMaskInput{
+            static_cast<int32_t>(desc.dims[2]),
+            static_cast<int32_t>(desc.dims[3]),
+        };
+      }
+    }
+    if (!bounds_mask_inputs_.empty()) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX encoding %zu large prefill BOOL mask "
+                 "input(s) as compact INT32 interval bounds",
+                 bounds_mask_inputs_.size());
+    }
+  }
+
   // A sliding-window attention block over a full-length cache. Gemma 4's
   // E-models keep every cache at the context length and build a local
   // layer's mask in-graph from the key positions, pos >= A[j] && pos < B[j]
@@ -15211,11 +15317,16 @@ class TensorRtGraphBuilder {
         }
       }
     }
+    const auto bounds_mask_it = block.mask != nullptr
+                                    ? bounds_mask_inputs_.find(block.mask)
+                                    : bounds_mask_inputs_.end();
+    const bool is_bounds_mask = bounds_mask_it != bounds_mask_inputs_.end();
+    const int32_t mask_rows =
+        is_bounds_mask ? bounds_mask_it->second.rows
+                       : static_cast<int32_t>(mask_in->getDimensions().d[2]);
     nvinfer1::ITensor* pos_tensor = nullptr;
     if (has_pos) {
       if (block.zero_pos_prefill) {
-        const int32_t mask_rows =
-            static_cast<int32_t>(mask_in->getDimensions().d[2]);
         if (block.pos_window > 0 && block.params != nullptr) {
           LITERT_ASSIGN_OR_RETURN(
               pos_tensor,
@@ -15232,8 +15343,7 @@ class TensorRtGraphBuilder {
               pos_tensor,
               AddCastTensor(pos_tensor, nvinfer1::DataType::kINT32));
         }
-        const int64_t expected_pos_len =
-            block.prefill_bias ? mask_in->getDimensions().d[2] : 1;
+        const int64_t expected_pos_len = block.prefill_bias ? mask_rows : 1;
         const nvinfer1::Dims p_dims = pos_tensor->getDimensions();
         if (p_dims.nbDims != 1 || p_dims.d[0] != expected_pos_len) {
           const nvinfer1::Dims target{1, {expected_pos_len}};
@@ -15270,7 +15380,7 @@ class TensorRtGraphBuilder {
         LITERT_ASSIGN_OR_RETURN(grouped_q, ReshapeTensor(q_part, grouped));
       }
       nvinfer1::ITensor* mask = mask_part;
-      if (!shared && block.group > 1 && t > 1 &&
+      if (!shared && !is_bounds_mask && block.group > 1 && t > 1 &&
           mask->getDimensions().d[2] == t && t * block.group <= 16) {
         // The decode kernel wants one mask row per query row: repeat the t
         // rows for each head of the group, in the rows' head-major order.
@@ -15284,7 +15394,7 @@ class TensorRtGraphBuilder {
           block.fill, new_keys,
           block.int8_cache.has_value() ? &*block.int8_cache : nullptr,
           plugin_window, /*row_tokens=*/shared ? t : 0, has_rel_bias, has_sink,
-          has_pos));
+          has_pos, is_bounds_mask));
       if (!plugin) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to create CUDA decode attention plugin");
@@ -29954,6 +30064,11 @@ class TensorRtGraphBuilder {
   std::unordered_map<nvinfer1::ITensor*, nvinfer1::ITensor*> qsa_mask_rows_;
   // Attention blocks fused into the CUDA plugin, by member op, and the mask
   // tilings that only fed them.
+  struct BoundsMaskInput {
+    int32_t rows = 0;
+    int32_t cols = 0;
+  };
+  std::unordered_map<LiteRtTensor, BoundsMaskInput> bounds_mask_inputs_;
   std::vector<DecodeAttentionBlock> attention_blocks_;
   std::vector<WindowedCacheRead> windowed_reads_;
   std::unordered_map<LiteRtOp, size_t> windowed_by_scores_;

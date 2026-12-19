@@ -346,5 +346,108 @@ TEST(GroupedPrefillAttentionTest, BoundedPositionsFallbackCases) {
           .empty());
 }
 
+TEST(GroupedPrefillAttentionTest, ShouldUseBoundsMaskInputPredicates) {
+  BoundsMaskInputDesc base;
+  base.enabled = true;
+  base.is_bool = true;
+  base.is_excluded = false;
+  base.rank = 4;
+  base.dims = {1, 1, 1024, 65536};
+  base.live_prefill_bias_consumers = 4;
+  base.other_live_consumers = 0;
+
+  EXPECT_TRUE(ShouldUseBoundsMaskInput(base));
+
+  // Exact 4 MiB boundary (128 x 32768) and long-context mask (1024 x 737280).
+  {
+    auto exact_min = base;
+    exact_min.dims = {1, 1, 128, 32768};
+    EXPECT_TRUE(ShouldUseBoundsMaskInput(exact_min));
+  }
+  {
+    auto long_ctx = base;
+    long_ctx.dims = {1, 1, 1024, 737280};
+    EXPECT_TRUE(ShouldUseBoundsMaskInput(long_ctx));
+  }
+
+  // Disabled or non-bool or excluded or wrong rank / outer dims.
+  {
+    auto disabled = base;
+    disabled.enabled = false;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(disabled));
+  }
+  {
+    auto non_bool = base;
+    non_bool.is_bool = false;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(non_bool));
+  }
+  {
+    auto excluded = base;
+    excluded.is_excluded = true;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(excluded));
+  }
+  {
+    auto bad_rank = base;
+    bad_rank.rank = 2;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(bad_rank));
+  }
+  {
+    auto bad_batch = base;
+    bad_batch.dims[0] = 2;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(bad_batch));
+  }
+  {
+    auto bad_heads = base;
+    bad_heads.dims[1] = 2;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(bad_heads));
+  }
+
+  // Decode masks (rows == 1), sliding-window local masks (cols < 4096 or
+  // < 4 MiB), and mixed/zero consumers stay untouched.
+  {
+    auto decode_mask = base;
+    decode_mask.dims = {1, 1, 1, 4194304};
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(decode_mask));
+  }
+  {
+    auto local_mask = base;
+    local_mask.dims = {1, 1, 1024, 3072};
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(local_mask));
+  }
+  {
+    auto narrow_cols = base;
+    narrow_cols.dims = {1, 1, 2048, 2048};
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(narrow_cols));
+  }
+  {
+    auto under_bytes = base;
+    under_bytes.dims = {1, 1, 512, 4096};
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(under_bytes));
+  }
+  {
+    auto no_consumers = base;
+    no_consumers.live_prefill_bias_consumers = 0;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(no_consumers));
+  }
+  {
+    auto mixed_consumers = base;
+    mixed_consumers.other_live_consumers = 1;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(mixed_consumers));
+  }
+
+  // Rejects rows == INT32_MAX (rows + 1 would overflow int32) and huge cols.
+  {
+    auto overflow_rows = base;
+    overflow_rows.dims[2] = std::numeric_limits<int32_t>::max();
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(overflow_rows));
+  }
+  {
+    auto overflow_cols = base;
+    overflow_cols.dims[3] =
+        static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+    EXPECT_FALSE(ShouldUseBoundsMaskInput(overflow_cols));
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

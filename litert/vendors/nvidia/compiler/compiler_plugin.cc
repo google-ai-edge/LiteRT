@@ -97,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 82;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 83;
 
 enum class PartitionPolicy {
   kDefault,
@@ -910,6 +910,9 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FUSE_SHARED_KV_HEADS",
       // =0: keep per-channel INT8 SwiGLU unfused from grouped GEMVs.
       "LITERT_NVIDIA_TENSORRT_FUSE_INT8_SWIGLU",
+      // =0: keep large prefill BOOL masks as 4D BOOL engine inputs instead of
+      // compact INT32 [rows + 1, 2] interval bounds.
+      "LITERT_NVIDIA_TENSORRT_BOUNDS_MASK",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

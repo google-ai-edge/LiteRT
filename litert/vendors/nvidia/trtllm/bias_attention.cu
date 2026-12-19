@@ -896,22 +896,26 @@ constexpr int kPrefillDataVecs = kPrefillD / 8;       // 16 x 16B
 // - Uses mma.sync.aligned.m16n8k16 with FP32 accumulation for both Q@K^T and
 //   P@V, in-register online softmax, static shared memory (~26.8 KiB), and
 //   0 bytes of workspace.
-template <typename T>
+template <typename T, bool kUseBoundsMask = false>
 __global__ void __launch_bounds__(kPrefillThreads, 2)
     PrefillBiasAttention128Kernel(const T* __restrict__ q,
                                   const __half* __restrict__ k,
                                   const __half* __restrict__ v,
-                                  const bool* __restrict__ mask, int tokens,
-                                  int heads, int rows, int seq,
+                                  const bool* __restrict__ mask,
+                                  const int32_t* __restrict__ mask_bounds,
+                                  int tokens, int heads, int rows, int seq,
                                   const T* __restrict__ rel_bias, int rel_len,
                                   const T* __restrict__ sink,
                                   const int32_t* __restrict__ pos_ptr,
                                   int window, T* __restrict__ out) {
+  constexpr int kBoundsSharedLen = kUseBoundsMask ? kPrefillBlockRows : 1;
   __shared__ uint4 q_s_vec[kPrefillBlockRows * kPrefillRowVecs];
   __shared__ uint4 k_s_vec[kPrefillTile * kPrefillRowVecs];
   __shared__ uint4 v_s_vec[kPrefillTile * kPrefillRowVecs];
   __shared__ uint8_t mask_s[kPrefillBlockRows * kPrefillTile];
   __shared__ int32_t pos_s[kPrefillBlockRows];
+  __shared__ int32_t bounds_lo_s[kBoundsSharedLen];
+  __shared__ int32_t bounds_hi_s[kBoundsSharedLen];
 
   unsigned char* const q_s = reinterpret_cast<unsigned char*>(q_s_vec);
   unsigned char* const k_s = reinterpret_cast<unsigned char*>(k_s_vec);
@@ -953,15 +957,38 @@ __global__ void __launch_bounds__(kPrefillThreads, 2)
         vec;
   }
 
+  const bool* fallback_mask = nullptr;
+  if constexpr (kUseBoundsMask) {
+    static_assert(sizeof(uintptr_t) <= sizeof(uint64_t),
+                  "pointer width exceeds 64 bits");
+    const uint32_t fb_lo =
+        static_cast<uint32_t>(mask_bounds[static_cast<size_t>(tokens) * 2]);
+    const uint32_t fb_hi =
+        static_cast<uint32_t>(mask_bounds[static_cast<size_t>(tokens) * 2 + 1]);
+    const uint64_t fb_bits =
+        static_cast<uint64_t>(fb_lo) | (static_cast<uint64_t>(fb_hi) << 32);
+    fallback_mask =
+        reinterpret_cast<const bool*>(static_cast<uintptr_t>(fb_bits));
+  }
+
   if (tid < kPrefillBlockRows) {
     const int row = r0 + tid;
     const int tok = row < rows ? (row % tokens) : 0;
     pos_s[tid] = (pos_ptr != nullptr && row < rows) ? pos_ptr[tok] : 0;
+    if constexpr (kUseBoundsMask) {
+      if (fallback_mask == nullptr && row < rows) {
+        bounds_lo_s[tid] = mask_bounds[static_cast<size_t>(tok) * 2];
+        bounds_hi_s[tid] = mask_bounds[static_cast<size_t>(tok) * 2 + 1];
+      } else {
+        bounds_lo_s[tid] = 0;
+        bounds_hi_s[tid] = 0;
+      }
+    }
   }
   __syncthreads();
 
-  int k_tile_begin = 0;
-  int k_tile_end = (seq + kPrefillTile - 1) / kPrefillTile;
+  int tile_lo = 0;
+  int tile_hi = seq;
   if (pos_ptr != nullptr && window > 0) {
     int lo = seq;
     int hi = 0;
@@ -975,12 +1002,33 @@ __global__ void __launch_bounds__(kPrefillThreads, 2)
         hi = max(hi, re);
       }
     }
-    if (lo < hi) {
-      k_tile_begin = lo / kPrefillTile;
-      k_tile_end = (hi + kPrefillTile - 1) / kPrefillTile;
-    } else {
-      k_tile_begin = k_tile_end;
+    tile_lo = max(tile_lo, lo);
+    tile_hi = min(tile_hi, hi);
+  }
+  if constexpr (kUseBoundsMask) {
+    if (fallback_mask == nullptr) {
+      int lo = seq;
+      int hi = 0;
+      const int valid_rows = min(kPrefillBlockRows, rows - r0);
+      for (int r = 0; r < valid_rows; ++r) {
+        const int rs = max(0, bounds_lo_s[r]);
+        const int re = min(seq, bounds_hi_s[r]);
+        if (rs < re) {
+          lo = min(lo, rs);
+          hi = max(hi, re);
+        }
+      }
+      tile_lo = max(tile_lo, lo);
+      tile_hi = min(tile_hi, hi);
     }
+  }
+  int k_tile_begin = 0;
+  int k_tile_end = (seq + kPrefillTile - 1) / kPrefillTile;
+  if (tile_lo < tile_hi) {
+    k_tile_begin = tile_lo / kPrefillTile;
+    k_tile_end = (tile_hi + kPrefillTile - 1) / kPrefillTile;
+  } else {
+    k_tile_begin = k_tile_end;
   }
 
   const int a_row = (lane & 7) + ((lane >> 3) & 1) * 8;
@@ -1030,6 +1078,12 @@ __global__ void __launch_bounds__(kPrefillThreads, 2)
   const int mask_abs_row = r0 + mask_r_local;
   const int mask_tok = mask_abs_row < rows ? (mask_abs_row % tokens) : 0;
   const int mask_pos = pos_s[mask_r_local];
+  int mask_lo = 0;
+  int mask_hi = 0;
+  if constexpr (kUseBoundsMask) {
+    mask_lo = bounds_lo_s[mask_r_local];
+    mask_hi = bounds_hi_s[mask_r_local];
+  }
 
   for (int tile = k_tile_begin; tile < k_tile_end; ++tile) {
     const int j0 = tile * kPrefillTile;
@@ -1046,7 +1100,15 @@ __global__ void __launch_bounds__(kPrefillThreads, 2)
           keep = false;
         }
       }
-      if (keep && mask != nullptr) {
+      if constexpr (kUseBoundsMask) {
+        if (keep) {
+          if (fallback_mask != nullptr) {
+            keep = fallback_mask[static_cast<size_t>(mask_tok) * seq + j];
+          } else {
+            keep = (j >= mask_lo) && (j < mask_hi);
+          }
+        }
+      } else if (keep && mask != nullptr) {
         keep = mask[static_cast<size_t>(mask_tok) * seq + j];
       }
       mask_s[mask_r_local * kPrefillTile + kk] = keep ? 1u : 0u;
@@ -1244,7 +1306,9 @@ extern "C" void LiteRtNvidiaWarmupDecodeAttentionBias() {
   static_cast<void>(cudaFuncGetAttributes(
       &attrs, DecodeAttentionBiasPartial<__nv_bfloat16, 128, 4>));
   static_cast<void>(cudaFuncGetAttributes(
-      &attrs, PrefillBiasAttention128Kernel<__nv_bfloat16>));
+      &attrs, PrefillBiasAttention128Kernel<__nv_bfloat16, false>));
+  static_cast<void>(cudaFuncGetAttributes(
+      &attrs, PrefillBiasAttention128Kernel<__nv_bfloat16, true>));
   if (relaxed) {
     static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
   }
@@ -1334,22 +1398,75 @@ extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(
   }
   const int num_blocks = (rows + kPrefillBlockRows - 1) / kPrefillBlockRows;
   if (q_bf16) {
-    PrefillBiasAttention128Kernel<__nv_bfloat16>
+    PrefillBiasAttention128Kernel<__nv_bfloat16, false>
         <<<dim3(num_blocks, heads), kPrefillThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(q),
             static_cast<const __half*>(k), static_cast<const __half*>(v), mask,
-            mask_rows, heads, rows, seq,
+            /*mask_bounds=*/nullptr, mask_rows, heads, rows, seq,
             static_cast<const __nv_bfloat16*>(rel_bias), rel_len,
             static_cast<const __nv_bfloat16*>(sink), pos, window,
             static_cast<__nv_bfloat16*>(out));
     return cudaGetLastError();
   }
-  PrefillBiasAttention128Kernel<__half>
+  PrefillBiasAttention128Kernel<__half, false>
       <<<dim3(num_blocks, heads), kPrefillThreads, 0, stream>>>(
           static_cast<const __half*>(q), static_cast<const __half*>(k),
-          static_cast<const __half*>(v), mask, mask_rows, heads, rows, seq,
-          static_cast<const __half*>(rel_bias), rel_len,
-          static_cast<const __half*>(sink), pos, window,
+          static_cast<const __half*>(v), mask, /*mask_bounds=*/nullptr,
+          mask_rows, heads, rows, seq, static_cast<const __half*>(rel_bias),
+          rel_len, static_cast<const __half*>(sink), pos, window,
+          static_cast<__half*>(out));
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+    const void* q, bool q_bf16, const void* k, const void* v,
+    const int32_t* mask_bounds, int32_t mask_rows, int32_t heads, int32_t rows,
+    int32_t seq, int32_t depth, float fill,
+    const LiteRtNvidiaPrefillBiasParams* bias, void* out,
+    cudaStream_t stream) {
+  static_cast<void>(fill);
+  if (!LiteRtNvidiaPrefillBiasAttentionSupports(heads, rows, mask_rows, depth,
+                                                seq) ||
+      q == nullptr || k == nullptr || v == nullptr || mask_bounds == nullptr ||
+      out == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  const void* rel_bias = nullptr;
+  int32_t rel_len = 0;
+  const void* sink = nullptr;
+  const int32_t* pos = nullptr;
+  int32_t window = 0;
+  if (bias != nullptr) {
+    rel_bias = bias->rel_bias;
+    rel_len = bias->rel_len;
+    sink = bias->sink;
+    pos = bias->pos;
+    window = bias->window;
+    if (rel_len < 0 || window < 0 ||
+        (rel_bias != nullptr && (rel_len <= 0 || pos == nullptr)) ||
+        (rel_bias == nullptr && rel_len != 0) ||
+        (window > 0 && pos == nullptr)) {
+      return cudaErrorInvalidValue;
+    }
+  }
+  const int num_blocks = (rows + kPrefillBlockRows - 1) / kPrefillBlockRows;
+  if (q_bf16) {
+    PrefillBiasAttention128Kernel<__nv_bfloat16, true>
+        <<<dim3(num_blocks, heads), kPrefillThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q),
+            static_cast<const __half*>(k), static_cast<const __half*>(v),
+            /*mask=*/nullptr, mask_bounds, mask_rows, heads, rows, seq,
+            static_cast<const __nv_bfloat16*>(rel_bias), rel_len,
+            static_cast<const __nv_bfloat16*>(sink), pos, window,
+            static_cast<__nv_bfloat16*>(out));
+    return cudaGetLastError();
+  }
+  PrefillBiasAttention128Kernel<__half, true>
+      <<<dim3(num_blocks, heads), kPrefillThreads, 0, stream>>>(
+          static_cast<const __half*>(q), static_cast<const __half*>(k),
+          static_cast<const __half*>(v), /*mask=*/nullptr, mask_bounds,
+          mask_rows, heads, rows, seq, static_cast<const __half*>(rel_bias),
+          rel_len, static_cast<const __half*>(sink), pos, window,
           static_cast<__half*>(out));
   return cudaGetLastError();
 }

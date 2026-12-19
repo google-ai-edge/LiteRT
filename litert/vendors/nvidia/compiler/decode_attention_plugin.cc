@@ -75,18 +75,26 @@ constexpr char kRowTokensField[] = "row_tokens";
 constexpr char kHasRelBiasField[] = "has_rel_bias";
 constexpr char kHasSinkField[] = "has_sink";
 constexpr char kHasPosField[] = "has_pos";
+constexpr char kBoundsMaskField[] = "bounds_mask";
 constexpr int kLegacyNumFields = 9;
-constexpr int kNumFields = 12;
+constexpr int kBiasNumFields = 12;
+constexpr int kNumFields = 13;
 constexpr int32_t kMaxRows = 16;
 
 bool BiasMode(bool has_rel_bias, bool has_sink, bool has_pos) {
   return has_rel_bias || has_sink || has_pos;
 }
 
+bool ValidBoundsMaskDims(const nvinfer1::Dims& dims) {
+  return dims.nbDims == 2 && dims.d[0] >= 2 &&
+         dims.d[0] <= std::numeric_limits<int32_t>::max() && dims.d[1] == 2;
+}
+
 bool IsPrefillBiasMode(const nvinfer1::Dims& q, const nvinfer1::Dims& mask,
                        const nvinfer1::Dims* pos_dims, bool has_rel_bias,
-                       bool has_sink, bool has_pos) {
+                       bool has_sink, bool has_pos, bool bounds_mask = false) {
   if (!BiasMode(has_rel_bias, has_sink, has_pos)) return false;
+  if (bounds_mask) return true;
   if (q.d[2] > kMaxRows) return true;
   if (has_pos && pos_dims != nullptr && pos_dims->nbDims == 1 &&
       pos_dims->d[0] > 1) {
@@ -240,11 +248,13 @@ nvinfer1::DataType CacheType(int32_t int8_cache) {
 bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
                       const nvinfer1::PluginTensorDesc* output, bool new_keys,
                       int32_t int8_cache, int32_t window, int32_t row_tokens,
-                      bool has_rel_bias, bool has_sink, bool has_pos) {
+                      bool has_rel_bias, bool has_sink, bool has_pos,
+                      bool bounds_mask) {
   const bool bias_mode = BiasMode(has_rel_bias, has_sink, has_pos);
   if (inputs == nullptr || output == nullptr ||
       !ValidDimensions(output->dims) ||
       output->format != nvinfer1::TensorFormat::kLINEAR || window < 0 ||
+      (bounds_mask && !bias_mode) ||
       (bias_mode &&
        (new_keys || int8_cache != 0 || row_tokens != 0 ||
         (has_rel_bias && !has_pos) || (window != 0 && !has_pos))) ||
@@ -258,6 +268,12 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
   for (int i = 0; i < num_inputs; ++i) {
     if (inputs[i].format != nvinfer1::TensorFormat::kLINEAR) {
       return false;
+    }
+    if (bounds_mask && i == 3) {
+      if (!ValidBoundsMaskDims(inputs[i].dims)) {
+        return false;
+      }
+      continue;
     }
     if ((!bias_mode && window != 0 && i == 4) || (bias_mode && i == pos_idx)) {
       // INT8 window start: int32 [1]. Bias mode pos: int32 [1] (decode) or
@@ -274,12 +290,13 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
       return false;
     }
   }
+  const nvinfer1::DataType expected_mask_type =
+      bounds_mask ? nvinfer1::DataType::kINT32 : nvinfer1::DataType::kBOOL;
   if ((inputs[0].type != nvinfer1::DataType::kHALF &&
        inputs[0].type != nvinfer1::DataType::kBF16) ||
       inputs[1].type != CacheType(int8_cache) ||
       inputs[2].type != CacheType(int8_cache) ||
-      inputs[3].type != nvinfer1::DataType::kBOOL ||
-      output->type != inputs[0].type) {
+      inputs[3].type != expected_mask_type || output->type != inputs[0].type) {
     return false;
   }
   const auto& q = inputs[0].dims;
@@ -305,31 +322,32 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
     }
   }
   if (q.d[0] != 1 || k.d[0] != 1 || k.d[1] != q.d[1] || k.d[3] != q.d[3] ||
-      mask.d[0] != 1 || mask.d[1] != 1) {
+      (!bounds_mask && (mask.d[0] != 1 || mask.d[1] != 1))) {
     return false;
   }
   if (bias_mode) {
-    if (mask.d[3] != k.d[2]) {
+    if (!bounds_mask && mask.d[3] != k.d[2]) {
       return false;
     }
+    const int64_t mask_rows = bounds_mask ? (mask.d[0] - 1) : mask.d[2];
     const nvinfer1::Dims* pos_dims = has_pos ? &inputs[pos_idx].dims : nullptr;
-    const bool prefill_bias =
-        IsPrefillBiasMode(q, mask, pos_dims, has_rel_bias, has_sink, has_pos);
+    const bool prefill_bias = IsPrefillBiasMode(
+        q, mask, pos_dims, has_rel_bias, has_sink, has_pos, bounds_mask);
     if (prefill_bias) {
       if (!LiteRtNvidiaPrefillBiasAttentionSupports(
               static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
-              static_cast<int32_t>(mask.d[2]), static_cast<int32_t>(q.d[3]),
+              static_cast<int32_t>(mask_rows), static_cast<int32_t>(q.d[3]),
               static_cast<int32_t>(k.d[2]))) {
         return false;
       }
-      if (has_pos && inputs[pos_idx].dims.d[0] != mask.d[2]) {
+      if (has_pos && inputs[pos_idx].dims.d[0] != mask_rows) {
         return false;
       }
       if (has_rel_bias) {
         const auto& rel = inputs[RelBiasInputIndex(has_rel_bias)];
-        const int64_t group = q.d[2] / mask.d[2];
+        const int64_t group = q.d[2] / mask_rows;
         if (rel.type != inputs[0].type || rel.dims.d[0] != 1 ||
-            rel.dims.d[1] != mask.d[2] || rel.dims.d[2] != q.d[1] * group ||
+            rel.dims.d[1] != mask_rows || rel.dims.d[2] != q.d[1] * group ||
             rel.dims.d[3] <= 0) {
           return false;
         }
@@ -422,7 +440,7 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
   DecodeAttentionPlugin(float fill, bool new_keys,
                         const LiteRtNvidiaInt8CacheParams* int8, int32_t window,
                         int32_t row_tokens, bool has_rel_bias, bool has_sink,
-                        bool has_pos) noexcept
+                        bool has_pos, bool bounds_mask) noexcept
       : fill_(fill),
         new_keys_(new_keys ? 1 : 0),
         int8_cache_(int8 == nullptr       ? 0
@@ -437,6 +455,7 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
         has_rel_bias_(has_rel_bias ? 1 : 0),
         has_sink_(has_sink ? 1 : 0),
         has_pos_(has_pos ? 1 : 0),
+        bounds_mask_(bounds_mask ? 1 : 0),
         fields_{
             {{kFillField, &fill_, nvinfer1::PluginFieldType::kFLOAT32, 1},
              {kNewKeysField, &new_keys_, nvinfer1::PluginFieldType::kINT32, 1},
@@ -454,9 +473,12 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
              {kHasRelBiasField, &has_rel_bias_,
               nvinfer1::PluginFieldType::kINT32, 1},
              {kHasSinkField, &has_sink_, nvinfer1::PluginFieldType::kINT32, 1},
-             {kHasPosField, &has_pos_, nvinfer1::PluginFieldType::kINT32, 1}}},
-        field_collection_{BiasMode(has_rel_bias, has_sink, has_pos)
-                              ? kNumFields
+             {kHasPosField, &has_pos_, nvinfer1::PluginFieldType::kINT32, 1},
+             {kBoundsMaskField, &bounds_mask_,
+              nvinfer1::PluginFieldType::kINT32, 1}}},
+        field_collection_{bounds_mask ? kNumFields
+                          : BiasMode(has_rel_bias, has_sink, has_pos)
+                              ? kBiasNumFields
                               : kLegacyNumFields,
                           fields_.data()} {}
 
@@ -477,7 +499,8 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
     const LiteRtNvidiaInt8CacheParams int8 = Int8Params();
     return new (std::nothrow) DecodeAttentionPlugin(
         fill_, new_keys_ != 0, int8_cache_ != 0 ? &int8 : nullptr, window_,
-        row_tokens_, has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0);
+        row_tokens_, has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0,
+        bounds_mask_ != 0);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -524,7 +547,8 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
       case 2:
         return desc.type == CacheType(int8_cache_);
       case 3:
-        return desc.type == nvinfer1::DataType::kBOOL;
+        return desc.type == (bounds_mask_ != 0 ? nvinfer1::DataType::kINT32
+                                               : nvinfer1::DataType::kBOOL);
       default:
         if (IsBiasMode()) {
           if (position == PosInputIndex(has_rel_bias_ != 0, has_sink_ != 0,
@@ -574,7 +598,7 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
         num_inputs == InputCount() && num_outputs == 1 &&
         ValidDescriptors(inputs, outputs, new_keys_ != 0, int8_cache_, window_,
                          row_tokens_, has_rel_bias_ != 0, has_sink_ != 0,
-                         has_pos_ != 0);
+                         has_pos_ != 0, bounds_mask_ != 0);
     if (valid && IsBiasMode()) {
       LiteRtNvidiaWarmupDecodeAttentionBias();
     }
@@ -588,7 +612,8 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
     static_cast<void>(outputs);
     if (inputs == nullptr || num_inputs != InputCount() || num_outputs != 1 ||
         !ValidDimensions(inputs[0].max) || !ValidDimensions(inputs[1].max) ||
-        !ValidDimensions(inputs[3].max)) {
+        !(bounds_mask_ != 0 ? ValidBoundsMaskDims(inputs[3].max)
+                            : ValidDimensions(inputs[3].max))) {
       return 0;
     }
     const auto& q = inputs[0].max;
@@ -599,7 +624,7 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
       const nvinfer1::Dims* pos_dims =
           pos_idx >= 0 ? &inputs[pos_idx].max : nullptr;
       if (IsPrefillBiasMode(q, inputs[3].max, pos_dims, has_rel_bias_ != 0,
-                            has_sink_ != 0, has_pos_ != 0)) {
+                            has_sink_ != 0, has_pos_ != 0, bounds_mask_ != 0)) {
         return 0;
       }
       return LiteRtNvidiaDecodeAttentionWorkspaceBytes(
@@ -658,16 +683,16 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
                   void* workspace, cudaStream_t stream) noexcept override {
     if (!ValidDescriptors(input_desc, output_desc, new_keys_ != 0, int8_cache_,
                           window_, row_tokens_, has_rel_bias_ != 0,
-                          has_sink_ != 0, has_pos_ != 0) ||
+                          has_sink_ != 0, has_pos_ != 0, bounds_mask_ != 0) ||
         inputs == nullptr || outputs == nullptr || outputs[0] == nullptr) {
       return 1;
     }
     const int32_t pos_idx =
         PosInputIndex(has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0);
-    const bool prefill_bias =
-        IsPrefillBiasMode(input_desc[0].dims, input_desc[3].dims,
-                          pos_idx >= 0 ? &input_desc[pos_idx].dims : nullptr,
-                          has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0);
+    const bool prefill_bias = IsPrefillBiasMode(
+        input_desc[0].dims, input_desc[3].dims,
+        pos_idx >= 0 ? &input_desc[pos_idx].dims : nullptr, has_rel_bias_ != 0,
+        has_sink_ != 0, has_pos_ != 0, bounds_mask_ != 0);
     if (!prefill_bias && workspace == nullptr) {
       return 1;
     }
@@ -682,7 +707,8 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
     const int32_t rows = static_cast<int32_t>(q.d[2]);
     const int32_t depth = static_cast<int32_t>(q.d[3]);
     const int32_t seq = static_cast<int32_t>(k.d[2]);
-    const int32_t mask_rows = static_cast<int32_t>(mask.d[2]);
+    const int32_t mask_rows =
+        static_cast<int32_t>(bounds_mask_ != 0 ? (mask.d[0] - 1) : mask.d[2]);
     const bool q_bf16 = input_desc[0].type == nvinfer1::DataType::kBF16;
     cudaError_t status = cudaSuccess;
     if (IsBiasMode()) {
@@ -702,10 +728,17 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
           bias.pos = static_cast<const int32_t*>(inputs[pos_idx]);
         }
         bias.window = window_;
-        status = LiteRtNvidiaLaunchPrefillBiasAttention(
-            inputs[0], q_bf16, inputs[1], inputs[2],
-            static_cast<const bool*>(inputs[3]), mask_rows, heads, rows, seq,
-            depth, fill_, &bias, outputs[0], stream);
+        if (bounds_mask_ != 0) {
+          status = LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+              inputs[0], q_bf16, inputs[1], inputs[2],
+              static_cast<const int32_t*>(inputs[3]), mask_rows, heads, rows,
+              seq, depth, fill_, &bias, outputs[0], stream);
+        } else {
+          status = LiteRtNvidiaLaunchPrefillBiasAttention(
+              inputs[0], q_bf16, inputs[1], inputs[2],
+              static_cast<const bool*>(inputs[3]), mask_rows, heads, rows, seq,
+              depth, fill_, &bias, outputs[0], stream);
+        }
       } else {
         LiteRtNvidiaDecodeAttentionBiasParams bias = {};
         if (rel_idx >= 0) {
@@ -844,6 +877,7 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
   int32_t has_rel_bias_;
   int32_t has_sink_;
   int32_t has_pos_;
+  int32_t bounds_mask_;
   std::array<nvinfer1::PluginField, kNumFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -865,7 +899,9 @@ class DecodeAttentionPluginCreator final
              {kRowTokensField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
              {kHasRelBiasField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
              {kHasSinkField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-             {kHasPosField, nullptr, nvinfer1::PluginFieldType::kINT32, 1}}},
+             {kHasPosField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kBoundsMaskField, nullptr, nvinfer1::PluginFieldType::kINT32,
+              1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -885,6 +921,7 @@ class DecodeAttentionPluginCreator final
     int32_t has_rel_bias = 0;
     int32_t has_sink = 0;
     int32_t has_pos = 0;
+    int32_t bounds_mask = 0;
     LiteRtNvidiaInt8CacheParams int8 = {1.0f, 0, 1.0f, 0, false};
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
@@ -920,6 +957,8 @@ class DecodeAttentionPluginCreator final
           has_sink = value;
         } else if (std::strcmp(field.name, kHasPosField) == 0) {
           has_pos = value;
+        } else if (std::strcmp(field.name, kBoundsMaskField) == 0) {
+          bounds_mask = value;
         }
       }
     }
@@ -929,7 +968,8 @@ class DecodeAttentionPluginCreator final
     int8.value_columns = int8_cache == 2;
     return CreateDecodeAttentionPlugin(
         fill, new_keys != 0, int8_cache != 0 ? &int8 : nullptr, window,
-        row_tokens, has_rel_bias != 0, has_sink != 0, has_pos != 0);
+        row_tokens, has_rel_bias != 0, has_sink != 0, has_pos != 0,
+        bounds_mask != 0);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -953,8 +993,11 @@ class DecodeAttentionPluginCreator final
 nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
     float fill, bool new_keys, const LiteRtNvidiaInt8CacheParams* int8_cache,
     int32_t window, int32_t row_tokens, bool has_rel_bias, bool has_sink,
-    bool has_pos) noexcept {
+    bool has_pos, bool bounds_mask) noexcept {
   const bool bias_mode = BiasMode(has_rel_bias, has_sink, has_pos);
+  if (bounds_mask && !bias_mode) {
+    return nullptr;
+  }
   if (bias_mode && (new_keys || int8_cache != nullptr || row_tokens != 0)) {
     return nullptr;
   }
@@ -985,7 +1028,7 @@ nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
   }
   return new (std::nothrow)
       DecodeAttentionPlugin(fill, new_keys, int8_cache, window, row_tokens,
-                            has_rel_bias, has_sink, has_pos);
+                            has_rel_bias, has_sink, has_pos, bounds_mask);
 }
 
 void SetDecodeAttentionTiledHeadBatch(int32_t enabled) noexcept {
