@@ -8788,4 +8788,785 @@ TEST(Int4BlockGemvTest, MoeLayerBlockDispatchSwitchesBitExact) {
   }
 }
 
+// --- Scale blocks of a multiple of 32 input dims and FP32 zero points --------
+//
+// LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed against the host's
+//   y[n] = sum_k scales[n][k / block] * (q[n][k] - zero_points[n][k / block])
+//          * x[k]
+// summed in double.
+//
+// The tolerance has no empirical part. The kernel adds FP32 products with one
+// rounding each (fmaf), a thread at most 32 * ceil(K / 4096) of them in a
+// chain (it owns every 128th block of 32 input dims at most), and the warp
+// and block reductions add at most 9 more rounded additions (a block of
+// sixteen warps adds 21 to a chain a quarter as long); the dequantized
+// weight (q - z) * s carries two roundings and a fused norm's scaled
+// activation one. Every rounding is at most 2^-24 of a partial sum, which the
+// sum of the products' magnitudes bounds, so the FP32 result lies within
+//   error = 1.01 * (32 * ceil(K / 4096) + 13) * 2^-24 * sum_k |s (q - z) x|
+// of the reference, and the BF16 output is the rounding of such a value: it
+// lies between the BF16 roundings of reference - error and reference +
+// error. For the 6144 input dims of the shapes below that is ~4.6e-6 of the
+// sum of the magnitudes, a few parts in 10^4 of a typical output and a
+// fraction of BF16's own rounding step. The fused norm's row factor and the
+// gate widen the interval by the bounds WideOutputBounds states.
+
+constexpr double kFp32Unit = 1.0 / 16777216.0;  // 2^-24
+
+// FP32 `value` rounded to FP16 and back: 0, or a value of FP16's normal range.
+float RoundToHalf(float value) {
+  return value == 0.0f ? 0.0f : HalfBitsToFloat(FloatToHalfBits(value));
+}
+
+struct WideWeights {
+  int rows = 0;   // weight rows: with a gate, the gate's then the up's
+  int k = 0;      // input dims
+  int block = 0;  // input dims per scale and zero point
+  std::vector<uint8_t> packed;     // [rows, k / 2]
+  std::vector<uint16_t> scales;    // FP16 [rows, k / block]
+  std::vector<float> zero_points;  // FP32 [rows, k / block]
+  size_t fp16_inexact = 0;         // zero points that are not FP16 values
+  size_t minus_eight = 0;          // weights of value -8
+};
+
+// Random INT4 weights (every value, -8 included), scales in the range of a
+// language model's blockwise scales, and zero points of every kind: zero,
+// integers, halves, and FP32 values that FP16 does not hold.
+WideWeights MakeWideWeights(int rows, int k, int block, uint64_t seed) {
+  WideWeights w;
+  w.rows = rows;
+  w.k = k;
+  w.block = block;
+  TestRandom random(seed);
+  w.packed = random.Bytes(static_cast<size_t>(rows) * k / 2);
+  for (const uint8_t byte : w.packed) {
+    w.minus_eight += ((byte & 0xf) == 8 ? 1 : 0) + ((byte >> 4) == 8 ? 1 : 0);
+  }
+  const size_t blocks = static_cast<size_t>(rows) * (k / block);
+  w.scales.resize(blocks);
+  w.zero_points.resize(blocks);
+  for (size_t i = 0; i < blocks; ++i) {
+    w.scales[i] = FloatToHalfBits(random.Uniform(0.002f, 0.02f));
+    float zero = 0.0f;
+    switch (random.Below(8)) {
+      case 0:
+        break;
+      case 1:
+        zero = static_cast<float>(static_cast<int>(random.Below(16)) - 8);
+        break;
+      case 2:
+        zero =
+            static_cast<float>(static_cast<int>(random.Below(16)) - 8) + 0.5f;
+        break;
+      default:
+        zero = random.Uniform(-8.0f, 8.0f);
+        // Keep the value in FP16's normal range for RoundToHalf.
+        if (std::fabs(zero) < 1.0f / 1024.0f) zero = 1.0f / 3.0f;
+        break;
+    }
+    w.zero_points[i] = zero;
+    w.fp16_inexact += RoundToHalf(zero) != zero ? 1 : 0;
+  }
+  return w;
+}
+
+// BF16 activation rows with a few outliers.
+std::vector<uint16_t> MakeWideActivation(int rows, int k, uint64_t seed) {
+  TestRandom random(seed);
+  std::vector<uint16_t> activation(static_cast<size_t>(rows) * k);
+  for (auto& value : activation) {
+    const float scale = random.Below(97) == 0 ? 9.0f : 2.0f;
+    value = FloatToBf16Bits(random.Uniform(-scale, scale));
+  }
+  return activation;
+}
+
+struct WideSum {
+  double sum = 0.0;  // sum_k s (q - z) x
+  double abs = 0.0;  // sum_k |s (q - z) x|
+};
+
+// One weight row of `w` against `x` (k values) in double. `zero_points`
+// overrides the row's (the same layout), or nullptr takes none.
+WideSum WideRowSum(const WideWeights& w, int row, const double* x,
+                   const float* zero_points) {
+  const int blocks = w.k / w.block;
+  const uint8_t* bytes = w.packed.data() + static_cast<size_t>(row) * w.k / 2;
+  WideSum total;
+  for (int b = 0; b < blocks; ++b) {
+    const size_t at = static_cast<size_t>(row) * blocks + b;
+    const double scale = HalfBitsToFloat(w.scales[at]);
+    const double zero = zero_points != nullptr ? zero_points[at] : 0.0;
+    double sum = 0.0;
+    double abs = 0.0;
+    for (int c = b * w.block; c < (b + 1) * w.block; c += 2) {
+      const uint8_t byte = bytes[c / 2];
+      const double t0 =
+          (static_cast<double>(static_cast<int>((byte & 0xf) ^ 8) - 8) - zero) *
+          x[c];
+      const double t1 =
+          (static_cast<double>(static_cast<int>((byte >> 4) ^ 8) - 8) - zero) *
+          x[c + 1];
+      sum += t0 + t1;
+      abs += std::fabs(t0) + std::fabs(t1);
+    }
+    total.sum += scale * sum;
+    total.abs += std::fabs(scale) * abs;
+  }
+  return total;
+}
+
+// The interval a correct BF16 output lies in.
+struct WideBounds {
+  double reference = 0.0;
+  double error = 0.0;
+  bool Holds(uint16_t bits) const {
+    const float got = Bf16BitsToFloat(bits);
+    const float low =
+        Bf16BitsToFloat(FloatToBf16Bits(static_cast<float>(reference - error)));
+    const float high =
+        Bf16BitsToFloat(FloatToBf16Bits(static_cast<float>(reference + error)));
+    return got >= low && got <= high;
+  }
+};
+
+double GateInDouble(double x, int gate) {
+  if (gate == 3) return x / (1.0 + std::exp(-x));
+  if (gate == 1) {
+    return 0.5 * x *
+           (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+  }
+  return 0.5 * x * (1.0 + std::erf(x * 0.70710678118654752));
+}
+
+// The reference of a launch: the weights, one activation row as doubles
+// (times the fused norm's scale vector, if any) and the row's norm factor.
+struct WideRow {
+  std::vector<double> x;
+  double factor = 1.0;      // rsqrt(mean(x^2) + eps) * multiplier, or 1
+  double factor_error = 0;  // its relative error bound in FP32
+  bool norm = false;
+};
+
+WideRow MakeWideRow(const uint16_t* activation, int k, const float* norm_scale,
+                    float eps, float multiplier) {
+  WideRow row;
+  row.x.resize(k);
+  double squares = 0.0;
+  for (int i = 0; i < k; ++i) {
+    const double value = Bf16BitsToFloat(activation[i]);
+    squares += value * value;
+    row.x[i] = norm_scale != nullptr ? value * norm_scale[i] : value;
+  }
+  if (norm_scale != nullptr) {
+    row.norm = true;
+    row.factor = 1.0 / std::sqrt(squares / k + eps) * multiplier;
+    // The squares add up with at most as many roundings as the products
+    // (their relative error is halved by the root); the division, the sum
+    // with eps, rsqrtf (2 ulp) and the multiplier add a few more.
+    row.factor_error = (0.51 * (32.0 * ((k + 4095) / 4096) + 13.0) + 16.0) *
+                       kFp32Unit;
+  }
+  return row;
+}
+
+// The bounds of output channel n of a launch with `gate` over `w` (its
+// zero points, `zero_points` instead, or none with has_zero_points false).
+WideBounds WideOutputBounds(const WideWeights& w, const WideRow& row, int n,
+                            int channels, int gate, const float* zero_points) {
+  const double chain = 32.0 * ((w.k + 4095) / 4096) + 13.0;
+  const auto projection = [&](int weight_row) {
+    const WideSum sum = WideRowSum(w, weight_row, row.x.data(), zero_points);
+    WideBounds b;
+    b.reference = sum.sum * row.factor;
+    const double sum_error = 1.01 * chain * kFp32Unit * sum.abs;
+    b.error = sum_error * row.factor * (1.0 + row.factor_error) +
+              std::fabs(b.reference) * (row.factor_error + 2.0 * kFp32Unit);
+    return b;
+  };
+  const WideBounds g = projection(n);
+  if (gate == 0) return g;
+  const WideBounds up = projection(channels + n);
+  // The activations' slopes stay below 1.2. Their FP32 forms round a few
+  // times (the fast exponential of the SiLU within 2 + 1.173 |x| ulp), and
+  // where 1 + tanh or 1 + erf cancels the error is a few 2^-24 of |x|.
+  const double act = GateInDouble(g.reference, gate);
+  const double act_error =
+      1.2 * g.error +
+      (16.0 + 4.0 * std::fabs(g.reference)) * kFp32Unit * std::fabs(act) +
+      8.0 * kFp32Unit * (1.0 + std::fabs(g.reference));
+  WideBounds out;
+  out.reference = act * up.reference;
+  out.error = act_error * std::fabs(up.reference) + std::fabs(act) * up.error +
+              act_error * up.error + 4.0 * kFp32Unit * std::fabs(out.reference);
+  return out;
+}
+
+struct WideDevice {
+  CudaAllocation weights;
+  CudaAllocation scales;
+  CudaAllocation zero_points;
+};
+
+WideDevice UploadWide(const WideWeights& w) {
+  return {UploadVector(w.packed), UploadVector(w.scales),
+          UploadVector(w.zero_points)};
+}
+
+// A launch of `rows` activation rows over `device`; `channels` outputs a row.
+std::vector<uint16_t> LaunchWide(const WideWeights& w, const WideDevice& device,
+                                 const void* activation, int rows, int channels,
+                                 int gate, const float* zero_points,
+                                 const float* norm_scale, float eps,
+                                 float multiplier, int slot_rows) {
+  std::vector<uint16_t> output(static_cast<size_t>(rows) * channels, 0x7fc0);
+  auto d_output = UploadVector(output);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+                activation, static_cast<const uint8_t*>(device.weights.get()),
+                device.scales.get(), zero_points, w.block, norm_scale, eps,
+                multiplier, d_output.get(), rows, w.k, channels, gate,
+                slot_rows, /*stream=*/nullptr),
+            cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(
+      cudaMemcpy(output.data(), d_output.get(),
+                 output.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  return output;
+}
+
+// Checks the outputs of activation row r against the reference and returns
+// how many lie outside their bounds.
+size_t CountOutsideBounds(const WideWeights& w, const WideRow& row,
+                          const uint16_t* output, int channels, int gate,
+                          const float* zero_points, bool report) {
+  size_t outside = 0;
+  for (int n = 0; n < channels; ++n) {
+    const WideBounds bounds =
+        WideOutputBounds(w, row, n, channels, gate, zero_points);
+    if (bounds.Holds(output[n])) continue;
+    if (report && outside < 8) {
+      ADD_FAILURE() << "channel " << n << ": got " << Bf16BitsToFloat(output[n])
+                    << ", reference " << bounds.reference << " +- "
+                    << bounds.error;
+    }
+    ++outside;
+  }
+  return outside;
+}
+
+// The decode launch (one activation row) of a fully connected layer whose
+// INT4 weights carry an FP16 scale and an FP32 zero point per 256 input dims,
+// at the shapes of a large language model's projections, full size: a tall one,
+// a wide one, the two others of a layer, and a large-vocabulary output head.
+TEST(Int4BlockGemvWideTest, Block256ZeroPointsMatchHostReference) {
+  struct Shape {
+    const char* name;
+    int n;
+    int k;
+  };
+  const Shape shapes[] = {
+      {"tall", 36864, 6144},  {"wide", 6144, 18432},  {"layer_a", 7168, 6144},
+      {"layer_b", 6144, 4096}, {"head", 131136, 6144},
+  };
+  constexpr int kBlockSize = 256;
+  uint64_t seed = 301;
+  for (const Shape& shape : shapes) {
+    SCOPED_TRACE(::testing::Message()
+                 << shape.name << " n=" << shape.n << " k=" << shape.k);
+    const WideWeights w = MakeWideWeights(shape.n, shape.k, kBlockSize, ++seed);
+    // The data the reference has to tell apart: the value -8 and zero points
+    // that FP16 does not hold.
+    EXPECT_GT(w.minus_eight, static_cast<size_t>(shape.n));
+    EXPECT_GT(w.fp16_inexact, w.zero_points.size() / 2);
+    const std::vector<uint16_t> activation =
+        MakeWideActivation(1, shape.k, seed * 7);
+    const WideDevice device = UploadWide(w);
+    auto d_activation = UploadVector(activation);
+    ASSERT_TRUE(device.weights && device.scales && device.zero_points &&
+                d_activation);
+    const std::vector<uint16_t> output = LaunchWide(
+        w, device, d_activation.get(), /*rows=*/1, shape.n, /*gate=*/0,
+        static_cast<const float*>(device.zero_points.get()),
+        /*norm_scale=*/nullptr, 0.0f, 1.0f, /*slot_rows=*/0);
+    const WideRow row =
+        MakeWideRow(activation.data(), shape.k, nullptr, 0.0f, 1.0f);
+    const size_t outside = CountOutsideBounds(
+        w, row, output.data(), shape.n, /*gate=*/0, w.zero_points.data(),
+        /*report=*/true);
+    EXPECT_EQ(outside, 0u);
+    // The reference tells the zero points apart: without them most outputs
+    // leave their bounds.
+    const size_t without = CountOutsideBounds(
+        w, row, output.data(), std::min(shape.n, 2048), /*gate=*/0,
+        /*zero_points=*/nullptr, /*report=*/false);
+    EXPECT_GT(without, static_cast<size_t>(std::min(shape.n, 2048)) * 9 / 10);
+    std::printf("[wide] %s [%d x %d] block=%d zero_points=%zu fp16_inexact=%zu "
+                "minus_eight=%zu outside=%zu of %d\n",
+                shape.name, shape.n, shape.k, kBlockSize, w.zero_points.size(),
+                w.fp16_inexact, w.minus_eight, outside, shape.n);
+  }
+}
+
+// A zero point keeps every bit of its FP32 value. Every weight of a row is
+// one value q and every zero point q + d with |d| at most 3 * 2^-14, which
+// FP32 holds and FP16 rounds to q: the row's weights are -d * scale, and
+// zero points rounded to FP16 anywhere on the way would give a zero output.
+TEST(Int4BlockGemvWideTest, ZeroPointsKeepTheirFp32Bits) {
+  constexpr int kN = 1030;
+  constexpr int kBlockSize = 256;
+  for (const int k : {6144, 18432}) {
+    SCOPED_TRACE(::testing::Message() << "k=" << k);
+    WideWeights w = MakeWideWeights(kN, k, kBlockSize, 401);
+    const int blocks = k / kBlockSize;
+    std::vector<float> rounded(w.zero_points.size());
+    for (int n = 0; n < kN; ++n) {
+      // -8 to 7 without 0: FP16 holds every value that close to zero.
+      int q = n % 15 - 8;
+      if (q >= 0) ++q;
+      const uint8_t nibble = static_cast<uint8_t>(q) & 0xf;
+      std::fill_n(w.packed.begin() + static_cast<size_t>(n) * k / 2, k / 2,
+                  static_cast<uint8_t>(nibble | (nibble << 4)));
+      for (int b = 0; b < blocks; ++b) {
+        const float d = ((n + b) % 3 == 0 ? 3.0f : 2.0f) / 16384.0f *
+                        ((n / 15 + b) % 2 == 0 ? 1.0f : -1.0f);
+        const size_t at = static_cast<size_t>(n) * blocks + b;
+        w.zero_points[at] = static_cast<float>(q) + d;
+        rounded[at] = RoundToHalf(w.zero_points[at]);
+        ASSERT_EQ(rounded[at], static_cast<float>(q));
+        ASSERT_NE(w.zero_points[at], static_cast<float>(q));
+      }
+    }
+    // Activations of one sign, so that a row's products do not cancel.
+    TestRandom random(k);
+    std::vector<uint16_t> activation(k);
+    for (auto& value : activation) {
+      value = FloatToBf16Bits(random.Uniform(0.5f, 1.5f));
+    }
+    const WideDevice device = UploadWide(w);
+    auto d_activation = UploadVector(activation);
+    ASSERT_TRUE(device.weights && device.scales && device.zero_points &&
+                d_activation);
+    const std::vector<uint16_t> output = LaunchWide(
+        w, device, d_activation.get(), 1, kN, 0,
+        static_cast<const float*>(device.zero_points.get()), nullptr, 0.0f,
+        1.0f, 0);
+    const WideRow row = MakeWideRow(activation.data(), k, nullptr, 0.0f, 1.0f);
+    EXPECT_EQ(CountOutsideBounds(w, row, output.data(), kN, 0,
+                                 w.zero_points.data(), /*report=*/true),
+              0u);
+    // With the zero points rounded to FP16 every weight is zero: no output
+    // is.
+    size_t zeros = 0;
+    for (const uint16_t bits : output) zeros += (bits & 0x7fff) == 0 ? 1 : 0;
+    EXPECT_EQ(zeros, 0u);
+    EXPECT_EQ(CountOutsideBounds(w, row, output.data(), kN, 0, rounded.data(),
+                                 /*report=*/false),
+              static_cast<size_t>(kN));
+  }
+}
+
+// Every fused form with zero points and a scale block of 256: the RMS norm in
+// front of the product, the gated feed-forward in both GELU forms and as
+// SwiGLU (SiLU), norm and gate together, at 1, 3 and 8 rows, as a verify
+// step's rows and as slot rows, and over each tile of output channels. Every
+// row of a launch has the bits it gets alone.
+TEST(Int4BlockGemvWideTest, FusedFormsWithZeroPointsMatchHostReference) {
+  struct Case {
+    int n;
+    int k;
+    int gate;
+    bool norm;
+  };
+  const Case cases[] = {
+      {1030, 6144, 0, true},   // norm into the GEMV
+      {522, 6144, 1, false},   // GELU (tanh) gate
+      {514, 4096, 2, true},    // GELU (erf) gate with the norm
+      {1026, 6144, 3, false},  // SwiGLU
+      {258, 18432, 3, true},   // SwiGLU with the norm, long rows
+      {4100, 6144, 3, true},   // 4-channel tiles
+      {8200, 4096, 0, true},   // 8-channel tiles
+  };
+  constexpr int kBlockSize = 256;
+  constexpr float kEps = 1e-6f;
+  constexpr float kMultiplier = 0.75f;
+  uint64_t seed = 501;
+  for (const Case& c : cases) {
+    const int weight_rows = c.gate != 0 ? 2 * c.n : c.n;
+    const WideWeights w =
+        MakeWideWeights(weight_rows, c.k, kBlockSize, ++seed);
+    const WideDevice device = UploadWide(w);
+    std::vector<float> norm_scale(c.k);
+    for (int i = 0; i < c.k; ++i) norm_scale[i] = 0.7f + 0.0031f * (i % 83);
+    auto d_norm = UploadVector(norm_scale);
+    const float* d_ns =
+        c.norm ? static_cast<const float*>(d_norm.get()) : nullptr;
+    const auto* d_zero = static_cast<const float*>(device.zero_points.get());
+    for (const int rows : {1, 3, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "n=" << c.n << " k=" << c.k << " gate=" << c.gate
+                   << " norm=" << c.norm << " rows=" << rows);
+      const std::vector<uint16_t> activation =
+          MakeWideActivation(rows, c.k, seed * 13 + rows);
+      auto d_activation = UploadVector(activation);
+      ASSERT_TRUE(device.weights && device.scales && device.zero_points &&
+                  d_norm && d_activation);
+      const std::vector<uint16_t> output =
+          LaunchWide(w, device, d_activation.get(), rows, c.n, c.gate, d_zero,
+                     d_ns, kEps, kMultiplier, /*slot_rows=*/0);
+      const std::vector<uint16_t> slots =
+          LaunchWide(w, device, d_activation.get(), rows, c.n, c.gate, d_zero,
+                     d_ns, kEps, kMultiplier, /*slot_rows=*/1);
+      EXPECT_EQ(output, slots);
+      for (int r = 0; r < rows; ++r) {
+        const WideRow row = MakeWideRow(
+            activation.data() + static_cast<size_t>(r) * c.k, c.k,
+            c.norm ? norm_scale.data() : nullptr, kEps, kMultiplier);
+        EXPECT_EQ(CountOutsideBounds(
+                      w, row, output.data() + static_cast<size_t>(r) * c.n, c.n,
+                      c.gate, w.zero_points.data(), /*report=*/true),
+                  0u)
+            << "r=" << r;
+        if (rows == 1) continue;
+        const std::vector<uint16_t> alone = LaunchWide(
+            w, device,
+            static_cast<const uint16_t*>(d_activation.get()) +
+                static_cast<size_t>(r) * c.k,
+            1, c.n, c.gate, d_zero, d_ns, kEps, kMultiplier, /*slot_rows=*/0);
+        EXPECT_EQ(std::memcmp(alone.data(),
+                              output.data() + static_cast<size_t>(r) * c.n,
+                              alone.size() * sizeof(uint16_t)),
+                  0)
+            << "r=" << r;
+      }
+      // The channels of a block do not change a channel's sums.
+      for (const int tile_rows : {2, 4, 8}) {
+        LiteRtNvidiaSetInt4WideBlockGemvTileRowsOverrideForTest(tile_rows);
+        const std::vector<uint16_t> tiled =
+            LaunchWide(w, device, d_activation.get(), rows, c.n, c.gate, d_zero,
+                       d_ns, kEps, kMultiplier, /*slot_rows=*/0);
+        LiteRtNvidiaSetInt4WideBlockGemvTileRowsOverrideForTest(-1);
+        EXPECT_EQ(tiled, output) << "tile_rows=" << tile_rows;
+      }
+    }
+  }
+}
+
+// Projections that read one activation run as one launch over their
+// row-concatenated weights, scales and zero points (the q, k and v projections
+// of an attention block, with the block's norm fused): every member's outputs
+// are the bits of its own launch, and match the reference.
+TEST(Int4BlockGemvWideTest, GroupedProjectionsWithZeroPointsMatchTheirMembers) {
+  constexpr int kK = 6144;
+  constexpr int kBlockSize = 256;
+  constexpr float kEps = 1e-6f;
+  constexpr float kMultiplier = 1.0f;
+  const int member_rows[] = {1030, 258, 770};
+  std::vector<float> norm_scale(kK);
+  for (int i = 0; i < kK; ++i) norm_scale[i] = 0.9f + 0.002f * (i % 61);
+  auto d_norm = UploadVector(norm_scale);
+  const std::vector<uint16_t> activation = MakeWideActivation(1, kK, 611);
+  auto d_activation = UploadVector(activation);
+  ASSERT_TRUE(d_norm && d_activation);
+  for (const bool norm : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "norm=" << norm);
+    const float* d_ns =
+        norm ? static_cast<const float*>(d_norm.get()) : nullptr;
+    WideWeights group;
+    group.k = kK;
+    group.block = kBlockSize;
+    std::vector<uint16_t> member_outputs;
+    uint64_t seed = 601;
+    for (const int rows : member_rows) {
+      const WideWeights member = MakeWideWeights(rows, kK, kBlockSize, ++seed);
+      const WideDevice device = UploadWide(member);
+      ASSERT_TRUE(device.weights && device.scales && device.zero_points);
+      const std::vector<uint16_t> output = LaunchWide(
+          member, device, d_activation.get(), 1, rows, 0,
+          static_cast<const float*>(device.zero_points.get()), d_ns, kEps,
+          kMultiplier, 0);
+      member_outputs.insert(member_outputs.end(), output.begin(), output.end());
+      group.rows += rows;
+      group.packed.insert(group.packed.end(), member.packed.begin(),
+                          member.packed.end());
+      group.scales.insert(group.scales.end(), member.scales.begin(),
+                          member.scales.end());
+      group.zero_points.insert(group.zero_points.end(),
+                               member.zero_points.begin(),
+                               member.zero_points.end());
+    }
+    const WideDevice device = UploadWide(group);
+    ASSERT_TRUE(device.weights && device.scales && device.zero_points);
+    const std::vector<uint16_t> output = LaunchWide(
+        group, device, d_activation.get(), 1, group.rows, 0,
+        static_cast<const float*>(device.zero_points.get()), d_ns, kEps,
+        kMultiplier, 0);
+    EXPECT_EQ(output, member_outputs);
+    const WideRow row = MakeWideRow(activation.data(), kK,
+                                    norm ? norm_scale.data() : nullptr, kEps,
+                                    kMultiplier);
+    EXPECT_EQ(CountOutsideBounds(group, row, output.data(), group.rows, 0,
+                                 group.zero_points.data(), /*report=*/true),
+              0u);
+  }
+}
+
+// Existing models do not change. A scale per 32 input dims without zero
+// points is the launch it has always been: LiteRtNvidiaLaunchBf16Int4Wide-
+// BlockGemvRowsNormed gives the bits of the unchanged entry points (the
+// goldens, recorded here from LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed
+// and -SlotRowsNormed), one row, a verify step's rows on the tensor cores and
+// slot rows, plain, gated and with the norm fused. And the kernels of the
+// wide form themselves reproduce the FP32 kernels' bits where they compute
+// the same weights: at a scale per 32 input dims without zero points, with
+// zero points that are all zero, and with every scale of a block of 256
+// written out eight times.
+TEST(Int4BlockGemvWideTest, Block32WithoutZeroPointsKeepsTheBaseKernelsBits) {
+  struct Case {
+    int n;
+    int k;
+    int gate;
+    bool norm;
+  };
+  const Case cases[] = {
+      {44, 704, 0, false},    {2816, 2112, 0, false}, {8192, 2816, 0, true},
+      {270, 2816, 1, true},   {136, 2112, 2, false},  {4096, 2816, 3, false},
+      {1030, 6144, 0, false}, {522, 18432, 3, true},  {300, 10240, 0, false},
+      {8200, 320, 0, false},  {7168, 6144, 0, true},  {2056, 4096, 3, true},
+  };
+  constexpr float kEps = 1e-6f;
+  constexpr float kMultiplier = 0.75f;
+  for (const Case& c : cases) {
+    const int channels = c.gate != 0 ? 2 * c.n : c.n;
+    const std::vector<uint8_t> weights = MakeInt4Weights(channels, c.k, 31);
+    const std::vector<uint16_t> scales = MakeScales(channels, c.k, 31);
+    const std::vector<float> no_zero_points(scales.size(), 0.0f);
+    std::vector<float> norm_scale(c.k);
+    for (int i = 0; i < c.k; ++i) norm_scale[i] = 0.7f + 0.0031f * (i % 83);
+    auto d_w = UploadVector(weights);
+    auto d_s = UploadVector(scales);
+    auto d_z = UploadVector(no_zero_points);
+    auto d_ns = UploadVector(norm_scale);
+    const auto* w = static_cast<const uint8_t*>(d_w.get());
+    const float* ns = c.norm ? static_cast<const float*>(d_ns.get()) : nullptr;
+    // The same weights with a scale per 256 input dims, and those scales
+    // written out per 32 input dims.
+    const bool wide = c.k % 256 == 0;
+    std::vector<uint16_t> scales_256;
+    std::vector<uint16_t> scales_256_as_32;
+    if (wide) {
+      scales_256 = MakeScales(channels, c.k / 8, 37);
+      scales_256_as_32.resize(scales.size());
+      for (size_t i = 0; i < scales_256_as_32.size(); ++i) {
+        scales_256_as_32[i] = scales_256[i / 8];
+      }
+    }
+    auto d_s256 = UploadVector(scales_256);
+    auto d_s256_as_32 = UploadVector(scales_256_as_32);
+    for (const int rows : {1, 2, 5, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "n=" << c.n << " k=" << c.k << " gate=" << c.gate
+                   << " norm=" << c.norm << " rows=" << rows);
+      std::vector<uint16_t> activation(static_cast<size_t>(rows) * c.k);
+      for (size_t i = 0; i < activation.size(); ++i) {
+        activation[i] = FloatToBf16Bits(
+            static_cast<float>(static_cast<int>((i * 41) % 223) - 111) /
+            (i % 89 == 0 ? 3.0f : 47.0f));
+      }
+      auto d_a = UploadVector(activation);
+      ASSERT_TRUE(d_w && d_s && d_z && d_ns && d_a && d_s256 && d_s256_as_32);
+      const size_t count = static_cast<size_t>(rows) * c.n;
+      const auto run = [&](const auto& launch) {
+        std::vector<uint16_t> output(count, 0x7fc0);
+        auto d_o = UploadVector(output);
+        EXPECT_EQ(launch(d_o.get()), cudaSuccess);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(cudaMemcpy(output.data(), d_o.get(), count * sizeof(uint16_t),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        return output;
+      };
+      // The goldens: the entry points and kernels as they were.
+      const std::vector<uint16_t> golden_rows = run([&](void* o) {
+        return LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+            d_a.get(), w, d_s.get(), ns, kEps, kMultiplier, o, rows, c.k, c.n,
+            c.gate, nullptr);
+      });
+      const std::vector<uint16_t> golden_slots = run([&](void* o) {
+        return LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+            d_a.get(), w, d_s.get(), ns, kEps, kMultiplier, o, rows, c.k, c.n,
+            c.gate, nullptr);
+      });
+      if (rows == 1) EXPECT_EQ(golden_rows, golden_slots);
+      // The new entry point at a scale per 32 input dims without zero points.
+      EXPECT_EQ(run([&](void* o) {
+                  return LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+                      d_a.get(), w, d_s.get(), /*zero_points=*/nullptr, 32, ns,
+                      kEps, kMultiplier, o, rows, c.k, c.n, c.gate,
+                      /*slot_rows=*/0, nullptr);
+                }),
+                golden_rows);
+      EXPECT_EQ(run([&](void* o) {
+                  return LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+                      d_a.get(), w, d_s.get(), /*zero_points=*/nullptr, 32, ns,
+                      kEps, kMultiplier, o, rows, c.k, c.n, c.gate,
+                      /*slot_rows=*/1, nullptr);
+                }),
+                golden_slots);
+      // The wide form's kernels on the same weights.
+      EXPECT_EQ(run([&](void* o) {
+                  return LiteRtNvidiaLaunchInt4WideBlockGemvKernelForTest(
+                      d_a.get(), w, d_s.get(), /*zero_points=*/nullptr, 32, ns,
+                      kEps, kMultiplier, o, rows, c.k, c.n, c.gate, nullptr);
+                }),
+                golden_slots)
+          << "the wide kernels without zero points";
+      for (const int slot_rows : {0, 1}) {
+        EXPECT_EQ(run([&](void* o) {
+                    return LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+                        d_a.get(), w, d_s.get(),
+                        static_cast<const float*>(d_z.get()), 32, ns, kEps,
+                        kMultiplier, o, rows, c.k, c.n, c.gate, slot_rows,
+                        nullptr);
+                  }),
+                  golden_slots)
+            << "zero points that are all zero, slot_rows=" << slot_rows;
+      }
+      if (!wide) continue;
+      const std::vector<uint16_t> golden_256 = run([&](void* o) {
+        return LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+            d_a.get(), w, d_s256_as_32.get(), ns, kEps, kMultiplier, o, rows,
+            c.k, c.n, c.gate, nullptr);
+      });
+      for (const int slot_rows : {0, 1}) {
+        EXPECT_EQ(run([&](void* o) {
+                    return LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+                        d_a.get(), w, d_s256.get(), /*zero_points=*/nullptr,
+                        256, ns, kEps, kMultiplier, o, rows, c.k, c.n, c.gate,
+                        slot_rows, nullptr);
+                  }),
+                  golden_256)
+            << "a scale per 256 input dims, slot_rows=" << slot_rows;
+      }
+    }
+  }
+}
+
+TEST(Int4BlockGemvWideTest, RejectsInvalidArguments) {
+  alignas(16) uint8_t bytes[16] = {};
+  const auto* zero_points = reinterpret_cast<const float*>(bytes);
+  const auto launch = [&](const float* zeros, int scale_block, int rows,
+                          int input_size, int gate) {
+    return LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+        bytes, bytes, bytes, zeros, scale_block, nullptr, 0.0f, 1.0f, bytes,
+        rows, input_size, /*output_size=*/8, gate, /*slot_rows=*/0, nullptr);
+  };
+  // The scale block is a multiple of 32 that divides the input dims.
+  EXPECT_EQ(launch(zero_points, 0, 1, 512, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(zero_points, 16, 1, 512, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(zero_points, 48, 1, 480, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(zero_points, -256, 1, 512, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(zero_points, 256, 1, 640, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(nullptr, 256, 1, 640, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(nullptr, 0, 1, 512, 0), cudaErrorInvalidValue);
+  // Rows, gates and null pointers as the other launches have them.
+  EXPECT_EQ(launch(zero_points, 256, 0, 512, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(zero_points, 256, kLiteRtNvidiaInt4BlockGemvMaxRows + 1,
+                   512, 0),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch(zero_points, 256, 1, 512, 4), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(zero_points, 32, 1, 48, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(nullptr, 32, 1, 48, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+                bytes, nullptr, bytes, zero_points, 256, nullptr, 0.0f, 1.0f,
+                bytes, 1, 512, 8, 0, 0, nullptr),
+            cudaErrorInvalidValue);
+  // FP32 zero points are aligned to 4 bytes.
+  EXPECT_EQ(launch(reinterpret_cast<const float*>(bytes + 2), 256, 1, 512, 0),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch(reinterpret_cast<const float*>(bytes + 1), 32, 1, 512, 0),
+            cudaErrorInvalidValue);
+}
+
+// What the wide form costs against the kernels of a scale per 32 input dims
+// at the same shapes, one activation row (INT4_BLOCK_GEMV_TIMING=1).
+TEST(Int4BlockGemvWideTest, TimesDecodeShapes) {
+  if (std::getenv("INT4_BLOCK_GEMV_TIMING") == nullptr) {
+    GTEST_SKIP() << "Set INT4_BLOCK_GEMV_TIMING=1.";
+  }
+  struct Shape {
+    const char* name;
+    int n;
+    int k;
+    int gate;
+    bool norm;
+  };
+  const Shape shapes[] = {
+      {"[7168 x 6144]", 7168, 6144, 0, false},
+      {"[7168 x 6144] norm", 7168, 6144, 0, true},
+      {"[6144 x 4096]", 6144, 4096, 0, false},
+      {"[36864 x 6144]", 36864, 6144, 0, false},
+      {"[2 x 18432 x 6144] swiglu norm", 18432, 6144, 3, true},
+      {"[6144 x 18432]", 6144, 18432, 0, false},
+      {"[131136 x 6144]", 131136, 6144, 0, false},
+  };
+  constexpr int kIterations = 50;
+  for (const Shape& shape : shapes) {
+    const int weight_rows = shape.gate != 0 ? 2 * shape.n : shape.n;
+    const WideWeights w = MakeWideWeights(weight_rows, shape.k, 256, 701);
+    const WideDevice device = UploadWide(w);
+    std::vector<uint16_t> scales_32(static_cast<size_t>(weight_rows) *
+                                    (shape.k / 32));
+    for (size_t i = 0; i < scales_32.size(); ++i) {
+      scales_32[i] = w.scales[i / 8];
+    }
+    auto d_s32 = UploadVector(scales_32);
+    const std::vector<float> norm_scale(shape.k, 1.0f);
+    auto d_norm = UploadVector(norm_scale);
+    const std::vector<uint16_t> activation =
+        MakeWideActivation(1, shape.k, 703);
+    auto d_a = UploadVector(activation);
+    auto d_o = AllocateCuda(static_cast<size_t>(shape.n) * sizeof(uint16_t));
+    ASSERT_TRUE(device.weights && device.scales && device.zero_points &&
+                d_s32 && d_norm && d_a && d_o);
+    const float* ns =
+        shape.norm ? static_cast<const float*>(d_norm.get()) : nullptr;
+    const auto* weights = static_cast<const uint8_t*>(device.weights.get());
+    const auto time = [&](const auto& launch) {
+      for (int i = 0; i < 5; ++i) EXPECT_EQ(launch(), cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < kIterations; ++i) EXPECT_EQ(launch(), cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      return std::chrono::duration<double, std::micro>(
+                 std::chrono::steady_clock::now() - start)
+                 .count() /
+             kIterations;
+    };
+    const double base = time([&] {
+      return LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+          d_a.get(), weights, d_s32.get(), ns, 1e-6f, 1.0f, d_o.get(), 1,
+          shape.k, shape.n, shape.gate, nullptr);
+    });
+    const double wide = time([&] {
+      return LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+          d_a.get(), weights, device.scales.get(), nullptr, 256, ns, 1e-6f,
+          1.0f, d_o.get(), 1, shape.k, shape.n, shape.gate, 0, nullptr);
+    });
+    const double wide_zero_points = time([&] {
+      return LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed(
+          d_a.get(), weights, device.scales.get(),
+          static_cast<const float*>(device.zero_points.get()), 256, ns, 1e-6f,
+          1.0f, d_o.get(), 1, shape.k, shape.n, shape.gate, 0, nullptr);
+    });
+    const double weight_gb = static_cast<double>(w.packed.size()) / 1e9;
+    std::printf(
+        "[wide timing] %-32s block32 %8.1f us (%6.1f GB/s) | block256 %8.1f us "
+        "(%6.1f GB/s) | block256+zero_points %8.1f us (%6.1f GB/s)\n",
+        shape.name, base, weight_gb / (base * 1e-6), wide,
+        weight_gb / (wide * 1e-6), wide_zero_points,
+        weight_gb / (wide_zero_points * 1e-6));
+  }
+}
+
 }  // namespace

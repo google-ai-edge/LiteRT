@@ -53,6 +53,7 @@ cuda_library(
         "hyper_connection.cu",
         "int2_gemv.cu",
         "int4_block_gemv.cu",
+        "int4_block_gemv_wide.cu",
         "moe_hidden_rotation.cu",
         "moe_int8.cu",
         "ple_tail.cu",
