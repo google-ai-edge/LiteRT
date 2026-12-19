@@ -14,6 +14,7 @@
 # ==============================================================================
 
 from collections.abc import Generator
+import copy
 import pathlib
 from typing import Any
 
@@ -665,6 +666,65 @@ class ParamsGeneratorTest(parameterized.TestCase):
           )
       elif quant_params[tensor_name].consumers is not None:
         for consumer in quant_params[tensor_name].consumers:
+          self.assertNotIn(_QTransf.DUPLICATE_BUFFER, consumer.transformations)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='unreferenced_first', position='first'),
+      dict(testcase_name='unreferenced_middle', position='middle'),
+      dict(testcase_name='unreferenced_last', position='last'),
+  )
+  def test_generate_params_duplicates_buffer_with_unreferenced_shared_tensor(
+      self,
+      position: str,
+  ):
+    model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH)
+        / 'tests/models/weight_sharing_fcs.tflite'
+    )
+    model = tfl_flatbuffer_utils.read_model(model_path)
+    # TFLiteConverter can leave dead constant tensors in a subgraph sharing a
+    # buffer with live weights in other subgraphs. Add one in memory without
+    # shifting existing tensor indices.
+    shared_weight = model.subgraphs[0].tensors[1]
+    unused_tensor = copy.deepcopy(shared_weight)
+    unused_tensor.name = b'unused_shared_weight'
+    if position == 'first':
+      unused_subgraph = copy.deepcopy(model.subgraphs[0])
+      unused_subgraph.name = b'unused_subgraph'
+      unused_subgraph.tensors = [unused_tensor]
+      unused_subgraph.inputs = []
+      unused_subgraph.outputs = []
+      unused_subgraph.operators = []
+      model.subgraphs.insert(0, unused_subgraph)
+    elif position == 'middle':
+      model.subgraphs[0].tensors.append(unused_tensor)
+    else:
+      model.subgraphs[1].tensors.append(unused_tensor)
+
+    pg = params_generator.ParamsGenerator(model)
+    self._recipe_manager.load_quantization_recipe([
+        self._get_fc_recipe_entry('PartitionedCall:0', num_bits=8),
+        self._get_fc_recipe_entry('PartitionedCall_1:0', num_bits=4),
+    ])
+
+    quant_params = pg.generate_quantization_parameters(self._recipe_manager)
+
+    self.assertNotIn('unused_shared_weight', quant_params)
+    # Both live tensors must be duplicated so the unreferenced float32 tensor
+    # retains the original unquantized buffer.
+    expected_duplicated = {'BatchMatMulV3', 'BatchMatMulV31'}
+    for tensor_name, params in quant_params.items():
+      if tensor_name in expected_duplicated:
+        self.assertIsNotNone(params.consumers)
+        for consumer in params.consumers:
+          self.assertEqual(
+              consumer.transformations[0], _QTransf.DUPLICATE_BUFFER
+          )
+          self.assertNotIn(
+              _QTransf.DUPLICATE_BUFFER, consumer.transformations[1:]
+          )
+      elif params.consumers is not None:
+        for consumer in params.consumers:
           self.assertNotIn(_QTransf.DUPLICATE_BUFFER, consumer.transformations)
 
   def _get_fc_recipe_entry(self, regex: str, num_bits: int):

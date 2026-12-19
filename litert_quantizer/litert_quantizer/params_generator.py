@@ -292,6 +292,15 @@ class ParamsGenerator:
         tensor_params.append(output_tensor_params)
     return tensor_params
 
+  def _get_referenced_tensors(self, tensors: Sequence[Any]) -> list[Any]:
+    """Returns tensors that are present in `model_quant_results`."""
+    return [
+        tensor
+        for tensor in tensors
+        if tfl_flatbuffer_utils.get_tensor_name(tensor)
+        in self.model_quant_results
+    ]
+
   def _mark_tensors_requiring_buffer_duplication(
       self, buffers_to_duplicate: Sequence[int]
   ) -> None:
@@ -302,17 +311,28 @@ class ParamsGenerator:
     that for each consumer to preserve a zero layer and not affect the
     horizontal optimization later in the transformation instructions generator.
 
-    Marks all tensors within each of the provided buffers as requiring buffer
-    duplication, except for the last tensor. The order of tensors is assumed to
-    be the same during both the marking and transformation performer steps, as
-    determined by `self.buffer_to_tensors`. This allows the final tensor to
-    reuse the original buffer, as it is not marked for duplication.
+    When all tensors sharing a buffer are referenced (present in
+    `model_quant_results`), marks all except the last tensor for duplication.
+    The order of tensors is assumed to be the same during both the marking and
+    transformation performer steps, as determined by `self.buffer_to_tensors`,
+    allowing the final tensor to reuse the original buffer. When any
+    unreferenced tensor shares the buffer, marks every referenced tensor so the
+    unreferenced tensor keeps the original buffer intact (in-place quantization
+    would otherwise shrink it below the unreferenced tensor's required byte
+    size).
 
     Args:
       buffers_to_duplicate: Indices of the buffers to duplicate.
     """
     for buffer_idx in buffers_to_duplicate:
-      for tensor in self.buffer_to_tensors[buffer_idx][:-1]:
+      tensors = self.buffer_to_tensors[buffer_idx]
+      referenced_tensors = self._get_referenced_tensors(tensors)
+      tensors_to_duplicate = (
+          referenced_tensors
+          if len(referenced_tensors) < len(tensors)
+          else referenced_tensors[:-1]
+      )
+      for tensor in tensors_to_duplicate:
         tensor_name = tfl_flatbuffer_utils.get_tensor_name(tensor)
         for consumer_params in self.model_quant_results[tensor_name].consumers:  # pyrefly: ignore[not-iterable]
           consumer_params.transformations.insert(
@@ -439,19 +459,25 @@ class ParamsGenerator:
       # quantized dynamically.
       if not tensors or buffer_idx == 0:
         continue
+      # Ignore unreferenced tensors (e.g. dead constants left in a subgraph by
+      # TFLiteConverter) when comparing peers, so a leading unreferenced tensor
+      # does not hide incompatible quantization settings between live tensors.
+      referenced_tensors = self._get_referenced_tensors(tensors)
+      if not referenced_tensors:
+        continue
       # Check if any of the tensors needs to be duplicated.
-      for tensor in tensors:
+      for tensor in referenced_tensors:
         if not self._check_buffer_sharing_for_tensor(tensor):
           tensor_names_to_duplicate.append(
               tfl_flatbuffer_utils.get_tensor_name(tensor)
           )
       # Check if the buffer needs to be duplicated.
-      tensor_1 = tensors[0]
+      tensor_1 = referenced_tensors[0]
       tensor_name_1 = tfl_flatbuffer_utils.get_tensor_name(tensor_1)
       if tensor_name_1 in tensor_names_to_duplicate:
         buffers_to_duplicate.append(buffer_idx)
         continue
-      for tensor_2 in tensors[1:]:
+      for tensor_2 in referenced_tensors[1:]:
         tensor_name_2 = tfl_flatbuffer_utils.get_tensor_name(tensor_2)
         if (
             tensor_name_2 in tensor_names_to_duplicate
