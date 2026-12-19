@@ -1839,6 +1839,7 @@ cc_library(
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
         ":diffusion_lowering",
+        ":float_ring_fused_sdpa",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
         ":gated_delta_row_states",
@@ -2626,6 +2627,22 @@ cc_test(
     srcs = ["grouped_prefill_attention_test.cc"],
     deps = [
         ":grouped_prefill_attention",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure host predicate recognizing odml.fused_sdpa_cache_update over float
+# (FP16-stored) ring KV caches at head depth 128, without TensorRT.
+cc_library(
+    name = "float_ring_fused_sdpa",
+    hdrs = ["float_ring_fused_sdpa.h"],
+)
+
+cc_test(
+    name = "float_ring_fused_sdpa_test",
+    srcs = ["float_ring_fused_sdpa_test.cc"],
+    deps = [
+        ":float_ring_fused_sdpa",
         "@com_google_googletest//:gtest_main",
     ],
 )

@@ -61,6 +61,7 @@
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/float_ring_fused_sdpa.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
@@ -1874,6 +1875,110 @@ std::optional<QuantFusedSdpa> ParseQuantFusedSdpa(const Op& op) {
     return std::nullopt;
   }
   return QuantFusedSdpa{*caches, q_quant->scale, rows, tokens, update_cache};
+}
+
+FloatRingValueType ToFloatRingValueType(litert::ElementType type) {
+  switch (type) {
+    case litert::ElementType::Float32:
+      return FloatRingValueType::kFloat32;
+    case litert::ElementType::Float16:
+      return FloatRingValueType::kFloat16;
+    case litert::ElementType::BFloat16:
+      return FloatRingValueType::kBFloat16;
+    case litert::ElementType::Bool:
+      return FloatRingValueType::kBool;
+    case litert::ElementType::Int32:
+      return FloatRingValueType::kInt32;
+    case litert::ElementType::Int8:
+      return FloatRingValueType::kInt8;
+    case litert::ElementType::Int4:
+      return FloatRingValueType::kInt4;
+    default:
+      return FloatRingValueType::kOther;
+  }
+}
+
+std::optional<FloatRingFusedSdpaMatch> ParseFloatRingFusedSdpa(const Op& op) {
+  if (!NativeKvCacheUpdateEnabled() || !Fp16ActivationsEnabled() ||
+      !TransposedValueCacheEnabled() ||
+      op.Inputs().size() != kFloatRingFusedSdpaNumInputs ||
+      op.Outputs().size() != kFloatRingFusedSdpaNumOutputs) {
+    return std::nullopt;
+  }
+  if (op.Inputs()[1].Get() == op.Inputs()[2].Get() ||
+      !op.Outputs()[1].IsSubgraphOutput() ||
+      !op.Outputs()[2].IsSubgraphOutput()) {
+    return std::nullopt;
+  }
+  const auto qd = StaticRank4Dims(op.Inputs()[0]);
+  const auto kcd = StaticRank4Dims(op.Inputs()[1]);
+  const auto vcd = StaticRank4Dims(op.Inputs()[2]);
+  const auto knd = StaticRank4Dims(op.Inputs()[3]);
+  const auto vnd = StaticRank4Dims(op.Inputs()[4]);
+  const auto md = StaticRank4Dims(op.Inputs()[5]);
+  const auto pd = StaticRank4Dims(op.Inputs()[6]);
+  const auto od = StaticRank4Dims(op.Outputs()[0]);
+  const auto kod = StaticRank4Dims(op.Outputs()[1]);
+  const auto vod = StaticRank4Dims(op.Outputs()[2]);
+  if (!qd || !kcd || !vcd || !knd || !vnd || !md || !pd || !od || !kod ||
+      !vod) {
+    return std::nullopt;
+  }
+  FloatRingFusedSdpaDesc desc;
+  desc.num_inputs = static_cast<int32_t>(op.Inputs().size());
+  desc.num_outputs = static_cast<int32_t>(op.Outputs().size());
+  desc.q_dims = *qd;
+  desc.k_cache_dims = *kcd;
+  desc.v_cache_dims = *vcd;
+  desc.k_new_dims = *knd;
+  desc.v_new_dims = *vnd;
+  desc.mask_dims = *md;
+  desc.params_dims = *pd;
+  desc.out_dims = *od;
+  desc.k_out_dims = *kod;
+  desc.v_out_dims = *vod;
+  desc.q_type = ToFloatRingValueType(op.Inputs()[0].ElementType());
+  desc.k_cache_type = ToFloatRingValueType(op.Inputs()[1].ElementType());
+  desc.v_cache_type = ToFloatRingValueType(op.Inputs()[2].ElementType());
+  desc.k_new_type = ToFloatRingValueType(op.Inputs()[3].ElementType());
+  desc.v_new_type = ToFloatRingValueType(op.Inputs()[4].ElementType());
+  desc.mask_type = ToFloatRingValueType(op.Inputs()[5].ElementType());
+  desc.params_type = ToFloatRingValueType(op.Inputs()[6].ElementType());
+  desc.out_type = ToFloatRingValueType(op.Outputs()[0].ElementType());
+  desc.k_out_type = ToFloatRingValueType(op.Outputs()[1].ElementType());
+  desc.v_out_type = ToFloatRingValueType(op.Outputs()[2].ElementType());
+  for (int i : {0, 1, 2, 3, 4}) {
+    if (op.Inputs()[i].QTypeId() != kLiteRtQuantizationNone) {
+      desc.any_tensor_quantized = true;
+    }
+  }
+  for (int i : {0, 1, 2}) {
+    if (op.Outputs()[i].QTypeId() != kLiteRtQuantizationNone) {
+      desc.any_tensor_quantized = true;
+    }
+  }
+  desc.fp16_cache_storage = Fp16CacheStorageEnabled();
+  desc.k_cache_is_graph_input = op.Inputs()[1].IsSubgraphInput();
+  desc.v_cache_is_graph_input = op.Inputs()[2].IsSubgraphInput();
+  desc.k_cache_readers = static_cast<int32_t>(op.Inputs()[1].Uses().size());
+  desc.v_cache_readers = static_cast<int32_t>(op.Inputs()[2].Uses().size());
+  desc.k_out_readers = static_cast<int32_t>(op.Outputs()[1].Uses().size());
+  desc.v_out_readers = static_cast<int32_t>(op.Outputs()[2].Uses().size());
+  CompositeOptions options;
+  if (options.InitFromOp(op.ctx(), op.Get()) == kLiteRtStatusOk &&
+      options.attributes_map.has_value()) {
+    const auto& map = options.attributes_map.value();
+    const auto cache_size = map["cache_size"];
+    if (!cache_size.IsNull() && cache_size.IsIntOrUint()) {
+      desc.has_cache_size = true;
+      desc.cache_size = cache_size.AsInt64();
+    }
+    const auto update = map["update_cache"];
+    if (update.IsBool()) {
+      desc.update_cache = update.AsBool();
+    }
+  }
+  return MatchFloatRingFusedSdpa(desc);
 }
 
 // The composites over KV caches in the forms the quantized attention plugin
@@ -3969,7 +4074,8 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   }
   if (name == "odml.fused_sdpa_cache_update") {
     return ParseQuantFusedSdpa(op).has_value() ||
-           ParseGeneralFusedSdpa(op).has_value();
+           ParseGeneralFusedSdpa(op).has_value() ||
+           ParseFloatRingFusedSdpa(op).has_value();
   }
   if (name == "odml.qsa_indexer_update") {
     return ParseQsaIndexerUpdate(op).has_value();
@@ -11458,6 +11564,33 @@ class TensorRtGraphBuilder {
           if (info.transposed) {
             transposed_caches_.insert(cache.Get());
             transposed_caches_.insert(op.Outputs()[i].Get());
+          }
+        }
+        continue;
+      }
+      if (op.Code() == kLiteRtOpCodeShloComposite &&
+          CompositeOpName(op) == "odml.fused_sdpa_cache_update" &&
+          RuntimeBmmContextLimit() == 0 &&
+          !ParseQuantFusedSdpa(op).has_value() &&
+          !ParseGeneralFusedSdpa(op).has_value() &&
+          ParseFloatRingFusedSdpa(op).has_value()) {
+        if (outputs.count(op.Outputs()[1].Get()) == 0 ||
+            outputs.count(op.Outputs()[2].Get()) == 0) {
+          return Error(kLiteRtStatusErrorUnsupported,
+                       "Float ring fused sdpa must expose both cache outputs");
+        }
+        for (int i = 0; i < 2; ++i) {
+          const Tensor cache = op.Inputs()[1 + i];
+          if (in_place_caches_.count(cache.Get()) != 0) {
+            return Error(kLiteRtStatusErrorUnsupported,
+                         "Multiple in-place updates to the same KV cache");
+          }
+          InPlaceCache info{op.Get(), 2 + i, i == 1};
+          in_place_caches_[cache.Get()] = info;
+          in_place_outputs_[op.Outputs()[1 + i].Get()] = info;
+          if (info.transposed) {
+            transposed_caches_.insert(cache.Get());
+            transposed_caches_.insert(op.Outputs()[1 + i].Get());
           }
         }
         continue;
@@ -27909,6 +28042,9 @@ class TensorRtGraphBuilder {
       }
       if (const auto form = ParseGeneralFusedSdpa(op); form.has_value()) {
         return LowerGeneralFusedSdpa(op, *form);
+      }
+      if (const auto form = ParseFloatRingFusedSdpa(op); form.has_value()) {
+        return LowerFloatRingFusedSdpa(op, *form);
       }
     }
     if (name == "odml.runtime_bmm") {
