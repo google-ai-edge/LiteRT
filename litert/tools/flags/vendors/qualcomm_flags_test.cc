@@ -817,6 +817,7 @@ TEST(QualcommOptionsFromFlagsTest, DefaultValue) {
   EXPECT_EQ(options.Value().GetVtcmSize(), 0);
   EXPECT_EQ(options.Value().GetHtpDeviceId(), 0);
   EXPECT_FALSE(options.Value().GetHtpContextInitAcceleration());
+  EXPECT_FALSE(options.Value().GetUseHtpExtendedUdma());
   EXPECT_EQ(options.Value().GetNumHvxThreads(), 0);
   EXPECT_EQ(options.Value().GetHtpFileReadMemoryBudgetMB(), 0);
   EXPECT_EQ(options.Value().GetOptimizationLevel(),
@@ -917,6 +918,15 @@ TEST(QualcommOptionsFromFlagsTest, HtpContextInitAcceleration) {
   ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
   EXPECT_TRUE(options.Value().GetHtpContextInitAcceleration());
   absl::SetFlag(&FLAGS_qualcomm_htp_context_init_acceleration, false);
+}
+
+TEST(QualcommOptionsFromFlagsTest, UseHtpExtendedUdma) {
+  absl::SetFlag(&FLAGS_qualcomm_use_htp_extended_udma, true);
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_TRUE(options.Value().GetUseHtpExtendedUdma());
+  absl::SetFlag(&FLAGS_qualcomm_use_htp_extended_udma, false);
 }
 
 }  // namespace
