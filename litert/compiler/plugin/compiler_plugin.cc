@@ -53,6 +53,7 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/compiler/plugin/algo.h"
 #include "litert/compiler/plugin/litert_compiler_options.h"
+#include "litert/compiler/plugin/transformations/native_transformations.h"
 #include "litert/core/build_stamp.h"
 #include "litert/core/dynamic_loading.h"
 #include "litert/core/environment.h"
@@ -479,11 +480,40 @@ CompilerPlugin::SdkVersion() const {
   return std::string(sdk_version);
 }
 
+Expected<void> CompilerPlugin::RegisterAllTransformations() {
+  // Build into a local vector so any error (options parse or vendor
+  // registration failure) leaves `transformations_` untouched.
+  auto compiler_options = CompilerOptions();
+  if (!compiler_options &&
+      compiler_options.Error().Status() != kLiteRtStatusErrorNotFound) {
+    return compiler_options.Error();
+  }
+
+  std::vector<LiteRtTransformation> new_transformations;
+  LITERT_RETURN_IF_ERROR(RegisterVendorTransformations(new_transformations));
+
+  // Vendor-agnostic transformations selected by the compiler options.
+  if (compiler_options) {
+    for (const auto& transformation :
+         GetNativeTransformations(*compiler_options)) {
+      new_transformations.push_back(transformation);
+    }
+  }
+
+  // Sort by benefit; stable so equal-benefit vendor transformations keep their
+  // registration order and run before native ones.
+  absl::c_stable_sort(
+      new_transformations,
+      [](const LiteRtTransformation& a, const LiteRtTransformation& b) {
+        return a.benefit > b.benefit;
+      });
+  transformations_ = std::move(new_transformations);
+  return {};
+}
+
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI Expected<void>
-CompilerPlugin::RegisterAllTransformations() {
-  // Clear previously registered transformations in case this CompilerPlugin
-  // instance is reused across multiple models (e.g. in ATS test suites).
-  transformations_.clear();
+CompilerPlugin::RegisterVendorTransformations(
+    std::vector<LiteRtTransformation>& out) {
   if (!LITERT_ABI_HAS_API(plugin_api_v1_, /*req_major=*/1,
                           register_all_transformations)) {
     return {};
@@ -511,15 +541,9 @@ CompilerPlugin::RegisterAllTransformations() {
             absl::StrCat("Transformation ", i,
                          " has a invalid transformation name."));
       }
-      transformations_.push_back(transformations[i]);
+      out.push_back(transformations[i]);
     }
   }
-
-  // Sort transformations by benefit.
-  std::sort(transformations_.begin(), transformations_.end(),
-            [](const LiteRtTransformation& a, const LiteRtTransformation& b) {
-              return a.benefit > b.benefit;
-            });
   return {};
 }
 
