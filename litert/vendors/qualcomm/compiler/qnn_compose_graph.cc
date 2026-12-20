@@ -63,6 +63,7 @@
 #include "litert/vendors/qualcomm/core/builders/cumsum_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/custom_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/depthwise_conv2d_op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/detection_postprocess_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/dynamic_update_slice_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/elementwise_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/embedding_lookup_op_builder.h"
@@ -106,7 +107,6 @@
 #include "litert/vendors/qualcomm/core/builders/strided_slice_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/tanh_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/tile_op_builder.h"
-#include "litert/vendors/qualcomm/core/builders/detection_postprocess_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/topk_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/transpose_conv3d_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/transpose_conv_op_builder.h"
@@ -612,8 +612,8 @@ LiteRtStatus BuildAtan2Op(const litert::compiler::Op& litert_op,
       !output_tensors[0].get().IsF32()) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  op_wrappers =
-      ::qnn::BuildElementwiseAtan2Op(tensor_pool, input_tensors, output_tensors);
+  op_wrappers = ::qnn::BuildElementwiseAtan2Op(tensor_pool, input_tensors,
+                                               output_tensors);
   return kLiteRtStatusOk;
 }
 
@@ -857,7 +857,8 @@ LiteRtStatus BuildGatherOp(const litert::compiler::Op& litert_op,
                            ::qnn::TensorPool& tensor_pool,
                            std::vector<::qnn::TensorWrapperRef>& input_tensors,
                            std::vector<::qnn::TensorWrapperRef>& output_tensors,
-                           std::vector<::qnn::OpWrapper>& op_wrappers) {
+                           std::vector<::qnn::OpWrapper>& op_wrappers,
+                           ::qnn::BackendType backend_type) {
   auto options =
       litert::compiler::GetOptionsAs<litert::compiler::GatherOptions>(
           litert_op.ctx(), litert_op.Get());
@@ -867,7 +868,7 @@ LiteRtStatus BuildGatherOp(const litert::compiler::Op& litert_op,
   int32_t axis = options->axis;
   int32_t batch_dims = options->batch_dims;
   op_wrappers = ::qnn::BuildGatherOp(tensor_pool, input_tensors, output_tensors,
-                                     axis, batch_dims);
+                                     axis, batch_dims, backend_type);
   return kLiteRtStatusOk;
 }
 
@@ -1775,9 +1776,8 @@ LiteRtStatus BuildDetectionPostprocessCustomOp(
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  return ::qnn::BuildDetectionPostprocessOp(*custom_options, tensor_pool,
-                                            input_tensors, output_tensors,
-                                            op_wrappers);
+  return ::qnn::BuildDetectionPostprocessOp(
+      *custom_options, tensor_pool, input_tensors, output_tensors, op_wrappers);
 }
 
 LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
@@ -1795,9 +1795,8 @@ LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
 
   // TFLite_Detection_PostProcess is translated to the QNN DetectionOutput op.
   if (*custom_code == "TFLite_Detection_PostProcess") {
-    return BuildDetectionPostprocessCustomOp(litert_op, tensor_pool,
-                                             input_tensors, output_tensors,
-                                             op_wrappers);
+    return BuildDetectionPostprocessCustomOp(
+        litert_op, tensor_pool, input_tensors, output_tensors, op_wrappers);
   }
 
   if (custom_op_package.name.empty()) {
