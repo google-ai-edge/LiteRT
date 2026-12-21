@@ -199,9 +199,8 @@ class TransformationUtilsTest(parameterized.TestCase):
         model=self.model,
     )
     self.assertEqual(ret, len(self.model.subgraphs[0].tensors) - 1)
-    self.assertEqual(
-        str(self.model.subgraphs[0].tensors[-1].name), "test_tensor"
-    )
+    self.assertEqual(self.model.subgraphs[0].tensors[-1].name, b"test_tensor")
+    self.assertIsInstance(self.model.subgraphs[0].tensors[-1].name, bytes)
     self.assertEqual(
         expected_type,
         self.model.subgraphs[0].tensors[-1].type,
@@ -248,9 +247,8 @@ class TransformationUtilsTest(parameterized.TestCase):
         subgraph=self.model.subgraphs[0],
     )
     self.assertEqual(ret, len(self.model.subgraphs[0].tensors) - 1)
-    self.assertEqual(
-        str(self.model.subgraphs[0].tensors[-1].name), "test_tensor"
-    )
+    self.assertEqual(self.model.subgraphs[0].tensors[-1].name, b"test_tensor")
+    self.assertIsInstance(self.model.subgraphs[0].tensors[-1].name, bytes)
     self.assertEqual(
         expected_type,
         self.model.subgraphs[0].tensors[-1].type,
@@ -272,10 +270,31 @@ class TransformationUtilsTest(parameterized.TestCase):
     # Originally had 4 tensors, new tensor is added at index 4.
     self.assertEqual(new_id, 4)
     self.assertLen(subgraph.tensors, 5)
-    self.assertEqual(subgraph.tensors[-1].name, "test_tensor")
+    self.assertEqual(subgraph.tensors[-1].name, b"test_tensor")
+    self.assertIsInstance(subgraph.tensors[-1].name, bytes)
     self.assertEqual(subgraph.tensors[-1].type, qtyping.TensorType.FLOAT32)
     self.assertEqual(subgraph.tensors[-1].shape, [1, 1, 1, 1])
     self.assertEqual(subgraph.tensors[-1].shapeSignature, [1, -1, -1, 1])
+
+  def test_add_new_tensors_preserve_bytes_name(self):
+    subgraph = self.model.subgraphs[0]
+    const_id = transformation_utils.add_new_constant_tensor(
+        tensor_name=b"const_bytes",
+        data=np.array([1.0, 2.0], dtype=np.float32),
+        tensor_type=qtyping.TensorType.FLOAT32,
+        subgraph=subgraph,
+        model=self.model,
+    )
+    act_id = transformation_utils.add_new_activation_tensor(
+        tensor_name=b"act_bytes",
+        shape=[1, 2],
+        tensor_type=qtyping.TensorType.FLOAT32,
+        subgraph=subgraph,
+    )
+    self.assertEqual(subgraph.tensors[const_id].name, b"const_bytes")
+    self.assertIsInstance(subgraph.tensors[const_id].name, bytes)
+    self.assertEqual(subgraph.tensors[act_id].name, b"act_bytes")
+    self.assertIsInstance(subgraph.tensors[act_id].name, bytes)
 
   def test_update_fully_connected_consumers(self):
     subgraph = self.model.subgraphs[0]
