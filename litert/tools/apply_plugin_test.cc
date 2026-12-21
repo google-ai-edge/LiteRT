@@ -15,6 +15,7 @@
 #include "litert/tools/apply_plugin.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>  // NOLINT
 #include <fstream>
@@ -30,6 +31,7 @@
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_model.h"
@@ -116,6 +118,86 @@ TEST(TestApplyPluginTool, TestNoop) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto model, Model::CreateFromBuffer(serialized));
 
   EXPECT_EQ(model.Get()->NumSubgraphs(), 1);
+}
+
+TEST(TestApplyPluginTool, TestNoopStripQuantization) {
+  auto run = MakeBaseRun(ApplyPluginRun::Cmd::NOOP, "mul_quant.tflite");
+  run->strip_quantization = true;
+  std::stringstream out;
+  std::stringstream dump;
+  run->outs.push_back(out);
+  run->dump_out = UserStream(dump);
+  LITERT_ASSERT_OK(ApplyPlugin(std::move(run)));
+
+  const std::string dump_str = dump.str();
+  EXPECT_THAT(dump_str, HasSubstr("Starting Strip quantization"));
+  const size_t stats_pos = dump_str.find("converted to float32");
+  ASSERT_NE(stats_pos, std::string::npos);
+  EXPECT_THAT(dump_str.substr(stats_pos), HasSubstr("Done!"));
+
+  std::string out_str = out.str();
+  BufferRef<uint8_t> serialized(out_str.data(), out_str.size());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto model, Model::CreateFromBuffer(serialized));
+  const auto& subgraph = *model.Get()->MainSubgraph();
+  ASSERT_FALSE(subgraph.Inputs().empty());
+  for (const auto* tensor : subgraph.Tensors()) {
+    EXPECT_EQ(tensor->Type().second.ranked_tensor_type.element_type,
+              kLiteRtElementTypeFloat32);
+    EXPECT_EQ(tensor->Qparams().first, kLiteRtQuantizationNone);
+  }
+}
+
+TEST(TestApplyPluginTool, TestStripQuantizationUnsupportedModel) {
+  auto base_fb = internal::FlatbufferWrapper::CreateFromTflFile(
+      testing::GetTestFilePath("mul_quant.tflite"));
+  ASSERT_TRUE(base_fb);
+  auto tfl_model = base_fb->get()->Unpack();
+  ASSERT_FALSE(tfl_model->operator_codes.empty());
+  tfl_model->operator_codes[0]->builtin_code = tflite::BuiltinOperator_CAST;
+  tfl_model->operator_codes[0]->deprecated_builtin_code =
+      static_cast<int8_t>(tflite::BuiltinOperator_CAST);
+  auto serialized = internal::SerializeFlatbuffer(*tfl_model);
+
+  auto temp_dir = ::litert::testing::UniqueTestDirectory::Create();
+  ASSERT_TRUE(temp_dir);
+  const std::filesystem::path model_path =
+      std::filesystem::path(std::string(temp_dir->Str())) / "cast_quant.tflite";
+  {
+    std::ofstream model_file(model_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(model_file.is_open());
+    model_file.write(serialized.StrData(), serialized.Size());
+  }
+
+  auto run = MakeBaseRun(ApplyPluginRun::Cmd::NOOP);
+  run->model = model_path.string();
+  run->strip_quantization = true;
+  std::stringstream out;
+  std::stringstream dump;
+  run->outs.push_back(out);
+  run->dump_out = UserStream(dump);
+  EXPECT_THAT(ApplyPlugin(std::move(run)),
+              IsError(kLiteRtStatusErrorUnsupported));
+  EXPECT_THAT(dump.str(), HasSubstr("CAST and BITCAST"));
+  EXPECT_TRUE(out.str().empty());
+}
+
+TEST(TestApplyPluginTool, TestApplyStripQuantization) {
+  auto run = MakeBaseRun(ApplyPluginRun::Cmd::APPLY, "mul_quant.tflite");
+  run->strip_quantization = true;
+  std::stringstream out;
+  run->outs.push_back(out);
+  LITERT_ASSERT_OK(ApplyPlugin(std::move(run)));
+
+  const auto out_str = out.str();
+  BufferRef<uint8_t> serialized(out_str.data(), out_str.size());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto model, Model::CreateFromBuffer(serialized));
+  const auto& subgraph = *model.Get()->MainSubgraph();
+  ASSERT_EQ(subgraph.Ops().size(), 1);
+  EXPECT_EQ(subgraph.Ops().front()->OpCode(), kLiteRtOpCodeTflCustom);
+  for (const auto* tensor : subgraph.Inputs()) {
+    EXPECT_EQ(tensor->Type().second.ranked_tensor_type.element_type,
+              kLiteRtElementTypeFloat32);
+  }
 }
 
 TEST(TestApplyPluginTool, TestPartitionBadConfig) {

@@ -148,6 +148,11 @@ struct ApplyPluginRun {
   // plugin.
   absl::flat_hash_set<uint32_t> subgraphs = {};
 
+  // If true, the quantization of the input model is stripped before any
+  // command uses it, so that a quantized model is compiled as a float32 model,
+  // including its inputs and outputs (see `StripQuantization`).
+  bool strip_quantization = false;
+
   // Environment options.
   Environment environment = [] {
     LITERT_ASSIGN_OR_ABORT(Environment e, Environment::Create({}));
