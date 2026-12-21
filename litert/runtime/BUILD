@@ -14,7 +14,7 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("//litert/build_common:litert_build_defs.bzl", "gtest_main_no_heapcheck_deps")
+load("//litert/build_common:litert_build_defs.bzl", "gtest_main_no_heapcheck_deps", "litert_dynamic_lib")
 load(
     "//litert/build_common:special_rule.bzl",
     "gles_deps",
@@ -823,6 +823,224 @@ cc_test(
 # )
 # copybara:uncomment_end
 
+# Where the streamed external buffers of a model are in files: the table that
+# a compiled model publishes to compiler plugins and to the dispatch library.
+cc_library(
+    name = "weight_stream_sources",
+    srcs = ["weight_stream_sources.cc"],
+    hdrs = ["weight_stream_sources.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//weight_loader:external_weight_loader",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "weight_stream_sources_test",
+    srcs = ["weight_stream_sources_test.cc"],
+    deps = [
+        ":weight_stream_sources",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_expected",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//weight_loader:external_weight_loader",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# CPU kernels of odml.windowed_router_select and odml.windowed_moe.
+cc_library(
+    name = "windowed_moe_cpu_kernels",
+    srcs = ["windowed_moe_cpu_kernels.cc"],
+    hdrs = ["windowed_moe_cpu_kernels.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_custom_op_kernel",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_options",
+        "//litert/c:litert_tensor_buffer",
+        "//litert/c/internal:litert_logging",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_moe_reference",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_router",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+cc_test(
+    name = "windowed_moe_cpu_kernels_test",
+    srcs = ["windowed_moe_cpu_kernels_test.cc"],
+    deps = [
+        ":windowed_moe_cpu_kernels",
+        "//litert/c:litert_common",
+        "//litert/c:litert_compiled_model",
+        "//litert/c:litert_environment",
+        "//litert/c:litert_model",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_options",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_options",
+        "//litert/cc:litert_tensor_buffer",
+        "//litert/core:options",
+        "//litert/test:matchers",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_moe_reference",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_router",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+# The compiler plugin and the dispatch library of
+# compiled_model_weight_streaming_test: they report what they are given to the
+# test (testing/weight_streaming_test_observer.h).
+cc_library(
+    name = "weight_streaming_test_observer",
+    testonly = True,
+    hdrs = ["testing/weight_streaming_test_observer.h"],
+    deps = ["//litert/c:litert_common"],
+)
+
+litert_dynamic_lib(
+    name = "weight_streaming_test_plugin",
+    testonly = True,
+    srcs = ["testing/weight_streaming_test_plugin.cc"],
+    hdrs = ["//litert/vendors/c:litert_compiler_plugin.h"],
+    export_litert_only = True,
+    features = select({
+        "//litert:windows": ["-static_link_msvcrt"],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "//litert:windows": [],
+        "//conditions:default": ["-Wl,-rpath,$$ORIGIN"],
+    }),
+    linkstatic = 1,
+    local_defines = select({
+        "//litert:windows": ["LITERT_COMPILE_LIBRARY"],
+        "//conditions:default": [],
+    }),
+    shared_lib_name = "weight_streaming_test_plugin_so",
+    so_name = "libLiteRtCompilerPlugin_WeightStreamingTest.so",
+    deps = [
+        ":weight_streaming_test_observer",
+        "//litert/c:litert_builder_header",
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/compiler/cc:litert_model",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+    ],
+)
+
+litert_dynamic_lib(
+    name = "weight_streaming_test_dispatch",
+    testonly = True,
+    srcs = ["testing/weight_streaming_test_dispatch.cc"],
+    hdrs = ["//litert/vendors/c:litert_dispatch.h"],
+    export_litert_only = True,
+    features = select({
+        "//litert:windows": ["-static_link_msvcrt"],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "//litert:windows": [],
+        "//conditions:default": ["-Wl,-rpath,$$ORIGIN"],
+    }),
+    linkstatic = 1,
+    local_defines = select({
+        "//litert:windows": ["LITERT_COMPILE_LIBRARY"],
+        "//conditions:default": [],
+    }),
+    shared_lib_name = "weight_streaming_test_dispatch_so",
+    so_name = "libLiteRtDispatch_WeightStreamingTest.so",
+    deps = [
+        ":weight_streaming_test_observer",
+        "//litert/c:litert_common",
+        "//litert/c:litert_metrics_header",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_profiler_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_scheduling_info",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc:litert_ranked_tensor_type",
+        "//litert/vendors/c:litert_dispatch_c_api",
+    ],
+)
+
+cc_test(
+    name = "compiled_model_weight_streaming_test",
+    srcs = ["compiled_model_weight_streaming_test.cc"],
+    data = [
+        ":weight_streaming_test_dispatch_so",
+        ":weight_streaming_test_plugin_so",
+    ],
+    deps = [
+        ":compiled_model",
+        ":weight_stream_sources",
+        ":weight_streaming_test_observer",
+        "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment",
+        "//litert/c:litert_environment_options",
+        "//litert/c:litert_model",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_options",
+        "//litert/c:litert_tensor_buffer",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_runtime_context",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_expected",
+        "//litert/compiler/plugin:compiler_plugin",
+        "//litert/core:environment",
+        "//litert/core:filesystem",
+        "//litert/core:options",
+        "//litert/core/cache:compilation_cache",
+        "//litert/core/model",
+        "//litert/core/util:flatbuffer_tools",
+        "//litert/test:common",
+        "//litert/test:matchers",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//weight_loader:external_weight_loader",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
 cc_library(
     name = "compiled_model",
     srcs = [
@@ -907,7 +1125,7 @@ cc_library(
         "//tflite:framework",
         "//tflite:model_builder",
         "//tflite:mutable_op_resolver",
-        "//tflite/c:c_api_types_opaque_delegate",
+        "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/converter:allocation",
         "//tflite/core:private_cc_api_stable",
@@ -954,10 +1172,13 @@ cc_library(
         "//conditions:default": [
             ":magic_number_utils",
             ":shape_specialization_utils",
+            ":weight_stream_sources",
+            "//litert/c/internal:litert_weight_stream_sources",
             "//tflite/c:c_api",
             "//tflite/c:c_api_opaque",
             "//tflite/kernels:builtin_ops",
             "//tflite/kernels:reference_ops",
+            "//third_party/odml/litert/weight_loader/streaming:stream_packing",
             "//weight_loader:external_weight_loader",
         ],
     }),

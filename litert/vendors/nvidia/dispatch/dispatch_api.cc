@@ -49,6 +49,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/numeric/int128.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
@@ -75,11 +76,15 @@
 #include "litert/vendors/nvidia/compiler/argmax_plugin.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/dsa_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
+#include "litert/vendors/nvidia/compiler/gdp3_plugin.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin_fields.h"
+#include "litert/vendors/nvidia/compiler/mamba2_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
@@ -89,10 +94,14 @@
 #include "litert/vendors/nvidia/compiler/rotated_linear_gemm_group_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_plugins.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
+#include "litert/vendors/nvidia/compiler/wide_residual_plugin.h"
+#include "litert/vendors/nvidia/compiler/windowed_moe_plugin.h"
 #include "litert/vendors/nvidia/decode_slots.h"
 #include "litert/vendors/nvidia/dispatch/aot_artifact.h"
 #include "litert/vendors/nvidia/dispatch/capture_fallback.h"
 #include "litert/vendors/nvidia/dispatch/cuda_buffer_host_cache.h"
+#include "litert/vendors/nvidia/dispatch/decode_slot_bindings.h"
+#include "litert/vendors/nvidia/dispatch/decode_slots_c_api.h"
 #include "litert/vendors/nvidia/dispatch/deferred_run_c_api.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/draft_chain.h"
@@ -103,6 +112,10 @@
 #include "litert/vendors/nvidia/dispatch/in_place_state.h"
 #include "litert/vendors/nvidia/dispatch/logits_snapshot.h"
 #include "litert/vendors/nvidia/dispatch/mask_fill_kernel.h"
+#include "litert/vendors/nvidia/dispatch/moe_stream_budget.h"
+#include "litert/vendors/nvidia/dispatch/moe_stream_cache.h"
+#include "litert/vendors/nvidia/dispatch/moe_stream_options.h"
+#include "litert/vendors/nvidia/dispatch/moe_stream_session.h"
 #include "litert/vendors/nvidia/dispatch/pending_copies.h"
 #include "litert/vendors/nvidia/dispatch/pending_copies_cuda.h"
 #include "litert/vendors/nvidia/dispatch/pending_runs.h"
@@ -129,7 +142,15 @@
 #include "litert/vendors/nvidia/trtllm/head_kernels.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/lut_linear.h"
+#include "litert/vendors/nvidia/trtllm/moe_cache_kernels.h"
+#include "litert/vendors/nvidia/trtllm/moe_cache_layout.h"
+#include "litert/vendors/nvidia/trtllm/moe_stream_mailbox.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
+#include "weight_loader/streaming/async_expert_bank_reader.h"
+#include "weight_loader/streaming/lut_moe_record_layout.h"
+#include "weight_loader/streaming/stream_metrics.h"
+#include "weight_loader/streaming/stream_packing.h"
 
 #ifdef _WIN32
 #define fstat NvidiaFstat
@@ -823,6 +844,9 @@ struct NvidiaGreedySamplerContext {
   // maps (EnsureNvidiaGreedySamplerResources): a kernel puts the ids there in
   // place of a device-to-host copy. Null for any other host result.
   int32_t* host_result_device = nullptr;
+  // Whether host_result is page-locked memory, freed with cudaFreeHost, or
+  // pageable memory (AllocateHostCopyBuffer).
+  bool host_result_page_locked = true;
   size_t result_capacity = 0;
   uint64_t calls = 0;
   // Calls answered from the argmax the invocation ran itself (FusedGreedy).
@@ -932,6 +956,127 @@ bool AllocateMappedHostMemory(size_t bytes, void** host, void** device) {
   return true;
 }
 
+static_assert(litert::nvidia::kCudaSuccess == cudaSuccess);
+static_assert(litert::nvidia::kCudaErrorMemoryAllocation ==
+              cudaErrorMemoryAllocation);
+static_assert(litert::nvidia::kCudaErrorAlreadyMapped ==
+              cudaErrorAlreadyMapped);
+
+// Host memory for a small buffer that a stream copy fills or reads (a
+// sampler's result, the bounds of a mask): page-locked, as it always was, or
+// pageable where the driver refuses page-locked memory (upload_buffer.h).
+// A copy to or from pageable memory is slower, not wrong, and a driver that
+// refused one page-locked allocation has refused every one after it, down to
+// a page. `what` names the buffer in the warning, which a site (`warned`)
+// logs once. On failure, `error` records whether pageable allocation failed
+// (with any cudaMallocHost refusal status only if the driver was asked) or
+// whether cudaMallocHost returned a non-refusal CUDA error. Non-refusal CUDA
+// errors are propagated without falling back or latching a refusal; only a
+// handled page-lock refusal clears the CUDA error.
+litert::nvidia::UploadBuffer AllocateHostCopyBuffer(
+    size_t bytes, const char* what, std::atomic<bool>* warned,
+    litert::nvidia::UploadBufferError* error) {
+  *error = litert::nvidia::UploadBufferError{};
+  cudaError_t lock_status = cudaSuccess;
+  const bool page_lock = litert::nvidia::PinnedUploadBuffersEnabled();
+  const litert::nvidia::UploadBuffer buffer =
+      litert::nvidia::AllocateUploadBuffer(
+          bytes, page_lock, &litert::nvidia::PinnedUploadBuffersRefused(),
+          [&lock_status](size_t size) -> litert::nvidia::PageLockAttempt {
+            int status = litert::nvidia::kCudaSuccess;
+            const litert::nvidia::PageLockAttempt attempt =
+                litert::nvidia::CudaPageLock(
+                    size,
+                    [](void** data, size_t n) {
+                      return static_cast<int>(cudaMallocHost(data, n));
+                    },
+                    // A refusal is not an error of the caller: none is left
+                    // behind for the calls after it.
+                    [] { static_cast<void>(cudaGetLastError()); }, &status);
+            lock_status = static_cast<cudaError_t>(status);
+            return attempt;
+          },
+          litert::nvidia::AllocatePageableUploadMemory);
+  if (buffer.data == nullptr) {
+    *error = litert::nvidia::ClassifyUploadBufferFailure(
+        bytes, static_cast<int>(lock_status));
+    return buffer;
+  }
+  if (page_lock && !buffer.page_locked && !warned->exchange(true)) {
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA dispatch: the %s (%zu bytes) is in pageable host "
+               "memory, which makes its copies slower: %s",
+               what, bytes,
+               lock_status != cudaSuccess
+                   ? cudaGetErrorString(lock_status)
+                   : "page-locked memory was refused earlier in this process");
+  }
+  return buffer;
+}
+
+LiteRtStatus HostCopyBufferStatusCode(
+    const litert::nvidia::UploadBufferError& error) {
+  switch (error.kind) {
+    case litert::nvidia::UploadBufferErrorKind::kNone:
+      return kLiteRtStatusOk;
+    case litert::nvidia::UploadBufferErrorKind::kPageableAllocation:
+      return kLiteRtStatusErrorMemoryAllocationFailure;
+    case litert::nvidia::UploadBufferErrorKind::kCudaLock:
+    case litert::nvidia::UploadBufferErrorKind::kCudaFree:
+      return kLiteRtStatusErrorRuntimeFailure;
+  }
+  return kLiteRtStatusErrorRuntimeFailure;
+}
+
+std::string FormatHostCopyBufferError(
+    const litert::nvidia::UploadBufferError& error, const char* what) {
+  return litert::nvidia::FormatUploadBufferError(error, what, [](int code) {
+    return cudaGetErrorString(static_cast<cudaError_t>(code));
+  });
+}
+
+Expected<void> HostCopyBufferOk(const litert::nvidia::UploadBufferError& error,
+                                const char* what) {
+  if (error.ok()) {
+    return {};
+  }
+  return Error(HostCopyBufferStatusCode(error),
+               FormatHostCopyBufferError(error, what));
+}
+
+LiteRtStatus HostCopyBufferStatus(
+    const litert::nvidia::UploadBufferError& error, const char* what) {
+  if (error.ok()) {
+    return kLiteRtStatusOk;
+  }
+  const std::string message = FormatHostCopyBufferError(error, what);
+  LITERT_LOG(LITERT_ERROR, "%s", message.c_str());
+  return HostCopyBufferStatusCode(error);
+}
+
+// Whether a buffer that falls back to AllocateHostCopyBuffer may be asked
+// for as host memory the device maps first, which is page-locked too: not
+// with LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS=0, and not once the driver has
+// refused page-locked memory. The buffer is pageable then, and its results
+// or bounds are copied.
+bool MappedHostCopyBufferAllowed() {
+  return litert::nvidia::PinnedUploadBuffersEnabled() &&
+         !litert::nvidia::PinnedUploadBuffersRefused().load(
+             std::memory_order_relaxed);
+}
+
+// Frees host memory of AllocateHostCopyBuffer, or page-locked memory from
+// elsewhere (`page_locked` true), with the call that matches its kind.
+// Nothing is called for null.
+cudaError_t FreeHostCopyBuffer(void* data, bool page_locked) {
+  cudaError_t status = cudaSuccess;
+  litert::nvidia::UploadBuffer buffer{data, page_locked};
+  litert::nvidia::FreeUploadBuffer(
+      &buffer, [&status](void* locked) { status = cudaFreeHost(locked); },
+      litert::nvidia::FreePageableUploadMemory);
+  return status;
+}
+
 // A launch of the kernel failed with `status`: it is off for the rest of the
 // process, said once.
 void MarkZeroCopyUploadBroken(cudaError_t status) {
@@ -946,12 +1091,19 @@ void MarkZeroCopyUploadBroken(cudaError_t status) {
 
 // How the results an invocation computes for a sampler (the argmax ids, the
 // top-k candidates) reach the sampler's host buffers: the device-to-host
-// copies the invocation enqueued for them, and whether a kernel on its stream
-// writes host memory in place of copies. The invocation waits for such a
-// kernel before it returns, on an error too.
+// copies the invocation enqueued for them, and whether its stream may hold
+// work on a sampler's buffers. Those are the sampler's workspace, its device
+// results and its host results, which a kernel writes in place of copies
+// where the device maps them. The sampler's next call uses them again on a
+// stream of its own, so the invocation waits for that work before it
+// returns, on an error too.
 struct ResultDelivery {
   int copies = 0;
-  bool by_kernel = false;
+  // Set before the first launch for a sampler, whatever becomes of that
+  // launch and of the copies after it: a launch reports the thread's last
+  // error, which an earlier call may have left, with its kernel on the
+  // stream all the same, and a launch of two kernels may fail at the second.
+  bool buffers_in_use = false;
 };
 
 // Enqueues an invocation's planned uploads on its stream: one launch of the
@@ -1804,9 +1956,10 @@ bool FusedSamplingEnabled() {
   return enabled;
 }
 
-// Multi-row top-k candidate selection fused into the invocation that writes
-// the logits (fused_topk_registry.h). Read per selector context so tests can
-// toggle it in-process. LITERT_NVIDIA_DISPATCH_FUSED_TOPK=0 turns it off.
+// Top-k candidate selection fused into the invocation that writes the logits,
+// of several rows or of one that no step feed serves (fused_topk_registry.h).
+// Read per selector context so tests can toggle it in-process.
+// LITERT_NVIDIA_DISPATCH_FUSED_TOPK=0 turns it off.
 bool FusedTopKEnabled() {
   const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_FUSED_TOPK");
   return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
@@ -2488,9 +2641,10 @@ void DestroyNvidiaGreedySamplerResources(NvidiaGreedySamplerContext* context) {
   if (context->stream != nullptr) {
     cudaStreamDestroy(context->stream);
   }
-  if (context->host_result != nullptr) {
-    cudaFreeHost(context->host_result);
-  }
+  const bool pageable_result = context->host_result != nullptr &&
+                               !context->host_result_page_locked &&
+                               context->host_result_device == nullptr;
+  FreeHostCopyBuffer(context->host_result, context->host_result_page_locked);
   context->host_result_device = nullptr;
   if (restore_device) {
     cudaSetDevice(previous_device);
@@ -2499,33 +2653,46 @@ void DestroyNvidiaGreedySamplerResources(NvidiaGreedySamplerContext* context) {
   if (context->calls > 0) {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA CUDA greedy sampler completed %llu calls (%llu from "
-               "the invocation's own argmax), %llu zero-copy",
+               "the invocation's own argmax), %llu zero-copy%s",
                static_cast<unsigned long long>(context->calls),
                static_cast<unsigned long long>(context->fused_calls),
-               static_cast<unsigned long long>(context->zero_copy_calls));
+               static_cast<unsigned long long>(context->zero_copy_calls),
+               pageable_result ? "; the host result is pageable memory" : "");
   }
 }
 
 // The host result of a greedy sampler for `rows` ids: host memory the device
 // maps when the zero-copy upload is on and the ids are few enough for a
 // kernel to deliver them (zero_copy_upload.h), with `device` its device
-// address; page-locked memory as before otherwise, with `device` null. Freed
-// with cudaFreeHost either way.
-cudaError_t AllocateGreedyHostResult(size_t rows, int32_t** host,
-                                     int32_t** device) {
+// address; page-locked memory as before otherwise, with `device` null, or
+// pageable memory where the driver gives out none (AllocateHostCopyBuffer).
+// `page_locked` tells which: FreeHostCopyBuffer frees it.
+litert::nvidia::UploadBufferError AllocateGreedyHostResult(
+    size_t rows, int32_t** host, int32_t** device, bool* page_locked) {
   *host = nullptr;
   *device = nullptr;
+  *page_locked = true;
   const size_t bytes = rows * sizeof(int32_t);
-  if (ZeroCopyUploadActive() && litert::nvidia::ZeroCopyResultEligible(bytes)) {
+  if (MappedHostCopyBufferAllowed() && ZeroCopyUploadActive() &&
+      litert::nvidia::ZeroCopyResultEligible(bytes)) {
     void* mapped = nullptr;
     void* mapped_device = nullptr;
     if (AllocateMappedHostMemory(bytes, &mapped, &mapped_device)) {
       *host = static_cast<int32_t*>(mapped);
       *device = static_cast<int32_t*>(mapped_device);
-      return cudaSuccess;
+      return {};
     }
   }
-  return cudaMallocHost(reinterpret_cast<void**>(host), bytes);
+  static std::atomic<bool> warned{false};
+  litert::nvidia::UploadBufferError error;
+  const litert::nvidia::UploadBuffer buffer =
+      AllocateHostCopyBuffer(bytes, "greedy sampler result", &warned, &error);
+  if (buffer.data == nullptr) {
+    return error;
+  }
+  *host = static_cast<int32_t*>(buffer.data);
+  *page_locked = buffer.page_locked;
+  return {};
 }
 
 // Enqueues on `stream` what puts the argmax ids of `rows` rows, at `device`,
@@ -2585,10 +2752,9 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
     int32_t* device_result = nullptr;
     int32_t* host_result = nullptr;
     int32_t* host_result_device = nullptr;
+    bool host_result_page_locked = true;
     auto clean_up_partial_initialization = [&] {
-      if (host_result != nullptr) {
-        cudaFreeHost(host_result);
-      }
+      FreeHostCopyBuffer(host_result, host_result_page_locked);
       if (device_result != nullptr) {
         cudaFree(device_result);
       }
@@ -2609,18 +2775,19 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
       clean_up_partial_initialization();
       return CudaStatus(cuda_status, "cudaMalloc CUDA greedy sampler result");
     }
-    cuda_status =
-        AllocateGreedyHostResult(rows, &host_result, &host_result_device);
-    if (cuda_status != cudaSuccess) {
+    const litert::nvidia::UploadBufferError host_error =
+        AllocateGreedyHostResult(rows, &host_result, &host_result_device,
+                                 &host_result_page_locked);
+    if (!host_error.ok()) {
       clean_up_partial_initialization();
-      return CudaStatus(cuda_status,
-                        "cudaMallocHost CUDA greedy sampler result");
+      return HostCopyBufferStatus(host_error, "CUDA greedy sampler result");
     }
     context->device = device;
     context->stream = stream;
     context->device_result = device_result;
     context->host_result = host_result;
     context->host_result_device = host_result_device;
+    context->host_result_page_locked = host_result_page_locked;
     context->result_capacity = rows;
     LITERT_LOG(LITERT_INFO,
                "NVIDIA CUDA greedy sampler initialized on device %d", device);
@@ -2631,24 +2798,29 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
     int32_t* device_result = nullptr;
     int32_t* host_result = nullptr;
     int32_t* host_result_device = nullptr;
+    bool host_result_page_locked = true;
     LITERT_RETURN_IF_ERROR(
         CudaStatus(cudaMalloc(reinterpret_cast<void**>(&device_result),
                               rows * sizeof(int32_t)),
                    "cudaMalloc CUDA greedy sampler batched results"));
-    const cudaError_t allocation_status =
-        AllocateGreedyHostResult(rows, &host_result, &host_result_device);
-    if (allocation_status != cudaSuccess) {
+    const litert::nvidia::UploadBufferError host_error =
+        AllocateGreedyHostResult(rows, &host_result, &host_result_device,
+                                 &host_result_page_locked);
+    if (!host_error.ok()) {
       cudaFree(device_result);
-      return CudaStatus(allocation_status,
-                        "cudaMallocHost CUDA greedy sampler batched results");
+      return HostCopyBufferStatus(host_error,
+                                  "CUDA greedy sampler batched results");
     }
     std::swap(context->device_result, device_result);
     std::swap(context->host_result, host_result);
-    // The old host result goes below, its device address with it.
+    // The old host result goes below, its device address with it, as the
+    // kind of memory it is.
+    std::swap(context->host_result_page_locked, host_result_page_locked);
     context->host_result_device = host_result_device;
     context->result_capacity = rows;
     const cudaError_t device_free_status = cudaFree(device_result);
-    const cudaError_t host_free_status = cudaFreeHost(host_result);
+    const cudaError_t host_free_status =
+        FreeHostCopyBuffer(host_result, host_result_page_locked);
     LITERT_RETURN_IF_ERROR(CudaStatus(
         device_free_status, "cudaFree CUDA greedy sampler old results"));
     LITERT_RETURN_IF_ERROR(CudaStatus(
@@ -2711,6 +2883,9 @@ Expected<void> EnqueueFusedGreedy(void* device_ptr, cudaStream_t stream,
   int32_t* const device_result = device_destination != nullptr
                                      ? device_destination
                                      : context->device_result;
+  // Before the launch, which may leave a kernel on the stream and report a
+  // failure all the same (ResultDelivery).
+  if (delivery != nullptr) delivery->buffers_in_use = true;
   const cudaError_t launch_status =
       entry.fp16 ? LiteRtNvidiaLaunchF16ArgMaxRows(
                        static_cast<const uint16_t*>(device_ptr), entry.rows,
@@ -2735,13 +2910,7 @@ Expected<void> EnqueueFusedGreedy(void* device_ptr, cudaStream_t stream,
                             device_result, entry.rows, stream, &by_kernel),
         "cudaMemcpyAsync fused greedy result"));
     context->fused_by_kernel = by_kernel;
-    if (delivery != nullptr) {
-      if (by_kernel) {
-        delivery->by_kernel = true;
-      } else {
-        ++delivery->copies;
-      }
-    }
+    if (delivery != nullptr && !by_kernel) ++delivery->copies;
   }
   enqueued->push_back(device_ptr);
   return {};
@@ -2976,6 +3145,10 @@ struct NvidiaTopKCandidatesContext {
   int32_t* host_ids = nullptr;
   float* host_values = nullptr;
   int32_t* host_flags = nullptr;
+  // Whether the three host buffers are page-locked memory, freed with
+  // cudaFreeHost, or pageable memory (AllocateHostCopyBuffer): all three are
+  // of one kind.
+  bool host_results_page_locked = true;
   // The device's addresses of the three host buffers when they are host
   // memory the device maps (all three, or none): the candidate kernel then
   // writes its results there, where the host reads them, and nothing is
@@ -3004,9 +3177,9 @@ void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
   if (context->device_ids != nullptr) cudaFree(context->device_ids);
   if (context->device_values != nullptr) cudaFree(context->device_values);
   if (context->device_flags != nullptr) cudaFree(context->device_flags);
-  if (context->host_ids != nullptr) cudaFreeHost(context->host_ids);
-  if (context->host_values != nullptr) cudaFreeHost(context->host_values);
-  if (context->host_flags != nullptr) cudaFreeHost(context->host_flags);
+  FreeHostCopyBuffer(context->host_ids, context->host_results_page_locked);
+  FreeHostCopyBuffer(context->host_values, context->host_results_page_locked);
+  FreeHostCopyBuffer(context->host_flags, context->host_results_page_locked);
   if (context->workspace != nullptr) cudaFree(context->workspace);
   context->device_ids = nullptr;
   context->device_values = nullptr;
@@ -3014,6 +3187,7 @@ void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
   context->host_ids = nullptr;
   context->host_values = nullptr;
   context->host_flags = nullptr;
+  context->host_results_page_locked = true;
   context->host_ids_device = nullptr;
   context->host_values_device = nullptr;
   context->host_flags_device = nullptr;
@@ -3027,11 +3201,12 @@ void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
 // `rows` rows, as host memory the device maps: all three, with their device
 // addresses, or none. False, with nothing allocated, when the zero-copy
 // upload is off, when the candidates are too many for results written in
-// place (zero_copy_upload.h), and when an allocation fails: the caller takes
-// page-locked memory, and the results are copied.
+// place (zero_copy_upload.h), when page-locked memory is turned off or was
+// refused (MappedHostCopyBufferAllowed), and when an allocation fails: the
+// caller takes memory the results are copied to.
 bool AllocateMappedTopKCandidateResults(NvidiaTopKCandidatesContext* context,
                                         size_t slots, size_t rows) {
-  if (!ZeroCopyUploadActive() ||
+  if (!MappedHostCopyBufferAllowed() || !ZeroCopyUploadActive() ||
       !litert::nvidia::ZeroCopyResultEligible(slots * sizeof(int32_t))) {
     return false;
   }
@@ -3051,7 +3226,43 @@ bool AllocateMappedTopKCandidateResults(NvidiaTopKCandidatesContext* context,
   context->host_ids_device = static_cast<int32_t*>(device[0]);
   context->host_values_device = static_cast<float*>(device[1]);
   context->host_flags_device = static_cast<int32_t*>(device[2]);
+  context->host_results_page_locked = true;
   return true;
+}
+
+// The three host result buffers of a selector, for `slots` candidates of
+// `rows` rows, as memory the results are copied to: page-locked, all three,
+// or, when the driver refuses any of them, pageable, all three
+// (AllocateHostCopyBuffer). On any error (non-refusal CUDA failure,
+// cudaFreeHost failure during conversion, or out of host memory), every
+// remaining buffer is unwound and the error is returned.
+litert::nvidia::UploadBufferError AllocateCopiedTopKCandidateResults(
+    NvidiaTopKCandidatesContext* context, size_t slots, size_t rows) {
+  const size_t bytes[3] = {slots * sizeof(int32_t), slots * sizeof(float),
+                           rows * sizeof(int32_t)};
+  static std::atomic<bool> warned{false};
+  litert::nvidia::UploadBuffer buffers[3];
+  bool all_page_locked = false;
+  const litert::nvidia::UploadBufferError error =
+      litert::nvidia::AllocateUniformUploadBuffers(
+          bytes, 3,
+          [&](size_t size, litert::nvidia::UploadBuffer* buffer) {
+            litert::nvidia::UploadBufferError entry_error;
+            *buffer = AllocateHostCopyBuffer(size, "top-k candidate results",
+                                             &warned, &entry_error);
+            return entry_error;
+          },
+          litert::nvidia::AllocatePageableUploadMemory,
+          [](void* data) { return static_cast<int>(cudaFreeHost(data)); },
+          litert::nvidia::FreePageableUploadMemory, buffers, &all_page_locked);
+  if (!error.ok()) {
+    return error;
+  }
+  context->host_ids = static_cast<int32_t*>(buffers[0].data);
+  context->host_values = static_cast<float*>(buffers[1].data);
+  context->host_flags = static_cast<int32_t*>(buffers[2].data);
+  context->host_results_page_locked = all_page_locked;
+  return {};
 }
 
 void DestroyNvidiaTopKCandidatesResources(
@@ -3070,6 +3281,9 @@ void DestroyNvidiaTopKCandidatesResources(
   if (context->stream != nullptr) {
     cudaStreamSynchronize(context->stream);
   }
+  const bool pageable_results = context->host_ids != nullptr &&
+                                !context->host_results_page_locked &&
+                                context->host_ids_device == nullptr;
   FreeNvidiaTopKCandidatesBuffers(context);
   if (context->stream != nullptr) {
     cudaStreamDestroy(context->stream);
@@ -3081,11 +3295,13 @@ void DestroyNvidiaTopKCandidatesResources(
   if (context->calls > 0) {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA CUDA top-k candidate selection completed %llu calls "
-               "(fused top-k: %llu taken, %llu fallbacks), %llu zero-copy",
+               "(fused top-k: %llu taken, %llu fallbacks), %llu zero-copy%s",
                static_cast<unsigned long long>(context->calls),
                static_cast<unsigned long long>(context->fused_taken),
                static_cast<unsigned long long>(context->fused_fallbacks),
-               static_cast<unsigned long long>(context->zero_copy_calls));
+               static_cast<unsigned long long>(context->zero_copy_calls),
+               pageable_results ? "; the host results are pageable memory"
+                                : "");
   }
 }
 
@@ -3121,28 +3337,29 @@ LiteRtStatus EnsureNvidiaTopKCandidatesResources(
   if (context->slots < slots || context->row_slots < rows) {
     // Previous calls synchronized before returning: the buffers are idle.
     FreeNvidiaTopKCandidatesBuffers(context);
-    const cudaError_t status =
+    cudaError_t status =
         cudaMalloc(reinterpret_cast<void**>(&context->device_ids),
                    slots * sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc(reinterpret_cast<void**>(&context->device_values),
                            slots * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(reinterpret_cast<void**>(&context->device_flags),
-                           rows * sizeof(int32_t)) != cudaSuccess ||
-                // The device buffers stay: a call with the zero-copy upload
-                // off copies from them, whatever the host buffers are.
-                (!AllocateMappedTopKCandidateResults(context, slots, rows) &&
-                 (cudaMallocHost(reinterpret_cast<void**>(&context->host_ids),
-                                 slots * sizeof(int32_t)) != cudaSuccess ||
-                  cudaMallocHost(
-                      reinterpret_cast<void**>(&context->host_values),
-                      slots * sizeof(float)) != cudaSuccess ||
-                  cudaMallocHost(reinterpret_cast<void**>(&context->host_flags),
-                                 rows * sizeof(int32_t)) != cudaSuccess))
+                           rows * sizeof(int32_t)) != cudaSuccess
             ? cudaGetLastError()
             : cudaSuccess;
     if (status != cudaSuccess) {
       FreeNvidiaTopKCandidatesBuffers(context);
       return CudaStatus(status, "allocate CUDA top-k candidate buffers");
+    }
+    // The device buffers stay: a call with the zero-copy upload off copies
+    // from them, whatever the host buffers are.
+    if (!AllocateMappedTopKCandidateResults(context, slots, rows)) {
+      const litert::nvidia::UploadBufferError host_error =
+          AllocateCopiedTopKCandidateResults(context, slots, rows);
+      if (!host_error.ok()) {
+        FreeNvidiaTopKCandidatesBuffers(context);
+        return HostCopyBufferStatus(host_error,
+                                    "CUDA top-k candidate host results");
+      }
     }
     context->slots = slots;
     context->row_slots = rows;
@@ -3167,7 +3384,7 @@ LiteRtStatus EnsureNvidiaTopKCandidatesResources(
   return kLiteRtStatusOk;
 }
 
-// If a selector context registered multi-row top-k candidates for `device_ptr`,
+// If a selector context registered top-k candidates for `device_ptr`,
 // enqueues the candidate kernel on `stream` before the invocation
 // synchronizes: writing the selector's host buffers in place when the device
 // maps them, followed by its three D2H copies otherwise. A resource failure
@@ -3204,12 +3421,9 @@ Expected<void> EnqueueFusedTopK(
   // addresses: the results are where the host reads them, with no copy.
   const bool in_place =
       context->host_ids_device != nullptr && ZeroCopyUploadActive();
-  if (in_place && delivery != nullptr) {
-    // Before the launch: its status is the thread's last error, which an
-    // earlier call may have left, with the kernel on the stream all the
-    // same.
-    delivery->by_kernel = true;
-  }
+  // Before the launch, which may leave a kernel on the stream and report a
+  // failure all the same (ResultDelivery).
+  if (delivery != nullptr) delivery->buffers_in_use = true;
   const cudaError_t launch_status = LaunchTopKCandidateRows(
       device_ptr, entry.fp16, entry.rows, entry.count, entry.k,
       in_place ? context->host_ids_device : context->device_ids,
@@ -3438,7 +3652,8 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     }
     ++context->calls;
     if (in_place) ++context->zero_copy_calls;
-    if (litert::nvidia::ShouldRegisterFusedTopK(context->fused, rows, fed)) {
+    if (litert::nvidia::ShouldRegisterFusedTopK(context->fused, rows, fed,
+                                                host_newer)) {
       litert::nvidia::FusedTopKEntry entry;
       entry.context = context;
       entry.rows = rows;
@@ -3898,19 +4113,115 @@ size_t EngineTensorStaticBytes(const nvinfer1::ICudaEngine& engine,
       BytesOfDataType(engine.getTensorDataType(name.c_str())));
 }
 
+struct ScopedCudaStream {
+  cudaStream_t stream = nullptr;
+  explicit ScopedCudaStream(cudaStream_t s) : stream(s) {}
+  ~ScopedCudaStream() {
+    if (stream != nullptr) {
+      static_cast<void>(cudaStreamDestroy(stream));
+    }
+  }
+  ScopedCudaStream(const ScopedCudaStream&) = delete;
+  ScopedCudaStream& operator=(const ScopedCudaStream&) = delete;
+};
+
+// Coordinates automatic Tier 0 budgets across concurrent device contexts in
+// the same process (e.g. target + drafter) so each receives a proportional
+// share of `free - reserve`, at least its minimum (arch §4.9).
+class LutCacheProcessBudgetRegistry {
+ public:
+  static LutCacheProcessBudgetRegistry& Get() {
+    static auto* instance = new LutCacheProcessBudgetRegistry();
+    return *instance;
+  }
+
+  void Update(const void* owner, uint64_t bank_bytes, uint64_t minimum_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& entry = entries_[owner];
+    entry.bank_bytes = bank_bytes;
+    entry.minimum_bytes = minimum_bytes;
+  }
+
+  void MarkAllocated(const void* owner) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(owner);
+    if (it != entries_.end()) {
+      it->second.allocated = true;
+    }
+  }
+
+  void Unregister(const void* owner) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.erase(owner);
+  }
+
+  Expected<uint64_t> ComputeSessionShare(const void* owner,
+                                         uint64_t available_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<litert::nvidia::moe_stream_budget::Share> shares;
+    size_t owner_index = std::numeric_limits<size_t>::max();
+    for (const auto& [key, entry] : entries_) {
+      if (entry.allocated || entry.bank_bytes == 0) continue;
+      if (key == owner) owner_index = shares.size();
+      shares.push_back({entry.bank_bytes, entry.minimum_bytes});
+    }
+    if (owner_index == std::numeric_limits<size_t>::max() ||
+        shares.size() == 1) {
+      return available_bytes;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto bytes,
+        litert::nvidia::moe_stream_budget::ShareBytes(available_bytes, shares));
+    return bytes[owner_index];
+  }
+
+ private:
+  struct Entry {
+    uint64_t bank_bytes = 0;
+    uint64_t minimum_bytes = 0;
+    bool allocated = false;
+  };
+  std::mutex mutex_;
+  std::unordered_map<const void*, Entry> entries_;
+};
+
+struct LiteRtDispatchMetricsT {
+  std::vector<LiteRtMetric> entries;
+};
+
 class LiteRtDispatchDeviceContextT {
  public:
   explicit LiteRtDispatchDeviceContextT(
-      const LiteRtRuntimeContext* runtime_context)
+      const LiteRtRuntimeContext* runtime_context,
+      litert::nvidia::MoeStreamParsedConfig moe_stream_config = {})
       : serial_(NextDeviceContextSerial()),
         runtime_context_(runtime_context),
         aot_residency_(LazyAotEnginesEnabled()
                            ? std::make_shared<AotEngineResidency>()
-                           : nullptr) {}
+                           : nullptr),
+        moe_stream_config_(std::move(moe_stream_config)),
+        moe_stream_binder_(std::make_unique<DispatchMoeStreamBinder>(this)),
+        moe_creator_(litert::nvidia::NewMoePluginCreator(
+            /*loading_enabled=*/true, moe_stream_binder_.get())),
+        windowed_router_creator_(litert::nvidia::NewWindowedRouterSelectCreator(
+            moe_stream_binder_.get())),
+        windowed_moe_creator_(
+            litert::nvidia::NewWindowedMoeCreator(moe_stream_binder_.get())),
+        lut_moe_prefetch_creator_(
+            litert::nvidia::NewLutMoePrefetchCreator(moe_stream_binder_.get())),
+        lut_moe_stream_creator_(
+            litert::nvidia::NewLutMoeStreamCreator(moe_stream_binder_.get())) {}
 
   uint64_t serial() const { return serial_; }
 
   ~LiteRtDispatchDeviceContextT() {
+    StopMoeStreamSession();
+    LutCacheProcessBudgetRegistry::Get().Unregister(this);
+    {
+      std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+      lut_classes_.clear();
+      lut_layers_by_id_.clear();
+    }
     StepAheadRegistry::Get().Clear(step_ahead_owner_);
     for (auto& [handle, record] : records_) {
       if (record.owns_device_ptr && record.device_ptr != nullptr) {
@@ -3920,6 +4231,326 @@ class LiteRtDispatchDeviceContextT {
     if (arena_ptr_ != nullptr) {
       cudaFree(arena_ptr_);
     }
+  }
+
+  void StopMoeStreamSession() {
+    std::shared_ptr<litert::nvidia::MoeStreamSession> session;
+    {
+      std::lock_guard<std::mutex> lock(moe_stream_mutex_);
+      moe_stream_stopped_.store(true, std::memory_order_release);
+      session = std::move(moe_stream_session_);
+      has_moe_stream_session_.store(false, std::memory_order_release);
+    }
+    if (session != nullptr) {
+      session->Stop();
+    }
+  }
+
+  std::shared_ptr<litert::nvidia::MoeStreamSession> moe_stream_session() const {
+    if (!has_moe_stream_session_.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(moe_stream_mutex_);
+    return moe_stream_session_;
+  }
+
+  litert::nvidia::MoeStreamSession::CacheSourceFactory MakeCacheSourceFactory(
+      bool use_io_uring) const {
+    return [this, use_io_uring](
+               uint32_t external_buffer_id,
+               const weight_loader::streaming::RecordGeometry& geometry,
+               uint64_t bank_length,
+               weight_loader::streaming::IoExecutor* executor,
+               weight_loader::streaming::DirectIoMode direct_io)
+        -> Expected<
+            std::unique_ptr<weight_loader::streaming::ExpertRecordSource>> {
+      auto it = moe_stream_config_.sources.find(external_buffer_id);
+      if (it == moe_stream_config_.sources.end()) {
+        return Error(kLiteRtStatusErrorNotFound,
+                     "Streamed LUT bank external_buffer_id=" +
+                         std::to_string(external_buffer_id) +
+                         " not found in LiteRtWeightStreamSources");
+      }
+      const litert::nvidia::MoeStreamBankSource& src = it->second;
+      if (src.packing != weight_loader::streaming::kLutMoeRecordsPackingV1) {
+        return Error(kLiteRtStatusErrorInvalidArgument,
+                     "Streamed LUT bank packing '" + src.packing + "' is not " +
+                         weight_loader::streaming::kLutMoeRecordsPackingV1 +
+                         " for external_buffer_id=" +
+                         std::to_string(external_buffer_id));
+      }
+      if (bank_length != 0 && src.length != bank_length) {
+        return Error(kLiteRtStatusErrorFileIO,
+                     "Streamed LUT bank length mismatch for "
+                     "external_buffer_id=" +
+                         std::to_string(external_buffer_id) + " (group=" +
+                         src.group_name + "): source has " +
+                         std::to_string(src.length) + " bytes, expected " +
+                         std::to_string(bank_length));
+      }
+      weight_loader::streaming::FileSourceOptions file_opts;
+      file_opts.direct_io = direct_io;
+      file_opts.executor = executor;
+      file_opts.validate_scales = false;
+      return litert::nvidia::OpenCacheRecordSource(
+          src.AsWeightFileRange(), geometry, file_opts, use_io_uring, nullptr);
+    };
+  }
+
+  Expected<std::shared_ptr<litert::nvidia::MoeStreamSession>>
+  EnsureMoeStreamSession() {
+    std::lock_guard<std::mutex> lock(moe_stream_mutex_);
+    if (moe_stream_session_ != nullptr) {
+      return moe_stream_session_;
+    }
+    if (moe_stream_stopped_.load(std::memory_order_acquire)) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "MoeStreamSession is already stopped");
+    }
+    litert::nvidia::MoeStreamSessionConfig session_cfg =
+        moe_stream_config_.session_config;
+    const bool use_io_uring = litert::nvidia::ResolveMoeStreamUseIoUring(
+        session_cfg.debug.use_io_uring);
+    session_cfg.debug.use_io_uring = use_io_uring;
+    const uint32_t uring_depth = std::clamp<uint32_t>(
+        static_cast<uint32_t>(
+            std::max<int32_t>(0, session_cfg.host_victim_slots)) +
+            64u,
+        128u, 512u);
+    auto source_factory =
+        [this, use_io_uring, uring_depth](
+            uint32_t external_buffer_id,
+            const weight_loader::streaming::ExpertRecordLayout& layout,
+            uint64_t bank_length,
+            weight_loader::streaming::IoExecutor* executor)
+        -> Expected<
+            std::unique_ptr<weight_loader::streaming::ExpertRecordSource>> {
+      auto it = moe_stream_config_.sources.find(external_buffer_id);
+      if (it == moe_stream_config_.sources.end()) {
+        return Error(kLiteRtStatusErrorNotFound,
+                     "Streamed external_buffer_id=" +
+                         std::to_string(external_buffer_id) +
+                         " not found in LiteRtWeightStreamSources");
+      }
+      const litert::nvidia::MoeStreamBankSource& src = it->second;
+      const bool is_pool =
+          src.packing == weight_loader::streaming::kMoeExpertRecordsPackingV1;
+      if (is_pool) {
+        if (layout.resident_scales()) {
+          return Error(kLiteRtStatusErrorInvalidArgument,
+                       "Streamed pool packing disagrees with v2 layout for "
+                       "external_buffer_id=" +
+                           std::to_string(external_buffer_id));
+        }
+      } else if (weight_loader::streaming::ExpertRecordFormatOfPacking(
+                     src.packing.c_str()) != layout.record_format) {
+        return Error(kLiteRtStatusErrorInvalidArgument,
+                     "Streamed bank packing '" + src.packing +
+                         "' disagrees with layout record_format=" +
+                         std::to_string(layout.record_format) +
+                         " for external_buffer_id=" +
+                         std::to_string(external_buffer_id));
+      }
+      if (bank_length != 0 && src.length != bank_length) {
+        return Error(kLiteRtStatusErrorFileIO,
+                     "Streamed bank length mismatch for external_buffer_id=" +
+                         std::to_string(external_buffer_id) + " (group=" +
+                         src.group_name + "): source has " +
+                         std::to_string(src.length) +
+                         " bytes, plugin expects " +
+                         std::to_string(bank_length));
+      }
+      weight_loader::streaming::FileSourceOptions file_opts;
+      file_opts.direct_io = moe_stream_config_.direct_io;
+      file_opts.executor = executor;
+      file_opts.validate_scales =
+          litert::nvidia::MoeStreamValidatesScales(moe_stream_config_, src);
+      if (is_pool) {
+        return weight_loader::streaming::OpenFileExpertRecordSource(
+            src.AsWeightFileRange(), layout, file_opts);
+      }
+      std::string fallback_reason;
+      auto source_or = litert::nvidia::OpenWindowedExpertRecordSource(
+          src.AsWeightFileRange(), layout, file_opts, use_io_uring, uring_depth,
+          /*used_io_uring=*/nullptr, &fallback_reason);
+      if (!fallback_reason.empty() &&
+          !logged_io_uring_fallback_.exchange(true,
+                                              std::memory_order_acq_rel)) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA MoE stream: io_uring unavailable (%s); using "
+                   "thread-pool file reader",
+                   fallback_reason.c_str());
+      }
+      return source_or;
+    };
+    auto backend = litert::nvidia::CreateCudaMoeStreamDeviceBackend();
+    if (backend == nullptr) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "CUDA MoeStreamDeviceBackend is unavailable");
+    }
+    int32_t num_pool_sources = 0;
+    for (const auto& [id, src] : moe_stream_config_.sources) {
+      if (src.packing == weight_loader::streaming::kMoeExpertRecordsPackingV1) {
+        ++num_pool_sources;
+      }
+    }
+    session_cfg.expected_pool_groups = std::max<int32_t>(1, num_pool_sources);
+    LITERT_ASSIGN_OR_RETURN(
+        auto session,
+        litert::nvidia::MoeStreamSession::Create(
+            session_cfg, std::move(source_factory), std::move(backend),
+            MakeCacheSourceFactory(use_io_uring)));
+    moe_stream_session_ = session;
+    has_moe_stream_session_.store(true, std::memory_order_release);
+    return session;
+  }
+
+  void RegisterRuntimePlugins(nvinfer1::IRuntime* runtime) {
+    if (runtime == nullptr) return;
+    nvinfer1::IPluginRegistry& reg = runtime->getPluginRegistry();
+    if (moe_creator_ != nullptr) {
+      reg.registerCreator(*moe_creator_, "");
+    }
+    if (windowed_router_creator_ != nullptr) {
+      reg.registerCreator(*windowed_router_creator_, "");
+    }
+    if (windowed_moe_creator_ != nullptr) {
+      reg.registerCreator(*windowed_moe_creator_, "");
+    }
+    if (lut_moe_prefetch_creator_ != nullptr) {
+      reg.registerCreator(*lut_moe_prefetch_creator_, "");
+    }
+    if (lut_moe_stream_creator_ != nullptr) {
+      reg.registerCreator(*lut_moe_stream_creator_, "");
+    }
+  }
+
+  void ClearLastMoeStreamBindError() {
+    if (moe_stream_binder_ != nullptr) {
+      moe_stream_binder_->ClearLastError();
+    }
+  }
+
+  Expected<void> TakeLastMoeStreamBindError() {
+    if (moe_stream_binder_ != nullptr) {
+      return moe_stream_binder_->TakeLastError();
+    }
+    return {};
+  }
+
+  Expected<void> ApplyMoeStreamDynamicOptions(
+      const litert::nvidia::MoeStreamDynamicOptions& dyn) {
+    if (dyn.has_ignored_static_fields &&
+        !logged_ignored_static_stream_options_.exchange(
+            true, std::memory_order_acq_rel)) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA dispatch: static weight streaming options passed in "
+                 "run options are ignored; only watchdog_timeout_ms and "
+                 "heartbeat_period_us can change dynamically");
+    }
+    if (!dyn.has_watchdog_timeout_ms && !dyn.has_heartbeat_period_us) {
+      return {};
+    }
+    std::shared_ptr<litert::nvidia::MoeStreamSession> session;
+    int32_t watchdog_ms = 0;
+    int32_t heartbeat_us = 0;
+    {
+      std::lock_guard<std::mutex> lock(moe_stream_mutex_);
+      if (dyn.has_watchdog_timeout_ms) {
+        moe_stream_config_.session_config.watchdog_timeout_ms =
+            dyn.watchdog_timeout_ms;
+      }
+      if (dyn.has_heartbeat_period_us) {
+        moe_stream_config_.session_config.heartbeat_period_us =
+            dyn.heartbeat_period_us;
+      }
+      watchdog_ms = moe_stream_config_.session_config.watchdog_timeout_ms;
+      heartbeat_us = moe_stream_config_.session_config.heartbeat_period_us;
+      session = moe_stream_session_;
+    }
+    if (session != nullptr) {
+      LITERT_RETURN_IF_ERROR(
+          session->UpdateDynamicConfig(watchdog_ms, heartbeat_us));
+    }
+    return {};
+  }
+
+  void StartMoeStreamMetrics(const void* invocation_key, int detail_level) {
+    static_cast<void>(detail_level);
+    auto session = moe_stream_session();
+    std::lock_guard<std::mutex> lock(metrics_mutex_);
+    const bool new_window =
+        !metrics_window_.active || metrics_window_.reported ||
+        metrics_window_.started_invocations.count(invocation_key) != 0;
+    if (new_window) {
+      metrics_window_.started_invocations.clear();
+      metrics_window_.start_snapshot =
+          session != nullptr ? session->SnapshotMetrics()
+                             : litert::nvidia::MoeStreamMetricsSnapshot{};
+      metrics_window_.active = true;
+      metrics_window_.reported = false;
+    }
+    metrics_window_.started_invocations.insert(invocation_key);
+  }
+
+  std::unique_ptr<LiteRtDispatchMetricsT> StopMoeStreamMetrics(
+      const void* invocation_key) {
+    auto out = std::make_unique<LiteRtDispatchMetricsT>();
+    auto session = moe_stream_session();
+    litert::nvidia::MoeStreamMetricsSnapshot start{};
+    bool should_report = false;
+    {
+      std::lock_guard<std::mutex> lock(metrics_mutex_);
+      if (metrics_window_.active && !metrics_window_.reported &&
+          metrics_window_.started_invocations.count(invocation_key) != 0) {
+        start = metrics_window_.start_snapshot;
+        metrics_window_.reported = true;
+        metrics_window_.active = false;
+        metrics_window_.started_invocations.clear();
+        should_report = true;
+      }
+    }
+    if (!should_report || session == nullptr) {
+      return out;
+    }
+    const litert::nvidia::MoeStreamMetricsSnapshot stop =
+        session->SnapshotMetrics();
+    auto append = [&](const char* name, int64_t val) {
+      LiteRtAny any{};
+      any.type = kLiteRtAnyTypeInt;
+      any.int_value = val;
+      out->entries.push_back(LiteRtMetric{name, any});
+    };
+    using namespace ::weight_loader::streaming;
+    append(kMetricPrefetches, stop.prefetches - start.prefetches);
+    append(kMetricCacheHits, stop.cache_hits - start.cache_hits);
+    append(kMetricCacheMisses, stop.cache_misses - start.cache_misses);
+    append(kMetricReselectHits, stop.reselect_hits - start.reselect_hits);
+    append(kMetricReads, stop.reads - start.reads);
+    append(kMetricBytesRead, stop.bytes_read - start.bytes_read);
+    append(kMetricIoWaitUs, stop.io_wait_us - start.io_wait_us);
+    append(kMetricStalls, stop.stalls - start.stalls);
+    append(kMetricStallUs, stop.stall_us - start.stall_us);
+    append(kMetricDoorbells, stop.doorbells - start.doorbells);
+    append(kMetricBypassedDoorbells,
+           stop.bypassed_doorbells - start.bypassed_doorbells);
+    append(kMetricHostReads, stop.host_reads - start.host_reads);
+    append(kMetricH2dCopies, stop.h2d_copies - start.h2d_copies);
+    append(kMetricVictimVramHits,
+           stop.victim_vram_hits - start.victim_vram_hits);
+    append(kMetricVictimHostHits,
+           stop.victim_host_hits - start.victim_host_hits);
+    append(kMetricErrors, stop.errors - start.errors);
+    append(kMetricDirectIo, stop.direct_io);
+    append(kMetricDeviceBytes, stop.device_bytes);
+    append(kMetricPinnedHostBytes, stop.pinned_host_bytes);
+    if (session->has_cache_groups()) {
+      append(kMetricInlineFills, stop.inline_fills - start.inline_fills);
+      append(kMetricEvictions, stop.evictions - start.evictions);
+      append(kMetricBankFills, stop.bank_fills - start.bank_fills);
+      append(kMetricBorrowedDeviceBytes, stop.borrowed_device_bytes);
+    }
+    return out;
   }
 
   Expected<LiteRtTensorBufferHandle> RegisterTensorBuffer(
@@ -4084,10 +4715,11 @@ class LiteRtDispatchDeviceContextT {
   // one activation-memory arena sized for the largest engine instead of each
   // holding its own. Contexts re-bind when the arena is reallocated (grown).
   Expected<std::pair<void*, uint64_t>> EnsureSharedActivationArena(
-      size_t bytes) {
+      size_t bytes, cudaStream_t stream) {
     RelaxedCaptureScope relaxed_capture;
     if (bytes > arena_size_) {
       if (arena_ptr_ != nullptr) {
+        LITERT_RETURN_IF_ERROR(DetachBorrowedLutCaches(stream));
         // cudaFree synchronizes the device, so no in-flight work can still
         // reference the old arena afterwards.
         LITERT_RETURN_IF_ERROR(
@@ -4104,6 +4736,150 @@ class LiteRtDispatchDeviceContextT {
   }
 
   size_t shared_arena_size() const { return arena_size_; }
+
+  bool HasLutMoeCaches() const {
+    return has_lut_moe_caches_.load(std::memory_order_acquire);
+  }
+
+  bool LutMoeBorrowEnabled() const {
+    return moe_stream_config_.borrow_activation_arena;
+  }
+
+  void RegisterInvocationArenaInfo(const void* ctx, int64_t device_memory_bytes,
+                                   bool is_small_engine,
+                                   bool uses_process_arena) {
+    std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+    invocation_arena_infos_[ctx] = InvocationArenaInfo{
+        device_memory_bytes > 0 ? static_cast<uint64_t>(device_memory_bytes)
+                                : 0u,
+        is_small_engine, uses_process_arena};
+  }
+
+  void UnregisterInvocationArenaInfo(const void* ctx) {
+    std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+    invocation_arena_infos_.erase(ctx);
+  }
+
+  void UpdateLutMoeWholeGraphCapture(bool capture) {
+    if (!HasLutMoeCaches()) return;
+    std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+    for (auto& [id, layer] : lut_layers_by_id_) {
+      layer->binding.whole_graph_capture = capture;
+    }
+  }
+
+  Expected<void> DetachBorrowedLutCaches(cudaStream_t stream) {
+    if (!HasLutMoeCaches()) return {};
+    std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+    return DetachBorrowedLutCachesLocked(stream);
+  }
+
+  Expected<void> PrepareLutMoeCachesForInvocation(
+      cudaStream_t stream, bool is_small_engine, int64_t engine_arena_bytes,
+      bool uses_process_arena, bool capture_whole_graph) {
+    if (!HasLutMoeCaches()) return {};
+    std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+    if (!lut_caches_finalized_) {
+      LITERT_RETURN_IF_ERROR(FinalizeLutMoeCachesLocked());
+    }
+    for (auto& [id, layer] : lut_layers_by_id_) {
+      layer->binding.whole_graph_capture = capture_whole_graph;
+    }
+    if (!moe_stream_config_.borrow_activation_arena || uses_process_arena ||
+        arena_ptr_ == nullptr) {
+      return DetachBorrowedLutCachesLocked(stream);
+    }
+    uint64_t small_max = 0;
+    for (const auto& [ctx, info] : invocation_arena_infos_) {
+      if (!info.uses_process_arena && info.is_small_engine) {
+        small_max = std::max(small_max, info.arena_bytes);
+      }
+    }
+    if (is_small_engine && engine_arena_bytes > 0) {
+      small_max =
+          std::max(small_max, static_cast<uint64_t>(engine_arena_bytes));
+    }
+    const uint64_t arena_bytes = static_cast<uint64_t>(arena_size_);
+    const uint64_t engine_bytes =
+        engine_arena_bytes > 0 ? static_cast<uint64_t>(engine_arena_bytes) : 0u;
+    if (!is_small_engine || arena_bytes <= small_max ||
+        engine_bytes > small_max) {
+      return DetachBorrowedLutCachesLocked(stream);
+    }
+
+    // Carve disjoint 256-byte-aligned borrowed regions at the tail of the
+    // shared activation arena, leaving [0, small_max) untouched for small
+    // engines (arch §4.9).
+    const uint64_t idle = arena_bytes - small_max;
+    const uint64_t borrow_cap_bytes = idle - idle / 4 - (idle % 4 != 0);
+    uint64_t total_class_bank = 0;
+    for (const auto& cls : lut_classes_) {
+      if (cls.nb_max > 0) total_class_bank += cls.bank_bytes;
+    }
+    uint64_t cursor = arena_bytes;
+    uint64_t lowest_borrow_offset = arena_bytes;
+    std::vector<uint8_t*> desired_ptrs(lut_classes_.size(), nullptr);
+    std::vector<int> desired_slots(lut_classes_.size(), 0);
+    if (total_class_bank > 0 && borrow_cap_bytes > 0) {
+      for (size_t i = 0; i < lut_classes_.size(); ++i) {
+        const auto& cls = lut_classes_[i];
+        if (cls.nb_max <= 0) continue;
+        const uint64_t stride = cls.layout.record_stride;
+        uint64_t class_bytes = borrow_cap_bytes;
+        if (lut_classes_.size() > 1) {
+          class_bytes = static_cast<uint64_t>(
+              absl::uint128(borrow_cap_bytes) * cls.bank_bytes /
+              total_class_bank);
+        }
+        int nb = static_cast<int>(
+            std::min<uint64_t>(class_bytes / stride, cls.nb_max));
+        while (nb > 0) {
+          const uint64_t need = static_cast<uint64_t>(nb) * stride;
+          if (cursor >= need) {
+            const uint64_t start = (cursor - need) & ~uint64_t{255};
+            if (start >= small_max) {
+              desired_ptrs[i] = static_cast<uint8_t*>(arena_ptr_) + start;
+              desired_slots[i] = nb;
+              cursor = start;
+              lowest_borrow_offset = std::min(lowest_borrow_offset, start);
+              break;
+            }
+          }
+          --nb;
+        }
+      }
+    }
+    if (engine_bytes > lowest_borrow_offset) {
+      return DetachBorrowedLutCachesLocked(stream);
+    }
+
+    for (size_t i = 0; i < lut_classes_.size(); ++i) {
+      auto& cls = lut_classes_[i];
+      const bool want_active = desired_slots[i] > 0;
+      if (cls.borrowed_active == want_active &&
+          cls.borrowed_ptr == desired_ptrs[i] &&
+          cls.borrowed_slots == desired_slots[i]) {
+        continue;
+      }
+      if (cls.borrowed_active) {
+        LITERT_RETURN_IF_ERROR(DetachOneClassLocked(cls, stream));
+      }
+      if (want_active) {
+        LITERT_RETURN_IF_ERROR(
+            cls.handle.SetBorrowedRegion(desired_ptrs[i], desired_slots[i]));
+        LITERT_RETURN_IF_ERROR(CudaOk(
+            litert::nvidia::moe_cache::LaunchSetRegions(
+                cls.handle.view(), cls.handle.dedicated(), cls.handle.n0(),
+                desired_ptrs[i], desired_slots[i], /*borrow=*/true, stream,
+                moe_stream_config_.inline_fill_max),
+            "moe_cache::LaunchSetRegions borrow on"));
+        cls.borrowed_ptr = desired_ptrs[i];
+        cls.borrowed_slots = desired_slots[i];
+        cls.borrowed_active = true;
+      }
+    }
+    return {};
+  }
 
   Expected<Record*> GetRecord(LiteRtTensorBufferHandle handle) {
     auto it = records_.find(handle);
@@ -4174,6 +4950,645 @@ class LiteRtDispatchDeviceContextT {
   }
 
  private:
+  struct InvocationArenaInfo {
+    uint64_t arena_bytes = 0;
+    bool is_small_engine = false;
+    bool uses_process_arena = false;
+  };
+
+  struct BoundLutLayer {
+    ~BoundLutLayer() {
+      if (plan_ready != nullptr) {
+        static_cast<void>(cudaEventDestroy(plan_ready));
+      }
+      if (fills_done != nullptr) {
+        static_cast<void>(cudaEventDestroy(fills_done));
+      }
+    }
+
+    litert::nvidia::LutMoeCacheSpec spec{};
+    weight_loader::streaming::LutMoeRecordLayout layout{};
+    uint64_t bank_length = 0;
+    size_t class_index = 0;
+    int32_t layer_index = 0;
+    litert::nvidia::LutMoeCacheBinding binding{};
+    litert::nvidia::LutMoeCacheFork fork{};
+    std::shared_ptr<ScopedCudaStream> fill_stream;
+    cudaEvent_t plan_ready = nullptr;
+    cudaEvent_t fills_done = nullptr;
+    std::shared_ptr<void> cache_group_owner;
+  };
+
+  using LutLayoutKey =
+      std::array<uint8_t,
+                 weight_loader::streaming::kLutMoeBankHeaderStructBytes>;
+
+  struct LutPoolClass {
+    LutLayoutKey layout_key{};
+    weight_loader::streaming::LutMoeRecordLayout layout{};
+    int top_k = 0;
+    uint64_t bank_bytes = 0;
+    int nb_max = 0;
+    std::vector<std::shared_ptr<BoundLutLayer>> layers;
+    std::shared_ptr<ScopedCudaStream> fill_stream;
+    litert::nvidia::MoeStreamSession::CacheGroupHandle handle;
+    uint8_t* borrowed_ptr = nullptr;
+    int borrowed_slots = 0;
+    bool borrowed_active = false;
+  };
+
+  Expected<void> DetachOneClassLocked(LutPoolClass& cls, cudaStream_t stream) {
+    if (!cls.borrowed_active) return {};
+    const auto v = cls.handle.view();
+    const int n0 = cls.handle.n0();
+    LITERT_RETURN_IF_ERROR(CudaOk(
+        litert::nvidia::moe_cache::LaunchDetach(
+            v, n0, n0 + cls.borrowed_slots, stream),
+        "moe_cache::LaunchDetach borrowed"));
+    LITERT_RETURN_IF_ERROR(CudaOk(
+        litert::nvidia::moe_cache::LaunchSetRegions(
+            v, cls.handle.dedicated(), n0, nullptr, 0, /*borrow=*/false, stream,
+            moe_stream_config_.inline_fill_max),
+        "moe_cache::LaunchSetRegions borrow off"));
+    // Transition from borrowed to detached happens only between decode and
+    // prefill or on arena growth; syncing guarantees no prior fill targets the
+    // old borrowed mirror before clearing it (arch §4.9).
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaStreamSynchronize(stream), "cudaStreamSynchronize detach"));
+    LITERT_RETURN_IF_ERROR(cls.handle.SetBorrowedRegion(nullptr, 0));
+    cls.borrowed_active = false;
+    cls.borrowed_ptr = nullptr;
+    cls.borrowed_slots = 0;
+    return {};
+  }
+
+  Expected<void> DetachBorrowedLutCachesLocked(cudaStream_t stream) {
+    for (auto& cls : lut_classes_) {
+      if (cls.borrowed_active) {
+        LITERT_RETURN_IF_ERROR(DetachOneClassLocked(cls, stream));
+      }
+    }
+    return {};
+  }
+
+  Expected<void> FinalizeLutMoeCachesLocked() {
+    if (lut_caches_finalized_ || lut_classes_.empty()) return {};
+    if (lut_finalize_failed_) {
+      return Error(lut_finalize_status_, lut_finalize_error_);
+    }
+    auto fail = [&](Error err) -> Error {
+      lut_finalize_failed_ = true;
+      lut_finalize_status_ = err.Status();
+      lut_finalize_error_ = err.Message();
+      return err;
+    };
+
+    auto session_or = EnsureMoeStreamSession();
+    if (!session_or) return fail(session_or.Error());
+    std::shared_ptr<litert::nvidia::MoeStreamSession> session = *session_or;
+
+    uint64_t total_lut_bank_bytes = 0;
+    std::vector<litert::nvidia::moe_stream_budget::Share> class_shares;
+    class_shares.reserve(lut_classes_.size());
+    for (const auto& cls : lut_classes_) {
+      total_lut_bank_bytes += cls.bank_bytes;
+      const uint64_t min_bytes =
+          static_cast<uint64_t>(
+              litert::nvidia::moe_stream_budget::MinimumSlots(cls.top_k)) *
+          cls.layout.record_stride;
+      class_shares.push_back({cls.bank_bytes, min_bytes});
+    }
+
+    uint64_t small_max = 0;
+    uint64_t max_engine_arena = static_cast<uint64_t>(arena_size_);
+    bool any_uses_process_arena = false;
+    for (const auto& [ctx, info] : invocation_arena_infos_) {
+      if (info.uses_process_arena) {
+        any_uses_process_arena = true;
+        continue;
+      }
+      max_engine_arena = std::max(max_engine_arena, info.arena_bytes);
+      if (info.is_small_engine) {
+        small_max = std::max(small_max, info.arena_bytes);
+      }
+    }
+    const uint64_t pending_bytes =
+        max_engine_arena > static_cast<uint64_t>(arena_size_)
+            ? max_engine_arena - static_cast<uint64_t>(arena_size_)
+            : 0u;
+
+    const int64_t dev_budget =
+        moe_stream_config_.session_config.device_cache_bytes;
+    std::vector<int> class_n0(lut_classes_.size(), 0);
+    if (dev_budget == 0) {
+      for (size_t i = 0; i < lut_classes_.size(); ++i) {
+        class_n0[i] = litert::nvidia::moe_stream_budget::MinimumSlots(
+            lut_classes_[i].top_k);
+      }
+    } else if (dev_budget > 0) {
+      std::vector<uint64_t> budgets;
+      if (lut_classes_.size() == 1) {
+        budgets = {static_cast<uint64_t>(dev_budget)};
+      } else {
+        auto shared = litert::nvidia::moe_stream_budget::ShareBytes(
+            static_cast<uint64_t>(dev_budget), class_shares);
+        if (!shared) return fail(shared.Error());
+        budgets = std::move(*shared);
+      }
+      for (size_t i = 0; i < lut_classes_.size(); ++i) {
+        auto n0 = litert::nvidia::moe_stream_budget::ResolveSlots(
+            lut_classes_[i].top_k, lut_classes_[i].layout.record_stride,
+            static_cast<int64_t>(budgets[i]), /*free_bytes=*/0);
+        if (!n0) return fail(n0.Error());
+        class_n0[i] = *n0;
+      }
+    } else {
+      size_t free_bytes = 0;
+      size_t total_bytes = 0;
+      auto mem_ok = CudaOk(cudaMemGetInfo(&free_bytes, &total_bytes),
+                           "cudaMemGetInfo for LUT MoE cache budget");
+      if (!mem_ok) return fail(mem_ok.Error());
+      const uint64_t available =
+          litert::nvidia::moe_stream_budget::AvailableBytes(
+              free_bytes, pending_bytes,
+              moe_stream_config_.device_reserve_bytes);
+      auto session_share =
+          LutCacheProcessBudgetRegistry::Get().ComputeSessionShare(this,
+                                                                   available);
+      if (!session_share) return fail(session_share.Error());
+      auto class_budgets = litert::nvidia::moe_stream_budget::ShareBytes(
+          *session_share, class_shares);
+      if (!class_budgets) return fail(class_budgets.Error());
+      for (size_t i = 0; i < lut_classes_.size(); ++i) {
+        auto n0 = litert::nvidia::moe_stream_budget::ResolveSlots(
+            lut_classes_[i].top_k, lut_classes_[i].layout.record_stride,
+            static_cast<int64_t>((*class_budgets)[i]), /*free_bytes=*/0);
+        if (!n0) return fail(n0.Error());
+        class_n0[i] = *n0;
+      }
+    }
+
+    // Reserve metadata capacity for the largest borrowed region this device
+    // context can ever observe across its engines (44 bytes/slot).
+    const uint64_t borrow_arena_cap =
+        (moe_stream_config_.borrow_activation_arena && !any_uses_process_arena)
+            ? max_engine_arena
+            : 0u;
+    const uint64_t idle_cap =
+        borrow_arena_cap > small_max ? (borrow_arena_cap - small_max) : 0u;
+    const uint64_t borrow_cap_bytes =
+        idle_cap - idle_cap / 4 - (idle_cap % 4 != 0);
+
+    for (size_t i = 0; i < lut_classes_.size(); ++i) {
+      auto& cls = lut_classes_[i];
+      int nb_max = 0;
+      if (borrow_cap_bytes > 0 && total_lut_bank_bytes > 0) {
+        uint64_t class_borrow_bytes = borrow_cap_bytes;
+        if (lut_classes_.size() > 1) {
+          class_borrow_bytes = static_cast<uint64_t>(
+              absl::uint128(borrow_cap_bytes) * cls.bank_bytes /
+              total_lut_bank_bytes);
+        }
+        const uint64_t raw_nb = class_borrow_bytes / cls.layout.record_stride;
+        const uint64_t room = static_cast<uint64_t>(
+            std::max(0, litert::nvidia::moe_cache::kMaxKeys - class_n0[i]));
+        nb_max = static_cast<int>(std::min(raw_nb, room));
+      }
+      cls.nb_max = nb_max;
+
+      cudaStream_t raw_fill_stream = nullptr;
+      auto st = CudaOk(
+          cudaStreamCreateWithFlags(&raw_fill_stream, cudaStreamNonBlocking),
+          "cudaStreamCreateWithFlags LUT cache fill");
+      if (!st) return fail(st.Error());
+      cls.fill_stream = std::make_shared<ScopedCudaStream>(raw_fill_stream);
+
+      litert::nvidia::MoeStreamSession::CacheGroupSpec spec;
+      spec.banks.reserve(cls.layers.size());
+      for (const auto& layer : cls.layers) {
+        spec.banks.push_back(
+            {layer->spec.external_buffer_id, layer->bank_length});
+      }
+      spec.top_k = cls.top_k;
+      spec.n0 = class_n0[i];
+      spec.nb_max = nb_max;
+      spec.inline_fill_max = moe_stream_config_.inline_fill_max;
+      spec.direct_io = moe_stream_config_.direct_io;
+      spec.total_bank_bytes = total_lut_bank_bytes;
+
+      auto attached = session->AttachCacheGroup(spec);
+      if (!attached) return fail(attached.Error());
+      cls.handle = *attached;
+
+      const auto view = cls.handle.view();
+      for (auto& layer : cls.layers) {
+        auto ev1 = CudaOk(
+            cudaEventCreateWithFlags(&layer->plan_ready, cudaEventDisableTiming),
+            "cudaEventCreateWithFlags LUT plan_ready");
+        if (!ev1) return fail(ev1.Error());
+        auto ev2 = CudaOk(
+            cudaEventCreateWithFlags(&layer->fills_done, cudaEventDisableTiming),
+            "cudaEventCreateWithFlags LUT fills_done");
+        if (!ev2) return fail(ev2.Error());
+        layer->fill_stream = cls.fill_stream;
+        layer->fork = {};
+        layer->fork.fill_stream = cls.fill_stream->stream;
+        layer->fork.plan_ready = layer->plan_ready;
+        layer->fork.fills_done = layer->fills_done;
+        layer->cache_group_owner = cls.handle.owner();
+
+        layer->binding.cache = view;
+        layer->binding.layer = layer->layer_index;
+        layer->binding.layout = {
+            static_cast<int64_t>(layer->layout.record_stride),
+            static_cast<int64_t>(layer->layout.up_codes_offset),
+            static_cast<int64_t>(layer->layout.up_scales_offset),
+            static_cast<int64_t>(layer->layout.down_codes_offset),
+            static_cast<int64_t>(layer->layout.down_scales_offset)};
+        if (layer->layout.has_tensor_scales()) {
+          const float* scales =
+              cls.handle.device_tensor_scales(layer->layer_index);
+          layer->binding.up_tensor_scale = scales;
+          layer->binding.down_tensor_scale =
+              scales + layer->layout.num_experts;
+        } else {
+          layer->binding.up_tensor_scale = nullptr;
+          layer->binding.down_tensor_scale = nullptr;
+        }
+        layer->binding.fork = &layer->fork;
+        layer->binding.two_pass = moe_stream_config_.two_pass;
+      }
+    }
+
+    LutCacheProcessBudgetRegistry::Get().MarkAllocated(this);
+    lut_caches_finalized_ = true;
+    return {};
+  }
+
+  class DispatchMoeStreamBinder final
+      : public litert::nvidia::MoeStreamBinder,
+        public litert::nvidia::MoePoolBinder,
+        public litert::nvidia::LutMoeCacheBinder {
+   public:
+    explicit DispatchMoeStreamBinder(LiteRtDispatchDeviceContextT* owner)
+        : owner_(owner) {}
+
+    void ClearLastError() {
+      std::lock_guard<std::mutex> lock(error_mutex_);
+      last_status_ = kLiteRtStatusOk;
+      last_error_.clear();
+    }
+
+    Expected<void> TakeLastError() {
+      std::lock_guard<std::mutex> lock(error_mutex_);
+      if (last_status_ == kLiteRtStatusOk) return {};
+      const LiteRtStatus st = last_status_;
+      std::string msg = std::move(last_error_);
+      last_status_ = kLiteRtStatusOk;
+      last_error_.clear();
+      return Error(st, std::move(msg));
+    }
+
+    void RegisterGroupSpec(const GroupSpec& spec) noexcept override {
+      if (spec.bank_length == 0 || spec.layout.record_stride == 0) return;
+      litert::nvidia::MoeStreamSession::GroupSpec s;
+      s.external_buffer_id = spec.external_buffer_id;
+      s.bank_length = spec.bank_length;
+      s.window = spec.window;
+      s.layout = spec.layout;
+      if (spec.initial_ids != nullptr && spec.window > 0) {
+        s.initial_ids.assign(spec.initial_ids, spec.initial_ids + spec.window);
+      }
+      std::lock_guard<std::mutex> lock(specs_mutex_);
+      registered_specs_[spec.external_buffer_id] = std::move(s);
+    }
+
+    std::shared_ptr<void> Bind(const GroupSpec& spec,
+                               LiteRtNvidiaMoeStreamGroup* group,
+                               std::string* error) noexcept override {
+      if (group == nullptr || owner_ == nullptr) {
+        RecordError(kLiteRtStatusErrorInvalidArgument,
+                    "Null group or device context", error);
+        return nullptr;
+      }
+      auto session_or = owner_->EnsureMoeStreamSession();
+      if (!session_or) {
+        RecordError(session_or.Error().Status(), session_or.Error().Message(),
+                    error);
+        return nullptr;
+      }
+      std::shared_ptr<litert::nvidia::MoeStreamSession> session = *session_or;
+      if (spec.bank_length == 0 && spec.layout.record_stride == 0) {
+        auto found = session->FindGroup(spec.external_buffer_id);
+        if (found) {
+          FillGroup(*found, group);
+          return found->owner();
+        }
+        litert::nvidia::MoeStreamSession::GroupSpec registered;
+        bool has_registered = false;
+        {
+          std::lock_guard<std::mutex> lock(specs_mutex_);
+          if (auto it = registered_specs_.find(spec.external_buffer_id);
+              it != registered_specs_.end()) {
+            registered = it->second;
+            has_registered = true;
+          }
+        }
+        if (!has_registered) {
+          RecordError(found.Error().Status(), found.Error().Message(), error);
+          return nullptr;
+        }
+        auto attached = session->AttachGroup(registered);
+        if (!attached) {
+          RecordError(attached.Error().Status(), attached.Error().Message(),
+                      error);
+          return nullptr;
+        }
+        FillGroup(*attached, group);
+        return attached->owner();
+      }
+      litert::nvidia::MoeStreamSession::GroupSpec s;
+      s.external_buffer_id = spec.external_buffer_id;
+      s.bank_length = spec.bank_length;
+      s.window = spec.window;
+      s.layout = spec.layout;
+      if (spec.initial_ids != nullptr && spec.window > 0) {
+        s.initial_ids.assign(spec.initial_ids, spec.initial_ids + spec.window);
+      }
+      auto attached = session->AttachGroup(s);
+      if (!attached) {
+        RecordError(attached.Error().Status(), attached.Error().Message(),
+                    error);
+        return nullptr;
+      }
+      FillGroup(*attached, group);
+      return attached->owner();
+    }
+
+    void TraceEnqueue(EnqueueKind kind, uint32_t external_buffer_id,
+                      uint64_t begin_ns, uint64_t end_ns) noexcept override {
+      if (owner_ == nullptr) return;
+      // The session of the device context, if it has one: a plugin enqueues
+      // only after it was bound to a group of it.
+      const std::shared_ptr<litert::nvidia::MoeStreamSession> session =
+          owner_->moe_stream_session();
+      if (session == nullptr) return;
+      session->RecordPluginEnqueue(
+          kind == EnqueueKind::kRouterSelect
+              ? litert::nvidia::MoeStreamSession::EnqueuedPlugin::kRouterSelect
+              : litert::nvidia::MoeStreamSession::EnqueuedPlugin::kWindowedMoe,
+          external_buffer_id, begin_ns, end_ns);
+    }
+
+    bool BindPool(const litert::nvidia::MoePoolBindSpec& spec,
+                  litert::nvidia::MoePoolBinding* out) noexcept override {
+      if (out == nullptr || owner_ == nullptr) {
+        RecordError(kLiteRtStatusErrorInvalidArgument,
+                    "Null pool binding or device context", nullptr);
+        return false;
+      }
+      auto session_or = owner_->EnsureMoeStreamSession();
+      if (!session_or) {
+        RecordError(session_or.Error().Status(), session_or.Error().Message(),
+                    nullptr);
+        return false;
+      }
+      std::shared_ptr<litert::nvidia::MoeStreamSession> session = *session_or;
+      litert::nvidia::MoeStreamSession::PoolGroupSpec s;
+      s.external_buffer_id = spec.external_buffer_id;
+      s.bank_length = spec.bank_length;
+      s.experts = spec.experts;
+      s.top_k = spec.top_k;
+      s.model_dim = spec.model_dim;
+      s.hidden_dim = spec.hidden_dim;
+      s.scale_type = spec.scale_type;
+      s.weight_encoding = spec.weight_encoding;
+      for (int i = 0; i < 3; ++i) s.scale_repeat[i] = spec.scale_repeat[i];
+      s.record_stride = spec.record_stride;
+      s.record_alignment = 4096;
+      auto attached = session->AttachPoolGroup(s);
+      if (!attached) {
+        RecordError(attached.Error().Status(), attached.Error().Message(),
+                    nullptr);
+        return false;
+      }
+      out->device_mailbox = attached->device_mailbox();
+      out->device_pool_slot = attached->device_pool_slot();
+      out->device_pool_records = attached->device_pool_records();
+      out->pool_slots = attached->pool_slots();
+      out->pool_slot_stride = attached->pool_slot_stride();
+      for (int p = 0; p < 9; ++p) {
+        out->piece_offsets[p] = attached->piece_offset(p);
+      }
+      out->compact_scales = attached->compact_scales();
+      out->weight_bits = attached->weight_bits();
+      out->centered = attached->centered();
+      // Size T0 device stage from device_cache_bytes split across expected pool
+      // layers so an L-layer model stays within the configured device budget.
+      const int64_t dev_budget = session->config().device_cache_bytes;
+      if (dev_budget == 0) {
+        out->stage_slots = spec.top_k;
+      } else if (dev_budget > 0) {
+        const uint64_t num_layers = static_cast<uint64_t>(
+            std::max<int32_t>(1, session->config().expected_pool_groups));
+        const uint64_t per_layer_budget =
+            static_cast<uint64_t>(dev_budget) / num_layers;
+        const uint64_t expert_bytes = std::max<uint64_t>(
+            1u, attached->pool_slot_stride());
+        const int64_t max_affordable =
+            static_cast<int64_t>(per_layer_budget / expert_bytes);
+        const int64_t max_stage = static_cast<int64_t>(spec.experts);
+        out->stage_slots = static_cast<int32_t>(
+            std::clamp<int64_t>(max_affordable, spec.top_k, max_stage));
+      } else {
+        out->stage_slots = 0;
+      }
+      out->owner = attached->owner();
+      return true;
+    }
+
+    std::shared_ptr<void> Bind(const litert::nvidia::LutMoeCacheSpec& spec,
+                               const litert::nvidia::LutMoeCacheBinding** out,
+                               std::string* error) noexcept override {
+      if (out == nullptr || owner_ == nullptr) {
+        RecordError(kLiteRtStatusErrorInvalidArgument,
+                    "Null LUT cache binding or device context", error);
+        return nullptr;
+      }
+      if (!litert::nvidia::lut_plugin::Valid(spec)) {
+        RecordError(kLiteRtStatusErrorInvalidArgument,
+                    "Invalid LutMoeCacheSpec for external_buffer_id=" +
+                        std::to_string(spec.external_buffer_id),
+                    error);
+        return nullptr;
+      }
+      std::lock_guard<std::mutex> lock(owner_->lut_cache_mutex_);
+      if (auto it = owner_->lut_layers_by_id_.find(spec.external_buffer_id);
+          it != owner_->lut_layers_by_id_.end()) {
+        const auto& existing = it->second;
+        if (existing->spec.experts != spec.experts ||
+            existing->spec.model_dim != spec.model_dim ||
+            existing->spec.hidden_dim != spec.hidden_dim ||
+            existing->spec.code_format != spec.code_format ||
+            existing->spec.scale_format != spec.scale_format ||
+            existing->spec.block != spec.block) {
+          RecordError(kLiteRtStatusErrorInvalidArgument,
+                      "Conflicting LutMoeCacheSpec for external_buffer_id=" +
+                          std::to_string(spec.external_buffer_id),
+                      error);
+          return nullptr;
+        }
+        if (spec.top_k > owner_->lut_classes_[existing->class_index].top_k) {
+          if (owner_->lut_caches_finalized_) {
+            RecordError(kLiteRtStatusErrorInvalidArgument,
+                        "Cannot increase top_k after LUT cache allocation",
+                        error);
+            return nullptr;
+          }
+          owner_->lut_classes_[existing->class_index].top_k = spec.top_k;
+        }
+        *out = &existing->binding;
+        return existing;
+      }
+      if (owner_->lut_caches_finalized_) {
+        RecordError(kLiteRtStatusErrorRuntimeFailure,
+                    "Cannot bind new LUT MoE bank after first invocation: "
+                    "external_buffer_id=" +
+                        std::to_string(spec.external_buffer_id),
+                    error);
+        return nullptr;
+      }
+      auto src_it =
+          owner_->moe_stream_config_.sources.find(spec.external_buffer_id);
+      if (src_it == owner_->moe_stream_config_.sources.end()) {
+        RecordError(kLiteRtStatusErrorNotFound,
+                    "Streamed LUT bank external_buffer_id=" +
+                        std::to_string(spec.external_buffer_id) +
+                        " not found in LiteRtWeightStreamSources",
+                    error);
+        return nullptr;
+      }
+      const litert::nvidia::MoeStreamBankSource& src = src_it->second;
+      if (src.packing != weight_loader::streaming::kLutMoeRecordsPackingV1) {
+        RecordError(kLiteRtStatusErrorInvalidArgument,
+                    "Streamed LUT bank packing '" + src.packing + "' is not " +
+                        weight_loader::streaming::kLutMoeRecordsPackingV1,
+                    error);
+        return nullptr;
+      }
+      auto layout_or = litert::nvidia::ReadCacheBankLayout(
+          {spec.external_buffer_id, src.length},
+          owner_->MakeCacheSourceFactory(/*use_io_uring=*/false));
+      if (!layout_or) {
+        RecordError(layout_or.Error().Status(), layout_or.Error().Message(),
+                    error);
+        return nullptr;
+      }
+      const auto& layout = *layout_or;
+      if (layout.num_experts != static_cast<uint32_t>(spec.experts) ||
+          layout.model_dim != static_cast<uint32_t>(spec.model_dim) ||
+          layout.hidden_dim != static_cast<uint32_t>(spec.hidden_dim) ||
+          layout.code_format != static_cast<uint32_t>(spec.code_format) ||
+          layout.scale_format != static_cast<uint32_t>(spec.scale_format) ||
+          layout.block != static_cast<uint32_t>(spec.block)) {
+        RecordError(kLiteRtStatusErrorInvalidArgument,
+                    "LUT bank header disagrees with plugin spec for "
+                    "external_buffer_id=" +
+                        std::to_string(spec.external_buffer_id),
+                    error);
+        return nullptr;
+      }
+
+      LutLayoutKey key{};
+      weight_loader::streaming::SerializeLutMoeBankHeader(layout, key.data());
+      size_t cls_idx = owner_->lut_classes_.size();
+      for (size_t i = 0; i < owner_->lut_classes_.size(); ++i) {
+        if (owner_->lut_classes_[i].layout_key == key) {
+          cls_idx = i;
+          break;
+        }
+      }
+      if (cls_idx == owner_->lut_classes_.size()) {
+        LutPoolClass cls;
+        cls.layout_key = key;
+        cls.layout = layout;
+        cls.top_k = spec.top_k;
+        owner_->lut_classes_.push_back(std::move(cls));
+      }
+      auto& cls = owner_->lut_classes_[cls_idx];
+      cls.top_k = std::max(cls.top_k, spec.top_k);
+      cls.bank_bytes += src.length;
+
+      auto layer = std::make_shared<BoundLutLayer>();
+      layer->spec = spec;
+      layer->layout = layout;
+      layer->bank_length = src.length;
+      layer->class_index = cls_idx;
+      layer->layer_index = static_cast<int32_t>(cls.layers.size());
+      layer->binding.layer = layer->layer_index;
+      layer->binding.two_pass = owner_->moe_stream_config_.two_pass;
+      cls.layers.push_back(layer);
+      owner_->lut_layers_by_id_.emplace(spec.external_buffer_id, layer);
+      owner_->has_lut_moe_caches_.store(true, std::memory_order_release);
+
+      uint64_t total_bank = 0;
+      uint64_t total_min = 0;
+      for (const auto& c : owner_->lut_classes_) {
+        total_bank += c.bank_bytes;
+        total_min +=
+            static_cast<uint64_t>(
+                litert::nvidia::moe_stream_budget::MinimumSlots(c.top_k)) *
+            c.layout.record_stride;
+      }
+      LutCacheProcessBudgetRegistry::Get().Update(owner_, total_bank,
+                                                  total_min);
+      *out = &layer->binding;
+      return layer;
+    }
+
+   private:
+    static void FillGroup(
+        const litert::nvidia::MoeStreamSession::GroupHandle& handle,
+        LiteRtNvidiaMoeStreamGroup* group) {
+      group->mailbox = handle.device_mailbox();
+      group->shadow = handle.device_shadow();
+      group->host_ring = handle.device_host_ring();
+      group->device_ring = handle.device_ring();
+      // Every kernel of a group is bound through here, so all of them have
+      // the ready table of the group or none has.
+      group->device_ready = handle.device_ready();
+      group->host_ready = handle.device_host_ready();
+      group->resident_scales = handle.resident_scales();
+      group->scale_entry_bytes = handle.scale_entry_bytes();
+      group->reserved = 0;
+    }
+
+    void RecordError(LiteRtStatus status, const std::string& message,
+                     std::string* error) {
+      if (error != nullptr) *error = message;
+      std::lock_guard<std::mutex> lock(error_mutex_);
+      if (last_status_ == kLiteRtStatusOk) {
+        last_status_ = status;
+        last_error_ = message;
+      }
+    }
+
+    LiteRtDispatchDeviceContextT* owner_;
+    std::mutex specs_mutex_;
+    std::unordered_map<uint32_t, litert::nvidia::MoeStreamSession::GroupSpec>
+        registered_specs_;
+    std::mutex error_mutex_;
+    LiteRtStatus last_status_ = kLiteRtStatusOk;
+    std::string last_error_;
+  };
+
+  struct MoeStreamMetricsWindow {
+    bool active = false;
+    bool reported = false;
+    litert::nvidia::MoeStreamMetricsSnapshot start_snapshot{};
+    std::unordered_set<const void*> started_invocations;
+  };
+
   // A number no other device context of the process has (token tables tell
   // device contexts apart by it).
   const uint64_t serial_;
@@ -4190,6 +5605,34 @@ class LiteRtDispatchDeviceContextT {
   void* arena_ptr_ = nullptr;
   size_t arena_size_ = 0;
   uint64_t arena_version_ = 0;
+
+  // Streaming MoE state (declaration order guarantees reverse teardown:
+  // session stops before creators, binder, and bank source descriptors).
+  litert::nvidia::MoeStreamParsedConfig moe_stream_config_;
+  std::unique_ptr<DispatchMoeStreamBinder> moe_stream_binder_;
+  std::unique_ptr<nvinfer1::IPluginCreatorV3One> moe_creator_;
+  std::unique_ptr<nvinfer1::IPluginCreatorV3One> windowed_router_creator_;
+  std::unique_ptr<nvinfer1::IPluginCreatorV3One> windowed_moe_creator_;
+  std::unique_ptr<nvinfer1::IPluginCreatorV3One> lut_moe_prefetch_creator_;
+  std::unique_ptr<nvinfer1::IPluginCreatorV3One> lut_moe_stream_creator_;
+  mutable std::mutex lut_cache_mutex_;
+  std::vector<LutPoolClass> lut_classes_;
+  std::unordered_map<uint32_t, std::shared_ptr<BoundLutLayer>>
+      lut_layers_by_id_;
+  std::unordered_map<const void*, InvocationArenaInfo> invocation_arena_infos_;
+  bool lut_caches_finalized_ = false;
+  bool lut_finalize_failed_ = false;
+  LiteRtStatus lut_finalize_status_ = kLiteRtStatusOk;
+  std::string lut_finalize_error_;
+  std::atomic<bool> has_lut_moe_caches_{false};
+  mutable std::mutex moe_stream_mutex_;
+  std::shared_ptr<litert::nvidia::MoeStreamSession> moe_stream_session_;
+  std::atomic<bool> has_moe_stream_session_{false};
+  std::atomic<bool> moe_stream_stopped_{false};
+  std::atomic<bool> logged_ignored_static_stream_options_{false};
+  std::atomic<bool> logged_io_uring_fallback_{false};
+  std::mutex metrics_mutex_;
+  MoeStreamMetricsWindow metrics_window_;
 };
 
 // --- Batched decode steps (LITERT_NVIDIA_DISPATCH_SLOTS) --------------------
@@ -4318,8 +5761,39 @@ class ProcessActivationArena {
 // engines share.
 class SlotEngine {
  public:
+  enum class GraphCaptureMode { kRecover, kOff, kStrict };
+
+  // LITERT_NVIDIA_DISPATCH_SLOTS_CUDA_GRAPH (read as each engine is opened):
+  //   "0"      : the batched engines run without TensorRT-RTX's CUDA graph
+  //              capture from the start.
+  //   "strict" : capture on, with no recovery when a launch fails (the launch
+  //              returns an error).
+  //   unset / anything else: capture on; if opened with `recover`, a failed
+  //              captured launch switches the engine to kDISABLED and retries.
+  static GraphCaptureMode SlotsCudaGraphMode() {
+    const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS_CUDA_GRAPH");
+    if (value == nullptr || value[0] == '\0') return GraphCaptureMode::kRecover;
+    if (std::strcmp(value, "0") == 0) return GraphCaptureMode::kOff;
+    if (std::strcmp(value, "strict") == 0) return GraphCaptureMode::kStrict;
+    return GraphCaptureMode::kRecover;
+  }
+
+  static void EndCaptureIfActive(cudaStream_t stream) {
+    if (stream == nullptr) return;
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess &&
+        capture_status != cudaStreamCaptureStatusNone) {
+      cudaGraph_t captured = nullptr;
+      if (cudaStreamEndCapture(stream, &captured) == cudaSuccess &&
+          captured != nullptr) {
+        cudaGraphDestroy(captured);
+      }
+    }
+  }
+
   static Expected<std::unique_ptr<SlotEngine>> Open(const std::string& path,
-                                                    int slots) {
+                                                    int slots,
+                                                    bool recover = false) {
     RelaxedCaptureScope relaxed_capture;
     auto engine = std::unique_ptr<SlotEngine>(new SlotEngine());
     engine->slots_ = slots;
@@ -4337,10 +5811,17 @@ class SlotEngine {
     LITERT_RETURN_IF_ERROR(
         CudaOk(cudaEventCreateWithFlags(&engine->done_, cudaEventDisableTiming),
                "cudaEventCreate slots"));
+    litert::nvidia::EnsureMoePluginRegistered();
+    engine->moe_creator_ =
+        litert::nvidia::NewMoePluginCreator(/*loading_enabled=*/true);
     engine->runtime_.reset(nvinfer1::createInferRuntime(engine->logger_));
     if (!engine->runtime_) {
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "Failed to create the batched engine's runtime");
+    }
+    if (engine->moe_creator_ != nullptr) {
+      engine->runtime_->getPluginRegistry().registerCreator(
+          *engine->moe_creator_, "");
     }
     engine->engine_.reset(engine->runtime_->deserializeCudaEngine(
         engine->bytecode_.engine_data, engine->bytecode_.engine_size));
@@ -4358,13 +5839,24 @@ class SlotEngine {
           litert::nvidia::EngineWeightMapping::Create(
               *engine->engine_, *engine->weight_memory_, engine->stream_));
     }
+    const GraphCaptureMode capture_mode = SlotsCudaGraphMode();
     engine->runtime_config_.reset(engine->engine_->createRuntimeConfig());
     if (engine->runtime_config_) {
-      // Layer profiling times each layer: no graph then.
+      // Layer profiling times each layer: no graph then. Nor with
+      // LITERT_NVIDIA_DISPATCH_SLOTS_CUDA_GRAPH=0, which runs the batched
+      // engines without TensorRT-RTX's capture from the start. With `recover`
+      // (and not "strict"), Run takes the capture off when a launch with it
+      // fails.
+      engine->graph_capture_ =
+          !litert::nvidia::DispatchLayerProfilingEnabled() &&
+          capture_mode != GraphCaptureMode::kOff;
+      engine->recover_from_capture_failure_ =
+          engine->graph_capture_ && recover &&
+          capture_mode != GraphCaptureMode::kStrict;
       engine->runtime_config_->setCudaGraphStrategy(
-          litert::nvidia::DispatchLayerProfilingEnabled()
-              ? nvinfer1::CudaGraphStrategy::kDISABLED
-              : nvinfer1::CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE);
+          engine->graph_capture_
+              ? nvinfer1::CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE
+              : nvinfer1::CudaGraphStrategy::kDISABLED);
       const std::string dir = RuntimeCacheDir();
       if (!dir.empty()) {
         engine->cache_path_ =
@@ -4413,11 +5905,25 @@ class SlotEngine {
                slots, path.c_str(), engine->bytecode_.engine_size,
                static_cast<long long>(engine->engine_->getDeviceMemorySizeV2()),
                engine->engine_->getNbAuxStreams());
+    if (capture_mode == GraphCaptureMode::kOff) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch: the batched decode engine of %d slots runs "
+                 "without CUDA graph capture "
+                 "(LITERT_NVIDIA_DISPATCH_SLOTS_CUDA_GRAPH=0)",
+                 slots);
+    } else if (engine->graph_capture_ &&
+               capture_mode == GraphCaptureMode::kStrict) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch: the batched decode engine of %d slots runs "
+                 "with strict CUDA graph capture "
+                 "(LITERT_NVIDIA_DISPATCH_SLOTS_CUDA_GRAPH=strict)",
+                 slots);
+    }
     return engine;
   }
 
   ~SlotEngine() {
-    if (stream_ != nullptr) cudaStreamSynchronize(stream_);
+    DrainStreams();
     if (profile_device_steps_ > 0 && profile_periods_ > 0) {
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch slots profile: %d slots, %llu steps, device "
@@ -4504,11 +6010,19 @@ class SlotEngine {
     }
     if (Profiled()) ProfileBegin();
     if (!context_->enqueueV3(stream_)) {
-      return Error(kLiteRtStatusErrorRuntimeFailure,
-                   "Batched decode engine: enqueueV3 failed");
+      if (!graph_capture_ || !recover_from_capture_failure_) {
+        DrainStreams();
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Batched decode engine: enqueueV3 failed");
+      }
+      LITERT_RETURN_IF_ERROR(LaunchWithoutGraphCapture(ready));
     }
-    LITERT_RETURN_IF_ERROR(
-        CudaOk(cudaEventRecord(done_, stream_), "cudaEventRecord slots"));
+    if (auto recorded =
+            CudaOk(cudaEventRecord(done_, stream_), "cudaEventRecord slots");
+        !recorded) {
+      DrainStreams();
+      return recorded.Error();
+    }
     if (Profiled()) cudaEventRecord(profile_end_, stream_);
     ++launches_;
     ++launches_as_bound_;
@@ -4521,6 +6035,16 @@ class SlotEngine {
     static const bool on =
         std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS_PROFILE") != nullptr;
     return on;
+  }
+
+  // Whether the engine's launches go through TensorRT-RTX's CUDA graph
+  // capture (still: a launch that failed with it took it off).
+  bool graph_capture() const { return graph_capture_; }
+
+  // Whether a failed capture switched this engine to running without CUDA
+  // graphs and the retry succeeded.
+  bool recovered_from_capture_failure() const {
+    return recovered_from_capture_failure_;
   }
 
   void ProfileBegin() {
@@ -4561,7 +6085,100 @@ class SlotEngine {
  private:
   SlotEngine() = default;
 
+  // Ends any capture left open on the engine's streams and waits for the main
+  // stream and every auxiliary stream to finish before freeing an execution
+  // context or returning a launch error.
+  void DrainStreams() {
+    static_cast<void>(cudaGetLastError());
+    EndCaptureIfActive(stream_);
+    for (cudaStream_t aux : aux_streams_) EndCaptureIfActive(aux);
+    static_cast<void>(cudaGetLastError());
+    if (stream_ != nullptr) {
+      static_cast<void>(cudaStreamSynchronize(stream_));
+    }
+    for (cudaStream_t aux : aux_streams_) {
+      if (aux != nullptr) {
+        static_cast<void>(cudaStreamSynchronize(aux));
+      }
+    }
+    static_cast<void>(cudaGetLastError());
+  }
+
+  // A launch failed in an execution context that captures the engine's CUDA
+  // graph (TensorRT-RTX captures at a context's second execution, and again
+  // once an address changed). Seen on an RTX 4090 with TensorRT-RTX 1.7.1:
+  // the capture of a batched engine fails setting a cuDNN stream, and every
+  // later launch of the engine fails with
+  // cudaErrorStreamCaptureInvalidated. As for a plain engine
+  // (RecoverFromWholeGraphCaptureFailure): any open capture ends, the engine's
+  // stream and auxiliary streams are drained before freeing the old execution
+  // context, the engine gets an execution context without graphs for good,
+  // bound to the same addresses, and the launch runs there. What a capture
+  // recorded did not run; a launch that failed after running in part runs
+  // again after draining (a decode step writes the same cache rows again).
+  Expected<void> LaunchWithoutGraphCapture(
+      const std::vector<cudaEvent_t>& ready) {
+    graph_capture_ = false;
+    recover_from_capture_failure_ = false;
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA dispatch: a launch of the batched decode engine of %d "
+               "slots failed with CUDA graph capture; the engine runs "
+               "without it",
+               slots_);
+    DrainStreams();
+    if (!runtime_config_) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Batched decode engine: enqueueV3 failed");
+    }
+    context_.reset();
+    if (!runtime_config_->setCudaGraphStrategy(
+            nvinfer1::CudaGraphStrategy::kDISABLED)) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Batched decode engine: cannot turn the CUDA graph "
+                   "strategy off");
+    }
+    context_.reset(engine_->createExecutionContext(runtime_config_.get()));
+    if (!context_) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Batched decode engine: no execution context without "
+                   "CUDA graphs");
+    }
+    if (layer_profiler_) context_->setProfiler(layer_profiler_.get());
+    for (size_t at = 0; at < bound_.size(); ++at) {
+      if (names_[at].empty() || bound_[at] == nullptr) continue;
+      if (!context_->setTensorAddress(names_[at].c_str(), bound_[at])) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Batched decode engine: a tensor address");
+      }
+    }
+    if (!aux_streams_.empty()) {
+      context_->setAuxStreams(aux_streams_.data(),
+                              static_cast<int32_t>(aux_streams_.size()));
+      aux_streams_set_ = true;
+    }
+    launches_as_bound_ = 0;
+    // The capture may have taken the waits that the stream was given.
+    for (cudaEvent_t event : ready) {
+      LITERT_RETURN_IF_ERROR(CudaOk(cudaStreamWaitEvent(stream_, event, 0),
+                                    "cudaStreamWaitEvent slot step"));
+    }
+    if (!context_->enqueueV3(stream_)) {
+      DrainStreams();
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Batched decode engine: enqueueV3 failed without CUDA "
+                   "graph capture as well");
+    }
+    recovered_from_capture_failure_ = true;
+    return {};
+  }
+
   int slots_ = 0;
+  // TensorRT-RTX captures the engine's CUDA graph.
+  bool graph_capture_ = false;
+  // Whether a failed captured launch switches to kDISABLED and retries.
+  bool recover_from_capture_failure_ = false;
+  // Whether LaunchWithoutGraphCapture succeeded after a failed capture.
+  bool recovered_from_capture_failure_ = false;
   uint64_t launches_ = 0;
   uint64_t rebinds_ = 0;
   uint64_t launches_as_bound_ = 0;
@@ -4581,6 +6198,7 @@ class SlotEngine {
   std::vector<uint8_t> file_;
   litert::nvidia::TensorRtBytecode bytecode_;
   litert::nvidia::TensorRtLogger logger_;
+  std::unique_ptr<nvinfer1::IPluginCreatorV3One> moe_creator_;
   TrtPtr<nvinfer1::IRuntime> runtime_;
   TrtPtr<nvinfer1::ICudaEngine> engine_;
   std::unique_ptr<litert::nvidia::EngineWeightMemory> weight_memory_;
@@ -5229,7 +6847,8 @@ class DecodeSlotGroup {
         if (engines_.find(slots) == engines_.end()) {
           lock.unlock();
           auto opened = SlotEngine::Open(
-              litert::nvidia::SlotArtifactPath(artifact_, slots), slots);
+              litert::nvidia::SlotArtifactPath(artifact_, slots), slots,
+              /*recover=*/false);
           lock.lock();
           if (opened) {
             engines_[slots] = std::move(*opened);
@@ -5297,6 +6916,110 @@ class DecodeSlotGroup {
   uint64_t decisions_ = 0;
   uint64_t alone_decisions_ = 0;
 };
+
+// --- Decode slots stepped by the runtime (decode_slots_c_api.h) -------------
+//
+// One decode engine and several sequences: each sequence is a slot with tensor
+// buffers of its own, bound once by an invocation that runs nothing, and the
+// runtime says at every step which slots take part. A step of several slots is
+// one launch of the batched engine of that many slots (SlotEngine, the
+// artifacts the slot groups above use), a step of one slot a launch of the
+// decode engine on that slot's buffers. Nothing here waits for a slot, meets
+// another context or measures: when a step launches and with whom is the
+// runtime's decision.
+
+// What a decode slots handle and the decode context its slots are bound in
+// share. Either may go first.
+struct DecodeSlotsState {
+  // Held by every call on the handle and, once a slot is bound in it, by
+  // every invocation of the decode context: a step drives that context's
+  // stream and engine from the thread that asks for it.
+  std::mutex mutex;
+  // The decode context (null: none yet, or gone): set when it binds its
+  // first slot, cleared by its destructor.
+  LiteRtDispatchInvocationContext context = nullptr;
+  // The decode context is gone (its destructor says so): the handle's slots
+  // were that context's, and no other context takes them.
+  bool context_gone = false;
+  // The handle was destroyed (the context may outlive it).
+  std::atomic<bool> destroyed{false};
+  // Prepare was called under LITERT_NVIDIA_DISPATCH_SLOTS_CUDA_GRAPH=strict.
+  bool strict_capture = false;
+  litert::nvidia::DecodeSlotBindings bindings;
+  // The decode context's function, its AOT artifact (the batched engines lie
+  // beside it) and its inputs' and outputs' names.
+  std::string function_name;
+  std::string artifact;
+  std::vector<std::string> input_names;
+  std::vector<std::string> output_names;
+  // The batched engines LiteRtDispatchNvidiaDecodeSlotsPrepare loaded, by
+  // their slots.
+  std::map<int, std::unique_ptr<SlotEngine>> engines;
+  // The steps so far, by the slots they took.
+  std::array<uint64_t, litert::nvidia::kMaxDecodeSlots + 1> steps = {};
+  // A step's slots, as SlotEngine::Run takes them (kept between steps).
+  std::vector<const std::vector<void*>*> step_inputs;
+  std::vector<const std::vector<void*>*> step_outputs;
+};
+
+// LiteRtDispatchNvidiaDecodeSlotsBindNext: the slot that the calling thread's
+// next invocation of a decode step binds.
+struct ArmedDecodeSlot {
+  std::shared_ptr<DecodeSlotsState> slots;
+  int32_t slot = -1;
+};
+
+ArmedDecodeSlot& ThreadArmedDecodeSlot() {
+  thread_local ArmedDecodeSlot armed;
+  return armed;
+}
+
+// A decode slots handle (decode_slots_c_api.h).
+struct LiteRtDispatchNvidiaDecodeSlotsT {
+  std::shared_ptr<DecodeSlotsState> state =
+      std::make_shared<DecodeSlotsState>();
+};
+
+// What a handle's slots ran, as the handle or its decode context goes (once:
+// the counts start over): the launches by the slots they took, and each
+// batched engine's launches as a slot group reports its own.
+void LogDecodeSlots(DecodeSlotsState& state) {
+  uint64_t total = 0;
+  std::string sizes;
+  for (size_t count = 1; count < state.steps.size(); ++count) {
+    if (state.steps[count] == 0) continue;
+    total += state.steps[count];
+    char text[48];
+    std::snprintf(text, sizeof(text), " %zu: %llu", count,
+                  static_cast<unsigned long long>(state.steps[count]));
+    sizes += text;
+  }
+  if (total > 0) {
+    state.steps = {};
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch decode slots of %s: %llu launches for %d slots "
+               "bound; launches by the slots they took:%s",
+               state.function_name.c_str(),
+               static_cast<unsigned long long>(total),
+               state.bindings.bound_count(), sizes.c_str());
+  }
+  for (const auto& [count, engine] : state.engines) {
+    if (engine == nullptr) continue;
+    if (total == 0 && engine->launches() == 0 && engine->rebinds() == 0 &&
+        !engine->recovered_from_capture_failure()) {
+      continue;
+    }
+    const char* graph_note =
+        engine->recovered_from_capture_failure()
+            ? " (ran without CUDA graphs after a failed capture)"
+            : (!engine->graph_capture() ? " (without CUDA graph capture)" : "");
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch: %llu batched decode steps of %d slots, %llu "
+               "of them with new addresses%s",
+               static_cast<unsigned long long>(engine->launches()), count,
+               static_cast<unsigned long long>(engine->rebinds()), graph_note);
+  }
+}
 
 class LiteRtDispatchInvocationContextT {
  public:
@@ -5442,6 +7165,23 @@ class LiteRtDispatchInvocationContextT {
   }
 
   ~LiteRtDispatchInvocationContextT() {
+    if (device_context_ != nullptr) {
+      device_context_->UnregisterInvocationArenaInfo(this);
+    }
+    if (std::shared_ptr<DecodeSlotsState> slots = DecodeSlots()) {
+      // No step of the handle's slots runs on this context from here on, so
+      // the batched engines go with it, as a slot group's go with its last
+      // context: while the runtime that loaded them is still there. The
+      // handle's slots were bound to this context's buffers: they are no
+      // other context's.
+      std::lock_guard<std::mutex> lock(slots->mutex);
+      if (slots->context == this) {
+        slots->context = nullptr;
+        slots->context_gone = true;
+        LogDecodeSlots(*slots);
+        slots->engines.clear();
+      }
+    }
     ForgetTokenTableWaiter(this);
     InvocationStreams::Get().Forget(this);
     StepAheadRegistry::Get().Clear(this);
@@ -5478,6 +7218,10 @@ class LiteRtDispatchInvocationContextT {
     execution_context_.reset();
     runtime_config_.reset();
     runtime_cache_.reset();
+    if (decode_slots_arena_ != nullptr) {
+      cudaFree(decode_slots_arena_);
+      decode_slots_arena_ = nullptr;
+    }
     DestroyExternalHeadResources();
     for (cudaStream_t aux_stream : aux_streams_) {
       cudaStreamDestroy(aux_stream);
@@ -5622,6 +7366,12 @@ class LiteRtDispatchInvocationContextT {
     if (index < 0 || static_cast<size_t>(index) >= input_handles_.size()) {
       return Error(kLiteRtStatusErrorIndexOOB, "Input index out of bounds");
     }
+    // A step of a decode slot binds this context's addresses too.
+    const std::shared_ptr<DecodeSlotsState> decode_slots = DecodeSlots();
+    std::unique_lock<std::mutex> decode_slots_lock;
+    if (decode_slots) {
+      decode_slots_lock = std::unique_lock<std::mutex>(decode_slots->mutex);
+    }
     if (input_handles_[index] == handle) {
       input_handles_[index] = 0;
       bound_input_ptrs_[index] = nullptr;
@@ -5633,6 +7383,11 @@ class LiteRtDispatchInvocationContextT {
     if (index < 0 || static_cast<size_t>(index) >= output_handles_.size()) {
       return Error(kLiteRtStatusErrorIndexOOB, "Output index out of bounds");
     }
+    const std::shared_ptr<DecodeSlotsState> decode_slots = DecodeSlots();
+    std::unique_lock<std::mutex> decode_slots_lock;
+    if (decode_slots) {
+      decode_slots_lock = std::unique_lock<std::mutex>(decode_slots->mutex);
+    }
     if (output_handles_[index] == handle) {
       output_handles_[index] = 0;
       bound_output_ptrs_[index] = nullptr;
@@ -5641,6 +7396,27 @@ class LiteRtDispatchInvocationContextT {
   }
 
   Expected<void> Invoke() {
+    if (auto moe_session = device_context_->moe_stream_session()) {
+      LITERT_RETURN_IF_ERROR(moe_session->CheckStatus());
+    }
+    // Once a slot of a decode slots handle is bound in this context
+    // (decode_slots_c_api.h), the handle's steps run on this context's stream
+    // and engine from the threads that ask for them: an invocation holds the
+    // handle's lock. An armed thread's invocation of a decode step binds a
+    // slot and runs nothing.
+    std::shared_ptr<DecodeSlotsState> decode_slots = DecodeSlots();
+    int32_t bind_slot = -1;
+    if (ArmedDecodeSlot& armed = ThreadArmedDecodeSlot();
+        armed.slots != nullptr && bytecode_.step_feed.has_value()) {
+      decode_slots = std::move(armed.slots);
+      bind_slot = armed.slot;
+      armed = ArmedDecodeSlot{};
+    }
+    std::unique_lock<std::mutex> decode_slots_lock;
+    if (decode_slots) {
+      decode_slots_lock = std::unique_lock<std::mutex>(decode_slots->mutex);
+    }
+    if (bind_slot >= 0) return BindDecodeSlot(decode_slots, bind_slot);
     std::unique_lock<std::mutex> residency_lock;
     if (aot_residency_) {
       // Hold through completion, not just engine selection: another thread
@@ -5719,6 +7495,9 @@ class LiteRtDispatchInvocationContextT {
         }
         feed_.returned = std::chrono::steady_clock::now();
         feed_.returned_valid = true;
+        if (auto moe_session = device_context_->moe_stream_session()) {
+          LITERT_RETURN_IF_ERROR(moe_session->CheckStatus());
+        }
         return {};
       }
       LITERT_RETURN_IF_ERROR(DropStepsAhead());
@@ -5752,6 +7531,9 @@ class LiteRtDispatchInvocationContextT {
                      "NVIDIA dispatch profile function=%s draft_ahead=1 "
                      "cpu_sync_ms=%.3f",
                      bytecode_.function_name.c_str(), take_timer.ElapsedMs());
+        }
+        if (auto moe_session = device_context_->moe_stream_session()) {
+          LITERT_RETURN_IF_ERROR(moe_session->CheckStatus());
         }
         return {};
       }
@@ -5804,8 +7586,8 @@ class LiteRtDispatchInvocationContextT {
     ZeroCopyScatter scatter(ZeroCopyUploadActive(),
                             ZeroCopyScatterLaunch{stream_});
     // How the samplers' results of this step reach the host (the fused
-    // argmax and top-k below): a kernel that writes a sampler's host buffer
-    // is waited for like the kernel that reads host memory.
+    // argmax and top-k below): work on a sampler's buffers is waited for
+    // like the kernel that reads host memory.
     ResultDelivery result_delivery;
     struct ZeroCopyDrain {
       ZeroCopyDrain(cudaStream_t stream, const ZeroCopyScatter* scatter,
@@ -5819,16 +7601,37 @@ class LiteRtDispatchInvocationContextT {
           CudaTensorBufferRegistry::Get().MarkUploadLost(upload.dst,
                                                          upload.src_host);
         }
-        // A launch may have put copies on the stream in place of the
-        // kernel: they read host memory as it does.
-        if (scatter->launch_calls() != 0 || delivery->by_kernel) {
-          static_cast<void>(cudaStreamSynchronize(stream));
+        // What the stream may hold that outlives the return: a launch of
+        // the uploads, or the copies put there in its place, which read host
+        // memory; work on a sampler's buffers, which the sampler's next call
+        // uses again on a stream of its own; a copy from the host's side of
+        // a bounds slot, which the next invocation writes anew.
+        const bool uploads = scatter->launch_calls() != 0;
+        if (!uploads && !delivery->buffers_in_use && !bounds_mask_copied) {
+          return;
         }
+        const cudaError_t waited = cudaStreamSynchronize(stream);
+        if (deferred) return;
+        // A failed invocation says that it waited, and for what.
+        const cudaError_t state =
+            waited == cudaSuccess ? cudaStreamQuery(stream) : waited;
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA dispatch: a failed invocation waited for its "
+                   "stream (uploads %d, sampler buffers %d, bounds mask copy "
+                   "%d): %s",
+                   uploads ? 1 : 0, delivery->buffers_in_use ? 1 : 0,
+                   bounds_mask_copied ? 1 : 0,
+                   state == cudaSuccess ? "the stream is idle"
+                                        : cudaGetErrorString(state));
       }
 
       cudaStream_t stream;
       const ZeroCopyScatter* scatter;
       const ResultDelivery* delivery;
+      // A copy from the host's side of a bounds slot is on the stream.
+      bool bounds_mask_copied = false;
+      // The invocation returns with its run deferred, not with an error.
+      bool deferred = false;
       bool synchronized = false;
     } zero_copy_drain(stream_, &scatter, &result_delivery);
     PrepareZeroCopyStaging(scatter.enabled());
@@ -5910,6 +7713,7 @@ class LiteRtDispatchInvocationContextT {
               cudaMemcpyAsync(slot->device_bounds, slot->host_bounds,
                               bounds_bytes, cudaMemcpyHostToDevice, stream_),
               "cudaMemcpyAsync bounds mask H2D"));
+          zero_copy_drain.bounds_mask_copied = true;
         }
         profile_metrics.h2d_bytes += bounds_bytes;
         input_ranges_[i] = {slot->device_bounds, bounds_bytes};
@@ -6010,6 +7814,7 @@ class LiteRtDispatchInvocationContextT {
     }
 
     DispatchCpuTimer output_setup_timer(profile);
+    shared_output_memo_.BeginStep(input_ranges_);
     for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
       LITERT_ASSIGN_OR_RETURN(auto* record,
                               device_context_->GetRecord(output_handles_[i]));
@@ -6116,7 +7921,12 @@ class LiteRtDispatchInvocationContextT {
         bound_arena_bytes_ = static_cast<int64_t>(std::get<2>(arena));
       }
     }
-    if (!batched) {
+    if (batched) {
+      last_graph_mode_ = "batched";
+    } else {
+      LITERT_RETURN_IF_ERROR(device_context_->PrepareLutMoeCachesForInvocation(
+          stream_, is_small_engine_for_borrow_, device_memory_bytes_,
+          UsesProcessArena(), whole_graph_capture_ || own_graph_enabled_));
       bool enqueue_v3_failed = false;
       auto enqueued = EnqueueStep(&enqueue_v3_failed);
       if (!enqueued) {
@@ -6171,6 +7981,14 @@ class LiteRtDispatchInvocationContextT {
     }
 
     DispatchCpuTimer output_copy_setup_timer(profile);
+    const auto moe_session = device_context_->moe_stream_session();
+    const bool defer_host_output_d2h = moe_session != nullptr;
+    struct DeferredHostOutput {
+      void* host;
+      const void* device_ptr;
+      size_t size;
+    };
+    std::vector<DeferredHostOutput> deferred_host_outputs;
     for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
       LITERT_ASSIGN_OR_RETURN(auto* record,
                               device_context_->GetRecord(output_handles_[i]));
@@ -6180,10 +7998,20 @@ class LiteRtDispatchInvocationContextT {
         LITERT_ASSIGN_OR_RETURN(auto host,
                                 GetWritableHostPointer(record->tensor_buffer));
         locked.Add(host);
-        LITERT_RETURN_IF_ERROR(
-            CudaOk(cudaMemcpyAsync(host.host, record->device_ptr, record->size,
-                                   cudaMemcpyDeviceToHost, stream_),
-                   "cudaMemcpyAsync D2H"));
+        if (defer_host_output_d2h) {
+          // M16: never enqueue a pageable D2H copy behind a spinning MoE
+          // stream wait kernel; synchronize stream_ first so the calling
+          // thread cannot hold the CUDA driver lock while the transfer thread
+          // serves misses on h2d_stream_.
+          deferred_host_outputs.push_back(
+              {host.host, record->device_ptr, record->size});
+        } else {
+          LITERT_RETURN_IF_ERROR(
+              CudaOk(cudaMemcpyAsync(host.host, record->device_ptr,
+                                     record->size, cudaMemcpyDeviceToHost,
+                                     stream_),
+                     "cudaMemcpyAsync D2H"));
+        }
         ++profile_metrics.d2h_copies;
       } else {
         ++profile_metrics.direct_outputs;
@@ -6209,9 +8037,9 @@ class LiteRtDispatchInvocationContextT {
       }
     }
 
-    // Multi-row top-k candidates of the logits a selector reads, on this
-    // stream before synchronization (FusedTopKRegistry). Skipped on the step
-    // feed's logits port while the feed runs (StepHandoff serves single-row).
+    // Top-k candidates of the logits a selector reads, on this stream before
+    // synchronization (FusedTopKRegistry). Skipped on the step feed's logits
+    // port while the feed runs (StepHandoff serves its single row).
     std::vector<std::pair<const void*, const void*>> fused_topk_logits;
     const bool step_feed_active =
         feed_.enabled && !feed_.stopped && bytecode_.step_feed.has_value();
@@ -6267,7 +8095,9 @@ class LiteRtDispatchInvocationContextT {
             /*transient_buffers=*/!transient_device_ptrs.records.empty(),
             /*fused_results=*/!fused_logits.empty() ||
                 !fused_topk_logits.empty())) {
-      return DeferRun(profile, profile_metrics);
+      auto deferred = DeferRun(profile, profile_metrics);
+      zero_copy_drain.deferred = deferred.HasValue();
+      return deferred;
     }
     DispatchCpuTimer sync_timer(profile);
     const char* sync_context =
@@ -6277,6 +8107,29 @@ class LiteRtDispatchInvocationContextT {
     LITERT_RETURN_IF_ERROR(
         CudaOk(cudaStreamSynchronize(stream_), sync_context));
     zero_copy_drain.synchronized = true;
+    if (!deferred_host_outputs.empty()) {
+      for (const auto& copy : deferred_host_outputs) {
+        LITERT_RETURN_IF_ERROR(
+            CudaOk(cudaMemcpyAsync(copy.host, copy.device_ptr, copy.size,
+                                   cudaMemcpyDeviceToHost, stream_),
+                   "cudaMemcpyAsync D2H deferred"));
+      }
+      LITERT_RETURN_IF_ERROR(
+          CudaOk(cudaStreamSynchronize(stream_),
+                 "cudaStreamSynchronize deferred D2H"));
+    }
+    if (moe_session) {
+      auto moe_status = moe_session->CheckStatus();
+      if (!moe_status) {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA dispatch %s streaming failure at invocation=%lld "
+                   "graph_mode=%s: %s",
+                   bytecode_.function_name.c_str(),
+                   static_cast<long long>(invocation_count_), last_graph_mode_,
+                   moe_status.Error().Message().c_str());
+        return moe_status.Error();
+      }
+    }
     if (slot_group_) slot_group_->Completed(this);
     for (const void* logits : fused_logits) {
       FusedGreedyRegistry::Get().SetFresh(logits, true);
@@ -6478,7 +8331,88 @@ class LiteRtDispatchInvocationContextT {
     return {};
   }
 
-  Expected<void> SetOptions(LiteRtOptions options) { return {}; }
+  // LiteRtDispatchNvidiaDecodeSlotsStep (decode_slots_c_api.h), under the
+  // handle's lock: one decode step of each of `count` slots of `slots` that
+  // are bound in this context, as one launch, complete on return. `steps` are
+  // what the slots are bound to, in ascending slot order.
+  //
+  // Several slots run in the batched engine of that many slots, on its own
+  // stream, after what this context's stream uploaded for them; one slot runs
+  // in this context's engine, bound to the slot's buffers. Either way a slot
+  // gets what an invocation of this context with the slot's buffers computes,
+  // bit for bit as long as TensorRT-RTX picks the same kernels for the
+  // batched engine as for this one (compiler/slot_network.h): a sequence's
+  // steps run in whichever engine the slots stepping with it make up, so its
+  // tokens are those of the sequence alone only when all those engines agree.
+  //
+  // Nothing here reads or writes the device context's records (a step runs
+  // beside another thread's invocation of another context of the model, a
+  // prefill, which does): the slots' addresses and sizes were copied when
+  // they were bound, and the registries are locked on their own.
+  Expected<void> StepDecodeSlots(
+      DecodeSlotsState& slots,
+      const litert::nvidia::DecodeSlotBinding* const* steps, int32_t count) {
+    if (execution_context_ == nullptr || stream_ == nullptr) {
+      return Error(kLiteRtStatusErrorFailedPrecondition,
+                   "The decode engine of the slots is not loaded");
+    }
+    // As an invocation: the thread that runs this context's steps is one
+    // more thread of the process's contexts (the tensor buffer calls of
+    // other threads then leave a CUDA graph capture alone), and a clear on
+    // it waits for this context's stream.
+    if (noted_thread_ != std::this_thread::get_id() ||
+        noted_stream_ != stream_) {
+      noted_thread_ = std::this_thread::get_id();
+      noted_stream_ = stream_;
+      InvocationStreams::Get().Note(this, stream_);
+    }
+    SlotEngine* engine = nullptr;
+    if (count >= 2) {
+      const auto loaded = slots.engines.find(count);
+      if (loaded == slots.engines.end() || loaded->second == nullptr) {
+        return Error(kLiteRtStatusErrorFailedPrecondition,
+                     "No batched decode engine of " + std::to_string(count) +
+                         " slots is loaded "
+                         "(LiteRtDispatchNvidiaDecodeSlotsPrepare)");
+      }
+      engine = loaded->second.get();
+    }
+    for (int32_t s = 0; s < count; ++s) {
+      if (steps[s]->inputs.size() != bytecode_.input_names.size() ||
+          steps[s]->outputs.size() != bytecode_.output_names.size()) {
+        return Error(kLiteRtStatusErrorInvalidArgument,
+                     "A slot is not bound to this decode engine's buffers");
+      }
+    }
+    auto launched = LaunchDecodeSlots(slots, engine, steps, count);
+    if (!launched) {
+      // What the launch enqueued (the uploads read the host copies of the
+      // slots' inputs, or a failed one-slot launch) is done with before the
+      // host goes on.
+      SlotEngine::EndCaptureIfActive(stream_);
+      for (cudaStream_t aux : aux_streams_) {
+        SlotEngine::EndCaptureIfActive(aux);
+      }
+      static_cast<void>(cudaStreamSynchronize(stream_));
+      for (cudaStream_t aux : aux_streams_) {
+        if (aux != nullptr) static_cast<void>(cudaStreamSynchronize(aux));
+      }
+      static_cast<void>(cudaGetLastError());
+      return launched;
+    }
+    ++slots.steps[count];
+    return {};
+  }
+
+  Expected<void> SetOptions(LiteRtOptions options) {
+    LITERT_ASSIGN_OR_RETURN(
+        const litert::nvidia::MoeStreamDynamicOptions dyn,
+        litert::nvidia::ParseMoeStreamDynamicOptions(runtime_context_,
+                                                     options));
+    return device_context_->ApplyMoeStreamDynamicOptions(dyn);
+  }
+
+  LiteRtDispatchDeviceContext device_context() const { return device_context_; }
 
   Expected<void> SetSchedulingInfo(
       const LiteRtSchedulingInfo* scheduling_info) {
@@ -6605,6 +8539,9 @@ class LiteRtDispatchInvocationContextT {
     DestroyBoundsMaskSlots();
     DestroyBoolMaskStaging();
     DestroyZeroCopyStaging();
+    if (device_context_ != nullptr) {
+      device_context_->UnregisterInvocationArenaInfo(this);
+    }
     execution_context_.reset();
     runtime_config_.reset();
     runtime_cache_.reset();
@@ -6714,11 +8651,14 @@ class LiteRtDispatchInvocationContextT {
     // holds this plugin.
     litert::nvidia::EnsureMegakernelPluginRegistered();
     litert::nvidia::EnsureDecodeAttentionPluginRegistered();
+    litert::nvidia::EnsureDsaPluginsRegistered();
     litert::nvidia::EnsureCacheUpdatePluginRegistered();
     litert::nvidia::EnsureGatedDeltaPluginsRegistered();
+    litert::nvidia::EnsureGdp3PluginRegistered();
     litert::nvidia::EnsureHyperConnectionPluginRegistered();
     litert::nvidia::EnsurePleTailPluginRegistered();
     litert::nvidia::EnsureInt8CacheWritePluginRegistered();
+    litert::nvidia::EnsureMamba2PluginRegistered();
     litert::nvidia::EnsureMoePluginRegistered();
     litert::nvidia::EnsureLutLinearPluginRegistered();
     litert::nvidia::EnsureLutMoePluginRegistered();
@@ -6727,8 +8667,8 @@ class LiteRtDispatchInvocationContextT {
     litert::nvidia::EnsureQuantAttentionPluginRegistered();
     litert::nvidia::EnsureQuantLinearPluginRegistered();
     litert::nvidia::EnsureSlotPluginsRegistered();
-    // Execution contexts of this process load their expert arenas.
-    litert::nvidia::SetMoeArenaLoadingEnabled(true);
+    litert::nvidia::EnsureWideResidualPluginsRegistered();
+    litert::nvidia::EnsureWindowedMoePluginsRegistered();
     LITERT_LOG(LITERT_INFO,
                "NVIDIA dispatch creating TensorRT runtime for function %s "
                "(inputs=%zu outputs=%zu engine_bytes=%zu)",
@@ -6739,10 +8679,19 @@ class LiteRtDispatchInvocationContextT {
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "Failed to create TensorRT runtime");
     }
+    // Runtime plugin creators are strictly side-effect-free at createPlugin()
+    // time (§6.1 lazy attach), so registering them unconditionally also keeps
+    // AOT metadata probes side-effect-free (no session, no threads, no allocs).
+    device_context_->RegisterRuntimePlugins(runtime_.get());
+    device_context_->ClearLastMoeStreamBindError();
     memory_profiler_.Log("runtime_created", bytecode_.function_name.c_str());
     engine_.reset(runtime_->deserializeCudaEngine(bytecode_.engine_data,
                                                   bytecode_.engine_size));
     if (!engine_) {
+      auto bind_err = device_context_->TakeLastMoeStreamBindError();
+      if (!bind_err) {
+        return bind_err.Error();
+      }
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "Failed to deserialize TensorRT engine");
     }
@@ -6767,6 +8716,7 @@ class LiteRtDispatchInvocationContextT {
     DumpEngineInfo();
     whole_graph_capture_ = false;
     completed_enqueues_ = 0;
+    device_context_->ClearLastMoeStreamBindError();
     const bool own_graph = OwnCudaGraph(&own_graph_mode_);
     if (UseCudaGraph() || own_graph) {
       // TensorRT-RTX owns whole-graph CUDA-graph capture/replay through the
@@ -6785,6 +8735,10 @@ class LiteRtDispatchInvocationContextT {
         LITERT_RETURN_IF_ERROR(ConfigureRuntimeCache());
         execution_context_.reset(
             engine_->createExecutionContext(runtime_config_.get()));
+        if (!execution_context_) {
+          auto bind_err = device_context_->TakeLastMoeStreamBindError();
+          if (!bind_err) return bind_err.Error();
+        }
         if (execution_context_) {
           if (UseSharedActivationArena()) {
             device_memory_bytes_ = engine_->getDeviceMemorySizeV2();
@@ -6803,6 +8757,10 @@ class LiteRtDispatchInvocationContextT {
     if (!execution_context_ && UseSharedActivationArena()) {
       execution_context_.reset(engine_->createExecutionContext(
           nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
+      if (!execution_context_) {
+        auto bind_err = device_context_->TakeLastMoeStreamBindError();
+        if (!bind_err) return bind_err.Error();
+      }
       if (execution_context_) {
         device_memory_bytes_ = engine_->getDeviceMemorySizeV2();
         LITERT_LOG(LITERT_INFO,
@@ -6816,6 +8774,8 @@ class LiteRtDispatchInvocationContextT {
       execution_context_.reset(engine_->createExecutionContext());
     }
     if (!execution_context_) {
+      auto bind_err = device_context_->TakeLastMoeStreamBindError();
+      if (!bind_err) return bind_err.Error();
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "Failed to create TensorRT execution context");
     }
@@ -6859,6 +8819,10 @@ class LiteRtDispatchInvocationContextT {
       // engines, has the model's caches as inputs and outputs).
       DrafterMade().store(true);
     }
+    is_small_engine_for_borrow_ = ComputeIsSmallEngineForBorrow();
+    device_context_->RegisterInvocationArenaInfo(
+        this, device_memory_bytes_, is_small_engine_for_borrow_,
+        UsesProcessArena());
     memory_profiler_.Log("context_initialize_end",
                          bytecode_.function_name.c_str());
     return {};
@@ -7062,6 +9026,9 @@ class LiteRtDispatchInvocationContextT {
   // artifact: true when the batch ran it (this stream then waits for it),
   // false when it is to run alone.
   Expected<bool> StepWithSlots() {
+    // A context whose slots the runtime steps (decode_slots_c_api.h) meets
+    // no other context: an invocation of its own runs alone.
+    if (DecodeSlots()) return false;
     if (!slot_group_ && !slot_group_tried_) {
       slot_group_tried_ = true;
       if (SlotGroupCandidate()) LITERT_RETURN_IF_ERROR(JoinSlotGroup());
@@ -7114,6 +9081,294 @@ class LiteRtDispatchInvocationContextT {
                  bytecode_.function_name.c_str(), states_in_place_);
     }
     return states_in_place_ > 0;
+  }
+
+  // The decode slots handle whose slots are bound in this context, if any.
+  // An invocation that binds the context's first slot sets it; the runtime's
+  // other calls on the context read it, from whichever thread they come.
+  std::shared_ptr<DecodeSlotsState> DecodeSlots() const {
+    std::lock_guard<std::mutex> lock(decode_slots_mutex_);
+    return decode_slots_;
+  }
+
+  // LiteRtDispatchNvidiaDecodeSlotsBindNext (decode_slots_c_api.h): the
+  // tensor buffers attached to this invocation become slot `slot` of `slots`,
+  // whose lock the invocation holds, and nothing runs. Before anything of the
+  // invocation itself: no input is uploaded, no output's copy state changes,
+  // and the invocation does not count as one.
+  //
+  // The slot's steps then run on the addresses and sizes copied here, so the
+  // buffers must be the ones an invocation would bind as they are, with
+  // nothing staged or copied (CheckDecodeSlotIo), and no memory that a step
+  // writes may be another slot's (a batched step writes every slot's outputs
+  // at once).
+  Expected<void> BindDecodeSlot(const std::shared_ptr<DecodeSlotsState>& slots,
+                                int32_t slot) {
+    const auto refuse = [&](LiteRtStatus status,
+                            std::string why) -> Expected<void> {
+      const litert::nvidia::DecodeSlotStatus refused =
+          slots->bindings.Refuse(slot, {status, std::move(why)});
+      LITERT_LOG(LITERT_ERROR,
+                 "NVIDIA dispatch %s: decode slot %d is not bound: %s",
+                 bytecode_.function_name.c_str(), slot,
+                 refused.message.c_str());
+      return Error(refused.status, refused.message);
+    };
+    if (slots->destroyed.load()) {
+      return refuse(kLiteRtStatusErrorFailedPrecondition,
+                    "the decode slots handle was destroyed");
+    }
+    if (slots->context_gone) {
+      return refuse(kLiteRtStatusErrorFailedPrecondition,
+                    "the handle's decode engine (" + slots->function_name +
+                        ") is gone, and its slots with it");
+    }
+    if (bytecode_.trtllm_head.has_value() || own_graph_enabled_ ||
+        aot_residency_ || execution_context_ == nullptr ||
+        engine_ == nullptr) {
+      return refuse(kLiteRtStatusErrorUnsupported,
+                    "the engine has an external head, captures its own CUDA "
+                    "graph, or is swapped in and out");
+    }
+    if (slots->context != nullptr && slots->context != this) {
+      return refuse(kLiteRtStatusErrorFailedPrecondition,
+                    "the handle's slots are another decode engine's (" +
+                        slots->function_name + ")");
+    }
+    const std::shared_ptr<DecodeSlotsState> current = DecodeSlots();
+    const bool first = current != slots;
+    if (first && current && !current->destroyed.load()) {
+      return refuse(kLiteRtStatusErrorFailedPrecondition,
+                    "the engine's slots are another handle's");
+    }
+    std::vector<litert::nvidia::DecodeSlotIo> inputs;
+    std::vector<litert::nvidia::DecodeSlotIo> outputs;
+    inputs.reserve(input_handles_.size());
+    outputs.reserve(output_handles_.size());
+    for (int direction = 0; direction < 2; ++direction) {
+      const bool output = direction == 1;
+      const auto& handles = output ? output_handles_ : input_handles_;
+      const auto& names =
+          output ? bytecode_.output_names : bytecode_.input_names;
+      auto& ios = output ? outputs : inputs;
+      const char* what = output ? "output " : "input ";
+      for (size_t i = 0; i < handles.size(); ++i) {
+        if (handles[i] == 0) {
+          return refuse(kLiteRtStatusErrorInvalidArgument,
+                        what + std::to_string(i) + " has no tensor buffer");
+        }
+        auto record = device_context_->GetRecord(handles[i]);
+        if (!record) {
+          return refuse(record.Error().Status(),
+                        what + std::to_string(i) + ": " +
+                            record.Error().Message());
+        }
+        litert::nvidia::DecodeSlotIo io;
+        io.device = (*record)->device_ptr;
+        io.bytes = (*record)->size;
+        io.direct_cuda = (*record)->direct_cuda_buffer &&
+                         !(*record)->transient_device_ptr;
+        if (!io.direct_cuda) {
+          // CheckDecodeSlotIo's first rule, with the tensor's name.
+          return refuse(kLiteRtStatusErrorUnsupported,
+                        what + std::to_string(i) + " (" + names[i] +
+                            ") is not a CUDA tensor buffer: " +
+                            ((*record)->host_tensor_buffer
+                                 ? "it is host memory"
+                                 : "it is staged on the device"));
+        }
+        // What UpdatesStateInPlace asks of an output.
+        io.float32 = output && !names[i].empty() &&
+                     engine_->getTensorDataType(names[i].c_str()) ==
+                         nvinfer1::DataType::kFLOAT;
+        ios.push_back(io);
+      }
+    }
+    if (const litert::nvidia::DecodeSlotStatus checked =
+            litert::nvidia::CheckDecodeSlotIo(inputs, outputs,
+                                              aliased_input_of_output_,
+                                              in_place_input_of_output_);
+        !checked.ok()) {
+      return refuse(checked.status, checked.message);
+    }
+    litert::nvidia::DecodeSlotBinding binding =
+        litert::nvidia::MakeDecodeSlotBinding(inputs, outputs);
+    if (const litert::nvidia::DecodeSlotStatus checked =
+            slots->bindings.CheckBind(slot, binding);
+        !checked.ok()) {
+      return refuse(checked.status, checked.message);
+    }
+    if (first) {
+      if (auto taken = TakeDecodeSlots(); !taken) {
+        return refuse(taken.Error().Status(), taken.Error().Message());
+      }
+      {
+        std::lock_guard<std::mutex> lock(decode_slots_mutex_);
+        decode_slots_ = slots;
+      }
+      slots->context = this;
+      slots->function_name = bytecode_.function_name;
+      slots->artifact = aot_path_;
+      slots->input_names = bytecode_.input_names;
+      slots->output_names = bytecode_.output_names;
+    }
+    // No token selection a step fed itself left for a sampler stands for
+    // these logits any more (the feed is gone, its handoffs with it).
+    for (const litert::nvidia::DecodeSlotIo& output : outputs) {
+      StepHandoffRegistry::Get().Clear(output.device);
+    }
+    if (const litert::nvidia::DecodeSlotStatus bound =
+            slots->bindings.Bind(slot, std::move(binding));
+        !bound.ok()) {
+      return Error(bound.status, bound.message);
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch %s: bound decode slot %d (%zu inputs, %zu "
+               "outputs); %d slots bound",
+               bytecode_.function_name.c_str(), slot, inputs.size(),
+               outputs.size(), slots->bindings.bound_count());
+    return {};
+  }
+
+  // The context's first slot is bound: from here on its steps are the ones
+  // the runtime asks for, slot by slot, from any thread.
+  //  - The step feed stops for good. Its steps ahead are dropped first (their
+  //    ring cache rows go back), and what it left for the host's samplers is
+  //    taken back: a step of a slot is no step the feed can follow, and a
+  //    step ahead would write a slot's buffers while another launch runs.
+  //  - The context gets activation memory of its own. The device context's
+  //    arena is shared with the contexts the runtime invokes meanwhile on
+  //    other threads (another slot's prefill), and an invocation binds it
+  //    again when it grew, which a step does not.
+  Expected<void> TakeDecodeSlots() {
+    RelaxedCaptureScope relaxed_capture;
+    // The context's steps meet no other context's from here on.
+    if (slot_group_) {
+      slot_group_->Leave(this);
+      slot_group_.reset();
+    }
+    slot_group_tried_ = true;
+    if (feed_.in_flight != 0) LITERT_RETURN_IF_ERROR(DropStepsAhead());
+    LITERT_RETURN_IF_ERROR(CudaOk(cudaStreamSynchronize(stream_),
+                                  "cudaStreamSynchronize decode slots"));
+    const bool fed = feed_.enabled || feed_.pending;
+    DestroyStepFeed();
+    feed_.stopped = true;
+    feed_.pending = false;
+    if (device_memory_bytes_ > 0 && decode_slots_arena_ == nullptr) {
+      void* arena = nullptr;
+      LITERT_RETURN_IF_ERROR(
+          CudaOk(cudaMalloc(&arena, static_cast<size_t>(device_memory_bytes_)),
+                 "cudaMalloc decode slots arena"));
+      execution_context_->setDeviceMemoryV2(arena, device_memory_bytes_);
+      decode_slots_arena_ = arena;
+      bound_arena_ptr_ = arena;
+      bound_arena_size_ = static_cast<size_t>(device_memory_bytes_);
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch %s: its decode steps are launched slot by "
+               "slot by the runtime%s (activation memory of its own: %lld "
+               "bytes)",
+               bytecode_.function_name.c_str(),
+               fed ? ", the step feed is off" : "",
+               static_cast<long long>(decode_slots_arena_ != nullptr
+                                          ? device_memory_bytes_
+                                          : 0));
+    return {};
+  }
+
+  // The launch of StepDecodeSlots: `engine` is the batched engine of `count`
+  // slots, null for one slot.
+  Expected<void> LaunchDecodeSlots(
+      DecodeSlotsState& slots, SlotEngine* engine,
+      const litert::nvidia::DecodeSlotBinding* const* steps, int32_t count) {
+    auto& registry = CudaTensorBufferRegistry::Get();
+    // What the host wrote to the slots' inputs since the device last had
+    // them goes up on this context's stream, in order before the launch.
+    for (int32_t s = 0; s < count; ++s) {
+      const litert::nvidia::DecodeSlotBinding& step = *steps[s];
+      for (size_t i = 0; i < step.inputs.size(); ++i) {
+        LITERT_RETURN_IF_ERROR(registry.Upload(
+            step.inputs[i], stream_, /*bytes=*/nullptr, /*mask_hint=*/nullptr,
+            /*mask_staging=*/nullptr, step.input_bytes[i]));
+      }
+    }
+    // The launch overwrites the outputs, host writes included: their device
+    // copies are the authoritative ones, and no token selection made of
+    // their earlier contents is fresh.
+    for (int32_t s = 0; s < count; ++s) {
+      const litert::nvidia::DecodeSlotBinding& step = *steps[s];
+      for (size_t i = 0; i < step.outputs.size(); ++i) {
+        registry.Discard(step.outputs[i], step.output_bytes[i]);
+        GlobalFusedTopKRegistry().Invalidate(step.outputs[i]);
+        FusedGreedyRegistry::Get().SetFresh(step.outputs[i], false);
+      }
+    }
+    if (engine == nullptr) {
+      // One slot: this context's engine, on the slot's buffers.
+      const litert::nvidia::DecodeSlotBinding& step = *steps[0];
+      for (size_t i = 0; i < step.inputs.size(); ++i) {
+        if (auto bound = BindTensorAddressIfNeeded(
+                bytecode_.input_names[i], step.inputs[i],
+                &bound_input_ptrs_[i]);
+            !bound) {
+          return bound.Error();
+        }
+      }
+      for (size_t i = 0; i < step.outputs.size(); ++i) {
+        if (auto bound = BindTensorAddressIfNeeded(
+                bytecode_.output_names[i], step.outputs[i],
+                &bound_output_ptrs_[i]);
+            !bound) {
+          return bound.Error();
+        }
+      }
+      // An invocation with other buffers may have left an output staged
+      // (copied to its buffer after the engine); none of a slot's is
+      // (CheckDecodeSlotIo).
+      for (StagedOutput& staged : staged_outputs_) staged.target = nullptr;
+      if (!aux_streams_.empty()) {
+        execution_context_->setAuxStreams(
+            aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
+      }
+      // TensorRT-RTX captures this context's graph again when the slot that
+      // steps alone is another than the last one's (its addresses are). A
+      // capture that fails is given up for good, as a plain engine's is: the
+      // step runs in a context without graphs. That is safe here: the step
+      // feed is gone, and no slot has a state that a second run would move
+      // on (CheckDecodeSlotIo).
+      auto enqueued = EnqueueStep();
+      if (!enqueued && whole_graph_capture_ && !own_graph_enabled_ &&
+          !slots.strict_capture &&
+          SlotEngine::SlotsCudaGraphMode() !=
+              SlotEngine::GraphCaptureMode::kStrict) {
+        enqueued = RecoverFromWholeGraphCaptureFailure(enqueued.Error());
+      }
+      LITERT_RETURN_IF_ERROR(enqueued);
+      return CudaOk(cudaStreamSynchronize(stream_),
+                    "cudaStreamSynchronize decode slot step");
+    }
+    if (slot_ready_ == nullptr) {
+      LITERT_RETURN_IF_ERROR(CudaOk(
+          cudaEventCreateWithFlags(&slot_ready_, cudaEventDisableTiming),
+          "cudaEventCreate slot ready"));
+    }
+    LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot_ready_, stream_),
+                                  "cudaEventRecord slot ready"));
+    slots.step_inputs.clear();
+    slots.step_outputs.clear();
+    for (int32_t s = 0; s < count; ++s) {
+      slots.step_inputs.push_back(&steps[s]->inputs);
+      slots.step_outputs.push_back(&steps[s]->outputs);
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        const cudaEvent_t done,
+        engine->Run(slots.input_names, slots.output_names, slots.step_inputs,
+                    slots.step_outputs, {slot_ready_}));
+    // The batched engine's stream waited for the uploads; the host waits for
+    // the batched engine.
+    return CudaOk(cudaEventSynchronize(done),
+                  "cudaEventSynchronize batched decode step");
   }
 
   // The step feed (bytecode.h, TensorRtStepFeed): the decode steps run on
@@ -9942,28 +12197,44 @@ class LiteRtDispatchInvocationContextT {
     // The device's address of host_bounds when it is memory the device maps
     // (the invocation's zero-copy upload reads it there), null otherwise.
     void* host_bounds_device = nullptr;
+    // Whether host_bounds is page-locked memory, freed with cudaFreeHost, or
+    // pageable memory (AllocateHostCopyBuffer).
+    bool host_bounds_page_locked = true;
     int32_t* device_bounds = nullptr;
     int32_t capacity_rows = 0;
   };
 
   void DestroyBoundsMaskSlots() {
     RelaxedCaptureScope relaxed_capture(/*always=*/true);
+    size_t pageable_slots = 0;
     for (BoundsMaskSlot& slot : bounds_mask_slots_) {
-      if (slot.host_bounds != nullptr) {
-        cudaFreeHost(slot.host_bounds);
+      if (slot.host_bounds != nullptr && !slot.host_bounds_page_locked &&
+          slot.host_bounds_device == nullptr) {
+        ++pageable_slots;
       }
+      FreeHostCopyBuffer(slot.host_bounds, slot.host_bounds_page_locked);
       if (slot.device_bounds != nullptr) {
         cudaFree(slot.device_bounds);
       }
       slot = BoundsMaskSlot{};
     }
     bounds_mask_slots_.clear();
+    if (pageable_slots > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch %s: %zu bounds mask slots held their bounds "
+                 "in pageable host memory",
+                 bytecode_.function_name.c_str(), pageable_slots);
+    }
   }
 
   // The slot of input `index`, for `rows` mask rows. With `zero_copy`, the
   // host's side of a slot allocated now is memory the device maps, when the
   // bounds are small enough for the invocation's zero-copy upload and the
-  // device maps host memory; a slot keeps the memory it has.
+  // device maps host memory; a slot keeps the memory it has. Otherwise, and
+  // when page-locked memory is turned off or was refused
+  // (MappedHostCopyBufferAllowed), it is page-locked memory, or pageable
+  // memory where the driver gives out none (AllocateHostCopyBuffer): the
+  // bounds are then copied from it as from a host tensor.
   Expected<BoundsMaskSlot*> EnsureBoundsMaskSlot(int index, int32_t rows,
                                                  bool zero_copy) {
     if (bounds_mask_slots_.size() <= static_cast<size_t>(index)) {
@@ -9976,9 +12247,10 @@ class LiteRtDispatchInvocationContextT {
     }
     RelaxedCaptureScope relaxed_capture(/*always=*/true);
     if (slot.host_bounds != nullptr) {
-      cudaFreeHost(slot.host_bounds);
+      FreeHostCopyBuffer(slot.host_bounds, slot.host_bounds_page_locked);
       slot.host_bounds = nullptr;
       slot.host_bounds_device = nullptr;
+      slot.host_bounds_page_locked = true;
     }
     if (slot.device_bounds != nullptr) {
       cudaFree(slot.device_bounds);
@@ -9989,20 +12261,28 @@ class LiteRtDispatchInvocationContextT {
         (static_cast<size_t>(rows) + 1) * 2 * sizeof(int32_t);
     void* host_ptr = nullptr;
     void* host_device_ptr = nullptr;
+    bool host_page_locked = true;
     if (!zero_copy || bytes > litert::nvidia::kZeroCopyMaxEntryBytes ||
+        !MappedHostCopyBufferAllowed() ||
         !AllocateMappedHostMemory(bytes, &host_ptr, &host_device_ptr)) {
       host_device_ptr = nullptr;
-      LITERT_RETURN_IF_ERROR(CudaOk(cudaMallocHost(&host_ptr, bytes),
-                                    "cudaMallocHost bounds mask slot"));
+      static std::atomic<bool> warned{false};
+      litert::nvidia::UploadBufferError host_error;
+      const litert::nvidia::UploadBuffer buffer = AllocateHostCopyBuffer(
+          bytes, "bounds mask slot", &warned, &host_error);
+      LITERT_RETURN_IF_ERROR(HostCopyBufferOk(host_error, "bounds mask slot"));
+      host_ptr = buffer.data;
+      host_page_locked = buffer.page_locked;
     }
     void* dev_ptr = nullptr;
     const cudaError_t dev_status = cudaMalloc(&dev_ptr, bytes);
     if (dev_status != cudaSuccess) {
-      cudaFreeHost(host_ptr);
+      FreeHostCopyBuffer(host_ptr, host_page_locked);
       LITERT_RETURN_IF_ERROR(CudaOk(dev_status, "cudaMalloc bounds mask slot"));
     }
     slot.host_bounds = static_cast<int32_t*>(host_ptr);
     slot.host_bounds_device = host_device_ptr;
+    slot.host_bounds_page_locked = host_page_locked;
     slot.device_bounds = static_cast<int32_t*>(dev_ptr);
     slot.capacity_rows = rows;
     return &slot;
@@ -10286,8 +12566,9 @@ class LiteRtDispatchInvocationContextT {
     StagedOutput& staged = staged_outputs_[index];
     staged.target = nullptr;
     bound_in_place_[index] = false;
-    switch (litert::nvidia::ClassifySharedOutput(
-        input_ranges_, in_place_input_of_output_[index], device_ptr, size)) {
+    switch (shared_output_memo_.Classify(static_cast<size_t>(index),
+                                         in_place_input_of_output_[index],
+                                         device_ptr, size)) {
       case litert::nvidia::SharedOutputDisposition::kNotShared:
         return device_ptr;
       case litert::nvidia::SharedOutputDisposition::kInPlace:
@@ -10362,6 +12643,15 @@ class LiteRtDispatchInvocationContextT {
   Expected<void> EnqueueStep(bool* enqueue_v3_failed = nullptr) {
     if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = false;
     if (!own_graph_enabled_) {
+      if (whole_graph_capture_) {
+        last_graph_mode_ = invocation_count_ <= 1
+                               ? "whole_graph_eager"
+                               : (invocation_count_ == 2
+                                      ? "whole_graph_capture"
+                                      : "whole_graph_replay");
+      } else {
+        last_graph_mode_ = "eager";
+      }
       return EnqueueDirect(enqueue_v3_failed);
     }
     for (auto& graph : own_graphs_) {
@@ -10369,8 +12659,10 @@ class LiteRtDispatchInvocationContextT {
         continue;
       }
       if (graph.exec == nullptr) {
+        last_graph_mode_ = "own_graph_capture";
         return CaptureOwnGraph(&graph);
       }
+      last_graph_mode_ = "own_graph_replay";
       LITERT_RETURN_IF_ERROR(CudaOk(cudaGraphLaunch(graph.exec, stream_),
                                     "cudaGraphLaunch step graph"));
       ++graph.replays;
@@ -10387,6 +12679,7 @@ class LiteRtDispatchInvocationContextT {
                                    bound_arena_ptr_, nullptr, 0,
                                    StagedTargets()});
     ++own_graph_direct_;
+    last_graph_mode_ = "own_graph_direct";
     return EnqueueDirect();
   }
 
@@ -10409,13 +12702,17 @@ class LiteRtDispatchInvocationContextT {
                "this context runs without it",
                bytecode_.function_name.c_str(), error.Message().c_str());
     static_cast<void>(cudaGetLastError());
-    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream_, &capture_status) == cudaSuccess &&
-        capture_status != cudaStreamCaptureStatusNone) {
-      cudaGraph_t captured = nullptr;
-      if (cudaStreamEndCapture(stream_, &captured) == cudaSuccess &&
-          captured != nullptr) {
-        cudaGraphDestroy(captured);
+    SlotEngine::EndCaptureIfActive(stream_);
+    for (cudaStream_t aux : aux_streams_) {
+      SlotEngine::EndCaptureIfActive(aux);
+    }
+    static_cast<void>(cudaGetLastError());
+    if (stream_ != nullptr) {
+      static_cast<void>(cudaStreamSynchronize(stream_));
+    }
+    for (cudaStream_t aux : aux_streams_) {
+      if (aux != nullptr) {
+        static_cast<void>(cudaStreamSynchronize(aux));
       }
     }
     static_cast<void>(cudaGetLastError());
@@ -10474,7 +12771,10 @@ class LiteRtDispatchInvocationContextT {
                      "Could not rebind debug output " + output.name);
       }
     }
-    return EnqueueStep();
+    device_context_->UpdateLutMoeWholeGraphCapture(false);
+    auto res = EnqueueStep();
+    last_graph_mode_ = "whole_graph_fallback_eager";
+    return res;
   }
 
   Expected<void> CaptureOwnGraph(OwnGraph* graph) {
@@ -10487,6 +12787,7 @@ class LiteRtDispatchInvocationContextT {
                  name, cudaGetErrorString(status));
       static_cast<void>(cudaGetLastError());
       own_graph_enabled_ = false;
+      last_graph_mode_ = "own_graph_fallback_eager";
       return EnqueueDirect();
     }
     const auto enqueued = EnqueueDirect();
@@ -10503,6 +12804,7 @@ class LiteRtDispatchInvocationContextT {
       }
       static_cast<void>(cudaGetLastError());
       own_graph_enabled_ = false;
+      last_graph_mode_ = "own_graph_fallback_eager";
       // Captured work never ran: enqueue the step for real.
       return EnqueueDirect();
     }
@@ -10520,6 +12822,7 @@ class LiteRtDispatchInvocationContextT {
                  name, cudaGetErrorString(status));
       static_cast<void>(cudaGetLastError());
       own_graph_enabled_ = false;
+      last_graph_mode_ = "own_graph_fallback_eager";
       return EnqueueDirect();
     }
     graph->exec = exec;
@@ -11536,23 +13839,97 @@ class LiteRtDispatchInvocationContextT {
     return process_arena_ && device_memory_bytes_ > 0;
   }
 
+  bool ComputeIsSmallEngineForBorrow() const {
+    if (bytecode_.step_feed.has_value()) return true;
+    if (engine_ == nullptr) return false;
+    std::unordered_set<int> aliased_inputs;
+    for (int idx : aliased_input_of_output_) {
+      if (idx >= 0) aliased_inputs.insert(idx);
+    }
+    for (int idx : in_place_input_of_output_) {
+      if (idx >= 0) aliased_inputs.insert(idx);
+    }
+    int64_t max_rows = 0;
+    auto inspect_float_tensor = [&](const std::string& name) {
+      if (name.empty() || litert::nvidia::IsMaskBoundsInput(name)) return;
+      const nvinfer1::DataType dt = engine_->getTensorDataType(name.c_str());
+      if (dt != nvinfer1::DataType::kFLOAT &&
+          dt != nvinfer1::DataType::kHALF && dt != nvinfer1::DataType::kBF16) {
+        return;
+      }
+      const nvinfer1::Dims dims = engine_->getTensorShape(name.c_str());
+      if (dims.nbDims < 2 || dims.nbDims > 3) return;
+      int64_t rows = 1;
+      for (int d = 0; d < dims.nbDims; ++d) {
+        if (dims.d[d] <= 0) return;
+        if (d + 1 < dims.nbDims) rows *= dims.d[d];
+      }
+      max_rows = std::max(max_rows, rows);
+    };
+    for (size_t i = 0; i < bytecode_.input_names.size(); ++i) {
+      if (aliased_inputs.count(static_cast<int>(i))) continue;
+      inspect_float_tensor(bytecode_.input_names[i]);
+    }
+    if (max_rows == 0) {
+      for (size_t i = 0; i < bytecode_.input_names.size(); ++i) {
+        if (aliased_inputs.count(static_cast<int>(i))) continue;
+        const std::string& name = bytecode_.input_names[i];
+        if (name.empty() || litert::nvidia::IsMaskBoundsInput(name)) continue;
+        const nvinfer1::DataType dt = engine_->getTensorDataType(name.c_str());
+        if (dt != nvinfer1::DataType::kINT32 &&
+            dt != nvinfer1::DataType::kINT64) {
+          continue;
+        }
+        const nvinfer1::Dims dims = engine_->getTensorShape(name.c_str());
+        if (dims.nbDims == 2 && dims.d[0] > 0 && dims.d[1] > 0) {
+          max_rows = std::max(max_rows, dims.d[0] * dims.d[1]);
+        } else if (dims.nbDims == 1 && dims.d[0] > 0) {
+          max_rows = std::max(max_rows, dims.d[0]);
+        }
+      }
+      for (size_t i = 0; i < bytecode_.output_names.size(); ++i) {
+        if (i < aliased_input_of_output_.size() &&
+            aliased_input_of_output_[i] >= 0) {
+          continue;
+        }
+        if (i < in_place_input_of_output_.size() &&
+            in_place_input_of_output_[i] >= 0) {
+          continue;
+        }
+        inspect_float_tensor(bytecode_.output_names[i]);
+      }
+    }
+    return max_rows > 0 && max_rows <= litert::nvidia::moe_cache::kCacheRows;
+  }
+
   Expected<void> BindSharedActivationArena() {
+    // Bound once, to memory of this context's own (TakeDecodeSlots).
+    if (decode_slots_arena_ != nullptr) return {};
     if (UsesProcessArena()) return {};
     if (device_memory_bytes_ <= 0) {
       // Nothing to bind: the engine has no activation memory (or the context
       // owns its own allocation).
       return {};
     }
-    LITERT_ASSIGN_OR_RETURN(auto arena,
-                            device_context_->EnsureSharedActivationArena(
-                                static_cast<size_t>(device_memory_bytes_)));
+    LITERT_ASSIGN_OR_RETURN(
+        auto arena,
+        device_context_->EnsureSharedActivationArena(
+            static_cast<size_t>(device_memory_bytes_), stream_));
+    // Small decode engines bind with their own device_memory_bytes_ so the
+    // idle tail of the shared activation arena can hold borrowed LUT cache
+    // slots safely (arch §4.9).
+    const size_t bind_size =
+        (device_context_->HasLutMoeCaches() &&
+         device_context_->LutMoeBorrowEnabled() && is_small_engine_for_borrow_)
+            ? static_cast<size_t>(device_memory_bytes_)
+            : device_context_->shared_arena_size();
     if (arena.first != bound_arena_ptr_ ||
-        arena.second != bound_arena_version_) {
-      const size_t arena_size = device_context_->shared_arena_size();
+        arena.second != bound_arena_version_ ||
+        bind_size != bound_arena_size_) {
       execution_context_->setDeviceMemoryV2(arena.first,
-                                            static_cast<int64_t>(arena_size));
+                                            static_cast<int64_t>(bind_size));
       bound_arena_ptr_ = arena.first;
-      bound_arena_size_ = arena_size;
+      bound_arena_size_ = bind_size;
       bound_arena_version_ = arena.second;
       bound_arena_bytes_ =
           static_cast<int64_t>(device_context_->shared_arena_size());
@@ -11742,6 +14119,9 @@ class LiteRtDispatchInvocationContextT {
   std::vector<void*> bound_output_ptrs_;
   // This step's input memory, [address, bytes) per input.
   std::vector<std::pair<void*, size_t>> input_ranges_;
+  // How each output shares that memory (StageOutputSharedWithInput), kept
+  // from step to step while the ranges and the output's buffer are the same.
+  litert::nvidia::SharedOutputMemo shared_output_memo_;
   // Outputs that share an input's memory without an engine alias
   // (StageOutputSharedWithInput): the engine's buffer of each and where it
   // is copied after the engine (target null when the output is not staged).
@@ -11769,11 +14149,13 @@ class LiteRtDispatchInvocationContextT {
   // Shared activation arena bookkeeping; negative size means the context owns
   // its activation memory (kSTATIC allocation strategy).
   int64_t device_memory_bytes_ = -1;
+  bool is_small_engine_for_borrow_ = false;
   void* bound_arena_ptr_ = nullptr;
   size_t bound_arena_size_ = 0;
   uint64_t bound_arena_version_ = 0;
   int64_t bound_arena_bytes_ = 0;
   uint64_t invocation_count_ = 0;
+  const char* last_graph_mode_ = "none";
   // UsesProcessArena(): decided once.
   bool process_arena_decided_ = false;
   bool process_arena_ = false;
@@ -11786,6 +14168,12 @@ class LiteRtDispatchInvocationContextT {
   bool slot_group_tried_ = false;
   bool slot_context_counted_ = false;
   cudaEvent_t slot_ready_ = nullptr;
+  // The decode slots handle whose slots are bound in this context
+  // (BindDecodeSlot; read through DecodeSlots()), and the activation memory
+  // the context then has of its own (TakeDecodeSlots).
+  mutable std::mutex decode_slots_mutex_;
+  std::shared_ptr<DecodeSlotsState> decode_slots_;
+  void* decode_slots_arena_ = nullptr;
   // UpdatesStateInPlace: decided, and the states it found.
   bool states_in_place_known_ = false;
   size_t states_in_place_ = 0;
@@ -11892,7 +14280,17 @@ LiteRtStatus DeviceContextCreate(const LiteRtRuntimeContext* runtime_context,
   if (runtime_context == nullptr || device_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  *device_context = new LiteRtDispatchDeviceContextT(runtime_context);
+  auto moe_stream_cfg =
+      litert::nvidia::ParseMoeStreamConfig(runtime_context, options);
+  if (!moe_stream_cfg) {
+    LITERT_LOG(LITERT_ERROR,
+               "NVIDIA dispatch device context creation failed while parsing "
+               "weight streaming options: %s",
+               moe_stream_cfg.Error().Message().c_str());
+    return moe_stream_cfg.Error().Status();
+  }
+  *device_context = new LiteRtDispatchDeviceContextT(
+      runtime_context, std::move(*moe_stream_cfg));
   last_device_context = (*device_context)->serial();
   return kLiteRtStatusOk;
 }
@@ -12115,6 +14513,53 @@ LiteRtStatus InvocationContextSetOptions(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus StartMetricsCollection(
+    LiteRtDispatchInvocationContext invocation_context, int detail_level) {
+  if (invocation_context == nullptr ||
+      invocation_context->device_context() == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  invocation_context->device_context()->StartMoeStreamMetrics(
+      invocation_context, detail_level);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus StopMetricsCollection(
+    LiteRtDispatchInvocationContext invocation_context,
+    LiteRtDispatchMetrics* metrics) {
+  if (invocation_context == nullptr ||
+      invocation_context->device_context() == nullptr || metrics == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto collected = invocation_context->device_context()->StopMoeStreamMetrics(
+      invocation_context);
+  *metrics = collected.release();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus GetNumMetrics(LiteRtDispatchMetrics metrics, int* num_metrics) {
+  if (metrics == nullptr || num_metrics == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *num_metrics = static_cast<int>(metrics->entries.size());
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus GetMetric(LiteRtDispatchMetrics metrics, int metric_index,
+                       LiteRtMetric* metric) {
+  if (metrics == nullptr || metric == nullptr || metric_index < 0 ||
+      static_cast<size_t>(metric_index) >= metrics->entries.size()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *metric = metrics->entries[static_cast<size_t>(metric_index)];
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus DestroyMetrics(LiteRtDispatchMetrics metrics) {
+  delete metrics;
+  return kLiteRtStatusOk;
+}
+
 static const LiteRtDispatchInterface_V1 NvidiaInterface = {
     /*.abi_header=*/{
         .struct_size = sizeof(LiteRtDispatchInterface_V1),
@@ -12141,11 +14586,11 @@ static const LiteRtDispatchInterface_V1 NvidiaInterface = {
     /*.detach_input=*/DetachInput,
     /*.detach_output=*/DetachOutput,
     /*.invoke=*/Invoke,
-    /*.start_metrics_collection=*/nullptr,
-    /*.stop_metrics_collection=*/nullptr,
-    /*.get_num_metrics=*/nullptr,
-    /*.get_metric=*/nullptr,
-    /*.destroy_metrics=*/nullptr,
+    /*.start_metrics_collection=*/StartMetricsCollection,
+    /*.stop_metrics_collection=*/StopMetricsCollection,
+    /*.get_num_metrics=*/GetNumMetrics,
+    /*.get_metric=*/GetMetric,
+    /*.destroy_metrics=*/DestroyMetrics,
     /*.check_runtime_compatibility=*/CheckRuntimeCompatibility,
     /*.invocation_context_set_options=*/InvocationContextSetOptions,
 };
@@ -12756,6 +15201,173 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaRegisterPerLayerTokenTables(
                         static_cast<size_t>(tables->vocab) * sizeof(float));
 }
 
+extern "C" LiteRtStatus LiteRtDispatchNvidiaDecodeSlotsCreate(
+    LiteRtDispatchNvidiaDecodeSlots* slots) {
+  if (slots == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *slots = new (std::nothrow) LiteRtDispatchNvidiaDecodeSlotsT;
+  return *slots != nullptr ? kLiteRtStatusOk
+                           : kLiteRtStatusErrorMemoryAllocationFailure;
+}
+
+extern "C" void LiteRtDispatchNvidiaDecodeSlotsDestroy(
+    LiteRtDispatchNvidiaDecodeSlots slots) {
+  if (slots == nullptr) {
+    return;
+  }
+  if (ArmedDecodeSlot& armed = ThreadArmedDecodeSlot();
+      armed.slots == slots->state) {
+    armed = ArmedDecodeSlot{};
+  }
+  {
+    RelaxedCaptureScope relaxed_capture;
+    DecodeSlotsState& state = *slots->state;
+    // After the step in flight, or the decode context's invocation.
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.destroyed.store(true);
+    state.context = nullptr;
+    LogDecodeSlots(state);
+    state.engines.clear();
+  }
+  delete slots;
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaDecodeSlotsBindNext(
+    LiteRtDispatchNvidiaDecodeSlots slots, int32_t slot) {
+  if (slots == nullptr ||
+      !litert::nvidia::DecodeSlotBindings::ValidSlot(slot)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  {
+    std::lock_guard<std::mutex> lock(slots->state->mutex);
+    slots->state->bindings.Arm(slot);
+  }
+  ThreadArmedDecodeSlot() = ArmedDecodeSlot{slots->state, slot};
+  return kLiteRtStatusOk;
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaDecodeSlotsBound(
+    LiteRtDispatchNvidiaDecodeSlots slots, int32_t slot) {
+  if (slots == nullptr ||
+      !litert::nvidia::DecodeSlotBindings::ValidSlot(slot)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (ArmedDecodeSlot& armed = ThreadArmedDecodeSlot();
+      armed.slots == slots->state && armed.slot == slot) {
+    armed = ArmedDecodeSlot{};
+  }
+  std::lock_guard<std::mutex> lock(slots->state->mutex);
+  const litert::nvidia::DecodeSlotStatus outcome =
+      slots->state->bindings.Outcome(slot);
+  if (!outcome.ok()) {
+    LITERT_LOG(LITERT_WARNING, "NVIDIA dispatch decode slots: %s",
+               outcome.message.c_str());
+  }
+  return outcome.status;
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaDecodeSlotsPrepare(
+    LiteRtDispatchNvidiaDecodeSlots slots, int32_t max_active) {
+  if (slots == nullptr || max_active < 1 ||
+      max_active > litert::nvidia::kMaxDecodeSlots) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  DecodeSlotsState& state = *slots->state;
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.context == nullptr) {
+    LITERT_LOG(LITERT_ERROR,
+               "NVIDIA dispatch decode slots: no slot is bound yet, so the "
+               "decode engine whose batched engines to load is not known");
+    return kLiteRtStatusErrorFailedPrecondition;
+  }
+  state.strict_capture =
+      SlotEngine::SlotsCudaGraphMode() == SlotEngine::GraphCaptureMode::kStrict;
+  if (max_active < 2) {
+    return kLiteRtStatusOk;
+  }
+  // The variable that has the compiler build the batched engines also has
+  // this library ready for contexts invoked from several threads (the
+  // prefills' process arena, the tensor buffer calls beside a CUDA graph
+  // capture): steps of several slots come from several threads.
+  if (DispatchSlots() < max_active) {
+    LITERT_LOG(LITERT_ERROR,
+               "NVIDIA dispatch decode slots of %s: no batched decode engines "
+               "of up to %d slots: LITERT_NVIDIA_DISPATCH_SLOTS is %d in this "
+               "process and must be %d or more",
+               state.function_name.c_str(), max_active, DispatchSlots(),
+               max_active);
+    return kLiteRtStatusErrorNotFound;
+  }
+  if (state.artifact.empty()) {
+    LITERT_LOG(LITERT_ERROR,
+               "NVIDIA dispatch decode slots of %s: the decode engine has no "
+               "AOT artifact, so there are no batched decode engines beside "
+               "it",
+               state.function_name.c_str());
+    return kLiteRtStatusErrorNotFound;
+  }
+  RelaxedCaptureScope relaxed_capture;
+  for (int32_t count = 2; count <= max_active; ++count) {
+    if (state.engines.find(count) != state.engines.end()) {
+      continue;
+    }
+    auto opened = SlotEngine::Open(
+        litert::nvidia::SlotArtifactPath(state.artifact, count), count,
+        /*recover=*/true);
+    if (!opened) {
+      LITERT_LOG(LITERT_ERROR,
+                 "NVIDIA dispatch decode slots of %s: no batched decode "
+                 "engine of %d slots (%s); the compiler builds it with "
+                 "LITERT_NVIDIA_DISPATCH_SLOTS at %d or more",
+                 state.function_name.c_str(), count,
+                 opened.Error().Message().c_str(), count);
+      return opened.Error().Status();
+    }
+    state.engines[count] = std::move(*opened);
+  }
+  return kLiteRtStatusOk;
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaDecodeSlotsStep(
+    LiteRtDispatchNvidiaDecodeSlots slots, const int32_t* slot_ids,
+    int32_t count) {
+  // As an invocation: after the work that nobody has waited for.
+  LITERT_RETURN_IF_ERROR(JoinPendingWork());
+  if (slots == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  DecodeSlotsState& state = *slots->state;
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (const litert::nvidia::DecodeSlotStatus checked =
+          state.bindings.CheckStep(slot_ids, count);
+      !checked.ok()) {
+    LITERT_LOG(LITERT_ERROR, "NVIDIA dispatch decode slots: no step: %s",
+               checked.message.c_str());
+    return checked.status;
+  }
+  if (state.context == nullptr) {
+    LITERT_LOG(LITERT_ERROR,
+               "NVIDIA dispatch decode slots: no step: the decode engine of "
+               "the slots is gone");
+    return kLiteRtStatusErrorFailedPrecondition;
+  }
+  std::array<const litert::nvidia::DecodeSlotBinding*,
+             litert::nvidia::kMaxDecodeSlots>
+      steps = {};
+  for (int32_t i = 0; i < count; ++i) {
+    steps[i] = state.bindings.binding(slot_ids[i]);
+  }
+  auto stepped = state.context->StepDecodeSlots(state, steps.data(), count);
+  if (!stepped) {
+    LITERT_LOG(LITERT_ERROR,
+               "NVIDIA dispatch decode slots: a step of %d slots failed: %s",
+               count, stepped.Error().Message().c_str());
+    return stepped.Error().Status();
+  }
+  return kLiteRtStatusOk;
+}
+
 extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
     LiteRtDispatchInterfaceId interface_id,
     LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
@@ -12773,3 +15385,21 @@ extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
   }
   return kLiteRtStatusErrorUnsupported;
 }
+
+namespace litert::nvidia {
+
+void SetMoeStreamServerPausedForTest(
+    LiteRtDispatchDeviceContextT* device_context, bool paused) {
+  if (device_context == nullptr) return;
+  if (auto session = device_context->moe_stream_session()) {
+    session->PauseServerForTest(paused);
+  }
+}
+
+std::shared_ptr<MoeStreamSession> GetMoeStreamSessionForTest(
+    LiteRtDispatchDeviceContextT* device_context) {
+  if (device_context == nullptr) return nullptr;
+  return device_context->moe_stream_session();
+}
+
+}  // namespace litert::nvidia

@@ -15,7 +15,7 @@
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("//litert/build_common:litert_build_defs.bzl", "litert_dynamic_lib")
+load("//litert/build_common:litert_build_defs.bzl", "if_google", "litert_dynamic_lib")
 load("//third_party/nvidia_cuda:build_defs.bzl", "cuda_library")
 
 package(
@@ -470,7 +470,9 @@ cc_library(
     hdrs = ["lut_linear_plugin.h"],
     tags = ["manual"],
     deps = [
+        ":lut_moe_plugin_fields",
         "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
@@ -483,7 +485,11 @@ cc_library(
     hdrs = ["lut_moe_plugin.h"],
     tags = ["manual"],
     deps = [
+        ":lut_moe_plugin_fields",
         "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:moe_cache_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
@@ -1281,6 +1287,41 @@ cc_test(
     ],
 )
 
+# Dense odml.sdpa_transposed with a float query over INT8 per-tensor KV caches:
+# pure host predicates over the graph and kernel shapes, without TensorRT.
+cc_library(
+    name = "int8_cache_sdpa",
+    hdrs = ["int8_cache_sdpa.h"],
+    deps = [
+        ":cache_extension",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "int8_cache_sdpa_test",
+    srcs = ["int8_cache_sdpa_test.cc"],
+    deps = [
+        ":cache_extension",
+        ":int8_cache_sdpa",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
 # Pure-host contract for carved (odml.factorized_mlp) and exported
 # (odml.blocked_ffw, odml.block_ffw) factorized-MLP composites, without
 # TensorRT or CUDA.
@@ -1438,6 +1479,7 @@ cc_library(
         ":moe_ext_encoding",
         ":moe_placement",
         ":moe_scale_blocks",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@local_cuda//:cuda_headers",
@@ -1462,8 +1504,15 @@ cc_test(
     }),
     deps = [
         ":moe_plugin",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/dispatch:moe_stream_session_cuda",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:fake_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -1486,7 +1535,16 @@ cc_test(
     }),
     deps = [
         ":moe_plugin",
+        ":windowed_moe_op",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
         "@com_google_googletest//:gtest_main",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
     ],
@@ -1861,6 +1919,22 @@ cc_test(
     ],
 )
 
+# What a compilation's weight store needs of the process, and what the plugin
+# reports when a graph with "moe" ops is partitioned without it.
+cc_library(
+    name = "weight_store_policy",
+    hdrs = ["weight_store_policy.h"],
+)
+
+cc_test(
+    name = "weight_store_policy_test",
+    srcs = ["weight_store_policy_test.cc"],
+    deps = [
+        ":weight_store_policy",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The "diffusion" partition policy: what the plugin decides differently for
 # the graphs of an image generation model. Free of TensorRT.
 cc_library(
@@ -1917,6 +1991,22 @@ cc_test(
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
         "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Where a windowed router is anchored ahead of the trunk between it and its
+# MoE layer: a plan over the layer graph, without TensorRT types.
+cc_library(
+    name = "windowed_router_anchor",
+    hdrs = ["windowed_router_anchor.h"],
+)
+
+cc_test(
+    name = "windowed_router_anchor_test",
+    srcs = ["windowed_router_anchor_test.cc"],
+    deps = [
+        ":windowed_router_anchor",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -2270,9 +2360,12 @@ cc_library(
         "blockwise_int8_fc_lowering.inc",
         "float_prefill_attention_lowering.inc",
         "hc_inject_norm_lowering.inc",
+        "lut_moe_plugin_lowering.inc",
         "moe_ext_lowering.inc",
+        "nemochonk_ops_lowering.inc",
         "rotated_linear_lowering.inc",
         "scaled_dot_product_attention_lowering.inc",
+        "windowed_moe_lowering.inc",
     ],
     deps = [
         ":argmax_head",
@@ -2285,6 +2378,7 @@ cc_library(
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
         ":diffusion_lowering",
+        ":dsa_plugin",
         ":element_scatter",
         ":factorized_mlp_form",
         ":float_fused_attention",
@@ -2293,16 +2387,24 @@ cc_library(
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
         ":gated_delta_row_states",
+        ":gdp3_plugin",
         ":grouped_batch_matmul",
         ":grouped_prefill_attention",
         ":hc_inject_norm_match",
         ":hyper_connection_plugin",
+        ":int8_cache_sdpa",
         ":int8_cache_write_plugin",
         ":int8_swiglu_match",
         ":kronecker_rotation_plugin",
         ":kv_row_cast",
         ":logits_rows",
         ":lut_linear_plugin",
+        ":lut_moe_plugin",
+        ":lut_moe_plugin_fields",
+        ":lut_moe_plugin_op",
+        ":mamba2_lowering",
+        ":mamba2_match",
+        ":mamba2_plugin",
         ":moe_ext_op",
         ":moe_input_rotation",
         ":moe_plugin",
@@ -2325,6 +2427,10 @@ cc_library(
         ":state_readers",
         ":subbyte_gemv_plugin",
         ":weight_store_builder",
+        ":wide_residual_plugin",
+        ":windowed_moe_op",
+        ":windowed_moe_plugin",
+        ":windowed_router_anchor",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
@@ -2343,7 +2449,12 @@ cc_library(
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_lowering",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_plugin",
+        "//litert/vendors/nvidia/trtllm:clamped_relu_square",
+        "//litert/vendors/nvidia/trtllm:dsa_kernels",
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_kernels",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:mamba2_block_params",
         "//litert/vendors/nvidia/trtllm:qsa_kernels",
         "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
         "//litert/vendors/nvidia/trtllm:rotated_linear_gemm_reference",
@@ -2514,6 +2625,7 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":int8_cache_sdpa",
         ":moe_plugin",
         ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
@@ -2586,10 +2698,16 @@ cc_test(
     # the rollback the switch keeps (read once per process, hence a target).
     # The define gives the test its expectation; a filter that selects no
     # test fails.
-    args = [
-        "--gtest_fail_if_no_test_selected",
-        "--gtest_filter=TensorRtGraphBuilderTest.CudaGemmReadsThePrefillPositions",
-    ],
+    args = if_google(
+        [
+            "--gunit_fail_if_no_test_selected",
+            "--gunit_filter=TensorRtGraphBuilderTest.CudaGemmReadsThePrefillPositions",
+        ],
+        [
+            "--gtest_fail_if_no_test_selected",
+            "--gtest_filter=TensorRtGraphBuilderTest.CudaGemmReadsThePrefillPositions",
+        ],
+    ),
     env = {
         "LITERT_NVIDIA_GEMM_INT8_REAL_ROWS": "0",
         "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
@@ -2609,6 +2727,7 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":int8_cache_sdpa",
         ":moe_plugin",
         ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
@@ -2719,6 +2838,168 @@ cc_test(
     ],
 )
 
+# TFLite's ROUND as nvinfer1::UnaryOperation::kROUND: what the builder and the
+# partition policy take of it (host cases), and its values in an engine (GPU
+# cases). Like every binary that links the TensorRT-RTX loader, it starts only
+# where libtensorrt_rtx.so is; tfl_round_lowering_host_test below runs the
+# host cases anywhere.
+cc_test(
+    name = "tfl_round_lowering_test",
+    srcs = ["tfl_round_lowering_test.cc"],
+    # As for compiler_plugin_test: naming the entry point makes the Windows
+    # linker load the plugin's object from its static library.
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":compiler_plugin",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The plugin's source without the TensorRT-RTX loader, for a test that
+# provides TensorRT's entry points itself. Keep its deps those of
+# :compiler_plugin, less tensorrt_rtx_stub.
+cc_library(
+    name = "compiler_plugin_without_tensorrt_stub",
+    testonly = True,
+    srcs = ["compiler_plugin.cc"],
+    hdrs = ["//litert/vendors/c:litert_compiler_plugin.h"],
+    local_defines = select({
+        "//litert:windows": ["LITERT_COMPILE_LIBRARY"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:private"],
+    deps = [
+        ":cache_extension",
+        ":hat_weights",
+        ":moe_ext_op",
+        ":partition_filter",
+        ":patch_embedding",
+        ":product_groups",
+        ":region_source",
+        ":vision_pooling_ops",
+        ":argmax_head",
+        ":aux_stream_policy",
+        ":decomposition_source",
+        ":diffusion_lowering",
+        ":lut_moe_plugin_op",
+        ":qsa_position_preamble",
+        ":shared_kv_heads_match",
+        ":state_readers",
+        ":tensorrt_graph_builder",
+        ":tracked_ops_log",
+        ":weight_holder_calibration",
+        ":weight_store_builder",
+        ":weight_store_policy",
+        ":windowed_moe_op",
+        ":windowed_router_anchor",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+        # Needed at dlopen time (flatbuffers::ClassicLocale).
+        "@flatbuffers",  # keep
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "//litert/c:litert_builder_header",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_logging_helper_with_compiler_context",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/cc:litert_element_type",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_c_types_printing",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core:filesystem",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:cuda_vmm",
+        "//litert/vendors/nvidia:memory_profile",
+        "//litert/vendors/nvidia:tensorrt_runtime",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/experimental/megakernel:megakernel_lowering",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+# The host cases of tfl_round_lowering_test.cc, in a binary that starts
+# without libtensorrt_rtx.so and without a GPU: under the define the test
+# provides TensorRT's entry points, of which only the plugin registry and the
+# version queries answer.
+cc_test(
+    name = "tfl_round_lowering_host_test",
+    srcs = ["tfl_round_lowering_test.cc"],
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
+    local_defines = ["LITERT_NVIDIA_TEST_WITHOUT_TENSORRT"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":compiler_plugin_without_tensorrt_stub",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/nvidia:windows_compat",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
 litert_dynamic_lib(
     name = "compiler_plugin",
     srcs = ["compiler_plugin.cc"],
@@ -2755,9 +3036,11 @@ litert_dynamic_lib(
         ":decomposition_source",
         ":diffusion_lowering",
         ":hat_weights",
+        ":moe_ext_op",
         ":partition_filter",
         ":patch_embedding",
         ":product_groups",
+        ":lut_moe_plugin_op",
         ":qsa_position_preamble",
         ":region_source",
         ":shared_kv_heads_match",
@@ -2767,6 +3050,9 @@ litert_dynamic_lib(
         ":vision_pooling_ops",
         ":weight_holder_calibration",
         ":weight_store_builder",
+        ":weight_store_policy",
+        ":windowed_moe_op",
+        ":windowed_router_anchor",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings:string_view",
@@ -2778,8 +3064,10 @@ litert_dynamic_lib(
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_compiler_context",
+        "//litert/c/internal:litert_weight_stream_sources",
         "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
@@ -3399,3 +3687,746 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+# Pure-host matcher and validator for odml.windowed_router_select and
+# odml.windowed_moe (custom and composite forms), zero TensorRT or CUDA deps.
+cc_library(
+    name = "windowed_moe_op",
+    hdrs = ["windowed_moe_op.h"],
+    deps = [
+        ":moe_ext_encoding",
+        ":moe_scale_blocks",
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+    ],
+)
+
+cc_test(
+    name = "windowed_moe_op_test",
+    srcs = ["windowed_moe_op_test.cc"],
+    deps = [
+        ":windowed_moe_op",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# TensorRT-RTX IPluginV3 plugins for sliding-window lookahead MoE.
+cc_library(
+    name = "windowed_moe_plugin",
+    srcs = ["windowed_moe_plugin.cc"],
+    hdrs = ["windowed_moe_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        # copybara:uncomment "//third_party/gpus/cuda:nvtx_headers",
+        "//litert/c:litert_common",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//litert/vendors/nvidia/trtllm:windowed_moe",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+    ],
+    alwayslink = 1,
+)
+
+# Serialization and schema validation tests: no GPU or TensorRT .so required.
+cc_test(
+    name = "windowed_moe_plugin_serialization_test",
+    srcs = ["windowed_moe_plugin_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":windowed_moe_plugin",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+# Header-only TensorRT-RTX addPluginV3 compatibility helper (avoids pulling
+# gemma4_head_kernels_cuda into standalone plugin tests).
+cc_library(
+    name = "tensorrt_rtx_plugin_compat",
+    hdrs = ["tensorrt_rtx_plugin_compat.h"],
+    tags = ["manual"],
+    deps = [
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "windowed_moe_plugin_test",
+    srcs = ["windowed_moe_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":tensorrt_rtx_plugin_compat",
+        ":windowed_moe_plugin",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia/dispatch:moe_stream_session_cuda",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:fake_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_moe_reference",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_router",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "windowed_moe_graph_test",
+    srcs = ["windowed_moe_graph_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":tensorrt_graph_builder",
+        ":windowed_moe_op",
+        ":windowed_moe_plugin",
+        ":windowed_router_anchor",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_expected",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/dispatch:moe_stream_session_cuda",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:fake_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_moe_reference",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_router",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# BEGIN SMOE LANE 2
+cc_library(
+    name = "lut_moe_plugin_fields",
+    hdrs = ["lut_moe_plugin_fields.h"],
+    deps = ["//litert/vendors/nvidia/trtllm:lut_linear_formats"],
+)
+
+cc_test(
+    name = "lut_moe_plugin_host_test",
+    srcs = ["lut_moe_plugin_host_test.cc"],
+    deps = [
+        ":lut_moe_plugin_fields",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "lut_linear_plugin_host_test",
+    srcs = ["lut_linear_plugin_host_test.cc"],
+    deps = [
+        ":lut_moe_plugin_fields",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "lut_moe_plugin_test",
+    srcs = ["lut_moe_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":lut_moe_plugin",
+        ":lut_moe_plugin_fields",
+        ":subbyte_gemv_plugin",  # TensorRT-RTX addPluginV3 compatibility header.
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:moe_cache_class_lru",
+        "//litert/vendors/nvidia/trtllm:moe_cache_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_cache_test_service",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Shared by the compiler and its host-only validation tests. No TensorRT or
+# CUDA runtime dependency, including at static initialization.
+cc_library(
+    name = "lut_moe_plugin_op",
+    hdrs = ["lut_moe_plugin_op.h"],
+    deps = [
+        ":lut_moe_plugin_fields",
+        ":windowed_moe_op",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:lut_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+    ],
+)
+
+cc_library(
+    name = "lut_moe_plugin_test_graph",
+    testonly = 1,
+    hdrs = ["lut_moe_plugin_test_graph.h"],
+    tags = ["manual"],
+    deps = [
+        ":windowed_moe_op",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:windows_compat",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:lut_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+    ],
+)
+
+cc_test(
+    name = "lut_moe_plugin_lowering_host_test",
+    srcs = ["lut_moe_plugin_lowering_host_test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":lut_moe_plugin_op",
+        ":lut_moe_plugin_test_graph",
+        ":windowed_moe_op",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "lut_moe_plugin_graph_test",
+    srcs = ["lut_moe_plugin_graph_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":lut_moe_plugin",
+        ":lut_moe_plugin_fields",
+        ":lut_moe_plugin_op",
+        ":lut_moe_plugin_test_graph",
+        ":tensorrt_graph_builder",
+        ":windowed_moe_op",
+        ":windowed_router_anchor",
+        "//litert/vendors/nvidia/trtllm:moe_cache_gpu_test_util",
+        "//litert/vendors/nvidia/trtllm:moe_cache_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+# END SMOE LANE 2
+
+# BEGIN impl-1
+# What the plugin of odml.gdp3_block decides on the host: its fields, its
+# types and the launch it resolves from its tensors. Header only, so its host
+# test links neither TensorRT nor a CUDA archive.
+cc_library(
+    name = "gdp3_plugin_headers",
+    hdrs = [
+        "gdp3_plugin.h",
+        "plugin_fields.h",
+    ],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_headers",
+        "@local_cuda//:cuda_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "gdp3_plugin",
+    srcs = ["gdp3_plugin.cc"],
+    hdrs = ["gdp3_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        ":gdp3_plugin_headers",
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "gdp3_plugin_host_test",
+    srcs = ["gdp3_plugin_host_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gdp3_plugin_headers",
+        ":wide_residual_plugin_headers",
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_headers",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "gdp3_plugin_test",
+    srcs = ["gdp3_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gdp3_plugin",
+        ":gdp3_plugin_headers",
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:gdp3_reference",
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_kernels",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# What the plugins of odml.wide_residual_read and odml.wide_residual_write
+# decide on the host. Header only; gdp3_plugin_host_test covers it.
+cc_library(
+    name = "wide_residual_plugin_headers",
+    hdrs = [
+        "plugin_fields.h",
+        "wide_residual_plugin.h",
+    ],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_headers",
+        "@local_cuda//:cuda_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "wide_residual_plugin",
+    srcs = ["wide_residual_plugin.cc"],
+    hdrs = ["wide_residual_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        ":wide_residual_plugin_headers",
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+# The wide residual plugins and the layers of odml.clamped_relu_square in
+# single-layer engines.
+cc_test(
+    name = "wide_residual_plugin_test",
+    srcs = ["wide_residual_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":subbyte_gemv_plugin",
+        ":wide_residual_plugin",
+        ":wide_residual_plugin_headers",
+        "//litert/vendors/nvidia/trtllm:clamped_relu_square",
+        "//litert/vendors/nvidia/trtllm:gdp3_wide_residual_kernels",
+        "//litert/vendors/nvidia/trtllm:wide_residual_reference",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+# END impl-1
+
+# BEGIN impl-2
+cc_library(
+    name = "dsa_plugin_headers",
+    hdrs = [
+        "dsa_plugin.h",
+        "plugin_fields.h",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:dsa_headers",
+        "@local_cuda//:cuda_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "dsa_plugin",
+    srcs = ["dsa_plugin.cc"],
+    hdrs = ["dsa_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        ":dsa_plugin_headers",
+        "//litert/vendors/nvidia/trtllm:dsa_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "dsa_plugin_host_test",
+    srcs = ["dsa_plugin_host_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dsa_plugin_headers",
+        "//litert/vendors/nvidia/trtllm:dsa_headers",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "dsa_plugin_test",
+    srcs = ["dsa_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dsa_plugin",
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:dsa_kernels",
+        "//litert/vendors/nvidia/trtllm:dsa_reference",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+# END impl-2
+
+cc_library(
+    name = "mamba2_plugin_fields",
+    hdrs = ["mamba2_plugin_fields.h"],
+    deps = ["//litert/vendors/nvidia/trtllm:mamba2_block_params"],
+)
+
+cc_test(
+    name = "mamba2_plugin_host_test",
+    srcs = ["mamba2_plugin_host_test.cc"],
+    deps = [
+        ":mamba2_plugin_fields",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "mamba2_plugin",
+    srcs = ["mamba2_plugin.cc"],
+    hdrs = ["mamba2_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        ":mamba2_plugin_fields",
+        "//litert/vendors/nvidia/trtllm:mamba2_block",
+        "//litert/vendors/nvidia/trtllm:mamba2_block_params",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "mamba2_plugin_test",
+    srcs = ["mamba2_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":mamba2_plugin",
+        ":subbyte_gemv_plugin",  # TensorRT-RTX addPluginV3 compatibility header.
+        "//litert/vendors/nvidia/trtllm:mamba2_block_params",
+        "//litert/vendors/nvidia/trtllm:mamba2_reference",
+        "//litert/vendors/nvidia/trtllm:slot_test_util",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_library(
+    name = "mamba2_match",
+    hdrs = ["mamba2_match.h"],
+    deps = [
+        ":mamba2_plugin_fields",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+        "//litert/vendors/nvidia/trtllm:mamba2_block_params",
+    ],
+)
+
+# Embed the tiny exported mixers in both the host and standalone GPU tests.
+cc_library(
+    name = "mamba2_testdata",
+    testonly = True,
+    hdrs = ["mamba2_testdata.h"],
+    textual_hdrs = glob(["mamba2_testdata/*.inc"]),
+    deps = [
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "mamba2_match_host_test",
+    srcs = ["mamba2_match_host_test.cc"],
+    # Hashes the embedded files with OpenSSL, which the open source build does
+    # not have.
+    tags = ["no_oss"],
+    deps = [
+        ":mamba2_match",
+        ":mamba2_testdata",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia/trtllm:mamba2_block_params",
+        "//litert/vendors/nvidia/trtllm:mamba2_reference",
+        "//third_party/openssl:crypto",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The host harness compiles the same lowering fragments as the device test,
+# but must not link the static TensorRT plugin registration objects.
+[
+    cc_library(
+        name = "mamba2_lowering" + suffix,
+        testonly = bool(suffix),
+        hdrs = ["mamba2_lowering.h"] + headers,
+        tags = ["manual"],
+        textual_hdrs = [
+            "mamba2_lowering.inc",
+            "nemotron_lowering.inc",
+        ],
+        deps = [
+            ":mamba2_match",
+            "//litert/c:litert_common",
+            "//litert/c:litert_model_types",
+            "//litert/c:litert_op_code",
+            "//litert/cc:litert_element_type",
+            "//litert/cc:litert_expected",
+            "//litert/cc:litert_macros",
+            "//litert/compiler/cc:litert_model",
+            "//litert/compiler/cc:litert_op_options",
+            "//litert/vendors/nvidia/trtllm:mamba2_block_params",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        ] + extra_deps,
+    )
+    for suffix, headers, extra_deps in [
+        (
+            "",
+            [],
+            [
+                ":mamba2_plugin",
+                ":subbyte_gemv_plugin",
+            ],
+        ),
+        (
+            "_host",
+            [
+                "mamba2_plugin.h",
+                "tensorrt_rtx_plugin_compat.h",
+            ],
+            [],
+        ),
+    ]
+]
+
+[
+    cc_test(
+        name = "nemotron_graph" + suffix + "_test",
+        srcs = ["nemotron_graph_test.cc"],
+        local_defines = ["NEMOTRON_GRAPH_HOST_ONLY=1"] if suffix else [],
+        tags = [] if suffix else [
+            "exclusive",
+            "manual",
+            "requires-gpu",
+        ],
+        target_compatible_with = select({
+            "//litert:linux_x86_64": [],
+            "//litert:windows": [],
+            "//litert:linux_aarch64": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = [
+            ":mamba2_lowering" + suffix,
+            ":mamba2_match",
+            ":mamba2_testdata",
+            "//litert/c:litert_common",
+            "//litert/c:litert_model_types",
+            "//litert/c:litert_op_code",
+            "//litert/c/internal:litert_compiler_context",
+            "//litert/cc:litert_buffer_ref",
+            "//litert/cc:litert_element_type",
+            "//litert/cc:litert_expected",
+            "//litert/cc:litert_macros",
+            "//litert/compiler/cc:litert_model",
+            "//litert/compiler/cc:litert_op_options",
+            "//litert/core/model",
+            "//litert/vendors/nvidia/trtllm:mamba2_block_params",
+            "//tflite/schema:schema_fbs",
+            "@com_google_absl//absl/types:span",
+            "@com_google_googletest//:gtest_main",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        ] + ([] if suffix else [
+            ":mamba2_plugin",
+            "@com_google_absl//absl/flags:flag",
+            "@local_cuda//:cuda_headers",
+            "@local_cuda//:cuda_runtime",
+            "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+            "//litert/vendors/nvidia/trtllm:mamba2_reference",
+            "//litert/vendors/nvidia/trtllm:slot_test_util",
+        ]),
+    )
+    for suffix in [
+        "",
+        "_host",
+    ]
+]

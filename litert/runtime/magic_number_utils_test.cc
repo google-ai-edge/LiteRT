@@ -45,6 +45,10 @@
 #include "litert/test/matchers.h"
 #include "tflite/converter/schema/schema_generated.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 using ::testing::litert::IsError;
@@ -784,6 +788,76 @@ TEST_F(MagicNumberUtilsTest, ReplaceMagicNumbersIfAny_TargetOverflows) {
   EXPECT_THAT(ReplaceMagicNumbersIfAny(env_, *model_),
               IsError(kLiteRtStatusErrorInvalidArgument));
 }
+
+#ifdef _WIN32
+// A runtime can map the model file read-only on Windows, so that the size of
+// the file is not charged when it is mapped. The pass makes the pages that it
+// writes to copy-on-write. A write to any other page faults here.
+TEST(MagicNumberUtilsFileViewTest, ReplacesMagicNumbersInAReadOnlyFileView) {
+  const std::string path = testing::GetTestFilePath(kTestModelPath);
+  HANDLE file =
+      CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(file, INVALID_HANDLE_VALUE);
+  LARGE_INTEGER file_size{};
+  ASSERT_TRUE(GetFileSizeEx(file, &file_size));
+  const size_t size = static_cast<size_t>(file_size.QuadPart);
+  HANDLE section =
+      CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  ASSERT_NE(section, nullptr);
+  const uint8_t* view = static_cast<const uint8_t*>(
+      MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0));
+  ASSERT_NE(view, nullptr);
+  const std::vector<uint8_t> in_file(view, view + size);
+
+  {
+    auto model = LoadModelFromBuffer(BufferRef<uint8_t>(view, size));
+    ASSERT_TRUE(model);
+    LiteRtEnvironmentT env;
+    MagicNumberConfigs configs({
+        {kContextMagicNumber, 8192, nullptr},
+        {kPrefillMagicNumber, 4096, "prefill"},
+        {kDecodeBatchMagicNumber, 10, "decode"},
+    });
+    configs.AddTo(env);
+    EXPECT_THAT(ReplaceMagicNumbersIfAny(env, **model), IsOkAndHolds(3206));
+  }
+
+  // The pages that the pass asked for are private copies, and they hold every
+  // replaced value. Every other page is still the file's, and still
+  // read-only.
+  constexpr size_t kPage = 4096;
+  size_t private_pages = 0;
+  size_t changed_pages = 0;
+  for (size_t at = 0; at < size; at += kPage) {
+    MEMORY_BASIC_INFORMATION region{};
+    ASSERT_EQ(VirtualQuery(view + at, &region, sizeof(region)), sizeof(region));
+    const size_t length = size - at < kPage ? size - at : kPage;
+    const bool changed = memcmp(view + at, in_file.data() + at, length) != 0;
+    if (region.Protect == PAGE_READWRITE) {
+      ++private_pages;
+    } else {
+      EXPECT_EQ(region.Protect, PAGE_READONLY) << "page at " << at;
+      EXPECT_FALSE(changed) << "page at " << at;
+    }
+    if (changed) ++changed_pages;
+  }
+  EXPECT_GT(changed_pages, 0);
+  EXPECT_LT(private_pages * 10, size / kPage)
+      << "more than the pages that the pass asked for are private copies";
+
+  std::vector<uint8_t> on_disk(size);
+  DWORD read = 0;
+  ASSERT_TRUE(
+      ReadFile(file, on_disk.data(), static_cast<DWORD>(size), &read, nullptr));
+  ASSERT_EQ(read, size);
+  EXPECT_TRUE(on_disk == in_file) << "the model file was written to";
+
+  UnmapViewOfFile(view);
+  CloseHandle(section);
+  CloseHandle(file);
+}
+#endif  // _WIN32
 
 TEST(GetMagicNumberReplacementsTest, MatchesPrefix) {
   MagicNumberConfigs configs({

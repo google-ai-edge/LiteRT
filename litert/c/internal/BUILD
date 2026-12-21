@@ -80,6 +80,12 @@ cc_test(
 )
 
 cc_library(
+    name = "litert_weight_stream_sources",
+    hdrs = ["litert_weight_stream_sources.h"],
+    deps = [":litert_abi_header"],
+)
+
+cc_library(
     name = "litert_options_helper",
     hdrs = ["litert_options_helper.h"],
     deps = [

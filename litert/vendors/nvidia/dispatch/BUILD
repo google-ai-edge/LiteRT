@@ -66,6 +66,13 @@ cc_library(
 )
 
 cc_library(
+    name = "decode_slots_c_api",
+    hdrs = ["decode_slots_c_api.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//litert/c:litert_common"],
+)
+
+cc_library(
     name = "dispatch_profiler",
     srcs = ["dispatch_profiler.cc"],
     hdrs = ["dispatch_profiler.h"],
@@ -135,11 +142,13 @@ cc_library(
     }),
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cuda_vmm",
         "//litert/vendors/nvidia:tensorrt_features",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -178,6 +187,7 @@ cc_test(
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cuda_vmm",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia/compiler:compiler_plugin",
         "//litert/vendors/nvidia/compiler:weight_holder_calibration",
         "//tflite/schema:schema_fbs",
@@ -393,6 +403,7 @@ litert_dispatch_api(
     srcs = ["dispatch_api.cc"],
     hdrs = [
         "cuda_buffer_host_cache.h",
+        "decode_slot_bindings.h",
         "draft_chain.h",
         "dump_outputs_spec.h",
         "fused_topk_registry.h",
@@ -437,11 +448,16 @@ litert_dispatch_api(
     deps = [
         ":aot_artifact",
         ":capture_fallback",
+        ":decode_slots_c_api",
         ":deferred_run_c_api",
         ":dispatch_profiler",
         ":greedy_sampler_c_api",
         ":greedy_sampler_kernel",
         ":mask_fill_kernel",
+        ":moe_stream_budget",
+        ":moe_stream_cache",
+        ":moe_stream_options",
+        ":moe_stream_session_cuda",
         ":runtime_cache",
         ":step_feed_kernel",
         ":step_sample_kernel",
@@ -480,15 +496,20 @@ litert_dispatch_api(
         "//litert/vendors/nvidia:memory_profile",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:tensorrt_runtime",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:argmax_plugin",
         "//litert/vendors/nvidia/compiler:cache_update_plugin",
         "//litert/vendors/nvidia/compiler:decode_attention_plugin",
+        "//litert/vendors/nvidia/compiler:dsa_plugin",
         "//litert/vendors/nvidia/compiler:gated_delta_plugin",
+        "//litert/vendors/nvidia/compiler:gdp3_plugin",
         "//litert/vendors/nvidia/compiler:hyper_connection_plugin",
         "//litert/vendors/nvidia/compiler:int8_cache_write_plugin",
         "//litert/vendors/nvidia/compiler:lut_linear_plugin",
         "//litert/vendors/nvidia/compiler:lut_moe_plugin",
+        "//litert/vendors/nvidia/compiler:lut_moe_plugin_fields",
+        "//litert/vendors/nvidia/compiler:mamba2_plugin",
         "//litert/vendors/nvidia/compiler:moe_plugin",
         "//litert/vendors/nvidia/compiler:ple_tail_plugin",
         "//litert/vendors/nvidia/compiler:qkv_norm_rope_plugin",
@@ -498,9 +519,19 @@ litert_dispatch_api(
         "//litert/vendors/nvidia/compiler:rotated_linear_gemm_group_plugin",
         "//litert/vendors/nvidia/compiler:slot_plugins",
         "//litert/vendors/nvidia/compiler:subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/compiler:wide_residual_plugin",
+        "//litert/vendors/nvidia/compiler:windowed_moe_plugin",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_plugin",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader/streaming:async_expert_bank_reader",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:stream_metrics",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+        "@com_google_absl//absl/numeric:int128",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
@@ -527,6 +558,22 @@ cc_test(
     ],
     deps = [
         "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Which buffers can be a decode slot, what the slots are bound to and which
+# slots a step may name (decode_slots_c_api.h): needs no GPU.
+cc_test(
+    name = "decode_slot_bindings_test",
+    srcs = [
+        "cuda_buffer_host_cache.h",
+        "decode_slot_bindings.h",
+        "decode_slot_bindings_test.cc",
+        "in_place_state.h",
+    ],
+    deps = [
+        "//litert/c:litert_common",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -849,6 +896,7 @@ cc_test(
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:quant_attention_test_graph",
         "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",
@@ -896,6 +944,19 @@ cc_test(
     ],
 )
 
+# For the GPU tests: a driver that refuses page-locked memory when a test says
+# so (CudaPageLockCallForTest of upload_buffer.h).
+cc_library(
+    name = "page_lock_test_answers",
+    testonly = True,
+    hdrs = ["page_lock_test_answers.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia:upload_buffer",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
 cc_test(
     name = "zero_copy_upload_dispatch_test",
     srcs = ["zero_copy_upload_dispatch_test.cc"],
@@ -913,6 +974,7 @@ cc_test(
     deps = [
         ":dispatch_api",
         ":greedy_sampler_c_api",
+        ":page_lock_test_answers",
         ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
@@ -924,6 +986,7 @@ cc_test(
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
@@ -1150,6 +1213,7 @@ cc_test(
     deps = [
         ":dispatch_api",
         ":greedy_sampler_c_api",
+        ":page_lock_test_answers",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
@@ -1158,6 +1222,7 @@ cc_test(
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
@@ -1225,6 +1290,7 @@ cc_test(
     }),
     deps = [
         ":dispatch_api",
+        ":page_lock_test_answers",
         ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
@@ -1234,10 +1300,53 @@ cc_test(
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# The decode slots a runtime steps (decode_slots_c_api.h), on a device: a
+# slot's step in the decode engine and in the batched engines of 2 to 4 slots
+# against the decode engine's own invocation.
+cc_test(
+    name = "decode_slots_c_api_test",
+    srcs = ["decode_slots_c_api_test.cc"],
+    env = {
+        "LITERT_NVIDIA_DISPATCH_SLOTS": "4",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":decode_slots_c_api",
+        ":dispatch_api",
+        ":tensor_buffer_copy_c_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia/compiler:subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
     ],
 )
 
@@ -1337,6 +1446,421 @@ cc_test(
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The trace of a streaming MoE session: its events, kept in memory and written
+# as Chrome Trace Event JSON (pure host; no CUDA dependency).
+cc_library(
+    name = "moe_stream_trace",
+    srcs = ["moe_stream_trace.cc"],
+    hdrs = ["moe_stream_trace.h"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+    ],
+)
+
+cc_test(
+    name = "moe_stream_trace_test",
+    srcs = ["moe_stream_trace_test.cc"],
+    deps = [
+        ":moe_stream_trace",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "@com_github_nlohmann_json//:json",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "moe_stream_budget",
+    hdrs = ["moe_stream_budget.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "@com_google_absl//absl/numeric:int128",
+    ],
+)
+
+cc_test(
+    name = "moe_stream_budget_test",
+    srcs = ["moe_stream_budget_test.cc"],
+    deps = [
+        ":moe_stream_budget",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Header-only target for MoeStreamSession so pure-host consumers like
+# moe_stream_options do not pull a duplicate non-CUDA moe_stream_session.o
+# into CUDA-linked binaries (dispatch_api).
+cc_library(
+    name = "moe_stream_session_headers",
+    hdrs = [
+        "moe_stream_cache.h",
+        "moe_stream_session.h",
+    ],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:memory_availability",
+        "//third_party/odml/litert/weight_loader/streaming:window_slot_table",
+    ],
+)
+
+# Host service linked into both backend variants of the session.
+cc_library(
+    name = "moe_stream_cache",
+    srcs = ["moe_stream_cache.cc"],
+    hdrs = ["moe_stream_cache.h"],
+    deps = [
+        ":moe_stream_budget",
+        ":moe_stream_session_headers",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:moe_cache_class_lru",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:async_expert_bank_reader",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:io_uring_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:memory_availability",
+        "//third_party/odml/litert/weight_loader/streaming:overlapped_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:pinned_io_ring",
+    ],
+)
+
+cc_library(
+    name = "moe_stream_cache_test_device",
+    testonly = 1,
+    hdrs = ["moe_stream_cache_test_device.h"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:lut_moe_reference",
+        "//litert/vendors/nvidia/trtllm:moe_cache_class_lru",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+    ],
+)
+
+cc_test(
+    name = "moe_stream_cache_test",
+    srcs = ["moe_stream_cache_test.cc"],
+    deps = [
+        ":moe_stream_cache",
+        ":moe_stream_cache_test_device",
+        ":moe_stream_session",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:lut_moe_reference",
+        "//litert/vendors/nvidia/trtllm:moe_cache_class_lru",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:direct_io_probe",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:fake_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:memory_availability",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Model-scoped streaming MoE session (pure host build with injectable device
+# backend; no CUDA dependency).
+cc_library(
+    name = "moe_stream_session",
+    srcs = ["moe_stream_session.cc"],
+    hdrs = ["moe_stream_session.h"],
+    deps = [
+        ":moe_stream_cache",
+        ":moe_stream_trace",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/compiler:moe_ext_encoding",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:async_expert_bank_reader",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:io_uring_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:memory_availability",
+        "//third_party/odml/litert/weight_loader/streaming:window_slot_table",
+    ],
+)
+
+# Model-scoped streaming MoE session with CUDA device backend enabled.
+cc_library(
+    name = "moe_stream_session_cuda",
+    srcs = ["moe_stream_session.cc"],
+    hdrs = ["moe_stream_session.h"],
+    linkopts = select({
+        "//litert:windows": [],
+        "//conditions:default": ["-ldl"],
+    }),
+    local_defines = ["LITERT_NVIDIA_MOE_STREAM_HAS_CUDA=1"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_stream_cache",
+        ":moe_stream_trace",
+        "@com_google_absl//absl/base:core_headers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        # copybara:uncomment "//third_party/gpus/cuda:nvtx_headers",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/compiler:moe_ext_encoding",
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:async_expert_bank_reader",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:io_uring_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:memory_availability",
+        "//third_party/odml/litert/weight_loader/streaming:window_slot_table",
+    ],
+)
+
+cc_test(
+    name = "moe_stream_session_test",
+    srcs = ["moe_stream_session_test.cc"],
+    deps = [
+        ":moe_stream_session",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:async_expert_bank_reader",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:fake_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:io_uring_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_router",
+        "@com_github_nlohmann_json//:json",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "moe_stream_session_gpu_test",
+    srcs = ["moe_stream_session_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_stream_budget",
+        ":moe_stream_cache",
+        ":moe_stream_session_cuda",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:moe_cache_class_lru",
+        "//litert/vendors/nvidia/trtllm:moe_cache_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:direct_io_probe",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:fake_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:memory_availability",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Pure-host parsing of LrtWeightStreamingOptions, LiteRtWeightStreamSources,
+# and §6.9 debug environment overrides (zero CUDA/TensorRT dependencies).
+cc_library(
+    name = "moe_stream_options",
+    srcs = ["moe_stream_options.cc"],
+    hdrs = ["moe_stream_options.h"],
+    deps = [
+        ":moe_stream_session_headers",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "//third_party/odml/litert/weight_loader:weight_file_range",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+    ],
+)
+
+cc_test(
+    name = "moe_stream_options_test",
+    srcs = ["moe_stream_options_test.cc"],
+    env = {
+        "LITERT_NVIDIA_MOE_STREAM_WATCHDOG_MS": "3456",
+    },
+    deps = [
+        ":moe_stream_options",
+        ":moe_stream_session",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_options",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_expected",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia/compiler:windowed_moe_op",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:fake_expert_record_source",
+        "//third_party/odml/litert/weight_loader/streaming:io_executor",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "moe_stream_dispatch_test",
+    srcs = ["moe_stream_dispatch_test.cc"],
+    data = [
+        ":dispatch_api_so",
+        "//litert/vendors/nvidia/compiler:compiler_plugin_so",
+    ],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dispatch_api",
+        ":moe_stream_budget",
+        ":moe_stream_cache",
+        ":moe_stream_options",
+        ":moe_stream_session_cuda",
+        "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_compiled_model",
+        "//litert/c:litert_metrics",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_options",
+        "//litert/c:litert_tensor_buffer_requirements",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_weight_stream_sources",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_options",
+        "//litert/cc:litert_tensor_buffer",
+        "//litert/cc/options:litert_weight_streaming_options",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/util:tensor_type_util",
+        "//litert/test:common",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "//litert/vendors/nvidia/compiler:windowed_moe_op",
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "//litert/vendors/nvidia/trtllm:lut_linear_formats",
+        "//litert/vendors/nvidia/trtllm:moe_cache_class_lru",
+        "//litert/vendors/nvidia/trtllm:moe_cache_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_cache_layout",
+        "//litert/vendors/nvidia/trtllm:moe_stream_instrumentation",
+        "//litert/vendors/nvidia/trtllm:moe_stream_mailbox",
+        "//tflite/schema:schema_fbs",
+        "//third_party/odml/litert/weight_loader/streaming:direct_io_probe",
+        "//third_party/odml/litert/weight_loader/streaming:expert_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:lut_moe_record_layout",
+        "//third_party/odml/litert/weight_loader/streaming:lut_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:stream_metrics",
+        "//third_party/odml/litert/weight_loader/streaming:stream_packing",
+        "//third_party/odml/litert/weight_loader/streaming:synthetic_expert_bank",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_moe_reference",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_op_schema",
+        "//third_party/odml/litert/weight_loader/streaming:windowed_router",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
