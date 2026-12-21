@@ -297,6 +297,24 @@ def translate_leaky_relu(ctx: LoweringContext, op: ir.Op) -> Value:
   return _unary(ctx, op, leaky_relu)
 
 
+def translate_elu(ctx: LoweringContext, op: ir.Op) -> Value:
+  """ELU: `x if x >= 0 else exp(x) - 1`."""
+
+  def elu(x: Value) -> Value:
+    zero = common.scalar_like(x, 0.0)
+    one = common.scalar_like(x, 1.0)
+    # Clamp positive inputs before exp() so float16 exp() cannot overflow
+    # to +inf in the discarded branch.
+    neg_branch = ca.broadcasting_sub(
+        ca.exp(ca.broadcasting_minimum(x, zero)), one
+    )
+    return ca.broadcasting_where(
+        ca.broadcasting_greater(x, zero), x, neg_branch
+    )
+
+  return _unary(ctx, op, elu)
+
+
 def translate_cos(ctx: LoweringContext, op: ir.Op) -> Value:
   """COS (precision-sensitive arguments are kept float32 by the IR)."""
   return _unary(ctx, op, ca.cos)
@@ -698,6 +716,7 @@ REGISTRATIONS: Mapping[str, OpRegistration] = {
     "RELU": _agnostic(translate_relu),
     "RELU_0_TO_1": _agnostic(translate_relu_0_to_1),
     "LEAKY_RELU": _agnostic(translate_leaky_relu),
+    "ELU": _agnostic(translate_elu),
     "LOGISTIC": _agnostic(translate_logistic),
     "TANH": _agnostic(translate_tanh),
     "GELU": _agnostic(translate_gelu),

@@ -760,6 +760,24 @@ class ElementwiseTest(op_test_harness.OpTestCase, parameterized.TestCase):
   @parameterized.named_parameters(
       *((label, et, dt) for label, et, dt in _FLOATS)
   )
+  def test_elu(self, element_type, dtype):
+    # Include values > 11 to verify float16 exp() does not overflow.
+    x = np.array(
+        [[-5.0, -1.0, -0.25, 0.0], [0.5, 2.0, 15.0, 20.0]], dtype=dtype
+    )
+    outputs = self.compile_and_run(
+        _unary_model("ELU", (2, 4), input_type=element_type),
+        _REGISTRY,
+        [x],
+    )
+    x64 = x.astype(np.float64)
+    expected = np.where(x64 >= 0.0, x64, np.exp(np.minimum(x64, 0.0)) - 1.0)
+    self.assertEqual(outputs["y"].dtype, np.dtype(dtype))
+    self.assert_outputs_close(outputs, {"y": expected})
+
+  @parameterized.named_parameters(
+      *((label, et, dt) for label, et, dt in _FLOATS)
+  )
   def test_rsqrt(self, element_type, dtype):
     x = np.array([[0.25, 1.0, 4.0, 16.0], [0.01, 2.0, 9.0, 100.0]], dtype)
     outputs = self.compile_and_run(
@@ -947,6 +965,7 @@ class ElementwiseTest(op_test_harness.OpTestCase, parameterized.TestCase):
       ("relu", "RELU"),
       ("relu_0_to_1", "RELU_0_TO_1"),
       ("leaky_relu", "LEAKY_RELU"),
+      ("elu", "ELU"),
       ("tanh", "TANH"),
       ("exp", "EXP"),
       ("log", "LOG"),
@@ -1091,6 +1110,20 @@ class ElementwiseTest(op_test_harness.OpTestCase, parameterized.TestCase):
           ElementType.INT32,
           np.array([1, 2, 3, 4], np.int32),
           np.array([1, 2, 3, 4], np.int32),
+      ),
+      (
+          "int32_to_uint32",
+          ElementType.INT32,
+          ElementType.UINT32,
+          np.array([0, 1, 2, 3], np.int32),
+          np.array([0, 1, 2, 3], np.uint32),
+      ),
+      (
+          "uint32_to_int32",
+          ElementType.UINT32,
+          ElementType.INT32,
+          np.array([0, 1, 2, 3], np.uint32),
+          np.array([0, 1, 2, 3], np.int32),
       ),
   )
   def test_cast(self, input_type, output_type, values, expected):
@@ -1537,6 +1570,7 @@ class ElementwiseTest(op_test_harness.OpTestCase, parameterized.TestCase):
         "RELU": (agnostic, (), (), False),
         "RELU_0_TO_1": (agnostic, (), (), False),
         "LEAKY_RELU": (agnostic, (), (), False),
+        "ELU": (agnostic, (), (), False),
         "LOGISTIC": (agnostic, (), (), False),
         "TANH": (agnostic, (), (), False),
         "GELU": (agnostic, (), (), False),

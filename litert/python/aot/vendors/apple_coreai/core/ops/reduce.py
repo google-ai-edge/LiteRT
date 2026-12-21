@@ -15,13 +15,14 @@
 """Reduction operators for the Apple CoreAI compiler.
 
 Covers SUM, MEAN, REDUCE_MAX, REDUCE_MIN, REDUCE_PROD, REDUCE_ALL, REDUCE_ANY,
-and ARG_MAX. CoreAI reductions keep the reduced axes as singleton dimensions
-(pinned by the tests of this module); unless `keep_dims` is set, the result is
-reshaped to the output shape afterwards. Axes are taken as the IR states them
-(the layout pass rewrites them inside NCHW regions).
+ARG_MAX, and TOPK_V2. CoreAI reductions keep the reduced axes as singleton
+dimensions (pinned by the tests of this module); unless `keep_dims` is set, the
+result is reshaped to the output shape afterwards. Axes are taken as the IR
+states them (the layout pass rewrites them inside NCHW regions); TOPK_V2 is
+`LayoutClass.OPAQUE` because it operates on the implicit last axis.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -47,6 +48,10 @@ _TFLITE_INDEX_TYPES: Mapping[int, ElementType] = {
     schema_fb.TensorType.INT32: ElementType.INT32,
     schema_fb.TensorType.INT64: ElementType.INT64,
 }
+# TFLite's TOPK_V2 accepts INT16, INT32, or INT64 for `k` and `indices`.
+_TOPK_INDEX_TYPES = frozenset(
+    {ElementType.INT16, ElementType.INT32, ElementType.INT64}
+)
 _TFLITE_FLOAT32 = schema_fb.TensorType.FLOAT32
 _TFLITE_TYPE_NAMES: Mapping[int, str] = {
     value: name
@@ -193,6 +198,69 @@ def translate_arg_max(ctx: LoweringContext, op: ir.Op) -> Value:
   return common.cast_to(indices, output_type)
 
 
+def translate_topk_v2(ctx: LoweringContext, op: ir.Op) -> Sequence[Value]:
+  """TOPK_V2 along the last axis; ties resolve to the smallest index."""
+  x, _ = common.check_inputs(ctx, op, 2)
+  if len(op.outputs) != 2:
+    raise ValueError(
+        f"TOPK_V2: expected 2 outputs (values, indices), got {len(op.outputs)}."
+    )
+  values_out, indices_out = op.outputs[0], op.outputs[1]
+  common.require_same_type("TOPK_V2", [x, values_out])
+  if not (common.is_floating(x) or common.is_integer(x)):
+    raise UnsupportedConfigurationError(
+        f"TOPK_V2 on {common.type_name(x)} tensors is not supported."
+    )
+  indices_type = common.require_type(
+      "TOPK_V2", indices_out, _TOPK_INDEX_TYPES, "indices"
+  )
+  common.require_type(
+      "TOPK_V2", ctx.input_tensor(op, 1), _TOPK_INDEX_TYPES, "k"
+  )
+  shape = common.shape(x)
+  if not shape:
+    raise ValueError("TOPK_V2 needs an input of rank one or more.")
+  if (
+      indices_type == ElementType.INT16
+      and shape[-1] > np.iinfo(np.int16).max
+  ):
+    raise UnsupportedConfigurationError(
+        f"TOPK_V2: INT16 indices cannot represent last dimension {shape[-1]}"
+        f" (max {np.iinfo(np.int16).max})."
+    )
+  k = common.constant_scalar(ctx, op, 1, "TOPK_V2 k")
+  if k < 1 or k > shape[-1]:
+    raise ValueError(
+        f"TOPK_V2: k={k} is out of range for last dimension {shape[-1]}."
+    )
+  expected_shape = (*shape[:-1], k)
+  if common.shape(values_out) != expected_shape:
+    raise ValueError(
+        f"TOPK_V2: values shape {list(common.shape(values_out))} does not"
+        f" match expected shape {list(expected_shape)}."
+    )
+  if common.shape(indices_out) != expected_shape:
+    raise ValueError(
+        f"TOPK_V2: indices shape {list(common.shape(indices_out))} does not"
+        f" match expected shape {list(expected_shape)}."
+    )
+  value = ctx.value(x)
+  rank = len(shape)
+  last_axis = np.array(rank - 1, dtype=np.int32)
+  sorted_indices = ca.argsort(value, last_axis, np.array(True), np.array(True))
+  if k < shape[-1]:
+    top_indices = ca.slice_(
+        sorted_indices,
+        common.int32_vector(np.zeros(rank, dtype=np.int64)),
+        common.int32_vector(np.array(expected_shape, dtype=np.int64)),
+        common.int32_vector(np.ones(rank, dtype=np.int64)),
+    )
+  else:
+    top_indices = sorted_indices
+  top_values = ca.gather_along_axis(value, top_indices, last_axis)
+  return [top_values, common.cast_to(top_indices, indices_type)]
+
+
 REGISTRATIONS: Mapping[str, OpRegistration] = {
     "SUM": common.register(
         translate_sum,
@@ -233,5 +301,10 @@ REGISTRATIONS: Mapping[str, OpRegistration] = {
     ),
     "ARG_MAX": common.register(
         translate_arg_max, layout_class=LayoutClass.AXIS, parameter_inputs=(1,)
+    ),
+    "TOPK_V2": common.register(
+        translate_topk_v2,
+        layout_class=LayoutClass.OPAQUE,
+        parameter_inputs=(1,),
     ),
 }

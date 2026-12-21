@@ -46,6 +46,7 @@ _EXPECTED = {
     "RELU": ("elementwise", AG, (), (), (), False, False),
     "RELU_0_TO_1": ("elementwise", AG, (), (), (), False, False),
     "LEAKY_RELU": ("elementwise", AG, (), (), (), False, False),
+    "ELU": ("elementwise", AG, (), (), (), False, False),
     "LOGISTIC": ("elementwise", AG, (), (), (), False, False),
     "TANH": ("elementwise", AG, (), (), (), False, False),
     "GELU": ("elementwise", AG, (), (), (), False, False),
@@ -98,6 +99,7 @@ _EXPECTED = {
     "REDUCE_ALL": ("reduce", AX, (1,), (), (), False, False),
     "REDUCE_ANY": ("reduce", AX, (1,), (), (), False, False),
     "ARG_MAX": ("reduce", AX, (1,), (), (), False, False),
+    "TOPK_V2": ("reduce", OP, (1,), (), (), False, False),
     # quant
     "QUANTIZE": ("quant", AG, (), (), (), False, True),
     "DEQUANTIZE": ("quant", AG, (), (), (), False, True),
@@ -133,7 +135,7 @@ class AllOpsTest(googletest.TestCase):
 
   def test_complete_operator_set(self):
     self.assertEqual(set(all_ops.default_registry()), set(_EXPECTED))
-    self.assertLen(all_ops.default_registry(), 77)
+    self.assertLen(all_ops.default_registry(), 79)
 
   def test_every_trait(self):
     families = {}

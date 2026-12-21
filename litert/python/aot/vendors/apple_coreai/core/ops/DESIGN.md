@@ -40,7 +40,7 @@ no import-time registration. `all_ops.FAMILIES` maps each module name to its
 | `common.py` | Helpers shared by every translator: validation, constants, casts, integer widening, `register`. |
 | `elementwise.py` | Binary arithmetic, activations, unary math, `CAST`, comparisons, logical ops, selections, `SOFTMAX`, `L2_NORMALIZATION`. |
 | `shape.py` | Operators that move, reshape, gather, or combine elements. |
-| `reduce.py` | Reductions and `ARG_MAX`. |
+| `reduce.py` | Reductions, `ARG_MAX`, and `TOPK_V2`. |
 | `quant.py` | `QUANTIZE` and `DEQUANTIZE`, the only operators that see quantized tensors. |
 | `conv.py` | `CONV_2D`, `DEPTHWISE_CONV_2D`, `TRANSPOSE_CONV` (NCHW). |
 | `linalg.py` | `FULLY_CONNECTED`, `BATCH_MATMUL`. |
@@ -123,13 +123,13 @@ operators raise `ValueError`.
 
 ### Operator coverage
 
-`elementwise.py` (39 operators). The `_agnostic` helper registers most of them
+`elementwise.py` (40 operators). The `_agnostic` helper registers most of them
 as `AGNOSTIC`.
 
 | Operators | Traits / notes |
 |---|---|
 | `ADD`, `SUB`, `MUL`, `DIV`, `SQUARED_DIFFERENCE`, `MAXIMUM`, `MINIMUM`, `FLOOR_DIV`, `FLOOR_MOD` | Floating or integer, `narrowable_inputs=(0, 1)`. A fused activation on integer results is rejected. |
-| `POW`, `RELU`, `RELU_0_TO_1`, `LEAKY_RELU`, `LOGISTIC`, `TANH`, `GELU`, `HARD_SWISH`, `EXP`, `LOG`, `SQRT` | Floating only (FLOAT32 or FLOAT16). |
+| `POW`, `RELU`, `RELU_0_TO_1`, `LEAKY_RELU`, `ELU`, `LOGISTIC`, `TANH`, `GELU`, `HARD_SWISH`, `EXP`, `LOG`, `SQRT` | Floating only (FLOAT32 or FLOAT16). |
 | `RSQRT`, `SIN`, `COS` | Floating only, `precision_sensitive_inputs=(0,)`. |
 | `ABS`, `SIGN`; `CAST` | Floating or signed integer; `CAST` between plain types (float-to-int truncates). |
 | `EQUAL`, `NOT_EQUAL`, `GREATER`, `LESS`, `GREATER_EQUAL`, `LESS_EQUAL` | `BOOL` result, `narrowable_inputs=(0, 1)`. |
@@ -147,10 +147,10 @@ as `AGNOSTIC`.
 | `BROADCAST_TO`, `ONE_HOT` | `OPAQUE` | `(1,)`. |
 | `GATHER_ND`, `EMBEDDING_LOOKUP`, `DYNAMIC_UPDATE_SLICE` | `OPAQUE` | Index operands are narrowable: `(1,)`, `(0,)`, `(2,)`. |
 
-`reduce.py` (8 operators): `SUM`, `MEAN`, `REDUCE_MAX`, `REDUCE_MIN`,
-`REDUCE_PROD`, `REDUCE_ALL`, `REDUCE_ANY`, `ARG_MAX`. All are `AXIS` with
-`parameter_inputs=(1,)`. `SUM` and `MEAN` declare
-`precision_sensitive_inputs=(0,)`.
+`reduce.py` (9 operators): `SUM`, `MEAN`, `REDUCE_MAX`, `REDUCE_MIN`,
+`REDUCE_PROD`, `REDUCE_ALL`, `REDUCE_ANY`, `ARG_MAX`, and `TOPK_V2`. All declare
+`parameter_inputs=(1,)`. `TOPK_V2` is `OPAQUE`; the remaining 8 are `AXIS`.
+`SUM` and `MEAN` declare `precision_sensitive_inputs=(0,)`.
 
 `quant.py` (2 operators): `QUANTIZE` and `DEQUANTIZE`. Both are `AGNOSTIC`
 and `natively_quantized`.
@@ -182,7 +182,7 @@ output, the pattern pass in `core/transforms` folds unfused last-axis RMSNorm
 chains into this composite when it is registered and not configured for
 `decomposition`.
 
-The default registry holds 77 operators.
+The default registry holds 79 operators.
 
 ### Quantized operands
 

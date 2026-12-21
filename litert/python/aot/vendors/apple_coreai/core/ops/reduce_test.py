@@ -14,6 +14,7 @@
 
 """Compile-and-run tests for ops.reduce."""
 
+import re
 from typing import Any
 
 from absl.testing import parameterized
@@ -493,6 +494,306 @@ class ReduceTest(op_test_harness.OpTestCase, parameterized.TestCase):
         infer_shapes=False,
     )
 
+  def test_topk_v2_float32_and_ties(self):
+    x = np.array(
+        [[1.0, 5.0, 3.0, 5.0, 2.0], [-2.0, 0.0, 4.0, 4.0, -1.0]],
+        dtype=np.float32,
+    )
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 5))
+    k_t = builder.add_constant("k", np.array(3, dtype=np.int32))
+    vals = builder.add_output("values", (2, 3))
+    idxs = builder.add_output("indices", (2, 3), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    expected_vals = np.array(
+        [[5.0, 5.0, 3.0], [4.0, 4.0, 0.0]], dtype=np.float32
+    )
+    expected_idxs = np.array([[1, 3, 2], [2, 3, 1]], dtype=np.int32)
+    self.assert_outputs_close(
+        outputs, {"values": expected_vals, "indices": expected_idxs}
+    )
+
+  def test_topk_v2_uses_stable_argsort(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 5))
+    k_t = builder.add_constant("k", np.array(3, dtype=np.int32))
+    vals = builder.add_output("values", (2, 3))
+    idxs = builder.add_output("indices", (2, 3), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    compiled = self.compile_model(builder.to_bytes(), _REGISTRY)
+    bool_constants = dict(
+        re.findall(
+            r"(%\w+)\s*=\s*coreai\.constant dense<(true|false)> : tensor<i1>",
+            compiled.module_text,
+        )
+    )
+    match = re.search(
+        r"coreai\.argsort\s+%\w+,\s*%\w+,\s*(%\w+),\s*(%\w+)\s*:",
+        compiled.module_text,
+    )
+    if match is None:
+      self.fail(f"Expected coreai.argsort in:\n{compiled.module_text}")
+    descending, stable = match.groups()
+    self.assertEqual(
+        bool_constants.get(descending), "true", compiled.module_text
+    )
+    self.assertEqual(bool_constants.get(stable), "true", compiled.module_text)
+
+  def test_topk_v2_full_width_int64_indices_and_fp16(self):
+    x = np.array([[1.5, -2.0, 4.0, 0.5], [3.0, 3.0, -1.0, 2.0]], np.float16)
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4), ElementType.FLOAT16)
+    k_t = builder.add_constant("k", np.array(4, dtype=np.int32))
+    vals = builder.add_output("values", (2, 4), ElementType.FLOAT16)
+    idxs = builder.add_output("indices", (2, 4), ElementType.INT64)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    expected_vals = np.array(
+        [[4.0, 1.5, 0.5, -2.0], [3.0, 3.0, 2.0, -1.0]], dtype=np.float16
+    )
+    expected_idxs = np.array([[2, 0, 3, 1], [0, 1, 3, 2]], dtype=np.int64)
+    self.assert_outputs_close(
+        outputs, {"values": expected_vals, "indices": expected_idxs}
+    )
+
+  def test_topk_v2_rank1(self):
+    x = np.linspace(-5.0, 5.0, 64, dtype=np.float32)
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (64,))
+    k_t = builder.add_constant("k", np.array(8, dtype=np.int32))
+    vals = builder.add_output("values", (8,))
+    idxs = builder.add_output("indices", (8,), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    expected_idxs = np.arange(63, 55, -1, dtype=np.int32)
+    self.assert_outputs_close(
+        outputs, {"values": x[expected_idxs], "indices": expected_idxs}
+    )
+
+  def test_topk_v2_int32_and_ties(self):
+    x = np.array([[10, 50, 30, 50, 20], [-20, 0, 40, 40, -10]], dtype=np.int32)
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 5), ElementType.INT32)
+    k_t = builder.add_constant("k", np.array(3, dtype=np.int32))
+    vals = builder.add_output("values", (2, 3), ElementType.INT32)
+    idxs = builder.add_output("indices", (2, 3), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    expected_vals = np.array([[50, 50, 30], [40, 40, 0]], dtype=np.int32)
+    expected_idxs = np.array([[1, 3, 2], [2, 3, 1]], dtype=np.int32)
+    self.assert_outputs_close(
+        outputs, {"values": expected_vals, "indices": expected_idxs}
+    )
+
+  def test_topk_v2_rank3(self):
+    x = np.random.default_rng(7).uniform(-5.0, 5.0, (2, 3, 5)).astype(
+        np.float32
+    )
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 3, 5))
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int32))
+    vals = builder.add_output("values", (2, 3, 2))
+    idxs = builder.add_output("indices", (2, 3, 2), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    expected_idxs = np.argsort(-x, axis=-1, kind="stable")[..., :2].astype(
+        np.int32
+    )
+    expected_vals = np.take_along_axis(x, expected_idxs, axis=-1)
+    self.assert_outputs_close(
+        outputs, {"values": expected_vals, "indices": expected_idxs}
+    )
+
+  def test_topk_v2_int16_k_and_indices(self):
+    x = np.array(
+        [[1.0, 5.0, 3.0, 5.0, 2.0], [-2.0, 0.0, 4.0, 4.0, -1.0]],
+        dtype=np.float32,
+    )
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 5))
+    k_t = builder.add_constant("k", np.array(3, dtype=np.int16))
+    vals = builder.add_output("values", (2, 3))
+    idxs = builder.add_output("indices", (2, 3), ElementType.INT16)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    expected_vals = np.array(
+        [[5.0, 5.0, 3.0], [4.0, 4.0, 0.0]], dtype=np.float32
+    )
+    expected_idxs = np.array([[1, 3, 2], [2, 3, 1]], dtype=np.int16)
+    self.assertEqual(outputs["indices"].dtype, np.dtype(np.int16))
+    self.assert_outputs_close(
+        outputs, {"values": expected_vals, "indices": expected_idxs}
+    )
+
+  def test_topk_v2_rejects_int16_indices_overflow(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (1, 32768))
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int16))
+    vals = builder.add_output("values", (1, 2))
+    idxs = builder.add_output("indices", (1, 2), ElementType.INT16)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        common.UnsupportedConfigurationError,
+        "TOPK_V2: INT16 indices cannot represent last dimension 32768",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_wrong_output_count(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int32))
+    vals = builder.add_output("values", (2, 2))
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        r"TOPK_V2: expected 2 outputs \(values, indices\), got 1",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_mismatched_values_type(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4), ElementType.FLOAT32)
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int32))
+    vals = builder.add_output("values", (2, 2), ElementType.FLOAT16)
+    idxs = builder.add_output("indices", (2, 2), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        "TOPK_V2: operands and results must share one element type",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_invalid_indices_type(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int32))
+    vals = builder.add_output("values", (2, 2))
+    idxs = builder.add_output("indices", (2, 2), ElementType.FLOAT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        r"TOPK_V2: indices tensor 3 \('indices'\) must be INT16 or INT32 or"
+        " INT64, got FLOAT32",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_invalid_k_type(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int8))
+    vals = builder.add_output("values", (2, 2))
+    idxs = builder.add_output("indices", (2, 2), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        r"TOPK_V2: k tensor 1 \('k'\) must be INT16 or INT32 or INT64, got"
+        " INT8",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_scalar_input(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", ())
+    k_t = builder.add_constant("k", np.array(1, dtype=np.int32))
+    vals = builder.add_output("values", ())
+    idxs = builder.add_output("indices", (), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        "TOPK_V2 needs an input of rank one or more",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_mismatched_values_shape(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int32))
+    vals = builder.add_output("values", (2, 3))
+    idxs = builder.add_output("indices", (2, 2), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        r"TOPK_V2: values shape \[2, 3\] does not match expected shape"
+        r" \[2, 2\]",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_mismatched_indices_shape(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int32))
+    vals = builder.add_output("values", (2, 2))
+    idxs = builder.add_output("indices", (2, 3), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        r"TOPK_V2: indices shape \[2, 3\] does not match expected shape"
+        r" \[2, 2\]",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_booleans(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4), ElementType.BOOL)
+    k_t = builder.add_constant("k", np.array(2, dtype=np.int32))
+    vals = builder.add_output("values", (2, 2), ElementType.BOOL)
+    idxs = builder.add_output("indices", (2, 2), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        common.UnsupportedConfigurationError,
+        "TOPK_V2 on BOOL tensors is not supported",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_zero_k(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    k_t = builder.add_constant("k", np.array(0, dtype=np.int32))
+    vals = builder.add_output("values", (2, 0))
+    idxs = builder.add_output("indices", (2, 0), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        "TOPK_V2: k=0 is out of range for last dimension 4",
+        infer_shapes=False,
+    )
+
+  def test_topk_v2_rejects_out_of_range_k(self):
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    k_t = builder.add_constant("k", np.array(5, dtype=np.int32))
+    vals = builder.add_output("values", (2, 5))
+    idxs = builder.add_output("indices", (2, 5), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x_t, k_t], [vals, idxs])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        "TOPK_V2: k=5 is out of range for last dimension 4",
+        infer_shapes=False,
+    )
+
   def test_registration_traits(self):
     self.assertEqual(
         set(reduce.REGISTRATIONS),
@@ -505,11 +806,15 @@ class ReduceTest(op_test_harness.OpTestCase, parameterized.TestCase):
             "REDUCE_ALL",
             "REDUCE_ANY",
             "ARG_MAX",
+            "TOPK_V2",
         },
     )
     for name, registration in reduce.REGISTRATIONS.items():
       with self.subTest(name):
-        self.assertEqual(registration.layout_class, LayoutClass.AXIS)
+        expected_layout = (
+            LayoutClass.OPAQUE if name == "TOPK_V2" else LayoutClass.AXIS
+        )
+        self.assertEqual(registration.layout_class, expected_layout)
         self.assertEqual(registration.parameter_inputs, (1,))
         self.assertEqual(registration.narrowable_inputs, ())
         expected_sensitive = (0,) if name in ("SUM", "MEAN") else ()
