@@ -99,6 +99,7 @@ the `VerifyCommonOp` function.
 | `kLiteRtOpCodeTflDequantize` | Legalized to `NEURON_DEQUANTIZE`. |
 | `kLiteRtOpCodeTflDepthwiseConv2d` | Legalized to `NEURON_DEPTHWISE_CONV_2D`. Supports padding, stride, depth multiplier, fused activation, data format, and dilation. |
 | `kLiteRtOpCodeTflDiv` | Legalized to `NEURON_DIV`. Supports fused activation. |
+| `kLiteRtOpCodeTflExp` | Legalized to `NEURON_EXP`. |
 | `kLiteRtOpCodeTflFullyConnected` | Legalized to `NEURON_FULLY_CONNECTED`. Supports fused activation. Adds a zero bias if one is not provided. |
 | `kLiteRtOpCodeTflGelu` | Legalized to `NEURON_GELU_V2` with `approximate` set to true. |
 | `kLiteRtOpCodeTflGreater` | Legalized to `NEURON_GREATER`. |

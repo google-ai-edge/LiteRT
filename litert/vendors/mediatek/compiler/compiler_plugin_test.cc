@@ -188,6 +188,34 @@ TEST(TestMediatekPlugin, PartitionNotEqualGuards) {
   EXPECT_EQ(selected_ops[0].first, valid_ne);
 }
 
+TEST(TestMediatekPlugin, PartitionExp) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto plugin, StaticallyLinkedPlugin::Create(LrtGetCompilerContext()));
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+  LiteRtTensorT& input = subgraph.EmplaceTensor();
+  input.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 8, 8, 1}));
+  LiteRtTensorT& output = subgraph.EmplaceTensor();
+  output.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 8, 8, 1}));
+  subgraph.Inputs().push_back(&input);
+  subgraph.Outputs().push_back(&output);
+
+  LiteRtOpT& exp_op = subgraph.EmplaceOp();
+  exp_op.SetOpCode(kLiteRtOpCodeTflExp);
+  internal::AttachInput(&input, exp_op);
+  internal::AttachOutput(&output, exp_op);
+
+  LiteRtOpListT selected_op_list;
+  ASSERT_EQ(
+      plugin.Api()->compiler_plugin_partition(
+          plugin.Get(), /*soc_model=*/"mt6989", &subgraph, &selected_op_list),
+      kLiteRtStatusOk);
+  const auto selected_ops = selected_op_list.Values();
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first, &exp_op);
+}
+
 TEST(TestMediatekPlugin, PartitionGroupNorm) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto plugin, StaticallyLinkedPlugin::Create(LrtGetCompilerContext()));
