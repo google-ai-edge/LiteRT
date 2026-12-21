@@ -79,6 +79,7 @@ TFL_OP_NAME_TO_CODE = immutabledict.immutabledict({
     _TFLOpName.MAXIMUM: qtyping.BuiltinOperator.MAXIMUM,
     _TFLOpName.PADV2: qtyping.BuiltinOperator.PADV2,
     _TFLOpName.REDUCE_MIN: qtyping.BuiltinOperator.REDUCE_MIN,
+    _TFLOpName.REDUCE_MAX: qtyping.BuiltinOperator.REDUCE_MAX,
     _TFLOpName.CUSTOM_OP: qtyping.BuiltinOperator.CUSTOM,
     _TFLOpName.EQUAL: qtyping.BuiltinOperator.EQUAL,
     _TFLOpName.NOT_EQUAL: qtyping.BuiltinOperator.NOT_EQUAL,
