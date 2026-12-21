@@ -3850,27 +3850,26 @@ describe('LiteRt', () => {
         m.delete();
       });
 
-      it('deletes the unconsumed sibling output of a multi-output op on run',
+      it('omits the unconsumed sibling output of a multi-output op from the compiled signature',
          async () => {
         const m = author(
             (x: Tensor) => topK(x, 2).indices,
             {accelerator: 'wasm'});
         const x = new Tensor(new Float32Array([10.0, 50.0, 30.0, 20.0]), [1, 4]);
+
         await m.compile(x);
-        const deletedDtypes: string[] = [];
-        const originalDelete = Tensor.prototype.delete;
-        const deleteSpy = spyOn(Tensor.prototype, 'delete')
-                              .and.callFake(function(this: Tensor) {
-                                deletedDtypes.push(this.dtype);
-                                originalDelete.call(this);
-                              });
+        const outputDetails = m.compiledModel!.getOutputDetails();
         const idxOut = await m.run(x);
-        deleteSpy.and.callThrough();
-        // Only topK's unused float32 `values` output is released by run().
-        expect(deletedDtypes).toEqual(['float32']);
+
+        // ModelFactory omits topK's unused float32 `values` output from the
+        // explicit signature, so only the requested int32 `indices` output is
+        // exported and materialized.
+        expect(outputDetails.map((d) => ({name: d.name, dtype: d.dtype})))
+            .toEqual([{name: 'output_0', dtype: 'int32'}]);
         expect(idxOut.deleted).toBeFalse();
         expect(idxOut.dtype).toEqual('int32');
         expect(Array.from(await idxOut.data())).toEqual([1, 2]);
+
         x.delete();
         idxOut.delete();
         m.delete();
