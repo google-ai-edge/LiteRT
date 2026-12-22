@@ -204,19 +204,25 @@ class Graph {
     return weights;
   }
 
-  // Centered INT2 weights of `dims` with a scale per output: the scale and
-  // zero point tensors have 1 at `input_axis`.
+  // Centered INT2 weights of `dims` with a scale per output: the scale tensor
+  // has 1 at `input_axis`; the zero-point tensor has either those same
+  // per-output dims or `[1] * rank` when `unit_zero_point` is true.
   LiteRtTensorT& CenteredInt2Weights(const std::vector<int32_t>& dims,
                                      size_t input_axis,
                                      const std::vector<uint8_t>& packed,
-                                     const std::vector<float>& scales) {
+                                     const std::vector<float>& scales,
+                                     bool unit_zero_point = false,
+                                     float zero_point_value = -0.5f) {
     auto& weights = Constant(kLiteRtElementTypeInt2, dims, packed);
     std::vector<int32_t> scale_dims = dims;
     scale_dims[input_axis] = 1;
     auto& scale_tensor =
         Constant(kLiteRtElementTypeFloat32, scale_dims, scales);
-    auto& zero_points = Constant(kLiteRtElementTypeFloat32, scale_dims,
-                                 std::vector<float>(scales.size(), -0.5f));
+    const std::vector<int32_t> zp_dims =
+        unit_zero_point ? std::vector<int32_t>(dims.size(), 1) : scale_dims;
+    const std::vector<float> zp_values(unit_zero_point ? 1u : scales.size(),
+                                       zero_point_value);
+    auto& zero_points = Constant(kLiteRtElementTypeFloat32, zp_dims, zp_values);
     weights.SetQarams(MakeBlockWiseQuantization(&scale_tensor, &zero_points,
                                                 /*block_size=*/0));
     return weights;
@@ -366,24 +372,42 @@ class Graph {
   }
 
   // odml.factorized_mlp(x, six weights) -> y FLOAT16 with the six INT8 scales
-  // as attributes, as the carve tool writes it.
+  // as attributes, as the carve tool writes it. With `exported`, the same op
+  // as a model exported with the composite has it: odml.blocked_ffw (or
+  // odml.block_ffw), with the scale at each stage's input and output.
   LiteRtTensorT& FactorizedMlpComposite(
       LiteRtTensorT& x, const std::vector<LiteRtTensorT*>& weights,
-      const float* scales) {
+      const float* scales, bool exported = false,
+      const char* exported_name = "odml.blocked_ffw",
+      const char* extra_attr_key = nullptr,
+      const char* extra_attr_value = nullptr) {
     auto& output = Tensor(kLiteRtElementTypeFloat16, Dims(x));
     std::vector<LiteRtTensorT*> inputs = {&x};
     inputs.insert(inputs.end(), weights.begin(), weights.end());
     auto& op = Op(kLiteRtOpCodeShloComposite, inputs, output);
     flexbuffers::Builder attributes;
     const auto map = attributes.StartMap();
-    attributes.Int("version", 1);
     attributes.String("activation", "silu");
-    const char* names[6] = {"scale_in",  "scale_up1",   "scale_up2",
-                            "scale_act", "scale_down1", "scale_out"};
-    for (int i = 0; i < 6; ++i) attributes.Float(names[i], scales[i]);
+    if (exported) {
+      const std::pair<const char*, int> names[8] = {
+          {"u1_in_scale", 0},  {"u1_out_scale", 1}, {"u2_in_scale", 1},
+          {"u2_out_scale", 2}, {"d1_in_scale", 3},  {"d1_out_scale", 4},
+          {"d2_in_scale", 4},  {"d2_out_scale", 5}};
+      for (const auto& [name, i] : names) attributes.Float(name, scales[i]);
+    } else {
+      attributes.Int("version", 1);
+      const char* names[6] = {"scale_in",  "scale_up1",   "scale_up2",
+                              "scale_act", "scale_down1", "scale_out"};
+      for (int i = 0; i < 6; ++i) attributes.Float(names[i], scales[i]);
+    }
+    if (extra_attr_key != nullptr) {
+      attributes.String(extra_attr_key,
+                        extra_attr_value != nullptr ? extra_attr_value : "");
+    }
     attributes.EndMap(map);
     attributes.Finish();
-    SetComposite(op, "odml.factorized_mlp", attributes.GetBuffer());
+    SetComposite(op, exported ? exported_name : "odml.factorized_mlp",
+                 attributes.GetBuffer());
     return output;
   }
 
@@ -784,11 +808,12 @@ struct FactorizedMlp {
 
   // The ops of the model's graph from the stream's INT8 tensor `xq`
   // [m, 2 C] to the INT8 result [m, 2 R4].
-  LiteRtTensorT& Build(Graph& g, LiteRtTensorT& xq, int m, bool rank4) const {
+  LiteRtTensorT& Build(Graph& g, LiteRtTensorT& xq, int m, bool rank4,
+                       bool unit_zero_point = false) const {
     LiteRtTensorT* halves[2];
     for (int half = 0; half < 2; ++half) {
-      auto& weights =
-          g.CenteredInt2Weights({kR1, kC}, 1, up1[half], up1_scales[half]);
+      auto& weights = g.CenteredInt2Weights({kR1, kC}, 1, up1[half],
+                                            up1_scales[half], unit_zero_point);
       auto& product = g.FullyConnected(g.Slice(xq, {0, half * kC}, {m, kC}),
                                        weights, g.Int8({m, kR1}, scales[1]));
       halves[half] = &g.Reshape(product, {m, kB, 1, kR1 / kB});
@@ -800,24 +825,25 @@ struct FactorizedMlp {
       return rank4 ? std::vector<int32_t>{1, kB, inputs, outputs}
                    : std::vector<int32_t>{kB, inputs, outputs};
     };
-    auto& up2_weights = g.CenteredInt2Weights(block_dims(kK2, kN),
-                                              rank4 ? 2 : 1, up2, up2_scales);
+    auto& up2_weights = g.CenteredInt2Weights(
+        block_dims(kK2, kN), rank4 ? 2 : 1, up2, up2_scales, unit_zero_point);
     auto& wide =
         g.BatchMatmul(blocks, up2_weights, g.Int8({m, kB, 1, kN}, scales[2]));
     auto& real = g.Dequantize(g.Reshape(wide, {m, kB * kN}));
     auto& silu = g.Binary(kLiteRtOpCodeTflMul, real,
                           g.Unary(kLiteRtOpCodeTflLogistic, real));
     auto& activated = g.Reshape(g.Quantize(silu, scales[3]), {m, kB, 1, kN});
-    auto& down1_weights = g.CenteredInt2Weights(
-        block_dims(kN, 2 * kD), rank4 ? 2 : 1, down1, down1_scales);
+    auto& down1_weights =
+        g.CenteredInt2Weights(block_dims(kN, 2 * kD), rank4 ? 2 : 1, down1,
+                              down1_scales, unit_zero_point);
     auto& narrow =
         g.Reshape(g.BatchMatmul(activated, down1_weights,
                                 g.Int8({m, kB, 1, 2 * kD}, scales[4])),
                   {m, kB, 2, kD});
     LiteRtTensorT* results[2];
     for (int half = 0; half < 2; ++half) {
-      auto& weights = g.CenteredInt2Weights({kR4, kB * kD}, 1, down2[half],
-                                            down2_scales[half]);
+      auto& weights = g.CenteredInt2Weights(
+          {kR4, kB * kD}, 1, down2[half], down2_scales[half], unit_zero_point);
       auto& rows = g.Reshape(g.Slice(narrow, {0, 0, half, 0}, {m, kB, 1, kD}),
                              {m, kB * kD});
       results[half] =
@@ -826,9 +852,60 @@ struct FactorizedMlp {
     return g.Concat(*results[0], *results[1], 1);
   }
 
+  // The 26-op exported decomposition form of an odml.blocked_ffw composite:
+  // unlike `Build`, DEQUANTIZE reads `up2` directly as a 4-D tensor and
+  // `down1` reads the 4-D QUANTIZE directly (no reshapes around the SiLU),
+  // with rank-3 block weights and `[1] * rank` `-0.5f` zero points.
+  LiteRtTensorT& BuildExportedDecomposition(Graph& g, LiteRtTensorT& x, int m,
+                                            bool unit_zero_point = true) const {
+    auto& x_q = g.Quantize(x, scales[0]);
+    auto& x_2d = g.Reshape(x_q, {m, 2 * kC});
+    LiteRtTensorT* halves[2];
+    for (int half = 0; half < 2; ++half) {
+      auto& weights = g.CenteredInt2Weights({kR1, kC}, 1, up1[half],
+                                            up1_scales[half], unit_zero_point);
+      auto& product = g.FullyConnected(g.Slice(x_2d, {0, half * kC}, {m, kC}),
+                                       weights, g.Int8({m, kR1}, scales[1]));
+      halves[half] = &g.Reshape(product, {m, kB, 1, kR1 / kB});
+    }
+    auto& u2_in =
+        g.Reshape(g.Concat(*halves[0], *halves[1], 2), {m, kB, 1, kK2});
+    auto& up2_weights = g.CenteredInt2Weights({kB, kK2, kN}, 1, up2, up2_scales,
+                                              unit_zero_point);
+    auto& mid_q =
+        g.BatchMatmul(u2_in, up2_weights, g.Int8({m, kB, 1, kN}, scales[2]));
+    auto& mid_f = g.Dequantize(mid_q);
+    auto& mid_act = g.Binary(kLiteRtOpCodeTflMul, mid_f,
+                             g.Unary(kLiteRtOpCodeTflLogistic, mid_f));
+    auto& d1_in = g.Quantize(mid_act, scales[3]);
+    auto& down1_weights = g.CenteredInt2Weights({kB, kN, 2 * kD}, 1, down1,
+                                                down1_scales, unit_zero_point);
+    auto& d1_out = g.BatchMatmul(d1_in, down1_weights,
+                                 g.Int8({m, kB, 1, 2 * kD}, scales[4]));
+    auto& d1_4d = g.Reshape(d1_out, {m, kB, 2, kD});
+    LiteRtTensorT* results[2];
+    for (int half = 0; half < 2; ++half) {
+      auto& weights = g.CenteredInt2Weights(
+          {kR4, kB * kD}, 1, down2[half], down2_scales[half], unit_zero_point);
+      auto& rows = g.Reshape(g.Slice(d1_4d, {0, 0, half, 0}, {m, kB, 1, kD}),
+                             {m, kB * kD});
+      results[half] =
+          &g.FullyConnected(rows, weights, g.Int8({m, kR4}, scales[5]));
+    }
+    auto& y_q =
+        g.Reshape(g.Concat(*results[0], *results[1], 1), {1, m, 2 * kR4});
+    return g.Dequantize(y_q);
+  }
+
   // The same MLP as the composite the carve tool makes of those ops, from
   // the FLOAT16 tensor `x` [1, m, 2 C] in front of its QUANTIZE.
-  LiteRtTensorT& BuildComposite(Graph& g, LiteRtTensorT& x, bool rank4) const {
+  LiteRtTensorT& BuildComposite(Graph& g, LiteRtTensorT& x, bool rank4,
+                                bool exported = false,
+                                const char* exported_name = "odml.blocked_ffw",
+                                const char* extra_attr_key = nullptr,
+                                const char* extra_attr_value = nullptr,
+                                bool unit_zero_point = false,
+                                float zero_point_value = -0.5f) const {
     const auto block_dims = [&](int inputs, int outputs) {
       return rank4 ? std::vector<int32_t>{1, kB, inputs, outputs}
                    : std::vector<int32_t>{kB, inputs, outputs};
@@ -836,15 +913,20 @@ struct FactorizedMlp {
     const size_t block_axis = rank4 ? 2 : 1;
     return g.FactorizedMlpComposite(
         x,
-        {&g.CenteredInt2Weights({kR1, kC}, 1, up1[0], up1_scales[0]),
-         &g.CenteredInt2Weights({kR1, kC}, 1, up1[1], up1_scales[1]),
+        {&g.CenteredInt2Weights({kR1, kC}, 1, up1[0], up1_scales[0],
+                                unit_zero_point, zero_point_value),
+         &g.CenteredInt2Weights({kR1, kC}, 1, up1[1], up1_scales[1],
+                                unit_zero_point, zero_point_value),
          &g.CenteredInt2Weights(block_dims(kK2, kN), block_axis, up2,
-                                up2_scales),
+                                up2_scales, unit_zero_point, zero_point_value),
          &g.CenteredInt2Weights(block_dims(kN, 2 * kD), block_axis, down1,
-                                down1_scales),
-         &g.CenteredInt2Weights({kR4, kB * kD}, 1, down2[0], down2_scales[0]),
-         &g.CenteredInt2Weights({kR4, kB * kD}, 1, down2[1], down2_scales[1])},
-        scales);
+                                down1_scales, unit_zero_point,
+                                zero_point_value),
+         &g.CenteredInt2Weights({kR4, kB * kD}, 1, down2[0], down2_scales[0],
+                                unit_zero_point, zero_point_value),
+         &g.CenteredInt2Weights({kR4, kB * kD}, 1, down2[1], down2_scales[1],
+                                unit_zero_point, zero_point_value)},
+        scales, exported, exported_name, extra_attr_key, extra_attr_value);
   }
 
   // The reference: the four products on the INT8 rows `xq`.
@@ -940,8 +1022,15 @@ struct FactorizedMlp {
 // four of the factorized MLP (for a decode step's one row, one launch that runs
 // the glue in front too), the query projection (it runs the glue in front of
 // it), a qkv rope.
-void RunBlockBack(int tokens, bool prefill, bool carved = false) {
-  SCOPED_TRACE(testing::Message() << tokens << " tokens, carved " << carved);
+void RunBlockBack(int tokens, bool prefill, bool carved = false,
+                  bool exported = false,
+                  const char* exported_name = "odml.blocked_ffw",
+                  RunResult* out_result = nullptr,
+                  bool unit_zero_point = false) {
+  SCOPED_TRACE(testing::Message()
+               << tokens << " tokens, carved " << carved << ", exported "
+               << exported << " (" << exported_name
+               << "), unit_zp=" << unit_zero_point);
   Random random(23 + tokens);
   const float attention_scale = 0.04118f;
   const float projected_scale = 0.05521f;
@@ -998,11 +1087,14 @@ void RunBlockBack(int tokens, bool prefill, bool carved = false) {
   };
   auto& x1 = residual(x, projected, norm_after_attention, 0);
   // The carved model has the MLP as one composite between the FLOAT16
-  // tensors around it; the model as exported has its ops.
+  // tensors around it, and so has a model exported with the composite (whose
+  // block weights have no leading 1); a model exported without it has its ops.
   LiteRtTensorT* mlp_out = nullptr;
-  if (carved) {
-    mlp_out = &factorized_mlp.BuildComposite(g, g.Norm(x1, norm_before_mlp),
-                                             /*rank4=*/!prefill);
+  if (carved || exported) {
+    mlp_out = &factorized_mlp.BuildComposite(
+        g, g.Norm(x1, norm_before_mlp), /*rank4=*/!prefill && !exported,
+        exported, exported_name, /*extra_attr_key=*/nullptr,
+        /*extra_attr_value=*/nullptr, unit_zero_point);
   } else {
     auto& mlp_in =
         g.Quantize(g.Reshape(g.Norm(x1, norm_before_mlp), {tokens, kWidth}),
@@ -1109,6 +1201,9 @@ void RunBlockBack(int tokens, bool prefill, bool carved = false) {
       rope, std::vector<int8_t>(q_rows.begin(), q_rows.end()), position_values,
       q_norm, {}, {}, ref::InverseTimescales(kDepth, 1.0f, 10000.0f));
   ExpectRotated(HalfFloats(result.outputs["q"]), expected.q, "q");
+  if (out_result != nullptr) {
+    *out_result = std::move(result);
+  }
 }
 
 TEST(QuantLinearLoweringTest, BackOfADecodeBlock) {
@@ -1124,6 +1219,133 @@ TEST(QuantLinearLoweringTest, BackOfAPrefillBlock) {
 TEST(QuantLinearLoweringTest, BackOfACarvedBlock) {
   RunBlockBack(/*tokens=*/1, /*prefill=*/false, /*carved=*/true);
   RunBlockBack(/*tokens=*/6, /*prefill=*/true, /*carved=*/true);
+}
+
+// The same blocks of a model exported with the composite: odml.blocked_ffw and
+// odml.block_ffw lower identically to odml.factorized_mlp, bit for bit, across
+// decode (1 token, rank-3 block weights) and prefill (6 tokens).
+TEST(QuantLinearLoweringTest, BackOfAnExportedCompositeBlock) {
+  RunResult carved_decode;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(/*tokens=*/1, /*prefill=*/false,
+                                       /*carved=*/true, /*exported=*/false,
+                                       "odml.blocked_ffw", &carved_decode));
+  RunResult exported_decode;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(/*tokens=*/1, /*prefill=*/false,
+                                       /*carved=*/false, /*exported=*/true,
+                                       "odml.blocked_ffw", &exported_decode));
+  EXPECT_EQ(exported_decode.outputs["x2"], carved_decode.outputs["x2"]);
+  EXPECT_EQ(exported_decode.outputs["q"], carved_decode.outputs["q"]);
+
+  RunResult alias_decode;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(/*tokens=*/1, /*prefill=*/false,
+                                       /*carved=*/false, /*exported=*/true,
+                                       "odml.block_ffw", &alias_decode));
+  EXPECT_EQ(alias_decode.outputs["x2"], carved_decode.outputs["x2"]);
+  EXPECT_EQ(alias_decode.outputs["q"], carved_decode.outputs["q"]);
+
+  RunResult carved_prefill;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(/*tokens=*/6, /*prefill=*/true,
+                                       /*carved=*/true, /*exported=*/false,
+                                       "odml.blocked_ffw", &carved_prefill));
+  RunResult exported_prefill;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(/*tokens=*/6, /*prefill=*/true,
+                                       /*carved=*/false, /*exported=*/true,
+                                       "odml.blocked_ffw", &exported_prefill));
+  EXPECT_EQ(exported_prefill.outputs["x2"], carved_prefill.outputs["x2"]);
+  EXPECT_EQ(exported_prefill.outputs["q"], carved_prefill.outputs["q"]);
+}
+
+// Exported composites carrying a dynamic quantization spec or unknown
+// attribute are declined cleanly with their tracked-ops reject token.
+TEST(QuantLinearLoweringTest, ExportedCompositeDeclinesDynamicAndUnknownAttrs) {
+  Random random(41);
+  const FactorizedMlp factorized_mlp(random);
+  const auto* context = LrtGetCompilerContext();
+
+  {
+    Graph g;
+    auto& x = g.Input(kLiteRtElementTypeFloat16, {1, 1, kWidth}, "x");
+    auto& out = factorized_mlp.BuildComposite(
+        g, x, /*rank4=*/false, /*exported=*/true, "odml.blocked_ffw",
+        /*extra_attr_key=*/"u1_quant_spec", /*extra_attr_value=*/"dynamic");
+    g.Output(out, "y");
+    ASSERT_EQ(g.subgraph().Ops().size(), 1u);
+    const litert::compiler::Op op(context, g.subgraph().Ops()[0]);
+    EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(op));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
+    EXPECT_STREQ(tracked.kind, "odml.blocked_ffw");
+    EXPECT_STREQ(tracked.reject_reason, "dynamic_quant");
+  }
+
+  {
+    Graph g;
+    auto& x = g.Input(kLiteRtElementTypeFloat16, {1, 1, kWidth}, "x");
+    auto& out = factorized_mlp.BuildComposite(
+        g, x, /*rank4=*/false, /*exported=*/true, "odml.block_ffw",
+        /*extra_attr_key=*/"extra_attr", /*extra_attr_value=*/"1");
+    g.Output(out, "y");
+    ASSERT_EQ(g.subgraph().Ops().size(), 1u);
+    const litert::compiler::Op op(context, g.subgraph().Ops()[0]);
+    EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(op));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
+    EXPECT_STREQ(tracked.kind, "odml.block_ffw");
+    EXPECT_STREQ(tracked.reject_reason, "unknown_attribute");
+  }
+}
+
+// Exported composites whose six weights carry one-element `[1] * rank` `-0.5f`
+// zero-point tensors ([1, 1] edge, [1, 1, 1] block) lower bit-identically to
+// the per-output zero-point form across decode (1 token) and prefill (6
+// tokens).
+TEST(QuantLinearLoweringTest,
+     ExportedCompositeWithUnitZeroPointsMatchesPerOutput) {
+  RunResult per_out_decode;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(
+      /*tokens=*/1, /*prefill=*/false, /*carved=*/false, /*exported=*/true,
+      "odml.blocked_ffw", &per_out_decode, /*unit_zero_point=*/false));
+  RunResult unit_decode;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(
+      /*tokens=*/1, /*prefill=*/false, /*carved=*/false, /*exported=*/true,
+      "odml.blocked_ffw", &unit_decode, /*unit_zero_point=*/true));
+  EXPECT_EQ(unit_decode.outputs["x2"], per_out_decode.outputs["x2"]);
+  EXPECT_EQ(unit_decode.outputs["q"], per_out_decode.outputs["q"]);
+
+  RunResult per_out_prefill;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(
+      /*tokens=*/6, /*prefill=*/true, /*carved=*/false, /*exported=*/true,
+      "odml.blocked_ffw", &per_out_prefill, /*unit_zero_point=*/false));
+  RunResult unit_prefill;
+  ASSERT_NO_FATAL_FAILURE(RunBlockBack(
+      /*tokens=*/6, /*prefill=*/true, /*carved=*/false, /*exported=*/true,
+      "odml.blocked_ffw", &unit_prefill, /*unit_zero_point=*/true));
+  EXPECT_EQ(unit_prefill.outputs["x2"], per_out_prefill.outputs["x2"]);
+  EXPECT_EQ(unit_prefill.outputs["q"], per_out_prefill.outputs["q"]);
+}
+
+// Exported composites with one-element `[1] * rank` zero points whose value is
+// not `-0.5f` are declined with `weights_form`.
+TEST(QuantLinearLoweringTest,
+     ExportedCompositeDeclinesNonCenteredUnitZeroPoint) {
+  Random random(43);
+  const FactorizedMlp factorized_mlp(random);
+  const auto* context = LrtGetCompilerContext();
+
+  for (const float bad_zp : {0.0f, -0.25f}) {
+    SCOPED_TRACE(bad_zp);
+    Graph g;
+    auto& x = g.Input(kLiteRtElementTypeFloat16, {1, 1, kWidth}, "x");
+    auto& out = factorized_mlp.BuildComposite(
+        g, x, /*rank4=*/false, /*exported=*/true, "odml.blocked_ffw",
+        /*extra_attr_key=*/nullptr, /*extra_attr_value=*/nullptr,
+        /*unit_zero_point=*/true, /*zero_point_value=*/bad_zp);
+    g.Output(out, "y");
+    ASSERT_EQ(g.subgraph().Ops().size(), 1u);
+    const litert::compiler::Op op(context, g.subgraph().Ops()[0]);
+    EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(op));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
+    EXPECT_STREQ(tracked.kind, "odml.blocked_ffw");
+    EXPECT_STREQ(tracked.reject_reason, "weights_form");
+  }
 }
 
 // The tail of the decode graph: the final norm, whose FLOAT16 result is the
@@ -1406,6 +1628,463 @@ TEST(QuantLinearLoweringTest, ProductsBetweenFloat32TensorsKeepTheirLowering) {
     }
     expected *= scales[row];
     EXPECT_NEAR(y[row], expected, 0.02f * std::fabs(expected) + 1e-2f) << row;
+  }
+}
+
+// Plain centered INT2 FULLY_CONNECTED and BATCH_MATMUL ops are taken at
+// partition time only when they belong to a matched plain-op factorized MLP
+// (or, for FLOAT16->FLOAT16 FULLY_CONNECTED, as the vocabulary logits head);
+// orphan INT8->INT8 centered INT2 products are declined cleanly.
+TEST(QuantLinearLoweringTest,
+     PlainOpFactorizedMlpProductsSupportedAndOrphansDeclined) {
+  Random random(59);
+  const FactorizedMlp factorized_mlp(random);
+  const auto* context = LrtGetCompilerContext();
+
+  // Plain-op factorized MLP graphs (decode tokens=1 rank-4 weights and prefill
+  // tokens=6 rank-3 weights, with both per-output and unit `[1] * rank` zero
+  // points): all six centered INT2 products are taken and reported as one
+  // 24-op / 6-product group.
+  for (const auto& [tokens, rank4] :
+       {std::pair<int, bool>{1, true}, std::pair<int, bool>{6, false}}) {
+    for (const bool unit_zp : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "tokens=" << tokens << " rank4="
+                                      << rank4 << " unit_zp=" << unit_zp);
+      Graph g;
+      auto& x = g.Input(kLiteRtElementTypeFloat16, {1, tokens, kWidth}, "x");
+      auto& xq =
+          g.Quantize(g.Reshape(x, {tokens, kWidth}), factorized_mlp.scales[0]);
+      auto& yq = factorized_mlp.Build(g, xq, tokens, rank4, unit_zp);
+      g.Output(g.Dequantize(g.Reshape(yq, {1, tokens, kWidth})), "y");
+
+      int fc_count = 0;
+      int bmm_count = 0;
+      for (auto* op_ptr : g.subgraph().Ops()) {
+        const litert::compiler::Op op(context, op_ptr);
+        EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(op))
+            << "op code " << op_ptr->OpCode();
+        if (op_ptr->OpCode() == kLiteRtOpCodeTflFullyConnected) ++fc_count;
+        if (op_ptr->OpCode() == kLiteRtOpCodeTflBatchMatmul) ++bmm_count;
+      }
+      EXPECT_EQ(fc_count, 4);
+      EXPECT_EQ(bmm_count, 2);
+
+      const auto groups = litert::nvidia::CollectFactorizedMlpProductGroups(
+          litert::compiler::Subgraph(context, &g.subgraph()));
+      ASSERT_EQ(groups.size(), 1u);
+      EXPECT_EQ(groups[0].members.size(), 24u);
+      EXPECT_EQ(groups[0].products.size(), 6u);
+    }
+  }
+
+  // Orphan INT8->INT8 centered INT2 FULLY_CONNECTED and BATCH_MATMUL ops are
+  // declined for both per-output and `[1] * rank` zero points.
+  for (const bool unit_zp : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "orphan unit_zp=" << unit_zp);
+    {
+      Graph g;
+      auto& x = g.Input(kLiteRtElementTypeInt8, {1, FactorizedMlp::kC}, "x");
+      x.SetQarams(MakePerTensorQuantization(factorized_mlp.scales[0], 0));
+      auto& w = g.CenteredInt2Weights({FactorizedMlp::kR1, FactorizedMlp::kC},
+                                      1, factorized_mlp.up1[0],
+                                      factorized_mlp.up1_scales[0], unit_zp);
+      auto& y = g.FullyConnected(
+          x, w, g.Int8({1, FactorizedMlp::kR1}, factorized_mlp.scales[1]));
+      g.Output(y, "y");
+      ASSERT_EQ(g.subgraph().Ops().size(), 1u);
+      EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(
+          litert::compiler::Op(context, g.subgraph().Ops()[0])));
+      EXPECT_TRUE(litert::nvidia::CollectFactorizedMlpProductGroups(
+                      litert::compiler::Subgraph(context, &g.subgraph()))
+                      .empty());
+    }
+    for (const bool rank4 : {false, true}) {
+      Graph g;
+      auto& x = g.Input(kLiteRtElementTypeInt8,
+                        {1, FactorizedMlp::kB, 1, FactorizedMlp::kK2}, "x");
+      x.SetQarams(MakePerTensorQuantization(factorized_mlp.scales[1], 0));
+      const std::vector<int32_t> dims =
+          rank4 ? std::vector<int32_t>{1, FactorizedMlp::kB, FactorizedMlp::kK2,
+                                       FactorizedMlp::kN}
+                : std::vector<int32_t>{FactorizedMlp::kB, FactorizedMlp::kK2,
+                                       FactorizedMlp::kN};
+      auto& w = g.CenteredInt2Weights(dims, rank4 ? 2 : 1, factorized_mlp.up2,
+                                      factorized_mlp.up2_scales, unit_zp);
+      auto& y =
+          g.BatchMatmul(x, w,
+                        g.Int8({1, FactorizedMlp::kB, 1, FactorizedMlp::kN},
+                               factorized_mlp.scales[2]));
+      g.Output(y, "y");
+      ASSERT_EQ(g.subgraph().Ops().size(), 1u);
+      EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(
+          litert::compiler::Op(context, g.subgraph().Ops()[0])));
+      EXPECT_TRUE(litert::nvidia::CollectFactorizedMlpProductGroups(
+                      litert::compiler::Subgraph(context, &g.subgraph()))
+                      .empty());
+    }
+    // Standalone FLOAT16->FLOAT16 centered INT2 logits head stays supported.
+    {
+      constexpr int kVocab = 128;
+      const auto head_weights = random.Bytes(kVocab * kWidth / 4);
+      const auto head_scales = random.Floats(kVocab, 0.02f, 0.025f);
+      Graph g;
+      auto& x = g.Input(kLiteRtElementTypeFloat16, {1, 1, kWidth}, "x");
+      auto& w = g.CenteredInt2Weights({kVocab, kWidth}, 1, head_weights,
+                                      head_scales, unit_zp);
+      auto& y = g.FullyConnected(
+          x, w, g.Tensor(kLiteRtElementTypeFloat16, {1, 1, kVocab}));
+      g.Output(y, "logits");
+      ASSERT_EQ(g.subgraph().Ops().size(), 1u);
+      EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(
+          litert::compiler::Op(context, g.subgraph().Ops()[0])));
+    }
+  }
+}
+
+// When an exported odml.blocked_ffw composite is declined (for instance due to
+// dynamic quantization) and inlined into its 26-op decomposition (4-D middle
+// tensors around SiLU, `[1] * rank` `-0.5f` zero points), all six centered INT2
+// products are declined while the remaining 20 ops stay eligible; every taken
+// island compiles and runs cleanly on TensorRT without hitting
+// `Unsupported TensorRT quantization metadata`, and interleaving CPU fallback
+// for the six declined products matches the host reference.
+TEST(QuantLinearLoweringTest,
+     ExportedDecompositionDeclinesProductsAndCompilesSupportedIslands) {
+  Random random(67);
+  FactorizedMlp mlp(random);
+  // Exact powers of two keep INT8<->BF16 island boundary round-trips exact on
+  // the data-movement islands while exercising the full 6-product pipeline.
+  // They shrink from stage to stage so that the INT8 values of every stage
+  // span most of their range: with coarser scales the result is almost all
+  // zeros and the comparisons below could not fail.
+  const float exact_scales[6] = {1.0f / 32,  1.0f / 128,  1.0f / 256,
+                                 1.0f / 256, 1.0f / 2048, 1.0f / 8192};
+  std::copy_n(exact_scales, 6, mlp.scales);
+  const auto* context = LrtGetCompilerContext();
+
+  // First confirm the declined exported composite with unit zero points is
+  // rejected before inlining.
+  {
+    Graph declined;
+    auto& x = declined.Input(kLiteRtElementTypeFloat16, {1, 1, kWidth}, "x");
+    auto& out = mlp.BuildComposite(
+        declined, x, /*rank4=*/false, /*exported=*/true, "odml.blocked_ffw",
+        /*extra_attr_key=*/"u1_quant_spec", /*extra_attr_value=*/"dynamic",
+        /*unit_zero_point=*/true);
+    declined.Output(out, "y");
+    ASSERT_EQ(declined.subgraph().Ops().size(), 1u);
+    const litert::compiler::Op op(context, declined.subgraph().Ops()[0]);
+    EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(op));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
+    EXPECT_STREQ(tracked.kind, "odml.blocked_ffw");
+    EXPECT_STREQ(tracked.reject_reason, "dynamic_quant");
+  }
+
+  const auto int8_bytes_to_floats = [](const std::vector<uint8_t>& bytes) {
+    std::vector<float> out(bytes.size());
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      out[i] = static_cast<float>(static_cast<int8_t>(bytes[i]));
+    }
+    return out;
+  };
+  const auto floats_to_int8_bytes = [](const std::vector<float>& values) {
+    std::vector<uint8_t> out(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+      out[i] = static_cast<uint8_t>(static_cast<int8_t>(values[i]));
+    }
+    return out;
+  };
+
+  for (const int tokens : {1, 6}) {
+    SCOPED_TRACE(testing::Message() << "tokens=" << tokens);
+    // Partition predicate check on the full 26-op inlined decomposition.
+    {
+      Graph decomp;
+      auto& x =
+          decomp.Input(kLiteRtElementTypeFloat16, {1, tokens, kWidth}, "x");
+      auto& y = mlp.BuildExportedDecomposition(decomp, x, tokens,
+                                               /*unit_zero_point=*/true);
+      decomp.Output(y, "y");
+      ASSERT_EQ(decomp.subgraph().Ops().size(), 26u);
+      EXPECT_TRUE(litert::nvidia::CollectFactorizedMlpProductGroups(
+                      litert::compiler::Subgraph(context, &decomp.subgraph()))
+                      .empty());
+      int declined_products = 0;
+      int supported_other = 0;
+      for (auto* op_ptr : decomp.subgraph().Ops()) {
+        const litert::compiler::Op op(context, op_ptr);
+        const bool is_product =
+            op_ptr->OpCode() == kLiteRtOpCodeTflFullyConnected ||
+            op_ptr->OpCode() == kLiteRtOpCodeTflBatchMatmul;
+        if (is_product) {
+          EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(op))
+              << "op code " << op_ptr->OpCode();
+          ++declined_products;
+        } else {
+          EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(op))
+              << "op code " << op_ptr->OpCode();
+          ++supported_other;
+        }
+      }
+      EXPECT_EQ(declined_products, 6);
+      EXPECT_EQ(supported_other, 20);
+    }
+
+    // Build and run all five taken non-product islands on TensorRT,
+    // interleaving CPU `ref::Linear` for the six declined centered INT2
+    // products, and compare the hybrid output against the host reference.
+    const auto x_values = RoundedToFp16(
+        random.Floats(static_cast<size_t>(tokens) * kWidth, -3.5f, 3.5f));
+    std::vector<float> xq_ref(x_values.size());
+    for (size_t i = 0; i < x_values.size(); ++i) {
+      xq_ref[i] = static_cast<float>(
+          ref::Quantize(x_values[i], ref::RoundToFp16(1.0f / mlp.scales[0])));
+    }
+
+    // Island 0: QUANTIZE -> RESHAPE -> SLICE x 2.
+    RunResult island0;
+    {
+      Graph g;
+      auto& x = g.Input(kLiteRtElementTypeFloat16, {1, tokens, kWidth}, "x");
+      auto& x_2d = g.Reshape(g.Quantize(x, mlp.scales[0]), {tokens, kWidth});
+      g.Output(g.Slice(x_2d, {0, 0}, {tokens, FactorizedMlp::kC}), "xi0");
+      g.Output(
+          g.Slice(x_2d, {0, FactorizedMlp::kC}, {tokens, FactorizedMlp::kC}),
+          "xi1");
+      ASSERT_NO_FATAL_FAILURE(
+          RunGraph(g, {{"x", HalfBytes(x_values)}}, &island0));
+    }
+    const auto xi0 = int8_bytes_to_floats(island0.outputs["xi0"]);
+    const auto xi1 = int8_bytes_to_floats(island0.outputs["xi1"]);
+    for (int t = 0; t < tokens; ++t) {
+      for (int c = 0; c < FactorizedMlp::kC; ++c) {
+        EXPECT_EQ(xi0[static_cast<size_t>(t) * FactorizedMlp::kC + c],
+                  xq_ref[static_cast<size_t>(t) * kWidth + c]);
+        EXPECT_EQ(
+            xi1[static_cast<size_t>(t) * FactorizedMlp::kC + c],
+            xq_ref[static_cast<size_t>(t) * kWidth + FactorizedMlp::kC + c]);
+      }
+    }
+
+    const auto ratio = [&](int from, int to) {
+      return static_cast<double>(mlp.scales[from]) /
+             static_cast<double>(mlp.scales[to]);
+    };
+
+    // Declined products 1 & 2 (CPU): up1_0, up1_1.
+    LiteRtNvidiaQuantLinearParams up1_params = {};
+    up1_params.layout = kLiteRtNvidiaQuantLayoutRows;
+    up1_params.bit_width = 2;
+    up1_params.rows = FactorizedMlp::kR1;
+    up1_params.columns = FactorizedMlp::kC;
+    up1_params.segments = 1;
+    up1_params.swap0 = 1;
+    up1_params.swap1 = 1;
+    up1_params.requant = kLiteRtNvidiaQuantRequantDouble;
+    up1_params.ratio = ratio(0, 1);
+    const auto u1_0 = ref::Linear(up1_params, tokens, xi0, mlp.up1[0],
+                                  mlp.up1_scales[0], {}, {});
+    const auto u1_1 = ref::Linear(up1_params, tokens, xi1, mlp.up1[1],
+                                  mlp.up1_scales[1], {}, {});
+
+    // Island 1: RESHAPE x 2 -> CONCATENATION(axis=2) -> RESHAPE.
+    RunResult island1;
+    {
+      Graph g;
+      auto& in0 =
+          g.Input(kLiteRtElementTypeInt8, {tokens, FactorizedMlp::kR1}, "u1_0");
+      in0.SetQarams(MakePerTensorQuantization(mlp.scales[1], 0));
+      auto& in1 =
+          g.Input(kLiteRtElementTypeInt8, {tokens, FactorizedMlp::kR1}, "u1_1");
+      in1.SetQarams(MakePerTensorQuantization(mlp.scales[1], 0));
+      auto& r0 = g.Reshape(in0, {tokens, FactorizedMlp::kB, 1,
+                                 FactorizedMlp::kR1 / FactorizedMlp::kB});
+      auto& r1 = g.Reshape(in1, {tokens, FactorizedMlp::kB, 1,
+                                 FactorizedMlp::kR1 / FactorizedMlp::kB});
+      auto& u2_in = g.Reshape(g.Concat(r0, r1, 2), {tokens, FactorizedMlp::kB,
+                                                    1, FactorizedMlp::kK2});
+      g.Output(u2_in, "u2_in");
+      ASSERT_NO_FATAL_FAILURE(RunGraph(g,
+                                       {{"u1_0", floats_to_int8_bytes(u1_0)},
+                                        {"u1_1", floats_to_int8_bytes(u1_1)}},
+                                       &island1));
+    }
+    const auto u2_in = int8_bytes_to_floats(island1.outputs["u2_in"]);
+    constexpr int kChunk = FactorizedMlp::kR1 / FactorizedMlp::kB;
+    for (int t = 0; t < tokens; ++t) {
+      for (int b = 0; b < FactorizedMlp::kB; ++b) {
+        for (int c = 0; c < kChunk; ++c) {
+          const size_t dst = (static_cast<size_t>(t) * FactorizedMlp::kB + b) *
+                                 FactorizedMlp::kK2 +
+                             c;
+          const size_t src =
+              static_cast<size_t>(t) * FactorizedMlp::kR1 + b * kChunk + c;
+          EXPECT_EQ(u2_in[dst], u1_0[src]);
+          EXPECT_EQ(u2_in[dst + kChunk], u1_1[src]);
+        }
+      }
+    }
+
+    // Declined product 3 (CPU): up2.
+    LiteRtNvidiaQuantLinearParams up2_params = {};
+    up2_params.layout = kLiteRtNvidiaQuantLayoutBlocks;
+    up2_params.bit_width = 2;
+    up2_params.rows = FactorizedMlp::kB * FactorizedMlp::kN;
+    up2_params.columns = FactorizedMlp::kK2;
+    up2_params.segments = FactorizedMlp::kB;
+    up2_params.swap0 = 1;
+    up2_params.swap1 = 1;
+    up2_params.requant = kLiteRtNvidiaQuantRequantDouble;
+    up2_params.ratio = ratio(1, 2);
+    const auto mid_q =
+        ref::Linear(up2_params, tokens, u2_in, mlp.up2, mlp.up2_scales, {}, {});
+
+    // Island 2 (4-D SiLU): DEQUANTIZE -> LOGISTIC, MUL -> QUANTIZE.
+    RunResult island2;
+    {
+      Graph g;
+      auto& in =
+          g.Input(kLiteRtElementTypeInt8,
+                  {tokens, FactorizedMlp::kB, 1, FactorizedMlp::kN}, "mid_q");
+      in.SetQarams(MakePerTensorQuantization(mlp.scales[2], 0));
+      auto& real = g.Dequantize(in);
+      auto& act = g.Binary(kLiteRtOpCodeTflMul, real,
+                           g.Unary(kLiteRtOpCodeTflLogistic, real));
+      g.Output(g.Quantize(act, mlp.scales[3]), "d1_in");
+      ASSERT_NO_FATAL_FAILURE(
+          RunGraph(g, {{"mid_q", floats_to_int8_bytes(mid_q)}}, &island2));
+    }
+    const auto d1_in = int8_bytes_to_floats(island2.outputs["d1_in"]);
+    ASSERT_EQ(d1_in.size(), mid_q.size());
+    // Island 2 has no quant products so it executes in BF16 activation mode;
+    // every element must stay within 1 INT8 LSB of the FP16 SiLU host table.
+    for (size_t i = 0; i < mid_q.size(); ++i) {
+      const float x_f =
+          ref::RoundToFp16(mid_q[i] * ref::RoundToFp16(mlp.scales[2]));
+      const float logistic = ref::RoundToFp16(static_cast<float>(
+          1.0 / (1.0 + std::exp(-static_cast<double>(x_f)))));
+      const int expected_q =
+          ref::Quantize(ref::RoundToFp16(x_f * logistic),
+                        ref::RoundToFp16(1.0f / mlp.scales[3]));
+      EXPECT_LE(std::fabs(d1_in[i] - static_cast<float>(expected_q)), 1.0f)
+          << "index=" << i;
+    }
+
+    // Declined product 4 (CPU): down1.
+    LiteRtNvidiaQuantLinearParams down1_params = {};
+    down1_params.layout = kLiteRtNvidiaQuantLayoutBlocks;
+    down1_params.bit_width = 2;
+    down1_params.rows = FactorizedMlp::kB * 2 * FactorizedMlp::kD;
+    down1_params.columns = FactorizedMlp::kN;
+    down1_params.segments = FactorizedMlp::kB;
+    down1_params.swap0 = 1;
+    down1_params.swap1 = 1;
+    down1_params.requant = kLiteRtNvidiaQuantRequantDouble;
+    down1_params.ratio = ratio(3, 4);
+    const auto d1_out = ref::Linear(down1_params, tokens, d1_in, mlp.down1,
+                                    mlp.down1_scales, {}, {});
+
+    // Island 3: RESHAPE -> SLICE x 2 -> RESHAPE x 2.
+    RunResult island3;
+    {
+      Graph g;
+      auto& in = g.Input(kLiteRtElementTypeInt8,
+                         {tokens, FactorizedMlp::kB, 1, 2 * FactorizedMlp::kD},
+                         "d1_out");
+      in.SetQarams(MakePerTensorQuantization(mlp.scales[4], 0));
+      auto& d1_4d =
+          g.Reshape(in, {tokens, FactorizedMlp::kB, 2, FactorizedMlp::kD});
+      g.Output(
+          g.Reshape(g.Slice(d1_4d, {0, 0, 0, 0},
+                            {tokens, FactorizedMlp::kB, 1, FactorizedMlp::kD}),
+                    {tokens, FactorizedMlp::kB * FactorizedMlp::kD}),
+          "d2_in0");
+      g.Output(
+          g.Reshape(g.Slice(d1_4d, {0, 0, 1, 0},
+                            {tokens, FactorizedMlp::kB, 1, FactorizedMlp::kD}),
+                    {tokens, FactorizedMlp::kB * FactorizedMlp::kD}),
+          "d2_in1");
+      ASSERT_NO_FATAL_FAILURE(
+          RunGraph(g, {{"d1_out", floats_to_int8_bytes(d1_out)}}, &island3));
+    }
+    const auto d2_in0 = int8_bytes_to_floats(island3.outputs["d2_in0"]);
+    const auto d2_in1 = int8_bytes_to_floats(island3.outputs["d2_in1"]);
+    for (int t = 0; t < tokens; ++t) {
+      for (int b = 0; b < FactorizedMlp::kB; ++b) {
+        for (int d = 0; d < FactorizedMlp::kD; ++d) {
+          const size_t dst = (static_cast<size_t>(t) * FactorizedMlp::kB + b) *
+                                 FactorizedMlp::kD +
+                             d;
+          const size_t src = (static_cast<size_t>(t) * FactorizedMlp::kB + b) *
+                                 (2 * FactorizedMlp::kD) +
+                             d;
+          EXPECT_EQ(d2_in0[dst], d1_out[src]);
+          EXPECT_EQ(d2_in1[dst], d1_out[src + FactorizedMlp::kD]);
+        }
+      }
+    }
+
+    // Declined products 5 & 6 (CPU): down2_0, down2_1.
+    LiteRtNvidiaQuantLinearParams down2_params = {};
+    down2_params.layout = kLiteRtNvidiaQuantLayoutRows;
+    down2_params.bit_width = 2;
+    down2_params.rows = FactorizedMlp::kR4;
+    down2_params.columns = FactorizedMlp::kB * FactorizedMlp::kD;
+    down2_params.segments = 1;
+    down2_params.swap0 = 1;
+    down2_params.swap1 = 1;
+    down2_params.requant = kLiteRtNvidiaQuantRequantDouble;
+    down2_params.ratio = ratio(4, 5);
+    const auto d2_0 = ref::Linear(down2_params, tokens, d2_in0, mlp.down2[0],
+                                  mlp.down2_scales[0], {}, {});
+    const auto d2_1 = ref::Linear(down2_params, tokens, d2_in1, mlp.down2[1],
+                                  mlp.down2_scales[1], {}, {});
+
+    // Island 4: CONCATENATION(axis=1) -> RESHAPE -> DEQUANTIZE.
+    RunResult island4;
+    {
+      Graph g;
+      auto& in0 =
+          g.Input(kLiteRtElementTypeInt8, {tokens, FactorizedMlp::kR4}, "d2_0");
+      in0.SetQarams(MakePerTensorQuantization(mlp.scales[5], 0));
+      auto& in1 =
+          g.Input(kLiteRtElementTypeInt8, {tokens, FactorizedMlp::kR4}, "d2_1");
+      in1.SetQarams(MakePerTensorQuantization(mlp.scales[5], 0));
+      auto& y = g.Dequantize(g.Reshape(g.Concat(in0, in1, 1),
+                                       {1, tokens, 2 * FactorizedMlp::kR4}));
+      g.Output(y, "y");
+      ASSERT_NO_FATAL_FAILURE(RunGraph(g,
+                                       {{"d2_0", floats_to_int8_bytes(d2_0)},
+                                        {"d2_1", floats_to_int8_bytes(d2_1)}},
+                                       &island4));
+    }
+    const auto hybrid_y = HalfFloats(island4.outputs["y"]);
+    // Exact check of Island 4's concat + reshape + dequantize output.
+    std::vector<float> expected_island4(static_cast<size_t>(tokens) *
+                                        (2 * FactorizedMlp::kR4));
+    for (int t = 0; t < tokens; ++t) {
+      for (int r = 0; r < FactorizedMlp::kR4; ++r) {
+        expected_island4[static_cast<size_t>(t) * (2 * FactorizedMlp::kR4) +
+                         r] =
+            d2_0[static_cast<size_t>(t) * FactorizedMlp::kR4 + r] *
+            mlp.scales[5];
+        expected_island4[static_cast<size_t>(t) * (2 * FactorizedMlp::kR4) +
+                         FactorizedMlp::kR4 + r] =
+            d2_1[static_cast<size_t>(t) * FactorizedMlp::kR4 + r] *
+            mlp.scales[5];
+      }
+    }
+    ExpectSame(hybrid_y, expected_island4, "hybrid_island4");
+
+    // End-to-end check against the pure-host `FactorizedMlp::Reference`
+    // (allowing only the small bounded BF16 SiLU rounding from Island 2).
+    const auto full_ref_q = mlp.Reference(xq_ref, tokens);
+    ASSERT_EQ(hybrid_y.size(), full_ref_q.size());
+    for (size_t i = 0; i < hybrid_y.size(); ++i) {
+      EXPECT_NEAR(hybrid_y[i], full_ref_q[i] * mlp.scales[5],
+                  4.0f * mlp.scales[5])
+          << "index=" << i;
+    }
   }
 }
 
