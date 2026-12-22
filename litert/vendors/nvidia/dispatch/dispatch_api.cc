@@ -102,6 +102,8 @@
 #include "litert/vendors/nvidia/dispatch/in_place_state.h"
 #include "litert/vendors/nvidia/dispatch/logits_snapshot.h"
 #include "litert/vendors/nvidia/dispatch/mask_fill_kernel.h"
+#include "litert/vendors/nvidia/dispatch/pending_copies.h"
+#include "litert/vendors/nvidia/dispatch/pending_copies_cuda.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
@@ -1916,6 +1918,43 @@ class RelaxedCaptureScope {
   cudaStreamCaptureMode mode_ = cudaStreamCaptureModeRelaxed;
 };
 
+// The device copies that LiteRtDispatchNvidiaCopyTensorBuffersAsync queued and
+// nobody has waited for yet (pending_copies.h). There are none in a process
+// that never calls that entry point.
+litert::nvidia::PendingCopies& PendingTensorBufferCopies() {
+  static auto* pending =
+      new litert::nvidia::PendingCopies(litert::nvidia::CudaPendingCopyOps());
+  return *pending;
+}
+
+// Waits for the queued copies. For every entry point that can observe or
+// change the contents of a buffer, free one, or queue work on the device,
+// before it does. Makes no device call when nothing is queued.
+LiteRtStatus JoinPendingCopies() {
+  litert::nvidia::PendingCopies& pending = PendingTensorBufferCopies();
+  if (pending.Empty()) {
+    return kLiteRtStatusOk;
+  }
+  RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  return CudaStatus(static_cast<cudaError_t>(pending.Join()),
+                    "waiting for the queued tensor buffer copies");
+}
+
+// Waits for the queued copies if one of them reads or writes the device
+// memory of `info`. For the host locks: the runtime locks buffers that no
+// queued copy touches right after it queued copies.
+LiteRtStatus JoinPendingCopiesOf(const CudaTensorBufferInfo& info) {
+  litert::nvidia::PendingCopies& pending = PendingTensorBufferCopies();
+  if (pending.Empty()) {
+    return kLiteRtStatusOk;
+  }
+  RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  return CudaStatus(static_cast<cudaError_t>(pending.JoinIfOverlapping(
+                        reinterpret_cast<uintptr_t>(info.memory_handle),
+                        std::max(info.bytes, CopyBytes(info)))),
+                    "waiting for the queued copies of a tensor buffer");
+}
+
 LiteRtStatus CreateCudaTensorBuffer(LiteRtGpuDeviceId device_id,
                                     LiteRtGpuQueueId queue_id,
                                     const LiteRtRankedTensorType* tensor_type,
@@ -1990,9 +2029,11 @@ LiteRtStatus ImportCudaTensorBuffer(LiteRtGpuDeviceId device_id,
 
 LiteRtStatus DestroyCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   RelaxedCaptureScope relaxed_capture;
+  // The buffer is freed whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingCopies();
   auto* info = AsCudaTensorBufferInfo(hw_memory_info);
   if (info == nullptr) {
-    return kLiteRtStatusOk;
+    return join_status;
   }
   CudaTensorBufferRegistry::Get().Remove(info);
   if (info->memory_handle != nullptr) {
@@ -2002,7 +2043,7 @@ LiteRtStatus DestroyCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
     GlobalFusedTopKRegistry().ForgetRange(info->memory_handle, info->bytes);
     DraftFeedRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
   }
-  LiteRtStatus status = kLiteRtStatusOk;
+  LiteRtStatus status = join_status;
   if (info->host_cache != nullptr) {
     if (info->host_cache_pinned) {
       LiteRtStatus free_host_status =
@@ -2033,6 +2074,7 @@ LiteRtStatus LockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info,
   if (info == nullptr || host_memory_ptr == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  LITERT_RETURN_IF_ERROR(JoinPendingCopiesOf(*info));
   if (info->locked) {
     return kLiteRtStatusErrorRuntimeFailure;
   }
@@ -2078,6 +2120,7 @@ LiteRtStatus UnlockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   if (info == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  LITERT_RETURN_IF_ERROR(JoinPendingCopiesOf(*info));
   if (!info->locked) {
     return kLiteRtStatusErrorRuntimeFailure;
   }
@@ -2118,6 +2161,7 @@ LiteRtStatus ClearCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   // Always relaxed: a clear can come while another engine captures, before
   // that engine is known to run on a thread of its own.
   RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  LITERT_RETURN_IF_ERROR(JoinPendingCopies());
   auto* info = AsCudaTensorBufferInfo(hw_memory_info);
   if (info == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -11154,12 +11198,14 @@ LiteRtStatus DeviceContextCreate(const LiteRtRuntimeContext* runtime_context,
 }
 
 LiteRtStatus DeviceContextDestroy(LiteRtDispatchDeviceContext device_context) {
+  // The context goes away whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingCopies();
   if (device_context != nullptr &&
       last_device_context == device_context->serial()) {
     last_device_context = 0;
   }
   delete device_context;
-  return kLiteRtStatusOk;
+  return join_status;
 }
 
 LiteRtStatus GetInputRequirements(
@@ -11222,11 +11268,13 @@ LiteRtStatus RegisterTensorBuffer(
 
 LiteRtStatus UnregisterTensorBuffer(LiteRtDispatchDeviceContext device_context,
                                     LiteRtTensorBufferHandle handle) {
+  // The buffer is unregistered whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingCopies();
   if (device_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   LITERT_RETURN_IF_ERROR(device_context->UnregisterTensorBuffer(handle));
-  return kLiteRtStatusOk;
+  return join_status;
 }
 
 LiteRtStatus InvocationContextCreate(
@@ -11260,8 +11308,10 @@ LiteRtStatus InvocationContextCreate(
 LiteRtStatus InvocationContextDestroy(
     LiteRtDispatchInvocationContext invocation_context) {
   RelaxedCaptureScope relaxed_capture;
+  // The context goes away whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingCopies();
   delete invocation_context;
-  return kLiteRtStatusOk;
+  return join_status;
 }
 
 LiteRtStatus InvocationContextSetSchedulingInfo(
@@ -11331,6 +11381,7 @@ LiteRtStatus DetachOutput(LiteRtDispatchInvocationContext invocation_context,
 }
 
 LiteRtStatus Invoke(LiteRtDispatchInvocationContext invocation_context) {
+  LITERT_RETURN_IF_ERROR(JoinPendingCopies());
   if (invocation_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -11420,9 +11471,15 @@ static const LiteRtCustomTensorBufferHandlersDef_V1 NvidiaTensorBufferHandlers =
         .supported_buffer_types = {kNvidiaCudaTensorBufferType},
     };
 
+// Copies on the device, in the order of `copies`. With `wait`, returns when
+// the copies are done. Without it, returns when they are queued, and they are
+// pending (PendingTensorBufferCopies) until the next JoinPendingCopies; a
+// batch with a host write that has not reached the device is waited for all
+// the same.
 LiteRtStatus CopyNvidiaTensorBuffers(
     const LiteRtRuntimeContext* runtime_context,
-    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
+    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies,
+    bool wait) {
   if (num_copies == 0) {
     return kLiteRtStatusOk;
   }
@@ -11607,13 +11664,16 @@ LiteRtStatus CopyNvidiaTensorBuffers(
 
   LiteRtStatus status = kLiteRtStatusOk;
   auto& buffer_registry = CudaTensorBufferRegistry::Get();
+  // Without `wait`: the bytes that the loop below uploads from the host.
+  size_t uploaded_bytes = 0;
   // Upload pending host writes for all sources AND destinations first, so a
   // partial write into a destination preserves host-written bytes outside the
   // copied slice and same-buffer copies observe the host writes.
   for (const HandleRange& range : all_handles) {
     const bool had_host_write = buffer_registry.AnyHostNewer(range.handle);
-    status = buffer_registry.Upload(range.handle, /*stream=*/nullptr, nullptr,
-                                    nullptr, nullptr, range.alloc_bytes);
+    status = buffer_registry.Upload(range.handle, /*stream=*/nullptr,
+                                    wait ? nullptr : &uploaded_bytes, nullptr,
+                                    nullptr, range.alloc_bytes);
     if (status != kLiteRtStatusOk) {
       break;
     }
@@ -11650,6 +11710,29 @@ LiteRtStatus CopyNvidiaTensorBuffers(
         break;
       }
     }
+  }
+
+  if (!wait && uploaded_bytes > 0) {
+    // An upload reads the host's copy of a buffer when the stream gets to it,
+    // and the host may write that copy again once this call returns: such a
+    // batch is waited for.
+    PendingTensorBufferCopies().NoteBlockingFallback();
+    wait = true;
+  }
+  if (!wait && status == kLiteRtStatusOk) {
+    // The copies are on the NULL stream of `target_device`, which is current.
+    std::vector<litert::nvidia::PendingCopies::Range> ranges;
+    ranges.reserve(2 * resolved.size());
+    size_t bytes = 0;
+    for (const litert::nvidia::ResolvedTensorBufferCopy& copy : resolved) {
+      ranges.push_back({reinterpret_cast<uintptr_t>(copy.src), copy.bytes});
+      ranges.push_back({reinterpret_cast<uintptr_t>(copy.dst), copy.bytes});
+      bytes += copy.bytes;
+    }
+    return CudaStatus(
+        static_cast<cudaError_t>(PendingTensorBufferCopies().NoteQueued(
+            target_device, ranges.data(), ranges.size(), bytes)),
+        "queuing tensor buffer copies");
   }
 
   const LiteRtStatus sync_status =
@@ -11689,6 +11772,7 @@ extern "C" void LiteRtDispatchNvidiaGreedySamplerDestroy(
 extern "C" LiteRtStatus LiteRtDispatchNvidiaGreedySamplerSampleF32(
     LiteRtDispatchNvidiaGreedySampler sampler, LiteRtTensorBuffer logits,
     size_t count, int32_t* token_id) {
+  LITERT_RETURN_IF_ERROR(JoinPendingCopies());
   return SampleNvidiaGreedy(static_cast<NvidiaGreedySamplerContext*>(sampler),
                             logits, 1, count, token_id,
                             /*legacy_f32_only=*/true);
@@ -11697,6 +11781,7 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaGreedySamplerSampleF32(
 extern "C" LiteRtStatus LiteRtDispatchNvidiaGreedySamplerSampleBatched(
     LiteRtDispatchNvidiaGreedySampler sampler, LiteRtTensorBuffer logits,
     size_t rows, size_t vocab_size, int32_t* token_ids) {
+  LITERT_RETURN_IF_ERROR(JoinPendingCopies());
   return SampleNvidiaGreedy(static_cast<NvidiaGreedySamplerContext*>(sampler),
                             logits, rows, vocab_size, token_ids,
                             /*legacy_f32_only=*/false);
@@ -11738,6 +11823,7 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesSelect(
     LiteRtDispatchNvidiaTopKCandidates selector, LiteRtTensorBuffer logits,
     size_t rows, size_t vocab_size, int32_t k, int32_t* ids, float* values,
     int32_t* row_flags) {
+  LITERT_RETURN_IF_ERROR(JoinPendingCopies());
   return SelectNvidiaTopKCandidates(
       static_cast<NvidiaTopKCandidatesContext*>(selector), logits, rows,
       vocab_size, k, ids, values, row_flags);
@@ -11745,7 +11831,37 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesSelect(
 
 extern "C" LiteRtStatus LiteRtDispatchNvidiaCopyTensorBuffers(
     const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
-  return CopyNvidiaTensorBuffers(static_runtime_context, copies, num_copies);
+  LITERT_RETURN_IF_ERROR(JoinPendingCopies());
+  return CopyNvidiaTensorBuffers(static_runtime_context, copies, num_copies,
+                                 /*wait=*/true);
+}
+
+// No join: the copies are queued on the stream of the pending ones, behind
+// them.
+extern "C" LiteRtStatus LiteRtDispatchNvidiaCopyTensorBuffersAsync(
+    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
+  return CopyNvidiaTensorBuffers(static_runtime_context, copies, num_copies,
+                                 /*wait=*/false);
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaJoinTensorBufferCopies(void) {
+  return JoinPendingCopies();
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaGetTensorBufferCopyStats(
+    LiteRtDispatchNvidiaTensorBufferCopyStats* stats) {
+  if (stats == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const litert::nvidia::PendingCopies::Stats pending =
+      PendingTensorBufferCopies().stats();
+  stats->queued_calls = pending.queued_calls;
+  stats->queued_copies = pending.queued_copies;
+  stats->queued_bytes = pending.queued_bytes;
+  stats->joins = pending.joins;
+  stats->joins_that_waited = pending.joins_that_waited;
+  stats->blocking_fallbacks = pending.blocking_fallbacks;
+  return kLiteRtStatusOk;
 }
 
 extern "C" LiteRtStatus LiteRtDispatchNvidiaStepSamplerSet(int32_t k, float p,

@@ -365,6 +365,8 @@ litert_dispatch_api(
         "fused_topk_registry.h",
         "in_place_state.h",
         "logits_snapshot.h",
+        "pending_copies.h",
+        "pending_copies_cuda.h",
         "tensor_buffer_copy.h",
         "tensor_buffer_layout.h",
         "tensor_buffer_view.h",
@@ -575,6 +577,44 @@ cc_test(
         "//litert/c:litert_common",
         "//litert/cc:litert_expected",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Bookkeeping of the device copies nobody has waited for yet: needs no GPU.
+cc_test(
+    name = "pending_copies_test",
+    srcs = [
+        "pending_copies.h",
+        "pending_copies_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The same bookkeeping with the CUDA calls of the dispatch library. Links no
+# TensorRT, so it runs on a remote GPU: bazel test --config=cuda.
+cc_test(
+    name = "pending_copies_gpu_test",
+    srcs = [
+        "pending_copies.h",
+        "pending_copies_cuda.h",
+        "pending_copies_gpu_test.cc",
+    ],
+    tags = [
+        "manual",
+        "requires-gpu-sm90",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
     ],
 )
 
