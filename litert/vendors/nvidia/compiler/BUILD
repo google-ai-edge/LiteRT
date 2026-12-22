@@ -1128,6 +1128,40 @@ cc_test(
     ],
 )
 
+# A KV cache the graph only reads, extended by rows of the graph's own before
+# odml.sdpa_transposed reads it: the form the plugin takes, without TensorRT.
+cc_library(
+    name = "cache_extension",
+    hdrs = ["cache_extension.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "cache_extension_test",
+    srcs = ["cache_extension_test.cc"],
+    deps = [
+        ":cache_extension",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
 # A vocabulary head with float weights above the cap on the float weights of
 # one FULLY_CONNECTED op: the form the plugin lowers over row ranges of its
 # weights and the ranges, without TensorRT.
@@ -2002,6 +2036,7 @@ cc_library(
         ":aux_stream_policy",
         ":blockwise_fc_weights",
         ":blockwise_int8_fc",
+        ":cache_extension",
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
@@ -2771,6 +2806,49 @@ cc_test(
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# odml.sdpa_transposed over read-only caches extended by rows of the graph's
+# own (cache_extension.h), as a graph holds it: the engine's cache contract
+# and its attention against the host reference.
+cc_test(
+    name = "cache_extension_graph_test",
+    srcs = ["cache_extension_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":cache_extension",
+        ":quant_attention_test_graph",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",

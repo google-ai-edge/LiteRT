@@ -97,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 87;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 88;
 
 enum class PartitionPolicy {
   kDefault,
@@ -926,6 +926,10 @@ std::string BuildCompilerSdkVersion() {
       // clears the decompositions of the composites it hands over and keeps
       // on the CPU every op that refers to another subgraph.
       "LITERT_NVIDIA_TENSORRT_COMPILE_V2",
+      // =0: inline odml.sdpa_transposed over a read-only cache extended by
+      // rows of the graph's own instead of running it on the CUDA attention
+      // plugin (cache_extension.h).
+      "LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_ATTENTION",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -59,6 +59,7 @@
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/blockwise_fc_weights.h"
 #include "litert/vendors/nvidia/compiler/blockwise_int8_fc.h"
+#include "litert/vendors/nvidia/compiler/cache_extension.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
@@ -1613,6 +1614,39 @@ std::optional<int32_t> SdpaTransposedGroup(const Op& op) {
     return std::nullopt;
   }
   return group;
+}
+
+// A cache the graph only reads, extended by rows of the graph's own before
+// odml.sdpa_transposed reads it (cache_extension.h): a model that attends
+// over the caches another engine keeps. The engine holds the extended cache
+// the way the other engine stores the cache (FP16, the values as
+// [B, H, S, D]) and the CUDA attention plugin reads it like the result of an
+// in-place update: the cache is copied once on the device, with no layout
+// conversion. Without it such a composite is inlined. Set
+// LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_ATTENTION=0 to inline it.
+bool CacheExtensionAttentionEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_ATTENTION",
+                    /*default_value=*/true);
+}
+
+// The extension `op` is (cache_extension.h) where extensions are on: the
+// same answer when the partition function asks and when the engine is built.
+std::optional<CacheExtension> EnabledCacheExtension(const Op& op) {
+  if (!CacheExtensionAttentionEnabled() ||
+      op.Code() != kLiteRtOpCodeTflConcatenation) {
+    return std::nullopt;
+  }
+  return MatchCacheExtension(op).extension;
+}
+
+// Why a CONCATENATION that odml.sdpa_transposed reads as a cache is not an
+// extension; null when it is one.
+const char* CacheExtensionRejectReason(const Op& op) {
+  if (const char* reason = MatchCacheExtension(op).reject_reason;
+      reason != nullptr) {
+    return reason;
+  }
+  return CacheExtensionAttentionEnabled() ? nullptr : kCacheExtensionSwitchOff;
 }
 
 // The composites over quantized KV caches (INT8 queries over the INT8 ring
@@ -4192,12 +4226,19 @@ Expected<bool> IsCompositeSupported(const Op& op) {
     }
     // The caches it reads are the outputs of an in-place cache update, or
     // inputs of the graph: caches another engine keeps (a drafter reading
-    // its base model's caches).
+    // its base model's caches), as they are or extended by rows of the
+    // graph's own (cache_extension.h).
     for (int i : {1, 2}) {
       if (op.Inputs()[i].IsSubgraphInput()) {
         continue;
       }
       const auto producer = op.Inputs()[i].GetDefiningOp();
+      if (producer) {
+        if (const auto extension = EnabledCacheExtension(*producer);
+            extension.has_value() && extension->values == (i == 2)) {
+          continue;
+        }
+      }
       if (!producer || producer->Code() != kLiteRtOpCodeShloComposite ||
           CompositeOpName(*producer) != "odml.cache_update" ||
           !DecodeCacheUpdateMode(*producer).has_value()) {
@@ -6328,6 +6369,7 @@ class TensorRtGraphBuilder {
         FindReadOnlyValueCaches(subgraph, read_only_value_cache_inputs));
     LITERT_RETURN_IF_ERROR(
         FindSharedCacheInputs(subgraph, shared_cache_inputs));
+    LITERT_RETURN_IF_ERROR(FindCacheExtensions(subgraph));
     memory_profiler_.Log("graph_build_begin");
     builder_.reset(nvinfer1::createInferBuilder(logger_));
     if (!builder_) {
@@ -11836,6 +11878,15 @@ class TensorRtGraphBuilder {
           use.user_arg_ind == 2) {
         continue;
       }
+      // The rows the graph adds to a value cache it only reads
+      // (cache_extension.h): the result is held as rows too
+      // (FindCacheExtensions).
+      if (update_op == nullptr && use.user_arg_ind == 0) {
+        if (const auto extension = EnabledCacheExtension(user);
+            extension.has_value() && extension->values) {
+          continue;
+        }
+      }
       if (use.user_arg_ind != 1) {
         return false;
       }
@@ -11964,6 +12015,76 @@ class TensorRtGraphBuilder {
           "Shared cache is not a partition input: " + *remaining.begin());
     }
     return {};
+  }
+
+  // The extensions (cache_extension.h) of the caches another engine keeps
+  // (shared_cache_inputs_), the value caches among them declared as rows by
+  // the read-only options, that an attention block reads
+  // (FindCompositeAttentionBlocks): each is lowered as the cache the engine
+  // holds followed by the graph's rows (LowerCacheExtension), the values as
+  // [B, H, S + n, D]. An extension of a cache that is not listed stays a
+  // CONCATENATION in the model's layout.
+  Expected<void> FindCacheExtensions(const Subgraph& subgraph) {
+    size_t found = 0;
+    for (const auto& op : subgraph.Ops()) {
+      const auto extension = EnabledCacheExtension(op);
+      if (!extension.has_value()) {
+        continue;
+      }
+      const Tensor base = op.Inputs()[0];
+      const Tensor result = op.Outputs()[0];
+      const bool shared = shared_cache_inputs_.count(base.Get()) != 0;
+      // The extension's one reader, as the block finder judges it.
+      const bool fused = Fp16ActivationsEnabled() &&
+                         SdpaTransposedGroup(result.Uses()[0].user).has_value();
+      if (extension->values) {
+        if (transposed_caches_.count(base.Get()) == 0) {
+          continue;
+        }
+        // The cache is declared as rows: a CONCATENATION along its columns
+        // has nothing to join.
+        if (!shared || !fused) {
+          return Error(kLiteRtStatusErrorInvalidArgument,
+                       "Read-only value cache extended by new rows must be "
+                       "a shared cache input read by a fused attention "
+                       "block: " +
+                           std::string(base.Name()));
+        }
+        transposed_caches_.insert(result.Get());
+      } else if (!shared || !fused) {
+        continue;
+      }
+      cache_extensions_[result.Get()] = extension->values;
+      ++found;
+    }
+    if (found != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX extending %zu read-only caches with new "
+                 "rows for the CUDA attention plugin",
+                 found);
+    }
+    return {};
+  }
+
+  // Whether `tensor` is a key cache (`values` false) or a value cache an
+  // attention block over odml.sdpa_transposed reads: the result of an
+  // in-place update of this graph, a cache another engine keeps
+  // (shared_cache_inputs_; its values declared as rows by the read-only
+  // options), or an extension of such a cache (FindCacheExtensions).
+  bool IsAttentionBlockCache(LiteRtTensor tensor, bool values) const {
+    if (const auto extension = cache_extensions_.find(tensor);
+        extension != cache_extensions_.end()) {
+      return extension->second == values;
+    }
+    const auto in_place = in_place_outputs_.find(tensor);
+    if (!values) {
+      return in_place != in_place_outputs_.end() ||
+             shared_cache_inputs_.count(tensor) != 0;
+    }
+    return in_place != in_place_outputs_.end()
+               ? in_place->second.transposed
+               : shared_cache_inputs_.count(tensor) != 0 &&
+                     transposed_caches_.count(tensor) != 0;
   }
 
   // A KV cache update is a DynamicUpdateSlice whose operand is a subgraph
@@ -12324,17 +12445,10 @@ class TensorRtGraphBuilder {
       }
       // The caches: outputs of this graph's in-place updates, or caches
       // another engine keeps (shared_cache_inputs_), whose value cache the
-      // read-only options declared transposed.
-      const LiteRtTensor k = op.Inputs()[1].Get();
-      const LiteRtTensor v = op.Inputs()[2].Get();
-      const bool k_ok =
-          in_place_outputs_.count(k) != 0 || shared_cache_inputs_.count(k) != 0;
-      const auto v_in_place = in_place_outputs_.find(v);
-      const bool v_ok = v_in_place != in_place_outputs_.end()
-                            ? v_in_place->second.transposed
-                            : shared_cache_inputs_.count(v) != 0 &&
-                                  transposed_caches_.count(v) != 0;
-      if (!k_ok || !v_ok) {
+      // read-only options declared transposed, as they are or extended by
+      // rows of the graph's own (FindCacheExtensions).
+      if (!IsAttentionBlockCache(op.Inputs()[1].Get(), /*values=*/false) ||
+          !IsAttentionBlockCache(op.Inputs()[2].Get(), /*values=*/true)) {
         continue;
       }
       DecodeAttentionBlock block;
@@ -12361,6 +12475,9 @@ class TensorRtGraphBuilder {
         const auto v_def = op.Inputs()[2].GetDefiningOp();
         GroupedPrefillKeyBoundDesc bound_desc;
         bound_desc.has_grouped_prefill_match = true;
+        const LiteRtTensor k = op.Inputs()[1].Get();
+        const LiteRtTensor v = op.Inputs()[2].Get();
+        const auto v_in_place = in_place_outputs_.find(v);
         bound_desc.has_linear_cache_update =
             in_place_outputs_.count(k) != 0 &&
             v_in_place != in_place_outputs_.end() && k_def && v_def &&
@@ -15963,7 +16080,43 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
+  // An extension of a cache another engine keeps (FindCacheExtensions): the
+  // cache as the engine holds it, FP16 rows [1, H, S, D], followed by the
+  // graph's rows as FP16 [1, H, n, D], those of a value cache turned from
+  // the model's [1, H, D, n]. The attention block that reads the result
+  // takes it like the result of an in-place update.
+  Expected<void> LowerCacheExtension(const Op& op, bool values) {
+    LITERT_ASSIGN_OR_RETURN(auto* cache, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* rows, GetTensor(op.Inputs()[1]));
+    if (values) {
+      auto* shuffle = network_->addShuffle(*rows);
+      if (shuffle == nullptr || shuffle->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to turn the new columns of a value cache into "
+                     "rows");
+      }
+      shuffle->setFirstTranspose(MakePermutation({0, 1, 3, 2}));
+      rows = shuffle->getOutput(0);
+    }
+    if (cache->getType() != nvinfer1::DataType::kHALF) {
+      LITERT_ASSIGN_OR_RETURN(cache,
+                              AddCastTensor(cache, nvinfer1::DataType::kHALF));
+    }
+    if (rows->getType() != nvinfer1::DataType::kHALF) {
+      LITERT_ASSIGN_OR_RETURN(rows,
+                              AddCastTensor(rows, nvinfer1::DataType::kHALF));
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* extended,
+        ConcatTensors({cache, rows}, 2, "a cache and the graph's new rows"));
+    return SetOutputTensor(op.Outputs()[0], extended);
+  }
+
   Expected<void> LowerConcatenation(const Op& op) {
+    if (const auto extension = cache_extensions_.find(op.Outputs()[0].Get());
+        extension != cache_extensions_.end()) {
+      return LowerCacheExtension(op, extension->second);
+    }
     const HalfAware half_aware(this, HasFloat32Result(op));
     // NCHW twins: operands that are all computed at run time and held as
     // twins are concatenated as twins, on the axis of the twin.
@@ -29133,6 +29286,34 @@ class TensorRtGraphBuilder {
       if (const auto form = ParseGeneralSdpa(op); form.has_value()) {
         return LowerGeneralSdpa(op, *form);
       }
+      // The grouped form that no attention block took
+      // (FindCompositeAttentionBlocks): one of its caches is neither updated
+      // in place here nor known as another engine's.
+      if (Fp16ActivationsEnabled() && SdpaTransposedGroup(op).has_value()) {
+        for (int i : {1, 2}) {
+          const Tensor cache = op.Inputs()[i];
+          if (IsAttentionBlockCache(cache.Get(), /*values=*/i == 2)) {
+            continue;
+          }
+          // The cache input behind an extension, else the tensor itself.
+          const auto producer = cache.GetDefiningOp();
+          const Tensor named =
+              producer && producer->Code() == kLiteRtOpCodeTflConcatenation &&
+                      !producer->Inputs().empty()
+                  ? producer->Inputs()[0]
+                  : cache;
+          return Error(
+              kLiteRtStatusErrorUnsupported,
+              std::string("odml.sdpa_transposed reads the ") +
+                  (i == 2 ? "value" : "key") + " cache " +
+                  std::string(named.Name()) +
+                  ", which this graph does not update in place: a cache "
+                  "another engine keeps must be listed in the compilation "
+                  "option " LITERT_NVIDIA_SHARED_CACHE_INPUTS_ID
+                  ", and a value cache also "
+                  "in " LITERT_NVIDIA_READ_ONLY_VALUE_CACHE_OPTIONS_ID);
+        }
+      }
     }
     if (name == "odml.fused_sdpa_cache_update") {
       if (const auto form = ParseQuantFusedSdpa(op); form.has_value()) {
@@ -30539,6 +30720,9 @@ class TensorRtGraphBuilder {
   // The block of each odml.fused_sdpa_cache_update of the float form
   // (FindFloatFusedAttentionBlocks).
   absl::flat_hash_map<LiteRtOp, size_t> float_fused_blocks_;
+  // The results of the cache extensions lowered as such
+  // (FindCacheExtensions): whether each extends a value cache.
+  absl::flat_hash_map<LiteRtTensor, bool> cache_extensions_;
   std::vector<WindowedCacheRead> windowed_reads_;
   std::unordered_map<LiteRtOp, size_t> windowed_by_scores_;
   std::unordered_map<LiteRtOp, size_t> windowed_by_select_;
@@ -30840,6 +31024,15 @@ TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
       return {};
     }
     return {kFloatHeadTrackedKind, FloatHeadRejectReason(op)};
+  }
+  if (op.Code() == kLiteRtOpCodeTflConcatenation) {
+    // A CONCATENATION that odml.sdpa_transposed reads as a cache: an
+    // extension of a cache the graph only reads, or the reason it is none
+    // (the composite then is not taken; the CONCATENATION may be).
+    if (!IsCacheConcatenation(op)) {
+      return {};
+    }
+    return {kCacheExtensionTrackedKind, CacheExtensionRejectReason(op)};
   }
   if (op.Code() == kLiteRtOpCodeShloComposite) {
     const std::string name = CompositeOpName(op);
