@@ -35,6 +35,7 @@
 // macro stays defined when windows_compat.h uses it.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
@@ -45,6 +46,7 @@
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/litert_tensor_buffer_types.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/tools/tflite_builder.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -172,6 +174,157 @@ TEST(SignatureCheckBufferTest, ABufferWithStridesReadsInItsTensorsOrder) {
     // Bytes of another size are not the tensor's.
     EXPECT_FALSE(WriteBuffer(*buffer, values.data(), size - sizeof(float)));
   }
+}
+
+TEST(SignatureCheckBufferTest, ConvertsFloat32AndHalfBitsPortably) {
+  const auto float_bits = [](float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+  };
+  const auto from_bits = [](uint32_t bits) {
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+  };
+
+  // Exhaustive round-trip over all 65,536 IEEE binary16 bit patterns.
+  for (uint32_t raw = 0; raw <= 0xFFFFu; ++raw) {
+    const uint16_t half = static_cast<uint16_t>(raw);
+    const uint16_t exp = (half >> 10) & 0x1Fu;
+    const uint16_t frac = half & 0x3FFu;
+    const float f = HalfBitsToFloat(half);
+    if (exp == 31u && frac != 0u) {
+      EXPECT_TRUE(std::isnan(f)) << "half=" << half;
+      const uint16_t back = FloatToHalfBits(f);
+      EXPECT_EQ((back & 0x7C00u), 0x7C00u);
+      EXPECT_NE((back & 0x03FFu), 0u);
+      EXPECT_EQ((back & 0x8000u), (half & 0x8000u));
+    } else {
+      EXPECT_EQ(FloatToHalfBits(f), half) << "half=" << half;
+      if (exp == 31u) {
+        EXPECT_TRUE(std::isinf(f));
+        EXPECT_EQ(std::signbit(f), (half & 0x8000u) != 0u);
+      } else if (exp == 0u && frac == 0u) {
+        EXPECT_EQ(f, 0.0f);
+        EXPECT_EQ(std::signbit(f), (half & 0x8000u) != 0u);
+      } else if (exp == 0u) {
+        const float expected = std::ldexp(static_cast<float>(frac), -24);
+        EXPECT_EQ(f, (half & 0x8000u) != 0u ? -expected : expected);
+      }
+    }
+  }
+
+  // Signed zeros, subnormals, round-to-nearest-even ties, overflow, and NaN.
+  EXPECT_EQ(FloatToHalfBits(0.0f), 0x0000u);
+  EXPECT_EQ(FloatToHalfBits(-0.0f), 0x8000u);
+  EXPECT_EQ(float_bits(HalfBitsToFloat(0x0000u)), 0x00000000u);
+  EXPECT_EQ(float_bits(HalfBitsToFloat(0x8000u)), 0x80000000u);
+  EXPECT_EQ(FloatToHalfBits(-1.0f), 0xBC00u);
+  EXPECT_EQ(HalfBitsToFloat(0xBC00u), -1.0f);
+
+  // Underflow and subnormal boundary (2^-25 is exact halfway to 0x0001).
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1.0f, -25)), 0x0000u);  // tie to even 0
+  EXPECT_EQ(FloatToHalfBits(-std::ldexp(1.0f, -25)), 0x8000u);
+  EXPECT_EQ(FloatToHalfBits(std::nextafter(std::ldexp(1.0f, -25), 1.0f)),
+            0x0001u);
+  EXPECT_EQ(FloatToHalfBits(-std::nextafter(std::ldexp(1.0f, -25), 1.0f)),
+            0x8001u);
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(3.0f, -25)), 0x0002u);  // tie to even 2
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1.0f, -130)), 0x0000u);  // f32 subnormal
+  EXPECT_EQ(FloatToHalfBits(-std::ldexp(1.0f, -130)), 0x8000u);
+  // Largest subnormal rounding up into smallest normal (0x0400 = 2^-14).
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1023.5f, -24)), 0x0400u);
+  EXPECT_EQ(FloatToHalfBits(-std::ldexp(1023.5f, -24)), 0x8400u);
+
+  // Normal ties-to-even (1.0 + 0.5 ULP -> 1.0; 1.0 + 1.5 ULP -> 1.0 + 2 ULP).
+  EXPECT_EQ(FloatToHalfBits(1.0f + std::ldexp(1.0f, -11)), 0x3C00u);
+  EXPECT_EQ(FloatToHalfBits(1.0f + std::ldexp(3.0f, -11)), 0x3C02u);
+
+  // Max finite and overflow to signed infinity.
+  EXPECT_EQ(FloatToHalfBits(65504.0f), 0x7BFFu);
+  EXPECT_EQ(FloatToHalfBits(-65504.0f), 0xFBFFu);
+  EXPECT_EQ(FloatToHalfBits(65519.0f), 0x7BFFu);
+  EXPECT_EQ(FloatToHalfBits(65520.0f), 0x7C00u);
+  EXPECT_EQ(FloatToHalfBits(-65520.0f), 0xFC00u);
+  EXPECT_EQ(FloatToHalfBits(1.0e20f), 0x7C00u);
+  EXPECT_EQ(FloatToHalfBits(-1.0e20f), 0xFC00u);
+  EXPECT_EQ(FloatToHalfBits(std::numeric_limits<float>::infinity()), 0x7C00u);
+  EXPECT_EQ(FloatToHalfBits(-std::numeric_limits<float>::infinity()), 0xFC00u);
+
+  // NaN whose top payload bits are zero must still stay NaN (not infinity).
+  const uint16_t low_payload_nan = FloatToHalfBits(from_bits(0x7F800001u));
+  EXPECT_EQ(low_payload_nan & 0x7C00u, 0x7C00u);
+  EXPECT_NE(low_payload_nan & 0x03FFu, 0u);
+  const uint16_t neg_nan = FloatToHalfBits(from_bits(0xFF800001u));
+  EXPECT_EQ(neg_nan & 0xFC00u, 0xFC00u);
+  EXPECT_NE(neg_nan & 0x03FFu, 0u);
+}
+
+TEST(SignatureCheckBufferTest, PacksAndUnpacksHalfStoredFloat32DenseAndStrided) {
+  const auto strided_places = ElementPlaces(kCacheDims, kCacheStrides);
+  ASSERT_TRUE(strided_places);
+  ASSERT_EQ(strided_places->size(), static_cast<size_t>(kCacheCount));
+
+  std::vector<float> values(kCacheCount);
+  for (int i = 0; i < kCacheCount; ++i) {
+    // Mix negatives, zero, subnormal, and normals representable in FP16.
+    if (i == 0) {
+      values[i] = -0.0f;
+    } else if (i == 1) {
+      values[i] = std::ldexp(3.0f, -24);
+    } else if (i == 2) {
+      values[i] = -std::ldexp(7.0f, -24);
+    } else {
+      values[i] =
+          (i % 2 == 0 ? 1.0f : -1.0f) * (0.25f * static_cast<float>(i));
+    }
+  }
+  const std::string logical = Floats(values);
+
+  for (const bool strided : {false, true}) {
+    const std::vector<size_t>& places =
+        strided ? *strided_places : std::vector<size_t>();
+    std::vector<uint16_t> half_buf(kCacheCount, 0xDEADu);
+    ASSERT_TRUE(PackFloat32ToHalf(logical.data(), logical.size(), places,
+                                  half_buf.data(),
+                                  half_buf.size() * sizeof(uint16_t)))
+        << strided;
+    for (int head = 0; head < kCacheHeads; ++head) {
+      for (int depth = 0; depth < kCacheDepth; ++depth) {
+        for (int at = 0; at < kCacheLength; ++at) {
+          const size_t element =
+              static_cast<size_t>((head * kCacheDepth + depth) * kCacheLength +
+                                  at);
+          const size_t place =
+              strided
+                  ? static_cast<size_t>(
+                        (head * kCacheLength + at) * kCacheDepth + depth)
+                  : element;
+          EXPECT_EQ(half_buf[place], FloatToHalfBits(values[element]))
+              << strided;
+        }
+      }
+    }
+    auto unpacked = UnpackHalfToFloat32(
+        half_buf.data(), half_buf.size() * sizeof(uint16_t), places);
+    ASSERT_TRUE(unpacked) << strided;
+    EXPECT_EQ(*unpacked, logical) << strided;
+  }
+
+  // Invalid sizes, mismatched place counts, and out-of-range places fail.
+  std::vector<uint16_t> half_buf(kCacheCount, 0);
+  EXPECT_FALSE(PackFloat32ToHalf(logical.data(), logical.size() - 1, {},
+                                 half_buf.data(),
+                                 half_buf.size() * sizeof(uint16_t)));
+  EXPECT_FALSE(PackFloat32ToHalf(logical.data(), logical.size(), {},
+                                 half_buf.data(),
+                                 (half_buf.size() - 1) * sizeof(uint16_t)));
+  EXPECT_FALSE(PackFloat32ToHalf(logical.data(), logical.size(), {0, 1},
+                                 half_buf.data(),
+                                 half_buf.size() * sizeof(uint16_t)));
+  EXPECT_FALSE(UnpackHalfToFloat32(half_buf.data(), 3, {}));
+  EXPECT_FALSE(UnpackHalfToFloat32(half_buf.data(), 4, {0, 5}));
 }
 
 TEST(SignatureCheckCompareTest, FloatsCompareToTheTolerance) {
@@ -1545,6 +1698,183 @@ TEST_F(SignatureCheckDrafterTest, RowsThatAreNotThereAreErrors) {
   EXPECT_FALSE(signature_check::Run(Drafter("decode", "drafter")));
 }
 
+TEST_F(SignatureCheckDrafterTest, UsesActivationsWhenMtpHiddenIsAbsent) {
+  // Build a target model whose `decode` outputs `activations` instead of
+  // `mtp_hidden`, and verify `--hidden_from` falls back to `activations`.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t x = b.Input(b.F32("embeddings", {1, 1, kWidth}));
+    const int32_t pos = b.Input(b.I32("input_pos", {1}));
+    const int32_t act = b.AddF(
+        x, b.Reshape(b.Cast(pos, tflite::TensorType_FLOAT32), {1, 1, 1}),
+        {1, 1, kWidth});
+    const int32_t logits = b.BatchMatMul(
+        act,
+        b.ConstF32("head", {1, kWidth, kVocab},
+                   artifact::Random(9).Values(kWidth * kVocab, 0.5f)),
+        false, {1, 1, kVocab});
+    b.Output(logits);
+    b.Output(act);
+    b.Signature("decode", g, {{"embeddings", x}, {"input_pos", pos}},
+                {{"logits", logits}, {"activations", act}});
+    WriteAll(root_ + "/act_target.tflite", b.Pack());
+  }
+  RunOptions decode_opt = Options("decode", "decode_act");
+  decode_opt.model = root_ + "/act_target.tflite";
+  ASSERT_TRUE(signature_check::Run(decode_opt));
+
+  RunOptions prime_opt = Drafter("mtp:prime", "prime_from_act");
+  prime_opt.hidden_from = decode_opt.out_dir;
+  ASSERT_TRUE(signature_check::Run(prime_opt));
+  RunOptions steps_opt = Drafter("mtp:steps", "steps_from_act");
+  steps_opt.hidden_from = decode_opt.out_dir;
+  ASSERT_TRUE(signature_check::Run(steps_opt));
+  auto verdict = Consistency(steps_opt.out_dir, prime_opt.out_dir, 1e-6);
+  ASSERT_TRUE(verdict);
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+
+  // Verify the drafter actually consumed `activations` from call 0..3.
+  const std::vector<float> act0 = Values(decode_opt.out_dir + "/c000.activations.raw");
+  const std::vector<float> proj = Values(prime_opt.out_dir + "/c000.projected.raw");
+  ASSERT_EQ(act0.size(), static_cast<size_t>(kWidth));
+  ASSERT_EQ(proj.size(), static_cast<size_t>(4 * kWidth));
+  for (int i = 0; i < kWidth; ++i) {
+    EXPECT_NEAR(proj[i], 3.0f * act0[i] + 3.0f / 8.0f, 1e-5f) << i;
+  }
+
+  // When both `activations` (listed first) and `mtp_hidden` exist, `mtp_hidden`
+  // takes precedence so existing runs stay byte-identical.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t x = b.Input(b.F32("embeddings", {1, 1, kWidth}));
+    const int32_t pos = b.Input(b.I32("input_pos", {1}));
+    const int32_t act = b.MulF(x, b.ScalarF32("zero", 0.0f), {1, 1, kWidth});
+    const int32_t mtp_h = b.AddF(
+        x, b.Reshape(b.Cast(pos, tflite::TensorType_FLOAT32), {1, 1, 1}),
+        {1, 1, kWidth});
+    const int32_t logits = b.BatchMatMul(
+        mtp_h,
+        b.ConstF32("head", {1, kWidth, kVocab},
+                   artifact::Random(9).Values(kWidth * kVocab, 0.5f)),
+        false, {1, 1, kVocab});
+    b.Output(act);
+    b.Output(mtp_h);
+    b.Output(logits);
+    b.Signature("decode", g, {{"embeddings", x}, {"input_pos", pos}},
+                {{"activations", act},
+                 {"mtp_hidden", mtp_h},
+                 {"logits", logits}});
+    WriteAll(root_ + "/both_target.tflite", b.Pack());
+  }
+  RunOptions both_decode = Options("decode", "decode_both");
+  both_decode.model = root_ + "/both_target.tflite";
+  ASSERT_TRUE(signature_check::Run(both_decode));
+  RunOptions from_both = Drafter("mtp:prime", "prime_from_both");
+  from_both.hidden_from = both_decode.out_dir;
+  ASSERT_TRUE(signature_check::Run(from_both));
+  auto same = Compare(prime_opt.out_dir, from_both.out_dir, 0.0, "");
+  ASSERT_TRUE(same);
+  EXPECT_TRUE(same->ok) << same->report;
+}
+
+TEST_F(SignatureCheckRunTest, FillsBoolAndFloatLocalMaskRingCausally) {
+  constexpr int kLocalRing = 6;
+  for (const bool is_bool : {true, false}) {
+    artifact::Builder b;
+    const auto add_sig = [&](const std::string& key, int rows) {
+      const int32_t g = b.NewSubgraph(key);
+      const int32_t x = b.Input(b.F32("embeddings", {1, rows, kWidth}));
+      const int32_t pos = b.Input(b.I32("input_pos", {rows}));
+      const int32_t lmask = b.Input(
+          is_bool ? b.Bool("local_mask", {1, 1, rows, kLocalRing})
+                  : b.F32("local_mask", {1, 1, rows, kLocalRing}));
+      const int32_t mask_f32 =
+          is_bool ? b.Cast(lmask, tflite::TensorType_FLOAT32)
+                  : b.AddF(lmask, b.ScalarF32("z", 0.0f),
+                           {1, 1, rows, kLocalRing});
+      const int32_t y = b.AddF(
+          x, b.Reshape(b.Cast(pos, tflite::TensorType_FLOAT32), {1, rows, 1}),
+          {1, rows, kWidth});
+      b.Output(y);
+      b.Output(mask_f32);
+      b.Signature(key, g,
+                  {{"embeddings", x}, {"input_pos", pos}, {"local_mask", lmask}},
+                  {{"activations", y}, {"echo_local_mask", mask_f32}});
+    };
+    add_sig("decode", 1);
+    add_sig("verify_2", 2);
+    const std::string path =
+        absl::StrCat(root_, "/local_mask_", is_bool ? "bool" : "f32", ".tflite");
+    WriteAll(path, b.Pack());
+
+    // Decode across ring wrap (positions 4, 5, 6, 7 with ring = 6).
+    RunOptions dec = Options("decode", is_bool ? "dec_bool" : "dec_f32");
+    dec.model = path;
+    dec.start = 4;
+    dec.steps = 4;
+    dec.masked_value = -100.0f;
+    ASSERT_TRUE(signature_check::Run(dec)) << is_bool;
+
+    const auto read_floats = [](const std::string& file) {
+      const std::string bytes = ReadAll(file);
+      const size_t n = bytes.size() / sizeof(float);
+      std::vector<float> vals(n);
+      for (size_t i = 0; i < n; ++i) {
+        std::memcpy(&vals[i], bytes.data() + i * sizeof(float), sizeof(float));
+      }
+      return vals;
+    };
+    const float on = is_bool ? 1.0f : 0.0f;
+    const float off = is_bool ? 0.0f : -100.0f;
+    // pos=4 -> slots 0..4 visible, slot 5 masked.
+    EXPECT_EQ(read_floats(dec.out_dir + "/c000.echo_local_mask.raw"),
+              (std::vector<float>{on, on, on, on, on, off}))
+        << is_bool;
+    // pos=5,6,7 -> ring is full, all 6 slots visible for single-row decode.
+    for (int call : {1, 2, 3}) {
+      EXPECT_EQ(read_floats(absl::StrCat(dec.out_dir, "/c00", call,
+                                         ".echo_local_mask.raw")),
+                std::vector<float>(kLocalRing, on))
+          << is_bool << " call=" << call;
+    }
+
+    // Verify with 2 rows across wrap: call 1 has positions 5 and 6 (ring = 6,
+    // valid = 2 -> distance <= ring - 2 = 4).
+    // Row 0 (pos=5): slot 0 has distance 5 (> 4, overwritten by pos 6) -> off.
+    // Row 1 (pos=6): slot 1 has distance 5 (> 4) -> off.
+    RunOptions ver = Options("verify:2:2", is_bool ? "ver_bool" : "ver_f32");
+    ver.model = path;
+    ver.start = 4;
+    ver.masked_value = -100.0f;
+    ASSERT_TRUE(signature_check::Run(ver)) << is_bool;
+    EXPECT_EQ(read_floats(ver.out_dir + "/c001.echo_local_mask.raw"),
+              (std::vector<float>{off, on, on, on, on, on, on, off, on, on, on,
+                                  on}))
+        << is_bool;
+  }
+
+  // Unsupported local_mask element type fails cleanly.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t pos = b.Input(b.I32("input_pos", {1}));
+    const int32_t bad_mask = b.Input(b.I32("local_mask", {1, 1, 1, 6}));
+    b.Output(bad_mask);
+    b.Signature("decode", g, {{"input_pos", pos}, {"local_mask", bad_mask}},
+                {{"out", bad_mask}});
+    const std::string path = root_ + "/bad_local_mask.tflite";
+    WriteAll(path, b.Pack());
+    RunOptions bad = Options("decode", "bad_local_mask");
+    bad.model = path;
+    bad.steps = 1;
+    EXPECT_FALSE(signature_check::Run(bad));
+    EXPECT_THAT(ReadAll(bad.out_dir + "/index.jsonl"),
+                HasSubstr("input local_mask has a type or shape"));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The model in a container
 // ---------------------------------------------------------------------------
@@ -2042,6 +2372,629 @@ TEST(SignatureCheckMagicNumbersTest,
   bad.out_dir = root + "/bad";
   bad.max_num_tokens = -1;
   EXPECT_FALSE(signature_check::Run(bad));
+}
+
+TEST(SignatureCheckMagicNumbersTest, IgnoresLocalMaskInMagicNumberScan) {
+  const std::string root = ::testing::TempDir() + "/magic_local_mask";
+  std::filesystem::create_directories(root);
+
+  // Decode with prime local_mask (13) and distinct prime global mask (31):
+  // local_mask must be ignored so no conflict occurs.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 1, 13}));
+    const int32_t mask = b.Input(b.Bool("mask", {1, 1, 1, 31}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g, {{"local_mask", local_mask}, {"mask", mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    ASSERT_EQ(planned->size(), 1u);
+    EXPECT_EQ((*planned)[0].magic_number, 31);
+    EXPECT_EQ((*planned)[0].target_number, 16);
+    EXPECT_EQ((*planned)[0].signature_prefix, "");
+  }
+
+  // Decode with local_mask placed before global mask and idx_block: idx_block
+  // must match global mask (68 = 4 * 17), not short-circuit on local_mask (13).
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 1, 13}));
+    const int32_t mask = b.Input(b.Bool("mask", {1, 1, 1, 68}));
+    const int32_t idx_block =
+        b.Input(b.F32("kv_cache_idx_block_k_0", {1, 17, 4}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g,
+                {{"local_mask", local_mask},
+                 {"mask", mask},
+                 {"kv_cache_idx_block_k_0", idx_block}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_idx_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    ASSERT_EQ(planned->size(), 1u);
+    EXPECT_EQ((*planned)[0].magic_number, 17);
+    EXPECT_EQ((*planned)[0].target_number, 4);
+  }
+
+  // Decode with only `local_mask` (13) has no global context magic number.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 1, 13}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g, {{"local_mask", local_mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_only_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    EXPECT_TRUE(planned->empty());
+  }
+
+  // Only the exact name `local_mask` is excluded; another mask name containing
+  // "local" is still scanned.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t mask = b.Input(b.Bool("other_local_mask", {1, 1, 1, 31}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g, {{"other_local_mask", mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_other_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    ASSERT_EQ(planned->size(), 1u);
+    EXPECT_EQ((*planned)[0].magic_number, 31);
+    EXPECT_EQ((*planned)[0].target_number, 16);
+  }
+
+  // Standalone drafter without prefill/decode/verify is not scanned (a
+  // drafter's mask last dim is context + rows, whose primality is incidental).
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("mtp_drafter");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 4, 13}));
+    const int32_t mask = b.Input(b.Bool("mask", {1, 1, 4, 31}));
+    const int32_t logits = b.F32("logits", {1, 4, 8});
+    b.Output(logits);
+    b.Signature("mtp_drafter", g, {{"local_mask", local_mask}, {"mask", mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/standalone_drafter.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    EXPECT_TRUE(planned->empty());
+  }
+}
+
+TEST(SignatureCheckSharedReadOnlyCachesTest,
+     PlansUnderlyingTensorNamesForSelectedSignatures) {
+  const std::string root = ::testing::TempDir() + "/shared_ro_plan";
+  std::filesystem::create_directories(root);
+
+  artifact::Builder b;
+  // Signature 1: drafter with read-only rank-4 caches (underlying names differ
+  // from signature aliases), a read-write rank-4 cache, a rank-3 cache, and
+  // non-cache rank-4 masks.
+  {
+    const int32_t g = b.NewSubgraph("mtp_drafter");
+    const int32_t act = b.Input(b.F32("args_act", {1, 2, 4}));
+    const int32_t k0 = b.Input(b.F32("args_k0", {1, 2, 8, 4}));
+    const int32_t v0 = b.Input(b.F32("args_v0", {1, 2, 4, 8}));
+    const int32_t lk1 = b.Input(b.F32("args_local_k1", {1, 2, 6, 4}));
+    const int32_t lv1 = b.Input(b.F32("args_local_v1", {1, 2, 4, 6}));
+    const int32_t rw = b.Input(b.F32("args_rw", {1, 2, 8, 4}));
+    const int32_t idx3 = b.Input(b.F32("args_idx3", {1, 4, 4}));
+    const int32_t mask = b.Input(b.Bool("args_mask", {1, 1, 2, 8}));
+    const int32_t lmask = b.Input(b.Bool("args_lmask", {1, 1, 2, 6}));
+    const int32_t k_sum = b.Reduce(tflite::BuiltinOperator_SUM, k0, {1, 2},
+                                   false, {1, 4});
+    const int32_t v_sum = b.Reduce(tflite::BuiltinOperator_SUM, v0, {1, 3},
+                                   false, {1, 4});
+    const int32_t lk_sum = b.Reduce(tflite::BuiltinOperator_SUM, lk1, {1, 2},
+                                    false, {1, 4});
+    const int32_t lv_sum = b.Reduce(tflite::BuiltinOperator_SUM, lv1, {1, 3},
+                                    false, {1, 4});
+    const int32_t kv_bias =
+        b.AddF(b.AddF(k_sum, v_sum, {1, 4}), b.AddF(lk_sum, lv_sum, {1, 4}),
+               {1, 4});
+    const int32_t logits =
+        b.AddF(act, b.Reshape(kv_bias, {1, 1, 4}), {1, 2, 4});
+    const int32_t rw_out = b.AddF(rw, b.ScalarF32("z", 0.0f), {1, 2, 8, 4});
+    b.Output(logits);
+    b.Output(rw_out);
+    b.Signature("mtp_drafter", g,
+                {{"activations", act},
+                 {"kv_cache_k_0", k0},
+                 {"kv_cache_v_0", v0},
+                 {"kv_cache_local_k_1", lk1},
+                 {"kv_cache_local_v_1", lv1},
+                 {"kv_cache_k_rw", rw},
+                 {"kv_cache_idx_block_k_0", idx3},
+                 {"mask", mask},
+                 {"local_mask", lmask}},
+                {{"logits", logits}, {"kv_cache_k_rw", rw_out}});
+  }
+  // Signature 2: small CPU head with no KV caches.
+  {
+    const int32_t g = b.NewSubgraph("cpu_head");
+    const int32_t x = b.Input(b.F32("head_in", {1, 4}));
+    const int32_t y = b.AddF(x, x, {1, 4});
+    b.Output(y);
+    b.Signature("cpu_head", g, {{"logits", x}}, {{"head_out", y}});
+  }
+  // Signature 3: another signature with its own read-only caches.
+  {
+    const int32_t g = b.NewSubgraph("other_sig");
+    const int32_t k9 = b.Input(b.F32("args_other_k9", {1, 1, 4, 4}));
+    const int32_t v9 = b.Input(b.F32("args_other_v9", {1, 1, 4, 4}));
+    const int32_t out = b.AddF(k9, v9, {1, 1, 4, 4});
+    b.Output(out);
+    b.Signature("other_sig", g, {{"kv_cache_k_9", k9}, {"kv_cache_v_9", v9}},
+                {{"out", out}});
+  }
+  const std::string model_bytes = b.Pack();
+  const std::string tflite_path = root + "/drafter_multi.tflite";
+  WriteAll(tflite_path, model_bytes);
+
+  auto drafter_only =
+      PlanReadOnlyCacheNames(tflite_path, "", {"mtp_drafter"});
+  ASSERT_TRUE(drafter_only) << drafter_only.Error();
+  EXPECT_EQ(drafter_only->shared,
+            (std::vector<std::string>{"args_k0", "args_local_k1",
+                                      "args_local_v1", "args_v0"}));
+  EXPECT_EQ(drafter_only->transposed_values,
+            (std::vector<std::string>{"args_local_v1", "args_v0"}));
+
+  auto head_only = PlanReadOnlyCacheNames(tflite_path, "", {"cpu_head"});
+  ASSERT_TRUE(head_only) << head_only.Error();
+  EXPECT_TRUE(head_only->shared.empty());
+  EXPECT_TRUE(head_only->transposed_values.empty());
+
+  auto both_sigs =
+      PlanReadOnlyCacheNames(tflite_path, "", {"mtp_drafter", "other_sig"});
+  ASSERT_TRUE(both_sigs) << both_sigs.Error();
+  EXPECT_EQ(both_sigs->shared,
+            (std::vector<std::string>{"args_k0", "args_local_k1",
+                                      "args_local_v1", "args_other_k9",
+                                      "args_other_v9", "args_v0"}));
+  EXPECT_EQ(both_sigs->transposed_values,
+            (std::vector<std::string>{"args_local_v1", "args_other_v9",
+                                      "args_v0"}));
+
+  // Container auto-selection picks the section containing `mtp_drafter`.
+  const std::string container_path = root + "/drafter.litertlm";
+  WriteAll(container_path,
+           Container({{3, "tf_lite_mtp_drafter", model_bytes}}));
+  auto from_container =
+      PlanReadOnlyCacheNames(container_path, "", {"mtp_drafter"});
+  ASSERT_TRUE(from_container) << from_container.Error();
+  EXPECT_EQ(from_container->shared, drafter_only->shared);
+  EXPECT_EQ(from_container->transposed_values, drafter_only->transposed_values);
+}
+
+TEST(SignatureCheckSharedReadOnlyCachesTest,
+     CreatesHashedOpaqueOptionsWithSortedUniqueNames) {
+  auto shared = CreateSharedCacheInputsOption(
+      {"args_v0", "args_k0", "args_v0", "args_local_k1"});
+  ASSERT_TRUE(shared) << shared.Error();
+  auto shared_id = shared->GetIdentifier();
+  ASSERT_TRUE(shared_id) << shared_id.Error();
+  EXPECT_EQ(*shared_id, LITERT_NVIDIA_SHARED_CACHE_INPUTS_ID);
+  auto shared_data = shared->GetData<LiteRtNvidiaSharedCacheInputs>();
+  ASSERT_TRUE(shared_data) << shared_data.Error();
+  ASSERT_EQ((*shared_data)->num_inputs, 3u);
+  EXPECT_EQ(std::string((*shared_data)->input_names[0]), "args_k0");
+  EXPECT_EQ(std::string((*shared_data)->input_names[1]), "args_local_k1");
+  EXPECT_EQ(std::string((*shared_data)->input_names[2]), "args_v0");
+  auto shared_hash = shared->Hash();
+  ASSERT_TRUE(shared_hash) << shared_hash.Error();
+  EXPECT_NE(*shared_hash, 0u);
+  EXPECT_EQ(*shared_hash, HashSharedCacheInputs(*shared_data));
+
+  // Same names in already-sorted order produce the identical hash.
+  auto shared_sorted =
+      CreateSharedCacheInputsOption({"args_k0", "args_local_k1", "args_v0"});
+  ASSERT_TRUE(shared_sorted) << shared_sorted.Error();
+  auto shared_sorted_hash = shared_sorted->Hash();
+  ASSERT_TRUE(shared_sorted_hash) << shared_sorted_hash.Error();
+  EXPECT_EQ(*shared_sorted_hash, *shared_hash);
+
+  auto values =
+      CreateReadOnlyValueCacheOption({"args_v1", "args_v0", "args_v1"});
+  ASSERT_TRUE(values) << values.Error();
+  auto values_id = values->GetIdentifier();
+  ASSERT_TRUE(values_id) << values_id.Error();
+  EXPECT_EQ(*values_id, LITERT_NVIDIA_READ_ONLY_VALUE_CACHE_OPTIONS_ID);
+  auto values_data =
+      values->GetData<LiteRtNvidiaReadOnlyValueCacheOptions>();
+  ASSERT_TRUE(values_data) << values_data.Error();
+  ASSERT_EQ((*values_data)->num_inputs, 2u);
+  EXPECT_EQ(std::string((*values_data)->input_names[0]), "args_v0");
+  EXPECT_EQ(std::string((*values_data)->input_names[1]), "args_v1");
+  auto values_hash = values->Hash();
+  ASSERT_TRUE(values_hash) << values_hash.Error();
+  EXPECT_NE(*values_hash, 0u);
+  EXPECT_EQ(*values_hash, HashReadOnlyValueCacheOptions(*values_data));
+
+  // Empty name is rejected for both option builders.
+  EXPECT_FALSE(CreateSharedCacheInputsOption({"args_k0", ""}));
+  EXPECT_FALSE(CreateReadOnlyValueCacheOption({""}));
+}
+
+TEST(SignatureCheckSharedReadOnlyCachesTest,
+     CpuRecordedReplayMatchesWithFlagEnabledOrDisabled) {
+  const std::string root = ::testing::TempDir() + "/shared_ro_replay";
+  std::filesystem::create_directories(root);
+
+  artifact::Builder b;
+  const int32_t g = b.NewSubgraph("mtp_drafter");
+  const int32_t act = b.Input(b.F32("args_act", {1, 2, 4}));
+  const int32_t k0 = b.Input(b.F32("args_k0", {1, 1, 4, 4}));
+  const int32_t v0 = b.Input(b.F32("args_v0", {1, 1, 4, 4}));
+  const int32_t k_sum =
+      b.Reduce(tflite::BuiltinOperator_SUM, k0, {1, 2}, false, {1, 4});
+  const int32_t v_sum =
+      b.Reduce(tflite::BuiltinOperator_SUM, v0, {1, 3}, false, {1, 4});
+  const int32_t logits = b.AddF(
+      act, b.Reshape(b.AddF(k_sum, v_sum, {1, 4}), {1, 1, 4}), {1, 2, 4});
+  b.Output(logits);
+  b.Signature("mtp_drafter", g,
+              {{"activations", act}, {"kv_cache_k_0", k0}, {"kv_cache_v_0", v0}},
+              {{"logits", logits}});
+  const std::string model_path = root + "/drafter.tflite";
+  WriteAll(model_path, b.Pack());
+
+  const std::string external_dir = root + "/main_outputs";
+  const std::string manifest_dir = root + "/manifest";
+  std::filesystem::create_directories(external_dir);
+  std::filesystem::create_directories(manifest_dir);
+  WriteAll(external_dir + "/k0.raw", Floats(std::vector<float>(16, 0.25f)));
+  WriteAll(external_dir + "/v0.raw", Floats(std::vector<float>(16, 0.5f)));
+  WriteAll(manifest_dir + "/act.raw", Floats(std::vector<float>(8, 1.0f)));
+  WriteAll(manifest_dir + "/manifest.txt",
+           absl::StrCat("step0 activations=act.raw kv_cache_k_0=", external_dir,
+                        "/k0.raw kv_cache_v_0=", external_dir, "/v0.raw\n"));
+
+  RunOptions off;
+  off.model = model_path;
+  off.out_dir = root + "/cpu_off";
+  off.signature = "mtp_drafter";
+  off.recorded_inputs = manifest_dir;
+  off.shared_read_only_caches = false;
+  ASSERT_TRUE(signature_check::Run(off))
+      << ReadAll(off.out_dir + "/index.jsonl");
+
+  RunOptions on = off;
+  on.out_dir = root + "/cpu_on";
+  on.shared_read_only_caches = true;
+  ASSERT_TRUE(signature_check::Run(on)) << ReadAll(on.out_dir + "/index.jsonl");
+
+  auto verdict = Compare(off.out_dir, on.out_dir, 0.0, "");
+  ASSERT_TRUE(verdict) << verdict.Error();
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+  EXPECT_EQ(verdict->compared, 1);
+  // Each output element is 1.0 + 4*0.25 + 4*0.5 = 4.0.
+  EXPECT_EQ(ReadAll(on.out_dir + "/c000.logits.raw"),
+            Floats(std::vector<float>(8, 4.0f)));
+}
+
+TEST(SignatureCheckExpectNpuOpsTest, ParsesValidAndRejectsInvalidValues) {
+  auto any = ParseExpectNpuOps("any");
+  ASSERT_TRUE(any) << any.Error();
+  EXPECT_EQ(*any, ExpectNpuOps::kAny);
+
+  auto none = ParseExpectNpuOps("none");
+  ASSERT_TRUE(none) << none.Error();
+  EXPECT_EQ(*none, ExpectNpuOps::kNone);
+
+  auto some = ParseExpectNpuOps("some");
+  ASSERT_TRUE(some) << some.Error();
+  EXPECT_EQ(*some, ExpectNpuOps::kSome);
+
+  for (const std::string& bad : {"", "all", "ANY", "zero"}) {
+    auto parsed = ParseExpectNpuOps(bad);
+    EXPECT_FALSE(parsed) << bad;
+  }
+}
+
+TEST(SignatureCheckExpectNpuOpsTest, EnforcesDelegationExpectations) {
+  // CPU runs never fail regardless of expectation mode.
+  for (const ExpectNpuOps mode :
+       {ExpectNpuOps::kAny, ExpectNpuOps::kNone, ExpectNpuOps::kSome}) {
+    EXPECT_TRUE(CheckNpuDelegation(/*npu=*/false, mode, false, 0, 10));
+    EXPECT_TRUE(CheckNpuDelegation(/*npu=*/false, mode, true, 0, 10));
+    EXPECT_TRUE(CheckNpuDelegation(/*npu=*/false, mode, true, 5, 10));
+  }
+
+  // `any`: existing behavior — requires plugin present, allows 0 or >0 ops.
+  auto any_no_plugin =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kAny, false, 0, 10);
+  ASSERT_FALSE(any_no_plugin);
+  EXPECT_THAT(any_no_plugin.Error().Message(),
+              HasSubstr("No op of the model went to the plugin"));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kAny, true, 0, 10));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kAny, true, 5, 10));
+
+  // `some`: requires plugin present AND >0 ops delegated.
+  auto some_no_plugin =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kSome, false, 0, 10);
+  ASSERT_FALSE(some_no_plugin);
+  EXPECT_THAT(some_no_plugin.Error().Message(),
+              HasSubstr("No op of the model went to the plugin"));
+  auto some_zero =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kSome, true, 0, 10);
+  ASSERT_FALSE(some_zero);
+  EXPECT_THAT(some_zero.Error().Message(),
+              HasSubstr("Expected NPU ops (--expect_npu_ops=some), but 0 of 10"));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kSome, true, 5, 10));
+
+  // `none`: succeeds for 0 delegated ops (both JIT 0-partition and AOT 0-op),
+  // fails when any op was delegated to NPU.
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kNone, false, 0, 10));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kNone, true, 0, 10));
+  auto none_nonzero =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kNone, true, 5, 10);
+  ASSERT_FALSE(none_nonzero);
+  EXPECT_THAT(
+      none_nonzero.Error().Message(),
+      HasSubstr("Expected no NPU ops (--expect_npu_ops=none), but 5 of 10"));
+}
+
+TEST_F(SignatureCheckRunTest, ExpectNpuOpsControlsUnpluggedNpuRun) {
+  WriteModel(false);
+  const std::string cpu_dir = RunTo("decode", "cpu_ref");
+
+  RunOptions none_opt = Options("decode", "unplugged_none");
+  none_opt.npu = true;
+  none_opt.runtime_libs = root_ + "/no_libraries";
+  none_opt.expect_npu_ops = ExpectNpuOps::kNone;
+  unsetenv(kAotModelPathVariable);
+  unsetenv(kAotCacheDirVariable);
+  auto none_run = signature_check::Run(none_opt);
+  ASSERT_TRUE(none_run) << none_run.Error();
+  auto verdict = Compare(cpu_dir, none_opt.out_dir, 1e-5, "");
+  ASSERT_TRUE(verdict) << verdict.Error();
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+
+  RunOptions some_opt = none_opt;
+  some_opt.out_dir = root_ + "/unplugged_some";
+  some_opt.expect_npu_ops = ExpectNpuOps::kSome;
+  auto some_run = signature_check::Run(some_opt);
+  ASSERT_FALSE(some_run);
+  EXPECT_THAT(some_run.Error().Message(),
+              HasSubstr("No op of the model went to the plugin"));
+
+  unsetenv(kAotModelPathVariable);
+  unsetenv(kAotCacheDirVariable);
+}
+
+TEST(SignatureCheckTop1OutputsTest,
+     ReportsTop1AndMarginForConfiguredOutputsAndHandlesOobLookup) {
+  const std::string root = ::testing::TempDir() + "/top1_outputs_compare";
+  std::filesystem::create_directories(root);
+
+  constexpr int kTestVocab = 6;
+  constexpr int kTableRows = 4;
+  const auto ints = [](const std::vector<int32_t>& values) {
+    return std::string(reinterpret_cast<const char*>(values.data()),
+                       values.size() * sizeof(int32_t));
+  };
+
+  artifact::Builder b;
+  // Signature 1: drafter emitting `aux_logits`, `logits`, and `activations`.
+  {
+    const int32_t g = b.NewSubgraph("mtp_drafter");
+    const int32_t act = b.Input(b.F32("act_in", {1, 2, 4}));
+    const int32_t aux_in = b.Input(b.F32("aux_in", {1, 2, kTestVocab}));
+    const int32_t act_out = b.AddF(act, b.ScalarF32("za", 0.0f), {1, 2, 4});
+    const int32_t aux_logits =
+        b.AddF(aux_in, b.ScalarF32("zb", 0.0f), {1, 2, kTestVocab});
+    const int32_t logits =
+        b.AddF(aux_in, b.ScalarF32("zl", 1.0f), {1, 2, kTestVocab});
+    b.Output(act_out);
+    b.Output(aux_logits);
+    b.Output(logits);
+    b.Signature("mtp_drafter", g, {{"activations", act}, {"aux_in", aux_in}},
+                {{"activations", act_out},
+                 {"aux_logits", aux_logits},
+                 {"logits", logits}});
+  }
+  // Signature 2: CPU head using EMBEDDING_LOOKUP -> `head_logits`.
+  {
+    const int32_t g = b.NewSubgraph("cpu_head");
+    const int32_t in_logits = b.Input(b.F32("in_logits", {1, kTestVocab}));
+    const int32_t row_index = b.Input(b.I32("row_index", {1}));
+    const int32_t extra = b.Input(b.I32("extra_indices", {1, 2}));
+    std::vector<float> table_vals(kTableRows * kTestVocab, 0.0f);
+    for (int r = 0; r < kTableRows; ++r) {
+      for (int c = 0; c < kTestVocab; ++c) {
+        table_vals[static_cast<size_t>(r) * kTestVocab + c] =
+            0.1f * static_cast<float>(r + 1) + 0.01f * static_cast<float>(c);
+      }
+    }
+    const int32_t table =
+        b.ConstF32("lookup_table", {kTableRows, kTestVocab}, table_vals);
+    const int32_t delta = b.F32("delta", {1, kTestVocab});
+    b.Op(tflite::BuiltinOperator_EMBEDDING_LOOKUP, {row_index, table}, {delta});
+    const int32_t extra_bias = b.MulF(
+        b.Reduce(tflite::BuiltinOperator_SUM,
+                 b.Cast(extra, tflite::TensorType_FLOAT32), {1}, true, {1, 1}),
+        b.ScalarF32("tiny", 0.001f), {1, 1});
+    const int32_t head_out = b.AddF(b.AddF(in_logits, delta, {1, kTestVocab}),
+                                    extra_bias, {1, kTestVocab});
+    b.Output(head_out);
+    b.Signature("cpu_head", g,
+                {{"logits", in_logits},
+                 {"row_index", row_index},
+                 {"extra_indices", extra}},
+                {{"head_logits", head_out}});
+  }
+  const std::string model_path = root + "/drafter_and_head.tflite";
+  WriteAll(model_path, b.Pack());
+
+  // Run `mtp_drafter` twice and perturb row 1 top-1 of `aux_logits`.
+  const std::string drafter_in = root + "/drafter_in";
+  std::filesystem::create_directories(drafter_in);
+  WriteAll(drafter_in + "/act.raw", Floats(std::vector<float>(8, 1.0f)));
+  const std::vector<float> ref_aux = {
+      1.0f, 5.0f, 2.0f, 0.0f, -1.0f, 0.5f,  // top-1 = 1, margin = 3.0
+      0.0f, 1.0f, 4.0f, 3.5f, 0.5f, -1.0f,  // top-1 = 2, margin = 0.5
+  };
+  WriteAll(drafter_in + "/aux_in.raw", Floats(ref_aux));
+  WriteAll(drafter_in + "/manifest.txt",
+           "step0 activations=act.raw aux_in=aux_in.raw\n");
+
+  RunOptions drafter_ref;
+  drafter_ref.model = model_path;
+  drafter_ref.out_dir = root + "/drafter_ref";
+  drafter_ref.signature = "mtp_drafter";
+  drafter_ref.recorded_inputs = drafter_in;
+  ASSERT_TRUE(signature_check::Run(drafter_ref));
+
+  RunOptions drafter_test = drafter_ref;
+  drafter_test.out_dir = root + "/drafter_test";
+  ASSERT_TRUE(signature_check::Run(drafter_test));
+
+  // Flip row 1 top-1 of `aux_logits` from index 2 to index 3.
+  std::vector<float> test_aux = ref_aux;
+  test_aux[kTestVocab + 3] = 4.2f;
+  WriteAll(drafter_test.out_dir + "/c000.aux_logits.raw", Floats(test_aux));
+
+  // Default (empty `top1_outputs`): only `logits` gets top-1/margin lines.
+  const std::string default_json = root + "/drafter_default.jsonl";
+  auto default_verdict =
+      Compare(drafter_ref.out_dir, drafter_test.out_dir, 0.5, default_json);
+  ASSERT_TRUE(default_verdict) << default_verdict.Error();
+  EXPECT_TRUE(default_verdict->ok) << default_verdict->report;
+  EXPECT_THAT(default_verdict->report,
+              HasSubstr("; top-1 differs in 0 of 2 rows, smallest margin 0.5"));
+  EXPECT_THAT(default_verdict->report,
+              Not(HasSubstr("top-1 differs in 1 of 2")));
+  const std::vector<std::string> default_json_lines =
+      absl::StrSplit(ReadAll(default_json), '\n', absl::SkipEmpty());
+  for (const std::string& line : default_json_lines) {
+    if (absl::StrContains(line, "\"tensor\":\"aux_logits\"") ||
+        absl::StrContains(line, "\"tensor\":\"activations\"")) {
+      EXPECT_THAT(line, Not(HasSubstr("top1_differing")));
+    }
+  }
+
+  // Opt-in `--top1_outputs=aux_logits`: both `logits` and `aux_logits` get
+  // top-1/margin lines; `activations` still does not.
+  const std::string drafter_json = root + "/drafter_compare.jsonl";
+  auto drafter_verdict = Compare(drafter_ref.out_dir, drafter_test.out_dir, 0.5,
+                                 drafter_json, {"aux_logits"});
+  ASSERT_TRUE(drafter_verdict) << drafter_verdict.Error();
+  EXPECT_TRUE(drafter_verdict->ok) << drafter_verdict->report;
+  EXPECT_THAT(drafter_verdict->report, HasSubstr("aux_logits: relative "));
+  EXPECT_THAT(drafter_verdict->report,
+              HasSubstr("; top-1 differs in 1 of 2 rows, smallest margin 0.5"));
+  EXPECT_THAT(drafter_verdict->report,
+              HasSubstr("; top-1 differs in 0 of 2 rows, smallest margin 0.5"));
+  const std::string drafter_json_text = ReadAll(drafter_json);
+  EXPECT_THAT(drafter_json_text, HasSubstr("\"tensor\":\"aux_logits\""));
+  EXPECT_THAT(drafter_json_text,
+              HasSubstr("\"rows\":2,\"top1_differing\":1,\"margin\":0.5"));
+  const std::vector<std::string> json_lines =
+      absl::StrSplit(drafter_json_text, '\n', absl::SkipEmpty());
+  for (const std::string& line : json_lines) {
+    if (absl::StrContains(line, "\"tensor\":\"activations\"")) {
+      EXPECT_THAT(line, Not(HasSubstr("top1_differing")));
+    }
+  }
+
+  // Consistency also respects `top1_outputs` (default omits `aux_logits`,
+  // opt-in includes it).
+  auto consist_default =
+      Consistency(drafter_ref.out_dir, drafter_test.out_dir, 0.5);
+  ASSERT_TRUE(consist_default) << consist_default.Error();
+  EXPECT_THAT(consist_default->report,
+              Not(HasSubstr("top-1 differs in 1 of 2")));
+  auto consist_opt =
+      Consistency(drafter_ref.out_dir, drafter_test.out_dir, 0.5,
+                  {"aux_logits"});
+  ASSERT_TRUE(consist_opt) << consist_opt.Error();
+  EXPECT_THAT(consist_opt->report,
+              HasSubstr("aux_logits (position 0): relative "));
+  EXPECT_THAT(consist_opt->report,
+              HasSubstr("; top-1 differs in 1 of 2 rows, smallest margin 0.5"));
+
+  // Run `cpu_head` twice and verify opt-in `head_logits` top-1/margin.
+  const std::string head_in = root + "/head_in";
+  std::filesystem::create_directories(head_in);
+  WriteAll(head_in + "/logits.raw",
+           Floats({0.0f, 1.0f, 3.0f, 2.5f, -1.0f, 0.5f}));
+  WriteAll(head_in + "/row.raw", ints({1}));
+  WriteAll(head_in + "/extra.raw", ints({2, 3}));
+  WriteAll(head_in + "/manifest.txt",
+           "step0 logits=logits.raw row_index=row.raw "
+           "extra_indices=extra.raw\n");
+
+  RunOptions head_ref;
+  head_ref.model = model_path;
+  head_ref.out_dir = root + "/head_ref";
+  head_ref.signature = "cpu_head";
+  head_ref.recorded_inputs = head_in;
+  ASSERT_TRUE(signature_check::Run(head_ref));
+
+  RunOptions head_test = head_ref;
+  head_test.out_dir = root + "/head_test";
+  ASSERT_TRUE(signature_check::Run(head_test));
+
+  // Perturb `head_logits` so index 3 overtakes index 2.
+  const std::string ref_head_bytes =
+      ReadAll(head_ref.out_dir + "/c000.head_logits.raw");
+  ASSERT_EQ(ref_head_bytes.size(), kTestVocab * sizeof(float));
+  std::vector<float> test_head(kTestVocab);
+  for (int i = 0; i < kTestVocab; ++i) {
+    std::memcpy(&test_head[i], ref_head_bytes.data() + i * sizeof(float),
+                sizeof(float));
+  }
+  test_head[3] = test_head[2] + 0.25f;
+  WriteAll(head_test.out_dir + "/c000.head_logits.raw", Floats(test_head));
+
+  auto head_default = Compare(head_ref.out_dir, head_test.out_dir, 0.5, "");
+  ASSERT_TRUE(head_default) << head_default.Error();
+  EXPECT_THAT(head_default->report, Not(HasSubstr("top-1 differs")));
+
+  const std::string head_json = root + "/head_compare.jsonl";
+  auto head_verdict = Compare(head_ref.out_dir, head_test.out_dir, 0.5,
+                              head_json, {"head_logits"});
+  ASSERT_TRUE(head_verdict) << head_verdict.Error();
+  EXPECT_TRUE(head_verdict->ok) << head_verdict->report;
+  EXPECT_THAT(head_verdict->report, HasSubstr("head_logits: relative "));
+  EXPECT_THAT(head_verdict->report,
+              HasSubstr("; top-1 differs in 1 of 1 rows, smallest margin "));
+  EXPECT_THAT(ReadAll(head_json),
+              HasSubstr("\"rows\":1,\"top1_differing\":1,\"margin\":"));
+
+  // Out-of-bounds EMBEDDING_LOOKUP index fails cleanly with an index error.
+  WriteAll(head_in + "/row_oob.raw", ints({99}));
+  WriteAll(head_in + "/manifest.txt",
+           "step0 logits=logits.raw row_index=row_oob.raw "
+           "extra_indices=extra.raw\n");
+  RunOptions head_oob = head_ref;
+  head_oob.out_dir = root + "/head_oob";
+  EXPECT_FALSE(signature_check::Run(head_oob));
+  EXPECT_THAT(ReadAll(head_oob.out_dir + "/index.jsonl"),
+              HasSubstr("\"error\":"));
 }
 
 }  // namespace

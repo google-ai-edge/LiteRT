@@ -31,6 +31,9 @@
 //    (`positions`) the positions;
 //  - `mask` (`attn_mask`) is causal: a row attends the positions up to its
 //    own, as bool or as an additive float (0, or `masked_value`);
+//  - `local_mask` is ring-causal over its last dimension `ring` (distance from
+//    the row's position modulo `ring` <= position and <= ring - valid_rows),
+//    as bool or additive float;
 //  - `param_tensor` is {start, end, end}.
 // Any other input is an error that names it. A tensor that is an input and an
 // output of a signature is a state: it starts at zero and each call reads
@@ -96,6 +99,7 @@
 #include <vector>
 
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_opaque_options.h"
 #include "litert/cc/litert_tensor_buffer.h"
 
 namespace litert::nvidia::signature_check {
@@ -106,6 +110,20 @@ inline constexpr char kAotModelPathVariable[] =
     "LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH";
 inline constexpr char kAotCacheDirVariable[] =
     "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR";
+
+enum class ExpectNpuOps {
+  kAny,   // plugin loaded (default, existing behavior)
+  kNone,  // 0 ops delegated to the plugin
+  kSome,  // >0 ops delegated to the plugin
+};
+
+// Parses "any", "none", or "some".
+Expected<ExpectNpuOps> ParseExpectNpuOps(const std::string& value);
+
+// Validates NPU delegation metrics against `expect` (no-op when `!npu`).
+Expected<void> CheckNpuDelegation(bool npu, ExpectNpuOps expect,
+                                  bool plugin_present, int npu_delegated_ops,
+                                  int total_ops);
 
 struct RunOptions {
   std::string model;         // a .tflite file or a LiteRT-LM container
@@ -120,7 +138,8 @@ struct RunOptions {
   // The token ids are below this; 0 takes the width of `decode`'s `logits`,
   // of this model or of the run in `hidden_from`.
   int vocab = 0;
-  // A `decode` run of the model whose `mtp_hidden` rows a drafter reads.
+  // A `decode` run of the model whose `mtp_hidden` (or `activations` when
+  // `mtp_hidden` is absent) rows a drafter reads.
   std::string hidden_from;
   // Instead of a trajectory: the calls of DIR/manifest.txt of `signature`,
   // and the patterns of the states a call may leave to the next.
@@ -135,7 +154,34 @@ struct RunOptions {
   // Target context length for models whose cache/mask shapes use LiteRT magic
   // numbers (prime dimensions >= 11). 0 leaves the model's shapes unchanged.
   int max_num_tokens = 0;
+  // Through the plugin: attach LiteRtNvidiaSharedCacheInputs and
+  // LiteRtNvidiaReadOnlyValueCacheOptions for the selected signatures'
+  // read-only `kv_cache_*` inputs (not outputs), by underlying tensor name.
+  bool shared_read_only_caches = false;
+  // Through the plugin: expected NPU op delegation (`any`, `none`, or `some`).
+  ExpectNpuOps expect_npu_ops = ExpectNpuOps::kAny;
 };
+
+struct ReadOnlyCacheNames {
+  std::vector<std::string> shared;
+  std::vector<std::string> transposed_values;
+};
+
+// Underlying TFLite tensor names (sorted, unique) of rank-4 read-only
+// `kv_cache_*` inputs of `signatures` in `model` (section `section`, if a
+// container). Value caches (`_v_`) appear in both `shared` and
+// `transposed_values`.
+Expected<ReadOnlyCacheNames> PlanReadOnlyCacheNames(
+    const std::string& model, const std::string& section,
+    const std::vector<std::string>& signatures);
+
+// Creates LiteRtNvidiaSharedCacheInputs / LiteRtNvidiaReadOnlyValueCacheOptions
+// opaque compilation options owning sorted, deduplicated copies of
+// `input_names` with their cache-key hash functions set.
+Expected<OpaqueOptions> CreateSharedCacheInputsOption(
+    std::vector<std::string> input_names);
+Expected<OpaqueOptions> CreateReadOnlyValueCacheOption(
+    std::vector<std::string> input_names);
 
 struct MagicNumberReplacement {
   int64_t magic_number = 0;
@@ -160,10 +206,29 @@ Expected<void> Run(const RunOptions& options);
 Expected<std::vector<size_t>> ElementPlaces(
     const std::vector<int32_t>& dims, const std::vector<uint32_t>& strides);
 
+// Portable IEEE-754 binary32 <-> binary16 conversion (round to nearest even;
+// preserves sign, subnormals, infinities, and NaNs).
+uint16_t FloatToHalfBits(float value);
+float HalfBitsToFloat(uint16_t half);
+
+// Unpacks IEEE binary16 values from `src` (`src_bytes` bytes, in buffer order,
+// permuted by `places` if non-empty so logical element i lives at `places[i]`)
+// into logical-order FLOAT32 bytes (`src_bytes * 2` bytes).
+Expected<std::string> UnpackHalfToFloat32(const void* src, size_t src_bytes,
+                                          const std::vector<size_t>& places);
+
+// Packs logical-order FLOAT32 bytes (`src_bytes` bytes) into IEEE binary16
+// values in `dst` (`src_bytes / 2` bytes), permuted by `places` if non-empty
+// so logical element i is written to `places[i]`.
+Expected<void> PackFloat32ToHalf(const void* src, size_t src_bytes,
+                                 const std::vector<size_t>& places, void* dst,
+                                 size_t dst_bytes);
+
 // The packed bytes of the tensor that `buffer` holds, in the order of the
 // tensor's shape whatever the buffer's (ElementPlaces), and the writing of
-// such bytes into it. An error for a buffer smaller than its tensor: a float
-// cache that its engine stores in 16 bits.
+// such bytes into it. A FLOAT32 tensor whose buffer holds half its packed
+// bytes (a cache that its engine stores in IEEE binary16) is converted between
+// FLOAT32 and binary16.
 Expected<std::string> ReadBuffer(TensorBuffer& buffer);
 Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data, size_t size);
 
@@ -188,15 +253,17 @@ struct Verdict {
 // `tolerance > 0`, exact at `tolerance == 0`. Other integers and bools: equal.
 // A tensor whose name has `idx_ring_k` ([batch, ring, width], the open block
 // of an indexer): only the slots below (the position after the call) % ring,
-// the others are never read. For `logits` the report also has the rows whose
-// another index in the test and the reference's smallest gap between its two
-// largest; and `draft_ids`, indices of the largest of the same call's
-// `logits`, may differ in a row if the logits compare, each index is its own
-// logits' largest, and that gap is within twice the row's error, which is
-// not zero. `json_path`, if not empty, gets one record per tensor.
+// the others are never read. For `logits` (and any additional float32 output
+// named in `top1_outputs`) the report also has the rows whose largest value is
+// at another index in the test and the reference's smallest gap between its two
+// largest; and `draft_ids`, indices of the largest of the same call's `logits`,
+// may differ in a row if the logits compare, each index is its own logits'
+// largest, and that gap is within twice the row's error, which is not zero.
+// `json_path`, if not empty, gets one record per tensor.
 Expected<Verdict> Compare(const std::string& ref_dir,
                           const std::string& test_dir, double tolerance,
-                          const std::string& json_path);
+                          const std::string& json_path,
+                          const std::vector<std::string>& top1_outputs = {});
 
 // The run in `with` against the run in `dir` of the same model, seed and
 // start on one backend, by position: each row of an output against the row
@@ -204,8 +271,9 @@ Expected<Verdict> Compare(const std::string& ref_dir,
 // as the state `kv_cache_<s>`) against the state `dir` has after the same
 // positions. States that a rollback did not restore are not compared after
 // it. A row or a state `dir` has no counterpart for fails.
-Expected<Verdict> Consistency(const std::string& dir, const std::string& with,
-                              double tolerance);
+Expected<Verdict> Consistency(
+    const std::string& dir, const std::string& with, double tolerance,
+    const std::vector<std::string>& top1_outputs = {});
 
 }  // namespace litert::nvidia::signature_check
 

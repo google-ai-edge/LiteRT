@@ -162,6 +162,7 @@ enum class MaskPattern {
   kMaskedTail,  // row r sees keys [0, max(1, seq / 16) + r]
   kNull,        // nullptr mask (every key visible)
   kHoles,       // causal with every 7th key hidden
+  kTailOnly,    // row r sees only keys in the trailing partial window
 };
 
 struct RefCase {
@@ -182,13 +183,21 @@ std::vector<uint8_t> BuildMask(int mask_rows, int seq, MaskPattern pattern) {
   }
   std::vector<uint8_t> mask(static_cast<size_t>(mask_rows) * seq, 0);
   for (int r = 0; r < mask_rows; ++r) {
+    uint8_t* row = mask.data() + static_cast<size_t>(r) * seq;
+    if (pattern == MaskPattern::kTailOnly) {
+      const int first = std::max(0, seq - std::max(1, mask_rows));
+      const int last = std::min(seq - 1, first + r);
+      for (int j = first; j <= last; ++j) {
+        row[j] = 1;
+      }
+      continue;
+    }
     int last = seq - 1;
     if (pattern == MaskPattern::kCausal || pattern == MaskPattern::kHoles) {
       last = std::max(0, seq - mask_rows + r);
     } else if (pattern == MaskPattern::kMaskedTail) {
       last = std::min(seq - 1, std::max(0, seq / 16 - mask_rows + r));
     }
-    uint8_t* row = mask.data() + static_cast<size_t>(r) * seq;
     for (int j = 0; j <= last; ++j) {
       row[j] = (pattern == MaskPattern::kHoles && j % 7 == 6) ? 0 : 1;
     }
@@ -676,6 +685,132 @@ TEST(DecodeAttentionTest, FastRowMatchesLegacyBitForBit) {
                             [](uint16_t v) { return v != 0; }));
     EXPECT_EQ(std::memcmp(fast_out.data(), legacy_out.data(), out_bytes), 0)
         << "FAST_ROW=1 vs FAST_ROW=0 mismatch";
+  }
+}
+
+TEST(DecodeAttentionTest, NonMultipleOf16CacheLengthsMatchReference) {
+  // Covers cache lengths that are not multiples of 16 (including odd lengths
+  // across 32-key and 64-key chunk boundaries), all supported depths
+  // {128, 256, 512}, rows up to 16 across all row-cap buckets (including
+  // grouped chunk shapes from PlanAttentionRows), and masks whose only visible
+  // keys lie in the trailing partial chunk.
+  const RefCase cases[] = {
+      // Very short odd / non-16 caches (< 1 chunk).
+      {128, 2, 1, 1, 1, MaskPattern::kCausal, -1.0e4f, false, 6001},
+      {256, 2, 3, 5, 3, MaskPattern::kTailOnly, -1.0e4f, true, 6002},
+      {512, 2, 7, 13, 7, MaskPattern::kTailOnly, -INFINITY, false, 6003},
+      {256, 4, 15, 17, 15, MaskPattern::kCausal, -1.0e4f, true, 6004},
+      {512, 2, 16, 31, 1, MaskPattern::kTailOnly, -1.0e4f, false, 6005},
+      // Chunk-32 and chunk-64 boundaries (33, 37, 63, 65, 131).
+      {128, 4, 2, 33, 2, MaskPattern::kCausal, -1.0e4f, true, 6006},
+      {128, 2, 6, 37, 6, MaskPattern::kTailOnly, -1.0e4f, false, 6007},
+      {256, 2, 9, 63, 9, MaskPattern::kHoles, -1.0e4f, true, 6008},
+      {512, 4, 12, 65, 1, MaskPattern::kTailOnly, -INFINITY, true, 6009},
+      {128, 2, 13, 131, 13, MaskPattern::kMaskedTail, -1.0e4f, false, 6010},
+      // Extended-cache lengths (power-of-two base + odd/non-16 delta),
+      // including 2689 across the default chunk-32 -> chunk-64 transition.
+      {256, 2, 4, 261, 4, MaskPattern::kTailOnly, -1.0e4f, true, 6011},
+      {512, 2, 5, 513, 5, MaskPattern::kTailOnly, -1.0e4f, true, 6012},
+      {256, 4, 8, 517, 8, MaskPattern::kCausal, -1.0e4f, false, 6013},
+      {128, 4, 16, 523, 16, MaskPattern::kTailOnly, -INFINITY, true, 6014},
+      {512, 2, 10, 1025, 1, MaskPattern::kTailOnly, -1.0e4f, false, 6015},
+      {256, 2, 14, 1029, 14, MaskPattern::kHoles, -1.0e4f, true, 6016},
+      {512, 2, 6, 2689, 6, MaskPattern::kTailOnly, -1.0e4f, true, 6017},
+      {256, 2, 11, 4097, 11, MaskPattern::kCausal, -1.0e4f, false, 6018},
+      {512, 4, 16, 4101, 16, MaskPattern::kNull, -1.0e4f, true, 6019},
+      {128, 2, 8, 4103, 1, MaskPattern::kTailOnly, -1.0e4f, true, 6020},
+  };
+  for (const RefCase& c : cases) {
+    RunRefCase(c);
+  }
+}
+
+TEST(DecodeAttentionTest, FastRowMatchesLegacyBitForBitOnOddCacheLengths) {
+  // Exercises both pair-shuffle (depth 512) and quad-shuffle (depth 128, 256)
+  // fast-row paths against the legacy path across all fast-row buckets (5..16)
+  // at odd and non-multiple-of-16 cache lengths.
+  struct BitCase {
+    int depth;
+    int heads;
+    int rows;
+    int seq;
+    int mask_rows;
+    MaskPattern pattern;
+    bool bf16;
+    uint32_t seed;
+  };
+  const BitCase cases[] = {
+      {128, 2, 5, 37, 5, MaskPattern::kTailOnly, false, 7001},
+      {128, 2, 12, 517, 1, MaskPattern::kCausal, true, 7002},
+      {128, 2, 16, 4101, 16, MaskPattern::kTailOnly, false, 7003},
+      {256, 2, 7, 65, 7, MaskPattern::kTailOnly, true, 7004},
+      {256, 2, 9, 1029, 9, MaskPattern::kHoles, false, 7005},
+      {256, 2, 15, 2689, 1, MaskPattern::kTailOnly, true, 7006},
+      {512, 2, 5, 17, 5, MaskPattern::kTailOnly, true, 7007},
+      {512, 2, 8, 513, 8, MaskPattern::kCausal, false, 7008},
+      {512, 2, 12, 1025, 12, MaskPattern::kTailOnly, true, 7009},
+      {512, 2, 16, 4097, 16, MaskPattern::kTailOnly, false, 7010},
+  };
+  constexpr float kFill = -1.0e4f;
+
+  for (const BitCase& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "depth=" << c.depth << " heads=" << c.heads
+                 << " rows=" << c.rows << " seq=" << c.seq
+                 << " mask_rows=" << c.mask_rows
+                 << " pattern=" << static_cast<int>(c.pattern)
+                 << " bf16=" << c.bf16);
+    const size_t q_elems = static_cast<size_t>(c.heads) * c.rows * c.depth;
+    const size_t kv_elems = static_cast<size_t>(c.heads) * c.seq * c.depth;
+    const size_t out_bytes = q_elems * sizeof(uint16_t);
+    XorShift rng(c.seed);
+    const float q_scale = 0.5f / std::sqrt(static_cast<float>(c.depth));
+    std::vector<uint16_t> q_bits(q_elems);
+    for (uint16_t& bits : q_bits) {
+      const float v = q_scale * rng.NextSigned();
+      bits = c.bf16 ? FloatToBf16Bits(v) : FloatToHalfBits(v);
+    }
+    std::vector<uint16_t> k_bits(kv_elems);
+    std::vector<uint16_t> v_bits(kv_elems);
+    for (size_t i = 0; i < kv_elems; ++i) {
+      k_bits[i] = FloatToHalfBits(0.5f * rng.NextSigned());
+      v_bits[i] = FloatToHalfBits(2.0f * rng.NextSigned());
+    }
+    const std::vector<uint8_t> mask = BuildMask(c.mask_rows, c.seq, c.pattern);
+
+    auto d_q = Upload(q_bits);
+    auto d_k = Upload(k_bits);
+    auto d_v = Upload(v_bits);
+    auto d_mask = Upload(mask);
+    auto d_out = AllocateCuda(out_bytes);
+    auto d_ws = AllocateCuda(LiteRtNvidiaDecodeAttentionWorkspaceBytes(
+        c.heads, c.rows, c.seq, c.depth));
+    ASSERT_TRUE(d_q && d_k && d_v && d_mask && d_out && d_ws);
+
+    auto run = [&](int32_t fast_row, std::vector<uint16_t>* out) {
+      const ScopedFastRow fast_scope(fast_row);
+      ASSERT_EQ(cudaMemset(d_out.get(), 0xff, out_bytes), cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchDecodeAttention(
+                    d_q.get(), c.bf16, d_k.get(), d_v.get(),
+                    static_cast<const bool*>(d_mask.get()), c.mask_rows,
+                    c.heads, c.rows, c.seq, c.depth, kFill, d_out.get(),
+                    d_ws.get(), /*stream=*/nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      out->resize(q_elems);
+      ASSERT_EQ(cudaMemcpy(out->data(), d_out.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    };
+
+    std::vector<uint16_t> fast_out, legacy_out;
+    run(/*fast_row=*/1, &fast_out);
+    run(/*fast_row=*/0, &legacy_out);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+    EXPECT_TRUE(std::any_of(fast_out.begin(), fast_out.end(),
+                            [](uint16_t v) { return v != 0; }));
+    EXPECT_EQ(fast_out, legacy_out) << "FAST_ROW=1 vs FAST_ROW=0 mismatch";
   }
 }
 
