@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -115,8 +116,8 @@ LiteRtTensorT& FloatConstant(Graph* graph, const char* name,
 }
 
 LiteRtTensorT& Scaled(Graph* graph, LiteRtTensorT& x, LiteRtTensorT& factor,
-                      const char* name) {
-  auto& out = graph->Tensor(name, kF32, {1, 1, kVocab});
+                      const char* name, int rows = 1) {
+  auto& out = graph->Tensor(name, kF32, {1, rows, kVocab});
   auto& op = graph->Op(kLiteRtOpCodeTflMul, {&x, &factor}, {&out});
   tflite::BuiltinOptionsUnion options;
   options.Set(tflite::MulOptionsT{});
@@ -124,16 +125,18 @@ LiteRtTensorT& Scaled(Graph* graph, LiteRtTensorT& x, LiteRtTensorT& factor,
   return out;
 }
 
-// hidden [1, 1, dim] -> FULLY_CONNECTED -> logits = cap * tanh(. / cap), an
-// output of the graph; with `terminal` false a LOGISTIC of the head's result
-// instead. Returns the head.
+// hidden [1, rows, dim] -> FULLY_CONNECTED -> output = cap * tanh(. / cap),
+// an output of the graph; with `terminal` false a LOGISTIC of the head's
+// result instead. Returns the head.
 LiteRtOpT& BuildHead(Graph* graph, const Constants& constants,
-                     bool terminal = true) {
-  auto& hidden = graph->Input("hidden", kF32, {1, 1, kDim});
+                     bool terminal = true, int rows = 1,
+                     const char* input_name = "hidden",
+                     const char* output_name = "logits") {
+  auto& hidden = graph->Input(input_name, kF32, {1, rows, kDim});
   auto& weights =
       FloatConstant(graph, "head_weights", {kVocab, kDim},
                     constants.weights.data(), constants.weights.size());
-  auto& raw = graph->Tensor("raw_logits", kF32, {1, 1, kVocab});
+  auto& raw = graph->Tensor("raw_logits", kF32, {1, rows, kVocab});
   auto& head =
       graph->Op(kLiteRtOpCodeTflFullyConnected, {&hidden, &weights}, {&raw});
   tflite::FullyConnectedOptionsT head_options;
@@ -142,7 +145,7 @@ LiteRtOpT& BuildHead(Graph* graph, const Constants& constants,
   options.Set(std::move(head_options));
   litert::internal::SetTflOptions(head, std::move(options));
   if (!terminal) {
-    auto& probabilities = graph->Tensor("logits", kF32, {1, 1, kVocab});
+    auto& probabilities = graph->Tensor(output_name, kF32, {1, rows, kVocab});
     graph->Op(kLiteRtOpCodeTflLogistic, {&raw}, {&probabilities});
     graph->Output(probabilities);
     return head;
@@ -150,12 +153,12 @@ LiteRtOpT& BuildHead(Graph* graph, const Constants& constants,
   auto& scaled =
       Scaled(graph, raw,
              FloatConstant(graph, "inverse_cap", {}, &constants.inverse_cap, 1),
-             "scaled_logits");
-  auto& squashed = graph->Tensor("squashed_logits", kF32, {1, 1, kVocab});
+             "scaled_logits", rows);
+  auto& squashed = graph->Tensor("squashed_logits", kF32, {1, rows, kVocab});
   graph->Op(kLiteRtOpCodeTflTanh, {&scaled}, {&squashed});
   graph->Output(Scaled(graph, squashed,
                        FloatConstant(graph, "cap", {}, &constants.cap, 1),
-                       "logits"));
+                       output_name, rows));
   return head;
 }
 
@@ -195,18 +198,30 @@ std::vector<double> HostLogits(const Constants& constants,
   return logits;
 }
 
-// The engine of the head's graph, run once: its logits.
+// The engine of the head's graph, run once: its logits. When `build_log` is
+// non-null, captures stderr during engine compilation.
 void BuildAndRun(const Constants& constants, const std::vector<float>& hidden,
-                 std::vector<float>* logits) {
+                 std::vector<float>* logits, int rows = 1,
+                 const char* input_name = "hidden",
+                 const char* output_name = "logits",
+                 std::string* build_log = nullptr) {
+  ASSERT_EQ(hidden.size(), static_cast<size_t>(rows) * kDim);
   Graph graph;
-  BuildHead(&graph, constants);
+  BuildHead(&graph, constants, /*terminal=*/true, rows, input_name,
+            output_name);
   const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
                                             &graph.Get());
   for (const auto& op : subgraph.Ops()) {
     ASSERT_TRUE(litert::nvidia::IsTensorRtOpSupported(op))
         << "op code " << op.Code();
   }
+  if (build_log != nullptr) {
+    testing::internal::CaptureStderr();
+  }
   auto built = litert::nvidia::BuildTensorRtEngine(subgraph);
+  if (build_log != nullptr) {
+    *build_log = testing::internal::GetCapturedStderr();
+  }
   ASSERT_TRUE(built.HasValue()) << built.Error().Message();
   ASSERT_EQ(built->input_names.size(), 1u);
   ASSERT_EQ(built->output_names.size(), 1u);
@@ -225,21 +240,24 @@ void BuildAndRun(const Constants& constants, const std::vector<float>& hidden,
   std::unique_ptr<nvinfer1::IExecutionContext> context(
       engine->createExecutionContext());
   ASSERT_NE(context, nullptr);
+  const size_t input_bytes = static_cast<size_t>(rows) * kDim * sizeof(float);
+  const size_t output_bytes =
+      static_cast<size_t>(rows) * kVocab * sizeof(float);
   void* input_device = nullptr;
   void* output_device = nullptr;
-  ASSERT_EQ(cudaMalloc(&input_device, kDim * sizeof(float)), cudaSuccess);
-  ASSERT_EQ(cudaMalloc(&output_device, kVocab * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&input_device, input_bytes), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&output_device, output_bytes), cudaSuccess);
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
-  EXPECT_EQ(cudaMemcpy(input_device, hidden.data(), kDim * sizeof(float),
+  EXPECT_EQ(cudaMemcpy(input_device, hidden.data(), input_bytes,
                        cudaMemcpyHostToDevice),
             cudaSuccess);
   EXPECT_TRUE(context->setTensorAddress(input, input_device));
   EXPECT_TRUE(context->setTensorAddress(output, output_device));
   EXPECT_TRUE(context->enqueueV3(stream));
   EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-  logits->resize(kVocab);
-  EXPECT_EQ(cudaMemcpy(logits->data(), output_device, kVocab * sizeof(float),
+  logits->resize(static_cast<size_t>(rows) * kVocab);
+  EXPECT_EQ(cudaMemcpy(logits->data(), output_device, output_bytes,
                        cudaMemcpyDeviceToHost),
             cudaSuccess);
   cudaStreamDestroy(stream);
@@ -364,6 +382,54 @@ TEST_F(FloatHeadGraphTest, ARowAboveTheCapHasNoPlan) {
   const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(View(head));
   EXPECT_STREQ(tracked.kind, litert::nvidia::kFloatHeadTrackedKind);
   EXPECT_STREQ(tracked.reject_reason, litert::nvidia::kFloatHeadChunkPlan);
+}
+
+TEST_F(FloatHeadGraphTest, UnnamedMultiRowHeadComputesInFp32AndMatchesOneRow) {
+  constexpr int kRows = 4;
+  const Constants constants = MakeConstants();
+  // Distinct BF16-exact rows.
+  std::vector<float> multi_hidden(static_cast<size_t>(kRows) * kDim);
+  uint32_t state = 135792468u;
+  for (float& value : multi_hidden) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    value =
+        static_cast<float>(static_cast<int>(state >> 9) % 255 - 127) / 64.0f;
+  }
+  SetEnvironment(kCapVariable, kCapBytes);
+
+  std::vector<float> multi_logits;
+  std::string build_log;
+  ASSERT_NO_FATAL_FAILURE(BuildAndRun(constants, multi_hidden, &multi_logits,
+                                      kRows, /*input_name=*/"embeddings",
+                                      /*output_name=*/"scores", &build_log));
+  EXPECT_NE(build_log.find("lowered in FP32 (float_chunks"), std::string::npos)
+      << build_log;
+  ASSERT_EQ(multi_logits.size(), static_cast<size_t>(kRows) * kVocab);
+
+  for (int row = 0; row < kRows; ++row) {
+    SCOPED_TRACE(row);
+    const std::vector<float> single_hidden(
+        multi_hidden.begin() + static_cast<ptrdiff_t>(row) * kDim,
+        multi_hidden.begin() + static_cast<ptrdiff_t>(row + 1) * kDim);
+    std::vector<float> single_logits;
+    ASSERT_NO_FATAL_FAILURE(BuildAndRun(constants, single_hidden,
+                                        &single_logits, /*rows=*/1,
+                                        /*input_name=*/"embeddings",
+                                        /*output_name=*/"scores"));
+    const std::vector<float> multi_row(
+        multi_logits.begin() + static_cast<ptrdiff_t>(row) * kVocab,
+        multi_logits.begin() + static_cast<ptrdiff_t>(row + 1) * kVocab);
+    // Measured on an sm_89 device: the product of several rows differs from
+    // the one-row product by up to 2.5e-4 of the largest logit, with
+    // LITERT_NVIDIA_TENSORRT_ALLOW_TF32 set or not. The cause inside
+    // TensorRT-RTX is not established. 3.0e-3 holds there and stays below
+    // the error of a BF16 head (about 9e-3).
+    ExpectNear(multi_row,
+               std::vector<double>(single_logits.begin(), single_logits.end()),
+               3.0e-3);
+  }
 }
 
 }  // namespace

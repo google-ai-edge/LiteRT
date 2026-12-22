@@ -79,6 +79,7 @@
 #include "litert/vendors/nvidia/compiler/int8_swiglu_match.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/kv_row_cast.h"
+#include "litert/vendors/nvidia/compiler/logits_rows.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_op.h"
 #include "litert/vendors/nvidia/compiler/moe_input_rotation.h"
@@ -7296,7 +7297,7 @@ class TensorRtGraphBuilder {
       subgraph_outputs.insert(output.Get());
     }
 
-    int32_t embeddings_dim = 0;
+    std::vector<int32_t> embedding_dims;
     for (size_t i = 0; i < inputs.size(); ++i) {
       const Tensor& input = inputs[i];
       if (!HasSignatureKey(std::string(input.Name()), "embeddings")) continue;
@@ -7305,13 +7306,8 @@ class TensorRtGraphBuilder {
         continue;
       }
       const auto dims = type->Layout().Dimensions();
-      bool all_ones_but_last =
-          !dims.empty() && dims.back() > 0 && dims.back() % 2 == 0;
-      for (size_t d = 0; d + 1 < dims.size(); ++d) {
-        if (dims[d] != 1) all_ones_but_last = false;
-      }
-      if (all_ones_but_last) {
-        embeddings_dim = static_cast<int32_t>(dims.back());
+      if (LastAxisRows(dims).has_value() && dims.back() % 2 == 0) {
+        embedding_dims.assign(dims.begin(), dims.end());
         break;
       }
     }
@@ -7331,7 +7327,7 @@ class TensorRtGraphBuilder {
       }
     }
 
-    if (!found_named && embeddings_dim > 0) {
+    if (!found_named && !embedding_dims.empty()) {
       for (size_t i = 0; i < outputs.size(); ++i) {
         if (trtllm_head.has_value() &&
             static_cast<uint32_t>(i) == trtllm_head->logits_output_port) {
@@ -7340,11 +7336,7 @@ class TensorRtGraphBuilder {
         const auto type = outputs[i].RankedTensorType();
         if (!type) continue;
         const auto dims = type->Layout().Dimensions();
-        bool one_row = !dims.empty() && dims.back() > 0;
-        for (size_t d = 0; d + 1 < dims.size(); ++d) {
-          if (dims[d] != 1) one_row = false;
-        }
-        if (!one_row) continue;
+        if (!LastAxisRows(dims).has_value()) continue;
         Fp32LogitsPlan probe;
         std::string ignored_reason;
         if (!FindLogitsProducerBehind(
@@ -7354,10 +7346,15 @@ class TensorRtGraphBuilder {
         }
         const Op producer_op(outputs[i].ctx(), probe.producer);
         if (producer_op.Inputs().size() < 2) continue;
-        const auto weights_type = producer_op.Inputs()[1].RankedTensorType();
-        if (!weights_type || weights_type->Layout().Rank() != 2 ||
-            weights_type->Layout().Dimensions()[0] != dims.back() ||
-            weights_type->Layout().Dimensions()[1] != embeddings_dim) {
+        const Tensor weights = producer_op.Inputs()[1];
+        const auto weights_type = weights.RankedTensorType();
+        if (!weights_type) continue;
+        const bool float_weights = weights.HasWeights() &&
+                                   IsFloatLike(weights.ElementType()) &&
+                                   weights.QTypeId() == kLiteRtQuantizationNone;
+        if (!UnnamedLogitsCandidate(embedding_dims, dims,
+                                    weights_type->Layout().Dimensions(),
+                                    float_weights)) {
           continue;
         }
         candidate_ports.push_back(i);

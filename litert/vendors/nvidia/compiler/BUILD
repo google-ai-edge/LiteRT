@@ -1191,6 +1191,25 @@ cc_test(
     ],
 )
 
+# Shape checks for the unnamed-output fallback of FindFp32LogitsHead, without
+# TensorRT.
+cc_library(
+    name = "logits_rows",
+    hdrs = ["logits_rows.h"],
+    deps = [
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "logits_rows_test",
+    srcs = ["logits_rows_test.cc"],
+    deps = [
+        ":logits_rows",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # A vocabulary head with float weights above the cap on the float weights of
 # one FULLY_CONNECTED op: the form the plugin lowers over row ranges of its
 # weights and the ranges, without TensorRT.
@@ -2128,6 +2147,7 @@ cc_library(
         ":int8_swiglu_match",
         ":kronecker_rotation_plugin",
         ":kv_row_cast",
+        ":logits_rows",
         ":lut_linear_plugin",
         ":moe_ext_op",
         ":moe_input_rotation",
