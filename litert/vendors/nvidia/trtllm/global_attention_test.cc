@@ -1452,7 +1452,7 @@ void FillRandomHalf(uint32_t seed, float scale, std::vector<uint16_t>* bits) {
   }
 }
 
-enum class MaskKind { kPerToken, kShared, kNone };
+enum class MaskKind { kPerToken, kShared, kNone, kTailOnly };
 
 struct HeadsCase {
   int kv_heads;
@@ -1478,9 +1478,10 @@ std::string Describe(const HeadsCase& test_case) {
       "hidden=%d mask=%s fill=%g bf16=%d",
       test_case.kv_heads, test_case.query_heads, test_case.tokens,
       test_case.seq, test_case.position, test_case.hole, test_case.hidden_token,
-      test_case.mask_kind == MaskKind::kPerToken ? "per_token"
-      : test_case.mask_kind == MaskKind::kShared ? "shared"
-                                                 : "none",
+      test_case.mask_kind == MaskKind::kPerToken   ? "per_token"
+      : test_case.mask_kind == MaskKind::kShared   ? "shared"
+      : test_case.mask_kind == MaskKind::kTailOnly ? "tail_only"
+                                                   : "none",
       static_cast<double>(test_case.fill), test_case.bf16 ? 1 : 0);
   return text;
 }
@@ -1523,6 +1524,18 @@ void MakeHeadsMask(const HeadsCase& test_case, HeadsData* data) {
   data->mask_rows =
       test_case.mask_kind == MaskKind::kShared ? 1 : test_case.tokens;
   data->mask.assign(static_cast<size_t>(data->mask_rows) * seq, 0);
+  if (test_case.mask_kind == MaskKind::kTailOnly) {
+    // Only keys in the trailing partial window ending at seq - 1 are visible,
+    // so dropping or misreading odd tail keys fails loudly.
+    const int first = std::max(0, seq - std::max(1, data->mask_rows));
+    for (int t = 0; t < data->mask_rows; ++t) {
+      if (t == test_case.hidden_token) continue;
+      for (int j = first; j <= std::min(first + t, seq - 1); ++j) {
+        data->mask[static_cast<size_t>(t) * seq + j] = 1;
+      }
+    }
+    return;
+  }
   for (int t = 0; t < data->mask_rows; ++t) {
     if (t == test_case.hidden_token) continue;
     for (int j = 0; j <= std::min(test_case.position + t, seq - 1); ++j) {
@@ -1876,7 +1889,10 @@ void RunHeadsReferenceCase(const HeadsCase& test_case, bool high_precision) {
   ASSERT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(
       test_case.kv_heads, test_case.query_heads * test_case.tokens,
       test_case.tokens,
-      test_case.mask_kind == MaskKind::kPerToken ? test_case.tokens : 1,
+      test_case.mask_kind == MaskKind::kPerToken ||
+              test_case.mask_kind == MaskKind::kTailOnly
+          ? test_case.tokens
+          : 1,
       kDepth));
   const HeadsData data = MakeHeadsData(test_case);
   const HeadsDevice device = UploadHeads(data);
@@ -2576,6 +2592,110 @@ TEST(GlobalAttentionTest, HeadsTokensGraphCaptureReplay) {
       EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
       EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
     }
+  }
+}
+
+TEST(GlobalAttentionTest, NonMultipleOf16CacheLengthsMatchReference) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // Cache lengths that are not multiples of 16 (including odd lengths across
+  // 16-key and 64-key tile boundaries) across every kernel path
+  // PlanAttentionRows can choose:
+  //   1) LiteRtNvidiaLaunchGlobalAttention (16-row decode & >=128-row tiled),
+  //   2) LiteRtNvidiaLaunchGlobalAttentionTokens (whole-tile grouped forms),
+  //   3) LiteRtNvidiaLaunchGlobalAttentionHeads (all grouped token counts <=16,
+  //      with wide blocks, head-batch on/off, and tail-only visibility).
+  const Case base_cases[] = {
+      {16, 1, 1, 0, 0, -1, -1.0e4f, false},
+      {16, 1, 5, 4, 0, -1, -1.0e4f, true},
+      {16, 2, 15, 13, 0, -1, -INFINITY, false},
+      {16, 4, 17, 13, 0, -1, -1.0e4f, true},
+      {16, 8, 63, 55, 0, -1, -45824.0f, false},
+      {16, 16, 65, 49, 7, -1, -1.0e4f, true},
+      {16, 1, 513, 512, 0, -1, -1.0e4f, true},
+      {16, 4, 517, 513, 5, -1, -INFINITY, false},
+      {16, 8, 1029, 1021, 0, 3, -1.0e4f, true},
+      {16, 16, 4101, 4085, 9, -1, -45824.0f, false},
+      {32, 4, 517, 513, 0, -1, -1.0e4f, true},
+      {128, 64, 517, 453, 0, -1, -1.0e4f, false},
+      {128, 128, 1029, 901, 7, -1, -INFINITY, true},
+  };
+  for (const Case& c : base_cases) {
+    RunCase(c);
+  }
+
+  // Whole-tile grouped token launches (PlanAttentionRows shared_tokens path).
+  const TokenCase token_cases[] = {
+      {16, 1, 17, 16, 0, -1, false, -1.0e4f, true},
+      {16, 3, 517, 514, 0, -1, false, -1.0e4f, false},
+      {8, 2, 63, 61, 0, -1, false, -1.0e4f, true},
+      {8, 4, 65, 61, 7, -1, false, -INFINITY, false},
+      {8, 6, 513, 507, 0, -1, false, -1.0e4f, true},
+      {8, 8, 1029, 1021, 5, -1, true, -45824.0f, false},
+      {4, 4, 131, 127, 0, -1, false, -1.0e4f, true},
+      {4, 12, 517, 505, 0, 5, false, -1.0e4f, false},
+      {2, 8, 517, 509, 0, -1, false, -INFINITY, true},
+      {2, 16, 1029, 1013, 0, -1, false, -1.0e4f, true},
+      {1, 16, 4101, 4085, 7, -1, true, -1.0e4f, false},
+  };
+  for (const TokenCase& c : token_cases) {
+    RunTokenCase(c);
+  }
+
+  // Grouped multi-KV-head launches (PlanAttentionRows default fused path),
+  // covering tokens up to 16, partial and whole row tiles, odd cache lengths,
+  // and tail-only masks that make only the trailing partial keys visible.
+  const HeadsCase heads_cases[] = {
+      {1, 8, 1, 1, 0, 0, -1, MaskKind::kTailOnly, -1.0e4f, true},
+      {2, 8, 3, 5, 2, 0, -1, MaskKind::kTailOnly, -1.0e4f, false},
+      {2, 8, 5, 15, 10, 0, -1, MaskKind::kPerToken, -1.0e4f, true},
+      {2, 8, 5, 17, 12, 0, -1, MaskKind::kTailOnly, -INFINITY, true},
+      {2, 8, 7, 63, 56, 0, -1, MaskKind::kTailOnly, -1.0e4f, false},
+      {2, 8, 9, 65, 56, 5, -1, MaskKind::kPerToken, -45824.0f, true},
+      {2, 8, 15, 513, 498, 0, -1, MaskKind::kTailOnly, -1.0e4f, true},
+      {2, 8, 16, 517, 501, 0, -1, MaskKind::kTailOnly, -1.0e4f, false},
+      {4, 4, 3, 131, 128, 0, -1, MaskKind::kTailOnly, -1.0e4f, true},
+      {4, 4, 5, 517, 512, 0, -1, MaskKind::kTailOnly, -INFINITY, false},
+      {4, 4, 13, 1025, 1012, 7, -1, MaskKind::kPerToken, -1.0e4f, true},
+      {2, 2, 5, 517, 512, 0, -1, MaskKind::kTailOnly, -1.0e4f, true},
+      {2, 2, 11, 1029, 1018, 0, -1, MaskKind::kShared, -1.0e4f, false},
+      {2, 2, 15, 4097, 4082, 0, -1, MaskKind::kTailOnly, -45824.0f, true},
+      {1, 16, 3, 517, 514, 0, -1, MaskKind::kTailOnly, -1.0e4f, true},
+      {1, 16, 5, 4101, 4096, 0, -1, MaskKind::kNone, -1.0e4f, false},
+      {2, 1, 13, 517, 504, 0, -1, MaskKind::kTailOnly, -1.0e4f, true},
+  };
+  for (const HeadsCase& c : heads_cases) {
+    RunHeadsReferenceCase(c, /*high_precision=*/true);
+    if (::testing::Test::HasFatalFailure()) return;
+  }
+  // Low-precision mode and head-batch off parity on odd tail-only caches.
+  RunHeadsReferenceCase({2, 8, 5, 517, 512, 0, -1, MaskKind::kTailOnly,
+                         -1.0e4f, true},
+                        /*high_precision=*/false);
+  RunHeadsReferenceCase({2, 8, 12, 1029, 1017, 0, -1, MaskKind::kTailOnly,
+                         -1.0e4f, false},
+                        /*high_precision=*/false);
+  {
+    const HeadsCase odd_batch = {2,         8,
+                                 5,         517,
+                                 512,       0,
+                                 -1,        MaskKind::kTailOnly,
+                                 -1.0e4f,   true};
+    const HeadsData data = MakeHeadsData(odd_batch);
+    const HeadsDevice device = UploadHeads(data);
+    std::vector<uint16_t> batched;
+    std::vector<uint16_t> per_head;
+    {
+      const ScopedHeadBatch batch(1);
+      RunHeads(LaunchOf(odd_batch, data, device), &batched);
+    }
+    {
+      const ScopedHeadBatch batch(0);
+      RunHeads(LaunchOf(odd_batch, data, device), &per_head);
+    }
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(batched, per_head);
   }
 }
 

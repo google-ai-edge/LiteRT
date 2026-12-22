@@ -525,6 +525,137 @@ TEST_F(CompilerAotTest, ProducesIndependentShardsAndReusesCompleteManifest) {
   }
 }
 
+// The modules of `result`, in order.
+std::vector<std::vector<uint8_t>> Modules(
+    const LiteRtCompilerPluginInterface_V1& api, LiteRtCompiledResult result) {
+  std::vector<std::vector<uint8_t>> modules;
+  LiteRtParamIndex count = 0;
+  EXPECT_EQ(api.get_compiled_result_num_byte_code(result, &count),
+            kLiteRtStatusOk);
+  for (LiteRtParamIndex i = 0; i < count; ++i) {
+    const void* data = nullptr;
+    size_t size = 0;
+    EXPECT_EQ(api.get_compiled_result_byte_code(result, i, &data, &size),
+              kLiteRtStatusOk);
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    modules.emplace_back(bytes, bytes + size);
+  }
+  return modules;
+}
+
+// A subgraph no engine can be built from, as a helper behind the partitions.
+void AddUncompilableHelper(LiteRtModelT& model) {
+  model.EmplaceSubgraph().EmplaceOp().SetOpCode(kLiteRtOpCodeTflCustom);
+}
+
+TEST_F(CompilerAotTest, HelperAwareCompileBuildsOneCallPerEntryAndNoHelper) {
+  ASSERT_NE(api_->compiler_plugin_compile_v2, nullptr);
+  LiteRtModelT model;
+  AddPartition(model);
+  AddPartition(model);
+  AddUncompilableHelper(model);
+  AddUncompilableHelper(model);
+  LiteRtCompiledResult raw_result = nullptr;
+  ASSERT_EQ(
+      api_->compiler_plugin_compile_v2(plugin_, /*soc_model=*/nullptr, &model,
+                                       /*num_entry_subgraphs=*/2, &raw_result),
+      kLiteRtStatusOk);
+  std::unique_ptr<LiteRtCompiledResultT, LiteRtDestroyCompiledResultT> result(
+      raw_result, api_->destroy_compiled_result);
+  LiteRtParamIndex calls = 0;
+  ASSERT_EQ(api_->get_num_compiled_result_calls(result.get(), &calls),
+            kLiteRtStatusOk);
+  ASSERT_EQ(calls, 2);
+  for (LiteRtParamIndex i = 0; i < calls; ++i) {
+    const void* call_info = nullptr;
+    size_t call_info_size = 0;
+    LiteRtParamIndex module = 0;
+    ASSERT_EQ(api_->get_compiled_result_call_info(result.get(), i, &call_info,
+                                                  &call_info_size, &module),
+              kLiteRtStatusOk);
+    // The call's name, with or without its terminator.
+    const std::string name(static_cast<const char*>(call_info), call_info_size);
+    EXPECT_STREQ(name.c_str(),
+                 ("tensorrt_partition_" + std::to_string(i)).c_str());
+    EXPECT_EQ(module, i);
+  }
+  EXPECT_EQ(Modules(*api_, result.get()).size(), 2u);
+  // A shard per entry and an index for the model.
+  EXPECT_EQ(CountFilesWithPrefix("tensorrt_aot_v"), 2);
+  EXPECT_EQ(CountFilesWithPrefix("tensorrt_aot_index_"), 1);
+}
+
+TEST_F(CompilerAotTest, HelperAwareCompileKeysTheCacheByTheEntriesAlone) {
+  // The entries compiled without helpers, then with helpers behind them: the
+  // second compilation finds the first one's index and gives its modules.
+  LiteRtModelT entries_only;
+  AddPartition(entries_only);
+  AddPartition(entries_only);
+  LiteRtCompiledResult raw_first = nullptr;
+  ASSERT_EQ(api_->compiler_plugin_compile(plugin_, /*soc_model=*/nullptr,
+                                          &entries_only, &raw_first),
+            kLiteRtStatusOk);
+  std::unique_ptr<LiteRtCompiledResultT, LiteRtDestroyCompiledResultT> first(
+      raw_first, api_->destroy_compiled_result);
+  ASSERT_EQ(CountFilesWithPrefix("tensorrt_aot_index_"), 1);
+
+  LiteRtModelT with_helpers;
+  AddPartition(with_helpers);
+  AddPartition(with_helpers);
+  AddUncompilableHelper(with_helpers);
+  LiteRtCompiledResult raw_second = nullptr;
+  ASSERT_EQ(api_->compiler_plugin_compile_v2(
+                plugin_, /*soc_model=*/nullptr, &with_helpers,
+                /*num_entry_subgraphs=*/2, &raw_second),
+            kLiteRtStatusOk);
+  std::unique_ptr<LiteRtCompiledResultT, LiteRtDestroyCompiledResultT> second(
+      raw_second, api_->destroy_compiled_result);
+  EXPECT_EQ(CountFilesWithPrefix("tensorrt_aot_index_"), 1);
+  EXPECT_EQ(Modules(*api_, second.get()), Modules(*api_, first.get()));
+}
+
+TEST_F(CompilerAotTest, HelperAwareCompileRejectsMoreEntriesThanSubgraphs) {
+  LiteRtModelT model;
+  AddPartition(model);
+  LiteRtCompiledResult result = nullptr;
+  EXPECT_EQ(
+      api_->compiler_plugin_compile_v2(plugin_, /*soc_model=*/nullptr, &model,
+                                       /*num_entry_subgraphs=*/2, &result),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(result, nullptr);
+}
+
+TEST_F(CompilerAotTest, TheHelperAwareCompileSwitchWithholdsTheEntryPoint) {
+  const auto query = [] {
+    LiteRtInterface raw_interface = nullptr;
+    EXPECT_EQ(LiteRtCompilerPluginQueryInterface(
+                  kLiteRtCompilerPluginInterfaceBasic,
+                  {LITERT_COMPILER_PLUGIN_ABI_VERSION_MAJOR,
+                   LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR,
+                   LITERT_COMPILER_PLUGIN_ABI_VERSION_PATCH},
+                  &raw_interface),
+              kLiteRtStatusOk);
+    return static_cast<const LiteRtCompilerPluginInterface_V1*>(raw_interface);
+  };
+  const LiteRtCompilerPluginInterface_V1* with = query();
+  ASSERT_NE(with, nullptr);
+  EXPECT_NE(with->compiler_plugin_compile_v2, nullptr);
+  EXPECT_NE(with->compiler_plugin_compile, nullptr);
+  EXPECT_NE(with->compiler_plugin_partition_v2, nullptr);
+  {
+    const ScopedTestEnv off("LITERT_NVIDIA_TENSORRT_COMPILE_V2", "0");
+    const LiteRtCompilerPluginInterface_V1* without = query();
+    ASSERT_NE(without, nullptr);
+    EXPECT_EQ(without->compiler_plugin_compile_v2, nullptr);
+    // Everything else as with it.
+    EXPECT_EQ(without->compiler_plugin_compile, with->compiler_plugin_compile);
+    EXPECT_EQ(without->compiler_plugin_partition_v2,
+              with->compiler_plugin_partition_v2);
+    EXPECT_EQ(without->abi_header.struct_size, with->abi_header.struct_size);
+  }
+  EXPECT_NE(query()->compiler_plugin_compile_v2, nullptr);
+}
+
 TEST_F(CompilerAotTest, DefaultPolicyTakesTheValidatedLlmOps) {
   LiteRtModelT model;
   auto& graph = AddExpChain(model);
@@ -1506,6 +1637,39 @@ TEST_F(CompilerAotTest, ReadOnlyValueCacheOptionsAreCanonicalAndValidated) {
       nullptr);
   EXPECT_EQ(CreateWithReadOnlyInputs({""}, kLiteRtStatusErrorInvalidArgument),
             nullptr);
+}
+
+TEST_F(CompilerAotTest, TinyDenseIslandDroppedUnlessThresholdZero) {
+  // A small 9-op island containing one tiny BATCH_MATMUL (cost 512 < 65536)
+  // over tiny tensors (< min_output_bytes): dropped by default, kept when
+  // LITERT_NVIDIA_TENSORRT_MIN_DENSE_MULTIPLY_ADDS=0.
+  litert::nvidia::quant_test::Graph graph;
+  auto& lhs = graph.Input("lhs", kLiteRtElementTypeFloat32, {1, 4, 16});
+  auto& rhs = graph.Input("rhs", kLiteRtElementTypeFloat32, {1, 16, 8});
+  auto& prod = graph.Tensor("prod", kLiteRtElementTypeFloat32, {1, 4, 8});
+  auto& bmm = graph.Op(kLiteRtOpCodeTflBatchMatmul, {&lhs, &rhs}, {&prod});
+  tflite::BatchMatMulOptionsT bmm_options;
+  tflite::BuiltinOptionsUnion bmm_holder;
+  bmm_holder.Set(std::move(bmm_options));
+  litert::internal::SetTflOptions(bmm, std::move(bmm_holder));
+  LiteRtTensorT* cur = &prod;
+  for (int i = 0; i < 8; ++i) {
+    auto& next = graph.Tensor(("exp_" + std::to_string(i)).c_str(),
+                              kLiteRtElementTypeFloat32, {1, 4, 8});
+    auto& exp_op = graph.Op(kLiteRtOpCodeTflExp, {cur}, {&next});
+    tflite::BuiltinOptionsUnion exp_holder;
+    exp_holder.Set(tflite::ExpOptionsT{});
+    litert::internal::SetTflOptions(exp_op, std::move(exp_holder));
+    cur = &next;
+  }
+  graph.Output(*cur);
+
+  EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 0u);
+  {
+    const ScopedTestEnv zero("LITERT_NVIDIA_TENSORRT_MIN_DENSE_MULTIPLY_ADDS",
+                             "0");
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 9u);
+  }
 }
 
 }  // namespace
