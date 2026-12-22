@@ -1696,6 +1696,183 @@ TEST_F(SignatureCheckDrafterTest, RowsThatAreNotThereAreErrors) {
   EXPECT_FALSE(signature_check::Run(Drafter("decode", "drafter")));
 }
 
+TEST_F(SignatureCheckDrafterTest, UsesActivationsWhenMtpHiddenIsAbsent) {
+  // Build a target model whose `decode` outputs `activations` instead of
+  // `mtp_hidden`, and verify `--hidden_from` falls back to `activations`.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t x = b.Input(b.F32("embeddings", {1, 1, kWidth}));
+    const int32_t pos = b.Input(b.I32("input_pos", {1}));
+    const int32_t act = b.AddF(
+        x, b.Reshape(b.Cast(pos, tflite::TensorType_FLOAT32), {1, 1, 1}),
+        {1, 1, kWidth});
+    const int32_t logits = b.BatchMatMul(
+        act,
+        b.ConstF32("head", {1, kWidth, kVocab},
+                   artifact::Random(9).Values(kWidth * kVocab, 0.5f)),
+        false, {1, 1, kVocab});
+    b.Output(logits);
+    b.Output(act);
+    b.Signature("decode", g, {{"embeddings", x}, {"input_pos", pos}},
+                {{"logits", logits}, {"activations", act}});
+    WriteAll(root_ + "/act_target.tflite", b.Pack());
+  }
+  RunOptions decode_opt = Options("decode", "decode_act");
+  decode_opt.model = root_ + "/act_target.tflite";
+  ASSERT_TRUE(signature_check::Run(decode_opt));
+
+  RunOptions prime_opt = Drafter("mtp:prime", "prime_from_act");
+  prime_opt.hidden_from = decode_opt.out_dir;
+  ASSERT_TRUE(signature_check::Run(prime_opt));
+  RunOptions steps_opt = Drafter("mtp:steps", "steps_from_act");
+  steps_opt.hidden_from = decode_opt.out_dir;
+  ASSERT_TRUE(signature_check::Run(steps_opt));
+  auto verdict = Consistency(steps_opt.out_dir, prime_opt.out_dir, 1e-6);
+  ASSERT_TRUE(verdict);
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+
+  // Verify the drafter actually consumed `activations` from call 0..3.
+  const std::vector<float> act0 = Values(decode_opt.out_dir + "/c000.activations.raw");
+  const std::vector<float> proj = Values(prime_opt.out_dir + "/c000.projected.raw");
+  ASSERT_EQ(act0.size(), static_cast<size_t>(kWidth));
+  ASSERT_EQ(proj.size(), static_cast<size_t>(4 * kWidth));
+  for (int i = 0; i < kWidth; ++i) {
+    EXPECT_NEAR(proj[i], 3.0f * act0[i] + 3.0f / 8.0f, 1e-5f) << i;
+  }
+
+  // When both `activations` (listed first) and `mtp_hidden` exist, `mtp_hidden`
+  // takes precedence so existing runs stay byte-identical.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t x = b.Input(b.F32("embeddings", {1, 1, kWidth}));
+    const int32_t pos = b.Input(b.I32("input_pos", {1}));
+    const int32_t act = b.MulF(x, b.ScalarF32("zero", 0.0f), {1, 1, kWidth});
+    const int32_t mtp_h = b.AddF(
+        x, b.Reshape(b.Cast(pos, tflite::TensorType_FLOAT32), {1, 1, 1}),
+        {1, 1, kWidth});
+    const int32_t logits = b.BatchMatMul(
+        mtp_h,
+        b.ConstF32("head", {1, kWidth, kVocab},
+                   artifact::Random(9).Values(kWidth * kVocab, 0.5f)),
+        false, {1, 1, kVocab});
+    b.Output(act);
+    b.Output(mtp_h);
+    b.Output(logits);
+    b.Signature("decode", g, {{"embeddings", x}, {"input_pos", pos}},
+                {{"activations", act},
+                 {"mtp_hidden", mtp_h},
+                 {"logits", logits}});
+    WriteAll(root_ + "/both_target.tflite", b.Pack());
+  }
+  RunOptions both_decode = Options("decode", "decode_both");
+  both_decode.model = root_ + "/both_target.tflite";
+  ASSERT_TRUE(signature_check::Run(both_decode));
+  RunOptions from_both = Drafter("mtp:prime", "prime_from_both");
+  from_both.hidden_from = both_decode.out_dir;
+  ASSERT_TRUE(signature_check::Run(from_both));
+  auto same = Compare(prime_opt.out_dir, from_both.out_dir, 0.0, "");
+  ASSERT_TRUE(same);
+  EXPECT_TRUE(same->ok) << same->report;
+}
+
+TEST_F(SignatureCheckRunTest, FillsBoolAndFloatLocalMaskRingCausally) {
+  constexpr int kLocalRing = 6;
+  for (const bool is_bool : {true, false}) {
+    artifact::Builder b;
+    const auto add_sig = [&](const std::string& key, int rows) {
+      const int32_t g = b.NewSubgraph(key);
+      const int32_t x = b.Input(b.F32("embeddings", {1, rows, kWidth}));
+      const int32_t pos = b.Input(b.I32("input_pos", {rows}));
+      const int32_t lmask = b.Input(
+          is_bool ? b.Bool("local_mask", {1, 1, rows, kLocalRing})
+                  : b.F32("local_mask", {1, 1, rows, kLocalRing}));
+      const int32_t mask_f32 =
+          is_bool ? b.Cast(lmask, tflite::TensorType_FLOAT32)
+                  : b.AddF(lmask, b.ScalarF32("z", 0.0f),
+                           {1, 1, rows, kLocalRing});
+      const int32_t y = b.AddF(
+          x, b.Reshape(b.Cast(pos, tflite::TensorType_FLOAT32), {1, rows, 1}),
+          {1, rows, kWidth});
+      b.Output(y);
+      b.Output(mask_f32);
+      b.Signature(key, g,
+                  {{"embeddings", x}, {"input_pos", pos}, {"local_mask", lmask}},
+                  {{"activations", y}, {"echo_local_mask", mask_f32}});
+    };
+    add_sig("decode", 1);
+    add_sig("verify_2", 2);
+    const std::string path =
+        absl::StrCat(root_, "/local_mask_", is_bool ? "bool" : "f32", ".tflite");
+    WriteAll(path, b.Pack());
+
+    // Decode across ring wrap (positions 4, 5, 6, 7 with ring = 6).
+    RunOptions dec = Options("decode", is_bool ? "dec_bool" : "dec_f32");
+    dec.model = path;
+    dec.start = 4;
+    dec.steps = 4;
+    dec.masked_value = -100.0f;
+    ASSERT_TRUE(signature_check::Run(dec)) << is_bool;
+
+    const auto read_floats = [](const std::string& file) {
+      const std::string bytes = ReadAll(file);
+      const size_t n = bytes.size() / sizeof(float);
+      std::vector<float> vals(n);
+      for (size_t i = 0; i < n; ++i) {
+        std::memcpy(&vals[i], bytes.data() + i * sizeof(float), sizeof(float));
+      }
+      return vals;
+    };
+    const float on = is_bool ? 1.0f : 0.0f;
+    const float off = is_bool ? 0.0f : -100.0f;
+    // pos=4 -> slots 0..4 visible, slot 5 masked.
+    EXPECT_EQ(read_floats(dec.out_dir + "/c000.echo_local_mask.raw"),
+              (std::vector<float>{on, on, on, on, on, off}))
+        << is_bool;
+    // pos=5,6,7 -> ring is full, all 6 slots visible for single-row decode.
+    for (int call : {1, 2, 3}) {
+      EXPECT_EQ(read_floats(absl::StrCat(dec.out_dir, "/c00", call,
+                                         ".echo_local_mask.raw")),
+                std::vector<float>(kLocalRing, on))
+          << is_bool << " call=" << call;
+    }
+
+    // Verify with 2 rows across wrap: call 1 has positions 5 and 6 (ring = 6,
+    // valid = 2 -> distance <= ring - 2 = 4).
+    // Row 0 (pos=5): slot 0 has distance 5 (> 4, overwritten by pos 6) -> off.
+    // Row 1 (pos=6): slot 1 has distance 5 (> 4) -> off.
+    RunOptions ver = Options("verify:2:2", is_bool ? "ver_bool" : "ver_f32");
+    ver.model = path;
+    ver.start = 4;
+    ver.masked_value = -100.0f;
+    ASSERT_TRUE(signature_check::Run(ver)) << is_bool;
+    EXPECT_EQ(read_floats(ver.out_dir + "/c001.echo_local_mask.raw"),
+              (std::vector<float>{off, on, on, on, on, on, on, off, on, on, on,
+                                  on}))
+        << is_bool;
+  }
+
+  // Unsupported local_mask element type fails cleanly.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t pos = b.Input(b.I32("input_pos", {1}));
+    const int32_t bad_mask = b.Input(b.I32("local_mask", {1, 1, 1, 6}));
+    b.Output(bad_mask);
+    b.Signature("decode", g, {{"input_pos", pos}, {"local_mask", bad_mask}},
+                {{"out", bad_mask}});
+    const std::string path = root_ + "/bad_local_mask.tflite";
+    WriteAll(path, b.Pack());
+    RunOptions bad = Options("decode", "bad_local_mask");
+    bad.model = path;
+    bad.steps = 1;
+    EXPECT_FALSE(signature_check::Run(bad));
+    EXPECT_THAT(ReadAll(bad.out_dir + "/index.jsonl"),
+                HasSubstr("input local_mask has a type or shape"));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The model in a container
 // ---------------------------------------------------------------------------
@@ -2193,6 +2370,110 @@ TEST(SignatureCheckMagicNumbersTest,
   bad.out_dir = root + "/bad";
   bad.max_num_tokens = -1;
   EXPECT_FALSE(signature_check::Run(bad));
+}
+
+TEST(SignatureCheckMagicNumbersTest, IgnoresLocalMaskInMagicNumberScan) {
+  const std::string root = ::testing::TempDir() + "/magic_local_mask";
+  std::filesystem::create_directories(root);
+
+  // Decode with prime local_mask (13) and distinct prime global mask (31):
+  // local_mask must be ignored so no conflict occurs.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 1, 13}));
+    const int32_t mask = b.Input(b.Bool("mask", {1, 1, 1, 31}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g, {{"local_mask", local_mask}, {"mask", mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    ASSERT_EQ(planned->size(), 1u);
+    EXPECT_EQ((*planned)[0].magic_number, 31);
+    EXPECT_EQ((*planned)[0].target_number, 16);
+    EXPECT_EQ((*planned)[0].signature_prefix, "");
+  }
+
+  // Decode with local_mask placed before global mask and idx_block: idx_block
+  // must match global mask (68 = 4 * 17), not short-circuit on local_mask (13).
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 1, 13}));
+    const int32_t mask = b.Input(b.Bool("mask", {1, 1, 1, 68}));
+    const int32_t idx_block =
+        b.Input(b.F32("kv_cache_idx_block_k_0", {1, 17, 4}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g,
+                {{"local_mask", local_mask},
+                 {"mask", mask},
+                 {"kv_cache_idx_block_k_0", idx_block}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_idx_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    ASSERT_EQ(planned->size(), 1u);
+    EXPECT_EQ((*planned)[0].magic_number, 17);
+    EXPECT_EQ((*planned)[0].target_number, 4);
+  }
+
+  // Decode with only `local_mask` (13) has no global context magic number.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 1, 13}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g, {{"local_mask", local_mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_only_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    EXPECT_TRUE(planned->empty());
+  }
+
+  // Only the exact name `local_mask` is excluded; another mask name containing
+  // "local" is still scanned.
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("decode");
+    const int32_t mask = b.Input(b.Bool("other_local_mask", {1, 1, 1, 31}));
+    const int32_t logits = b.F32("logits", {1, 1, 8});
+    b.Output(logits);
+    b.Signature("decode", g, {{"other_local_mask", mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/decode_other_local.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    ASSERT_EQ(planned->size(), 1u);
+    EXPECT_EQ((*planned)[0].magic_number, 31);
+    EXPECT_EQ((*planned)[0].target_number, 16);
+  }
+
+  // Standalone drafter without prefill/decode/verify is not scanned (a
+  // drafter's mask last dim is context + rows, whose primality is incidental).
+  {
+    artifact::Builder b;
+    const int32_t g = b.NewSubgraph("mtp_drafter");
+    const int32_t local_mask = b.Input(b.Bool("local_mask", {1, 1, 4, 13}));
+    const int32_t mask = b.Input(b.Bool("mask", {1, 1, 4, 31}));
+    const int32_t logits = b.F32("logits", {1, 4, 8});
+    b.Output(logits);
+    b.Signature("mtp_drafter", g, {{"local_mask", local_mask}, {"mask", mask}},
+                {{"logits", logits}});
+    const std::string path = root + "/standalone_drafter.tflite";
+    WriteAll(path, b.Pack());
+    auto planned = PlanMagicNumbers(path, "", 16);
+    ASSERT_TRUE(planned) << planned.Error();
+    EXPECT_TRUE(planned->empty());
+  }
 }
 
 }  // namespace

@@ -207,11 +207,16 @@ constexpr absl::string_view kPrefillPrefix = "prefill";
 constexpr absl::string_view kDecodePrefix = "decode";
 constexpr absl::string_view kVerifyPrefix = "verify";
 constexpr absl::string_view kMaskSubstr = "mask";
+constexpr absl::string_view kLocalMaskName = "local_mask";
 constexpr absl::string_view kIdxBlockSubstr = "idx_block";
 constexpr int kIdxBlockDimIndex = 1;
 constexpr absl::string_view kPosSubstr = "pos";
 constexpr absl::string_view kLogitsSubstr = "logits";
 constexpr int64_t kDefaultTargetBase = 256;
+
+bool IsGlobalMaskInputName(absl::string_view name) {
+  return name != kLocalMaskName && absl::StrContains(name, kMaskSubstr);
+}
 
 bool IsMagicNumber(int64_t number) {
   if (number < 11 || number % 2 == 0) return false;
@@ -269,8 +274,7 @@ Expected<void> RecordIdxBlockIfPrime(
   if (!IsMagicNumber(size)) return {};
   for (const auto* input : *signature.inputs()) {
     const tflite::Tensor* mask = TensorOf(graph, input);
-    if (mask == nullptr ||
-        !absl::StrContains(input->name()->str(), kMaskSubstr) ||
+    if (mask == nullptr || !IsGlobalMaskInputName(input->name()->str()) ||
         mask->shape() == nullptr || mask->shape()->empty()) {
       continue;
     }
@@ -300,7 +304,7 @@ Expected<MagicNumbers> DetectMagicNumbers(const tflite::Model& model) {
       const tflite::Tensor* tensor = TensorOf(graph, input);
       if (tensor == nullptr) continue;
       const std::string name = input->name()->str();
-      if (absl::StrContains(name, kMaskSubstr)) {
+      if (IsGlobalMaskInputName(name)) {
         LITERT_RETURN_IF_ERROR(
             RecordPrimeDim(*tensor, /*last_dim=*/true, magic.context_length));
       } else if (scan_prefill_pos && absl::StrContains(name, kPosSubstr)) {

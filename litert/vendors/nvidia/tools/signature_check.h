@@ -31,6 +31,9 @@
 //    (`positions`) the positions;
 //  - `mask` (`attn_mask`) is causal: a row attends the positions up to its
 //    own, as bool or as an additive float (0, or `masked_value`);
+//  - `local_mask` is ring-causal over its last dimension `ring` (distance from
+//    the row's position modulo `ring` <= position and <= ring - valid_rows),
+//    as bool or additive float;
 //  - `param_tensor` is {start, end, end}.
 // Any other input is an error that names it. A tensor that is an input and an
 // output of a signature is a state: it starts at zero and each call reads
@@ -120,7 +123,8 @@ struct RunOptions {
   // The token ids are below this; 0 takes the width of `decode`'s `logits`,
   // of this model or of the run in `hidden_from`.
   int vocab = 0;
-  // A `decode` run of the model whose `mtp_hidden` rows a drafter reads.
+  // A `decode` run of the model whose `mtp_hidden` (or `activations` when
+  // `mtp_hidden` is absent) rows a drafter reads.
   std::string hidden_from;
   // Instead of a trajectory: the calls of DIR/manifest.txt of `signature`,
   // and the patterns of the states a call may leave to the next.

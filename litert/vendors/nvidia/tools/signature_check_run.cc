@@ -555,19 +555,26 @@ class Session {
     if (!options_.hidden_from.empty()) {
       LITERT_ASSIGN_OR_RETURN(const auto records,
                               ReadIndex(options_.hidden_from));
+      std::map<int, HiddenRow> activations_hidden;
       for (const Record& record : records) {
         if (!record.error.empty() || record.kind != "output") continue;
         if (record.tensor == "logits" && vocab_ == 0) {
           vocab_ = record.shape.empty() ? 0 : record.shape.back();
         }
-        if (record.tensor != "mtp_hidden" || record.dtype != "float32" ||
-            record.shape.size() != 3 || record.shape[1] != record.width) {
+        if ((record.tensor != "mtp_hidden" && record.tensor != "activations") ||
+            record.dtype != "float32" || record.shape.size() != 3 ||
+            record.shape[1] != record.width) {
           continue;
         }
+        auto& target =
+            record.tensor == "mtp_hidden" ? hidden_ : activations_hidden;
         for (int row = 0; row < record.rows; ++row) {
-          hidden_.emplace(record.pos + row,
-                          HiddenRow{record.file, row, record.width});
+          target.emplace(record.pos + row,
+                         HiddenRow{record.file, row, record.width});
         }
+      }
+      if (hidden_.empty()) {
+        hidden_ = std::move(activations_hidden);
       }
     }
     if (vocab_ == 0) vocab_ = 256;
@@ -852,6 +859,34 @@ class Session {
         const int held = slot_position_[column];
         return held >= 0 && held <= position + row &&
                held > position + row - static_cast<int>(context);
+      };
+      if (element == ElementType::Bool) {
+        std::vector<uint8_t> values(count);
+        for (size_t i = 0; i < count; ++i) values[i] = attends(i) ? 1 : 0;
+        return WriteBuffer(buffer, values.data(), count);
+      }
+      if (element != ElementType::Float32) return unexpected;
+      std::vector<float> values(count);
+      for (size_t i = 0; i < count; ++i) {
+        values[i] = attends(i) ? 0.0f : options_.masked_value;
+      }
+      return WriteBuffer(buffer, values.data(), count * sizeof(float));
+    }
+    if (name == "local_mask") {
+      if (dims.size() != 4 || dims[2] != rows.width || dims[3] <= 0 ||
+          count != static_cast<size_t>(rows.width) * dims[3]) {
+        return unexpected;
+      }
+      const size_t ring = static_cast<size_t>(dims[3]);
+      const int ring_i = static_cast<int>(ring);
+      const auto attends = [&](size_t i) {
+        const int row = static_cast<int>(i / ring);
+        const int column = static_cast<int>(i % ring);
+        if (row >= rows.valid) return false;
+        const int query_step = position + row;
+        const int diff = query_step - column;
+        const int distance = ((diff % ring_i) + ring_i) % ring_i;
+        return distance <= query_step && distance <= ring_i - rows.valid;
       };
       if (element == ElementType::Bool) {
         std::vector<uint8_t> values(count);
