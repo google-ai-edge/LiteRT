@@ -63,6 +63,7 @@ py_library(
     ],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    # copybara:uncomment type_checking = False,
     visibility = TFLITE_PYTHON_CLIENTS_VISIBILITY,
     deps = [
         "//tflite/python/interpreter_wrapper:_pywrap_litert_interpreter_wrapper",
@@ -140,6 +141,7 @@ py_library(
     tags = [
         "ignore_for_dep=third_party.py.keras",
     ],
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":conversion_metadata_schema_py",
@@ -291,6 +293,7 @@ py_library(
     tags = [
         "no_windows",
     ],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":interpreter",
         ":lite",
@@ -346,6 +349,7 @@ py_library(
     name = "util",
     srcs = ["util.py"],
     strict_deps = True,
+    # copybara:uncomment type_checking = False,
     visibility = internal_visibility_allowlist(),
     deps = [
         ":conversion_metadata_schema_py",
@@ -452,6 +456,7 @@ py_library(
     name = "op_hint",
     srcs = ["op_hint.py"],
     strict_deps = True,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "@org_tensorflow//tensorflow/core:protos_all_py",
@@ -578,6 +583,7 @@ py_library(
     name = "convert_phase",
     srcs = ["convert_phase.py"],
     strict_deps = True,
+    # copybara:uncomment type_checking = False,
     visibility = ["//tflite:__subpackages__"],
     deps = [
         "//tflite/converter/metrics:converter_error_data_proto_py",
@@ -591,6 +597,7 @@ py_library(
         "analyzer.py",
     ],
     strict_deps = True,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tflite/converter/python:wrap_converter",
