@@ -225,14 +225,23 @@ Top TopOf(absl::string_view bytes, absl::string_view other, int width) {
   return top;
 }
 
-// As Differ, and for the rows of `logits`, as wide as the vocabulary: in how
-// many the largest value is elsewhere in the test, and the smallest gap of
-// the reference between its two largest.
+bool ReportsTop1(absl::string_view name,
+                 const std::vector<std::string>& top1_outputs) {
+  return name == "logits" ||
+         std::any_of(top1_outputs.begin(), top1_outputs.end(),
+                     [name](const std::string& extra) { return extra == name; });
+}
+
+// As Differ, and for the rows of `logits` (or any output listed in
+// `top1_outputs`), as wide as the vocabulary: in how many the largest value is
+// elsewhere in the test, and the smallest gap of the reference between its two
+// largest.
 Difference DifferRows(const Record& record, absl::string_view ref,
                       absl::string_view test, const Region& region,
-                      double tolerance) {
+                      double tolerance,
+                      const std::vector<std::string>& top1_outputs) {
   Difference d = Differ(record.dtype, ref, test, region, tolerance);
-  if (record.tensor != "logits" || record.dtype != "float32" ||
+  if (!ReportsTop1(record.tensor, top1_outputs) || record.dtype != "float32" ||
       record.shape.empty() || ref.size() != test.size()) {
     return d;
   }
@@ -335,7 +344,8 @@ bool HasRows(const Record& record) {
 
 Expected<Verdict> Compare(const std::string& ref_dir,
                           const std::string& test_dir, double tolerance,
-                          const std::string& json_path) {
+                          const std::string& json_path,
+                          const std::vector<std::string>& top1_outputs) {
   LITERT_ASSIGN_OR_RETURN(const auto ref, ReadIndex(ref_dir));
   LITERT_ASSIGN_OR_RETURN(const auto test, ReadIndex(test_dir));
   Files ref_files(ref_dir), test_files(test_dir);
@@ -378,7 +388,8 @@ Expected<Verdict> Compare(const std::string& ref_dir,
            absl::StrCat(Label(record), ": ", (!a ? a : b).Error().Message()));
       continue;
     }
-    Difference d = DifferRows(record, **a, **b, RegionOf(record), tolerance);
+    Difference d = DifferRows(record, **a, **b, RegionOf(record), tolerance,
+                              top1_outputs);
     // The indices of the largest logits (`draft_ids`, int32, one per row of
     // the call's `logits`) may differ at near ties, if the logits themselves
     // compare: a backend whose logits are wrong has no ties to plead.
@@ -410,7 +421,8 @@ Expected<Verdict> Compare(const std::string& ref_dir,
 }
 
 Expected<Verdict> Consistency(const std::string& dir, const std::string& with,
-                              double tolerance) {
+                              double tolerance,
+                              const std::vector<std::string>& top1_outputs) {
   LITERT_ASSIGN_OR_RETURN(const auto ref, ReadIndex(dir));
   LITERT_ASSIGN_OR_RETURN(const auto test, ReadIndex(with));
   Files ref_files(dir), test_files(with);
@@ -492,7 +504,8 @@ Expected<Verdict> Consistency(const std::string& dir, const std::string& with,
         x = x.substr(found->second.second * a_row, a_row);
         y = y.substr(r * b_row, b_row);
       }
-      Add(&verdict, label, DifferRows(record, x, y, Region(), tolerance));
+      Add(&verdict, label,
+          DifferRows(record, x, y, Region(), tolerance, top1_outputs));
     }
   }
   if (verdict.compared == 0) Fail(&verdict, "nothing to compare");
