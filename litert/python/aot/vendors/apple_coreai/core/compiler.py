@@ -98,9 +98,7 @@ BYTECODE_ALIGNMENT = 8
 
 MAIN_SUBGRAPH_INDEX = 0
 
-ModelInput = (
-    bytes | bytearray | memoryview[int] | str | os.PathLike[str] | ir.Model
-)
+ModelInput = bytes | bytearray | memoryview | str | os.PathLike[str] | ir.Model
 """Accepted model forms: serialized bytes, a `.tflite` path or an IR model."""
 
 LcaiFunction = lcai_writer.LcaiFunction
