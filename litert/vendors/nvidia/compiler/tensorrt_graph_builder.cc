@@ -72,6 +72,7 @@
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/grouped_batch_matmul.h"
 #include "litert/vendors/nvidia/compiler/grouped_prefill_attention.h"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
@@ -6580,6 +6581,12 @@ class TensorRtGraphBuilder {
     LogSharedStates();
     LogRotatedLinearSummary();
     LogMoeExtSummary();
+    if (grouped_batch_matmuls_ != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX lowering %zu batch matmuls over group "
+                 "weights without broadcasting",
+                 grouped_batch_matmuls_);
+    }
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
     memory_profiler_.Log("graph_lowered");
 
@@ -16812,6 +16819,11 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
+  static bool GroupedBatchMatmulEnabled() {
+    return EnvEnabled("LITERT_NVIDIA_TENSORRT_GROUPED_BATCH_MATMUL",
+                      /*default_value=*/true);
+  }
+
   Expected<void> LowerBatchMatmul(const Op& op) {
     if (const auto selector = op.Inputs()[0].GetDefiningOp();
         selector && op_order_.count(selector->Get()) != 0 &&
@@ -16869,6 +16881,85 @@ class TensorRtGraphBuilder {
                               AddCastTensor(lhs, nvinfer1::DataType::kHALF));
       LITERT_ASSIGN_OR_RETURN(rhs,
                               AddCastTensor(rhs, nvinfer1::DataType::kHALF));
+    }
+    if (!fp16_attention && GroupedBatchMatmulEnabled()) {
+      const nvinfer1::Dims lhs_orig = lhs->getDimensions();
+      const nvinfer1::Dims rhs_orig = rhs->getDimensions();
+      if (lhs_orig.nbDims >= 0 &&
+          static_cast<size_t>(lhs_orig.nbDims) <= kMaxGroupedBatchMatmulRank &&
+          rhs_orig.nbDims >= 0 &&
+          static_cast<size_t>(rhs_orig.nbDims) <= kMaxGroupedBatchMatmulRank) {
+        std::array<int64_t, kMaxGroupedBatchMatmulRank> lhs_vec{};
+        std::array<int64_t, kMaxGroupedBatchMatmulRank> rhs_vec{};
+        for (int i = 0; i < lhs_orig.nbDims; ++i) {
+          lhs_vec[i] = static_cast<int64_t>(lhs_orig.d[i]);
+        }
+        for (int i = 0; i < rhs_orig.nbDims; ++i) {
+          rhs_vec[i] = static_cast<int64_t>(rhs_orig.d[i]);
+        }
+        if (const auto plan = PlanGroupedBatchMatmul(
+                absl::MakeConstSpan(lhs_vec.data(),
+                                    static_cast<size_t>(lhs_orig.nbDims)),
+                absl::MakeConstSpan(rhs_vec.data(),
+                                    static_cast<size_t>(rhs_orig.nbDims)),
+                adj_x, adj_y);
+            plan.has_value()) {
+          LITERT_RETURN_IF_ERROR(MatchElementwiseFloatTypes(lhs, rhs));
+          // Fold leading batch dimensions into M, transpose [M, G, R, K] ->
+          // [G, M, R, K] -> [G, M * R, K], run one 3-D batched product over
+          // [G, a, b] without broadcasting weights, and restore
+          // [b_0.., G, R, N].
+          nvinfer1::ITensor* lhs_4d = lhs;
+          if (lhs_orig.nbDims != 4) {
+            LITERT_ASSIGN_OR_RETURN(
+                lhs_4d, ReshapeTensor(
+                            lhs, nvinfer1::Dims{
+                                     4, {plan->m, plan->g, plan->r, plan->k}}));
+          }
+          auto* lhs_shuffle = network_->addShuffle(*lhs_4d);
+          if (lhs_shuffle == nullptr || lhs_shuffle->getOutput(0) == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to group batch matmul LHS tensor");
+          }
+          lhs_shuffle->setFirstTranspose(MakePermutation({1, 0, 2, 3}));
+          lhs_shuffle->setReshapeDimensions(
+              nvinfer1::Dims{3, {plan->g, plan->m * plan->r, plan->k}});
+          nvinfer1::ITensor* lhs_3d = lhs_shuffle->getOutput(0);
+
+          nvinfer1::ITensor* rhs_3d = rhs;
+          if (rhs_orig.nbDims != 3) {
+            const int64_t rhs_a = adj_y ? plan->n : plan->k;
+            const int64_t rhs_b = adj_y ? plan->k : plan->n;
+            LITERT_ASSIGN_OR_RETURN(
+                rhs_3d,
+                ReshapeTensor(rhs, nvinfer1::Dims{3, {plan->g, rhs_a, rhs_b}}));
+          }
+          auto* matmul = network_->addMatrixMultiply(
+              *lhs_3d, nvinfer1::MatrixOperation::kNONE, *rhs_3d,
+              adj_y ? nvinfer1::MatrixOperation::kTRANSPOSE
+                    : nvinfer1::MatrixOperation::kNONE);
+          if (matmul == nullptr || matmul->getOutput(0) == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to add grouped TensorRT batch matmul layer");
+          }
+          auto* out_shuffle = network_->addShuffle(*matmul->getOutput(0));
+          if (out_shuffle == nullptr || out_shuffle->getOutput(0) == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to restore grouped batch matmul output");
+          }
+          out_shuffle->setReshapeDimensions(
+              nvinfer1::Dims{4, {plan->g, plan->m, plan->r, plan->n}});
+          out_shuffle->setSecondTranspose(MakePermutation({1, 0, 2, 3}));
+          nvinfer1::ITensor* out = out_shuffle->getOutput(0);
+          if (lhs_orig.nbDims != 4) {
+            nvinfer1::Dims out_dims = lhs_orig;
+            out_dims.d[out_dims.nbDims - 1] = plan->n;
+            LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+          }
+          ++grouped_batch_matmuls_;
+          return SetOutputTensor(op.Outputs()[0], out);
+        }
+      }
     }
     // Operands may arrive in different float precisions (e.g. BF16
     // probabilities from a runtime_bmm chain against FP16 chunk values) and in
@@ -30831,6 +30922,7 @@ class TensorRtGraphBuilder {
   // The results of the cache extensions lowered as such
   // (FindCacheExtensions): whether each extends a value cache.
   absl::flat_hash_map<LiteRtTensor, bool> cache_extensions_;
+  size_t grouped_batch_matmuls_ = 0;
   std::vector<WindowedCacheRead> windowed_reads_;
   std::unordered_map<LiteRtOp, size_t> windowed_by_scores_;
   std::unordered_map<LiteRtOp, size_t> windowed_by_select_;

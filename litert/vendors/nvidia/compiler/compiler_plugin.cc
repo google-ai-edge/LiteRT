@@ -100,7 +100,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 91;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 92;
 
 enum class PartitionPolicy {
   kDefault,
@@ -941,6 +941,10 @@ std::string BuildCompilerSdkVersion() {
       // (default 65536; 0 restores the rule that any dense op exempts its
       // island; partition_filter.h).
       "LITERT_NVIDIA_TENSORRT_MIN_DENSE_MULTIPLY_ADDS",
+      // =0: keep broadcasting group weights in BATCH_MATMUL instead of
+      // lowering [b.., G, R, K] x [1.., G, K, N] as one 3-D batched product
+      // (grouped_batch_matmul.h).
+      "LITERT_NVIDIA_TENSORRT_GROUPED_BATCH_MATMUL",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
