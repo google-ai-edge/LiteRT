@@ -2047,6 +2047,7 @@ cc_library(
         "flatbuffer_import.h",
     ],
     deps = [
+        ":allocation",
         ":const_tensor_utils",
         ":control_edges",
         ":convert_type",
