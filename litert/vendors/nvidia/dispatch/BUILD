@@ -89,6 +89,12 @@ cc_library(
     ],
 )
 
+# Pure-host decision policy for whole-graph CUDA capture failure fallback.
+cc_library(
+    name = "capture_fallback",
+    hdrs = ["capture_fallback.h"],
+)
+
 cc_library(
     name = "runtime_cache",
     srcs = ["runtime_cache.cc"],
@@ -393,6 +399,7 @@ litert_dispatch_api(
     ],
     deps = [
         ":aot_artifact",
+        ":capture_fallback",
         ":dispatch_profiler",
         ":greedy_sampler_c_api",
         ":greedy_sampler_kernel",
@@ -459,6 +466,16 @@ litert_dispatch_api(
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Whole-graph CUDA capture failure fallback policy: needs no GPU.
+cc_test(
+    name = "capture_fallback_test",
+    srcs = ["capture_fallback_test.cc"],
+    deps = [
+        ":capture_fallback",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

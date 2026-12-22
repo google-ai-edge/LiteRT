@@ -91,6 +91,7 @@
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/decode_slots.h"
 #include "litert/vendors/nvidia/dispatch/aot_artifact.h"
+#include "litert/vendors/nvidia/dispatch/capture_fallback.h"
 #include "litert/vendors/nvidia/dispatch/cuda_buffer_host_cache.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/draft_chain.h"
@@ -5577,12 +5578,17 @@ class LiteRtDispatchInvocationContextT {
         bound_arena_ptr_ = std::get<0>(arena);
         bound_arena_size_ = std::get<2>(arena);
         bound_arena_version_ = std::get<1>(arena);
+        bound_arena_bytes_ = static_cast<int64_t>(std::get<2>(arena));
       }
     }
     if (!batched) {
-      auto enqueued = EnqueueStep();
+      bool enqueue_v3_failed = false;
+      auto enqueued = EnqueueStep(&enqueue_v3_failed);
       if (!enqueued) {
-        if (CanFallbackFromWholeGraphCapture()) {
+        if (enqueue_v3_failed &&
+            TryDisableCudaGraphCapture(enqueued.Error()).HasValue()) {
+          enqueued = EnqueueStep();
+        } else if (CanFallbackFromWholeGraphCapture()) {
           enqueued = RecoverFromWholeGraphCaptureFailure(enqueued.Error());
         }
         LITERT_RETURN_IF_ERROR(enqueued);
@@ -5606,7 +5612,16 @@ class LiteRtDispatchInvocationContextT {
         execution_context_->setAuxStreams(
             aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
       }
-      LITERT_RETURN_IF_ERROR(EnqueueStep());
+      bool enqueue_v3_failed = false;
+      auto repeated = EnqueueStep(&enqueue_v3_failed);
+      if (!repeated) {
+        if (!enqueue_v3_failed) {
+          return repeated.Error();
+        }
+        // The first step already ran on the enqueue above; disable capture
+        // without repeating the step.
+        LITERT_RETURN_IF_ERROR(TryDisableCudaGraphCapture(repeated.Error()));
+      }
     }
     if (process_arena_lock) {
       LITERT_RETURN_IF_ERROR(ProcessActivationArena::Get().Release(stream_));
@@ -5975,8 +5990,10 @@ class LiteRtDispatchInvocationContextT {
     bound_arena_ptr_ = nullptr;
     bound_arena_size_ = 0;
     bound_arena_version_ = 0;
-    whole_graph_capture_ = false;
+    bound_arena_bytes_ = 0;
     device_memory_bytes_ = -1;
+    whole_graph_capture_ = false;
+    completed_enqueues_ = 0;
     resident_has_run_ = false;
   }
 
@@ -6109,6 +6126,8 @@ class LiteRtDispatchInvocationContextT {
     LITERT_RETURN_IF_ERROR(InitStepFeed());
     LITERT_RETURN_IF_ERROR(InitDraftFeed());
     DumpEngineInfo();
+    whole_graph_capture_ = false;
+    completed_enqueues_ = 0;
     const bool own_graph = OwnCudaGraph(&own_graph_mode_);
     if (UseCudaGraph() || own_graph) {
       // TensorRT-RTX owns whole-graph CUDA-graph capture/replay through the
@@ -9347,12 +9366,163 @@ class LiteRtDispatchInvocationContextT {
     mask_staging_.next_slot = 0;
   }
 
+  static bool CudaGraphFallbackEnabled() {
+    return litert::nvidia::CudaGraphFallbackEnabledFromEnv(
+        std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH_FALLBACK"));
+  }
+
+  // Disables TensorRT-RTX whole-graph capture when enqueueV3 fails during
+  // capture: terminates any in-progress capture, synchronizes all streams
+  // before destroying the old context, recreates the context from the same
+  // runtime config with CudaGraphStrategy::kDISABLED, and restores every
+  // binding, device memory buffer, auxiliary stream, and profiler.
+  Expected<void> TryDisableCudaGraphCapture(const Error& original_error) {
+    static_assert(litert::nvidia::kStreamCaptureStatusNone ==
+                      static_cast<int>(cudaStreamCaptureStatusNone),
+                  "kStreamCaptureStatusNone mismatch");
+    static_assert(litert::nvidia::kStreamCaptureStatusActive ==
+                      static_cast<int>(cudaStreamCaptureStatusActive),
+                  "kStreamCaptureStatusActive mismatch");
+    static_assert(litert::nvidia::kStreamCaptureStatusInvalidated ==
+                      static_cast<int>(cudaStreamCaptureStatusInvalidated),
+                  "kStreamCaptureStatusInvalidated mismatch");
+    static_assert(litert::nvidia::kMinCudaCaptureError ==
+                      static_cast<int>(cudaErrorStreamCaptureUnsupported),
+                  "kMinCudaCaptureError mismatch");
+    static_assert(litert::nvidia::kMaxCudaCaptureError ==
+                      static_cast<int>(cudaErrorStreamCaptureWrongThread),
+                  "kMaxCudaCaptureError mismatch");
+    if (!whole_graph_capture_ || !runtime_config_ || !engine_) {
+      return original_error;
+    }
+    const cudaError_t last_error = cudaPeekAtLastError();
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    const cudaError_t capture_query =
+        cudaStreamIsCapturing(stream_, &capture_status);
+    if (capture_query != cudaSuccess) {
+      capture_status = cudaStreamCaptureStatusNone;
+    }
+    const int effective_error = last_error != cudaSuccess
+                                    ? static_cast<int>(last_error)
+                                    : static_cast<int>(capture_query);
+    litert::nvidia::CaptureFailureFacts facts;
+    facts.whole_graph_capture = whole_graph_capture_;
+    facts.fallback_enabled = CudaGraphFallbackEnabled();
+    facts.stream_capture_status = static_cast<int>(capture_status);
+    facts.last_cuda_error = effective_error;
+    facts.completed_enqueues = completed_enqueues_;
+    facts.updates_state_in_place = UpdatesStateInPlace();
+    if (litert::nvidia::DecideCaptureFailure(facts) !=
+        litert::nvidia::CaptureFailureAction::kDisableCapture) {
+      return original_error;
+    }
+    if (litert::nvidia::IsStreamCapturing(static_cast<int>(capture_status))) {
+      cudaGraph_t captured = nullptr;
+      static_cast<void>(cudaStreamEndCapture(stream_, &captured));
+      if (captured != nullptr) {
+        static_cast<void>(cudaGraphDestroy(captured));
+      }
+    }
+    static_cast<void>(cudaGetLastError());
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return original_error;
+    }
+    for (cudaStream_t aux_stream : aux_streams_) {
+      if (aux_stream != nullptr &&
+          cudaStreamSynchronize(aux_stream) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        return original_error;
+      }
+    }
+    if (!runtime_config_->setCudaGraphStrategy(
+            nvinfer1::CudaGraphStrategy::kDISABLED)) {
+      return original_error;
+    }
+    const auto clear_binding_cache = [&]() {
+      std::fill(bound_input_ptrs_.begin(), bound_input_ptrs_.end(), nullptr);
+      std::fill(bound_output_ptrs_.begin(), bound_output_ptrs_.end(), nullptr);
+      bound_arena_ptr_ = nullptr;
+      bound_arena_size_ = 0;
+      bound_arena_version_ = 0;
+      bound_arena_bytes_ = 0;
+    };
+    whole_graph_capture_ = false;
+    completed_enqueues_ = 0;
+    execution_context_.reset();
+    execution_context_.reset(
+        engine_->createExecutionContext(runtime_config_.get()));
+    if (!execution_context_) {
+      clear_binding_cache();
+      return original_error;
+    }
+    if (layer_profiler_) {
+      execution_context_->setProfiler(layer_profiler_.get());
+    }
+    if (bound_arena_ptr_ != nullptr && bound_arena_bytes_ > 0) {
+      execution_context_->setDeviceMemoryV2(bound_arena_ptr_,
+                                            bound_arena_bytes_);
+    }
+    if (!aux_streams_.empty()) {
+      execution_context_->setAuxStreams(
+          aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
+    }
+    for (size_t i = 0; i < bound_input_ptrs_.size(); ++i) {
+      if (bound_input_ptrs_[i] == nullptr ||
+          bytecode_.input_names[i].empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(
+              bytecode_.input_names[i].c_str(), bound_input_ptrs_[i])) {
+        clear_binding_cache();
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT input after disabling CUDA "
+                     "graph capture");
+      }
+    }
+    for (size_t i = 0; i < bound_output_ptrs_.size(); ++i) {
+      if (bound_output_ptrs_[i] == nullptr ||
+          bytecode_.output_names[i].empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(
+              bytecode_.output_names[i].c_str(), bound_output_ptrs_[i])) {
+        clear_binding_cache();
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT output after disabling CUDA "
+                     "graph capture");
+      }
+    }
+    for (const auto& output : debug_outputs_) {
+      if (output.device == nullptr || output.name.empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(output.name.c_str(),
+                                                output.device.get())) {
+        clear_binding_cache();
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT debug output after disabling "
+                     "CUDA graph capture");
+      }
+    }
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA dispatch %s: CUDA graph capture failed "
+               "(capture_status=%d cuda_error=%d); the engine runs without "
+               "CUDA graph capture",
+               bytecode_.function_name.c_str(),
+               static_cast<int>(capture_status), effective_error);
+    return {};
+  }
+
   // The engine, then the external head, on stream_.
-  Expected<void> EnqueueDirect() {
+  Expected<void> EnqueueDirect(bool* enqueue_v3_failed = nullptr) {
+    if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = false;
     if (!execution_context_->enqueueV3(stream_)) {
+      if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = true;
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "TensorRT enqueueV3 failed");
     }
+    ++completed_enqueues_;
     LITERT_RETURN_IF_ERROR(CopyBackStagedOutputs());
     return LaunchExternalHead();
   }
@@ -9453,9 +9623,10 @@ class LiteRtDispatchInvocationContextT {
   // graph captured for the current bindings. Bindings seen for the first
   // time run directly, so that lazy work (expert arenas, kernel
   // specialization) stays out of the graph; their second step captures.
-  Expected<void> EnqueueStep() {
+  Expected<void> EnqueueStep(bool* enqueue_v3_failed = nullptr) {
+    if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = false;
     if (!own_graph_enabled_) {
-      return EnqueueDirect();
+      return EnqueueDirect(enqueue_v3_failed);
     }
     for (auto& graph : own_graphs_) {
       if (!SameBindings(graph)) {
@@ -10647,6 +10818,8 @@ class LiteRtDispatchInvocationContextT {
       bound_arena_ptr_ = arena.first;
       bound_arena_size_ = arena_size;
       bound_arena_version_ = arena.second;
+      bound_arena_bytes_ =
+          static_cast<int64_t>(device_context_->shared_arena_size());
     }
     return {};
   }
@@ -10815,6 +10988,8 @@ class LiteRtDispatchInvocationContextT {
   bool own_graph_enabled_ = false;
   // TensorRT-RTX captures this context's CUDA graph (kWHOLE_GRAPH_CAPTURE).
   bool whole_graph_capture_ = false;
+  // Number of successful enqueueV3 calls on the current execution_context_.
+  uint64_t completed_enqueues_ = 0;
   cudaStreamCaptureMode own_graph_mode_ = cudaStreamCaptureModeThreadLocal;
   std::vector<OwnGraph> own_graphs_;
   int64_t own_graph_captures_ = 0;
@@ -10857,6 +11032,7 @@ class LiteRtDispatchInvocationContextT {
   void* bound_arena_ptr_ = nullptr;
   size_t bound_arena_size_ = 0;
   uint64_t bound_arena_version_ = 0;
+  int64_t bound_arena_bytes_ = 0;
   uint64_t invocation_count_ = 0;
   // UsesProcessArena(): decided once.
   bool process_arena_decided_ = false;
