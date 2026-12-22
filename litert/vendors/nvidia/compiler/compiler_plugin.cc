@@ -97,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 86;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 87;
 
 enum class PartitionPolicy {
   kDefault,
@@ -921,6 +921,11 @@ std::string BuildCompilerSdkVersion() {
       // instead of lowering it over row ranges of its weights
       // (float_head_chunks.h).
       "LITERT_NVIDIA_TENSORRT_FLOAT_HEAD_CHUNKS",
+      // =0: do not tell LiteRT that the plugin compiles partitions shipped
+      // with helper subgraphs (compiler_plugin_compile_v2): LiteRT then
+      // clears the decompositions of the composites it hands over and keeps
+      // on the CPU every op that refers to another subgraph.
+      "LITERT_NVIDIA_TENSORRT_COMPILE_V2",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1430,10 +1435,17 @@ Expected<void> AppendTensorStructure(std::string& key,
   return {};
 }
 
+// The structure of the first `num_entries` subgraphs of `model`, the
+// partitions the plugin compiles. The subgraphs behind them are helpers that
+// LiteRT ships with the partitions (the decompositions of composites, the
+// bodies of region ops): no engine is built from one, and what an engine
+// depends on of a helper follows from the plugin having taken the op that
+// refers to it.
 Expected<void> AppendPartitionStructure(std::string& key,
-                                        const litert::compiler::Model& model) {
-  AppendCacheKeyScalar<uint64_t>(key, model.NumSubgraphs());
-  for (size_t subgraph_index = 0; subgraph_index < model.NumSubgraphs();
+                                        const litert::compiler::Model& model,
+                                        size_t num_entries) {
+  AppendCacheKeyScalar<uint64_t>(key, num_entries);
+  for (size_t subgraph_index = 0; subgraph_index < num_entries;
        ++subgraph_index) {
     LITERT_ASSIGN_OR_RETURN(auto subgraph, model.Subgraph(subgraph_index));
     std::map<uint32_t, litert::compiler::Tensor> tensors;
@@ -1499,7 +1511,7 @@ std::string TensorRtAotModelPath() {
 
 Expected<std::optional<litert::nvidia::TensorRtArtifactFingerprint>>
 BuildAotCacheKey(const std::string& sdk_version,
-                 const litert::compiler::Model& model) {
+                 const litert::compiler::Model& model, size_t num_entries) {
   const std::string source_path = TensorRtAotModelPath();
   if (source_path.empty()) {
     return std::optional<litert::nvidia::TensorRtArtifactFingerprint>();
@@ -1529,7 +1541,7 @@ BuildAotCacheKey(const std::string& sdk_version,
   AppendCacheKeyScalar<int64_t>(key, stat_buffer.st_mtim.tv_nsec);
   AppendCacheKeyScalar<int64_t>(key, stat_buffer.st_ctim.tv_sec);
   AppendCacheKeyScalar<int64_t>(key, stat_buffer.st_ctim.tv_nsec);
-  LITERT_RETURN_IF_ERROR(AppendPartitionStructure(key, model));
+  LITERT_RETURN_IF_ERROR(AppendPartitionStructure(key, model, num_entries));
   return std::optional<litert::nvidia::TensorRtArtifactFingerprint>(
       litert::nvidia::FingerprintTensorRtArtifact(key.data(), key.size()));
 }
@@ -2670,18 +2682,24 @@ void DescribeWeightStore(
   entry.weight_store = std::move(store);
 }
 
-}  // namespace
-
-LiteRtStatus LiteRtCompilerPluginCompile(
-    LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
-    LiteRtModel partitions, LiteRtCompiledResult* compiled_result) {
-  if (!compiler_plugin || !partitions || !compiled_result) {
-    return kLiteRtStatusErrorInvalidArgument;
-  }
+// Compiles the first `num_entries` subgraphs of `partitions`, the partitions,
+// into one call each, in their order. The subgraphs behind them are the
+// helpers LiteRT ships to a plugin with compiler_plugin_compile_v2; a caller
+// without helpers passes the number of subgraphs. The caller has checked the
+// arguments.
+LiteRtStatus CompileEntries(LiteRtCompilerPlugin compiler_plugin,
+                            const char* soc_model, LiteRtModel partitions,
+                            size_t num_entries,
+                            LiteRtCompiledResult* compiled_result) {
   const litert::nvidia::MemoryProfiler memory_profiler("compiler");
   litert::compiler::Model model(compiler_plugin->ctx, partitions);
+  LITERT_LOG(LITERT_INFO,
+             "NVIDIA TensorRT-RTX compile: %zu entry partitions, %zu helper "
+             "subgraphs",
+             num_entries,
+             static_cast<size_t>(model.NumSubgraphs()) - num_entries);
   auto result = std::make_unique<LiteRtCompiledResultT>();
-  const auto num_partitions = model.NumSubgraphs();
+  const size_t num_partitions = num_entries;
   // The names of each list that are inputs of each partition; every name
   // must be one.
   const auto partition_inputs =
@@ -2733,7 +2751,8 @@ LiteRtStatus LiteRtCompilerPluginCompile(
       return canonical_dir.Error().Status();
     }
     canonical_aot_cache_dir = std::move(*canonical_dir);
-    auto cache_key = BuildAotCacheKey(compiler_plugin->sdk_version, model);
+    auto cache_key =
+        BuildAotCacheKey(compiler_plugin->sdk_version, model, num_partitions);
     if (!cache_key) {
       LITERT_LOG(LITERT_ERROR, "NVIDIA TensorRT-RTX AOT cache key: %s",
                  cache_key.Error().Message().c_str());
@@ -3126,6 +3145,20 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   return kLiteRtStatusOk;
 }
 
+}  // namespace
+
+LiteRtStatus LiteRtCompilerPluginCompile(
+    LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
+    LiteRtModel partitions, LiteRtCompiledResult* compiled_result) {
+  if (!compiler_plugin || !partitions || !compiled_result) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  // Without helper subgraphs every subgraph is a partition.
+  const litert::compiler::Model model(compiler_plugin->ctx, partitions);
+  return CompileEntries(compiler_plugin, soc_model, partitions,
+                        model.NumSubgraphs(), compiled_result);
+}
+
 LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
     LiteRtCompilerPlugin compiler_plugin,
     LiteRtTransformation** transformations, LiteRtParamIndex* num_patterns) {
@@ -3185,39 +3218,86 @@ LiteRtStatus LiteRtCompilerPluginPartitionV2(
                                        selected_ops);
 }
 
-static const LiteRtCompilerPluginInterface_V1 NvidiaCompilerPluginInterface = {
-    .abi_header = {
-        .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
-        .major_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MAJOR,
-        .minor_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR,
-        .reserved = 0,
-    },
-    .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
-    .get_compiler_plugin_soc_manufacturer =
-        LiteRtGetCompilerPluginSocManufacturer,
-    .create_compiler_plugin = LiteRtCreateCompilerPlugin,
-    .destroy_compiler_plugin = LiteRtDestroyCompilerPlugin,
-    .get_compiler_plugin_supported_hardware =
-        LiteRtGetCompilerPluginSupportedHardware,
-    .get_num_compiler_plugin_supported_models =
-        LiteRtGetNumCompilerPluginSupportedSocModels,
-    .get_compiler_plugin_supported_soc_model =
-        LiteRtGetCompilerPluginSupportedSocModel,
-    .compiler_plugin_partition = LiteRtCompilerPluginPartition,
-    .compiler_plugin_compile = LiteRtCompilerPluginCompile,
-    .destroy_compiled_result = LiteRtDestroyCompiledResult,
-    .get_compiled_result_byte_code = LiteRtGetCompiledResultByteCode,
-    .get_compiled_result_num_byte_code = LiteRtCompiledResultNumByteCodeModules,
-    .get_compiled_result_call_info = LiteRtGetCompiledResultCallInfo,
-    .get_num_compiled_result_calls = LiteRtGetNumCompiledResultCalls,
-    .register_all_transformations =
-        LiteRtCompilerPluginRegisterAllTransformations,
-    .get_compiler_plugin_sdk_version = LiteRtGetCompilerPluginSDKVersion,
-    .get_compiled_result_handle = nullptr,
-    .check_compiler_compatibility =
-        LiteRtCompilerPluginCheckCompilerCompatibility,
-    .compiler_plugin_partition_v2 = LiteRtCompilerPluginPartitionV2,
-};
+// The compile function for a LiteRT runtime that ships helper subgraphs with
+// the partitions (compiler_plugin_compile_v2): `partitions` holds the
+// `num_entry_subgraphs` partitions, then the subgraphs their ops refer to.
+// One call per partition, none for a helper. No decomposition is published
+// here (decomposition_source.h): a lowering reads of a composite what it
+// reads when LiteRT has cleared its decomposition.
+LiteRtStatus LiteRtCompilerPluginCompileV2(
+    LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
+    LiteRtModel partitions, LiteRtParamIndex num_entry_subgraphs,
+    LiteRtCompiledResult* compiled_result) {
+  if (!compiler_plugin || !partitions || !compiled_result) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const litert::compiler::Model model(compiler_plugin->ctx, partitions);
+  if (num_entry_subgraphs > model.NumSubgraphs()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  return CompileEntries(compiler_plugin, soc_model, partitions,
+                        num_entry_subgraphs, compiled_result);
+}
+
+// Whether the plugin tells LiteRT that it compiles partitions shipped with
+// helper subgraphs. LiteRT then leaves the decompositions of the composites
+// the plugin takes in place and lets it take ops that refer to another
+// subgraph (the body of a scatter), which it otherwise keeps on the CPU,
+// splitting the partition around each. The engines of a graph without such
+// ops are the same either way. LITERT_NVIDIA_TENSORRT_COMPILE_V2=0 withholds
+// the entry point.
+bool HelperAwareCompileEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_COMPILE_V2",
+                    /*default_value=*/true);
+}
+
+// The interface table, with `compile_v2` as its helper-aware compile function
+// or without one.
+constexpr LiteRtCompilerPluginInterface_V1 MakeCompilerPluginInterface(
+    LiteRtCompilerPluginCompileV2T compile_v2) {
+  return {
+      .abi_header = {
+          .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
+          .major_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MAJOR,
+          .minor_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR,
+          .reserved = 0,
+      },
+      .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
+      .get_compiler_plugin_soc_manufacturer =
+          LiteRtGetCompilerPluginSocManufacturer,
+      .create_compiler_plugin = LiteRtCreateCompilerPlugin,
+      .destroy_compiler_plugin = LiteRtDestroyCompilerPlugin,
+      .get_compiler_plugin_supported_hardware =
+          LiteRtGetCompilerPluginSupportedHardware,
+      .get_num_compiler_plugin_supported_models =
+          LiteRtGetNumCompilerPluginSupportedSocModels,
+      .get_compiler_plugin_supported_soc_model =
+          LiteRtGetCompilerPluginSupportedSocModel,
+      .compiler_plugin_partition = LiteRtCompilerPluginPartition,
+      .compiler_plugin_compile = LiteRtCompilerPluginCompile,
+      .destroy_compiled_result = LiteRtDestroyCompiledResult,
+      .get_compiled_result_byte_code = LiteRtGetCompiledResultByteCode,
+      .get_compiled_result_num_byte_code =
+          LiteRtCompiledResultNumByteCodeModules,
+      .get_compiled_result_call_info = LiteRtGetCompiledResultCallInfo,
+      .get_num_compiled_result_calls = LiteRtGetNumCompiledResultCalls,
+      .register_all_transformations =
+          LiteRtCompilerPluginRegisterAllTransformations,
+      .get_compiler_plugin_sdk_version = LiteRtGetCompilerPluginSDKVersion,
+      .get_compiled_result_handle = nullptr,
+      .check_compiler_compatibility =
+          LiteRtCompilerPluginCheckCompilerCompatibility,
+      .compiler_plugin_partition_v2 = LiteRtCompilerPluginPartitionV2,
+      .compiler_plugin_compile_v2 = compile_v2,
+  };
+}
+
+// The two tables LiteRtCompilerPluginQueryInterface hands out: constants, as
+// the single table before them was.
+const LiteRtCompilerPluginInterface_V1 kHelperAwareInterface =
+    MakeCompilerPluginInterface(LiteRtCompilerPluginCompileV2);
+const LiteRtCompilerPluginInterface_V1 kEntriesOnlyInterface =
+    MakeCompilerPluginInterface(nullptr);
 
 }  // namespace
 
@@ -3229,7 +3309,8 @@ extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtCompilerPluginQueryInterface(
   }
   if (litert_runtime_version.major >= 1) {
     if (interface_id == kLiteRtCompilerPluginInterfaceBasic) {
-      *out_interface = &NvidiaCompilerPluginInterface;
+      *out_interface = HelperAwareCompileEnabled() ? &kHelperAwareInterface
+                                                   : &kEntriesOnlyInterface;
       return kLiteRtStatusOk;
     }
   }
