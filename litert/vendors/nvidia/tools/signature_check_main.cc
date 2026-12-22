@@ -23,13 +23,16 @@
 //                   --trajectory=decode|verify:W:K|mtp:prime|mtp:steps
 //                   [--steps=N] [--start=P] [--seed=S] [--hidden_from=DIR]
 //                   [--state_binding=inplace|pingpong] [--max_num_tokens=N]
+//                   [--expect_npu_ops=any|none|some]
 //   signature_check --model=FILE [--section=MODEL_TYPE] --accelerator=cpu|npu
 //                   [--runtime_libs=DIR] --out_dir=DIR --signature=NAME
 //                   --recorded_inputs=DIR [--carry=PATTERN,...]
 //                   [--max_num_tokens=N] [--shared_read_only_caches]
+//                   [--expect_npu_ops=any|none|some]
 //   signature_check --compare --ref_dir=DIR --test_dir=DIR [--tolerance=T]
-//                   [--json=FILE]
+//                   [--json=FILE] [--top1_outputs=NAME,...]
 //   signature_check --consistency --dir=DECODE_DIR --with=DIR [--tolerance=T]
+//                   [--top1_outputs=NAME,...]
 // --compare is two backends' runs of one trajectory; --consistency is one
 // backend's run of a trajectory against its `decode` run from the same start
 // (a row of a wide call is the one-row call at its position, a per-row state
@@ -113,6 +116,10 @@ ABSL_FLAG(bool, shared_read_only_caches, false,
           "LiteRtNvidiaReadOnlyValueCacheOptions for the selected signatures' "
           "read-only kv_cache_* inputs (not outputs), by underlying tensor "
           "name.");
+ABSL_FLAG(std::string, expect_npu_ops, "any",
+          "Through the plugin: any (plugin loaded), none (0 delegated ops; "
+          "cannot distinguish a plugin that declined every op from one that "
+          "did not load), or some (>0 delegated ops).");
 ABSL_FLAG(bool, compare, false, "Compare --ref_dir and --test_dir.");
 ABSL_FLAG(std::string, ref_dir, "", "The reference run.");
 ABSL_FLAG(std::string, test_dir, "", "The run under test.");
@@ -122,6 +129,10 @@ ABSL_FLAG(std::string, dir, "", "The decode run.");
 ABSL_FLAG(std::string, with, "", "The run checked against it.");
 ABSL_FLAG(double, tolerance, 1e-3,
           "Largest error over the reference's largest magnitude.");
+ABSL_FLAG(std::vector<std::string>, top1_outputs, {},
+          "With --compare or --consistency: additional float32 output names "
+          "to report top-1 agreement and margin for (default empty: logits "
+          "only).");
 
 int main(int argc, char** argv) {
   namespace check = litert::nvidia::signature_check;
@@ -129,12 +140,15 @@ int main(int argc, char** argv) {
   const bool compare = absl::GetFlag(FLAGS_compare);
   if (compare || absl::GetFlag(FLAGS_consistency)) {
     const double tolerance = absl::GetFlag(FLAGS_tolerance);
+    const std::vector<std::string> top1_outputs =
+        absl::GetFlag(FLAGS_top1_outputs);
     auto verdict =
         compare ? check::Compare(absl::GetFlag(FLAGS_ref_dir),
                                  absl::GetFlag(FLAGS_test_dir), tolerance,
-                                 absl::GetFlag(FLAGS_json))
+                                 absl::GetFlag(FLAGS_json), top1_outputs)
                 : check::Consistency(absl::GetFlag(FLAGS_dir),
-                                     absl::GetFlag(FLAGS_with), tolerance);
+                                     absl::GetFlag(FLAGS_with), tolerance,
+                                     top1_outputs);
     if (!verdict) {
       ABSL_LOG(ERROR) << verdict.Error();
       return EXIT_FAILURE;
@@ -161,6 +175,12 @@ int main(int argc, char** argv) {
                        "or pingpong";
     return EXIT_FAILURE;
   }
+  const auto expect_npu_ops =
+      check::ParseExpectNpuOps(absl::GetFlag(FLAGS_expect_npu_ops));
+  if (!expect_npu_ops) {
+    ABSL_LOG(ERROR) << expect_npu_ops.Error();
+    return EXIT_FAILURE;
+  }
   check::RunOptions options;
   options.model = absl::GetFlag(FLAGS_model);
   options.section = absl::GetFlag(FLAGS_section);
@@ -184,6 +204,7 @@ int main(int argc, char** argv) {
   options.max_num_tokens = absl::GetFlag(FLAGS_max_num_tokens);
   options.shared_read_only_caches =
       absl::GetFlag(FLAGS_shared_read_only_caches);
+  options.expect_npu_ops = *expect_npu_ops;
   if (auto result = check::Run(options); !result) {
     ABSL_LOG(ERROR) << result.Error();
     return EXIT_FAILURE;

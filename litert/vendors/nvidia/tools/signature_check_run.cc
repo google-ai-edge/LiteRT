@@ -598,18 +598,23 @@ class Session {
     // model on the CPU without a word: that is not a run through the plugin.
     LITERT_ASSIGN_OR_RETURN(const auto metrics, model_->GetDelegationMetrics());
     bool plugin = false;
+    int npu_delegated_ops = 0;
     for (const auto& accelerator : metrics.accelerators) {
       ABSL_LOG(INFO) << accelerator.accelerator_name << ": "
                      << accelerator.delegated_node_count << " of "
                      << metrics.total_node_count << " ops in "
                      << accelerator.partition_count << " partitions";
-      plugin |= (accelerator.hardware_type & kLiteRtHwAcceleratorNpu) != 0;
+      if ((accelerator.hardware_type & kLiteRtHwAcceleratorNpu) != 0) {
+        plugin = true;
+        npu_delegated_ops += accelerator.delegated_node_count;
+      }
     }
-    if (options_.npu && !plugin) {
-      return Error(kLiteRtStatusErrorRuntimeFailure,
-                   "No op of the model went to the plugin: is --runtime_libs "
-                   "the directory of the compiler plugin and the dispatch "
-                   "library, and can they load?");
+    LITERT_RETURN_IF_ERROR(CheckNpuDelegation(
+        options_.npu, options_.expect_npu_ops, plugin, npu_delegated_ops,
+        metrics.total_node_count));
+    if (options_.npu && options_.expect_npu_ops == ExpectNpuOps::kNone) {
+      ABSL_LOG(INFO) << "No ops delegated to the plugin "
+                        "(--expect_npu_ops=none); running on CPU";
     }
     // The tokens are below the width of the logits: this model's `decode`,
     // or the run's that the `hidden` rows come from.
@@ -1199,6 +1204,51 @@ class Session {
 };
 
 }  // namespace
+
+Expected<ExpectNpuOps> ParseExpectNpuOps(const std::string& value) {
+  if (value == "any") return ExpectNpuOps::kAny;
+  if (value == "none") return ExpectNpuOps::kNone;
+  if (value == "some") return ExpectNpuOps::kSome;
+  return Invalid(absl::StrCat("--expect_npu_ops must be any, none, or some, "
+                              "got: ",
+                              value));
+}
+
+Expected<void> CheckNpuDelegation(bool npu, ExpectNpuOps expect,
+                                  bool plugin_present, int npu_delegated_ops,
+                                  int total_ops) {
+  if (!npu) return {};
+  const auto no_plugin = []() {
+    return Error(kLiteRtStatusErrorRuntimeFailure,
+                 "No op of the model went to the plugin: is --runtime_libs "
+                 "the directory of the compiler plugin and the dispatch "
+                 "library, and can they load?");
+  };
+  switch (expect) {
+    case ExpectNpuOps::kAny:
+      if (!plugin_present) return no_plugin();
+      return {};
+    case ExpectNpuOps::kSome:
+      if (!plugin_present) return no_plugin();
+      if (npu_delegated_ops <= 0) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     absl::StrCat("Expected NPU ops (--expect_npu_ops=some), "
+                                  "but 0 of ",
+                                  total_ops, " ops went to the plugin"));
+      }
+      return {};
+    case ExpectNpuOps::kNone:
+      if (npu_delegated_ops > 0) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     absl::StrCat("Expected no NPU ops "
+                                  "(--expect_npu_ops=none), but ",
+                                  npu_delegated_ops, " of ", total_ops,
+                                  " ops went to the plugin"));
+      }
+      return {};
+  }
+  return Invalid("Unknown ExpectNpuOps mode");
+}
 
 Expected<void> Run(const RunOptions& options) {
   if (options.start < 0 || options.steps < 1 || options.max_dump_mb < 1) {

@@ -111,6 +111,20 @@ inline constexpr char kAotModelPathVariable[] =
 inline constexpr char kAotCacheDirVariable[] =
     "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR";
 
+enum class ExpectNpuOps {
+  kAny,   // plugin loaded (default, existing behavior)
+  kNone,  // 0 ops delegated to the plugin
+  kSome,  // >0 ops delegated to the plugin
+};
+
+// Parses "any", "none", or "some".
+Expected<ExpectNpuOps> ParseExpectNpuOps(const std::string& value);
+
+// Validates NPU delegation metrics against `expect` (no-op when `!npu`).
+Expected<void> CheckNpuDelegation(bool npu, ExpectNpuOps expect,
+                                  bool plugin_present, int npu_delegated_ops,
+                                  int total_ops);
+
 struct RunOptions {
   std::string model;         // a .tflite file or a LiteRT-LM container
   std::string section;       // of a container: the model type of the section
@@ -144,6 +158,8 @@ struct RunOptions {
   // LiteRtNvidiaReadOnlyValueCacheOptions for the selected signatures'
   // read-only `kv_cache_*` inputs (not outputs), by underlying tensor name.
   bool shared_read_only_caches = false;
+  // Through the plugin: expected NPU op delegation (`any`, `none`, or `some`).
+  ExpectNpuOps expect_npu_ops = ExpectNpuOps::kAny;
 };
 
 struct ReadOnlyCacheNames {
@@ -237,15 +253,17 @@ struct Verdict {
 // `tolerance > 0`, exact at `tolerance == 0`. Other integers and bools: equal.
 // A tensor whose name has `idx_ring_k` ([batch, ring, width], the open block
 // of an indexer): only the slots below (the position after the call) % ring,
-// the others are never read. For `logits` the report also has the rows whose
-// another index in the test and the reference's smallest gap between its two
-// largest; and `draft_ids`, indices of the largest of the same call's
-// `logits`, may differ in a row if the logits compare, each index is its own
-// logits' largest, and that gap is within twice the row's error, which is
-// not zero. `json_path`, if not empty, gets one record per tensor.
+// the others are never read. For `logits` (and any additional float32 output
+// named in `top1_outputs`) the report also has the rows whose largest value is
+// at another index in the test and the reference's smallest gap between its two
+// largest; and `draft_ids`, indices of the largest of the same call's `logits`,
+// may differ in a row if the logits compare, each index is its own logits'
+// largest, and that gap is within twice the row's error, which is not zero.
+// `json_path`, if not empty, gets one record per tensor.
 Expected<Verdict> Compare(const std::string& ref_dir,
                           const std::string& test_dir, double tolerance,
-                          const std::string& json_path);
+                          const std::string& json_path,
+                          const std::vector<std::string>& top1_outputs = {});
 
 // The run in `with` against the run in `dir` of the same model, seed and
 // start on one backend, by position: each row of an output against the row
@@ -253,8 +271,9 @@ Expected<Verdict> Compare(const std::string& ref_dir,
 // as the state `kv_cache_<s>`) against the state `dir` has after the same
 // positions. States that a rollback did not restore are not compared after
 // it. A row or a state `dir` has no counterpart for fails.
-Expected<Verdict> Consistency(const std::string& dir, const std::string& with,
-                              double tolerance);
+Expected<Verdict> Consistency(
+    const std::string& dir, const std::string& with, double tolerance,
+    const std::vector<std::string>& top1_outputs = {});
 
 }  // namespace litert::nvidia::signature_check
 

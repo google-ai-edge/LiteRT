@@ -35,6 +35,7 @@
 // macro stays defined when windows_compat.h uses it.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
@@ -2687,6 +2688,313 @@ TEST(SignatureCheckSharedReadOnlyCachesTest,
   // Each output element is 1.0 + 4*0.25 + 4*0.5 = 4.0.
   EXPECT_EQ(ReadAll(on.out_dir + "/c000.logits.raw"),
             Floats(std::vector<float>(8, 4.0f)));
+}
+
+TEST(SignatureCheckExpectNpuOpsTest, ParsesValidAndRejectsInvalidValues) {
+  auto any = ParseExpectNpuOps("any");
+  ASSERT_TRUE(any) << any.Error();
+  EXPECT_EQ(*any, ExpectNpuOps::kAny);
+
+  auto none = ParseExpectNpuOps("none");
+  ASSERT_TRUE(none) << none.Error();
+  EXPECT_EQ(*none, ExpectNpuOps::kNone);
+
+  auto some = ParseExpectNpuOps("some");
+  ASSERT_TRUE(some) << some.Error();
+  EXPECT_EQ(*some, ExpectNpuOps::kSome);
+
+  for (const std::string& bad : {"", "all", "ANY", "zero"}) {
+    auto parsed = ParseExpectNpuOps(bad);
+    EXPECT_FALSE(parsed) << bad;
+  }
+}
+
+TEST(SignatureCheckExpectNpuOpsTest, EnforcesDelegationExpectations) {
+  // CPU runs never fail regardless of expectation mode.
+  for (const ExpectNpuOps mode :
+       {ExpectNpuOps::kAny, ExpectNpuOps::kNone, ExpectNpuOps::kSome}) {
+    EXPECT_TRUE(CheckNpuDelegation(/*npu=*/false, mode, false, 0, 10));
+    EXPECT_TRUE(CheckNpuDelegation(/*npu=*/false, mode, true, 0, 10));
+    EXPECT_TRUE(CheckNpuDelegation(/*npu=*/false, mode, true, 5, 10));
+  }
+
+  // `any`: existing behavior — requires plugin present, allows 0 or >0 ops.
+  auto any_no_plugin =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kAny, false, 0, 10);
+  ASSERT_FALSE(any_no_plugin);
+  EXPECT_THAT(any_no_plugin.Error().Message(),
+              HasSubstr("No op of the model went to the plugin"));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kAny, true, 0, 10));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kAny, true, 5, 10));
+
+  // `some`: requires plugin present AND >0 ops delegated.
+  auto some_no_plugin =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kSome, false, 0, 10);
+  ASSERT_FALSE(some_no_plugin);
+  EXPECT_THAT(some_no_plugin.Error().Message(),
+              HasSubstr("No op of the model went to the plugin"));
+  auto some_zero =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kSome, true, 0, 10);
+  ASSERT_FALSE(some_zero);
+  EXPECT_THAT(some_zero.Error().Message(),
+              HasSubstr("Expected NPU ops (--expect_npu_ops=some), but 0 of 10"));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kSome, true, 5, 10));
+
+  // `none`: succeeds for 0 delegated ops (both JIT 0-partition and AOT 0-op),
+  // fails when any op was delegated to NPU.
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kNone, false, 0, 10));
+  EXPECT_TRUE(
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kNone, true, 0, 10));
+  auto none_nonzero =
+      CheckNpuDelegation(/*npu=*/true, ExpectNpuOps::kNone, true, 5, 10);
+  ASSERT_FALSE(none_nonzero);
+  EXPECT_THAT(
+      none_nonzero.Error().Message(),
+      HasSubstr("Expected no NPU ops (--expect_npu_ops=none), but 5 of 10"));
+}
+
+TEST_F(SignatureCheckRunTest, ExpectNpuOpsControlsUnpluggedNpuRun) {
+  WriteModel(false);
+  const std::string cpu_dir = RunTo("decode", "cpu_ref");
+
+  RunOptions none_opt = Options("decode", "unplugged_none");
+  none_opt.npu = true;
+  none_opt.runtime_libs = root_ + "/no_libraries";
+  none_opt.expect_npu_ops = ExpectNpuOps::kNone;
+  unsetenv(kAotModelPathVariable);
+  unsetenv(kAotCacheDirVariable);
+  auto none_run = signature_check::Run(none_opt);
+  ASSERT_TRUE(none_run) << none_run.Error();
+  auto verdict = Compare(cpu_dir, none_opt.out_dir, 1e-5, "");
+  ASSERT_TRUE(verdict) << verdict.Error();
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+
+  RunOptions some_opt = none_opt;
+  some_opt.out_dir = root_ + "/unplugged_some";
+  some_opt.expect_npu_ops = ExpectNpuOps::kSome;
+  auto some_run = signature_check::Run(some_opt);
+  ASSERT_FALSE(some_run);
+  EXPECT_THAT(some_run.Error().Message(),
+              HasSubstr("No op of the model went to the plugin"));
+
+  unsetenv(kAotModelPathVariable);
+  unsetenv(kAotCacheDirVariable);
+}
+
+TEST(SignatureCheckTop1OutputsTest,
+     ReportsTop1AndMarginForConfiguredOutputsAndHandlesOobLookup) {
+  const std::string root = ::testing::TempDir() + "/top1_outputs_compare";
+  std::filesystem::create_directories(root);
+
+  constexpr int kTestVocab = 6;
+  constexpr int kTableRows = 4;
+  const auto ints = [](const std::vector<int32_t>& values) {
+    return std::string(reinterpret_cast<const char*>(values.data()),
+                       values.size() * sizeof(int32_t));
+  };
+
+  artifact::Builder b;
+  // Signature 1: drafter emitting `aux_logits`, `logits`, and `activations`.
+  {
+    const int32_t g = b.NewSubgraph("mtp_drafter");
+    const int32_t act = b.Input(b.F32("act_in", {1, 2, 4}));
+    const int32_t aux_in = b.Input(b.F32("aux_in", {1, 2, kTestVocab}));
+    const int32_t act_out = b.AddF(act, b.ScalarF32("za", 0.0f), {1, 2, 4});
+    const int32_t aux_logits =
+        b.AddF(aux_in, b.ScalarF32("zb", 0.0f), {1, 2, kTestVocab});
+    const int32_t logits =
+        b.AddF(aux_in, b.ScalarF32("zl", 1.0f), {1, 2, kTestVocab});
+    b.Output(act_out);
+    b.Output(aux_logits);
+    b.Output(logits);
+    b.Signature("mtp_drafter", g, {{"activations", act}, {"aux_in", aux_in}},
+                {{"activations", act_out},
+                 {"aux_logits", aux_logits},
+                 {"logits", logits}});
+  }
+  // Signature 2: CPU head using EMBEDDING_LOOKUP -> `head_logits`.
+  {
+    const int32_t g = b.NewSubgraph("cpu_head");
+    const int32_t in_logits = b.Input(b.F32("in_logits", {1, kTestVocab}));
+    const int32_t row_index = b.Input(b.I32("row_index", {1}));
+    const int32_t extra = b.Input(b.I32("extra_indices", {1, 2}));
+    std::vector<float> table_vals(kTableRows * kTestVocab, 0.0f);
+    for (int r = 0; r < kTableRows; ++r) {
+      for (int c = 0; c < kTestVocab; ++c) {
+        table_vals[static_cast<size_t>(r) * kTestVocab + c] =
+            0.1f * static_cast<float>(r + 1) + 0.01f * static_cast<float>(c);
+      }
+    }
+    const int32_t table =
+        b.ConstF32("lookup_table", {kTableRows, kTestVocab}, table_vals);
+    const int32_t delta = b.F32("delta", {1, kTestVocab});
+    b.Op(tflite::BuiltinOperator_EMBEDDING_LOOKUP, {row_index, table}, {delta});
+    const int32_t extra_bias = b.MulF(
+        b.Reduce(tflite::BuiltinOperator_SUM,
+                 b.Cast(extra, tflite::TensorType_FLOAT32), {1}, true, {1, 1}),
+        b.ScalarF32("tiny", 0.001f), {1, 1});
+    const int32_t head_out = b.AddF(b.AddF(in_logits, delta, {1, kTestVocab}),
+                                    extra_bias, {1, kTestVocab});
+    b.Output(head_out);
+    b.Signature("cpu_head", g,
+                {{"logits", in_logits},
+                 {"row_index", row_index},
+                 {"extra_indices", extra}},
+                {{"head_logits", head_out}});
+  }
+  const std::string model_path = root + "/drafter_and_head.tflite";
+  WriteAll(model_path, b.Pack());
+
+  // Run `mtp_drafter` twice and perturb row 1 top-1 of `aux_logits`.
+  const std::string drafter_in = root + "/drafter_in";
+  std::filesystem::create_directories(drafter_in);
+  WriteAll(drafter_in + "/act.raw", Floats(std::vector<float>(8, 1.0f)));
+  const std::vector<float> ref_aux = {
+      1.0f, 5.0f, 2.0f, 0.0f, -1.0f, 0.5f,  // top-1 = 1, margin = 3.0
+      0.0f, 1.0f, 4.0f, 3.5f, 0.5f, -1.0f,  // top-1 = 2, margin = 0.5
+  };
+  WriteAll(drafter_in + "/aux_in.raw", Floats(ref_aux));
+  WriteAll(drafter_in + "/manifest.txt",
+           "step0 activations=act.raw aux_in=aux_in.raw\n");
+
+  RunOptions drafter_ref;
+  drafter_ref.model = model_path;
+  drafter_ref.out_dir = root + "/drafter_ref";
+  drafter_ref.signature = "mtp_drafter";
+  drafter_ref.recorded_inputs = drafter_in;
+  ASSERT_TRUE(signature_check::Run(drafter_ref));
+
+  RunOptions drafter_test = drafter_ref;
+  drafter_test.out_dir = root + "/drafter_test";
+  ASSERT_TRUE(signature_check::Run(drafter_test));
+
+  // Flip row 1 top-1 of `aux_logits` from index 2 to index 3.
+  std::vector<float> test_aux = ref_aux;
+  test_aux[kTestVocab + 3] = 4.2f;
+  WriteAll(drafter_test.out_dir + "/c000.aux_logits.raw", Floats(test_aux));
+
+  // Default (empty `top1_outputs`): only `logits` gets top-1/margin lines.
+  const std::string default_json = root + "/drafter_default.jsonl";
+  auto default_verdict =
+      Compare(drafter_ref.out_dir, drafter_test.out_dir, 0.5, default_json);
+  ASSERT_TRUE(default_verdict) << default_verdict.Error();
+  EXPECT_TRUE(default_verdict->ok) << default_verdict->report;
+  EXPECT_THAT(default_verdict->report,
+              HasSubstr("; top-1 differs in 0 of 2 rows, smallest margin 0.5"));
+  EXPECT_THAT(default_verdict->report,
+              Not(HasSubstr("top-1 differs in 1 of 2")));
+  const std::vector<std::string> default_json_lines =
+      absl::StrSplit(ReadAll(default_json), '\n', absl::SkipEmpty());
+  for (const std::string& line : default_json_lines) {
+    if (absl::StrContains(line, "\"tensor\":\"aux_logits\"") ||
+        absl::StrContains(line, "\"tensor\":\"activations\"")) {
+      EXPECT_THAT(line, Not(HasSubstr("top1_differing")));
+    }
+  }
+
+  // Opt-in `--top1_outputs=aux_logits`: both `logits` and `aux_logits` get
+  // top-1/margin lines; `activations` still does not.
+  const std::string drafter_json = root + "/drafter_compare.jsonl";
+  auto drafter_verdict = Compare(drafter_ref.out_dir, drafter_test.out_dir, 0.5,
+                                 drafter_json, {"aux_logits"});
+  ASSERT_TRUE(drafter_verdict) << drafter_verdict.Error();
+  EXPECT_TRUE(drafter_verdict->ok) << drafter_verdict->report;
+  EXPECT_THAT(drafter_verdict->report, HasSubstr("aux_logits: relative "));
+  EXPECT_THAT(drafter_verdict->report,
+              HasSubstr("; top-1 differs in 1 of 2 rows, smallest margin 0.5"));
+  EXPECT_THAT(drafter_verdict->report,
+              HasSubstr("; top-1 differs in 0 of 2 rows, smallest margin 0.5"));
+  const std::string drafter_json_text = ReadAll(drafter_json);
+  EXPECT_THAT(drafter_json_text, HasSubstr("\"tensor\":\"aux_logits\""));
+  EXPECT_THAT(drafter_json_text,
+              HasSubstr("\"rows\":2,\"top1_differing\":1,\"margin\":0.5"));
+  const std::vector<std::string> json_lines =
+      absl::StrSplit(drafter_json_text, '\n', absl::SkipEmpty());
+  for (const std::string& line : json_lines) {
+    if (absl::StrContains(line, "\"tensor\":\"activations\"")) {
+      EXPECT_THAT(line, Not(HasSubstr("top1_differing")));
+    }
+  }
+
+  // Consistency also respects `top1_outputs` (default omits `aux_logits`,
+  // opt-in includes it).
+  auto consist_default =
+      Consistency(drafter_ref.out_dir, drafter_test.out_dir, 0.5);
+  ASSERT_TRUE(consist_default) << consist_default.Error();
+  EXPECT_THAT(consist_default->report,
+              Not(HasSubstr("top-1 differs in 1 of 2")));
+  auto consist_opt =
+      Consistency(drafter_ref.out_dir, drafter_test.out_dir, 0.5,
+                  {"aux_logits"});
+  ASSERT_TRUE(consist_opt) << consist_opt.Error();
+  EXPECT_THAT(consist_opt->report,
+              HasSubstr("aux_logits (position 0): relative "));
+  EXPECT_THAT(consist_opt->report,
+              HasSubstr("; top-1 differs in 1 of 2 rows, smallest margin 0.5"));
+
+  // Run `cpu_head` twice and verify opt-in `head_logits` top-1/margin.
+  const std::string head_in = root + "/head_in";
+  std::filesystem::create_directories(head_in);
+  WriteAll(head_in + "/logits.raw",
+           Floats({0.0f, 1.0f, 3.0f, 2.5f, -1.0f, 0.5f}));
+  WriteAll(head_in + "/row.raw", ints({1}));
+  WriteAll(head_in + "/extra.raw", ints({2, 3}));
+  WriteAll(head_in + "/manifest.txt",
+           "step0 logits=logits.raw row_index=row.raw "
+           "extra_indices=extra.raw\n");
+
+  RunOptions head_ref;
+  head_ref.model = model_path;
+  head_ref.out_dir = root + "/head_ref";
+  head_ref.signature = "cpu_head";
+  head_ref.recorded_inputs = head_in;
+  ASSERT_TRUE(signature_check::Run(head_ref));
+
+  RunOptions head_test = head_ref;
+  head_test.out_dir = root + "/head_test";
+  ASSERT_TRUE(signature_check::Run(head_test));
+
+  // Perturb `head_logits` so index 3 overtakes index 2.
+  const std::string ref_head_bytes =
+      ReadAll(head_ref.out_dir + "/c000.head_logits.raw");
+  ASSERT_EQ(ref_head_bytes.size(), kTestVocab * sizeof(float));
+  std::vector<float> test_head(kTestVocab);
+  for (int i = 0; i < kTestVocab; ++i) {
+    std::memcpy(&test_head[i], ref_head_bytes.data() + i * sizeof(float),
+                sizeof(float));
+  }
+  test_head[3] = test_head[2] + 0.25f;
+  WriteAll(head_test.out_dir + "/c000.head_logits.raw", Floats(test_head));
+
+  auto head_default = Compare(head_ref.out_dir, head_test.out_dir, 0.5, "");
+  ASSERT_TRUE(head_default) << head_default.Error();
+  EXPECT_THAT(head_default->report, Not(HasSubstr("top-1 differs")));
+
+  const std::string head_json = root + "/head_compare.jsonl";
+  auto head_verdict = Compare(head_ref.out_dir, head_test.out_dir, 0.5,
+                              head_json, {"head_logits"});
+  ASSERT_TRUE(head_verdict) << head_verdict.Error();
+  EXPECT_TRUE(head_verdict->ok) << head_verdict->report;
+  EXPECT_THAT(head_verdict->report, HasSubstr("head_logits: relative "));
+  EXPECT_THAT(head_verdict->report,
+              HasSubstr("; top-1 differs in 1 of 1 rows, smallest margin "));
+  EXPECT_THAT(ReadAll(head_json),
+              HasSubstr("\"rows\":1,\"top1_differing\":1,\"margin\":"));
+
+  // Out-of-bounds EMBEDDING_LOOKUP index fails cleanly with an index error.
+  WriteAll(head_in + "/row_oob.raw", ints({99}));
+  WriteAll(head_in + "/manifest.txt",
+           "step0 logits=logits.raw row_index=row_oob.raw "
+           "extra_indices=extra.raw\n");
+  RunOptions head_oob = head_ref;
+  head_oob.out_dir = root + "/head_oob";
+  EXPECT_FALSE(signature_check::Run(head_oob));
+  EXPECT_THAT(ReadAll(head_oob.out_dir + "/index.jsonl"),
+              HasSubstr("\"error\":"));
 }
 
 }  // namespace
