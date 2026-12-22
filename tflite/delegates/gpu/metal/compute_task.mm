@@ -77,7 +77,7 @@ std::map<std::string, std::string> GetMetalDefines(
       {"TO_ACCUM_FLT4", accumulator_type + "4"},
       {"TO_FLT4", storage_type + "4"},
       {"SIMDGROUP_BARRIER", simdgroup_barrier},
-      {"SIMD_LOCAL_MEM_BARRIER", simdgroup_barrier},
+      {"SIMD_LOCAL_MEM_BARRIER", simdgroup_barrier + "(mem_flags::mem_threadgroup)"},
       {"MAIN_FUNCTION", "kernel void ComputeFunction"},
       {"GLOBAL_ID_0", "static_cast<int>(reserved_gid.x)"},
       {"GLOBAL_ID_1", "static_cast<int>(reserved_gid.y)"},
