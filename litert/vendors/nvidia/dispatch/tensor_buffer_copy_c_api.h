@@ -19,6 +19,7 @@
 #define ODML_LITERT_LITERT_VENDORS_NVIDIA_DISPATCH_TENSOR_BUFFER_COPY_C_API_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "litert/c/litert_common.h"
 
@@ -51,6 +52,38 @@ typedef struct {
 // is modified. Returns kLiteRtStatusOk when `num_copies == 0`.
 LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchNvidiaCopyTensorBuffers(
     const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies);
+
+// As LiteRtDispatchNvidiaCopyTensorBuffers: the same checks, the same errors,
+// the same order. Returns once the copies are queued on the device, without
+// waiting for them. Every later call into the dispatch library that can
+// observe or change the contents of a buffer, free one, or queue work on the
+// device waits for them first, so the copies are done wherever they can be
+// seen. A device error of a queued copy is returned by the call that waits for
+// it.
+//
+// Copies of a batch in which a buffer has a host write that has not reached
+// the device yet are waited for, as by LiteRtDispatchNvidiaCopyTensorBuffers.
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchNvidiaCopyTensorBuffersAsync(
+    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies);
+
+// Waits for every copy that LiteRtDispatchNvidiaCopyTensorBuffersAsync queued.
+// Returns kLiteRtStatusOk when nothing is queued.
+LITERT_CAPI_EXPORT LiteRtStatus
+LiteRtDispatchNvidiaJoinTensorBufferCopies(void);
+
+// What LiteRtDispatchNvidiaCopyTensorBuffersAsync did in this process so far.
+typedef struct {
+  uint64_t queued_calls;        // calls that returned without waiting
+  uint64_t queued_copies;       // the entries of those calls
+  uint64_t queued_bytes;        // the bytes of those entries
+  uint64_t joins;               // waits for queued copies
+  uint64_t joins_that_waited;   // of those, the copies were still running
+  uint64_t blocking_fallbacks;  // calls that waited for their copies
+} LiteRtDispatchNvidiaTensorBufferCopyStats;
+
+// Returns kLiteRtStatusErrorInvalidArgument when `stats` is null.
+LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchNvidiaGetTensorBufferCopyStats(
+    LiteRtDispatchNvidiaTensorBufferCopyStats* stats);
 
 #ifdef __cplusplus
 }  // extern "C"

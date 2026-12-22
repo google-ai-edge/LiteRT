@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +47,7 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
 #include "litert/vendors/nvidia/tools/carve_container.h"
+#include "litert/vendors/nvidia/tools/signature_check.h"
 #include "litert/vendors/nvidia/tools/signature_check_index.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
@@ -207,11 +209,16 @@ constexpr absl::string_view kPrefillPrefix = "prefill";
 constexpr absl::string_view kDecodePrefix = "decode";
 constexpr absl::string_view kVerifyPrefix = "verify";
 constexpr absl::string_view kMaskSubstr = "mask";
+constexpr absl::string_view kLocalMaskName = "local_mask";
 constexpr absl::string_view kIdxBlockSubstr = "idx_block";
 constexpr int kIdxBlockDimIndex = 1;
 constexpr absl::string_view kPosSubstr = "pos";
 constexpr absl::string_view kLogitsSubstr = "logits";
 constexpr int64_t kDefaultTargetBase = 256;
+
+bool IsGlobalMaskInputName(absl::string_view name) {
+  return name != kLocalMaskName && absl::StrContains(name, kMaskSubstr);
+}
 
 bool IsMagicNumber(int64_t number) {
   if (number < 11 || number % 2 == 0) return false;
@@ -269,8 +276,7 @@ Expected<void> RecordIdxBlockIfPrime(
   if (!IsMagicNumber(size)) return {};
   for (const auto* input : *signature.inputs()) {
     const tflite::Tensor* mask = TensorOf(graph, input);
-    if (mask == nullptr ||
-        !absl::StrContains(input->name()->str(), kMaskSubstr) ||
+    if (mask == nullptr || !IsGlobalMaskInputName(input->name()->str()) ||
         mask->shape() == nullptr || mask->shape()->empty()) {
       continue;
     }
@@ -300,7 +306,7 @@ Expected<MagicNumbers> DetectMagicNumbers(const tflite::Model& model) {
       const tflite::Tensor* tensor = TensorOf(graph, input);
       if (tensor == nullptr) continue;
       const std::string name = input->name()->str();
-      if (absl::StrContains(name, kMaskSubstr)) {
+      if (IsGlobalMaskInputName(name)) {
         LITERT_RETURN_IF_ERROR(
             RecordPrimeDim(*tensor, /*last_dim=*/true, magic.context_length));
       } else if (scan_prefill_pos && absl::StrContains(name, kPosSubstr)) {
@@ -560,6 +566,56 @@ bool ModelFile::HasMagicNumbers() const {
   if (!magic) return false;
   return magic->context_length > 0 || magic->idx_block.first > 0 ||
          !magic->prefill_lengths.empty() || magic->num_output_candidates > 0;
+}
+
+ReadOnlyCacheNames ModelFile::ReadOnlyCacheTensorNames(
+    const std::vector<std::string>& signatures) const {
+  ReadOnlyCacheNames names;
+  if (signatures.empty()) return names;
+  const std::set<std::string> selected(signatures.begin(), signatures.end());
+  const tflite::Model* model = tflite::GetModel(model_.Data());
+  for (const auto* def : SignaturesOf(*model)) {
+    if (selected.count(def->signature_key()->str()) == 0 ||
+        def->inputs() == nullptr) {
+      continue;
+    }
+    std::set<std::string> output_names;
+    if (def->outputs() != nullptr) {
+      for (const auto* output : *def->outputs()) {
+        if (output != nullptr && output->name() != nullptr) {
+          output_names.insert(output->name()->str());
+        }
+      }
+    }
+    const auto* graph = model->subgraphs()->Get(def->subgraph_index());
+    for (const auto* input : *def->inputs()) {
+      const tflite::Tensor* tensor = TensorOf(*graph, input);
+      if (tensor == nullptr || tensor->name() == nullptr ||
+          tensor->name()->str().empty()) {
+        continue;
+      }
+      const std::string sig_name = input->name()->str();
+      if (!absl::StartsWith(sig_name, kStatePrefix) ||
+          output_names.count(sig_name) != 0) {
+        continue;
+      }
+      if (tensor->shape() == nullptr || tensor->shape()->size() != 4) {
+        continue;
+      }
+      const std::string tensor_name = tensor->name()->str();
+      names.shared.push_back(tensor_name);
+      if (absl::StrContains(sig_name, "_v_")) {
+        names.transposed_values.push_back(tensor_name);
+      }
+    }
+  }
+  const auto sort_unique = [](std::vector<std::string>& list) {
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+  };
+  sort_unique(names.shared);
+  sort_unique(names.transposed_values);
+  return names;
 }
 
 Expected<std::string> ModelFile::Describe(const std::string& path,
