@@ -45,6 +45,13 @@ cc_library(
 )
 
 cc_library(
+    name = "deferred_run_c_api",
+    hdrs = ["deferred_run_c_api.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//litert/c:litert_common"],
+)
+
+cc_library(
     name = "token_table_c_api",
     hdrs = ["token_table_c_api.h"],
     visibility = ["//visibility:public"],
@@ -367,6 +374,7 @@ litert_dispatch_api(
         "logits_snapshot.h",
         "pending_copies.h",
         "pending_copies_cuda.h",
+        "pending_runs.h",
         "tensor_buffer_copy.h",
         "tensor_buffer_layout.h",
         "tensor_buffer_view.h",
@@ -402,6 +410,7 @@ litert_dispatch_api(
     deps = [
         ":aot_artifact",
         ":capture_fallback",
+        ":deferred_run_c_api",
         ":dispatch_profiler",
         ":greedy_sampler_c_api",
         ":greedy_sampler_kernel",
@@ -600,6 +609,43 @@ cc_test(
         "pending_copies.h",
         "pending_copies_cuda.h",
         "pending_copies_gpu_test.cc",
+    ],
+    tags = [
+        "manual",
+        "requires-gpu-sm90",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Bookkeeping of the runs nobody has waited for yet: needs no GPU.
+cc_test(
+    name = "pending_runs_test",
+    srcs = [
+        "pending_runs.h",
+        "pending_runs_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The same bookkeeping around work queued on a CUDA stream. Links no TensorRT,
+# so it runs on a remote GPU: bazel test --config=cuda.
+cc_test(
+    name = "pending_runs_gpu_test",
+    srcs = [
+        "pending_runs.h",
+        "pending_runs_gpu_test.cc",
     ],
     tags = [
         "manual",
@@ -1114,6 +1160,59 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":dispatch_api",
+        ":tensor_buffer_copy_c_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_requirements",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/util:tensor_type_util",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/compiler:quant_attention_test_graph",
+        "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "//litert/vendors/nvidia/trtllm:gated_delta_reference",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The invocations that return before they complete, on the dispatch library
+# itself: needs a GPU and the TensorRT-RTX runtime.
+cc_test(
+    name = "deferred_run_dispatch_test",
+    srcs = ["deferred_run_dispatch_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":deferred_run_c_api",
         ":dispatch_api",
         ":tensor_buffer_copy_c_api",
         "//litert/c:litert_common",
