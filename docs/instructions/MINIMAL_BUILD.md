@@ -22,31 +22,25 @@ This guide covers:
 
 ## Build Flags
 
-| Flag                                                                     | Effect                                       |
-| ------------------------------------------------------------------------ | -------------------------------------------- |
-| `--//litert/build_common:build_include=cpu_only` | Leaves out GPU and NPU support (compiler     |
-:                                                                          : plugin, compilation cache, dispatch, GPU     :
-:                                                                          : environment). The default is `gpu,npu`.      :
-| `--//litert/build_common:cpu_backend=builtin`    | Leaves out the XNNPACK CPU accelerator and   |
-:                                                                          : delegate. CPU execution uses the TFLite      :
-:                                                                          : built-in kernels. The default is `xnnpack`.  :
-| `--//litert/build_common:cpu_backend=selective`  | Leaves out the XNNPACK CPU accelerator,      |
-:                                                                          : built-in kernels, and reference kernels      :
-:                                                                          : (`LITERT_DISABLE_CPU` and                    :
-:                                                                          : `LITERT_NO_BUILTIN_OPS`). The application    :
-:                                                                          : provides a selective op resolver via         :
-:                                                                          : `litert\:\:tflite_support\:\:SetOpResolver`. :
-| `--define=litert_builtin_ops=false`                                      | Leaves out the TFLite built-in kernels and   |
-:                                                                          : uses a stub op resolver instead              :
-:                                                                          : (`LITERT_NO_BUILTIN_OPS`). Every op must     :
-:                                                                          : then be handled by an accelerator (XNNPACK   :
-:                                                                          : on CPU) or a user-provided op resolver.      :
+| Flag | Effect |
+| --- | --- |
+| `--//litert/build_common:build_include=cpu_only` | Leaves out GPU and NPU support (compiler plugin, compilation cache, dispatch, GPU environment, and GPU/NPU tensor buffers). The default is `gpu,npu`. |
+| `--//litert/build_common:cpu_backend=builtin` | Leaves out the XNNPACK CPU accelerator and delegate (`LITERT_DISABLE_CPU`). CPU execution uses the TFLite built-in kernels. The default is `xnnpack`. |
+| `--//litert/build_common:cpu_backend=selective` | Leaves out the XNNPACK CPU accelerator, built-in kernels, reference kernels, external weight loader, full FlatBuffer schema verification, and shape specializations (`LITERT_DISABLE_CPU`, `LITERT_NO_BUILTIN_OPS`, `LITERT_DISABLE_EXTERNAL_WEIGHTS`, and `LITERT_SKIP_FLATBUFFER_VERIFICATION`). Ops are registered either automatically via `models = [...]` on `litert_cc_*` rules or manually via `litert::tflite_support::SetOpResolver`. |
+| `--define=litert_builtin_ops=false` | Leaves out the TFLite built-in and reference kernels (along with external weights, full FlatBuffer schema verification, and shape specializations) and falls back to auto-registered selected ops or a stub op resolver (`LITERT_NO_BUILTIN_OPS`). Every op must then be handled by an accelerator (e.g., XNNPACK on CPU) or a user-provided / auto-registered op resolver. |
 
 These flags are handled by `select()`s in:
 
-*   `//litert/runtime:compiled_model`
-*   `//litert/runtime/accelerators:cpu_registry`
 *   `//litert/build_common:build_config_header`
+*   `//litert/runtime:compiled_model`, `:tensor_buffer`,
+    `:tfl_utils`, and `:external_litert_buffer_context`
+*   `//litert/runtime/accelerators:cpu_registry` and
+    `:npu_registry`
+*   `//litert/c:litert_environment`, `:litert_model`,
+    `:litert_event`, and `:litert_options`
+*   `//litert/core:environment`
+*   `//litert/core/model:model_load`
+*   `//litert/core/util:flatbuffer_tools`
 
 > **Note:** `cpu_backend=builtin` replaces the older
 > `--define=tflite_with_xnnpack=false`, which is still accepted. Both select
@@ -84,9 +78,9 @@ bazel build -c opt \
 *   **Runtime behavior:** Every op runs on the TFLite built-in (optimized)
     kernels. No CPU accelerator is registered. Create the model with
     `HwAccelerators::kCpu` as usual.
-*   **When to use:** Small models where XNNPACK's code size (~1.2 MB on ARM32)
-    outweighs its speedup. This matches what a TFLite `Interpreter` without
-    XNNPACK does.
+*   **When to use:** Small models where XNNPACK's code size (~1.3–1.4 MB on
+    ARM32) outweighs its speedup. This matches what a TFLite `Interpreter`
+    without XNNPACK does.
 
 ### Option C: XNNPACK only (no built-in ops)
 
@@ -97,15 +91,25 @@ bazel build -c opt \
   //your/package:your_target
 ```
 
-*   **Linked:** XNNPACK only. No built-in kernels.
+*   **Linked:** XNNPACK only. No built-in or reference kernels, no external
+    weight loader, and no full FlatBuffer schema verifier (see
+    [Known Limitations](#known-limitations)).
 *   **Runtime behavior:** Only works if **every** node in the model is
-    delegated to XNNPACK. If any node is not supported by XNNPACK, the model
-    fails to run.
+    delegated to XNNPACK (or resolved by an explicit / auto-registered op
+    resolver). If any node is not supported, the model fails to run.
 *   **When to use:** Models that XNNPACK is known to fully support.
 
 ### Option D: CPU with selective built-in ops (no XNNPACK, model-specific ops)
 
-Generate a `RegisterSelectedOps` function for your model(s) using TFLite's
+> **Tip:** For most targets, the simplest way to use selective op registration
+> is to pass `models = [...]` to `litert_cc_binary`, `litert_cc_test`, or
+> `litert_cc_library` (see
+> [Per-Target Build Configuration](#per-target-build-configuration-without-command-line-flags)),
+> which automatically generates and registers the ops without manual
+> `gen_selected_ops` wiring or direct TFLite dependencies.
+
+To wire selective op registration manually in a standard `cc_binary`, generate a
+`RegisterSelectedOps` function for your model(s) using TFLite's
 `gen_selected_ops` rule in your `BUILD` file:
 
 ```python
@@ -138,7 +142,8 @@ cc_binary(
 ```
 
 Populate a `tflite::MutableOpResolver` with `RegisterSelectedOps` and pass it to
-`litert::tflite_support::SetOpResolver`:
+`litert::tflite_support::SetOpResolver` (note that `SetOpResolver` is an
+internal API for static in-process builds only, not dynamic runtime boundaries):
 
 ```cpp
 #include "litert/tflite_support/op_resolver/op_resolver.h"
@@ -159,18 +164,21 @@ LITERT_ASSIGN_OR_RETURN(
     litert::CompiledModel::Create(env, model_path, options));
 ```
 
-Build with `cpu_backend=selective`:
+Build with `cpu_backend=selective` (if you do not use `litert_linkopts()`, also
+pass `--linkopt=-Wl,--gc-sections` on Linux/Android so unused kernels can be
+stripped):
 
 ```sh
 bazel build -c opt \
-  --linkopt=-Wl,--gc-sections \
   --//litert/build_common:build_include=cpu_only \
   --//litert/build_common:cpu_backend=selective \
   //your/package:my_app
 ```
 
 *   **Linked:** Only the built-in kernels referenced by `RegisterSelectedOps`.
-    No XNNPACK, no unused built-in kernels, and no reference kernels.
+    No XNNPACK, no unused built-in kernels, no reference kernels, no external
+    weight loader, and no full FlatBuffer schema verifier (see
+    [Known Limitations](#known-limitations)).
 *   **Runtime behavior:** Every op in the model runs on its registered TFLite
     built-in (or custom) kernel.
 *   **When to use:** Fixed-model deployments where binary size is critical.
@@ -181,29 +189,20 @@ Instead of passing `--build_include` and `--cpu_backend` on the command line,
 you can configure them per target in your `BUILD` file using the rules and
 macros in `//litert/build_common:litert_build_defs.bzl`:
 
-| Rule / Macro                 | Use Case                                     |
-| ---------------------------- | -------------------------------------------- |
-| `litert_cc_binary`           | Drop-in wrapper around `cc_binary` that      |
-:                              : transitions the binary and its dependencies  :
-:                              : to `build_include` and `cpu_backend`.        :
-| `litert_cc_test`             | Drop-in wrapper around `cc_test` that        |
-:                              : transitions the test and its dependencies to :
-:                              : `build_include` and `cpu_backend`.           :
-| `litert_configured_target` / | Transitions an existing executable or test   |
-: `litert_configured_test`     : `target` to `build_include` and              :
-:                              : `cpu_backend`.                               :
-| `litert_cc_library`           | Defines a `cc_library` or transitions a list |
-:                              : of `deps` (`CcInfo`) to `build_include` and  :
-:                              : `cpu_backend`. Use for static-link targets   :
-:                              : such as WebAssembly (`wasm_js_library`).     :
+| Rule / Macro | Use Case |
+| --- | --- |
+| `litert_cc_binary` | Drop-in wrapper around `cc_binary` that transitions the binary and its dependencies to `build_include` and `cpu_backend`. |
+| `litert_cc_test` | Drop-in wrapper around `cc_test` that transitions the test and its dependencies to `build_include` and `cpu_backend`. |
+| `litert_configured_target` / `litert_configured_test` | Transitions an existing executable or test `target` to `build_include` and `cpu_backend`. |
+| `litert_cc_library` | Defines a `cc_library` or transitions a list of `deps` (`CcInfo`) to `build_include` and `cpu_backend`. Use for static-link targets such as WebAssembly (`wasm_js_library`). |
 
 ### Example: `litert_cc_binary` / `litert_cc_test` (with automatic selective op registration)
 
 Passing `models = [...]` to `litert_cc_binary`, `litert_cc_test`, or
 `litert_cc_library` automatically extracts the operators used by the `.tflite`
-model(s) at build time and registers them at runtime—no manual
-`gen_selected_ops` target, `tflite::MutableOpResolver`, or `SetOpResolver()`
-call is required:
+model(s) at build time and registers them at runtime when built without built-in
+ops (e.g., `cpu_backend = "selective"`)—no manual `gen_selected_ops` target,
+`tflite::MutableOpResolver`, or `SetOpResolver()` call is required:
 
 ```python
 load(
@@ -271,13 +270,24 @@ linked** kernels to use:
 
 | `kernel_mode` | Behavior |
 | ------------- | -------- |
-| `kLiteRtCpuKernelModeDelegate` (default) | Applies the XNNPACK delegate. Unsupported nodes fall back to built-in kernels. |
-| `kLiteRtCpuKernelModeBuiltin` | Skips XNNPACK and uses built-in kernels only. |
+| `kLiteRtCpuKernelModeDelegate` (default) | Runs the CPU delegate pipeline (XNNPACK, and YNNPACK first if compiled in with `enable_ynnpack` and enabled via `CpuOptions::SetEnableYNNPack(true)`). Unsupported nodes fall back to built-in kernels when linked. |
+| `kLiteRtCpuKernelModeBuiltin` | Skips CPU delegates (XNNPACK / YNNPACK) and uses built-in kernels only. |
 | `kLiteRtCpuKernelModeReference` | Uses `BuiltinRefOpResolver` (reference kernels). |
 
 The runtime option does **not** change binary size. For example, building
 Option A and running with `kLiteRtCpuKernelModeBuiltin` still ships the whole
 XNNPACK library. Use the build flags above to actually remove code.
+
+Interaction with build flags:
+
+*   When built with `cpu_backend=builtin` or `cpu_backend=selective`
+    (`LITERT_DISABLE_CPU`), `CompiledModel` does not parse `CpuOptions`, so
+    `SetKernelMode()` (including `kLiteRtCpuKernelModeReference`) and
+    `SetNumThreads()` have no effect.
+*   When built with `--define=litert_builtin_ops=false`
+    (`LITERT_NO_BUILTIN_OPS`), requesting `kLiteRtCpuKernelModeBuiltin` or
+    `kLiteRtCpuKernelModeReference` returns `kLiteRtStatusErrorInvalidArgument`,
+    and `kLiteRtCpuKernelModeDelegate` has no built-in kernel fallback.
 
 ## Typical Sizes (Linux ARM32)
 
@@ -289,14 +299,14 @@ Test program: `//litert/test:minimal_compiled_model`.
 Sizes are the loadable ELF sections (code + read-only data + data, excluding
 symbol tables and `.bss`).
 
-Configuration                                             | Loadable size
---------------------------------------------------------- | -------------
-Default (`gpu,npu`, XNNPACK, all ops)                     | 5.45 MB
-Option A: `cpu_only` + XNNPACK                            | 5.11 MB
-Option B: `cpu_only` + `cpu_backend=builtin`              | 3.87 MB
-Option C: `cpu_only` + XNNPACK only                       | 2.68 MB
-Option D: `cpu_only` + `cpu_backend=selective` (18 ops)   | 2.18 MB
-Reference: TFLite `Interpreter` + selective op resolver\* | 0.74 MB
+| Configuration | Loadable size |
+| --- | --- |
+| Default (`gpu,npu`, XNNPACK, all ops) | 4.60 MB |
+| Option A: `cpu_only` + XNNPACK | 4.02 MB |
+| Option B: `cpu_only` + `cpu_backend=builtin` | 2.65 MB |
+| Option C: `cpu_only` + XNNPACK only | 1.70 MB |
+| Option D: `cpu_only` + `cpu_backend=selective` (18 ops) | 1.10 MB |
+| Reference: TFLite `Interpreter` + selective op resolver\* | 0.74 MB |
 
 \* A separate test program that runs the same model with the TFLite
 `Interpreter` API and registers only the 18 op types the model uses.
@@ -305,6 +315,32 @@ Reference: TFLite `Interpreter` + selective op resolver\* | 0.74 MB
 
 *   **XNNPACK is linked as a whole.** The XNNPACK delegate references every
     XNNPACK subgraph operator, so XNNPACK cannot be trimmed per model.
+*   **`CpuOptions` is ignored under `cpu_backend=builtin` and
+    `cpu_backend=selective` (`LITERT_DISABLE_CPU`).** `CompiledModel` does not
+    parse `CpuOptions` in these builds, so `CpuOptions::SetNumThreads()` (runs
+    with 1 thread) and
+    `CpuOptions::SetKernelMode(kLiteRtCpuKernelModeReference)` have no effect.
+*   **ABI-stable op resolver callbacks are unsupported under
+    `cpu_backend=builtin` and `cpu_backend=selective` (`LITERT_DISABLE_CPU`).**
+    `litert::tflite_support::SetOpaqueOpResolver()` and
+    `LiteRtSetOpResolverOption()` return `kLiteRtStatusErrorUnsupported`. Use
+    `models = [...]` auto-registration or the static in-process
+    `litert::tflite_support::SetOpResolver()` instead.
+*   **FlatBuffer schema verification is skipped under `cpu_backend=selective`
+    and `--define=litert_builtin_ops=false`
+    (`LITERT_SKIP_FLATBUFFER_VERIFICATION`).** Only buffer size and the `"TFL3"`
+    file identifier are checked to avoid linking schema `Verify()` tables. Do
+    not load untrusted models in these builds without validating them separately
+    first (e.g., via `litert::VerifyModel()`).
+*   **External weights are disabled under `cpu_backend=selective` and
+    `--define=litert_builtin_ops=false` (`LITERT_DISABLE_EXTERNAL_WEIGHTS`).**
+    Models referencing external weight files are not supported.
+*   **Shape specializations and model op unpacking are omitted under
+    `cpu_backend=selective` and `--define=litert_builtin_ops=false`
+    (`LITERT_NO_BUILTIN_OPS`).** `CompilerOptions::AddShapeSpecialization()`
+    returns `kLiteRtStatusErrorUnsupported`, magic-number replacement is
+    skipped, and `LiteRtModel` does not unpack operator tables (`UnpackOp` /
+    `SetTflOpCodes`).
 
 ## Measuring Binary Size
 
