@@ -1128,6 +1128,39 @@ cc_test(
     ],
 )
 
+# A vocabulary head with float weights above the cap on the float weights of
+# one FULLY_CONNECTED op: the form the plugin lowers over row ranges of its
+# weights and the ranges, without TensorRT.
+cc_library(
+    name = "float_head_chunks",
+    hdrs = ["float_head_chunks.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "float_head_chunks_test",
+    srcs = ["float_head_chunks_test.cc"],
+    deps = [
+        ":float_head_chunks",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "gated_delta_row_states",
     hdrs = ["gated_delta_row_states.h"],
@@ -1974,6 +2007,7 @@ cc_library(
         ":decode_attention_plugin",
         ":diffusion_lowering",
         ":float_fused_attention",
+        ":float_head_chunks",
         ":float_ring_fused_sdpa",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
@@ -2739,6 +2773,47 @@ cc_test(
         "//litert/vendors/nvidia/trtllm:qsa_reference",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# A vocabulary head with float weights above the byte cap
+# (float_head_chunks.h), as a graph holds it: its logits over row ranges of
+# the weights against the host's.
+cc_test(
+    name = "float_head_graph_test",
+    srcs = ["float_head_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":float_head_chunks",
+        ":quant_attention_test_graph",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",

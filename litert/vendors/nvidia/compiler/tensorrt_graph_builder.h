@@ -115,11 +115,12 @@ bool TensorRtSharedWeightsEnabled();
 bool IsTensorRtOpSupported(const litert::compiler::Op& op);
 
 // An op of a kind the compile log counts per signature (tracked_ops_log.h):
-// the odml.rotated_linear composite, the "moe" custom op, and the
-// odml.fused_sdpa_cache_update composite over float caches.
+// the odml.rotated_linear composite, the "moe" custom op, the
+// odml.fused_sdpa_cache_update composite over float caches, and a
+// FULLY_CONNECTED whose float weights exceed the byte cap ("float_head").
 struct TensorRtTrackedOp {
-  // "odml.rotated_linear", "moe" or "odml.fused_sdpa_cache_update"; null for
-  // every other op.
+  // "odml.rotated_linear", "moe", "odml.fused_sdpa_cache_update" or
+  // "float_head"; null for every other op.
   const char* kind = nullptr;
   // Null when IsTensorRtOpSupported takes the op, else a stable token that
   // says why not.

@@ -64,6 +64,7 @@
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/float_fused_attention.h"
+#include "litert/vendors/nvidia/compiler/float_head_chunks.h"
 #include "litert/vendors/nvidia/compiler/float_ring_fused_sdpa.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
@@ -152,7 +153,7 @@ size_t EnvSizeT(const char* name, size_t default_value) {
     return default_value;
   }
   char* end = nullptr;
-  const unsigned long parsed = std::strtoul(value, &end, 10);
+  const uint64_t parsed = std::strtoull(value, &end, 10);
   if (end == value || *end != '\0' || parsed == 0) {
     return default_value;
   }
@@ -4460,6 +4461,55 @@ Expected<bool> IsBatchMatmulSupported(const Op& op) {
   return true;
 }
 
+// A vocabulary head whose float weights exceed the byte cap
+// (float_head_chunks.h) runs in the engine as products over row ranges of its
+// weights, each a constant under the cap, when its result only leaves the
+// graph through the elementwise tail of a logits output. Any other float
+// product above the cap stays on the CPU, as every one did before. Set
+// LITERT_NVIDIA_TENSORRT_FLOAT_HEAD_CHUNKS=0 to keep such heads there too.
+bool FloatHeadChunksEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_FLOAT_HEAD_CHUNKS",
+                    /*default_value=*/true);
+}
+
+// Whether `op` is a FULLY_CONNECTED whose constant float weights exceed the
+// byte cap.
+bool HasFloatWeightsAboveCap(const Op& op) {
+  if (op.Code() != kLiteRtOpCodeTflFullyConnected || op.Inputs().size() < 2) {
+    return false;
+  }
+  const Tensor weights = op.Inputs()[1];
+  return IsFloatLike(weights.ElementType()) && weights.HasWeights() &&
+         weights.Weights().Bytes().size() >
+             MaxTensorRtFullyConnectedWeightBytes();
+}
+
+// The row ranges a float head above the cap is lowered in: FLOAT32 elements,
+// whatever type the ranges compute in, so that the partition function and the
+// builder plan alike.
+std::optional<std::vector<FloatHeadChunk>> PlanFloatHeadChunksOf(
+    const TerminalFloatHead& head) {
+  return PlanFloatHeadChunks(head.rows, head.columns, sizeof(float),
+                             MaxTensorRtFullyConnectedWeightBytes());
+}
+
+// Why a FULLY_CONNECTED with float weights above the cap is not lowered in
+// row ranges, or null when it is: the same answer when the partition function
+// asks and when the engine is built.
+const char* FloatHeadRejectReason(const Op& op) {
+  const TerminalFloatHeadMatch match = MatchTerminalFloatHead(op);
+  if (!match.head.has_value()) {
+    return match.reject_reason;
+  }
+  if (!PlanFloatHeadChunksOf(*match.head).has_value()) {
+    return kFloatHeadChunkPlan;
+  }
+  if (!FloatHeadChunksEnabled()) {
+    return kFloatHeadSwitchOff;
+  }
+  return nullptr;
+}
+
 Expected<bool> IsFullyConnectedSupported(const Op& op) {
   if (op.Inputs().size() < 2 || op.Inputs().size() > 3 ||
       op.Outputs().size() != 1) {
@@ -4505,10 +4555,10 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
   // The byte cap keeps large float heads on the CPU; quantized weights are
   // admitted whatever their size (Gemma 4 12B's INT4 head packs to 503 MB,
   // the 26B-A4B's dense projections are blockwise INT4): they run on the
-  // GEMV plugin from the shared weight store, not as TensorRT constants.
-  if (weights_float && op.Inputs()[1].HasWeights() &&
-      op.Inputs()[1].Weights().Bytes().size() >
-          MaxTensorRtFullyConnectedWeightBytes()) {
+  // GEMV plugin from the shared weight store, not as TensorRT constants. A
+  // terminal float head above the cap is lowered in row ranges under it
+  // (FloatHeadRejectReason).
+  if (HasFloatWeightsAboveCap(op) && FloatHeadRejectReason(op) != nullptr) {
     LogFullyConnectedReject(op, "float weights exceed configured byte cap");
     return false;
   }
@@ -7527,9 +7577,9 @@ class TensorRtGraphBuilder {
     return {};
   }
 
-  Expected<void> FinishFp32FullyConnectedLogits(const Op& op,
-                                                nvinfer1::ITensor* out,
-                                                Fp32LogitsPlan& plan) {
+  Expected<void> FinishFp32FullyConnectedLogits(
+      const Op& op, nvinfer1::ITensor* out, Fp32LogitsPlan& plan,
+      const char* producer_kind = "subbyte_gemv") {
     if (op.Inputs().size() == 3) {
       LITERT_ASSIGN_OR_RETURN(auto* bias, GetExactFp32Tensor(op.Inputs()[2]));
       if (bias == nullptr) {
@@ -7558,7 +7608,7 @@ class TensorRtGraphBuilder {
     if (!same_dims) {
       LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
     }
-    return FinishFp32LogitsPlan(op.ctx(), plan, out, "subbyte_gemv");
+    return FinishFp32LogitsPlan(op.ctx(), plan, out, producer_kind);
   }
 
   // The fully connected op behind a tensor through the elementwise tail
@@ -19772,6 +19822,133 @@ class TensorRtGraphBuilder {
     return FinishFullyConnected(op, out, compute_type);
   }
 
+  // Rows `chunk` of the FLOAT32 weights [., columns] whose bytes `weights`
+  // are (the model's, at no particular alignment) as a constant
+  // [rows, columns] of `type`.
+  Expected<nvinfer1::ITensor*> AddFloatHeadChunk(
+      absl::Span<const uint8_t> weights, const FloatHeadChunk& chunk,
+      uint64_t columns, nvinfer1::DataType type, const std::string& name) {
+    const size_t count = static_cast<size_t>(chunk.rows * columns);
+    const size_t first = static_cast<size_t>(chunk.first_row * columns);
+    if (first > weights.size() / sizeof(float) ||
+        count > weights.size() / sizeof(float) - first) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Float head rows are outside its weights");
+    }
+    const uint8_t* source = weights.data() + first * sizeof(float);
+    if (type == nvinfer1::DataType::kFLOAT) {
+      owned_weights_.emplace_back(count * sizeof(float));
+      std::memcpy(owned_weights_.back().data(), source, count * sizeof(float));
+    } else if (type == nvinfer1::DataType::kHALF ||
+               type == nvinfer1::DataType::kBF16) {
+      owned_weights_.emplace_back(count * sizeof(uint16_t));
+      uint8_t* target = owned_weights_.back().data();
+      for (size_t i = 0; i < count; ++i) {
+        float value = 0.0f;
+        std::memcpy(&value, source + i * sizeof(float), sizeof(float));
+        const uint16_t bits = type == nvinfer1::DataType::kHALF
+                                  ? Fp32ToFp16Bits(value)
+                                  : Fp32ToBf16Bits(value);
+        std::memcpy(target + i * sizeof(uint16_t), &bits, sizeof(uint16_t));
+      }
+    } else {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported type for the rows of a float head");
+    }
+    const nvinfer1::Weights constant{type, owned_weights_.back().data(),
+                                     static_cast<int64_t>(count)};
+    const nvinfer1::Dims dims{
+        2, {static_cast<int64_t>(chunk.rows), static_cast<int64_t>(columns)}};
+    auto* layer = network_->addConstant(dims, constant);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the rows of a float head");
+    }
+    LITERT_RETURN_IF_ERROR(RegisterRefitWeight(constant, name));
+    layer->getOutput(0)->setName(KeepName(UniqueName(name)));
+    return layer->getOutput(0);
+  }
+
+  // A terminal float head above the weight cap (FloatHeadRejectReason): one
+  // product per row range of its weights, each range a constant under the
+  // cap, joined along the last axis. With an FP32 logits plan the ranges stay
+  // FLOAT32 and the head and its tail compute in FP32, as the logits of the
+  // sub-byte heads do; otherwise the ranges are converted to the type the
+  // activations have.
+  Expected<void> LowerFloatHeadChunks(const Op& op) {
+    const TerminalFloatHeadMatch match = MatchTerminalFloatHead(op);
+    std::optional<std::vector<FloatHeadChunk>> chunks;
+    if (match.head.has_value()) {
+      chunks = PlanFloatHeadChunksOf(*match.head);
+    }
+    if (!chunks.has_value()) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Float head above the weight cap has no row ranges");
+    }
+    const auto plan = fp32_logits_plans_.find(op.Get());
+    const bool fp32_logits =
+        Fp16ActivationsEnabled() && plan != fp32_logits_plans_.end();
+    const nvinfer1::DataType compute_type =
+        fp32_logits || !Fp16ActivationsEnabled() || lowering_fp32_chain_
+            ? nvinfer1::DataType::kFLOAT
+            : ModeFloatType();
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, compute_type));
+    // The activations as [M, K], as for any other product.
+    const auto input_dims = input->getDimensions();
+    nvinfer1::ITensor* rows = input;
+    if (input_dims.nbDims != 2) {
+      nvinfer1::Dims flat{};
+      flat.nbDims = 2;
+      flat.d[0] = 1;
+      for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+        flat.d[0] *= input_dims.d[i];
+      }
+      flat.d[1] = input_dims.d[input_dims.nbDims - 1];
+      LITERT_ASSIGN_OR_RETURN(rows, ReshapeTensor(input, flat));
+    }
+    const Tensor weights = op.Inputs()[1];
+    std::vector<nvinfer1::ITensor*> parts;
+    parts.reserve(chunks->size());
+    for (const FloatHeadChunk& chunk : *chunks) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto* range,
+          AddFloatHeadChunk(weights.Weights().Bytes(), chunk,
+                            match.head->columns, compute_type,
+                            "float_head_" +
+                                std::to_string(weights.TensorIndex()) +
+                                "_rows_" + std::to_string(chunk.first_row)));
+      auto* layer = network_->addMatrixMultiply(
+          *rows, nvinfer1::MatrixOperation::kNONE, *range,
+          nvinfer1::MatrixOperation::kTRANSPOSE);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add a row range of a float head");
+      }
+      parts.push_back(layer->getOutput(0));
+    }
+    const size_t num_chunks = parts.size();
+    LITERT_ASSIGN_OR_RETURN(
+        auto* out,
+        ConcatTensors(std::move(parts), 1, "the row ranges of a float head"));
+    LITERT_ASSIGN_OR_RETURN(auto out_type, op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+    LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+    LITERT_LOG(
+        LITERT_INFO,
+        "NVIDIA TensorRT-RTX float head: tensor %u lowered in %zu "
+        "chunks (%s)",
+        weights.TensorIndex(), num_chunks,
+        compute_type == nvinfer1::DataType::kFLOAT
+            ? "fp32"
+            : (compute_type == nvinfer1::DataType::kBF16 ? "bf16" : "fp16"));
+    if (fp32_logits) {
+      return FinishFp32FullyConnectedLogits(op, out, plan->second,
+                                            "float_chunks");
+    }
+    return FinishFullyConnected(op, out, compute_type);
+  }
+
   Expected<void> LowerFullyConnected(const Op& op) {
     {
       // First, ahead of every CUDA plugin branch below.
@@ -19811,6 +19988,9 @@ class TensorRtGraphBuilder {
     if (auto fused = fused_gemv_outputs_.find(op.Get());
         fused != fused_gemv_outputs_.end()) {
       return FinishFullyConnected(op, fused->second, ModeFloatType());
+    }
+    if (HasFloatWeightsAboveCap(op)) {
+      return LowerFloatHeadChunks(op);
     }
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     // TensorRT reports a layer it rejects (operand types that do not match,
@@ -30653,6 +30833,14 @@ bool IsTensorRtOpSupported(const Op& op) {
 }
 
 TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
+  if (op.Code() == kLiteRtOpCodeTflFullyConnected) {
+    // A product with float weights above the byte cap: lowered in row ranges
+    // when it is a terminal head, else left to the CPU.
+    if (!HasFloatWeightsAboveCap(op)) {
+      return {};
+    }
+    return {kFloatHeadTrackedKind, FloatHeadRejectReason(op)};
+  }
   if (op.Code() == kLiteRtOpCodeShloComposite) {
     const std::string name = CompositeOpName(op);
     if (name == kFusedSdpaCompositeName) {

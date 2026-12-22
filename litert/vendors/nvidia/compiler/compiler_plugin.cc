@@ -97,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 85;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 86;
 
 enum class PartitionPolicy {
   kDefault,
@@ -620,7 +620,7 @@ size_t EnvSizeT(const char* name, size_t default_value) {
     return default_value;
   }
   char* end = nullptr;
-  const uint64_t parsed = std::strtoul(value, &end, 10);
+  const uint64_t parsed = std::strtoull(value, &end, 10);
   if (end == value || *end != '\0' || parsed == 0) {
     return default_value;
   }
@@ -917,6 +917,10 @@ std::string BuildCompilerSdkVersion() {
       // other forms instead of the CUDA attention plugin over caches kept in
       // place (float_fused_attention.h).
       "LITERT_NVIDIA_TENSORRT_FLOAT_FUSED_ATTENTION",
+      // =0: keep a terminal float head above the weight cap on the CPU
+      // instead of lowering it over row ranges of its weights
+      // (float_head_chunks.h).
+      "LITERT_NVIDIA_TENSORRT_FLOAT_HEAD_CHUNKS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1638,7 +1642,7 @@ size_t EnvSizeTAllowZero(const char* name, size_t default_value) {
     return default_value;
   }
   char* end = nullptr;
-  const uint64_t parsed = std::strtoul(value, &end, 10);
+  const uint64_t parsed = std::strtoull(value, &end, 10);
   if (end == value || *end != '\0') {
     return default_value;
   }
