@@ -174,6 +174,157 @@ TEST(SignatureCheckBufferTest, ABufferWithStridesReadsInItsTensorsOrder) {
   }
 }
 
+TEST(SignatureCheckBufferTest, ConvertsFloat32AndHalfBitsPortably) {
+  const auto float_bits = [](float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+  };
+  const auto from_bits = [](uint32_t bits) {
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+  };
+
+  // Exhaustive round-trip over all 65,536 IEEE binary16 bit patterns.
+  for (uint32_t raw = 0; raw <= 0xFFFFu; ++raw) {
+    const uint16_t half = static_cast<uint16_t>(raw);
+    const uint16_t exp = (half >> 10) & 0x1Fu;
+    const uint16_t frac = half & 0x3FFu;
+    const float f = HalfBitsToFloat(half);
+    if (exp == 31u && frac != 0u) {
+      EXPECT_TRUE(std::isnan(f)) << "half=" << half;
+      const uint16_t back = FloatToHalfBits(f);
+      EXPECT_EQ((back & 0x7C00u), 0x7C00u);
+      EXPECT_NE((back & 0x03FFu), 0u);
+      EXPECT_EQ((back & 0x8000u), (half & 0x8000u));
+    } else {
+      EXPECT_EQ(FloatToHalfBits(f), half) << "half=" << half;
+      if (exp == 31u) {
+        EXPECT_TRUE(std::isinf(f));
+        EXPECT_EQ(std::signbit(f), (half & 0x8000u) != 0u);
+      } else if (exp == 0u && frac == 0u) {
+        EXPECT_EQ(f, 0.0f);
+        EXPECT_EQ(std::signbit(f), (half & 0x8000u) != 0u);
+      } else if (exp == 0u) {
+        const float expected = std::ldexp(static_cast<float>(frac), -24);
+        EXPECT_EQ(f, (half & 0x8000u) != 0u ? -expected : expected);
+      }
+    }
+  }
+
+  // Signed zeros, subnormals, round-to-nearest-even ties, overflow, and NaN.
+  EXPECT_EQ(FloatToHalfBits(0.0f), 0x0000u);
+  EXPECT_EQ(FloatToHalfBits(-0.0f), 0x8000u);
+  EXPECT_EQ(float_bits(HalfBitsToFloat(0x0000u)), 0x00000000u);
+  EXPECT_EQ(float_bits(HalfBitsToFloat(0x8000u)), 0x80000000u);
+  EXPECT_EQ(FloatToHalfBits(-1.0f), 0xBC00u);
+  EXPECT_EQ(HalfBitsToFloat(0xBC00u), -1.0f);
+
+  // Underflow and subnormal boundary (2^-25 is exact halfway to 0x0001).
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1.0f, -25)), 0x0000u);  // tie to even 0
+  EXPECT_EQ(FloatToHalfBits(-std::ldexp(1.0f, -25)), 0x8000u);
+  EXPECT_EQ(FloatToHalfBits(std::nextafter(std::ldexp(1.0f, -25), 1.0f)),
+            0x0001u);
+  EXPECT_EQ(FloatToHalfBits(-std::nextafter(std::ldexp(1.0f, -25), 1.0f)),
+            0x8001u);
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(3.0f, -25)), 0x0002u);  // tie to even 2
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1.0f, -130)), 0x0000u);  // f32 subnormal
+  EXPECT_EQ(FloatToHalfBits(-std::ldexp(1.0f, -130)), 0x8000u);
+  // Largest subnormal rounding up into smallest normal (0x0400 = 2^-14).
+  EXPECT_EQ(FloatToHalfBits(std::ldexp(1023.5f, -24)), 0x0400u);
+  EXPECT_EQ(FloatToHalfBits(-std::ldexp(1023.5f, -24)), 0x8400u);
+
+  // Normal ties-to-even (1.0 + 0.5 ULP -> 1.0; 1.0 + 1.5 ULP -> 1.0 + 2 ULP).
+  EXPECT_EQ(FloatToHalfBits(1.0f + std::ldexp(1.0f, -11)), 0x3C00u);
+  EXPECT_EQ(FloatToHalfBits(1.0f + std::ldexp(3.0f, -11)), 0x3C02u);
+
+  // Max finite and overflow to signed infinity.
+  EXPECT_EQ(FloatToHalfBits(65504.0f), 0x7BFFu);
+  EXPECT_EQ(FloatToHalfBits(-65504.0f), 0xFBFFu);
+  EXPECT_EQ(FloatToHalfBits(65519.0f), 0x7BFFu);
+  EXPECT_EQ(FloatToHalfBits(65520.0f), 0x7C00u);
+  EXPECT_EQ(FloatToHalfBits(-65520.0f), 0xFC00u);
+  EXPECT_EQ(FloatToHalfBits(1.0e20f), 0x7C00u);
+  EXPECT_EQ(FloatToHalfBits(-1.0e20f), 0xFC00u);
+  EXPECT_EQ(FloatToHalfBits(std::numeric_limits<float>::infinity()), 0x7C00u);
+  EXPECT_EQ(FloatToHalfBits(-std::numeric_limits<float>::infinity()), 0xFC00u);
+
+  // NaN whose top payload bits are zero must still stay NaN (not infinity).
+  const uint16_t low_payload_nan = FloatToHalfBits(from_bits(0x7F800001u));
+  EXPECT_EQ(low_payload_nan & 0x7C00u, 0x7C00u);
+  EXPECT_NE(low_payload_nan & 0x03FFu, 0u);
+  const uint16_t neg_nan = FloatToHalfBits(from_bits(0xFF800001u));
+  EXPECT_EQ(neg_nan & 0xFC00u, 0xFC00u);
+  EXPECT_NE(neg_nan & 0x03FFu, 0u);
+}
+
+TEST(SignatureCheckBufferTest, PacksAndUnpacksHalfStoredFloat32DenseAndStrided) {
+  const auto strided_places = ElementPlaces(kCacheDims, kCacheStrides);
+  ASSERT_TRUE(strided_places);
+  ASSERT_EQ(strided_places->size(), static_cast<size_t>(kCacheCount));
+
+  std::vector<float> values(kCacheCount);
+  for (int i = 0; i < kCacheCount; ++i) {
+    // Mix negatives, zero, subnormal, and normals representable in FP16.
+    if (i == 0) {
+      values[i] = -0.0f;
+    } else if (i == 1) {
+      values[i] = std::ldexp(3.0f, -24);
+    } else if (i == 2) {
+      values[i] = -std::ldexp(7.0f, -24);
+    } else {
+      values[i] =
+          (i % 2 == 0 ? 1.0f : -1.0f) * (0.25f * static_cast<float>(i));
+    }
+  }
+  const std::string logical = Floats(values);
+
+  for (const bool strided : {false, true}) {
+    const std::vector<size_t>& places =
+        strided ? *strided_places : std::vector<size_t>();
+    std::vector<uint16_t> half_buf(kCacheCount, 0xDEADu);
+    ASSERT_TRUE(PackFloat32ToHalf(logical.data(), logical.size(), places,
+                                  half_buf.data(),
+                                  half_buf.size() * sizeof(uint16_t)))
+        << strided;
+    for (int head = 0; head < kCacheHeads; ++head) {
+      for (int depth = 0; depth < kCacheDepth; ++depth) {
+        for (int at = 0; at < kCacheLength; ++at) {
+          const size_t element =
+              static_cast<size_t>((head * kCacheDepth + depth) * kCacheLength +
+                                  at);
+          const size_t place =
+              strided
+                  ? static_cast<size_t>(
+                        (head * kCacheLength + at) * kCacheDepth + depth)
+                  : element;
+          EXPECT_EQ(half_buf[place], FloatToHalfBits(values[element]))
+              << strided;
+        }
+      }
+    }
+    auto unpacked = UnpackHalfToFloat32(
+        half_buf.data(), half_buf.size() * sizeof(uint16_t), places);
+    ASSERT_TRUE(unpacked) << strided;
+    EXPECT_EQ(*unpacked, logical) << strided;
+  }
+
+  // Invalid sizes, mismatched place counts, and out-of-range places fail.
+  std::vector<uint16_t> half_buf(kCacheCount, 0);
+  EXPECT_FALSE(PackFloat32ToHalf(logical.data(), logical.size() - 1, {},
+                                 half_buf.data(),
+                                 half_buf.size() * sizeof(uint16_t)));
+  EXPECT_FALSE(PackFloat32ToHalf(logical.data(), logical.size(), {},
+                                 half_buf.data(),
+                                 (half_buf.size() - 1) * sizeof(uint16_t)));
+  EXPECT_FALSE(PackFloat32ToHalf(logical.data(), logical.size(), {0, 1},
+                                 half_buf.data(),
+                                 half_buf.size() * sizeof(uint16_t)));
+  EXPECT_FALSE(UnpackHalfToFloat32(half_buf.data(), 3, {}));
+  EXPECT_FALSE(UnpackHalfToFloat32(half_buf.data(), 4, {0, 5}));
+}
+
 TEST(SignatureCheckCompareTest, FloatsCompareToTheTolerance) {
   const std::string ref = OneTensor("f_ref", "kv_cache_r_0", "float32", "[1,4]",
                                     1, Floats({1, -2, 4, 0}));

@@ -160,10 +160,29 @@ Expected<void> Run(const RunOptions& options);
 Expected<std::vector<size_t>> ElementPlaces(
     const std::vector<int32_t>& dims, const std::vector<uint32_t>& strides);
 
+// Portable IEEE-754 binary32 <-> binary16 conversion (round to nearest even;
+// preserves sign, subnormals, infinities, and NaNs).
+uint16_t FloatToHalfBits(float value);
+float HalfBitsToFloat(uint16_t half);
+
+// Unpacks IEEE binary16 values from `src` (`src_bytes` bytes, in buffer order,
+// permuted by `places` if non-empty so logical element i lives at `places[i]`)
+// into logical-order FLOAT32 bytes (`src_bytes * 2` bytes).
+Expected<std::string> UnpackHalfToFloat32(const void* src, size_t src_bytes,
+                                          const std::vector<size_t>& places);
+
+// Packs logical-order FLOAT32 bytes (`src_bytes` bytes) into IEEE binary16
+// values in `dst` (`src_bytes / 2` bytes), permuted by `places` if non-empty
+// so logical element i is written to `places[i]`.
+Expected<void> PackFloat32ToHalf(const void* src, size_t src_bytes,
+                                 const std::vector<size_t>& places, void* dst,
+                                 size_t dst_bytes);
+
 // The packed bytes of the tensor that `buffer` holds, in the order of the
 // tensor's shape whatever the buffer's (ElementPlaces), and the writing of
-// such bytes into it. An error for a buffer smaller than its tensor: a float
-// cache that its engine stores in 16 bits.
+// such bytes into it. A FLOAT32 tensor whose buffer holds half its packed
+// bytes (a cache that its engine stores in IEEE binary16) is converted between
+// FLOAT32 and binary16.
 Expected<std::string> ReadBuffer(TensorBuffer& buffer);
 Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data, size_t size);
 

@@ -139,22 +139,166 @@ Expected<size_t> ElementSize(size_t size, const std::vector<size_t>& places) {
   return size / places.size();
 }
 
-// The bytes of the tensor of `buffer`. A buffer that holds fewer is a float
-// cache that its engine keeps in 16 bits: what it holds is not the tensor.
-Expected<size_t> TensorSize(TensorBuffer& buffer) {
-  LITERT_ASSIGN_OR_RETURN(const size_t size, buffer.PackedSize());
+// Logical packed size and storage format of `buffer`. A FLOAT32 tensor whose
+// buffer holds half its packed bytes is a cache that its engine stores in IEEE
+// binary16.
+struct BufferStorage {
+  size_t packed = 0;
+  bool half_stored = false;
+};
+
+Expected<BufferStorage> StorageOf(TensorBuffer& buffer) {
+  LITERT_ASSIGN_OR_RETURN(const auto type, buffer.TensorType());
+  LITERT_ASSIGN_OR_RETURN(const size_t packed, buffer.PackedSize());
   LITERT_ASSIGN_OR_RETURN(const size_t held, buffer.Size());
-  if (held < size) {
-    return Invalid(absl::StrCat(
-        "the buffer holds ", held, " bytes of a tensor of ", size,
-        ": a cache that its engine stores in 16 bits "
-        "(LITERT_NVIDIA_TENSORRT_CACHE_STORAGE=native keeps the tensor's "
-        "type)"));
+  if (held >= packed) {
+    return BufferStorage{packed, /*half_stored=*/false};
   }
-  return size;
+  if (type.ElementType() == ElementType::Float32 &&
+      packed % sizeof(float) == 0 && held == packed / 2) {
+    return BufferStorage{packed, /*half_stored=*/true};
+  }
+  return Invalid(absl::StrCat("the buffer holds ", held, " bytes of a ",
+                              TypeName(type.ElementType()), " tensor of ",
+                              packed, " bytes"));
 }
 
 }  // namespace
+
+uint16_t FloatToHalfBits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+  const uint32_t exp = (bits >> 23) & 0xFFu;
+  const uint32_t frac = bits & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    if (frac == 0u) {
+      return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | 0x7E00u |
+                                 static_cast<uint16_t>(frac >> 13));
+  }
+  if (exp == 0u) {
+    return sign;
+  }
+  const int32_t h_exp = static_cast<int32_t>(exp) - 112;
+  if (h_exp <= 0) {
+    if (h_exp < -10) {
+      return sign;
+    }
+    const uint32_t mantissa = frac | 0x800000u;
+    const uint32_t shift = static_cast<uint32_t>(14 - h_exp);
+    uint32_t half = mantissa >> shift;
+    const uint32_t rest = mantissa & ((1u << shift) - 1u);
+    const uint32_t halfway = 1u << (shift - 1u);
+    if (rest > halfway || (rest == halfway && (half & 1u) != 0u)) {
+      ++half;
+    }
+    return static_cast<uint16_t>(sign | half);
+  }
+  if (h_exp >= 31) {
+    return static_cast<uint16_t>(sign | 0x7C00u);
+  }
+  uint32_t half = (static_cast<uint32_t>(h_exp) << 10) | (frac >> 13);
+  const uint32_t rest = frac & 0x1FFFu;
+  if (rest > 0x1000u || (rest == 0x1000u && (half & 1u) != 0u)) {
+    ++half;
+  }
+  return static_cast<uint16_t>(sign | half);
+}
+
+float HalfBitsToFloat(uint16_t half) {
+  const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
+  const uint32_t exp = (half >> 10) & 0x1Fu;
+  const uint32_t frac = half & 0x3FFu;
+  uint32_t bits = 0;
+  if (exp == 0u) {
+    if (frac == 0u) {
+      bits = sign;
+    } else {
+      uint32_t m = frac;
+      uint32_t e = 113u;
+      while ((m & 0x400u) == 0u) {
+        m <<= 1;
+        --e;
+      }
+      bits = sign | (e << 23) | ((m & 0x3FFu) << 13);
+    }
+  } else if (exp == 31u) {
+    bits = frac == 0u ? (sign | 0x7F800000u)
+                      : (sign | 0x7FC00000u | (frac << 13));
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (frac << 13);
+  }
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+Expected<std::string> UnpackHalfToFloat32(const void* src, size_t src_bytes,
+                                          const std::vector<size_t>& places) {
+  if (src_bytes % sizeof(uint16_t) != 0) {
+    return Invalid(absl::StrCat("half buffer of ", src_bytes,
+                                " bytes is not a whole number of halves"));
+  }
+  const size_t count = src_bytes / sizeof(uint16_t);
+  if (!places.empty() && places.size() != count) {
+    return Invalid(absl::StrCat("half buffer of ", count,
+                                " elements does not match ", places.size(),
+                                " places"));
+  }
+  if (count > 0 && src == nullptr) {
+    return Invalid("half buffer source is null");
+  }
+  std::string out(count * sizeof(float), '\0');
+  const char* in = static_cast<const char*>(src);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t place = places.empty() ? i : places[i];
+    if (place >= count) {
+      return Invalid("place index is past the end of the half buffer");
+    }
+    uint16_t half = 0;
+    std::memcpy(&half, in + place * sizeof(uint16_t), sizeof(half));
+    const float value = HalfBitsToFloat(half);
+    std::memcpy(&out[i * sizeof(float)], &value, sizeof(value));
+  }
+  return out;
+}
+
+Expected<void> PackFloat32ToHalf(const void* src, size_t src_bytes,
+                                 const std::vector<size_t>& places, void* dst,
+                                 size_t dst_bytes) {
+  if (src_bytes % sizeof(float) != 0) {
+    return Invalid(absl::StrCat("float32 input of ", src_bytes,
+                                " bytes is not a whole number of floats"));
+  }
+  const size_t count = src_bytes / sizeof(float);
+  if (dst_bytes != count * sizeof(uint16_t)) {
+    return Invalid(absl::StrCat("half buffer holds ", dst_bytes, " bytes, not ",
+                                count * sizeof(uint16_t)));
+  }
+  if (!places.empty() && places.size() != count) {
+    return Invalid(absl::StrCat("float32 input of ", count,
+                                " elements does not match ", places.size(),
+                                " places"));
+  }
+  if (count > 0 && (src == nullptr || dst == nullptr)) {
+    return Invalid("half pack buffer pointer is null");
+  }
+  const char* in = static_cast<const char*>(src);
+  char* out = static_cast<char*>(dst);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t place = places.empty() ? i : places[i];
+    if (place >= count) {
+      return Invalid("place index is past the end of the half buffer");
+    }
+    float value = 0.0f;
+    std::memcpy(&value, in + i * sizeof(float), sizeof(value));
+    const uint16_t half = FloatToHalfBits(value);
+    std::memcpy(out + place * sizeof(uint16_t), &half, sizeof(half));
+  }
+  return {};
+}
 
 Expected<std::vector<size_t>> ElementPlaces(
     const std::vector<int32_t>& dims, const std::vector<uint32_t>& strides) {
@@ -191,17 +335,21 @@ Expected<std::vector<size_t>> ElementPlaces(
 }
 
 Expected<std::string> ReadBuffer(TensorBuffer& buffer) {
-  LITERT_ASSIGN_OR_RETURN(const size_t size, TensorSize(buffer));
+  LITERT_ASSIGN_OR_RETURN(const BufferStorage storage, StorageOf(buffer));
   LITERT_ASSIGN_OR_RETURN(const auto places, Places(buffer));
   LITERT_ASSIGN_OR_RETURN(auto lock,
                           TensorBufferScopedLock::Create<const uint8_t>(
                               buffer, TensorBuffer::LockMode::kRead));
+  if (storage.half_stored) {
+    return UnpackHalfToFloat32(lock.second, storage.packed / 2, places);
+  }
   const char* held = reinterpret_cast<const char*>(lock.second);
   if (places.empty()) {
-    return std::string(held, size);
+    return std::string(held, storage.packed);
   }
-  LITERT_ASSIGN_OR_RETURN(const size_t element, ElementSize(size, places));
-  std::string bytes(size, '\0');
+  LITERT_ASSIGN_OR_RETURN(const size_t element,
+                          ElementSize(storage.packed, places));
+  std::string bytes(storage.packed, '\0');
   for (size_t i = 0; i < places.size(); ++i) {
     std::memcpy(&bytes[i * element], held + places[i] * element, element);
   }
@@ -210,15 +358,19 @@ Expected<std::string> ReadBuffer(TensorBuffer& buffer) {
 
 Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data,
                            size_t size) {
-  LITERT_ASSIGN_OR_RETURN(const size_t packed, TensorSize(buffer));
-  if (packed != size) {
-    return Invalid(
-        absl::StrCat("the buffer holds ", packed, " bytes, not ", size));
+  LITERT_ASSIGN_OR_RETURN(const BufferStorage storage, StorageOf(buffer));
+  if (storage.packed != size) {
+    return Invalid(absl::StrCat("the buffer holds ", storage.packed,
+                                " bytes, not ", size));
   }
   LITERT_ASSIGN_OR_RETURN(const auto places, Places(buffer));
   LITERT_ASSIGN_OR_RETURN(auto lock,
                           TensorBufferScopedLock::Create<uint8_t>(
                               buffer, TensorBuffer::LockMode::kWrite));
+  if (storage.half_stored) {
+    return PackFloat32ToHalf(data, size, places, lock.second,
+                             storage.packed / 2);
+  }
   if (places.empty()) {
     std::memcpy(lock.second, data, size);
     return {};
