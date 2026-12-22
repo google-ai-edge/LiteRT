@@ -103,11 +103,10 @@ class OctavQuantizeTest(parameterized.TestCase):
     self.assertEqual(zp.shape, (1,))
 
   def test_get_tensor_quant_params_sanity_tensorwise(self):
-    test_data = np.array([
-        [-1e5, 25, -50, 75, -100, 125],
-        [25, -30, 50, -75, 1e5, -125],
-        [50, -60, 70, -80, 90, -100],
-    ])
+    rng = np.random.default_rng(7)
+    test_data = rng.normal(0.0, 50.0, size=(3, 64)).astype(np.float32)
+    test_data[0, 0] = -400.0
+    test_data[1, 0] = 400.0
     tensor_config = qtyping.TensorQuantizationConfig(
         num_bits=4,
         symmetric=True,
@@ -142,11 +141,11 @@ class OctavQuantizeTest(parameterized.TestCase):
     # Test that the call generates quant params that are appropriately shaped,
     # have some clipping, and correct config values without checking the
     # actual values numerically.
-    test_data = np.array([
-        [-1e5, 25, -50, 75, -100, 125],
-        [25, -30, 50, -75, 1e5, -125],
-        [50, -60, 70, -80, 90, -100],
-    ])
+    rng = np.random.default_rng(11)
+    test_data = rng.normal(0.0, 50.0, size=(3, 64)).astype(np.float32)
+    test_data[0, 0] = -400.0
+    test_data[1, 0] = 400.0
+    test_data[2, 0] = 350.0
     tensor_config = qtyping.TensorQuantizationConfig(
         num_bits=4,
         symmetric=True,
@@ -183,7 +182,9 @@ class OctavQuantizeTest(parameterized.TestCase):
     # Test that the call generates quant params that are appropriately shaped,
     # have some clipping, and correct config values without checking the
     # actual values numerically.
-    test_data = np.random.randint(0, 1024, size=(32, 128))
+    rng = np.random.default_rng(666)
+    test_data = rng.normal(0.0, 200.0, size=(32, 128)).astype(np.float32)
+    test_data[:, 0] = 1500.0
     tensor_config = qtyping.TensorQuantizationConfig(
         num_bits=4,
         symmetric=True,
@@ -223,7 +224,7 @@ class OctavQuantizeTest(parameterized.TestCase):
           testcase_name="channelwise",
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           expected_quantized_dim=0,
-          expected_scale=[[6.0 / 17.0], [12.0 / 17.0]],
+          expected_scale=[[0.385], [0.89]],
           expected_q=[
               [-3, -1, 1, 3, -3, 3, -1, 1],
               [3, -3, 1, -1, 1, -1, 3, -3],
@@ -233,9 +234,9 @@ class OctavQuantizeTest(parameterized.TestCase):
           testcase_name="tensorwise",
           granularity=qtyping.QuantGranularity.TENSORWISE,
           expected_quantized_dim=None,
-          expected_scale=[[36.0 / 55.0]],
+          expected_scale=[[0.8625]],
           expected_q=[
-              [-3, -1, 1, 3, -1, 1, -1, 1],
+              [-1, -1, 1, 1, -1, 1, -1, 1],
               [3, -3, 1, -1, 1, -1, 3, -3],
           ],
       ),
@@ -301,7 +302,7 @@ class OctavQuantizeTest(parameterized.TestCase):
           testcase_name="int2_mid_riser",
           bits=2,
           mid_riser=True,
-          expected_guess=0.091690544,
+          expected_guess=0.05263158,
       ),
   )
   def test_guess_clipping_with_octav_step_scaling(
@@ -317,6 +318,7 @@ class OctavQuantizeTest(parameterized.TestCase):
         exponent_divisor=3.0,
         early_stop=False,
         mid_riser=mid_riser,
+        als_iterations=0,
     )
     np.testing.assert_allclose(guess, [expected_guess], rtol=1e-6, atol=1e-6)
 
@@ -391,7 +393,7 @@ class OctavQuantizeTest(parameterized.TestCase):
 
   def test_get_tensor_quant_params_int2_in_int4_blockwise(self):
     base_pattern = np.array(
-        [-1.5, -0.4, 0.4, 1.5, -0.9, 0.9, -0.1, 0.1], dtype=np.float32
+        [-1.5, -0.4, 0.4, 1.5, -1.0, 1.0, -0.1, 0.1], dtype=np.float32
     )
     blk_pos = np.tile(base_pattern, 4)
     blk_neg = -blk_pos
@@ -426,10 +428,10 @@ class OctavQuantizeTest(parameterized.TestCase):
     self.assertEqual(quant_params.scale.dtype, np.float32)
     np.testing.assert_array_equal(quant_params.zero_point, 0)
 
-    # Analytical clip_val / 4 = (6 / 17) * mult (clamped to 65280 for 2e5),
+    # Analytical ALS scale = 0.4 * mult (clamped to 65280 for 2e5),
     # single-rounded to bfloat16 -> float16 -> float32.
     expected_scale = np.array(
-        [[0.484375, 0.67578125], [0.75, 65280.0]], dtype=np.float32
+        [[0.546875, 0.765625], [0.8515625, 65280.0]], dtype=np.float32
     )
     np.testing.assert_array_equal(quant_params.scale, expected_scale)
     self.assertTrue(np.all(np.isfinite(quant_params.scale.astype(np.float16))))
@@ -475,9 +477,7 @@ class OctavQuantizeTest(parameterized.TestCase):
           tensor_quant_config=tensor_config,
           tensor_content=chunked_data,
       )
-    expected_two_scales = np.array(
-        [[6.0 / 17.0], [12.0 / 17.0]], dtype=np.float32
-    )
+    expected_two_scales = np.array([[0.385], [0.89]], dtype=np.float32)
     np.testing.assert_allclose(
         chunked_params.scale,
         np.tile(expected_two_scales, (3, 1)),
@@ -519,10 +519,13 @@ class OctavQuantizeTest(parameterized.TestCase):
   @parameterized.product(
       distribution=["gaussian", "laplace"],
       num_bits=[2, 4],
+      centered=[True, False],
   )
-  def test_continuous_weights_mid_tread_beats_legacy_and_min_max(
-      self, distribution: str, num_bits: int
+  def test_continuous_weights_als_beats_octav_only_and_min_max(
+      self, distribution: str, num_bits: int, centered: bool
   ):
+    if num_bits != 2 and centered:
+      self.skipTest("centered applies only to 2-bit quantization.")
     rng = np.random.default_rng(2026)
     channel_scales = rng.uniform(0.5, 1.5, size=(64, 1)).astype(np.float32)
     if distribution == "gaussian":
@@ -535,80 +538,90 @@ class OctavQuantizeTest(parameterized.TestCase):
         num_bits=num_bits,
         symmetric=True,
         granularity=qtyping.QuantGranularity.CHANNELWISE,
-        algorithm_params=({"centered": False} if num_bits == 2 else {}),
+        algorithm_params=({"centered": centered} if num_bits == 2 else {}),
     )
     fc_op_info = self._get_fc_op_info(tensor_config)
 
-    # True mid-tread OCTAV: M = 2^(B-1) - 1 (noise weight 1/12 for INT2,
-    # 1/588 for INT4).
-    mid_tread_params = octav.get_tensor_quant_params(
+    # Full OCTAV-initialized ALS.
+    als_params = octav.get_tensor_quant_params(
         op_info=fc_op_info,
         tensor_quant_config=tensor_config,
         tensor_content=weights,
     )
-    mid_tread_dequant = (
-        cast(np.ndarray, mid_tread_params.quantized_data)
-        * mid_tread_params.scale
-    )
+    zp_offset = np.float32(0.5) if centered else np.float32(0.0)
+    als_dequant = (
+        cast(np.ndarray, als_params.quantized_data).astype(np.float32)
+        + zp_offset
+    ) * als_params.scale
 
-    # Legacy OCTAV step scaling on the same mid-tread integer grid:
-    # M = 2^(B-1) (noise weight 1/48 for INT2, 1/768 for INT4).
+    # Continuous OCTAV initialization alone (als_iterations=0).
     orig_guess = octav._guess_clipping_with_octav  # pylint: disable=protected-access
     with mock.patch.object(
         octav,
         "_guess_clipping_with_octav",
         side_effect=lambda *args, **kwargs: orig_guess(
-            *args, **(kwargs | {"mid_riser": True})
+            *args, **(kwargs | {"als_iterations": 0})
         ),
     ):
-      legacy_params = octav.get_tensor_quant_params(
+      octav_only_params = octav.get_tensor_quant_params(
           op_info=fc_op_info,
           tensor_quant_config=tensor_config,
           tensor_content=weights,
       )
-    legacy_dequant = (
-        cast(np.ndarray, legacy_params.quantized_data) * legacy_params.scale
-    )
+    octav_only_dequant = (
+        cast(np.ndarray, octav_only_params.quantized_data).astype(np.float32)
+        + zp_offset
+    ) * octav_only_params.scale
 
-    # Naive min-max on the same mid-tread integer grid: scale = max|w| / M.
-    qmax = (1 << (num_bits - 1)) - 1
-    qmin = -(1 << (num_bits - 1))
-    min_max_scale = np.max(np.abs(weights), axis=1, keepdims=True) / np.float32(
-        qmax
-    )
-    min_max_dequant = (
-        np.clip(np.rint(weights / min_max_scale), qmin, qmax) * min_max_scale
-    )
+    # Naive min-max on the same grid.
+    if centered:
+      min_max_scale = np.max(np.abs(weights), axis=1, keepdims=True) / (
+          np.float32(1.5)
+      )
+      min_max_dequant = (
+          np.clip(np.rint(weights / min_max_scale - 0.5), -2.0, 1.0) + 0.5
+      ) * min_max_scale
+    else:
+      qmax = (1 << (num_bits - 1)) - 1
+      qmin = -(1 << (num_bits - 1))
+      min_max_scale = np.max(np.abs(weights), axis=1, keepdims=True) / (
+          np.float32(qmax)
+      )
+      min_max_dequant = (
+          np.clip(np.rint(weights / min_max_scale), qmin, qmax) * min_max_scale
+      )
 
     weights_f64 = weights.astype(np.float64)
-    mid_tread_mse = float(
-        np.mean((mid_tread_dequant.astype(np.float64) - weights_f64) ** 2)
+    als_mse = float(
+        np.mean((als_dequant.astype(np.float64) - weights_f64) ** 2)
     )
-    legacy_mse = float(
-        np.mean((legacy_dequant.astype(np.float64) - weights_f64) ** 2)
+    octav_only_mse = float(
+        np.mean((octav_only_dequant.astype(np.float64) - weights_f64) ** 2)
     )
     min_max_mse = float(
         np.mean((min_max_dequant.astype(np.float64) - weights_f64) ** 2)
     )
 
     logging.info(
-        "Continuous %s INT%d MSE: mid_tread=%.6e, legacy=%.6e, min_max=%.6e",
+        "Continuous %s INT%d (centered=%s) MSE: als=%.6e, octav_only=%.6e,"
+        " min_max=%.6e",
         distribution,
         num_bits,
-        mid_tread_mse,
-        legacy_mse,
+        centered,
+        als_mse,
+        octav_only_mse,
         min_max_mse,
     )
     self.assertLess(
-        mid_tread_mse,
-        legacy_mse,
-        f"Expected mid-tread MSE ({mid_tread_mse:.6e}) < legacy"
-        f" ({legacy_mse:.6e}) for {distribution} INT{num_bits}.",
+        als_mse,
+        octav_only_mse,
+        f"Expected ALS MSE ({als_mse:.6e}) < OCTAV-only ({octav_only_mse:.6e})"
+        f" for {distribution} INT{num_bits} (centered={centered}).",
     )
     self.assertLess(
-        legacy_mse,
+        octav_only_mse,
         min_max_mse,
-        f"Expected legacy MSE ({legacy_mse:.6e}) < min-max"
+        f"Expected OCTAV-only MSE ({octav_only_mse:.6e}) < min-max"
         f" ({min_max_mse:.6e}) for {distribution} INT{num_bits}.",
     )
 
@@ -618,7 +631,7 @@ class OctavQuantizeTest(parameterized.TestCase):
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           alg_params={},
           expected_quantized_dim=0,
-          expected_scale=[[12.0 / 17.0], [24.0 / 17.0]],
+          expected_scale=[[0.77], [1.78]],
           expected_zp=[[-0.5]],
           expected_zp_dtype=np.float32,
           expected_q=[
@@ -631,11 +644,11 @@ class OctavQuantizeTest(parameterized.TestCase):
           granularity=qtyping.QuantGranularity.TENSORWISE,
           alg_params={},
           expected_quantized_dim=None,
-          expected_scale=[[72.0 / 55.0]],
+          expected_scale=[[1.725]],
           expected_zp=[[-0.5]],
           expected_zp_dtype=np.float32,
           expected_q=[
-              [-2, -1, 0, 1, -1, 0, -1, 0],
+              [-1, -1, 0, 0, -1, 0, -1, 0],
               [1, -2, 0, -1, 0, -1, 1, -2],
           ],
       ),
@@ -644,7 +657,7 @@ class OctavQuantizeTest(parameterized.TestCase):
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           alg_params={"centered": False},
           expected_quantized_dim=0,
-          expected_scale=[[1.2], [33.0 / 13.0]],
+          expected_scale=[[1.2], [2.75]],
           expected_zp=[[0], [0]],
           expected_zp_dtype=np.int8,
           expected_q=[
@@ -776,6 +789,67 @@ class OctavQuantizeTest(parameterized.TestCase):
     ) * quant_params.scale[..., np.newaxis]
     mse = float(np.mean((dequant.reshape(weights.shape) - weights) ** 2))
     self.assertLess(mse, 0.13)
+
+  def test_centered_int2_reaches_lloyd_max_gaussian_and_exact_bimodal(self):
+    rng = np.random.default_rng(77)
+    gaussian = rng.normal(0.0, 1.0, size=(8, 4096)).astype(np.float32)
+    cfg = qtyping.TensorQuantizationConfig(
+        num_bits=2, granularity=qtyping.QuantGranularity.CHANNELWISE
+    )
+    qp = octav.get_tensor_quant_params(self._get_fc_op_info(cfg), cfg, gaussian)
+    # 4-level Gaussian Lloyd-Max optimal step is ~0.9957 (RelRMSE ~0.3447).
+    np.testing.assert_allclose(qp.scale, 0.9957, rtol=0.03)
+    dequant = (
+        cast(np.ndarray, qp.quantized_data).astype(np.float32) + 0.5
+    ) * qp.scale
+    rel_rmse = float(np.sqrt(np.mean((dequant - gaussian) ** 2)))
+    self.assertLess(rel_rmse, 0.348)
+
+    # Bimodal {-1, +1} must reconstruct exactly at +-1.5 * (2/3) = +-1.0
+    # without being capped at absmax / 2.0.
+    bimodal = np.array([[-1.0, 1.0, -1.0, 1.0]], dtype=np.float32)
+    qp_bi = octav.get_tensor_quant_params(
+        self._get_fc_op_info(cfg), cfg, bimodal
+    )
+    np.testing.assert_allclose(qp_bi.scale, [[2.0 / 3.0]], rtol=1e-6, atol=1e-6)
+    dequant_bi = (
+        cast(np.ndarray, qp_bi.quantized_data).astype(np.float32) + 0.5
+    ) * qp_bi.scale
+    np.testing.assert_allclose(dequant_bi, bimodal, rtol=1e-6, atol=1e-6)
+
+  def test_guess_clipping_chunked_matches_unchunked_bit_exact(self):
+    rng = np.random.default_rng(99)
+    data = rng.normal(0.0, 0.05, size=(12, 64)).astype(np.float32)
+    unchunked = octav._guess_clipping_with_octav(  # pylint: disable=protected-access
+        data, bits=4, axis=1
+    )
+    with mock.patch.object(octav, "_CHUNK_BYTES", 512):
+      chunked = octav._guess_clipping_with_octav(  # pylint: disable=protected-access
+          data, bits=4, axis=1
+      )
+    np.testing.assert_array_equal(chunked, unchunked)
+
+  def test_scale_invariance_tiny_and_extreme_outlier(self):
+    rng = np.random.default_rng(101)
+    base = rng.normal(0.0, 1.0, size=(4, 512)).astype(np.float32)
+    tiny = base * np.float32(1e-5)
+    g_base = octav._guess_clipping_with_octav(base, bits=4, axis=1)  # pylint: disable=protected-access
+    g_tiny = octav._guess_clipping_with_octav(tiny, bits=4, axis=1)  # pylint: disable=protected-access
+    np.testing.assert_allclose(g_tiny, g_base * np.float32(1e-5), rtol=1e-5)
+
+    # Extreme single outlier row: ALS must snap to near-optimal step rather
+    # than over-clipping the outlier under continuous uniform-noise OCTAV.
+    row = np.where(np.arange(1024) % 2 == 0, 1e-3, -1e-3).astype(np.float32)
+    row[0] = 100.0
+    cfg = qtyping.TensorQuantizationConfig(
+        num_bits=4, granularity=qtyping.QuantGranularity.CHANNELWISE
+    )
+    qp = octav.get_tensor_quant_params(
+        self._get_fc_op_info(cfg), cfg, row.reshape(1, -1)
+    )
+    dequant = cast(np.ndarray, qp.quantized_data).astype(np.float32) * qp.scale
+    mse = float(np.mean((dequant - row.reshape(1, -1)) ** 2))
+    self.assertLess(mse, 1e-4)
 
 
 if __name__ == "__main__":
