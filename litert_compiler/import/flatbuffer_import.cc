@@ -174,7 +174,8 @@ StatusOr<ArrayRef<uint8_t>> GetDataAtOffset(ArrayRef<uint8_t> file,
 StatusOr<ArrayRef<uint8_t>> GetBufferSlice(
     const std::vector<std::unique_ptr<tflite::BufferT>>& buffers,
     uint32_t buffer_index, ArrayRef<uint8_t> file) {
-  if (!IsValidIndex(buffer_index, buffers)) {
+  if (!IsValidIndex(buffer_index, buffers) ||
+      buffers[buffer_index] == nullptr) {
     return absl::InvalidArgumentError(
         absl::StrCat("Invalid buffer index: ", buffer_index));
   }
@@ -1004,7 +1005,7 @@ StatusOr<Operation*> BuildConstOp(
                                                       /*is_constant=*/true,
                                                       /*is_intermediate=*/false,
                                                       /*get_storage=*/true));
-  auto shaped_type = llvm::dyn_cast<mlir::RankedTensorType>(type);
+  auto shaped_type = mlir::dyn_cast<mlir::RankedTensorType>(type);
   if (!shaped_type) {
     return absl::InternalError("Constant doesn't have a shape");
   }
@@ -1016,13 +1017,25 @@ StatusOr<Operation*> BuildConstOp(
           "Blockwise quantized constants need access to the subgraph "
           "tensors");
     }
-    LITERT_COMPILER_ASSIGN_OR_RETURN(
-        value, tfl::ConvertIntBuffer(shaped_type, buffer));
+    if (!shaped_type.hasStaticShape()) {
+      return absl::InvalidArgumentError(
+          "Blockwise quantized constant must be statically shaped.");
+    }
     LITERT_COMPILER_ASSIGN_OR_RETURN(
         mlir::Type blockwise_type,
         tfl::GetBlockwiseQuantizedType(tensor, shaped_type.getShape(), builder,
-                                       value.getElementType(),
+                                       shaped_type.getElementType(),
                                        *subgraph_tensors, *get_tensor_buffer));
+    LITERT_COMPILER_ASSIGN_OR_RETURN(
+        size_t expected_bytes, tfl::GetCheckedTensorSizeInBytes(shaped_type));
+    if (buffer.size() != expected_bytes) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Blockwise quantized constant buffer size (",
+                       buffer.size(), " bytes) does not match expected size (",
+                       expected_bytes, " bytes)."));
+    }
+    LITERT_COMPILER_ASSIGN_OR_RETURN(
+        value, tfl::ConvertIntBuffer(shaped_type, buffer));
     auto op = tfl::QConstOp::create(
         builder, loc, mlir::TypeAttr::get(shaped_type.clone(blockwise_type)),
         value);
@@ -1951,7 +1964,8 @@ StatusOr<FuncOp> ConvertSubgraph(
           model, const_tensor, op_builder, const_loc, subgraph.tensors,
           get_tensor_buffer);
     } else if (use_external_constant) {
-      if (!IsValidIndex(const_tensor.buffer, buffers)) {
+      if (!IsValidIndex(const_tensor.buffer, buffers) ||
+          buffers[const_tensor.buffer] == nullptr) {
         auto err = absl::InvalidArgumentError(
             absl::StrCat("Invalid buffer index ", const_tensor.buffer,
                          " for tensor ", tensor_index));

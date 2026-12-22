@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1798,6 +1799,20 @@ uint32_t AddBuffer(tflite::ModelT& model, std::vector<uint8_t> data) {
   return idx;
 }
 
+struct BufferOffsetOverride {
+  uint64_t offset = 0;
+  uint64_t size = 0;
+};
+
+uint32_t AddOffsetBuffer(tflite::ModelT& model, BufferOffsetOverride range) {
+  const uint32_t idx = static_cast<uint32_t>(model.buffers.size());
+  auto buf = std::make_unique<tflite::BufferT>();
+  buf->offset = range.offset;
+  buf->size = range.size;
+  model.buffers.push_back(std::move(buf));
+  return idx;
+}
+
 std::unique_ptr<tflite::OperatorCodeT> MakeOpCode(
     tflite::BuiltinOperator code, int32_t version = 1,
     std::string custom_code = "") {
@@ -1852,11 +1867,14 @@ struct BlockwiseConstModelSpec {
   std::vector<int32_t> weight_shape;
   std::vector<int32_t> weight_shape_signature;
   tflite::TensorType weight_type = tflite::TensorType_INT4;
+  std::optional<std::vector<uint8_t>> weight_buffer_override;
   std::vector<int32_t> scales_shape;
   std::vector<float> scales_values;
+  std::optional<BufferOffsetOverride> scales_buffer_offset;
   std::vector<int32_t> zero_points_shape;
   std::vector<int32_t> zero_points_values;
   int32_t block_size = 64;
+  std::vector<int32_t> block_shape;
   bool is_variable = false;
   bool is_sparse = false;
   bool add_stale_affine_params = false;
@@ -1892,10 +1910,14 @@ std::string BuildBlockwiseConstModel(const BlockwiseConstModelSpec& spec) {
 
   const int32_t scales_tensor_idx =
       static_cast<int32_t>(subgraph->tensors.size());
-  subgraph->tensors.push_back(MakeTensor(
-      "weight_scales", tflite::TensorType_FLOAT16, spec.scales_shape,
-      AddBuffer(model, EncodeFloat16(ResolveScalesValues(
-                           spec.scales_shape, spec.scales_values)))));
+  const uint32_t scales_buffer_idx =
+      spec.scales_buffer_offset.has_value()
+          ? AddOffsetBuffer(model, *spec.scales_buffer_offset)
+          : AddBuffer(model, EncodeFloat16(ResolveScalesValues(
+                                 spec.scales_shape, spec.scales_values)));
+  subgraph->tensors.push_back(MakeTensor("weight_scales",
+                                         tflite::TensorType_FLOAT16,
+                                         spec.scales_shape, scales_buffer_idx));
 
   int32_t zero_points_tensor_idx = -1;
   if (!spec.zero_points_shape.empty()) {
@@ -1908,7 +1930,9 @@ std::string BuildBlockwiseConstModel(const BlockwiseConstModelSpec& spec) {
   const int32_t weight_tensor_idx =
       static_cast<int32_t>(subgraph->tensors.size());
   uint32_t weight_buffer_idx = 0;
-  if (!spec.is_variable && !spec.use_external_buffer) {
+  if (spec.weight_buffer_override.has_value()) {
+    weight_buffer_idx = AddBuffer(model, *spec.weight_buffer_override);
+  } else if (!spec.is_variable && !spec.use_external_buffer) {
     weight_buffer_idx = AddBuffer(
         model, MakeFilledIntBuffer(spec.weight_type, effective_weight_shape));
   }
@@ -1935,7 +1959,7 @@ std::string BuildBlockwiseConstModel(const BlockwiseConstModelSpec& spec) {
   }
   weight->quantization = MakeBlockwiseQuant(
       scales_tensor_idx, zero_points_tensor_idx, spec.block_size,
-      /*block_shape=*/{}, spec.add_stale_affine_params);
+      spec.block_shape, spec.add_stale_affine_params);
   subgraph->tensors.push_back(std::move(weight));
 
   if (spec.direct_subgraph_output) {
@@ -2442,6 +2466,42 @@ INSTANTIATE_TEST_SUITE_P(
                      .scales_shape = {2, 2},
                      .block_size = 64},
             .expected_error = "scales rank (2) must match tensor rank (3)",
+        },
+        BlockwiseRejectCase{
+            .name = "V1DynamicConstantShapeSignature",
+            .spec = {.weight_shape = {1, 128},
+                     .weight_shape_signature = {1, -1},
+                     .scales_shape = {1, 2},
+                     .block_size = 64},
+            .expected_error = "must be statically shaped",
+        },
+        BlockwiseRejectCase{
+            .name = "V2DynamicConstantShapeSignature",
+            .spec = {.weight_shape = {1, 128},
+                     .weight_shape_signature = {1, -1},
+                     .scales_shape = {1, 2},
+                     .block_size = 0,
+                     .block_shape = {1, 64}},
+            .expected_error = "must be statically shaped",
+        },
+        BlockwiseRejectCase{
+            .name = "ConstantBufferSizeMismatch",
+            .spec = {.weight_shape = {2, 128},
+                     .weight_buffer_override = std::vector<uint8_t>(10, 0x11),
+                     .scales_shape = {2, 2},
+                     .block_size = 64},
+            .expected_error =
+                "constant buffer size (10 bytes) does not match expected size "
+                "(128 bytes)",
+        },
+        BlockwiseRejectCase{
+            .name = "OutOfBoundsScalesBufferOffset",
+            .spec = {.weight_shape = {2, 128},
+                     .scales_shape = {2, 2},
+                     .scales_buffer_offset = BufferOffsetOverride{
+                         .offset = 1000000, .size = 8},
+                     .block_size = 64},
+            .expected_error = "out of the model bounds",
         }),
     [](const ::testing::TestParamInfo<BlockwiseRejectCase>& info) {
       return info.param.name;
