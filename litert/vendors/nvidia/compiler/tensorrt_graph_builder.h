@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/vendors/nvidia/bytecode.h"
@@ -113,6 +114,18 @@ struct TensorRtBuildResult {
 bool TensorRtSharedWeightsEnabled();
 
 bool IsTensorRtOpSupported(const litert::compiler::Op& op);
+
+// A matched plain-op factorized MLP in a subgraph: `members` holds every op
+// the region matcher requires in the same compiled engine, and `products`
+// holds the six centered INT2 FULLY_CONNECTED / BATCH_MATMUL ops that have no
+// standalone lowering.
+struct TensorRtFactorizedMlpGroup {
+  std::vector<LiteRtOp> members;
+  std::vector<LiteRtOp> products;
+};
+
+std::vector<TensorRtFactorizedMlpGroup> CollectFactorizedMlpProductGroups(
+    const litert::compiler::Subgraph& subgraph);
 
 // An op of a kind the compile log counts per signature (tracked_ops_log.h):
 // the odml.rotated_linear composite, the "moe" custom op, the

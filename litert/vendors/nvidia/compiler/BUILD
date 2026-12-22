@@ -1191,6 +1191,49 @@ cc_test(
     ],
 )
 
+# Pure-host contract for carved (odml.factorized_mlp) and exported
+# (odml.blocked_ffw, odml.block_ffw) factorized-MLP composites, without
+# TensorRT or CUDA.
+cc_library(
+    name = "factorized_mlp_form",
+    hdrs = ["factorized_mlp_form.h"],
+    deps = [
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "factorized_mlp_form_test",
+    srcs = ["factorized_mlp_form_test.cc"],
+    deps = [
+        ":factorized_mlp_form",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+# Pure-host island-split check for matched op groups (such as plain-op
+# factorized MLPs) whose products have no standalone lowering, without TensorRT
+# or CUDA.
+cc_library(
+    name = "product_groups",
+    hdrs = ["product_groups.h"],
+    deps = [
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "product_groups_test",
+    srcs = ["product_groups_test.cc"],
+    deps = [
+        ":product_groups",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Plans rewriting batched-LHS group BATCH_MATMULs as a single 3-D batched
 # product without broadcasting group weights, without TensorRT.
 cc_library(
@@ -2153,6 +2196,7 @@ cc_library(
         ":decode_attention_plugin",
         ":diffusion_lowering",
         ":element_scatter",
+        ":factorized_mlp_form",
         ":float_fused_attention",
         ":float_head_chunks",
         ":float_ring_fused_sdpa",
@@ -2618,6 +2662,7 @@ litert_dynamic_lib(
         ":decomposition_source",
         ":diffusion_lowering",
         ":partition_filter",
+        ":product_groups",
         ":qsa_position_preamble",
         ":region_source",
         ":shared_kv_heads_match",

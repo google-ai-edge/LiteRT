@@ -63,6 +63,7 @@
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/partition_filter.h"
+#include "litert/vendors/nvidia/compiler/product_groups.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/region_source.h"
 #include "litert/vendors/nvidia/compiler/shared_kv_heads_match.h"
@@ -100,7 +101,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 92;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 93;
 
 enum class PartitionPolicy {
   kDefault,
@@ -2002,6 +2003,87 @@ std::vector<OpWithPartitionIndex> KeepSharedStatesTogether(
   }
 }
 
+// Takes out of `candidate_ops` the six centered INT2 products of any matched
+// plain-op factorized MLP whose members the selection does not hold in one
+// island (product_groups.h, SplitGroups), leaving the other ops eligible. An
+// engine compiles one island alone, so a split MLP would fail to match
+// `FindQuantRegions` and leave its plain INT2 products without a lowering.
+// Repeated until no factorized MLP is split: dropping products splits islands
+// and may cause `KeepSharedStatesTogether` / `FilterSmallPartitions` to split
+// another group.
+std::vector<OpWithPartitionIndex> KeepFactorizedMlpGroupsTogether(
+    const LiteRtCompilerContext* ctx, const litert::compiler::Subgraph& graph,
+    LiteRtSubgraph subgraph, PartitionPolicy policy,
+    std::vector<OpWithPartitionIndex>& candidate_ops,
+    std::vector<OpWithPartitionIndex> selected) {
+  const auto raw_groups =
+      litert::nvidia::CollectFactorizedMlpProductGroups(graph);
+  if (raw_groups.empty()) {
+    return selected;
+  }
+  const auto ops = graph.Ops();
+  std::unordered_map<LiteRtOp, int> op_index;
+  op_index.reserve(ops.size());
+  for (size_t i = 0; i < ops.size(); ++i) {
+    op_index[ops[i].Get()] = static_cast<int>(i);
+  }
+  std::vector<litert::nvidia::ProductGroup> groups;
+  groups.reserve(raw_groups.size());
+  for (const auto& raw : raw_groups) {
+    litert::nvidia::ProductGroup group;
+    group.members.reserve(raw.members.size());
+    for (const LiteRtOp op : raw.members) {
+      const auto it = op_index.find(op);
+      group.members.push_back(it != op_index.end() ? it->second : -1);
+    }
+    group.products.reserve(raw.products.size());
+    for (const LiteRtOp op : raw.products) {
+      const auto it = op_index.find(op);
+      group.products.push_back(it != op_index.end() ? it->second : -1);
+    }
+    groups.push_back(std::move(group));
+  }
+  for (;;) {
+    std::vector<int> island_of(ops.size(), -1);
+    const auto islands = GroupIslands(selected, graph);
+    for (size_t i = 0; i < islands.size(); ++i) {
+      for (const LiteRtOp op : islands[i]) {
+        const auto it = op_index.find(op);
+        if (it != op_index.end()) {
+          island_of[it->second] = static_cast<int>(i);
+        }
+      }
+    }
+    const std::vector<size_t> split =
+        litert::nvidia::SplitGroups(groups, island_of);
+    if (split.empty()) {
+      return selected;
+    }
+    std::unordered_set<LiteRtOp> leaving;
+    for (const size_t group_idx : split) {
+      const auto& raw = raw_groups[group_idx];
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: the %zu centered INT2 products of a "
+                 "factorized MLP stay on the CPU: its %zu ops are not all in "
+                 "one engine",
+                 raw.products.size(), raw.members.size());
+      leaving.insert(raw.products.begin(), raw.products.end());
+    }
+    const size_t before = candidate_ops.size();
+    candidate_ops.erase(
+        std::remove_if(candidate_ops.begin(), candidate_ops.end(),
+                       [&](const OpWithPartitionIndex& op) {
+                         return leaving.count(op.first) != 0;
+                       }),
+        candidate_ops.end());
+    if (candidate_ops.size() == before) {
+      return selected;
+    }
+    selected =
+        KeepSharedStatesTogether(ctx, graph, subgraph, policy, candidate_ops);
+  }
+}
+
 // An op of a kind the compile log counts per signature (tracked_ops_log.h)
 // and why the partition function's scan left it out, null if it did not.
 struct TrackedOpFate {
@@ -2563,6 +2645,9 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   candidate_ops = KeepIntegerChainsOnCpu(graph, candidate_ops);
   auto filtered_ops = KeepSharedStatesTogether(compiler_plugin->ctx, graph,
                                                subgraph, policy, candidate_ops);
+  filtered_ops = KeepFactorizedMlpGroupsTogether(
+      compiler_plugin->ctx, graph, subgraph, policy, candidate_ops,
+      std::move(filtered_ops));
   LogTrackedOps(graph,
                 ++compiler_plugin->partition_passes[std::string(graph.Name())],
                 tracked_ops, filtered_ops);

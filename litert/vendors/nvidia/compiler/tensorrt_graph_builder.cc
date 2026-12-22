@@ -65,6 +65,7 @@
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/element_scatter.h"
+#include "litert/vendors/nvidia/compiler/factorized_mlp_form.h"
 #include "litert/vendors/nvidia/compiler/float_fused_attention.h"
 #include "litert/vendors/nvidia/compiler/float_head_chunks.h"
 #include "litert/vendors/nvidia/compiler/float_ring_fused_sdpa.h"
@@ -3697,9 +3698,11 @@ bool IsSymmetricInt8(const Tensor& tensor) {
 }
 
 // The FP32 scales of centered INT2 weights, one per output of the product:
-// INT2 values with blockwise quantization whose scale and zero point tensors
-// have the weights' dims with 1 at `input_axis` (a scale per output, shared
-// by its inputs), every zero point -0.5: a weight is scale * (q + 0.5).
+// INT2 values with blockwise quantization whose scale tensor has the weights'
+// dims with 1 at `input_axis` (a scale per output, shared by its inputs), and
+// whose FP32 zero-point tensor has either those same per-output dims or
+// one-element `[1] * rank` dims, with every zero point -0.5: a weight is
+// scale * (q + 0.5).
 std::optional<std::vector<float>> CenteredInt2Scales(const Tensor& weights,
                                                      size_t input_axis) {
   if (weights.ElementType() != litert::ElementType::Int2 ||
@@ -3709,7 +3712,8 @@ std::optional<std::vector<float>> CenteredInt2Scales(const Tensor& weights,
   }
   const auto q = weights.BlockWiseQuantization();
   const auto type = weights.RankedTensorType();
-  if (q.scales == nullptr || q.zero_points == nullptr || !type) {
+  if (q.scales == nullptr || q.zero_points == nullptr || !type ||
+      type->Layout().HasStrides()) {
     return std::nullopt;
   }
   const auto dims = type->Layout().Dimensions();
@@ -3718,42 +3722,50 @@ std::optional<std::vector<float>> CenteredInt2Scales(const Tensor& weights,
   }
   size_t elements = 1;
   size_t outputs = 1;
+  std::vector<int64_t> weight_dims(dims.size());
   for (size_t d = 0; d < dims.size(); ++d) {
     if (dims[d] <= 0) return std::nullopt;
+    weight_dims[d] = dims[d];
     elements *= dims[d];
     if (d != input_axis) outputs *= dims[d];
   }
   if (weights.Weights().Bytes().size() != (elements + 3) / 4) {
     return std::nullopt;
   }
-  const auto read = [&](LiteRtTensor raw) -> std::optional<std::vector<float>> {
-    const Tensor tensor(weights.Context(), raw);
-    const auto tensor_type = tensor.RankedTensorType();
-    if (!tensor_type || tensor.ElementType() != litert::ElementType::Float32 ||
-        !tensor.HasWeights()) {
+  {
+    const Tensor zp_tensor(weights.Context(), q.zero_points);
+    const auto zp_type = zp_tensor.RankedTensorType();
+    if (!zp_type || zp_type->Layout().HasStrides() ||
+        zp_tensor.ElementType() != litert::ElementType::Float32 ||
+        !zp_tensor.HasWeights()) {
       return std::nullopt;
     }
-    const auto tensor_dims = tensor_type->Layout().Dimensions();
-    if (tensor_dims.size() != dims.size()) return std::nullopt;
-    for (size_t d = 0; d < dims.size(); ++d) {
-      if (tensor_dims[d] != (d == input_axis ? 1 : dims[d])) {
-        return std::nullopt;
-      }
+    const auto zp_raw_dims = zp_type->Layout().Dimensions();
+    const std::vector<int64_t> zp_dims(zp_raw_dims.begin(), zp_raw_dims.end());
+    if (!IsCenteredInt2ZeroPoints(weight_dims, input_axis, zp_dims,
+                                  zp_tensor.Weights().Bytes())) {
+      return std::nullopt;
     }
-    const auto bytes = tensor.Weights().Bytes();
-    if (bytes.size() != outputs * sizeof(float)) return std::nullopt;
-    std::vector<float> values(outputs);
-    std::memcpy(values.data(), bytes.data(), bytes.size());
-    return values;
-  };
-  const auto zero_points = read(q.zero_points);
-  if (!zero_points) return std::nullopt;
-  for (const float zero_point : *zero_points) {
-    if (zero_point != -0.5f) return std::nullopt;
   }
-  auto scales = read(q.scales);
-  if (!scales) return std::nullopt;
-  for (const float scale : *scales) {
+  const Tensor scale_tensor(weights.Context(), q.scales);
+  const auto scale_type = scale_tensor.RankedTensorType();
+  if (!scale_type || scale_type->Layout().HasStrides() ||
+      scale_tensor.ElementType() != litert::ElementType::Float32 ||
+      !scale_tensor.HasWeights()) {
+    return std::nullopt;
+  }
+  const auto scale_dims = scale_type->Layout().Dimensions();
+  if (scale_dims.size() != dims.size()) return std::nullopt;
+  for (size_t d = 0; d < dims.size(); ++d) {
+    if (scale_dims[d] != (d == input_axis ? 1 : dims[d])) {
+      return std::nullopt;
+    }
+  }
+  const auto scale_bytes = scale_tensor.Weights().Bytes();
+  if (scale_bytes.size() != outputs * sizeof(float)) return std::nullopt;
+  std::vector<float> scales(outputs);
+  std::memcpy(scales.data(), scale_bytes.data(), scale_bytes.size());
+  for (const float scale : scales) {
     if (!(scale > 0.0f) || !std::isfinite(scale)) return std::nullopt;
   }
   return scales;
@@ -4036,46 +4048,86 @@ std::optional<SharedKvHeads> SharedKvHeadsOf(const Op& rope,
 // attributes carry the INT8 scales of x and of the stages' results in order
 // (QuantFactorizedMlp::scales). The weights are up-1 a and b, up-2, down-1 and
 // down-2 a and b.
+//
+// A model exported with the composite carries the same op under
+// odml.blocked_ffw or odml.block_ffw with per-stage input/output scale
+// attributes (factorized_mlp_form.h) and rank-3 block weights.
 struct QuantFactorizedMlpComposite {
   float scales[6] = {};
 };
 
-std::optional<QuantFactorizedMlpComposite> ParseQuantFactorizedMlpComposite(
-    const Op& op) {
-  if (!QuantProductsEnabled() || op.Code() != kLiteRtOpCodeShloComposite ||
-      CompositeOpName(op) != "odml.factorized_mlp" || op.Inputs().size() != 7 ||
-      op.Outputs().size() != 1 || op.Inputs()[0].HasWeights() ||
-      op.Inputs()[0].ElementType() != litert::ElementType::Float16 ||
-      op.Outputs()[0].ElementType() != litert::ElementType::Float16) {
-    return std::nullopt;
+const char* ParseQuantFactorizedMlpCompositeReason(
+    const Op& op, QuantFactorizedMlpComposite* parsed) {
+  if (op.Code() != kLiteRtOpCodeShloComposite) {
+    return "operands";
   }
-  for (int i = 1; i <= 6; ++i) {
-    const auto type = op.Inputs()[i].RankedTensorType();
-    if (!type) return std::nullopt;
-    const size_t rank = type->Layout().Rank();
-    const bool blocks = i == 3 || i == 4;
-    if ((blocks ? rank < 3 : rank != 2) ||
-        !CenteredInt2Scales(op.Inputs()[i], blocks ? rank - 2 : 1)) {
-      return std::nullopt;
+  const FactorizedMlpForm form = FactorizedMlpFormOf(CompositeOpName(op));
+  if (form == FactorizedMlpForm::kNone) {
+    return "operands";
+  }
+  if (!QuantProductsEnabled()) {
+    return "switch_off";
+  }
+  const auto inputs = op.Inputs();
+  const auto outputs = op.Outputs();
+  FactorizedMlpOperandFacts facts;
+  facts.num_inputs = inputs.size();
+  facts.num_outputs = outputs.size();
+  if (!inputs.empty()) {
+    facts.x_constant = inputs[0].HasWeights();
+    facts.x_is_float16 =
+        inputs[0].ElementType() == litert::ElementType::Float16;
+    if (const auto x_type = inputs[0].RankedTensorType();
+        x_type.HasValue() && !x_type->Layout().HasStrides()) {
+      const auto dims = x_type->Layout().Dimensions();
+      facts.x_dims.assign(dims.begin(), dims.end());
     }
   }
+  if (!outputs.empty()) {
+    facts.out_is_float16 =
+        outputs[0].ElementType() == litert::ElementType::Float16;
+    if (const auto out_type = outputs[0].RankedTensorType();
+        out_type.HasValue() && !out_type->Layout().HasStrides()) {
+      const auto dims = out_type->Layout().Dimensions();
+      facts.out_dims.assign(dims.begin(), dims.end());
+    }
+  }
+  if (inputs.size() == 7) {
+    for (int i = 0; i < 6; ++i) {
+      const Tensor weight = inputs[1 + i];
+      const auto type = weight.RankedTensorType();
+      if (!type.HasValue() || type->Layout().HasStrides()) {
+        continue;
+      }
+      const auto dims = type->Layout().Dimensions();
+      facts.weight_dims[i].assign(dims.begin(), dims.end());
+      const size_t rank = dims.size();
+      const bool blocks = (i == 2 || i == 3);
+      if (blocks ? rank >= 3 : rank == 2) {
+        facts.weight_centered_int2[i] =
+            CenteredInt2Scales(weight, blocks ? rank - 2 : 1).has_value();
+      }
+    }
+  }
+  if (const char* reason = FactorizedMlpOperandReason(facts);
+      reason != nullptr) {
+    return reason;
+  }
   CompositeOptions options;
-  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
-      !options.attributes_map.has_value()) {
-    return std::nullopt;
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk) {
+    return "attrs_malformed";
   }
-  auto& attributes = options.attributes_map.value();
-  constexpr const char* kScales[6] = {"scale_in",  "scale_up1",   "scale_up2",
-                                      "scale_act", "scale_down1", "scale_out"};
+  if (!options.attributes_map.has_value()) {
+    return "attrs_missing";
+  }
+  return ParseFactorizedMlpAttributes(form, *options.attributes_map,
+                                      parsed->scales);
+}
+
+std::optional<QuantFactorizedMlpComposite> ParseQuantFactorizedMlpComposite(
+    const Op& op) {
   QuantFactorizedMlpComposite parsed;
-  for (int i = 0; i < 6; ++i) {
-    if (attributes[kScales[i]].IsNull()) return std::nullopt;
-    parsed.scales[i] = attributes[kScales[i]].AsFloat();
-    if (!(parsed.scales[i] > 0.0f)) return std::nullopt;
-  }
-  // The kernels' table between the middle stages is the SiLU.
-  if (!attributes["activation"].IsNull() &&
-      std::strcmp(attributes["activation"].AsString().c_str(), "silu") != 0) {
+  if (ParseQuantFactorizedMlpCompositeReason(op, &parsed) != nullptr) {
     return std::nullopt;
   }
   return parsed;
@@ -4206,7 +4258,7 @@ Expected<bool> IsCompositeSupported(const Op& op) {
     }
     return false;
   }
-  if (name == "odml.factorized_mlp") {
+  if (FactorizedMlpFormOf(name) != FactorizedMlpForm::kNone) {
     return ParseQuantFactorizedMlpComposite(op).has_value();
   }
   if (name == "odml.short_conv_step") {
@@ -4477,13 +4529,18 @@ bool IsOneHotTableLookupProduct(const Op& op) {
   return product && product->Get() == op.Get();
 }
 
+// Whether a centered INT2 FULLY_CONNECTED or BATCH_MATMUL belongs to a plain-op
+// factorized MLP that `FindQuantRegions` will lower.
+bool IsFactorizedMlpProduct(const Op& op);
+
 Expected<bool> IsBatchMatmulSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
   }
-  // INT8 rows times centered INT2 weights: a product of the quant plugin.
+  // INT8 rows times centered INT2 weights: lowered only as a product of a
+  // matched factorized MLP (FindQuantRegions).
   if (IsQuantBatchMatmul(op)) {
-    return true;
+    return IsFactorizedMlpProduct(op);
   }
   if (IsOneHotTableLookupProduct(op)) {
     return true;
@@ -4641,11 +4698,13 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
     return false;
   }
   // Centered INT2 weights run on the quant plugin (FindQuantRegions), from
-  // INT8 activations or, for the vocabulary head, FLOAT16 ones.
+  // INT8 activations inside a matched factorized MLP or, for the vocabulary
+  // head, FLOAT16 ones.
   if (op.Inputs()[1].ElementType() == litert::ElementType::Int2 &&
       op.Inputs()[1].QTypeId() == kLiteRtQuantizationBlockWise) {
     const bool quant =
-        IsQuantFullyConnected(op) || IsQuantLogitsFullyConnected(op);
+        (IsQuantFullyConnected(op) && IsFactorizedMlpProduct(op)) ||
+        IsQuantLogitsFullyConnected(op);
     if (!quant) {
       LogFullyConnectedReject(
           op, "blockwise INT2 weights are not a quant plugin product");
@@ -6355,6 +6414,187 @@ nvinfer1::Permutation MakePermutation(std::initializer_list<int32_t> values) {
 
 class TensorRtGraphBuilder {
  public:
+  // Collects all matched plain-op factorized MLPs in `subgraph` using the same
+  // matcher as `FindQuantRegions`, so the partitioner can keep each group's
+  // members in one island or drop its centered INT2 products back to the CPU.
+  static std::vector<TensorRtFactorizedMlpGroup> CollectFactorizedMlpGroups(
+      const Subgraph& subgraph) {
+    std::vector<TensorRtFactorizedMlpGroup> groups;
+    if (!QuantProductsEnabled()) {
+      return groups;
+    }
+    std::unordered_set<LiteRtTensor> graph_outputs;
+    for (const auto& output : subgraph.Outputs()) {
+      graph_outputs.insert(output.Get());
+    }
+    std::unordered_set<LiteRtOp> claimed;
+    for (const auto& op : subgraph.Ops()) {
+      if (!IsQuantBatchMatmul(op) || claimed.count(op.Get()) != 0) {
+        continue;
+      }
+      std::vector<LiteRtOp> members;
+      std::vector<LiteRtOp> products;
+      auto mlp =
+          MatchQuantFactorizedMlpInGraph(op, graph_outputs, members, &products);
+      if (!mlp.has_value()) {
+        continue;
+      }
+      bool free = true;
+      for (const LiteRtOp member : members) {
+        if (claimed.count(member) != 0) {
+          free = false;
+          break;
+        }
+      }
+      if (!free) {
+        continue;
+      }
+      claimed.insert(members.begin(), members.end());
+      groups.push_back(
+          TensorRtFactorizedMlpGroup{std::move(members), std::move(products)});
+    }
+    return groups;
+  }
+
+  // Whether `op` (an INT8-to-INT8 centered INT2 FULLY_CONNECTED or
+  // BATCH_MATMUL) is one of the six products of a matched plain-op factorized
+  // MLP in its subgraph.
+  static bool IsFactorizedMlpProductOp(const Op& op) {
+    if (!QuantProductsEnabled() || op.Outputs().empty()) {
+      return false;
+    }
+    Expected<Subgraph> subgraph = op.Outputs()[0].GetSubgraph();
+    if (!subgraph.HasValue()) {
+      static const bool warned = [] {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA TensorRT-RTX: cannot inspect subgraph for centered "
+                   "INT2 product support; falling back to per-op check");
+        return true;
+      }();
+      static_cast<void>(warned);
+      return true;
+    }
+    const auto single_use_producer =
+        [](const Tensor& tensor, LiteRtOpCode code) -> std::optional<Op> {
+      if (tensor.Uses().size() != 1) return std::nullopt;
+      auto producer = tensor.GetDefiningOp();
+      if (!producer || producer->Code() != code) return std::nullopt;
+      return *producer;
+    };
+    const auto single_use_user = [](const Tensor& tensor,
+                                    LiteRtOpCode code) -> std::optional<Op> {
+      if (tensor.Uses().size() != 1) return std::nullopt;
+      const Op user = tensor.Uses()[0].user;
+      if (user.Code() != code || user.Outputs().size() != 1) {
+        return std::nullopt;
+      }
+      return user;
+    };
+    const auto walk_back_from_down1 =
+        [&](const Op& down1) -> std::optional<Op> {
+      if (down1.Inputs().empty()) return std::nullopt;
+      auto blocked =
+          single_use_producer(down1.Inputs()[0], kLiteRtOpCodeTflReshape);
+      if (!blocked || blocked->Inputs().empty()) return std::nullopt;
+      auto quantize =
+          single_use_producer(blocked->Inputs()[0], kLiteRtOpCodeTflQuantize);
+      if (!quantize || quantize->Inputs().empty()) return std::nullopt;
+      auto multiply =
+          single_use_producer(quantize->Inputs()[0], kLiteRtOpCodeTflMul);
+      if (!multiply || multiply->Inputs().size() != 2) return std::nullopt;
+      for (const auto& input : multiply->Inputs()) {
+        auto dequantize = input.GetDefiningOp();
+        if (!dequantize || dequantize->Code() != kLiteRtOpCodeTflDequantize ||
+            dequantize->Inputs().empty()) {
+          continue;
+        }
+        auto flat = single_use_producer(dequantize->Inputs()[0],
+                                        kLiteRtOpCodeTflReshape);
+        if (!flat || flat->Inputs().empty()) continue;
+        auto up2 =
+            single_use_producer(flat->Inputs()[0], kLiteRtOpCodeTflBatchMatmul);
+        if (up2.has_value()) return up2;
+      }
+      return std::nullopt;
+    };
+    std::vector<Op> candidates;
+    if (op.Code() == kLiteRtOpCodeTflBatchMatmul) {
+      candidates.push_back(op);
+      if (auto up2 = walk_back_from_down1(op); up2.has_value()) {
+        candidates.push_back(*up2);
+      }
+    } else if (op.Code() == kLiteRtOpCodeTflFullyConnected) {
+      // up1 -> RESHAPE -> CONCATENATION -> RESHAPE -> up2.
+      if (auto reshape =
+              single_use_user(op.Outputs()[0], kLiteRtOpCodeTflReshape);
+          reshape.has_value()) {
+        if (auto concat = single_use_user(reshape->Outputs()[0],
+                                          kLiteRtOpCodeTflConcatenation);
+            concat.has_value()) {
+          if (auto regroup = single_use_user(concat->Outputs()[0],
+                                             kLiteRtOpCodeTflReshape);
+              regroup.has_value()) {
+            if (auto up2 = single_use_user(regroup->Outputs()[0],
+                                           kLiteRtOpCodeTflBatchMatmul);
+                up2.has_value()) {
+              candidates.push_back(*up2);
+            }
+          }
+        }
+      }
+      // down2 <- RESHAPE <- SLICE <- RESHAPE <- down1 <- ... <- up2.
+      if (!op.Inputs().empty()) {
+        if (auto reshape =
+                single_use_producer(op.Inputs()[0], kLiteRtOpCodeTflReshape);
+            reshape.has_value() && !reshape->Inputs().empty()) {
+          if (auto slice = single_use_producer(reshape->Inputs()[0],
+                                               kLiteRtOpCodeTflSlice);
+              slice.has_value() && !slice->Inputs().empty()) {
+            auto halves = slice->Inputs()[0].GetDefiningOp();
+            if (halves.HasValue() &&
+                halves->Code() == kLiteRtOpCodeTflReshape &&
+                !halves->Inputs().empty()) {
+              if (auto down1 = single_use_producer(halves->Inputs()[0],
+                                                   kLiteRtOpCodeTflBatchMatmul);
+                  down1.has_value()) {
+                if (auto up2 = walk_back_from_down1(*down1); up2.has_value()) {
+                  candidates.push_back(*up2);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (candidates.empty()) {
+      return false;
+    }
+    std::optional<std::unordered_set<LiteRtTensor>> graph_outputs;
+    for (const Op& candidate : candidates) {
+      if (!IsQuantBatchMatmul(candidate)) {
+        continue;
+      }
+      if (!graph_outputs.has_value()) {
+        graph_outputs.emplace();
+        for (const auto& output : subgraph->Outputs()) {
+          graph_outputs->insert(output.Get());
+        }
+      }
+      std::vector<LiteRtOp> members;
+      std::vector<LiteRtOp> products;
+      if (!MatchQuantFactorizedMlpInGraph(candidate, *graph_outputs, members,
+                                          &products)
+               .has_value()) {
+        continue;
+      }
+      if (std::find(products.begin(), products.end(), op.Get()) !=
+          products.end()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Expected<TensorRtBuildResult> Build(
       const Subgraph& subgraph,
       absl::Span<const std::string> read_only_value_cache_inputs,
@@ -23258,8 +23498,14 @@ class TensorRtGraphBuilder {
     return std::nullopt;
   }
 
+  static bool ReadOnceInGraph(
+      const Tensor& tensor,
+      const std::unordered_set<LiteRtTensor>& graph_outputs) {
+    return graph_outputs.count(tensor.Get()) == 0 && tensor.Uses().size() == 1;
+  }
+
   bool ReadOnce(const Tensor& tensor) const {
-    return graph_outputs_.count(tensor.Get()) == 0 && tensor.Uses().size() == 1;
+    return ReadOnceInGraph(tensor, graph_outputs_);
   }
 
   // The rest of a layer's feed-forward block around a routed moe op, as
@@ -27045,21 +27291,34 @@ class TensorRtGraphBuilder {
   }
 
   // The op of `code` that computes `tensor`, when one op reads `tensor`.
-  std::optional<Op> QuantProducer(const Tensor& tensor,
-                                  LiteRtOpCode code) const {
+  static std::optional<Op> QuantProducerInGraph(
+      const Tensor& tensor, LiteRtOpCode code,
+      const std::unordered_set<LiteRtTensor>& graph_outputs) {
     auto producer = tensor.GetDefiningOp();
-    if (!producer || producer->Code() != code || !ReadOnce(tensor)) {
+    if (!producer || producer->Code() != code ||
+        !ReadOnceInGraph(tensor, graph_outputs)) {
       return std::nullopt;
     }
     return *producer;
   }
 
+  std::optional<Op> QuantProducer(const Tensor& tensor,
+                                  LiteRtOpCode code) const {
+    return QuantProducerInGraph(tensor, code, graph_outputs_);
+  }
+
   // The op that alone reads `tensor`, if its code is `code`.
-  std::optional<Op> QuantUser(const Tensor& tensor, LiteRtOpCode code) const {
-    if (!ReadOnce(tensor)) return std::nullopt;
+  static std::optional<Op> QuantUserInGraph(
+      const Tensor& tensor, LiteRtOpCode code,
+      const std::unordered_set<LiteRtTensor>& graph_outputs) {
+    if (!ReadOnceInGraph(tensor, graph_outputs)) return std::nullopt;
     Op user = tensor.Uses()[0].user;
     if (user.Code() != code || user.Outputs().size() != 1) return std::nullopt;
     return user;
+  }
+
+  std::optional<Op> QuantUser(const Tensor& tensor, LiteRtOpCode code) const {
+    return QuantUserInGraph(tensor, code, graph_outputs_);
   }
 
   // `tensor` = CAST(odml.rms_norm(CAST(input), weights)) over the last dim,
@@ -27462,22 +27721,33 @@ class TensorRtGraphBuilder {
       }
       scales.push_back(std::move(*weight_scales));
     }
-    const auto [up1_rows, up1_columns] = QuantMatrixDims(mlp.weights[0]);
-    const auto up2 = QuantBlockDims(mlp.weights[2]);
-    const auto down1 = QuantBlockDims(mlp.weights[3]);
-    const auto [down2_rows, down2_columns] = QuantMatrixDims(mlp.weights[4]);
-    const int32_t blocks = up2[0];
-    if (QuantMatrixDims(mlp.weights[1]) !=
-            std::make_pair(up1_rows, up1_columns) ||
-        QuantMatrixDims(mlp.weights[5]) !=
-            std::make_pair(down2_rows, down2_columns) ||
-        blocks <= 0 || up1_rows % blocks != 0 ||
-        up2[1] != 2 * up1_rows / blocks || down1[0] != blocks ||
-        down1[1] != up2[2] || down1[2] % 2 != 0 ||
-        down2_columns != blocks * down1[2] / 2) {
+    std::array<std::vector<int64_t>, 6> weight_dim_storage;
+    std::array<absl::Span<const int64_t>, 6> weight_dim_spans;
+    for (int i = 0; i < 6; ++i) {
+      const auto type = mlp.weights[i].RankedTensorType();
+      if (!type.HasValue() || type->Layout().HasStrides()) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "Factorized MLP weights are not dense ranked tensors");
+      }
+      const auto dims = type->Layout().Dimensions();
+      weight_dim_storage[i].assign(dims.begin(), dims.end());
+      weight_dim_spans[i] = weight_dim_storage[i];
+    }
+    const std::optional<FactorizedMlpShape> shape =
+        ValidateFactorizedMlpWeightDims(weight_dim_spans);
+    if (!shape.has_value()) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "Factorized MLP weights do not fit each other");
     }
+    const int32_t up1_rows = shape->up1_rows;
+    const int32_t up1_columns = shape->up1_columns;
+    const std::array<int32_t, 3> up2 = {shape->blocks, shape->up2_in,
+                                        shape->up2_out};
+    const std::array<int32_t, 3> down1 = {shape->blocks, shape->up2_out,
+                                          shape->down1_out};
+    const int32_t down2_rows = shape->down2_rows;
+    const int32_t down2_columns = shape->down2_columns;
+    const int32_t blocks = shape->blocks;
     const std::string name = "cuda_quant_factorized_mlp_" +
                              std::to_string(mlp.output->TensorIndex());
     const auto ratio = [&](int from, int to) {
@@ -27677,18 +27947,22 @@ class TensorRtGraphBuilder {
   //     LOGISTIC, MUL -> QUANTIZE -> RESHAPE [m, B, 1, N] -> BATCH_MATMUL ->
   //     RESHAPE [m, B, 2, D] -> SLICE [m, B, 1, D] -> RESHAPE [m, B D] ->
   //     FULLY_CONNECTED, twice -> CONCATENATION -> y INT8 [m, 2 R4]
-  // with one reader per intermediate. `members` receives its ops.
-  std::optional<QuantFactorizedMlp> MatchQuantFactorizedMlp(
-      const Op& up2, std::vector<LiteRtOp>& members) const {
+  // with one reader per intermediate. `members` receives its ops and, when
+  // non-null, `products` receives its six centered INT2 products.
+  static std::optional<QuantFactorizedMlp> MatchQuantFactorizedMlpInGraph(
+      const Op& up2, const std::unordered_set<LiteRtTensor>& graph_outputs,
+      std::vector<LiteRtOp>& members,
+      std::vector<LiteRtOp>* products = nullptr) {
     QuantFactorizedMlp mlp;
     mlp.weights.resize(6, up2.Inputs()[1]);
     const auto block = QuantBlockDims(up2.Inputs()[1]);
     const int32_t blocks = block[0];
     // Behind up2: the regrouped results of the two up-1 products.
-    auto regroup = QuantProducer(up2.Inputs()[0], kLiteRtOpCodeTflReshape);
+    auto regroup = QuantProducerInGraph(up2.Inputs()[0],
+                                        kLiteRtOpCodeTflReshape, graph_outputs);
     if (!regroup) return std::nullopt;
-    auto concat =
-        QuantProducer(regroup->Inputs()[0], kLiteRtOpCodeTflConcatenation);
+    auto concat = QuantProducerInGraph(
+        regroup->Inputs()[0], kLiteRtOpCodeTflConcatenation, graph_outputs);
     int32_t axis = 0;
     if (!concat || concat->Inputs().size() != 2 ||
         concat->ctx()->get_concatenation_axis_option(concat->Get(), &axis) !=
@@ -27700,14 +27974,15 @@ class TensorRtGraphBuilder {
     members.push_back(concat->Get());
     std::optional<Tensor> x;
     for (int half = 0; half < 2; ++half) {
-      auto reshape =
-          QuantProducer(concat->Inputs()[half], kLiteRtOpCodeTflReshape);
+      auto reshape = QuantProducerInGraph(
+          concat->Inputs()[half], kLiteRtOpCodeTflReshape, graph_outputs);
       if (!reshape) return std::nullopt;
-      auto product =
-          QuantProducer(reshape->Inputs()[0], kLiteRtOpCodeTflFullyConnected);
+      auto product = QuantProducerInGraph(
+          reshape->Inputs()[0], kLiteRtOpCodeTflFullyConnected, graph_outputs);
       if (!product || !IsQuantFullyConnected(*product)) return std::nullopt;
       const auto [rows, columns] = QuantMatrixDims(product->Inputs()[1]);
-      auto slice = QuantProducer(product->Inputs()[0], kLiteRtOpCodeTflSlice);
+      auto slice = QuantProducerInGraph(product->Inputs()[0],
+                                        kLiteRtOpCodeTflSlice, graph_outputs);
       if (!slice || !QuantIsSlice(*slice, 1, half * columns, columns) ||
           rows % blocks != 0 ||
           !TensorHasShape(
@@ -27722,6 +27997,7 @@ class TensorRtGraphBuilder {
       members.push_back(slice->Get());
       members.push_back(product->Get());
       members.push_back(reshape->Get());
+      if (products != nullptr) products->push_back(product->Get());
     }
     const int32_t m = TensorRows(*x);
     if (!IsSymmetricInt8(*x) ||
@@ -27737,13 +28013,17 @@ class TensorRtGraphBuilder {
     mlp.weights[2] = up2.Inputs()[1];
     mlp.scales[2] = up2.Outputs()[0].PerTensorQuantization().scale;
     members.push_back(up2.Get());
+    if (products != nullptr) products->push_back(up2.Get());
     // Past up2: the SiLU between a DEQUANTIZE and a QUANTIZE.
-    auto flat = QuantUser(up2.Outputs()[0], kLiteRtOpCodeTflReshape);
+    auto flat = QuantUserInGraph(up2.Outputs()[0], kLiteRtOpCodeTflReshape,
+                                 graph_outputs);
     if (!flat) return std::nullopt;
-    auto dequantize = QuantUser(flat->Outputs()[0], kLiteRtOpCodeTflDequantize);
+    auto dequantize = QuantUserInGraph(
+        flat->Outputs()[0], kLiteRtOpCodeTflDequantize, graph_outputs);
     if (!dequantize ||
         dequantize->Outputs()[0].ElementType() !=
             litert::ElementType::Float16 ||
+        graph_outputs.count(dequantize->Outputs()[0].Get()) != 0 ||
         dequantize->Outputs()[0].Uses().size() != 2) {
       return std::nullopt;
     }
@@ -27754,18 +28034,21 @@ class TensorRtGraphBuilder {
       if (use.user.Code() == kLiteRtOpCodeTflMul) multiply = use.user;
     }
     if (!logistic || !multiply || !HasNoFusedActivation(*multiply) ||
-        !ReadOnce(logistic->Outputs()[0]) ||
+        !ReadOnceInGraph(logistic->Outputs()[0], graph_outputs) ||
         logistic->Outputs()[0].Uses()[0].user.Get() != multiply->Get()) {
       return std::nullopt;
     }
-    auto quantize = QuantUser(multiply->Outputs()[0], kLiteRtOpCodeTflQuantize);
+    auto quantize = QuantUserInGraph(multiply->Outputs()[0],
+                                     kLiteRtOpCodeTflQuantize, graph_outputs);
     if (!quantize || !IsSymmetricInt8(quantize->Outputs()[0])) {
       return std::nullopt;
     }
     mlp.scales[3] = quantize->Outputs()[0].PerTensorQuantization().scale;
-    auto blocked = QuantUser(quantize->Outputs()[0], kLiteRtOpCodeTflReshape);
+    auto blocked = QuantUserInGraph(quantize->Outputs()[0],
+                                    kLiteRtOpCodeTflReshape, graph_outputs);
     if (!blocked) return std::nullopt;
-    auto down1 = QuantUser(blocked->Outputs()[0], kLiteRtOpCodeTflBatchMatmul);
+    auto down1 = QuantUserInGraph(blocked->Outputs()[0],
+                                  kLiteRtOpCodeTflBatchMatmul, graph_outputs);
     if (!down1 || !IsQuantBatchMatmul(*down1)) return std::nullopt;
     const auto down = QuantBlockDims(down1->Inputs()[1]);
     const int32_t depth = down[2] / 2;
@@ -27779,10 +28062,13 @@ class TensorRtGraphBuilder {
                          *blocked, *down1}) {
       members.push_back(op.Get());
     }
+    if (products != nullptr) products->push_back(down1->Get());
     // Past down-1: its halves feed the two down-2 products.
-    auto halves = QuantUser(down1->Outputs()[0], kLiteRtOpCodeTflReshape);
+    auto halves = QuantUserInGraph(down1->Outputs()[0], kLiteRtOpCodeTflReshape,
+                                   graph_outputs);
     if (!halves ||
         !TensorHasShape(halves->Outputs()[0], {m, blocks, 2, depth}) ||
+        graph_outputs.count(halves->Outputs()[0].Get()) != 0 ||
         halves->Outputs()[0].Uses().size() != 2) {
       return std::nullopt;
     }
@@ -27795,16 +28081,17 @@ class TensorRtGraphBuilder {
         if (QuantIsSlice(slice, 2, h, 1)) half = h;
       }
       if (half < 0 || slice.Outputs().size() != 1) return std::nullopt;
-      auto reshape = QuantUser(slice.Outputs()[0], kLiteRtOpCodeTflReshape);
+      auto reshape = QuantUserInGraph(slice.Outputs()[0],
+                                      kLiteRtOpCodeTflReshape, graph_outputs);
       if (!reshape ||
           !TensorHasShape(reshape->Outputs()[0], {m, blocks * depth})) {
         return std::nullopt;
       }
-      auto product =
-          QuantUser(reshape->Outputs()[0], kLiteRtOpCodeTflFullyConnected);
+      auto product = QuantUserInGraph(
+          reshape->Outputs()[0], kLiteRtOpCodeTflFullyConnected, graph_outputs);
       if (!product || !IsQuantFullyConnected(*product)) return std::nullopt;
-      auto user =
-          QuantUser(product->Outputs()[0], kLiteRtOpCodeTflConcatenation);
+      auto user = QuantUserInGraph(
+          product->Outputs()[0], kLiteRtOpCodeTflConcatenation, graph_outputs);
       // The halves are joined in their order.
       if (!user || user->Inputs().size() != 2 ||
           user->Inputs()[half].Get() != product->Outputs()[0].Get() ||
@@ -27817,6 +28104,7 @@ class TensorRtGraphBuilder {
       members.push_back(slice.Get());
       members.push_back(reshape->Get());
       members.push_back(product->Get());
+      if (products != nullptr) products->push_back(product->Get());
     }
     const int32_t down2_rows = QuantMatrixDims(mlp.weights[4]).first;
     if (!join.has_value() ||
@@ -27827,6 +28115,8 @@ class TensorRtGraphBuilder {
     }
     members.push_back(join->Get());
     mlp.output = join->Outputs()[0];
+    std::array<std::vector<int64_t>, 6> weight_dim_storage;
+    std::array<absl::Span<const int64_t>, 6> weight_dim_spans;
     for (int i = 0; i < 6; ++i) {
       if (!CenteredInt2Scales(
                mlp.weights[i],
@@ -27834,8 +28124,23 @@ class TensorRtGraphBuilder {
                .has_value()) {
         return std::nullopt;
       }
+      const auto type = mlp.weights[i].RankedTensorType();
+      if (!type.HasValue() || type->Layout().HasStrides()) {
+        return std::nullopt;
+      }
+      const auto dims = type->Layout().Dimensions();
+      weight_dim_storage[i].assign(dims.begin(), dims.end());
+      weight_dim_spans[i] = weight_dim_storage[i];
+    }
+    if (!ValidateFactorizedMlpWeightDims(weight_dim_spans).has_value()) {
+      return std::nullopt;
     }
     return mlp;
+  }
+
+  std::optional<QuantFactorizedMlp> MatchQuantFactorizedMlp(
+      const Op& up2, std::vector<LiteRtOp>& members) const {
+    return MatchQuantFactorizedMlpInGraph(up2, graph_outputs_, members);
   }
 
   // Dim 0 of a tensor: the rows of the factorized MLP's tensors.
@@ -27978,8 +28283,8 @@ class TensorRtGraphBuilder {
                      quant_factorized_mlps_.size(), members);
       quant_factorized_mlps_.push_back(std::move(*mlp));
     }
-    // Factorized MLPs carved into odml.factorized_mlp: the composite is the
-    // region.
+    // Factorized MLPs carved into odml.factorized_mlp or exported as
+    // odml.blocked_ffw / odml.block_ffw: the composite is the region.
     for (const auto& op : ops) {
       const auto carved = ParseQuantFactorizedMlpComposite(op);
       if (!carved.has_value() || !QuantOpsAreFree({op.Get()})) continue;
@@ -31040,6 +31345,10 @@ class TensorRtGraphBuilder {
 #include "litert/vendors/nvidia/compiler/scaled_dot_product_attention_lowering.inc"
 };
 
+bool IsFactorizedMlpProduct(const Op& op) {
+  return TensorRtGraphBuilder::IsFactorizedMlpProductOp(op);
+}
+
 }  // namespace
 
 bool TensorRtSharedWeightsEnabled() {
@@ -31222,6 +31531,11 @@ bool IsTensorRtOpSupported(const Op& op) {
   return result.HasValue() && result.Value();
 }
 
+std::vector<TensorRtFactorizedMlpGroup> CollectFactorizedMlpProductGroups(
+    const Subgraph& subgraph) {
+  return TensorRtGraphBuilder::CollectFactorizedMlpGroups(subgraph);
+}
+
 TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
   if (op.Code() == kLiteRtOpCodeTflFullyConnected) {
     // A product with float weights above the byte cap: lowered in row ranges
@@ -31264,6 +31578,16 @@ TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
               ParseGeneralFusedSdpa(op).has_value()
                   ? nullptr
                   : ParseFloatFusedSdpa(op).reject_reason};
+    }
+    if (FactorizedMlpFormOf(name) == FactorizedMlpForm::kExported) {
+      const char* kind = name == kExportedBlockFfwName
+                             ? kExportedBlockFfwName
+                             : kExportedBlockedFfwName;
+      if (!NativeCompositeEnabled(name)) {
+        return {kind, "native_composites_env"};
+      }
+      QuantFactorizedMlpComposite unused;
+      return {kind, ParseQuantFactorizedMlpCompositeReason(op, &unused)};
     }
     if (name != kRotatedLinearCompositeName) {
       return {};
