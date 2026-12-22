@@ -36,6 +36,7 @@ limitations under the License.
 #include "ml_drift/common/model_hints.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
 #include "tensor/utils/macros.h"
@@ -195,6 +196,9 @@ template <typename T>
 std::string ShapeStr(const T& shape) {
   return absl::StrCat("[", absl::StrJoin(shape, ", "), "]");
 }
+
+// Returns true if `buffer` is a GPU-backed MlDriftBuffer (not a host buffer).
+bool IsMlDriftBuffer(const Buffer& buffer);
 
 template <typename T>
 int Product(const T& array) {

@@ -38,12 +38,17 @@ limitations under the License.
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "tensor/backends/ml_drift/ml_drift_buffer.h"
+#include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
 #include "tensor/utils/macros.h"
 #include "tensor/utils/parallel.h"
 
 namespace litert::tensor {
+
+bool IsMlDriftBuffer(const Buffer& buffer) {
+  return buffer.As<MlDriftBuffer>().ok();
+}
 
 void MlDriftBuildContext::AddWeightPackStat(absl::string_view kind,
                                             absl::Duration time, size_t bytes,

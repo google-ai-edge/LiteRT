@@ -147,6 +147,54 @@ class MlDriftTestBackendBridge : public TestBackendBridge {
         LRT_TENSOR_ASSIGN_OR_RETURN(auto info, graph::GetInfo(weights_tensor));
         if (info.buffer != nullptr &&
             !context_.graph_tensor_to_handle.contains(weights_tensor)) {
+          if (op->GetTypeId() ==
+                  internal::TypeId::Get<graph::FullyConnectedOperation>() &&
+              info.type == Type::kFP32) {
+            bool all_consumers_const_conv = true;
+            for (const auto* consumer : execution_plan) {
+              bool uses_weight = false;
+              for (const auto& inp : consumer->inputs) {
+                if (inp == weights_tensor) {
+                  uses_weight = true;
+                  break;
+                }
+              }
+              if (!uses_weight) continue;
+              if (consumer->GetTypeId() !=
+                      internal::TypeId::Get<graph::FullyConnectedOperation>() ||
+                  consumer->inputs.size() < 2 ||
+                  consumer->inputs[1] != weights_tensor) {
+                all_consumers_const_conv = false;
+                break;
+              }
+              auto in_info = graph::GetInfo(consumer->inputs[0]);
+              if (!in_info.ok()) {
+                all_consumers_const_conv = false;
+                break;
+              }
+              auto in_bhwc = ShapeToBHWC(in_info->shape);
+              if (!in_bhwc.ok()) {
+                all_consumers_const_conv = false;
+                break;
+              }
+              const int spatial = in_bhwc->b * in_bhwc->h * in_bhwc->w;
+              const auto check_shape = [&](const ml_drift::BHWC& shape) {
+                return ShouldLowerFcAsConstConv(*consumer, context_, shape,
+                                                ml_drift::DataType::kFloat16) &&
+                       ShouldLowerFcAsConstConv(*consumer, context_, shape,
+                                                ml_drift::DataType::kFloat32);
+              };
+              if (spatial <= 0 || !check_shape(*in_bhwc) ||
+                  (spatial > 1 &&
+                   !check_shape(ml_drift::BHWC(spatial, 1, 1, in_bhwc->c))) ||
+                  (in_bhwc->b > 1 &&
+                   !check_shape(ml_drift::BHWC(1, 1, spatial, in_bhwc->c)))) {
+                all_consumers_const_conv = false;
+                break;
+              }
+            }
+            if (all_consumers_const_conv) continue;
+          }
           auto locked_weights = info.buffer->Lock();
           ml_drift::GpuModelBuilder::TensorHandle tensor_handle;
           Tensor<MlDriftMixinTag> weights_tensor_wrapper(weights_tensor);
@@ -2481,6 +2529,64 @@ TEST(MlDriftBatchMatMulNumericalTest, BatchGreaterThanOneMatchesReference) {
       }
     }
   }
+  EXPECT_THAT(actual, Pointwise(FloatNear(1e-4), expected));
+}
+
+// A float FullyConnected that ML Drift runs as a convolution (more rows than
+// the FC kernel handles) lowers to Convolution with host weights, so constant
+// weights are packed once at build time instead of being re-laid out by a
+// weights_convert node on every run.
+TEST(MlDriftFcConstConvTest, LargeSpatialFcPacksConstantWeightsOnce) {
+  constexpr int kRows = 1024, kIn = 64, kOut = 32;
+  std::vector<float> w_data(kOut * kIn), b_data(kOut), x_data(kRows * kIn);
+  for (size_t i = 0; i < w_data.size(); ++i) {
+    w_data[i] = 0.02f * static_cast<float>((i * 7 + 3) % 17) - 0.15f;
+  }
+  for (int o = 0; o < kOut; ++o)
+    b_data[o] = 0.05f * static_cast<float>(o % 9 - 4);
+  for (size_t i = 0; i < x_data.size(); ++i) {
+    x_data[i] = 0.1f * static_cast<float>((i * 5 + 1) % 13) - 0.6f;
+  }
+  std::vector<float> expected(kRows * kOut);
+  for (int r = 0; r < kRows; ++r) {
+    for (int o = 0; o < kOut; ++o) {
+      float acc = b_data[o];
+      for (int i = 0; i < kIn; ++i)
+        acc += x_data[r * kIn + i] * w_data[o * kIn + i];
+      expected[r * kOut + o] = acc;
+    }
+  }
+
+  MlDriftTestBackendBridge bridge(ml_drift::CalculationsPrecision::kF32);
+  ASSERT_THAT(bridge.Initialize(), IsOk());
+  Tensor<MlDriftMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kRows, kIn}});
+  Tensor<MlDriftMixinTag> w({.name = "w",
+                             .type = Type::kFP32,
+                             .shape = {kOut, kIn},
+                             .buffer = w_data});
+  Tensor<MlDriftMixinTag> b(
+      {.name = "b", .type = Type::kFP32, .shape = {kOut}, .buffer = b_data});
+  Tensor<MlDriftMixinTag> out = FullyConnected(x, w, b);
+  ASSERT_THAT(bridge.BuildGraph({TensorHandle(x)}, {TensorHandle(out)}),
+              IsOk());
+  EXPECT_FALSE(
+      absl::c_any_of(bridge.last_node_names(), [](const std::string& name) {
+        return absl::StartsWith(name, "weights_convert");
+      }));
+  ASSERT_THAT(
+      bridge.SetInput(
+          TensorHandle(x),
+          absl::MakeConstSpan(reinterpret_cast<const std::byte*>(x_data.data()),
+                              x_data.size() * sizeof(float))),
+      IsOk());
+  ASSERT_THAT(bridge.Execute(), IsOk());
+  std::vector<float> actual(expected.size(), 0.0f);
+  ASSERT_THAT(bridge.GetOutput(
+                  TensorHandle(out),
+                  absl::MakeSpan(reinterpret_cast<std::byte*>(actual.data()),
+                                 actual.size() * sizeof(float))),
+              IsOk());
   EXPECT_THAT(actual, Pointwise(FloatNear(1e-4), expected));
 }
 

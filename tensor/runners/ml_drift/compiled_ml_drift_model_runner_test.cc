@@ -2186,5 +2186,387 @@ TEST(CompiledMlDriftModelRunnerTest,
   EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-3f), expected));
 }
 
+// Large-spatial constant FP32 FCs lower directly to Convolution, so the runner
+// skips FC-layout pre-packing (`weight_pack_stats` has no "fp" entry). Covers
+// rank-2 no-bias kF32 and batched rank-4 biased kF16 inputs.
+TEST(CompiledMlDriftModelRunnerTest, LargeSpatialFp32FcSkipsFcPrePacking) {
+  constexpr int kIn = 64;
+  constexpr int kOut = 32;
+  std::vector<float> w_data(kOut * kIn);
+  for (size_t i = 0; i < w_data.size(); ++i) {
+    w_data[i] = 0.02f * static_cast<float>((i * 7 + 3) % 17) - 0.15f;
+  }
+  std::vector<float> b_data(kOut);
+  for (int o = 0; o < kOut; ++o) {
+    b_data[o] = 0.05f * static_cast<float>((o % 9) - 4);
+  }
+
+  // Case 1: rank-2 [1024, 64], kF32, no bias.
+  {
+    constexpr int kRows = 1024;
+    std::vector<float> x_data(kRows * kIn);
+    for (size_t i = 0; i < x_data.size(); ++i) {
+      x_data[i] = 0.1f * static_cast<float>((i * 5 + 1) % 13) - 0.6f;
+    }
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {kRows, kIn}});
+    TensorMLD w({.name = "w_rank2",
+                 .type = Type::kFP32,
+                 .shape = {kOut, kIn},
+                 .buffer = w_data});
+    TensorMLD y = FullyConnected(x, w);
+    y.SetName("y");
+
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32);
+    ASSERT_THAT(runner.BuildModel(), IsOk());
+    EXPECT_FALSE(runner.weight_pack_stats().contains("fp"));
+
+    TensorMLD fed({.name = "x",
+                   .type = Type::kFP32,
+                   .shape = {kRows, kIn},
+                   .buffer = x_data});
+    ASSERT_THAT(runner.SetInput("x", fed), IsOk());
+    ASSERT_THAT(runner.Run(), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                    runner.GetFloatOutput("y"));
+    std::vector<float> expected(kRows * kOut, 0.0f);
+    for (int r = 0; r < kRows; ++r) {
+      for (int o = 0; o < kOut; ++o) {
+        for (int i = 0; i < kIn; ++i) {
+          expected[r * kOut + o] += x_data[r * kIn + i] * w_data[o * kIn + i];
+        }
+      }
+    }
+    EXPECT_THAT(actual,
+                testing::Pointwise(testing::FloatNear(1e-4f), expected));
+  }
+
+  // Case 2: batched rank-4 [2, 16, 32, 64] (spatial = 1024), kF32, with bias.
+  {
+    constexpr int kB = 2, kH = 16, kW = 32;
+    constexpr int kRows = kB * kH * kW;
+    std::vector<float> x_data(kRows * kIn);
+    for (size_t i = 0; i < x_data.size(); ++i) {
+      x_data[i] = 0.08f * static_cast<float>((i * 3 + 2) % 11) - 0.4f;
+    }
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {kB, kH, kW, kIn}});
+    TensorMLD w({.name = "w_batched",
+                 .type = Type::kFP32,
+                 .shape = {kOut, kIn},
+                 .buffer = w_data});
+    TensorMLD b({.name = "b_batched",
+                 .type = Type::kFP32,
+                 .shape = {kOut},
+                 .buffer = b_data});
+    TensorMLD y = FullyConnected(x, w, b);
+    y.SetName("y");
+
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32);
+    ASSERT_THAT(runner.BuildModel(), IsOk());
+    EXPECT_FALSE(runner.weight_pack_stats().contains("fp"));
+
+    TensorMLD fed({.name = "x",
+                   .type = Type::kFP32,
+                   .shape = {kB, kH, kW, kIn},
+                   .buffer = x_data});
+    ASSERT_THAT(runner.SetInput("x", fed), IsOk());
+    ASSERT_THAT(runner.Run(), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                    runner.GetFloatOutput("y"));
+    std::vector<float> expected(kRows * kOut, 0.0f);
+    for (int r = 0; r < kRows; ++r) {
+      for (int o = 0; o < kOut; ++o) {
+        float acc = b_data[o];
+        for (int i = 0; i < kIn; ++i) {
+          acc += x_data[r * kIn + i] * w_data[o * kIn + i];
+        }
+        expected[r * kOut + o] = acc;
+      }
+    }
+    EXPECT_THAT(actual,
+                testing::Pointwise(testing::FloatNear(1e-4f), expected));
+  }
+
+  // Case 3: kF16 precision (always exercises Prepare() + pre-pack skip; runs
+  // execution when the OpenCL device supports cl_khr_fp16).
+  {
+    constexpr int kRows = 1024;
+    MlDriftClBackend::Environment env;
+    ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kRows, kIn}});
+    TensorMLD w({.name = "w_f16",
+                 .type = Type::kFP32,
+                 .shape = {kOut, kIn},
+                 .buffer = w_data});
+    TensorMLD b({.name = "b_f16",
+                 .type = Type::kFP32,
+                 .shape = {kOut},
+                 .buffer = b_data});
+    TensorMLD y = FullyConnected(x, w, b);
+    y.SetName("y");
+
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF16, &env);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_FALSE(runner.weight_pack_stats().contains("fp"));
+    if (env.IsSupported(ml_drift::CalculationsPrecision::kF16)) {
+      ASSERT_THAT(runner.BuildModel(), IsOk());
+      std::vector<float> x_data(kRows * kIn);
+      for (size_t i = 0; i < x_data.size(); ++i) {
+        x_data[i] = 0.08f * static_cast<float>((i * 3 + 2) % 11) - 0.4f;
+      }
+      TensorMLD fed({.name = "x",
+                     .type = Type::kFP32,
+                     .shape = {1, kRows, kIn},
+                     .buffer = x_data});
+      ASSERT_THAT(runner.SetInput("x", fed), IsOk());
+      ASSERT_THAT(runner.Run(), IsOk());
+      LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                      runner.GetFloatOutput("y"));
+      std::vector<float> expected(kRows * kOut, 0.0f);
+      for (int r = 0; r < kRows; ++r) {
+        for (int o = 0; o < kOut; ++o) {
+          float acc = b_data[o];
+          for (int i = 0; i < kIn; ++i) {
+            acc += x_data[r * kIn + i] * w_data[o * kIn + i];
+          }
+          expected[r * kOut + o] = acc;
+        }
+      }
+      EXPECT_THAT(actual,
+                  testing::Pointwise(testing::FloatNear(5e-2f), expected));
+    }
+  }
+}
+
+// When an FP32 weight is shared between a large-spatial FC and either a small
+// FC or an EmbeddingLookup, the runner pre-packs it once and both consumers
+// reuse the mapped handle rather than duplicating it in Convolution.
+TEST(CompiledMlDriftModelRunnerTest,
+     MixedConsumerFp32FcWeightPrePacksOnceAndReusesHandle) {
+  constexpr int kIn = 32;
+  constexpr int kOut = 16;
+  std::vector<float> w_data(kOut * kIn);
+  for (size_t i = 0; i < w_data.size(); ++i) {
+    w_data[i] = 0.03f * static_cast<float>((i * 5 + 1) % 13) - 0.18f;
+  }
+
+  // Case 1: large FC [1, 1024, 32] + small FC [1, 1, 32] sharing `w`.
+  {
+    constexpr int kLargeRows = 1024;
+    std::vector<float> x_large_data(kLargeRows * kIn);
+    for (size_t i = 0; i < x_large_data.size(); ++i) {
+      x_large_data[i] = 0.07f * static_cast<float>((i * 3 + 2) % 11) - 0.35f;
+    }
+    std::vector<float> x_small_data(kIn);
+    for (size_t i = 0; i < x_small_data.size(); ++i) {
+      x_small_data[i] = 0.09f * static_cast<float>((i * 7 + 4) % 9) - 0.36f;
+    }
+    TensorMLD x_large({.name = "x_large",
+                       .type = Type::kFP32,
+                       .shape = {1, kLargeRows, kIn}});
+    TensorMLD x_small(
+        {.name = "x_small", .type = Type::kFP32, .shape = {1, 1, kIn}});
+    TensorMLD w({.name = "shared_w",
+                 .type = Type::kFP32,
+                 .shape = {kOut, kIn},
+                 .buffer = w_data});
+    TensorMLD y_large = FullyConnected(x_large, w);
+    y_large.SetName("y_large");
+    TensorMLD y_small = FullyConnected(x_small, w);
+    y_small.SetName("y_small");
+
+    Runner runner({x_large, x_small}, {y_large, y_small},
+                  ml_drift::CalculationsPrecision::kF32);
+    ASSERT_THAT(runner.BuildModel(), IsOk());
+    ASSERT_TRUE(runner.weight_pack_stats().contains("fp"));
+    EXPECT_EQ(runner.weight_pack_stats().at("fp").count, 1);
+
+    TensorMLD fed_large({.name = "x_large",
+                         .type = Type::kFP32,
+                         .shape = {1, kLargeRows, kIn},
+                         .buffer = x_large_data});
+    TensorMLD fed_small({.name = "x_small",
+                         .type = Type::kFP32,
+                         .shape = {1, 1, kIn},
+                         .buffer = x_small_data});
+    ASSERT_THAT(runner.SetInput("x_large", fed_large), IsOk());
+    ASSERT_THAT(runner.SetInput("x_small", fed_small), IsOk());
+    ASSERT_THAT(runner.Run(), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual_large,
+                                    runner.GetFloatOutput("y_large"));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual_small,
+                                    runner.GetFloatOutput("y_small"));
+
+    std::vector<float> expected_large(kLargeRows * kOut, 0.0f);
+    for (int r = 0; r < kLargeRows; ++r) {
+      for (int o = 0; o < kOut; ++o) {
+        for (int i = 0; i < kIn; ++i) {
+          expected_large[r * kOut + o] +=
+              x_large_data[r * kIn + i] * w_data[o * kIn + i];
+        }
+      }
+    }
+    std::vector<float> expected_small(kOut, 0.0f);
+    for (int o = 0; o < kOut; ++o) {
+      for (int i = 0; i < kIn; ++i) {
+        expected_small[o] += x_small_data[i] * w_data[o * kIn + i];
+      }
+    }
+    EXPECT_THAT(actual_large,
+                testing::Pointwise(testing::FloatNear(1e-4f), expected_large));
+    EXPECT_THAT(actual_small,
+                testing::Pointwise(testing::FloatNear(1e-4f), expected_small));
+  }
+
+  // Case 2: batched EmbeddingLookup (rank-2 ids [2, 512]) tied to a large FC.
+  {
+    constexpr int kB = 2, kSeq = 512;
+    std::vector<int32_t> ids_data(kB * kSeq);
+    for (int i = 0; i < kB * kSeq; ++i) ids_data[i] = (i * 5 + 3) % kOut;
+
+    TensorMLD ids({.name = "ids", .type = Type::kI32, .shape = {kB, kSeq}});
+    TensorMLD w({.name = "tied_emb",
+                 .type = Type::kFP32,
+                 .shape = {kOut, kIn},
+                 .buffer = w_data});
+    TensorMLD y = FullyConnected(EmbeddingLookup(ids, w), w);
+    y.SetName("logits");
+
+    Runner runner({ids}, {y}, ml_drift::CalculationsPrecision::kF32);
+    ASSERT_THAT(runner.BuildModel(), IsOk());
+    ASSERT_TRUE(runner.weight_pack_stats().contains("fp"));
+    EXPECT_EQ(runner.weight_pack_stats().at("fp").count, 1);
+
+    TensorMLD fed_ids({.name = "ids",
+                       .type = Type::kI32,
+                       .shape = {kB, kSeq},
+                       .buffer = ids_data});
+    ASSERT_THAT(runner.SetInput("ids", fed_ids), IsOk());
+    ASSERT_THAT(runner.Run(), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                    runner.GetFloatOutput("logits"));
+    std::vector<float> expected(kB * kSeq * kOut, 0.0f);
+    for (int r = 0; r < kB * kSeq; ++r) {
+      const int tok = ids_data[r];
+      for (int o = 0; o < kOut; ++o) {
+        for (int i = 0; i < kIn; ++i) {
+          expected[r * kOut + o] += w_data[tok * kIn + i] * w_data[o * kIn + i];
+        }
+      }
+    }
+    EXPECT_THAT(actual,
+                testing::Pointwise(testing::FloatNear(1e-4f), expected));
+  }
+}
+
+// Verifies SharedWeightsCache interactions for large-spatial FP32 FCs:
+// 1. When an earlier runner (e.g. small-spatial decode) already cached the
+//    weight, a later large-spatial runner reuses the cached GPU tensor rather
+//    than duplicating it in Convolution.
+// 2. When a large-spatial runner compiles first with a SharedWeightsCache, it
+//    skips FC pre-packing and embeds the conv weights directly.
+TEST(CompiledMlDriftModelRunnerTest,
+     LargeSpatialFp32FcSharedWeightsCacheBehavior) {
+  constexpr int kIn = 64;
+  constexpr int kOut = 32;
+  constexpr int kLargeRows = 1024;
+  std::vector<float> w_data(kOut * kIn);
+  for (size_t i = 0; i < w_data.size(); ++i) {
+    w_data[i] = 0.02f * static_cast<float>((i * 7 + 1) % 15) - 0.14f;
+  }
+  std::vector<float> x_large_data(kLargeRows * kIn);
+  for (size_t i = 0; i < x_large_data.size(); ++i) {
+    x_large_data[i] = 0.08f * static_cast<float>((i * 5 + 2) % 13) - 0.45f;
+  }
+  std::vector<float> expected_large(kLargeRows * kOut, 0.0f);
+  for (int r = 0; r < kLargeRows; ++r) {
+    for (int o = 0; o < kOut; ++o) {
+      for (int i = 0; i < kIn; ++i) {
+        expected_large[r * kOut + o] +=
+            x_large_data[r * kIn + i] * w_data[o * kIn + i];
+      }
+    }
+  }
+
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+
+  // Subcase 1: small-spatial decode caches weight first; large-spatial prefill
+  // reuses it via SharedWeightsCache (cache_hits == 1).
+  {
+    Runner::SharedWeightsCache shared;
+    TensorMLD x_small({.name = "x", .type = Type::kFP32, .shape = {1, 1, kIn}});
+    TensorMLD w_small({.name = "shared_fc.weight",
+                       .type = Type::kFP32,
+                       .shape = {kOut, kIn},
+                       .buffer = w_data});
+    TensorMLD y_small = FullyConnected(x_small, w_small);
+    y_small.SetName("y");
+
+    Runner decode({x_small}, {y_small}, ml_drift::CalculationsPrecision::kF32,
+                  &env, &shared);
+    ASSERT_THAT(decode.BuildModel(), IsOk());
+    ASSERT_TRUE(shared.descriptors.contains("shared_fc.weight"));
+    EXPECT_EQ(shared.cache_misses, 1u);
+    EXPECT_EQ(shared.cache_hits, 0u);
+
+    TensorMLD x_large(
+        {.name = "x", .type = Type::kFP32, .shape = {1, kLargeRows, kIn}});
+    TensorMLD w_large({.name = "shared_fc.weight",
+                       .type = Type::kFP32,
+                       .shape = {kOut, kIn},
+                       .buffer = w_data});
+    TensorMLD y_large = FullyConnected(x_large, w_large);
+    y_large.SetName("y");
+
+    Runner prefill({x_large}, {y_large}, ml_drift::CalculationsPrecision::kF32,
+                   &env, &shared);
+    ASSERT_THAT(prefill.BuildModel(), IsOk());
+    EXPECT_EQ(shared.cache_hits, 1u);
+    EXPECT_FALSE(prefill.weight_pack_stats().contains("fp"));
+
+    TensorMLD fed({.name = "x",
+                   .type = Type::kFP32,
+                   .shape = {1, kLargeRows, kIn},
+                   .buffer = x_large_data});
+    ASSERT_THAT(prefill.SetInput("x", fed), IsOk());
+    ASSERT_THAT(prefill.Run(), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                    prefill.GetFloatOutput("y"));
+    EXPECT_THAT(actual,
+                testing::Pointwise(testing::FloatNear(1e-4f), expected_large));
+  }
+
+  // Subcase 2: large-spatial runner compiles first with a SharedWeightsCache;
+  // it skips FC pre-packing and embeds the conv weights directly.
+  {
+    Runner::SharedWeightsCache shared;
+    TensorMLD x_large(
+        {.name = "x", .type = Type::kFP32, .shape = {1, kLargeRows, kIn}});
+    TensorMLD w_large({.name = "large_only.weight",
+                       .type = Type::kFP32,
+                       .shape = {kOut, kIn},
+                       .buffer = w_data});
+    TensorMLD y_large = FullyConnected(x_large, w_large);
+    y_large.SetName("y");
+
+    Runner prefill({x_large}, {y_large}, ml_drift::CalculationsPrecision::kF32,
+                   &env, &shared);
+    ASSERT_THAT(prefill.BuildModel(), IsOk());
+    EXPECT_FALSE(prefill.weight_pack_stats().contains("fp"));
+    EXPECT_FALSE(shared.descriptors.contains("large_only.weight"));
+
+    TensorMLD fed({.name = "x",
+                   .type = Type::kFP32,
+                   .shape = {1, kLargeRows, kIn},
+                   .buffer = x_large_data});
+    ASSERT_THAT(prefill.SetInput("x", fed), IsOk());
+    ASSERT_THAT(prefill.Run(), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                    prefill.GetFloatOutput("y"));
+    EXPECT_THAT(actual,
+                testing::Pointwise(testing::FloatNear(1e-4f), expected_large));
+  }
+}
+
 }  // namespace
 }  // namespace litert::tensor

@@ -53,6 +53,7 @@ limitations under the License.
 #include "tensor/models/common/transformer_blocks.h"
 #include "tensor/models/common/transformer_ops_graph.h"
 #include "tensor/models/common/transformer_ops_ml_drift.h"
+#include "tensor/runners/ml_drift/ml_drift_dummy_weight_creator.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
 #include "tensor/utils/matchers.h"  // IWYU pragma: keep
@@ -261,9 +262,10 @@ TEST(MlDriftConversionOrderTest, FusesLayer0PleGateSliceMulIntoFullyConnected) {
   constexpr int kPleDim = 16;
   constexpr int kLayers = 2;
   TensorMLD hidden({.type = Type::kFP32, .shape = {1, 1, kHidden}});
+  const std::vector<float> w_gate_data(kPleDim * kHidden, 0.1f);
   TensorMLD w_gate({.type = Type::kFP32,
                     .shape = {kPleDim, kHidden},
-                    .buffer = std::vector<float>(kPleDim * kHidden, 0.1f)});
+                    .buffer = w_gate_data});
   TensorMLD ple_proj({.type = Type::kFP32, .shape = {1, 1, kLayers * kPleDim}});
   TensorMLD ple_emb({.type = Type::kFP32, .shape = {1, 1, kLayers * kPleDim}});
   TensorMLD ple_norm({.type = Type::kFP32,
@@ -292,6 +294,11 @@ TEST(MlDriftConversionOrderTest, FusesLayer0PleGateSliceMulIntoFullyConnected) {
   MlDriftBuildContext ctx;
   ctx.gpu_model_builder = &builder;
   ctx.default_float_type = ml_drift::DataType::kFloat32;
+  MlDriftDummyWeightCreator weight_creator(&builder);
+  ASSERT_OK_AND_ASSIGN(auto w_gate_handle,
+                       weight_creator.CreateFcWeights<float>(
+                           w_gate, w_gate_data, ml_drift::DataType::kFloat32));
+  ctx.graph_tensor_to_handle.insert({w_gate.GetRaw(), w_gate_handle});
   ASSERT_OK_AND_ASSIGN(auto handles, AppendGpuModelBuilder(ctx, {out}));
 
   std::vector<ml_drift::ValueId> input_ids;
