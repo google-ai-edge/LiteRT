@@ -1677,6 +1677,50 @@ cc_test(
     ],
 )
 
+# The model of the partition or compile call in progress, through which a
+# predicate or lowering over a region op reads its body subgraph.
+cc_library(
+    name = "region_source",
+    hdrs = ["region_source.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+# Single-element INT32 shlo.scatter and static tfl.broadcast_to matchers,
+# without TensorRT.
+cc_library(
+    name = "element_scatter",
+    hdrs = ["element_scatter.h"],
+    deps = [
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "element_scatter_test",
+    srcs = ["element_scatter_test.cc"],
+    deps = [
+        ":element_scatter",
+        ":quant_attention_test_graph",
+        ":region_source",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The model of the partition call in progress, through which a predicate over
 # a composite reads its decomposition.
 cc_library(
@@ -2041,6 +2085,7 @@ cc_library(
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
         ":diffusion_lowering",
+        ":element_scatter",
         ":float_fused_attention",
         ":float_head_chunks",
         ":float_ring_fused_sdpa",
@@ -2065,6 +2110,7 @@ cc_library(
         ":qsa_position_preamble",
         ":quant_attention_plugin",
         ":quant_linear_plugin",
+        ":region_source",
         ":rotated_linear_decomposition",
         ":rotated_linear_gemm_group_plugin",
         ":rotated_linear_op",
@@ -2499,9 +2545,11 @@ litert_dynamic_lib(
     deps = [
         ":argmax_head",
         ":aux_stream_policy",
+        ":cache_extension",
         ":decomposition_source",
         ":diffusion_lowering",
         ":qsa_position_preamble",
+        ":region_source",
         ":shared_kv_heads_match",
         ":state_readers",
         ":tensorrt_graph_builder",
@@ -2806,6 +2854,57 @@ cc_test(
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# BROADCAST_TO and single-element shlo.scatter (element_scatter.h): lowering
+# accuracy and cache-extension partition policy gating.
+cc_test(
+    name = "broadcast_scatter_graph_test",
+    srcs = ["broadcast_scatter_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    # Same Windows import-link rule as compiler_plugin_test.
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":compiler_plugin",  # buildcleaner: keep
+        ":element_scatter",
+        ":region_source",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",

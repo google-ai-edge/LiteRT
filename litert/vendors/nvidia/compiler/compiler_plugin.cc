@@ -59,9 +59,11 @@
 #include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/argmax_head.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
+#include "litert/vendors/nvidia/compiler/cache_extension.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
+#include "litert/vendors/nvidia/compiler/region_source.h"
 #include "litert/vendors/nvidia/compiler/shared_kv_heads_match.h"
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
@@ -97,7 +99,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 88;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 89;
 
 enum class PartitionPolicy {
   kDefault,
@@ -930,6 +932,9 @@ std::string BuildCompilerSdkVersion() {
       // rows of the graph's own instead of running it on the CUDA attention
       // plugin (cache_extension.h).
       "LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_ATTENTION",
+      // =0: keep BROADCAST_TO and single-element SCATTER on the CPU even in
+      // graphs with cache-extension attention (element_scatter.h).
+      "LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_GRAPH_OPS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -2413,6 +2418,23 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
         return false;
     }
   };
+  // Graphs that extend read-only caches (cache_extension.h) hold a static
+  // BROADCAST_TO on the activation path and single-element INT32 SCATTER ops
+  // for attention params; leaving them on the CPU splits the partition around
+  // each. Gate them on cache-extension attention so no other graph changes.
+  // LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_GRAPH_OPS=0 leaves them on CPU.
+  const bool has_cache_extension =
+      policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet() &&
+      EnvEnabled("LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_GRAPH_OPS",
+                 /*default_value=*/true) &&
+      litert::nvidia::HasCacheExtensionAttention(graph);
+  const auto cache_extension_graph_op = [&](const litert::compiler::Op& op) {
+    if (!has_cache_extension) {
+      return false;
+    }
+    return op.Code() == kLiteRtOpCodeTflBroadcastTo ||
+           op.Code() == kLiteRtOpCodeShloScatter;
+  };
   // The position preamble of a QSA graph or a step graph
   // (qsa_position_preamble.h): its table lookups and the SELECT and SIGN of
   // its integer divisions run in the engine, which then reads the rotary
@@ -2439,7 +2461,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
     ++total_ops;
     const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
     const bool listed = IsPolicyAllowedOp(op, policy) || engine_hash_op(op) ||
-                        l2_clip_graph_op(op);
+                        l2_clip_graph_op(op) || cache_extension_graph_op(op);
     const bool in_position_preamble = position_preamble.count(op.Get()) != 0;
     const bool in_argmax_head = argmax_heads.count(op.Get()) != 0;
     const bool policy_allowed =
@@ -3218,6 +3240,7 @@ LiteRtStatus LiteRtCompilerPluginPartitionV2(
   LITERT_RETURN_IF_ERROR(compiler_plugin->ctx->get_model_subgraph(
       model, subgraph_index, &subgraph));
   const litert::nvidia::ScopedDecompositionSource decompositions(model);
+  const litert::nvidia::ScopedRegionSource regions(model);
   return LiteRtCompilerPluginPartition(compiler_plugin, soc_model, subgraph,
                                        selected_ops);
 }
@@ -3239,6 +3262,7 @@ LiteRtStatus LiteRtCompilerPluginCompileV2(
   if (num_entry_subgraphs > model.NumSubgraphs()) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  const litert::nvidia::ScopedRegionSource regions(partitions);
   return CompileEntries(compiler_plugin, soc_model, partitions,
                         num_entry_subgraphs, compiled_result);
 }

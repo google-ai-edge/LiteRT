@@ -64,6 +64,7 @@
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/element_scatter.h"
 #include "litert/vendors/nvidia/compiler/float_fused_attention.h"
 #include "litert/vendors/nvidia/compiler/float_head_chunks.h"
 #include "litert/vendors/nvidia/compiler/float_ring_fused_sdpa.h"
@@ -89,6 +90,7 @@
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/region_source.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_decomposition.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_gemm_group_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
@@ -5783,6 +5785,15 @@ Expected<bool> IsFillSupported(const Op& op) {
          value_type.ElementType() == output_type.ElementType();
 }
 
+Expected<bool> IsBroadcastToSupported(const Op& op) {
+  return MatchStaticBroadcast(op, MaxTensorRtFillBytes()).broadcast.has_value();
+}
+
+Expected<bool> IsScatterSupported(const Op& op) {
+  return MatchElementScatter(op, RegionBody(op), MaxTensorRtFillBytes())
+      .scatter.has_value();
+}
+
 Expected<bool> IsPackSupported(const Op& op) {
   if (op.Inputs().empty() || op.Outputs().size() != 1) {
     return false;
@@ -11346,6 +11357,102 @@ class TensorRtGraphBuilder {
         auto* constant,
         AddRepeatedScalarConstant(op.Inputs()[1], op.Outputs()[0]));
     return SetOutputTensor(op.Outputs()[0], constant);
+  }
+
+  // A static BROADCAST_TO (element_scatter.h): Select(constant true of the
+  // output's static shape, x, x) after rank extension. Both branches are the
+  // same tensor so the output keeps the type x has in the engine with no
+  // cast. Never calls GetTensor on input 1 (the target shape, which may be
+  // INT64).
+  Expected<void> LowerBroadcastTo(const Op& op) {
+    const StaticBroadcastMatch match =
+        MatchStaticBroadcast(op, MaxTensorRtFillBytes());
+    if (!match.broadcast.has_value()) {
+      return Error(
+          kLiteRtStatusErrorUnsupported,
+          std::string("Unsupported tfl.broadcast_to op: ") +
+              (match.reject_reason != nullptr ? match.reject_reason : ""));
+    }
+    const StaticBroadcast& broadcast = *match.broadcast;
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(
+        input, ExpandRankForElementwise(
+                   input, static_cast<int>(broadcast.output_rank)));
+    nvinfer1::Dims dims{};
+    dims.nbDims = static_cast<int32_t>(broadcast.output_rank);
+    for (size_t i = 0; i < broadcast.output_rank; ++i) {
+      dims.d[i] = broadcast.output_dims[i];
+    }
+    owned_weights_.emplace_back(static_cast<size_t>(broadcast.output_elements),
+                                1);
+    nvinfer1::Weights mask_weights{
+        nvinfer1::DataType::kBOOL, owned_weights_.back().data(),
+        static_cast<int64_t>(broadcast.output_elements)};
+    auto* mask_layer = network_->addConstant(dims, mask_weights);
+    if (mask_layer == nullptr || mask_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT broadcast mask constant");
+    }
+    mask_layer->getOutput(0)->setName(KeepName(UniqueName("broadcast_mask")));
+    auto* layer =
+        network_->addSelect(*mask_layer->getOutput(0), *input, *input);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT broadcast select layer");
+    }
+    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
+  }
+
+  // A single-element INT32 scatter (element_scatter.h) whose update
+  // computation assigns the new value: Select(one-hot BOOL constant of the
+  // operand's shape, update reshaped to rank R, operand). Never calls
+  // GetTensor on the index input.
+  Expected<void> LowerScatter(const Op& op) {
+    const ElementScatterMatch match =
+        MatchElementScatter(op, RegionBody(op), MaxTensorRtFillBytes());
+    if (!match.scatter.has_value()) {
+      return Error(
+          kLiteRtStatusErrorUnsupported,
+          std::string("Unsupported shlo.scatter op: ") +
+              (match.reject_reason != nullptr ? match.reject_reason : ""));
+    }
+    const ElementScatter& scatter = *match.scatter;
+    LITERT_ASSIGN_OR_RETURN(auto* operand, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* update, GetTensor(op.Inputs()[2]));
+    nvinfer1::Dims dims{};
+    nvinfer1::Dims ones{};
+    dims.nbDims = static_cast<int32_t>(scatter.rank);
+    ones.nbDims = dims.nbDims;
+    for (size_t i = 0; i < scatter.rank; ++i) {
+      dims.d[i] = scatter.dims[i];
+      ones.d[i] = 1;
+    }
+    const auto update_dims = update->getDimensions();
+    bool same_ones = update_dims.nbDims == ones.nbDims;
+    for (int i = 0; same_ones && i < ones.nbDims; ++i) {
+      same_ones = update_dims.d[i] == 1;
+    }
+    if (!same_ones) {
+      LITERT_ASSIGN_OR_RETURN(update, ReshapeTensor(update, ones));
+    }
+    owned_weights_.emplace_back(static_cast<size_t>(scatter.elements), 0);
+    owned_weights_.back()[static_cast<size_t>(scatter.offset)] = 1;
+    nvinfer1::Weights mask_weights{nvinfer1::DataType::kBOOL,
+                                   owned_weights_.back().data(),
+                                   static_cast<int64_t>(scatter.elements)};
+    auto* mask_layer = network_->addConstant(dims, mask_weights);
+    if (mask_layer == nullptr || mask_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT one-hot scatter mask constant");
+    }
+    mask_layer->getOutput(0)->setName(KeepName(UniqueName("scatter_mask")));
+    auto* layer =
+        network_->addSelect(*mask_layer->getOutput(0), *update, *operand);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT scatter select layer");
+    }
+    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
   Expected<void> LowerSoftmax(const Op& op) {
@@ -30484,6 +30591,10 @@ class TensorRtGraphBuilder {
         return LowerDequantize(op);
       case kLiteRtOpCodeTflFill:
         return LowerFill(op);
+      case kLiteRtOpCodeTflBroadcastTo:
+        return LowerBroadcastTo(op);
+      case kLiteRtOpCodeShloScatter:
+        return LowerScatter(op);
       case kLiteRtOpCodeTflSoftmax:
         return LowerSoftmax(op);
       case kLiteRtOpCodeTflReshape:
@@ -30930,6 +31041,12 @@ bool IsTensorRtOpSupported(const Op& op) {
     case kLiteRtOpCodeTflFill:
       result = IsFillSupported(op);
       break;
+    case kLiteRtOpCodeTflBroadcastTo:
+      result = IsBroadcastToSupported(op);
+      break;
+    case kLiteRtOpCodeShloScatter:
+      result = IsScatterSupported(op);
+      break;
     case kLiteRtOpCodeTflSoftmax:
       result = IsSoftmaxSupported(op);
       break;
@@ -31033,6 +31150,15 @@ TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
       return {};
     }
     return {kCacheExtensionTrackedKind, CacheExtensionRejectReason(op)};
+  }
+  if (op.Code() == kLiteRtOpCodeTflBroadcastTo) {
+    return {kBroadcastToTrackedKind,
+            MatchStaticBroadcast(op, MaxTensorRtFillBytes()).reject_reason};
+  }
+  if (op.Code() == kLiteRtOpCodeShloScatter) {
+    return {kElementScatterTrackedKind,
+            MatchElementScatter(op, RegionBody(op), MaxTensorRtFillBytes())
+                .reject_reason};
   }
   if (op.Code() == kLiteRtOpCodeShloComposite) {
     const std::string name = CompositeOpName(op);

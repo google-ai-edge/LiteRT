@@ -117,12 +117,14 @@ bool IsTensorRtOpSupported(const litert::compiler::Op& op);
 // An op of a kind the compile log counts per signature (tracked_ops_log.h):
 // the odml.rotated_linear composite, the "moe" custom op, the
 // odml.fused_sdpa_cache_update composite over float caches, a
-// FULLY_CONNECTED whose float weights exceed the byte cap ("float_head"), and
-// a CONCATENATION that odml.sdpa_transposed reads as a cache
-// ("cache_extension").
+// FULLY_CONNECTED whose float weights exceed the byte cap ("float_head"), a
+// CONCATENATION that odml.sdpa_transposed reads as a cache
+// ("cache_extension"), BROADCAST_TO ("tfl.broadcast_to"), and SCATTER
+// ("shlo.scatter").
 struct TensorRtTrackedOp {
   // "odml.rotated_linear", "moe", "odml.fused_sdpa_cache_update",
-  // "float_head" or "cache_extension"; null for every other op.
+  // "float_head", "cache_extension", "tfl.broadcast_to" or "shlo.scatter";
+  // null for every other op.
   const char* kind = nullptr;
   // Null when IsTensorRtOpSupported takes the op, else a stable token that
   // says why not. For a "cache_extension", why the CONCATENATION is not an
