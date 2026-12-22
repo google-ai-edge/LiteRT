@@ -43,6 +43,7 @@
 #include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/cc/litert_opaque_options.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/cc/litert_tensor_buffer.h"
@@ -50,6 +51,7 @@
 #include "litert/cc/options/litert_magic_number_options.h"
 #include "litert/cc/options/litert_runtime_options.h"
 #include "litert/experimental/custom_ops/gated_delta_net/gated_delta_update_litert_custom_op.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/tools/signature_check.h"
 #include "litert/vendors/nvidia/tools/signature_check_index.h"
 #include "litert/vendors/nvidia/tools/signature_check_model.h"
@@ -139,22 +141,166 @@ Expected<size_t> ElementSize(size_t size, const std::vector<size_t>& places) {
   return size / places.size();
 }
 
-// The bytes of the tensor of `buffer`. A buffer that holds fewer is a float
-// cache that its engine keeps in 16 bits: what it holds is not the tensor.
-Expected<size_t> TensorSize(TensorBuffer& buffer) {
-  LITERT_ASSIGN_OR_RETURN(const size_t size, buffer.PackedSize());
+// Logical packed size and storage format of `buffer`. A FLOAT32 tensor whose
+// buffer holds half its packed bytes is a cache that its engine stores in IEEE
+// binary16.
+struct BufferStorage {
+  size_t packed = 0;
+  bool half_stored = false;
+};
+
+Expected<BufferStorage> StorageOf(TensorBuffer& buffer) {
+  LITERT_ASSIGN_OR_RETURN(const auto type, buffer.TensorType());
+  LITERT_ASSIGN_OR_RETURN(const size_t packed, buffer.PackedSize());
   LITERT_ASSIGN_OR_RETURN(const size_t held, buffer.Size());
-  if (held < size) {
-    return Invalid(absl::StrCat(
-        "the buffer holds ", held, " bytes of a tensor of ", size,
-        ": a cache that its engine stores in 16 bits "
-        "(LITERT_NVIDIA_TENSORRT_CACHE_STORAGE=native keeps the tensor's "
-        "type)"));
+  if (held >= packed) {
+    return BufferStorage{packed, /*half_stored=*/false};
   }
-  return size;
+  if (type.ElementType() == ElementType::Float32 &&
+      packed % sizeof(float) == 0 && held == packed / 2) {
+    return BufferStorage{packed, /*half_stored=*/true};
+  }
+  return Invalid(absl::StrCat("the buffer holds ", held, " bytes of a ",
+                              TypeName(type.ElementType()), " tensor of ",
+                              packed, " bytes"));
 }
 
 }  // namespace
+
+uint16_t FloatToHalfBits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+  const uint32_t exp = (bits >> 23) & 0xFFu;
+  const uint32_t frac = bits & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    if (frac == 0u) {
+      return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | 0x7E00u |
+                                 static_cast<uint16_t>(frac >> 13));
+  }
+  if (exp == 0u) {
+    return sign;
+  }
+  const int32_t h_exp = static_cast<int32_t>(exp) - 112;
+  if (h_exp <= 0) {
+    if (h_exp < -10) {
+      return sign;
+    }
+    const uint32_t mantissa = frac | 0x800000u;
+    const uint32_t shift = static_cast<uint32_t>(14 - h_exp);
+    uint32_t half = mantissa >> shift;
+    const uint32_t rest = mantissa & ((1u << shift) - 1u);
+    const uint32_t halfway = 1u << (shift - 1u);
+    if (rest > halfway || (rest == halfway && (half & 1u) != 0u)) {
+      ++half;
+    }
+    return static_cast<uint16_t>(sign | half);
+  }
+  if (h_exp >= 31) {
+    return static_cast<uint16_t>(sign | 0x7C00u);
+  }
+  uint32_t half = (static_cast<uint32_t>(h_exp) << 10) | (frac >> 13);
+  const uint32_t rest = frac & 0x1FFFu;
+  if (rest > 0x1000u || (rest == 0x1000u && (half & 1u) != 0u)) {
+    ++half;
+  }
+  return static_cast<uint16_t>(sign | half);
+}
+
+float HalfBitsToFloat(uint16_t half) {
+  const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
+  const uint32_t exp = (half >> 10) & 0x1Fu;
+  const uint32_t frac = half & 0x3FFu;
+  uint32_t bits = 0;
+  if (exp == 0u) {
+    if (frac == 0u) {
+      bits = sign;
+    } else {
+      uint32_t m = frac;
+      uint32_t e = 113u;
+      while ((m & 0x400u) == 0u) {
+        m <<= 1;
+        --e;
+      }
+      bits = sign | (e << 23) | ((m & 0x3FFu) << 13);
+    }
+  } else if (exp == 31u) {
+    bits = frac == 0u ? (sign | 0x7F800000u)
+                      : (sign | 0x7FC00000u | (frac << 13));
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (frac << 13);
+  }
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+Expected<std::string> UnpackHalfToFloat32(const void* src, size_t src_bytes,
+                                          const std::vector<size_t>& places) {
+  if (src_bytes % sizeof(uint16_t) != 0) {
+    return Invalid(absl::StrCat("half buffer of ", src_bytes,
+                                " bytes is not a whole number of halves"));
+  }
+  const size_t count = src_bytes / sizeof(uint16_t);
+  if (!places.empty() && places.size() != count) {
+    return Invalid(absl::StrCat("half buffer of ", count,
+                                " elements does not match ", places.size(),
+                                " places"));
+  }
+  if (count > 0 && src == nullptr) {
+    return Invalid("half buffer source is null");
+  }
+  std::string out(count * sizeof(float), '\0');
+  const char* in = static_cast<const char*>(src);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t place = places.empty() ? i : places[i];
+    if (place >= count) {
+      return Invalid("place index is past the end of the half buffer");
+    }
+    uint16_t half = 0;
+    std::memcpy(&half, in + place * sizeof(uint16_t), sizeof(half));
+    const float value = HalfBitsToFloat(half);
+    std::memcpy(&out[i * sizeof(float)], &value, sizeof(value));
+  }
+  return out;
+}
+
+Expected<void> PackFloat32ToHalf(const void* src, size_t src_bytes,
+                                 const std::vector<size_t>& places, void* dst,
+                                 size_t dst_bytes) {
+  if (src_bytes % sizeof(float) != 0) {
+    return Invalid(absl::StrCat("float32 input of ", src_bytes,
+                                " bytes is not a whole number of floats"));
+  }
+  const size_t count = src_bytes / sizeof(float);
+  if (dst_bytes != count * sizeof(uint16_t)) {
+    return Invalid(absl::StrCat("half buffer holds ", dst_bytes, " bytes, not ",
+                                count * sizeof(uint16_t)));
+  }
+  if (!places.empty() && places.size() != count) {
+    return Invalid(absl::StrCat("float32 input of ", count,
+                                " elements does not match ", places.size(),
+                                " places"));
+  }
+  if (count > 0 && (src == nullptr || dst == nullptr)) {
+    return Invalid("half pack buffer pointer is null");
+  }
+  const char* in = static_cast<const char*>(src);
+  char* out = static_cast<char*>(dst);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t place = places.empty() ? i : places[i];
+    if (place >= count) {
+      return Invalid("place index is past the end of the half buffer");
+    }
+    float value = 0.0f;
+    std::memcpy(&value, in + i * sizeof(float), sizeof(value));
+    const uint16_t half = FloatToHalfBits(value);
+    std::memcpy(out + place * sizeof(uint16_t), &half, sizeof(half));
+  }
+  return {};
+}
 
 Expected<std::vector<size_t>> ElementPlaces(
     const std::vector<int32_t>& dims, const std::vector<uint32_t>& strides) {
@@ -191,17 +337,21 @@ Expected<std::vector<size_t>> ElementPlaces(
 }
 
 Expected<std::string> ReadBuffer(TensorBuffer& buffer) {
-  LITERT_ASSIGN_OR_RETURN(const size_t size, TensorSize(buffer));
+  LITERT_ASSIGN_OR_RETURN(const BufferStorage storage, StorageOf(buffer));
   LITERT_ASSIGN_OR_RETURN(const auto places, Places(buffer));
   LITERT_ASSIGN_OR_RETURN(auto lock,
                           TensorBufferScopedLock::Create<const uint8_t>(
                               buffer, TensorBuffer::LockMode::kRead));
+  if (storage.half_stored) {
+    return UnpackHalfToFloat32(lock.second, storage.packed / 2, places);
+  }
   const char* held = reinterpret_cast<const char*>(lock.second);
   if (places.empty()) {
-    return std::string(held, size);
+    return std::string(held, storage.packed);
   }
-  LITERT_ASSIGN_OR_RETURN(const size_t element, ElementSize(size, places));
-  std::string bytes(size, '\0');
+  LITERT_ASSIGN_OR_RETURN(const size_t element,
+                          ElementSize(storage.packed, places));
+  std::string bytes(storage.packed, '\0');
   for (size_t i = 0; i < places.size(); ++i) {
     std::memcpy(&bytes[i * element], held + places[i] * element, element);
   }
@@ -210,15 +360,19 @@ Expected<std::string> ReadBuffer(TensorBuffer& buffer) {
 
 Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data,
                            size_t size) {
-  LITERT_ASSIGN_OR_RETURN(const size_t packed, TensorSize(buffer));
-  if (packed != size) {
-    return Invalid(
-        absl::StrCat("the buffer holds ", packed, " bytes, not ", size));
+  LITERT_ASSIGN_OR_RETURN(const BufferStorage storage, StorageOf(buffer));
+  if (storage.packed != size) {
+    return Invalid(absl::StrCat("the buffer holds ", storage.packed,
+                                " bytes, not ", size));
   }
   LITERT_ASSIGN_OR_RETURN(const auto places, Places(buffer));
   LITERT_ASSIGN_OR_RETURN(auto lock,
                           TensorBufferScopedLock::Create<uint8_t>(
                               buffer, TensorBuffer::LockMode::kWrite));
+  if (storage.half_stored) {
+    return PackFloat32ToHalf(data, size, places, lock.second,
+                             storage.packed / 2);
+  }
   if (places.empty()) {
     std::memcpy(lock.second, data, size);
     return {};
@@ -232,6 +386,50 @@ Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data,
 }
 
 namespace {
+
+// Self-owning opaque option payload (a C struct of `num_inputs` and
+// `input_names`): `input_names` points into `names`, which stay alive until
+// LiteRT invokes the option destructor.
+template <typename Payload>
+struct OwnedCacheInputNames : Payload {
+  explicit OwnedCacheInputNames(std::vector<std::string> cache_input_names)
+      : names(std::move(cache_input_names)) {
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    name_pointers.reserve(names.size());
+    for (const auto& name : names) {
+      name_pointers.push_back(name.c_str());
+    }
+    this->num_inputs = static_cast<uint32_t>(name_pointers.size());
+    this->input_names = name_pointers.empty() ? nullptr : name_pointers.data();
+  }
+
+  std::vector<std::string> names;
+  std::vector<const char*> name_pointers;
+};
+
+template <typename Payload>
+Expected<OpaqueOptions> CreateCacheInputNameOptions(
+    const char* identifier, uint64_t (*hash)(const void*),
+    std::vector<std::string> names) {
+  for (const std::string& name : names) {
+    if (name.empty()) {
+      return Invalid("Shared cache input name must not be empty");
+    }
+  }
+  auto payload =
+      std::make_unique<OwnedCacheInputNames<Payload>>(std::move(names));
+  LITERT_ASSIGN_OR_RETURN(
+      auto opaque_options,
+      OpaqueOptions::Create(
+          identifier, static_cast<Payload*>(payload.get()), [](void* data) {
+            delete static_cast<OwnedCacheInputNames<Payload>*>(
+                static_cast<Payload*>(data));
+          }));
+  payload.release();
+  LITERT_RETURN_IF_ERROR(opaque_options.SetHash(hash));
+  return opaque_options;
+}
 
 // Gives the variable `name` of the environment the value `value` unless it
 // has one that is not empty, and returns the value it then has.
@@ -363,6 +561,27 @@ class Session {
       LITERT_ASSIGN_OR_RETURN(auto& runtime, options.GetRuntimeOptions());
       LITERT_RETURN_IF_ERROR(runtime.SetCompressQuantizationZeroPoints(true));
     }
+    if (options_.npu && options_.shared_read_only_caches) {
+      const ReadOnlyCacheNames caches =
+          file_->ReadOnlyCacheTensorNames(signatures);
+      if (!caches.shared.empty()) {
+        LITERT_ASSIGN_OR_RETURN(auto shared_option,
+                                CreateSharedCacheInputsOption(caches.shared));
+        LITERT_RETURN_IF_ERROR(
+            options.AddOpaqueOptions(std::move(shared_option)));
+      }
+      if (!caches.transposed_values.empty()) {
+        LITERT_ASSIGN_OR_RETURN(
+            auto value_option,
+            CreateReadOnlyValueCacheOption(caches.transposed_values));
+        LITERT_RETURN_IF_ERROR(
+            options.AddOpaqueOptions(std::move(value_option)));
+      }
+      ABSL_LOG(INFO) << "shared_read_only_caches: " << caches.shared.size()
+                     << " shared cache inputs, "
+                     << caches.transposed_values.size()
+                     << " transposed value caches";
+    }
     {
       const std::vector<absl::string_view> selected(signatures.begin(),
                                                     signatures.end());
@@ -379,18 +598,23 @@ class Session {
     // model on the CPU without a word: that is not a run through the plugin.
     LITERT_ASSIGN_OR_RETURN(const auto metrics, model_->GetDelegationMetrics());
     bool plugin = false;
+    int npu_delegated_ops = 0;
     for (const auto& accelerator : metrics.accelerators) {
       ABSL_LOG(INFO) << accelerator.accelerator_name << ": "
                      << accelerator.delegated_node_count << " of "
                      << metrics.total_node_count << " ops in "
                      << accelerator.partition_count << " partitions";
-      plugin |= (accelerator.hardware_type & kLiteRtHwAcceleratorNpu) != 0;
+      if ((accelerator.hardware_type & kLiteRtHwAcceleratorNpu) != 0) {
+        plugin = true;
+        npu_delegated_ops += accelerator.delegated_node_count;
+      }
     }
-    if (options_.npu && !plugin) {
-      return Error(kLiteRtStatusErrorRuntimeFailure,
-                   "No op of the model went to the plugin: is --runtime_libs "
-                   "the directory of the compiler plugin and the dispatch "
-                   "library, and can they load?");
+    LITERT_RETURN_IF_ERROR(CheckNpuDelegation(
+        options_.npu, options_.expect_npu_ops, plugin, npu_delegated_ops,
+        metrics.total_node_count));
+    if (options_.npu && options_.expect_npu_ops == ExpectNpuOps::kNone) {
+      ABSL_LOG(INFO) << "No ops delegated to the plugin "
+                        "(--expect_npu_ops=none); running on CPU";
     }
     // The tokens are below the width of the logits: this model's `decode`,
     // or the run's that the `hidden` rows come from.
@@ -403,19 +627,26 @@ class Session {
     if (!options_.hidden_from.empty()) {
       LITERT_ASSIGN_OR_RETURN(const auto records,
                               ReadIndex(options_.hidden_from));
+      std::map<int, HiddenRow> activations_hidden;
       for (const Record& record : records) {
         if (!record.error.empty() || record.kind != "output") continue;
         if (record.tensor == "logits" && vocab_ == 0) {
           vocab_ = record.shape.empty() ? 0 : record.shape.back();
         }
-        if (record.tensor != "mtp_hidden" || record.dtype != "float32" ||
-            record.shape.size() != 3 || record.shape[1] != record.width) {
+        if ((record.tensor != "mtp_hidden" && record.tensor != "activations") ||
+            record.dtype != "float32" || record.shape.size() != 3 ||
+            record.shape[1] != record.width) {
           continue;
         }
+        auto& target =
+            record.tensor == "mtp_hidden" ? hidden_ : activations_hidden;
         for (int row = 0; row < record.rows; ++row) {
-          hidden_.emplace(record.pos + row,
-                          HiddenRow{record.file, row, record.width});
+          target.emplace(record.pos + row,
+                         HiddenRow{record.file, row, record.width});
         }
+      }
+      if (hidden_.empty()) {
+        hidden_ = std::move(activations_hidden);
       }
     }
     if (vocab_ == 0) vocab_ = 256;
@@ -713,6 +944,34 @@ class Session {
       }
       return WriteBuffer(buffer, values.data(), count * sizeof(float));
     }
+    if (name == "local_mask") {
+      if (dims.size() != 4 || dims[2] != rows.width || dims[3] <= 0 ||
+          count != static_cast<size_t>(rows.width) * dims[3]) {
+        return unexpected;
+      }
+      const size_t ring = static_cast<size_t>(dims[3]);
+      const int ring_i = static_cast<int>(ring);
+      const auto attends = [&](size_t i) {
+        const int row = static_cast<int>(i / ring);
+        const int column = static_cast<int>(i % ring);
+        if (row >= rows.valid) return false;
+        const int query_step = position + row;
+        const int diff = query_step - column;
+        const int distance = ((diff % ring_i) + ring_i) % ring_i;
+        return distance <= query_step && distance <= ring_i - rows.valid;
+      };
+      if (element == ElementType::Bool) {
+        std::vector<uint8_t> values(count);
+        for (size_t i = 0; i < count; ++i) values[i] = attends(i) ? 1 : 0;
+        return WriteBuffer(buffer, values.data(), count);
+      }
+      if (element != ElementType::Float32) return unexpected;
+      std::vector<float> values(count);
+      for (size_t i = 0; i < count; ++i) {
+        values[i] = attends(i) ? 0.0f : options_.masked_value;
+      }
+      return WriteBuffer(buffer, values.data(), count * sizeof(float));
+    }
     if (name == "param_tensor") {
       if (element != ElementType::Int32 || count < 3) return unexpected;
       std::vector<int32_t> values(count, 0);
@@ -946,6 +1205,51 @@ class Session {
 
 }  // namespace
 
+Expected<ExpectNpuOps> ParseExpectNpuOps(const std::string& value) {
+  if (value == "any") return ExpectNpuOps::kAny;
+  if (value == "none") return ExpectNpuOps::kNone;
+  if (value == "some") return ExpectNpuOps::kSome;
+  return Invalid(absl::StrCat("--expect_npu_ops must be any, none, or some, "
+                              "got: ",
+                              value));
+}
+
+Expected<void> CheckNpuDelegation(bool npu, ExpectNpuOps expect,
+                                  bool plugin_present, int npu_delegated_ops,
+                                  int total_ops) {
+  if (!npu) return {};
+  const auto no_plugin = []() {
+    return Error(kLiteRtStatusErrorRuntimeFailure,
+                 "No op of the model went to the plugin: is --runtime_libs "
+                 "the directory of the compiler plugin and the dispatch "
+                 "library, and can they load?");
+  };
+  switch (expect) {
+    case ExpectNpuOps::kAny:
+      if (!plugin_present) return no_plugin();
+      return {};
+    case ExpectNpuOps::kSome:
+      if (!plugin_present) return no_plugin();
+      if (npu_delegated_ops <= 0) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     absl::StrCat("Expected NPU ops (--expect_npu_ops=some), "
+                                  "but 0 of ",
+                                  total_ops, " ops went to the plugin"));
+      }
+      return {};
+    case ExpectNpuOps::kNone:
+      if (npu_delegated_ops > 0) {
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     absl::StrCat("Expected no NPU ops "
+                                  "(--expect_npu_ops=none), but ",
+                                  npu_delegated_ops, " of ", total_ops,
+                                  " ops went to the plugin"));
+      }
+      return {};
+  }
+  return Invalid("Unknown ExpectNpuOps mode");
+}
+
 Expected<void> Run(const RunOptions& options) {
   if (options.start < 0 || options.steps < 1 || options.max_dump_mb < 1) {
     return Invalid(
@@ -1084,6 +1388,30 @@ Expected<std::vector<MagicNumberReplacement>> PlanMagicNumbers(
   }
   LITERT_ASSIGN_OR_RETURN(const auto file, ModelFile::Open(model, section, ""));
   return file->PlanMagicNumbers(max_num_tokens);
+}
+
+Expected<ReadOnlyCacheNames> PlanReadOnlyCacheNames(
+    const std::string& model, const std::string& section,
+    const std::vector<std::string>& signatures) {
+  const std::string first_signature =
+      signatures.empty() ? "" : signatures.front();
+  LITERT_ASSIGN_OR_RETURN(const auto file,
+                          ModelFile::Open(model, section, first_signature));
+  return file->ReadOnlyCacheTensorNames(signatures);
+}
+
+Expected<OpaqueOptions> CreateSharedCacheInputsOption(
+    std::vector<std::string> input_names) {
+  return CreateCacheInputNameOptions<LiteRtNvidiaSharedCacheInputs>(
+      LITERT_NVIDIA_SHARED_CACHE_INPUTS_ID, HashSharedCacheInputs,
+      std::move(input_names));
+}
+
+Expected<OpaqueOptions> CreateReadOnlyValueCacheOption(
+    std::vector<std::string> input_names) {
+  return CreateCacheInputNameOptions<LiteRtNvidiaReadOnlyValueCacheOptions>(
+      LITERT_NVIDIA_READ_ONLY_VALUE_CACHE_OPTIONS_ID,
+      HashReadOnlyValueCacheOptions, std::move(input_names));
 }
 
 }  // namespace litert::nvidia::signature_check
