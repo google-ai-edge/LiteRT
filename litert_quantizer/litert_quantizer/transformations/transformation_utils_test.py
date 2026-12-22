@@ -192,7 +192,7 @@ class TransformationUtilsTest(parameterized.TestCase):
   ):
     """Tests if the constant tensor is added to the model."""
     ret = transformation_utils.add_new_constant_tensor(
-        tensor_name="test_tensor",
+        tensor_name=b"test_tensor",
         data=tensor_data,
         tensor_type=tensor_type,
         subgraph=self.model.subgraphs[0],
@@ -200,7 +200,7 @@ class TransformationUtilsTest(parameterized.TestCase):
     )
     self.assertEqual(ret, len(self.model.subgraphs[0].tensors) - 1)
     self.assertEqual(
-        str(self.model.subgraphs[0].tensors[-1].name), "test_tensor"
+        self.model.subgraphs[0].tensors[-1].name, b"test_tensor"
     )
     self.assertEqual(
         expected_type,
@@ -242,14 +242,14 @@ class TransformationUtilsTest(parameterized.TestCase):
   ):
     """Tests if the activation tensor is added to the subgraph."""
     ret = transformation_utils.add_new_activation_tensor(
-        tensor_name="test_tensor",
+        tensor_name=b"test_tensor",
         shape=tensor_shape,
         tensor_type=tensor_type,
         subgraph=self.model.subgraphs[0],
     )
     self.assertEqual(ret, len(self.model.subgraphs[0].tensors) - 1)
     self.assertEqual(
-        str(self.model.subgraphs[0].tensors[-1].name), "test_tensor"
+        self.model.subgraphs[0].tensors[-1].name, b"test_tensor"
     )
     self.assertEqual(
         expected_type,
@@ -264,7 +264,7 @@ class TransformationUtilsTest(parameterized.TestCase):
     """Tests adding an activation tensor with dynamic shape."""
     subgraph = self.model.subgraphs[0]
     new_id = transformation_utils.add_new_activation_tensor(
-        tensor_name="test_tensor",
+        tensor_name=b"test_tensor",
         shape=[1, -1, -1, 1],
         tensor_type=qtyping.TensorType.FLOAT32,
         subgraph=subgraph,
@@ -272,7 +272,7 @@ class TransformationUtilsTest(parameterized.TestCase):
     # Originally had 4 tensors, new tensor is added at index 4.
     self.assertEqual(new_id, 4)
     self.assertLen(subgraph.tensors, 5)
-    self.assertEqual(subgraph.tensors[-1].name, "test_tensor")
+    self.assertEqual(subgraph.tensors[-1].name, b"test_tensor")
     self.assertEqual(subgraph.tensors[-1].type, qtyping.TensorType.FLOAT32)
     self.assertEqual(subgraph.tensors[-1].shape, [1, 1, 1, 1])
     self.assertEqual(subgraph.tensors[-1].shapeSignature, [1, -1, -1, 1])

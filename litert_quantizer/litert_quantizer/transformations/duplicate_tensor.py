@@ -35,7 +35,7 @@ def duplicate_tensor(
         f' Tensor {tensor_name} is not constant.'
     )
   new_tensor_id = transformation_utils.add_new_constant_tensor(
-      tensor_name=f'{tensor_name}_duplicated',
+      tensor_name=tensor.name + b'_duplicated',
       data=buffer_data,
       tensor_type=tensor.type,
       tensor_shape=tensor.shape,
@@ -45,7 +45,7 @@ def duplicate_tensor(
   )
   # Update the tensor name to avoid name collision in case when tensor is
   # duplicated mulitple times.
-  subgraph.tensors[new_tensor_id].name += f'_{new_tensor_id}'
+  subgraph.tensors[new_tensor_id].name += f'_{new_tensor_id}'.encode('utf-8')
 
   # Update the consumers' input tensor id to the duplicated tensor id.
   # Assuming transformation_input to contain all and only consumers that are

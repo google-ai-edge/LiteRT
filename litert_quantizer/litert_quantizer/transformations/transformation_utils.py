@@ -174,7 +174,7 @@ def get_constant_buffer(
 
 
 def add_new_constant_tensor(
-    tensor_name: str,
+    tensor_name: bytes,
     data: np.ndarray,
     tensor_type: qtyping.TensorType,
     subgraph: qtyping.SubGraphT,
@@ -255,7 +255,7 @@ def add_new_constant_tensor(
 
 
 def add_new_activation_tensor(
-    tensor_name: str,
+    tensor_name: bytes,
     shape: list[int],
     tensor_type: qtyping.TensorType,
     subgraph: qtyping.SubGraphT,

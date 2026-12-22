@@ -391,14 +391,14 @@ class QuantizeTensorTest(parameterized.TestCase):
   ):
     subgraph = self._model.subgraphs[0]
     existing_scale_id = transformation_utils.add_new_constant_tensor(
-        "existing_scale",
+        b"existing_scale",
         scale,
         qtyping.TensorType.FLOAT32,
         subgraph,
         self._model,
     )
     existing_zp_id = transformation_utils.add_new_constant_tensor(
-        "existing_zp",
+        b"existing_zp",
         np.array([-0.5], dtype=np.float32),
         qtyping.TensorType.FLOAT32,
         subgraph,
