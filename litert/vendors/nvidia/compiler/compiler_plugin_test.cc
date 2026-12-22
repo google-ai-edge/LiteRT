@@ -1639,4 +1639,37 @@ TEST_F(CompilerAotTest, ReadOnlyValueCacheOptionsAreCanonicalAndValidated) {
             nullptr);
 }
 
+TEST_F(CompilerAotTest, TinyDenseIslandDroppedUnlessThresholdZero) {
+  // A small 9-op island containing one tiny BATCH_MATMUL (cost 512 < 65536)
+  // over tiny tensors (< min_output_bytes): dropped by default, kept when
+  // LITERT_NVIDIA_TENSORRT_MIN_DENSE_MULTIPLY_ADDS=0.
+  litert::nvidia::quant_test::Graph graph;
+  auto& lhs = graph.Input("lhs", kLiteRtElementTypeFloat32, {1, 4, 16});
+  auto& rhs = graph.Input("rhs", kLiteRtElementTypeFloat32, {1, 16, 8});
+  auto& prod = graph.Tensor("prod", kLiteRtElementTypeFloat32, {1, 4, 8});
+  auto& bmm = graph.Op(kLiteRtOpCodeTflBatchMatmul, {&lhs, &rhs}, {&prod});
+  tflite::BatchMatMulOptionsT bmm_options;
+  tflite::BuiltinOptionsUnion bmm_holder;
+  bmm_holder.Set(std::move(bmm_options));
+  litert::internal::SetTflOptions(bmm, std::move(bmm_holder));
+  LiteRtTensorT* cur = &prod;
+  for (int i = 0; i < 8; ++i) {
+    auto& next = graph.Tensor(("exp_" + std::to_string(i)).c_str(),
+                              kLiteRtElementTypeFloat32, {1, 4, 8});
+    auto& exp_op = graph.Op(kLiteRtOpCodeTflExp, {cur}, {&next});
+    tflite::BuiltinOptionsUnion exp_holder;
+    exp_holder.Set(tflite::ExpOptionsT{});
+    litert::internal::SetTflOptions(exp_op, std::move(exp_holder));
+    cur = &next;
+  }
+  graph.Output(*cur);
+
+  EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 0u);
+  {
+    const ScopedTestEnv zero("LITERT_NVIDIA_TENSORRT_MIN_DENSE_MULTIPLY_ADDS",
+                             "0");
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 9u);
+  }
+}
+
 }  // namespace

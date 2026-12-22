@@ -923,6 +923,35 @@ cc_test(
 # The ops of the position preamble of a graph with QSA composites that the
 # default partition policy takes into the engine: predicates over the graph,
 # without TensorRT.
+# Compute-density checks for small-partition filtering (BATCH_MATMUL, CONV_2D,
+# FULLY_CONNECTED multiply-add thresholds), without TensorRT.
+cc_library(
+    name = "partition_filter",
+    hdrs = ["partition_filter.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "partition_filter_test",
+    srcs = ["partition_filter_test.cc"],
+    deps = [
+        ":partition_filter",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "qsa_position_preamble",
     hdrs = ["qsa_position_preamble.h"],
@@ -2548,6 +2577,7 @@ litert_dynamic_lib(
         ":cache_extension",
         ":decomposition_source",
         ":diffusion_lowering",
+        ":partition_filter",
         ":qsa_position_preamble",
         ":region_source",
         ":shared_kv_heads_match",

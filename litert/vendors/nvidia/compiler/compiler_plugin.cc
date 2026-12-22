@@ -62,6 +62,7 @@
 #include "litert/vendors/nvidia/compiler/cache_extension.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/partition_filter.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/region_source.h"
 #include "litert/vendors/nvidia/compiler/shared_kv_heads_match.h"
@@ -99,7 +100,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 89;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 90;
 
 enum class PartitionPolicy {
   kDefault,
@@ -935,6 +936,11 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep BROADCAST_TO and single-element SCATTER on the CPU even in
       // graphs with cache-extension attention (element_scatter.h).
       "LITERT_NVIDIA_TENSORRT_CACHE_EXTENSION_GRAPH_OPS",
+      // Minimum multiply-adds of an island's BATCH_MATMUL / CONV_2D /
+      // FULLY_CONNECTED ops to exempt a small island from partition filtering
+      // (default 65536; 0 restores the rule that any dense op exempts its
+      // island; partition_filter.h).
+      "LITERT_NVIDIA_TENSORRT_MIN_DENSE_MULTIPLY_ADDS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1694,6 +1700,12 @@ size_t MaxSelectedOpsPerSubgraph(PartitionPolicy policy) {
                            /*default_value=*/0);
 }
 
+uint64_t MinDenseMultiplyAdds() {
+  return static_cast<uint64_t>(EnvSizeTAllowZero(
+      "LITERT_NVIDIA_TENSORRT_MIN_DENSE_MULTIPLY_ADDS",
+      static_cast<size_t>(litert::nvidia::kDefaultMinDenseMultiplyAdds)));
+}
+
 size_t ElementByteSize(litert::ElementType type) {
   switch (type) {
     case litert::ElementType::Float32:
@@ -1740,21 +1752,6 @@ size_t PartitionOutputBytes(const LiteRtCompilerContext* ctx,
     }
   }
   return bytes;
-}
-
-bool ContainsComputeDenseOp(const LiteRtCompilerContext* ctx,
-                            const std::vector<LiteRtOp>& partition) {
-  for (auto* raw_op : partition) {
-    switch (litert::compiler::Op(ctx, raw_op).Code()) {
-      case kLiteRtOpCodeTflBatchMatmul:
-      case kLiteRtOpCodeTflConv2d:
-      case kLiteRtOpCodeTflFullyConnected:
-        return true;
-      default:
-        break;
-    }
-  }
-  return false;
 }
 
 bool ContainsReductionOp(const LiteRtCompilerContext* ctx,
@@ -1804,7 +1801,9 @@ bool ShouldKeepPartition(const LiteRtCompilerContext* ctx,
                   /*default_value=*/true)) {
     return true;
   }
-  if (ContainsComputeDenseOp(ctx, partition) ||
+  const litert::nvidia::IslandDenseCost dense_cost =
+      litert::nvidia::ComputeIslandDenseCost(ctx, partition);
+  if (dense_cost.ExemptsIsland(MinDenseMultiplyAdds()) ||
       ContainsCacheUpdate(ctx, partition)) {
     return true;
   }
@@ -1812,8 +1811,16 @@ bool ShouldKeepPartition(const LiteRtCompilerContext* ctx,
       output_bytes >= MinPartitionOutputBytes(policy)) {
     return true;
   }
-  return partition.size() >= MinPartitionOps(policy) &&
-         output_bytes >= MinPartitionOutputBytes(policy);
+  const bool keep = partition.size() >= MinPartitionOps(policy) &&
+                    output_bytes >= MinPartitionOutputBytes(policy);
+  if (!keep && dense_cost.has_dense_op) {
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX partition filter: dropped an island of "
+               "%zu ops whose dense ops cost %llu multiply-adds",
+               partition.size(),
+               static_cast<unsigned long long>(dense_cost.known_multiply_adds));
+  }
+  return keep;
 }
 
 // The islands of `selected_ops`: each run of selected ops that are consecutive
