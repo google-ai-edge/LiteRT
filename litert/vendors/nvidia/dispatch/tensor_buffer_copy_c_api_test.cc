@@ -708,5 +708,475 @@ TEST_F(TensorBufferCopyCApiTest, ErrorsWriteNothing) {
             kLiteRtStatusErrorInvalidArgument);
 }
 
+// The copies that the caller does not wait for
+// (LiteRtDispatchNvidiaCopyTensorBuffersAsync). The counters are the process's:
+// the tests compare them before and after.
+
+LiteRtDispatchNvidiaTensorBufferCopyStats CopyStats() {
+  LiteRtDispatchNvidiaTensorBufferCopyStats stats{};
+  EXPECT_EQ(LiteRtDispatchNvidiaGetTensorBufferCopyStats(&stats),
+            kLiteRtStatusOk);
+  return stats;
+}
+
+TEST_F(TensorBufferCopyCApiTest, AsyncWholeBufferRangedAndSameBufferCopies) {
+  EXPECT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(nullptr, 0),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtDispatchNvidiaJoinTensorBufferCopies(), kLiteRtStatusOk);
+
+  TestBuffer* f32_src = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 3, 48});
+  TestBuffer* f32_dst = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 3, 48});
+  const auto f32_data = Pattern(f32_src->packed_size, 11);
+  WriteDeviceBytes(f32_src, f32_data);
+  WriteDeviceBytes(f32_dst, Pattern(f32_dst->packed_size, 99));
+
+  TestBuffer* f16_src = AddCudaBuffer(kLiteRtElementTypeFloat16, {1, 32});
+  TestBuffer* f16_dst = AddCudaBuffer(kLiteRtElementTypeFloat16, {1, 32});
+  const auto f16_src_data = Pattern(f16_src->packed_size, 23);
+  const auto f16_dst_init = Pattern(f16_dst->packed_size, 101);
+  WriteDeviceBytes(f16_src, f16_src_data);
+  WriteDeviceBytes(f16_dst, f16_dst_init);
+
+  TestBuffer* i8_src = AddCudaBuffer(kLiteRtElementTypeInt8, {1, 37});
+  TestBuffer* i8_dst = AddCudaBuffer(kLiteRtElementTypeInt8, {1, 37});
+  const auto i8_src_data = Pattern(i8_src->packed_size, 41);
+  const auto i8_dst_init = Pattern(i8_dst->packed_size, 173);
+  WriteDeviceBytes(i8_src, i8_src_data);
+  WriteDeviceBytes(i8_dst, i8_dst_init);
+
+  TestBuffer* self_buf = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  const auto self_init = Pattern(self_buf->packed_size, 67);
+  WriteDeviceBytes(self_buf, self_init);
+
+  const LiteRtDispatchNvidiaTensorBufferCopyStats before = CopyStats();
+  const LiteRtDispatchNvidiaTensorBufferCopy copies[] = {
+      {f32_src->buffer(), 0, f32_dst->buffer(), 0, f32_src->packed_size},
+      {f16_src->buffer(), 2, f16_dst->buffer(), 6, 30},
+      {i8_src->buffer(), 3, i8_dst->buffer(), 5, 19},
+      {self_buf->buffer(), 4, self_buf->buffer(), 36, 20},
+  };
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(copies, 4),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtDispatchNvidiaJoinTensorBufferCopies(), kLiteRtStatusOk);
+
+  const LiteRtDispatchNvidiaTensorBufferCopyStats after = CopyStats();
+  EXPECT_EQ(after.queued_calls - before.queued_calls, 1u);
+  EXPECT_EQ(after.queued_copies - before.queued_copies, 4u);
+  EXPECT_EQ(after.queued_bytes - before.queued_bytes,
+            f32_src->packed_size + 30 + 19 + 20);
+  EXPECT_EQ(after.joins - before.joins, 1u);
+  EXPECT_EQ(after.blocking_fallbacks - before.blocking_fallbacks, 0u);
+
+  EXPECT_EQ(ReadDeviceBytes(f32_dst), f32_data);
+
+  auto want_f16 = f16_dst_init;
+  std::copy_n(f16_src_data.begin() + 2, 30, want_f16.begin() + 6);
+  EXPECT_EQ(ReadDeviceBytes(f16_dst), want_f16);
+
+  auto want_i8 = i8_dst_init;
+  std::copy_n(i8_src_data.begin() + 3, 19, want_i8.begin() + 5);
+  EXPECT_EQ(ReadDeviceBytes(i8_dst), want_i8);
+
+  auto want_self = self_init;
+  std::copy_n(self_init.begin() + 4, 20, want_self.begin() + 36);
+  EXPECT_EQ(ReadDeviceBytes(self_buf), want_self);
+
+  // Nothing is queued any more: a join has nothing to wait for.
+  EXPECT_EQ(LiteRtDispatchNvidiaJoinTensorBufferCopies(), kLiteRtStatusOk);
+  EXPECT_EQ(CopyStats().joins, after.joins);
+  EXPECT_EQ(LiteRtDispatchNvidiaGetTensorBufferCopyStats(nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST_F(TensorBufferCopyCApiTest, AsyncMultiBatchAndOverlappingArrayOrder) {
+  // 70 disjoint copies (> kLiteRtNvidiaMaxCopies = 64).
+  constexpr size_t kNumDisjoint = 70;
+  std::vector<TestBuffer*> dsts;
+  std::vector<std::vector<uint8_t>> expected;
+  std::vector<LiteRtDispatchNvidiaTensorBufferCopy> disjoint_copies;
+  for (size_t i = 0; i < kNumDisjoint; ++i) {
+    TestBuffer* src = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+    TestBuffer* dst = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+    const auto data = Pattern(src->packed_size, static_cast<uint8_t>(i * 3));
+    WriteDeviceBytes(src, data);
+    WriteDeviceBytes(dst, Pattern(dst->packed_size, 0xaa));
+    dsts.push_back(dst);
+    expected.push_back(data);
+    disjoint_copies.push_back(
+        {src->buffer(), 0, dst->buffer(), 0, src->packed_size});
+  }
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(disjoint_copies.data(),
+                                                       disjoint_copies.size()),
+            kLiteRtStatusOk);
+
+  // A second call is queued behind the first one, without a join in between:
+  // overlapping RAW + WAR + WAW sequence and RAR broadcast.
+  TestBuffer* a = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+  TestBuffer* b = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+  TestBuffer* c = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+  TestBuffer* d = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+  TestBuffer* e = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+  const auto data_a = Pattern(32, 10);
+  const auto data_d = Pattern(32, 80);
+  WriteDeviceBytes(a, data_a);
+  WriteDeviceBytes(b, Pattern(32, 20));
+  WriteDeviceBytes(c, Pattern(32, 30));
+  WriteDeviceBytes(d, data_d);
+  WriteDeviceBytes(e, Pattern(32, 40));
+
+  const LiteRtDispatchNvidiaTensorBufferCopy ordered[] = {
+      {a->buffer(), 0, b->buffer(), 0, 32},  // b = a
+      {b->buffer(), 0, c->buffer(), 0, 32},  // c = b (= a) [RAW]
+      {d->buffer(), 0, b->buffer(), 0, 16},  // b[0..16) = d[0..16) [WAR/WAW]
+      {d->buffer(), 0, e->buffer(), 0, 32},  // e = d [RAR with entry 2]
+  };
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(ordered, 4),
+            kLiteRtStatusOk);
+  // A third one reads what the second one writes.
+  TestBuffer* f = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 8});
+  WriteDeviceBytes(f, Pattern(32, 50));
+  const LiteRtDispatchNvidiaTensorBufferCopy chained{c->buffer(), 0,
+                                                     f->buffer(), 0, 32};
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&chained, 1),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtDispatchNvidiaJoinTensorBufferCopies(), kLiteRtStatusOk);
+
+  for (size_t i = 0; i < kNumDisjoint; ++i) {
+    EXPECT_EQ(ReadDeviceBytes(dsts[i]), expected[i]) << "entry " << i;
+  }
+  EXPECT_EQ(ReadDeviceBytes(c), data_a);
+  EXPECT_EQ(ReadDeviceBytes(e), data_d);
+  EXPECT_EQ(ReadDeviceBytes(f), data_a);
+  auto want_b = data_a;
+  std::copy_n(data_d.begin(), 16, want_b.begin());
+  EXPECT_EQ(ReadDeviceBytes(b), want_b);
+}
+
+TEST_F(TensorBufferCopyCApiTest, AsyncCopyIsDoneWhereItCanBeSeen) {
+  TestBuffer* src = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  TestBuffer* dst = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  TestBuffer* other = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  const auto data = Pattern(64, 5);
+  const auto other_data = Pattern(64, 7);
+  WriteDeviceBytes(src, data);
+  WriteDeviceBytes(dst, Pattern(64, 9));
+  WriteDeviceBytes(other, other_data);
+  const LiteRtDispatchNvidiaTensorBufferCopy copy{src->buffer(), 0,
+                                                  dst->buffer(), 0, 64};
+
+  // A lock of a buffer that the copy neither reads nor writes does not wait
+  // for it; a lock of its destination does, and reads what was copied.
+  LiteRtDispatchNvidiaTensorBufferCopyStats before = CopyStats();
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&copy, 1),
+            kLiteRtStatusOk);
+  EXPECT_EQ(ReadLockedBytes(other), other_data);
+  EXPECT_EQ(CopyStats().joins, before.joins);
+  EXPECT_EQ(ReadLockedBytes(dst), data);
+  EXPECT_EQ(CopyStats().joins - before.joins, 1u);
+
+  // So does a lock of its source.
+  WriteDeviceBytes(dst, Pattern(64, 9));
+  before = CopyStats();
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&copy, 1),
+            kLiteRtStatusOk);
+  EXPECT_EQ(ReadLockedBytes(src), data);
+  EXPECT_EQ(CopyStats().joins - before.joins, 1u);
+  EXPECT_EQ(ReadDeviceBytes(dst), data);
+
+  // A clear after the copy wins.
+  before = CopyStats();
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&copy, 1),
+            kLiteRtStatusOk);
+  ASSERT_EQ(handlers_->clear_func(dst->hw_info), kLiteRtStatusOk);
+  EXPECT_EQ(CopyStats().joins - before.joins, 1u);
+  EXPECT_EQ(ReadDeviceBytes(dst), std::vector<uint8_t>(64, 0));
+
+  // The blocking copy comes after the queued one.
+  const LiteRtDispatchNvidiaTensorBufferCopy other_copy{other->buffer(), 0,
+                                                        dst->buffer(), 0, 64};
+  before = CopyStats();
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&copy, 1),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffers(&other_copy, 1),
+            kLiteRtStatusOk);
+  EXPECT_EQ(CopyStats().joins - before.joins, 1u);
+  EXPECT_EQ(ReadDeviceBytes(dst), other_data);
+
+  // Destroying a buffer of a queued copy is safe, and leaves the others.
+  before = CopyStats();
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&copy, 1),
+            kLiteRtStatusOk);
+  ASSERT_EQ(handlers_->destroy_func(dst->hw_info), kLiteRtStatusOk);
+  dst->hw_info = nullptr;
+  EXPECT_EQ(CopyStats().joins - before.joins, 1u);
+  EXPECT_EQ(ReadDeviceBytes(src), data);
+  EXPECT_EQ(ReadDeviceBytes(other), other_data);
+}
+
+TEST_F(TensorBufferCopyCApiTest, AsyncPendingHostWriteTakesTheBlockingPath) {
+  ScopedEnvVar deferred("LITERT_NVIDIA_DISPATCH_DEFERRED_UPLOAD", "1");
+  TestBuffer* src = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  TestBuffer* dst = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  WriteDeviceBytes(src, Pattern(64, 1));
+  WriteDeviceBytes(dst, Pattern(64, 2));
+  const auto src_host = Pattern(64, 33);
+  const auto dst_host = Pattern(64, 55);
+  WriteLockedBytes(src, src_host);
+  WriteLockedBytes(dst, dst_host);
+
+  const LiteRtDispatchNvidiaTensorBufferCopyStats before = CopyStats();
+  const LiteRtDispatchNvidiaTensorBufferCopy partial{src->buffer(), 16,
+                                                     dst->buffer(), 16, 32};
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&partial, 1),
+            kLiteRtStatusOk);
+  LiteRtDispatchNvidiaTensorBufferCopyStats after = CopyStats();
+  EXPECT_EQ(after.blocking_fallbacks - before.blocking_fallbacks, 1u);
+  EXPECT_EQ(after.queued_calls, before.queued_calls);
+
+  auto want_dst = dst_host;
+  std::copy_n(src_host.begin() + 16, 32, want_dst.begin() + 16);
+  EXPECT_EQ(ReadDeviceBytes(dst), want_dst);
+  EXPECT_EQ(ReadLockedBytes(dst), want_dst);
+
+  // With the host writes on the device, the next copy is queued.
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&partial, 1),
+            kLiteRtStatusOk);
+  after = CopyStats();
+  EXPECT_EQ(after.blocking_fallbacks - before.blocking_fallbacks, 1u);
+  EXPECT_EQ(after.queued_calls - before.queued_calls, 1u);
+  EXPECT_EQ(ReadLockedBytes(dst), want_dst);
+}
+
+TEST_F(TensorBufferCopyCApiTest, AsyncWaitsForProducerEvent) {
+  TestBuffer* src = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  TestBuffer* dst = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 16});
+  WriteDeviceBytes(src, Pattern(64, 5));
+  WriteDeviceBytes(dst, Pattern(64, 9));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  TestEvent event;
+  ASSERT_EQ(cudaEventCreateWithFlags(&event.cuda_event, cudaEventDisableTiming),
+            cudaSuccess);
+  const auto src_updated = Pattern(64, 123);
+  ASSERT_EQ(cudaMemcpyAsync(src->device_ptr, src_updated.data(), 64,
+                            cudaMemcpyHostToDevice, stream),
+            cudaSuccess);
+  ASSERT_EQ(cudaEventRecord(event.cuda_event, stream), cudaSuccess);
+  src->event = &event;
+
+  const LiteRtDispatchNvidiaTensorBufferCopy copy{src->buffer(), 0,
+                                                  dst->buffer(), 0, 64};
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&copy, 1),
+            kLiteRtStatusOk);
+  EXPECT_EQ(event.waits, 1);
+  ASSERT_EQ(LiteRtDispatchNvidiaJoinTensorBufferCopies(), kLiteRtStatusOk);
+  EXPECT_EQ(ReadDeviceBytes(dst), src_updated);
+
+  src->event = nullptr;
+  EXPECT_EQ(cudaEventDestroy(event.cuda_event), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST_F(TensorBufferCopyCApiTest, AsyncInPlaceStateRollbackIsSeenByTheNextRun) {
+  DelayGraph delay;
+  auto built = BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &delay.graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  auto bytecode =
+      PackTensorRtBytecode("delay", built->input_names, built->output_names,
+                           built->engine.data(), built->engine.size());
+  ASSERT_TRUE(bytecode.HasValue()) << bytecode.Error().Message();
+  LiteRtMemBuffer bytecode_buffer{};
+  bytecode_buffer.fd = -1;
+  bytecode_buffer.base_addr = bytecode->data();
+  bytecode_buffer.size = bytecode->size();
+
+  TestBuffer* x =
+      AddCudaBuffer(kLiteRtElementTypeFloat32, {1, kTokens, kChannels},
+                    /*register_on_device=*/true);
+  TestBuffer* state =
+      AddCudaBuffer(kLiteRtElementTypeFloat32, {1, kTaps - 1, kChannels},
+                    /*register_on_device=*/true);
+  TestBuffer* y =
+      AddCudaBuffer(kLiteRtElementTypeFloat32, {1, kTokens, kChannels},
+                    /*register_on_device=*/true);
+  TestBuffer* saved_state =
+      AddCudaBuffer(kLiteRtElementTypeFloat32, {1, kTaps - 1, kChannels});
+  TestBuffer* next_x =
+      AddCudaBuffer(kLiteRtElementTypeFloat32, {1, kTokens, kChannels});
+
+  LiteRtDispatchInvocationContext context = nullptr;
+  ASSERT_EQ(interface_->invocation_context_create(
+                &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                &bytecode_buffer, "delay", 2, 2, &context),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 0, x->registered_handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 1, state->registered_handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_output(context, 0, y->registered_handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_output(context, 1, state->registered_handle),
+            kLiteRtStatusOk);
+
+  const size_t n = x->packed_size / sizeof(float);
+  auto make_floats = [n](int base) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+      v[i] = static_cast<float>(base + static_cast<int>(i % 19) - 9);
+    }
+    return v;
+  };
+  auto to_bytes = [](const std::vector<float>& v) {
+    std::vector<uint8_t> b(v.size() * sizeof(float));
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+  };
+  auto from_bytes = [](const std::vector<uint8_t>& b) {
+    std::vector<float> v(b.size() / sizeof(float));
+    std::memcpy(v.data(), b.data(), b.size());
+    return v;
+  };
+
+  const LiteRtNvidiaShortConvParams conv = {kChannels, kTokens, kTaps,
+                                            /*silu=*/0, /*channels_last=*/1};
+  const std::vector<float> state0 = make_floats(10);
+  const std::vector<float> x1 = make_floats(20);
+  const std::vector<float> x2 = make_floats(40);
+  const std::vector<float> x3 = make_floats(60);
+
+  std::vector<float> want_y1, want_state1, want_y2, want_state2, want_y3,
+      want_state3;
+  gated_delta_reference::ShortConv(conv, x1, state0, delay.weight, std::nullopt,
+                                   want_y1, want_state1);
+  gated_delta_reference::ShortConv(conv, x2, want_state1, delay.weight,
+                                   std::nullopt, want_y2, want_state2);
+  gated_delta_reference::ShortConv(conv, x3, want_state2, delay.weight,
+                                   std::nullopt, want_y3, want_state3);
+
+  // Step 1: state0 -> state1; the state is saved without a wait.
+  WriteDeviceBytes(state, to_bytes(state0));
+  WriteDeviceBytes(x, to_bytes(x1));
+  ASSERT_EQ(interface_->invoke(context), kLiteRtStatusOk);
+  const LiteRtDispatchNvidiaTensorBufferCopy save{
+      state->buffer(), 0, saved_state->buffer(), 0, state->packed_size};
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(&save, 1),
+            kLiteRtStatusOk);
+
+  // Step 2: state1 -> state2. The run, on a stream of its own, overwrites the
+  // state that the queued copy reads: it comes after the copy.
+  WriteDeviceBytes(x, to_bytes(x2));
+  LiteRtDispatchNvidiaTensorBufferCopyStats before = CopyStats();
+  ASSERT_EQ(interface_->invoke(context), kLiteRtStatusOk);
+  EXPECT_EQ(CopyStats().joins - before.joins, 1u);
+  EXPECT_EQ(from_bytes(ReadDeviceBytes(y)), want_y2);
+  EXPECT_EQ(from_bytes(ReadDeviceBytes(saved_state)), want_state1);
+
+  // Step 3: state2 -> state3.
+  WriteDeviceBytes(x, to_bytes(x3));
+  ASSERT_EQ(interface_->invoke(context), kLiteRtStatusOk);
+  EXPECT_EQ(from_bytes(ReadDeviceBytes(y)), want_y3);
+
+  // Rolls the state back to state1 and feeds x2 again, both without a wait:
+  // the next run reads the copied state and the copied input.
+  WriteDeviceBytes(next_x, to_bytes(x2));
+  const LiteRtDispatchNvidiaTensorBufferCopy rollback[] = {
+      {saved_state->buffer(), 0, state->buffer(), 0, state->packed_size},
+      {next_x->buffer(), 0, x->buffer(), 0, x->packed_size},
+  };
+  before = CopyStats();
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(rollback, 2),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->invoke(context), kLiteRtStatusOk);
+  const LiteRtDispatchNvidiaTensorBufferCopyStats after = CopyStats();
+  EXPECT_EQ(after.queued_calls - before.queued_calls, 1u);
+  EXPECT_EQ(after.joins - before.joins, 1u);
+  EXPECT_EQ(from_bytes(ReadDeviceBytes(y)), want_y2);
+  EXPECT_EQ(from_bytes(ReadDeviceBytes(state)), want_state2);
+
+  // A queued copy is waited for before the context it feeds goes away.
+  before = CopyStats();
+  ASSERT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(rollback, 2),
+            kLiteRtStatusOk);
+  EXPECT_EQ(interface_->invocation_context_destroy(context), kLiteRtStatusOk);
+  EXPECT_EQ(CopyStats().joins - before.joins, 1u);
+  EXPECT_EQ(from_bytes(ReadDeviceBytes(state)), want_state1);
+}
+
+TEST_F(TensorBufferCopyCApiTest, AsyncErrorsWriteNothingAndQueueNothing) {
+  TestBuffer* src = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 2, 4, 8});
+  TestBuffer* dst = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 2, 4, 8});
+  TestBuffer* host = AddHostBuffer(kLiteRtElementTypeFloat32, {1, 2, 4, 8});
+  TestBuffer* strided = AddCudaBuffer(kLiteRtElementTypeFloat32, {1, 2, 4, 8},
+                                      /*register_on_device=*/false,
+                                      /*transposed_strides=*/true);
+  TestBuffer* half_storage = AddCudaBuffer(
+      kLiteRtElementTypeFloat32, {1, 2, 4, 8}, /*register_on_device=*/false,
+      /*transposed_strides=*/false, /*override_alloc_bytes=*/128);
+  TestBuffer* f16_buf = AddCudaBuffer(kLiteRtElementTypeFloat16, {1, 2, 4, 16});
+
+  const auto src_bytes = Pattern(src->packed_size, 17);
+  const auto dst_sentinel = Pattern(dst->packed_size, 211);
+  WriteDeviceBytes(src, src_bytes);
+  WriteDeviceBytes(dst, dst_sentinel);
+  const LiteRtDispatchNvidiaTensorBufferCopyStats before = CopyStats();
+
+  // Host buffer in a mixed batch: Unsupported, valid entry 0 not written.
+  const LiteRtDispatchNvidiaTensorBufferCopy with_host[] = {
+      {src->buffer(), 0, dst->buffer(), 0, 64},
+      {host->buffer(), 0, dst->buffer(), 64, 64},
+  };
+  EXPECT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(with_host, 2),
+            kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(ReadDeviceBytes(dst), dst_sentinel);
+
+  // Sequence-major strided buffer: Unsupported, nothing written.
+  const LiteRtDispatchNvidiaTensorBufferCopy with_strided[] = {
+      {src->buffer(), 0, dst->buffer(), 0, 64},
+      {strided->buffer(), 0, dst->buffer(), 64, 64},
+  };
+  EXPECT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(with_strided, 2),
+            kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(ReadDeviceBytes(dst), dst_sentinel);
+
+  // Half-storage FP32-as-FP16 buffer: Unsupported, nothing written.
+  const LiteRtDispatchNvidiaTensorBufferCopy with_half[] = {
+      {half_storage->buffer(), 0, dst->buffer(), 0, 64},
+  };
+  EXPECT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(with_half, 1),
+            kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(ReadDeviceBytes(dst), dst_sentinel);
+
+  // InvalidArgument cases leave entry 0's dst unmodified.
+  const LiteRtDispatchNvidiaTensorBufferCopy with_mismatch[] = {
+      {src->buffer(), 0, dst->buffer(), 0, 64},
+      {f16_buf->buffer(), 0, dst->buffer(), 64, 64},
+  };
+  EXPECT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(with_mismatch, 2),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(ReadDeviceBytes(dst), dst_sentinel);
+
+  const LiteRtDispatchNvidiaTensorBufferCopy with_overlap[] = {
+      {src->buffer(), 0, dst->buffer(), 0, 64},
+      {dst->buffer(), 0, dst->buffer(), 32, 64},
+  };
+  EXPECT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(with_overlap, 2),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(ReadDeviceBytes(dst), dst_sentinel);
+
+  EXPECT_EQ(LiteRtDispatchNvidiaCopyTensorBuffersAsync(nullptr, 1),
+            kLiteRtStatusErrorInvalidArgument);
+
+  // None of these was queued, counted as a fallback, or left to wait for.
+  const LiteRtDispatchNvidiaTensorBufferCopyStats after = CopyStats();
+  EXPECT_EQ(after.queued_calls, before.queued_calls);
+  EXPECT_EQ(after.queued_copies, before.queued_copies);
+  EXPECT_EQ(after.blocking_fallbacks, before.blocking_fallbacks);
+  EXPECT_EQ(LiteRtDispatchNvidiaJoinTensorBufferCopies(), kLiteRtStatusOk);
+  EXPECT_EQ(CopyStats().joins, before.joins);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

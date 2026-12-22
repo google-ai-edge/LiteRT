@@ -68,6 +68,11 @@ class ModelFile {
       int max_num_tokens) const;
   bool HasMagicNumbers() const;
 
+  // Underlying TFLite tensor names (sorted, unique) of rank-4 read-only
+  // `kv_cache_*` inputs (not outputs) across `signatures`.
+  ReadOnlyCacheNames ReadOnlyCacheTensorNames(
+      const std::vector<std::string>& signatures) const;
+
   // JSON: the file's sections and, for each model (for the model of type
   // `section` only, if not empty), its external buffer groups and its
   // signatures with every input's and output's name, type and shape.

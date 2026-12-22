@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/vendors/nvidia/bytecode.h"
@@ -114,13 +115,35 @@ bool TensorRtSharedWeightsEnabled();
 
 bool IsTensorRtOpSupported(const litert::compiler::Op& op);
 
+// A matched plain-op factorized MLP in a subgraph: `members` holds every op
+// the region matcher requires in the same compiled engine, and `products`
+// holds the six centered INT2 FULLY_CONNECTED / BATCH_MATMUL ops that have no
+// standalone lowering.
+struct TensorRtFactorizedMlpGroup {
+  std::vector<LiteRtOp> members;
+  std::vector<LiteRtOp> products;
+};
+
+std::vector<TensorRtFactorizedMlpGroup> CollectFactorizedMlpProductGroups(
+    const litert::compiler::Subgraph& subgraph);
+
 // An op of a kind the compile log counts per signature (tracked_ops_log.h):
-// the odml.rotated_linear composite and the "moe" custom op.
+// the odml.rotated_linear composite, the "moe" custom op, the
+// odml.fused_sdpa_cache_update composite over float caches, a
+// FULLY_CONNECTED whose float weights exceed the byte cap ("float_head"), a
+// CONCATENATION that odml.sdpa_transposed reads as a cache
+// ("cache_extension"), BROADCAST_TO ("tfl.broadcast_to"), and SCATTER
+// ("shlo.scatter").
 struct TensorRtTrackedOp {
-  // "odml.rotated_linear" or "moe"; null for every other op.
+  // "odml.rotated_linear", "moe", "odml.fused_sdpa_cache_update",
+  // "float_head", "cache_extension", "tfl.broadcast_to" or "shlo.scatter";
+  // null for every other op.
   const char* kind = nullptr;
   // Null when IsTensorRtOpSupported takes the op, else a stable token that
-  // says why not.
+  // says why not. For a "cache_extension", why the CONCATENATION is not an
+  // extension of a cache the graph only reads (cache_extension.h), which
+  // leaves the composite that reads it out; the CONCATENATION itself may
+  // still be taken.
   const char* reject_reason = nullptr;
 };
 
