@@ -36,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
@@ -62,6 +63,7 @@
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/float_fused_attention.h"
 #include "litert/vendors/nvidia/compiler/float_ring_fused_sdpa.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
@@ -2393,6 +2395,68 @@ std::optional<GeneralFusedSdpa> ParseGeneralFusedSdpa(const Op& op) {
   return result;
 }
 
+// odml.fused_sdpa_cache_update over float ring caches that a prefill keeps in
+// place (float_fused_attention.h), the caches a decode step of the same model
+// updates with odml.cache_update: FP16 storage, the values held as
+// [B, H, S, D]. The attention over the caches followed by the chunk runs on
+// the tensor-core kernels of trtllm/tiled_attention.h, as for a prefill block
+// over a ring cache (FindPrefillAttentionBlocks), and the chunk goes into the
+// ring through the cache update plugin and the native in-place write, as for
+// a prefill's odml.cache_update. Without it the composite is inlined and its
+// caches leave the engine in the model's layout, which a decode engine that
+// holds them in place does not share. Set
+// LITERT_NVIDIA_TENSORRT_FLOAT_FUSED_ATTENTION=0 to leave the composite to
+// the other forms.
+bool FloatFusedAttentionEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_FLOAT_FUSED_ATTENTION",
+                    /*default_value=*/true);
+}
+
+// The mask fill of the composite's decomposition.
+constexpr float kFloatFusedSdpaFill = -10000.0f;
+
+// The form of float_fused_attention.h, in a mode and of a shape its kernels
+// run: the same answer when the partition function asks and when the engine
+// is built.
+FloatFusedSdpaMatch ParseFloatFusedSdpa(const Op& op) {
+  FloatFusedSdpaMatch match =
+      MatchFloatFusedSdpa(op, Fp16CacheStorageEnabled());
+  if (!match.form.has_value()) {
+    return match;
+  }
+  // In-place caches with the values as rows (as LowerCompositeCacheUpdate
+  // writes them) and the attention plugin over them.
+  if (!FloatFusedAttentionEnabled() || !Fp16ActivationsEnabled() ||
+      !NativeKvCacheUpdateEnabled() || !TransposedValueCacheEnabled() ||
+      !LocalAttentionPluginEnabled() ||
+      EnvSizeT("LITERT_NVIDIA_TENSORRT_RUNTIME_BMM_CONTEXT_LIMIT",
+               /*default_value=*/0) != 0) {
+    return {std::nullopt, kFloatFusedSdpaMode};
+  }
+  const FloatFusedSdpa& form = *match.form;
+  const LiteRtNvidiaAttentionShape shape = {form.heads, form.rows, form.tokens,
+                                            form.depth, form.seq,  form.tokens};
+  if (!LiteRtNvidiaTiledAttentionSupports(&shape)) {
+    return {std::nullopt, kFloatFusedSdpaTiledShape};
+  }
+  if (!LiteRtNvidiaTiledAttentionAvailable()) {
+    return {std::nullopt, kFloatFusedSdpaTiledUnavailable};
+  }
+  return match;
+}
+
+// The float form when it is what lowers `op`: the forms over quantized caches
+// and the general form come first, so that every configuration that takes the
+// composite today keeps its lowering.
+std::optional<FloatFusedSdpa> LoweredFloatFusedSdpa(const Op& op) {
+  if (ParseQuantFusedSdpa(op).has_value() ||
+      ParseGeneralFusedSdpa(op).has_value() ||
+      ParseFloatRingFusedSdpa(op).has_value()) {
+    return std::nullopt;
+  }
+  return ParseFloatFusedSdpa(op).form;
+}
+
 // The "moe" custom op of Gemma 4 26B-A4B (the XNNPACK delegate's
 // mixture-of-experts contract): inputs x [1, n, model_dim], top_weights
 // [1, n, k], top_indices [1, n, k] int32, gate and up weights INT4
@@ -4144,7 +4208,8 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   if (name == "odml.fused_sdpa_cache_update") {
     return ParseQuantFusedSdpa(op).has_value() ||
            ParseGeneralFusedSdpa(op).has_value() ||
-           ParseFloatRingFusedSdpa(op).has_value();
+           ParseFloatRingFusedSdpa(op).has_value() ||
+           ParseFloatFusedSdpa(op).form.has_value();
   }
   if (name == "odml.qsa_indexer_update") {
     return ParseQsaIndexerUpdate(op).has_value();
@@ -6346,6 +6411,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(FindSharedKvHeads(subgraph));
     LITERT_RETURN_IF_ERROR(FindPrefillAttentionBlocks(subgraph));
+    LITERT_RETURN_IF_ERROR(FindFloatFusedAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeBlocks(subgraph));
     FindRotatedLinearRowSumKeys(subgraph);
     LITERT_RETURN_IF_ERROR(FindGatedDeltaNetBlocks(subgraph));
@@ -11946,15 +12012,24 @@ class TensorRtGraphBuilder {
         continue;
       }
       if (op.Code() == kLiteRtOpCodeShloComposite &&
-          CompositeOpName(op) == "odml.fused_sdpa_cache_update" &&
-          RuntimeBmmContextLimit() == 0 &&
-          !ParseQuantFusedSdpa(op).has_value() &&
-          !ParseGeneralFusedSdpa(op).has_value() &&
-          ParseFloatRingFusedSdpa(op).has_value()) {
-        if (outputs.count(op.Outputs()[1].Get()) == 0 ||
-            outputs.count(op.Outputs()[2].Get()) == 0) {
-          return Error(kLiteRtStatusErrorUnsupported,
-                       "Float ring fused sdpa must expose both cache outputs");
+          CompositeOpName(op) == kFusedSdpaCompositeName) {
+        const bool is_float_ring =
+            RuntimeBmmContextLimit() == 0 &&
+            !ParseQuantFusedSdpa(op).has_value() &&
+            !ParseGeneralFusedSdpa(op).has_value() &&
+            ParseFloatRingFusedSdpa(op).has_value();
+        if (is_float_ring) {
+          if (outputs.count(op.Outputs()[1].Get()) == 0 ||
+              outputs.count(op.Outputs()[2].Get()) == 0) {
+            return Error(kLiteRtStatusErrorUnsupported,
+                         "Float ring fused sdpa must expose both cache outputs");
+          }
+        } else if (!LoweredFloatFusedSdpa(op).has_value()) {
+          // The float form (ParseFloatFusedSdpa): the caches are inputs only
+          // this composite reads and results that leave the graph unread, kept
+          // as a decode step's odml.cache_update keeps them, the values as
+          // [B, H, S, D].
+          continue;
         }
         for (int i = 0; i < 2; ++i) {
           const Tensor cache = op.Inputs()[1 + i];
@@ -12148,6 +12223,11 @@ class TensorRtGraphBuilder {
     bool causal = false;
     LiteRtTensor k_new = nullptr;  // the chunk's keys, for a ring cache
     LiteRtTensor v_new = nullptr;
+    // The chunk's keys and values as the plugin takes them (HALF rows
+    // [1, H, n, D]) when the block's owner has lowered them itself: the
+    // values of an odml.fused_sdpa_cache_update arrive as columns.
+    nvinfer1::ITensor* k_new_rows = nullptr;
+    nvinfer1::ITensor* v_new_rows = nullptr;
     std::optional<Tensor> output;
     float fill = 0.0f;
     // Set for INT8 per-tensor caches: the plugin reads the raw INT8 caches
@@ -14775,6 +14855,50 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // Records, per odml.fused_sdpa_cache_update of the float form
+  // (ParseFloatFusedSdpa) whose caches FindInPlaceCacheUpdates keeps in
+  // place, the attention over the caches followed by the chunk as a block of
+  // the CUDA attention plugin. The composite itself lowers the block and the
+  // ring write behind it (LowerFloatFusedSdpa).
+  Expected<void> FindFloatFusedAttentionBlocks(const Subgraph& subgraph) {
+    size_t num_blocks = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite ||
+          CompositeOpName(op) != kFusedSdpaCompositeName) {
+        continue;
+      }
+      const auto form = LoweredFloatFusedSdpa(op);
+      const auto k_info = in_place_caches_.find(op.Inputs()[1].Get());
+      const auto v_info = in_place_caches_.find(op.Inputs()[2].Get());
+      if (!form.has_value() || k_info == in_place_caches_.end() ||
+          k_info->second.op != op.Get() || v_info == in_place_caches_.end() ||
+          v_info->second.op != op.Get() || !v_info->second.transposed) {
+        continue;
+      }
+      DecodeAttentionBlock block;
+      block.q = op.Inputs()[0].Get();
+      block.k_out = op.Inputs()[1].Get();
+      block.v_out = op.Inputs()[2].Get();
+      block.k_new = op.Inputs()[3].Get();
+      block.v_new = op.Inputs()[4].Get();
+      block.mask = op.Inputs()[5].Get();
+      block.output = op.Outputs()[0];
+      block.fill = kFloatFusedSdpaFill;
+      block.group = form->group;
+      float_fused_blocks_[op.Get()] = attention_blocks_.size();
+      attention_blocks_.push_back(block);
+      ++num_blocks;
+    }
+    if (num_blocks != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fusing %zu float fused attention "
+                 "composites over in-place ring caches into the CUDA attention "
+                 "plugin",
+                 num_blocks);
+    }
+    return {};
+  }
+
   // Emits the plugin for a block once all of its inputs are lowered (the
   // mask is usually computed after the score matmul in op order); later
   // members of the same block are no-ops.
@@ -15416,11 +15540,16 @@ class TensorRtGraphBuilder {
           inputs.push_back(window_start);
         }
         if (new_keys) {
-          for (LiteRtTensor fresh : {block.k_new, block.v_new}) {
-            LITERT_ASSIGN_OR_RETURN(
-                auto* rows,
-                AddCastTensor(tensor_map_[fresh], nvinfer1::DataType::kHALF));
-            inputs.push_back(rows);
+          if (block.k_new_rows != nullptr && block.v_new_rows != nullptr) {
+            inputs.push_back(block.k_new_rows);
+            inputs.push_back(block.v_new_rows);
+          } else {
+            for (LiteRtTensor fresh : {block.k_new, block.v_new}) {
+              LITERT_ASSIGN_OR_RETURN(
+                  auto* rows,
+                  AddCastTensor(tensor_map_[fresh], nvinfer1::DataType::kHALF));
+              inputs.push_back(rows);
+            }
           }
         }
       }
@@ -21693,6 +21822,160 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* out,
                             ReshapeTensor(layer->getOutput(0), output_dims));
     return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // odml.fused_sdpa_cache_update of the float form (ParseFloatFusedSdpa): the
+  // attention over the in-place ring caches followed by the chunk, on the
+  // CUDA attention plugin (FindFloatFusedAttentionBlocks), then the chunk
+  // written into the ring as LowerCompositeCacheUpdate writes a prefill's:
+  // the cache update plugin prepares the two patches and forwards the
+  // attention, so that what reads the attention runs after the caches were
+  // read, and the native KV cache layers write the patches in place.
+  Expected<void> LowerFloatFusedSdpa(const Op& op, const FloatFusedSdpa& form) {
+    const auto found = float_fused_blocks_.find(op.Get());
+    const auto raw_k = raw_input_map_.find(op.Inputs()[1].Get());
+    const auto raw_v = raw_input_map_.find(op.Inputs()[2].Get());
+    if (found == float_fused_blocks_.end() || raw_k == raw_input_map_.end() ||
+        raw_k->second == nullptr || raw_v == raw_input_map_.end() ||
+        raw_v->second == nullptr ||
+        raw_k->second->getType() != nvinfer1::DataType::kHALF ||
+        raw_v->second->getType() != nvinfer1::DataType::kHALF) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Float fused attention has no in-place cache contract");
+    }
+    // The operands of the block: constants enter the network here.
+    for (int i : {0, 5}) {
+      LITERT_ASSIGN_OR_RETURN(auto* operand, GetTensor(op.Inputs()[i]));
+      static_cast<void>(operand);
+    }
+    // The chunk as HALF rows [1, H, M, D]: the composite has the values as
+    // columns [1, H, D, M].
+    LITERT_ASSIGN_OR_RETURN(auto* update_k, GetTensor(op.Inputs()[3]));
+    LITERT_ASSIGN_OR_RETURN(auto* update_v, GetTensor(op.Inputs()[4]));
+    LITERT_ASSIGN_OR_RETURN(update_k,
+                            AddCastTensor(update_k, nvinfer1::DataType::kHALF));
+    LITERT_ASSIGN_OR_RETURN(update_v,
+                            AddCastTensor(update_v, nvinfer1::DataType::kHALF));
+    auto* value_rows = network_->addShuffle(*update_v);
+    if (value_rows == nullptr || value_rows->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to transpose the values of a float fused attention");
+    }
+    value_rows->setFirstTranspose(MakePermutation({0, 1, 3, 2}));
+    update_v = value_rows->getOutput(0);
+
+    DecodeAttentionBlock& block = attention_blocks_[found->second];
+    block.k_new_rows = update_k;
+    block.v_new_rows = update_v;
+    LITERT_RETURN_IF_ERROR(LowerDecodeAttentionMember(found->second));
+    if (!attention_blocks_[found->second].emitted) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Float fused attention block was not lowered");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* attention, GetTensor(op.Outputs()[0]));
+
+    // The cache update plugin reads its fifth input as the composite's
+    // odml.cache_update twin has it: [0] the ring position of the first row,
+    // [3] how many rows are written (FusedRingWriteOf). A negative position
+    // leaves the caches as they are.
+    LITERT_ASSIGN_OR_RETURN(auto* params, GetTensor(op.Inputs()[6]));
+    if (params->getType() != nvinfer1::DataType::kINT32) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "odml.fused_sdpa_cache_update params must be int32");
+    }
+    int64_t params_count = 1;
+    const nvinfer1::Dims params_dims = params->getDimensions();
+    for (int d = 0; d < params_dims.nbDims; ++d) {
+      params_count *= params_dims.d[d];
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* flat_params,
+        ReshapeTensor(params, nvinfer1::Dims{1, {params_count}}));
+    LITERT_ASSIGN_OR_RETURN(auto* first, SliceTensor1d(flat_params, 0, 1));
+    LITERT_ASSIGN_OR_RETURN(auto* end, SliceTensor1d(flat_params, 1, 1));
+    const std::array<int32_t, 3> zeros = {0, 0, 0};
+    const int32_t tokens = form.tokens;
+    const nvinfer1::Dims one{1, {1}};
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zero, AddInt32Constant(absl::MakeConstSpan(zeros.data(), 1), one,
+                                     "fused_ring_zero"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* chunk, AddInt32Constant(absl::MakeConstSpan(&tokens, 1), one,
+                                      "fused_ring_tokens"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zeros2,
+        AddInt32Constant(absl::MakeConstSpan(zeros.data(), 2),
+                         nvinfer1::Dims{1, {2}}, "fused_ring_zeros"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zeros3,
+        AddInt32Constant(absl::MakeConstSpan(zeros.data(), 3),
+                         nvinfer1::Dims{1, {3}}, "fused_ring_zeros"));
+    const auto binary =
+        [&](nvinfer1::ITensor* a, nvinfer1::ITensor* b,
+            nvinfer1::ElementWiseOperation operation) -> nvinfer1::ITensor* {
+      if (a == nullptr || b == nullptr) return nullptr;
+      auto* layer = network_->addElementWise(*a, *b, operation);
+      return layer == nullptr ? nullptr : layer->getOutput(0);
+    };
+    using Operation = nvinfer1::ElementWiseOperation;
+    nvinfer1::ITensor* valid = binary(
+        binary(binary(end, first, Operation::kSUB), zero, Operation::kMAX),
+        chunk, Operation::kMIN);
+    if (valid == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to count the rows of a float fused attention's "
+                   "cache update");
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* ring_params,
+        ConcatTensors({first, zeros2, valid, zeros3}, 0,
+                      "the ring parameters of a float fused attention"));
+    LITERT_ASSIGN_OR_RETURN(
+        ring_params,
+        ReshapeTensor(ring_params, nvinfer1::Dims{4, {1, 1, 1, 7}}));
+
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateCacheUpdatePlugin(
+        /*ring_buffer=*/true, /*transposed_value_cache=*/true,
+        /*forward_read=*/true, /*in_place=*/false));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create CUDA cache update plugin");
+    }
+    std::vector<nvinfer1::ITensor*> inputs = {raw_k->second, raw_v->second,
+                                              update_k,      update_v,
+                                              ring_params,   attention};
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs.data(),
+                                                     inputs.size(), *plugin);
+    if (layer == nullptr || layer->getOutput(2) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add CUDA cache update plugin layer");
+    }
+    layer->setName(KeepName(UniqueName("cache_update_forward_attention")));
+    owned_plugins_.push_back(std::move(plugin));
+    // This opaque output, not the block's own, feeds the readers of the
+    // attention: TensorRT cannot run them ahead of the patches' preparation.
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[0], layer->getOutput(2)));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* base, AddInt32Constant(absl::MakeConstSpan(zeros.data(), 1), one,
+                                     "cache_patch_base"));
+    for (int i = 0; i < 2; ++i) {
+      auto* patch = layer->getOutput(i);
+      if (patch == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "CUDA cache update plugin has no patch output");
+      }
+      auto* native = network_->addKVCacheUpdate(*inputs[i], *patch, *base,
+                                                nvinfer1::KVCacheMode::kLINEAR);
+      if (native == nullptr || native->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add native cache patch update");
+      }
+      auto* output = native->getOutput(0);
+      raw_output_map_[op.Outputs()[1 + i].Get()] = output;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(op.Outputs()[1 + i], output));
+    }
+    return {};
   }
 
   // odml.fused_sdpa_cache_update (ParseQuantFusedSdpa): one plugin layer
@@ -28681,6 +28964,9 @@ class TensorRtGraphBuilder {
       if (const auto form = ParseFloatRingFusedSdpa(op); form.has_value()) {
         return LowerFloatRingFusedSdpa(op, *form);
       }
+      if (const auto form = ParseFloatFusedSdpa(op).form; form.has_value()) {
+        return LowerFloatFusedSdpa(op, *form);
+      }
     }
     if (name == "odml.runtime_bmm") {
       return LowerCompositeRuntimeBmm(op);
@@ -30070,6 +30356,9 @@ class TensorRtGraphBuilder {
   };
   std::unordered_map<LiteRtTensor, BoundsMaskInput> bounds_mask_inputs_;
   std::vector<DecodeAttentionBlock> attention_blocks_;
+  // The block of each odml.fused_sdpa_cache_update of the float form
+  // (FindFloatFusedAttentionBlocks).
+  absl::flat_hash_map<LiteRtOp, size_t> float_fused_blocks_;
   std::vector<WindowedCacheRead> windowed_reads_;
   std::unordered_map<LiteRtOp, size_t> windowed_by_scores_;
   std::unordered_map<LiteRtOp, size_t> windowed_by_select_;
@@ -30366,6 +30655,20 @@ bool IsTensorRtOpSupported(const Op& op) {
 TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
   if (op.Code() == kLiteRtOpCodeShloComposite) {
     const std::string name = CompositeOpName(op);
+    if (name == kFusedSdpaCompositeName) {
+      // The composite over float caches: lowered by the general form where
+      // that is on, else by the float form or not at all.
+      if (!IsFloatCacheFusedSdpa(op)) {
+        return {};
+      }
+      if (!NativeCompositeEnabled(name)) {
+        return {kFusedSdpaCompositeName, "native_composites_env"};
+      }
+      return {kFusedSdpaCompositeName,
+              ParseGeneralFusedSdpa(op).has_value()
+                  ? nullptr
+                  : ParseFloatFusedSdpa(op).reject_reason};
+    }
     if (name != kRotatedLinearCompositeName) {
       return {};
     }

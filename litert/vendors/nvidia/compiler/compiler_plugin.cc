@@ -97,7 +97,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 84;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 85;
 
 enum class PartitionPolicy {
   kDefault,
@@ -913,6 +913,10 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep large prefill BOOL masks as 4D BOOL engine inputs instead of
       // compact INT32 [rows + 1, 2] interval bounds.
       "LITERT_NVIDIA_TENSORRT_BOUNDS_MASK",
+      // =0: leave odml.fused_sdpa_cache_update over float ring caches to the
+      // other forms instead of the CUDA attention plugin over caches kept in
+      // place (float_fused_attention.h).
+      "LITERT_NVIDIA_TENSORRT_FLOAT_FUSED_ATTENTION",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
