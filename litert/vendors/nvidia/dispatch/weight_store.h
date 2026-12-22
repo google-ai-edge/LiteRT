@@ -103,7 +103,9 @@ struct HostToDeviceCopy {
 // Copies host memory to the device on `stream` the way the weight segments
 // are filled: through page-locked buffers that take turns, so the source may
 // be pageable (a mapped file) and every device copy is a stream copy, which
-// does not hold up the caller's other streams. Returns once the device has
+// does not hold up the caller's other streams. Where the driver gives out no
+// page-locked memory the buffers are pageable too (upload_buffer.h): the
+// copies are slower, and the same otherwise. Returns once the device has
 // every copy; or, when `cancel` reads true (it is read before each chunk of
 // at most 32 MiB), once the device has the chunks started until then, the
 // rest left out.

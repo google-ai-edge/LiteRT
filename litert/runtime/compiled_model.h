@@ -36,6 +36,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+#include "litert/runtime/weight_stream_sources.h"
 #include "weight_loader/external_weight_loader_litert.h"
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #if !defined(LITERT_DISABLE_NPU)
@@ -271,6 +272,12 @@ class LiteRtCompiledModelT {
     return buffer_context_.get();
   }
 
+  // The runs that registered their tensor buffers, rather than reuse the
+  // registrations of an earlier run of the same buffers. For tests.
+  uint64_t buffer_registration_passes() const {
+    return buffer_registration_passes_;
+  }
+
   // Returns the number of signatures in the model.
   size_t GetNumSignatures() const { return signature_keys_.size(); }
 
@@ -461,6 +468,15 @@ class LiteRtCompiledModelT {
     TfLiteTensor* tensor;
   };
 
+  // How RegisterBuffer() bound a buffer, for Run() to tell whether a later run
+  // of the same buffers may reuse the binding.
+  struct BufferBinding {
+    // The buffer is registered with the backend for `tensor_id`, as it is:
+    // nothing was resized for it, locked, or left to copy after the run.
+    bool registered_with_backend = false;
+    TfLiteTensorIdentifier tensor_id = {-1, -1};
+  };
+
   // Registers the TensorBuffer for the given tensor with the SignatureRunner.
   // The `tensor_index` is the index of the tensor in the interpreter. It is
   // used when the `runner` is not available.
@@ -469,12 +485,14 @@ class LiteRtCompiledModelT {
   // `locked_buffers`. Caller is responsible for unlocking of these buffers.
   // If the TensorBuffer can be consumed by the delegate, then `tensor` will be
   // marked as non-CPU to avoid TFLite from allocating it.
+  // `binding` is set to how the buffer was bound.
   litert::Expected<void> RegisterBuffer(
       tflite::SignatureRunner* runner, TfLiteTensor* tensor, int tensor_index,
       const char* tensor_name, LiteRtTensorBufferT* buffer, bool is_input,
       absl::flat_hash_map<LiteRtTensorBuffer, void*>& locked_buffers,
       std::vector<ConstantOutputInfo>& constant_outputs,
-      std::vector<PendingCopy>& pending_string_output_copies);
+      std::vector<PendingCopy>& pending_string_output_copies,
+      BufferBinding& binding);
 
   void RegisterDelegate(Delegate&& delegate) {
     delegates_.push_back(std::move(delegate));
@@ -517,6 +535,11 @@ class LiteRtCompiledModelT {
   litert::Expected<bool> SignatureNeedsAllocation(
       const tflite::SignatureRunner* runner) const;
 
+  // Forgets every bound run (see `bound_runs_`): what Run() registers for a
+  // signature's tensors may no longer hold, for this signature or for another
+  // one of the same subgraph.
+  void InvalidateBoundRuns() { bound_runs_.clear(); }
+
 #if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   // Restores external weights into tensor for CPU execution.
   // This is called before delegates are applied so that XNNPack and other
@@ -532,12 +555,30 @@ class LiteRtCompiledModelT {
   litert::Expected<void> ResolveExternalWeightsForCompilation(
       LiteRtModelT& model, LiteRtOptions jit_compilation_options,
       LiteRtEnvironmentT& env);
+
+  // Locates the streamed external buffers of `model` (expert banks, which
+  // are read from storage a record at a time and never mapped for a compiled
+  // model) in files, and attaches the resulting weight stream source table to
+  // `options` as an opaque node, for the compiler plugins and the dispatch
+  // library. Create() removes the node before it returns. Fails with
+  // kLiteRtStatusErrorFileIO if a streamed buffer is in no file or its file
+  // is truncated. Also keeps the weight streaming nodes out of what the
+  // compilation cache key depends on. No-op for a model without streamed
+  // buffers.
+  litert::Expected<void> PublishWeightStreamSources(LiteRtModelT& model,
+                                                    LiteRtOptions options);
+
+  // Whether `external_buffer_id` is a streamed buffer that this model does
+  // not map up front.
+  bool IsUnmappedStreamedBuffer(uint32_t external_buffer_id) const;
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
 #if !defined(LITERT_DISABLE_NPU)
   // Applies the plugins to the model and caches the compiled model if
   // compilation caching is enabled. Returns true if the compiled model is
-  // initialized from the plugins, false otherwise.
+  // initialized from the plugins, false otherwise. Returns the error of the
+  // plugins when they failed and the model is not to be run without them
+  // (litert::internal::CheckFallbackAfterPluginFailure).
   litert::Expected<bool> ApplyPluginsWithCaching(
       LiteRtModelT& model, LiteRtHwAcceleratorSet hw_accelerators,
       LiteRtOptionsT& options, LiteRtEnvironmentT& env);
@@ -576,6 +617,9 @@ class LiteRtCompiledModelT {
   // Set when a compiler plugin failed after mutating the incoming model and
   // we fell back to the original FlatBuffer.
   bool jit_model_invalidated_ = false;
+  // From the runtime options: a failure of the compiler plugins fails the
+  // creation of the compiled model instead of running the model without them.
+  bool fail_on_compiler_plugin_error_ = false;
 #endif  // !defined(LITERT_DISABLE_NPU)
   // Flatbuffer model should outlive the interp_.
   std::unique_ptr<::tflite::FlatBufferModel> fb_model_;
@@ -614,6 +658,10 @@ class LiteRtCompiledModelT {
   // It may point to weight_loader_owned_ or the weight loader owned by the
   // client. If there are no external weights to use, this will be nullptr.
   weight_loader::WeightLoader* weight_loader_ = nullptr;
+  // Where the streamed external buffers of the model are in files. Null if
+  // the model has none, or runs on the CPU only (which maps them). Owns the
+  // payload of the opaque node that Create() attaches for its duration.
+  std::unique_ptr<litert::internal::WeightStreamSources> weight_stream_sources_;
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
   std::vector<std::unique_ptr<litert::internal::CustomOpDispatcher>>
@@ -659,6 +707,22 @@ class LiteRtCompiledModelT {
   // Map to track which signature needs allocation.
   absl::flat_hash_map<const tflite::SignatureRunner*, bool>
       signature_needs_allocation_;
+
+  // The tensor buffers of a signature's last run, kept when another run of
+  // the same buffers needs none of Run()'s buffer registration: every buffer
+  // is registered with the backend in `buffer_context_`, which holds a
+  // reference to it, as the only buffer of its tensor, and the run succeeded.
+  struct BoundRun {
+    std::vector<LiteRtTensorBuffer> inputs;
+    std::vector<LiteRtTensorBuffer> outputs;
+    // The registration epoch of `buffer_context_` when the run registered
+    // them, which no later registration has changed while the record holds.
+    uint64_t registration_epoch = 0;
+  };
+  absl::flat_hash_map<const tflite::SignatureRunner*, BoundRun> bound_runs_;
+
+  // See buffer_registration_passes().
+  uint64_t buffer_registration_passes_ = 0;
 
   // Model-level scheduling info overrides (bitmask in `fields_mask` indicates
   // which fields are set).

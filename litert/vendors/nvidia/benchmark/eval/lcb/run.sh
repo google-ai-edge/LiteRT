@@ -22,6 +22,15 @@
 #   EVAL_BATCH=1 (with EVAL_ENGINES=N, 2 to 8) batches the engines' decode steps: the steps that
 #   come together run as one launch of a batched decode engine (LITERT_NVIDIA_DISPATCH_SLOTS=N:
 #   engines of 2 to N slots compiled beside the decode engine), each response the same as alone.
+#   EVAL_SLOTS=N (one process, plain, 1 to 8; not with EVAL_BATCH) decodes N problems side by
+#   side as the sequences of one loaded model: LiteRT-LM's continuous batching on the NVIDIA
+#   executor (LITERT_NVIDIA_EXECUTOR_SLOTS=N, never in EVAL_ENV; and LITERT_NVIDIA_DISPATCH_SLOTS=N
+#   for 2 slots and more, accepted in EVAL_ENV only at N to 8 to reuse a pool compiled for more,
+#   refused for 1 slot). EVAL_ENGINES, N unless set (1 to N), is then the number of engine handles
+#   on that one load, a slot each; a problem's files are those of EVAL_ENGINES.
+#   A response is the one the model gives alone only as long as TensorRT-RTX picks the same
+#   kernels for the decode engine and each batched engine a sequence steps in: compare a run's
+#   answers with those of a run without it.
 #   EVAL_ORDER_FROM="DIR..." (one process) runs the problems longest answer first, by their decode
 #   tokens in those earlier runs (unknown ones first): the set does not end on one long answer.
 #   EVAL_SIGNATURES=a,b compiles and runs only those signatures (the 12B and 26B plain runs default
@@ -59,6 +68,28 @@ engines=${EVAL_ENGINES:-1}
 batch=${EVAL_BATCH:-0}
 [[ $batch == 0 || $batch == 1 ]] || nb_die "EVAL_BATCH must be 0 or 1"
 [[ $batch == 0 || ( $engines -ge 2 && $engines -le 8 ) ]] || nb_die "EVAL_BATCH=1 needs EVAL_ENGINES from 2 to 8"
+slots=${EVAL_SLOTS:-0}
+[[ $slots =~ ^[012345678]$ ]] || nb_die "EVAL_SLOTS is a number of slots from 1 to 8"
+if [[ $slots != 0 ]]; then
+  [[ $one_process == 1 ]] || nb_die "EVAL_SLOTS needs EVAL_ONE_PROCESS=1"
+  [[ $mode == plain ]] || nb_die "EVAL_SLOTS does not go with mtp"
+  [[ $batch == 0 ]] || nb_die "EVAL_SLOTS does not go with EVAL_BATCH (it has the batched decode engines compiled itself)"
+  [[ -n ${EVAL_ENGINES:-} ]] || engines=$slots
+  [[ $engines -le $slots ]] || nb_die "EVAL_ENGINES is at most EVAL_SLOTS: an engine holds a slot"
+  for kv in ${EVAL_ENV:-}; do
+    case ${kv%%=*} in
+      LITERT_NVIDIA_EXECUTOR_SLOTS)
+        nb_die "EVAL_SLOTS sets LITERT_NVIDIA_EXECUTOR_SLOTS itself: not EVAL_ENV's $kv" ;;
+      LITERT_NVIDIA_DISPATCH_SLOTS)
+        if [[ $slots == 1 ]]; then
+          nb_die "EVAL_SLOTS=1 runs without LITERT_NVIDIA_DISPATCH_SLOTS: not EVAL_ENV's $kv"
+        fi
+        if [[ $kv != *=* ]] || ! [[ ${kv#*=} =~ ^[2345678]$ ]] || (( ${kv#*=} < slots )); then
+          nb_die "EVAL_SLOTS=$slots needs LITERT_NVIDIA_DISPATCH_SLOTS from $slots to 8: not EVAL_ENV's $kv"
+        fi ;;
+    esac
+  done
+fi
 if [[ $one_process == 1 ]]; then
   # LiteRT-LM's C API sets no advanced executor settings: the expansion is the CLI's alone.
   [[ $expansion == 0 ]] || nb_die "EVAL_ONE_PROCESS=1 cannot expand the context (LiteRT-LM's C API has no setting for it)"
@@ -71,6 +102,10 @@ profile=$model_arg; [[ $profile =~ ^(e2b|e4b|12b|26b)$ ]] || profile=$(basename 
 pool=${EVAL_POOL:-$NB_ROOT/cache/models/$profile/$(nb_build_id)${EVAL_POOL_SUFFIX:+-$EVAL_POOL_SUFFIX}}
 nb_runtime_env "$pool" "$model"
 [[ $batch == 0 ]] || export LITERT_NVIDIA_DISPATCH_SLOTS=$engines
+if [[ $slots != 0 ]]; then
+  export LITERT_NVIDIA_EXECUTOR_SLOTS=$slots
+  [[ $slots == 1 ]] || export LITERT_NVIDIA_DISPATCH_SLOTS=$slots
+fi
 for kv in ${EVAL_ENV:-}; do export "$kv"; done
 runs=${EVAL_RUNS:-$NB_ROOT/eval/lcb/runs}/$label; mkdir -p "$runs"
 engine=$NB_RUNTIME_LIBS/litert_lm_advanced_main
@@ -188,9 +223,9 @@ if ((${#pending[@]})); then
   # One process for the pending problems: the CLI's settings above, as a job list.
   echo "$(date -Is) $label: ${#pending[@]} problems in one process"
   python3 - "$runs/jobs.json" "$model" "$NB_RUNTIME_LIBS" "$pool/compiler" "$context" "$max_tokens" \
-      "$spec" "$here/prompts" "$runs" "${selected[*]}" "${sampler_args[*]}" "$engines" "${pending[@]}" <<'PY'
+      "$spec" "$here/prompts" "$runs" "${selected[*]}" "${sampler_args[*]}" "$engines" "$slots" "${pending[@]}" <<'PY'
 import json, os, sys
-path, model, libs, cache, context, budget, spec, prompts, runs, selected, sampler, engines, *qids = sys.argv[1:]
+path, model, libs, cache, context, budget, spec, prompts, runs, selected, sampler, engines, slots, *qids = sys.argv[1:]
 flags = dict(a[2:].split('=', 1) for a in sampler.split())
 sampler = {'top_k': int(flags['sampler_top_k']), 'top_p': float(flags['sampler_top_p']),
            'temperature': float(flags['sampler_temperature']), 'seed': int(flags['sampler_seed'])} if flags else None
@@ -214,7 +249,8 @@ jobs = [{'name': q, 'prompt_file': f'{prompts}/{q}.txt', 'max_output_tokens': in
 json.dump({'engine': {'model': model, 'dispatch_lib_dir': libs, 'cache_dir': cache, 'max_num_tokens': int(context),
                       'selected_signatures': signatures, 'speculative_decoding': spec == 'true',
                       'min_log_severity': 0},
-           'jobs': jobs, 'engines': int(engines), 'summary': f'{runs}/one_process.json'}, open(path, 'w'), indent=1)
+           'jobs': jobs, 'engines': int(engines), 'summary': f'{runs}/one_process.json',
+           **({'slots': int(slots)} if slots != '0' else {})}, open(path, 'w'), indent=1)
 PY
   (cd "$NB_LM" && /usr/bin/time -v -o "$runs/one_process.time" python3 "$here/../engine_runner.tool" "$runs/jobs.json") || status=1
   for qid in "${pending[@]}"; do
