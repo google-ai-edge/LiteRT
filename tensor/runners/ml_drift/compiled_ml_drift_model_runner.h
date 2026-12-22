@@ -31,6 +31,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/container/node_hash_map.h"  // from @com_google_absl
@@ -979,6 +980,20 @@ class CompiledMlDriftModelRunner {
     max_gpu_weight_conversion_batch_bytes_ = bytes;
   }
 
+  // Install before the first Prepare() (before BuildModel() if it calls
+  // Prepare() for you). Called synchronously once per quantized FC decision
+  // during lowering, never during inference. Prepare() releases the observer
+  // even on failure; reinstall it before retrying. Copy the decision to retain
+  // it. A failed build may yield a partial trace.
+  void SetFcActivationObserver(
+      absl::AnyInvocable<void(const MlDriftFcActivationDecision&)> observer) {
+    if (observer) {
+      ABSL_DCHECK(!prepared_) << "Install FC observer before Prepare()";
+      if (prepared_) return;
+    }
+    conversion_ctx_.on_fc_activation_decision = std::move(observer);
+  }
+
   void SetSharedWeightsCache(SharedWeightsCache* shared_weights) {
     shared_weights_ = shared_weights;
     conversion_ctx_.shared_weight_descriptors =
@@ -988,6 +1003,9 @@ class CompiledMlDriftModelRunner {
   absl::Status Prepare(
       const absl::flat_hash_set<std::string>& external_weights = {}) {
     if (prepared_) return absl::OkStatus();
+    const absl::Cleanup release_observer = [this] {
+      conversion_ctx_.on_fc_activation_decision = nullptr;
+    };
     conversion_ctx_.external_weight_names = external_weights;
     conversion_ctx_.persists_shared_weights =
         shared_weights_ != nullptr && shared_weights_->on_upload != nullptr;

@@ -2110,6 +2110,52 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
     }
     return has_key(float_type);
   };
+  // Long prefills can use dynamic INT8 activations with per-channel scales
+  // and the weight sums prepared by the runner. Keep the diagnostic and the
+  // actual selection on the same short-circuit path for all weight widths.
+  const auto use_int8_activations = [&](const ml_drift::BHWC& src_shape,
+                                        int total_spatial, bool has_weight_sums,
+                                        int scale_blocks, bool has_zero_point) {
+    using Reason = MlDriftFcActivationDecision::Reason;
+    const auto decide = [&](Reason reason, int min_tokens = 0) {
+      if (ctx.on_fc_activation_decision) {
+        ctx.on_fc_activation_decision(MlDriftFcActivationDecision{
+            reason, weights_info.type, src_shape, weights_ohwi, min_tokens,
+            op.id()});
+      }
+      return reason == Reason::kSelected;
+    };
+    if (!ctx.allow_8bit_convs) return decide(Reason::kDisabled);
+    // The runner intentionally omits sums for multi-block weights. Report
+    // the incompatible layout rather than suggesting a missing cache entry.
+    if (scale_blocks != 1) return decide(Reason::kMultipleScaleBlocks);
+    if (!has_weight_sums) return decide(Reason::kMissingWeightSums);
+    if (!has_additive_zp(has_zero_point)) {
+      return decide(Reason::kMissingAdditiveZeroPoint);
+    }
+    const ml_drift::GpuInfo& gpu_info = ctx.gpu_model_builder->gpu_info();
+    const int min_tokens =
+        Int8ActivationFcMinTokens(gpu_info, src_shape, weights_info.type);
+    if (total_spatial < min_tokens) {
+      return decide(Reason::kBelowMinTokens, min_tokens);
+    }
+    // Mirror IsFullyConnectedRecommended for older ML Drift versions. The
+    // direct FC kernel expects subtractive, not additive, zero points.
+    const int fc_spatial_size =
+        weights_ohwi.h == 1 ? total_spatial : src_shape.b * src_shape.w;
+    const int max_fc_spatial =
+        ml_drift::GetRecommendedMaxTotalSpatialSize(
+            gpu_info, ctx.gpu_model_builder->GetConvPrecision(float_type)) *
+        ((gpu_info.IsAMD() && src_shape.b > 1 && weights_ohwi.i >= 64) ? 40
+                                                                       : 1);
+    if (fc_spatial_size <= max_fc_spatial) {
+      return decide(Reason::kPreferDirectFc, min_tokens);
+    }
+    if (!ml_drift::SupportsConvolutionInt8(gpu_info, src_shape)) {
+      return decide(Reason::kUnsupportedInt8Convolution, min_tokens);
+    }
+    return decide(Reason::kSelected, min_tokens);
+  };
   ml_drift::GpuModelBuilder::TensorHandle out;
   if (weights_info.type == Type::kFP32) {
     auto actual_input = input;
@@ -2152,26 +2198,9 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
     const auto sum_i_it = ctx.weight_sum_i.find(op.inputs[1]);
     const ml_drift::BHWC src_shape = input.tensor_desc.GetBHWCShape();
     const int total_spatial = src_shape.b * src_shape.h * src_shape.w;
-    const ml_drift::GpuInfo& gpu_info = ctx.gpu_model_builder->gpu_info();
-    ml_drift::BHWC dst_shape = src_shape;
-    dst_shape.c = weights_ohwi.o;
-    const int fc_spatial_size =
-        weights_ohwi.h == 1 ? total_spatial : dst_shape.b * dst_shape.w;
-    const int max_fc_spatial =
-        ml_drift::GetRecommendedMaxTotalSpatialSize(
-            gpu_info, ctx.gpu_model_builder->GetConvPrecision(
-                          input.tensor_desc.GetDataType())) *
-        ((gpu_info.IsAMD() && dst_shape.b > 1 && weights_ohwi.i >= 64) ? 40
-                                                                       : 1);
-    const bool int8_activations =
-        ctx.allow_8bit_convs && sum_i_it != ctx.weight_sum_i.end() &&
-        scale_zp_shape.i == 1 &&
-        has_additive_zp(zero_point_handle.has_value()) &&
-        total_spatial >=
-            Int8ActivationFcMinTokens(gpu_info, src_shape, weights_info.type) &&
-        fc_spatial_size > max_fc_spatial &&
-        ml_drift::SupportsConvolutionInt8(gpu_info, src_shape);
-    if (int8_activations) {
+    if (use_int8_activations(src_shape, total_spatial,
+                             sum_i_it != ctx.weight_sum_i.end(),
+                             scale_zp_shape.i, zero_point_handle.has_value())) {
       std::optional<ml_drift::GpuModelBuilder::TensorHandle> additive_zp;
       if (zero_point_handle.has_value()) {
         LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -2208,39 +2237,12 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
         CreateScaleAndZeroPointToFCTensor(ctx, op.inputs[1], float_type,
                                           allow_f32_scale));
 
-    // Long prefills of per-channel weights with `sum_i` (registered by the
-    // runner when 8-bit convolutions are allowed) run as ML Drift INT8
-    // convolutions on dynamically INT8-quantized activations (~2x the FP16
-    // convolution throughput on Adreno 8xx and ~4.5x on Mali-G715).
     const auto sum_i_it = ctx.weight_sum_i.find(op.inputs[1]);
     const ml_drift::BHWC src_shape = input.tensor_desc.GetBHWCShape();
     const int total_spatial = src_shape.b * src_shape.h * src_shape.w;
-    const ml_drift::GpuInfo& gpu_info = ctx.gpu_model_builder->gpu_info();
-    ml_drift::BHWC dst_shape = src_shape;
-    dst_shape.c = weights_ohwi.o;
-    // Mirrors `ml_drift::IsFullyConnectedRecommended` using
-    // `GetRecommendedMaxTotalSpatialSize` directly so OSS builds pinned to an
-    // older `ml_drift` commit also compile: where
-    // `FullyConnectedInt4ExternalWeights` still picks `fc1x1_int4_weights`
-    // (e.g. up to 40x the usual token count on AMD GPUs), that kernel reads
-    // zero points as subtractive, so additive ones must not reach it.
-    const int fc_spatial_size =
-        weights_ohwi.h == 1 ? total_spatial : dst_shape.b * dst_shape.w;
-    const int max_fc_spatial =
-        ml_drift::GetRecommendedMaxTotalSpatialSize(
-            gpu_info, ctx.gpu_model_builder->GetConvPrecision(
-                          input.tensor_desc.GetDataType())) *
-        ((gpu_info.IsAMD() && dst_shape.b > 1 && weights_ohwi.i >= 64) ? 40
-                                                                       : 1);
-    const bool int8_activations =
-        ctx.allow_8bit_convs && sum_i_it != ctx.weight_sum_i.end() &&
-        scale_zp_shape.i == 1 &&
-        has_additive_zp(zero_point_handle.has_value()) &&
-        total_spatial >=
-            Int8ActivationFcMinTokens(gpu_info, src_shape, weights_info.type) &&
-        fc_spatial_size > max_fc_spatial &&
-        ml_drift::SupportsConvolutionInt8(gpu_info, src_shape);
-    if (int8_activations) {
+    if (use_int8_activations(src_shape, total_spatial,
+                             sum_i_it != ctx.weight_sum_i.end(),
+                             scale_zp_shape.i, zero_point_handle.has_value())) {
       // ML Drift's INT8 dequantization takes additive float zero points
       // (w = s * q + z), the Tensor API subtracted quantized ones
       // (w = s * (q - zp)).
@@ -2282,26 +2284,9 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
     const auto sum_i_it = ctx.weight_sum_i.find(op.inputs[1]);
     const ml_drift::BHWC src_shape = input.tensor_desc.GetBHWCShape();
     const int total_spatial = src_shape.b * src_shape.h * src_shape.w;
-    const ml_drift::GpuInfo& gpu_info = ctx.gpu_model_builder->gpu_info();
-    ml_drift::BHWC dst_shape = src_shape;
-    dst_shape.c = weights_ohwi.o;
-    const int fc_spatial_size =
-        weights_ohwi.h == 1 ? total_spatial : dst_shape.b * dst_shape.w;
-    const int max_fc_spatial =
-        ml_drift::GetRecommendedMaxTotalSpatialSize(
-            gpu_info, ctx.gpu_model_builder->GetConvPrecision(
-                          input.tensor_desc.GetDataType())) *
-        ((gpu_info.IsAMD() && dst_shape.b > 1 && weights_ohwi.i >= 64) ? 40
-                                                                       : 1);
-    const bool int8_activations =
-        ctx.allow_8bit_convs && sum_i_it != ctx.weight_sum_i.end() &&
-        scale_zp_shape.i == 1 &&
-        has_additive_zp(zero_point_handle.has_value()) &&
-        total_spatial >=
-            Int8ActivationFcMinTokens(gpu_info, src_shape, weights_info.type) &&
-        fc_spatial_size > max_fc_spatial &&
-        ml_drift::SupportsConvolutionInt8(gpu_info, src_shape);
-    if (int8_activations) {
+    if (use_int8_activations(src_shape, total_spatial,
+                             sum_i_it != ctx.weight_sum_i.end(),
+                             scale_zp_shape.i, zero_point_handle.has_value())) {
       std::optional<ml_drift::GpuModelBuilder::TensorHandle> additive_zp;
       if (zero_point_handle.has_value()) {
         LRT_TENSOR_ASSIGN_OR_RETURN(

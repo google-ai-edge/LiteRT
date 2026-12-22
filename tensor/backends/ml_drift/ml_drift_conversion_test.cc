@@ -2380,7 +2380,123 @@ TEST_F(MlDriftConversionTest,
   }
 }
 
+namespace {
+
+using FcReason = MlDriftFcActivationDecision::Reason;
+struct ActivationCase {
+  const char* name;
+  FcReason expected;
+  bool enabled = true;
+  bool has_sums = true;
+  int zero_point = 0;
+  bool dot_product = true;
+  int weight_height = 1;
+  bool amd = false;
+  int batch = 1;
+  int height = 128;
+  int channels = 64;
+};
+
+class FcActivationTest : public ml_drift::cl::OpenCLTest,
+                         public testing::WithParamInterface<ActivationCase> {};
+
+TEST_P(FcActivationTest, ExplainsInt8ActivationEligibility) {
+  const ActivationCase& test = GetParam();
+  // Keep valid workgroup limits for weight conversion but control INT8
+  // capabilities independently of the OpenCL device running this test.
+  ml_drift::GpuInfo gpu = env_.device().GetInfo();
+  ml_drift::GetGpuInfoFromDeviceDescription(
+      test.amd ? "AMD Radeon" : "Adreno (TM) 750", ml_drift::GpuApi::kOpenCl,
+      &gpu);
+  gpu.opencl_info.extensions.clear();
+  gpu.wave_mat_mul_ops.clear();
+  if (test.dot_product) {
+    gpu.opencl_info.extensions.push_back(
+        test.amd ? "cl_khr_integer_dot_product" : "cl_qcom_dot_product8");
+  }
+  ml_drift::GpuModelBuilder builder(gpu, {},
+                                    ml_drift::CalculationsPrecision::kF16,
+                                    ml_drift::TensorStorageType::kBuffer);
+  std::vector<FcReason> reasons;
+  MlDriftBuildContext ctx;
+  ctx.gpu_model_builder = &builder;
+  ctx.default_float_type = ml_drift::DataType::kFloat16;
+  ctx.allow_8bit_convs = test.enabled;
+  ctx.on_fc_activation_decision = [&](const MlDriftFcActivationDecision& d) {
+    reasons.push_back(d.reason);
+  };
+  TensorMLD x({.type = Type::kFP32,
+               .shape = {test.batch, test.height, 1, test.channels}});
+  TensorMLD w({.name = "fc.weight",
+               .type = Type::kI8,
+               .shape = {8, test.weight_height, 1, test.channels},
+               .quantization = std::make_shared<PerChannelAffineQuantization>(
+                   std::vector<float>(8, 0.25f),
+                   std::vector<int64_t>(8, test.zero_point),
+                   /*quantized_dimension=*/0)});
+  ctx.graph_tensor_to_handle[w.GetRaw()] = builder.AddTensor(
+      ml_drift::BHWC(1, 1, 1, 8 * test.weight_height * test.channels),
+      ml_drift::DataType::kUint8);
+  if (test.has_sums) {
+    ctx.weight_sum_i[w.GetRaw()] = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, 8), ml_drift::DataType::kInt32);
+  }
+  TensorMLD out = FullyConnected(x, w);
+  ASSERT_OK(AppendGpuModelBuilder(ctx, {out}));
+  EXPECT_THAT(reasons, ElementsAre(test.expected));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OpenCl, FcActivationTest,
+    testing::Values(
+        ActivationCase{.name = "Disabled",
+                       .expected = FcReason::kDisabled,
+                       .enabled = false},
+        ActivationCase{.name = "PerChannelWithoutSums",
+                       .expected = FcReason::kMissingWeightSums,
+                       .has_sums = false},
+        ActivationCase{.name = "BufferlessAffine",
+                       .expected = FcReason::kMissingAdditiveZeroPoint,
+                       .zero_point = 1},
+        ActivationCase{.name = "NoDotProduct",
+                       .expected = FcReason::kUnsupportedInt8Convolution,
+                       .dot_product = false},
+        // Spatial weights count B * W positions instead of B * H * W.
+        ActivationCase{.name = "Spatial",
+                       .expected = FcReason::kPreferDirectFc,
+                       .weight_height = 128},
+        ActivationCase{.name = "Pointwise", .expected = FcReason::kSelected},
+        // AMD extends the FP16 direct FC limit from 16 to 640 positions
+        // only for multiple batches with at least 64 input channels.
+        ActivationCase{.name = "AmdAtLimit",
+                       .expected = FcReason::kPreferDirectFc,
+                       .amd = true,
+                       .batch = 5},
+        ActivationCase{.name = "AmdAboveLimit",
+                       .expected = FcReason::kSelected,
+                       .amd = true,
+                       .batch = 5,
+                       .height = 129},
+        ActivationCase{.name = "AmdSingleBatch",
+                       .expected = FcReason::kSelected,
+                       .amd = true},
+        ActivationCase{.name = "AmdNarrow",
+                       .expected = FcReason::kSelected,
+                       .amd = true,
+                       .batch = 5,
+                       .channels = 32},
+        ActivationCase{.name = "AdrenoBatched",
+                       .expected = FcReason::kSelected,
+                       .batch = 5}),
+    [](const testing::TestParamInfo<ActivationCase>& info) {
+      return info.param.name;
+    });
+
+}  // namespace
+
 TEST_F(MlDriftConversionTest, Int8ActivationFcMinTokensThresholdForIntel) {
+  using Reason = MlDriftFcActivationDecision::Reason;
+  std::vector<MlDriftFcActivationDecision> decisions;
   auto build_int4_fc_model =
       [&](const ml_drift::GpuInfo& gpu_info, int num_tokens,
           bool expect_int8) -> absl::StatusOr<ml_drift::GpuModel> {
@@ -2391,6 +2507,8 @@ TEST_F(MlDriftConversionTest, Int8ActivationFcMinTokensThresholdForIntel) {
     local_ctx.gpu_model_builder = &builder;
     local_ctx.default_float_type = ml_drift::DataType::kFloat16;
     local_ctx.allow_8bit_convs = true;
+    local_ctx.on_fc_activation_decision =
+        [&](const MlDriftFcActivationDecision& d) { decisions.push_back(d); };
 
     TensorMLD x({.type = Type::kFP32, .shape = {1, num_tokens, 32}});
     TensorMLD w({.name = "int4_prefill.weight",
@@ -2474,6 +2592,18 @@ TEST_F(MlDriftConversionTest, Int8ActivationFcMinTokensThresholdForIntel) {
       build_int4_fc_model(adreno_gpu, /*num_tokens=*/128,
                           /*expect_int8=*/true));
   EXPECT_THAT(adreno_128.nodes, has_quantize_node);
+
+  ASSERT_THAT(decisions, SizeIs(4));
+  EXPECT_EQ(decisions[0].reason, Reason::kBelowMinTokens);
+  EXPECT_EQ(decisions[0].min_tokens, 2048);
+  EXPECT_EQ(decisions[0].weight_type, Type::kI4);
+  EXPECT_EQ(decisions[0].weight_shape, ml_drift::OHWI(8, 1, 1, 32));
+  EXPECT_EQ(decisions[1].reason, Reason::kSelected);
+  EXPECT_EQ(decisions[1].min_tokens, 2048);
+  EXPECT_EQ(decisions[2].reason, Reason::kBelowMinTokens);
+  EXPECT_EQ(decisions[2].min_tokens, 128);
+  EXPECT_EQ(decisions[3].reason, Reason::kSelected);
+  EXPECT_EQ(decisions[3].min_tokens, 128);
 }
 
 TEST_F(MlDriftConversionTest,

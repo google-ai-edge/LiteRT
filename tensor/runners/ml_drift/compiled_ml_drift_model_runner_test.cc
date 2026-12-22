@@ -141,6 +141,45 @@ TEST(CompiledMlDriftModelRunnerTest, ConstantFp32FullyConnectedWeights) {
   EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-5f), expected));
 }
 
+TEST(CompiledMlDriftModelRunnerTest, ReportsFcActivationDecisionsOncePerBuild) {
+  // The two scales per row explain why the runner did not prepare sums.
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 64}});
+  TensorMLD w({.name = "w",
+               .type = Type::kI8,
+               .shape = {4, 64},
+               .buffer = std::vector<int8_t>(4 * 64, 1),
+               .quantization = std::make_shared<BlockwiseQuantization>(
+                   std::vector<float>(8, 0.25f), ZeroPoints{},
+                   /*block_size=*/32, /*quantized_dimension=*/0)});
+  TensorMLD y = FullyConnected(x, w);
+  y.SetName("y");
+  std::vector<MlDriftFcActivationDecision> decisions;
+  Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32,
+                /*shared_env=*/nullptr, /*shared_weights=*/nullptr,
+                /*allow_8bit_convs=*/true);
+  auto capture = std::make_shared<int>(0);
+  std::weak_ptr<int> lifetime = capture;
+  runner.SetFcActivationObserver(
+      [capture = std::move(capture), &decisions](
+          const MlDriftFcActivationDecision& d) {
+        ++*capture;
+        decisions.push_back(d);
+      });
+
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  EXPECT_TRUE(lifetime.expired());
+  runner.SetFcActivationObserver(nullptr);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+
+  ASSERT_THAT(decisions, testing::SizeIs(1));
+  EXPECT_EQ(decisions[0].weight_type, Type::kI8);
+  EXPECT_EQ(decisions[0].input_shape, ml_drift::BHWC(1, 1, 1, 64));
+  EXPECT_EQ(decisions[0].reason,
+            MlDriftFcActivationDecision::Reason::kMultipleScaleBlocks);
+  EXPECT_EQ(decisions[0].operation_id, y.GetRaw().group->producer->id());
+  EXPECT_EQ(decisions[0].min_tokens, 0);
+}
+
 TEST(CompiledMlDriftModelRunnerTest, ConstantInt8FullyConnectedWeights) {
   constexpr int kBatch = 2;
   constexpr int kIn = 8;
@@ -285,14 +324,20 @@ TEST(CompiledMlDriftModelRunnerTest, ConstantInt2FullyConnectedWeights) {
   TensorMLD y = FullyConnected(x, w);
   y.SetName("y");
 
+  std::vector<Type> observed_weights;
   Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32);
+  runner.SetFcActivationObserver([&](const MlDriftFcActivationDecision& d) {
+    observed_weights.push_back(d.weight_type);
+  });
   ASSERT_THAT(runner.BuildModel(), IsOk());
+  EXPECT_THAT(observed_weights, testing::ElementsAre(Type::kI2));
   TensorMLD fed({.name = "x",
                  .type = Type::kFP32,
                  .shape = {1, kBatch, kIn},
                  .buffer = input});
   ASSERT_THAT(runner.SetInput("x", fed), IsOk());
   ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(observed_weights, testing::ElementsAre(Type::kI2));
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
                                   runner.GetFloatOutput("y"));
 
@@ -561,7 +606,14 @@ TEST(CompiledMlDriftModelRunnerTest,
     TensorMLD y = FullyConnected(x, w_fp16);
     y.SetName("y");
     Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32);
+    auto capture = std::make_shared<int>(0);
+    std::weak_ptr<int> lifetime = capture;
+    runner.SetFcActivationObserver(
+        [capture = std::move(capture)](const MlDriftFcActivationDecision&) {
+          ++*capture;
+        });
     EXPECT_EQ(runner.BuildModel().code(), absl::StatusCode::kUnimplemented);
+    EXPECT_TRUE(lifetime.expired());
   }
   {
     TensorMLD w_bf16({.name = "w_bf16",
