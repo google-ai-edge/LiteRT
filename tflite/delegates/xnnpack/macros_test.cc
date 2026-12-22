@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 #include "tflite/delegates/xnnpack/macros.h"
 
-#include <cstdlib>
 #include <string>
 
 #include <gmock/gmock.h>
