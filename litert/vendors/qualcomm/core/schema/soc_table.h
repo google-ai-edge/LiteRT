@@ -14,35 +14,33 @@
 
 namespace qnn {
 
-// TODO(chunhsue): Remove this backend specific info once lpai supports
-// device property APIs.
-enum class LpaiHardwareVersion {
-  kUnknown = 0,
-  kV5 = 5,
-  kV6 = 6,
-};
-
 struct SocInfo {
   std::string_view soc_name;
   uint32_t soc_model;
-  LpaiHardwareVersion lpai_hw_version;
-  constexpr SocInfo(
-      std::string_view soc_name, uint32_t soc_model,
-      LpaiHardwareVersion lpai_hw_version = LpaiHardwareVersion::kUnknown)
+  uint32_t lpai_hw_version;
+  constexpr SocInfo(std::string_view soc_name, uint32_t soc_model,
+                    uint32_t lpai_hw_version = 0)
       : soc_name(soc_name),
         soc_model(soc_model),
         lpai_hw_version(lpai_hw_version) {}
 };
 
-// kSocInfos is derived from the QAIRT 2.47 documentation and sorted by soc_name
-// in ascending order.
-inline constexpr std::array<SocInfo, 111> kSocInfos{{
+// kSocInfos contains QAIRT SoC mappings updated through the 2.53 documentation
+// and is sorted by soc_name in ascending order.
+inline constexpr std::array<SocInfo, 125> kSocInfos{{
     SocInfo{"AIC100", 63},
+    SocInfo{"CQ-2390", 116},
+    SocInfo{"CQ8845", 109},
+    SocInfo{"CQ8850NS", 87, 6},
     SocInfo{"IPQ5404", 80},
     SocInfo{"IPQ5424", 81},
     SocInfo{"IPQ6018", 23},
     SocInfo{"IPQ6028", 24},
     SocInfo{"IPQ9574", 79},
+    SocInfo{"IQ-X5", 119},
+    SocInfo{"IQ-X7", 60},
+    SocInfo{"Q-7790", 102},
+    SocInfo{"Q-8750", 105},
     SocInfo{"QCM2290", 83},
     SocInfo{"QCM4290", 28},
     SocInfo{"QCM4325", 56},
@@ -50,12 +48,14 @@ inline constexpr std::array<SocInfo, 111> kSocInfos{{
     SocInfo{"QCM6125", 19},
     SocInfo{"QCM6490", 93},
     SocInfo{"QCM6690", 78},
+    SocInfo{"QCM8550", 66},
     SocInfo{"QCS2290", 83},
     SocInfo{"QCS403", 20},
     SocInfo{"QCS405", 18},
     SocInfo{"QCS410", 33},
     SocInfo{"QCS610", 16},
     SocInfo{"QCS6125", 48},
+    SocInfo{"QCS6690", 78},
     SocInfo{"QCS7230", 51},
     SocInfo{"QCS8275", 82},
     SocInfo{"QCS8300", 82},
@@ -70,6 +70,7 @@ inline constexpr std::array<SocInfo, 111> kSocInfos{{
     SocInfo{"SA8195", 26},
     SocInfo{"SA8255", 52},
     SocInfo{"SA8295", 39},
+    SocInfo{"SA8387", 114},
     SocInfo{"SA8540", 62},
     SocInfo{"SA8610", 67},
     SocInfo{"SA8620", 67},
@@ -77,6 +78,7 @@ inline constexpr std::array<SocInfo, 111> kSocInfos{{
     SocInfo{"SA8630", 52},
     SocInfo{"SA8650", 52},
     SocInfo{"SA8775", 52},
+    SocInfo{"SA8787", 114},
     SocInfo{"SA8797", 72},
     SocInfo{"SAR1130P", 58},
     SocInfo{"SAR2130P", 46},
@@ -84,7 +86,7 @@ inline constexpr std::array<SocInfo, 111> kSocInfos{{
     SocInfo{"SC7280X", 44},
     SocInfo{"SC8280X", 37},
     SocInfo{"SC8380XP", 60},
-    SocInfo{"SC8480XP", 88, LpaiHardwareVersion::kV5},
+    SocInfo{"SC8480XP", 88, 5},
     SocInfo{"SDM625", 11},
     SocInfo{"SDM630", 10},
     SocInfo{"SDM632", 15},
@@ -128,6 +130,7 @@ inline constexpr std::array<SocInfo, 111> kSocInfos{{
     SocInfo{"SM7635", 73},
     SocInfo{"SM7675", 70},
     SocInfo{"SM7750", 86},
+    SocInfo{"SM8250", 21},
     SocInfo{"SM8325", 34},
     SocInfo{"SM8350", 30},
     SocInfo{"SM8350P", 30},
@@ -137,10 +140,12 @@ inline constexpr std::array<SocInfo, 111> kSocInfos{{
     SocInfo{"SM8635", 68},
     SocInfo{"SM8650", 57},
     SocInfo{"SM8735", 85},
-    SocInfo{"SM8750", 69, LpaiHardwareVersion::kV5},
+    SocInfo{"SM8750", 69, 5},
     SocInfo{"SM8845", 97},
     SocInfo{"SM8845P", 97},
-    SocInfo{"SM8850", 87, LpaiHardwareVersion::kV6},
+    SocInfo{"SM8850", 87, 6},
+    SocInfo{"SM8950", 113, 7},
+    SocInfo{"SM8975", 103, 7},
     SocInfo{"SSG2115P", 46},
     SocInfo{"SSG2125P", 58},
     SocInfo{"STP6225P", 47},
@@ -189,22 +194,19 @@ inline std::optional<SocInfo> FindOrCreateSocInfo(
   // Try parsing the whole string as a SoC name.
   if (auto soc_info = FindSocInfo(soc_name_or_model)) return soc_info;
 
-  // Try parsing the whole string as a SoC model.
+  // Parse numeric targets.
   std::string_view sv(soc_name_or_model);
-  uint32_t soc_model = 0;
-  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), soc_model);
-  if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
-    return SocInfo{kCustomSoc, soc_model};
+  const bool is_lpai_version = sv.substr(0, 1) == "v";
+  if (is_lpai_version) sv.remove_prefix(1);
+  uint32_t value = 0;
+  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+    return std::nullopt;
   }
-
-  if (sv == "v5") {
-    return SocInfo{kCustomSoc, kCustomSocModel, LpaiHardwareVersion::kV5};
+  if (is_lpai_version) {
+    return SocInfo{kCustomSoc, kCustomSocModel, value};
   }
-  if (sv == "v6") {
-    return SocInfo{kCustomSoc, kCustomSocModel, LpaiHardwareVersion::kV6};
-  }
-
-  return std::nullopt;
+  return SocInfo{kCustomSoc, value};
 }
 
 }  // namespace qnn
