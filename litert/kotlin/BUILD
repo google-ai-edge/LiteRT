@@ -364,6 +364,7 @@ LITERT_KOTLIN_SRCS_NO_AIPACK = [
     "src/main/kotlin/com/google/ai/edge/litert/AcceleratorProvider.kt",
     "src/main/kotlin/com/google/ai/edge/litert/Common.kt",
     "src/main/kotlin/com/google/ai/edge/litert/Environment.kt",
+    "src/main/kotlin/com/google/ai/edge/litert/IsolatedOdcInitializer.kt",
     "src/main/kotlin/com/google/ai/edge/litert/LiteRtException.kt",
     "src/main/kotlin/com/google/ai/edge/litert/Model.kt",
     "src/main/kotlin/com/google/ai/edge/litert/ModelProvider.kt",
