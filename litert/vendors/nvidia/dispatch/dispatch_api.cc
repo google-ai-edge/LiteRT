@@ -91,7 +91,9 @@
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/decode_slots.h"
 #include "litert/vendors/nvidia/dispatch/aot_artifact.h"
+#include "litert/vendors/nvidia/dispatch/capture_fallback.h"
 #include "litert/vendors/nvidia/dispatch/cuda_buffer_host_cache.h"
+#include "litert/vendors/nvidia/dispatch/deferred_run_c_api.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/draft_chain.h"
 #include "litert/vendors/nvidia/dispatch/dump_outputs_spec.h"
@@ -101,6 +103,9 @@
 #include "litert/vendors/nvidia/dispatch/in_place_state.h"
 #include "litert/vendors/nvidia/dispatch/logits_snapshot.h"
 #include "litert/vendors/nvidia/dispatch/mask_fill_kernel.h"
+#include "litert/vendors/nvidia/dispatch/pending_copies.h"
+#include "litert/vendors/nvidia/dispatch/pending_copies_cuda.h"
+#include "litert/vendors/nvidia/dispatch/pending_runs.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
@@ -116,9 +121,9 @@
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_plugin.h"
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
-#include "litert/vendors/nvidia/tensorrt_runtime.h"
 #include "NvInfer.h"
 #include "NvInferVersion.h"
+#include "litert/vendors/nvidia/tensorrt_runtime.h"
 #include "litert/vendors/nvidia/trtllm/head_kernels.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/lut_linear.h"
@@ -1915,6 +1920,88 @@ class RelaxedCaptureScope {
   cudaStreamCaptureMode mode_ = cudaStreamCaptureModeRelaxed;
 };
 
+// The device copies that LiteRtDispatchNvidiaCopyTensorBuffersAsync queued and
+// nobody has waited for yet (pending_copies.h). There are none in a process
+// that never calls that entry point.
+litert::nvidia::PendingCopies& PendingTensorBufferCopies() {
+  static auto* pending =
+      new litert::nvidia::PendingCopies(litert::nvidia::CudaPendingCopyOps());
+  return *pending;
+}
+
+// Waits for the queued copies. Makes no device call when nothing is queued.
+LiteRtStatus JoinPendingCopies() {
+  litert::nvidia::PendingCopies& pending = PendingTensorBufferCopies();
+  if (pending.Empty()) {
+    return kLiteRtStatusOk;
+  }
+  RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  return CudaStatus(static_cast<cudaError_t>(pending.Join()),
+                    "waiting for the queued tensor buffer copies");
+}
+
+// Waits for the queued copies if one of them reads or writes the device
+// memory of `info`.
+LiteRtStatus JoinPendingCopiesOf(const CudaTensorBufferInfo& info) {
+  litert::nvidia::PendingCopies& pending = PendingTensorBufferCopies();
+  if (pending.Empty()) {
+    return kLiteRtStatusOk;
+  }
+  RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  return CudaStatus(static_cast<cudaError_t>(pending.JoinIfOverlapping(
+                        reinterpret_cast<uintptr_t>(info.memory_handle),
+                        std::max(info.bytes, CopyBytes(info)))),
+                    "waiting for the queued copies of a tensor buffer");
+}
+
+// The invocations that returned to their caller before their work was done
+// (pending_runs.h), inside a scope of LiteRtDispatchNvidiaDeferBegin. There
+// are none in a process that never calls that entry point.
+litert::nvidia::PendingRuns& PendingDeferredRuns() {
+  static auto* pending = new litert::nvidia::PendingRuns();
+  return *pending;
+}
+
+// What a failed wait for such invocations returns; the invocation that failed
+// has logged why.
+LiteRtStatus DeferredRunStatus(int status) {
+  return status == 0 ? kLiteRtStatusOk : kLiteRtStatusErrorRuntimeFailure;
+}
+
+// Waits for the invocations that returned early. Calls nothing when there is
+// none.
+LiteRtStatus JoinPendingRuns() {
+  litert::nvidia::PendingRuns& pending = PendingDeferredRuns();
+  if (pending.Empty()) {
+    return kLiteRtStatusOk;
+  }
+  RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  return DeferredRunStatus(pending.JoinAll());
+}
+
+// Waits for the work that nobody has waited for: the invocations that
+// returned early, then the queued copies. For every entry point that can
+// observe or change the contents of a buffer, free one, or queue work on the
+// device, before it does. Makes no device call when nothing is pending.
+LiteRtStatus JoinPendingWork() {
+  LITERT_RETURN_IF_ERROR(JoinPendingRuns());
+  return JoinPendingCopies();
+}
+
+// Waits for the pending work if any of it reads or writes the device memory of
+// `info`. For the host locks: the runtime locks buffers that no pending work
+// touches while that work runs.
+LiteRtStatus JoinPendingWorkOf(const CudaTensorBufferInfo& info) {
+  if (litert::nvidia::PendingRuns& pending = PendingDeferredRuns();
+      !pending.Empty()) {
+    RelaxedCaptureScope relaxed_capture(/*always=*/true);
+    LITERT_RETURN_IF_ERROR(DeferredRunStatus(pending.JoinIfOverlapping(
+        reinterpret_cast<uintptr_t>(info.memory_handle),
+        std::max(info.bytes, CopyBytes(info)))));
+  }
+  return JoinPendingCopiesOf(info);
+}
+
 LiteRtStatus CreateCudaTensorBuffer(LiteRtGpuDeviceId device_id,
                                     LiteRtGpuQueueId queue_id,
                                     const LiteRtRankedTensorType* tensor_type,
@@ -1989,9 +2076,11 @@ LiteRtStatus ImportCudaTensorBuffer(LiteRtGpuDeviceId device_id,
 
 LiteRtStatus DestroyCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   RelaxedCaptureScope relaxed_capture;
+  // The buffer is freed whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingWork();
   auto* info = AsCudaTensorBufferInfo(hw_memory_info);
   if (info == nullptr) {
-    return kLiteRtStatusOk;
+    return join_status;
   }
   CudaTensorBufferRegistry::Get().Remove(info);
   if (info->memory_handle != nullptr) {
@@ -2001,7 +2090,7 @@ LiteRtStatus DestroyCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
     GlobalFusedTopKRegistry().ForgetRange(info->memory_handle, info->bytes);
     DraftFeedRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
   }
-  LiteRtStatus status = kLiteRtStatusOk;
+  LiteRtStatus status = join_status;
   if (info->host_cache != nullptr) {
     if (info->host_cache_pinned) {
       LiteRtStatus free_host_status =
@@ -2032,6 +2121,7 @@ LiteRtStatus LockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info,
   if (info == nullptr || host_memory_ptr == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  LITERT_RETURN_IF_ERROR(JoinPendingWorkOf(*info));
   if (info->locked) {
     return kLiteRtStatusErrorRuntimeFailure;
   }
@@ -2077,6 +2167,7 @@ LiteRtStatus UnlockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   if (info == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  LITERT_RETURN_IF_ERROR(JoinPendingWorkOf(*info));
   if (!info->locked) {
     return kLiteRtStatusErrorRuntimeFailure;
   }
@@ -2117,6 +2208,7 @@ LiteRtStatus ClearCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   // Always relaxed: a clear can come while another engine captures, before
   // that engine is known to run on a thread of its own.
   RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  LITERT_RETURN_IF_ERROR(JoinPendingWork());
   auto* info = AsCudaTensorBufferInfo(hw_memory_info);
   if (info == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -5577,12 +5669,17 @@ class LiteRtDispatchInvocationContextT {
         bound_arena_ptr_ = std::get<0>(arena);
         bound_arena_size_ = std::get<2>(arena);
         bound_arena_version_ = std::get<1>(arena);
+        bound_arena_bytes_ = static_cast<int64_t>(std::get<2>(arena));
       }
     }
     if (!batched) {
-      auto enqueued = EnqueueStep();
+      bool enqueue_v3_failed = false;
+      auto enqueued = EnqueueStep(&enqueue_v3_failed);
       if (!enqueued) {
-        if (CanFallbackFromWholeGraphCapture()) {
+        if (enqueue_v3_failed &&
+            TryDisableCudaGraphCapture(enqueued.Error()).HasValue()) {
+          enqueued = EnqueueStep();
+        } else if (CanFallbackFromWholeGraphCapture()) {
           enqueued = RecoverFromWholeGraphCaptureFailure(enqueued.Error());
         }
         LITERT_RETURN_IF_ERROR(enqueued);
@@ -5606,7 +5703,16 @@ class LiteRtDispatchInvocationContextT {
         execution_context_->setAuxStreams(
             aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
       }
-      LITERT_RETURN_IF_ERROR(EnqueueStep());
+      bool enqueue_v3_failed = false;
+      auto repeated = EnqueueStep(&enqueue_v3_failed);
+      if (!repeated) {
+        if (!enqueue_v3_failed) {
+          return repeated.Error();
+        }
+        // The first step already ran on the enqueue above; disable capture
+        // without repeating the step.
+        LITERT_RETURN_IF_ERROR(TryDisableCudaGraphCapture(repeated.Error()));
+      }
     }
     if (process_arena_lock) {
       LITERT_RETURN_IF_ERROR(ProcessActivationArena::Get().Release(stream_));
@@ -5705,6 +5811,14 @@ class LiteRtDispatchInvocationContextT {
     LITERT_RETURN_IF_ERROR(PrefetchReadOutputs(
         nullptr, /*skip_feed_logits=*/feed_logits_snapshotted,
         /*skip_draft_logits=*/draft_logits_snapshotted));
+    if (PendingDeferredRuns().ScopeOpenOnThisThread() &&
+        CanDeferRun(
+            memory_profile, batched, profile_metrics,
+            /*transient_buffers=*/!transient_device_ptrs.records.empty(),
+            /*fused_results=*/!fused_logits.empty() ||
+                !fused_topk_logits.empty())) {
+      return DeferRun(profile, profile_metrics);
+    }
     DispatchCpuTimer sync_timer(profile);
     const char* sync_context =
         bytecode_.trtllm_head.has_value()
@@ -5821,6 +5935,94 @@ class LiteRtDispatchInvocationContextT {
       transient_device_ptrs.ReleaseAll();
       memory_profiler_.Log("invoke_transients_released",
                            bytecode_.function_name.c_str());
+    }
+    return {};
+  }
+
+  // Whether an invocation of this context whose work is queued may return to
+  // its caller before the work is done (LiteRtDispatchNvidiaDeferBegin): when
+  // all that Invoke() has left to do after its wait is what
+  // FinishDeferredRun() does. That is the case for an invocation
+  //  - that is not among the context's first two (the first runs directly,
+  //    the second captures its graph; the memory profile logs the first),
+  //  - whose step was not handed to a slot group (`batched`),
+  //  - without a host-memory input or output, so that nothing is locked, and
+  //    without a transient device buffer, so that nothing is released,
+  //  - with which no sampler result was queued, so that none becomes fresh,
+  //  - of a context without a step feed, a draft feed, a slot group, engine
+  //    residency or an external head, so that nothing is published, handed
+  //    off, speculated or noted,
+  //  - while no dump and no debug output is asked for.
+  bool CanDeferRun(bool memory_profile, bool batched,
+                   const DispatchProfileMetrics& metrics,
+                   bool transient_buffers, bool fused_results) const {
+    return invocation_count_ >= 3 && !memory_profile && !batched &&
+           metrics.host_inputs == 0 && metrics.host_outputs == 0 &&
+           !transient_buffers && !fused_results &&
+           !bytecode_.step_feed.has_value() &&
+           !bytecode_.trtllm_head.has_value() && !feed_.enabled &&
+           !feed_.stopped && !feed_.pending && !feed_.argmax_ready &&
+           !feed_.lazy_logits && !draft_.enabled && !slot_group_ &&
+           !aot_residency_ && debug_outputs_.empty() &&
+           !DispatchDumpIoEnabled() && DumpOutputsSpec() == nullptr;
+  }
+
+  // Leaves the invocation, whose work is queued on the stream, pending: with
+  // the device memory of its inputs and outputs, for whoever is about to
+  // touch it, and with what FinishDeferredRun() needs.
+  Expected<void> DeferRun(bool profile, const DispatchProfileMetrics& metrics) {
+    litert::nvidia::PendingRuns::Run run;
+    run.owner = this;
+    run.complete = &CompleteDeferredRun;
+    run.ranges.reserve(input_ranges_.size() + output_handles_.size());
+    for (const auto& [device_ptr, size] : input_ranges_) {
+      run.ranges.push_back({reinterpret_cast<uintptr_t>(device_ptr), size});
+    }
+    for (const auto handle : output_handles_) {
+      LITERT_ASSIGN_OR_RETURN(auto* record, device_context_->GetRecord(handle));
+      run.ranges.push_back(
+          {reinterpret_cast<uintptr_t>(record->device_ptr), record->size});
+    }
+    deferred_profile_ = profile;
+    deferred_metrics_ = metrics;
+    PendingDeferredRuns().Add(std::move(run));
+    // Hands the queued work to the device: a driver may hold launches back
+    // until it is asked about them (WDDM).
+    if (cudaStreamQuery(stream_) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+    }
+    return {};
+  }
+
+  // Completes the invocation that DeferRun() left pending
+  // (PendingRuns::Run::complete). Returns 0 on success.
+  static int CompleteDeferredRun(void* owner) {
+    auto* context = static_cast<LiteRtDispatchInvocationContextT*>(owner);
+    auto finished = context->FinishDeferredRun();
+    if (!finished) {
+      LITERT_LOG(LITERT_ERROR,
+                 "NVIDIA dispatch %s: an invocation that returned before it "
+                 "completed failed: %s",
+                 context->bytecode_.function_name.c_str(),
+                 finished.Error().Message().c_str());
+      return static_cast<int>(finished.Error().Status());
+    }
+    return 0;
+  }
+
+  // What Invoke() does from its wait on, for an invocation that
+  // CanDeferRun() let return early.
+  Expected<void> FinishDeferredRun() {
+    DispatchCpuTimer sync_timer(deferred_profile_);
+    LITERT_RETURN_IF_ERROR(CudaOk(cudaStreamSynchronize(stream_),
+                                  "cudaStreamSynchronize deferred run"));
+    MarkPrefetched();
+    feed_.returned = std::chrono::steady_clock::now();
+    feed_.returned_valid = true;
+    if (deferred_profile_) {
+      deferred_metrics_.cpu_sync_ms = sync_timer.ElapsedMs();
+      LITERT_RETURN_IF_ERROR(invocation_profiler_.Finish(
+          bytecode_.function_name.c_str(), deferred_metrics_));
     }
     return {};
   }
@@ -5975,8 +6177,10 @@ class LiteRtDispatchInvocationContextT {
     bound_arena_ptr_ = nullptr;
     bound_arena_size_ = 0;
     bound_arena_version_ = 0;
-    whole_graph_capture_ = false;
+    bound_arena_bytes_ = 0;
     device_memory_bytes_ = -1;
+    whole_graph_capture_ = false;
+    completed_enqueues_ = 0;
     resident_has_run_ = false;
   }
 
@@ -6109,6 +6313,8 @@ class LiteRtDispatchInvocationContextT {
     LITERT_RETURN_IF_ERROR(InitStepFeed());
     LITERT_RETURN_IF_ERROR(InitDraftFeed());
     DumpEngineInfo();
+    whole_graph_capture_ = false;
+    completed_enqueues_ = 0;
     const bool own_graph = OwnCudaGraph(&own_graph_mode_);
     if (UseCudaGraph() || own_graph) {
       // TensorRT-RTX owns whole-graph CUDA-graph capture/replay through the
@@ -9347,12 +9553,163 @@ class LiteRtDispatchInvocationContextT {
     mask_staging_.next_slot = 0;
   }
 
+  static bool CudaGraphFallbackEnabled() {
+    return litert::nvidia::CudaGraphFallbackEnabledFromEnv(
+        std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH_FALLBACK"));
+  }
+
+  // Disables TensorRT-RTX whole-graph capture when enqueueV3 fails during
+  // capture: terminates any in-progress capture, synchronizes all streams
+  // before destroying the old context, recreates the context from the same
+  // runtime config with CudaGraphStrategy::kDISABLED, and restores every
+  // binding, device memory buffer, auxiliary stream, and profiler.
+  Expected<void> TryDisableCudaGraphCapture(const Error& original_error) {
+    static_assert(litert::nvidia::kStreamCaptureStatusNone ==
+                      static_cast<int>(cudaStreamCaptureStatusNone),
+                  "kStreamCaptureStatusNone mismatch");
+    static_assert(litert::nvidia::kStreamCaptureStatusActive ==
+                      static_cast<int>(cudaStreamCaptureStatusActive),
+                  "kStreamCaptureStatusActive mismatch");
+    static_assert(litert::nvidia::kStreamCaptureStatusInvalidated ==
+                      static_cast<int>(cudaStreamCaptureStatusInvalidated),
+                  "kStreamCaptureStatusInvalidated mismatch");
+    static_assert(litert::nvidia::kMinCudaCaptureError ==
+                      static_cast<int>(cudaErrorStreamCaptureUnsupported),
+                  "kMinCudaCaptureError mismatch");
+    static_assert(litert::nvidia::kMaxCudaCaptureError ==
+                      static_cast<int>(cudaErrorStreamCaptureWrongThread),
+                  "kMaxCudaCaptureError mismatch");
+    if (!whole_graph_capture_ || !runtime_config_ || !engine_) {
+      return original_error;
+    }
+    const cudaError_t last_error = cudaPeekAtLastError();
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    const cudaError_t capture_query =
+        cudaStreamIsCapturing(stream_, &capture_status);
+    if (capture_query != cudaSuccess) {
+      capture_status = cudaStreamCaptureStatusNone;
+    }
+    const int effective_error = last_error != cudaSuccess
+                                    ? static_cast<int>(last_error)
+                                    : static_cast<int>(capture_query);
+    litert::nvidia::CaptureFailureFacts facts;
+    facts.whole_graph_capture = whole_graph_capture_;
+    facts.fallback_enabled = CudaGraphFallbackEnabled();
+    facts.stream_capture_status = static_cast<int>(capture_status);
+    facts.last_cuda_error = effective_error;
+    facts.completed_enqueues = completed_enqueues_;
+    facts.updates_state_in_place = UpdatesStateInPlace();
+    if (litert::nvidia::DecideCaptureFailure(facts) !=
+        litert::nvidia::CaptureFailureAction::kDisableCapture) {
+      return original_error;
+    }
+    if (litert::nvidia::IsStreamCapturing(static_cast<int>(capture_status))) {
+      cudaGraph_t captured = nullptr;
+      static_cast<void>(cudaStreamEndCapture(stream_, &captured));
+      if (captured != nullptr) {
+        static_cast<void>(cudaGraphDestroy(captured));
+      }
+    }
+    static_cast<void>(cudaGetLastError());
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return original_error;
+    }
+    for (cudaStream_t aux_stream : aux_streams_) {
+      if (aux_stream != nullptr &&
+          cudaStreamSynchronize(aux_stream) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        return original_error;
+      }
+    }
+    if (!runtime_config_->setCudaGraphStrategy(
+            nvinfer1::CudaGraphStrategy::kDISABLED)) {
+      return original_error;
+    }
+    const auto clear_binding_cache = [&]() {
+      std::fill(bound_input_ptrs_.begin(), bound_input_ptrs_.end(), nullptr);
+      std::fill(bound_output_ptrs_.begin(), bound_output_ptrs_.end(), nullptr);
+      bound_arena_ptr_ = nullptr;
+      bound_arena_size_ = 0;
+      bound_arena_version_ = 0;
+      bound_arena_bytes_ = 0;
+    };
+    whole_graph_capture_ = false;
+    completed_enqueues_ = 0;
+    execution_context_.reset();
+    execution_context_.reset(
+        engine_->createExecutionContext(runtime_config_.get()));
+    if (!execution_context_) {
+      clear_binding_cache();
+      return original_error;
+    }
+    if (layer_profiler_) {
+      execution_context_->setProfiler(layer_profiler_.get());
+    }
+    if (bound_arena_ptr_ != nullptr && bound_arena_bytes_ > 0) {
+      execution_context_->setDeviceMemoryV2(bound_arena_ptr_,
+                                            bound_arena_bytes_);
+    }
+    if (!aux_streams_.empty()) {
+      execution_context_->setAuxStreams(
+          aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
+    }
+    for (size_t i = 0; i < bound_input_ptrs_.size(); ++i) {
+      if (bound_input_ptrs_[i] == nullptr ||
+          bytecode_.input_names[i].empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(
+              bytecode_.input_names[i].c_str(), bound_input_ptrs_[i])) {
+        clear_binding_cache();
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT input after disabling CUDA "
+                     "graph capture");
+      }
+    }
+    for (size_t i = 0; i < bound_output_ptrs_.size(); ++i) {
+      if (bound_output_ptrs_[i] == nullptr ||
+          bytecode_.output_names[i].empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(
+              bytecode_.output_names[i].c_str(), bound_output_ptrs_[i])) {
+        clear_binding_cache();
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT output after disabling CUDA "
+                     "graph capture");
+      }
+    }
+    for (const auto& output : debug_outputs_) {
+      if (output.device == nullptr || output.name.empty()) {
+        continue;
+      }
+      if (!execution_context_->setTensorAddress(output.name.c_str(),
+                                                output.device.get())) {
+        clear_binding_cache();
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Failed to rebind TensorRT debug output after disabling "
+                     "CUDA graph capture");
+      }
+    }
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA dispatch %s: CUDA graph capture failed "
+               "(capture_status=%d cuda_error=%d); the engine runs without "
+               "CUDA graph capture",
+               bytecode_.function_name.c_str(),
+               static_cast<int>(capture_status), effective_error);
+    return {};
+  }
+
   // The engine, then the external head, on stream_.
-  Expected<void> EnqueueDirect() {
+  Expected<void> EnqueueDirect(bool* enqueue_v3_failed = nullptr) {
+    if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = false;
     if (!execution_context_->enqueueV3(stream_)) {
+      if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = true;
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "TensorRT enqueueV3 failed");
     }
+    ++completed_enqueues_;
     LITERT_RETURN_IF_ERROR(CopyBackStagedOutputs());
     return LaunchExternalHead();
   }
@@ -9453,9 +9810,10 @@ class LiteRtDispatchInvocationContextT {
   // graph captured for the current bindings. Bindings seen for the first
   // time run directly, so that lazy work (expert arenas, kernel
   // specialization) stays out of the graph; their second step captures.
-  Expected<void> EnqueueStep() {
+  Expected<void> EnqueueStep(bool* enqueue_v3_failed = nullptr) {
+    if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = false;
     if (!own_graph_enabled_) {
-      return EnqueueDirect();
+      return EnqueueDirect(enqueue_v3_failed);
     }
     for (auto& graph : own_graphs_) {
       if (!SameBindings(graph)) {
@@ -10647,6 +11005,8 @@ class LiteRtDispatchInvocationContextT {
       bound_arena_ptr_ = arena.first;
       bound_arena_size_ = arena_size;
       bound_arena_version_ = arena.second;
+      bound_arena_bytes_ =
+          static_cast<int64_t>(device_context_->shared_arena_size());
     }
     return {};
   }
@@ -10810,11 +11170,17 @@ class LiteRtDispatchInvocationContextT {
   std::string debug_dir_;
   int debug_step_ = 0;
   litert::nvidia::DispatchInvocationProfiler invocation_profiler_;
+  // Of the invocation that DeferRun() left pending: whether it is profiled,
+  // and its metrics up to the wait.
+  bool deferred_profile_ = false;
+  DispatchProfileMetrics deferred_metrics_;
   cudaStream_t stream_ = nullptr;
   std::vector<cudaStream_t> aux_streams_;
   bool own_graph_enabled_ = false;
   // TensorRT-RTX captures this context's CUDA graph (kWHOLE_GRAPH_CAPTURE).
   bool whole_graph_capture_ = false;
+  // Number of successful enqueueV3 calls on the current execution_context_.
+  uint64_t completed_enqueues_ = 0;
   cudaStreamCaptureMode own_graph_mode_ = cudaStreamCaptureModeThreadLocal;
   std::vector<OwnGraph> own_graphs_;
   int64_t own_graph_captures_ = 0;
@@ -10857,6 +11223,7 @@ class LiteRtDispatchInvocationContextT {
   void* bound_arena_ptr_ = nullptr;
   size_t bound_arena_size_ = 0;
   uint64_t bound_arena_version_ = 0;
+  int64_t bound_arena_bytes_ = 0;
   uint64_t invocation_count_ = 0;
   // UsesProcessArena(): decided once.
   bool process_arena_decided_ = false;
@@ -10978,12 +11345,14 @@ LiteRtStatus DeviceContextCreate(const LiteRtRuntimeContext* runtime_context,
 }
 
 LiteRtStatus DeviceContextDestroy(LiteRtDispatchDeviceContext device_context) {
+  // The context goes away whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingWork();
   if (device_context != nullptr &&
       last_device_context == device_context->serial()) {
     last_device_context = 0;
   }
   delete device_context;
-  return kLiteRtStatusOk;
+  return join_status;
 }
 
 LiteRtStatus GetInputRequirements(
@@ -11046,11 +11415,13 @@ LiteRtStatus RegisterTensorBuffer(
 
 LiteRtStatus UnregisterTensorBuffer(LiteRtDispatchDeviceContext device_context,
                                     LiteRtTensorBufferHandle handle) {
+  // The buffer is unregistered whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingWork();
   if (device_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   LITERT_RETURN_IF_ERROR(device_context->UnregisterTensorBuffer(handle));
-  return kLiteRtStatusOk;
+  return join_status;
 }
 
 LiteRtStatus InvocationContextCreate(
@@ -11084,8 +11455,10 @@ LiteRtStatus InvocationContextCreate(
 LiteRtStatus InvocationContextDestroy(
     LiteRtDispatchInvocationContext invocation_context) {
   RelaxedCaptureScope relaxed_capture;
+  // The context goes away whether the queued copies succeeded or not.
+  const LiteRtStatus join_status = JoinPendingWork();
   delete invocation_context;
-  return kLiteRtStatusOk;
+  return join_status;
 }
 
 LiteRtStatus InvocationContextSetSchedulingInfo(
@@ -11155,6 +11528,7 @@ LiteRtStatus DetachOutput(LiteRtDispatchInvocationContext invocation_context,
 }
 
 LiteRtStatus Invoke(LiteRtDispatchInvocationContext invocation_context) {
+  LITERT_RETURN_IF_ERROR(JoinPendingWork());
   if (invocation_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -11244,9 +11618,15 @@ static const LiteRtCustomTensorBufferHandlersDef_V1 NvidiaTensorBufferHandlers =
         .supported_buffer_types = {kNvidiaCudaTensorBufferType},
     };
 
+// Copies on the device, in the order of `copies`. With `wait`, returns when
+// the copies are done. Without it, returns when they are queued, and they are
+// pending (PendingTensorBufferCopies) until the next JoinPendingWork; a
+// batch with a host write that has not reached the device is waited for all
+// the same.
 LiteRtStatus CopyNvidiaTensorBuffers(
     const LiteRtRuntimeContext* runtime_context,
-    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
+    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies,
+    bool wait) {
   if (num_copies == 0) {
     return kLiteRtStatusOk;
   }
@@ -11431,13 +11811,16 @@ LiteRtStatus CopyNvidiaTensorBuffers(
 
   LiteRtStatus status = kLiteRtStatusOk;
   auto& buffer_registry = CudaTensorBufferRegistry::Get();
+  // Without `wait`: the bytes that the loop below uploads from the host.
+  size_t uploaded_bytes = 0;
   // Upload pending host writes for all sources AND destinations first, so a
   // partial write into a destination preserves host-written bytes outside the
   // copied slice and same-buffer copies observe the host writes.
   for (const HandleRange& range : all_handles) {
     const bool had_host_write = buffer_registry.AnyHostNewer(range.handle);
-    status = buffer_registry.Upload(range.handle, /*stream=*/nullptr, nullptr,
-                                    nullptr, nullptr, range.alloc_bytes);
+    status = buffer_registry.Upload(range.handle, /*stream=*/nullptr,
+                                    wait ? nullptr : &uploaded_bytes, nullptr,
+                                    nullptr, range.alloc_bytes);
     if (status != kLiteRtStatusOk) {
       break;
     }
@@ -11474,6 +11857,29 @@ LiteRtStatus CopyNvidiaTensorBuffers(
         break;
       }
     }
+  }
+
+  if (!wait && uploaded_bytes > 0) {
+    // An upload reads the host's copy of a buffer when the stream gets to it,
+    // and the host may write that copy again once this call returns: such a
+    // batch is waited for.
+    PendingTensorBufferCopies().NoteBlockingFallback();
+    wait = true;
+  }
+  if (!wait && status == kLiteRtStatusOk) {
+    // The copies are on the NULL stream of `target_device`, which is current.
+    std::vector<litert::nvidia::PendingCopies::Range> ranges;
+    ranges.reserve(2 * resolved.size());
+    size_t bytes = 0;
+    for (const litert::nvidia::ResolvedTensorBufferCopy& copy : resolved) {
+      ranges.push_back({reinterpret_cast<uintptr_t>(copy.src), copy.bytes});
+      ranges.push_back({reinterpret_cast<uintptr_t>(copy.dst), copy.bytes});
+      bytes += copy.bytes;
+    }
+    return CudaStatus(
+        static_cast<cudaError_t>(PendingTensorBufferCopies().NoteQueued(
+            target_device, ranges.data(), ranges.size(), bytes)),
+        "queuing tensor buffer copies");
   }
 
   const LiteRtStatus sync_status =
@@ -11513,6 +11919,7 @@ extern "C" void LiteRtDispatchNvidiaGreedySamplerDestroy(
 extern "C" LiteRtStatus LiteRtDispatchNvidiaGreedySamplerSampleF32(
     LiteRtDispatchNvidiaGreedySampler sampler, LiteRtTensorBuffer logits,
     size_t count, int32_t* token_id) {
+  LITERT_RETURN_IF_ERROR(JoinPendingWork());
   return SampleNvidiaGreedy(static_cast<NvidiaGreedySamplerContext*>(sampler),
                             logits, 1, count, token_id,
                             /*legacy_f32_only=*/true);
@@ -11521,6 +11928,7 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaGreedySamplerSampleF32(
 extern "C" LiteRtStatus LiteRtDispatchNvidiaGreedySamplerSampleBatched(
     LiteRtDispatchNvidiaGreedySampler sampler, LiteRtTensorBuffer logits,
     size_t rows, size_t vocab_size, int32_t* token_ids) {
+  LITERT_RETURN_IF_ERROR(JoinPendingWork());
   return SampleNvidiaGreedy(static_cast<NvidiaGreedySamplerContext*>(sampler),
                             logits, rows, vocab_size, token_ids,
                             /*legacy_f32_only=*/false);
@@ -11562,6 +11970,7 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesSelect(
     LiteRtDispatchNvidiaTopKCandidates selector, LiteRtTensorBuffer logits,
     size_t rows, size_t vocab_size, int32_t k, int32_t* ids, float* values,
     int32_t* row_flags) {
+  LITERT_RETURN_IF_ERROR(JoinPendingWork());
   return SelectNvidiaTopKCandidates(
       static_cast<NvidiaTopKCandidatesContext*>(selector), logits, rows,
       vocab_size, k, ids, values, row_flags);
@@ -11569,7 +11978,62 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesSelect(
 
 extern "C" LiteRtStatus LiteRtDispatchNvidiaCopyTensorBuffers(
     const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
-  return CopyNvidiaTensorBuffers(static_runtime_context, copies, num_copies);
+  LITERT_RETURN_IF_ERROR(JoinPendingWork());
+  return CopyNvidiaTensorBuffers(static_runtime_context, copies, num_copies,
+                                 /*wait=*/true);
+}
+
+// No join of the queued copies: these are queued on their stream, behind
+// them. The invocations that returned early run on streams of their own, and
+// are waited for.
+extern "C" LiteRtStatus LiteRtDispatchNvidiaCopyTensorBuffersAsync(
+    const LiteRtDispatchNvidiaTensorBufferCopy* copies, size_t num_copies) {
+  LITERT_RETURN_IF_ERROR(JoinPendingRuns());
+  return CopyNvidiaTensorBuffers(static_runtime_context, copies, num_copies,
+                                 /*wait=*/false);
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaJoinTensorBufferCopies(void) {
+  return JoinPendingCopies();
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaGetTensorBufferCopyStats(
+    LiteRtDispatchNvidiaTensorBufferCopyStats* stats) {
+  if (stats == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const litert::nvidia::PendingCopies::Stats pending =
+      PendingTensorBufferCopies().stats();
+  stats->queued_calls = pending.queued_calls;
+  stats->queued_copies = pending.queued_copies;
+  stats->queued_bytes = pending.queued_bytes;
+  stats->joins = pending.joins;
+  stats->joins_that_waited = pending.joins_that_waited;
+  stats->blocking_fallbacks = pending.blocking_fallbacks;
+  return kLiteRtStatusOk;
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaDeferBegin(void) {
+  return DeferredRunStatus(PendingDeferredRuns().BeginScope());
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaDeferEnd(void) {
+  RelaxedCaptureScope relaxed_capture(/*always=*/true);
+  return DeferredRunStatus(PendingDeferredRuns().EndScope());
+}
+
+extern "C" LiteRtStatus LiteRtDispatchNvidiaGetDeferStats(
+    LiteRtDispatchNvidiaDeferStats* stats) {
+  if (stats == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const litert::nvidia::PendingRuns::Stats pending =
+      PendingDeferredRuns().stats();
+  stats->scopes = pending.scopes;
+  stats->deferred_runs = pending.deferred_runs;
+  stats->joins = pending.joins;
+  stats->joins_that_found_runs = pending.joins_that_found_runs;
+  return kLiteRtStatusOk;
 }
 
 extern "C" LiteRtStatus LiteRtDispatchNvidiaStepSamplerSet(int32_t k, float p,
