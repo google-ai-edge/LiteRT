@@ -45,6 +45,7 @@
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/litert_tensor_buffer_types.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/tools/tflite_builder.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -2474,6 +2475,218 @@ TEST(SignatureCheckMagicNumbersTest, IgnoresLocalMaskInMagicNumberScan) {
     ASSERT_TRUE(planned) << planned.Error();
     EXPECT_TRUE(planned->empty());
   }
+}
+
+TEST(SignatureCheckSharedReadOnlyCachesTest,
+     PlansUnderlyingTensorNamesForSelectedSignatures) {
+  const std::string root = ::testing::TempDir() + "/shared_ro_plan";
+  std::filesystem::create_directories(root);
+
+  artifact::Builder b;
+  // Signature 1: drafter with read-only rank-4 caches (underlying names differ
+  // from signature aliases), a read-write rank-4 cache, a rank-3 cache, and
+  // non-cache rank-4 masks.
+  {
+    const int32_t g = b.NewSubgraph("mtp_drafter");
+    const int32_t act = b.Input(b.F32("args_act", {1, 2, 4}));
+    const int32_t k0 = b.Input(b.F32("args_k0", {1, 2, 8, 4}));
+    const int32_t v0 = b.Input(b.F32("args_v0", {1, 2, 4, 8}));
+    const int32_t lk1 = b.Input(b.F32("args_local_k1", {1, 2, 6, 4}));
+    const int32_t lv1 = b.Input(b.F32("args_local_v1", {1, 2, 4, 6}));
+    const int32_t rw = b.Input(b.F32("args_rw", {1, 2, 8, 4}));
+    const int32_t idx3 = b.Input(b.F32("args_idx3", {1, 4, 4}));
+    const int32_t mask = b.Input(b.Bool("args_mask", {1, 1, 2, 8}));
+    const int32_t lmask = b.Input(b.Bool("args_lmask", {1, 1, 2, 6}));
+    const int32_t k_sum = b.Reduce(tflite::BuiltinOperator_SUM, k0, {1, 2},
+                                   false, {1, 4});
+    const int32_t v_sum = b.Reduce(tflite::BuiltinOperator_SUM, v0, {1, 3},
+                                   false, {1, 4});
+    const int32_t lk_sum = b.Reduce(tflite::BuiltinOperator_SUM, lk1, {1, 2},
+                                    false, {1, 4});
+    const int32_t lv_sum = b.Reduce(tflite::BuiltinOperator_SUM, lv1, {1, 3},
+                                    false, {1, 4});
+    const int32_t kv_bias =
+        b.AddF(b.AddF(k_sum, v_sum, {1, 4}), b.AddF(lk_sum, lv_sum, {1, 4}),
+               {1, 4});
+    const int32_t logits =
+        b.AddF(act, b.Reshape(kv_bias, {1, 1, 4}), {1, 2, 4});
+    const int32_t rw_out = b.AddF(rw, b.ScalarF32("z", 0.0f), {1, 2, 8, 4});
+    b.Output(logits);
+    b.Output(rw_out);
+    b.Signature("mtp_drafter", g,
+                {{"activations", act},
+                 {"kv_cache_k_0", k0},
+                 {"kv_cache_v_0", v0},
+                 {"kv_cache_local_k_1", lk1},
+                 {"kv_cache_local_v_1", lv1},
+                 {"kv_cache_k_rw", rw},
+                 {"kv_cache_idx_block_k_0", idx3},
+                 {"mask", mask},
+                 {"local_mask", lmask}},
+                {{"logits", logits}, {"kv_cache_k_rw", rw_out}});
+  }
+  // Signature 2: small CPU head with no KV caches.
+  {
+    const int32_t g = b.NewSubgraph("cpu_head");
+    const int32_t x = b.Input(b.F32("head_in", {1, 4}));
+    const int32_t y = b.AddF(x, x, {1, 4});
+    b.Output(y);
+    b.Signature("cpu_head", g, {{"logits", x}}, {{"head_out", y}});
+  }
+  // Signature 3: another signature with its own read-only caches.
+  {
+    const int32_t g = b.NewSubgraph("other_sig");
+    const int32_t k9 = b.Input(b.F32("args_other_k9", {1, 1, 4, 4}));
+    const int32_t v9 = b.Input(b.F32("args_other_v9", {1, 1, 4, 4}));
+    const int32_t out = b.AddF(k9, v9, {1, 1, 4, 4});
+    b.Output(out);
+    b.Signature("other_sig", g, {{"kv_cache_k_9", k9}, {"kv_cache_v_9", v9}},
+                {{"out", out}});
+  }
+  const std::string model_bytes = b.Pack();
+  const std::string tflite_path = root + "/drafter_multi.tflite";
+  WriteAll(tflite_path, model_bytes);
+
+  auto drafter_only =
+      PlanReadOnlyCacheNames(tflite_path, "", {"mtp_drafter"});
+  ASSERT_TRUE(drafter_only) << drafter_only.Error();
+  EXPECT_EQ(drafter_only->shared,
+            (std::vector<std::string>{"args_k0", "args_local_k1",
+                                      "args_local_v1", "args_v0"}));
+  EXPECT_EQ(drafter_only->transposed_values,
+            (std::vector<std::string>{"args_local_v1", "args_v0"}));
+
+  auto head_only = PlanReadOnlyCacheNames(tflite_path, "", {"cpu_head"});
+  ASSERT_TRUE(head_only) << head_only.Error();
+  EXPECT_TRUE(head_only->shared.empty());
+  EXPECT_TRUE(head_only->transposed_values.empty());
+
+  auto both_sigs =
+      PlanReadOnlyCacheNames(tflite_path, "", {"mtp_drafter", "other_sig"});
+  ASSERT_TRUE(both_sigs) << both_sigs.Error();
+  EXPECT_EQ(both_sigs->shared,
+            (std::vector<std::string>{"args_k0", "args_local_k1",
+                                      "args_local_v1", "args_other_k9",
+                                      "args_other_v9", "args_v0"}));
+  EXPECT_EQ(both_sigs->transposed_values,
+            (std::vector<std::string>{"args_local_v1", "args_other_v9",
+                                      "args_v0"}));
+
+  // Container auto-selection picks the section containing `mtp_drafter`.
+  const std::string container_path = root + "/drafter.litertlm";
+  WriteAll(container_path,
+           Container({{3, "tf_lite_mtp_drafter", model_bytes}}));
+  auto from_container =
+      PlanReadOnlyCacheNames(container_path, "", {"mtp_drafter"});
+  ASSERT_TRUE(from_container) << from_container.Error();
+  EXPECT_EQ(from_container->shared, drafter_only->shared);
+  EXPECT_EQ(from_container->transposed_values, drafter_only->transposed_values);
+}
+
+TEST(SignatureCheckSharedReadOnlyCachesTest,
+     CreatesHashedOpaqueOptionsWithSortedUniqueNames) {
+  auto shared = CreateSharedCacheInputsOption(
+      {"args_v0", "args_k0", "args_v0", "args_local_k1"});
+  ASSERT_TRUE(shared) << shared.Error();
+  auto shared_id = shared->GetIdentifier();
+  ASSERT_TRUE(shared_id) << shared_id.Error();
+  EXPECT_EQ(*shared_id, LITERT_NVIDIA_SHARED_CACHE_INPUTS_ID);
+  auto shared_data = shared->GetData<LiteRtNvidiaSharedCacheInputs>();
+  ASSERT_TRUE(shared_data) << shared_data.Error();
+  ASSERT_EQ((*shared_data)->num_inputs, 3u);
+  EXPECT_EQ(std::string((*shared_data)->input_names[0]), "args_k0");
+  EXPECT_EQ(std::string((*shared_data)->input_names[1]), "args_local_k1");
+  EXPECT_EQ(std::string((*shared_data)->input_names[2]), "args_v0");
+  auto shared_hash = shared->Hash();
+  ASSERT_TRUE(shared_hash) << shared_hash.Error();
+  EXPECT_NE(*shared_hash, 0u);
+  EXPECT_EQ(*shared_hash, HashSharedCacheInputs(*shared_data));
+
+  // Same names in already-sorted order produce the identical hash.
+  auto shared_sorted =
+      CreateSharedCacheInputsOption({"args_k0", "args_local_k1", "args_v0"});
+  ASSERT_TRUE(shared_sorted) << shared_sorted.Error();
+  auto shared_sorted_hash = shared_sorted->Hash();
+  ASSERT_TRUE(shared_sorted_hash) << shared_sorted_hash.Error();
+  EXPECT_EQ(*shared_sorted_hash, *shared_hash);
+
+  auto values =
+      CreateReadOnlyValueCacheOption({"args_v1", "args_v0", "args_v1"});
+  ASSERT_TRUE(values) << values.Error();
+  auto values_id = values->GetIdentifier();
+  ASSERT_TRUE(values_id) << values_id.Error();
+  EXPECT_EQ(*values_id, LITERT_NVIDIA_READ_ONLY_VALUE_CACHE_OPTIONS_ID);
+  auto values_data =
+      values->GetData<LiteRtNvidiaReadOnlyValueCacheOptions>();
+  ASSERT_TRUE(values_data) << values_data.Error();
+  ASSERT_EQ((*values_data)->num_inputs, 2u);
+  EXPECT_EQ(std::string((*values_data)->input_names[0]), "args_v0");
+  EXPECT_EQ(std::string((*values_data)->input_names[1]), "args_v1");
+  auto values_hash = values->Hash();
+  ASSERT_TRUE(values_hash) << values_hash.Error();
+  EXPECT_NE(*values_hash, 0u);
+  EXPECT_EQ(*values_hash, HashReadOnlyValueCacheOptions(*values_data));
+
+  // Empty name is rejected for both option builders.
+  EXPECT_FALSE(CreateSharedCacheInputsOption({"args_k0", ""}));
+  EXPECT_FALSE(CreateReadOnlyValueCacheOption({""}));
+}
+
+TEST(SignatureCheckSharedReadOnlyCachesTest,
+     CpuRecordedReplayMatchesWithFlagEnabledOrDisabled) {
+  const std::string root = ::testing::TempDir() + "/shared_ro_replay";
+  std::filesystem::create_directories(root);
+
+  artifact::Builder b;
+  const int32_t g = b.NewSubgraph("mtp_drafter");
+  const int32_t act = b.Input(b.F32("args_act", {1, 2, 4}));
+  const int32_t k0 = b.Input(b.F32("args_k0", {1, 1, 4, 4}));
+  const int32_t v0 = b.Input(b.F32("args_v0", {1, 1, 4, 4}));
+  const int32_t k_sum =
+      b.Reduce(tflite::BuiltinOperator_SUM, k0, {1, 2}, false, {1, 4});
+  const int32_t v_sum =
+      b.Reduce(tflite::BuiltinOperator_SUM, v0, {1, 3}, false, {1, 4});
+  const int32_t logits = b.AddF(
+      act, b.Reshape(b.AddF(k_sum, v_sum, {1, 4}), {1, 1, 4}), {1, 2, 4});
+  b.Output(logits);
+  b.Signature("mtp_drafter", g,
+              {{"activations", act}, {"kv_cache_k_0", k0}, {"kv_cache_v_0", v0}},
+              {{"logits", logits}});
+  const std::string model_path = root + "/drafter.tflite";
+  WriteAll(model_path, b.Pack());
+
+  const std::string external_dir = root + "/main_outputs";
+  const std::string manifest_dir = root + "/manifest";
+  std::filesystem::create_directories(external_dir);
+  std::filesystem::create_directories(manifest_dir);
+  WriteAll(external_dir + "/k0.raw", Floats(std::vector<float>(16, 0.25f)));
+  WriteAll(external_dir + "/v0.raw", Floats(std::vector<float>(16, 0.5f)));
+  WriteAll(manifest_dir + "/act.raw", Floats(std::vector<float>(8, 1.0f)));
+  WriteAll(manifest_dir + "/manifest.txt",
+           absl::StrCat("step0 activations=act.raw kv_cache_k_0=", external_dir,
+                        "/k0.raw kv_cache_v_0=", external_dir, "/v0.raw\n"));
+
+  RunOptions off;
+  off.model = model_path;
+  off.out_dir = root + "/cpu_off";
+  off.signature = "mtp_drafter";
+  off.recorded_inputs = manifest_dir;
+  off.shared_read_only_caches = false;
+  ASSERT_TRUE(signature_check::Run(off))
+      << ReadAll(off.out_dir + "/index.jsonl");
+
+  RunOptions on = off;
+  on.out_dir = root + "/cpu_on";
+  on.shared_read_only_caches = true;
+  ASSERT_TRUE(signature_check::Run(on)) << ReadAll(on.out_dir + "/index.jsonl");
+
+  auto verdict = Compare(off.out_dir, on.out_dir, 0.0, "");
+  ASSERT_TRUE(verdict) << verdict.Error();
+  EXPECT_TRUE(verdict->ok) << verdict->report;
+  EXPECT_EQ(verdict->compared, 1);
+  // Each output element is 1.0 + 4*0.25 + 4*0.5 = 4.0.
+  EXPECT_EQ(ReadAll(on.out_dir + "/c000.logits.raw"),
+            Floats(std::vector<float>(8, 4.0f)));
 }
 
 }  // namespace

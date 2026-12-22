@@ -26,7 +26,7 @@
 //   signature_check --model=FILE [--section=MODEL_TYPE] --accelerator=cpu|npu
 //                   [--runtime_libs=DIR] --out_dir=DIR --signature=NAME
 //                   --recorded_inputs=DIR [--carry=PATTERN,...]
-//                   [--max_num_tokens=N]
+//                   [--max_num_tokens=N] [--shared_read_only_caches]
 //   signature_check --compare --ref_dir=DIR --test_dir=DIR [--tolerance=T]
 //                   [--json=FILE]
 //   signature_check --consistency --dir=DECODE_DIR --with=DIR [--tolerance=T]
@@ -108,6 +108,11 @@ ABSL_FLAG(int, threads, 4, "CPU threads.");
 ABSL_FLAG(int, max_num_tokens, 0,
           "Target context length for models whose cache/mask shapes use LiteRT "
           "magic numbers (0: do not specialize).");
+ABSL_FLAG(bool, shared_read_only_caches, false,
+          "Through the plugin: attach LiteRtNvidiaSharedCacheInputs and "
+          "LiteRtNvidiaReadOnlyValueCacheOptions for the selected signatures' "
+          "read-only kv_cache_* inputs (not outputs), by underlying tensor "
+          "name.");
 ABSL_FLAG(bool, compare, false, "Compare --ref_dir and --test_dir.");
 ABSL_FLAG(std::string, ref_dir, "", "The reference run.");
 ABSL_FLAG(std::string, test_dir, "", "The run under test.");
@@ -177,6 +182,8 @@ int main(int argc, char** argv) {
   options.max_dump_mb = absl::GetFlag(FLAGS_max_dump_mb);
   options.cpu_threads = absl::GetFlag(FLAGS_threads);
   options.max_num_tokens = absl::GetFlag(FLAGS_max_num_tokens);
+  options.shared_read_only_caches =
+      absl::GetFlag(FLAGS_shared_read_only_caches);
   if (auto result = check::Run(options); !result) {
     ABSL_LOG(ERROR) << result.Error();
     return EXIT_FAILURE;

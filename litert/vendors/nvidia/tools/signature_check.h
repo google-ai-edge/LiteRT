@@ -99,6 +99,7 @@
 #include <vector>
 
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_opaque_options.h"
 #include "litert/cc/litert_tensor_buffer.h"
 
 namespace litert::nvidia::signature_check {
@@ -139,7 +140,32 @@ struct RunOptions {
   // Target context length for models whose cache/mask shapes use LiteRT magic
   // numbers (prime dimensions >= 11). 0 leaves the model's shapes unchanged.
   int max_num_tokens = 0;
+  // Through the plugin: attach LiteRtNvidiaSharedCacheInputs and
+  // LiteRtNvidiaReadOnlyValueCacheOptions for the selected signatures'
+  // read-only `kv_cache_*` inputs (not outputs), by underlying tensor name.
+  bool shared_read_only_caches = false;
 };
+
+struct ReadOnlyCacheNames {
+  std::vector<std::string> shared;
+  std::vector<std::string> transposed_values;
+};
+
+// Underlying TFLite tensor names (sorted, unique) of rank-4 read-only
+// `kv_cache_*` inputs of `signatures` in `model` (section `section`, if a
+// container). Value caches (`_v_`) appear in both `shared` and
+// `transposed_values`.
+Expected<ReadOnlyCacheNames> PlanReadOnlyCacheNames(
+    const std::string& model, const std::string& section,
+    const std::vector<std::string>& signatures);
+
+// Creates LiteRtNvidiaSharedCacheInputs / LiteRtNvidiaReadOnlyValueCacheOptions
+// opaque compilation options owning sorted, deduplicated copies of
+// `input_names` with their cache-key hash functions set.
+Expected<OpaqueOptions> CreateSharedCacheInputsOption(
+    std::vector<std::string> input_names);
+Expected<OpaqueOptions> CreateReadOnlyValueCacheOption(
+    std::vector<std::string> input_names);
 
 struct MagicNumberReplacement {
   int64_t magic_number = 0;

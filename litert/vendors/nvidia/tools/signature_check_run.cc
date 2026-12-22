@@ -43,6 +43,7 @@
 #include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
+#include "litert/cc/litert_opaque_options.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/cc/litert_tensor_buffer.h"
@@ -50,6 +51,7 @@
 #include "litert/cc/options/litert_magic_number_options.h"
 #include "litert/cc/options/litert_runtime_options.h"
 #include "litert/experimental/custom_ops/gated_delta_net/gated_delta_update_litert_custom_op.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/tools/signature_check.h"
 #include "litert/vendors/nvidia/tools/signature_check_index.h"
 #include "litert/vendors/nvidia/tools/signature_check_model.h"
@@ -385,6 +387,50 @@ Expected<void> WriteBuffer(TensorBuffer& buffer, const void* data,
 
 namespace {
 
+// Self-owning opaque option payload (a C struct of `num_inputs` and
+// `input_names`): `input_names` points into `names`, which stay alive until
+// LiteRT invokes the option destructor.
+template <typename Payload>
+struct OwnedCacheInputNames : Payload {
+  explicit OwnedCacheInputNames(std::vector<std::string> cache_input_names)
+      : names(std::move(cache_input_names)) {
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    name_pointers.reserve(names.size());
+    for (const auto& name : names) {
+      name_pointers.push_back(name.c_str());
+    }
+    this->num_inputs = static_cast<uint32_t>(name_pointers.size());
+    this->input_names = name_pointers.empty() ? nullptr : name_pointers.data();
+  }
+
+  std::vector<std::string> names;
+  std::vector<const char*> name_pointers;
+};
+
+template <typename Payload>
+Expected<OpaqueOptions> CreateCacheInputNameOptions(
+    const char* identifier, uint64_t (*hash)(const void*),
+    std::vector<std::string> names) {
+  for (const std::string& name : names) {
+    if (name.empty()) {
+      return Invalid("Shared cache input name must not be empty");
+    }
+  }
+  auto payload =
+      std::make_unique<OwnedCacheInputNames<Payload>>(std::move(names));
+  LITERT_ASSIGN_OR_RETURN(
+      auto opaque_options,
+      OpaqueOptions::Create(
+          identifier, static_cast<Payload*>(payload.get()), [](void* data) {
+            delete static_cast<OwnedCacheInputNames<Payload>*>(
+                static_cast<Payload*>(data));
+          }));
+  payload.release();
+  LITERT_RETURN_IF_ERROR(opaque_options.SetHash(hash));
+  return opaque_options;
+}
+
 // Gives the variable `name` of the environment the value `value` unless it
 // has one that is not empty, and returns the value it then has.
 std::string SetUnlessSet(const char* name, const std::string& value) {
@@ -514,6 +560,27 @@ class Session {
       LITERT_RETURN_IF_ERROR(cpu.SetEnableYNNPack(false));
       LITERT_ASSIGN_OR_RETURN(auto& runtime, options.GetRuntimeOptions());
       LITERT_RETURN_IF_ERROR(runtime.SetCompressQuantizationZeroPoints(true));
+    }
+    if (options_.npu && options_.shared_read_only_caches) {
+      const ReadOnlyCacheNames caches =
+          file_->ReadOnlyCacheTensorNames(signatures);
+      if (!caches.shared.empty()) {
+        LITERT_ASSIGN_OR_RETURN(auto shared_option,
+                                CreateSharedCacheInputsOption(caches.shared));
+        LITERT_RETURN_IF_ERROR(
+            options.AddOpaqueOptions(std::move(shared_option)));
+      }
+      if (!caches.transposed_values.empty()) {
+        LITERT_ASSIGN_OR_RETURN(
+            auto value_option,
+            CreateReadOnlyValueCacheOption(caches.transposed_values));
+        LITERT_RETURN_IF_ERROR(
+            options.AddOpaqueOptions(std::move(value_option)));
+      }
+      ABSL_LOG(INFO) << "shared_read_only_caches: " << caches.shared.size()
+                     << " shared cache inputs, "
+                     << caches.transposed_values.size()
+                     << " transposed value caches";
     }
     {
       const std::vector<absl::string_view> selected(signatures.begin(),
@@ -1271,6 +1338,30 @@ Expected<std::vector<MagicNumberReplacement>> PlanMagicNumbers(
   }
   LITERT_ASSIGN_OR_RETURN(const auto file, ModelFile::Open(model, section, ""));
   return file->PlanMagicNumbers(max_num_tokens);
+}
+
+Expected<ReadOnlyCacheNames> PlanReadOnlyCacheNames(
+    const std::string& model, const std::string& section,
+    const std::vector<std::string>& signatures) {
+  const std::string first_signature =
+      signatures.empty() ? "" : signatures.front();
+  LITERT_ASSIGN_OR_RETURN(const auto file,
+                          ModelFile::Open(model, section, first_signature));
+  return file->ReadOnlyCacheTensorNames(signatures);
+}
+
+Expected<OpaqueOptions> CreateSharedCacheInputsOption(
+    std::vector<std::string> input_names) {
+  return CreateCacheInputNameOptions<LiteRtNvidiaSharedCacheInputs>(
+      LITERT_NVIDIA_SHARED_CACHE_INPUTS_ID, HashSharedCacheInputs,
+      std::move(input_names));
+}
+
+Expected<OpaqueOptions> CreateReadOnlyValueCacheOption(
+    std::vector<std::string> input_names) {
+  return CreateCacheInputNameOptions<LiteRtNvidiaReadOnlyValueCacheOptions>(
+      LITERT_NVIDIA_READ_ONLY_VALUE_CACHE_OPTIONS_ID,
+      HashReadOnlyValueCacheOptions, std::move(input_names));
 }
 
 }  // namespace litert::nvidia::signature_check
