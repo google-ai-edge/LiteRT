@@ -734,7 +734,7 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesTheValidatedLlmOps) {
 }
 
 // SIGN, ABS and SQRT only as Qwen 4's PLE gate: the Gemma 4 vision encoders'
-// SIGN ops stay on the CPU.
+// integer SIGN ops are covered separately below.
 TEST_F(CompilerAotTest, DefaultPolicyTakesSignOnlyInThePleGate) {
   LiteRtModelT gate_model;
   EXPECT_EQ(SelectedOps(AddSignedRootGate(gate_model, /*lone_sign=*/false),
@@ -746,10 +746,97 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesSignOnlyInThePleGate) {
             8);  // the EXPs, not the SIGN
 }
 
+// A patch-position signature with a feature output large enough to clear
+// the small-island filter. Return the ops listed even without the vision gate.
+std::unordered_set<LiteRtOp> AddVisionPooler(
+    litert::nvidia::quant_test::Graph& graph, const char* images_name,
+    const char* positions_name) {
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto i32 = kLiteRtElementTypeInt32;
+  const auto b = kLiteRtElementTypeBool;
+  auto& images = graph.Input(images_name, f32, {1, 128, 32});
+  auto& xy = graph.Input(positions_name, i32, {1, 128, 2});
+  auto& signs = graph.Tensor("signs", i32, {1, 128, 2});
+  graph.Op(kLiteRtOpCodeTflSign, {&xy}, {&signs});
+  auto& negative = graph.Tensor("negative", b, {1, 128, 2});
+  auto& compare =
+      graph.Op(kLiteRtOpCodeTflEqual,
+               {&signs, &graph.Constant("minus_one", {-1})}, {&negative});
+  auto& chosen = graph.Tensor("chosen", i32, {1, 128, 2});
+  graph.Op(kLiteRtOpCodeTflSelect, {&negative, &signs, &xy}, {&chosen});
+  auto& padded = graph.Tensor("padded", b, {1, 128, 2});
+  auto& equal = graph.Op(kLiteRtOpCodeTflEqual,
+                         {&chosen, &graph.Constant("pad", {-1})}, {&padded});
+  auto& valid = graph.Tensor("valid", b, {1, 128, 2});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&padded}, {&valid});
+  auto& any = graph.Tensor("any", b, {1, 128, 1});
+  auto& reduce = graph.Op(kLiteRtOpCodeTflReduceAny,
+                          {&valid, &graph.Constant("axis", {-1})}, {&any});
+  tflite::ReducerOptionsT reducer;
+  reducer.keep_dims = true;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(reducer));
+  litert::internal::SetTflOptions(reduce, std::move(options));
+  auto& padding = graph.Tensor("padding", b, {1, 128, 1});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&any}, {&padding});
+  auto& mask = graph.Tensor("mask", b, {1, 128, 1});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&padding}, {&mask});
+  auto& features = graph.Tensor("features", f32, {1, 128, 32});
+  auto& select =
+      graph.Op(kLiteRtOpCodeTflSelectV2,
+               {&mask, &images, &graph.Zeros("zero", f32, {}, 4)}, {&features});
+  graph.Output(features);
+  graph.Output(mask);
+  return {&compare, &equal, &select};
+}
+
+TEST_F(CompilerAotTest, DefaultPolicyTakesTheVisionPoolerInOneIsland) {
+  ScopedTestEnv policy("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY", nullptr);
+  litert::nvidia::quant_test::Graph graph;
+  AddVisionPooler(graph, "vision_8_images", "vision_8_positions_xy");
+  LiteRtOpListT selected;
+  ASSERT_EQ(api_->compiler_plugin_partition(plugin_, /*soc_model=*/nullptr,
+                                            &graph.Get(), &selected),
+            kLiteRtStatusOk);
+  const auto entries = selected.Values();
+  const auto ops = graph.Get().Ops();
+  ASSERT_EQ(entries.size(), ops.size());
+  ASSERT_FALSE(entries.empty());
+  for (size_t i = 0; i < ops.size(); ++i) {
+    EXPECT_EQ(entries[i].first, ops[i]) << i;
+    EXPECT_EQ(entries[i].second, entries.front().second) << i;
+  }
+}
+
+TEST_F(CompilerAotTest, VisionPoolerRequiresTheSignatureAndDefaultPolicy) {
+  // Inspect the policy itself: do not let a tiny island hide an extra op.
+  ScopedTestEnv filter("LITERT_NVIDIA_TENSORRT_FILTER_SMALL_PARTITIONS", "0");
+  litert::nvidia::quant_test::Graph other;
+  const auto ordinary = AddVisionPooler(other, "x", "ids");
+  EXPECT_EQ(SelectedOpSet(other.Get(), nullptr), ordinary);
+
+  litert::nvidia::quant_test::Graph vision;
+  const auto listed = AddVisionPooler(vision, "images", "positions_xy");
+  EXPECT_EQ(SelectedOpSet(vision.Get(), "gemma4"), listed);
+  EXPECT_EQ(SelectedOpSet(vision.Get(), "qwen3_5"), listed);
+  {
+    ScopedTestEnv disable("LITERT_NVIDIA_TENSORRT_DISABLE_OPS",
+                          "logical_not,reduce_any,select,sign");
+    EXPECT_EQ(SelectedOpSet(vision.Get(), nullptr), listed);
+  }
+  {
+    ScopedTestEnv enable("LITERT_NVIDIA_TENSORRT_ENABLE_OPS", "select_v2");
+    const std::unordered_set<LiteRtOp> only_select = {
+        vision.Get().Ops().back()};
+    EXPECT_EQ(SelectedOpSet(vision.Get(), nullptr), only_select);
+  }
+  vision.Input("vit_positions", kLiteRtElementTypeInt32, {1, 128});
+  EXPECT_EQ(SelectedOpSet(vision.Get(), nullptr), listed);
+}
+
 // The position preamble of a graph with QSA composites runs in the engine:
 // the table lookup and the SELECT and SIGN of its integer arithmetic join the
-// ops around them in one island. In any other graph the same ops stay on the
-// CPU, as GATHER, SELECT and SIGN ops do for every other model.
+// ops around them in one island.
 TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
   using litert::nvidia::quant_test::Graph;
   for (const char* composite :

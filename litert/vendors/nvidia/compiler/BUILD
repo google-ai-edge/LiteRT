@@ -1015,6 +1015,34 @@ cc_test(
 )
 
 cc_library(
+    name = "vision_pooling_ops",
+    hdrs = ["vision_pooling_ops.h"],
+    deps = [
+        ":qsa_position_preamble",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "vision_pooling_ops_test",
+    srcs = ["vision_pooling_ops_test.cc"],
+    deps = [
+        ":quant_attention_test_graph",
+        ":vision_pooling_ops",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "argmax_plugin",
     srcs = ["argmax_plugin.cc"],
     hdrs = ["argmax_plugin.h"],
@@ -2705,6 +2733,7 @@ litert_dynamic_lib(
         ":state_readers",
         ":tensorrt_graph_builder",
         ":tracked_ops_log",
+        ":vision_pooling_ops",
         ":weight_holder_calibration",
         ":weight_store_builder",
         "@com_google_absl//absl/container:flat_hash_map",

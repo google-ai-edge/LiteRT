@@ -71,6 +71,7 @@
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/compiler/tracked_ops_log.h"
+#include "litert/vendors/nvidia/compiler/vision_pooling_ops.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/cuda_vmm.h"
@@ -102,7 +103,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 94;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 95;
 
 enum class PartitionPolicy {
   kDefault,
@@ -2553,6 +2554,22 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
       policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet()
           ? litert::nvidia::ArgMaxHeadOps(graph)
           : std::unordered_set<LiteRtOp>();
+  // The patch-position arithmetic of a vision encoder (vision_pooling_ops.h):
+  // the SELECT and SIGN of its integer divisions and the LOGICAL_NOT and
+  // REDUCE_ANY of its padding and pooled-token masks run in the engine, so a
+  // signature is one partition instead of engines split around a dozen ops
+  // on the CPU. No other graph's ops are taken.
+  const std::unordered_set<LiteRtOp> vision_pooling =
+      policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet()
+          ? litert::nvidia::VisionPoolingOps(graph)
+          : std::unordered_set<LiteRtOp>();
+  if (!vision_pooling.empty()) {
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX vision pooling (%s): the default policy "
+               "takes %zu SELECT, SIGN, LOGICAL_NOT and REDUCE_ANY ops of "
+               "the patch positions",
+               std::string(graph.Name()).c_str(), vision_pooling.size());
+  }
   int position_preamble_op_count = 0;
   int argmax_head_op_count = 0;
   std::vector<TrackedOpFate> tracked_ops;
@@ -2563,8 +2580,9 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                         l2_clip_graph_op(op) || cache_extension_graph_op(op);
     const bool in_position_preamble = position_preamble.count(op.Get()) != 0;
     const bool in_argmax_head = argmax_heads.count(op.Get()) != 0;
+    const bool in_vision_pooling = vision_pooling.count(op.Get()) != 0;
     const bool policy_allowed =
-        listed || in_position_preamble || in_argmax_head;
+        listed || in_position_preamble || in_argmax_head || in_vision_pooling;
     const bool env_disabled = IsEnvDisabledOp(op);
     if (const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
         tracked.kind != nullptr) {
