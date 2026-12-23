@@ -17,6 +17,7 @@ limitations under the License.
 #define THIRD_PARTY_ODML_LITERT_TENSOR_BACKENDS_ML_DRIFT_ML_DRIFT_HELPERS_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -41,6 +42,32 @@ limitations under the License.
 #include "tensor/utils/macros.h"
 
 namespace litert::tensor {
+
+// Compile-time decision for dynamic INT8 activations on a quantized FC.
+// Reports the first failed check, not the final GPU kernel or its performance.
+struct MlDriftFcActivationDecision {
+  enum class Reason {
+    kSelected,
+    kDisabled,
+    kMissingWeightSums,
+    kMultipleScaleBlocks,
+    kMissingAdditiveZeroPoint,
+    kBelowMinTokens,
+    kPreferDirectFc,
+    kUnsupportedInt8Convolution,
+  };
+
+  Reason reason;
+  Type weight_type;
+  ml_drift::BHWC input_shape;
+  ml_drift::OHWI weight_shape;
+  // Zero if an earlier check rejected the path before evaluating the threshold.
+  int min_tokens;
+  // Identifies the graph operation even when shapes and weights are shared.
+  // Only meaningful in the originating process, not a persistent cache key.
+  uint64_t operation_id = 0;
+};
+
 struct MlDriftBuildContext {
   // The GpuModelBuilder to append the operations.Provided by the conversion API
   // caller.
@@ -121,6 +148,10 @@ struct MlDriftBuildContext {
     int count = 0;
   };
   absl::flat_hash_map<std::string, WeightPackStat> weight_pack_stats;
+
+  // Optional synchronous observer. No GPU execution or profiling is required.
+  absl::AnyInvocable<void(const MlDriftFcActivationDecision&)>
+      on_fc_activation_decision;
 
   // Adds `count` weight tensors of `kind` packed in `time` into `bytes`
   // bytes.

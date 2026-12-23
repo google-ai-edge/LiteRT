@@ -883,5 +883,34 @@ TEST(TestQnnPlugin, TransformationsSelectiveEnableAndDisable) {
   EXPECT_EQ(num_transformations, 6);
 }
 
+TEST(TestQnnPlugin, CompileBlockwiseQuantizedFullyConnectedOnV73) {
+  auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+
+  auto model = testing::LoadTestFileModel("qwen_fc_blockwise_quantized.tflite");
+  LiteRtCompiledResult compiled;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile(
+      plugin.Get(), "SM8550", model.Get(), &compiled));
+
+  const void* byte_code = nullptr;
+  size_t byte_code_size = 0;
+  LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_byte_code(
+      compiled, /*byte_code_idx=*/0, &byte_code, &byte_code_size));
+  EXPECT_NE(byte_code, nullptr);
+  EXPECT_GT(byte_code_size, 0u);
+
+  const void* op_data = nullptr;
+  size_t op_data_size = 0;
+  LiteRtParamIndex byte_code_idx = 0;
+  LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_call_info(
+      compiled, /*call_idx=*/0, &op_data, &op_data_size, &byte_code_idx));
+  EXPECT_EQ(
+      "qnn_partition_0",
+      absl::string_view(reinterpret_cast<const char*>(op_data), op_data_size));
+
+  plugin.Api()->destroy_compiled_result(compiled);
+}
+
 }  // namespace
 }  // namespace litert
