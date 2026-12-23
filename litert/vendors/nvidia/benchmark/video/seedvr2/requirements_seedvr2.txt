@@ -1,0 +1,40 @@
+# SeedVR2 video benchmark, PyTorch side: Linux x86_64, CPython 3.12, CUDA 12, NVIDIA driver 550.x.
+#
+# Exact pins only. These are the versions verified on the lab machine; the
+# measurements were taken with them.
+#
+# Base virtual environment (the "ea" environment of the text2image benchmark).
+# Install offline from a wheelhouse:
+#   python -m pip install --no-index --find-links <wheelhouse> -r requirements_seedvr2.txt
+torch==2.14.1+cu126
+diffusers==0.43.0
+safetensors==0.8.0
+numpy==2.5.5
+pillow==13.0.0
+omegaconf==2.4.0
+#
+# Video overlay: pure-Python packages in a directory that is put on PYTHONPATH
+# together with the upstream SeedVR checkout.
+#   python -m pip install --no-index --find-links <wheelhouse> --target <overlay> ...
+einops==0.8.2
+rotary-embedding-torch==0.9.2
+beartype==0.23.1
+tqdm==4.70.1
+#
+# flash_attn and apex are not installed in this environment: upstream's pinned
+# builds of them do not exist for torch 2.14.1+cu126. bench_seedvr2_torch.py
+# then runs torch stand-ins for both (--kernels auto) and records that in the
+# result (settings.attention_kernel, settings.norm_kernel, deviation D7).
+#
+# Upstream's own environment, for a run with --kernels upstream. It is a
+# different environment (CPython 3.10, CUDA 12.1 wheels) and is listed here
+# for reference only:
+#   torch==2.4.0+cu121
+#   torchvision==0.19.0+cu121
+#   flash-attn==2.5.9.post1
+#   apex==0.1
+#   diffusers==0.33.1
+#   einops==0.7.0
+#   omegaconf==2.3.0
+#   rotary-embedding-torch==0.5.3
+#   numpy==1.24.4

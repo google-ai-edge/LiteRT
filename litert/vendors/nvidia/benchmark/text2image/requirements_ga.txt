@@ -1,0 +1,22 @@
+# FLUX text2image benchmark, environment "ga": Linux x86_64, CPython 3.12, CUDA 12, NVIDIA driver 550.x.
+#
+# Install offline from a wheelhouse (see setup_env.sh):
+#   python -m pip install --no-index --find-links <wheelhouse> -r requirements_ga.txt
+#
+# These are the versions of the lab environment the measurements were taken in.
+# torch, torch_tensorrt_rtx and tensorrt-rtx are the newest set with CUDA 12 wheels.
+# The cu12 flavour of tensorrt-rtx is named explicitly: torch_tensorrt_rtx only asks for
+# the generic tensorrt-rtx, whose default flavour is CUDA 13.
+# The environments "ea" and "ga17" install this file and then replace tensorrt-rtx
+# (setup_env.sh --trt_rtx_override).
+torch==2.14.1+cu126
+torch_tensorrt_rtx==2.14.0+cu126
+tensorrt-rtx-cu12==1.6.1.120
+nvidia-modelopt==0.49.0
+diffusers==0.43.0
+transformers==5.26.0
+huggingface-hub==2.6.0
+accelerate==1.16.0
+safetensors==0.8.0
+numpy==2.5.5
+pillow==13.0.0

@@ -1,0 +1,38 @@
+# Isolated Python overlay (`py_ltx25`) for the LTX-2.5 PyTorch eager baseline
+# on top of the lab base venv (CPython 3.12.12, CUDA 12.6, driver 550.x).
+#
+# Offline overlay build instructions (run on a machine with wheelhouse access):
+#   1. Download/build wheels for the overlay packages below matching CPython 3.12
+#      and torch==2.14.1+cu126 into a local wheelhouse directory.
+#   2. Install into the isolated overlay directory without touching the base venv:
+#        pip install --no-deps --no-index --find-links <wheelhouse> \
+#            --target "$R/py_ltx25" \
+#            transformers==5.14.1 torchvision==0.29.1+cu126 \
+#            einops==0.8.2 colour-science==0.4.7 tqdm==4.70.1 \
+#            torchaudio av openimageio cloudpickle
+#   3. Run with PYTHONPATH="$R/py_ltx25:$R" so that
+#      `transformers==5.14.1` shadows the base venv's `transformers==5.26.0`
+#      (upstream ltx-core requires transformers<5.15 for Gemma 4 config.head_dim).
+#
+# Note: `natten` is NOT required when running with the convolutional video VAE
+# (`ltx-2.5-video-vae-conv-bf16`), which is the formal benchmark baseline.
+
+# Base venv packages (verified on lab host, CPython 3.12.12)
+torch==2.14.1+cu126
+accelerate==1.16.0
+safetensors==0.8.0
+numpy==2.5.5
+scipy==1.18.1
+pillow==13.0.0
+
+# Overlay packages (`py_ltx25`)
+transformers==5.14.1
+torchvision==0.29.1+cu126
+einops==0.8.2
+colour-science==0.4.7
+tqdm==4.70.1
+# torchaudio must match torch==2.14.1+cu126 when frozen on the lab host.
+torchaudio  # pin from lab freeze
+av  # pin from lab freeze
+openimageio  # pin from lab freeze
+cloudpickle>=3.1  # pin from lab freeze
