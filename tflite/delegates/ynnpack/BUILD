@@ -150,6 +150,25 @@ cc_test(
 )
 
 cc_test(
+    name = "elementwise_test",
+    srcs = ["elementwise_test.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":ynnpack_delegate",
+        "//tflite:framework",
+        "//tflite:schema_fbs_version",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:framework",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_test(
     name = "moe_test",
     srcs = ["moe_test.cc"],
     copts = tflite_copts(),
