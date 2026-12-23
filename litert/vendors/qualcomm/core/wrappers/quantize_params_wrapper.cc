@@ -6,11 +6,12 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
-#include "absl/types/span.h"  // from @com_google_absl
 #include "QnnTypes.h"  // from @qairt
+#include "absl/types/span.h"  // from @com_google_absl
 
 namespace qnn {
 
@@ -350,6 +351,117 @@ std::int32_t BwAxisScaleOffsetQuantizeParamsWrapper::GetAxis() const {
 
 void BwAxisScaleOffsetQuantizeParamsWrapper::SetAxis(const std::int32_t axis) {
   qnn_quantize_param_.bwAxisScaleOffsetEncoding.axis = axis;
+}
+
+BwFloatBlockQuantizeParamsWrapper::BwFloatBlockQuantizeParamsWrapper(
+    const std::uint32_t bitwidth,
+    const absl::Span<const std::uint32_t> block_sizes,
+    const absl::Span<const float> scales,
+    const absl::Span<const float> zero_points)
+    : block_sizes_(block_sizes.begin(), block_sizes.end()),
+      float_scale_offsets_(scales.size()) {
+  if (!zero_points.empty() && scales.size() != zero_points.size()) {
+    std::abort();
+  }
+  for (const std::uint32_t block_size : block_sizes_) {
+    if (block_size == 0) {
+      std::abort();
+    }
+  }
+  for (size_t i = 0; i < scales.size(); ++i) {
+    float_scale_offsets_[i].scale = scales[i];
+    const float zp = zero_points.empty() ? 0.0f : zero_points[i];
+    // QNN HTP dequantizes BW_FLOAT_BLOCK as (q + offset) * scale, so
+    // offset = -zero_point (matching QAIRT converter and other QNN wrappers).
+    float_scale_offsets_[i].offset = zp == 0.0f ? 0.0f : -1.0f * zp;
+  }
+  qnn_quantize_param_.encodingDefinition = QNN_DEFINITION_DEFINED;
+  qnn_quantize_param_.quantizationEncoding =
+      QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK;
+  qnn_quantize_param_.bwFloatBlockEncoding.bitwidth = bitwidth;
+  qnn_quantize_param_.bwFloatBlockEncoding.blockSize = block_sizes_.data();
+  qnn_quantize_param_.bwFloatBlockEncoding.floatScaleOffset =
+      float_scale_offsets_.data();
+}
+
+BwFloatBlockQuantizeParamsWrapper::BwFloatBlockQuantizeParamsWrapper(
+    const BwFloatBlockQuantizeParamsWrapper& rhs)
+    : block_sizes_{rhs.block_sizes_},
+      float_scale_offsets_{rhs.float_scale_offsets_},
+      qnn_quantize_param_{rhs.qnn_quantize_param_} {
+  qnn_quantize_param_.bwFloatBlockEncoding.blockSize = block_sizes_.data();
+  qnn_quantize_param_.bwFloatBlockEncoding.floatScaleOffset =
+      float_scale_offsets_.data();
+}
+
+BwFloatBlockQuantizeParamsWrapper& BwFloatBlockQuantizeParamsWrapper::operator=(
+    const BwFloatBlockQuantizeParamsWrapper& rhs) {
+  if (this != &rhs) {
+    block_sizes_ = rhs.block_sizes_;
+    float_scale_offsets_ = rhs.float_scale_offsets_;
+    qnn_quantize_param_ = rhs.qnn_quantize_param_;
+    qnn_quantize_param_.bwFloatBlockEncoding.blockSize = block_sizes_.data();
+    qnn_quantize_param_.bwFloatBlockEncoding.floatScaleOffset =
+        float_scale_offsets_.data();
+  }
+  return *this;
+}
+
+BwFloatBlockQuantizeParamsWrapper::BwFloatBlockQuantizeParamsWrapper(
+    BwFloatBlockQuantizeParamsWrapper&& rhs) noexcept
+    : block_sizes_{std::move(rhs.block_sizes_)},
+      float_scale_offsets_{std::move(rhs.float_scale_offsets_)},
+      qnn_quantize_param_{rhs.qnn_quantize_param_} {
+  qnn_quantize_param_.bwFloatBlockEncoding.blockSize = block_sizes_.data();
+  qnn_quantize_param_.bwFloatBlockEncoding.floatScaleOffset =
+      float_scale_offsets_.data();
+  rhs.qnn_quantize_param_ = QNN_QUANTIZE_PARAMS_INIT;
+}
+
+BwFloatBlockQuantizeParamsWrapper& BwFloatBlockQuantizeParamsWrapper::operator=(
+    BwFloatBlockQuantizeParamsWrapper&& rhs) noexcept {
+  if (this != &rhs) {
+    qnn_quantize_param_ = rhs.qnn_quantize_param_;
+    block_sizes_ = std::move(rhs.block_sizes_);
+    float_scale_offsets_ = std::move(rhs.float_scale_offsets_);
+    qnn_quantize_param_.bwFloatBlockEncoding.blockSize = block_sizes_.data();
+    qnn_quantize_param_.bwFloatBlockEncoding.floatScaleOffset =
+        float_scale_offsets_.data();
+    rhs.qnn_quantize_param_ = QNN_QUANTIZE_PARAMS_INIT;
+  }
+  return *this;
+}
+
+bool BwFloatBlockQuantizeParamsWrapper::operator==(
+    const BwFloatBlockQuantizeParamsWrapper& other) const {
+  if (qnn_quantize_param_.encodingDefinition !=
+      other.qnn_quantize_param_.encodingDefinition) {
+    return false;
+  }
+  if (qnn_quantize_param_.quantizationEncoding !=
+      other.qnn_quantize_param_.quantizationEncoding) {
+    return false;
+  }
+  if (qnn_quantize_param_.bwFloatBlockEncoding.bitwidth !=
+      other.qnn_quantize_param_.bwFloatBlockEncoding.bitwidth) {
+    return false;
+  }
+  if (block_sizes_ != other.block_sizes_) {
+    return false;
+  }
+  if (float_scale_offsets_.size() != other.float_scale_offsets_.size()) {
+    return false;
+  }
+  return std::equal(
+      float_scale_offsets_.begin(), float_scale_offsets_.end(),
+      other.float_scale_offsets_.begin(),
+      [](const Qnn_FloatScaleOffset_t& a, const Qnn_FloatScaleOffset_t& b) {
+        return a.scale == b.scale && a.offset == b.offset;
+      });
+}
+
+void BwFloatBlockQuantizeParamsWrapper::CloneTo(Qnn_QuantizeParams_t& dst) {
+  dst = qnn_quantize_param_;
 }
 
 }  // namespace qnn

@@ -316,5 +316,156 @@ TEST_P(QnnModelTest,
 #endif
 }
 
+TEST_P(QnnModelTest,
+       FullyConnectedFp32CastsAroundFp16FullyConnectedInt4Blockwise) {
+  // 2 output channels x 32 input channels, packed int4 (low nibble first).
+  // All elements = +2 (0x22). Block size = 32 -> 1 block per output channel.
+  // Channel 0: scale=0.5, zp=0.0  => w = 2 * 0.5 = 1.0, sum(32 * 1.0) = 32.0
+  // Channel 1: scale=0.5, zp=1.0  => w = (2 - 1) * 0.5 = 0.5, sum = 16.0
+  std::vector<std::int8_t> weight_data(32, 0x22);
+  static constexpr bool kKeepNumDims = true;
+  static constexpr bool kUseInt64BiasAsInt32 = false;
+  static constexpr ::qnn::SdkVersion kSdkVersion{2, 47, 0};
+  const std::vector<std::uint32_t> kInDims{1, 1, 32};
+  const std::vector<std::uint32_t> kFilterDims{2, 32};
+  const std::vector<std::uint32_t> kOutDims{1, 1, 2};
+  const std::vector<std::uint32_t> kFullyConnectedOutputDims{1, 2};
+
+  const std::vector<std::uint32_t> kBlockSizes{1, 32};
+  const std::vector<float> kScales{0.5f, 0.5f};
+  const std::vector<float> kZeroPoints{0.0f, 1.0f};
+  ::qnn::QuantizeParamsWrapperVariant weight_quant_param{
+      std::in_place_type<::qnn::BwFloatBlockQuantizeParamsWrapper>,
+      /*bitwidth=*/4, kBlockSizes, kScales, kZeroPoints};
+
+  auto& input = tensor_pool_.CreateInputTensorWithName(
+      "in_0", QNN_DATATYPE_FLOAT_32, {}, kInDims);
+  auto& weight = tensor_pool_.CreateStaticTensor(
+      QNN_DATATYPE_SFIXED_POINT_8, weight_quant_param, kFilterDims,
+      weight_data.size() * sizeof(std::int8_t), weight_data.data());
+  auto& output = tensor_pool_.CreateOutputTensorWithName(
+      "out_0", QNN_DATATYPE_FLOAT_32, {}, kOutDims);
+
+  auto ops = ::qnn::BuildFullyConnectedOp(tensor_pool_, {input, weight},
+                                          {output}, kKeepNumDims,
+                                          kUseInt64BiasAsInt32, kSdkVersion);
+
+  ASSERT_EQ(ops.size(), 4u);
+  ASSERT_TRUE(ops[1].IsOpCode(::qnn::QnnOpCode::kFullyConnected));
+  EXPECT_TRUE(ops[1].GetInputTensor(0).IsF16());
+  EXPECT_TRUE(ops[1].GetInputTensor(1).IsQuantI8());
+  EXPECT_TRUE(std::holds_alternative<::qnn::BwFloatBlockQuantizeParamsWrapper>(
+      ops[1].GetInputTensor(1).GetQuantParams()));
+  EXPECT_TRUE(ops[1].GetOutputTensor(0).IsF16());
+  EXPECT_EQ(ops[1].GetOutputTensor(0).GetDimensions(),
+            kFullyConnectedOutputDims);
+
+  qnn_model_.MoveOpsToGraph(std::move(ops));
+  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  ASSERT_TRUE(qnn_model_.Finalize());
+
+#if !defined(__ANDROID__)
+  GTEST_SKIP() << "The rest of this test is specific to Android devices with a "
+                  "Qualcomm HTP";
+#else
+  auto input_idx = qnn_model_.AddInputTensor(input);
+  auto output_idx = qnn_model_.AddOutputTensor(output);
+
+  std::vector<float> input_data(32, 1.0f);
+  qnn_model_.SetInputData<float>(input_idx, input_data);
+
+  ASSERT_TRUE(qnn_model_.Execute());
+
+  auto output_data = qnn_model_.GetOutputData<float>(output_idx);
+  ASSERT_TRUE(output_data);
+  ASSERT_EQ(output_data->size(), 2);
+  EXPECT_THAT(output_data.value(),
+              ElementsAre(FloatNear(32.0f, 1e-2f), FloatNear(16.0f, 1e-2f)));
+#endif
+}
+
+TEST_P(QnnModelTest, FullyConnectedIntegerActivationBlockwiseRejected) {
+  std::vector<std::int8_t> weight_data(32, 0x22);
+  static constexpr bool kKeepNumDims = false;
+  static constexpr bool kUseInt64BiasAsInt32 = false;
+  static constexpr ::qnn::SdkVersion kSdkVersion{2, 47, 0};
+  const std::vector<std::uint32_t> kInDims{1, 32};
+  const std::vector<std::uint32_t> kFilterDims{2, 32};
+  const std::vector<std::uint32_t> kOutDims{1, 2};
+
+  const ::qnn::ScaleOffsetQuantizeParamsWrapper act_quant{0.05f, 0};
+  ::qnn::QuantizeParamsWrapperVariant weight_quant_param{
+      std::in_place_type<::qnn::BwFloatBlockQuantizeParamsWrapper>,
+      /*bitwidth=*/4, std::vector<std::uint32_t>{1, 32},
+      std::vector<float>{0.5f, 0.5f}, std::vector<float>{0.0f, 0.0f}};
+
+  auto& input = tensor_pool_.CreateInputTensorWithName(
+      "in_0", QNN_DATATYPE_SFIXED_POINT_8, act_quant, kInDims);
+  auto& weight = tensor_pool_.CreateStaticTensor(
+      QNN_DATATYPE_SFIXED_POINT_8, weight_quant_param, kFilterDims,
+      weight_data.size() * sizeof(std::int8_t), weight_data.data());
+  auto& output = tensor_pool_.CreateOutputTensorWithName(
+      "out_0", QNN_DATATYPE_SFIXED_POINT_8, act_quant, kOutDims);
+
+  auto ops = ::qnn::BuildFullyConnectedOp(tensor_pool_, {input, weight},
+                                          {output}, kKeepNumDims,
+                                          kUseInt64BiasAsInt32, kSdkVersion);
+  EXPECT_TRUE(ops.empty());
+}
+
+TEST_P(QnnModelTest, FullyConnectedBlockwiseOnNonWeightOperandsRejected) {
+  static constexpr bool kKeepNumDims = true;
+  static constexpr bool kUseInt64BiasAsInt32 = false;
+  static constexpr ::qnn::SdkVersion kSdkVersion{2, 47, 0};
+  const ::qnn::ScaleOffsetQuantizeParamsWrapper act_quant{0.05f, 0};
+  const ::qnn::QuantizeParamsWrapperVariant block_quant{
+      std::in_place_type<::qnn::BwFloatBlockQuantizeParamsWrapper>,
+      /*bitwidth=*/4, std::vector<std::uint32_t>{1, 32},
+      std::vector<float>{0.5f}, std::vector<float>{}};
+  const ::qnn::QuantizeParamsWrapperVariant rank3_block_quant{
+      std::in_place_type<::qnn::BwFloatBlockQuantizeParamsWrapper>,
+      /*bitwidth=*/4, std::vector<std::uint32_t>{1, 1, 2},
+      std::vector<float>{0.5f}, std::vector<float>{}};
+  std::vector<std::int8_t> weight_data(64, 1);
+
+  auto& normal_input = tensor_pool_.CreateInputTensorWithName(
+      "in_normal", QNN_DATATYPE_SFIXED_POINT_8, act_quant, {1, 32});
+  auto& block_input = tensor_pool_.CreateInputTensorWithName(
+      "in_block", QNN_DATATYPE_SFIXED_POINT_8, block_quant, {1, 32});
+  auto& normal_weight = tensor_pool_.CreateStaticTensor(
+      QNN_DATATYPE_SFIXED_POINT_8, act_quant, {2, 32},
+      weight_data.size() * sizeof(std::int8_t), weight_data.data());
+  auto& normal_output = tensor_pool_.CreateOutputTensorWithName(
+      "out_normal", QNN_DATATYPE_SFIXED_POINT_8, act_quant, {1, 2});
+  auto& block_output = tensor_pool_.CreateOutputTensorWithName(
+      "out_block", QNN_DATATYPE_SFIXED_POINT_8, rank3_block_quant, {1, 1, 2});
+
+  EXPECT_TRUE(::qnn::BuildFullyConnectedOp(
+                  tensor_pool_, {block_input, normal_weight}, {normal_output},
+                  kKeepNumDims, kUseInt64BiasAsInt32, kSdkVersion)
+                  .empty());
+  EXPECT_TRUE(::qnn::BuildFullyConnectedOp(
+                  tensor_pool_, {normal_input, normal_weight}, {block_output},
+                  kKeepNumDims, kUseInt64BiasAsInt32, kSdkVersion)
+                  .empty());
+
+  // Weight with fewer block scales than dim0 * ceil(dim1 / block_size) must
+  // also be rejected cleanly.
+  auto& fp32_input = tensor_pool_.CreateInputTensorWithName(
+      "in_fp32", QNN_DATATYPE_FLOAT_32, ::qnn::QuantizeParamsWrapperVariant{},
+      {1, 32});
+  auto& fp32_output = tensor_pool_.CreateOutputTensorWithName(
+      "out_fp32", QNN_DATATYPE_FLOAT_32, ::qnn::QuantizeParamsWrapperVariant{},
+      {1, 2});
+  std::vector<std::uint8_t> packed_int4(32, 0x11);
+  auto& short_scale_weight = tensor_pool_.CreateStaticTensor(
+      QNN_DATATYPE_SFIXED_POINT_8, block_quant, {2, 32}, packed_int4.size(),
+      packed_int4.data());
+  EXPECT_TRUE(::qnn::BuildFullyConnectedOp(
+                  tensor_pool_, {fp32_input, short_scale_weight}, {fp32_output},
+                  kKeepNumDims, kUseInt64BiasAsInt32, kSdkVersion)
+                  .empty());
+}
+
 }  // namespace
 }  // namespace litert::qnn

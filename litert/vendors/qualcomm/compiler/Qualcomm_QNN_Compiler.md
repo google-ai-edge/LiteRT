@@ -31,7 +31,7 @@ final QNN type depends on whether the tensor is quantized.
 | :------------------------------ | :-------- | :----------------------------------------------------------------------------------------------------------------- |
 | `kLiteRtQuantizationPerTensor`  | **Yes**   | For `Int4`, this uses `BwScaleOffsetQuantizeParamsWrapper`.                                                        |
 | `kLiteRtQuantizationPerChannel` | **Yes**   | For `Int4`, this uses `BwAxisScaleOffsetQuantizeParamsWrapper`. Zero points are converted from `int64` to `int32`. |
-| `kLiteRtQuantizationBlockWise`  | **No**    | Explicitly marked as unsupported.                                                                                  |
+| `kLiteRtQuantizationBlockWise`  | **Partial** | Lowered via `BwFloatBlockQuantizeParamsWrapper` (`QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK`) for FP32/FP16-activation `FullyConnected` ops with static `Int2`/`Int4`/`Int8` weights on QAIRT >= 2.47.0 (Hexagon V69+; `block_size` along input-channel axis must be a multiple of 16/8/4 for 2/4/8-bit weights). Integer-activation and other ops fall back to CPU during partitioning. |
 | `kLiteRtQuantizationNone`       | **Yes**   |                                                                                                                    |
 
 ## Supported Operations
