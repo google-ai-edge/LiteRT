@@ -16,8 +16,11 @@
 
 #import <Metal/Metal.h>
 #include <TargetConditionals.h>
+#include <dispatch/dispatch.h>
+#include <objc/runtime.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -36,9 +39,11 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
+#include "ml_drift/common/task/buffer_desc.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "ml_drift/metal/buffer.h"  // from @ml_drift
 #include "ml_drift/metal/converter.h"  // from @ml_drift
+#include "ml_drift/metal/gpu_object.h"  // from @ml_drift
 #include "ml_drift/metal/inference_context.h"  // from @ml_drift
 #include "ml_drift/metal/metal_device.h"  // from @ml_drift
 #include "ml_drift/metal/metal_spatial_tensor.h"  // from @ml_drift
@@ -53,11 +58,97 @@
 #include "ml_drift_delegate/delegate/shared_memory_manager/graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager_metal.h"
 
+namespace {
+// The number of places on a queue from GpuBackendMetal::CreateCommandQueue(), Metal's default. An
+// uncompleted command buffer takes one, and commandBuffer blocks when none is free.
+constexpr int kMaxCommandBufferCount = 64;
+// The number of graphs that can be prepared on such a queue, by all the backends that share it.
+// Each takes up to two places until it is committed or dropped, so together they take at most half
+// of the queue. The rest is for committed command buffers, which free their places when they
+// complete, and for the one that each backend holds for conversions and completion.
+constexpr int kMaxNumPreparedGraphsOnCommandQueue = kMaxCommandBufferCount / 4;
+// Key of the semaphore on such a queue that counts how many more graphs can be prepared on it.
+constexpr char kPreparedGraphsSemaphoreKey = 0;
+}  // namespace
+
+// Stands in for the command buffer in ML Drift's EncodeWithCommandBuffer(), so that a graph gets
+// two command buffers: one for the first encoder, which the GPU can start while Metal still
+// schedules the other one, for the rest. It only has the method that EncodeWithCommandBuffer()
+// calls, computeCommandEncoder.
+// It can go once ML Drift can encode into several command buffers without committing them.
+@interface LiteRtPreparedCommandBuffers : NSObject
+// Whether a command buffer or an encoder could not be created. The graph is not complete then.
+@property(nonatomic, readonly) BOOL failed;
+// Returns nil if the command queue is not from GpuBackendMetal::CreateCommandQueue() or has no room
+// for another graph.
+- (nullable instancetype)initWithCommandQueue:(id<MTLCommandQueue>)commandQueue;
+- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder;
+- (void)commitAll;
+@end
+
+@implementation LiteRtPreparedCommandBuffers {
+  id<MTLCommandQueue> _commandQueue;
+  dispatch_semaphore_t _semaphore;
+  id<MTLCommandBuffer> _first;
+  id<MTLCommandBuffer> _rest;
+}
+
+- (nullable instancetype)initWithCommandQueue:(id<MTLCommandQueue>)commandQueue {
+  self = [super init];
+  if (self != nil) {
+    dispatch_semaphore_t semaphore =
+        objc_getAssociatedObject(commandQueue, &kPreparedGraphsSemaphoreKey);
+    if (semaphore == nil || dispatch_semaphore_wait(semaphore, DISPATCH_TIME_NOW) != 0) {
+      return nil;
+    }
+    _semaphore = semaphore;
+    _commandQueue = commandQueue;
+  }
+  return self;
+}
+
+- (void)dealloc {
+  if (_semaphore != nil) {
+    // Free the places on the queue before another graph can take them.
+    _first = nil;
+    _rest = nil;
+    dispatch_semaphore_signal(_semaphore);
+  }
+}
+
+- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder {
+  if (_failed) {
+    return nil;
+  }
+  id<MTLComputeCommandEncoder> encoder;
+  if (_first == nil) {
+    _first = [_commandQueue commandBuffer];
+    encoder = [_first computeCommandEncoder];
+  } else {
+    if (_rest == nil) {
+      _rest = [_commandQueue commandBuffer];
+    }
+    encoder = [_rest computeCommandEncoder];
+  }
+  _failed = encoder == nil;  // Also if there is no command buffer.
+  return encoder;
+}
+
+- (void)commitAll {
+  [_first commit];
+  [_rest commit];
+}
+
+@end
+
 namespace litert::ml_drift {
 namespace {
 constexpr absl::string_view kBackendName = "Metal";
 constexpr absl::string_view kSerializedDataPrefix = "gpuv3_metal_data_";
 constexpr int kFlushPeriodDuringDispatch = 256;
+// The number of graphs that one backend can prepare. It is less than a command queue has room for,
+// because the backends of an environment share one queue.
+constexpr int kMaxNumPreparedGraphs = 4;
 
 // Whether a committed residency set is attached to the command queue even when
 // `enable_metal_residency_set` is off. This default attachment has only been
@@ -67,6 +158,14 @@ constexpr int kFlushPeriodDuringDispatch = 256;
 constexpr bool kAttachResidencySetByDefault = true;
 #else
 constexpr bool kAttachResidencySetByDefault = false;
+#endif
+
+// Whether command buffers can be prepared in advance: only on macOS, where this makes decoding
+// faster. Other Apple platforms ignore the option, as before.
+#if TARGET_OS_OSX
+constexpr bool kCanPrepareCommandBuffers = true;
+#else
+constexpr bool kCanPrepareCommandBuffers = false;
 #endif
 
 // Share of `MTLDevice.recommendedMaxWorkingSetSize` that a residency set may take, in percent. The
@@ -84,6 +183,19 @@ constexpr uint64_t kResidencySetBudgetPercent = 85;
 #endif
 
 constexpr uint64_t kBytesPerMiB = 1024 * 1024;
+
+// Returns where the data of `tensor` starts in its buffer. GetBufferPointer() needs CPU access to
+// the buffer, so this reads the offset from the arguments of a node. Returns 0 for a texture,
+// because its handle already tells views apart.
+absl::StatusOr<uint64_t> GetBufferOffset(const ::ml_drift::metal::MetalSpatialTensor& tensor) {
+  if (tensor.GetStorageType() != ::ml_drift::TensorStorageType::kBuffer) {
+    return 0;
+  }
+  ::ml_drift::BufferDescriptor descriptor;
+  ::ml_drift::metal::GPUResourcesWithValue resources;
+  ABSL_RETURN_IF_ERROR(tensor.GetGPUResources(&descriptor, &resources));
+  return resources.buffers.front().second.offset;
+}
 
 // Returns `bytes` in MiB, rounded up.
 uint64_t ToMiBRoundedUp(uint64_t bytes) {
@@ -145,13 +257,13 @@ GpuBackendMetal::GpuBackendMetal(GpuDelegateWaitType wait_type)
     : device_owned_(std::make_unique<::ml_drift::metal::MetalDevice>()),
       device_(device_owned_.get()),
       wait_type_(wait_type) {
-  command_queue_ = [device_->device() newCommandQueue];
+  command_queue_ = CreateCommandQueue(device_->device());
 }
 
 GpuBackendMetal::GpuBackendMetal(::ml_drift::metal::MetalDevice* device,
                                  GpuDelegateWaitType wait_type)
     : device_(device), wait_type_(wait_type) {
-  command_queue_ = [device_->device() newCommandQueue];
+  command_queue_ = CreateCommandQueue(device_->device());
 }
 
 GpuBackendMetal::GpuBackendMetal(::ml_drift::metal::MetalDevice* device,
@@ -198,6 +310,21 @@ void GpuBackendMetal::InitResidencySet() {
       }
     }
   }
+}
+
+id<MTLCommandQueue> GpuBackendMetal::CreateCommandQueue(id<MTLDevice> device) {
+  id<MTLCommandQueue> command_queue =
+      [device newCommandQueueWithMaxCommandBufferCount:kMaxCommandBufferCount];
+  if (command_queue != nil) {
+    AllowPreparation(command_queue);
+  }
+  return command_queue;
+}
+
+void GpuBackendMetal::AllowPreparation(id<MTLCommandQueue> command_queue) {
+  objc_setAssociatedObject(command_queue, &kPreparedGraphsSemaphoreKey,
+                           dispatch_semaphore_create(kMaxNumPreparedGraphsOnCommandQueue),
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 absl::string_view GpuBackendMetal::GetBackendName() { return kBackendName; }
@@ -363,6 +490,12 @@ absl::StatusOr<GpuEventHandle> GpuBackendMetal::GetGpuEventAssociated(
 absl::Status GpuBackendMetal::AssociateGpuEvent(GpuEventHandle event, LiteRtEnvironment env,
                                                 GpuTensorBufferPtr& tensor_buffer) {
   return absl::UnimplementedError("AssociateGpuEvent is not implemented.");
+}
+
+void GpuBackendMetal::set_num_steps_of_command_buffer_preparations(int num_steps) {
+  if (kCanPrepareCommandBuffers && wait_type_ == kGpuDelegateWaitTypeActive) {
+    next_command_buffers_.resize(std::clamp(num_steps, 0, kMaxNumPreparedGraphs));
+  }
 }
 
 absl::Status GpuBackendMetal::WaitForCompletion() {
@@ -668,6 +801,11 @@ GpuInferenceContextMetal::GpuInferenceContextMetal(GpuBackendMetal* backend,
                ? std::make_unique<::ml_drift::metal::InferenceContext>(memory_manager)
                : std::make_unique<::ml_drift::metal::InferenceContext>()) {}
 
+GpuInferenceContextMetal::~GpuInferenceContextMetal() {
+  // A new context can get the address of this one, and would commit the graph of this one.
+  DropNextCommandBuffers();
+}
+
 absl::StatusOr<::ml_drift::GpuSpatialTensor*> GpuInferenceContextMetal::GetSpatialTensor(
     ::ml_drift::ValueId id) {
   auto* tensor = ctx_->GetTensor(id);
@@ -688,9 +826,33 @@ absl::Status GpuInferenceContextMetal::BindSpatialTensor(::ml_drift::ValueId ten
     id<MTLTexture> old_texture = old_tensor != nullptr ? old_tensor->GetTextureHandle() : nil;
 
     auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
-    ABSL_RETURN_IF_ERROR(ctx_->SetTensor(tensor_id, metal_tensor));
     id<MTLBuffer> new_buffer = metal_tensor != nullptr ? metal_tensor->GetBufferHandle() : nil;
     id<MTLTexture> new_texture = metal_tensor != nullptr ? metal_tensor->GetTextureHandle() : nil;
+    const bool prepares_command_buffers = !backend_->next_command_buffers_.empty();
+    GpuBackendMetal::Binding new_binding;
+    if (prepares_command_buffers && metal_tensor != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(const uint64_t new_buffer_offset, GetBufferOffset(*metal_tensor));
+      new_binding = {{metal_tensor->Batch(), metal_tensor->Height(), metal_tensor->Width(),
+                      metal_tensor->Depth(), metal_tensor->Channels()},
+                     new_buffer,
+                     new_buffer_offset,
+                     new_texture};
+      const auto it = bindings_.find(tensor_id);
+      if (old_tensor == metal_tensor && it != bindings_.end() && it->second == new_binding) {
+        // Already bound, like the KV caches of an LLM that updates them in place. SetTensor() would
+        // set the arguments of all their nodes again.
+        return absl::OkStatus();
+      }
+    }
+    if (absl::Status status = ctx_->SetTensor(tensor_id, metal_tensor); !status.ok()) {
+      // Some of its nodes may have the new tensor, and `bindings_` can't tell which.
+      bindings_.erase(tensor_id);
+      DropNextCommandBuffers();
+      return status;
+    }
+    if (prepares_command_buffers) {
+      bindings_[tensor_id] = new_binding;
+    }
     backend_->UpdateResidencyForBinding(old_buffer, new_buffer, old_texture, new_texture);
   }
   return absl::OkStatus();
@@ -709,6 +871,48 @@ absl::Status GpuInferenceContextMetal::ReadWeightTensorToDescriptor(
   return metal_tensor->ToDescriptor(&desc, backend_->metal_device()->device());
 }
 
+bool GpuInferenceContextMetal::CommitNextCommandBuffer() {
+  for (auto& next : backend_->next_command_buffers_) {
+    if (next.context == this && next.bindings == bindings_) {
+      [next.command_buffers commitAll];
+      next = {};  // It can be committed only once.
+      ++num_prepared_dispatches_for_test_;
+      return true;
+    }
+  }
+  return false;
+}
+
+void GpuInferenceContextMetal::PrepareNextCommandBuffer() {
+  auto& next_command_buffers = backend_->next_command_buffers_;
+  if (next_command_buffers.empty()) {
+    return;
+  }
+
+  auto& index = backend_->next_command_buffers_index_;
+  index = (index + 1) % next_command_buffers.size();
+  auto& next = next_command_buffers[index];
+  next = {};  // Frees its places on the command queue.
+  LiteRtPreparedCommandBuffers* command_buffers =
+      [[LiteRtPreparedCommandBuffers alloc] initWithCommandQueue:backend_->command_queue()];
+  if (command_buffers == nil) {
+    return;
+  }
+  // EncodeWithCommandQueue() would commit them.
+  ctx_->EncodeWithCommandBuffer(static_cast<id>(command_buffers), kFlushPeriodDuringDispatch);
+  if (!command_buffers.failed) {
+    next = {this, bindings_, command_buffers};
+  }
+}
+
+void GpuInferenceContextMetal::DropNextCommandBuffers() {
+  for (auto& next : backend_->next_command_buffers_) {
+    if (next.context == this) {
+      next = {};
+    }
+  }
+}
+
 absl::Status GpuInferenceContextMetal::Dispatch() {
   // If it will be waiting actively, enqueue commands into multiple command buffers.
   if (backend_->wait_type() == kGpuDelegateWaitTypeActive) {
@@ -719,7 +923,12 @@ absl::Status GpuInferenceContextMetal::Dispatch() {
 
     // This drains all temporary Metal objects created during the graph encoding immediately.
     @autoreleasepool {
-      ctx_->EncodeWithCommandQueue(backend_->command_queue(), kFlushPeriodDuringDispatch);
+      if (!CommitNextCommandBuffer()) {
+        ctx_->EncodeWithCommandQueue(backend_->command_queue(), kFlushPeriodDuringDispatch);
+      }
+      // Encode a later dispatch while the GPU runs this one, on this thread so that no tensor is
+      // bound in the meantime.
+      PrepareNextCommandBuffer();
     }
     // Need a new command buffer for conversion and waiting for completion.
     backend_->set_command_buffer([backend_->command_queue() commandBuffer]);
