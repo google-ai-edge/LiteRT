@@ -8905,6 +8905,114 @@ TEST(TensorRtGraphBuilderTest, RmsNormComputesVarianceAndWeightInFp32) {
   }
 }
 
+// A convolution with an FP32 filter computes in FP32 and reads its FLOAT32
+// network input as the network takes it, in every activation mode. The other
+// readers of that input get what the mode holds of it: its rounding to 16
+// bits.
+TEST(TensorRtGraphBuilderTest, Fp32ConvolutionReadsItsNetworkInputUnrounded) {
+  constexpr int32_t kSide = 4;
+  constexpr int kPixels = kSide * kSide;
+  // 1 + k / 4096 with k in [1, 15]: BF16 holds 1 for every one of them.
+  std::vector<float> x_values(kPixels);
+  for (int i = 0; i < kPixels; ++i) {
+    x_values[i] = 1.0f + static_cast<float>(i % 15 + 1) / 4096.0f;
+  }
+  // The convolution: 4096 * (the first pixel of a 2 x 2 patch) - 4096 = k.
+  const float filter_values[] = {4096.0f, 0.0f, 0.0f, 0.0f};
+  const float bias_value = -4096.0f;
+  const std::vector<float> minus_one(kPixels, -1.0f);
+
+  LiteRtModelT model;
+  auto& subgraph = model.EmplaceSubgraph();
+  const auto add_tensor = [&](const char* name,
+                              std::vector<int32_t> dims) -> LiteRtTensorT& {
+    auto& tensor = subgraph.EmplaceTensor();
+    tensor.SetName(name);
+    tensor.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, std::move(dims)));
+    return tensor;
+  };
+  const auto add_constant = [&](const char* name, std::vector<int32_t> dims,
+                                const float* values,
+                                size_t count) -> LiteRtTensorT& {
+    auto& tensor = add_tensor(name, std::move(dims));
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(values),
+                                   count * sizeof(float)));
+    return tensor;
+  };
+  auto& x = add_tensor("x", {1, kSide, kSide, 1});
+  subgraph.Inputs().push_back(&x);
+  auto& filter = add_constant("filter", {1, 2, 2, 1}, filter_values, 4);
+  auto& bias = add_constant("bias", {1}, &bias_value, 1);
+  auto& y = add_tensor("y", {1, kSide / 2, kSide / 2, 1});
+  auto& conv = subgraph.EmplaceOp();
+  conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+  litert::internal::AttachInput(&x, conv);
+  litert::internal::AttachInput(&filter, conv);
+  litert::internal::AttachInput(&bias, conv);
+  litert::internal::AttachOutput(&y, conv);
+  tflite::Conv2DOptionsT conv_options;
+  conv_options.padding = tflite::Padding_VALID;
+  conv_options.stride_h = 2;
+  conv_options.stride_w = 2;
+  conv_options.dilation_h_factor = 1;
+  conv_options.dilation_w_factor = 1;
+  conv_options.fused_activation_function = tflite::ActivationFunctionType_NONE;
+  tflite::BuiltinOptionsUnion conv_holder;
+  conv_holder.Set(std::move(conv_options));
+  litert::internal::SetTflOptions(conv, std::move(conv_holder));
+  // Another reader of the same input: x - 1.
+  auto& offset = add_constant("offset", {1, kSide, kSide, 1}, minus_one.data(),
+                              minus_one.size());
+  auto& z = add_tensor("z", {1, kSide, kSide, 1});
+  auto& add = subgraph.EmplaceOp();
+  add.SetOpCode(kLiteRtOpCodeTflAdd);
+  litert::internal::AttachInput(&x, add);
+  litert::internal::AttachInput(&offset, add);
+  litert::internal::AttachOutput(&z, add);
+  tflite::BuiltinOptionsUnion add_holder;
+  add_holder.Set(tflite::AddOptionsT{});
+  litert::internal::SetTflOptions(add, std::move(add_holder));
+  subgraph.Outputs().push_back(&y);
+  subgraph.Outputs().push_back(&z);
+
+  litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+  for (const auto& op : graph.Ops()) {
+    ASSERT_TRUE(litert::nvidia::IsTensorRtOpSupported(op));
+  }
+  // What each activation mode holds of a FLOAT32 value.
+  struct Mode {
+    const char* env;
+    float (*narrow)(float);
+  };
+  const Mode modes[] = {
+      {"bf16", [](float value) { return Bf16ToFloat(FloatToBf16(value)); }},
+      {"1", [](float value) { return Fp16ToFloat(Fp16Bits(value)); }},
+      {"0", [](float value) { return value; }},
+  };
+  for (const Mode& mode : modes) {
+    SCOPED_TRACE(mode.env);
+    ScopedTestEnv mode_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", mode.env);
+    auto built = litert::nvidia::BuildTensorRtEngine(graph);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_EQ(built->output_names.size(), 2);
+    const auto outputs = RunEngineFloatOutputs(
+        *built, x_values, {4, static_cast<size_t>(kPixels)});
+    // The first pixels of the four patches are x[0], x[2], x[8] and x[10]:
+    // nothing of them is lost, whatever the mode holds of x.
+    EXPECT_EQ(outputs[0], (std::vector<float>{1.0f, 3.0f, 9.0f, 11.0f}));
+    // The addition reads the mode's rounding of x: 1 under BF16.
+    for (int i = 0; i < kPixels; ++i) {
+      EXPECT_EQ(outputs[1][i], mode.narrow(x_values[i]) - 1.0f)
+          << "pixel " << i;
+    }
+  }
+  // The rounding the convolution must not read is a different value.
+  EXPECT_EQ(Bf16ToFloat(FloatToBf16(x_values[0])), 1.0f);
+}
+
 TEST(TensorRtGraphBuilderTest, Int32SumReducesAlongConstantAxis) {
   LiteRtModelT model;
   auto& subgraph = model.EmplaceSubgraph();

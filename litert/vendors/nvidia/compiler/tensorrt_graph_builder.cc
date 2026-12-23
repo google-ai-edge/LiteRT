@@ -21335,12 +21335,43 @@ class TensorRtGraphBuilder {
     return layer->getOutput(0);
   }
 
+  // The FLOAT32 input of the network that the convolution `op` reads, as the
+  // network takes it, where the 16-bit activation mode holds only its
+  // rounding (`narrowed`; AddInputs): a convolution with an FP32 filter
+  // computes in FP32, and the rounding widened back is an image less its low
+  // bits. Null for any other input, and under the diffusion policy, whose
+  // graphs keep the lowering they have.
+  nvinfer1::ITensor* RawFloat32ConvInput(const Op& op,
+                                         nvinfer1::ITensor* narrowed) {
+    if (IsDiffusionPartitionPolicy(std::getenv(kPartitionPolicyEnv)) ||
+        narrowed->getType() == nvinfer1::DataType::kFLOAT ||
+        op.Inputs()[1].ElementType() != litert::ElementType::Float32) {
+      return nullptr;
+    }
+    const auto raw = raw_input_map_.find(op.Inputs()[0].Get());
+    if (raw == raw_input_map_.end() || raw->second == nullptr ||
+        raw->second->getType() != nvinfer1::DataType::kFLOAT) {
+      return nullptr;
+    }
+    // An input declared in another shape (a cache's view) is not the tensor.
+    const nvinfer1::Dims raw_dims = raw->second->getDimensions();
+    const nvinfer1::Dims dims = narrowed->getDimensions();
+    if (raw_dims.nbDims != dims.nbDims ||
+        !std::equal(raw_dims.d, raw_dims.d + raw_dims.nbDims, dims.d)) {
+      return nullptr;
+    }
+    return raw->second;
+  }
+
   Expected<void> LowerConv2d(const Op& op) {
     const HalfAware half_aware(this);
     // NCHW twins: the convolution reads the twin of its input as it is.
     nvinfer1::ITensor* input_nchw = NchwTwin(op.Inputs()[0]);
     if (input_nchw == nullptr) {
       LITERT_ASSIGN_OR_RETURN(auto* input_nhwc, GetTensor(op.Inputs()[0]));
+      if (auto* raw = RawFloat32ConvInput(op, input_nhwc); raw != nullptr) {
+        input_nhwc = raw;
+      }
       LITERT_ASSIGN_OR_RETURN(input_nchw, TransposeNhcwToNchw(input_nhwc));
     }
     LITERT_ASSIGN_OR_RETURN(auto filter_type,
