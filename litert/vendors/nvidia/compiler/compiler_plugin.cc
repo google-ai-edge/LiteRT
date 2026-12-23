@@ -62,6 +62,7 @@
 #include "litert/vendors/nvidia/compiler/cache_extension.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/hat_weights.h"
 #include "litert/vendors/nvidia/compiler/partition_filter.h"
 #include "litert/vendors/nvidia/compiler/patch_embedding.h"
 #include "litert/vendors/nvidia/compiler/product_groups.h"
@@ -103,7 +104,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 95;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 96;
 
 enum class PartitionPolicy {
   kDefault,
@@ -505,7 +506,9 @@ bool IsSignedRootOp(const litert::compiler::Op& op) {
 // and the elementwise ops of their gates and decays. No Gemma 4 export has
 // those elementwise ops outside the decompositions of the composites the
 // plugin lowers (odml.cache_update's GREATER), so its islands stay the same.
-// Qwen 4 adds the SIGN, ABS and SQRT of its PLE gate, there only.
+// Qwen 4 adds the SIGN, ABS and SQRT of its PLE gate, there only. The ABS of
+// a hat weight (hat_weights.h) is taken too: left on the CPU, it splits the
+// graph that interpolates a table around it.
 bool IsValidatedLlmTensorRtOp(const litert::compiler::Op& op) {
   switch (op.Code()) {
     case kLiteRtOpCodeTflExp:
@@ -514,9 +517,10 @@ bool IsValidatedLlmTensorRtOp(const litert::compiler::Op& op) {
     case kLiteRtOpCodeTflLogistic:
       return true;
     case kLiteRtOpCodeTflSign:
-    case kLiteRtOpCodeTflAbs:
     case kLiteRtOpCodeTflSqrt:
       return IsSignedRootOp(op);
+    case kLiteRtOpCodeTflAbs:
+      return IsSignedRootOp(op) || litert::nvidia::IsHatWeightAbs(op);
     default:
       return IsValidatedGemma4TensorRtOp(op);
   }

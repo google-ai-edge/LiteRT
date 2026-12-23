@@ -746,6 +746,87 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesSignOnlyInThePleGate) {
             8);  // the EXPs, not the SIGN
 }
 
+// The ABS of a hat weight (hat_weights.h) joins the ops around it in one
+// island: on the CPU it cuts the two ops between the weights of two axes off
+// from the rest, an island too small to keep. Any other ABS stays on the CPU.
+TEST_F(CompilerAotTest, DefaultPolicyTakesAbsInHatWeights) {
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto none = [] { return tflite::BuiltinOptionsUnion(); };
+  // Eight EXPs in a row from `value`: an island by size.
+  const auto exps = [&](LiteRtSubgraphT& graph, LiteRtTensorT* value) {
+    for (int i = 0; i < 8; ++i) {
+      tflite::BuiltinOptionsUnion exp;
+      exp.Set(tflite::ExpOptionsT{});
+      value = AddOp(graph, kLiteRtOpCodeTflExp, {value}, std::move(exp));
+    }
+    return value;
+  };
+  // A constant of `dims`, of the bytes at `data`.
+  const auto constant = [&](LiteRtSubgraphT& graph, std::vector<int32_t> dims,
+                            const float* data, size_t bytes) {
+    auto& tensor = graph.EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(f32, std::move(dims)));
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(data), bytes));
+    return &tensor;
+  };
+
+  LiteRtModelT model;
+  auto& graph = model.EmplaceSubgraph();
+  auto* x = &graph.EmplaceTensor();
+  x->SetType(MakeRankedTensorType(f32, {128, 128}));
+  graph.Inputs().push_back(x);
+  static const float kGrid[128] = {};
+  static const float kOne[] = {1.0f};
+  auto* grid = constant(graph, {1, 128}, kGrid, sizeof(kGrid));
+  auto* one = constant(graph, {1}, kOne, sizeof(kOne));
+  const auto sub = [&](LiteRtTensorT* lhs, LiteRtTensorT* rhs, bool relu) {
+    tflite::SubOptionsT sub_options;
+    sub_options.fused_activation_function =
+        relu ? tflite::ActivationFunctionType_RELU
+             : tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(sub_options));
+    return AddOp(graph, kLiteRtOpCodeTflSub, {lhs, rhs}, std::move(options));
+  };
+  // The hat weights of one axis: relu(one - abs(sources - grid)).
+  const auto hat = [&](LiteRtTensorT* sources) {
+    auto* distance = sub(sources, grid, /*relu=*/false);
+    auto* magnitude = AddOp(graph, kLiteRtOpCodeTflAbs, {distance}, none());
+    return sub(one, magnitude, /*relu=*/true);
+  };
+  auto* sources = exps(graph, x);
+  auto* weight_h = hat(sources);
+  auto* weight_w = hat(sources);
+  tflite::BuiltinOptionsUnion mul;
+  mul.Set(tflite::MulOptionsT{});
+  auto* weights =
+      AddOp(graph, kLiteRtOpCodeTflMul, {weight_h, weight_w}, std::move(mul));
+  graph.Outputs().push_back(exps(graph, weights));
+  // 8 EXPs, 3 ops for each axis, the MUL and 8 EXPs in one island. Without
+  // the two ABS ops 19 are left: the hat of the first axis and the difference
+  // of the second are an island of two between them, which is dropped.
+  EXPECT_EQ(SelectedOps(graph, /*policy=*/nullptr), 23);
+  EXPECT_EQ(SelectedOps(graph, "qwen3_5"), 23);
+  EXPECT_EQ(SelectedOps(graph, "gemma4"), 0);
+  EXPECT_EQ(SelectedOps(graph, "safe"), 0);
+  {
+    ScopedTestEnv disable_abs("LITERT_NVIDIA_TENSORRT_DISABLE_OPS", "abs");
+    EXPECT_EQ(SelectedOps(graph, /*policy=*/nullptr), 19);
+  }
+
+  // An ABS that is no part of a hat weight: the EXPs on its two sides.
+  LiteRtModelT lone_model;
+  auto& lone = lone_model.EmplaceSubgraph();
+  auto* y = &lone.EmplaceTensor();
+  y->SetType(MakeRankedTensorType(f32, {128, 128}));
+  lone.Inputs().push_back(y);
+  auto* magnitude = AddOp(lone, kLiteRtOpCodeTflAbs, {exps(lone, y)}, none());
+  lone.Outputs().push_back(exps(lone, magnitude));
+  EXPECT_EQ(SelectedOps(lone, /*policy=*/nullptr), 16);
+}
+
 // A patch-position signature with a feature output large enough to clear
 // the small-island filter. Return the ops listed even without the vision gate.
 std::unordered_set<LiteRtOp> AddVisionPooler(

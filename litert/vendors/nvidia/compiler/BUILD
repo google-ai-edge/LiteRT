@@ -952,6 +952,35 @@ cc_test(
     ],
 )
 
+# The ABS ops of hat weights (linear interpolation between the entries of a
+# table) that the default partition policy takes into the engine: a predicate
+# over the graph, without TensorRT.
+cc_library(
+    name = "hat_weights",
+    hdrs = ["hat_weights.h"],
+    deps = [
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "hat_weights_test",
+    srcs = ["hat_weights_test.cc"],
+    deps = [
+        ":hat_weights",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The patch embedding of a vision transformer (a CONV_2D over non-overlapping
 # patches of a graph input) that the default partition policy takes into the
 # engine: a predicate over the graph, without TensorRT.
@@ -2724,6 +2753,7 @@ litert_dynamic_lib(
         ":cache_extension",
         ":decomposition_source",
         ":diffusion_lowering",
+        ":hat_weights",
         ":partition_filter",
         ":patch_embedding",
         ":product_groups",
