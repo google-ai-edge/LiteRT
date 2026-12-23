@@ -952,6 +952,39 @@ cc_test(
     ],
 )
 
+# The patch embedding of a vision transformer (a CONV_2D over non-overlapping
+# patches of a graph input) that the default partition policy takes into the
+# engine: a predicate over the graph, without TensorRT.
+cc_library(
+    name = "patch_embedding",
+    hdrs = ["patch_embedding.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "patch_embedding_test",
+    srcs = ["patch_embedding_test.cc"],
+    deps = [
+        ":patch_embedding",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "qsa_position_preamble",
     hdrs = ["qsa_position_preamble.h"],
@@ -2662,6 +2695,7 @@ litert_dynamic_lib(
         ":decomposition_source",
         ":diffusion_lowering",
         ":partition_filter",
+        ":patch_embedding",
         ":product_groups",
         ":qsa_position_preamble",
         ":region_source",

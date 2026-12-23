@@ -656,6 +656,73 @@ TEST_F(CompilerAotTest, TheHelperAwareCompileSwitchWithholdsTheEntryPoint) {
   EXPECT_NE(query()->compiler_plugin_compile_v2, nullptr);
 }
 
+// The patch embedding of a vision transformer (patch_embedding.h), a CONV_2D
+// over non-overlapping patches of a graph input, joins the ops behind it in
+// one island. Any other CONV_2D stays on the CPU, as all of them do under the
+// named lists.
+TEST_F(CompilerAotTest, DefaultPolicyTakesThePatchEmbeddingConvolution) {
+  using litert::nvidia::quant_test::Graph;
+  constexpr auto f32 = kLiteRtElementTypeFloat32;
+  constexpr int kSide = 64;
+  constexpr int kKernel = 8;
+  constexpr int kChannels = 128;
+  // image [1, 64, 64, 3] -> CONV_2D of 8 x 8 windows `stride` apart -> eight
+  // EXPs (an island on their own).
+  const auto build = [&](Graph& graph, int stride) {
+    const int out_side = (kSide - kKernel) / stride + 1;
+    auto& image = graph.Input("image", f32, {1, kSide, kSide, 3});
+    auto& filter =
+        graph.Zeros("filter", f32, {kChannels, kKernel, kKernel, 3},
+                    kChannels * kKernel * kKernel * 3 * sizeof(float));
+    auto& bias =
+        graph.Zeros("bias", f32, {kChannels}, kChannels * sizeof(float));
+    auto* value =
+        &graph.Tensor("patches", f32, {1, out_side, out_side, kChannels});
+    auto& conv =
+        graph.Op(kLiteRtOpCodeTflConv2d, {&image, &filter, &bias}, {value});
+    tflite::Conv2DOptionsT conv_options;
+    conv_options.padding = tflite::Padding_VALID;
+    conv_options.stride_h = stride;
+    conv_options.stride_w = stride;
+    conv_options.dilation_h_factor = 1;
+    conv_options.dilation_w_factor = 1;
+    conv_options.fused_activation_function =
+        tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion conv_holder;
+    conv_holder.Set(std::move(conv_options));
+    litert::internal::SetTflOptions(conv, std::move(conv_holder));
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {1, out_side, out_side, kChannels});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_holder;
+      exp_holder.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_holder));
+      value = &next;
+    }
+    graph.Output(*value);
+  };
+  {
+    Graph graph;
+    build(graph, /*stride=*/kKernel);
+    // The CONV_2D and the eight EXPs.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 9);
+    EXPECT_EQ(SelectedOps(graph.Get(), "all"), 9);
+    // Not under the named lists, nor when told to leave it on the CPU.
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 0);
+    const ScopedTestEnv disable_conv("LITERT_NVIDIA_TENSORRT_DISABLE_OPS",
+                                     "conv_2d");
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+  }
+  {
+    // Overlapping windows: not a patch embedding.
+    Graph graph;
+    build(graph, /*stride=*/kKernel / 2);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "all"), 9);
+  }
+}
+
 TEST_F(CompilerAotTest, DefaultPolicyTakesTheValidatedLlmOps) {
   LiteRtModelT model;
   auto& graph = AddExpChain(model);

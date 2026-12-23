@@ -63,6 +63,7 @@
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/partition_filter.h"
+#include "litert/vendors/nvidia/compiler/patch_embedding.h"
 #include "litert/vendors/nvidia/compiler/product_groups.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/region_source.h"
@@ -101,7 +102,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 93;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 94;
 
 enum class PartitionPolicy {
   kDefault,
@@ -607,6 +608,11 @@ bool IsPolicyAllowedOp(const litert::compiler::Op& op, PartitionPolicy policy) {
     case PartitionPolicy::kGemma4:
       return IsValidatedGemma4TensorRtOp(op);
     case PartitionPolicy::kDefault:
+      // The validated LLM ops, and the patch embedding of a vision
+      // transformer (patch_embedding.h): alone on the CPU it is one more
+      // boundary in front of the engine. No other CONV_2D is taken.
+      return IsValidatedLlmTensorRtOp(op) ||
+             litert::nvidia::IsPatchEmbeddingConv2d(op);
     case PartitionPolicy::kQwen35:
       return IsValidatedLlmTensorRtOp(op);
     case PartitionPolicy::kSafe:
