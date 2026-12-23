@@ -14,11 +14,17 @@
 # ==============================================================================
 """A collection of utility functions for reading/writing memory-mapped data."""
 
+import collections.abc
+import contextlib
 import ctypes
+import errno
+import io
 import logging
 import mmap
 import os
 import pathlib
+import secrets
+import stat
 from typing import Any
 
 import os # import gfile
@@ -48,14 +54,9 @@ def get_mapped_buffer(path: Path, size: int) -> mmap.mmap:
   fd = os.open(path, flags=os.O_RDWR | os.O_CREAT)
   try:
     os.truncate(fd, size)
-    output_map = mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
-  except OSError as e:
+    return mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
+  finally:
     os.close(fd)
-    raise e
-  else:
-    os.close(fd)
-
-  return output_map
 
 
 def get_mapped_buffer_or_none(
@@ -63,8 +64,8 @@ def get_mapped_buffer_or_none(
 ) -> mmap.mmap | None:
   """Creates an `mmap.mmap` of a file of the given `size` at `path`.
 
-  Same as `get_file_as_buffer`, but catches all exceptions an return `None` if
-  anything goes wrong.
+  Same as `get_mapped_buffer`, but returns `None` if `size == 0` or if
+  creating/mapping the file fails with `OSError`.
 
   Args:
     path: The path of the underlying file. If the file already exists, it will
@@ -75,6 +76,8 @@ def get_mapped_buffer_or_none(
     A `mmap.mmap` of the mutable contents of the file, or `None` if it could not
     be created.
   """
+  if size == 0:
+    return None
   try:
     return get_mapped_buffer(path, size)
   except OSError as e:
@@ -126,7 +129,8 @@ def get_file_contents(
           path,
           e,
       )
-    os.close(fd)
+    finally:
+      os.close(fd)
 
   # If mapping failed (path might refer to a special file that either `os.open`
   # or `mmap.mmap` can't handle, go at it conventionally.
@@ -170,6 +174,231 @@ def set_file_contents(path: Path, data: BufferType, *, offset: int = 0):
       while finger < len(data):
         f.write(data[finger : finger + chunk_size])
         finger += chunk_size
+
+
+def _unlink_quietly(path: pathlib.Path) -> None:
+  """Unlinks `path` if it exists, logging any `OSError` instead of raising."""
+  try:
+    path.unlink(missing_ok=True)
+  except OSError as e:
+    logging.warning('Failed to remove temporary file "%s": %s', path, e)
+
+
+def _map_fd_or_none(fd: int, size: int) -> mmap.mmap | None:
+  """Truncates an open descriptor to `size` and returns a writable mmap.
+
+  Args:
+    fd: Open writable file descriptor.
+    size: Target size in bytes.
+
+  Returns:
+    A writable `mmap.mmap`, or `None` when `os.truncate` / `mmap.mmap` fails
+    with `OSError`.
+  """
+  try:
+    os.truncate(fd, size)
+    return mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
+  except OSError as e:
+    logging.info(
+        'Failed to create an `mmap` of size %i on fd %i: %s', size, fd, e
+    )
+    return None
+
+
+def _write_data_to_fd(fd: int, data: BufferType) -> None:
+  """Writes `data` into an already-open descriptor without reopening by path."""
+  with io.BufferedWriter(io.FileIO(fd, 'wb', closefd=False)) as f:
+    f.write(data)
+
+
+def _apply_mode_and_close(
+    fd: int, temp_path: pathlib.Path, existing_mode: int | None
+) -> None:
+  """Applies `existing_mode` to `fd` (when set) and always closes `fd`."""
+  try:
+    if existing_mode is not None:
+      if hasattr(os, 'fchmod'):
+        os.fchmod(fd, existing_mode)
+      else:
+        os.close(fd)
+        fd = -1
+        os.chmod(temp_path, existing_mode)
+  finally:
+    if fd >= 0:
+      os.close(fd)
+
+
+def _create_sibling_temp_file(
+    path: Path,
+) -> tuple[int, pathlib.Path, int | None] | None:
+  """Creates and returns an open sibling temporary file next to `path`.
+
+  The temporary file is created in the same directory as `path` using a short
+  `.tmp_<hex>` name so `Path.replace()` performs an atomic same-filesystem
+  rename without exceeding filename length limits. Keeping the
+  `O_CREAT | O_EXCL` descriptor open avoids path-based reopen/chmod TOCTOU
+  races in shared writable directories. If `path` itself (without following
+  symlinks) is an existing regular file, the temporary file starts as
+  owner-only (`0o600`) and its original permission bits (`0o777` mask) are
+  returned so the caller can apply them via `fchmod` right before closing and
+  renaming; otherwise the file inherits the process umask (`0o666 & ~umask`).
+
+  Args:
+    path: Destination file path.
+
+  Returns:
+    A `(fd, temp_path, existing_mode)` tuple, or `None` if `path`'s parent is
+    not an existing local directory (for example, on non-local filesystems).
+
+  Raises:
+    OSError: If creating the sibling temporary file in an existing local
+      directory fails (e.g., `EACCES`, `ENOSPC`, `EROFS`).
+  """
+  target = pathlib.Path(path)
+  parent = target.parent
+  existing_mode: int | None = None
+  try:
+    # Use lstat so replacing a symlink does not copy the symlink target's mode.
+    target_stat = os.lstat(target)
+    if stat.S_ISREG(target_stat.st_mode):
+      existing_mode = stat.S_IMODE(target_stat.st_mode) & 0o777
+  except OSError:
+    pass
+
+  # Start with owner-only permissions when overwriting an existing regular file
+  # so local users cannot read partial writes and read-only targets (e.g. 0o444)
+  # remain writable until `existing_mode` is applied just before rename.
+  initial_mode = 0o600 if existing_mode is not None else 0o666
+  candidate = parent / f'.tmp_{secrets.token_hex(8)}'
+  try:
+    fd = os.open(candidate, os.O_RDWR | os.O_CREAT | os.O_EXCL, initial_mode)
+  except OSError as e:
+    if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+      logging.info('Failed to create sibling temp file for "%s": %s', path, e)
+      return None
+    raise
+
+  return fd, candidate, existing_mode
+
+
+def write_file_atomically(path: Path, data: BufferType) -> None:
+  """Writes `data` to `path`, using a temp file and atomic rename when local.
+
+  When `path` resides in an existing local directory, `data` is written to an
+  open sibling temporary file (preserving existing regular-file permissions or
+  the process umask) and atomically renamed over `path`. If `path`'s parent is
+  not a local directory (for example, on non-local filesystems), this falls
+  back to `set_file_contents(path, data)`.
+
+  Any Python exception cleans up the temporary file without modifying `path`.
+  Note that an abrupt process termination (such as SIGKILL or an OOM kill) may
+  leave an in-progress sibling `.tmp_*` file behind.
+
+  Args:
+    path: Destination file path.
+    data: Binary data to write.
+
+  Raises:
+    OSError: If creating, writing, updating permissions, or renaming the file
+      fails.
+  """
+  temp_info = _create_sibling_temp_file(path)
+  if temp_info is None:
+    set_file_contents(path, data)
+    return
+
+  fd, temp_path, existing_mode = temp_info
+  try:
+    _write_data_to_fd(fd, data)
+    fd_to_close, fd = fd, -1
+    _apply_mode_and_close(fd_to_close, temp_path, existing_mode)
+    temp_path.replace(pathlib.Path(path))
+  except BaseException:
+    if fd >= 0:
+      os.close(fd)
+    _unlink_quietly(temp_path)
+    raise
+
+
+@contextlib.contextmanager
+def atomic_mapped_buffer(
+    path: Path | None, size: int
+) -> collections.abc.Iterator[mmap.mmap | bytearray]:
+  """Yields a writable buffer of `size` bytes, persisted atomically to `path`.
+
+  When `path` is provided, `size > 0`, and `path` resides in an existing local
+  directory that supports `mmap`, this creates an open sibling temporary file,
+  maps it for writing, and yields the `mmap.mmap`. On normal exit the mapping
+  is flushed and closed, existing regular-file permissions are restored via
+  `fchmod` if applicable, and the temporary file is atomically renamed over
+  `path`. On any exception the mapping and descriptor are closed and the
+  temporary file is unlinked without modifying `path`.
+
+  When `path` is `None`, `size == 0`, `path`'s parent is not a local directory,
+  or memory-mapping the sibling temporary file fails, this yields an in-memory
+  `bytearray(size)`. If `path` was provided, the buffer is persisted to `path`
+  on normal exit via `write_file_atomically`.
+
+  Note that an abrupt process termination (such as SIGKILL or an OOM kill) may
+  leave an in-progress sibling `.tmp_*` file behind.
+
+  Args:
+    path: Optional destination file path.
+    size: Size of the writable buffer in bytes.
+
+  Yields:
+    A writable `mmap.mmap` (if local mmap succeeded) or `bytearray` of length
+    `size`. A yielded `mmap.mmap` is closed on context exit.
+
+  Raises:
+    OSError: If creating, flushing, updating permissions, or renaming the file
+      fails.
+  """
+  fd = -1
+  temp_path: pathlib.Path | None = None
+  existing_mode: int | None = None
+  mapped_buffer: mmap.mmap | None = None
+
+  if path is not None and size > 0:
+    temp_info = _create_sibling_temp_file(path)
+    if temp_info is not None:
+      fd, temp_path, existing_mode = temp_info
+      mapped_buffer = _map_fd_or_none(fd, size)
+      if mapped_buffer is None:
+        # Close and remove the empty temp file before allocating
+        # `bytearray(size)` so a subsequent MemoryError cannot leak it.
+        os.close(fd)
+        _unlink_quietly(temp_path)
+
+  if mapped_buffer is not None:
+    assert path is not None and temp_path is not None
+    try:
+      yield mapped_buffer
+      mapped_buffer.flush()
+      mapped_buffer.close()
+      fd_to_close, fd = fd, -1
+      _apply_mode_and_close(fd_to_close, temp_path, existing_mode)
+      temp_path.replace(pathlib.Path(path))
+    except BaseException:
+      try:
+        if not mapped_buffer.closed:
+          mapped_buffer.close()
+      except BufferError as e:
+        logging.warning(
+            'Failed to close mmap for "%s" while unwinding exception: %s',
+            temp_path,
+            e,
+        )
+      finally:
+        if fd >= 0:
+          os.close(fd)
+        _unlink_quietly(temp_path)
+      raise
+  else:
+    buffer = bytearray(size)
+    yield buffer
+    if path is not None:
+      write_file_atomically(path, buffer)
 
 
 def _get_mmap_offset_and_length(
