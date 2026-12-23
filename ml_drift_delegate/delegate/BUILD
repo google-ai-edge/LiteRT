@@ -2080,3 +2080,29 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ] + litert_gpu_accelerator_deps(),
 )
+
+cc_test(
+    name = "pad_gpu_test",
+    srcs = ["pad_gpu_test.cc"],
+    env = {
+        "LITERT_DISABLE_OPENCL": "1",
+    },
+    tags = [
+        "requires-gpu-sm90-full",  # Vulkan/WebGPU: no driver on MIG
+    ],
+    deps = [
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc:litert_options",
+        "//litert/cc:litert_tensor_buffer",
+        "//litert/cc/options:litert_gpu_options",
+        "//tflite/schema:schema_fbs_with_mutable",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ] + litert_gpu_accelerator_deps(),
+)
