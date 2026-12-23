@@ -5442,6 +5442,159 @@ TEST(TensorRtGraphBuilderTest, CumsumAxisStaysInTheStrippedPlan) {
                                   {1, 3, 6, 4, 9, 15});
 }
 
+LiteRtOpT& PoolerReduceAny(Graph& graph, LiteRtTensorT& input,
+                           std::vector<int32_t> axes, bool keep_dims,
+                           LiteRtTensorT& output) {
+  auto& op =
+      graph.Op(kLiteRtOpCodeTflReduceAny,
+               {&input, &graph.Constant("axes", std::move(axes))}, {&output});
+  tflite::ReducerOptionsT reducer;
+  reducer.keep_dims = keep_dims;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(reducer));
+  litert::internal::SetTflOptions(op, std::move(options));
+  return op;
+}
+
+TEST(TensorRtGraphBuilderTest, PoolerSignPreservesInt32) {
+  Graph graph;
+  auto& input = graph.Input("positions", kLiteRtElementTypeInt32, {1, 6});
+  auto& output = graph.Tensor("signs", kLiteRtElementTypeInt32, {1, 6});
+  graph.Op(kLiteRtOpCodeTflSign, {&input}, {&output});
+  graph.Output(output);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  CheckPoolerEngine<int32_t, int32_t>(
+      *built,
+      {std::numeric_limits<int32_t>::min(), -1, 0, 1, 7,
+       std::numeric_limits<int32_t>::max()},
+      nvinfer1::DataType::kINT32, {1, 6}, {-1, -1, 0, 1, 1, 1});
+}
+
+TEST(TensorRtGraphBuilderTest, LogicalNotInvertsBoolValues) {
+  Graph graph;
+  auto& input = graph.Input("input", kLiteRtElementTypeBool, {2, 3});
+  auto& output = graph.Tensor("output", kLiteRtElementTypeBool, {2, 3});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&input}, {&output});
+  graph.Output(output);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  CheckPoolerEngine<uint8_t, uint8_t>(*built, {0, 1, 1, 1, 0, 0},
+                                      nvinfer1::DataType::kBOOL, {2, 3},
+                                      {1, 0, 0, 0, 1, 1});
+}
+
+TEST(TensorRtGraphBuilderTest, ReduceAnyPreservesRequestedAxesAndShape) {
+  const std::vector<uint8_t> flags = {0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0};
+  struct Case {
+    std::vector<int32_t> axes;
+    std::vector<int32_t> reduced;
+    std::vector<int32_t> kept;
+    std::vector<uint8_t> expected;
+  };
+  const Case cases[] = {
+      {{-1}, {2, 3}, {2, 3, 1}, {0, 1, 0, 1, 1, 0}},
+      {{1}, {2, 2}, {2, 1, 2}, {0, 1, 1, 1}},
+      {{0, 2}, {3}, {1, 3, 1}, {1, 1, 0}},
+      {{-2, 1}, {2, 2}, {2, 1, 2}, {0, 1, 1, 1}},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(testing::PrintToString(test.axes));
+    for (bool keep_dims : {false, true}) {
+      SCOPED_TRACE(keep_dims);
+      Graph graph;
+      const auto& shape = keep_dims ? test.kept : test.reduced;
+      auto& input = graph.Input("input", kLiteRtElementTypeBool, {2, 3, 2});
+      auto& output = graph.Tensor("output", kLiteRtElementTypeBool, shape);
+      PoolerReduceAny(graph, input, test.axes, keep_dims, output);
+      graph.Output(output);
+
+      auto built = litert::nvidia::BuildTensorRtEngine(
+          litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      CheckPoolerEngine(*built, flags, nvinfer1::DataType::kBOOL, shape,
+                        test.expected);
+    }
+  }
+}
+
+TEST(TensorRtGraphBuilderTest, LogicalNotAndReduceAnyDeclineUnsupportedInputs) {
+  Graph graph;
+  const auto b = kLiteRtElementTypeBool;
+  auto& input = graph.Input("input", b, {2, 3});
+  auto& scalar = graph.Input("scalar", b, {});
+  auto& constant = graph.Zeros("constant", b, {2, 3}, 6);
+  auto& ints = graph.Input("ints", kLiteRtElementTypeInt32, {2, 3});
+  const auto supported = [](LiteRtOpT& op) {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), &op));
+  };
+  const auto invert = [&](LiteRtTensorT& operand) {
+    return supported(graph.Op(kLiteRtOpCodeTflLogicalNot, {&operand},
+                              {&graph.Tensor("not", b, {2, 3})}));
+  };
+  const auto any = [&](LiteRtTensorT& operand, std::vector<int32_t> axes,
+                       std::vector<int32_t> shape) {
+    return supported(PoolerReduceAny(graph, operand, std::move(axes),
+                                     /*keep_dims=*/false,
+                                     graph.Tensor("any", b, std::move(shape))));
+  };
+  EXPECT_TRUE(invert(input));
+  EXPECT_TRUE(any(input, {1}, {2}));
+  EXPECT_FALSE(invert(scalar));
+  EXPECT_FALSE(invert(constant));
+  EXPECT_FALSE(invert(ints));
+  EXPECT_FALSE(any(scalar, {0}, {}));
+  EXPECT_FALSE(any(constant, {1}, {2}));
+  EXPECT_FALSE(any(ints, {1}, {2}));
+  EXPECT_FALSE(any(input, {}, {2, 3}));
+  EXPECT_FALSE(any(input, {2}, {2}));
+  EXPECT_FALSE(any(input, {-3}, {2}));
+  EXPECT_FALSE(any(input, {0, 1}, {}));
+  // A result of a higher rank than the operand, up to the highest rank that a
+  // LiteRT layout holds.
+  EXPECT_FALSE(any(input, {1}, {1, 1, 2}));
+  EXPECT_FALSE(any(input, {1}, {1, 1, 1, 1, 1, 1, 1, 2}));
+
+  ScopedTestEnv diffusion("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY",
+                          "diffusion");
+  EXPECT_FALSE(invert(input));
+  EXPECT_FALSE(any(input, {1}, {2}));
+}
+
+TEST(TensorRtGraphBuilderTest, StrippedPoolerReturnsTheOccupiedTokenMask) {
+  ScopedTestEnv shared("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
+  Graph graph;
+  auto& weights = PoolerWeights(graph, 4);
+  auto& zero =
+      graph.Zeros("zero", kLiteRtElementTypeFloat32, {}, sizeof(float));
+  const auto b = kLiteRtElementTypeBool;
+  auto& empty = graph.Tensor("empty", b, {1, 16, 4});
+  graph.Op(kLiteRtOpCodeTflEqual, {&weights, &zero}, {&empty});
+  auto& occupied = graph.Tensor("occupied", b, {1, 16, 4});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&empty}, {&occupied});
+  auto& any = graph.Tensor("any", b, {1, 4});
+  PoolerReduceAny(graph, occupied, {1}, /*keep_dims=*/false, any);
+  auto& padding = graph.Tensor("padding", b, {1, 4});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&any}, {&padding});
+  auto& mask = graph.Tensor("mask", b, {1, 4});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&padding}, {&mask});
+  graph.Output(mask);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->is_stripped_plan);
+  // Padded coordinates were clamped to zero. No patch maps to 1 or 3.
+  CheckPoolerEngine<int32_t, uint8_t>(
+      *built, {0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0},
+      nvinfer1::DataType::kBOOL, {1, 4}, {1, 0, 1, 0});
+}
+
 }  // namespace
 
 TEST(TensorRtGraphBuilderTest, OneHotTableLookupGathersRows) {

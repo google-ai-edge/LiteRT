@@ -5329,6 +5329,75 @@ Expected<bool> IsReduceMaxSupported(const Op& op) {
          kLiteRtStatusOk;
 }
 
+// LOGICAL_NOT of a BOOL tensor computed at run time (LowerLogicalNot): a
+// vision encoder that pools its patches by their positions inverts its masks
+// with it. Not under the diffusion partition policy, whose plans stay those
+// of its lowering version (diffusion_lowering.h), and not of a constant or of
+// a rank-0 tensor, neither of which TensorRT's layer contracts cover.
+Expected<bool> IsLogicalNotSupported(const Op& op) {
+  if (DiffusionPolicyRequested() || op.Inputs().size() != 1 ||
+      op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor input = op.Inputs()[0];
+  const Tensor output = op.Outputs()[0];
+  if (input.HasWeights() || input.ElementType() != litert::ElementType::Bool ||
+      output.ElementType() != litert::ElementType::Bool) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticRankedTensor(input));
+  LITERT_ASSIGN_OR_RETURN(bool output_static, IsStaticRankedTensor(output));
+  if (!input_static || !output_static) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto input_type, input.RankedTensorType());
+  const int rank = input_type.Layout().Rank();
+  return rank >= 1 && rank <= nvinfer1::Dims::MAX_DIMS;
+}
+
+// REDUCE_ANY of a BOOL tensor computed at run time over constant axes
+// (LowerReduceAny): the same encoder marks the pooled tokens that hold a
+// patch with it. Declined where LOGICAL_NOT is, and with no axes or a rank-0
+// result, which the contract of TensorRT's reduce layer does not cover, and
+// with a result of a higher rank than the operand, which no reduction has.
+Expected<bool> IsReduceAnySupported(const Op& op) {
+  if (DiffusionPolicyRequested() || op.Inputs().size() != 2 ||
+      op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor input = op.Inputs()[0];
+  const Tensor output = op.Outputs()[0];
+  if (input.HasWeights() || input.ElementType() != litert::ElementType::Bool ||
+      output.ElementType() != litert::ElementType::Bool) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticRankedTensor(input));
+  LITERT_ASSIGN_OR_RETURN(bool output_static, IsStaticRankedTensor(output));
+  if (!input_static || !output_static) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto input_type, input.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto output_type, output.RankedTensorType());
+  const int rank = input_type.Layout().Rank();
+  const int output_rank = output_type.Layout().Rank();
+  if (rank < 1 || rank > nvinfer1::Dims::MAX_DIMS || output_rank < 1 ||
+      output_rank > rank) {
+    return false;
+  }
+  auto axes = ReadInt32Constant(op.Inputs()[1]);
+  if (!axes || axes->empty()) {
+    return false;
+  }
+  for (int32_t axis : *axes) {
+    if (axis < -rank || axis >= rank) {
+      return false;
+    }
+  }
+  bool keep_dims = false;
+  return op.ctx()->get_reduce_any_keep_dims_option(op.Get(), &keep_dims) ==
+         kLiteRtStatusOk;
+}
+
 Expected<bool> HasSymmetricTensorRtQuantization(const Tensor& tensor,
                                                 bool allow_per_channel) {
   switch (tensor.QTypeId()) {
@@ -21203,6 +21272,75 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
+  // LOGICAL_NOT of a BOOL tensor (IsLogicalNotSupported).
+  Expected<void> LowerLogicalNot(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    if (input->getType() != nvinfer1::DataType::kBOOL) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "The operand of a LOGICAL_NOT is not BOOL in the network");
+    }
+    auto* layer = network_->addUnary(*input, nvinfer1::UnaryOperation::kNOT);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT logical-not layer");
+    }
+    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
+  }
+
+  // REDUCE_ANY of a BOOL tensor (IsReduceAnySupported). TensorRT's reduce
+  // layer takes no BOOL tensor: any(x) over the axes is max(int32(x)) > 0,
+  // exactly.
+  Expected<void> LowerReduceAny(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto axes, ReadInt32Constant(op.Inputs()[1]));
+    if (input->getType() != nvinfer1::DataType::kBOOL) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "The operand of a REDUCE_ANY is not BOOL in the network");
+    }
+    const int rank = input->getDimensions().nbDims;
+    uint32_t axes_mask = 0;
+    for (int32_t axis : axes) {
+      if (axis < 0) {
+        axis += rank;
+      }
+      axes_mask |= 1U << axis;
+    }
+    bool keep_dims = false;
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_reduce_any_keep_dims_option(op.Get(), &keep_dims));
+    LITERT_ASSIGN_OR_RETURN(auto* flags,
+                            AddCastTensor(input, nvinfer1::DataType::kINT32));
+    auto* reduce = network_->addReduce(*flags, nvinfer1::ReduceOperation::kMAX,
+                                       axes_mask, keep_dims);
+    if (reduce == nullptr || reduce->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT reduce layer of a REDUCE_ANY");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    nvinfer1::Dims ones{};
+    ones.nbDims = static_cast<int32_t>(output_type.Layout().Rank());
+    if (ones.nbDims <= 0 || ones.nbDims > nvinfer1::Dims::MAX_DIMS) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unexpected rank of the result of a REDUCE_ANY");
+    }
+    for (int i = 0; i < ones.nbDims; ++i) {
+      ones.d[i] = 1;
+    }
+    const int32_t zero = 0;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zero_tensor, AddInt32Constant(absl::MakeConstSpan(&zero, 1), ones,
+                                            "reduce_any_zero"));
+    auto* any =
+        network_->addElementWise(*reduce->getOutput(0), *zero_tensor,
+                                 nvinfer1::ElementWiseOperation::kGREATER);
+    if (any == nullptr || any->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT comparison of a REDUCE_ANY");
+    }
+    return SetOutputTensor(op.Outputs()[0], any->getOutput(0));
+  }
+
   // a ^ b of int32 tensors bit by bit, TensorRT having no integer bitwise
   // operation: bit k of x (k < 31) is floor(x / 2^k) - 2 floor(x / 2^(k+1)),
   // bit 31 is x < 0, and a bit of the result is p + q - 2 p q. TensorRT fuses
@@ -31075,6 +31213,10 @@ class TensorRtGraphBuilder {
         return LowerSum(op);
       case kLiteRtOpCodeTflMean:
         return LowerMean(op);
+      case kLiteRtOpCodeTflLogicalNot:
+        return LowerLogicalNot(op);
+      case kLiteRtOpCodeTflReduceAny:
+        return LowerReduceAny(op);
       case kLiteRtOpCodeTflTopkV2:
         return LowerTopkV2(op);
       case kLiteRtOpCodeTflArgMax:
@@ -31549,6 +31691,12 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflMean:
       result = IsMeanSupported(op);
+      break;
+    case kLiteRtOpCodeTflLogicalNot:
+      result = IsLogicalNotSupported(op);
+      break;
+    case kLiteRtOpCodeTflReduceAny:
+      result = IsReduceAnySupported(op);
       break;
     case kLiteRtOpCodeTflTopkV2:
       result = IsTopkV2Supported(op);
