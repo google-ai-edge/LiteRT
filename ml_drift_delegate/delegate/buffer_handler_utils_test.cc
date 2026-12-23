@@ -87,6 +87,120 @@ TEST(BufferHandlerUtilsTest, CreateTensorDescriptorRank1Dim0Scalar) {
   }
 }
 
+TEST(BufferHandlerUtilsTest, CreateTensorDescriptorRank5Bhwdc) {
+  LiteRtRankedTensorType tensor_type;
+  tensor_type.layout.rank = 5;
+  tensor_type.layout.dimensions[0] = 2;
+  tensor_type.layout.dimensions[1] = 3;
+  tensor_type.layout.dimensions[2] = 4;
+  tensor_type.layout.dimensions[3] = 5;
+  tensor_type.layout.dimensions[4] = 6;
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+
+  auto desc = CreateTensorDescriptor(tensor_type,
+                                     kLiteRtTensorBufferTypeWebGpuBufferPacked);
+  ASSERT_TRUE(desc.ok());
+  EXPECT_THAT(desc->GetDataType(), Eq(::ml_drift::DataType::kFloat32));
+  EXPECT_THAT(desc->GetStorageType(),
+              Eq(::ml_drift::TensorStorageType::kBuffer));
+  EXPECT_THAT(desc->GetLayout(), Eq(::ml_drift::Layout::kBHWDC));
+  EXPECT_THAT(desc->GetBHWDCShape().b, Eq(2));
+  EXPECT_THAT(desc->GetBHWDCShape().h, Eq(3));
+  EXPECT_THAT(desc->GetBHWDCShape().w, Eq(4));
+  EXPECT_THAT(desc->GetBHWDCShape().d, Eq(5));
+  EXPECT_THAT(desc->GetBHWDCShape().c, Eq(6));
+}
+
+TEST(BufferHandlerUtilsTest, CreateTensorDescriptorRank5Hwdc) {
+  LiteRtRankedTensorType tensor_type;
+  tensor_type.layout.rank = 5;
+  tensor_type.layout.dimensions[0] = 1;
+  tensor_type.layout.dimensions[1] = 3;
+  tensor_type.layout.dimensions[2] = 4;
+  tensor_type.layout.dimensions[3] = 5;
+  tensor_type.layout.dimensions[4] = 6;
+  tensor_type.element_type = kLiteRtElementTypeFloat16;
+
+  auto desc = CreateTensorDescriptor(tensor_type,
+                                     kLiteRtTensorBufferTypeWebGpuBufferPacked);
+  ASSERT_TRUE(desc.ok());
+  EXPECT_THAT(desc->GetDataType(), Eq(::ml_drift::DataType::kFloat16));
+  EXPECT_THAT(desc->GetLayout(), Eq(::ml_drift::Layout::kHWDC));
+  EXPECT_THAT(desc->GetBHWDCShape().b, Eq(1));
+  EXPECT_THAT(desc->GetBHWDCShape().d, Eq(5));
+  EXPECT_THAT(desc->GetBHWDCShape().c, Eq(6));
+}
+
+TEST(BufferHandlerUtilsTest, CreateTensorDescriptorRank5WithoutDepthIsHwc) {
+  // [1, 1, 1, 1, 4] has no batch or depth, so it maps to the same HWC layout
+  // as the equivalent 4D tensor [1, 1, 1, 4].
+  LiteRtRankedTensorType tensor_type;
+  tensor_type.layout.rank = 5;
+  tensor_type.layout.dimensions[0] = 1;
+  tensor_type.layout.dimensions[1] = 1;
+  tensor_type.layout.dimensions[2] = 1;
+  tensor_type.layout.dimensions[3] = 1;
+  tensor_type.layout.dimensions[4] = 4;
+  tensor_type.element_type = kLiteRtElementTypeFloat16;
+
+  auto desc = CreateTensorDescriptor(tensor_type,
+                                     kLiteRtTensorBufferTypeWebGpuBufferPacked);
+  ASSERT_TRUE(desc.ok());
+  EXPECT_THAT(desc->GetLayout(), Eq(::ml_drift::Layout::kHWC));
+  EXPECT_THAT(desc->GetBHWDCShape().c, Eq(4));
+}
+
+TEST(BufferHandlerUtilsTest, ConvertDataRoundTripRank5) {
+  LiteRtRankedTensorType tensor_type;
+  tensor_type.layout.rank = 5;
+  tensor_type.layout.dimensions[0] = 2;
+  tensor_type.layout.dimensions[1] = 1;
+  tensor_type.layout.dimensions[2] = 1;
+  tensor_type.layout.dimensions[3] = 2;
+  tensor_type.layout.dimensions[4] = 3;
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+
+  auto desc =
+      CreateTensorDescriptor(tensor_type, kLiteRtTensorBufferTypeMetalBuffer);
+  ASSERT_TRUE(desc.ok());
+
+  std::vector<float> host_in(12);
+  for (int i = 0; i < 12; ++i) host_in[i] = static_cast<float>(i + 1);
+  ConvertDataToDescriptor(host_in.data(), *desc, kLiteRtElementTypeFloat32);
+
+  std::vector<float> host_out(12, 0.0f);
+  ConvertDataFromDescriptor(*desc, host_out.data(), kLiteRtElementTypeFloat32);
+  EXPECT_EQ(host_out, host_in);
+}
+
+TEST(BufferHandlerUtilsTest, CreateTensorDescriptorRank5Int4) {
+  LiteRtRankedTensorType tensor_type;
+  tensor_type.layout.rank = 5;
+  tensor_type.layout.dimensions[0] = 1;
+  tensor_type.layout.dimensions[1] = 2;
+  tensor_type.layout.dimensions[2] = 2;
+  tensor_type.layout.dimensions[3] = 2;
+  tensor_type.layout.dimensions[4] = 3;
+  tensor_type.element_type = kLiteRtElementTypeInt4;
+
+  auto desc =
+      CreateTensorDescriptor(tensor_type, kLiteRtTensorBufferTypeOpenClBuffer);
+  ASSERT_TRUE(desc.ok());
+  // 1 * 2 * 2 * 2 * 3 = 24 int4 elements = 12 packed bytes.
+  EXPECT_THAT(desc->GetMemorySizeInBytes(), Eq(12));
+}
+
+TEST(BufferHandlerUtilsTest, CreateTensorDescriptorRejectsRank6) {
+  LiteRtRankedTensorType tensor_type;
+  tensor_type.layout.rank = 6;
+  for (int i = 0; i < 6; ++i) tensor_type.layout.dimensions[i] = 1;
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+
+  EXPECT_THAT(
+      CreateTensorDescriptor(tensor_type, kLiteRtTensorBufferTypeOpenClBuffer),
+      ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(BufferHandlerUtilsTest, ConvertDataToDescriptorFloat) {
   LiteRtRankedTensorType tensor_type;
   tensor_type.layout.rank = 2;
