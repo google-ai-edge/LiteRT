@@ -7,14 +7,14 @@
 #include <memory>
 #include <optional>
 
-#include "litert/vendors/qualcomm/common.h"
+#include "QnnInterface.h"  // from @qairt
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/core/schema/soc_table.h"
 
 namespace qnn {
 
-std::unique_ptr<QnnBackend> CreateBackend(const QnnApi* api,
+std::unique_ptr<QnnBackend> CreateBackend(const QNN_INTERFACE_VER_TYPE* api,
                                           const Options& options,
                                           std::optional<SocInfo> soc_info,
                                           bool is_compiler);
