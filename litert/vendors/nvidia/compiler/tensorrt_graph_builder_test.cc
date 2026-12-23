@@ -48,6 +48,7 @@
 #include "litert/core/model/model.h"
 #include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
@@ -5272,6 +5273,176 @@ TEST(TensorRtGraphBuilderTest, BatchMatmulBroadcastsALowerRankOperand) {
   EXPECT_EQ(cudaFree(d_rhs), cudaSuccess);
   EXPECT_EQ(cudaFree(d_lhs), cudaSuccess);
 }
+
+namespace {
+
+using litert::nvidia::quant_test::Graph;
+
+// Run a single-input, single-output engine. Refit only the weights that the
+// optimizer kept, as dispatch does. BOOL tensors use one byte per element.
+template <typename Input, typename Output>
+void CheckPoolerEngine(const litert::nvidia::TensorRtBuildResult& built,
+                       const std::vector<Input>& input,
+                       nvinfer1::DataType output_type,
+                       const std::vector<int32_t>& output_shape,
+                       const std::vector<Output>& expected) {
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(built.engine.data(), built.engine.size()));
+  ASSERT_NE(engine, nullptr);
+  if (!built.refit_weights.empty()) {
+    std::unique_ptr<nvinfer1::IRefitter> refitter(
+        nvinfer1::createInferRefitter(*engine, logger));
+    ASSERT_NE(refitter, nullptr);
+    const int count = refitter->getAllWeights(0, nullptr);
+    ASSERT_GE(count, 0);
+    std::vector<const char*> names(count);
+    ASSERT_EQ(refitter->getAllWeights(count, names.data()), count);
+    for (const auto& weight : built.refit_weights) {
+      if (std::find(names.begin(), names.end(), weight.name) == names.end()) {
+        continue;
+      }
+      ASSERT_TRUE(refitter->setNamedWeights(
+          weight.name.c_str(),
+          nvinfer1::Weights{static_cast<nvinfer1::DataType>(weight.data_type),
+                            weight.data.data(),
+                            static_cast<int64_t>(weight.count)}))
+          << weight.name;
+    }
+    ASSERT_TRUE(refitter->refitCudaEngine());
+  }
+  ASSERT_EQ(built.input_names.size(), 1);
+  ASSERT_EQ(built.output_names.size(), 1);
+  const char* output = built.output_names[0].c_str();
+  ASSERT_EQ(engine->getTensorDataType(output), output_type);
+  const auto dims = engine->getTensorShape(output);
+  ASSERT_EQ(dims.nbDims, output_shape.size());
+  ASSERT_TRUE(std::equal(output_shape.begin(), output_shape.end(), dims.d));
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+  void* in = nullptr;
+  void* out = nullptr;
+  const size_t in_bytes = input.size() * sizeof(Input);
+  const size_t out_bytes = expected.size() * sizeof(Output);
+  ASSERT_EQ(cudaMalloc(&in, in_bytes), cudaSuccess);
+  std::unique_ptr<void, decltype(&cudaFree)> free_in(in, cudaFree);
+  ASSERT_EQ(cudaMalloc(&out, out_bytes), cudaSuccess);
+  std::unique_ptr<void, decltype(&cudaFree)> free_out(out, cudaFree);
+  ASSERT_EQ(cudaMemcpy(in, input.data(), in_bytes, cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress(built.input_names[0].c_str(), in));
+  ASSERT_TRUE(context->setTensorAddress(output, out));
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  EXPECT_TRUE(context->enqueueV3(stream));
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  std::vector<Output> actual(expected.size());
+  ASSERT_EQ(cudaMemcpy(actual.data(), out, out_bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(actual, expected);
+}
+
+// Unlike a table lookup, the pooler scales the one-hot by the reciprocal of
+// the pooling area. Its depth varies with the number of patches.
+LiteRtTensorT& PoolerWeights(Graph& graph, int32_t depth) {
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const int32_t patches = 4 * depth;
+  auto& ids = graph.Input("ids", kLiteRtElementTypeInt32, {1, patches});
+  auto& classes = graph.Constant("depth", {depth});
+  classes.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {}));
+  const auto scalar = [&](const char* name,
+                          const float* data) -> LiteRtTensorT& {
+    auto& tensor = graph.Tensor(name, f32, {});
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(data, sizeof(float)));
+    return tensor;
+  };
+  static constexpr float kOn = 1.0f;
+  static constexpr float kScale = 0.25f;
+  auto& one_hot = graph.Tensor("one_hot", f32, {1, patches, depth});
+  auto& encode = graph.Op(kLiteRtOpCodeTflOneHot,
+                          {&ids, &classes, &scalar("on", &kOn),
+                           &graph.Zeros("off", f32, {}, sizeof(float))},
+                          {&one_hot});
+  tflite::OneHotOptionsT one_hot_options;
+  one_hot_options.axis = -1;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(one_hot_options));
+  litert::internal::SetTflOptions(encode, std::move(options));
+  auto& weights = graph.Tensor("weights", f32, {1, patches, depth});
+  auto& mul = graph.Op(kLiteRtOpCodeTflMul,
+                       {&one_hot, &scalar("scale", &kScale)}, {&weights});
+  tflite::BuiltinOptionsUnion mul_options;
+  mul_options.Set(tflite::MulOptionsT{});
+  litert::internal::SetTflOptions(mul, std::move(mul_options));
+  return weights;
+}
+
+TEST(TensorRtGraphBuilderTest, PoolerOneHotDepthStaysInTheStrippedPlan) {
+  ScopedTestEnv shared("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
+  Graph graph;
+  graph.Output(PoolerWeights(graph, 2));
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->is_stripped_plan);
+  ASSERT_FALSE(built->refit_weights.empty());
+  for (const auto& weight : built->refit_weights) {
+    EXPECT_EQ(weight.name.find("one_hot_depth"), std::string::npos)
+        << weight.name;
+  }
+  CheckPoolerEngine<int32_t, float>(*built, {0, 1, 1, 0, 0, 1, 0, 1},
+                                    nvinfer1::DataType::kFLOAT, {1, 8, 2},
+                                    {0.25f, 0, 0, 0.25f, 0, 0.25f, 0.25f, 0,
+                                     0.25f, 0, 0, 0.25f, 0.25f, 0, 0, 0.25f});
+
+  // The dispatch residency key includes every refit constant. Changing only
+  // the patch budget must leave that list unchanged.
+  Graph larger;
+  larger.Output(PoolerWeights(larger, 4));
+  auto other = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &larger.Get()));
+  ASSERT_TRUE(other.HasValue()) << other.Error().Message();
+  ASSERT_EQ(other->refit_weights.size(), built->refit_weights.size());
+  for (size_t i = 0; i < built->refit_weights.size(); ++i) {
+    const auto& a = built->refit_weights[i];
+    const auto& b = other->refit_weights[i];
+    SCOPED_TRACE(a.name);
+    EXPECT_EQ(b.name, a.name);
+    EXPECT_EQ(b.data_type, a.data_type);
+    EXPECT_EQ(b.count, a.count);
+    EXPECT_EQ(b.data, a.data);
+  }
+}
+
+TEST(TensorRtGraphBuilderTest, CumsumAxisStaysInTheStrippedPlan) {
+  ScopedTestEnv shared("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
+  Graph graph;
+  auto& input = graph.Input("input", kLiteRtElementTypeFloat32, {2, 3});
+  auto& output = graph.Tensor("output", kLiteRtElementTypeFloat32, {2, 3});
+  auto& op = graph.Op(kLiteRtOpCodeTflCumsum,
+                      {&input, &graph.Constant("axis", {-1})}, {&output});
+  tflite::BuiltinOptionsUnion options;
+  options.Set(tflite::CumsumOptionsT{});
+  litert::internal::SetTflOptions(op, std::move(options));
+  graph.Output(output);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->is_stripped_plan);
+  EXPECT_TRUE(built->refit_weights.empty());
+  CheckPoolerEngine<float, float>(*built, {1, 2, 3, 4, 5, 6},
+                                  nvinfer1::DataType::kFLOAT, {2, 3},
+                                  {1, 3, 6, 4, 9, 15});
+}
+
+}  // namespace
 
 TEST(TensorRtGraphBuilderTest, OneHotTableLookupGathersRows) {
   // The Gemma 4 vision export's patch position embeddings: a one-hot of each

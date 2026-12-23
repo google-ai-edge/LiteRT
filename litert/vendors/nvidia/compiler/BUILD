@@ -2457,6 +2457,7 @@ cc_test(
     }),
     deps = [
         ":moe_plugin",
+        ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
         ":weight_holder_calibration",
         ":weight_store_builder",
@@ -2551,6 +2552,7 @@ cc_test(
     }),
     deps = [
         ":moe_plugin",
+        ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
         ":weight_holder_calibration",
         ":weight_store_builder",

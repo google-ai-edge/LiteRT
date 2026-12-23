@@ -8079,6 +8079,8 @@ class TensorRtGraphBuilder {
     return base;
   }
 
+  // Not for a constant that a layer reads when the engine is built:
+  // AddShapeInt32Constant keeps those out of the refit weights.
   Expected<void> RegisterRefitWeight(nvinfer1::Weights weights,
                                      const std::string& base_name) {
     if (!TensorRtSharedWeightsEnabled() || weights.values == nullptr ||
@@ -10283,7 +10285,7 @@ class TensorRtGraphBuilder {
 
   Expected<nvinfer1::ITensor*> AddInt32Constant(
       absl::Span<const int32_t> values, nvinfer1::Dims dims,
-      const std::string& name) {
+      const std::string& name, bool refittable = true) {
     owned_weights_.emplace_back(values.size() * sizeof(int32_t));
     auto& storage = owned_weights_.back();
     std::memcpy(storage.data(), values.data(), storage.size());
@@ -10294,9 +10296,24 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT int32 constant");
     }
-    LITERT_RETURN_IF_ERROR(RegisterRefitWeight(weights, name));
+    if (refittable) {
+      LITERT_RETURN_IF_ERROR(RegisterRefitWeight(weights, name));
+    }
     layer->getOutput(0)->setName(KeepName(UniqueName(name)));
     return layer->getOutput(0);
+  }
+
+  // An INT32 constant that a layer reads when the engine is built: the depth
+  // of a one-hot, the axis of a cumulative layer. TensorRT computes a shape
+  // tensor from it and refuses a network whose individually refittable
+  // weights do (INetworkDefinition::markWeightsRefittable), so it is never
+  // registered for refit and stays in the plan, also in a stripped one. A
+  // plan built for another input size then differs in its bytes, not in its
+  // refit constants (dispatch_api.cc, PlanVariantKey).
+  Expected<nvinfer1::ITensor*> AddShapeInt32Constant(
+      absl::Span<const int32_t> values, nvinfer1::Dims dims,
+      const std::string& name) {
+    return AddInt32Constant(values, dims, name, /*refittable=*/false);
   }
 
   Expected<nvinfer1::ITensor*> AddQuantizationScaleTensor(
@@ -16690,7 +16707,8 @@ class TensorRtGraphBuilder {
     const int32_t axis_value[] = {axis};
     LITERT_ASSIGN_OR_RETURN(
         auto* axis_tensor,
-        AddInt32Constant(axis_value, nvinfer1::Dims{0, {}}, "cumsum_axis"));
+        AddShapeInt32Constant(axis_value, nvinfer1::Dims{0, {}},
+                              "cumsum_axis"));
     auto* layer = network_->addCumulative(*input, *axis_tensor,
                                           nvinfer1::CumulativeOperation::kSUM,
                                           exclusive, reverse);
@@ -16790,7 +16808,7 @@ class TensorRtGraphBuilder {
         AddFloatConstant(off_on, nvinfer1::Dims{1, {2}}, "one_hot_values"));
     LITERT_ASSIGN_OR_RETURN(
         auto* depth_tensor,
-        AddInt32Constant(depth, nvinfer1::Dims{0, {}}, "one_hot_depth"));
+        AddShapeInt32Constant(depth, nvinfer1::Dims{0, {}}, "one_hot_depth"));
     auto* layer = network_->addOneHot(*indices, *values, *depth_tensor, -1);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
