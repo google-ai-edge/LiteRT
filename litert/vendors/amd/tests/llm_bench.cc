@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // LLM prefill/decode benchmark through the real LiteRT runtime (libLiteRt.so, C
 // API).
 //
@@ -68,11 +82,17 @@ struct Config {
   std::vector<int32_t> ids;
   int prompt_len = 64, decode_tokens = 32, runs = 1;
   int pp = 0, tg = 0, depth = 0;  // llama-bench style mode when pp or tg is set
-  int device_kv = -1;     // -1: when the dispatch offers HIP device buffers
-  // Right padding of the single prefill chunk (--ids mode). Defaults keep the old behaviour (token
-  // 0, padding rows repeat the last prompt position). A model whose linear-attention state is gated
-  // by `tokens != pad_token_id` needs --pad_id=<pad token> and, as the exporter's reference driver
-  // does, --pad_pos=zero (padding rows get position 0).
+  bool state_inplace = false;     // same for the GDN states kv_cache_r_*
+                                  // (LITERT_AMD_GDN=1 programs)
+  bool kv_inplace = false;  // one buffer per attention K/V cache, bound as
+                            // input and output (models compiled with
+                            // LITERT_AMD_KV_INPLACE=1)
+  int device_kv = -1;       // -1: when the dispatch offers HIP device buffers
+  // Right padding of the single prefill chunk (--ids mode). Defaults keep the
+  // old behaviour (token 0, padding rows repeat the last prompt position). A
+  // model whose linear-attention state is gated by `tokens != pad_token_id`
+  // needs --pad_id=<pad token> and, as the exporter's reference driver does,
+  // --pad_pos=zero (padding rows get position 0).
   int pad_id = 0;
   bool pad_pos_zero = false;
   std::string cache_dir;  // LiteRT compiled model cache; empty: no cache
@@ -121,6 +141,10 @@ Config ParseArgs(int argc, char** argv) {
       c.tg = std::atoi(v);
     else if (const char* v = value("--depth="))
       c.depth = std::atoi(v);
+    else if (const char* v = value("--state_inplace="))
+      c.state_inplace = std::atoi(v) != 0;
+    else if (const char* v = value("--kv_inplace="))
+      c.kv_inplace = std::atoi(v) != 0;
     else if (const char* v = value("--device_kv="))
       c.device_kv = std::atoi(v);
     else if (const char* v = value("--cache_dir="))
@@ -135,18 +159,19 @@ Config ParseArgs(int argc, char** argv) {
       while (std::getline(ss, tok, ','))
         c.ids.push_back(std::atoi(tok.c_str()));
     } else {
-      std::fprintf(stderr,
-                   "unknown flag %s\nflags: --model= --accelerator=cpu|amd "
-                   "--lib_dir= --migraphx_lib=<path>|system "
-                   "--ids=1,2,3 --prompt_len= --decode_tokens= --prefill_key= "
-                   "--decode_key= --runs= --json= --pad_id= --pad_pos=last|zero\n"
-                   "--device_kv=0|1 (KV caches in GPU memory; default 1 when "
-                   "the dispatch supports it)\n"
-                   "--cache_dir=<dir> (LiteRT compiled model cache: the first "
-                   "run compiles and saves, later runs load)\n"
-                   "llama-bench style: --pp=<tokens> --tg=<tokens> "
-                   "--depth=<cached tokens> (multiples of the prefill chunk)\n",
-                   a.c_str());
+      std::fprintf(
+          stderr,
+          "unknown flag %s\nflags: --model= --accelerator=cpu|amd "
+          "--lib_dir= --migraphx_lib=<path>|system "
+          "--ids=1,2,3 --prompt_len= --decode_tokens= --prefill_key= "
+          "--decode_key= --runs= --json= --pad_id= --pad_pos=last|zero\n"
+          "--device_kv=0|1 (KV caches in GPU memory; default 1 when "
+          "the dispatch supports it)\n"
+          "--cache_dir=<dir> (LiteRT compiled model cache: the first "
+          "run compiles and saves, later runs load)\n"
+          "llama-bench style: --pp=<tokens> --tg=<tokens> "
+          "--depth=<cached tokens> (multiples of the prefill chunk)\n",
+          a.c_str());
       std::exit(2);
     }
   }
@@ -305,7 +330,8 @@ int main(int argc, char** argv) {
                    amd ? (kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorCpu)
                        : kLiteRtHwAcceleratorCpu)));
 #ifdef AMD_BENCH_GDN_CPU_OPS
-  // CPU reference kernels for gated_delta_update / gdn_tril_inv (see gdn_cpu_ops.cc).
+  // CPU reference kernels for gated_delta_update / gdn_tril_inv (see
+  // gdn_cpu_ops.cc).
   REQUIRE_OK(AmdBenchRegisterGdnCpuOps(options));
 #endif
   const auto t_compile = Clock::now();
@@ -397,7 +423,13 @@ int main(int argc, char** argv) {
   std::map<std::string, LiteRtTensorBuffer> kv[2];
   auto kv_buffer = [&](int set, const Sig& s, bool input, size_t idx) {
     const Port& p = input ? s.in[idx] : s.out[idx];
-    auto& m = kv[device_kv ? set : 0];
+    // The attention caches of an in-place program are one buffer; the other
+    // states still swap (GDN too, unless --state_inplace=1).
+    const bool shared =
+        (cfg.kv_inplace && (p.name.rfind("kv_cache_k_", 0) == 0 ||
+                            p.name.rfind("kv_cache_v_", 0) == 0)) ||
+        (cfg.state_inplace && p.name.rfind("kv_cache_r_", 0) == 0);
+    auto& m = kv[device_kv && !shared ? set : 0];
     auto it = m.find(p.name);
     if (it != m.end()) return it->second;
     LiteRtTensorBuffer buf = make(s, input, idx, kv_type);
@@ -504,10 +536,11 @@ int main(int argc, char** argv) {
   }
 
   if (cfg.pp > 0 || cfg.tg > 0) {
-    // pp<N> / tg<M> at a given depth like llama-bench and the ORT benchmarks:
-    // the context is filled with `depth` synthetic tokens (not timed), then N
-    // tokens are prefilled in chunks, or M tokens are decoded; the first run is
-    // a warm-up.
+    // pp<N> / tg<M> at a given depth, matching the ORT / Qwen3.8 benchmarks:
+    // the KV cache is zeroed and the positions start at `depth` (the mask lets
+    // each row see slots 0..its position), so N tokens are prefilled in chunks,
+    // or M tokens are decoded, against a zeroed context of `depth` slots. No
+    // tokens are computed for the depth. The first run is a warm-up.
     int capacity = 0;
     for (const Port& p : decode->in) {
       if (p.name.rfind("kv_cache", 0) == 0)
@@ -557,7 +590,6 @@ int main(int argc, char** argv) {
     for (int run = 0; run <= cfg.runs; ++run) {
       if (cfg.pp > 0) {
         reset_kv();
-        for (int s = 0; s < cfg.depth; s += chunk) prefill_chunk(s);
         const auto t0 = Clock::now();
         for (int s = 0; s < cfg.pp; s += chunk) prefill_chunk(cfg.depth + s);
         const double ms = Ms(t0, Clock::now());
@@ -568,7 +600,6 @@ int main(int argc, char** argv) {
       }
       if (cfg.tg > 0) {
         reset_kv();
-        for (int s = 0; s < cfg.depth; s += chunk) prefill_chunk(s);
         int32_t next = token_at(cfg.depth);
         const auto t0 = Clock::now();
         for (int i = 0; i < cfg.tg; ++i)
@@ -654,6 +685,16 @@ int main(int argc, char** argv) {
                                         kLiteRtTensorBufferLockModeRead));
       const float* l = static_cast<const float*>(addr);
       next = static_cast<int32_t>(std::max_element(l, l + dc.logits_n) - l);
+      if (std::getenv("LLM_BENCH_TOP2")) {
+        // Diagnostic: top-2 logits per step (greedy margin).
+        int32_t second = next == 0 ? 1 : 0;
+        for (size_t j = 0; j < dc.logits_n; ++j)
+          if (static_cast<int32_t>(j) != next && l[j] > l[second])
+            second = static_cast<int32_t>(j);
+        std::fprintf(stderr,
+                     "TOP2 step %d: %d (%.4f) vs %d (%.4f) margin %.4f\n", step,
+                     next, l[next], second, l[second], l[next] - l[second]);
+      }
       REQUIRE_OK(LiteRtUnlockTensorBuffer(dc.logits));
       steps.push_back(Ms(s0, Clock::now()));
       generated.push_back(next);

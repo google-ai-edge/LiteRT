@@ -129,11 +129,28 @@ Intentionally unsupported:
 | `LITERT_AMD_MIGRAPHX_LIB` | Path of `libmigraphx_c.so`. Default: `libmigraphx_c.so.3`, then `/opt/rocm/lib`. |
 | `LITERT_AMD_MIGRAPHX_TARGET` | `gpu` (default) or `ref`; used when the host passes no SoC model (JIT). |
 | `LITERT_AMD_DISPATCH_HIP_LIB` | Path of `libamdhip64.so`, used when HIP cannot be reached through the loaded MIGraphX library. Default: `libamdhip64.so`, `.so.7`, `.so.6`, then `/opt/rocm/lib/libamdhip64.so`. |
+| `LITERT_AMD_FP16` | `1` runs all float ops in fp16 (`migraphx_quantize_fp16`); a comma-separated list of MIGraphX op names converts only those. |
+| `LITERT_AMD_FC_FP16` | `1` runs the FULLY_CONNECTED matrix products in fp16. |
+| `LITERT_AMD_ATTN_FP16` | `1` runs the attention matrix products in fp16. |
+| `LITERT_AMD_INT4_GEMV` | `1` uses `amd_int4_gemv` for block-32 INT4 FULLY_CONNECTED ops with one activation row (decode). Needs `AMD_KERNEL_DIR`, see below. |
+| `LITERT_AMD_KV_INPLACE` | `1` updates the KV cache (and the GDN state) in place. The caller must bind the same buffer as cache input and output. Needs `AMD_KERNEL_DIR`. |
+| `LITERT_AMD_SDPA_DECODE`, `LITERT_AMD_SDPA_PREFILL` | `1` uses the custom attention kernels for a single-token or a multi-token step over an fp16 KV cache. Needs `AMD_KERNEL_DIR`. |
+| `LITERT_AMD_GDN` | `1` runs `odml.gated_delta_block` as one custom kernel. Needs `AMD_KERNEL_DIR`. |
+| `LITERT_AMD_HIP_GRAPH` | `1` captures a program run as a HIP graph and replays it. |
+| `LITERT_AMD_WIDE_GPU` | `0` or `1` overrides the kernel tuning choice, by default made from the compute unit count (16 or more is wide). |
 | `LITERT_AMD_LOG_UNSUPPORTED_OPS` | `1` makes the partitioner log, at info level, one line per op it leaves on the CPU: the op index, its op code and, for a composite, its name. |
 | `LITERT_AMD_DISPATCH_ASYNC` | `0` forces the synchronous invoke path. |
 | `LITERT_AMD_DISPATCH_HIP_BUFFERS` | `0` offers host memory only in the buffer requirements. |
 | `LITERT_AMD_DISPATCH_PROFILE` | `1` logs, at info level, one `[amd-prof]` line per invoke with the CPU time of each phase (see `dispatch/dispatch_api.cc`). |
 | `TMPDIR` | Directory for the temporary `.mxr` files MIGraphX needs. Android has no `/tmp`: set it to a writable directory (`/data/local/tmp` is tried when it is unset). |
+
+The flags that change the lowering (`FP16`, `FC_FP16`, `ATTN_FP16`, `INT4_GEMV`, `KV_INPLACE`, `SDPA_*`,
+`GDN`) take effect when the model is compiled: use a new compilation cache directory after changing one.
+
+The GPU code objects of the custom operators are not part of this repository. Configure CMake with
+`-DAMD_KERNEL_DIR=<dir>` to embed them from `amd_int4_gemv_hsaco.inc` and `amd_kv_ops_hsaco.inc`. Without
+them, or on a GPU they were not built for, those flags have no effect and the generic MIGraphX lowering is
+used.
 
 The plugin and the dispatch library log through LiteRT's logger (`LITERT_LOG`): errors at error level, the two
 diagnostics above at info level. Both take the host's minimum log severity from the LiteRT environment options

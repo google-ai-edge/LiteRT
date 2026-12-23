@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // libLiteRtCompilerPlugin_AMD.so: partitions a LiteRT model and compiles each
 // partition into a MIGraphX program (the AMD counterpart of the TensorRT engine
 // built by vendors/nvidia).
@@ -5,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -32,7 +47,7 @@
 
 struct LiteRtCompilerPluginT {
   const LiteRtCompilerContext* ctx = nullptr;
-  bool jit = false;  // `jit = true` in the "amd_options" TOML payload
+  bool jit = false;         // `jit = true` in the "amd_options" TOML payload
   std::string sdk_version;  // see BuildCompilerSdkVersion()
 };
 
@@ -269,25 +284,65 @@ class ModuleSink final : public amd::WeightSink {
     return true;
   }
 
+  const std::string& Keep(std::string bytes) override {
+    return kept_.emplace_back(std::move(bytes));
+  }
+
  private:
   amd::ModuleBuilder* module_;
+  std::deque<std::string> kept_;  // stable addresses
 };
 
 // The programs read and write device buffers that Dispatch owns (offload_copy
 // off), so the weights can stay resident and be shared.
 bool CompileProgram(const amd::mgx::Api& api, amd::mgx::Handle program,
                     const char* target) {
-  // Experimental: LITERT_AMD_FP16=1 runs the program's float ops in FP16
-  // (MIGraphX quantize_fp16, as ORT's migraphx_fp16_enable does).
-  if (const char* fp16 = amd::GetEnv("LITERT_AMD_FP16");
-      fp16 && fp16[0] == '1') {
-    if (!api.quantize_fp16) {
-      AMD_LOG("LITERT_AMD_FP16=1 but libmigraphx lacks migraphx_quantize_fp16");
-      return false;
-    }
-    if (api.quantize_fp16(program) != kSuccess) {
-      AMD_LOG("migraphx_quantize_fp16 failed");
-      return false;
+  // Experimental: LITERT_AMD_FP16=1 runs all float ops in FP16
+  // (migraphx_quantize_fp16); LITERT_AMD_FP16=dot,convolution quantizes only
+  // the listed MIGraphX ops (migraphx_quantize_fp16_with_op_names), keeping
+  // sensitive ops like RMSNorm/softmax/GDN in FP32.
+  if (const char* fp16 = amd::GetEnv("LITERT_AMD_FP16"); fp16 && fp16[0]) {
+    if (std::string_view(fp16) == "1") {
+      if (!api.quantize_fp16) {
+        AMD_LOG(
+            "LITERT_AMD_FP16=1 but libmigraphx lacks migraphx_quantize_fp16");
+        return false;
+      }
+      if (api.quantize_fp16(program) != kSuccess) {
+        AMD_LOG("migraphx_quantize_fp16 failed");
+        return false;
+      }
+    } else if (std::string_view(fp16) != "0") {
+      if (!api.quantize_op_names_create || !api.quantize_op_names_destroy ||
+          !api.quantize_op_names_add || !api.quantize_fp16_with_op_names) {
+        AMD_LOG(
+            "LITERT_AMD_FP16=%s but libmigraphx lacks "
+            "migraphx_quantize_fp16_with_op_names",
+            fp16);
+        return false;
+      }
+      Owned op_names(api.quantize_op_names_destroy);
+      if (api.quantize_op_names_create(op_names.out()) != kSuccess) {
+        AMD_LOG("migraphx_quantize_op_names_create failed");
+        return false;
+      }
+      std::string_view rest(fp16);
+      while (!rest.empty()) {
+        size_t comma = rest.find(',');
+        std::string op(rest.substr(0, comma));
+        if (!op.empty() &&
+            api.quantize_op_names_add(op_names.get(), op.c_str()) != kSuccess) {
+          AMD_LOG("migraphx_quantize_op_names_add(%s) failed", op.c_str());
+          return false;
+        }
+        if (comma == std::string_view::npos) break;
+        rest.remove_prefix(comma + 1);
+      }
+      if (api.quantize_fp16_with_op_names(program, op_names.get()) !=
+          kSuccess) {
+        AMD_LOG("migraphx_quantize_fp16_with_op_names(%s) failed", fp16);
+        return false;
+      }
     }
   }
   Owned mgx_target(api.target_destroy);
@@ -316,6 +371,8 @@ LiteRtStatus LiteRtCompilerPluginCompile(
         ctx->get_num_model_subgraphs(partitions, &num_subgraphs));
     auto result = std::make_unique<LiteRtCompiledResultT>();
     result->api = api;
+    amd::SetLoweringTargetGpu(target != nullptr &&
+                              std::strcmp(target, "gpu") == 0);
     amd::ModuleBuilder module;
     ModuleSink sink(&module);
     for (LiteRtParamIndex i = 0; i < num_subgraphs; ++i) {

@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #ifndef LITERT_VENDORS_AMD_MIGRAPHX_API_H_
 #define LITERT_VENDORS_AMD_MIGRAPHX_API_H_
 
@@ -78,9 +92,31 @@ struct TypeMap {
   X(load, (Handle*, const char*, Handle))
 
 // Entry points the library may lack; their members stay nullptr when it does.
-#define AMD_MGX_OPTIONAL_API(X)                                      \
-  X(program_run_async, (Handle*, Handle, Handle, void*, const char*)) \
-  X(quantize_fp16, (Handle))  // program -> FP16 compute, all float ops
+#define AMD_MGX_OPTIONAL_API(X)                                                \
+  X(program_run_async, (Handle*, Handle, Handle, void*, const char*))          \
+  X(quantize_fp16, (Handle)) /* program -> FP16 compute, all ops */            \
+  X(quantize_op_names_create, (Handle*))                                       \
+  X(quantize_op_names_destroy, (Handle))                                       \
+  X(quantize_op_names_add, (Handle, const char*))                              \
+  X(quantize_fp16_with_op_names, (Handle, Handle))                             \
+  /* Experimental custom operators (amd_int4_gemv). Callback parameters are */ \
+  /* passed as void*; see amd_int4_gemv_op.cc for the real signatures. */      \
+  X(experimental_custom_op_create,                                             \
+    (Handle*, void*, void*, void*, const char*, const char*))                  \
+  X(experimental_custom_op_destroy, (Handle))                                  \
+  X(experimental_custom_op_set_compute, (Handle, void*))                       \
+  X(experimental_custom_op_set_compute_shape, (Handle, void*))                 \
+  X(experimental_custom_op_set_output_alias, (Handle, void*))                  \
+  X(experimental_custom_op_set_runs_on_offload_target, (Handle, void*))        \
+  X(experimental_custom_op_register, (Handle))                                 \
+  X(context_get_queue, (void**, Handle))                                       \
+  X(argument_assign_to, (Handle, CHandle))                                     \
+  X(shape_assign_to, (Handle, CHandle))                                        \
+  X(shape_lengths, (const size_t**, size_t*, CHandle))                         \
+  X(shape_strides, (const size_t**, size_t*, CHandle))                         \
+  X(shape_type, (int*, CHandle))                                               \
+  X(module_add_allocation, (Handle*, Handle, CHandle))                         \
+  X(shape_create_with_strides, (Handle*, int, size_t*, size_t, size_t*, size_t))
 
 // Each member `name` is the C function `migraphx_<name>`; all return
 // migraphx_status.
@@ -156,6 +192,9 @@ bool ToMigraphxType(const Api& api, LiteRtElementType type, int* out);
 bool ToMigraphxTypeIndex(const Api& api, LiteRtElementType type, int* out);
 
 // Packed (standard strides) shape for a statically shaped LiteRT tensor.
+bool MakeShapeStrided(const Api& api, LiteRtElementType type,
+                      const int32_t* dims, const int64_t* strides, int rank,
+                      Owned* shape);
 bool MakeShape(const Api& api, LiteRtElementType type, const int32_t* dims,
                int rank, Owned* shape);
 

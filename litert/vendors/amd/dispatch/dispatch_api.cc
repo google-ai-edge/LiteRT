@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // libLiteRtDispatch_AMD.so: runs MIGraphX programs produced by
 // libLiteRtCompilerPlugin_AMD.so. Mirrors the TensorRT-based vendors/nvidia
 // dispatch: the plugin builds and compiles the engine, this library loads it
@@ -34,6 +48,8 @@
 #include "litert/vendors/amd/amd_buffer_type.h"
 #include "litert/vendors/amd/amd_bytecode.h"
 #include "litert/vendors/amd/amd_common.h"
+#include "litert/vendors/amd/amd_int4_gemv_op.h"
+#include "litert/vendors/amd/amd_kv_ops.h"
 #include "litert/vendors/amd/migraphx_api.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
@@ -90,6 +106,16 @@ class Device {
     return false;
   }
   virtual bool SyncStream(void*) { return false; }
+
+  // Stream capture: the work queued on `stream` between BeginCapture and
+  // EndCapture is recorded, not run; EndCapture instantiates it as an
+  // executable graph (*exec) that LaunchGraph runs on a stream. False from
+  // GraphsAvailable when the HIP runtime lacks the entry points.
+  virtual bool GraphsAvailable() const { return false; }
+  virtual bool BeginCapture(void*) { return false; }
+  virtual bool EndCapture(void*, void**) { return false; }
+  virtual bool LaunchGraph(void*, void*) { return false; }
+  virtual void DestroyGraph(void*) {}
 };
 
 class HostDevice final : public Device {
@@ -159,7 +185,42 @@ class HipDevice final : public Device {
         reinterpret_cast<MemcpyAsyncFn>(optional("hipMemcpyAsync"));
     d->stream_sync_ =
         reinterpret_cast<FreeFn>(optional("hipStreamSynchronize"));
+    d->begin_capture_ =
+        reinterpret_cast<BeginCaptureFn>(optional("hipStreamBeginCapture"));
+    d->end_capture_ =
+        reinterpret_cast<EndCaptureFn>(optional("hipStreamEndCapture"));
+    d->graph_instantiate_ = reinterpret_cast<GraphInstantiateFn>(
+        optional("hipGraphInstantiateWithFlags"));
+    d->graph_launch_ =
+        reinterpret_cast<GraphLaunchFn>(optional("hipGraphLaunch"));
+    d->graph_destroy_ = reinterpret_cast<FreeFn>(optional("hipGraphDestroy"));
+    d->graph_exec_destroy_ =
+        reinterpret_cast<FreeFn>(optional("hipGraphExecDestroy"));
     return d;
+  }
+
+  bool GraphsAvailable() const override {
+    return begin_capture_ && end_capture_ && graph_instantiate_ &&
+           graph_launch_ && graph_destroy_ && graph_exec_destroy_;
+  }
+  // hipStreamCaptureModeRelaxed: allocations during the capture are allowed.
+  bool BeginCapture(void* stream) override {
+    return begin_capture_(stream, kCaptureModeRelaxed) == 0;
+  }
+  bool EndCapture(void* stream, void** exec) override {
+    *exec = nullptr;
+    void* graph = nullptr;
+    // Always ends the capture, so the stream is usable again on failure.
+    if (end_capture_(stream, &graph) != 0 || !graph) return false;
+    const bool ok = graph_instantiate_(exec, graph, 0) == 0 && *exec;
+    graph_destroy_(graph);
+    return ok;
+  }
+  bool LaunchGraph(void* exec, void* stream) override {
+    return graph_launch_(exec, stream) == 0;
+  }
+  void DestroyGraph(void* exec) override {
+    if (exec) graph_exec_destroy_(exec);
   }
 
   bool IsHip() const override { return true; }
@@ -222,7 +283,18 @@ class HipDevice final : public Device {
   using StreamCreateFlagsFn = int (*)(void**, unsigned);
   using StreamCreateFn = int (*)(void**);
   using MemcpyAsyncFn = int (*)(void*, const void*, size_t, int, void*);
+  using BeginCaptureFn = int (*)(void*, int);
+  using EndCaptureFn = int (*)(void*, void**);
+  using GraphInstantiateFn = int (*)(void**, void*, unsigned long long);
+  using GraphLaunchFn = int (*)(void*, void*);
   static constexpr unsigned kStreamNonBlocking = 1;  // hipStreamNonBlocking
+  static constexpr int kCaptureModeRelaxed = 2;  // hipStreamCaptureModeRelaxed
+  BeginCaptureFn begin_capture_ = nullptr;
+  EndCaptureFn end_capture_ = nullptr;
+  GraphInstantiateFn graph_instantiate_ = nullptr;
+  GraphLaunchFn graph_launch_ = nullptr;
+  FreeFn graph_destroy_ = nullptr;
+  FreeFn graph_exec_destroy_ = nullptr;
   MallocFn malloc_ = nullptr;
   FreeFn free_ = nullptr;
   MemcpyFn memcpy_ = nullptr;
@@ -345,6 +417,9 @@ struct LiteRtDispatchInvocationContextT {
   // The output parameter each output is written to, learnt from the results of
   // the first run; -1 when it is none of them.
   std::vector<int> output_param_of;
+  // The input an output aliases (a KV cache the program updates in place), or
+  // -1. Also learnt from the first run.
+  std::vector<int> output_input_of;
   bool outputs_mapped = false;
   std::vector<size_t> output_bytes;
   void* stream = nullptr;  // non-blocking HIP stream of the asynchronous path;
@@ -354,6 +429,10 @@ struct LiteRtDispatchInvocationContextT {
   int num_outputs = 0;
   std::vector<LiteRtTensorBufferHandle> inputs;
   std::vector<LiteRtTensorBufferHandle> outputs;
+  // LITERT_AMD_HIP_GRAPH=1: the program run, captured once per set of bound
+  // buffer addresses (the KV caches alternate between two sets) and replayed.
+  std::map<std::vector<void*>, void*> graphs;
+  bool graph_failed = false;
 
   ~LiteRtDispatchInvocationContextT() {
     if (!device) return;
@@ -361,6 +440,7 @@ struct LiteRtDispatchInvocationContextT {
       device->SyncStream(stream);
       device->DestroyStream(stream);
     }
+    for (auto& g : graphs) device->DestroyGraph(g.second);
     for (auto* group : {&input_params, &output_params}) {
       for (Param& p : *group) {
         if (p.staging) device->Free(p.staging);
@@ -939,6 +1019,7 @@ LiteRtStatus BindProgram(LiteRtDispatchInvocationContextT& inv,
     inv.output_bytes.push_back(bytes);
   }
   inv.output_param_of.assign(n_outputs, -1);
+  inv.output_input_of.assign(n_outputs, -1);
 
   // The asynchronous path needs a stream and migraphx_program_run_async;
   // LITERT_AMD_DISPATCH_ASYNC=0 keeps the synchronous one.
@@ -1020,6 +1101,20 @@ LiteRtStatus AmdInvocationContextCreate(const LiteRtRuntimeContext* rc,
       return kLiteRtStatusErrorUnsupported;
     }
 
+    // Load the custom operators' kernels now: it is not possible during a HIP
+    // graph capture.
+    if (target == "gpu") {
+      std::string error;
+      if ((amd::mgx::Int4GemvOpAvailable() &&
+           !amd::mgx::PrepareInt4GemvKernels(*api, &error)) ||
+          (amd::mgx::KvOpsAvailable() &&
+           !amd::mgx::PrepareKvOpsKernels(*api, &error))) {
+        LITERT_LOG(LITERT_WARNING,
+                   "[amd-litert] the custom operators cannot run on this GPU: "
+                   "%s",
+                   error.c_str());
+      }
+    }
     if (LiteRtStatus s = BindProgram(*inv, target, *module, weight_ids);
         s != kLiteRtStatusOk)
       return s;
@@ -1097,6 +1192,10 @@ LiteRtStatus LookupBuffer(const LiteRtDispatchInvocationContextT& inv,
 // copy.
 bool ProfileEnabled() {
   static const bool on = EnvFlag("LITERT_AMD_DISPATCH_PROFILE", false);
+  return on;
+}
+bool GraphEnabled() {
+  static const bool on = EnvFlag("LITERT_AMD_HIP_GRAPH", false);
   return on;
 }
 using Clock = std::chrono::steady_clock;
@@ -1225,7 +1324,60 @@ LiteRtStatus RunProgram(LiteRtDispatchInvocationContextT& inv) {
   const auto t1 = Clock::now();
   Owned results(api.arguments_destroy);
   auto t2 = t1;
-  {
+  // HIP graph replay (LITERT_AMD_HIP_GRAPH=1): once the outputs are mapped to
+  // output parameters, the run is captured per set of bound addresses and
+  // later runs launch the recorded graph. A failed capture turns the feature
+  // off for this context and the run goes on as usual.
+  bool replayed = false;
+  if (stream && inv.outputs_mapped && !inv.graph_failed && GraphEnabled() &&
+      dev.GraphsAvailable()) {
+    bool mapped = true;
+    for (size_t j = 0; j < n_out; ++j) {
+      const int k = inv.output_param_of[j];
+      if ((k < 0 || static_cast<size_t>(k) >= inv.output_params.size()) &&
+          inv.output_input_of[j] < 0)
+        mapped = false;
+    }
+    if (mapped) {
+      std::vector<void*> key;
+      for (const Param& p : inv.input_params) key.push_back(p.bound);
+      for (const Param& p : inv.output_params) key.push_back(p.bound);
+      std::unique_lock<std::mutex> lock;
+      if (inv.run_mutex) lock = std::unique_lock<std::mutex>(*inv.run_mutex);
+      auto it = inv.graphs.find(key);
+      if (it == inv.graphs.end()) {
+        Owned captured(api.arguments_destroy);
+        void* exec = nullptr;
+        const bool begun = dev.BeginCapture(stream);
+        const int status = begun ? api.program_run_async(
+                                       captured.out(), inv.program,
+                                       inv.params.get(), stream, "ihipStream_t")
+                                 : -1;
+        const bool ended = begun && dev.EndCapture(stream, &exec);
+        if (status == kSuccess && ended && exec) {
+          it = inv.graphs.emplace(key, exec).first;
+          AMD_LOG("captured the HIP graph of ctx %d (%zu so far)", inv.prof_id,
+                  inv.graphs.size());
+        } else {
+          if (exec) dev.DestroyGraph(exec);
+          inv.graph_failed = true;
+          AMD_LOG(
+              "HIP graph capture failed (begin=%d status=%d end=%d); "
+              "running without graphs",
+              begun ? 1 : 0, status, ended ? 1 : 0);
+        }
+      }
+      if (it != inv.graphs.end()) {
+        if (!dev.LaunchGraph(it->second, stream)) {
+          AMD_LOG("hipGraphLaunch failed");
+          return kLiteRtStatusErrorRuntimeFailure;
+        }
+        replayed = true;
+        t2 = Clock::now();
+      }
+    }
+  }
+  if (!replayed) {
     std::unique_lock<std::mutex> lock;
     if (inv.run_mutex) lock = std::unique_lock<std::mutex>(*inv.run_mutex);
     const int status =
@@ -1243,21 +1395,33 @@ LiteRtStatus RunProgram(LiteRtDispatchInvocationContextT& inv) {
   auto t3 = Clock::now();
 
   size_t n_results = 0;
-  if (api.arguments_size(&n_results, results.get()) != kSuccess ||
-      n_results != n_out) {
+  if (!replayed && (api.arguments_size(&n_results, results.get()) != kSuccess ||
+                    n_results != n_out)) {
     return kLiteRtStatusErrorRuntimeFailure;
   }
   for (size_t j = 0; j < n_out; ++j) {
     amd::mgx::CHandle arg = nullptr;
     char* src = nullptr;
-    if (api.arguments_get(&arg, results.get(), j) != kSuccess ||
-        api.argument_buffer(&src, arg) != kSuccess) {
+    if (replayed) {
+      // The results of a replay are the bound output parameters, or the input
+      // an output aliases.
+      const int k = inv.output_param_of[j];
+      src = static_cast<char*>(
+          k >= 0 ? inv.output_params[static_cast<size_t>(k)].bound
+                 : inv.input_params[static_cast<size_t>(inv.output_input_of[j])]
+                       .bound);
+    } else if (api.arguments_get(&arg, results.get(), j) != kSuccess ||
+               api.argument_buffer(&src, arg) != kSuccess) {
       return kLiteRtStatusErrorRuntimeFailure;
     }
     if (!inv.outputs_mapped) {
       for (size_t k = 0; k < inv.output_params.size(); ++k) {
         if (inv.output_params[k].bound == src)
           inv.output_param_of[j] = static_cast<int>(k);
+      }
+      for (size_t i = 0; i < inv.input_params.size(); ++i) {
+        if (inv.input_params[i].bound == src)
+          inv.output_input_of[j] = static_cast<int>(i);
       }
     }
     const size_t bytes = inv.output_bytes[j];

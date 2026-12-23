@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // In-process stand-in for libmigraphx_c so the backend can be exercised without
 // ROCm. It implements only the C API subset used by the AMD vendor backend,
 // with fp32 reference execution. "ref" compiles everywhere; "gpu" fails with
@@ -757,13 +771,15 @@ bool InferShape(const std::string& op, const Attrs& a,
     out->type = static_cast<int>((*t)[0]) + kTypeBool;
     return true;
   }
-  if ((op == "quantizelinear" || op == "dequantizelinear") && n == 3) {
-    if (in[1]->lens != lens || in[2]->lens != lens) return false;
+  // The zero point of dequantizelinear is optional.
+  if ((op == "quantizelinear" && n == 3) ||
+      (op == "dequantizelinear" && (n == 2 || n == 3))) {
+    if (in[1]->lens != lens || (n == 3 && in[2]->lens != lens)) return false;
     if (op == "quantizelinear") {
       if (in[1]->type != in[0]->type) return false;
       out->type = in[2]->type;
     } else {
-      if (in[2]->type != in[0]->type) return false;
+      if (n == 3 && in[2]->type != in[0]->type) return false;
       out->type = in[1]->type;
     }
     return true;
@@ -1033,7 +1049,8 @@ void EvalOp(const std::string& op, const Attrs& a,
     }
   } else if (op == "dequantizelinear") {
     for (size_t k = 0; k < n_out; ++k) {
-      (*out)[k] = Representable(os.type, (x[k] - (*iv[2])[k]) * (*iv[1])[k]);
+      const auto zero = iv.size() > 2 ? (*iv[2])[k] : 0;
+      (*out)[k] = Representable(os.type, (x[k] - zero) * (*iv[1])[k]);
     }
   } else if (op == "unpack_int4") {
     // Two values per byte along `axis`, the low nibble first; int8 nibbles are

@@ -1,3 +1,17 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "litert/vendors/amd/migraphx_api.h"
 
 #include <dlfcn.h>
@@ -10,6 +24,8 @@
 #include <vector>
 
 #include "litert/vendors/amd/amd_common.h"
+#include "litert/vendors/amd/amd_int4_gemv_op.h"
+#include "litert/vendors/amd/amd_kv_ops.h"
 
 namespace amd::mgx {
 namespace {
@@ -112,6 +128,13 @@ Loaded Load() {
 
 Loaded& Holder() {
   static Loaded loaded = Load();
+  // Optional custom GPU operators (the registry keeps a pointer to the final,
+  // static Api); a library without the entry points just keeps the generic
+  // paths.
+  static const bool registered = loaded.ok && RegisterInt4GemvOp(loaded.api);
+  static const bool kv_registered = loaded.ok && RegisterKvOps(loaded.api);
+  (void)kv_registered;
+  (void)registered;
   return loaded;
 }
 
@@ -248,6 +271,25 @@ bool MakeShape(const Api& api, LiteRtElementType type, const int32_t* dims,
   }
   return api.shape_create(shape->out(), mgx_type, lengths,
                           static_cast<size_t>(rank)) == kSuccess;
+}
+
+bool MakeShapeStrided(const Api& api, LiteRtElementType type,
+                      const int32_t* dims, const int64_t* strides, int rank,
+                      Owned* shape) {
+  int mgx_type = 0;
+  if (!api.shape_create_with_strides || !ToMigraphxType(api, type, &mgx_type) ||
+      rank < 1 || rank > LITERT_TENSOR_MAX_RANK) {
+    return false;
+  }
+  size_t lengths[LITERT_TENSOR_MAX_RANK], st[LITERT_TENSOR_MAX_RANK];
+  for (int i = 0; i < rank; ++i) {
+    if (dims[i] < 0 || strides[i] < 0) return false;
+    lengths[i] = static_cast<size_t>(dims[i]);
+    st[i] = static_cast<size_t>(strides[i]);
+  }
+  return api.shape_create_with_strides(shape->out(), mgx_type, lengths,
+                                       static_cast<size_t>(rank), st,
+                                       static_cast<size_t>(rank)) == kSuccess;
 }
 
 bool SaveProgram(const Api& api, Handle program, std::string* blob) {

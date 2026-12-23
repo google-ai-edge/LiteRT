@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 cmake_minimum_required(VERSION 3.20)
 
 # Builds libLiteRtDispatch_AMD.so and libLiteRtCompilerPlugin_AMD.so. MIGraphX is loaded with dlopen,
@@ -41,8 +55,21 @@ function(_amd_set_out_dir target)
     LIBRARY_OUTPUT_DIRECTORY "${AMD_OUT_DIR}")
 endfunction()
 
-add_library(litert_amd_hal STATIC migraphx_api.cc amd_bytecode.cc)
+add_library(litert_amd_hal STATIC migraphx_api.cc amd_bytecode.cc amd_custom_op_util.cc amd_int4_gemv_op.cc amd_kv_ops.cc)
 target_include_directories(litert_amd_hal PUBLIC ${AMD_INCLUDES})
+# Optional GPU code objects of the custom operators (LITERT_AMD_INT4_GEMV and the other opt-in flags in
+# README.md). They are not in this repository; without them the generic MIGraphX lowering is used.
+set(AMD_KERNEL_DIR "" CACHE PATH
+  "Directory with amd_int4_gemv_hsaco.inc and amd_kv_ops_hsaco.inc (optional)")
+if(AMD_KERNEL_DIR)
+  foreach(_inc IN ITEMS amd_int4_gemv_hsaco.inc amd_kv_ops_hsaco.inc)
+    if(NOT EXISTS "${AMD_KERNEL_DIR}/${_inc}")
+      message(FATAL_ERROR "AMD_KERNEL_DIR is set but ${AMD_KERNEL_DIR}/${_inc} does not exist")
+    endif()
+  endforeach()
+  target_include_directories(litert_amd_hal PRIVATE "${AMD_KERNEL_DIR}")
+  target_compile_definitions(litert_amd_hal PRIVATE AMD_HAS_CUSTOM_KERNELS)
+endif()
 target_link_libraries(litert_amd_hal PUBLIC ${AMD_ABSL_LIBS} ${CMAKE_DL_LIBS})
 target_compile_options(litert_amd_hal PRIVATE ${AMD_WARNINGS})
 set_target_properties(litert_amd_hal PROPERTIES

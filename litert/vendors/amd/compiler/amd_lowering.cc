@@ -1,19 +1,39 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "litert/vendors/amd/compiler/amd_lowering.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/vendors/amd/amd_common.h"
+#include "litert/vendors/amd/amd_int4_gemv_op.h"
+#include "litert/vendors/amd/amd_kv_ops.h"
 
 namespace amd {
 namespace {
@@ -3845,6 +3865,14 @@ bool ResolveCompute(Plan* p) {
                                  p->type == kLiteRtElementTypeFloat64)) {
       p->compute = kLiteRtElementTypeFloat32;
     }
+    static const bool attn_fp16 = [] {
+      const char* e = std::getenv("LITERT_AMD_ATTN_FP16");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (attn_fp16 && p->kind == Kind::kBatchMatmul &&
+        p->type == kLiteRtElementTypeFloat32) {
+      p->compute = kLiteRtElementTypeFloat16;
+    }
     return true;
   }
   if (!QuantAware(p->kind)) return false;
@@ -3874,6 +3902,18 @@ bool ResolveCompute(Plan* p) {
                                  p->type == kLiteRtElementTypeFloat16)) {
     p->compute = p->type;
   }
+  // LITERT_AMD_FC_FP16=1: hybrid (quantized weight) FULLY_CONNECTED runs in
+  // fp16 -- activations converted, weights dequantized to fp16, results
+  // converted back -- while every other op keeps its own type.
+  static const bool fc_fp16 = [] {
+    const char* e = std::getenv("LITERT_AMD_FC_FP16");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  if (fc_fp16 && p->kind == Kind::kFullyConnected &&
+      p->compute == kLiteRtElementTypeFloat32 && !p->out_q[0].present() &&
+      p->type == kLiteRtElementTypeFloat32) {
+    p->compute = kLiteRtElementTypeFloat16;
+  }
   return true;
 }
 
@@ -3888,6 +3928,10 @@ bool MakeTypedPlan(const LiteRtCompilerContext* ctx, LiteRtOp op, Plan* p) {
           : MakePlan(ctx, op, p);
   return ok && ResolveCompute(p);
 }
+
+// Set by the plugin before lowering, on the lowering thread: the program will
+// be compiled for MIGraphX's gpu target.
+thread_local bool g_gemv_target_gpu = false;
 
 // Instruction handles are owned here and released with the builder.
 class Builder {
@@ -3907,7 +3951,33 @@ class Builder {
       return false;
     }
     values_[tensor] = Remember(std::move(ins));
+    params_.insert(tensor);
     return true;
+  }
+
+  // The custom attention, KV cache and GDN operators exist and their kernels
+  // load on this GPU. Otherwise the generic lowering is used, instead of a
+  // program that compiles and then fails at run time.
+  bool KvOpsUsable() const {
+    return g_gemv_target_gpu && mgx::KvOpsAvailable() &&
+           mgx::PrepareKvOpsKernels(api_);
+  }
+
+  // LITERT_AMD_KV_INPLACE=1: odml.cache_update writes the new entries into the
+  // cache it is given (amd_kv_update) instead of producing a full copy. The
+  // program then modifies its cache inputs, so the caller should bind the same
+  // buffer as input and output. Only for a cache that is a subgraph input with
+  // no other reader.
+  bool KvInplaceEligible(LiteRtTensor cache) const {
+    static const bool on = [] {
+      const char* e = std::getenv("LITERT_AMD_KV_INPLACE");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    LiteRtParamIndex uses = 0;
+    return on && KvOpsUsable() && params_.count(cache) != 0 &&
+           overrides_.count(cache) == 0 &&
+           ctx_->get_num_tensor_uses(cache, &uses) == kLiteRtStatusOk &&
+           uses == 1;
   }
 
   // Resolves an op input: an earlier result, or a constant emitted as a
@@ -3957,21 +4027,60 @@ class Builder {
   bool ResolvePacked(LiteRtTensor tensor, LiteRtRankedTensorType type,
                      const void* data, size_t size, CHandle* out) {
     const uint32_t last = type.layout.rank - 1;
-    type.element_type = type.element_type == kLiteRtElementTypeInt4
-                            ? kLiteRtElementTypeInt8
-                            : kLiteRtElementTypeUInt8;
-    type.layout.dimensions[last] /= 2;
     CHandle packed = nullptr;
-    if (!sink_ || size < kSharedWeightBytes ||
-        !SharedWeight(type, data, size, &packed)) {
-      packed = Literal(type.element_type, DimsOf(type),
-                       static_cast<const char*>(data));
-    }
+    if (!PackedLiteral(type, data, size, &packed)) return false;
     CHandle y =
         Emit("unpack_int4", "{axis: " + std::to_string(last) + "}", {packed});
     if (!y) return false;
     *out = values_[tensor] = y;
     return true;
+  }
+
+  // The packed bytes of an int4 or uint4 constant as an int8 or uint8 literal
+  // (two values per byte along the last axis).
+  bool PackedLiteral(LiteRtRankedTensorType type, const void* data, size_t size,
+                     CHandle* packed) {
+    const uint32_t last = type.layout.rank - 1;
+    type.element_type = type.element_type == kLiteRtElementTypeInt4
+                            ? kLiteRtElementTypeInt8
+                            : kLiteRtElementTypeUInt8;
+    type.layout.dimensions[last] /= 2;
+    *packed = nullptr;
+    if (!sink_ || size < kSharedWeightBytes ||
+        !SharedWeight(type, data, size, packed)) {
+      *packed = Literal(type.element_type, DimsOf(type),
+                        static_cast<const char*>(data));
+    }
+    return *packed != nullptr;
+  }
+
+  // Gathers the rows `ids` of a packed int4 constant table first and unpacks
+  // only those rows, so the whole table is never widened. Returns false, with
+  // nothing emitted, when the table is not such a constant or was already
+  // resolved; the caller then uses the general path.
+  bool GatherPackedRows(LiteRtTensor tensor, CHandle ids, int64_t ids_rank,
+                        CHandle* rows) {
+    if (overrides_.count(tensor) || values_.count(tensor)) return false;
+    LiteRtRankedTensorType type;
+    if (!ValueTensor(ctx_, tensor, &type) || !IsSubByteType(type.element_type))
+      return false;
+    size_t expected = 0;
+    if (!PackedByteSize(type, &expected)) return false;
+    LiteRtWeights weights = nullptr;
+    const void* data = nullptr;
+    size_t size = 0;
+    if (ctx_->get_tensor_weights(tensor, &weights) != kLiteRtStatusOk ||
+        ctx_->get_weights_bytes(weights, &data, &size) != kLiteRtStatusOk ||
+        !data || size != expected) {
+      return false;
+    }
+    CHandle packed = nullptr;
+    if (!PackedLiteral(type, data, size, &packed)) return false;
+    CHandle gathered = Emit("gather", "{axis: 0}", {packed, ids});
+    if (!gathered) return false;
+    *rows = Emit("unpack_int4", "{axis: " + std::to_string(ids_rank) + "}",
+                 {gathered});
+    return *rows != nullptr;
   }
 
   bool AddReturn(const std::vector<LiteRtTensor>& outputs) {
@@ -3993,14 +4102,16 @@ class Builder {
   // without changing `y`: the comparison against a huge constant is true for
   // every value a model actually stores.
   CHandle Anchor(CHandle y, const Dims& dims, CHandle extra,
-                 const Dims& extra_dims) {
+                 const Dims& extra_dims,
+                 LiteRtElementType y_type = kLiteRtElementTypeFloat32) {
     constexpr LiteRtElementType f32 = kLiteRtElementTypeFloat32;
     CHandle flat = Reshape(Convert(extra, f32),
                            {static_cast<int64_t>(Elements(extra_dims))});
     CHandle sum = Emit("reduce_sum", "{axes: [0]}", {flat});
     CHandle cond = AsBool(Emit(
         "less", "", {Broadcast(sum, {1}, dims), Constant(1e30, f32, dims)}));
-    return Emit("where", "", {cond, y, Broadcast(sum, {1}, dims)});
+    CHandle alt = Cast(sum, f32, y_type);
+    return Emit("where", "", {cond, y, Broadcast(alt, {1}, dims)});
   }
 
   // TFLite dynamic_update_slice along one axis: start[axis] is clamped so the
@@ -4134,20 +4245,132 @@ class Builder {
         for (size_t i = 0; i < dims.size(); ++i) {
           if (dims[i] != cache[i]) axis = static_cast<int64_t>(i);
         }
+        const LiteRtElementType ct = p.in_types[key ? 3 : 4];
+        if (axis >= 0 && ct == p.out_types[key ? 0 : 1] &&
+            (ct == kLiteRtElementTypeFloat16 || ct == f32) &&
+            KvInplaceEligible(p.inputs[key ? 3 : 4])) {
+          CHandle start =
+              Emit("contiguous", "",
+                   {Emit("slice",
+                         "{axes: [0], starts: [" + std::to_string(axis) +
+                             "], ends: [" + std::to_string(axis + 1) + "]}",
+                         {key ? in[5] : in[6]})});
+          return Emit(
+              mgx::kKvUpdateOpName, "",
+              {key ? in[3] : in[4], Emit("contiguous", "", {upd}), start});
+        }
         return ScatterAxis(key ? in[3] : in[4], cache, upd, dims,
                            key ? in[5] : in[6], axis);
       };
-      CHandle k = laid(true, in[0], p.in[0], p.ts[2], p.ts[0]);
+      const LiteRtElementType k_type =
+          p.in_types[0] == p.in_types[3] && p.in_types[3] == p.out_types[0]
+              ? p.in_types[0]
+              : f32;
+      CHandle k = laid(true, Anchor(in[0], p.in[0], in[2], p.in[2], k_type),
+                       p.in[0], p.ts[2], p.ts[0]);
       CHandle v = laid(false, in[1], p.in[1], p.ts[3], p.ts[1]);
-      return {Anchor(k, p.outs[0], in[2], p.in[2]), v};
+      return {k, v};
     }
     if (n == "odml.sdpa_transposed") {
+      constexpr LiteRtElementType f16 = kLiteRtElementTypeFloat16;
+      const bool kv_fp16 = p.in_types[1] == f16 && p.in_types[2] == f16;
+      static const bool attn_fp16 = [] {
+        const char* e = std::getenv("LITERT_AMD_ATTN_FP16");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+      }();
+      auto sdpa_dot = [&](CHandle a, CHandle b) {
+        if (!attn_fp16) return Emit("dot", "", {a, b});
+        return Convert(Emit("dot", "", {Convert(a, f16), Convert(b, f16)}),
+                       f32);
+      };
       const int64_t b = p.in[0][0], hq = p.heads, hkv = p.kv_heads,
                     t = p.in[0][2], d = p.head_dim, s = p.in[1][2];
       const int64_t packed = (hq / hkv) * t;
       const Dims qdims = {b, hkv, packed, d}, logits = {b, hkv, packed, s};
-      CHandle scores = Emit(
-          "dot", "", {Reshape(in[0], qdims), Transpose(in[1], {0, 1, 3, 2})});
+      CHandle q_in = in[0];
+      if (kv_fp16 && in.size() >= 5) {
+        const LiteRtElementType qt = p.in_types[0] == f16 ? f16 : f32;
+        q_in = Anchor(q_in, p.in[0], in[4], p.in[4], qt);
+      }
+      static const bool sdpa_decode_on = [] {
+        const char* e = std::getenv("LITERT_AMD_SDPA_DECODE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+      }();
+      if (sdpa_decode_on && KvOpsUsable() && kv_fp16 && b == 1 && t == 1 &&
+          hq / hkv <= 8 && d <= 256 &&
+          p.in_types[3] == kLiteRtElementTypeBool &&
+          p.in[3] == Dims{1, 1, 1, s} &&
+          (p.out_types[0] == f16 || p.out_types[0] == f32)) {
+        CHandle q_f32 = p.in_types[0] == f16 ? Convert(q_in, f32) : q_in;
+        const int64_t num_blocks =
+            (s + mgx::kSdpaDecodeBlockSlots - 1) / mgx::kSdpaDecodeBlockSlots;
+        const int64_t sc_len = hq * num_blocks * (d + 2);
+        static std::atomic<int64_t> sdpa_alloc_serial{0};
+        const int64_t s1 = sdpa_alloc_serial.fetch_add(2);
+        const int32_t sc_dims[2] = {1, static_cast<int32_t>(sc_len)};
+        const int64_t sc_strides[2] = {sc_len + 1 + s1, 1};
+        const int32_t o_dims[4] = {1, static_cast<int32_t>(hq), 1,
+                                   static_cast<int32_t>(d)};
+        const int64_t o_strides[4] = {hq * d + 1 + s1 + 1, d, d, 1};
+        Owned sc_shape(api_.shape_destroy), sc_alloc(api_.instruction_destroy),
+            o_shape(api_.shape_destroy), o_alloc(api_.instruction_destroy);
+        if (q_f32 &&
+            mgx::MakeShapeStrided(api_, f32, sc_dims, sc_strides, 2,
+                                  &sc_shape) &&
+            api_.module_add_allocation(sc_alloc.out(), module_,
+                                       sc_shape.get()) == kSuccess &&
+            mgx::MakeShapeStrided(api_, p.out_types[0], o_dims, o_strides, 4,
+                                  &o_shape) &&
+            api_.module_add_allocation(o_alloc.out(), module_, o_shape.get()) ==
+                kSuccess) {
+          CHandle sc_h = Remember(std::move(sc_alloc));
+          CHandle o_h = Remember(std::move(o_alloc));
+          CHandle y = Emit(mgx::kSdpaDecodeOpName, "",
+                           {q_f32, in[1], in[2], in[3], sc_h, o_h});
+          if (y) return {y};
+        }
+      }
+      // LITERT_AMD_SDPA_PREFILL=1: multi-query (T > 1) attention that skips the
+      // 256-slot blocks no query of a tile can see, instead of scoring all S
+      // slots. Needs the bool mask [1, 1, T, S].
+      static const bool sdpa_prefill_on = [] {
+        const char* e = std::getenv("LITERT_AMD_SDPA_PREFILL");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+      }();
+      if (sdpa_prefill_on && KvOpsUsable() && kv_fp16 && b == 1 && t > 1 &&
+          d == 256 && s <= mgx::kSdpaPrefillMaxSlots && hq / hkv <= 8 &&
+          p.in_types[3] == kLiteRtElementTypeBool &&
+          p.in[3] == Dims{1, 1, t, s} &&
+          (p.out_types[0] == f16 || p.out_types[0] == f32)) {
+        CHandle q_f32 = p.in_types[0] == f16 ? Convert(q_in, f32) : q_in;
+        static std::atomic<int64_t> prefill_alloc_serial{0};
+        const int64_t s1 = prefill_alloc_serial.fetch_add(1);
+        const int32_t o_dims[4] = {1, static_cast<int32_t>(hq),
+                                   static_cast<int32_t>(t),
+                                   static_cast<int32_t>(d)};
+        const int64_t o_strides[4] = {hq * t * d + 1 + s1, t * d, d, 1};
+        Owned o_shape(api_.shape_destroy), o_alloc(api_.instruction_destroy);
+        if (q_f32 &&
+            mgx::MakeShapeStrided(api_, p.out_types[0], o_dims, o_strides, 4,
+                                  &o_shape) &&
+            api_.module_add_allocation(o_alloc.out(), module_, o_shape.get()) ==
+                kSuccess) {
+          CHandle o_h = Remember(std::move(o_alloc));
+          CHandle y = Emit(mgx::kSdpaPrefillOpName, "",
+                           {q_f32, in[1], in[2], in[3], o_h});
+          if (y) return {y};
+        }
+      }
+      CHandle scores =
+          kv_fp16
+              ? Convert(
+                    Emit("dot", "",
+                         {Reshape(
+                              Cast(q_in, p.in_types[0] == f16 ? f16 : f32, f16),
+                              qdims),
+                          Transpose(in[1], {0, 1, 3, 2})}),
+                    f32)
+              : sdpa_dot(Reshape(q_in, qdims), Transpose(in[1], {0, 1, 3, 2}));
       CHandle mask_in = in[3];
       Dims md = p.in[3];
       if (md[2] != 1 &&
@@ -4168,8 +4391,15 @@ class Builder {
                      {mask, scores, Constant(-10000.0, f32, logits)})
               : Emit("add", "", {scores, mask});
       CHandle probs = Emit("softmax", "{axis: 3}", {filled});
-      CHandle y = Reshape(
-          Emit("dot", "", {probs, Transpose(in[2], {0, 1, 3, 2})}), p.out);
+      if (kv_fp16) {
+        CHandle y_h =
+            Reshape(Emit("dot", "",
+                         {Convert(probs, f16), Transpose(in[2], {0, 1, 3, 2})}),
+                    p.out);
+        return {Cast(y_h, f16, p.out_types[0])};
+      }
+      CHandle y =
+          Reshape(sdpa_dot(probs, Transpose(in[2], {0, 1, 3, 2})), p.out);
       if (in.size() >= 5) y = Anchor(y, p.out, in[4], p.in[4]);
       return {y};
     }
@@ -4242,6 +4472,66 @@ class Builder {
     const int64_t key_dim = hk * dk, value_dim = h * dv;
     const Dims qdims = {b, seq, hk, dk}, vdims = {b, seq, h, dv},
                bnh = {b, seq, h};
+    // LITERT_AMD_GDN=1: the whole block as one custom kernel. Two results share
+    // one launch: the op returns `out`, and amd_after exposes the state buffer
+    // it also wrote.
+    static const bool gdn_on = [] {
+      const char* e = std::getenv("LITERT_AMD_GDN");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    bool gdn_f32 = true;
+    for (size_t i = 0; i < 6; ++i) gdn_f32 = gdn_f32 && p.in_types[i] == f32;
+    if (gdn_on && gdn_f32 && p.out_types[0] == f32 && p.out_types[1] == f32 &&
+        KvOpsUsable() && b == 1 && seq <= 256 && dk == 128 && dv == 128 &&
+        p.in[2] == Dims{h} && p.in[3] == Dims{h} && p.in[4] == Dims{dv}) {
+      static std::atomic<int64_t> gdn_alloc_serial{0};
+      auto alloc = [&](const std::vector<int32_t>& dims) -> CHandle {
+        std::vector<int64_t> strides(dims.size(), 1);
+        for (size_t i = dims.size() - 1; i > 0; --i)
+          strides[i - 1] = strides[i] * dims[i];
+        strides[0] += 1 + gdn_alloc_serial.fetch_add(
+                              1);  // unique, so that CSE keeps them apart
+        Owned shape(api_.shape_destroy), ins(api_.instruction_destroy);
+        if (!mgx::MakeShapeStrided(api_, f32, dims.data(), strides.data(),
+                                   static_cast<int>(dims.size()), &shape) ||
+            api_.module_add_allocation(ins.out(), module_, shape.get()) !=
+                kSuccess)
+          return nullptr;
+        return Remember(std::move(ins));
+      };
+      CHandle valid = nullptr;
+      if (p.has_valid_len) {
+        const Dims md = p.in[6].size() == 1
+                            ? (p.in[6][0] == seq ? Dims{1, seq} : Dims{b, 1})
+                            : p.in[6];
+        valid = Reshape(
+            Broadcast(p.in_types[6] == f32 ? in[6] : Convert(in[6], f32), md,
+                      {b, seq}),
+            {seq});
+      } else {
+        valid = Constant(1, f32, {seq});
+      }
+      CHandle cfg = Values(
+          f32, {3},
+          std::vector<double>{p.value, p.exponent, p.exclusive ? 1.0 : 0.0});
+      // The kernel reads the whole state before it writes it, so with
+      // LITERT_AMD_KV_INPLACE it updates a state input in place, like the KV
+      // caches.
+      CHandle s_out =
+          KvInplaceEligible(p.inputs[5])
+              ? in[5]
+              : alloc({1, static_cast<int32_t>(h), static_cast<int32_t>(dk),
+                       static_cast<int32_t>(dv)});
+      CHandle y_out = alloc(
+          {1, static_cast<int32_t>(seq), static_cast<int32_t>(value_dim)});
+      if (valid && cfg && s_out && y_out) {
+        CHandle y = Emit(mgx::kGatedDeltaOpName, "",
+                         {in[0], in[1], in[2], in[3], in[4], cfg, valid, in[5],
+                          s_out, y_out});
+        CHandle s = y ? Emit(mgx::kAfterOpName, "", {s_out, y}) : nullptr;
+        if (s) return {y, s};
+      }
+    }
     CHandle q = Reshape(Cut(in[0], 2, 0, key_dim), qdims);
     CHandle k = Reshape(Cut(in[0], 2, key_dim, 2 * key_dim), qdims);
     CHandle v =
@@ -4647,10 +4937,30 @@ class Builder {
         ys = GatedDelta(p, in);
         break;
       case Kind::kComposite: {
+        // Keep native fp16 KV cache in cache_update and sdpa_transposed
+        // without widening the whole cache to fp32.
+        const bool native_cache =
+            p.attrs == "odml.cache_update" && p.in_types.size() >= 5 &&
+            p.out_types.size() >= 2 && p.in_types[0] == p.in_types[3] &&
+            p.in_types[3] == p.out_types[0] && p.in_types[1] == p.in_types[4] &&
+            p.in_types[4] == p.out_types[1];
+        const bool native_sdpa_kv =
+            p.attrs == "odml.sdpa_transposed" && p.in_types.size() >= 3 &&
+            p.in_types[1] == kLiteRtElementTypeFloat16 &&
+            p.in_types[2] == kLiteRtElementTypeFloat16;
+        if (native_cache) {
+          ys = Composite(p, in);
+          break;
+        }
         // The formulas run in fp32; bf16 and fp16 operands are widened and the
-        // results narrowed.
+        // results narrowed (except fp16 K/V caches in sdpa_transposed).
         std::vector<CHandle> wide = in;
         for (size_t i = 0; i < wide.size() && i < p.in_types.size(); ++i) {
+          if (native_sdpa_kv &&
+              (i == 1 || i == 2 ||
+               (i == 0 && p.in_types[0] == kLiteRtElementTypeFloat16))) {
+            continue;
+          }
           const LiteRtElementType t = p.in_types[i];
           if (t == kLiteRtElementTypeBFloat16 ||
               t == kLiteRtElementTypeFloat16) {
@@ -4659,8 +4969,10 @@ class Builder {
           }
         }
         ys = Composite(p, wide);
-        for (size_t i = 0; i < ys.size() && i < p.out_types.size(); ++i) {
-          ys[i] = Cast(ys[i], kLiteRtElementTypeFloat32, p.out_types[i]);
+        if (!native_sdpa_kv) {
+          for (size_t i = 0; i < ys.size() && i < p.out_types.size(); ++i) {
+            ys[i] = Cast(ys[i], kLiteRtElementTypeFloat32, p.out_types[i]);
+          }
         }
         break;
       }
@@ -4727,8 +5039,119 @@ class Builder {
     return true;
   }
 
+  // ---- amd_int4_gemv (opt-in) ----------------------------------------------
+  // LITERT_AMD_INT4_GEMV=1: a FULLY_CONNECTED with a block-32 symmetric int4
+  // constant weight and a single activation row (decode) becomes one
+  // `amd_int4_gemv` custom operator (a hand-written GEMV kernel) instead of
+  // unpack_int4/dequantizelinear/transpose/dot. The scales are stored in fp16.
+  static bool GemvEnvOn() {
+    static const bool on = [] {
+      const char* e = std::getenv("LITERT_AMD_INT4_GEMV");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+  }
+
+  bool Int4GemvEligible(const Plan& p) const {
+    if (!GemvEnvOn() || !g_gemv_target_gpu || !mgx::Int4GemvOpAvailable() ||
+        !mgx::PrepareInt4GemvKernels(api_))
+      return false;
+    if (p.in.size() < 2 || p.in[0].empty() || p.in[1].size() != 2) return false;
+    if (p.in_types[1] != kLiteRtElementTypeInt4 || !p.in_q[1].present() ||
+        p.in_q[1].block != 32)
+      return false;
+    if (p.in_q[0].present() || p.out_q[0].present()) return false;
+    if (p.activation != kActNone) return false;
+    const int64_t n = p.in[1][0], k = p.in[1][1];
+    if (k % 32 != 0 || k > 8192 || n <= 0 || p.in[0].back() != k) return false;
+    if (static_cast<int64_t>(Elements(p.in[0])) != k)
+      return false;  // M == 1 only
+    const LiteRtElementType xt = p.in_types[0];
+    if ((xt != kLiteRtElementTypeFloat32 && xt != kLiteRtElementTypeFloat16) ||
+        p.type != xt)
+      return false;
+    for (int64_t z : p.in_q[1].zero_points)
+      if (z != 0) return false;
+    return static_cast<int64_t>(p.in_q[1].scales.size()) == n * (k / 32);
+  }
+
+  bool LowerInt4Gemv(const Plan& p) {
+    const int64_t n = p.in[1][0], k = p.in[1][1];
+    const LiteRtElementType xt = p.in_types[0];
+    CHandle x = nullptr;
+    if (!Resolve(p.inputs[0], &x)) return false;
+    x = Emit("contiguous", "", {Reshape(x, {1, k})});
+    // packed weight [N, K/2] (int8)
+    LiteRtWeights weights = nullptr;
+    const void* data = nullptr;
+    size_t size = 0, expected = 0;
+    LiteRtRankedTensorType wtype;
+    if (!ValueTensor(ctx_, p.inputs[1], &wtype) ||
+        !PackedByteSize(wtype, &expected) ||
+        ctx_->get_tensor_weights(p.inputs[1], &weights) != kLiteRtStatusOk ||
+        ctx_->get_weights_bytes(weights, &data, &size) != kLiteRtStatusOk ||
+        !data || size != expected) {
+      return false;
+    }
+    CHandle packed = nullptr;
+    if (!PackedLiteral(wtype, data, size, &packed)) return false;
+    // scales [N, K/32]
+    const LiteRtElementType st = kLiteRtElementTypeFloat16;
+    const Dims sdims = {n, k / 32};
+    const std::vector<double> sv(p.in_q[1].scales.begin(),
+                                 p.in_q[1].scales.end());
+    // The weight sink keeps a pointer until the module is built, so it also
+    // owns the encoded bytes.
+    std::string encoded = Encode(st, sv);
+    const std::string& sbytes =
+        sink_ ? sink_->Keep(std::move(encoded)) : encoded;
+    CHandle scales = nullptr;
+    if (sink_ && sbytes.size() >= kSharedWeightBytes) {
+      LiteRtRankedTensorType stype{};
+      stype.element_type = st;
+      stype.layout.rank = 2;
+      stype.layout.dimensions[0] = static_cast<int32_t>(n);
+      stype.layout.dimensions[1] = static_cast<int32_t>(k / 32);
+      if (!SharedWeight(stype, sbytes.data(), sbytes.size(), &scales))
+        scales = nullptr;
+    }
+    if (!scales) scales = Literal(st, sdims, sbytes.data());
+    // output allocation [1, N]
+    const std::vector<int32_t> od = {1, static_cast<int32_t>(n)};
+    Owned oshape(api_.shape_destroy), alloc(api_.instruction_destroy);
+    // Every output allocation must be a distinct instruction: MIGraphX's
+    // eliminate_common_subexpression merges identical `allocate`s, and a merged
+    // buffer is written by the gemv of every layer, so a late consumer (kv
+    // cache / recurrent state updates) would read another layer's result. A
+    // unique row stride (irrelevant for a 1-row tensor, the shape stays packed
+    // and standard) keeps them apart.
+    static std::atomic<int64_t> alloc_serial{0};
+    const int64_t ostrides[2] = {n + 1 + alloc_serial.fetch_add(1), 1};
+    if (!scales ||
+        !mgx::MakeShapeStrided(api_, xt, od.data(), ostrides, 2, &oshape) ||
+        api_.module_add_allocation(alloc.out(), module_, oshape.get()) !=
+            kSuccess)
+      return false;
+    CHandle a = Remember(std::move(alloc));
+    CHandle y = Emit(mgx::kInt4GemvOpName, "", {x, packed, scales, a});
+    if (!y) return false;
+    if (p.has_bias) {
+      CHandle b = nullptr;
+      if (!Resolve(p.inputs[2], &b)) return false;
+      y = Emit("add", "", {y, Broadcast(b, p.in[2], {1, n})});
+    }
+    if (p.out != Dims{1, n}) y = Reshape(y, p.out);
+    if (!y) return false;
+    values_[p.output] = y;
+    return true;
+  }
+
   // Lower, in the compute type when there is one (see Plan::compute).
   bool LowerTyped(const Plan& p) {
+    if (p.kind == Kind::kFullyConnected && Int4GemvEligible(p)) {
+      if (LowerInt4Gemv(p)) return true;
+      AMD_LOG("amd_int4_gemv lowering failed; using the generic int4 path");
+    }
     if (p.compute == kLiteRtElementTypeNone) return Lower(p);
     const LiteRtElementType c = p.compute;
     if (IsQuantOp(p)) {
@@ -4798,9 +5221,15 @@ class Builder {
   // and zero points that belong to them and dequantized, so the table is never
   // dequantized whole.
   bool QuantizedLookup(const Plan& p) {
-    CHandle ids = nullptr, table = nullptr;
-    if (!Resolve(p.inputs[0], &ids) || !Resolve(p.inputs[1], &table))
-      return false;
+    CHandle ids = nullptr, table_rows = nullptr;
+    if (!Resolve(p.inputs[0], &ids)) return false;
+    if (!GatherPackedRows(p.inputs[1], ids,
+                          static_cast<int64_t>(p.in[0].size()), &table_rows)) {
+      CHandle table = nullptr;
+      if (!Resolve(p.inputs[1], &table)) return false;
+      table_rows = Emit("gather", "{axis: 0}", {table, ids});
+    }
+    if (!table_rows) return false;
     const Quant& q = p.in_q[1];
     const LiteRtElementType stored = StorageType(p.in_types[1]);
     CHandle scale =
@@ -4815,10 +5244,8 @@ class Builder {
     }
     const Dims& rows = p.out;
     if (!ExpandQuant(q, axis, rows, &scale, &zero)) return false;
-    CHandle y =
-        Cast(Emit("dequantizelinear", "",
-                  {Emit("gather", "{axis: 0}", {table, ids}), scale, zero}),
-             kLiteRtElementTypeFloat32, p.type);
+    CHandle y = Cast(Emit("dequantizelinear", "", {table_rows, scale, zero}),
+                     kLiteRtElementTypeFloat32, p.type);
     if (!y) return false;
     values_[p.output] = y;
     return true;
@@ -4885,6 +5312,45 @@ class Builder {
   // already unpacked).
   CHandle Dequantize(CHandle x, const Quant& q, LiteRtElementType stored,
                      const Dims& dims, LiteRtElementType type) {
+    bool symmetric = true;
+    for (int64_t z : q.zero_points) {
+      if (z != 0) {
+        symmetric = false;
+        break;
+      }
+    }
+    if (q.block > 0) {
+      // Block-wise: x is viewed as [..., K / block, block] and the compact
+      // scales and zero points are broadcast over the block, so nothing of the
+      // weight's size is materialized. A dense [N, K] scale would be folded
+      // into a large constant that MIGraphX keeps on the host and copies to the
+      // device on every run.
+      Dims compact = dims;
+      compact.back() /= q.block;
+      Dims col = compact, wide = compact;
+      col.push_back(1);
+      wide.push_back(q.block);
+      // For fp16 the compact scales are emitted directly as fp16, so the
+      // dequantize itself produces fp16 without converting a full-size weight.
+      const bool half = type == kLiteRtElementTypeFloat16;
+      CHandle scale = CompactValues(
+          q, dims, half ? type : kLiteRtElementTypeFloat32, q.scales);
+      CHandle xb = Reshape(x, wide);
+      CHandle sb = Broadcast(Reshape(scale, col), col, wide);
+      if (!xb || !sb) return nullptr;
+      CHandle y = nullptr;
+      if (symmetric) {
+        y = Emit("dequantizelinear", "", {xb, sb});
+      } else {
+        CHandle zero =
+            CompactValues(q, dims, StorageType(stored), q.zero_points);
+        CHandle zb = Broadcast(Reshape(zero, col), col, wide);
+        if (!zb) return nullptr;
+        y = Emit("dequantizelinear", "", {xb, sb, zb});
+      }
+      if (!half) y = Cast(y, kLiteRtElementTypeFloat32, type);
+      return y ? Reshape(y, dims) : nullptr;
+    }
     CHandle scale = CompactValues(q, dims, kLiteRtElementTypeFloat32, q.scales);
     CHandle zero = CompactValues(q, dims, StorageType(stored), q.zero_points);
     if (!ExpandQuant(q, q.axis, dims, &scale, &zero)) return nullptr;
@@ -5160,15 +5626,24 @@ class Builder {
                      dims);
   }
 
+  // Batched matmul [b, m, k] x [b, k, n] of the chunked gated delta rule (a
+  // triangular inverse by repeated squaring and products with the recurrent
+  // state). It must stay in fp32, so FP16 is never requested through the global
+  // LITERT_AMD_FP16 list together with this path; LITERT_AMD_FC_FP16 lowers the
+  // fully connected layers to fp16 instead (see ResolveCompute).
+  CHandle DotF32(CHandle x, CHandle y, int64_t, int64_t, int64_t, int64_t) {
+    return Emit("dot", "", {x, y});
+  }
+
   // (I - L)^-1 for strictly lower triangular fp32 L [..., c, c]: the product of
   // (I + L^(2^k)) for 2^k < c, since L^c = 0.
   CHandle TrilInverse(CHandle lower, const Dims& dims) {
-    const int64_t c = dims.back();
+    const int64_t b = dims[0], c = dims.back();
     CHandle prod = Emit("add", "", {lower, Band(c, 0, 0, dims)});
     CHandle power = lower;
     for (int64_t span = 2; span < c; span *= 2) {
-      power = Emit("dot", "", {power, power});
-      prod = Emit("add", "", {prod, Emit("dot", "", {prod, power})});
+      power = DotF32(power, power, b, c, c, c);
+      prod = Emit("add", "", {prod, DotF32(prod, power, b, c, c, c)});
     }
     return prod;
   }
@@ -5234,20 +5709,20 @@ class Builder {
     CHandle lower =
         Emit("neg", "",
              {Emit("mul", "",
-                   {Emit("mul", "", {Emit("dot", "", {kb, kt}), decay}),
+                   {Emit("mul", "", {DotF32(kb, kt, bh, c, dk, c), decay}),
                     Band(c, -c, -1, cc)})});
     CHandle inv = TrilInverse(lower, cc);
     CHandle eg = Broadcast(Reshape(Emit("exp", "", {cum}), col), col, ck);
-    CHandle v_new = Emit(
-        "sub", "",
-        {Emit("dot", "", {inv, vb}),
-         Emit("dot", "",
-              {Emit("dot", "", {inv, Emit("mul", "", {kb, eg})}), *state})});
-    CHandle out = Emit(
-        "add", "",
-        {Emit("dot", "", {Emit("mul", "", {qc, eg}), *state}),
-         Emit("dot", "",
-              {Emit("mul", "", {Emit("dot", "", {qc, kt}), decay}), v_new})});
+    CHandle v_new =
+        Emit("sub", "",
+             {DotF32(inv, vb, bh, c, c, dv),
+              DotF32(DotF32(inv, Emit("mul", "", {kb, eg}), bh, c, c, dk),
+                     *state, bh, c, dk, dv)});
+    CHandle out =
+        Emit("add", "",
+             {DotF32(Emit("mul", "", {qc, eg}), *state, bh, c, dk, dv),
+              DotF32(Emit("mul", "", {DotF32(qc, kt, bh, c, dk, c), decay}),
+                     v_new, bh, c, c, dv)});
     CHandle last = Reshape(Cut(cum, 1, c - 1, c), one);
     CHandle tail =
         Emit("exp", "",
@@ -5258,7 +5733,7 @@ class Builder {
         "add", "",
         {Emit("mul", "",
               {*state, Broadcast(Emit("exp", "", {last}), one, {bh, dk, dv})}),
-         Emit("dot", "", {k_scaled, v_new})});
+         DotF32(k_scaled, v_new, bh, dk, c, dv)});
     return out;
   }
 
@@ -5303,11 +5778,89 @@ class Builder {
     CHandle state = Reshape(in[5], {bh, dk, dv});
     std::vector<CHandle> parts;
     int64_t t = 0;
-    if (p.mode == 1) {
-      for (; t + kGdnChunk <= n; t += kGdnChunk) {
-        parts.push_back(
-            GatedDeltaChunk(q, k, v, beta, g, t, &state, bh, dk, dv));
+    if (p.mode == 1 && n >= kGdnChunk) {
+      const int64_t c = kGdnChunk;
+      const int64_t nc = n / c;
+      const int64_t n_full = nc * c;
+      const int64_t bnc = bh * nc;
+      CHandle qf = n_full == n ? q : Cut(q, 1, 0, n_full);
+      CHandle kf = n_full == n ? k : Cut(k, 1, 0, n_full);
+      CHandle vf = n_full == n ? v : Cut(v, 1, 0, n_full);
+      CHandle bf = n_full == n ? beta : Cut(beta, 1, 0, n_full);
+      CHandle gf = n_full == n ? g : Cut(g, 1, 0, n_full);
+
+      const Dims cc = {bnc, c, c}, ck = {bnc, c, dk}, cv = {bnc, c, dv},
+                 col = {bnc, c, 1}, row = {bnc, 1, c}, one = {bnc, 1, 1};
+      CHandle qc = Reshape(qf, ck);
+      CHandle kc = Reshape(kf, ck);
+      CHandle vc = Reshape(vf, cv);
+      CHandle bc = Reshape(bf, col);
+      CHandle cum =
+          Emit("prefix_scan_sum", "{axis: 1, exclusive: 0, reverse: 0}",
+               {Reshape(gf, {bnc, c})});
+      // exp(G_i - G_j) for j <= i; above the diagonal the difference is capped
+      // at 0, then masked.
+      CHandle diff = Emit("sub", "",
+                          {Broadcast(Reshape(cum, col), col, cc),
+                           Broadcast(Reshape(cum, row), row, cc)});
+      CHandle decay = Emit(
+          "mul", "",
+          {Emit("exp", "", {Emit("min", "", {diff, Constant(0, f32, cc)})}),
+           Band(c, -c, 0, cc)});
+      CHandle kb = Emit("mul", "", {kc, Broadcast(bc, col, ck)});
+      CHandle vb = Emit("mul", "", {vc, Broadcast(bc, col, cv)});
+      CHandle kt = Transpose(kc, {0, 2, 1});
+      CHandle lower =
+          Emit("neg", "",
+               {Emit("mul", "",
+                     {Emit("mul", "", {DotF32(kb, kt, bnc, c, dk, c), decay}),
+                      Band(c, -c, -1, cc)})});
+      CHandle inv = TrilInverse(lower, cc);
+      CHandle eg = Broadcast(Reshape(Emit("exp", "", {cum}), col), col, ck);
+      CHandle u_all = DotF32(inv, vb, bnc, c, c, dv);
+      CHandle w_all = DotF32(inv, Emit("mul", "", {kb, eg}), bnc, c, c, dk);
+      CHandle q_eg_all = Emit("mul", "", {qc, eg});
+      CHandle attn_all =
+          Emit("mul", "", {DotF32(qc, kt, bnc, c, dk, c), decay});
+      CHandle last = Reshape(Cut(cum, 1, c - 1, c), one);
+      CHandle exp_last_all = Emit("exp", "", {last});
+      CHandle tail = Emit(
+          "exp", "",
+          {Emit("sub", "", {Broadcast(last, one, col), Reshape(cum, col)})});
+      CHandle k_scaled_all =
+          Transpose(Emit("mul", "", {kc, Broadcast(tail, col, ck)}), {0, 2, 1});
+
+      auto chunk_slice = [&](CHandle x, int64_t ci, const Dims& tail_dims) {
+        if (nc == 1) return x;
+        Dims grouped = {bh, nc};
+        for (int64_t d : tail_dims) grouped.push_back(d);
+        CHandle sl = Emit("slice",
+                          "{axes: [1], starts: [" + std::to_string(ci) +
+                              "], ends: [" + std::to_string(ci + 1) + "]}",
+                          {Reshape(x, grouped)});
+        return Emit("squeeze", "{axes: [1]}", {sl});
+      };
+      for (int64_t ci = 0; ci < nc; ++ci) {
+        CHandle u_i = chunk_slice(u_all, ci, {c, dv});
+        CHandle w_i = chunk_slice(w_all, ci, {c, dk});
+        CHandle q_eg_i = chunk_slice(q_eg_all, ci, {c, dk});
+        CHandle attn_i = chunk_slice(attn_all, ci, {c, c});
+        CHandle exp_last_i = chunk_slice(exp_last_all, ci, {1, 1});
+        CHandle k_scaled_i = chunk_slice(k_scaled_all, ci, {dk, c});
+
+        CHandle v_new =
+            Emit("sub", "", {u_i, DotF32(w_i, state, bh, c, dk, dv)});
+        CHandle out_i = Emit("add", "",
+                             {DotF32(q_eg_i, state, bh, c, dk, dv),
+                              DotF32(attn_i, v_new, bh, c, c, dv)});
+        state = Emit(
+            "add", "",
+            {Emit("mul", "",
+                  {state, Broadcast(exp_last_i, {bh, 1, 1}, {bh, dk, dv})}),
+             DotF32(k_scaled_i, v_new, bh, dk, c, dv)});
+        parts.push_back(out_i);
       }
+      t = n_full;
     }
     if (t < n) {
       CHandle decay = Emit("exp", "", {g});
@@ -6079,6 +6632,7 @@ class Builder {
   };
   std::unordered_map<uint32_t, WeightParam> weight_params_;
   std::unordered_map<LiteRtTensor, CHandle> values_;
+  std::unordered_set<LiteRtTensor> params_;  // subgraph inputs
   // Inputs as LowerTyped presents them to Lower (dequantized or converted);
   // checked first.
   std::unordered_map<LiteRtTensor, CHandle> overrides_;
@@ -6086,6 +6640,8 @@ class Builder {
 };
 
 }  // namespace
+
+void SetLoweringTargetGpu(bool gpu) { g_gemv_target_gpu = gpu; }
 
 bool IsOpSupported(const LiteRtCompilerContext* ctx, LiteRtOp op) {
   Plan plan;

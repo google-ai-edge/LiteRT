@@ -1,4 +1,18 @@
 #!/bin/bash
+# Copyright 2026 Google LLC.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # Host side of the Android flow: builds the backend, pushes it with the models and runs the compile
 # and dispatch flows on the device (see run_tests_on_device.sh).
 # usage: deploy_and_run_android.sh [-s ADB_SERIAL] [-b BUILD_DIR] [-m LLM_MODEL] [-i PROMPT_IDS_FILE]
@@ -21,7 +35,7 @@ while getopts "s:b:m:i:" opt; do
     b) BUILD=$OPTARG ;;
     m) LLM_MODEL=$OPTARG ;;
     i) IDS_FILE=$OPTARG ;;
-    *) sed -n 2,5p "$0"; exit 2 ;;
+    *) sed -n 16,19p "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
@@ -55,5 +69,5 @@ case $ACTION in
   run) $ADB shell "sh $DEV_DIR/run_tests_on_device.sh $MODE $PHASE" ;;
   all) ABI=$ABI "$HERE/build_android_libs.sh" -a "$ABI" -o "$BUILD"; push
        $ADB shell "sh $DEV_DIR/run_tests_on_device.sh $MODE $PHASE" ;;
-  *) sed -n 2,5p "$0"; exit 2 ;;
+  *) sed -n 16,19p "$0"; exit 2 ;;
 esac
