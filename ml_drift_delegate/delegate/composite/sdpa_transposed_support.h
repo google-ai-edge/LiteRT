@@ -145,10 +145,44 @@ bool SupportsWaveMatrixPrefill(const ::ml_drift::GpuInfo& gpu_info);
 
 // Whether the GPU and query shape support the Apple10+ Metal 4.0 MPP
 // (`mpp::tensor_ops::matmul2d`) Flash-Attention prefill kernel, which processes
-// 64 query rows x 32 keys per threadgroup with register-resident queries and
-// separate K/V threadgroup tiles (head_dim 64 or 128).
+// 32 keys per step with register-resident queries and separate K/V
+// threadgroup tiles (head_dim 64 or 128).
 bool SupportsMetal4MppFlashPrefill(const ::ml_drift::GpuInfo& gpu_info,
                                    const ::ml_drift::BHWC& q_shape);
+
+// Query rows of one query head processed by each SIMD group of the Metal 4 MPP
+// Flash-Attention prefill kernel when a threadgroup holds 4 or more heads.
+inline constexpr int kMetal4MppFlashPrefillRowsPerSimdGroup = 16;
+
+// Threads of each SIMD group of the Metal 4 MPP Flash-Attention prefill kernel.
+inline constexpr int kMetal4MppFlashPrefillThreadsPerSimdGroup = 32;
+
+// Number of GQA sibling query heads (of `gqa_ratio` query heads per K/V head)
+// that share one threadgroup, and so each K/V threadgroup tile load, in the
+// Metal 4 MPP Flash-Attention prefill kernel for `query_rows` query tokens (the
+// static query length of the prefill signature) of `q_heads` query heads.
+//
+// The kernel picks the largest of 16, 8, 4, 2 and 1 that divides `gqa_ratio`
+// (1 if `gqa_ratio <= 0`), with at most 4 heads unless `head_dim` is 128. With
+// 4 or more heads each head gets one SIMD group of
+// `kMetal4MppFlashPrefillRowsPerSimdGroup` query rows, so 16 heads use 512
+// threads. Sharing each K/V tile load across more heads reduces K/V reads,
+// which dominate prefill at long contexts.
+//
+// Heads above 4 are then halved, but not below 4 (the geometry before more
+// heads were shared), while
+// - the threads exceed `max_threads_per_threadgroup` (0 for no limit), or
+// - there would be fewer than 2 threadgroups per compute unit:
+//   `ceil(query_rows / 16) * (q_heads / heads) < 2 * compute_units`.
+// More heads per threadgroup leave fewer threadgroups, e.g. only 16 for 128
+// query rows of 32 query heads with 16 heads per threadgroup, and a short
+// prompt at a long context is attention-bound, so that would leave most of a
+// large GPU idle. `compute_units` is the approximate number of GPU cores; 0
+// disables this occupancy rule.
+int Metal4MppFlashPrefillHeadsPerThreadgroup(int gqa_ratio, int head_dim,
+                                             int query_rows, int q_heads,
+                                             int compute_units,
+                                             int max_threads_per_threadgroup);
 
 // Whether fused Flash-Attention kernels can be used on this GPU:
 // - Metal on Apple GPUs: the wave-matrix MMA prefill kernel and the wave-SIMD

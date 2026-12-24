@@ -143,6 +143,42 @@ bool SupportsMetal4MppFlashPrefill(const ::ml_drift::GpuInfo& gpu_info,
          (q_shape.c == 64 || q_shape.c == 128);
 }
 
+int Metal4MppFlashPrefillHeadsPerThreadgroup(int gqa_ratio, int head_dim,
+                                             int query_rows, int q_heads,
+                                             int compute_units,
+                                             int max_threads_per_threadgroup) {
+  if (gqa_ratio <= 0) {
+    return 1;
+  }
+  const int max_heads = head_dim == 128 ? 16 : 4;
+  int heads = 1;
+  for (const int candidate : {16, 8, 4, 2}) {
+    if (candidate <= max_heads && gqa_ratio % candidate == 0) {
+      heads = candidate;
+      break;
+    }
+  }
+  // Each head of a threadgroup with 4 or more heads uses one SIMD group, so
+  // halve the heads (down to the 4 heads per threadgroup that the kernel used
+  // before) until they fit the threadgroup size limit of the device.
+  while (heads > 4 && max_threads_per_threadgroup > 0 &&
+         heads * kMetal4MppFlashPrefillThreadsPerSimdGroup >
+             max_threads_per_threadgroup) {
+    heads /= 2;
+  }
+  // Each of those SIMD groups owns `kMetal4MppFlashPrefillRowsPerSimdGroup`
+  // query rows, so a short query leaves few query tiles. Halve the heads (again
+  // down to 4) until there are at least 2 threadgroups per compute unit.
+  const int query_tiles =
+      (query_rows + kMetal4MppFlashPrefillRowsPerSimdGroup - 1) /
+      kMetal4MppFlashPrefillRowsPerSimdGroup;
+  while (heads > 4 && static_cast<int64_t>(query_tiles) * (q_heads / heads) <
+                          2 * static_cast<int64_t>(compute_units)) {
+    heads /= 2;
+  }
+  return heads;
+}
+
 bool SupportsFusedSdpaKernels(const ::ml_drift::GpuInfo& gpu_info) {
   return (gpu_info.IsApple() && gpu_info.IsApiMetal()) ||
          gpu_info.IsApiOpenCl() || gpu_info.IsApiWebGpu();
