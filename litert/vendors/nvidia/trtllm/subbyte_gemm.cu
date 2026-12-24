@@ -2645,8 +2645,11 @@ extern "C" size_t LiteRtNvidiaSubbyteGemmWorkspaceBytes(
   if (!LiteRtNvidiaSubbyteGemmSupports(shape)) {
     return 0;
   }
+  // The scale of each row and the scaled rows, then for INT8 weights the
+  // parts of a Stream-K launch (subbyte_gemm_w8.cu).
   return ScaleBytes(shape->rows) +
-         static_cast<size_t>(shape->rows) * shape->input_size * sizeof(__half);
+         static_cast<size_t>(shape->rows) * shape->input_size * sizeof(__half) +
+         LiteRtNvidiaInt8WeightGemmPartBytes(shape);
 }
 
 extern "C" size_t LiteRtNvidiaSubbyteGemmZeroPointWorkspaceBytes(

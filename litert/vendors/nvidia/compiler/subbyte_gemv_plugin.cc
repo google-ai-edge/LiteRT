@@ -108,7 +108,11 @@ constexpr char kGateSizeField[] = "gate_size";
 // input is the holder, the zero points that many bytes into its segment.
 constexpr char kHasZeroPointsField[] = "has_zero_points";
 constexpr char kZeroPointOffsetField[] = "zero_point_offset";
-constexpr int kFields = 20;
+// Written only when set (INT8 GEMM only): the engine's workspace reserves room
+// for Stream-K parts. Legacy engines omit this field and run without splitting
+// so they never write past their workspace.
+constexpr char kInt8StreamKWorkspaceField[] = "int8_stream_k_workspace";
+constexpr int kFields = 21;
 // The scale block of the blockwise kernels before wide blocks: the block the
 // launches of existing engines keep.
 constexpr int32_t kNarrowScaleBlock = 32;
@@ -142,7 +146,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                     int32_t slot_rows = 0, int32_t output_fp32 = 0,
                     int32_t scales_fp32 = 0, int32_t gate_first = 0,
                     int32_t gate_size = 0, int32_t has_zero_points = 0,
-                    int64_t zero_point_offset = -1) noexcept
+                    int64_t zero_point_offset = -1,
+                    int32_t int8_stream_k_workspace = 0) noexcept
       : bit_width_(bit_width),
         rows_(rows),
         columns_(columns),
@@ -163,6 +168,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         gate_size_(gate_size),
         has_zero_points_(has_zero_points),
         zero_point_offset_(zero_point_offset),
+        int8_stream_k_workspace_(int8_stream_k_workspace),
         fields_{},
         field_collection_{0, fields_.data()} {
     int32_t n = 0;
@@ -215,6 +221,10 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                         nvinfer1::PluginFieldType::kINT64, 1};
       }
     }
+    if (int8_stream_k_workspace_ != 0) {
+      fields_[n++] = {kInt8StreamKWorkspaceField, &int8_stream_k_workspace_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+    }
     field_collection_ = {n, fields_.data()};
   }
 
@@ -258,7 +268,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         holder_granule_, scale_block_, scale_offset_, norm_eps_,
         norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_,
         output_fp32_, scales_fp32_, gate_first_, gate_size_, has_zero_points_,
-        zero_point_offset_);
+        zero_point_offset_, int8_stream_k_workspace_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -354,8 +364,25 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     if (gemm_ == 0) {
       return 0;
     }
-    const LiteRtNvidiaGemmShape shape =
-        GemmShape(ActivationRows(inputs[0].max, columns_));
+    const int64_t max_rows = ActivationRows(inputs[0].max, columns_);
+    const LiteRtNvidiaGemmShape shape = GemmShape(max_rows);
+    if (bit_width_ == 8) {
+      if (int8_stream_k_workspace_ == 0) {
+        // Legacy serialized engine: workspace holds row scales and scaled
+        // activation rows alone (no Stream-K parts).
+        const int64_t max_valid = (max_rows / 128) * 128;
+        const LiteRtNvidiaGemmShape legacy_shape = GemmShape(max_valid);
+        const size_t total =
+            LiteRtNvidiaSubbyteGemmWorkspaceBytes(&legacy_shape);
+        const size_t parts = LiteRtNvidiaInt8WeightGemmPartBytes(&legacy_shape);
+        return total >= parts ? total - parts : 0;
+      }
+      // Stream-K part space is not monotonic in rows: bound over all
+      // supported row counts in [min, max].
+      const int64_t min_rows = ActivationRows(inputs[0].min, columns_);
+      return LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(
+          static_cast<int32_t>(min_rows), &shape);
+    }
     // Zero points and wide scale blocks run the fp16 GEMM kernel, never the
     // int8 one; with zero points the workspace also holds per-row block sums.
     if (has_zero_points_ != 0) {
@@ -457,9 +484,15 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         // LITERT_NVIDIA_GEMM_INT8_BLOCKWISE=1 (LITERT_NVIDIA_GEMM_INT8=0 keeps
         // the fp16 kernel for every INT4 product).
         if (bit_width_ == 8) {
-          status = LiteRtNvidiaLaunchBf16Int8GemmNormed(
-              &shape, inputs[0], norm_scale, norm_eps_, norm_multiplier_,
-              weights, scales, outputs[0], workspace, stream);
+          status = int8_stream_k_workspace_ != 0
+                       ? LiteRtNvidiaLaunchBf16Int8GemmNormed(
+                             &shape, inputs[0], norm_scale, norm_eps_,
+                             norm_multiplier_, weights, scales, outputs[0],
+                             workspace, stream)
+                       : LiteRtNvidiaLaunchBf16Int8GemmNormedNoSplit(
+                             &shape, inputs[0], norm_scale, norm_eps_,
+                             norm_multiplier_, weights, scales, outputs[0],
+                             workspace, stream);
         } else if (has_zero_points_ != 0) {
           // Zero points always take the fp16 kernel (even at scale_block == 32);
           // the int8 GEMM path has no zero-point term.
@@ -740,6 +773,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
   int32_t gate_size_;       // 0: no ranged gate (kGateSizeField)
   int32_t has_zero_points_;    // 1: FP32 zero points follow the scales
   int64_t zero_point_offset_;  // >= 0: the zero points' place in the holder
+  int32_t int8_stream_k_workspace_;  // 1: workspace reserves Stream-K parts
   std::array<nvinfer1::PluginField, kFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -774,7 +808,9 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
              {kHasZeroPointsField, nullptr, nvinfer1::PluginFieldType::kINT32,
               1},
              {kZeroPointOffsetField, nullptr, nvinfer1::PluginFieldType::kINT64,
-              1}}},
+              1},
+             {kInt8StreamKWorkspaceField, nullptr,
+              nvinfer1::PluginFieldType::kINT32, 1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -806,6 +842,7 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t gate_size = 0;
     int32_t has_zero_points = 0;
     int64_t zero_point_offset = -1;
+    int32_t int8_stream_k_workspace = 0;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
       if (field.name == nullptr || field.data == nullptr ||
@@ -866,6 +903,8 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         gate_size = value;
       } else if (std::strcmp(field.name, kHasZeroPointsField) == 0) {
         has_zero_points = value;
+      } else if (std::strcmp(field.name, kInt8StreamKWorkspaceField) == 0) {
+        int8_stream_k_workspace = value;
       }
     }
     if ((gemm != 0 && gemm != 1) ||
@@ -874,7 +913,9 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         (slot_rows != 0 && slot_rows != 1) ||
         (output_fp32 != 0 && output_fp32 != 1) ||
         (scales_fp32 != 0 && scales_fp32 != 1) ||
-        (has_zero_points != 0 && has_zero_points != 1)) {
+        (has_zero_points != 0 && has_zero_points != 1) ||
+        (int8_stream_k_workspace != 0 && int8_stream_k_workspace != 1) ||
+        (int8_stream_k_workspace != 0 && (gemm == 0 || bit_width != 8))) {
       return nullptr;
     }
     return CreateSubbyteGemvPlugin(
@@ -882,7 +923,7 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
         row_positions != 0, int8_blockwise != 0, slot_rows != 0,
         output_fp32 != 0, scales_fp32 != 0, gate_first, gate_size,
-        has_zero_points != 0, zero_point_offset);
+        has_zero_points != 0, zero_point_offset, int8_stream_k_workspace != 0);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -2333,7 +2374,8 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     int64_t scale_offset, float norm_eps, float norm_multiplier,
     bool row_positions, bool int8_blockwise, bool slot_rows, bool output_fp32,
     bool scales_fp32, int32_t gate_first, int32_t gate_size,
-    bool has_zero_points, int64_t zero_point_offset) noexcept {
+    bool has_zero_points, int64_t zero_point_offset,
+    bool int8_stream_k_workspace) noexcept {
   if (gate_size < 0 || gate_first < 0 || (gate_size == 0 && gate_first != 0)) {
     return nullptr;
   }
@@ -2433,7 +2475,8 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
           ? 1
           : 0,
       slot_rows ? 1 : 0, output_fp32 ? 1 : 0, scales_fp32 ? 1 : 0, gate_first,
-      gate_size, has_zero_points ? 1 : 0, zero_point_offset);
+      gate_size, has_zero_points ? 1 : 0, zero_point_offset,
+      gemm && bit_width == 8 && int8_stream_k_workspace ? 1 : 0);
 }
 
 nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(

@@ -23,6 +23,7 @@
 // sixteen input dims forty times larger (massive activations), GEMM_OUTLIERS=1
 // one activation in 997 forty times larger.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -295,6 +296,279 @@ TEST(SubbyteGemmBenchmark, PrefillShapes) {
                 static_cast<unsigned long long>(Checksum(result)),
                 std::sqrt(err / norm));
   }
+}
+
+// The signed INT8 per-channel GEMMs (subbyte_gemm_w8.cu) of the Qwen 4
+// 35B-A3B prefill at the 1,024-token batch, with the launches of each per
+// chunk: the HyperConnection down and up projections, the shared expert's
+// gate, up and router projection and its down projection, the sparse
+// attention's indexer, the first layer's projection and the last down
+// projection.
+struct Int8WeightShape {
+  const char* name;
+  int calls;
+  LiteRtNvidiaGemmShape shape;
+};
+
+const Int8WeightShape kInt8WeightShapes[] = {
+    {"hc_down 1024x8192->260",
+     80,
+     {1024, 8192, 260, kLiteRtNvidiaGemmGateNone, 0, 8}},
+    {"hc_up 1024x256->8192",
+     81,
+     {1024, 256, 8192, kLiteRtNvidiaGemmGateNone, 0, 8}},
+    {"shexp_gu+rtr 1024x2048->1280",
+     40,
+     {1024, 2048, 1280, kLiteRtNvidiaGemmGateNone, 0, 8}},
+    {"shexp_down 1024x512->2048",
+     40,
+     {1024, 512, 2048, kLiteRtNvidiaGemmGateNone, 0, 8}},
+    {"qsa_idx 1024x2048->640",
+     10,
+     {1024, 2048, 640, kLiteRtNvidiaGemmGateNone, 0, 8}},
+    {"layer0_proj 1024x2048->10240",
+     1,
+     {1024, 2048, 10240, kLiteRtNvidiaGemmGateNone, 0, 8}},
+    {"hc_final 1024x8192->256",
+     1,
+     {1024, 8192, 256, kLiteRtNvidiaGemmGateNone, 0, 8}},
+};
+
+// The median over five timings of `iters` launches each, in microseconds per
+// launch. Fails the test on any CUDA error.
+template <typename Launch>
+void MeasureMedianMicros(int iters, const Launch& launch, double* median_us) {
+  std::vector<double> samples;
+  for (int repeat = 0; repeat < 5; ++repeat) {
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(start), cudaSuccess);
+    for (int i = 0; i < iters; ++i) {
+      ASSERT_EQ(launch(), cudaSuccess);
+    }
+    ASSERT_EQ(cudaEventRecord(stop), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+    ASSERT_EQ(cudaEventDestroy(start), cudaSuccess);
+    ASSERT_EQ(cudaEventDestroy(stop), cudaSuccess);
+    samples.push_back(ms * 1000.0 / iters);
+  }
+  std::sort(samples.begin(), samples.end());
+  *median_us = samples[samples.size() / 2];
+}
+
+// One way to launch the INT8-weight GEMM: the arguments tile_size,
+// stream_blocks and split_k of LiteRtNvidiaLaunchBf16Int8GemmNormedBlocks.
+struct Int8WeightLaunch {
+  int tile_size;
+  int stream_blocks;
+  int split_k;
+};
+
+// Returns whether `mode` is a supported launch configuration for `shape` under
+// LiteRtNvidiaLaunchBf16Int8GemmNormedBlocks (and fits its Stream-K workspace).
+bool Int8WeightLaunchSupported(const LiteRtNvidiaGemmShape& shape,
+                               const Int8WeightLaunch& mode) {
+  if (mode.tile_size == 0) {
+    return mode.stream_blocks == 0 && mode.split_k == 0;
+  }
+  if (mode.tile_size != 64 && mode.tile_size != 128 && mode.tile_size != 136) {
+    return false;
+  }
+  if (mode.stream_blocks < 0) return false;
+  if (mode.split_k == 0) return true;
+  if (mode.tile_size == 64 || mode.stream_blocks == 0) return false;
+  const size_t limit = LiteRtNvidiaInt8WeightGemmPartBytes(&shape);
+  if (limit == 0) return false;
+  const uint64_t row_tiles = static_cast<uint64_t>(shape.rows / 128);
+  const uint64_t col_tiles =
+      (static_cast<uint64_t>(shape.output_size) + mode.tile_size - 1) /
+      mode.tile_size;
+  const uint64_t slot_bytes = mode.tile_size == 136 ? 69632ull : 65536ull;
+  const uint64_t tiles = row_tiles * col_tiles;
+  const uint64_t max_slots = static_cast<uint64_t>(limit) / slot_bytes;
+  return tiles <= max_slots &&
+         static_cast<uint64_t>(mode.stream_blocks) <= max_slots - tiles;
+}
+
+// GEMM_W8_LAUNCHES lists the launches to time as tile_size[:stream_blocks[:
+// split_k]], separated by commas: "0,128,64,128:128,136:128:1" is the
+// launch's own choice, the two grids, 128 blocks over whole 128x128 tiles and
+// Stream-K with 128 blocks over the wide tiles. The default is "0". A launch
+// that the shape does not take prints "-". Each line gives the pre-pass alone,
+// then per launch the whole product with its pre-pass, its throughput and the
+// values that differ from the first launch's output; the last line gives the
+// time of the launches of one chunk.
+// GEMM_W8_COLD=N (default 1) gives the launches N copies of the weights, the
+// workspace and the output and takes them in turn. With 8 copies a launch
+// finds none of them in the device's cache, as in a model, whose other layers
+// use the cache between two launches of a product. The activations stay one
+// buffer: in a model the layer before has just written them.
+TEST(SubbyteGemmBenchmark, Int8WeightPrefillShapes) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const char* iters_env = std::getenv("GEMM_BENCH_ITERS");
+  const int iters = iters_env != nullptr ? std::atoi(iters_env) : 40;
+  const char* cold_env = std::getenv("GEMM_W8_COLD");
+  const int copies = cold_env != nullptr ? std::max(1, std::atoi(cold_env)) : 1;
+  std::vector<Int8WeightLaunch> launches;
+  const char* launches_env = std::getenv("GEMM_W8_LAUNCHES");
+  for (const char* p = launches_env != nullptr ? launches_env : "0";
+       *p != '\0';) {
+    Int8WeightLaunch launch = {0, 0, 0};
+    int* fields[] = {&launch.tile_size, &launch.stream_blocks, &launch.split_k};
+    for (int* field : fields) {
+      char* end = nullptr;
+      *field = static_cast<int>(std::strtol(p, &end, 10));
+      ASSERT_NE(end, p) << "GEMM_W8_LAUNCHES";
+      p = end;
+      if (*p != ':') break;
+      ++p;
+    }
+    launches.push_back(launch);
+    if (*p == ',') ++p;
+  }
+  std::vector<double> chunk_us(launches.size(), 0.0);
+  std::vector<size_t> mode_shapes(launches.size(), 0);
+  double chunk_prepass_us = 0.0;
+  for (const Int8WeightShape& entry : kInt8WeightShapes) {
+    const LiteRtNvidiaGemmShape& shape = entry.shape;
+    ASSERT_TRUE(LiteRtNvidiaSubbyteGemmSupports(&shape)) << entry.name;
+    const int input = shape.input_size;
+    const int output = shape.output_size;
+    uint32_t state = 2463534242u + shape.rows + input + output;
+    const auto next = [&]() -> float {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
+    };
+    std::vector<uint16_t> activation(static_cast<size_t>(shape.rows) * input);
+    for (size_t i = 0; i < activation.size(); ++i) {
+      activation[i] = FloatToBf16Bits(
+          next() * (1.0f + static_cast<float>((i / input) % 7)));
+    }
+    std::vector<uint8_t> weights(static_cast<size_t>(output) * input);
+    for (auto& byte : weights) {
+      state = state * 1664525u + 1013904223u;
+      byte = static_cast<uint8_t>(state >> 24);
+    }
+    std::vector<uint16_t> scales(output);
+    for (auto& scale : scales) {
+      scale = FloatToBf16Bits(0.002f + 0.004f * std::fabs(next()));
+    }
+    ASSERT_EQ(LiteRtNvidiaSubbyteGemmWeightBytes(&shape), weights.size());
+    auto activation_device = Allocate(activation.size() * 2);
+    auto scales_device = Allocate(scales.size() * 2);
+    const size_t output_bytes = static_cast<size_t>(shape.rows) * output * 2;
+    ASSERT_TRUE(activation_device && scales_device);
+    ASSERT_EQ(cudaMemcpy(activation_device.get(), activation.data(),
+                         activation.size() * 2, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(scales_device.get(), scales.data(), scales.size() * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    // The copies that the launches take in turn.
+    std::vector<CudaBuffer> weights_copies;
+    std::vector<CudaBuffer> workspaces;
+    std::vector<CudaBuffer> outputs;
+    for (int copy = 0; copy < copies; ++copy) {
+      weights_copies.push_back(Allocate(weights.size()));
+      workspaces.push_back(
+          Allocate(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape)));
+      outputs.push_back(Allocate(output_bytes));
+      ASSERT_TRUE(weights_copies.back() && workspaces.back() && outputs.back());
+      ASSERT_EQ(cudaMemcpy(weights_copies.back().get(), weights.data(),
+                           weights.size(), cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+    int turn = 0;
+    // The pre-pass writes the row scales, then the scaled rows, as the launch
+    // lays its workspace out.
+    const size_t scale_bytes =
+        (static_cast<size_t>(shape.rows) * sizeof(float) + 255) / 256 * 256;
+    const auto prepass = [&]() {
+      void* workspace = workspaces[turn++ % copies].get();
+      return LiteRtNvidiaLaunchGemmScaleRowsNormed(
+          activation_device.get(), nullptr, shape.rows, input, nullptr, 0.0f,
+          1.0f, static_cast<float*>(workspace),
+          static_cast<char*>(workspace) + scale_bytes, nullptr);
+    };
+    for (int i = 0; i < 3; ++i) ASSERT_EQ(prepass(), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    double prepass_us = 0.0;
+    ASSERT_NO_FATAL_FAILURE(MeasureMedianMicros(iters, prepass, &prepass_us));
+    chunk_prepass_us += prepass_us * entry.calls;
+    const double flops = 2.0 * shape.rows * static_cast<double>(output) * input;
+    std::printf("%-30s x%-2d pre-pass %5.1f us", entry.name, entry.calls,
+                prepass_us);
+    std::vector<uint16_t> reference;
+    for (size_t v = 0; v < launches.size(); ++v) {
+      const Int8WeightLaunch& mode = launches[v];
+      const auto launch = [&]() {
+        const int copy = turn++ % copies;
+        return LiteRtNvidiaLaunchBf16Int8GemmNormedBlocks(
+            &shape, activation_device.get(), nullptr, 0.0f, 1.0f,
+            static_cast<const uint8_t*>(weights_copies[copy].get()),
+            scales_device.get(), outputs[copy].get(), workspaces[copy].get(),
+            mode.tile_size, mode.stream_blocks, mode.split_k, nullptr);
+      };
+      for (const CudaBuffer& buffer : outputs) {
+        ASSERT_EQ(cudaMemset(buffer.get(), 0xff, output_bytes), cudaSuccess);
+      }
+      if (!Int8WeightLaunchSupported(shape, mode)) {
+        EXPECT_EQ(launch(), cudaErrorInvalidValue);
+        std::printf(" | %d:%d:%d -", mode.tile_size, mode.stream_blocks,
+                    mode.split_k);
+        continue;
+      }
+      ASSERT_EQ(launch(), cudaSuccess);
+      for (int i = 0; i < 2 * copies; ++i) ASSERT_EQ(launch(), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      double us = 0.0;
+      ASSERT_NO_FATAL_FAILURE(MeasureMedianMicros(iters, launch, &us));
+      chunk_us[v] += us * entry.calls;
+      ++mode_shapes[v];
+      std::vector<uint16_t> result(static_cast<size_t>(shape.rows) * output);
+      ASSERT_EQ(cudaMemcpy(result.data(), outputs[0].get(), output_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      size_t differing = 0;
+      if (reference.empty()) {
+        reference = result;
+      } else {
+        for (size_t i = 0; i < result.size(); ++i) {
+          differing += result[i] != reference[i];
+        }
+      }
+      std::printf(" | %d:%d:%d %5.1f us %5.1f TFLOPS diff %zu", mode.tile_size,
+                  mode.stream_blocks, mode.split_k, us, flops / us * 1e-6,
+                  differing);
+    }
+    if (reference.empty()) {
+      std::printf(" | -\n");
+    } else {
+      std::printf(" | %016llx\n",
+                  static_cast<unsigned long long>(Checksum(reference)));
+    }
+  }
+  const size_t total_shapes = std::size(kInt8WeightShapes);
+  std::printf("%-30s     pre-pass %5.2f ms", "one chunk",
+              chunk_prepass_us * 1e-3);
+  for (size_t v = 0; v < launches.size(); ++v) {
+    if (mode_shapes[v] == total_shapes) {
+      std::printf(" | %d:%d:%d %5.2f ms", launches[v].tile_size,
+                  launches[v].stream_blocks, launches[v].split_k,
+                  chunk_us[v] * 1e-3);
+    } else {
+      std::printf(" | %d:%d:%d n/a (%zu/%zu)", launches[v].tile_size,
+                  launches[v].stream_blocks, launches[v].split_k,
+                  mode_shapes[v], total_shapes);
+    }
+  }
+  std::printf("\n");
 }
 
 }  // namespace

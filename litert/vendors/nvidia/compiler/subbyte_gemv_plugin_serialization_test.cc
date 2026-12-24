@@ -240,7 +240,7 @@ constexpr nvinfer1::DataType kInt64 = nvinfer1::DataType::kINT64;
 TEST(SubbyteGemvPluginSerializationTest,
      FormsWithoutZeroPointsKeepTheirFields) {
   ASSERT_NE(Creator(), nullptr);
-  EXPECT_EQ(Creator()->getFieldNames()->nbFields, 20);
+  EXPECT_EQ(Creator()->getFieldNames()->nbFields, 21);
   // A scale per 32 input dims, per-channel scales, and a wide scale block
   // without zero points all serialize the thirteen fields they always did:
   // an engine of an existing model does not change.
@@ -737,6 +737,139 @@ TEST(SubbyteGemvPluginSerializationTest,
       }
     }
   }
+}
+
+TEST(SubbyteGemvPluginSerializationTest,
+     Int8GemmStreamKWorkspaceSerializationAndDynamicProfile) {
+  auto* creator = Creator();
+  ASSERT_NE(creator, nullptr);
+
+  // Newly created INT8 GEMM serializes int8_stream_k_workspace = 1.
+  Form form;
+  form.bit_width = 8;
+  form.rows = 2048;
+  form.columns = 512;
+  form.gemm = true;
+  form.scale_block = 0;
+  const PluginPtr plugin = Create(form);
+  ASSERT_NE(plugin, nullptr);
+  const auto* fields = RuntimeOf(plugin.get())->getFieldsToSerialize();
+  ASSERT_NE(fields, nullptr);
+  std::vector<std::string> expected = LegacyFieldNames();
+  expected.push_back("int8_stream_k_workspace");
+  EXPECT_EQ(FieldNames(fields), expected);
+  EXPECT_EQ(FieldValue(fields, "int8_stream_k_workspace"), 1);
+
+  const PluginPtr cloned(plugin->clone());
+  ASSERT_NE(cloned, nullptr);
+  EXPECT_EQ(FieldValue(RuntimeOf(cloned.get())->getFieldsToSerialize(),
+                       "int8_stream_k_workspace"),
+            1);
+  const PluginPtr restored(creator->createPlugin(
+      "int8_gemm_new", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(FieldValue(RuntimeOf(restored.get())->getFieldsToSerialize(),
+                       "int8_stream_k_workspace"),
+            1);
+
+  // Legacy INT8 GEMM (serialized without int8_stream_k_workspace) deserializes
+  // with splitting disabled and workspace excluding Stream-K parts.
+  std::vector<nvinfer1::PluginField> legacy_fields;
+  for (int32_t i = 0; i < fields->nbFields; ++i) {
+    if (std::strcmp(fields->fields[i].name, "int8_stream_k_workspace") != 0) {
+      legacy_fields.push_back(fields->fields[i]);
+    }
+  }
+  const nvinfer1::PluginFieldCollection legacy_collection = {
+      static_cast<int32_t>(legacy_fields.size()), legacy_fields.data()};
+  const PluginPtr legacy(creator->createPlugin(
+      "int8_gemm_legacy", &legacy_collection,
+      nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(legacy, nullptr);
+  EXPECT_EQ(FindField(RuntimeOf(legacy.get())->getFieldsToSerialize(),
+                      "int8_stream_k_workspace"),
+            nullptr);
+
+  // Dynamic profile [128, 512, 1024] for K=512, N=2048: 512 and 896 rows need
+  // Stream-K parts while 1024 rows does not.
+  auto make_io = [&](int32_t min_rows, int32_t opt_rows, int32_t max_rows) {
+    std::array<nvinfer1::DynamicPluginTensorDesc, 4> io{};
+    io[0].desc.type = kBf16;
+    io[0].desc.dims = nvinfer1::Dims3{1, -1, form.columns};
+    io[0].min = nvinfer1::Dims3{1, min_rows, form.columns};
+    io[0].opt = nvinfer1::Dims3{1, opt_rows, form.columns};
+    io[0].max = nvinfer1::Dims3{1, max_rows, form.columns};
+    io[1].desc.type = kInt8;
+    io[1].desc.dims = nvinfer1::Dims{1, {form.rows * form.columns}};
+    io[1].min = io[1].opt = io[1].max = io[1].desc.dims;
+    io[2].desc.type = kBf16;
+    io[2].desc.dims = nvinfer1::Dims{1, {form.rows}};
+    io[2].min = io[2].opt = io[2].max = io[2].desc.dims;
+    io[3].desc.type = kBf16;
+    io[3].desc.dims = nvinfer1::Dims3{1, -1, form.rows};
+    io[3].min = nvinfer1::Dims3{1, min_rows, form.rows};
+    io[3].opt = nvinfer1::Dims3{1, opt_rows, form.rows};
+    io[3].max = nvinfer1::Dims3{1, max_rows, form.rows};
+    for (auto& d : io) d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+    return io;
+  };
+
+  auto dyn_io = make_io(128, 512, 1024);
+  const LiteRtNvidiaGemmShape shape512 = {512, 512, 2048, 0, 0, 8};
+  const LiteRtNvidiaGemmShape shape896 = {896, 512, 2048, 0, 0, 8};
+  const LiteRtNvidiaGemmShape shape1024 = {1024, 512, 2048, 0, 0, 8};
+  const size_t dyn_ws =
+      BuildOf(restored.get())->getWorkspaceSize(dyn_io.data(), 3, &dyn_io[3], 1);
+  EXPECT_EQ(dyn_ws, LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape896));
+  EXPECT_GE(dyn_ws, LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape512));
+  EXPECT_GE(dyn_ws, LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape1024));
+
+  auto static_io = make_io(1024, 1024, 1024);
+  EXPECT_EQ(BuildOf(restored.get())
+                ->getWorkspaceSize(static_io.data(), 3, &static_io[3], 1),
+            LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape1024));
+
+  auto split_io = make_io(512, 512, 512);
+  EXPECT_EQ(BuildOf(legacy.get())
+                ->getWorkspaceSize(split_io.data(), 3, &split_io[3], 1),
+            LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape512) -
+                LiteRtNvidiaInt8WeightGemmPartBytes(&shape512));
+
+  // Invalid int8_stream_k_workspace field values or non-INT8-GEMM targets fail.
+  int32_t two = 2;
+  int32_t one = 1;
+  int32_t zero = 0;
+  int32_t bits4 = 4;
+  std::vector<nvinfer1::PluginField> bad_val = legacy_fields;
+  bad_val.push_back({"int8_stream_k_workspace", &two,
+                     nvinfer1::PluginFieldType::kINT32, 1});
+  nvinfer1::PluginFieldCollection bad_col = {
+      static_cast<int32_t>(bad_val.size()), bad_val.data()};
+  EXPECT_EQ(creator->createPlugin("bad_val", &bad_col,
+                                  nvinfer1::TensorRTPhase::kRUNTIME),
+            nullptr);
+
+  std::vector<nvinfer1::PluginField> bad_gemv = legacy_fields;
+  for (auto& f : bad_gemv) {
+    if (std::strcmp(f.name, "gemm") == 0) f.data = &zero;
+  }
+  bad_gemv.push_back({"int8_stream_k_workspace", &one,
+                      nvinfer1::PluginFieldType::kINT32, 1});
+  bad_col = {static_cast<int32_t>(bad_gemv.size()), bad_gemv.data()};
+  EXPECT_EQ(creator->createPlugin("bad_gemv", &bad_col,
+                                  nvinfer1::TensorRTPhase::kRUNTIME),
+            nullptr);
+
+  std::vector<nvinfer1::PluginField> bad_bits = legacy_fields;
+  for (auto& f : bad_bits) {
+    if (std::strcmp(f.name, "bit_width") == 0) f.data = &bits4;
+  }
+  bad_bits.push_back({"int8_stream_k_workspace", &one,
+                      nvinfer1::PluginFieldType::kINT32, 1});
+  bad_col = {static_cast<int32_t>(bad_bits.size()), bad_bits.data()};
+  EXPECT_EQ(creator->createPlugin("bad_bits", &bad_col,
+                                  nvinfer1::TensorRTPhase::kRUNTIME),
+            nullptr);
 }
 
 }  // namespace

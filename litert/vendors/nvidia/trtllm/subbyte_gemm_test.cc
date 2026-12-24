@@ -1611,6 +1611,399 @@ TEST(SubbyteGemmTest, Int8WeightSmallAndLargeTilesAreBitIdentical) {
   }
 }
 
+// The operands of an INT8-weight GEMM on the device.
+struct Int8WeightProduct {
+  LiteRtNvidiaGemmShape shape;
+  CudaAllocation activation;
+  CudaAllocation weights;
+  CudaAllocation scales;
+  CudaAllocation workspace;
+  CudaAllocation output;
+
+  // The output of one way to launch the product
+  // (LiteRtNvidiaLaunchBf16Int8GemmNormedBlocks).
+  std::vector<uint16_t> Run(int tile_size, int stream_blocks,
+                            int split_k) const {
+    const size_t count = static_cast<size_t>(shape.rows) * shape.output_size;
+    EXPECT_EQ(cudaMemset(output.get(), 0xff, count * sizeof(uint16_t)),
+              cudaSuccess);
+    EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8GemmNormedBlocks(
+                  &shape, activation.get(), nullptr, 0.0f, 1.0f,
+                  static_cast<const uint8_t*>(weights.get()), scales.get(),
+                  output.get(), workspace.get(), tile_size, stream_blocks,
+                  split_k, /*stream=*/nullptr),
+              cudaSuccess)
+        << "tile_size=" << tile_size << " stream_blocks=" << stream_blocks
+        << " split_k=" << split_k;
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> host(count);
+    EXPECT_EQ(cudaMemcpy(host.data(), output.get(), count * sizeof(uint16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return host;
+  }
+};
+
+// With `exact`, activations of 0, 1 and -1 and weights in [-15, 15]: a row is
+// scaled to 0.5 in magnitude, so 128 products add up to a multiple of 0.5 of
+// at most 960, which FP16 holds, and the FP32 sums of those are exact in any
+// order. Otherwise activations in [-2, 2) and weights in [-128, 127].
+Int8WeightProduct MakeInt8WeightProduct(const LiteRtNvidiaGemmShape& shape,
+                                        bool exact) {
+  uint32_t state =
+      55112233u + shape.rows + shape.input_size + shape.output_size;
+  const auto next = [&]() -> float {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
+  };
+  std::vector<uint16_t> activation(static_cast<size_t>(shape.rows) *
+                                   shape.input_size);
+  for (auto& value : activation) {
+    const float x = next();
+    value = FloatToBf16Bits(
+        exact ? (x > 0.75f ? 1.0f : x < -0.75f ? -1.0f : 0.0f) : x * 2.0f);
+  }
+  std::vector<int8_t> weights(static_cast<size_t>(shape.output_size) *
+                              shape.input_size);
+  for (auto& w : weights) {
+    state = state * 1664525u + 1013904223u;
+    const int8_t value = static_cast<int8_t>(state >> 24);
+    w = exact ? static_cast<int8_t>(value % 16) : value;
+  }
+  std::vector<uint16_t> scales(shape.output_size);
+  for (auto& scale : scales) {
+    scale = FloatToBf16Bits(0.002f + 0.004f * std::fabs(next()));
+  }
+  Int8WeightProduct product;
+  product.shape = shape;
+  product.activation = Upload(activation);
+  product.weights = Upload(weights);
+  product.scales = Upload(scales);
+  product.workspace =
+      AllocateCuda(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape));
+  product.output = AllocateCuda(static_cast<size_t>(shape.rows) *
+                                shape.output_size * sizeof(uint16_t));
+  return product;
+}
+
+// Blocks that walk whole tiles store what the 2-D grid of 128x128 tiles
+// stores, for every tile size and block count: fewer blocks than tiles, as
+// many, and more. The shapes have a tail of channels, an odd count of chunks,
+// a single chunk, and channels that the tile of 136 weight rows covers with
+// fewer tiles.
+TEST(SubbyteGemmTest, Int8WeightBlocksOverWholeTilesAreBitIdentical) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {128, 192, 260, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {256, 512, 66, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {1024, 256, 512, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {256, 320, 1032, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {128, 64, 130, kLiteRtNvidiaGemmGateNone, 0, 8},
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << shape.rows << " in=" << shape.input_size
+                 << " out=" << shape.output_size);
+    const Int8WeightProduct product =
+        MakeInt8WeightProduct(shape, /*exact=*/false);
+    const std::vector<uint16_t> grid = product.Run(128, 0, 0);
+    const int tiles = shape.rows / 128 * ((shape.output_size + 127) / 128);
+    EXPECT_EQ(product.Run(64, 0, 0), grid);
+    EXPECT_EQ(product.Run(136, 0, 0), grid);
+    for (const int blocks : {1, 3, tiles, tiles + 7}) {
+      EXPECT_EQ(product.Run(128, blocks, 0), grid) << "blocks=" << blocks;
+    }
+    EXPECT_EQ(product.Run(64, 5, 0), grid);
+    EXPECT_EQ(product.Run(136, 2, 0), grid);
+  }
+}
+
+// Stream-K adds the FP32 sums of a tile's blocks of 128 input dims in another
+// grouping than the grid. On operands whose sums are exact it stores what the
+// grid stores, for both tiles and every block count: a block per tile and
+// fewer, parts that end inside a tile, a block per 128 input dims, and more
+// blocks than there are blocks of 128 input dims.
+TEST(SubbyteGemmTest, Int8WeightStreamKIsBitIdenticalForExactSums) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  struct StreamCase {
+    LiteRtNvidiaGemmShape shape;
+    std::vector<int> blocks;
+  };
+  const StreamCase cases[] = {
+      // 6 tiles of 128 columns or 4 of 136, 16 blocks of 128 input dims each.
+      {{256, 2048, 260, kLiteRtNvidiaGemmGateNone, 0, 8},
+       {2, 3, 7, 61, 64, 96, 105, 176}},
+      // 11 chunks: the last block of 128 input dims holds one chunk.
+      {{128, 704, 130, kLiteRtNvidiaGemmGateNone, 0, 8}, {2, 5, 6, 12, 13, 30}},
+      // Two blocks of 128 input dims per tile.
+      {{1024, 256, 136, kLiteRtNvidiaGemmGateNone, 0, 8}, {3, 16, 31, 40}},
+  };
+  for (const StreamCase& stream_case : cases) {
+    const LiteRtNvidiaGemmShape& shape = stream_case.shape;
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << shape.rows << " in=" << shape.input_size
+                 << " out=" << shape.output_size);
+    ASSERT_GT(LiteRtNvidiaInt8WeightGemmPartBytes(&shape), 0u);
+    const Int8WeightProduct product =
+        MakeInt8WeightProduct(shape, /*exact=*/true);
+    const std::vector<uint16_t> grid = product.Run(128, 0, 0);
+    // The operands must not make every output zero.
+    ASSERT_GT(std::count_if(grid.begin(), grid.end(),
+                            [](uint16_t bits) { return (bits & 0x7fff) != 0; }),
+              static_cast<ptrdiff_t>(grid.size() / 2));
+    for (const int tile_size : {128, 136}) {
+      for (const int blocks : stream_case.blocks) {
+        EXPECT_EQ(product.Run(tile_size, blocks, 1), grid)
+            << "tile_size=" << tile_size << " blocks=" << blocks;
+      }
+    }
+  }
+}
+
+struct ScopedInt8WeightGemmStream {
+  explicit ScopedInt8WeightGemmStream(int32_t mode) {
+    LiteRtNvidiaSetInt8WeightGemmStream(mode);
+  }
+  ~ScopedInt8WeightGemmStream() { LiteRtNvidiaSetInt8WeightGemmStream(-1); }
+};
+
+// On operands whose FP32 sums round, Stream-K stays within one BF16 step of
+// the grid, on few outputs: the HyperConnection down projection of Qwen 4.
+TEST(SubbyteGemmTest, Int8WeightStreamKStaysWithinOutputRounding) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const LiteRtNvidiaGemmShape shape = {1024, 8192, 260,
+                                       kLiteRtNvidiaGemmGateNone, 0, 8};
+  const Int8WeightProduct product =
+      MakeInt8WeightProduct(shape, /*exact=*/false);
+  const std::vector<uint16_t> grid = product.Run(128, 0, 0);
+  const struct {
+    int tile_size;
+    int blocks;
+  } launches[] = {{128, 128}, {136, 128}, {136, 84}, {136, 176}};
+  for (const auto& launch : launches) {
+    SCOPED_TRACE(::testing::Message() << "tile_size=" << launch.tile_size
+                                      << " blocks=" << launch.blocks);
+    const std::vector<uint16_t> split =
+        product.Run(launch.tile_size, launch.blocks, 1);
+    ASSERT_EQ(split.size(), grid.size());
+    size_t differing = 0;
+    for (size_t i = 0; i < grid.size(); ++i) {
+      if (split[i] == grid[i]) continue;
+      ++differing;
+      const float a = Bf16BitsToFloat(split[i]);
+      const float b = Bf16BitsToFloat(grid[i]);
+      // BF16 keeps 8 significant bits: neighbors are 2^-7 apart at most.
+      ASSERT_LE(std::fabs(a - b),
+                std::max(std::fabs(a), std::fabs(b)) * 0.0078125f)
+          << "index " << i;
+    }
+    EXPECT_LE(differing, grid.size() / 1000);
+  }
+  // The launch's own choice with Stream-K on: the same bound.
+  std::vector<uint16_t> split;
+  {
+    ScopedInt8WeightGemmStream guard(1);
+    split = product.Run(0, 0, 0);
+  }
+  ASSERT_EQ(split.size(), grid.size());
+  for (size_t i = 0; i < grid.size(); ++i) {
+    if (split[i] == grid[i]) continue;
+    const float a = Bf16BitsToFloat(split[i]);
+    const float b = Bf16BitsToFloat(grid[i]);
+    ASSERT_LE(std::fabs(a - b),
+              std::max(std::fabs(a), std::fabs(b)) * 0.0078125f)
+        << "index " << i;
+  }
+}
+
+// The launch's own choice stores what the grid stores when
+// LITERT_NVIDIA_INT8_GEMM_STREAM, here through its override, keeps the grids
+// (0) or whole tiles per block (2): a product that Stream-K would split, one
+// with more tiles than multiprocessors, and one between the two.
+TEST(SubbyteGemmTest, Int8WeightStreamSwitchKeepsOutputs) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {256, 2048, 260, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {1024, 256, 8192, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {1024, 512, 1280, kLiteRtNvidiaGemmGateNone, 0, 8},
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << shape.rows << " in=" << shape.input_size
+                 << " out=" << shape.output_size);
+    const Int8WeightProduct product =
+        MakeInt8WeightProduct(shape, /*exact=*/false);
+    const std::vector<uint16_t> grid = product.Run(128, 0, 0);
+    for (const int mode : {0, 2}) {
+      ScopedInt8WeightGemmStream guard(mode);
+      EXPECT_EQ(product.Run(0, 0, 0), grid) << "mode=" << mode;
+    }
+  }
+}
+
+TEST(SubbyteGemmTest, Int8WeightStreamKPartBytesAndRejects) {
+  const LiteRtNvidiaGemmShape down = {1024, 8192, 260,
+                                      kLiteRtNvidiaGemmGateNone, 0, 8};
+  const LiteRtNvidiaGemmShape gate_up = {1024, 2048, 1280,
+                                         kLiteRtNvidiaGemmGateNone, 0, 8};
+  const LiteRtNvidiaGemmShape up = {1024, 256, 8192,
+                                    kLiteRtNvidiaGemmGateNone, 0, 8};
+  const LiteRtNvidiaGemmShape one_chunk = {1024, 64, 260,
+                                           kLiteRtNvidiaGemmGateNone, 0, 8};
+  const LiteRtNvidiaGemmShape int4 = {1024, 8192, 260,
+                                      kLiteRtNvidiaGemmGateNone, 0, 4};
+  // A slot per block, 176 at most, and per tile: 16 tiles of 136 weight rows
+  // (17 vectors of 16 bytes per thread), 80 tiles of 128 (16 vectors).
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmPartBytes(&down),
+            (176u + 16u) * 17u * 256u * 16u);
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmPartBytes(&gate_up),
+            (176u + 80u) * 16u * 256u * 16u);
+  // Tiles for every block, one chunk, INT4 weights: no Stream-K.
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmPartBytes(&up), 0u);
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmPartBytes(&one_chunk), 0u);
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmPartBytes(&int4), 0u);
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmPartBytes(nullptr), 0u);
+  // The parts follow the row scales and the scaled rows.
+  const size_t rows_bytes = 4096u + 1024u * 8192u * 2u;
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&down),
+            rows_bytes + LiteRtNvidiaInt8WeightGemmPartBytes(&down));
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&int4), rows_bytes);
+
+  uint16_t sentinel = 0;
+  uint8_t byte_sentinel = 0;
+  const auto launch = [&](const LiteRtNvidiaGemmShape& shape, int tile_size,
+                          int stream_blocks, int split_k) {
+    return LiteRtNvidiaLaunchBf16Int8GemmNormedBlocks(
+        &shape, &sentinel, nullptr, 0.0f, 1.0f, &byte_sentinel, &sentinel,
+        &sentinel, &sentinel, tile_size, stream_blocks, split_k, nullptr);
+  };
+  // No such tile, blocks for the launch's own choice, Stream-K on the small
+  // tile or on the grid, parts that the workspace has no room for, a negative
+  // block count, and 2-D grids that exceed CUDA's gridDim.y limit (65535).
+  EXPECT_EQ(launch(down, 32, 0, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(down, 0, 128, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(down, 0, 0, 1), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(down, 64, 128, 1), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(down, 128, 0, 1), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(up, 128, 128, 1), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(down, 136, 100000, 1), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(down, 128, -1, 0), cudaErrorInvalidValue);
+  const LiteRtNvidiaGemmShape too_wide = {128, 128, 65536 * 128,
+                                          kLiteRtNvidiaGemmGateNone, 0, 8};
+  EXPECT_EQ(launch(too_wide, 128, 0, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(too_wide, 64, 0, 0), cudaErrorInvalidValue);
+  {
+    ScopedInt8WeightGemmStream guard(0);
+    EXPECT_EQ(launch(too_wide, 0, 0, 0), cudaErrorInvalidValue);
+  }
+  // Column tile endpoints that would exceed INT32_MAX (e.g. N = 2,147,483,646
+  // with tile 136, where n0 + kMainCols would overflow 32-bit int).
+  const LiteRtNvidiaGemmShape near_int_max = {128, 64, 2147483646,
+                                              kLiteRtNvidiaGemmGateNone, 0, 8};
+  EXPECT_EQ(launch(near_int_max, 136, 128, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(near_int_max, 128, 128, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(near_int_max, 64, 128, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(near_int_max, 0, 0, 0), cudaErrorInvalidValue);
+  const LiteRtNvidiaGemmShape past_large_bound = {
+      128, 64, 2147483522, kLiteRtNvidiaGemmGateNone, 0, 8};
+  EXPECT_EQ(launch(past_large_bound, 136, 128, 0), cudaErrorInvalidValue);
+  EXPECT_EQ(launch(past_large_bound, 128, 128, 0), cudaErrorInvalidValue);
+  const LiteRtNvidiaGemmShape past_small_bound = {
+      128, 64, 2147483586, kLiteRtNvidiaGemmGateNone, 0, 8};
+  EXPECT_EQ(launch(past_small_bound, 64, 128, 0), cudaErrorInvalidValue);
+}
+
+TEST(SubbyteGemmTest, Int8WeightWorkspaceRowRangeBoundsNonMonotonicSplit) {
+  // With K=512, N=2048: 1024 rows has 128 tiles (> 176*2/3), so PartBytes == 0,
+  // while 512..896 rows qualify for Stream-K parts and need more workspace.
+  const LiteRtNvidiaGemmShape max_shape = {1024, 512, 2048,
+                                           kLiteRtNvidiaGemmGateNone, 0, 8};
+  const LiteRtNvidiaGemmShape mid_shape = {512, 512, 2048,
+                                           kLiteRtNvidiaGemmGateNone, 0, 8};
+  const LiteRtNvidiaGemmShape peak_shape = {896, 512, 2048,
+                                            kLiteRtNvidiaGemmGateNone, 0, 8};
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmPartBytes(&max_shape), 0u);
+  EXPECT_GT(LiteRtNvidiaInt8WeightGemmPartBytes(&mid_shape), 0u);
+  EXPECT_GT(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&mid_shape),
+            LiteRtNvidiaSubbyteGemmWorkspaceBytes(&max_shape));
+
+  const size_t dynamic_ws =
+      LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(128, &max_shape);
+  EXPECT_EQ(dynamic_ws, LiteRtNvidiaSubbyteGemmWorkspaceBytes(&peak_shape));
+  for (int32_t rows = 128; rows <= 1024; rows += 128) {
+    LiteRtNvidiaGemmShape s = max_shape;
+    s.rows = rows;
+    EXPECT_GE(dynamic_ws, LiteRtNvidiaSubbyteGemmWorkspaceBytes(&s))
+        << "rows=" << rows;
+  }
+  // A static [1024, 1024] profile adds no Stream-K overhead.
+  EXPECT_EQ(
+      LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(1024, &max_shape),
+      LiteRtNvidiaSubbyteGemmWorkspaceBytes(&max_shape));
+  // Non-multiple-of-128 profile bounds round inward to supported multiples.
+  LiteRtNvidiaGemmShape unaligned_max = max_shape;
+  unaligned_max.rows = 1000;
+  EXPECT_EQ(
+      LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(1, &unaligned_max),
+      LiteRtNvidiaSubbyteGemmWorkspaceBytes(&peak_shape));
+  // Invalid ranges or non-INT8 shapes return 0.
+  EXPECT_EQ(
+      LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(2048, &max_shape),
+      0u);
+  EXPECT_EQ(LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(128, nullptr),
+            0u);
+}
+
+TEST(SubbyteGemmTest, Int8WeightNoSplitMatchesGridWithoutWritingParts) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const LiteRtNvidiaGemmShape shape = {1024, 8192, 260,
+                                       kLiteRtNvidiaGemmGateNone, 0, 8};
+  ASSERT_GT(LiteRtNvidiaInt8WeightGemmPartBytes(&shape), 0u);
+  const Int8WeightProduct product =
+      MakeInt8WeightProduct(shape, /*exact=*/false);
+  const std::vector<uint16_t> grid = product.Run(128, 0, 0);
+
+  const size_t legacy_ws =
+      LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape) -
+      LiteRtNvidiaInt8WeightGemmPartBytes(&shape);
+  constexpr size_t kCanaryBytes = 65536;
+  auto workspace = AllocateCuda(legacy_ws + kCanaryBytes);
+  ASSERT_NE(workspace, nullptr);
+  ASSERT_EQ(cudaMemset(static_cast<char*>(workspace.get()) + legacy_ws, 0x5a,
+                       kCanaryBytes),
+            cudaSuccess);
+  const size_t count = static_cast<size_t>(shape.rows) * shape.output_size;
+  ASSERT_EQ(cudaMemset(product.output.get(), 0xff, count * sizeof(uint16_t)),
+            cudaSuccess);
+  cudaError_t status = cudaSuccess;
+  {
+    ScopedInt8WeightGemmStream guard(1);
+    status = LiteRtNvidiaLaunchBf16Int8GemmNormedNoSplit(
+        &shape, product.activation.get(), nullptr, 0.0f, 1.0f,
+        static_cast<const uint8_t*>(product.weights.get()),
+        product.scales.get(), product.output.get(), workspace.get(),
+        /*stream=*/nullptr);
+  }
+  ASSERT_EQ(status, cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint16_t> actual(count);
+  ASSERT_EQ(cudaMemcpy(actual.data(), product.output.get(),
+                       count * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(actual, grid);
+
+  std::vector<uint8_t> canary(kCanaryBytes);
+  ASSERT_EQ(cudaMemcpy(canary.data(),
+                       static_cast<const char*>(workspace.get()) + legacy_ws,
+                       kCanaryBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_TRUE(std::all_of(canary.begin(), canary.end(),
+                          [](uint8_t b) { return b == 0x5a; }));
+}
+
 // Valid-row-group gating and compact 64-row expert tiles in the grouped GEMM
 // against the dense GEMM: covers every valid-group count 1..4 (1, 16, 17, 32,
 // 33, 48, 49, 64 active rows), non-contiguous -1 gaps, a zero row carrying a

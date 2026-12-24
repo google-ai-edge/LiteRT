@@ -265,29 +265,84 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGemmBlockSums(
     float* block_sums, cudaStream_t stream);
 
 // Whether the current device can run the INT8-weight FP16 tensor-core GEMM
-// (compute capability 8.0 or newer with at least 84 KB of opt-in shared memory
+// (compute capability 8.0 or newer with at least 86 KB of opt-in shared memory
 // per block).
 extern "C" bool LiteRtNvidiaInt8WeightGemmAvailable();
 
 // FP16 tensor-core GEMM of BF16 activation rows with signed INT8 per-channel
 // row-major weights [output_size, input_size] and BF16 per-channel scales
 // (subbyte_gemm_w8.cu). Reuses the power-of-two FP16 activation pre-pass and
-// converts INT8 weights exactly to FP16 in registers. Selects a bit-identical
-// 64x64 tile when the 128x128 grid has fewer blocks than device SMs.
+// converts INT8 weights exactly to FP16 in registers. The launch shares its
+// tiles between the device's multiprocessors: a 2-D grid of 64x64 or 128x128
+// tiles, or one block per multiprocessor that walks whole 128x128 tiles when
+// the tiles outnumber the multiprocessors. The outputs are bit-identical
+// either way. LITERT_NVIDIA_INT8_GEMM_STREAM=0 keeps the 2-D grids.
+// With LITERT_NVIDIA_INT8_GEMM_STREAM_K=1 a launch whose tiles would leave a
+// third of the multiprocessors idle is a Stream-K launch: it splits a tile's
+// input dims between blocks at multiples of 128 and adds the FP32 sums of the
+// parts in a second launch. A sum whose FP32 additions round can then differ
+// in its last bit from the grids' sum.
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8GemmNormed(
     const LiteRtNvidiaGemmShape* shape, const void* activation,
     const float* norm_scale, float norm_eps, float norm_multiplier,
     const uint8_t* weights, const void* scales, void* output, void* workspace,
     cudaStream_t stream);
 
+// Same as LiteRtNvidiaLaunchBf16Int8GemmNormed without Stream-K splitting:
+// uses whole tiles per block or 2-D grids and never accesses Stream-K parts
+// past the scaled rows, for engines serialized without parts workspace.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8GemmNormedNoSplit(
+    const LiteRtNvidiaGemmShape* shape, const void* activation,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    const uint8_t* weights, const void* scales, void* output, void* workspace,
+    cudaStream_t stream);
+
 // Same as LiteRtNvidiaLaunchBf16Int8GemmNormed with explicit tile selection:
-// `tile_size` == 0 selects automatically, 64 forces the 64x64 kernel, and 128
-// forces the 128x128 kernel.
+// `tile_size` == 0 selects automatically, 64 forces the 2-D grid of 64x64
+// tiles, and 128 forces the 2-D grid of 128x128 tiles.
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8GemmNormedTile(
     const LiteRtNvidiaGemmShape* shape, const void* activation,
     const float* norm_scale, float norm_eps, float norm_multiplier,
     const uint8_t* weights, const void* scales, void* output, void* workspace,
     int32_t tile_size, cudaStream_t stream);
+
+// The same with the blocks of the launch chosen too, for tests and benchmarks.
+// `tile_size` is 64, 128 or 136 weight rows per tile (136: 128 activation rows
+// by 17 groups of 8 weight rows), or 0 for the launch's own choice with
+// `stream_blocks` and `split_k` 0. `stream_blocks` == 0 is the 2-D grid, one
+// tile per block. Otherwise that many blocks walk the tiles in order: whole
+// tiles each, or with `split_k` != 0 (tile_size 128 or 136) Stream-K, whose
+// parts must fit LiteRtNvidiaInt8WeightGemmPartBytes: a slot of 65,536 bytes
+// (69,632 for tile_size 136) per block and per tile.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8GemmNormedBlocks(
+    const LiteRtNvidiaGemmShape* shape, const void* activation,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    const uint8_t* weights, const void* scales, void* output, void* workspace,
+    int32_t tile_size, int32_t stream_blocks, int32_t split_k,
+    cudaStream_t stream);
+
+// The bytes that LiteRtNvidiaSubbyteGemmWorkspaceBytes holds for the parts of
+// a Stream-K launch of the INT8-weight GEMM, after the scaled rows: 0 for a
+// shape that no device splits (INT4 weights, tiles for more than two thirds
+// of 176 blocks, or fewer than 192 input dims). The workspace holds them
+// whether or not Stream-K is on, so that the switch needs no other engine.
+extern "C" size_t LiteRtNvidiaInt8WeightGemmPartBytes(
+    const LiteRtNvidiaGemmShape* shape);
+
+// The largest workspace bytes needed by LiteRtNvidiaLaunchBf16Int8GemmNormed
+// for any supported row count in [min_rows, max_shape->rows] (multiples of
+// 128) with max_shape's other dimensions and weight_bits == 8. Bounds
+// dynamic profiles where smaller row counts qualify for Stream-K parts while
+// larger row counts do not.
+extern "C" size_t LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(
+    int32_t min_rows, const LiteRtNvidiaGemmShape* max_shape);
+
+// Overrides LITERT_NVIDIA_INT8_GEMM_STREAM and
+// LITERT_NVIDIA_INT8_GEMM_STREAM_K for tests: 0 keeps the 2-D grids of the
+// INT8-weight GEMM, 1 lets it split the input dims of a tile between blocks
+// (Stream-K), 2 lets its blocks walk whole tiles, and any other value restores
+// the environment variables.
+extern "C" void LiteRtNvidiaSetInt8WeightGemmStream(int32_t mode);
 
 // The same product on the int8 tensor cores (subbyte_gemm_int8.cu): int8
 // activations per block of 128 input dims, the 32 input dims with the largest

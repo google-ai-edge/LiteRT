@@ -802,12 +802,18 @@ TEST(SubbyteGemvPluginTest, Int8ManyRowsRunAsGemmAndShareHolder) {
       kWeightOffset, kGranule));
   ASSERT_NE(gemv_plugin, nullptr);
   ASSERT_NE(gemm_plugin, nullptr);
+  const auto* gemv_fields = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+                                gemv_plugin->getCapabilityInterface(
+                                    nvinfer1::PluginCapabilityType::kRUNTIME))
+                                ->getFieldsToSerialize();
+  ASSERT_NE(gemv_fields, nullptr);
+  EXPECT_EQ(gemv_fields->nbFields, 13);
   const auto* gemm_fields = static_cast<nvinfer1::IPluginV3OneRuntime*>(
                                 gemm_plugin->getCapabilityInterface(
                                     nvinfer1::PluginCapabilityType::kRUNTIME))
                                 ->getFieldsToSerialize();
   ASSERT_NE(gemm_fields, nullptr);
-  EXPECT_EQ(gemm_fields->nbFields, 13);
+  EXPECT_EQ(gemm_fields->nbFields, 14);
 
   TestLogger logger;
   std::unique_ptr<nvinfer1::IBuilder> builder(
@@ -965,6 +971,287 @@ TEST(SubbyteGemvPluginTest, Int8ManyRowsRunAsGemmAndShareHolder) {
                 /*bit_width=*/8, kChannels, /*columns=*/48, /*gate=*/0,
                 /*gemm=*/true),
             nullptr);
+}
+
+// Legacy serialized INT8 GEMM engines (without int8_stream_k_workspace) must
+// run without Stream-K splitting so they never write past their smaller
+// workspace, and dynamic-profile engines whose smaller row counts qualify for
+// Stream-K while max rows does not must allocate enough workspace for both.
+TEST(SubbyteGemvPluginTest, Int8GemmLegacyPluginAndDynamicProfileWorkspace) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  EnsureSubbyteGemvPluginRegistered();
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaSubbyteGemv", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  struct ScopedInt8StreamOverride {
+    explicit ScopedInt8StreamOverride(int32_t mode) {
+      LiteRtNvidiaSetInt8WeightGemmStream(mode);
+    }
+    ~ScopedInt8StreamOverride() { LiteRtNvidiaSetInt8WeightGemmStream(-1); }
+  };
+  struct CudaDeleter {
+    void operator()(void* ptr) const {
+      if (ptr != nullptr) cudaFree(ptr);
+    }
+  };
+  using UniqueCudaPtr = std::unique_ptr<void, CudaDeleter>;
+  const auto alloc_cuda = [](size_t bytes) {
+    void* ptr = nullptr;
+    EXPECT_EQ(cudaMalloc(&ptr, bytes), cudaSuccess);
+    return UniqueCudaPtr(ptr);
+  };
+
+  // Part 1: Deserialized legacy INT8 GEMM plugin on {1024, 8192, 260}.
+  {
+    constexpr int32_t kRows = 1024;
+    constexpr int32_t kColumns = 8192;
+    constexpr int32_t kChannels = 260;
+    const LiteRtNvidiaGemmShape shape = {kRows, kColumns, kChannels, 0, 0, 8};
+    ASSERT_GT(LiteRtNvidiaInt8WeightGemmPartBytes(&shape), 0u);
+
+    std::unique_ptr<nvinfer1::IPluginV3> fresh(CreateSubbyteGemvPlugin(
+        /*bit_width=*/8, kChannels, kColumns, /*gate=*/0, /*gemm=*/true));
+    ASSERT_NE(fresh, nullptr);
+    const auto* fresh_fields = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+                                   fresh->getCapabilityInterface(
+                                       nvinfer1::PluginCapabilityType::kRUNTIME))
+                                   ->getFieldsToSerialize();
+    ASSERT_NE(fresh_fields, nullptr);
+    std::vector<nvinfer1::PluginField> legacy_fields;
+    for (int32_t i = 0; i < fresh_fields->nbFields; ++i) {
+      if (std::strcmp(fresh_fields->fields[i].name,
+                      "int8_stream_k_workspace") != 0) {
+        legacy_fields.push_back(fresh_fields->fields[i]);
+      }
+    }
+    const nvinfer1::PluginFieldCollection legacy_col = {
+        static_cast<int32_t>(legacy_fields.size()), legacy_fields.data()};
+    std::unique_ptr<nvinfer1::IPluginV3> legacy(creator->createPlugin(
+        "legacy_int8_gemm", &legacy_col, nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(legacy, nullptr);
+
+    uint32_t state = 987654321u;
+    const auto next = [&]() {
+      state = state * 1664525u + 1013904223u;
+      return state >> 8;
+    };
+    std::vector<uint16_t> act(static_cast<size_t>(kRows) * kColumns);
+    for (auto& v : act) {
+      v = FloatToBf16Bits(static_cast<float>(next() % 2048) / 512.0f - 2.0f);
+    }
+    std::vector<uint8_t> weights(static_cast<size_t>(kChannels) * kColumns);
+    for (auto& b : weights) b = static_cast<uint8_t>(next());
+    std::vector<uint16_t> scales(kChannels);
+    for (auto& s : scales) {
+      s = FloatToBf16Bits(0.002f + static_cast<float>(next() % 16) / 4096.0f);
+    }
+
+    const size_t legacy_ws =
+        LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape) -
+        LiteRtNvidiaInt8WeightGemmPartBytes(&shape);
+    constexpr size_t kCanaryBytes = 65536;
+    const size_t out_count = static_cast<size_t>(kRows) * kChannels;
+    UniqueCudaPtr d_act = alloc_cuda(act.size() * sizeof(uint16_t));
+    UniqueCudaPtr d_w = alloc_cuda(weights.size());
+    UniqueCudaPtr d_s = alloc_cuda(scales.size() * sizeof(uint16_t));
+    UniqueCudaPtr d_out = alloc_cuda(out_count * sizeof(uint16_t));
+    UniqueCudaPtr d_ref = alloc_cuda(out_count * sizeof(uint16_t));
+    UniqueCudaPtr d_ws = alloc_cuda(legacy_ws + kCanaryBytes);
+    ASSERT_TRUE(d_act && d_w && d_s && d_out && d_ref && d_ws);
+    ASSERT_EQ(cudaMemcpy(d_act.get(), act.data(), act.size() * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_w.get(), weights.data(), weights.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_s.get(), scales.data(),
+                         scales.size() * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(static_cast<char*>(d_ws.get()) + legacy_ws, 0x5a,
+                         kCanaryBytes),
+              cudaSuccess);
+
+    std::array<nvinfer1::PluginTensorDesc, 3> in_desc{};
+    in_desc[0].type = nvinfer1::DataType::kBF16;
+    in_desc[0].dims = nvinfer1::Dims3{1, kRows, kColumns};
+    in_desc[1].type = nvinfer1::DataType::kINT8;
+    in_desc[1].dims =
+        nvinfer1::Dims{1, {static_cast<int64_t>(weights.size())}};
+    in_desc[2].type = nvinfer1::DataType::kBF16;
+    in_desc[2].dims = nvinfer1::Dims{1, {kChannels}};
+    for (auto& d : in_desc) d.format = nvinfer1::TensorFormat::kLINEAR;
+    nvinfer1::PluginTensorDesc out_desc{};
+    out_desc.type = nvinfer1::DataType::kBF16;
+    out_desc.format = nvinfer1::TensorFormat::kLINEAR;
+    out_desc.dims = nvinfer1::Dims3{1, kRows, kChannels};
+    const void* in_ptrs[] = {d_act.get(), d_w.get(), d_s.get()};
+    void* out_ptrs[] = {d_out.get()};
+
+    auto* runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        legacy->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kRUNTIME));
+    ASSERT_EQ(runtime->onShapeChange(in_desc.data(), 3, &out_desc, 1), 0);
+    {
+      ScopedInt8StreamOverride guard(1);
+      ASSERT_EQ(runtime->enqueue(in_desc.data(), &out_desc, in_ptrs, out_ptrs,
+                                 d_ws.get(), /*stream=*/nullptr),
+                0);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint8_t> canary(kCanaryBytes);
+    ASSERT_EQ(cudaMemcpy(canary.data(),
+                         static_cast<const char*>(d_ws.get()) + legacy_ws,
+                         kCanaryBytes, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_TRUE(std::all_of(canary.begin(), canary.end(),
+                            [](uint8_t b) { return b == 0x5a; }));
+
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int8GemmNormedTile(
+                  &shape, d_act.get(), nullptr, 0.0f, 1.0f,
+                  static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  d_ref.get(), d_ws.get(), /*tile_size=*/128,
+                  /*stream=*/nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> got(out_count), ref(out_count);
+    ASSERT_EQ(cudaMemcpy(got.data(), d_out.get(), out_count * sizeof(uint16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(ref.data(), d_ref.get(), out_count * sizeof(uint16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(got, ref);
+  }
+
+  // Part 2: Dynamic-profile TRT engine [128, 512, 1024] for K=512, N=2048.
+  {
+    constexpr int32_t kColumns = 512;
+    constexpr int32_t kChannels = 2048;
+    constexpr int32_t kMaxRows = 1024;
+    uint32_t state = 24681357u;
+    const auto next = [&]() {
+      state = state * 1664525u + 1013904223u;
+      return state >> 8;
+    };
+    std::vector<uint16_t> act(static_cast<size_t>(kMaxRows) * kColumns);
+    for (auto& v : act) {
+      v = FloatToBf16Bits(static_cast<float>(next() % 2048) / 512.0f - 2.0f);
+    }
+    std::vector<uint8_t> weights(static_cast<size_t>(kChannels) * kColumns);
+    for (auto& b : weights) b = static_cast<uint8_t>(next());
+    std::vector<uint16_t> scales(kChannels);
+    for (auto& s : scales) {
+      s = FloatToBf16Bits(0.002f + static_cast<float>(next() % 16) / 4096.0f);
+    }
+
+    TestLogger logger;
+    std::unique_ptr<nvinfer1::IBuilder> builder(
+        nvinfer1::createInferBuilder(logger));
+    ASSERT_NE(builder, nullptr);
+    std::unique_ptr<nvinfer1::INetworkDefinition> network(
+        builder->createNetworkV2(/*flags=*/0));
+    ASSERT_NE(network, nullptr);
+    auto* x_in = network->addInput("x", nvinfer1::DataType::kBF16,
+                                   nvinfer1::Dims3{1, -1, kColumns});
+    auto* w_layer = network->addConstant(
+        nvinfer1::Dims{1, {static_cast<int64_t>(weights.size())}},
+        nvinfer1::Weights{nvinfer1::DataType::kINT8, weights.data(),
+                          static_cast<int64_t>(weights.size())});
+    auto* s_layer = network->addConstant(
+        nvinfer1::Dims{1, {kChannels}},
+        nvinfer1::Weights{nvinfer1::DataType::kBF16, scales.data(), kChannels});
+    ASSERT_NE(x_in, nullptr);
+    ASSERT_NE(w_layer, nullptr);
+    ASSERT_NE(s_layer, nullptr);
+
+    std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateSubbyteGemvPlugin(
+        /*bit_width=*/8, kChannels, kColumns, /*gate=*/0, /*gemm=*/true));
+    ASSERT_NE(plugin, nullptr);
+    nvinfer1::ITensor* ins[] = {x_in, w_layer->getOutput(0),
+                                s_layer->getOutput(0)};
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network, ins, std::size(ins), *plugin);
+    ASSERT_NE(layer, nullptr);
+    layer->getOutput(0)->setName("y");
+    network->markOutput(*layer->getOutput(0));
+
+    std::unique_ptr<nvinfer1::IBuilderConfig> config(
+        builder->createBuilderConfig());
+    ASSERT_NE(config, nullptr);
+    auto* profile = builder->createOptimizationProfile();
+    ASSERT_NE(profile, nullptr);
+    ASSERT_TRUE(profile->setDimensions(
+        "x", nvinfer1::OptProfileSelector::kMIN,
+        nvinfer1::Dims3{1, 128, kColumns}));
+    ASSERT_TRUE(profile->setDimensions(
+        "x", nvinfer1::OptProfileSelector::kOPT,
+        nvinfer1::Dims3{1, 512, kColumns}));
+    ASSERT_TRUE(profile->setDimensions(
+        "x", nvinfer1::OptProfileSelector::kMAX,
+        nvinfer1::Dims3{1, kMaxRows, kColumns}));
+    ASSERT_EQ(config->addOptimizationProfile(profile), 0);
+
+    std::unique_ptr<nvinfer1::IHostMemory> serialized(
+        builder->buildSerializedNetwork(*network, *config));
+    ASSERT_NE(serialized, nullptr);
+    network.reset();
+    plugin.reset();
+
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(serialized->data(), serialized->size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+
+    UniqueCudaPtr d_x = alloc_cuda(act.size() * sizeof(uint16_t));
+    UniqueCudaPtr d_y =
+        alloc_cuda(static_cast<size_t>(kMaxRows) * kChannels * sizeof(uint16_t));
+    ASSERT_TRUE(d_x && d_y);
+    ASSERT_EQ(cudaMemcpy(d_x.get(), act.data(), act.size() * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(context->setTensorAddress("x", d_x.get()));
+    ASSERT_TRUE(context->setTensorAddress("y", d_y.get()));
+
+    ScopedInt8StreamOverride guard(1);
+    for (const int32_t run_rows : {512, 1024}) {
+      SCOPED_TRACE(::testing::Message() << "run_rows=" << run_rows);
+      ASSERT_TRUE(
+          context->setInputShape("x", nvinfer1::Dims3{1, run_rows, kColumns}));
+      ASSERT_TRUE(context->enqueueV3(/*stream=*/nullptr));
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<uint16_t> got(static_cast<size_t>(run_rows) * kChannels);
+      ASSERT_EQ(cudaMemcpy(got.data(), d_y.get(), got.size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      for (const int r : {0, run_rows / 2, run_rows - 1}) {
+        double err_sq = 0.0;
+        double ref_sq = 0.0;
+        for (int ch = 0; ch < kChannels; ch += 17) {
+          double sum = 0.0;
+          for (int c = 0; c < kColumns; ++c) {
+            sum += static_cast<double>(
+                       Bf16BitsToFloat(act[static_cast<size_t>(r) * kColumns + c])) *
+                   static_cast<int8_t>(
+                       weights[static_cast<size_t>(ch) * kColumns + c]);
+          }
+          const double expected = sum * Bf16BitsToFloat(scales[ch]);
+          const double v =
+              Bf16BitsToFloat(got[static_cast<size_t>(r) * kChannels + ch]);
+          err_sq += (v - expected) * (v - expected);
+          ref_sq += expected * expected;
+        }
+        EXPECT_LE(std::sqrt(err_sq), 3.0e-3 * std::sqrt(ref_sq));
+      }
+    }
+  }
 }
 
 // Wide scale blocks and zero points through an engine. The plugin's inputs in

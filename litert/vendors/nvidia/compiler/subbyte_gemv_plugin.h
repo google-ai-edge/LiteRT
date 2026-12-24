@@ -113,6 +113,12 @@ namespace litert::nvidia {
 // [..., gate_size] BF16, and when rows > 2 * gate_size output 1 is the plain
 // rows [..., rows - 2 * gate_size] BF16 in their order. Both fields are
 // serialized only when gate_size != 0.
+//
+// `int8_stream_k_workspace` (INT8 GEMM only, default true on creation):
+// serialized as 1 for newly built INT8 GEMMs so the engine reserves room for
+// Stream-K parts in its workspace. Engines serialized before this field omit
+// it and deserialize with it false, disabling Stream-K splitting so they never
+// write past their workspace.
 nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     int32_t bit_width, int32_t rows, int32_t columns, int32_t gate = 0,
     bool gemm = false, int64_t weight_offset = 0, int64_t holder_granule = 0,
@@ -121,7 +127,8 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     bool int8_blockwise = false, bool slot_rows = false,
     bool output_fp32 = false, bool scales_fp32 = false, int32_t gate_first = 0,
     int32_t gate_size = 0, bool has_zero_points = false,
-    int64_t zero_point_offset = -1) noexcept;
+    int64_t zero_point_offset = -1,
+    bool int8_stream_k_workspace = true) noexcept;
 
 // The plugin a batched decode engine's merged projection runs for a GEMV
 // plugin of this file, over the rows of every slot with each row's bits the
