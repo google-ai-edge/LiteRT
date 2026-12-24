@@ -242,6 +242,8 @@ py_library(
         ":common",
         ":spatial",
         _CORE + ":coreai_adapter",
+        _CORE + ":dtypes",
+        _CORE + ":quantization",
         _CORE + ":registry",
         "//litert/python/litert_model",
         "//third_party/py/numpy",

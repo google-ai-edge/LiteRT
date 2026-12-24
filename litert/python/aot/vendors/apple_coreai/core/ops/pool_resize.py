@@ -356,13 +356,25 @@ def translate_resize_nearest_neighbor(ctx: LoweringContext, op: ir.Op) -> Value:
   )
   if repeats:
     fh, fw = factors
-    if fh == 1 and fw == 1:
-      return value
-    expanded = common.reshape(value, (n, c, height, 1, width, 1))
-    expanded = ca.broadcast_to(
-        expanded, np.array([n, c, height, fh, width, fw], dtype=np.int64)
-    )
-    return common.reshape(expanded, (n, c, *new_size))
+    cur_h, cur_w = height, width
+    # Repeat one spatial axis at a time so intermediate tensors stay at
+    # rank <= 5 (ANE rejects rank-6 reshapes with "output rank 6 exceeds the
+    # max rank 5").
+    if fh > 1:
+      expanded = common.reshape(value, (n, c, cur_h, 1, cur_w))
+      expanded = ca.broadcast_to(
+          expanded, np.array([n, c, cur_h, fh, cur_w], dtype=np.int64)
+      )
+      cur_h = new_size[0]
+      value = common.reshape(expanded, (n, c, cur_h, cur_w))
+    if fw > 1:
+      expanded = common.reshape(value, (n, c, cur_h, cur_w, 1))
+      expanded = ca.broadcast_to(
+          expanded, np.array([n, c, cur_h, cur_w, fw], dtype=np.int64)
+      )
+      cur_w = new_size[1]
+      value = common.reshape(expanded, (n, c, cur_h, cur_w))
+    return value
   for axis, (indices, in_size) in enumerate(
       zip(index_sets, (height, width)), start=2
   ):
