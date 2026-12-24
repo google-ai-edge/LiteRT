@@ -88,6 +88,7 @@
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
+#include "litert/vendors/nvidia/compiler/prefill_chunk_values.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
 #include "litert/vendors/nvidia/compiler/qsa_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
@@ -15260,6 +15261,28 @@ class TensorRtGraphBuilder {
            TensorHasShape(op.Outputs()[0], {1, heads, rows, size});
   }
 
+  // The TRANSPOSE with a constant permutation that computes `tensor`, if one
+  // does (see MatchPrefillChunkValues).
+  static std::optional<PrefillChunkTranspose> ChunkValuesTranspose(
+      const Tensor& tensor) {
+    const auto producer = tensor.GetDefiningOp();
+    if (!producer || producer->Code() != kLiteRtOpCodeTflTranspose ||
+        producer->Inputs().size() != 2 || producer->Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const auto permutation = ReadInt32Constant(producer->Inputs()[1]);
+    auto type = producer->Inputs()[0].RankedTensorType();
+    if (!permutation || !type) {
+      return std::nullopt;
+    }
+    const auto dims = type->Layout().Dimensions();
+    PrefillChunkTranspose transpose;
+    transpose.input = producer->Inputs()[0].Get();
+    transpose.input_dims.assign(dims.begin(), dims.end());
+    transpose.permutation = *permutation;
+    return transpose;
+  }
+
   // Matches, per prefill update of a ring cache, the attention block that
   // reads the cache before the update and the chunk's own keys and values,
   //   scores = concatenation(q @ k_cache^T, q @ k_new^T)
@@ -15267,6 +15290,9 @@ class TensorRtGraphBuilder {
   //   out    = probs[..., :S] @ v_cache + probs[..., S:] @ v_new
   // with v_cache a value cache held as [B, H, S, D], and records it for the
   // fused CUDA attention plugin when the tensor-core kernels take its shape.
+  // The last product reads v_new as the update does, or in the value cache's
+  // layout with the update reading it transposed back (see
+  // MatchPrefillChunkValues).
   // `out` is the attention join the cache update orders itself after (see
   // FindPrefillAttentionJoin).
   Expected<void> FindPrefillAttentionBlocks(const Subgraph& subgraph) {
@@ -15400,13 +15426,32 @@ class TensorRtGraphBuilder {
       if (!new_values_op ||
           new_values_op->Code() != kLiteRtOpCodeTflBatchMatmul ||
           new_values_op->Inputs().size() != 2 ||
-          new_values_op->Inputs()[1].Get() != v_new.Get() ||
           new_values_op->ctx()->get_batch_matmul_adj_x_option(
               new_values_op->Get(), &adj_x) != kLiteRtStatusOk ||
           new_values_op->ctx()->get_batch_matmul_adj_y_option(
-              new_values_op->Get(), &adj_y) != kLiteRtStatusOk ||
-          adj_x || adj_y) {
+              new_values_op->Get(), &adj_y) != kLiteRtStatusOk) {
         continue;
+      }
+      // The chunk's values as rows, which the plugin reads.
+      const Tensor product_values = new_values_op->Inputs()[1];
+      PrefillChunkValuesDesc values_desc;
+      values_desc.adj_x = adj_x;
+      values_desc.adj_y = adj_y;
+      values_desc.product_values = product_values.Get();
+      values_desc.product_transpose = ChunkValuesTranspose(product_values);
+      values_desc.update_values = v_new.Get();
+      values_desc.update_transpose = ChunkValuesTranspose(v_new);
+      values_desc.heads = heads;
+      values_desc.tokens = new_len;
+      values_desc.depth = depth;
+      const auto values_rows = MatchPrefillChunkValues(values_desc);
+      if (!values_rows.has_value()) {
+        continue;
+      }
+      LiteRtTensor v_new_rows = v_new.Get();
+      if (*values_rows == PrefillChunkValuesRows::kProductTransposeInput) {
+        const auto to_cache_layout = product_values.GetDefiningOp();
+        v_new_rows = to_cache_layout->Inputs()[0].Get();
       }
       const auto new_probs_op = SingleUseProducer(new_values_op->Inputs()[0]);
       const Tensor probs = softmax_op->Outputs()[0];
@@ -15436,7 +15481,7 @@ class TensorRtGraphBuilder {
       block.v_out = v_cache.Get();
       block.mask = mask.Get();
       block.k_new = k_new.Get();
-      block.v_new = v_new.Get();
+      block.v_new = v_new_rows;
       block.output = output;
       block.fill = *fill;
       const size_t index = attention_blocks_.size();

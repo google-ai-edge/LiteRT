@@ -2816,12 +2816,15 @@ TEST(TensorRtGraphBuilderTest, PrefillAttentionJoinSurvivesCacheUpdate) {
   }
 }
 
-TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlock) {
-  // Prefill attention over a ring cache (runtime_bmm against the cache before
-  // its update, batch matmuls against the chunk's keys and values, a mask row
-  // per query row, and the join the cache update forwards) lowers to one CUDA
-  // plugin launch. Its result matches a host reference and the TensorRT
-  // lowering, and the cache update still sees the old cache first.
+// Prefill attention over a ring cache (runtime_bmm against the cache before
+// its update, batch matmuls against the chunk's keys and values, a mask row
+// per query row, and the join the cache update forwards) lowers to one CUDA
+// plugin launch. Its result matches a host reference and the TensorRT
+// lowering, and the cache update still sees the old cache first. With
+// `cache_layout_values` the product reads the chunk's values transposed to
+// the value cache's layout and the update reads them transposed back (see
+// MatchPrefillChunkValues); otherwise both read the same rows.
+void RunPrefillAttentionPluginBlock(bool cache_layout_values) {
   constexpr int kHeads = 2;
   constexpr int kTokens = 128;
   constexpr int kRows = 2 * kTokens;  // two query heads per cache head
@@ -2836,8 +2839,11 @@ TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlock) {
   const std::vector<int32_t> update_dims{1, kHeads, kTokens, kDepth};
   const std::vector<int32_t> query_dims{1, kHeads, kRows, kDepth};
   const std::vector<int32_t> score_dims{1, kHeads, kRows, kColumns};
+  const std::array<int32_t, 4> swap_last_axes{0, 1, 3, 2};
   for (const bool plugin : {true, false}) {
-    SCOPED_TRACE(testing::Message() << "plugin=" << plugin);
+    SCOPED_TRACE(testing::Message() << "plugin=" << plugin
+                                    << " cache_layout_values="
+                                    << cache_layout_values);
     LiteRtModelT model;
     auto& graph = model.EmplaceSubgraph();
     const auto tensor =
@@ -2970,8 +2976,29 @@ TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlock) {
       sliced[i] = &result;
     }
     auto& old_values = runtime_bmm(*sliced[0], cache_v, "old_values", kDepth);
-    auto& fresh_values =
-        matmul(*sliced[1], update_v, "fresh_values", kDepth, false);
+    LiteRtTensorT* swap = nullptr;
+    if (cache_layout_values) {
+      swap = &constant("swap_last_axes", kLiteRtElementTypeInt32, {4},
+                       swap_last_axes.data(), sizeof(swap_last_axes));
+    }
+    const auto transpose = [&](LiteRtTensorT& input, const char* name,
+                               const std::vector<int32_t>& dims)
+        -> LiteRtTensorT& {
+      auto& result = tensor(name, kLiteRtElementTypeFloat16, dims);
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflTranspose);
+      litert::internal::AttachInput(&input, op);
+      litert::internal::AttachInput(swap, op);
+      litert::internal::AttachOutput(&result, op);
+      return result;
+    };
+    LiteRtTensorT& product_v =
+        cache_layout_values
+            ? transpose(update_v, "update_v_cache_layout",
+                        {1, kHeads, kDepth, kTokens})
+            : update_v;
+    auto& fresh_values = matmul(*sliced[1], product_v, "fresh_values", kDepth,
+                                cache_layout_values);
     const auto add = [&](LiteRtTensorT& lhs, LiteRtTensorT& rhs,
                          const char* name) -> LiteRtTensorT& {
       auto& result = tensor(name, kLiteRtElementTypeFloat16, query_dims);
@@ -2986,6 +3013,10 @@ TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlock) {
       return result;
     };
     auto& join = add(old_values, fresh_values, "attention_join");
+    LiteRtTensorT& written_v =
+        cache_layout_values
+            ? transpose(product_v, "update_v_rows", update_dims)
+            : update_v;
     auto& update = graph.EmplaceOp();
     update.SetOpCode(kLiteRtOpCodeShloComposite);
     tflite::StableHLOCompositeOptionsT composite;
@@ -3001,7 +3032,7 @@ TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlock) {
     tflite::BuiltinOptions2Union composite_options;
     composite_options.Set(std::move(composite));
     litert::internal::SetTflOptions2(update, std::move(composite_options));
-    for (auto* input : {&update_k, &update_v, &params, &cache_k, &cache_v,
+    for (auto* input : {&update_k, &written_v, &params, &cache_k, &cache_v,
                         &start_k, &start_v}) {
       litert::internal::AttachInput(input, update);
     }
@@ -3208,6 +3239,14 @@ TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlock) {
     EXPECT_EQ(cudaFree(attention_device), cudaSuccess);
     for (void* input : inputs) EXPECT_EQ(cudaFree(input), cudaSuccess);
   }
+}
+
+TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlock) {
+  RunPrefillAttentionPluginBlock(/*cache_layout_values=*/false);
+}
+
+TEST(TensorRtGraphBuilderTest, PrefillAttentionPluginBlockCacheLayoutValues) {
+  RunPrefillAttentionPluginBlock(/*cache_layout_values=*/true);
 }
 
 TEST(TensorRtGraphBuilderTest, TransposedCacheMatmul) {

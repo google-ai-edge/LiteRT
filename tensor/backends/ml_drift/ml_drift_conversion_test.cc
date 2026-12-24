@@ -71,6 +71,7 @@ using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Field;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::SizeIs;
 
@@ -2881,13 +2882,15 @@ TEST_F(MlDriftConversionTest, AppleInlineQuantizedMppForNarrowPrefillFc) {
   EXPECT_THAT(small_m_16.nodes, Not(has_inline_mpp));
 
   // Wide dense projection (N=2048 > default max_n=512) stays on standard
-  // GpuModelBuilder cost model at M=1024.
+  // GpuModelBuilder cost model at M=1024, which may pick either a single
+  // convolution or weights conversion plus convolution, but not the inline MPP
+  // kernel.
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
       const ml_drift::GpuModel wide_1024,
       build_blockwise_int4_fc(/*num_tokens=*/1024, /*out_channels=*/2048,
                               /*in_channels=*/256, /*block_size=*/32));
   EXPECT_THAT(wide_1024.nodes, Not(has_inline_mpp));
-  EXPECT_GT(wide_1024.nodes.size(), 1);
+  EXPECT_THAT(wide_1024.nodes, Not(IsEmpty()));
 
 #ifndef _WIN32
   // Explicit opt-out (`LRT_APPLE_INLINE_MPP_MAX_N=0`) restores standard path.
@@ -2906,7 +2909,7 @@ TEST_F(MlDriftConversionTest, AppleInlineQuantizedMppForNarrowPrefillFc) {
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const ml_drift::GpuModel opt_out,
                                   std::move(opt_out_or));
   EXPECT_THAT(opt_out.nodes, Not(has_inline_mpp));
-  EXPECT_GT(opt_out.nodes.size(), 1);
+  EXPECT_THAT(opt_out.nodes, Not(IsEmpty()));
 #endif
 }
 

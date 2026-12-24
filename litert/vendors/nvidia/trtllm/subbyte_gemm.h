@@ -272,16 +272,17 @@ extern "C" bool LiteRtNvidiaInt8WeightGemmAvailable();
 // FP16 tensor-core GEMM of BF16 activation rows with signed INT8 per-channel
 // row-major weights [output_size, input_size] and BF16 per-channel scales
 // (subbyte_gemm_w8.cu). Reuses the power-of-two FP16 activation pre-pass and
-// converts INT8 weights exactly to FP16 in registers. The launch shares its
-// tiles between the device's multiprocessors: a 2-D grid of 64x64 or 128x128
-// tiles, or one block per multiprocessor that walks whole 128x128 tiles when
-// the tiles outnumber the multiprocessors. The outputs are bit-identical
-// either way. LITERT_NVIDIA_INT8_GEMM_STREAM=0 keeps the 2-D grids.
-// With LITERT_NVIDIA_INT8_GEMM_STREAM_K=1 a launch whose tiles would leave a
-// third of the multiprocessors idle is a Stream-K launch: it splits a tile's
-// input dims between blocks at multiples of 128 and adds the FP32 sums of the
-// parts in a second launch. A sum whose FP32 additions round can then differ
-// in its last bit from the grids' sum.
+// converts INT8 weights exactly to FP16 in registers. By default, a launch
+// whose tiles would leave a third of the multiprocessors idle uses Stream-K:
+// it splits a tile's input dims between blocks at multiples of 128 and adds
+// the FP32 sums of the parts in a second launch. Regrouping the FP32 additions
+// can change rounding compared with the 2-D grids' sum (typically by at most
+// one BF16 step, or more under cancellation). Larger launches walk whole
+// 128x128 tiles with one block per multiprocessor, and smaller ones use a 2-D
+// grid of 64x64 or 128x128 tiles.
+// LITERT_NVIDIA_INT8_GEMM_STREAM_K=0 turns Stream-K off (whole tiles or 2-D
+// grids, bit-identical to the grids) and LITERT_NVIDIA_INT8_GEMM_STREAM=0
+// keeps the 2-D grids.
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8GemmNormed(
     const LiteRtNvidiaGemmShape* shape, const void* activation,
     const float* norm_scale, float norm_eps, float norm_multiplier,
@@ -340,8 +341,8 @@ extern "C" size_t LiteRtNvidiaInt8WeightGemmWorkspaceBytesForRowRange(
 // Overrides LITERT_NVIDIA_INT8_GEMM_STREAM and
 // LITERT_NVIDIA_INT8_GEMM_STREAM_K for tests: 0 keeps the 2-D grids of the
 // INT8-weight GEMM, 1 lets it split the input dims of a tile between blocks
-// (Stream-K), 2 lets its blocks walk whole tiles, and any other value restores
-// the environment variables.
+// (Stream-K, the default), 2 lets its blocks walk whole tiles, and any other
+// value restores the environment variables.
 extern "C" void LiteRtNvidiaSetInt8WeightGemmStream(int32_t mode);
 
 // The same product on the int8 tensor cores (subbyte_gemm_int8.cu): int8

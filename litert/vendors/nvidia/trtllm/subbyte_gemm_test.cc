@@ -1843,6 +1843,109 @@ TEST(SubbyteGemmTest, Int8WeightStreamSwitchKeepsOutputs) {
   }
 }
 
+// Without an environment override, the launch's own choice uses Stream-K
+// (mode 1) on a shape that Stream-K splits, and demonstrably differs from the
+// 2-D grid launch on GPUs with enough multiprocessors to split the shape.
+TEST(SubbyteGemmTest, Int8WeightDefaultUsesStreamK) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const char* stream = std::getenv("LITERT_NVIDIA_INT8_GEMM_STREAM");
+  const char* split = std::getenv("LITERT_NVIDIA_INT8_GEMM_STREAM_K");
+  if ((stream != nullptr && std::strcmp(stream, "0") == 0) ||
+      (split != nullptr && std::strcmp(split, "0") == 0)) {
+    GTEST_SKIP() << "Stream-K disabled by environment variable.";
+  }
+  const LiteRtNvidiaGemmShape shape = {1024, 8192, 260,
+                                       kLiteRtNvidiaGemmGateNone, 0, 8};
+  ASSERT_GT(LiteRtNvidiaInt8WeightGemmPartBytes(&shape), 0u);
+  const Int8WeightProduct product =
+      MakeInt8WeightProduct(shape, /*exact=*/false);
+  LiteRtNvidiaSetInt8WeightGemmStream(-1);
+  const std::vector<uint16_t> default_out = product.Run(0, 0, 0);
+  std::vector<uint16_t> split_out;
+  {
+    ScopedInt8WeightGemmStream guard(1);
+    split_out = product.Run(0, 0, 0);
+  }
+  EXPECT_EQ(default_out, split_out);
+
+  int device = 0;
+  int sms = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
+            cudaSuccess);
+  const int blocks = std::min(sms, 176);
+  // 16 wide tiles: Stream-K triggers whenever 16 <= blocks * 2 / 3 (blocks >= 24).
+  if (blocks >= 24) {
+    // Construct row 0, channel 0 so sequential FP32 addition cancels to 0 while
+    // Stream-K regrouping preserves the small middle terms:
+    //   block 0:   128 * 0.5 * 127 = +8128 (ulp = 2^-11, half ulp = 2^-12)
+    //   blocks 1..62: 2^-13 each (< half ulp, swallowed sequentially, >= 1 ulp
+    //                 once grouped in a separate Stream-K partial sum)
+    //   block 63:  128 * (-0.5) * 127 = -8128
+    std::vector<uint16_t> act(
+        static_cast<size_t>(shape.rows) * shape.input_size, 0);
+    std::vector<int8_t> weights(
+        static_cast<size_t>(shape.output_size) * shape.input_size, 0);
+    std::vector<uint16_t> scales(shape.output_size, FloatToBf16Bits(1.0f));
+    const uint16_t one_bf16 = FloatToBf16Bits(1.0f);
+    const uint16_t neg_one_bf16 = FloatToBf16Bits(-1.0f);
+    const uint16_t tiny_bf16 = FloatToBf16Bits(std::ldexp(1.0f, -12));
+    for (int k = 0; k < 128; ++k) {
+      act[k] = one_bf16;
+      weights[k] = 127;
+      act[63 * 128 + k] = neg_one_bf16;
+      weights[63 * 128 + k] = 127;
+    }
+    for (int b = 1; b < 63; ++b) {
+      act[b * 128] = tiny_bf16;
+      weights[b * 128] = 1;
+    }
+    Int8WeightProduct cancel;
+    cancel.shape = shape;
+    cancel.activation = Upload(act);
+    cancel.weights = Upload(weights);
+    cancel.scales = Upload(scales);
+    const size_t total_ws = LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape);
+    const size_t part_bytes = LiteRtNvidiaInt8WeightGemmPartBytes(&shape);
+    const size_t parts_offset = total_ws - part_bytes;
+    cancel.workspace = AllocateCuda(total_ws);
+    cancel.output = AllocateCuda(static_cast<size_t>(shape.rows) *
+                                 shape.output_size * sizeof(uint16_t));
+
+    // Verify grid leaves parts workspace untouched and cancels to 0.
+    ASSERT_EQ(cudaMemset(static_cast<char*>(cancel.workspace.get()) +
+                             parts_offset,
+                         0x5a, part_bytes),
+              cudaSuccess);
+    const std::vector<uint16_t> grid_cancel = cancel.Run(128, 0, 0);
+    std::vector<uint8_t> parts_probe(4096);
+    ASSERT_EQ(cudaMemcpy(parts_probe.data(),
+                         static_cast<const char*>(cancel.workspace.get()) +
+                             parts_offset,
+                         parts_probe.size(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_TRUE(std::all_of(parts_probe.begin(), parts_probe.end(),
+                            [](uint8_t b) { return b == 0x5a; }));
+    EXPECT_EQ(Bf16BitsToFloat(grid_cancel[0]), 0.0f);
+
+    // Verify default launch writes parts workspace, equals explicit Stream-K,
+    // and produces a nonzero result that differs from the 2-D grid.
+    LiteRtNvidiaSetInt8WeightGemmStream(-1);
+    const std::vector<uint16_t> default_cancel = cancel.Run(0, 0, 0);
+    ASSERT_EQ(cudaMemcpy(parts_probe.data(),
+                         static_cast<const char*>(cancel.workspace.get()) +
+                             parts_offset,
+                         parts_probe.size(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_TRUE(std::any_of(parts_probe.begin(), parts_probe.end(),
+                            [](uint8_t b) { return b != 0x5a; }));
+    const std::vector<uint16_t> explicit_cancel = cancel.Run(136, blocks, 1);
+    EXPECT_EQ(default_cancel, explicit_cancel);
+    EXPECT_NE(default_cancel[0], grid_cancel[0]);
+    EXPECT_GT(Bf16BitsToFloat(default_cancel[0]), 0.0f);
+  }
+}
+
 TEST(SubbyteGemmTest, Int8WeightStreamKPartBytesAndRejects) {
   const LiteRtNvidiaGemmShape down = {1024, 8192, 260,
                                       kLiteRtNvidiaGemmGateNone, 0, 8};
