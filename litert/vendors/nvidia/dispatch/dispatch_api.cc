@@ -118,6 +118,8 @@
 #include "litert/vendors/nvidia/dispatch/topk_candidates_c_api.h"
 #include "litert/vendors/nvidia/dispatch/topk_candidates_kernel.h"
 #include "litert/vendors/nvidia/dispatch/weight_store.h"
+#include "litert/vendors/nvidia/dispatch/zero_copy_scatter_kernel.h"
+#include "litert/vendors/nvidia/dispatch/zero_copy_upload.h"
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_plugin.h"
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
@@ -791,6 +793,10 @@ struct CudaTensorBufferInfo : HwMemoryInfo {
   size_t packed_bytes = 0;
   void* host_cache = nullptr;
   bool host_cache_pinned = false;
+  // The device's address of host_cache when the host copy is memory the
+  // device maps (AllocateHostCache): an invocation's zero-copy upload reads
+  // it there. Null for any other host copy, which is uploaded by a copy.
+  void* host_cache_device_ptr = nullptr;
   LiteRtTensorBufferLockMode lock_mode = kLiteRtTensorBufferLockModeRead;
   bool locked = false;
   bool owns_handle = true;
@@ -842,6 +848,132 @@ bool PinnedHostStagingEnabled() {
   const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_PINNED_HOST_STAGING");
   return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
 }
+
+// What the host writes for a decode step is small and comes in several
+// pieces: a position, a cache parameter, an attention mask, embeddings. Each
+// was a host-to-device copy on the invocation's stream. Where the driver
+// runs copies on an engine of their own, beside the one that runs kernels,
+// the step's first kernel waits for that engine once per step, and the wait
+// costs the same whether the copies moved a few bytes or a few hundred
+// kilobytes: it is the crossing between the engines that is paid for, not
+// the bytes. So an invocation makes its small uploads with one kernel launch
+// on its stream (zero_copy_scatter_kernel.h), which reads the host's bytes
+// in place from host memory the device maps: work of the engine the step
+// runs on, with no copy left to wait for. zero_copy_upload.h has the plan
+// and its caps. Read at each use, so that tests toggle it in-process; a
+// buffer keeps the kind of host memory it was allocated with.
+// LITERT_NVIDIA_DISPATCH_ZEROCOPY_UPLOAD=0 makes every upload the copy it
+// was.
+bool ZeroCopyUploadEnabled() {
+  return litert::nvidia::ParseZeroCopyUploadEnv(
+      std::getenv("LITERT_NVIDIA_DISPATCH_ZEROCOPY_UPLOAD"));
+}
+
+// Set once a launch of the upload kernel failed: for the rest of the process
+// every upload is a copy, and no host memory is mapped for the kernel.
+std::atomic<bool>& ZeroCopyUploadBroken() {
+  static std::atomic<bool> broken{false};
+  return broken;
+}
+
+bool ZeroCopyUploadActive() {
+  return ZeroCopyUploadEnabled() && !ZeroCopyUploadBroken().load();
+}
+
+static_assert(litert::nvidia::kZeroCopyMaxLaunchEntries ==
+                  static_cast<size_t>(kLiteRtNvidiaZeroCopyScatterMaxEntries),
+              "A planned launch is one launch of the kernel");
+static_assert(litert::nvidia::kZeroCopyMaxEntryBytes <=
+                  kLiteRtNvidiaZeroCopyScatterMaxEntryBytes,
+              "A planned upload is one entry of the kernel");
+
+// Page-locked host memory that the device addresses too: `host` for the
+// host, `device` for a kernel (the same on every device, as the addresses of
+// the devices and the host are unified). Freed with cudaFreeHost. False, with
+// both null and no CUDA error left behind, when the device maps no host
+// memory or the allocation fails: the caller takes memory it copies from.
+bool AllocateMappedHostMemory(size_t bytes, void** host, void** device) {
+  *host = nullptr;
+  *device = nullptr;
+  int device_index = 0;
+  int can_map = 0;
+  if (cudaGetDevice(&device_index) != cudaSuccess ||
+      cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory,
+                             device_index) != cudaSuccess ||
+      can_map == 0) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  void* host_ptr = nullptr;
+  if (cudaHostAlloc(&host_ptr, bytes,
+                    cudaHostAllocMapped | cudaHostAllocPortable) !=
+      cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  void* device_ptr = nullptr;
+  if (cudaHostGetDevicePointer(&device_ptr, host_ptr, 0) != cudaSuccess ||
+      device_ptr == nullptr) {
+    static_cast<void>(cudaGetLastError());
+    cudaFreeHost(host_ptr);
+    return false;
+  }
+  *host = host_ptr;
+  *device = device_ptr;
+  return true;
+}
+
+// Enqueues an invocation's planned uploads on its stream: one launch of the
+// kernel. A launch that fails turns the kernel off for the process, with one
+// warning, and the uploads are copied in their order instead, as are those of
+// every launch after it.
+struct ZeroCopyScatterLaunch {
+  cudaStream_t stream;
+
+  litert::nvidia::ZeroCopyLaunchResult operator()(
+      const litert::nvidia::ZeroCopyUpload* uploads, size_t count) const {
+    if (!ZeroCopyUploadBroken().load()) {
+      LiteRtNvidiaZeroCopyScatterEntry
+          entries[kLiteRtNvidiaZeroCopyScatterMaxEntries];
+      for (size_t i = 0; i < count; ++i) {
+        entries[i].dst = uploads[i].dst;
+        entries[i].src = uploads[i].src_device;
+        entries[i].bytes = static_cast<uint32_t>(uploads[i].bytes);
+        entries[i].reserved = 0;
+      }
+      const cudaError_t status = LiteRtNvidiaLaunchZeroCopyScatter(
+          entries, static_cast<int32_t>(count), stream);
+      if (status == cudaSuccess) {
+        return litert::nvidia::ZeroCopyLaunchResult::kLaunched;
+      }
+      static_cast<void>(cudaGetLastError());
+      if (!ZeroCopyUploadBroken().exchange(true)) {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA dispatch: the zero-copy upload kernel failed to "
+                   "launch (%s); host-to-device uploads are copies from now "
+                   "on",
+                   cudaGetErrorString(status));
+      }
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const cudaError_t status =
+          cudaMemcpyAsync(uploads[i].dst, uploads[i].src_host, uploads[i].bytes,
+                          cudaMemcpyHostToDevice, stream);
+      if (status != cudaSuccess) {
+        LITERT_LOG(LITERT_ERROR,
+                   "cudaMemcpyAsync H2D in place of a zero-copy upload "
+                   "failed: %s",
+                   cudaGetErrorString(status));
+        return litert::nvidia::ZeroCopyLaunchResult::kFailed;
+      }
+    }
+    return litert::nvidia::ZeroCopyLaunchResult::kCopied;
+  }
+};
+
+// The zero-copy uploads of one invocation.
+using ZeroCopyScatter =
+    litert::nvidia::ZeroCopyUploadBatch<ZeroCopyScatterLaunch>;
 
 // What the host writes to a CUDA tensor buffer reaches the device when an
 // invocation reads the buffer, not when the host unlocks it: a runtime that
@@ -1008,22 +1140,31 @@ Expected<bool> TryUploadSparseBoolMask(void* dst_device, const void* src_host,
 // The CUDA tensor buffers by device pointer, for the invocations that read
 // and write them through that pointer.
 // The host copy of a CUDA tensor buffer: pinned when the staging allows it
-// and the allocation succeeds, pageable otherwise. The bytes past the
-// device's are the host's alone: read as zeros.
+// and the allocation succeeds, pageable otherwise. A pinned copy small enough
+// for an invocation's zero-copy upload is memory the device maps, when the
+// upload is on and the device maps host memory. The bytes past the device's
+// are the host's alone: read as zeros.
 LiteRtStatus AllocateHostCache(CudaTensorBufferInfo* info) {
   const size_t copy_bytes = CopyBytes(*info);
   const size_t alloc_bytes = NonZeroBytes(HostBytes(*info));
   if (PinnedHostStagingEnabled()) {
-    const cudaError_t error = cudaMallocHost(&info->host_cache, alloc_bytes);
-    if (error == cudaSuccess) {
+    if (ZeroCopyUploadActive() &&
+        litert::nvidia::ZeroCopyMappedHostEligible(alloc_bytes) &&
+        AllocateMappedHostMemory(alloc_bytes, &info->host_cache,
+                                 &info->host_cache_device_ptr)) {
       info->host_cache_pinned = true;
     } else {
-      LITERT_LOG(LITERT_WARNING,
-                 "cudaMallocHost CUDA tensor buffer staging failed for "
-                 "%zu bytes (%s); falling back to pageable host staging",
-                 alloc_bytes, cudaGetErrorString(error));
-      cudaGetLastError();
-      info->host_cache = nullptr;
+      const cudaError_t error = cudaMallocHost(&info->host_cache, alloc_bytes);
+      if (error == cudaSuccess) {
+        info->host_cache_pinned = true;
+      } else {
+        LITERT_LOG(LITERT_WARNING,
+                   "cudaMallocHost CUDA tensor buffer staging failed for "
+                   "%zu bytes (%s); falling back to pageable host staging",
+                   alloc_bytes, cudaGetErrorString(error));
+        cudaGetLastError();
+        info->host_cache = nullptr;
+      }
     }
   }
   if (info->host_cache == nullptr) {
@@ -1288,11 +1429,18 @@ class CudaTensorBufferRegistry {
 
   // Uploads what the host wrote to buffers overlapping [handle, handle +
   // range_bytes) (or exact `handle` when range_bytes == 0), in `stream` order.
-  // Returns the bytes uploaded in `bytes`.
+  // Returns the bytes uploaded in `bytes`. With `scatter` (an invocation's,
+  // on the same stream), a host copy the device maps is taken by it in place
+  // of a copy: on the device once the invocation has launched it, with what
+  // else it took, and before anything else the stream writes there. It
+  // counts as uploaded from here, so that a buffer bound twice goes once;
+  // the invocation takes that back (MarkUploadLost) for what it never
+  // launched.
   LiteRtStatus Upload(void* handle, cudaStream_t stream, size_t* bytes,
                       const BoolMaskHint* mask_hint = nullptr,
                       BoolMaskStaging* mask_staging = nullptr,
-                      size_t range_bytes = 0) {
+                      size_t range_bytes = 0,
+                      ZeroCopyScatter* scatter = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::vector<CudaTensorBufferInfo*> dirty =
         index_.DirtyOverlapping(handle, range_bytes);
@@ -1312,6 +1460,12 @@ class CudaTensorBufferRegistry {
         has_hint = true;
       }
       if (has_hint && mask_staging != nullptr) {
+        // The mask's fill kernel writes after what is pending for its bytes.
+        if (scatter != nullptr &&
+            !scatter->FlushOverlapping(info->memory_handle, copy_bytes)) {
+          LITERT_LOG(LITERT_ERROR, "Zero-copy upload launch failed");
+          return kLiteRtStatusErrorRuntimeFailure;
+        }
         auto sparse_uploaded = TryUploadSparseBoolMask(
             info->memory_handle, info->host_cache, copy_bytes, effective_hint,
             mask_staging, stream, bytes);
@@ -1321,21 +1475,34 @@ class CudaTensorBufferRegistry {
           return sparse_uploaded.Error().Status();
         }
         if (*sparse_uploaded) {
+          if (scatter != nullptr) scatter->CountCopy();
           info->copy_state.OnHostUploadComplete();
           index_.InvalidateOverlappingCurrent(info);
           continue;
         }
       }
-      // Pageable memory is staged before cudaMemcpyAsync returns; pinned
-      // memory must stay as it is until the stream gets to the copy, which
-      // the invocation waits for.
-      const cudaError_t status =
-          cudaMemcpyAsync(info->memory_handle, info->host_cache, copy_bytes,
-                          cudaMemcpyHostToDevice, stream);
-      if (status != cudaSuccess) {
-        LITERT_LOG(LITERT_ERROR, "cudaMemcpyAsync deferred H2D failed: %s",
-                   cudaGetErrorString(status));
-        return kLiteRtStatusErrorRuntimeFailure;
+      if (scatter == nullptr ||
+          !scatter->Add({info->memory_handle, info->host_cache_device_ptr,
+                         info->host_cache, copy_bytes})) {
+        if (scatter != nullptr) {
+          // A copy writes after what is pending for its bytes, too.
+          if (!scatter->FlushOverlapping(info->memory_handle, copy_bytes)) {
+            LITERT_LOG(LITERT_ERROR, "Zero-copy upload launch failed");
+            return kLiteRtStatusErrorRuntimeFailure;
+          }
+          scatter->CountCopy();
+        }
+        // Pageable memory is staged before cudaMemcpyAsync returns; pinned
+        // memory must stay as it is until the stream gets to the copy, which
+        // the invocation waits for.
+        const cudaError_t status =
+            cudaMemcpyAsync(info->memory_handle, info->host_cache, copy_bytes,
+                            cudaMemcpyHostToDevice, stream);
+        if (status != cudaSuccess) {
+          LITERT_LOG(LITERT_ERROR, "cudaMemcpyAsync deferred H2D failed: %s",
+                     cudaGetErrorString(status));
+          return kLiteRtStatusErrorRuntimeFailure;
+        }
       }
       info->copy_state.OnHostUploadComplete();
       index_.InvalidateOverlappingCurrent(info);
@@ -1344,6 +1511,23 @@ class CudaTensorBufferRegistry {
       }
     }
     return kLiteRtStatusOk;
+  }
+
+  // An upload of the host copy `host_cache` to `handle` that Upload counted
+  // as made when an invocation's zero-copy batch took it did not reach the
+  // stream (the invocation failed before its launch, or the launch failed):
+  // that host copy is newer than the device again, as it was before Upload.
+  // Only the buffer with that host copy: another view of the same memory has
+  // a host copy of its own.
+  void MarkUploadLost(const void* handle, const void* host_cache) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto range = index_.buffers().equal_range(const_cast<void*>(handle));
+    for (auto it = range.first; it != range.second; ++it) {
+      CudaTensorBufferInfo* info = it->second;
+      if (info->host_cache != nullptr && info->host_cache == host_cache) {
+        info->copy_state.MarkHostStale(/*has_host_cache=*/true);
+      }
+    }
   }
 
   // Whether any buffer at `handle` has a host copy newer than the device's.
@@ -2101,6 +2285,8 @@ LiteRtStatus DestroyCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
     } else {
       std::free(info->host_cache);
     }
+    info->host_cache = nullptr;
+    info->host_cache_device_ptr = nullptr;
   }
   if (info->owns_handle && info->memory_handle != nullptr) {
     LiteRtStatus free_device_status = CudaStatus(cudaFree(info->memory_handle),
@@ -5092,6 +5278,7 @@ class LiteRtDispatchInvocationContextT {
     DestroyOwnGraphs();
     DestroyBoundsMaskSlots();
     DestroyBoolMaskStaging();
+    DestroyZeroCopyStaging();
     // Tear down TensorRT execution/runtime objects before destroying the CUDA
     // streams they were enqueued or captured on (mirroring
     // ReleaseExecutionResources).
@@ -5413,6 +5600,39 @@ class LiteRtDispatchInvocationContextT {
     } transient_device_ptrs(device_context_);
     DispatchCpuTimer input_setup_timer(profile);
     DispatchProfileMetrics profile_metrics;
+    // The small uploads of this invocation, made by one kernel launch after
+    // the inputs (ZeroCopyUploadEnabled). The kernel reads host memory when
+    // the stream gets to it, and the invocation returns only once the stream
+    // is done; a return before that, on an error, waits here, before the
+    // host buffers are unlocked and the transient device buffers released
+    // (the locals above, destroyed after this one). On such a return the
+    // uploads that were taken and never launched are not on the device: the
+    // buffers whose host copies they were get them back as newer.
+    ZeroCopyScatter scatter(ZeroCopyUploadActive(),
+                            ZeroCopyScatterLaunch{stream_});
+    struct ZeroCopyDrain {
+      ZeroCopyDrain(cudaStream_t stream, const ZeroCopyScatter* scatter)
+          : stream(stream), scatter(scatter) {}
+      ~ZeroCopyDrain() {
+        if (synchronized) return;
+        for (size_t i = 0; i < scatter->undelivered(); ++i) {
+          const litert::nvidia::ZeroCopyUpload& upload =
+              scatter->undelivered(i);
+          CudaTensorBufferRegistry::Get().MarkUploadLost(upload.dst,
+                                                         upload.src_host);
+        }
+        // A launch may have put copies on the stream in place of the
+        // kernel: they read host memory as it does.
+        if (scatter->launch_calls() != 0) {
+          static_cast<void>(cudaStreamSynchronize(stream));
+        }
+      }
+
+      cudaStream_t stream;
+      const ZeroCopyScatter* scatter;
+      bool synchronized = false;
+    } zero_copy_drain(stream_, &scatter);
+    PrepareZeroCopyStaging(scatter.enabled());
 
     input_ranges_.assign(input_handles_.size(), {nullptr, 0});
     for (int i = 0; i < static_cast<int>(input_handles_.size()); ++i) {
@@ -5444,8 +5664,9 @@ class LiteRtDispatchInvocationContextT {
                        litert::nvidia::FormatUndersizedTensorBufferError(
                            "Input", tensor_name, record->size, logical_bytes));
         }
-        LITERT_ASSIGN_OR_RETURN(BoundsMaskSlot* slot,
-                                EnsureBoundsMaskSlot(i, mask_rows));
+        LITERT_ASSIGN_OR_RETURN(
+            BoundsMaskSlot* slot,
+            EnsureBoundsMaskSlot(i, mask_rows, scatter.enabled()));
         uint64_t fallback_ptr_bits = 0;
         if (!record->direct_cuda_buffer) {
           ++profile_metrics.host_inputs;
@@ -5458,9 +5679,8 @@ class LiteRtDispatchInvocationContextT {
             LITERT_RETURN_IF_ERROR(device_context_->EnsureDevicePtr(record));
             transient_device_ptrs.Add(record);
             profile_metrics.h2d_bytes += logical_bytes;
-            LITERT_RETURN_IF_ERROR(CudaOk(
-                cudaMemcpyAsync(record->device_ptr, host.host, logical_bytes,
-                                cudaMemcpyHostToDevice, stream_),
+            LITERT_RETURN_IF_ERROR(UploadHostBytes(
+                record->device_ptr, host.host, logical_bytes, &scatter,
                 "cudaMemcpyAsync disjoint mask fallback H2D"));
             fallback_ptr_bits = static_cast<uint64_t>(
                 reinterpret_cast<uintptr_t>(record->device_ptr));
@@ -5472,7 +5692,7 @@ class LiteRtDispatchInvocationContextT {
           size_t uploaded = 0;
           LITERT_RETURN_IF_ERROR(CudaTensorBufferRegistry::Get().Upload(
               record->device_ptr, stream_, &uploaded, /*mask_hint=*/nullptr,
-              &mask_staging_, record->size));
+              &mask_staging_, record->size, &scatter));
           profile_metrics.h2d_bytes += uploaded;
           fallback_ptr_bits = static_cast<uint64_t>(
               reinterpret_cast<uintptr_t>(record->device_ptr));
@@ -5480,10 +5700,18 @@ class LiteRtDispatchInvocationContextT {
         litert::nvidia::PackMaskBoundsFallbackPtr(
             fallback_ptr_bits,
             slot->host_bounds + static_cast<size_t>(mask_rows) * 2);
-        LITERT_RETURN_IF_ERROR(CudaOk(
-            cudaMemcpyAsync(slot->device_bounds, slot->host_bounds,
-                            bounds_bytes, cudaMemcpyHostToDevice, stream_),
-            "cudaMemcpyAsync bounds mask H2D"));
+        if (!scatter.Add({slot->device_bounds, slot->host_bounds_device,
+                          slot->host_bounds, bounds_bytes})) {
+          if (!scatter.FlushOverlapping(slot->device_bounds, bounds_bytes)) {
+            return Error(kLiteRtStatusErrorRuntimeFailure,
+                         "Zero-copy upload launch failed");
+          }
+          scatter.CountCopy();
+          LITERT_RETURN_IF_ERROR(CudaOk(
+              cudaMemcpyAsync(slot->device_bounds, slot->host_bounds,
+                              bounds_bytes, cudaMemcpyHostToDevice, stream_),
+              "cudaMemcpyAsync bounds mask H2D"));
+        }
         profile_metrics.h2d_bytes += bounds_bytes;
         input_ranges_[i] = {slot->device_bounds, bounds_bytes};
         LITERT_ASSIGN_OR_RETURN(
@@ -5524,6 +5752,12 @@ class LiteRtDispatchInvocationContextT {
         locked.Add(host);
         bool sparse_uploaded = false;
         if (mask_hint_ptr != nullptr) {
+          // The mask's fill kernel writes after what is pending for its
+          // bytes.
+          if (!scatter.FlushOverlapping(record->device_ptr, record->size)) {
+            return Error(kLiteRtStatusErrorRuntimeFailure,
+                         "Zero-copy upload launch failed");
+          }
           size_t uploaded = 0;
           LITERT_ASSIGN_OR_RETURN(
               sparse_uploaded,
@@ -5532,21 +5766,21 @@ class LiteRtDispatchInvocationContextT {
                                       &mask_staging_, stream_, &uploaded));
           if (sparse_uploaded) {
             profile_metrics.h2d_bytes += uploaded;
+            scatter.CountCopy();
           }
         }
         if (!sparse_uploaded) {
           profile_metrics.h2d_bytes += record->size;
-          LITERT_RETURN_IF_ERROR(CudaOk(
-              cudaMemcpyAsync(record->device_ptr, host.host, record->size,
-                              cudaMemcpyHostToDevice, stream_),
-              "cudaMemcpyAsync H2D"));
+          LITERT_RETURN_IF_ERROR(UploadHostBytes(record->device_ptr, host.host,
+                                                 record->size, &scatter,
+                                                 "cudaMemcpyAsync H2D"));
         }
       } else {
         ++profile_metrics.direct_inputs;
         size_t uploaded = 0;
         LITERT_RETURN_IF_ERROR(CudaTensorBufferRegistry::Get().Upload(
             record->device_ptr, stream_, &uploaded, mask_hint_ptr,
-            &mask_staging_, record->size));
+            &mask_staging_, record->size, &scatter));
         profile_metrics.h2d_bytes += uploaded;
       }
       LITERT_ASSIGN_OR_RETURN(
@@ -5556,6 +5790,17 @@ class LiteRtDispatchInvocationContextT {
       did_bind ? ++profile_metrics.set_address_calls
                : ++profile_metrics.set_address_skips;
     }
+    // Every input is on the stream from here: the uploads still pending go
+    // in one launch, ahead of everything the step enqueues.
+    if (!scatter.Flush()) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Zero-copy upload launch failed");
+    }
+    profile_metrics.h2d_copies = static_cast<int>(scatter.copies());
+    profile_metrics.zero_copy_bytes = scatter.launched_bytes();
+    profile_metrics.zero_copy_entries =
+        static_cast<int>(scatter.launched_entries());
+    profile_metrics.zero_copy_launches = static_cast<int>(scatter.launches());
     profile_metrics.cpu_input_setup_ms = input_setup_timer.ElapsedMs();
     if (profile) {
       LITERT_RETURN_IF_ERROR(invocation_profiler_.RecordInputsReady(stream_));
@@ -5826,6 +6071,7 @@ class LiteRtDispatchInvocationContextT {
             : "cudaStreamSynchronize";
     LITERT_RETURN_IF_ERROR(
         CudaOk(cudaStreamSynchronize(stream_), sync_context));
+    zero_copy_drain.synchronized = true;
     if (slot_group_) slot_group_->Completed(this);
     for (const void* logits : fused_logits) {
       FusedGreedyRegistry::Get().SetFresh(logits, true);
@@ -6153,6 +6399,7 @@ class LiteRtDispatchInvocationContextT {
     DestroyOwnGraphs();
     DestroyBoundsMaskSlots();
     DestroyBoolMaskStaging();
+    DestroyZeroCopyStaging();
     execution_context_.reset();
     runtime_config_.reset();
     runtime_cache_.reset();
@@ -9479,6 +9726,9 @@ class LiteRtDispatchInvocationContextT {
 
   struct BoundsMaskSlot {
     int32_t* host_bounds = nullptr;
+    // The device's address of host_bounds when it is memory the device maps
+    // (the invocation's zero-copy upload reads it there), null otherwise.
+    void* host_bounds_device = nullptr;
     int32_t* device_bounds = nullptr;
     int32_t capacity_rows = 0;
   };
@@ -9497,7 +9747,12 @@ class LiteRtDispatchInvocationContextT {
     bounds_mask_slots_.clear();
   }
 
-  Expected<BoundsMaskSlot*> EnsureBoundsMaskSlot(int index, int32_t rows) {
+  // The slot of input `index`, for `rows` mask rows. With `zero_copy`, the
+  // host's side of a slot allocated now is memory the device maps, when the
+  // bounds are small enough for the invocation's zero-copy upload and the
+  // device maps host memory; a slot keeps the memory it has.
+  Expected<BoundsMaskSlot*> EnsureBoundsMaskSlot(int index, int32_t rows,
+                                                 bool zero_copy) {
     if (bounds_mask_slots_.size() <= static_cast<size_t>(index)) {
       bounds_mask_slots_.resize(bytecode_.input_names.size());
     }
@@ -9510,6 +9765,7 @@ class LiteRtDispatchInvocationContextT {
     if (slot.host_bounds != nullptr) {
       cudaFreeHost(slot.host_bounds);
       slot.host_bounds = nullptr;
+      slot.host_bounds_device = nullptr;
     }
     if (slot.device_bounds != nullptr) {
       cudaFree(slot.device_bounds);
@@ -9519,8 +9775,13 @@ class LiteRtDispatchInvocationContextT {
     const size_t bytes =
         (static_cast<size_t>(rows) + 1) * 2 * sizeof(int32_t);
     void* host_ptr = nullptr;
-    LITERT_RETURN_IF_ERROR(CudaOk(cudaMallocHost(&host_ptr, bytes),
-                                  "cudaMallocHost bounds mask slot"));
+    void* host_device_ptr = nullptr;
+    if (!zero_copy || bytes > litert::nvidia::kZeroCopyMaxEntryBytes ||
+        !AllocateMappedHostMemory(bytes, &host_ptr, &host_device_ptr)) {
+      host_device_ptr = nullptr;
+      LITERT_RETURN_IF_ERROR(CudaOk(cudaMallocHost(&host_ptr, bytes),
+                                    "cudaMallocHost bounds mask slot"));
+    }
     void* dev_ptr = nullptr;
     const cudaError_t dev_status = cudaMalloc(&dev_ptr, bytes);
     if (dev_status != cudaSuccess) {
@@ -9528,9 +9789,84 @@ class LiteRtDispatchInvocationContextT {
       LITERT_RETURN_IF_ERROR(CudaOk(dev_status, "cudaMalloc bounds mask slot"));
     }
     slot.host_bounds = static_cast<int32_t*>(host_ptr);
+    slot.host_bounds_device = host_device_ptr;
     slot.device_bounds = static_cast<int32_t*>(dev_ptr);
     slot.capacity_rows = rows;
     return &slot;
+  }
+
+  // Host memory the device maps, for the invocation's zero-copy upload of
+  // inputs that come in host buffers: the kernel cannot read those where
+  // they are, so their bytes are put here first (UploadHostBytes), a slice
+  // each. One allocation for the context, as large as the invocation before
+  // asked for: the first invocation copies as it always did and sizes the
+  // allocation, the next ones find their slices.
+  struct ZeroCopyStaging {
+    void* host = nullptr;
+    void* device = nullptr;  // the device's address of `host`
+    size_t capacity = 0;
+    bool failed = false;  // the allocation failed: not tried again
+  };
+
+  // Before an invocation's inputs. No kernel reads the allocation by now:
+  // every invocation that launched one waited for its stream, on an error
+  // too.
+  void PrepareZeroCopyStaging(bool active) {
+    if (active && zero_copy_cursor_.wanted() > zero_copy_staging_.capacity &&
+        !zero_copy_staging_.failed) {
+      RelaxedCaptureScope relaxed_capture(/*always=*/true);
+      const size_t wanted = zero_copy_cursor_.wanted();
+      if (zero_copy_staging_.host != nullptr) {
+        cudaFreeHost(zero_copy_staging_.host);
+      }
+      zero_copy_staging_ = ZeroCopyStaging{};
+      if (AllocateMappedHostMemory(wanted, &zero_copy_staging_.host,
+                                   &zero_copy_staging_.device)) {
+        zero_copy_staging_.capacity = wanted;
+      } else {
+        zero_copy_staging_.failed = true;
+      }
+    }
+    zero_copy_cursor_.Begin(active ? zero_copy_staging_.capacity : 0);
+  }
+
+  void DestroyZeroCopyStaging() {
+    if (zero_copy_staging_.host != nullptr) {
+      RelaxedCaptureScope relaxed_capture(/*always=*/true);
+      cudaFreeHost(zero_copy_staging_.host);
+    }
+    zero_copy_staging_ = ZeroCopyStaging{};
+  }
+
+  // Uploads the `bytes` of a host buffer at `host` to `dst` on stream_: by
+  // the invocation's zero-copy upload from a slice of the staging when it
+  // takes them and a slice is left, by a copy (named `what` in its error)
+  // otherwise, after what is pending for the same device bytes.
+  Expected<void> UploadHostBytes(void* dst, const void* host, size_t bytes,
+                                 ZeroCopyScatter* scatter, const char* what) {
+    if (scatter->Accepts(bytes)) {
+      const size_t offset = zero_copy_cursor_.Take(bytes);
+      if (offset != litert::nvidia::ZeroCopyStagingCursor::kNoSlice) {
+        char* slice = static_cast<char*>(zero_copy_staging_.host) + offset;
+        std::memcpy(slice, host, bytes);
+        if (scatter->Add(
+                {dst,
+                 static_cast<const char*>(zero_copy_staging_.device) + offset,
+                 slice, bytes})) {
+          return {};
+        }
+        return Error(kLiteRtStatusErrorRuntimeFailure,
+                     "Zero-copy upload launch failed");
+      }
+    }
+    if (!scatter->FlushOverlapping(dst, bytes)) {
+      return Error(kLiteRtStatusErrorRuntimeFailure,
+                   "Zero-copy upload launch failed");
+    }
+    scatter->CountCopy();
+    return CudaOk(
+        cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, stream_),
+        what);
   }
 
   void DestroyBoolMaskStaging() {
@@ -11251,6 +11587,10 @@ class LiteRtDispatchInvocationContextT {
   // addresses remain constant across invocations (preserving CUDA graphs).
   std::vector<BoundsMaskSlot> bounds_mask_slots_;
   BoolMaskStaging mask_staging_;
+  ZeroCopyStaging zero_copy_staging_;
+  // This invocation's slices of zero_copy_staging_, and between invocations
+  // what the last one asked for.
+  litert::nvidia::ZeroCopyStagingCursor zero_copy_cursor_;
 };
 
 namespace {

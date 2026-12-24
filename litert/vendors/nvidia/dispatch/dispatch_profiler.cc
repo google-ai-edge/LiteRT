@@ -108,15 +108,17 @@ litert::Expected<void> DispatchInvocationProfiler::Finish(
              "cpu_enqueue_call_ms=%.3f cpu_output_copy_setup_ms=%.3f "
              "cpu_sync_ms=%.3f cpu_unlock_ms=%.3f "
              "set_address_calls=%d set_address_skips=%d "
-             "cpu_total_ms=%.3f",
+             "cpu_total_ms=%.3f h2d_copies=%d zero_copy_bytes=%zu "
+             "zero_copy_entries=%d zero_copy_launches=%d",
              function_name, metrics.host_inputs, metrics.direct_inputs,
              metrics.host_outputs, metrics.direct_outputs, metrics.h2d_bytes,
              metrics.d2h_bytes, h2d_ms, enqueue_ms, d2h_ms,
              metrics.cpu_input_setup_ms, metrics.cpu_output_setup_ms,
              metrics.cpu_enqueue_call_ms, metrics.cpu_output_copy_setup_ms,
              metrics.cpu_sync_ms, metrics.cpu_unlock_ms,
-             metrics.set_address_calls, metrics.set_address_skips,
-             cpu_total_ms);
+             metrics.set_address_calls, metrics.set_address_skips, cpu_total_ms,
+             metrics.h2d_copies, metrics.zero_copy_bytes,
+             metrics.zero_copy_entries, metrics.zero_copy_launches);
   return {};
 }
 
