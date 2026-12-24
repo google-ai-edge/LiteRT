@@ -24,22 +24,25 @@
 //
 // The work of a launch is its tiles, each over its blocks of 128 input dims.
 // The launch shares it between its blocks in one of three ways:
-//   - A 2-D grid with one tile per block.
+//   - A 2-D grid with one tile per block. LITERT_NVIDIA_INT8_GEMM_STREAM=0
+//     keeps the grids.
 //   - More tiles than multiprocessors: one block per multiprocessor walks its
 //     share of whole tiles and keeps its copies running from one tile to the
-//     next. LITERT_NVIDIA_INT8_GEMM_STREAM=0 keeps the grids.
-//   - Stream-K, with LITERT_NVIDIA_INT8_GEMM_STREAM_K=1, for tiles that fill
-//     at most two thirds of the multiprocessors. A tile's blocks of 128 input
-//     dims go to several blocks, each stores the FP32 sums of its part to the
-//     workspace, and a second launch adds the parts of a tile in the order of
-//     the input dims.
+//     next. LITERT_NVIDIA_INT8_GEMM_STREAM_K=0 keeps whole tiles per block and
+//     turns Stream-K off.
+//   - Stream-K, the default, for tiles that fill at most two thirds of the
+//     multiprocessors. A tile's blocks of 128 input dims go to several blocks,
+//     each stores the FP32 sums of its part to the workspace, and a second
+//     launch adds the parts of a tile in the order of the input dims.
 // Every way multiplies the same FP16 products in the same order within a block
 // of 128 input dims. The first two also add the FP32 sums of those blocks in
 // one order, so their outputs are bit-identical for every tile size. Stream-K
 // adds the same FP32 sums in another grouping: a sum whose FP32 additions
-// round can differ in its last bit. It is off by default for that reason. On
-// an RTX 4090 it took 4.5 ms off the 63 ms of a 1,024-token prefill chunk of
-// Qwen 4 35B-A3B, and whole tiles took 0.9 ms off.
+// round can differ from the 2-D grids' sum (typically by at most one BF16
+// step, or more under cancellation). LITERT_NVIDIA_INT8_GEMM_STREAM_K=0 turns
+// it off when bit-identical outputs are needed. On an RTX 4090 it took 4.5 ms
+// off the 63 ms of a 1,024-token prefill chunk of Qwen 4 35B-A3B, and whole
+// tiles took 0.9 ms off.
 
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
@@ -702,8 +705,10 @@ enum StreamMode : int {
 
 std::atomic<int> stream_override{-1};
 
-// Whole tiles per block unless LITERT_NVIDIA_INT8_GEMM_STREAM=0, and Stream-K
-// with LITERT_NVIDIA_INT8_GEMM_STREAM_K=1. Read once per process.
+// Stream-K where it pays and whole tiles per block otherwise;
+// LITERT_NVIDIA_INT8_GEMM_STREAM=0 keeps the 2-D grids and
+// LITERT_NVIDIA_INT8_GEMM_STREAM_K=0 keeps whole tiles per block. Read once
+// per process.
 int StreamModeOfProcess() {
   const int forced = stream_override.load(std::memory_order_relaxed);
   if (forced >= 0) {
@@ -715,9 +720,9 @@ int StreamModeOfProcess() {
       return static_cast<int>(kStreamGrids);
     }
     const char* split = std::getenv("LITERT_NVIDIA_INT8_GEMM_STREAM_K");
-    return static_cast<int>(split != nullptr && std::strcmp(split, "1") == 0
-                                ? kStreamSplit
-                                : kStreamTiles);
+    return static_cast<int>(split != nullptr && std::strcmp(split, "0") == 0
+                                ? kStreamTiles
+                                : kStreamSplit);
   }();
   return from_environment;
 }
