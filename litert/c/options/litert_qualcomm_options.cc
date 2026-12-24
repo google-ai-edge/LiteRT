@@ -120,6 +120,7 @@ struct LrtQualcommOptionsT {
   std::optional<std::uint32_t> vtcm_size;
   std::optional<std::uint32_t> htp_device_id;
   std::optional<bool> htp_context_init_acceleration;
+  std::optional<bool> use_htp_extended_udma;
   std::optional<std::uint32_t> num_hvx_threads;
   std::optional<std::uint32_t> htp_file_read_memory_budget_mb;
   std::optional<LrtQualcommOptionsOptimizationLevel> optimization_level;
@@ -304,6 +305,10 @@ LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
           if (!v) return litert::ToLiteRtStatus(v.Error().StatusCC());
           status = LrtQualcommOptionsSetHtpContextInitAcceleration(
               parsed_options, *v);
+        } else if (key == "use_htp_extended_udma") {
+          auto v = litert::internal::ParseTomlBool(value);
+          if (!v) return litert::ToLiteRtStatus(v.Error().StatusCC());
+          status = LrtQualcommOptionsSetUseHtpExtendedUdma(parsed_options, *v);
         } else if (key == "num_hvx_threads") {
           auto v = litert::internal::ParseTomlInt(value);
           if (!v) return litert::ToLiteRtStatus(v.Error().StatusCC());
@@ -540,6 +545,10 @@ LiteRtStatus LrtGetOpaqueQualcommOptionsData(LrtQualcommOptions options,
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeBool("htp_context_init_acceleration",
                            *options->htp_context_init_acceleration));
+  }
+  if (options->use_htp_extended_udma.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool("use_htp_extended_udma",
+                                              *options->use_htp_extended_udma));
   }
   if (options->num_hvx_threads.has_value()) {
     LITERT_RETURN_IF_ERROR(
@@ -1464,6 +1473,24 @@ LiteRtStatus LrtQualcommOptionsGetHtpContextInitAcceleration(
   }
   *htp_context_init_acceleration =
       options->htp_context_init_acceleration.value_or(false);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsSetUseHtpExtendedUdma(
+    LrtQualcommOptions options, bool use_htp_extended_udma) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->use_htp_extended_udma = use_htp_extended_udma;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsGetUseHtpExtendedUdma(
+    LrtQualcommOptions options, bool* use_htp_extended_udma) {
+  if (options == nullptr || use_htp_extended_udma == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *use_htp_extended_udma = options->use_htp_extended_udma.value_or(false);
   return kLiteRtStatusOk;
 }
 

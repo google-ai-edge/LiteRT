@@ -576,6 +576,18 @@ class QualcommOptions : public ConcreteOptionsBase {
     return val;
   }
 
+  void SetUseHtpExtendedUdma(bool use_htp_extended_udma) {
+    LrtQualcommOptionsSetUseHtpExtendedUdma(options_, use_htp_extended_udma);
+  }
+  bool GetUseHtpExtendedUdma() {
+    bool val = false;
+    if (LrtQualcommOptionsGetUseHtpExtendedUdma(options_, &val) !=
+        kLiteRtStatusOk) {
+      return false;
+    }
+    return val;
+  }
+
   void SetNumHvxThreads(std::uint32_t num_hvx_threads) {
     LrtQualcommOptionsSetNumHvxThreads(options_, num_hvx_threads);
   }
