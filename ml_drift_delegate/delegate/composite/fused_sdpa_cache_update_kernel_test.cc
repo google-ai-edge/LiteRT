@@ -430,9 +430,9 @@ absl::Status RunFusedSdpaCacheUpdateTest(
         const int poisoned,
         PoisonCacheWeights(env, precision, storage, k_cache.id, v_cache.id,
                            gpu_model));
-    // With an empty cache the P . V matmul reads converted V weights, which
-    // is what the poisoned cases test.
-    if (c.start <= 0 && poisoned == 0) {
+    // The poisoned cases test matmuls that read converted cache weights, so
+    // each of them needs a converter to poison.
+    if (poisoned == 0) {
       return absl::InternalError("No converted cache weights to poison.");
     }
   }
@@ -749,15 +749,17 @@ TEST_P(FusedSdpaCacheUpdateKernelTest, LargeFirstChunk) {
 // With an empty cache (param[0] = 0) the P . V matmul has a runtime input
 // bound of 0, so the V converter writes none of the converted weights, but the
 // matmul still reads one block of them. Stale NaN there must not reach the
-// output.
+// output. This takes enough query rows for the matmuls to be lowered to
+// convolutions: with fewer, they can be lowered to FullyConnected, which reads
+// the cache weights without converting them.
 TEST_P(FusedSdpaCacheUpdateKernelTest, FirstChunkIgnoresStaleCacheWeights) {
   Run({.heads = 1,
        .groups = 4,
-       .new_len = 8,
+       .new_len = 36,
        .cache_size = 128,
        .head_dim = 16,
        .start = 0,
-       .end = 8,
+       .end = 36,
        .poison_cache_weights = true});
 }
 
@@ -774,16 +776,17 @@ TEST_P(FusedSdpaCacheUpdateKernelTest,
 }
 
 // A partly filled ring converts and reads only the filled slots (rounded up),
-// so stale weights past them must not reach the output either.
+// so stale weights past them must not reach the output either. Like above, this
+// takes enough query rows for the matmuls to be lowered to convolutions.
 TEST_P(FusedSdpaCacheUpdateKernelTest,
        PartlyFilledRingIgnoresStaleCacheWeights) {
   Run({.heads = 2,
-       .groups = 2,
-       .new_len = 8,
+       .groups = 4,
+       .new_len = 36,
        .cache_size = 128,
        .head_dim = 8,
        .start = 40,
-       .end = 48,
+       .end = 76,
        .poison_cache_weights = true});
 }
 
