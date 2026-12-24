@@ -57,9 +57,18 @@ using ::testing::AnyOf;
 using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::FloatNear;
+using ::testing::IsEmpty;
 using ::testing::Not;
+using ::testing::Pair;
 using ::testing::SizeIs;
 using ::testing::StartsWith;
+
+class TestWeightsManager : public WeightsManager {
+ public:
+  const std::vector<WeightsConversionRequest>& requests() const {
+    return weights_conversion_requests_;
+  }
+};
 
 class FakeGpuSpatialTensor : public GpuSpatialTensor {
  public:
@@ -1298,6 +1307,13 @@ TEST_F(BlockwiseV2Int2WeightsTest, GpuWeightsConversionStillCachesWeightsSumI) {
     EXPECT_THAT(graph.FindInputs(prefill->id), SizeIs(5));
     ASSERT_TRUE(weights_map_.at(7).weights_sum_i_global_tensor_id.has_value());
     cold_sum_id = *weights_map_.at(7).weights_sum_i_global_tensor_id;
+    // Simulate delegate_kernel caching the GPU-converted main weights tensor.
+    TensorDescriptor cached_weights(DataType::kInt8, TensorStorageType::kBuffer,
+                                    Layout::kHWC);
+    cached_weights.SetBHWCShape(weights->tensor.shape);
+    ASSERT_OK(cache.Insert(shared_info_.global_id,
+                           /*is_quantization_param_tensor=*/false,
+                           cached_weights));
     ASSERT_OK(cache.StopBuild());
   }
 
@@ -1587,5 +1603,457 @@ TEST(SharedMemoryManagerHostTest, IncompatibleLayoutsDoNotAlias) {
             Layout::kHWC);
 }
 
+GpuInfo MakeInt8ConvGpuInfo() {
+  GpuInfo gpu_info = MakeDefaultGpuInfo();
+  gpu_info.opencl_info.max_allocation_size = 1 << 20;
+  gpu_info.opencl_info.buffer_max_size = 1 << 20;
+  gpu_info.opencl_info.max_work_group_size_x = 1024;
+  gpu_info.opencl_info.max_work_group_size_y = 1024;
+  gpu_info.opencl_info.max_work_group_size_z = 1024;
+  gpu_info.opencl_info.max_work_group_total_size = 1024;
+  gpu_info.opencl_info.extensions.push_back("cl_khr_integer_dot_product");
+  return gpu_info;
+}
+
+BatchedFcGraph BuildAffineFcGraph(const OHWI& weights_shape, int tokens) {
+  BatchedFcGraph g;
+  g.fc_node = g.graph.NewNode();
+  g.fc_node->operation.type = ToString(OperationType::kFullyConnectedInt8);
+  g.input = g.graph.NewValue();
+  g.input->tensor.shape = BHWC(1, 1, tokens, weights_shape.i);
+  g.input->tensor.type = DataType::kFloat32;
+  g.weights = g.graph.NewValue();
+  g.weights->tensor.shape =
+      BHWC(weights_shape.o, weights_shape.h, weights_shape.w, weights_shape.i);
+  g.weights->tensor.type = DataType::kInt8;
+  g.output = g.graph.NewValue();
+  g.output->tensor.shape = BHWC(1, 1, tokens, weights_shape.o);
+  g.output->tensor.type = DataType::kFloat32;
+  g.graph.AddConsumer(g.fc_node->id, g.input->id);
+  g.graph.AddConsumer(g.fc_node->id, g.weights->id);
+  g.graph.SetProducer(g.fc_node->id, g.output->id);
+  return g;
+}
+
+TEST(SharedMemoryManagerHostTest,
+     RetrieveAffineWeightsRestoresWeightsSumIFromCacheBeforeWeightsManager) {
+  int8_t weights_data[16] = {
+      1,  2,  3,  4,   // sum = 10
+      -1, -2, -3, -4,  // sum = -10
+      1,  1,  1,  1,   // sum = 4
+      2,  -2, 3,  -3,  // sum = 0
+  };
+  IntArrayGuard w_dims{4, 4};
+  TfLiteAffineQuantization quant = {};
+  std::unique_ptr<TfLiteFloatArray, decltype(&TfLiteFloatArrayFree)>
+      scale_guard(TfLiteFloatArrayCreate(4), &TfLiteFloatArrayFree);
+  std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)> zp_guard(
+      TfLiteIntArrayCreate(4), &TfLiteIntArrayFree);
+  for (int i = 0; i < 4; ++i) {
+    scale_guard->data[i] = 0.5f;
+    zp_guard->data[i] = 0;
+  }
+  quant.scale = scale_guard.get();
+  quant.zero_point = zp_guard.get();
+  quant.quantized_dimension = 0;
+
+  TfLiteTensor tensors[1] = {
+      MakeConstTensor(kTfLiteInt8, w_dims.array, weights_data,
+                      sizeof(weights_data)),
+  };
+  tensors[0].quantization = {kTfLiteAffineQuantization, &quant};
+  TfLiteContext context = {};
+  context.tensors = tensors;
+  context.tensors_size = 1;
+
+  const GpuInfo gpu_info = MakeInt8ConvGpuInfo();
+  const CreateGpuModelInfo create_info = MakeCreateInfo();
+  auto create_fn = [](TensorDescriptor& td, size_t,
+                      ::litert::ml_drift::ReleaseDataCallback,
+                      std::unique_ptr<GpuSpatialTensor>& out) {
+    out = std::make_unique<FakeGpuSpatialTensor>(td);
+    return absl::OkStatus();
+  };
+  ::litert::ml_drift::SharedTfliteTensor shared_info;
+  shared_info.tflite_tensor_id = 0;
+  shared_info.global_id = 13;
+
+  // Creator subgraph (decode without weights_manager_) populates scale (param
+  // ID 1) and zero point (param ID 2), leaving weights_sum_i unset.
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  {
+    BatchedFcGraph decode = BuildAffineFcGraph(OHWI(4, 1, 1, 4), /*tokens=*/1);
+    SharedMemoryManager mgr(gpu_info, create_info,
+                            std::make_unique<GraphFloat32Adapter>(decode.graph),
+                            create_fn, &context, weights_map, params_map, false,
+                            nullptr, false);
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(mgr.RegisterExternalConstantTensors(decode.weights->id,
+                                                  shared_info, ext));
+    ASSERT_FALSE(weights_map.at(13).weights_sum_i_global_tensor_id.has_value());
+    ASSERT_EQ(params_map.size(), 2u);
+  }
+
+  // Build a read-only weight cache containing weights_sum_i at param ID 3.
+  const std::string cache_dir = ::testing::TempDir();
+  const std::string model_token = "retrieve_affine_weights_sum_i_cache";
+  constexpr uint64_t kModelId = 0x20260006ULL;
+  const int32_t expected_sums[4] = {10, -10, 4, 0};
+  {
+    SerializationWeightCache cache;
+    ASSERT_OK(cache.StartBuild(cache_dir, model_token, kModelId));
+    TensorDescriptor sum_desc(DataType::kInt32, create_info.storage_type,
+                              Layout::kLinear);
+    sum_desc.SetBHWCShape(BHWC(1, 1, 1, 4));
+    ASSERT_OK(sum_desc.UpdateToSupportedStorageType(gpu_info,
+                                                    sum_desc.GetBHWCShape()));
+    sum_desc.UploadData(expected_sums);
+    ASSERT_OK(cache.Insert(/*global_tensor_id=*/3u,
+                           /*is_quantization_param_tensor=*/true, sum_desc));
+    ASSERT_OK(cache.StopBuild());
+  }
+
+  // Warm load: RetrieveTensorWithScaleAndZeroPoint with weights_manager_ set
+  // must restore weights_sum_i from the read-only cache instead of scheduling a
+  // GPU conversion.
+  {
+    SerializationWeightCache cache;
+    ASSERT_OK(cache.Load(cache_dir, model_token, kModelId));
+    BatchedFcGraph prefill =
+        BuildAffineFcGraph(OHWI(4, 1, 1, 4), /*tokens=*/64);
+    SharedMemoryManager mgr(
+        gpu_info, create_info,
+        std::make_unique<GraphFloat32Adapter>(prefill.graph), create_fn,
+        &context, weights_map, params_map, false, &cache, false);
+    auto weights_manager = std::make_shared<TestWeightsManager>();
+    mgr.SetWeightsManager(weights_manager);
+
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(mgr.RegisterExternalConstantTensors(prefill.weights->id,
+                                                  shared_info, ext));
+    EXPECT_THAT(prefill.graph.FindInputs(prefill.fc_node->id), SizeIs(5));
+    ASSERT_TRUE(weights_map.at(13).weights_sum_i_global_tensor_id.has_value());
+    EXPECT_EQ(*weights_map.at(13).weights_sum_i_global_tensor_id, 3u);
+    EXPECT_THAT(weights_manager->requests(), IsEmpty());
+
+    const std::vector<uint8_t> bytes =
+        CopyTensorData(*params_map.at(3u).weights);
+    std::vector<int32_t> actual_sums(bytes.size() / sizeof(int32_t));
+    std::copy_n(bytes.begin(), actual_sums.size() * sizeof(int32_t),
+                reinterpret_cast<uint8_t*>(actual_sums.data()));
+    EXPECT_THAT(actual_sums, ElementsAre(10, -10, 4, 0));
+  }
+}
+
+TEST_F(BlockwiseV2Int2WeightsTest,
+       HostBoundExternalWeightRunsAsInt8Convolution) {
+  auto get_external_id = [](int) -> absl::StatusOr<uint32_t> { return 42u; };
+  auto create_fn = [this](TensorDescriptor& td, size_t,
+                          ::litert::ml_drift::ReleaseDataCallback,
+                          std::unique_ptr<GpuSpatialTensor>& out) {
+    ++create_count_;
+    out = std::make_unique<FakeGpuSpatialTensor>(td);
+    return absl::OkStatus();
+  };
+
+  // First signature (decode) registers host-bound external weights.
+  {
+    GraphFloat32 graph;
+    Value* weights = AddWeights(&graph);
+    const Node* decode = AddFullyConnected(&graph, weights, /*tokens=*/1);
+    SharedMemoryManager manager(
+        gpu_info_, create_info_, std::make_unique<GraphFloat32Adapter>(graph),
+        create_fn, &context_, weights_map_, params_map_,
+        /*has_prepacked_tflite_tensors=*/false, /*serialization_cache=*/nullptr,
+        false, false, false, nullptr, nullptr, nullptr, get_external_id);
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(manager.RegisterExternalConstantTensors(weights->id, shared_info_,
+                                                      ext));
+    EXPECT_THAT(graph.FindInputs(decode->id), SizeIs(4));
+  }
+
+  // Second signature (prefill) uses the host-bound external weights to run as
+  // an int8 convolution with weights_sum_i.
+  {
+    GraphFloat32 graph;
+    Value* weights = AddWeights(&graph);
+    const Node* prefill = AddFullyConnected(&graph, weights, /*tokens=*/64);
+    SharedMemoryManager manager(
+        gpu_info_, create_info_, std::make_unique<GraphFloat32Adapter>(graph),
+        create_fn, &context_, weights_map_, params_map_,
+        /*has_prepacked_tflite_tensors=*/false, /*serialization_cache=*/nullptr,
+        false, false, false, nullptr, nullptr, nullptr, get_external_id);
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(manager.RegisterExternalConstantTensors(weights->id, shared_info_,
+                                                      ext));
+    EXPECT_THAT(graph.FindInputs(prefill->id), SizeIs(5));
+    ASSERT_TRUE(
+        weights_map_.at(7).conv_zero_point_global_tensor_id.has_value());
+    ASSERT_TRUE(weights_map_.at(7).weights_sum_i_global_tensor_id.has_value());
+    EXPECT_THAT(
+        ReadParam<int32_t>(*weights_map_.at(7).weights_sum_i_global_tensor_id),
+        ElementsAre(0, 8, -16, -8));
+  }
+}
+
+TEST(SharedMemoryManagerHostTest,
+     HostBoundExternalAffineWeightsCreateWeightsSumI) {
+  // `[O = 4, I = 4]` INT8 weights; row sums are {10, -10, 4, 0}.
+  int8_t weights_data[16] = {
+      1,  2,  3,  4,   // sum = 10
+      -1, -2, -3, -4,  // sum = -10
+      1,  1,  1,  1,   // sum = 4
+      2,  -2, 3,  -3,  // sum = 0
+  };
+  IntArrayGuard w_dims{4, 4};
+  TfLiteAffineQuantization quant = {};
+  std::unique_ptr<TfLiteFloatArray, decltype(&TfLiteFloatArrayFree)>
+      scale_guard(TfLiteFloatArrayCreate(4), &TfLiteFloatArrayFree);
+  std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)> zp_guard(
+      TfLiteIntArrayCreate(4), &TfLiteIntArrayFree);
+  for (int i = 0; i < 4; ++i) {
+    scale_guard->data[i] = 0.5f;
+    zp_guard->data[i] = 0;
+  }
+  quant.scale = scale_guard.get();
+  quant.zero_point = zp_guard.get();
+  quant.quantized_dimension = 0;
+
+  TfLiteTensor tensors[1] = {
+      MakeConstTensor(kTfLiteInt8, w_dims.array, weights_data,
+                      sizeof(weights_data)),
+  };
+  tensors[0].quantization = {kTfLiteAffineQuantization, &quant};
+  TfLiteContext context = {};
+  context.tensors = tensors;
+  context.tensors_size = 1;
+
+  const GpuInfo gpu_info = MakeInt8ConvGpuInfo();
+  const CreateGpuModelInfo create_info = MakeCreateInfo();
+  auto create_fn = [](TensorDescriptor& td, size_t,
+                      ::litert::ml_drift::ReleaseDataCallback,
+                      std::unique_ptr<GpuSpatialTensor>& out) {
+    out = std::make_unique<FakeGpuSpatialTensor>(td);
+    return absl::OkStatus();
+  };
+  auto get_external_id = [](int) -> absl::StatusOr<uint32_t> { return 42u; };
+  ::litert::ml_drift::SharedTfliteTensor shared_info;
+  shared_info.tflite_tensor_id = 0;
+  shared_info.global_id = 11;
+
+  // Decode subgraph first with weights_manager_: eagerly schedules
+  // weights_sum_i alongside weight repacking because host data is bound.
+  {
+    BatchedFcGraph decode = BuildAffineFcGraph(OHWI(4, 1, 1, 4), /*tokens=*/1);
+    ValueIdToSharedTensorMap weights_map;
+    ValueIdToSharedTensorMap params_map;
+    SharedMemoryManager mgr(gpu_info, create_info,
+                            std::make_unique<GraphFloat32Adapter>(decode.graph),
+                            create_fn, &context, weights_map, params_map, false,
+                            nullptr, false, false, false, nullptr, nullptr,
+                            nullptr, get_external_id);
+    auto weights_manager = std::make_shared<TestWeightsManager>();
+    mgr.SetWeightsManager(weights_manager);
+
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(mgr.RegisterExternalConstantTensors(decode.weights->id,
+                                                  shared_info, ext));
+    const std::vector<Value*> fc_inputs =
+        decode.graph.FindInputs(decode.fc_node->id);
+    ASSERT_THAT(fc_inputs, SizeIs(5));
+    EXPECT_TRUE(weights_map.at(11).weights_sum_i_global_tensor_id.has_value());
+    ASSERT_THAT(weights_manager->requests(), SizeIs(2));
+    EXPECT_EQ(weights_manager->requests()[0].dst_weights_type,
+              WeightsManager::TargetWeightsType::kStandard);
+    EXPECT_EQ(weights_manager->requests()[1].dst_weights_type,
+              WeightsManager::TargetWeightsType::kWeightsSumI);
+    EXPECT_THAT(mgr.GetWeightIdToExternalBufferIdMap(),
+                Contains(Pair(fc_inputs[4]->id, 42u)));
+  }
+
+  // Prefill subgraph first without weights_manager_: computes weights_sum_i on
+  // CPU because host data is bound.
+  {
+    BatchedFcGraph prefill =
+        BuildAffineFcGraph(OHWI(4, 1, 1, 4), /*tokens=*/64);
+    ValueIdToSharedTensorMap weights_map;
+    ValueIdToSharedTensorMap params_map;
+    SharedMemoryManager mgr(
+        gpu_info, create_info,
+        std::make_unique<GraphFloat32Adapter>(prefill.graph), create_fn,
+        &context, weights_map, params_map, false, nullptr, false, false, false,
+        nullptr, nullptr, nullptr, get_external_id);
+
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(mgr.RegisterExternalConstantTensors(prefill.weights->id,
+                                                  shared_info, ext));
+    EXPECT_THAT(prefill.graph.FindInputs(prefill.fc_node->id), SizeIs(5));
+    ASSERT_TRUE(weights_map.at(11).weights_sum_i_global_tensor_id.has_value());
+    const uint32_t sum_id = *weights_map.at(11).weights_sum_i_global_tensor_id;
+    const std::vector<uint8_t> bytes =
+        CopyTensorData(*params_map.at(sum_id).weights);
+    std::vector<int32_t> sums(bytes.size() / sizeof(int32_t));
+    std::copy_n(bytes.begin(), sums.size() * sizeof(int32_t),
+                reinterpret_cast<uint8_t*>(sums.data()));
+    EXPECT_THAT(sums, ElementsAre(10, -10, 4, 0));
+  }
+}
+
+TEST(SharedMemoryManagerHostTest,
+     StreamedExternalAffineWeightsSkipWeightsSumIOnCreateAndRetrieve) {
+  IntArrayGuard w_dims{4, 4};
+  TfLiteAffineQuantization quant = {};
+  std::unique_ptr<TfLiteFloatArray, decltype(&TfLiteFloatArrayFree)>
+      scale_guard(TfLiteFloatArrayCreate(4), &TfLiteFloatArrayFree);
+  std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)> zp_guard(
+      TfLiteIntArrayCreate(4), &TfLiteIntArrayFree);
+  for (int i = 0; i < 4; ++i) {
+    scale_guard->data[i] = 0.5f;
+    zp_guard->data[i] = 0;
+  }
+  quant.scale = scale_guard.get();
+  quant.zero_point = zp_guard.get();
+  quant.quantized_dimension = 0;
+
+  // Emscripten streamed sentinel pointer equals external_buffer_id (42).
+  TfLiteTensor tensors[1] = {
+      MakeConstTensor(kTfLiteInt8, w_dims.array,
+                      reinterpret_cast<const void*>(static_cast<uintptr_t>(42)),
+                      16),
+  };
+  tensors[0].quantization = {kTfLiteAffineQuantization, &quant};
+  TfLiteContext context = {};
+  context.tensors = tensors;
+  context.tensors_size = 1;
+
+  const GpuInfo gpu_info = MakeInt8ConvGpuInfo();
+  const CreateGpuModelInfo create_info = MakeCreateInfo();
+  auto create_fn = [](TensorDescriptor& td, size_t,
+                      ::litert::ml_drift::ReleaseDataCallback,
+                      std::unique_ptr<GpuSpatialTensor>& out) {
+    out = std::make_unique<FakeGpuSpatialTensor>(td);
+    return absl::OkStatus();
+  };
+  auto get_external_id = [](int) -> absl::StatusOr<uint32_t> { return 42u; };
+  ::litert::ml_drift::SharedTfliteTensor shared_info;
+  shared_info.tflite_tensor_id = 0;
+  shared_info.global_id = 12;
+
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+
+  // First signature (decode) skips weights_sum_i for streamed weights.
+  {
+    BatchedFcGraph decode = BuildAffineFcGraph(OHWI(4, 1, 1, 4), /*tokens=*/1);
+    SharedMemoryManager mgr(gpu_info, create_info,
+                            std::make_unique<GraphFloat32Adapter>(decode.graph),
+                            create_fn, &context, weights_map, params_map, false,
+                            nullptr, false, false, false, nullptr, nullptr,
+                            nullptr, get_external_id);
+    auto weights_manager = std::make_shared<TestWeightsManager>();
+    mgr.SetWeightsManager(weights_manager);
+
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(mgr.RegisterExternalConstantTensors(decode.weights->id,
+                                                  shared_info, ext));
+    EXPECT_THAT(decode.graph.FindInputs(decode.fc_node->id), SizeIs(4));
+    EXPECT_FALSE(weights_map.at(12).weights_sum_i_global_tensor_id.has_value());
+    ASSERT_THAT(weights_manager->requests(), SizeIs(1));
+    EXPECT_EQ(weights_manager->requests()[0].dst_weights_type,
+              WeightsManager::TargetWeightsType::kStandard);
+  }
+
+  // Second signature (prefill) also skips weights_sum_i for streamed weights.
+  {
+    BatchedFcGraph prefill =
+        BuildAffineFcGraph(OHWI(4, 1, 1, 4), /*tokens=*/64);
+    SharedMemoryManager mgr(
+        gpu_info, create_info,
+        std::make_unique<GraphFloat32Adapter>(prefill.graph), create_fn,
+        &context, weights_map, params_map, false, nullptr, false, false, false,
+        nullptr, nullptr, nullptr, get_external_id);
+    auto weights_manager = std::make_shared<TestWeightsManager>();
+    mgr.SetWeightsManager(weights_manager);
+
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(mgr.RegisterExternalConstantTensors(prefill.weights->id,
+                                                  shared_info, ext));
+    EXPECT_THAT(prefill.graph.FindInputs(prefill.fc_node->id), SizeIs(4));
+    EXPECT_FALSE(weights_map.at(12).weights_sum_i_global_tensor_id.has_value());
+    EXPECT_THAT(weights_manager->requests(), IsEmpty());
+  }
+}
+
+TEST(SharedMemoryManagerHostTest,
+     NullNonStreamedQuantizedWeightsReturnErrorWithoutCrashing) {
+  IntArrayGuard w_dims{4, 4};
+  TfLiteAffineQuantization quant = {};
+  std::unique_ptr<TfLiteFloatArray, decltype(&TfLiteFloatArrayFree)>
+      scale_guard(TfLiteFloatArrayCreate(4), &TfLiteFloatArrayFree);
+  std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)> zp_guard(
+      TfLiteIntArrayCreate(4), &TfLiteIntArrayFree);
+  for (int i = 0; i < 4; ++i) {
+    scale_guard->data[i] = 0.5f;
+    zp_guard->data[i] = 0;
+  }
+  quant.scale = scale_guard.get();
+  quant.zero_point = zp_guard.get();
+  quant.quantized_dimension = 0;
+
+  const GpuInfo gpu_info = MakeInt8ConvGpuInfo();
+  const CreateGpuModelInfo create_info = MakeCreateInfo();
+  auto create_fn = [](TensorDescriptor& td, size_t,
+                      ::litert::ml_drift::ReleaseDataCallback,
+                      std::unique_ptr<GpuSpatialTensor>& out) {
+    out = std::make_unique<FakeGpuSpatialTensor>(td);
+    return absl::OkStatus();
+  };
+  ::litert::ml_drift::SharedTfliteTensor shared_info;
+  shared_info.tflite_tensor_id = 0;
+  shared_info.global_id = 20;
+
+  struct Case {
+    TfLiteType tflite_type;
+    DataType graph_type;
+    OperationType op_type;
+    size_t bytes;
+  };
+  const Case cases[] = {
+      {kTfLiteInt8, DataType::kInt8, OperationType::kFullyConnectedInt8, 16},
+      {kTfLiteInt4, DataType::kInt8, OperationType::kFullyConnectedInt4, 8},
+      {kTfLiteInt2, DataType::kInt8, OperationType::kFullyConnectedInt2, 4},
+  };
+
+  for (const Case& c : cases) {
+    for (bool use_weights_manager : {false, true}) {
+      TfLiteTensor tensors[1] = {
+          MakeConstTensor(c.tflite_type, w_dims.array, /*data=*/nullptr,
+                          c.bytes),
+      };
+      tensors[0].quantization = {kTfLiteAffineQuantization, &quant};
+      TfLiteContext context = {};
+      context.tensors = tensors;
+      context.tensors_size = 1;
+
+      BatchedFcGraph g = BuildBatchedFcGraph(OHWI(4, 1, 1, 4), c.op_type);
+      g.input->tensor.shape = BHWC(1, 1, 64, 4);
+      g.weights->tensor.type = c.graph_type;
+      ValueIdToSharedTensorMap weights_map;
+      ValueIdToSharedTensorMap params_map;
+      // Native path: no `maybe_get_external_buffer_id_func`.
+      SharedMemoryManager mgr(
+          gpu_info, create_info, std::make_unique<GraphFloat32Adapter>(g.graph),
+          create_fn, &context, weights_map, params_map, false, nullptr, false);
+      if (use_weights_manager) {
+        mgr.SetWeightsManager(std::make_shared<TestWeightsManager>());
+      }
+      absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+      EXPECT_THAT(
+          mgr.RegisterExternalConstantTensors(g.weights->id, shared_info, ext),
+          StatusIs(absl::StatusCode::kFailedPrecondition));
+    }
+  }
+}
 }  // namespace
 }  // namespace ml_drift
