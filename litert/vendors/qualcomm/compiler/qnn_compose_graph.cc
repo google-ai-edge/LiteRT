@@ -16,7 +16,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -341,8 +340,61 @@ LiteRtStatus ConvertTensor(const litert::compiler::Tensor& litert_tensor,
       break;
     }
     case kLiteRtQuantizationBlockWise: {
-      LITERT_LOG(LITERT_ERROR, "Unsupported quantization type.");
-      return kLiteRtStatusErrorInvalidArgument;
+      const auto block_wise_quant = litert_tensor.BlockWiseQuantization();
+      if (block_wise_quant.scales == nullptr ||
+          block_wise_quant.zero_points == nullptr) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Block-wise quantization requires scale and zero-point "
+                   "tensors.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      litert::compiler::Tensor scales_tensor(litert_tensor.ctx(),
+                                             block_wise_quant.scales);
+      const auto scales = scales_tensor.WeightsData<float>();
+      if (!scales) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Block-wise quantization requires FLOAT32 scales.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      litert::compiler::Tensor zero_points_tensor(litert_tensor.ctx(),
+                                                  block_wise_quant.zero_points);
+      const auto zero_points = zero_points_tensor.WeightsData<float>();
+      if (!zero_points ||
+          (zero_points->size() != 1 && zero_points->size() != scales->size())) {
+        LITERT_LOG(LITERT_ERROR,
+                   "BW float block quantization requires one FLOAT32 zero "
+                   "point per block or one broadcast value.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      std::uint32_t bitwidth;
+      if (ranked_tensor_type->ElementType() == litert::ElementType::Int4) {
+        bitwidth = ::qnn::kQuantBitWidth4;
+      } else if (ranked_tensor_type->ElementType() ==
+                 litert::ElementType::Int2) {
+        bitwidth = ::qnn::kQuantBitWidth2;
+      } else {
+        LITERT_LOG(LITERT_ERROR,
+                   "BW float block quantization only supports INT2 or INT4 "
+                   "tensors.");
+        return kLiteRtStatusErrorUnsupported;
+      }
+
+      const auto rank = static_cast<std::uint32_t>(dimensions.size());
+      const auto block_axis = rank - 1;
+      const auto block_size =
+          static_cast<std::uint32_t>(block_wise_quant.block_size);
+      if (zero_points->size() == 1) {
+        quantize_params.emplace<::qnn::BwFloatBlockQuantizeParamsWrapper>(
+            bitwidth, rank, block_axis, block_size, *scales, (*zero_points)[0]);
+      } else {
+        quantize_params.emplace<::qnn::BwFloatBlockQuantizeParamsWrapper>(
+            bitwidth, rank, block_axis, block_size, *scales, *zero_points);
+      }
+
+      break;
     }
     case kLiteRtQuantizationNone:
     default:
