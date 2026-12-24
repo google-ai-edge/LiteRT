@@ -362,6 +362,32 @@ cc_library(
     ],
 )
 
+cuda_library(
+    name = "zero_copy_scatter_kernel_cuda",
+    srcs = ["zero_copy_scatter_kernel.cu"],
+    hdrs = ["zero_copy_scatter_kernel.h"],
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = ["@local_cuda//:cuda_runtime"],
+)
+
+cc_import(
+    name = "zero_copy_scatter_kernel_archive",
+    static_library = ":zero_copy_scatter_kernel_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "zero_copy_scatter_kernel",
+    hdrs = ["zero_copy_scatter_kernel.h"],
+    tags = ["manual"],
+    deps = [
+        ":zero_copy_scatter_kernel_archive",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
 litert_dispatch_api(
     name = "dispatch_api",
     srcs = ["dispatch_api.cc"],
@@ -680,6 +706,19 @@ cc_test(
         "//litert/c:litert_tensor_buffer_types",
         "//litert/cc:litert_expected",
         "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The plan of an invocation's zero-copy uploads: needs no GPU.
+cc_test(
+    name = "zero_copy_upload_test",
+    srcs = [
+        "cuda_buffer_host_cache.h",
+        "zero_copy_upload.h",
+        "zero_copy_upload_test.cc",
+    ],
+    deps = [
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1103,6 +1142,28 @@ cc_test(
     }),
     deps = [
         ":topk_candidates_kernel",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "zero_copy_scatter_kernel_test",
+    srcs = ["zero_copy_scatter_kernel_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":zero_copy_scatter_kernel",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
