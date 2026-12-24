@@ -213,7 +213,7 @@ void OutlinerGui::HandleInput() {
     } else if (c == '\n' || c == '\r') {
       search_mode_ = false;
       // Already jumped to first match during typing, or could refine here.
-    } else if (isprint(c)) {
+    } else if (isprint(static_cast<unsigned char>(c))) {
       search_query_ += c;
       // Live jump to first match
       auto& sg = *model_.Subgraphs()[current_sg_idx_];

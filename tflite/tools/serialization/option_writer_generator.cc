@@ -120,10 +120,10 @@ std::string ToCollapsed(const std::string& in) {
     if (*s == '_') {
       first = true;
     } else if (first) {
-      out.push_back(tolower(*s));
+      out.push_back(tolower(static_cast<unsigned char>(*s)));
       first = false;
     } else {
-      out.push_back(tolower(*s));
+      out.push_back(tolower(static_cast<unsigned char>(*s)));
     }
     s++;
   }
