@@ -21,6 +21,7 @@
 #include <system_error>
 
 #include <gtest/gtest.h>
+#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_compiler_context.h"
@@ -867,6 +868,79 @@ TEST(TestQnnPlugin, TransformationsSelectiveEnableAndDisable) {
   // Gqa, Sign, ReduceMax, EntryEmbedding, EntryEmbeddingTrigFold,
   // OrphanCleanup should be registered (6 total).
   EXPECT_EQ(num_transformations, 6);
+}
+
+TEST(TestQnnPlugin, CompileWithGraphNameBaseSinglePartition) {
+  auto opts = Options::Create();
+  ASSERT_TRUE(opts);
+  auto qnn_opts = opts->GetOptions<qualcomm::QualcommOptions>();
+  ASSERT_TRUE(qnn_opts);
+  qnn_opts->SetGraphNameBase("my_model");
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto litert_opts,
+      internal::LiteRtOptionsPtrBuilder::Build(*opts, env.GetHolder()));
+  auto plugin_or = StaticallyLinkedPlugin::Create(
+      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+  auto model = testing::LoadTestFileModel("one_mul.tflite");
+
+  LiteRtCompiledResult compiled;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile(
+      plugin.Get(), "SM8650", model.Get(), &compiled));
+
+  const void* op_data;
+  size_t op_data_size;
+  LiteRtParamIndex byte_code_idx;
+  LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_call_info(
+      compiled, /*call_idx=*/0, &op_data, &op_data_size, &byte_code_idx));
+  ASSERT_EQ("my_model",
+            absl::string_view(reinterpret_cast<const char*>(op_data),
+                              op_data_size));
+
+  plugin.Api()->destroy_compiled_result(compiled);
+}
+
+TEST(TestQnnPlugin, CompileWithGraphNameBaseMultiPartition) {
+  auto opts = Options::Create();
+  ASSERT_TRUE(opts);
+  auto qnn_opts = opts->GetOptions<qualcomm::QualcommOptions>();
+  ASSERT_TRUE(qnn_opts);
+  qnn_opts->SetGraphNameBase("my_model");
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto litert_opts,
+      internal::LiteRtOptionsPtrBuilder::Build(*opts, env.GetHolder()));
+  auto plugin_or = StaticallyLinkedPlugin::Create(
+      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+  auto model = testing::LoadTestFileModel("multi_subgraph.tflite");
+
+  LiteRtCompiledResult compiled;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile(
+      plugin.Get(), "SM8650", model.Get(), &compiled));
+
+  LiteRtParamIndex num_calls;
+  LITERT_ASSERT_OK(
+      plugin.Api()->get_num_compiled_result_calls(compiled, &num_calls));
+  ASSERT_GT(num_calls, 1);
+
+  for (LiteRtParamIndex i = 0; i < num_calls; ++i) {
+    const void* op_data;
+    size_t op_data_size;
+    LiteRtParamIndex byte_code_idx;
+    LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_call_info(
+        compiled, i, &op_data, &op_data_size, &byte_code_idx));
+    ASSERT_EQ(absl::StrFormat("my_model_%d", i),
+              absl::string_view(reinterpret_cast<const char*>(op_data),
+                                op_data_size));
+  }
+
+  plugin.Api()->destroy_compiled_result(compiled);
 }
 
 }  // namespace

@@ -610,11 +610,11 @@ ABSL_FLAG(std::string, qualcomm_lpai_prepare_config, "",
           "Path to an LPAI native prepare JSON file. Native prepare JSON is "
           "supported by QAIRT SDK v2.51.1 or newer.");
 
-ABSL_FLAG(std::string, qualcomm_graph_name_prefix, "",
-          "Prefix for QNN graph names. Applies to all backends; also controls "
+ABSL_FLAG(std::string, qualcomm_graph_name_base, "",
+          "Base name for QNN graph names. Applies to all backends; also controls "
           "the DLC filename stem when using the IR backend. For a single "
-          "partition the name is exactly the prefix; for multiple partitions "
-          "it becomes \"{prefix}_{idx}\".");
+          "partition the name is exactly the base; for multiple partitions "
+          "it becomes \"{base}_{idx}\".");
 
 namespace litert::qualcomm {
 
@@ -1149,10 +1149,10 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
     opts.SetDspSkelDir(dsp_skel_dir);
   }
 
-  const std::string graph_name_prefix =
-      absl::GetFlag(FLAGS_qualcomm_graph_name_prefix);
-  if (!graph_name_prefix.empty()) {
-    opts.SetGraphNamePrefix(graph_name_prefix);
+  const std::string graph_name_base =
+      absl::GetFlag(FLAGS_qualcomm_graph_name_base);
+  if (!graph_name_base.empty()) {
+    opts.SetGraphNameBase(graph_name_base);
   }
 
   const auto custom_op_package =

@@ -137,7 +137,7 @@ struct LrtQualcommOptionsT {
   std::optional<std::uint32_t> lpai_core_selection;
   std::optional<std::string> qnn_lib_dir;
   std::optional<std::string> dsp_skel_dir;
-  std::optional<std::string> graph_name_prefix;
+  std::optional<std::string> graph_name_base;
 };
 
 LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
@@ -382,8 +382,8 @@ LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
         } else if (key == "dsp_skel_dir") {
           status = LrtQualcommOptionsSetDspSkelDir(parsed_options,
                                                    std::string(value).c_str());
-        } else if (key == "graph_name_prefix") {
-          status = LrtQualcommOptionsSetGraphNamePrefix(
+        } else if (key == "graph_name_base") {
+          status = LrtQualcommOptionsSetGraphNameBase(
               parsed_options, std::string(value).c_str());
         }
 
@@ -622,9 +622,9 @@ LiteRtStatus LrtGetOpaqueQualcommOptionsData(LrtQualcommOptions options,
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeString("dsp_skel_dir", *options->dsp_skel_dir));
   }
-  if (options->graph_name_prefix.has_value()) {
+  if (options->graph_name_base.has_value()) {
     LITERT_RETURN_IF_ERROR(
-        encoder.EncodeString("graph_name_prefix", *options->graph_name_prefix));
+        encoder.EncodeString("graph_name_base", *options->graph_name_base));
   }
   *identifier = LrtQualcommOptionsGetIdentifier();
   litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
@@ -1755,20 +1755,22 @@ LiteRtStatus LrtQualcommOptionsGetDspSkelDir(LrtQualcommOptions options,
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus LrtQualcommOptionsSetGraphNamePrefix(
-    LrtQualcommOptions options, const char* graph_name_prefix) {
-  if (options == nullptr) return kLiteRtStatusErrorInvalidArgument;
-  options->graph_name_prefix = graph_name_prefix ? graph_name_prefix : "";
+LiteRtStatus LrtQualcommOptionsSetGraphNameBase(
+    LrtQualcommOptions options, const char* graph_name_base) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->graph_name_base = graph_name_base ? graph_name_base : "";
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus LrtQualcommOptionsGetGraphNamePrefix(
-    LrtQualcommOptions options, const char** graph_name_prefix) {
-  if (options == nullptr || graph_name_prefix == nullptr) {
+LiteRtStatus LrtQualcommOptionsGetGraphNameBase(
+    LrtQualcommOptions options, const char** graph_name_base) {
+  if (options == nullptr || graph_name_base == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  *graph_name_prefix = options->graph_name_prefix.has_value()
-                           ? options->graph_name_prefix->c_str()
+  *graph_name_base = options->graph_name_base.has_value()
+                           ? options->graph_name_base->c_str()
                            : "";
   return kLiteRtStatusOk;
 }

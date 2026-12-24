@@ -895,13 +895,13 @@ class QualcommOptions : public ConcreteOptionsBase {
     return val;
   }
 
-  void SetGraphNamePrefix(const std::string& graph_name_prefix) {
-    LrtQualcommOptionsSetGraphNamePrefix(options_, graph_name_prefix.c_str());
+  void SetGraphNameBase(const std::string& graph_name_base) {
+    LrtQualcommOptionsSetGraphNameBase(options_, graph_name_base.c_str());
   }
 
-  StringView GetGraphNamePrefix() const {
+  StringView GetGraphNameBase() const {
     const char* val;
-    auto status = LrtQualcommOptionsGetGraphNamePrefix(options_, &val);
+    auto status = LrtQualcommOptionsGetGraphNameBase(options_, &val);
     if (status != kLiteRtStatusOk) return "";
     return val;
   }

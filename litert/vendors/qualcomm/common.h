@@ -188,7 +188,7 @@ inline LiteRtStatus InitQnnOptions(
   qnn_options.SetLpaiPrepareConfig(qualcomm_options.GetLpaiPrepareConfig());
   qnn_options.SetQnnLibDir(qualcomm_options.GetQnnLibDir());
   qnn_options.SetDspSkelDir(qualcomm_options.GetDspSkelDir());
-  qnn_options.SetGraphNamePrefix(qualcomm_options.GetGraphNamePrefix());
+  qnn_options.SetGraphNameBase(qualcomm_options.GetGraphNameBase());
 
   LITERT_LOG(LITERT_INFO, "\n%s", qnn_options.Dump().data());
   return kLiteRtStatusOk;

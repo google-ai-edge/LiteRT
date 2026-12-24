@@ -813,12 +813,12 @@ void Options::SetDspSkelDir(absl::string_view dsp_skel_dir) {
 
 absl::string_view Options::GetDspSkelDir() const { return dsp_skel_dir_; }
 
-void Options::SetGraphNamePrefix(absl::string_view graph_name_prefix) {
-  graph_name_prefix_ = graph_name_prefix;
+void Options::SetGraphNameBase(absl::string_view graph_name_base) {
+  graph_name_base_ = graph_name_base;
 }
 
-absl::string_view Options::GetGraphNamePrefix() const {
-  return graph_name_prefix_;
+absl::string_view Options::GetGraphNameBase() const {
+  return graph_name_base_;
 }
 
 std::string Options::Dump() const {
@@ -846,6 +846,7 @@ std::string Options::Dump() const {
   field(2, "Profiling", profiling_);
   field(2, "QnnLibDir", qnn_lib_dir_);
   field(2, "DspSkelDir", dsp_skel_dir_);
+  field(2, "GraphNameBase", graph_name_base_);
   field(2, "UseInt64BiasAsInt32", use_int64_bias_as_int32_);
   field(2, "OpNameFormat", op_name_format_);
   field(2, "EnableWeightSharing", enable_weight_sharing_);

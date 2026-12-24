@@ -321,11 +321,11 @@ class Options {
   void SetDspSkelDir(absl::string_view dsp_skel_dir);
   absl::string_view GetDspSkelDir() const;
 
-  // Prefix for QNN graph names. Applies to all backends; also controls the DLC
-  // filename stem when using the IR backend.
-  // Single-partition: "{prefix}", multi-partition: "{prefix}_{idx}".
-  void SetGraphNamePrefix(absl::string_view graph_name_prefix);
-  absl::string_view GetGraphNamePrefix() const;
+  // Base name for QNN graph names. Applies to all backends; also controls the
+  // DLC filename stem when using the IR backend.
+  // Single-partition: "{base}", multi-partition: "{base}_{idx}".
+  void SetGraphNameBase(absl::string_view graph_name_base);
+  absl::string_view GetGraphNameBase() const;
 
  private:
   LogLevel log_level_ = LogLevel::kInfo;
@@ -379,7 +379,7 @@ class Options {
   std::string lpai_prepare_config_;
   std::string qnn_lib_dir_;
   std::string dsp_skel_dir_;
-  std::string graph_name_prefix_;
+  std::string graph_name_base_;
 };
 
 // Gets a default logger implementation to stdout.

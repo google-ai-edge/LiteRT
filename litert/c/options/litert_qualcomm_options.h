@@ -616,14 +616,14 @@ LiteRtStatus LrtQualcommOptionsSetDspSkelDir(LrtQualcommOptions options,
 LiteRtStatus LrtQualcommOptionsGetDspSkelDir(LrtQualcommOptions options,
                                              const char** dsp_skel_dir);
 
-// graph_name_prefix
-// Prefix for QNN graph names. Applies to all backends. When using the IR
+// graph_name_base
+// Base name for QNN graph names. Applies to all backends. When using the IR
 // backend it also controls the DLC filename stem.
-// Single partition: "{prefix}", multiple partitions: "{prefix}_{idx}".
-LiteRtStatus LrtQualcommOptionsSetGraphNamePrefix(LrtQualcommOptions options,
-                                                  const char* graph_name_prefix);
-LiteRtStatus LrtQualcommOptionsGetGraphNamePrefix(LrtQualcommOptions options,
-                                                  const char** graph_name_prefix);
+// Single partition: "{base}", multiple partitions: "{base}_{idx}".
+LiteRtStatus LrtQualcommOptionsSetGraphNameBase(LrtQualcommOptions options,
+                                                const char* graph_name_base);
+LiteRtStatus LrtQualcommOptionsGetGraphNameBase(LrtQualcommOptions options,
+                                                const char** graph_name_base);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -733,7 +733,7 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     LITERT_LOG(LITERT_INFO, "%s", "Composing graph");
     std::string& entry_point_name = result->graph_names.emplace_back();
     result->byte_code_index[partition_idx] = context_handle_idx;
-    const auto prefix = backend_options.GetGraphNamePrefix();
+    const auto prefix = backend_options.GetGraphNameBase();
     entry_point_name =
         prefix.empty()
             ? absl::StrFormat(kEntryPointNameFmt, partition_idx)
