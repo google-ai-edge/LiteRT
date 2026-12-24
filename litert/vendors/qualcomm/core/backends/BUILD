@@ -22,10 +22,10 @@ cc_library(
         ":ir_backend",
         ":lpai_backend",
         ":qnn_backend",
-        "//litert/vendors/qualcomm:common",
         "//litert/vendors/qualcomm/core:common",
         "//litert/vendors/qualcomm/core/schema:soc_table",
         "//litert/vendors/qualcomm/core/utils:log",
+        "@qairt//:qnn_lib_headers",
     ],
 )
 
