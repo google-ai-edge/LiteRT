@@ -316,6 +316,9 @@ class DelegateKernel {
  private:
   // Ordered set of external shared constant tensor ids.
   std::set<::ml_drift::ValueId> external_shared_constant_tensor_ids_;
+  // Whether the SharedMemoryManager normalized weight scales for the graph of
+  // this kernel (see `SharedMemoryManager::HasNormalizedWeightScales()`).
+  bool has_normalized_weight_scales_ = false;
   // Conversion context holds converted weights Tensors.
   std::unique_ptr<GpuInferenceContext> conversion_context_;
   // # of weights being converted on GPU. Dispatch must be called after all

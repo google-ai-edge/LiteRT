@@ -1040,6 +1040,11 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
   external_shared_constant_tensor_ids_.insert(
       shared_tensor_ids_ordered_by_size.begin(),
       shared_tensor_ids_ordered_by_size.end());
+  has_normalized_weight_scales_ =
+      shared_mem_manager->HasNormalizedWeightScales();
+  if (has_normalized_weight_scales_) {
+    ABSL_LOG(INFO) << "Normalized weight scales that are denormal in FLOAT16.";
+  }
 
   ABSL_RETURN_IF_ERROR(
       CleanupExternalTensorsSerialization(shared_memory_serialization_cache));
@@ -1148,6 +1153,13 @@ std::string DelegateKernel::ComputeOptionsFingerprint() const {
   for (const auto& pattern :
        delegate_data_->options->litert_buffer_storage_tensor_patterns) {
     absl::StrAppend(&options_fingerprint, "|buf:", pattern);
+  }
+  // Normalized weight scales come with MUL ops that undo the normalization.
+  // An entry built without the MUL ops, e.g. by a version that didn't normalize
+  // the scales, must not be restored with the normalized scales, and vice
+  // versa. Change the text if the normalization changes.
+  if (has_normalized_weight_scales_) {
+    absl::StrAppend(&options_fingerprint, "|normalized_weight_scales");
   }
   // Keeps entries built for one backend from being restored by another; the
   // program cache file itself is keyed only by the model token.

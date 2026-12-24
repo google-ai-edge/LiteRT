@@ -90,6 +90,11 @@ struct SharedConstTensor {
   // convolution.
   std::optional<uint32_t> conv_zero_point_global_tensor_id;
   std::optional<uint32_t> weights_sum_i_global_tensor_id;
+  // The multipliers that a MUL op applies to the output channels of each op
+  // that consumes the weights, or empty if there are none. They are set when
+  // the scale tensor holds scales divided by them, because the scales
+  // themselves are denormal in FLOAT16 (see `NormalizeDenormalFp16Scales()`).
+  std::vector<float> scale_output_multipliers;
 
   // Consumer representation mode recorded on first registration so a later
   // consumer requesting an incompatible representation (e.g., `dequant_forced`,
@@ -258,6 +263,13 @@ class SharedMemoryManager {
   const absl::flat_hash_map<ValueId, uint32_t>&
   GetWeightIdToExternalBufferIdMap() const {
     return weight_id_to_external_buffer_id_;
+  }
+  // Returns true if an op of the graph consumes weights whose scales are
+  // normalized (see `SharedConstTensor::scale_output_multipliers`). A MUL op
+  // then follows the op, so the graph differs from the graph of the same model
+  // with scales that are not normalized.
+  bool HasNormalizedWeightScales() const {
+    return has_normalized_weight_scales_;
   }
   const std::vector<uint32_t>& GetStoredSerializedSourceTensorIds() const {
     return stored_serialized_source_tensor_ids_;
@@ -535,6 +547,8 @@ class SharedMemoryManager {
   // can release their dirty buffers and remap them via mmap after cache flush.
   std::vector<uint32_t> stored_serialized_source_tensor_ids_;
   std::vector<uint32_t> stored_serialized_param_tensor_ids_;
+  // See `HasNormalizedWeightScales()`.
+  bool has_normalized_weight_scales_ = false;
 };
 
 // Get the total shared memory size from the tensors in the map.
