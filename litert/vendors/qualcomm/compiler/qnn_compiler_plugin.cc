@@ -185,13 +185,20 @@ LiteRtStatus MoveSchematic(absl::string_view graph_name,
 ::qnn::ContextConfigs BuildCompileContextConfigs(
     const ::qnn::Options& options, bool enable_effective_weight_sharing) {
   ::qnn::ContextConfigsBuilder builder;
-  if (enable_effective_weight_sharing) {
-    builder.Emplace<::qnn::HtpWeightSharingConfig>(true);
-    LITERT_LOG(LITERT_INFO, "Enable weight sharing feature");
-  } else if (const auto performance_mode = options.GetGpuPerformanceMode();
-             options.GetBackendType() == ::qnn::BackendType::kGpuBackend &&
-             performance_mode != ::qnn::GpuPerformanceMode::kDefault) {
-    builder.Emplace<::qnn::GpuPerformanceConfig>(performance_mode);
+  if (options.GetBackendType() == ::qnn::BackendType::kHtpBackend) {
+    if (enable_effective_weight_sharing) {
+      builder.Emplace<::qnn::HtpWeightSharingConfig>(true);
+      LITERT_LOG(LITERT_INFO, "Enable weight sharing feature");
+    }
+    if (options.GetHtpUseExtendedUdma()) {
+      builder.Emplace<::qnn::HtpExtendedUdmaConfig>(true);
+      LITERT_LOG(LITERT_INFO, "Enable HTP extended UDMA");
+    }
+  } else if (options.GetBackendType() == ::qnn::BackendType::kGpuBackend) {
+    if (const auto performance_mode = options.GetGpuPerformanceMode();
+        performance_mode != ::qnn::GpuPerformanceMode::kDefault) {
+      builder.Emplace<::qnn::GpuPerformanceConfig>(performance_mode);
+    }
   }
   return std::move(builder).Build();
 }
