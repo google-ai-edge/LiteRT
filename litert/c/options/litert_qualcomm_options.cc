@@ -137,6 +137,7 @@ struct LrtQualcommOptionsT {
   std::optional<std::uint32_t> lpai_core_selection;
   std::optional<std::string> qnn_lib_dir;
   std::optional<std::string> dsp_skel_dir;
+  std::optional<std::string> graph_name_base;
 };
 
 LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
@@ -381,6 +382,9 @@ LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
         } else if (key == "dsp_skel_dir") {
           status = LrtQualcommOptionsSetDspSkelDir(parsed_options,
                                                    std::string(value).c_str());
+        } else if (key == "graph_name_base") {
+          status = LrtQualcommOptionsSetGraphNameBase(
+              parsed_options, std::string(value).c_str());
         }
 
         return status;
@@ -617,6 +621,10 @@ LiteRtStatus LrtGetOpaqueQualcommOptionsData(LrtQualcommOptions options,
   if (options->dsp_skel_dir.has_value()) {
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeString("dsp_skel_dir", *options->dsp_skel_dir));
+  }
+  if (options->graph_name_base.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeString("graph_name_base", *options->graph_name_base));
   }
   *identifier = LrtQualcommOptionsGetIdentifier();
   litert::internal::MakeCStringPayload(encoder.Str(), payload, payload_deleter);
@@ -1744,5 +1752,25 @@ LiteRtStatus LrtQualcommOptionsGetDspSkelDir(LrtQualcommOptions options,
   *dsp_skel_dir =
       options->dsp_skel_dir.has_value() ? options->dsp_skel_dir->c_str() : "";
 
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsSetGraphNameBase(
+    LrtQualcommOptions options, const char* graph_name_base) {
+  if (options == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->graph_name_base = graph_name_base ? graph_name_base : "";
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsGetGraphNameBase(
+    LrtQualcommOptions options, const char** graph_name_base) {
+  if (options == nullptr || graph_name_base == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *graph_name_base = options->graph_name_base.has_value()
+                           ? options->graph_name_base->c_str()
+                           : "";
   return kLiteRtStatusOk;
 }

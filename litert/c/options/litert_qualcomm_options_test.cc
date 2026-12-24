@@ -947,5 +947,26 @@ TEST(LiteRtQualcommOptionsTest, DspSkelDir) {
   LrtDestroyQualcommOptions(qualcomm_options);
 }
 
+TEST(LiteRtQualcommOptionsTest, GraphNameBase) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  const char* graph_name_base = nullptr;
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetGraphNameBase(qualcomm_options, &graph_name_base));
+  EXPECT_STREQ(graph_name_base, "");
+
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetGraphNameBase(qualcomm_options, "my_model"));
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsGetGraphNameBase(qualcomm_options, &graph_name_base));
+  EXPECT_STREQ(graph_name_base, "my_model");
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetGraphNameBase(), "my_model");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
 }  // namespace
 }  // namespace litert::qualcomm

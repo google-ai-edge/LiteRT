@@ -895,6 +895,17 @@ class QualcommOptions : public ConcreteOptionsBase {
     return val;
   }
 
+  void SetGraphNameBase(const std::string& graph_name_base) {
+    LrtQualcommOptionsSetGraphNameBase(options_, graph_name_base.c_str());
+  }
+
+  StringView GetGraphNameBase() const {
+    const char* val;
+    auto status = LrtQualcommOptionsGetGraphNameBase(options_, &val);
+    if (status != kLiteRtStatusOk) return "";
+    return val;
+  }
+
  private:
   LrtQualcommOptions options_;
 };

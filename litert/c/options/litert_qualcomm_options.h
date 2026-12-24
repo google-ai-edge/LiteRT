@@ -616,6 +616,15 @@ LiteRtStatus LrtQualcommOptionsSetDspSkelDir(LrtQualcommOptions options,
 LiteRtStatus LrtQualcommOptionsGetDspSkelDir(LrtQualcommOptions options,
                                              const char** dsp_skel_dir);
 
+// graph_name_base
+// Base name for QNN graph names. Applies to all backends. When using the IR
+// backend it also controls the DLC filename stem.
+// Single partition: "{base}", multiple partitions: "{base}_{idx}".
+LiteRtStatus LrtQualcommOptionsSetGraphNameBase(LrtQualcommOptions options,
+                                                const char* graph_name_base);
+LiteRtStatus LrtQualcommOptionsGetGraphNameBase(LrtQualcommOptions options,
+                                                const char** graph_name_base);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

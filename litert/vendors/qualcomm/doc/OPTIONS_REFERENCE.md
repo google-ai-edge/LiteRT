@@ -52,7 +52,7 @@ flowchart TB
     end
     subgraph ROW2[" "]
         direction LR
-        C_GEN["🛠 Compile · General<br/><div style='text-align:left'>────────────────────────<br/>enable_just_in_time<br/>graph_io_tensor_mem_type<br/>graph_priority<br/>op_name_format</div>"]
+        C_GEN["🛠 Compile · General<br/><div style='text-align:left'>────────────────────────<br/>enable_just_in_time<br/>graph_io_tensor_mem_type<br/>graph_name_base<br/>graph_priority<br/>op_name_format</div>"]
         C_HTP["🛠 Compile · HTP<br/><div style='text-align:left'>───────────────────────<br/>use_conv_hmx<br/>use_fold_relu<br/>htp_dlbc<br/>htp_dlbc_weights<br/>htp_p_point<br/>htp_weight_sharing_channel_tile_size<br/>optimization_level<br/>vtcm_size<br/>num_hvx_threads<br/>use_int64_bias_as_int32<br/>enable_weight_sharing</div>"]
         C_OTHER["🛠 Compile · IR / SAVER / Debug<br/><div style='text-align:left'>──────────────────────────────<br/>dlc_dir<br/>saver_output_dir<br/>dump_tensor_ids<br/>ir_json_dir</div>"]
         C_GEN ~~~ C_HTP ~~~ C_OTHER
@@ -62,7 +62,7 @@ flowchart TB
 
 | Category | Options |
 |----------|---------|
-| **General / SDK** | `log_level`, `backend`, `graph_priority`, `custom_op_package`, `enable_just_in_time`, `graph_io_tensor_mem_type`, `profiling`, `op_name_format` |
+| **General / SDK** | `log_level`, `backend`, `graph_priority`, `custom_op_package`, `enable_just_in_time`, `graph_io_tensor_mem_type`, `graph_name_base`, `profiling`, `op_name_format` |
 | **HTP** | `use_conv_hmx`, `use_fold_relu`, `htp_dlbc`, `htp_dlbc_weights`, `htp_p_point`, `htp_weight_sharing_channel_tile_size`, `htp_performance_mode`, `htp_perf_ctrl_mode`, `htp_pd_session`, `htp_context_init_acceleration`, `htp_device_id`, `optimization_level`, `vtcm_size`, `num_hvx_threads`, `use_int64_bias_as_int32`, `enable_weight_sharing` |
 | **DSP** | `dsp_performance_mode`, `dsp_perf_ctrl_mode`, `dsp_pd_session` |
 | **LPAI** | `lpai_target`, `lpai_fps`, `lpai_ftrt_ratio`, `lpai_client_perf_type`, `lpai_core_affinity_type`, `lpai_core_selection` |
@@ -96,6 +96,7 @@ key and the C / C++ setters follow the same name (see §10 for examples), with
 | Profiling | `profiling` | `off` | both | `off` · `basic` · `detailed` · `linting` · `optrace`. Higher = more detailed report. Read at compile (context creation) and dispatch (graph execution). |
 | Custom op package | `custom_op_package` | *(empty)* | both | See note below. |
 | Op name format | `op_name_format` | `basic` | compile | Controls how QNN graph op names are formed. `detailed`: includes the tensor-path namespace prefix and LiteRt op ID suffix — full traceability for debugging. `basic`: omits them, producing shorter op names. |
+| Graph name base | `graph_name_base` | *(empty)* | compile | Overrides the default `qnn_partition_%d` graph name. Single partition: `{base}`; multiple partitions: `{base}_{idx}`. Applies to all backends; for the IR backend also controls the DLC filename stem. Empty = use default `qnn_partition_%d` format. |
 
 ### `custom_op_package` details
 
@@ -243,6 +244,8 @@ QNN intermediate-representation dumps — diagnostic artifacts produced at compi
 |--------|------|---------|-------|----------------|
 | DLC dir | `dlc_dir` | *(empty)* | compile | If set, compile QNN graphs as DLC to this dir. |
 
+`dlc_dir` and `graph_name_base` (§3) work together: `dlc_dir` sets the output directory; `graph_name_base` controls the filename stem (default: `qnn_partition_%d`).
+
 ---
 
 ## 8. SAVER options
@@ -300,6 +303,28 @@ apply_plugin_main \
     --qualcomm_htp_pd_session=unsigned \
     --qualcomm_htp_device_id=0 \
     --qualcomm_profiling=detailed
+
+# Override graph names: single partition → "my_model"; two partitions → "my_model_0", "my_model_1"
+apply_plugin_main \
+    --cmd=apply \
+    --model=model.tflite \
+    --o=model_compiled.tflite \
+    --soc_manufacturer=Qualcomm \
+    --soc_model=<SoC> \
+    --libs=<path/to/qnn/libs> \
+    --qualcomm_backend=htp \
+    --qualcomm_graph_name_base=my_model
+
+# Generate DLCs — graph_name_base controls the DLC filename stem
+apply_plugin_main \
+    --cmd=compile \
+    --model=model.tflite \
+    --soc_manufacturer=Qualcomm \
+    --soc_model=<SoC> \
+    --libs=<path/to/qnn/libs> \
+    --qualcomm_backend=ir \
+    --qualcomm_dlc_dir=/tmp/dlcs \
+    --qualcomm_graph_name_base=my_model
 ```
 
 ### CLI — dispatch (`run_model`)
@@ -337,6 +362,7 @@ htp_pd_session = 0         # unsigned (default); 1 = signed, 2 = adaptive
 htp_device_id = 0
 dsp_pd_session = 0         # unsigned (default); 1 = signed, 2 = adaptive
 profiling = 2              # detailed
+graph_name_base = "my_model"
 ```
 
 ### C++ API
@@ -356,6 +382,7 @@ opts.SetHtpPerformanceMode(
     litert::qualcomm::QualcommOptions::HtpPerformanceMode::kBurst);
 opts.SetHtpDeviceId(0);
 opts.SetProfiling(litert::qualcomm::QualcommOptions::Profiling::kDetailed);
+opts.SetGraphNameBase("my_model");
 ```
 
 ### Kotlin API
@@ -394,6 +421,7 @@ LrtQualcommOptionsSetHtpPerformanceMode(
     opts, kLiteRtQualcommHtpPerformanceModeBurst);
 LrtQualcommOptionsSetHtpDeviceId(opts, 0);
 LrtQualcommOptionsSetProfiling(opts, kLiteRtQualcommProfilingDetailed);
+LrtQualcommOptionsSetGraphNameBase(opts, "my_model");
 /* ... use opts ... */
 LrtDestroyQualcommOptions(opts);
 ```
