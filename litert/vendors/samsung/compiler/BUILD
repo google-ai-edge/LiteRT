@@ -46,10 +46,7 @@ litert_dynamic_lib(
     # LiteCore download URL returns HTTP 403 Forbidden (b/595988330).
     tags = ["no_oss"],
     ungrte = True,
-    visibility = [
-        "//ci/tools/python/wheel:__subpackages__",
-        "//litert:__subpackages__",
-    ],
+    visibility = ["//litert:__subpackages__"],
     deps = [
         ":compile_model",
         ":create_model",
