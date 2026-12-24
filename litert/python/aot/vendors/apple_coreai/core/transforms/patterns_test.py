@@ -1119,6 +1119,201 @@ class PatternsTest(op_test_harness.OpTestCase, parameterized.TestCase):
     tol = 5e-3 if precision == options_lib.Precision.FP16 else 1e-5
     np.testing.assert_allclose(outputs["y"], expected, rtol=tol, atol=tol)
 
+  @parameterized.parameters(
+      options_lib.Precision.PRESERVE, options_lib.Precision.FP16
+  )
+  def test_p8_fuses_rms_norm_with_leading_unit_reshape_broadcast(
+      self, precision
+  ):
+    rng = np.random.default_rng(52)
+    x_shape = (4, 8)
+    norm_shape = (1, 4, 8)
+    builder = ModelBuilder()
+    x2d = builder.add_input("x", x_shape)
+    x3d = builder.add_tensor("x3d", norm_shape)
+    builder.add_operator(
+        "RESHAPE",
+        [x2d, builder.add_constant("s3", np.array(norm_shape, np.int32))],
+        [x3d],
+    )
+    sq = builder.add_tensor("sq", norm_shape)
+    builder.add_operator("MUL", [x2d, x3d], [sq], schema_fb.MulOptionsT())
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = False
+    summed = builder.add_tensor("summed", (1, 4))
+    builder.add_operator(
+        "SUM",
+        [sq, builder.add_constant("axis", np.array([2], np.int32))],
+        [summed],
+        reducer,
+    )
+    var = builder.add_tensor("var", (1, 4))
+    builder.add_operator(
+        "MUL",
+        [
+            summed,
+            builder.add_constant("inv_d", np.array(1.0 / 8.0, np.float32)),
+        ],
+        [var],
+        schema_fb.MulOptionsT(),
+    )
+    var_eps = builder.add_tensor("var_eps", (1, 4))
+    builder.add_operator(
+        "ADD",
+        [var, builder.add_constant("eps", np.array(1e-6, np.float32))],
+        [var_eps],
+        schema_fb.AddOptionsT(),
+    )
+    var_eps_3d = builder.add_tensor("var_eps_3d", (1, 4, 1))
+    builder.add_operator(
+        "RESHAPE",
+        [var_eps, builder.add_constant("sv", np.array((1, 4, 1), np.int32))],
+        [var_eps_3d],
+    )
+    inv = builder.add_tensor("inv", (1, 4, 1))
+    builder.add_operator("RSQRT", [var_eps_3d], [inv])
+    normed = builder.add_tensor("normed", norm_shape)
+    builder.add_operator("MUL", [x2d, inv], [normed], schema_fb.MulOptionsT())
+    gamma_val = rng.uniform(0.5, 1.5, size=(1, 1, 8)).astype(np.float32)
+    y = builder.add_output("y", norm_shape)
+    builder.add_operator(
+        "MUL",
+        [normed, builder.add_constant("gamma", gamma_val)],
+        [y],
+        schema_fb.MulOptionsT(),
+    )
+
+    x_val = rng.standard_normal(x_shape, dtype=np.float32)
+    model, outputs = self._compile_and_run(
+        builder, {"x": x_val}, options=CompilerOptions(precision=precision)
+    )
+    subgraph = model.subgraph(0)
+    self.assertEqual(test_util.count_ops(subgraph, OpCode.RSQRT), 0)
+    self.assertEqual(
+        test_util.count_ops(subgraph, OpCode.STABLEHLO_COMPOSITE), 1
+    )
+    x_exp = x_val[np.newaxis, :, :]
+    expected = (
+        x_exp
+        / np.sqrt(np.mean(x_exp * x_exp, axis=-1, keepdims=True) + 1e-6)
+        * gamma_val
+    )
+    tol = 5e-3 if precision == options_lib.Precision.FP16 else 1e-5
+    np.testing.assert_allclose(outputs["y"], expected, rtol=tol, atol=tol)
+
+  def test_p8_skips_non_unit_leading_broadcast(self):
+    builder = ModelBuilder()
+    x2d = builder.add_input("x", (1, 8))
+    x_other = builder.add_input("x_other", (2, 1, 8))
+    sq = builder.add_tensor("sq", (2, 1, 8))
+    builder.add_operator("MUL", [x2d, x_other], [sq], schema_fb.MulOptionsT())
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = True
+    var = builder.add_tensor("var", (2, 1, 1))
+    builder.add_operator(
+        "MEAN",
+        [sq, builder.add_constant("axis", np.array([-1], np.int32))],
+        [var],
+        reducer,
+    )
+    var_eps = builder.add_tensor("var_eps", (2, 1, 1))
+    builder.add_operator(
+        "ADD",
+        [var, builder.add_constant("eps", np.array(1e-6, np.float32))],
+        [var_eps],
+        schema_fb.AddOptionsT(),
+    )
+    inv = builder.add_tensor("inv", (2, 1, 1))
+    builder.add_operator("RSQRT", [var_eps], [inv])
+    y = builder.add_output("y", (2, 1, 8))
+    builder.add_operator("MUL", [x2d, inv], [y], schema_fb.MulOptionsT())
+
+    model = builder.build()
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 0
+    )
+
+  def test_p8_skips_non_mul_square_op(self):
+    shape = (2, 8)
+    var_shape = (2, 1)
+    builder = ModelBuilder()
+    x = builder.add_input("x", shape)
+    doubled = builder.add_tensor("doubled", shape)
+    builder.add_operator("ADD", [x, x], [doubled], schema_fb.AddOptionsT())
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = True
+    var = builder.add_tensor("var", var_shape)
+    builder.add_operator(
+        "MEAN",
+        [doubled, builder.add_constant("axis", np.array([-1], np.int32))],
+        [var],
+        reducer,
+    )
+    var_eps = builder.add_tensor("var_eps", var_shape)
+    builder.add_operator(
+        "ADD",
+        [var, builder.add_constant("eps", np.array(1e-6, np.float32))],
+        [var_eps],
+        schema_fb.AddOptionsT(),
+    )
+    inv = builder.add_tensor("inv", var_shape)
+    builder.add_operator("RSQRT", [var_eps], [inv])
+    y = builder.add_output("y", shape)
+    builder.add_operator("MUL", [x, inv], [y], schema_fb.MulOptionsT())
+
+    model = builder.build()
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 0
+    )
+
+  @parameterized.named_parameters(
+      ("first_input_differs", False),
+      ("second_input_differs", True),
+  )
+  def test_p8_skips_mul_with_distinct_inputs(self, x_first):
+    shape = (2, 8)
+    var_shape = (2, 1)
+    builder = ModelBuilder()
+    x = builder.add_input("x", shape)
+    other = builder.add_input("other", shape)
+    sq = builder.add_tensor("sq", shape)
+    mul_inputs = [x, other] if x_first else [other, x]
+    builder.add_operator("MUL", mul_inputs, [sq], schema_fb.MulOptionsT())
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = True
+    var = builder.add_tensor("var", var_shape)
+    builder.add_operator(
+        "MEAN",
+        [sq, builder.add_constant("axis", np.array([-1], np.int32))],
+        [var],
+        reducer,
+    )
+    var_eps = builder.add_tensor("var_eps", var_shape)
+    builder.add_operator(
+        "ADD",
+        [var, builder.add_constant("eps", np.array(1e-6, np.float32))],
+        [var_eps],
+        schema_fb.AddOptionsT(),
+    )
+    inv = builder.add_tensor("inv", var_shape)
+    builder.add_operator("RSQRT", [var_eps], [inv])
+    y = builder.add_output("y", shape)
+    builder.add_operator("MUL", [x, inv], [y], schema_fb.MulOptionsT())
+
+    model = builder.build()
+    patterns.pattern_pass(model, CompilerOptions(), STRUCTURAL_REGISTRY)
+    model.validate()
+    self.assertEqual(test_util.count_ops(model.subgraph(0), OpCode.RSQRT), 1)
+    self.assertEqual(
+        test_util.count_ops(model.subgraph(0), OpCode.STABLEHLO_COMPOSITE), 0
+    )
+
   @parameterized.parameters((ElementType.BFLOAT16, 2), (ElementType.FLOAT64, 8))
   def test_p8_sum_skips_unreadable_float_scale_without_crashing(
       self, element_type, itemsize
