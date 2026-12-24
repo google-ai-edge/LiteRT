@@ -18,9 +18,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "cuda_fp16.h"
@@ -510,6 +514,144 @@ TEST_F(GreedySamplerCApiTest, WaitsForProducerEventAndPropagatesWaitFailure) {
   EXPECT_EQ(cudaStreamDestroy(producer), cudaSuccess);
   EXPECT_EQ(Sample(1, 4, &id), kLiteRtStatusOk);
   EXPECT_EQ(id, 2);
+}
+
+class ScopedZeroCopyUpload {
+ public:
+  explicit ScopedZeroCopyUpload(const char* mode) {
+    if (const char* previous = std::getenv(kName)) previous_ = previous;
+    setenv(kName, mode, 1);
+  }
+  ~ScopedZeroCopyUpload() {
+    if (previous_) {
+      setenv(kName, previous_->c_str(), 1);
+    } else {
+      unsetenv(kName);
+    }
+  }
+  ScopedZeroCopyUpload(const ScopedZeroCopyUpload&) = delete;
+  ScopedZeroCopyUpload& operator=(const ScopedZeroCopyUpload&) = delete;
+
+ private:
+  static constexpr char kName[] = "LITERT_NVIDIA_DISPATCH_ZEROCOPY_UPLOAD";
+  std::optional<std::string> previous_;
+};
+
+using Sampler =
+    std::unique_ptr<void, decltype(&LiteRtDispatchNvidiaGreedySamplerDestroy)>;
+
+Sampler NewSampler(const char* mode) {
+  ScopedZeroCopyUpload upload(mode);
+  LiteRtDispatchNvidiaGreedySampler sampler = nullptr;
+  EXPECT_EQ(LiteRtDispatchNvidiaGreedySamplerCreate(&sampler), kLiteRtStatusOk);
+  return {sampler, LiteRtDispatchNvidiaGreedySamplerDestroy};
+}
+
+LiteRtStatus SampleWithMode(const Sampler& sampler, const char* mode,
+                            LiteRtTensorBuffer logits, int rows, int vocab,
+                            int32_t* ids) {
+  ScopedZeroCopyUpload upload(mode);
+  return LiteRtDispatchNvidiaGreedySamplerSampleBatched(sampler.get(), logits,
+                                                        rows, vocab, ids);
+}
+
+// These samplers only see direct calls: there is no producing invocation.
+void DestroyAndCheckCounts(Sampler& sampler, unsigned long long calls,
+                           unsigned long long zero_copy) {
+  testing::internal::CaptureStderr();
+  sampler.reset();
+  const std::string log = testing::internal::GetCapturedStderr();
+  std::fputs(log.c_str(), stderr);
+  constexpr char kPrefix[] = "NVIDIA CUDA greedy sampler completed ";
+  const size_t pos = log.find(kPrefix);
+  ASSERT_NE(pos, std::string::npos) << log;
+  unsigned long long actual_calls, actual_zero_copy;
+  const int parsed = std::sscanf(
+      log.c_str() + pos + sizeof(kPrefix) - 1,
+      "%llu calls (0 from the invocation's own argmax), %llu zero-copy",
+      &actual_calls, &actual_zero_copy);
+  ASSERT_EQ(parsed, 2) << log;
+  EXPECT_EQ(actual_calls, calls);
+  EXPECT_EQ(actual_zero_copy, zero_copy);
+}
+
+TEST_F(GreedySamplerCApiTest, ZeroCopyMatchesCopiesAcrossResultBufferGrowth) {
+  constexpr struct {
+    int rows;
+    int vocab;
+  } kShapes[] = {{1, 262144}, {4, 262144}, {1, 262144}, {4097, 8}, {1, 262144}};
+  for (bool fp16 : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "fp16=" << fp16);
+    auto mapped = NewSampler("1");
+    auto copied = NewSampler("0");
+    int step = 0;
+    for (auto [rows, vocab] : kShapes) {
+      ++step;
+      SCOPED_TRACE(testing::Message() << "step=" << step << " rows=" << rows);
+      std::vector<float> values(rows * vocab, -4.0f);
+      std::vector<int32_t> expected(rows);
+      for (int row = 0; row < rows; ++row) {
+        // Vary the first maximum even when reusing the same result buffer.
+        expected[row] = 1 + (step + row) % (vocab - 2);
+        values[row * vocab + expected[row]] = 9.0f;
+        values[row * vocab + vocab - 1] = 9.0f;
+      }
+      SetLogits(values, rows, fp16);
+      ASSERT_FALSE(HasFatalFailure());
+
+      std::vector<int32_t> mapped_ids(rows, -1), copied_ids(rows, -1);
+      ASSERT_EQ(SampleWithMode(mapped, "1", logits_.handle(), rows, vocab,
+                               mapped_ids.data()),
+                kLiteRtStatusOk);
+      ASSERT_EQ(SampleWithMode(copied, "0", logits_.handle(), rows, vocab,
+                               copied_ids.data()),
+                kLiteRtStatusOk);
+      EXPECT_EQ(mapped_ids, expected);
+      EXPECT_EQ(copied_ids, expected);
+    }
+    // 4,097 * 4 = 16,388 bytes exceeds the cap. The last call reuses that
+    // larger, unmapped buffer.
+    DestroyAndCheckCounts(mapped, /*calls=*/5, /*zero_copy=*/3);
+    DestroyAndCheckCounts(copied, /*calls=*/5, /*zero_copy=*/0);
+  }
+}
+
+TEST_F(GreedySamplerCApiTest, ZeroCopySwitchRespectsExistingResultBuffers) {
+  SetLogits({-4, 7, 2, 7}, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  const auto check = [&](const Sampler& sampler, const char* mode) {
+    int32_t id = -1;
+    EXPECT_EQ(SampleWithMode(sampler, mode, logits_.handle(), 1, 4, &id),
+              kLiteRtStatusOk);
+    EXPECT_EQ(id, 1);
+  };
+
+  auto mapped = NewSampler("1");
+  check(mapped, "1");
+  check(mapped, "0");
+  check(mapped, "1");
+  DestroyAndCheckCounts(mapped, /*calls=*/3, /*zero_copy=*/2);
+
+  auto copied = NewSampler("0");
+  check(copied, "0");
+  check(copied, "1");
+  DestroyAndCheckCounts(copied, /*calls=*/2, /*zero_copy=*/0);
+}
+
+TEST_F(GreedySamplerCApiTest, RepeatedlyCreatesAndDestroysZeroCopySamplers) {
+  ScopedZeroCopyUpload upload("1");
+  SetLogits({-4, 7, 2, 7}, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  for (int round = 0; round < 32; ++round) {
+    SCOPED_TRACE(round);
+    auto sampler = NewSampler("1");
+    int32_t id = -1;
+    ASSERT_EQ(SampleWithMode(sampler, "1", logits_.handle(), 1, 4, &id),
+              kLiteRtStatusOk);
+    EXPECT_EQ(id, 1);
+  }
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
 }  // namespace

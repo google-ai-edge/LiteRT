@@ -4,14 +4,18 @@
 #include "litert/vendors/nvidia/dispatch/topk_candidates_c_api.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <ratio>
 #include <string>
 #include <vector>
 
@@ -527,6 +531,228 @@ TEST_F(TopKCandidatesCApiTest, FusedTopKSwitchMatchesDirectAcrossShapes) {
 
   LiteRtDispatchNvidiaTopKCandidatesDestroy(fused_selector);
   LiteRtDispatchNvidiaTopKCandidatesDestroy(direct_selector);
+}
+
+constexpr char kZeroCopyUpload[] = "LITERT_NVIDIA_DISPATCH_ZEROCOPY_UPLOAD";
+
+using Selector =
+    std::unique_ptr<void, decltype(&LiteRtDispatchNvidiaTopKCandidatesDestroy)>;
+
+Selector NewSelector(const char* mode) {
+  ScopedEnvVar upload(kZeroCopyUpload, mode);
+  LiteRtDispatchNvidiaTopKCandidates selector = nullptr;
+  EXPECT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&selector),
+            kLiteRtStatusOk);
+  return {selector, LiteRtDispatchNvidiaTopKCandidatesDestroy};
+}
+
+// These selectors only see direct calls: there is no producing invocation.
+void DestroyAndCheckCounts(Selector& selector, unsigned long long calls,
+                           unsigned long long zero_copy) {
+  testing::internal::CaptureStderr();
+  selector.reset();
+  const std::string log = testing::internal::GetCapturedStderr();
+  std::fputs(log.c_str(), stderr);
+  constexpr char kPrefix[] = "NVIDIA CUDA top-k candidate selection completed ";
+  const size_t pos = log.find(kPrefix);
+  ASSERT_NE(pos, std::string::npos) << log;
+  unsigned long long actual_calls, actual_zero_copy;
+  const int parsed = std::sscanf(
+      log.c_str() + pos + sizeof(kPrefix) - 1,
+      "%llu calls (fused top-k: 0 taken, 0 fallbacks), %llu zero-copy",
+      &actual_calls, &actual_zero_copy);
+  ASSERT_EQ(parsed, 2) << log;
+  EXPECT_EQ(actual_calls, calls);
+  EXPECT_EQ(actual_zero_copy, zero_copy);
+}
+
+struct Selection {
+  LiteRtStatus status;
+  std::vector<int32_t> ids;
+  std::vector<float> values;
+  std::vector<int32_t> flags;
+};
+
+Selection SelectWithMode(const Selector& selector, const char* mode,
+                         LiteRtTensorBuffer logits, int rows, int vocab,
+                         int k) {
+  ScopedEnvVar upload(kZeroCopyUpload, mode);
+  Selection result;
+  result.ids.assign(rows * k, -7);
+  result.values.assign(rows * k, -7.0f);
+  result.flags.assign(rows, -7);
+  result.status = LiteRtDispatchNvidiaTopKCandidatesSelect(
+      selector.get(), logits, rows, vocab, k, result.ids.data(),
+      result.values.data(), result.flags.data());
+  return result;
+}
+
+TEST_F(TopKCandidatesCApiTest, ZeroCopyMatchesCopiesAcrossResultBufferGrowth) {
+  constexpr struct {
+    int rows;
+    int k;
+  } kShapes[] = {{1, 1}, {1, 64}, {5, 64}, {5, 819}, {5, 820}, {1, 64}};
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+  for (const char* tiled : {"0", "1"}) {
+    ScopedEnvVar tiling("LITERT_NVIDIA_DISPATCH_TILED_TOPK", tiled);
+    for (bool fp16 : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "tiled=" << tiled << " fp16=" << fp16);
+      std::mt19937 gen(51);
+      auto mapped = NewSelector("1");
+      auto copied = NewSelector("0");
+      for (auto [rows, k] : kShapes) {
+        SCOPED_TRACE(testing::Message() << "rows=" << rows << " k=" << k);
+        auto values = RandomLogits(rows * kVocab, gen);
+        if (fp16) {
+          for (float& value : values) {
+            value = __half2float(__float2half_rn(value));
+          }
+        }
+        SetLogits(values, rows, fp16);
+        ASSERT_FALSE(HasFatalFailure());
+
+        const auto a =
+            SelectWithMode(mapped, "1", logits_.handle(), rows, kVocab, k);
+        const auto b =
+            SelectWithMode(copied, "0", logits_.handle(), rows, kVocab, k);
+        ASSERT_EQ(a.status, kLiteRtStatusOk);
+        ASSERT_EQ(b.status, kLiteRtStatusOk);
+        EXPECT_EQ(a.ids, b.ids);
+        EXPECT_EQ(a.values, b.values);
+        EXPECT_EQ(a.flags, b.flags);
+        EXPECT_EQ(a.flags, std::vector<int32_t>(rows, 0));
+        for (int row = 0; row < rows; ++row) {
+          EXPECT_EQ(Row(a.ids, a.values, row, k),
+                    OrderedTopK(values.data() + row * kVocab, kVocab, k))
+              << "row=" << row;
+        }
+      }
+      // 5 * 819 * 4 = 16,380 bytes fits; 5 * 820 * 4 = 16,400 does not.
+      // The last call reuses the larger, unmapped buffers.
+      DestroyAndCheckCounts(mapped, /*calls=*/6, /*zero_copy=*/4);
+      DestroyAndCheckCounts(copied, /*calls=*/6, /*zero_copy=*/0);
+    }
+  }
+}
+
+TEST_F(TopKCandidatesCApiTest, ZeroCopyMatchesCopiesWithANanRow) {
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+  auto mapped = NewSelector("1");
+  auto copied = NewSelector("0");
+  std::mt19937 gen(52);
+  auto values = RandomLogits(2 * 4096, gen);
+  values[4096 + 9] = std::numeric_limits<float>::quiet_NaN();
+  SetLogits(values, 2, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+
+  const auto a = SelectWithMode(mapped, "1", logits_.handle(), 2, 4096, 8);
+  const auto b = SelectWithMode(copied, "0", logits_.handle(), 2, 4096, 8);
+  ASSERT_EQ(a.status, kLiteRtStatusOk);
+  ASSERT_EQ(b.status, kLiteRtStatusOk);
+  EXPECT_EQ(a.flags, (std::vector<int32_t>{
+                         0, LITERT_DISPATCH_NVIDIA_TOPK_CANDIDATES_NAN}));
+  EXPECT_EQ(a.flags, b.flags);
+  EXPECT_EQ(Row(a.ids, a.values, 0, 8), OrderedTopK(values.data(), 4096, 8));
+  EXPECT_EQ(a.ids, b.ids);
+  // The flagged row can include the NaN itself, so compare the bits.
+  EXPECT_EQ(std::memcmp(a.values.data(), b.values.data(),
+                        a.values.size() * sizeof(float)),
+            0);
+  DestroyAndCheckCounts(mapped, /*calls=*/1, /*zero_copy=*/1);
+  DestroyAndCheckCounts(copied, /*calls=*/1, /*zero_copy=*/0);
+}
+
+TEST_F(TopKCandidatesCApiTest, ZeroCopySwitchRespectsExistingResultBuffers) {
+  std::mt19937 gen(53);
+  const auto values = RandomLogits(4096, gen);
+  SetLogits(values, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  const auto expected = OrderedTopK(values.data(), 4096, 64);
+  const auto check = [&](const Selector& selector, const char* mode) {
+    const auto result =
+        SelectWithMode(selector, mode, logits_.handle(), 1, 4096, 64);
+    EXPECT_EQ(result.status, kLiteRtStatusOk);
+    EXPECT_EQ(result.flags, std::vector<int32_t>{0});
+    EXPECT_EQ(Row(result.ids, result.values, 0, 64), expected);
+  };
+
+  auto mapped = NewSelector("1");
+  check(mapped, "1");
+  check(mapped, "0");
+  check(mapped, "1");
+  DestroyAndCheckCounts(mapped, /*calls=*/3, /*zero_copy=*/2);
+
+  auto copied = NewSelector("0");
+  check(copied, "0");
+  check(copied, "1");
+  DestroyAndCheckCounts(copied, /*calls=*/2, /*zero_copy=*/0);
+}
+
+TEST_F(TopKCandidatesCApiTest, RepeatedlyCreatesAndDestroysZeroCopySelectors) {
+  ScopedEnvVar upload(kZeroCopyUpload, "1");
+  std::mt19937 gen(54);
+  const auto values = RandomLogits(4096, gen);
+  SetLogits(values, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  const auto expected = OrderedTopK(values.data(), 4096, 64);
+  for (int round = 0; round < 32; ++round) {
+    SCOPED_TRACE(round);
+    auto selector = NewSelector("1");
+    const auto result =
+        SelectWithMode(selector, "1", logits_.handle(), 1, 4096, 64);
+    ASSERT_EQ(result.status, kLiteRtStatusOk);
+    EXPECT_EQ(result.flags, std::vector<int32_t>{0});
+    EXPECT_EQ(Row(result.ids, result.values, 0, 64), expected);
+  }
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
+TEST_F(TopKCandidatesCApiTest, ReportsTopKResultTimingWhenRequested) {
+  if (std::getenv("LITERT_NVIDIA_TOPK_RESULT_TIMING") == nullptr) return;
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+  std::mt19937 gen(55);
+  constexpr struct {
+    int rows;
+    int k;
+  } kShapes[] = {{1, 64}, {4, 1024}};
+  for (const auto& shape : kShapes) {
+    const int rows = shape.rows;
+    const int k = shape.k;
+    SetLogits(RandomLogits(rows * kVocab, gen), rows, /*fp16=*/false);
+    if (HasFatalFailure()) return;
+    std::vector<int32_t> ids(rows * k), flags(rows);
+    std::vector<float> values(rows * k);
+    const auto mean_us = [&](const char* mode) {
+      ScopedEnvVar upload(kZeroCopyUpload, mode);
+      auto selector = NewSelector(mode);
+      const auto select = [&] {
+        return LiteRtDispatchNvidiaTopKCandidatesSelect(
+            selector.get(), logits_.handle(), rows, kVocab, k, ids.data(),
+            values.data(), flags.data());
+      };
+      // Allocate and warm up outside the measured interval.
+      if (select() != kLiteRtStatusOk) {
+        return std::numeric_limits<double>::quiet_NaN();
+      }
+      constexpr int kIterations = 2000;
+      const auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < kIterations; ++i) {
+        if (select() != kLiteRtStatusOk) {
+          return std::numeric_limits<double>::quiet_NaN();
+        }
+      }
+      const std::chrono::duration<double, std::micro> elapsed =
+          std::chrono::steady_clock::now() - start;
+      return elapsed.count() / kIterations;
+    };
+    const double copied_us = mean_us("0");
+    const double zero_copy_us = mean_us("1");
+    std::fprintf(
+        stderr,
+        "TOPK_RESULT_BENCH rows=%d k=%d copied_us=%.3f zero_copy_us=%.3f\n",
+        rows, k, copied_us, zero_copy_us);
+  }
 }
 
 }  // namespace

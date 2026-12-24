@@ -912,6 +912,8 @@ cc_test(
     }),
     deps = [
         ":dispatch_api",
+        ":greedy_sampler_c_api",
+        ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",

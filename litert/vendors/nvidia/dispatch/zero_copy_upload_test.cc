@@ -88,6 +88,18 @@ TEST(ZeroCopyUploadTest, CapsCoverADecodeStepOfTheLargestContext) {
   EXPECT_FALSE(ZeroCopyMappedHostEligible(262145));
 }
 
+// H14.
+TEST(ZeroCopyUploadTest, ResultsWrittenInPlaceAreSmall) {
+  EXPECT_EQ(kZeroCopyMaxResultBytes, size_t{16384});
+  EXPECT_LE(kZeroCopyMaxResultBytes, kZeroCopyMaxEntryBytes);
+  EXPECT_FALSE(ZeroCopyResultEligible(0));
+  EXPECT_TRUE(ZeroCopyResultEligible(1));
+  EXPECT_TRUE(ZeroCopyResultEligible(4));
+  EXPECT_TRUE(ZeroCopyResultEligible(16384));
+  EXPECT_FALSE(ZeroCopyResultEligible(16385));
+  EXPECT_FALSE(ZeroCopyResultEligible(SIZE_MAX));
+}
+
 // H3: a decode step's five inputs (two embeddings, the attention mask, the
 // position and the cache parameter) at masks of 2k to 256k tokens.
 TEST(ZeroCopyUploadTest, ADecodeStepIsOneLaunchInTheOrderOfItsUploads) {

@@ -45,6 +45,8 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
+#include "litert/vendors/nvidia/dispatch/topk_candidates_c_api.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
@@ -217,6 +219,10 @@ struct Uploads {
   long long zero_copy_bytes = -1;
   long long zero_copy_entries = -1;
   long long zero_copy_launches = -1;
+  // And of what goes the other way: the outputs in host buffers, and the
+  // device-to-host copies the invocation enqueued before it synchronized.
+  long long host_outputs = -1;
+  long long d2h_copies = -1;
 };
 
 bool ReadField(const std::string& line, const char* name, long long* value) {
@@ -247,7 +253,9 @@ bool ReadField(const std::string& line, const char* name, long long* value) {
       !ReadField(line, "h2d_copies", &uploads->h2d_copies) ||
       !ReadField(line, "zero_copy_bytes", &uploads->zero_copy_bytes) ||
       !ReadField(line, "zero_copy_entries", &uploads->zero_copy_entries) ||
-      !ReadField(line, "zero_copy_launches", &uploads->zero_copy_launches)) {
+      !ReadField(line, "zero_copy_launches", &uploads->zero_copy_launches) ||
+      !ReadField(line, "host_outputs", &uploads->host_outputs) ||
+      !ReadField(line, "d2h_copies", &uploads->d2h_copies)) {
     return ::testing::AssertionFailure()
            << "an invocation profile without its uploads: " << line;
   }
@@ -266,6 +274,41 @@ void ExpectUploads(const Uploads& actual, long long h2d_bytes,
 
 // What the engine adds to every value of its input k.
 float Bias(size_t k) { return static_cast<float>(k + 1); }
+
+// The first maximum of each of `rows` rows of `vocab` logits: a greedy
+// sampler's ids.
+std::vector<int32_t> ArgMaxRows(const std::vector<float>& logits, size_t rows,
+                                size_t vocab) {
+  std::vector<int32_t> ids(rows, 0);
+  for (size_t row = 0; row < rows; ++row) {
+    const float* begin = logits.data() + row * vocab;
+    ids[row] =
+        static_cast<int32_t>(std::max_element(begin, begin + vocab) - begin);
+  }
+  return ids;
+}
+
+// The k largest logits of each row, logit descending then index ascending: a
+// selector's candidates.
+void TopKRows(const std::vector<float>& logits, size_t rows, size_t vocab,
+              size_t k, std::vector<int32_t>* ids, std::vector<float>* values) {
+  ids->assign(rows * k, -1);
+  values->assign(rows * k, 0.0f);
+  std::vector<int32_t> order(vocab);
+  for (size_t row = 0; row < rows; ++row) {
+    const float* row_logits = logits.data() + row * vocab;
+    for (size_t i = 0; i < vocab; ++i) order[i] = static_cast<int32_t>(i);
+    std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                      [row_logits](int32_t a, int32_t b) {
+                        return row_logits[a] > row_logits[b] ||
+                               (row_logits[a] == row_logits[b] && a < b);
+                      });
+    for (size_t i = 0; i < k; ++i) {
+      (*ids)[row * k + i] = order[i];
+      (*values)[row * k + i] = row_logits[order[i]];
+    }
+  }
+}
 
 // Whole numbers below 100, of `seed`: with a bias they stay below 128, which
 // an engine's activations hold exactly whatever their precision.
@@ -354,6 +397,10 @@ class ZeroCopyUploadDispatchTest : public ::testing::Test {
     }
     if (device_ != nullptr) {
       EXPECT_EQ(interface_->device_context_destroy(device_), kLiteRtStatusOk);
+    }
+    if (initialized_) {
+      EXPECT_EQ(interface_->initialize(nullptr, nullptr, nullptr),
+                kLiteRtStatusOk);
     }
     // Nothing the dispatch enqueued is left, and nothing went wrong on the
     // way.
@@ -467,6 +514,87 @@ class ZeroCopyUploadDispatchTest : public ::testing::Test {
         name, {input_name}, {"bounds"}, serialized->data(), serialized->size());
     ASSERT_TRUE(bytecode) << bytecode.Error().Message();
     model->bytecode = std::move(*bytecode);
+  }
+
+  // The samplers take the runtime the dispatch was initialized with:
+  // TearDown takes it back.
+  void InitializeForSamplers() {
+    runtime_.get_environment_options = [](LiteRtEnvironment,
+                                          LiteRtEnvironmentOptions*) {
+      return kLiteRtStatusErrorNotFound;
+    };
+    ASSERT_EQ(interface_->initialize(&runtime_, nullptr, nullptr),
+              kLiteRtStatusOk);
+    initialized_ = true;
+  }
+
+  // The engine of a logits model: FP32 [1, rows, vocab] in, and the same
+  // plus Bias(0) out, as a decode step's logits are to its samplers.
+  void BuildLogits(Model* model, const std::string& name, int32_t rows,
+                   int32_t vocab) {
+    model->name = name;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(vocab);
+    model->input_bytes = {total * sizeof(float)};
+    std::unique_ptr<nvinfer1::IBuilder> builder(
+        nvinfer1::createInferBuilder(logger_));
+    ASSERT_NE(builder, nullptr);
+    std::unique_ptr<nvinfer1::INetworkDefinition> network(
+        builder->createNetworkV2(0));
+    std::unique_ptr<nvinfer1::IBuilderConfig> config(
+        builder->createBuilderConfig());
+    ASSERT_NE(network, nullptr);
+    ASSERT_NE(config, nullptr);
+    const std::vector<float> bias(total, Bias(0));
+    nvinfer1::Dims dims{};
+    dims.nbDims = 3;
+    dims.d[0] = 1;
+    dims.d[1] = rows;
+    dims.d[2] = vocab;
+    nvinfer1::Weights weights{};
+    weights.type = nvinfer1::DataType::kFLOAT;
+    weights.values = bias.data();
+    weights.count = static_cast<int64_t>(total);
+    auto* input = network->addInput("input", nvinfer1::DataType::kFLOAT, dims);
+    auto* constant = network->addConstant(dims, weights);
+    ASSERT_NE(input, nullptr);
+    ASSERT_NE(constant, nullptr);
+    auto* sum = network->addElementWise(*input, *constant->getOutput(0),
+                                        nvinfer1::ElementWiseOperation::kSUM);
+    ASSERT_NE(sum, nullptr);
+    sum->getOutput(0)->setName("output");
+    network->markOutput(*sum->getOutput(0));
+    std::unique_ptr<nvinfer1::IHostMemory> serialized(
+        builder->buildSerializedNetwork(*network, *config));
+    ASSERT_NE(serialized, nullptr);
+    auto bytecode = PackTensorRtBytecode(
+        name, {"input"}, {"output"}, serialized->data(), serialized->size());
+    ASSERT_TRUE(bytecode) << bytecode.Error().Message();
+    model->bytecode = std::move(*bytecode);
+  }
+
+  // A logits model ready to step: its input and its output are CUDA tensor
+  // buffers of the dispatch, typed [1, rows, vocab] as a sampler takes them.
+  void PrepareLogits(Model* model, int32_t rows, int32_t vocab) {
+    const LiteRtRankedTensorType type =
+        TensorType(kLiteRtElementTypeFloat32, {1, rows, vocab});
+    const size_t bytes = model->input_bytes[0];
+    for (std::vector<TestBuffer*>* buffers :
+         {&model->inputs, &model->outputs}) {
+      TestBuffer* buffer = CreateCudaTensorBuffer(type, bytes);
+      ASSERT_NE(buffer->info, nullptr);
+      Register(buffer);
+      ASSERT_NE(buffer->handle, 0u);
+      buffers->push_back(buffer);
+    }
+    model->values.assign(1, {});
+    ASSERT_NO_FATAL_FAILURE(CreateContext(model));
+  }
+
+  // The logits of a logits model's last step, as the engine wrote them.
+  std::vector<float> Logits(const Model& model) {
+    std::vector<float> logits = model.values[0];
+    for (float& value : logits) value += Bias(0);
+    return logits;
   }
 
   void Register(TestBuffer* buffer) {
@@ -738,11 +866,18 @@ class ZeroCopyUploadDispatchTest : public ::testing::Test {
                                  ""};
   ScopedEnvironment profile_{"LITERT_NVIDIA_DISPATCH_PROFILE", "1"};
   ScopedEnvironment zero_copy_{kZeroCopyUpload, nullptr};
+  // And for the results that go back: outputs the host has read are
+  // prefetched, and an invocation runs the argmax its sampler reads.
+  ScopedEnvironment prefetch_{"LITERT_NVIDIA_DISPATCH_PREFETCH_OUTPUTS", "1"};
+  ScopedEnvironment fused_sampling_{"LITERT_NVIDIA_DISPATCH_FUSED_SAMPLING",
+                                    "1"};
   TestLogger logger_;
   LiteRtRuntimeContext runtime_ = RuntimeContext();
   const LiteRtDispatchInterface_V1* interface_ = nullptr;
   const LiteRtCustomTensorBufferHandlersDef_V1* handlers_ = nullptr;
   LiteRtDispatchDeviceContext device_ = nullptr;
+  // The test initialized the dispatch with runtime_ (InitializeForSamplers).
+  bool initialized_ = false;
   // Stable addresses: the dispatch keeps the buffers' pointers, and a context
   // its bytecode.
   std::deque<TestBuffer> buffers_;
@@ -1261,6 +1396,232 @@ TEST_F(ZeroCopyUploadDispatchTest,
     SCOPED_TRACE("a step with none pending");
     ASSERT_NO_FATAL_FAILURE(StepAll(model, 3, &uploads));
     ExpectUploads(uploads, 73760, 0, 73760, 4, 1);
+  }
+}
+
+// The vocabulary of the logits models: a row is 16,384 bytes.
+constexpr int32_t kVocab = 4096;
+
+// D12: a greedy sampler's ids. The sampler's first call runs the argmax
+// itself; from then on the invocation that writes the logits runs it, and
+// what brings the ids to the host is a kernel on its stream, not a copy.
+TEST_F(ZeroCopyUploadDispatchTest, AGreedyStepNeedsNoCopy) {
+  ASSERT_NO_FATAL_FAILURE(InitializeForSamplers());
+  for (const int32_t rows : {1, 4}) {
+    Model* built = NewModel();
+    ASSERT_NO_FATAL_FAILURE(
+        BuildLogits(built, "greedy" + std::to_string(rows), rows, kVocab));
+    const long long input_bytes = static_cast<long long>(built->input_bytes[0]);
+    for (const bool on : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << rows << " rows, switch " << (on ? "on" : "off"));
+      ScopedEnvironment zero_copy(kZeroCopyUpload, on ? "1" : "0");
+      Model* model = NewModelLike(*built);
+      ASSERT_NO_FATAL_FAILURE(PrepareLogits(model, rows, kVocab));
+      LiteRtDispatchNvidiaGreedySampler sampler = nullptr;
+      ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerCreate(&sampler),
+                kLiteRtStatusOk);
+      for (uint32_t step = 1; step <= 5; ++step) {
+        SCOPED_TRACE(::testing::Message() << "step " << step);
+        Uploads uploads;
+        ASSERT_NO_FATAL_FAILURE(Step(model, {0}, 100 * rows + step, &uploads));
+        if (on) {
+          ExpectUploads(uploads, input_bytes, 0, input_bytes, 1, 1);
+        } else {
+          ExpectUploads(uploads, input_bytes, 1, 0, 0, 0);
+        }
+        // The first step has no sampler to run an argmax for.
+        EXPECT_EQ(uploads.d2h_copies, step == 1 || on ? 0 : 1);
+        EXPECT_EQ(uploads.host_outputs, 0);
+        std::vector<int32_t> ids(rows, -1);
+        ASSERT_EQ(
+            LiteRtDispatchNvidiaGreedySamplerSampleBatched(
+                sampler, model->outputs[0]->buffer(), rows, kVocab, ids.data()),
+            kLiteRtStatusOk);
+        EXPECT_TRUE(Same(ids, ArgMaxRows(Logits(*model), rows, kVocab)));
+      }
+      StderrCapture capture;
+      LiteRtDispatchNvidiaGreedySamplerDestroy(sampler);
+      const std::string log = capture.Take();
+      EXPECT_NE(log.find(std::string("NVIDIA CUDA greedy sampler completed 5 "
+                                     "calls (4 from the invocation's own "
+                                     "argmax), ") +
+                         (on ? "5" : "0") + " zero-copy"),
+                std::string::npos);
+      DestroyContext(model);
+      Release(model->inputs[0]);
+      Release(model->outputs[0]);
+    }
+  }
+}
+
+// D13: a selector's candidates. Of several rows, the invocation that writes
+// the logits selects them from the selector's second call on: the kernel
+// writes the selector's host buffers in place, where three copies brought
+// them. Of one row, a decode step's, the selector always selects itself,
+// into its host buffers in place as well.
+TEST_F(ZeroCopyUploadDispatchTest, TopKCandidatesReachTheHostInPlace) {
+  constexpr int32_t kK = 8;
+  ASSERT_NO_FATAL_FAILURE(InitializeForSamplers());
+  for (const int32_t rows : {5, 1}) {
+    // Several rows are selected by the invocation, one row never is.
+    const bool fused = rows > 1;
+    Model* built = NewModel();
+    ASSERT_NO_FATAL_FAILURE(
+        BuildLogits(built, "topk" + std::to_string(rows), rows, kVocab));
+    const long long input_bytes = static_cast<long long>(built->input_bytes[0]);
+    for (const bool on : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << rows << " rows, switch " << (on ? "on" : "off"));
+      ScopedEnvironment zero_copy(kZeroCopyUpload, on ? "1" : "0");
+      Model* model = NewModelLike(*built);
+      ASSERT_NO_FATAL_FAILURE(PrepareLogits(model, rows, kVocab));
+      LiteRtDispatchNvidiaTopKCandidates selector = nullptr;
+      {
+        ScopedEnvironment fused_topk("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "1");
+        ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&selector),
+                  kLiteRtStatusOk);
+      }
+      for (uint32_t step = 1; step <= 4; ++step) {
+        SCOPED_TRACE(::testing::Message() << "step " << step);
+        Uploads uploads;
+        ASSERT_NO_FATAL_FAILURE(Step(model, {0}, 200 * rows + step, &uploads));
+        if (on) {
+          ExpectUploads(uploads, input_bytes, 0, input_bytes, 1, 1);
+        } else {
+          ExpectUploads(uploads, input_bytes, 1, 0, 0, 0);
+        }
+        // The selector's first call registers the logits: the invocations
+        // after it select, and copy the three results when no kernel writes
+        // them in place.
+        EXPECT_EQ(uploads.d2h_copies, fused && step > 1 && !on ? 3 : 0);
+        const size_t slots = static_cast<size_t>(rows) * kK;
+        std::vector<int32_t> ids(slots, -1);
+        std::vector<float> values(slots, -1.0f);
+        std::vector<int32_t> flags(rows, -1);
+        ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
+                      selector, model->outputs[0]->buffer(), rows, kVocab, kK,
+                      ids.data(), values.data(), flags.data()),
+                  kLiteRtStatusOk);
+        std::vector<int32_t> expected_ids;
+        std::vector<float> expected_values;
+        TopKRows(Logits(*model), rows, kVocab, kK, &expected_ids,
+                 &expected_values);
+        EXPECT_TRUE(Same(ids, expected_ids));
+        EXPECT_TRUE(Same(values, expected_values));
+        EXPECT_TRUE(Same(flags, std::vector<int32_t>(rows, 0)));
+      }
+      StderrCapture capture;
+      LiteRtDispatchNvidiaTopKCandidatesDestroy(selector);
+      const std::string log = capture.Take();
+      EXPECT_NE(log.find(std::string("NVIDIA CUDA top-k candidate selection "
+                                     "completed 4 calls (fused top-k: ") +
+                         (fused ? "3" : "0") + " taken, 0 fallbacks), " +
+                         (on ? "4" : "0") + " zero-copy"),
+                std::string::npos);
+      DestroyContext(model);
+      Release(model->inputs[0]);
+      Release(model->outputs[0]);
+    }
+  }
+}
+
+// D14 (a): an output in a host buffer is still a copy, and counted, with the
+// switch on as off.
+TEST_F(ZeroCopyUploadDispatchTest, AHostOutputIsACountedCopy) {
+  constexpr size_t kBytes = 8192;
+  Model* built = NewModel();
+  ASSERT_NO_FATAL_FAILURE(BuildSum(built, "host_output", {kBytes}));
+  for (const bool on : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "switch " << (on ? "on" : "off"));
+    ScopedEnvironment zero_copy(kZeroCopyUpload, on ? "1" : "0");
+    Model* model = NewModelLike(*built);
+    const LiteRtRankedTensorType type =
+        TensorType(kLiteRtElementTypeFloat32,
+                   {static_cast<int32_t>(kBytes / sizeof(float))});
+    TestBuffer* input = CreateCudaTensorBuffer(type, kBytes);
+    ASSERT_NE(input->info, nullptr);
+    Register(input);
+    model->inputs.push_back(input);
+    model->outputs.push_back(AddHostBuffer(type, kBytes));
+    model->values.assign(1, {});
+    ASSERT_NO_FATAL_FAILURE(CreateContext(model));
+    for (uint32_t step = 1; step <= 3; ++step) {
+      SCOPED_TRACE(::testing::Message() << "step " << step);
+      ASSERT_NO_FATAL_FAILURE(Write(model, 0, 300 + step));
+      Uploads uploads;
+      ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+      if (on) {
+        ExpectUploads(uploads, kBytes, 0, kBytes, 1, 1);
+      } else {
+        ExpectUploads(uploads, kBytes, 1, 0, 0, 0);
+      }
+      EXPECT_EQ(uploads.host_outputs, 1);
+      EXPECT_EQ(uploads.d2h_copies, 1);
+      std::vector<float> expected = model->values[0];
+      for (float& value : expected) value += Bias(0);
+      std::vector<float> actual(expected.size());
+      std::memcpy(actual.data(), model->outputs[0]->host.data(), kBytes);
+      EXPECT_TRUE(Same(actual, expected));
+    }
+  }
+}
+
+// D14 (b): an output the host has read through its lock is prefetched by the
+// invocations after: a copy, counted, with the switch on as off.
+TEST_F(ZeroCopyUploadDispatchTest, AnOutputPrefetchIsACountedCopy) {
+  constexpr size_t kBytes = 8192;
+  Model* built = NewModel();
+  ASSERT_NO_FATAL_FAILURE(BuildSum(built, "prefetched", {kBytes}));
+  for (const bool on : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "switch " << (on ? "on" : "off"));
+    ScopedEnvironment zero_copy(kZeroCopyUpload, on ? "1" : "0");
+    Model* model = NewModelLike(*built);
+    const LiteRtRankedTensorType type =
+        TensorType(kLiteRtElementTypeFloat32,
+                   {static_cast<int32_t>(kBytes / sizeof(float))});
+    for (std::vector<TestBuffer*>* buffers :
+         {&model->inputs, &model->outputs}) {
+      TestBuffer* buffer = CreateCudaTensorBuffer(type, kBytes);
+      ASSERT_NE(buffer->info, nullptr);
+      Register(buffer);
+      buffers->push_back(buffer);
+    }
+    model->values.assign(1, {});
+    ASSERT_NO_FATAL_FAILURE(CreateContext(model));
+    const auto expected_output = [&] {
+      std::vector<float> expected = model->values[0];
+      for (float& value : expected) value += Bias(0);
+      std::vector<uint8_t> bytes(kBytes);
+      std::memcpy(bytes.data(), expected.data(), kBytes);
+      return bytes;
+    };
+    Uploads uploads;
+    {
+      // The host has not read the output yet: nothing to prefetch.
+      SCOPED_TRACE("step 1");
+      ASSERT_NO_FATAL_FAILURE(Write(model, 0, 401));
+      ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+      EXPECT_EQ(uploads.d2h_copies, 0);
+      EXPECT_EQ(uploads.host_outputs, 0);
+      EXPECT_TRUE(Same(ReadLocked(model->outputs[0]), expected_output()));
+    }
+    for (uint32_t step = 2; step <= 4; ++step) {
+      SCOPED_TRACE(::testing::Message() << "step " << step);
+      ASSERT_NO_FATAL_FAILURE(Write(model, 0, 400 + step));
+      ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+      if (on) {
+        ExpectUploads(uploads, kBytes, 0, kBytes, 1, 1);
+      } else {
+        ExpectUploads(uploads, kBytes, 1, 0, 0, 0);
+      }
+      EXPECT_EQ(uploads.d2h_copies, 1);
+      EXPECT_EQ(uploads.host_outputs, 0);
+      // The step's own values, from the host copy the prefetch filled.
+      EXPECT_TRUE(Same(ReadLocked(model->outputs[0]), expected_output()));
+      EXPECT_TRUE(Same(Download<uint8_t>(model->outputs[0]->device_ptr, kBytes),
+                       expected_output()));
+    }
   }
 }
 

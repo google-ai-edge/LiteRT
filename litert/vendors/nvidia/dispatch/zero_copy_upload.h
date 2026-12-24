@@ -54,6 +54,18 @@ inline bool ZeroCopyMappedHostEligible(size_t host_bytes) {
   return host_bytes > 0 && host_bytes <= kZeroCopyMaxEntryBytes;
 }
 
+// The most bytes of one result buffer that a kernel writes to host memory the
+// device addresses in place of a device-to-host copy (inclusive): the ids of
+// a sampler, the candidates of a selector. One row of the most candidates a
+// selection takes is a quarter of it; above it the results are copied as
+// they were.
+inline constexpr size_t kZeroCopyMaxResultBytes = 16384;
+
+// Whether a result buffer of `bytes` is written that way.
+inline bool ZeroCopyResultEligible(size_t bytes) {
+  return bytes > 0 && bytes <= kZeroCopyMaxResultBytes;
+}
+
 // One upload: `bytes` at `src_host`, which the device addresses as
 // `src_device`, to the device memory `dst`.
 struct ZeroCopyUpload {

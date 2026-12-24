@@ -819,10 +819,19 @@ struct NvidiaGreedySamplerContext {
   size_t workspace_bytes = 0;
   int32_t* device_result = nullptr;
   int32_t* host_result = nullptr;
+  // The device's address of host_result when it is host memory the device
+  // maps (EnsureNvidiaGreedySamplerResources): a kernel puts the ids there in
+  // place of a device-to-host copy. Null for any other host result.
+  int32_t* host_result_device = nullptr;
   size_t result_capacity = 0;
   uint64_t calls = 0;
   // Calls answered from the argmax the invocation ran itself (FusedGreedy).
   uint64_t fused_calls = 0;
+  // Whether the ids of the invocation's last argmax reached host_result by
+  // a kernel (EnqueueGreedyResult), not by a copy.
+  bool fused_by_kernel = false;
+  // Calls whose ids reached the host without a device-to-host copy.
+  uint64_t zero_copy_calls = 0;
 };
 
 CudaTensorBufferInfo* AsCudaTensorBufferInfo(HwMemoryInfoPtr info) {
@@ -923,6 +932,28 @@ bool AllocateMappedHostMemory(size_t bytes, void** host, void** device) {
   return true;
 }
 
+// A launch of the kernel failed with `status`: it is off for the rest of the
+// process, said once.
+void MarkZeroCopyUploadBroken(cudaError_t status) {
+  if (!ZeroCopyUploadBroken().exchange(true)) {
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA dispatch: the zero-copy upload kernel failed to "
+               "launch (%s); host-to-device uploads and sampler results are "
+               "copies from now on",
+               cudaGetErrorString(status));
+  }
+}
+
+// How the results an invocation computes for a sampler (the argmax ids, the
+// top-k candidates) reach the sampler's host buffers: the device-to-host
+// copies the invocation enqueued for them, and whether a kernel on its stream
+// writes host memory in place of copies. The invocation waits for such a
+// kernel before it returns, on an error too.
+struct ResultDelivery {
+  int copies = 0;
+  bool by_kernel = false;
+};
+
 // Enqueues an invocation's planned uploads on its stream: one launch of the
 // kernel. A launch that fails turns the kernel off for the process, with one
 // warning, and the uploads are copied in their order instead, as are those of
@@ -947,13 +978,7 @@ struct ZeroCopyScatterLaunch {
         return litert::nvidia::ZeroCopyLaunchResult::kLaunched;
       }
       static_cast<void>(cudaGetLastError());
-      if (!ZeroCopyUploadBroken().exchange(true)) {
-        LITERT_LOG(LITERT_WARNING,
-                   "NVIDIA dispatch: the zero-copy upload kernel failed to "
-                   "launch (%s); host-to-device uploads are copies from now "
-                   "on",
-                   cudaGetErrorString(status));
-      }
+      MarkZeroCopyUploadBroken(status);
     }
     for (size_t i = 0; i < count; ++i) {
       const cudaError_t status =
@@ -2466,6 +2491,7 @@ void DestroyNvidiaGreedySamplerResources(NvidiaGreedySamplerContext* context) {
   if (context->host_result != nullptr) {
     cudaFreeHost(context->host_result);
   }
+  context->host_result_device = nullptr;
   if (restore_device) {
     cudaSetDevice(previous_device);
   }
@@ -2473,10 +2499,66 @@ void DestroyNvidiaGreedySamplerResources(NvidiaGreedySamplerContext* context) {
   if (context->calls > 0) {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA CUDA greedy sampler completed %llu calls (%llu from "
-               "the invocation's own argmax)",
+               "the invocation's own argmax), %llu zero-copy",
                static_cast<unsigned long long>(context->calls),
-               static_cast<unsigned long long>(context->fused_calls));
+               static_cast<unsigned long long>(context->fused_calls),
+               static_cast<unsigned long long>(context->zero_copy_calls));
   }
+}
+
+// The host result of a greedy sampler for `rows` ids: host memory the device
+// maps when the zero-copy upload is on and the ids are few enough for a
+// kernel to deliver them (zero_copy_upload.h), with `device` its device
+// address; page-locked memory as before otherwise, with `device` null. Freed
+// with cudaFreeHost either way.
+cudaError_t AllocateGreedyHostResult(size_t rows, int32_t** host,
+                                     int32_t** device) {
+  *host = nullptr;
+  *device = nullptr;
+  const size_t bytes = rows * sizeof(int32_t);
+  if (ZeroCopyUploadActive() && litert::nvidia::ZeroCopyResultEligible(bytes)) {
+    void* mapped = nullptr;
+    void* mapped_device = nullptr;
+    if (AllocateMappedHostMemory(bytes, &mapped, &mapped_device)) {
+      *host = static_cast<int32_t*>(mapped);
+      *device = static_cast<int32_t*>(mapped_device);
+      return cudaSuccess;
+    }
+  }
+  return cudaMallocHost(reinterpret_cast<void**>(host), bytes);
+}
+
+// Enqueues on `stream` what puts the argmax ids of `rows` rows, at `device`,
+// into a sampler's host result `host`. The ids stay at `device` for their
+// device readers (a drafter's first step ahead, a step feed), so where the
+// host result is memory the device maps (`host_device`, its device address)
+// one launch of the zero-copy kernel writes them there, from device memory
+// to host memory: work of the engine the argmax ran on, where the
+// device-to-host copy was the copy engine's, one more crossing a step.
+// `by_kernel` says so. Otherwise, with the upload off, and when the launch
+// fails (the kernel is then off for the process), the copy as before.
+cudaError_t EnqueueGreedyResult(int32_t* host, int32_t* host_device,
+                                const int32_t* device, size_t rows,
+                                cudaStream_t stream, bool* by_kernel) {
+  *by_kernel = false;
+  const size_t bytes = rows * sizeof(int32_t);
+  if (host_device != nullptr && ZeroCopyUploadActive() &&
+      litert::nvidia::ZeroCopyResultEligible(bytes)) {
+    LiteRtNvidiaZeroCopyScatterEntry entry;
+    // The destination is host memory, by its device address.
+    entry.dst = host_device;
+    entry.src = device;
+    entry.bytes = static_cast<uint32_t>(bytes);
+    entry.reserved = 0;
+    const cudaError_t status =
+        LiteRtNvidiaLaunchZeroCopyScatter(&entry, 1, stream);
+    if (status == cudaSuccess) {
+      *by_kernel = true;
+      return cudaSuccess;
+    }
+    MarkZeroCopyUploadBroken(status);
+  }
+  return cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, stream);
 }
 
 LiteRtStatus EnsureNvidiaGreedySamplerResources(
@@ -2502,6 +2584,7 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
     cudaStream_t stream = nullptr;
     int32_t* device_result = nullptr;
     int32_t* host_result = nullptr;
+    int32_t* host_result_device = nullptr;
     auto clean_up_partial_initialization = [&] {
       if (host_result != nullptr) {
         cudaFreeHost(host_result);
@@ -2526,8 +2609,8 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
       clean_up_partial_initialization();
       return CudaStatus(cuda_status, "cudaMalloc CUDA greedy sampler result");
     }
-    cuda_status = cudaMallocHost(reinterpret_cast<void**>(&host_result),
-                                 rows * sizeof(int32_t));
+    cuda_status =
+        AllocateGreedyHostResult(rows, &host_result, &host_result_device);
     if (cuda_status != cudaSuccess) {
       clean_up_partial_initialization();
       return CudaStatus(cuda_status,
@@ -2537,6 +2620,7 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
     context->stream = stream;
     context->device_result = device_result;
     context->host_result = host_result;
+    context->host_result_device = host_result_device;
     context->result_capacity = rows;
     LITERT_LOG(LITERT_INFO,
                "NVIDIA CUDA greedy sampler initialized on device %d", device);
@@ -2546,12 +2630,13 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
     // until both larger result buffers have been allocated successfully.
     int32_t* device_result = nullptr;
     int32_t* host_result = nullptr;
+    int32_t* host_result_device = nullptr;
     LITERT_RETURN_IF_ERROR(
         CudaStatus(cudaMalloc(reinterpret_cast<void**>(&device_result),
                               rows * sizeof(int32_t)),
                    "cudaMalloc CUDA greedy sampler batched results"));
-    const cudaError_t allocation_status = cudaMallocHost(
-        reinterpret_cast<void**>(&host_result), rows * sizeof(int32_t));
+    const cudaError_t allocation_status =
+        AllocateGreedyHostResult(rows, &host_result, &host_result_device);
     if (allocation_status != cudaSuccess) {
       cudaFree(device_result);
       return CudaStatus(allocation_status,
@@ -2559,6 +2644,8 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
     }
     std::swap(context->device_result, device_result);
     std::swap(context->host_result, host_result);
+    // The old host result goes below, its device address with it.
+    context->host_result_device = host_result_device;
     context->result_capacity = rows;
     const cudaError_t device_free_status = cudaFree(device_result);
     const cudaError_t host_free_status = cudaFreeHost(host_result);
@@ -2587,9 +2674,10 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
   return kLiteRtStatusOk;
 }
 
-// If a sampler reads the logits at `device_ptr`, enqueues their argmax and the
-// copy of the ids to the sampler's host buffer on `stream`, and lists the
-// pointer in `enqueued` (SetFresh once the stream has synchronized). The
+// If a sampler reads the logits at `device_ptr`, enqueues their argmax and
+// what brings the ids to the sampler's host buffer (EnqueueGreedyResult: a
+// kernel, or a copy) on `stream`, and lists the pointer in `enqueued`
+// (SetFresh once the stream has synchronized). The
 // sampler's first, direct call set the context's device and registered the
 // entry; a resource failure leaves the entry stale and the sampler on its own
 // path, a launch failure is an error of the invocation.
@@ -2598,11 +2686,14 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
 // device argmax output, and `keep_fresh` leaves the sampler's result as it is:
 // a step run ahead of the host (StepFeed / DraftFeed) must not stale the
 // result the host is about to take or clobber the sampler's device result.
+// Such a step's ids go to its `host_destination` by a copy, as they did.
+// `delivery` (null: not asked) is told how the ids go to the host.
 Expected<void> EnqueueFusedGreedy(void* device_ptr, cudaStream_t stream,
                                   std::vector<const void*>* enqueued,
                                   int32_t* host_destination = nullptr,
                                   bool keep_fresh = false,
-                                  int32_t* device_destination = nullptr) {
+                                  int32_t* device_destination = nullptr,
+                                  ResultDelivery* delivery = nullptr) {
   FusedGreedyEntry entry;
   if (device_ptr == nullptr ||
       !FusedGreedyRegistry::Get().Find(device_ptr, &entry) ||
@@ -2630,12 +2721,28 @@ Expected<void> EnqueueFusedGreedy(void* device_ptr, cudaStream_t stream,
                        entry.count, context->workspace,
                        context->workspace_bytes, device_result, stream);
   LITERT_RETURN_IF_ERROR(CudaOk(launch_status, "Launch fused greedy argmax"));
-  LITERT_RETURN_IF_ERROR(CudaOk(
-      cudaMemcpyAsync(
-          host_destination != nullptr ? host_destination : context->host_result,
-          device_result, entry.rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
-          stream),
-      "cudaMemcpyAsync fused greedy result"));
+  if (host_destination != nullptr) {
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaMemcpyAsync(host_destination, device_result,
+                               entry.rows * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream),
+               "cudaMemcpyAsync fused greedy result"));
+    if (delivery != nullptr) ++delivery->copies;
+  } else {
+    bool by_kernel = false;
+    LITERT_RETURN_IF_ERROR(CudaOk(
+        EnqueueGreedyResult(context->host_result, context->host_result_device,
+                            device_result, entry.rows, stream, &by_kernel),
+        "cudaMemcpyAsync fused greedy result"));
+    context->fused_by_kernel = by_kernel;
+    if (delivery != nullptr) {
+      if (by_kernel) {
+        delivery->by_kernel = true;
+      } else {
+        ++delivery->copies;
+      }
+    }
+  }
   enqueued->push_back(device_ptr);
   return {};
 }
@@ -2869,6 +2976,14 @@ struct NvidiaTopKCandidatesContext {
   int32_t* host_ids = nullptr;
   float* host_values = nullptr;
   int32_t* host_flags = nullptr;
+  // The device's addresses of the three host buffers when they are host
+  // memory the device maps (all three, or none): the candidate kernel then
+  // writes its results there, where the host reads them, and nothing is
+  // copied from the device buffers. The kernel stores every result once and
+  // reads none back, and nothing on the device reads them.
+  int32_t* host_ids_device = nullptr;
+  float* host_values_device = nullptr;
+  int32_t* host_flags_device = nullptr;
   void* workspace = nullptr;
   size_t workspace_bytes = 0;
   bool tiled = false;
@@ -2879,6 +2994,10 @@ struct NvidiaTopKCandidatesContext {
   uint64_t calls = 0;
   uint64_t fused_taken = 0;
   uint64_t fused_fallbacks = 0;
+  // Whether the invocation's last selection wrote the host buffers in place.
+  bool fused_in_place = false;
+  // Calls whose candidates reached the host without a device-to-host copy.
+  uint64_t zero_copy_calls = 0;
 };
 
 void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
@@ -2895,10 +3014,44 @@ void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
   context->host_ids = nullptr;
   context->host_values = nullptr;
   context->host_flags = nullptr;
+  context->host_ids_device = nullptr;
+  context->host_values_device = nullptr;
+  context->host_flags_device = nullptr;
   context->workspace = nullptr;
   context->workspace_bytes = 0;
   context->slots = 0;
   context->row_slots = 0;
+}
+
+// The three host result buffers of a selector, for `slots` candidates of
+// `rows` rows, as host memory the device maps: all three, with their device
+// addresses, or none. False, with nothing allocated, when the zero-copy
+// upload is off, when the candidates are too many for results written in
+// place (zero_copy_upload.h), and when an allocation fails: the caller takes
+// page-locked memory, and the results are copied.
+bool AllocateMappedTopKCandidateResults(NvidiaTopKCandidatesContext* context,
+                                        size_t slots, size_t rows) {
+  if (!ZeroCopyUploadActive() ||
+      !litert::nvidia::ZeroCopyResultEligible(slots * sizeof(int32_t))) {
+    return false;
+  }
+  const size_t bytes[3] = {slots * sizeof(int32_t), slots * sizeof(float),
+                           rows * sizeof(int32_t)};
+  void* host[3] = {nullptr, nullptr, nullptr};
+  void* device[3] = {nullptr, nullptr, nullptr};
+  for (int i = 0; i < 3; ++i) {
+    if (!AllocateMappedHostMemory(bytes[i], &host[i], &device[i])) {
+      for (int made = 0; made < i; ++made) cudaFreeHost(host[made]);
+      return false;
+    }
+  }
+  context->host_ids = static_cast<int32_t*>(host[0]);
+  context->host_values = static_cast<float*>(host[1]);
+  context->host_flags = static_cast<int32_t*>(host[2]);
+  context->host_ids_device = static_cast<int32_t*>(device[0]);
+  context->host_values_device = static_cast<float*>(device[1]);
+  context->host_flags_device = static_cast<int32_t*>(device[2]);
+  return true;
 }
 
 void DestroyNvidiaTopKCandidatesResources(
@@ -2928,10 +3081,11 @@ void DestroyNvidiaTopKCandidatesResources(
   if (context->calls > 0) {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA CUDA top-k candidate selection completed %llu calls "
-               "(fused top-k: %llu taken, %llu fallbacks)",
+               "(fused top-k: %llu taken, %llu fallbacks), %llu zero-copy",
                static_cast<unsigned long long>(context->calls),
                static_cast<unsigned long long>(context->fused_taken),
-               static_cast<unsigned long long>(context->fused_fallbacks));
+               static_cast<unsigned long long>(context->fused_fallbacks),
+               static_cast<unsigned long long>(context->zero_copy_calls));
   }
 }
 
@@ -2974,12 +3128,16 @@ LiteRtStatus EnsureNvidiaTopKCandidatesResources(
                            slots * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(reinterpret_cast<void**>(&context->device_flags),
                            rows * sizeof(int32_t)) != cudaSuccess ||
-                cudaMallocHost(reinterpret_cast<void**>(&context->host_ids),
-                               slots * sizeof(int32_t)) != cudaSuccess ||
-                cudaMallocHost(reinterpret_cast<void**>(&context->host_values),
-                               slots * sizeof(float)) != cudaSuccess ||
-                cudaMallocHost(reinterpret_cast<void**>(&context->host_flags),
-                               rows * sizeof(int32_t)) != cudaSuccess
+                // The device buffers stay: a call with the zero-copy upload
+                // off copies from them, whatever the host buffers are.
+                (!AllocateMappedTopKCandidateResults(context, slots, rows) &&
+                 (cudaMallocHost(reinterpret_cast<void**>(&context->host_ids),
+                                 slots * sizeof(int32_t)) != cudaSuccess ||
+                  cudaMallocHost(
+                      reinterpret_cast<void**>(&context->host_values),
+                      slots * sizeof(float)) != cudaSuccess ||
+                  cudaMallocHost(reinterpret_cast<void**>(&context->host_flags),
+                                 rows * sizeof(int32_t)) != cudaSuccess))
             ? cudaGetLastError()
             : cudaSuccess;
     if (status != cudaSuccess) {
@@ -3010,14 +3168,17 @@ LiteRtStatus EnsureNvidiaTopKCandidatesResources(
 }
 
 // If a selector context registered multi-row top-k candidates for `device_ptr`,
-// enqueues the candidate kernel and its three D2H copies on `stream` before
-// the invocation synchronizes. A resource failure leaves the entry stale so
-// the selector falls back cleanly; a launch/copy failure is an invocation
-// error.
+// enqueues the candidate kernel on `stream` before the invocation
+// synchronizes: writing the selector's host buffers in place when the device
+// maps them, followed by its three D2H copies otherwise. A resource failure
+// leaves the entry stale so the selector falls back cleanly; a launch/copy
+// failure is an invocation error. `delivery` (null: not asked) is told how
+// the candidates go to the host.
 Expected<void> EnqueueFusedTopK(
     void* device_ptr, size_t output_bytes, bool step_feed_logits_port,
     cudaStream_t stream,
-    std::vector<std::pair<const void*, const void*>>* enqueued) {
+    std::vector<std::pair<const void*, const void*>>* enqueued,
+    ResultDelivery* delivery = nullptr) {
   litert::nvidia::FusedTopKEntry entry;
   if (device_ptr == nullptr ||
       !GlobalFusedTopKRegistry().BeginEnqueue(
@@ -3039,26 +3200,45 @@ Expected<void> EnqueueFusedTopK(
           static_cast<size_t>(entry.k)) != kLiteRtStatusOk) {
     return {};
   }
+  // Host buffers the device maps are the kernel's outputs, by their device
+  // addresses: the results are where the host reads them, with no copy.
+  const bool in_place =
+      context->host_ids_device != nullptr && ZeroCopyUploadActive();
+  if (in_place && delivery != nullptr) {
+    // Before the launch: its status is the thread's last error, which an
+    // earlier call may have left, with the kernel on the stream all the
+    // same.
+    delivery->by_kernel = true;
+  }
   const cudaError_t launch_status = LaunchTopKCandidateRows(
       device_ptr, entry.fp16, entry.rows, entry.count, entry.k,
-      context->device_ids, context->device_values, context->device_flags,
+      in_place ? context->host_ids_device : context->device_ids,
+      in_place ? context->host_values_device : context->device_values,
+      in_place ? context->host_flags_device : context->device_flags,
       context->workspace, context->workspace_bytes, context->tiled, stream);
   LITERT_RETURN_IF_ERROR(
       CudaOk(launch_status, "Launch fused top-k candidates"));
-  const size_t slots = entry.rows * static_cast<size_t>(entry.k);
-  LITERT_RETURN_IF_ERROR(CudaOk(
-      cudaMemcpyAsync(context->host_ids, context->device_ids,
-                      slots * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
-      "cudaMemcpyAsync fused top-k candidate ids"));
-  LITERT_RETURN_IF_ERROR(CudaOk(
-      cudaMemcpyAsync(context->host_values, context->device_values,
-                      slots * sizeof(float), cudaMemcpyDeviceToHost, stream),
-      "cudaMemcpyAsync fused top-k candidate values"));
-  LITERT_RETURN_IF_ERROR(
-      CudaOk(cudaMemcpyAsync(context->host_flags, context->device_flags,
-                             entry.rows * sizeof(int32_t),
-                             cudaMemcpyDeviceToHost, stream),
-             "cudaMemcpyAsync fused top-k candidate flags"));
+  context->fused_in_place = in_place;
+  if (!in_place) {
+    const size_t slots = entry.rows * static_cast<size_t>(entry.k);
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaMemcpyAsync(context->host_ids, context->device_ids,
+                               slots * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                               stream),
+               "cudaMemcpyAsync fused top-k candidate ids"));
+    if (delivery != nullptr) ++delivery->copies;
+    LITERT_RETURN_IF_ERROR(CudaOk(
+        cudaMemcpyAsync(context->host_values, context->device_values,
+                        slots * sizeof(float), cudaMemcpyDeviceToHost, stream),
+        "cudaMemcpyAsync fused top-k candidate values"));
+    if (delivery != nullptr) ++delivery->copies;
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaMemcpyAsync(context->host_flags, context->device_flags,
+                               entry.rows * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream),
+               "cudaMemcpyAsync fused top-k candidate flags"));
+    if (delivery != nullptr) ++delivery->copies;
+  }
   enqueued->emplace_back(device_ptr, context);
   return {};
 }
@@ -3136,6 +3316,7 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
       }
       ++context->calls;
       ++context->fused_taken;
+      if (context->fused_in_place) ++context->zero_copy_calls;
       return kLiteRtStatusOk;
     }
     if (take == litert::nvidia::FusedTopKTakeResult::kFallback) {
@@ -3186,30 +3367,38 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
                                             resolved.allocation_size);
     }
   }
+  // Host buffers the device maps are the kernel's outputs, by their device
+  // addresses: the results are where the host reads them once the stream is
+  // synchronized, with no copy from the device buffers. A host-to-device
+  // crossing and back was what a selection cost a step beside its kernel.
+  const bool in_place =
+      context->host_ids_device != nullptr && ZeroCopyUploadActive();
   if (status == kLiteRtStatusOk) {
     const cudaError_t launch_status = LaunchTopKCandidateRows(
         resolved.device_logits, resolved.fp16, rows, count, k,
-        context->device_ids, context->device_values, context->device_flags,
+        in_place ? context->host_ids_device : context->device_ids,
+        in_place ? context->host_values_device : context->device_values,
+        in_place ? context->host_flags_device : context->device_flags,
         context->workspace, context->workspace_bytes, context->tiled,
         context->stream);
     status = CudaStatus(launch_status, "Launch CUDA top-k candidates");
   }
   const size_t slots = rows * static_cast<size_t>(k);
-  if (status == kLiteRtStatusOk) {
+  if (status == kLiteRtStatusOk && !in_place) {
     status =
         CudaStatus(cudaMemcpyAsync(context->host_ids, context->device_ids,
                                    slots * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, context->stream),
                    "cudaMemcpyAsync CUDA top-k candidate ids");
   }
-  if (status == kLiteRtStatusOk) {
+  if (status == kLiteRtStatusOk && !in_place) {
     status =
         CudaStatus(cudaMemcpyAsync(context->host_values, context->device_values,
                                    slots * sizeof(float),
                                    cudaMemcpyDeviceToHost, context->stream),
                    "cudaMemcpyAsync CUDA top-k candidate values");
   }
-  if (status == kLiteRtStatusOk) {
+  if (status == kLiteRtStatusOk && !in_place) {
     status =
         CudaStatus(cudaMemcpyAsync(context->host_flags, context->device_flags,
                                    rows * sizeof(int32_t),
@@ -3248,6 +3437,7 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
               : 0;
     }
     ++context->calls;
+    if (in_place) ++context->zero_copy_calls;
     if (litert::nvidia::ShouldRegisterFusedTopK(context->fused, rows, fed)) {
       litert::nvidia::FusedTopKEntry entry;
       entry.context = context;
@@ -3300,6 +3490,7 @@ LiteRtStatus SampleNvidiaGreedy(NvidiaGreedySamplerContext* context,
     std::copy_n(context->host_result, rows, token_ids);
     ++context->calls;
     ++context->fused_calls;
+    if (context->fused_by_kernel) ++context->zero_copy_calls;
     DraftFeedRegistry::Get().Taken(device_logits, context);
     return kLiteRtStatusOk;
   }
@@ -3366,12 +3557,13 @@ LiteRtStatus SampleNvidiaGreedy(NvidiaGreedySamplerContext* context,
                    context->device_result, context->stream);
     status = CudaStatus(launch_status, "Launch CUDA greedy sampler argmax");
   }
+  bool by_kernel = false;
   if (status == kLiteRtStatusOk) {
-    status =
-        CudaStatus(cudaMemcpyAsync(context->host_result, context->device_result,
-                                   rows * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, context->stream),
-                   "cudaMemcpyAsync CUDA greedy sampler result");
+    status = CudaStatus(
+        EnqueueGreedyResult(context->host_result, context->host_result_device,
+                            context->device_result, rows, context->stream,
+                            &by_kernel),
+        "cudaMemcpyAsync CUDA greedy sampler result");
   }
   if (context->stream != nullptr) {
     // Also complete any earlier rows if a later launch/copy fails, so callers
@@ -3386,6 +3578,7 @@ LiteRtStatus SampleNvidiaGreedy(NvidiaGreedySamplerContext* context,
   if (status == kLiteRtStatusOk) {
     std::copy_n(context->host_result, rows, token_ids);
     ++context->calls;
+    if (by_kernel) ++context->zero_copy_calls;
     if (FusedSamplingEnabled()) {
       // From now on the invocation that writes these logits runs the argmax.
       FusedGreedyRegistry::Get().Register(
@@ -5610,9 +5803,14 @@ class LiteRtDispatchInvocationContextT {
     // buffers whose host copies they were get them back as newer.
     ZeroCopyScatter scatter(ZeroCopyUploadActive(),
                             ZeroCopyScatterLaunch{stream_});
+    // How the samplers' results of this step reach the host (the fused
+    // argmax and top-k below): a kernel that writes a sampler's host buffer
+    // is waited for like the kernel that reads host memory.
+    ResultDelivery result_delivery;
     struct ZeroCopyDrain {
-      ZeroCopyDrain(cudaStream_t stream, const ZeroCopyScatter* scatter)
-          : stream(stream), scatter(scatter) {}
+      ZeroCopyDrain(cudaStream_t stream, const ZeroCopyScatter* scatter,
+                    const ResultDelivery* delivery)
+          : stream(stream), scatter(scatter), delivery(delivery) {}
       ~ZeroCopyDrain() {
         if (synchronized) return;
         for (size_t i = 0; i < scatter->undelivered(); ++i) {
@@ -5623,15 +5821,16 @@ class LiteRtDispatchInvocationContextT {
         }
         // A launch may have put copies on the stream in place of the
         // kernel: they read host memory as it does.
-        if (scatter->launch_calls() != 0) {
+        if (scatter->launch_calls() != 0 || delivery->by_kernel) {
           static_cast<void>(cudaStreamSynchronize(stream));
         }
       }
 
       cudaStream_t stream;
       const ZeroCopyScatter* scatter;
+      const ResultDelivery* delivery;
       bool synchronized = false;
-    } zero_copy_drain(stream_, &scatter);
+    } zero_copy_drain(stream_, &scatter, &result_delivery);
     PrepareZeroCopyStaging(scatter.enabled());
 
     input_ranges_.assign(input_handles_.size(), {nullptr, 0});
@@ -5985,6 +6184,7 @@ class LiteRtDispatchInvocationContextT {
             CudaOk(cudaMemcpyAsync(host.host, record->device_ptr, record->size,
                                    cudaMemcpyDeviceToHost, stream_),
                    "cudaMemcpyAsync D2H"));
+        ++profile_metrics.d2h_copies;
       } else {
         ++profile_metrics.direct_outputs;
       }
@@ -6002,8 +6202,10 @@ class LiteRtDispatchInvocationContextT {
       for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
         LITERT_ASSIGN_OR_RETURN(auto* record,
                                 device_context_->GetRecord(output_handles_[i]));
-        LITERT_RETURN_IF_ERROR(
-            EnqueueFusedGreedy(record->device_ptr, stream_, &fused_logits));
+        LITERT_RETURN_IF_ERROR(EnqueueFusedGreedy(
+            record->device_ptr, stream_, &fused_logits,
+            /*host_destination=*/nullptr, /*keep_fresh=*/false,
+            /*device_destination=*/nullptr, &result_delivery));
       }
     }
 
@@ -6022,10 +6224,12 @@ class LiteRtDispatchInvocationContextT {
       LITERT_RETURN_IF_ERROR(EnqueueFusedTopK(
           record->device_ptr, record->size,
           step_feed_active && static_cast<size_t>(i) == step_feed_logits_port,
-          stream_, &fused_topk_logits));
+          stream_, &fused_topk_logits, &result_delivery));
     }
+    profile_metrics.d2h_copies += result_delivery.copies;
 
-    LITERT_RETURN_IF_ERROR(EnqueueFeedToken(0, nullptr));
+    LITERT_RETURN_IF_ERROR(
+        EnqueueFeedToken(0, nullptr, &profile_metrics.d2h_copies));
     bool feed_logits_snapshotted = false;
     if (feed_.enabled && !feed_.stopped && feed_.lazy_logits) {
       if (feed_.argmax_ready) {
@@ -6055,7 +6259,8 @@ class LiteRtDispatchInvocationContextT {
     }
     LITERT_RETURN_IF_ERROR(PrefetchReadOutputs(
         nullptr, /*skip_feed_logits=*/feed_logits_snapshotted,
-        /*skip_draft_logits=*/draft_logits_snapshotted));
+        /*skip_draft_logits=*/draft_logits_snapshotted,
+        &profile_metrics.d2h_copies));
     if (PendingDeferredRuns().ScopeOpenOnThisThread() &&
         CanDeferRun(
             memory_profile, batched, profile_metrics,
@@ -7948,9 +8153,11 @@ class LiteRtDispatchInvocationContextT {
     return enabled;
   }
 
+  // `d2h_copies` (null: not asked) is added the copies enqueued.
   Expected<void> PrefetchReadOutputs(StepFeedSlot* slot,
                                      bool skip_feed_logits = false,
-                                     bool skip_draft_logits = false) {
+                                     bool skip_draft_logits = false,
+                                     int* d2h_copies = nullptr) {
     if (slot == nullptr) prefetched_.clear();
     if (!PrefetchOutputsEnabled()) return {};
     constexpr size_t kMaxPrefetchBytes = 8u << 20;
@@ -8012,6 +8219,7 @@ class LiteRtDispatchInvocationContextT {
           CudaOk(cudaMemcpyAsync(destination, record->device_ptr, record->size,
                                  cudaMemcpyDeviceToHost, stream_),
                  "cudaMemcpyAsync output prefetch"));
+      if (d2h_copies != nullptr) ++*d2h_copies;
       if (feed_.enabled && !feed_.stopped && bytecode_.step_feed.has_value() &&
           i == bytecode_.step_feed->logits_output_port) {
         ++feed_.logits_prefetch_downloads;
@@ -8077,7 +8285,10 @@ class LiteRtDispatchInvocationContextT {
   // candidates and arithmetic on the device; otherwise the argmax. What was
   // selected goes to the next handoff set, noted on `slot` (a step ahead)
   // or as the host's own step's.
-  Expected<void> EnqueueFeedToken(int uniform_offset, StepFeedSlot* slot) {
+  // `d2h_copies` (null: not asked) is added the device-to-host copies
+  // enqueued.
+  Expected<void> EnqueueFeedToken(int uniform_offset, StepFeedSlot* slot,
+                                  int* d2h_copies = nullptr) {
     feed_.argmax_ready = false;
     if (!feed_.enabled || feed_.stopped) return {};
     const auto& feed = *bytecode_.step_feed;
@@ -8141,6 +8352,7 @@ class LiteRtDispatchInvocationContextT {
           cudaMemcpyAsync(handoff.flags, feed_.candidate_flags, sizeof(int32_t),
                           cudaMemcpyDeviceToHost, stream_),
           "cudaMemcpyAsync step feed candidates"));
+      if (d2h_copies != nullptr) *d2h_copies += 3;
       handoff.k = k;
       ++feed_.sampled;
       feed_.argmax_ready = true;
@@ -8163,6 +8375,7 @@ class LiteRtDispatchInvocationContextT {
         cudaMemcpyAsync(handoff.ids, feed_.sampler.device_result,
                         sizeof(int32_t), cudaMemcpyDeviceToHost, stream_),
         "cudaMemcpyAsync step feed argmax"));
+    if (d2h_copies != nullptr) ++*d2h_copies;
     handoff.flags[0] = 0;
     handoff.k = 1;
     feed_.argmax_ready = true;
