@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/portable_ops.h"
 
@@ -68,20 +73,36 @@ bool ShapeOf(const Tensor& t, Shape& shape, DataType data_type) {
   // context creation; either reject rank > 4 or flatten to <= 4D.
   return !shape.empty() && shape.size() <= 6;
 }
-bool Ints(const Tensor& t, std::vector<int32_t>& values) {
+bool Ints(const Tensor& t, std::vector<int32_t>& values,
+          bool allow_int64, int input_rank) {
   auto type = t.RankedTensorType();
-  if (!type || type->ElementType() != ElementType::Int32 ||
-      type->Layout().HasStrides())
-    return false;
-  auto data = t.WeightsData<int32_t>();
-  if (!data) return false;
+  if (!type || type->Layout().HasStrides()) return false;
   uint64_t count = 1;
   for (int dim : type->Layout().Dimensions()) {
     if (dim <= 0 || count > uint64_t{INT32_MAX} / dim) return false;
     count *= dim;
   }
-  if (count != data->size()) return false;
-  values.assign(data->begin(), data->end());
+  if (type->ElementType() == ElementType::Int32) {
+    auto data = t.WeightsData<int32_t>();
+    if (!data || count != data->size()) return false;
+    values.assign(data->begin(), data->end());
+    return true;
+  }
+  if (!allow_int64 || type->ElementType() != ElementType::Int64) return false;
+  const auto dims = type->Layout().Dimensions();
+  if (dims.size() != 2 || dims[0] != input_rank || dims[1] != 2)
+    return false;
+  auto data = t.WeightsData<int64_t>();
+  if (!data || count != data->size()) return false;
+  std::vector<int32_t> converted;
+  converted.reserve(data->size());
+  for (int64_t value : *data) {
+    if (value < std::numeric_limits<int32_t>::min() ||
+        value > std::numeric_limits<int32_t>::max())
+      return false;
+    converted.push_back(static_cast<int32_t>(value));
+  }
+  values = std::move(converted);
   return true;
 }
 uint64_t Count(const Shape& s) {
@@ -169,7 +190,8 @@ std::shared_ptr<PortablePlan> AnalyzePortableOperation(const Op& op,
     return p->axis >= 0 && p->axis < limit;
   };
   auto ints = [&](int i, std::vector<int32_t>& v) {
-    return i < in.size() && Ints(in[i], v);
+    return i < in.size() &&
+           Ints(in[i], v, p->code == kLiteRtOpCodeTflPadv2, rank);
   };
   const auto code = p->code;
   if (code == kLiteRtOpCodeTflConv3d) {
@@ -539,6 +561,7 @@ std::shared_ptr<PortablePlan> AnalyzePortableOperation(const Op& op,
       return reject("SOFTMAX requires finite positive beta");
     }
   } else if (code == kLiteRtOpCodeTflPadv2) {
+    if (rank > 5) return reject("PADV2 input rank exceeds supported limit");
     if (in.size() != 3 || !ints(1, p->parameters) ||
         p->parameters.size() != 2 * rank) {
       return reject("PADV2 requires constant padding");

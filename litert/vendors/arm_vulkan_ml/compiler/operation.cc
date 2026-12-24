@@ -744,12 +744,31 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
   auto constant_ints = [&](int index) -> bool {
     if (index >= in.size()) return false;
     auto type = in[index].RankedTensorType();
-    if (!type || type->ElementType() != ElementType::Int32 ||
-        type->Layout().HasStrides())
+    if (!type || type->Layout().HasStrides()) return false;
+    if (type->ElementType() == ElementType::Int32) {
+      auto values = in[index].WeightsData<int32_t>();
+      if (!values) return false;
+      p.parameters.assign(values->begin(), values->end());
+      return true;
+    }
+    if (p.code != kLiteRtOpCodeTflPadv2 ||
+        type->ElementType() != ElementType::Int64)
       return false;
-    auto values = in[index].WeightsData<int32_t>();
+    const auto dims = type->Layout().Dimensions();
+    if (dims.size() != 2 ||
+        dims[0] != static_cast<int32_t>(input->shape.size()) || dims[1] != 2)
+      return false;
+    auto values = in[index].WeightsData<int64_t>();
     if (!values) return false;
-    p.parameters.assign(values->begin(), values->end());
+    std::vector<int32_t> converted;
+    converted.reserve(values->size());
+    for (int64_t value : *values) {
+      if (value < std::numeric_limits<int32_t>::min() ||
+          value > std::numeric_limits<int32_t>::max())
+        return false;
+      converted.push_back(static_cast<int32_t>(value));
+    }
+    p.parameters = std::move(converted);
     return true;
   };
   switch (p.code) {
@@ -1092,6 +1111,8 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
     }
     case kLiteRtOpCodeTflPad:
     case kLiteRtOpCodeTflPadv2: {
+      if (p.code == kLiteRtOpCodeTflPadv2 && input->shape.size() > 5)
+        return reject("PADV2 input rank exceeds supported limit");
       if (in.size() != (p.code == kLiteRtOpCodeTflPadv2 ? 3 : 2) ||
           !constant_ints(1) || !SameQuant(*input, *output) ||
           p.parameters.size() != input->shape.size() * 2 ||
