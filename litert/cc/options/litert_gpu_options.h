@@ -283,16 +283,28 @@ class GpuOptions : public ConcreteOptionsBase {
     return {};
   }
 
-  /// @brief Sets the number of steps to prepare WebGPU or Vulkan command
+  /// @brief Sets the number of steps to prepare WebGPU, Vulkan or Metal command
   /// buffers in advance.
   ///
-  /// - `0` (default): No command buffer preparation in advance. This must be
-  ///   used when any GPU resource bindings are changed during inference.
+  /// - `0` (default): No command buffer preparation in advance. On WebGPU and
+  ///   Vulkan, this must be used when any GPU resource bindings are changed
+  ///   during inference.
   /// - `1`: Prepare one step ahead, assuming all GPU resource bindings are the
   ///   same as the previous step.
   /// - `2`: Prepare two steps ahead. This can be used when GPU resource
   ///   bindings are the same as two steps prior (e.g., LLM inferences that
   ///   swap input and output KV caches).
+  ///
+  /// On Metal, the buffers can change: with a value above `0`, each graph that
+  /// runs is also encoded for a later run, if the command queue has room. The
+  /// prepared run is used only if the graph runs again with the same buffers
+  /// within this number of graph runs (at most 4) of the compiled model. Use
+  /// `0` if the buffers rarely repeat, because every run then encodes its graph
+  /// twice. Metal prepares command buffers only on macOS, with the wait type
+  /// `kActive` (its default, also checked in asynchronous execution mode),
+  /// without argument buffers, and on a command queue that the Metal delegate
+  /// created. An environment that was created with GPU handles, such as a Metal
+  /// device or command queue, does not use such a queue.
   LiteRtStatus SetNumStepsOfCommandBufferPreparations(
       int num_steps_of_command_buffer_preparations) {
     return LrtSetGpuAcceleratorRuntimeOptionsNumStepsOfCommandBufferPreparations(

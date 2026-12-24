@@ -43,6 +43,7 @@
 #include "ml_drift_delegate/delegate/delegate_data.h"
 #include "ml_drift_delegate/delegate/delegate_kernel_litert.h"
 #include "ml_drift_delegate/delegate/delegate_utils.h"
+#include "ml_drift_delegate/delegate/gpu_backend_metal.h"
 #include "ml_drift_delegate/delegate/gpu_backend_metal_litert.h"
 #include "ml_drift_delegate/delegate/precision.h"
 #include "ml_drift_delegate/tflite/model_builder.h"
@@ -99,7 +100,8 @@ litert::Expected<ml_drift::metal::MetalDevice*> GetSingletonDevice(
   LITERT_ASSIGN_OR_ABORT(LiteRtAny device_id,
                          litert::ToLiteRtAny(litert::LiteRtVariant(device_ptr)));
 
-  id<MTLCommandQueue> device_command_queue = [g_metal_device->device() newCommandQueue];
+  id<MTLCommandQueue> device_command_queue =
+      litert::ml_drift::GpuBackendMetal::CreateCommandQueue(g_metal_device->device());
   const void* device_command_queue_ptr = (__bridge void*)device_command_queue;
   LITERT_ASSIGN_OR_ABORT(LiteRtAny command_queue_id,
                          litert::ToLiteRtAny(litert::LiteRtVariant(device_command_queue_ptr)));
@@ -373,9 +375,16 @@ TfLiteDelegatePtr CreateMlDriftMetalDelegate(MlDriftDelegateOptionsPtr options,
       return {nullptr, LiteRtDeleteMlDriftMetalDelegate};
     }
     id<MTLCommandQueue> command_queue = (__bridge id<MTLCommandQueue>)(option_value.ptr_value);
-    delegate_data->shared_backend = std::make_shared<GpuBackendMetalLitert>(
+    auto backend = std::make_shared<GpuBackendMetalLitert>(
         *metal_device, delegate_data->options->wait_type, command_queue, runtime_context,
         delegate_data->options->enable_metal_residency_set);
+    // An argument buffer over 4 KB is not copied into the command buffer, and binding a tensor
+    // rewrites it, so a prepared command buffer could run with the bindings of a later step.
+    if (!delegate_data->options->use_metal_argument_buffers) {
+      backend->set_num_steps_of_command_buffer_preparations(
+          delegate_data->options->num_steps_of_command_buffer_preparations);
+    }
+    delegate_data->shared_backend = std::move(backend);
 
     switch (delegate_data->options->precision) {
       case kDefault:

@@ -19,6 +19,7 @@
 
 #ifdef __cplusplus
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -55,7 +56,12 @@
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager.h"
 #include "tflite/c/common.h"
 
+// The command buffers of a graph that is encoded in advance.
+@class LiteRtPreparedCommandBuffers;
+
 namespace litert::ml_drift {
+
+class GpuInferenceContextMetal;
 
 // GpuBackend for Metal.
 class GpuBackendMetal : public GpuBackend {
@@ -68,6 +74,12 @@ class GpuBackendMetal : public GpuBackend {
                   id<MTLCommandQueue> command_queue,
                   bool enable_residency_set = false);
   ~GpuBackendMetal() override;
+
+  // Returns a new command queue. Command buffers are prepared in advance only on
+  // queues that this function returns, because they hold places on the queue
+  // while they wait to be committed, and commandBuffer blocks when no place is
+  // free. Metal doesn't tell how many places another queue has.
+  static id<MTLCommandQueue> CreateCommandQueue(id<MTLDevice> device);
 
   // Implementation of GpuBackend.
   absl::string_view GetBackendName() override;
@@ -177,7 +189,17 @@ class GpuBackendMetal : public GpuBackend {
   // Set up a new command queue to the underying Metal command queue.
   void set_command_queue(id<MTLCommandQueue> command_queue) {
     command_queue_ = command_queue;
+    // A prepared command buffer can only run on the queue that created it.
+    next_command_buffers_.assign(next_command_buffers_.size(), {});
   }
+
+  // Sets the number of steps to prepare command buffers in advance, at most 4.
+  // Must be called before the inference contexts are created, and not if they
+  // use Metal argument buffers. Only used on macOS and with the active wait
+  // type: with other wait types, the graph is encoded into command_buffer(),
+  // together with the conversions. Command buffers are prepared only on a
+  // command queue from CreateCommandQueue().
+  void set_num_steps_of_command_buffer_preparations(int num_steps);
 
   // Underlying Metal command buffer.
   id<MTLCommandBuffer> command_buffer() const { return command_buffer_; }
@@ -199,6 +221,38 @@ class GpuBackendMetal : public GpuBackend {
 
  private:
   friend class GpuBackendMetalResidencyTestPeer;
+  friend class GpuBackendMetalTestPeer;
+  friend class GpuInferenceContextMetal;
+
+  // What the nodes get from an external tensor that is bound to an inference
+  // context: its shape (BHWDC), and a buffer from an offset on, a texture, or a
+  // buffer and a texture view of it. A texture view has a fixed offset and row
+  // pitch, so its handle covers both. The references are strong, so that no new
+  // resource can have the address of one in here.
+  struct Binding {
+    std::array<int, 5> shape = {};
+    id<MTLBuffer> buffer = nil;
+    uint64_t buffer_offset = 0;
+    id<MTLTexture> texture = nil;
+
+    bool operator==(const Binding& other) const {
+      return shape == other.shape && buffer == other.buffer &&
+             buffer_offset == other.buffer_offset && texture == other.texture;
+    }
+  };
+  using Bindings = absl::flat_hash_map<::ml_drift::ValueId, Binding>;
+
+  // The graph of `context`, encoded in advance for a later Dispatch() with the
+  // same `bindings`.
+  struct NextCommandBuffer {
+    const GpuInferenceContextMetal* context = nullptr;
+    Bindings bindings;
+    LiteRtPreparedCommandBuffers* command_buffers = nil;
+  };
+
+  // Lets backends prepare command buffers on `command_queue`, which must have as
+  // many places as a queue from CreateCommandQueue().
+  static void AllowPreparation(id<MTLCommandQueue> command_queue);
 
   absl::Mutex residency_mutex_;
 
@@ -245,6 +299,13 @@ class GpuBackendMetal : public GpuBackend {
   // execution mode.
   id<MTLCommandBuffer> command_buffer_ = nullptr;
   id<MTLComputeCommandEncoder> compute_command_encoder_ = nullptr;
+  // Ring of prepared graphs, one for each step to prepare in advance. The
+  // inference contexts, like those of the signatures of a model, share it.
+  std::vector<NextCommandBuffer> next_command_buffers_;
+  // Index of the graph that was prepared last. Every dispatch prepares the next
+  // one, so that unused command buffers, with the buffers that they retain, are
+  // dropped after as many dispatches as the ring has entries.
+  int next_command_buffers_index_ = 0;
   ::ml_drift::metal::MemoryManager memory_manager_;
   id<MTLResidencySet> residency_set_ = nil;
   absl::flat_hash_map<const void*, int> residency_allocation_ref_counts_
@@ -268,7 +329,7 @@ class GpuInferenceContextMetal : public GpuInferenceContext {
   explicit GpuInferenceContextMetal(
       GpuBackendMetal* backend,
       ::ml_drift::metal::MemoryManager* memory_manager = nullptr);
-  ~GpuInferenceContextMetal() override = default;
+  ~GpuInferenceContextMetal() override;
 
   // Implementation of GpuInferenceContext.
   absl::StatusOr<::ml_drift::GpuSpatialTensor*> GetSpatialTensor(
@@ -309,15 +370,34 @@ class GpuInferenceContextMetal : public GpuInferenceContext {
       const ::ml_drift::CreateGpuModelInfo& create_info) override;
   absl::Status SetCommandBufferHint(int num_nodes_per_command_encoder) override;
 
-  // Underlying Metal inference context.
+  // Underlying Metal inference context. If command buffers are prepared, its
+  // tensor bindings and optional nodes must not be changed directly between
+  // dispatches: a prepared command buffer would run without the change.
   ::ml_drift::metal::InferenceContext& metal_ctx() { return *ctx_; }
   const ::ml_drift::metal::InferenceContext& metal_ctx() const { return *ctx_; }
 
   GpuBackendMetal* metal_backend() const { return backend_; }
 
  private:
+  friend class GpuBackendMetalTestPeer;
+
+  // Commits a command buffer that was prepared with the current bindings.
+  // Returns false if there is none.
+  bool CommitNextCommandBuffer();
+  // Encodes the graph with the current bindings for a later Dispatch(), if the
+  // command queue is from CreateCommandQueue() and has room.
+  void PrepareNextCommandBuffer();
+  // Drops the command buffers that were prepared for this context.
+  void DropNextCommandBuffers();
+
   GpuBackendMetal* const backend_;
   std::unique_ptr<::ml_drift::metal::InferenceContext> ctx_;
+
+  // The current bindings, as far as BindSpatialTensor() succeeded. Empty if the
+  // number of steps to prepare is 0.
+  GpuBackendMetal::Bindings bindings_;
+  // Number of dispatches that committed a prepared command buffer.
+  int64_t num_prepared_dispatches_for_test_ = 0;
 };
 
 class GpuTensorWrapperMetal : public GpuTensorWrapper {
