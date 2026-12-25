@@ -1,8 +1,7 @@
 # LiteRT Qualcomm Integration
 
-The LiteRT integration for Qualcomm AI Engine Direct (QAIRT), offloading models
-to Qualcomm NPUs, GPUs, and DSPs for accelerated inference. It has two
-components:
+The LiteRT integration for Qualcomm AI Runtime (QAIRT), offloading models to
+Qualcomm NPUs, GPUs, and DSPs for accelerated inference. It has two components:
 
 *   **Compiler Plugin**: legalizes and compiles LiteRT graphs into QNN graphs
     (online and offline compilation).
