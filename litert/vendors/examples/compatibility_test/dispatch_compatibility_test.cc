@@ -28,6 +28,7 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment.h"
 #include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_options.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/core/filesystem.h"
@@ -197,11 +198,14 @@ TEST_F(DispatchCompatibilityTest, Scenario1a_OlderVendor_SupportedInterface) {
       LiteRtDispatchInvocationContextSetOptions(invocation_context_, options_);
   EXPECT_EQ(opt_status, kLiteRtStatusErrorUnsupported);
 
-  // device_context_set_model_file is beyond struct_size too. The model file is
-  // optional information, so the call succeeds without reaching the vendor.
+  // device_context_set_model_file and device_context_set_model_allocation_type
+  // are beyond struct_size too. Both are optional hints, so the calls succeed
+  // without reaching the vendor.
   const LiteRtDispatchModelFile model_file = MakeModelFile();
   LITERT_EXPECT_OK(
       LiteRtDispatchDeviceContextSetModelFile(device_context_, &model_file));
+  LITERT_EXPECT_OK(LiteRtDispatchDeviceContextSetModelAllocationType(
+      device_context_, kLiteRtModelAllocationTypeFileBackedMmap));
 }
 
 // 1b: Older vendor returns non-supported interface (query returns unsupported).
@@ -215,8 +219,8 @@ TEST_F(DispatchCompatibilityTest, Scenario1b_OlderVendor_UnsupportedInterface) {
 // Scenario 2: Newer Vendor and Old LiteRT
 // -----------------------------------------------------------------------------
 
-// 2a: Newer vendor returns supported interface (V1.2 with appended extension).
-// Verifies runtime negotiates V1.2, safely ignores appended extension methods,
+// 2a: Newer vendor returns supported interface (V1.3 with appended extension).
+// Verifies runtime negotiates V1.3, safely ignores appended extension methods,
 // and executes tensor operations successfully.
 TEST_F(DispatchCompatibilityTest, Scenario2a_NewerVendor_SupportedInterface) {
   LITERT_ASSERT_OK(
@@ -225,7 +229,7 @@ TEST_F(DispatchCompatibilityTest, Scenario2a_NewerVendor_SupportedInterface) {
   LiteRtApiVersion api_version;
   LITERT_ASSERT_OK(LiteRtDispatchGetApiVersion(&api_version));
   EXPECT_EQ(api_version.major, 1);
-  EXPECT_EQ(api_version.minor, 2);
+  EXPECT_EQ(api_version.minor, 3);
 
   const char* vendor_id = nullptr;
   LITERT_ASSERT_OK(LiteRtDispatchGetVendorId(&vendor_id));
@@ -233,6 +237,11 @@ TEST_F(DispatchCompatibilityTest, Scenario2a_NewerVendor_SupportedInterface) {
 
   // Realistic float matrix multiply execution works cleanly on newer vendor.
   ExecuteAndVerifyMultiply();
+
+  // Newer vendor leaves device_context_set_model_allocation_type null; optional
+  // hint returns OK without failing.
+  LITERT_EXPECT_OK(LiteRtDispatchDeviceContextSetModelAllocationType(
+      device_context_, kLiteRtModelAllocationTypeFileBackedMmap));
 }
 
 // 2b: Newer vendor returns non-supported interface (future V2-only vendor).
@@ -246,7 +255,7 @@ TEST_F(DispatchCompatibilityTest, Scenario2b_NewerVendor_UnsupportedInterface) {
 // Scenario 3: Same Version Vendor and LiteRT
 // -----------------------------------------------------------------------------
 
-// 3a: Same version vendor returns supported interface (V1.1 full matching).
+// 3a: Same version vendor returns supported interface (V1.2 full matching).
 TEST_F(DispatchCompatibilityTest, Scenario3a_SameVersion_SupportedInterface) {
   LITERT_ASSERT_OK(
       InitDispatch("same_supported", "libLiteRtDispatch_SameSupported.so"));
@@ -254,7 +263,7 @@ TEST_F(DispatchCompatibilityTest, Scenario3a_SameVersion_SupportedInterface) {
   LiteRtApiVersion api_version;
   LITERT_ASSERT_OK(LiteRtDispatchGetApiVersion(&api_version));
   EXPECT_EQ(api_version.major, 1);
-  EXPECT_EQ(api_version.minor, 1);
+  EXPECT_EQ(api_version.minor, 2);
 
   const char* vendor_id = nullptr;
   LITERT_ASSERT_OK(LiteRtDispatchGetVendorId(&vendor_id));
@@ -282,6 +291,15 @@ TEST_F(DispatchCompatibilityTest, Scenario3a_SameVersion_SupportedInterface) {
   EXPECT_EQ(LiteRtDispatchDeviceContextSetModelFile(device_context_, nullptr),
             kLiteRtStatusErrorInvalidArgument);
   EXPECT_EQ(LiteRtDispatchDeviceContextSetModelFile(nullptr, &model_file),
+            kLiteRtStatusErrorInvalidArgument);
+
+  // Full interface supports device_context_set_model_allocation_type.
+  LITERT_EXPECT_OK(LiteRtDispatchDeviceContextSetModelAllocationType(
+      device_context_, kLiteRtModelAllocationTypeFileBackedMmap));
+  LITERT_EXPECT_OK(LiteRtDispatchDeviceContextSetModelAllocationType(
+      device_context_, kLiteRtModelAllocationTypeHostMemory));
+  EXPECT_EQ(LiteRtDispatchDeviceContextSetModelAllocationType(
+                nullptr, kLiteRtModelAllocationTypeFileBackedMmap),
             kLiteRtStatusErrorInvalidArgument);
 }
 

@@ -63,6 +63,12 @@ LiteRtStatus LiteRtDispatchDeviceContextSetModelFile(
   return kLiteRtStatusErrorUnsupported;
 }
 
+LiteRtStatus LiteRtDispatchDeviceContextSetModelAllocationType(
+    LiteRtDispatchDeviceContext device_context,
+    LiteRtModelAllocationType allocation_type) {
+  return kLiteRtStatusErrorUnsupported;
+}
+
 LiteRtStatus LiteRtDispatchGetInputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int input_index,
     const LiteRtRankedTensorType* tensor_type,

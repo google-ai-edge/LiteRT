@@ -31,7 +31,7 @@ static const LiteRtDispatchInterface_V1 kSameSupportedDispatchInterface = {
         {
             .struct_size = sizeof(LiteRtDispatchInterface_V1),
             .major_version = 1,
-            .minor_version = 1,
+            .minor_version = 2,
             .reserved = 0,
         },
     .initialize = MockDispatchInitialize,
@@ -64,6 +64,8 @@ static const LiteRtDispatchInterface_V1 kSameSupportedDispatchInterface = {
     .detach_edge_buffer = nullptr,
     .device_context_set_expected_functions = nullptr,
     .device_context_set_model_file = MockDispatchDeviceContextSetModelFile,
+    .device_context_set_model_allocation_type =
+        MockDispatchDeviceContextSetModelAllocationType,
 };
 
 }  // namespace

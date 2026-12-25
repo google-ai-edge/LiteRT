@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,17 +21,21 @@
 #include <gtest/gtest.h>
 #include "absl/base/no_destructor.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_options.h"
 #include "litert/cc/internal/litert_dispatch_delegate.h"
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_options.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/runtime/dispatch/dispatch_opaque_options.h"
+#include "litert/runtime/external_litert_buffer_context.h"
+#include "litert/runtime/tensor_identifier.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "tflite/c/c_api_types.h"
+#include "tflite/c/common.h"
 #include "tflite/interpreter.h"
 
 class LiteRtDispatchDeviceContextT {};
@@ -40,6 +45,9 @@ namespace {
 
 int DeviceContextCreateCount = 0;
 int DeviceContextDestroyCount = 0;
+int SetModelAllocationTypeCount = 0;
+LiteRtModelAllocationType LastModelAllocationType =
+    kLiteRtModelAllocationTypeUnknown;
 
 std::vector<std::string>& LastExpectedFunctions() {
   static absl::NoDestructor<std::vector<std::string>> last_expected_functions;
@@ -92,6 +100,14 @@ LiteRtStatus DeviceContextSetExpectedFunctions(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus DeviceContextSetModelAllocationType(
+    LiteRtDispatchDeviceContext device_context,
+    LiteRtModelAllocationType allocation_type) {
+  ++SetModelAllocationTypeCount;
+  LastModelAllocationType = allocation_type;
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
                                        LiteRtEnvironmentOptions env,
                                        LiteRtOptions options) {
@@ -102,7 +118,7 @@ const LiteRtDispatchInterface_V1 DeviceContextTestInterface = {
     /*.abi_header=*/{
         .struct_size = sizeof(LiteRtDispatchInterface_V1),
         .major_version = 1,
-        .minor_version = 0,
+        .minor_version = 2,
         .reserved = 0,
     },
     /*.initialize=*/Initialize,
@@ -135,6 +151,9 @@ const LiteRtDispatchInterface_V1 DeviceContextTestInterface = {
     /*.detach_edge_buffer=*/nullptr,
     /*.device_context_set_expected_functions=*/
     DeviceContextSetExpectedFunctions,
+    /*.device_context_set_model_file=*/nullptr,
+    /*.device_context_set_model_allocation_type=*/
+    DeviceContextSetModelAllocationType,
 };
 
 LiteRtStatus DeviceContextTestQueryInterface(
@@ -260,6 +279,65 @@ TEST(DispatchDelegateDeviceContextTest,
 
   EXPECT_EQ(DeviceContextCreateCount, 1);
   EXPECT_EQ(DeviceContextDestroyCount, 1);
+}
+
+TEST(DispatchDelegateDeviceContextTest,
+     ForwardsModelAllocationTypeOncePerDeviceContext) {
+  StaticLinkedDispatchApiScope static_dispatch_api(
+      DeviceContextTestQueryInterface);
+
+  for (const LiteRtModelAllocationType expected_type :
+       {kLiteRtModelAllocationTypeUnknown, kLiteRtModelAllocationTypeHostMemory,
+        kLiteRtModelAllocationTypeFileBackedMmap}) {
+    DeviceContextCreateCount = 0;
+    DeviceContextDestroyCount = 0;
+    SetModelAllocationTypeCount = 0;
+    LastModelAllocationType = kLiteRtModelAllocationTypeUnknown;
+
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto c_options,
+        internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+
+    {
+      DispatchDelegatePtr dispatch_delegate = {nullptr, nullptr};
+
+      const std::string multi_signature_model_path =
+          litert::testing::GetTfliteFilePath("testdata/multi_signatures.bin");
+      LITERT_ASSERT_OK_AND_ASSIGN(
+          auto flatbuffer, litert::internal::FlatbufferWrapper::CreateFromTflFile(
+                               multi_signature_model_path));
+      LITERT_ASSERT_OK_AND_ASSIGN(
+          litert::testing::TflRuntime::Ptr runtime,
+          litert::testing::TflRuntime::CreateFromFlatBuffer(
+              std::move(flatbuffer)));
+      tflite::Interpreter& interpreter = runtime->Interpreter();
+
+      auto buffer_context =
+          std::make_unique<LiteRtExternalLiteRtBufferContextT>(
+              env.Get(),
+              [](const TfLiteOpaqueTensor*) -> internal::TfLiteTensorIdentifier {
+                return {-1, -1};
+              });
+      buffer_context->SetModelAllocationType(expected_type);
+      interpreter.SetExternalContext(kTfLiteLiteRtBufferContext,
+                                     buffer_context.get());
+
+      dispatch_delegate = CreateDispatchDelegatePtr(env.Get(), c_options.get());
+      ASSERT_EQ(interpreter.ModifyGraphWithDelegate(dispatch_delegate.get()),
+                kTfLiteOk);
+
+      EXPECT_EQ(DeviceContextCreateCount, 1);
+      // Multi-signature model has 2 subgraphs, but model allocation type must
+      // only be forwarded once per device context.
+      EXPECT_EQ(SetModelAllocationTypeCount, 1);
+      EXPECT_EQ(LastModelAllocationType, expected_type);
+    }
+
+    EXPECT_EQ(DeviceContextCreateCount, 1);
+    EXPECT_EQ(DeviceContextDestroyCount, 1);
+  }
 }
 
 }  // namespace

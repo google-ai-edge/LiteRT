@@ -425,6 +425,7 @@ cc_test(
         "//litert/c:litert_common",
         "//litert/c:litert_environment",
         "//litert/c:litert_environment_options",
+        "//litert/c:litert_model_types",
         "//litert/c:litert_options",
         "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_runtime_context_testonly",

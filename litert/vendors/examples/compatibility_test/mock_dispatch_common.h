@@ -212,6 +212,15 @@ inline LiteRtStatus MockDispatchDeviceContextSetModelFile(
   return kLiteRtStatusOk;
 }
 
+inline LiteRtStatus MockDispatchDeviceContextSetModelAllocationType(
+    LiteRtDispatchDeviceContext device_context,
+    LiteRtModelAllocationType allocation_type) {
+  if (!device_context) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  return kLiteRtStatusOk;
+}
+
 inline LiteRtStatus MockDispatchGetInputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int input_index,
     const LiteRtRankedTensorType* tensor_type,
@@ -321,16 +330,16 @@ inline LiteRtStatus MockDispatchCheckRuntimeCompatibility(
   return kLiteRtStatusOk;
 }
 
-// Extra function pointer signature for future V1.2 dispatch extensions.
+// Extra function pointer signature for future V1.3 dispatch extensions.
 typedef LiteRtStatus (*MockDispatchFutureExtensionT)();
 
 inline LiteRtStatus MockDispatchFutureExtension() { return kLiteRtStatusOk; }
 
-// Future V1.2 interface table (extended beyond V1).
+// Future V1.3 interface table (extended beyond V1).
 typedef struct {
   LiteRtDispatchInterface_V1 v1;
   MockDispatchFutureExtensionT future_extension;
-} LiteRtDispatchInterface_V1_2;
+} LiteRtDispatchInterface_V1_3;
 
 }  // namespace litert::compatibility
 

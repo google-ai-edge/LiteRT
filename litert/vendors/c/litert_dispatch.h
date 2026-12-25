@@ -224,6 +224,20 @@ LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchDeviceContextSetModelFile(
     LiteRtDispatchDeviceContext device_context,
     const LiteRtDispatchModelFile* model_file);
 
+// Tells the Dispatch API runtime how the memory holding the model whose
+// executables will be used with `device_context` was allocated, so vendor
+// runtimes know whether resident bytecode pages may be discarded after use
+// (e.g. with `madvise(MADV_DONTNEED)`). It must be called before any invocation
+// context is created on `device_context`. Vendors must only discard bytecode
+// pages when `allocation_type` is `kLiteRtModelAllocationTypeFileBackedMmap`;
+// for any other value (or when this function is never called, e.g. by older
+// runtimes) pages must not be discarded. Runtimes that don't implement it
+// ignore the call, and the function then returns `kLiteRtStatusOk`.
+LITERT_CAPI_EXPORT LiteRtStatus
+LiteRtDispatchDeviceContextSetModelAllocationType(
+    LiteRtDispatchDeviceContext device_context,
+    LiteRtModelAllocationType allocation_type);
+
 // Given a tensor type for an invocation context input, obtain the attributes
 // the HW requires for the associated tensor buffer. The returned
 // `tensor_buffer_requirements` object is owned by the caller.
