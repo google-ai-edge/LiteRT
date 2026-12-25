@@ -217,6 +217,33 @@ TEST_F(CheckPopulateTensorTest, CheckAllDimensionsForNonFloat) {
   tensor_.dims = old_dims;
 }
 
+TEST(SupportAuxTest, CheckConstDtype) {
+  TfLiteTensor tensor = {};
+  std::string error;
+
+  // Constant tensors with a supported dtype.
+  tensor.allocation_type = kTfLiteMmapRo;
+  for (TfLiteType type : {kTfLiteFloat32, kTfLiteFloat16, kTfLiteInt8,
+                          kTfLiteUInt8, kTfLiteInt4, kTfLiteBool,
+                          kTfLiteInt32}) {
+    tensor.type = type;
+    EXPECT_TRUE(CheckConstDtype(tensor, "test_tensor", error));
+  }
+
+  // Constant tensors with an unsupported dtype.
+  for (TfLiteType type : {kTfLiteInt2, kTfLiteInt16, kTfLiteUInt16,
+                          kTfLiteUInt32, kTfLiteBFloat16, kTfLiteInt64}) {
+    tensor.type = type;
+    EXPECT_FALSE(CheckConstDtype(tensor, "test_tensor", error));
+    EXPECT_THAT(error, HasSubstr("Unsupported dtype for constant test_tensor"));
+  }
+
+  // Non-constant tensors are not checked.
+  tensor.allocation_type = kTfLiteArenaRw;
+  tensor.type = kTfLiteInt16;
+  EXPECT_TRUE(CheckConstDtype(tensor, "test_tensor", error));
+}
+
 TEST(SupportAuxTest, ValidateTensorIds) {
   TfLiteContext context;
   context.tensors_size = 5;

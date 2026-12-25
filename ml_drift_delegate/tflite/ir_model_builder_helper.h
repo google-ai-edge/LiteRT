@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
@@ -122,10 +123,44 @@ void CopyFloat32Data(const TfLiteTensor* tfl_tensor, float* dst);
 void PopulateQuantParams(const TfLiteTensor& tensor,
                          ::ml_drift::ir::IrQuantParams* quant_params);
 
+// Returns true if a constant input of dtype `type` can be added to the IR model
+// by AddConstInput().
+inline bool IsConstInputDtypeSupported(TfLiteType type) {
+  switch (type) {
+    case kTfLiteFloat32:
+    case kTfLiteFloat16:
+    case kTfLiteInt8:
+    case kTfLiteUInt8:
+    case kTfLiteInt4:
+    case kTfLiteBool:
+    case kTfLiteInt32:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Returns true if `tensor` carries affine quantization params that can be used
+// to dequantize it, i.e. non-empty scale and zero-point arrays.
+inline bool HasValidAffineQuantParams(const TfLiteTensor& tensor) {
+  if (tensor.quantization.type != kTfLiteAffineQuantization) {
+    return false;
+  }
+
+  const auto* params = static_cast<const TfLiteAffineQuantization*>(
+      tensor.quantization.params);
+  return params && params->scale && params->scale->size >= 1 &&
+         params->zero_point && params->zero_point->size >= 1;
+}
+
 template <typename T>
 inline void DequantizeConstantTensor(const TfLiteTensor& tensor,
                                      const T* source_data,
                                      float* dequantized_data) {
+  ABSL_CHECK(HasValidAffineQuantParams(tensor))
+      << "Cannot dequantize a constant tensor without valid affine "
+         "quantization params, tensor type: "
+      << tensor.type << ", quantization type: " << tensor.quantization.type;
   TfLiteAffineQuantization* quant_params =
       static_cast<TfLiteAffineQuantization*>(tensor.quantization.params);
   if (quant_params->scale->size > 1) {

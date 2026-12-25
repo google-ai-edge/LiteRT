@@ -446,12 +446,10 @@ void ParseInputsWithConstTensor(
   const bool convertible_to_f32 =
       constant_tensor->type == kTfLiteFloat32 ||
       constant_tensor->type == kTfLiteFloat16 ||
-      (constant_tensor->quantization.type ==
-           TfLiteQuantizationType::kTfLiteAffineQuantization &&
+      (HasValidAffineQuantParams(*constant_tensor) &&
        (constant_tensor->type == kTfLiteInt8 ||
         constant_tensor->type == kTfLiteUInt8 ||
-        constant_tensor->type == kTfLiteInt4 ||
-        constant_tensor->type == kTfLiteInt2));
+        constant_tensor->type == kTfLiteInt4));
   if (constant_dims->size < 1 || tflite::NumElements(constant_dims) == 1) {
     if (convertible_to_f32) {
       const ::ml_drift::Tensor<::ml_drift::Scalar,
@@ -460,7 +458,12 @@ void ParseInputsWithConstTensor(
       *tensor_or_scalar = t.data[0];
       return;
     }
-    if (constant_tensor->type == kTfLiteInt32) {
+    // Integer scalars stay integers, including unquantized int8/uint8 ones
+    // which have no params to dequantize with.
+    if (constant_tensor->type == kTfLiteInt32 ||
+        ((constant_tensor->type == kTfLiteInt8 ||
+          constant_tensor->type == kTfLiteUInt8) &&
+         constant_tensor->quantization.type == kTfLiteNoQuantization)) {
       const ::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kInt32>
           t = ConvertToScalarInt32Tensor(constant_tensor);
       *tensor_or_scalar = t.data[0];
